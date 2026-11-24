@@ -147,6 +147,15 @@ type = "local"
   const env: NodeJS.ProcessEnv = {
     PATH: process.env.PATH,
     HOME: home,
+    USERPROFILE: home,
+    CODEX_HOME: path.join(home, ".codex"),
+    ...(process.platform === "win32" && {
+      SystemRoot: process.env.SystemRoot,
+      TEMP: os.tmpdir(),
+      TMP: os.tmpdir(),
+      LOCALAPPDATA: home,
+      APPDATA: home,
+    }),
     AGENT_TEAM_PORT: "0",
     AGENT_TEAM_HOST: "127.0.0.1",
     AGENT_TEAM_BASE_DIR: base,
@@ -182,9 +191,13 @@ type = "local"
 }, 30000);
 
 afterAll(async () => {
-  child?.kill("SIGKILL");
+  if (child && child.exitCode === null && child.signalCode === null) {
+    const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+    child.kill("SIGKILL");
+    await closed;
+  }
   await new Promise<void>((r) => remote?.close(() => r()));
-  fs.rmSync(base, { recursive: true, force: true });
+  fs.rmSync(base, { recursive: true, force: true, maxRetries: 5 });
 });
 
 describe("server auth", () => {
@@ -449,6 +462,7 @@ describe("server websocket", () => {
 
   it("makes a new workspace a session of its folder's project, bringing the project once", async () => {
     const { ws, next } = await connect();
+    expect((await next("init")).codexAuth).toMatchObject({ authenticated: true });
     const folder = path.join(base, "fresh");
     fs.mkdirSync(folder, { recursive: true });
     ws.send(JSON.stringify({ type: "create_workspace", name: "first", path: folder }));

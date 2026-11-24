@@ -7,7 +7,7 @@ import * as os from "node:os";
 import { PassThrough, Writable } from "node:stream";
 import { piReply } from "./pi-wire";
 import { seededPng } from "./pixel";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { expect, vi } from "vitest";
 import type { SessionConfig, StreamEvent } from "../../src/session/types";
 import { PiSession } from "../../src/session/pi";
@@ -70,7 +70,9 @@ export function listFixtures(backend: Backend): string[] {
 }
 
 export async function loadFixture(backend: Backend, name: string): Promise<Fixture> {
-  const mod = (await import(path.join(SNAP_DIR, backend, `${name}.ts`))) as { default: Fixture };
+  const mod = (await import(pathToFileURL(path.join(SNAP_DIR, backend, `${name}.ts`)).href)) as {
+    default: Fixture;
+  };
   return mod.default;
 }
 
@@ -522,7 +524,7 @@ async function replayPi(
 ): Promise<Replay> {
   const base = Date.parse(rec.header.recordedAt) - (rec.entries.at(-1)?.t ?? 0);
   if (vi.isFakeTimers()) vi.setSystemTime(base);
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "yaat-pi-snap-")));
+  const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "yaat-pi-snap-")));
   const panel = new PanelHttpServer();
   const stats = rec.entries
     .flatMap((entry) =>
@@ -558,7 +560,13 @@ async function replayPi(
       override createSession(agentId: string, config: SessionConfig) {
         const session = new PiSession(
           { ...config, agentId, piAgentDir: dir, uploadsDir },
-          { panelHttp: panel, rpcFactory: player.connect, readyTimeoutMs: 1500 },
+          {
+            panelHttp: panel,
+            rpcFactory: player.connect,
+            readyTimeoutMs: 1500,
+            // RPC is replayed; readiness needs an executable but never launches it.
+            env: { AGY_ACP_BIN: process.execPath },
+          },
         );
         sessions.push(session);
         session.on("event", (event: StreamEvent) => events.push(structuredClone(event)));
