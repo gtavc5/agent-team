@@ -68,7 +68,7 @@ import {
 } from "../session/quota-schema";
 import { SystemMonitor } from "./system";
 import { serviceReport } from "../config/diagnostics";
-import { applyRuntimeEnvironment } from "../config/runtime";
+import { applyRuntimeEnvironment, RuntimeConfigError } from "../config/runtime";
 
 function stripEventsInnerEvents(events: StreamEvent[]): StreamEvent[] {
   return events.map((e) => {
@@ -563,7 +563,10 @@ export class Server {
         const workspace = this.workspaces.get(msg.workspaceId as string);
         if (workspace && this.ensureLoaded(workspace)) {
           const before = (msg.before as number) ?? Infinity;
-          const limit = Math.min((msg.limit as number) ?? 50, 200);
+          const limit =
+            typeof msg.limit === "number" && Number.isFinite(msg.limit)
+              ? Math.min(200, Math.max(0, Math.trunc(msg.limit)))
+              : 50;
           const all = workspace.getMessages();
           const older = before === Infinity ? all : all.filter((m) => m.timestamp < before);
           // A prompt and its reply often share a millisecond, and the client
@@ -571,7 +574,7 @@ export class Server {
           // neighbours it has: send all of them on top of the page (the client
           // drops duplicates by id).
           const tied = before === Infinity ? [] : all.filter((m) => m.timestamp === before);
-          const page = [...older.slice(-limit), ...tied];
+          const page = limit === 0 ? [] : [...older.slice(-limit), ...tied];
           this.sendJson(ws, {
             type: "workspace_messages",
             workspaceId: workspace.id,
@@ -715,14 +718,6 @@ export class Server {
         return;
 
       case "send_message": {
-        const rawImages = msg.images as Array<{ name: string; url: string }> | undefined;
-        const images = rawImages?.length
-          ? rawImages.map((img) => ({
-              name: img.name,
-              url: img.url,
-              path: path.join(this.uploadsDir, path.basename(img.url)),
-            }))
-          : undefined;
         const quote = msg.quote as
           { messageId: string; agentId: string | null; content: string } | undefined;
         // send_receipt marks admission (persisted and broadcast into the transcript);
@@ -739,6 +734,20 @@ export class Server {
           if (typeof msg.requestId === "string")
             this.sendJson(ws, { type: "send_receipt", requestId: msg.requestId });
         };
+        let images: Array<{ name: string; url: string; path: string }> | undefined;
+        try {
+          const rawImages = msg.images as Array<{ name: string; url: string }> | undefined;
+          if (rawImages !== undefined && !Array.isArray(rawImages))
+            throw new Error("Invalid images");
+          images = rawImages?.map((img) => ({
+            name: img.name,
+            url: img.url,
+            path: path.join(this.uploadsDir, path.basename(img.url)),
+          }));
+        } catch (error) {
+          reject(error instanceof Error ? error.message : String(error));
+          return;
+        }
         const send = async () => {
           try {
             await this.sendMessage(
@@ -1103,7 +1112,6 @@ export class Server {
       backend,
       effort: effort ?? preset?.effort,
       permissionMode,
-      providerEnv: this.resolveProviderEnv(model),
       ...(backend === "pi" && this.piConfig()),
     });
     const tools = this.projects.toolsFor(workspace);
@@ -1117,33 +1125,29 @@ export class Server {
       workspaceId: workspace.id,
       agent: entry ? workspace.agentInfo(entry) : agent,
     });
+    this.projects.leadAgentsChanged(workspace);
   }
 
-  private reapplyProviderEnv(): void {
-    for (const ws of this.workspaces.values()) {
-      for (const entry of ws.agents.values()) {
-        entry.session.setProviderEnv?.(this.resolveProviderEnv(entry.info.model));
-      }
-    }
-  }
-
-  // Hot-reload provider settings (the port and auth cookie secret need a
+  // Hot-reload user settings (the port and auth cookie secret need a
   // restart). watchFile (polling) survives atomic rename-writes editors do.
   private watchConfig(): void {
     const configPath = path.join(this.baseDir, "config.toml");
     fs.watchFile(configPath, { interval: 2000 }, () => {
       const previousPresets = this.config.presets;
+      const previousLanguage = this.config.user.language;
       try {
         const next = loadConfig(this.baseDir);
         // Service-level environment is fixed for the lifetime of this process.
         next.server.proxy = this.config.server.proxy;
         if (next.pi) next.pi.acp = this.config.pi?.acp;
         this.config = next;
-      } catch {
+      } catch (error) {
         this.broadcastUI({
           type: "error",
           message:
-            "config.toml reload failed; previous settings are still in use. Run --doctor to inspect the file.",
+            error instanceof RuntimeConfigError
+              ? `config.toml reload failed; previous settings are still in use. ${error.message}`
+              : "config.toml reload failed; previous settings are still in use. Run --doctor to inspect the file.",
         });
         return;
       }
@@ -1160,27 +1164,19 @@ export class Server {
           if (workspace.projectLink?.role === "lead") this.refreshLeadTools(workspace);
         }
       }
+      if (this.config.user.language !== previousLanguage) {
+        for (const workspace of this.workspaces.values()) {
+          if (workspace.projectLink?.role === "lead") this.refreshLeadTools(workspace);
+          else if (workspace.projectLink) {
+            const tools = this.projects.toolsFor(workspace);
+            for (const agent of workspace.agents.values()) agent.session.setPanelTools?.(tools);
+          }
+        }
+      }
       this.broadcastUI({ type: "identities_update", user: this.config.user, presets });
-      this.reapplyProviderEnv();
       if (this.dispatchAllowed) void this.track(this.refreshPiCatalog());
       console.log("[config] reloaded config.toml");
     });
-  }
-
-  private resolveProviderEnv(model: string): Record<string, string> | undefined {
-    for (const [name, cfg] of Object.entries(this.config.providers)) {
-      if (model.startsWith(name)) {
-        return {
-          ANTHROPIC_BASE_URL: cfg.base_url,
-          ANTHROPIC_AUTH_TOKEN: cfg.api_key,
-          ANTHROPIC_MODEL: model,
-          ANTHROPIC_DEFAULT_OPUS_MODEL: model,
-          ANTHROPIC_DEFAULT_SONNET_MODEL: model,
-          ANTHROPIC_DEFAULT_HAIKU_MODEL: model,
-        };
-      }
-    }
-    return undefined;
   }
 
   private removeAgent(workspaceId: string, agentId: string): void {
@@ -1194,6 +1190,7 @@ export class Server {
       this.broadcastUI({ type: "message_removed", workspaceId, messageId });
     }
     this.broadcastUI({ type: "agent_removed", workspaceId, agentId });
+    this.projects.leadAgentsChanged(workspace);
   }
 
   private async fetchRemoteImages(
@@ -1358,7 +1355,6 @@ export class Server {
 
     for (const wsState of states) {
       for (const agent of wsState.agents) {
-        agent.session.config.providerEnv = this.resolveProviderEnv(agent.model);
         if (agent.session.config.backend === "pi") agent.session.config.piAcp = this.config.pi?.acp;
       }
       const workspace = Workspace.fromState(
@@ -1485,6 +1481,7 @@ export class Server {
       addAgent: (w, name, model, avatar, color, effort) =>
         this.addAgentTo(w, name, model, avatar, color, undefined, effort),
       agentPresets: () => this.config.presets,
+      userLanguage: () => this.config.user.language,
       projectDefaults: () => ({
         ...this.config.projects,
         ...(!this.config.projects.model && {
@@ -1941,7 +1938,6 @@ export class Server {
         appendLog(this.baseDir, wsId, { timestamp: Date.now(), agentId, unhandled: msg });
       },
       modelOptions: () => this.models,
-      sessionEnv: (model) => this.resolveProviderEnv(model),
       piConfig: () => this.piConfig(),
       onSessionReplaced: (workspace, session) => {
         session.setPanelTools?.(this.projects.toolsFor(workspace));

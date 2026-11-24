@@ -177,6 +177,7 @@ export interface DispatchAttempt {
   beforeLeafId: string | null;
   beforeEntryCount: number;
   startedAt: number;
+  piSession?: { file: string; id: string };
 }
 
 export type SendDisposition = "started" | "handled" | "rejected";
@@ -277,7 +278,6 @@ export interface SessionConfig {
   permissionMode?: string;
   systemPrompt?: string;
   panelInstructions?: string;
-  providerEnv?: Record<string, string>;
   // Pi host runtime wiring (populated by LocalHost / tests, omitted from user presets).
   dataDir?: string;
   uploadsDir?: string;
