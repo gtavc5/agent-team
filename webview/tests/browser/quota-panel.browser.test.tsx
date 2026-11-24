@@ -2,8 +2,9 @@ import { cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import type {} from "@vitest/browser-playwright";
-import { QUOTA_STALE_AFTER, type QuotaState } from "../../../service/src/session/quota-schema";
-import { QuotaPanel, Sidebar, type SidebarProps } from "../../src/sidebar/Sidebar";
+import { QUOTA_STALE_AFTER, type QuotaState } from "../../../shared/quota";
+import { Sidebar, type SidebarProps } from "../../src/sidebar/Sidebar";
+import { QuotaPanel } from "../../src/sidebar/QuotaPanel";
 import type { Workspace } from "../../src/state/useServer";
 import "../../src/styles.css";
 
@@ -205,6 +206,15 @@ it("renders compact quota rows on desktop with threshold colors, error badges, a
     [false, ["openai-codex"]],
     [true],
   ]);
+});
+
+it("animates the dedicated quota refresh icon while refreshing", () => {
+  const { container } = render(
+    <QuotaPanel quota={{ rows: [], refreshing: true }} now={NOW} connected />,
+  );
+  const icon = container.querySelector(".quota-refresh svg.icon")!;
+  expect(icon).not.toBeNull();
+  expect(getComputedStyle(icon).animationName).toBe("quota-spin");
 });
 
 it("gives explicit setup instructions and distinguishes warming from a transient quota error", () => {
