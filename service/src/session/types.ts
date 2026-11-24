@@ -77,6 +77,8 @@ export interface StreamEvent {
   // by a later thinking_tokens event) how many tokens it spent. On a tool
   // call (its result, then the call it merges into): from call to result.
   durationMs?: number;
+  // A closing thinking_delta immediately followed by a persisted thinking event.
+  thinkingFollows?: true;
   // Start of a tool call or a live thinking block (ms since the epoch).
   startedAt?: number;
   // Workspace stream only: when the wait began, or null when it ended.
@@ -299,6 +301,13 @@ export interface SessionConfig {
   agentId?: string;
 }
 
+export interface PersistedSessionAnchor {
+  sessionFile: string;
+  sessionId: string;
+  leafId: string;
+  entryCount: number;
+}
+
 export interface SessionState {
   sessionId: string | null;
   config: SessionConfig;
@@ -307,6 +316,10 @@ export interface SessionState {
   normalizedCwd?: string;
   expectedLeafAnchorId?: string | null;
   minEntryCount?: number;
+  // A first input crossed the write claim before its durable file anchor was saved.
+  hasUnanchoredInput?: boolean;
+  // Directly verified on disk; independent of turn or dispatch completion.
+  persistedSessionAnchor?: PersistedSessionAnchor;
   hasConfirmedTurns?: boolean;
   desiredModel?: string;
   desiredEffort?: string;
