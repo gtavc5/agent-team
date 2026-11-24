@@ -1,4 +1,9 @@
-import type { QuotaRow, QuotaState, QuotaWindow } from "../../../service/src/session/quota-schema";
+import {
+  QUOTA_STALE_AFTER,
+  type QuotaRow,
+  type QuotaState,
+  type QuotaWindow,
+} from "../../../service/src/session/quota-schema";
 import { memo, useState, useEffect, useId } from "react";
 import type { Workspace, Project, SystemStatus, SearchHit } from "../state/useServer";
 import {
@@ -164,6 +169,20 @@ export function SystemStatusPanel({ status }: { status: SystemStatus }) {
   );
 }
 
+function quotaWaitingHint(row: QuotaRow): string | undefined {
+  switch (row.reason) {
+    case "not configured":
+      return "not configured";
+    case "waiting for ACP setup":
+      return "waiting for setup";
+    case "waiting for Pi session":
+    case "checking usage":
+      return "warming up";
+    default:
+      return row.observedAt === 0 && !row.reason ? "warming up" : undefined;
+  }
+}
+
 export function QuotaPanel({
   quota,
   now,
@@ -172,7 +191,7 @@ export function QuotaPanel({
 }: {
   quota: QuotaState;
   now: number;
-  refresh?: () => void;
+  refresh?: (force?: boolean, providers?: readonly string[]) => void;
   connected: boolean;
 }) {
   const panelId = useId();
@@ -184,12 +203,15 @@ export function QuotaPanel({
   }, []);
   const displayTime = Math.max(now, clock);
   const labels = quotaRowLabels(quota.rows);
-  const toggleRow = (key: string) =>
+  const toggleRow = (key: string, provider: string) => {
+    const opening = !expanded.has(key);
     setExpanded((prev) => {
       const next = new Set(prev);
       if (!next.delete(key)) next.add(key);
       return next;
     });
+    if (opening && connected) refresh?.(false, [provider]);
+  };
 
   return (
     <section className="quota-panel system-status-panel" aria-label="Quota used">
@@ -199,7 +221,7 @@ export function QuotaPanel({
           type="button"
           className={`quota-refresh${quota.refreshing ? " refreshing" : ""}`}
           disabled={!connected || quota.refreshing}
-          onClick={refresh}
+          onClick={() => refresh?.(true)}
           aria-label={quota.refreshing ? "Refreshing…" : "Refresh"}
           title={quota.refreshing ? "Refreshing…" : "Refresh quota"}
         >
@@ -213,15 +235,24 @@ export function QuotaPanel({
             const open = expanded.has(key);
             const detailsId = `${panelId}-row-${index}`;
             const isUnavailable = row.availability !== "available";
+            const waitingHint = isUnavailable ? quotaWaitingHint(row) : undefined;
+            const isError = isUnavailable && !waitingHint;
+            const needsSetup = row.reason === "waiting for ACP setup";
             const isStale =
+              row.availability === "available" &&
               row.windows.length > 0 &&
-              (isUnavailable || (row.observedAt > 0 && displayTime - row.observedAt >= 60_000));
+              row.observedAt > 0 &&
+              displayTime - row.observedAt >= QUOTA_STALE_AFTER;
             const summaryWindows = selectSummaryWindows(row.windows);
-            const statusText = [row.availability, row.reason].filter(Boolean).join(" · ");
+            const statusText = needsSetup
+              ? "Waiting for explicit ACP setup"
+              : waitingHint
+                ? (row.reason ?? waitingHint)
+                : [row.availability, row.reason].filter(Boolean).join(" · ");
             const rowLabel = labels[index];
             return (
               <div
-                className={`quota-group${open ? " open" : ""}${isUnavailable ? " quota-group-error" : ""}${isStale ? " quota-group-stale" : ""}`}
+                className={`quota-group${open ? " open" : ""}${isError ? " quota-group-error" : ""}${isStale ? " quota-group-stale" : ""}`}
                 key={key}
               >
                 <button
@@ -229,7 +260,7 @@ export function QuotaPanel({
                   className="quota-row-toggle"
                   aria-expanded={open}
                   aria-controls={detailsId}
-                  onClick={() => toggleRow(key)}
+                  onClick={() => toggleRow(key, row.provider)}
                   title={isUnavailable ? `${rowLabel} — ${statusText}` : rowLabel}
                 >
                   <span className="quota-caret" aria-hidden="true">
@@ -237,58 +268,49 @@ export function QuotaPanel({
                   </span>{" "}
                   <span className="quota-name">{rowLabel}</span>{" "}
                   <span className="quota-summary">
-                    {isUnavailable && row.windows.length === 0 ? (
-                      <span className="quota-status-error">
-                        <span className="quota-badge quota-badge-error" aria-hidden="true">
+                    {waitingHint && <span className="quota-detail-meta">{waitingHint}</span>}
+                    {isError && (
+                      <span className="quota-status-error" title={statusText}>
+                        <span
+                          role="img"
+                          className="quota-badge quota-badge-error"
+                          aria-label={statusText}
+                        >
                           !
-                        </span>{" "}
-                        {row.availability}
+                        </span>
+                        {!row.windows.length && (row.reason ?? row.availability)}
                       </span>
-                    ) : (
-                      <>
-                        {isUnavailable && (
-                          <>
-                            <span
-                              role="img"
-                              className="quota-badge quota-badge-error"
-                              title={statusText}
-                              aria-label={statusText}
-                            >
-                              !
-                            </span>{" "}
-                          </>
-                        )}
-                        {!isUnavailable && isStale && (
-                          <>
-                            <span className="quota-badge quota-badge-stale">stale</span>{" "}
-                          </>
-                        )}
-                        {summaryWindows.map((w, wi) => {
-                          const pct = Math.round(w.usedPct);
-                          return (
-                            <span className="quota-metric" key={w.label}>
-                              {wi > 0 && (
-                                <>
-                                  {" "}
-                                  <span className="quota-sep" aria-hidden="true">
-                                    ·
-                                  </span>{" "}
-                                </>
-                              )}
-                              <span className="quota-win-label">{shortWindowLabel(w.label)}</span>{" "}
-                              <span className={`quota-pct quota-pct-${quotaTone(pct)}`}>
-                                {pct}%
-                              </span>
-                            </span>
-                          );
-                        })}
-                      </>
                     )}
+                    {isStale && <span className="quota-badge quota-badge-stale">stale</span>}
+                    {summaryWindows.map((w, wi) => {
+                      const pct = Math.round(w.usedPct);
+                      return (
+                        <span className="quota-metric" key={w.label}>
+                          {wi > 0 && (
+                            <span className="quota-sep" aria-hidden="true">
+                              ·
+                            </span>
+                          )}
+                          <span className="quota-win-label">{shortWindowLabel(w.label)}</span>{" "}
+                          <span className={`quota-pct quota-pct-${quotaTone(pct)}`}>{pct}%</span>
+                        </span>
+                      );
+                    })}
                   </span>
                 </button>
                 {open && (
                   <div id={detailsId} className="quota-details">
-                    {isUnavailable && <div className="quota-detail-status">{statusText}</div>}
+                    {isUnavailable && (
+                      <div className={isError ? "quota-detail-status" : "quota-detail-meta"}>
+                        {statusText}
+                        {needsSetup && quota.acpPrepareStep && (
+                          <>
+                            {": "}
+                            <code>{quota.acpPrepareStep}</code>
+                          </>
+                        )}
+                      </div>
+                    )}
                     {row.windows.map((w) => {
                       const pct = Math.round(w.usedPct);
                       return (
@@ -307,7 +329,7 @@ export function QuotaPanel({
                       );
                     })}
                     <div className="quota-detail-meta">
-                      {row.observedAt > 0
+                      {row.windows.length > 0 && row.observedAt > 0
                         ? `${isStale ? "stale · " : ""}Updated ${formatRelative(row.observedAt, displayTime)}`
                         : "Not yet observed"}
                     </div>
@@ -333,7 +355,7 @@ export interface SidebarProps {
   searchHits: SearchHit[] | null;
   systemStatus: SystemStatus | null;
   quota?: QuotaState | null;
-  onRefreshQuota?: () => void;
+  onRefreshQuota?: (force?: boolean, providers?: readonly string[]) => void;
   now?: number;
   onSelect: (wsId: string) => void;
   onDelete: (wsId: string) => void;
@@ -770,6 +792,17 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
             </div>
           )}
         </div>
+      )}
+      {p.connected && (
+        <small className="system-status-panel">
+          <a href="api/diagnostics?format=text" target="_blank" rel="noreferrer">
+            Service diagnostics
+          </a>
+          {" · "}
+          <a href="api/diagnostics" target="_blank" rel="noreferrer">
+            JSON
+          </a>
+        </small>
       )}
       {p.quota && (
         <QuotaPanel quota={p.quota} refresh={p.onRefreshQuota} now={now} connected={p.connected} />

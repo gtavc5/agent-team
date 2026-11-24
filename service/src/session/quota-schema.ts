@@ -2,12 +2,17 @@ import { z } from "zod";
 
 export const ACP = "antigravity-acp";
 export const NATIVE_CODEX = "native-codex";
-export const QUOTA_TTL = 60_000;
+export const QUOTA_AUTO_REFRESH_INTERVAL = 60_000;
+export const QUOTA_MANUAL_REFRESH_THROTTLE = 5_000;
+export const QUOTA_STALE_AFTER = 15 * 60_000;
 export const SNAPSHOT_EVENT = "quota:snapshot:v1";
 export const CONFIGURED_EVENT = "quota:configured:v1";
+export interface QuotaReadOptions {
+  force?: boolean;
+}
 export interface PiQuotaReader {
   configured: string[];
-  read: (provider: string) => Promise<QuotaSnapshot>;
+  read: (provider: string, options?: QuotaReadOptions) => Promise<QuotaSnapshot>;
 }
 export const REFRESH_EVENT = "quota:refresh:v1";
 export const providerId = z
@@ -44,7 +49,14 @@ export const snapshotSchema = z
     observedAt,
     availability: z.enum(["available", "unavailable", "unsupported"]),
     reason: z
-      .enum(["not configured", "waiting for Pi session", "usage unavailable", "no quota adapter"])
+      .enum([
+        "not configured",
+        "waiting for ACP setup",
+        "waiting for Pi session",
+        "checking usage",
+        "usage unavailable",
+        "no quota adapter",
+      ])
       .optional(),
     groups: z
       .array(group)
@@ -68,6 +80,7 @@ export interface QuotaRow {
   windows: QuotaWindow[];
 }
 export interface QuotaState {
+  acpPrepareStep?: string;
   refreshing: boolean;
   rows: QuotaRow[];
 }
