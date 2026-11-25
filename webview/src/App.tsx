@@ -1,3 +1,4 @@
+import { SubagentTraceContext } from "./chat/subagentTrace";
 import { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from "react";
 import { recordTelemetry } from "./telemetry";
 import { recordTelemetryEvent, telemetryTarget } from "./telemetryEvents";
@@ -48,6 +49,7 @@ import { GitBar } from "./workspace/GitBar";
 import { ReportSwitch } from "./workspace/ReportSwitch";
 import { BoardPage, type SessionInfo } from "./project/BoardPage";
 import { HistoryHint } from "./chat/HistoryHint";
+import { isLatestMessageVisible, shouldShowJumpToLatest } from "./chat/jumpLatest";
 import {
   viewportVars,
   fullHeight,
@@ -162,6 +164,7 @@ export function App() {
     issues,
     connected,
     snapshotReady,
+    connectionEpoch,
     user,
     presets,
     models,
@@ -194,7 +197,7 @@ export function App() {
     clearContext,
     loadMessages,
     loadMessageDetails,
-    loadSubagentEvents,
+    requestSubagentTrace,
     cancelSubagent,
     cancelQueued,
     startReplayDemo,
@@ -495,6 +498,7 @@ export function App() {
   const [searchQuery, setSearchQuery] = useState("");
   const [highlightMsgId, setHighlightMsgId] = useState<string | null>(null);
   const [following, setFollowing] = useState(true);
+  const [latestVisible, setLatestVisible] = useState(true);
   const readingPositions = useRef(new Map<string, ReadingPosition>());
   const readingSession = useRef<string | null>(null);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
@@ -706,18 +710,21 @@ export function App() {
   const activeWsRef = useRef(activeWs);
   activeWsRef.current = activeWs;
 
+  const traceWorkspaceId = activeWs?.id;
+  const traceEpoch =
+    traceWorkspaceId === "replay-demo" ? 0 : connected && snapshotReady ? connectionEpoch : null;
+  const traceConnection = useMemo(
+    () =>
+      traceWorkspaceId
+        ? { workspaceId: traceWorkspaceId, epoch: traceEpoch, requestPage: requestSubagentTrace }
+        : null,
+    [traceWorkspaceId, traceEpoch, requestSubagentTrace],
+  );
   // Message props must keep their identity across stream frames, or every
   // memoized MessageItem re-renders on each one. Handlers read the active
   // workspace at call time; settled messages get an agents list that only
   // changes when an agent's name, look or model does, not with its
   // activity, which ticks every second while a tool runs.
-  const onLoadSubagentEvents = useCallback(
-    (messageId: string, taskId: string) => {
-      const ws = activeWsRef.current;
-      if (ws) loadSubagentEvents(ws.id, messageId, taskId);
-    },
-    [loadSubagentEvents],
-  );
   const stopTask = useCallback(
     (wsId: string, agentId: string, taskId: string) => {
       cancelSubagent(wsId, agentId, taskId);
@@ -1065,6 +1072,17 @@ export function App() {
   const jumpScrollTopRef = useRef<number | null>(null);
   const wasStreamingRef = useRef(false);
 
+  const syncLatestVisible = useCallback(() => {
+    const ws = activeWsRef.current;
+    const el = messagesContainerRef.current;
+    if (!el || !ws?.messagesLoaded || ws.messages.length === 0) {
+      setLatestVisible(false);
+      return;
+    }
+    const latestId = ws.messages[ws.messages.length - 1]?.id;
+    setLatestVisible(isLatestMessageVisible(el, latestId));
+  }, []);
+
   const onMessagesScrollTrack = useCallback(() => {
     const el = messagesContainerRef.current;
     if (!el) return;
@@ -1075,6 +1093,7 @@ export function App() {
       anchor.top = el.scrollTop;
       anchor.firstOffset = measureAnchorOffset(el, anchor.firstId);
     }
+    syncLatestVisible();
     // A jump is not a request to reattach to the bottom or load another page.
     const jumpTop = jumpScrollTopRef.current;
     jumpScrollTopRef.current = null;
@@ -1090,7 +1109,7 @@ export function App() {
     setFollowing(stuckToBottomRef.current);
     if (moved || wasFollowing !== stuckToBottomRef.current) saveReadingPosition();
     onMessagesScroll();
-  }, [measureAnchorOffset, onMessagesScroll, saveReadingPosition]);
+  }, [measureAnchorOffset, onMessagesScroll, saveReadingPosition, syncLatestVisible]);
 
   // The composer growing (a long draft, the command list) takes the
   // transcript's room from below: a reader at the end stays there. Keyed on
@@ -1122,13 +1141,14 @@ export function App() {
           el.scrollTop = el.scrollHeight;
         }
       }
+      syncLatestVisible();
       height = nextHeight;
       range = nextRange;
     });
     ro.observe(el);
     if (el.firstElementChild) ro.observe(el.firstElementChild);
     return () => ro.disconnect();
-  }, [activeWs?.id, saveReadingPosition]);
+  }, [activeWs?.id, saveReadingPosition, syncLatestVisible]);
 
   // Follow the conversation while the reader is at the bottom: a new
   // message scrolls into view, a streaming one keeps the end pinned. Only
@@ -1139,6 +1159,7 @@ export function App() {
     const el = messagesContainerRef.current;
     if (!el || !activeWs || !activeWs.messagesLoaded) {
       readingSession.current = null;
+      syncLatestVisible();
       return;
     }
     const saved = readingPositions.current.get(activeWs.id) ?? { following: true };
@@ -1155,6 +1176,7 @@ export function App() {
       readingSession.current = null;
       stuckToBottomRef.current = false;
       setFollowing(false);
+      syncLatestVisible();
       if (connected && !activeWs.loadingOlder)
         loadMessages(activeWs.id, oldest.timestamp, JUMP_PAGE);
       return;
@@ -1169,6 +1191,7 @@ export function App() {
       restoreReadingPosition(el, saved);
       jumpScrollTopRef.current = el.scrollTop;
       lastScrollTopRef.current = el.scrollTop;
+      syncLatestVisible();
       return;
     }
     const prevCount = prevMsgCountRef.current;
@@ -1185,18 +1208,24 @@ export function App() {
           ? nowOffset - anchor.firstOffset
           : el.scrollHeight - anchor.height;
       el.scrollTop = anchor.top + delta;
+      syncLatestVisible();
       return;
     }
     if (el && stuckToBottomRef.current && (msgs.length > prevCount || streaming || wasStreaming)) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [activeWs, connected, loadMessages, measureAnchorOffset]);
+    syncLatestVisible();
+  }, [activeWs, connected, loadMessages, measureAnchorOffset, syncLatestVisible]);
 
   // A delayed starting row can grow the transcript without a server update.
-  const onStartingRow = useCallback((row: HTMLDivElement | null) => {
-    const el = messagesContainerRef.current;
-    if (row && el && stuckToBottomRef.current) el.scrollTop = el.scrollHeight;
-  }, []);
+  const onStartingRow = useCallback(
+    (row: HTMLDivElement | null) => {
+      const el = messagesContainerRef.current;
+      if (row && el && stuckToBottomRef.current) el.scrollTop = el.scrollHeight;
+      syncLatestVisible();
+    },
+    [syncLatestVisible],
+  );
 
   const jumpToLatest = () => {
     const el = messagesContainerRef.current;
@@ -1207,6 +1236,7 @@ export function App() {
     lastScrollTopRef.current = el.scrollTop;
     if (activeWsId) readingPositions.current.set(activeWsId, { following: true });
     setFollowing(true);
+    setLatestVisible(true);
   };
 
   useEffect(() => {
@@ -1234,6 +1264,7 @@ export function App() {
         lastScrollTopRef.current = after;
         saveReadingPosition();
         if (after !== before) jumpScrollTopRef.current = after;
+        syncLatestVisible();
       }, 100);
       jumpHighlightTimerRef.current = setTimeout(() => setHighlightMsgId(null), 2000);
       return;
@@ -1249,7 +1280,15 @@ export function App() {
       setPendingJump(null);
       if (jump.fromSearch) setNotice("That message is no longer in the history.");
     }
-  }, [pendingJump, activeWsId, activeWs, loadMessages, rememberHistoryAnchor, saveReadingPosition]);
+  }, [
+    pendingJump,
+    activeWsId,
+    activeWs,
+    loadMessages,
+    rememberHistoryAnchor,
+    saveReadingPosition,
+    syncLatestVisible,
+  ]);
 
   const isAnyRunning = activeWs?.agents.some(isAgentActive) ?? false;
   const hasAgents = (activeWs?.agents.length ?? 0) > 0;
@@ -1760,94 +1799,105 @@ export function App() {
                 onScroll={onMessagesScrollTrack}
               >
                 <div className="messages-content">
-                  <FileOpenContext.Provider value={fileOpener(activeWs.id)}>
-                    <LocalDayProvider>
-                      {(() => {
-                        const msgs = activeWs.messages;
-                        const total = msgs.length;
-                        if (!activeWs.messagesLoaded) {
-                          return (
-                            <HistoryHint hasMore={false} loading={false} loaded={false} count={0} />
+                  <SubagentTraceContext.Provider value={traceConnection}>
+                    <FileOpenContext.Provider value={fileOpener(activeWs.id)}>
+                      <LocalDayProvider>
+                        {(() => {
+                          const msgs = activeWs.messages;
+                          const total = msgs.length;
+                          if (!activeWs.messagesLoaded) {
+                            return (
+                              <HistoryHint
+                                hasMore={false}
+                                loading={false}
+                                loaded={false}
+                                count={0}
+                              />
+                            );
+                          }
+                          if (total === 0) {
+                            return (
+                              <div className="empty-state">
+                                {activeWs.agents.length === 0
+                                  ? "Add an agent to get started."
+                                  : "Send a message to start working."}
+                              </div>
+                            );
+                          }
+                          const streamingAgentIds = new Set(
+                            msgs
+                              .filter((msg) => msg.kind === "agent" && msg.status === "streaming")
+                              .map((msg) => msg.agentId),
                           );
-                        }
-                        if (total === 0) {
                           return (
-                            <div className="empty-state">
-                              {activeWs.agents.length === 0
-                                ? "Add an agent to get started."
-                                : "Send a message to start working."}
-                            </div>
+                            <>
+                              <HistoryHint
+                                hasMore={!!activeWs.hasMore}
+                                loading={!!activeWs.loadingOlder}
+                                loaded
+                                count={total}
+                              />
+                              {msgs.map((msg, i) => {
+                                const prev = i > 0 ? msgs[i - 1] : null;
+                                const compact =
+                                  !!prev &&
+                                  msg.kind === "agent" &&
+                                  prev.kind === "agent" &&
+                                  !!msg.turnId &&
+                                  msg.turnId === prev.turnId;
+                                const item = (
+                                  <MessageItem
+                                    user={user}
+                                    msg={msg}
+                                    agents={
+                                      msg.status === "streaming" ? activeWs.agents : settledAgents
+                                    }
+                                    compact={compact}
+                                    highlight={msg.id === highlightMsgId}
+                                    hasStreamingReply={
+                                      msg.status === "starting" &&
+                                      !!msg.queuedFor &&
+                                      streamingAgentIds.has(msg.queuedFor)
+                                    }
+                                    onStartingRow={onStartingRow}
+                                    onQuote={handleQuote}
+                                    onJumpToMessage={jumpToMessageInActiveWs}
+                                    onCancelSubagent={onCancelSubagent}
+                                    onCancelQueued={onCancelQueued}
+                                    onLoadDetails={onLoadDetails}
+                                    onOpenWorkspace={openWorkspace}
+                                  />
+                                );
+                                const from = msg.from?.workspaceId;
+                                return (
+                                  <MessageBoundary key={msg.id} messageId={msg.id}>
+                                    {from && from !== activeWs.id && workspaceIds.has(from) ? (
+                                      <FileOpenContext.Provider value={fileOpener(from)}>
+                                        {item}
+                                      </FileOpenContext.Provider>
+                                    ) : (
+                                      item
+                                    )}
+                                  </MessageBoundary>
+                                );
+                              })}
+                            </>
                           );
-                        }
-                        const streamingAgentIds = new Set(
-                          msgs
-                            .filter((msg) => msg.kind === "agent" && msg.status === "streaming")
-                            .map((msg) => msg.agentId),
-                        );
-                        return (
-                          <>
-                            <HistoryHint
-                              hasMore={!!activeWs.hasMore}
-                              loading={!!activeWs.loadingOlder}
-                              loaded
-                              count={total}
-                            />
-                            {msgs.map((msg, i) => {
-                              const prev = i > 0 ? msgs[i - 1] : null;
-                              const compact =
-                                !!prev &&
-                                msg.kind === "agent" &&
-                                prev.kind === "agent" &&
-                                !!msg.turnId &&
-                                msg.turnId === prev.turnId;
-                              const item = (
-                                <MessageItem
-                                  user={user}
-                                  msg={msg}
-                                  agents={
-                                    msg.status === "streaming" ? activeWs.agents : settledAgents
-                                  }
-                                  compact={compact}
-                                  highlight={msg.id === highlightMsgId}
-                                  hasStreamingReply={
-                                    msg.status === "starting" &&
-                                    !!msg.queuedFor &&
-                                    streamingAgentIds.has(msg.queuedFor)
-                                  }
-                                  onStartingRow={onStartingRow}
-                                  onQuote={handleQuote}
-                                  onJumpToMessage={jumpToMessageInActiveWs}
-                                  onLoadSubagentEvents={onLoadSubagentEvents}
-                                  onCancelSubagent={onCancelSubagent}
-                                  onCancelQueued={onCancelQueued}
-                                  onLoadDetails={onLoadDetails}
-                                  onOpenWorkspace={openWorkspace}
-                                />
-                              );
-                              const from = msg.from?.workspaceId;
-                              return (
-                                <MessageBoundary key={msg.id} messageId={msg.id}>
-                                  {from && from !== activeWs.id && workspaceIds.has(from) ? (
-                                    <FileOpenContext.Provider value={fileOpener(from)}>
-                                      {item}
-                                    </FileOpenContext.Provider>
-                                  ) : (
-                                    item
-                                  )}
-                                </MessageBoundary>
-                              );
-                            })}
-                          </>
-                        );
-                      })()}
-                    </LocalDayProvider>
-                  </FileOpenContext.Provider>
+                        })()}
+                      </LocalDayProvider>
+                    </FileOpenContext.Provider>
+                  </SubagentTraceContext.Provider>
                 </div>
                 <div aria-hidden="true" />
               </div>
 
               <div className="input-area">
-                {!following && activeWs.messagesLoaded && (
+                {shouldShowJumpToLatest({
+                  following,
+                  messagesLoaded: activeWs.messagesLoaded,
+                  messageCount: activeWs.messages.length,
+                  latestVisible,
+                }) && (
                   <button
                     type="button"
                     className="jump-latest"

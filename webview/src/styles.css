@@ -1454,12 +1454,10 @@ button {
   justify-content: center;
   flex-shrink: 0;
   line-height: 1;
-  box-shadow: 0 0 0 1.5px
-    color-mix(in srgb, var(--avatar-color, var(--border)) 40%, var(--text-muted));
+  box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--avatar-color, var(--border)) 40%, var(--border));
 }
-.agent-avatar-small {
-  box-shadow: 0 0 0 1px
-    color-mix(in srgb, var(--avatar-color, var(--border)) 30%, var(--text-muted));
+.agent-avatar-compact {
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--avatar-color, var(--border)) 18%, var(--border));
 }
 .avatar-user {
   width: 32px;
@@ -2221,10 +2219,6 @@ span.katex-display {
 /* A command in a card (a background shell's) or a banner wraps like a tool
    call in the steps, instead of one long scrolling bar. */
 .subagent-prompt pre,
-.subagent-partial .subagent-summary {
-  border-left-color: var(--warning);
-  background: color-mix(in srgb, var(--warning) 6%, transparent);
-}
 .subagent-summary pre,
 .banner-text pre {
   white-space: pre-wrap;
@@ -2268,6 +2262,13 @@ span.katex-display {
 .event-result pre {
   border-left: 2px solid var(--success);
 }
+.event-failed > .event-row > .btn-diff {
+  color: var(--error);
+  opacity: 1;
+}
+.event-failed > .event-result pre {
+  border-left-color: var(--error);
+}
 
 /* Banners: compaction, notices, retries. */
 .banner {
@@ -2302,6 +2303,26 @@ span.katex-display {
 }
 .banner-text p {
   margin: 0;
+}
+/* The banner's own padding is the first and last inset for every Markdown
+   block, not just paragraphs. */
+.banner-text > :first-child {
+  margin-top: 0;
+}
+.banner-text > :last-child {
+  margin-bottom: 0;
+}
+.banner-text > .code-block:first-child > pre {
+  margin-top: 0;
+}
+.banner-text > .code-block:last-child > pre {
+  margin-bottom: 0;
+}
+.banner-text > :is(ul, ol):first-child > li:first-child {
+  margin-top: 0;
+}
+.banner-text > :is(ul, ol):last-child > li:last-child {
+  margin-bottom: 0;
 }
 /* compact/retry banners carry raw text, not markdown: keep their lines. */
 .banner[data-kind="compact"] .banner-text,
@@ -2489,7 +2510,7 @@ button.action-target:hover {
   border: 1px solid var(--border);
   border-left: 3px solid var(--purple);
   background: color-mix(in srgb, var(--purple) 5%, transparent);
-  padding: 3px 10px;
+  padding: 6px 10px;
   border-radius: var(--radius);
 }
 .subagent-item.subagent-completed {
@@ -2522,7 +2543,6 @@ button.action-target:hover {
   cursor: pointer;
   font-size: 12px;
   user-select: none;
-  padding: 3px 0;
   min-width: 0;
 }
 .subagent-header:hover {
@@ -2599,7 +2619,7 @@ button.action-target:hover {
   border-color: var(--error);
 }
 .subagent-details {
-  padding: 4px 0 4px 18px;
+  padding: 4px 0 0 18px;
   font-size: 12px;
 }
 .subagent-events {
@@ -2609,6 +2629,23 @@ button.action-target:hover {
   color: var(--text-muted);
   font-style: italic;
 }
+.subagent-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  margin-bottom: 4px;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.subagent-pagination button:disabled {
+  opacity: 0.45;
+  cursor: default;
+  text-decoration: none;
+}
+.subagent-loading .btn-inline {
+  margin-inline-start: 6px;
+}
 .subagent-summary {
   color: var(--text-secondary);
   padding: 4px 8px;
@@ -2616,13 +2653,16 @@ button.action-target:hover {
   background: color-mix(in srgb, var(--success) 6%, transparent);
   border-radius: 2px;
 }
-.subagent-failed .subagent-summary,
-.subagent-rejected .subagent-summary {
+.subagent-failed > .subagent-details > .subagent-trace-page > .subagent-summary,
+.subagent-rejected > .subagent-details > .subagent-trace-page > .subagent-summary {
   border-left-color: var(--error);
   background: color-mix(in srgb, var(--error) 6%, transparent);
 }
-.subagent-paused .subagent-summary,
-.subagent-stopped .subagent-summary {
+.subagent-partial > .subagent-details > .subagent-trace-page > .subagent-summary {
+  border-left-color: var(--warning);
+}
+.subagent-paused > .subagent-details > .subagent-trace-page > .subagent-summary,
+.subagent-stopped > .subagent-details > .subagent-trace-page > .subagent-summary {
   border-left-color: var(--text-muted);
   background: transparent;
 }
@@ -2645,6 +2685,15 @@ button.action-target:hover {
 }
 .subagent-prompt p {
   margin: 2px 0;
+}
+/* The accent block owns its vertical inset, regardless of markdown shape. */
+:is(.subagent-prompt, .subagent-summary) > :first-child,
+:is(.subagent-prompt, .subagent-summary) > :is(ul, ol):first-child > li:first-child {
+  margin-block-start: 0;
+}
+:is(.subagent-prompt, .subagent-summary) > :last-child,
+:is(.subagent-prompt, .subagent-summary) > :is(ul, ol):last-child > li:last-child {
+  margin-block-end: 0;
 }
 .subagent-prompt code {
   font-size: 11px;
@@ -3836,13 +3885,13 @@ button.quote-bar-content:focus-visible {
 .system-status-panel {
   flex-shrink: 0;
   border-top: 1px solid var(--border);
-  padding: 8px 14px 10px;
+  padding: 10px 14px;
 }
 .quota-panel {
   max-height: 40vh;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 4px 10px 5px;
+  padding: 5px 10px;
   font-size: var(--fs-meta);
 }
 .quota-header {
@@ -3850,6 +3899,9 @@ button.quote-bar-content:focus-visible {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+  margin-bottom: 0;
+}
+.quota-header:has(+ .quota-list) {
   margin-bottom: 2px;
 }
 .quota-heading {
@@ -4015,6 +4067,9 @@ button.quote-bar-content:focus-visible {
 .quota-detail-reset,
 .quota-detail-meta {
   color: var(--text-muted);
+}
+.quota-group:last-child .quota-details {
+  margin-bottom: 0;
 }
 @media (hover: hover) and (pointer: fine) {
   .quota-row-toggle:hover,
@@ -4363,7 +4418,7 @@ button.quote-bar-content:focus-visible {
     font-size: 11.5px;
   }
   .subagent-item {
-    padding: 2px 6px;
+    padding: 5px 6px;
   }
   .subagent-details {
     padding-left: 8px;
@@ -6598,7 +6653,7 @@ button.quote-bar-content:focus-visible {
 .ap-session-foot {
   display: flex;
   align-items: center;
-  padding: 4px var(--ap-pad);
+  padding: 4px var(--ap-pad) 10px;
   border-top: 1px solid var(--border);
 }
 .ap-actions {
@@ -6895,9 +6950,9 @@ button.quote-bar-content:focus-visible {
     min-height: 40px;
     font-size: var(--fs-text);
   }
-  /* A Stop as big as a finger, in a line no taller than its text. */
+  /* A Stop as big as a finger, without extending below the card. */
   .ap-brief .panel-btn {
-    margin-block: -12px;
+    margin-block: -12px 0;
   }
   /* A finger's target, laid out as wide as the arrow, the arrow on the
      card's edge. */
@@ -6908,7 +6963,7 @@ button.quote-bar-content:focus-visible {
     padding-left: 10px;
   }
   .ap-session-foot {
-    padding-block: 0;
+    padding-block: 0 2px;
   }
   .ap-agent-actions {
     margin-right: -12px;
@@ -6916,6 +6971,9 @@ button.quote-bar-content:focus-visible {
   }
   .ap-session-head {
     padding-block: 2px;
+  }
+  .ap-brief {
+    padding-bottom: 2px;
   }
   .ap-session-name {
     padding: 8px 0;
@@ -7291,7 +7349,7 @@ button.quote-bar-content:focus-visible {
 }
 .session-stats-steps {
   margin: 0;
-  padding: 0 10px 0 30px;
+  padding: 0 10px 2px 30px;
 }
 .session-stats-steps > li {
   border-top: 1px solid var(--border);
