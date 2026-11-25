@@ -1,41 +1,63 @@
 /* ==========================================================================
    Agent Team — theme
-   One Dark palette, monospace throughout (matches VS Code's editor chrome,
-   which is where this UI usually lives).
+   White canvas or neutral charcoal, with QQ blue for interaction.
    ========================================================================== */
 
 :root {
-  /* Native controls follow it: a <select>'s option list is drawn by the
-     browser, light unless the page says it is dark. */
-  color-scheme: dark;
-  --bg-primary: #282c34;
-  --bg-secondary: #21252b;
-  --bg-tertiary: #1d1f23;
-  --bg-hover: rgba(255, 255, 255, 0.04);
-  --bg-active: rgba(82, 139, 255, 0.1);
-  --bg-elevated: #2c313a;
-  /* Contrast on the backgrounds above (WCAG): titles 9+, text 6+,
-     secondary 4.5+, muted 3+; the steps far enough apart to tell. */
-  --text-strong: #d7dae0;
-  --text-primary: #abb2bf;
-  --text-secondary: #959ba6;
-  --text-muted: #767d8a;
-  --border: #181a1f;
-  --border-strong: #363c47;
-  --accent: #528bff;
-  --accent-hover: #6da0ff;
-  --accent-soft: rgba(82, 139, 255, 0.14);
-  --success: #98c379;
-  --warning: #e5c07b;
-  --error: #e06c75;
-  --purple: #c678dd;
-  --radius: 8px;
+  color-scheme: light;
+  --bg-primary: #ffffff;
+  /* Match the first-paint theme-color in index.html. */
+  --bg-secondary: #f2f3f5;
+  --bg-tertiary: #f7f8fa;
+  --bg-elevated: #ffffff;
+  --text-strong: #171a20;
+  --text-primary: #252a32;
+  --text-body: #343b45;
+  --text-secondary: #47515e;
+  --text-muted: #596270;
+  --border: #dfe3e8;
+  --border-strong: #cbd2db;
+  /* Use accent-text for small text, not the indicator/focus colour. */
+  --accent: #007be8;
+  --accent-text: #005fae;
+  --accent-solid: #0068c4;
+  --accent-hover: #005ba9;
+  --on-solid: #ffffff;
+  --success: #24643e;
+  --warning: #765009;
+  --error: #a52b3c;
+  --purple: #694396;
+  --syntax-keyword: #9b3754;
+  --syntax-string: #215e50;
+  --syntax-literal: #005b9f;
+  --syntax-symbol: #604498;
+  --syntax-name: #795132;
+  --backdrop: rgb(30 40 56 / 28%);
+  --shadow-ink: #27364a;
+  --shadow-strength: 15%;
+  --photo-overlay: rgb(22 25 31 / 76%);
+  --on-photo: #ffffff;
+  --bg-hover: color-mix(in srgb, var(--text-primary) 5%, transparent);
+  --bg-active: color-mix(in srgb, var(--accent) 10%, transparent);
+  --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
+  --success-soft: color-mix(in srgb, var(--success) 10%, transparent);
+  --warning-soft: color-mix(in srgb, var(--warning) 10%, transparent);
+  --error-soft: color-mix(in srgb, var(--error) 10%, transparent);
+  --purple-soft: color-mix(in srgb, var(--purple) 10%, transparent);
+  --scrollbar-thumb: color-mix(in srgb, var(--text-muted) 32%, transparent);
+  --scrollbar-thumb-hover: color-mix(in srgb, var(--text-muted) 55%, transparent);
   --radius-sm: 5px;
+  --radius: 8px;
+  --radius-overlay: 12px;
+  --motion-quick: 120ms;
   /* Bundled (src/fonts): one font for Latin and Chinese, drawn to sit
      together, the same on every device. */
   --font-mono: "Sarasa Mono SC", "Cascadia Code", Consolas, "JetBrains Mono", Menlo, monospace;
   --font-ui: var(--font-mono);
-  --shadow-lg: 0 12px 40px rgba(0, 0, 0, 0.45);
+  --shadow-elevated: 0 6px 20px
+    color-mix(in srgb, var(--shadow-ink) var(--shadow-strength), transparent);
+  --shadow-small: 0 2px 8px
+    color-mix(in srgb, var(--shadow-ink) var(--shadow-strength), transparent);
   /* The lists' type: the sidebar, the side panels and the board. Names,
      their text, the details under them, tags and counts; phones take each a
      size up, the chat's 13px for text. */
@@ -43,6 +65,38 @@
   --fs-text: 12px;
   --fs-meta: 11px;
   --fs-tag: 10px;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-primary: #232323;
+  --bg-secondary: #1c1c1c;
+  --bg-tertiary: #1e1e1e;
+  --bg-elevated: #292929;
+  --text-strong: #f0f0f0;
+  --text-primary: #dfdfdf;
+  --text-body: #d1d1d1;
+  --text-secondary: #bcbcbc;
+  --text-muted: #a7a7a7;
+  --border: #373737;
+  --border-strong: #484848;
+  --accent: #4099f4;
+  --accent-text: #85bcfa;
+  --accent-solid: #5da8f7;
+  --accent-hover: #79b8fa;
+  --on-solid: #151515;
+  --success: #9bcca6;
+  --warning: #e6c183;
+  --error: #f49ca5;
+  --purple: #cbb0e9;
+  --syntax-keyword: #e9a4b8;
+  --syntax-string: #a4cdb4;
+  --syntax-literal: #96c3ef;
+  --syntax-symbol: #cbb4eb;
+  --syntax-name: #e0bb92;
+  --backdrop: rgb(14 14 14 / 54%);
+  --shadow-ink: #101010;
+  --shadow-strength: 42%;
 }
 
 @media (max-width: 768px), (max-height: 500px) {
@@ -141,8 +195,8 @@ button {
     border-color 0.12s;
 }
 .btn-primary {
-  background: var(--accent);
-  color: #fff;
+  background: var(--accent-solid);
+  color: var(--on-solid);
 }
 .btn-primary:hover {
   background: var(--accent-hover);
@@ -161,7 +215,7 @@ button {
 }
 .btn-danger {
   background: var(--error);
-  color: #fff;
+  color: var(--on-solid);
 }
 .btn-danger:hover {
   filter: brightness(1.1);
@@ -291,6 +345,10 @@ button {
   color: var(--text-primary);
   background: var(--bg-hover);
 }
+.sidebar-header button:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
 .sidebar-header .sidebar-debug {
   position: relative;
   opacity: 0.65;
@@ -315,8 +373,7 @@ button {
   padding: 0 12px 8px 16px;
   overflow: hidden;
   color: var(--text-secondary);
-  transform-origin: top;
-  animation: sidebar-debug-unfold 160ms ease-out;
+  animation: chrome-reveal var(--motion-quick) ease-out;
 }
 .sidebar-debug-action {
   position: relative;
@@ -377,21 +434,12 @@ button {
 .sidebar-debug-status-error {
   color: var(--error);
 }
-@keyframes sidebar-debug-unfold {
+@keyframes chrome-reveal {
   from {
-    opacity: 0;
-    transform: translateY(-4px);
-    clip-path: inset(0 0 100% 0);
+    opacity: 0.65;
   }
   to {
     opacity: 1;
-    transform: translateY(0);
-    clip-path: inset(0);
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .sidebar-debug-strip {
-    animation: none;
   }
 }
 
@@ -418,6 +466,10 @@ button {
   font-size: var(--fs-text);
   outline: none;
   font-family: inherit;
+}
+:where(.search-bar input, .dialog-field input, .bp-search)::placeholder {
+  color: var(--text-muted);
+  opacity: 1;
 }
 .search-bar input:focus {
   border-color: var(--accent);
@@ -448,7 +500,7 @@ button {
 .search-result-item {
   padding: 8px 14px;
   cursor: pointer;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
   margin: 0 6px;
 }
 .search-result-item:hover {
@@ -456,7 +508,7 @@ button {
 }
 .search-result-ws {
   font-size: var(--fs-meta);
-  color: var(--accent);
+  color: var(--accent-text);
   font-weight: 600;
   margin-bottom: 2px;
   overflow: hidden;
@@ -501,7 +553,7 @@ button {
   font-weight: 600;
   color: var(--text-primary);
   min-width: 0;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
 }
 .ws-group-header.active {
   background: var(--bg-active);
@@ -600,7 +652,7 @@ button {
   font-size: var(--fs-tag);
   font-weight: 500;
   background: var(--bg-tertiary);
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   padding: 0 6px;
   line-height: 15px;
 }
@@ -619,11 +671,11 @@ button {
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
   min-width: 0;
 }
 .task-item:hover {
-  --row-bg: color-mix(in srgb, #fff 4%, var(--bg-secondary));
+  --row-bg: color-mix(in srgb, var(--text-primary) 5%, var(--bg-secondary));
   background: var(--bg-hover);
 }
 .task-item.active {
@@ -729,9 +781,9 @@ button {
   min-width: 16px;
   height: 16px;
   padding: 0 5px;
-  border-radius: 8px;
-  background: var(--accent);
-  color: #fff;
+  border-radius: var(--radius-sm);
+  background: var(--accent-solid);
+  color: var(--on-solid);
   font-size: var(--fs-tag);
   font-weight: 600;
   line-height: 16px;
@@ -745,16 +797,16 @@ button {
   min-width: 18px;
   height: 18px;
   padding: 0 5px;
-  border-radius: 9px;
+  border-radius: var(--radius-sm);
   background: var(--accent-soft);
-  color: var(--accent-hover);
+  color: var(--accent-text);
   font-size: var(--fs-tag);
   font-weight: 600;
   line-height: 18px;
   text-align: center;
 }
 .attention-badge-your-turn {
-  background: rgba(229, 192, 123, 0.14);
+  background: var(--warning-soft);
   color: var(--warning);
 }
 .task-delete {
@@ -796,7 +848,7 @@ button {
   font-size: var(--fs-tag);
   padding: 0 6px;
   line-height: 15px;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   cursor: pointer;
   opacity: 0;
 }
@@ -808,8 +860,8 @@ button {
   color: var(--error);
   border-color: var(--error);
 }
-.task-item-archived {
-  opacity: 0.65;
+.task-item-archived .task-name {
+  color: var(--text-muted);
 }
 /* A group's archived sessions: one dim row under its live ones. */
 .ws-archive-toggle {
@@ -818,7 +870,7 @@ button {
   gap: 6px;
   margin: 1px 0 1px 4px;
   padding: 3px 8px 3px 10px;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
   font-size: var(--fs-meta);
   color: var(--text-muted);
   cursor: pointer;
@@ -841,7 +893,7 @@ button {
   color: var(--text-secondary);
   background: none;
   border: 1px solid var(--border-strong);
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   cursor: pointer;
   opacity: 0;
 }
@@ -850,7 +902,7 @@ button {
   opacity: 1;
 }
 .ws-group-pill:hover {
-  color: var(--accent);
+  color: var(--accent-text);
   border-color: var(--accent);
 }
 /* Touch has no hover: the group's actions show, the open project's × too;
@@ -871,10 +923,6 @@ button {
     visibility: hidden;
   }
 }
-.task-item-archived:hover,
-.task-item-archived.active {
-  opacity: 1;
-}
 
 /* Path autocomplete (new workspace dialog). In normal flow so it pushes
    the dialog buttons down instead of covering them. */
@@ -887,7 +935,7 @@ button {
   overflow-y: auto;
   background: var(--bg-tertiary);
   border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
 }
 .dir-suggest-item {
   padding: 5px 10px;
@@ -951,7 +999,7 @@ button {
   color: var(--text-secondary);
   background: var(--bg-primary);
   border: 1px solid var(--border);
-  border-radius: 14px;
+  border-radius: var(--radius-sm);
   cursor: pointer;
 }
 .agents-chip:hover,
@@ -1015,9 +1063,9 @@ button {
   max-width: 50%;
   font-family: var(--font-mono);
 }
-.ws-info-icon {
-  flex-shrink: 0;
-  font-size: 12px;
+.ws-info-item .icon {
+  width: 12px;
+  height: 12px;
 }
 .ws-info-branch {
   flex-shrink: 0;
@@ -1042,7 +1090,7 @@ button {
   font-size: 10px;
   line-height: 14px;
   padding: 0 5px;
-  border-radius: 7px;
+  border-radius: var(--radius-sm);
   background: var(--bg-tertiary);
   color: var(--text-muted);
 }
@@ -1050,7 +1098,7 @@ button {
   color: var(--warning);
 }
 .git-ahead {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .git-behind {
   color: var(--error);
@@ -1083,7 +1131,7 @@ button {
   font-size: 10px;
   line-height: 14px;
   padding: 0 6px;
-  border-radius: 7px;
+  border-radius: var(--radius-sm);
   background: var(--bg-tertiary);
   color: var(--text-muted);
 }
@@ -1133,15 +1181,15 @@ button {
   gap: 12px;
   margin-top: 8px;
   padding: 6px 10px;
-  border-radius: var(--radius-sm);
-  background: rgba(229, 192, 123, 0.08);
-  border: 1px solid rgba(229, 192, 123, 0.25);
+  border-radius: var(--radius);
+  background: var(--warning-soft);
+  border: 1px solid color-mix(in srgb, var(--warning) 25%, transparent);
   color: var(--warning);
   font-size: 12px;
 }
 .archived-banner .btn-inline {
   color: var(--warning);
-  border: 1px solid rgba(229, 192, 123, 0.4);
+  border: 1px solid color-mix(in srgb, var(--warning) 40%, transparent);
   padding: 2px 10px;
 }
 
@@ -1159,8 +1207,8 @@ button {
   width: 32px;
   height: 32px;
   border-radius: 50%;
-  background: var(--accent);
-  color: #fff;
+  background: var(--accent-solid);
+  color: var(--on-solid);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1196,7 +1244,7 @@ button {
 }
 @keyframes highlight-fade {
   0% {
-    background: rgba(82, 139, 255, 0.22);
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
   }
   100% {
     background: transparent;
@@ -1223,7 +1271,7 @@ button {
   font-weight: 600;
 }
 .user-author {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .message-model,
 .message-time,
@@ -1276,11 +1324,6 @@ button {
   height: 5px;
   vertical-align: middle;
 }
-@media (prefers-reduced-motion: reduce) {
-  .delivery-inline .streaming-dot {
-    animation: none;
-  }
-}
 .compact-header {
   display: flex;
   align-items: center;
@@ -1304,7 +1347,7 @@ button {
   font-size: 10.5px;
   line-height: 16px;
   padding: 0 7px;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   color: var(--text-muted);
   background: var(--bg-tertiary);
   border: 1px solid var(--border);
@@ -1347,7 +1390,7 @@ button {
   font-size: 12px;
 }
 .turn-activity {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 /* Reserve the chip row the completed thinking item will show. */
 .live-thinking > .event-row {
@@ -1365,6 +1408,7 @@ button {
 
 .message-content {
   position: relative;
+  color: var(--text-body);
   word-break: break-word;
   overflow-wrap: anywhere;
   font-size: 13px;
@@ -1412,7 +1456,7 @@ button {
   position: relative;
   background: var(--bg-tertiary);
   border: 1px solid var(--border);
-  border-radius: var(--radius);
+  border-radius: var(--radius-sm);
   padding: 10px 12px;
   margin: 8px 0;
   overflow-x: auto;
@@ -1559,7 +1603,7 @@ span.katex-display {
   font-weight: 600;
 }
 .message-content a {
-  color: var(--accent);
+  color: var(--accent-text);
   text-decoration: none;
 }
 .message-content a:hover {
@@ -1598,11 +1642,11 @@ span.katex-display {
 }
 @media (hover: none) {
   .btn-quote {
-    opacity: 0.6;
+    opacity: 1;
   }
 }
 .btn-quote:hover {
-  color: var(--accent);
+  color: var(--accent-text);
   border-color: var(--accent);
 }
 
@@ -1666,7 +1710,7 @@ span.katex-display {
   cursor: pointer;
 }
 .trace-collapse:hover {
-  color: var(--text);
+  color: var(--text-primary);
   background: var(--bg-elevated);
 }
 .trace-collapse:focus-visible {
@@ -1714,17 +1758,17 @@ span.katex-display {
 .step-tools[data-fade-end] {
   mask-image: linear-gradient(
     to right,
-    var(--tool-fade-start, #000),
-    #000 12px,
-    #000 calc(100% - 12px),
-    var(--tool-fade-end, #000)
+    var(--tool-fade-start, currentColor),
+    currentColor 12px,
+    currentColor calc(100% - 12px),
+    var(--tool-fade-end, currentColor)
   );
 }
 .step-tools[data-fade-start] {
-  --tool-fade-start: #0005;
+  --tool-fade-start: color-mix(in srgb, currentColor 33%, transparent);
 }
 .step-tools[data-fade-end] {
-  --tool-fade-end: #0005;
+  --tool-fade-end: color-mix(in srgb, currentColor 33%, transparent);
 }
 .step-tools-more {
   font-size: 10px;
@@ -1778,7 +1822,7 @@ span.katex-display {
   font-weight: 600;
   line-height: 16px;
   padding: 0 7px;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   letter-spacing: 0.2px;
   background: var(--bg-tertiary);
   color: var(--text-secondary);
@@ -1797,23 +1841,23 @@ span.katex-display {
 }
 .chip-tool,
 .chip-panel {
-  color: var(--accent);
+  color: var(--accent-text);
   background: var(--accent-soft);
   border-color: transparent;
 }
 .chip-thinking {
   color: var(--warning);
-  background: rgba(229, 192, 123, 0.12);
+  background: var(--warning-soft);
   border-color: transparent;
 }
 .chip-tool_result {
   color: var(--success);
-  background: rgba(152, 195, 121, 0.12);
+  background: var(--success-soft);
   border-color: transparent;
 }
 .chip-error {
   color: var(--error);
-  background: rgba(224, 108, 117, 0.12);
+  background: var(--error-soft);
   border-color: transparent;
 }
 .chip-text {
@@ -1821,7 +1865,7 @@ span.katex-display {
 }
 .chip-schedule {
   color: var(--purple);
-  background: rgba(198, 120, 221, 0.12);
+  background: var(--purple-soft);
   border-color: transparent;
 }
 /* A call's path or pattern: whole, in a block under its row like a
@@ -1831,7 +1875,7 @@ span.katex-display {
   padding: 8px 10px;
   background: var(--bg-tertiary);
   border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
   font-size: 12px;
   color: var(--text-secondary);
   white-space: pre-wrap;
@@ -1936,7 +1980,7 @@ span.katex-display {
   gap: 8px;
   margin: 5px 0;
   padding: 5px 10px;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
   font-size: 12px;
   border: 1px solid var(--border);
   background: var(--bg-secondary);
@@ -1978,22 +2022,22 @@ span.katex-display {
 }
 .banner-compact {
   color: var(--warning);
-  border-color: rgba(229, 192, 123, 0.3);
-  background: rgba(229, 192, 123, 0.06);
+  border-color: color-mix(in srgb, var(--warning) 30%, transparent);
+  background: color-mix(in srgb, var(--warning) 6%, transparent);
 }
 .banner-compact .banner-icon {
-  background: rgba(229, 192, 123, 0.2);
+  background: color-mix(in srgb, var(--warning) 20%, transparent);
   color: var(--warning);
 }
 .banner-retry,
 .banner-warning {
   color: var(--warning);
-  border-color: rgba(229, 192, 123, 0.3);
-  background: rgba(229, 192, 123, 0.06);
+  border-color: color-mix(in srgb, var(--warning) 30%, transparent);
+  background: color-mix(in srgb, var(--warning) 6%, transparent);
 }
 .banner-retry .banner-icon,
 .banner-warning .banner-icon {
-  background: rgba(229, 192, 123, 0.2);
+  background: color-mix(in srgb, var(--warning) 20%, transparent);
   color: var(--warning);
 }
 .banner-retry .banner-icon {
@@ -2001,11 +2045,11 @@ span.katex-display {
 }
 .banner-error {
   color: var(--error);
-  border-color: rgba(224, 108, 117, 0.35);
-  background: rgba(224, 108, 117, 0.06);
+  border-color: color-mix(in srgb, var(--error) 35%, transparent);
+  background: color-mix(in srgb, var(--error) 6%, transparent);
 }
 .banner-error .banner-icon {
-  background: rgba(224, 108, 117, 0.2);
+  background: color-mix(in srgb, var(--error) 20%, transparent);
   color: var(--error);
 }
 .banner-error .banner-label {
@@ -2018,8 +2062,8 @@ span.katex-display {
 .banner-schedule,
 .banner-skill {
   color: var(--text-primary);
-  border-color: rgba(198, 120, 221, 0.35);
-  background: rgba(198, 120, 221, 0.06);
+  border-color: color-mix(in srgb, var(--purple) 35%, transparent);
+  background: color-mix(in srgb, var(--purple) 6%, transparent);
 }
 .banner-wakeup .banner-icon,
 .banner-schedule .banner-icon,
@@ -2033,12 +2077,12 @@ span.katex-display {
 /* The panel's actions: a session started, a message sent, a report. */
 .banner-action {
   color: var(--text-primary);
-  border-color: rgba(82, 139, 255, 0.35);
-  background: rgba(82, 139, 255, 0.06);
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
 }
 .banner-action .banner-icon {
   background: transparent;
-  color: var(--accent);
+  color: var(--accent-text);
   font-size: 11px;
 }
 .action-target {
@@ -2059,7 +2103,7 @@ button.action-target {
   cursor: pointer;
 }
 button.action-target:hover {
-  color: var(--accent);
+  color: var(--accent-text);
   text-decoration: underline;
 }
 .action-error {
@@ -2076,14 +2120,14 @@ button.action-target:hover {
   white-space: pre-wrap;
 }
 .banner-action.banner-failed {
-  border-color: rgba(224, 108, 117, 0.35);
-  background: rgba(224, 108, 117, 0.06);
+  border-color: color-mix(in srgb, var(--error) 35%, transparent);
+  background: color-mix(in srgb, var(--error) 6%, transparent);
 }
 .banner-action.banner-failed .banner-icon {
   color: var(--error);
 }
 .banner-action .banner-label {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .banner-action.banner-failed .banner-label {
   color: var(--error);
@@ -2151,17 +2195,17 @@ button.action-target:hover {
   margin: 6px 0;
   border: 1px solid var(--border);
   border-left: 3px solid var(--purple);
-  background: rgba(198, 120, 221, 0.05);
+  background: color-mix(in srgb, var(--purple) 5%, transparent);
   padding: 3px 10px;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
 }
 .subagent-item.subagent-completed {
   border-left-color: var(--success);
-  background: rgba(152, 195, 121, 0.04);
+  background: color-mix(in srgb, var(--success) 4%, transparent);
 }
 .subagent-item.subagent-failed {
   border-left-color: var(--error);
-  background: rgba(224, 108, 117, 0.04);
+  background: color-mix(in srgb, var(--error) 4%, transparent);
 }
 .subagent-item.subagent-stopped {
   border-left-color: var(--text-muted);
@@ -2245,7 +2289,7 @@ button.action-target:hover {
   cursor: pointer;
 }
 .btn-cancel-subagent:hover {
-  background: rgba(224, 108, 117, 0.12);
+  background: var(--error-soft);
   border-color: var(--error);
 }
 .subagent-details {
@@ -2263,12 +2307,12 @@ button.action-target:hover {
   color: var(--text-secondary);
   padding: 4px 8px;
   border-left: 2px solid var(--success);
-  background: rgba(152, 195, 121, 0.06);
+  background: color-mix(in srgb, var(--success) 6%, transparent);
   border-radius: 2px;
 }
 .subagent-failed .subagent-summary {
   border-left-color: var(--error);
-  background: rgba(224, 108, 117, 0.06);
+  background: color-mix(in srgb, var(--error) 6%, transparent);
 }
 .subagent-stopped .subagent-summary {
   border-left-color: var(--text-muted);
@@ -2286,7 +2330,7 @@ button.action-target:hover {
   padding: 6px 10px;
   margin-bottom: 8px;
   border-left: 2px solid var(--purple);
-  background: rgba(198, 120, 221, 0.06);
+  background: color-mix(in srgb, var(--purple) 6%, transparent);
   border-radius: 2px;
   color: var(--text-primary);
   font-size: 12px;
@@ -2337,9 +2381,9 @@ button.action-target:hover {
 .mention-pill {
   display: inline-block;
   padding: 0 7px;
-  border-radius: 10px;
-  background: var(--accent);
-  color: #fff;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: var(--text-primary);
   font-size: 12px;
   font-weight: 600;
   margin-right: 4px;
@@ -2431,7 +2475,7 @@ button.action-target:hover {
   display: flex;
   align-items: baseline;
   gap: 6px;
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .extension-notice.warning {
   color: var(--warning);
@@ -2488,10 +2532,10 @@ button.action-target:hover {
   text-overflow: ellipsis;
 }
 .input-row button {
-  background: var(--accent);
-  color: #fff;
+  background: var(--accent-solid);
+  color: var(--on-solid);
   border: none;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   padding: 0 16px;
   height: 34px;
   font-size: 13px;
@@ -2529,9 +2573,9 @@ button.action-target:hover {
   flex: none;
 }
 .stop-count {
-  border-radius: 10px;
+  border-radius: var(--radius-sm);
   padding: 1px 4px;
-  background: rgba(0, 0, 0, 0.28);
+  background: color-mix(in srgb, currentColor 14%, transparent);
   font-size: 11px;
   line-height: 14px;
   font-variant-numeric: tabular-nums;
@@ -2555,9 +2599,10 @@ button.action-target:hover {
   overscroll-behavior: contain;
   padding: 4px;
   border: 1px solid var(--border-strong);
-  border-radius: 10px;
-  background: var(--bg-secondary);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+  border-radius: var(--radius-overlay);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-elevated);
+  animation: chrome-reveal var(--motion-quick) ease-out;
 }
 .input-row .stop-actions button {
   display: block;
@@ -2598,7 +2643,7 @@ button.action-target:hover {
   display: flex;
   align-items: center;
   justify-content: center;
-  border-radius: 8px !important;
+  border-radius: var(--radius-sm) !important;
 }
 .btn-attach:hover {
   background: var(--bg-hover) !important;
@@ -2612,13 +2657,13 @@ button.action-target:hover {
   z-index: 1000;
   max-width: 420px;
   padding: 10px 14px;
-  border-radius: var(--radius);
+  border-radius: var(--radius-overlay);
   border: 1px solid var(--border-strong);
   background: var(--bg-secondary);
   color: var(--text-primary);
   font-size: 12px;
   cursor: pointer;
-  box-shadow: var(--shadow-lg);
+  box-shadow: var(--shadow-elevated);
   word-break: break-all;
 }
 .error-toast {
@@ -2628,13 +2673,13 @@ button.action-target:hover {
   z-index: 1000;
   max-width: 420px;
   padding: 10px 14px;
-  border-radius: var(--radius);
-  border: 1px solid rgba(224, 108, 117, 0.5);
+  border-radius: var(--radius-overlay);
+  border: 1px solid color-mix(in srgb, var(--error) 50%, transparent);
   background: var(--bg-secondary);
   color: var(--error);
   font-size: 12px;
   cursor: pointer;
-  box-shadow: var(--shadow-lg);
+  box-shadow: var(--shadow-elevated);
 }
 
 .image-preview-strip {
@@ -2668,8 +2713,8 @@ button.action-target:hover {
   padding: 0 !important;
   font-size: 14px !important;
   line-height: 1;
-  background: rgba(0, 0, 0, 0.6) !important;
-  color: #fff !important;
+  background: var(--photo-overlay) !important;
+  color: var(--on-photo) !important;
   border: none !important;
   border-radius: 50% !important;
   display: flex;
@@ -2701,13 +2746,13 @@ button.action-target:hover {
 /* Command / mention popups */
 .command-popup,
 .mention-popup {
-  background: var(--bg-secondary);
+  background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
-  border-radius: var(--radius);
+  border-radius: var(--radius-overlay);
   margin-bottom: 8px;
   max-height: 260px;
   overflow-y: auto;
-  box-shadow: var(--shadow-lg);
+  box-shadow: var(--shadow-elevated);
 }
 .mention-popup {
   max-height: 180px;
@@ -2735,7 +2780,7 @@ button.action-target:hover {
 }
 .command-hint {
   font-size: 11px;
-  color: var(--accent-hover);
+  color: var(--accent-text);
   flex-shrink: 0;
   font-family: var(--font-mono);
 }
@@ -2749,13 +2794,10 @@ button.action-target:hover {
 }
 .command-source {
   flex-shrink: 0;
-  padding: 1px 5px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
+  padding: 2px 6px;
   color: var(--text-muted);
-  font-size: 9px;
+  font-size: var(--fs-meta);
   line-height: 14px;
-  text-transform: uppercase;
 }
 .mention-name {
   font-size: 13px;
@@ -2880,7 +2922,7 @@ button.quote-bar-content:focus-visible {
   gap: 4px;
   font-size: 10px;
   padding: 0 6px;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   border: 1px dashed var(--warning);
   color: var(--warning);
   line-height: 15px;
@@ -2904,7 +2946,7 @@ button.quote-bar-content:focus-visible {
 .dialog-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.5);
+  background: var(--backdrop);
   backdrop-filter: blur(2px);
   display: flex;
   align-items: center;
@@ -2912,17 +2954,28 @@ button.quote-bar-content:focus-visible {
   z-index: 100;
 }
 .dialog {
-  background: var(--bg-secondary);
+  background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
-  border-radius: 12px;
+  border-radius: var(--radius-overlay);
   padding: 22px;
   min-width: min(360px, calc(100vw - 24px));
   max-width: min(520px, calc(100vw - 24px));
-  box-shadow: var(--shadow-lg);
+  box-shadow: var(--shadow-elevated);
   /* The path autocomplete grows the dialog; scroll instead of overflowing
      the viewport on small screens. */
   max-height: calc(100dvh - 24px);
   overflow-y: auto;
+  animation: dialog-reveal var(--motion-quick) ease-out;
+}
+@keyframes dialog-reveal {
+  from {
+    opacity: 0.85;
+    transform: scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
 }
 .dialog-confirm {
   max-width: 420px;
@@ -2991,7 +3044,7 @@ button.quote-bar-content:focus-visible {
   cursor: pointer;
 }
 .codex-auth-hint:hover {
-  color: var(--accent);
+  color: var(--accent-text);
   text-decoration: underline;
 }
 .codex-cmd-box {
@@ -3026,7 +3079,7 @@ button.quote-bar-content:focus-visible {
   color: var(--text-secondary);
 }
 .codex-auth-status.authenticated {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .preset-grid {
   display: grid;
@@ -3076,10 +3129,8 @@ button.quote-bar-content:focus-visible {
   margin-bottom: 2px;
 }
 .quota-heading {
-  font-size: var(--fs-tag);
+  font-size: var(--fs-meta);
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.4px;
   color: var(--text-muted);
 }
 .quota-refresh {
@@ -3177,9 +3228,6 @@ button.quote-bar-content:focus-visible {
   gap: 3px;
   min-width: 0;
 }
-.quota-group-stale .quota-metric {
-  opacity: 0.75;
-}
 .quota-sep {
   color: var(--text-muted);
   margin-inline-end: 1px;
@@ -3239,6 +3287,7 @@ button.quote-bar-content:focus-visible {
   font-size: var(--fs-tag);
   color: var(--text-secondary);
   overflow-wrap: anywhere;
+  animation: chrome-reveal var(--motion-quick) ease-out;
 }
 .quota-detail-status {
   color: var(--error);
@@ -3328,7 +3377,6 @@ button.quote-bar-content:focus-visible {
   display: block;
   height: 100%;
   border-radius: 3px;
-  transition: width 0.5s ease;
 }
 .status-pct {
   font-size: var(--fs-tag);
@@ -3346,13 +3394,13 @@ button.quote-bar-content:focus-visible {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.1);
+  background: var(--scrollbar-thumb);
   border-radius: 4px;
   border: 2px solid transparent;
   background-clip: padding-box;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.2);
+  background: var(--scrollbar-thumb-hover);
   background-clip: padding-box;
 }
 
@@ -3368,6 +3416,11 @@ button.quote-bar-content:focus-visible {
   cursor: pointer;
   padding: 0 8px 0 0;
   flex-shrink: 0;
+}
+.mobile-menu-btn > .icon {
+  width: 18px;
+  height: 18px;
+  vertical-align: middle;
 }
 .mobile-menu-btn > .attention-badge {
   position: absolute;
@@ -3444,14 +3497,14 @@ button.quote-bar-content:focus-visible {
     z-index: 100;
     width: 280px !important;
     transform: translateX(-100%);
-    transition: transform 0.2s ease;
     box-shadow: none;
     /* The status panel's own bottom padding counts toward the home bar's. */
     padding-bottom: max(0px, calc(env(safe-area-inset-bottom, 0px) - 10px));
   }
   .sidebar.sidebar-open {
     transform: translateX(0);
-    box-shadow: 4px 0 20px rgba(0, 0, 0, 0.4);
+    box-shadow: var(--shadow-elevated);
+    animation: chrome-reveal var(--motion-quick) ease-out;
   }
   /* ?debug=1 may open the strip before the drawer is first revealed. */
   .sidebar:not(.sidebar-open) .sidebar-debug-strip {
@@ -3465,9 +3518,9 @@ button.quote-bar-content:focus-visible {
     right: 0;
     height: var(--app-height, 100%);
     z-index: 99;
-    background: rgba(0, 0, 0, 0.4);
+    background: var(--backdrop);
   }
-  /* Over the drawer as it slides away, too. */
+  /* Keep the second tap from reaching controls the drawer just uncovered. */
   .sidebar-overlay.closing {
     z-index: 101;
     background: transparent;
@@ -3646,7 +3699,6 @@ button.quote-bar-content:focus-visible {
   }
   .input-row .chat-input::placeholder {
     font-size: 14px;
-    opacity: 0.6;
   }
   .input-row > button,
   .input-row .btn-abort {
@@ -3677,6 +3729,7 @@ button.quote-bar-content:focus-visible {
   .input-row .composer-stop .btn-abort {
     width: auto;
     padding: 0 6px;
+    /* The count widens the 34px circular control; keep the same end caps. */
     border-radius: 17px;
   }
   .command-popup,
@@ -3720,9 +3773,9 @@ button.quote-bar-content:focus-visible {
   font-size: var(--fs-tag);
   font-weight: 400;
   line-height: 15px;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   color: var(--warning);
-  background: rgba(229, 192, 123, 0.14);
+  background: var(--warning-soft);
 }
 .avatar-from {
   display: flex;
@@ -3771,7 +3824,7 @@ button.quote-bar-content:focus-visible {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: rgba(0, 0, 0, 0.5);
+  background: var(--backdrop);
   backdrop-filter: blur(2px);
 }
 .board-page:focus {
@@ -3785,8 +3838,8 @@ button.quote-bar-content:focus-visible {
   overflow: hidden;
   background: var(--bg-primary);
   border: 1px solid var(--border-strong);
-  border-radius: var(--radius);
-  box-shadow: var(--shadow-lg);
+  border-radius: var(--radius-overlay);
+  box-shadow: var(--shadow-elevated);
   font-size: var(--fs-text);
   /* Paths, URLs and identifiers break rather than run out of their box. */
   overflow-wrap: anywhere;
@@ -3997,7 +4050,7 @@ button.quote-bar-content:focus-visible {
   color: var(--text-secondary);
   background: none;
   border: 1px solid var(--border-strong);
-  border-radius: 11px;
+  border-radius: var(--radius-sm);
   white-space: nowrap;
   cursor: pointer;
 }
@@ -4051,9 +4104,9 @@ button.quote-bar-content:focus-visible {
   margin-bottom: 8px;
   padding: 6px 10px;
   color: var(--error);
-  border: 1px solid rgba(224, 108, 117, 0.35);
-  border-radius: var(--radius-sm);
-  background: rgba(224, 108, 117, 0.08);
+  border: 1px solid color-mix(in srgb, var(--error) 35%, transparent);
+  border-radius: var(--radius);
+  background: var(--error-soft);
 }
 .bp-group + .bp-group {
   margin-top: 18px;
@@ -4082,7 +4135,7 @@ button.quote-bar-content:focus-visible {
   color: var(--text-primary);
   background: var(--bg-secondary);
   border: 1px solid var(--border-strong);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
   cursor: pointer;
 }
 .bp-card:hover {
@@ -4173,7 +4226,7 @@ button.quote-bar-content:focus-visible {
   padding: 0 6px;
   font-size: var(--fs-tag);
   line-height: 15px;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   white-space: nowrap;
 }
 .bp-pill {
@@ -4181,16 +4234,16 @@ button.quote-bar-content:focus-visible {
   background: var(--bg-tertiary);
 }
 .bp-pill.st-active {
-  color: var(--accent);
+  color: var(--accent-text);
   background: var(--accent-soft);
 }
 .bp-pill.st-later {
   color: var(--warning);
-  background: rgba(229, 192, 123, 0.12);
+  background: var(--warning-soft);
 }
 .bp-pill.st-done {
   color: var(--success);
-  background: rgba(152, 195, 121, 0.12);
+  background: var(--success-soft);
 }
 /* Priority is words, not a colour: red belongs to "blocked". */
 .bp-prio {
@@ -4206,23 +4259,23 @@ button.quote-bar-content:focus-visible {
 }
 .bp-decide {
   color: var(--warning);
-  background: rgba(229, 192, 123, 0.12);
+  background: var(--warning-soft);
 }
 .bp-stage.stage-ready {
   color: var(--success);
-  background: rgba(152, 195, 121, 0.12);
+  background: var(--success-soft);
 }
 .bp-stage.stage-blocked {
   color: var(--error);
-  background: rgba(224, 108, 117, 0.1);
+  background: var(--error-soft);
 }
 .bp-stage.stage-in-progress {
-  color: var(--accent);
+  color: var(--accent-text);
   background: var(--accent-soft);
 }
 .bp-stage.stage-review {
   color: var(--purple);
-  background: rgba(198, 120, 221, 0.12);
+  background: var(--purple-soft);
 }
 .bp-live {
   display: inline-flex;
@@ -4292,7 +4345,7 @@ button.quote-bar-content:focus-visible {
   background: var(--bg-secondary);
   border: 1px solid var(--border-strong);
   border-left: 3px solid var(--border-strong);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
   cursor: pointer;
   transition: opacity 0.12s;
 }
@@ -4329,7 +4382,7 @@ button.quote-bar-content:focus-visible {
 .bp-hidden {
   padding: 0 5px;
   border: 1px dashed var(--border-strong);
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   font-size: var(--fs-tag);
 }
 .bp-node-meta {
@@ -4368,13 +4421,13 @@ button.quote-bar-content:focus-visible {
   font: inherit;
   font-size: var(--fs-meta);
   color: var(--purple);
-  background: rgba(198, 120, 221, 0.1);
-  border: 1px solid rgba(198, 120, 221, 0.35);
+  background: var(--purple-soft);
+  border: 1px solid color-mix(in srgb, var(--purple) 35%, transparent);
   border-radius: var(--radius-sm);
   cursor: pointer;
 }
 .bp-ask:hover {
-  background: rgba(198, 120, 221, 0.18);
+  background: color-mix(in srgb, var(--purple) 18%, transparent);
 }
 .bp-detail-title {
   margin: 12px 0 10px;
@@ -4401,7 +4454,7 @@ button.quote-bar-content:focus-visible {
   line-height: 1.6;
   color: var(--warning);
   border-left: 2px solid var(--warning);
-  background: rgba(229, 192, 123, 0.06);
+  background: color-mix(in srgb, var(--warning) 6%, transparent);
 }
 /* Room between sections and between lines: the details are read, not
    scanned. */
@@ -4443,7 +4496,7 @@ button.quote-bar-content:focus-visible {
   color: var(--text-secondary);
   background: var(--bg-tertiary);
   border: 1px solid var(--border-strong);
-  border-radius: 10px;
+  border-radius: var(--radius-sm);
   cursor: pointer;
   overflow: hidden;
   white-space: nowrap;
@@ -4458,7 +4511,7 @@ button.quote-bar-content:focus-visible {
 }
 .bp-ref.blocking {
   color: var(--error);
-  border-color: rgba(224, 108, 117, 0.45);
+  border-color: color-mix(in srgb, var(--error) 45%, transparent);
 }
 .bp-ref.missing {
   font-style: italic;
@@ -4501,7 +4554,7 @@ button.quote-bar-content:focus-visible {
   max-width: 50%;
 }
 .task-doing .bp-task-mark {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .task-review .bp-task-mark {
   color: var(--purple);
@@ -4564,16 +4617,16 @@ button.quote-bar-content:focus-visible {
 /* Evidence by its colour: a letter on a filter, a tinted badge on an issue. */
 .ev-R {
   --ev: var(--success);
-  --ev-bg: rgba(152, 195, 121, 0.14);
+  --ev-bg: color-mix(in srgb, var(--success) 14%, transparent);
 }
 .ev-V {
-  --ev: var(--accent);
+  --ev: var(--accent-text);
   --ev-bg: var(--accent-soft);
 }
 .ev-H,
 .ev-C {
   --ev: var(--warning);
-  --ev-bg: rgba(229, 192, 123, 0.14);
+  --ev-bg: color-mix(in srgb, var(--warning) 14%, transparent);
 }
 .ev-S {
   --ev: var(--text-secondary);
@@ -4593,7 +4646,7 @@ button.quote-bar-content:focus-visible {
   padding: 0 6px;
   font-size: var(--fs-tag);
   line-height: 16px;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   white-space: nowrap;
 }
 .bi-evidence {
@@ -4639,7 +4692,7 @@ button.quote-bar-content:focus-visible {
   color: var(--text-primary);
   background: var(--bg-secondary);
   border: 1px solid var(--border-strong);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
   cursor: pointer;
 }
 .bi-row:hover {
@@ -4672,12 +4725,12 @@ button.quote-bar-content:focus-visible {
   background: var(--bg-tertiary);
 }
 .bp-pill.is-open {
-  color: var(--accent);
+  color: var(--accent-text);
   background: var(--accent-soft);
 }
 .bp-pill.is-decision {
   color: var(--warning);
-  background: rgba(229, 192, 123, 0.12);
+  background: var(--warning-soft);
 }
 .bi-count {
   color: var(--text-secondary);
@@ -4727,7 +4780,7 @@ button.quote-bar-content:focus-visible {
   font: inherit;
   font-family: var(--font-mono);
   font-size: 0.92em;
-  color: var(--accent);
+  color: var(--accent-text);
   background: none;
   border: none;
   text-decoration: underline dotted;
@@ -4827,9 +4880,9 @@ button.quote-bar-content:focus-visible {
   padding: 6px 10px;
   font-size: var(--fs-meta);
   color: var(--warning);
-  border: 1px solid rgba(229, 192, 123, 0.35);
-  border-radius: var(--radius-sm);
-  background: rgba(229, 192, 123, 0.08);
+  border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
+  border-radius: var(--radius);
+  background: var(--warning-soft);
 }
 .bn-body {
   flex: 1;
@@ -4855,7 +4908,7 @@ button.quote-bar-content:focus-visible {
     bottom: 0;
     z-index: 3;
     width: min(440px, 88%);
-    box-shadow: var(--shadow-lg);
+    box-shadow: var(--shadow-elevated);
   }
 }
 
@@ -4935,7 +4988,6 @@ button.quote-bar-content:focus-visible {
     height: 28px;
     padding: 0 11px;
     border: 1px solid var(--border-strong);
-    border-radius: 14px;
   }
   .bp-area.active {
     border-color: transparent;
@@ -5057,12 +5109,12 @@ button.quote-bar-content:focus-visible {
   font-size: 9px;
   font-weight: 600;
   line-height: 13px;
-  color: var(--accent);
+  color: var(--accent-text);
   /* Solid, ringed in the rail's colour: the icon it sits on does not show
      through. */
-  background: color-mix(in srgb, var(--accent) 22%, var(--bg-secondary));
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-secondary));
   box-shadow: 0 0 0 2px var(--bg-secondary);
-  border-radius: 7px;
+  border-radius: var(--radius-sm);
 }
 .side-panel {
   display: flex;
@@ -5087,7 +5139,7 @@ button.quote-bar-content:focus-visible {
   bottom: 0;
   right: 44px;
   z-index: 40;
-  box-shadow: -12px 0 32px rgba(0, 0, 0, 0.35);
+  box-shadow: var(--shadow-elevated);
 }
 .side-panel-resize {
   position: absolute;
@@ -5201,7 +5253,7 @@ button.quote-bar-content:focus-visible {
 }
 .file-ref:hover,
 .file-ref:focus-visible {
-  color: var(--accent-hover);
+  color: var(--accent-text);
   text-decoration: underline;
   text-underline-offset: 3px;
 }
@@ -5221,8 +5273,8 @@ button.quote-bar-content:focus-visible {
   z-index: 2;
   background: var(--bg-elevated);
   border-color: var(--border);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
-  color: var(--accent);
+  box-shadow: var(--shadow-small);
+  color: var(--accent-text);
 }
 .fp-roots {
   flex: 0 1 auto;
@@ -5331,12 +5383,6 @@ button.quote-bar-content:focus-visible {
   color: var(--text-muted);
   user-select: none;
 }
-/* Over highlight.js's theme, which paints .hljs its own darker colour: a
-   box as wide as the longest line in a file, the whole width in a diff. */
-.code-text.hljs,
-.diff-inner.hljs {
-  background: none;
-}
 .code-text {
   margin: 0;
   padding: 0 16px 0 4px;
@@ -5415,7 +5461,7 @@ button.quote-bar-content:focus-visible {
   height: 16px;
 }
 .fp-toggle.on {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 /* A branch's changes against its base: the files, then a file's diff. */
@@ -5515,32 +5561,100 @@ button.quote-bar-content:focus-visible {
   padding-right: 16px;
 }
 .diff-add {
-  background: rgba(152, 195, 121, 0.12);
+  --diff-bg: color-mix(in srgb, var(--success) 10%, var(--bg-tertiary));
 }
 .diff-add .diff-sign {
   color: var(--success);
 }
-/* The numbers stay put over sideways scrolling, so they need a solid tint. */
-.diff-add .diff-gutter {
-  background: color-mix(in srgb, var(--success) 12%, var(--bg-tertiary));
-}
-.diff-del .diff-gutter {
-  background: color-mix(in srgb, var(--error) 12%, var(--bg-tertiary));
-}
-.diff-hunk .diff-gutter,
-.diff-note .diff-gutter {
-  background: color-mix(in srgb, var(--accent) 14%, var(--bg-tertiary));
-}
 .diff-del {
-  background: rgba(224, 108, 117, 0.12);
+  --diff-bg: color-mix(in srgb, var(--error) 10%, var(--bg-tertiary));
 }
 .diff-del .diff-sign {
   color: var(--error);
 }
 .diff-hunk,
 .diff-note {
+  --diff-bg: color-mix(in srgb, var(--accent) 12%, var(--bg-tertiary));
   color: var(--text-muted);
-  background: var(--accent-soft);
+}
+/* The sticky gutter must hide the text that scrolls underneath it. */
+.diff-row,
+.diff-gutter {
+  background: var(--diff-bg, var(--bg-tertiary));
+}
+
+/* Syntax colors belong to the tokens; each code viewer owns its surface. */
+.hljs {
+  color: var(--text-body);
+}
+:where(pre code.hljs) {
+  display: block;
+  overflow-x: auto;
+  padding: 1em;
+}
+.hljs-doctag,
+.hljs-keyword,
+.hljs-meta .hljs-keyword,
+.hljs-template-tag,
+.hljs-template-variable,
+.hljs-type,
+.hljs-variable.language_ {
+  color: var(--syntax-keyword);
+}
+.hljs-title {
+  color: var(--syntax-symbol);
+}
+.hljs-attr,
+.hljs-attribute,
+.hljs-literal,
+.hljs-meta,
+.hljs-number,
+.hljs-operator,
+.hljs-selector-attr,
+.hljs-selector-class,
+.hljs-selector-id,
+.hljs-variable {
+  color: var(--syntax-literal);
+}
+.hljs-regexp,
+.hljs-string,
+.hljs-meta .hljs-string {
+  color: var(--syntax-string);
+}
+.hljs-built_in,
+.hljs-bullet,
+.hljs-name,
+.hljs-quote,
+.hljs-selector-tag,
+.hljs-selector-pseudo,
+.hljs-symbol {
+  color: var(--syntax-name);
+}
+.hljs-comment,
+.hljs-code,
+.hljs-formula {
+  color: var(--text-muted);
+}
+.hljs-subst {
+  color: var(--text-body);
+}
+.hljs-section {
+  color: var(--accent-text);
+  font-weight: bold;
+}
+.hljs-emphasis {
+  font-style: italic;
+}
+.hljs-strong {
+  font-weight: bold;
+}
+.hljs-addition {
+  color: var(--success);
+  background: var(--success-soft);
+}
+.hljs-deletion {
+  color: var(--error);
+  background: var(--error-soft);
 }
 
 /* Agents panel */
@@ -5621,7 +5735,7 @@ button.quote-bar-content:focus-visible {
   white-space: nowrap;
 }
 .ap-session-name:hover {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .ap-when {
   flex-shrink: 0;
@@ -5652,7 +5766,7 @@ button.quote-bar-content:focus-visible {
   color: var(--text-secondary);
   background: var(--bg-tertiary);
   border: 1px solid var(--border);
-  border-radius: 9px;
+  border-radius: var(--radius-sm);
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -5733,7 +5847,7 @@ button.quote-bar-content:focus-visible {
   color: var(--text-muted);
 }
 .ap-brief-meta.as-working {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .ap-brief-meta.as-waiting,
 .ap-brief-meta.as-sleeping {
@@ -5744,9 +5858,9 @@ button.quote-bar-content:focus-visible {
   padding: 0 6px;
   font-size: var(--fs-tag);
   line-height: 15px;
-  border-radius: 8px;
+  border-radius: var(--radius-sm);
   color: var(--purple);
-  background: rgba(198, 120, 221, 0.12);
+  background: var(--purple-soft);
 }
 /* Adding an agent and the session's own actions, their labels (not their
    borders) on the card's edges. */
@@ -5844,7 +5958,7 @@ button.quote-bar-content:focus-visible {
   white-space: pre;
 }
 .ap-agent.as-working .ap-agent-state {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .ap-agent.as-waiting .ap-agent-state,
 .ap-agent.as-sleeping .ap-agent-state {
@@ -5942,7 +6056,6 @@ button.quote-bar-content:focus-visible {
   margin-bottom: 8px;
 }
 .ap-archived .ap-session {
-  opacity: 0.7;
   margin-bottom: 8px;
 }
 
@@ -5966,17 +6079,17 @@ button.quote-bar-content:focus-visible {
   padding: 0 6px;
   font-size: var(--fs-tag);
   line-height: 15px;
-  border-radius: 8px;
-  color: var(--accent);
+  border-radius: var(--radius-sm);
+  color: var(--accent-text);
   background: var(--accent-soft);
 }
 .tp-type.t-local_agent {
   color: var(--success);
-  background: rgba(152, 195, 121, 0.12);
+  background: var(--success-soft);
 }
 .tp-type.t-wake {
   color: var(--purple);
-  background: rgba(198, 120, 221, 0.12);
+  background: var(--purple-soft);
 }
 .tp-desc {
   flex: 1;
@@ -6096,7 +6209,6 @@ button.quote-bar-content:focus-visible {
   .bp-chip {
     height: 28px;
     padding: 0 11px;
-    border-radius: 14px;
   }
   .ap-agent-actions button {
     width: 40px;
@@ -6197,7 +6309,7 @@ button.quote-bar-content:focus-visible {
   gap: 7px;
   margin: 5px 0 8px;
   padding: 7px 10px;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius);
   font-size: 12px;
   line-height: 1.45;
 }
@@ -6219,7 +6331,7 @@ button.quote-bar-content:focus-visible {
 .bp-sealed,
 .ap-readonly {
   flex-shrink: 0;
-  color: var(--warning);
+  color: var(--text-muted);
   font-weight: 600;
   white-space: nowrap;
 }
@@ -6234,15 +6346,15 @@ button.quote-bar-content:focus-visible {
 .ws-group-sealed,
 .bp-sealed {
   padding: 1px 6px;
-  border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent);
-  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
 }
 .sealed-banner {
   padding: 7px 10px;
-  border: 1px solid color-mix(in srgb, var(--warning) 40%, transparent);
-  border-radius: var(--radius-sm);
-  background: color-mix(in srgb, var(--warning) 9%, var(--bg-secondary));
-  color: var(--warning);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-secondary);
+  color: var(--text-muted);
   font-size: 12px;
   line-height: 1.45;
 }
@@ -6353,10 +6465,10 @@ button.quote-bar-content:focus-visible {
   max-width: min(440px, calc(100vw - 24px));
   padding: 10px 12px;
   border: 1px solid var(--warning);
-  border-radius: var(--radius);
+  border-radius: var(--radius-overlay);
   background: var(--bg-secondary);
   color: var(--warning);
-  box-shadow: var(--shadow-lg);
+  box-shadow: var(--shadow-elevated);
   font-size: 12px;
 }
 .ui-dialog-alert button {
@@ -6378,5 +6490,43 @@ button.quote-bar-content:focus-visible {
   }
   .command-source {
     order: 2;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* Keep status marks and labels visible without pulsing or spinning. */
+  .task-status.running,
+  .agent-status-dot.agent-status-busy,
+  .agent-status-dot.agent-status-waiting,
+  .pr-checks-pending,
+  .streaming-dot,
+  .banner-retry .banner-icon,
+  .subagent-icon-running,
+  .spinner,
+  .quota-refresh.refreshing .icon,
+  .ap-dot.ss-working,
+  .sidebar-debug-strip,
+  .sidebar.sidebar-open,
+  .stop-actions,
+  .quota-details,
+  .dialog,
+  .message-highlight {
+    animation: none;
+  }
+  .message-highlight {
+    background: var(--bg-active);
+  }
+  .btn-primary,
+  .btn-secondary,
+  .btn-danger,
+  .pr-card,
+  .code-block .copy-btn,
+  .event-summary-line .copy-btn,
+  .btn-quote,
+  .input-row,
+  .input-row button,
+  .bp-node,
+  .bn-caret {
+    transition: none;
   }
 }
