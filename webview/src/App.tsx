@@ -39,6 +39,8 @@ import { ExtensionUi } from "./workspace/ExtensionUi";
 import { UiDialogModal } from "./workspace/UiDialogModal";
 import { selectUiDialogs, uiDialogKey } from "./state/uiDialogs";
 import { Sidebar } from "./sidebar/Sidebar";
+import { summarizeAttention } from "./sidebar/attention";
+import { MobileMenuButton } from "./sidebar/MobileMenuButton";
 import { GitBar } from "./workspace/GitBar";
 import { ReportSwitch } from "./workspace/ReportSwitch";
 import { BoardPage, type SessionInfo } from "./project/BoardPage";
@@ -58,7 +60,7 @@ import {
   isTextInput,
   settleScroller,
 } from "./viewport/viewportHeal";
-import { uploadSnapshot } from "./dev/debugSnapshot";
+import { collectSnapshot, uploadSnapshot } from "./dev/debugSnapshot";
 
 // Re-exported for tests and for anyone importing the old single-file layout.
 export { GitBar } from "./workspace/GitBar";
@@ -213,7 +215,9 @@ export function App() {
     return () => clearTimeout(t);
   }, [notice]);
   const takeSnapshot = useCallback(() => {
-    uploadSnapshot().then(
+    // Capture before Sidebar opens its debug strip; only the upload is async.
+    const snapshot = collectSnapshot();
+    return uploadSnapshot(snapshot).then(
       (p) => setNotice(`Snapshot saved: ${p}`),
       (e) => setNotice(`Snapshot failed: ${e instanceof Error ? e.message : e}`),
     );
@@ -1522,6 +1526,8 @@ export function App() {
     }
   };
 
+  const backgroundAttention = summarizeAttention(workspaces, activeWsId, projects);
+
   return (
     <SessionLinkContext.Provider value={sessionLinks}>
       <div className="app" ref={appRef}>
@@ -1561,6 +1567,7 @@ export function App() {
             projects={projects}
             activeWsId={activeWsId}
             connected={connected}
+            sidebarOpen={sidebarOpen}
             groupOverrides={groupOverrides}
             finishedStatus={finishedStatus}
             searchQuery={searchQuery}
@@ -1593,9 +1600,10 @@ export function App() {
             <>
               <div className="panel-header" ref={headerRef}>
                 <div className="panel-header-top">
-                  <button className="mobile-menu-btn" onClick={() => setSidebarOpen(true)}>
-                    &#9776;
-                  </button>
+                  <MobileMenuButton
+                    attention={backgroundAttention}
+                    onClick={() => setSidebarOpen(true)}
+                  />
                   <span className="panel-title" title={headerTitle(activeWs)}>
                     {headerTitle(activeWs)}
                   </span>
@@ -1957,9 +1965,10 @@ export function App() {
           ) : (
             <>
               <div className="empty-header mobile-only">
-                <button className="mobile-menu-btn" onClick={() => setSidebarOpen(true)}>
-                  &#9776;
-                </button>
+                <MobileMenuButton
+                  attention={backgroundAttention}
+                  onClick={() => setSidebarOpen(true)}
+                />
                 <span>Agent Team</span>
               </div>
               <div className="empty-state">
