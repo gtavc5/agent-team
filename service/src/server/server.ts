@@ -36,7 +36,7 @@ import {
   isCodexCliAvailable,
   type ModelOption,
 } from "../config/presets";
-import { CommandInfo, StreamEvent, type PiAvailableModel } from "../session/types";
+import { CommandInfo, StreamEvent, type Backend, type PiAvailableModel } from "../session/types";
 import { HostRegistry, LocalHost } from "../session/host";
 import { codexProcessEnv, probeCodexAuth, type CodexAuthState } from "../session/codex";
 import { completeDirs, resolveWorkspacePath } from "../repo/dirs";
@@ -110,6 +110,7 @@ export class Server {
   private piCatalogIssue?: ModelDiscoveryIssue;
   private catalogRevision = 0;
   private codexAuth: CodexAuthState = initialCodexAuthState();
+  private codexPreviouslyAuthenticated = false;
   private recheckingCodexAuth: Promise<CodexAuthState> | null = null;
   private models: ModelOption[] = availableModelOptions([], { codexAuthenticated: false });
   private staleLeadToolWorkspaces = new Set<string>();
@@ -939,6 +940,7 @@ export class Server {
             type: "message_removed",
             workspaceId: workspace.id,
             messageId: msg.messageId,
+            queued: workspace.hasQueuedInput,
           });
           this.flushPendingLeadTools(workspace);
         }
@@ -1247,7 +1249,12 @@ export class Server {
     if (!dropped) return;
     this.persistWorkspaceNow(workspaceId);
     for (const messageId of dropped) {
-      this.broadcastUI({ type: "message_removed", workspaceId, messageId });
+      this.broadcastUI({
+        type: "message_removed",
+        workspaceId,
+        messageId,
+        queued: workspace.hasQueuedInput,
+      });
     }
     this.broadcastUI({ type: "agent_removed", workspaceId, agentId });
     this.projects.leadAgentsChanged(workspace);
@@ -1631,10 +1638,10 @@ export class Server {
     ws.archivedAt = null;
     this.persistWorkspaceNow(ws.id);
     this.broadcastUI({ type: "workspace_unarchived", workspaceId: ws.id });
+    // Loading history can change both backend switching and occupancy.
     for (const entry of ws.agents.values()) {
       const agent = ws.agentInfo(entry);
-      if (agent.canSwitchBackend)
-        this.broadcastUI({ type: "agent_updated", workspaceId: ws.id, agent });
+      this.broadcastUI({ type: "agent_updated", workspaceId: ws.id, agent });
     }
     try {
       this.projects.restored(ws);
@@ -1736,11 +1743,20 @@ export class Server {
   }
 
   modelDiscoverySnapshot(): ModelDiscoverySnapshot {
+    const liveBackends = new Set<Backend>();
+    for (const workspace of this.workspaces.values()) {
+      if (workspace.isArchived) continue;
+      for (const { session } of workspace.agents.values()) {
+        const backend = session.getState().config.backend;
+        if (backend === "pi" || backend === "codex") liveBackends.add(backend);
+      }
+    }
     return describeModelDiscovery(
       this.config,
       this.models,
       this.piCatalogIssue,
       this.codexAuth.status,
+      { liveBackends, codexPreviouslyAuthenticated: this.codexPreviouslyAuthenticated },
     );
   }
 
@@ -1806,6 +1822,7 @@ export class Server {
     this.notifyCodexRecheck = false;
     if (this.closing) return this.codexAuth;
     this.codexAuth = next;
+    if (next.status === "authenticated") this.codexPreviouslyAuthenticated = true;
     if (!this.codexQuota.isConfigured()) {
       const at = wasQuotaConfigured ? Date.now() : 0;
       this.quota.accept({ ...unavailable(NATIVE_CODEX, at), reason: "not configured" });
@@ -1909,9 +1926,17 @@ export class Server {
   private makeCallbacks(id: string): WorkspaceCallbacks {
     return {
       onNewMessage: (wsId, msg) => {
-        this.broadcastUI({ type: "new_message", workspaceId: wsId, message: toWireMessage(msg) });
+        this.broadcastUI({
+          type: "new_message",
+          workspaceId: wsId,
+          message: toWireMessage(msg),
+          ...(msg.status === "queued" && { queued: true }),
+        });
       },
-      onStreamEvent: (wsId, agentMsg, event) => {
+      onAttention: (wsId, unread, lastResult) => {
+        this.broadcastUI({ type: "workspace_attention", workspaceId: wsId, unread, lastResult });
+      },
+      onStreamEvent: (wsId, agentMsg, event, streamAt, retryLabel) => {
         if (isLoggedEvent(event)) {
           appendLog(this.baseDir, wsId, { timestamp: Date.now(), messageId: agentMsg.id, event });
         }
@@ -1920,6 +1945,9 @@ export class Server {
           workspaceId: wsId,
           messageId: agentMsg.id,
           event,
+          ...(streamAt != null && { streamAt }),
+          ...(retryLabel !== undefined && { retryLabel }),
+          ...((streamAt != null || retryLabel !== undefined) && { agentId: agentMsg.agentId }),
         });
         // A finished message changed later (a background task's end): its
         // turn will not save it.
@@ -1934,11 +1962,15 @@ export class Server {
           content,
           events: events ? stripEventsInnerEvents(events) : undefined,
           ...patch,
+          ...(patch &&
+            "queuedFor" in patch && { queued: this.workspaces.get(wsId)?.hasQueuedInput }),
         });
         this.persistWorkspace(wsId);
       },
-      onAgentBusy: (wsId, agentId) => {
-        this.broadcastUI({ type: "agent_busy", workspaceId: wsId, agentId });
+      onAgentBusy: (wsId, agentId, streamAt) => {
+        this.broadcastUI({ type: "agent_busy", workspaceId: wsId, agentId, streamAt });
+        const ws = this.workspaces.get(wsId);
+        if (ws) this.projects.showAwaiting(ws);
       },
       onAgentIdle: (wsId, agentId) => {
         this.broadcastUI({ type: "agent_idle", workspaceId: wsId, agentId });
@@ -1956,6 +1988,7 @@ export class Server {
       onAgentState: (wsId, agentId, state) => {
         this.broadcastUI({ type: "agent_state", workspaceId: wsId, agentId, state });
         const ws = this.workspaces.get(wsId);
+        if (ws) this.projects.showAwaiting(ws);
         if (ws && state === "idle") {
           this.projects.workerIdle(ws);
           this.flushPendingLeadTools(ws);
@@ -1993,7 +2026,12 @@ export class Server {
       },
       onRateLimit: (wsId, agentId, info) => this.handleRateLimit(wsId, agentId, info),
       onMessageRemoved: (wsId, messageId) =>
-        this.broadcastUI({ type: "message_removed", workspaceId: wsId, messageId }),
+        this.broadcastUI({
+          type: "message_removed",
+          workspaceId: wsId,
+          messageId,
+          queued: this.workspaces.get(wsId)?.hasQueuedInput,
+        }),
       onAgentUpdated: (wsId, agent, transient) => {
         this.broadcastUI({ type: "agent_updated", workspaceId: wsId, agent });
         if (!transient) this.persistWorkspace(wsId);
