@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi, type MockInstance } from "vitest";
 import { render, act, fireEvent, screen, within } from "@testing-library/react";
-import { App } from "../src/App";
+import { App, uploadImage } from "../src/App";
+import * as format from "../src/format";
 import * as telemetry from "../src/telemetry";
 import { AUTO_RELOAD, type AgentInfo, type Message } from "../src/state/useServer";
 
@@ -135,7 +136,7 @@ afterEach(() => {
 describe("render cost of a live transcript", () => {
   // MessageItem formats its timestamp once per render.
   const renders = () => {
-    const spy = vi.spyOn(Date.prototype, "toLocaleTimeString");
+    const spy = vi.spyOn(format, "formatMessageTime");
     return () => {
       const n = spy.mock.calls.length;
       spy.mockClear();
@@ -179,6 +180,22 @@ describe("render cost of a live transcript", () => {
     });
     expect(count()).toBe(1);
     expect(document.querySelector("#msg-live .turn-footer")!.textContent).toBe("Bash · 3s");
+  });
+
+  it("updates settled today message timestamps in App after local midnight rollover", () => {
+    vi.setSystemTime(new Date(2026, 5, 15, 23, 59, 50));
+    const todayTs = new Date(2026, 5, 15, 21, 0, 0).getTime();
+    boot([{ ...settled(1), timestamp: todayTs }]);
+    const timeEl = () => document.querySelector("#msg-s1 .message-time")!;
+    expect(timeEl().textContent).toBe(
+      new Date(todayTs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+    );
+
+    act(() => {
+      vi.advanceTimersByTime(11_000);
+    });
+    expect(timeEl().textContent).toBe(format.formatShortDateTime(todayTs));
+    expect(timeEl().getAttribute("title")).toBe(format.formatFullDateTime(todayTs));
   });
 });
 
@@ -876,5 +893,147 @@ describe("read state shared by every device", () => {
       window.dispatchEvent(new Event("keydown"));
     });
     expect(marks(sock)).toEqual(["w1"]);
+  });
+});
+
+describe("debug strip", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("shows uploading, saved, and failed toast feedback on explicit Snapshot clicks and keeps strip open on desktop Demo", async () => {
+    let resolveUpload!: (res: {
+      ok: boolean;
+      status: number;
+      json: () => Promise<unknown>;
+    }) => void;
+    let uploads = 0;
+    const fetchMock = vi.fn((url: string) => {
+      if (url === "api/diagnostics") {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: () => Promise.resolve({ issues: [] }),
+        });
+      }
+      if (url === "debug/snapshot") {
+        uploads += 1;
+        return new Promise((resolve) => {
+          resolveUpload = resolve;
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    boot([settled(1)]);
+    await act(async () => {});
+
+    const trigger = document.querySelector<HTMLButtonElement>(".sidebar-debug")!;
+    fireEvent.click(trigger);
+    expect(uploads).toBe(0);
+    expect(document.querySelector(".sidebar-debug-strip")).not.toBeNull();
+
+    const snapshot = document.querySelector<HTMLButtonElement>(
+      'button[aria-label="Capture debug snapshot"]',
+    )!;
+    fireEvent.click(snapshot);
+    expect(uploads).toBe(1);
+    expect(document.querySelector(".info-toast")!.textContent).toBe("Saving debug snapshot…");
+    expect(document.querySelector(".sidebar-debug-status")!.textContent).toBe("Saving snapshot…");
+
+    resolveUpload({
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ path: "/tmp/snap-1.json" }),
+    });
+    await act(async () => {});
+    expect(document.querySelector(".info-toast")!.textContent).toBe(
+      "Snapshot saved: /tmp/snap-1.json",
+    );
+    expect(document.querySelector(".sidebar-debug-status")!.textContent).toBe("Snapshot saved");
+
+    fireEvent.click(snapshot);
+    expect(uploads).toBe(2);
+    resolveUpload({ ok: false, status: 500, json: () => Promise.resolve({}) });
+    await act(async () => {});
+    expect(document.querySelector(".info-toast")!.textContent).toContain("Snapshot failed:");
+    expect(document.querySelector(".sidebar-debug-status")!.textContent).toBe("Snapshot failed");
+
+    const demo = document.querySelector<HTMLButtonElement>('button[aria-label="Replay demo"]')!;
+    fireEvent.click(demo);
+    expect(document.querySelector(".sidebar-debug-strip")).not.toBeNull();
+  });
+});
+
+describe("uploadImage", () => {
+  it("uses the compressed Blob's type while keeping the original filename", async () => {
+    const compressed = new Blob(["compressed"], { type: "image/png" });
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({}) });
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal(
+      "Image",
+      class {
+        width = 4;
+        height = 4;
+        onload?: () => void;
+        set src(_url: string) {
+          this.onload?.();
+        }
+      },
+    );
+    const createUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:upload-test");
+    const revokeUrl = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    const getContext = vi
+      .spyOn(HTMLCanvasElement.prototype, "getContext")
+      .mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D);
+    // A canvas can fall back to PNG when the requested encoder is unavailable.
+    const toBlob = vi
+      .spyOn(HTMLCanvasElement.prototype, "toBlob")
+      .mockImplementation((callback) => callback(compressed));
+    try {
+      await uploadImage(new File(["original"], "photo.webp", { type: "image/webp" }));
+      expect(toBlob).toHaveBeenCalledWith(expect.any(Function), "image/jpeg", 0.85);
+      expect(fetchMock).toHaveBeenCalledWith(
+        "upload",
+        expect.objectContaining({
+          body: compressed,
+          headers: { "Content-Type": "image/png", "X-Filename": "photo.webp" },
+        }),
+      );
+    } finally {
+      createUrl.mockRestore();
+      revokeUrl.mockRestore();
+      getContext.mockRestore();
+      toBlob.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("encodes non-ASCII filenames in X-Filename and preserves fallback blob Content-Type on image upload", async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      json: () => Promise.resolve({ name: "屏幕截图.png", url: "uploads/1-abc.png" }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const createObjectURL = vi.spyOn(URL, "createObjectURL").mockImplementation(() => {
+      throw new Error("no canvas in jsdom");
+    });
+    try {
+      const file = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "屏幕截图.png", {
+        type: "image/png",
+      });
+      const res = await uploadImage(file);
+      expect(res).toEqual({ name: "屏幕截图.png", url: "uploads/1-abc.png" });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+      expect(url).toBe("upload");
+      expect(init.headers).toEqual({
+        "Content-Type": "image/png",
+        "X-Filename": encodeURIComponent("屏幕截图.png"),
+      });
+      expect(init.body).toBe(file);
+    } finally {
+      createObjectURL.mockRestore();
+      vi.unstubAllGlobals();
+    }
   });
 });

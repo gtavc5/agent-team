@@ -28,6 +28,7 @@ import { isImeKeyEvent } from "./chat/ime";
 import { AgentAvatar } from "./workspace/avatar";
 import { formatRelative, shortModel } from "./format";
 import { MessageItem, MessageBoundary, originLabel, SessionLinkContext } from "./chat/messages";
+import { LocalDayProvider } from "./chat/localDay";
 import {
   AddAgentDialog,
   CodexSetupDialog,
@@ -113,7 +114,7 @@ function compressToBlob(file: File, maxDim = 1600, quality = 0.85): Promise<Blob
   });
 }
 
-async function uploadImage(file: File): Promise<{ name: string; url: string }> {
+export async function uploadImage(file: File): Promise<{ name: string; url: string }> {
   let blob: Blob;
   try {
     blob = await Promise.race([
@@ -125,10 +126,14 @@ async function uploadImage(file: File): Promise<{ name: string; url: string }> {
   } catch {
     blob = file;
   }
-  const contentType = blob instanceof File ? blob.type || "image/jpeg" : "image/jpeg";
+  const contentType = blob.type || "image/jpeg";
   const res = await fetch("upload", {
     method: "POST",
-    headers: { "Content-Type": contentType, "X-Filename": file.name },
+    headers: {
+      "Content-Type": contentType,
+      // Fetch headers require ISO-8859-1; encode non-ASCII names like "截图.png".
+      "X-Filename": encodeURIComponent(file.name),
+    },
     credentials: "include",
     body: blob,
   });
@@ -215,11 +220,17 @@ export function App() {
     return () => clearTimeout(t);
   }, [notice]);
   const takeSnapshot = useCallback(() => {
-    // Capture before Sidebar opens its debug strip; only the upload is async.
     const snapshot = collectSnapshot();
+    setNotice("Saving debug snapshot…");
     return uploadSnapshot(snapshot).then(
-      (p) => setNotice(`Snapshot saved: ${p}`),
-      (e) => setNotice(`Snapshot failed: ${e instanceof Error ? e.message : e}`),
+      (p) => {
+        setNotice(`Snapshot saved: ${p}`);
+        return p;
+      },
+      (e) => {
+        setNotice(`Snapshot failed: ${e instanceof Error ? e.message : e}`);
+        throw e;
+      },
     );
   }, []);
 
@@ -1532,7 +1543,7 @@ export function App() {
     <SessionLinkContext.Provider value={sessionLinks}>
       <div className="app" ref={appRef}>
         {notice && (
-          <div className="info-toast" onClick={() => setNotice(null)} title="Dismiss">
+          <div className="info-toast" role="status" onClick={() => setNotice(null)} title="Dismiss">
             {notice}
           </div>
         )}
@@ -1687,71 +1698,75 @@ export function App() {
 
               <div className="messages" ref={messagesContainerRef} onScroll={onMessagesScrollTrack}>
                 <FileOpenContext.Provider value={fileOpener(activeWs.id)}>
-                  {(() => {
-                    const msgs = activeWs.messages;
-                    const total = msgs.length;
-                    if (!activeWs.messagesLoaded) {
+                  <LocalDayProvider>
+                    {(() => {
+                      const msgs = activeWs.messages;
+                      const total = msgs.length;
+                      if (!activeWs.messagesLoaded) {
+                        return (
+                          <HistoryHint hasMore={false} loading={false} loaded={false} count={0} />
+                        );
+                      }
+                      if (total === 0) {
+                        return (
+                          <div className="empty-state">
+                            {activeWs.agents.length === 0
+                              ? "Add an agent to get started."
+                              : "Send a message to start working."}
+                          </div>
+                        );
+                      }
                       return (
-                        <HistoryHint hasMore={false} loading={false} loaded={false} count={0} />
+                        <>
+                          <HistoryHint
+                            hasMore={!!activeWs.hasMore}
+                            loading={!!activeWs.loadingOlder}
+                            loaded
+                            count={total}
+                          />
+                          {msgs.map((msg, i) => {
+                            const prev = i > 0 ? msgs[i - 1] : null;
+                            const compact =
+                              !!prev &&
+                              msg.kind === "agent" &&
+                              prev.kind === "agent" &&
+                              !!msg.turnId &&
+                              msg.turnId === prev.turnId;
+                            const item = (
+                              <MessageItem
+                                user={user}
+                                msg={msg}
+                                agents={
+                                  msg.status === "streaming" ? activeWs.agents : settledAgents
+                                }
+                                compact={compact}
+                                highlight={msg.id === highlightMsgId}
+                                onQuote={handleQuote}
+                                onJumpToMessage={jumpToMessageInActiveWs}
+                                onLoadSubagentEvents={onLoadSubagentEvents}
+                                onCancelSubagent={onCancelSubagent}
+                                onCancelQueued={onCancelQueued}
+                                onLoadDetails={onLoadDetails}
+                                onOpenWorkspace={openWorkspace}
+                              />
+                            );
+                            const from = msg.from?.workspaceId;
+                            return (
+                              <MessageBoundary key={msg.id} messageId={msg.id}>
+                                {from && from !== activeWs.id && workspaceIds.has(from) ? (
+                                  <FileOpenContext.Provider value={fileOpener(from)}>
+                                    {item}
+                                  </FileOpenContext.Provider>
+                                ) : (
+                                  item
+                                )}
+                              </MessageBoundary>
+                            );
+                          })}
+                        </>
                       );
-                    }
-                    if (total === 0) {
-                      return (
-                        <div className="empty-state">
-                          {activeWs.agents.length === 0
-                            ? "Add an agent to get started."
-                            : "Send a message to start working."}
-                        </div>
-                      );
-                    }
-                    return (
-                      <>
-                        <HistoryHint
-                          hasMore={!!activeWs.hasMore}
-                          loading={!!activeWs.loadingOlder}
-                          loaded
-                          count={total}
-                        />
-                        {msgs.map((msg, i) => {
-                          const prev = i > 0 ? msgs[i - 1] : null;
-                          const compact =
-                            !!prev &&
-                            msg.kind === "agent" &&
-                            prev.kind === "agent" &&
-                            !!msg.turnId &&
-                            msg.turnId === prev.turnId;
-                          const item = (
-                            <MessageItem
-                              user={user}
-                              msg={msg}
-                              agents={msg.status === "streaming" ? activeWs.agents : settledAgents}
-                              compact={compact}
-                              highlight={msg.id === highlightMsgId}
-                              onQuote={handleQuote}
-                              onJumpToMessage={jumpToMessageInActiveWs}
-                              onLoadSubagentEvents={onLoadSubagentEvents}
-                              onCancelSubagent={onCancelSubagent}
-                              onCancelQueued={onCancelQueued}
-                              onLoadDetails={onLoadDetails}
-                              onOpenWorkspace={openWorkspace}
-                            />
-                          );
-                          const from = msg.from?.workspaceId;
-                          return (
-                            <MessageBoundary key={msg.id} messageId={msg.id}>
-                              {from && from !== activeWs.id && workspaceIds.has(from) ? (
-                                <FileOpenContext.Provider value={fileOpener(from)}>
-                                  {item}
-                                </FileOpenContext.Provider>
-                              ) : (
-                                item
-                              )}
-                            </MessageBoundary>
-                          );
-                        })}
-                      </>
-                    );
-                  })()}
+                    })()}
+                  </LocalDayProvider>
                 </FileOpenContext.Provider>
                 <div ref={messagesEndRef} />
               </div>
