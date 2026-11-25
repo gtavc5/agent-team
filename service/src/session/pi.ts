@@ -798,7 +798,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       (Array.isArray(settings.packages) && settings.packages.length
         ? discoverLocalPiPackages(this.config.piAgentDir)
         : {});
-    this.piSubagentsRoot ??= packages.piSubagentsRoot;
+    this.piSubagentsRoot = this.config.piSubagentsRoot ?? packages.piSubagentsRoot;
     return {
       agentDir,
       settings,
@@ -1361,6 +1361,16 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       this.panelToolsError = message(error);
     }
   }
+  setPiConfig(
+    config: Pick<SessionConfig, "piPackages" | "piExcludePackages" | "piOffline" | "piAcp">,
+  ): void {
+    this.config.piPackages = config.piPackages ? [...config.piPackages] : undefined;
+    this.config.piExcludePackages = config.piExcludePackages
+      ? [...config.piExcludePackages]
+      : undefined;
+    this.config.piOffline = config.piOffline;
+    this.config.piAcp = config.piAcp ? { ...config.piAcp } : undefined;
+  }
   private async applyOptions(rpc: PiRpcClient, generation: number): Promise<void> {
     if (this.pendingOptions) await this.pendingOptions;
     if (!this.current(generation, rpc)) return;
@@ -1510,16 +1520,34 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
           (event.aborted
             ? `Compaction aborted (${reason})`
             : `Context compacted (${reason})${counts}`);
+        const compacted = Boolean(event.result) && !event.aborted && !error;
+        const window = this.model.applied
+          ? this.resolveModel(this.model.applied)?.contextWindow
+          : undefined;
+        const context =
+          compacted && window !== undefined && after !== undefined
+            ? { window, tokens: after }
+            : undefined;
         if (event.result) {
           this.stats = null;
           this.compactionBoundary = {};
           void this.syncCompactionCheckpoint(this.rpc!);
         }
+        if (compacted && turn) turn.contextualInput = undefined;
         if (manual && error) this.finish(turn, { kind: "error", content });
         else {
-          this.event({ kind: "compact", content });
+          this.event({
+            kind: "compact",
+            content,
+            ...(context && { context }),
+          });
           if (manual)
-            this.finish(turn, { kind: "result", content: "", interrupted: event.aborted === true });
+            this.finish(turn, {
+              kind: "result",
+              content: "",
+              interrupted: event.aborted === true,
+              ...(context && { context }),
+            });
         }
       }
       return;
