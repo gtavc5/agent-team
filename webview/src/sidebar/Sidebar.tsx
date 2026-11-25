@@ -1,4 +1,4 @@
-import { recordTelemetry } from "../telemetry";
+import { telemetryTarget } from "../telemetryEvents";
 import type { QuotaState } from "../../../shared/quota";
 import {
   memo,
@@ -15,11 +15,13 @@ import {
   groupWorkspaces,
   isGroupExpanded,
   archivedWorkspaces,
+  archivedFolderLabel,
   canFoldWorker,
   initialIdleWorkers,
+  workspaceStatus,
+  type GroupStatus,
   type WorkspaceGroup,
 } from "./groups";
-import { isAgentActive } from "../workspace/agents";
 import { Icon } from "../panels/Icon";
 import { DEFAULT_BRANCH } from "../panels/scope";
 import { formatBytes, formatRelative } from "../format";
@@ -81,7 +83,36 @@ function SessionWait({ workspace }: { workspace: Workspace }) {
   return <StreamSilence workspace={workspace} />;
 }
 
+function statusDotClass(state: GroupStatus): string {
+  if (state === "working") return "running";
+  if (state === "waiting") return "waiting";
+  if (state === "sleeping") return "waiting sleeping";
+  return "idle";
+}
+
 const STATUS_COLORS = { danger: "var(--error)", warn: "var(--warning)", normal: "var(--accent)" };
+
+export const FOLDED_IDLE_STORAGE_KEY = "sidebarFoldedIdle";
+
+function readFoldedWorkerIds(): ReadonlySet<string> {
+  try {
+    const saved: unknown = JSON.parse(localStorage.getItem(FOLDED_IDLE_STORAGE_KEY) ?? "[]");
+    return new Set(
+      Array.isArray(saved) ? saved.filter((id): id is string => typeof id === "string") : [],
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+function writeFoldedWorkerIds(ids: ReadonlySet<string>): void {
+  try {
+    if (ids.size) localStorage.setItem(FOLDED_IDLE_STORAGE_KEY, JSON.stringify([...ids]));
+    else localStorage.removeItem(FOLDED_IDLE_STORAGE_KEY);
+  } catch {
+    // Private mode: the choice lasts for this mount.
+  }
+}
 
 function StatusBar({ label, pct, extra }: { label: string; pct: number; extra?: string }) {
   return (
@@ -129,6 +160,8 @@ export interface SidebarProps {
   projects?: Project[];
   activeWsId: string | null;
   connected: boolean;
+  // True after an authoritative init, including one with zero workspaces.
+  snapshotReady?: boolean;
   // Mobile keeps the drawer mounted while it is translated off screen.
   sidebarOpen?: boolean;
   groupOverrides: Record<string, boolean>;
@@ -154,6 +187,7 @@ export interface SidebarProps {
   onDebugSnapshot: () => void | Promise<unknown>;
   // One project's archived sessions, or (null) those in no project.
   onPurgeArchived: (projectId: string | null) => void;
+  onArchiveWorkspace?: (wsId: string) => void;
   onArchiveProject?: (projectId: string) => void;
   onRenameProject?: (projectId: string, name: string) => void;
   onRestoreProject?: (projectId: string) => void;
@@ -161,6 +195,7 @@ export interface SidebarProps {
 
 export const Sidebar = memo(function Sidebar(p: SidebarProps) {
   const now = p.now ?? Date.now();
+  const snapshotReady = p.snapshotReady ?? p.workspaces.length > 0;
   const debug = new URLSearchParams(window.location.search).get("debug") === "1";
   const [debugOpen, setDebugOpen] = useState(debug);
   const [health, setHealth] = useState<"unknown" | "healthy" | "unhealthy">("unknown");
@@ -299,6 +334,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
     const project = link?.role === "lead" && known.has(link.projectId) ? link.projectId : null;
     return (
       <button
+        type="button"
         className="task-delete"
         title={project ? "Delete project" : "Delete session"}
         onClick={(e) => {
@@ -315,28 +351,46 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
     () => groupWorkspaces(p.workspaces, p.projects),
     [p.workspaces, p.projects],
   );
+  const manualFolded = useRef<ReadonlySet<string> | null>(null);
+  if (manualFolded.current === null) manualFolded.current = readFoldedWorkerIds();
   const [foldedIdle, setFoldedIdle] = useState<ReadonlySet<string>>(
-    () => new Set(groups.flatMap((g) => initialIdleWorkers(g, p.activeWsId, now))),
+    () =>
+      new Set([
+        ...manualFolded.current!,
+        ...(snapshotReady ? groups.flatMap((g) => initialIdleWorkers(g, p.activeWsId, now)) : []),
+      ]),
   );
   const [showIdle, setShowIdle] = useState<ReadonlySet<string>>(new Set());
-  const bootstrapped = useRef(groups.length > 0);
+  const bootstrapped = useRef(snapshotReady && groups.length > 0);
   const expandedDefaults = useRef(new Map<string, boolean>());
   useLayoutEffect(() => {
-    if (!bootstrapped.current && groups.length) {
-      bootstrapped.current = true;
-      setFoldedIdle(new Set(groups.flatMap((g) => initialIdleWorkers(g, p.activeWsId, now))));
-    } else {
-      // A visible worker never folds itself after settling. Once promoted,
-      // it stays in the main list until the reader explicitly folds it.
+    const bootstrap = snapshotReady && !bootstrapped.current && groups.length > 0;
+    if (bootstrap) bootstrapped.current = true;
+    // Only an authoritative init (including an empty one) may prune storage.
+    if (snapshotReady) {
+      const eligible = new Set(
+        groups
+          .filter((g) => g.project && g.project.archivedAt == null)
+          .flatMap((g) => g.workspaces)
+          .filter((w) => canFoldWorker(w, p.activeWsId))
+          .map((w) => w.id),
+      );
+      const automatic = bootstrap
+        ? groups.flatMap((g) => initialIdleWorkers(g, p.activeWsId, now))
+        : [];
+      // Reconcile before every read and write so another tab's fold is not
+      // replaced by this mount's cached set.
+      const durable = readFoldedWorkerIds();
+      manualFolded.current = durable;
       setFoldedIdle((prev) => {
-        const promoted = p.workspaces.filter(
-          (w) => prev.has(w.id) && !canFoldWorker(w, p.activeWsId),
-        );
-        if (!promoted.length) return prev;
-        const next = new Set(prev);
-        for (const w of promoted) next.delete(w.id);
-        return next;
+        const next = new Set([...prev, ...durable, ...automatic].filter((id) => eligible.has(id)));
+        return next.size === prev.size && [...next].every((id) => prev.has(id)) ? prev : next;
       });
+      const next = new Set([...durable].filter((id) => eligible.has(id)));
+      if (next.size !== durable.size) {
+        manualFolded.current = next;
+        writeFoldedWorkerIds(next);
+      }
     }
     for (const g of groups) {
       if (!expandedDefaults.current.has(g.key) || g.workspaces.some((w) => w.id === p.activeWsId)) {
@@ -351,7 +405,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
         );
       }
     }
-  }, [groups, p.workspaces, p.activeWsId, now]);
+  }, [groups, p.workspaces, p.activeWsId, now, snapshotReady]);
   const archived = archivedWorkspaces(p.workspaces, p.projects);
   const [archivedOpen, setArchivedOpen] = useState(false);
   const activeIsArchived = archived.some((w) => w.id === p.activeWsId);
@@ -367,7 +421,6 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
   // Groups whose archived sessions are unfolded.
   const [openArchives, setOpenArchives] = useState<ReadonlySet<string>>(new Set());
   const toggleArchive = (key: string) => {
-    recordTelemetry("sidebar.archive_toggle");
     setOpenArchives((prev) => {
       const next = new Set(prev);
       if (!next.delete(key)) next.add(key);
@@ -402,13 +455,13 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
   // A group's archived sessions, folded until asked for (or one is open).
   const archiveList = (g: WorkspaceGroup, list: Workspace[]) => {
     const open = openArchives.has(g.key) || list.some((w) => w.id === p.activeWsId);
-    const root = g.project?.root;
     return (
       <>
         <div
           className="ws-archive-toggle"
           role="button"
           aria-expanded={open}
+          {...telemetryTarget("sidebar.archive_toggle")}
           onClick={() => toggleArchive(g.key)}
         >
           <span className="events-toggle">{open ? "▾" : "▸"}</span>
@@ -427,13 +480,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
             </button>
           )}
         </div>
-        {open &&
-          list.map((w) =>
-            archivedItem(
-              w,
-              w.cwd === root ? null : (w.cwd.split("/").filter(Boolean).pop() ?? w.cwd),
-            ),
-          )}
+        {open && list.map((w) => archivedItem(w, archivedFolderLabel(w, g.project)))}
       </>
     );
   };
@@ -456,12 +503,28 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
     const past = g.archived.filter((w) => w !== lead);
     const attention = summarizeAttention(g.workspaces, null, g.project ? [g.project] : []);
     const summary = attentionBreakdown(attention);
-    const idle = items.filter((w) => foldedIdle.has(w.id) && canFoldWorker(w, p.activeWsId));
+    const idle =
+      !shelf && g.project
+        ? items.filter((w) => foldedIdle.has(w.id) && canFoldWorker(w, p.activeWsId))
+        : [];
     const visible = items.filter((w) => !idle.includes(w));
     const foldable =
       !shelf && g.project ? visible.filter((w) => canFoldWorker(w, p.activeWsId)) : [];
     const idleOpen = showIdle.has(g.key);
+    const toggleIdle = () =>
+      setShowIdle((prev) => {
+        const next = new Set(prev);
+        if (!next.delete(g.key)) next.add(g.key);
+        return next;
+      });
     const foldIdle = () => {
+      const manual = new Set([
+        ...readFoldedWorkerIds(),
+        ...manualFolded.current!,
+        ...foldable.map((w) => w.id),
+      ]);
+      manualFolded.current = manual;
+      writeFoldedWorkerIds(manual);
       setFoldedIdle((prev) => new Set([...prev, ...foldable.map((w) => w.id)]));
       setShowIdle((prev) => {
         const next = new Set(prev);
@@ -472,6 +535,78 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
     const hasContent = items.length > 0 || past.length > 0;
     // A project of archived sessions only (its lead archived too) has no live one.
     const git = (g.workspaces[0] ?? g.archived[0])?.git;
+    const isRenaming = Boolean(g.project && renaming === g.project.id);
+    const canAdd = !g.project || Boolean(g.project.root && g.project.status !== "sealed");
+    const canArchiveProject =
+      !shelf && Boolean(g.project && g.project.status !== "sealed" && p.onArchiveProject);
+    const canRestoreProject =
+      shelf && Boolean(g.project && g.project.status !== "sealed" && p.onRestoreProject);
+    const leadDelete = lead ? deleteButton(lead) : null;
+    const hasActions =
+      !isRenaming && (canAdd || canArchiveProject || canRestoreProject || Boolean(leadDelete));
+    const renderWorkerItem = (ws: Workspace) => {
+      const state = workspaceStatus(ws);
+      const busy = state === "working" || state === "waiting";
+      const cue = sessionAttention(ws);
+      const owner = ws.projectLink
+        ? p.projects?.find((project) => project.id === ws.projectLink!.projectId)
+        : undefined;
+      const canArchive =
+        Boolean(p.onArchiveWorkspace) &&
+        ws.archivedAt == null &&
+        ws.projectLink?.role !== "lead" &&
+        owner?.status !== "sealed" &&
+        !busy &&
+        !ws.queued;
+      return (
+        <div
+          key={ws.id}
+          className={`task-item ${ws.id === p.activeWsId ? "active" : ""}${busy ? " task-item-active" : ""}`}
+          onClick={() => p.onSelect(ws.id)}
+        >
+          <div className={`task-status ${statusDotClass(state)}`} aria-hidden="true" />
+          <div className="task-info">
+            <div className="task-name">
+              <span className="task-name-text">
+                <RoleTag link={ws.projectLink} />
+                <span className="clip" title={ws.name}>
+                  {ws.name}
+                </span>
+              </span>
+              {cue ? (
+                <span
+                  className={`session-attention attention-${cue}${cue === "yourTurn" ? " awaits-tag" : ""}`}
+                >
+                  {cue === "yourTurn" ? "Your turn" : cue === "failed" ? "Failed" : "Unread result"}
+                </span>
+              ) : p.connected ? (
+                <SessionWait workspace={ws} />
+              ) : null}
+            </div>
+          </div>
+          <span className="task-hover">
+            <span className="task-time">
+              {formatRelative(ws.lastMessageAt ?? ws.createdAt, now)}
+            </span>
+            {canArchive && (
+              <button
+                type="button"
+                className="task-archive"
+                title="Archive session"
+                aria-label="Archive session"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  p.onArchiveWorkspace!(ws.id);
+                }}
+              >
+                <Icon name="archive" />
+              </button>
+            )}
+            {deleteButton(ws)}
+          </span>
+        </div>
+      );
+    };
     return (
       <div key={g.key} className="ws-group">
         <div
@@ -490,6 +625,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
             <span className="events-toggle" />
           ) : lead ? (
             <button
+              type="button"
               className="events-toggle ws-group-toggle"
               aria-label={expanded ? `Fold ${g.label}` : `Unfold ${g.label}`}
               aria-expanded={expanded}
@@ -503,7 +639,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           ) : (
             <span className="events-toggle">{expanded ? "▾" : "▸"}</span>
           )}
-          {g.project && renaming === g.project.id ? (
+          {isRenaming ? (
             <NameInput
               name={g.label}
               label="Project name"
@@ -534,133 +670,122 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
               Sealed
             </span>
           )}
-          {g.project && summary ? (
-            <span
-              className={`ws-group-attention attention-${attention.yourTurn ? "yourTurn" : attention.failed ? "failed" : "unread"}`}
-              role="status"
-              aria-label={`${g.label}: ${summary}`}
-              title={summary}
-            >
-              {summary}
-            </span>
-          ) : lead && p.connected ? (
-            <SessionWait workspace={lead} />
-          ) : null}
           {git?.branch && !DEFAULT_BRANCH.test(git.branch) && (
             <span className="ws-group-branch" title={gitTitle(git)}>
               {git.branch}
             </span>
           )}
-          {(!g.project || (g.project.root && g.project.status !== "sealed")) && (
-            <button
-              className="ws-group-add"
-              title={g.project ? `New session in ${g.project.name}` : `New workspace in ${g.key}`}
-              onClick={(e) => {
-                e.stopPropagation();
-                p.onCreateIn(g.project?.root ?? g.key);
-              }}
-            >
-              <Icon name="plus" />
-            </button>
+          {!isRenaming && (
+            <span className="ws-group-status">
+              {g.status !== "idle" && (
+                <span className={`task-status ${statusDotClass(g.status)}`} aria-hidden="true" />
+              )}
+              {g.project && summary ? (
+                <span
+                  className={`ws-group-attention attention-${attention.yourTurn ? "yourTurn" : attention.failed ? "failed" : "unread"}`}
+                  role="status"
+                  aria-label={`${g.label}: ${summary}`}
+                  title={summary}
+                >
+                  {summary}
+                </span>
+              ) : lead && p.connected ? (
+                <SessionWait workspace={lead} />
+              ) : null}
+              {!expanded && !summary && items.length > 0 && (
+                <span className="ws-group-count">{items.length}</span>
+              )}
+            </span>
           )}
-          {!expanded && !summary && items.length > 0 && (
-            <span className="ws-group-count">{items.length}</span>
+          {hasActions && (
+            <span className="ws-group-actions">
+              {canAdd && (
+                <button
+                  type="button"
+                  className="ws-group-add"
+                  title={
+                    g.project ? `New session in ${g.project.name}` : `New workspace in ${g.key}`
+                  }
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    p.onCreateIn(g.project?.root ?? g.key);
+                  }}
+                >
+                  <Icon name="plus" />
+                </button>
+              )}
+              {canArchiveProject && (
+                <button
+                  type="button"
+                  className="ws-group-pill ws-group-archive"
+                  title={`Archive ${g.label} with its sessions`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    p.onArchiveProject!(g.project!.id);
+                  }}
+                >
+                  Archive
+                </button>
+              )}
+              {canRestoreProject && (
+                <button
+                  type="button"
+                  className="ws-group-pill"
+                  title={`Bring ${g.label} back among the projects`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    p.onRestoreProject!(g.project!.id);
+                  }}
+                >
+                  Restore
+                </button>
+              )}
+              {leadDelete}
+            </span>
           )}
-          {g.running && !summary && <span className="task-status running" aria-hidden="true" />}
-          {!shelf && g.project && g.project.status !== "sealed" && p.onArchiveProject && (
-            <button
-              className="ws-group-pill ws-group-archive"
-              title={`Archive ${g.label} with its sessions`}
-              onClick={(e) => {
-                e.stopPropagation();
-                p.onArchiveProject!(g.project!.id);
-              }}
-            >
-              Archive
-            </button>
-          )}
-          {shelf && g.project && g.project.status !== "sealed" && p.onRestoreProject && (
-            <button
-              className="ws-group-pill"
-              title={`Bring ${g.label} back among the projects`}
-              onClick={(e) => {
-                e.stopPropagation();
-                p.onRestoreProject!(g.project!.id);
-              }}
-            >
-              Restore
-            </button>
-          )}
-          {lead && deleteButton(lead)}
         </div>
         {expanded && hasContent && (
           <div className="ws-group-items">
-            {[...visible, ...(idleOpen ? idle : [])].map((ws) => {
-              const running = ws.agents.some((a) => a.busy || isAgentActive(a));
-              const cue = sessionAttention(ws);
-              return (
-                <div
-                  key={ws.id}
-                  className={`task-item ${ws.id === p.activeWsId ? "active" : ""}${running ? " task-item-active" : ""}`}
-                  onClick={() => p.onSelect(ws.id)}
-                >
-                  <div
-                    className={`task-status ${running && !cue ? "running" : "idle"}`}
-                    aria-hidden="true"
-                  />
-                  <div className="task-info">
-                    <div className="task-name">
-                      <span className="task-name-text">
-                        <RoleTag link={ws.projectLink} />
-                        <span className="clip" title={ws.name}>
-                          {ws.name}
-                        </span>
-                      </span>
-                      {cue ? (
-                        <span
-                          className={`session-attention attention-${cue}${cue === "yourTurn" ? " awaits-tag" : ""}`}
-                        >
-                          {cue === "yourTurn"
-                            ? "Your turn"
-                            : cue === "failed"
-                              ? "Failed"
-                              : "Unread result"}
-                        </span>
-                      ) : p.connected ? (
-                        <SessionWait workspace={ws} />
-                      ) : null}
-                    </div>
-                  </div>
-                  <span className="task-hover">
-                    <span className="task-time">
-                      {formatRelative(ws.lastMessageAt ?? ws.createdAt, now)}
+            {visible.map(renderWorkerItem)}
+            {idle.length > 0 ? (
+              <>
+                <div className="ws-idle-row">
+                  <button
+                    type="button"
+                    className="ws-idle-toggle"
+                    aria-expanded={idleOpen}
+                    aria-label={`${idleOpen ? "Hide" : "Show"} ${idle.length} folded session${idle.length === 1 ? "" : "s"}`}
+                    title={`${idleOpen ? "Hide" : "Show"} ${idle.length} folded session${idle.length === 1 ? "" : "s"}`}
+                    onClick={toggleIdle}
+                  >
+                    <span className="events-toggle" aria-hidden="true">
+                      {idleOpen ? "▾" : "▸"}
                     </span>
-                    {deleteButton(ws)}
-                  </span>
+                    <span className="ws-idle-label">... ({idle.length})</span>
+                  </button>
+                  {foldable.length > 0 && (
+                    <button
+                      type="button"
+                      className="ws-idle-fold"
+                      title={`Fold ${foldable.length} idle session${foldable.length === 1 ? "" : "s"}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        foldIdle();
+                      }}
+                    >
+                      Fold (+{foldable.length})
+                    </button>
+                  )}
                 </div>
-              );
-            })}
-            {idle.length > 0 && (
-              <button
-                type="button"
-                className="ws-idle-toggle"
-                aria-expanded={idleOpen}
-                onClick={() =>
-                  setShowIdle((prev) => {
-                    const next = new Set(prev);
-                    if (!next.delete(g.key)) next.add(g.key);
-                    return next;
-                  })
-                }
-              >
-                {idleOpen ? `Hide idle (${idle.length})` : `Idle / Done (${idle.length})`}
-              </button>
-            )}
-            {foldable.length > 0 && (
-              <button type="button" className="ws-idle-toggle" onClick={foldIdle}>
-                Fold idle ({foldable.length})
-              </button>
-            )}
+                {idleOpen && idle.map(renderWorkerItem)}
+              </>
+            ) : foldable.length > 0 ? (
+              <div className="ws-idle-row">
+                <button type="button" className="ws-idle-toggle" onClick={foldIdle}>
+                  Fold ({foldable.length})
+                </button>
+              </div>
+            ) : null}
             {past.length > 0 && archiveList(g, past)}
           </div>
         )}
@@ -752,7 +877,8 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
             className="sidebar-debug-action"
             aria-label="Capture debug snapshot"
             aria-busy={snapshotBusy}
-            title={snapshotBusy ? "Saving debug snapshot…" : "Capture debug snapshot"}
+            title={snapshotBusy ? "Saving debug snapshot…" : "Capture debug snapshot (Alt+Shift+S)"}
+            aria-keyshortcuts="Alt+Shift+S"
             disabled={snapshotBusy}
             onMouseDown={(e) => e.preventDefault()}
             onClick={saveSnapshot}
@@ -765,7 +891,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
         <input
           type="text"
           value={p.searchQuery}
-          onFocus={() => recordTelemetry("sidebar.search")}
+          {...telemetryTarget("sidebar.search")}
           onChange={(e) => p.onSearchChange(e.target.value)}
           placeholder="Search messages…"
           autoComplete="off"
@@ -806,10 +932,8 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
             <div className="ws-group ws-shelf">
               <div
                 className="ws-group-header ws-archived-header"
-                onClick={() => {
-                  recordTelemetry("sidebar.archive_toggle");
-                  setShelfOpen((v) => !v);
-                }}
+                {...telemetryTarget("sidebar.archive_toggle")}
+                onClick={() => setShelfOpen((v) => !v)}
                 title="Projects filed away. Their leads and history are still there."
               >
                 <span className="events-toggle">{showShelf ? "▾" : "▸"}</span>
@@ -823,10 +947,8 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
             <div className="ws-group ws-archived">
               <div
                 className="ws-group-header ws-archived-header"
-                onClick={() => {
-                  recordTelemetry("sidebar.archive_toggle");
-                  setArchivedOpen((v) => !v);
-                }}
+                {...telemetryTarget("sidebar.archive_toggle")}
+                onClick={() => setArchivedOpen((v) => !v)}
                 title="Idle workspaces. History stays on disk; sending a message restores one."
               >
                 <span className="events-toggle">{showArchived ? "▾" : "▸"}</span>

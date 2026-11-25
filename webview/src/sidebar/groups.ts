@@ -1,9 +1,14 @@
 import type { Project, Workspace } from "../state/useServer";
+import { sessionState } from "../panels/scope";
 import { agentState, isAgentActive } from "../workspace/agents";
 import { sessionAttention } from "./attention";
 
 // Groups older than this default to collapsed in the sidebar.
 export const STALE_MS = 3 * 86_400_000;
+// Quiet project workers older than this fold on a fresh sidebar mount.
+export const IDLE_FOLD_MS = 60 * 60 * 1000;
+
+export type GroupStatus = "working" | "waiting" | "sleeping" | "idle";
 
 export interface WorkspaceGroup {
   // Group key = the workspace cwd, so same-folder workspaces fold together;
@@ -18,6 +23,24 @@ export interface WorkspaceGroup {
   lastActive: number;
   createdAt: number;
   running: boolean;
+  status: GroupStatus;
+}
+
+// Effective sidebar status: preserve the independent `busy` flag when
+// `agent_busy` arrives before `agent_state` flips an explicit "idle" state.
+export function workspaceStatus(ws: Workspace): GroupStatus {
+  if (ws.archivedAt != null) return "idle";
+  if (ws.agents.some((a) => a.busy)) return "working";
+  const s = sessionState(ws);
+  return s === "archived" ? "idle" : s;
+}
+
+function groupStatus(workspaces: Workspace[]): GroupStatus {
+  const states = workspaces.map(workspaceStatus);
+  for (const s of ["working", "waiting", "sleeping"] as const) {
+    if (states.includes(s)) return s;
+  }
+  return "idle";
 }
 
 function lastActive(ws: Workspace): number {
@@ -72,6 +95,7 @@ export function groupWorkspaces(
       lastActive: Math.max(...[...live, ...archived].map(lastActive)),
       createdAt: project?.createdAt ?? Math.min(...live.map((w) => w.createdAt)),
       running: live.some((w) => w.agents.some((a) => a.busy || isAgentActive(a))),
+      status: groupStatus(live),
     });
   }
   groups.sort(
@@ -108,6 +132,31 @@ export function canFoldWorker(ws: Workspace, activeWsId: string | null): boolean
   );
 }
 
+// A project worktree repeats context its archived row already has. External
+// folders keep their basename so the session remains distinguishable.
+export function archivedFolderLabel(ws: Workspace, project?: Project): string | null {
+  const cwd = ws.cwd.replaceAll("\\", "/").replace(/\/+$/, "") || "/";
+  const folder = cwd.split("/").filter(Boolean).pop() ?? ws.cwd;
+  if (!project?.root) return folder;
+  const root = project.root.replaceAll("\\", "/").replace(/\/+$/, "") || "/";
+  if (cwd === root || cwd.startsWith(`${root === "/" ? "" : root}/`)) return null;
+  const rootBase = root.split("/").filter(Boolean).pop() ?? root;
+  if (cwd.startsWith(root) && /^-wt-[^/]+(?:\/|$)/.test(cwd.slice(root.length))) return null;
+  const parts = cwd.split("/");
+  if (
+    parts.some((part, i) => {
+      const candidate = parts[i + 1];
+      const prefix = `${rootBase}-wt-`;
+      return (
+        part === "worktrees" && candidate?.startsWith(prefix) && candidate.length > prefix.length
+      );
+    })
+  ) {
+    return null;
+  }
+  return folder;
+}
+
 export function initialIdleWorkers(
   group: WorkspaceGroup,
   activeWsId: string | null,
@@ -118,7 +167,7 @@ export function initialIdleWorkers(
     .filter(
       (ws) =>
         canFoldWorker(ws, activeWsId) &&
-        (ws.lastResult === "done" || now - lastActive(ws) >= STALE_MS),
+        (ws.lastResult === "done" || now - lastActive(ws) >= IDLE_FOLD_MS),
     )
     .map((ws) => ws.id);
 }
