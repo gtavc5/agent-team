@@ -17,6 +17,7 @@ import { ensureWebviewBuilt } from "../../../scripts/bench-demo";
 import { seedDemo, type SeedDemoResult } from "../../../scripts/seed-demo";
 import { Server } from "../../src/server/server";
 import * as codex from "../../src/session/codex";
+import { recordUsage } from "../../src/usage/ledger";
 import { LocalHost } from "../../src/session/host";
 
 const alpha = "journey/alpha";
@@ -140,6 +141,66 @@ const transcript = (page: Page, marker: string) =>
   page.locator(".messages", { hasText: marker }).waitFor();
 const worker = (page: Page, name: string) => page.locator(".task-item", { hasText: name });
 const card = (page: Page, name: string) => page.getByRole("region", { name, exact: true });
+
+it("opens the usage ledger and reopens the same observation after reload", async () => {
+  await journey(
+    async (page) => {
+      for (const reload of [false, true]) {
+        if (reload) await page.reload();
+        const [overview] = await Promise.all([
+          page.waitForResponse((res) => new URL(res.url()).pathname === "/api/usage/overview"),
+          page.getByRole("button", { name: "Usage", exact: true }).click(),
+        ]);
+        expect(await overview.json()).toMatchObject({
+          count: 1,
+          cacheRead: 143166,
+          input: 23325,
+          unpriced: 1,
+          ranking: [{ model: "offline-acceptance-model", tokens: 166698 }],
+        });
+        const dashboard = page.getByRole("dialog", { name: "Usage dashboard" });
+        await expect.poll(() => dashboard.locator('svg[role="img"]').count()).toBe(2);
+        const [journey] = await Promise.all([
+          page.waitForResponse((res) => new URL(res.url()).pathname === "/api/usage/journey"),
+          dashboard.getByRole("button", { name: "Records", exact: true }).click(),
+        ]);
+        expect(await journey.json()).toMatchObject({
+          total: 1,
+          page: 1,
+          pageSize: 30,
+          rows: [{ id: "70", cacheRead: 143166, model: "offline-acceptance-model-high" }],
+          nextCursor: null,
+        });
+        await dashboard
+          .getByText("offline-acceptance-model-high", { exact: true })
+          .first()
+          .waitFor();
+        const [refreshed] = await Promise.all([
+          page.waitForResponse((res) => {
+            const url = new URL(res.url());
+            return url.pathname === "/api/usage/journey" && url.searchParams.get("refresh") === "1";
+          }),
+          dashboard.getByRole("button", { name: "Refresh", exact: true }).click(),
+        ]);
+        expect(await refreshed.json()).toMatchObject({ page: 1, total: 1, sourcesPending: false });
+      }
+    },
+    ({ baseDir }) =>
+      recordUsage(baseDir, {
+        source: "acp",
+        unit: "inference",
+        id: "70",
+        sessionId: "offline-acp",
+        timestamp: Date.now() - 1000,
+        model: "offline-acceptance-model-high",
+        input: 23325,
+        cacheRead: 143166,
+        cacheWrite: 0,
+        output: 207,
+        price: { kind: "unpriced", usd: null },
+      }),
+  );
+}, 45_000);
 
 it("browses workspace files, quotes real selected lines, and recovers from a missing file", async () => {
   await journey(
@@ -360,7 +421,9 @@ it("uses lead and worker agent cards to manage an agent with destructive confirm
       const fold = mobile.getByRole("button", { name: "Fold mobile panels", exact: true });
       const unfold = mobile.getByRole("button", { name: "Unfold mobile panels", exact: true });
       await unfold.click();
-      const usage = mobile.locator(".ap-context");
+      const usage = mobile
+        .locator(".ap-agent", { has: page.getByText("Perseus", { exact: true }) })
+        .locator(".ap-context");
       await usage.waitFor();
       expect(await usage.textContent()).toMatch(/\S+ \/ 1M/);
       await fold.click();
@@ -434,7 +497,7 @@ it("uses lead and worker agent cards to manage an agent with destructive confirm
       await clear.click();
       await clearDialog.getByRole("button", { name: "Clear context", exact: true }).click();
       await transcript(page, "Perseus context cleared");
-      await usage.waitFor({ state: "hidden" });
+      await expect.poll(() => usage.textContent()).toBe("ctx unknown");
 
       const remove = mobile.getByRole("button", { name: "Remove Journey reviewer", exact: true });
       const removeDialog = page.getByRole("dialog", { name: "Remove Journey reviewer?" });

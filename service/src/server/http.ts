@@ -5,6 +5,8 @@ import type * as http from "http";
 import * as path from "path";
 import { pipeline } from "stream";
 import * as zlib from "zlib";
+import { parseUsageRequest, type UsageRequest } from "../usage/request";
+import { usageView } from "../usage/service";
 import type { Auth } from "./auth";
 import { formatReport, type RuntimeReport } from "../config/diagnostics";
 import { NotRegularFile, readFileView, resolveFilePath } from "../repo/files";
@@ -99,6 +101,30 @@ export class HttpHandler {
         if (!/^\d{1,3}$/.test(raw) || days < 1 || days > 365) {
           json(res, 400, { error: "days must be an integer from 1 to 365" });
         } else json(res, 200, this.telemetry.summary(days));
+        return;
+      }
+
+      if (
+        req.method === "GET" &&
+        (pathname === "/api/usage/overview" || pathname === "/api/usage/journey")
+      ) {
+        let request: UsageRequest;
+        try {
+          request = parseUsageRequest(
+            pathname === "/api/usage/overview" ? "overview" : "journey",
+            url.searchParams,
+          );
+        } catch {
+          json(res, 400, { error: "Invalid usage filters" });
+          return;
+        }
+        void usageView(this.baseDir, request).then(
+          (view) => json(res, 200, view),
+          (error: unknown) =>
+            error instanceof RangeError
+              ? json(res, 400, { error: "Invalid usage query" })
+              : json(res, 503, { error: "Usage data unavailable" }),
+        );
         return;
       }
 
