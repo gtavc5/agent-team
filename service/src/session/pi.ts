@@ -127,8 +127,9 @@ export class PiModelsFilteredError extends Error {
 }
 
 type Json = Record<string, unknown>;
-const object = (value: unknown): Json =>
-  value && typeof value === "object" && !Array.isArray(value) ? (value as Json) : {};
+const isObject = (value: unknown): value is Json =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+const object = (value: unknown): Json => (isObject(value) ? value : {});
 const text = (value: unknown) => (typeof value === "string" ? value : undefined);
 const num = (value: unknown) =>
   typeof value === "number" && Number.isFinite(value) ? value : undefined;
@@ -194,13 +195,7 @@ function readPiAttachments(
       throw new Error(`Unsupported attachment MIME: ${id}`);
     const file = realpath(path.join(root, name));
     if (path.dirname(file) !== root) throw new Error(`Invalid attachment path: ${id}`);
-    const fd = fs.openSync(
-      file,
-      fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW,
-    );
-    try {
-      const stat = fs.fstatSync(fd);
-      if (!stat.isFile()) throw new Error(`Invalid attachment: ${id}`);
+    return withRegularFile(file, `Invalid attachment: ${id}`, (fd, stat) => {
       if (stat.size > remaining)
         throw new Error("Pi prompt images exceed the 12 MiB raw-byte budget");
       const bytes = Buffer.alloc(stat.size);
@@ -208,9 +203,7 @@ function readPiAttachments(
         throw new Error(`Invalid attachment image MIME: ${id}`);
       remaining -= bytes.length;
       return { type: "image", data: encode ? bytes.toString("base64") : "", mimeType };
-    } finally {
-      fs.closeSync(fd);
-    }
+    });
   });
 }
 
@@ -227,78 +220,65 @@ interface ParsedSessionFile {
   tornTail?: boolean;
 }
 
-function validTextImageContent(content: unknown, allowString: boolean, allowImage = true): boolean {
-  if (allowString && typeof content === "string") return true;
-  if (!Array.isArray(content)) return false;
-  return content.every((value) => {
-    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-    const block = value as Json;
-    if (block.type === "text") return typeof block.text === "string";
-    return (
-      allowImage &&
-      block.type === "image" &&
-      typeof block.data === "string" &&
-      typeof block.mimeType === "string"
-    );
-  });
-}
-
-function validSessionMessage(entry: Json): boolean {
-  const value = entry.message;
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const msg = value as Json;
-  switch (msg.role) {
+function validSessionMessage({ message }: Json): boolean {
+  if (!isObject(message)) return false;
+  const { role, content } = message;
+  const strings = (record: Json, ...keys: string[]) =>
+    keys.every((key) => typeof record[key] === "string");
+  switch (role) {
     case "bashExecution":
       return (
-        typeof msg.command === "string" &&
-        typeof msg.output === "string" &&
-        typeof msg.cancelled === "boolean" &&
-        typeof msg.truncated === "boolean"
+        strings(message, "command", "output") &&
+        typeof message.cancelled === "boolean" &&
+        typeof message.truncated === "boolean"
       );
-    case "system":
-      return validTextImageContent(msg.content, true, false);
-    case "user":
-      return validTextImageContent(msg.content, true);
     case "custom":
-      return typeof msg.customType === "string" && validTextImageContent(msg.content, true);
+      if (typeof message.customType !== "string") return false;
+      break;
     case "toolResult":
-      return (
-        typeof msg.toolCallId === "string" &&
-        typeof msg.toolName === "string" &&
-        validTextImageContent(msg.content, false)
-      );
+      if (!strings(message, "toolCallId", "toolName")) return false;
+      break;
+    case "system":
+    case "user":
     case "assistant":
-      return (
-        Array.isArray(msg.content) &&
-        msg.content.every((value) => {
-          if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-          const block = value as Json;
-          if (block.type === "text") return typeof block.text === "string";
-          if (block.type === "thinking") return typeof block.thinking === "string";
-          return (
-            block.type === "toolCall" &&
-            typeof block.id === "string" &&
-            typeof block.name === "string" &&
-            Boolean(block.arguments) &&
-            typeof block.arguments === "object" &&
-            !Array.isArray(block.arguments)
-          );
-        })
-      );
+      break;
     default:
       return false;
   }
+  if (typeof content === "string") return role !== "assistant" && role !== "toolResult";
+  return (
+    Array.isArray(content) &&
+    content.every((block) => {
+      if (!isObject(block)) return false;
+      switch (block.type) {
+        case "text":
+          return typeof block.text === "string";
+        case "image":
+          return role !== "assistant" && role !== "system" && strings(block, "data", "mimeType");
+        case "thinking":
+          return role === "assistant" && typeof block.thinking === "string";
+        case "toolCall":
+          return role === "assistant" && strings(block, "id", "name") && isObject(block.arguments);
+        default:
+          return false;
+      }
+    })
+  );
 }
 
-function readRegularFile(file: string): string {
+function withRegularFile<T>(
+  file: string,
+  notRegular: string,
+  read: (fd: number, stat: fs.Stats) => T,
+): T {
   const fd = fs.openSync(
     file,
     fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW,
   );
   try {
-    if (!fs.fstatSync(fd).isFile())
-      throw new Error(`Pi session path is not a regular file: ${file}`);
-    return fs.readFileSync(fd, "utf8");
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) throw new Error(notRegular);
+    return read(fd, stat);
   } finally {
     fs.closeSync(fd);
   }
@@ -308,56 +288,46 @@ function readRegularFile(file: string): string {
 // An unterminated malformed tail may still be in flight, so only its valid prefix
 // participates in a checkpoint; a later poll can prove the completed record.
 function readSessionFile(file: string): ParsedSessionFile {
-  const lines = readRegularFile(file).split("\n");
-  const tail = lines.pop() ?? "";
-  const records = [
-    ...lines.map((line) => ({ line, terminated: true })),
-    ...(tail ? [{ line: tail, terminated: false }] : []),
-  ];
+  const lines = withRegularFile(file, `Pi session path is not a regular file: ${file}`, (fd) =>
+    fs.readFileSync(fd, "utf8"),
+  ).split("\n");
   let header: Json | undefined;
   let corruptLine: number | undefined;
   let tornTail = false;
   const entries: Json[] = [];
-  for (let index = 0; index < records.length; index++) {
-    const record = records[index];
-    const line = record.line.endsWith("\r") ? record.line.slice(0, -1) : record.line;
+  for (const [index, line] of lines.entries()) {
+    // JSON.parse already tolerates the carriage return in CRLF.
     if (!line.trim()) continue;
-    let value: unknown;
+    let entry: unknown;
     try {
-      value = JSON.parse(line);
+      entry = JSON.parse(line);
     } catch {
-      if (!record.terminated) {
-        tornTail = true;
-        break;
-      }
-      corruptLine = index + 1;
+      if (index === lines.length - 1) tornTail = true;
+      else corruptLine = index + 1;
       break;
-    }
-    if (!value || typeof value !== "object" || Array.isArray(value)) {
-      corruptLine = index + 1;
-      break;
-    }
-    const entry = value as Json;
-    if (!header) {
-      if (entry.type !== "session" || typeof entry.id !== "string" || !entry.id) {
-        corruptLine = index + 1;
-        break;
-      }
-      header = entry;
-      continue;
     }
     if (
-      entry.type === "session" ||
-      typeof entry.type !== "string" ||
-      typeof entry.id !== "string" ||
-      !entry.id ||
-      (entry.parentId !== null && typeof entry.parentId !== "string") ||
-      (entry.type === "message" && !validSessionMessage(entry))
+      isObject(entry) &&
+      typeof entry.id === "string" &&
+      entry.id &&
+      typeof entry.type === "string"
     ) {
-      corruptLine = index + 1;
-      break;
+      if (!header && entry.type === "session") {
+        header = entry;
+        continue;
+      }
+      if (
+        header &&
+        entry.type !== "session" &&
+        (entry.parentId === null || typeof entry.parentId === "string") &&
+        (entry.type !== "message" || validSessionMessage(entry))
+      ) {
+        entries.push(entry);
+        continue;
+      }
     }
-    entries.push(entry);
+    corruptLine = index + 1;
+    break;
   }
   if (!header)
     throw new Error(
@@ -384,15 +354,15 @@ function readSessionFile(file: string): ParsedSessionFile {
   return { header, entries, branch, leafId: leafId ?? null, corruptLine, tornTail };
 }
 
-function sessionMessageText(entry: Json): string | undefined {
-  const content = object(entry.message).content;
+function messageTextBlocks(blocks: Json[]): string[] {
+  return blocks.flatMap((block) =>
+    block.type === "text" && typeof block.text === "string" ? [block.text] : [],
+  );
+}
+
+function sessionMessageText(content: unknown): string | undefined {
   if (typeof content === "string") return content;
-  if (!Array.isArray(content)) return undefined;
-  return content
-    .map(object)
-    .filter((part) => part.type === "text" && typeof part.text === "string")
-    .map((part) => part.text as string)
-    .join("\n");
+  if (Array.isArray(content)) return messageTextBlocks(list(content)).join("\n");
 }
 
 // A removed agent cannot be resumed to run the bridge's live probe. A
@@ -412,7 +382,7 @@ export function hasPersistedPiReport(attempt: DispatchAttempt, cwd: string): boo
           object(entry.details).reportId === attempt.reportId) ||
           (entry.type === "message" &&
             object(entry.message).role === "user" &&
-            sessionMessageText(entry)?.startsWith(marker))),
+            sessionMessageText(object(entry.message).content)?.startsWith(marker))),
     );
   } catch {
     return false;
@@ -507,9 +477,12 @@ interface Turn {
 
 type ChildSourceFormat = "async_events" | "transcript" | "session_v3";
 
+function tailSource(filePath: string | undefined, format: ChildSourceFormat) {
+  return filePath ? { filePath, format } : undefined;
+}
+
 interface LiveTailWatch {
   cursor: IncrementalJsonlCursor;
-  format: ChildSourceFormat;
   run?: ActiveAsyncRunRecord;
   cursorKey?: string;
   targetTaskId?: string;
@@ -522,7 +495,6 @@ interface LiveTailWatch {
 }
 
 interface ForegroundSubagentTracker {
-  toolCallId: string;
   rowBindings: Map<string, ActiveAsyncChildRecord>;
   childWatches: Map<string, LiveTailWatch>;
 }
@@ -531,7 +503,6 @@ interface AsyncRunTracker {
   run: ActiveAsyncRunRecord;
   parentWatch: LiveTailWatch;
   childWatches: Map<string, LiveTailWatch>;
-  childTaskIds: Map<string, string>;
 }
 
 function piEffortLevels(model: Json): string[] | undefined {
@@ -544,7 +515,7 @@ function piEffortLevels(model: Json): string[] | undefined {
   );
 }
 
-type Setting = { desired?: string; applied?: string; lastError?: string };
+type Setting = { desired?: string; applied?: string };
 
 function newTurn(generation: number, envelope?: PromptEnvelope): Turn {
   const trigger = envelope ? (envelope.trigger ?? "user") : "auto";
@@ -581,6 +552,39 @@ function terminalStatus(value: unknown): SubAgentInfo["status"] | undefined {
     return "stopped";
 }
 
+function subagentStepLookup(value: unknown): (index: number) => Json | undefined {
+  const rows = list(value);
+  // Older Pi recordings can repeat index 0 for every child.
+  const indices = rows.map((row) => row.index);
+  const indexed =
+    indices.every((index) => typeof index === "number") && new Set(indices).size === indices.length;
+  return indexed ? (index) => rows.find((row) => row.index === index) : (index) => rows[index];
+}
+
+function statusLastTool(row: Json): string | undefined {
+  return text(object(row.activity).currentTool) ?? text(row.currentTool);
+}
+
+function findCanonicalStep(steps: Json[], child: ActiveAsyncChildRecord): Json | undefined {
+  return steps.find(
+    (step, index) => resolveCanonicalChildId(step, index) === child.canonicalChildId,
+  );
+}
+
+function indexedChild(
+  taskId: string,
+  stepIndex: number,
+  step: Json,
+  status: ActiveAsyncChildRecord["status"] = "running",
+): ActiveAsyncChildRecord {
+  return {
+    taskId,
+    stepIndex,
+    canonicalChildId: resolveCanonicalChildId(step, stepIndex),
+    status,
+  };
+}
+
 function workflowTaskId(run: ActiveAsyncRunRecord, index: number, key: string): string {
   const candidate = makeSyntheticSubagentTaskId(run.toolCallId, index);
   return run.children.some((child) => child.taskId === candidate)
@@ -589,22 +593,16 @@ function workflowTaskId(run: ActiveAsyncRunRecord, index: number, key: string): 
 }
 
 function executionDuration(...records: (Json | undefined)[]): number | undefined {
-  for (const r of records) {
-    const duration = num(r?.durationMs ?? object(r?.progressSummary).durationMs);
-    if (duration !== undefined && Number.isSafeInteger(duration) && duration >= 0) return duration;
+  const milliseconds = (value: unknown): value is number =>
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+  for (const row of records) {
+    const duration = row?.durationMs ?? object(row?.progressSummary).durationMs;
+    if (milliseconds(duration)) return duration;
   }
-  for (const r of records) {
-    const start = num(r?.startedAt),
-      end = num(r?.endedAt);
-    if (
-      start !== undefined &&
-      end !== undefined &&
-      Number.isSafeInteger(start) &&
-      Number.isSafeInteger(end) &&
-      start >= 0 &&
-      end >= start
-    )
-      return end - start;
+  for (const row of records) {
+    const { startedAt, endedAt } = row ?? {};
+    if (milliseconds(startedAt) && milliseconds(endedAt) && endedAt >= startedAt)
+      return endedAt - startedAt;
   }
 }
 
@@ -643,7 +641,6 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
   private readonly effort: Setting;
   private panelTools: PanelToolset | null = null;
   private appliedPanelTools: PanelToolset | null = null;
-  private panelToolsError?: string;
   private rpc?: PiRpcClient;
   private rpcEnv?: NodeJS.ProcessEnv;
   private compactingRpc?: PiRpcClient;
@@ -750,14 +747,10 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     session.settledAsyncRuns = structuredClone(state.settledAsyncRuns ?? []);
     for (const run of session.activeAsyncRuns) {
       for (const child of run.children) {
-        if (child.execution?.model || child.execution?.effort || child.hasLiveEvents) {
-          const entry = session.getOrCreateProjectionState(child.taskId);
-          if (child.execution?.model || child.execution?.effort) {
-            entry.emittedExecution = { ...child.execution };
-            entry.state.execution = { ...child.execution };
-          }
-          if (child.hasLiveEvents) entry.hasLiveEvents = true;
-        }
+        if (child.execution?.model || child.execution?.effort)
+          session.seedChildExecution(child.taskId, child.execution);
+        if (child.hasLiveEvents)
+          session.getOrCreateProjectionState(child.taskId).hasLiveEvents = true;
       }
     }
     session.scheduleReconciliation();
@@ -1052,17 +1045,13 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         if (env.AGY_ACP_CCPA_BASE_URL === undefined && !this.options.catalogOnly)
           this.acpRoute = this.options.ccpaProxy.registerSession(this.acpObserver(generation));
         env.AGY_ACP_CCPA_BASE_URL ??= this.acpRoute?.url ?? this.options.ccpaProxy.url;
-        const bypass = (value: string | undefined) =>
-          [
-            ...new Set([
-              ...(value ?? "")
-                .split(",")
-                .map((entry) => entry.trim())
-                .filter(Boolean),
-              "localhost",
-              "127.0.0.1",
-            ]),
-          ].join(",");
+        const bypass = (value: string | undefined) => {
+          const entries = (value ?? "")
+            .split(",")
+            .map((entry) => entry.trim())
+            .filter(Boolean);
+          return [...new Set([...entries, "localhost", "127.0.0.1"])].join(",");
+        };
         const { NO_PROXY, no_proxy } = env;
         env.NO_PROXY = bypass(NO_PROXY ?? no_proxy);
         env.no_proxy = bypass(no_proxy ?? NO_PROXY);
@@ -1156,25 +1145,21 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       ]);
       if (!this.current(generation, rpc)) throw new Error("Pi startup cancelled");
       this.acpVariants.clear();
-      const available = models.flatMap((row) => {
+      const available = models.flatMap<PiAvailableModel>((row) => {
         const model = object(row);
         const provider = text(model.provider),
           modelId = text(model.id ?? model.modelId);
-        if (provider === ACP && modelId)
-          this.acpVariants.set(modelId, object(model.thinkingLevelMap));
-        return provider && modelId
-          ? [
-              {
-                id: `${provider}/${modelId}`,
-                provider,
-                modelId,
-                name: text(model.name),
-                reasoning: model.reasoning === true,
-                effortLevels: piEffortLevels(model),
-                contextWindow: num(model.contextWindow),
-              },
-            ]
-          : [];
+        if (!provider || !modelId) return [];
+        if (provider === ACP) this.acpVariants.set(modelId, object(model.thinkingLevelMap));
+        return {
+          id: `${provider}/${modelId}`,
+          provider,
+          modelId,
+          name: text(model.name),
+          reasoning: model.reasoning === true,
+          effortLevels: piEffortLevels(model),
+          contextWindow: num(model.contextWindow),
+        };
       });
       if (this.options.catalogOnly && available.length !== models.length)
         throw new Error("Malformed Pi model catalog");
@@ -1195,22 +1180,17 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         : available;
       if (this.options.catalogOnly && available.length > 0 && this.models.length === 0)
         throw new PiModelsFilteredError();
-      this.commands = commands.flatMap((command) =>
-        typeof command.name === "string"
-          ? [
-              {
-                name: command.name,
-                description: text(command.description) ?? "",
-                argumentHint: text(command.argumentHint) ?? "",
-                source:
-                  command.source === "skill" ||
-                  command.source === "prompt" ||
-                  command.source === "extension"
-                    ? command.source
-                    : "pi",
-              },
-            ]
-          : [],
+      this.commands = commands.flatMap<CommandInfo>(
+        ({ name, description, argumentHint, source }) => {
+          if (typeof name !== "string") return [];
+          return {
+            name,
+            description: text(description) ?? "",
+            argumentHint: text(argumentHint) ?? "",
+            source:
+              source === "skill" || source === "prompt" || source === "extension" ? source : "pi",
+          };
+        },
       );
       this.levels = levels;
       this.effort.applied = rpcState.thinkingLevel;
@@ -1230,7 +1210,6 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       this.subagentsSessionId = ready.subagentsSessionId ?? undefined;
       this.bridgeOwnedToolNames = new Set(ready.ownerToolNames);
       this.appliedPanelTools = this.panelTools;
-      this.panelToolsError = undefined;
       this.scheduleCaptureDetached(rpc.pid);
       this.emit("commands", this.getCommands());
     } catch (error) {
@@ -1364,6 +1343,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     if (compact && envelope.attachmentIds?.length)
       throw new Error("/compact does not accept attachments");
     turn.compact = Boolean(compact);
+    const command = compact ? "compact" : "prompt";
     this.activeTurn = this.openingTurn = turn;
     const checkBeforeWrite = () => {
       if (
@@ -1373,10 +1353,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         !this.disposed &&
         this.processGeneration === turn.generation
       )
-        throw new PiRpcResponseError(
-          compact ? "compact" : "prompt",
-          "Pi is already processing a turn",
-        );
+        throw new PiRpcResponseError(command, "Pi is already processing a turn");
       if (!this.live(turn) || this.interrupting) throw new Error("Pi prompt dispatch cancelled");
     };
     try {
@@ -1393,13 +1370,10 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         if (this.compactionBoundary)
           throw new PiRpcResponseError("compact", "Waiting for Pi compaction checkpoint");
         if (this.compactingRpc === rpc)
-          throw new PiRpcResponseError(
-            compact ? "compact" : "prompt",
-            "Pi is already processing a turn",
-          );
+          throw new PiRpcResponseError(command, "Pi is already processing a turn");
         checkBeforeWrite();
         const acpError = this.acpPromptError(envelope.text, Boolean(compact));
-        if (acpError) throw new PiRpcResponseError(compact ? "compact" : "prompt", acpError);
+        if (acpError) throw new PiRpcResponseError(command, acpError);
         const hadUnanchoredInput = this.hasUnanchoredInput;
         if (!compact && !this.hasConfirmedTurns && !this.persistedSessionAnchor) {
           turn.anchorInput = {
@@ -1570,16 +1544,9 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     const steer = turn.steer;
     delete turn.steer;
     if (outcome === "read") {
-      if (steer?.claimed) {
+      if (steer?.claimed && this.lifecycle) {
         const { inputId, trigger = "user" } = steer.input.envelope;
-        this.lifecycle?.({
-          turnId: turn.id,
-          stepId: inputId,
-          kind: "user",
-          marker: "stepEnd",
-          at: Date.now(),
-          trigger,
-        });
+        this.recordUserRead(turn, inputId, trigger, Date.now());
       }
       turn.replyTextLength = 0;
       turn.messageBaseOffset = 0;
@@ -1591,11 +1558,13 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
   setModel(model: string, effort?: string): void {
     this.model.desired = model;
     this.effort.desired = effort;
-    if (this.rpc && !this.starting && !this.isRunning)
-      void this.applyOptions(this.rpc, this.processGeneration);
+    this.applyIdleOptions();
   }
   setEffort(level: string): void {
     this.effort.desired = level;
+    this.applyIdleOptions();
+  }
+  private applyIdleOptions(): void {
     if (this.rpc && !this.starting && !this.isRunning)
       void this.applyOptions(this.rpc, this.processGeneration);
   }
@@ -1605,9 +1574,8 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     try {
       this.panelHttp.notifyToolsetChanged(this.sessionKey);
       this.appliedPanelTools = tools;
-      this.panelToolsError = undefined;
-    } catch (error) {
-      this.panelToolsError = message(error);
+    } catch {
+      // Keep the prior applied toolset when the bridge cannot be notified.
     }
   }
   setPiConfig(
@@ -1637,9 +1605,8 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
           await setter(desired);
           if (!this.current(generation, rpc)) return;
           setting.applied = target;
-          setting.lastError = undefined;
-        } catch (error) {
-          if (this.current(generation, rpc)) setting.lastError = message(error);
+        } catch {
+          // Leave the setting pending for the next apply attempt.
         }
       };
       const previousModel = this.model.applied;
@@ -1730,6 +1697,17 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
 
   private readonly lifecycle: ReturnType<typeof lifecycleWriter>;
 
+  private recordUserRead(turn: Turn, inputId: string, trigger: InputTrigger, at: number): void {
+    this.lifecycle?.({
+      turnId: turn.id,
+      stepId: inputId,
+      kind: "user",
+      marker: "stepEnd",
+      at,
+      trigger,
+    });
+  }
+
   private recordAssistantEnd(turn: Turn, msg: Json, at: number): void {
     const observation = this.sessionId
       ? this.lifecycle
@@ -1792,14 +1770,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       const manual = reason === "manual" && turn?.compact && turn.written && this.live(turn);
       if (event.type === "compaction_start") {
         this.compactingRpc = this.rpc;
-        if (manual && turn.inputId) {
-          turn.accepted = true;
-          this.emit("user_message_accepted", {
-            inputId: turn.inputId,
-            reportId: turn.reportId,
-            generation: turn.generation,
-          });
-        }
+        if (manual && turn.inputId) this.acceptUserMessage(turn);
         this.event({ kind: "compact", content: `Compacting context (${reason})` });
       } else {
         this.compactingRpc = undefined;
@@ -1951,18 +1922,11 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       }
       case "message_end": {
         if (msg.role === "user" && turn.written && turn.inputId && !turn.accepted) {
-          this.lifecycle?.({
-            turnId: turn.id,
-            stepId: turn.inputId,
-            kind: "user",
-            marker: "stepEnd",
-            at,
-            trigger: turn.trigger,
-          });
+          this.recordUserRead(turn, turn.inputId, turn.trigger, at);
           if (turn.anchorInput) {
             // Skills, input hooks and image normalization finalize the text before
             // Pi emits message_end and only then appends it to the JSONL file.
-            turn.anchorInput.text = sessionMessageText({ message: msg }) ?? turn.anchorInput.text;
+            turn.anchorInput.text = sessionMessageText(msg.content) ?? turn.anchorInput.text;
             if (this.rpc) this.schedulePersistedAnchor(turn, this.rpc, true);
           }
           if (!turn.paired) this.acceptUserMessage(turn);
@@ -1991,10 +1955,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
             this.finishSteer(turn, "read");
           this.recordAssistantEnd(turn, msg, at);
           const blocks = list(msg.content);
-          turn.finalText = blocks
-            .filter((block) => block.type === "text")
-            .map((block) => text(block.text) ?? "")
-            .join("");
+          turn.finalText = messageTextBlocks(blocks).join("");
           const replyUsage = object(msg.usage);
           // The context hook can supersede only provably empty failed assistant
           // records. Never schedule a replacement the hook could not remove.
@@ -2156,15 +2117,8 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       case "thinking_delta": {
         const delta = text(update.delta) ?? "";
         block.content += delta;
-        if (update.type === "text_delta") {
-          block.emittedTextLength += delta.length;
-          turn.replyTextLength += delta.length;
-        }
-        this.event({
-          kind: update.type,
-          content: delta,
-          ...(update.type === "thinking_delta" && { startedAt: block.startedAt }),
-        });
+        if (update.type === "text_delta") this.emitTextDelta(turn, block, delta);
+        else this.event({ kind: "thinking_delta", content: delta, startedAt: block.startedAt });
         break;
       }
       case "text_end":
@@ -2174,12 +2128,8 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         const streamed = block.content;
         block.content = text(update.content) ?? streamed;
         if (update.type === "text_end") {
-          if (block.content.startsWith(streamed) && streamed.length < block.content.length) {
-            const delta = block.content.slice(streamed.length);
-            block.emittedTextLength += delta.length;
-            turn.replyTextLength += delta.length;
-            this.event({ kind: "text_delta", content: delta });
-          }
+          if (block.content.startsWith(streamed) && streamed.length < block.content.length)
+            this.emitTextDelta(turn, block, block.content.slice(streamed.length));
           this.event({ kind: "text", content: block.content });
         } else {
           const durationMs = Math.max(0, (block.thinkingEndedAt ?? now) - block.startedAt);
@@ -2204,6 +2154,12 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         break;
       }
     }
+  }
+
+  private emitTextDelta(turn: Turn, block: BlockState, delta: string): void {
+    block.emittedTextLength += delta.length;
+    turn.replyTextLength += delta.length;
+    this.event({ kind: "text_delta", content: delta });
   }
 
   private acceptUserMessage(turn: Turn): void {
@@ -2364,7 +2320,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
                   (entry) =>
                     entry.type === "message" &&
                     object(entry.message).role === "user" &&
-                    sessionMessageText(entry) === input.text,
+                    sessionMessageText(object(entry.message).content) === input.text,
                 )
             : undefined;
           if (persistedInput && parsed.leafId && parsed.entries.length > input.beforeEntryCount) {
@@ -2388,13 +2344,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
             if (anchor.entryCount >= this.minEntryCount) {
               this.expectedLeafAnchorId = anchor.leafId;
               this.minEntryCount = anchor.entryCount;
-              if (this.sessionProof)
-                this.sessionProof = {
-                  ...this.sessionProof,
-                  sessionFile,
-                  leafId: anchor.leafId,
-                  entryCount: anchor.entryCount,
-                };
+              this.updateSessionProof();
             }
             anchorToSave = anchor;
             continue;
@@ -2498,14 +2448,18 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       this.restrictManagedSessionFile(checkpointFile);
       this.sessionFile = checkpointFile;
     }
+    this.updateSessionProof();
+    this.emit("session_checkpoint");
+  }
+
+  private updateSessionProof(): void {
     if (this.sessionProof)
       this.sessionProof = {
         ...this.sessionProof,
-        leafId,
-        entryCount: count,
+        leafId: this.expectedLeafAnchorId,
+        entryCount: this.minEntryCount,
         sessionFile: this.sessionFile,
       };
-    this.emit("session_checkpoint");
   }
 
   async probeDispatchedReport(
@@ -2540,11 +2494,16 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     return { ...result, sessionProof: this.sessionProof };
   }
 
-  private extensionUi(change: UiChange): void {
-    this.emit("extension_ui", {
+  private extensionUiIdentity() {
+    return {
       workspaceId: this.config.workspaceId ?? "",
       agentId: this.config.agentId ?? "",
       processGeneration: this.processGeneration,
+    };
+  }
+  private extensionUi(change: UiChange): void {
+    this.emit("extension_ui", {
+      ...this.extensionUiIdentity(),
       change,
     } satisfies ExtensionUiEvent);
   }
@@ -2589,9 +2548,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     const request: UiDialogRequest = {
       requestId: id,
       method,
-      workspaceId: this.config.workspaceId ?? "",
-      agentId: this.config.agentId ?? "",
-      processGeneration: this.processGeneration,
+      ...this.extensionUiIdentity(),
       title: text(event.title) ?? "",
       message: text(event.message),
       options: Array.isArray(event.options)
@@ -2687,23 +2644,14 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     const asyncLaunch = args.async === true;
     const children: ActiveAsyncRunRecord["children"] = steps.map((step, index) => {
       const taskId = makeSyntheticSubagentTaskId(id, index);
-      this.event({
-        kind: "subagent_start",
-        content: "",
-        subagent: {
-          taskId,
-          description: text(step.agent ?? step.workflow) ?? "Subagent",
-          prompt: text(step.task),
-          status: "running",
-          cancellable: asyncLaunch,
-        },
-      });
-      return {
+      this.subagentEvent("subagent_start", {
         taskId,
-        stepIndex: index,
-        canonicalChildId: resolveCanonicalChildId(step, index),
+        description: text(step.agent ?? step.workflow) ?? "Subagent",
+        prompt: text(step.task),
         status: "running",
-      };
+        cancellable: asyncLaunch,
+      });
+      return indexedChild(taskId, index, step);
     });
     turn.subagents.set(id, { mode, asyncLaunch, children });
   }
@@ -2714,16 +2662,21 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
   ): void {
     if (tool.emitted) return;
     tool.emitted = true;
-    const formatted = formatPiToolUse(tool.name, tool.args, this.bridgeOwnedToolNames);
+    const formatted = this.formatTool(tool.name, tool.args);
     this.event({
       kind: "tool_use",
       ...formatted,
-      toolInput:
-        formatted.toolInput ??
-        (formatted.toolSource === "panel" ? { tool: formatted.toolName } : undefined),
       toolUseId: id,
       startedAt: tool.startedAt,
     });
+  }
+
+  private formatTool(name: string, args?: Json) {
+    const formatted = formatPiToolUse(name, args, this.bridgeOwnedToolNames);
+    const toolInput =
+      formatted.toolInput ??
+      (formatted.toolSource === "panel" ? { tool: formatted.toolName } : undefined);
+    return { ...formatted, toolInput };
   }
 
   private updateTool(turn: Turn, event: Json): void {
@@ -2734,7 +2687,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     const detail = object(object(event.partialResult).details);
     let tracker = this.foregroundTrackers.get(id);
     if (!tracker) {
-      tracker = { toolCallId: id, rowBindings: new Map(), childWatches: new Map() };
+      tracker = { rowBindings: new Map(), childWatches: new Map() };
       this.foregroundTrackers.set(id, tracker);
     }
 
@@ -2765,24 +2718,13 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
           if (!child && call.mode === "workflow") {
             const index = call.children.length;
             const taskId = makeSyntheticSubagentTaskId(id, index);
-            const canonicalChildId = resolveCanonicalChildId(row, index);
-            const initialStatus = terminalStatus(row.state ?? row.status) ?? "running";
-            child = {
-              taskId,
-              stepIndex: index,
-              canonicalChildId,
-              status: initialStatus,
-            };
+            child = indexedChild(taskId, index, row, terminalStatus(row.state ?? row.status));
             call.children.push(child);
-            this.event({
-              kind: "subagent_start",
-              content: "",
-              subagent: {
-                taskId,
-                description: text(row.agent) ?? canonicalChildId,
-                status: "running",
-                cancellable: call.asyncLaunch,
-              },
+            this.subagentEvent("subagent_start", {
+              taskId,
+              description: text(row.agent) ?? child.canonicalChildId,
+              status: "running",
+              cancellable: call.asyncLaunch,
             });
           }
           if (!child) continue;
@@ -2792,65 +2734,29 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         }
 
         const observed = observedStatusExecution(row);
-        const lastTool = text(object(row.activity).currentTool) ?? text(row.currentTool);
+        const lastTool = statusLastTool(row);
         this.emitSubagentMetaProgress(child.taskId, call.asyncLaunch, observed, lastTool);
 
         if (!terminalStatus(child.status) && !tracker.childWatches.has(child.taskId)) {
           const childRunId = text(row.runId);
-          const root = this.asyncRunsRoot();
-          const eventsPath =
-            childRunId && isSafeChildRunId(childRunId) && root
-              ? path.join(root, childRunId, "events.jsonl")
-              : undefined;
+          const eventsPath = this.foregroundEventsPath(childRunId);
           const sessionFile = text(row.sessionFile ?? row.sessionPath);
-          if (eventsPath && (fs.existsSync(eventsPath) || !sessionFile)) {
-            this.attachForegroundWatch(
-              tracker,
-              child.taskId,
-              eventsPath,
-              "async_events",
-              call.asyncLaunch,
-            );
-          } else if (sessionFile) {
-            this.attachForegroundWatch(
-              tracker,
-              child.taskId,
-              sessionFile,
-              "session_v3",
-              call.asyncLaunch,
-            );
-          } else if (eventsPath) {
-            this.attachForegroundWatch(
-              tracker,
-              child.taskId,
-              eventsPath,
-              "async_events",
-              call.asyncLaunch,
-            );
-          }
+          const source =
+            eventsPath && (fs.existsSync(eventsPath) || !sessionFile)
+              ? tailSource(eventsPath, "async_events")
+              : tailSource(sessionFile, "session_v3");
+          this.attachForegroundWatch(tracker, child.taskId, source, call.asyncLaunch);
         }
       }
       this.pollForegroundTracker(tracker);
       return;
     }
 
-    const results = list(detail.results);
-    const progress = list(detail.progress);
-    const pickIndexed = (items: Json[], stepIndex: number): Json | undefined => {
-      if (items.some((item) => typeof item.index === "number")) {
-        const indices = items.map((item) => item.index);
-        if (
-          indices.every((index) => typeof index === "number") &&
-          new Set(indices).size === indices.length
-        ) {
-          return items.find((item) => item.index === stepIndex);
-        }
-      }
-      return items[stepIndex];
-    };
+    const resultAt = subagentStepLookup(detail.results);
+    const progressAt = subagentStepLookup(detail.progress);
     for (const child of call.children) {
-      const p = pickIndexed(progress, child.stepIndex);
-      const r = pickIndexed(results, child.stepIndex);
+      const p = progressAt(child.stepIndex);
+      const r = resultAt(child.stepIndex);
       const observed = {
         ...observedStatusExecution(p),
         ...observedStatusExecution(r),
@@ -2861,39 +2767,15 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       if (!terminalStatus(child.status) && !tracker.childWatches.has(child.taskId)) {
         const transcriptPath = text(r?.transcriptPath ?? p?.transcriptPath);
         const childRunId = text(r?.runId ?? p?.runId ?? r?.asyncId ?? p?.asyncId);
-        const root = this.asyncRunsRoot();
-        const eventsPath =
-          childRunId && isSafeChildRunId(childRunId) && root
-            ? path.join(root, childRunId, "events.jsonl")
-            : undefined;
+        const eventsPath = this.foregroundEventsPath(childRunId);
         const sessionFile = text(
           r?.sessionFile ?? r?.sessionPath ?? p?.sessionFile ?? p?.sessionPath,
         );
-        if (transcriptPath) {
-          this.attachForegroundWatch(
-            tracker,
-            child.taskId,
-            transcriptPath,
-            "transcript",
-            call.asyncLaunch,
-          );
-        } else if (eventsPath) {
-          this.attachForegroundWatch(
-            tracker,
-            child.taskId,
-            eventsPath,
-            "async_events",
-            call.asyncLaunch,
-          );
-        } else if (sessionFile) {
-          this.attachForegroundWatch(
-            tracker,
-            child.taskId,
-            sessionFile,
-            "session_v3",
-            call.asyncLaunch,
-          );
-        }
+        const source =
+          tailSource(transcriptPath, "transcript") ??
+          tailSource(eventsPath, "async_events") ??
+          tailSource(sessionFile, "session_v3");
+        this.attachForegroundWatch(tracker, child.taskId, source, call.asyncLaunch);
       }
     }
     this.pollForegroundTracker(tracker);
@@ -2909,16 +2791,14 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     if (tool) this.emitToolUse(id, tool);
     const result = object(event.result),
       detail = object(result.details);
-    const formatted = formatPiToolUse(name, tool?.args, this.bridgeOwnedToolNames);
+    const { toolName, toolInput, toolSource } = this.formatTool(name, tool?.args);
     this.event({
       kind: "tool_result",
       content: extractPiToolResultText(result.content),
       toolUseId: id,
-      toolName: formatted.toolName,
-      toolInput:
-        formatted.toolInput ??
-        (formatted.toolSource === "panel" ? { tool: formatted.toolName } : undefined),
-      toolSource: formatted.toolSource,
+      toolName,
+      toolInput,
+      toolSource,
       durationMs: tool ? Date.now() - tool.startedAt : undefined,
       isError: event.isError === true,
     });
@@ -2941,34 +2821,30 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       };
       const steps = list(this.runStatus(run)?.steps);
       if (steps.length)
-        run.children = steps.map((step, index) => ({
-          taskId: makeSyntheticSubagentTaskId(id, index),
-          stepIndex: index,
-          canonicalChildId: resolveCanonicalChildId(step, index),
-          status: step.status === "pending" ? "pending" : "running",
-        }));
+        run.children = steps.map((step, index) =>
+          indexedChild(
+            makeSyntheticSubagentTaskId(id, index),
+            index,
+            step,
+            step.status === "pending" ? "pending" : "running",
+          ),
+        );
       for (const child of run.children) {
         const step = steps[child.stepIndex];
         const existing = child.stepIndex < call.children.length;
         const execution = observedStatusExecution(step);
         if (execution.model) {
           child.execution = execution;
-          const entry = this.getOrCreateProjectionState(child.taskId);
-          entry.state.execution = { ...execution };
-          entry.emittedExecution = { ...execution };
+          this.seedChildExecution(child.taskId, execution);
         }
         if (existing && tool?.args.async === true && !execution.model && !execution.effort)
           continue;
-        this.event({
-          kind: existing ? "subagent_progress" : "subagent_start",
-          content: "",
-          subagent: {
-            taskId: child.taskId,
-            description: existing ? "" : (text(step?.agent) ?? "Subagent"),
-            status: "running",
-            cancellable: true,
-            ...execution,
-          },
+        this.subagentEvent(existing ? "subagent_progress" : "subagent_start", {
+          taskId: child.taskId,
+          description: existing ? "" : (text(step?.agent) ?? "Subagent"),
+          status: "running",
+          cancellable: true,
+          ...execution,
         });
       }
       this.activeAsyncRuns.push(run);
@@ -2981,16 +2857,9 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       void this.captureDetached(this.rpc?.pid);
       return;
     }
-    const results = list(detail.results);
-    // Older Pi recordings can repeat index 0 for every child.
-    const indices = results.map((result) => result.index);
-    const indexed =
-      indices.every((index) => typeof index === "number") &&
-      new Set(indices).size === indices.length;
+    const resultAt = subagentStepLookup(detail.results);
     for (const child of call.children) {
-      const result = indexed
-        ? results.find((item) => item.index === child.stepIndex)
-        : results[child.stepIndex];
+      const result = resultAt(child.stepIndex);
       this.childDone(
         child.taskId,
         terminalStatus(result?.status) ?? (event.isError === true ? "failed" : "completed"),
@@ -3053,19 +2922,15 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       if (enrichment && binding.detailSignature === signature) return;
       binding.detailSignature = signature;
     }
-    this.event({
-      kind: enrichment ? "subagent_enrichment" : "subagent_done",
-      content: "",
-      subagent: {
-        taskId,
-        description: "",
-        ...(!enrichment && { status }),
-        ...(summary && { summary }),
-        ...(events !== undefined ? { events, eventCount: events.length } : {}),
-        durationMs,
-        ...(model && { model }),
-        ...(effort && { effort }),
-      },
+    this.subagentEvent(enrichment ? "subagent_enrichment" : "subagent_done", {
+      taskId,
+      description: "",
+      ...(!enrichment && { status }),
+      ...(summary && { summary }),
+      ...(events !== undefined ? { events, eventCount: events.length } : {}),
+      durationMs,
+      ...(model && { model }),
+      ...(effort && { effort }),
     });
   }
   private closeTurnTools(turn: Turn, reason: string): void {
@@ -3141,17 +3006,16 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
           child.stepIndex = -1; // Unknown until the canonical roster identifies the keyed lane.
           if (!placeholder) {
             run.children.push(child);
-            this.event({
-              kind: "subagent_start",
-              toolUseId: run.toolCallId,
-              content: "",
-              subagent: {
+            this.subagentEvent(
+              "subagent_start",
+              {
                 taskId: child.taskId,
                 description: node.agent ?? node.label,
                 status: node.state === "queued" ? "queued" : "running",
                 cancellable: true,
               },
-            });
+              { toolUseId: run.toolCallId },
+            );
           }
           pairs.push({ node, child });
         }
@@ -3248,10 +3112,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         (child.stepIndex >= 0 && !pushed
           ? update.children.find((item) => item.stepIndex === child.stepIndex)
           : undefined);
-      const diskStep =
-        diskSteps.find(
-          (step, index) => resolveCanonicalChildId(step, index) === child.canonicalChildId,
-        ) ?? diskSteps[child.stepIndex];
+      const diskStep = findCanonicalStep(diskSteps, child) ?? diskSteps[child.stepIndex];
       const childRunId = text(diskStep?.runId ?? wireResult?.runId ?? child.childRunId);
       const childStep = list(this.childRunStatus(run, childRunId)?.steps)[0];
       if (pushed && !wireResult && !terminal) continue;
@@ -3353,9 +3214,9 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       // Drain complete records before terminal state makes tail handlers ignore them.
       const tracker = this.asyncTrackers.get(run.runId);
       if (!alreadySettled && tracker) {
-        this.pollLiveWatch(tracker.parentWatch, run);
+        this.pollLiveWatch(tracker.parentWatch);
         for (const watch of tracker.childWatches.values())
-          if (watch.targetTaskId === child.taskId) this.pollLiveWatch(watch, run);
+          if (watch.targetTaskId === child.taskId) this.pollLiveWatch(watch);
       }
       child.status = status;
       this.closeAsyncChildWatchesForTask(run.runId, child.taskId);
@@ -3407,15 +3268,16 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     if (!this.sessionFile) return false;
     return id === this.sessionFile || realpath(id) === realpath(this.sessionFile);
   };
-  private runStatus(run: ActiveAsyncRunRecord): Json | undefined {
+  private readRunStatus(dir: string, runId: string): Json | undefined {
     try {
-      const status = object(
-        JSON.parse(fs.readFileSync(path.join(run.asyncDir, "status.json"), "utf8")),
-      );
-      if (status.runId === run.runId && this.ownsSession(text(status.sessionId))) return status;
+      const status = object(JSON.parse(fs.readFileSync(path.join(dir, "status.json"), "utf8")));
+      if (status.runId === runId && this.ownsSession(text(status.sessionId))) return status;
     } catch {
       /* Status is written independently of the RPC stream. */
     }
+  }
+  private runStatus(run: ActiveAsyncRunRecord): Json | undefined {
+    return this.readRunStatus(run.asyncDir, run.runId);
   }
   private childRunStatus(
     run: ActiveAsyncRunRecord,
@@ -3423,24 +3285,14 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
   ): Json | undefined {
     if (!childRunId || childRunId === "." || childRunId === ".." || /[/\\]/.test(childRunId))
       return;
-    try {
-      const status = object(
-        JSON.parse(
-          fs.readFileSync(path.join(path.dirname(run.asyncDir), childRunId, "status.json"), "utf8"),
-        ),
-      );
-      if (status.runId === childRunId && this.ownsSession(text(status.sessionId))) return status;
-    } catch {
-      /* Child runner status is written independently of the parent run. */
-    }
+    // Child runner status is written independently of the parent run.
+    return this.readRunStatus(path.join(path.dirname(run.asyncDir), childRunId), childRunId);
   }
   private syncRunChildrenFromDisk(run: ActiveAsyncRunRecord, diskStatus?: Json): Json[] {
     const diskSteps = list(diskStatus?.steps);
     for (const child of run.children) {
       const step =
-        diskSteps.find(
-          (row, index) => resolveCanonicalChildId(row, index) === child.canonicalChildId,
-        ) ??
+        findCanonicalStep(diskSteps, child) ??
         (child.canonicalChildId === `step:${child.stepIndex}`
           ? diskSteps[child.stepIndex]
           : undefined);
@@ -3464,6 +3316,15 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     return undefined;
   }
 
+  private seedChildExecution(
+    taskId: string,
+    execution: NonNullable<ActiveAsyncChildRecord["execution"]>,
+  ): void {
+    const entry = this.getOrCreateProjectionState(taskId);
+    entry.emittedExecution = { ...execution };
+    entry.state.execution = { ...execution };
+  }
+
   private getOrCreateProjectionState(taskId: string) {
     let entry = this.subagentProjectionStates.get(taskId);
     if (!entry) {
@@ -3473,17 +3334,21 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     return entry;
   }
 
+  private subagentEvent(
+    kind: "subagent_start" | "subagent_progress" | "subagent_done" | "subagent_enrichment",
+    subagent: SubAgentInfo,
+    tool?: { toolUseId: string },
+  ): void {
+    this.event({ kind, ...tool, content: "", subagent });
+  }
+
   private emitSubagentInnerEvent(taskId: string, innerEvent: StreamEvent): void {
     if (this.disposed) return;
-    this.event({
-      kind: "subagent_progress",
-      content: "",
-      subagent: {
-        taskId,
-        description: "",
-        status: "running",
-        _innerEvent: innerEvent,
-      },
+    this.subagentEvent("subagent_progress", {
+      taskId,
+      description: "",
+      status: "running",
+      _innerEvent: innerEvent,
     });
   }
 
@@ -3514,37 +3379,24 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       nextModel !== prevExecution?.model ||
       nextEffort !== prevExecution?.effort ||
       nextLastTool !== entry.lastTool;
-    if (!changed) {
-      if (asyncChild && nextModel && !asyncChild.execution) {
-        asyncChild.execution = {
-          ...(nextModel ? { model: nextModel } : {}),
-          ...(nextEffort ? { effort: nextEffort } : {}),
-        };
-      }
-      return false;
-    }
     const nextExecution = {
       ...(nextModel ? { model: nextModel } : {}),
       ...(nextEffort ? { effort: nextEffort } : {}),
     };
-    entry.emittedExecution = nextExecution;
-    entry.state.execution = { ...nextExecution };
-    if (asyncChild && nextModel) {
+    if (asyncChild && nextModel && (changed || !asyncChild.execution)) {
       asyncChild.execution = { ...nextExecution };
     }
+    if (!changed) return false;
+    entry.emittedExecution = nextExecution;
+    entry.state.execution = { ...nextExecution };
     entry.lastTool = nextLastTool;
-    this.event({
-      kind: "subagent_progress",
-      content: "",
-      subagent: {
-        taskId,
-        description: "",
-        status: asyncChild?.status === "queued" ? "queued" : "running",
-        cancellable,
-        ...(nextModel ? { model: nextModel } : {}),
-        ...(nextEffort ? { effort: nextEffort } : {}),
-        ...(nextLastTool ? { lastTool: nextLastTool } : {}),
-      },
+    this.subagentEvent("subagent_progress", {
+      taskId,
+      description: "",
+      status: asyncChild?.status === "queued" ? "queued" : "running",
+      cancellable,
+      ...nextExecution,
+      ...(nextLastTool ? { lastTool: nextLastTool } : {}),
     });
     return true;
   }
@@ -3592,7 +3444,6 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
 
   private createLiveWatch(
     filePath: string,
-    format: ChildSourceFormat,
     onRecords: (records: Json[]) => void,
     options?: {
       initialOffset?: number;
@@ -3603,7 +3454,6 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
   ): LiveTailWatch {
     const watch: LiveTailWatch = {
       cursor: createIncrementalJsonlCursor(filePath, options?.initialOffset ?? 0),
-      format,
       run: options?.run,
       cursorKey: options?.cursorKey,
       targetTaskId: options?.targetTaskId,
@@ -3616,43 +3466,37 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
   }
 
   private refreshLiveWatchFs(watch: LiveTailWatch): void {
-    if (!watch.active || this.disposed) return;
-    if (!watch.fileWatcher && fs.existsSync(watch.cursor.filePath)) {
-      watch.dirWatcher?.close();
-      watch.dirWatcher = undefined;
-      watch.watchedDir = undefined;
-      try {
-        const watcher = fs.watch(watch.cursor.filePath, { persistent: false }, () =>
-          this.scheduleWatchPoll(watch),
-        );
-        watcher.on("error", () => undefined);
-        watch.fileWatcher = watcher;
-      } catch {
-        /* Poll timer remains as fallback. */
-      }
+    if (!watch.active || this.disposed || watch.fileWatcher) return;
+    const { filePath } = watch.cursor;
+    if (fs.existsSync(filePath)) {
+      this.closeDirectoryWatch(watch);
+      watch.fileWatcher = this.watchForTailChanges(watch, filePath);
       return;
     }
-    if (!watch.fileWatcher && !watch.dirWatcher) {
-      const parentDir = path.dirname(watch.cursor.filePath);
-      const grandParentDir = path.dirname(parentDir);
-      const watchDir = fs.existsSync(parentDir)
-        ? parentDir
-        : fs.existsSync(grandParentDir)
-          ? grandParentDir
-          : undefined;
-      if (watchDir) {
-        watch.watchedDir = watchDir;
-        try {
-          const watcher = fs.watch(watchDir, { persistent: false }, () =>
-            this.scheduleWatchPoll(watch),
-          );
-          watcher.on("error", () => undefined);
-          watch.dirWatcher = watcher;
-        } catch {
-          /* Poll timer remains as fallback. */
-        }
-      }
+    if (watch.dirWatcher) return;
+    const parent = path.dirname(filePath);
+    const grandparent = path.dirname(parent);
+    const directory = [parent, grandparent].find((dir) => fs.existsSync(dir));
+    if (directory) {
+      watch.watchedDir = directory;
+      watch.dirWatcher = this.watchForTailChanges(watch, directory);
     }
+  }
+
+  private watchForTailChanges(watch: LiveTailWatch, file: string): fs.FSWatcher | undefined {
+    try {
+      const watcher = fs.watch(file, { persistent: false }, () => this.scheduleWatchPoll(watch));
+      watcher.on("error", () => undefined);
+      return watcher;
+    } catch {
+      /* Poll timer remains as fallback. */
+    }
+  }
+
+  private closeDirectoryWatch(watch: LiveTailWatch): void {
+    watch.dirWatcher?.close();
+    watch.dirWatcher = undefined;
+    watch.watchedDir = undefined;
   }
 
   private scheduleWatchPoll(watch: LiveTailWatch): void {
@@ -3665,7 +3509,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     });
   }
 
-  private pollLiveWatch(watch: LiveTailWatch, run = watch.run): void {
+  private pollLiveWatch(watch: LiveTailWatch): void {
     if (!watch.active || this.disposed) return;
     if (!watch.fileWatcher) {
       if (
@@ -3673,13 +3517,12 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         watch.watchedDir !== path.dirname(watch.cursor.filePath) &&
         fs.existsSync(path.dirname(watch.cursor.filePath))
       ) {
-        watch.dirWatcher.close();
-        watch.dirWatcher = undefined;
-        watch.watchedDir = undefined;
+        this.closeDirectoryWatch(watch);
       }
       this.refreshLiveWatchFs(watch);
     }
     const records = readIncrementalJsonlRecords(watch.cursor);
+    const { run } = watch;
     if (run && watch.cursorKey) {
       run.tailCursors ??= {};
       run.tailCursors[watch.cursorKey] = consumedJsonlOffset(watch.cursor);
@@ -3691,48 +3534,40 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     watch.active = false;
     watch.fileWatcher?.close();
     watch.fileWatcher = undefined;
-    watch.dirWatcher?.close();
-    watch.dirWatcher = undefined;
-    watch.watchedDir = undefined;
+    this.closeDirectoryWatch(watch);
+  }
+
+  private foregroundEventsPath(childRunId?: string): string | undefined {
+    const root = this.asyncRunsRoot();
+    if (childRunId && isSafeChildRunId(childRunId) && root)
+      return path.join(root, childRunId, "events.jsonl");
   }
 
   private attachForegroundWatch(
     tracker: ForegroundSubagentTracker,
     taskId: string,
-    filePath: string,
-    format: ChildSourceFormat,
+    source: ReturnType<typeof tailSource>,
     cancellable: boolean,
   ): void {
-    if (this.disposed || tracker.childWatches.has(taskId)) return;
-    const watch = this.createLiveWatch(filePath, format, (records) => {
+    if (!source || this.disposed || tracker.childWatches.has(taskId)) return;
+    const { filePath, format } = source;
+    const watch = this.createLiveWatch(filePath, (records) => {
       for (const record of records) {
         this.projectRecordToChild(taskId, cancellable, record, format);
       }
     });
     tracker.childWatches.set(taskId, watch);
-    this.ensureForegroundPollTimer();
+    this.foregroundPollTimer = this.syncLivePollTimer(
+      this.foregroundTrackers,
+      this.foregroundPollTimer,
+      (tracker) => this.pollForegroundTracker(tracker),
+    );
   }
 
   private pollForegroundTracker(tracker: ForegroundSubagentTracker): void {
     if (this.disposed) return;
     for (const watch of tracker.childWatches.values()) {
       this.pollLiveWatch(watch);
-    }
-  }
-
-  private ensureForegroundPollTimer(): void {
-    if (!this.foregroundTrackers.size || this.disposed) {
-      clearInterval(this.foregroundPollTimer);
-      this.foregroundPollTimer = undefined;
-      return;
-    }
-    if (!this.foregroundPollTimer) {
-      this.foregroundPollTimer = setInterval(() => {
-        for (const tracker of this.foregroundTrackers.values()) {
-          this.pollForegroundTracker(tracker);
-        }
-      }, this.options.livePollIntervalMs ?? 250);
-      this.foregroundPollTimer.unref();
     }
   }
 
@@ -3743,10 +3578,8 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     tracker.childWatches.clear();
     tracker.rowBindings.clear();
     this.foregroundTrackers.delete(toolCallId);
-    if (!this.foregroundTrackers.size) {
-      clearInterval(this.foregroundPollTimer);
-      this.foregroundPollTimer = undefined;
-    }
+    if (!this.foregroundTrackers.size)
+      this.foregroundPollTimer = this.clearPollTimer(this.foregroundPollTimer);
   }
 
   private startAsyncRunTracker(run: ActiveAsyncRunRecord): void {
@@ -3755,7 +3588,6 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       run,
       parentWatch: this.createLiveWatch(
         path.join(run.asyncDir, "events.jsonl"),
-        "async_events",
         (records) => this.handleAsyncParentRecords(tracker, records),
         {
           initialOffset: run.tailCursors?.parent ?? 0,
@@ -3764,20 +3596,21 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         },
       ),
       childWatches: new Map(),
-      childTaskIds: new Map(),
     };
     this.asyncTrackers.set(run.runId, tracker);
     for (const child of run.children) {
       if (child.execution?.model || child.execution?.effort) {
-        const entry = this.getOrCreateProjectionState(child.taskId);
-        entry.emittedExecution = { ...child.execution };
-        entry.state.execution = { ...child.execution };
+        this.seedChildExecution(child.taskId, child.execution);
       }
       if (child.childRunId && isSafeChildRunId(child.childRunId) && !terminalStatus(child.status)) {
         this.attachAsyncWorkflowChildWatch(tracker, child, child.childRunId);
       }
     }
-    this.ensureAsyncPollTimer();
+    this.asyncPollTimer = this.syncLivePollTimer(
+      this.asyncTrackers,
+      this.asyncPollTimer,
+      (tracker) => this.pollAsyncRunTracker(tracker),
+    );
     this.pollAsyncRunTracker(tracker);
   }
 
@@ -3821,34 +3654,20 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
             while (run.children.some((c) => c.stepIndex === index)) index++;
           }
           const resolvedId = resolveCanonicalChildId(record, index);
-          const taskId = workflowTaskId(run, index, resolvedId);
-          const initialStatus =
-            record.state === "pending" || record.status === "pending" ? "pending" : "running";
-          child = {
-            taskId,
-            stepIndex: index,
-            canonicalChildId: resolvedId,
-            status: initialStatus,
-          };
-          run.children.push(child);
-          this.event({
-            kind: "subagent_start",
-            toolUseId: run.toolCallId,
-            content: "",
-            subagent: {
-              taskId,
-              description: text(record.agent) ?? resolvedId,
-              status: "running",
-              cancellable: true,
-            },
-          });
+          child = this.addWorkflowChild(
+            run,
+            record,
+            index,
+            resolvedId,
+            record.state === "pending" || record.status === "pending",
+          );
         }
         if (!child) continue;
         if (canonicalId && child.canonicalChildId.startsWith("step:")) {
           child.canonicalChildId = canonicalId;
         }
         const observed = observedStatusExecution(record);
-        const lastTool = text(object(record.activity).currentTool) ?? text(record.currentTool);
+        const lastTool = statusLastTool(record);
         this.emitSubagentMetaProgress(child.taskId, true, observed, lastTool, child);
         const childRunId = text(record.childRunId ?? record.runId);
         if (childRunId && isSafeChildRunId(childRunId) && !terminalStatus(child.status)) {
@@ -3879,12 +3698,10 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
   ): void {
     if (this.disposed || tracker.childWatches.has(childRunId)) return;
     child.childRunId = childRunId;
-    tracker.childTaskIds.set(childRunId, child.taskId);
     const cursorKey = `child:${childRunId}`;
     const eventsPath = path.join(path.dirname(tracker.run.asyncDir), childRunId, "events.jsonl");
     const watch = this.createLiveWatch(
       eventsPath,
-      "async_events",
       (records) => {
         if (terminalStatus(child.status)) return;
         for (const record of records) {
@@ -3899,7 +3716,35 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       },
     );
     tracker.childWatches.set(childRunId, watch);
-    this.pollLiveWatch(watch, tracker.run);
+    this.pollLiveWatch(watch);
+  }
+
+  private addWorkflowChild(
+    run: ActiveAsyncRunRecord,
+    step: Json,
+    index: number,
+    canonicalChildId: string,
+    pending: boolean,
+  ): ActiveAsyncChildRecord {
+    const taskId = workflowTaskId(run, index, canonicalChildId);
+    const child: ActiveAsyncChildRecord = {
+      taskId,
+      stepIndex: index,
+      canonicalChildId,
+      status: pending ? "pending" : "running",
+    };
+    run.children.push(child);
+    this.subagentEvent(
+      "subagent_start",
+      {
+        taskId,
+        description: text(step.agent) ?? canonicalChildId,
+        status: "running",
+        cancellable: true,
+      },
+      { toolUseId: run.toolCallId },
+    );
+    return child;
   }
 
   private discoverWorkflowChildrenFromDisk(tracker: AsyncRunTracker): void {
@@ -3915,37 +3760,15 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
           run.children.find((c) => c.canonicalChildId === canonicalChildId) ??
           run.children.find((c) => c.stepIndex === index);
         if (existing) continue;
-        const taskId = workflowTaskId(run, index, canonicalChildId);
-        const status = step.status === "pending" ? "pending" : "running";
-        const child: ActiveAsyncChildRecord = {
-          taskId,
-          stepIndex: index,
-          canonicalChildId,
-          status,
-        };
-        run.children.push(child);
-        this.event({
-          kind: "subagent_start",
-          toolUseId: run.toolCallId,
-          content: "",
-          subagent: {
-            taskId,
-            description: text(step.agent) ?? canonicalChildId,
-            status: "running",
-            cancellable: true,
-          },
-        });
+        this.addWorkflowChild(run, step, index, canonicalChildId, step.status === "pending");
       }
     }
     for (const child of run.children) {
       if (terminalStatus(child.status)) continue;
-      const diskStep =
-        diskSteps.find(
-          (step, index) => resolveCanonicalChildId(step, index) === child.canonicalChildId,
-        ) ?? diskSteps[child.stepIndex];
+      const diskStep = findCanonicalStep(diskSteps, child) ?? diskSteps[child.stepIndex];
       if (!diskStep) continue;
       const observed = observedStatusExecution(diskStep);
-      const lastTool = text(object(diskStep.activity).currentTool) ?? text(diskStep.currentTool);
+      const lastTool = statusLastTool(diskStep);
       this.emitSubagentMetaProgress(child.taskId, true, observed, lastTool, child);
       if (run.mode === "workflow") {
         const childRunId = text(diskStep.runId);
@@ -3958,7 +3781,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
 
   private pollAsyncRunTracker(tracker: AsyncRunTracker): void {
     if (this.disposed) return;
-    this.pollLiveWatch(tracker.parentWatch, tracker.run);
+    this.pollLiveWatch(tracker.parentWatch);
     const covered = this.pushCoverage.get(tracker.run.runId);
     if (
       !covered ||
@@ -3972,23 +3795,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     )
       this.discoverWorkflowChildrenFromDisk(tracker);
     for (const watch of tracker.childWatches.values()) {
-      this.pollLiveWatch(watch, tracker.run);
-    }
-  }
-
-  private ensureAsyncPollTimer(): void {
-    if (!this.asyncTrackers.size || this.disposed) {
-      clearInterval(this.asyncPollTimer);
-      this.asyncPollTimer = undefined;
-      return;
-    }
-    if (!this.asyncPollTimer) {
-      this.asyncPollTimer = setInterval(() => {
-        for (const tracker of this.asyncTrackers.values()) {
-          this.pollAsyncRunTracker(tracker);
-        }
-      }, this.options.livePollIntervalMs ?? 250);
-      this.asyncPollTimer.unref();
+      this.pollLiveWatch(watch);
     }
   }
 
@@ -3996,10 +3803,9 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     const tracker = this.asyncTrackers.get(runId);
     if (!tracker) return;
     for (const [childRunId, watch] of tracker.childWatches) {
-      if (watch.targetTaskId === taskId || tracker.childTaskIds.get(childRunId) === taskId) {
+      if (watch.targetTaskId === taskId) {
         this.closeLiveWatch(watch);
         tracker.childWatches.delete(childRunId);
-        tracker.childTaskIds.delete(childRunId);
       }
     }
   }
@@ -4010,12 +3816,27 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     this.closeLiveWatch(tracker.parentWatch);
     for (const watch of tracker.childWatches.values()) this.closeLiveWatch(watch);
     tracker.childWatches.clear();
-    tracker.childTaskIds.clear();
     this.asyncTrackers.delete(runId);
-    if (!this.asyncTrackers.size) {
-      clearInterval(this.asyncPollTimer);
-      this.asyncPollTimer = undefined;
-    }
+    if (!this.asyncTrackers.size) this.asyncPollTimer = this.clearPollTimer(this.asyncPollTimer);
+  }
+
+  private clearPollTimer(timer?: NodeJS.Timeout): undefined {
+    clearInterval(timer);
+    return undefined;
+  }
+
+  private syncLivePollTimer<T>(
+    trackers: Map<string, T>,
+    timer: NodeJS.Timeout | undefined,
+    poll: (tracker: T) => void,
+  ): NodeJS.Timeout | undefined {
+    if (!trackers.size || this.disposed) return this.clearPollTimer(timer);
+    return (
+      timer ??
+      setInterval(() => {
+        for (const tracker of trackers.values()) poll(tracker);
+      }, this.options.livePollIntervalMs ?? 250).unref()
+    );
   }
 
   private stopAllLiveTrackers(): void {
@@ -4025,10 +3846,8 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     for (const runId of [...this.asyncTrackers.keys()]) {
       this.stopAsyncRunTracker(runId);
     }
-    clearInterval(this.foregroundPollTimer);
-    this.foregroundPollTimer = undefined;
-    clearInterval(this.asyncPollTimer);
-    this.asyncPollTimer = undefined;
+    this.foregroundPollTimer = this.clearPollTimer(this.foregroundPollTimer);
+    this.asyncPollTimer = this.clearPollTimer(this.asyncPollTimer);
     this.subagentProjectionStates.clear();
   }
   async reconcileAsyncRuns(): Promise<void> {
@@ -4155,23 +3974,22 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         throw new Error(
           text(result.error) ?? text(object(result.error).code) ?? "Pi subagent stop failed",
         );
-      void this.checkAcceptedStop(target);
-      return;
-    }
-    if (!this.piSubagentsRoot) {
-      try {
-        this.prepareAgentHome();
-      } catch {
-        /* Preserve the scoped disconnected error below. */
+    } else {
+      if (!this.piSubagentsRoot) {
+        try {
+          this.prepareAgentHome();
+        } catch {
+          /* Preserve the scoped disconnected error below. */
+        }
       }
+      if (!this.piSubagentsRoot)
+        throw new Error(`${target.scope}_stop_unavailable_bridge_disconnected`);
+      const result = await executeFallbackAsyncStop(target, {
+        piSubagentsRoot: this.piSubagentsRoot,
+        ownsSession: this.ownsSession,
+      });
+      if (!result.ok) throw new Error(result.error);
     }
-    if (!this.piSubagentsRoot)
-      throw new Error(`${target.scope}_stop_unavailable_bridge_disconnected`);
-    const result = await executeFallbackAsyncStop(target, {
-      piSubagentsRoot: this.piSubagentsRoot,
-      ownsSession: this.ownsSession,
-    });
-    if (!result.ok) throw new Error(result.error);
     void this.checkAcceptedStop(target);
   }
 
@@ -4185,11 +4003,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     if (!this.current(generation, rpc)) return;
     if (transportBroken) void this.retireProcess();
     else {
-      this.cancelDialogs();
-      this.rpc = undefined;
-      this.compactionBoundary = undefined;
-      this.compactingRpc = undefined;
-      this.advanceGeneration();
+      this.detachRpc();
       this.unregisterRoute();
       // Independent runners can still finish after an unexpected Pi exit.
       void this.reconcileAsyncRuns();
@@ -4315,14 +4129,19 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     await this.reapDetached(1500);
   }
 
-  private retireProcess(): Promise<void> {
+  private detachRpc(taint = false): PiRpcClient | undefined {
     this.cancelDialogs();
     const rpc = this.rpc;
     this.rpc = undefined;
     this.compactingRpc = undefined;
     this.compactionBoundary = undefined;
-    this.tainted = true;
+    if (taint) this.tainted = true;
     this.advanceGeneration();
+    return rpc;
+  }
+
+  private retireProcess(): Promise<void> {
+    const rpc = this.detachRpc(true);
     this.retiring = this.shutdown(rpc, 10_000).finally(() => {
       this.retiring = undefined;
       void this.reconcileAsyncRuns();

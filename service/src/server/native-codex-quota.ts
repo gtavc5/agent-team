@@ -12,16 +12,14 @@ export function codexQuota(limits: RateLimitSnapshot | null, at = Date.now()): Q
   const windows = [limits?.primary, limits?.secondary].flatMap((w, i) => {
     if (!w) return [];
     const minutes = w.windowDurationMins;
-    const label =
-      minutes === 10080
+    const slot = i === 0 ? "primary" : "secondary";
+    const label = !minutes
+      ? slot
+      : minutes === 10080
         ? "weekly"
-        : minutes && minutes % 60 === 0
+        : minutes % 60 === 0
           ? `${minutes / 60}h`
-          : minutes
-            ? `${minutes}m`
-            : i === 0
-              ? "primary"
-              : "secondary";
+          : `${minutes}m`;
     return [{ label, usedPct: w.usedPercent, ...(w.resetsAt && { resetsAt: w.resetsAt * 1000 }) }];
   });
   const parsed = snapshotSchema.safeParse({

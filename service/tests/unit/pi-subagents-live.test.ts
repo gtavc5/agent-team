@@ -320,6 +320,7 @@ const transcriptToolStart = (toolCallId: string, toolName: string, args: object)
   toolName,
   args,
 });
+const transcriptAssistant = (text: string) => transcriptMessage("assistant", assistantText(text));
 const transcriptToolResult = (toolCallId: string, text: string) =>
   transcriptMessage("toolResult", { role: "toolResult", toolCallId, content: textBlocks(text) });
 
@@ -364,6 +365,10 @@ function bySubagent(taskId: string, kind?: StreamEvent["kind"], innerText?: stri
     (innerText === undefined || event.subagent._innerEvent?.content === innerText);
 }
 
+function childStatus(childId: string, stepIndex: number, childRunId: string) {
+  return { type: "subagent.child-status", childId, stepIndex, childRunId };
+}
+
 function expectProgress(
   events: StreamEvent[],
   taskId: string | undefined,
@@ -405,7 +410,7 @@ describe("PiSession live subagent streaming", () => {
 
     appendJsonl(transcriptPath, [
       transcriptToolResult("child-bash-1", "/repo"),
-      transcriptMessage("assistant", assistantText("live-fg-marker")),
+      transcriptAssistant("live-fg-marker"),
     ]);
 
     await waitForProgress(events, undefined, { kind: "text", content: "live-fg-marker" });
@@ -424,7 +429,7 @@ describe("PiSession live subagent streaming", () => {
 
     // Writes after completion/close must not trigger new progress events
     const countAfterDone = events.length;
-    appendJsonl(transcriptPath, [transcriptMessage("assistant", assistantText("after-done"))]);
+    appendJsonl(transcriptPath, [transcriptAssistant("after-done")]);
     await delay(60);
     expect(events).toHaveLength(countAfterDone);
   });
@@ -515,12 +520,7 @@ describe("PiSession live subagent streaming", () => {
       { ...toolStarted("par1-t1", "read", { path: "x.ts" }), subagentStepIndex: 1 },
     );
 
-    writeAsyncEvents(wfDir, {
-      type: "subagent.child-status",
-      childId: "task-1",
-      stepIndex: 0,
-      childRunId: "wf-child-1",
-    });
+    writeAsyncEvents(wfDir, childStatus("task-1", 0, "wf-child-1"));
     writeAsyncEvents(wfChildDir, assistantMessageEnd("wf-before-restart", 0));
 
     await vi.waitFor(() => {
@@ -578,7 +578,7 @@ describe("PiSession live subagent streaming", () => {
 
     const pathA = path.join(dir, "child-a.jsonl");
     const pathB = path.join(dir, "child-b.jsonl");
-    writeJsonl(pathB, [transcriptMessage("assistant", assistantText("marker-b"))]);
+    writeJsonl(pathB, [transcriptAssistant("marker-b")]);
 
     h.startSubagent("par-call", {
       async: false,
@@ -598,7 +598,7 @@ describe("PiSession live subagent streaming", () => {
     await waitForProgress(events, "par-call:1", { content: "marker-b" });
     expect(events.some(bySubagent("par-call:0", "subagent_progress"))).toBe(false);
 
-    writeJsonl(pathA, [transcriptMessage("assistant", assistantText("marker-a"))]);
+    writeJsonl(pathA, [transcriptAssistant("marker-a")]);
     h.updateSubagent("par-call", {
       mode: "parallel",
       progress: [
@@ -672,7 +672,7 @@ describe("PiSession live subagent streaming", () => {
       [c1Dir, "from-step-1", 0, "task-1", "oof-c1", appendAsyncEvents],
     ] as const) {
       writeAsyncEvents(childDir, assistantMessageEnd(text));
-      writeParent(wfDir, { type: "subagent.child-status", childId, stepIndex, childRunId });
+      writeParent(wfDir, childStatus(childId, stepIndex, childRunId));
       await waitForProgress(events, `wf-oof:${stepIndex}`, { content: text });
     }
   });

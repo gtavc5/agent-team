@@ -33,6 +33,26 @@ export function workspace(id: string, fields: Partial<Workspace> = {}): Workspac
   };
 }
 
+export function mobileAttention(now: number) {
+  const session = (id: string, over: Partial<Workspace> = {}) =>
+    workspace(id, { cwd: `/repo/${id}`, createdAt: now - 5000, lastMessageAt: now, ...over });
+  const lead = session("lead", {
+    cwd: "/repo/project",
+    projectLink: { projectId: "p1", role: "lead" },
+  });
+  const worker = { projectId: "p1", role: "worker" } as const;
+  const waiting = session("B", { projectLink: worker, awaitsUser: true });
+  const unread = session("C", { projectLink: worker, unread: 8 });
+  const active = session("A");
+  return {
+    active,
+    waiting,
+    unread,
+    workspaces: [active, lead, waiting, unread],
+    projects: [project("p1", { root: "/repo/project", createdAt: now - 10_000 })],
+  };
+}
+
 export function message(id: string, fields: Partial<Message> = {}): Message {
   return { id, kind: "agent", agentId: "a", content: "", timestamp: 1, status: "done", ...fields };
 }

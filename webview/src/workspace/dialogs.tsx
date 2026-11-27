@@ -68,6 +68,27 @@ export function ConfirmDialog({
   );
 }
 
+function FormActions({
+  label,
+  disabled,
+  onClose,
+}: {
+  label: string;
+  disabled: boolean;
+  onClose: () => void;
+}) {
+  return (
+    <div className="dialog-actions">
+      <button type="button" className="btn-secondary" onClick={onClose}>
+        Cancel
+      </button>
+      <button type="submit" className="btn-primary" disabled={disabled}>
+        {label}
+      </button>
+    </div>
+  );
+}
+
 const BACKEND_GROUPS: Array<[ModelOption["backend"], string]> = [
   ["pi", "Pi"],
   ["codex", "Codex"],
@@ -265,14 +286,7 @@ export function AddAgentDialog({
         </label>
       )}
 
-      <div className="dialog-actions">
-        <button type="button" className="btn-secondary" onClick={onClose}>
-          Cancel
-        </button>
-        <button type="submit" className="btn-primary" disabled={!model}>
-          Add
-        </button>
-      </div>
+      <FormActions label="Add" disabled={!model} onClose={onClose} />
     </DialogFrame>
   );
 }
@@ -448,14 +462,7 @@ export function CreateProjectDialog({
       <p className="dialog-help">
         A project without Git still has objectives, issues, notes and a lead session.
       </p>
-      <div className="dialog-actions">
-        <button type="button" className="btn-secondary" onClick={onClose}>
-          Cancel
-        </button>
-        <button type="submit" className="btn-primary" disabled={!canSubmit}>
-          Create project
-        </button>
-      </div>
+      <FormActions label="Create project" disabled={!canSubmit} onClose={onClose} />
     </DialogFrame>
   );
 }
@@ -705,14 +712,7 @@ export function CreateWorkspaceDialog({
           </select>
         </label>
       )}
-      <div className="dialog-actions">
-        <button type="button" className="btn-secondary" onClick={onClose}>
-          Cancel
-        </button>
-        <button type="submit" className="btn-primary" disabled={!canSubmit}>
-          Create session
-        </button>
-      </div>
+      <FormActions label="Create session" disabled={!canSubmit} onClose={onClose} />
     </DialogFrame>
   );
 }

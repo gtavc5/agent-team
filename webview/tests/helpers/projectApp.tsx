@@ -1,9 +1,8 @@
-import { act, render } from "@testing-library/react";
 import { vi } from "vitest";
-import { App } from "../../src/App";
 import type { Project, Workspace } from "../../src/state/useServer";
-import { FakeSocket, initFrame } from "../fakeSocket";
+import { FakeSocket, initFrame, messagePage } from "../fakeSocket";
 import { project, workspace } from "./fixtures";
+import { advanceTime, mountStateApp, receive } from "./stateTestKit";
 
 export const repoSession = (id: string, now: number, fields: Partial<Workspace> = {}) =>
   workspace(id, {
@@ -18,6 +17,23 @@ export const repoSession = (id: string, now: number, fields: Partial<Workspace> 
 export const cliceProject = (now: number, fields: Partial<Project> = {}) =>
   project("p1", { name: "clice", root: "/repo/clice", createdAt: now - 10_000, ...fields });
 
+export function cliceSessions(now: number) {
+  return {
+    lead: repoSession("lead", now, {
+      name: "clice · lead",
+      cwd: "/repo/clice",
+      projectLink: { projectId: "p1", role: "lead" },
+      lastMessageAt: now - 4000,
+    }),
+    worker: repoSession("w1", now, {
+      name: "modules",
+      cwd: "/wt/clice-modules",
+      projectLink: { projectId: "p1", role: "worker" },
+      lastMessageAt: now - 3000,
+    }),
+  };
+}
+
 export function bootProjectApp(
   workspaces: Workspace[],
   projects: Project[],
@@ -25,12 +41,10 @@ export function bootProjectApp(
   fields: Record<string, unknown> = {},
 ) {
   localStorage.setItem("activeWsId", active);
-  const view = render(<App />);
-  const sock = FakeSocket.instances.at(-1)!;
-  const recv = (frame: unknown) => act(() => sock.receive(frame));
-  act(() => sock.open());
-  recv(initFrame(workspaces, { projects, ...fields }));
-  return { ...view, sock, recv };
+  const { view, sock } = mountStateApp(initFrame(workspaces, { projects, ...fields }));
+  const recv = (frame: unknown) => receive(sock, frame);
+  const history = (...args: Parameters<typeof messagePage>) => recv(messagePage(...args));
+  return { ...view, sock, recv, history };
 }
 
 export function stubAppSocket() {
@@ -57,8 +71,4 @@ export function resetProjectApp() {
   vi.useRealTimers();
 }
 
-export const frame = () => {
-  act(() => {
-    vi.advanceTimersByTime(20);
-  });
-};
+export const frame = () => advanceTime(20);

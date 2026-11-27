@@ -9,6 +9,7 @@ import { WebSocketServer, WebSocket } from "ws";
 import {
   Workspace,
   WorkspaceCallbacks,
+  type AgentRuntimeInfo,
   type ProjectLink,
   type WorkspaceInfo,
 } from "../workspace/workspace";
@@ -42,7 +43,7 @@ import { HostRegistry, LocalHost } from "../session/host";
 import { codexProcessEnv, probeCodexAuth, type CodexAuthState } from "../session/codex";
 import { completeDirs, resolveWorkspacePath } from "../repo/dirs";
 import { GitScanner } from "../repo/scanner";
-import { HistoryService, sidebarHits, type SearchHit } from "../workspace/history-service";
+import { HistoryService, sidebarHits } from "../workspace/history-service";
 import {
   summarizeMessages,
   toWireEvent,
@@ -465,11 +466,31 @@ export class Server {
     if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
   }
 
+  private sendError(
+    ws: WebSocket,
+    message: string,
+    details?: { retryable: boolean; requestId: unknown } | { issue: ModelDiscoveryIssue },
+  ): void {
+    this.sendJson(ws, { type: "error", message, ...details });
+  }
+
+  private broadcastError(message: string): void {
+    this.broadcastUI({ type: "error", message });
+  }
+
   private broadcastUI(msg: unknown): void {
     const data = JSON.stringify(msg);
     for (const ws of this.uiClients) {
       if (ws.readyState === WebSocket.OPEN) ws.send(data);
     }
+  }
+
+  private broadcastMessageRemoved(workspaceId: string, messageId: unknown, queued?: boolean): void {
+    this.broadcastUI({ type: "message_removed", workspaceId, messageId, queued });
+  }
+
+  private broadcastAgentUpdated(workspaceId: string, agent: AgentRuntimeInfo): void {
+    this.broadcastUI({ type: "agent_updated", workspaceId, agent });
   }
 
   private sweepDeadClients(): void {
@@ -501,7 +522,7 @@ export class Server {
         const msg = JSON.parse(buf.toString()) as Record<string, unknown>;
         this.handleMessage(ws, msg);
       } catch (e) {
-        this.sendJson(ws, { type: "error", message: `Invalid message: ${String(e)}` });
+        this.sendError(ws, `Invalid message: ${String(e)}`);
       }
     });
 
@@ -561,12 +582,7 @@ export class Server {
   private handleMessage(ws: WebSocket, msg: Record<string, unknown>): void {
     const workspace = this.workspaces.get(msg.workspaceId as string);
     const reject = (message: string, retryable = false) =>
-      this.sendJson(ws, {
-        type: "error",
-        message,
-        retryable,
-        requestId: msg.requestId,
-      });
+      this.sendError(ws, message, { retryable, requestId: msg.requestId });
     if (
       !this.dispatchAllowed &&
       ![
@@ -580,8 +596,7 @@ export class Server {
         "mark_seen",
       ].includes(String(msg.type))
     ) {
-      reject(DEPLOY_RETRY, true);
-      return;
+      return reject(DEPLOY_RETRY, true);
     }
     if (
       workspace &&
@@ -604,75 +619,64 @@ export class Server {
         "cancel_wakeup",
       ].includes(String(msg.type))
     ) {
-      reject("Project is sealed");
-      return;
+      return reject("Project is sealed");
     }
     switch (msg.type) {
       case "refresh_quota": {
         let providers: string[] | undefined;
         if (msg.providers !== undefined) {
-          if (!Array.isArray(msg.providers) || msg.providers.length > 32) {
-            this.sendJson(ws, { type: "error", message: "Invalid quota providers" });
-            return;
-          }
+          if (!Array.isArray(msg.providers) || msg.providers.length > 32)
+            return this.sendError(ws, "Invalid quota providers");
           providers = [];
           for (const value of msg.providers) {
             const parsed = providerId.safeParse(value);
-            if (!parsed.success) {
-              this.sendJson(ws, { type: "error", message: "Invalid quota providers" });
-              return;
-            }
+            if (!parsed.success) return this.sendError(ws, "Invalid quota providers");
             if (!providers.includes(parsed.data)) providers.push(parsed.data);
           }
         }
-        this.refreshQuota({ force: msg.force === true, providers });
-        return;
+        return this.refreshQuota({ force: msg.force === true, providers });
       }
       case "recheck_codex_auth":
-        void this.recheckCodexAuth(true);
-        return;
+        return void this.recheckCodexAuth(true);
       case "open_workspace":
       case "load_messages": {
-        if (workspace && this.ensureLoaded(workspace)) {
-          const before = (msg.before as number) ?? Infinity;
-          const limit =
-            typeof msg.limit === "number" && Number.isFinite(msg.limit)
-              ? Math.min(200, Math.max(0, Math.trunc(msg.limit)))
-              : 50;
-          const all = workspace.getMessages();
-          const older = before === Infinity ? all : all.filter((m) => m.timestamp < before);
-          // A prompt and its reply often share a millisecond, and the client
-          // only knows the oldest message it has, not which of its same-ms
-          // neighbours it has: send all of them on top of the page (the client
-          // drops duplicates by id).
-          const tied = before === Infinity ? [] : all.filter((m) => m.timestamp === before);
-          const page = limit === 0 ? [] : [...older.slice(-limit), ...tied];
-          this.sendJson(ws, {
-            type: "workspace_messages",
-            workspaceId: workspace.id,
-            messages: summarizeMessages(page),
-            hasMore: older.length > limit,
-            extensionUi: workspace.getExtensionUi(),
-            pendingDialogs: workspace.getPendingDialogs(),
-            // Echoed so the client can tell an older page from a resync of
-            // the newest one (the latter replaces, the former prepends).
-            before: before === Infinity ? null : before,
-          });
-        }
-        return;
+        if (!workspace || !this.ensureLoaded(workspace)) return;
+        const before = (msg.before as number) ?? Infinity;
+        const limit =
+          typeof msg.limit === "number" && Number.isFinite(msg.limit)
+            ? Math.min(200, Math.max(0, Math.trunc(msg.limit)))
+            : 50;
+        const all = workspace.getMessages();
+        const older = before === Infinity ? all : all.filter((m) => m.timestamp < before);
+        // A prompt and its reply often share a millisecond, and the client
+        // only knows the oldest message it has, not which of its same-ms
+        // neighbours it has: send all of them on top of the page (the client
+        // drops duplicates by id).
+        const tied = before === Infinity ? [] : all.filter((m) => m.timestamp === before);
+        const page = limit === 0 ? [] : [...older.slice(-limit), ...tied];
+        return this.sendJson(ws, {
+          type: "workspace_messages",
+          workspaceId: workspace.id,
+          messages: summarizeMessages(page),
+          hasMore: older.length > limit,
+          extensionUi: workspace.getExtensionUi(),
+          pendingDialogs: workspace.getPendingDialogs(),
+          // Echoed so the client can tell an older page from a resync of
+          // the newest one (the latter replaces, the former prepends).
+          before: before === Infinity ? null : before,
+        });
       }
 
       case "load_message_details": {
         if (!workspace || !this.ensureLoaded(workspace)) return;
         const message = workspace.getMessages().find((m) => m.id === msg.messageId);
         if (!message) return;
-        this.sendJson(ws, {
+        return this.sendJson(ws, {
           type: "message_details",
           workspaceId: workspace.id,
           messageId: message.id,
           events: (message.events ?? []).map(toWireEvent),
         });
-        return;
       }
 
       case "load_subagent_trace": {
@@ -681,7 +685,7 @@ export class Server {
           workspace && this.ensureLoaded(workspace) && typeof msg.messageId === "string"
             ? workspace.findMessage(msg.messageId)
             : undefined;
-        this.sendJson(
+        return this.sendJson(
           ws,
           readTracePage(
             msg.requestId,
@@ -690,36 +694,49 @@ export class Server {
             msg,
           ),
         );
-        return;
       }
 
-      case "create_workspace":
-        this.createWorkspace(
-          ws,
-          msg.name as string,
-          msg.path as string,
-          msg.hostId as string | undefined,
-          msg.projectName as string | undefined,
-        );
-        return;
+      case "create_workspace": {
+        const { name, hostId, projectName } = msg;
+        const pathInput = msg.path as string;
+        const cwd = resolveWorkspacePath(pathInput ?? "");
+        if (!cwd) return this.sendError(ws, `Not a directory: ${pathInput}`);
+        // A workspace is a session of its folder's project (made, with its lead,
+        // if the folder has none yet).
+        return this.projectAction(ws, () => {
+          const project = this.projects.ensureFor(cwd, projectName as string | undefined);
+          this.makeWorkspace(name as string, cwd, hostId as string | undefined, {
+            projectId: project.id,
+            role: "worker",
+            unreported: true,
+          });
+        });
+      }
 
-      case "create_project":
-        this.createProject(
-          ws,
-          msg.name as string,
-          (msg.root === undefined ? msg.path : msg.root) as string | null,
-          msg.model as string | undefined,
-          msg.cwd as string | undefined,
+      case "create_project": {
+        const { name } = msg;
+        const pathInput = (msg.root === undefined ? msg.path : msg.root) as string | null;
+        const { model, cwd: cwdInput } = msg;
+        const root = pathInput === null ? null : resolveWorkspacePath(pathInput ?? "");
+        const cwd = cwdInput === undefined ? undefined : resolveWorkspacePath(cwdInput as string);
+        if ((pathInput !== null && !root) || (cwdInput !== undefined && !cwd))
+          return this.sendError(ws, `Not a directory: ${pathInput}`);
+        return this.projectAction(ws, () =>
+          this.projects.create(
+            (name as string)?.trim() || (root ? path.basename(root) : "Untitled project"),
+            root ?? null,
+            model as string | undefined,
+            cwd ?? undefined,
+          ),
         );
-        return;
+      }
 
       case "seal_project":
-        this.projectAction(ws, async () => {
+        return this.projectAction(ws, async () => {
           const id = msg.projectId as string;
           await this.projects.sealProject(id, msg.reason as string | undefined);
           this.removeProjectRuntimeCaches(id);
         });
-        return;
 
       case "ui_dialog_response": {
         const { agentId, processGeneration, requestId, value, confirmed, cancelled } = msg;
@@ -739,55 +756,72 @@ export class Server {
       }
 
       case "rename_project":
-        this.projectAction(ws, () =>
+        return this.projectAction(ws, () =>
           this.projects.rename(msg.projectId as string, msg.name as string),
         );
-        return;
 
       case "delete_project":
-        this.projectAction(ws, () => this.projects.delete(msg.projectId as string));
-        return;
+        return this.projectAction(ws, () => this.projects.delete(msg.projectId as string));
 
       case "list_dirs":
-        this.sendJson(ws, {
+        return this.sendJson(ws, {
           type: "dirs",
           prefix: msg.prefix,
           dirs: completeDirs((msg.prefix as string) ?? ""),
         });
-        return;
 
       case "search": {
         const query = (msg.query as string) ?? "";
-        this.search(query)
+        // What was said, in every history.
+        const sessions = [...this.workspaces.values()].map((w) => ({ id: w.id, name: w.name }));
+        return void sidebarHits(this.history, query, sessions, 50)
           .catch((e: unknown) => {
             console.error("[search]", e);
             return [];
           })
           .then((hits) => this.sendJson(ws, { type: "search_results", query, hits }))
           .catch(() => {});
-        return;
       }
 
       case "delete_workspace":
-        this.deleteWorkspace(msg.workspaceId as string);
-        return;
+        return this.deleteWorkspace(msg.workspaceId as string);
 
-      case "add_agent":
-        this.addAgent(
-          ws,
-          msg.workspaceId as string,
-          msg.name as string,
-          msg.model as string,
-          msg.avatar as string,
-          msg.color as string,
-          msg.permissionMode as string | undefined,
-          (msg.effort as string | undefined) || undefined,
-        );
+      case "add_agent": {
+        const { name, avatar, color, permissionMode } = msg;
+        const model = msg.model as string;
+        const effort = (msg.effort as string | undefined) || undefined;
+        if (!workspace) return this.sendError(ws, "Workspace not found");
+        try {
+          if (effort && effortLevelsForModel(model, this.models)?.includes(effort) === false)
+            return this.sendError(ws, `${model} has no effort ${effort}`);
+          this.addAgentTo(
+            workspace,
+            name as string,
+            model,
+            avatar as string,
+            color as string,
+            permissionMode as string | undefined,
+            effort,
+          );
+        } catch (e) {
+          this.sendError(ws, errorMessage(e));
+        }
         return;
+      }
 
-      case "remove_agent":
-        this.removeAgent(msg.workspaceId as string, msg.agentId as string);
+      case "remove_agent": {
+        const workspaceId = msg.workspaceId as string;
+        const agentId = msg.agentId as string;
+        if (!workspace) return;
+        const dropped = workspace.removeAgent(agentId);
+        if (!dropped) return;
+        this.persistWorkspaceNow(workspaceId);
+        for (const messageId of dropped)
+          this.broadcastMessageRemoved(workspaceId, messageId, workspace.hasQueuedInput);
+        this.broadcastUI({ type: "agent_removed", workspaceId, agentId });
+        this.projects.leadAgentsChanged(workspace);
         return;
+      }
 
       case "send_message": {
         const quote = msg.quote as
@@ -817,8 +851,7 @@ export class Server {
             path: path.join(this.uploadsDir, path.basename(img.url)),
           }));
         } catch (error) {
-          reject(error instanceof Error ? error.message : String(error));
-          return;
+          return reject(errorMessage(error));
         }
         const send = async () => {
           try {
@@ -833,26 +866,15 @@ export class Server {
             sendReceipt();
           } catch (error) {
             settleAdmission();
-            if (receiptSent) {
-              this.sendJson(ws, {
-                type: "error",
-                message: error instanceof Error ? error.message : String(error),
-              });
-            } else {
-              reject(error instanceof Error ? error.message : String(error));
-            }
-          } finally {
-            settleAdmission();
+            if (receiptSent) this.sendError(ws, errorMessage(error));
+            else reject(errorMessage(error));
           }
         };
         // Sends keep their order even when one waits on an image download.
         const wsId = msg.workspaceId as string;
         const missing = images?.filter((img) => !fs.existsSync(img.path)) ?? [];
         const prev = this.sendOrder.get(wsId);
-        if (!prev && missing.length === 0) {
-          void this.track(send());
-          return;
-        }
+        if (!prev && missing.length === 0) return void this.track(send());
         const next = (prev ?? Promise.resolve())
           .then(() => (missing.length ? this.fetchRemoteImages(missing) : undefined))
           .then(() => {
@@ -879,22 +901,16 @@ export class Server {
       case "interrupt": {
         const agentId = msg.agentId as string | undefined;
         if (!workspace) return;
-        void this.track(
+        return void this.track(
           agentId ? workspace.interruptAgent(agentId) : workspace.interruptAll(),
-        ).catch((e: unknown) =>
-          this.sendJson(ws, {
-            type: "error",
-            message: `Stop failed: ${e instanceof Error ? e.message : String(e)}`,
-          }),
-        );
-        return;
+        ).catch((e: unknown) => this.sendError(ws, `Stop failed: ${errorMessage(e)}`));
       }
 
       case "cancel_wakeup": {
         const refused = workspace
           ? workspace.cancelWake(msg.agentId as string)
           : "No wake-up to cancel";
-        if (refused) this.sendJson(ws, { type: "error", message: refused });
+        if (refused) this.sendError(ws, refused);
         return;
       }
 
@@ -905,13 +921,15 @@ export class Server {
           workspace.unseen = 0;
           this.persistWorkspace(workspace.id);
         }
-        this.broadcastUI({ type: "workspace_seen", workspaceId: workspace.id });
-        return;
+        return this.broadcastUI({ type: "workspace_seen", workspaceId: workspace.id });
       }
 
       case "archive_workspace":
-        this.archiveWorkspace(msg.workspaceId as string, false);
-        return;
+        if (!workspace || workspace.isArchived) return;
+        if (workspace.projectLink?.role === "lead")
+          return this.broadcastError("A lead goes with its project: archive the project");
+        if (!workspace.isIdle) return this.broadcastError("Workspace is still busy");
+        return this.archive(workspace);
 
       case "unarchive_workspace": {
         if (
@@ -941,29 +959,22 @@ export class Server {
       }
 
       case "archive_project":
-        this.projectAction(ws, async () => {
+        return this.projectAction(ws, async () => {
           const id = msg.projectId as string;
           this.projects.setArchived(id, msg.archived !== false);
           if (msg.archived === false) await this.projects.drainInbox(id);
         });
-        return;
 
       case "set_reporting":
-        this.projectAction(ws, () =>
+        return this.projectAction(ws, () =>
           this.projects.setReporting(msg.workspaceId as string, msg.reports === true),
         );
-        return;
 
       case "cancel_queued": {
         if (!workspace || !this.ensureLoaded(workspace)) return;
         if (workspace.cancelQueued(msg.messageId as string)) {
           this.persistWorkspaceNow(workspace.id);
-          this.broadcastUI({
-            type: "message_removed",
-            workspaceId: workspace.id,
-            messageId: msg.messageId,
-            queued: workspace.hasQueuedInput,
-          });
+          this.broadcastMessageRemoved(workspace.id, msg.messageId, workspace.hasQueuedInput);
           this.flushPendingLeadTools(workspace);
         }
         return;
@@ -980,15 +991,8 @@ export class Server {
       }
 
       case "cancel_subagent": {
-        if (!workspace) {
-          this.sendJson(ws, { type: "error", message: "Workspace not found" });
-          return;
-        }
-        const failed = (e: unknown) =>
-          this.sendJson(ws, {
-            type: "error",
-            message: `${e instanceof Error ? e.message : String(e)}`,
-          });
+        if (!workspace) return this.sendError(ws, "Workspace not found");
+        const failed = (e: unknown) => this.sendError(ws, errorMessage(e));
         try {
           void this.track(
             workspace.cancelSubagent(msg.agentId as string, msg.taskId as string),
@@ -1008,52 +1012,25 @@ export class Server {
       }
 
       case "forward_message":
-        void this.track(
+        return void this.track(
           this.forwardMessage(
             msg.workspaceId as string,
             msg.messageId as string,
             msg.targetAgentId as string,
           ),
         );
-        return;
 
       case "restart_server":
-        void this.restartServer();
-        return;
+        return void this.restartServer();
 
       // Application-level liveness probe: browsers cannot see ws ping/pong
       // frames, so the client sends its own and expects a reply.
       case "ping":
-        this.sendJson(ws, { type: "pong" });
-        return;
+        return this.sendJson(ws, { type: "pong" });
 
       default:
-        this.sendJson(ws, { type: "error", message: `Unknown message type: ${String(msg.type)}` });
+        this.sendError(ws, `Unknown message type: ${String(msg.type)}`);
     }
-  }
-
-  private createWorkspace(
-    ws: WebSocket,
-    name: string,
-    pathInput: string,
-    hostId?: string,
-    projectName?: string,
-  ): void {
-    const cwd = resolveWorkspacePath(pathInput ?? "");
-    if (!cwd) {
-      this.sendJson(ws, { type: "error", message: `Not a directory: ${pathInput}` });
-      return;
-    }
-    // A workspace is a session of its folder's project (made, with its lead,
-    // if the folder has none yet).
-    this.projectAction(ws, () => {
-      const project = this.projects.ensureFor(cwd, projectName);
-      this.makeWorkspace(name, cwd, hostId, {
-        projectId: project.id,
-        role: "worker",
-        unreported: true,
-      });
-    });
   }
 
   private makeWorkspace(
@@ -1131,36 +1108,6 @@ export class Server {
     this.broadcastUI({ type: "workspace_deleted", workspaceId });
   }
 
-  private addAgent(
-    ws: WebSocket,
-    workspaceId: string,
-    name: string,
-    model: string,
-    avatar: string,
-    color: string,
-    permissionMode?: string,
-    effort?: string,
-  ): void {
-    const workspace = this.workspaces.get(workspaceId);
-    if (!workspace) {
-      this.sendJson(ws, { type: "error", message: "Workspace not found" });
-      return;
-    }
-
-    try {
-      if (effort && effortLevelsForModel(model, this.models)?.includes(effort) === false) {
-        this.sendJson(ws, { type: "error", message: `${model} has no effort ${effort}` });
-        return;
-      }
-      this.addAgentTo(workspace, name, model, avatar, color, permissionMode, effort);
-    } catch (e) {
-      this.sendJson(ws, {
-        type: "error",
-        message: `${e instanceof Error ? e.message : String(e)}`,
-      });
-    }
-  }
-
   private addAgentTo(
     workspace: Workspace,
     name: string,
@@ -1208,14 +1155,11 @@ export class Server {
         if (next.pi) next.pi.acp = this.startupPiAcp ? { ...this.startupPiAcp } : undefined;
         this.config = next;
       } catch (error) {
-        this.broadcastUI({
-          type: "error",
-          message:
-            error instanceof RuntimeConfigError
-              ? `config.toml reload failed; previous settings are still in use. ${error.message}`
-              : "config.toml reload failed; previous settings are still in use. Run --doctor to inspect the file.",
-        });
-        return;
+        return this.broadcastError(
+          error instanceof RuntimeConfigError
+            ? `config.toml reload failed; previous settings are still in use. ${error.message}`
+            : "config.toml reload failed; previous settings are still in use. Run --doctor to inspect the file.",
+        );
       }
       const presets = this.config.presets;
       if (
@@ -1236,8 +1180,7 @@ export class Server {
         for (const workspace of this.workspaces.values()) {
           if (workspace.projectLink?.role === "lead") this.refreshLeadTools(workspace);
           else if (workspace.projectLink) {
-            const tools = this.projects.toolsFor(workspace);
-            for (const agent of workspace.agents.values()) agent.session.setPanelTools?.(tools);
+            this.applyPanelTools(workspace, true);
           }
         }
       }
@@ -1256,25 +1199,6 @@ export class Server {
       if (this.dispatchAllowed) void this.track(this.refreshPiCatalog());
       console.log("[config] reloaded config.toml");
     });
-  }
-
-  private removeAgent(workspaceId: string, agentId: string): void {
-    const workspace = this.workspaces.get(workspaceId);
-    if (!workspace) return;
-
-    const dropped = workspace.removeAgent(agentId);
-    if (!dropped) return;
-    this.persistWorkspaceNow(workspaceId);
-    for (const messageId of dropped) {
-      this.broadcastUI({
-        type: "message_removed",
-        workspaceId,
-        messageId,
-        queued: workspace.hasQueuedInput,
-      });
-    }
-    this.broadcastUI({ type: "agent_removed", workspaceId, agentId });
-    this.projects.leadAgentsChanged(workspace);
   }
 
   private async fetchRemoteImages(
@@ -1331,7 +1255,7 @@ export class Server {
     try {
       await workspace.forwardMessage(messageId, targetAgentId);
     } catch (e) {
-      this.broadcastUI({ type: "error", message: `${e instanceof Error ? e.message : String(e)}` });
+      this.broadcastError(errorMessage(e));
     }
     this.persistWorkspace(workspaceId);
   }
@@ -1342,17 +1266,14 @@ export class Server {
       (process.platform === "darwin"
         ? undefined
         : ["systemctl", "--user", "restart", "agent-team-server"]);
-    if (!command?.length) {
-      this.broadcastUI({
-        type: "error",
-        message: "Server restart is disabled: set server.restart_command in config.toml",
-      });
-      return;
-    }
+    if (!command?.length)
+      return this.broadcastError(
+        "Server restart is disabled: set server.restart_command in config.toml",
+      );
 
     console.log("[restart] Persisting all state before restart...");
     this.persistAll();
-    this.broadcastUI({ type: "error", message: "Server is restarting..." });
+    this.broadcastError("Server is restarting...");
     await this.close();
     const child = spawn(command[0], command.slice(1), { detached: true, stdio: "ignore" });
     child.unref();
@@ -1448,8 +1369,7 @@ export class Server {
       this.workspaces.set(workspace.id, workspace);
       // Turns the stop cut short are written (and searchable) right away.
       if (workspace.hasChanges()) this.persistWorkspaceNow(workspace.id);
-      const tools = this.projects.toolsFor(workspace);
-      if (tools) for (const a of workspace.agents.values()) a.session.setPanelTools?.(tools);
+      this.applyPanelTools(workspace);
     }
     this.workspaceStateLoaded = true;
     for (const workspace of this.workspaces.values()) {
@@ -1506,48 +1426,19 @@ export class Server {
 
   // ---- Projects ---------------------------------------------------------
 
-  private createProject(
-    ws: WebSocket,
-    name: string,
-    pathInput: string | null,
-    model?: string,
-    cwdInput?: string,
-  ): void {
-    const root = pathInput === null ? null : resolveWorkspacePath(pathInput ?? "");
-    const cwd = cwdInput === undefined ? undefined : resolveWorkspacePath(cwdInput);
-    if ((pathInput !== null && !root) || (cwdInput !== undefined && !cwd)) {
-      this.sendJson(ws, { type: "error", message: `Not a directory: ${pathInput}` });
-      return;
-    }
-    this.projectAction(ws, () =>
-      this.projects.create(
-        name?.trim() || (root ? path.basename(root) : "Untitled project"),
-        root ?? null,
-        model,
-        cwd ?? undefined,
-      ),
-    );
-  }
-
   private projectAction(ws: WebSocket, action: () => unknown): void {
     const sendError = (error: unknown) =>
-      this.sendJson(ws, {
-        type: "error",
-        message: error instanceof Error ? error.message : String(error),
-        ...(error instanceof ModelSelectionError && { issue: error.issue }),
-      });
+      this.sendError(
+        ws,
+        errorMessage(error),
+        error instanceof ModelSelectionError ? { issue: error.issue } : undefined,
+      );
     try {
       const result = action();
       if (result instanceof Promise) void this.track(result).catch(sendError);
     } catch (error) {
       sendError(error);
     }
-  }
-
-  // What was said, in every history.
-  private search(query: string): Promise<SearchHit[]> {
-    const sessions = [...this.workspaces.values()].map((w) => ({ id: w.id, name: w.name }));
-    return sidebarHits(this.history, query, sessions, 50);
   }
 
   // A workspace as the list shows it: no history.
@@ -1619,31 +1510,9 @@ export class Server {
       return true;
     } catch (e) {
       console.error(`[state] ${ws.id}: history unreadable`, e);
-      this.broadcastUI({
-        type: "error",
-        message: `History of "${ws.name}" could not be read: ${e instanceof Error ? e.message : String(e)}`,
-      });
+      this.broadcastError(`History of "${ws.name}" could not be read: ${errorMessage(e)}`);
       return false;
     }
-  }
-
-  private archiveWorkspace(workspaceId: string, auto: boolean): void {
-    const ws = this.workspaces.get(workspaceId);
-    if (!ws || ws.isArchived) return;
-    if (ws.projectLink?.role === "lead") {
-      if (!auto) {
-        this.broadcastUI({
-          type: "error",
-          message: "A lead goes with its project: archive the project",
-        });
-      }
-      return;
-    }
-    if (!ws.isIdle) {
-      if (!auto) this.broadcastUI({ type: "error", message: "Workspace is still busy" });
-      return;
-    }
-    this.archive(ws);
   }
 
   private archive(ws: Workspace): void {
@@ -1661,10 +1530,7 @@ export class Server {
     this.persistWorkspaceNow(ws.id);
     this.broadcastUI({ type: "workspace_unarchived", workspaceId: ws.id });
     // Loading history can change both backend switching and occupancy.
-    for (const entry of ws.agents.values()) {
-      const agent = ws.agentInfo(entry);
-      this.broadcastUI({ type: "agent_updated", workspaceId: ws.id, agent });
-    }
+    for (const entry of ws.agents.values()) this.broadcastAgentUpdated(ws.id, ws.agentInfo(entry));
     try {
       this.projects.restored(ws);
     } catch (e) {
@@ -1687,7 +1553,7 @@ export class Server {
         continue;
       }
       if (ws.lastActivityAt > cutoff || ws.projectLink?.role === "lead") continue;
-      this.archiveWorkspace(ws.id, true);
+      if (ws.isIdle) this.archive(ws);
     }
   }
 
@@ -1820,10 +1686,18 @@ export class Server {
       return;
     }
     this.staleLeadToolWorkspaces.delete(workspace.id);
+    this.applyPanelTools(workspace);
+  }
+
+  private applyPanelTools(workspace: Workspace, clearMissing = false): void {
     const tools = this.projects.toolsFor(workspace);
-    if (tools) {
+    if (tools || clearMissing)
       for (const agent of workspace.agents.values()) agent.session.setPanelTools?.(tools);
-    }
+  }
+
+  private workspaceTurnIdle(workspace: Workspace): void {
+    this.projects.workerIdle(workspace);
+    this.flushPendingLeadTools(workspace);
   }
 
   private flushPendingLeadTools(workspace: Workspace): void {
@@ -1900,11 +1774,7 @@ export class Server {
           JSON.stringify(effortLevelsForModel(id, previous)) !==
           JSON.stringify(effortLevelsForModel(id, models))
         )
-          this.broadcastUI({
-            type: "agent_updated",
-            workspaceId: workspace.id,
-            agent: workspace.agentInfo(agent),
-          });
+          this.broadcastAgentUpdated(workspace.id, workspace.agentInfo(agent));
       }
       if (workspace.projectLink?.role === "lead") this.refreshLeadTools(workspace);
     }
@@ -1916,20 +1786,18 @@ export class Server {
     if (!current?.agents.has(agentId)) {
       workspace?.delete(agentId);
       if (workspace?.size === 0) this.commandsByAgent.delete(wsId);
-      if (current)
-        this.broadcastUI({
-          type: "agent_commands_update",
-          workspaceId: wsId,
-          agentId,
-          commands: [],
-        });
+      if (current) this.broadcastAgentCommands(wsId, agentId, []);
       this.refreshModels();
       return;
     }
     if (!workspace) this.commandsByAgent.set(wsId, (workspace = new Map<string, CommandInfo[]>()));
     const commands = mergeLocalCommands(list);
     workspace.set(agentId, commands);
-    this.broadcastUI({ type: "agent_commands_update", workspaceId: wsId, agentId, commands });
+    this.broadcastAgentCommands(wsId, agentId, commands);
+  }
+
+  private broadcastAgentCommands(workspaceId: string, agentId: string, commands: CommandInfo[]) {
+    this.broadcastUI({ type: "agent_commands_update", workspaceId, agentId, commands });
   }
 
   private cancelWorkspaceRetries(workspace: Workspace): void {
@@ -1945,12 +1813,7 @@ export class Server {
       if (workspace.projectLink?.projectId !== projectId) continue;
       this.commandsByAgent.delete(workspace.id);
       for (const agentId of workspace.agents.keys())
-        this.broadcastUI({
-          type: "agent_commands_update",
-          workspaceId: workspace.id,
-          agentId,
-          commands: [],
-        });
+        this.broadcastAgentCommands(workspace.id, agentId, []);
     }
     this.refreshModels();
   }
@@ -2010,10 +1873,10 @@ export class Server {
         // A finished turn is the moment a PR is likely to have appeared or
         // moved; refresh it on the next scan instead of waiting a minute.
         const ws = this.workspaces.get(wsId);
-        if (ws) this.git.requestPrRefresh(ws.cwd);
-        if (ws) this.projects.workerIdle(ws);
-        if (ws) this.flushPendingLeadTools(ws);
-        const agent = ws?.agents.get(agentId);
+        if (!ws) return;
+        this.git.requestPrRefresh(ws.cwd);
+        this.workspaceTurnIdle(ws);
+        const agent = ws.agents.get(agentId);
         const provider = agent && this.quotaProviderForModel(agent.info.model);
         if (provider && this.uiClients.size > 0)
           this.refreshQuota({ force: false, providers: [provider] });
@@ -2022,10 +1885,7 @@ export class Server {
         this.broadcastUI({ type: "agent_state", workspaceId: wsId, agentId, state });
         const ws = this.workspaces.get(wsId);
         if (ws) this.projects.showAwaiting(ws, true);
-        if (ws && state === "idle") {
-          this.projects.workerIdle(ws);
-          this.flushPendingLeadTools(ws);
-        }
+        if (ws && state === "idle") this.workspaceTurnIdle(ws);
       },
       onLeadTerminal: (w, agentId, reply, interrupted, liveTurn) => {
         this.projects.recovery.terminal(w, agentId, reply, interrupted);
@@ -2060,19 +1920,13 @@ export class Server {
         this.refreshModels();
         const w = this.workspaces.get(wsId);
         const agent = w?.agents.get(agentId);
-        if (w && agent)
-          this.broadcastUI({ type: "agent_updated", workspaceId: wsId, agent: w.agentInfo(agent) });
+        if (w && agent) this.broadcastAgentUpdated(wsId, w.agentInfo(agent));
       },
       onRateLimit: (wsId, agentId, info) => this.handleRateLimit(wsId, agentId, info),
       onMessageRemoved: (wsId, messageId) =>
-        this.broadcastUI({
-          type: "message_removed",
-          workspaceId: wsId,
-          messageId,
-          queued: this.workspaces.get(wsId)?.hasQueuedInput,
-        }),
+        this.broadcastMessageRemoved(wsId, messageId, this.workspaces.get(wsId)?.hasQueuedInput),
       onAgentUpdated: (wsId, agent, transient) => {
-        this.broadcastUI({ type: "agent_updated", workspaceId: wsId, agent });
+        this.broadcastAgentUpdated(wsId, agent);
         if (!transient) this.persistWorkspace(wsId);
       },
       onAgentActivity: (wsId, agentId, activity) => {
@@ -2136,6 +1990,10 @@ export class Server {
       if (result.status === "rejected")
         console.error("[close] host shutdown failed", result.reason);
   }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function initialCodexAuthState(): CodexAuthState {

@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { forGeminiSchema, type RestrictedJsonSchema } from "../session/panel-schema";
+import { definedFields as defined } from "../session/types";
 import type { AgentPreset } from "../config/presets";
 import { ENTRY_KINDS, type EntryKind } from "../workspace/history-index";
 import { NOTE_SLUG_PATTERN, type Note, type NoteSummary } from "./notes";
@@ -12,7 +14,7 @@ import {
   type Priority,
   type TaskState,
 } from "./objectives";
-import { EVIDENCE, ISSUE_STATES, ISSUE_TEXT_LIMIT, type Evidence, type IssueState } from "./issues";
+import { EVIDENCE, ISSUE_STATES, ISSUE_TEXT_LIMIT } from "./issues";
 import type { GroupPatch, IssueFilter, IssuePatch } from "./issue-board";
 
 // Tools the panel gives its agents, served in-process by each backend's
@@ -43,17 +45,7 @@ export interface PanelToolset {
 // Gemini rejects a tool schema whose enum contains an empty string. Keep the
 // allowed values in the description instead; calls still use the original schema.
 export function forGemini(v: unknown): unknown {
-  if (Array.isArray(v)) return v.map(forGemini);
-  if (!v || typeof v !== "object") return v;
-  const o: Record<string, unknown> = Object.fromEntries(
-    Object.entries(v).map(([k, x]) => [k, forGemini(x)]),
-  );
-  if (Array.isArray(o.enum) && o.enum.includes("")) {
-    const values = o.enum.map((e) => JSON.stringify(e)).join(", ");
-    delete o.enum;
-    o.description = [o.description, `One of ${values}`].filter(Boolean).join(". ");
-  }
-  return o;
+  return forGeminiSchema(v as RestrictedJsonSchema);
 }
 
 export interface StartSessionArgs {
@@ -194,6 +186,88 @@ export interface PanelApi {
 
 const run = (fn: () => string | Promise<string>) => new Promise<string>((ok) => ok(fn()));
 
+function optional<T extends z.ZodType>(schema: T, description?: string): z.ZodOptional<T> {
+  const field = schema.optional();
+  return description === undefined ? field : field.describe(description);
+}
+
+const textField = (description?: string) => optional(z.string(), description);
+const boolField = (description?: string) => optional(z.boolean(), description);
+
+function tool(
+  name: string,
+  description: string,
+  shape: z.ZodRawShape,
+  invoke: (
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+    callId?: string,
+  ) => string | Promise<string>,
+  subagentRefusal?: string,
+): PanelTool {
+  return {
+    name,
+    description,
+    shape,
+    handler: (args, signal, callId) => run(() => invoke(args, signal, callId)),
+    ...(subagentRefusal && { subagentRefusal }),
+  };
+}
+const text = (value: unknown) => (typeof value === "string" ? value : undefined);
+const list = (value: unknown) => (Array.isArray(value) ? value.map(String) : undefined);
+const yes = (value: unknown) => (value === true ? true : undefined);
+const numeric = (value: unknown) => (typeof value === "number" ? value : undefined);
+const timestamp = (name: string, value: unknown) =>
+  typeof value === "string" ? time(name, value) : undefined;
+const nonemptyText = (value: unknown) => text(value) || undefined;
+
+type RawArgs = Record<string, unknown>;
+type Argument = { schema: z.ZodType; read: (args: RawArgs, name: string) => unknown; key?: string };
+type ArgumentFields = Record<string, Argument>;
+type Decoded<Fields extends ArgumentFields> = {
+  [K in keyof Fields as Fields[K] extends { key: infer Key extends string } ? Key : K]: ReturnType<
+    Fields[K]["read"]
+  >;
+};
+
+const arg = <T>(schema: z.ZodType, coerce: (value: unknown) => T) => ({
+  schema,
+  read: (args: RawArgs, name: string) => coerce(args[name]),
+});
+const textArg = (description?: string) => arg(textField(description), text);
+const stringArg = (description?: string) =>
+  arg(description === undefined ? z.string() : z.string().describe(description), String);
+const listArg = (description?: string) => arg(optional(z.array(z.string()), description), list);
+const trueArg = (description?: string) => arg(boolField(description), yes);
+const enumArg = <T extends string>(schema: z.ZodType<T>, description?: string) =>
+  arg(optional(schema, description), (value) => text(value) as T | undefined);
+const enumListArg = <T extends string>(schema: z.ZodType<T>) =>
+  arg(optional(z.array(schema)), (value) => (Array.isArray(value) ? (value as T[]) : undefined));
+
+function argumentObject<Fields extends ArgumentFields>(fields: Fields) {
+  const entries = Object.entries(fields);
+  return {
+    shape: Object.fromEntries(entries.map(([name, field]) => [name, field.schema])),
+    // Transports validate first; decoding still preserves the handlers' raw coercions.
+    read: (args: Record<string, unknown>) =>
+      defined(
+        Object.fromEntries(
+          entries.map(([name, field]) => [field.key ?? name, field.read(args, name)]),
+        ),
+      ) as Decoded<Fields>,
+  };
+}
+
+function objectTool<Fields extends ArgumentFields>(
+  name: string,
+  description: string,
+  fields: Fields,
+  invoke: (args: Decoded<Fields>) => string | Promise<string>,
+): PanelTool {
+  const { shape, read } = argumentObject(fields);
+  return tool(name, description, shape, (args) => invoke(read(args)));
+}
+
 // UTC unless the time says otherwise, as the history prints them.
 function time(name: string, value: string): number {
   const t = Date.parse(/T\d\d:\d\d(:\d\d(\.\d+)?)?$/.test(value) ? `${value}Z` : value);
@@ -294,236 +368,170 @@ export function leadToolset(
     tools: [
       projectStatusTool(api, id),
       ...notesTools(api, id),
-      {
-        name: "start_session",
-        description: `Start a worker: a session in cwd whose first message is task. ${project.root ? "cwd is the repository or a worktree, reused: one whose sessions are idle or archived (project_status), clean, its branch merged or pushed; archive its idle session, then git -C <worktree> switch -c <branch> origin/main. A new worktree only when all are taken, at most four unless the user wants more." : "Use an existing directory; this project has no Git worktrees."} Models: ${models.join(", ") || "none available"}.${presets ? ` Presets: ${presets}.` : ""}${dispatchHints ? ` Dispatch hints: ${dispatchHints}.` : ""}`,
-        shape: {
-          title: z.string(),
-          cwd: z.string(),
-          task: z.string(),
-          preset: z
-            .string()
-            .optional()
-            .describe("Exact preset name; pins identity and supplies model and effort defaults"),
-          model: z
-            .string()
-            .optional()
-            .describe(
-              models.length
-                ? `Model override. Default ${models[0]} unless set by the preset`
-                : "Model override. No models are available.",
-            ),
-          effort: z
-            .string()
-            .optional()
-            .describe("Reasoning effort override, one the model supports"),
-          objective_id: z.string().optional(),
-          task_id: z.string().optional().describe("Doing now, review when it finishes"),
-          isolated: z
-            .boolean()
-            .optional()
-            .describe(
-              "For one self-contained task: the worker gets only report_progress, finish_task and current_task, sees its own tasks and nothing else of the project, and writes no context: you keep its objective's",
-            ),
-        },
-        handler: (a) =>
-          run(() =>
-            api.startSession(id, {
-              title: String(a.title),
-              cwd: String(a.cwd),
-              task: String(a.task),
-              ...(typeof a.preset === "string" && { preset: a.preset }),
-              ...(typeof a.model === "string" && { model: a.model }),
-              ...(typeof a.effort === "string" && a.effort && { effort: a.effort }),
-              ...(typeof a.objective_id === "string" && { objectiveId: a.objective_id }),
-              ...(typeof a.task_id === "string" && { taskId: a.task_id }),
-              ...(a.isolated === true && { isolated: true }),
-            }),
+      objectTool(
+        "start_session",
+        `Start a worker: a session in cwd whose first message is task. ${project.root ? "cwd is the repository or a worktree, reused: one whose sessions are idle or archived (project_status), clean, its branch merged or pushed; archive its idle session, then git -C <worktree> switch -c <branch> origin/main. A new worktree only when all are taken, at most four unless the user wants more." : "Use an existing directory; this project has no Git worktrees."} Models: ${models.join(", ") || "none available"}.${presets ? ` Presets: ${presets}.` : ""}${dispatchHints ? ` Dispatch hints: ${dispatchHints}.` : ""}`,
+        {
+          title: stringArg(),
+          cwd: stringArg(),
+          task: stringArg(),
+          preset: textArg(
+            "Exact preset name; pins identity and supplies model and effort defaults",
           ),
-      },
+          model: textArg(
+            models.length
+              ? `Model override. Default ${models[0]} unless set by the preset`
+              : "Model override. No models are available.",
+          ),
+          effort: arg(textField("Reasoning effort override, one the model supports"), nonemptyText),
+          objective_id: { ...textArg(), key: "objectiveId" },
+          task_id: { ...textArg("Doing now, review when it finishes"), key: "taskId" },
+          isolated: trueArg(
+            "For one self-contained task: the worker gets only report_progress, finish_task and current_task, sees its own tasks and nothing else of the project, and writes no context: you keep its objective's",
+          ),
+        },
+        (args) => api.startSession(id, args),
+      ),
       ...historyTools(api, id),
-      {
-        name: "message_session",
-        description:
-          "Message a worker (queued if busy), in the cases your instructions name; its answer comes back as a report or a notice from the panel.",
-        shape: { session_id: z.string(), message: z.string() },
-        handler: (a) => run(() => api.messageSession(id, String(a.session_id), String(a.message))),
-      },
-      {
-        name: "stop_session",
-        description: "Stop a worker's turn and drop your messages queued for it.",
-        shape: { session_id: z.string() },
-        handler: (a) => run(() => api.stopSession(id, String(a.session_id))),
-      },
-      {
-        name: "archive_session",
-        description: "Archive an idle worker; a new message restores it.",
-        shape: { session_id: z.string() },
-        handler: (a) => run(() => api.archiveSession(id, String(a.session_id))),
-      },
+      tool(
+        "message_session",
+        "Message a worker (queued if busy), in the cases your instructions name; its answer comes back as a report or a notice from the panel.",
+        { session_id: z.string(), message: z.string() },
+        (a) => api.messageSession(id, String(a.session_id), String(a.message)),
+      ),
+      tool(
+        "stop_session",
+        "Stop a worker's turn and drop your messages queued for it.",
+        { session_id: z.string() },
+        (a) => api.stopSession(id, String(a.session_id)),
+      ),
+      tool(
+        "archive_session",
+        "Archive an idle worker; a new message restores it.",
+        { session_id: z.string() },
+        (a) => api.archiveSession(id, String(a.session_id)),
+      ),
       ...boardTools(api, id),
       ...issueTools(api, id),
-      {
-        name: "delete_objective",
-        description:
-          "Delete an objective that is done, a duplicate or a mistake; depends_on and issue links lose it, its text comes back in the result. Work that will not be done is dropped instead.",
-        shape: { id: z.string() },
-        handler: (a) => run(() => api.deleteObjective(id, String(a.id))),
-      },
-      {
-        name: "list_projects",
-        description: "The other projects and whether their lead is busy.",
-        shape: {},
-        handler: () => run(() => api.listProjects(id)),
-      },
-      {
-        name: "message_project",
-        description: "Message another project's lead; an answer comes later as a message.",
-        shape: { project_id: z.string(), message: z.string() },
-        handler: (a) => run(() => api.messageProject(id, String(a.project_id), String(a.message))),
-      },
+      tool(
+        "delete_objective",
+        "Delete an objective that is done, a duplicate or a mistake; depends_on and issue links lose it, its text comes back in the result. Work that will not be done is dropped instead.",
+        { id: z.string() },
+        (a) => api.deleteObjective(id, String(a.id)),
+      ),
+      tool("list_projects", "The other projects and whether their lead is busy.", {}, () =>
+        api.listProjects(id),
+      ),
+      tool(
+        "message_project",
+        "Message another project's lead; an answer comes later as a message.",
+        { project_id: z.string(), message: z.string() },
+        (a) => api.messageProject(id, String(a.project_id), String(a.message)),
+      ),
     ],
   };
 }
 
 function projectStatusTool(api: PanelApi, id: string): PanelTool {
-  return {
-    name: "project_status",
-    description:
-      "Worktrees, worker sessions, active objectives, issues, and the size of the board and notes.",
-    shape: {},
-    handler: () => run(() => api.projectStatus(id)),
-  };
+  return tool(
+    "project_status",
+    "Worktrees, worker sessions, active objectives, issues, and the size of the board and notes.",
+    {},
+    () => api.projectStatus(id),
+  );
 }
 
-const PROJECT_SCOPE = z
-  .string()
-  .optional()
-  .describe('Another project\'s sessions, by name or id; "*" every session there is');
+const PROJECT_SCOPE = textArg(
+  'Another project\'s sessions, by name or id; "*" every session there is',
+);
+const HISTORY_DEPTHS = ["main", "subagents"] as const;
+const historyDepth = (value: unknown) => HISTORY_DEPTHS.find((depth) => depth === value);
+const numberArg = (schema: z.ZodType<number>, fallback: number, description?: string) =>
+  arg(optional(schema, description), (value) => Number(value ?? fallback));
 
 // Reading the project's sessions and history, the lead's and its workers'
 // alike: nothing here acts on another session.
 function historyTools(api: PanelApi, id: string): PanelTool[] {
   return [
-    {
-      name: "read_session",
-      description:
-        "A session's messages, any project's, live or archived: the last ones, the first (start) or those around a message id; with tools, their tool calls by entry.",
-      shape: {
+    tool(
+      "read_session",
+      "A session's messages, any project's, live or archived: the last ones, the first (start) or those around a message id; with tools, their tool calls by entry.",
+      {
         session_id: z.string(),
-        last: z.number().int().min(1).max(50).optional().describe("How many (6)"),
-        start: z.boolean().optional(),
-        around: z.string().optional(),
-        tools: z.boolean().optional(),
+        last: optional(z.number().int().min(1).max(50), "How many (6)"),
+        start: boolField(),
+        around: textField(),
+        tools: boolField(),
       },
-      handler: (a) =>
-        run(() =>
-          api.readSession(
-            id,
-            String(a.session_id),
-            Number(a.last ?? 6),
-            typeof a.around === "string" ? a.around : undefined,
-            a.tools === true,
-            a.start === true,
-          ),
+      (a) =>
+        api.readSession(
+          id,
+          String(a.session_id),
+          Number(a.last ?? 6),
+          text(a.around),
+          a.tools === true,
+          a.start === true,
         ),
-    },
-    {
-      name: "search_history",
-      description:
-        "Grep the project's recorded sessions, newest first: a hit is an entry with its matching lines and the ids for read_entry and read_session. Without words or a pattern it lists entries.",
-      shape: {
-        query: z
-          .string()
-          .optional()
-          .describe('Words all in the entry, any case; "a phrase" keeps its spaces'),
-        regex: z
-          .string()
-          .optional()
-          .describe("JavaScript, any case unless case_sensitive; ^ and $ at lines"),
-        in: z
-          .array(z.enum(ENTRY_KINDS as [EntryKind, ...EntryKind[]]))
-          .optional()
-          .describe("Default said; with tool, tool_call and tool_output; with call, tool_output"),
-        tool: z.string().optional().describe("Bash, Edit, …, or an MCP tool's own name"),
-        call: z.string().optional().describe("Outputs of calls holding this text"),
-        folder: z.string().optional(),
-        session: z.string().optional(),
-        message: z.string().optional().describe("A message id in that session"),
-        since: z.string().optional().describe("ISO, UTC unless it says"),
-        until: z.string().optional(),
-        depth: z.enum(["main", "subagents"]).optional(),
-        level: z.enum(["main", "subagents"]).optional().describe("Deprecated alias for depth"),
-        lines: z.number().int().min(1).max(50).optional().describe("Per hit (3)"),
-        context: z.number().int().min(0).max(20).optional().describe("Around each line (0)"),
-        case_sensitive: z.boolean().optional(),
+    ),
+    objectTool(
+      "search_history",
+      "Grep the project's recorded sessions, newest first: a hit is an entry with its matching lines and the ids for read_entry and read_session. Without words or a pattern it lists entries.",
+      {
+        query: textArg('Words all in the entry, any case; "a phrase" keeps its spaces'),
+        regex: textArg("JavaScript, any case unless case_sensitive; ^ and $ at lines"),
+        in: arg(
+          optional(
+            z.array(z.enum(ENTRY_KINDS as [EntryKind, ...EntryKind[]])),
+            "Default said; with tool, tool_call and tool_output; with call, tool_output",
+          ),
+          (value) => (Array.isArray(value) && value.length ? (value as EntryKind[]) : undefined),
+        ),
+        tool: textArg("Bash, Edit, …, or an MCP tool's own name"),
+        call: textArg("Outputs of calls holding this text"),
+        folder: textArg(),
+        session: textArg(),
+        message: textArg("A message id in that session"),
+        since: arg(textField("ISO, UTC unless it says"), (value) => timestamp("since", value)),
+        until: arg(textField(), (value) => timestamp("until", value)),
+        depth: {
+          schema: optional(z.enum(HISTORY_DEPTHS)),
+          read: (args: RawArgs) => historyDepth(args.depth) ?? historyDepth(args.level),
+        },
+        level: {
+          schema: optional(z.enum(HISTORY_DEPTHS), "Deprecated alias for depth"),
+          read: () => undefined,
+        },
+        lines: arg(optional(z.number().int().min(1).max(50), "Per hit (3)"), numeric),
+        context: arg(optional(z.number().int().min(0).max(20), "Around each line (0)"), numeric),
+        case_sensitive: { ...arg(boolField(), (value) => value === true), key: "caseSensitive" },
         project: PROJECT_SCOPE,
-        limit: z.number().int().min(1).max(100).optional().describe("(20)"),
-        offset: z.number().int().min(0).optional(),
+        limit: numberArg(z.number().int().min(1).max(100), 20, "(20)"),
+        offset: numberArg(z.number().int().min(0), 0),
       },
-      handler: (a) =>
-        run(() =>
-          api.searchHistory(id, {
-            ...(typeof a.query === "string" && { query: a.query }),
-            ...(typeof a.regex === "string" && { regex: a.regex }),
-            ...(Array.isArray(a.in) && a.in.length > 0 && { in: a.in as EntryKind[] }),
-            ...(typeof a.tool === "string" && { tool: a.tool }),
-            ...(typeof a.call === "string" && { call: a.call }),
-            ...(typeof a.folder === "string" && { folder: a.folder }),
-            ...(typeof a.session === "string" && { session: a.session }),
-            ...(typeof a.message === "string" && { message: a.message }),
-            ...(typeof a.since === "string" && { since: time("since", a.since) }),
-            ...(typeof a.until === "string" && { until: time("until", a.until) }),
-            ...(a.depth === "main" || a.depth === "subagents"
-              ? { depth: a.depth }
-              : (a.level === "main" || a.level === "subagents") && { depth: a.level }),
-            ...(typeof a.lines === "number" && { lines: a.lines }),
-            ...(typeof a.context === "number" && { context: a.context }),
-            caseSensitive: a.case_sensitive === true,
-            ...(typeof a.project === "string" && { project: a.project }),
-            limit: Number(a.limit ?? 20),
-            offset: Number(a.offset ?? 0),
-          }),
-        ),
-    },
-    {
-      name: "read_entry",
-      description:
-        "An entry in full, or some of its lines; from_char reads on in a line that was cut.",
-      shape: {
-        entry: z.number().int(),
-        from_line: z.number().int().min(1).optional(),
-        lines: z.number().int().min(1).max(2000).optional().describe("(200)"),
-        from_char: z.number().int().min(0).optional(),
+      (search) => api.searchHistory(id, search),
+    ),
+    objectTool(
+      "read_entry",
+      "An entry in full, or some of its lines; from_char reads on in a line that was cut.",
+      {
+        entry: arg(z.number().int(), Number),
+        from_line: numberArg(z.number().int().min(1), 1),
+        lines: numberArg(z.number().int().min(1).max(2000), 200, "(200)"),
+        from_char: numberArg(z.number().int().min(0), 0),
       },
-      handler: (a) =>
-        run(() =>
-          api.readEntry(
-            id,
-            Number(a.entry),
-            Number(a.from_line ?? 1),
-            Number(a.lines ?? 200),
-            Number(a.from_char ?? 0),
-          ),
-        ),
-    },
-    {
-      name: "query_history",
-      description: [
+      ({ entry, from_line, lines, from_char }) =>
+        api.readEntry(id, entry, from_line, lines, from_char),
+    ),
+    objectTool(
+      "query_history",
+      [
         "One read-only SQLite statement over the sessions search_history reaches, at most 200 rows: for counts, grouping, listing sessions.",
         "Tables: sessions(id, name, cwd, project, role, created_at, last_active, archived_at); entries(id, session, message, ts, kind, role, tool, depth, lines, call, duration_ms, text), call being a tool_output's tool_call id; messages(session, id, seq, ts, kind, status, hash, body JSON).",
         "entries_fts: trigram index of entries.text, rowid = entries.id, for words of 3+ characters (shorter: instr). regexp(pattern, text) and iregexp take JavaScript patterns. Times: ms since the epoch.",
       ].join(" "),
-      shape: { sql: z.string(), project: PROJECT_SCOPE },
-      handler: (a) =>
-        run(() =>
-          api.queryHistory(
-            id,
-            String(a.sql),
-            typeof a.project === "string" ? a.project : undefined,
-          ),
-        ),
-    },
+      { sql: stringArg(), project: PROJECT_SCOPE },
+      ({ sql, project }) => api.queryHistory(id, sql, project),
+    ),
   ];
 }
 
@@ -531,244 +539,129 @@ function historyTools(api: PanelApi, id: string): PanelTool[] {
 // session: an objective it creates names it, a task it takes up is its.
 function boardTools(api: PanelApi, id: string, sessionId?: string): PanelTool[] {
   return [
-    {
-      name: "list_objectives",
-      description:
-        "The board by area: status, priority, progress, open decisions, blockers; archived lists the old archive, read-only (delete_objective clears it).",
-      shape: {
-        area: z.string().optional(),
-        status: z.enum(OBJECTIVE_STATUSES).optional(),
-        archived: z.boolean().optional(),
+    objectTool(
+      "list_objectives",
+      "The board by area: status, priority, progress, open decisions, blockers; archived lists the old archive, read-only (delete_objective clears it).",
+      { area: textArg(), status: enumArg(z.enum(OBJECTIVE_STATUSES)), archived: trueArg() },
+      (filter) => api.listObjectives(id, filter),
+    ),
+    tool("read_objective", "One objective in full.", { id: z.string() }, (a) =>
+      api.readObjective(id, String(a.id)),
+    ),
+    objectTool(
+      "write_objective",
+      'Create an objective (title, goal) or change one: only the fields given change, "" clears. Dropped, with its reason, keeps only its title and the reason.',
+      {
+        id: stringArg("area/name"),
+        title: textArg(),
+        goal: textArg("A sentence or two"),
+        status: enumArg(z.enum(OBJECTIVE_STATUSES), "Done work is deleted instead"),
+        priority: enumArg(z.enum(PRIORITIES)),
+        reason: textArg("For the status or priority; a new one without it clears it"),
+        context: textArg(`Where it stands now (≤${LIMITS.context})`),
+        depends_on: { ...listArg("The whole list"), key: "dependsOn" },
+        notes: textArg(`Links to design docs (≤${LIMITS.notes})`),
       },
-      handler: (a) =>
-        run(() =>
-          api.listObjectives(id, {
-            ...(typeof a.area === "string" && { area: a.area }),
-            ...(typeof a.status === "string" && { status: a.status }),
-            ...(a.archived === true && { archived: true }),
-          }),
-        ),
-    },
-    {
-      name: "read_objective",
-      description: "One objective in full.",
-      shape: { id: z.string() },
-      handler: (a) => run(() => api.readObjective(id, String(a.id))),
-    },
-    {
-      name: "write_objective",
-      description:
-        'Create an objective (title, goal) or change one: only the fields given change, "" clears. Dropped, with its reason, keeps only its title and the reason.',
-      shape: {
-        id: z.string().describe("area/name"),
-        title: z.string().optional(),
-        goal: z.string().optional().describe("A sentence or two"),
-        status: z.enum(OBJECTIVE_STATUSES).optional().describe("Done work is deleted instead"),
-        priority: z.enum(PRIORITIES).optional(),
-        reason: z
-          .string()
-          .optional()
-          .describe("For the status or priority; a new one without it clears it"),
-        context: z.string().optional().describe(`Where it stands now (≤${LIMITS.context})`),
-        depends_on: z.array(z.string()).optional().describe("The whole list"),
-        notes: z.string().optional().describe(`Links to design docs (≤${LIMITS.notes})`),
-      },
-      handler: (a) =>
-        run(() =>
-          api.writeObjective(
-            id,
-            {
-              id: String(a.id),
-              ...(typeof a.title === "string" && { title: a.title }),
-              ...(typeof a.goal === "string" && { goal: a.goal }),
-              ...(typeof a.status === "string" && { status: a.status as ObjectiveStatus }),
-              ...(typeof a.priority === "string" && { priority: a.priority as Priority }),
-              ...(typeof a.reason === "string" && { reason: a.reason }),
-              ...(typeof a.context === "string" && { context: a.context }),
-              ...(Array.isArray(a.depends_on) && { dependsOn: a.depends_on.map(String) }),
-              ...(typeof a.notes === "string" && { notes: a.notes }),
-            },
-            sessionId,
-          ),
-        ),
-    },
-    {
-      name: "add_items",
-      description: "Add tasks and decisions (questions) to an objective.",
-      shape: {
+      (patch) => api.writeObjective(id, patch, sessionId),
+    ),
+    tool(
+      "add_items",
+      "Add tasks and decisions (questions) to an objective.",
+      {
         objective_id: z.string(),
-        tasks: z.array(z.string()).optional().describe(`One line each (≤${LIMITS.task})`),
-        decisions: z.array(z.string()).optional().describe(`≤${LIMITS.decision}`),
+        tasks: optional(z.array(z.string()), `One line each (≤${LIMITS.task})`),
+        decisions: optional(z.array(z.string()), `≤${LIMITS.decision}`),
       },
-      handler: (a) =>
-        run(() =>
-          api.addItems(
-            id,
-            String(a.objective_id),
-            Array.isArray(a.tasks) ? a.tasks.map(String) : [],
-            Array.isArray(a.decisions) ? a.decisions.map(String) : [],
-          ),
-        ),
-    },
-    {
-      name: "update_item",
-      description:
-        'Change a task (text, state) or a decision (text, outcome; "" reopens), or remove one that no longer matters.',
-      shape: {
-        objective_id: z.string(),
-        item_id: z.string().describe("t1… or d1…"),
-        text: z.string().optional(),
-        state: z.enum(TASK_STATES).optional(),
-        outcome: z.string().optional().describe(`≤${LIMITS.decision}`),
-        remove: z.boolean().optional(),
+      (a) => api.addItems(id, String(a.objective_id), list(a.tasks) ?? [], list(a.decisions) ?? []),
+    ),
+    objectTool(
+      "update_item",
+      'Change a task (text, state) or a decision (text, outcome; "" reopens), or remove one that no longer matters.',
+      {
+        objective_id: stringArg(),
+        item_id: stringArg("t1… or d1…"),
+        text: textArg(),
+        state: enumArg(z.enum(TASK_STATES)),
+        outcome: textArg(`≤${LIMITS.decision}`),
+        remove: trueArg(),
       },
-      handler: (a) =>
-        run(() =>
-          api.updateItem(
-            id,
-            String(a.objective_id),
-            String(a.item_id),
-            {
-              ...(typeof a.text === "string" && { text: a.text }),
-              ...(typeof a.state === "string" && { state: a.state as TaskState }),
-              ...(typeof a.outcome === "string" && { outcome: a.outcome }),
-              ...(a.remove === true && { remove: true }),
-            },
-            sessionId,
-          ),
-        ),
-    },
+      ({ objective_id, item_id, ...patch }) =>
+        api.updateItem(id, objective_id, item_id, patch, sessionId),
+    ),
   ];
 }
 
-const ISSUE_FIELDS = {
-  id: z.string().optional().describe("Left out, a new one gets the next MM-DD#N"),
-  module: z.string().optional().describe("Required for a new one; another moves it"),
-  group: z.string().optional().describe('"" ungroups'),
-  state: z.enum(ISSUE_STATES).optional(),
-  evidence: z
-    .enum([...EVIDENCE, ""])
-    .optional()
-    .describe('"" clears'),
-  tags: z.array(z.string()).optional().describe("The whole list"),
-  text: z
-    .string()
-    .optional()
-    .describe(`What goes wrong, how common, where, how to fix (≤${ISSUE_TEXT_LIMIT})`),
-  objectives: z.array(z.string()).optional().describe("The whole list"),
-};
+const issuePatch = argumentObject({
+  // An empty id or module is one not given.
+  id: arg(textField("Left out, a new one gets the next MM-DD#N"), nonemptyText),
+  module: arg(textField("Required for a new one; another moves it"), nonemptyText),
+  group: textArg('"" ungroups'),
+  state: enumArg(z.enum(ISSUE_STATES)),
+  evidence: enumArg(z.enum([...EVIDENCE, ""]), '"" clears'),
+  tags: listArg("The whole list"),
+  text: textArg(`What goes wrong, how common, where, how to fix (≤${ISSUE_TEXT_LIMIT})`),
+  objectives: listArg("The whole list"),
+});
 
 // The issues' tools, the lead's and its workers' alike; a worker passes its
 // session, whose folder's commit dates what it writes.
 function issueTools(api: PanelApi, id: string, sessionId?: string): PanelTool[] {
   return [
-    {
-      name: "list_issues",
-      description: "Open and to-decide issues (unless states) by module and group, one line each.",
-      shape: {
-        module: z.string().optional(),
-        states: z.array(z.enum(ISSUE_STATES)).optional(),
-        evidence: z.array(z.enum(EVIDENCE)).optional(),
-        tag: z.string().optional(),
-        objective: z.string().optional(),
-        query: z.string().optional().describe("Words in the id or text"),
+    objectTool(
+      "list_issues",
+      "Open and to-decide issues (unless states) by module and group, one line each.",
+      {
+        module: textArg(),
+        states: enumListArg(z.enum(ISSUE_STATES)),
+        evidence: enumListArg(z.enum(EVIDENCE)),
+        tag: textArg(),
+        objective: textArg(),
+        query: textArg("Words in the id or text"),
       },
-      handler: (a) =>
-        run(() =>
-          api.listIssues(id, {
-            ...(typeof a.module === "string" && { module: a.module }),
-            ...(Array.isArray(a.states) && { states: a.states as IssueState[] }),
-            ...(Array.isArray(a.evidence) && { evidence: a.evidence as Evidence[] }),
-            ...(typeof a.tag === "string" && { tag: a.tag }),
-            ...(typeof a.objective === "string" && { objective: a.objective }),
-            ...(typeof a.query === "string" && { query: a.query }),
-          }),
-        ),
-    },
-    {
-      name: "read_issue",
-      description: "An issue in full, or a module or group with its issues.",
-      shape: {
-        id: z.string().optional(),
-        module: z.string().optional(),
-        group: z.string().optional(),
-      },
-      handler: (a) =>
-        run(() =>
-          api.readIssue(id, {
-            ...(typeof a.id === "string" && { id: a.id }),
-            ...(typeof a.module === "string" && { module: a.module }),
-            ...(typeof a.group === "string" && { group: a.group }),
-          }),
-        ),
-    },
-    {
-      name: "write_issues",
-      description: [
+      (filter) => api.listIssues(id, filter),
+    ),
+    objectTool(
+      "read_issue",
+      "An issue in full, or a module or group with its issues.",
+      { id: textArg(), module: textArg(), group: textArg() },
+      (target) => api.readIssue(id, target),
+    ),
+    tool(
+      "write_issues",
+      [
         "Create or change issues, all or none: only the fields given change. Issues are known defects, one file per module, grouped by what one fix settles.",
         "State: open, decision (whether it is a defect is the user's call), accepted (not fixed until a real user hits it). Evidence: R script repro, V probe, H code reading, S still there on an earlier re-test, C another agent's, unchecked. Confirm H or C and raise its evidence before fixing; a fix brings a regression test.",
       ].join(" "),
-      shape: { issues: z.array(z.object(ISSUE_FIELDS).strict()) },
-      handler: (a) =>
-        run(() =>
-          api.writeIssues(
-            id,
-            (Array.isArray(a.issues) ? a.issues : []).map((x: Record<string, unknown>) => ({
-              // An empty id or module is one not given.
-              ...(typeof x.id === "string" && x.id && { id: x.id }),
-              ...(typeof x.module === "string" && x.module && { module: x.module }),
-              ...(typeof x.group === "string" && { group: x.group }),
-              ...(typeof x.state === "string" && { state: x.state as IssueState }),
-              ...(typeof x.evidence === "string" && { evidence: x.evidence as Evidence | "" }),
-              ...(Array.isArray(x.tags) && { tags: x.tags.map(String) }),
-              ...(typeof x.text === "string" && { text: x.text }),
-              ...(Array.isArray(x.objectives) && { objectives: x.objectives.map(String) }),
-            })),
-            sessionId,
-          ),
+      { issues: z.array(z.object(issuePatch.shape).strict()) },
+      (a) =>
+        api.writeIssues(
+          id,
+          (Array.isArray(a.issues) ? a.issues : []).map(issuePatch.read),
+          sessionId,
         ),
-    },
-    {
-      name: "write_issue_group",
-      description:
-        "Create or change a module (no group) or a group: title (a new one needs it), notes on what its issues share, objectives for all of them; remove drops an empty one.",
-      shape: {
-        module: z.string(),
-        group: z.string().optional(),
-        title: z.string().optional(),
-        notes: z.string().optional(),
-        objectives: z.array(z.string()).optional().describe("The whole list"),
-        remove: z.boolean().optional(),
+    ),
+    objectTool(
+      "write_issue_group",
+      "Create or change a module (no group) or a group: title (a new one needs it), notes on what its issues share, objectives for all of them; remove drops an empty one.",
+      {
+        module: stringArg(),
+        group: arg(textField(), nonemptyText),
+        title: textArg(),
+        notes: textArg(),
+        objectives: listArg("The whole list"),
+        remove: trueArg(),
       },
-      handler: (a) =>
-        run(() =>
-          api.writeIssueGroup(id, {
-            module: String(a.module),
-            ...(typeof a.group === "string" && a.group && { group: a.group }),
-            ...(typeof a.title === "string" && { title: a.title }),
-            ...(typeof a.notes === "string" && { notes: a.notes }),
-            ...(Array.isArray(a.objectives) && { objectives: a.objectives.map(String) }),
-            ...(a.remove === true && { remove: true }),
-          }),
-        ),
-    },
-    {
-      name: "close_issues",
-      description:
-        "Delete issues whose fix is merged, or that no longer hold; their text comes back in the result.",
-      shape: {
+      (patch) => api.writeIssueGroup(id, patch),
+    ),
+    tool(
+      "close_issues",
+      "Delete issues whose fix is merged, or that no longer hold; their text comes back in the result.",
+      {
         ids: z.array(z.string()),
         fixed_by: z.string().describe("The PR or commit, or why they no longer hold"),
       },
-      handler: (a) =>
-        run(() =>
-          api.closeIssues(
-            id,
-            Array.isArray(a.ids) ? a.ids.map(String) : [],
-            typeof a.fixed_by === "string" ? a.fixed_by : "",
-          ),
-        ),
-    },
+      (a) => api.closeIssues(id, list(a.ids) ?? [], text(a.fixed_by) ?? ""),
+    ),
   ];
 }
 
@@ -841,43 +734,31 @@ export function workerToolset(
 function notesTools(api: PanelApi, id: string): PanelTool[] {
   const slug = z.string().regex(NOTE_SLUG_PATTERN);
   return [
-    {
-      name: "list_notes",
-      description: "List project notes and their versions.",
-      shape: {},
-      handler: () => run(() => JSON.stringify(api.listNotes(id))),
-    },
-    {
-      name: "read_note",
-      description: "Read a note and its current version.",
-      shape: { slug },
-      handler: (a) => run(() => JSON.stringify(api.readNote(id, String(a.slug)))),
-    },
-    {
-      name: "write_note",
-      description:
-        "Write a project note. Pass its current expected_version, or null to require a new note.",
-      shape: {
-        slug,
-        content: z.string(),
-        expected_version: z
-          .string()
-          .regex(/^[a-f0-9]{16}$/)
-          .nullable()
-          .optional(),
-      },
-      handler: (a) =>
-        run(async () =>
-          JSON.stringify(
-            await api.writeNote(
-              id,
-              String(a.slug),
-              String(a.content),
-              a.expected_version as string | null | undefined,
-            ),
+    tool("list_notes", "List project notes and their versions.", {}, () =>
+      JSON.stringify(api.listNotes(id)),
+    ),
+    tool("read_note", "Read a note and its current version.", { slug }, (a) =>
+      JSON.stringify(api.readNote(id, String(a.slug))),
+    ),
+    objectTool(
+      "write_note",
+      "Write a project note. Pass its current expected_version, or null to require a new note.",
+      {
+        slug: arg(slug, String),
+        content: stringArg(),
+        expected_version: arg(
+          optional(
+            z
+              .string()
+              .regex(/^[a-f0-9]{16}$/)
+              .nullable(),
           ),
+          (value) => value as string | null | undefined,
         ),
-    },
+      },
+      async ({ slug, content, expected_version }) =>
+        JSON.stringify(await api.writeNote(id, slug, content, expected_version)),
+    ),
   ];
 }
 
@@ -933,56 +814,41 @@ function ownSessionToolset(
 // one names no objective and writes no context: it sees neither.
 function reportTools(api: PanelApi, workspaceId: string, isolated: boolean): PanelTool[] {
   return [
-    {
-      name: "report_progress",
-      description: "Tell the lead, briefly, what changes its plans; not milestones.",
-      shape: { text: z.string() },
-      handler: (a, _signal, callId) =>
-        run(() => api.workerReport(workspaceId, String(a.text), false, undefined, callId)),
-      subagentRefusal: REPORT_REFUSAL,
-    },
-    {
-      name: "finish_task",
-      description:
-        "Report the task done, or called off, to the lead, once per task; moves your doing tasks to review.",
-      shape: {
+    tool(
+      "report_progress",
+      "Tell the lead, briefly, what changes its plans; not milestones.",
+      { text: z.string() },
+      (a, _signal, callId) =>
+        api.workerReport(workspaceId, String(a.text), false, undefined, callId),
+      REPORT_REFUSAL,
+    ),
+    tool(
+      "finish_task",
+      "Report the task done, or called off, to the lead, once per task; moves your doing tasks to review.",
+      {
         summary: z.string(),
         ...(!isolated && {
-          context: z
-            .string()
-            .optional()
-            .describe(`Your objective's new context (≤${LIMITS.context})`),
-          objective_id: z.string().optional().describe("When you work on more than one"),
+          context: textField(`Your objective's new context (≤${LIMITS.context})`),
+          objective_id: textField("When you work on more than one"),
         }),
       },
-      handler: (a, _signal, callId) =>
-        run(() =>
-          api.workerReport(
-            workspaceId,
-            String(a.summary),
-            true,
-            {
-              ...(typeof a.context === "string" && { context: a.context }),
-              ...(typeof a.objective_id === "string" && { objectiveId: a.objective_id }),
-            },
-            callId,
-          ),
+      (a, _signal, callId) =>
+        api.workerReport(
+          workspaceId,
+          String(a.summary),
+          true,
+          defined({ context: text(a.context), objectiveId: text(a.objective_id) }),
+          callId,
         ),
-      subagentRefusal: REPORT_REFUSAL,
-    },
-    {
-      name: "current_task",
-      description: isolated
+      REPORT_REFUSAL,
+    ),
+    tool(
+      "current_task",
+      isolated
         ? "Your task, the lead's later messages and your tasks on the board as they stand."
         : "Your task, the lead's later messages and your objectives as they stand; objective_id reads another objective in full.",
-      shape: isolated ? {} : { objective_id: z.string().optional() },
-      handler: (a) =>
-        run(() =>
-          api.currentTask(
-            workspaceId,
-            typeof a.objective_id === "string" ? a.objective_id : undefined,
-          ),
-        ),
-    },
+      isolated ? {} : { objective_id: textField() },
+      (a) => api.currentTask(workspaceId, text(a.objective_id)),
+    ),
   ];
 }

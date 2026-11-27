@@ -1,7 +1,7 @@
 // A project's board reads and opens files of its notes and repository only:
 // the path rules, api/file with a project, api/open, and VS Code's CLI found
 // and pointed at a live window.
-import { describe, it, expect, beforeAll, afterAll, onTestFinished, vi } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import * as fs from "fs";
 import * as http from "http";
 import * as net from "net";
@@ -12,23 +12,26 @@ import { HttpHandler, type ProjectPaths } from "../../src/server/http";
 import { execFileSync } from "child_process";
 import { boardRef, findBySuffix, resolveProjectPath } from "../../src/project/paths";
 import { openInVSCode, VSCodeUnavailable } from "../../src/repo/vscode";
+import { listenOnLoopback, closeLoopback } from "./helpers/http-test-scenarios";
+import { testDirectory } from "./helpers/temp-directory";
 
 let base: string;
 let root: string;
 let notes: string;
 
+function writeFixtureFile(directory: string, ref: string, content = "") {
+  const file = path.join(directory, ref);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, content);
+}
+
 beforeAll(() => {
   base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agent-team-pfiles-")));
   root = path.join(base, "repo");
   notes = path.join(base, "data", "notes");
-  fs.mkdirSync(path.join(root, "src"), { recursive: true });
-  fs.mkdirSync(path.join(notes, "rules"), { recursive: true });
-  fs.writeFileSync(path.join(root, "src", "a.cpp"), "int a;\n");
-  fs.writeFileSync(path.join(notes, "rules", "cli.md"), "# CLI\n");
-  for (const d of ["a", "b"]) {
-    fs.mkdirSync(path.join(notes, "rules", d));
-    fs.writeFileSync(path.join(notes, "rules", d, "dup.md"), "");
-  }
+  writeFixtureFile(root, "src/a.cpp", "int a;\n");
+  writeFixtureFile(notes, "rules/cli.md", "# CLI\n");
+  for (const d of ["a", "b"]) writeFixtureFile(notes, `rules/${d}/dup.md`);
   fs.writeFileSync(path.join(base, "secret.txt"), "no");
   fs.symlinkSync(base, path.join(root, "out"));
 });
@@ -84,17 +87,17 @@ describe("board paths", () => {
 describe("a path missing from the repository", () => {
   it("is the one file or folder whose path ends with it, if there is one", async () => {
     const repo = path.join(base, "suffix");
-    for (const f of ["src/sched/batch.cpp", "docs/en/cli/format.md", "docs/zh/cli/format.md"]) {
-      fs.mkdirSync(path.dirname(path.join(repo, f)), { recursive: true });
-      fs.writeFileSync(path.join(repo, f), "");
-    }
-    fs.writeFileSync(path.join(repo, "untracked.cpp"), "");
-    fs.mkdirSync(path.join(repo, "notes", "guide"), { recursive: true });
-    fs.mkdirSync(path.join(repo, "docs", "guide"), { recursive: true });
-    fs.writeFileSync(path.join(repo, "notes", "guide", "a.md"), "");
-    fs.writeFileSync(path.join(repo, "docs", "guide", "a.md"), "");
-    fs.writeFileSync(path.join(repo, "src", "gone.cpp"), "");
-    fs.writeFileSync(path.join(repo, "ignored.cpp"), "");
+    for (const file of [
+      "src/sched/batch.cpp",
+      "docs/en/cli/format.md",
+      "docs/zh/cli/format.md",
+      "untracked.cpp",
+      "notes/guide/a.md",
+      "docs/guide/a.md",
+      "src/gone.cpp",
+      "ignored.cpp",
+    ])
+      writeFixtureFile(repo, file);
     fs.writeFileSync(path.join(repo, ".gitignore"), "ignored.cpp\n");
     execFileSync("git", ["init", "-q"], { cwd: repo });
     execFileSync("git", ["add", "src", "docs", "notes"], { cwd: repo });
@@ -146,8 +149,7 @@ async function serveProjectFiles({
     notesOf,
   );
   const server = http.createServer((req, res) => handler.handle(req, res));
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const url = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`;
+  const url = `http://127.0.0.1:${await listenOnLoopback(server)}`;
   const json = async (route: string, init?: RequestInit) => {
     const response = await fetch(url + route, init);
     return { status: response.status, body: (await response.json()) as Record<string, unknown> };
@@ -161,7 +163,7 @@ async function serveProjectFiles({
         headers: { "Content-Type": type },
         body: JSON.stringify(body),
       }),
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    close: () => closeLoopback(server),
   };
 }
 
@@ -256,8 +258,7 @@ function vscodeCLI(
   script: (paths: { dir: string; log: string }) => string,
   ...runtimeNames: string[]
 ) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-team-vsc-"));
-  onTestFinished(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const dir = testDirectory("agent-team-vsc-");
   const serverDir = path.join(dir, "server");
   const cli = path.join(serverDir, "bin", "abc", "bin", "remote-cli", "code");
   const log = path.join(dir, "log");
@@ -271,7 +272,7 @@ function vscodeCLI(
 async function listenUnixSocket(file: string, onConnection?: (socket: net.Socket) => void) {
   const server = net.createServer(onConnection);
   await new Promise<void>((resolve) => server.listen(file, resolve));
-  return () => new Promise<void>((resolve) => server.close(() => resolve()));
+  return () => closeLoopback(server);
 }
 
 describe("VS Code's CLI", () => {
@@ -382,8 +383,7 @@ describe("api/file for a session of a project", () => {
 
   beforeAll(async () => {
     worktree = path.join(base, "worktree");
-    fs.mkdirSync(path.join(worktree, "own", "notes"), { recursive: true });
-    fs.writeFileSync(path.join(worktree, "own", "notes", "todo.md"), "mine\n");
+    writeFixtureFile(worktree, "own/notes/todo.md", "mine\n");
     files = await serveProjectFiles({
       cwdOf: (id) => ({ w1: worktree, w2: path.join(worktree, "own") })[id],
       notesOf: (id) => (id === "w1" || id === "w2" ? notes : undefined),

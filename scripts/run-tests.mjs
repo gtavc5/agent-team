@@ -164,9 +164,7 @@ async function runWorkspace(workspace, tier, input, cwd = process.cwd()) {
   const insert = (extra) => flags.splice(delimiter < 0 ? flags.length : delimiter, 0, ...extra);
   if (
     useNativeReporter(options, process.env) ||
-    options.watch ||
-    options.ui ||
-    options.standalone
+    ["watch", "ui", "standalone"].some((option) => options[option])
   ) {
     if (!options.reporter && process.env.VERBOSE === "1") insert(["--reporter=verbose"]);
     return runAsync([cli, "run", ...flags], cwd);

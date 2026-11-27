@@ -29,18 +29,9 @@ const tail = (ws: Fixture) => `#msg-${messageId(ws, ws.count - 1)}`;
 function isolateRuntime(base: string) {
   // This CLI owns its process. Do not load the Server or execute Git before
   // dropping inherited credentials, provider settings and global Git config.
-  const allowed = new Set([
-    "PATH",
-    "SYSTEMROOT",
-    "WINDIR",
-    "COMSPEC",
-    "PATHEXT",
-    "TMP",
-    "TEMP",
-    "TMPDIR",
-  ]);
+  const allowed = /^(?:PATH|SYSTEMROOT|WINDIR|COMSPEC|PATHEXT|TMP|TEMP|TMPDIR)$/;
   for (const key of Object.keys(process.env))
-    if (!allowed.has(key.toUpperCase())) delete process.env[key];
+    if (!allowed.test(key.toUpperCase())) delete process.env[key];
   const home = join(base, "home");
   mkdirSync(home);
   Object.assign(process.env, {
@@ -88,9 +79,8 @@ async function run(base: string, dryRun: boolean, signal: AbortSignal) {
       handleSIGINT: false,
       handleSIGTERM: false,
     });
-    const closeBrowser = () => browser.close();
     const interrupt = () => {
-      void closeBrowser().catch(() => {});
+      void browser.close().catch(() => {});
     };
     signal.addEventListener("abort", interrupt, { once: true });
     try {
@@ -185,7 +175,7 @@ async function run(base: string, dryRun: boolean, signal: AbortSignal) {
       return { revision, browser: browser.version(), fixture, coldNavigationMs, switchMs, curve };
     } finally {
       signal.removeEventListener("abort", interrupt);
-      await closeBrowser();
+      await browser.close();
     }
   } finally {
     await server.close();
@@ -200,14 +190,12 @@ assert(
 const base = mkdtempSync(join(tmpdir(), "yaat-heavy-transcript-"));
 const abort = new AbortController();
 const onInterrupt = () => abort.abort(new Error("Benchmark interrupted"));
-process.once("SIGINT", onInterrupt);
-process.once("SIGTERM", onInterrupt);
+for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, onInterrupt);
 const report = console.log.bind(console);
 console.log = console.error.bind(console);
 try {
   report(JSON.stringify(await run(base, args.length > 0, abort.signal), null, 2));
 } finally {
-  process.off("SIGINT", onInterrupt);
-  process.off("SIGTERM", onInterrupt);
+  for (const signal of ["SIGINT", "SIGTERM"] as const) process.off(signal, onInterrupt);
   rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }

@@ -76,13 +76,15 @@ describe.each(["detail", "summary"])("EventItem %s matrix", (mode) => {
       audit(container);
     },
   );
+});
 
+describe("EventItem body", () => {
   it.each([
     [read, "Lines 1–20"],
     [edit, "-old"],
     [heading, "echo ok"],
   ] as const)("$content keeps the useful body without repeating the summary", (ev, body) => {
-    const { container } = render(<EventItem ev={ev} onLoadDetails={load()} />);
+    const { container } = render(<EventItem ev={ev} />);
     expect(container.querySelector(".event-content")?.textContent).toContain(body);
     expect(container.querySelector(".event-content")?.textContent).not.toMatch(
       /Read|Edit|Bash|src\/file\.ts/,
@@ -94,7 +96,7 @@ describe.each(["detail", "summary"])("EventItem %s matrix", (mode) => {
     "%s renders without a result toggle",
     (kind) => {
       const { container } = render(
-        <EventItem ev={{ kind, content: "Finished this step." }} onLoadDetails={load()} />,
+        <EventItem ev={{ kind, content: "Finished this step." }} onLoadDetails={vi.fn()} />,
       );
       expect(container.textContent).toContain("Finished this step.");
       expect(container.querySelector(".btn-diff")).toBeNull();
@@ -162,6 +164,7 @@ describe("StepBox + TurnFooter phase matrix", () => {
 });
 
 describe("SubAgentItem state matrix", () => {
+  // Resumed runs use the current duration, not the CLI's cumulative usage time.
   it.each([
     { status: "running", expected: undefined },
     { status: "running", durationMs: 4_000, expected: "4s" },

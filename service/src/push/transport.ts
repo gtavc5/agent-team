@@ -55,12 +55,8 @@ function routable(ip: string) {
 export class InvalidSubscription extends Error {}
 export function endpointUrl(endpoint: unknown): URL {
   if (typeof endpoint !== "string" || endpoint.length > 4096) throw new InvalidSubscription();
-  let url: URL;
-  try {
-    url = new URL(endpoint);
-  } catch {
-    throw new InvalidSubscription();
-  }
+  const url = URL.parse(endpoint);
+  if (!url) throw new InvalidSubscription();
   const host = url.hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "");
   if (
     url.protocol !== "https:" ||

@@ -122,19 +122,17 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
   if (options.writeConfig && !config) {
     fs.writeFileSync(
       configFile,
-      [
-        "[user]",
-        'name = "Demo"',
-        'avatar = "D"',
-        "",
-        "[workspace]",
-        "archive_after_days = 14",
-        "",
-        "[hosts.local]",
-        'label = "Local"',
-        'type = "local"',
-        "",
-      ].join("\n"),
+      `[user]
+name = "Demo"
+avatar = "D"
+
+[workspace]
+archive_after_days = 14
+
+[hosts.local]
+label = "Local"
+type = "local"
+`,
       { mode: 0o600, flag: "wx" },
     );
   } else if (!options.quiet && !config) {
@@ -636,9 +634,10 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
       ),
     ];
 
-    const all = [lead, mobile, wake, routes, solo, past];
-    for (const w of all) w.lastActivityAt = Math.max(...w.messages!.map((m) => m.timestamp));
-    seedWorkspaces(base, all);
+    const all = { lead, mobile, wake, routes, solo, past };
+    const workspaces = Object.values(all);
+    for (const w of workspaces) w.lastActivityAt = Math.max(...w.messages!.map((m) => m.timestamp));
+    seedWorkspaces(base, workspaces);
 
     // The board.
     const objectives = new ObjectiveStore(store.objectivesDir(project.id));
@@ -655,6 +654,12 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
       updatedAt: now,
       ...o,
     });
+    const task = (
+      id: string,
+      text: string,
+      state: Objective["tasks"][number]["state"] = "todo",
+      session?: string,
+    ): Objective["tasks"][number] => ({ id, text, state, ...(session && { session }) });
     for (const o of [
       objective({
         id: "ui/mobile-panels",
@@ -664,19 +669,9 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
         context: "Sheet header done (44px); the Files toolbar is next.",
         contextWritten: ago(12),
         tasks: [
-          {
-            id: "header",
-            text: "44px touch targets in the sheet header",
-            state: "done",
-            session: mobile.id,
-          },
-          {
-            id: "toolbar",
-            text: "Files toolbar buttons and folder rows",
-            state: "doing",
-            session: mobile.id,
-          },
-          { id: "landscape", text: "Phones held sideways", state: "todo" },
+          task("header", "44px touch targets in the sheet header", "done", mobile.id),
+          task("toolbar", "Files toolbar buttons and folder rows", "doing", mobile.id),
+          task("landscape", "Phones held sideways"),
         ],
         sessions: [mobile.id],
         decisions: [{ id: "swipe", question: "Swipe down to close the sheet?" }],
@@ -687,8 +682,8 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
         goal: "On a wide or full-screen window a panel can take most of the room, e.g. to read code.",
         priority: "high",
         tasks: [
-          { id: "default", text: "Default width grows with the window", state: "todo" },
-          { id: "max", text: "Maximise a panel over the chat", state: "todo" },
+          task("default", "Default width grows with the window"),
+          task("max", "Maximise a panel over the chat"),
         ],
       }),
       objective({
@@ -809,10 +804,10 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
     // Last: the index is what makes the server load the workspaces.
     saveIndex(
       base,
-      all.map((w) => w.id),
+      workspaces.map((w) => w.id),
     );
     if (!options.quiet) {
-      console.log(`demo in ${base}: ${all.length} workspaces, project ${project.id}`);
+      console.log(`demo in ${base}: ${workspaces.length} workspaces, project ${project.id}`);
     }
     return {
       baseDir: base,
@@ -826,14 +821,9 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
         fileRoutes: tree("file-routes"),
         readme: tree("readme"),
       },
-      workspaces: {
-        lead: lead.id,
-        mobile: mobile.id,
-        wake: wake.id,
-        routes: routes.id,
-        solo: solo.id,
-        past: past.id,
-      },
+      workspaces: Object.fromEntries(
+        Object.entries(all).map(([key, workspace]) => [key, workspace.id]),
+      ) as SeedDemoResult["workspaces"],
     };
   }
 }

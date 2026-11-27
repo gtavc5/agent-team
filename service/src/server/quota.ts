@@ -14,12 +14,20 @@ export interface QuotaRefreshOptions {
   providers?: readonly string[];
   newlyReadable?: readonly string[];
 }
-interface QuotaRefresh<C> {
+
+// Undefined targets every provider; an empty list targets none.
+type ProviderScope = readonly string[] | undefined;
+interface QuotaRefresh<C> extends Omit<QuotaRefreshOptions, "force"> {
   context: () => C;
-  forceAll: boolean;
-  forcedProviders: readonly string[];
-  providers?: readonly string[];
-  newlyReadable?: readonly string[];
+  forcedProviders: ProviderScope;
+}
+
+function unionIds(first?: readonly string[], second?: readonly string[]): string[] {
+  return [...new Set([...(first ?? []), ...(second ?? [])])];
+}
+
+function unionScopes(first: ProviderScope, second: ProviderScope): ProviderScope {
+  return first && second ? unionIds(first, second) : undefined;
 }
 
 export class QuotaMonitor<C> {
@@ -66,62 +74,51 @@ export class QuotaMonitor<C> {
       this.clearRetry(s.provider);
     this.changed(this.state());
   }
-  private merge(s: QuotaSnapshot, confirmedAt?: number): boolean {
-    let p = this.providers.get(s.provider);
+  private merge(
+    { provider, observedAt, availability, reason, groups }: QuotaSnapshot,
+    confirmedAt?: number,
+  ): boolean {
+    let p = this.providers.get(provider);
     if (!p) {
       if (this.providers.size >= 32) {
         const oldest = [...this.providers]
           .filter(([id]) => !this.registry.ids.includes(id))
           .sort((a, b) => a[1].latestAt - b[1].latestAt)[0];
-        if (!oldest || s.observedAt < oldest[1].latestAt) return false;
+        if (!oldest || observedAt < oldest[1].latestAt) return false;
         this.providers.delete(oldest[0]);
       }
-      this.providers.set(s.provider, (p = { failureAt: 0, latestAt: 0, rows: new Map() }));
+      this.providers.set(provider, (p = { failureAt: 0, latestAt: 0, rows: new Map() }));
     }
     // A live reader can confirm a provider-cached sample after reconnect. Its
     // windows are still ordered (and aged) by their original observation.
-    const availabilityAt = Math.max(s.observedAt, confirmedAt ?? 0);
+    const availabilityAt = Math.max(observedAt, confirmedAt ?? 0);
     if (
       availabilityAt < p.failureAt ||
-      (s.availability === "available" &&
-        confirmedAt === undefined &&
-        availabilityAt === p.failureAt)
+      (availability === "available" && confirmedAt === undefined && availabilityAt === p.failureAt)
     )
       return false;
-    p.latestAt = Math.max(p.latestAt, s.observedAt);
+    p.latestAt = Math.max(p.latestAt, observedAt);
     let changed = false;
-    if (s.availability !== "available") {
+    if (availability !== "available") {
       p.failureAt = availabilityAt;
       if (!p.rows.size || p.rows.has("")) {
-        p.rows.set("", {
-          provider: s.provider,
-          name: "",
-          availabilityAt,
-          observedAt: s.observedAt,
-          availability: s.availability,
-          reason: s.reason,
-          windows: [],
-        });
+        const observation = { observedAt, availability, reason };
+        p.rows.set("", { provider, name: "", availabilityAt, ...observation, windows: [] });
         changed = true;
       }
       for (const [key, row] of p.rows)
         if (
           row.availabilityAt <= availabilityAt &&
-          (row.availability !== s.availability || row.reason !== s.reason)
+          (row.availability !== availability || row.reason !== reason)
         ) {
-          p.rows.set(key, {
-            ...row,
-            availability: s.availability,
-            availabilityAt,
-            reason: s.reason,
-          });
+          p.rows.set(key, { ...row, availability, availabilityAt, reason });
           changed = true;
         }
     } else {
       p.rows.delete("");
-      for (const group of s.groups) {
+      for (const group of groups) {
         const prior = p.rows.get(group.name);
-        if (prior && s.observedAt < prior.observedAt) {
+        if (prior && observedAt < prior.observedAt) {
           if (confirmedAt !== undefined && availabilityAt >= prior.availabilityAt) {
             p.rows.set(group.name, {
               ...prior,
@@ -134,7 +131,7 @@ export class QuotaMonitor<C> {
           continue;
         }
         if (
-          prior?.observedAt === s.observedAt &&
+          prior?.observedAt === observedAt &&
           prior.availability === "available" &&
           JSON.stringify(prior.windows) === JSON.stringify(group.windows)
         ) {
@@ -143,17 +140,17 @@ export class QuotaMonitor<C> {
         }
         if (!prior && p.rows.size >= 32) {
           const oldest = [...p.rows.values()]
-            .filter((row) => !s.groups.some((g) => g.name === row.name))
+            .filter((row) => !groups.some((g) => g.name === row.name))
             .sort((a, b) => a.observedAt - b.observedAt)[0];
-          if (!oldest || s.observedAt < oldest.observedAt) continue;
+          if (!oldest || observedAt < oldest.observedAt) continue;
           p.rows.delete(oldest.name);
         }
         p.rows.set(group.name, {
-          provider: s.provider,
+          provider,
           ...group,
           availabilityAt: Math.max(prior?.availabilityAt ?? 0, availabilityAt),
-          availability: s.availability,
-          observedAt: s.observedAt,
+          availability,
+          observedAt,
         });
         changed = true;
       }
@@ -179,37 +176,25 @@ export class QuotaMonitor<C> {
     const count = this.retries.get(id)?.count ?? 0;
     if (count >= MAX_QUOTA_RETRIES) return;
     const timer = setTimeout(
-      () => {
-        void this.refresh(context, { providers: [id] });
-      },
+      () => void this.refresh(context, { providers: [id] }),
       QUOTA_AUTO_REFRESH_INTERVAL * 2 ** count,
-    );
-    timer.unref();
+    ).unref();
     this.retries.set(id, { count: count + 1, timer });
   }
 
   async refresh(context: () => C, options?: QuotaRefreshOptions) {
     if (this.shutdown.signal.aborted || !this.canRefresh()) return;
+    const providers = options?.providers;
+    const forcedProviders = options?.force ? providers : [];
     if (this.running) {
       const queued = this.queuedRefresh;
       this.queuedRefresh = {
         context,
         // Keep manual force scoped even when an automatic hint expands the read.
-        forceAll: Boolean(queued?.forceAll || (options?.force && options.providers === undefined)),
-        forcedProviders: [
-          ...new Set([
-            ...(queued?.forcedProviders ?? []),
-            ...(options?.force ? (options.providers ?? []) : []),
-          ]),
-        ],
+        forcedProviders: unionScopes(queued ? queued.forcedProviders : [], forcedProviders),
         // A full refresh subsumes any queued provider-specific refreshes.
-        providers:
-          options?.providers && (!queued || queued.providers)
-            ? [...new Set([...(queued?.providers ?? []), ...options.providers])]
-            : undefined,
-        newlyReadable: [
-          ...new Set([...(queued?.newlyReadable ?? []), ...(options?.newlyReadable ?? [])]),
-        ],
+        providers: unionScopes(queued ? queued.providers : [], providers),
+        newlyReadable: unionIds(queued?.newlyReadable, options?.newlyReadable),
       };
       return;
     }
@@ -217,18 +202,13 @@ export class QuotaMonitor<C> {
     try {
       let next: QuotaRefresh<C> | undefined = {
         context,
-        forceAll: options?.force === true && options.providers === undefined,
-        forcedProviders: options?.force ? (options.providers ?? []) : [],
-        providers: options?.providers,
+        forcedProviders,
+        providers,
         newlyReadable: options?.newlyReadable,
       };
       while (next && !this.shutdown.signal.aborted) {
         this.queuedRefresh = undefined;
-        await this.readProviders(next, () => {
-          if (this.refreshing) return;
-          this.refreshing = true;
-          this.changed(this.state());
-        });
+        await this.readProviders(next);
         next = this.queuedRefresh;
       }
     } finally {
@@ -239,10 +219,8 @@ export class QuotaMonitor<C> {
     }
   }
 
-  private async readProviders(
-    { context, forceAll, forcedProviders, providers, newlyReadable }: QuotaRefresh<C>,
-    onAttempt: () => void,
-  ) {
+  private async readProviders(refresh: QuotaRefresh<C>) {
+    const { context, forcedProviders, providers, newlyReadable } = refresh;
     const ctx = context();
     const now = Date.now();
     const run = async (id: string) => {
@@ -251,7 +229,7 @@ export class QuotaMonitor<C> {
         this.accept(this.registry.unconfigured(id, ctx, now));
         return;
       }
-      const force = forceAll || forcedProviders.includes(id);
+      const force = !forcedProviders || forcedProviders.includes(id);
       // A newly readable provider can recover without waiting for the previous cooldown.
       const justReady = newlyReadable?.includes(id);
       if (justReady) this.clearRetry(id);
@@ -271,7 +249,10 @@ export class QuotaMonitor<C> {
       if (rows.some((r) => r.reason === "waiting for ACP setup")) {
         this.accept({ ...unavailable(id, now), reason: "checking usage" });
       }
-      onAttempt();
+      if (!this.refreshing) {
+        this.refreshing = true;
+        this.changed(this.state());
+      }
       this.lastAttempt.set(id, now);
       this.clearRetry(id, false);
       const result = await this.registry.read(id, ctx, this.shutdown.signal, { force });

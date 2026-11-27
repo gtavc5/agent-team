@@ -250,39 +250,30 @@ describe("Pi tool Markdown normalization", () => {
 
 describe("subagent-notify wire decoder", () => {
   it("decodes one run with complete child artifact metadata", () => {
-    const runs = decodeSubagentNotifyWire(
-      subagentNotice({
-        runId: "run-1",
-        mode: "workflow",
-        status: "completed",
-        asyncDir: "/tmp/run-1",
-        children: [
-          {
-            childId: "",
-            workflowKey: "review",
-            runId: "child-run",
-            index: 2,
-            transcriptPath: "/tmp/transcript.jsonl",
-            sessionFile: "/tmp/session.jsonl",
-            outputTruncated: true,
-            transcriptError: "write failed",
-            summary: "done",
-            usage: { input: 3, output: 4 },
-          },
-        ],
-      }),
-    );
-    expect(runs).toHaveLength(1);
-    expect(runs[0]).toMatchObject({ runId: "run-1", mode: "workflow", status: "completed" });
-    expect(runs[0].children[0]).toMatchObject({
-      canonicalChildId: "review",
-      stepIndex: 2,
+    const metadata = {
       transcriptPath: "/tmp/transcript.jsonl",
       sessionFile: "/tmp/session.jsonl",
       outputTruncated: true,
       transcriptError: "write failed",
       summary: "done",
       usage: { input: 3, output: 4 },
+    };
+    const run = { runId: "run-1", mode: "workflow", status: "completed" };
+    const runs = decodeSubagentNotifyWire(
+      subagentNotice({
+        ...run,
+        asyncDir: "/tmp/run-1",
+        children: [
+          { childId: "", workflowKey: "review", runId: "child-run", index: 2, ...metadata },
+        ],
+      }),
+    );
+    expect(runs).toHaveLength(1);
+    expect(runs[0]).toMatchObject(run);
+    expect(runs[0].children[0]).toMatchObject({
+      canonicalChildId: "review",
+      stepIndex: 2,
+      ...metadata,
     });
   });
 
@@ -647,11 +638,10 @@ describe("exact-scope disconnected stop fallback", () => {
   });
 
   it("rejects a closed stop inbox", async () => {
-    const asyncDir = temporaryDirectory();
-    writeStatus(asyncDir);
-    fs.mkdirSync(path.join(asyncDir, "control"), { recursive: true });
-    fs.writeFileSync(path.join(asyncDir, "control", "stop-inbox-closed.json"), "{}");
-    const run = activeRun(asyncDir);
+    const run = stopFixture();
+    const control = path.join(run.asyncDir, "control");
+    fs.mkdirSync(control, { recursive: true });
+    fs.writeFileSync(path.join(control, "stop-inbox-closed.json"), "{}");
     const { result, request } = await stopWithMock(
       { scope: "run", run },
       "/tmp/should-not-exist.json",

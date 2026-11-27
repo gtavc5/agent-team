@@ -81,10 +81,7 @@ export class HttpHandler {
       const pathname = path.posix.normalize(decodeURIComponent(url.pathname));
 
       if (this.auth.enabled) {
-        if (pathname === "/login") {
-          this.auth.handleLogin(req, res);
-          return;
-        }
+        if (pathname === "/login") return this.auth.handleLogin(req, res);
         // Install metadata must be fetchable without a session: iOS reads the
         // manifest and icons when adding to the home screen.
         const publicAsset =
@@ -113,7 +110,7 @@ export class HttpHandler {
       }
 
       if (pathname.startsWith("/api/push/")) {
-        void this.handlePush(req, res, pathname.slice("/api/push/".length)).catch(
+        return void this.handlePush(req, res, pathname.slice("/api/push/".length)).catch(
           (err: unknown) => {
             if (err instanceof SubscriptionLimit)
               return json(res, 409, { error: "Subscription limit reached" });
@@ -122,19 +119,15 @@ export class HttpHandler {
             json(res, 503, { error: "Push service unavailable" });
           },
         );
-        return;
       }
-      if (req.method === "POST" && pathname === "/api/telemetry" && this.telemetry) {
-        receiveTelemetry(req, res, this.telemetry);
-        return;
-      }
+      if (req.method === "POST" && pathname === "/api/telemetry" && this.telemetry)
+        return receiveTelemetry(req, res, this.telemetry);
       if (req.method === "GET" && pathname === "/api/telemetry/summary" && this.telemetry) {
         const raw = url.searchParams.get("days") ?? "30";
         const days = Number(raw);
-        if (!/^\d{1,3}$/.test(raw) || days < 1 || days > 365) {
-          json(res, 400, { error: "days must be an integer from 1 to 365" });
-        } else json(res, 200, this.telemetry.summary(days));
-        return;
+        if (!/^\d{1,3}$/.test(raw) || days < 1 || days > 365)
+          return json(res, 400, { error: "days must be an integer from 1 to 365" });
+        return json(res, 200, this.telemetry.summary(days));
       }
 
       if (
@@ -148,17 +141,15 @@ export class HttpHandler {
             url.searchParams,
           );
         } catch {
-          json(res, 400, { error: "Invalid usage filters" });
-          return;
+          return json(res, 400, { error: "Invalid usage filters" });
         }
-        void usageView(this.baseDir, request).then(
+        return void usageView(this.baseDir, request).then(
           (view) => json(res, 200, view),
           (error: unknown) =>
             error instanceof RangeError
               ? json(res, 400, { error: "Invalid usage query" })
               : json(res, 503, { error: "Usage data unavailable" }),
         );
-        return;
       }
 
       const stats = /^\/api\/workspaces\/([^/]+)\/stats$/.exec(pathname);
@@ -167,14 +158,13 @@ export class HttpHandler {
           return json(res, 404, { error: "No such workspace" });
         try {
           const request = statsRequest(stats[1], url.searchParams);
-          void sessionStatsView(this.baseDir, request).then(
+          return void sessionStatsView(this.baseDir, request).then(
             (page) => json(res, 200, page),
             () => json(res, 503, { error: "Session stats unavailable" }),
           );
         } catch {
-          json(res, 400, { error: "Invalid stats page" });
+          return json(res, 400, { error: "Invalid stats page" });
         }
-        return;
       }
 
       if (req.method === "GET" && pathname === "/api/diagnostics" && this.diagnostics) {
@@ -187,30 +177,18 @@ export class HttpHandler {
         return;
       }
 
-      if (req.method === "POST" && pathname === "/debug/snapshot") {
-        this.handleSnapshot(req, res);
-        return;
-      }
+      if (req.method === "POST" && pathname === "/debug/snapshot")
+        return this.handleSnapshot(req, res);
 
-      if (req.method === "GET" && (pathname === "/api/file" || pathname === "/api/file/raw")) {
-        this.handleFile(url, pathname === "/api/file/raw", res);
-        return;
-      }
+      if (req.method === "GET" && (pathname === "/api/file" || pathname === "/api/file/raw"))
+        return this.handleFile(url, pathname === "/api/file/raw", res);
 
-      if (req.method === "POST" && pathname === "/api/open") {
-        this.handleOpen(req, res);
-        return;
-      }
+      if (req.method === "POST" && pathname === "/api/open") return this.handleOpen(req, res);
 
-      if (req.method === "GET" && (pathname === "/api/diff" || pathname === "/api/diff/file")) {
-        this.handleDiff(url, pathname === "/api/diff/file", res);
-        return;
-      }
+      if (req.method === "GET" && (pathname === "/api/diff" || pathname === "/api/diff/file"))
+        return this.handleDiff(url, pathname === "/api/diff/file", res);
 
-      if (req.method === "POST" && pathname === "/upload") {
-        this.handleUpload(req, res);
-        return;
-      }
+      if (req.method === "POST" && pathname === "/upload") return this.handleUpload(req, res);
 
       const rawPath = (req.url ?? "/").replace(/^https?:\/\/[^/?#]*/i, "").split(/[?#]/, 1)[0];
       const requestPath = decodeURIComponent(rawPath);
@@ -222,66 +200,45 @@ export class HttpHandler {
           /[/\\\\\0]/.test(name) ||
           name === "." ||
           name === ".."
-        ) {
-          res.statusCode = 404;
-          res.end("Not found");
-          return;
-        }
-        this.serveAvatar(name, res);
-        return;
+        )
+          return notFound(res);
+        return this.serveAvatar(name, res);
       }
 
-      if (pathname.startsWith("/uploads/")) {
-        const target = path.normalize(
-          path.join(this.uploadsDir, pathname.slice("/uploads/".length)),
-        );
-        if (!target.startsWith(this.uploadsDir + path.sep) && target !== this.uploadsDir) {
-          res.statusCode = 403;
-          res.end("Forbidden");
-          return;
-        }
-        if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
-          res.statusCode = 404;
-          res.end("Not found");
-          return;
-        }
-        const ext = path.extname(target).toLowerCase();
-        res.setHeader("Content-Type", MIME[ext] ?? "application/octet-stream");
-        res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
-        // Uploaded .html/.svg would otherwise run script on the app's origin.
-        res.setHeader("Content-Security-Policy", "sandbox");
-        res.setHeader("X-Content-Type-Options", "nosniff");
-        pipeline(fs.createReadStream(target), res, () => {});
-        return;
-      }
-
-      let filePath = pathname;
-      if (filePath === "/") filePath = "/index.html";
-      const target = path.normalize(path.join(this.webDir, filePath));
-      if (!target.startsWith(this.webDir + path.sep) && target !== this.webDir) {
+      const upload = pathname.startsWith("/uploads/");
+      const root = upload ? this.uploadsDir : this.webDir;
+      const filePath = upload
+        ? pathname.slice("/uploads/".length)
+        : pathname === "/"
+          ? "/index.html"
+          : pathname;
+      const target = path.normalize(path.join(root, filePath));
+      if (!target.startsWith(root + path.sep) && target !== root) {
         res.statusCode = 403;
         res.end("Forbidden");
         return;
       }
-      if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
-        res.statusCode = 404;
-        res.end("Not found");
-        return;
-      }
-      const ext = path.extname(target);
+      if (!fs.existsSync(target) || !fs.statSync(target).isFile()) return notFound(res);
+      const extension = path.extname(target);
+      const ext = upload ? extension.toLowerCase() : extension;
       res.setHeader("Content-Type", MIME[ext] ?? "application/octet-stream");
-      // Everything under assets/ is content-hashed by Vite (JS, CSS, fonts).
-      if (pathname === "/sw.js") {
+      if (upload) {
+        res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+        // Uploaded .html/.svg would otherwise run script on the app's origin.
+        res.setHeader("Content-Security-Policy", "sandbox");
+        res.setHeader("X-Content-Type-Options", "nosniff");
+      } else if (pathname === "/sw.js") {
         res.setHeader("Cache-Control", "no-cache");
         res.setHeader("Service-Worker-Allowed", "./");
       } else if (pathname.startsWith("/assets/")) {
+        // Everything under assets/ is content-hashed by Vite (JS, CSS, fonts).
         res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
       } else if (pathname.startsWith("/icons/") || pathname.startsWith("/file-icons/")) {
         // Not content-hashed, so not immutable; a day spares the home-screen
         // app a re-download on every cold start.
         res.setHeader("Cache-Control", "public, max-age=86400");
       }
-      const gz = this.gzipped(target, ext, req.headers["accept-encoding"]);
+      const gz = !upload && this.gzipped(target, ext, req.headers["accept-encoding"]);
       if (gz) {
         res.setHeader("Content-Encoding", "gzip");
         res.setHeader("Vary", "Accept-Encoding");
@@ -380,8 +337,7 @@ export class HttpHandler {
       pipeline(fs.createReadStream(file, { fd }), res, () => {});
       return;
     }
-    res.statusCode = 404;
-    res.end("Not found");
+    notFound(res);
   }
 
   // Identifies the served bundle; a client that reconnects and sees a
@@ -415,7 +371,7 @@ export class HttpHandler {
         "status" in found
           ? json(res, found.status, { error: found.error })
           : this.sendFile(found.abs, raw, res, found.candidates, found.ref),
-      (e: unknown) => json(res, 500, { error: e instanceof Error ? e.message : String(e) }),
+      (e: unknown) => json(res, 500, { error: errorMessage(e) }),
     );
   }
 
@@ -467,17 +423,14 @@ export class HttpHandler {
               ? [400, "Not a path that can be opened"]
               : code === "EACCES" || code === "EPERM"
                 ? [403, "Permission denied"]
-                : [500, e instanceof Error ? e.message : String(e)];
+                : [500, errorMessage(e)];
       res.statusCode = status;
       res.setHeader("Content-Type", "application/json; charset=utf-8");
       res.end(
         JSON.stringify({ error, path: abs, ...(status === 404 && candidates && { candidates }) }),
       );
     };
-    if (raw) {
-      this.sendRaw(abs, res, fail);
-      return;
-    }
+    if (raw) return this.sendRaw(abs, res, fail);
     readFileView(abs).then((view) => {
       res.setHeader("Content-Type", "application/json; charset=utf-8");
       res.setHeader("Cache-Control", "no-store");
@@ -513,17 +466,13 @@ export class HttpHandler {
     if (!/^application\/json\b/.test(req.headers["content-type"] ?? "")) {
       return json(res, 415, { error: "Send JSON" });
     }
-    const chunks: Buffer[] = [];
-    let size = 0;
-    req.on("data", (c: Buffer) => {
-      size += c.length;
-      if (size <= 64 * 1024) chunks.push(c);
-    });
+    const limit = 64 * 1024;
+    const collected = collectBody(req, limit);
     req.on("end", () => {
-      if (size > 64 * 1024) return json(res, 413, { error: "Too large" });
+      if (collected.size > limit) return json(res, 413, { error: "Too large" });
       let body: unknown;
       try {
-        body = JSON.parse(Buffer.concat(chunks).toString());
+        body = JSON.parse(Buffer.concat(collected.chunks).toString());
       } catch {
         return json(res, 400, { error: "Not JSON" });
       }
@@ -533,7 +482,7 @@ export class HttpHandler {
       }
       this.open(project, input, typeof line === "number" && line > 0 ? line : undefined).then(
         ([status, reply]) => json(res, status, reply),
-        (e: unknown) => json(res, 500, { error: e instanceof Error ? e.message : String(e) }),
+        (e: unknown) => json(res, 500, { error: errorMessage(e) }),
       );
     });
   }
@@ -550,7 +499,7 @@ export class HttpHandler {
       await this.openFile(found.abs, line);
       return [200, { opened: found.abs }] as const;
     } catch (e) {
-      const error = e instanceof Error ? e.message : String(e);
+      const error = errorMessage(e);
       return [e instanceof VSCodeUnavailable ? 503 : 500, { error }] as const;
     }
   }
@@ -561,12 +510,6 @@ export class HttpHandler {
     const ws = url.searchParams.get("ws") ?? "";
     const cwd = this.cwdOf(ws) ?? os.homedir();
     const dir = resolveFilePath(cwd, url.searchParams.get("dir") || ".");
-    const reply = (status: number, body: unknown) => {
-      res.statusCode = status;
-      res.setHeader("Content-Type", "application/json; charset=utf-8");
-      res.setHeader("Cache-Control", "no-store");
-      res.end(JSON.stringify(body));
-    };
     const q = (k: string) => url.searchParams.get(k) ?? "";
     const work = one
       ? fileDiff(
@@ -580,10 +523,10 @@ export class HttpHandler {
         )
       : changes(dir, dir === cwd ? this.prBaseOf(ws) : null);
     work.then(
-      (body) => reply(200, body),
+      (body) => json(res, 200, body),
       (e: unknown) =>
-        reply(e instanceof NotARepository ? 404 : 400, {
-          error: e instanceof Error ? e.message : String(e),
+        json(res, e instanceof NotARepository ? 404 : 400, {
+          error: errorMessage(e),
         }),
     );
   }
@@ -613,25 +556,16 @@ export class HttpHandler {
   }
 
   private handleUpload(req: http.IncomingMessage, res: http.ServerResponse): void {
-    const MAX_UPLOAD = 50 * 1024 * 1024;
-    const chunks: Buffer[] = [];
-    let size = 0;
-    let tooLarge = false;
-    req.on("data", (chunk: Buffer) => {
-      if (tooLarge) return;
-      size += chunk.length;
-      if (size > MAX_UPLOAD) {
-        tooLarge = true;
-        res.statusCode = 413;
-        res.end();
-        req.destroy();
-        return;
-      }
-      chunks.push(chunk);
-    });
+    const limit = 50 * 1024 * 1024;
+    const body = collectBody(
+      req,
+      limit,
+      () => rejectOversize(req, res),
+      (size) => size > limit,
+    );
     req.on("end", () => {
-      if (tooLarge) return;
-      const buffer = Buffer.concat(chunks);
+      if (body.size > limit) return;
+      const buffer = Buffer.concat(body.chunks);
       const rawName = decodeUploadFilename(req.headers["x-filename"]);
       const contentType = (req.headers["content-type"] ?? "").split(";", 1)[0].trim().toLowerCase();
       // Browser compression re-encodes PNG/WebP to JPEG while keeping the original filename
@@ -648,42 +582,25 @@ export class HttpHandler {
       } catch (err) {
         console.error(`[upload] failed to save ${filename}:`, err);
         res.statusCode = 500;
-        res.setHeader("Content-Type", "application/json");
-        res.setHeader("Access-Control-Allow-Origin", "*");
-        res.end(JSON.stringify({ error: "Failed to save upload" }));
-        return;
+        return uploadJson(res, { error: "Failed to save upload" });
       }
       console.log(`[upload] saved ${rawName} → ${filename} (${buffer.length} bytes)`);
-      res.setHeader("Content-Type", "application/json");
-      res.setHeader("Access-Control-Allow-Origin", "*");
-      res.end(JSON.stringify({ url: `uploads/${filename}`, name: rawName }));
+      uploadJson(res, { url: `uploads/${filename}`, name: rawName });
     });
   }
 
   // Layout debug snapshots from the webview (see debugSnapshot.ts) land in
   // logs/debug/ so they can be inspected with the repo tools.
   private handleSnapshot(req: http.IncomingMessage, res: http.ServerResponse): void {
-    const MAX = 8 * 1024 * 1024;
-    const chunks: Buffer[] = [];
-    let size = 0;
-    req.on("data", (c: Buffer) => {
-      size += c.length;
-      if (size > MAX) {
-        res.statusCode = 413;
-        res.end();
-        req.destroy();
-        return;
-      }
-      chunks.push(c);
-    });
+    const body = collectBody(req, 8 * 1024 * 1024, () => rejectOversize(req, res));
     req.on("end", () => {
       const { debugDir: dir, root } = yaatLayout(this.baseDir);
       ensurePrivateDir(dir, root);
       const stamp = new Date().toISOString().replace(/[:.]/g, "-");
       const file = path.join(dir, `snapshot-${stamp}.json`);
-      fs.writeFileSync(file, Buffer.concat(chunks), { flag: "wx", mode: PRIVATE_FILE_MODE });
+      fs.writeFileSync(file, Buffer.concat(body.chunks), { flag: "wx", mode: PRIVATE_FILE_MODE });
       const rel = path.relative(this.baseDir, file);
-      console.log(`[debug] snapshot saved ${rel} (${size} bytes)`);
+      console.log(`[debug] snapshot saved ${rel} (${body.size} bytes)`);
       res.setHeader("Content-Type", "application/json");
       res.end(JSON.stringify({ path: rel }));
     });
@@ -706,6 +623,39 @@ export class HttpHandler {
     this.gzipCache.set(file, { mtimeMs, data });
     return data;
   }
+}
+
+function collectBody(
+  req: http.IncomingMessage,
+  limit: number,
+  onOverflow?: (chunks: Buffer[]) => void,
+  stopped?: (size: number) => boolean,
+) {
+  const body = { chunks: [] as Buffer[], size: 0 };
+  req.on("data", (chunk: Buffer) => {
+    if (stopped?.(body.size)) return;
+    body.size += chunk.length;
+    if (body.size > limit) onOverflow?.(body.chunks);
+    else body.chunks.push(chunk);
+  });
+  return body;
+}
+
+function rejectOversize(req: http.IncomingMessage, res: http.ServerResponse): void {
+  res.statusCode = 413;
+  res.end();
+  req.destroy();
+}
+
+function notFound(res: http.ServerResponse): void {
+  res.statusCode = 404;
+  res.end("Not found");
+}
+
+function uploadJson(res: http.ServerResponse, body: unknown): void {
+  res.setHeader("Content-Type", "application/json");
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.end(JSON.stringify(body));
 }
 
 const TELEMETRY_BODY_MAX = 8 * 1024;
@@ -746,16 +696,15 @@ function receiveTelemetry(
     return reject(415, "Send JSON");
   if (Number(req.headers["content-length"]) > TELEMETRY_BODY_MAX) return reject(413, "Too large");
 
-  let size = 0;
-  const chunks: Buffer[] = [];
-  req.on("data", (chunk: Buffer) => {
-    if (res.writableEnded) return;
-    size += chunk.length;
-    if (size > TELEMETRY_BODY_MAX) {
+  const collected = collectBody(
+    req,
+    TELEMETRY_BODY_MAX,
+    (chunks) => {
       chunks.length = 0;
       reject(413, "Too large");
-    } else chunks.push(chunk);
-  });
+    },
+    () => res.writableEnded,
+  );
   req.on("error", () => {
     if (!res.writableEnded) res.destroy();
   });
@@ -764,7 +713,7 @@ function receiveTelemetry(
     if (!store.enabled) return noContent();
     let body: unknown;
     try {
-      body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      body = JSON.parse(Buffer.concat(collected.chunks).toString("utf8"));
     } catch {
       return json(res, 400, { error: "Invalid telemetry JSON" });
     }
@@ -777,6 +726,10 @@ function receiveTelemetry(
       json(res, 500, { error: "Could not store telemetry" });
     }
   });
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function json(res: http.ServerResponse, status: number, body: unknown): void {

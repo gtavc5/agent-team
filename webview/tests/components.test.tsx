@@ -85,24 +85,21 @@ describe("SubAgentItem", () => {
     expect(view.getByRole("button", { name: "more" })).toBeTruthy();
   });
 
-  it("shows a cancel button while running and reports the taskId", () => {
-    const onCancel = vi.fn();
-    const { container, getByTitle } = render(
-      <SubAgentItem ev={sa({ status: "running" })} onCancel={onCancel} />,
-    );
-
-    fireEvent.click(getByTitle("Cancel this subagent"));
-    expect(onCancel).toHaveBeenCalledWith("task-1");
-    // Clicking cancel must not toggle the details open.
-    expect(container.querySelector(".subagent-details")).toBeNull();
-  });
-
-  it("hides the cancel button when the running subagent is not cancellable", () => {
-    const { container } = render(
-      <SubAgentItem ev={sa({ status: "running", cancellable: false })} onCancel={() => {}} />,
-    );
-    expect(container.querySelector(".btn-cancel-subagent")).toBeNull();
-  });
+  it.each([undefined, false] as const)(
+    "offers cancel on a running subagent (cancellable: %s)",
+    (cancellable) => {
+      const onCancel = vi.fn();
+      const ev = sa({ status: "running", ...(cancellable === false ? { cancellable } : {}) });
+      const { container, getByTitle } = render(<SubAgentItem ev={ev} onCancel={onCancel} />);
+      if (cancellable === false) {
+        expect(container.querySelector(".btn-cancel-subagent")).toBeNull();
+      } else {
+        fireEvent.click(getByTitle("Cancel this subagent"));
+        expect(onCancel).toHaveBeenCalledWith("task-1");
+        expect(container.querySelector(".subagent-details")).toBeNull();
+      }
+    },
+  );
 });
 
 it("lets a failed transcript row receive programmatic jump focus", () => {
@@ -248,9 +245,7 @@ describe("MessageItem", () => {
     const { getByRole, getByText } = render(view(reply, { onJumpToMessage }));
     const ref = getByRole("button", { name: "Jump to quoted message from Alice: the answer" });
     expect(ref.getAttribute("type")).toBe("button");
-    fireEvent.click(ref);
-    fireEvent.click(getByText("↩"));
-    fireEvent.click(getByText("the answer"));
+    for (const target of [ref, getByText("↩"), getByText("the answer")]) fireEvent.click(target);
     expect(onJumpToMessage.mock.calls).toEqual([["original"], ["original"], ["original"]]);
   });
 
@@ -512,7 +507,7 @@ describe("MessageItem events without contentOffset", () => {
 });
 
 describe("MessageItem subagent lifecycle placement", () => {
-  it("keeps progress/done events with their start even without an offset", () => {
+  it("keeps terminal events with their start even without an offset", () => {
     const events = [
       event("subagent_start", {
         contentOffset: 0,
@@ -549,18 +544,13 @@ describe("system messages", () => {
   const system = (content: string) =>
     view(message("s", { kind: "system", agentId: null, content }));
 
-  it("show an image avatar as the image, not its path", () => {
-    const { container } = render(system("avatars/Alice.jpg **Alice** joined the team"));
-    expect(container.querySelector(".system-avatar")!.getAttribute("src")).toBe(
-      "avatars/Alice.jpg",
-    );
-    expect(container.textContent).toBe("Alice joined the team");
-  });
-
-  it("leave an emoji avatar, and other text, as written", () => {
-    const { container } = render(system("🤖 **Bot** context cleared"));
-    expect(container.querySelector(".system-avatar")).toBeNull();
-    expect(container.textContent).toBe("🤖 Bot context cleared");
+  it.each([
+    ["avatars/Alice.jpg **Alice** joined the team", "Alice joined the team", "avatars/Alice.jpg"],
+    ["🤖 **Bot** context cleared", "🤖 Bot context cleared", undefined],
+  ] as const)("renders the avatar in %s", (raw, text, src) => {
+    const { container } = render(system(raw));
+    expect(container.querySelector(".system-avatar")?.getAttribute("src")).toBe(src);
+    expect(container.textContent).toBe(text);
   });
 });
 

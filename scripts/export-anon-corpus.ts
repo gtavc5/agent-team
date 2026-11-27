@@ -96,14 +96,13 @@ function tokenMap(start: number) {
     if (existing !== undefined) return existing;
     // Ordinal aliases avoid storing a reversible hash of low-entropy names. Assign
     // ordinals separately by UTF-16 length so even one-character keys keep shape.
-    let n = counts.get(source.length) ?? 0;
+    const n = counts.get(source.length) ?? 0;
     counts.set(source.length, n + 1);
-    let out = "";
-    for (let i = 0; i < source.length; i++) {
-      out += String.fromCharCode(start + (n % 256));
-      n = Math.floor(n / 256);
-    }
-    if (n !== 0) throw new Error("Corpus alias capacity exceeded; select a smaller slice");
+    const out = Array.from({ length: source.length }, (_, i) =>
+      String.fromCharCode(start + (Math.floor(n / 256 ** i) % 256)),
+    ).join("");
+    if (n >= 256 ** source.length)
+      throw new Error("Corpus alias capacity exceeded; select a smaller slice");
     assigned.set(source, out);
     return out;
   };
@@ -216,31 +215,26 @@ export function exportCorpus(
     return { metadata, messages: [] as Row[] };
   });
   if (messages.length) {
-    const db = new DatabaseSync(layout.historyFile, { readOnly: true });
-    try {
-      const select = db.prepare(
-        "SELECT body FROM messages WHERE session = ? AND seq = ? AND length(body) <= 262144",
-      );
-      const sorted = [...messages].sort(([x, a], [y, b]) => x - y || a - b);
-      for (const [index, seq] of sorted) {
-        const id = ids.get(index);
-        if (!id || !Number.isSafeInteger(seq) || seq < 0)
-          throw new Error("Invalid message selection");
-        const row = select.get(id, seq);
-        if (typeof row?.body !== "string")
-          throw new Error("Selected message missing or larger than 256 Ki characters");
-        workspaces[indices.indexOf(index)].messages.push(object(JSON.parse(row.body)));
-      }
-    } finally {
-      db.close();
+    using db = new DatabaseSync(layout.historyFile, { readOnly: true });
+    const select = db.prepare(
+      "SELECT body FROM messages WHERE session = ? AND seq = ? AND length(body) <= 262144",
+    );
+    const sorted = [...messages].sort(([x, a], [y, b]) => x - y || a - b);
+    for (const [index, seq] of sorted) {
+      const id = ids.get(index);
+      if (!id || !Number.isSafeInteger(seq) || seq < 0)
+        throw new Error("Invalid message selection");
+      const row = select.get(id, seq);
+      if (typeof row?.body !== "string")
+        throw new Error("Selected message missing or larger than 256 Ki characters");
+      workspaces[indices.indexOf(index)].messages.push(object(JSON.parse(row.body)));
     }
   }
-  const db = new DatabaseSync(layout.telemetryFile, { readOnly: true });
-  let telemetry: Row[];
-  try {
+  const telemetry = ((): Row[] => {
+    using db = new DatabaseSync(layout.telemetryFile, { readOnly: true });
     // Keep a contiguous recent action sequence from the most active tab which
     // performed both actions. No joins on workspace or prompt content exist.
-    telemetry = db
+    return db
       .prepare(
         `
       SELECT ts, tab_run_id, layout, action, outcome FROM ui_events
@@ -255,9 +249,7 @@ export function exportCorpus(
       .all()
       .reverse()
       .map(object);
-  } finally {
-    db.close();
-  }
+  })();
   const serialized = jsonLine(redactCorpus({ workspaces, telemetry }));
   if (Buffer.byteLength(serialized) - 1 > 1024 * 1024)
     throw new Error("Corpus exceeds 1 MiB; select a smaller slice");

@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render } from "@testing-library/react";
+import { cleanup, fireEvent, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FOLDED_IDLE_STORAGE_KEY, Sidebar, type SidebarProps } from "../src/sidebar/Sidebar";
 import { IDLE_FOLD_MS } from "../src/sidebar/groups";
@@ -6,6 +6,7 @@ import { SILENCE_MS, StreamSilence } from "../src/sidebar/StreamSilence";
 import type { Project, Workspace } from "../src/state/useServer";
 import { agent, project as makeProject, workspace } from "./helpers/fixtures";
 import { sidebarProps } from "./helpers/sidebar";
+import { advanceTime } from "./helpers/appTestKit";
 
 const NOW = 1_800_000_000_000;
 const baseAgent = agent("a1", { model: "model" });
@@ -56,15 +57,11 @@ describe("StreamSilence", () => {
     expect(container.textContent).toBe("Queued");
 
     // 59s later (119s elapsed): still Queued, not Quiet.
-    act(() => {
-      vi.advanceTimersByTime(59_000);
-    });
+    advanceTime(59_000);
     expect(container.textContent).toBe("Queued");
 
     // 1s later (120s elapsed): crosses SILENCE_MS -> renders fixed Quiet with factual detail in title.
-    act(() => {
-      vi.advanceTimersByTime(1_000);
-    });
+    advanceTime(1_000);
     const badge = container.querySelector(".session-silence")!;
     expect(badge.textContent).toBe("Quiet");
     expect(badge.getAttribute("title")).toBe("No new events for 120s");
@@ -73,9 +70,7 @@ describe("StreamSilence", () => {
     // Zero 1Hz re-renders after crossing SILENCE_MS.
     const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout");
     const rendersAtQuiet = renders;
-    act(() => {
-      vi.advanceTimersByTime(30_000);
-    });
+    advanceTime(30_000);
     expect(renders).toBe(rendersAtQuiet);
     expect(setTimeoutSpy).not.toHaveBeenCalled();
 
@@ -87,9 +82,7 @@ describe("StreamSilence", () => {
     // Keyboard focus is reachable via tabIndex=0, refreshes elapsed detail,
     // exposes a visible role="tooltip", and dismisses on blur/Escape.
     expect(badge.getAttribute("tabindex")).toBe("0");
-    act(() => {
-      vi.advanceTimersByTime(10_000);
-    });
+    advanceTime(10_000);
     fireEvent.focus(badge);
     const tip = container.querySelector('[role="tooltip"]')!;
     expect(tip).not.toBeNull();
@@ -107,9 +100,7 @@ describe("StreamSilence", () => {
     });
     const { container } = render(<StreamSilence workspace={busy} />);
     expect(container.querySelector(".session-silence")).toBeNull();
-    act(() => {
-      vi.advanceTimersByTime(30_000);
-    });
+    advanceTime(30_000);
     expect(container.querySelector(".session-silence")?.textContent).toBe("Quiet");
     expect(container.querySelector(".session-silence")?.getAttribute("title")).toBe(
       "No new events for 120s",
@@ -119,21 +110,18 @@ describe("StreamSilence", () => {
 
 describe("Sidebar idle disclosure and worker archive action", () => {
   const project = makeProject("p1", { name: "agent-team", createdAt: NOW - 5000 });
+  const worker = (id: string, fields: Partial<Workspace> = {}, projectId = project.id) =>
+    ws(id, { projectLink: { projectId, role: "worker" }, ...fields });
+  const lead = ws("lead", { projectLink: { projectId: project.id, role: "lead" } });
+  const idleWorker = worker("idle-worker", { name: "Idle Worker" });
 
   const baseProps = (over: Partial<SidebarProps> = {}) =>
     sidebarProps(
       {
         workspaces: [
-          ws("lead", { projectLink: { projectId: "p1", role: "lead" } }),
-          ws("done-worker", {
-            name: "Done Worker",
-            lastResult: "done",
-            projectLink: { projectId: "p1", role: "worker" },
-          }),
-          ws("idle-worker", {
-            name: "Idle Worker",
-            projectLink: { projectId: "p1", role: "worker" },
-          }),
+          lead,
+          worker("done-worker", { name: "Done Worker", lastResult: "done" }),
+          idleWorker,
         ],
         projects: [project],
         activeWsId: "lead",
@@ -180,15 +168,7 @@ describe("Sidebar idle disclosure and worker archive action", () => {
   });
 
   it("persists a manual fold across a fresh mount and prunes it when promoted", () => {
-    const props = baseProps({
-      workspaces: [
-        ws("lead", { projectLink: { projectId: "p1", role: "lead" } }),
-        ws("idle-worker", {
-          name: "Idle Worker",
-          projectLink: { projectId: "p1", role: "worker" },
-        }),
-      ],
-    });
+    const props = baseProps({ workspaces: [lead, idleWorker] });
     const first = render(<Sidebar {...props} />);
     fireEvent.click(first.getByRole("button", { name: "Fold (1)" }));
     expect(first.getByRole("button", { name: "Show 1 folded session" })).toBeTruthy();
@@ -205,16 +185,12 @@ describe("Sidebar idle disclosure and worker archive action", () => {
   });
 
   it("folds old quiet null-result workers on reload but leaves fresh ones visible", () => {
-    const oldQuiet = ws("old-quiet", {
+    const oldQuiet = worker("old-quiet", {
       name: "Old Quiet",
       createdAt: NOW - IDLE_FOLD_MS - 10_000,
       lastMessageAt: NOW - IDLE_FOLD_MS - 1,
-      projectLink: { projectId: "p1", role: "worker" },
     });
-    const fresh = ws("fresh", {
-      name: "Fresh",
-      projectLink: { projectId: "p1", role: "worker" },
-    });
+    const fresh = worker("fresh", { name: "Fresh" });
     const view = render(<Sidebar {...baseProps({ workspaces: [oldQuiet, fresh] })} />);
     expect(view.getByRole("button", { name: "Show 1 folded session" }).textContent).toContain(
       "... (1)",
@@ -228,16 +204,9 @@ describe("Sidebar idle disclosure and worker archive action", () => {
       FOLDED_IDLE_STORAGE_KEY,
       JSON.stringify(["idle-worker", "deleted", "archived-worker", "active-worker"]),
     );
-    const active = ws("active-worker", {
-      projectLink: { projectId: "p1", role: "worker" },
-    });
-    const idle = ws("idle-worker", {
-      projectLink: { projectId: "p1", role: "worker" },
-    });
-    const archived = ws("archived-worker", {
-      archivedAt: NOW - 1,
-      projectLink: { projectId: "p1", role: "worker" },
-    });
+    const active = worker("active-worker");
+    const idle = worker("idle-worker");
+    const archived = worker("archived-worker", { archivedAt: NOW - 1 });
     render(
       <Sidebar {...baseProps({ workspaces: [idle, active, archived], activeWsId: active.id })} />,
     );
@@ -254,8 +223,8 @@ describe("Sidebar idle disclosure and worker archive action", () => {
   });
 
   it("merges manual folds from two mounted clients instead of overwriting them", () => {
-    const a = ws("idle-a", { projectLink: { projectId: "p1", role: "worker" } });
-    const b = ws("idle-b", { projectLink: { projectId: "p1", role: "worker" } });
+    const a = worker("idle-a");
+    const b = worker("idle-b");
     const first = render(<Sidebar {...baseProps({ workspaces: [a, b], activeWsId: b.id })} />);
     const second = render(<Sidebar {...baseProps({ workspaces: [a, b], activeWsId: a.id })} />);
     fireEvent.click(first.container.querySelector(".ws-idle-toggle")!);
@@ -280,34 +249,18 @@ describe("Sidebar idle disclosure and worker archive action", () => {
         {...baseProps({
           projects: [project, sealedProject],
           workspaces: [
-            ws("lead", { projectLink: { projectId: "p1", role: "lead" } }),
-            ws("w-idle", { name: "W Idle", projectLink: { projectId: "p1", role: "worker" } }),
-            ws("w-busy", {
-              name: "W Busy",
-              projectLink: { projectId: "p1", role: "worker" },
-              agents: [{ ...baseAgent, busy: true }],
-            }),
-            ws("w-starting", {
+            lead,
+            worker("w-idle", { name: "W Idle" }),
+            worker("w-busy", { name: "W Busy", agents: [{ ...baseAgent, busy: true }] }),
+            worker("w-starting", {
               name: "W Starting",
               queued: false,
-              projectLink: { projectId: "p1", role: "worker" },
               agents: [{ ...baseAgent, busy: true, state: "idle" }],
             }),
-            ws("w-queued", {
-              name: "W Queued",
-              queued: true,
-              projectLink: { projectId: "p1", role: "worker" },
-            }),
-            ws("w-archived", {
-              name: "W Archived",
-              archivedAt: NOW - 500,
-              projectLink: { projectId: "p1", role: "worker" },
-            }),
+            worker("w-queued", { name: "W Queued", queued: true }),
+            worker("w-archived", { name: "W Archived", archivedAt: NOW - 500 }),
             ws("s-lead", { projectLink: { projectId: "p-sealed", role: "lead" } }),
-            ws("w-sealed", {
-              name: "W Sealed",
-              projectLink: { projectId: "p-sealed", role: "worker" },
-            }),
+            worker("w-sealed", { name: "W Sealed" }, "p-sealed"),
           ],
           onArchiveWorkspace,
           onSelect,

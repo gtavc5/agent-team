@@ -63,8 +63,8 @@ async function queuedRead(job: UsageJob) {
   const scan = job.request?.refresh ? refreshUsage(job.baseDir) : undefined;
   const read = Promise.all([tail, scan]).then(() => run(job));
   tail = read.then(
-    () => {},
-    () => {},
+    () => undefined,
+    () => undefined,
   );
   try {
     const data = await read;

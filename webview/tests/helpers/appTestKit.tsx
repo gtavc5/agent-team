@@ -5,16 +5,28 @@ import { MessageItem, StepGroup } from "../../src/chat/messages";
 import type { Message, StreamEvent } from "../../src/state/useServer";
 import { CreateWorkspaceDialog } from "../../src/workspace/dialogs";
 
-export const event = (kind: string, fields: Partial<StreamEvent> = {}): StreamEvent => ({
-  kind,
-  content: "",
-  ...fields,
-});
-
+export { streamEvent as event } from "./fixtures";
 export const advanceTime = (ms: number) =>
   act(() => {
     vi.advanceTimersByTime(ms);
   });
+
+export const flushEffects = (action?: () => void) =>
+  act(() => {
+    action?.();
+    return Promise.resolve();
+  });
+
+export function selectCode(root: ParentNode) {
+  act(() => {
+    const range = document.createRange();
+    range.selectNodeContents(root.querySelector(".code-text")!);
+    const selection = document.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    document.dispatchEvent(new Event("selectionchange"));
+  });
+}
 
 export function messageView(agents: ComponentProps<typeof MessageItem>["agents"]) {
   return (msg: Message, props: Omit<ComponentProps<typeof MessageItem>, "msg" | "agents"> = {}) => (
@@ -44,7 +56,10 @@ export function expectStaticStep(
 }
 
 type CreateDialogOptions = Partial<
-  Pick<ComponentProps<typeof CreateWorkspaceDialog>, "hosts" | "initialPath" | "projectFolders">
+  Pick<
+    ComponentProps<typeof CreateWorkspaceDialog>,
+    "hosts" | "initialPath" | "projectFolders" | "onClose"
+  >
 >;
 
 export function renderCreateDialog(props: CreateDialogOptions = {}) {

@@ -27,12 +27,18 @@ function setup() {
     s.workspaces.set(w.id, w);
     return w;
   };
-  function createLead() {
-    const { lead } = s.create("clice");
-    const search = (args: Record<string, unknown>) => s.call(lead, "search_history", args);
-    return { lead, search };
-  }
-  return { ...s, old, createLead };
+  return { ...s, old };
+}
+
+function historyProject() {
+  const fixture = setup();
+  const { lead } = fixture.create("clice");
+  const leadTool = (tool: string, args: Record<string, unknown>) => fixture.call(lead, tool, args);
+  return {
+    ...fixture,
+    leadTool,
+    search: (args: Record<string, unknown>) => leadTool("search_history", args),
+  };
 }
 
 describe("a folder's project", () => {
@@ -114,8 +120,7 @@ describe("a folder's project", () => {
 
 describe("the lead's history tools", () => {
   it("reach the archived sessions of no project in the repository's folders, the others with *", async () => {
-    const { createLead, call, root, base, old } = setup();
-    const { lead, search } = createLead();
+    const { leadTool, search, root, base, old } = historyProject();
     old("parser work", root, [msg("m1", "zebra in the repo", 1000)]);
     old("sub", path.join(root, "wt"), [msg("m2", "zebra in a worktree", 2000)]);
     old("elsewhere", path.join(base, "other"), [msg("m3", "zebra elsewhere", 3000)]);
@@ -126,13 +131,12 @@ describe("the lead's history tools", () => {
     expect(await search({ query: "zebra", project: "*" })).toContain("zebra elsewhere");
     // query_history lists them, as far as search_history reaches.
     const sql = "select name from sessions where archived_at is not null order by name";
-    expect(await call(lead, "query_history", { sql })).toBe("name\nparser work\nsub\n(2 rows)");
-    expect(await call(lead, "query_history", { sql, project: "*" })).toContain("elsewhere");
+    expect(await leadTool("query_history", { sql })).toBe("name\nparser work\nsub\n(2 rows)");
+    expect(await leadTool("query_history", { sql, project: "*" })).toContain("elsewhere");
   });
 
   it("search unloaded histories, and read a hit in its context", async () => {
-    const { createLead, call, root, old } = setup();
-    const { lead, search } = createLead();
+    const { leadTool, search, root, old } = historyProject();
     const w = old(
       "crash hunt",
       root,
@@ -146,7 +150,7 @@ describe("the lead's history tools", () => {
     expect(hits).toContain("message m12");
     expect(await search({ query: "nothing like this" })).toContain("nothing matches");
 
-    const around = await call(lead, "read_session", { session_id: w.id, around: "m12" });
+    const around = await leadTool("read_session", { session_id: w.id, around: "m12" });
     expect(around).toContain(`Session ${w.id} "crash hunt" in ${root} — archived`);
     const ids = around
       .split("\n")
@@ -156,8 +160,7 @@ describe("the lead's history tools", () => {
   });
 
   it("search everything recorded: tool calls and output, thinking, subagents; read an entry by lines", async () => {
-    const { createLead, call, root, old } = setup();
-    const { lead, search } = createLead();
+    const { leadTool, search, root, old } = historyProject();
     const log = Array.from({ length: 300 }, (_, i) =>
       i === 249 ? "FAILED: TemplateResolver.PartialSpec" : `test ${i + 1} ok`,
     ).join("\n");
@@ -231,7 +234,7 @@ describe("the lead's history tools", () => {
 
     // The whole output, by lines.
     const entry = Number(hit(failed));
-    const lines = await call(lead, "read_entry", { entry, from_line: 249, lines: 3 });
+    const lines = await leadTool("read_entry", { entry, from_line: 249, lines: 3 });
     expect(lines).toContain("lines 249–251 of 300");
     expect(lines.split("\n").slice(1)).toEqual([
       "249: test 249 ok",
@@ -240,14 +243,13 @@ describe("the lead's history tools", () => {
       "(more: from_line 252)",
     ]);
     // The session with its tool calls by entry.
-    const read = await call(lead, "read_session", { session_id: w.id, tools: true });
+    const read = await leadTool("read_session", { session_id: w.id, tools: true });
     expect(read).toContain(`#${entry} tool_output Bash · 300 lines`);
     expect(read).toContain("subagent Explore · 1 lines · Look at the resolver");
   });
 
   it("search like grep: phrases, context, one message, a tool by its own name, and say where else to look", async () => {
-    const { createLead, call, root, old } = setup();
-    const { lead, search } = createLead();
+    const { leadTool, search, root, old } = historyProject();
     const log = ["build started", "step 1", "error: undefined symbol", "step 3", "done"].join("\n");
     const call1 = {
       kind: "tool_use" as const,
@@ -329,37 +331,35 @@ describe("the lead's history tools", () => {
     expect(late).toContain("message a2");
     expect(late).not.toContain("message a1");
     // A session from its start.
-    const first = await call(lead, "read_session", { session_id: w.id, start: true, last: 1 });
+    const first = await leadTool("read_session", { session_id: w.id, start: true, last: 1 });
     expect(first).toContain("· a1");
     expect(first).not.toContain("· a2");
   });
 
   it("answer read-only SQL over the histories the lead may read", async () => {
-    const { create, call, root, old } = setup();
-    const { lead } = create("clice");
+    const { leadTool, root, old } = historyProject();
     const w = old("crash hunt", root, [msg("u1", "one", 1), msg("u2", "two", 2)]);
-    const rows = await call(lead, "query_history", {
+    const rows = await leadTool("query_history", {
       sql: `select s.name, e.kind, count(*) as n from entries e join sessions s on s.id = e.session
             where e.session = '${w.id}' group by s.name, e.kind`,
     });
     expect(rows.split("\n")).toEqual(["name\tkind\tn", "crash hunt\tsaid\t2", "(1 rows)"]);
     expect(
-      await call(lead, "query_history", {
+      await leadTool("query_history", {
         sql: `select json_extract(body, '$.content') as c from messages where session = '${w.id}' order by seq`,
       }),
     ).toBe("c\none\ntwo\n(2 rows)");
     for (const sql of ["delete from main.entries", "delete from history.messages"]) {
-      await expect(call(lead, "query_history", { sql })).rejects.toThrow("readonly");
+      await expect(leadTool("query_history", { sql })).rejects.toThrow("readonly");
     }
-    await expect(call(lead, "query_history", { sql: "delete from entries" })).rejects.toThrow(
+    await expect(leadTool("query_history", { sql: "delete from entries" })).rejects.toThrow(
       "cannot modify entries",
     );
   });
 
   it("search the lead's own conversation and its workers' as they go", async () => {
-    const { createLead, call, saveAll, workers } = setup();
-    const { lead, search } = createLead();
-    await call(lead, "start_session", { title: "fix", cwd: "wt", task: "fix the lexer overflow" });
+    const { leadTool, search, saveAll, workers } = historyProject();
+    await leadTool("start_session", { title: "fix", cwd: "wt", task: "fix the lexer overflow" });
     const [worker] = workers();
     saveAll();
     expect(await search({ query: "lexer overflow" })).toContain(`${worker.id} "fix"`);
@@ -376,26 +376,24 @@ describe("the lead's history tools", () => {
     expect(await call(a.lead, "read_session", { session_id: theirs.id })).toContain(
       `Session ${theirs.id} "theirs"`,
     );
-    expect(await call(a.lead, "search_history", { query: "zebra" })).toContain("nothing matches");
-    for (const project of ["B", b.project.id, "*"]) {
-      expect(await call(a.lead, "search_history", { query: "zebra", project })).toContain(
-        `${theirs.id} "theirs"`,
-      );
-    }
-    const found = await call(a.lead, "search_history", { query: "zebra", project: "b" });
+    const search = (project?: string) =>
+      call(a.lead, "search_history", {
+        query: "zebra",
+        ...(project === undefined ? {} : { project }),
+      });
+    expect(await search()).toContain("nothing matches");
+    for (const project of ["B", b.project.id, "*"])
+      expect(await search(project)).toContain(`${theirs.id} "theirs"`);
+    const found = await search("b");
     const entry = Number(/^- #(\d+) /m.exec(found)![1]);
     expect(await call(a.lead, "read_entry", { entry })).toContain("zebra");
     const sql = `select count(*) as n from entries where session = '${theirs.id}'`;
     expect(await call(a.lead, "query_history", { sql })).toBe("n\n0\n(1 rows)");
     expect(await call(a.lead, "query_history", { sql, project: "b" })).not.toBe("n\n0\n(1 rows)");
 
-    await expect(call(a.lead, "search_history", { query: "zebra", project: "c" })).rejects.toThrow(
-      'No project "c"',
-    );
+    await expect(search("c")).rejects.toThrow('No project "c"');
     fs.mkdirSync(path.join(base, "b2"));
     manager.create("b", path.join(base, "b2"));
-    await expect(call(a.lead, "search_history", { query: "zebra", project: "b" })).rejects.toThrow(
-      '"b" names 2 projects; give the id',
-    );
+    await expect(search("b")).rejects.toThrow('"b" names 2 projects; give the id');
   });
 });

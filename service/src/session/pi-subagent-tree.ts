@@ -20,17 +20,18 @@ function isTerminal(status: NodeFacts["status"]): boolean {
   return status !== "queued" && status !== "running";
 }
 
+const FACT_KEYS = [
+  "status",
+  "model",
+  "effort",
+  "summary",
+  "lastTool",
+  "durationMs",
+  "startedAt",
+] as const;
+
 function changed(previous: NodeFacts | undefined, next: NodeFacts): boolean {
-  return (
-    !previous ||
-    previous.status !== next.status ||
-    previous.model !== next.model ||
-    previous.effort !== next.effort ||
-    previous.summary !== next.summary ||
-    previous.lastTool !== next.lastTool ||
-    previous.durationMs !== next.durationMs ||
-    previous.startedAt !== next.startedAt
-  );
+  return !previous || FACT_KEYS.some((key) => previous[key] !== next[key]);
 }
 
 /** Deltas for an already-owned card, whose transcript must be restored alongside these facts. */

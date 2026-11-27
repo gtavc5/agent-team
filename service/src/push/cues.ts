@@ -38,12 +38,15 @@ export class PushCues {
     private finalState: (w: Workspace, ids: string[]) => "none" | "busy" | "ready",
     private emit: (notice: PushNotice) => void,
   ) {}
+  private active(w: Workspace): boolean {
+    return this.eligible(w) && !w.isArchived;
+  }
   waiting(w: Workspace) {
-    if (this.eligible(w) && !w.isArchived && w.projectLink?.role === "worker")
+    if (this.active(w) && w.projectLink?.role === "worker")
       this.emit({ wsId: w.id, trigger: "yourTurn", body: "Waiting for your reply" });
   }
   failure(w: Workspace, agentId: string) {
-    if (!this.eligible(w) || w.isArchived || w.agents.get(agentId)?.retryPending) return;
+    if (!this.active(w) || w.agents.get(agentId)?.retryPending) return;
     this.pending.delete(w);
     const outage = w.leadOutage;
     if (outage?.agentId === agentId) {
@@ -56,8 +59,7 @@ export class PushCues {
     const agent = w.agents.get(agentId);
     if (
       !agent ||
-      !this.eligible(w) ||
-      w.isArchived ||
+      !this.active(w) ||
       interrupted ||
       agent.retryPending ||
       agent.input?.stopped ||
@@ -87,8 +89,7 @@ export class PushCues {
 
   conclusion(w: Workspace, agentId: string, reply: Message, direct: boolean, ids: string[]) {
     const turn = w.agents.get(agentId)?.input;
-    if (!turn || turn.stopped || !this.eligible(w) || w.isArchived || this.notified.has(turn))
-      return;
+    if (!turn || turn.stopped || !this.active(w) || this.notified.has(turn)) return;
     const tools =
       reply.events?.filter((e) => ["tool_use", "tool_result", "subagent_start"].includes(e.kind)) ??
       [];
@@ -113,8 +114,7 @@ export class PushCues {
     const { agentId, turn, ids, body } = pending;
     this.pending.delete(w);
     if (
-      !this.eligible(w) ||
-      w.isArchived ||
+      !this.active(w) ||
       w.projectLink?.role !== "lead" ||
       w.agents.get(agentId)?.input !== turn ||
       turn.stopped ||

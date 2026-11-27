@@ -1,32 +1,23 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, fireEvent, renderHook, act } from "@testing-library/react";
+import { render, fireEvent } from "@testing-library/react";
 import { groupWorkspaces } from "../src/sidebar/groups";
 import { Sidebar, type SidebarProps } from "../src/sidebar/Sidebar";
 import { MessageItem, chipLabelFor } from "../src/chat/messages";
-import { CreateWorkspaceDialog } from "../src/workspace/dialogs";
-import { useServer, type Message, type Workspace } from "../src/state/useServer";
-import { FakeSocket, initFrame, messagePage } from "./fakeSocket";
-import { project as makeProject, workspace } from "./helpers/fixtures";
+import type { Message, Workspace } from "../src/state/useServer";
+import { initFrame, messagePage } from "./fakeSocket";
+import { renderCreateDialog } from "./helpers/appTestKit";
+import { agent, message, workspace } from "./helpers/fixtures";
+import { cliceProject, cliceSessions, stubAppSocket } from "./helpers/projectApp";
+import { mountServerHook, receive } from "./helpers/stateTestKit";
 import { sidebarProps as makeSidebarProps } from "./helpers/sidebar";
 
 const NOW = 1_800_000_000_000;
 
 const ws = (id: string, over: Partial<Workspace> = {}) =>
   workspace(id, { git: null, pr: null, createdAt: NOW - 5000, lastMessageAt: NOW - 5000, ...over });
-const project = makeProject("p1", { name: "clice", root: "/repo/clice", createdAt: NOW - 10_000 });
-
-const lead = ws("lead", {
-  name: "clice · lead",
-  cwd: "/repo/clice",
-  projectLink: { projectId: "p1", role: "lead" },
-  lastMessageAt: NOW - 4000,
-});
-const worker = ws("w1", {
-  name: "modules",
-  cwd: "/wt/clice-modules",
-  projectLink: { projectId: "p1", role: "worker" },
-  lastMessageAt: NOW - 1000,
-});
+const project = cliceProject(NOW);
+const { lead, worker: workerSession } = cliceSessions(NOW);
+const worker = { ...workerSession, lastMessageAt: NOW - 1000 };
 
 describe("project groups", () => {
   it("fold a project's sessions under it wherever they work, lead first, projects on top", () => {
@@ -93,9 +84,16 @@ describe("project groups", () => {
     const waiting = { ...worker, awaitsUser: true };
     const working = {
       ...waiting,
-      agents: [{ id: "a", name: "A", model: "m", avatar: "", color: "#fff", isDefault: true }].map(
-        (a) => ({ ...a, busy: true, state: "working" as const }),
-      ),
+      agents: [
+        agent("a", {
+          name: "A",
+          model: "m",
+          avatar: "",
+          color: "#fff",
+          busy: true,
+          state: "working",
+        }),
+      ],
     };
     const tag = (w: Workspace, activeWsId = "lead") =>
       render(
@@ -154,15 +152,8 @@ describe("project groups", () => {
 });
 
 describe("messages from the project", () => {
-  const msg = (from: Message["from"]): Message => ({
-    id: "m",
-    kind: "user",
-    agentId: null,
-    content: "fix it",
-    timestamp: NOW,
-    status: "done",
-    from,
-  });
+  const msg = (from: Message["from"]) =>
+    message("m", { kind: "user", agentId: null, content: "fix it", timestamp: NOW, from });
 
   it("name the lead as the sender and open it on click", () => {
     const onOpen = vi.fn();
@@ -219,34 +210,16 @@ describe("panel tools in the steps", () => {
 });
 
 describe("project frames", () => {
-  beforeEach(() => {
-    FakeSocket.instances = [];
-    vi.stubGlobal("WebSocket", FakeSocket);
-  });
+  beforeEach(stubAppSocket);
   afterEach(() => vi.unstubAllGlobals());
 
   it("unlink sessions and drop a deleted project, keeping loaded history", () => {
-    const { result } = renderHook(() => useServer());
-    const ws = FakeSocket.instances.at(-1)!;
-    const history: Message = {
-      id: "m",
-      kind: "user",
-      agentId: null,
-      content: "hi",
-      timestamp: NOW,
-      status: "done",
-    };
-    act(() => {
-      ws.open();
-      ws.receive(initFrame([lead, worker], { projects: [project] }));
-      ws.receive(messagePage("w1", [history]));
-    });
+    const { result, sock } = mountServerHook(initFrame([lead, worker], { projects: [project] }));
+    const history = message("m", { kind: "user", agentId: null, content: "hi", timestamp: NOW });
+    receive(sock, messagePage("w1", [history]));
     expect(result.current.projects).toEqual([project]);
-
-    act(() => {
-      ws.receive({ type: "workspace_updated", workspace: { ...worker, projectLink: undefined } });
-      ws.receive({ type: "project_deleted", projectId: "p1" });
-    });
+    receive(sock, { type: "workspace_updated", workspace: { ...worker, projectLink: undefined } });
+    receive(sock, { type: "project_deleted", projectId: "p1" });
     const w1 = result.current.workspaces.find((w) => w.id === "w1")!;
     expect(w1.projectLink).toBeUndefined();
     expect(w1.messages).toEqual([history]);
@@ -254,12 +227,10 @@ describe("project frames", () => {
   });
 
   it("send project management requests", () => {
-    const { result } = renderHook(() => useServer());
-    const ws = FakeSocket.instances.at(-1)!;
-    act(() => ws.open());
+    const { result, sock } = mountServerHook();
     result.current.renameProject("p1", "clice 2");
     result.current.deleteProject("p1");
-    expect(ws.frames()).toEqual([
+    expect(sock.frames()).toEqual([
       { type: "refresh_quota", force: false },
       { type: "rename_project", projectId: "p1", name: "clice 2" },
       { type: "delete_project", projectId: "p1" },
@@ -269,16 +240,9 @@ describe("project frames", () => {
 
 describe("CreateWorkspaceDialog", () => {
   it("makes a workspace: every folder is a project, so there is no project option", () => {
-    const onCreate = vi.fn();
-    const { getByPlaceholderText, getByText, queryByRole } = render(
-      <CreateWorkspaceDialog
-        hosts={[]}
-        onClose={() => {}}
-        onCreate={onCreate}
-        onListDirs={() => {}}
-        dirSuggestions={{ prefix: "", dirs: [] }}
-      />,
-    );
+    const { getByPlaceholderText, getByText, queryByRole, onCreate } = renderCreateDialog({
+      hosts: [],
+    });
     fireEvent.change(getByPlaceholderText("~/workspace/..."), {
       target: { value: "/repo/clice" },
     });
@@ -289,16 +253,12 @@ describe("CreateWorkspaceDialog", () => {
 
   it("closes on Escape, the path's suggestions first", () => {
     const onClose = vi.fn();
-    const { getByPlaceholderText, baseElement } = render(
-      <CreateWorkspaceDialog
-        hosts={[]}
-        onClose={onClose}
-        onCreate={() => {}}
-        onListDirs={() => {}}
-        dirSuggestions={{ prefix: "/repo/", dirs: ["/repo/clice/", "/repo/other/"] }}
-      />,
-    );
+    const { getByPlaceholderText, baseElement, suggest } = renderCreateDialog({
+      hosts: [],
+      onClose,
+    });
     fireEvent.change(getByPlaceholderText("~/workspace/..."), { target: { value: "/repo/" } });
+    suggest("/repo/", "/repo/clice/", "/repo/other/");
     expect(baseElement.querySelector(".dir-suggest")).not.toBeNull();
     fireEvent.keyDown(document, { key: "Escape" });
     expect(baseElement.querySelector(".dir-suggest")).toBeNull();

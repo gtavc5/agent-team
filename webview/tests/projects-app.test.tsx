@@ -1,10 +1,11 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { act, fireEvent } from "@testing-library/react";
 import type { Message, Project, Workspace } from "../src/state/useServer";
-import type { FakeSocket } from "./fakeSocket";
+import { message, newMessageFrame } from "./helpers/fixtures";
 import {
   bootProjectApp as boot,
   cliceProject,
+  cliceSessions,
   frame,
   repoSession,
   resetProjectApp,
@@ -16,28 +17,9 @@ const NOW = Date.now();
 const ws = (id: string, fields?: Partial<Workspace>) => repoSession(id, NOW, fields);
 const project = (fields?: Partial<Project>) => cliceProject(NOW, fields);
 
-const lead = ws("lead", {
-  name: "clice · lead",
-  cwd: "/repo/clice",
-  projectLink: { projectId: "p1", role: "lead" },
-  lastMessageAt: NOW - 4000,
-});
-const worker = ws("w1", {
-  name: "modules",
-  cwd: "/wt/clice-modules",
-  projectLink: { projectId: "p1", role: "worker" },
-  lastMessageAt: NOW - 3000,
-});
-
-const fromMsg = (from: Message["from"]): Message => ({
-  id: "m1",
-  kind: "user",
-  agentId: null,
-  content: "do it",
-  timestamp: NOW - 1000,
-  status: "done",
-  from,
-});
+const { lead, worker } = cliceSessions(NOW);
+const fromMsg = (from: Message["from"], content = "do it") =>
+  message("m1", { kind: "user", agentId: null, content, timestamp: NOW - 1000, from });
 
 const title = () => document.querySelector(".panel-title")!.textContent;
 
@@ -49,12 +31,8 @@ describe("opening a project session from a link", () => {
     const other = ws("other", { lastMessageAt: NOW });
     const plain = ws("plain", { cwd: "/repo/plain" });
     localStorage.setItem("wsGroupOverrides", JSON.stringify({ "/repo/plain": false }));
-    const { recv } = boot([other, plain], [], "other");
-    recv({
-      type: "workspace_messages",
-      workspaceId: "other",
-      messages: [fromMsg({ workspaceId: "plain", name: "plain", role: "worker" })],
-    });
+    const { history } = boot([other, plain], [], "other");
+    history("other", [fromMsg({ workspaceId: "plain", name: "plain", role: "worker" })]);
     frame();
     fireEvent.click(document.querySelector(".from-author")!);
     frame();
@@ -65,12 +43,8 @@ describe("opening a project session from a link", () => {
   it("re-expands its collapsed project group", () => {
     const other = ws("other", { lastMessageAt: NOW });
     localStorage.setItem("wsGroupOverrides", JSON.stringify({ "project:p1": false }));
-    const { recv } = boot([other, lead, worker], [project()], "other");
-    recv({
-      type: "workspace_messages",
-      workspaceId: "other",
-      messages: [fromMsg({ workspaceId: "w1", name: "modules", role: "worker" })],
-    });
+    const { history } = boot([other, lead, worker], [project()], "other");
+    history("other", [fromMsg({ workspaceId: "w1", name: "modules", role: "worker" })]);
     frame();
     fireEvent.click(document.querySelector(".from-author")!);
     frame();
@@ -83,12 +57,8 @@ describe("opening a project session from a link", () => {
 describe("a sender that no longer exists", () => {
   it("stays put and says so instead of jumping to an unrelated workspace", () => {
     const other = ws("other", { name: "unrelated", lastMessageAt: NOW });
-    const { recv } = boot([other, worker], [project({ leadWorkspaceId: null })], "w1");
-    recv({
-      type: "workspace_messages",
-      workspaceId: "w1",
-      messages: [fromMsg({ workspaceId: "gone-lead", name: "clice", role: "lead" })],
-    });
+    const { history } = boot([other, worker], [project({ leadWorkspaceId: null })], "w1");
+    history("w1", [fromMsg({ workspaceId: "gone-lead", name: "clice", role: "lead" })]);
     frame();
     expect(title()).toMatch(/^modules/);
     const sender = document.querySelector(".from-author") as HTMLButtonElement;
@@ -154,7 +124,7 @@ describe("archiving from the chat header", () => {
       )!,
     );
     fireEvent.click(document.querySelector(".ws-archive-btn")!);
-    expect(sock.sent.map((m) => JSON.parse(m) as { type: string }).at(-1)).toMatchObject({
+    expect(sock.frames().at(-1)).toMatchObject({
       type: "archive_workspace",
       workspaceId: "w1",
     });
@@ -168,7 +138,6 @@ describe("reporting to the lead from the chat header", () => {
         (e) => e.textContent === name,
       )!,
     );
-  const last = (sock: FakeSocket) => JSON.parse(sock.sent.at(-1)!) as Record<string, unknown>;
 
   it("shows a session's state and switches it; a lead has none", () => {
     const own = ws("w2", {
@@ -183,35 +152,44 @@ describe("reporting to the lead from the chat header", () => {
     expect(on.textContent).toBe("Reports to lead");
     expect(on.getAttribute("aria-pressed")).toBe("true");
     fireEvent.click(on);
-    expect(last(sock)).toEqual({ type: "set_reporting", workspaceId: "w1", reports: false });
+    expect(sock.frames().at(-1)).toEqual({
+      type: "set_reporting",
+      workspaceId: "w1",
+      reports: false,
+    });
 
     open("mine");
     const off = document.querySelector<HTMLButtonElement>(".ws-report-btn")!;
     expect(off.textContent).toBe("Not reporting");
     expect(off.getAttribute("aria-pressed")).toBe("false");
     fireEvent.click(off);
-    expect(last(sock)).toEqual({ type: "set_reporting", workspaceId: "w2", reports: true });
+    expect(sock.frames().at(-1)).toEqual({
+      type: "set_reporting",
+      workspaceId: "w2",
+      reports: true,
+    });
   });
 });
 
 describe("the open workspace archived while in view", () => {
   it("reloads its history instead of spinning, then shows the delivered turn", () => {
     const plain = ws("plain", { lastMessageAt: NOW });
-    const { sock, recv } = boot([plain], [], "plain");
-    recv({ type: "workspace_messages", workspaceId: "plain", messages: [] });
+    const { sock, recv, history } = boot([plain], [], "plain");
+    history("plain", []);
     frame();
     const loads = () => sock.frames().filter((f) => f.type === "load_messages").length;
     const before = loads();
     recv({ type: "workspace_archived", workspaceId: "plain", archivedAt: NOW });
     frame();
     expect(loads()).toBe(before + 1);
-    recv({ type: "workspace_messages", workspaceId: "plain", messages: [] });
+    history("plain", []);
     recv({ type: "workspace_unarchived", workspaceId: "plain" });
-    recv({
-      type: "new_message",
-      workspaceId: "plain",
-      message: { ...fromMsg({ workspaceId: "lead", name: "lead", role: "lead" }), id: "m2" },
-    });
+    recv(
+      newMessageFrame("plain", {
+        ...fromMsg({ workspaceId: "lead", name: "lead", role: "lead" }),
+        id: "m2",
+      }),
+    );
     frame();
     expect(document.querySelector(".history-loading")).toBeNull();
     expect(document.querySelector(".from-author")!.textContent).toBe("Lead");
@@ -221,15 +199,11 @@ describe("the open workspace archived while in view", () => {
 describe("quoting a delivered message", () => {
   it("names its sender, not the user", () => {
     const plain = ws("plain", { lastMessageAt: NOW });
-    const { recv } = boot([plain], [], "plain");
-    recv({
-      type: "workspace_messages",
-      workspaceId: "plain",
-      messages: [
-        fromMsg({ workspaceId: "w1", name: "modules", role: "worker" }),
-        { id: "a1", kind: "agent", agentId: "x", content: "ok", timestamp: NOW, status: "done" },
-      ],
-    });
+    const { history } = boot([plain], [], "plain");
+    history("plain", [
+      fromMsg({ workspaceId: "w1", name: "modules", role: "worker" }),
+      message("a1", { agentId: "x", content: "ok", timestamp: NOW }),
+    ]);
     frame();
     expect(document.querySelector(".from-author")!.textContent).toBe("modules");
   });
@@ -279,16 +253,13 @@ describe("the files panel in a project", () => {
   beforeEach(() => vi.stubGlobal("fetch", fetchMock));
 
   it("shows each session its own file or folder, offering every folder of the project", async () => {
-    const reply: Message = {
-      id: "r1",
-      kind: "agent",
+    const reply = message("r1", {
       agentId: "a1",
       content: "See `src/x.cpp:5`.",
       timestamp: NOW - 500,
-      status: "done",
-    };
-    const { recv } = boot([lead, worker], [project()], "lead");
-    recv({ type: "workspace_messages", workspaceId: "lead", messages: [reply], hasMore: false });
+    });
+    const { history } = boot([lead, worker], [project()], "lead");
+    history("lead", [reply], { hasMore: false });
     frame();
     fireEvent.click(document.querySelector(".message-content .file-ref")!);
     await act(async () => {});
@@ -338,17 +309,11 @@ describe("files named in a delivered message", () => {
     vi.stubGlobal("fetch", fetchMock);
   });
 
-  const delivered = (from: Message["from"]): Message => ({
-    ...fromMsg(from),
-    content: "Fixed in `src/a.ts:12`.",
-  });
+  const delivered = (from: Message["from"]) => fromMsg(from, "Fixed in `src/a.ts:12`.");
 
   it("open in the sender's folder, which may be another checkout", async () => {
-    const { recv } = boot([lead, worker], [project()], "lead");
-    recv({
-      type: "workspace_messages",
-      workspaceId: "lead",
-      messages: [delivered({ workspaceId: "w1", name: "modules", role: "worker" })],
+    const { history } = boot([lead, worker], [project()], "lead");
+    history("lead", [delivered({ workspaceId: "w1", name: "modules", role: "worker" })], {
       hasMore: false,
     });
     frame();
@@ -362,15 +327,12 @@ describe("files named in a delivered message", () => {
       name: "other · lead",
       projectLink: { projectId: "p2", role: "lead" },
     });
-    const { recv } = boot(
+    const { history } = boot(
       [lead, worker, other],
       [project(), project({ id: "p2", name: "other", leadWorkspaceId: "olead" })],
       "lead",
     );
-    recv({
-      type: "workspace_messages",
-      workspaceId: "lead",
-      messages: [delivered({ workspaceId: "olead", name: "other · lead", role: "peer" })],
+    history("lead", [delivered({ workspaceId: "olead", name: "other · lead", role: "peer" })], {
       hasMore: false,
     });
     frame();

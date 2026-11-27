@@ -16,13 +16,10 @@ const DAY = 24 * HOUR;
 const PAGE_SIZE = 30;
 
 function validateWindow({ since, until }: UsageFilters) {
-  if (
-    ![since, until].every(
-      (value) => Number.isFinite(value) && Number.isFinite(new Date(value).getTime()),
-    ) ||
-    since >= until ||
-    until - since > 90 * DAY
-  )
+  const valid = [since, until].every(
+    (value) => Number.isFinite(value) && Number.isFinite(new Date(value).getTime()),
+  );
+  if (!valid || since >= until || until - since > 90 * DAY)
     throw new RangeError("Usage window must be positive and at most 90 days");
 }
 
@@ -118,6 +115,7 @@ const sums = `total(${input}) AS input, total(${cacheRead}) AS cacheRead,
 
 const rankSums = `total(${prompt} + ${output}) AS tokens, count(*) AS calls,
   total(${cacheRead}) AS cacheRead, total(${prompt}) AS prompt`;
+const tokenKeys = ["input", "cacheRead", "cacheWrite", "output"] as const;
 const rankTotals = (row: Record<string, SQLOutputValue>) => ({
   tokens: Number(row.tokens),
   calls: Number(row.calls),
@@ -192,10 +190,10 @@ export function overview(baseDir: string, q: UsageFilters): UsageOverview {
         const iso = new Date(start).toISOString();
         bucket = {
           day: q.granularity === "hour" ? iso.replace(".000Z", "Z") : iso.split("T")[0],
-          input: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-          output: 0,
+          ...(Object.fromEntries(tokenKeys.map((key) => [key, 0])) as Pick<
+            UsageOverview["trend"][number],
+            (typeof tokenKeys)[number]
+          >),
           prompt: 0,
           models: [],
           other: 0,
@@ -204,7 +202,7 @@ export function overview(baseDir: string, q: UsageFilters): UsageOverview {
       }
       const model = row.model === null ? null : String(row.model);
       let tokens = 0;
-      for (const key of ["input", "cacheRead", "cacheWrite", "output"] as const) {
+      for (const key of tokenKeys) {
         const n = Number(row[key]);
         bucket[key] += n;
         tokens += n;
@@ -272,30 +270,20 @@ export function journey(
     registerFilters(db, workspaceNames);
     // Events have no unit, model, or channel. Never infer a model/channel from nearby observations.
     const branches: (0 | 1)[] = q.model === undefined && q.channel === undefined ? [0, 1] : [0];
-    const count = (key?: z.infer<typeof cursorKey>) =>
-      branches.reduce<number>((n, isEvent) => {
+    const count = (key?: z.infer<typeof cursorKey>) => {
+      let total = 0;
+      for (const isEvent of branches) {
         const { where, args } = filter(q, Boolean(isEvent), key);
-        return (
-          n +
-          Number(
-            db
-              .prepare(
-                `SELECT count(*) AS count
-        FROM ${isEvent ? events : observations} WHERE ${where.join(" AND ")}`,
-              )
-              .get(...args)!.count,
-          )
-        );
-      }, 0);
+        const sql = `SELECT count(*) AS count FROM ${isEvent ? events : observations}
+          WHERE ${where.join(" AND ")}`;
+        total += Number(db.prepare(sql).get(...args)!.count);
+      }
+      return total;
+    };
     const total = count();
     const ahead = after ? total - count(after) : 0;
-    const page = Math.max(
-      1,
-      Math.min(
-        Math.ceil(total / PAGE_SIZE),
-        after ? Math.floor(ahead / PAGE_SIZE) + 1 : requestedPage,
-      ),
-    );
+    const requested = after ? Math.floor(ahead / PAGE_SIZE) + 1 : requestedPage;
+    const page = Math.max(1, Math.min(Math.ceil(total / PAGE_SIZE), requested));
     const offset = after ? 0 : (page - 1) * PAGE_SIZE;
     const args: (number | string)[] = [];
     const scans = branches.map((isEvent) => {
@@ -320,6 +308,7 @@ export function journey(
       .all(...args);
     const visible = rows.slice(0, PAGE_SIZE);
     const last = visible.at(-1);
+    const cursor = last && [...journeyColumns.map((column) => last[column]), last.isEvent];
     return {
       total,
       page,
@@ -334,10 +323,8 @@ export function journey(
         return { ...row, workspaceId, ...(workspaceName === undefined ? {} : { workspaceName }) };
       }),
       nextCursor:
-        last && rows.length > PAGE_SIZE
-          ? Buffer.from(
-              JSON.stringify([last.timestamp, last.source, last.session, last.id, last.isEvent]),
-            ).toString("base64url")
+        cursor && rows.length > PAGE_SIZE
+          ? Buffer.from(JSON.stringify(cursor)).toString("base64url")
           : null,
     };
   });

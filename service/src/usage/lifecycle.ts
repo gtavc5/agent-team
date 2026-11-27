@@ -51,16 +51,12 @@ export function readLifecycle(baseDir: string, workspaceId: string): LifecycleRe
 function readStored(baseDir: string, workspaceId: string): LifecycleRecord[] {
   const { root, lifecycleFile: path } = yaatLayout(baseDir);
   if (!existsSync(path)) return [];
-  const db = openPrivateDatabase(path, { readOnly: true, timeout: 250 }, root);
-  try {
-    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'lifecycle'").get()) return [];
-    return db
-      .prepare("SELECT fact FROM lifecycle WHERE workspace = ? ORDER BY at, rowid")
-      .all(workspaceId)
-      .map(({ fact }) => JSON.parse(String(fact)) as LifecycleRecord);
-  } finally {
-    db.close();
-  }
+  using db = openPrivateDatabase(path, { readOnly: true, timeout: 250 }, root);
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'lifecycle'").get()) return [];
+  return db
+    .prepare("SELECT fact FROM lifecycle WHERE workspace = ? ORDER BY at, rowid")
+    .all(workspaceId)
+    .map(({ fact }) => JSON.parse(String(fact)) as LifecycleRecord);
 }
 
 type Mark = Omit<LifecycleRecord, "source" | "sessionId">;
@@ -79,26 +75,22 @@ export function lifecycleWriter(
     const sessionId = nativeSessionId ?? session() ?? undefined;
     const fact: LifecycleRecord = { ...mark, source, sessionId };
     try {
-      const db = openPrivateDatabase(layout.lifecycleFile, undefined, layout.root);
-      try {
-        if (!initialized) {
-          db.exec(`PRAGMA journal_mode=WAL;
+      using db = openPrivateDatabase(layout.lifecycleFile, undefined, layout.root);
+      if (!initialized) {
+        db.exec(`PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS lifecycle (
               workspace TEXT NOT NULL, at INTEGER NOT NULL, identity TEXT NOT NULL, fact TEXT NOT NULL,
               UNIQUE (workspace, identity)
             );
             CREATE INDEX IF NOT EXISTS lifecycle_workspace_time ON lifecycle(workspace, at);`);
-          initialized = true;
-        }
-        db.prepare("INSERT OR IGNORE INTO lifecycle VALUES(?,?,?,?)").run(
-          workspaceId,
-          mark.at,
-          identity(fact),
-          JSON.stringify(fact),
-        );
-      } finally {
-        db.close();
+        initialized = true;
       }
+      db.prepare("INSERT OR IGNORE INTO lifecycle VALUES(?,?,?,?)").run(
+        workspaceId,
+        mark.at,
+        identity(fact),
+        JSON.stringify(fact),
+      );
     } catch {
       // Never wait for a SQLite writer on the stream thread. A separate atomic record
       // survives a process exit; stats readers union it by the same idempotency key.

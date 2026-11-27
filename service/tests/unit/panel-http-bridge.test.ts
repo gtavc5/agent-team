@@ -1,7 +1,6 @@
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
-import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
@@ -37,6 +36,9 @@ import {
 } from "../../src/session/panel-schema";
 
 import { deferred } from "./helpers/async";
+import { openControl, panelSessionRequests } from "./helpers/panel-http-fixture";
+import { testDirectory } from "./helpers/temp-directory";
+import { sessionMessage, textBlocks, writeJsonl } from "./helpers/subagent-artifacts";
 
 const piRequire = createRequire(localPiSdkAnchor ?? __filename);
 const subagents = localPiBinary && discoverLocalPiPackages().piSubagentsRoot;
@@ -72,35 +74,11 @@ afterEach(async () => {
   }
 });
 
-function temporaryDirectory(prefix: string): string {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  temporaryDirectories.push(directory);
-  return directory;
-}
-
 async function createPanelServer(): Promise<{ server: PanelHttpServer; baseUrl: string }> {
   const instance = new PanelHttpServer();
   servers.push(instance);
   const { baseUrl } = await instance.listen();
   return { server: instance, baseUrl };
-}
-
-function panelSessionRequests(baseUrl: string, key: string, token: string) {
-  const sessionUrl = `${baseUrl}/v1/sessions/${encodeURIComponent(key)}`;
-  const get = (endpoint: string, bearer = token) =>
-    fetch(`${sessionUrl}/${endpoint}`, { headers: { authorization: `Bearer ${bearer}` } });
-  const post = (
-    endpoint: string,
-    body: unknown,
-    { bearer = token, signal }: { bearer?: string; signal?: AbortSignal } = {},
-  ) =>
-    fetch(`${sessionUrl}/${endpoint}`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json" },
-      body: JSON.stringify(body),
-      ...(signal && { signal }),
-    });
-  return { get, post };
 }
 
 function stubBridgeSession(
@@ -134,44 +112,6 @@ function mockToolRegistry(
     registerTool: options.registerTool ?? (() => {}),
   } as unknown as PanelExtensionApi);
   return hooks.get("before_agent_start")!;
-}
-
-async function openControl(
-  baseUrl: string,
-  key: string,
-  token: string,
-  onMessage: (message: Record<string, unknown>) => void,
-): Promise<() => void> {
-  const abort = new AbortController();
-  const response = await fetch(`${baseUrl}/v1/sessions/${encodeURIComponent(key)}/control`, {
-    headers: { authorization: `Bearer ${token}` },
-    signal: abort.signal,
-  });
-  expect(response.status).toBe(200);
-  const reader = (response.body as ReadableStream<Uint8Array>).getReader();
-  void (async () => {
-    const decoder = new TextDecoder();
-    let buffered = "";
-    let data: string[] = [];
-    try {
-      while (true) {
-        const next = await reader.read();
-        if (next.done) break;
-        buffered += decoder.decode(next.value, { stream: true });
-        const lines = buffered.split("\n");
-        buffered = lines.pop() ?? "";
-        for (const line of lines) {
-          if (line === "" || line === "\r") {
-            if (data.length > 0) onMessage(JSON.parse(data.join("\n")) as Record<string, unknown>);
-            data = [];
-          } else if (line.startsWith("data:")) data.push(line.slice(5).trimStart());
-        }
-      }
-    } catch {
-      // Abort is the normal test cleanup path.
-    }
-  })();
-  return () => abort.abort();
 }
 
 const waitUntil = (condition: () => boolean, timeout = 5_000) =>
@@ -394,16 +334,14 @@ interface RealPiFixture {
 }
 
 function userEntry(id: string, parentId: string | null, text: string): Record<string, unknown> {
+  const timestamp = new Date().toISOString();
   return {
-    type: "message",
-    id,
-    parentId,
-    timestamp: new Date().toISOString(),
-    message: {
+    ...sessionMessage(id, parentId, {
       role: "user",
-      content: [{ type: "text", text }],
+      content: textBlocks(text),
       timestamp: Date.now(),
-    },
+    }),
+    timestamp,
   };
 }
 
@@ -435,8 +373,7 @@ function writeLargeSession(directory: string, reportId: string): string {
     userEntry("report", "compact", `report body\n[agent-team:report:${reportId}]`),
     userEntry("same-text-without-marker", "report", "report body"),
   ];
-  const output = [header, ...entries].map((entry) => JSON.stringify(entry)).join("\n") + "\n";
-  fs.writeFileSync(file, output);
+  writeJsonl(file, [header, ...entries]);
   expect(fs.statSync(file).size).toBeGreaterThan(MAX_FRAME_BYTES);
   return file;
 }
@@ -473,7 +410,7 @@ async function startRealPi(options: {
   temporaryDirectories.push(home.piAgentDir, home.geminiHome!, home.env.PI_SUBAGENTS_TEMP_ROOT);
   const cwd = options.sessionFile
     ? path.dirname(options.sessionFile)
-    : temporaryDirectory("panel-pi-cwd-");
+    : testDirectory("panel-pi-cwd-");
   const bridge = path.join(
     options.extensionDir ?? path.resolve(__dirname, "../../src/session"),
     "pi-panel-bridge.ts",
@@ -547,7 +484,7 @@ async function expectSubagentsSession({ server, key, state }: RealPiFixture) {
 it.skipIf(!localPiBinary)(
   "loads published Pi bridge and quota extensions from a flat staged release",
   async () => {
-    const root = temporaryDirectory("yaat-published-pi-");
+    const root = testDirectory("yaat-published-pi-");
     const extensionDir = path.join(root, ".yaat", "releases", "gen-test");
     // Staged generations resolve regular dependencies from the installed
     // checkout's node_modules. Only expose dependencies, not repository source.
@@ -650,7 +587,7 @@ describe.skipIf(!localPiBinary)("real Pi panel bridge gate", () => {
   );
 
   it("unwraps a paired RPC prompt into separate user and panel context entries in one real Pi turn", async () => {
-    const directory = temporaryDirectory("panel-pi-paired-");
+    const directory = testDirectory("panel-pi-paired-");
     const fixture = await startObservedPi(directory, path.join(directory, "before.json"));
     const reportId = "outage-batch";
     const userText = "Please continue.\nThis is the user's message.";
@@ -697,7 +634,7 @@ describe.skipIf(!localPiBinary)("real Pi panel bridge gate", () => {
   }, 30_000);
 
   it("handles /quota without a turn and posts its snapshot through the real bridge", async () => {
-    const directory = temporaryDirectory("panel-pi-quota-");
+    const directory = testDirectory("panel-pi-quota-");
     const beforeTurn = path.join(directory, "before-turn.json");
     const snapshots: QuotaSnapshot[] = [];
     const fixture = await startObservedPi(directory, beforeTurn, (s) => snapshots.push(s));
@@ -714,7 +651,7 @@ describe.skipIf(!localPiBinary)("real Pi panel bridge gate", () => {
   }, 30_000);
 
   it("updates real Pi tools on toolset changes and ACP prompt sections on provider switches", async () => {
-    const directory = temporaryDirectory("panel-pi-dynamic-tools-");
+    const directory = testDirectory("panel-pi-dynamic-tools-");
     const snapshot = path.join(directory, "before-agent-start.json");
     const observer = writeSyntheticProviderObserver(directory, ["panel-test", "antigravity-acp"]);
     const stable = fixedReplyTool("panel_stable", 'Presets: "One".', "stable");
@@ -805,7 +742,7 @@ describe.skipIf(!localPiBinary)("real Pi panel bridge gate", () => {
   }, 30_000);
 
   it("restores >32 MiB compacted Pi v3 history and probes only exact report markers", async () => {
-    const directory = temporaryDirectory("panel-pi-large-history-");
+    const directory = testDirectory("panel-pi-large-history-");
     const reportId = "00000000-0000-4000-8000-000000000001";
     const sessionFile = writeLargeSession(directory, reportId);
     const fixture = await startRealPi({
@@ -874,7 +811,7 @@ describe("PanelHttpServer", () => {
         getToolset: () => null,
         onQuota: (s) => samples.push(s),
       });
-      const { post } = panelSessionRequests(baseUrl, key, token);
+      const { post, reply: controlReply } = panelSessionRequests(baseUrl, key, token);
       expect((await post("quota", sample, { bearer: "wrong" })).status).toBe(401);
       for (const invalid of [
         { ...sample, headers: "secret" },
@@ -899,7 +836,7 @@ describe("PanelHttpServer", () => {
       await openControl(baseUrl, key, token, (msg) => {
         calls.push(key);
         controls.push(msg);
-        void post("control-reply", { controlId: msg.controlId, result: reply });
+        void controlReply(msg, reply);
       });
     }
     const reader = server.quotaReader();
@@ -934,7 +871,7 @@ describe("PanelHttpServer", () => {
     };
     const key = "workspace/agent";
     const token = server.registerSession({ sessionKey: key, getToolset: () => toolset });
-    const { get, post } = panelSessionRequests(baseUrl, key, token);
+    const { get, post, reply } = panelSessionRequests(baseUrl, key, token);
     const call = (name: string, params: object) => post("call", { name, params });
 
     const unauthorized = await get("toolset", "wrong");
@@ -957,9 +894,9 @@ describe("PanelHttpServer", () => {
     const closeControl = await openControl(baseUrl, key, token, (message) => {
       messages.push(message);
       if (message.type === "session_checkpoint") {
-        void post("control-reply", { controlId: message.controlId, result: checkpoint });
+        void reply(message, checkpoint);
       } else if (message.type === "subagents_rpc") {
-        void post("control-reply", { controlId: message.controlId, result: { pong: true } });
+        void reply(message, { pong: true });
       }
     });
     await waitUntil(() => server.isControlConnected(key));

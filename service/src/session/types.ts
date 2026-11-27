@@ -3,6 +3,11 @@ import type { ContextUsage } from "../../../shared/context-usage";
 export type { ContextUsage } from "../../../shared/context-usage";
 
 export type Backend = "pi" | "codex";
+
+/** Project optional fields without confusing omission with empty strings, false or null. */
+export function definedFields<T extends object>(fields: T): T {
+  return Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined)) as T;
+}
 export type LegacyBackend = "claude" | "cursor" | "agy";
 export type AnyBackend = Backend | LegacyBackend;
 
@@ -141,6 +146,18 @@ export interface SubAgentInfo {
   taskType?: string;
   cancellable?: boolean;
   _innerEvent?: StreamEvent;
+}
+
+/** Merge a result into its call without clearing previously observed metadata. */
+export function mergeToolResult(
+  call: StreamEvent,
+  result: Pick<StreamEvent, "content" | "isMarkdown" | "isError" | "durationMs">,
+  includeCallError = false,
+): void {
+  call.toolResult = result.content;
+  if (result.isMarkdown) call.toolResultIsMarkdown = true;
+  if (result.isError || (includeCallError && call.isError)) call.toolResultIsError = true;
+  if (result.durationMs != null) call.durationMs = result.durationMs;
 }
 
 export interface UsageStats {

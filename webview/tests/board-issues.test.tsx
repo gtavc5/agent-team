@@ -18,19 +18,32 @@ const project = boardProject([
   o("index/hosts", { title: "Hosts" }),
 ]);
 
+const mod = (id: string, over: Partial<IssueModule> = {}): IssueModule => ({
+  id,
+  title: id,
+  objectives: [],
+  issues: [],
+  groups: [],
+  updatedAt: 0,
+  ...over,
+});
+const issue = (id: string, over: Partial<Issue> = {}): Issue => ({
+  id,
+  state: "open",
+  tags: [],
+  text: `text of ${id}`,
+  objectives: [],
+  ...over,
+});
 const issues: IssueModules = [
-  {
-    id: "02-hosting",
+  mod("02-hosting", {
     title: "宿主选择与依赖图（hosting.cpp、dependency_graph.cpp）",
-    objectives: [],
     issues: [
-      {
-        id: "10-07#5",
+      issue("10-07#5", {
         state: "accepted",
-        tags: [],
         text: "One include tree per host.",
         objectives: ["index/hosts"],
-      },
+      }),
     ],
     groups: [
       {
@@ -39,58 +52,45 @@ const issues: IssueModules = [
         notes: "Startup scan mixes configurations.\n\nRe-run on a75797dc.",
         objectives: ["index/hosts"],
         issues: [
-          {
-            id: "09-23#12",
-            state: "open",
+          issue("09-23#12", {
             evidence: "R",
             tags: ["部分"],
             text: "Header picks a.cpp as its host.\n\nwhere: `dependency_graph.cpp:175`",
             written: Date.now() - 2 * 86_400_000,
             commit: "a75797dc1",
-            objectives: [],
-          },
-          {
-            id: "h3r2#1",
+          }),
+          issue("h3r2#1", {
             state: "decision",
             evidence: "H",
-            tags: [],
             text: "Edges lost when b.cpp comes first.",
-            objectives: [],
-          },
+          }),
         ],
       },
     ],
-    updatedAt: 0,
-  },
-  {
-    id: "14-features",
+  }),
+  mod("14-features", {
     title: "Features (src/feature)",
     objectives: ["service/release-fixes"],
     issues: [
-      {
-        id: "10-06#1",
-        state: "open",
+      issue("10-06#1", {
         evidence: "V",
         tags: ["崩溃"],
         text: "CUDA from the Ubuntu packages: every .cu is wrong.",
-        objectives: [],
-      },
+      }),
     ],
-    groups: [],
-    updatedAt: 0,
-  },
+  }),
   { id: "03-paths", error: "Unexpected character at row 2" },
 ];
 
 const rows = () => [...document.querySelectorAll(".bi-row .bp-id")].map((e) => e.textContent);
 const toIssues = () => fireEvent.click(screen.getByRole("button", { name: /^Issues/ }));
 const nav = () => within(screen.getByRole("navigation", { name: "Issue filters" }));
-const page = (p = project, modules = issues) => ({
-  ...renderBoard(p, { issues: modules }),
-  rows,
-  toIssues,
-  nav,
-});
+const page = (p = project, modules = issues) => renderBoard(p, { issues: modules });
+const issuePage = (p = project, modules = issues) => {
+  const view = page(p, modules);
+  toIssues();
+  return view;
+};
 
 beforeEach(() => {
   Element.prototype.scrollIntoView = vi.fn();
@@ -98,8 +98,7 @@ beforeEach(() => {
 
 describe("the issues view", () => {
   it("shortens module filter labels while keeping their full scoped titles", () => {
-    const { toIssues, nav } = page();
-    toIssues();
+    issuePage();
     expect(nav().getByRole("button", { name: /^Features\d+$/ }).title).toBe(
       "14-features: Features (src/feature)",
     );
@@ -109,15 +108,13 @@ describe("the issues view", () => {
   });
 
   it("lists readable issues alongside a broken issue file warning", () => {
-    const { rows, toIssues, container } = page();
-    toIssues();
+    const { container } = issuePage();
     expect(rows()).toContain("09-23#12");
     expect(container.querySelector(".bp-broken")!.textContent).toContain("03-paths.toml");
   });
 
   it("opens an issue in full, and goes from it to the objectives it is linked to", () => {
-    const { toIssues, container } = page();
-    toIssues();
+    const { container } = issuePage();
     fireEvent.click(container.querySelector('[data-issue="09-23#12"]')!);
     const detail = within(screen.getByRole("complementary", { name: "Issue 09-23#12" }));
     expect(detail.getByText("R · Reproduced by a script")).toBeTruthy();
@@ -144,16 +141,14 @@ describe("the issues view", () => {
         o("index/hosts", { title: "Hosts", goal: "", status: "dropped", reason: "one host" }),
       ],
     };
-    const { toIssues, container } = page(dropped);
-    toIssues();
+    const { container } = issuePage(dropped);
     fireEvent.click(container.querySelector('[data-issue="09-23#12"]')!);
     const detail = within(screen.getByRole("complementary", { name: "Issue 09-23#12" }));
     expect(detail.getByRole("button", { name: "Hosts" }).title).toBe("one host");
   });
 
   it("steps back with Escape: the search, then the issue, then the page", () => {
-    const { toIssues, container, onClose } = page();
-    toIssues();
+    const { container, onClose } = issuePage();
     const search = screen.getByPlaceholderText("Search issues…");
     fireEvent.change(search, { target: { value: "cuda" } });
     fireEvent.keyDown(search, { key: "Escape" });
@@ -197,8 +192,7 @@ describe("issues on the objectives' side", () => {
   });
 
   it("shows an issue the filter hides when it is opened from an objective", () => {
-    const { container, nav } = page();
-    fireEvent.click(screen.getByRole("button", { name: /^Issues/ }));
+    const { container } = issuePage();
     fireEvent.click(nav().getByRole("button", { name: /^Features/ }));
     fireEvent.click(screen.getByRole("button", { name: "Objectives" }));
     fireEvent.click(container.querySelector('[data-objective="index/hosts"]')!);
@@ -229,23 +223,6 @@ describe("issue ids in text", () => {
 });
 
 describe("issue view edge cases from review", () => {
-  const mod = (id: string, over: Partial<IssueModule> = {}): IssueModule => ({
-    id,
-    title: id,
-    objectives: [],
-    issues: [],
-    groups: [],
-    updatedAt: 0,
-    ...over,
-  });
-  const issue = (id: string, over: Partial<Issue> = {}): Issue => ({
-    id,
-    state: "open",
-    tags: [],
-    text: `text of ${id}`,
-    objectives: [],
-    ...over,
-  });
   it("leaves the issue opened from an objective in view, not scrolled back to the top", () => {
     const calls: string[] = [];
     Element.prototype.scrollIntoView = function (this: Element) {
@@ -292,8 +269,7 @@ describe("issue view edge cases from review", () => {
         issues: [issue("a")],
       }),
     ];
-    const { container } = page(project, m);
-    toIssues();
+    const { container } = issuePage(project, m);
     expect(container.querySelector(".bi-module-notes")!.textContent).toBe(
       "All paths go through one table.",
     );
@@ -311,8 +287,7 @@ describe("issue view edge cases from review", () => {
         ],
       }),
     ];
-    page(project, m);
-    toIssues();
+    issuePage(project, m);
     const h = nav().getByRole("button", { name: /^H / });
     expect(h.textContent).toBe("H 1");
     fireEvent.click(h);
@@ -324,16 +299,14 @@ describe("issue view edge cases from review", () => {
       mod("one", { issues: [issue("F7")] }),
       mod("two", { issues: [issue("F7", { text: "other" })] }),
     ];
-    const { container } = page(project, m);
-    toIssues();
+    const { container } = issuePage(project, m);
     expect(rows()).toEqual(["F7"]);
     expect(container.querySelector(".bp-broken")!.textContent).toContain("F7");
   });
 
   it("links the issues an issue's text names", () => {
     const m = [mod("m", { issues: [issue("a", { text: "Same root as b#1." }), issue("b#1")] })];
-    const { container } = page(project, m);
-    toIssues();
+    const { container } = issuePage(project, m);
     fireEvent.click(container.querySelector('[data-issue="a"]')!);
     fireEvent.click(
       screen.getByRole("complementary", { name: "Issue a" }).querySelector(".issue-ref")!,
@@ -347,8 +320,7 @@ describe("issue view edge cases from review", () => {
       objectives: [o("x/done", { title: "Done one", status: "done" as const })],
     };
     const m = [mod("m", { issues: [issue("a", { objectives: ["x/done"] })] })];
-    const { container } = page(p, m);
-    toIssues();
+    const { container } = issuePage(p, m);
     fireEvent.click(container.querySelector('[data-issue="a"]')!);
     fireEvent.click(screen.getByRole("button", { name: "Done one" }));
     expect(container.querySelector('[data-objective="x/done"]')!.classList).toContain("selected");

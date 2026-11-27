@@ -1,3 +1,4 @@
+import { expectNoContext } from "./helpers/workspace-test-frames";
 import { deferred } from "./helpers/async";
 import { describe, it, expect, vi } from "vitest";
 import { Workspace, WorkspaceCallbacks } from "../../src/workspace/workspace";
@@ -267,6 +268,17 @@ describe("Workspace event aggregation", () => {
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
+function busyWorkspace() {
+  const workspace = makeWorkspace();
+  workspace.session.isRunning = true;
+  return workspace;
+}
+
+async function finishAndDrain(finishTurn: () => void) {
+  finishTurn();
+  await tick();
+}
+
 describe("message queue", () => {
   it("dispatches immediately when the agent is idle", async () => {
     const { ws, session, agentMsgs } = makeWorkspace();
@@ -277,8 +289,7 @@ describe("message queue", () => {
   });
 
   it("queues messages for a busy agent and drains FIFO on idle", async () => {
-    const { ws, session, agentMsgs, finishTurn } = makeWorkspace();
-    session.isRunning = true;
+    const { ws, session, agentMsgs, finishTurn } = busyWorkspace();
     await ws.sendMessage("second");
     await ws.sendMessage("third");
     expect(session.sent).toEqual([]);
@@ -289,22 +300,19 @@ describe("message queue", () => {
 
     // The running turn ends: only the first queued message dispatches,
     // because dispatch marks the session busy again.
-    finishTurn();
-    await tick();
+    await finishAndDrain(finishTurn);
     expect(session.sent).toEqual(["second"]);
     expect(ws.messages.filter((m) => m.status === "queued")).toHaveLength(1);
     expect(ws.messages.find((m) => m.content === "second")!.status).toBe("done");
 
     // Second turn ends: the next one drains.
-    finishTurn();
-    await tick();
+    await finishAndDrain(finishTurn);
     expect(session.sent).toEqual(["second", "third"]);
     expect(ws.messages.filter((m) => m.status === "queued")).toHaveLength(0);
   });
 
   it("drains the queue after an aborted turn too", async () => {
-    const { ws, session } = makeWorkspace();
-    session.isRunning = true;
+    const { ws, session } = busyWorkspace();
     await ws.sendMessage("after abort");
     session.isRunning = false;
     ws.abortAll();
@@ -314,8 +322,7 @@ describe("message queue", () => {
 
   it("drains the queue when the session goes idle without a terminal event", async () => {
     // A stopped codex turn: busy until its process exits, then only idle.
-    const { ws, session } = makeWorkspace();
-    session.isRunning = true;
+    const { ws, session } = busyWorkspace();
     await ws.sendMessage("after stop");
     ws.abortAll();
     await tick();
@@ -327,29 +334,25 @@ describe("message queue", () => {
   });
 
   it("cancelQueued removes a pending message so it never runs", async () => {
-    const { ws, session, finishTurn } = makeWorkspace();
-    session.isRunning = true;
+    const { ws, session, finishTurn } = busyWorkspace();
     await ws.sendMessage("doomed");
     const queued = ws.messages.find((m) => m.status === "queued")!;
     expect(ws.cancelQueued(queued.id)).toBe(true);
     expect(ws.cancelQueued(queued.id)).toBe(false);
     expect(ws.messages.find((m) => m.id === queued.id)).toBeUndefined();
 
-    finishTurn();
-    await tick();
+    await finishAndDrain(finishTurn);
     expect(session.sent).toEqual([]);
   });
 
   it("preserves the built prompt for queued messages with quotes", async () => {
-    const { ws, session, finishTurn } = makeWorkspace();
-    session.isRunning = true;
+    const { ws, session, finishTurn } = busyWorkspace();
     await ws.sendMessage("follow-up", undefined, undefined, {
       messageId: "m0",
       agentId: null,
       content: "original text",
     });
-    finishTurn();
-    await tick();
+    await finishAndDrain(finishTurn);
     expect(session.sent).toHaveLength(1);
     expect(session.sent[0]).toContain("original text");
     expect(session.sent[0]).toContain("follow-up");
@@ -397,8 +400,7 @@ describe("rate-limit retry mechanics", () => {
     await ws.sendMessage("queued work");
 
     ws.pauseAgent(agentId, Date.now() + 60_000, true);
-    finishTurn();
-    await tick();
+    await finishAndDrain(finishTurn);
     // Paused: the queued message must NOT dispatch.
     expect(session.sent).toEqual([]);
 
@@ -460,6 +462,11 @@ describe("banners, retries and activity", () => {
     expect(events[0].contentOffset).toBe(2);
   });
 
+  const retryingTurn = () => {
+    const workspace = busyWorkspace();
+    workspace.emit({ kind: "retry", content: "Retrying" });
+    return workspace;
+  };
   const recoveryEvents: StreamEvent[] = [
     { kind: "text_delta", content: "recovered" },
     { kind: "thinking_delta", content: "thinking" },
@@ -469,9 +476,7 @@ describe("banners, retries and activity", () => {
     { kind: "result", content: "" },
   ];
   it.each(recoveryEvents)("clears a retry on $kind", (event) => {
-    const { emit, agentMsgs, session } = makeWorkspace();
-    session.isRunning = true;
-    emit({ kind: "retry", content: "Retrying" });
+    const { emit, agentMsgs } = retryingTurn();
     emit(event);
     expect(agentMsgs()[0].events?.some((e) => e.kind === "retry")).toBe(false);
   });
@@ -482,9 +487,7 @@ describe("banners, retries and activity", () => {
   ] satisfies { event: StreamEvent; kinds: string[] }[])(
     "clears a retry on $event.kind",
     ({ event, kinds }) => {
-      const { emit, agentMsgs, session } = makeWorkspace();
-      session.isRunning = true;
-      emit({ kind: "retry", content: "Retrying" });
+      const { emit, agentMsgs } = retryingTurn();
       emit(event);
       expect(agentMsgs()[0].events?.map((e) => e.kind)).toEqual(kinds);
     },
@@ -567,8 +570,7 @@ describe("archiving", () => {
     expect(ws.isIdle).toBe(false);
     await tick();
     expect(session.isRunning).toBe(true);
-    finishTurn();
-    await tick();
+    await finishAndDrain(finishTurn);
     expect(ws.isIdle).toBe(true);
   });
 
@@ -644,11 +646,6 @@ describe("effort on the wire", () => {
 
 function emitContextResult(session: FakeSession, context: StreamEvent["context"]) {
   session.emit("event", { kind: "result", content: "", context });
-}
-
-function expectNoContext(agent: { context?: StreamEvent["context"] }) {
-  expect(agent.context).toBeUndefined();
-  expect(agent).not.toHaveProperty("context");
 }
 
 describe("per-message effort and context", () => {
@@ -942,16 +939,14 @@ describe("messages delivered from a project", () => {
   });
 
   it("queues behind a busy agent and dispatches the prompt", async () => {
-    const { ws, session, finishTurn } = makeWorkspace();
-    session.isRunning = true;
+    const { ws, session, finishTurn } = busyWorkspace();
     const worker = { workspaceId: "ws-w", name: "parser fix", role: "worker" as const };
     expect(ws.deliver("done: see branch fix/parser", worker, "[From parser fix]\n\ndone")).toBe(
       "queued",
     );
     expect(session.sent).toEqual([]);
     expect(ws.messages.find((m) => m.kind === "user")!.status).toBe("queued");
-    finishTurn();
-    await tick();
+    await finishAndDrain(finishTurn);
     expect(session.sent).toEqual(["[From parser fix]\n\ndone"]);
   });
 

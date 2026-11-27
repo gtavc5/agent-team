@@ -1,23 +1,24 @@
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readFileSync,
   readdirSync,
   realpathSync,
   rmSync,
-  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parse } from "@iarna/toml";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished } from "vitest";
+import { modeOf, read, seedFile } from "./helpers/migrate-instance";
 
 const scripts = resolve(__dirname, "../../../scripts");
+const unixSuite = describe.skipIf(process.platform === "win32");
+const shellTest = { timeout: 20_000 }; // One test can launch several independent shell commands.
 const scriptNames = [
   "runtime-paths.sh",
   "runtime-pins.awk",
@@ -28,77 +29,73 @@ const scriptNames = [
   "deploy-lock.sh",
   "deploy-controller.mjs",
 ];
-const tools = [
-  "awk",
-  "basename",
-  "cat",
-  "chmod",
-  "date",
-  "dirname",
-  "env",
-  ...(process.platform === "linux" ? ["flock"] : []),
-  "grep",
-  "id",
-  "mkdir",
-  "mktemp",
-  "mv",
-  "printenv",
-  "readlink",
-  "rm",
-  "sed",
-  "sleep",
-  "touch",
-  "uname",
-];
+// Only these host utilities are visible; installers and service managers stay stubbed.
+const tools =
+  "awk basename bash cat chmod date dirname env grep id mkdir mktemp mv printenv readlink rm sed sleep touch uname".split(
+    " ",
+  );
+if (process.platform === "linux") tools.push("flock");
 const shellQuote = (value: string) => `'${value.replaceAll("'", `'"'"'`)}'`;
 
-function executable(dir: string, name: string, body: string): string {
-  const path = join(dir, name);
-  writeFileSync(path, `#!/bin/bash\nset -eu\n${body}\n`, { mode: 0o755 });
-  return path;
+const configAt = (instance = base) => join(instance, "config.toml");
+const traces = () => read(trace);
+const traceLines = () => traces().trimEnd().split("\n");
+const releasesDir = () => join(root, ".yaat/releases");
+const deployArgs = (timeout = "600") => ["deploy-deferred", "--when-idle", "--timeout", timeout];
+const installFlags = ["install", "--global=false", "--location=project", "--prefix"];
+const localNpmInstallArgs = () => [...installFlags, root];
+const scheduledJob = () => {
+  const jobs = join(releasesDir(), "jobs");
+  const [id] = readdirSync(jobs);
+  return { id, job: join(jobs, id) };
+};
+
+function executable(dir: string, name: string, body: string) {
+  return seedFile(join(dir, name), `#!/bin/bash\nset -eu\n${body}\n`, 0o755);
 }
+function link(target: string, path: string) {
+  mkdirSync(dirname(path), { recursive: true });
+  symlinkSync(target, path);
+}
+
+const traceArgs = `printf '%s\\n' "$@" >> "$TRACE"`;
+const alternateRuntime = () => runtime(join(root, "other"), "v28.0.0", "other");
+const prependPath = (dir: string) => `${dir}:${bin}`;
 
 function runtime(dir: string, version: string, name: string) {
-  mkdirSync(dir, { recursive: true });
-  const node = executable(
-    dir,
-    "node",
-    `if [[ \${1:-} = --version ]]; then echo ${version}; exit 0; fi
-exec ${shellQuote(process.execPath)} "$@"`,
-  );
-  const npm = executable(
-    dir,
-    "npm",
-    `printf '%s\\n' '${name}-npm' "$@" "$(command -v node)" "$YAAT_PI_BIN" >> "$TRACE"`,
-  );
-  const pi = executable(dir, "pi", `printf '%s\\n' '${name}-pi' "$@" >> "$TRACE"`);
-  return { node, npm, pi };
+  const cmd = (tool: string, body: string) => executable(dir, tool, body);
+  const traceCall = (tool: string, extra = "") =>
+    `printf '%s\\n' '${name}-${tool}' "$@" ${extra} >> "$TRACE"`;
+  return {
+    node: cmd(
+      "node",
+      `if [[ \${1:-} = --version ]]; then echo ${version}; exit 0; fi\nexec ${shellQuote(process.execPath)} "$@"`,
+    ),
+    npm: cmd("npm", traceCall("npm", '"$(command -v node)" "$YAAT_PI_BIN"')),
+    pi: cmd("pi", traceCall("pi")),
+  };
 }
 
-let scratch: string;
-let root: string;
-let home: string;
-let bin: string;
-let base: string;
-let trace: string;
+let scratch: string, root: string, home: string, bin: string, base: string, trace: string;
 let env: NodeJS.ProcessEnv;
 let nvm: ReturnType<typeof runtime>;
 
 beforeEach(() => {
   if (process.platform === "win32") return;
   scratch = realpathSync(mkdtempSync(join(tmpdir(), "yaat deployment ")));
+  onTestFinished(() => rmSync(scratch, { recursive: true, force: true, maxRetries: 5 }));
   root = join(scratch, "checkout");
   home = join(scratch, "home");
   bin = join(scratch, "bin");
   base = join(home, "service base");
   trace = join(scratch, "trace");
-  for (const dir of [bin, home, join(root, "scripts")]) mkdirSync(dir, { recursive: true });
+  mkdirSync(join(root, "scripts"), { recursive: true });
   for (const name of scriptNames) cpSync(join(scripts, name), join(root, "scripts", name));
   cpSync(join(scripts, "../config.example.toml"), join(root, "config.example.toml"));
-  for (const tool of ["bash", ...tools]) {
+  for (const tool of tools) {
     const source = ["/bin", "/usr/bin"].map((dir) => join(dir, tool)).find(existsSync);
     if (!source) throw new Error(`test requires ${tool}`);
-    symlinkSync(source, join(bin, tool));
+    link(source, join(bin, tool));
   }
   executable(bin, "git", "exit 0");
   executable(bin, "curl", 'echo 200; printf "%s\\n" curl >> "$TRACE"');
@@ -123,27 +120,17 @@ beforeEach(() => {
   };
 });
 
-afterEach(() => rmSync(scratch, { recursive: true, force: true, maxRetries: 5 }));
-
 function run(script: string, args: string[], extraEnv: NodeJS.ProcessEnv = {}, cwd = root) {
-  const result = spawnSync(
-    "/bin/bash",
-    [
-      "-c",
-      'umask 022; exec /bin/bash "$@"',
-      "bash",
-      join(root, "scripts", `${script}.sh`),
-      ...args,
-    ],
-    {
-      cwd,
-      encoding: "utf8",
-      env: { ...env, ...extraEnv },
-      timeout: 10000,
-    },
-  );
+  const entry = join(root, "scripts", `${script}.sh`);
+  const command = ["-c", 'umask 022; exec /bin/bash "$@"', "bash", entry, ...args];
+  const result = spawnSync("/bin/bash", command, {
+    cwd,
+    encoding: "utf8",
+    env: { ...env, ...extraEnv },
+    timeout: 10000,
+  });
   if (result.error) throw result.error;
-  return { status: result.status, stdout: result.stdout, stderr: result.stderr };
+  return result;
 }
 
 function ok(script: string, args: string[], extraEnv?: NodeJS.ProcessEnv, cwd?: string): string {
@@ -152,96 +139,76 @@ function ok(script: string, args: string[], extraEnv?: NodeJS.ProcessEnv, cwd?: 
   return result.stdout;
 }
 
+function expectFailure(result: ReturnType<typeof run>, ...diagnostics: string[]) {
+  expect(result.status, result.stdout).toBe(1);
+  for (const diagnostic of diagnostics) expect(result.stderr).toContain(diagnostic);
+}
+
 it.skipIf(process.platform === "win32").each([true, false])(
   "schedules a separate launchd controller (bootstrap succeeds: %s)",
   (success) => {
     const darwin = { YAAT_SERVICE_OS: "Darwin" };
-    const args = ["deploy-deferred", "--when-idle", "--timeout", "600"];
+    const args = deployArgs();
     ok("yaat-service", [...args, "--dry-run"], darwin);
-    const jobs = join(root, ".yaat/releases/jobs");
-    expect(existsSync(jobs)).toBe(false);
+    expectAbsent(join(releasesDir(), "jobs"));
     executable(bin, "launchctl", `printf '%s\\n' "$@" > "$TRACE"; exit ${success ? 0 : 1}`);
     const result = run("yaat-service", args, darwin);
     expect(result.status, result.stderr).toBe(success ? 0 : 1);
-    const [id] = readdirSync(jobs);
-    const job = join(jobs, id);
-    expect(readFileSync(trace, "utf8").trim().split("\n")).toEqual([
-      "bootstrap",
-      "gui/1000",
-      join(job, "controller.plist"),
-    ]);
-    const plist = readFileSync(join(job, "controller.plist"), "utf8");
-    for (const field of [
-      `com.yaat.deploy.${id}`,
-      join(base, "logs", "deploy", `${id}.log`),
-      join(bin, "launchctl"),
-      "--when-idle",
-      base,
-    ])
-      expect(plist).toContain(field);
-    expect(modeOf(join(base, "logs", "deploy", `${id}.log`))).toBe(0o600);
-    expect(modeOf(join(base, "logs", "deploy"))).toBe(0o700);
-    expect(existsSync(join(job, "controller.log"))).toBe(false);
-    expect(readFileSync(join(job, "status.json"), "utf8")).toContain(
-      success ? "queued" : "launch-failed",
-    );
+    const { id, job } = scheduledJob();
+    const controller = join(job, "controller.plist");
+    expect(traceLines()).toEqual(["bootstrap", "gui/1000", controller]);
+    const plist = read(controller);
+    const log = join(base, "logs/deploy", `${id}.log`);
+    const label = `com.yaat.deploy.${id}`;
+    expectContains(plist, label, log, join(bin, "launchctl"), "--when-idle", base);
+    expect(modeOf(log)).toBe(0o600);
+    expect(modeOf(dirname(log))).toBe(0o700);
+    expectAbsent(join(job, "controller.log"));
+    expect(read(join(job, "status.json"))).toContain(success ? "queued" : "launch-failed");
   },
+  shellTest.timeout,
 );
 
 it.skipIf(process.platform !== "linux")(
   "schedules staged deploy logging only in the systemd journal",
+  shellTest,
   () => {
     executable(bin, "systemctl", '[ "$*" = "--user show-environment" ]');
     executable(bin, "systemd-run", 'printf "%s\\n" "$@" > "$TRACE"');
-    const args = ["deploy-deferred", "--when-idle", "--timeout", "600"];
-    expect(ok("yaat-service", args)).toContain("Scheduled safe deploy");
-    const [id] = readdirSync(join(root, ".yaat", "releases", "jobs"));
-    expect(traces().trimEnd().split("\n")).toEqual(
-      expect.arrayContaining([
-        `--unit=yaat-deploy-${id}`,
-        "--setenv=AGENT_TEAM_BASE_DIR",
-        join(root, "scripts", "deploy-deferred.sh"),
-        "--when-idle",
-        "600",
-        id,
-      ]),
+    expect(ok("yaat-service", deployArgs())).toContain("Scheduled safe deploy");
+    const { id } = scheduledJob();
+    const worker = join(root, "scripts/deploy-deferred.sh");
+    const flags = [`--unit=yaat-deploy-${id}`, "--setenv=AGENT_TEAM_BASE_DIR"];
+    expect(traceLines()).toEqual(
+      expect.arrayContaining([...flags, worker, "--when-idle", "600", id]),
     );
-    expect(existsSync(base)).toBe(false);
+    expectAbsent(base);
   },
 );
 
 it.skipIf(process.platform !== "darwin")(
   "records an early controller failure before unloading the LaunchAgent",
+  shellTest,
   () => {
     executable(bin, "launchctl", `printf '%s\\n' "$@" >> ${shellQuote(trace)}`);
-    ok("yaat-service", ["deploy-deferred", "--when-idle", "--timeout", "10"], {
-      YAAT_SERVICE_OS: "Darwin",
-    });
-    const jobs = join(root, ".yaat/releases/jobs");
-    const [id] = readdirSync(jobs);
-    const job = join(jobs, id);
-    const plist = spawnSync(
-      "/usr/bin/plutil",
-      ["-convert", "json", "-o", "-", join(job, "controller.plist")],
-      { encoding: "utf8" },
-    );
-    const {
-      ProgramArguments: [cmd, ...args],
-      EnvironmentVariables,
-    } = JSON.parse(plist.stdout) as {
+    ok("yaat-service", deployArgs("10"), { YAAT_SERVICE_OS: "Darwin" });
+    const { id, job } = scheduledJob();
+    const convert = ["-convert", "json", "-o", "-", join(job, "controller.plist")];
+    const plist = JSON.parse(execFileSync("/usr/bin/plutil", convert, { encoding: "utf8" })) as {
       ProgramArguments: [string, ...string[]];
-      EnvironmentVariables: Record<string, string>;
+      EnvironmentVariables: NodeJS.ProcessEnv;
     };
+    const [cmd, ...args] = plist.ProgramArguments;
     mkdirSync(join(base, "pi-agent-home")); // Force an early worker failure before the controller runs.
     const result = spawnSync(cmd, args, {
-      env: { HOME: home, ...EnvironmentVariables },
+      env: { HOME: home, ...plist.EnvironmentVariables },
       encoding: "utf8",
     });
     expect(result.status, result.stderr).toBe(0);
-    const calls = readFileSync(trace, "utf8");
+    const calls = read(trace);
     expect(calls).toContain(`bootout\ngui/1000/com.yaat.deploy.${id}`);
     expect(calls).not.toContain("kickstart");
-    expect(JSON.parse(readFileSync(join(job, "status.json"), "utf8"))).toMatchObject({
+    expect(JSON.parse(read(join(job, "status.json")))).toMatchObject({
       phase: "failed",
       error: "controller-failed",
     });
@@ -250,19 +217,21 @@ it.skipIf(process.platform !== "darwin")(
 
 const englishForArtifacts =
   "default to English unless you explicitly request another language for that content";
-const modeOf = (path: string) => statSync(path).mode & 0o777;
+function expectContains(text: string, ...parts: string[]) {
+  for (const part of parts) expect(text).toContain(part);
+}
 function expectAbsent(...paths: string[]) {
   for (const path of paths) expect(existsSync(path), path).toBe(false);
 }
-const installArgs = ["install", "--no-start", "--no-build", "--no-auth"];
+const installWithoutBuild = ["install", "--no-start", "--no-build"];
+const installArgs = [...installWithoutBuild, "--no-auth"];
 
-function install(os = "Linux") {
-  ok("yaat-service", installArgs, { YAAT_SERVICE_OS: os });
+function install(extraEnv?: NodeJS.ProcessEnv, cwd?: string) {
+  return ok("yaat-service", installArgs, extraEnv, cwd);
 }
 
 function stubBundle(dir = join(root, "dist")) {
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, "instance-layout-v1"), "");
+  seedFile(join(dir, "instance-layout-v1"), "");
   writeFileSync(
     join(dir, "server.js"),
     `console.log(JSON.stringify({
@@ -278,23 +247,19 @@ function stubBundle(dir = join(root, "dist")) {
 }
 
 function expectPins({ node, npm, pi }: ReturnType<typeof runtime>) {
-  const config = join(base, "config.toml");
-  expect(readFileSync(config, "utf8")).toContain(
+  const config = configAt();
+  expect(read(config)).toContain(
     `[runtime]\nnode = ${JSON.stringify(node)}\nnpm = ${JSON.stringify(npm)}\npi = ${JSON.stringify(pi)}\n`,
   );
   expect(modeOf(config)).toBe(0o600);
-  expect(existsSync(join(base, ".yaat-runtime-paths"))).toBe(false);
+  expectAbsent(join(base, ".yaat-runtime-paths"));
 }
 
 function start(args: string[] = [], extraEnv?: NodeJS.ProcessEnv, cwd?: string): unknown {
   return JSON.parse(ok("start-server", args, extraEnv, cwd));
 }
 
-function traces() {
-  return readFileSync(trace, "utf8");
-}
-
-describe.skipIf(process.platform === "win32")("setup-prereqs.sh", () => {
+unixSuite("setup-prereqs.sh", shellTest, () => {
   it("finds nvm in a minimal env without running npm, Pi, or installer commands during --check", () => {
     executable(bin, "node", "echo v24.1.0");
     const agentDir = join(home, ".pi", "agent");
@@ -307,11 +272,9 @@ describe.skipIf(process.platform === "win32")("setup-prereqs.sh", () => {
     for (const name of ["brew", "openssl", "python3", "pip3"]) {
       expect(output).toMatch(new RegExp(`\\[warn\\] ${name} .*\\(optional\\)`));
     }
-    expect(output).toContain(nvm.node);
-    expect(output).toContain(nvm.npm);
-    expect(output).toContain(nvm.pi);
+    expectContains(output, ...Object.values(nvm));
     expect(output).not.toContain("dummy-auth-token");
-    expect(readFileSync(join(agentDir, "auth.json"), "utf8")).toBe(auth);
+    expect(read(join(agentDir, "auth.json"))).toBe(auth);
     expectAbsent(trace, base);
   });
 
@@ -328,7 +291,7 @@ describe.skipIf(process.platform === "win32")("setup-prereqs.sh", () => {
       expect(result.status).toBe(1);
       expect(result.stdout).toContain(`[missing] ${diagnostic}`);
     }
-    expect(existsSync(trace)).toBe(false);
+    expectAbsent(trace);
   });
 
   it("does not install optional tooling when required macOS tools are available", () => {
@@ -339,20 +302,19 @@ describe.skipIf(process.platform === "win32")("setup-prereqs.sh", () => {
   });
 });
 
-describe.skipIf(process.platform === "win32")("yaat-service.sh and start-server.sh", () => {
+unixSuite("yaat-service.sh and start-server.sh", shellTest, () => {
   it.each(["Linux", "Darwin"])(
     "pins the verified runtime for %s without starting a service",
     (os) => {
-      install(os);
+      install({ YAAT_SERVICE_OS: os });
       expect(traces()).toBe("nvm-pi\n--version\n");
-      const pins = join(base, "config.toml");
+      const pins = configAt();
       expectPins(nvm);
       expect(readdirSync(base)).not.toContainEqual(expect.stringMatching(/^config\.toml\./));
       const service =
         os === "Linux" ? "units/agent-team-server.service" : "plists/com.yaat.server.plist";
-      const registration = readFileSync(join(scratch, service), "utf8");
-      expect(registration).toContain(base);
-      expect(registration).toContain("scripts/start-server.sh");
+      const registration = read(join(scratch, service));
+      expectContains(registration, base, "scripts/start-server.sh");
       expect(modeOf(base)).toBe(0o700);
       if (os === "Darwin") {
         const logs = join(base, "logs");
@@ -366,23 +328,14 @@ describe.skipIf(process.platform === "win32")("yaat-service.sh and start-server.
         expect(existsSync(join(base, "logs"))).toBe(false);
       }
 
-      const other = runtime(join(root, "other"), "v28.0.0", "other");
-      const unrelated = { PATH: `${join(root, "other")}:${bin}`, YAAT_PI_BIN: other.pi };
+      const other = alternateRuntime();
+      const unrelated = { PATH: prependPath(join(root, "other")), YAAT_PI_BIN: other.pi };
       expect(ok("setup-prereqs", ["--check"], unrelated)).toContain(nvm.pi);
       stubBundle();
-      expect(start([], unrelated)).toEqual({
-        args: [],
-        base,
-        cwd: root,
-        ...nvm,
-        pins,
-      });
-      install(os);
+      expect(start([], unrelated)).toEqual({ args: [], base, cwd: root, ...nvm, pins });
+      install({ YAAT_SERVICE_OS: os });
       expectPins(nvm);
-      ok("yaat-service", ["install", "--no-start", "--no-build"], {
-        ...unrelated,
-        YAAT_SERVICE_OS: os,
-      });
+      ok("yaat-service", installWithoutBuild, { ...unrelated, YAAT_SERVICE_OS: os });
       expectPins(other);
     },
   );
@@ -390,7 +343,7 @@ describe.skipIf(process.platform === "win32")("yaat-service.sh and start-server.
   it("preserves existing config comments and sections when re-pinning and tightens permissions", () => {
     const oldRuntime = runtime(join(root, 'résumé\\#" old'), "v26.3.0", "old");
     mkdirSync(join(base, "logs"), { recursive: true, mode: 0o755 });
-    const config = join(base, "config.toml");
+    const config = configAt();
     const prefix =
       '[user]\nname = """\n[runtime]\nnode = a decoy\n"""\n  [ "runtime" ] # operator note\n';
     const suffix = "\n[workspace]\narchive_after_days = 4 # keep me\n";
@@ -400,12 +353,9 @@ describe.skipIf(process.platform === "win32")("yaat-service.sh and start-server.
       suffix;
     writeFileSync(config, withPins(oldRuntime), { mode: 0o644 });
     stubBundle();
-    expect(start()).toMatchObject({
-      node: oldRuntime.node,
-      pi: oldRuntime.pi,
-    });
-    install("Darwin");
-    expect(readFileSync(config, "utf8")).toBe(withPins(nvm));
+    expect(start()).toMatchObject({ node: oldRuntime.node, pi: oldRuntime.pi });
+    install({ YAAT_SERVICE_OS: "Darwin" });
+    expect(read(config)).toBe(withPins(nvm));
     expect(modeOf(config)).toBe(0o600);
     expect(modeOf(join(base, "logs"))).toBe(0o700);
   });
@@ -423,10 +373,10 @@ describe.skipIf(process.platform === "win32")("yaat-service.sh and start-server.
       const flags = explicit ? ["--base-dir", instance] : [];
       const service = (args: string[]) => ok("yaat-service", [...args, ...flags], unselected);
       service(["init-config", "--dry-run"]);
-      expect(existsSync(instance)).toBe(false);
+      expectAbsent(instance);
       const output = service(["init-config"]);
-      const configFile = join(instance, "config.toml");
-      const generated = readFileSync(configFile, "utf8");
+      const configFile = configAt(instance);
+      const generated = read(configFile);
       const parsed = parse(generated);
       expect(parsed.auth).toHaveProperty("password");
       const auth = parsed.auth as { password: string; session_secret: string };
@@ -436,25 +386,20 @@ describe.skipIf(process.platform === "win32")("yaat-service.sh and start-server.
       expect(parsed).not.toHaveProperty("runtime");
       expect(generated).toContain('[user]\nlanguage = "简体中文"\n');
       expect(generated.split("[usage.pricing]")[1]).toBe(
-        readFileSync(join(root, "config.example.toml"), "utf8").split("[usage.pricing]")[1],
+        read(join(root, "config.example.toml")).split("[usage.pricing]")[1],
       );
-      for (const reminder of [
-        `[note] [user].language is set to "简体中文" in ${configFile}`,
-        "user-facing chat language only",
-        englishForArtifacts,
-      ])
-        expect(output).toContain(reminder);
+      const note = `[note] [user].language is set to "简体中文" in ${configFile}`;
+      expectContains(output, note, "user-facing chat language only", englishForArtifacts);
 
       const config = `# operator comment\n${generated}`;
       writeFileSync(configFile, config);
-      service(["init-config"]);
-      expect(readFileSync(configFile, "utf8")).toBe(config);
-      const args = ["install", "--no-start", "--no-build"];
-      service([...args, "--dry-run"]);
-      expect(readFileSync(configFile, "utf8")).toBe(config);
-      expect(existsSync(join(scratch, "units"))).toBe(false);
-      service(args);
-      const installed = readFileSync(configFile, "utf8");
+      for (const args of [["init-config"], [...installWithoutBuild, "--dry-run"]]) {
+        service(args);
+        expect(read(configFile)).toBe(config);
+      }
+      expectAbsent(join(scratch, "units"));
+      service(installWithoutBuild);
+      const installed = read(configFile);
       expect(installed).toContain("# operator comment\n");
       const { runtime: pins, ...remaining } = parse(installed);
       expect(remaining).toEqual(parsed);
@@ -464,7 +409,7 @@ describe.skipIf(process.platform === "win32")("yaat-service.sh and start-server.
       expect(modeOf(configFile)).toBe(0o600);
       expect(readdirSync(root).sort()).toEqual(["config.example.toml", "scripts"]);
       expect(readdirSync(home)).toEqual(explicit ? [] : [".yaat"]);
-      expect(readFileSync(join(scratch, "units/agent-team-server.service"), "utf8")).toContain(
+      expect(read(join(scratch, "units/agent-team-server.service"))).toContain(
         `AGENT_TEAM_BASE_DIR=${instance}`,
       );
 
@@ -476,19 +421,16 @@ describe.skipIf(process.platform === "win32")("yaat-service.sh and start-server.
         YAAT_PI_BIN: "/incorrect/pi",
       });
       expect(launched).toMatchObject({ ...configRuntime, base: instance, pins: configFile });
-      expect(readFileSync(configFile, "utf8")).toBe(installed);
+      expect(read(configFile)).toBe(installed);
     },
   );
 
   it("installs and launches the unauthenticated service in ~/.yaat without a base override", () => {
     const defaultEnv = { AGENT_TEAM_BASE_DIR: undefined };
     const instance = join(home, ".yaat");
-    ok("yaat-service", installArgs, defaultEnv);
+    install(defaultEnv);
     stubBundle();
-    expect(start([], defaultEnv)).toMatchObject({
-      base: instance,
-      pins: join(instance, "config.toml"),
-    });
+    expect(start([], defaultEnv)).toMatchObject({ base: instance, pins: configAt(instance) });
     expect(readdirSync(instance)).toEqual(["config.toml"]);
   });
 
@@ -499,18 +441,13 @@ describe.skipIf(process.platform === "win32")("yaat-service.sh and start-server.
     executable(bin, "python3", "exit 99");
     const migrator = join(root, "scripts/migrate-layout.mjs");
     writeFileSync(migrator, "console.log(JSON.stringify(process.argv.slice(1)));\n");
-    for (const [args, forwarded] of [
-      [
-        ["migrate-layout", "--check", ...options],
-        ["--check", ...options],
-      ],
-      [
-        [...options, "migrate-layout", "--apply"],
-        [...options, "--apply"],
-      ],
+    for (const args of [
+      ["migrate-layout", "--check", ...options],
+      [...options, "migrate-layout", "--apply"],
     ]) {
+      const forwarded = args.filter((arg) => arg !== "migrate-layout");
       const output = ok("yaat-service", args, {
-        PATH: `${dirname(nvm.node)}:${bin}`,
+        PATH: prependPath(dirname(nvm.node)),
         YAAT_NODE_BIN: "/invalid/service-pin",
       });
       expect(JSON.parse(output)).toEqual([migrator, ...forwarded]);
@@ -518,8 +455,7 @@ describe.skipIf(process.platform === "win32")("yaat-service.sh and start-server.
     rmSync(nvm.node);
     executable(bin, "node", "echo v24.1.0");
     const unsupported = run("yaat-service", ["migrate-layout", "--check", ...options]);
-    expect(unsupported.status).toBe(1);
-    expect(unsupported.stderr).toContain("migrate-layout requires Node.js >= 26");
+    expectFailure(unsupported, "migrate-layout requires Node.js >= 26");
     expectAbsent(base, trace);
   });
 
@@ -536,21 +472,18 @@ describe.skipIf(process.platform === "win32")("yaat-service.sh and start-server.
         ["deploy"],
         ["start"],
       ]) {
-        const result = run("yaat-service", args, osEnv);
-        expect(result.status).toBe(1);
-        expect(result.stderr).toContain(`legacy YAAT data at ${legacy}`);
-        expect(result.stderr).toContain("migrate-layout --check");
+        expectFailure(
+          run("yaat-service", args, osEnv),
+          `legacy YAAT data at ${legacy}`,
+          "migrate-layout --check",
+        );
       }
       expect(readdirSync(base)).toEqual(["pi-agent-home"]);
       expectAbsent(join(root, ".yaat"), trace);
       const launcher = run("start-server", ["--doctor"], osEnv);
       expect(launcher.stderr).toContain(legacy);
 
-      executable(
-        bin,
-        os === "Linux" ? "systemctl" : "launchctl",
-        'printf "%s\\n" "$@" >> "$TRACE"',
-      );
+      executable(bin, os === "Linux" ? "systemctl" : "launchctl", traceArgs);
       ok("yaat-service", ["status"], osEnv);
       ok("yaat-service", ["stop"], osEnv);
       expect(traces()).toContain(os === "Linux" ? "stop" : "bootout");
@@ -565,11 +498,13 @@ describe.skipIf(process.platform === "win32")("yaat-service.sh and start-server.
     const original = "[telemetry]\nenabled = true\n";
     writeFileSync(legacy, original);
     const result = run("yaat-service", ["init-config", "--base-dir", join(alias, ".yaat")]);
-    expect(result.status, result.stdout).toBe(1);
-    expect(result.stderr).toContain(legacy);
-    expect(result.stderr).toContain("migrate-layout --check");
-    expect(result.stderr).toContain("./scripts/yaat-service.sh migrate-layout --apply");
-    expect(readFileSync(legacy, "utf8")).toBe(original);
+    expectFailure(
+      result,
+      legacy,
+      "migrate-layout --check",
+      "./scripts/yaat-service.sh migrate-layout --apply",
+    );
+    expect(read(legacy)).toBe(original);
     expectAbsent(join(root, ".yaat"), trace);
   });
 
@@ -577,14 +512,14 @@ describe.skipIf(process.platform === "win32")("yaat-service.sh and start-server.
     mkdirSync(join(root, ".agent-team", "releases"), { recursive: true });
     const result = run("yaat-service", ["doctor"]);
     expect(result.stderr).toContain(join(root, ".agent-team", "releases"));
-    expect(existsSync(base)).toBe(false);
+    expectAbsent(base);
   });
 
   it("checks only the selected build's marker, including for offline doctor", () => {
     stubBundle();
     rmSync(join(root, "dist", "instance-layout-v1"));
     expect(run("start-server", ["--doctor"]).stderr).toContain("npm run build");
-    const releases = join(root, ".yaat", "releases");
+    const releases = releasesDir();
     const current = join(releases, "gen-fixture");
     stubBundle(current);
     symlinkSync("gen-fixture", join(releases, "current"));
@@ -595,96 +530,55 @@ describe.skipIf(process.platform === "win32")("yaat-service.sh and start-server.
 
   it("does not run Pi or write pins in a service install dry-run", () => {
     const output = ok("yaat-service", ["install", "--dry-run", "--no-start"]);
-    expect(output).toContain("pin runtime");
-    expect(output).toContain(nvm.node);
-    expect(output).toContain("run build");
+    expectContains(output, "pin runtime", nvm.node, "run build");
     expectAbsent(base, trace);
   });
 
-  const missingLanguage = (name: string, toml: string) => ({ name, toml, expectReminder: true });
-  const configuredLanguage = (name: string, toml: string) => ({
-    name,
-    toml,
-    expectReminder: false,
-  });
   it.each([
-    missingLanguage("missing [user] section", "[server]\n[workspace]\narchive_after_days = 14\n"),
-    missingLanguage(
-      "commented out language and [user] header",
-      '# [user]\n# language = "简体中文"\n[user]\n# language = "English"\nname = "You"\n',
-    ),
-    missingLanguage("whitespace-only language", '[user]\nlanguage = "   " # blank\n'),
-    missingLanguage(
-      "language in a separate section or subtable",
+    [true, "[server]\n[workspace]\narchive_after_days = 14\n"],
+    [true, '# [user]\n# language = "简体中文"\n[user]\n# language = "English"\nname = "You"\n'],
+    [true, '[user]\nlanguage = "   " # blank\n'],
+    [
+      true,
       '[other]\nlanguage = "English"\n[user]\nname = "You"\n[user.profile]\nlanguage = "English"\n',
-    ),
-    missingLanguage(
-      "multiline string containing [user] and language",
-      '[workspace]\ndescription = """\n[user]\nlanguage = "English"\n"""\n',
-    ),
-    missingLanguage(
-      "escaped Unicode BOM whitespace-only language",
-      '[user]\nlanguage = "\\uFEFF"\n',
-    ),
-    configuredLanguage(
-      "language configured in [user] with inline comment and whitespace",
-      '  [ user ] # user settings\n  language = "English" # chat language\n',
-    ),
-    configuredLanguage("language configured via inline table", 'user = { language = "English" }\n'),
-    configuredLanguage(
-      "language configured via multiline string",
-      '[user]\nlanguage = """English"""\n',
-    ),
-    configuredLanguage(
-      "language configured as top-level dotted key",
-      "user.language = '简体中文' # chat language\n",
-    ),
-  ])(
-    "reminds about missing [user].language on existing config during install ($name)",
-    ({ toml, expectReminder }) => {
-      mkdirSync(base, { recursive: true });
-      const configPath = join(base, "config.toml");
-      writeFileSync(configPath, toml);
-      function checkReminder(output: string) {
-        if (expectReminder)
-          expect(output).toContain(`[note] [user].language is not set in ${configPath}`);
-        else expect(output).not.toContain("[user].language");
-      }
-      const bashFallbackOutput = ok("yaat-service", installArgs);
-      checkReminder(bashFallbackOutput);
-      if (expectReminder) {
-        expect(bashFallbackOutput).toContain("defaults to model choice");
-        expect(bashFallbackOutput).toContain(englishForArtifacts);
-      }
+    ],
+    [true, '[workspace]\ndescription = """\n[user]\nlanguage = "English"\n"""\n'],
+    [true, '[user]\nlanguage = "\\uFEFF"\n'],
+    [false, '  [ user ] # user settings\n  language = "English" # chat language\n'],
+    [false, 'user = { language = "English" }\n'],
+    [false, '[user]\nlanguage = """English"""\n'],
+    [false, "user.language = '简体中文' # chat language\n"],
+  ] as const)("prints the install language reminder: %s for TOML %j", (expectReminder, toml) => {
+    const configPath = seedFile(configAt(), toml);
+    function checkReminder(output: string) {
+      if (expectReminder)
+        expect(output).toContain(`[note] [user].language is not set in ${configPath}`);
+      else expect(output).not.toContain("[user].language");
+    }
+    const bashFallbackOutput = install();
+    checkReminder(bashFallbackOutput);
+    if (expectReminder) {
+      expectContains(bashFallbackOutput, "defaults to model choice", englishForArtifacts);
+    }
 
-      // Exercise the python3 tomllib inspection path when available.
-      const systemPython = ["/usr/bin/python3", "/usr/local/bin/python3"].find((p) =>
-        existsSync(p),
-      );
-      if (
-        systemPython &&
-        spawnSync(systemPython, ["-c", "import tomllib"], { encoding: "utf8" }).status === 0
-      ) {
-        const pyDir = join(root, "pybin");
-        mkdirSync(pyDir, { recursive: true });
-        symlinkSync(systemPython, join(pyDir, "python3"));
-        checkReminder(ok("yaat-service", installArgs, { PATH: `${pyDir}:${bin}` }));
-      }
+    // Exercise the python3 tomllib inspection path when available.
+    const python = ["/usr/bin/python3", "/usr/local/bin/python3"].find(existsSync);
+    if (python && spawnSync(python, ["-c", "import tomllib"]).status === 0) {
+      const pyDir = join(root, "pybin");
+      link(python, join(pyDir, "python3"));
+      checkReminder(install({ PATH: prependPath(pyDir) }));
+    }
 
-      // Exercise the @iarna/toml inspection path too.
-      const tomlModule = resolve(__dirname, "../../../node_modules/@iarna/toml");
-      if (existsSync(tomlModule)) {
-        mkdirSync(join(root, "node_modules/@iarna"), { recursive: true });
-        symlinkSync(tomlModule, join(root, "node_modules/@iarna/toml"));
-        checkReminder(ok("yaat-service", installArgs));
-      }
-    },
-  );
+    // Exercise the @iarna/toml inspection path too.
+    const tomlModule = resolve(__dirname, "../../../node_modules/@iarna/toml");
+    if (existsSync(tomlModule)) {
+      link(tomlModule, join(root, "node_modules/@iarna/toml"));
+      checkReminder(install());
+    }
+  });
 
   it("forwards --doctor --json even if config and Pi are missing and does not write", () => {
-    const brokenBundle = run("start-server", ["--doctor"]);
-    expect(brokenBundle.status).toBe(1);
-    expect(brokenBundle.stderr).toContain("dist/server.js not found");
+    expectFailure(run("start-server", ["--doctor"]), "dist/server.js not found");
     rmSync(nvm.pi);
     stubBundle();
     const diagnostic: unknown = start(["--doctor", "--json"]);
@@ -692,19 +586,17 @@ describe.skipIf(process.platform === "win32")("yaat-service.sh and start-server.
     expect(JSON.parse(ok("yaat-service", ["doctor", "--json", "--base-dir", base]))).toEqual(
       diagnostic,
     );
-    const regular = run("start-server", []);
-    expect(regular.status).toBe(1);
-    expect(regular.stderr).toContain("config.toml not found");
+    expectFailure(run("start-server", []), "config.toml not found");
     expectAbsent(trace, base);
   });
 
   it("does not fall back to unrelated Pi or Node if a service pin disappears", () => {
     install();
     stubBundle();
-    const other = runtime(join(root, "other"), "v28.0.0", "other");
-    const unrelated = { PATH: `${join(root, "other")}:${bin}` };
+    const other = alternateRuntime();
+    const unrelated = { PATH: prependPath(join(root, "other")) };
     rmSync(nvm.pi);
-    const expected = { pi: nvm.pi, pins: join(base, "config.toml") };
+    const expected = { pi: nvm.pi, pins: configAt() };
     expect(start([], unrelated)).toMatchObject(expected);
     expect(start(["--doctor"], unrelated)).toMatchObject(expected);
     expect(run("setup-prereqs", ["--check"], unrelated).status).toBe(1);
@@ -718,20 +610,18 @@ describe.skipIf(process.platform === "win32")("yaat-service.sh and start-server.
   it("rejects malformed pins without evaluating their contents", () => {
     install();
     stubBundle();
-    const pins = join(base, "config.toml");
+    const pins = configAt();
     writeFileSync(
       pins,
       `[runtime]\nnode = '$(printf evaluated >> "$TRACE")'\nnpm = '${nvm.npm}'\npi = '${nvm.pi}'\n`,
     );
     const previousTrace = traces();
-    const result = run("start-server", ["--doctor"]);
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain(`invalid runtime pins in ${pins}`);
+    expectFailure(run("start-server", ["--doctor"]), `invalid runtime pins in ${pins}`);
     expect(traces()).toBe(previousTrace);
   });
 });
 
-describe.skipIf(process.platform === "win32")("runtime-paths.sh version managers", () => {
+unixSuite("runtime-paths.sh version managers", shellTest, () => {
   it.each(["directory", "files"])(
     "pins fnm's version bin instead of multishell %s links",
     (links) => {
@@ -739,43 +629,30 @@ describe.skipIf(process.platform === "win32")("runtime-paths.sh version managers
       const fnm = runtime(join(installation, "bin"), "v26.3.0", "fnm");
       const multishell = join(root, "fnm_multishells", "transient");
       const shellBin = join(multishell, "bin");
-      mkdirSync(join(root, "fnm_multishells"));
-      if (links === "directory") {
-        symlinkSync(installation, multishell);
-      } else {
-        mkdirSync(shellBin, { recursive: true });
-        for (const [name, target] of Object.entries(fnm)) symlinkSync(target, join(shellBin, name));
-      }
+      if (links === "directory") link(installation, multishell);
+      else for (const [name, target] of Object.entries(fnm)) link(target, join(shellBin, name));
 
-      const active = { PATH: `${shellBin}:${bin}`, FNM_MULTISHELL_PATH: multishell };
-      ok(
-        "yaat-service",
-        installArgs,
-        links === "files" ? { ...active, YAAT_NODE_BIN: join(shellBin, "node") } : active,
-      );
+      const active = { PATH: prependPath(shellBin), FNM_MULTISHELL_PATH: multishell };
+      install(links === "files" ? { ...active, YAAT_NODE_BIN: join(shellBin, "node") } : active);
       expectPins(fnm);
       rmSync(multishell, { recursive: true });
       stubBundle();
-      const actual: unknown = start([], undefined, home);
-      expect(actual).toMatchObject({ node: fnm.node, pi: fnm.pi });
+      expect(start([], undefined, home)).toMatchObject({ node: fnm.node, pi: fnm.pi });
     },
   );
 
   it("resolves only discovered mise shims in the install repo and pins their physical bins", () => {
     const data = join(home, "custom mise data");
     const shims = join(data, "shims");
-    mkdirSync(shims, { recursive: true });
     const mise = runtime(join(data, "installs/node/26.3.0/bin"), "v26.3.0", "mise");
     rmSync(mise.npm);
     rmSync(mise.pi);
     const npmDir = join(data, "npm", "bin");
     const piDir = join(data, "pi", "bin");
-    mkdirSync(npmDir, { recursive: true });
-    mkdirSync(piDir, { recursive: true });
     executable(npmDir, "npm-cli.js", 'printf "%s\\n" "$PWD" "$(command -v node)" "$@" >> "$TRACE"');
     const npm = join(npmDir, "npm");
     symlinkSync("npm-cli.js", npm);
-    const pi = executable(piDir, "pi", 'printf "%s\\n" "$@" >> "$TRACE"');
+    const pi = executable(piDir, "pi", traceArgs);
     const nodeAlias = join(data, "installs/node/latest");
     symlinkSync("26.3.0", nodeAlias);
     for (const name of ["node", "npm", "pi"]) {
@@ -792,43 +669,32 @@ case "$2" in
   pi) echo ${shellQuote(pi)} ;;
 esac`,
     );
-    const active = { PATH: `${shims}:${bin}`, MISE_DATA_DIR: data };
+    const active = { PATH: prependPath(shims), MISE_DATA_DIR: data };
     const checked = ok("setup-prereqs", ["--check"], active, home);
-    for (const binary of [mise.node, npm, pi]) expect(checked).toContain(binary);
+    expectContains(checked, mise.node, npm, pi);
     expect(traces()).toBe(`${root}:node\n${root}:npm\n${root}:pi\n`);
     writeFileSync(trace, "");
 
     ok("yaat-service", ["install-deps"], active, home);
-    expect(traces().trimEnd().split("\n")).toEqual([
-      `${root}:node`,
-      `${root}:npm`,
-      root,
-      mise.node,
-      "install",
-      "--global=false",
-      "--location=project",
-      "--prefix",
-      root,
-    ]);
+    const resolved = [`${root}:node`, `${root}:npm`];
+    expect(traceLines()).toEqual([...resolved, root, mise.node, ...localNpmInstallArgs()]);
     expectAbsent(base, join(scratch, "units"), join(scratch, "plists"));
     writeFileSync(trace, "");
 
-    ok("yaat-service", installArgs, active, home);
+    install(active, home);
     expectPins({ node: mise.node, npm, pi });
     const installTrace = `${root}:node\n${root}:npm\n${root}:pi\n--version\n`;
     expect(traces()).toBe(installTrace);
     stubBundle();
-    const actual: unknown = start([], active, home);
-    expect(actual).toMatchObject({ node: mise.node, pi });
+    expect(start([], active, home)).toMatchObject({ node: mise.node, pi });
     expect(traces()).toBe(installTrace);
   });
 
   it("does not pin a mise response that still points to a shim", () => {
     const shims = join(home, ".local/share/mise/shims");
-    mkdirSync(shims, { recursive: true });
     const shim = executable(shims, "node", 'printf "%s\\n" shim >> "$TRACE"; echo v26.9.0');
     executable(bin, "mise", `echo ${shellQuote(shim)}`);
-    ok("yaat-service", installArgs, { PATH: `${shims}:${bin}` });
+    install({ PATH: prependPath(shims) });
     expectPins(nvm);
     expect(traces()).not.toContain("shim");
   });
@@ -840,46 +706,31 @@ esac`,
     rmSync(join(home, ".nvm"), { recursive: true });
     const installed = runtime(join(home, dir), "v26.3.0", manager);
     expect(ok("setup-prereqs", ["--check"])).toContain(installed.node);
-    expect(existsSync(trace)).toBe(false);
-    ok("yaat-service", installArgs);
+    expectAbsent(trace);
+    install();
     expectPins(installed);
   });
 });
 
-describe.skipIf(process.platform === "win32")("yaat-service.sh install-deps", () => {
+unixSuite("yaat-service.sh install-deps", shellTest, () => {
   it("uses the requested instance pins instead of the caller's runtime without changing the instance", () => {
     const instance = join(home, "installed instance");
     ok("yaat-service", [...installArgs, "--base-dir", instance]);
-    const configPath = join(instance, "config.toml");
-    const config = readFileSync(configPath, "utf8");
-    const other = join(root, "other");
-    const otherRuntime = runtime(other, "v28.0.0", "other");
+    const configPath = configAt(instance);
+    const config = read(configPath);
+    const other = alternateRuntime();
     rmSync(nvm.pi);
     writeFileSync(trace, "");
 
-    ok(
-      "yaat-service",
-      ["install-deps", "--base-dir", instance],
-      {
-        PATH: `${other}:${bin}`,
-        YAAT_NODE_BIN: otherRuntime.node,
-        YAAT_NPM_BIN: otherRuntime.npm,
-      },
-      home,
-    );
-    expect(traces().trimEnd().split("\n")).toEqual([
-      "nvm-npm",
-      "install",
-      "--global=false",
-      "--location=project",
-      "--prefix",
-      root,
-      nvm.node,
-      nvm.pi,
-    ]);
-    expect(readFileSync(configPath, "utf8")).toBe(config);
-    expect(existsSync(join(instance, ".yaat-runtime-paths"))).toBe(false);
-    expect(existsSync(base)).toBe(false);
+    const caller = {
+      PATH: prependPath(dirname(other.node)),
+      YAAT_NODE_BIN: other.node,
+      YAAT_NPM_BIN: other.npm,
+    };
+    ok("yaat-service", ["install-deps", "--base-dir", instance], caller, home);
+    expect(traceLines()).toEqual(["nvm-npm", ...localNpmInstallArgs(), nvm.node, nvm.pi]);
+    expect(read(configPath)).toBe(config);
+    expectAbsent(join(instance, ".yaat-runtime-paths"), base);
   });
 
   it("prints the local install command without invoking npm or creating instance files in dry-run", () => {
@@ -891,22 +742,20 @@ describe.skipIf(process.platform === "win32")("yaat-service.sh install-deps", ()
   });
 });
 
-describe.skipIf(process.platform === "win32")("deploy-deferred.sh", () => {
+unixSuite("deploy-deferred.sh", shellTest, () => {
   it("uses the installed runtime for deploys from a different PATH", () => {
     install();
-    const otherDir = join(root, "other");
-    runtime(otherDir, "v28.0.0", "other");
-    const unrelated = { PATH: `${otherDir}:${bin}` };
+    const other = alternateRuntime();
+    const unrelated = { PATH: prependPath(dirname(other.node)) };
     executable(bin, "systemctl", 'printf "%s\\n" "systemctl $*" >> "$TRACE"');
-    executable(bin, "systemd-run", 'printf "%s\\n" "$@" >> "$TRACE"');
+    executable(bin, "systemd-run", traceArgs);
     ok("yaat-service", ["deploy", "--verify", "--wait", "0"], unrelated);
     expect(traces()).toContain(`nvm-npm\nrun\ncheck\n${nvm.node}\n${nvm.pi}\n`);
     expect(traces()).toContain("systemctl --user restart agent-team-server.service");
     rmSync(nvm.pi);
     ok("yaat-service", ["deploy-deferred", "0"], unrelated);
-    expect(traces()).toContain("--setenv=AGENT_TEAM_BASE_DIR");
-    expect(traces()).toContain("--setenv=YAAT_NODE_BIN");
-    expect(traces()).toContain("--setenv=YAAT_PI_BIN");
+    for (const key of ["AGENT_TEAM_BASE_DIR", "YAAT_NODE_BIN", "YAAT_PI_BIN"])
+      expect(traces()).toContain(`--setenv=${key}`);
     expect(traces()).toContain(join(root, "scripts", "deploy-deferred.sh"));
 
     writeFileSync(trace, "");
@@ -915,11 +764,11 @@ describe.skipIf(process.platform === "win32")("deploy-deferred.sh", () => {
       YAAT_DEPLOY_RESTART_CMD: 'printf "%s\\n" "fake restart" >> "$TRACE"',
     });
     expect(traces()).toBe(`nvm-npm\nrun\nbuild\n${nvm.node}\n${nvm.pi}\nfake restart\ncurl\n`);
-    expect(readFileSync(env.YAAT_DEPLOY_LOG!, "utf8")).toContain("health check ok");
+    expect(read(env.YAAT_DEPLOY_LOG!)).toContain("health check ok");
     expect(modeOf(join(root, ".yaat"))).toBe(0o700);
     expect(modeOf(join(root, ".yaat", "deploy.lock"))).toBe(0o600);
     ok("deploy-deferred", ["0"], { YAAT_DEPLOY_LOG: undefined, YAAT_DEPLOY_RESTART_CMD: ":" });
-    expect(readFileSync(join(base, "logs", "deploy.log"), "utf8")).toContain("health check ok");
+    expect(read(join(base, "logs", "deploy.log"))).toContain("health check ok");
     expect(modeOf(join(base, "logs", "deploy.log"))).toBe(0o600);
   });
 });

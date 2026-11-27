@@ -26,6 +26,7 @@ import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspac
 import { setupProjects, tick } from "./projectHarness";
 import { createTaskAndStartWorker } from "./helpers/project-worker";
 import { deferred } from "./helpers/async";
+import { writeJsonl } from "./helpers/subagent-artifacts";
 
 const objective = "core/modules";
 const callId = "worker-tool-call-1";
@@ -133,6 +134,7 @@ async function reportFixture() {
     journal,
     firstReport,
     storedLeadMessage,
+    storedWorkspace: (w: Workspace) => loadAll(f.base).find((state) => state.id === w.id)!,
     restart,
     call,
     finish,
@@ -368,25 +370,20 @@ describe("Report outbox crash boundaries", () => {
       before.removeLeadAgent(oldAgent);
       if (evidence === "received") {
         const timestamp = new Date().toISOString();
-        fs.writeFileSync(
-          file,
-          [
-            { type: "session", id, cwd: before.lead.cwd },
-            {
-              type: "message",
-              id: "entry",
-              parentId: null,
-              message: {
-                role: "user",
-                content: formatReportMarker(report.reportId),
-                timestamp: Date.now(),
-              },
-              timestamp,
+        writeJsonl(file, [
+          { type: "session", id, cwd: before.lead.cwd },
+          {
+            type: "message",
+            id: "entry",
+            parentId: null,
+            message: {
+              role: "user",
+              content: formatReportMarker(report.reportId),
+              timestamp: Date.now(),
             },
-          ]
-            .map((row) => JSON.stringify(row))
-            .join("\n") + "\n",
-        );
+            timestamp,
+          },
+        ]);
       } else if (evidence === "rejected") {
         receipt.resolve({ disposition: "rejected", retryable: true });
         await vi.waitFor(() => expect(f.firstReport().leadDelivery.state).toBe("enqueued"));
@@ -519,9 +516,9 @@ describe("Report outbox crash boundaries", () => {
     hook?.mockRestore();
     expect(f.storedLeadMessage(msg.id)?.status).toBe("dispatching");
     expect(f.firstReport().leadDelivery.state).toBe(window === "5a" ? "enqueued" : "dispatching");
-    expect(
-      loadAll(f.base).find((state) => state.id === next.lead.id)?.agents[0].session.sessionId,
-    ).toBe("allocated-first-session-id");
+    expect(f.storedWorkspace(next.lead)?.agents[0].session.sessionId).toBe(
+      "allocated-first-session-id",
+    );
     const recovered = f.restart();
     const found = window === "5b";
     const probe = vi.fn(() => {
@@ -596,31 +593,26 @@ export default (pi) => {
           const msg = state.messages!.find((message) => message.id === report.leadMessageId)!;
           msg.status = "dispatching";
           msg.dispatchAttempt = attempt(msg.queuedEnvelope!);
-          fs.writeFileSync(
-            file,
-            [
-              {
-                type: "session",
-                version: 3,
-                id: agent.sessionId,
-                timestamp,
-                cwd: staged.lead.normalizedCwd,
+          writeJsonl(file, [
+            {
+              type: "session",
+              version: 3,
+              id: agent.sessionId,
+              timestamp,
+              cwd: staged.lead.normalizedCwd,
+            },
+            {
+              type: "message",
+              id: "first-leaf",
+              parentId: null,
+              timestamp,
+              message: {
+                role: "user",
+                content: [{ type: "text", text: formatReportMarker(report.reportId) }],
+                timestamp: Date.now(),
               },
-              {
-                type: "message",
-                id: "first-leaf",
-                parentId: null,
-                timestamp,
-                message: {
-                  role: "user",
-                  content: [{ type: "text", text: formatReportMarker(report.reportId) }],
-                  timestamp: Date.now(),
-                },
-              },
-            ]
-              .map((row) => JSON.stringify(row))
-              .join("\n") + "\n",
-          );
+            },
+          ]);
         }
         saveWorkspace(f.base, state);
         if (!positive) {
@@ -645,7 +637,7 @@ export default (pi) => {
           expect(fs.readFileSync(count, "utf8")).toBe("handled\n");
           await pi.dispose();
         }
-        const before = loadAll(f.base).find((row) => row.id === staged.lead.id)!;
+        const before = f.storedWorkspace(staged.lead);
         const sessionBefore = before.agents[0].session;
         expect(sessionBefore.sessionId).toBeTruthy();
         expect(sessionBefore.hasConfirmedTurns).toBe(false);
@@ -656,9 +648,7 @@ export default (pi) => {
         await server.listening;
         expect(send).not.toHaveBeenCalled();
         send.mockRestore();
-        const recovered = (
-          server as unknown as { workspaces: Map<string, Workspace> }
-        ).workspaces.get(staged.lead.id)!;
+        const recovered = server["workspaces"].get(staged.lead.id)!;
         const pi = recovered.resolveAgent()!.session as PiSession;
         expect(pi.sessionId).toBe(sessionBefore.sessionId);
         expect(f.firstReport().leadDelivery.state).toBe(
@@ -673,8 +663,7 @@ export default (pi) => {
             sessionFile: path.join(sessions, "first.jsonl"),
           });
           expect(pi.getState().expectedLeafAnchorId).toBeTruthy();
-          const confirmed = loadAll(f.base).find((row) => row.id === recovered.id)!.agents[0]
-            .session;
+          const confirmed = f.storedWorkspace(recovered).agents[0].session;
           expect(confirmed).toMatchObject({
             hasConfirmedTurns: true,
             expectedLeafAnchorId: pi.getState().expectedLeafAnchorId,
@@ -724,9 +713,8 @@ export default (pi) => {
     const pending = state.messages!.find((m) => m.status === "dispatching")!;
     pending.queuedEnvelope!.attachmentIds = ["same.png"];
     const extensionHistory = path.join(f.base, "extension-input.jsonl");
-    fs.writeFileSync(
-      extensionHistory,
-      JSON.stringify({
+    writeJsonl(extensionHistory, [
+      {
         type: "message",
         message: {
           role: "user",
@@ -735,8 +723,8 @@ export default (pi) => {
             { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" },
           ],
         },
-      }) + "\n",
-    );
+      },
+    ]);
     const leadSession = state.agents[0].session;
     leadSession.sessionFile = extensionHistory;
     saveWorkspace(f.base, state);

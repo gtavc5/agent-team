@@ -10,14 +10,16 @@ import { loadCachedCommands, saveCachedCommands } from "../../src/workspace/stat
 
 const baseDir = () => testDirectory("config-test-");
 const configDir = (input: TomlTable | string = "") => writeConfig(baseDir(), input);
+const telemetryDefaults = { enabled: false, retention_days: 30 };
 const config = (input?: TomlTable | string) => loadConfig(configDir(input));
+const withPricing = (pricing: TomlTable) =>
+  loadConfig(writePricing(baseDir(), pricing)).usage.pricing;
 
 it.each<TomlTable>([{}, { enabled: true, retention_days: 365 }, { retention_days: 1 }])(
   "reads telemetry with defaults (%j)",
   (telemetry) =>
     expect(config({ telemetry }).telemetry).toEqual({
-      enabled: false,
-      retention_days: 30,
+      ...telemetryDefaults,
       ...telemetry,
     }),
 );
@@ -39,7 +41,7 @@ describe("loadConfig", () => {
       cursor: { api_key: "legacy-key" },
     });
     for (const key of ["accounts", "cursor"]) expect(legacy).not.toHaveProperty(key);
-    expect(legacy.telemetry).toEqual({ enabled: false, retention_days: 30 });
+    expect(legacy.telemetry).toEqual(telemetryDefaults);
     expect(legacy.workspace.archive_after_days).toBe(14);
     expect(legacy.auth).toBeNull();
     expect(legacy.projects).toEqual({});
@@ -52,10 +54,9 @@ describe("loadConfig", () => {
   });
 
   it("reports the provider migration without exposing the section name or credentials", () => {
-    const d = configDir(
-      '[providers.sensitive-name]\napi_key = "private-test-token"\nbase_url = "https://secret.example"\n',
-    );
-    expect(() => loadConfig(d)).toThrow(
+    const legacy =
+      '[providers.sensitive-name]\napi_key = "private-test-token"\nbase_url = "https://secret.example"\n';
+    expect(() => config(legacy)).toThrow(
       /^\[providers\.\*\] is no longer supported\. Migrate custom Pi providers to ~\/\.pi\/agent\/models\.json and remove the \[providers\.\*\] tables from config\.toml\.$/,
     );
   });
@@ -154,7 +155,7 @@ describe("usage pricing config", () => {
 
   it("accepts both optional pricing tables", () => {
     const pricing = { schedules: [schedule], receipts: [receipt] };
-    expect(loadConfig(writePricing(baseDir(), pricing)).usage.pricing).toEqual(pricing);
+    expect(withPricing(pricing)).toEqual(pricing);
   });
 
   it.each([
@@ -184,15 +185,12 @@ describe("usage pricing config", () => {
       table === "schedules" ? { ...schedule } : { ...receipt };
     if (value === undefined) delete row[key];
     else row[key] = value;
-    const d = writePricing(baseDir(), { [table]: [row] });
-    expect(() => loadConfig(d)).toThrow(`${table}.0.${key}`);
+    expect(() => withPricing({ [table]: [row] })).toThrow(`${table}.0.${key}`);
   });
 
   it("prices each example rate identically from the full file or reusable EOF block", () => {
-    const example = fs.readFileSync(
-      path.resolve(__dirname, "../../../config.example.toml"),
-      "utf8",
-    );
+    const exampleFile = path.resolve(__dirname, "../../../config.example.toml");
+    const example = fs.readFileSync(exampleFile, "utf8");
     const pricing = loadUsagePricing(configDir(example.slice(example.indexOf("[usage.pricing]"))));
     expect(config(example).usage.pricing.schedules).toEqual(pricing.schedules);
     const rows = [

@@ -4,9 +4,11 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { fireEvent } from "@testing-library/react";
 import * as board from "../src/project/board";
 import type { Project, Workspace } from "../src/state/useServer";
+import { agent, message, newMessageFrame, objective } from "./helpers/fixtures";
 import {
   bootProjectApp as boot,
   cliceProject,
+  cliceSessions,
   frame,
   repoSession,
   resetProjectApp,
@@ -25,36 +27,21 @@ const ws = (id: string, fields?: Partial<Workspace>) => repoSession(id, NOW, fie
 const project = (over: Partial<Project> = {}) =>
   cliceProject(NOW, {
     objectives: [
-      {
-        id: "core/modules",
-        area: "core",
+      objective("core/modules", {
         title: "C++20 modules",
         goal: "Serve modules",
-        status: "active",
         priority: "high",
-        dependsOn: [],
-        tasks: [],
-        decisions: [],
-        sessions: [],
         updatedAt: NOW,
-      },
+      }),
     ],
     ...over,
   });
 
-const lead = ws("lead", {
-  name: "clice · lead",
-  cwd: "/repo/clice",
-  projectLink: { projectId: "p1", role: "lead" },
-  lastMessageAt: NOW - 4000,
-  agents: [{ id: "a-lead", name: "Lead", model: "m", avatar: "L", color: "#fff", isDefault: true }],
-});
-const worker = ws("w1", {
-  name: "modules",
-  cwd: "/wt/clice-modules",
-  projectLink: { projectId: "p1", role: "worker" },
-  lastMessageAt: NOW - 3000,
-});
+const { lead: leadSession, worker } = cliceSessions(NOW);
+const lead = {
+  ...leadSession,
+  agents: [agent("a-lead", { name: "Lead", model: "m", avatar: "L", color: "#fff" })],
+};
 
 const textarea = () => document.querySelector("textarea") as HTMLTextAreaElement;
 const type = (text: string) => fireEvent.change(textarea(), { target: { value: text } });
@@ -109,32 +96,16 @@ describe("stream frames", () => {
     const busy = ws("other", {
       name: "other",
       lastMessageAt: NOW - 2000,
-      agents: [
-        {
-          id: "a1",
-          name: "coder",
-          model: "m",
-          avatar: "C",
-          color: "#fff",
-          isDefault: true,
-          busy: true,
-        },
-      ],
+      agents: [agent("a1", { name: "coder", model: "m", avatar: "C", color: "#fff", busy: true })],
     });
     // The board is open from the lead while another workspace streams.
     const { recv } = boot([lead, worker, busy], [project()], "lead");
-    recv({
-      type: "new_message",
-      workspaceId: "other",
-      message: {
-        id: "m1",
-        kind: "agent",
-        agentId: "a1",
-        content: "",
-        timestamp: NOW,
-        status: "streaming",
-      },
-    });
+    recv(
+      newMessageFrame(
+        "other",
+        message("m1", { agentId: "a1", timestamp: NOW, status: "streaming" }),
+      ),
+    );
     openBoard();
     frame();
     const areas = vi.mocked(board.areaCounts);
@@ -209,18 +180,9 @@ describe("the board over a session", () => {
     const marks = () => sock.frames().filter((f) => f.type === "mark_seen");
     openBoard();
     sock.sent = [];
-    recv({
-      type: "new_message",
-      workspaceId: "lead",
-      message: {
-        id: "n1",
-        kind: "agent",
-        agentId: "a-lead",
-        content: "x",
-        timestamp: NOW,
-        status: "done",
-      },
-    });
+    recv(
+      newMessageFrame("lead", message("n1", { agentId: "a-lead", content: "x", timestamp: NOW })),
+    );
     expect(marks()).toEqual([]);
   });
 });

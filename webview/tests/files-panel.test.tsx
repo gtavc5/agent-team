@@ -15,6 +15,7 @@ import { FileOpenContext, linkFileRef, parseFileRef, splitFileRef } from "../src
 import { MdBlock } from "../src/chat/markdown";
 import type { Workspace } from "../src/state/useServer";
 import { deferred } from "./helpers/deferred";
+import { flushEffects, selectCode } from "./helpers/appTestKit";
 
 function stubFileViews(
   find: (path: string) => FileView | { error: string; status: number } | undefined,
@@ -75,34 +76,24 @@ describe("parseFileRef", () => {
     expect(parseFileRef("src\\a.ts:12")).toEqual({ path: "src\\a.ts", line: 12 });
   });
 
-  it("does not take code or prose for a file", () => {
-    // An extension alone (".cpp") names a kind of file, not one.
-    for (const s of [
-      "ws.send",
-      "true/false",
-      "npm run build",
-      "https://x.com/a.ts",
-      "",
-      ".cpp",
-      ".cfg",
-    ]) {
-      expect(parseFileRef(s), s).toBeNull();
-    }
-  });
-
-  it("does not take commands, routes, patterns, escapes, or sites for a file", () => {
-    for (const s of [
-      "/compact",
-      "/model",
-      "/\\d+/",
-      "src/*.ts",
-      "foo\\.ts",
-      "\\a.ts",
-      "foo\\",
-      "example.com/index.html",
-    ]) {
-      expect(parseFileRef(s), s).toBeNull();
-    }
+  it.each([
+    "ws.send",
+    "true/false",
+    "npm run build",
+    "https://x.com/a.ts",
+    "",
+    ".cpp",
+    ".cfg",
+    "/compact",
+    "/model",
+    "/\\d+/",
+    "src/*.ts",
+    "foo\\.ts",
+    "\\a.ts",
+    "foo\\",
+    "example.com/index.html",
+  ])("does not take %j for a file", (input) => {
+    expect(parseFileRef(input)).toBeNull();
   });
 
   it("knows files by name, line anchors without an L, and drops other anchors", () => {
@@ -127,28 +118,21 @@ describe("parseFileRef", () => {
     expect(splitFileRef("my file.md")).toEqual({ path: "my file.md" });
   });
 
-  it("accepts Windows link hrefs and rejects unknown URL schemes", () => {
-    expect(linkFileRef("C:/Users/me/Desktop/report.md")).toBe("C:/Users/me/Desktop/report.md");
-    expect(linkFileRef("C:\\Users\\me\\Desktop\\report.md:12")).toBe(
-      "C:\\Users\\me\\Desktop\\report.md:12",
-    );
-    expect(linkFileRef("file:///C:/Users/me/Desktop/report.md#L3")).toBe(
-      "C:/Users/me/Desktop/report.md#L3",
-    );
-    expect(linkFileRef("file:///c%3A/Users/me/Desktop/report.md")).toBe(
-      "c:/Users/me/Desktop/report.md",
-    );
-    expect(linkFileRef("file://C:/Users/me/Desktop/report.md")).toBe(
-      "C:/Users/me/Desktop/report.md",
-    );
-    expect(linkFileRef("file://localhost/C:/Users/me/Desktop/report.md")).toBe(
-      "C:/Users/me/Desktop/report.md",
-    );
-    expect(linkFileRef("/C:/Users/me/Desktop/report.md")).toBe("C:/Users/me/Desktop/report.md");
-    expect(linkFileRef("javascript:alert(1)")).toBeNull();
-    expect(linkFileRef("data:text/html,hi")).toBeNull();
-    expect(linkFileRef("C:relative.txt")).toBeNull();
-  });
+  const report = "C:/Users/me/Desktop/report.md";
+  const backslash = "C:\\Users\\me\\Desktop\\report.md:12";
+  it.each([
+    [report, report],
+    [backslash, backslash],
+    [`file:///${report}#L3`, `${report}#L3`],
+    ["file:///c%3A/Users/me/Desktop/report.md", "c:/Users/me/Desktop/report.md"],
+    ...["file://", "file://localhost/", "/"].map((prefix): [string, string] => [
+      `${prefix}${report}`,
+      report,
+    ]),
+    ["javascript:alert(1)", null],
+    ["data:text/html,hi", null],
+    ["C:relative.txt", null],
+  ])("resolves link href %j", (href, expected) => expect(linkFileRef(href)).toBe(expected));
 });
 
 describe("languageFor", () => {
@@ -225,13 +209,7 @@ describe("FilesPanel", () => {
     );
     await waitFor(() => expect(container.querySelector(".file-markdown")).not.toBeNull());
     fireEvent.click(getByText("Source"));
-    act(() => {
-      const range = document.createRange();
-      range.selectNodeContents(container.querySelector(".code-text")!);
-      document.getSelection()!.removeAllRanges();
-      document.getSelection()!.addRange(range);
-      document.dispatchEvent(new Event("selectionchange"));
-    });
+    selectCode(container);
     fireEvent.click(container.querySelector(".fp-ask")!);
     expect(asked).toEqual([
       { path: "/p/notes/plan.md", lang: "markdown", from: 1, to: 2, text: "a\nb" },
@@ -460,35 +438,26 @@ describe("FilesPanel", () => {
     await waitFor(() => expect(requested.at(-1)).toBe(".."));
   });
 
-  it("says Copied only when the path was copied", async () => {
-    views = {};
-    vi.stubGlobal("navigator", { ...navigator, clipboard: undefined });
-    const { container, getByTitle } = open("x");
-    await waitFor(() => expect(container.querySelector(".file-error")).not.toBeNull());
-    const copy = vi.fn(() => false);
-    document.execCommand = copy;
-    await act(async () => {
-      fireEvent.click(getByTitle("Copy path"));
-      await Promise.resolve();
-    });
-    expect(copy).toHaveBeenCalledWith("copy");
-    expect(getByTitle("Copy path").textContent).toBe("Copy");
-  });
-
-  it("copies the path over plain http, where the clipboard API is missing", async () => {
-    views = {};
-    vi.stubGlobal("navigator", { ...navigator, clipboard: undefined });
-    let copied = "";
-    document.execCommand = vi.fn(() => {
-      copied = (document.activeElement as HTMLTextAreaElement).value;
-      return true;
-    });
-    const { container, getByTitle } = open("x");
-    await waitFor(() => expect(container.querySelector(".file-error")).not.toBeNull());
-    fireEvent.click(getByTitle("Copy path"));
-    await waitFor(() => expect(getByTitle("Copy path").textContent).toBe("Copied"));
-    expect(copied).toBe("x");
-  });
+  it.each([
+    [false, "Copy"],
+    [true, "Copied"],
+  ] as const)(
+    "copies over HTTP without the clipboard API (execCommand succeeds: %s)",
+    async (success, label) => {
+      views = {};
+      vi.stubGlobal("navigator", { ...navigator, clipboard: undefined });
+      const copy = vi.fn(() => {
+        expect((document.activeElement as HTMLTextAreaElement).value).toBe("x");
+        return success;
+      });
+      document.execCommand = copy;
+      const { container, getByTitle } = open("x");
+      await waitFor(() => expect(container.querySelector(".file-error")).not.toBeNull());
+      await flushEffects(() => fireEvent.click(getByTitle("Copy path")));
+      expect(copy).toHaveBeenCalledWith("copy");
+      expect(getByTitle("Copy path").textContent).toBe(label);
+    },
+  );
 
   it("shows paths from the folder's own name, the full path on hover", async () => {
     views = {
@@ -628,24 +597,19 @@ describe("the Files panel's bar and listing", () => {
   ];
   const open = (path: string, roots: FileRoot[]) =>
     render(<FilesPanel wsId="w1" target={{ path }} roots={roots} />);
-  it("shows a path from the deepest folder holding it, '/' at a folder's top", async () => {
-    views = {
-      "/repo/.worktrees/fix/src/a.ts": text("/repo/.worktrees/fix/src/a.ts"),
-      "/repo": dir("/repo"),
-      ".": dir("/w"),
-    };
-    const inTree = open("/repo/.worktrees/fix/src/a.ts", repoRoots);
-    await waitFor(() => expect(inTree.container.querySelector(".code-view")).not.toBeNull());
-    expect(inTree.container.querySelector(".fp-path")!.textContent).toBe("src/a.ts");
-    inTree.unmount();
-    const top = open("/repo", repoRoots);
-    await waitFor(() => expect(top.container.querySelector(".dir-view")).not.toBeNull());
-    expect(top.container.querySelector(".fp-path")!.textContent).toBe("/");
-    top.unmount();
-    const single = open(".", [{ label: "w", path: "/w" }]);
-    await waitFor(() => expect(single.container.querySelector(".dir-view")).not.toBeNull());
-    expect(single.container.querySelector(".fp-path")!.textContent).toBe("w");
-    expect(single.container.querySelector(".fp-path")!.getAttribute("title")).toBe("/w");
+  const nested = "/repo/.worktrees/fix/src/a.ts";
+  it.each([
+    [nested, text(nested), repoRoots, "src/a.ts"],
+    ["/repo", dir("/repo"), repoRoots, "/"],
+    [".", dir("/w"), [{ label: "w", path: "/w" }], "w"],
+  ] as const)("labels %s relative to its deepest root", async (target, file, roots, label) => {
+    views = { [target]: file };
+    const { container } = open(target, [...roots]);
+    const selector = file.kind === "dir" ? ".dir-view" : ".code-view";
+    await waitFor(() => expect(container.querySelector(selector)).not.toBeNull());
+    const path = container.querySelector(".fp-path")!;
+    expect(path.textContent).toBe(label);
+    expect(path.getAttribute("title")).toBe(file.path);
   });
 
   it("counts a path under the root folder '/' as in it", async () => {

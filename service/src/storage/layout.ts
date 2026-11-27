@@ -7,7 +7,7 @@ export const PRIVATE_FILE_MODE = 0o600;
 export const PRIVATE_DIR_MODE = 0o700;
 
 export function resolveInstanceDir(explicit?: string, cwd = process.cwd()): string {
-  return explicit ? path.resolve(cwd, explicit) : path.resolve(cwd, ".yaat");
+  return path.resolve(cwd, explicit || ".yaat");
 }
 
 /** An explicit instance directory is already the root; never append another .yaat. */
@@ -69,14 +69,12 @@ export type YaatLayout = ReturnType<typeof yaatLayout>;
 
 export const MIGRATE_LAYOUT = "./scripts/yaat-service.sh migrate-layout --apply";
 
+const sqliteSuffixes = ["", "-wal", "-shm", "-journal"];
 const legacyArtifacts = [
   ".agent-team",
   ".yaat-runtime-paths",
   "usage-pricing.json",
-  "telemetry.db",
-  "telemetry.db-wal",
-  "telemetry.db-shm",
-  "telemetry.db-journal",
+  ...sqliteSuffixes.map((suffix) => `telemetry.db${suffix}`),
   "push-vapid.json",
   "push-subscriptions.json",
   "uploads",
@@ -100,26 +98,22 @@ export function assertCurrentLayout(
   options: { cwd?: string; installedRepoDir?: string; foregroundDefault?: boolean } = {},
 ): void {
   const quote = (dir: string) => `'${path.resolve(dir).replaceAll("'", "'\\''")}'`;
+  const foreground = options.foregroundDefault ? options.cwd : undefined;
   const repo = options.foregroundDefault ? options.cwd : options.installedRepoDir;
   const command = `${MIGRATE_LAYOUT} --base-dir ${quote(instanceDir)}${repo ? ` --repo-dir ${quote(repo)}` : ""}`;
   const check = (root: string, artifacts: readonly string[]) => {
     for (const name of artifacts) {
       const artifact = path.resolve(root, name);
       // lstat also detects dangling links, including Windows junctions.
-      if (fs.lstatSync(artifact, { throwIfNoEntry: false }))
-        throw new LegacyLayoutError(artifact, command);
+      if (statOf(artifact)) throw new LegacyLayoutError(artifact, command);
     }
   };
   check(instanceDir, legacyArtifacts);
-  if (
-    options.foregroundDefault &&
-    options.cwd &&
-    path.resolve(options.cwd) !== path.resolve(instanceDir)
-  )
-    check(options.cwd, ["config.toml", ...legacyArtifacts]);
+  if (foreground && path.resolve(foreground) !== path.resolve(instanceDir))
+    check(foreground, ["config.toml", ...legacyArtifacts]);
   if (options.installedRepoDir) {
     const oldControl = path.resolve(options.installedRepoDir, ".agent-team");
-    const stat = fs.lstatSync(oldControl, { throwIfNoEntry: false });
+    const stat = statOf(oldControl);
     if (stat?.isSymbolicLink()) throw new LegacyLayoutError(oldControl, command);
     if (stat?.isDirectory()) check(oldControl, ["releases", "deploy.lock"]);
   }
@@ -186,7 +180,7 @@ export function restrictPrivateFile(file: string, root = path.dirname(file)): vo
 }
 
 function restrictRegularFile(file: string): void {
-  const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+  const stat = statOf(file);
   if (!stat) return;
   if (!stat.isFile()) throw new Error(`Expected a private file: ${file}`);
   setMode(file, stat, PRIVATE_FILE_MODE);
@@ -217,16 +211,11 @@ export function restrictPiHome(dir: string): void {
 }
 
 export function initializePrivateStorage(layout: YaatLayout): void {
-  ensurePrivateDir(layout.root);
+  const { root, projectsDir, stateDir, cacheDir, logsDir, runDir } = layout;
+  ensurePrivateDir(root);
   restrictPrivateFile(layout.configFile);
-  for (const directory of [
-    layout.projectsDir,
-    layout.stateDir,
-    layout.cacheDir,
-    layout.logsDir,
-    layout.runDir,
-  ]) {
-    if (statOf(directory)) ensurePrivateDir(directory, layout.root);
+  for (const directory of [projectsDir, stateDir, cacheDir, logsDir, runDir]) {
+    if (statOf(directory)) ensurePrivateDir(directory, root);
   }
   for (const file of [
     layout.historyFile,
@@ -235,18 +224,18 @@ export function initializePrivateStorage(layout: YaatLayout): void {
     layout.lifecycleFile,
     layout.telemetryFile,
   ])
-    restrictDatabaseFiles(file, layout.root);
+    restrictDatabaseFiles(file, root);
   for (const file of [
     layout.workspaceIndexFile,
     layout.commandsFile,
     layout.proxyMetricsFile,
     layout.proxyMetricsRotatedFile,
-    path.join(layout.logsDir, "server.out.log"),
-    path.join(layout.logsDir, "server.err.log"),
+    path.join(logsDir, "server.out.log"),
+    path.join(logsDir, "server.err.log"),
   ])
-    restrictPrivateFile(file, layout.root);
+    restrictPrivateFile(file, root);
   for (const dir of [
-    layout.projectsDir,
+    projectsDir,
     layout.workspaceCacheDir,
     layout.pushDir,
     layout.uploadsDir,
@@ -255,7 +244,7 @@ export function initializePrivateStorage(layout: YaatLayout): void {
     layout.workspaceLogsDir,
     layout.piSessionsDir,
     layout.debugDir,
-    path.join(layout.logsDir, "deploy"),
+    path.join(logsDir, "deploy"),
   ])
     hardenTree(dir);
   restrictPiHome(layout.piHomeDir);
@@ -263,7 +252,7 @@ export function initializePrivateStorage(layout: YaatLayout): void {
 
 function restrictDatabaseFiles(file: string, root: string): void {
   if (!privateParents(path.dirname(file), root)) return;
-  for (const suffix of ["", "-wal", "-shm", "-journal"]) restrictRegularFile(file + suffix);
+  for (const suffix of sqliteSuffixes) restrictRegularFile(file + suffix);
 }
 
 export function openPrivateDatabase(
@@ -276,7 +265,7 @@ export function openPrivateDatabase(
     ensurePrivateDir(dir, root);
     // SQLite copies the main file mode to WAL and SHM. Make the file private
     // before SQLite can create either; never reopen an active DB just to chmod it.
-    if (!fs.lstatSync(file, { throwIfNoEntry: false })) {
+    if (!statOf(file)) {
       try {
         fs.closeSync(fs.openSync(file, "wx", PRIVATE_FILE_MODE));
       } catch (error) {

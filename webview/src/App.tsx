@@ -529,6 +529,10 @@ export function App() {
     return () => clearTimeout(t);
   }, [sidebarOpen]);
   const [pendingImages, setPendingImages] = useState<Array<{ file: File; preview: string }>>([]);
+  const appendImages = useCallback((files: File[]) => {
+    const previews = files.map((file) => ({ file, preview: URL.createObjectURL(file) }));
+    setPendingImages((prev) => [...prev, ...previews]);
+  }, []);
   const [uploading, setUploading] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const composingRef = useRef(false);
@@ -566,18 +570,7 @@ export function App() {
   const messagesContainerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
-  useEffect(
-    () =>
-      installMacCtrlClipboard(
-        () => textareaRef.current,
-        (files) =>
-          setPendingImages((prev) => [
-            ...prev,
-            ...files.map((file) => ({ file, preview: URL.createObjectURL(file) })),
-          ]),
-      ),
-    [],
-  );
+  useEffect(() => installMacCtrlClipboard(() => textareaRef.current, appendImages), [appendImages]);
   useEffect(() => installMacTextKeys(), []);
   const projectFolders = useMemo(
     () => [
@@ -710,12 +703,11 @@ export function App() {
       return {};
     }
   });
-  const toggleGroup = useCallback((key: string, expanded: boolean) => {
+  const toggleGroup = useCallback((key: string, expanded: boolean, onlyCollapsed = false) => {
     setGroupOverrides((prev) => {
+      if (onlyCollapsed && prev[key] !== false) return prev;
       const next = { ...prev, [key]: expanded };
-      try {
-        localStorage.setItem("wsGroupOverrides", JSON.stringify(next));
-      } catch {}
+      writeSetting("wsGroupOverrides", JSON.stringify(next));
       return next;
     });
   }, []);
@@ -726,15 +718,7 @@ export function App() {
   useEffect(() => {
     if (!activeWsId) return;
     const g = wsGroups.find((grp) => grp.workspaces.some((w) => w.id === activeWsId));
-    if (!g) return;
-    setGroupOverrides((prev) => {
-      if (prev[g.key] !== false) return prev;
-      const next = { ...prev, [g.key]: true };
-      try {
-        localStorage.setItem("wsGroupOverrides", JSON.stringify(next));
-      } catch {}
-      return next;
-    });
+    if (g) toggleGroup(g.key, true, true);
     // Deliberately keyed on the active workspace only: re-running on every
     // wsGroups identity change would instantly undo a manual collapse.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -757,18 +741,12 @@ export function App() {
   // workspace at call time; settled messages get an agents list that only
   // changes when an agent's name, look or model does, not with its
   // activity, which ticks every second while a tool runs.
-  const stopTask = useCallback(
-    (wsId: string, agentId: string, taskId: string) => {
-      cancelSubagent(wsId, agentId, taskId);
-    },
-    [cancelSubagent],
-  );
   const onCancelSubagent = useCallback(
     (agentId: string, taskId: string) => {
       const ws = activeWsRef.current;
-      if (ws) stopTask(ws.id, agentId, taskId);
+      if (ws) cancelSubagent(ws.id, agentId, taskId);
     },
-    [stopTask],
+    [cancelSubagent],
   );
   const onCancelQueued = useCallback(
     (messageId: string) => {
@@ -889,21 +867,21 @@ export function App() {
         openWorkspace(id);
       },
       onStop: interrupt,
-      onArchive: (id) => archiveWorkspace(id),
-      onRestore: (id) => unarchiveWorkspace(id),
-      onSetReporting: (id, reports) => setReporting(id, reports),
+      onArchive: archiveWorkspace,
+      onRestore: unarchiveWorkspace,
+      onSetReporting: setReporting,
       onAddAgent: (id) => {
         recordTelemetry("dialog.add_agent", "open");
         setAddAgentFor(id);
       },
-      onClearContext: (id, agentId) => clearContext(id, agentId),
-      onRemoveAgent: (id, agentId) => removeAgent(id, agentId),
+      onClearContext: clearContext,
+      onRemoveAgent: removeAgent,
       // Through the chat, so the switch shows where it happened.
       onSetModel: (id, agentId, model) => void sendMessage(id, `/model ${model}`, agentId),
       onSetEffort: (id, agentId, effort) => void sendMessage(id, `/effort ${effort}`, agentId),
-      onStopTask: stopTask,
-      onCancelWake: (id, agentId) => cancelWakeup(id, agentId),
-      onStopAll: (id) => abort(id),
+      onStopTask: cancelSubagent,
+      onCancelWake: cancelWakeup,
+      onStopAll: abort,
     }),
     [
       openWorkspace,
@@ -914,7 +892,7 @@ export function App() {
       clearContext,
       removeAgent,
       sendMessage,
-      stopTask,
+      cancelSubagent,
       cancelWakeup,
       abort,
     ],
@@ -1652,14 +1630,10 @@ export function App() {
     [setDivText],
   );
 
-  const handleFileSelect = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files || []);
-    const newImages = files
-      .filter((f) => f.type.startsWith("image/"))
-      .map((file) => ({ file, preview: URL.createObjectURL(file) }));
-    setPendingImages((prev) => [...prev, ...newImages]);
+  const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    appendImages(Array.from(e.target.files ?? []).filter((f) => f.type.startsWith("image/")));
     e.target.value = "";
-  }, []);
+  };
 
   const removePendingImage = useCallback((index: number) => {
     setPendingImages((prev) => {
@@ -1673,6 +1647,7 @@ export function App() {
   const [sending, setSending] = useState(false);
   const hasDraft = hasInput || pendingImages.length > 0;
   const showPrimary = !targetBusy || hasDraft || sending || uploading;
+  const primaryLabel = uploading ? "Uploading..." : targetBusy ? "Queue" : "Send";
   const sendingRef = useRef(false);
   const handleSend = useCallback(async () => {
     const text = (textareaRef.current?.value ?? "").trim();
@@ -2296,10 +2271,7 @@ export function App() {
                       const imgs = extractImageFiles(e.clipboardData);
                       if (imgs.length === 0) return;
                       e.preventDefault();
-                      setPendingImages((prev) => [
-                        ...prev,
-                        ...imgs.map((file) => ({ file, preview: URL.createObjectURL(file) })),
-                      ]);
+                      appendImages(imgs);
                     }}
                     disabled={!hasAgents || projectSealed}
                     placeholder={
@@ -2330,7 +2302,7 @@ export function App() {
                       }}
                       disabled={!hasDraft || !hasAgents || sending || uploading || projectSealed}
                       aria-busy={sending || uploading || undefined}
-                      aria-label={uploading ? "Uploading..." : targetBusy ? "Queue" : "Send"}
+                      aria-label={primaryLabel}
                       title={
                         targetBusy
                           ? `${targetAgent.name} is busy — message will run next`
@@ -2339,9 +2311,7 @@ export function App() {
                             : "Send"
                       }
                     >
-                      <span className="btn-text">
-                        {uploading ? "Uploading..." : targetBusy ? "Queue" : "Send"}
-                      </span>
+                      <span className="btn-text">{primaryLabel}</span>
                       <span className="btn-icon" aria-hidden="true">
                         <Icon name={uploading ? "pending" : targetBusy ? "queue" : "up"} />
                       </span>

@@ -5,18 +5,17 @@ import type {} from "@vitest/browser-playwright";
 import { CodeBlock } from "../../src/chat/markdown";
 import { EventItem, MessageItem, SubAgentItem } from "../../src/chat/messages";
 import { SidePanel } from "../../src/panels/SidePanel";
-import type { Message } from "../../src/state/useServer";
+import { tapCenter } from "../helpers/appBrowserKit";
+import { nextPaint } from "../helpers/browser";
+import { message, subagentEvent } from "../helpers/fixtures";
 import "../../src/styles.css";
 
-const msg: Message = {
-  id: "delegated",
+const msg = message("delegated", {
   kind: "user",
-  status: "done",
-  timestamp: 1,
   agentId: null,
   from: { workspaceId: "lead", role: "lead", name: "Lead" },
   content: "Check the result.",
-};
+});
 const result = { kind: "tool_result" as const, content: "", contentLength: 4200 };
 
 afterEach(() => {
@@ -83,23 +82,7 @@ it.each(["light", "dark"])(
   },
 );
 
-async function tap(el: Element) {
-  const r = el.getBoundingClientRect();
-  const x = r.x + r.width / 2,
-    y = r.y + r.height / 2;
-  expect(el.contains(document.elementFromPoint(x, y))).toBe(true);
-  const frame = window.frameElement!.getBoundingClientRect();
-  await cdp().send("Input.dispatchTouchEvent", {
-    type: "touchStart",
-    touchPoints: [
-      {
-        x: frame.x + (x * frame.width) / innerWidth,
-        y: frame.y + (y * frame.height) / innerHeight,
-      },
-    ],
-  });
-  await cdp().send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
-}
+const tap = (element: Element) => tapCenter(element, true);
 
 it.each([390, 960])("leaves transcript actions at rest after a touch (%ipx)", async (width) => {
   await cdp().send("Emulation.setTouchEmulationEnabled", { enabled: true });
@@ -124,11 +107,10 @@ it.each([390, 960])("leaves transcript actions at rest after a touch (%ipx)", as
           onQuote={quote}
         />
         <SubAgentItem
-          ev={{
-            kind: "subagent_start",
-            content: "",
-            subagent: { taskId: "child", description: "Review", status: "running" },
-          }}
+          ev={subagentEvent("subagent_start", "child", {
+            description: "Review",
+            status: "running",
+          })}
           onCancel={cancel}
         />
       </>,
@@ -149,9 +131,7 @@ it.each([390, 960])("leaves transcript actions at rest after a touch (%ipx)", as
       const rest = getComputedStyle(el)[property];
       await tap(el);
       await expect.poll(() => spy.mock.calls.length).toBe(1);
-      await new Promise<void>((resolve) =>
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-      );
+      await nextPaint();
       expect.soft(getComputedStyle(el)[property]).toBe(rest);
     }
     expect(open).toHaveBeenCalledWith("lead");

@@ -1,29 +1,10 @@
-import { act, cleanup } from "@testing-library/react";
+import { cleanup } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { cdp, page } from "vitest/browser";
-import type { Workspace } from "../../src/state/useServer";
-import { FakeSocket, initFrame } from "../fakeSocket";
-import { mountFixedApp } from "../helpers/browser";
-import { project as makeProject, workspace } from "../helpers/fixtures";
+import { FakeSocket, initFrame, messagePage } from "../fakeSocket";
+import { get, mountSocketApp, socketReceiver, tapCenter } from "../helpers/appBrowserKit";
+import { mobileAttention } from "../helpers/fixtures";
 import "../../src/styles.css";
-
-const NOW = Date.now();
-const ws = (id: string, over: Partial<Workspace> = {}) =>
-  workspace(id, { cwd: `/repo/${id}`, createdAt: NOW - 5000, lastMessageAt: NOW, ...over });
-const active = ws("A");
-const lead = ws("lead", {
-  cwd: "/repo/project",
-  projectLink: { projectId: "p1", role: "lead" },
-});
-const waiting = ws("B", {
-  projectLink: { projectId: "p1", role: "worker" },
-  awaitsUser: true,
-});
-const unread = ws("C", {
-  projectLink: { projectId: "p1", role: "worker" },
-  unread: 8,
-});
-const project = makeProject("p1", { root: "/repo/project", createdAt: NOW - 10_000 });
 
 let session: ReturnType<typeof cdp> | null = null;
 let stopErrorCapture: (() => void) | null = null;
@@ -64,20 +45,12 @@ it("keeps the mobile attention count through reading, peeking and resolving at 3
   await page.viewport(390, 844);
 
   localStorage.clear();
-  localStorage.setItem("activeWsId", "A");
   localStorage.setItem("wsGroupOverrides", JSON.stringify({ "project:p1": false }));
   FakeSocket.instances = [];
-  vi.stubGlobal("WebSocket", FakeSocket);
   vi.spyOn(document, "hasFocus").mockReturnValue(true);
-  mountFixedApp();
-  const sock = FakeSocket.instances.at(-1)!;
-  act(() => {
-    sock.open();
-    sock.receive(initFrame([active, lead, waiting, unread], { projects: [project] }));
-  });
-  const receive = (frame: unknown) => act(() => sock.receive(frame));
-  const get = <T extends HTMLElement = HTMLElement>(selector: string) =>
-    document.querySelector<T>(selector)!;
+  const { active, waiting, unread, workspaces, projects } = mobileAttention(Date.now());
+  const { sock } = mountSocketApp(active.id, initFrame(workspaces, { projects }));
+  const { receive } = socketReceiver(sock);
   const menuButton = () => get<HTMLButtonElement>(".panel-header .mobile-menu-btn");
   const badge = () => menuButton().querySelector<HTMLElement>(".attention-badge");
   const row = (name: string) =>
@@ -86,21 +59,7 @@ it("keeps the mobile attention count through reading, peeking and resolving at 3
     )!;
   const tap = async (el: HTMLElement) => {
     await expect.element(page.elementLocator(el)).toBeVisible();
-    const { x, y, width, height } = el.getBoundingClientRect();
-    const point = { x: x + width / 2, y: y + height / 2 };
-    const hit = document.elementFromPoint(point.x, point.y);
-    expect(hit === el || el.contains(hit)).toBe(true);
-    // The runner scales the test iframe to fit; CDP uses the outer viewport.
-    const frame = window.frameElement!.getBoundingClientRect();
-    const touchPoint = {
-      x: frame.x + (point.x * frame.width) / innerWidth,
-      y: frame.y + (point.y * frame.height) / innerHeight,
-    };
-    await session!.send("Input.dispatchTouchEvent", {
-      type: "touchStart",
-      touchPoints: [touchPoint],
-    });
-    await session!.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await tapCenter(el, true, session!);
   };
   const openMenu = async () => {
     // A just-selected session leaves a closing shield for 400 ms. Wait for a
@@ -166,25 +125,25 @@ it("keeps the mobile attention count through reading, peeking and resolving at 3
   await expect
     .poll(() => projectHeader.querySelector(".ws-group-toggle")!.getAttribute("aria-expanded"))
     .toBe("true");
-  await tap(row("C"));
-  receive({ type: "workspace_messages", workspaceId: "C", messages: [], hasMore: false });
+  await tap(row(unread.name));
+  receive(messagePage(unread.id, [], { hasMore: false }));
   await expect
     .poll(() =>
-      sock.frames().some((frame) => frame.type === "mark_seen" && frame.workspaceId === "C"),
+      sock.frames().some((frame) => frame.type === "mark_seen" && frame.workspaceId === unread.id),
     )
     .toBe(true);
-  receive({ type: "workspace_seen", workspaceId: "C" });
+  receive({ type: "workspace_seen", workspaceId: unread.id });
   expectBadge(1, true);
   expectNoOverflow();
 
   // Peeking at B temporarily excludes the active session, but switching back
   // without resolving it restores the same single amber count.
   await openMenu();
-  await tap(row("B"));
+  await tap(row(waiting.name));
   await expect.poll(() => badge()).toBeNull();
   expectBadge(null);
   await openMenu();
-  await tap(row("A"));
+  await tap(row(active.name));
   await expect.poll(() => badge()?.textContent).toBe("1");
   expectBadge(1, true);
   expectNoOverflow();

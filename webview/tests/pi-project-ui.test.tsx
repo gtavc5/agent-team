@@ -281,14 +281,16 @@ describe("per-agent commands and dynamic models", () => {
     );
     const select = (workspaceId: string, agentId: string) =>
       act(() => result.current.selectCommandAgent(workspaceId, agentId));
-
-    expect(result.current.commands.map((c) => c.name)).toEqual(["global"]);
-    select("w1", "a1");
-    expect(result.current.commands.map((c) => c.name)).toEqual(["one"]);
-    select("w1", "a2");
-    expect(result.current.commands.map((c) => c.name)).toEqual(["two"]);
-    select("w2", "a1");
-    expect(result.current.commands.map((c) => c.name)).toEqual(["other"]);
+    const commandNames = () => result.current.commands.map((c) => c.name);
+    expect(commandNames()).toEqual(["global"]);
+    for (const [workspaceId, agentId, name] of [
+      ["w1", "a1", "one"],
+      ["w1", "a2", "two"],
+      ["w2", "a1", "other"],
+    ]) {
+      select(workspaceId, agentId);
+      expect(commandNames()).toEqual([name]);
+    }
 
     receive(sock, {
       type: "agent_commands_update",
@@ -299,14 +301,14 @@ describe("per-agent commands and dynamic models", () => {
     select("w1", "a1");
     expect(result.current.commands).toMatchObject([{ name: "updated", source: "prompt" }]);
     receive(sock, { type: "agent_removed", workspaceId: "w1", agentId: "a1" });
-    expect(result.current.commands.map((c) => c.name)).toEqual(["global"]);
+    expect(commandNames()).toEqual(["global"]);
     expect(result.current.commandsByAgent.w1.a1).toBeUndefined();
     expect(result.current.commandsByAgent.w1.a2).toHaveLength(1);
 
     select("w2", "a1");
     receive(sock, { type: "workspace_deleted", workspaceId: "w2" });
     expect(result.current.commandsByAgent.w2).toBeUndefined();
-    expect(result.current.commands.map((c) => c.name)).toEqual(["global"]);
+    expect(commandNames()).toEqual(["global"]);
 
     const models: ModelOption[] = [
       { id: "pi/new-model", label: "New model", backend: "pi", effortLevels: ["minimal"] },
@@ -525,31 +527,27 @@ describe("blocking UI dialog protocol", () => {
     expect(select.getByLabelText("Time remaining").textContent).toMatch(/remaining/);
     select.unmount();
 
-    const confirm = renderDialog("confirm");
-    fireEvent.click(confirm.getByRole("button", { name: "Confirm" }));
-    expect(confirm.onRespond).toHaveBeenLastCalledWith(expect.anything(), { confirmed: true });
-    confirm.unmount();
-
-    const cancelled = renderDialog("confirm");
-    fireEvent.click(cancelled.getByRole("button", { name: "Cancel" }));
-    expect(cancelled.onRespond).toHaveBeenCalledWith(expect.anything(), { cancelled: true });
+    for (const [name, answer] of [
+      ["Confirm", { confirmed: true }],
+      ["Cancel", { cancelled: true }],
+    ] as const) {
+      const view = renderDialog("confirm");
+      fireEvent.click(view.getByRole("button", { name }));
+      expect(view.onRespond).toHaveBeenLastCalledWith(expect.anything(), answer);
+      view.unmount();
+    }
   });
 
-  it("renders input and editor with prefill and submits their current values", () => {
-    const input = renderDialog("input", { placeholder: "name", prefill: "before" });
-    fireEvent.change(input.getByLabelText("Response"), { target: { value: "typed" } });
-    fireEvent.click(input.getByRole("button", { name: "Submit" }));
-    expect(input.onRespond).toHaveBeenCalledWith(expect.anything(), { value: "typed" });
-    input.unmount();
-
-    const editor = renderDialog("editor", { prefill: "first line" });
-    const textarea = editor.getByLabelText("Response") as HTMLTextAreaElement;
-    expect(textarea.value).toBe("first line");
-    fireEvent.change(textarea, { target: { value: "first line\nsecond line" } });
-    fireEvent.click(editor.getByRole("button", { name: "Submit" }));
-    expect(editor.onRespond).toHaveBeenCalledWith(expect.anything(), {
-      value: "first line\nsecond line",
-    });
+  it.each([
+    ["input", { placeholder: "name", prefill: "before" }, "typed"],
+    ["editor", { prefill: "first line" }, "first line\nsecond line"],
+  ] as const)("prefills and submits the current %s value", (method, fields, value) => {
+    const view = renderDialog(method, fields);
+    const response = view.getByLabelText("Response") as HTMLInputElement | HTMLTextAreaElement;
+    expect(response.value).toBe(fields.prefill);
+    fireEvent.change(response, { target: { value } });
+    fireEvent.click(view.getByRole("button", { name: "Submit" }));
+    expect(view.onRespond).toHaveBeenCalledWith(expect.anything(), { value });
   });
 });
 
@@ -655,12 +653,7 @@ describe("stream and message rendering", () => {
       status: "starting",
       queuedFor: target.id,
     });
-    const second: Message = {
-      ...first,
-      id: "input-2",
-      content: "start Alice",
-      queuedFor: agent.id,
-    };
+    const second = { ...first, id: "input-2", content: "start Alice", queuedFor: agent.id };
     const reply = message("reply", {
       agentId: target.id,
       timestamp: NOW + 1,

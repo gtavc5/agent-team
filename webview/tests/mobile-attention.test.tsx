@@ -1,39 +1,10 @@
-import { act, fireEvent, render } from "@testing-library/react";
+import { fireEvent, render } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { App } from "../src/App";
 import { MobileMenuButton } from "../src/sidebar/MobileMenuButton";
-import type { Project, Workspace } from "../src/state/useServer";
-import { FakeSocket, initFrame } from "./fakeSocket";
-import { project as makeProject, workspace } from "./helpers/fixtures";
-import { resetProjectApp, setupProjectApp } from "./helpers/projectApp";
-
-const NOW = Date.now();
-const ws = (id: string, over: Partial<Workspace> = {}) =>
-  workspace(id, { cwd: `/repo/${id}`, createdAt: NOW - 5000, lastMessageAt: NOW, ...over });
-const project = makeProject("p1", { root: "/repo/project", createdAt: NOW - 10_000 });
-const lead = ws("lead", {
-  cwd: "/repo/project",
-  projectLink: { projectId: "p1", role: "lead" },
-});
-const waiting = ws("waiting", {
-  projectLink: { projectId: "p1", role: "worker" },
-  awaitsUser: true,
-});
-const unread = ws("unread", {
-  projectLink: { projectId: "p1", role: "worker" },
-  unread: 8,
-});
-
-function boot(workspaces: Workspace[], activeWsId: string | null, projects: Project[] = []) {
-  if (activeWsId) localStorage.setItem("activeWsId", activeWsId);
-  render(<App />);
-  const sock = FakeSocket.instances.at(-1)!;
-  act(() => {
-    sock.open();
-    sock.receive(initFrame(workspaces, { projects }));
-  });
-  return (frame: unknown) => act(() => sock.receive(frame));
-}
+import { initFrame } from "./fakeSocket";
+import { mobileAttention } from "./helpers/fixtures";
+import { bootProjectApp, resetProjectApp, setupProjectApp } from "./helpers/projectApp";
+import { mountStateApp } from "./helpers/stateTestKit";
 
 beforeEach(() => {
   setupProjectApp();
@@ -86,7 +57,8 @@ describe("MobileMenuButton", () => {
 
 describe("App mobile attention badge", () => {
   it("counts background sessions rather than unread messages and follows state updates", () => {
-    const receive = boot([ws("active"), lead, waiting, unread], "active", [project]);
+    const { workspaces, active, waiting, unread, projects } = mobileAttention(Date.now());
+    const { recv } = bootProjectApp(workspaces, projects, active.id);
     const button = () =>
       document.querySelector<HTMLButtonElement>(".panel-header .mobile-menu-btn")!;
     const badge = () => button().querySelector(".attention-badge");
@@ -96,11 +68,11 @@ describe("App mobile attention badge", () => {
       "2 background sessions need attention, 1 your turn",
     );
 
-    receive({ type: "workspace_seen", workspaceId: "unread" });
+    recv({ type: "workspace_seen", workspaceId: unread.id });
     expect(badge()!.textContent).toBe("1");
     expect(badge()!.classList).toContain("attention-badge-your-turn");
 
-    receive({ type: "workspace_updated", workspace: { ...waiting, awaitsUser: false } });
+    recv({ type: "workspace_updated", workspace: { ...waiting, awaitsUser: false } });
     expect(badge()).toBeNull();
     expect(button().getAttribute("aria-label")).toBe(
       "Open workspace menu: no background sessions need attention",
@@ -108,7 +80,7 @@ describe("App mobile attention badge", () => {
   });
 
   it("gives the empty-state menu the same accessible status and hides a zero badge", () => {
-    boot([], null);
+    mountStateApp(initFrame([]));
     const button = document.querySelector<HTMLButtonElement>(".empty-header .mobile-menu-btn")!;
     expect(button.getAttribute("aria-label")).toBe(
       "Open workspace menu: no background sessions need attention",

@@ -1,5 +1,5 @@
 import { deferred } from "./helpers/async";
-import { migrateInstance } from "./helpers/migrate-instance";
+import { migrateInstance, migrationTest } from "./helpers/migrate-instance";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import * as fs from "node:fs";
@@ -218,11 +218,17 @@ function harness(override: HarnessOverrides = {}) {
   };
 }
 
+async function promptedHarness(text: string, overrides?: HarnessOverrides) {
+  const h = harness(overrides);
+  await h.session.send(text);
+  return h;
+}
+
 function requests(wire: Frame[], type: string) {
   return wire.filter((frame) => frame.type === type);
 }
 
-function promptTexts(wire: Frame[]) {
+function promptTexts(wire: Frame[] = []) {
   return requests(wire, "prompt").map((frame) => frame.message);
 }
 
@@ -236,6 +242,7 @@ function waitForLastRequest(
     if (afterCount !== undefined) expect(c?.wire.length).toBeGreaterThan(afterCount);
     const frame = c?.wire.at(-1);
     expect(frame?.type).toBe(type);
+    return frame!;
   });
 }
 
@@ -270,6 +277,10 @@ function assistantUpdate(type: string, contentIndex: number, fields: Record<stri
   };
 }
 
+function userEnd(content: string | object[]) {
+  return { type: "message_end", message: { role: "user", content } };
+}
+
 function assistantStart() {
   return piFrame("message_start", { role: "assistant" });
 }
@@ -295,6 +306,12 @@ const answerStart = assistantUpdate("text_start", 1);
 const answerDelta = assistantUpdate("text_delta", 1, { delta: "Answer" });
 const answerEnd = assistantUpdate("text_end", 1, { content: "Answer" });
 const planAndAnswer = [{ type: "thinking", thinking: "plan" }, ...textBlocks("Answer")];
+
+async function startAssistantTurn() {
+  const h = await promptedHarness("stream");
+  beginAssistant(h.emit);
+  return h;
+}
 
 function replayTimedFrames(event: EmitFrame, frames: ReadonlyArray<readonly [number, object]>) {
   const clock = vi.spyOn(Date, "now");
@@ -342,9 +359,10 @@ function workspaceContext(ws: Workspace) {
   return ws.getInfo().agents[0].context;
 }
 
-function expectClearedWorkspaceContext(ws: Workspace) {
+function expectClearedWorkspaceContext(ws: Workspace, registry?: HostRegistry) {
   expect(workspaceContext(ws)).toBeNull();
   expect(ws.getMessages().at(-1)?.context).toBeNull();
+  if (registry) expect(workspaceContext(reloadWorkspace(ws, registry))).toBeNull();
 }
 
 const largeContextWindow = 1_048_576;
@@ -368,6 +386,16 @@ type PiUsage = { input: number; output: number; cacheRead: number; cacheWrite: n
 
 function usage(input: number, output: number, cacheRead: number): PiUsage {
   return { input, output, cacheRead, cacheWrite: 0 };
+}
+
+function finishRecordedAssistant(event: EmitFrame) {
+  event(piFrame("message_end", { role: "assistant" }));
+  event(piFrame("agent_settled"));
+}
+
+function readRecordedPrompt(event: EmitFrame) {
+  event(piFrame("agent_start"));
+  event(piFrame("message_end", { role: "user" }));
 }
 
 function settleTurn(event: EmitFrame) {
@@ -409,12 +437,18 @@ function answerManualCompaction(c: SessionClient, frame: Frame, result: Compacti
   c.respond(frame, result);
 }
 
-async function waitForWorkspacePrompt(h: SessionHarness) {
-  await waitForLastRequest(() => h.clients[0], "prompt");
+async function startWorkspacePrompt(
+  h: SessionHarness,
+  ws: Workspace,
+  agentId: string,
+  text: string,
+) {
+  const sending = ws.sendMessage(text, agentId);
+  const frame = await waitForLastRequest(() => h.clients[0], "prompt");
   const client = h.clients[0];
-  client.respond(client.wire.at(-1)!);
+  client.respond(frame);
   client.event({ type: "agent_start" });
-  return client;
+  return { sending, client };
 }
 
 async function seedWorkspaceContext(
@@ -424,8 +458,7 @@ async function seedWorkspaceContext(
   usage: PiUsage,
   expectedTokens: number,
 ) {
-  const sending = ws.sendMessage(prompt, agent.id);
-  const c = await waitForWorkspacePrompt(h);
+  const { sending, client: c } = await startWorkspacePrompt(h, ws, agent.id, prompt);
   emitAssistantUsage(c.event, "done", usage);
   settleTurn(c.event);
   await sending;
@@ -502,9 +535,17 @@ function writeSession(
   fs.writeFileSync(file, `${records.map((entry) => JSON.stringify(entry)).join("\n")}\n${tail}`);
 }
 
+function waitForPersistedAnchor(h: SessionHarness) {
+  return vi.waitFor(() => expect(h.session.getState().persistedSessionAnchor).toBeDefined());
+}
+
 function checkpointControl(h: SessionHarness) {
   vi.spyOn(h.panel, "isControlConnected").mockReturnValue(true);
   return vi.spyOn(h.panel, "requestSessionCheckpoint");
+}
+
+function savedCheckpoint(h: SessionHarness, leafId: string, entryCount: number): SessionCheckpoint {
+  return { sessionId: "saved", sessionFile: h.state!.sessionFile!, leafId, entryCount };
 }
 
 function proofAt(leafId: string, entryCount: number) {
@@ -532,7 +573,7 @@ function anchored(cfg: SessionConfig): SessionState {
   };
 }
 
-it("resumes the exact migrated Pi leaf without sending a new prompt", async () => {
+migrationTest("resumes the exact migrated Pi leaf without sending a new prompt", async () => {
   const h = harness({
     state(cfg) {
       const state = anchored(cfg);
@@ -598,8 +639,7 @@ describe("Pi boundary steering", () => {
     await h.session.send("first");
     const client = h.clients[0];
     const boundary = (open = () => true) => h.register.mock.calls[0][0].onSteerBoundary!(open);
-    client.event(piFrame("agent_start"));
-    client.event(piFrame("message_end", { role: "user" }));
+    readRecordedPrompt(client.event);
     const write = () =>
       vi.waitFor(() => {
         const frame = client.wire.find((item) => item.type === "steer");
@@ -696,10 +736,7 @@ describe("Pi boundary steering", () => {
       await handoff;
       if (outcome === "crash") h.client.rpc.emit("exit", 1, null);
       else {
-        h.client.event({
-          type: "message_end",
-          message: { role: "user", content: [{ type: "text", text: frame.message }] },
-        });
+        h.client.event(userEnd([{ type: "text", text: frame.message }]));
         if (outcome === "read" || outcome === "interrupted")
           expect(h.finish).not.toHaveBeenCalled();
         const interrupted = outcome === "interrupted" ? h.session.interrupt() : undefined;
@@ -818,8 +855,7 @@ describe("PiSession ACP readiness", () => {
     const terminal = new Promise<StreamEvent>((resolve) => h.session.once("done", resolve));
     await h.session.send("hello");
     const client = h.clients[0];
-    client.event(piFrame("agent_start"));
-    client.event(piFrame("message_end", { role: "user" }));
+    readRecordedPrompt(client.event);
     client.event(assistantEnd([], "error", { errorMessage }));
     client.event(piFrame("agent_settled"));
     const event = await terminal;
@@ -901,7 +937,10 @@ describe("PiSession ACP readiness", () => {
     const ready = harness({ config: withAcp, options });
     await ready.session.ensureStarted();
     expect(ready.factory.mock.calls[0][0].env?.PI_OFFLINE).toBeUndefined();
-    const catalog = harness({ config: withAcp, options: { ...options, catalogOnly: true } });
+    const catalog = harness({
+      config: withAcp,
+      options: { ...options, catalogOnly: true },
+    });
     await catalog.session.ensureStarted();
     expect(catalog.factory.mock.calls[0][0].env?.PI_OFFLINE).toBe("1");
   });
@@ -1075,6 +1114,9 @@ describe("PiSession Git environment", () => {
 });
 
 describe("PiSession dispatch and stream state", () => {
+  const retryFailureFrames = () =>
+    piFrames("messages/retry-failed").filter((frame) => frame.type !== "response");
+
   it("allows a slow quota command to finish without retiring Pi", async () => {
     const h = harness({ delayedQuota: true, disposition: "handled" });
     await h.session.ensureStarted();
@@ -1093,17 +1135,11 @@ describe("PiSession dispatch and stream state", () => {
     "runs %s as a standalone command and checkpoints the new leaf",
     async (command) => {
       const h = harness({ state: confirmed });
-      checkpointControl(h).mockResolvedValue({
-        sessionId: "saved",
-        sessionFile: h.state!.sessionFile!,
-        leafId: "compaction",
-        entryCount: 5,
-      });
+      checkpointControl(h).mockResolvedValue(savedCheckpoint(h, "compaction", 5));
       await h.session.ensureStarted();
       const c = h.clients[0];
       const pending = h.session.send(command);
-      await waitForLastRequest(() => c, "compact");
-      const frame = c.wire.at(-1)!;
+      const frame = await waitForLastRequest(() => c, "compact");
       expect(frame.customInstructions).toBe(command === "/compact" ? undefined : "Keep\ndecisions");
       await expect(h.session.send("next")).rejects.toThrow(/busy/);
       const result = { summary: "Summary", firstKeptEntryId: "kept", tokensBefore: 1234 };
@@ -1147,8 +1183,7 @@ describe("PiSession dispatch and stream state", () => {
       if (estimate === undefined) {
         // A failed compact keeps the existing context intact.
         const failed = ws.sendMessage("/compact", agent.id);
-        await waitForLastRequest(() => c, "compact");
-        const failFrame = c.wire.at(-1)!;
+        const failFrame = await waitForLastRequest(() => c, "compact");
         emitCompaction(c.event, "manual", {
           errorMessage: "Compaction failed: Nothing to compact (session too small)",
         });
@@ -1160,8 +1195,8 @@ describe("PiSession dispatch and stream state", () => {
       updated.length = 0;
       const wireCountBefore = estimate === undefined ? c.wire.length : undefined;
       const compacting = ws.sendMessage("/compact", agent.id);
-      await waitForLastRequest(() => c, "compact", wireCountBefore);
-      answerManualCompaction(c, c.wire.at(-1)!, compacted(314_401, estimate));
+      const frame = await waitForLastRequest(() => c, "compact", wireCountBefore);
+      answerManualCompaction(c, frame, compacted(314_401, estimate));
       await compacting;
 
       const expected = estimate === undefined ? null : estimatedContext(estimate);
@@ -1181,14 +1216,12 @@ describe("PiSession dispatch and stream state", () => {
     vi.spyOn(c.rpc, "getSessionStats")
       .mockImplementationOnce(() => (delayedStats = deferred()).promise)
       .mockResolvedValueOnce({ tokens: { input: 123, output: 45, total: 168 } });
-    c.event(piFrame("message_end", { role: "assistant" }));
-    c.event(piFrame("agent_settled"));
+    finishRecordedAssistant(c.event);
     const firstReply = ws.getMessages().at(-1)!;
     expect(firstReply.context).toBeNull();
 
     await ws.sendMessage("second", agent.id);
-    c.event(piFrame("message_end", { role: "assistant" }));
-    c.event(piFrame("agent_settled"));
+    finishRecordedAssistant(c.event);
     const secondReply = ws.getMessages().at(-1)!;
     delayedStats!.resolve({ contextUsage: { tokens: 17, contextWindow: 100 } });
     await vi.waitFor(() => expect(firstReply.context).toEqual(estimatedContext(17, 100)));
@@ -1207,8 +1240,7 @@ describe("PiSession dispatch and stream state", () => {
       const h = contextHarness();
       const { ws, registry, agent } = workspaceWithPi(h);
 
-      const turn = ws.sendMessage("big turn", agent.id);
-      const c = await waitForWorkspacePrompt(h);
+      const { sending: turn, client: c } = await startWorkspacePrompt(h, ws, agent.id, "big turn");
       emitAssistantUsage(c.event, "answer", usage(310_000, 1_000, 2_000));
       emitCompaction(c.event, "threshold", {
         result: compacted(313_000, estimatedTokensAfter),
@@ -1219,9 +1251,7 @@ describe("PiSession dispatch and stream state", () => {
       settleTurn(c.event);
       await turn;
 
-      expectClearedWorkspaceContext(ws);
-
-      expect(workspaceContext(reloadWorkspace(ws, registry))).toBeNull();
+      expectClearedWorkspaceContext(ws, registry);
     }
   });
 
@@ -1257,8 +1287,7 @@ describe("PiSession dispatch and stream state", () => {
     const h = contextHarness();
     const { ws, registry, agent } = workspaceWithPi(h);
 
-    const turn = ws.sendMessage("work", agent.id);
-    const c = await waitForWorkspacePrompt(h);
+    const { sending: turn, client: c } = await startWorkspacePrompt(h, ws, agent.id, "work");
     emitCompaction(c.event, "threshold", {
       result: {
         summary: "First",
@@ -1283,9 +1312,7 @@ describe("PiSession dispatch and stream state", () => {
     settleTurn(c.event);
     await turn;
 
-    expectClearedWorkspaceContext(ws);
-
-    expect(workspaceContext(reloadWorkspace(ws, registry))).toBeNull();
+    expectClearedWorkspaceContext(ws, registry);
   });
 
   it("refuses compact with attachments before dispatch", async () => {
@@ -1351,12 +1378,7 @@ describe("PiSession dispatch and stream state", () => {
     await h.session.send("first");
     const c = h.clients[0];
     const { promise, resolve: release } = deferred<void>();
-    const checkpoint = promise.then(() => ({
-      sessionId: "saved",
-      sessionFile: h.state!.sessionFile!,
-      entryCount: 8,
-      leafId: "compaction",
-    }));
+    const checkpoint = promise.then(() => savedCheckpoint(h, "compaction", 8));
     checkpointControl(h).mockReturnValue(checkpoint);
     for (const frame of readPiFixture("pi-compact-overflow")) c.event(frame);
     expect(h.events.map((e) => e.content)).toContain(
@@ -1391,12 +1413,7 @@ describe("PiSession dispatch and stream state", () => {
       retryable: true,
     });
     expect(hook).not.toHaveBeenCalled();
-    checkpoint.mockResolvedValue({
-      sessionId: "saved",
-      sessionFile: h.state!.sessionFile!,
-      entryCount: 7,
-      leafId: "compacted",
-    });
+    checkpoint.mockResolvedValue(savedCheckpoint(h, "compacted", 7));
     await expect(h.session.send("next", { onBeforeWrite: hook })).resolves.toEqual({
       disposition: "started",
     });
@@ -1457,7 +1474,9 @@ describe("PiSession dispatch and stream state", () => {
         thinkingLevelMap: { off: null, xhigh: "extra", max: "max" },
       },
     ];
-    const h = harness({ models: models.map((model) => ({ ...model, provider: "mock" })) });
+    const h = harness({
+      models: models.map((model) => ({ ...model, provider: "mock" })),
+    });
     await h.session.ensureStarted();
     expect(h.session.getAvailableModels().map((m) => m.effortLevels)).toEqual([
       ["off"],
@@ -1503,11 +1522,7 @@ describe("PiSession dispatch and stream state", () => {
     const restored = Workspace.fromState(persisted, registry);
     restored.settlePlainDispatchingOnRestore();
     restored.dequeueNext(agent.id);
-    await vi.waitFor(() =>
-      expect(
-        fresh.clients[0]?.wire.filter((item) => item.type === "prompt").map((item) => item.message),
-      ).toEqual(["next"]),
-    );
+    await vi.waitFor(() => expect(promptTexts(fresh.clients[0]?.wire)).toEqual(["next"]));
     expect(restored.getMessages().find((msg) => msg.content === "lead follow")?.status).toBe(
       "outcome_unknown",
     );
@@ -1691,11 +1706,9 @@ describe("PiSession dispatch and stream state", () => {
   });
 
   it("clears a finally failed retry and emits its final error once", async () => {
-    const h = harness();
-    await h.session.send("work");
+    const h = await promptedHarness("work");
     const { emit: event } = h;
-    for (const frame of piFrames("messages/retry-failed"))
-      if (frame.type !== "response") event(frame);
+    for (const frame of retryFailureFrames()) event(frame);
     expect(h.events.filter((e) => e.kind === "retry" || e.kind === "error")).toEqual([
       { kind: "retry", content: "Retrying (1/2 in 1s): 503 fixture service unavailable" },
       { kind: "retry", content: "Retrying (2/2 in 2s): 503 fixture service unavailable" },
@@ -1730,8 +1743,7 @@ describe("PiSession dispatch and stream state", () => {
     });
     const begin = async () => {
       await h.session.send("work");
-      h.clients[0].event(piFrame("agent_start"));
-      h.clients[0].event(piFrame("message_end", { role: "user" }));
+      readRecordedPrompt(h.clients[0].event);
       h.clients[0].event(assistantStart());
     };
     const end = (error = "Antigravity quota exceeded for test.") => {
@@ -1753,19 +1765,16 @@ describe("PiSession dispatch and stream state", () => {
     await begin();
     previous(response);
     end(); // delayed previous turn
-    await begin();
-    observe("streamGenerateContent")!(response);
-    end("403 permission denied");
-    await begin();
-    observe("streamGenerateContent")!(response);
-    end("");
-    await begin();
-    observe("streamGenerateContent")!({ ...response, model: "other" });
-    end();
-    await begin();
-    observe("streamGenerateContent")!(response);
-    observe("streamGenerateContent")!({ ...response, limited: false });
-    end();
+    for (const { replies, error } of [
+      { replies: [response], error: "403 permission denied" },
+      { replies: [response], error: "" },
+      { replies: [{ ...response, model: "other" }] },
+      { replies: [response, { ...response, limited: false }] },
+    ]) {
+      await begin();
+      for (const reply of replies) observe("streamGenerateContent")!(reply);
+      end(error);
+    }
     expect(limits).toEqual([]);
     await begin();
     observe("streamGenerateContent")!(response);
@@ -1811,12 +1820,10 @@ describe("PiSession dispatch and stream state", () => {
   );
 
   it("marks confirmed transport on the terminal Pi error, not the retry banner", async () => {
-    const h = harness();
-    await h.session.send("work");
+    const h = await promptedHarness("work");
     const { emit: event } = h;
     const errorMessage = "OAuth token refresh failed: getaddrinfo ENOTFOUND auth.example.test";
-    for (const frame of piFrames("messages/retry-failed")) {
-      if (frame.type === "response") continue;
+    for (const frame of retryFailureFrames()) {
       if (frame.type === "auto_retry_start") event({ ...frame, errorMessage });
       else if (frame.type === "auto_retry_end") event({ ...frame, finalError: errorMessage });
       else event(frame);
@@ -1890,8 +1897,7 @@ describe("PiSession dispatch and stream state", () => {
   ] as const)(
     "formats and tracks %s tool calls without inventing background runs",
     async (mode, args, count) => {
-      const { session, emit: event, events } = harness();
-      await session.send("work");
+      const { session, emit: event, events } = await promptedHarness("work");
       event({ type: "agent_start" });
       startSubagent(event, args);
       finishSubagent(event, { mode, results: [] });
@@ -1903,8 +1909,7 @@ describe("PiSession dispatch and stream state", () => {
   );
 
   it("projects resolved foreground execution by child index, not launch overrides or plugin metadata", async () => {
-    const { session, emit: event, events } = harness();
-    await session.send("work");
+    const { emit: event, events } = await promptedHarness("work");
     event({ type: "agent_start" });
     startSubagent(event, {
       tasks: [{ agent: "A", model: "requested", thinking: "low" }, { agent: "B" }],
@@ -1940,8 +1945,7 @@ describe("PiSession dispatch and stream state", () => {
   });
 
   it("does not publish pending async model candidates and updates running cards after observation", async () => {
-    const { session, emit: event, events, dir } = harness();
-    await session.send("work");
+    const { session, emit: event, events, dir } = await promptedHarness("work");
     const writeStatus = (state: string, step: Record<string, unknown>) =>
       writeStatusJson(dir, {
         runId: "observed",
@@ -1995,8 +1999,7 @@ describe("PiSession dispatch and stream state", () => {
   });
 
   it("keeps sparse workflow identities separate from later roster indices and sparse RPC responses", async () => {
-    const h = harness({ options: { livePollIntervalMs: 10 } });
-    await h.session.send("workflow");
+    const h = await promptedHarness("workflow", { options: { livePollIntervalMs: 10 } });
     const event = h.clients[0].event;
     const node = (state: string) =>
       asyncSnapshot({
@@ -2034,8 +2037,7 @@ describe("PiSession dispatch and stream state", () => {
   });
 
   it("binds recorded workflow widget lanes without local files while the parent is busy", async () => {
-    const { session, emit: event, events, dir } = harness();
-    await session.send("launch");
+    const { session, emit: event, events, dir } = await promptedHarness("launch");
     const frames = piFrames("messages/subagents-widgets");
     const asyncWidgets = frames.filter((f) => f.widgetKey === "subagent-async");
     event(asyncWidgets[0]);
@@ -2059,8 +2061,7 @@ describe("PiSession dispatch and stream state", () => {
   it.each(["complete", "partial", "failed", "rejected", "paused", "stopped"])(
     "settles pushed %s during the parent turn, then enriches the original card",
     async (terminal) => {
-      const { session, emit: event, events, dir } = harness();
-      await session.send("background");
+      const { session, emit: event, events, dir } = await promptedHarness("background");
       const widget = (state: string) =>
         asyncWidget(
           event,
@@ -2112,8 +2113,7 @@ describe("PiSession dispatch and stream state", () => {
   );
 
   it("uses observed wire execution without status files and ignores queued siblings' candidates", async () => {
-    const { session, emit: event, events, dir } = harness();
-    await session.send("work");
+    const { emit: event, events, dir } = await promptedHarness("work");
     startSubagent(event, { tasks: [{ agent: "A" }, { agent: "B" }], async: true });
     finishSubagent(event, { asyncDir: dir, runId: "wire" });
     notifySubagent(event, {
@@ -2165,8 +2165,7 @@ describe("PiSession dispatch and stream state", () => {
   });
 
   it("does not reopen a completed foreground card for an unrelated async notice", async () => {
-    const h = harness();
-    await h.session.send("work");
+    const h = await promptedHarness("work");
     const { emit: event } = h;
     for (const frame of piFrames("pi-subagents-foreground").filter((f) =>
       ["agent_start", "tool_execution_start", "tool_execution_end"].includes(f.type),
@@ -2185,13 +2184,12 @@ describe("PiSession dispatch and stream state", () => {
   });
 
   it("times thinking even when no intermediate deltas arrive", async () => {
-    const { session, emit: event, events } = harness();
-    await session.send("stream");
+    const { emit: event, events } = await promptedHarness("stream");
     event(piFrame("agent_start"));
-    const clock = vi.spyOn(Date, "now").mockReturnValue(10000);
-    event(piFrame("message_update", { update: "thinking_start" }));
-    clock.mockReturnValue(17000);
-    event(piFrame("message_update", { update: "thinking_end" }));
+    replayTimedFrames(event, [
+      [10000, piFrame("message_update", { update: "thinking_start" })],
+      [17000, piFrame("message_update", { update: "thinking_end" })],
+    ]);
     expect(events.map((e) => [e.kind, e.startedAt, e.durationMs])).toEqual([
       ["thinking_delta", 10000, undefined],
       ["thinking_delta", undefined, 7000],
@@ -2200,9 +2198,7 @@ describe("PiSession dispatch and stream state", () => {
   });
 
   it("places delayed openai-completions thinking before text and freezes its duration", async () => {
-    const { session, emit: event, events } = harness();
-    await session.send("stream");
-    beginAssistant(event);
+    const { emit: event, events } = await startAssistantTurn();
     replayTimedFrames(event, [
       [1_000, thinkingStart],
       [1_500, planDelta],
@@ -2224,9 +2220,7 @@ describe("PiSession dispatch and stream state", () => {
   });
 
   it("places message-end-only thinking before already streamed text", async () => {
-    const { session, emit: event, events } = harness();
-    await session.send("stream");
-    beginAssistant(event);
+    const { emit: event, events } = await startAssistantTurn();
     event(answerDelta);
     event(assistantEnd(planAndAnswer));
     expect(events.find((entry) => entry.kind === "thinking")).toMatchObject({
@@ -2236,10 +2230,8 @@ describe("PiSession dispatch and stream state", () => {
   });
 
   it("bases a later assistant message's thinking offset after earlier reply text", async () => {
-    const { session, emit: event, events } = harness();
-    await session.send("stream");
+    const { emit: event, events } = await startAssistantTurn();
     const first = "First.";
-    beginAssistant(event);
     event(assistantUpdate("text_delta", 0, { delta: "Fir" }));
     event(assistantUpdate("text_end", 0, { content: first }));
     event(assistantUpdate("toolcall_start", 1, { id: "call-1", toolName: "read" }));
@@ -2261,9 +2253,7 @@ describe("PiSession dispatch and stream state", () => {
   });
 
   it("keeps early thinking_end duration and ordering unchanged", async () => {
-    const { session, emit: event, events } = harness();
-    await session.send("stream");
-    beginAssistant(event);
+    const { emit: event, events } = await startAssistantTurn();
     replayTimedFrames(event, [
       [1_000, thinkingStart],
       [1_700, planEnd],
@@ -2308,13 +2298,11 @@ describe("PiSession dispatch and stream state", () => {
   });
 
   it("recovers authoritative end-only output and replaces provisional usage with stats", async () => {
-    const { session, emit: event, events } = harness();
-    await session.send("stream");
+    const { session, emit: event, events } = await promptedHarness("stream");
     event({ type: "agent_start" });
     const orphan = piFrame("tool_execution_end");
     event(orphan); // Drop start and all deltas, not the authoritative closing frames.
-    event(piFrame("message_end", { role: "assistant" }));
-    event(piFrame("agent_settled"));
+    finishRecordedAssistant(event);
     const result = events.find(
       (e) => e.kind === "tool_result" && e.toolUseId === orphan.toolCallId,
     );
@@ -2332,8 +2320,7 @@ describe("PiSession dispatch and stream state", () => {
   });
 
   it("decodes real Pi 1.6 session_start extension UI frames without opening or answering a dialog", async () => {
-    const { session, clients } = harness();
-    await session.send("extension UI");
+    const { session, clients } = await promptedHarness("extension UI");
     const events = vi.fn<(e: ExtensionUiEvent) => void>(),
       unhandled = vi.fn<(e: Frame) => void>();
     session.on("extension_ui", events);
@@ -2500,7 +2487,7 @@ describe("PiSession persisted first-input anchor", () => {
     await h.session.send("first");
     const sessionId = h.session.sessionId!;
     const file = persistFirstInput(h, "first");
-    await vi.waitFor(() => expect(h.session.getState().persistedSessionAnchor).toBeDefined());
+    await waitForPersistedAnchor(h);
     appendConversationEntry(file, "reply", "input", "assistant", "done");
     return { file, sessionId };
   }
@@ -2667,10 +2654,7 @@ describe("PiSession persisted first-input anchor", () => {
     persistFirstInput(h, expanded);
     await delay(20);
     expect(h.session.getState().persistedSessionAnchor).toBeUndefined();
-    h.clients[0].event({
-      type: "message_end",
-      message: { role: "user", content: [{ type: "text", text: expanded }] },
-    });
+    h.emit(userEnd(textBlocks(expanded)));
     await waitForInputAnchor(h);
 
     await resumeWithoutPrompts(h.session.getState());
@@ -2681,10 +2665,7 @@ describe("PiSession persisted first-input anchor", () => {
     await h.session.send("raw");
     await delay(90);
     const finalized = "finalized by an input hook";
-    h.clients[0].event({
-      type: "message_end",
-      message: { role: "user", content: finalized },
-    });
+    h.emit(userEnd(finalized));
     await delay(50);
     persistFirstInput(h, finalized);
     await waitForInputAnchor(h);
@@ -2692,15 +2673,19 @@ describe("PiSession persisted first-input anchor", () => {
     expect(h.done).not.toHaveBeenCalled();
   });
 
-  it("rechecks an expired first-input probe when Pi settles with a valid checkpoint", async () => {
-    const h = harness({ options: { anchorTimeoutMs: 20, anchorPollIntervalMs: 2 } });
-    await h.session.send("late write");
-    await delay(50);
+  function expectUnanchoredInput(h: SessionHarness) {
     expect(h.session.getState()).toMatchObject({
       hasUnanchoredInput: true,
       hasConfirmedTurns: false,
     });
     expect(h.session.getState().persistedSessionAnchor).toBeUndefined();
+  }
+
+  it("rechecks an expired first-input probe when Pi settles with a valid checkpoint", async () => {
+    const h = harness({ options: { anchorTimeoutMs: 20, anchorPollIntervalMs: 2 } });
+    await h.session.send("late write");
+    await delay(50);
+    expectUnanchoredInput(h);
     const file = persistFirstInput(h, "late write");
     settleWithCheckpoint(h, file, "input", 1);
     await vi.waitFor(() =>
@@ -2763,11 +2748,7 @@ describe("PiSession persisted first-input anchor", () => {
     await h.session.send("first");
     persistFirstInput(h, "first", "{broken}\n");
     await delay(60);
-    expect(h.session.getState()).toMatchObject({
-      hasUnanchoredInput: true,
-      hasConfirmedTurns: false,
-    });
-    expect(h.session.getState().persistedSessionAnchor).toBeUndefined();
+    expectUnanchoredInput(h);
   });
 
   it.each([
@@ -3035,12 +3016,7 @@ describe("PiSession bounded recovery", () => {
     );
     h.clients[0].event({ type: "agent_settled" });
     await expect(h.session.send("next")).resolves.toEqual({ disposition: "started" });
-    delayedCheckpoint!.resolve({
-      sessionId: "saved",
-      sessionFile: h.state!.sessionFile!,
-      leafId: "new",
-      entryCount: 7,
-    });
+    delayedCheckpoint!.resolve(savedCheckpoint(h, "new", 7));
     await vi.waitFor(() =>
       expect(h.session.getState()).toMatchObject({ expectedLeafAnchorId: "new", minEntryCount: 7 }),
     );
@@ -3084,7 +3060,7 @@ describe("PiSession interrupt recovery", () => {
     writeSession(path.join(h.dir, "session.jsonl"), h.session.sessionId!, h.dir, [
       conversationEntry("previous", null, "user", "previous"),
     ]);
-    await vi.waitFor(() => expect(h.session.getState().persistedSessionAnchor).toBeDefined());
+    await waitForPersistedAnchor(h);
     old.event({ type: "agent_settled" });
     expect(stats).toHaveBeenCalledOnce();
     await h.session.send("timeout");

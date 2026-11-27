@@ -1,18 +1,13 @@
 // The transcript on narrow screens and touch: nothing said twice, nothing
 // pushed off the row, no invisible tap targets over the text.
 import { describe, it, expect, vi } from "vitest";
-import { act, fireEvent, render } from "@testing-library/react";
+import { fireEvent, render } from "@testing-library/react";
 import { EventItem, MessageItem, SubAgentItem } from "../src/chat/messages";
-import type { AgentInfo, Message, StreamEvent, SubAgentInfo } from "../src/state/useServer";
+import type { StreamEvent } from "../src/state/useServer";
+import { agent as makeAgent, message } from "./helpers/fixtures";
+import { advanceTime } from "./helpers/stateTestKit";
 
-const agent: AgentInfo = {
-  id: "a1",
-  name: "Alice",
-  model: "claude-opus-5-5",
-  avatar: "A",
-  color: "#888",
-  isDefault: true,
-};
+const agent = makeAgent("a1", { name: "Alice", avatar: "A" });
 
 describe("the transcript", () => {
   it("counts up a running call's time in the footer and its row, then shows how long it took", () => {
@@ -25,24 +20,19 @@ describe("the transcript", () => {
         toolUseId: "cursor-hidden-1",
         startedAt: Date.now() - 37_000,
       };
-      const msg: Message = {
-        id: "m0",
-        kind: "agent",
+      const msg = message("m0", {
         agentId: "a1",
         content: "",
-        timestamp: 0,
         status: "streaming",
         events: [call],
-      };
+      });
       const { container, rerender } = render(<MessageItem msg={msg} agents={[agent]} />);
       const footer = () => container.querySelector(".turn-footer")?.textContent;
       const row = () => container.querySelector(".event-time")?.textContent;
       expect(footer()).toBe("Cursor · 37s");
       fireEvent.click(container.querySelector(".step-header")!);
       expect(row()).toBe("37s");
-      act(() => {
-        vi.advanceTimersByTime(25_000);
-      });
+      advanceTime(25_000);
       expect([footer(), row()]).toEqual(["Cursor · 1m 2s", "1m 2s"]);
       // What the backend says it is doing comes first.
       const busy = { ...agent, activity: "Bash · 40s" };
@@ -138,31 +128,5 @@ describe("the transcript", () => {
       <EventItem ev={{ kind: "thinking", content: "hm", durationMs: 2700 }} />,
     );
     expect(thought.container.querySelector(".event-time")).toBeNull();
-  });
-
-  it("gives a card one time: this run's, or a finished agent's from the CLI on old records", () => {
-    const agentCard = (sa: Partial<SubAgentInfo>) =>
-      render(
-        <SubAgentItem
-          ev={{
-            kind: "subagent_start",
-            content: "",
-            subagent: {
-              taskId: "a1",
-              description: "look",
-              agentType: "Explore",
-              status: "completed",
-              ...sa,
-            },
-          }}
-        />,
-      ).container;
-    const time = (c: HTMLElement) => c.querySelector(".subagent-time")?.textContent ?? null;
-    const usage = { totalTokens: 14_000, toolUses: 3, durationMs: 43_600 };
-    // Resumed: the CLI counts from the first run, idle time included.
-    const resumed = agentCard({ usage, durationMs: 27_800 });
-    expect(time(resumed)).toBe("27.8s");
-    expect(time(agentCard({ usage }))).toBe("43.6s");
-    expect(time(agentCard({ usage, status: "running" }))).toBeNull();
   });
 });

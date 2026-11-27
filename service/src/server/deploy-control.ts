@@ -193,6 +193,7 @@ export class DeployControl {
         if (line.length > 8192) return client.destroy();
         if (!line.includes("\n")) return;
         client.pause();
+        const respond = (value: unknown) => client.end(JSON.stringify(value) + "\n");
         void Promise.resolve()
           .then(() => {
             const message: unknown = JSON.parse(line);
@@ -200,13 +201,8 @@ export class DeployControl {
               throw new Error("Invalid request");
             return this.request(message as Record<string, unknown>);
           })
-          .then(
-            (value) => client.end(JSON.stringify(value) + "\n"),
-            (err: unknown) =>
-              client.end(
-                JSON.stringify({ error: err instanceof Error ? err.message : "Invalid request" }) +
-                  "\n",
-              ),
+          .then(respond, (err: unknown) =>
+            respond({ error: err instanceof Error ? err.message : "Invalid request" }),
           );
       });
     });

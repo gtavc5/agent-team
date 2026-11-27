@@ -1,7 +1,7 @@
 // Runs the real server (src/index.ts) in a child process against a scratch
 // base dir. HOME points at an empty dir and no agents are seeded, so no
 // Claude/Codex session can ever start from here.
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, onTestFinished } from "vitest";
 import { spawn, ChildProcess } from "child_process";
 import * as fs from "fs";
 import * as http from "http";
@@ -42,6 +42,9 @@ function authenticatedRequest(pathname: string, options: RequestOptions = {}) {
 
 function connect() {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/`, { headers: { Cookie: cookie } });
+  onTestFinished(() => {
+    if (ws.readyState < WebSocket.CLOSING) ws.close();
+  });
   const inbox: Record<string, unknown>[] = [];
   const waiters: Array<{ type: string; resolve: (m: Record<string, unknown>) => void }> = [];
   ws.on("message", (raw: Buffer) => {
@@ -57,8 +60,23 @@ function connect() {
       else waiters.push({ type, resolve });
     });
   const send = (message: Record<string, unknown>) => ws.send(JSON.stringify(message));
-  return new Promise<{ ws: WebSocket; next: typeof next; send: typeof send }>((resolve, reject) => {
-    ws.once("open", () => resolve({ ws, next, send }));
+  const historyPage = (limit: unknown, before?: number) => {
+    send({ type: "load_messages", workspaceId: "ws-h", before, limit });
+    return next("workspace_messages");
+  };
+  const addAgent = (model: string, effort: string) =>
+    send({
+      type: "add_agent",
+      workspaceId: "ws-h",
+      name: "G",
+      model,
+      avatar: "x",
+      color: "#888",
+      effort,
+    });
+  const client = { ws, next, send, historyPage, addAgent };
+  return new Promise<typeof client>((resolve, reject) => {
+    ws.once("open", () => resolve(client));
     ws.once("error", reject);
   });
 }
@@ -295,39 +313,31 @@ describe("server websocket", () => {
   });
 
   it("returns no history rows for a zero limit, including timestamp ties", async () => {
-    const { ws, next, send } = await connect();
-    try {
-      for (const [before, limit, hasMore] of [
-        [undefined, 0, true],
-        [1002, 0, true],
-        [1002, -1, true],
-        [1, -1, false],
-      ]) {
-        send({ type: "load_messages", workspaceId: "ws-h", before, limit });
-        expect(await next("workspace_messages")).toMatchObject({ messages: [], hasMore });
-      }
-      send({ type: "load_messages", workspaceId: "ws-h", limit: "bad" });
-      const page = await next("workspace_messages");
-      expect(page.hasMore).toBe(false);
-      expect((page.messages as Message[]).map(({ id }) => id)).toContain("m0");
-    } finally {
-      ws.close();
+    const { historyPage } = await connect();
+    for (const [before, limit, hasMore] of [
+      [undefined, 0, true],
+      [1002, 0, true],
+      [1002, -1, true],
+      [1, -1, false],
+    ] as const) {
+      expect(await historyPage(limit, before)).toMatchObject({ messages: [], hasMore });
     }
+    const page = await historyPage("bad");
+    expect(page.hasMore).toBe(false);
+    expect((page.messages as Message[]).map(({ id }) => id)).toContain("m0");
   });
 
   it("pages back through history without skipping same-millisecond messages", async () => {
-    const { ws, next, send } = await connect();
+    const { historyPage } = await connect();
     const seen: Message[] = [];
     let before: number | undefined;
     for (let i = 0; i < 10; i++) {
-      send({ type: "load_messages", workspaceId: "ws-h", before, limit: 2 });
-      const page = await next("workspace_messages");
+      const page = await historyPage(2, before);
       const known = new Set(seen.map((m) => m.id));
       seen.unshift(...(page.messages as Message[]).filter((m) => !known.has(m.id)));
       if (!page.hasMore) break;
       before = seen[0].timestamp;
     }
-    ws.close();
     expect(seen.map((m) => m.id)).toEqual(HISTORY.map((m) => m.id));
   });
 
@@ -386,38 +396,20 @@ describe("server websocket", () => {
   });
 
   it("adds no agent at an effort its model lacks", async () => {
-    const { ws, next, send } = await connect();
-    send({
-      type: "add_agent",
-      workspaceId: "ws-h",
-      name: "G",
-      model: "gpt-5.5",
-      avatar: "x",
-      color: "#888",
-      effort: "max",
-    });
+    const { next, addAgent } = await connect();
+    addAgent("gpt-5.5", "max");
     expect((await next("error")).message).toBe("gpt-5.5 has no effort max");
-    ws.close();
   });
 
   it("adds an agent at the effort chosen, telling every client the levels it takes", async () => {
-    const { ws, next, send } = await connect();
+    const { next, addAgent } = await connect();
     await next("init");
-    send({
-      type: "add_agent",
-      workspaceId: "ws-h",
-      name: "G",
-      model: "gpt-5.6-sol",
-      avatar: "x",
-      color: "#888",
-      effort: "high",
-    });
+    addAgent("gpt-5.6-sol", "high");
     expect((await next("agent_added")).agent).toMatchObject({
       name: "G",
       effort: "high",
       effortLevels: ["low", "medium", "high", "xhigh", "max", "ultra"],
     });
-    ws.close();
   });
 
   it("stops turns without a word and says when there is no wake-up to cancel", async () => {

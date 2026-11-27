@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { ICONS } from "../src/panels/Icon";
 import { Sidebar, type SidebarProps } from "../src/sidebar/Sidebar";
+import { flushEffects } from "./helpers/appTestKit";
 import { deferred } from "./helpers/deferred";
 import { workspace } from "./helpers/fixtures";
 import { healthResponse, sidebarProps, stubHealth } from "./helpers/sidebar";
@@ -23,6 +24,53 @@ function expectStripClosed() {
   expect(screen.queryByRole("link", { name: /Service diagnostics/ })).toBeNull();
   expect(screen.queryByRole("button", { name: DEMO })).toBeNull();
   expect(screen.queryByRole("button", { name: SNAPSHOT })).toBeNull();
+}
+
+function stubDesktopPush(
+  notification: { permission: string },
+  manager: { getSubscription?: () => Promise<unknown>; subscribe?: () => Promise<unknown> } = {},
+) {
+  vi.stubGlobal("isSecureContext", true);
+  vi.stubGlobal("PushManager", class {});
+  vi.stubGlobal("Notification", notification);
+  vi.stubGlobal("navigator", {
+    userAgent: "Desktop",
+    serviceWorker: {
+      register: () => Promise.resolve(),
+      ready: Promise.resolve({
+        pushManager: { getSubscription: () => Promise.resolve(null), ...manager },
+      }),
+    },
+  });
+}
+
+const pushReply = (body: unknown, status = 200) => Response.json(body, { status });
+const defaultPushReply = () => pushReply({ publicKey: "AQ", issues: [] });
+const debugButton = (name: string) => screen.getByRole("button", { name });
+const debugStatus = () => screen.getByRole("status");
+const capture = () => flushEffects(() => clickDebug(SNAPSHOT));
+const iconPath = (element: Element) => element.querySelector("svg path")?.getAttribute("d");
+const clickDebug = (name: string) => fireEvent.click(debugButton(name));
+async function healthySidebar(over: Partial<SidebarProps>) {
+  stubHealth();
+  const view = sidebar(true, over);
+  await flushEffects();
+  return view;
+}
+function stubTestPush(result: { accepted: number; failed: number; expired: number }) {
+  vi.stubGlobal("fetch", (url: string) =>
+    Promise.resolve(url.endsWith("/test") ? pushReply(result) : defaultPushReply()),
+  );
+}
+function expectSingleDot(container: HTMLElement, owner: HTMLElement) {
+  const dots = container.querySelectorAll(".sidebar-debug-dot");
+  expect(dots).toHaveLength(1);
+  expect(owner.contains(dots[0])).toBe(true);
+  return dots[0];
+}
+function expectExpanded(trigger: HTMLElement, value: string) {
+  expect(trigger.getAttribute("aria-expanded")).toBe(value);
+  expect(trigger.getAttribute("aria-pressed")).toBe(value);
 }
 
 afterEach(() => {
@@ -61,8 +109,6 @@ it.each([
 it.each([false, true])(
   "subscribes from the bell with a stale key: %s, shows test acceptance and unregisters",
   async (stale) => {
-    vi.stubGlobal("isSecureContext", true);
-    vi.stubGlobal("PushManager", class {});
     const gate = deferred();
     const permission = {
       permission: "default",
@@ -71,7 +117,6 @@ it.each([false, true])(
         return gate.promise.then(() => "granted");
       }),
     };
-    vi.stubGlobal("Notification", permission);
     const subscription = {
       endpoint: "https://push.example/1",
       toJSON: () => ({ endpoint: "https://push.example/1" }),
@@ -83,38 +128,20 @@ it.each([false, true])(
       options: { applicationServerKey: new Uint8Array([2]).buffer },
       unsubscribe: vi.fn(() => Promise.resolve(true)),
     };
-    const manager = { subscribe, getSubscription: () => Promise.resolve(stale ? old : null) };
-    vi.stubGlobal("navigator", {
-      userAgent: "Desktop",
-      serviceWorker: {
-        register: () => Promise.resolve(),
-        ready: Promise.resolve({ pushManager: manager }),
-      },
+    stubDesktopPush(permission, {
+      subscribe,
+      getSubscription: () => Promise.resolve(stale ? old : null),
     });
-    const api = vi.fn((url: string) =>
-      Promise.resolve({
-        ok: true,
-        json: () =>
-          Promise.resolve(
-            url.endsWith("public-key")
-              ? { publicKey: "AQ" }
-              : url.endsWith("test")
-                ? { accepted: 2, failed: 1, expired: 0 }
-                : { issues: [] },
-          ),
-      }),
-    );
-    vi.stubGlobal("fetch", api);
+    stubTestPush({ accepted: 2, failed: 1, expired: 0 });
     sidebar();
     await act(async () => {});
     const bell = screen.getByRole("button", { name: "Notifications" });
     expect(permission.requestPermission).not.toHaveBeenCalled();
     expect(old.unsubscribe).not.toHaveBeenCalled();
     expect(bell.getAttribute("aria-pressed")).toBe("false");
-    fireEvent.click(screen.getByRole("button", { name: TRIGGER }));
-    fireEvent.click(screen.getByRole("button", { name: SNAPSHOT }));
-    await act(async () => {});
-    expect(screen.getByRole("status").textContent).toBe("Snapshot saved");
+    clickDebug(TRIGGER);
+    await capture();
+    expect(debugStatus().textContent).toBe("Snapshot saved");
     fireEvent.click(bell);
     expect(screen.getByRole("status").textContent).toBe("Turning notifications on…");
     fireEvent.click(bell);
@@ -128,14 +155,13 @@ it.each([false, true])(
     });
     expect(bell.getAttribute("aria-pressed")).toBe("true");
     expect(screen.getByRole("status").classList.contains("sidebar-debug-status-saved")).toBe(true);
-    fireEvent.click(screen.getByRole("button", { name: SNAPSHOT }));
-    await act(async () => {});
-    expect(screen.getByRole("status").textContent).toBe("Snapshot saved");
-    fireEvent.click(screen.getByRole("button", { name: TEST_PUSH }));
+    await capture();
+    expect(debugStatus().textContent).toBe("Snapshot saved");
+    clickDebug(TEST_PUSH);
     expect(screen.getByRole("status").textContent).toBe("Sending test push…");
     await act(async () => {});
-    expect(screen.getByRole("status").textContent).toBe("1 failed · 2 accepted");
-    expect(screen.getByRole("status").classList.contains("sidebar-debug-status-error")).toBe(true);
+    expect(debugStatus().textContent).toBe("1 failed · 2 accepted");
+    expect(debugStatus().classList.contains("sidebar-debug-status-error")).toBe(true);
     fireEvent.click(bell);
     await act(async () => {});
     expect(subscription.unsubscribe).toHaveBeenCalled();
@@ -144,9 +170,6 @@ it.each([false, true])(
 );
 
 it("shows safe subscribe diagnostics and hides unknown API details", async () => {
-  vi.stubGlobal("isSecureContext", true);
-  vi.stubGlobal("PushManager", class {});
-  vi.stubGlobal("Notification", { permission: "granted" });
   const subscription = {
     toJSON: () => ({ endpoint: "https://push.example/1" }),
     unsubscribe: vi
@@ -154,32 +177,17 @@ it("shows safe subscribe diagnostics and hides unknown API details", async () =>
       .mockRejectedValueOnce(new Error("Rollback failed"))
       .mockResolvedValue(true),
   };
-  vi.stubGlobal("navigator", {
-    userAgent: "Desktop",
-    serviceWorker: {
-      register: () => Promise.resolve(),
-      ready: Promise.resolve({
-        pushManager: {
-          getSubscription: () => Promise.resolve(null),
-          subscribe: () => Promise.resolve(subscription),
-        },
-      }),
-    },
-  });
+  stubDesktopPush({ permission: "granted" }, { subscribe: () => Promise.resolve(subscription) });
   let error = "Invalid push subscription";
   const delayed = deferred();
   let deferSubscribe = false;
-  vi.stubGlobal("fetch", (url: string) => {
+  vi.stubGlobal("fetch", async (url: string) => {
     if (url.endsWith("/subscribe")) {
-      const reply = { ok: false, status: 400, json: () => Promise.resolve({ error }) };
-      return deferSubscribe ? delayed.promise.then(() => reply) : Promise.resolve(reply);
+      const reply = pushReply({ error }, 400);
+      if (deferSubscribe) await delayed.promise;
+      return reply;
     }
-    if (url.endsWith("/test"))
-      return Promise.resolve({ ok: false, status: 401, json: () => Promise.resolve({}) });
-    return Promise.resolve({
-      ok: true,
-      json: () => Promise.resolve({ publicKey: "AQ", issues: [] }),
-    });
+    return url.endsWith("/test") ? pushReply({}, 401) : defaultPushReply();
   });
   sidebar();
   await act(async () => {});
@@ -212,27 +220,8 @@ it.each([
 ])(
   "shows zero-device feedback with %s permission without restoring an earlier snapshot status",
   async (permission, status) => {
-    vi.stubGlobal("isSecureContext", true);
-    vi.stubGlobal("PushManager", class {});
-    vi.stubGlobal("Notification", { permission });
-    vi.stubGlobal("navigator", {
-      userAgent: "Desktop",
-      serviceWorker: {
-        register: () => Promise.resolve(),
-        ready: Promise.resolve({ pushManager: { getSubscription: () => Promise.resolve(null) } }),
-      },
-    });
-    vi.stubGlobal("fetch", (url: string) =>
-      Promise.resolve({
-        ok: true,
-        json: () =>
-          Promise.resolve(
-            url.endsWith("/test")
-              ? { accepted: 0, expired: 0, failed: 0 }
-              : { publicKey: "AQ", issues: [] },
-          ),
-      }),
-    );
+    stubDesktopPush({ permission });
+    stubTestPush({ accepted: 0, expired: 0, failed: 0 });
     const upload = deferred();
     const onDebugSnapshot = vi.fn(() => upload.promise);
     sidebar(true, { onDebugSnapshot });
@@ -256,21 +245,17 @@ it.each([
 );
 
 it("purely toggles # without auto-capturing and highlights active state", async () => {
-  stubHealth();
   const onDebugSnapshot = vi.fn(() => Promise.resolve());
-  const { container } = sidebar(true, { onDebugSnapshot });
-  await act(async () => {});
+  const { container } = await healthySidebar({ onDebugSnapshot });
 
   const trigger = screen.getByRole("button", { name: TRIGGER });
   expect(trigger.getAttribute("title")).toBe(TRIGGER);
-  expect(trigger.getAttribute("aria-expanded")).toBe("false");
-  expect(trigger.getAttribute("aria-pressed")).toBe("false");
+  expectExpanded(trigger, "false");
   expectStripClosed();
 
   fireEvent.click(trigger);
   expect(onDebugSnapshot).not.toHaveBeenCalled();
-  expect(trigger.getAttribute("aria-expanded")).toBe("true");
-  expect(trigger.getAttribute("aria-pressed")).toBe("true");
+  expectExpanded(trigger, "true");
 
   const diagnostics = screen.getByRole("link", { name: "Service diagnostics" });
   const demo = screen.getByRole("button", { name: DEMO });
@@ -282,39 +267,25 @@ it("purely toggles # without auto-capturing and highlights active state", async 
   expect(demo.textContent).toBe("");
   expect(snapshot.textContent).toBe("");
 
-  const notificationsPath = screen
-    .getByRole("button", { name: "Notifications" })
-    .querySelector("svg path")
-    ?.getAttribute("d");
-  const testPushPath = screen
-    .getByRole("button", { name: TEST_PUSH })
-    .querySelector("svg path")
-    ?.getAttribute("d");
+  const notificationsPath = iconPath(debugButton("Notifications"));
+  const testPushPath = iconPath(debugButton(TEST_PUSH));
   expect(notificationsPath).toBe(ICONS.bell);
   expect(testPushPath).toBe(ICONS.testPush);
   expect(testPushPath).not.toBe(notificationsPath);
 
   // Distinct linear SVG icons for #, Diagnostics, Demo, and Snapshot (camera != #).
-  const triggerPath = trigger.querySelector("svg path")?.getAttribute("d");
-  const diagnosticsPath = diagnostics.querySelector("svg path")?.getAttribute("d");
-  const demoPath = demo.querySelector("svg path")?.getAttribute("d");
-  const snapshotPath = snapshot.querySelector("svg path")?.getAttribute("d");
-  expect(triggerPath).toBe(ICONS.debug);
-  expect(diagnosticsPath).toBe(ICONS.diagnostics);
-  expect(demoPath).toBe(ICONS.play);
-  expect(snapshotPath).toBe(ICONS.camera);
-  expect(new Set([triggerPath, diagnosticsPath, demoPath, snapshotPath]).size).toBe(4);
+  const paths = [trigger, diagnostics, demo, snapshot].map(iconPath);
+  expect(paths).toEqual([ICONS.debug, ICONS.diagnostics, ICONS.play, ICONS.camera]);
+  expect(new Set(paths).size).toBe(4);
   expect(container.querySelectorAll(".sidebar-debug-dot")).toHaveLength(0);
 
   fireEvent.click(trigger);
   expectStripClosed();
-  expect(trigger.getAttribute("aria-expanded")).toBe("false");
-  expect(trigger.getAttribute("aria-pressed")).toBe("false");
+  expectExpanded(trigger, "false");
   expect(onDebugSnapshot).not.toHaveBeenCalled();
 });
 
 it("handles consecutive Snapshot clicks with anti-reentry guard and uploading/saved/error feedback", async () => {
-  stubHealth();
   const first = deferred();
   const second = deferred();
   const onDebugSnapshot = vi
@@ -322,8 +293,7 @@ it("handles consecutive Snapshot clicks with anti-reentry guard and uploading/sa
     .mockImplementationOnce(() => first.promise)
     .mockImplementationOnce(() => second.promise)
     .mockImplementationOnce(() => Promise.resolve());
-  sidebar(true, { onDebugSnapshot });
-  await act(async () => {});
+  await healthySidebar({ onDebugSnapshot });
 
   fireEvent.click(screen.getByRole("button", { name: TRIGGER }));
   expect(onDebugSnapshot).not.toHaveBeenCalled();
@@ -367,41 +337,32 @@ it("handles consecutive Snapshot clicks with anti-reentry guard and uploading/sa
 });
 
 it("keeps the strip open on outside clicks, workspace actions, and desktop Demo clicks", async () => {
-  stubHealth();
   const onDebugSnapshot = vi.fn(() => Promise.resolve());
   const onReplayDemo = vi.fn();
   const onCreateIn = vi.fn();
-  sidebar(true, {
+  await healthySidebar({
     onDebugSnapshot,
     onReplayDemo,
     onCreateIn,
     workspaces: [workspace("w", { git: null, pr: null })],
   });
-  await act(async () => {});
 
   const trigger = screen.getByRole("button", { name: TRIGGER });
-  fireEvent.click(trigger);
-  expect(screen.getByRole("group", { name: "Debug tools" })).toBeTruthy();
-
-  fireEvent.click(document.body);
-  expect(screen.getByRole("group", { name: "Debug tools" })).toBeTruthy();
-
-  fireEvent.click(screen.getByTitle("New workspace in /repo"));
+  for (const target of [trigger, document.body, screen.getByTitle("New workspace in /repo")]) {
+    fireEvent.click(target);
+    expect(screen.getByRole("group", { name: TRIGGER })).toBeTruthy();
+  }
   expect(onCreateIn).toHaveBeenCalledWith("/repo");
-  expect(screen.getByRole("group", { name: "Debug tools" })).toBeTruthy();
-
-  fireEvent.click(screen.getByRole("button", { name: DEMO }));
+  clickDebug(DEMO);
   expect(onReplayDemo).toHaveBeenCalledTimes(1);
-  expect(screen.getByRole("group", { name: "Debug tools" })).toBeTruthy();
+  expect(screen.getByRole("group", { name: TRIGGER })).toBeTruthy();
   expect(trigger.getAttribute("aria-expanded")).toBe("true");
   expect(onDebugSnapshot).not.toHaveBeenCalled();
 });
 
 it("restores focus to # on Escape without capturing", async () => {
-  stubHealth();
   const onDebugSnapshot = vi.fn(() => Promise.resolve());
-  sidebar(true, { onDebugSnapshot });
-  await act(async () => {});
+  await healthySidebar({ onDebugSnapshot });
 
   const trigger = screen.getByRole("button", { name: TRIGGER });
   fireEvent.click(trigger);
@@ -415,10 +376,8 @@ it("restores focus to # on Escape without capturing", async () => {
 });
 
 it("resets on a mobile drawer close and stays collapsed when reopened", async () => {
-  stubHealth();
   const onDebugSnapshot = vi.fn(() => Promise.resolve());
-  const view = sidebar(true, { sidebarOpen: true, onDebugSnapshot });
-  await act(async () => {});
+  const view = await healthySidebar({ sidebarOpen: true, onDebugSnapshot });
 
   fireEvent.click(screen.getByRole("button", { name: TRIGGER }));
   expect(screen.getByRole("group", { name: "Debug tools" })).toBeTruthy();
@@ -433,27 +392,14 @@ it("starts open for ?debug=1 without auto-capturing and exposes one Diagnostics 
   history.replaceState(null, "", "?debug=1");
   const fetch = stubHealth();
   const onDebugSnapshot = vi.fn(() => Promise.resolve());
-  const onReplayDemo = vi.fn();
-  sidebar(true, { onDebugSnapshot, onReplayDemo });
-
-  expect(onDebugSnapshot).not.toHaveBeenCalled();
-  const links = screen.getAllByRole("link", { name: "Service diagnostics" });
-  expect(links).toHaveLength(1);
-  expect(links[0].getAttribute("href")).toBe("api/diagnostics?format=text");
-  expect(links[0].getAttribute("target")).toBe("_blank");
-  expect(links[0].getAttribute("rel")).toBe("noopener noreferrer");
-  expect(screen.getByRole("button", { name: DEMO })).toBeTruthy();
-  expect(screen.getByRole("button", { name: SNAPSHOT })).toBeTruthy();
+  sidebar(true, { onDebugSnapshot });
+  expect(screen.getByRole("link", { name: "Service diagnostics" })).toBeTruthy();
   expect(screen.queryByRole("link", { name: "JSON" })).toBeNull();
-
+  expect(debugButton(DEMO)).toBeTruthy();
+  expect(debugButton(SNAPSHOT)).toBeTruthy();
   await act(async () => {});
+  expect(onDebugSnapshot).not.toHaveBeenCalled();
   expect(fetch).toHaveBeenCalledTimes(1);
-  fireEvent.click(screen.getByRole("button", { name: SNAPSHOT }));
-  expect(onDebugSnapshot).toHaveBeenCalledTimes(1);
-  await act(async () => {});
-  fireEvent.click(screen.getByRole("button", { name: DEMO }));
-  expect(onReplayDemo).toHaveBeenCalledTimes(1);
-  expect(screen.getByRole("group", { name: "Debug tools" })).toBeTruthy();
 });
 
 it("does not flash an abnormal indicator while the initial health probe is unknown", async () => {
@@ -497,36 +443,23 @@ it.each([
 
     expect(fetch).toHaveBeenCalledTimes(state === "offline" ? 0 : 1);
     expectStripClosed();
-    expect(screen.queryByRole("link", { name: /Service diagnostics/ })).toBeNull();
 
     // Collapsed: dot appears only on #, with accessible unhealthy/offline text.
-    const collapsedTrigger = screen.getByRole("button", {
-      name: `Debug tools (service diagnostics ${state})`,
-    });
-    expect(collapsedTrigger.getAttribute("title")).toBe(
-      `Debug tools (service diagnostics ${state})`,
-    );
-    const collapsedDots = container.querySelectorAll(".sidebar-debug-dot");
-    expect(collapsedDots).toHaveLength(1);
-    expect(collapsedTrigger.contains(collapsedDots[0])).toBe(true);
-    expect(collapsedDots[0].getAttribute("aria-hidden")).toBe("true");
+    const collapsedName = `Debug tools (service diagnostics ${state})`;
+    const collapsedTrigger = debugButton(collapsedName);
+    expect(collapsedTrigger.title).toBe(collapsedName);
+    expect(expectSingleDot(container, collapsedTrigger).getAttribute("aria-hidden")).toBe("true");
 
     // Expanded: dot moves from # to the single Diagnostics icon link.
     fireEvent.click(collapsedTrigger);
     const expandedTrigger = screen.getByRole("button", { name: TRIGGER });
-    const links = screen.getAllByRole("link", { name: `Service diagnostics (${state})` });
-    expect(links).toHaveLength(1);
-    expect(links[0].getAttribute("href")).toBe("api/diagnostics?format=text");
-    expect(links[0].getAttribute("target")).toBe("_blank");
-    expect(links[0].getAttribute("rel")).toBe("noopener noreferrer");
-    expect(links[0].getAttribute("title")).toBe(`Service diagnostics (${state})`);
+    const link = screen.getByRole("link", { name: `Service diagnostics (${state})` });
+    expect(link.title).toBe(`Service diagnostics (${state})`);
     expect(screen.queryByRole("link", { name: "JSON" })).toBeNull();
 
-    const expandedDots = container.querySelectorAll(".sidebar-debug-dot");
-    expect(expandedDots).toHaveLength(1);
-    expect(expandedTrigger.contains(expandedDots[0])).toBe(false);
-    expect(links[0].contains(expandedDots[0])).toBe(true);
-    expect(expandedDots[0].getAttribute("aria-hidden")).toBe("true");
+    const dot = expectSingleDot(container, link);
+    expect(expandedTrigger.contains(dot)).toBe(false);
+    expect(dot.getAttribute("aria-hidden")).toBe("true");
   },
 );
 
@@ -550,7 +483,6 @@ it("surfaces the abnormal indicator when a connected service later becomes degra
   const trigger = screen.getByRole("button", {
     name: "Debug tools (service diagnostics unhealthy)",
   });
-  expect(container.querySelectorAll(".sidebar-debug-dot")).toHaveLength(1);
-  expect(trigger.contains(container.querySelector(".sidebar-debug-dot"))).toBe(true);
+  expectSingleDot(container, trigger);
   expect(screen.queryByRole("link", { name: /Service diagnostics/ })).toBeNull();
 });

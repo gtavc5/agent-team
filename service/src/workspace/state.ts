@@ -56,12 +56,8 @@ const histories = new Map<string, HistoryDb>();
 
 export function historyOf(baseDir: string): HistoryDb {
   const file = path.resolve(historyFile(baseDir));
-  let db = histories.get(file);
-  if (!db) {
-    db = new HistoryDb(file);
-    histories.set(file, db);
-  }
-  return db;
+  if (!histories.has(file)) histories.set(file, new HistoryDb(file));
+  return histories.get(file)!;
 }
 
 export function closeHistory(baseDir: string): void {
@@ -167,6 +163,8 @@ export function isLoggedEvent(event: StreamEvent): boolean {
 
 // appendLog runs on every stream event; only stat the directory once per workspace.
 const ensuredLogDirs = new Set<string>();
+const { O_APPEND, O_CREAT, O_WRONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+const LOG_FLAGS = O_APPEND | O_CREAT | O_WRONLY | O_NOFOLLOW | O_NONBLOCK;
 
 export function appendLog(baseDir: string, workspaceId: string, entry: unknown): void {
   const layout = yaatLayout(baseDir);
@@ -177,13 +175,7 @@ export function appendLog(baseDir: string, workspaceId: string, entry: unknown):
     restrictPrivateFile(file, layout.root);
     ensuredLogDirs.add(dir);
   }
-  const flags =
-    fs.constants.O_APPEND |
-    fs.constants.O_CREAT |
-    fs.constants.O_WRONLY |
-    fs.constants.O_NOFOLLOW |
-    fs.constants.O_NONBLOCK;
-  const fd = fs.openSync(file, flags, PRIVATE_FILE_MODE);
+  const fd = fs.openSync(file, LOG_FLAGS, PRIVATE_FILE_MODE);
   try {
     fs.appendFileSync(fd, JSON.stringify(entry) + "\n");
   } finally {

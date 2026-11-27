@@ -4,6 +4,7 @@ import { writeAtomicText } from "../storage/atomic-write";
 import { ensurePrivateDir } from "../storage/layout";
 import TOML from "@iarna/toml";
 import { DirWatcher, filesSignature } from "./watch";
+import { listCachedProjectFiles } from "./store";
 
 // A project's objectives: one TOML file per objective under
 // <dir>/<area>/<name>.toml, so the lead (through its tools), the user (by
@@ -127,33 +128,16 @@ export class ObjectiveStore {
   // Every objective file, active and archived, parsed; unreadable ones as
   // BrokenObjective. Never throws for what is on disk.
   list(): Entry[] {
-    const out: Entry[] = [];
-    const present = new Set<string>();
-    for (const { file, id, archived, badName } of this.files()) {
-      let key: string;
-      try {
-        const st = fs.statSync(file);
-        if (!st.isFile()) continue;
-        key = `${st.ino}:${st.size}:${st.mtimeMs}`;
-      } catch {
-        continue;
-      }
-      present.add(file);
-      if (badName) {
-        out.push({ id, error: "bad file name: use lowercase letters, digits and -", archived });
-        continue;
-      }
-      const cached = this.cache.get(file);
-      if (cached?.key === key) {
-        out.push(cached.value);
-        continue;
-      }
-      const value = this.read(file, id, archived);
-      this.cache.set(file, { key, value });
-      out.push(value);
-    }
-    for (const file of this.cache.keys()) if (!present.has(file)) this.cache.delete(file);
-    return out.sort((a, b) => a.id.localeCompare(b.id));
+    return listCachedProjectFiles(
+      this.cache,
+      this.files().map(({ file, id, archived, badName }) => ({
+        file,
+        ...(badName && {
+          invalid: { id, error: "bad file name: use lowercase letters, digits and -", archived },
+        }),
+        read: () => this.read(file, id, archived),
+      })),
+    );
   }
 
   // How many objective files there are and their bytes, on the board and in
@@ -247,9 +231,7 @@ export class ObjectiveStore {
   }
 
   private fileOf(id: string, archived: boolean): string {
-    return archived
-      ? path.join(this.dir, ARCHIVE, `${id}.toml`)
-      : path.join(this.dir, `${id}.toml`);
+    return path.join(this.dir, archived ? ARCHIVE : "", `${id}.toml`);
   }
 
   private areaDirs(root: string): string[] {
@@ -293,10 +275,10 @@ export class ObjectiveStore {
   private read(file: string, id: string, archived: boolean): Entry {
     try {
       const o = parse(id, fs.readFileSync(file, "utf-8"), fs.statSync(file).mtimeMs);
-      return archived ? { ...o, archived } : o;
+      return { ...o, ...(archived && { archived }) };
     } catch (e) {
       const error = e instanceof Error ? e.message.split("\n")[0] : String(e);
-      return archived ? { id, error, archived } : { id, error };
+      return { id, error, ...(archived && { archived }) };
     }
   }
 }
@@ -451,10 +433,7 @@ export function isTombstone(o: Objective): boolean {
     !o.goal &&
     !o.context &&
     !o.notes &&
-    o.dependsOn.length === 0 &&
-    o.tasks.length === 0 &&
-    o.decisions.length === 0 &&
-    o.sessions.length === 0
+    ![o.dependsOn, o.tasks, o.decisions, o.sessions].some((list) => list.length)
   );
 }
 

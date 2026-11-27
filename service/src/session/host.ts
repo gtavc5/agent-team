@@ -166,24 +166,7 @@ export class LocalHost implements Host {
   }
 
   createSession(agentId: string, config: SessionConfig): HostSessionHandle {
-    if (this.closing) throw new Error("LocalHost is closing");
-    const recorder = this.workspaceUsageRecorder(config.workspaceId);
-    let session: HostSessionHandle;
-    if (config.backend === "codex") {
-      session = new CodexSession(config, recorder);
-    } else if (config.backend === "pi") {
-      session = new PiSession(
-        { ...config, agentId },
-        {
-          panelHttp: this.getPanelHttp(),
-          recordUsage: recorder?.recordUsage,
-          ccpaProxy: this.ccpaProxy?.(),
-        },
-      );
-    } else {
-      throw new Error(`Backend "${config.backend ?? "unknown"}" cannot create new sessions`);
-    }
-    return this.track(agentId, session);
+    return this.openSession(agentId, config);
   }
 
   replaceSession(agentId: string, config: SessionConfig): HostSessionHandle {
@@ -215,22 +198,34 @@ export class LocalHost implements Host {
   }
 
   restoreSession(agentId: string, state: SessionState): HostSessionHandle {
+    return this.openSession(agentId, state.config, state);
+  }
+
+  private openSession(
+    agentId: string,
+    config: SessionConfig,
+    restored?: SessionState,
+  ): HostSessionHandle {
     if (this.closing) throw new Error("LocalHost is closing");
-    const recorder = this.workspaceUsageRecorder(state.config.workspaceId);
+    const recorder = this.workspaceUsageRecorder(config.workspaceId);
     let session: HostSessionHandle;
-    if (state.config.backend === "codex") {
-      session = CodexSession.fromState(state, recorder);
-    } else if (state.config.backend === "pi") {
-      session = PiSession.fromState(
-        { ...state, config: { ...state.config, agentId } },
-        {
-          panelHttp: this.getPanelHttp(),
-          recordUsage: recorder?.recordUsage,
-          ccpaProxy: this.ccpaProxy?.(),
-        },
-      );
+    if (config.backend === "codex") {
+      session = restored
+        ? CodexSession.fromState(restored, recorder)
+        : new CodexSession(config, recorder);
+    } else if (config.backend === "pi") {
+      const options = {
+        panelHttp: this.getPanelHttp(),
+        recordUsage: recorder?.recordUsage,
+        ccpaProxy: this.ccpaProxy?.(),
+      };
+      session = restored
+        ? PiSession.fromState({ ...restored, config: { ...config, agentId } }, options)
+        : new PiSession({ ...config, agentId }, options);
+    } else if (restored) {
+      session = new ReadOnlyLegacySession(restored);
     } else {
-      session = new ReadOnlyLegacySession(state);
+      throw new Error(`Backend "${config.backend ?? "unknown"}" cannot create new sessions`);
     }
     return this.track(agentId, session);
   }

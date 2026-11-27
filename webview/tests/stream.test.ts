@@ -185,24 +185,13 @@ describe("applyEventsToMessage", () => {
   });
 
   it("uses wire order when progress and retry updates share a batch", () => {
-    const recovered = applyEventsToMessage(msg(), [
-      ev("retry", { content: "Retrying" }),
-      ev("text_delta", { content: "recovered" }),
-    ]);
-    expect(recovered.events).toEqual([]);
-    const retrying = applyEventsToMessage(msg(), [
-      ev("text_delta", { content: "working" }),
-      ev("retry", { content: "Retrying" }),
-    ]);
-    expect(retrying.events?.map((e) => e.kind)).toEqual(["retry"]);
-    const restarted = applyEventsToMessage(msg(), [
-      ev("retry", { content: "Retry 1", contentOffset: 0 }),
-      ev("text_delta", { content: "ok" }),
-      ev("retry", { content: "Retry 2", contentOffset: 2 }),
-    ]);
-    expect(restarted.events).toEqual([
-      expect.objectContaining({ kind: "retry", content: "Retry 2", contentOffset: 2 }),
-    ]);
+    const first = ev("retry", { content: "Retry 1", contentOffset: 0 });
+    const delta = ev("text_delta", { content: "ok" });
+    const next = ev("retry", { content: "Retry 2", contentOffset: 2 });
+    const run = (...events: StreamEvent[]) => applyEventsToMessage(msg(), events).events;
+    expect(run(first, delta)).toEqual([]);
+    expect(run(delta, first)?.map((e) => e.kind)).toEqual(["retry"]);
+    expect(run(first, delta, next)).toEqual([expect.objectContaining(next)]);
   });
 
   it("applies absolute progress and revision without attaching a trace or mutating the original card", () => {
@@ -634,20 +623,14 @@ describe("live thinking", () => {
   });
 
   it("follows the order of the batch", () => {
-    const ended = applyEventsToMessage(msg(), [
-      think(""),
-      think("a"),
-      ev("text_delta", { content: "b" }),
-    ]);
+    const text = ev("text_delta", { content: "b" });
+    const ended = applyEventsToMessage(msg(), [think(""), think("a"), text]);
     expect(ended.liveThinking).toBeUndefined();
     expect(ended.content).toBe("b");
-    const reopened = applyEventsToMessage(msg(), [
-      ev("text_delta", { content: "b" }),
-      ev("tool_use", { toolUseId: "t" }),
-      think(""),
-      think("next"),
-    ]);
-    expect(reopened.liveThinking).toBe("next");
+    const read = ev("tool_use", { toolUseId: "t" });
+    expect(applyEventsToMessage(msg(), [text, read, think(""), think("next")]).liveThinking).toBe(
+      "next",
+    );
   });
 
   it("keeps the message identical when a batch changes nothing", () => {
@@ -656,24 +639,20 @@ describe("live thinking", () => {
   });
 
   it("updates and clears live message context on compaction events to match snapshots", () => {
-    const estimated = applyEventsToMessage(msg({ status: "streaming" }), [
-      ev("compact", {
-        content: "Context compacted (threshold): 300000 → ~40000 tokens",
-        context: { window: 1_048_576, tokens: 40_000, estimated: true },
-      }),
-    ]);
-    expect(estimated.context).toEqual({ window: 1_048_576, tokens: 40_000, estimated: true });
-
-    // Aborted compaction leaves existing context intact.
-    const aborted = applyEventsToMessage(estimated, [
-      ev("compact", { content: "Compaction aborted (manual)" }),
-    ]);
-    expect(aborted.context).toEqual({ window: 1_048_576, tokens: 40_000, estimated: true });
-
-    // Successful compaction without an estimate clears stale context immediately.
-    const cleared = applyEventsToMessage(aborted, [
-      ev("compact", { content: "Context compacted (overflow): 42000 tokens", context: null }),
-    ]);
-    expect(cleared.context).toBeNull();
+    const estimate = { window: 1_048_576, tokens: 40_000, estimated: true } as const;
+    const compact = (content: string, fields?: Partial<StreamEvent>) =>
+      ev("compact", { content, ...fields });
+    let current = msg();
+    for (const [event, context] of [
+      [
+        compact("Context compacted (threshold): 300000 → ~40000 tokens", { context: estimate }),
+        estimate,
+      ],
+      [compact("Compaction aborted (manual)"), estimate],
+      [compact("Context compacted (overflow): 42000 tokens", { context: null }), null],
+    ] as const) {
+      current = applyEventsToMessage(current, [event]);
+      expect(current.context).toEqual(context);
+    }
   });
 });

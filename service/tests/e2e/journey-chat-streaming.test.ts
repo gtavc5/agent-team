@@ -43,7 +43,7 @@ function prepareHistory(dir: string, { workspaces }: SeedDemoResult) {
         kind: "tool_use",
         toolName: "Bash",
         toolUseId: pressureId,
-        content: "**Bash** `print synthetic output`",
+        content: "**Bash** `print synthetic output`\n\nFull pressure command details",
         contentOffset: 0,
         toolResult: pressureBody,
       },
@@ -367,6 +367,7 @@ it("reads every history window, preserves the reconnect anchor and restores evic
   const output = pressure.locator(".event-result code");
   const openPressure = async () => {
     await pressure.getByRole("button", { name: "Expand steps" }).click();
+    await pressure.getByText("Full pressure command details", { exact: true }).waitFor();
     expect(await output.count()).toBe(0);
     await pressure.getByRole("button", { name: /^Result ·/ }).click();
     await expect

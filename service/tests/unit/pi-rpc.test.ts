@@ -2,7 +2,6 @@ import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import { piFrame } from "../snap/pi-wire";
 import { waitForState } from "../e2e/pilot-assertions";
-import * as os from "node:os";
 import * as path from "node:path";
 import type { WritableOptions } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
@@ -23,6 +22,7 @@ import {
 } from "../../src/session/pi-rpc";
 import { deferred } from "./helpers/async";
 import { createPiWireTransport } from "./helpers/pi-wire-harness";
+import { testDirectory } from "./helpers/temp-directory";
 
 function frameError(run: () => unknown): PiRpcFrameError {
   try {
@@ -219,8 +219,7 @@ describe("runBudgetedShutdown", () => {
     "reaps a real detached grandchild in another process group after its parent exits",
     { tags: ["shutdown-stress"], timeout: 15_000 },
     async () => {
-      const directory = fs.mkdtempSync(path.join(os.tmpdir(), "pi-rpc-pgid-test-"));
-      temporaryDirectories.push(directory);
+      const directory = testDirectory("pi-rpc-pgid-test-");
       const pidFile = path.join(directory, "grandchild.pid");
       const token = `pi-rpc-detached-${process.pid}-${Date.now()}`;
       const parentSource = `
@@ -246,12 +245,10 @@ describe("runBudgetedShutdown", () => {
           () => (fs.existsSync(pidFile) ? Number(fs.readFileSync(pidFile, "utf8")) : 0),
           (pid) => Number.isSafeInteger(pid) && pid > 0,
         );
-        const parentPgid = Number(
-          execFileSync("ps", ["-o", "pgid=", "-p", String(parent.pid)], { encoding: "utf8" }),
-        );
-        const childPgid = Number(
-          execFileSync("ps", ["-o", "pgid=", "-p", String(grandchildPid)], { encoding: "utf8" }),
-        );
+        const pgid = (pid: number) =>
+          Number(execFileSync("ps", ["-o", "pgid=", "-p", String(pid)], { encoding: "utf8" }));
+        const parentPgid = pgid(parent.pid!);
+        const childPgid = pgid(grandchildPid);
         expect(childPgid).toBe(grandchildPid);
         expect(parentPgid).not.toBe(childPgid);
         await expect(verifyPidCommand(grandchildPid, [token])).resolves.toBe(true);
@@ -303,8 +300,12 @@ describe("prepareControlledPiAgentHome", () => {
     return fs.realpathSync.native(file);
   }
 
+  function writeSettings(sourceAgentDir: string, settings: object): void {
+    fs.writeFileSync(path.join(sourceAgentDir, "settings.json"), JSON.stringify(settings));
+  }
+
   function writePackages(sourceAgentDir: string, ...packages: PiPackageEntry[]): void {
-    fs.writeFileSync(path.join(sourceAgentDir, "settings.json"), JSON.stringify({ packages }));
+    writeSettings(sourceAgentDir, { packages });
   }
 
   function writeExtensionManifest(root: string, extensions: string[]): void {
@@ -312,8 +313,7 @@ describe("prepareControlledPiAgentHome", () => {
   }
 
   function makeSource({ subagentsExtension = true } = {}) {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-agent-source-test-"));
-    temporaryDirectories.push(root);
+    const root = testDirectory("pi-agent-source-test-");
     const sourceAgentDir = path.join(root, "agent");
     const sourceGeminiDir = path.join(root, "gemini");
     fs.mkdirSync(path.join(sourceAgentDir, "npm", "node_modules"), { recursive: true });
@@ -344,31 +344,32 @@ describe("prepareControlledPiAgentHome", () => {
     });
     fs.writeFileSync(path.join(sourceGeminiDir, "oauth_creds.json"), '{"access":"secret"}\n');
     fs.writeFileSync(path.join(sourceGeminiDir, "google_accounts.json"), '{"account":"test"}\n');
-    fs.writeFileSync(
-      path.join(sourceAgentDir, "settings.json"),
-      JSON.stringify({
-        packages: [
-          path.join(sourceAgentDir, "nzh10-skills"),
-          "npm:pi-antigravity-acp-provider",
-          "npm:pi-subagents",
-          "npm:pi-intercom",
-          "npm:pi-btw",
-          "npm:pi-autoresearch",
-          path.join(sourceAgentDir, "nzh10-skills/packages/pi-skillful"),
-        ],
-        subagents,
-        enabledModels: ["test/model"],
-        defaultProvider: "test",
-        defaultModel: "model",
-      }),
-    );
+    const routing = {
+      subagents,
+      enabledModels: ["test/model"],
+      defaultProvider: "test",
+      defaultModel: "model",
+    };
+    writeSettings(sourceAgentDir, {
+      packages: [
+        path.join(sourceAgentDir, "nzh10-skills"),
+        providerSource,
+        subagentsSource,
+        "npm:pi-intercom",
+        "npm:pi-btw",
+        "npm:pi-autoresearch",
+        path.join(sourceAgentDir, "nzh10-skills/packages/pi-skillful"),
+      ],
+      ...routing,
+    });
     const dataDir = path.join(root, "data");
     const runtime = (
       options?: Omit<PrepareControlledPiAgentHomeOptions, "mode" | "sourceAgentDir" | "dataDir">,
     ) => prepareControlledPiAgentHome({ mode: "runtime", sourceAgentDir, dataDir, ...options });
     function isolatedHome(options: Omit<PrepareControlledPiAgentHomeOptions, "sourceAgentDir">) {
       const home = prepareControlledPiAgentHome({ sourceAgentDir, ...options });
-      temporaryDirectories.push(home.piAgentDir, home.geminiHome!, home.env.PI_SUBAGENTS_TEMP_ROOT);
+      temporaryDirectories.push(home.piAgentDir, home.env.PI_SUBAGENTS_TEMP_ROOT);
+      if (home.geminiHome) temporaryDirectories.push(home.geminiHome);
       return home;
     }
     const providerRoot = packageRoot(sourceAgentDir, providerSource);
@@ -459,8 +460,7 @@ describe("prepareControlledPiAgentHome", () => {
 
   it("forwards runtime retry and network settings and drops them when removed from the source", () => {
     const { sourceAgentDir, runtime } = makeSource();
-    const sourcePath = path.join(sourceAgentDir, "settings.json");
-    fs.writeFileSync(sourcePath, JSON.stringify({ ...networkSettings, subagents, theme: "dark" }));
+    writeSettings(sourceAgentDir, { ...networkSettings, subagents, theme: "dark" });
     const home = runtime();
     expect(readRuntimeSettings(home)).toEqual({
       ...managedDefaults,
@@ -468,7 +468,7 @@ describe("prepareControlledPiAgentHome", () => {
       subagents,
     });
 
-    fs.writeFileSync(sourcePath, JSON.stringify({ subagents }));
+    writeSettings(sourceAgentDir, { subagents });
     runtime();
     expect(readRuntimeSettings(home)).toEqual({
       ...managedDefaults,
@@ -479,11 +479,9 @@ describe("prepareControlledPiAgentHome", () => {
   it.each(["test-copied-creds", "test-synthetic"] as const)(
     "does not forward host retry or network settings in %s mode",
     (mode) => {
-      const { sourceAgentDir } = makeSource();
-      fs.writeFileSync(path.join(sourceAgentDir, "settings.json"), JSON.stringify(networkSettings));
-      const home = prepareControlledPiAgentHome({ mode, sourceAgentDir });
-      temporaryDirectories.push(home.piAgentDir, home.env.PI_SUBAGENTS_TEMP_ROOT);
-      if (home.geminiHome) temporaryDirectories.push(home.geminiHome);
+      const { sourceAgentDir, isolatedHome } = makeSource();
+      writeSettings(sourceAgentDir, networkSettings);
+      const home = isolatedHome({ mode });
       expect(readRuntimeSettings(home)).toEqual(managedDefaults);
     },
   );
@@ -859,8 +857,7 @@ describe("prepareControlledPiAgentHome", () => {
   });
 
   it("handles minimal fresh-machine Pi homes without source settings", () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "yaat-pi-fresh-home-"));
-    temporaryDirectories.push(root);
+    const root = testDirectory("yaat-pi-fresh-home-");
     const sourceAgentDir = path.join(root, "source-agent");
     const dataDir = path.join(root, "data");
     const subagentsDir = path.join(sourceAgentDir, "npm", "node_modules", "pi-subagents");
@@ -944,6 +941,11 @@ describe("prepareControlledPiAgentHome", () => {
     return discoverProvider(sourceAgentDir, { source: providerSource, extensions });
   }
 
+  function filterSubagents(sourceAgentDir: string, ...extensions: string[]) {
+    writePackages(sourceAgentDir, { source: subagentsSource, extensions });
+    return discoverLocalPiPackages(sourceAgentDir).piSubagentsRoot;
+  }
+
   it("applies basename exclusions to the provider entrypoint", () => {
     const { sourceAgentDir } = makeSource();
     expect(filterProvider(sourceAgentDir, "!index.ts")).toBeUndefined();
@@ -952,13 +954,8 @@ describe("prepareControlledPiAgentHome", () => {
   it("does not treat a bare directory filter as an extension path prefix", () => {
     const { sourceAgentDir, subagentsRoot: root } = makeSource({ subagentsExtension: false });
     writeExtension(root, "extensions/worker/index.ts");
-    writePackages(sourceAgentDir, { source: subagentsSource, extensions: ["extensions/worker"] });
-    expect(discoverLocalPiPackages(sourceAgentDir).piSubagentsRoot).toBeUndefined();
-    writePackages(sourceAgentDir, {
-      source: subagentsSource,
-      extensions: ["extensions/worker/**"],
-    });
-    expect(discoverLocalPiPackages(sourceAgentDir).piSubagentsRoot).toBe(
+    expect(filterSubagents(sourceAgentDir, "extensions/worker")).toBeUndefined();
+    expect(filterSubagents(sourceAgentDir, "extensions/worker/**")).toBe(
       fs.realpathSync.native(root),
     );
   });
@@ -1021,10 +1018,7 @@ describe("prepareControlledPiAgentHome", () => {
     writeExtension(convention, "index.js");
     writeExtension(convention, "worker/custom.js");
     writeExtensionManifest(convention, ["./worker/custom.js"]);
-    const resolve = (...extensions: string[]) => {
-      writePackages(sourceAgentDir, { source: subagentsSource, extensions });
-      return discoverLocalPiPackages(sourceAgentDir).piSubagentsRoot;
-    };
+    const resolve = (...extensions: string[]) => filterSubagents(sourceAgentDir, ...extensions);
     expect(resolve("index.ts")).toBeUndefined();
     expect(resolve("custom.js")).toBe(fs.realpathSync.native(root));
     fs.unlinkSync(path.join(convention, "package.json"));

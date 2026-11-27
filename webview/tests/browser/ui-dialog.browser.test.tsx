@@ -3,13 +3,13 @@ import { afterEach, expect, it, vi } from "vitest";
 import { cdp, page, userEvent } from "vitest/browser";
 import type {} from "@vitest/browser-playwright";
 import { App } from "../../src/App";
-import type { UiDialogRequest, Workspace } from "../../src/state/useServer";
+import type { UiDialogRequest } from "../../src/state/useServer";
 import { UiDialogModal } from "../../src/workspace/UiDialogModal";
-import { FakeSocket } from "../fakeSocket";
+import { FakeSocket, initFrame, messagePage } from "../fakeSocket";
+import { get } from "../helpers/appBrowserKit";
+import { agent, message, workspace } from "../helpers/fixtures";
 import "../../src/styles.css";
 
-const get = <T extends HTMLElement = HTMLElement>(selector: string) =>
-  document.querySelector<T>(selector)!;
 const rect = (el: Element) => el.getBoundingClientRect();
 const request = (over: Partial<UiDialogRequest> = {}): UiDialogRequest => ({
   requestId: "request-1",
@@ -80,39 +80,18 @@ it("anchors a background session alert above a growing composer and its safe-are
     document.body.append(root);
     render(<App />, { container: root });
     const sock = FakeSocket.instances.at(-1)!;
-    const workspace = (id: string): Workspace => ({
-      id,
-      name: id,
-      project: "repo",
-      cwd: "/repo",
-      hostId: "local",
-      createdAt: 1,
-      messages: [],
-      agents: [
-        { id: "a1", name: "Alice", avatar: "A", color: "#888", model: "model", isDefault: true },
-      ],
-    });
+    const agents = [agent("a1", { name: "Alice", model: "model" })];
+    const history = Array.from({ length: 18 }, (_, index) =>
+      message(`m${index}`, {
+        agentId: "a1",
+        timestamp: 1000 + index,
+        content: "Enough history to scroll the transcript. ".repeat(7),
+      }),
+    );
     act(() => {
       sock.open();
-      sock.receive({
-        type: "init",
-        workspaces: [workspace("w1"), workspace("w2")],
-        config: { presets: [], models: [], commands: [], hosts: {} },
-        hosts: [],
-      });
-      sock.receive({
-        type: "workspace_messages",
-        workspaceId: "w1",
-        messages: Array.from({ length: 18 }, (_, index) => ({
-          id: `m${index}`,
-          kind: "agent",
-          agentId: "a1",
-          status: "done",
-          timestamp: 1000 + index,
-          content: "Enough history to scroll the transcript. ".repeat(7),
-        })),
-        hasMore: false,
-      });
+      sock.receive(initFrame([workspace("w1", { agents }), workspace("w2", { agents })]));
+      sock.receive(messagePage("w1", history, { hasMore: false }));
     });
     const composer = get(".input-area");
     const initialComposer = rect(composer);

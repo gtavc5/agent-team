@@ -7,6 +7,7 @@ export default {
   ...unit,
   test: {
     ...unit.test,
+    projects: undefined,
     maxWorkers: Math.max(1, Math.min(5, Math.ceil(availableParallelism() / 2))),
     include:
       process.env.YAAT_TEST_REPORTER_FIXTURE === "1"

@@ -236,11 +236,17 @@ async function runDeterministicPiScenario() {
   const ports = new Set<number>();
   let server: Server | undefined;
   let ws: WebSocket | undefined;
-  let offline: HistoryService | undefined;
   const searches: Array<{ session: string; marker: string; taskId: string }> = [];
   const failures: unknown[] = [];
   let dropped = 0;
   let muteAsyncWidget: PiSession | undefined;
+  const collectFailure = async (run: () => unknown) => {
+    try {
+      await run();
+    } catch (error) {
+      failures.push(error);
+    }
+  };
   try {
     const data = path.join(root, "data");
     const plain = path.join(root, "plain");
@@ -363,9 +369,12 @@ async function runDeterministicPiScenario() {
     const port = await server.listening;
     ports.add(port);
     const frames: Frame[] = [];
-    ws = new WebSocket(`ws://127.0.0.1:${port}`);
-    ws.on("message", (raw: Buffer) => frames.push(JSON.parse(raw.toString()) as Frame));
-    await once(ws, "open");
+    const connect = async () => {
+      ws = new WebSocket(`ws://127.0.0.1:${port}`);
+      ws.on("message", (raw: Buffer) => frames.push(JSON.parse(raw.toString()) as Frame));
+      await once(ws, "open");
+    };
+    await connect();
     const wire = (payload: object) => ws!.send(JSON.stringify(payload));
     const seen = (type: string, predicate: (f: Frame) => boolean = () => true, since = 0) =>
       vi.waitFor(
@@ -447,7 +456,16 @@ async function runDeterministicPiScenario() {
       expect(session(lead).pendingUiDialogs).toEqual([]);
     }
     console.log("Pi E2E: blocking select click and timeout passed");
-    const openGate = (name: string) => fs.writeFileSync(path.join(gates, name), "");
+    const openGate = (...names: string[]) => {
+      for (const name of names) fs.writeFileSync(path.join(gates, name), "");
+    };
+    const waitForFiles = (names: string[], timeout?: number) =>
+      vi.waitFor(
+        () => {
+          for (const name of names) expect(fs.existsSync(path.join(gates, name)), name).toBe(true);
+        },
+        timeout === undefined ? undefined : { timeout },
+      );
     const queuedMessage = async (content: string, since: number) =>
       (
         await seen(
@@ -458,10 +476,7 @@ async function runDeterministicPiScenario() {
       ).message!;
     const replyDone = (content: string, since: number) =>
       seen("message_done", (f) => f.workspaceId === lead && f.content === content, since);
-    const gateEntered = (gate: string) =>
-      vi.waitFor(() => expect(fs.existsSync(path.join(gates, `seen-${gate}`))).toBe(true), {
-        timeout: 8000,
-      });
+    const gateEntered = (gate: string) => waitForFiles([`seen-${gate}`], 8000);
     for (const outcome of ["delivered", "preclaim", "unknown"]) {
       const since = frames.length;
       const before = session(lead).usage.turns;
@@ -484,11 +499,10 @@ async function runDeterministicPiScenario() {
           (f) => f.messageId === queued.id && f.status === "outcome_unknown",
           since,
         );
-        ws.close();
-        await once(ws, "close");
-        ws = new WebSocket(`ws://127.0.0.1:${port}`);
-        ws.on("message", (raw: Buffer) => frames.push(JSON.parse(raw.toString()) as Frame));
-        await once(ws, "open");
+        const previous = ws!;
+        previous.close();
+        await once(previous, "close");
+        await connect();
         const reopened = frames.length;
         wire({ type: "open_workspace", workspaceId: lead });
         const page = await seen("workspace_messages", (f) => f.workspaceId === lead, reopened);
@@ -496,10 +510,7 @@ async function runDeterministicPiScenario() {
           expect.objectContaining({ id: queued.id, status: "outcome_unknown" }),
         );
         prompt(lead, "check retained notices");
-        await vi.waitFor(
-          () => expect(fs.existsSync(path.join(gates, "notice-received"))).toBe(true),
-          { timeout: 8000 },
-        );
+        await waitForFiles(["notice-received"], 8000);
         await vi.waitFor(() => expect(session(lead).isRunning).toBe(false));
       } else {
         openGate(`B${outcome}`);
@@ -535,6 +546,10 @@ async function runDeterministicPiScenario() {
           since,
         )
       ).event!.subagent!;
+    const siblings = async (since: number) => {
+      const first = await child("subagent_start", since);
+      return [first, await child("subagent_start", since, first.taskId.replace(/0$/, "1"))];
+    };
     const childToolSummary = async (taskId: string, since: number) => {
       const frame = await seen(
         "stream_event",
@@ -571,19 +586,18 @@ async function runDeterministicPiScenario() {
       expect(traceBytes(reply)).toBeLessThanOrEqual(TRACE_MAX_BYTES);
       return reply;
     };
+    const traceText = (trace: Frame) => trace.events?.map((event) => event.content).join("\n");
     const childEvents = async (taskId: string, since: number) =>
-      (await childTrace(taskId, since)).events?.map((event) => event.content).join("\n");
+      traceText(await childTrace(taskId, since));
     let offset = frames.length;
     prompt(lead, "pi-e2e-launch:foreground");
     try {
-      const a = await child("subagent_start", offset);
-      const b = await child("subagent_start", offset, a.taskId.replace(/0$/, "1"));
+      const [a, b] = await siblings(offset);
       await childToolSummary(a.taskId, offset);
       const activeTrace = await childTrace(a.taskId, offset);
-      expect(activeTrace.events?.map((e) => e.content).join("\n")).toContain("seen-foregrounda");
+      expect(traceText(activeTrace)).toContain("seen-foregrounda");
       expect(childDone(offset, a.taskId)).toBe(false);
-      openGate("foregrounda");
-      openGate("foregroundb");
+      openGate("foregrounda", "foregroundb");
       await done(lead, "pi-e2e-launch-returned:foreground");
       for (const [taskId, marker] of [
         [a.taskId, foregroundA],
@@ -591,7 +605,7 @@ async function runDeterministicPiScenario() {
       ]) {
         expect((await child("subagent_done", offset, taskId)).status).toBe("completed");
         const completedTrace = await childTrace(taskId, offset);
-        expect(completedTrace.events?.map((e) => e.content).join("\n")).toContain(marker);
+        expect(traceText(completedTrace)).toContain(marker);
         if (taskId === a.taskId)
           expect(completedTrace.revision).toBeGreaterThan(activeTrace.revision!);
         searches.push({ session: lead, marker, taskId });
@@ -611,8 +625,7 @@ async function runDeterministicPiScenario() {
       const notifyBaseline = dropped;
       prompt(lead, `pi-e2e-launch:${mode}`);
       try {
-        const a = await child("subagent_start", offset);
-        const b = await child("subagent_start", offset, a.taskId.replace(/0$/, "1"));
+        const [a, b] = await siblings(offset);
         expect(a.taskId).not.toBe(b.taskId);
         await done(lead, `pi-e2e-launch-returned:${mode}`);
         await seen("agent_state", (f) => f.workspaceId === lead && f.state === "waiting", offset);
@@ -633,8 +646,7 @@ async function runDeterministicPiScenario() {
             .spyOn(leadSession, "reconcileAsyncRuns")
             .mockResolvedValue(undefined);
           try {
-            openGate(`${mode}a`);
-            openGate(`${mode}b`);
+            openGate(`${mode}a`, `${mode}b`);
             await vi.waitFor(() => expect(dropped).toBeGreaterThan(notifyBaseline), {
               timeout: 15000,
             });
@@ -718,8 +730,7 @@ async function runDeterministicPiScenario() {
         failures.push(new Error(`Async subagent ${mode}`, { cause: error }));
       } finally {
         muteAsyncWidget = undefined;
-        openGate(`${mode}a`);
-        openGate(`${mode}b`);
+        openGate(`${mode}a`, `${mode}b`);
         try {
           await vi.waitFor(
             async () => {
@@ -750,18 +761,11 @@ async function runDeterministicPiScenario() {
       await seen("agent_state", (f) => f.workspaceId === lead && f.state === "waiting", offset);
       const [run] = leadSession.getState().activeAsyncRuns ?? [];
       expect(run).toBeDefined();
-      await vi.waitFor(
-        () => {
-          expect(fs.existsSync(path.join(gates, "seen-widgetbusya"))).toBe(true);
-          expect(fs.existsSync(path.join(gates, "seen-widgetbusyb"))).toBe(true);
-        },
-        { timeout: 15000 },
-      );
+      await waitForFiles(["seen-widgetbusya", "seen-widgetbusyb"], 15000);
       await rpc.prompt(`/subagents-inspect-rpc fixture-request ${run.runId} step:0 --lines 2`);
       prompt(lead, "pi-e2e-hold-parent");
-      await vi.waitFor(() => expect(fs.existsSync(path.join(gates, "parent-started"))).toBe(true));
-      openGate("widgetbusya");
-      openGate("widgetbusyb");
+      await waitForFiles(["parent-started"]);
+      openGate("widgetbusya", "widgetbusyb");
       await vi.waitFor(
         () =>
           expect(
@@ -774,9 +778,7 @@ async function runDeterministicPiScenario() {
       expect(leadSession.runState).toBe("working");
     } finally {
       rpc.off("event", captureWidget);
-      openGate("widgetbusya");
-      openGate("widgetbusyb");
-      openGate("parent-release");
+      openGate("widgetbusya", "widgetbusyb", "parent-release");
     }
     await done(lead, "pi-e2e-parent-released");
     await seen("agent_state", (f) => f.workspaceId === lead && f.state === "idle", offset);
@@ -853,19 +855,11 @@ async function runDeterministicPiScenario() {
     failures.push(error);
   } finally {
     const started = Date.now();
-    try {
-      tracker.capture();
-    } catch (error) {
-      failures.push(error);
-    }
+    await collectFailure(() => tracker.capture());
     ws?.terminate();
-    try {
-      await server?.close();
-    } catch (error) {
-      failures.push(error);
-    }
+    await collectFailure(() => server?.close());
     const closedIn = Date.now() - started;
-    try {
+    await collectFailure(async () => {
       expect(await tracker.release(started + 10_000)).toEqual([]);
       expect(tracker.observed().length).toBeGreaterThan(0);
       expect(ports.size).toBe(2);
@@ -874,59 +868,49 @@ async function runDeterministicPiScenario() {
       console.log(
         `Pi E2E shutdown: ${closedIn}ms; ${tracker.observed().length} observed PIDs gone; both ports released`,
       );
-    } catch (error) {
-      failures.push(error);
-    }
-    try {
+    });
+    await collectFailure(async () => {
       const data = path.join(root, "data");
-      offline = new HistoryService(historyIndexFile(data), historyFile(data));
-      for (const { session, marker, taskId } of searches) {
-        try {
-          const hits = (
-            await offline.search({
-              terms: [marker],
-              kinds: ["said"],
-              sessions: [session],
-              depth: "subagents",
-              limit: 30,
-            })
-          ).hits;
-          expect(hits.length, `offline child marker ${marker}`).toBeGreaterThan(0);
-          expect(
-            hits.every((hit) => hit.subagentTaskId === taskId),
-            `offline sibling attribution for ${marker}`,
-          ).toBe(true);
-          console.log(`Pi E2E: offline child marker ${marker} attributed to ${taskId}`);
-        } catch (error) {
-          failures.push(error);
-        }
+      const offline = new HistoryService(historyIndexFile(data), historyFile(data));
+      try {
+        for (const { session, marker, taskId } of searches)
+          await collectFailure(async () => {
+            const hits = (
+              await offline.search({
+                terms: [marker],
+                kinds: ["said"],
+                sessions: [session],
+                depth: "subagents",
+                limit: 30,
+              })
+            ).hits;
+            expect(hits.length, `offline child marker ${marker}`).toBeGreaterThan(0);
+            expect(
+              hits.every((hit) => hit.subagentTaskId === taskId),
+              `offline sibling attribution for ${marker}`,
+            ).toBe(true);
+            console.log(`Pi E2E: offline child marker ${marker} attributed to ${taskId}`);
+          });
+        if (searches.length)
+          await collectFailure(() => {
+            const db = new DatabaseSync(historyIndexFile(data), { readOnly: true });
+            try {
+              expect(db.prepare("pragma user_version").get()).toMatchObject({ user_version: 5 });
+            } finally {
+              db.close();
+            }
+          });
+      } finally {
+        await offline.close();
       }
-      if (searches.length) {
-        const db = new DatabaseSync(historyIndexFile(data), { readOnly: true });
-        try {
-          expect(db.prepare("pragma user_version").get()).toMatchObject({ user_version: 5 });
-        } finally {
-          db.close();
-        }
-      }
-    } catch (error) {
-      failures.push(error);
-    }
-    try {
-      await offline?.close();
-    } catch (error) {
-      failures.push(error);
-    }
+    });
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
-    for (const dir of dirs) {
-      try {
+    for (const dir of dirs)
+      await collectFailure(() => {
         fs.rmSync(dir, { recursive: true, force: true });
         expect(fs.existsSync(dir)).toBe(false);
-      } catch (error) {
-        failures.push(error);
-      }
-    }
+      });
     if (failures.length === 1) throw failures[0];
     if (failures.length) throw new AggregateError(failures, "Pi E2E scenario or cleanup failed");
   }

@@ -117,24 +117,29 @@ describe("panel scope", () => {
 });
 
 describe("AgentsPanel", () => {
-  const panel = () => renderAgents([lead, w1, w2], { project, activeWsId: "w1" });
+  const panel = () => {
+    const view = renderAgents([lead, w1, w2], { project, activeWsId: "w1" });
+    const card = (name: string) =>
+      view.container.querySelector<HTMLElement>(`[aria-label="${name}"]`)!;
+    return { ...view, leadCard: card("clice · lead"), modules: card("modules") };
+  };
 
   it("shows each session with where it works, what it works on and its agents", () => {
-    const { container } = panel();
+    const { modules } = panel();
     expect(scopeSummary([lead, w1, w2], project)).toBe("clice · 2 sessions · 1 working");
-    const card = within(container.querySelector('[aria-label="modules"]') as HTMLElement);
-    expect(card.getByText("feat/modules")).toBeTruthy();
-    expect(card.getByText("2 changed")).toBeTruthy();
-    const work = container.querySelector('[aria-label="modules"] .ap-work')!;
-    expect(work.querySelector(".ap-work-title")!.textContent).toBe("C++20 modules");
-    expect(work.querySelector(".ap-task")!.textContent).toBe("scan imports");
-    expect(card.getByText("running tests")).toBeTruthy();
-    expect(card.getByText("opus 5.5 [1m] · high")).toBeTruthy();
-    expect(card.getByText("850k / 1M")).toBeTruthy();
-    expect(container.querySelector('[aria-label="modules"] .ap-context-bar span')!.className).toBe(
-      "high",
-    );
-    expect(container.querySelector('[aria-label="modules"]')!.className).toContain("active");
+    for (const text of [
+      "feat/modules",
+      "2 changed",
+      "running tests",
+      "opus 5.5 [1m] · high",
+      "850k / 1M",
+    ]) {
+      expect(within(modules).getByText(text)).toBeTruthy();
+    }
+    expect(modules.querySelector(".ap-work .ap-work-title")!.textContent).toBe("C++20 modules");
+    expect(modules.querySelector(".ap-work .ap-task")!.textContent).toBe("scan imports");
+    expect(modules.querySelector(".ap-context-bar span")!.className).toBe("high");
+    expect(modules.className).toContain("active");
   });
 
   it("summarizes idle and working agents and stops a turn without unfolding", () => {
@@ -208,18 +213,16 @@ describe("AgentsPanel", () => {
   });
 
   it("says where a session works only when it is not the project's checkout on main", () => {
-    const { container } = panel();
-    const where = (id: string) => container.querySelector(`[aria-label="${id}"] .ap-where`);
-    expect(where("clice · lead")).toBeNull();
-    expect(where("modules")!.textContent).toBe("feat/modules2 changed…/work/w1");
+    const { leadCard, modules } = panel();
+    expect(leadCard.querySelector(".ap-where")).toBeNull();
+    expect(modules.querySelector(".ap-where")!.textContent).toBe("feat/modules2 changed…/work/w1");
   });
 
   it("does not offer Stop or Archive on the idle lead card", () => {
-    const { container } = panel();
-    const leadCard = within(container.querySelector('[aria-label="clice · lead"]') as HTMLElement);
-    expect(leadCard.queryByText("Stop")).toBeNull();
+    const { leadCard } = panel();
+    expect(within(leadCard).queryByText("Stop")).toBeNull();
     // A lead goes with its project.
-    expect(leadCard.queryByText("Archive")).toBeNull();
+    expect(within(leadCard).queryByText("Archive")).toBeNull();
   });
 
   it("marks an idle worker waiting for the user's reply beside its name, whole in the title", () => {
@@ -241,12 +244,9 @@ describe("AgentsPanel", () => {
   });
 
   it("switches whether a session reports to the lead, the lead having no switch", () => {
-    const { container, actions: a } = panel();
-    const card = (name: string) => container.querySelector(`[aria-label="${name}"]`)!;
-    expect(card("clice · lead").querySelector(".report-switch")).toBeNull();
-    const own = card("modules").querySelector<HTMLButtonElement>(
-      ".ap-session-foot .report-switch",
-    )!;
+    const { leadCard, modules, actions: a } = panel();
+    expect(leadCard.querySelector(".report-switch")).toBeNull();
+    const own = modules.querySelector(".ap-session-foot .report-switch")!;
     expect(own.textContent).toBe("Reports to lead");
     fireEvent.click(own);
     expect(a.onSetReporting).toHaveBeenCalledWith("w1", false);
@@ -720,44 +720,47 @@ describe("switching an agent's model and effort", () => {
   });
 
   it("offers the model's effort levels, its default while none is set", () => {
-    const fresh = renderModelAgent(
+    const { container, actions } = renderModelAgent(
       agent("c", { model: "gpt-6-astra", effortLevels: ["low", "high"] }),
     );
-    const select = effortSelect(fresh.container)!;
+    const select = effortSelect(container)!;
     expect(options(select)).toEqual(["default (high)", "low", "high"]);
     fireEvent.change(select, { target: { value: "low" } });
-    expect(fresh.actions.onSetEffort).toHaveBeenCalledWith("s", "c", "low");
-    fresh.unmount();
+    expect(actions.onSetEffort).toHaveBeenCalledWith("s", "c", "low");
+  });
 
-    const set = renderModelAgent(
-      agent("a", { model: "claude-opus-5-5", effort: "max", effortLevels: five }),
-    );
-    expect(options(effortSelect(set.container)!)).toEqual(five);
-    expect(effortSelect(set.container)!.value).toBe("max");
-    set.unmount();
+  it.each([
+    ["claude-opus-5-5", "max", five, five],
+    ["gpt-6-astra", "xhigh", ["low", "high"], ["xhigh", "low", "high"]],
+  ] as const)(
+    "keeps %s effort %s selected even if its model lost the level",
+    (model, effort, levels, labels) => {
+      const { container } = renderModelAgent(
+        agent("a", { model, effort, effortLevels: [...levels] }),
+      );
+      const select = effortSelect(container)!;
+      expect(options(select)).toEqual(labels);
+      expect(select.value).toBe(effort);
+    },
+  );
 
-    // A level its model's list has since lost still shows as it is.
-    const lost = renderModelAgent(
-      agent("c", { model: "gpt-6-astra", effort: "xhigh", effortLevels: ["low", "high"] }),
-    );
-    const kept = effortSelect(lost.container)!;
-    expect(options(kept)).toEqual(["xhigh", "low", "high"]);
-    expect(kept.value).toBe("xhigh");
-    lost.unmount();
+  it.each([[], ["off"]].map((levels) => ({ levels })))(
+    "hides effort selection for $levels",
+    ({ levels }) => {
+      const { container } = renderModelAgent(
+        agent("k", { model: "cursor/composer-2.5", effortLevels: levels }),
+      );
+      expect(effortSelect(container)).toBeNull();
+    },
+  );
 
-    // A model with no levels, or no connection: the effort as text, if any.
-    const none = renderModelAgent(agent("k", { model: "cursor/composer-2.5", effortLevels: [] }));
-    expect(effortSelect(none.container)).toBeNull();
-    const offOnly = agent("k", { model: "cursor/composer-2.5", effortLevels: ["off"] });
-    const off = renderModelAgent(offOnly);
-    expect(effortSelect(off.container)).toBeNull();
-    none.unmount();
-    const offline = renderModelAgent(
+  it("shows effort as text while offline", () => {
+    const { container } = renderModelAgent(
       agent("a", { model: "claude-opus-5-5", effort: "max", effortLevels: five }),
       false,
     );
-    expect(effortSelect(offline.container)).toBeNull();
-    expect(offline.container.querySelector(".ap-meta")!.textContent).toContain(" · max");
+    expect(effortSelect(container)).toBeNull();
+    expect(container.querySelector(".ap-meta")!.textContent).toContain(" · max");
   });
 
   it("shortens provider prefixes locally and disambiguates colliding model labels while submitting full IDs", () => {

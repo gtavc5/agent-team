@@ -1,5 +1,7 @@
 import { deferred } from "./helpers/async";
-import { EventEmitter, once } from "node:events";
+import { closeLoopback, listenOnLoopback } from "./helpers/http-test-scenarios";
+import { openControl, panelSessionRequests } from "./helpers/panel-http-fixture";
+import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import { testDirectory } from "./helpers/temp-directory";
@@ -157,6 +159,11 @@ describe("Pi workspace lifecycle regressions", () => {
     expect(ws.findMessage("rep-msg-1")?.status).toBe("queued");
   });
 
+  function startDeferredTurn(ws: Workspace, session: StubSession, text: string) {
+    const turn = deferSend(session);
+    return { turn, sending: ws.sendMessage(text) };
+  }
+
   function deferSend(session: StubSession) {
     const pending = deferred<SendReceipt>();
     let beforeWrite: () => void;
@@ -172,8 +179,7 @@ describe("Pi workspace lifecycle regressions", () => {
   }
 
   async function acceptFirstTurn(ws: Workspace, session: StubSession, text: string) {
-    const first = deferSend(session);
-    const sending = ws.sendMessage(text);
+    const { turn: first, sending } = startDeferredTurn(ws, session, text);
     first.write();
     session.isRunning = true;
     session.emit("user_message_accepted", { inputId: firstUserMessage(ws)!.id });
@@ -186,8 +192,7 @@ describe("Pi workspace lifecycle regressions", () => {
     try {
       const onMessageDone = vi.fn<WorkspaceCallbacks["onMessageDone"]>();
       const { ws, session } = makeWorkspace({ onMessageDone });
-      const turn = deferSend(session);
-      const sending = ws.sendMessage("start the agent");
+      const { turn, sending } = startDeferredTurn(ws, session, "start the agent");
       const input = firstUserMessage(ws)!;
       vi.advanceTimersByTime(delay);
       expect(onMessageDone.mock.calls.map((args) => args[2])).toEqual(
@@ -302,8 +307,7 @@ describe("Pi workspace lifecycle regressions", () => {
     "never opens an empty reply when Pi returns %s",
     async (kind) => {
       const { ws, session, removed, agentMsgs } = makeWorkspace();
-      const turn = deferSend(session);
-      const sending = ws.sendMessage("/extension-cmd");
+      const { turn, sending } = startDeferredTurn(ws, session, "/extension-cmd");
       turn.write();
       turn.resolve(
         kind === "handled"
@@ -338,8 +342,7 @@ describe("Pi workspace lifecycle regressions", () => {
     "settles send failure without crossing the write boundary (written=%s)",
     async (written) => {
       const { ws, session, agentMsgs } = makeWorkspace();
-      const turn = deferSend(session);
-      const sending = ws.sendMessage("send fails");
+      const { turn, sending } = startDeferredTurn(ws, session, "send fails");
       if (written) turn.write();
       turn.reject(new Error("transport closed"));
       await sending;
@@ -352,8 +355,7 @@ describe("Pi workspace lifecycle regressions", () => {
     "retires a deferred dispatch on %s without making a reply",
     async (action) => {
       const { ws, agent, session, agentMsgs } = makeWorkspace();
-      const turn = deferSend(session);
-      const sending = ws.sendMessage("deferred");
+      const { turn, sending } = startDeferredTurn(ws, session, "deferred");
       const input = firstUserMessage(ws)!;
       session.isRunning = true;
       if (action === "abort") turn.write();
@@ -388,8 +390,7 @@ describe("Pi workspace lifecycle regressions", () => {
 
   it("keeps pre-write configuration warnings out of a handled command's reply", async () => {
     const { ws, session, agentMsgs } = makeWorkspace();
-    const turn = deferSend(session);
-    const sending = ws.sendMessage("/extension-cmd");
+    const { turn, sending } = startDeferredTurn(ws, session, "/extension-cmd");
     session.isRunning = true;
     session.emit("event", { kind: "notice", level: "warning", content: "Effort reset" });
     expect(agentMsgs()).toHaveLength(0);
@@ -615,32 +616,13 @@ describe("Pi workspace lifecycle regressions", () => {
     const probePromise = panel.probeDispatchedReport("s-sse", null, "rep-1", 2_000);
     // The probe registers its waiter synchronously, before fetch opens the stream.
     expect(panel.isControlConnected("s-sse")).toBe(false);
-    const ctrl = new AbortController();
-    cleanups.push(() => ctrl.abort());
-    const sse = await fetch(`${baseUrl}/v1/sessions/s-sse/control`, {
-      headers: { authorization: `Bearer ${token}`, accept: "text/event-stream" },
-      signal: ctrl.signal,
+    const probe = deferred<Record<string, unknown>>();
+    const close = await openControl(baseUrl, "s-sse", token, (message) => {
+      if (message.type === "probe_dispatched_inputs") probe.resolve(message);
     });
-    const reader = (sse.body as ReadableStream<Uint8Array>).getReader();
-    const decoder = new TextDecoder();
-    let buf = "";
-    while (!buf.includes("probe_dispatched_inputs")) {
-      const chunk = await reader.read();
-      if (chunk.done) break;
-      buf += decoder.decode(chunk.value, { stream: true });
-    }
-    const line = buf
-      .split("\n")
-      .find((l) => l.startsWith("data:") && l.includes("probe_dispatched_inputs"))!;
-    const msg = JSON.parse(line.slice(5).trim()) as { controlId: string };
-    await fetch(`${baseUrl}/v1/sessions/s-sse/control-reply`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-      body: JSON.stringify({
-        controlId: msg.controlId,
-        result: { found: true, anchorMissing: false, matchedEntryId: "e-1" },
-      }),
-    });
+    cleanups.push(close);
+    const { reply } = panelSessionRequests(baseUrl, "s-sse", token);
+    await reply(await probe.promise, { found: true, anchorMissing: false, matchedEntryId: "e-1" });
     await expect(probePromise).resolves.toEqual({
       found: true,
       anchorMissing: false,
@@ -674,6 +656,11 @@ describe("Pi workspace lifecycle regressions", () => {
     await h.manager.sealProject(project.id, "done");
     expect(() => h.manager.ensureFor(h.root)).toThrow(/sealed/i);
   });
+
+  async function answerStats(player: PiRpcPlayer) {
+    await player.expect({ type: "get_session_stats" });
+    player.play(piReply("get_session_stats"));
+  }
 
   function notifyPlayer(model = "mock/model", options: PiSessionOptions = {}) {
     const dir = tempDir("yaat-pi-notify-");
@@ -714,10 +701,8 @@ describe("Pi workspace lifecycle regressions", () => {
     async (status, scenario) => {
       const origin = http.createServer((_req, res) => res.writeHead(upstreamStatus).end());
       let upstreamStatus: number = status;
-      origin.listen(0, "127.0.0.1");
-      await once(origin, "listening");
-      cleanups.push(() => new Promise<void>((resolve) => origin.close(() => resolve())));
-      const port = (origin.address() as import("node:net").AddressInfo).port;
+      const port = await listenOnLoopback(origin);
+      cleanups.push(() => closeLoopback(origin));
       const proxy = await startCcpaProxy({
         baseDir: tempDir("yaat-acp-"),
         upstreamUrl: `http://127.0.0.1:${port}`,
@@ -800,8 +785,7 @@ describe("Pi workspace lifecycle regressions", () => {
         },
       });
       player.play(piFrame("agent_settled"));
-      await player.expect({ type: "get_session_stats" });
-      player.play(piReply("get_session_stats"));
+      await answerStats(player);
       await player.finish();
       const failed = scenario === "rejected";
       const snapshot = ws.getInfo();
@@ -855,8 +839,7 @@ describe("Pi workspace lifecycle regressions", () => {
     player.play(piFrame("agent_start"));
     player.play({ ...piFrame("agent_settled"), aborted: true });
     expect(row.status).toBe("dispatching");
-    await player.expect({ type: "get_session_stats" });
-    player.play(piReply("get_session_stats"));
+    await answerStats(player);
     player.play({ type: "compaction_start", reason: "manual" });
     expect(row.status).toBe("done");
     player.play({ type: "compaction_end", reason: "manual", aborted: true, willRetry: false });
@@ -905,8 +888,7 @@ describe("Pi workspace lifecycle regressions", () => {
       const written = receipt !== "before write";
       expect(report.status).toBe(written ? "dispatching" : "starting");
       expect(states).toEqual(written ? ["dispatching"] : []);
-      await player.expect({ type: "get_session_stats" });
-      player.play(piReply("get_session_stats"));
+      await answerStats(player);
       if (receipt !== "started") await player.expect(prompt);
       player.play(piReply("prompt"));
       player.play(piFrame("agent_start"));
@@ -919,8 +901,7 @@ describe("Pi workspace lifecycle regressions", () => {
         "sent_to_pi",
         "settled",
       ]);
-      await player.expect({ type: "get_session_stats" });
-      player.play(piReply("get_session_stats"));
+      await answerStats(player);
       await player.finish();
     },
   );

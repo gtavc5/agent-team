@@ -295,7 +295,6 @@ export class PiRpcClient extends EventEmitter {
 
   prompt(message: string, options: PiRpcPromptOptions = {}): Promise<{ disposition: string }> {
     return this.request(
-      "prompt",
       (id) => ({ id, type: "prompt", message, ...(options.images && { images: options.images }) }),
       options,
       options.onBeforeWrite,
@@ -311,7 +310,6 @@ export class PiRpcClient extends EventEmitter {
     options: PiRpcPromptOptions,
   ): Promise<{ disposition: "handled" | "queued" }> {
     return this.request(
-      "steer",
       (id) => ({ id, type: "steer", message, ...(options.images && { images: options.images }) }),
       options,
       options.onBeforeWrite,
@@ -320,7 +318,6 @@ export class PiRpcClient extends EventEmitter {
 
   compact(customInstructions?: string, onBeforeWrite?: () => void): Promise<PiCompactionResult> {
     return this.request(
-      "compact",
       (id) => ({ id, type: "compact", ...(customInstructions && { customInstructions }) }),
       { timeoutMs: 15 * 60_000 },
       onBeforeWrite,
@@ -328,53 +325,31 @@ export class PiRpcClient extends EventEmitter {
   }
 
   abort(options: PiRpcRequestOptions = {}): Promise<void> {
-    return this.request("abort", (id) => ({ id, type: "abort" }), options) as Promise<void>;
+    return this.simpleRequest("abort", options);
   }
 
   getState(options: PiRpcRequestOptions = {}): Promise<PiRpcSessionState> {
-    return this.request(
-      "get_state",
-      (id) => ({ id, type: "get_state" }),
-      options,
-    ) as Promise<PiRpcSessionState>;
+    return this.simpleRequest("get_state", options);
   }
 
   getSessionStats(options: PiRpcRequestOptions = {}): Promise<Record<string, unknown>> {
-    return this.request(
-      "get_session_stats",
-      (id) => ({ id, type: "get_session_stats" }),
-      options,
-    ) as Promise<Record<string, unknown>>;
+    return this.simpleRequest("get_session_stats", options);
   }
 
   getAvailableModels(
     options: PiRpcRequestOptions = {},
   ): Promise<{ models: Array<Record<string, unknown>> }> {
-    return this.request(
-      "get_available_models",
-      (id) => ({ id, type: "get_available_models" }),
-      options,
-    ) as Promise<{ models: Array<Record<string, unknown>> }>;
+    return this.simpleRequest("get_available_models", options);
   }
 
   getCommands(
     options: PiRpcRequestOptions = {},
   ): Promise<{ commands: Array<Record<string, unknown>> }> {
-    return this.request(
-      "get_commands",
-      (id) => ({ id, type: "get_commands" }),
-      options,
-    ) as Promise<{
-      commands: Array<Record<string, unknown>>;
-    }>;
+    return this.simpleRequest("get_commands", options);
   }
 
   getAvailableThinkingLevels(options: PiRpcRequestOptions = {}): Promise<{ levels: string[] }> {
-    return this.request(
-      "get_available_thinking_levels",
-      (id) => ({ id, type: "get_available_thinking_levels" }),
-      options,
-    ) as Promise<{ levels: string[] }>;
+    return this.simpleRequest("get_available_thinking_levels", options);
   }
 
   setModel(
@@ -382,16 +357,13 @@ export class PiRpcClient extends EventEmitter {
     modelId: string,
     options: PiRpcRequestOptions = {},
   ): Promise<Record<string, unknown>> {
-    return this.request(
-      "set_model",
-      (id) => ({ id, type: "set_model", provider, modelId }),
-      options,
-    ) as Promise<Record<string, unknown>>;
+    return this.request((id) => ({ id, type: "set_model", provider, modelId }), options) as Promise<
+      Record<string, unknown>
+    >;
   }
 
   setThinkingLevel(level: string, options: PiRpcRequestOptions = {}): Promise<void> {
     return this.request(
-      "set_thinking_level",
       (id) => ({ id, type: "set_thinking_level", level }),
       options,
     ) as Promise<void>;
@@ -401,8 +373,17 @@ export class PiRpcClient extends EventEmitter {
     return this.enqueueWrite(response);
   }
 
+  private simpleRequest<T>(
+    command: Exclude<
+      AllowedCommand["type"],
+      "prompt" | "steer" | "compact" | "set_model" | "set_thinking_level"
+    >,
+    options: PiRpcRequestOptions,
+  ): Promise<T> {
+    return this.request((id) => ({ id, type: command }), options) as Promise<T>;
+  }
+
   private request(
-    command: AllowedCommand["type"],
     makeCommand: (id: string) => AllowedCommand,
     options: PiRpcRequestOptions,
     onBeforeWrite?: () => void,
@@ -410,6 +391,8 @@ export class PiRpcClient extends EventEmitter {
   ): Promise<unknown> {
     if (this.terminalError) return Promise.reject(this.terminalError);
     const id = `req-${++this.nextRequestId}`;
+    const payload = makeCommand(id);
+    const command = payload.type;
     const timeoutMs = options.timeoutMs ?? this.requestTimeoutMs;
     const result = new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -427,7 +410,7 @@ export class PiRpcClient extends EventEmitter {
         },
       });
     });
-    void this.enqueueWrite(makeCommand(id), onBeforeWrite).catch((error: unknown) => {
+    void this.enqueueWrite(payload, onBeforeWrite).catch((error: unknown) => {
       const request = this.pending.get(id);
       if (!request) return;
       this.pending.delete(id);
@@ -574,14 +557,7 @@ function readPidCommand(pid: number, timeoutMs = 1_000): Promise<string | null> 
       "ps",
       ["-o", "command=", "-p", String(pid)],
       { timeout: Math.max(1, timeoutMs), maxBuffer: 64 * 1024 },
-      (error, stdout) => {
-        if (error) {
-          resolve(null);
-          return;
-        }
-        const command = stdout.trim();
-        resolve(command.length > 0 ? command : null);
-      },
+      (error, stdout) => resolve(error ? null : stdout.trim() || null),
     );
   });
 }
@@ -612,12 +588,7 @@ export async function killVerifiedPid(
   const command = await readPidCommand(pid, deadline - Date.now());
   if (command === null) return true;
   if (!matchesCommand(command, matchers)) return false;
-  try {
-    process.kill(pid, "SIGTERM");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-    return true;
-  }
+  if (!terminateVerifiedPid(pid, "SIGTERM")) return true;
 
   while (pidExists(pid) && Date.now() < deadline) {
     await delay(Math.min(50, deadline - Date.now()));
@@ -626,12 +597,18 @@ export async function killVerifiedPid(
   const remainingCommand = await readPidCommand(pid, Math.max(1, deadline - Date.now()));
   if (remainingCommand === null) return true;
   if (!matchesCommand(remainingCommand, matchers)) return false;
+  terminateVerifiedPid(pid, "SIGKILL");
+  return true;
+}
+
+function terminateVerifiedPid(pid: number, signal: NodeJS.Signals): boolean {
   try {
-    process.kill(pid, "SIGKILL");
+    process.kill(pid, signal);
+    return true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+    return false;
   }
-  return true;
 }
 
 function childIsAlive(child: ChildProcess | null | undefined, pid?: number): boolean {

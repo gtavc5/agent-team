@@ -47,7 +47,14 @@ import {
   type IssueFilter,
 } from "./issues";
 import { IssueDetail, IssueList, IssueNav } from "./IssuesView";
-import { DetailHead, detailMarkdown, DetailSection, FilterChip } from "./parts";
+import {
+  DetailHead,
+  detailMarkdown,
+  DetailPane,
+  DetailSection,
+  FilterChip,
+  objectiveRef,
+} from "./parts";
 import { NotesView, openInEditor, reachable, type BoardFile } from "./NotesView";
 import { NameInput } from "./NameInput";
 import { inVSCode } from "../vscode";
@@ -82,6 +89,14 @@ function reveal(root: HTMLElement | null, id: string | null): void {
     (e) => e.dataset.objective === id,
   );
   el?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+}
+
+function brokenFile({ id, error }: { id: string; error: string }) {
+  return (
+    <div key={id} className="bp-broken">
+      <strong>{id}.toml</strong> cannot be read: {error}
+    </div>
+  );
 }
 
 const NO_ISSUES: IssueEntry[] = [];
@@ -472,11 +487,7 @@ export const BoardPage = memo(function BoardPage({
               onFilter={setIssueFilter}
             />
             <main className="bp-main" ref={mainRef}>
-              {brokenModules.map((b) => (
-                <div key={b.id} className="bp-broken">
-                  <strong>{b.id}.toml</strong> cannot be read: {b.error}
-                </div>
-              ))}
+              {brokenModules.map(brokenFile)}
               {duplicates.map((d) => (
                 <div key={d.id} className="bp-broken">
                   <strong>{d.id}</strong> is in {d.modules.join(" and ")}
@@ -583,12 +594,7 @@ export const BoardPage = memo(function BoardPage({
             </nav>
 
             <main className="bp-main" ref={mainRef}>
-              {!filter.archive &&
-                broken.map((b) => (
-                  <div key={b.id} className="bp-broken">
-                    <strong>{b.id}.toml</strong> cannot be read: {b.error}
-                  </div>
-                ))}
+              {!filter.archive && broken.map(brokenFile)}
               {objectives.length === 0 ? (
                 broken.length === 0 && (
                   <div className="bp-empty">
@@ -944,12 +950,6 @@ function ObjectiveDetail({
   onOpenIssue: (id: string) => void;
   onAskLead: ((objectiveId: string) => void) | null;
 }) {
-  const self = useRef<HTMLElement>(null);
-  // Opened from one of its own links, the details replace the button that
-  // had focus: the keyboard goes on from the new details, not the page.
-  useEffect(() => {
-    if (document.activeElement === document.body) self.current?.focus({ preventScroll: true });
-  }, []);
   const byId = new Map(all.map((x) => [x.id, x]));
   const { done, total } = progress(o);
   const open = o.decisions.filter((d) => !d.outcome);
@@ -959,29 +959,10 @@ function ObjectiveDetail({
     o.status === "dropped" && !o.goal && o.tasks.length === 0 && o.dependsOn.length === 0;
   const ref = (id: string) => {
     const target = byId.get(id);
-    if (!target) {
-      return (
-        <span key={id} className="bp-ref missing" title="Not an objective">
-          <span className="clip">{id}</span>
-        </span>
-      );
-    }
-    const note = target.archived ? " (archived)" : "";
-    return (
-      <button
-        key={id}
-        className={`bp-ref st-${target.status}${rel.blockedBy.includes(id) ? " blocking" : ""}`}
-        onClick={() => onSelect(id)}
-        title={`${STATUS_LABEL[target.status]}${note}: ${target.goal || target.reason || ""}`}
-      >
-        {/* A button holds no links of its own. */}
-        <NoLinks>
-          <span className="clip">
-            <InlineMd>{target.title}</InlineMd>
-          </span>
-        </NoLinks>
-      </button>
-    );
+    const title =
+      target &&
+      `${STATUS_LABEL[target.status]}${target.archived ? " (archived)" : ""}: ${target.goal || target.reason || ""}`;
+    return objectiveRef(id, target, onSelect, title, rel.blockedBy.includes(id));
   };
   const openIssues = issues.filter(isOpen);
   const accepted = issues.length - openIssues.length;
@@ -1002,13 +983,7 @@ function ObjectiveDetail({
   };
 
   return (
-    <aside
-      id="bp-objective-detail"
-      ref={self}
-      tabIndex={-1}
-      className="bp-detail"
-      aria-label={o.title}
-    >
+    <DetailPane id="bp-objective-detail" label={o.title}>
       <DetailHead id={o.id} close={onClose}>
         {onAskLead && (
           <button className="bp-ask" onClick={() => onAskLead(o.id)}>
@@ -1147,7 +1122,7 @@ function ObjectiveDetail({
         </DetailSection>
       )}
       {o.notes && <DetailSection title="Notes">{detailMarkdown(o.notes)}</DetailSection>}
-    </aside>
+    </DetailPane>
   );
 }
 

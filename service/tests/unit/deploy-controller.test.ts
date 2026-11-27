@@ -27,32 +27,35 @@ interface Options {
   now(): number;
   pause: (ms: number) => Promise<void>;
 }
-let serviceManager: (
-  label: string,
-  repo: string,
-  env: NodeJS.ProcessEnv,
-) => Options["manager"] & { verifyLauncher(): Promise<void> };
-let deploy: (options: Options) => Promise<void>;
-let gcReleases: (options: {
-  root: string;
-  now: number;
-  listProcesses: () => Promise<string>;
-}) => Promise<{ releases: string[]; jobs: string[] }>;
+let coordinator: {
+  deploy(options: Options): Promise<void>;
+  gcReleases(options: {
+    root: string;
+    now: number;
+    listProcesses: () => Promise<string>;
+  }): Promise<{
+    releases: string[];
+    jobs: string[];
+  }>;
+  serviceManager(
+    label: string,
+    repo: string,
+    env: NodeJS.ProcessEnv,
+  ): Options["manager"] & { verifyLauncher(): Promise<void> };
+};
 beforeAll(async () => {
   // The coordinator runs as plain JavaScript in the pinned Node runtime.
   // @ts-expect-error The operational script has no declarations.
-  const coordinator = (await import("../../../scripts/deploy-controller.mjs")) as {
-    deploy: typeof deploy;
-    gcReleases: typeof gcReleases;
-    serviceManager: typeof serviceManager;
-  };
-  deploy = coordinator.deploy;
-  gcReleases = coordinator.gcReleases;
-  serviceManager = coordinator.serviceManager;
+  coordinator = (await import("../../../scripts/deploy-controller.mjs")) as typeof coordinator;
 });
-const files = [
+const legacyFiles = [
   "server.js",
   "history-worker.js",
+  "webview/index.html",
+  "webview/manifest.webmanifest",
+];
+const candidateFiles = [
+  ...legacyFiles,
   "pi-panel-bridge.ts",
   "pi-rate-limit.ts",
   "pi-quota.ts",
@@ -65,8 +68,6 @@ const files = [
   "quota/pi-adapters.ts",
   "quota/pi-context.ts",
   "quota/registry.ts",
-  "webview/index.html",
-  "webview/manifest.webmanifest",
 ];
 let dir: string;
 beforeEach(() => {
@@ -77,28 +78,43 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
+const read = (file: string) => fs.readFileSync(file, "utf8");
+const layoutMarker = "instance-layout-v1";
+const pointers = ["current", "previous"];
+const write = (file: string, data: string) => {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, data);
+};
+function releaseGcFixture() {
+  const root = path.join(dir, "releases");
+  const jobs = path.join(root, "jobs");
+  fs.mkdirSync(jobs, { recursive: true, mode: 0o700 });
+  function register(
+    id: string,
+    phase: string,
+    { mtime = 1, prior, candidate }: { mtime?: number; prior?: string; candidate?: string } = {},
+  ) {
+    const release = path.join(root, `gen-${id}`);
+    fs.mkdirSync(release);
+    const status = path.join(jobs, id, "status.json");
+    write(status, JSON.stringify({ id, phase, prior, candidate }));
+    fs.utimesSync(status, mtime, mtime);
+    return release;
+  }
+  return { root, jobs, register };
+}
+
 describe.skipIf(process.platform === "win32")("release garbage collection", () => {
   it("keeps current, rollback, live processes and unfinished jobs", async () => {
-    const root = path.join(dir, "releases");
-    const jobs = path.join(root, "jobs");
-    fs.mkdirSync(jobs, { recursive: true, mode: 0o700 });
+    const { root, jobs, register } = releaseGcFixture();
     const now = Date.now();
-    const register = (id: string, phase: string, prior = false) => {
-      const job = path.join(jobs, id);
-      fs.mkdirSync(job);
-      const status = path.join(job, "status.json");
-      fs.writeFileSync(status, JSON.stringify({ id, phase }));
-      fs.utimesSync(status, 1, 1);
-      fs.mkdirSync(path.join(root, `gen-${id}`));
-      if (prior) fs.mkdirSync(path.join(root, `gen-${id}-prior`));
-    };
     register("current", "succeeded");
     register("previous", "succeeded");
     register("live", "succeeded");
-    register("building", "building", true);
+    fs.mkdirSync(`${register("building", "building")}-prior`);
     register("queued", "queued");
-    register("failed", "failed", true);
-    for (const name of ["current", "previous"]) {
+    fs.mkdirSync(`${register("failed", "failed")}-prior`);
+    for (const name of pointers) {
       fs.symlinkSync(`gen-${name}`, path.join(root, `pre-layout-${name}`));
     }
     const alias = path.join(dir, "alias");
@@ -109,22 +125,22 @@ describe.skipIf(process.platform === "win32")("release garbage collection", () =
       listProcesses: () =>
         Promise.resolve(`1337 /usr/bin/node ${path.join(root, "gen-live", "server.js")}\n`),
     };
-    expect(await gcReleases(options)).toEqual({
+    expect(await coordinator.gcReleases(options)).toEqual({
       releases: ["gen-failed", "gen-failed-prior"],
       jobs: ["failed"],
     });
-    for (const name of ["current", "previous"]) {
+    for (const name of pointers) {
       expect(fs.statSync(path.join(root, `pre-layout-${name}`)).isDirectory()).toBe(true);
       register(`compatible-${name}`, "succeeded");
       fs.symlinkSync(`gen-compatible-${name}`, path.join(root, name));
     }
     for (const id of ["current", "previous", "live", "building", "queued"]) {
-      expect(fs.lstatSync(path.join(root, `gen-${id}`)).isDirectory()).toBe(true);
-      expect(fs.lstatSync(path.join(jobs, id)).isDirectory()).toBe(true);
+      for (const kept of [path.join(root, `gen-${id}`), path.join(jobs, id)])
+        expect(fs.lstatSync(kept).isDirectory(), kept).toBe(true);
     }
     expect(fs.existsSync(path.join(root, "gen-building-prior"))).toBe(true);
     expect(
-      await gcReleases({
+      await coordinator.gcReleases({
         ...options,
         listProcesses: () => Promise.resolve("7 node unrelated.js\n"),
       }),
@@ -132,33 +148,25 @@ describe.skipIf(process.platform === "win32")("release garbage collection", () =
     expect(fs.existsSync(path.join(root, "gen-live"))).toBe(false);
     expect(fs.existsSync(path.join(jobs, "live"))).toBe(false);
     fs.unlinkSync(path.join(root, "pre-layout-previous"));
-    expect(await gcReleases(options)).toEqual({ releases: ["gen-previous"], jobs: ["previous"] });
+    expect(await coordinator.gcReleases(options)).toEqual({
+      releases: ["gen-previous"],
+      jobs: ["previous"],
+    });
   });
 
   it("keeps a verified fallback when rollback leaves both pointers on the same generation", async () => {
-    const root = path.join(dir, "releases");
-    const jobs = path.join(root, "jobs");
-    fs.mkdirSync(jobs, { recursive: true, mode: 0o700 });
+    const { root, register } = releaseGcFixture();
     for (const [id, phase, mtime] of [
       ["healthy", "succeeded", 1],
       ["broken", "rolled_back", 2],
     ] as const) {
-      const release = path.join(root, `gen-${id}`);
-      fs.mkdirSync(release);
+      const release = register(id, phase, { mtime, candidate: `gen-${id}`, prior: "gen-current" });
       fs.utimesSync(release, mtime, mtime);
-      fs.mkdirSync(path.join(jobs, id));
-      const status = path.join(jobs, id, "status.json");
-      fs.writeFileSync(
-        status,
-        JSON.stringify({ id, phase, candidate: `gen-${id}`, prior: "gen-current" }),
-      );
-      fs.utimesSync(status, mtime, mtime);
     }
     fs.mkdirSync(path.join(root, "gen-current"));
-    for (const pointer of ["current", "previous"])
-      fs.symlinkSync("gen-current", path.join(root, pointer));
+    for (const pointer of pointers) fs.symlinkSync("gen-current", path.join(root, pointer));
     expect(
-      await gcReleases({
+      await coordinator.gcReleases({
         root,
         now: Date.now(),
         listProcesses: () => Promise.resolve("100 node unrelated.js\n"),
@@ -190,7 +198,7 @@ it("re-publishes backend extensions when watch-only source files change or disap
     const published = (name: string, marker: string) =>
       vi.waitFor(
         () => {
-          expect(fs.readFileSync(dst(name), "utf8")).toContain(marker);
+          expect(read(dst(name))).toContain(marker);
         },
         { timeout: 5_000 },
       );
@@ -211,8 +219,7 @@ function fixture() {
   const root = path.join(dir, ".yaat", "releases");
   const job = path.join(root, "jobs/one");
   fs.mkdirSync(job, { recursive: true });
-  fs.mkdirSync(path.join(root, "gen-old"));
-  fs.writeFileSync(path.join(root, "gen-old", "instance-layout-v1"), "");
+  write(path.join(root, "gen-old", layoutMarker), "");
   fs.symlinkSync("gen-old", path.join(root, "current"));
   const target = { port: 19991, label: "test", installedRepoDir: dir, baseDir: dir };
   let time = 1;
@@ -239,10 +246,8 @@ function fixture() {
     }),
   };
   const stage = vi.fn((candidate: string) => {
-    fs.mkdirSync(path.join(candidate, "webview"));
-    fs.mkdirSync(path.join(candidate, "quota"));
-    for (const file of files) fs.writeFileSync(path.join(candidate, file), "fixture");
-    fs.writeFileSync(path.join(candidate, "instance-layout-v1"), "");
+    for (const file of candidateFiles) write(path.join(candidate, file), "fixture");
+    write(path.join(candidate, layoutMarker), "");
     return Promise.resolve();
   });
   const rpc = vi.fn((_base: string, msg: Record<string, unknown>) => {
@@ -273,19 +278,33 @@ function fixture() {
   };
   return {
     root,
-    job,
     manager,
     stage,
     state,
     rpc,
     options,
+    afterStage: (change: (candidate: string) => void) => {
+      options.stage = async (candidate) => {
+        await stage(candidate);
+        change(candidate);
+      };
+    },
+    deploy: () => coordinator.deploy(options),
     current: () => fs.readlinkSync(path.join(root, "current")),
+    hasTransaction: () => fs.existsSync(path.join(root, "transaction.json")),
+    cancel: () => fs.writeFileSync(path.join(job, "decision"), "cancel\n", { flag: "wx" }),
+    onlyStatusRequests: () => rpc.mock.calls.every(([, request]) => request.cmd === "status"),
     status: () =>
-      JSON.parse(fs.readFileSync(path.join(job, "status.json"), "utf8")) as {
+      JSON.parse(read(path.join(job, "status.json"))) as {
         phase: string;
         preflight?: { issues: RuntimeReport["issues"] };
       },
   };
+}
+
+function expectNoSwitch(f: ReturnType<typeof fixture>) {
+  expect(f.current()).toBe("gen-old");
+  expect(f.manager.restart).not.toHaveBeenCalled();
 }
 
 function contents(dir: string): unknown {
@@ -351,24 +370,23 @@ describe("deferred cutover", () => {
       const liveBefore = contents(baseDir);
       const hostBefore = contents(home);
       delete f.options.preflight;
-      f.options.stage = async (candidate) => {
-        await f.stage(candidate);
+      f.afterStage((candidate) => {
         buildSync({
           entryPoints: [path.resolve(__dirname, "../../src/index.ts")],
           platform: "node",
           bundle: true,
           outfile: path.join(candidate, "server.js"),
         });
-      };
+      });
       f.state.blockers.workspaces = 1;
       const pause = f.options.pause;
       f.options.pause = (ms) => {
         expect(f.status().phase).toBe("waiting");
-        fs.writeFileSync(path.join(f.job, "decision"), "cancel\n", { flag: "wx" });
+        f.cancel();
         return pause(ms);
       };
-      if (blocked) await expect(deploy(f.options)).rejects.toThrow("startup blocker");
-      else await deploy(f.options);
+      if (blocked) await expect(f.deploy()).rejects.toThrow("startup blocker");
+      else await f.deploy();
       const status = f.status();
       expect(status).toMatchObject({
         phase: blocked ? "failed" : "cancelled",
@@ -386,9 +404,8 @@ describe("deferred cutover", () => {
       expect(JSON.stringify(status)).not.toContain("synthetic-");
       expect(contents(baseDir)).toEqual(liveBefore);
       expect(contents(home)).toEqual(hostBefore);
-      expect(f.current()).toBe("gen-old");
-      expect(f.manager.restart).not.toHaveBeenCalled();
-      expect(f.rpc.mock.calls.every(([, request]) => request.cmd === "status")).toBe(true);
+      expectNoSwitch(f);
+      expect(f.onlyStatusRequests()).toBe(true);
     },
   );
   it("denies writes by the candidate process and fails closed without a preflight report", async () => {
@@ -396,44 +413,33 @@ describe("deferred cutover", () => {
     const sentinel = path.join(dir, "live-state.json");
     fs.writeFileSync(sentinel, "original");
     delete f.options.preflight;
-    f.options.stage = async (candidate) => {
-      await f.stage(candidate);
+    f.afterStage((candidate) => {
       fs.writeFileSync(
         path.join(candidate, "server.js"),
         `require('node:fs').writeFileSync(${JSON.stringify(sentinel)}, 'changed')`,
       );
-    };
-    await expect(deploy(f.options)).rejects.toThrow("did not return a valid report");
-    expect(fs.readFileSync(sentinel, "utf8")).toBe("original");
-    expect(f.current()).toBe("gen-old");
-    expect(f.manager.restart).not.toHaveBeenCalled();
+    });
+    await expect(f.deploy()).rejects.toThrow("did not return a valid report");
+    expect(read(sentinel)).toBe("original");
+    expectNoSwitch(f);
   });
 
   it("rejects a staged build missing a nested quota artifact before sealing", async () => {
     const f = fixture();
-    f.options.stage = async (candidate) => {
-      await f.stage(candidate);
-      fs.unlinkSync(path.join(candidate, "quota/oauth.ts"));
-    };
-    await expect(deploy(f.options)).rejects.toThrow("Missing release artifact: quota/oauth.ts");
-    expect(f.current()).toBe("gen-old");
-    expect(f.manager.restart).not.toHaveBeenCalled();
-    expect(f.rpc.mock.calls.every(([, request]) => request.cmd === "status")).toBe(true);
+    f.afterStage((candidate) => fs.unlinkSync(path.join(candidate, "quota/oauth.ts")));
+    await expect(f.deploy()).rejects.toThrow("Missing release artifact: quota/oauth.ts");
+    expectNoSwitch(f);
+    expect(f.onlyStatusRequests()).toBe(true);
   });
   it.each(["active", "candidate"])(
     "refuses an unmarked %s binary before sealing",
     async (which) => {
       const f = fixture();
-      if (which === "active") fs.unlinkSync(path.join(f.root, "gen-old", "instance-layout-v1"));
-      else
-        f.options.stage = async (candidate) => {
-          await f.stage(candidate);
-          fs.unlinkSync(path.join(candidate, "instance-layout-v1"));
-        };
-      await expect(deploy(f.options)).rejects.toThrow("instance layout build marker");
-      expect(f.current()).toBe("gen-old");
-      expect(f.manager.restart).not.toHaveBeenCalled();
-      expect(f.rpc.mock.calls.every(([, request]) => request.cmd === "status")).toBe(true);
+      if (which === "active") fs.unlinkSync(path.join(f.root, "gen-old", layoutMarker));
+      else f.afterStage((candidate) => fs.unlinkSync(path.join(candidate, layoutMarker)));
+      await expect(f.deploy()).rejects.toThrow("instance layout build marker");
+      expectNoSwitch(f);
+      expect(f.onlyStatusRequests()).toBe(true);
     },
   );
   it("can stage over compatible dist without requiring all candidate artifacts in its rollback snapshot", async () => {
@@ -441,24 +447,13 @@ describe("deferred cutover", () => {
     fs.unlinkSync(path.join(f.root, "current"));
     f.state.releaseId = "legacy";
     const legacy = path.join(f.options.target.installedRepoDir, "dist");
-    for (const file of [
-      "server.js",
-      "history-worker.js",
-      "webview/index.html",
-      "webview/manifest.webmanifest",
-    ]) {
-      const target = path.join(legacy, file);
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.writeFileSync(target, "legacy fixture");
-    }
-    fs.writeFileSync(path.join(legacy, "instance-layout-v1"), "");
-    await deploy(f.options);
+    for (const file of legacyFiles) write(path.join(legacy, file), "legacy fixture");
+    fs.writeFileSync(path.join(legacy, layoutMarker), "");
+    await f.deploy();
     expect(f.status().phase).toBe("succeeded");
     expect(f.current()).toBe("gen-one");
     expect(fs.readlinkSync(path.join(f.root, "previous"))).toBe("gen-one-prior");
-    expect(fs.readFileSync(path.join(f.root, "gen-one-prior/server.js"), "utf8")).toBe(
-      "legacy fixture",
-    );
+    expect(read(path.join(f.root, "gen-one-prior/server.js"))).toBe("legacy fixture");
   });
 
   it.each(["timed_out", "cancelled"])(
@@ -469,16 +464,15 @@ describe("deferred cutover", () => {
       const pause = f.options.pause;
       if (phase === "cancelled")
         f.options.pause = (ms) => {
-          fs.writeFileSync(path.join(f.job, "decision"), "cancel\n", { flag: "wx" });
+          f.cancel();
           return pause(ms);
         };
-      await deploy(f.options);
+      await f.deploy();
       expect(f.status().phase).toBe(phase);
-      expect(f.current()).toBe("gen-old");
+      expectNoSwitch(f);
       expect(fs.existsSync(path.join(f.root, "previous"))).toBe(false);
-      expect(fs.existsSync(path.join(f.root, "transaction.json"))).toBe(false);
-      expect(f.manager.restart).not.toHaveBeenCalled();
-      expect(f.rpc.mock.calls.every(([, request]) => request.cmd === "status")).toBe(true);
+      expect(f.hasTransaction()).toBe(false);
+      expect(f.onlyStatusRequests()).toBe(true);
     },
   );
 
@@ -487,10 +481,9 @@ describe("deferred cutover", () => {
     async (key) => {
       const f = fixture();
       Object.assign(f.state, { [key]: "wrong" });
-      await expect(deploy(f.options)).rejects.toThrow("identity mismatch");
-      expect(f.current()).toBe("gen-old");
+      await expect(f.deploy()).rejects.toThrow("identity mismatch");
+      expectNoSwitch(f);
       expect(f.stage).not.toHaveBeenCalled();
-      expect(f.manager.restart).not.toHaveBeenCalled();
     },
   );
 
@@ -501,9 +494,8 @@ describe("deferred cutover", () => {
       f.state.bootId = "boot-replaced";
       return Promise.resolve();
     };
-    await expect(deploy(f.options)).rejects.toThrow("identity mismatch");
-    expect(f.current()).toBe("gen-old");
-    expect(f.manager.restart).not.toHaveBeenCalled();
+    await expect(f.deploy()).rejects.toThrow("identity mismatch");
+    expectNoSwitch(f);
   });
 
   it.each([true, false])(
@@ -516,12 +508,11 @@ describe("deferred cutover", () => {
         if (msg.commit === true) throw new Error("commit reply timed out");
         return reply;
       };
-      await expect(deploy(f.options)).rejects.toThrow("commit reply timed out");
+      await expect(f.deploy()).rejects.toThrow("commit reply timed out");
       expect(f.status()).toMatchObject({ phase: "failed", recoveryRequired: !canUnseal });
-      expect(fs.existsSync(path.join(f.root, "transaction.json"))).toBe(!canUnseal);
+      expect(f.hasTransaction()).toBe(!canUnseal);
       expect(f.state.sealed).toBe(!canUnseal);
-      expect(f.current()).toBe("gen-old");
-      expect(f.manager.restart).not.toHaveBeenCalled();
+      expectNoSwitch(f);
     },
   );
 
@@ -533,9 +524,9 @@ describe("deferred cutover", () => {
       if (msg.commit === true) await f.options.pause(2000);
       return reply;
     };
-    await expect(deploy(f.options)).rejects.toThrow("unseal timed out");
+    await expect(f.deploy()).rejects.toThrow("unseal timed out");
     expect(f.status()).toMatchObject({ phase: "failed", recoveryRequired: true });
-    expect(fs.existsSync(path.join(f.root, "transaction.json"))).toBe(true);
+    expect(f.hasTransaction()).toBe(true);
     expect(f.manager.restart).not.toHaveBeenCalled();
   });
 
@@ -544,17 +535,17 @@ describe("deferred cutover", () => {
     async (outcome) => {
       const f = fixture();
       f.options.probe = (_status, release) => {
-        expect(fs.existsSync(path.join(f.root, "transaction.json"))).toBe(true);
+        expect(f.hasTransaction()).toBe(true);
         if (outcome === "rolled_back" && path.basename(release) === "gen-one")
           return Promise.reject(new Error("bad static assets"));
         return Promise.resolve();
       };
-      await deploy(f.options);
+      await f.deploy();
       expect(f.status().phase).toBe(outcome);
       expect(f.current()).toBe(outcome === "succeeded" ? "gen-one" : "gen-old");
       expect(fs.readlinkSync(path.join(f.root, "previous"))).toBe("gen-old");
       expect(f.manager.restart).toHaveBeenCalledTimes(outcome === "succeeded" ? 1 : 2);
-      expect(fs.existsSync(path.join(f.root, "transaction.json"))).toBe(false);
+      expect(f.hasTransaction()).toBe(false);
     },
   );
 
@@ -568,7 +559,7 @@ describe("deferred cutover", () => {
         `#!/bin/bash\n[ "$*" = 'print gui/17/test' ] && exec cat '${output}'\n[ "$*" = 'kickstart -k gui/17/test' ]`,
         { mode: 0o700 },
       );
-      const manager = serviceManager("test", dir, {
+      const manager = coordinator.serviceManager("test", dir, {
         YAAT_SERVICE_OS: "Darwin",
         YAAT_LAUNCHCTL_BIN: bin,
         YAAT_UID: "17",
@@ -618,9 +609,7 @@ describe("deferred cutover", () => {
         },
       );
       expect(result.status, result.stderr).toBe(1);
-      expect(
-        fs.readFileSync(path.join(dir, ".yaat/releases/jobs/two/status.json"), "utf8"),
-      ).toContain("lock-failed");
+      expect(read(path.join(dir, ".yaat/releases/jobs/two/status.json"))).toContain("lock-failed");
     },
   );
 });

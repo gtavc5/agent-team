@@ -1,8 +1,59 @@
-import type { ReactNode } from "react";
-import { MdBlock } from "../chat/markdown";
+import { useEffect, useRef, type ReactNode } from "react";
+import { InlineMd, MdBlock, NoLinks } from "../chat/markdown";
+import type { Objective } from "../state/useServer";
 import { Icon } from "../panels/Icon";
 
 // Pieces the board's two views share.
+
+export function DetailPane({
+  id,
+  label,
+  children,
+}: {
+  id?: string;
+  label: string;
+  children: ReactNode;
+}) {
+  const self = useRef<HTMLElement>(null);
+  // If opening a link replaced the focused button, continue from the new detail.
+  useEffect(() => {
+    if (document.activeElement === document.body) self.current?.focus({ preventScroll: true });
+  }, []);
+  return (
+    <aside id={id} ref={self} tabIndex={-1} className="bp-detail" aria-label={label}>
+      {children}
+    </aside>
+  );
+}
+
+export function objectiveRef(
+  id: string,
+  objective: Objective | undefined,
+  onSelect: (id: string) => void,
+  title?: string,
+  blocking = false,
+) {
+  if (!objective)
+    return (
+      <span key={id} className="bp-ref missing" title="Not an objective">
+        <span className="clip">{id}</span>
+      </span>
+    );
+  return (
+    <button
+      key={id}
+      className={`bp-ref st-${objective.status}${blocking ? " blocking" : ""}`}
+      title={title}
+      onClick={() => onSelect(id)}
+    >
+      <NoLinks>
+        <span className="clip">
+          <InlineMd>{objective.title}</InlineMd>
+        </span>
+      </NoLinks>
+    </button>
+  );
+}
 
 export function DetailSection({ title, children }: { title: string; children: ReactNode }) {
   return (

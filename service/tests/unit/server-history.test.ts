@@ -7,13 +7,21 @@ import * as path from "path";
 import { createHash } from "crypto";
 import { DatabaseSync } from "node:sqlite";
 import WebSocket from "ws";
-import type { Message, WorkspaceState } from "../../src/workspace/workspace";
+import type { Message, Workspace, WorkspaceState } from "../../src/workspace/workspace";
 
 import { Server } from "../../src/server/server";
 import { LocalHost } from "../../src/session/host";
 import { HistoryDb } from "../../src/workspace/history-db";
 import { historyFile } from "../../src/workspace/state";
 import { FakeSession } from "./fakes";
+import { historyMessage } from "./helpers/history";
+import {
+  expectNoContext,
+  frameOfType,
+  initialWorkspace,
+  workspaceFrame,
+  type Frame,
+} from "./helpers/workspace-test-frames";
 
 const ENV_KEYS = ["HOME", "https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"];
 let savedEnv: Record<string, string | undefined>;
@@ -46,20 +54,10 @@ const until = async (cond: () => boolean, what: string) => {
 
 // Recent, or the sweep at start archives them.
 const T0 = Date.now() - 60_000;
-const msg = (
-  id: string,
-  content: string,
-  timestamp: number,
-  over: Partial<Message> = {},
-): Message => ({
-  id,
-  kind: "agent",
-  agentId: "a-1",
-  content,
-  timestamp: T0 + timestamp,
-  status: "done",
-  ...over,
-});
+const msg = (id: string, content: string, offset: number, over: Partial<Message> = {}) =>
+  historyMessage(id, content, T0 + offset, { agentId: "a-1", ...over });
+const userMsg = (id: string, content: string, offset: number) =>
+  msg(id, content, offset, { kind: "user", agentId: null });
 
 // Workspaces as the server saves them: <id>.json, and the history in
 // history.db.
@@ -115,8 +113,7 @@ async function start(base: string, web: string) {
       (h) => `${h.workspaceId}/${h.messageId}`,
     );
   };
-  const live = (id: string) =>
-    (server as unknown as { workspaces: Map<string, { messages: Message[] }> }).workspaces.get(id)!;
+  const live = (id: string): Workspace => server["workspaces"].get(id)!;
   let stopped = false;
   const stop = () => {
     if (stopped) return;
@@ -142,8 +139,6 @@ async function withHistoryServer(
   }
 }
 
-type Frame = Record<string, unknown>;
-
 async function waitForFrame(
   frames: Frame[],
   matches: (frame: Frame) => boolean,
@@ -153,9 +148,6 @@ async function waitForFrame(
   await until(() => frames.slice(after).some(matches), description);
   return frames.slice(after).find(matches)!;
 }
-
-const workspaceFrame = (type: string, workspaceId: string) => (frame: Frame) =>
-  frame.type === type && frame.workspaceId === workspaceId;
 
 async function archiveWorkspace({ send, frames }: RunningHistoryServer, workspaceId: string) {
   send({ type: "archive_workspace", workspaceId });
@@ -175,12 +167,8 @@ async function withFreshClient(
   }
 }
 
-function initialAgent(frames: Array<Record<string, unknown>>, workspaceId: string) {
-  const init = frames.find((f) => f.type === "init") as {
-    workspaces: Array<{ id: string; agents: Array<Record<string, unknown>> }>;
-  };
-  return init.workspaces.find((w) => w.id === workspaceId)!.agents[0];
-}
+const initialAgent = (frames: Frame[], workspaceId: string) =>
+  initialWorkspace(frames, workspaceId).agents[0];
 
 // history.db as it is on disk, through a connection of its own.
 function rows(base: string, session: string): Array<Pick<Message, "id" | "status" | "content">> {
@@ -198,6 +186,12 @@ function rows(base: string, session: string): Array<Pick<Message, "id" | "status
     db.close();
   }
 }
+
+const occupancy = { tokens: 96_000, window: 1_000_000 };
+const firstTurn = (context?: Message["context"]) => [
+  userMsg("u1", "first", 1000),
+  msg("a1", "reply", 1001, context === undefined ? {} : { context }),
+];
 
 describe("a real server saving histories", () => {
   it("saves a finished message an event changes later (a background task's end)", async () => {
@@ -242,10 +236,7 @@ describe("a real server saving histories", () => {
     });
 
     await withHistoryServer(base, web, (fresh) => {
-      const init = fresh.frames.find((f) => f.type === "init") as {
-        workspaces: Array<Record<string, unknown>>;
-      };
-      const restored = init.workspaces.find((w) => w.id === "ws-a")!;
+      const restored = initialWorkspace(fresh.frames, "ws-a");
       expect(restored).toMatchObject({ unread: 1 });
       expect(restored).not.toHaveProperty("lastResult");
     });
@@ -292,7 +283,7 @@ describe("a real server saving histories", () => {
         content: "",
         subagent: { taskId, description: "", durationMs: 300 },
       });
-      (live(workspaceId) as unknown as { unloadMessages(): void }).unloadMessages();
+      live(workspaceId).unloadMessages();
       session.emit("event", {
         kind: "subagent_enrichment",
         content: "",
@@ -357,11 +348,11 @@ describe("a real server saving histories", () => {
         taskId,
       });
       await until(
-        () => fresh.frames.some((f) => f.type === "subagent_trace_page"),
+        () => fresh.frames.some(frameOfType("subagent_trace_page")),
         "fresh child details",
       );
       const reply = (
-        fresh.frames.find((f) => f.type === "workspace_messages")!.messages as Message[]
+        fresh.frames.find(frameOfType("workspace_messages"))!.messages as Message[]
       ).find((m) => m.id === messageId)!;
       expect(reply.events!.map((e) => e.kind)).toEqual([
         "tool_use",
@@ -380,13 +371,13 @@ describe("a real server saving histories", () => {
           transcriptRevision: 3,
         });
       }
-      const detail = fresh.frames.find((f) => f.type === "message_details")!.events as NonNullable<
+      const detail = fresh.frames.find(frameOfType("message_details"))!.events as NonNullable<
         Message["events"]
       >;
       for (const e of detail.slice(1)) {
         expect(e.subagent).toMatchObject({ summary: "final summary", transcriptRevision: 3 });
       }
-      expect(fresh.frames.find((f) => f.type === "subagent_trace_page")).toMatchObject({
+      expect(fresh.frames.find(frameOfType("subagent_trace_page"))).toMatchObject({
         events,
         requestId: 17,
         totalEvents: 1,
@@ -397,7 +388,7 @@ describe("a real server saving histories", () => {
 
   it("the sidebar finds what was said in live and archived histories", async () => {
     const { base, web } = seed([
-      ws("ws-a", [msg("u1", "the zeppelin bug again", 1000, { kind: "user", agentId: null })]),
+      ws("ws-a", [userMsg("u1", "the zeppelin bug again", 1000)]),
       ws("ws-b", [msg("b1", "a narwhal in the archive", 900)], 5),
     ]);
     await withHistoryServer(base, web, async ({ search }) => {
@@ -429,9 +420,7 @@ describe("a real server saving histories", () => {
   }
 
   async function restartedMidTurn() {
-    const { base, web } = seed([
-      ws("ws-a", [msg("u1", "hello", 1000, { kind: "user", agentId: null })]),
-    ]);
+    const { base, web } = seed([ws("ws-a", [userMsg("u1", "hello", 1000)])]);
     await (await start(base, web)).stop();
     crashMidTurn(
       base,
@@ -459,13 +448,7 @@ describe("a real server saving histories", () => {
   });
 
   it("writes only what was marked as it goes, and compares every message before archiving and on shutdown", async () => {
-    const { base, web } = seed([
-      ws("ws-a", [
-        msg("u1", "first", 1000, { kind: "user", agentId: null }),
-        msg("a1", "reply", 1001),
-      ]),
-      ws("ws-c", [msg("c1", "other", 1000)]),
-    ]);
+    const { base, web } = seed([ws("ws-a", firstTurn()), ws("ws-c", [msg("c1", "other", 1000)])]);
     const save = vi.spyOn(HistoryDb.prototype, "save");
     await withHistoryServer(base, web, async (running) => {
       const { send, live } = running;
@@ -536,18 +519,11 @@ describe("a real server saving histories", () => {
 
   for (const state of ["idle", "waiting"] as const) {
     it(`omits context on clear_context (${state}) so live and fresh clients match`, async () => {
-      const { base, web } = seed([
-        ws("ws-a", [
-          msg("u1", "first", 1000, { kind: "user", agentId: null }),
-          msg("a1", "reply", 1001, { context: { tokens: 96_000, window: 1_000_000 } }),
-        ]),
-      ]);
+      const { base, web } = seed([ws("ws-a", firstTurn(occupancy))]);
       await withHistoryServer(base, web, async ({ port, frames, send, live }) => {
         if (state === "waiting") {
-          const w = live("ws-a") as unknown as {
-            agents: Map<string, { session: FakeSession }>;
-          };
-          w.agents.get("a-1")!.session.emit("runState", "waiting");
+          const session = live("ws-a").agents.get("a-1")!.session as FakeSession;
+          session.emit("runState", "waiting");
           await until(
             () =>
               frames.some(
@@ -559,10 +535,7 @@ describe("a real server saving histories", () => {
             "waiting state update",
           );
         } else {
-          expect(initialAgent(frames, "ws-a").context).toEqual({
-            tokens: 96_000,
-            window: 1_000_000,
-          });
+          expect(initialAgent(frames, "ws-a").context).toEqual(occupancy);
         }
 
         const beforeClear = frames.length;
@@ -597,11 +570,7 @@ describe("a real server saving histories", () => {
       ws("ws-archived", [msg("a1", "reply", 1001, { context: null })], 5),
     ]);
     await withHistoryServer(base, web, async ({ port, frames, send }) => {
-      for (const id of ["ws-fresh", "ws-archived"]) {
-        const agent = initialAgent(frames, id);
-        expect(agent.context).toBeUndefined();
-        expect(agent).not.toHaveProperty("context");
-      }
+      for (const id of ["ws-fresh", "ws-archived"]) expectNoContext(initialAgent(frames, id));
 
       send({ type: "open_workspace", workspaceId: "ws-archived" });
       await waitForFrame(
@@ -610,17 +579,13 @@ describe("a real server saving histories", () => {
         "archived history loaded",
       );
       await withFreshClient(port, (freshFrames) => {
-        const archived = initialAgent(freshFrames, "ws-archived");
-        expect(archived.context).toBeUndefined();
-        expect(archived).not.toHaveProperty("context");
+        expectNoContext(initialAgent(freshFrames, "ws-archived"));
       });
     });
   });
 
   it("re-sends context occupancy after an archived workspace is reloaded", async () => {
-    const { base, web } = seed([
-      ws("ws-a", [msg("a1", "reply", 1001, { context: { tokens: 96_000, window: 1_000_000 } })]),
-    ]);
+    const { base, web } = seed([ws("ws-a", [msg("a1", "reply", 1001, { context: occupancy })])]);
     await withHistoryServer(base, web, async (running) => {
       const { frames, send } = running;
       await archiveWorkspace(running, "ws-a");
@@ -633,7 +598,7 @@ describe("a real server saving histories", () => {
         beforeRestore,
       );
       expect(restored.agent).toMatchObject({
-        context: { tokens: 96_000, window: 1_000_000 },
+        context: occupancy,
       });
     });
   });

@@ -3,6 +3,10 @@ import * as path from "node:path";
 
 export class RuntimeConfigError extends Error {}
 
+export function absoluteExecutable(value: unknown): value is string {
+  return typeof value === "string" && path.isAbsolute(value) && !/[\r\n\0]/.test(value);
+}
+
 const proxyKeys = ["http_proxy", "https_proxy", "no_proxy"] as const;
 export type ProxyConfig = Partial<Record<(typeof proxyKeys)[number], string>>;
 export interface AcpProxyConfig {
@@ -97,25 +101,22 @@ export function readAcp(input: unknown): AcpConfig | undefined {
     Object.keys(raw).some((k) => !["permissions", "runtime_updates", "binary", "proxy"].includes(k))
   )
     throw new RuntimeConfigError("Unsupported key in [pi.acp]");
-  const { permissions, runtime_updates, binary } = raw;
-  if (
-    permissions !== undefined &&
-    permissions !== "yolo" &&
-    permissions !== "default" &&
-    permissions !== "auto_edit"
-  )
-    throw new RuntimeConfigError("pi.acp.permissions must be default, auto_edit, or yolo");
-  if (
-    runtime_updates !== undefined &&
-    runtime_updates !== "manual" &&
-    runtime_updates !== "notify" &&
-    runtime_updates !== "automatic"
-  )
-    throw new RuntimeConfigError("pi.acp.runtime_updates must be manual, notify, or automatic");
-  if (
-    binary !== undefined &&
-    (typeof binary !== "string" || !path.isAbsolute(binary) || /[\r\n\0]/.test(binary))
-  )
+  const { binary } = raw;
+  const choice = <T extends string>(value: unknown, choices: readonly T[], message: string) => {
+    if (value !== undefined && !choices.includes(value as T)) throw new RuntimeConfigError(message);
+    return value as T | undefined;
+  };
+  const permissions = choice(
+    raw.permissions,
+    ["default", "auto_edit", "yolo"],
+    "pi.acp.permissions must be default, auto_edit, or yolo",
+  );
+  const runtime_updates = choice(
+    raw.runtime_updates,
+    ["manual", "notify", "automatic"],
+    "pi.acp.runtime_updates must be manual, notify, or automatic",
+  );
+  if (binary !== undefined && !absoluteExecutable(binary))
     throw new RuntimeConfigError("pi.acp.binary must be an absolute executable path");
   const proxy = readAcpProxy(raw.proxy);
   return { binary, permissions, runtime_updates, ...(proxy && { proxy }) };

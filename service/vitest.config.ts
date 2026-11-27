@@ -1,13 +1,27 @@
 import { configDefaults, defineConfig } from "vitest/config";
+import { parseCLI } from "vitest/node";
 
 // Service unit, snapshot, and behavioral tests; E2E suites run via vitest.e2e.config.mjs
 // and webview has its own vitest setup (jsdom + browser).
+const unit = {
+  include: ["tests/**/*.test.{ts,mjs}"],
+  tags: [{ name: "shutdown-stress", description: "Orphan and leak stress for local Slow runs" }],
+  exclude: [...configDefaults.exclude, "tests/e2e/**"],
+  // Wake-up times render as local clock times in the snap transcripts.
+  env: { TZ: "UTC" },
+};
+const foreground = "tests/unit/instance-layout.test.ts";
+// Windows migration rejects any foreground YAAT process, even in another checkout.
+function windowsProjects() {
+  // Vitest does not forward CLI exclusions to inline projects.
+  const cli = parseCLI(["vitest", ...process.argv.slice(2)]).options;
+  const exclude = [...unit.exclude, ...(cli.exclude ?? [])];
+  const config = { ...unit, exclude };
+  return [
+    { test: { ...config, name: "unit", exclude: [...exclude, foreground] } },
+    { test: { ...config, name: "foreground", include: [foreground], sequence: { groupOrder: 1 } } },
+  ];
+}
 export default defineConfig({
-  test: {
-    include: ["tests/**/*.test.{ts,mjs}"],
-    tags: [{ name: "shutdown-stress", description: "Orphan and leak stress for local Slow runs" }],
-    exclude: [...configDefaults.exclude, "tests/e2e/**"],
-    // Wake-up times render as local clock times in the snap transcripts.
-    env: { TZ: "UTC" },
-  },
+  test: { ...unit, projects: process.platform === "win32" ? windowsProjects() : undefined },
 });

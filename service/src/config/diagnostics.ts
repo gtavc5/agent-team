@@ -47,6 +47,8 @@ export function findExecutable(name: string, env: NodeJS.ProcessEnv): string | u
     .find(executable);
 }
 
+const fact = (value: string, source: string) => ({ value, source });
+
 export function runtimeReport(
   baseDir: string,
   env: NodeJS.ProcessEnv = process.env,
@@ -55,22 +57,19 @@ export function runtimeReport(
   const pi = env.YAAT_PI_BIN ?? findExecutable("pi", env);
   const report: RuntimeReport = {
     facts: {
-      config: {
-        value: config,
-        source: env.AGENT_TEAM_BASE_DIR ? "AGENT_TEAM_BASE_DIR" : "base directory",
-      },
-      node: {
-        value: `${process.execPath} (${process.version})`,
-        source: env.YAAT_RUNTIME_PINS ?? "running process",
-      },
-      pi: {
-        value: pi ?? "not found",
-        source: env.YAAT_RUNTIME_PINS ?? (env.YAAT_PI_BIN ? "YAAT_PI_BIN" : "PATH"),
-      },
-      acpRemoteAuth: {
-        value: "unverified offline",
-        source: "no ACP request or token refresh performed by diagnostics",
-      },
+      config: fact(config, env.AGENT_TEAM_BASE_DIR ? "AGENT_TEAM_BASE_DIR" : "base directory"),
+      node: fact(
+        `${process.execPath} (${process.version})`,
+        env.YAAT_RUNTIME_PINS ?? "running process",
+      ),
+      pi: fact(
+        pi ?? "not found",
+        env.YAAT_RUNTIME_PINS ?? (env.YAAT_PI_BIN ? "YAAT_PI_BIN" : "PATH"),
+      ),
+      acpRemoteAuth: fact(
+        "unverified offline",
+        "no ACP request or token refresh performed by diagnostics",
+      ),
     },
     issues: [],
     ccpaProxy: null,

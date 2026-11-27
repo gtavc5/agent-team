@@ -3,12 +3,13 @@
 // the panel is open in VS Code's own browser), and a note's own links
 // resolve against it.
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, fireEvent, screen, within, waitFor, act } from "@testing-library/react";
+import { render, fireEvent, screen, within, waitFor } from "@testing-library/react";
 import { InlineMd, MdBlock, ProsePathContext, prosePaths } from "../src/chat/markdown";
 import { FileOpenContext } from "../src/chat/fileRef";
 import { reachable, refFrom } from "../src/project/NotesView";
 import { inVSCode } from "../src/vscode";
 import type { IssueModules } from "../src/state/useServer";
+import { flushEffects } from "./helpers/appTestKit";
 import { boardProject, renderBoard } from "./helpers/board";
 import { objective as o } from "./helpers/fixtures";
 
@@ -29,86 +30,45 @@ const project = boardProject([
   o("release/other", { title: "Other, see notes/ideas.md" }),
 ]);
 
-// The server's files, as api/file answers for project p1.
-const FILES: Record<string, unknown> = {
-  notes: {
-    kind: "dir",
-    path: "/data/notes",
-    entries: [
-      { name: "_archive", dir: true, size: 0 },
-      { name: "release", dir: true, size: 0 },
-      { name: "rules", dir: true, size: 0 },
-      { name: "ideas.md", dir: false, size: 10 },
-    ],
-    truncated: false,
-  },
-  "notes/release": {
-    kind: "dir",
-    path: "/data/notes/release",
-    entries: [{ name: "docs-truth.md", dir: false, size: 10 }],
-    truncated: false,
-  },
-  "notes/rules": {
-    kind: "dir",
-    path: "/data/notes/rules",
-    entries: [{ name: "cli.md", dir: false, size: 10 }],
-    truncated: false,
-  },
-  "notes/release/docs-truth.md": {
-    kind: "text",
-    path: "/data/notes/release/docs-truth.md",
-    size: 40,
-    content:
-      "# Docs truth\n\nSee [the ideas](../ideas.md), notes/rules/cli.md and cli/format.md.\n",
-    truncated: false,
-  },
-  "notes/ideas.md": {
-    kind: "text",
-    path: "/data/notes/ideas.md",
-    size: 10,
-    content: "# Ideas\n",
-    truncated: false,
-  },
-  "notes/rules/cli.md": {
-    kind: "text",
-    path: "/data/notes/rules/cli.md",
-    size: 10,
-    content: "# CLI rules\n\nSee [the engine](./engine.md).\n",
-    truncated: false,
-  },
+const noteDir = (path: string, folders: string[], files: string[]) => ({
+  kind: "dir",
+  path: `/data/${path}`,
+  truncated: false,
+  entries: [
+    ...folders.map((name) => ({ name, dir: true, size: 0 })),
+    ...files.map((name) => ({ name, dir: false, size: 10 })),
+  ],
+});
+const textFile = (path: string, content: string, size = 10, ref?: string, truncated = false) => ({
+  kind: "text",
+  path,
+  size,
+  content,
+  ...(ref ? { ref } : {}),
+  truncated,
+});
+const batchRef = "src/sched/batch.cpp";
+const batchFile = `/repo/clice/${batchRef}`;
+const ideas = textFile("/data/notes/ideas.md", "# Ideas\n");
+const cliFile = "/data/notes/rules/cli.md";
+const FILES = {
+  notes: noteDir("notes", ["_archive", "release", "rules"], ["ideas.md"]),
+  "notes/release": noteDir("notes/release", [], ["docs-truth.md"]),
+  "notes/rules": noteDir("notes/rules", [], ["cli.md"]),
+  "notes/release/docs-truth.md": textFile(
+    "/data/notes/release/docs-truth.md",
+    "# Docs truth\n\nSee [the ideas](../ideas.md), notes/rules/cli.md and cli/format.md.\n",
+    40,
+  ),
+  "notes/ideas.md": ideas,
+  "notes/rules/cli.md": textFile(cliFile, "# CLI rules\n\nSee [the engine](./engine.md).\n"),
   // Written from src/: the server finds it there.
-  "sched/batch.cpp": {
-    kind: "text",
-    path: "/repo/clice/src/sched/batch.cpp",
-    ref: "src/sched/batch.cpp",
-    size: 10,
-    content: "void run();\n",
-    truncated: false,
-  },
-  "src/sched/batch.cpp": {
-    kind: "text",
-    path: "/repo/clice/src/sched/batch.cpp",
-    ref: "src/sched/batch.cpp",
-    size: 3_000_000,
-    content: "汉".repeat(1000),
-    truncated: true,
-  },
-  "rules/cli.md": {
-    kind: "text",
-    path: "/data/notes/rules/cli.md",
-    ref: "notes/rules/cli.md",
-    size: 10,
-    content: "# CLI rules\n",
-    truncated: false,
-  },
-  "src/server/a.cpp": {
-    kind: "text",
-    path: "/repo/clice/src/server/a.cpp",
-    size: 30,
-    content: "int a;\nint b;\n",
-    truncated: false,
-  },
+  "sched/batch.cpp": textFile(batchFile, "void run();\n", 10, batchRef),
+  [batchRef]: textFile(batchFile, "汉".repeat(1000), 3_000_000, batchRef, true),
+  "rules/cli.md": textFile(cliFile, "# CLI rules\n", 10, "notes/rules/cli.md"),
+  "src/server/a.cpp": textFile("/repo/clice/src/server/a.cpp", "int a;\nint b;\n", 30),
 };
+let files: Record<string, { kind: string }>;
 
 let requests: string[];
 let opens: Array<Record<string, unknown>>;
@@ -120,11 +80,25 @@ let broken: Set<string>;
 const reply = (status: number, body: unknown) =>
   Promise.resolve(new Response(JSON.stringify(body), { status }));
 
+function delayEditorOpen() {
+  const gates: Array<() => void> = [];
+  const real = fetch;
+  vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
+    url === "api/open"
+      ? new Promise<Response>((resolve) =>
+          gates.push(() => resolve(reply(503, { error: "VS Code did not answer" }))),
+        )
+      : real(url, init),
+  );
+  return gates;
+}
+
 beforeEach(() => {
   requests = [];
   opens = [];
   editor = "up";
   broken = new Set();
+  files = { ...FILES };
   Element.prototype.scrollIntoView = vi.fn();
   vi.stubGlobal(
     "fetch",
@@ -133,7 +107,7 @@ beforeEach(() => {
       if (url === "api/open") {
         const body = JSON.parse(init?.body as string) as { path: string };
         opens.push(body);
-        const file = FILES[body.path.replace(/\/$/, "")] as { kind: string } | undefined;
+        const file = files[body.path.replace(/\/$/, "")];
         if (editor === "offline") return Promise.reject(new TypeError("Failed to fetch"));
         if (!file) return reply(404, { error: "No such file or directory" });
         if (file.kind === "dir") return reply(400, { error: "Not a file" });
@@ -150,7 +124,7 @@ beforeEach(() => {
           candidates: ["docs/en/cli/format.md", "notes/rules/cli.md"],
         });
       }
-      const body = q.get("project") === "p1" ? FILES[path] : undefined;
+      const body = q.get("project") === "p1" ? files[path] : undefined;
       return body ? reply(200, body) : reply(404, { error: "No such file or directory" });
     }),
   );
@@ -166,6 +140,18 @@ const objective = (container: HTMLElement) => {
   return screen.getByRole("complementary", { name: "Docs truth" });
 };
 const preview = () => screen.findByRole("region", { name: /\.(md|cpp)$/ });
+const button = (name: string | RegExp) => screen.getByRole("button", { name });
+const pressed = (name: string | RegExp) => button(name).getAttribute("aria-pressed");
+const escape = () => fireEvent.keyDown(document.body, { key: "Escape" });
+async function openIdeas() {
+  fireEvent.click(button("Notes"));
+  fireEvent.click(await screen.findByRole("treeitem", { name: /ideas\.md/ }));
+  return preview();
+}
+const setIdeas = (line: string) =>
+  Object.assign(files, {
+    "notes/ideas.md": { ...ideas, content: `${ideas.content}\n${line}\n` },
+  });
 const VSCODE_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Code/1.140.0 Chrome/138.0.7204.251 Electron/37.6.0 Safari/537.36";
 
@@ -199,19 +185,28 @@ describe("paths in prose", () => {
 
   it("link only when the board can open them", () => {
     const root = "/repo/clice";
-    expect(reachable("src/a.cpp", root)).toBe(true);
-    expect(reachable("notes/a.md", root)).toBe(true);
-    expect(reachable("/repo/clice/src/a.cpp", root)).toBe(true);
-    expect(reachable("../repro/a.cpp", root)).toBe(false);
-    expect(reachable("/tmp/hunt/a.cpp", root)).toBe(false);
-    expect(reachable("/repo/clice-old/a.cpp", root)).toBe(false);
-    expect(reachable("~/x/a.cpp", root)).toBe(false);
-    expect(reachable("src/../../x.cpp", root)).toBe(false);
-    expect(reachable("notes/../../x.md", root)).toBe(false);
-    expect(reachable("src/../a.cpp", root)).toBe(true);
-    expect(reachable("C:/repo/clice/src/a.cpp", "C:\\repo\\clice")).toBe(true);
-    expect(reachable("C:\\Users\\me\\Desktop\\a.md", "C:\\repo\\clice")).toBe(false);
-    expect(reachable("C:\\repo\\clice-old\\a.cpp", "C:\\repo\\clice")).toBe(false);
+    for (const [base, inside, outside] of [
+      [
+        root,
+        ["src/a.cpp", "notes/a.md", "/repo/clice/src/a.cpp", "src/../a.cpp"],
+        [
+          "../repro/a.cpp",
+          "/tmp/hunt/a.cpp",
+          "/repo/clice-old/a.cpp",
+          "~/x/a.cpp",
+          "src/../../x.cpp",
+          "notes/../../x.md",
+        ],
+      ],
+      [
+        "C:\\repo\\clice",
+        ["C:/repo/clice/src/a.cpp"],
+        ["C:\\Users\\me\\Desktop\\a.md", "C:\\repo\\clice-old\\a.cpp"],
+      ],
+    ] as const) {
+      for (const path of inside) expect(reachable(path, base), path).toBe(true);
+      for (const path of outside) expect(reachable(path, base), path).toBe(false);
+    }
     const { container } = render(
       <FileOpenContext.Provider value={vi.fn()}>
         <ProsePathContext.Provider value={(p) => reachable(p, root)}>
@@ -261,6 +256,18 @@ describe("paths in prose", () => {
   });
 });
 
+const featureIssues = (text: string, notes?: string): IssueModules => [
+  {
+    id: "features",
+    title: "Features",
+    ...(notes ? { notes } : {}),
+    objectives: [],
+    groups: [],
+    updatedAt: 0,
+    issues: [{ id: "10-01#1", state: "open", tags: [], text, objectives: [] }],
+  },
+];
+
 describe("the notes view", () => {
   it("opens a path an objective names on the board, a line of code marked", async () => {
     const { container } = board();
@@ -280,7 +287,7 @@ describe("the notes view", () => {
     fireEvent.click(within(detail).getByText("src/server/a.cpp:12"));
     const shown = await preview();
     await waitFor(() => expect(shown.textContent).toContain("int b;"));
-    expect(screen.getByRole("button", { name: "Notes" }).getAttribute("aria-pressed")).toBe("true");
+    expect(pressed("Notes")).toBe("true");
     expect(container.querySelector(".code-mark")).not.toBeNull();
     expect(opens).toEqual([]);
   });
@@ -295,9 +302,7 @@ describe("the notes view", () => {
     await waitFor(() =>
       expect(opens).toEqual([{ project: "p1", path: "src/server/a.cpp", line: 12 }]),
     );
-    expect(screen.getByRole("button", { name: "Objectives" }).getAttribute("aria-pressed")).toBe(
-      "true",
-    );
+    expect(pressed("Objectives")).toBe("true");
 
     editor = "down";
     fireEvent.click(within(detail).getByText("notes/release/docs-truth.md"));
@@ -320,9 +325,7 @@ describe("the notes view", () => {
     fireEvent.click(screen.getByRole("button", { name: "Objectives" }));
     fireEvent.click(within(objective(container)).getByText("notes/rules/cli.md"));
     await waitFor(() => expect(opens).toHaveLength(2));
-    expect(screen.getByRole("button", { name: "Objectives" }).getAttribute("aria-pressed")).toBe(
-      "true",
-    );
+    expect(pressed("Objectives")).toBe("true");
 
     editor = "offline";
     fireEvent.click(within(objective(container)).getByText("sched/batch.cpp"));
@@ -349,34 +352,17 @@ describe("the notes view", () => {
 
   it("says when VS Code did not open the file from its view", async () => {
     board(VSCODE_UA);
-    fireEvent.click(screen.getByRole("button", { name: "Notes" }));
-    fireEvent.click(await screen.findByRole("treeitem", { name: /ideas\.md/ }));
-    const shown = await preview();
+    const shown = await openIdeas();
     editor = "down";
     fireEvent.click(await within(shown).findByRole("button", { name: "VS Code" }));
     await within(shown).findByText("VS Code could not open it: No VS Code window is connected.");
   });
 
   it("links paths in the issues' notes but not in their rows", () => {
-    const issues: IssueModules = [
-      {
-        id: "features",
-        title: "Features",
-        notes: "Hover lives in src/feature/hover.cpp.",
-        objectives: [],
-        issues: [
-          {
-            id: "10-01#1",
-            state: "open",
-            tags: [],
-            text: "Breaks in src/feature/x.cpp",
-            objectives: [],
-          },
-        ],
-        groups: [],
-        updatedAt: 0,
-      },
-    ];
+    const issues = featureIssues(
+      "Breaks in src/feature/x.cpp",
+      "Hover lives in src/feature/hover.cpp.",
+    );
     const { container } = board(undefined, issues);
     fireEvent.click(screen.getByRole("button", { name: /^Issues/ }));
     const refs = [...container.querySelectorAll(".bp-main .file-ref")].map((e) => e.textContent);
@@ -406,32 +392,13 @@ describe("the notes view", () => {
     expect(container.querySelector(".board-page")).not.toBeNull();
 
     // From the notes' own tree, it goes back to the tree.
-    fireEvent.click(screen.getByRole("button", { name: "Notes" }));
-    fireEvent.click(await screen.findByRole("treeitem", { name: /ideas\.md/ }));
-    await preview();
-    fireEvent.keyDown(document.body, { key: "Escape" });
+    await openIdeas();
+    escape();
     expect(screen.getByRole("tree", { name: "Notes" })).toBeTruthy();
   });
 
   it("shows the file clicked last when VS Code answers out of order", async () => {
-    const gates: Array<() => void> = [];
-    const real = fetch;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn((url: string, init?: RequestInit) =>
-        url === "api/open"
-          ? new Promise<Response>((resolve) =>
-              gates.push(() =>
-                resolve(
-                  new Response(JSON.stringify({ error: "VS Code did not answer" }), {
-                    status: 503,
-                  }),
-                ),
-              ),
-            )
-          : real(url, init),
-      ),
-    );
+    const gates = delayEditorOpen();
     const { container } = board(VSCODE_UA);
     const detail = objective(container);
     fireEvent.click(within(detail).getByText("notes/release/docs-truth.md"));
@@ -440,76 +407,39 @@ describe("the notes view", () => {
     gates[1]();
     const shown = await preview();
     expect(shown.getAttribute("aria-label")).toBe("a.cpp");
-    await act(async () => {
-      gates[0]();
-      await Promise.resolve();
-    });
+    await flushEffects(gates[0]);
     expect((await preview()).getAttribute("aria-label")).toBe("a.cpp");
   });
 
   it("takes a file found under another path for that path, in the tree and its links", async () => {
-    FILES["notes/ideas.md"] = {
-      ...(FILES["notes/ideas.md"] as object),
-      content: "# Ideas\n\nSee rules/cli.md.\n",
-    };
-    try {
-      board();
-      fireEvent.click(screen.getByRole("button", { name: "Notes" }));
-      fireEvent.click(await screen.findByRole("treeitem", { name: /ideas\.md/ }));
-      fireEvent.click(await within(await preview()).findByText("rules/cli.md"));
-      // Shown again under the path found: the one the tree and its links go by.
-      await waitFor(() =>
-        expect(
-          screen.getByRole("region", { name: "cli.md" }).querySelector(".bn-path")!.textContent,
-        ).toBe("notes/rules/cli.md"),
-      );
-      expect(document.querySelector(".bn-item.selected")!.getAttribute("title")).toBe(
-        "notes/rules/cli.md",
-      );
-      fireEvent.click(
-        await within(screen.getByRole("region", { name: "cli.md" })).findByText("the engine"),
-      );
-      await waitFor(() =>
-        expect(requests.at(-1)).toBe(
-          `api/file?project=p1&path=${encodeURIComponent("notes/rules/engine.md")}`,
-        ),
-      );
-    } finally {
-      FILES["notes/ideas.md"] = { ...(FILES["notes/ideas.md"] as object), content: "# Ideas\n" };
-    }
+    setIdeas("See rules/cli.md.");
+    board();
+    fireEvent.click(await within(await openIdeas()).findByText("rules/cli.md"));
+    // The resolved path drives both the tree selection and subsequent links.
+    const cli = () => screen.getByRole("region", { name: "cli.md" });
+    await waitFor(() =>
+      expect(cli().querySelector(".bn-path")!.textContent).toBe("notes/rules/cli.md"),
+    );
+    expect(document.querySelector(".bn-item.selected")!.getAttribute("title")).toBe(
+      "notes/rules/cli.md",
+    );
+    fireEvent.click(await within(cli()).findByText("the engine"));
+    await waitFor(() =>
+      expect(requests.at(-1)).toBe(
+        `api/file?project=p1&path=${encodeURIComponent("notes/rules/engine.md")}`,
+      ),
+    );
   });
 
   it("drops VS Code's late answer once the user went on", async () => {
-    const gates: Array<() => void> = [];
-    const real = fetch;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn((url: string, init?: RequestInit) =>
-        url === "api/open"
-          ? new Promise<Response>((resolve) =>
-              gates.push(() =>
-                resolve(
-                  new Response(JSON.stringify({ error: "VS Code did not answer" }), {
-                    status: 503,
-                  }),
-                ),
-              ),
-            )
-          : real(url, init),
-      ),
-    );
+    const gates = delayEditorOpen();
     const { container } = board(VSCODE_UA);
     fireEvent.click(within(objective(container)).getByText("src/server/a.cpp:12"));
     await waitFor(() => expect(gates).toHaveLength(1));
-    fireEvent.keyDown(document.body, { key: "Escape" });
-    await act(async () => {
-      gates[0]();
-      await Promise.resolve();
-    });
+    escape();
+    await flushEffects(gates[0]);
     expect(container.querySelector(".bn-preview")).toBeNull();
-    expect(screen.getByRole("button", { name: "Objectives" }).getAttribute("aria-pressed")).toBe(
-      "true",
-    );
+    expect(pressed("Objectives")).toBe("true");
   });
 
   it("comes back to the details where they were scrolled to", async () => {
@@ -523,30 +453,9 @@ describe("the notes view", () => {
   });
 
   it("links the issues a note names", async () => {
-    FILES["notes/ideas.md"] = {
-      ...(FILES["notes/ideas.md"] as object),
-      content: "# Ideas\n\nSee 10-01#1.\n",
-    };
-    const issues: IssueModules = [
-      {
-        id: "features",
-        title: "Features",
-        objectives: [],
-        issues: [{ id: "10-01#1", state: "open", tags: [], text: "Hover breaks", objectives: [] }],
-        groups: [],
-        updatedAt: 0,
-      },
-    ];
-    try {
-      board(undefined, issues);
-      fireEvent.click(screen.getByRole("button", { name: "Notes" }));
-      fireEvent.click(await screen.findByRole("treeitem", { name: /ideas\.md/ }));
-      fireEvent.click(await within(await preview()).findByText("10-01#1"));
-      expect(screen.getByRole("button", { name: /^Issues/ }).getAttribute("aria-pressed")).toBe(
-        "true",
-      );
-    } finally {
-      FILES["notes/ideas.md"] = { ...(FILES["notes/ideas.md"] as object), content: "# Ideas\n" };
-    }
+    setIdeas("See 10-01#1.");
+    board(undefined, featureIssues("Hover breaks"));
+    fireEvent.click(await within(await openIdeas()).findByText("10-01#1"));
+    expect(pressed(/^Issues/)).toBe("true");
   });
 });

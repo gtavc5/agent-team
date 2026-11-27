@@ -87,13 +87,11 @@ for (const name of icons) {
 }
 fs.writeFileSync(
   path.join(svgOut, "LICENSE.txt"),
-  [
-    "These icons are from vscode-icons (https://github.com/vscode-icons/vscode-icons),",
-    "licensed under Creative Commons Attribution-ShareAlike 4.0",
-    "(https://creativecommons.org/licenses/by-sa/4.0/); branded icons under their",
-    "own copyright. The extension's source code is MIT licensed.",
-    "",
-  ].join("\n"),
+  `These icons are from vscode-icons (https://github.com/vscode-icons/vscode-icons),
+licensed under Creative Commons Attribution-ShareAlike 4.0
+(https://creativecommons.org/licenses/by-sa/4.0/); branded icons under their
+own copyright. The extension's source code is MIT licensed.
+`,
 );
 fs.writeFileSync(tableOut, `${JSON.stringify({ file, folder, icons, names, exts, folders })}\n`);
 console.log(

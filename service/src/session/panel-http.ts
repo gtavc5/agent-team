@@ -8,8 +8,7 @@ import {
   type PiQuotaReader,
 } from "./quota-schema";
 import { z } from "zod";
-import type { PanelToolset } from "../project/tools";
-import type { BoundedSessionProof } from "./types";
+import type { PanelToolset as ProjectPanelToolset } from "../project/tools";
 import {
   assertNoEmptyEnum,
   forGeminiSchema,
@@ -24,7 +23,7 @@ export interface PanelHttpAddress {
 
 export interface PanelSessionRegistration {
   sessionKey: string;
-  getToolset: () => PanelToolset | null;
+  getToolset: () => ProjectPanelToolset | null;
   onQuota?: (snapshot: QuotaSnapshot) => void;
   onSteerBoundary?: (open: () => boolean) => Promise<void>;
   restoreExpectation?: { expectedAnchorId: string | null };
@@ -38,13 +37,10 @@ export interface PanelToolDefinition {
   schema: RestrictedJsonSchema;
 }
 
-export interface PanelReadyReport {
-  sessionProof: BoundedSessionProof;
-  ownerToolNames: string[];
-  quotaProviders?: string[];
-  requiredExtensionsRegistered: boolean;
-  subagentsRpcReady: boolean;
-  subagentsSessionId: string | null;
+export interface PanelHttpToolset {
+  version: number;
+  instructions: string;
+  tools: PanelToolDefinition[];
 }
 
 export interface SessionCheckpoint {
@@ -67,29 +63,45 @@ export interface DispatchedInputProbe {
   matchedEntryId?: string;
 }
 
-type PendingControl = {
-  resolve: (value: unknown) => void;
-  reject: (error: Error) => void;
-  timer: NodeJS.Timeout;
-};
+type PendingControl = Waiter<unknown>;
 
 type SessionRoute = PanelSessionRegistration & {
   token: string;
   version: number;
   ready?: PanelReadyReport;
-  readyWaiters: Array<{
-    resolve: (report: PanelReadyReport) => void;
-    reject: (error: Error) => void;
-    timer: NodeJS.Timeout;
-  }>;
-  controlWaiters: Array<{
-    resolve: () => void;
-    reject: (error: Error) => void;
-    timer: NodeJS.Timeout;
-  }>;
+  readyWaiters: Waiter<PanelReadyReport>[];
+  controlWaiters: Waiter<void>[];
   control?: http.ServerResponse;
   pendingControls: Map<string, PendingControl>;
 };
+
+type Waiter<T> = {
+  resolve: (value: T) => void;
+  reject: (error: Error) => void;
+  timer: NodeJS.Timeout;
+};
+
+function waitFor<T>(waiters: Waiter<T>[], operation: string, timeoutMs: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const waiter: Waiter<T> = {
+      resolve,
+      reject,
+      timer: setTimeout(() => {
+        const index = waiters.indexOf(waiter);
+        if (index >= 0) waiters.splice(index, 1);
+        reject(timeoutError(operation, timeoutMs));
+      }, timeoutMs),
+    };
+    waiters.push(waiter);
+  });
+}
+
+function finishWaiters<T>(waiters: Waiter<T>[], notify: (waiter: Waiter<T>) => void): void {
+  for (const waiter of waiters.splice(0)) {
+    clearTimeout(waiter.timer);
+    notify(waiter);
+  }
+}
 
 const readySchema = z.object({
   sessionProof: z.object({
@@ -108,6 +120,10 @@ const readySchema = z.object({
   subagentsRpcReady: z.boolean(),
   subagentsSessionId: z.string().nullable(),
 });
+
+export type PanelReadyReport = Omit<z.infer<typeof readySchema>, "quotaProviders"> & {
+  quotaProviders?: string[];
+};
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -215,33 +231,13 @@ export class PanelHttpServer {
   waitForControl(key: string, timeoutMs: number): Promise<void> {
     const session = this.requireSession(key);
     if (this.isControlConnected(key)) return Promise.resolve();
-    return new Promise((resolve, reject) => {
-      const waiter = {
-        resolve,
-        reject,
-        timer: setTimeout(() => {
-          session.controlWaiters = session.controlWaiters.filter((item) => item !== waiter);
-          reject(timeoutError(`Panel session ${key} control channel`, timeoutMs));
-        }, timeoutMs),
-      };
-      session.controlWaiters.push(waiter);
-    });
+    return waitFor(session.controlWaiters, `Panel session ${key} control channel`, timeoutMs);
   }
 
   waitForReady(key: string, timeoutMs: number): Promise<PanelReadyReport> {
     const session = this.requireSession(key);
     if (session.ready) return Promise.resolve(session.ready);
-    return new Promise((resolve, reject) => {
-      const waiter = {
-        resolve,
-        reject,
-        timer: setTimeout(() => {
-          session.readyWaiters = session.readyWaiters.filter((item) => item !== waiter);
-          reject(timeoutError(`Panel session ${key} ready`, timeoutMs));
-        }, timeoutMs),
-      };
-      session.readyWaiters.push(waiter);
-    });
+    return waitFor(session.readyWaiters, `Panel session ${key} ready`, timeoutMs);
   }
 
   sendSubagentsRpc(
@@ -312,18 +308,9 @@ export class PanelHttpServer {
   }
 
   private failWaiters(session: SessionRoute, error: Error): void {
-    for (const waiter of session.readyWaiters.splice(0)) {
-      clearTimeout(waiter.timer);
-      waiter.reject(error);
-    }
-    for (const waiter of session.controlWaiters.splice(0)) {
-      clearTimeout(waiter.timer);
-      waiter.reject(error);
-    }
-    for (const pending of session.pendingControls.values()) {
-      clearTimeout(pending.timer);
-      pending.reject(error);
-    }
+    finishWaiters(session.readyWaiters, (waiter) => waiter.reject(error));
+    finishWaiters(session.controlWaiters, (waiter) => waiter.reject(error));
+    finishWaiters([...session.pendingControls.values()], (pending) => pending.reject(error));
     session.pendingControls.clear();
   }
 
@@ -402,20 +389,13 @@ export class PanelHttpServer {
         /^\/v1\/sessions\/([^/]+)\/(toolset|call|ready|control|control-reply|quota|steer-boundary)$/.exec(
           url.pathname,
         );
-      if (!match) {
-        this.json(res, 404, { error: "Not found" });
-        return;
-      }
+      if (!match) return this.json(res, 404, { error: "Not found" });
       const key = decodeURIComponent(match[1]);
       const endpoint = match[2];
       const session = this.sessions.get(key);
-      if (!session) {
-        this.json(res, 403, { error: "Session is not registered" });
-        return;
-      }
+      if (!session) return this.json(res, 403, { error: "Session is not registered" });
       if (!this.authorized(req, session)) {
-        this.json(res, 401, { error: "Invalid bearer token" });
-        return;
+        return this.json(res, 401, { error: "Invalid bearer token" });
       }
       if (req.method === "POST" && endpoint === "quota") {
         const result = piSnapshotSchema.safeParse(await this.body(req, 96 * 1024));
@@ -453,12 +433,7 @@ export class PanelHttpServer {
   private sendToolset(res: http.ServerResponse, session: SessionRoute): void {
     const toolset = session.getToolset();
     if (!toolset) {
-      this.json(res, 200, {
-        version: session.version,
-        instructions: "",
-        tools: [],
-      });
-      return;
+      return this.json(res, 200, { version: session.version, instructions: "", tools: [] });
     }
     const tools = toolset.tools.map((tool) => {
       const schema = forGeminiSchema(zodShapeToRestrictedJsonSchema(tool.shape));
@@ -485,8 +460,7 @@ export class PanelHttpServer {
   ): Promise<void> {
     const body = await this.body(req);
     if (this.sessions.get(session.sessionKey) !== session || !this.authorized(req, session)) {
-      this.json(res, 403, { error: "Session is not registered" });
-      return;
+      return this.json(res, 403, { error: "Session is not registered" });
     }
     const input = z
       .object({
@@ -496,8 +470,7 @@ export class PanelHttpServer {
       })
       .safeParse(body);
     if (!input.success) {
-      this.json(res, 400, { error: z.prettifyError(input.error) });
-      return;
+      return this.json(res, 400, { error: z.prettifyError(input.error) });
     }
 
     // Re-read the live toolset after parsing the body: revocation during a
@@ -506,15 +479,15 @@ export class PanelHttpServer {
       .getToolset()
       ?.tools.find((candidate) => candidate.name === input.data.name);
     if (!tool) {
-      this.json(res, 403, { error: `${input.data.name} is not available to this session` });
-      return;
+      return this.json(res, 403, { error: `${input.data.name} is not available to this session` });
     }
+    const answer = (text: string, isError: boolean, args: unknown) => {
+      session.onAnswer?.(tool.name, args, text, isError);
+      this.json(res, 200, { text, isError });
+    };
     const parsed = z.object(tool.shape).safeParse(input.data.params ?? {});
     if (!parsed.success) {
-      const text = z.prettifyError(parsed.error);
-      session.onAnswer?.(tool.name, input.data.params, text, true);
-      this.json(res, 200, { text, isError: true });
-      return;
+      return answer(z.prettifyError(parsed.error), true, input.data.params);
     }
 
     const abort = new AbortController();
@@ -522,26 +495,24 @@ export class PanelHttpServer {
     req.once("aborted", onAborted);
     res.once("close", onAborted);
     try {
-      const text = await tool.handler(parsed.data, abort.signal, input.data.callId);
-      session.onAnswer?.(tool.name, parsed.data, text, false);
-      this.json(res, 200, { text, isError: false });
+      answer(await tool.handler(parsed.data, abort.signal, input.data.callId), false, parsed.data);
     } catch (error) {
       if (abort.signal.aborted) return;
-      const text = errorMessage(error);
-      session.onAnswer?.(tool.name, parsed.data, text, true);
-      this.json(res, 200, { text, isError: true });
+      answer(errorMessage(error), true, parsed.data);
     } finally {
       req.off("aborted", onAborted);
       res.off("close", onAborted);
     }
   }
 
-  private async receiveReady(
+  private async parseRequest<T, R>(
     req: http.IncomingMessage,
     res: http.ServerResponse,
     session: SessionRoute,
-  ): Promise<void> {
-    const parsed = readySchema.safeParse(await this.body(req));
+    schema: z.ZodType<T>,
+    consume: (data: T) => R,
+  ): Promise<R | undefined> {
+    const parsed = schema.safeParse(await this.body(req));
     if (this.sessions.get(session.sessionKey) !== session) {
       this.json(res, 403, { error: "Session is not registered" });
       return;
@@ -550,14 +521,22 @@ export class PanelHttpServer {
       this.json(res, 400, { error: z.prettifyError(parsed.error) });
       return;
     }
-    const previousReader = this.onQuotaReaderReady ? this.quotaReader() : undefined;
-    session.ready = parsed.data;
-    for (const waiter of session.readyWaiters.splice(0)) {
-      clearTimeout(waiter.timer);
-      waiter.resolve(parsed.data);
-    }
-    this.json(res, 200, { ok: true });
-    this.notifyQuotaReaderReady(previousReader);
+    // Consume in this continuation: unregister must not interleave before state changes.
+    return consume(parsed.data);
+  }
+
+  private async receiveReady(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    session: SessionRoute,
+  ): Promise<void> {
+    await this.parseRequest(req, res, session, readySchema, (parsed) => {
+      const previousReader = this.onQuotaReaderReady ? this.quotaReader() : undefined;
+      session.ready = parsed;
+      finishWaiters(session.readyWaiters, (waiter) => waiter.resolve(parsed));
+      this.json(res, 200, { ok: true });
+      this.notifyQuotaReaderReady(previousReader);
+    });
   }
 
   private receiveControl(
@@ -576,18 +555,12 @@ export class PanelHttpServer {
     res.flushHeaders();
     res.write(": panel-control\n\n");
     session.control = res;
-    for (const waiter of session.controlWaiters.splice(0)) {
-      clearTimeout(waiter.timer);
-      waiter.resolve();
-    }
+    finishWaiters(session.controlWaiters, (waiter) => waiter.resolve());
     req.on("close", () => {
       if (session.control === res) session.control = undefined;
       const error = new Error(`Panel control channel closed: ${session.sessionKey}`);
-      for (const [id, pending] of session.pendingControls) {
-        clearTimeout(pending.timer);
-        pending.reject(error);
-        session.pendingControls.delete(id);
-      }
+      finishWaiters([...session.pendingControls.values()], (pending) => pending.reject(error));
+      session.pendingControls.clear();
     });
     this.notifyQuotaReaderReady(previousReader);
   }
@@ -597,30 +570,24 @@ export class PanelHttpServer {
     res: http.ServerResponse,
     session: SessionRoute,
   ): Promise<void> {
-    const parsed = z
-      .object({
+    await this.parseRequest(
+      req,
+      res,
+      session,
+      z.object({
         controlId: z.string(),
         result: z.unknown().optional(),
         error: z.string().optional(),
-      })
-      .safeParse(await this.body(req));
-    if (this.sessions.get(session.sessionKey) !== session) {
-      this.json(res, 403, { error: "Session is not registered" });
-      return;
-    }
-    if (!parsed.success) {
-      this.json(res, 400, { error: z.prettifyError(parsed.error) });
-      return;
-    }
-    const pending = session.pendingControls.get(parsed.data.controlId);
-    if (!pending) {
-      this.json(res, 404, { error: "Unknown or expired controlId" });
-      return;
-    }
-    session.pendingControls.delete(parsed.data.controlId);
-    clearTimeout(pending.timer);
-    if (parsed.data.error !== undefined) pending.reject(new Error(parsed.data.error));
-    else pending.resolve(parsed.data.result);
-    this.json(res, 200, { ok: true });
+      }),
+      (parsed) => {
+        const pending = session.pendingControls.get(parsed.controlId);
+        if (!pending) return this.json(res, 404, { error: "Unknown or expired controlId" });
+        session.pendingControls.delete(parsed.controlId);
+        clearTimeout(pending.timer);
+        if (parsed.error !== undefined) pending.reject(new Error(parsed.error));
+        else pending.resolve(parsed.result);
+        this.json(res, 200, { ok: true });
+      },
+    );
   }
 }

@@ -35,6 +35,7 @@ const children = (path) =>
     .readdirSync(path)
     .sort()
     .map((name) => join(path, name));
+const conflict = (...paths) => fail(`Conflicting paths: ${paths.join(" and ")}`);
 const read = (path) =>
   new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(fs.readFileSync(path));
 const within = (root, path) => {
@@ -101,62 +102,54 @@ function parseToml(text, path) {
   try {
     return TOML.parse(text);
   } catch (error) {
-    fail(
-      "Invalid TOML in " +
-        path +
-        (Number.isInteger(error.line) ? " at line " + (error.line + 1) : ""),
-    );
+    const line = Number.isInteger(error.line) ? ` at line ${error.line + 1}` : "";
+    fail(`Invalid TOML in ${path}${line}`);
   }
 }
 function prices(data, path) {
   const result = usagePricingSchema.safeParse(data);
   if (!result.success)
     fail(
-      "Invalid usage pricing in " +
-        path +
-        "; use the fields and quoted ISO dates in config.example.toml",
+      `Invalid usage pricing in ${path}; use the fields and quoted ISO dates in config.example.toml`,
     );
   const schedules = new Map();
   for (const row of result.data.schedules) {
     const family = modelFamily(row.model?.trim() ?? "").toLowerCase();
     const key = JSON.stringify([row.channel, family, row.effective]);
-    if (schedules.has(key)) fail("Duplicate schedules key in " + path + ": " + key);
+    if (schedules.has(key)) fail(`Duplicate schedules key in ${path}: ${key}`);
     schedules.set(key, row);
   }
   return { schedules, receipts: result.data.receipts };
 }
 
-function addTable(text, name, expected, newSettings) {
+function pricingToml(pricing) {
   // @iarna/toml emits `1e-7.0` for a finite rate such as 1e-7. Render only
   // schema-validated numeric fields ourselves; let TOML quote every string.
-  const snippet =
-    name !== "usage.pricing"
-      ? TOML.stringify(newSettings)
-      : Object.entries(newSettings.usage.pricing)
-          .flatMap(([group, rows]) =>
-            rows.map(
-              (row) =>
-                `[[usage.pricing.${group}]]\n` +
-                Object.entries(row)
-                  .map(([key, value]) =>
-                    typeof value === "number"
-                      ? `${key} = ${value}\n`
-                      : TOML.stringify({ [key]: value }),
-                  )
-                  .join(""),
-            ),
-          )
-          .join("\n");
+  const tables = [];
+  for (const [group, rows] of Object.entries(pricing)) {
+    for (const row of rows) {
+      let text = `[[usage.pricing.${group}]]\n`;
+      for (const [key, value] of Object.entries(row))
+        text +=
+          typeof value === "number" ? `${key} = ${value}\n` : TOML.stringify({ [key]: value });
+      tables.push(text);
+    }
+  }
+  return tables.join("\n");
+}
+function mergeToml(text, name, expected, values) {
+  const runtime = name === "runtime";
+  const snippet = runtime ? TOML.stringify({ runtime: values }) : pricingToml(values);
   const candidates = [`${text}\n\n${snippet}`];
-  if (name === "runtime") {
-    const lines = TOML.stringify(newSettings.runtime);
+  if (runtime) {
+    const runtimeLines = TOML.stringify(values);
     // A candidate may occur inside a multiline string. Only accept an edit
     // that reparses to the original configuration plus exactly the new keys.
     for (const match of text.matchAll(
       /^[ \t]*\[[ \t]*(?:runtime|"runtime"|'runtime')[ \t]*\][ \t]*(?:#[^\r\n]*)?(?:\r?\n|$)/gm,
     )) {
       const at = match.index + match[0].length;
-      candidates.push(text.slice(0, at) + "\n" + lines + text.slice(at));
+      candidates.push(`${text.slice(0, at)}\n${runtimeLines}${text.slice(at)}`);
     }
   }
   for (const candidate of candidates) {
@@ -182,27 +175,21 @@ function migrateConfig(text, pins, legacy, details) {
   for (const [key, value] of Object.entries(pins ?? {})) {
     if (!Object.hasOwn(runtime, key)) newPins[key] = value;
     else if (runtime[key] !== value)
-      fail("Conflicting config.toml runtime." + key + " and .yaat-runtime-paths");
+      fail(`Conflicting config.toml runtime.${key} and .yaat-runtime-paths`);
   }
-  if (Object.keys(newPins).length) {
+  const keys = Object.keys(newPins).sort();
+  if (keys.length) {
     parsed.runtime = { ...runtime, ...newPins };
-    text = addTable(text, "runtime", parsed, { runtime: newPins });
-    details.push(
-      "add " +
-        Object.keys(newPins)
-          .sort()
-          .map((k) => "runtime." + k)
-          .join(", "),
-    );
+    text = mergeToml(text, "runtime", parsed, newPins);
+    details.push(`add ${keys.map((key) => `runtime.${key}`).join(", ")}`);
   }
-  if (Object.hasOwn(usage, "pricing") && !legacy) return text;
-  const existing = Object.hasOwn(usage, "pricing")
-    ? prices(usage.pricing, "config.toml")
-    : undefined;
+  const hasPricing = Object.hasOwn(usage, "pricing");
+  if (hasPricing && !legacy) return text;
+  const existing = hasPricing ? prices(usage.pricing, "config.toml") : undefined;
   if (existing && isDeepStrictEqual(existing, legacy)) return text;
   const example = join(toolRepo, "config.example.toml");
   const defaults = prices(parseToml(read(example), example).usage?.pricing ?? {}, example);
-  if (!defaults.schedules.size) fail("Missing default usage pricing schedules: " + example);
+  if (!defaults.schedules.size) fail(`Missing default usage pricing schedules: ${example}`);
   const merged = {
     schedules: new Map([...defaults.schedules, ...(legacy?.schedules ?? [])]),
     receipts: [...defaults.receipts, ...(legacy?.receipts ?? [])],
@@ -213,29 +200,24 @@ function migrateConfig(text, pins, legacy, details) {
     return text;
   }
   details.push(
-    "seed usage.pricing (" +
-      merged.schedules.size +
-      " schedules, " +
-      merged.receipts.length +
-      " receipts) from " +
-      example,
+    `seed usage.pricing (${merged.schedules.size} schedules, ${merged.receipts.length} receipts) from ${example}`,
   );
   const pricing = { schedules: [...merged.schedules.values()] };
   if (merged.receipts.length) pricing.receipts = merged.receipts;
   parsed.usage = { ...usage, pricing };
-  return addTable(text, "usage.pricing", parsed, { usage: { pricing } });
+  return mergeToml(text, "usage.pricing", parsed, pricing);
 }
 
-function osCommand(command, args, options = {}) {
+function osCommand(command, args, stdio, failure) {
   try {
     return execFileSync(command, args, {
       encoding: "utf8",
       timeout: 10_000,
       maxBuffer: 16 * 1024 * 1024,
-      ...options,
+      stdio,
     });
   } catch {
-    fail(`Cannot verify offline layout using ${command}`);
+    fail(failure ?? `Cannot verify offline layout using ${command}`);
   }
 }
 async function locks(repo, paths) {
@@ -252,6 +234,10 @@ async function locks(repo, paths) {
   const fds = [];
   const close = () => fds.forEach((fd) => fs.closeSync(fd));
   const flock = stat("/usr/bin/flock") ? "/usr/bin/flock" : "/bin/flock";
+  const linux = process.platform === "linux";
+  const perlFlock = 'open(my $fd, "<&=3") or die $!; flock($fd, LOCK_EX | LOCK_NB) or exit 1';
+  const command = linux ? flock : "/usr/bin/perl";
+  const args = linux ? ["-n", "3"] : ["-MFcntl=:flock", "-e", perlFlock];
   try {
     for (const path of [repo, ...paths]) {
       const entry = path === repo ? dir(path) : file(path);
@@ -263,23 +249,13 @@ async function locks(repo, paths) {
       );
       fds.push(fd);
       if (!identity(entry, fs.fstatSync(fd))) fail(`Lock changed during preflight: ${path}`);
-      try {
-        // A child locks the same open file description retained by this process.
-        if (process.platform === "linux")
-          osCommand(flock, ["-n", "3"], { stdio: ["ignore", "ignore", "pipe", fd] });
-        else
-          osCommand(
-            "/usr/bin/perl",
-            [
-              "-MFcntl=:flock",
-              "-e",
-              'open(my $fd, "<&=3") or die $!; flock($fd, LOCK_EX | LOCK_NB) or exit 1',
-            ],
-            { stdio: ["ignore", "ignore", "pipe", fd] },
-          );
-      } catch {
-        fail(`Layout migration or deployment already in progress, or cannot verify lock: ${path}`);
-      }
+      // A child locks the same open file description retained by this process.
+      osCommand(
+        command,
+        args,
+        ["ignore", "ignore", "pipe", fd],
+        `Layout migration or deployment already in progress, or cannot verify lock: ${path}`,
+      );
     }
   } catch (error) {
     close();
@@ -405,33 +381,29 @@ async function staleSocket(path) {
   return entry;
 }
 
-const databases = {
-  ".agent-team/usage.sqlite": "usageFile",
-  ".agent-team/lifecycle.sqlite": "lifecycleFile",
-  "telemetry.db": "telemetryFile",
-  ".agent-team/cache/history.db": "historyFile",
-  ".agent-team/cache/history-index.db": "historyIndexFile",
-};
-const directories = {
-  ".agent-team/projects": "projectsDir",
-  ".agent-team/usage-pending": "usagePendingDir",
-  ".agent-team/lifecycle-overflow": "lifecyclePendingDir",
-  uploads: "uploadsDir",
-  "pi-agent-home": "piHomeDir",
-  "pi-sessions": "piSessionsDir",
-  ".agent-team/logs": "workspaceLogsDir",
-  ".agent-team/debug": "debugDir",
-  avatars: "avatars",
-  ".agent-team/cache/workspaces": "workspaceCacheDir",
-};
-const files = {
-  "push-vapid.json": "vapidFile",
-  "push-subscriptions.json": "subscriptionsFile",
-  ".agent-team/ccpa-proxy-metrics.jsonl": "proxyMetricsFile",
-  ".agent-team/ccpa-proxy-metrics.jsonl.1": "proxyMetricsRotatedFile",
-  ".agent-team/cache/settings.json": "commandsFile",
-  ".agent-team/cache/index.json": "workspaceIndexFile",
-};
+const artifactRoutes = [
+  [".agent-team/projects", "projectsDir", "directory"],
+  [".agent-team/usage-pending", "usagePendingDir", "directory"],
+  [".agent-team/lifecycle-overflow", "lifecyclePendingDir", "directory"],
+  ["uploads", "uploadsDir", "directory"],
+  ["pi-agent-home", "piHomeDir", "directory"],
+  ["pi-sessions", "piSessionsDir", "directory"],
+  [".agent-team/logs", "workspaceLogsDir", "directory"],
+  [".agent-team/debug", "debugDir", "directory"],
+  ["avatars", "avatars", "directory"],
+  [".agent-team/cache/workspaces", "workspaceCacheDir", "directory"],
+  ["push-vapid.json", "vapidFile"],
+  ["push-subscriptions.json", "subscriptionsFile"],
+  [".agent-team/ccpa-proxy-metrics.jsonl", "proxyMetricsFile"],
+  [".agent-team/ccpa-proxy-metrics.jsonl.1", "proxyMetricsRotatedFile"],
+  [".agent-team/cache/settings.json", "commandsFile"],
+  [".agent-team/cache/index.json", "workspaceIndexFile"],
+  [".agent-team/usage.sqlite", "usageFile", "database"],
+  [".agent-team/lifecycle.sqlite", "lifecycleFile", "database"],
+  ["telemetry.db", "telemetryFile", "database"],
+  [".agent-team/cache/history.db", "historyFile", "database"],
+  [".agent-team/cache/history-index.db", "historyIndexFile", "database"],
+];
 const sidecars = (path) => ["-wal", "-shm", "-journal"].map((suffix) => path + suffix).filter(file);
 function database(path, readOnly, use) {
   const url = pathToFileURL(path);
@@ -480,22 +452,16 @@ class Migration {
   prune = [];
   leftovers = [];
   sessions = new Map();
-  configDetails = [];
 
   constructor(base, repo) {
     this.base = base;
     this.repo = repo;
     this.layout = yaatLayout(base);
-    const control = yaatLayout(resolveInstanceDir(undefined, repo));
-    this.control = control.root;
-    this.foreground = same(base, this.control);
+    this.control = yaatLayout(resolveInstanceDir(undefined, repo));
+    this.foreground = same(base, this.control.root);
     this.roots = this.foreground ? [base, repo] : [base];
     this.oldRelease = join(repo, ".agent-team/releases");
-    this.release = control.releasesDir;
-    this.releaseJournal = control.releaseTransactionFile;
-    this.lockPaths = [join(repo, ".agent-team/deploy.lock"), control.deployLockFile];
-    this.currentSocket = this.layout.deploySocketFile;
-    this.sessionTarget = this.layout.piSessionsDir;
+    this.lockPaths = [join(repo, ".agent-team/deploy.lock"), this.control.deployLockFile];
   }
 
   mode(path, entry, mode) {
@@ -504,10 +470,9 @@ class Migration {
   }
   parents(path) {
     directoryChain(path);
-    while (within(this.base, path) || same(path, this.control)) {
+    for (; within(this.base, path) || same(path, this.control.root); path = dirname(path)) {
       const entry = dir(path);
       if (entry) this.mode(path, entry, 0o700);
-      path = dirname(path);
     }
   }
   secure(dest, src, executable) {
@@ -521,14 +486,16 @@ class Migration {
       this.mode(dest, entry, executable && entry.mode & 0o111 ? 0o700 : 0o600);
     } else fail(`Unexpected file type in private data: ${src}`);
   }
+  source(dest) {
+    return this.moves.get(dest) ?? dest;
+  }
   move(src, dest, inspect = file, secure = true) {
     directoryChain(dirname(src));
     directoryChain(dirname(dest));
     const entry = inspect(src),
       current = inspect(dest);
     if (entry) {
-      if (current || this.moves.has(dest) || within(src, dest))
-        fail(`Conflicting paths: ${src} and ${this.moves.get(dest) ?? dest}`);
+      if (current || this.moves.has(dest) || within(src, dest)) conflict(src, this.source(dest));
       if (entry.dev !== dir(ancestor(dirname(dest))).dev)
         fail(`Cannot move across filesystems: ${src} -> ${dest}`);
       this.moves.set(dest, src);
@@ -545,7 +512,7 @@ class Migration {
       old = file(original);
     const oneFile = (name) => {
       const paths = this.roots.map((root) => join(root, name)).filter(file);
-      if (paths.length > 1) fail(`Conflicting paths: ${paths.join(" and ")}`);
+      if (paths.length > 1) conflict(...paths);
       if (paths[0]) privateEntry(paths[0], file(paths[0]));
       return paths[0];
     };
@@ -565,18 +532,14 @@ class Migration {
     const legacy = pricePath && prices(readJson(read(pricePath), pricePath), pricePath);
     if (old) privateEntry(original, old);
     const current = existing ? read(target) : undefined;
-    const output = migrateConfig(
-      old ? read(original) : (current ?? ""),
-      pins,
-      legacy,
-      this.configDetails,
-    );
+    const notes = [];
+    const output = migrateConfig(old ? read(original) : (current ?? ""), pins, legacy, notes);
     if (old && original !== target) {
-      if (existing && current !== output) fail(`Conflicting paths: ${original} and ${target}`);
+      if (existing && current !== output) conflict(original, target);
       this.consume.push(original);
-      this.configDetails.unshift(`carry forward ${original}`);
+      notes.unshift(`carry forward ${original}`);
     }
-    if (output !== current) this.writes.set(target, output);
+    if (output !== current) this.writes.set(target, { content: output, notes });
     if (existing) this.mode(target, existing, 0o600);
     this.consume.push(...[pinsPath, pricePath].filter(Boolean));
     this.parents(dirname(target));
@@ -584,9 +547,10 @@ class Migration {
   releases() {
     this.checkTransactions();
     if (!dir(this.oldRelease)) return;
+    const { releasesDir } = this.control;
     const jobs = join(this.oldRelease, "jobs");
     if (dir(jobs)) {
-      this.mode(join(this.release, "jobs"), dir(jobs), 0o700);
+      this.mode(join(releasesDir, "jobs"), dir(jobs), 0o700);
       for (const job of children(jobs)) {
         const name = relative(jobs, job);
         if (/^[a-zA-Z0-9-]{1,80}$/.test(name) && stat(job).isDirectory())
@@ -596,8 +560,8 @@ class Migration {
           );
       }
     }
-    this.move(this.oldRelease, this.release, dir, false);
-    this.mode(this.release, dir(this.oldRelease), 0o700);
+    this.move(this.oldRelease, releasesDir, dir, false);
+    this.mode(releasesDir, dir(this.oldRelease), 0o700);
     for (const name of ["current", "previous"]) {
       const pointer = join(this.oldRelease, name);
       if (!kind(pointer, "isSymbolicLink")) continue;
@@ -605,36 +569,38 @@ class Migration {
       if (!/^gen-[a-zA-Z0-9-]+$/.test(generation) || !dir(join(this.oldRelease, generation)))
         fail(`Invalid release pointer: ${pointer}`);
       const archive = join(this.oldRelease, `pre-layout-${name}`);
-      if (stat(archive)) fail(`Conflicting paths: ${pointer} and ${archive}`);
+      if (stat(archive)) conflict(pointer, archive);
       this.pointers.push([pointer, archive]);
     }
   }
   checkTransactions() {
-    for (const journal of [join(this.oldRelease, "transaction.json"), this.releaseJournal]) {
+    for (const journal of [
+      join(this.oldRelease, "transaction.json"),
+      this.control.releaseTransactionFile,
+    ]) {
       directoryChain(dirname(journal));
       if (stat(journal)) fail(`Unfinished deployment transaction: ${journal}`);
     }
   }
   sessionPath(path, origin) {
     if (typeof path !== "string" || !isAbsolute(path)) return path;
+    const { piSessionsDir } = this.layout;
+    const normalized = windows ? path.replaceAll("/", "\\").toLowerCase() : path;
     for (const root of this.roots) {
       const old = join(root, "pi-sessions");
-      const normalizedSeparators = windows ? path.replaceAll("/", "\\") : path;
-      const prefixed = windows
-        ? normalizedSeparators.toLowerCase().startsWith(`${old.toLowerCase()}${sep}`)
-        : normalizedSeparators.startsWith(`${old}${sep}`);
-      if (prefixed && normalizedSeparators.split(sep).includes(".."))
+      const prefix = (windows ? old.toLowerCase() : old) + sep;
+      if (normalized.startsWith(prefix) && normalized.split(sep).includes(".."))
         fail(`Cannot verify migrated Pi session for ${origin}`);
       if (!within(old, path)) continue;
       const rel = relative(old, path);
-      const dest = join(this.sessionTarget, rel);
-      const source = this.moves.get(this.sessionTarget) ?? this.sessionTarget;
+      const dest = join(piSessionsDir, rel);
+      const source = this.source(piSessionsDir);
       const filePath = join(source, rel);
       const entry = stat(filePath);
       if (
         !entry?.isFile() ||
         !same(real(filePath), filePath) ||
-        (source !== this.sessionTarget && source !== old)
+        (source !== piSessionsDir && source !== old)
       )
         fail(`Cannot verify migrated Pi session for ${origin}: ${dest}`);
       this.sessions.set(dest, entry);
@@ -642,9 +608,16 @@ class Migration {
     }
     return path;
   }
+  redirect(record, key, path) {
+    const old = record?.[key];
+    const next = this.sessionPath(old, path);
+    if (old === next) return false;
+    record[key] = next;
+    return true;
+  }
   workspaces() {
     const target = this.layout.workspaceCacheDir;
-    const source = this.moves.get(target) ?? target;
+    const source = this.source(target);
     if (!dir(source)) return;
     for (const path of children(source).filter((p) => p.endsWith(".json"))) {
       file(path);
@@ -655,17 +628,14 @@ class Migration {
       for (const agent of agents) {
         const session = agent?.session;
         for (const record of [session, session?.persistedSessionAnchor]) {
-          if (!table(record)) continue;
-          const old = record.sessionFile;
-          const next = this.sessionPath(old, path);
-          if (next !== old) {
-            record.sessionFile = next;
-            changed = true;
-          }
+          if (table(record) && this.redirect(record, "sessionFile", path)) changed = true;
         }
       }
       if (changed)
-        this.writes.set(join(target, relative(source, path)), `${JSON.stringify(data)}\n`);
+        this.writes.set(join(target, relative(source, path)), {
+          content: `${JSON.stringify(data)}\n`,
+          notes: ["update managed Pi session paths"],
+        });
     }
   }
   dispatchRows(path) {
@@ -673,23 +643,15 @@ class Migration {
     return database(path, true, (db) => {
       if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='messages'").get())
         return [];
+      const pending = db.prepare(
+        "SELECT session, id, body FROM messages WHERE status = 'dispatching'",
+      );
       const rows = [];
-      for (const row of db
-        .prepare("SELECT session, id, body FROM messages WHERE status = 'dispatching'")
-        .iterate()) {
+      for (const row of pending.iterate()) {
         const data = readJson(row.body, path);
-        const record = data?.dispatchAttempt?.piSession;
-        const old = record?.file,
-          next = this.sessionPath(old, path);
-        if (next !== old) {
-          record.file = next;
-          const body = JSON.stringify(data);
-          rows.push({
-            ...row,
-            newBody: body,
-            hash: createHash("sha1").update(body).digest("base64"),
-          });
-        }
+        if (!this.redirect(data?.dispatchAttempt?.piSession, "file", path)) continue;
+        const newBody = JSON.stringify(data);
+        rows.push({ ...row, newBody, hash: createHash("sha1").update(newBody).digest("base64") });
       }
       return rows;
     });
@@ -728,10 +690,11 @@ class Migration {
   plan() {
     if (!this.foreground && stat(join(this.repo, ".yaat-runtime-paths")))
       fail(
-        `Move legacy checkout pins ${join(this.repo, ".yaat-runtime-paths")} aside or migrate the old foreground layout with --base-dir ${this.control}`,
+        `Move legacy checkout pins ${join(this.repo, ".yaat-runtime-paths")} aside or migrate the old foreground layout with --base-dir ${this.control.root}`,
       );
     this.parents(this.layout.runDir);
-    kind(this.currentSocket, "isSocket");
+    const { deploySocketFile, logsDir } = this.layout;
+    kind(deploySocketFile, "isSocket");
     this.releases();
     this.move(...this.lockPaths);
     for (const root of this.roots) {
@@ -739,33 +702,27 @@ class Migration {
         directoryChain(join(root, name));
       const socket = join(root, "deploy-control/control.sock");
       if (kind(socket, "isSocket")) {
-        if (stat(this.currentSocket)) fail("Both legacy and current deployment socket paths exist");
+        if (stat(deploySocketFile)) fail("Both legacy and current deployment socket paths exist");
         this.sockets.push(socket);
       }
-      for (const [routes, inspect] of [
-        [directories, dir],
-        [files, file],
-        [databases, file],
-      ]) {
-        for (const [from, to] of Object.entries(routes)) {
-          const source = join(root, from);
-          const target = to === "avatars" ? join(this.base, to) : this.layout[to];
-          if (!same(source, target)) this.move(source, target, inspect);
-          if (routes !== databases) continue;
-          for (const db of [source, target]) {
-            const companions = sidecars(db);
-            if (companions.length && (!file(db) || (db === target && this.moves.has(target))))
-              fail(`Orphan or conflicting SQLite sidecars: ${db}`);
-            for (const sidecar of companions) {
-              const entry = file(sidecar);
-              if (!owned(entry) || entry.nlink !== 1) fail(`Untrusted SQLite sidecar: ${sidecar}`);
-            }
+      for (const [from, to, type] of artifactRoutes) {
+        const source = join(root, from);
+        const target = to === "avatars" ? join(this.base, to) : this.layout[to];
+        if (!same(source, target)) this.move(source, target, type === "directory" ? dir : file);
+        if (type !== "database") continue;
+        for (const db of [source, target]) {
+          const companions = sidecars(db);
+          if (companions.length && (!file(db) || (db === target && this.moves.has(target))))
+            fail(`Orphan or conflicting SQLite sidecars: ${db}`);
+          for (const sidecar of companions) {
+            const entry = file(sidecar);
+            if (!owned(entry) || entry.nlink !== 1) fail(`Untrusted SQLite sidecar: ${sidecar}`);
           }
-          if (file(source)) this.checkpoints.add(source);
         }
+        if (file(source)) this.checkpoints.add(source);
       }
       for (const name of ["server.out.log", "server.err.log"]) {
-        const target = join(this.layout.logsDir, name);
+        const target = join(logsDir, name);
         if (root !== this.base) this.move(join(root, "logs", name), target);
         else if (directoryChain(dirname(target)) && file(target)) {
           this.parents(dirname(target));
@@ -777,46 +734,36 @@ class Migration {
     this.workspaces();
     this.cleanup();
   }
-  inventory() {
-    const lines = [];
-    for (const path of this.checkpoints) lines.push(`checkpoint ${path}`);
+  *inventory() {
+    for (const path of this.checkpoints) yield `checkpoint ${path}`;
     for (const [src, dest] of this.pointers)
-      lines.push(`archive inactive release pointer ${src} -> ${dest}`);
-    for (const [dest, src] of this.moves) lines.push(`move ${src} -> ${dest}`);
-    for (const path of this.writes.keys()) {
-      const notes =
-        path === this.layout.configFile ? this.configDetails : ["update managed Pi session paths"];
-      lines.push(`write ${path}${notes.length ? `: ${notes.join("; ")}` : ""}`);
-    }
+      yield `archive inactive release pointer ${src} -> ${dest}`;
+    for (const [dest, src] of this.moves) yield `move ${src} -> ${dest}`;
+    for (const [path, { notes }] of this.writes)
+      yield `write ${path}${notes.length ? `: ${notes.join("; ")}` : ""}`;
     const history = this.layout.historyFile;
     if (
-      (this.moves.has(history) || this.moves.has(this.sessionTarget) || this.writes.size) &&
-      file(this.moves.get(history) ?? history)
+      (this.moves.has(history) || this.moves.has(this.layout.piSessionsDir) || this.writes.size) &&
+      file(this.source(history))
     )
-      lines.push(`verify and update any pending Pi dispatch paths in ${history} once offline`);
-    for (const path of this.consume) lines.push(`remove after merging ${path}`);
+      yield `verify and update any pending Pi dispatch paths in ${history} once offline`;
+    for (const path of this.consume) yield `remove after merging ${path}`;
     for (const path of this.sockets)
-      lines.push(
-        `remove old socket once offline ${path} (new service binds ${this.currentSocket})`,
-      );
-    for (const path of this.prune) lines.push(`remove empty legacy directory ${path}`);
+      yield `remove old socket once offline ${path} (new service binds ${this.layout.deploySocketFile})`;
+    for (const path of this.prune) yield `remove empty legacy directory ${path}`;
     for (const path of this.leftovers)
-      lines.push(
-        `blocked by unknown legacy entry ${path}; move it outside the legacy directory and retry`,
-      );
+      yield `blocked by unknown legacy entry ${path}; move it outside the legacy directory and retry`;
     for (const [path, mode] of this.modes)
-      lines.push(`chmod ${mode.toString(8).padStart(4, "0")} ${path}`);
-    console.log(lines.length ? lines.join("\n") : "No layout changes needed.");
+      yield `chmod ${mode.toString(8).padStart(4, "0")} ${path}`;
   }
   async apply() {
-    const movingReleases = this.moves.has(this.release);
+    const movingReleases = this.moves.has(this.control.releasesDir);
     refuseRunning(this.roots, this.repo, movingReleases);
-    await staleSocket(this.currentSocket);
+    await staleSocket(this.layout.deploySocketFile);
     const sockets = [];
     for (const path of this.sockets) sockets.push([path, await staleSocket(path)]);
     this.checkTransactions();
-    const history = this.layout.historyFile;
-    const historySource = this.moves.get(history) ?? history;
+    const historySource = this.source(this.layout.historyFile);
     const dispatch = this.dispatchRows(historySource);
     if (!windows) refuseRunning(this.roots, this.repo, movingReleases);
     // Publish the references first. An interrupted run still has the legacy
@@ -828,7 +775,7 @@ class Migration {
     for (const [path, mode] of this.modes)
       if (mode === 0o700 && stat(path)?.isDirectory()) fs.chmodSync(path, mode);
     const rename = (src, dest) => {
-      if (stat(dest)) fail(`Conflicting paths: ${src} and ${dest}`);
+      if (stat(dest)) conflict(src, dest);
       fs.renameSync(src, dest);
     };
     for (const [src, dest] of this.pointers) rename(src, dest);
@@ -840,7 +787,7 @@ class Migration {
       if (!identity(file(path), entry) || !same(real(path), path))
         fail(`Migrated Pi session did not arrive at ${path}`);
     }
-    for (const [path, content] of this.writes) {
+    for (const [path, { content }] of this.writes) {
       fs.mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
       writeAtomic(path, content);
     }
@@ -867,7 +814,9 @@ async function main() {
   if (+process.versions.node.split(".")[0] < 26) fail("Node.js 26+ is required");
   if (!["linux", "darwin", "win32"].includes(process.platform))
     fail(`Unsupported platform: ${process.platform}`);
-  const { values } = parseArgs({
+  const {
+    values: { help, check, apply, "base-dir": baseDir, "repo-dir": repoDir },
+  } = parseArgs({
     options: {
       help: { type: "boolean", short: "h" },
       check: { type: "boolean" },
@@ -878,24 +827,17 @@ async function main() {
   });
   const usage =
     "Usage: node scripts/migrate-layout.mjs --check|--apply [--base-dir DIR] [--repo-dir DIR]";
-  if (values.help) {
+  if (help) {
     console.log(
       `${usage}\nStop the service manager, foreground processes and deploy jobs before applying.\nDefaults: AGENT_TEAM_BASE_DIR or ~/.yaat; this script's checkout for --repo-dir.`,
     );
     return;
   }
-  if (
-    Boolean(values.check) === Boolean(values.apply) ||
-    values["base-dir"] === "" ||
-    values["repo-dir"] === ""
-  )
-    fail(usage);
+  if (Boolean(check) === Boolean(apply) || baseDir === "" || repoDir === "") fail(usage);
   loadCheckout();
-  const repo = real(resolve(values["repo-dir"] ?? toolRepo));
+  const repo = real(resolve(repoDir ?? toolRepo));
   if (!dir(repo)) fail(`Missing installed checkout: ${repo}`);
-  const baseArg = resolve(
-    values["base-dir"] ?? (process.env.AGENT_TEAM_BASE_DIR || join(homedir(), ".yaat")),
-  );
+  const baseArg = resolve(baseDir ?? (process.env.AGENT_TEAM_BASE_DIR || join(homedir(), ".yaat")));
   dir(baseArg);
   const base = real(baseArg);
   if (
@@ -911,10 +853,10 @@ async function main() {
   directoryChain(join(repo, ".agent-team"));
   directoryChain(join(repo, ".yaat"));
   const plan = new Migration(base, repo);
-  const release = values.apply ? await locks(repo, plan.lockPaths) : undefined;
+  const release = apply ? await locks(repo, plan.lockPaths) : undefined;
   try {
     plan.plan();
-    plan.inventory();
+    console.log([...plan.inventory()].join("\n") || "No layout changes needed.");
     if (plan.leftovers.length)
       fail(`Move unknown legacy entry ${plan.leftovers[0]} aside before applying the migration`);
     if (
@@ -924,9 +866,9 @@ async function main() {
       )
     )
       console.log(
-        `Legacy foreground data under ${repo} is not included; use --base-dir ${plan.control} to migrate it.`,
+        `Legacy foreground data under ${repo} is not included; use --base-dir ${plan.control.root} to migrate it.`,
       );
-    if (values.apply) await plan.apply();
+    if (apply) await plan.apply();
   } finally {
     release?.();
   }

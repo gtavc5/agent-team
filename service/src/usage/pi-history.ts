@@ -17,26 +17,21 @@ export function importPiFile(
     const stat = fstatSync(fd, { bigint: true });
     if (!stat.isFile()) return false;
     const identity = `${stat.dev}:${stat.ino}`;
+    const fileSize = Number(stat.size);
     const cursor = db
       .prepare("SELECT inode,offset,partial FROM pi_cursor WHERE session=?")
       .get(sessionId);
-    const same = cursor?.inode === identity && Number(cursor.offset) <= Number(stat.size);
+    const same = cursor?.inode === identity && Number(cursor.offset) <= fileSize;
     let offset = same ? Number(cursor.offset) : 0;
     let partial = same && Boolean(cursor.partial);
-    if (offset === Number(stat.size)) return !partial;
+    if (offset === fileSize) return !partial;
     const buffer = Buffer.allocUnsafe(65536);
     let chunks: Buffer[] = [],
       size = 0,
       consumed = offset,
       start = offset;
-    while (offset < Number(stat.size)) {
-      const n = readSync(
-        fd,
-        buffer,
-        0,
-        Math.min(buffer.length, Number(stat.size) - offset),
-        offset,
-      );
+    while (offset < fileSize) {
+      const n = readSync(fd, buffer, 0, Math.min(buffer.length, fileSize - offset), offset);
       if (!n) break;
       const chunk = buffer.subarray(0, n);
       let pos = 0;

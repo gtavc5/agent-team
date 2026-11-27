@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { z } from "zod";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync } from "node:fs";
+import { testDirectory } from "./helpers/temp-directory";
 import { join } from "node:path";
 import { readLifecycle } from "../../src/usage/lifecycle";
 import { emptyUsage } from "./fakes";
@@ -119,7 +119,15 @@ class FakeServer {
   }
 
   userMessage(id: string, clientId: string | null): void {
-    this.item("started", { type: "userMessage", id, clientId, content: [] });
+    this.item("started", userMessage(id, clientId));
+  }
+
+  warning(message: string): void {
+    this.notify("warning", { threadId: "thr_1", message });
+  }
+
+  retryError(error: unknown): void {
+    this.notify("error", { threadId: "thr_1", turnId: "turn_1", willRetry: true, error });
   }
 
   agentDelta(itemId: string, delta: string, turnId?: string): void {
@@ -169,6 +177,12 @@ class FakeServer {
     });
   }
 }
+
+function userMessage(id: string, clientId: string | null) {
+  return { type: "userMessage", id, clientId, content: [] };
+}
+
+const textInput = (text: string) => ({ type: "text" as const, text, text_elements: [] });
 
 // Drain immediate replies and the workspace's zero-delay queue.
 const flush = () => vi.advanceTimersByTimeAsync(1);
@@ -224,6 +238,12 @@ async function sendAndStart(
 ) {
   await session.send(input);
   server.startTurn(turnId);
+}
+
+async function sessionWithTurn(text = "hi", turnId?: string) {
+  const fixture = makeSession();
+  await sendAndStart(fixture.session, text, turnId);
+  return fixture;
 }
 
 async function sendWorkspaceTurn(ws: Workspace, text: string) {
@@ -344,7 +364,7 @@ describe("CodexSession automatic recovery continuation", () => {
       ...userItem,
       id: "delta-item",
       clientId: retry.inputId,
-      content: [{ type: "text", text: delta, text_elements: [] }],
+      content: [textInput(delta)],
     };
     expect(server.sent("turn/start")[1]).toMatchObject({
       threadId: "thr_1",
@@ -415,12 +435,7 @@ describe("CodexSession automatic recovery continuation", () => {
       server.item("started", { type: "commandExecution", id: "tool" }, "thr_1", "turn_1");
     }
     if (scenario === "generic error") {
-      server.notify("error", {
-        threadId: "thr_1",
-        turnId: "turn_1",
-        willRetry: true,
-        error: networkFailure,
-      });
+      server.retryError(networkFailure);
     }
     if (scenario === "closed") server.exit("connection lost");
     else
@@ -458,8 +473,8 @@ describe("CodexSession automatic recovery continuation", () => {
     };
     await session.send(pair);
     expect(server.sent("turn/start")[1].input).toEqual([
-      { type: "text", text: pair.panelContext, text_elements: [] },
-      { type: "text", text: pair.text, text_elements: [] },
+      textInput(pair.panelContext),
+      textInput(pair.text),
     ]);
     expect(server.sent("thread/turns/list")).toEqual([]);
   });
@@ -679,8 +694,7 @@ describe("codex app-server session", () => {
   });
 
   it("ends a turn its app-server died in, and resumes in a new one next time", async () => {
-    const { session, events } = makeSession();
-    await sendAndStart(session, "one");
+    const { session, events } = await sessionWithTurn("one");
     server.commandStarted("c1", "sleep 9");
     server.exit("codex app-server exited (9)");
     expect(session.isRunning).toBe(false);
@@ -743,8 +757,7 @@ describe("codex app-server session", () => {
   ])(
     "classifies transport on the Codex terminal error: %j",
     async ({ message, info, expected }) => {
-      const { session, events } = makeSession();
-      await sendAndStart(session, "hi");
+      const { events } = await sessionWithTurn();
       server.completeTurn("failed", { message, codexErrorInfo: info, additionalDetails: null });
       const terminal = events.at(-1);
       expect(terminal?.kind).toBe("error");
@@ -763,12 +776,7 @@ describe("codex app-server session", () => {
       sparse.push(delta);
     });
     await sendAndStart(session, "hi");
-    server.notify("error", {
-      threadId: "thr_1",
-      turnId: "turn_1",
-      willRetry: true,
-      error: { message: "stream disconnected" },
-    });
+    server.retryError({ message: "stream disconnected" });
     const primary = { usedPercent: 40, windowDurationMins: 300, resetsAt: 100 };
     const secondary = { usedPercent: 100, windowDurationMins: 10080, resetsAt: 900 };
     server.notify("account/rateLimits/updated", {
@@ -827,8 +835,7 @@ describe("codex app-server session", () => {
 
   it("gives up on capacity after the last retry, and a Stop while it waits ends the turn", async () => {
     capacityRetryDelays(0);
-    const { session, events } = makeSession();
-    await sendAndStart(session, "hi");
+    const { session, events } = await sessionWithTurn();
     server.completeTurn("failed", overloaded);
     await flush();
     server.startTurn();
@@ -866,7 +873,7 @@ describe("codex app-server session", () => {
   });
 
   it("attributes an autonomous model turn during capacity backoff to auto", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "codex-capacity-"));
+    const dir = testDirectory("codex-capacity-");
     const { session } = makeSession({ dataDir: dir, workspaceId: "ws" });
     try {
       capacityRetryDelays(60_000);
@@ -880,14 +887,12 @@ describe("codex app-server session", () => {
       ).toBe("auto");
     } finally {
       session.abort();
-      rmSync(dir, { recursive: true, force: true });
     }
   });
 
   it("retries no compaction, and no turn when codex carried on by itself meanwhile", async () => {
     capacityRetryDelays(20);
-    const { session, events } = makeSession();
-    await sendAndStart(session, "hi");
+    const { session, events } = await sessionWithTurn();
     server.completeTurn("failed", overloaded);
     server.startTurn("turn_goal");
     await vi.advanceTimersByTimeAsync(40);
@@ -908,8 +913,7 @@ describe("codex app-server session", () => {
 
   it("retries a turn codex started itself after a compaction", async () => {
     capacityRetryDelays(60_000);
-    const { session, events } = makeSession();
-    await sendAndStart(session, "/compact", "turn_c");
+    const { session, events } = await sessionWithTurn("/compact", "turn_c");
     server.completeTurn("completed", null, "turn_c");
     server.startTurn("turn_goal");
     server.completeTurn("failed", overloaded, "turn_goal");
@@ -918,8 +922,7 @@ describe("codex app-server session", () => {
   });
 
   it("goes idle without a terminal event when the process is killed mid-turn", async () => {
-    const { session, events, states } = makeSession();
-    await sendAndStart(session, "hi");
+    const { session, events, states } = await sessionWithTurn();
     session.abort();
     expect(session.isRunning).toBe(false);
     expect(states).toEqual(["working", "idle"]);
@@ -996,8 +999,7 @@ describe("codex app-server session", () => {
   });
 
   it("takes a turn codex starts itself as a wake-up", async () => {
-    const { session, events } = makeSession();
-    await sendAndStart(session, "hi");
+    const { session, events } = await sessionWithTurn();
     server.completeTurn();
     server.startTurn("turn_goal");
     expect(session.isRunning).toBe(true);
@@ -1010,13 +1012,12 @@ describe("codex app-server session", () => {
   });
 
   it("keeps an agent message whose text came without deltas, and each warning once", async () => {
-    const { session, events } = makeSession();
-    await sendAndStart(session, "hi");
-    server.notify("warning", { threadId: "thr_1", message: "Model metadata not found." });
+    const { events } = await sessionWithTurn();
+    server.warning("Model metadata not found.");
     server.agentDelta("a1", "Hel");
     server.item("completed", { type: "agentMessage", id: "a1", text: "Hello." });
     server.item("completed", { type: "agentMessage", id: "a2", text: "Second." });
-    server.notify("warning", { threadId: "thr_1", message: "Model metadata not found." });
+    server.warning("Model metadata not found.");
     server.completeTurn();
     expect(events.filter((e) => e.kind === "notice")).toHaveLength(1);
     expect(events.filter((e) => e.kind === "text_delta").map((e) => e.content)).toEqual([
@@ -1060,8 +1061,7 @@ describe("codex session races", () => {
   });
 
   it("keeps the next turn's Stop when the stopped turn's interrupt fails late", async () => {
-    const { session } = makeSession();
-    await sendAndStart(session, "one");
+    const { session } = await sessionWithTurn("one");
     server.hold.add("turn/interrupt");
     void session.interrupt();
     await flush();
@@ -1112,10 +1112,7 @@ describe("codex session races", () => {
     server.after["turn/steer"] = [
       {
         method: "item/started",
-        params: {
-          threadId: "thr_1",
-          item: { type: "userMessage", id: "u1", clientId: "m1", content: [] },
-        },
+        params: { threadId: "thr_1", item: userMessage("u1", "m1") },
       },
     ];
     expect(await session.steer("more", "m1")).toBe(true);
@@ -1195,6 +1192,11 @@ describe("codex steering through the workspace", () => {
     await sendWorkspaceTurn(ws, "first");
     return ws;
   }
+  async function completeWorkspaceTurn(status?: string, error?: unknown) {
+    server.completeTurn(status, error);
+    await flush();
+  }
+
   async function sendMessageRow(ws: Workspace, text: string) {
     await ws.sendMessage(text);
     return ws.messages.find((m) => m.content === text)!;
@@ -1290,8 +1292,8 @@ describe("codex steering through the workspace", () => {
     await vi.waitFor(() => expect(server.turns()).toBe(2));
     expect(inbox.status).toBe("queued");
     expect(server.sent("turn/start")[1].input).toEqual([
-      { type: "text", text: "Panel recovery details.", text_elements: [] },
-      { type: "text", text: "Please continue.", text_elements: [] },
+      textInput("Panel recovery details."),
+      textInput("Please continue."),
     ]);
     await vi.waitFor(() => expect(ws.findMessage(rows[1].id)?.status).toBe("done"));
     server.startTurn();
@@ -1318,8 +1320,7 @@ describe("codex steering through the workspace", () => {
     readPromptAndSteer(steered.id);
     expect(steered.status).toBe("done");
     server.agentDelta("a2", "Done both.");
-    server.completeTurn();
-    await flush();
+    await completeWorkspaceTurn();
     expect(summary(ws)).toEqual([
       "user done first",
       "agent done Working.",
@@ -1348,8 +1349,7 @@ describe("codex steering through the workspace", () => {
     server.reject("turn/steer", "activeTurnNotSteerable");
     const second = await sendMessageRow(ws, "second");
     expect(second.status).toBe("queued");
-    server.completeTurn();
-    await flush();
+    await completeWorkspaceTurn();
     expect(second.status).toBe("done");
     expect(turnInputTexts()).toEqual(["first", "second"]);
   });
@@ -1363,8 +1363,7 @@ describe("codex steering through the workspace", () => {
     await ws.interruptAgent(id);
     expect(server.sent("turn/interrupt")).toEqual([{ threadId: "thr_1", turnId: "turn_1" }]);
     // codex drops it with the turn (codex/steer-interrupt): the panel runs it.
-    server.completeTurn("interrupted");
-    await flush();
+    await completeWorkspaceTurn("interrupted");
     expect(second.status).toBe("done");
     expect(turnInputTexts()).toEqual(["first", "second"]);
     const [reply] = ws.messages.filter((m) => m.kind === "agent");
@@ -1382,8 +1381,7 @@ describe("codex steering through the workspace", () => {
     const [empty] = ws.messages.filter((m) => m.kind === "agent");
     readPromptAndSteer(second.id);
     server.agentDelta("a1", "Both.");
-    server.completeTurn();
-    await flush();
+    await completeWorkspaceTurn();
     expect(removed).toEqual([empty.id]);
     expect(summary(ws)).toEqual(["user done first", "user done second", "agent done Both."]);
   });
@@ -1396,8 +1394,7 @@ describe("codex steering through the workspace", () => {
     readPromptAndSteer(second.id);
     // The request that read it is the one the limit refuses.
     ws.pauseAgent(id, Date.now() + 60_000, true);
-    server.completeTurn("failed", usageLimit);
-    await flush();
+    await completeWorkspaceTurn("failed", usageLimit);
     expect(ws.retryLast(id)).toBe(true);
     await flush();
     expect(turnInputTexts()).toEqual([
@@ -1421,8 +1418,7 @@ describe("codex steering through the workspace", () => {
       exitCode: 0,
       durationMs: 900,
     });
-    server.completeTurn();
-    await flush();
+    await completeWorkspaceTurn();
     const [before, after] = ws.messages.filter((m) => m.kind === "agent");
     expect(before.events!.find((e) => e.kind === "tool_use")).toMatchObject({
       toolResult: "built\n",
@@ -1465,7 +1461,7 @@ describe("codex steering through the workspace", () => {
     expect(ws.deliver("note", from, "[From the project lead] note")).toBe("steered");
     await flush();
     expect(server.sent("turn/steer")[0]).toMatchObject({
-      input: [{ type: "text", text: "[From the project lead] note", text_elements: [] }],
+      input: [textInput("[From the project lead] note")],
     });
     const note = ws.messages.find((m) => m.content === "note")!;
     readPromptAndSteer(note.id);

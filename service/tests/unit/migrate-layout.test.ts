@@ -3,65 +3,54 @@ import { createHash } from "node:crypto";
 import { once } from "node:events";
 import * as fs from "node:fs";
 import { createServer } from "node:net";
-import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parse } from "@iarna/toml";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { assertCurrentLayout } from "../../src/storage/layout";
 import { HistoryDb } from "../../src/workspace/history-db";
-import type { Message } from "../../src/workspace/workspace";
-
-const script = resolve(__dirname, "../../../scripts/migrate-layout.mjs");
-const databases = [
-  [".agent-team/usage.sqlite", "state/usage.sqlite"],
-  [".agent-team/lifecycle.sqlite", "state/lifecycle.sqlite"],
-  ["telemetry.db", "state/telemetry.db"],
-  [".agent-team/cache/history.db", "cache/history.db"],
-  [".agent-team/cache/history-index.db", "cache/history-index.db"],
-];
-const read = (path: string) => fs.readFileSync(path, "utf8");
-const mode = (path: string) => fs.lstatSync(path).mode & 0o777;
+import { userMessage } from "./helpers/history";
+import {
+  databases,
+  inventory,
+  legacyFiles as files,
+  migrateArgs,
+  migrator,
+  read,
+  modeOf as mode,
+  seedFile as write,
+} from "./helpers/migrate-instance";
+import { testDirectory } from "./helpers/temp-directory";
+const unchanged = "No layout changes needed.\n";
+const piSession = "pi-sessions/native.jsonl";
 const missing = (...paths: string[]) =>
   expect(paths.filter((path) => fs.lstatSync(path, { throwIfNoEntry: false }))).toEqual([]);
-function write(path: string, content: string | Buffer, permissions = 0o644) {
-  fs.mkdirSync(dirname(path), { recursive: true });
-  fs.writeFileSync(path, content, { mode: permissions });
-  return path;
+function expectMigratedPiLog(dest: string, contents: string) {
+  expect(read(dest)).toBe(contents);
+  expect(mode(dirname(dest))).toBe(0o700);
 }
 function node(args: string[], status = 0) {
   const result = spawnSync(process.execPath, args, { encoding: "utf8", timeout: 5000 });
   expect(result.status, result.error?.message ?? result.stderr).toBe(status);
   return result;
 }
-function snapshot(root: string) {
-  return ["", ...fs.readdirSync(root, { recursive: true, encoding: "utf8" }).sort()].map((name) => {
-    const path = join(root, name);
-    const stat = fs.lstatSync(path, { bigint: true });
-    const data = stat.isFile()
-      ? fs.readFileSync(path)
-      : stat.isSymbolicLink()
-        ? fs.readlinkSync(path)
-        : null;
-    return [name, stat.ino, stat.mode, stat.uid, stat.mtimeNs, stat.ctimeNs, data];
-  });
-}
 
-describe.skipIf(process.platform === "win32")("migrate-layout.mjs", () => {
+const migrationSuite = describe.skipIf(process.platform === "win32");
+migrationSuite("migrate-layout.mjs", { timeout: 20_000 }, () => {
   let root: string, repo: string, base: string;
   beforeEach(() => {
-    root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "yl-")));
+    root = fs.realpathSync(testDirectory("yl-"));
     repo = join(root, "checkout");
     base = join(root, "i");
     fs.mkdirSync(repo, { mode: 0o755 });
   });
-  afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
   const at = (name: string) => join(base, name);
   function migrate(action = "--apply", error?: string, dest = base) {
-    const before = action === "--check" || error ? snapshot(root) : undefined;
-    const result = node([script, action, "--base-dir", dest, "--repo-dir", repo], error ? 1 : 0);
+    const snapshot = () => inventory(root, "preflight");
+    const before = action === "--check" || error ? snapshot() : undefined;
+    const result = node(migrateArgs(dest, repo, action), error ? 1 : 0);
     if (error) expect(result.stderr).toContain(error);
-    if (before) expect(snapshot(root)).toEqual(before);
+    if (before) expect(snapshot()).toEqual(before);
     return result.stdout;
   }
   const check = () => migrate("--check");
@@ -99,27 +88,6 @@ describe.skipIf(process.platform === "win32")("migrate-layout.mjs", () => {
   });
 
   it("preserves Push identity, external Pi links, executability and logs", () => {
-    const files = [
-      ["push-vapid.json", "state/push/vapid.json", '{ "publicKey": "p", "privateKey": "k" }'],
-      ["push-subscriptions.json", "state/push/subscriptions.json", '[ { "endpoint": "keep" } ]'],
-      [".agent-team/projects/pr/notes/keep.md", "projects/pr/notes/keep.md", "owner notes"],
-      [".agent-team/cache/index.json", "cache/index.json", '{"workspaceIds":["ws"]}'],
-      [".agent-team/cache/settings.json", "cache/commands.json", '{"commands":[]}'],
-      [".agent-team/usage-pending/pending", "state/usage-pending/pending", "usage"],
-      [".agent-team/lifecycle-overflow/pending", "state/lifecycle-pending/pending", "lifecycle"],
-      [
-        ".agent-team/logs/ws/stream.jsonl",
-        "logs/workspaces/ws/stream.jsonl",
-        '{"kind":"message_end"}',
-      ],
-      [".agent-team/logs/unknown.log", "logs/workspaces/unknown.log", "generic log"],
-      [".agent-team/debug/proof.json", "logs/debug/proof.json", "{}\n"],
-      [".agent-team/ccpa-proxy-metrics.jsonl", "logs/ccpa-proxy-metrics.jsonl", "current"],
-      [".agent-team/ccpa-proxy-metrics.jsonl.1", "logs/ccpa-proxy-metrics.jsonl.1", "previous"],
-      ["uploads/sample.bin", "state/uploads/sample.bin", Buffer.from([0, 255, 127])],
-      ["pi-agent-home/settings.json", "state/pi-home/settings.json", "{}"],
-      ["logs/server.err.log", "logs/server.err.log", "known service log"],
-    ] as const;
     const inodes = files.map(([old, , data]) => fs.statSync(write(at(old), data)).ino);
     const host = write(join(root, "host.json"), '{"host":"external"}');
     const unknown = write(at("logs/operator.log"), "unknown log");
@@ -151,14 +119,8 @@ describe.skipIf(process.platform === "win32")("migrate-layout.mjs", () => {
       '# Owner notes\n[auth]\nsession_secret = "keep-secret"\n[runtime] # partial pins\nnode = "/opt/node"\n';
     const runtime = { node: "/opt/node", npm: "/opt/npm", pi: "/opt/pi" };
     const pins = `${Object.values(runtime).join("\n")}\n`;
-    const schedule = {
-      channel: "local",
-      effective: "2026-01-15",
-      input: 1,
-      cacheRead: 0,
-      cacheWrite: 0,
-      output: 2,
-    };
+    const rates = { input: 1, cacheRead: 0, cacheWrite: 0, output: 2 };
+    const schedule = { channel: "local", effective: "2026-01-15", ...rates };
     const receipt = {
       source: "acp",
       sessionId: "native",
@@ -179,7 +141,7 @@ describe.skipIf(process.platform === "win32")("migrate-layout.mjs", () => {
     migrate();
     const published = read(cfg);
     for (const line of config.trimEnd().split("\n")) expect(published.split("\n")).toContain(line);
-    const example = parse(read(join(dirname(script), "../config.example.toml"))) as {
+    const example = parse(read(join(dirname(migrator), "../config.example.toml"))) as {
       usage: { pricing: { schedules: unknown[] } };
     };
     const pricing = {
@@ -194,7 +156,7 @@ describe.skipIf(process.platform === "win32")("migrate-layout.mjs", () => {
     migrate();
     expect(read(cfg)).toBe(published);
     missing(pinFile, priceFile);
-    expect(migrate()).toBe("No layout changes needed.\n");
+    expect(migrate()).toBe(unchanged);
     const explicit = `${config}\n[usage.pricing]\nschedules = []\n`;
     write(cfg, explicit);
     write(priceFile, local);
@@ -203,37 +165,29 @@ describe.skipIf(process.platform === "win32")("migrate-layout.mjs", () => {
     migrate();
     expect(read(cfg)).toBe(explicit);
     missing(priceFile);
-  }, 20_000);
+  });
 
   it("rejects missing Pi targets and rewrites both anchors on interrupted rerun", () => {
-    const metadata = (sessionFile: string) => ({
-      id: "ws",
-      agents: [
-        {
-          session: {
-            sessionFile,
-            persistedSessionAnchor: { sessionFile, leafId: "end", entryCount: 4 },
-          },
-        },
-        { session: { sessionFile: "/external/pi.jsonl" } },
-      ],
-    });
-    const old = at("pi-sessions/native.jsonl");
+    const metadata = (sessionFile: string) => {
+      const persistedSessionAnchor = { sessionFile, leafId: "end", entryCount: 4 };
+      const managed = { session: { sessionFile, persistedSessionAnchor } };
+      return { id: "ws", agents: [managed, { session: { sessionFile: "/external/pi.jsonl" } }] };
+    };
+    const old = at(piSession);
     write(at(".agent-team/cache/workspaces/ws.json"), JSON.stringify(metadata(old)));
     refuse("Cannot verify migrated Pi session");
-    const dest = write(at("logs/pi-sessions/native.jsonl"), '{"type":"session"}\n');
+    const dest = write(at(`logs/${piSession}`), '{"type":"session"}\n');
     expect(check()).toContain(`write ${at("cache/workspaces/ws.json")}`);
     migrate();
     expect(JSON.parse(read(at("cache/workspaces/ws.json")))).toEqual(metadata(dest));
-    expect(read(dest)).toBe('{"type":"session"}\n');
-    expect(mode(dirname(dest))).toBe(0o700);
-    expect(check()).toBe("No layout changes needed.\n");
+    expectMigratedPiLog(dest, '{"type":"session"}\n');
+    expect(check()).toBe(unchanged);
   });
 
   it("updates Pi dispatch proof in history.db without changing the message identity or sequence", () => {
     const native = '{"type":"session","id":"native-id"}\n';
-    const old = write(at("pi-sessions/native.jsonl"), native);
-    const dest = at("logs/pi-sessions/native.jsonl");
+    const old = write(at(piSession), native);
+    const dest = at(`logs/${piSession}`);
     fs.mkdirSync(at(".agent-team/cache"), { recursive: true });
     const history = new HistoryDb(at(".agent-team/cache/history.db"));
     const attempt = {
@@ -244,13 +198,9 @@ describe.skipIf(process.platform === "win32")("migrate-layout.mjs", () => {
       startedAt: 11,
       piSession: { file: old, id: "native-id" },
     };
-    const message: Message = {
-      id: "m1",
-      kind: "user",
-      agentId: null,
-      content: "pending message",
-      timestamp: 10,
-      status: "dispatching",
+    const message = {
+      ...userMessage("m1", "pending message", 10),
+      status: "dispatching" as const,
       dispatchAttempt: attempt,
     };
     try {
@@ -277,8 +227,7 @@ describe.skipIf(process.platform === "win32")("migrate-layout.mjs", () => {
       body,
     });
     missing(old);
-    expect(read(dest)).toBe(native);
-    expect(mode(dirname(dest))).toBe(0o700);
+    expectMigratedPiLog(dest, native);
   });
 
   it.each(["installed", "foreground"])(
@@ -294,12 +243,12 @@ describe.skipIf(process.platform === "win32")("migrate-layout.mjs", () => {
       for (const name of ["current", "previous"]) fs.symlinkSync("gen-old", old(name));
       const lock = join(repo, ".agent-team/deploy.lock");
       const inode = fs.statSync(write(lock, "lock identity")).ino;
-      const transaction = write(old("transaction.json"), "{}\n");
-      refuse("Unfinished deployment transaction");
-      fs.unlinkSync(transaction);
-      const currentTransaction = write(release("transaction.json"), "{}\n");
-      refuse("Unfinished deployment transaction");
-      fs.rmSync(currentTransaction);
+      const currentTransaction = release("transaction.json");
+      for (const file of [old("transaction.json"), currentTransaction]) {
+        write(file, "{}\n");
+        refuse("Unfinished deployment transaction");
+        fs.unlinkSync(file);
+      }
       fs.rmdirSync(dirname(currentTransaction));
       fs.rmdirSync(control);
       const tracked = write(join(repo, "README.md"), "tracked content");
@@ -339,7 +288,7 @@ describe.skipIf(process.platform === "win32")("migrate-layout.mjs", () => {
       expect(read(at("logs/deploy/job.log"))).toBe("deploy diagnostics");
       expect(mode(at("logs/deploy/job.log"))).toBe(0o600);
       expect(mode(release("gen-old/tool"))).toBe(0o755);
-      expect(check()).toBe("No layout changes needed.\n");
+      expect(check()).toBe(unchanged);
     },
   );
 
@@ -382,9 +331,7 @@ describe.skipIf(process.platform === "win32")("migrate-layout.mjs", () => {
         write(at("push-vapid.json"), "keep until stopped");
         expect(check()).toContain("state/push/vapid.json");
         refuse("may be using this layout");
-        expect(migrate("--check", undefined, join(root, "unrelated"))).toBe(
-          "No layout changes needed.\n",
-        );
+        expect(migrate("--check", undefined, join(root, "unrelated"))).toBe(unchanged);
       } finally {
         const exited = once(child, "exit");
         child.kill();

@@ -11,7 +11,14 @@ import {
   type IssueEntry,
   type IssueFilter,
 } from "./issues";
-import { DetailHead, detailMarkdown, DetailSection, FilterChip } from "./parts";
+import {
+  DetailHead,
+  detailMarkdown,
+  DetailPane,
+  DetailSection,
+  FilterChip,
+  objectiveRef,
+} from "./parts";
 
 // The project's issues on the board page: modules and filters on the left,
 // the issues by module and group in the middle, the selected one in full on
@@ -243,15 +250,11 @@ export function IssueDetail({
   onSelectObjective: (id: string) => void;
   onClose: () => void;
 }) {
-  const self = useRef<HTMLElement>(null);
-  useEffect(() => {
-    if (document.activeElement === document.body) self.current?.focus({ preventScroll: true });
-  }, []);
   const x = e.issue;
   const byId = new Map(objectives.map((o) => [o.id, o]));
   const linked = linkedObjectives(e);
   return (
-    <aside ref={self} tabIndex={-1} className="bp-detail" aria-label={`Issue ${x.id}`}>
+    <DetailPane label={`Issue ${x.id}`}>
       <DetailHead id={x.id} close={onClose} />
       <div className="bp-meta bi-meta">
         <span className={`bp-pill is-${x.state}`}>{ISSUE_STATE_LABEL[x.state]}</span>
@@ -290,31 +293,13 @@ export function IssueDetail({
           <div className="bp-refs">
             {linked.map((id) => {
               const o = byId.get(id);
-              return o ? (
-                <button
-                  key={id}
-                  className={`bp-ref st-${o.status}`}
-                  title={o.goal || o.reason}
-                  onClick={() => onSelectObjective(id)}
-                >
-                  {/* A button holds no links of its own. */}
-                  <NoLinks>
-                    <span className="clip">
-                      <InlineMd>{o.title}</InlineMd>
-                    </span>
-                  </NoLinks>
-                </button>
-              ) : (
-                <span key={id} className="bp-ref missing" title="Not an objective">
-                  <span className="clip">{id}</span>
-                </span>
-              );
+              return objectiveRef(id, o, onSelectObjective, o?.goal || o?.reason);
             })}
           </div>
         ) : (
           <p className="bp-none">No objective works on it yet.</p>
         )}
       </DetailSection>
-    </aside>
+    </DetailPane>
   );
 }

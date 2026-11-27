@@ -15,6 +15,16 @@ import {
 
 afterEach(() => vi.unstubAllGlobals());
 
+function openDashboard(request: typeof fetch) {
+  vi.stubGlobal("fetch", request);
+  return render(<UsageDashboard onClose={vi.fn()} />);
+}
+function recordsRequest(records = () => Promise.resolve(journeyResponse([observation]))) {
+  return vi.fn<typeof fetch>((url) =>
+    usageUrl(url).pathname.endsWith("/overview") ? Promise.resolve(overviewResponse()) : records(),
+  );
+}
+
 it("opens Usage from the sidebar and displays server aggregates and distinct price bases", async () => {
   vi.stubGlobal("WebSocket", FakeSocket);
   const request = vi
@@ -58,8 +68,7 @@ it("suppresses superseded view results and refreshes an error", async () => {
     .mockReturnValueOnce(new Promise<Response>((resolve) => (finishOverview = resolve)))
     .mockResolvedValueOnce(new Response(null, { status: 503 }))
     .mockResolvedValueOnce(journeyResponse([]));
-  vi.stubGlobal("fetch", request);
-  render(<UsageDashboard onClose={vi.fn()} />);
+  openDashboard(request);
   fireEvent.click(screen.getByRole("button", { name: "Records" }));
   expect(await screen.findByText(/Could not load usage/)).toBeTruthy();
   expect(request.mock.calls[0][1]?.signal?.aborted).toBe(true);
@@ -97,8 +106,7 @@ it("shows newest-first records, source status, and details on their own rows", a
         { sourcesPending: true, incompleteSources: 1 },
       ),
     );
-  vi.stubGlobal("fetch", request);
-  render(<UsageDashboard onClose={vi.fn()} />);
+  openDashboard(request);
   fireEvent.click(screen.getByRole("button", { name: "Records" }));
   const rows = within(
     await screen.findByRole("list", { name: "Recorded observations and events" }),
@@ -138,8 +146,7 @@ it("uses hour and day only where supported, including after explicit refresh", a
   const request = vi
     .fn<typeof fetch>()
     .mockImplementation(() => Promise.resolve(overviewResponse()));
-  vi.stubGlobal("fetch", request);
-  render(<UsageDashboard onClose={vi.fn()} />);
+  openDashboard(request);
   const window = screen.getByRole<HTMLSelectElement>("combobox", { name: "Window (UTC)" });
   const granularity = screen.getByRole<HTMLSelectElement>("combobox", { name: "Granularity" });
   const last = () => usageParams(request.mock.lastCall![0]);
@@ -174,12 +181,8 @@ it.each([
   ["native-pi-session", "session", "native-pi-session"],
   ["turn-1", "turn", "turn-1"],
 ])("uses the record value when clicking %s and makes it removable", async (label, field, value) => {
-  const request = vi.fn<typeof fetch>().mockImplementation((url) => {
-    if (usageUrl(url).pathname.endsWith("/overview")) return Promise.resolve(overviewResponse());
-    return Promise.resolve(journeyResponse([observation]));
-  });
-  vi.stubGlobal("fetch", request);
-  render(<UsageDashboard onClose={vi.fn()} />);
+  const request = recordsRequest();
+  openDashboard(request);
   fireEvent.click(screen.getByRole("button", { name: "Records" }));
   const name = await screen.findByText("example-model");
   const details = name.closest("details")!;
@@ -208,8 +211,7 @@ it("pins all numbered navigation, then explicitly refreshes a new first page", a
       journeyResponse([{ ...observation, model: `result-${page}` }], { page, total: 91, until }),
     );
   });
-  vi.stubGlobal("fetch", request);
-  render(<UsageDashboard onClose={vi.fn()} />);
+  openDashboard(request);
   fireEvent.click(screen.getByRole("button", { name: "Records" }));
   await screen.findByText("Page 1 of 4 · 91 records");
   const button = (name: string) => screen.getByRole<HTMLButtonElement>("button", { name });
@@ -267,12 +269,8 @@ it("formats full local dates across boundaries with fractional offsets", () => {
 });
 
 it("drills into an exact panel session without replacing existing filters or moving the UTC window", async () => {
-  const request = vi.fn<typeof fetch>().mockImplementation((url) => {
-    if (usageUrl(url).pathname.endsWith("/overview")) return Promise.resolve(overviewResponse());
-    return Promise.resolve(journeyResponse([observation]));
-  });
-  vi.stubGlobal("fetch", request);
-  render(<UsageDashboard onClose={vi.fn()} />);
+  const request = recordsRequest();
+  openDashboard(request);
   const query = () => Object.fromEntries(usageParams(request.mock.lastCall![0]));
   const sessionRank = () =>
     within(
@@ -328,15 +326,8 @@ it.each(["pending", "failed"])(
       state === "pending"
         ? new Promise<Response>(() => {})
         : Promise.resolve(new Response(null, { status: 503 }));
-    const request = vi
-      .fn<typeof fetch>()
-      .mockImplementation((url) =>
-        usageUrl(url).pathname.endsWith("/overview")
-          ? Promise.resolve(overviewResponse())
-          : records,
-      );
-    vi.stubGlobal("fetch", request);
-    render(<UsageDashboard onClose={vi.fn()} />);
+    const request = recordsRequest(() => records);
+    openDashboard(request);
     fireEvent.click(await screen.findByRole("button", { name: /^Design workspace/ }));
     expect(usageParams(request.mock.lastCall![0]).get("until")).toBe(String(recordsUntil));
     if (state === "failed") await screen.findByText(/Could not load usage/);
@@ -353,8 +344,7 @@ it("hides a single inference unit and keeps the selector if a non-default unit i
     .mockResolvedValueOnce(overviewResponse({ availableUnits: ["inference"] }))
     .mockResolvedValueOnce(journeyResponse([], { availableUnits: ["inference", "turn"] }))
     .mockResolvedValueOnce(journeyResponse([], { availableUnits: ["inference"] }));
-  vi.stubGlobal("fetch", request);
-  render(<UsageDashboard onClose={vi.fn()} />);
+  openDashboard(request);
   await screen.findByRole("heading", { name: "Top sessions" });
   const unit = { name: "Reporting unit" };
   expect(screen.queryByRole("combobox", unit)).toBeNull();
@@ -374,8 +364,7 @@ it("opens a ledger that has only turns on that reporting unit", async () => {
   const request = vi
     .fn<typeof fetch>()
     .mockImplementation(() => Promise.resolve(overviewResponse({ availableUnits: ["turn"] })));
-  vi.stubGlobal("fetch", request);
-  render(<UsageDashboard onClose={vi.fn()} />);
+  openDashboard(request);
   await screen.findByText("Turn records");
   expect(request.mock.calls.map(([url]) => usageParams(url).get("unit"))).toEqual([
     "inference",

@@ -100,6 +100,19 @@ export type PiAcpLocalAuth = {
   nextStep?: string;
 };
 
+function authFailure(
+  status: "missing" | "mismatch" | "conflict",
+  source: string,
+  reason: string,
+  nextStep = ACP_LOGIN_STEP,
+): PiAcpLocalAuth {
+  return { status, source, reason, nextStep };
+}
+
+function authPresent(source: string, reason: string): PiAcpLocalAuth {
+  return { status: "present", source, reason };
+}
+
 export function inspectPiAcpLocalAuth(
   sourceAgentDir: string,
   piAgentDir: string,
@@ -107,12 +120,12 @@ export function inspectPiAcpLocalAuth(
 ): PiAcpLocalAuth {
   const mapping = inspectPiAcpMapping(sourceAgentDir, piAgentDir);
   if (mapping.status === "conflict")
-    return {
-      status: "conflict",
-      source: mapping.managed,
-      reason: `${mapping.reason}. Host: ${mapping.host}.`,
-      nextStep: resolveConflict,
-    };
+    return authFailure(
+      "conflict",
+      mapping.managed,
+      `${mapping.reason}. Host: ${mapping.host}.`,
+      resolveConflict,
+    );
 
   // Match the runtime's explicit auth.json mapping, including an existing legacy managed file.
   let authFile = path.join(sourceAgentDir, "auth.json");
@@ -125,12 +138,7 @@ export function inspectPiAcpLocalAuth(
       credential = readRecord(authFile)?.["antigravity-acp"];
     }
   } catch {
-    return {
-      status: "mismatch",
-      source: authFile,
-      reason: "the Pi auth file is unreadable or invalid JSON",
-      nextStep: ACP_LOGIN_STEP,
-    };
+    return authFailure("mismatch", authFile, "the Pi auth file is unreadable or invalid JSON");
   }
   if (
     isRecord(credential) &&
@@ -138,13 +146,9 @@ export function inspectPiAcpLocalAuth(
     typeof credential.key === "string" &&
     credential.key.trim()
   )
-    return { status: "present", source: authFile, reason: "a local Pi API key is configured" };
+    return authPresent(authFile, "a local Pi API key is configured");
   if (credential === undefined && env.GEMINI_API_KEY?.trim())
-    return {
-      status: "present",
-      source: "GEMINI_API_KEY",
-      reason: "an API key is configured in the environment",
-    };
+    return authPresent("GEMINI_API_KEY", "an API key is configured in the environment");
 
   // Compatibility inspection for the file-backed pi-antigravity-acp-provider
   // layout (provider auth.ts and acp/{antigravity,credential-storage}.ts).
@@ -156,20 +160,14 @@ export function inspectPiAcpLocalAuth(
     readRecord(path.join(store, "settings.json"));
     const token = readRecord(path.join(store, "acp_token.json"));
     if (token && !(typeof token.refresh_token === "string" && token.refresh_token.length))
-      return {
-        status: "mismatch",
-        source: store,
-        reason: "the local ACP token has no refresh token",
-        nextStep: ACP_LOGIN_STEP,
-      };
+      return authFailure("mismatch", store, "the local ACP token has no refresh token");
     saved = !!token;
   } catch {
-    return {
-      status: "mismatch",
-      source: store,
-      reason: "the local ACP token or settings are unreadable or invalid JSON",
-      nextStep: ACP_LOGIN_STEP,
-    };
+    return authFailure(
+      "mismatch",
+      store,
+      "the local ACP token or settings are unreadable or invalid JSON",
+    );
   }
   const oauthMarker =
     isRecord(credential) &&
@@ -184,33 +182,22 @@ export function inspectPiAcpLocalAuth(
     // The marker is provider-owned. Recognize this layout without claiming
     // that a provider version with a different marker cannot authenticate.
     if (!oauthMarker.startsWith("pi-antigravity-acp:managed-by-antigravity:"))
-      return {
-        status: "mismatch",
-        source: authFile,
-        reason: "the Pi OAuth entry does not match the known file-backed ACP login marker",
-        nextStep: ACP_LOGIN_STEP,
-      };
-    return {
-      status: "present",
-      source: store,
-      reason: "a recognized Pi OAuth marker and file-backed ACP token are present",
-    };
+      return authFailure(
+        "mismatch",
+        authFile,
+        "the Pi OAuth entry does not match the known file-backed ACP login marker",
+      );
+    return authPresent(store, "a recognized Pi OAuth marker and file-backed ACP token are present");
   }
   if (credential !== undefined || saved)
-    return {
-      status: "mismatch",
-      source: oauthMarker ? store : authFile,
-      reason: oauthMarker
+    return authFailure(
+      "mismatch",
+      oauthMarker ? store : authFile,
+      oauthMarker
         ? "the Pi OAuth entry exists but the file-backed ACP login is missing"
         : "the ACP login requires a matching Pi OAuth entry or API key",
-      nextStep: ACP_LOGIN_STEP,
-    };
-  return {
-    status: "missing",
-    source: store,
-    reason: "no Pi credential or file-backed ACP login was found",
-    nextStep: ACP_LOGIN_STEP,
-  };
+    );
+  return authFailure("missing", store, "no Pi credential or file-backed ACP login was found");
 }
 
 export function piAcpAuthGuidance(error: string, acpModel: boolean): string | undefined {

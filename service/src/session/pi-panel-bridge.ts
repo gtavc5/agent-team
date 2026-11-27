@@ -5,6 +5,9 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { Type, type TSchema } from "typebox";
+import type { PanelHttpToolset } from "./panel-http";
+import type { BoundedSessionProof } from "./types";
+import type { RestrictedJsonSchema } from "./panel-schema";
 import {
   authenticatePiRecoveryMessage,
   projectPiRecoveryContext,
@@ -112,17 +115,28 @@ interface ToolInfo {
   description: string;
 }
 
-interface PanelToolDefinition {
-  name: string;
-  description: string;
-  promptSnippet?: string;
-  schema: RestrictedJsonSchema;
-}
-
-interface PanelToolset {
-  version: number;
-  instructions: string;
-  tools: PanelToolDefinition[];
+interface PiEventHandlers {
+  after_provider_response: (event: { status: number; headers: Record<string, string> }) => void;
+  provider_stream_event: (event: { data: unknown }) => void;
+  turn_start: () => void;
+  session_start: (event: unknown, ctx: ExtensionContext) => void;
+  message_end: (event: { message: PiContextMessage }) => { message: PiContextMessage } | undefined;
+  context: (event: {
+    messages: PiContextMessage[];
+  }) => { messages: PiContextMessage[] } | undefined;
+  turn_end: (
+    event: { outcome: string; context: { pendingMessages: unknown[] } },
+    ctx: ExtensionContext,
+  ) => Promise<void>;
+  input: (event: {
+    text: string;
+    source: string;
+  }) => { action: "transform"; text: string } | undefined;
+  before_agent_start: (
+    event: BeforeAgentStartEvent,
+    ctx: ExtensionContext,
+  ) => Promise<BeforeAgentStartResult | void>;
+  session_shutdown: (event: unknown, ctx: ExtensionContext) => void;
 }
 
 interface PiExtensionApi {
@@ -130,48 +144,7 @@ interface PiExtensionApi {
     on(channel: string, handler: (data: unknown) => void): Unsubscribe;
     emit(channel: string, data: unknown): void;
   };
-  on(
-    event: "after_provider_response",
-    handler: (event: { status: number; headers: Record<string, string> }) => void,
-  ): Unsubscribe;
-  on(event: "provider_stream_event", handler: (event: { data: unknown }) => void): Unsubscribe;
-  on(event: "turn_start", handler: () => void): Unsubscribe;
-  on(event: "session_start", handler: (event: unknown, ctx: ExtensionContext) => void): Unsubscribe;
-  on(
-    event: "message_end",
-    handler: (event: { message: PiContextMessage }) => { message: PiContextMessage } | undefined,
-  ): Unsubscribe;
-  on(
-    event: "context",
-    handler: (event: {
-      messages: PiContextMessage[];
-    }) => { messages: PiContextMessage[] } | undefined,
-  ): Unsubscribe;
-  on(
-    event: "turn_end",
-    handler: (
-      event: { outcome: string; context: { pendingMessages: unknown[] } },
-      ctx: ExtensionContext,
-    ) => Promise<void>,
-  ): Unsubscribe;
-  on(
-    event: "input",
-    handler: (event: {
-      text: string;
-      source: string;
-    }) => { action: "transform"; text: string } | undefined,
-  ): Unsubscribe;
-  on(
-    event: "before_agent_start",
-    handler: (
-      event: BeforeAgentStartEvent,
-      ctx: ExtensionContext,
-    ) => Promise<BeforeAgentStartResult | void>,
-  ): Unsubscribe;
-  on(
-    event: "session_shutdown",
-    handler: (event: unknown, ctx: ExtensionContext) => void,
-  ): Unsubscribe;
+  on<K extends keyof PiEventHandlers>(event: K, handler: PiEventHandlers[K]): Unsubscribe;
   getAllTools(): ToolInfo[];
   getActiveTools(): string[];
   setActiveTools(names: string[]): void;
@@ -192,36 +165,7 @@ interface PiExtensionApi {
   }): void;
 }
 
-type JsonSchemaType = "object" | "string" | "number" | "integer" | "boolean" | "array" | "null";
-
-interface RestrictedJsonSchema {
-  type?: JsonSchemaType | JsonSchemaType[];
-  properties?: Record<string, RestrictedJsonSchema>;
-  required?: string[];
-  additionalProperties?: false;
-  items?: RestrictedJsonSchema;
-  anyOf?: RestrictedJsonSchema[];
-  enum?: Array<string | number | boolean>;
-  minimum?: number;
-  maximum?: number;
-  description?: string;
-  default?: unknown;
-}
-
-interface BoundedSessionProof {
-  sessionId: string | null;
-  sessionFile: string | null;
-  cwd: string;
-  headerCwd: string | null;
-  entryCount: number;
-  leafId: string | null;
-  anchorOnActiveBranch: boolean;
-  anchorExistsInFile: boolean;
-}
-
 interface SubagentsReply {
-  version?: number;
-  requestId?: string;
   success?: boolean;
   data?: unknown;
   error?: { message?: string };
@@ -403,7 +347,7 @@ export default function piPanelBridge(pi: PiExtensionApi): void {
   let requiredExtReg: { dispose(): void } | undefined;
   let requiredExtensionsRegistered = false;
   let controlAbort: AbortController | undefined;
-  let currentToolset: PanelToolset = { version: -1, instructions: "", tools: [] };
+  let currentToolset: PanelHttpToolset = { version: -1, instructions: "", tools: [] };
   let activePanelToolNames = new Set<string>();
   const bridgeOwnedToolNames = new Set<string>();
   const readyWaiters = new Set<() => void>();
@@ -462,11 +406,11 @@ export default function piPanelBridge(pi: PiExtensionApi): void {
       void requestJson("quota", { method: "POST", body: parsed.data }).catch(() => undefined);
   });
 
-  async function fetchToolset(): Promise<PanelToolset> {
-    return (await requestJson("toolset", { timeoutMs: 5_000 })) as PanelToolset;
+  async function fetchToolset(): Promise<PanelHttpToolset> {
+    return (await requestJson("toolset", { timeoutMs: 5_000 })) as PanelHttpToolset;
   }
 
-  function registerTools(toolset: PanelToolset): Set<string> {
+  function registerTools(toolset: PanelHttpToolset): Set<string> {
     const existing = new Map(pi.getAllTools().map((tool) => [tool.name, tool.description]));
     const desired = new Set<string>();
     for (const def of toolset.tools) {
@@ -501,7 +445,7 @@ export default function piPanelBridge(pi: PiExtensionApi): void {
     return desired;
   }
 
-  function applyToolset(toolset: PanelToolset, event?: BeforeAgentStartEvent): void {
+  function applyToolset(toolset: PanelHttpToolset, event?: BeforeAgentStartEvent): void {
     currentToolset = toolset;
     const desired = registerTools(toolset);
     const options = event?.systemPromptOptions;
@@ -588,29 +532,21 @@ export default function piPanelBridge(pi: PiExtensionApi): void {
     });
   }
 
-  async function reportReady(ctx: ExtensionContext, proof: BoundedSessionProof): Promise<void> {
+  async function reportReady(proof: BoundedSessionProof): Promise<void> {
     const deadline = Date.now() + 3_000;
-    const pingSessionId = (data: JsonObject): string | null => {
+    const ping = async (): Promise<string | null> => {
+      const data = asObject(
+        await subagentsRpc("ping", undefined, Math.max(1, deadline - Date.now())),
+      );
       const value = asObject(data.session).sessionId;
       return typeof value === "string" && value.length > 0 ? value : null;
     };
-    let ping: JsonObject = {};
-    let resolvedSessionId: string | null = null;
-    try {
-      ping = asObject(await subagentsRpc("ping", undefined, Math.max(1, deadline - Date.now())));
-      resolvedSessionId = pingSessionId(ping);
-    } catch {
-      // A later subagents session_start handler may not have installed the RPC
-      // request listener yet. The ready event below is the retry boundary.
-    }
+    // A later subagents session_start handler may not have installed the RPC
+    // request listener yet. The ready event below is the retry boundary.
+    let resolvedSessionId = await ping().catch(() => null);
     if (!resolvedSessionId) {
       await waitForSubagentsReady(Math.max(0, deadline - Date.now()));
-      try {
-        ping = asObject(await subagentsRpc("ping", undefined, Math.max(1, deadline - Date.now())));
-        resolvedSessionId = pingSessionId(ping);
-      } catch {
-        resolvedSessionId = null;
-      }
+      resolvedSessionId = await ping().catch(() => null);
     }
     let quotaProviders: string[] = [];
     pi.events.emit(CONFIGURED_EVENT, (ids: string[]) => {
@@ -766,7 +702,7 @@ export default function piPanelBridge(pi: PiExtensionApi): void {
       });
       void runControl(ctx, ownGeneration, markConnected);
       await Promise.race([controlConnected, delay(1_000)]);
-      await reportReady(ctx, proof);
+      await reportReady(proof);
     })().catch(() => undefined);
   });
 

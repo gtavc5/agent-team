@@ -147,12 +147,9 @@ export async function gcReleases({
     throw new Error("Unresolved cutover: do not prune until recovery is complete");
   const currentRelease = readPointer(root, "current");
   const previous = readPointer(root, "previous");
-  const protectedReleases = new Set([
-    currentRelease,
-    previous,
-    readPointer(root, "pre-layout-current"),
-    readPointer(root, "pre-layout-previous"),
-  ]);
+  const protectedReleases = new Set([currentRelease, previous]);
+  for (const name of ["pre-layout-current", "pre-layout-previous"])
+    protectedReleases.add(readPointer(root, name));
   const verified = new Map();
   const jobs = path.join(root, "jobs");
   ownerOnly(jobs);
@@ -167,12 +164,8 @@ export async function gcReleases({
       if (!info.isFile()) throw new Error("invalid job status");
       const status = JSON.parse(fs.readFileSync(file, "utf8"));
       if (status.id !== name || status.recoveryRequired) throw new Error("job not proven finished");
-      const healthy =
-        status.phase === "succeeded"
-          ? [status.candidate, status.prior]
-          : status.phase === "rolled_back"
-            ? [status.prior]
-            : [];
+      const healthy = status.phase === "succeeded" ? [status.candidate] : [];
+      if (["succeeded", "rolled_back"].includes(status.phase)) healthy.push(status.prior);
       for (const release of healthy) {
         if (
           typeof release === "string" &&
@@ -671,15 +664,16 @@ async function main() {
     fs.writeFileSync(path.join(job, "decision"), "cancel\n", { flag: "wx", mode: 0o600 });
     return console.log(`Cancellation requested: ${id}`);
   }
-  // The launchd wrapper also catches failures before deploy() starts. Never
-  // overwrite a controller's diagnostics or its post-cutover recovery state.
-  if (
-    cmd === "controller-failed" &&
-    JSON.parse(fs.readFileSync(path.join(job, "status.json"))).phase !== "queued"
-  )
-    return;
-  if (cmd === "lock-failed" || cmd === "launch-failed" || cmd === "controller-failed")
+  if (["lock-failed", "launch-failed", "controller-failed"].includes(cmd)) {
+    // The launchd wrapper also catches failures before deploy() starts. Never
+    // overwrite a controller's diagnostics or its post-cutover recovery state.
+    if (
+      cmd === "controller-failed" &&
+      JSON.parse(fs.readFileSync(path.join(job, "status.json"))).phase !== "queued"
+    )
+      return;
     return atomicJson(path.join(job, "status.json"), { id, phase: "failed", error: cmd });
+  }
   if (cmd !== "run" || !/^[1-9][0-9]*$/.test(seconds) || Number(seconds) > 86400)
     throw new Error("Invalid deploy command or timeout");
   const {

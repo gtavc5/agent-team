@@ -1,9 +1,9 @@
-import { act, cleanup, fireEvent, within } from "@testing-library/react";
+import { cleanup, fireEvent, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { cdp, page, userEvent } from "vitest/browser";
 import { recordTelemetry } from "../../src/telemetry";
 import { FakeSocket, initFrame } from "../fakeSocket";
-import { mountFixedApp } from "../helpers/browser";
+import { mountSocketApp, tapCenter as tap } from "../helpers/appBrowserKit";
 import { agent, workspace } from "../helpers/fixtures";
 import "../../src/styles.css";
 
@@ -36,14 +36,8 @@ afterEach(async () => {
 function boot() {
   localStorage.clear();
   FakeSocket.instances = [];
-  vi.stubGlobal("WebSocket", FakeSocket);
-  const { container: root } = mountFixedApp();
-  const sock = FakeSocket.instances.at(-1)!;
-  act(() => {
-    sock.open();
-    sock.receive(initFrame([WORKSPACE]));
-  });
-  const row = root.querySelector<HTMLElement>(".input-row")!;
+  const { view, sock } = mountSocketApp(undefined, initFrame([WORKSPACE]));
+  const row = view.container.querySelector<HTMLElement>(".input-row")!;
   const composer = within(row);
   const trigger = composer.getByRole("button", { name: "Stop running agents (2)" });
   expect(row.querySelectorAll(".btn-abort")).toHaveLength(1);
@@ -117,22 +111,6 @@ it("opens on desktop hover, bridges the gap to actions, and supports click and E
     vi.mocked(recordTelemetry).mock.calls.filter(([action]) => action === "chat.stop"),
   ).toEqual([["chat.stop"]]);
 });
-
-async function tap(el: Element) {
-  const { x, y, width, height } = el.getBoundingClientRect();
-  // The runner scales the test iframe to fit; CDP uses the outer viewport.
-  const frame = window.frameElement!.getBoundingClientRect();
-  await cdp().send("Input.dispatchTouchEvent", {
-    type: "touchStart",
-    touchPoints: [
-      {
-        x: frame.x + ((x + width / 2) * frame.width) / innerWidth,
-        y: frame.y + ((y + height / 2) * frame.height) / innerHeight,
-      },
-    ],
-  });
-  await cdp().send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
-}
 
 it("fits at 390×844 and toggles, dismisses and stops a turn using real touch input", async () => {
   touch = true;

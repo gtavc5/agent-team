@@ -78,13 +78,7 @@ export class IssueBoard {
       (!f.tag || at.issue.tags.includes(f.tag)) &&
       (!f.objective || linkedObjectives(at).includes(f.objective)) &&
       (!q || `${at.issue.id}\n${at.issue.text}`.toLowerCase().includes(q));
-    const all = [...locate(modules).byId.values()];
-    const out: string[] = [
-      summary(
-        all.map((x) => x.issue),
-        entries,
-      ),
-    ];
+    const out = [summary(entries)];
     let shown = 0;
     let cut = 0;
     let size = 0;
@@ -103,29 +97,22 @@ export class IssueBoard {
     };
     for (const m of modules) {
       if (f.module && m.id !== f.module) continue;
-      const parts: Array<{ group?: IssueGroup; items: Located[] }> = [
-        { items: m.issues.map((issue) => ({ issue, module: m })) },
-        ...m.groups.map((group) => ({
-          group,
-          items: group.issues.map((issue) => ({ issue, module: m, group })),
-        })),
-      ];
-      const kept = parts.map((p) => ({ ...p, items: p.items.filter(keep) }));
-      if (kept.every((p) => p.items.length === 0)) continue;
-      put(`\n## ${m.id} — ${m.title}`, false);
-      for (const { group, items } of kept) {
-        if (items.length === 0) continue;
+      let headed = false;
+      for (const part of [m, ...m.groups]) {
+        const group = part === m ? undefined : part;
+        const items = part.issues.filter((issue) => keep({ issue, module: m, group }));
+        if (!items.length) continue;
+        if (!headed) put(`\n## ${m.id} — ${m.title}`, false);
+        headed = true;
         if (group) {
           const notes = group.notes ? ` — ${oneLine(group.notes, 200)}` : "";
-          put(`### ${m.id}/${group.id} ${group.title}${notes}`, false);
+          put(`### ${issuePath(m, group)} ${group.title}${notes}`, false);
         }
-        for (const at of items) put(issueLine(at.issue), true);
+        for (const issue of items) put(issueLine(issue), true);
         shown += items.length;
       }
     }
-    for (const b of entries.filter((m) => "error" in m)) {
-      out.push(`- ${b.id}.toml UNREADABLE: ${"error" in b ? b.error : ""}`);
-    }
+    for (const b of entries) if ("error" in b) out.push(`- ${b.id}.toml UNREADABLE: ${b.error}`);
     if (shown === 0) out.push(`(no ${states.join(" or ")} issues match)`);
     if (cut) out.push(`(${cut} more not shown: narrow it by module, tag or query)`);
     return out.join("\n");
@@ -136,10 +123,12 @@ export class IssueBoard {
   // A broken file does not keep the others from being read.
   read(id?: string, moduleId?: string, groupId?: string, age = (_: Issue) => ""): string {
     const entries = this.store.list();
-    const modules = entries.filter((m): m is IssueModule => !("error" in m));
     if (id) {
-      const broken = entries.filter((m) => "error" in m).map((m) => `${m.id}.toml`);
-      const at = this.find(modules, id, broken);
+      const at = requireIssue(
+        locate(entries),
+        id,
+        entries.filter((m) => "error" in m),
+      );
       const objectives = new Map(this.objectives().map((o) => [o.id, o]));
       const ref = (oid: string) => {
         const o = objectives.get(oid);
@@ -151,7 +140,7 @@ export class IssueBoard {
         ? `${at.module.id}/${at.group.id} — ${at.module.title} › ${at.group.title}`
         : `${at.module.id} — ${at.module.title}`;
       return [
-        `${at.issue.id} [${flags(at.issue).join(", ") || "open"}]`,
+        issueHeading(at.issue),
         `in ${where}`,
         ...(at.group?.notes ? [`group notes: ${at.group.notes}`] : []),
         `objectives: ${linkedObjectives(at).map(ref).join("; ") || "none"}`,
@@ -164,19 +153,13 @@ export class IssueBoard {
     const m = this.module(entries, moduleId);
     const group = groupId === undefined ? undefined : this.group(m, groupId);
     const out = [`# ${m.id} — ${m.title}`];
-    if (m.objectives.length) out.push(`objectives: ${m.objectives.join(", ")}`);
-    if (m.notes && !group) out.push("", m.notes);
-    const full = (x: Issue) => [
-      "",
-      `## ${x.id} [${flags(x).join(", ") || "open"}]${age(x) ? ` — written ${age(x)}` : ""}`,
-      x.text,
-    ];
-    if (!group) for (const x of m.issues) out.push(...full(x));
-    for (const g of group ? [group] : m.groups) {
-      out.push("", `# ${m.id}/${g.id} ${g.title}`);
-      if (g.objectives.length) out.push(`objectives: ${g.objectives.join(", ")}`);
-      if (g.notes) out.push("", g.notes);
-      for (const x of g.issues) out.push(...full(x));
+    for (const part of group ? [m, group] : [m, ...m.groups]) {
+      if (part !== m) out.push("", `# ${issuePath(m, part)} ${part.title}`);
+      if (part.objectives.length) out.push(`objectives: ${part.objectives.join(", ")}`);
+      if (part === m && group) continue;
+      if (part.notes) out.push("", part.notes);
+      for (const x of part.issues)
+        out.push("", `## ${issueHeading(x)}${age(x) ? ` — written ${age(x)}` : ""}`, x.text);
     }
     const text = out.join("\n");
     return text.length > OUTPUT_CAP
@@ -218,11 +201,8 @@ export class IssueBoard {
           if (!known.has(o)) unknown.add(o);
         }
         const all = [...modules.values()];
-        const { byId, twice } = locate(all);
-        if (p.id !== undefined && twice.has(p.id)) {
-          throw new Error(`${p.id} is in more than one place; fix the files by hand`);
-        }
-        const at = p.id === undefined ? undefined : byId.get(p.id);
+        const index = locate(all);
+        const at = p.id === undefined ? undefined : findIssue(index, p.id);
         // Text sent back as it is is not new: neither refused nor dated anew.
         if (p.text !== at?.issue.text) {
           checkLength(
@@ -232,62 +212,44 @@ export class IssueBoard {
             "what goes wrong, how common, where in the code and how to fix it, as it is now",
           );
         }
-        if (!at) {
-          if (!p.module) throw new Error("a new issue needs a module");
-          if (!p.text) throw new Error("a new issue needs its text");
-          const m = this.module(all, p.module);
-          const group = p.group ? this.group(m, p.group) : undefined;
-          const issue: Issue = {
-            id: p.id ?? this.store.allocate([...byId.keys(), ...named]),
-            state: p.state ?? "open",
-            ...(p.evidence && { evidence: p.evidence }),
-            tags: unique(p.tags ?? []),
-            text: p.text,
-            ...written,
-            objectives: unique(p.objectives ?? []),
-          };
-          (group ?? m).issues.push(issue);
-          touched.add(m.id);
-          kept.push(issue.id);
-          out.push(`Created ${issue.id} in ${m.id}${group ? `/${group.id}` : ""}.`);
-          continue;
-        }
+        if (!at && !p.module) throw new Error("a new issue needs a module");
+        if (!at && !p.text) throw new Error("a new issue needs its text");
+        const target = p.module === undefined ? at!.module : this.module(all, p.module);
+        const targetGroup = p.group
+          ? this.group(target, p.group)
+          : p.group === undefined && at?.module.id === target.id
+            ? at?.group
+            : undefined;
         const issue: Issue = {
-          ...at.issue,
-          ...(p.state !== undefined && { state: p.state }),
-          ...(p.tags !== undefined && { tags: unique(p.tags) }),
-          ...(p.objectives !== undefined && { objectives: unique(p.objectives) }),
+          ...at?.issue,
+          id: p.id ?? this.store.allocate([...index.byId.keys(), ...named]),
+          state: p.state ?? at?.issue.state ?? "open",
+          text: p.text ?? at!.issue.text,
+          tags: p.tags === undefined ? (at?.issue.tags ?? []) : unique(p.tags),
+          objectives:
+            p.objectives === undefined ? (at?.issue.objectives ?? []) : unique(p.objectives),
         };
-        if (p.text !== undefined && p.text !== at.issue.text) {
+        if (p.text !== undefined && p.text !== at?.issue.text) {
           delete issue.commit;
           Object.assign(issue, { text: p.text, ...written });
         }
         if (p.evidence === "") delete issue.evidence;
         else if (p.evidence !== undefined) issue.evidence = p.evidence;
-        const target = p.module === undefined ? at.module : this.module(all, p.module);
-        const targetGroup =
-          p.group === undefined
-            ? p.module === undefined || p.module === at.module.id
-              ? at.group
-              : undefined
-            : p.group === ""
-              ? undefined
-              : this.group(target, p.group);
-        // Edited where it is, it keeps its place; moved, it goes last.
-        const from = at.group ?? at.module;
         const to = targetGroup ?? target;
-        const index = from.issues.indexOf(at.issue);
-        if (to === from) {
-          from.issues[index] = issue;
-        } else {
-          from.issues.splice(index, 1);
-          to.issues.push(issue);
-        }
-        touched.add(at.module.id);
+        const from = at && (at.group ?? at.module);
+        // Edited where it is, it keeps its place; moved, it goes last.
+        if (from && at) {
+          from.issues.splice(from.issues.indexOf(at.issue), 1, ...(from === to ? [issue] : []));
+          touched.add(at.module.id);
+        } else kept.push(issue.id);
+        if (from !== to) to.issues.push(issue);
         touched.add(target.id);
-        const moved =
-          to !== from ? ` Moved to ${target.id}${targetGroup ? `/${targetGroup.id}` : ""}.` : "";
-        out.push(`Updated ${issue.id}.${moved}`);
+        const destination = issuePath(target, targetGroup);
+        out.push(
+          at
+            ? `Updated ${issue.id}.${from === to ? "" : ` Moved to ${destination}.`}`
+            : `Created ${issue.id} in ${destination}.`,
+        );
       } catch (e) {
         throw new Error(`${where}${e instanceof Error ? e.message : String(e)}`);
       }
@@ -306,8 +268,8 @@ export class IssueBoard {
       throw new Error("Say what fixed them (a PR, a commit), or why they no longer hold");
     }
     const modules = new Map(this.modules().map((m) => [m.id, structuredClone(m)]));
-    const all = [...modules.values()];
-    const found = [...new Set(ids)].map((id) => this.find(all, id));
+    const index = locate([...modules.values()]);
+    const found = [...new Set(ids)].map((id) => requireIssue(index, id));
     const touched = new Set<string>();
     for (const at of found) {
       const from = at.group ?? at.module;
@@ -320,7 +282,7 @@ export class IssueBoard {
       `Closed ${found.map((x) => x.issue.id).join(", ")}: ${fixedBy.trim()}.`,
       ...found.flatMap((at) => [
         "",
-        `${at.issue.id} [${flags(at.issue).join(", ") || "open"}] in ${at.module.id}${at.group ? `/${at.group.id}` : ""}`,
+        `${issueHeading(at.issue)} in ${issuePath(at.module, at.group)}`,
         at.issue.text,
       ]),
     ].join("\n");
@@ -331,64 +293,42 @@ export class IssueBoard {
     for (const o of p.objectives ?? []) checkId(o);
     if (p.title === "") throw new Error("title cannot be empty");
     const current = this.store.get(p.module);
-    if (p.group === undefined) {
-      if (p.remove) {
-        if (!current) throw new Error(`No module ${p.module}`);
-        const left =
-          current.issues.length + current.groups.reduce((n, g) => n + g.issues.length, 0);
-        if (left) throw new Error(`${p.module} still has ${left} issues; close or move them first`);
-        this.store.remove(p.module);
-        return `Removed module ${p.module}.`;
+    const groupId = p.group;
+    if (groupId !== undefined) {
+      if (!current) throw new Error(`No module ${p.module}: create it first (no group)`);
+      if (!GROUP_PATTERN.test(groupId)) {
+        throw new Error(`Bad group "${groupId}": use lowercase letters, digits, . and -`);
       }
-      if (!current && !p.title) throw new Error(`${p.module} does not exist yet: give it a title`);
-      const next: IssueModule = {
-        ...(current ?? {
-          id: p.module,
-          title: "",
-          objectives: [],
-          issues: [],
-          groups: [],
-          updatedAt: 0,
-        }),
-        ...(p.title !== undefined && { title: p.title }),
-        ...(p.objectives !== undefined && { objectives: unique(p.objectives) }),
-        updatedAt: Date.now(),
-      };
-      if (p.notes === "") delete next.notes;
-      else if (p.notes !== undefined) next.notes = p.notes;
-      this.store.write(next);
-      return `${current ? "Updated" : "Created"} module ${p.module}.`;
     }
-    if (!current) throw new Error(`No module ${p.module}: create it first (no group)`);
-    if (!GROUP_PATTERN.test(p.group)) {
-      throw new Error(`Bad group "${p.group}": use lowercase letters, digits, . and -`);
-    }
-    const m = structuredClone(current);
-    const at = m.groups.findIndex((g) => g.id === p.group);
+    const key = groupId === undefined ? p.module : `${p.module}/${groupId}`;
+    const entry = groupId === undefined ? current : current?.groups.find((g) => g.id === groupId);
     if (p.remove) {
-      if (at < 0) throw new Error(`No group ${p.group} in ${p.module}`);
-      const left = m.groups[at].issues.length;
-      if (left)
+      if (!entry)
         throw new Error(
-          `${p.module}/${p.group} still has ${left} issues; close or move them first`,
+          groupId === undefined ? `No module ${p.module}` : `No group ${groupId} in ${p.module}`,
         );
-      m.groups.splice(at, 1);
-      this.store.write({ ...m, updatedAt: Date.now() });
-      return `Removed group ${p.module}/${p.group}.`;
+      const left = groupId === undefined ? issuesOf(current!).length : entry.issues.length;
+      if (left) throw new Error(`${key} still has ${left} issues; close or move them first`);
+    } else if (!entry && !p.title) {
+      throw new Error(`${key} does not exist yet: give it a title`);
     }
-    if (at < 0 && !p.title)
-      throw new Error(`${p.module}/${p.group} does not exist yet: give it a title`);
-    const g: IssueGroup = {
-      ...(at < 0 ? { id: p.group, title: "", objectives: [], issues: [] } : m.groups[at]),
-      ...(p.title !== undefined && { title: p.title }),
-      ...(p.objectives !== undefined && { objectives: unique(p.objectives) }),
-    };
-    if (p.notes === "") delete g.notes;
-    else if (p.notes !== undefined) g.notes = p.notes;
-    if (at < 0) m.groups.push(g);
-    else m.groups[at] = g;
-    this.store.write({ ...m, updatedAt: Date.now() });
-    return `${at < 0 ? "Created" : "Updated"} group ${p.module}/${p.group}.`;
+    if (groupId === undefined) {
+      if (p.remove) this.store.remove(p.module);
+      else
+        this.store.write({
+          ...patchGroup(current ?? { ...emptyGroup(p.module), groups: [], updatedAt: 0 }, p),
+          updatedAt: Date.now(),
+        });
+    } else {
+      const module = current!;
+      const groups = p.remove
+        ? module.groups.filter((g) => g !== entry)
+        : entry
+          ? module.groups.map((g) => (g === entry ? patchGroup(g, p) : g))
+          : [...module.groups, patchGroup(emptyGroup(groupId), p)];
+      this.store.write({ ...module, groups, updatedAt: Date.now() });
+    }
+    return `${p.remove ? "Removed" : entry ? "Updated" : "Created"} ${groupId === undefined ? "module" : "group"} ${key}.`;
   }
 
   // Takes a deleted objective out of every link to it, an issue's, a
@@ -396,21 +336,17 @@ export class IssueBoard {
   // many links went.
   unlink(objectiveId: string): number {
     let gone = 0;
-    const drop = (x: { objectives: string[] }): boolean => {
-      const kept = x.objectives.filter((o) => o !== objectiveId);
-      gone += x.objectives.length - kept.length;
-      if (kept.length === x.objectives.length) return false;
-      x.objectives = kept;
-      return true;
-    };
     const touched: IssueModule[] = [];
     for (const entry of this.store.list()) {
       if ("error" in entry) continue;
       const m = structuredClone(entry);
-      const changed = [m, ...m.issues, ...m.groups, ...m.groups.flatMap((g) => g.issues)]
-        .map(drop)
-        .some(Boolean);
-      if (changed) touched.push({ ...m, updatedAt: Date.now() });
+      const before = gone;
+      for (const x of [m, ...m.groups, ...issuesOf(m)]) {
+        const kept = x.objectives.filter((o) => o !== objectiveId);
+        gone += x.objectives.length - kept.length;
+        x.objectives = kept;
+      }
+      if (gone !== before) touched.push({ ...m, updatedAt: Date.now() });
     }
     if (touched.length) this.store.writeAll(touched);
     return gone;
@@ -433,12 +369,7 @@ export class IssueBoard {
   // One line for project_status.
   summary(): string {
     const entries = this.store.list();
-    if (entries.length === 0) return "(none)";
-    const modules = entries.filter((m): m is IssueModule => !("error" in m));
-    return summary(
-      [...locate(modules).byId.values()].map((x) => x.issue),
-      entries,
-    );
+    return entries.length ? summary(entries) : "(none)";
   }
 
   private modules(): IssueModule[] {
@@ -476,17 +407,6 @@ export class IssueBoard {
     return g;
   }
 
-  private find(modules: IssueModule[], id: string, broken: string[] = []): Located {
-    const { byId, twice } = locate(modules);
-    if (twice.has(id)) throw new Error(`${id} is in more than one place; fix the files by hand`);
-    const at = byId.get(id);
-    if (!at) {
-      const maybe = broken.length ? ` (${broken.join(", ")} cannot be read and may hold it)` : "";
-      throw new Error(`No issue ${id}${maybe}`);
-    }
-    return at;
-  }
-
   // With `before`, what moved between modules is written in two steps:
   // every module with the issues it gained and still those it gave up, then
   // the ones that gave some up. A write that fails at any point leaves an
@@ -497,44 +417,81 @@ export class IssueBoard {
     before?: Map<string, IssueModule>,
   ): void {
     const now = Date.now();
-    const ids = (m: IssueModule) => new Set(issuesOf(m).map((x) => x.id));
-    const gaveUp = new Map<string, Issue[]>();
-    for (const id of touched) {
-      const old = before?.get(id);
-      const kept = ids(modules.get(id)!);
-      const gone = old ? issuesOf(old).filter((x) => !kept.has(x.id)) : [];
-      if (gone.length) gaveUp.set(id, gone);
-    }
-    const final = (id: string) => ({ ...modules.get(id)!, updatedAt: now });
-    if (gaveUp.size) {
-      this.store.writeAll(
-        [...touched].map((id) => {
-          const m = final(id);
-          return { ...m, issues: [...m.issues, ...(gaveUp.get(id) ?? [])] };
-        }),
-      );
-      this.store.writeAll([...gaveUp.keys()].map(final));
-      return;
-    }
-    this.store.writeAll([...touched].map(final));
+    const final = [...touched].map((id) => ({ ...modules.get(id)!, updatedAt: now }));
+    const gaveUp: IssueModule[] = [];
+    const first = final.map((m) => {
+      const old = before?.get(m.id);
+      if (!old) return m;
+      const kept = new Set(issuesOf(m).map((x) => x.id));
+      const gone = issuesOf(old).filter((x) => !kept.has(x.id));
+      if (!gone.length) return m;
+      gaveUp.push(m);
+      return { ...m, issues: [...m.issues, ...gone] };
+    });
+    this.store.writeAll(first);
+    if (gaveUp.length) this.store.writeAll(gaveUp);
   }
 }
 
-function issuesOf(m: IssueModule): Issue[] {
+function findIssue({ byId, twice }: ReturnType<typeof locate>, id: string): Located | undefined {
+  if (twice.has(id)) throw new Error(`${id} is in more than one place; fix the files by hand`);
+  return byId.get(id);
+}
+
+function requireIssue(
+  index: ReturnType<typeof locate>,
+  id: string,
+  broken: ModuleEntry[] = [],
+): Located {
+  const at = findIssue(index, id);
+  if (at) return at;
+  const files = broken.map((b) => `${b.id}.toml`).join(", ");
+  throw new Error(`No issue ${id}${files ? ` (${files} cannot be read and may hold it)` : ""}`);
+}
+
+function emptyGroup(id: string): IssueGroup {
+  return { id, title: "", objectives: [], issues: [] };
+}
+
+function patchGroup<T extends IssueGroup>(current: T, p: GroupPatch): T {
+  const next = {
+    ...current,
+    ...(p.title !== undefined && { title: p.title }),
+    ...(p.objectives !== undefined && { objectives: unique(p.objectives) }),
+  };
+  if (p.notes === "") delete next.notes;
+  else if (p.notes !== undefined) next.notes = p.notes;
+  return next;
+}
+
+function issuePath(m: IssueModule, g?: IssueGroup): string {
+  return g ? `${m.id}/${g.id}` : m.id;
+}
+
+export function issuesOf(m: IssueModule): Issue[] {
   return [...m.issues, ...m.groups.flatMap((g) => g.issues)];
 }
 
-function flags(x: Issue): string[] {
-  return [x.state !== "open" ? x.state : "", x.evidence ?? "", ...x.tags].filter(Boolean);
+function flags(x: Issue, includeTags = true): string[] {
+  return [
+    x.state !== "open" ? x.state : "",
+    x.evidence ?? "",
+    ...(includeTags ? x.tags : []),
+  ].filter(Boolean);
 }
 
-function issueLine(x: Issue): string {
-  const f = flags(x);
+function issueHeading(x: Issue): string {
+  return `${x.id} [${flags(x).join(", ") || "open"}]`;
+}
+
+export function issueLine(x: Issue, includeTags = true): string {
+  const f = flags(x, includeTags);
   return `- ${x.id}${f.length ? ` [${f.join(", ")}]` : ""} ${oneLine(x.text, LINE_TEXT)}`;
 }
 
-function summary(issues: Issue[], entries: ModuleEntry[]): string {
-  const n = (s: IssueState) => issues.filter((x) => x.state === s).length;
+function summary(entries: ModuleEntry[]): string {
+  const issues = [...locate(entries).byId.values()];
+  const n = (s: IssueState) => issues.filter(({ issue }) => issue.state === s).length;
   const modules = entries.filter((m) => !("error" in m)).length;
   const broken = entries.length - modules;
   return (

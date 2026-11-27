@@ -92,19 +92,7 @@ export function extractScenarioWidgets(sessions, snap, versions) {
         widgetStates.add(run.state);
         // The scenario defines all labels, kinds, IDs and model values below.
         function node(n) {
-          const {
-            id,
-            kind,
-            label,
-            state,
-            startedAt,
-            updatedAt,
-            endedAt,
-            children,
-            agent,
-            model,
-            activity,
-          } = n;
+          const { id, kind, label, state, children, agent, model, activity } = n;
           if (
             !(
               (id === runId && kind === "workflow") ||
@@ -128,9 +116,9 @@ export function extractScenarioWidgets(sessions, snap, versions) {
             kind,
             label: slots.get(label) ?? label,
             state,
-            startedAt: number(startedAt),
-            updatedAt: number(updatedAt),
-            endedAt: number(endedAt),
+            ...Object.fromEntries(
+              ["startedAt", "updatedAt", "endedAt"].map((key) => [key, number(n[key])]),
+            ),
             activity: activity && {
               turnCount: number(activity.turnCount),
               lastActivityAt: number(activity.lastActivityAt),

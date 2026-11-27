@@ -5,6 +5,7 @@ import { ensurePrivateDir } from "../storage/layout";
 import TOML from "@iarna/toml";
 import { tomlString } from "./objectives";
 import { DirWatcher, filesSignature } from "./watch";
+import { listCachedProjectFiles } from "./store";
 
 // A project's known defects, apart from the objectives: one TOML file per
 // module under <dir>/<module>.toml, laid out as it reads, the module's title
@@ -98,37 +99,18 @@ export class IssueStore {
   // Every module file, parsed; unreadable ones as BrokenModule. Never throws
   // for what is on disk.
   list(): ModuleEntry[] {
-    const out: ModuleEntry[] = [];
-    const present = new Set<string>();
-    for (const { file, id, dir } of this.files()) {
-      if (dir) {
-        out.push({ id, error: "a directory: module files go right in issues/" });
-        continue;
-      }
-      let key: string;
-      try {
-        const st = fs.statSync(file);
-        if (!st.isFile()) continue;
-        key = `${st.ino}:${st.size}:${st.mtimeMs}`;
-      } catch {
-        continue;
-      }
-      present.add(file);
-      if (!MODULE_PATTERN.test(id)) {
-        out.push({ id, error: "bad file name: use lowercase letters, digits and -" });
-        continue;
-      }
-      const cached = this.cache.get(file);
-      if (cached?.key === key) {
-        out.push(cached.value);
-        continue;
-      }
-      const value = this.read(file, id);
-      this.cache.set(file, { key, value });
-      out.push(value);
-    }
-    for (const file of this.cache.keys()) if (!present.has(file)) this.cache.delete(file);
-    return out.sort((a, b) => a.id.localeCompare(b.id));
+    return listCachedProjectFiles(
+      this.cache,
+      this.files().map(({ file, id, dir }) => ({
+        file,
+        ...(dir
+          ? { before: { id, error: "a directory: module files go right in issues/" } }
+          : !MODULE_PATTERN.test(id)
+            ? { invalid: { id, error: "bad file name: use lowercase letters, digits and -" } }
+            : {}),
+        read: () => this.read(file, id),
+      })),
+    );
   }
 
   // How many module files there are and their bytes.
@@ -311,21 +293,21 @@ function fields(raw: Raw, allowed: Set<string>, where: string) {
     if (typeof v !== "string") throw new Error(`${where}${key} must be a string`);
     return v;
   };
-  const strings = (key: string): string[] => {
+  const list = (key: string, kind: "strings" | "tables"): unknown[] => {
     const v = raw[key] ?? [];
-    if (!Array.isArray(v) || !v.every((x): x is string => typeof x === "string")) {
-      throw new Error(`${where}${key} must be a list of strings`);
-    }
-    return v;
+    const valid =
+      Array.isArray(v) &&
+      v.every((x) =>
+        kind === "strings" ? typeof x === "string" : typeof x === "object" && x !== null,
+      );
+    if (!valid) throw new Error(`${where}${key} must be a list of ${kind}`);
+    return v as unknown[];
   };
-  const tables = (key: string): Raw[] => {
-    const v = raw[key] ?? [];
-    if (!Array.isArray(v) || !v.every((x) => typeof x === "object" && x !== null)) {
-      throw new Error(`${where}${key} must be a list of tables`);
-    }
-    return v as Raw[];
+  return {
+    str,
+    strings: (key: string) => list(key, "strings") as string[],
+    tables: (key: string) => list(key, "tables") as Raw[],
   };
-  return { str, strings, tables };
 }
 
 function parseIssue(raw: Raw, where: string): Issue {

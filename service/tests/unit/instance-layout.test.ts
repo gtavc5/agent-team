@@ -1,13 +1,13 @@
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { createECDH, createHash } from "node:crypto";
+import { createECDH } from "node:crypto";
 import { once } from "node:events";
 import * as fs from "node:fs";
 import { createServer } from "node:http";
-import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
-import { basename, join, relative, resolve, sep } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import WebSocket from "ws";
 import { waitForState } from "../e2e/pilot-assertions";
@@ -15,17 +15,26 @@ import { lifecycleWriter } from "../../src/usage/lifecycle";
 import { recordJourney } from "../../src/usage/ledger";
 import { saveCachedCommands } from "../../src/workspace/state";
 import { closeLoopback, listenOnLoopback } from "./helpers/http-test-scenarios";
+import { checkoutGitEnv } from "./helpers/checkout-git";
+import { inventory, migrateArgs, modeOf, read, seedFile } from "./helpers/migrate-instance";
+import { watchClient } from "./helpers/seeded-server";
+// @ts-expect-error The standalone deploy controller is plain JavaScript.
+import { controlRequest as request } from "../../../scripts/deploy-controller.mjs";
+const controlRequest = request as (
+  base: string,
+  command: { cmd: "status" },
+  timeout: number,
+) => Promise<unknown>;
 
+const containing = (fields: object) =>
+  expect.objectContaining(fields) as { asymmetricMatch(item: unknown): boolean };
 const windows = process.platform === "win32";
 const model = "openai-codex/gpt-6.2-astra";
-const serverArgs = [
-  "--import",
-  join(__dirname, "fixtures/foreground-preload.mjs"),
-  "dist/server.js",
-];
-const read = (file: string) => fs.readFileSync(file, "utf8");
+const preload = pathToFileURL(join(__dirname, "fixtures/foreground-preload.mjs")).href;
+const serverArgs = ["--import", preload, "dist/server.js"];
 const jsonFile = (file: string): unknown => JSON.parse(read(file));
-const sqliteFiles = (file: string) => [file, `${file}-wal`, `${file}-shm`];
+const sidecars = (file: string) => [`${file}-wal`, `${file}-shm`];
+const sqliteFiles = (file: string) => [file, ...sidecars(file)];
 let scratch: string;
 
 beforeAll(() => {
@@ -42,31 +51,21 @@ afterAll(() => fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5 
 function sandbox(name: string) {
   const home = join(scratch, `${name}-home`);
   const repo = join(scratch, name);
-  fs.mkdirSync(home);
-  fs.mkdirSync(repo);
+  for (const dir of [home, repo]) fs.mkdirSync(dir);
+  const userDirs = ["LOCALAPPDATA", "APPDATA", "TMPDIR", "TEMP", "TMP"];
+  const xdg = ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"];
   const env: NodeJS.ProcessEnv = {
-    PATH: process.env.PATH,
-    SystemRoot: process.env.SystemRoot,
-    HOME: home,
-    USERPROFILE: home,
-    LOCALAPPDATA: home,
-    APPDATA: home,
-    XDG_CONFIG_HOME: home,
-    XDG_DATA_HOME: home,
-    XDG_CACHE_HOME: home,
-    TMPDIR: home,
-    TEMP: home,
-    TMP: home,
-    GIT_CONFIG_NOSYSTEM: "1",
-    GIT_CONFIG_GLOBAL: join(home, "gitconfig"),
+    ...checkoutGitEnv(home),
+    ...Object.fromEntries([...userDirs, ...xdg].map((key) => [key, home])),
     AGENT_TEAM_HOST: "127.0.0.1",
     AGENT_TEAM_PORT: "0",
     YAAT_PI_BIN: process.execPath,
     VITEST: "1", // The real Codex transport refuses to run under Vitest.
   };
-  execFileSync("git", ["init", "--quiet", "--template="], { cwd: repo, env });
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, env });
+  git("init", "--quiet", "--template=");
   fs.writeFileSync(join(repo, "tracked.txt"), "workspace content\n");
-  execFileSync("git", ["add", "tracked.txt"], { cwd: repo, env });
+  git("add", "tracked.txt");
   fs.cpSync(join(scratch, "dist"), join(repo, "dist"), { recursive: true });
   return { home, repo, env };
 }
@@ -75,20 +74,10 @@ function instanceDir(mode: string, repo: string, env: NodeJS.ProcessEnv) {
   return mode === "explicit" ? (env.AGENT_TEAM_BASE_DIR = `${repo} instance`) : join(repo, ".yaat");
 }
 
-function inventory(root: string, excludeInstance = false) {
-  const entries: Record<string, string> = {};
-  for (const entry of fs.readdirSync(root, { recursive: true, withFileTypes: true })) {
-    const file = join(entry.parentPath, entry.name);
-    const key = relative(root, file).split(sep).join("/");
-    if (excludeInstance && (key === ".yaat" || key.startsWith(".yaat/"))) continue;
-    const content = entry.isFile()
-      ? createHash("sha256").update(fs.readFileSync(file)).digest("hex")
-      : entry.isSymbolicLink()
-        ? fs.readlinkSync(file)
-        : "";
-    entries[key] = `${fs.lstatSync(file).mode}:${content}`;
-  }
-  return entries;
+function onlyEntry(dir: string) {
+  const files = fs.readdirSync(dir);
+  expect(files, dir).toHaveLength(1);
+  return files[0];
 }
 
 function privateTree(root: string) {
@@ -106,20 +95,6 @@ function dbCount(file: string, table: "observations" | "lifecycle") {
   return Number(db.prepare(`SELECT count(*) AS n FROM ${table}`).get()?.n);
 }
 
-async function controlStatus(file: string): Promise<unknown> {
-  const socket = createConnection(file);
-  socket.setTimeout(3000, () => socket.destroy(new Error("Deploy control timed out")));
-  try {
-    await once(socket, "connect");
-    socket.write('{"cmd":"status"}\n');
-    let response = "";
-    for await (const chunk of socket.setEncoding("utf8")) response += chunk;
-    return JSON.parse(response);
-  } finally {
-    socket.destroy();
-  }
-}
-
 it.each(["foreground", "explicit"])(
   "confines all instance writers in %s mode",
   async (mode) => {
@@ -127,6 +102,7 @@ it.each(["foreground", "explicit"])(
     const before = inventory(repo);
     const rootsBefore = fs.readdirSync(repo).sort();
     const base = instanceDir(mode, repo, env);
+    const at = (...parts: string[]) => join(base, ...parts);
     env.YAAT_TEST_INSTANCE = base;
     const installed = mode === "explicit" && !windows;
     if (installed)
@@ -134,15 +110,11 @@ it.each(["foreground", "explicit"])(
     const upstream = createServer((_req, res) => res.end("{}"));
     const upstreamPort = await listenOnLoopback(upstream);
     fs.mkdirSync(base, { mode: 0o755 });
-    fs.writeFileSync(
-      join(base, "config.toml"),
+    seedFile(
+      at("config.toml"),
       `[pi]\noffline = true\n[pi.acp.proxy]\nupstream_url = "http://127.0.0.1:${upstreamPort}"\nport = 0\n[telemetry]\nenabled = true\n[workspace]\narchive_after_days = 0\n`,
-      { mode: 0o644 },
     );
-    const child = spawn(process.execPath, serverArgs, {
-      cwd: repo,
-      env,
-    });
+    const child = spawn(process.execPath, serverArgs, { cwd: repo, env });
     const done = once(child, "close");
     void done.catch(() => {});
     let output = "";
@@ -153,145 +125,100 @@ it.each(["foreground", "explicit"])(
     let ws: WebSocket | undefined;
     let successful = false;
     try {
-      const ready = await waitForState(
-        "foreground http listener",
-        () => ({ output, match: /listening on (http:\/\/127\.0\.0\.1:\d+)/.exec(output) }),
-        ({ match }) => Boolean(match),
-      );
-      const origin = ready.match![1];
+      const listener = () => /listening on (http:\/\/127\.0\.0\.1:\d+)/.exec(output)?.[1];
+      const origin = (await waitForState("foreground http listener", listener, Boolean))!;
       async function api(path: string, status: number, init?: RequestInit) {
         const response = await fetch(origin + path, { ...init, signal: AbortSignal.timeout(3000) });
         const text = await response.text();
         expect(response.status, `${path}: ${text}`).toBe(status);
         return text ? (JSON.parse(text) as unknown) : undefined;
       }
-      const json = (body: unknown): RequestInit => ({
-        method: "POST",
-        headers: { origin, "content-type": "application/json" },
-        body: JSON.stringify(body),
-      });
+      const post = (path: string, status: number, body: unknown) =>
+        api(path, status, {
+          method: "POST",
+          headers: { origin, "content-type": "application/json" },
+          body: JSON.stringify(body),
+        });
       const upload = (await api("/upload", 200, {
         method: "POST",
         headers: { "x-filename": "layout.png" },
         body: "offline bytes",
       })) as { url: string };
-      const debug = (await api("/debug/snapshot", 200, json({ offline: true }))) as {
-        path: string;
-      };
-      await api(
-        "/api/telemetry",
-        204,
-        json({
-          tab_run_id: "a".repeat(32),
-          events: [{ ts: Date.now(), layout: "wide", action: "chat.send", outcome: "trigger" }],
-        }),
-      );
+      const debug = (await post("/debug/snapshot", 200, { offline: true })) as { path: string };
+      await post("/api/telemetry", 204, {
+        tab_run_id: "a".repeat(32),
+        events: [{ ts: Date.now(), layout: "wide", action: "chat.send", outcome: "trigger" }],
+      });
       await api("/api/push/public-key", 200);
 
       ws = new WebSocket(origin.replace("http:", "ws:"));
       ws.on("error", (error) => {
         output += `WebSocket: ${error.message}\n`;
       });
-      const frames: Array<{
-        type: string;
-        workspace?: { id: string; name: string };
-        workspaceId?: string;
-        agent?: { id: string };
-        status?: string;
-        content?: string;
-      }> = [];
-      ws.on("message", (data: Buffer) =>
-        frames.push(JSON.parse(data.toString()) as (typeof frames)[number]),
-      );
-      const send = (message: object) => ws!.send(JSON.stringify(message));
-      const frame = async (
-        type: string,
-        match: (item: (typeof frames)[number]) => boolean = () => true,
-      ) => {
-        await waitForState(
+      const { frames, send } = await watchClient(ws, async (ready, label) => {
+        await waitForState(label, ready, Boolean);
+      });
+      const frame = async (type: string, fields = {}) => {
+        const expected = containing({ type, ...fields });
+        return (await waitForState(
           type,
-          () => frames.filter((item) => item.type === type || item.type === "error"),
-          (items) => items.some((item) => item.type === type && match(item)),
-        );
-        return frames.find((item) => item.type === type && match(item))!;
+          () => frames.find((item) => expected.asymmetricMatch(item)),
+          Boolean,
+        ))!;
       };
-      await frame("init");
-      send({ type: "create_workspace", name: "offline workspace", path: repo });
-      const workspaceId = (
-        await frame("workspace_created", (item) => item.workspace?.name === "offline workspace")
-      ).workspace!.id;
-      send({
-        type: "add_agent",
-        workspaceId,
-        name: "Offline Pi",
-        model,
-        avatar: "P",
-        color: "#112233",
-        effort: "high",
+      const name = "offline workspace";
+      send({ type: "create_workspace", name, path: repo });
+      const created = await frame("workspace_created", {
+        workspace: containing({ name }),
       });
-      const agentId = (await frame("agent_added", (item) => item.workspaceId === workspaceId))
-        .agent!.id;
-      send({ type: "open_workspace", workspaceId });
-      send({
-        type: "send_message",
-        workspaceId,
-        target: agentId,
-        content: "offline layout turn",
-        requestId: "layout",
-      });
+      const { id: workspaceId } = created.workspace as { id: string };
+      const action = (type: string, data = {}) => send({ type, workspaceId, ...data });
+      const display = { name: "Offline Pi", avatar: "P", color: "#112233" };
+      action("add_agent", { ...display, model, effort: "high" });
+      const { agent } = await frame("agent_added", { workspaceId });
+      const { id: target } = agent as { id: string };
+      action("open_workspace");
+      const content = "offline layout turn";
+      action("send_message", { target, content, requestId: "layout" });
       await frame("send_receipt");
-      await frame(
-        "message_done",
-        (item) =>
-          item.workspaceId === workspaceId && item.status === "done" && item.content === "xxxxx",
-      );
-      await frame("agent_idle", (item) => item.workspaceId === workspaceId);
+      await frame("message_done", { workspaceId, status: "done", content: "xxxxx" });
+      await frame("agent_idle", { workspaceId });
 
       await waitForState(
         "Pi produced a usage observation and lifecycle marks",
         () => ({
-          usage: dbCount(join(base, "state/usage.sqlite"), "observations"),
-          lifecycle: dbCount(join(base, "state/lifecycle.sqlite"), "lifecycle"),
+          usage: dbCount(at("state/usage.sqlite"), "observations"),
+          lifecycle: dbCount(at("state/lifecycle.sqlite"), "lifecycle"),
           output,
         }),
         ({ usage, lifecycle }) => usage > 0 && lifecycle > 0,
       );
-      const ecdh = createECDH("prime256v1");
-      const p256dh = ecdh.generateKeys().toString("base64url");
+      const p256dh = createECDH("prime256v1").generateKeys().toString("base64url");
       // Numeric public address bypasses DNS. Subscribe after the reply; unsubscribe
       // immediately to exercise both writes without ever attempting push delivery.
       const endpoint = "https://93.184.215.14/offline";
-      await api(
-        "/api/push/subscribe",
-        200,
-        json({ endpoint, keys: { p256dh, auth: Buffer.alloc(16).toString("base64url") } }),
-      );
-      const subscriptions = join(base, "state/push/subscriptions.json");
+      const keys = { p256dh, auth: Buffer.alloc(16).toString("base64url") };
+      await post("/api/push/subscribe", 200, { endpoint, keys });
+      const subscriptions = at("state/push/subscriptions.json");
       expect(jsonFile(subscriptions)).toMatchObject([{ endpoint }]);
-      await api("/api/push/unsubscribe", 200, json({ endpoint }));
+      await post("/api/push/unsubscribe", 200, { endpoint });
       expect(jsonFile(subscriptions)).toEqual([]);
 
-      const projects = fs.readdirSync(join(base, "projects"));
-      expect(projects).toHaveLength(1);
-      const [projectId] = projects;
-      expect(jsonFile(join(base, "projects", projectId, "project.json"))).toMatchObject({
-        id: projectId,
-      });
+      const projectId = onlyEntry(at("projects"));
+      expect(jsonFile(at("projects", projectId, "project.json"))).toMatchObject({ id: projectId });
       expect(await api(`/api/file?project=${projectId}&path=tracked.txt`, 200)).toMatchObject({
         content: "workspace content\n",
         ref: "tracked.txt",
       });
-      expect(read(join(base, "state/uploads", basename(upload.url)))).toBe("offline bytes");
-      expect(read(join(base, "logs/debug", basename(debug.path)))).toBe('{"offline":true}');
-      const nativeLogs = join(base, "logs/pi-sessions", workspaceId);
-      const sessions = fs.readdirSync(nativeLogs);
-      expect(sessions).toHaveLength(1);
-      const sessionFile = join(nativeLogs, sessions[0]);
-      expect(read(sessionFile)).toContain("offline layout turn");
+      expect(read(at("state/uploads", basename(upload.url)))).toBe("offline bytes");
+      expect(read(at("logs/debug", basename(debug.path)))).toBe('{"offline":true}');
+      const nativeLogs = at("logs/pi-sessions", workspaceId);
+      const sessionFile = join(nativeLogs, onlyEntry(nativeLogs));
+      expect(read(sessionFile)).toContain(content);
       if (!windows)
         await waitForState(
           "managed Pi log is chmodded after the native write",
-          () => fs.statSync(sessionFile).mode & 0o777,
+          () => modeOf(sessionFile),
           (mode) => mode === 0o600,
         );
       const files = [
@@ -308,30 +235,35 @@ it.each(["foreground", "explicit"])(
       ];
       await waitForState(
         "foreground writer artifacts",
-        () => files.filter((file) => !fs.existsSync(join(base, file))),
+        () => files.filter((file) => !fs.existsSync(at(file))),
         (missing) => missing.length === 0,
       );
-      for (const file of files) expect(fs.lstatSync(join(base, file)).isFile(), file).toBe(true);
+      for (const file of files) expect(fs.lstatSync(at(file)).isFile(), file).toBe(true);
       if (installed) {
-        const socket = join(base, "run/deploy.sock");
+        const socket = at("run/deploy.sock");
         await waitForState("deploy control socket", () => fs.existsSync(socket), Boolean);
         expect(fs.lstatSync(socket).isSocket()).toBe(true);
-        expect(await controlStatus(socket)).toMatchObject({
+        expect(await controlRequest(base, { cmd: "status" }, 3000)).toMatchObject({
           pid: child.pid,
           baseDir: base,
           releaseId: "legacy",
           sealed: false,
         });
       }
-      expect(fs.readdirSync(base).sort()).toEqual([
-        "cache",
-        "config.toml",
-        "logs",
-        "projects",
-        ...(installed ? ["run"] : []),
-        "state",
-      ]);
+      const roots = ["cache", "config.toml", "logs", "projects", "state"];
+      if (installed) roots.push("run");
+      expect(fs.readdirSync(base).sort()).toEqual(roots.sort());
       privateTree(base);
+      if (windows && mode === "foreground") {
+        const offline = fs.mkdtempSync(join(scratch, "offline-"));
+        const probe = spawnSync(process.execPath, migrateArgs(join(offline, "instance"), offline), {
+          encoding: "utf8",
+          timeout: 12_000,
+        });
+        expect(probe.status, probe.stderr).toBe(1);
+        expect(probe.stderr).toContain(`YAAT process ${child.pid} may be using this layout`);
+        expect(fs.readdirSync(offline)).toEqual([]);
+      }
       successful = true;
     } catch (cause) {
       throw new Error(`YAAT ${mode} child output:\n${output}`, { cause });
@@ -353,10 +285,10 @@ it.each(["foreground", "explicit"])(
     expect(fs.readdirSync(repo).sort()).toEqual(
       [...rootsBefore, ...(mode === "foreground" ? [".yaat"] : [])].sort(),
     );
-    expect(inventory(repo, mode === "foreground")).toEqual(before);
+    expect(inventory(repo, mode === "foreground" ? "outside-instance" : "repo")).toEqual(before);
     expect(fs.readdirSync(home)).toEqual([]);
   },
-  25_000,
+  windows ? 35_000 : 25_000,
 );
 
 it.each([
@@ -369,8 +301,7 @@ it.each([
   const { home, repo, env } = sandbox(`${mode}-${kind}`);
   const base = instanceDir(mode, repo, env);
   if (kind === "invalid") {
-    fs.mkdirSync(base);
-    fs.writeFileSync(join(base, "config.toml"), "[broken\n");
+    seedFile(join(base, "config.toml"), "[broken\n");
   } else if (kind === "legacy") {
     // A root-level file must not be accepted as implicit config.
     fs.writeFileSync(join(repo, "config.toml"), "[telemetry]\nenabled = true\n");
@@ -378,12 +309,8 @@ it.each([
   const instance = () => (fs.existsSync(base) ? inventory(base) : null);
   const before = inventory(repo);
   const baseBefore = instance();
-  const result = spawnSync(process.execPath, serverArgs, {
-    cwd: repo,
-    env,
-    encoding: "utf8",
-    timeout: 4_000,
-  });
+  const options = { cwd: repo, env, timeout: 4_000 };
+  const result = spawnSync(process.execPath, serverArgs, { ...options, encoding: "utf8" });
   expect(result.error).toBeUndefined();
   expect(result.status, `${result.stdout}\n${result.stderr}`).not.toBe(0);
   expect(result.stderr).toContain("config.toml");
@@ -431,17 +358,13 @@ it("keeps the command cache and both SQLite lock fallbacks in the instance", () 
     [`lifecycle-pending/${Buffer.from(workspaceId).toString("base64url")}`, { marker: "stepEnd" }],
   ] as const) {
     const dir = join(state, pending);
-    const files = fs.readdirSync(dir);
-    expect(files).toHaveLength(1);
-    expect(jsonFile(join(dir, files[0]))).toMatchObject(fact);
+    expect(jsonFile(join(dir, onlyEntry(dir)))).toMatchObject(fact);
   }
   expect(jsonFile(join(base, "cache/commands.json"))).toMatchObject({
     commands: [{ name: "fixture" }],
   });
-  for (const name of ["usage.sqlite", "lifecycle.sqlite"]) {
-    for (const suffix of ["-wal", "-shm"])
-      expect(fs.lstatSync(join(state, name + suffix)).isFile()).toBe(true);
-  }
+  for (const file of ["usage.sqlite", "lifecycle.sqlite"].flatMap(sidecars))
+    expect(fs.lstatSync(join(state, file)).isFile()).toBe(true);
   privateTree(base);
-  expect(inventory(repo, true)).toEqual(before);
+  expect(inventory(repo, "outside-instance")).toEqual(before);
 });

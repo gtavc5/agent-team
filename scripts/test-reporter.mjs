@@ -15,14 +15,8 @@ export function entryHint(tier, filter, options, env, fromSuite) {
     fromSuite ||
     isCI(env) ||
     filter.length ||
-    options.testNamePattern != null ||
-    options.tagsFilter != null ||
-    options.tags != null ||
-    options.related ||
-    options.changed ||
-    options.project ||
-    options.exclude ||
-    options.shard
+    ["testNamePattern", "tagsFilter", "tags"].some((key) => options[key] != null) ||
+    ["related", "changed", "project", "exclude", "shard"].some((key) => options[key])
   )
     return undefined;
   const target = tier === "browser" ? "real browsers" : "end-to-end browser/process chains";
@@ -147,12 +141,12 @@ export default class CompactReporter {
     for (const module of modules) {
       const file = slash(relative(cwd, module.moduleId));
       files.push(module.state());
-      let failedTests = 0;
+      let reportedFailure = false;
       for (const test of module.children.allTests()) {
         const result = test.result();
         tests.push(result.state);
         if (result.state !== "failed") continue;
-        failedTests++;
+        reportedFailure = true;
         // Vitest displays `fullName` with > separators, but -t matches names joined with spaces.
         const names = [test.name];
         for (let suite = test.parent; suite.type === "suite"; suite = suite.parent)
@@ -165,27 +159,20 @@ export default class CompactReporter {
           test.task.logs,
         );
       }
-      const reportSuite = (suite) => {
+      for (const suite of [module, ...module.children.allSuites()]) {
         const suiteErrors = suite.errors();
-        if (suiteErrors.length)
-          this.failure(
-            `${file}:${suite.location?.line ?? 1}`,
-            suite.type === "module" ? "File setup/teardown" : suite.fullName,
-            suiteErrors,
-            [file],
-            suite.task.logs,
-          );
-        for (const child of suite.children.suites()) reportSuite(child);
-      };
-      reportSuite(module);
-      if (
-        module.state() === "failed" &&
-        !failedTests &&
-        !module.errors().length &&
-        ![...module.children.allSuites()].some((suite) => suite.errors().length)
-      ) {
-        this.failure(`${file}:1`, "Test file failed", [], [file]);
+        if (!suiteErrors.length) continue;
+        reportedFailure = true;
+        this.failure(
+          `${file}:${suite.location?.line ?? 1}`,
+          suite.type === "module" ? "File setup/teardown" : suite.fullName,
+          suiteErrors,
+          [file],
+          suite.task.logs,
+        );
       }
+      if (module.state() === "failed" && !reportedFailure)
+        this.failure(`${file}:1`, "Test file failed", [], [file]);
     }
     for (const error of errors) this.failure(workspace, "Unhandled error", [error]);
     if (!modules.length && !errors.length && reason === "failed") {

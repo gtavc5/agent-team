@@ -141,12 +141,8 @@ export async function runDemoBrowserSuite(
   const teardown = (): Promise<void> => {
     if (teardownPromise) return teardownPromise;
     teardownPromise = (async () => {
-      if (browser) {
-        await withTimeout(browser.close(), 10_000).catch(() => {});
-      }
-      if (server) {
-        await withTimeout(server.close(), 10_000).catch(() => {});
-      }
+      for (const resource of [browser, server])
+        if (resource) await withTimeout(resource.close(), 10_000).catch(() => {});
       if (port !== undefined) {
         portClosed = await verifyPortClosed(port);
       }
@@ -598,34 +594,29 @@ export async function runDemoBrowserSuite(
       { timeout: 30_000 },
     );
 
+    const replayFields = [
+      ["totalFrames", null],
+      ["dispatchedFrames", null],
+      ["durationMs", 2],
+      ["framesPerSec", 1],
+      ["p50CommitMs", 2],
+      ["p95CommitMs", 2],
+      ["maxCommitMs", 2],
+    ] as const;
+    const replayKeys = replayFields.map(([key]) => key);
     const rawReplay = await page.evaluate<ReplayBenchmarkStats | null>(
       `(() => {
         const s = window.__yaatDemoReplay;
-        if (!s) return null;
-        return {
-          totalFrames: s.totalFrames,
-          dispatchedFrames: s.dispatchedFrames,
-          durationMs: s.durationMs,
-          framesPerSec: s.framesPerSec,
-          p50CommitMs: s.p50CommitMs,
-          p95CommitMs: s.p95CommitMs,
-          maxCommitMs: s.maxCommitMs,
-        };
+        return s ? Object.fromEntries(${JSON.stringify(replayKeys)}.map((key) => [key, s[key]])) : null;
       })()`,
     );
     assert(
       rawReplay && rawReplay.dispatchedFrames === rawReplay.totalFrames,
       "Replay did not finish all frames",
     );
-    const replayStats = {
-      totalFrames: rawReplay.totalFrames,
-      dispatchedFrames: rawReplay.dispatchedFrames,
-      durationMs: round(rawReplay.durationMs),
-      framesPerSec: round(rawReplay.framesPerSec, 1),
-      p50CommitMs: round(rawReplay.p50CommitMs),
-      p95CommitMs: round(rawReplay.p95CommitMs),
-      maxCommitMs: round(rawReplay.maxCommitMs),
-    };
+    const replayStats = { ...rawReplay };
+    for (const [key, digits] of replayFields)
+      if (digits !== null) replayStats[key] = round(replayStats[key], digits);
 
     // Verify standalone Archived section from replayFixture ("old-experiment") expands and collapses.
     const standaloneArchive = page.locator(".ws-archived .ws-archived-header");

@@ -77,6 +77,7 @@ function workerCommands(
   return {
     message: messageWorker(call, lead, worker),
     stop: () => call(lead, "stop_session", { session_id: worker.id }),
+    archive: () => call(lead, "archive_session", { session_id: worker.id }),
     finish: (summary: string, context?: string) =>
       call(worker, "finish_task", { summary, ...(context !== undefined && { context }) }),
   };
@@ -118,25 +119,29 @@ describe("panel tool arguments", () => {
       calls.push([name, ...a]);
       return "ok";
     };
+  const recordAsync =
+    (name: string) =>
+    (...args: unknown[]) =>
+      Promise.resolve(record(name)(...args));
   const api: PanelApi = {
-    projectStatus: (...a) => Promise.resolve(record("projectStatus")(...a)),
+    projectStatus: recordAsync("projectStatus"),
     startSession: record("startSession"),
-    readSession: (...a) => Promise.resolve(record("readSession")(...a)),
-    searchHistory: (...a) => Promise.resolve(record("searchHistory")(...a)),
-    readEntry: (...a) => Promise.resolve(record("readEntry")(...a)),
-    queryHistory: (...a) => Promise.resolve(record("queryHistory")(...a)),
+    readSession: recordAsync("readSession"),
+    searchHistory: recordAsync("searchHistory"),
+    readEntry: recordAsync("readEntry"),
+    queryHistory: recordAsync("queryHistory"),
     messageSession: record("messageSession"),
     stopSession: record("stopSession"),
     archiveSession: record("archiveSession"),
     listObjectives: record("listObjectives"),
-    readObjective: (...a) => Promise.resolve(record("readObjective")(...a)),
-    writeObjective: (...a) => Promise.resolve(record("writeObjective")(...a)),
+    readObjective: recordAsync("readObjective"),
+    writeObjective: recordAsync("writeObjective"),
     addItems: record("addItems"),
     updateItem: record("updateItem"),
     deleteObjective: record("deleteObjective"),
     listIssues: record("listIssues"),
-    readIssue: (...a) => Promise.resolve(record("readIssue")(...a)),
-    writeIssues: (...a) => Promise.resolve(record("writeIssues")(...a)),
+    readIssue: recordAsync("readIssue"),
+    writeIssues: recordAsync("writeIssues"),
     writeIssueGroup: record("writeIssueGroup"),
     closeIssues: record("closeIssues"),
     listProjects: record("listProjects"),
@@ -146,8 +151,8 @@ describe("panel tool arguments", () => {
       throw new Error("Not used in this fixture");
     },
     writeNote: () => Promise.reject(new Error("Not used in this fixture")),
-    workerReport: (...a) => Promise.resolve(record("workerReport")(...a)),
-    currentTask: (...a) => Promise.resolve(record("currentTask")(...a)),
+    workerReport: recordAsync("workerReport"),
+    currentTask: recordAsync("currentTask"),
     checkReporting: () => {},
   };
   const byName = (tools: ReturnType<typeof leadToolset>) =>
@@ -1387,11 +1392,16 @@ describe("project messages across a restart", () => {
 });
 
 describe("message_session and read_session", () => {
+  async function workerOnFirstTask() {
+    const fixture = await setupWorkerProject(firstTask);
+    const { call, lead, worker } = fixture;
+    const commands = workerCommands(call, lead, worker);
+    return { ...fixture, sendFollowUp: () => commands.message("tests too"), stop: commands.stop };
+  }
+
   it("queue behind a busy worker and say so", async () => {
-    const { worker, lead, call, session, endTurn } = await setupWorkerProject(firstTask);
-    expect(
-      await call(lead, "message_session", { session_id: worker.id, message: "tests too" }),
-    ).toBe('Sent to "w" (queued: it is busy).');
+    const { worker, session, endTurn, sendFollowUp } = await workerOnFirstTask();
+    expect(await sendFollowUp()).toBe('Sent to "w" (queued: it is busy).');
     endTurn(worker);
     await tick();
     expect(session(worker).sent).toEqual([
@@ -1403,14 +1413,12 @@ describe("message_session and read_session", () => {
   recoveryTest(
     "drops a queued Lead follow-up when the user stops a non-steering worker",
     async () => {
-      const { worker, lead, call, session } = await setupWorkerProject(firstTask);
+      const { worker, session, sendFollowUp } = await workerOnFirstTask();
       const s = session(worker);
       vi.spyOn(s, "abort").mockImplementation(() => {
         s.isRunning = false;
       });
-      expect(
-        await call(lead, "message_session", { session_id: worker.id, message: "tests too" }),
-      ).toBe('Sent to "w" (queued: it is busy).');
+      expect(await sendFollowUp()).toBe('Sent to "w" (queued: it is busy).');
       expect(worker.getMessages().find((m) => m.content === "tests too")?.status).toBe("queued");
 
       worker.abortAll();
@@ -1425,11 +1433,11 @@ describe("message_session and read_session", () => {
     async (steering) => {
       useRecoveryClock();
       try {
-        const { worker, lead, call, session, registry, base } = await setupWorkerProject(firstTask);
+        const { worker, session, registry, base, sendFollowUp } = await workerOnFirstTask();
         const [entry] = worker.agents.values();
         const s = session(worker);
         if (steering) Object.assign(s, { steer: () => Promise.resolve(true) });
-        await call(lead, "message_session", { session_id: worker.id, message: "tests too" });
+        await sendFollowUp();
         await vi.advanceTimersByTimeAsync(0);
         const followUp = worker.getMessages().find((m) => m.content === "tests too")!;
         expect(followUp.status).toBe("queued");
@@ -1459,8 +1467,7 @@ describe("message_session and read_session", () => {
   );
 
   it("go into a Codex worker's running turn, and its stop takes back what the model had not read", async () => {
-    const { worker, lead, call, session } = await setupWorkerProject(firstTask);
-    const { message, stop } = workerCommands(call, lead, worker);
+    const { worker, session, sendFollowUp, stop } = await workerOnFirstTask();
     const s = session(worker);
     // As CodexSession does: steered ids it has not seen read go back at the
     // turn's end.
@@ -1475,7 +1482,7 @@ describe("message_session and read_session", () => {
         s.emit("unread", unread.splice(0));
       },
     });
-    expect(await message("tests too")).toBe(
+    expect(await sendFollowUp()).toBe(
       'Sent to "w" (it is working: the message goes into its running turn).',
     );
     const note = worker.messages.find((m) => m.content === "tests too")!;
@@ -1586,18 +1593,16 @@ describe("message_session and read_session", () => {
         manager,
       } = await setupWorkerProject(firstPass);
       let worker = startedWorker;
+      const message = (text: string) => messageWorker(call, lead, worker)(text);
+      const stop = () => workerCommands(call, lead, worker).stop();
 
       session(worker).emit("event", { kind: "text_delta", content: "Which option?" });
       endTurn(worker);
 
       // User replies directly without finish_task: user took over, both message and stop refused.
       await worker.sendMessage("option A");
-      await expect(
-        call(lead, "message_session", { session_id: worker.id, message: "also do B" }),
-      ).rejects.toThrow("taken over by the user");
-      await expect(call(lead, "stop_session", { session_id: worker.id })).rejects.toThrow(
-        "taken over by the user",
-      );
+      await expect(message("also do B")).rejects.toThrow("taken over by the user");
+      await expect(stop()).rejects.toThrow("taken over by the user");
       const dialog = {
         workspaceId: worker.id,
         agentId: worker.resolveAgent()!.info.id,
@@ -1606,17 +1611,13 @@ describe("message_session and read_session", () => {
       };
       session(worker).emit("ui_dialog_request", dialog);
       expect(worker.hasPendingDialogs).toBe(true);
-      await expect(call(lead, "stop_session", { session_id: worker.id })).rejects.toThrow(
-        "taken over by the user",
-      );
+      await expect(stop()).rejects.toThrow("taken over by the user");
       session(worker).emit("ui_dialog_resolved", dialog);
       endTurn(worker);
       // Takeover still blocks across a restart.
       worker = restart(worker);
       session(worker).setPanelTools(manager.toolsFor(worker));
-      await expect(
-        call(lead, "message_session", { session_id: worker.id, message: "also do B" }),
-      ).rejects.toThrow("taken over by the user");
+      await expect(message("also do B")).rejects.toThrow("taken over by the user");
       // Archived while taken over (messages unloaded from memory): refused without unarchiving.
       historyOf(base).save(
         worker.id,
@@ -1631,9 +1632,7 @@ describe("message_session and read_session", () => {
         .find((line) => line.startsWith(`- ${worker.id} `));
       expect(archivedLine).toContain("not lead-dispatchable (user took over)");
       expect(worker.messagesLoaded).toBe(false);
-      await expect(
-        call(lead, "message_session", { session_id: worker.id, message: "rework" }),
-      ).rejects.toThrow("taken over by the user");
+      await expect(message("rework")).rejects.toThrow("taken over by the user");
       expect(worker.isArchived).toBe(true);
       expect(host.restoreWorkspace(worker)).toBe(true);
 
@@ -1644,27 +1643,18 @@ describe("message_session and read_session", () => {
       worker = restart(worker);
       session(worker).setPanelTools(manager.toolsFor(worker));
       await vi.advanceTimersByTimeAsync(START_SPACING_MS);
-      expect(
-        await call(lead, "message_session", {
-          session_id: worker.id,
-          message: "rework per review",
-        }),
-      ).toBe('Sent to "w".');
+      expect(await message("rework per review")).toBe('Sent to "w".');
 
       // Lead's own stop_session does not lock lead out of follow-up dispatch.
-      await call(lead, "stop_session", { session_id: worker.id });
+      await stop();
       session(worker).isRunning = false;
       await vi.advanceTimersByTimeAsync(START_SPACING_MS);
-      expect(
-        await call(lead, "message_session", { session_id: worker.id, message: "revised rework" }),
-      ).toBe('Sent to "w".');
+      expect(await message("revised rework")).toBe('Sent to "w".');
 
       // User stops the turn: lead is barred from messaging it.
       worker.abortAll();
       session(worker).isRunning = false;
-      await expect(
-        call(lead, "message_session", { session_id: worker.id, message: "keep going" }),
-      ).rejects.toThrow("stopped by the user");
+      await expect(message("keep going")).rejects.toThrow("stopped by the user");
     },
   );
   it("marks an archived worker without loaded history or a persisted blocker as unknown", async () => {
@@ -2171,10 +2161,10 @@ describe("a worker that goes idle without reporting", () => {
       h.manager.recheckWorkers();
       return settle();
     };
-    const ask = messageWorker(h.call, lead, w);
+    const commands = workerCommands(h.call, lead, w);
     // The lead's message queued behind the task, which then ends and lets it run.
     const askNext = async (message: string) => {
-      await ask(message);
+      await commands.message(message);
       h.endTurn(w);
       await vi.advanceTimersByTimeAsync(0);
     };
@@ -2187,11 +2177,18 @@ describe("a worker that goes idle without reporting", () => {
       ...h,
       w,
       say,
+      ask: commands.message,
+      stop: commands.stop,
+      archive: commands.archive,
+      finish: commands.finish,
+      reportFinish: (toolUseId: string, summary: string, from = h.session(w)) => {
+        emitFinishTask(from, toolUseId);
+        return commands.finish(summary);
+      },
       told,
       settle,
       endAndSettle,
       recheckAndSettle,
-      ask,
       askNext,
       state,
       shown,
@@ -2280,16 +2277,16 @@ describe("a worker that goes idle without reporting", () => {
   });
 
   it("says nothing more once it finished, but a progress report is not one", async () => {
-    const { w, call, say, told, endTurn, ask, endAndSettle } = await started();
+    const { w, call, say, told, endTurn, ask, endAndSettle, finish } = await started();
     say("Done.");
-    await call(w, "finish_task", { summary: "merged" });
+    await finish("merged");
     await endAndSettle();
     expect(told()).toEqual(["Finished:\n\nmerged"]);
 
     // A follow-up queued behind the turn that reported is owed its own.
     await ask("the API docs");
     await ask("and the README");
-    await call(w, "finish_task", { summary: "API docs written" });
+    await finish("API docs written");
     endTurn(w);
     await vi.advanceTimersByTimeAsync(0);
     await call(w, "report_progress", { text: "README half done" });
@@ -2358,10 +2355,9 @@ describe("a worker that goes idle without reporting", () => {
   });
 
   it("leaves the lead's own stop alone, and a worker the user took over to the user", async () => {
-    const { lead, w, call, say, told, settle, session, endTurn, ask, endAndSettle } =
-      await started();
+    const { w, say, told, settle, session, endTurn, ask, endAndSettle, stop } = await started();
     session(w).isRunning = false;
-    await call(lead, "stop_session", { session_id: w.id });
+    await stop();
     await settle();
     expect(told()).toEqual([]);
 
@@ -2570,9 +2566,9 @@ describe("a worker that goes idle without reporting", () => {
   });
 
   it("keeps across a restart what it owes and what it already reported", async () => {
-    const { w, call, say, told, endTurn, restart, ask, recheckAndSettle } = await started();
+    const { w, say, told, endTurn, restart, ask, recheckAndSettle, finish } = await started();
     say("Done.");
-    await call(w, "finish_task", { summary: "merged" });
+    await finish("merged");
     endTurn(w);
     let back = restart(w);
     await recheckAndSettle();
@@ -2593,7 +2589,6 @@ describe("a worker that goes idle without reporting", () => {
       lead,
       project,
       host,
-      call,
       ask,
       told,
       session,
@@ -2603,12 +2598,13 @@ describe("a worker that goes idle without reporting", () => {
       registry,
       workspaces,
       recheckAndSettle,
+      finish,
     } = await started();
     const journal = () =>
       new ReportJournalStore().load(new ProjectStore(base).projectDir(project.id));
     await ask("check the release");
     host.isLeadOnline = () => false;
-    await call(w, "finish_task", { summary: "The patch is ready" });
+    await finish("The patch is ready");
     session(w).emit("event", {
       kind: "tool_use",
       toolName: "bash",
@@ -2677,10 +2673,10 @@ describe("a worker that goes idle without reporting", () => {
   it.each(["stop", "archive", "disable reporting"])(
     "does not journal a terminal failure if the worker is subject to %s before settling",
     async (action) => {
-      const { w, lead, call, told, settle, session, manager } = await started();
+      const { w, told, settle, session, manager, archive } = await started();
       failSessionTurn(session(w), "Network disconnected");
       if (action === "stop") w.abortAll();
-      else if (action === "archive") await call(lead, "archive_session", { session_id: w.id });
+      else if (action === "archive") await archive();
       else manager.setReporting(w.id, false);
       await settle();
       expect(told()).toEqual([]);
@@ -2704,9 +2700,9 @@ describe("a worker that goes idle without reporting", () => {
   });
 
   it("owes nothing once archived", async () => {
-    const { lead, w, told, endTurn, call, recheckAndSettle } = await started();
+    const { w, told, endTurn, recheckAndSettle, archive } = await started();
     endTurn(w);
-    await call(lead, "archive_session", { session_id: w.id });
+    await archive();
     await recheckAndSettle();
     expect(told()).toEqual([]);
     expect(w.getState().agents[0].delivered?.answered).toBe(true);
@@ -2772,12 +2768,13 @@ describe("a worker that goes idle without reporting", () => {
       settle,
       endTurn,
       session,
-      call,
       askNext,
       shown,
       manager,
       project,
       endAndSettle,
+      reportFinish,
+      finish,
     } = await started();
     say("Which branch?");
     endTurn(w);
@@ -2787,8 +2784,7 @@ describe("a worker that goes idle without reporting", () => {
     expect(awaitsUser(w)).toBe(false);
     manager.showAllAwaiting();
     expect(shown()).toEqual([true, false]);
-    emitFinishTask(session(w), "t1");
-    await call(w, "finish_task", { summary: "merged" });
+    await reportFinish("t1", "merged");
     // A command the panel answers itself is no turn, during one or after.
     await w.sendMessage("/usage");
     await endAndSettle();
@@ -2815,7 +2811,7 @@ describe("a worker that goes idle without reporting", () => {
 
     // What it answers the lead later is the lead's.
     await w.sendMessage("thanks");
-    await call(w, "finish_task", { summary: "all set" });
+    await finish("all set");
     await askNext("is it pushed?");
     say("yes");
     await endAndSettle();
@@ -2836,7 +2832,8 @@ describe("a worker that goes idle without reporting", () => {
   });
 
   it("shows it waiting only once nothing more is to run, through wake-ups and notices", async () => {
-    const { w, say, settle, endTurn, state, call, session, shown, endAndSettle } = await started();
+    const { w, say, settle, endTurn, state, session, shown, endAndSettle, reportFinish } =
+      await started();
     // A background task still runs, then a pause holds it: not yet.
     say("Which branch? The build runs meanwhile.");
     state("waiting");
@@ -2853,8 +2850,7 @@ describe("a worker that goes idle without reporting", () => {
     expect(awaitsUser(w)).toBe(true);
     // Reported finished, a wake-up's turn after it asks nothing.
     await w.sendMessage("main");
-    emitFinishTask(session(w), "t1");
-    await call(w, "finish_task", { summary: "merged" });
+    await reportFinish("t1", "merged");
     endTurn(w);
     session(w).isRunning = true;
     say("late output");
@@ -2877,12 +2873,11 @@ describe("a worker that goes idle without reporting", () => {
   });
 
   it("reads no command the panel answered as the user's turn after a restart", async () => {
-    const { w, say, settle, session, call, endTurn, restart } = await started();
+    const { w, say, settle, endTurn, restart, reportFinish } = await started();
     say("Which branch?");
     endTurn(w);
     await w.sendMessage("main");
-    emitFinishTask(session(w), "t1");
-    await call(w, "finish_task", { summary: "merged" });
+    await reportFinish("t1", "merged");
     endTurn(w);
     await w.sendMessage("/usage");
     await settle();
@@ -2900,7 +2895,7 @@ describe("a worker that goes idle without reporting", () => {
   };
 
   it("clears awaitsUser in a multi-agent worker once finish_task succeeds, and re-arms on later user turns or dialogs", async () => {
-    const { w, say, session, call, endTurn, restart, host, shown, manager, endAndSettle } =
+    const { w, say, session, endTurn, restart, host, shown, manager, endAndSettle, reportFinish } =
       await started();
 
     host.addAgent(w, "Allen", "gpt-6-astra", "b", "c");
@@ -2920,8 +2915,7 @@ describe("a worker that goes idle without reporting", () => {
     expect(awaitsUser(w)).toBe(true);
 
     await w.sendMessage("LGTM, go ahead");
-    emitFinishTask(session(w), "ft1");
-    await call(w, "finish_task", { summary: "done" });
+    await reportFinish("ft1", "done");
     await endAndSettle();
     expect(awaitsUser(w)).toBe(false);
     expect(shown()).toEqual([true, false]);
@@ -3007,7 +3001,7 @@ describe("a worker that goes idle without reporting", () => {
   });
 
   it("clears awaitsUser across a restart when a second agent finishes while primary keeps its delivered task turn", async () => {
-    const { w, say, settle, call, endTurn, restart, host } = await started();
+    const { w, say, settle, endTurn, restart, host, reportFinish } = await started();
     host.addAgent(w, "Allen", "gpt-6-astra", "b", "c");
     const allen = [...w.agents.values()][1].session as FakeSession;
 
@@ -3018,8 +3012,7 @@ describe("a worker that goes idle without reporting", () => {
 
     // Second agent finishes the task without primary getting another turn.
     await w.sendMessage("@Allen wrap it up");
-    emitFinishTask(allen, "ft-allen");
-    await call(w, "finish_task", { summary: "done by Allen" });
+    await reportFinish("ft-allen", "done by Allen", allen);
     endSessionTurn(allen);
     await settle();
     expect(awaitsUser(w)).toBe(false);
@@ -3040,11 +3033,11 @@ describe("a worker that goes idle without reporting", () => {
   });
 
   it("never shows the lead, a session the user started or an archived one waiting", async () => {
-    const { lead, w, say, endTurn, call, host, session, project } = await started();
+    const { lead, w, say, endTurn, host, session, project, archive } = await started();
     say("Which branch?");
     endTurn(w);
     expect(awaitsUser(w)).toBe(true);
-    await call(lead, "archive_session", { session_id: w.id });
+    await archive();
     expect(awaitsUser(w)).toBe(false);
 
     const own = host.createWorkspace("mine", w.cwd, { projectId: project.id, role: "worker" });

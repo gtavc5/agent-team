@@ -1,5 +1,5 @@
-import { deferred } from "./helpers/async";
 // The real Server in-process over a seeded data dir, with in-memory sessions.
+import { deferred } from "./helpers/async";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import * as fs from "fs";
 import { savedAgent as agent, serverDirectories, watchClient } from "./helpers/seeded-server";
@@ -33,6 +33,15 @@ import {
   type QuotaState,
 } from "../../src/session/quota-schema";
 import { FakeSession } from "./fakes";
+import { historyMessage, userMessage } from "./helpers/history";
+import {
+  frameOfType,
+  initialFrame,
+  initialWorkspace,
+  newMessageFrames,
+  workspaceFrame,
+  type Frame,
+} from "./helpers/workspace-test-frames";
 
 interface FakeTool {
   name: string;
@@ -135,18 +144,29 @@ class TestSession extends FakeSession {
   }
 }
 
+function authenticatedCodex(accountType: "apiKey" | "chatgpt") {
+  return {
+    cliAvailable: true,
+    authenticated: true,
+    status: "authenticated" as const,
+    accountType,
+    checkedAt: Date.now(),
+  };
+}
+
+const nativeQuotaSample = {
+  limitId: "codex",
+  planType: null,
+  primary: { usedPercent: 27, windowDurationMins: 300, resetsAt: null },
+  secondary: null,
+};
+
 beforeEach(() => {
   savedEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
   for (const k of ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"]) delete process.env[k];
   launches = [];
   sessionsByAgent = new Map();
-  vi.spyOn(codex, "probeCodexAuth").mockResolvedValue({
-    cliAvailable: true,
-    authenticated: true,
-    status: "authenticated",
-    accountType: "apiKey",
-    checkedAt: Date.now(),
-  });
+  vi.spyOn(codex, "probeCodexAuth").mockResolvedValue(authenticatedCodex("apiKey"));
   vi.spyOn(LocalHost.prototype, "createSession").mockImplementation((id, config) => {
     const s = new TestSession(config);
     sessionsByAgent.set(id, s);
@@ -178,6 +198,12 @@ afterEach(async () => {
     seededDirs.clear();
   }
 });
+
+function capturePushes() {
+  return vi
+    .spyOn(PushStore.prototype, "broadcast")
+    .mockResolvedValue({ accepted: 0, expired: 0, failed: 0, errors: {} });
+}
 
 function trackStartSessionDescription() {
   const setPanelTools = vi.spyOn(TestSession.prototype, "setPanelTools");
@@ -211,17 +237,17 @@ const until = async (cond: () => boolean, what: string) => {
   if (!cond()) throw new Error(`timed out waiting for ${what}`);
 };
 
-type Frame = Record<string, unknown>;
-
-const framesOfType = (frames: Frame[], type: string) =>
-  frames.filter((frame) => frame.type === type);
+const framesOfType = (frames: Frame[], type: string) => frames.filter(frameOfType(type));
 const hasFrame = (frames: Frame[], type: string, matches: (frame: Frame) => boolean = () => true) =>
   frames.some((frame) => frame.type === type && matches(frame));
+const matchesRequest = (requestId: string) => (frame: Frame) => frame.requestId === requestId;
+const quotaSnapshot = (frames: Frame[]) =>
+  framesOfType(frames, "quota_snapshot").at(-1)?.quota as QuotaState | undefined;
 const newMessage = (frames: Frame[], content: string, status?: Message["status"]) =>
-  hasFrame(frames, "new_message", (f) => {
-    const message = f.message as Message | undefined;
-    return message?.content === content && (status === undefined || message?.status === status);
-  });
+  newMessageFrames(frames).some(
+    (message) =>
+      message?.content === content && (status === undefined || message.status === status),
+  );
 
 function waitForLaunch(count: number, what: string) {
   return until(() => launches.length === count, what);
@@ -234,16 +260,9 @@ function workspaceUpdates(frames: Frame[], workspaceId: string) {
     .filter((w) => w.id === workspaceId);
 }
 
-const HISTORY: Message[] = [
-  { id: "h1", kind: "user", agentId: null, content: "old prompt", timestamp: 1000, status: "done" },
-  {
-    id: "h2",
-    kind: "agent",
-    agentId: "a-w",
-    content: "old reply",
-    timestamp: 1001,
-    status: "done",
-  },
+const HISTORY = [
+  userMessage("h1", "old prompt", 1000),
+  historyMessage("h2", "old reply", 1001, { agentId: "a-w" }),
 ];
 
 // A project "demo" with its lead, one archived worker with history, one live
@@ -286,61 +305,61 @@ function seed(
   const cache = path.join(base, "cache");
   fs.mkdirSync(path.join(cache, "workspaces"), { recursive: true });
   const savedWorkspace = (
-    state: Omit<WorkspaceState, "project" | "hostId" | "cwd">,
+    id: string,
+    name: string,
+    savedAgent: AgentState,
+    overrides: Partial<
+      Pick<WorkspaceState, "createdAt" | "archivedAt" | "messages" | "projectLink">
+    > = {},
   ): WorkspaceState => ({
+    id,
+    name,
+    agents: [savedAgent],
     project: "repo",
     hostId: "local",
     cwd: root,
-    ...state,
+    createdAt: now,
+    messages: [],
+    projectLink: { projectId: project.id, role: "worker" },
+    ...overrides,
   });
   const states = [
-    savedWorkspace({
-      id: "ws-lead",
-      name: "demo · lead",
-      agents: [agent("a-lead", "Lead", root)],
+    savedWorkspace("ws-lead", "demo · lead", agent("a-lead", "Lead", root), {
       createdAt: 1,
       archivedAt: opts.leadArchived ? 5 : null,
-      messages: [],
-      projectLink: { projectId: "proj-1", role: "lead" },
+      projectLink: { projectId: project.id, role: "lead" },
     }),
-    savedWorkspace({
-      id: "ws-w",
-      name: "worker",
-      agents: [agent("a-w", "Worker", root)],
+    savedWorkspace("ws-w", "worker", agent("a-w", "Worker", root), {
       createdAt: 1,
       archivedAt: 5,
       messages: HISTORY,
-      projectLink: { projectId: "proj-1", role: "worker" },
     }),
-    savedWorkspace({
-      id: "ws-live",
-      name: "live",
-      agents: [{ ...agent("a-live", "Live", root), ...paused(opts.livePaused) }],
-      createdAt: now,
-      messages: opts.liveQueued
-        ? [
-            {
-              id: "q1",
-              kind: "user",
-              agentId: null,
-              content: "go on",
-              timestamp: now,
-              status: "queued",
-              queuedFor: "a-live",
-              queuedEnvelope: { inputId: "q1", text: "go on" },
-            },
-          ]
-        : [],
-      projectLink: { projectId: "proj-1", role: "worker" },
-    }),
-    savedWorkspace({
-      id: "ws-orphan",
-      name: "orphan",
-      agents: [{ ...agent("a-o", "O", root), ...paused(opts.orphanPaused ?? opts.livePaused) }],
-      createdAt: now,
-      messages: [],
-      projectLink: { projectId: "proj-gone", role: "worker" },
-    }),
+    savedWorkspace(
+      "ws-live",
+      "live",
+      { ...agent("a-live", "Live", root), ...paused(opts.livePaused) },
+      {
+        messages: opts.liveQueued
+          ? [
+              historyMessage("q1", "go on", now, {
+                kind: "user",
+                agentId: null,
+                status: "queued",
+                queuedFor: "a-live",
+                queuedEnvelope: { inputId: "q1", text: "go on" },
+              }),
+            ]
+          : [],
+      },
+    ),
+    savedWorkspace(
+      "ws-orphan",
+      "orphan",
+      { ...agent("a-o", "O", root), ...paused(opts.orphanPaused ?? opts.livePaused) },
+      {
+        projectLink: { projectId: "proj-gone", role: "worker" },
+      },
+    ),
   ];
   for (const s of states) saveWorkspace(base, s);
   saveIndex(
@@ -348,7 +367,15 @@ function seed(
     states.map((s) => s.id),
   );
   closeHistory(base);
-  return { base, root, web };
+  const config = path.join(base, "config.toml");
+  return {
+    base,
+    root,
+    web,
+    writeConfig: (source: string) => fs.writeFileSync(config, source),
+    start: (deploy = false, bootFence?: string) => start(base, web, deploy, bootFence),
+    startQuietly: () => startQuietly(base, web),
+  };
 }
 
 async function start(base: string, web: string, deploy = false, bootFence?: string) {
@@ -374,7 +401,7 @@ async function start(base: string, web: string, deploy = false, bootFence?: stri
   await server.controlReady;
   const client = (ws = new WebSocket(`ws://127.0.0.1:${port}/`));
   const { frames, send } = await watchClient(client, until);
-  const init = frames.find((f) => f.type === "init")!;
+  const init = initialFrame(frames);
   const prompt = (
     workspaceId: string,
     content: string,
@@ -401,7 +428,7 @@ async function startQuietly(base: string, web: string) {
 
 async function startSeeded(options?: Parameters<typeof seed>[0], deploy = false) {
   const dirs = seed(options);
-  return { ...dirs, ...(await start(dirs.base, dirs.web, deploy)) };
+  return { ...dirs, ...(await dirs.start(deploy)) };
 }
 
 // A workspace as saved: what it is, and its history.
@@ -461,20 +488,19 @@ describe("server restart with projects", () => {
   it("persists a local model change before sending its receipt and correlates malformed-image errors", async () => {
     const { base, frames, prompt, waitForFrame } = await startSeeded();
     prompt("ws-lead", "/model gpt-5.6-sol", { requestId: "model" });
-    await waitForFrame("send_receipt", "model receipt", (f) => f.requestId === "model");
+    await waitForFrame("send_receipt", "model receipt", matchesRequest("model"));
     expect(readState(base, "ws-lead").agents[0].model).toBe("gpt-5.6-sol");
     prompt("ws-lead", "look", {
       images: [{ url: null }],
       requestId: "bad-image",
     });
-    await waitForFrame("error", "correlated image error", (f) => f.requestId === "bad-image");
-    expect(hasFrame(frames, "send_receipt", (f) => f.requestId === "bad-image")).toBe(false);
+    await waitForFrame("error", "correlated image error", matchesRequest("bad-image"));
+    expect(hasFrame(frames, "send_receipt", matchesRequest("bad-image"))).toBe(false);
   });
   it("treats the lead's own turn as busy, then gates sends and resumes after unseal", async () => {
-    const { send, rpc, waitForFrame } = await startSeeded(undefined, true);
-    const input = { type: "send_message", workspaceId: "ws-lead", content: "schedule deploy" };
-    send({ ...input, requestId: "one" });
-    await waitForFrame("send_receipt", "admitted lead send", (f) => f.requestId === "one");
+    const { prompt, rpc, waitForFrame } = await startSeeded(undefined, true);
+    prompt("ws-lead", "schedule deploy", { requestId: "one" });
+    await waitForFrame("send_receipt", "admitted lead send", matchesRequest("one"));
     expect(launches).toHaveLength(1);
     const status = await rpc({ cmd: "status" });
     expect(status.blockers).toMatchObject({ workspaces: 1 });
@@ -485,7 +511,7 @@ describe("server restart with projects", () => {
       expect((await rpc({ cmd: "status" })).blockers).toMatchObject({ workspaces: 0 }),
     );
     expect(await rpc(seal)).toMatchObject({ sealed: true, commitReady: true });
-    send({ ...input, requestId: "two", content: "keep this draft" });
+    prompt("ws-lead", "keep this draft", { requestId: "two" });
     await waitForFrame(
       "error",
       "retryable seal rejection",
@@ -493,8 +519,8 @@ describe("server restart with projects", () => {
     );
     expect(launches[0].prompts).toEqual(["schedule deploy"]);
     await rpc({ ...seal, cmd: "unseal" });
-    send({ ...input, requestId: "three", content: "keep this draft" });
-    await waitForFrame("send_receipt", "admitted retry", (f) => f.requestId === "three");
+    prompt("ws-lead", "keep this draft", { requestId: "three" });
+    await waitForFrame("send_receipt", "admitted retry", matchesRequest("three"));
     expect(launches[0].prompts).toEqual(["schedule deploy", "keep this draft"]);
   });
 
@@ -505,7 +531,7 @@ describe("server restart with projects", () => {
     prompt("ws-lead", "cold start msg", { requestId: "cold-1" });
     await until(
       () =>
-        hasFrame(frames, "send_receipt", (f) => f.requestId === "cold-1") &&
+        hasFrame(frames, "send_receipt", matchesRequest("cold-1")) &&
         newMessage(frames, "cold start msg"),
       "immediate receipt and user message during cold start",
     );
@@ -517,7 +543,7 @@ describe("server restart with projects", () => {
     prompt("ws-lead", "queued while cold", { requestId: "cold-2" });
     await until(
       () =>
-        hasFrame(frames, "send_receipt", (f) => f.requestId === "cold-2") &&
+        hasFrame(frames, "send_receipt", matchesRequest("cold-2")) &&
         newMessage(frames, "queued while cold", "queued"),
       "immediate receipt for follow-up queued during cold start",
     );
@@ -601,10 +627,10 @@ describe("server restart with projects", () => {
     expect(idleStatus.blockers).toMatchObject({ workspaces: 0, requests: 0 });
   });
   it("keeps the candidate fenced, journals a worker report, and dispatches only after verification", async () => {
-    const { base, web } = seed();
+    const { base, start } = seed();
     const transaction = path.join(base, "transaction.json");
     fs.writeFileSync(transaction, "{}");
-    const { send, waitForFrame } = await start(base, web, true, transaction);
+    const { send, waitForFrame } = await start(true, transaction);
     const input = {
       type: "send_message",
       workspaceId: "ws-lead",
@@ -633,8 +659,8 @@ describe("server restart with projects", () => {
   });
 
   it("dispatches on the new backend with worker tools and persists the switch", async () => {
-    const { base, root, web } = seed();
-    fs.writeFileSync(path.join(base, "config.toml"), "[pi]\n");
+    const { base, root, start, writeConfig } = seed();
+    writeConfig("[pi]\n");
     vi.spyOn(LocalHost.prototype, "discoverPiModels").mockResolvedValue([
       { id: "demo/model", provider: "demo", modelId: "model", effortLevels: ["low"] },
     ]);
@@ -642,7 +668,7 @@ describe("server restart with projects", () => {
     state.agents[0].session.config.effort = "low";
     saveWorkspace(base, state);
     closeHistory(base);
-    const { server, frames, prompt, waitForFrame } = await start(base, web);
+    const { server, frames, prompt, waitForFrame } = await start();
     await until(
       () => frames.some((f) => JSON.stringify(f.models ?? f.config ?? null).includes("demo/model")),
       "Pi catalog",
@@ -672,7 +698,7 @@ describe("server restart with projects", () => {
       model: "demo/model",
       session: { config: { backend: "pi", effort: "low", cwd: root } },
     });
-    const restarted = await start(base, web);
+    const restarted = await start();
     try {
       const { init } = restarted;
       const workspace = (init.workspaces as WorkspaceState[]).find((w) => w.id === "ws-live");
@@ -689,17 +715,11 @@ describe("server restart with projects", () => {
 
   it("gates ACP quota until live runtime readiness and refreshes only ACP on install", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
-    const { base, web } = seed();
+    const { base, start } = seed();
     const runtime = path.join(base, "agy_acp_server.par");
     process.env.AGY_ACP_BIN = runtime;
     const configured = [ACP, "kimi-coding"];
-    vi.mocked(codex.probeCodexAuth).mockResolvedValue({
-      cliAvailable: true,
-      authenticated: true,
-      status: "authenticated",
-      accountType: "chatgpt",
-      checkedAt: Date.now(),
-    });
+    vi.mocked(codex.probeCodexAuth).mockResolvedValue(authenticatedCodex("chatgpt"));
     const read = vi.fn((provider: string) =>
       Promise.resolve({
         provider,
@@ -709,17 +729,11 @@ describe("server restart with projects", () => {
       }),
     );
     vi.spyOn(LocalHost.prototype, "quotaReader").mockReturnValue({ configured, read });
-    const native = vi.spyOn(codex, "readCodexRateLimits").mockResolvedValue({
-      limitId: "codex",
-      planType: null,
-      primary: { usedPercent: 27, windowDurationMins: 300, resetsAt: null },
-      secondary: null,
-    });
-    const { frames, send } = await start(base, web);
-    const latestQuota = () =>
-      framesOfType(frames, "quota_snapshot").at(-1)?.quota as QuotaState | undefined;
+    const native = vi.spyOn(codex, "readCodexRateLimits").mockResolvedValue(nativeQuotaSample);
+    const { frames, send } = await start();
+    const latestQuota = () => quotaSnapshot(frames);
     const acpRow = (quota?: QuotaState) => quota?.rows.find((r) => r.provider === ACP);
-    const initQuota = frames.find((f) => f.type === "init")?.quota as QuotaState;
+    const initQuota = initialFrame(frames).quota as QuotaState;
     expect(initQuota.acpPrepareStep).toBe(acpReadiness.ACP_PREPARE_STEP);
     expect(acpRow(initQuota)?.reason).toBe("waiting for ACP setup");
     send({ type: "refresh_quota", force: true });
@@ -790,34 +804,23 @@ describe("server restart with projects", () => {
   ])(
     "recovers quota with $order (cold refresh in flight: $overlap)",
     async ({ order, overlap }) => {
-      const { base, root, web } = seed();
+      const { root, start } = seed();
       vi.spyOn(acpReadiness, "inspectAcpRuntime").mockReturnValue({
         ready: true,
         value: "/mock/agy",
         source: "test",
       });
-      vi.mocked(codex.probeCodexAuth).mockResolvedValue({
-        cliAvailable: true,
-        authenticated: true,
-        status: "authenticated",
-        accountType: "chatgpt",
-        checkedAt: Date.now(),
-      });
+      vi.mocked(codex.probeCodexAuth).mockResolvedValue(authenticatedCodex("chatgpt"));
       vi.spyOn(LocalHost.prototype, "createSession").mockRestore();
       vi.stubEnv("OPENAI_API_KEY", "test-key");
       vi.stubEnv("CODEX_API_KEY", undefined);
-      const limits = {
-        limitId: "codex",
-        planType: null,
-        primary: { usedPercent: 27, windowDurationMins: 300, resetsAt: null },
-        secondary: null,
-      };
+      const limits = nativeQuotaSample;
       const native = deferred<typeof limits>();
       const readLimits = vi.spyOn(codex, "readCodexRateLimits").mockReturnValue(native.promise);
       const controlAbort = new AbortController();
-      const { server, port, frames, send } = await start(base, web);
+      const { server, port, frames, send } = await start();
       const snapshots = () => framesOfType(frames, "quota_snapshot");
-      const latestQuota = () => snapshots().at(-1)?.quota as QuotaState | undefined;
+      const latestQuota = () => quotaSnapshot(frames);
       const provider = "antigravity-acp";
       const piRow = (state: QuotaState | undefined) =>
         state?.rows.find((r) => r.provider === provider);
@@ -1011,22 +1014,22 @@ describe("server restart with projects", () => {
     },
   );
 
+  const onePreset = '[[agent_presets]]\nname="One"\ncolor="blue"\navatar="1"';
+  const firstDispatchHint = `${onePreset}\nwhen_to_use="First dispatch hint"`;
+
   it("sends identities on init and refreshes preset names and hints in lead tools on config reload", async () => {
     const startSessionDescription = trackStartSessionDescription();
-    const { base, web } = seed();
-    const config = path.join(base, "config.toml");
-    const source =
-      '[user]\nname="Ada"\n[[agent_presets]]\nname="One"\ncolor="blue"\navatar="1"\nwhen_to_use="First dispatch hint"';
-    fs.writeFileSync(config, source);
-    const { frames } = await start(base, web);
-    expect(frames.find((f) => f.type === "init")?.config).toMatchObject({
+    const { writeConfig, start } = seed();
+    const source = `[user]\nname="Ada"\n${firstDispatchHint}`;
+    writeConfig(source);
+    const { frames } = await start();
+    expect(initialFrame(frames).config).toMatchObject({
       user: { name: "Ada" },
       presets: [{ name: "One" }],
     });
     expect(startSessionDescription()).toContain('Presets: "One".');
     expect(startSessionDescription()).toContain('Dispatch hints: "One": First dispatch hint.');
-    fs.writeFileSync(
-      config,
+    writeConfig(
       source
         .replace("Ada", "Other")
         .replace("One", "Two")
@@ -1048,14 +1051,12 @@ describe("server restart with projects", () => {
 
   it("refreshes existing lead tools when only a preset dispatch hint changes or is removed", async () => {
     const startSessionDescription = trackStartSessionDescription();
-    const { base, web } = seed();
-    const config = path.join(base, "config.toml");
-    const preset = '[[agent_presets]]\nname="One"\ncolor="blue"\navatar="1"';
-    fs.writeFileSync(config, `${preset}\nwhen_to_use="First dispatch hint"`);
-    await start(base, web);
+    const { writeConfig, start } = seed();
+    writeConfig(firstDispatchHint);
+    await start();
     expect(startSessionDescription()).toContain('Dispatch hints: "One": First dispatch hint.');
 
-    fs.writeFileSync(config, `${preset}\nwhen_to_use="Second dispatch hint"`);
+    writeConfig(`${onePreset}\nwhen_to_use="Second dispatch hint"`);
     await vi.waitFor(
       () =>
         expect(startSessionDescription()).toContain('Dispatch hints: "One": Second dispatch hint.'),
@@ -1063,7 +1064,7 @@ describe("server restart with projects", () => {
     );
     expect(startSessionDescription()).not.toContain("First dispatch hint");
 
-    fs.writeFileSync(config, preset);
+    writeConfig(onePreset);
     await vi.waitFor(
       () => {
         expect(startSessionDescription()).toContain('Presets: "One".');
@@ -1080,15 +1081,13 @@ describe("server restart with projects", () => {
     "refreshes existing lead tools when only a preset's %s changes",
     async (field, value, expected) => {
       const startSessionDescription = trackStartSessionDescription();
-      const { base, web } = seed();
-      const config = path.join(base, "config.toml");
-      const source =
-        '[[agent_presets]]\nname="One"\ncolor="blue"\navatar="1"\nmodel="mock/first"\neffort="low"';
-      fs.writeFileSync(config, source);
-      await start(base, web);
+      const { writeConfig, start } = seed();
+      const source = `${onePreset}\nmodel="mock/first"\neffort="low"`;
+      writeConfig(source);
+      await start();
       expect(startSessionDescription()).toContain('Presets: "One" (mock/first, effort low).');
       const previous = field === "model" ? 'model="mock/first"' : 'effort="low"';
-      fs.writeFileSync(config, source.replace(previous, value));
+      writeConfig(source.replace(previous, value));
       await vi.waitFor(() => expect(startSessionDescription()).toContain(expected), {
         timeout: 3500,
       });
@@ -1104,9 +1103,9 @@ describe("server restart with projects", () => {
       },
     ]);
     const setPanelTools = vi.spyOn(TestSession.prototype, "setPanelTools");
-    const { base, web } = seed();
-    fs.writeFileSync(path.join(base, "config.toml"), "[pi]\n");
-    const { send, prompt, waitForFrame } = await start(base, web);
+    const { base, start, writeConfig } = seed();
+    writeConfig("[pi]\n");
+    const { send, prompt, waitForFrame } = await start();
     const leadSession = sessionsByAgent.get("a-lead")!;
     const liveSession = sessionsByAgent.get("a-live")!;
     const startDescription = (session: TestSession) =>
@@ -1160,21 +1159,16 @@ describe("server restart with projects", () => {
   });
 
   it("re-attaches the panel tools and delivers to an archived worker without losing its history", async () => {
-    const { base, root, web } = seed();
-    const { frames, init, prompt, waitForFrame, stopQuietly } = await startQuietly(base, web);
-    const infos = init.workspaces as Array<{
-      id: string;
-      projectLink?: unknown;
-      archivedAt: number | null;
-    }>;
+    const { base, root, startQuietly } = seed();
+    const { frames, init, prompt, waitForFrame, stopQuietly } = await startQuietly();
     // Idle far past archive_after_days, but a lead is never auto-archived.
-    expect(infos.find((w) => w.id === "ws-lead")).toMatchObject({
+    expect(initialWorkspace(frames, "ws-lead")).toMatchObject({
       projectLink: { projectId: "proj-1", role: "lead" },
       archivedAt: null,
     });
     // Its project is unreadable or gone: the link stays (a repaired
     // project.json brings it back), it just gets no tools.
-    expect(infos.find((w) => w.id === "ws-orphan")!.projectLink).toBeDefined();
+    expect(initialWorkspace(frames, "ws-orphan").projectLink).toBeDefined();
     expect((init.projects as Project[]).map((p) => p.id)).toEqual(["proj-1"]);
 
     prompt("ws-lead", "hello");
@@ -1197,8 +1191,7 @@ describe("server restart with projects", () => {
     expect(launches[1].panel?.tools.map((t) => t.name)).toEqual(workerBoardToolNames);
     await waitForFrame("new_message", "delivered frame", (f) => f.workspaceId === "ws-w");
     expect(frames).toContainEqual({ type: "workspace_unarchived", workspaceId: "ws-w" });
-    const delivered = frames.find((f) => f.type === "new_message" && f.workspaceId === "ws-w")!
-      .message as Message;
+    const delivered = frames.find(workspaceFrame("new_message", "ws-w"))!.message;
     expect(delivered).toMatchObject({
       content: "please rebase",
       status: "starting",
@@ -1212,11 +1205,9 @@ describe("server restart with projects", () => {
   });
 
   it("delivers the final Lead reply only when the reporting worker settles after the Lead", async () => {
-    const { base, web } = seed();
-    const push = vi
-      .spyOn(PushStore.prototype, "broadcast")
-      .mockResolvedValue({ accepted: 0, expired: 0, failed: 0, errors: {} });
-    const { prompt } = await start(base, web);
+    const { start } = seed();
+    const push = capturePushes();
+    const { prompt } = await start();
     prompt("ws-live", "Finish the report");
     await waitForLaunch(1, "worker launch");
     const worker = launches[0];
@@ -1236,41 +1227,24 @@ describe("server restart with projects", () => {
   });
 
   it("shows a worker waiting for the user to a client that connects, and once restored", async () => {
-    const { base, web } = seed();
-    const push = vi
-      .spyOn(PushStore.prototype, "broadcast")
-      .mockResolvedValue({ accepted: 0, expired: 0, failed: 0, errors: {} });
-    const waiting = (agentId: string): Message[] => [
-      {
-        id: `${agentId}-t`,
+    const { base, start } = seed();
+    const push = capturePushes();
+    const waiting = (agentId: string) => [
+      historyMessage(`${agentId}-t`, "do it", 1000, {
         kind: "user",
         agentId: null,
-        content: "do it",
-        timestamp: 1000,
-        status: "done",
         from: { workspaceId: "ws-lead", name: "lead", role: "lead" },
-      },
-      {
-        id: `${agentId}-r`,
-        kind: "agent",
-        agentId,
-        content: "Which branch?",
-        timestamp: 1001,
-        status: "done",
-      },
+      }),
+      historyMessage(`${agentId}-r`, "Which branch?", 1001, { agentId }),
     ];
     historyOf(base).save("ws-live", waiting("a-live"), "all");
     historyOf(base).save("ws-w", waiting("a-w"), "all");
     closeHistory(base);
     vi.spyOn(console, "log").mockImplementation(() => {});
-    const { frames, send, port, prompt } = await start(base, web);
-    const infos = frames.find((f) => f.type === "init")!.workspaces as Array<{
-      id: string;
-      awaitsUser?: boolean;
-    }>;
-    expect(infos.find((w) => w.id === "ws-live")!.awaitsUser).toBe(true);
-    expect(infos.find((w) => w.id === "ws-w")!.awaitsUser).toBeUndefined();
-    expect(infos.find((w) => w.id === "ws-lead")!.awaitsUser).toBeUndefined();
+    const { frames, send, port, prompt } = await start();
+    expect(initialWorkspace(frames, "ws-live").awaitsUser).toBe(true);
+    expect(initialWorkspace(frames, "ws-w").awaitsUser).toBeUndefined();
+    expect(initialWorkspace(frames, "ws-lead").awaitsUser).toBeUndefined();
 
     // The user writes to it: what a client that connects now gets, the
     // first is told too.
@@ -1281,10 +1255,7 @@ describe("server restart with projects", () => {
     other.on("message", (raw: Buffer) => got.push(JSON.parse(raw.toString()) as never));
     await until(() => got.some((f) => f.type === "init"), "the second client's list");
     other.close();
-    const live = (got.find((f) => f.type === "init")!.workspaces as typeof infos).find(
-      (w) => w.id === "ws-live",
-    )!;
-    expect(live.awaitsUser).toBeUndefined();
+    expect(initialWorkspace(got, "ws-live").awaitsUser).toBeUndefined();
     const told = () => {
       const updates = workspaceUpdates(frames, "ws-live");
       return updates.length > 0 && updates[updates.length - 1].awaitsUser === undefined;
@@ -1306,19 +1277,15 @@ describe("server restart with projects", () => {
   });
 
   it("reconciles a lead's persisted wait before showing a new dialog to connected clients", async () => {
-    const { base, web } = seed();
+    const { base, start } = seed();
     saveWorkspace(base, {
       ...readState(base, "ws-lead"),
       attention: { unread: 0, awaitsUser: true },
     });
     closeHistory(base);
     vi.spyOn(console, "log").mockImplementation(() => {});
-    const { frames } = await start(base, web);
-    const snapshot = frames.find((f) => f.type === "init")!.workspaces as Array<{
-      id: string;
-      awaitsUser?: boolean;
-    }>;
-    expect(snapshot.find((w) => w.id === "ws-lead")!.awaitsUser).toBeUndefined();
+    const { frames } = await start();
+    expect(initialWorkspace(frames, "ws-lead").awaitsUser).toBeUndefined();
     sessionsByAgent.get("a-lead")!.emit("ui_dialog_request", {
       workspaceId: "ws-lead",
       agentId: "a-lead",
@@ -1326,20 +1293,14 @@ describe("server restart with projects", () => {
       requestId: "new-dialog",
     });
     const update = () =>
-      frames.find(
-        (f) =>
-          f.type === "workspace_updated" &&
-          (f.workspace as { id: string; awaitsUser?: boolean }).id === "ws-lead" &&
-          (f.workspace as { awaitsUser?: boolean }).awaitsUser,
-      );
+      workspaceUpdates(frames, "ws-lead").find((workspace) => workspace.awaitsUser);
     await until(() => Boolean(update()), "live lead wait");
-    expect(update()?.workspace).toMatchObject({ unread: 1, awaitsUser: true });
+    expect(update()).toMatchObject({ unread: 1, awaitsUser: true });
   });
 
   it("projects the remaining queue when a client cancels or removes an agent", async () => {
-    const { base, web } = seed();
-    vi.spyOn(console, "log").mockImplementation(() => {});
-    const { frames, send } = await start(base, web);
+    const { startQuietly } = seed();
+    const { frames, send } = await startQuietly();
     const workspaceId = "ws-live";
     send({ type: "send_message", workspaceId, content: "First turn" });
     await waitForLaunch(1, "first turn");
@@ -1370,10 +1331,10 @@ describe("server restart with projects", () => {
   });
 
   it("has the projects check a worker whose turn ended or who went idle", async () => {
-    const { base, web } = seed();
+    const { start } = seed();
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
     const idle = vi.spyOn(ProjectManager.prototype, "workerIdle");
-    const { send, stop } = await start(base, web);
+    const { send, stop } = await start();
     try {
       send({ type: "abort", workspaceId: "ws-live" });
       await until(() => idle.mock.calls.length > 0, "the check");
@@ -1386,8 +1347,8 @@ describe("server restart with projects", () => {
   });
 
   it("saves a worker's turn a shutdown cut off as cut by the restart, and what drove it", async () => {
-    const { base, web } = seed();
-    const { send, stopQuietly } = await startQuietly(base, web);
+    const { base, startQuietly } = seed();
+    const { send, stopQuietly } = await startQuietly();
     send({ type: "send_message", workspaceId: "ws-lead", content: "hello" });
     await waitForLaunch(1, "lead query");
     const tools = Object.fromEntries(launches[0].panel!.tools.map((t) => [t.name, t]));
@@ -1424,9 +1385,9 @@ describe("server restart with projects", () => {
   ]) {
     it(name, async () => {
       useRecoveryClock();
-      const { base, web, root } = seed(seedOptions);
+      const { base, root, start } = seed(seedOptions);
       const log = vi.spyOn(console, "log").mockImplementation(() => {});
-      const { stop } = await start(base, web);
+      const { stop } = await start();
       await vi.advanceTimersByTimeAsync(firstLaunchAfter);
       expect(launches).toHaveLength(1);
       if (checkPersistedRetry) expect(launches[0].cwd).toBe(root);
@@ -1445,8 +1406,8 @@ describe("server restart with projects", () => {
 
   it("runs no retry for a worker archived while it waited for it", async () => {
     useRecoveryClock();
-    const { base, web } = seed({ livePaused: -1000 });
-    const { frames, send, stopQuietly } = await startQuietly(base, web);
+    const { base, startQuietly } = seed({ livePaused: -1000 });
+    const { frames, send, stopQuietly } = await startQuietly();
     send({ type: "archive_workspace", workspaceId: "ws-live" });
     send({ type: "archive_workspace", workspaceId: "ws-orphan" });
     await until(() => framesOfType(frames, "workspace_archived").length === 2, "workers archived");
@@ -1457,8 +1418,8 @@ describe("server restart with projects", () => {
   });
 
   it("archives a lead only with its project, which a session opened again brings back", async () => {
-    const { base, web } = seed();
-    const { frames, send, waitForFrame, stopQuietly } = await startQuietly(base, web);
+    const { base, startQuietly } = seed();
+    const { frames, send, waitForFrame, stopQuietly } = await startQuietly();
     const archived = () => framesOfType(frames, "workspace_archived").map((f) => f.workspaceId);
     const project = () =>
       framesOfType(frames, "project_updated").at(-1)?.project as { archivedAt?: number };
@@ -1491,11 +1452,11 @@ describe("server restart with projects", () => {
   });
 
   it("archives at startup the sessions an archived project still had live", async () => {
-    const { base, web } = seed();
+    const { base, startQuietly } = seed();
     const file = path.join(base, "projects", "proj-1", "project.json");
     const saved = JSON.parse(fs.readFileSync(file, "utf-8")) as Record<string, unknown>;
     fs.writeFileSync(file, JSON.stringify({ ...saved, archivedAt: 5 }));
-    const { stopQuietly } = await startQuietly(base, web);
+    const { stopQuietly } = await startQuietly();
     await stopQuietly();
     for (const id of ["ws-lead", "ws-live"]) {
       expect(readState(base, id).archivedAt).toBeGreaterThan(0);
@@ -1503,9 +1464,8 @@ describe("server restart with projects", () => {
   });
 
   it("runs a new lead and its workers on the default Codex model unless asked otherwise", async () => {
-    const { base, web } = seed();
-    vi.spyOn(console, "log").mockImplementation(() => {});
-    const { frames, send, prompt } = await start(base, web);
+    const { base, startQuietly } = seed();
+    const { frames, send, prompt } = await startQuietly();
     const root = path.join(base, "other");
     fs.mkdirSync(root);
     send({ type: "create_project", name: "other", path: root });
@@ -1526,9 +1486,9 @@ describe("server restart with projects", () => {
   });
 
   it("purges archived workers but never an archived lead, and the board forgets them", async () => {
-    const { base, web } = seed({ leadArchived: true });
+    const { base, start } = seed({ leadArchived: true });
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
-    const { frames, send, stop, waitForFrame } = await start(base, web);
+    const { frames, send, stop, waitForFrame } = await start();
     try {
       send({ type: "purge_archived" });
       await until(
@@ -1553,7 +1513,7 @@ describe("server restart with projects", () => {
     } finally {
       await stop();
     }
-    const again = await start(base, web);
+    const again = await start();
     try {
       const { init } = again;
       const infos = init.workspaces as Array<{
@@ -1608,11 +1568,11 @@ describe("rate limits on the server", () => {
     session_id: "s",
   };
   const paused = (frames: Array<Record<string, unknown>>) =>
-    frames
-      .filter((f) => f.type === "new_message")
-      .map((f) => (f.message as Message).content)
+    newMessageFrames(frames)
+      .map((message) => message.content)
       .filter((c) => c.includes("hit the 5-hour limit") || c.includes("hit the weekly limit"));
 
+  const weeklyLimitConfig = '[accounts.other]\noauth_token = "t"\n';
   const startOriginalTurn = async (prompt: Awaited<ReturnType<typeof start>>["prompt"]) => {
     prompt("ws-live", "P");
     await until(() => launches[0]?.prompts.length === 1, "the turn");
@@ -1628,8 +1588,8 @@ describe("rate limits on the server", () => {
     "restores the turn-final recovery mode at reset: %s",
     async (mode) => {
       useRecoveryClock();
-      const { base, web } = seed();
-      let s = await start(base, web);
+      const { base, start } = seed();
+      let s = await start();
       s.send({ type: "send_message", workspaceId: "ws-live", content: "original" });
       await until(() => launches[0]?.prompts.length === 1, "original prompt");
       const session = sessionsByAgent.get("a-live")!;
@@ -1677,7 +1637,7 @@ describe("rate limits on the server", () => {
       expect(state.agents[0].lastEnvelope?.text).toBe(
         mode === "retry original" ? "original" : undefined,
       );
-      s = await start(base, web);
+      s = await start();
       await vi.advanceTimersByTimeAsync(119_999);
       expect(launches.flatMap((l) => l.prompts)).toEqual(["original"]);
       await vi.advanceTimersByTimeAsync(200_000);
@@ -1695,10 +1655,10 @@ describe("rate limits on the server", () => {
 
   it("lets the retry the user's message started run after a weekly limit without account failover", async () => {
     useRecoveryClock();
-    const { base, web } = seed();
-    fs.writeFileSync(path.join(base, "config.toml"), '[accounts.other]\noauth_token = "t"\n');
+    const { start, writeConfig } = seed();
+    writeConfig(weeklyLimitConfig);
     vi.spyOn(console, "log").mockImplementation(() => {});
-    const { frames, prompt } = await start(base, web);
+    const { frames, prompt } = await start();
     await startOriginalTurn(prompt);
     launches[0].emit(limit("seven_day"));
     await pauseOnRefusal(launches[0], frames);
@@ -1714,11 +1674,11 @@ describe("rate limits on the server", () => {
 
   it("waits a Codex weekly limit out to its reset without account failover", async () => {
     useRecoveryClock();
-    const { base, web } = seed();
-    fs.writeFileSync(path.join(base, "config.toml"), '[accounts.other]\noauth_token = "t"\n');
+    const { base, start, writeConfig } = seed();
+    writeConfig(weeklyLimitConfig);
     const resetsAt = Math.floor(Date.now() / 1000) + 3 * 86400;
     vi.spyOn(console, "log").mockImplementation(() => {});
-    const { frames, prompt } = await start(base, web);
+    const { frames, prompt } = await start();
     await startOriginalTurn(prompt);
     launches[0].emit({
       type: "rate_limit_event",
@@ -1734,8 +1694,8 @@ describe("rate limits on the server", () => {
   });
 
   it("tells the agent to carry on after a limit on a turn the CLI started itself", async () => {
-    const { base, web } = seed();
-    const { frames, prompt, stopQuietly } = await startQuietly(base, web);
+    const { base, startQuietly } = seed();
+    const { frames, prompt, stopQuietly } = await startQuietly();
     const q = await startOriginalTurn(prompt);
     q.emit(result("done"));
     q.emit(limit("five_hour"));
@@ -1749,8 +1709,8 @@ describe("rate limits on the server", () => {
 
   it("reports a wake-up the limit refuses while the retry waits, and keeps that retry", async () => {
     useRecoveryClock();
-    const { base, web } = seed();
-    const { frames, prompt, stopQuietly } = await startQuietly(base, web);
+    const { base, startQuietly } = seed();
+    const { frames, prompt, stopQuietly } = await startQuietly();
     const resetsAt = Math.floor(Date.now() / 1000) + 3600;
     const q = await startOriginalTurn(prompt);
     q.emit(limit("five_hour", resetsAt));
@@ -1781,8 +1741,8 @@ describe("rate limits on the server", () => {
   });
 
   it("pauses for no 429 while no usage limit stands", async () => {
-    const { base, web } = seed();
-    const { frames, waitForFrame, prompt, stopQuietly } = await startQuietly(base, web);
+    const { base, startQuietly } = seed();
+    const { frames, waitForFrame, prompt, stopQuietly } = await startQuietly();
     await startOriginalTurn(prompt);
     const busy = "API Error: Server is temporarily limiting requests (not your usage limit)";
     launches[0].emit({ ...refused, message: { content: [{ type: "text", text: busy }] } });
@@ -1800,8 +1760,8 @@ describe("rate limits on the server", () => {
 
   it("waits half an hour, not a minute, when a refusal names a reset already past", async () => {
     useRecoveryClock();
-    const { base, web } = seed();
-    const { frames, prompt, stopQuietly } = await startQuietly(base, web);
+    const { base, startQuietly } = seed();
+    const { frames, prompt, stopQuietly } = await startQuietly();
     const before = Date.now();
     await startOriginalTurn(prompt);
     launches[0].emit(limit("five_hour", Math.floor(before / 1000) - 600));
@@ -1813,9 +1773,8 @@ describe("rate limits on the server", () => {
 
   it("saves the workspace once its retry has gone", async () => {
     useRecoveryClock();
-    const { base, web } = seed({ livePaused: -1000 });
-    vi.spyOn(console, "log").mockImplementation(() => {});
-    await start(base, web);
+    const { base, startQuietly } = seed({ livePaused: -1000 });
+    await startQuietly();
     await vi.advanceTimersByTimeAsync(1000);
     expect(launches).toHaveLength(1);
     await vi.advanceTimersByTimeAsync(500);
@@ -1824,9 +1783,9 @@ describe("rate limits on the server", () => {
 
   it("keeps API-key Codex models enabled but excludes the account from quota reads and retries", async () => {
     useRecoveryClock();
-    const { base, web } = seed();
+    const { start } = seed();
     const readLimits = vi.spyOn(codex, "readCodexRateLimits").mockResolvedValue(null);
-    const { server, send, init, waitForFrame } = await start(base, web);
+    const { server, send, init, waitForFrame } = await start();
     const isNeutral = (quota: QuotaState) =>
       quota.rows.some((r) => r.provider === "native-codex" && r.reason === "not configured");
     expect(init.codexAuth).toMatchObject({ authenticated: true, accountType: "apiKey" });
@@ -1846,8 +1805,8 @@ describe("rate limits on the server", () => {
   });
 
   it("gates unauthenticated Codex models and quota on startup, keeps Pi openai-codex/*, and unlocks live via recheck_codex_auth", async () => {
-    const { base, web } = seed();
-    fs.writeFileSync(path.join(base, "config.toml"), "[pi]\n");
+    const { start, writeConfig } = seed();
+    writeConfig("[pi]\n");
     const piCatalog = vi.spyOn(LocalHost.prototype, "discoverPiModels").mockResolvedValue([
       {
         id: "openai-codex/gpt-5.4",
@@ -1874,7 +1833,7 @@ describe("rate limits on the server", () => {
       secondary: null,
     });
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
-    const { frames, send, stop, init, waitForFrame } = await start(base, web);
+    const { frames, send, stop, init, waitForFrame } = await start();
     const hasCodexAuth = (events: Frame[], authenticated: boolean) =>
       hasFrame(
         events,
@@ -1973,7 +1932,7 @@ describe("rate limits on the server", () => {
   });
 
   it("refreshes Pi package exclusions and runtime config on restore and config.toml reload", async () => {
-    const { base, root, web } = seed();
+    const { base, root, start } = seed();
     const piAgent: AgentState = {
       ...agent("a-pi", "Lead", root),
       model: "openai-codex/gpt-5.4",
@@ -2025,7 +1984,7 @@ describe("rate limits on the server", () => {
       },
     ]);
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
-    const { stop } = await start(base, web);
+    const { stop } = await start();
     try {
       const restoredPi = sessionsByAgent.get("a-pi")!;
       expect(restoredPi.getState().config).toMatchObject({

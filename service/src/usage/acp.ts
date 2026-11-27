@@ -91,18 +91,18 @@ export function discoverAcpUsageSources(options: {
   const ambiguousPi = new Set<string>();
   const acpOwners = new Map<string, string>();
   const ambiguousAcp = new Set<string>();
+  const bind = (map: Map<string, string>, ambiguous: Set<string>, key: string, value: string) => {
+    const previous = map.get(key);
+    if (previous && previous !== value) ambiguous.add(key);
+    map.set(key, value);
+  };
   for (const entry of registry) {
     if (!entry || typeof entry !== "object") continue;
     const { piSessionId, acpSessionId } = entry as Record<string, unknown>;
     if (typeof piSessionId !== "string" || !UUID.test(piSessionId)) continue;
     if (typeof acpSessionId !== "string" || !UUID.test(acpSessionId)) continue;
-    const previous = bindings.get(piSessionId);
-    if (previous && previous !== acpSessionId) ambiguousPi.add(piSessionId);
-    bindings.set(piSessionId, acpSessionId);
-    const canonicalAcp = acpSessionId.toLowerCase();
-    const owner = acpOwners.get(canonicalAcp);
-    if (owner && owner !== piSessionId) ambiguousAcp.add(canonicalAcp);
-    acpOwners.set(canonicalAcp, piSessionId);
+    bind(bindings, ambiguousPi, piSessionId, acpSessionId);
+    bind(acpOwners, ambiguousAcp, acpSessionId.toLowerCase(), piSessionId);
   }
 
   const sources: AcpUsageSource[] = [];

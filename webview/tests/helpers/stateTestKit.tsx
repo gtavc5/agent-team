@@ -1,16 +1,15 @@
 import { act, render, renderHook } from "@testing-library/react";
 import type { ReactNode } from "react";
-import { vi } from "vitest";
 import { App } from "../../src/App";
 import { useServer } from "../../src/state/useServer";
 import { FakeSocket } from "../fakeSocket";
 
 export const latestSocket = () => FakeSocket.instances.at(-1)!;
-export const receive = (socket: FakeSocket, frame: unknown) => act(() => socket.receive(frame));
-export const advanceTime = (ms: number) =>
+export const receive = (socket: FakeSocket, ...frames: unknown[]) =>
   act(() => {
-    vi.advanceTimersByTime(ms);
+    for (const frame of frames) socket.receive(frame);
   });
+export { advanceTime } from "./appTestKit";
 
 export function setVisibility(state: "visible" | "hidden") {
   Object.defineProperty(document, "visibilityState", { value: state, configurable: true });

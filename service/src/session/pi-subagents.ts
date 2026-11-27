@@ -2,7 +2,13 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { extractPiToolResultText, formatPiToolUse } from "./pi-tool-format";
-import type { ActiveAsyncChildRecord, ActiveAsyncRunRecord, StreamEvent } from "./types";
+import {
+  definedFields,
+  mergeToolResult,
+  type ActiveAsyncChildRecord,
+  type ActiveAsyncRunRecord,
+  type StreamEvent,
+} from "./types";
 
 export const SUBAGENT_MODES = ["single", "parallel", "chain", "workflow"] as const;
 
@@ -22,10 +28,14 @@ export interface SubagentStepIdentity {
   runId?: unknown;
 }
 
+function childIdentityCandidates(step: SubagentStepIdentity, index: number): string[] {
+  return [step.childId, step.workflowKey, step.runId, `step:${index}`].filter(
+    (value): value is string => typeof value === "string" && value.length > 0,
+  );
+}
+
 export function resolveCanonicalChildId(step: SubagentStepIdentity, childIndex: number): string {
-  return [step.childId, step.workflowKey, step.runId, "step:" + childIndex].find(
-    (value) => typeof value === "string" && value.length > 0,
-  )! as string;
+  return childIdentityCandidates(step, childIndex)[0];
 }
 
 export interface SubagentNotifyChild extends SubagentStepIdentity {
@@ -70,39 +80,24 @@ function stringValue(value: unknown): string | undefined {
   return typeof value === "string" ? value : undefined;
 }
 
-function decodeNotifyChild(value: unknown, index: number): SubagentNotifyChild | undefined {
-  const child = objectValue(value);
-  if (!child) return;
-  const stepIndex =
-    typeof child.stepIndex === "number" && Number.isInteger(child.stepIndex)
-      ? child.stepIndex
-      : typeof child.index === "number" && Number.isInteger(child.index)
-        ? child.index
-        : index;
-  const usage = objectValue(child.usage);
+function decodeNotifyChild(child: Record<string, unknown>, index: number): SubagentNotifyChild {
+  const integer = (value: unknown) =>
+    typeof value === "number" && Number.isInteger(value) ? value : undefined;
+  const stepIndex = integer(child.stepIndex) ?? integer(child.index) ?? index;
+  // Keep raw child fields when no normalized value is available.
   return {
     ...child,
-    ...(stringValue(child.transcriptPath)
-      ? { transcriptPath: child.transcriptPath as string }
-      : {}),
-    ...(stringValue(child.sessionFile ?? child.sessionPath)
-      ? { sessionFile: stringValue(child.sessionFile ?? child.sessionPath) }
-      : {}),
-    ...(child.outputTruncated === true || child.outputPartial === true
-      ? { outputTruncated: true }
-      : {}),
-    ...(stringValue(child.transcriptError)
-      ? { transcriptError: child.transcriptError as string }
-      : {}),
-    ...(stringValue(child.summary ?? child.output ?? child.preview)
-      ? { summary: stringValue(child.summary ?? child.output ?? child.preview) }
-      : {}),
-    ...(usage ? { usage } : {}),
-    canonicalChildId: resolveCanonicalChildId(child, stepIndex),
-    stepIndex,
-    ...(stringValue(child.status ?? child.state)
-      ? { status: stringValue(child.status ?? child.state) }
-      : {}),
+    ...definedFields({
+      transcriptPath: stringValue(child.transcriptPath) || undefined,
+      sessionFile: stringValue(child.sessionFile ?? child.sessionPath) || undefined,
+      outputTruncated: child.outputTruncated === true || child.outputPartial === true || undefined,
+      transcriptError: stringValue(child.transcriptError) || undefined,
+      summary: stringValue(child.summary ?? child.output ?? child.preview) || undefined,
+      usage: objectValue(child.usage),
+      canonicalChildId: resolveCanonicalChildId(child, stepIndex),
+      stepIndex,
+      status: stringValue(child.status ?? child.state) || undefined,
+    }),
   };
 }
 
@@ -110,55 +105,42 @@ function decodeNotifyRun(value: unknown): SubagentNotifyRun | undefined {
   const run = objectValue(value);
   const runId = stringValue(run?.runId ?? run?.id ?? run?.asyncId);
   if (!run || !runId) return;
-  const rawChildren = Array.isArray(run.children)
-    ? run.children
-    : Array.isArray(run.results)
-      ? run.results
-      : Array.isArray(run.childRuns)
-        ? run.childRuns
-        : Array.isArray(run.childOutputs)
-          ? run.childOutputs
-          : [];
+  const rawChildren =
+    [run.children, run.results, run.childRuns, run.childOutputs].find(Array.isArray) ?? [];
   // Workflow notices may separate execution identity from output metadata; the
   // output array is not necessarily in roster order. Only join explicit keys.
   const outputs =
     Array.isArray(run.childOutputs) && rawChildren !== run.childOutputs
       ? run.childOutputs.map(objectValue)
       : [];
+  const sessionFile =
+    rawChildren.length === 1 && run.sessionLabel === "Session file"
+      ? stringValue(run.sessionValue)
+      : undefined;
   const children = rawChildren.flatMap((child, index) => {
     const row = objectValue(child);
+    if (!row) return [];
     const matches = outputs.filter(
       (output) =>
-        row &&
         output &&
         (typeof row.runId === "string" && typeof output.runId === "string"
           ? row.runId === output.runId
           : typeof row.workflowKey === "string" && row.workflowKey === output.workflowKey),
     );
     const decoded = decodeNotifyChild(
-      matches.length === 1 ? { ...matches[0], ...row } : child,
+      matches.length === 1 ? { ...matches[0], ...row } : row,
       index,
     );
-    if (
-      decoded &&
-      !decoded.sessionFile &&
-      rawChildren.length === 1 &&
-      run.sessionLabel === "Session file" &&
-      stringValue(run.sessionValue)
-    ) {
-      decoded.sessionFile = stringValue(run.sessionValue);
-    }
-    return decoded ? [decoded] : [];
+    if (!decoded.sessionFile && sessionFile) decoded.sessionFile = sessionFile;
+    return [decoded];
   });
-  return {
+  return definedFields({
     runId,
-    ...(stringValue(run.mode) ? { mode: run.mode as string } : {}),
-    ...(stringValue(run.status ?? run.state)
-      ? { status: stringValue(run.status ?? run.state) }
-      : {}),
-    ...(stringValue(run.asyncDir) ? { asyncDir: run.asyncDir as string } : {}),
+    mode: stringValue(run.mode) || undefined,
+    status: stringValue(run.status ?? run.state) || undefined,
+    asyncDir: stringValue(run.asyncDir) || undefined,
     children,
-  };
+  });
 }
 
 /** Decode only subagent-notify wire messages, never Session or transcript records. */
@@ -206,9 +188,22 @@ export function observedStatusExecution(
 }
 
 export function assistantExecution(message: Record<string, unknown>): SubagentExecution {
-  const model = sessionModel(message.provider, message.model);
-  const effort = stringValue(message.thinkingLevel)?.trim();
-  return { ...(model && { model }), ...(effort && { effort }) };
+  return projectSubagentExecution({
+    model: sessionModel(message.provider, message.model),
+    thinking: message.thinkingLevel,
+  });
+}
+
+function sessionExecutionSetting(record: Record<string, unknown>): SubagentExecution {
+  if (record.type === "model_change") {
+    const model = sessionModel(record.provider, record.modelId);
+    return model ? { model } : {};
+  }
+  if (record.type === "thinking_level_change") {
+    const effort = stringValue(record.thinkingLevel)?.trim();
+    return effort ? { effort } : {};
+  }
+  return {};
 }
 
 function sessionModel(provider: unknown, id: unknown): string | undefined {
@@ -231,41 +226,62 @@ function projectAssistantMessage(
   for (const rawBlock of content) {
     const block = objectValue(rawBlock);
     if (!block) continue;
-    if (block.type === "thinking" && typeof block.thinking === "string" && block.thinking) {
-      events.push({ kind: "thinking", content: block.thinking });
-    } else if (block.type === "text" && typeof block.text === "string" && block.text) {
-      events.push({ kind: "text", content: block.text });
+    if (block.type === "thinking" || block.type === "text") {
+      const content = block.type === "thinking" ? block.thinking : block.text;
+      if (typeof content === "string" && content) events.push({ kind: block.type, content });
     } else if (includeToolCalls && block.type === "toolCall" && typeof block.name === "string") {
-      const id = stringValue(block.id);
-      if (id && seenToolUses?.has(id)) continue;
-      if (id) seenToolUses?.add(id);
-      const formatted = formatPiToolUse(block.name, objectValue(block.arguments), bridgeOwnedTools);
-      events.push({
-        kind: "tool_use",
-        ...formatted,
-        // Complete session artifacts retain even an explicitly empty id.
-        ...(id !== undefined && (id || !seenToolUses) ? { toolUseId: id } : {}),
-      });
+      const event = projectToolUse(
+        block.name,
+        objectValue(block.arguments),
+        stringValue(block.id),
+        bridgeOwnedTools,
+        seenToolUses,
+      );
+      if (event) events.push(event);
     }
   }
   return events;
 }
 
+function claimToolId(id: string | undefined, seen?: Set<string>): boolean {
+  if (!id || !seen) return true;
+  if (seen.has(id)) return false;
+  seen.add(id);
+  return true;
+}
+
+function projectToolUse(
+  toolName: string,
+  args: Record<string, unknown> | undefined,
+  id: string | undefined,
+  bridgeOwnedTools?: ReadonlySet<string>,
+  seen?: Set<string>,
+): StreamEvent | undefined {
+  if (!claimToolId(id, seen)) return;
+  return {
+    kind: "tool_use",
+    ...formatPiToolUse(toolName, args, bridgeOwnedTools),
+    // Complete artifacts retain even an explicitly empty id.
+    ...(id !== undefined && (id || !seen) && { toolUseId: id }),
+  };
+}
+
 function projectToolResult(
   message: Record<string, unknown>,
-  contentOverride?: unknown,
+  content: unknown,
+  toolUseId: string | undefined,
+  source: "message" | "runner" = "message",
 ): StreamEvent {
-  return {
-    kind: "tool_result",
-    content: extractPiToolResultText(
-      contentOverride === undefined ? message.content : contentOverride,
-    ),
-    ...(typeof message.toolCallId === "string" ? { toolUseId: message.toolCallId } : {}),
-    ...(typeof message.toolName === "string" ? { toolName: message.toolName } : {}),
-    ...(message.isError === true ? { isError: true } : {}),
-    ...(message.isMarkdown === true ? { isMarkdown: true } : {}),
-    ...(typeof message.durationMs === "number" ? { durationMs: message.durationMs } : {}),
-  };
+  const toolName = stringValue(message.toolName);
+  return definedFields({
+    kind: "tool_result" as const,
+    content: extractPiToolResultText(content),
+    toolUseId,
+    toolName: source === "runner" ? toolName || undefined : toolName,
+    isError: message.isError === true || undefined,
+    isMarkdown: (source === "message" && message.isMarkdown === true) || undefined,
+    durationMs: typeof message.durationMs === "number" ? message.durationMs : undefined,
+  });
 }
 
 function foldChildToolResults(events: StreamEvent[]): StreamEvent[] {
@@ -278,11 +294,8 @@ function foldChildToolResults(events: StreamEvent[]): StreamEvent[] {
     if (event.kind !== "tool_result") return true;
     const call = calls.get(id);
     if (!call) return true;
-    call.toolResult = event.content;
     // Artifacts can report failure in tool_end but omit it in toolResult.
-    if (event.isError || call.isError) call.toolResultIsError = true;
-    if (event.isMarkdown) call.toolResultIsMarkdown = true;
-    if (event.durationMs != null) call.durationMs = event.durationMs;
+    mergeToolResult(call, event, true);
     return false;
   });
 }
@@ -295,10 +308,6 @@ export function decodePiSessionV3Tree(
   let lines: string[];
   try {
     lines = fs.readFileSync(sessionFilePath, "utf8").split(/\r?\n/);
-  } catch {
-    return { ok: false, reason: "not_session_v3", events: [] };
-  }
-  try {
     const header = objectValue(JSON.parse(lines[0] ?? ""));
     if (header?.type !== "session") return { ok: false, reason: "not_session_v3", events: [] };
   } catch {
@@ -326,10 +335,9 @@ export function decodePiSessionV3Tree(
   let settings: SubagentExecution = {};
   let execution: SubagentExecution | undefined;
   for (const entry of branch) {
-    if (entry.type === "model_change")
-      settings.model = sessionModel(entry.provider, entry.modelId) ?? settings.model;
-    if (entry.type === "thinking_level_change")
-      settings.effort = stringValue(entry.thinkingLevel)?.trim() || settings.effort;
+    if (entry.type === "model_change" || entry.type === "thinking_level_change") {
+      settings = { ...settings, ...sessionExecutionSetting(entry) };
+    }
     if (entry.type !== "message") continue;
     const message = objectValue(entry.message);
     if (!message) continue;
@@ -339,16 +347,10 @@ export function decodePiSessionV3Tree(
       execution = { ...settings };
       events.push(...projectAssistantMessage(message, bridgeOwnedTools, true));
     } else if (message.role === "toolResult" || message.role === "tool_result") {
-      events.push(projectToolResult(message));
+      events.push(projectToolResult(message, message.content, stringValue(message.toolCallId)));
     }
   }
-  const { model, effort } = execution ?? {};
-  return {
-    ok: true,
-    events: foldChildToolResults(events),
-    ...(model && { model }),
-    ...(effort && { effort }),
-  };
+  return { ok: true, events: foldChildToolResults(events), ...execution };
 }
 
 export interface ChildTranscriptMeta {
@@ -395,8 +397,8 @@ export function decodeChildTranscriptArtifact(
 
   const events: StreamEvent[] = [];
   const warnings: StreamEvent[] = [];
-  let execution: SubagentExecution = {};
-  const toolCalls = new Map<string, StreamEvent>();
+  const state = createSubagentProjectionState();
+  const batch = { warnings, toolCalls: new Map<string, StreamEvent>() };
   if (meta?.outputTruncated) {
     warnings.push(
       transcriptWarning("Child output was truncated; the transcript may be incomplete."),
@@ -405,58 +407,11 @@ export function decodeChildTranscriptArtifact(
   if (meta?.transcriptError) {
     warnings.push(transcriptWarning(`Child transcript error: ${meta.transcriptError}`));
   }
-
   for (const record of jsonlObjects(source.split(/\r?\n/))) {
-    if (record.recordType === "truncated") {
-      warnings.push(
-        transcriptWarning(
-          stringValue(record.message) ??
-            "Child transcript was truncated; later records are missing.",
-        ),
-      );
-      continue;
-    }
-    if (record.recordType === "tool_start" && typeof record.toolName === "string") {
-      const formatted = formatPiToolUse(
-        record.toolName,
-        parseToolArguments(record),
-        bridgeOwnedTools,
-      );
-      const event: StreamEvent = {
-        kind: "tool_use",
-        ...formatted,
-        ...(typeof record.toolCallId === "string" ? { toolUseId: record.toolCallId } : {}),
-      };
-      events.push(event);
-      if (typeof record.toolCallId === "string") toolCalls.set(record.toolCallId, event);
-      continue;
-    }
-    if (record.recordType === "tool_end") {
-      const call =
-        typeof record.toolCallId === "string" ? toolCalls.get(record.toolCallId) : undefined;
-      if (call && record.isError === true) call.isError = true;
-      continue;
-    }
-    if (record.recordType !== "message") continue;
-    const message = objectValue(record.message);
-    if (!message) continue;
-    const role = record.role ?? message.role;
-    if (role === "assistant") {
-      // Tool calls are projected from tool_start records; projecting the copy
-      // embedded in message_end as well would duplicate every call.
-      execution = { ...execution, ...assistantExecution(message) };
-      events.push(...projectAssistantMessage(message, bridgeOwnedTools, false));
-    } else if (role === "toolResult" || role === "tool_result") {
-      events.push(projectToolResult(message, record.text));
-      if (record.outputTruncated === true) {
-        warnings.push(
-          transcriptWarning("A child tool result was truncated; its output is incomplete."),
-        );
-      }
-    }
+    events.push(...projectTranscriptRecord(record, state, bridgeOwnedTools, batch).events);
   }
   events.push(...warnings);
-  return { events: foldChildToolResults(events), ...execution };
+  return { events: foldChildToolResults(events), ...state.execution };
 }
 
 export function reconstructSubagentChild(
@@ -551,15 +506,9 @@ export function readIncrementalJsonlRecords(
   cursor.offset += bytesRead;
   const chunk = bytesRead < delta ? buf.subarray(0, bytesRead) : buf;
   const combined = cursor.carry.length ? Buffer.concat([cursor.carry, chunk]) : chunk;
-  const lastNewline = combined.lastIndexOf(0x0a);
-  if (lastNewline < 0) {
-    cursor.carry = Buffer.from(combined);
-    return [];
-  }
-  const complete = combined.subarray(0, lastNewline);
-  cursor.carry = Buffer.from(combined.subarray(lastNewline + 1));
-
-  return [...jsonlObjects(complete.toString("utf8").split(/\r?\n/))];
+  const end = combined.lastIndexOf(0x0a) + 1;
+  cursor.carry = Buffer.from(combined.subarray(end));
+  return end ? [...jsonlObjects(combined.toString("utf8", 0, end - 1).split(/\r?\n/))] : [];
 }
 
 export interface SubagentProjectionState {
@@ -587,18 +536,29 @@ function mergeProjectionExecution(
   state: SubagentProjectionState,
   next: SubagentExecution,
 ): boolean {
-  const merged: SubagentExecution = {
-    ...((next.model ?? state.execution.model)
-      ? { model: next.model ?? state.execution.model }
-      : {}),
-    ...((next.effort ?? state.execution.effort)
-      ? { effort: next.effort ?? state.execution.effort }
-      : {}),
-  };
-  const changed =
-    merged.model !== state.execution.model || merged.effort !== state.execution.effort;
-  state.execution = merged;
+  const model = next.model ?? state.execution.model;
+  const effort = next.effort ?? state.execution.effort;
+  const changed = model !== state.execution.model || effort !== state.execution.effort;
+  state.execution = { ...(model && { model }), ...(effort && { effort }) };
   return changed;
+}
+
+function projectEvent(event?: StreamEvent): ProjectedRecordBatch {
+  return { events: event ? [event] : [], executionChanged: false };
+}
+
+function projectMessageToolResult(
+  message: Record<string, unknown>,
+  seen?: Set<string>,
+  contentOverride?: unknown,
+): StreamEvent | undefined {
+  const id = stringValue(message.toolCallId);
+  if (!claimToolId(id, seen)) return;
+  return projectToolResult(
+    message,
+    contentOverride === undefined ? message.content : contentOverride,
+    id,
+  );
 }
 
 // Both native session entries and runner message_end frames carry a Pi message.
@@ -614,13 +574,9 @@ function projectLivePiMessage(
     return { events, executionChanged };
   }
   if (message?.role === "toolResult" || message?.role === "tool_result") {
-    const id = stringValue(message.toolCallId);
-    if (!id || !state.seenToolResults.has(id)) {
-      if (id) state.seenToolResults.add(id);
-      return { events: [projectToolResult(message)], executionChanged: false };
-    }
+    return projectEvent(projectMessageToolResult(message, state.seenToolResults));
   }
-  return { events: [], executionChanged: false };
+  return projectEvent();
 }
 
 /** Project one line from an async runner `events.jsonl` incrementally without duplicates. */
@@ -634,52 +590,21 @@ export function projectAsyncEventRecord(
     return projectLivePiMessage(record.message, state, bridgeOwnedTools);
   }
   if (type === "tool_execution_start") {
-    const toolName = stringValue(record.toolName);
-    if (!toolName) return { events: [], executionChanged: false };
-    const toolUseId = stringValue(record.toolCallId);
-    if (toolUseId && state.seenToolUses.has(toolUseId)) {
-      return { events: [], executionChanged: false };
-    }
-    if (toolUseId) state.seenToolUses.add(toolUseId);
-    const formatted = formatPiToolUse(toolName, objectValue(record.args), bridgeOwnedTools);
-    return {
-      events: [
-        {
-          kind: "tool_use",
-          ...formatted,
-          ...(toolUseId ? { toolUseId } : {}),
-        },
-      ],
-      executionChanged: false,
-    };
+    const name = stringValue(record.toolName);
+    const args = objectValue(record.args);
+    const id = stringValue(record.toolCallId);
+    if (!name) return projectEvent();
+    return projectEvent(projectToolUse(name, args, id, bridgeOwnedTools, state.seenToolUses));
   }
   if (type === "tool_execution_end") {
-    const toolUseId = stringValue(record.toolCallId);
-    if (toolUseId && state.seenToolResults.has(toolUseId)) {
-      return { events: [], executionChanged: false };
-    }
-    const resultObj = objectValue(record.result);
-    const rawContent = resultObj?.content ?? record.result;
-    if (rawContent === undefined && record.isError !== true) {
-      return { events: [], executionChanged: false };
-    }
-    if (toolUseId) state.seenToolResults.add(toolUseId);
-    const toolName = stringValue(record.toolName);
-    return {
-      events: [
-        {
-          kind: "tool_result",
-          content: extractPiToolResultText(rawContent),
-          ...(toolUseId ? { toolUseId } : {}),
-          ...(toolName ? { toolName } : {}),
-          ...(record.isError === true ? { isError: true } : {}),
-          ...(typeof record.durationMs === "number" ? { durationMs: record.durationMs } : {}),
-        },
-      ],
-      executionChanged: false,
-    };
+    const id = stringValue(record.toolCallId);
+    if (id && state.seenToolResults.has(id)) return projectEvent();
+    const rawContent = objectValue(record.result)?.content ?? record.result;
+    if (rawContent === undefined && record.isError !== true) return projectEvent();
+    if (id) state.seenToolResults.add(id);
+    return projectEvent(projectToolResult(record, rawContent, id || undefined, "runner"));
   }
-  return { events: [], executionChanged: false };
+  return projectEvent();
 }
 
 /** Project one line from a foreground `transcriptPath` JSONL incrementally. */
@@ -688,63 +613,71 @@ export function projectTranscriptArtifactRecord(
   state: SubagentProjectionState,
   bridgeOwnedTools?: ReadonlySet<string>,
 ): ProjectedRecordBatch {
+  return projectTranscriptRecord(record, state, bridgeOwnedTools);
+}
+
+function projectTranscriptRecord(
+  record: Record<string, unknown>,
+  state: SubagentProjectionState,
+  bridgeOwnedTools: ReadonlySet<string> | undefined,
+  batch?: { warnings: StreamEvent[]; toolCalls: Map<string, StreamEvent> },
+): ProjectedRecordBatch {
+  const warning = (event: StreamEvent): StreamEvent | undefined => {
+    if (!batch) return event;
+    batch.warnings.push(event);
+  };
   if (record.recordType === "truncated") {
-    return {
-      events: [
-        transcriptWarning(
-          stringValue(record.message) ??
-            "Child transcript was truncated; later records are missing.",
-        ),
-      ],
-      executionChanged: false,
-    };
+    const content =
+      stringValue(record.message) ?? "Child transcript was truncated; later records are missing.";
+    return projectEvent(warning(transcriptWarning(content)));
   }
-  if (record.recordType === "tool_start" && typeof record.toolName === "string") {
-    const toolUseId = stringValue(record.toolCallId);
-    if (toolUseId && state.seenToolUses.has(toolUseId)) {
-      return { events: [], executionChanged: false };
-    }
-    if (toolUseId) state.seenToolUses.add(toolUseId);
-    const formatted = formatPiToolUse(
-      record.toolName,
+  if (record.recordType === "tool_start") {
+    const toolName = stringValue(record.toolName);
+    if (toolName === undefined) return projectEvent();
+    const id = stringValue(record.toolCallId);
+    const event = projectToolUse(
+      toolName,
       parseToolArguments(record),
+      id,
       bridgeOwnedTools,
+      batch ? undefined : state.seenToolUses,
     );
-    return {
-      events: [
-        {
-          kind: "tool_use",
-          ...formatted,
-          ...(toolUseId ? { toolUseId } : {}),
-        },
-      ],
-      executionChanged: false,
-    };
+    if (id !== undefined && event) batch?.toolCalls.set(id, event);
+    return projectEvent(event);
   }
-  if (record.recordType !== "message") return { events: [], executionChanged: false };
+  if (record.recordType === "tool_end" && batch) {
+    const id = stringValue(record.toolCallId);
+    const call = id === undefined ? undefined : batch.toolCalls.get(id);
+    if (call && record.isError === true) call.isError = true;
+    return projectEvent();
+  }
+  if (record.recordType !== "message") return projectEvent();
   const message = objectValue(record.message);
-  if (!message) return { events: [], executionChanged: false };
+  if (!message) return projectEvent();
   const role = record.role ?? message.role;
   if (role === "assistant") {
+    // Tool calls are projected from tool_start records; projecting the copy
+    // embedded in message_end as well would duplicate every call.
     const executionChanged = mergeProjectionExecution(state, assistantExecution(message));
     const events = projectAssistantMessage(message, bridgeOwnedTools, false);
     return { events, executionChanged };
   }
   if (role === "toolResult" || role === "tool_result") {
-    const events: StreamEvent[] = [];
-    const toolUseId = stringValue(message.toolCallId);
-    if (!(toolUseId && state.seenToolResults.has(toolUseId))) {
-      if (toolUseId) state.seenToolResults.add(toolUseId);
-      events.push(projectToolResult(message, record.text));
-    }
+    const result = projectMessageToolResult(
+      message,
+      batch ? undefined : state.seenToolResults,
+      record.text,
+    );
+    const projected = projectEvent(result);
     if (record.outputTruncated === true) {
-      events.push(
+      const notice = warning(
         transcriptWarning("A child tool result was truncated; its output is incomplete."),
       );
+      if (notice) projected.events.push(notice);
     }
-    return { events, executionChanged: false };
+    return projected;
   }
-  return { events: [], executionChanged: false };
+  return projectEvent();
 }
 
 /** Project one entry from a native Pi Session v3 JSONL incrementally. */
@@ -753,21 +686,14 @@ export function projectSessionV3Record(
   state: SubagentProjectionState,
   bridgeOwnedTools?: ReadonlySet<string>,
 ): ProjectedRecordBatch {
-  if (record.type === "model_change") {
-    const model = sessionModel(record.provider, record.modelId);
+  if (record.type === "model_change" || record.type === "thinking_level_change") {
+    const next = sessionExecutionSetting(record);
     return {
       events: [],
-      executionChanged: model ? mergeProjectionExecution(state, { model }) : false,
+      executionChanged: Object.keys(next).length > 0 && mergeProjectionExecution(state, next),
     };
   }
-  if (record.type === "thinking_level_change") {
-    const effort = stringValue(record.thinkingLevel)?.trim();
-    return {
-      events: [],
-      executionChanged: effort ? mergeProjectionExecution(state, { effort }) : false,
-    };
-  }
-  if (record.type !== "message") return { events: [], executionChanged: false };
+  if (record.type !== "message") return projectEvent();
   return projectLivePiMessage(record.message, state, bridgeOwnedTools);
 }
 
@@ -776,35 +702,19 @@ export function resolveWorkflowStepIndex(
   childCount: number,
   fallbackIndex?: number,
 ): number | undefined {
-  if (
-    typeof row.stepIndex === "number" &&
-    Number.isInteger(row.stepIndex) &&
-    row.stepIndex >= 0 &&
-    row.stepIndex < childCount
-  ) {
-    return row.stepIndex;
-  }
+  const valid = (value: unknown): value is number =>
+    typeof value === "number" && Number.isInteger(value) && value >= 0 && value < childCount;
+  if (valid(row.stepIndex)) return row.stepIndex;
   const key = stringValue(row.childId) ?? stringValue(row.workflowKey);
   if (key) {
     const m = /^(?:task|step)-(\d+)$/.exec(key);
-    if (m) {
-      const idx = Number(m[1]) - 1;
-      if (Number.isInteger(idx) && idx >= 0 && idx < childCount) return idx;
-    }
+    if (m && valid(Number(m[1]) - 1)) return Number(m[1]) - 1;
   }
-  if (
-    fallbackIndex !== undefined &&
-    Number.isInteger(fallbackIndex) &&
-    fallbackIndex >= 0 &&
-    fallbackIndex < childCount
-  ) {
-    return fallbackIndex;
-  }
-  return undefined;
+  return valid(fallbackIndex) ? fallbackIndex : undefined;
 }
 
 export function isSafeChildRunId(value: string): boolean {
-  return isSafeSingleSegment(value);
+  return value.length > 0 && value !== "." && value !== ".." && !/[/\\]/.test(value);
 }
 
 export type StopTarget =
@@ -847,14 +757,16 @@ function stopInboxClosed(asyncDir: string): boolean {
   return fs.existsSync(path.join(asyncDir, "control", "stop-inbox-closed.json"));
 }
 
-function childIdentityCandidates(step: SubagentStepIdentity, index: number): string[] {
-  return [...new Set([step.childId, step.workflowKey, step.runId, `step:${index}`])].filter(
-    (value): value is string => typeof value === "string" && value.length > 0,
-  );
+function readStopStatus(asyncDir: string): Record<string, unknown> | undefined {
+  try {
+    return objectValue(JSON.parse(fs.readFileSync(path.join(asyncDir, "status.json"), "utf8")));
+  } catch {
+    return undefined;
+  }
 }
 
-function isSafeSingleSegment(value: string): boolean {
-  return value.length > 0 && value !== "." && value !== ".." && !/[/\\]/.test(value);
+function isStoppableRunState(state: unknown): boolean {
+  return state === "running" || state === "queued";
 }
 
 /** Validate on-disk ownership and exact target scope before writing a stop request. */
@@ -862,42 +774,33 @@ export async function executeFallbackAsyncStop(
   target: StopTarget,
   opts: FallbackAsyncStopOptions,
 ): Promise<FallbackAsyncStopResult> {
-  const unavailable =
-    target.scope === "child"
-      ? "child_stop_unavailable_bridge_disconnected"
-      : "run_stop_unavailable_bridge_disconnected";
-  let status: Record<string, unknown>;
-  try {
-    const parsed = objectValue(
-      JSON.parse(fs.readFileSync(path.join(target.run.asyncDir, "status.json"), "utf8")),
-    );
-    if (!parsed) return { ok: false, error: unavailable };
-    status = parsed;
-  } catch {
-    return { ok: false, error: unavailable };
-  }
+  const unavailable: FallbackAsyncStopResult = {
+    ok: false,
+    error:
+      target.scope === "child"
+        ? "child_stop_unavailable_bridge_disconnected"
+        : "run_stop_unavailable_bridge_disconnected",
+  };
+  const { asyncDir } = target.run;
+  const status = readStopStatus(asyncDir);
+  if (!status) return unavailable;
 
   const workflow = status.mode === "workflow";
   if (
     status.runId !== target.run.runId ||
     !opts.ownsSession(stringValue(status.sessionId)) ||
-    status.state === "paused" ||
-    (status.state !== "running" && status.state !== "queued") ||
-    (workflow && target.scope !== "child")
+    !isStoppableRunState(status.state) ||
+    (workflow && target.scope !== "child") ||
+    (!workflow && stopInboxClosed(asyncDir))
   ) {
-    return { ok: false, error: unavailable };
-  }
-  if (!workflow && stopInboxClosed(target.run.asyncDir)) {
-    return { ok: false, error: unavailable };
+    return unavailable;
   }
 
-  let stopDir = target.run.asyncDir;
-  let payload: { source: string; targetIndex?: number; childId?: string } = {
-    source: "panel-host-fallback",
-  };
+  let stopDir = asyncDir;
+  let childTarget: { targetIndex: number; childId: string } | undefined;
   if (target.scope === "child") {
     const targetIndex = target.child.stepIndex;
-    if (!Number.isInteger(targetIndex) || targetIndex < 0) return { ok: false, error: unavailable };
+    if (!Number.isInteger(targetIndex) || targetIndex < 0) return unavailable;
     const steps = Array.isArray(status.steps) ? status.steps : [];
     const matches = steps.flatMap((rawStep, index) => {
       const step = objectValue(rawStep);
@@ -910,22 +813,15 @@ export async function executeFallbackAsyncStop(
       matches[0].index !== targetIndex ||
       (matches[0].step.status !== "pending" && matches[0].step.status !== "running")
     ) {
-      return { ok: false, error: unavailable };
+      return unavailable;
     }
     if (workflow) {
       // Async workflow controllers live in-process in Pi, while each async child
       // step runs in its own sibling detached runner directory with a control inbox.
       const childRunId = stringValue(matches[0].step.runId);
-      if (!childRunId || !isSafeSingleSegment(childRunId)) return { ok: false, error: unavailable };
-      const childAsyncDir = path.join(path.dirname(target.run.asyncDir), childRunId);
-      let childStatus: Record<string, unknown> | undefined;
-      try {
-        childStatus = objectValue(
-          JSON.parse(fs.readFileSync(path.join(childAsyncDir, "status.json"), "utf8")),
-        );
-      } catch {
-        return { ok: false, error: unavailable };
-      }
+      if (!childRunId || !isSafeChildRunId(childRunId)) return unavailable;
+      const childAsyncDir = path.join(path.dirname(asyncDir), childRunId);
+      const childStatus = readStopStatus(childAsyncDir);
       if (
         !childStatus ||
         childStatus.runId !== childRunId ||
@@ -933,20 +829,14 @@ export async function executeFallbackAsyncStop(
           childStatus.parentWorkflowRunId !== status.runId) ||
         !opts.ownsSession(stringValue(childStatus.sessionId)) ||
         childStatus.mode === "workflow" ||
-        childStatus.state === "paused" ||
-        (childStatus.state !== "running" && childStatus.state !== "queued") ||
+        !isStoppableRunState(childStatus.state) ||
         stopInboxClosed(childAsyncDir)
       ) {
-        return { ok: false, error: unavailable };
+        return unavailable;
       }
       stopDir = childAsyncDir;
-      payload = { source: "panel-host-fallback" };
     } else {
-      payload = {
-        targetIndex,
-        childId: target.child.canonicalChildId,
-        source: "panel-host-fallback",
-      };
+      childTarget = { targetIndex, childId: target.child.canonicalChildId };
     }
   }
 
@@ -960,17 +850,13 @@ export async function executeFallbackAsyncStop(
           requestAsyncStop: NonNullable<FallbackAsyncStopOptions["requestAsyncStopImpl"]>;
         }
       ).requestAsyncStop;
-    const requestPath = await requestAsyncStop(stopDir, payload);
+    const requestPath = await requestAsyncStop(stopDir, {
+      ...childTarget,
+      source: "panel-host-fallback",
+    });
     return { ok: true, requestPath };
   } catch (error) {
-    return {
-      ok: false,
-      error:
-        target.scope === "child"
-          ? unavailable
-          : error instanceof Error
-            ? error.message
-            : String(error),
-    };
+    if (target.scope === "child") return unavailable;
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
 }

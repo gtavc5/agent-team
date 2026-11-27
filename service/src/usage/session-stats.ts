@@ -239,36 +239,32 @@ export function sessionStats(baseDir: string, { workspaceId, offset, limit }: St
   // Read only the ID and model, without migrating history or treating reply time as a model clock.
   const file = historyFile(baseDir);
   if (!existsSync(file)) return page;
-  const db = openPrivateDatabase(file, { readOnly: true });
-  try {
-    const query = `FROM messages WHERE session = ? AND kind = 'agent' AND status IN ('done','error') AND json_type(body,'$.turnId')='text'`;
-    db.exec("BEGIN");
-    const total = Number(
-      db
-        .prepare(`SELECT count(DISTINCT json_extract(body,'$.turnId')) AS n ${query}`)
-        .get(workspaceId)?.n,
-    );
-    const rows = db
-      .prepare(
-        `WITH replies AS (SELECT seq,id,json_extract(body,'$.turnId') AS turnId,json_extract(body,'$.model') AS model ${query}),
+  using db = openPrivateDatabase(file, { readOnly: true });
+  const query = `FROM messages WHERE session = ? AND kind = 'agent' AND status IN ('done','error') AND json_type(body,'$.turnId')='text'`;
+  db.exec("BEGIN");
+  const total = Number(
+    db
+      .prepare(`SELECT count(DISTINCT json_extract(body,'$.turnId')) AS n ${query}`)
+      .get(workspaceId)?.n,
+  );
+  const rows = db
+    .prepare(
+      `WITH replies AS (SELECT seq,id,json_extract(body,'$.turnId') AS turnId,json_extract(body,'$.model') AS model ${query}),
       page AS (SELECT turnId, min(seq) AS first FROM replies GROUP BY turnId ORDER BY first DESC LIMIT ? OFFSET ?)
       SELECT replies.* FROM page JOIN replies USING(turnId) ORDER BY page.first DESC, replies.seq`,
-      )
-      .all(workspaceId, limit, offset);
-    const turns = new Map<string, StatsTurn>();
-    for (const row of rows) {
-      const id = String(row.turnId);
-      const turn: StatsTurn = turns.get(id) ?? { turnId: id, trigger: "Unknown", steps: [] };
-      turn.steps.push({
-        stepId: String(row.id),
-        kind: "model",
-        boundary: "gap",
-        ...(typeof row.model === "string" && { model: row.model }),
-      });
-      turns.set(id, turn);
-    }
-    return { ...page, total, turns: [...turns.values()] };
-  } finally {
-    db.close();
+    )
+    .all(workspaceId, limit, offset);
+  const turns = new Map<string, StatsTurn>();
+  for (const row of rows) {
+    const id = String(row.turnId);
+    const turn: StatsTurn = turns.get(id) ?? { turnId: id, trigger: "Unknown", steps: [] };
+    turn.steps.push({
+      stepId: String(row.id),
+      kind: "model",
+      boundary: "gap",
+      ...(typeof row.model === "string" && { model: row.model }),
+    });
+    turns.set(id, turn);
   }
+  return { ...page, total, turns: [...turns.values()] };
 }

@@ -108,6 +108,16 @@ const SAMPLE = [
   "Last paragraph.",
 ].join("\n");
 
+const staticMd = (text: string) => renderToStaticMarkup(<MdBlock>{text}</MdBlock>);
+const staticStream = (text: string) =>
+  renderToStaticMarkup(<StreamingMdBlock>{text}</StreamingMdBlock>);
+const md = (text: string) => render(<MdBlock>{text}</MdBlock>).container;
+const html = (text: string) => md(text).innerHTML;
+async function math(text: string) {
+  await loadMath();
+  return md(text);
+}
+
 describe("streaming markdown blocks", () => {
   it("splits only where a new top-level block starts", () => {
     // A list item or an indented line may continue what came before.
@@ -126,16 +136,13 @@ describe("streaming markdown blocks", () => {
 
   it("resolves references with escaped closing brackets in their label", () => {
     const text = "See [docs][a\\]b].\n\n[a\\]b]: https://example.com";
-    const whole = renderToStaticMarkup(<MdBlock>{text}</MdBlock>);
+    const whole = staticMd(text);
     expect(whole).toContain('href="https://example.com"');
-    expect(renderToStaticMarkup(<StreamingMdBlock>{text}</StreamingMdBlock>)).toBe(whole);
+    expect(staticStream(text)).toBe(whole);
   });
 
   it("matches one parse around HTML comments and inline triple backticks", () => {
-    const same = (text: string) =>
-      expect(renderToStaticMarkup(<StreamingMdBlock>{text}</StreamingMdBlock>)).toBe(
-        renderToStaticMarkup(<MdBlock>{text}</MdBlock>),
-      );
+    const same = (text: string) => expect(staticStream(text)).toBe(staticMd(text));
     same("Before.\n\n<!--\nhidden\n\nstill hidden\n-->\n\nAfter.");
     same("```x``` is inline here.\n\nText.\n\n```\ncode 1\n\ncode 2\n```\n\nEnd.");
   });
@@ -143,9 +150,7 @@ describe("streaming markdown blocks", () => {
   it("renders exactly what one parse of the whole text renders, at every length", () => {
     for (let cut = 1; cut <= SAMPLE.length; cut += 7) {
       const text = SAMPLE.slice(0, cut);
-      expect(renderToStaticMarkup(<StreamingMdBlock>{text}</StreamingMdBlock>)).toBe(
-        renderToStaticMarkup(<MdBlock>{text}</MdBlock>),
-      );
+      expect(staticStream(text)).toBe(staticMd(text));
     }
   });
 
@@ -259,9 +264,7 @@ describe("math", () => {
   });
 
   it("renders text inside embedded math without losing subscripts", async () => {
-    await loadMath();
-    const source = String.raw`$$\text{first_item $x_i=\text{foo_bar}$ last_item}$$`;
-    const { container } = render(<MdBlock>{source}</MdBlock>);
+    const container = await math(String.raw`$$\text{first_item $x_i=\text{foo_bar}$ last_item}$$`);
     expect(container.querySelector(".katex-error")).toBeNull();
     expect(container.querySelector(".katex math msub > mi")?.textContent).toBe("x");
     expect(container.querySelector(".katex math mtext")?.textContent).toContain("first_item");
@@ -269,32 +272,26 @@ describe("math", () => {
   });
 
   it("ignores TeX comments when tracking text and math modes", async () => {
-    await loadMath();
     const source = ["$$", String.raw`\text{Label $x % \text{`, "_i", "% }", "$}", "$$"].join("\n");
-    const { container } = render(<MdBlock>{source}</MdBlock>);
+    const container = await math(source);
     expect(container.querySelector(".katex-error")).toBeNull();
     expect(container.querySelector(".katex math msub")?.textContent).toBe("xi");
   });
 
   it("leaves prices and code alone", async () => {
-    await loadMath();
-    const { container } = render(<MdBlock>{"costs $5 and $10, run `echo $a$`"}</MdBlock>);
+    const container = await math("costs $5 and $10, run `echo $a$`");
     expect(container.querySelector(".katex")).toBeNull();
     expect(container.textContent).toBe("costs $5 and $10, run echo $a$");
   });
 
   it("renders a ```math fence as display math, not as highlighted code", async () => {
-    await loadMath();
-    const { container } = render(<MdBlock>{"```math\nE = mc^2\n```"}</MdBlock>);
+    const container = await math("```math\nE = mc^2\n```");
     expect(container.querySelector(".katex-display")).not.toBeNull();
     expect(container.querySelector(".hljs")).toBeNull();
   });
 
   it("renders display math with TeX on its $$ lines, and what follows as text", async () => {
-    await loadMath();
-    const { container } = render(
-      <MdBlock>{"$$\\begin{aligned}\na &= b\n\\end{aligned}$$\n\nAfter."}</MdBlock>,
-    );
+    const container = await math("$$\\begin{aligned}\na &= b\n\\end{aligned}$$\n\nAfter.");
     expect(container.querySelector(".katex-display")).not.toBeNull();
     expect(container.querySelector(".katex-error")).toBeNull();
     expect(container.querySelector("p")?.textContent).toBe("After.");
@@ -449,7 +446,6 @@ describe("markdown in a row", () => {
 
 describe("html in agent markdown", () => {
   it("breaks the line at a <br> in a list item, a table cell or a paragraph; other tags stay text", () => {
-    const html = (md: string) => render(<MdBlock>{md}</MdBlock>).container.innerHTML;
     expect(html("- first<br>second\n- x<br/>y")).toBe(
       "<ul>\n<li>first<br>\nsecond</li>\n<li>x<br>\ny</li>\n</ul>",
     );
@@ -459,7 +455,6 @@ describe("html in agent markdown", () => {
   });
 
   it("folds <details><summary> around the markdown between the tags, however they are laid out", () => {
-    const html = (md: string) => render(<MdBlock>{md}</MdBlock>).container.innerHTML;
     expect(
       html("Done.\n\n<details><summary>Facts so far</summary>\n\n- **a**: `b`\n- c\n\n</details>"),
     ).toBe(
@@ -486,7 +481,6 @@ describe("html in agent markdown", () => {
   });
 
   it("bolds **…** around quotes, brackets and code in Chinese prose", () => {
-    const html = (md: string) => render(<MdBlock>{md}</MdBlock>).container.innerHTML;
     expect(html("状态是**“done”**。")).toBe("<p>状态是<strong>“done”</strong>。</p>");
     expect(html('看**"x"**和**「y」**')).toBe(
       '<p>看<strong>"x"</strong>和<strong>「y」</strong></p>',
@@ -497,7 +491,6 @@ describe("html in agent markdown", () => {
   });
 
   it("takes a fold's tags only where they stand as blocks", () => {
-    const html = (md: string) => render(<MdBlock>{md}</MdBlock>).container.innerHTML;
     // In a sentence the tag is text, in a reply and in a board row alike.
     expect(html("use <details> here")).toBe("<p>use &lt;details&gt; here</p>");
     expect(html("<details> is an HTML element.\n\n## Next")).toBe(
@@ -507,13 +500,9 @@ describe("html in agent markdown", () => {
       "Render <details> folds",
     );
     // Folds back to back, with no blank line, and on one line.
-    const two = render(
-      <MdBlock>
-        {
-          "<details><summary>A</summary>\n\nx\n\n</details>\n<details><summary>B</summary>\n\ny\n\n</details>"
-        }
-      </MdBlock>,
-    ).container;
+    const fold = (title: string, body: string) =>
+      `<details><summary>${title}</summary>\n\n${body}\n\n</details>`;
+    const two = md(`${fold("A", "x")}\n${fold("B", "y")}`);
     expect([...two.querySelectorAll("summary")].map((s) => s.textContent)).toEqual(["A", "B"]);
     expect(two.innerHTML).not.toContain("&lt;");
     expect(

@@ -153,14 +153,13 @@ describe("connection liveness", () => {
 
 describe("resync detail refetch", () => {
   it("re-fetches bodies for a message the user was watching live", () => {
-    const { result } = renderHook(useServer);
-    const ws = FakeSocket.instances[0];
-    act(() => {
-      openSnapshot(ws);
-      ws.receive(workspacePage([initialReply()]));
-      // Streamed live: full thinking body on the client.
-      ws.receive(streamFrame({ kind: "thinking", content: "long reasoning" }));
-    });
+    const { result, ws } = connected();
+    // Streamed live: full thinking body on the client.
+    receive(
+      ws,
+      workspacePage([initialReply()]),
+      streamFrame({ kind: "thinking", content: "long reasoning" }),
+    );
     act(() => {
       vi.runOnlyPendingTimers();
     });
@@ -192,28 +191,21 @@ describe("resync detail refetch", () => {
 
 describe("message_done status patch", () => {
   it("applies the effort and context reported at the end of the turn", () => {
-    const { result } = renderHook(useServer);
-    const ws = FakeSocket.instances[0];
-    act(() => {
-      openSnapshot(ws);
-      ws.receive(newMessageFrame("w", initialReply()));
-      const context = { tokens: 4000, window: 264600 };
-      ws.receive(replyDone({ effort: "medium", context }));
-    });
-    const m = result.current.workspaces[0].messages[0];
-    expect(m.effort).toBe("medium");
-    expect(m.context).toEqual({ tokens: 4000, window: 264600 });
+    const { result, ws } = connected();
+    const context = { tokens: 4000, window: 264600 };
+    receive(ws, newMessageFrame("w", initialReply()), replyDone({ effort: "medium", context }));
+    expect(result.current.workspaces[0].messages[0]).toMatchObject({ effort: "medium", context });
   });
 
   it("ends a live thinking block and records the turn's thinking", () => {
     const { result, ws } = connected();
-    act(() => {
-      ws.receive(newMessageFrame("w", liveMessage()));
-      ws.receive(streamFrame({ kind: "thinking_delta", content: "" }));
-      ws.receive(streamFrame({ kind: "thinking_delta", content: "weighing it" }));
-      const thinking = { tokens: 1200, durationMs: 45_000 };
-      ws.receive(replyDone({ thinking }));
-    });
+    receive(
+      ws,
+      newMessageFrame("w", liveMessage()),
+      streamFrame({ kind: "thinking_delta", content: "" }),
+      streamFrame({ kind: "thinking_delta", content: "weighing it" }),
+      replyDone({ thinking: { tokens: 1200, durationMs: 45_000 } }),
+    );
     const m = result.current.workspaces[0].messages[0];
     expect(m.liveThinking).toBeUndefined();
     expect(m.liveThinkingSince).toBeUndefined();
@@ -223,28 +215,20 @@ describe("message_done status patch", () => {
 
 describe("message_done ordering", () => {
   it("applies events still waiting for a frame before finishing the message", () => {
-    const { result } = renderHook(useServer);
-    const ws = FakeSocket.instances[0];
-    act(() => {
-      openSnapshot(ws);
-      ws.receive(newMessageFrame("w", initialReply()));
-      const trace = { eventCount: 1, transcriptRevision: 1, lastTool: "Read" };
-      ws.receive(streamFrame(subagentEvent("subagent_start", "t", { description: "d" })));
-      ws.receive(streamFrame(subagentEvent("subagent_enrichment", "t", trace)));
-      // No animation frame yet: message_done arrives with the stripped copy.
-      ws.receive(
-        replyDone({
-          events: [subagentEvent("subagent_start", "t", { description: "d", ...trace })],
-        }),
-      );
-    });
+    const { result, ws } = connected();
+    const trace = { eventCount: 1, transcriptRevision: 1, lastTool: "Read" };
+    const start = subagentEvent("subagent_start", "t", { description: "d" });
+    // No animation frame yet: message_done arrives with the stripped copy.
+    receive(
+      ws,
+      newMessageFrame("w", initialReply()),
+      streamFrame(start),
+      streamFrame(subagentEvent("subagent_enrichment", "t", trace)),
+      replyDone({ events: [{ ...start, subagent: { ...start.subagent!, ...trace } }] }),
+    );
     const m = result.current.workspaces[0].messages[0];
     expect(m.status).toBe("done");
-    expect(m.events?.[0].subagent).toMatchObject({
-      eventCount: 1,
-      transcriptRevision: 1,
-      lastTool: "Read",
-    });
+    expect(m.events?.[0].subagent).toMatchObject(trace);
   });
 });
 
@@ -253,22 +237,13 @@ describe("snapshot replies after events still waiting for a frame", () => {
     const { result, ws } = connected();
     receive(ws, initialLivePage());
     // Same frame: a delta, a tool call, then a resync page that has both.
-    act(() => {
-      ws.receive(streamFrame({ kind: "text_delta", content: " world" }));
-      ws.receive(streamFrame({ kind: "tool_use", content: "**Read** a", toolUseId: "t1" }));
-      ws.receive(
-        messagePage(
-          "w",
-          [
-            liveMessage({
-              content: "Hello world",
-              events: [{ kind: "tool_use", content: "**Read** a", toolUseId: "t1" }],
-            }),
-          ],
-          { before: null },
-        ),
-      );
-    });
+    const call = { kind: "tool_use", content: "**Read** a", toolUseId: "t1" };
+    receive(
+      ws,
+      streamFrame({ kind: "text_delta", content: " world" }),
+      streamFrame(call),
+      workspacePage([liveMessage({ content: "Hello world", events: [call] })]),
+    );
     frame();
     const m = result.current.workspaces[0].messages[0];
     expect(m.content).toBe("Hello world");
@@ -279,9 +254,11 @@ describe("snapshot replies after events still waiting for a frame", () => {
     const { result, ws } = connected();
     receive(ws, initialLivePage());
     const call = { kind: "tool_use", content: "**Read** a", toolUseId: "t1" };
-    act(() => {
-      ws.receive(streamFrame(call));
-      ws.receive({ type: "message_details", workspaceId: "w", messageId: "m1", events: [call] });
+    receive(ws, streamFrame(call), {
+      type: "message_details",
+      workspaceId: "w",
+      messageId: "m1",
+      events: [call],
     });
     frame();
     expect(result.current.workspaces[0].messages[0].events).toHaveLength(1);
@@ -395,19 +372,22 @@ describe("sending", () => {
         canCancel: message.status === "queued" && !message.steering,
       };
     };
-    act(() => live.ws.receive(page({ queuedFor: "original", steering: true })));
-    act(() => {
-      live.ws.receive(update({ status: "queued", queuedFor: "successor", steering: false }));
-      fresh.ws.receive(page({ queuedFor: "successor" }));
-    });
-    expect(visible(live)).toEqual(visible(fresh));
-    expect(visible(live)).toEqual({ queuedFor: "successor", steering: false, canCancel: true });
-    act(() => {
-      live.ws.receive(update({ status: "done", queuedFor: null, steering: false }));
-      fresh.ws.receive(page({ status: "done" }));
-    });
-    expect(visible(live)).toEqual(visible(fresh));
-    expect(visible(live)).toEqual({ queuedFor: undefined, steering: false, canCancel: false });
+    receive(live.ws, page({ queuedFor: "original", steering: true }));
+    for (const [status, queuedFor] of [
+      ["queued", "successor"],
+      ["done", null],
+    ] as const) {
+      act(() => {
+        live.ws.receive(update({ status, queuedFor, steering: false }));
+        fresh.ws.receive(page(queuedFor ? { queuedFor } : { status }));
+      });
+      expect(visible(live)).toEqual(visible(fresh));
+      expect(visible(live)).toEqual({
+        queuedFor: queuedFor ?? undefined,
+        steering: false,
+        canCancel: status === "queued",
+      });
+    }
   });
 
   it("reports a message it could not send instead of dropping it silently", async () => {
@@ -422,42 +402,36 @@ describe("sending", () => {
     expect(result.current.lastError).toMatch(/not connected/i);
   });
 
-  it("holds a send until a pending probe is answered", async () => {
-    const { result, ws } = connected();
-    act(() => setVisibility("visible"));
-    expect(ws.frames().at(-1)).toEqual({ type: "ping" });
-    let sent: Promise<string> | undefined;
-    act(() => {
-      sent = result.current.sendMessage("w", "hi");
-    });
-    expect(sentMessages()).toEqual([]);
-    await act(async () => {
-      ws.receive({ type: "pong" });
-      await sent;
-    });
-    expect(await sent).toBe("unknown"); // This server does not advertise receipts.
-    expect(sentMessages()).toMatchObject([{ content: "hi" }]);
-  });
-
-  it("does not write into a socket the probe finds dead (phone just woke up)", async () => {
-    const { result, ws } = connected();
-    act(() => setVisibility("visible"));
-    let sent: Promise<string> | undefined;
-    act(() => {
-      sent = result.current.sendMessage("w", "hi");
-    });
-    await act(async () => {
-      vi.advanceTimersByTime(PROBE_TIMEOUT_MS);
-      await sent;
-    });
-    expect(await sent).toBe("not_sent");
-    expect(ws.readyState).toBe(FakeSocket.CLOSED);
-    expect(sentMessages()).toEqual([]);
-  });
+  it.each(["pong", "timeout"])(
+    "holds a send until the foreground probe gets %s",
+    async (outcome) => {
+      const { result, ws } = connected();
+      act(() => setVisibility("visible"));
+      expect(ws.frames().at(-1)).toEqual({ type: "ping" });
+      let sent!: ReturnType<typeof result.current.sendMessage>;
+      act(() => {
+        sent = result.current.sendMessage("w", "hi");
+      });
+      expect(sentMessages()).toEqual([]);
+      await act(async () => {
+        if (outcome === "pong") ws.receive({ type: "pong" });
+        else vi.advanceTimersByTime(PROBE_TIMEOUT_MS);
+        await sent;
+      });
+      if (outcome === "pong") {
+        expect(await sent).toBe("unknown"); // This server does not advertise receipts.
+        expect(sentMessages()).toMatchObject([{ content: "hi" }]);
+      } else {
+        expect(await sent).toBe("not_sent");
+        expect(ws.readyState).toBe(FakeSocket.CLOSED);
+        expect(sentMessages()).toEqual([]);
+      }
+    },
+  );
 });
 
 describe("connection attempts", () => {
-  it("replaces an attempt that hangs in CONNECTING (network switch)", () => {
+  it.each(["hangs", "opens"])("enforces the CONNECTING deadline when the attempt %s", (outcome) => {
     const { ws } = connected();
     act(() => ws.drop());
     advanceTime(2_000);
@@ -465,21 +439,15 @@ describe("connection attempts", () => {
     expect(attempt).not.toBe(ws);
     expect(attempt.readyState).toBe(FakeSocket.CONNECTING);
     act(() => setVisibility("visible"));
+    if (outcome === "opens") act(() => openSocket(attempt, init));
     advanceTime(PROBE_TIMEOUT_MS);
-    expect(attempt.readyState).toBe(FakeSocket.CLOSED);
-    expect(FakeSocket.instances.at(-1)).not.toBe(attempt);
-  });
-
-  it("keeps an attempt that opens within the deadline", () => {
-    const { ws } = connected();
-    act(() => ws.drop());
-    advanceTime(2_000);
-    const attempt = latestSocket();
-    act(() => setVisibility("visible"));
-    act(() => openSocket(attempt, init));
-    advanceTime(PROBE_TIMEOUT_MS);
-    expect(FakeSocket.instances.at(-1)).toBe(attempt);
-    expect(attempt.readyState).toBe(FakeSocket.OPEN);
+    if (outcome === "opens") {
+      expect(latestSocket()).toBe(attempt);
+      expect(attempt.readyState).toBe(FakeSocket.OPEN);
+    } else {
+      expect(attempt.readyState).toBe(FakeSocket.CLOSED);
+      expect(latestSocket()).not.toBe(attempt);
+    }
   });
 
   it("gives the attempt that replaces a dead socket the same deadline", () => {

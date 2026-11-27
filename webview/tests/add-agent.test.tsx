@@ -3,7 +3,9 @@ import { describe, it, expect, vi, afterEach } from "vitest";
 import { render, fireEvent, act } from "@testing-library/react";
 import { AddAgentDialog, CodexSetupDialog, CODEX_LOGIN_COMMAND } from "../src/workspace/dialogs";
 import { CODEX_SETUP_VALUE } from "../src/workspace/models";
+import type { ComponentProps } from "react";
 import type { AgentPreset, CodexAuthState, ModelOption } from "../src/state/useServer";
+import { advanceTime } from "./helpers/appTestKit";
 
 const models: ModelOption[] = [
   {
@@ -37,13 +39,32 @@ const unauthedCodex: CodexAuthState = {
   checkedAt: 1,
 };
 
+const noop = () => {};
+const addDialog = (props: Partial<ComponentProps<typeof AddAgentDialog>> = {}) => (
+  <AddAgentDialog
+    presets={[{ name: "Kisara", avatar: "k", color: "#fff" }]}
+    models={models}
+    onClose={noop}
+    onAdd={noop}
+    onOpenCodexSetup={noop}
+    {...props}
+  />
+);
+const setup = (props: Partial<ComponentProps<typeof CodexSetupDialog>> = {}) => (
+  <CodexSetupDialog
+    codexAuth={unauthedCodex}
+    rechecking={false}
+    onRecheck={noop}
+    onClose={noop}
+    {...props}
+  />
+);
+
 const dialog = (
   presets: AgentPreset[] = [{ name: "Kisara", avatar: "k.jpg", color: "#D8A0D8" }],
 ) => {
   const onAdd = vi.fn();
-  const utils = render(
-    <AddAgentDialog presets={presets} models={models} onClose={() => {}} onAdd={onAdd} />,
-  );
+  const utils = render(addDialog({ presets, onAdd, onOpenCodexSetup: undefined }));
   const model = () => utils.getByText("Model").parentElement!.querySelector("select")!;
   const effort = () => utils.queryByLabelText("Reasoning effort") as HTMLSelectElement | null;
   const levels = () => [...effort()!.options].map((o) => o.textContent);
@@ -107,14 +128,12 @@ describe("adding an agent", () => {
       { id: "openai-codex/gpt-5.4", label: "GPT-5.4 (Pi)", backend: "pi" },
     ];
     const utils = render(
-      <AddAgentDialog
-        presets={[{ name: "Lead", avatar: "L", color: "#528bff", model: "gpt-6-astra" }]}
-        models={withPiCodex}
-        codexAuth={unauthedCodex}
-        onOpenCodexSetup={onOpenSetup}
-        onClose={() => {}}
-        onAdd={() => {}}
-      />,
+      addDialog({
+        presets: [{ name: "Lead", avatar: "L", color: "#528bff", model: "gpt-6-astra" }],
+        models: withPiCodex,
+        codexAuth: unauthedCodex,
+        onOpenCodexSetup: onOpenSetup,
+      }),
     );
     const select = utils.getByText("Model").parentElement!.querySelector("select")!;
     const groups = [...select.querySelectorAll("optgroup")].map((g) => [
@@ -144,52 +163,38 @@ describe("adding an agent", () => {
   });
 
   it("hides the Codex hint when the CLI is unavailable and unlocks live when authenticated", () => {
+    const codex = models.filter((m) => m.backend === "codex");
     const utils = render(
-      <AddAgentDialog
-        presets={[{ name: "Kisara", avatar: "k", color: "#fff" }]}
-        models={models.filter((m) => m.backend === "codex")}
-        codexAuth={{
+      addDialog({
+        models: codex,
+        codexAuth: {
           cliAvailable: false,
           authenticated: false,
           status: "unavailable",
           checkedAt: 1,
-        }}
-        onOpenCodexSetup={() => {}}
-        onClose={() => {}}
-        onAdd={() => {}}
-      />,
+        },
+      }),
     );
+    const disabled = () =>
+      (utils.getByRole("button", { name: "Add" }) as HTMLButtonElement).disabled;
     expect(utils.queryByText("Codex (not signed in)")).toBeNull();
-    expect((utils.getByRole("button", { name: "Add" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(disabled()).toBe(true);
 
     // Unauthenticated with CLI available, then live unlock refreshes selectable models.
-    utils.rerender(
-      <AddAgentDialog
-        presets={[{ name: "Kisara", avatar: "k", color: "#fff" }]}
-        models={[]}
-        codexAuth={unauthedCodex}
-        onOpenCodexSetup={() => {}}
-        onClose={() => {}}
-        onAdd={() => {}}
-      />,
-    );
+    utils.rerender(addDialog({ models: [], codexAuth: unauthedCodex }));
     expect(utils.getByText("Codex (not signed in)")).toBeTruthy();
-    expect((utils.getByRole("button", { name: "Add" }) as HTMLButtonElement).disabled).toBe(true);
-
+    expect(disabled()).toBe(true);
     utils.rerender(
-      <AddAgentDialog
-        presets={[{ name: "Kisara", avatar: "k", color: "#fff" }]}
-        models={models.filter((m) => m.backend === "codex")}
-        codexAuth={{ ...unauthedCodex, authenticated: true, status: "authenticated" }}
-        onOpenCodexSetup={() => {}}
-        onClose={() => {}}
-        onAdd={() => {}}
-      />,
+      addDialog({
+        models: codex,
+        codexAuth: { ...unauthedCodex, authenticated: true, status: "authenticated" },
+      }),
     );
     expect(utils.queryByText("Codex (not signed in)")).toBeNull();
-    const select = utils.getByText("Model").parentElement!.querySelector("select")!;
-    expect(select.value).toBe("gpt-6-astra");
-    expect((utils.getByRole("button", { name: "Add" }) as HTMLButtonElement).disabled).toBe(false);
+    expect(utils.getByText("Model").parentElement!.querySelector("select")!.value).toBe(
+      "gpt-6-astra",
+    );
+    expect(disabled()).toBe(false);
   });
 });
 
@@ -208,14 +213,9 @@ describe("CodexSetupDialog", () => {
     });
     const onRecheck = vi.fn();
     const onClose = vi.fn();
-    const view = render(
-      <CodexSetupDialog
-        codexAuth={unauthedCodex}
-        rechecking={false}
-        onRecheck={onRecheck}
-        onClose={onClose}
-      />,
-    );
+    const dialog = (props: Parameters<typeof setup>[0] = {}) =>
+      setup({ onRecheck, onClose, ...props });
+    const view = render(dialog());
 
     expect(view.getByText(CODEX_LOGIN_COMMAND)).toBeTruthy();
     await act(async () => {
@@ -224,77 +224,45 @@ describe("CodexSetupDialog", () => {
     });
     expect(writeText).toHaveBeenCalledWith(CODEX_LOGIN_COMMAND);
     expect(view.getByRole("button", { name: "Copied" })).toBeTruthy();
-    act(() => {
-      vi.advanceTimersByTime(2000);
-    });
+    advanceTime(2000);
     expect(view.getByRole("button", { name: "Copy" })).toBeTruthy();
 
     // Start re-check, remain unauthenticated, and see feedback.
     fireEvent.click(view.getByRole("button", { name: "Re-check" }));
     expect(onRecheck).toHaveBeenCalledTimes(1);
-    view.rerender(
-      <CodexSetupDialog
-        codexAuth={unauthedCodex}
-        rechecking={true}
-        onRecheck={onRecheck}
-        onClose={onClose}
-      />,
-    );
+    view.rerender(dialog({ rechecking: true }));
     const checkingBtn = view.getByRole("button", { name: "Checking…" }) as HTMLButtonElement;
     expect(checkingBtn.disabled).toBe(true);
 
     view.rerender(
-      <CodexSetupDialog
-        codexAuth={{ ...unauthedCodex, status: "error", error: "daemon busy" }}
-        rechecking={false}
-        onRecheck={onRecheck}
-        onClose={onClose}
-      />,
+      dialog({ codexAuth: { ...unauthedCodex, status: "error", error: "daemon busy" } }),
     );
     expect(view.getByRole("status").textContent).toContain("Check failed: daemon busy");
     expect(onClose).not.toHaveBeenCalled();
 
     // Retry re-check and succeed: closes modal cleanly.
     fireEvent.click(view.getByRole("button", { name: "Re-check" }));
+    view.rerender(dialog({ rechecking: true }));
     view.rerender(
-      <CodexSetupDialog
-        codexAuth={unauthedCodex}
-        rechecking={true}
-        onRecheck={onRecheck}
-        onClose={onClose}
-      />,
-    );
-    view.rerender(
-      <CodexSetupDialog
-        codexAuth={{ ...unauthedCodex, authenticated: true, status: "authenticated" }}
-        rechecking={false}
-        onRecheck={onRecheck}
-        onClose={onClose}
-      />,
+      dialog({ codexAuth: { ...unauthedCodex, authenticated: true, status: "authenticated" } }),
     );
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
   it("distinguishes a pending status, unavailable CLI and failure without error detail", () => {
-    const setup = (codexAuth: CodexAuthState | null, rechecking = false) => (
-      <CodexSetupDialog
-        codexAuth={codexAuth}
-        rechecking={rechecking}
-        onRecheck={() => {}}
-        onClose={() => {}}
-      />
-    );
-    const view = render(setup(null));
+    const dialog = (codexAuth: CodexAuthState | null, rechecking = false) =>
+      setup({ codexAuth, rechecking });
+    const view = render(dialog(null));
     const status = () => view.getByRole("status").textContent;
     expect(status()).toBe("Waiting for the Codex sign-in status…");
-    view.rerender(setup({ ...unauthedCodex, checkedAt: 0 }));
+    view.rerender(dialog({ ...unauthedCodex, checkedAt: 0 }));
     expect(status()).toBe("Waiting for the Codex sign-in status…");
     const failed = { ...unauthedCodex, status: "error" } as const;
-    view.rerender(setup(failed, true));
+    view.rerender(dialog(failed, true));
     expect(status()).toBe("Checking Codex sign-in…");
-    view.rerender(setup(failed));
+    view.rerender(dialog(failed));
     expect(status()).toBe("Check failed. Try Re-check again.");
-    view.rerender(setup({ ...unauthedCodex, status: "unavailable", cliAvailable: false }));
+    view.rerender(dialog({ ...unauthedCodex, status: "unavailable", cliAvailable: false }));
     expect(status()).toBe("Codex CLI binary is unavailable on the server.");
   });
 
@@ -303,21 +271,13 @@ describe("CodexSetupDialog", () => {
     const closeSetup = vi.fn();
     render(
       <>
-        <AddAgentDialog
-          presets={[{ name: "A", avatar: "a", color: "#fff" }]}
-          models={models}
-          codexAuth={unauthedCodex}
-          suspended
-          onOpenCodexSetup={() => {}}
-          onClose={closeAdd}
-          onAdd={() => {}}
-        />
-        <CodexSetupDialog
-          codexAuth={unauthedCodex}
-          rechecking={false}
-          onRecheck={() => {}}
-          onClose={closeSetup}
-        />
+        {addDialog({
+          presets: [{ name: "A", avatar: "a", color: "#fff" }],
+          codexAuth: unauthedCodex,
+          suspended: true,
+          onClose: closeAdd,
+        })}
+        {setup({ onClose: closeSetup })}
       </>,
     );
     fireEvent.keyDown(document, { key: "Escape" });
@@ -333,23 +293,14 @@ describe("CodexSetupDialog", () => {
     });
     document.execCommand = vi.fn().mockReturnValue(false);
     try {
-      const view = render(
-        <CodexSetupDialog
-          codexAuth={unauthedCodex}
-          rechecking={false}
-          onRecheck={() => {}}
-          onClose={() => {}}
-        />,
-      );
+      const view = render(setup());
       await act(async () => {
         fireEvent.click(view.getByRole("button", { name: "Copy" }));
         await Promise.resolve();
       });
       expect(view.queryByRole("button", { name: "Copied" })).toBeNull();
       expect(view.getByRole("button", { name: "Copy failed" })).toBeTruthy();
-      act(() => {
-        vi.advanceTimersByTime(2000);
-      });
+      advanceTime(2000);
       expect(view.getByRole("button", { name: "Copy" })).toBeTruthy();
     } finally {
       Reflect.deleteProperty(document, "execCommand");
@@ -357,36 +308,23 @@ describe("CodexSetupDialog", () => {
   });
 
   it("resets a selected native Codex model when codexAuth transitions authenticated -> unauthenticated", () => {
+    const presets = [{ name: "CodexLead", model: "gpt-6-astra", avatar: "c", color: "#fff" }];
     const view = render(
-      <AddAgentDialog
-        presets={[{ name: "CodexLead", model: "gpt-6-astra", avatar: "c", color: "#fff" }]}
-        models={models}
-        codexAuth={{
-          cliAvailable: true,
+      addDialog({
+        presets,
+        codexAuth: {
+          ...unauthedCodex,
           authenticated: true,
           status: "authenticated",
           accountType: "chatgpt",
-          checkedAt: 1,
-        }}
-        onOpenCodexSetup={() => {}}
-        onClose={() => {}}
-        onAdd={() => {}}
-      />,
+        },
+      }),
     );
     const select = view.getByLabelText("Model") as HTMLSelectElement;
     expect(select.value).toBe("gpt-6-astra");
 
     const piOnly = models.filter((m) => m.backend !== "codex");
-    view.rerender(
-      <AddAgentDialog
-        presets={[{ name: "CodexLead", model: "gpt-6-astra", avatar: "c", color: "#fff" }]}
-        models={piOnly}
-        codexAuth={unauthedCodex}
-        onOpenCodexSetup={() => {}}
-        onClose={() => {}}
-        onAdd={() => {}}
-      />,
-    );
+    view.rerender(addDialog({ presets, models: piOnly, codexAuth: unauthedCodex }));
     expect((view.getByLabelText("Model") as HTMLSelectElement).value).toBe(
       "anthropic/claude-opus-5-5",
     );

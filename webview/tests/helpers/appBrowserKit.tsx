@@ -1,16 +1,22 @@
 import { act, fireEvent } from "@testing-library/react";
-import { vi } from "vitest";
+import { expect, vi } from "vitest";
 import { cdp, page } from "vitest/browser";
 import type { Message } from "../../src/state/useServer";
 import { FakeSocket, messagePage } from "../fakeSocket";
 import { paintedContrast } from "./contrast";
 import { mountFixedApp } from "./browser";
 
-export function mountSocketApp(activeWorkspace?: string) {
+export function mountSocketApp(activeWorkspace?: string, snapshot?: unknown) {
   if (activeWorkspace !== undefined) localStorage.setItem("activeWsId", activeWorkspace);
   vi.stubGlobal("WebSocket", FakeSocket);
   const view = mountFixedApp();
-  return { view, sock: FakeSocket.instances.at(-1)! };
+  const sock = FakeSocket.instances.at(-1)!;
+  if (snapshot !== undefined)
+    act(() => {
+      sock.open();
+      sock.receive(snapshot);
+    });
+  return { view, sock };
 }
 
 export function socketReceiver(sock: FakeSocket, defaultWorkspace?: string) {
@@ -61,6 +67,24 @@ export function contentsRange(node: Node) {
 
 export const themes = ["light", "dark"] as const;
 export const useTheme = (theme: string) => (document.documentElement.dataset.theme = theme);
+
+export async function tapCenter(element: Element, checkHit = false, session = cdp()) {
+  const { x, y, width, height } = box(element);
+  const point = { x: x + width / 2, y: y + height / 2 };
+  if (checkHit) expect(element.contains(document.elementFromPoint(point.x, point.y))).toBe(true);
+  // The runner scales the test iframe; CDP takes outer viewport coordinates.
+  const frame = window.frameElement!.getBoundingClientRect();
+  await session.send("Input.dispatchTouchEvent", {
+    type: "touchStart",
+    touchPoints: [
+      {
+        x: frame.x + (point.x * frame.width) / innerWidth,
+        y: frame.y + (point.y * frame.height) / innerHeight,
+      },
+    ],
+  });
+  await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+}
 
 export const emulateTouch = (enabled: boolean) =>
   cdp().send("Emulation.setTouchEmulationEnabled", { enabled });

@@ -196,18 +196,16 @@ export function seedHeavyTranscript(base: string) {
   ensurePrivateDir(base);
   writeFileSync(
     yaatLayout(base).configFile,
-    [
-      "[user]",
-      'name = "Benchmark"',
-      'avatar = "B"',
-      "[workspace]",
-      "archive_after_days = 0",
-      "[pi]",
-      "offline = true",
-      "[pi.acp.proxy]",
-      "enabled = false",
-      "",
-    ].join("\n"),
+    `[user]
+name = "Benchmark"
+avatar = "B"
+[workspace]
+archive_after_days = 0
+[pi]
+offline = true
+[pi.acp.proxy]
+enabled = false
+`,
     { mode: 0o600, flag: "wx" },
   );
   const projects = new ProjectStore(base);

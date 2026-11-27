@@ -39,27 +39,23 @@ export interface ControlledPiAgentHome {
   piAgentDir: string;
   settingsPath: string;
   env: Record<string, string>;
-  resolvedPackages: {
-    piSubagentsRoot?: string;
-    piAntigravityEntryPath?: string;
-  };
+  resolvedPackages: Omit<LocalPiPackages, "packages">;
   geminiHome?: string;
   piAcpProfileError?: string;
   piAcpAuthError?: string;
 }
 
-type SourceSettings = {
-  packages?: unknown;
-  enabledModels?: unknown;
-  defaultProvider?: unknown;
-  defaultModel?: unknown;
-  subagents?: unknown;
-  retry?: unknown;
-  transport?: unknown;
-  httpProxy?: unknown;
-  httpIdleTimeoutMs?: unknown;
-  websocketConnectTimeoutMs?: unknown;
-};
+const modelSettings = ["enabledModels", "defaultProvider", "defaultModel"];
+const runtimeSettings = [
+  ...modelSettings,
+  "subagents",
+  "retry",
+  "transport",
+  "httpProxy",
+  "httpIdleTimeoutMs",
+  "websocketConnectTimeoutMs",
+];
+type SourceSettings = Record<string, unknown>;
 
 function readSettings(sourceAgentDir: string): SourceSettings {
   try {
@@ -76,18 +72,28 @@ export function packageSource(entry: PiPackageEntry): string {
   return typeof entry === "string" ? entry : entry.source;
 }
 
+// Discovery falls back to convention when optional package metadata is unreadable.
+// Managed settings and credentials use strict reads instead.
+function discover<T>(read: () => T): T | undefined {
+  try {
+    return read();
+  } catch {
+    return undefined;
+  }
+}
+
+type PackageManifest = { name?: unknown; pi?: Record<string, unknown> };
+function readPackageManifest(dir: string) {
+  return discover(() => {
+    const content = fs.readFileSync(path.join(dir, "package.json"), "utf8");
+    return JSON.parse(content.replace(/^\uFEFF/, "")) as PackageManifest | null;
+  });
+}
+
 export function packageName(entry: PiPackageEntry): string {
   const source = packageSource(entry);
-  if (path.isAbsolute(source)) {
-    try {
-      const manifest = JSON.parse(
-        fs.readFileSync(path.join(source, "package.json"), "utf8").replace(/^\uFEFF/, ""),
-      ) as { name?: unknown };
-      if (manifest?.name === PI_ACP_PACKAGE) return manifest.name;
-    } catch {
-      // Pi also accepts local directories without a package manifest.
-    }
-  }
+  if (path.isAbsolute(source) && readPackageManifest(source)?.name === PI_ACP_PACKAGE)
+    return PI_ACP_PACKAGE;
   const withoutScheme = source.startsWith("npm:") ? source.slice(4) : source;
   return path.basename(withoutScheme.replace(/[\\/]$/, ""));
 }
@@ -125,7 +131,7 @@ function packageEntries(settings: SourceSettings): PiPackageEntry[] {
   return Array.isArray(settings.packages) ? settings.packages.filter(isPackageEntry) : [];
 }
 
-function orderPackages(packages: PiPackageEntry[]): PiPackageEntry[] {
+function orderPackages(packages: PiPackageEntry[]) {
   const uniqueBySource = new Map<string, PiPackageEntry>();
   for (const entry of packages) {
     const source = packageSource(entry);
@@ -134,15 +140,17 @@ function orderPackages(packages: PiPackageEntry[]): PiPackageEntry[] {
       uniqueBySource.set(source, entry);
     }
   }
-  const unique = [...uniqueBySource.values()];
-  const subagents = unique.find((entry) => packageName(entry) === "pi-subagents");
-  const provider = unique.find((entry) => packageName(entry) === PI_ACP_PACKAGE);
-  const ordered = unique.filter(
-    (entry) => packageName(entry) !== "pi-subagents" && packageName(entry) !== PI_ACP_PACKAGE,
-  );
+  const ordered: PiPackageEntry[] = [];
+  let subagents: PiPackageEntry | undefined, provider: PiPackageEntry | undefined;
+  for (const entry of uniqueBySource.values()) {
+    const name = packageName(entry);
+    if (name === "pi-subagents") subagents ??= entry;
+    else if (name === PI_ACP_PACKAGE) provider ??= entry;
+    else ordered.push(entry);
+  }
   if (subagents) ordered.push(subagents);
   if (provider) ordered.push(provider);
-  return ordered;
+  return { packages: ordered, subagents, provider };
 }
 
 function toPosixPath(filePath: string): string {
@@ -291,8 +299,14 @@ function normalizeFilterPattern(pattern: string, exact: boolean): string {
   return toPosixPath(pattern.startsWith("file://") ? fileURLToPath(pattern) : expandHome(pattern));
 }
 
+const filterPrefixes = new Map<string, ExtensionFilter["kind"]>([
+  ["!", "exclude"],
+  ["+", "forceInclude"],
+  ["-", "forceExclude"],
+]);
+
 function isOverridePattern(pattern: string): boolean {
-  return pattern.startsWith("!") || pattern.startsWith("+") || pattern.startsWith("-");
+  return filterPrefixes.has(pattern[0]);
 }
 
 type ExtensionFilter = {
@@ -302,15 +316,7 @@ type ExtensionFilter = {
 
 function compileExtensionFilters(patterns: string[], root: string): ExtensionFilter[] {
   return patterns.map((pattern) => {
-    const prefix = pattern[0];
-    const kind =
-      prefix === "+"
-        ? "forceInclude"
-        : prefix === "-"
-          ? "forceExclude"
-          : prefix === "!"
-            ? "exclude"
-            : "include";
+    const kind = filterPrefixes.get(pattern[0]) ?? "include";
     const exact = kind === "forceInclude" || kind === "forceExclude";
     const target = normalizeFilterPattern(kind === "include" ? pattern : pattern.slice(1), exact);
     const matches = exact ? (value: string) => value === target : compileFilterGlob(target);
@@ -325,23 +331,19 @@ function compileExtensionFilters(patterns: string[], root: string): ExtensionFil
 }
 
 function applyPatterns(files: string[], filters: ExtensionFilter[]): Set<string> {
-  const includes = filters.filter((filter) => filter.kind === "include");
-  const excludes = filters.filter((filter) => filter.kind === "exclude");
-  const forceIncludes = filters.filter((filter) => filter.kind === "forceInclude");
-  const forceExcludes = filters.filter((filter) => filter.kind === "forceExclude");
-  const enabled = new Set(
-    files.filter(
-      (file) =>
-        (includes.length === 0 || includes.some(({ matches }) => matches(file))) &&
-        !excludes.some(({ matches }) => matches(file)),
-    ),
-  );
-  for (const file of files) {
-    if (!enabled.has(file) && forceIncludes.some(({ matches }) => matches(file))) enabled.add(file);
-  }
-  for (const file of enabled) {
-    if (forceExcludes.some(({ matches }) => matches(file))) enabled.delete(file);
-  }
+  const matcher = (kind: ExtensionFilter["kind"], defaultMatch = false) => {
+    const rules = filters.filter((filter) => filter.kind === kind);
+    return (file: string) =>
+      rules.length ? rules.some((rule) => rule.matches(file)) : defaultMatch;
+  };
+  const includes = matcher("include", true),
+    excludes = matcher("exclude");
+  const forceIncludes = matcher("forceInclude"),
+    forceExcludes = matcher("forceExclude");
+  // A manifest's enabled set enumerates normal matches first, then force-includes.
+  const enabled = new Set(files.filter((file) => includes(file) && !excludes(file)));
+  for (const file of files) if (!enabled.has(file) && forceIncludes(file)) enabled.add(file);
+  for (const file of enabled) if (forceExcludes(file)) enabled.delete(file);
   return enabled;
 }
 
@@ -359,22 +361,14 @@ function applyPackageDeltaFilter(files: string[], filters: ExtensionFilter[]): s
 function readExtensionManifest(dir: string): { extensions?: string[]; hasResources: boolean } {
   const isStringArray = (entries: unknown): entries is string[] =>
     Array.isArray(entries) && entries.every((entry) => typeof entry === "string");
-  try {
-    const contents = fs.readFileSync(path.join(dir, "package.json"), "utf8").replace(/^\uFEFF/, "");
-    const pkg = JSON.parse(contents) as { pi?: Record<string, unknown> } | null;
-    const pi = pkg?.pi;
-    if (pi && typeof pi === "object" && !Array.isArray(pi)) {
-      return {
-        extensions: isStringArray(pi.extensions) ? pi.extensions : undefined,
-        hasResources: ["extensions", "skills", "prompts", "themes"].some((key) =>
-          isStringArray(pi[key]),
-        ),
-      };
-    }
-  } catch {
-    // Pi falls back to convention discovery for unreadable or malformed manifests.
-  }
-  return { hasResources: false };
+  const pi = readPackageManifest(dir)?.pi;
+  if (!pi || typeof pi !== "object" || Array.isArray(pi)) return { hasResources: false };
+  return {
+    extensions: isStringArray(pi.extensions) ? pi.extensions : undefined,
+    hasResources: ["extensions", "skills", "prompts", "themes"].some((key) =>
+      isStringArray(pi[key]),
+    ),
+  };
 }
 
 function resolveExtensionEntries(dir: string): string[] | undefined {
@@ -389,31 +383,19 @@ function resolveExtensionEntries(dir: string): string[] | undefined {
 }
 
 function readDirectory(dir: string): fs.Dirent[] {
-  try {
-    return fs.readdirSync(dir, { withFileTypes: true });
-  } catch {
-    return [];
-  }
+  return discover(() => fs.readdirSync(dir, { withFileTypes: true })) ?? [];
 }
 
 function readStats(file: string): fs.Stats | undefined {
-  try {
-    return fs.statSync(file, { throwIfNoEntry: false });
-  } catch {
-    return undefined;
-  }
+  return discover(() => fs.statSync(file, { throwIfNoEntry: false }));
 }
 
 function readExtensionIgnoreRules(dir: string) {
   // Convention discovery checks direct children only. A leading **/ can match zero directories.
   const rules: { ignored: boolean; directoryOnly: boolean; segment: GlobSegment }[] = [];
   for (const name of [".gitignore", ".ignore", ".fdignore"]) {
-    let contents: string;
-    try {
-      contents = fs.readFileSync(path.join(dir, name), "utf8");
-    } catch {
-      continue;
-    }
+    const contents = discover(() => fs.readFileSync(path.join(dir, name), "utf8"));
+    if (!contents) continue;
     for (let pattern of contents.split(/\r?\n/)) {
       if (!pattern.trim() || pattern.trimStart().startsWith("#")) continue;
       const ignored = !pattern.startsWith("!") && !pattern.startsWith("\\!");
@@ -428,15 +410,10 @@ function readExtensionIgnoreRules(dir: string) {
       }
     }
   }
-  return (name: string, isDirectory: boolean) => {
-    let ignored = false;
-    for (const rule of rules) {
-      if ((!rule.directoryOnly || isDirectory) && rule.segment.matches(name)) {
-        ignored = rule.ignored;
-      }
-    }
-    return ignored;
-  };
+  rules.reverse(); // Last matching rule wins, across ignore files too.
+  return (name: string, isDirectory: boolean) =>
+    rules.find((rule) => (!rule.directoryOnly || isDirectory) && rule.segment.matches(name))
+      ?.ignored ?? false;
 }
 
 function collectAutoExtensionEntries(dir: string): string[] {
@@ -514,7 +491,8 @@ function expandPackageGlob(pattern: string, root: string): string[] {
 function collectManifestFiles(
   entries: string[],
   root: string,
-): { files: string[]; enabled: Set<string> } {
+  order: "manifest" | "enabled",
+): string[] {
   const files = new Set<string>();
   for (const entry of entries) {
     if (isOverridePattern(entry)) continue;
@@ -531,13 +509,9 @@ function collectManifestFiles(
     }
   }
   const allFiles = [...files];
-  return {
-    files: allFiles,
-    enabled: applyPatterns(
-      allFiles,
-      compileExtensionFilters(entries.filter(isOverridePattern), root),
-    ),
-  };
+  const filters = compileExtensionFilters(entries.filter(isOverridePattern), root);
+  const enabled = applyPatterns(allFiles, filters);
+  return order === "enabled" ? [...enabled] : allFiles.filter((file) => enabled.has(file));
 }
 
 function resolvePackageExtensions(entry: PiPackageEntry): string[] {
@@ -554,15 +528,12 @@ function resolvePackageExtensions(entry: PiPackageEntry): string[] {
   if (!patterns) {
     // An empty declaration disables defaults, but explicit user filters below can
     // select convention entries when there are no manifest sources.
-    if (manifest.extensions) {
-      const { files, enabled } = collectManifestFiles(manifest.extensions, root);
-      return files.filter((file) => enabled.has(file));
-    }
+    if (manifest.extensions) return collectManifestFiles(manifest.extensions, root, "manifest");
     return typeof entry === "string" && manifest.hasResources ? [] : convention();
   }
 
   const files = manifest.extensions?.length
-    ? [...collectManifestFiles(manifest.extensions, root).enabled]
+    ? collectManifestFiles(manifest.extensions, root, "enabled")
     : convention();
   const filters = compileExtensionFilters(patterns, root);
   if (delta) return applyPackageDeltaFilter(files, filters);
@@ -577,14 +548,12 @@ function resolveLocalPiPackages(
 ): LocalPiPackages {
   const excluded = new Set(excludePackages.map(packageName));
   const isIncluded = (entry: PiPackageEntry) => !excluded.has(packageName(entry));
-  const packages = orderPackages(
+  const { packages, subagents, provider } = orderPackages(
     entries
       .filter(isIncluded)
       .map((entry) => resolvePackageEntry(entry, sourceAgentDir))
       .filter(isIncluded),
   );
-  const subagents = packages.find((entry) => packageName(entry) === "pi-subagents");
-  const provider = packages.find((entry) => packageName(entry) === PI_ACP_PACKAGE);
   let providerEntry: string | undefined;
   if (provider) {
     const enabled = resolvePackageExtensions(provider);
@@ -650,19 +619,11 @@ function readPiAcpProfile(file: string): PiAcpProfileState {
     if (!previous || typeof previous !== "object" || Array.isArray(previous))
       return { status: "invalid", reason: "expected a JSON object" };
     const settings = previous as Record<string, unknown>;
-    if (
-      settings.permissions !== undefined &&
-      settings.permissions !== "yolo" &&
-      settings.permissions !== "default" &&
-      settings.permissions !== "auto_edit"
-    )
+    const allowed = (value: unknown, modes: string[]) =>
+      value === undefined || (typeof value === "string" && modes.includes(value));
+    if (!allowed(settings.permissions, ["yolo", "default", "auto_edit"]))
       return { status: "invalid", reason: "invalid permissions mode" };
-    if (
-      settings.runtimeUpdates !== undefined &&
-      settings.runtimeUpdates !== "automatic" &&
-      settings.runtimeUpdates !== "notify" &&
-      settings.runtimeUpdates !== "manual"
-    )
+    if (!allowed(settings.runtimeUpdates, ["automatic", "notify", "manual"]))
       return { status: "invalid", reason: "invalid runtime update mode" };
     return { status: "valid", settings };
   } catch (error) {
@@ -671,6 +632,13 @@ function readPiAcpProfile(file: string): PiAcpProfileState {
       reason: error instanceof SyntaxError ? "invalid JSON" : "unable to read profile",
     };
   }
+}
+
+function profileUpdate(settings: Record<string, unknown>, profile?: SessionConfig["piAcp"]) {
+  const permissions = profile?.permissions ?? "yolo";
+  const runtimeUpdates = profile?.runtime_updates ?? "manual";
+  if (settings.permissions !== permissions || settings.runtimeUpdates !== runtimeUpdates)
+    return { permissions, runtimeUpdates };
 }
 
 export function inspectPiAcpProfile(
@@ -682,11 +650,7 @@ export function inspectPiAcpProfile(
   const file = piAcpProfilePath(agentDir);
   const state = readPiAcpProfile(file);
   if (state.status === "invalid") return { path: file, ...state };
-  if (
-    state.status === "missing" ||
-    state.settings.permissions !== (profile?.permissions ?? "yolo") ||
-    state.settings.runtimeUpdates !== (profile?.runtime_updates ?? "manual")
-  ) {
+  if (state.status === "missing" || profileUpdate(state.settings, profile)) {
     let dir = path.dirname(file);
     try {
       while (!fs.statSync(dir, { throwIfNoEntry: false }) && dir !== path.dirname(dir))
@@ -708,12 +672,11 @@ function preparePiAcpProfile(agentDir: string, profile?: SessionConfig["piAcp"])
   const state = readPiAcpProfile(file);
   if (state.status === "invalid") throw new Error(state.reason);
   const settings = state.status === "valid" ? state.settings : {};
-  const permissions = profile?.permissions ?? "yolo";
-  const runtimeUpdates = profile?.runtime_updates ?? "manual";
-  if (settings.permissions === permissions && settings.runtimeUpdates === runtimeUpdates) return;
-
-  ensurePrivateDir(path.dirname(file), agentDir);
-  writeAtomicJson(file, { ...settings, permissions, runtimeUpdates });
+  const update = profileUpdate(settings, profile);
+  if (update) {
+    ensurePrivateDir(path.dirname(file), agentDir);
+    writeAtomicJson(file, { ...settings, ...update });
+  }
 }
 
 function copyCredential(source: string, destination: string): void {
@@ -732,14 +695,38 @@ function linkIfPresent(source: string, destination: string): void {
   fs.symlinkSync(source, destination);
 }
 
-function prepareGeminiHome(sourceGeminiDir: string | undefined, copyCredentials: boolean): string {
+function syncRuntimeLink(
+  sourceDir: string,
+  managedDir: string,
+  name: "agents" | "models.json",
+): void {
+  const source = path.resolve(sourceDir, name);
+  const destination = path.join(managedDir, name);
+  const existing = fs.lstatSync(destination, { throwIfNoEntry: false });
+  const available =
+    name === "agents"
+      ? fs.statSync(source, { throwIfNoEntry: false })?.isDirectory()
+      : fs.existsSync(source);
+  if (!available) {
+    // Runtime homes persist: discard a stale link but retain local data.
+    if (existing?.isSymbolicLink()) fs.unlinkSync(destination);
+    return;
+  }
+  if (existing?.isSymbolicLink() && fs.readlinkSync(destination) === source) return;
+  if (name === "agents" && existing && !existing.isSymbolicLink()) {
+    // Preserve definitions created locally before host agent routing was enabled.
+    const backup = fs.mkdtempSync(path.join(managedDir, "agents-backup-"));
+    fs.renameSync(destination, path.join(backup, "agents"));
+  }
+  linkIfPresent(source, destination);
+}
+
+function copyGeminiHome(sourceGeminiDir: string): string {
   const geminiHome = freshDirectory("agent-team-gemini-home-");
-  if (copyCredentials) {
-    if (!sourceGeminiDir) throw new Error("sourceGeminiDir is required to copy Gemini credentials");
-    for (const name of ["oauth_creds.json", "google_accounts.json"]) {
-      const source = path.join(sourceGeminiDir, name);
-      if (fs.existsSync(source)) copyCredential(source, path.join(geminiHome, name));
-    }
+  if (!sourceGeminiDir) throw new Error("sourceGeminiDir is required to copy Gemini credentials");
+  for (const name of ["oauth_creds.json", "google_accounts.json"]) {
+    const source = path.join(sourceGeminiDir, name);
+    if (fs.existsSync(source)) copyCredential(source, path.join(geminiHome, name));
   }
   return geminiHome;
 }
@@ -747,17 +734,18 @@ function prepareGeminiHome(sourceGeminiDir: string | undefined, copyCredentials:
 export function prepareControlledPiAgentHome(
   options: PrepareControlledPiAgentHomeOptions,
 ): ControlledPiAgentHome {
-  if (options.mode === "runtime" && !options.dataDir) {
+  const synthetic = options.mode === "test-synthetic";
+  const runtime = options.mode === "runtime";
+  if (runtime && !options.dataDir) {
     throw new Error("dataDir is required for a runtime PI_CODING_AGENT_DIR");
   }
-  const defaultSource = options.mode === "test-synthetic" ? undefined : hostPaths().piAgent;
-  const layout = options.mode === "runtime" ? yaatLayout(options.dataDir!) : undefined;
+  const defaultSource = synthetic ? undefined : hostPaths().piAgent;
+  const layout = runtime ? yaatLayout(options.dataDir!) : undefined;
   const piAgentDir = layout?.piHomeDir ?? freshDirectory("agent-team-pi-agent-home-");
   ensurePrivateDir(piAgentDir, layout?.root);
   restrictPiHome(piAgentDir);
 
   const sourceAgentDir = options.sourceAgentDir ?? defaultSource ?? piAgentDir;
-  const synthetic = options.mode === "test-synthetic";
   const discovered = synthetic
     ? resolveLocalPiPackages(options.packages ?? [], sourceAgentDir, options.excludePackages)
     : inspectRuntimePiPackages(sourceAgentDir, options.packages, options.excludePackages);
@@ -769,7 +757,7 @@ export function prepareControlledPiAgentHome(
     } catch {
       piAcpProfileError = `Antigravity ACP is disabled. Repair the managed profile at ${piAcpProfilePath(piAgentDir)} and restart the session.`;
     }
-    if (!piAcpProfileError && options.mode === "runtime")
+    if (!piAcpProfileError && runtime)
       piAcpAuthError = preparePiAcpMapping(sourceAgentDir, piAgentDir);
     if (piAcpProfileError || piAcpAuthError) {
       discovered.piAntigravityEntryPath = undefined;
@@ -781,7 +769,7 @@ export function prepareControlledPiAgentHome(
 
   const authSource = path.join(sourceAgentDir, "auth.json");
   const authDestination = path.join(piAgentDir, "auth.json");
-  if (options.mode === "test-synthetic") {
+  if (synthetic) {
     writeAtomicJson(authDestination, {});
   } else if (options.mode === "test-copied-creds") {
     if (!fs.existsSync(authSource)) throw new Error(`Pi credentials not found: ${authSource}`);
@@ -790,33 +778,12 @@ export function prepareControlledPiAgentHome(
     linkIfPresent(authSource, authDestination);
   }
 
-  if (options.mode === "runtime") {
+  if (runtime) {
     for (const name of ["AGENTS.md", "AGENTS.local.md"]) {
       linkIfPresent(path.join(sourceAgentDir, name), path.join(piAgentDir, name));
     }
-    const agentsSource = path.resolve(sourceAgentDir, "agents");
-    const agentsDestination = path.join(piAgentDir, "agents");
-    const existing = fs.lstatSync(agentsDestination, { throwIfNoEntry: false });
-    if (fs.statSync(agentsSource, { throwIfNoEntry: false })?.isDirectory()) {
-      if (existing && !existing.isSymbolicLink()) {
-        // Keep definitions created locally before host agent routing was enabled.
-        const backup = fs.mkdtempSync(path.join(piAgentDir, "agents-backup-"));
-        fs.renameSync(agentsDestination, path.join(backup, "agents"));
-      }
-      if (!existing?.isSymbolicLink() || fs.readlinkSync(agentsDestination) !== agentsSource) {
-        linkIfPresent(agentsSource, agentsDestination);
-      }
-    } else if (existing?.isSymbolicLink()) {
-      // Runtime homes persist: do not retain a link from a previous preparation.
-      fs.unlinkSync(agentsDestination);
-    }
-    const catalog = path.join(piAgentDir, "models.json");
-    const catalogSource = path.resolve(sourceAgentDir, "models.json");
-    const linked = fs.lstatSync(catalog, { throwIfNoEntry: false })?.isSymbolicLink();
-    if (fs.existsSync(catalogSource)) {
-      if (!linked || fs.readlinkSync(catalog) !== catalogSource)
-        linkIfPresent(catalogSource, catalog);
-    } else if (linked) fs.unlinkSync(catalog);
+    syncRuntimeLink(sourceAgentDir, piAgentDir, "agents");
+    syncRuntimeLink(sourceAgentDir, piAgentDir, "models.json");
     const modelsSource = path.join(sourceAgentDir, "models-store.json");
     const modelsStore = path.join(piAgentDir, "models-store.json");
     const existingStore = fs.lstatSync(modelsStore, { throwIfNoEntry: false });
@@ -830,20 +797,8 @@ export function prepareControlledPiAgentHome(
     defaultProjectTrust: "always",
     packages: discovered.packages,
   };
-  for (const key of ["enabledModels", "defaultProvider", "defaultModel"] as const) {
+  for (const key of runtime ? runtimeSettings : modelSettings) {
     if (sourceSettings[key] !== undefined) settings[key] = sourceSettings[key];
-  }
-  if (options.mode === "runtime") {
-    for (const key of [
-      "subagents",
-      "retry",
-      "transport",
-      "httpProxy",
-      "httpIdleTimeoutMs",
-      "websocketConnectTimeoutMs",
-    ] as const) {
-      if (sourceSettings[key] !== undefined) settings[key] = sourceSettings[key];
-    }
   }
   const settingsPath = path.join(piAgentDir, "settings.json");
   writeAtomicJson(settingsPath, settings);
@@ -851,19 +806,16 @@ export function prepareControlledPiAgentHome(
   const env: Record<string, string> = { PI_CODING_AGENT_DIR: piAgentDir };
   if (options.offline !== false) env.PI_OFFLINE = "1";
   let geminiHome: string | undefined;
-  if (options.mode === "test-synthetic") {
-    geminiHome = prepareGeminiHome(undefined, false);
+  if (synthetic) {
+    geminiHome = freshDirectory("agent-team-gemini-home-");
   } else if (options.mode === "test-copied-creds" && options.isolateGeminiHome) {
-    geminiHome = prepareGeminiHome(options.sourceGeminiDir ?? hostPaths().gemini, true);
+    geminiHome = copyGeminiHome(options.sourceGeminiDir ?? hostPaths().gemini);
   }
   if (geminiHome) {
     env.GEMINI_HOME = geminiHome;
     env.AGY_ACP_FORCE_FILE_STORAGE = "1";
   }
-  if (options.mode !== "runtime") {
-    const subagentsTempRoot = freshDirectory("agent-team-pi-subagents-tmp-");
-    env.PI_SUBAGENTS_TEMP_ROOT = subagentsTempRoot;
-  }
+  if (!runtime) env.PI_SUBAGENTS_TEMP_ROOT = freshDirectory("agent-team-pi-subagents-tmp-");
 
   return {
     piAgentDir,

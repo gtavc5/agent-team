@@ -174,11 +174,10 @@ export function describeModelDiscovery(
   } = {},
 ): ModelDiscoverySnapshot {
   const configured = config.projects.model || config.pi?.default_model;
-  const defaultModel =
-    selectDefaultModel(
-      models.map((model) => model.id),
-      configured,
-    ) ?? null;
+  const defaultModel = selectDefaultModel(
+    models.map((model) => model.id),
+    configured,
+  );
   const referenced = new Set(context.liveBackends);
   for (const id of [
     config.projects.model,
@@ -218,7 +217,7 @@ export function describeModelDiscovery(
       nextStep: "Select an available default model in config.toml or check the provider setup.",
     });
   }
-  return { models: models.slice(), defaultModel, issues };
+  return { models: models.slice(), defaultModel: defaultModel ?? null, issues };
 }
 
 // Use a scratch dataDir so the probe does not rewrite the running service's Pi home.

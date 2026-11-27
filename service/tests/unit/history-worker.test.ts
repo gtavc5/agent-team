@@ -7,9 +7,7 @@ import * as os from "os";
 import * as path from "path";
 import { Worker } from "worker_threads";
 import { buildSync } from "esbuild";
-import { HistoryDb } from "../../src/workspace/history-db";
-import { HistoryService } from "../../src/workspace/history-service";
-import { historyMessage as msg } from "./helpers/history";
+import { historyMessage as msg, setupHistoryIndexes } from "./helpers/history";
 import type { Message } from "../../src/workspace/workspace";
 
 let out: string;
@@ -31,35 +29,31 @@ beforeAll(() => {
 });
 afterAll(() => fs.rmSync(out, { recursive: true, force: true }));
 
-const cleanups: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
+afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
-  for (const c of cleanups.splice(0).reverse()) await c();
 });
 
 type Internals = { workerFile: string; worker: Worker | null };
 
 function setup() {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "agent-team-worker-"));
-  const historyFile = path.join(base, "history.db");
-  const db = new HistoryDb(historyFile);
-  const threaded = new HistoryService(path.join(base, "index-worker.db"), historyFile);
-  (threaded as unknown as Internals).workerFile = workerFile;
-  const local = new HistoryService(path.join(base, "index-local.db"), historyFile);
-  cleanups.push(
-    () => fs.rmSync(base, { recursive: true, force: true }),
-    () => db.close(),
-    () => threaded.close(),
-    () => local.close(),
-  );
-  const save = (session: string, messages: Message[]) => {
-    db.save(session, messages, "all");
-    threaded.changed();
-    local.changed();
-  };
-  const worker = () => (threaded as unknown as Internals).worker;
-  return { threaded, local, save, worker };
+  const {
+    indexes: { threaded, local },
+    save,
+  } = setupHistoryIndexes("agent-team-worker-", {
+    threaded: "index-worker.db",
+    local: "index-local.db",
+  });
+  const internals = threaded as unknown as Internals;
+  internals.workerFile = workerFile;
+  save("w1", history);
+  return { threaded, local, save, worker: () => internals.worker };
+}
+
+async function withStartedWorker() {
+  const fixture = setup();
+  await fixture.threaded.search({ terms: ["zebra"], limit: 1 });
+  return fixture;
 }
 
 const w1 = {
@@ -90,8 +84,7 @@ const history: Message[] = [
 
 describe("the history index in its worker thread", () => {
   it("answers every kind of question as it does in-process, errors included", async () => {
-    const { threaded, local, save, worker } = setup();
-    save("w1", history);
+    const { threaded, local, worker } = setup();
     const search = { terms: ["zebra"], kinds: ["said", "tool_output"] as const, limit: 10 };
     const hits = await threaded.search({ ...search, kinds: [...search.kinds] });
     expect(worker()).not.toBeNull();
@@ -115,9 +108,7 @@ describe("the history index in its worker thread", () => {
   });
 
   it("hears of changes once a second, however many there are", async () => {
-    const { threaded, save } = setup();
-    save("w1", history);
-    await threaded.search({ terms: ["zebra"], limit: 1 });
+    const { threaded, save } = await withStartedWorker();
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const post = vi.spyOn(Worker.prototype, "postMessage");
     try {
@@ -133,18 +124,14 @@ describe("the history index in its worker thread", () => {
   });
 
   it("finds what was just saved, or says it is not searchable yet", async () => {
-    const { threaded, save } = setup();
-    save("w1", history);
-    await threaded.search({ terms: ["zebra"], limit: 1 });
+    const { threaded, save } = await withStartedWorker();
     save("w1", [...history, msg("m3", "a new okapi", 3)]);
     const r = await threaded.search({ terms: ["okapi"], limit: 10 });
     expect(r.hits.length > 0 || r.pending > 0).toBe(true);
   });
 
   it("kills an SQL query that runs too long, and answers the next", async () => {
-    const { threaded, save, worker } = setup();
-    save("w1", history);
-    await threaded.search({ terms: ["zebra"], limit: 1 });
+    const { threaded, worker } = await withStartedWorker();
     const first = worker()!;
     const entriesReplied = new Promise<void>((r) => first.once("message", () => r()));
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
@@ -171,9 +158,7 @@ describe("the history index in its worker thread", () => {
   }, 30_000);
 
   it("fails what a worker that stopped was asked, and starts a new one for the next question", async () => {
-    const { threaded, save, worker } = setup();
-    save("w1", history);
-    await threaded.search({ terms: ["zebra"], limit: 1 });
+    const { threaded, worker } = await withStartedWorker();
     const first = worker()!;
     const pending = threaded.search({ terms: ["zebra"], limit: 1 });
     first.emit("exit", 1);
@@ -184,9 +169,7 @@ describe("the history index in its worker thread", () => {
   });
 
   it("fails what is pending when closed", async () => {
-    const { threaded, save } = setup();
-    save("w1", history);
-    await threaded.search({ terms: ["zebra"], limit: 1 });
+    const { threaded } = await withStartedWorker();
     const pending = threaded.search({ terms: ["zebra"], limit: 1 });
     const failed = expect(pending).rejects.toThrow("The history index was closed");
     await threaded.close();

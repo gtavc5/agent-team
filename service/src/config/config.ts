@@ -1,5 +1,4 @@
 import * as fs from "fs";
-import * as path from "path";
 import TOML from "@iarna/toml";
 import { yaatLayout } from "../storage/layout";
 import { z } from "zod";
@@ -13,6 +12,7 @@ import {
   RuntimeConfigError,
   type AcpConfig,
   type ProxyConfig,
+  absoluteExecutable,
 } from "./runtime";
 
 export interface ServerConfig {
@@ -66,11 +66,9 @@ export interface ProjectsConfig {
   effort?: string;
 }
 
-const absolutePath = z
-  .string()
-  .refine((value) => path.isAbsolute(value) && !/[\r\n\0]/.test(value), {
-    message: "must be an absolute executable path",
-  });
+const absolutePath = z.string().refine(absoluteExecutable, {
+  message: "must be an absolute executable path",
+});
 const runtimeSchema = z
   .strictObject({
     node: absolutePath.optional(),

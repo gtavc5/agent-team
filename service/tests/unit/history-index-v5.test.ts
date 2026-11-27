@@ -1,43 +1,28 @@
 // Version 5 attributes every nested history entry to its child task, so
 // deep-search hits from concurrent siblings cannot be confused.
-import { afterEach, describe, expect, it } from "vitest";
-import * as fs from "fs";
-import * as os from "os";
+import { describe, expect, it, onTestFinished } from "vitest";
 import * as path from "path";
 import { DatabaseSync } from "node:sqlite";
 import { HistoryDb } from "../../src/workspace/history-db";
 import { entriesOf, HistoryIndex } from "../../src/workspace/history-index";
-import { HistoryService } from "../../src/workspace/history-service";
 import { formatPiToolUse } from "../../src/session/pi-tool-format";
 import type { StreamEvent } from "../../src/session/types";
-import { childTrace, historyMessage as msg } from "./helpers/history";
-import type { Message, MessageStatus } from "../../src/workspace/workspace";
+import { childTrace, historyMessage as msg, setupHistoryIndexes } from "./helpers/history";
+import { testDirectory } from "./helpers/temp-directory";
+import type { MessageStatus } from "../../src/workspace/workspace";
 
-const cleanups: Array<() => Promise<void> | void> = [];
-afterEach(async () => {
-  for (const cleanup of cleanups.splice(0)) await cleanup();
-});
-
-function setup() {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "agent-team-history-v5-"));
-  const db = new HistoryDb(path.join(base, "history.db"));
-  const history = new HistoryService(path.join(base, "history-index.db"), db.file);
-  cleanups.push(
-    () => history.close(),
-    () => db.close(),
-    () => fs.rmSync(base, { recursive: true, force: true }),
-  );
-  const save = (session: string, messages: Message[]) => {
-    db.save(session, messages, "all");
-    history.changed();
-  };
-  return { base, db, history, save };
-}
+const setup = () => {
+  const { indexes, save } = setupHistoryIndexes("agent-team-history-v5-", {
+    history: "history-index.db",
+  });
+  return { ...indexes, save };
+};
 
 describe("history index version 5", () => {
   it("rebuilds an existing v4 index and restores its entries from history", () => {
-    const base = fs.mkdtempSync(path.join(os.tmpdir(), "agent-team-history-v4-"));
+    const base = testDirectory("agent-team-history-v4-");
     const source = new HistoryDb(path.join(base, "history.db"));
+    onTestFinished(() => source.close());
     source.save("s", [msg("m", "version-five-source-marker")], "all");
     const indexFile = path.join(base, "history-index.db");
     const v4 = new DatabaseSync(indexFile);
@@ -77,11 +62,7 @@ describe("history index version 5", () => {
     v4.close();
 
     const index = new HistoryIndex(indexFile, source.file);
-    cleanups.push(
-      () => index.close(),
-      () => source.close(),
-      () => fs.rmSync(base, { recursive: true, force: true }),
-    );
+    onTestFinished(() => index.close());
     expect(index.sync(1000)).toBe(true);
     expect(index.search({ terms: ["version-five-source-marker"], limit: 5 }).hits).toHaveLength(1);
     expect(index.search({ terms: ["stale-v4-only-marker"], limit: 5 }).hits).toHaveLength(0);
