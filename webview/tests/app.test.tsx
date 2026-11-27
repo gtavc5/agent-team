@@ -11,7 +11,10 @@ import {
   type Workspace,
 } from "../src/state/useServer";
 
-import { FakeSocket } from "./fakeSocket";
+import { FakeSocket, initFrame, messagePage } from "./fakeSocket";
+import { advanceTime, event } from "./helpers/appTestKit";
+import { deferred } from "./helpers/deferred";
+import { agent, message, workspace } from "./helpers/fixtures";
 
 // Observe App's own client cache: most loaded rows are intentionally not mounted.
 let clientWorkspaces: Workspace[];
@@ -37,108 +40,107 @@ class ReactSocket extends FakeSocket {
   }
 }
 
-const AGENT: AgentInfo = {
-  id: "a1",
-  name: "Alice",
-  model: "claude-opus-5-5",
-  avatar: "🤖",
-  color: "#888",
-  isDefault: true,
-};
+const AGENT = agent("a1", { name: "Alice", avatar: "🤖" });
+const settled = (i: number) =>
+  message(`s${i}`, {
+    agentId: "a1",
+    content: `done ${i}`,
+    timestamp: 1000 + i,
+    events: [
+      event("tool_use", { content: `**Read** f${i}`, toolUseId: `t${i}`, contentOffset: 0 }),
+    ],
+  });
+const live = message("live", { agentId: "a1", timestamp: 5000, status: "streaming", events: [] });
 
-const settled = (i: number): Message => ({
-  id: `s${i}`,
-  kind: "agent",
-  agentId: "a1",
-  content: `done ${i}`,
-  timestamp: 1000 + i,
-  status: "done",
-  events: [{ kind: "tool_use", content: `**Read** f${i}`, toolUseId: `t${i}`, contentOffset: 0 }],
-});
+const session = (id: string, fields: Partial<Workspace> = {}) =>
+  workspace(id, {
+    name: id === "w1" ? "w" : id,
+    project: "p",
+    cwd: "/tmp",
+    agents: [AGENT],
+    ...fields,
+  });
 
-const live: Message = {
-  id: "live",
-  kind: "agent",
-  agentId: "a1",
-  content: "",
-  timestamp: 5000,
-  status: "streaming",
-  events: [],
+function connectSocket(sock: FakeSocket, init: ReturnType<typeof initFrame>) {
+  act(() => sock.open());
+  sock.receive(init);
+}
+
+type SocketOptions = {
+  agents?: AgentInfo[];
+  others?: string[];
+  sendReceipt?: boolean;
+  projectLink?: Workspace["projectLink"];
 };
 
 function openSocket(
   sock: FakeSocket,
-  agents: AgentInfo[],
-  others: string[] = [],
-  sendReceipt = false,
-  projectLink?: Workspace["projectLink"],
+  { agents = [AGENT], others = [], sendReceipt = false, projectLink }: SocketOptions = {},
 ) {
-  const workspace = (id: string, name: string) => ({
-    id,
-    name,
-    project: "p",
-    hostId: "local",
-    cwd: "/tmp",
-    agents,
-    messages: [],
-    createdAt: 1,
-    projectLink,
-  });
-  act(() => sock.open());
-  sock.receive({
-    type: "init",
-    sendReceipt,
-    workspaces: [workspace("w1", "w"), ...others.map((id) => workspace(id, id))],
-    config: {
-      presets: [],
-      models: [AGENT.model, "claude-sonnet-4-6"].map((id) => ({ id, label: id, backend: "pi" })),
-      commands: [],
-      hosts: {},
-    },
-    hosts: [],
-  });
+  const workspaces = ["w1", ...others].map((id) => session(id, { agents, projectLink }));
+  const models = [AGENT.model, "claude-sonnet-4-6"].map((id) => ({ id, label: id, backend: "pi" }));
+  connectSocket(
+    sock,
+    initFrame(workspaces, {
+      sendReceipt,
+      config: { presets: [], models, commands: [], hosts: {} },
+    }),
+  );
 }
+
+function mountApp() {
+  render(<App />);
+  return currentSocket();
+}
+
+const currentSocket = () => FakeSocket.instances.at(-1)!;
+function reconnect(sock: FakeSocket) {
+  sock.drop();
+  advanceTime(2_000);
+  return currentSocket();
+}
+const outgoing = (sock: FakeSocket, ...types: string[]) =>
+  sock.frames().filter((frame) => types.includes(frame.type as string));
+const olderRequests = (sock: FakeSocket) =>
+  outgoing(sock, "load_messages").filter((frame) => frame.before != null);
+const newestSend = (sock: FakeSocket) => outgoing(sock, "send_message").at(-1)!;
 
 // App connected to workspace w1 with `messages` as its newest page.
 function boot(
   messages: Message[],
-  {
-    agents = [AGENT],
-    hasMore = false,
-    others = [] as string[],
-    sendReceipt = false,
-    projectLink = undefined as Workspace["projectLink"],
-  } = {},
+  { hasMore = false, ...options }: SocketOptions & { hasMore?: boolean } = {},
 ) {
-  render(<App />);
-  const sock = FakeSocket.instances.at(-1)!;
-  openSocket(sock, agents, others, sendReceipt, projectLink);
-  sock.receive({ type: "workspace_messages", workspaceId: "w1", messages, hasMore });
+  const sock = mountApp();
+  openSocket(sock, options);
+  sock.receive(messagePage("w1", messages, { hasMore }));
   frame();
   return sock;
 }
 
-const frame = () =>
-  act(() => {
-    vi.advanceTimersByTime(20);
-  });
+const frame = () => advanceTime(20);
 
 const delta = (content: string) => ({
   type: "stream_event",
   workspaceId: "w1",
   messageId: "live",
-  event: { kind: "text_delta", content },
+  event: event("text_delta", { content }),
 });
 
 const composer = () => document.querySelector("textarea")!;
-const openAgents = () =>
-  fireEvent.click(document.querySelector('.side-rail [aria-label="Agents and sessions"]')!);
-const selectWorkspace = (name: string) =>
-  fireEvent.click(
-    [...document.querySelectorAll(".task-item")].find(
-      (el) => el.querySelector(".task-name-text")!.firstChild!.textContent === name,
-    )!,
-  );
+const railButton = (label: string) => document.querySelector(`.side-rail [aria-label="${label}"]`)!;
+const openAgents = () => fireEvent.click(railButton("Agents and sessions"));
+const workspaceRow = (name: string) =>
+  [...document.querySelectorAll(".task-item")].find(
+    (el) => el.querySelector(".task-name-text")!.firstChild!.textContent === name,
+  )!;
+const selectWorkspace = (name: string) => fireEvent.click(workspaceRow(name));
+const typeDraft = (value: string) => fireEvent.change(composer(), { target: { value } });
+const pressEnter = () => fireEvent.keyDown(composer(), { key: "Enter" });
+const flushEffects = () => act(async () => {});
+const windowEvent = (type: string) =>
+  act(() => {
+    window.dispatchEvent(new Event(type));
+  });
 
 function setVisibility(state: "visible" | "hidden") {
   Object.defineProperty(document, "visibilityState", { value: state, configurable: true });
@@ -147,7 +149,6 @@ function setVisibility(state: "visible" | "hidden") {
   });
 }
 
-let scrollIntoView: MockInstance<(arg?: boolean | ScrollIntoViewOptions) => void>;
 beforeEach(() => {
   vi.useFakeTimers();
   localStorage.clear();
@@ -156,8 +157,7 @@ beforeEach(() => {
   FakeSocket.instances = [];
   clientWorkspaces = [];
   vi.stubGlobal("WebSocket", ReactSocket);
-  scrollIntoView = vi.fn<(arg?: boolean | ScrollIntoViewOptions) => void>();
-  Element.prototype.scrollIntoView = scrollIntoView as unknown as Element["scrollIntoView"];
+  Element.prototype.scrollIntoView = vi.fn();
 });
 afterEach(() => {
   vi.restoreAllMocks();
@@ -174,7 +174,7 @@ it("routes a cold notification ahead of storage and switches a warm window witho
     localStorage.setItem("activeWsId", "w1");
     boot([], { others: ["w2"] });
     expect(localStorage.getItem("activeWsId")).toBe("w2");
-    fireEvent.change(composer(), { target: { value: "unfinished note" } });
+    typeDraft("unfinished note");
     const open = (wsId: string) =>
       act(() => {
         sw.dispatchEvent(
@@ -250,9 +250,7 @@ describe("render cost of a live transcript", { tags: ["app-detail"] }, () => {
       new Date(todayTs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
     );
 
-    act(() => {
-      vi.advanceTimersByTime(11_000);
-    });
+    advanceTime(11_000);
     expect(timeEl().textContent).toBe(format.formatShortDateTime(todayTs));
     expect(timeEl().getAttribute("title")).toBe(format.formatFullDateTime(todayTs));
   });
@@ -262,7 +260,7 @@ describe("UI telemetry middleware", { tags: ["app-detail"] }, () => {
   it("delegates only the closest allowed click or focus action", () => {
     const record = vi.spyOn(telemetry, "recordTelemetry");
     boot([]);
-    const rail = document.querySelector('.side-rail [aria-label="Changes"]')!;
+    const rail = railButton("Changes");
     fireEvent.click(rail.querySelector("svg")!);
     fireEvent.click(rail.querySelector("svg")!);
     const search = screen.getByPlaceholderText("Search messages…");
@@ -291,8 +289,8 @@ describe("UI telemetry middleware", { tags: ["app-detail"] }, () => {
   it("records older-page requests and user dispatch once, without logging hydration", () => {
     const record = vi.spyOn(telemetry, "recordTelemetry");
     const { result } = renderHook(useServer);
-    const sock = FakeSocket.instances.at(-1)!;
-    openSocket(sock, [AGENT]);
+    const sock = currentSocket();
+    openSocket(sock);
     act(() => {
       result.current.refreshQuota(false, ["provider"]);
       result.current.loadMessages("w1");
@@ -312,7 +310,7 @@ describe("UI telemetry middleware", { tags: ["app-detail"] }, () => {
       result.current.unarchiveWorkspace("w1");
       result.current.interrupt("w1", ["private-1", "private-2"]);
     });
-    expect(sock.frames().filter(({ type }) => type === "interrupt")).toHaveLength(2);
+    expect(outgoing(sock, "interrupt")).toHaveLength(2);
     expect(record.mock.calls).toEqual([
       ["chat.history_page"],
       ["quota.refresh"],
@@ -353,14 +351,14 @@ describe("composer", () => {
     openAgents();
     const panelStop = () => screen.queryByRole("button", { name: "Stop" });
     fireEvent.click(panelStop()!);
-    expect(sock.frames().filter(({ type }) => type === "interrupt")).toEqual([
+    expect(outgoing(sock, "interrupt")).toEqual([
       { type: "interrupt", workspaceId: "w1", agentId: agent.id },
       { type: "interrupt", workspaceId: "w1" },
     ]);
-    fireEvent.change(composer(), { target: { value: "Manual message" } });
+    typeDraft("Manual message");
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    await act(async () => {});
-    expect(sock.frames().filter(({ type }) => type === "send_message")).toMatchObject([
+    await flushEffects();
+    expect(outgoing(sock, "send_message")).toMatchObject([
       { workspaceId: "w1", content: "Manual message" },
     ]);
     update(agent);
@@ -372,19 +370,18 @@ describe("composer", () => {
     const record = vi.spyOn(telemetry, "recordTelemetry");
     const sock = boot([], { sendReceipt: true });
     const sendIntents = () => record.mock.calls.filter(([action]) => action === "chat.send");
-    const sends = () => sock.frames().filter((frame) => frame.type === "send_message");
-    const enter = () => fireEvent.keyDown(composer(), { key: "Enter" });
-    fireEvent.change(composer(), { target: { value: "   " } });
-    enter();
+    const sends = () => outgoing(sock, "send_message");
+    typeDraft("   ");
+    pressEnter();
     expect(sendIntents()).toHaveLength(0);
-    fireEvent.change(composer(), { target: { value: "first" } });
-    enter();
-    enter(); // duplicate while the first send is waiting for its receipt
+    typeDraft("first");
+    pressEnter();
+    pressEnter(); // duplicate while the first send is waiting for its receipt
     expect(sends()).toHaveLength(1);
     expect(sendIntents()).toHaveLength(1);
     sock.receive({ type: "send_receipt", requestId: sends()[0].requestId });
-    await act(async () => {});
-    fireEvent.change(composer(), { target: { value: "second" } });
+    await flushEffects();
+    typeDraft("second");
     fireEvent.click(document.querySelector(".btn-primary-slot")!);
     expect(sends()).toHaveLength(2);
     expect(sendIntents()).toHaveLength(2);
@@ -400,7 +397,7 @@ describe("composer", () => {
     fireEvent.change(screen.getByRole("combobox", { name: "Alice's reasoning effort" }), {
       target: { value: "high" },
     });
-    expect(sock.frames().filter((frame) => frame.type === "send_message")).toMatchObject([
+    expect(outgoing(sock, "send_message")).toMatchObject([
       { content: "/model claude-sonnet-4-6" },
       { content: "/effort high" },
     ]);
@@ -424,13 +421,7 @@ describe("composer", () => {
     for (const name of ["Stop", "Stop build", "Stop everything"]) {
       fireEvent.click(session.getByRole("button", { name }));
     }
-    expect(
-      sock
-        .frames()
-        .filter(
-          ({ type }) => type === "interrupt" || type === "cancel_subagent" || type === "abort",
-        ),
-    ).toEqual([
+    expect(outgoing(sock, "interrupt", "cancel_subagent", "abort")).toEqual([
       { type: "interrupt", workspaceId: "w1", agentId: AGENT.id },
       { type: "interrupt", workspaceId: "w1" },
       { type: "cancel_subagent", workspaceId: "w1", agentId: AGENT.id, taskId: "t" },
@@ -450,62 +441,61 @@ describe("composer", () => {
   it("keeps the draft when the message could not be sent", async () => {
     const sock = boot([settled(1)]);
     sock.drop();
-    fireEvent.change(composer(), { target: { value: "a long prompt" } });
-    fireEvent.keyDown(composer(), { key: "Enter" });
-    await act(async () => {});
+    await enterDraft("a long prompt");
     expect(composer().value).toBe("a long prompt");
     expect(document.querySelector(".error-toast")!.textContent).toMatch(/not connected/i);
-    expect(sock.frames().filter((f) => f.type === "send_message")).toEqual([]);
+    expect(outgoing(sock, "send_message")).toEqual([]);
   });
 
   it("keeps a draft on a retryable seal response and clears it only after a receipt", async () => {
     const sock = boot([], { sendReceipt: true });
     const sendBtn = () => document.querySelector<HTMLButtonElement>(".btn-primary-slot")!;
-    fireEvent.change(composer(), { target: { value: "preserve me" } });
+    const expectPending = () => {
+      expect(sendBtn().disabled).toBe(true);
+      expect(sendBtn().getAttribute("aria-busy")).toBe("true");
+    };
+    typeDraft("preserve me");
     expect(sendBtn().disabled).toBe(false);
-    fireEvent.keyDown(composer(), { key: "Enter" });
-    const lastSend = () =>
-      sock
-        .frames()
-        .filter((frame) => frame.type === "send_message")
-        .at(-1)!;
+    pressEnter();
     expect(composer().value).toBe("preserve me");
-    expect(sendBtn().disabled).toBe(true);
-    expect(sendBtn().getAttribute("aria-busy")).toBe("true");
+    expectPending();
     sock.receive({
       type: "error",
       message: "Retry shortly",
       retryable: true,
-      requestId: lastSend().requestId,
+      requestId: newestSend(sock).requestId,
     });
-    await act(async () => {});
+    await flushEffects();
     expect(composer().value).toBe("preserve me");
     expect(sendBtn().disabled).toBe(false);
     expect(sendBtn().getAttribute("aria-busy")).toBeNull();
-    fireEvent.keyDown(composer(), { key: "Enter" });
-    expect(sendBtn().disabled).toBe(true);
-    expect(sendBtn().getAttribute("aria-busy")).toBe("true");
-    sock.receive({ type: "send_receipt", requestId: lastSend().requestId });
-    await act(async () => {});
+    pressEnter();
+    expectPending();
+    sock.receive({ type: "send_receipt", requestId: newestSend(sock).requestId });
+    await flushEffects();
     expect(composer().value).toBe("");
     expect(sendBtn().getAttribute("aria-busy")).toBeNull();
   });
 
+  async function enterDraft(value: string) {
+    typeDraft(value);
+    pressEnter();
+    await flushEffects();
+  }
+
   it("leaves another workspace's draft alone when a held send completes", async () => {
     const sock = boot([], { others: ["w2"] });
     selectWorkspace("w2");
-    fireEvent.change(composer(), { target: { value: "w2 draft" } });
+    typeDraft("w2 draft");
     selectWorkspace("w");
     // The phone wakes: a liveness probe is in flight when send is tapped.
     setVisibility("hidden");
     setVisibility("visible");
     expect(sock.frames().at(-1)).toEqual({ type: "ping" });
-    fireEvent.change(composer(), { target: { value: "hello" } });
-    fireEvent.keyDown(composer(), { key: "Enter" });
-    await act(async () => {});
+    await enterDraft("hello");
     selectWorkspace("w2");
     sock.receive({ type: "pong" });
-    await act(async () => {});
+    await flushEffects();
     expect(sock.frames()).toContainEqual(
       expect.objectContaining({ type: "send_message", workspaceId: "w1", content: "hello" }),
     );
@@ -518,19 +508,17 @@ describe("composer", () => {
   it("keeps what was typed while a send was held", async () => {
     const sock = boot([]);
     setVisibility("visible");
-    fireEvent.change(composer(), { target: { value: "hello" } });
-    fireEvent.keyDown(composer(), { key: "Enter" });
-    await act(async () => {});
-    fireEvent.change(composer(), { target: { value: "hello, and one more thing" } });
+    await enterDraft("hello");
+    typeDraft("hello, and one more thing");
     sock.receive({ type: "pong" });
-    await act(async () => {});
+    await flushEffects();
     expect(composer().value).toBe("hello, and one more thing");
   });
 
   it("sends and clears a draft on deliberate Enter, not on IME confirmation", async () => {
     const sock = boot([settled(1)]);
     const input = composer();
-    const sends = () => sock.frames().filter((f) => f.type === "send_message");
+    const sends = () => outgoing(sock, "send_message");
     fireEvent.compositionStart(input);
     fireEvent.change(input, { target: { value: "继续" } });
     fireEvent.keyDown(input, { key: "Enter", isComposing: true });
@@ -538,11 +526,9 @@ describe("composer", () => {
     fireEvent.keyDown(input, { key: "Enter" });
     expect(input.value).toBe("继续");
     expect(sends()).toEqual([]);
-    act(() => {
-      vi.advanceTimersByTime(100);
-    });
+    advanceTime(100);
     fireEvent.keyDown(input, { key: "Enter" });
-    await act(async () => {});
+    await flushEffects();
     expect(input.value).toBe("");
     expect(sends()).toMatchObject([{ content: "继续" }]);
   });
@@ -587,16 +573,9 @@ describe("search jumps", () => {
     const sock = boot(page([100, 101]), { hasMore: true, others: ["w2"] });
     searchAndOpen(sock, { messageId: "m10", timestamp: 10 });
     selectWorkspace("w2");
-    sock.receive({
-      type: "workspace_messages",
-      workspaceId: "w1",
-      before: 100,
-      hasMore: true,
-      messages: page([50, 51]),
-    });
+    sock.receive(messagePage("w1", page([50, 51]), { before: 100, hasMore: true }));
     frame();
-    const olderAsks = () =>
-      sock.frames().filter((f) => f.type === "load_messages" && f.before != null).length;
+    const olderAsks = () => olderRequests(sock).length;
     const asked = olderAsks();
     selectWorkspace("w");
     frame();
@@ -608,16 +587,10 @@ describe("search jumps", () => {
     searchAndOpen(sock, { messageId: "ancient", timestamp: 1 });
     let asks = 0;
     for (;;) {
-      const older = sock.frames().filter((f) => f.type === "load_messages" && f.before != null);
+      const older = olderRequests(sock);
       if (older.length === asks) break;
       const before = older[asks++].before as number;
-      sock.receive({
-        type: "workspace_messages",
-        workspaceId: "w1",
-        before,
-        hasMore: true,
-        messages: page([before - 2, before - 1]),
-      });
+      sock.receive(messagePage("w1", page([before - 2, before - 1]), { before, hasMore: true }));
       frame();
       if (asks > 50) throw new Error("never gives up");
     }
@@ -628,13 +601,7 @@ describe("search jumps", () => {
   it("says so when the hit is no longer in the history", () => {
     const sock = boot(page([100]), { hasMore: true });
     searchAndOpen(sock, { messageId: "gone", timestamp: 10 });
-    sock.receive({
-      type: "workspace_messages",
-      workspaceId: "w1",
-      before: 100,
-      hasMore: false,
-      messages: page([5]),
-    });
+    sock.receive(messagePage("w1", page([5]), { before: 100, hasMore: false }));
     frame();
     expect(document.querySelector(".info-toast")!.textContent).toMatch(/no longer/);
   });
@@ -643,27 +610,18 @@ describe("search jumps", () => {
 // A server that pages exactly like index.ts: `limit` messages older than
 // `before` plus every message tied at `before`; hasMore when older remain.
 describe("search jumps against the server's paging", () => {
-  const message = (i: number, ts: number): Message => ({
-    id: `m${i}`,
-    kind: "agent",
-    agentId: "a1",
-    content: `needle ${i}`,
-    timestamp: ts,
-    status: "done",
-  });
+  const historyMessage = (i: number, timestamp: number) =>
+    message(`m${i}`, { agentId: "a1", content: `needle ${i}`, timestamp });
 
   function serve(all: Message[], req: Record<string, unknown>) {
     const before = (req.before as number) ?? Infinity;
     const limit = Math.min((req.limit as number) ?? 50, 200);
     const older = before === Infinity ? all : all.filter((m) => m.timestamp < before);
     const tied = before === Infinity ? [] : all.filter((m) => m.timestamp === before);
-    return {
-      type: "workspace_messages",
-      workspaceId: "w1",
-      messages: [...older.slice(-limit), ...tied],
+    return messagePage("w1", [...older.slice(-limit), ...tied], {
       hasMore: older.length > limit,
       before: before === Infinity ? null : before,
-    };
+    });
   }
 
   // Answers, in order, every load_messages sent on `sock` and not answered
@@ -671,7 +629,7 @@ describe("search jumps against the server's paging", () => {
   function answerAll(sock: FakeSocket, all: () => Message[]) {
     let answered = 0;
     for (let rounds = 0; ; rounds++) {
-      const asks = sock.frames().filter((f) => f.type === "load_messages");
+      const asks = outgoing(sock, "load_messages");
       if (answered === asks.length) return;
       if (rounds > 50) throw new Error("the app never stops paging");
       sock.receive(serve(all(), asks[answered++]));
@@ -690,10 +648,11 @@ describe("search jumps against the server's paging", () => {
     { tags: ["history-stress"], timeout: 30_000 },
     () => {
       // Three messages per millisecond: page edges fall inside groups.
-      const all = Array.from({ length: 1000 }, (_, i) => message(i, 1000 + Math.floor(i / 3)));
-      render(<App />);
-      const sock = FakeSocket.instances.at(-1)!;
-      openSocket(sock, [AGENT]);
+      const all = Array.from({ length: 1000 }, (_, i) =>
+        historyMessage(i, 1000 + Math.floor(i / 3)),
+      );
+      const sock = mountApp();
+      openSocket(sock);
       answerAll(sock, () => all);
       searchAndOpen(sock, { messageId: all[5].id, timestamp: all[5].timestamp });
       answerAll(sock, () => all);
@@ -705,35 +664,27 @@ describe("search jumps against the server's paging", () => {
   it("keeps the history in order when an older page is answered after a resync", () => {
     // Loaded m100..m149; the jump's older-page request goes out, then the
     // socket drops before the reply and 100 more messages are written.
-    let all = Array.from({ length: 150 }, (_, i) => message(i, 1000 + i));
-    render(<App />);
-    const first = FakeSocket.instances.at(-1)!;
-    openSocket(first, [AGENT]);
+    let all = Array.from({ length: 150 }, (_, i) => historyMessage(i, 1000 + i));
+    const first = mountApp();
+    openSocket(first);
     answerAll(first, () => all);
     searchAndOpen(first, { messageId: all[10].id, timestamp: all[10].timestamp });
     expect(first.frames()).toContainEqual(
       expect.objectContaining({ type: "load_messages", before: 1100 }),
     );
     first.drop();
-    all = [...all, ...Array.from({ length: 100 }, (_, i) => message(150 + i, 1150 + i))];
+    all = [...all, ...Array.from({ length: 100 }, (_, i) => historyMessage(150 + i, 1150 + i))];
     all[249] = {
       ...all[249],
       kind: "user",
       forwardRef: { messageId: "m3", fromAgent: "Agent", fromAvatar: "A", preview: "Early reply" },
     };
-    act(() => {
-      vi.advanceTimersByTime(2_000);
-    });
-    const next = FakeSocket.instances.at(-1)!;
-    openSocket(next, [AGENT]);
+    advanceTime(2_000);
+    const next = currentSocket();
+    openSocket(next);
     frame();
     // The newest page, then the jump's now stale older page.
-    expect(
-      next
-        .frames()
-        .filter((f) => f.type === "load_messages")
-        .map((f) => f.before ?? null),
-    ).toEqual([null, 1100]);
+    expect(outgoing(next, "load_messages").map((f) => f.before ?? null)).toEqual([null, 1100]);
     answerAll(next, () => all);
     expectHistory(all, all[10]);
     expect(FakeSocket.instances).toEqual([first, next]);
@@ -758,6 +709,13 @@ describe("search jumps against the server's paging", () => {
   });
 });
 
+const attention = (workspaceId: string, unread = 1, lastResult = "done") => ({
+  type: "workspace_attention",
+  workspaceId,
+  unread,
+  lastResult,
+});
+
 it("reopens a session evicted by its late detail reply", () => {
   const large = "界".repeat(Math.ceil(1_048_576 / 3));
   const message: Message = {
@@ -766,13 +724,7 @@ it("reopens a session evicted by its late detail reply", () => {
     detail: "summary",
     events: [{ kind: "thinking", content: "", contentLength: large.length }],
   };
-  const newest = {
-    type: "workspace_messages",
-    workspaceId: "w1",
-    before: null,
-    messages: [message],
-    hasMore: true,
-  };
+  const newest = messagePage("w1", [message], { before: null, hasMore: true });
   const detail = {
     type: "message_details",
     workspaceId: "w1",
@@ -798,7 +750,7 @@ it("reopens a session evicted by its late detail reply", () => {
   expect(transcript().loadingOlder).toBe(true);
 
   selectWorkspace("w2");
-  sock.receive({ type: "workspace_attention", workspaceId: "w1", unread: 2, lastResult: "done" });
+  sock.receive(attention("w1", 2));
   expect(transcript()).toMatchObject({ messagesLoaded: true, messages: [message] });
   sock.receive(detail);
   const evicted = {
@@ -839,6 +791,22 @@ it("reopens a session evicted by its late detail reply", () => {
   expect(FakeSocket.instances).toEqual([sock]);
 });
 
+function jsonResponse(body: unknown, status?: number) {
+  return {
+    ok: status === undefined || status === 200,
+    ...(status === undefined ? {} : { status }),
+    json: () => Promise.resolve(body),
+  };
+}
+const jsonReply = (body: unknown, status?: number) => Promise.resolve(jsonResponse(body, status));
+
+const diagnostics = { issues: [] };
+
+async function clickToLoad(target: Element) {
+  fireEvent.click(target);
+  await flushEffects();
+}
+
 describe("files panel", { tags: ["app-detail"] }, () => {
   const fetchMock = vi.fn((url: string) => {
     const path = new URLSearchParams(url.split("?")[1]).get("path")!;
@@ -851,10 +819,9 @@ describe("files panel", { tags: ["app-detail"] }, () => {
             entries: [{ name: "b.ts", dir: false, size: 3 }],
           }
         : { kind: "text", path: `/tmp/${path}`, size: 3, content: "hi\n", truncated: false };
-    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(view) });
+    return jsonReply(view, 200);
   });
   beforeEach(() => vi.stubGlobal("fetch", fetchMock));
-  afterEach(() => vi.unstubAllGlobals());
 
   const panel = () => document.querySelector('aside[aria-label="Files"]');
   const lastFetch = () => fetchMock.mock.calls.at(-1)![0];
@@ -863,25 +830,16 @@ describe("files panel", { tags: ["app-detail"] }, () => {
     "opens a ViewImage filename literally: %s",
     async (path) => {
       const record = vi.spyOn(telemetry, "recordTelemetry");
-      boot([
-        {
-          ...settled(1),
-          content: "",
-          events: [
-            {
-              kind: "tool_use",
-              toolName: "ViewImage",
-              toolUseId: "image-1",
-              content: `**ViewImage** \`${path}\``,
-              toolResult: "",
-              contentOffset: 0,
-            },
-          ],
-        },
-      ]);
+      const image = event("tool_use", {
+        toolName: "ViewImage",
+        toolUseId: "image-1",
+        content: `**ViewImage** \`${path}\``,
+        toolResult: "",
+        contentOffset: 0,
+      });
+      boot([{ ...settled(1), content: "", events: [image] }]);
       fireEvent.click(document.querySelector(".step-header")!);
-      fireEvent.click(document.querySelector(".event-summary-line .file-ref")!);
-      await act(async () => {});
+      await clickToLoad(document.querySelector(".event-summary-line .file-ref")!);
       expect(lastFetch()).toBe(`api/file?ws=w1&path=${encodeURIComponent(path)}&literal=1`);
       expect(panel()!.querySelector(".fp-btn[href]")?.getAttribute("href")).toContain("&literal=1");
       expect(record.mock.calls).toEqual([["trace.step_toggle"], ["chat.file_link"]]);
@@ -892,9 +850,8 @@ describe("files panel", { tags: ["app-detail"] }, () => {
     boot([{ ...settled(1), content: "Changed `src/a.ts:3`." }]);
     const input = document.querySelector("textarea")!;
     fireEvent.input(input, { target: { value: "context first" } });
-    fireEvent.click(document.querySelector(".message-content .file-ref")!);
-    await act(async () => {});
-    const pickAll = () =>
+    await clickToLoad(document.querySelector(".message-content .file-ref")!);
+    const quoteFile = () => {
       act(() => {
         const range = document.createRange();
         range.selectNodeContents(panel()!.querySelector(".code-text")!);
@@ -902,8 +859,9 @@ describe("files panel", { tags: ["app-detail"] }, () => {
         document.getSelection()!.addRange(range);
         document.dispatchEvent(new Event("selectionchange"));
       });
-    pickAll();
-    fireEvent.click(panel()!.querySelector(".fp-ask")!);
+      fireEvent.click(panel()!.querySelector(".fp-ask")!);
+    };
+    quoteFile();
     expect(input.value).toBe("context first\n\n`src/a.ts:1`\n```typescript\nhi\n```\n");
     expect(document.activeElement).toBe(input);
     expect(panel()).not.toBeNull();
@@ -916,37 +874,34 @@ describe("files panel", { tags: ["app-detail"] }, () => {
       removeEventListener: () => {},
     }));
     fireEvent.input(input, { target: { value: "" } });
-    pickAll();
-    fireEvent.click(panel()!.querySelector(".fp-ask")!);
+    quoteFile();
     expect(input.value).toBe("`src/a.ts:1`\n```typescript\nhi\n```\n");
     expect(panel()).toBeNull();
     vi.unstubAllGlobals();
     vi.stubGlobal("fetch", fetchMock);
 
     // A panel maximised over the chat covers the composer too.
-    fireEvent.click(document.querySelector(".message-content .file-ref")!);
-    await act(async () => {});
+    await clickToLoad(document.querySelector(".message-content .file-ref")!);
     fireEvent.click(panel()!.querySelector(".side-panel-max")!);
     expect(panel()!.classList.contains("maximized")).toBe(true);
-    pickAll();
-    fireEvent.click(panel()!.querySelector(".fp-ask")!);
+    quoteFile();
     expect(panel()!.classList.contains("maximized")).toBe(false);
   });
 
   it("keeps where the reader went in each session's panel", async () => {
     boot([settled(1)], { others: ["w2"] });
-    fireEvent.click(document.querySelector('.side-rail [aria-label="Files"]')!);
-    await act(async () => {});
-    fireEvent.click(panel()!.querySelector(".dir-entry")!);
-    await act(async () => {});
+    await clickToLoad(railButton("Files"));
+    await clickToLoad(panel()!.querySelector(".dir-entry")!);
     expect(lastFetch()).toBe("api/file?ws=w1&path=%2Ftmp%2Fb.ts");
 
-    selectWorkspace("w2");
-    await act(async () => {});
-    expect(lastFetch()).toBe("api/file?ws=w2&path=.");
-    selectWorkspace("w");
-    await act(async () => {});
-    expect(lastFetch()).toBe("api/file?ws=w1&path=%2Ftmp%2Fb.ts");
+    for (const [name, url] of [
+      ["w2", "api/file?ws=w2&path=."],
+      ["w", "api/file?ws=w1&path=%2Ftmp%2Fb.ts"],
+    ]) {
+      selectWorkspace(name);
+      await flushEffects();
+      expect(lastFetch()).toBe(url);
+    }
     expect(panel()!.querySelector(".code-text")!.textContent).toBe("hi\n");
   });
 });
@@ -955,11 +910,7 @@ describe("changes panel", { tags: ["app-detail"] }, () => {
   const urls: string[] = [];
   const fetchMock = vi.fn((url: string) => {
     if (url === "api/diagnostics") {
-      return Promise.resolve({
-        ok: true,
-        status: 200,
-        json: () => Promise.resolve({ issues: [] }),
-      });
+      return jsonReply(diagnostics, 200);
     }
     urls.push(url);
     const body = url.startsWith("api/diff/file")
@@ -974,21 +925,19 @@ describe("changes panel", { tags: ["app-detail"] }, () => {
             files: [{ path: "src/a.ts", status: "modified", added: 1, removed: 1 }],
           }
         : { kind: "text", path: "/tmp/src/a.ts", size: 2, content: "b\n", truncated: false };
-    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
+    return jsonReply(body, 200);
   });
   beforeEach(() => {
     urls.length = 0;
     vi.stubGlobal("fetch", fetchMock);
   });
-  afterEach(() => vi.unstubAllGlobals());
 
   const aside = (label: string) => document.querySelector(`aside[aria-label="${label}"]`);
 
   it("opens the session's changes from the rail, and a changed file in the Files panel", async () => {
     const record = vi.spyOn(telemetry, "recordTelemetry");
     boot([settled(1)], { others: ["w2"] });
-    fireEvent.click(document.querySelector('.side-rail [aria-label="Changes"]')!);
-    await act(async () => {});
+    await clickToLoad(railButton("Changes"));
     expect(urls).toEqual(["api/diff?ws=w1&dir=%2Ftmp"]);
     const panel = aside("Changes")!;
     expect(panel.querySelector(".change-entry")).not.toBeNull();
@@ -996,21 +945,18 @@ describe("changes panel", { tags: ["app-detail"] }, () => {
     expect(panel.querySelector(".fp-up")).toBeNull();
     expect(panel.querySelector(".fp-toggle")).toBeNull();
 
-    fireEvent.click(panel.querySelector(".change-entry")!);
-    await act(async () => {});
+    await clickToLoad(panel.querySelector(".change-entry")!);
     expect(panel.querySelector(".diff-view")).not.toBeNull();
-    fireEvent.click(panel.querySelector('[title="Open the file"]')!);
-    await act(async () => {});
+    await clickToLoad(panel.querySelector('[title="Open the file"]')!);
     expect(aside("Changes")).toBeNull();
     expect(aside("Files")!.querySelector(".code-text")!.textContent).toBe("b\n");
     expect(urls.at(-1)).toBe("api/file?ws=w1&path=%2Ftmp%2Fsrc%2Fa.ts");
     expect(record.mock.calls).toEqual([["panel.diff"], ["panel.files"]]);
 
     // Another session's changes are its own.
-    fireEvent.click(document.querySelector('.side-rail [aria-label="Changes"]')!);
-    await act(async () => {});
+    await clickToLoad(railButton("Changes"));
     selectWorkspace("w2");
-    await act(async () => {});
+    await flushEffects();
     expect(urls.at(-1)).toBe("api/diff?ws=w2&dir=%2Ftmp");
   });
 });
@@ -1021,41 +967,26 @@ describe("read state shared by every device", () => {
   beforeEach(() => {
     focused = vi.spyOn(document, "hasFocus").mockReturnValue(true);
   });
-  const row = (name: string) =>
-    [...document.querySelectorAll(".task-item")].find(
-      (el) => el.querySelector(".task-name-text")!.firstChild!.textContent === name,
-    )!;
-  const marks = (sock: FakeSocket) =>
-    sock
-      .frames()
-      .filter((f) => f.type === "mark_seen")
-      .map((f) => f.workspaceId);
+  const attentionBadge = (name: string) => workspaceRow(name).querySelector(".session-attention");
+  const marks = (sock: FakeSocket) => outgoing(sock, "mark_seen").map((frame) => frame.workspaceId);
   const newMessage = (workspaceId: string, id: string): unknown => ({
     type: "new_message",
     workspaceId,
     message: { ...settled(9), id, status: "streaming" },
-  });
-  const result = (workspaceId: string, unread = 1, lastResult = "done") => ({
-    type: "workspace_attention",
-    workspaceId,
-    unread,
-    lastResult,
   });
 
   it("marks the session on screen read, but not from a page in the background", () => {
     const sock = boot([settled(1)], { others: ["w2"] });
     expect(marks(sock)).toEqual([]);
     setVisibility("hidden");
-    sock.receive(result("w1"));
+    sock.receive(attention("w1"));
     expect(marks(sock)).toEqual([]);
     setVisibility("visible");
     expect(marks(sock)).toEqual(["w1"]);
     sock.sent = [];
     focused.mockReturnValue(false);
-    act(() => {
-      window.dispatchEvent(new Event("blur"));
-    });
-    sock.receive(result("w1", 2));
+    windowEvent("blur");
+    sock.receive(attention("w1", 2));
     expect(marks(sock)).toEqual([]);
   });
 
@@ -1063,117 +994,81 @@ describe("read state shared by every device", () => {
     const sock = boot([settled(1)], { others: ["w2"] });
     sock.receive(newMessage("w2", "n1"));
     sock.receive(newMessage("w2", "n2"));
-    expect(row("w2").querySelector(".session-attention")).toBeNull();
-    sock.receive(result("w2", 2));
-    expect(row("w2").querySelector(".session-attention")!.textContent).toBe("Unread result");
+    expect(attentionBadge("w2")).toBeNull();
+    sock.receive(attention("w2", 2));
+    expect(attentionBadge("w2")!.textContent).toBe("Unread result");
     sock.receive({ type: "workspace_seen", workspaceId: "w2" });
-    expect(row("w2").querySelector(".session-attention")).toBeNull();
+    expect(attentionBadge("w2")).toBeNull();
   });
-
-  const reconnect = (sock: FakeSocket) => {
-    sock.drop();
-    act(() => {
-      vi.advanceTimersByTime(2_000);
-    });
-    return FakeSocket.instances.at(-1)!;
-  };
 
   it("marks again after a reconnect when a mark went into a dead socket", () => {
     const sock = boot([settled(1)]);
     setVisibility("hidden");
-    sock.receive(result("w1"));
+    sock.receive(attention("w1"));
     sock.close();
     setVisibility("visible");
     const next = reconnect(sock);
-    act(() => next.open());
-    next.receive({
-      type: "init",
-      workspaces: [
-        {
-          id: "w1",
-          name: "w",
-          project: "p",
-          hostId: "local",
-          cwd: "/tmp",
-          agents: [AGENT],
-          messages: [],
-          createdAt: 1,
-          unread: 1,
-        },
-      ],
-      config: { presets: [], models: [], commands: [], hosts: {} },
-      hosts: [],
-    });
+    connectSocket(next, initFrame([session("w1", { unread: 1 })]));
     expect(marks(next)).toContain("w1");
   });
 
   it("uses the reconnect snapshot instead of a remembered completion", () => {
     const sock = boot([settled(1)], { others: ["w2"] });
-    sock.receive(result("w2"));
-    expect(row("w2").querySelector(".session-attention")!.textContent).toBe("Unread result");
-    openSocket(reconnect(sock), [AGENT], ["w2"]);
-    expect(row("w2").querySelector(".session-attention")).toBeNull();
+    sock.receive(attention("w2"));
+    expect(attentionBadge("w2")!.textContent).toBe("Unread result");
+    openSocket(reconnect(sock), { others: ["w2"] });
+    expect(attentionBadge("w2")).toBeNull();
   });
 
   it("reads nothing from a page left untouched for minutes", () => {
     boot([settled(1)]);
-    act(() => {
-      vi.advanceTimersByTime(5 * 60_000);
-    });
+    advanceTime(5 * 60_000);
     // The fake server never answers the liveness probe: talk to the socket
     // the app has now.
-    const sock = FakeSocket.instances.at(-1)!;
-    if (sock.readyState !== FakeSocket.OPEN) openSocket(sock, [AGENT]);
+    const sock = currentSocket();
+    if (sock.readyState !== FakeSocket.OPEN) openSocket(sock);
     sock.sent = [];
-    sock.receive(result("w1"));
+    sock.receive(attention("w1"));
     expect(marks(sock)).toEqual([]);
-    act(() => {
-      window.dispatchEvent(new Event("pointerdown"));
-    });
+    windowEvent("pointerdown");
     expect(marks(sock)).toEqual(["w1"]);
   });
 
   it("keeps a failure actionable after being read; later success supersedes it", () => {
     const sock = boot([settled(1)], { others: ["w2"] });
-    sock.receive(result("w2", 1, "failed"));
-    expect(row("w2").querySelector(".session-attention")!.textContent).toBe("Failed");
+    sock.receive(attention("w2", 1, "failed"));
+    expect(attentionBadge("w2")!.textContent).toBe("Failed");
     sock.receive({ type: "workspace_seen", workspaceId: "w2" });
-    expect(row("w2").querySelector(".session-attention")!.textContent).toBe("Failed");
-    sock.receive(result("w2"));
-    expect(row("w2").querySelector(".session-attention")!.textContent).toBe("Unread result");
+    expect(attentionBadge("w2")!.textContent).toBe("Failed");
+    sock.receive(attention("w2"));
+    expect(attentionBadge("w2")!.textContent).toBe("Unread result");
   });
 
   it("reads nothing after reloading itself for a new build until someone touches the page", () => {
     sessionStorage.setItem(AUTO_RELOAD, "1");
     const sock = boot([settled(1)]);
-    sock.receive(result("w1"));
+    sock.receive(attention("w1"));
     expect(marks(sock)).toEqual([]);
-    act(() => {
-      window.dispatchEvent(new Event("keydown"));
-    });
+    windowEvent("keydown");
     expect(marks(sock)).toEqual(["w1"]);
   });
 });
 
 describe("debug strip", { tags: ["app-detail"] }, () => {
-  afterEach(() => vi.unstubAllGlobals());
+  function stubDebugFetch(snapshot: () => Promise<unknown>, status?: number) {
+    const fetchMock = vi.fn((url: string) =>
+      url === "debug/snapshot"
+        ? snapshot()
+        : jsonReply(url === "api/diagnostics" ? diagnostics : {}, status),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    return fetchMock;
+  }
 
   it("captures with Alt+Shift+S without opening the strip or moving focus", async () => {
-    const fetchMock = vi.fn((url: string) => {
-      if (url === "api/diagnostics") {
-        return Promise.resolve({ ok: true, json: () => Promise.resolve({ issues: [] }) });
-      }
-      if (url === "debug/snapshot") {
-        return Promise.resolve({
-          ok: true,
-          json: () => Promise.resolve({ path: "/tmp/shortcut-snapshot.json" }),
-        });
-      }
-      return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
-    });
-    vi.stubGlobal("fetch", fetchMock);
+    const fetchMock = stubDebugFetch(() => jsonReply({ path: "/tmp/shortcut-snapshot.json" }));
     boot([settled(1)]);
-    await act(async () => {});
+    await flushEffects();
     composer().focus();
     const uploads = () => fetchMock.mock.calls.filter(([url]) => url === "debug/snapshot").length;
     for (const init of [
@@ -1196,7 +1091,7 @@ describe("debug strip", { tags: ["app-detail"] }, () => {
     expect(document.activeElement).toBe(composer());
     fireEvent.keyDown(document, { code: "KeyS", altKey: true, shiftKey: true, repeat: true });
     expect(uploads()).toBe(2);
-    await act(async () => {});
+    await flushEffects();
     expect(document.querySelector(".info-toast")!.textContent).toBe(
       "Snapshot saved: /tmp/shortcut-snapshot.json",
     );
@@ -1207,61 +1102,40 @@ describe("debug strip", { tags: ["app-detail"] }, () => {
   });
 
   it("shows uploading, saved, and failed toast feedback on explicit Snapshot clicks and keeps strip open on desktop Demo", async () => {
-    let resolveUpload!: (res: {
-      ok: boolean;
-      status: number;
-      json: () => Promise<unknown>;
-    }) => void;
-    let uploads = 0;
-    const fetchMock = vi.fn((url: string) => {
-      if (url === "api/diagnostics") {
-        return Promise.resolve({
-          ok: true,
-          status: 200,
-          json: () => Promise.resolve({ issues: [] }),
-        });
-      }
-      if (url === "debug/snapshot") {
-        uploads += 1;
-        return new Promise((resolve) => {
-          resolveUpload = resolve;
-        });
-      }
-      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
-    });
-    vi.stubGlobal("fetch", fetchMock);
+    const uploads: ReturnType<typeof deferred<ReturnType<typeof jsonResponse>>>[] = [];
+    stubDebugFetch(() => {
+      const upload = deferred<ReturnType<typeof jsonResponse>>();
+      uploads.push(upload);
+      return upload.promise;
+    }, 200);
 
     boot([settled(1)]);
-    await act(async () => {});
+    await flushEffects();
 
     const trigger = document.querySelector<HTMLButtonElement>(".sidebar-debug")!;
     fireEvent.click(trigger);
-    expect(uploads).toBe(0);
+    expect(uploads).toHaveLength(0);
     expect(document.querySelector(".sidebar-debug-strip")).not.toBeNull();
 
     const snapshot = document.querySelector<HTMLButtonElement>(
       'button[aria-label="Capture debug snapshot"]',
     )!;
     fireEvent.click(snapshot);
-    expect(uploads).toBe(1);
+    expect(uploads).toHaveLength(1);
     expect(document.querySelector(".info-toast")!.textContent).toBe("Saving debug snapshot…");
     expect(document.querySelector(".sidebar-debug-status")!.textContent).toBe("Saving snapshot…");
 
-    resolveUpload({
-      ok: true,
-      status: 200,
-      json: () => Promise.resolve({ path: "/tmp/snap-1.json" }),
-    });
-    await act(async () => {});
+    uploads[0].resolve(jsonResponse({ path: "/tmp/snap-1.json" }, 200));
+    await flushEffects();
     expect(document.querySelector(".info-toast")!.textContent).toBe(
       "Snapshot saved: /tmp/snap-1.json",
     );
     expect(document.querySelector(".sidebar-debug-status")!.textContent).toBe("Snapshot saved");
 
     fireEvent.click(snapshot);
-    expect(uploads).toBe(2);
-    resolveUpload({ ok: false, status: 500, json: () => Promise.resolve({}) });
-    await act(async () => {});
+    expect(uploads).toHaveLength(2);
+    uploads[1].resolve(jsonResponse({}, 500));
+    await flushEffects();
     expect(document.querySelector(".info-toast")!.textContent).toContain("Snapshot failed:");
     expect(document.querySelector(".sidebar-debug-status")!.textContent).toBe("Snapshot failed");
 
@@ -1274,7 +1148,7 @@ describe("debug strip", { tags: ["app-detail"] }, () => {
 describe("uploadImage", () => {
   it("uses the compressed Blob's type while keeping the original filename", async () => {
     const compressed = new Blob(["compressed"], { type: "image/png" });
-    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({}) });
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({}));
     vi.stubGlobal("fetch", fetchMock);
     vi.stubGlobal(
       "Image",
@@ -1287,60 +1161,46 @@ describe("uploadImage", () => {
         }
       },
     );
-    const createUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:upload-test");
-    const revokeUrl = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
-    const getContext = vi
+    using _createUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:upload-test");
+    using _revokeUrl = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    using _getContext = vi
       .spyOn(HTMLCanvasElement.prototype, "getContext")
       .mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D);
     // A canvas can fall back to PNG when the requested encoder is unavailable.
-    const toBlob = vi
+    using toBlob = vi
       .spyOn(HTMLCanvasElement.prototype, "toBlob")
       .mockImplementation((callback) => callback(compressed));
-    try {
-      await uploadImage(new File(["original"], "photo.webp", { type: "image/webp" }));
-      expect(toBlob).toHaveBeenCalledWith(expect.any(Function), "image/jpeg", 0.85);
-      expect(fetchMock).toHaveBeenCalledWith(
-        "upload",
-        expect.objectContaining({
-          body: compressed,
-          headers: { "Content-Type": "image/png", "X-Filename": "photo.webp" },
-        }),
-      );
-    } finally {
-      createUrl.mockRestore();
-      revokeUrl.mockRestore();
-      getContext.mockRestore();
-      toBlob.mockRestore();
-      vi.unstubAllGlobals();
-    }
+    await uploadImage(new File(["original"], "photo.webp", { type: "image/webp" }));
+    expect(toBlob).toHaveBeenCalledWith(expect.any(Function), "image/jpeg", 0.85);
+    expect(fetchMock).toHaveBeenCalledWith(
+      "upload",
+      expect.objectContaining({
+        body: compressed,
+        headers: { "Content-Type": "image/png", "X-Filename": "photo.webp" },
+      }),
+    );
   });
 
   it("encodes non-ASCII filenames in X-Filename and preserves fallback blob Content-Type on image upload", async () => {
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () => Promise.resolve({ name: "屏幕截图.png", url: "uploads/1-abc.png" }),
-    });
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(jsonResponse({ name: "屏幕截图.png", url: "uploads/1-abc.png" }));
     vi.stubGlobal("fetch", fetchMock);
-    const createObjectURL = vi.spyOn(URL, "createObjectURL").mockImplementation(() => {
+    using _createObjectURL = vi.spyOn(URL, "createObjectURL").mockImplementation(() => {
       throw new Error("no canvas in jsdom");
     });
-    try {
-      const file = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "屏幕截图.png", {
-        type: "image/png",
-      });
-      const res = await uploadImage(file);
-      expect(res).toEqual({ name: "屏幕截图.png", url: "uploads/1-abc.png" });
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-      const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-      expect(url).toBe("upload");
-      expect(init.headers).toEqual({
-        "Content-Type": "image/png",
-        "X-Filename": encodeURIComponent("屏幕截图.png"),
-      });
-      expect(init.body).toBe(file);
-    } finally {
-      createObjectURL.mockRestore();
-      vi.unstubAllGlobals();
-    }
+    const file = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "屏幕截图.png", {
+      type: "image/png",
+    });
+    const res = await uploadImage(file);
+    expect(res).toEqual({ name: "屏幕截图.png", url: "uploads/1-abc.png" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe("upload");
+    expect(init.headers).toEqual({
+      "Content-Type": "image/png",
+      "X-Filename": encodeURIComponent("屏幕截图.png"),
+    });
+    expect(init.body).toBe(file);
   });
 });

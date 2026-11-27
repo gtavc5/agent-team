@@ -36,7 +36,7 @@ npm run summarize -- service/tests/snap/codex/commands.jsonl   # folds consecuti
 
 ## Record & Extract: Pi
 
-See `service/tests/snap/PI-CAPTURE.md` for full details and anonymization rules.
+See [Pi recordings](../../../service/tests/snap/PI-CAPTURE.md) for provenance and anonymization rules.
 
 ```bash
 # Live account-backed Pi RPC capture (spends quota; per-user lock + cooldown):

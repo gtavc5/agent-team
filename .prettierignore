@@ -1,7 +1,7 @@
 skills/system/
 node_modules/
 dist/
-.agent-team/
+.yaat/
 .pixi/
 .clice/
 python-src/

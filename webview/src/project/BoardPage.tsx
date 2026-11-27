@@ -12,7 +12,6 @@ import type {
 import {
   InlineMd,
   IssueRefContext,
-  MdBlock,
   NoLinks,
   ProsePathContext,
   type IssueRefs,
@@ -48,7 +47,7 @@ import {
   type IssueFilter,
 } from "./issues";
 import { IssueDetail, IssueList, IssueNav } from "./IssuesView";
-import { DetailSection, FilterChip } from "./parts";
+import { DetailHead, detailMarkdown, DetailSection, FilterChip } from "./parts";
 import { NotesView, openInEditor, reachable, type BoardFile } from "./NotesView";
 import { NameInput } from "./NameInput";
 import { inVSCode } from "../vscode";
@@ -1010,24 +1009,13 @@ function ObjectiveDetail({
       className="bp-detail"
       aria-label={o.title}
     >
-      <div className="bp-detail-head">
-        <button className="bp-back" aria-label="Back" onClick={onClose}>
-          ‹
-        </button>
-        <span className="bp-id">{o.id}</span>
+      <DetailHead id={o.id} close={onClose}>
         {onAskLead && (
           <button className="bp-ask" onClick={() => onAskLead(o.id)}>
             Ask the lead
           </button>
         )}
-        <button
-          className="side-panel-btn bp-close bp-detail-close"
-          aria-label="Close details"
-          onClick={onClose}
-        >
-          <Icon name="close" />
-        </button>
-      </div>
+      </DetailHead>
       <h2 className="bp-detail-title">
         <InlineMd>{o.title}</InlineMd>
       </h2>
@@ -1068,9 +1056,7 @@ function ObjectiveDetail({
 
       {o.context && (
         <DetailSection title="Where it stands">
-          <div className="message-content bp-md">
-            <MdBlock>{o.context}</MdBlock>
-          </div>
+          {detailMarkdown(o.context)}
           {o.contextWritten !== undefined && (
             <p className="bp-updated bp-written">
               written {formatRelative(o.contextWritten)}
@@ -1160,13 +1146,7 @@ function ObjectiveDetail({
           <div className="bp-refs">{o.sessions.map(session)}</div>
         </DetailSection>
       )}
-      {o.notes && (
-        <DetailSection title="Notes">
-          <div className="message-content bp-md">
-            <MdBlock>{o.notes}</MdBlock>
-          </div>
-        </DetailSection>
-      )}
+      {o.notes && <DetailSection title="Notes">{detailMarkdown(o.notes)}</DetailSection>}
     </aside>
   );
 }

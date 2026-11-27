@@ -1,8 +1,8 @@
 import * as fs from "node:fs";
-import * as os from "node:os";
+import { testDirectory as temporaryDirectory } from "./helpers/temp-directory";
 import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { LfJsonLineDecoder, PiRpcFrameError } from "../../src/session/pi-rpc";
 import {
   decodeChildTranscriptArtifact,
@@ -30,19 +30,6 @@ const SEARCH_MARKERS: Readonly<Record<(typeof CORPUS_FILES)[number], string>> = 
   "child-transcript-truncated.jsonl": "sibling-beta-thinking",
 };
 
-const temporaryDirectories: string[] = [];
-afterEach(() => {
-  while (temporaryDirectories.length) {
-    fs.rmSync(temporaryDirectories.pop()!, { recursive: true, force: true });
-  }
-});
-
-function temporaryDirectory(prefix: string): string {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  temporaryDirectories.push(directory);
-  return directory;
-}
-
 function corpusFile(name: (typeof CORPUS_FILES)[number]): string {
   return path.join(CORPUS, name);
 }
@@ -55,27 +42,13 @@ function expectedRecords(filePath: string): unknown[] {
     .map((line) => JSON.parse(line) as unknown);
 }
 
-type ChunkStrategy = "one-byte" | "seven-byte" | "deterministic-random";
-
-function chunkSizes(strategy: ChunkStrategy): () => number {
-  if (strategy === "one-byte") return () => 1;
-  if (strategy === "seven-byte") return () => 7;
-  let state = 0x5a17c9e3;
-  return () => {
-    state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0;
-    return 1 + (state % 29);
-  };
-}
-
-function decodeChunked(filePath: string, strategy: ChunkStrategy): unknown[] {
+function decodeChunked(filePath: string): unknown[] {
   const bytes = fs.readFileSync(filePath);
   const decoder = new LfJsonLineDecoder();
-  const nextSize = chunkSizes(strategy);
   const records: unknown[] = [];
-  for (let offset = 0; offset < bytes.length;) {
-    const end = Math.min(bytes.length, offset + nextSize());
-    records.push(...decoder.push(bytes.subarray(offset, end)));
-    offset = end;
+  // Split inside UTF-8 characters as well as at every possible record boundary.
+  for (let offset = 0; offset < bytes.length; offset++) {
+    records.push(...decoder.push(bytes.subarray(offset, offset + 1)));
   }
   // Native Session v3 accepts a final unterminated JSON record. The LF wire
   // framer deliberately does not, so supply only its required delimiter when
@@ -207,12 +180,6 @@ describe("Synthetic Pi corpus privacy", () => {
     expect(() => assertSyntheticCorpusClean(filePath)).toThrow(reason);
   });
 
-  it.each(CORPUS_FILES)("LF-framing restores %s across 1/7/random byte splits", (name) => {
-    for (const strategy of ["one-byte", "seven-byte", "deterministic-random"] as const) {
-      expect(decodeChunked(corpusFile(name), strategy)).toEqual(expectedRecords(corpusFile(name)));
-    }
-  });
-
   it("keeps U+2028/U+2029 inside JSON, handles CRLF, and preserves the strict EOF boundary", () => {
     const bytes = fs.readFileSync(corpusFile("framing-edge-lines.jsonl"));
     expect(bytes[bytes.length - 1]).not.toBe(0x0a);
@@ -228,9 +195,7 @@ describe("Synthetic Pi corpus privacy", () => {
   });
 
   it.each(CORPUS_FILES)("runs the complete offline history pipeline for %s", (name) => {
-    expect(decodeChunked(corpusFile(name), "deterministic-random")).toEqual(
-      expectedRecords(corpusFile(name)),
-    );
+    expect(decodeChunked(corpusFile(name))).toEqual(expectedRecords(corpusFile(name)));
     const events = decodeArtifact(corpusFile(name));
     expect(events.length).toBeGreaterThan(0);
     const original = [message(`message-${name}`, events)];

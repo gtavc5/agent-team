@@ -1,11 +1,8 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { testDirectory } from "./helpers/temp-directory";
+import { beforeEach, describe, expect, it } from "vitest";
 import type { UsageObservation } from "../../../shared/usage";
-import { DatabaseSync } from "node:sqlite";
 import { piUsage } from "../../src/session/usage-observation";
-import { queryUsage, queryJourney } from "../usage-fixtures";
+import { queryUsage, queryJourney, withCompetingWriter, writePricing } from "../usage-fixtures";
 import { recordUsage, recordJourney } from "../../src/usage/ledger";
 
 let dir: string;
@@ -24,14 +21,12 @@ const obs: UsageObservation = {
   price: { kind: "unpriced", usd: null },
 };
 beforeEach(() => {
-  dir = mkdtempSync(join(tmpdir(), "yaat-usage-"));
+  dir = testDirectory("yaat-usage-");
 });
-afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
 describe("durable usage", () => {
   it("preserves live-only observations and events across a competing writer and reopen", () => {
     queryUsage(dir);
-    const lock = new DatabaseSync(join(dir, ".agent-team", "usage.sqlite"));
     const fact = { ...obs, source: "codex" as const };
     const event = {
       id: "item",
@@ -41,13 +36,10 @@ describe("durable usage", () => {
       kind: "tool" as const,
       name: "command",
     };
-    try {
-      lock.exec("BEGIN IMMEDIATE");
+    withCompetingWriter(dir, () => {
       recordUsage(dir, fact);
       recordJourney(dir, event);
-    } finally {
-      lock.close();
-    }
+    });
     expect(queryUsage(dir)).toEqual([fact]);
     expect(queryJourney(dir)).toEqual([event]);
     expect(queryUsage(dir)).toEqual([fact]);
@@ -79,15 +71,11 @@ describe("durable usage", () => {
       cacheWrite: 1,
       output: 8,
     };
-    const file = join(dir, "usage-pricing.json");
-    writeFileSync(
-      file,
-      JSON.stringify({ schedules: [{ ...rate, effective: "2026-07-01", input: 7 }, rate] }),
-    );
+    writePricing(dir, { schedules: [{ ...rate, effective: "2026-07-01", input: 7 }, rate] });
     recordUsage(dir, obs);
     const price = { kind: "channel-estimate", usd: 0.002, asOf: rate.effective };
     expect(queryUsage(dir)).toEqual([{ ...obs, price }]);
-    writeFileSync(file, "{}");
+    writePricing(dir, {});
     recordUsage(dir, obs);
     expect(queryUsage(dir)[0].price).toEqual(price);
     const receipt = {
@@ -97,11 +85,11 @@ describe("durable usage", () => {
       asOf: "2026-05-01",
       usd: 0.007,
     };
-    writeFileSync(file, JSON.stringify({ receipts: [receipt] }));
+    writePricing(dir, { receipts: [receipt] });
     expect(queryUsage(dir)).toEqual([
       { ...obs, price: { kind: "reported", usd: receipt.usd, asOf: receipt.asOf } },
     ]);
-    writeFileSync(file, "{}");
+    writePricing(dir, {});
     expect(queryUsage(dir)[0].price.kind).toBe("reported");
   });
 });

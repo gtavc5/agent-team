@@ -31,7 +31,13 @@ import { installMacTextKeys } from "./chat/textKeys";
 import { isImeKeyEvent } from "./chat/ime";
 import { AgentAvatar } from "./workspace/avatar";
 import { formatRelative, shortModel } from "./format";
-import { MessageItem, MessageBoundary, originLabel, SessionLinkContext } from "./chat/messages";
+import {
+  MessageItem,
+  MessageBoundary,
+  originLabel,
+  SessionLinkContext,
+  workerReportPrefix,
+} from "./chat/messages";
 import { LocalDayProvider } from "./chat/localDay";
 import {
   AddAgentDialog,
@@ -161,6 +167,32 @@ const JUMP_PAGE = 200;
 const NO_ISSUES: IssueModules = [];
 const NO_MESSAGES: Message[] = [];
 const JUMP_MAX_PAGES = 10;
+
+function fitComposer(input: HTMLTextAreaElement) {
+  input.style.height = "36px";
+  input.style.height = Math.min(input.scrollHeight, 120) + "px";
+}
+
+function chooseSuggestion(
+  event: React.KeyboardEvent,
+  options: readonly { name: string }[],
+  index: number,
+  setIndex: (update: (index: number) => number) => void,
+  select: (name: string) => void,
+  dismiss: () => void,
+): boolean {
+  if (!options.length) return false;
+  const { key } = event;
+  if (!["ArrowDown", "ArrowUp", "Enter", "Tab", "Escape"].includes(key)) return false;
+  event.preventDefault();
+  if (key === "Escape") dismiss();
+  else if (key === "Tab" || key === "Enter") select(options[index].name);
+  else {
+    const direction = key === "ArrowDown" ? 1 : -1;
+    setIndex((i) => (i + direction + options.length) % options.length);
+  }
+  return true;
+}
 
 function createFileOpeners(
   show: (workspace: string, ref: FileRef, scope: string) => void,
@@ -345,10 +377,7 @@ export function App() {
     const onWindowResize = () => {
       safeTop = readSafeTop();
       const input = textareaRef.current;
-      if (input) {
-        input.style.height = "36px";
-        input.style.height = Math.min(input.scrollHeight, 120) + "px";
-      }
+      if (input) fitComposer(input);
       tracker.observe(window.innerHeight);
       scheduleHeal();
     };
@@ -619,6 +648,21 @@ export function App() {
     () => (overview ? scope : activeWs ? [activeWs] : []),
     [overview, scope, activeWs],
   );
+  function panelItem(
+    id: PanelId,
+    label: string,
+    extra?: Pick<RailItem, "badge" | "quiet">,
+  ): RailItem {
+    return {
+      id,
+      label,
+      icon: id,
+      active: openPanel === id,
+      telemetry: openPanel === id ? "panel.close" : id === "changes" ? "panel.diff" : `panel.${id}`,
+      onClick: () => togglePanel(id),
+      ...extra,
+    };
+  }
   const railItems: RailItem[] = [
     ...(activeProject
       ? [
@@ -633,42 +677,14 @@ export function App() {
           },
         ]
       : []),
-    {
-      id: "agents",
-      label: "Agents and sessions",
-      icon: "agents" as const,
-      active: openPanel === "agents",
+    panelItem("agents", "Agents and sessions", {
       badge:
         panelSessions.filter((w) => sessionState(w) === "working").length +
         workCount(panelSessions),
-      telemetry: openPanel === "agents" ? "panel.close" : "panel.agents",
-      onClick: () => togglePanel("agents"),
-    },
-    {
-      id: "files",
-      label: "Files",
-      icon: "files" as const,
-      active: openPanel === "files",
-      telemetry: openPanel === "files" ? "panel.close" : "panel.files",
-      onClick: () => togglePanel("files"),
-    },
-    {
-      id: "changes",
-      label: "Changes",
-      quiet: true,
-      icon: "changes" as const,
-      active: openPanel === "changes",
-      telemetry: openPanel === "changes" ? "panel.close" : "panel.diff",
-      onClick: () => togglePanel("changes"),
-    },
-    {
-      id: "stats",
-      label: "Session stats",
-      icon: "stats",
-      active: openPanel === "stats",
-      telemetry: openPanel === "stats" ? "panel.close" : "panel.stats",
-      onClick: () => togglePanel("stats"),
-    },
+    }),
+    panelItem("files", "Files"),
+    panelItem("changes", "Changes", { quiet: true }),
+    panelItem("stats", "Session stats"),
   ];
   const fileScope = activeWsId ?? "";
   const files =
@@ -776,6 +792,31 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on how the agents look; see above
     [agentsLook],
   );
+  const workerAgentCache = useRef(new Map<string, { look: string; agent: AgentInfo }>());
+  const nextWorkerAgentCache = new Map<string, { look: string; agent: AgentInfo }>();
+  const workerAgents = new Map<string, AgentInfo>();
+  for (const w of workspaces) {
+    const source = w.agents.find((a) => a.isDefault) ?? w.agents[0];
+    if (!source) continue;
+    const look = [source.id, source.name, source.model, source.avatar, source.color].join("\u0000");
+    const cached = workerAgentCache.current.get(w.id);
+    // Keep the display-only identity still through runtime updates here and
+    // unrelated workspace changes; only visible sender fields reach the row.
+    const agent: AgentInfo =
+      cached?.look === look
+        ? cached.agent
+        : {
+            id: source.id,
+            name: source.name,
+            model: source.model,
+            avatar: source.avatar,
+            color: source.color,
+            isDefault: source.isDefault,
+          };
+    nextWorkerAgentCache.set(w.id, { look, agent });
+    workerAgents.set(w.id, agent);
+  }
+  workerAgentCache.current = nextWorkerAgentCache;
 
   const saveReadingPosition = useCallback(() => {
     const ws = activeWsRef.current;
@@ -1067,8 +1108,7 @@ export function App() {
     const el = textareaRef.current;
     if (el) {
       el.value = restored;
-      el.style.height = "36px";
-      el.style.height = Math.min(el.scrollHeight, 120) + "px";
+      fitComposer(el);
       if (focusComposerRef.current) {
         focusComposerRef.current = false;
         el.focus();
@@ -1527,8 +1567,7 @@ export function App() {
         el.value = text;
         el.focus();
         el.selectionStart = el.selectionEnd = text.length;
-        el.style.height = "36px";
-        el.style.height = Math.min(el.scrollHeight, 120) + "px";
+        fitComposer(el);
       }
       setHasInput(text.trim().length > 0);
     },
@@ -1705,50 +1744,14 @@ export function App() {
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (isImeKeyEvent(e, composingRef.current, compositionEndTsRef.current)) return;
-    if (cmdQuery !== null && filteredCmds.length > 0) {
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        setCmdIdx((i) => (i + 1) % filteredCmds.length);
-        return;
-      }
-      if (e.key === "ArrowUp") {
-        e.preventDefault();
-        setCmdIdx((i) => (i - 1 + filteredCmds.length) % filteredCmds.length);
-        return;
-      }
-      if (e.key === "Enter" || e.key === "Tab") {
-        e.preventDefault();
-        applyCommand(filteredCmds[cmdIdx].name);
-        return;
-      }
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setCmdQuery(null);
-        return;
-      }
-    }
-    if (mentionQuery !== null && mentionAgents.length > 0) {
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        setMentionIdx((i) => (i + 1) % mentionAgents.length);
-        return;
-      }
-      if (e.key === "ArrowUp") {
-        e.preventDefault();
-        setMentionIdx((i) => (i - 1 + mentionAgents.length) % mentionAgents.length);
-        return;
-      }
-      if (e.key === "Enter" || e.key === "Tab") {
-        e.preventDefault();
-        applyMention(mentionAgents[mentionIdx].name);
-        return;
-      }
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setMentionQuery(null);
-        return;
-      }
-    }
+    if (chooseSuggestion(e, filteredCmds, cmdIdx, setCmdIdx, applyCommand, () => setCmdQuery(null)))
+      return;
+    if (
+      chooseSuggestion(e, mentionAgents, mentionIdx, setMentionIdx, applyMention, () =>
+        setMentionQuery(null),
+      )
+    )
+      return;
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       void handleSend();
@@ -1768,8 +1771,7 @@ export function App() {
     if (activeWsId) inputMapRef.current.set(activeWsId, val);
     setMentionTarget(val.match(/(?:^|\s)@(\S+)/)?.[1] ?? null);
 
-    el.style.height = "36px";
-    el.style.height = Math.min(el.scrollHeight, 120) + "px";
+    fitComposer(el);
 
     const before = val.slice(0, el.selectionStart);
 
@@ -1795,6 +1797,23 @@ export function App() {
     () => inactiveTranscriptBytes(workspaces, activeWsId),
     [workspaces, activeWsId],
   );
+
+  const panelChrome = {
+    pinned: panelPinned,
+    maximized: panelMax,
+    inset: sidebarWidth,
+    onPin: togglePin,
+    onMaximize: toggleMax,
+    onClose: closePanel,
+  };
+  const listChrome = { ...panelChrome, width: listWidth, onWidth: setListWidth };
+  const filesChrome = {
+    ...panelChrome,
+    kind: "wide" as const,
+    flush: true,
+    width: filesWidth,
+    onWidth: setFilesWidth,
+  };
 
   return (
     <SessionLinkContext.Provider value={sessionLinks}>
@@ -2054,6 +2073,13 @@ export function App() {
                                         msg.pendingDelivery === "starting"
                                           ? activeWs.agents
                                           : settledAgents
+                                      }
+                                      workerAgent={
+                                        msg.kind === "user" &&
+                                        msg.from?.role === "worker" &&
+                                        workerReportPrefix(msg.content)
+                                          ? workerAgents.get(msg.from.workspaceId)
+                                          : undefined
                                       }
                                       compact={compact}
                                       highlight={msg.id === highlightMsgId}
@@ -2352,14 +2378,7 @@ export function App() {
           <SidePanel
             title="Agents"
             subtitle={scopeSummary(panelSessions, overview ? activeProject : undefined)}
-            pinned={panelPinned}
-            maximized={panelMax}
-            inset={sidebarWidth}
-            width={listWidth}
-            onPin={togglePin}
-            onMaximize={toggleMax}
-            onClose={closePanel}
-            onWidth={setListWidth}
+            {...listChrome}
           >
             <AgentsPanel
               sessions={panelSessions}
@@ -2378,16 +2397,7 @@ export function App() {
           <SidePanel
             title="Files"
             subtitle={activeProject?.name ?? activeWs?.name}
-            kind="wide"
-            pinned={panelPinned}
-            maximized={panelMax}
-            inset={sidebarWidth}
-            width={filesWidth}
-            onPin={togglePin}
-            onMaximize={toggleMax}
-            onClose={closePanel}
-            onWidth={setFilesWidth}
-            flush
+            {...filesChrome}
           >
             <FilesPanel
               key={`${files.wsId}:${files.seq}`}
@@ -2400,20 +2410,7 @@ export function App() {
           </SidePanel>
         )}
         {activeWs && openPanel === "changes" && (
-          <SidePanel
-            title="Changes"
-            subtitle={activeWs.name}
-            kind="wide"
-            pinned={panelPinned}
-            maximized={panelMax}
-            inset={sidebarWidth}
-            width={filesWidth}
-            onPin={togglePin}
-            onMaximize={toggleMax}
-            onClose={closePanel}
-            onWidth={setFilesWidth}
-            flush
-          >
+          <SidePanel title="Changes" subtitle={activeWs.name} {...filesChrome}>
             <FilesPanel
               key={activeWs.id}
               wsId={activeWs.id}
@@ -2433,14 +2430,7 @@ export function App() {
             key={activeWs.id}
             title="Session stats"
             subtitle={activeWs.name}
-            pinned={panelPinned}
-            maximized={panelMax}
-            inset={sidebarWidth}
-            width={listWidth}
-            onPin={togglePin}
-            onMaximize={toggleMax}
-            onClose={closePanel}
-            onWidth={setListWidth}
+            {...listChrome}
           >
             <SessionStats
               workspaceId={activeWs.id}

@@ -2,23 +2,26 @@ import { describe, it, expect } from "vitest";
 import { summarizeEvent, summarizeMessage } from "../../src/workspace/summary";
 import { StreamEvent } from "../../src/session/types";
 import { Message } from "../../src/workspace/workspace";
+import { userMessage } from "./helpers/history";
 
 const ev = (kind: string, over: Partial<StreamEvent> = {}): StreamEvent =>
   ({ kind, content: "", ...over }) as StreamEvent;
 
+const tool = (
+  toolName: string,
+  content: string,
+  toolResult: string,
+  extra: Partial<StreamEvent> = {},
+) => summarizeEvent(ev("tool_use", { toolName, content, toolResult, ...extra }));
+
 describe("summarizeEvent", () => {
   it("keeps only the first line of a tool call and records the sizes", () => {
-    const s = summarizeEvent(
-      ev("tool_use", {
-        toolName: "Bash",
-        toolUseId: "t1",
-        contentOffset: 12,
-        content: "**Bash**\n```bash\nnpm test\n```",
-        toolResult: "x".repeat(5000),
-        toolResultIsMarkdown: true,
-        durationMs: 1234,
-      }),
-    );
+    const s = tool("Bash", "**Bash**\n```bash\nnpm test\n```", "x".repeat(5000), {
+      toolUseId: "t1",
+      contentOffset: 12,
+      toolResultIsMarkdown: true,
+      durationMs: 1234,
+    });
     expect(s).toEqual({
       kind: "tool_use",
       content: "**Bash**",
@@ -33,47 +36,24 @@ describe("summarizeEvent", () => {
   });
 
   it("distinguishes ViewImage placeholders from real four-character results", () => {
+    const image = (result: string, file = "/tmp/one.png") =>
+      tool("ViewImage", `**ViewImage** \`${file}\``, result);
     for (const toolResult of ["", "done"]) {
-      expect(
-        summarizeEvent(
-          ev("tool_use", {
-            toolName: "ViewImage",
-            content: "**ViewImage** `/tmp/one.png`",
-            toolResult,
-          }),
-        ),
-      ).toMatchObject({ toolResult, resultLength: toolResult.length });
+      expect(image(toolResult)).toMatchObject({ toolResult, resultLength: toolResult.length });
     }
-    const real = summarizeEvent(
-      ev("tool_use", {
-        toolName: "ViewImage",
-        content: "**ViewImage** `/tmp/one.png`",
-        toolResult: "real",
-      }),
-    );
+    const real = image("real");
     expect(real.resultLength).toBe(4);
     expect(real).not.toHaveProperty("toolResult");
-    const multiline = summarizeEvent(
-      ev("tool_use", {
-        toolName: "ViewImage",
-        content: "**ViewImage** `artifacts/one.png\nfinal.png`",
-        toolResult: "",
-      }),
-    );
+    const multiline = image("", "artifacts/one.png\nfinal.png");
     expect(multiline.content.endsWith("…")).toBe(true);
   });
 
   it("keeps what a panel call sent and got back, as a banner's text, and whether it failed", () => {
     const content = "**message_session** `ws-9`\n\n> please rebase";
+    const message = (content: string, result: string, extra?: Partial<StreamEvent>) =>
+      tool("mcp__panel__message_session", content, result, extra);
     expect(
-      summarizeEvent(
-        ev("tool_use", {
-          toolName: "mcp__panel__message_session",
-          content,
-          toolResult: "No session ws-9 in this project",
-          toolResultIsError: true,
-        }),
-      ),
+      message(content, "No session ws-9 in this project", { toolResultIsError: true }),
     ).toEqual({
       kind: "tool_use",
       toolName: "mcp__panel__message_session",
@@ -83,13 +63,7 @@ describe("summarizeEvent", () => {
       resultLength: 31,
       toolResultIsError: true,
     });
-    const long = summarizeEvent(
-      ev("tool_use", {
-        toolName: "mcp__panel__message_session",
-        content: "x".repeat(700),
-        toolResult: "y".repeat(900),
-      }),
-    );
+    const long = message("x".repeat(700), "y".repeat(900));
     expect([
       long.content.length,
       long.bodyLength,
@@ -98,13 +72,7 @@ describe("summarizeEvent", () => {
     ]).toEqual([600, 700, 600, 900]);
     // The panel's reads stay in the steps: their first line, as any tool.
     expect(
-      summarizeEvent(
-        ev("tool_use", {
-          toolName: "mcp__panel__read_session",
-          content: "**read_session** `ws-1`\nmore",
-          toolResult: "y".repeat(900),
-        }),
-      ),
+      tool("mcp__panel__read_session", "**read_session** `ws-1`\nmore", "y".repeat(900)),
     ).toEqual({
       kind: "tool_use",
       toolName: "mcp__panel__read_session",
@@ -188,14 +156,7 @@ describe("summarizeEvent", () => {
 
 describe("summarizeMessage", () => {
   it("marks summarised messages and leaves event-less ones untouched", () => {
-    const plain: Message = {
-      id: "m",
-      kind: "user",
-      agentId: null,
-      content: "hi",
-      timestamp: 0,
-      status: "done",
-    };
+    const plain = userMessage("m", "hi", 0);
     expect(summarizeMessage(plain)).toBe(plain);
     const rich: Message = { ...plain, kind: "agent", events: [ev("thinking", { content: "x" })] };
     const out = summarizeMessage(rich);

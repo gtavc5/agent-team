@@ -30,6 +30,23 @@ function stubFileViews(
   );
 }
 
+type TextFile = Extract<FileView, { kind: "text" }>;
+type Directory = Extract<FileView, { kind: "dir" }>;
+const text = (path: string, content = "x\n", fields: Partial<TextFile> = {}): FileView => ({
+  kind: "text",
+  path,
+  size: content.length,
+  content,
+  truncated: false,
+  ...fields,
+});
+const dir = (path: string, entries: Directory["entries"] = []): FileView => ({
+  kind: "dir",
+  path,
+  entries,
+  truncated: false,
+});
+
 describe("parseFileRef", () => {
   it("reads paths with lines and ranges", () => {
     expect(parseFileRef("src/a.ts")).toEqual({ path: "src/a.ts" });
@@ -165,21 +182,13 @@ describe("FilesPanel", () => {
     render(<FilesPanel wsId="w1" target={{ path, line, endLine }} roots={roots} />);
 
   it("reads a note's paths as the board does: notes/, ./ from the note, the rest from the session", async () => {
-    const note = (path: string, content: string, ref?: string): FileView => ({
-      kind: "text",
-      path,
-      size: content.length,
-      content,
-      truncated: false,
-      ...(ref && { ref }),
-    });
     views = {
-      "notes/plan.md": note(
+      "notes/plan.md": text(
         "/p/notes/plan.md",
         "See `notes/rules.md`, `./steps.md` and `service/src/http.ts`.",
-        "notes/plan.md",
+        { ref: "notes/plan.md" },
       ),
-      "docs/guide.md": note("/w/docs/guide.md", "See `notes/rules.md`."),
+      "docs/guide.md": text("/w/docs/guide.md", "See `notes/rules.md`."),
     };
     const follow = async (file: string, i: number) => {
       const { container, unmount } = open(file);
@@ -200,14 +209,10 @@ describe("FilesPanel", () => {
 
   it("quotes a note under its full path, which agents are told", async () => {
     views = {
-      "notes/plan.md": {
-        kind: "text",
-        path: "/p/notes/plan.md",
+      "notes/plan.md": text("/p/notes/plan.md", "a\nb\n", {
         size: 3,
-        content: "a\nb\n",
-        truncated: false,
         ref: "notes/plan.md",
-      },
+      }),
     };
     const asked: CodeQuote[] = [];
     const { container, getByText } = render(
@@ -356,12 +361,7 @@ describe("FilesPanel", () => {
     });
 
     it("aborts pending image fetches on navigation and unmount", async () => {
-      views["/w"] = {
-        kind: "dir",
-        path: "/w",
-        entries: [{ name: "a.png", dir: false, size: 11 }],
-        truncated: false,
-      };
+      views["/w"] = dir("/w", [{ name: "a.png", dir: false, size: 11 }]);
       const signals: AbortSignal[] = [];
       const first = deferred<unknown>();
       rawResponse((signal) => {
@@ -420,14 +420,9 @@ describe("FilesPanel", () => {
 
   it("switches between the project's folders, naming a path outside them", async () => {
     views = {
-      "/repo": { kind: "dir", path: "/repo", truncated: false, entries: [] },
-      "/repo/.worktrees/fix": {
-        kind: "dir",
-        path: "/repo/.worktrees/fix",
-        truncated: false,
-        entries: [],
-      },
-      "/tmp/x.log": { kind: "text", path: "/tmp/x.log", size: 2, content: "x\n", truncated: false },
+      "/repo": dir("/repo"),
+      "/repo/.worktrees/fix": dir("/repo/.worktrees/fix"),
+      "/tmp/x.log": text("/tmp/x.log"),
     };
     const roots = [
       { label: "repo · main", path: "/repo" },
@@ -449,13 +444,7 @@ describe("FilesPanel", () => {
 
   it("shows a markdown file opened at a line as source, with the line marked", async () => {
     views = {
-      "docs/plan.md": {
-        kind: "text",
-        path: "/w/docs/plan.md",
-        size: 20,
-        content: "# Plan\n\n- one\n- two\n",
-        truncated: false,
-      },
+      "docs/plan.md": text("/w/docs/plan.md", "# Plan\n\n- one\n- two\n", { size: 20 }),
     };
     const { container, getByText } = open("docs/plan.md", 3);
     await waitFor(() => expect(container.querySelector(".code-mark")).not.toBeNull());
@@ -503,7 +492,7 @@ describe("FilesPanel", () => {
 
   it("shows paths from the folder's own name, the full path on hover", async () => {
     views = {
-      "src/a.ts": { kind: "text", path: "/w/src/a.ts", size: 2, content: "x\n", truncated: false },
+      "src/a.ts": text("/w/src/a.ts"),
     };
     const { container } = open("src/a.ts", undefined, undefined, [{ label: "w", path: "/w" }]);
     await waitFor(() => expect(container.querySelector(".code-view")).not.toBeNull());
@@ -513,7 +502,7 @@ describe("FilesPanel", () => {
   });
 
   it("offers no folder choice for a single workspace", async () => {
-    views = { ".": { kind: "dir", path: "/w", truncated: false, entries: [] } };
+    views = { ".": dir("/w") };
     const { container, queryByLabelText } = open(".", undefined, undefined, [
       { label: "w", path: "/w" },
     ]);
@@ -639,19 +628,11 @@ describe("the Files panel's bar and listing", () => {
   ];
   const open = (path: string, roots: FileRoot[]) =>
     render(<FilesPanel wsId="w1" target={{ path }} roots={roots} />);
-  const text = (path: string): FileView => ({
-    kind: "text",
-    path,
-    size: 2,
-    content: "x\n",
-    truncated: false,
-  });
-
   it("shows a path from the deepest folder holding it, '/' at a folder's top", async () => {
     views = {
       "/repo/.worktrees/fix/src/a.ts": text("/repo/.worktrees/fix/src/a.ts"),
-      "/repo": { kind: "dir", path: "/repo", truncated: false, entries: [] },
-      ".": { kind: "dir", path: "/w", truncated: false, entries: [] },
+      "/repo": dir("/repo"),
+      ".": dir("/w"),
     };
     const inTree = open("/repo/.worktrees/fix/src/a.ts", repoRoots);
     await waitFor(() => expect(inTree.container.querySelector(".code-view")).not.toBeNull());
@@ -684,12 +665,7 @@ describe("the Files panel's bar and listing", () => {
     const srcDir = "C:\\Users\\me\\yaat\\src";
     views = {
       [file]: text(file),
-      [srcDir]: {
-        kind: "dir",
-        path: srcDir,
-        truncated: false,
-        entries: [{ name: "app.ts", dir: false, size: 2 }],
-      },
+      [srcDir]: dir(srcDir, [{ name: "app.ts", dir: false, size: 2 }]),
     };
     const roots = fileRoots([
       { cwd: winRoot, git: { branch: "main" } } as unknown as Workspace,

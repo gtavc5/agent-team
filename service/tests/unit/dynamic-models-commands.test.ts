@@ -50,7 +50,13 @@ async function connect(port: number, sockets: WebSocket[]) {
   });
   await once(socket, "open");
   await vi.waitFor(() => expect(frames.some((f) => f.type === "init")).toBe(true));
-  return { frames, send: (msg: object) => socket.send(JSON.stringify(msg)) };
+  const send = (msg: object) => socket.send(JSON.stringify(msg));
+  const all = (type: string) => frames.filter((f) => f.type === type);
+  function addAgent(workspaceId: string, name: string, model: string, effort?: string) {
+    send({ type: "add_agent", workspaceId, name, model, effort, avatar: "", color: "" });
+  }
+  const messages = () => all("new_message").map((f) => (f.message as { content: string }).content);
+  return { frames, send, all, addAgent, messages, init: all("init")[0] };
 }
 
 describe("dynamic Pi capabilities over Server WebSocket", () => {
@@ -78,7 +84,7 @@ describe("dynamic Pi capabilities over Server WebSocket", () => {
     try {
       const port = await server.listening;
       const one = await connect(port, sockets);
-      expect(one.frames.find((f) => f.type === "init")?.models).toEqual(
+      expect(one.init.models).toEqual(
         expect.arrayContaining([
           expect.objectContaining({ id: "provider/boot", effortLevels: ["minimal", "xhigh"] }),
         ]),
@@ -86,7 +92,7 @@ describe("dynamic Pi capabilities over Server WebSocket", () => {
       one.send({ type: "create_project", root: null, cwd: base, name: "no git" });
       let workspaceId = "";
       await vi.waitFor(() => {
-        const projects = one.frames.filter((f) => f.type === "project_updated");
+        const projects = one.all("project_updated");
         expect(projects).toHaveLength(1);
         const project = projects[0].project as {
           leadWorkspaceId: string;
@@ -96,55 +102,28 @@ describe("dynamic Pi capabilities over Server WebSocket", () => {
         expect(project).toMatchObject({ root: null, schemaVersion: 2 });
         workspaceId = project.leadWorkspaceId;
       });
-      one.send({
-        type: "add_agent",
-        workspaceId,
-        name: "Invalid",
-        model: "provider/boot",
-        effort: "high",
-        avatar: "",
-        color: "",
-      });
+      one.addAgent(workspaceId, "Invalid", "provider/boot", "high");
       await vi.waitFor(() =>
         expect(one.frames).toContainEqual({
           type: "error",
           message: "provider/boot has no effort high",
         }),
       );
-      one.send({
-        type: "add_agent",
-        workspaceId,
-        name: "Pi A",
-        effort: "max",
-        model: "provider/model-a",
-        avatar: "",
-        color: "",
-      });
-      one.send({
-        type: "add_agent",
-        workspaceId,
-        name: "Pi B",
-        model: "provider/model-b",
-        avatar: "",
-        color: "",
-      });
+      one.addAgent(workspaceId, "Pi A", "provider/model-a", "max");
+      one.addAgent(workspaceId, "Pi B", "provider/model-b");
       await vi.waitFor(() => expect(sessions.size).toBe(3));
       const [, [a, sa], [b, sb]] = [...sessions];
       const command = (content: string) =>
         one.send({ type: "send_message", workspaceId, target: a, content });
       command("/effort");
       await vi.waitFor(() =>
-        expect(
-          one.frames
-            .filter((f) => f.type === "new_message")
-            .map((f) => (f.message as { content: string }).content),
-        ).toContain("Effort levels for provider/model-a are not yet known."),
+        expect(one.messages()).toContain("Effort levels for provider/model-a are not yet known."),
       );
       expect(sa.getState().config.effort).toBe("max");
       command("/model provider/boot");
       command("/effort xhigh");
       await vi.waitFor(() =>
-        expect(one.frames.filter((f) => f.type === "agent_updated").at(-1)?.agent).toMatchObject({
+        expect(one.all("agent_updated").at(-1)?.agent).toMatchObject({
           id: a,
           effort: "xhigh",
           effortLevels: ["minimal", "xhigh"],
@@ -166,14 +145,14 @@ describe("dynamic Pi capabilities over Server WebSocket", () => {
       ]);
       sb.emit("commands", [{ source: "skill", name: "b-only" }]);
       await vi.waitFor(() =>
-        expect(one.frames.filter((f) => f.type === "models_update").at(-1)?.models).toEqual(
+        expect(one.all("models_update").at(-1)?.models).toEqual(
           expect.arrayContaining([
             expect.objectContaining({ id: "provider/model-a", backend: "pi" }),
             expect.objectContaining({ id: "provider/model-b", backend: "pi" }),
           ]),
         ),
       );
-      const commandFrames = one.frames.filter((f) => f.type === "agent_commands_update");
+      const commandFrames = one.all("agent_commands_update");
       expect(
         commandFrames.some(
           (frame) =>
@@ -190,21 +169,12 @@ describe("dynamic Pi capabilities over Server WebSocket", () => {
           .at(-1);
         expect(update?.agent).toMatchObject({ id: a, effortLevels: ["low", "high"] });
       });
-      one.send({ type: "send_message", workspaceId, target: a, content: "/goal status" });
-      await vi.waitFor(() =>
-        expect(
-          one.frames.some(
-            (f) =>
-              f.type === "new_message" &&
-              (f.message as { content: string }).content === "/goal is disabled.",
-          ),
-        ).toBe(true),
-      );
+      command("/goal status");
+      await vi.waitFor(() => expect(one.messages()).toContain("/goal is disabled."));
       expect(sa.sent).toEqual([]);
+      const owner = { workspaceId, agentId: a, processGeneration: 7 };
       const dialog: UiDialogRequest = {
-        workspaceId,
-        agentId: a,
-        processGeneration: 7,
+        ...owner,
         requestId: "same-request-id",
         method: "confirm",
         title: "Permission",
@@ -212,7 +182,6 @@ describe("dynamic Pi capabilities over Server WebSocket", () => {
         createdAt: Date.now(),
         expiresAt: Date.now() + 1000,
       };
-      const owner = { workspaceId, agentId: a, processGeneration: 7 };
       const status = { key: "progress", text: "Ready" };
       const uiSnapshot = [{ ...owner, statuses: [status], widgets: [] }];
       const notice = {
@@ -226,7 +195,7 @@ describe("dynamic Pi capabilities over Server WebSocket", () => {
         expect(one.frames).toContainEqual({ type: "ui_dialog_request", dialog }),
       );
       const two = await connect(port, sockets);
-      const init = two.frames.find((f) => f.type === "init")!;
+      const init = two.init;
       expect(one.frames).toContainEqual({ type: "extension_ui", event: notice });
       expect(init.extensionUi).toEqual(uiSnapshot);
       expect(init.pendingDialogs).toEqual([dialog]);
@@ -266,12 +235,10 @@ describe("dynamic Pi capabilities over Server WebSocket", () => {
       two.send({ ...reply, processGeneration: 7, confirmed: true });
       for (const client of [one, two]) {
         await vi.waitFor(() =>
-          expect(client.frames.filter((f) => f.type === "ui_dialog_resolved")).toEqual([
+          expect(client.all("ui_dialog_resolved")).toEqual([
             {
               type: "ui_dialog_resolved",
-              workspaceId,
-              agentId: a,
-              processGeneration: 7,
+              ...owner,
               requestId: dialog.requestId,
             },
           ]),
@@ -290,7 +257,7 @@ describe("dynamic Pi capabilities over Server WebSocket", () => {
         }),
       );
       const three = await connect(port, sockets);
-      const again = three.frames.find((f) => f.type === "init")!;
+      const again = three.init;
       expect((again.commandsByAgent as typeof commandMap)[workspaceId][a]).toBeUndefined();
       expect(again.extensionUi).toEqual([]);
       expect(again.pendingDialogs).toEqual([]);
@@ -369,14 +336,7 @@ export default (pi) => {
         expect(project).toBeDefined();
         workspaceId = project!.leadWorkspaceId;
       });
-      one.send({
-        type: "add_agent",
-        workspaceId,
-        name: "Pi Dialog",
-        model: "demo/model",
-        avatar: "",
-        color: "",
-      });
+      one.addAgent(workspaceId, "Pi Dialog", "demo/model");
       let agentId = "";
       await vi.waitFor(() => {
         const entry = one.frames.find(
@@ -399,7 +359,7 @@ export default (pi) => {
         method: "confirm",
       });
       const two = await connect(port, sockets);
-      expect(two.frames.find((f) => f.type === "init")?.pendingDialogs).toEqual([dialog]);
+      expect(two.init.pendingDialogs).toEqual([dialog]);
       const reply = {
         type: "ui_dialog_response",
         workspaceId,
@@ -411,9 +371,7 @@ export default (pi) => {
       one.send(reply);
       two.send(reply);
       await vi.waitFor(() => expect(fs.readFileSync(answers, "utf8")).toBe("true"));
-      await vi.waitFor(() =>
-        expect(one.frames.filter((f) => f.type === "ui_dialog_resolved")).toHaveLength(1),
-      );
+      await vi.waitFor(() => expect(one.all("ui_dialog_resolved")).toHaveLength(1));
     } finally {
       for (const socket of sockets) socket.terminate();
       await server.close();

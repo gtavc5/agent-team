@@ -1,11 +1,11 @@
 # YAAT repository guide
 
-YAAT is a self-hosted panel for Pi RPC and native Codex app-server sessions. Older backend histories are read-only. `service/` owns runtime, delivery and persistence; `webview/` renders the WebSocket projection; `shared/` holds contracts used by both; `scripts/` owns operational tooling.
+Start with the [architecture and ownership map](docs/ARCHITECTURE.md). For service commands use the [cheatsheet](docs/CHEATSHEET.md); for cutover and recovery use the [deployment manual](docs/DEPLOY.md).
 
 ## Invariants
 
-- Use Node.js 26+ and install workspaces from the repository root. Do not add `"type": "module"` to the root package: `dist/server.js` is CommonJS.
-- Do not restart, kill, or deploy the live service from a session without explicit permission in the current request. An authorized staged deployment must use `scripts/yaat-service.sh deploy-deferred --when-idle`; see the deploy skill. Do not match server processes with `pkill -f`; target a specific PID when authorized.
+- Use Node.js 26+ and install workspaces from the repository root. Do not add `"type": "module"` to the root package: the generated server bundle is CommonJS.
+- Do not restart, kill, or deploy the live service from a session without explicit permission in the current request. An authorized staged deployment must use `scripts/yaat-service.sh deploy-deferred --when-idle --timeout 600`; see the deploy skill. Do not match server processes with `pkill -f`; target a specific PID when authorized.
 - Run affected tests during development. After review, run `npm run test:fast`, `npm run test:slow`, and `npm run build` on the final candidate. Add a regression test for each behavior change. Do not skip a failing test.
 - Read the event path end to end: session → workspace → WebSocket → client state → renderer. A continuously connected browser and a fresh snapshot should show the same transcript and queue affordances. Use recordings for backend frame shape and order; never invent them. Explain any snapshot change before regenerating it.
 - Use real-account captures and smoke tests sparingly, one at a time. Prefer existing fixtures or deterministic offline tests; live sessions spend the user's quota.

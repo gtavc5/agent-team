@@ -4,19 +4,24 @@ import { expect } from "vitest";
 export function paintedContrast(
   foreground: string,
   backgrounds: string[],
-  { opaque = false, validateColors = false } = {},
+  { opaque = false, validateColors = false, resetCanvas = false } = {},
 ): number {
   const canvas = document.createElement("canvas");
   canvas.width = canvas.height = 1;
   const context = canvas.getContext("2d", { willReadFrequently: true })!;
   const paint = (color: string) => {
-    if (validateColors) expect(CSS.supports("color", color), color).toBe(true);
+    if (resetCanvas) {
+      context.clearRect(0, 0, 1, 1);
+      context.fillStyle = "transparent";
+    }
+    if (validateColors)
+      expect(CSS.supports("color", color), `Expected opaque paint: ${color}`).toBe(true);
     context.fillStyle = color;
     context.fillRect(0, 0, 1, 1);
   };
   const luminance = (label: string) => {
     const pixel = context.getImageData(0, 0, 1, 1).data;
-    if (opaque) expect(pixel[3], label).toBe(255);
+    if (opaque) expect(pixel[3], `Expected opaque paint: ${label}`).toBe(255);
     const [r, g, b] = Array.from(pixel.slice(0, 3), (byte) => {
       const channel = byte / 255;
       return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;

@@ -1,3 +1,4 @@
+import { testDirectory } from "./helpers/temp-directory";
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import * as fs from "fs";
 import * as os from "os";
@@ -8,14 +9,14 @@ import { loadSettings, saveSettings } from "../../src/workspace/state";
 
 let dir: string;
 
-function writeConfig(toml: string): string {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), "config-test-"));
+function writeConfig(toml: string, d = testDirectory("config-test-")): string {
   fs.writeFileSync(path.join(d, "config.toml"), toml);
   return d;
 }
 
 beforeAll(() => {
-  dir = writeConfig(`
+  dir = writeConfig(
+    `
 [server]
 port = 9800
 
@@ -28,7 +29,9 @@ oauth_token = "legacy-token"
 
 [cursor]
 api_key = "legacy-key"
-`);
+`,
+    fs.mkdtempSync(path.join(os.tmpdir(), "config-test-")),
+  );
 });
 
 afterAll(() => {
@@ -44,12 +47,7 @@ describe("telemetry config", () => {
     ["[telemetry]\nenabled = true\nretention_days = 365", { enabled: true, retention_days: 365 }],
     ["[telemetry]\nretention_days = 1", { enabled: false, retention_days: 1 }],
   ])("reads %s", (toml, expected) => {
-    const base = writeConfig(toml);
-    try {
-      expect(loadConfig(base).telemetry).toEqual(expected);
-    } finally {
-      fs.rmSync(base, { recursive: true, force: true });
-    }
+    expect(loadConfig(writeConfig(toml)).telemetry).toEqual(expected);
   });
 
   it.each([
@@ -61,11 +59,7 @@ describe("telemetry config", () => {
     ]),
   ])("rejects %s", (toml, error) => {
     const base = writeConfig(toml);
-    try {
-      expect(() => loadConfig(base)).toThrow(error);
-    } finally {
-      fs.rmSync(base, { recursive: true, force: true });
-    }
+    expect(() => loadConfig(base)).toThrow(error);
   });
 });
 
@@ -197,7 +191,7 @@ offline = true
 
 describe("runtime settings", () => {
   it("round-trips commands", () => {
-    const d = fs.mkdtempSync(path.join(os.tmpdir(), "settings-test-"));
+    const d = testDirectory("settings-test-");
     const commands = [{ name: "context", description: "Context", argumentHint: "" }];
     saveSettings(d, { commands });
     expect(loadSettings(d).commands).toEqual(commands);
@@ -207,13 +201,10 @@ describe("runtime settings", () => {
 describe("workspace housekeeping config", () => {
   it("defaults archive_after_days to 14 and accepts an override (0 disables)", () => {
     expect(loadConfig(dir).workspace.archive_after_days).toBe(14);
-    expect(
-      loadConfig(writeConfig(`[workspace]\narchive_after_days = 0\n`)).workspace.archive_after_days,
-    ).toBe(0);
-    expect(
-      loadConfig(writeConfig(`[workspace]\narchive_after_days = 30\n`)).workspace
-        .archive_after_days,
-    ).toBe(30);
+    for (const days of [0, 30]) {
+      const base = writeConfig(`[workspace]\narchive_after_days = ${days}\n`);
+      expect(loadConfig(base).workspace.archive_after_days).toBe(days);
+    }
   });
 });
 

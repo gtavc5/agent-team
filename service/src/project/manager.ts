@@ -1189,7 +1189,8 @@ export class ProjectManager {
         error: `"${w.name}" was stopped by the user: leave it to the user`,
       };
     }
-    if (w.hasPendingDialogs || awaitsUser(w)) {
+    // The inferred “Your turn” badge calls for attention, not exclusive user ownership.
+    if (w.hasPendingDialogs) {
       return {
         code: "awaiting_user",
         short: "waiting for user",
@@ -2447,6 +2448,8 @@ export class ProjectManager {
       if (blocked) throw new Error(blocked.error);
       const delay = this.spaceStart(w);
       const outcome = this.deliver(w, text, ...this.fromLead(pid, text));
+      // A queued follow-up clears “Your turn” before the agent starts its next turn.
+      if (outcome === "queued") this.showAwaiting(w);
       if (delay > 0) {
         return `Sent to "${w.name}"; it goes out in ${Math.ceil(delay / 1000)} s: starts are spaced out.`;
       }

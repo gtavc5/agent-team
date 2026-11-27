@@ -10,6 +10,22 @@ The panel runs Pi and Codex (through `codex app-server`). Claude, Cursor and
 agy sessions from older versions remain readable as history but cannot be sent
 new work. The panel provides the orchestration and UI, not a model of its own.
 
+## Quick Deploy & Quick Update
+
+**Fresh install:** `git clone https://github.com/nzh10/agent-team.git`, enter `agent-team`, and follow the [three-command setup](docs/CHEATSHEET.md#quick-deploy-fresh-install). It builds the panel, creates a login and starts a macOS or Linux user service on port 9800.
+
+**Update:** for a code-only change, pull with `git pull --ff-only` in the installed checkout, then run `./scripts/yaat-service.sh deploy-deferred --when-idle --timeout 600`. Save the job ID; check its terminal status before treating the new release as live. For dependencies or an older install, use the [update decision table](docs/CHEATSHEET.md#quick-update-choose-the-path-before-building), not an in-place rebuild of a staged release.
+
+Use TLS and keep authentication enabled when exposing the panel beyond localhost: agents have filesystem access as the service user.
+
+## Documentation map
+
+| Audience                | Start here                                                                                                                                                            |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Operators               | [Deploy, update and day-2 cheatsheet](docs/CHEATSHEET.md) · [Deployment, recovery and provider setup](docs/DEPLOY.md) · [Configuration template](config.example.toml) |
+| Panel users             | [Native notifications](docs/NOTIFICATIONS.md) · [Subagent trace inspection](docs/SUBAGENT_TRACE.md) · [Usage observations](service/src/usage/README.md)               |
+| Agents and contributors | [Architecture, entry points and playbooks](docs/ARCHITECTURE.md) · [Repository rules](AGENTS.md) · [UI conventions](docs/UI_ZEN.md)                                   |
+
 ## How the team works
 
 - **Projects and leads** — a project is a repository with a lead session. You
@@ -132,86 +148,22 @@ model ids are rejected.
 [pixi](https://pixi.sh) is used for the Node toolchain but is optional; plain
 `npm` works too.
 
-## Getting started
+## Foreground development
 
-For a guided single-command service setup (macOS `launchd` and Linux
-`systemd --user`), see [docs/DEPLOY.md](docs/DEPLOY.md):
-
-```bash
-git clone https://github.com/16bit-ykiko/agent-team.git
-cd agent-team
-./scripts/setup-prereqs.sh --install   # check/install Node.js 26+, Pi CLI & packages
-./scripts/yaat-service.sh install-deps
-./scripts/yaat-service.sh install
-```
-
-For setup problems, open **# → Service diagnostics** in the sidebar (an indicator dot appears on **#** while collapsed and on **Service diagnostics** when expanded if the panel is offline or unhealthy), or run `scripts/yaat-service.sh doctor --json` after building. The offline check separates startup blockers from optional ACP login issues and leaves remote authorization unverified. ACP is optional; prepare its runtime explicitly before using ACP models ([instructions](docs/DEPLOY.md#optional-antigravity-acp-runtime)).
-
-Or run directly in the foreground:
+For an isolated instance with sample sessions, use the [demo on port 9801](docs/CHEATSHEET.md#day-2-operations). For a plain foreground instance in a development checkout:
 
 ```bash
 cp config.example.toml config.toml
-$EDITOR config.toml          # see "Configuration" below
+$EDITOR config.toml          # replace the sample password and session secret before starting
 
 npm install
 npm run build                # webview, then service
-node dist/server.js          # http://localhost:9800
+AGENT_TEAM_HOST=127.0.0.1 node dist/server.js   # http://localhost:9800
 ```
 
 With pixi, `pixi run serve` builds and starts in one step.
 
-### Development
-
-```bash
-pixi run dev-webview         # Vite dev server with HMR
-npm run check                # tsc (strict) + ESLint + prettier, zero tolerance
-npm test                     # service + webview unit tests (Vitest, no browser)
-npm run test:fast            # core usability, in parallel without Chromium
-npm run fmt                  # prettier
-```
-
-For layout changes, install Playwright's Chromium (`npx playwright install chromium`,
-or `npx playwright install --with-deps chromium` on Linux if system libraries are missing).
-Run `npm run test:browser` for headless geometry tests or `npm run test:slow` for
-local stability checks: exact geometry, reading continuity, bounded state, and recovery
-under stress. Pass a file filter to a workspace command (for example,
-`npm test -w service -- tests/unit/issues.test.ts`). Set `VERBOSE=1` or pass
-`-- --reporter=verbose` for Vitest's detailed output.
-
-To try the UI without touching your own data, seed a demo — a project with a
-lead, workers, history and a board; no session is started — into a separate
-base directory and run a second instance on it:
-
-```bash
-npm run demo -- .agent-team/dev
-cp config.example.toml .agent-team/dev/config.toml
-AGENT_TEAM_PORT=9801 AGENT_TEAM_BASE_DIR=$PWD/.agent-team/dev node dist/server.js
-```
-
-Linux and Windows CI run `npm run check` and `npm run test:ci`, which builds the app and
-runs reliability tests including both Chromium pilots and the offline Demo and browser journeys.
-Linux also runs real offline Pi RPC tests with pinned Pi and pi-subagents and verifies that a missing Pi
-fails closed. The CI jobs have a 10-minute limit and do not require a model account.
-The demo opens an archived parser session, follows recorded Markdown link forms and checks the real
-file's highlighted lines. Only the Markdown input is replayed; each target contains a fresh disk-only marker.
-
-Regression control for `088c313`: on macOS, the same Chromium journey passed with a temporary
-`C:/解析 trace.txt` link and a real file under a `C:` directory in the archived workspace.
-Restoring the pre-fix scheme rejection in `linkFileRef` (`git show 088c313^:webview/src/chat/fileRef.ts`)
-made the `Parser trace` click time out: no `.file-ref` rendered. That control isolates the renderer;
-the Windows job checks native drive resolution and file URIs without a substitute directory.
-
-Agent-facing project rules live in `AGENTS.md`, with
-task-specific playbooks under `.agents/skills/` (deploy, capture-sdk,
-stream-debug, add-model, review).
-
-Codex event mapping is tested against recorded real interactions
-(`service/tests/snap/codex/`): each fixture is a script (`<name>.ts`, which
-also states what it verifies), the recording it produced (`<name>.jsonl`) and
-the transcript the replay pins (`<name>.snap.md`).
-`npm run capture -- codex <name>` records a fixture with your own login;
-`npm run summarize -- <file.jsonl>` prints one line per frame. When a CLI
-changes shape, re-record rather than guess.
+Use `pixi run dev-webview` for the Vite dev server, `npm test` for unit tests, `npm run test:browser` for geometry and `npm run fmt` for formatting. See the [test command table](docs/CHEATSHEET.md#development-and-tests) for workspace filters and tiers. Set `VERBOSE=1` or pass `-- --reporter=verbose` for detailed Vitest output. Backend mappings replay [recorded fixtures](.agents/skills/capture-sdk/SKILL.md); CI needs no model account.
 
 ## Configuration
 
@@ -304,13 +256,13 @@ existing files. Retention pruning runs while telemetry is enabled.
 
 ### Environment
 
-| Variable              | Default   | Meaning                           |
-| --------------------- | --------- | --------------------------------- |
-| `AGENT_TEAM_PORT`     | `9800`    | HTTP + WebSocket port             |
-| `AGENT_TEAM_HOST`     | `0.0.0.0` | Address the server listens on     |
-| `AGENT_TEAM_BASE_DIR` | cwd       | Where `.agent-team/` is stored    |
-| `AGENT_TEAM_WEB_DIR`  | bundled   | Where the built UI is served from |
-| `AGENT_TEAM_DEBUG`    | unset     | `1` logs raw CLI payloads         |
+| Variable              | Default   | Meaning                                             |
+| --------------------- | --------- | --------------------------------------------------- |
+| `AGENT_TEAM_PORT`     | `9800`    | HTTP + WebSocket port                               |
+| `AGENT_TEAM_HOST`     | `0.0.0.0` | Address the server listens on                       |
+| `AGENT_TEAM_BASE_DIR` | cwd       | Where `.agent-team/` is stored                      |
+| `AGENT_TEAM_WEB_DIR`  | bundled   | Where the built UI is served from                   |
+| `AGENT_TEAM_DEBUG`    | unset     | `1` enables the debug rate-limit simulation command |
 
 State (workspaces, `history.db` and its search index, projects and their
 boards, debug snapshots) lives under `.agent-team/` in the base directory.
@@ -331,43 +283,9 @@ can pin a worker's identity by exact preset name in `start_session`. Codex
 registers panel tools when a thread starts; resumed threads keep their
 original tool schema and descriptions.
 
-## Running it as a service
+## Repository overview
 
-`scripts/yaat-service.sh` installs and manages the server on both macOS
-(`launchd` under `~/Library/LaunchAgents/com.yaat.server.plist`) and Linux
-(`systemd --user` under `~/.config/systemd/user/agent-team-server.service`),
-backed by `scripts/start-server.sh`. See [docs/DEPLOY.md](docs/DEPLOY.md) for
-full details, including `launchd` `Aqua` Keychain behaviour and dev instances.
-
-If you expose it beyond localhost, put it behind TLS and keep `[auth]` on —
-agents here run with full filesystem access to the folders you give them.
-
-On Linux systemd or macOS launchd, run `scripts/yaat-service.sh deploy-deferred --when-idle --timeout 600`
-from the installed checkout. The detached job stages a release and waits for all
-work to finish, including the session that requested it. See [deployment](docs/DEPLOY.md#safe-deferred-deployment)
-for prerequisites, job status, and cancellation.
-
-## Layout
-
-```
-service/src/     Node server
-  server/        HTTP + WebSocket, auth, uploads
-  session/       codex.ts, shared types, host lifecycle, read-only legacy sessions
-  workspace/     message list, event aggregation, persistence, search
-  project/       project leads, worker sessions, objectives, the panel's MCP tools
-  config/        config.toml, agent + model lists (presets.ts, hand-maintained)
-  repo/          git status, PR lookups, directory completion
-webview/src/     React UI (Vite)
-  state/         WebSocket client and client-side aggregation
-  chat/          transcript rendering, markdown, input helpers
-  panels/        the side panels: agents, files, background work
-  project/       the objectives board and dependency graph
-  sidebar/ workspace/ viewport/ dev/ fonts/
-scripts/         start script, deferred deploy, SDK capture + smoke tests, demo seed,
-                 font and file-icon import
-AGENTS.md        shared project rules (also imported by .claude/CLAUDE.md)
-.agents/skills/  task-specific playbooks
-```
+`service/` runs sessions, stores history, and serves HTTP and WebSocket clients. `webview/` builds the browser panel. They share data contracts in `shared/`; `scripts/` owns installation, deployment, test runners, and recording tools. The [architecture map](docs/ARCHITECTURE.md) names each subsystem and traces a turn from backend to browser.
 
 ## Credits
 

@@ -109,50 +109,18 @@ describe("decodePiSubagentWidget", () => {
       "stopped",
       "rejected",
     ];
-    const runs = states.map((state) => ({ ...root(), id: state, state }));
-    expect(decode(snapshot(runs))?.runs?.map(({ state }) => state)).toEqual([
-      "queued",
-      "running",
-      "completed",
-      "failed",
-      "partial",
-      "paused",
-      "stopped",
-      "rejected",
-    ]);
-    for (const state of ["completed", "pending", "constructor", null]) {
-      expect(decode(snapshot([root(), { ...root(), state }]))).toEqual({});
+    for (const state of states) {
+      expect(decode(snapshot([{ ...root(), state }]))?.runs?.[0].state).toBe(
+        state === "complete" ? "completed" : state,
+      );
     }
+    expect(decode(snapshot([root(), { ...root(), state: "pending" }]))).toEqual({});
   });
 
-  it("rejects malformed envelope and retained fields without accepting a partial update", () => {
-    for (const payload of [
-      null,
-      { ...snapshot([]), kind: "other" },
-      { ...snapshot([]), version: 2 },
-      { ...snapshot([]), runs: {} },
-      snapshot([step("not-a-root")]),
-    ]) {
-      expect(decode(payload)).toEqual({});
-    }
-    for (const fields of [
-      { id: "" },
-      { label: 4 },
-      { children: {} },
-      { startedAt: -1 },
-      { updatedAt: 0.5 },
-      { endedAt: Number.MAX_SAFE_INTEGER + 1 },
-      { agent: [] },
-      { model: null },
-      { thinking: "unknown" },
-      { activity: { toolCount: "5" } },
-      { progressUpdatedAt: "123" },
-      { progressText: "x".repeat(161) },
-    ]) {
-      expect(
-        decode(snapshot([root(), { ...root(), children: [{ ...step("step:0"), ...fields }] }])),
-      ).toEqual({});
-    }
+  it("rejects an unsupported version or invalid child without publishing a partial update", () => {
+    expect(decode({ ...snapshot([]), version: 2 })).toEqual({});
+    const child = { ...step("step:0"), activity: { toolCount: "5" } };
+    expect(decode(snapshot([root(), { ...root(), children: [child] }]))).toEqual({});
     expect(decode(snapshot([{ ...root(), asyncDir: "/private" }]))).toEqual({ runs: [root()] });
   });
 

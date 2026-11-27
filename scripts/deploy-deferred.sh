@@ -1,8 +1,6 @@
 #!/usr/bin/env bash
-# Build and restart the server after a short delay, detached from the caller.
-# Used when the request comes from an agent running inside this very server:
-# the delay lets its turn finish before the restart kills the session.
-# Prefer launching via: scripts/yaat-service.sh deploy-deferred [delay-seconds]
+# Detached worker for yaat-service.sh deploy-deferred --when-idle --timeout <sec>.
+# The fixed-delay branch is disruptive and only supports unstaged installations.
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd -P)"

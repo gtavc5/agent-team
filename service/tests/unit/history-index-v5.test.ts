@@ -10,7 +10,7 @@ import { entriesOf, HistoryIndex } from "../../src/workspace/history-index";
 import { HistoryService } from "../../src/workspace/history-service";
 import { formatPiToolUse } from "../../src/session/pi-tool-format";
 import type { StreamEvent } from "../../src/session/types";
-import { historyMessage as msg } from "./helpers/history";
+import { childTrace, historyMessage as msg } from "./helpers/history";
 import type { Message, MessageStatus } from "../../src/workspace/workspace";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -109,42 +109,26 @@ describe("history index version 5", () => {
         toolName: "bash",
         toolResult: "/tmp",
       },
-      {
-        kind: "subagent_start",
-        content: "",
-        subagent: {
-          taskId: "call-outer:0",
-          description: "outer child",
-          events: [
-            { kind: "text", content: "child text" },
-            { kind: "thinking", content: "child thought" },
-            {
-              kind: "tool_use",
-              content: formatted.content,
-              toolName: formatted.toolName,
-              toolUseId: "inline",
-              toolResult: "child inline output",
-            },
-            {
-              kind: "tool_use",
-              content: "**Bash** `sleep 1`",
-              toolName: "bash",
-              toolUseId: "late",
-            },
-            { kind: "tool_result", content: "child late output", toolUseId: "late" },
-            { kind: "error", content: "child error" },
-            {
-              kind: "subagent_start",
-              content: "",
-              subagent: {
-                taskId: "call-inner:0",
-                description: "inner child",
-                events: [{ kind: "text", content: "inner text" }],
-              },
-            },
-          ],
+      childTrace("call-outer:0", "outer child", [
+        { kind: "text", content: "child text" },
+        { kind: "thinking", content: "child thought" },
+        {
+          kind: "tool_use",
+          content: formatted.content,
+          toolName: formatted.toolName,
+          toolUseId: "inline",
+          toolResult: "child inline output",
         },
-      },
+        {
+          kind: "tool_use",
+          content: "**Bash** `sleep 1`",
+          toolName: "bash",
+          toolUseId: "late",
+        },
+        { kind: "tool_result", content: "child late output", toolUseId: "late" },
+        { kind: "error", content: "child error" },
+        childTrace("call-inner:0", "inner child", [{ kind: "text", content: "inner text" }]),
+      ]),
       { kind: "error", content: "top error" },
     ];
 
@@ -180,45 +164,23 @@ describe("history index version 5", () => {
       path: "/tmp/other.ts",
       note: "history-param-marker-q7x0",
     });
+    function sibling(
+      taskId: string,
+      name: string,
+      call: typeof aCall,
+      toolUseId: string,
+      toolResult: string,
+    ) {
+      return childTrace(taskId, `sibling ${name}`, [
+        { kind: "text", content: `shared-child-search-marker from ${name}` },
+        { kind: "tool_use", content: call.content, toolName: call.toolName, toolUseId, toolResult },
+      ]);
+    }
     save("s", [
       msg("dual", "parent entry", 1, {
         events: [
-          {
-            kind: "subagent_start",
-            content: "",
-            subagent: {
-              taskId: "call-1:0",
-              description: "sibling A",
-              events: [
-                { kind: "text", content: "shared-child-search-marker from A" },
-                {
-                  kind: "tool_use",
-                  content: aCall.content,
-                  toolName: aCall.toolName,
-                  toolUseId: "a-tool",
-                  toolResult: outputToken,
-                },
-              ],
-            },
-          },
-          {
-            kind: "subagent_start",
-            content: "",
-            subagent: {
-              taskId: "call-1:1",
-              description: "sibling B",
-              events: [
-                { kind: "text", content: "shared-child-search-marker from B" },
-                {
-                  kind: "tool_use",
-                  content: bCall.content,
-                  toolName: bCall.toolName,
-                  toolUseId: "b-tool",
-                  toolResult: "history-output-marker-z4x0",
-                },
-              ],
-            },
-          },
+          sibling("call-1:0", "A", aCall, "a-tool", outputToken),
+          sibling("call-1:1", "B", bCall, "b-tool", "history-output-marker-z4x0"),
         ],
       }),
     ]);

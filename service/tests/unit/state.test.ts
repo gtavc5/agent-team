@@ -15,6 +15,8 @@ import {
   saveIndex,
   saveWorkspace,
 } from "../../src/workspace/state";
+import { historyMessage, userMessage as msg } from "./helpers/history";
+import { emptyUsage } from "./fakes";
 import { Message, WorkspaceState } from "../../src/workspace/workspace";
 
 const bases: string[] = [];
@@ -47,13 +49,7 @@ function wsWithRaw(): WorkspaceState {
     agents: [],
     createdAt: 1,
     messages: [
-      {
-        id: "m1",
-        kind: "agent",
-        agentId: "a",
-        content: "x",
-        timestamp: 1,
-        status: "done",
+      historyMessage("m1", "x", 1, {
         events: [
           { kind: "thinking", content: "t", raw: { huge: "payload" } },
           {
@@ -67,7 +63,7 @@ function wsWithRaw(): WorkspaceState {
             },
           },
         ] as unknown as Message["events"],
-      },
+      }),
     ],
   };
 }
@@ -96,14 +92,6 @@ describe("loading", () => {
 });
 
 describe("saving a history", () => {
-  const msg = (id: string, content: string): Message => ({
-    id,
-    kind: "user",
-    agentId: null,
-    content,
-    timestamp: 1,
-    status: "done",
-  });
   const stored = (base: string) => {
     closeHistory(base);
     return historyOf(base)
@@ -234,14 +222,7 @@ describe("unloaded workspaces", () => {
         session: {
           sessionId: null,
           config: { cwd: "/tmp" },
-          usage: {
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
-            turns: 0,
-            duration_ms: 0,
-          },
+          usage: { ...emptyUsage },
         },
       },
     ];

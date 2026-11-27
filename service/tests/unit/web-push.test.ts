@@ -1,6 +1,6 @@
-import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { testDirectory } from "./helpers/temp-directory";
 import {
   createDecipheriv,
   createECDH,
@@ -12,7 +12,7 @@ import {
 import { lookup } from "node:dns/promises";
 import { createServer } from "node:http";
 import { request } from "node:https";
-import { afterEach, expect, it, vi } from "vitest";
+import { expect, it, vi } from "vitest";
 import { PushStore, MAX_SUBSCRIPTIONS } from "../../src/push/store";
 import {
   destination,
@@ -24,15 +24,12 @@ import {
 import { Auth } from "../../src/server/auth";
 import { HttpHandler } from "../../src/server/http";
 import { PushCues, replyPreview } from "../../src/push/cues";
+import { closeLoopback, listenOnLoopback } from "./helpers/http-test-scenarios";
 import { setupProjects } from "./projectHarness";
 
 vi.mock("node:dns/promises", { spy: true });
 vi.mock("node:https", { spy: true });
 
-const dirs: string[] = [];
-afterEach(() => {
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
-});
 const resolvePublic = () => Promise.resolve({ address: "1.1.1.1", family: 4 });
 const receiver = createECDH("prime256v1");
 const ua = receiver.generateKeys(),
@@ -61,8 +58,7 @@ function decrypt({ body }: Delivery) {
   return JSON.parse(plain.subarray(0, -1).toString()) as unknown;
 }
 it("authenticates the push API, broadcasts an independently verified Web Push and prunes only gone subscriptions", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "yaat-push-"));
-  dirs.push(dir);
+  const dir = testDirectory("yaat-push-");
   const send = vi.fn((endpoint: string, _wire: Delivery) =>
     Promise.resolve(Number(endpoint.split("/").pop())),
   );
@@ -93,8 +89,7 @@ it("authenticates the push API, broadcasts an independently verified Web Push an
       store,
     );
   const server = createServer((req, res) => handler().handle(req, res));
-  await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
-  const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/`;
+  const url = `http://127.0.0.1:${await listenOnLoopback(server)}/`;
   try {
     const sw = await fetch(url + "sw.js");
     expect(sw.status).toBe(200);
@@ -203,7 +198,7 @@ it("authenticates the push API, broadcasts an independently verified Web Push an
       409,
     );
   } finally {
-    await new Promise<void>((ok) => server.close(() => ok()));
+    await closeLoopback(server);
   }
 });
 it("rejects private addresses, local names, non-HTTPS endpoints and mixed DNS answers before delivery", async () => {

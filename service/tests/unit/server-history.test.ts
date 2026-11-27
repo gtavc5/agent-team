@@ -79,6 +79,7 @@ function seed(workspaces: Array<{ state: WorkspaceState; messages: Message[] }>)
     path.join(base, ".agent-team", "cache", "index.json"),
     JSON.stringify({ workspaceIds: workspaces.map((w) => w.state.id) }),
   );
+  vi.spyOn(console, "log").mockImplementation(() => {});
   return { base, web, dir };
 }
 
@@ -104,11 +105,12 @@ async function start(base: string, web: string) {
   const search = async (query: string) => {
     const seen = frames.length;
     send({ type: "search", query });
-    await until(
-      () => frames.slice(seen).some((f) => f.type === "search_results" && f.query === query),
+    const r = await waitForFrame(
+      frames,
+      (f) => f.type === "search_results" && f.query === query,
       `search ${query}`,
+      seen,
     );
-    const r = frames.slice(seen).find((f) => f.type === "search_results" && f.query === query)!;
     return (r.hits as Array<{ workspaceId: string; messageId: string }>).map(
       (h) => `${h.workspaceId}/${h.messageId}`,
     );
@@ -123,6 +125,61 @@ async function start(base: string, web: string) {
     return server.close();
   };
   return { server, port, frames, send, search, live, stop };
+}
+
+type RunningHistoryServer = Awaited<ReturnType<typeof start>>;
+
+async function withHistoryServer(
+  base: string,
+  web: string,
+  scenario: (running: RunningHistoryServer) => void | Promise<void>,
+): Promise<void> {
+  const running = await start(base, web);
+  try {
+    await scenario(running);
+  } finally {
+    await running.stop();
+  }
+}
+
+type Frame = Record<string, unknown>;
+
+async function waitForFrame(
+  frames: Frame[],
+  matches: (frame: Frame) => boolean,
+  description: string,
+  after = 0,
+): Promise<Frame> {
+  await until(() => frames.slice(after).some(matches), description);
+  return frames.slice(after).find(matches)!;
+}
+
+const workspaceFrame = (type: string, workspaceId: string) => (frame: Frame) =>
+  frame.type === type && frame.workspaceId === workspaceId;
+
+async function archiveWorkspace({ send, frames }: RunningHistoryServer, workspaceId: string) {
+  send({ type: "archive_workspace", workspaceId });
+  await waitForFrame(frames, workspaceFrame("workspace_archived", workspaceId), "archived");
+}
+
+async function withFreshClient(
+  port: number,
+  scenario: (frames: Array<Record<string, unknown>>) => void,
+): Promise<void> {
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/`);
+  try {
+    const { frames } = await watchClient(socket, until);
+    scenario(frames);
+  } finally {
+    socket.close();
+  }
+}
+
+function initialAgent(frames: Array<Record<string, unknown>>, workspaceId: string) {
+  const init = frames.find((f) => f.type === "init") as {
+    workspaces: Array<{ id: string; agents: Array<Record<string, unknown>> }>;
+  };
+  return init.workspaces.find((w) => w.id === workspaceId)!.agents[0];
 }
 
 // history.db as it is on disk, through a connection of its own.
@@ -145,9 +202,7 @@ function rows(base: string, session: string): Array<Pick<Message, "id" | "status
 describe("a real server saving histories", () => {
   it("saves a finished message an event changes later (a background task's end)", async () => {
     const { base, web } = seed([ws("ws-a", [msg("a1", "started a task", 1000)])]);
-    vi.spyOn(console, "log").mockImplementation(() => {});
-    const { live, stop } = await start(base, web);
-    try {
+    await withHistoryServer(base, web, async ({ live }) => {
       const w = live("ws-a") as unknown as {
         messages: Message[];
         streamed: (m: Message, e: { kind: string; content: string }) => void;
@@ -159,29 +214,23 @@ describe("a real server saving histories", () => {
         () => rows(base, "ws-a")[0].content === "started a task; it finished",
         "the late change saved",
       );
-    } finally {
-      await stop();
-    }
+    });
   });
 
   it("broadcasts and persists a cleared failure when a failed session resumes", async () => {
     const seeded = ws("ws-a", [msg("u1", "previous turn", 1000)]);
     seeded.state.attention = { unread: 1, lastResult: "failed", awaitsUser: false };
     const { base, web, dir } = seed([seeded]);
-    vi.spyOn(console, "log").mockImplementation(() => {});
     const restore = vi.spyOn(LocalHost.prototype, "restoreSession");
-    const { frames, stop } = await start(base, web);
-    try {
+    await withHistoryServer(base, web, async ({ frames }) => {
       const session = restore.mock.results.at(-1)!.value as FakeSession;
       session.isRunning = true;
       session.emit("event", { kind: "text_delta", content: "resuming externally" });
-      await until(
-        () => frames.some((f) => f.type === "workspace_attention" && f.workspaceId === "ws-a"),
+      const update = await waitForFrame(
+        frames,
+        workspaceFrame("workspace_attention", "ws-a"),
         "cleared attention broadcast",
       );
-      const update = frames.find(
-        (f) => f.type === "workspace_attention" && f.workspaceId === "ws-a",
-      )!;
       expect(update).toMatchObject({ workspaceId: "ws-a", unread: 1 });
       expect(update).not.toHaveProperty("lastResult");
 
@@ -190,21 +239,16 @@ describe("a real server saving histories", () => {
         const saved = JSON.parse(fs.readFileSync(stateFile, "utf8")) as WorkspaceState;
         return saved.attention?.unread === 1 && saved.attention.lastResult === undefined;
       }, "cleared attention persisted");
-    } finally {
-      await stop();
-    }
+    });
 
-    const fresh = await start(base, web);
-    try {
+    await withHistoryServer(base, web, (fresh) => {
       const init = fresh.frames.find((f) => f.type === "init") as {
         workspaces: Array<Record<string, unknown>>;
       };
       const restored = init.workspaces.find((w) => w.id === "ws-a")!;
       expect(restored).toMatchObject({ unread: 1 });
       expect(restored).not.toHaveProperty("lastResult");
-    } finally {
-      await fresh.stop();
-    }
+    });
   });
 
   it("broadcasts enrichment of an unloaded tool owner and persists the authoritative child transcript", async () => {
@@ -219,13 +263,11 @@ describe("a real server saving histories", () => {
         }),
       ]),
     ]);
-    vi.spyOn(console, "log").mockImplementation(() => {});
     const restore = vi.spyOn(LocalHost.prototype, "restoreSession");
-    const { live, frames, stop } = await start(base, web);
-    const session = restore.mock.results.at(-1)!.value as FakeSession;
     const subagent = { taskId, description: "review" };
     const events = [{ kind: "text", content: "authoritative child output" }];
-    try {
+    await withHistoryServer(base, web, async ({ live, frames }) => {
+      const session = restore.mock.results.at(-1)!.value as FakeSession;
       session.emit("event", { kind: "text_delta", content: "Unrelated current turn" });
       session.emit("event", {
         kind: "subagent_start",
@@ -302,11 +344,8 @@ describe("a real server saving histories", () => {
         .filter((f) => (f.event as { kind: string } | undefined)?.kind === "subagent_enrichment")
         .at(-1)!;
       expect((last.event as { subagent: unknown }).subagent).not.toHaveProperty("events");
-    } finally {
-      await stop();
-    }
-    const fresh = await start(base, web);
-    try {
+    });
+    await withHistoryServer(base, web, async (fresh) => {
       fresh.send({ type: "open_workspace", workspaceId });
       fresh.send({ type: "load_message_details", workspaceId, messageId });
       fresh.send({
@@ -353,9 +392,7 @@ describe("a real server saving histories", () => {
         totalEvents: 1,
         revision: 3,
       });
-    } finally {
-      await fresh.stop();
-    }
+    });
   });
 
   it("the sidebar finds what was said in live and archived histories", async () => {
@@ -363,14 +400,10 @@ describe("a real server saving histories", () => {
       ws("ws-a", [msg("u1", "the zeppelin bug again", 1000, { kind: "user", agentId: null })]),
       ws("ws-b", [msg("b1", "a narwhal in the archive", 900)], 5),
     ]);
-    vi.spyOn(console, "log").mockImplementation(() => {});
-    const { search, stop } = await start(base, web);
-    try {
+    await withHistoryServer(base, web, async ({ search }) => {
       expect(await search("NARWHAL")).toEqual(["ws-b/b1"]);
       expect(await search("zeppelin")).toEqual(["ws-a/u1"]);
-    } finally {
-      await stop();
-    }
+    });
   });
 
   // What history.db holds when the server died mid-turn: the turn as last
@@ -399,7 +432,6 @@ describe("a real server saving histories", () => {
     const { base, web } = seed([
       ws("ws-a", [msg("u1", "hello", 1000, { kind: "user", agentId: null })]),
     ]);
-    vi.spyOn(console, "log").mockImplementation(() => {});
     await (await start(base, web)).stop();
     crashMidTurn(
       base,
@@ -412,8 +444,7 @@ describe("a real server saving histories", () => {
   it("writes and indexes a turn a restart cut short at once, naming only it", async () => {
     const { base, web } = await restartedMidTurn();
     const save = vi.spyOn(HistoryDb.prototype, "save");
-    const { search, stop } = await start(base, web);
-    try {
+    await withHistoryServer(base, web, async ({ search }) => {
       const saved = rows(base, "ws-a").find((m) => m.id === "a1")!;
       expect(saved).toMatchObject({
         status: "done",
@@ -424,9 +455,7 @@ describe("a real server saving histories", () => {
       expect(calls[0][2]).toBeInstanceOf(Set);
       expect([...(calls[0][2] as Set<string>)]).toEqual(["a1"]);
       expect(await search("quokkas")).toEqual(["ws-a/a1"]);
-    } finally {
-      await stop();
-    }
+    });
   });
 
   it("writes only what was marked as it goes, and compares every message before archiving and on shutdown", async () => {
@@ -437,10 +466,9 @@ describe("a real server saving histories", () => {
       ]),
       ws("ws-c", [msg("c1", "other", 1000)]),
     ]);
-    vi.spyOn(console, "log").mockImplementation(() => {});
     const save = vi.spyOn(HistoryDb.prototype, "save");
-    const { send, frames, live, stop } = await start(base, web);
-    try {
+    await withHistoryServer(base, web, async (running) => {
+      const { send, live } = running;
       // Changed in memory by a path that did not mark it.
       live("ws-a").messages[0].content = "first, edited";
       live("ws-c").messages[0].content = "other, edited";
@@ -452,25 +480,17 @@ describe("a real server saving histories", () => {
       expect(rows(base, "ws-a")[0].content).toBe("first");
 
       save.mockClear();
-      send({ type: "archive_workspace", workspaceId: "ws-a" });
-      await until(
-        () => frames.some((f) => f.type === "workspace_archived" && f.workspaceId === "ws-a"),
-        "archived",
-      );
+      await archiveWorkspace(running, "ws-a");
       expect(save.mock.calls.filter(([s]) => s === "ws-a").map((c) => c[2])).toEqual(["all"]);
       expect(rows(base, "ws-a")[0].content).toBe("first, edited");
       expect(rows(base, "ws-c")[0].content).toBe("other");
-    } finally {
-      await stop();
-    }
+    });
     expect(rows(base, "ws-c")[0].content).toBe("other, edited");
   });
 
   it("an interrupted turn at shutdown is saved as such", async () => {
     const { base, web } = seed([ws("ws-a", [])]);
-    vi.spyOn(console, "log").mockImplementation(() => {});
-    const { send, frames, stop } = await start(base, web);
-    try {
+    await withHistoryServer(base, web, async ({ send, frames }) => {
       send({ type: "send_message", workspaceId: "ws-a", content: "tell me about axolotls" });
       await until(
         () =>
@@ -482,9 +502,7 @@ describe("a real server saving histories", () => {
           ),
         "the turn started",
       );
-    } finally {
-      await stop();
-    }
+    });
     const saved = rows(base, "ws-a").filter((m) => m.content !== "tell me about axolotls");
     expect(saved.map((m) => m.status)).toEqual(["done"]);
     expect(saved[0].content).toContain("interrupted");
@@ -492,7 +510,6 @@ describe("a real server saving histories", () => {
 
   it("never saves an empty history over one it could not read", async () => {
     const { base, web } = seed([ws("ws-a", [msg("a1", "kept", 1000)])]);
-    vi.spyOn(console, "log").mockImplementation(() => {});
     vi.spyOn(console, "error").mockImplementation(() => {});
     const db = new DatabaseSync(historyFile(base));
     db.prepare("insert into messages values (?, ?, ?, ?, ?, ?, ?, ?)").run(
@@ -506,8 +523,7 @@ describe("a real server saving histories", () => {
       '{"id":"a2","cont',
     );
     db.close();
-    const { stop } = await start(base, web);
-    await stop();
+    await (await start(base, web)).stop();
     const saved = new DatabaseSync(historyFile(base), { readOnly: true });
     try {
       expect(
@@ -526,10 +542,7 @@ describe("a real server saving histories", () => {
           msg("a1", "reply", 1001, { context: { tokens: 96_000, window: 1_000_000 } }),
         ]),
       ]);
-      vi.spyOn(console, "log").mockImplementation(() => {});
-      const { port, frames, send, live, stop } = await start(base, web);
-      let freshWs: WebSocket | undefined;
-      try {
+      await withHistoryServer(base, web, async ({ port, frames, send, live }) => {
         if (state === "waiting") {
           const w = live("ws-a") as unknown as {
             agents: Map<string, { session: FakeSession }>;
@@ -546,57 +559,35 @@ describe("a real server saving histories", () => {
             "waiting state update",
           );
         } else {
-          const init1 = frames.find((f) => f.type === "init") as {
-            workspaces: Array<{ id: string; agents: Array<{ id: string; context?: unknown }> }>;
-          };
-          expect(init1.workspaces.find((w) => w.id === "ws-a")!.agents[0].context).toEqual({
+          expect(initialAgent(frames, "ws-a").context).toEqual({
             tokens: 96_000,
             window: 1_000_000,
           });
         }
 
         const beforeClear = frames.length;
+        const updates = () => frames.slice(beforeClear);
+        const agentUpdated = workspaceFrame("agent_updated", "ws-a");
+        const isClearMessage = (f: Frame) =>
+          f.type === "new_message" && (f.message as Message).content.includes("context cleared");
         send({ type: "clear_context", workspaceId: "ws-a", agentId: "a-1" });
         await until(
           () =>
-            frames
-              .slice(beforeClear)
-              .some((f) => f.type === "agent_updated" && f.workspaceId === "ws-a") &&
-            frames
-              .slice(beforeClear)
-              .some(
-                (f) =>
-                  f.type === "new_message" &&
-                  f.workspaceId === "ws-a" &&
-                  (f.message as Message).content.includes("context cleared"),
-              ),
+            updates().some(agentUpdated) &&
+            updates().some((f) => f.workspaceId === "ws-a" && isClearMessage(f)),
           "live clear_context frames",
         );
 
-        const liveUpdate = frames
-          .slice(beforeClear)
-          .find((f) => f.type === "agent_updated" && f.workspaceId === "ws-a")!;
+        const liveUpdate = updates().find(agentUpdated)!;
         expect(liveUpdate.agent).toMatchObject({ state, busy: false });
         expect(liveUpdate.agent).not.toHaveProperty("context");
-        const clearMessage = frames
-          .slice(beforeClear)
-          .find(
-            (f) =>
-              f.type === "new_message" &&
-              (f.message as Message).content.includes("context cleared"),
-          )!;
+        const clearMessage = updates().find(isClearMessage)!;
         expect(clearMessage.message).not.toHaveProperty("context");
 
-        freshWs = new WebSocket(`ws://127.0.0.1:${port}/`);
-        const { frames: freshFrames } = await watchClient(freshWs, until);
-        const init2 = freshFrames.find((f) => f.type === "init") as {
-          workspaces: Array<{ id: string; agents: Array<Record<string, unknown>> }>;
-        };
-        expect(init2.workspaces.find((w) => w.id === "ws-a")!.agents[0]).toEqual(liveUpdate.agent);
-      } finally {
-        freshWs?.close();
-        await stop();
-      }
+        await withFreshClient(port, (freshFrames) => {
+          expect(initialAgent(freshFrames, "ws-a")).toEqual(liveUpdate.agent);
+        });
+      });
     });
   }
 
@@ -605,68 +596,45 @@ describe("a real server saving histories", () => {
       ws("ws-fresh", []),
       ws("ws-archived", [msg("a1", "reply", 1001, { context: null })], 5),
     ]);
-    vi.spyOn(console, "log").mockImplementation(() => {});
-    const { port, frames, send, stop } = await start(base, web);
-    let freshWs: WebSocket | undefined;
-    try {
-      const init = frames.find((f) => f.type === "init") as {
-        workspaces: Array<{ id: string; agents: Array<Record<string, unknown>> }>;
-      };
+    await withHistoryServer(base, web, async ({ port, frames, send }) => {
       for (const id of ["ws-fresh", "ws-archived"]) {
-        const agent = init.workspaces.find((w) => w.id === id)!.agents[0];
+        const agent = initialAgent(frames, id);
         expect(agent.context).toBeUndefined();
         expect(agent).not.toHaveProperty("context");
       }
 
       send({ type: "open_workspace", workspaceId: "ws-archived" });
-      await until(
-        () =>
-          frames.some((f) => f.type === "workspace_messages" && f.workspaceId === "ws-archived"),
+      await waitForFrame(
+        frames,
+        workspaceFrame("workspace_messages", "ws-archived"),
         "archived history loaded",
       );
-      freshWs = new WebSocket(`ws://127.0.0.1:${port}/`);
-      const { frames: freshFrames } = await watchClient(freshWs, until);
-      const freshInit = freshFrames.find((f) => f.type === "init") as {
-        workspaces: Array<{ id: string; agents: Array<Record<string, unknown>> }>;
-      };
-      const archived = freshInit.workspaces.find((w) => w.id === "ws-archived")!.agents[0];
-      expect(archived.context).toBeUndefined();
-      expect(archived).not.toHaveProperty("context");
-    } finally {
-      freshWs?.close();
-      await stop();
-    }
+      await withFreshClient(port, (freshFrames) => {
+        const archived = initialAgent(freshFrames, "ws-archived");
+        expect(archived.context).toBeUndefined();
+        expect(archived).not.toHaveProperty("context");
+      });
+    });
   });
 
   it("re-sends context occupancy after an archived workspace is reloaded", async () => {
     const { base, web } = seed([
       ws("ws-a", [msg("a1", "reply", 1001, { context: { tokens: 96_000, window: 1_000_000 } })]),
     ]);
-    vi.spyOn(console, "log").mockImplementation(() => {});
-    const { frames, send, stop } = await start(base, web);
-    try {
-      send({ type: "archive_workspace", workspaceId: "ws-a" });
-      await until(
-        () => frames.some((f) => f.type === "workspace_archived" && f.workspaceId === "ws-a"),
-        "archived",
-      );
+    await withHistoryServer(base, web, async (running) => {
+      const { frames, send } = running;
+      await archiveWorkspace(running, "ws-a");
       const beforeRestore = frames.length;
       send({ type: "unarchive_workspace", workspaceId: "ws-a" });
-      await until(
-        () =>
-          frames
-            .slice(beforeRestore)
-            .some((f) => f.type === "agent_updated" && f.workspaceId === "ws-a"),
+      const restored = await waitForFrame(
+        frames,
+        workspaceFrame("agent_updated", "ws-a"),
         "restored agent snapshot",
+        beforeRestore,
       );
-      const restored = frames
-        .slice(beforeRestore)
-        .find((f) => f.type === "agent_updated" && f.workspaceId === "ws-a")!;
       expect(restored.agent).toMatchObject({
         context: { tokens: 96_000, window: 1_000_000 },
       });
-    } finally {
-      await stop();
-    }
+    });
   });
 });

@@ -1,17 +1,16 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { testDirectory } from "./helpers/temp-directory";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { beforeEach, expect, it } from "vitest";
 import { recordJourney, withLedger } from "../../src/usage/ledger";
 import { syncPi, syncSources } from "../../src/usage/sync";
 import { saveIndex } from "../../src/workspace/state";
 
 let base: string;
 beforeEach(() => {
-  base = mkdtempSync(join(tmpdir(), "yaat-usage-workspace-"));
+  base = testDirectory("yaat-usage-workspace-");
 });
-afterEach(() => rmSync(base, { recursive: true, force: true }));
 
 function bindings() {
   return withLedger(base, (db) => db.prepare("SELECT * FROM usage_workspace").all());

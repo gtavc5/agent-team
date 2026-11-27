@@ -46,16 +46,21 @@ export type FileView = (
   | { kind: "image" | "binary"; path: string; size: number }
 ) & { ref?: string };
 
-type Load = { loading: true } | { error: string; path?: string } | { view: FileView };
-type Fetched<T> = { loading: true } | { error: string } | { value: T };
+type Failure = { error: string; path?: string; candidates?: string[] };
+export type FileResponse<T> = { value: T } | Failure;
+type Fetched<T> = FileResponse<T> | { loading: true };
 
-function fetchJson<T>(url: string, done: (r: Fetched<T>) => void): () => void {
+export function readFileJson<T>(url: string, done: (r: FileResponse<T>) => void): () => void {
   let cancelled = false;
-  done({ loading: true });
   fetch(url)
     .then(async (res) => {
-      const body = (await res.json()) as T & { error?: string };
-      if (!cancelled) done(res.ok ? { value: body } : { error: body.error ?? res.statusText });
+      const body = (await res.json()) as T & Partial<Failure>;
+      if (!cancelled)
+        done(
+          res.ok
+            ? { value: body }
+            : { error: body.error ?? res.statusText, path: body.path, candidates: body.candidates },
+        );
     })
     .catch((e: unknown) => {
       if (!cancelled) done({ error: e instanceof Error ? e.message : String(e) });
@@ -63,6 +68,17 @@ function fetchJson<T>(url: string, done: (r: Fetched<T>) => void): () => void {
   return () => {
     cancelled = true;
   };
+}
+
+function fetchJson<T>(url: string, done: (r: Fetched<T>) => void) {
+  done({ loading: true });
+  return readFileJson(url, done);
+}
+
+function renderFetched<T>(state: Fetched<T>, render: (value: T) => ReactNode) {
+  if ("loading" in state) return <div className="file-note">Loading…</div>;
+  if ("error" in state) return <div className="file-note file-error">{state.error}</div>;
+  return render(state.value);
 }
 
 // Fixed so the line gutter, the code and the target-line band stay aligned.
@@ -299,7 +315,7 @@ export function FilesPanel({
   openFile?: (path: string) => void;
 }) {
   const [ref, setRef] = useState(target);
-  const [load, setLoad] = useState<Load>({ loading: true });
+  const [load, setLoad] = useState<Fetched<FileView>>({ loading: true });
   // A line to show is a line of the source, not of the rendered page.
   const [source, setSource] = useState(!!target.line);
   const [copied, setCopied] = useState(false);
@@ -338,24 +354,11 @@ export function FilesPanel({
   const literal = ref.literalPath ? "&literal=1" : "";
   useEffect(() => {
     if (changesOnly) return;
-    let cancelled = false;
-    setLoad({ loading: true });
     const query = `ws=${encodeURIComponent(wsId)}&path=${encodeURIComponent(ref.path)}${literal}`;
-    fetch(`api/file?${query}`)
-      .then(async (res) => {
-        const body = (await res.json()) as FileView & { error?: string };
-        if (cancelled) return;
-        setLoad(res.ok ? { view: body } : { error: body.error ?? res.statusText, path: body.path });
-      })
-      .catch((e: unknown) => {
-        if (!cancelled) setLoad({ error: e instanceof Error ? e.message : String(e) });
-      });
-    return () => {
-      cancelled = true;
-    };
+    return fetchJson<FileView>(`api/file?${query}`, setLoad);
   }, [wsId, ref.path, ref.literalPath, changesOnly, literal]);
 
-  const view = "view" in load ? load.view : null;
+  const view = "value" in load ? load.value : null;
   const path = view?.path ?? ("path" in load && load.path ? load.path : ref.path);
   const rawUrl = (p: string) =>
     `api/file/raw?ws=${encodeURIComponent(wsId)}&path=${encodeURIComponent(p)}${literal}`;
@@ -471,18 +474,13 @@ export function FilesPanel({
           )}
         </div>
         <div className="fp-body">
-          {!changed && "loading" in changes && <div className="file-note">Loading…</div>}
-          {!changed && "error" in changes && (
-            <div className="file-note file-error">{changes.error}</div>
-          )}
-          {!changed && "value" in changes && (
-            <ChangesList changes={changes.value} open={setChanged} closed={folded} toggle={fold} />
-          )}
-          {changed && "loading" in diff && <div className="file-note">Loading…</div>}
-          {changed && "error" in diff && <div className="file-note file-error">{diff.error}</div>}
-          {changed && "value" in diff && (
-            <DiffView diff={diff.value} lang={languageFor(changed.path)} onPick={pick} />
-          )}
+          {changed
+            ? renderFetched(diff, (value) => (
+                <DiffView diff={value} lang={languageFor(changed.path)} onPick={pick} />
+              ))
+            : renderFetched(changes, (value) => (
+                <ChangesList changes={value} open={setChanged} closed={folded} toggle={fold} />
+              ))}
         </div>
         {changed && askButton(shown, "diff")}
       </div>

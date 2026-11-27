@@ -1,9 +1,8 @@
 import { spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { PanelHttpServer } from "../../src/session/panel-http";
 import { PiSession, type PiSessionOptions } from "../../src/session/pi";
 import { PiRpcClient, type PiRpcSpawnOptions } from "../../src/session/pi-rpc";
@@ -18,16 +17,10 @@ import {
   readIncrementalJsonlRecords,
   resolveWorkflowStepIndex,
 } from "../../src/session/pi-subagents";
-import { HostRegistry } from "../../src/session/host";
-import type { SessionConfig, StreamEvent } from "../../src/session/types";
+import type { Host } from "../../src/session/host";
+import type { StreamEvent } from "../../src/session/types";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
-import {
-  createPiWireTransport,
-  piIdleState,
-  piPanelConnection,
-  piReadyReport,
-  piRpcResponse,
-} from "./helpers/pi-wire-harness";
+import { piIdleState, piPanelConnection, piReadyReport } from "./helpers/pi-wire-harness";
 import {
   appendJsonl,
   assistantText,
@@ -37,56 +30,38 @@ import {
   writeStatusJson,
 } from "./helpers/subagent-artifacts";
 
+import {
+  collectPiEvents,
+  stubLocalRegistry,
+  delay,
+  toolStarted,
+  toolFinished,
+  piSessionTestFiles,
+  piSessionWire,
+  piSpawnArg,
+  piTestConfig,
+} from "./helpers/pi-test-scenarios";
+
 type DetachedRun = { mode: "parallel" | "workflow"; asyncDir: string; asyncId: string };
-type Frame = { id: string; type: string; [key: string]: unknown };
-const dirs: string[] = [];
-const cleanup: Array<() => Promise<void> | void> = [];
-
-function tempDir(prefix = "pi-subagents-live-"): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  dirs.push(dir);
-  return dir;
-}
-
-afterEach(async () => {
-  for (const close of cleanup.splice(0).reverse()) await close();
-  for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
-  vi.restoreAllMocks();
-  vi.unstubAllEnvs();
-});
+const { tempDir, cleanup } = piSessionTestFiles("pi-subagents-live-");
 
 function createSessionHarness(
   dir: string,
   opts?: { piSubagentsTempRoot?: string; options?: Partial<PiSessionOptions> },
 ) {
-  const agentDir = path.join(dir, "home");
-  fs.mkdirSync(agentDir, { recursive: true });
-  fs.writeFileSync(path.join(agentDir, "settings.json"), JSON.stringify({ packages: [] }));
-  const sessionDir = path.join(dir, "sessions");
+  const cfg = piTestConfig(dir, "ws-live", "agent-live");
+  const sessionDir = cfg.piSessionDir!;
   fs.mkdirSync(sessionDir, { recursive: true });
   const env = opts?.piSubagentsTempRoot
     ? { ...process.env, PI_SUBAGENTS_TEMP_ROOT: opts.piSubagentsTempRoot }
     : undefined;
-  const cfg: SessionConfig = {
-    cwd: dir,
-    backend: "pi",
-    uploadsDir: dir,
-    piAgentDir: agentDir,
-    piSessionDir: sessionDir,
-    workspaceId: "ws-live",
-    agentId: "agent-live",
-  };
   const panel = new PanelHttpServer();
   cleanup.push(() => panel.close());
   let emitter!: (frame: object) => void;
 
   const factory = (spawnOpts: PiRpcSpawnOptions) => {
-    const sessionFile = spawnOpts.args?.includes("--session")
-      ? spawnOpts.args[spawnOpts.args.indexOf("--session") + 1]
-      : path.join(sessionDir, "session.jsonl");
-    const sessionId = spawnOpts.args?.includes("--session-id")
-      ? spawnOpts.args[spawnOpts.args.indexOf("--session-id") + 1]
-      : "sess-live-1";
+    const sessionFile = piSpawnArg(spawnOpts, "--session", path.join(sessionDir, "session.jsonl"));
+    const sessionId = piSpawnArg(spawnOpts, "--session-id", "sess-live-1");
     const ready = piReadyReport({
       sessionId: sessionId ?? null,
       sessionFile: sessionFile ?? null,
@@ -102,38 +77,14 @@ function createSessionHarness(
         fetch(`${endpoint}/ready`, { method: "POST", headers, body: JSON.stringify(ready) }),
       );
 
-    const respond = (frame: Frame, data?: unknown) => emit(piRpcResponse(frame, data));
-    const { stdin, stdout, emit } = createPiWireTransport({
-      write(chunk: Buffer, _, cb) {
-        const frame = JSON.parse(chunk.toString()) as Frame;
-        switch (frame.type) {
-          case "get_state":
-            respond(frame, piIdleState(sessionId, sessionFile));
-            break;
-          case "get_available_models":
-            respond(frame, { models: [{ provider: "mock", id: "test", contextWindow: 100_000 }] });
-            break;
-          case "get_available_thinking_levels":
-            respond(frame, { levels: ["low", "high"] });
-            break;
-          case "get_commands":
-            respond(frame, { commands: [] });
-            break;
-          case "prompt":
-            respond(frame, { disposition: "started" });
-            break;
-          case "get_session_stats":
-            respond(frame, {
-              tokens: { input: 10, output: 5 },
-              cost: 0,
-              contextUsage: { tokens: 15, contextWindow: 100_000 },
-            });
-            break;
-          default:
-            respond(frame);
-            break;
-        }
-        cb();
+    const { stdin, stdout, emit } = piSessionWire({
+      state: piIdleState(sessionId, sessionFile),
+      models: [{ provider: "mock", id: "test", contextWindow: 100_000 }],
+      commands: [],
+      stats: {
+        tokens: { input: 10, output: 5 },
+        cost: 0,
+        contextUsage: { tokens: 15, contextWindow: 100_000 },
       },
     });
     emitter = emit;
@@ -158,24 +109,25 @@ function createSessionHarness(
     emitter({ type: "agent_start" });
     emitter({ type: "turn_start" });
   }
-  function startSubagent(toolCallId: string, args: Record<string, unknown>) {
-    emitter({ type: "tool_execution_start", toolCallId, toolName: "subagent", args });
+  function startSubagent(toolCallId: string, args: object) {
+    emitter(toolStarted(toolCallId, "subagent", args));
   }
   function completeSubagent(toolCallId: string, text: string, details: Record<string, unknown>) {
     emitter({
-      type: "tool_execution_end",
-      toolCallId,
-      toolName: "subagent",
-      result: { content: [{ type: "text", text }], details },
+      ...toolFinished(toolCallId, "subagent", { content: textBlocks(text), details }),
       isError: false,
     });
+  }
+  function launchDetached(toolCallId: string, args: object, run: DetachedRun, text = "launched") {
+    startSubagent(toolCallId, args);
+    completeSubagent(toolCallId, text, run);
   }
   return {
     session,
     emitTurnStart,
     emit: (frame: object) => emitter(frame),
     async beginTurn(text: string) {
-      const events = collectEvents(session);
+      const events = collectPiEvents(session);
       const sent = session.send(text);
       await emitTurnStart();
       // Leave the send in flight so the test controls when to emit agent_end.
@@ -195,14 +147,9 @@ function createSessionHarness(
       });
     },
     completeSubagent,
-    launchDetached(
-      toolCallId: string,
-      args: Record<string, unknown>,
-      run: DetachedRun,
-      text = "launched",
-    ) {
-      startSubagent(toolCallId, args);
-      completeSubagent(toolCallId, text, run);
+    launchDetached,
+    launchPipeline(toolCallId: string, run: DetachedRun, text?: string) {
+      launchDetached(toolCallId, { async: true, workflow: "pipeline" }, run, text);
     },
     restore(state: Parameters<typeof PiSession.fromState>[0]) {
       const restored = PiSession.fromState(state, { panelHttp: panel, livePollIntervalMs: 20 });
@@ -269,12 +216,7 @@ describe("incremental subagent record projection & dedup", () => {
       expect(project(noise).events, noise.type).toEqual([]);
     }
 
-    const startBatch = project({
-      type: "tool_execution_start",
-      toolCallId: "tc-1",
-      toolName: "read",
-      args: { path: "README.md" },
-    });
+    const startBatch = project(toolStarted("tc-1", "read", { path: "README.md" }));
     expect(startBatch.events).toHaveLength(1);
     expect(startBatch.events[0]).toMatchObject({ kind: "tool_use", toolUseId: "tc-1" });
 
@@ -302,17 +244,11 @@ describe("incremental subagent record projection & dedup", () => {
     ]);
 
     // Subsequent tool_execution_start for tc-2 is ignored because message_end already emitted it
-    expect(
-      project({ type: "tool_execution_start", toolCallId: "tc-2", toolName: "read_note", args: {} })
-        .events,
-    ).toEqual([]);
+    expect(project(toolStarted("tc-2", "read_note", {})).events).toEqual([]);
 
     // tool_execution_end emits tool_result once; subsequent message_end(toolResult) for same tc-1 is deduped
     const endBatch = project({
-      type: "tool_execution_end",
-      toolCallId: "tc-1",
-      toolName: "read",
-      result: { content: textBlocks("ok") },
+      ...toolFinished("tc-1", "read", { content: textBlocks("ok") }),
       durationMs: 12,
     });
     expect(endBatch.events).toEqual([
@@ -393,16 +329,25 @@ function createRunDir(root: string, runId: string) {
   return dir;
 }
 
+function createDetachedRun(root: string, mode: DetachedRun["mode"], asyncId: string): DetachedRun {
+  return { mode, asyncDir: createRunDir(root, asyncId), asyncId };
+}
+
+function writeRunningStatus(run: DetachedRun, session: PiSession, steps: object[], pid?: number) {
+  writeStatusJson(run.asyncDir, {
+    runId: run.asyncId,
+    sessionId: session.getState().sessionId,
+    mode: run.mode,
+    state: "running",
+    ...(pid === undefined ? {} : { pid }),
+    steps,
+  });
+}
+
 const writeAsyncEvents = (dir: string, ...records: object[]) =>
   writeJsonl(path.join(dir, "events.jsonl"), records);
 const appendAsyncEvents = (dir: string, ...records: object[]) =>
   appendJsonl(path.join(dir, "events.jsonl"), records);
-
-function collectEvents(session: PiSession) {
-  const events: StreamEvent[] = [];
-  session.on("event", (event: StreamEvent) => events.push(event));
-  return events;
-}
 
 function assistantMessageEnd(text: string, subagentStepIndex?: number) {
   return {
@@ -480,7 +425,7 @@ describe("PiSession live subagent streaming", () => {
     // Writes after completion/close must not trigger new progress events
     const countAfterDone = events.length;
     appendJsonl(transcriptPath, [transcriptMessage("assistant", assistantText("after-done"))]);
-    await new Promise((r) => setTimeout(r, 60));
+    await delay(60);
     expect(events).toHaveLength(countAfterDone);
   });
 
@@ -516,12 +461,7 @@ describe("PiSession live subagent streaming", () => {
       },
     });
 
-    writeAsyncEvents(child1Dir, {
-      type: "tool_execution_start",
-      toolCallId: "c1-read",
-      toolName: "read",
-      args: { path: "a.ts" },
-    });
+    writeAsyncEvents(child1Dir, toolStarted("c1-read", "read", { path: "a.ts" }));
     writeAsyncEvents(child2Dir, assistantMessageEnd("child-2-step"));
 
     await vi.waitFor(() => {
@@ -542,8 +482,10 @@ describe("PiSession live subagent streaming", () => {
 
   it("streams detached async parallel and workflow events and resumes from tailCursors without duplicates", async () => {
     const dir = tempDir();
-    const parallelDir = createRunDir(dir, "run-parallel");
-    const wfDir = createRunDir(dir, "run-wf");
+    const parallelRun = createDetachedRun(dir, "parallel", "run-parallel");
+    const { asyncDir: parallelDir } = parallelRun;
+    const wfRun = createDetachedRun(dir, "workflow", "run-wf");
+    const { asyncDir: wfDir } = wfRun;
     const wfChildDir = createRunDir(dir, "wf-child-1");
 
     const h = createSessionHarness(dir);
@@ -559,39 +501,18 @@ describe("PiSession live subagent streaming", () => {
           { agent: "b", task: "two" },
         ],
       },
-      { mode: "parallel", asyncDir: parallelDir, asyncId: "run-parallel" },
+      parallelRun,
     );
 
     // Launch workflow async run
-    h.launchDetached(
-      "async-wf",
-      { async: true, workflow: "pipeline" },
-      {
-        mode: "workflow",
-        asyncDir: wfDir,
-        asyncId: "run-wf",
-      },
-      "wf launched",
-    );
+    h.launchPipeline("async-wf", wfRun, "wf launched");
     await h.endTurn(sent);
 
     // Emit pre-restart records into both parallel parent events.jsonl and workflow child events.jsonl
     writeAsyncEvents(
       parallelDir,
-      {
-        type: "tool_execution_start",
-        subagentStepIndex: 0,
-        toolCallId: "par0-t1",
-        toolName: "bash",
-        args: { command: "echo 0" },
-      },
-      {
-        type: "tool_execution_start",
-        subagentStepIndex: 1,
-        toolCallId: "par1-t1",
-        toolName: "read",
-        args: { path: "x.ts" },
-      },
+      { ...toolStarted("par0-t1", "bash", { command: "echo 0" }), subagentStepIndex: 0 },
+      { ...toolStarted("par1-t1", "read", { path: "x.ts" }), subagentStepIndex: 1 },
     );
 
     writeAsyncEvents(wfDir, {
@@ -622,7 +543,7 @@ describe("PiSession live subagent streaming", () => {
 
     // Restore session and append new lines: pre-restart lines must NOT replay
     const restored = h.restore(savedState);
-    const resumedEvents = collectEvents(restored);
+    const resumedEvents = collectPiEvents(restored);
 
     appendAsyncEvents(parallelDir, assistantMessageEnd("par-after-restart", 0));
     appendAsyncEvents(wfChildDir, assistantMessageEnd("wf-after-restart", 0));
@@ -646,7 +567,7 @@ describe("PiSession live subagent streaming", () => {
     await restored.dispose(500);
     const countAfterDispose = resumedEvents.length;
     appendAsyncEvents(parallelDir, assistantMessageEnd("after-dispose", 0));
-    await new Promise((r) => setTimeout(r, 60));
+    await delay(60);
     expect(resumedEvents).toHaveLength(countAfterDispose);
   });
 
@@ -704,37 +625,22 @@ describe("PiSession live subagent streaming", () => {
 
   it("emits start and done for dynamic workflow children discovered already terminal", async () => {
     const dir = tempDir();
-    const wfDir = createRunDir(dir, "run-dyn-term");
+    const wfRun = createDetachedRun(dir, "workflow", "run-dyn-term");
 
     const h = createSessionHarness(dir);
     const { sent, events } = await h.beginTurn("launch wf");
-    h.launchDetached(
-      "wf-term",
-      { async: true, workflow: "pipeline" },
-      {
-        mode: "workflow",
-        asyncDir: wfDir,
-        asyncId: "run-dyn-term",
-      },
-      "wf launched",
-    );
+    h.launchPipeline("wf-term", wfRun, "wf launched");
     await h.endTurn(sent);
 
-    writeStatusJson(wfDir, {
-      runId: "run-dyn-term",
-      sessionId: h.session.getState().sessionId,
-      mode: "workflow",
-      state: "running",
-      steps: [
-        { childId: "task-1", agent: "planner", status: "running" },
-        {
-          childId: "task-2",
-          agent: "finisher",
-          status: "completed",
-          summary: "already done",
-        },
-      ],
-    });
+    writeRunningStatus(wfRun, h.session, [
+      { childId: "task-1", agent: "planner", status: "running" },
+      {
+        childId: "task-2",
+        agent: "finisher",
+        status: "completed",
+        summary: "already done",
+      },
+    ]);
 
     await vi.waitFor(() =>
       expect(events.some(bySubagent("wf-term:1", "subagent_start"))).toBe(true),
@@ -751,21 +657,14 @@ describe("PiSession live subagent streaming", () => {
 
   it("handles out-of-order subagent.child-status without hijacking step:0", async () => {
     const dir = tempDir();
-    const wfDir = createRunDir(dir, "run-oof");
+    const wfRun = createDetachedRun(dir, "workflow", "run-oof");
+    const { asyncDir: wfDir } = wfRun;
     const c1Dir = createRunDir(dir, "oof-c1");
     const c2Dir = createRunDir(dir, "oof-c2");
 
     const h = createSessionHarness(dir);
     const { sent, events } = await h.beginTurn("launch oof");
-    h.launchDetached(
-      "wf-oof",
-      { async: true, workflow: "pipeline" },
-      {
-        mode: "workflow",
-        asyncDir: wfDir,
-        asyncId: "run-oof",
-      },
-    );
+    h.launchPipeline("wf-oof", wfRun);
     await h.endTurn(sent);
 
     for (const [childDir, text, stepIndex, childId, childRunId, writeParent] of [
@@ -780,40 +679,24 @@ describe("PiSession live subagent streaming", () => {
 
   it("emits async execution metadata once across poll, reconcile, and restore", async () => {
     const dir = tempDir();
-    const parDir = createRunDir(dir, "run-meta-once");
+    const parRun = createDetachedRun(dir, "parallel", "run-meta-once");
 
     const h = createSessionHarness(dir);
     const { sent, events } = await h.beginTurn("launch meta");
-    h.launchDetached(
-      "meta-1",
-      { async: true, tasks: [{ agent: "a", task: "one" }] },
-      {
-        mode: "parallel",
-        asyncDir: parDir,
-        asyncId: "run-meta-once",
-      },
-    );
+    h.launchDetached("meta-1", { async: true, tasks: [{ agent: "a", task: "one" }] }, parRun);
     await h.endTurn(sent);
 
-    writeStatusJson(parDir, {
-      runId: "run-meta-once",
-      sessionId: h.session.getState().sessionId,
-      mode: "parallel",
-      state: "running",
-      steps: [
-        {
-          childId: "task-1",
-          status: "running",
-          resolvedModel: { provider: "openai", model: "gpt-5.4" },
-          thinking: "high",
-        },
-      ],
-    });
+    writeRunningStatus(parRun, h.session, [
+      {
+        childId: "task-1",
+        status: "running",
+        resolvedModel: { provider: "openai", model: "gpt-5.4" },
+        thinking: "high",
+      },
+    ]);
 
     const modelProgress = (e: StreamEvent) =>
-      e.kind === "subagent_progress" &&
-      e.subagent?.taskId === "meta-1:0" &&
-      e.subagent.model === "openai/gpt-5.4";
+      bySubagent("meta-1:0", "subagent_progress")(e) && e.subagent?.model === "openai/gpt-5.4";
     await vi.waitFor(() => expect(events.some(modelProgress)).toBe(true));
     await h.session.reconcileAsyncRuns();
     expect(events.filter(modelProgress)).toHaveLength(1);
@@ -826,7 +709,7 @@ describe("PiSession live subagent streaming", () => {
 
     await h.session.dispose(500);
     const restored = h.restore(saved);
-    const resumedEvents = collectEvents(restored);
+    const resumedEvents = collectPiEvents(restored);
     await restored.reconcileAsyncRuns();
     expect(resumedEvents.filter((e) => e.kind === "subagent_progress")).toHaveLength(0);
   });
@@ -841,19 +724,10 @@ const workspaceCallbacks: WorkspaceCallbacks = {
 function makeLiveWorkspace(
   dir: string,
   identity: { id: string; name: string },
-  session: Pick<Parameters<HostRegistry["register"]>[0], "createSession" | "restoreSession">,
+  session: Pick<Host, "createSession" | "restoreSession">,
   callbacks: Partial<WorkspaceCallbacks> = {},
 ) {
-  const registry = new HostRegistry();
-  registry.register({
-    id: "local",
-    label: "Local",
-    type: "local",
-    connected: true,
-    getInfo: () => ({ id: "local", label: "Local", type: "local", connected: true }),
-    destroySession: () => Promise.resolve(),
-    ...session,
-  });
+  const registry = stubLocalRegistry("Local", session);
   const ws = new Workspace(identity.id, identity.name, "test", "local", dir, registry, {
     ...workspaceCallbacks,
     ...callbacks,
@@ -924,7 +798,8 @@ describe("Workspace persistence of Pi subagent live inner events", () => {
 
   it("preserves pre-restart async live events in Workspace when reconciled dead without paths", async () => {
     const dir = tempDir();
-    const asyncDir = createRunDir(dir, "run-restore-live");
+    const run = createDetachedRun(dir, "parallel", "run-restore-live");
+    const { asyncDir } = run;
 
     const h = createSessionHarness(dir);
     let activeSession = h.session;
@@ -945,7 +820,7 @@ describe("Workspace persistence of Pi subagent live inner events", () => {
     h.launchDetached(
       "async-keep",
       { async: true, tasks: [{ agent: "scout", task: "watch" }] },
-      { mode: "parallel", asyncDir, asyncId: "run-restore-live" },
+      run,
     );
     h.emit({ type: "agent_settled", aborted: false });
 
@@ -962,17 +837,10 @@ describe("Workspace persistence of Pi subagent live inner events", () => {
 
     // Dead PID + no sessionFile/transcriptPath
     const exited = spawnSync(process.execPath, ["-e", ""]);
-    writeStatusJson(asyncDir, {
-      runId: "run-restore-live",
-      sessionId: activeSession.getState().sessionId,
-      mode: "parallel",
-      state: "running",
-      pid: exited.pid,
-      steps: [{ childId: "task-1", status: "running" }],
-    });
+    writeRunningStatus(run, activeSession, [{ childId: "task-1", status: "running" }], exited.pid);
 
     const restoredWs = Workspace.fromState(savedWs, registry, workspaceCallbacks);
-    const restoredEvents = collectEvents(activeSession);
+    const restoredEvents = collectPiEvents(activeSession);
 
     await activeSession.reconcileAsyncRuns();
     const done = restoredEvents.find(bySubagent("async-keep:0", "subagent_done"));

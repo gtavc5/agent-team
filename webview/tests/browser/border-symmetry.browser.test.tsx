@@ -16,6 +16,8 @@ import {
   project as makeProject,
   workspace as makeWorkspace,
 } from "../helpers/fixtures";
+import "../../src/fonts/sarasa-mono-sc/regular/result.css";
+import "../../src/fonts/sarasa-mono-sc/bold/result.css";
 import "../../src/styles.css";
 
 const NOW = Date.UTC(2026, 10, 25, 12);
@@ -62,6 +64,17 @@ const panel = (fields: Partial<ComponentProps<typeof AgentsPanel>> = {}) => (
     {...fields}
   />
 );
+
+const bannerCases: [string, ComponentProps<typeof BannerItem>["ev"]][] = [
+  ["notice", { kind: "notice", content: "A plain notice" }],
+  ["list", { kind: "notice", level: "schedule", content: "Scheduled prompt\n\n- one\n- two" }],
+  ["list-only", { kind: "notice", content: "- one\n- two" }],
+  ["heading-only", { kind: "notice", content: "### Heading" }],
+  ["quote-only", { kind: "notice", content: "> quoted task" }],
+  ["code-only", { kind: "notice", content: "```ts\nconst answer = 42;\n```" }],
+  ["schedule", { kind: "notice", level: "schedule", content: "Scheduled prompt\n\n> quoted task" }],
+  ["compact", { kind: "compact", content: "Compacted context" }],
+];
 
 // Atomic controls and selected flow sections contribute their border box; other
 // text contributes a layout Range. This guard is not an audit of painted spacing.
@@ -214,42 +227,11 @@ it.each([
   render(
     <div style={{ width: "min(720px, 100vw)", padding: 20 }}>
       <div className="message-content">
-        <div id="audit-banner-notice">
-          <BannerItem ev={{ kind: "notice", content: "A plain notice" }} />
-        </div>
-        <div id="audit-banner-list">
-          <BannerItem
-            ev={{
-              kind: "notice",
-              level: "schedule",
-              content: "Scheduled prompt\n\n- one\n- two",
-            }}
-          />
-        </div>
-        <div id="audit-banner-list-only">
-          <BannerItem ev={{ kind: "notice", content: "- one\n- two" }} />
-        </div>
-        <div id="audit-banner-heading-only">
-          <BannerItem ev={{ kind: "notice", content: "### Heading" }} />
-        </div>
-        <div id="audit-banner-quote-only">
-          <BannerItem ev={{ kind: "notice", content: "> quoted task" }} />
-        </div>
-        <div id="audit-banner-code-only">
-          <BannerItem ev={{ kind: "notice", content: "```ts\nconst answer = 42;\n```" }} />
-        </div>
-        <div id="audit-banner-schedule">
-          <BannerItem
-            ev={{
-              kind: "notice",
-              level: "schedule",
-              content: "Scheduled prompt\n\n> quoted task",
-            }}
-          />
-        </div>
-        <div id="audit-banner-compact">
-          <BannerItem ev={{ kind: "compact", content: "Compacted context" }} />
-        </div>
+        {bannerCases.map(([id, ev]) => (
+          <div id={`audit-banner-${id}`} key={id}>
+            <BannerItem ev={ev} />
+          </div>
+        ))}
       </div>
       <div id="audit-archived-banner">
         <div className="archived-banner">
@@ -427,6 +409,7 @@ it.each([
   await expect
     .poll(() => document.querySelectorAll("#audit-stats .session-stats-turn").length)
     .toBe(4);
+  await document.fonts.ready;
   const statsTurns = document.querySelectorAll<HTMLElement>("#audit-stats .session-stats-turn");
   for (const index of [1, 2, 3])
     fireEvent.click(statsTurns[index].querySelector(":scope > summary")!);
@@ -549,6 +532,9 @@ it.each([390, 1280].flatMap((width) => ["light", "dark"].map((theme) => ({ width
         </div>
       );
       const { container, rerender } = render(view(true));
+      // Measure the application's glyphs, not the host's fallback font.
+      expect(await document.fonts.load('12px "Sarasa Mono SC"', "Stop")).not.toHaveLength(0);
+      await document.fonts.ready;
       for (const active of [true, false])
         for (const folded of [false, true]) {
           rerender(view(active, folded));
@@ -588,6 +574,7 @@ it.each([390, 1280].flatMap((width) => ["light", "dark"].map((theme) => ({ width
           }
         }
       rerender(view(true, false, true));
+      await document.fonts.ready;
       const card = container.querySelector<HTMLElement>(".ap-session")!;
       expect(
         footerImbalance(card, await inkBounds(card.querySelector(".ap-readonly")!)),
@@ -603,6 +590,7 @@ it.each([390, 1280].flatMap((width) => ["light", "dark"].map((theme) => ({ width
 it("rejects section and contour regressions hidden by outer-box and resting-label checks", async () => {
   await page.viewport(1280, 900);
   const { container } = render(panel());
+  await document.fonts.ready;
   const card = container.querySelector<HTMLElement>(".ap-session")!;
   const foot = card.querySelector<HTMLElement>("footer")!;
   const add = foot.querySelector<HTMLElement>(".ap-add")!;

@@ -209,8 +209,10 @@ it.skipIf(process.platform !== "darwin")(
   },
 );
 
+const installArgs = ["install", "--no-start", "--no-build", "--no-auth"];
+
 function install(os = "Linux") {
-  ok("yaat-service", ["install", "--no-start", "--no-build", "--no-auth"], { YAAT_SERVICE_OS: os });
+  ok("yaat-service", installArgs, { YAAT_SERVICE_OS: os });
 }
 
 function stubBundle() {
@@ -225,6 +227,10 @@ function stubBundle() {
       pins: process.env.YAAT_RUNTIME_PINS,
     }));`,
   );
+}
+
+function expectPins({ node, npm, pi }: ReturnType<typeof runtime>) {
+  expect(readFileSync(join(base, ".yaat-runtime-paths"), "utf8")).toBe(`${node}\n${npm}\n${pi}\n`);
 }
 
 function traces() {
@@ -285,7 +291,7 @@ describe.skipIf(process.platform === "win32")("yaat-service.sh and start-server.
       install(os);
       expect(traces()).toBe("nvm-pi\n--version\n");
       const pins = join(base, ".yaat-runtime-paths");
-      expect(readFileSync(pins, "utf8")).toBe(`${nvm.node}\n${nvm.npm}\n${nvm.pi}\n`);
+      expectPins(nvm);
       expect(readdirSync(base)).not.toContainEqual(
         expect.stringMatching(/^\.yaat-runtime-paths\./),
       );
@@ -306,12 +312,12 @@ describe.skipIf(process.platform === "win32")("yaat-service.sh and start-server.
         pins,
       });
       install(os);
-      expect(readFileSync(pins, "utf8")).toBe(`${nvm.node}\n${nvm.npm}\n${nvm.pi}\n`);
+      expectPins(nvm);
       ok("yaat-service", ["install", "--no-start", "--no-build"], {
         ...unrelated,
         YAAT_SERVICE_OS: os,
       });
-      expect(readFileSync(pins, "utf8")).toBe(`${other.node}\n${other.npm}\n${other.pi}\n`);
+      expectPins(other);
     },
   );
 
@@ -338,74 +344,62 @@ describe.skipIf(process.platform === "win32")("yaat-service.sh and start-server.
     );
   });
 
+  const missingLanguage = (name: string, toml: string) => ({ name, toml, expectReminder: true });
+  const configuredLanguage = (name: string, toml: string) => ({
+    name,
+    toml,
+    expectReminder: false,
+  });
   it.each([
-    {
-      name: "missing [user] section",
-      toml: "[server]\n[workspace]\narchive_after_days = 14\n",
-      expectReminder: true,
-    },
-    {
-      name: "commented out language and [user] header",
-      toml: '# [user]\n# language = "简体中文"\n[user]\n# language = "English"\nname = "You"\n',
-      expectReminder: true,
-    },
-    {
-      name: "whitespace-only language",
-      toml: '[user]\nlanguage = "   " # blank\n',
-      expectReminder: true,
-    },
-    {
-      name: "language in a separate section or subtable",
-      toml: '[other]\nlanguage = "English"\n[user]\nname = "You"\n[user.profile]\nlanguage = "English"\n',
-      expectReminder: true,
-    },
-    {
-      name: "multiline string containing [user] and language",
-      toml: '[workspace]\ndescription = """\n[user]\nlanguage = "English"\n"""\n',
-      expectReminder: true,
-    },
-    {
-      name: "escaped Unicode BOM whitespace-only language",
-      toml: '[user]\nlanguage = "\\uFEFF"\n',
-      expectReminder: true,
-    },
-    {
-      name: "language configured in [user] with inline comment and whitespace",
-      toml: '  [ user ] # user settings\n  language = "English" # chat language\n',
-      expectReminder: false,
-    },
-    {
-      name: "language configured via inline table",
-      toml: 'user = { language = "English" }\n',
-      expectReminder: false,
-    },
-    {
-      name: "language configured via multiline string",
-      toml: '[user]\nlanguage = """English"""\n',
-      expectReminder: false,
-    },
-    {
-      name: "language configured as top-level dotted key",
-      toml: "user.language = '简体中文' # chat language\n",
-      expectReminder: false,
-    },
+    missingLanguage("missing [user] section", "[server]\n[workspace]\narchive_after_days = 14\n"),
+    missingLanguage(
+      "commented out language and [user] header",
+      '# [user]\n# language = "简体中文"\n[user]\n# language = "English"\nname = "You"\n',
+    ),
+    missingLanguage("whitespace-only language", '[user]\nlanguage = "   " # blank\n'),
+    missingLanguage(
+      "language in a separate section or subtable",
+      '[other]\nlanguage = "English"\n[user]\nname = "You"\n[user.profile]\nlanguage = "English"\n',
+    ),
+    missingLanguage(
+      "multiline string containing [user] and language",
+      '[workspace]\ndescription = """\n[user]\nlanguage = "English"\n"""\n',
+    ),
+    missingLanguage(
+      "escaped Unicode BOM whitespace-only language",
+      '[user]\nlanguage = "\\uFEFF"\n',
+    ),
+    configuredLanguage(
+      "language configured in [user] with inline comment and whitespace",
+      '  [ user ] # user settings\n  language = "English" # chat language\n',
+    ),
+    configuredLanguage("language configured via inline table", 'user = { language = "English" }\n'),
+    configuredLanguage(
+      "language configured via multiline string",
+      '[user]\nlanguage = """English"""\n',
+    ),
+    configuredLanguage(
+      "language configured as top-level dotted key",
+      "user.language = '简体中文' # chat language\n",
+    ),
   ])(
     "reminds about missing [user].language on existing config during install ($name)",
     ({ toml, expectReminder }) => {
       mkdirSync(base, { recursive: true });
       const configPath = join(base, "config.toml");
       writeFileSync(configPath, toml);
-      const args = ["install", "--no-start", "--no-build", "--no-auth"];
-
-      const bashFallbackOutput = ok("yaat-service", args);
+      function checkReminder(output: string) {
+        if (expectReminder)
+          expect(output).toContain(`[note] [user].language is not set in ${configPath}`);
+        else expect(output).not.toContain("[user].language");
+      }
+      const bashFallbackOutput = ok("yaat-service", installArgs);
+      checkReminder(bashFallbackOutput);
       if (expectReminder) {
-        expect(bashFallbackOutput).toContain(`[note] [user].language is not set in ${configPath}`);
         expect(bashFallbackOutput).toContain("defaults to model choice");
         expect(bashFallbackOutput).toContain(
           "default to English unless you explicitly request another language for that content",
         );
-      } else {
-        expect(bashFallbackOutput).not.toContain("[user].language");
       }
 
       // Exercise the python3 tomllib inspection path when available.
@@ -419,12 +413,7 @@ describe.skipIf(process.platform === "win32")("yaat-service.sh and start-server.
         const pyDir = join(root, "pybin");
         mkdirSync(pyDir, { recursive: true });
         symlinkSync(systemPython, join(pyDir, "python3"));
-        const pyOutput = ok("yaat-service", args, { PATH: `${pyDir}:${bin}` });
-        if (expectReminder) {
-          expect(pyOutput).toContain(`[note] [user].language is not set in ${configPath}`);
-        } else {
-          expect(pyOutput).not.toContain("[user].language");
-        }
+        checkReminder(ok("yaat-service", installArgs, { PATH: `${pyDir}:${bin}` }));
       }
 
       // Exercise the @iarna/toml inspection path too.
@@ -432,12 +421,7 @@ describe.skipIf(process.platform === "win32")("yaat-service.sh and start-server.
       if (existsSync(tomlModule)) {
         mkdirSync(join(root, "node_modules/@iarna"), { recursive: true });
         symlinkSync(tomlModule, join(root, "node_modules/@iarna/toml"));
-        const tomlParserOutput = ok("yaat-service", args);
-        if (expectReminder) {
-          expect(tomlParserOutput).toContain(`[note] [user].language is not set in ${configPath}`);
-        } else {
-          expect(tomlParserOutput).not.toContain("[user].language");
-        }
+        checkReminder(ok("yaat-service", installArgs));
       }
     },
   );
@@ -490,8 +474,6 @@ describe.skipIf(process.platform === "win32")("yaat-service.sh and start-server.
 });
 
 describe.skipIf(process.platform === "win32")("runtime-paths.sh version managers", () => {
-  const installArgs = ["install", "--no-start", "--no-build", "--no-auth"];
-
   it.each(["directory", "files"])(
     "pins fnm's version bin instead of multishell %s links",
     (links) => {
@@ -513,8 +495,7 @@ describe.skipIf(process.platform === "win32")("runtime-paths.sh version managers
         installArgs,
         links === "files" ? { ...active, YAAT_NODE_BIN: join(shellBin, "node") } : active,
       );
-      const pins = readFileSync(join(base, ".yaat-runtime-paths"), "utf8");
-      expect(pins).toBe(`${fnm.node}\n${fnm.npm}\n${fnm.pi}\n`);
+      expectPins(fnm);
       rmSync(multishell, { recursive: true });
       stubBundle();
       const actual: unknown = JSON.parse(ok("start-server", [], undefined, home));
@@ -577,9 +558,7 @@ esac`,
     writeFileSync(trace, "");
 
     ok("yaat-service", installArgs, active, home);
-    expect(readFileSync(join(base, ".yaat-runtime-paths"), "utf8")).toBe(
-      `${mise.node}\n${npm}\n${pi}\n`,
-    );
+    expectPins({ node: mise.node, npm, pi });
     const installTrace = `${root}:node\n${root}:npm\n${root}:pi\n--version\n`;
     expect(traces()).toBe(installTrace);
     stubBundle();
@@ -594,9 +573,7 @@ esac`,
     const shim = executable(shims, "node", 'printf "%s\\n" shim >> "$TRACE"; echo v26.9.0');
     executable(bin, "mise", `echo ${shellQuote(shim)}`);
     ok("yaat-service", installArgs, { PATH: `${shims}:${bin}` });
-    expect(readFileSync(join(base, ".yaat-runtime-paths"), "utf8")).toBe(
-      `${nvm.node}\n${nvm.npm}\n${nvm.pi}\n`,
-    );
+    expectPins(nvm);
     expect(traces()).not.toContain("shim");
   });
 
@@ -609,23 +586,14 @@ esac`,
     expect(ok("setup-prereqs", ["--check"])).toContain(installed.node);
     expect(existsSync(trace)).toBe(false);
     ok("yaat-service", installArgs);
-    expect(readFileSync(join(base, ".yaat-runtime-paths"), "utf8")).toBe(
-      `${installed.node}\n${installed.npm}\n${installed.pi}\n`,
-    );
+    expectPins(installed);
   });
 });
 
 describe.skipIf(process.platform === "win32")("yaat-service.sh install-deps", () => {
   it("uses the requested instance pins instead of the caller's runtime without changing the instance", () => {
     const instance = join(home, "installed instance");
-    ok("yaat-service", [
-      "install",
-      "--no-start",
-      "--no-build",
-      "--no-auth",
-      "--base-dir",
-      instance,
-    ]);
+    ok("yaat-service", [...installArgs, "--base-dir", instance]);
     const pinsPath = join(instance, ".yaat-runtime-paths");
     const configPath = join(instance, "config.toml");
     const pins = readFileSync(pinsPath, "utf8");

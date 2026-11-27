@@ -4,6 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readLifecycle } from "../../src/usage/lifecycle";
+import { emptyUsage } from "./fakes";
 import { codexFields, withId } from "./fixtures/codex-wire";
 import { CodexSession } from "../../src/session/codex";
 import type { RpcMessage, ThreadItem, Transport, UserInput } from "../../src/session/codex-rpc";
@@ -201,14 +202,7 @@ function restoreSeedThread(sessionId: string) {
   const session = CodexSession.fromState({
     sessionId,
     config: { cwd: "/tmp", backend: "codex", model: "gpt-6-astra" },
-    usage: {
-      input_tokens: 0,
-      output_tokens: 0,
-      cache_read_tokens: 0,
-      cache_creation_tokens: 0,
-      turns: 0,
-      duration_ms: 0,
-    },
+    usage: { ...emptyUsage },
   });
   return { session, events: capture(session, "event") };
 }
@@ -775,39 +769,25 @@ describe("codex app-server session", () => {
       willRetry: true,
       error: { message: "stream disconnected" },
     });
+    const primary = { usedPercent: 40, windowDurationMins: 300, resetsAt: 100 };
+    const secondary = { usedPercent: 100, windowDurationMins: 10080, resetsAt: 900 };
     server.notify("account/rateLimits/updated", {
-      rateLimits: {
-        limitId: "codex",
-        primary: { usedPercent: 40, windowDurationMins: 300, resetsAt: 100 },
-        secondary: null,
-        planType: "pro",
-      },
+      rateLimits: { limitId: "codex", primary: { ...primary }, secondary: null, planType: "pro" },
     });
     // Sparse: the primary window stands.
-    server.notify("account/rateLimits/updated", {
-      rateLimits: {
-        limitId: "codex",
-        primary: null,
-        secondary: { usedPercent: 100, windowDurationMins: 10080, resetsAt: 900 },
-        planType: null,
-      },
-    });
+    const delta = { limitId: "codex", primary: null, secondary, planType: null };
+    server.notify("account/rateLimits/updated", { rateLimits: structuredClone(delta) });
     server.completeTurn("failed", usageLimit);
     expect(events.map((e) => e.kind)).toEqual(["retry", "error"]);
     expect(events[1].content).toMatch(/^Usage limit reached \(seven-day\)\. Resets at /);
     expect(limits).toEqual([{ rateLimitType: "seven_day", resetsAt: 900 }]);
     expect(quota.at(-1)).toEqual({
       limitId: "codex",
-      primary: { usedPercent: 40, windowDurationMins: 300, resetsAt: 100 },
-      secondary: { usedPercent: 100, windowDurationMins: 10080, resetsAt: 900 },
+      primary,
+      secondary,
       planType: "pro",
     });
-    expect(sparse.at(-1)).toEqual({
-      limitId: "codex",
-      primary: null,
-      secondary: { usedPercent: 100, windowDurationMins: 10080, resetsAt: 900 },
-      planType: null,
-    });
+    expect(sparse.at(-1)).toEqual(delta);
     expect(await session.getUsageInfo()).toEqual({
       rate_limits: {
         five_hour: { utilization: 40, resets_at: new Date(100_000).toISOString() },
@@ -1374,16 +1354,6 @@ describe("codex steering through the workspace", () => {
     expect(turnInputTexts()).toEqual(["first", "second"]);
   });
 
-  it("tells another session its message went into the running turn", async () => {
-    const ws = await startWorkspace();
-    const from = { workspaceId: "lead", name: "lead", role: "lead" as const };
-    expect(ws.deliver("note", from, "[From the project lead] note")).toBe("steered");
-    await flush();
-    expect(server.sent("turn/steer")[0]).toMatchObject({
-      input: [{ type: "text", text: "[From the project lead] note", text_elements: [] }],
-    });
-  });
-
   it("stops a turn by interrupt and runs the steered message it never read after it", async () => {
     const ws = await startWorkspace();
     const [id] = ws.agents.keys();
@@ -1492,8 +1462,11 @@ describe("codex steering through the workspace", () => {
     const ws = await startWorkspace();
     const [entry] = ws.agents.values();
     const from = { workspaceId: "lead", name: "lead", role: "lead" as const };
-    ws.deliver("note", from, "[From the project lead] note");
+    expect(ws.deliver("note", from, "[From the project lead] note")).toBe("steered");
     await flush();
+    expect(server.sent("turn/steer")[0]).toMatchObject({
+      input: [{ type: "text", text: "[From the project lead] note", text_elements: [] }],
+    });
     const note = ws.messages.find((m) => m.content === "note")!;
     readPromptAndSteer(note.id);
     expect(entry.delivered?.id).toBe(note.id);

@@ -1,8 +1,10 @@
+import { deferred } from "./helpers/async";
 import { describe, it, expect, vi } from "vitest";
 import { Workspace, WorkspaceCallbacks } from "../../src/workspace/workspace";
 import { HostRegistry } from "../../src/session/host";
 import { StreamEvent } from "../../src/session/types";
 import { FakeHost, FakeSession } from "./fakes";
+import { endSessionTurn } from "./helpers/project-scenarios";
 
 function fakeRegistry(host = new FakeHost()) {
   const registry = new HostRegistry();
@@ -41,10 +43,7 @@ function makeWorkspace(
   const session = host.lastSession!;
   const emit = (e: Partial<StreamEvent>) => session.emit("event", e);
   const agentMsgs = () => ws.messages.filter((m) => m.kind === "agent");
-  const finishTurn = () => {
-    session.isRunning = false;
-    emit({ kind: "result", content: "" });
-  };
+  const finishTurn = () => endSessionTurn(session);
   return { ws, emit, done, log, agentMsgs, agentInfo, session, host, finishTurn, registry };
 }
 
@@ -53,6 +52,17 @@ const subagentStart = (taskId: string): StreamEvent => ({
   content: "desc",
   toolUseId: `tool-${taskId}`,
   subagent: { taskId, description: "desc", status: "running", events: [] },
+});
+
+const subagentDone = (
+  taskId: string,
+  description: string,
+  status: "completed" | "stopped",
+  summary?: string,
+): StreamEvent => ({
+  kind: "subagent_done",
+  content: "",
+  subagent: { taskId, description, status, ...(summary !== undefined && { summary }) },
 });
 
 const subagentProgress = (taskId: string, innerEvent: StreamEvent): StreamEvent => ({
@@ -164,24 +174,16 @@ describe("Workspace event aggregation", () => {
     ]);
   });
 
-  it("pairs a tool_result onto its tool_use event", () => {
-    const { emit, agentMsgs } = makeWorkspace();
-    emit({ kind: "tool_use", content: "Read /a", toolUseId: "t1" });
-    emit({ kind: "tool_result", content: "file contents", toolUseId: "t1" });
-
-    const events = agentMsgs()[0].events!;
-    expect(events).toHaveLength(1);
-    expect(events[0].kind).toBe("tool_use");
-    expect(events[0].toolResult).toBe("file contents");
-  });
-
   it("marks a tool_use whose result was a failure", () => {
     const { emit, agentMsgs } = makeWorkspace();
     emit({ kind: "tool_use", content: "**start_session** x", toolUseId: "t1" });
     emit({ kind: "tool_result", content: "Not a directory", toolUseId: "t1", isError: true });
     emit({ kind: "tool_use", content: "Read /a", toolUseId: "t2" });
     emit({ kind: "tool_result", content: "body", toolUseId: "t2" });
-    expect(agentMsgs()[0].events!.map((e) => e.toolResultIsError)).toEqual([true, undefined]);
+    expect(agentMsgs()[0].events!.map((e) => [e.kind, e.toolResult, e.toolResultIsError])).toEqual([
+      ["tool_use", "Not a directory", true],
+      ["tool_use", "body", undefined],
+    ]);
   });
 
   it("merges the subagent lifecycle onto the start event", () => {
@@ -193,11 +195,7 @@ describe("Workspace event aggregation", () => {
     emit(
       subagentProgress("task-1", { kind: "tool_result", content: "matches", toolUseId: "inner-1" }),
     );
-    emit({
-      kind: "subagent_done",
-      content: "",
-      subagent: { taskId: "task-1", description: "", status: "completed", summary: "found it" },
-    });
+    emit(subagentDone("task-1", "", "completed", "found it"));
 
     const events = agentMsgs()[0].events!;
     const start = events.find((e) => e.kind === "subagent_start")!;
@@ -238,32 +236,13 @@ describe("Workspace event aggregation", () => {
     expect(done).toHaveLength(1);
 
     // Subagent finishes after the turn was finalized.
-    emit({
-      kind: "subagent_done",
-      content: "",
-      subagent: { taskId: "task-1", description: "", status: "completed", summary: "late" },
-    });
+    emit(subagentDone("task-1", "", "completed", "late"));
 
     // No new agent message bubble was created for the late event.
     expect(agentMsgs()).toHaveLength(1);
     const start = agentMsgs()[0].events!.find((e) => e.kind === "subagent_start")!;
     expect(start.subagent?.status).toBe("completed");
     expect(start.subagent?.summary).toBe("late");
-  });
-
-  it("records the account an agent was created with", () => {
-    const host = new FakeHost();
-    const registry = new HostRegistry();
-    registry.register(host);
-    const ws = new Workspace("ws-acct", "t", "p", "local", "/tmp", registry, {
-      onNewMessage: () => {},
-      onStreamEvent: () => {},
-      onMessageDone: () => {},
-    });
-    const info = ws.addAgent("B", "gpt-5.6-terra", "🤖", "#888", {}, "work");
-    expect(info.account).toBe("work");
-    // Persisted state keeps the account label.
-    expect(ws.getState().agents[0].account).toBe("work");
   });
 
   it("cancelSubagent delegates to the owning session's stopTask", async () => {
@@ -434,32 +413,35 @@ describe("rate-limit retry mechanics", () => {
 });
 
 describe("silent-turn diagnostics", () => {
-  it("renders a diagnostic instead of an empty bubble when a turn produces nothing", async () => {
-    const { ws, emit, agentMsgs } = makeWorkspace();
+  async function helloTurn() {
+    const { emit, ws, agentMsgs } = makeWorkspace();
     await ws.sendMessage("hello");
-    // The turn dies without any event (network drop / CLI crash), then ends.
-    emit({ kind: "result", content: "" });
+    return (...events: StreamEvent[]) => {
+      for (const event of events) emit(event);
+      emit({ kind: "result", content: "" });
+      return agentMsgs()[0];
+    };
+  }
 
-    const msg = agentMsgs()[0];
+  it("renders a diagnostic instead of an empty bubble when a turn produces nothing", async () => {
+    // The turn dies without any event (network drop / CLI crash), then ends.
+    const reply = await helloTurn();
+    const msg = reply();
     expect(msg.status).toBe("done");
     expect(msg.content).toContain("no output");
   });
 
   it("leaves real replies untouched", async () => {
-    const { ws, emit, agentMsgs } = makeWorkspace();
-    await ws.sendMessage("hello");
-    emit({ kind: "text_delta", content: "real answer" });
-    emit({ kind: "result", content: "" });
-    expect(agentMsgs()[0].content).toBe("real answer");
+    const reply = await helloTurn();
+    const msg = reply({ kind: "text_delta", content: "real answer" });
+    expect(msg.content).toBe("real answer");
   });
 
   it("keeps tool-only turns silent-but-visible (events present, no diagnostic)", async () => {
-    const { ws, emit, agentMsgs } = makeWorkspace();
-    await ws.sendMessage("hello");
-    emit({ kind: "tool_use", content: "Bash ls", toolUseId: "t1" });
-    emit({ kind: "result", content: "" });
-    expect(agentMsgs()[0].content).toBe("");
-    expect(agentMsgs()[0].events).toHaveLength(1);
+    const reply = await helloTurn();
+    const msg = reply({ kind: "tool_use", content: "Bash ls", toolUseId: "t1" });
+    expect(msg.content).toBe("");
+    expect(msg.events).toHaveLength(1);
   });
 });
 
@@ -543,10 +525,15 @@ describe("banners, retries and activity", () => {
 
   it("restores the pinned account of a persisted agent", () => {
     const { ws } = makeWorkspace();
+    const agent = ws.addAgent("B", "gpt-5.6-terra", "🤖", "#888", {}, "work");
+    expect(agent.account).toBe("work");
     const state = ws.getState();
-    state.agents[0].account = "work";
-    const restored = restoreWorkspace(state);
-    expect(restored.getInfo(false).agents[0].account).toBe("work");
+    expect(state.agents.find((a) => a.id === agent.id)?.account).toBe("work");
+    expect(
+      restoreWorkspace(state)
+        .getInfo(false)
+        .agents.find((a) => a.id === agent.id)?.account,
+    ).toBe("work");
   });
 });
 
@@ -655,6 +642,15 @@ describe("effort on the wire", () => {
   });
 });
 
+function emitContextResult(session: FakeSession, context: StreamEvent["context"]) {
+  session.emit("event", { kind: "result", content: "", context });
+}
+
+function expectNoContext(agent: { context?: StreamEvent["context"] }) {
+  expect(agent.context).toBeUndefined();
+  expect(agent).not.toHaveProperty("context");
+}
+
 describe("per-message effort and context", () => {
   it("stamps the effort on new agent messages and the context on completion", async () => {
     const patches: unknown[] = [];
@@ -667,11 +663,7 @@ describe("per-message effort and context", () => {
     );
     await ws.sendMessage("hi");
     session.emit("event", { kind: "text_delta", content: "yo" });
-    session.emit("event", {
-      kind: "result",
-      content: "",
-      context: { tokens: 42000, window: 200000 },
-    });
+    emitContextResult(session, { tokens: 42000, window: 200000 });
     const m = ws.messages.filter((x) => x.kind === "agent")[0];
     expect(m.effort).toBe("xhigh");
     expect(m.context).toEqual({ tokens: 42000, window: 200000 });
@@ -688,9 +680,7 @@ describe("per-message effort and context", () => {
 
   it("distinguishes absent fresh and unloaded context from explicit unknown occupancy", async () => {
     const { ws, emit, session } = makeWorkspace();
-    const fresh = ws.getInfo(false).agents[0];
-    expect(fresh.context).toBeUndefined();
-    expect(fresh).not.toHaveProperty("context");
+    expectNoContext(ws.getInfo(false).agents[0]);
 
     await ws.sendMessage("hi");
     emit({ kind: "result", content: "", context: null });
@@ -699,16 +689,12 @@ describe("per-message effort and context", () => {
 
     // Browsing an archived history loads it but must not expose occupancy.
     ws.archivedAt = 1;
-    const archived = ws.getInfo(false).agents[0];
-    expect(archived.context).toBeUndefined();
-    expect(archived).not.toHaveProperty("context");
+    expectNoContext(ws.getInfo(false).agents[0]);
     ws.archivedAt = null;
     expect(ws.getInfo(false).agents[0].context).toBeNull();
 
     ws.unloadMessages();
-    const unloaded = ws.getInfo(false).agents[0];
-    expect(unloaded.context).toBeUndefined();
-    expect(unloaded).not.toHaveProperty("context");
+    expectNoContext(ws.getInfo(false).agents[0]);
   });
 });
 
@@ -763,17 +749,15 @@ describe("fast mode and goal commands", () => {
     expect(lastReply(ws).content).toContain("does not support fast mode");
     expect(session.sent).toEqual([]);
   });
-
-  it("/goal is disabled without sending or changing session state", async () => {
-    const { ws, session } = makeWorkspace("gpt-6-astra");
-    await ws.sendMessage("/goal make the tests green");
-    expect(lastReply(ws).content).toContain("/goal is disabled");
-    expect(session.sent).toEqual([]);
-    expect(session.getState().config.goal).toBeUndefined();
-  });
 });
 
 describe("events between turns and late results", () => {
+  function idleWorkspace() {
+    const fixture = makeWorkspace();
+    fixture.session.isRunning = false;
+    return fixture;
+  }
+
   const seedStreamingReply = (ws: Workspace, agentId: string, content: string) =>
     ws.setMessages([
       {
@@ -788,8 +772,7 @@ describe("events between turns and late results", () => {
     ]);
 
   it("turns a banner that arrives while idle into a system line, not a streaming bubble", () => {
-    const { ws, emit, session } = makeWorkspace();
-    session.isRunning = false;
+    const { ws, emit } = idleWorkspace();
     emit({ kind: "notice", level: "notice", content: "Session compacted" });
     const last = ws.messages[ws.messages.length - 1];
     expect(last.kind).toBe("system");
@@ -799,19 +782,13 @@ describe("events between turns and late results", () => {
   });
 
   it("drops a card update whose card is in no loaded message while nothing runs", () => {
-    const { ws, emit, session } = makeWorkspace();
-    session.isRunning = false;
-    emit({
-      kind: "subagent_done",
-      content: "",
-      subagent: { taskId: "gone", description: "", status: "stopped" },
-    });
+    const { ws, emit } = idleWorkspace();
+    emit(subagentDone("gone", "", "stopped"));
     expect(ws.messages.some((m) => m.kind === "agent")).toBe(false);
   });
 
   it("gives a card that starts while nothing runs a finished reply its updates still reach", () => {
-    const { ws, emit, session, agentMsgs, log } = makeWorkspace();
-    session.isRunning = false;
+    const { ws, emit, agentMsgs, log } = idleWorkspace();
     log.length = 0;
     emit(subagentStart("bg-1"));
     expect(agentMsgs()).toHaveLength(1);
@@ -823,11 +800,7 @@ describe("events between turns and late results", () => {
       `done ${reply.id} done`,
     ]);
     expect(ws.isIdle).toBe(true);
-    emit({
-      kind: "subagent_done",
-      content: "",
-      subagent: { taskId: "bg-1", description: "", status: "completed", summary: "ok" },
-    });
+    emit(subagentDone("bg-1", "", "completed", "ok"));
     expect(agentMsgs()).toHaveLength(1);
     expect(reply.events![0].subagent).toMatchObject({ status: "completed", summary: "ok" });
   });
@@ -844,15 +817,13 @@ describe("events between turns and late results", () => {
   });
 
   it("drops a tool result whose call is in no loaded message while nothing runs", () => {
-    const { ws, emit, session } = makeWorkspace();
-    session.isRunning = false;
+    const { ws, emit } = idleWorkspace();
     emit({ kind: "tool_result", content: "late", toolUseId: "unknown" });
     expect(ws.messages.some((m) => m.kind === "agent")).toBe(false);
   });
 
   it("finishes a reply still streaming before a new prompt takes its place", async () => {
-    const { ws, emit, session, agentMsgs, done, log } = makeWorkspace();
-    session.isRunning = false;
+    const { ws, emit, agentMsgs, done, log } = idleWorkspace();
     emit({ kind: "text_delta", content: "stray" });
     const stray = agentMsgs()[0];
     expect(stray.status).toBe("streaming");
@@ -1033,18 +1004,6 @@ describe("interrupting a workspace", () => {
     expect(abort).toHaveBeenCalled();
   });
 
-  it("forgets the context figure when the context is cleared", async () => {
-    const { ws, emit, agentInfo, session } = makeWorkspace();
-    await ws.sendMessage("hi");
-    emit({ kind: "result", content: "", context: { tokens: 42000, window: 200000 } });
-    session.isRunning = false;
-    const entry = ws.agents.get(agentInfo.id)!;
-    expect(ws.agentInfo(entry).context).toEqual({ tokens: 42000, window: 200000 });
-    expect(ws.clearContext(agentInfo.id)).toBe(true);
-    expect(ws.agentInfo(entry).context).toBeUndefined();
-    expect(ws.agentInfo(entry)).not.toHaveProperty("context");
-  });
-
   it("omits context on clearContext, and refuses while running", async () => {
     const updates: Array<{ context: unknown; hasContext: boolean; state: unknown; busy: unknown }> =
       [];
@@ -1058,11 +1017,7 @@ describe("interrupting a workspace", () => {
         }),
     });
     await ws.sendMessage("hi");
-    session.emit("event", {
-      kind: "result",
-      content: "",
-      context: { tokens: 96_000, window: 1_000_000 },
-    });
+    emitContextResult(session, { tokens: 96_000, window: 1_000_000 });
     session.isRunning = false;
 
     // Refuses while actively running; neither memory nor subscribers clear context.
@@ -1078,15 +1033,12 @@ describe("interrupting a workspace", () => {
     expect(updates).toEqual([
       { context: undefined, hasContext: false, state: "idle", busy: false },
     ]);
+    expectNoContext(ws.agentInfo(ws.agents.get(agentInfo.id)!));
     expect(ws.getInfo(false).agents[0].context).toBeUndefined();
 
     // Also omits context when cleared while waiting (non-running).
     await ws.sendMessage("again");
-    session.emit("event", {
-      kind: "result",
-      content: "",
-      context: { tokens: 12_000, window: 1_000_000 },
-    });
+    emitContextResult(session, { tokens: 12_000, window: 1_000_000 });
     session.isRunning = false;
     session.emit("runState", "waiting");
     updates.length = 0;
@@ -1102,37 +1054,28 @@ describe("interrupting a workspace", () => {
     const other = ws.addAgent("B", "gpt-5.6-terra", "B", "#999", { backend: "codex" });
     const otherSession = host.lastSession!;
     await ws.sendMessage("first", agentInfo.id);
-    let resolveStats!: (context: { tokens: number; window: number }) => void;
-    const stats = new Promise<{ tokens: number; window: number }>((resolve) => {
-      resolveStats = resolve;
-    });
-    session.emit("event", { kind: "result", content: "", context: null }, stats);
+    const stats = deferred<{ tokens: number; window: number }>();
+    session.emit("event", { kind: "result", content: "", context: null }, stats.promise);
     session.isRunning = false;
     const clearedReply = ws.messages.find((m) => m.kind === "agent" && m.agentId === agentInfo.id)!;
 
     await ws.sendMessage("second", other.id);
-    otherSession.emit("event", {
-      kind: "result",
-      content: "",
-      context: { tokens: 12_000, window: 200_000 },
-    });
+    emitContextResult(otherSession, { tokens: 12_000, window: 200_000 });
     otherSession.isRunning = false;
     expect(ws.clearContext(agentInfo.id)).toBe(true);
 
-    resolveStats({ tokens: 42_000, window: 200_000 });
+    stats.resolve({ tokens: 42_000, window: 200_000 });
     await vi.waitFor(() =>
       expect(clearedReply.context).toEqual({ tokens: 42_000, window: 200_000 }),
     );
     const live = Object.fromEntries(ws.getInfo(false).agents.map((a) => [a.id, a]));
-    expect(live[agentInfo.id].context).toBeUndefined();
-    expect(live[agentInfo.id]).not.toHaveProperty("context");
+    expectNoContext(live[agentInfo.id]);
     expect(live[other.id].context).toEqual({ tokens: 12_000, window: 200_000 });
     expect(ws.messages.at(-1)).not.toHaveProperty("context");
 
     const restored = restoreWorkspace(ws.getState());
     const fresh = Object.fromEntries(restored.getInfo(false).agents.map((a) => [a.id, a]));
-    expect(fresh[agentInfo.id].context).toBeUndefined();
-    expect(fresh[agentInfo.id]).not.toHaveProperty("context");
+    expectNoContext(fresh[agentInfo.id]);
     expect(fresh[other.id].context).toEqual({ tokens: 12_000, window: 200_000 });
   });
 
@@ -1148,9 +1091,7 @@ describe("interrupting a workspace", () => {
     const legacyClear = state.messages!.find((m) => m.content.includes("context cleared"))!;
     legacyClear.context = null;
     const restored = restoreWorkspace(state);
-    const fresh = restored.getInfo(false).agents[0];
-    expect(fresh.context).toBeUndefined();
-    expect(fresh).not.toHaveProperty("context");
+    expectNoContext(restored.getInfo(false).agents[0]);
 
     await restored.sendMessage("/context", agentInfo.id);
     expect(restored.getMessages().at(-1)?.content).toContain("**Occupancy:** Empty");

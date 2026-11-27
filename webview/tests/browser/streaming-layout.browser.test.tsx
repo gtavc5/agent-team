@@ -15,6 +15,7 @@ import "../../src/styles.css";
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+  delete document.documentElement.dataset.theme;
 });
 
 const rect = (el: Element) => el.getBoundingClientRect();
@@ -278,45 +279,40 @@ it.each([
 ] as const)(
   "reads the same thinking while streaming and after reopen at %ipx (%s)",
   async (width, theme) => {
-    await page.viewport(width, 800);
     await loadMath();
-    document.documentElement.dataset.theme = theme;
-    try {
-      const now = Date.now();
-      const initial = streaming("sample", now);
-      const command = String.raw`find . \( -name '*.ts' \)`;
-      const argument = "/tmp/_test_/*.ts";
-      const tail = String.raw` and ${argument}, $O(n \log n)$, then *read this*.`;
-      const view = (msg: Message) => <MessageItem msg={msg} agents={[]} />;
-      let msg = applyEventsToMessage(initial, [
-        { kind: "thinking_delta", content: command, startedAt: now },
-      ]);
-      const live = render(view(msg));
-      const expand = (dom: ReturnType<typeof render>) =>
-        fireEvent.click(dom.getByRole("button", { name: "Expand steps" }));
-      expand(live);
-      msg = applyEventsToMessage(msg, [{ kind: "thinking_delta", content: tail, startedAt: now }]);
-      live.rerender(view(msg));
-      const read = (container: HTMLElement) => {
-        const body = container.querySelector<HTMLElement>(".event-thinking .event-content")!;
-        expect(body.innerText).toContain(`${command} and ${argument}`);
-        expect(body.querySelector("em")?.textContent).toBe("read this");
-        expect(body.querySelectorAll(".katex")).toHaveLength(1);
-        expect(body.querySelector(".katex-display, .katex-error, pre, code")).toBeNull();
-        expect(rect(body).height).toBeGreaterThan(0);
-        return body.innerHTML;
-      };
-      const visible = read(live.container);
-      const done = applyEventsToMessage(msg, [
-        { kind: "thinking", content: command + tail, durationMs: 1 },
-      ]);
-      live.unmount();
-      const reopened = render(view({ ...withoutLiveTiming(done), status: "done" }));
-      expand(reopened);
-      expect(read(reopened.container)).toBe(visible);
-    } finally {
-      delete document.documentElement.dataset.theme;
-    }
+    await themedViewport(width, 800, theme);
+    const now = Date.now();
+    const initial = streaming("sample", now);
+    const command = String.raw`find . \( -name '*.ts' \)`;
+    const argument = "/tmp/_test_/*.ts";
+    const tail = String.raw` and ${argument}, $O(n \log n)$, then *read this*.`;
+    const view = (msg: Message) => <MessageItem msg={msg} agents={[]} />;
+    let msg = applyEventsToMessage(initial, [
+      { kind: "thinking_delta", content: command, startedAt: now },
+    ]);
+    const live = render(view(msg));
+    const expand = (dom: ReturnType<typeof render>) =>
+      fireEvent.click(dom.getByRole("button", { name: "Expand steps" }));
+    expand(live);
+    msg = applyEventsToMessage(msg, [{ kind: "thinking_delta", content: tail, startedAt: now }]);
+    live.rerender(view(msg));
+    const read = (container: HTMLElement) => {
+      const body = container.querySelector<HTMLElement>(".event-thinking .event-content")!;
+      expect(body.innerText).toContain(`${command} and ${argument}`);
+      expect(body.querySelector("em")?.textContent).toBe("read this");
+      expect(body.querySelectorAll(".katex")).toHaveLength(1);
+      expect(body.querySelector(".katex-display, .katex-error, pre, code")).toBeNull();
+      expect(rect(body).height).toBeGreaterThan(0);
+      return body.innerHTML;
+    };
+    const visible = read(live.container);
+    const done = applyEventsToMessage(msg, [
+      { kind: "thinking", content: command + tail, durationMs: 1 },
+    ]);
+    live.unmount();
+    const reopened = render(view({ ...withoutLiveTiming(done), status: "done" }));
+    expand(reopened);
+    expect(read(reopened.container)).toBe(visible);
   },
 );
 
@@ -373,42 +369,38 @@ it.each([
       },
     ];
 
-    try {
-      for (const scenario of cases) {
-        const msg = streaming(`m-${scenario.name.replace(/\s+/g, "-")}`, now - 10_000, {
-          events: scenario.events,
-          liveThinking: "Evaluating next step.",
-          liveThinkingSince: now - 4_000,
-        });
-        const { container, unmount } = render(inTranscript(msg));
-        await document.fonts.ready;
+    for (const scenario of cases) {
+      const msg = streaming(`m-${scenario.name.replace(/\s+/g, "-")}`, now - 10_000, {
+        events: scenario.events,
+        liveThinking: "Evaluating next step.",
+        liveThinkingSince: now - 4_000,
+      });
+      const { container, unmount } = render(inTranscript(msg));
+      await document.fonts.ready;
 
-        const header = container.querySelector<HTMLElement>(".step-header")!;
-        const chip = header.querySelector<HTMLElement>(".chip-live")!;
-        expect(chip, scenario.name).not.toBeNull();
-        expect(chip.textContent, scenario.name).toBe("Thinking · 4s");
-        expect(container.querySelector(".turn-footer"), scenario.name).toBeNull();
-        expect(rect(chip).right, scenario.name).toBeLessThanOrEqual(rect(header).right + 0.5);
-        expect(document.documentElement.scrollWidth, scenario.name).toBeLessThanOrEqual(width);
+      const header = container.querySelector<HTMLElement>(".step-header")!;
+      const chip = header.querySelector<HTMLElement>(".chip-live")!;
+      expect(chip, scenario.name).not.toBeNull();
+      expect(chip.textContent, scenario.name).toBe("Thinking · 4s");
+      expect(container.querySelector(".turn-footer"), scenario.name).toBeNull();
+      expect(rect(chip).right, scenario.name).toBeLessThanOrEqual(rect(header).right + 0.5);
+      expect(document.documentElement.scrollWidth, scenario.name).toBeLessThanOrEqual(width);
 
-        if (scenario.expectSummary) {
-          const summary = header.querySelector<HTMLElement>(".step-summary")!;
-          expect(summary.textContent, scenario.name).toBe(scenario.expectSummary);
-          expect(rect(summary).right, scenario.name).toBeLessThanOrEqual(rect(chip).left);
-        }
-
-        // Expanding live thinking sits directly under .events-list without an 18px empty .event-row gap.
-        fireEvent.click(header);
-        const liveEvent = container.querySelector<HTMLElement>(".live-thinking")!;
-        const liveBody = container.querySelector<HTMLElement>(".live-thinking > .event-content")!;
-        expect(liveEvent.querySelector(".event-row"), scenario.name).toBeNull();
-        expect(rect(liveBody).top - rect(liveEvent).top, scenario.name).toBeLessThanOrEqual(4);
-        expect(container.querySelector(".turn-footer"), scenario.name).toBeNull();
-
-        unmount();
+      if (scenario.expectSummary) {
+        const summary = header.querySelector<HTMLElement>(".step-summary")!;
+        expect(summary.textContent, scenario.name).toBe(scenario.expectSummary);
+        expect(rect(summary).right, scenario.name).toBeLessThanOrEqual(rect(chip).left);
       }
-    } finally {
-      delete document.documentElement.dataset.theme;
+
+      // Expanding live thinking sits directly under .events-list without an 18px empty .event-row gap.
+      fireEvent.click(header);
+      const liveEvent = container.querySelector<HTMLElement>(".live-thinking")!;
+      const liveBody = container.querySelector<HTMLElement>(".live-thinking > .event-content")!;
+      expect(liveEvent.querySelector(".event-row"), scenario.name).toBeNull();
+      expect(rect(liveBody).top - rect(liveEvent).top, scenario.name).toBeLessThanOrEqual(4);
+      expect(container.querySelector(".turn-footer"), scenario.name).toBeNull();
+
+      unmount();
     }
   },
 );

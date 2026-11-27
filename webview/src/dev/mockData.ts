@@ -3,8 +3,10 @@ import type {
   SystemStatus,
   AgentPreset,
   ModelOption,
+  Message,
   Objective,
   Project,
+  StreamEvent,
 } from "../state/useServer";
 
 const MOCK_AGENTS = [
@@ -26,6 +28,36 @@ const MOCK_AGENTS = [
   },
 ];
 
+function message(id: string, kind: Message["kind"], secondsAgo: number, content: string): Message {
+  return {
+    id,
+    kind,
+    agentId: null,
+    content,
+    timestamp: Date.now() - secondsAgo * 1000,
+    status: "done",
+  };
+}
+
+function agentMessage(
+  id: string,
+  secondsAgo: number,
+  content: string,
+  events: StreamEvent[],
+  status: Message["status"] = "done",
+  turnId = "turn-1",
+): Message {
+  return {
+    ...message(id, "agent", secondsAgo, content),
+    agentId: "agent-1",
+    status,
+    turnId,
+    events,
+  };
+}
+
+const event = (kind: string, content: string): StreamEvent => ({ kind, content });
+
 export const MOCK_WORKSPACES: Workspace[] = [
   {
     id: "ws-mock-1",
@@ -37,115 +69,52 @@ export const MOCK_WORKSPACES: Workspace[] = [
     pr: null,
     agents: MOCK_AGENTS,
     messages: [
-      {
-        id: "msg-1",
-        kind: "system",
-        agentId: null,
-        content: "🧑‍💻 **Coder** joined the team",
-        timestamp: Date.now() - 60000,
-        status: "done",
-      },
-      {
-        id: "msg-2",
-        kind: "user",
-        agentId: null,
-        content: "@Coder fix the login bug in auth.ts",
-        timestamp: Date.now() - 50000,
-        status: "done",
-      },
-      {
-        id: "msg-3",
-        kind: "agent",
-        agentId: "agent-1",
-        content: "Let me look at the auth code to find the bug.",
-        timestamp: Date.now() - 48000,
-        status: "done",
-        turnId: "turn-1",
-        events: [
-          {
-            kind: "thinking",
-            content:
-              "The user wants me to fix a login bug. Let me:\n\n1. First read `auth.ts` to understand the current code\n2. Identify the issue\n3. Apply the fix\n\nI suspect the issue might be related to **token validation** or **session handling**.",
-          },
-          {
-            kind: "tool_use",
-            content: "**Read** `src/auth.ts`",
-          },
-          {
-            kind: "tool_result",
-            content:
-              "import jwt from 'jsonwebtoken';\n\nfunction validateToken(token: string): boolean {\n  const decoded = jwt.decode(token);\n  const now = Date.now(); // BUG: milliseconds vs seconds\n  return decoded.exp > now;\n}",
-          },
+      message("msg-1", "system", 60, "🧑‍💻 **Coder** joined the team"),
+      message("msg-2", "user", 50, "@Coder fix the login bug in auth.ts"),
+      agentMessage("msg-3", 48, "Let me look at the auth code to find the bug.", [
+        event(
+          "thinking",
+          "The user wants me to fix a login bug. Let me:\n\n1. First read `auth.ts` to understand the current code\n2. Identify the issue\n3. Apply the fix\n\nI suspect the issue might be related to **token validation** or **session handling**.",
+        ),
+        event("tool_use", "**Read** `src/auth.ts`"),
+        event(
+          "tool_result",
+          "import jwt from 'jsonwebtoken';\n\nfunction validateToken(token: string): boolean {\n  const decoded = jwt.decode(token);\n  const now = Date.now(); // BUG: milliseconds vs seconds\n  return decoded.exp > now;\n}",
+        ),
+      ]),
+      agentMessage(
+        "msg-3b",
+        45,
+        "Found it — `Date.now()` returns milliseconds but JWT `exp` is in seconds. Fixing now.",
+        [
+          event("tool_use", "**Edit** `src/auth.ts`"),
+          event("tool_result", "File edited successfully."),
         ],
-      },
-      {
-        id: "msg-3b",
-        kind: "agent",
-        agentId: "agent-1",
-        content:
-          "Found it — `Date.now()` returns milliseconds but JWT `exp` is in seconds. Fixing now.",
-        timestamp: Date.now() - 45000,
-        status: "done",
-        turnId: "turn-1",
-        events: [
-          {
-            kind: "tool_use",
-            content: "**Edit** `src/auth.ts`",
-          },
-          {
-            kind: "tool_result",
-            content: "File edited successfully.",
-          },
+      ),
+      agentMessage(
+        "msg-3c",
+        42,
+        "I found the issue in the `validateToken` function. The token expiry check was comparing timestamps in different units (seconds vs milliseconds). Here's the fix:\n\n```typescript\nfunction validateToken(token: string): boolean {\n  const decoded = jwt.decode(token);\n  const now = Math.floor(Date.now() / 1000); // seconds\n  return decoded.exp > now;\n}\n```\n\nAll tests pass.",
+        [
+          event("tool_use", "**Bash**\n```bash\nnpm test -- --filter auth\n```"),
+          event(
+            "tool_result",
+            "PASS src/auth.test.ts\n  ✓ validates valid token (3ms)\n  ✓ rejects expired token (1ms)\n  ✓ handles malformed token (2ms)\n\nTest Suites: 1 passed, 1 total\nTests:       3 passed, 3 total",
+          ),
         ],
-      },
-      {
-        id: "msg-3c",
-        kind: "agent",
-        agentId: "agent-1",
-        content:
-          "I found the issue in the `validateToken` function. The token expiry check was comparing timestamps in different units (seconds vs milliseconds). Here's the fix:\n\n```typescript\nfunction validateToken(token: string): boolean {\n  const decoded = jwt.decode(token);\n  const now = Math.floor(Date.now() / 1000); // seconds\n  return decoded.exp > now;\n}\n```\n\nAll tests pass.",
-        timestamp: Date.now() - 42000,
-        status: "done",
-        turnId: "turn-1",
-        events: [
-          {
-            kind: "tool_use",
-            content: "**Bash**\n```bash\nnpm test -- --filter auth\n```",
-          },
-          {
-            kind: "tool_result",
-            content:
-              "PASS src/auth.test.ts\n  ✓ validates valid token (3ms)\n  ✓ rejects expired token (1ms)\n  ✓ handles malformed token (2ms)\n\nTest Suites: 1 passed, 1 total\nTests:       3 passed, 3 total",
-          },
+      ),
+      message("msg-4", "user", 30, "Can you also check the error handling?"),
+      agentMessage(
+        "msg-5",
+        25,
+        "",
+        [
+          event("thinking", "Let me check the error handling paths in the auth module..."),
+          event("tool_use", "**Grep** `catch` in `src/auth.ts`"),
         ],
-      },
-      {
-        id: "msg-4",
-        kind: "user",
-        agentId: null,
-        content: "Can you also check the error handling?",
-        timestamp: Date.now() - 30000,
-        status: "done",
-      },
-      {
-        id: "msg-5",
-        kind: "agent",
-        agentId: "agent-1",
-        content: "",
-        timestamp: Date.now() - 25000,
-        status: "streaming",
-        turnId: "turn-2",
-        events: [
-          {
-            kind: "thinking",
-            content: "Let me check the error handling paths in the auth module...",
-          },
-          {
-            kind: "tool_use",
-            content: "**Grep** `catch` in `src/auth.ts`",
-          },
-        ],
-      },
+        "streaming",
+        "turn-2",
+      ),
     ],
     createdAt: Date.now() - 120000,
   },
@@ -310,58 +279,53 @@ export const MOCK_PROJECTS: Project[] = [
   },
 ];
 
+function projectWorkspace(
+  id: string,
+  name: string,
+  folder: string,
+  role: "lead" | "worker",
+  agents: Workspace["agents"] = MOCK_AGENTS,
+): Workspace {
+  return {
+    ...MOCK_WORKSPACES[0],
+    id,
+    name,
+    cwd: `/home/user/projects/${folder}`,
+    projectLink: { projectId: "proj-mock", role },
+    agents,
+    messages: [],
+    messagesLoaded: true,
+  };
+}
+
 export const MOCK_PROJECT_WORKSPACES: Workspace[] = [
-  {
-    ...MOCK_WORKSPACES[0],
-    id: "ws-mock-lead",
-    name: "clice · lead",
-    cwd: "/home/user/projects/clice",
-    projectLink: { projectId: "proj-mock", role: "lead" },
-    messages: [],
-    messagesLoaded: true,
-  },
-  {
-    ...MOCK_WORKSPACES[0],
-    id: "ws-mock-w1",
-    name: "identity: content 闭包",
-    cwd: "/home/user/projects/clice-identity",
-    projectLink: { projectId: "proj-mock", role: "worker" },
-    agents: [{ ...MOCK_AGENTS[0], busy: true }],
-    messages: [],
-    messagesLoaded: true,
-  },
-  {
-    ...MOCK_WORKSPACES[0],
-    id: "ws-mock-w2",
-    name: "edits: 原子落盘",
-    cwd: "/home/user/projects/clice-edits",
-    projectLink: { projectId: "proj-mock", role: "worker" },
-    agents: [
-      {
-        ...MOCK_AGENTS[0],
-        state: "waiting",
-        backgroundTasks: [
-          {
-            id: "bmock1",
-            type: "local_bash",
-            description: "pixi run test -- --filter edits",
-            since: Date.now() - 4 * 60_000,
-          },
-          {
-            id: "amock1",
-            type: "local_agent",
-            description: "Audit write paths for torn renames",
-            since: Date.now() - 50_000,
-          },
-        ],
-      },
-      {
-        ...MOCK_AGENTS[1],
-        state: "sleeping",
-        wake: { at: Date.now() + 18 * 60_000, reason: "check the CI run on #712" },
-      },
-    ],
-    messages: [],
-    messagesLoaded: true,
-  },
+  projectWorkspace("ws-mock-lead", "clice · lead", "clice", "lead"),
+  projectWorkspace("ws-mock-w1", "identity: content 闭包", "clice-identity", "worker", [
+    { ...MOCK_AGENTS[0], busy: true },
+  ]),
+  projectWorkspace("ws-mock-w2", "edits: 原子落盘", "clice-edits", "worker", [
+    {
+      ...MOCK_AGENTS[0],
+      state: "waiting",
+      backgroundTasks: [
+        {
+          id: "bmock1",
+          type: "local_bash",
+          description: "pixi run test -- --filter edits",
+          since: Date.now() - 4 * 60_000,
+        },
+        {
+          id: "amock1",
+          type: "local_agent",
+          description: "Audit write paths for torn renames",
+          since: Date.now() - 50_000,
+        },
+      ],
+    },
+    {
+      ...MOCK_AGENTS[1],
+      state: "sleeping",
+      wake: { at: Date.now() + 18 * 60_000, reason: "check the CI run on #712" },
+    },
+  ]),
 ];

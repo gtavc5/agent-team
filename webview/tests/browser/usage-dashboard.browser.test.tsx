@@ -4,7 +4,7 @@ import { page, userEvent } from "vitest/browser";
 import type {} from "@vitest/browser-playwright";
 import { formatRecordTime, UsageDashboard } from "../../src/usage/UsageDashboard";
 import { FakeSocket } from "../fakeSocket";
-import { mountFixedApp } from "../helpers/browser";
+import { mountFixedApp, themedViewport } from "../helpers/browser";
 import { paintedContrast } from "../helpers/contrast";
 import { deferred } from "../helpers/deferred";
 import {
@@ -42,6 +42,15 @@ function expectTextContained(element: Element, label: string) {
 
 const contrastRatio = (foreground: string, ...backgrounds: string[]) =>
   paintedContrast(foreground, backgrounds, { opaque: true, validateColors: true });
+
+function expectUsageContrast(
+  foreground: string,
+  backgrounds: string[],
+  minimum = 4.5,
+  label?: string,
+) {
+  expect(contrastRatio(foreground, ...backgrounds), label).toBeGreaterThanOrEqual(minimum);
+}
 
 function expectNoHorizontalOverflow(dialog: HTMLElement, label: string) {
   const box = dialog.getBoundingClientRect();
@@ -273,8 +282,7 @@ it("shares instant picks and Enter-applied fuzzy filters with responsive numbere
 it.each(["light", "dark"])(
   "keeps results, geometry, scroll and focus continuous through delayed reloads in %s",
   async (theme) => {
-    document.documentElement.dataset.theme = theme;
-    await page.viewport(1000, 620);
+    await themedViewport(1000, 620, theme);
     const refreshReply = deferred<Response>();
     const failedReply = deferred<Response>();
     const retryReply = deferred<Response>();
@@ -396,8 +404,7 @@ it("gates retained Records pagination while a new query is pending or failed", a
 it.each(["light", "dark"].flatMap((theme) => [280, 390].map((width) => ({ theme, width }))))(
   "keeps narrow heading status and long filter chips bounded in $theme at $width",
   async ({ theme, width }) => {
-    document.documentElement.dataset.theme = theme;
-    await page.viewport(width, 700);
+    await themedViewport(width, 700, theme);
     const longModel = "enterprise-model-with-a-long-name-and-a-quantized-variant";
     const ranking = [{ ...overview.ranking[0], model: longModel }];
     const failedReply = deferred<Response>();
@@ -486,8 +493,7 @@ const surfaceCases = ["light", "dark"].flatMap((theme) => [
 it.each(surfaceCases)(
   "inherits dialog fonts and keeps Usage colors readable and numerals aligned in $theme at $width",
   async ({ theme, width, height }) => {
-    document.documentElement.dataset.theme = theme;
-    await page.viewport(width, height);
+    await themedViewport(width, height, theme);
     mountUsagePages();
     await screen.findByText("92.31%");
     await document.fonts.ready;
@@ -591,8 +597,7 @@ const responsiveCases = ["light", "dark"].flatMap((theme) =>
 it.each(responsiveCases)(
   "steps Usage typography up without horizontal overflow in $theme at $width x $height",
   async ({ theme, width, height, stepped }) => {
-    document.documentElement.dataset.theme = theme;
-    await page.viewport(width, height);
+    await themedViewport(width, height, theme);
     mountUsagePages();
     await screen.findByText("92.31%");
     await document.fonts.ready;
@@ -656,8 +661,7 @@ it.each(responsiveCases)(
 it.each(["light", "dark"].flatMap((theme) => [280, 390, 1000].map((width) => ({ theme, width }))))(
   "keeps both trend modes and rankings legible in $theme at $width",
   async ({ theme, width }) => {
-    document.documentElement.dataset.theme = theme;
-    await page.viewport(width, 800);
+    await themedViewport(width, 800, theme);
     const ranking = Array.from({ length: 6 }, (_, index) => ({
       ...overview.ranking[0],
       model: `ranked-model-${index}-with-a-long-variant-name`,
@@ -725,7 +729,7 @@ it.each(["light", "dark"].flatMap((theme) => [280, 390, 1000].map((width) => ({ 
       ticks.forEach((tick, index) => {
         const text = textBounds(tick);
         expect(text.y + text.height / 2).toBeCloseTo(plot.top + index * (plot.height / 2), -0.5);
-        expect(contrastRatio(getComputedStyle(tick).color, surface)).toBeGreaterThanOrEqual(4.5);
+        expectUsageContrast(getComputedStyle(tick).color, [surface]);
       });
       const [firstDate, lastDate] = trendCard.querySelectorAll(".usage-dates time");
       const first = textBounds(firstDate);
@@ -735,7 +739,7 @@ it.each(["light", "dark"].flatMap((theme) => [280, 390, 1000].map((width) => ({ 
       expect(last.x + last.width).toBeLessThanOrEqual(plot.right + 1);
       for (const label of trendCard.querySelectorAll(".usage-legend li")) {
         expectTextContained(label, "plot legend");
-        expect(contrastRatio(getComputedStyle(label).color, surface)).toBeGreaterThanOrEqual(4.5);
+        expectUsageContrast(getComputedStyle(label).color, [surface]);
       }
       const trace = chart.querySelector<SVGPathElement>(".usage-share-foreground path")!;
       const halo = chart.querySelector<SVGPathElement>(".usage-share-halo path")!;
@@ -754,8 +758,8 @@ it.each(["light", "dark"].flatMap((theme) => [280, 390, 1000].map((width) => ({ 
       expect(start.y).toBeCloseTo(60);
       const foreground = getComputedStyle(trace).stroke;
       const edge = getComputedStyle(halo).stroke;
-      expect(contrastRatio(foreground, edge)).toBeGreaterThanOrEqual(4.5);
-      expect(contrastRatio(foreground, surface)).toBeGreaterThanOrEqual(3);
+      expectUsageContrast(foreground, [edge]);
+      expectUsageContrast(foreground, [surface], 3);
       const fills = new Set(
         Array.from(
           chart.querySelectorAll("rect:not(.usage-overview-bucket-hit)"),
@@ -764,10 +768,7 @@ it.each(["light", "dark"].flatMap((theme) => [280, 390, 1000].map((width) => ({ 
       );
       expect(fills.size).toBe(paletteSize);
       for (const fill of fills) {
-        expect(
-          contrastRatio(fill, surface),
-          `${fill}: bar on chart surface`,
-        ).toBeGreaterThanOrEqual(3);
+        expectUsageContrast(fill, [surface], 3, `${fill}: bar on chart surface`);
         expect(
           Math.max(contrastRatio(foreground, fill), contrastRatio(edge, fill)),
           `${fill}: trace on bar`,
@@ -795,11 +796,9 @@ it.each(["light", "dark"].flatMap((theme) => [280, 390, 1000].map((width) => ({ 
         expectTextContained(total, "ranking total");
         expectTextContained(meta, "ranking metadata");
         for (const text of [label.firstElementChild!, total, meta])
-          expect(contrastRatio(getComputedStyle(text).color, surface)).toBeGreaterThanOrEqual(4.5);
+          expectUsageContrast(getComputedStyle(text).color, [surface]);
         expect(bounds(bar).width).toBeGreaterThan(0);
-        expect(
-          contrastRatio(getComputedStyle(bar).backgroundColor, surface),
-        ).toBeGreaterThanOrEqual(3);
+        expectUsageContrast(getComputedStyle(bar).backgroundColor, [surface], 3);
       }
     }
     expect(sessions.textContent).toContain("123,456 tokens");
@@ -810,9 +809,7 @@ it.each(["light", "dark"].flatMap((theme) => [280, 390, 1000].map((width) => ({ 
     const expectRankContrast = () => {
       const background = getComputedStyle(rank).backgroundColor;
       for (const text of rank.querySelectorAll("[title], strong, .usage-overview-rank-meta"))
-        expect(
-          contrastRatio(getComputedStyle(text).color, surface, background),
-        ).toBeGreaterThanOrEqual(4.5);
+        expectUsageContrast(getComputedStyle(text).color, [surface, background]);
     };
     const restingSize = bounds(rank);
     await page.elementLocator(rank).hover();
@@ -822,7 +819,7 @@ it.each(["light", "dark"].flatMap((theme) => [280, 390, 1000].map((width) => ({ 
     screen.getByRole("button", { name: "Top models" }).focus();
     await userEvent.keyboard("{Tab}");
     expect(rank.matches(":focus-visible")).toBe(true);
-    expect(contrastRatio(getComputedStyle(rank).outlineColor, surface)).toBeGreaterThanOrEqual(3);
+    expectUsageContrast(getComputedStyle(rank).outlineColor, [surface], 3);
     expectRankContrast();
     await userEvent.keyboard("{Enter}");
     await expect.poll(() => rank.getAttribute("aria-pressed")).toBe("true");

@@ -5,7 +5,6 @@ import { execFileSync } from "child_process";
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as http from "http";
-import * as net from "net";
 import * as os from "os";
 import * as path from "path";
 import * as zlib from "zlib";
@@ -15,6 +14,12 @@ import { validatePiAttachments } from "../../src/session/pi";
 import { resolveFilePath } from "../../src/repo/files";
 import type { AuthConfig } from "../../src/config/config";
 import { lsofBinary } from "../lsof";
+import {
+  closeLoopback,
+  listenOnLoopback,
+  loginForm,
+  sessionCookie,
+} from "./helpers/http-test-scenarios";
 import { loopbackRequest, type RequestOptions } from "./helpers/loopback-request";
 
 vi.mock("fs", async (original) => {
@@ -55,14 +60,24 @@ const sign = (secret: string, payload: string) =>
   crypto.createHmac("sha256", secret).update(payload).digest("hex");
 
 async function login(): Promise<string> {
-  const res = await request("/login", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: "username=u&password=p",
-  });
+  const res = await request("/login", loginForm);
   expect(res.status).toBe(302);
   expect(res.headers.location).toBe("./");
-  return String(res.headers["set-cookie"]?.[0]).split(";")[0];
+  return sessionCookie(res.headers);
+}
+
+function withCookie(cookie: string, headerName: "Cookie" | "cookie" = "Cookie") {
+  return (pathname: string, options: RequestOptions = {}) =>
+    request(pathname, { ...options, headers: { [headerName]: cookie, ...options.headers } });
+}
+
+async function loggedInRequest(headerName?: "Cookie" | "cookie") {
+  return withCookie(await login(), headerName);
+}
+
+function uploadRequest(authenticated: ReturnType<typeof withCookie>) {
+  return (body: string | Buffer, headers?: RequestOptions["headers"]) =>
+    authenticated("/upload", { method: "POST", headers, body });
 }
 
 beforeAll(async () => {
@@ -93,13 +108,12 @@ beforeAll(async () => {
     }),
   );
   server = http.createServer((req, res) => handler.handle(req, res));
-  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-  port = (server.address() as net.AddressInfo).port;
+  port = await listenOnLoopback(server);
   vi.spyOn(console, "log").mockImplementation(() => {});
 });
 
 afterAll(async () => {
-  await new Promise<void>((r) => server.close(() => r()));
+  await closeLoopback(server);
   fs.rmSync(base, { recursive: true, force: true });
   vi.restoreAllMocks();
 });
@@ -201,13 +215,13 @@ it.each([
 });
 
 it("requires auth for bounded usage queries and never serves the retired full-history response", async () => {
-  const headers = { Cookie: await login() };
+  const authenticated = await loggedInRequest();
   for (const route of ["overview", "journey"])
     expect((await request(`/api/usage/${route}`)).status).toBe(401);
-  expect((await request("/api/usage", { headers })).status).toBe(404);
-  expect((await request("/api/usage/overview?unit=all", { headers })).status).toBe(400);
-  expect((await request("/api/usage/journey?cursor=invalid", { headers })).status).toBe(400);
-  const overview = await request("/api/usage/overview", { headers });
+  expect((await authenticated("/api/usage")).status).toBe(404);
+  expect((await authenticated("/api/usage/overview?unit=all")).status).toBe(400);
+  expect((await authenticated("/api/usage/journey?cursor=invalid")).status).toBe(400);
+  const overview = await authenticated("/api/usage/overview");
   expect(overview.status).toBe(200);
   expect(overview.headers["cache-control"]).toBe("no-store");
   expect(JSON.parse(overview.body.toString())).toMatchObject({
@@ -216,7 +230,7 @@ it("requires auth for bounded usage queries and never serves the retired full-hi
     incompleteSources: 0,
   });
   expect(JSON.parse(overview.body.toString())).not.toHaveProperty("observations");
-  const page = await request("/api/usage/journey?unit=turn&session=sample", { headers });
+  const page = await authenticated("/api/usage/journey?unit=turn&session=sample");
   expect(JSON.parse(page.body.toString())).toMatchObject({
     rows: [],
     nextCursor: null,
@@ -253,12 +267,12 @@ it("imports a newly arrived native fact only on an explicit usage refresh", asyn
       .map((row) => JSON.stringify(row) + "\n")
       .join(""),
   );
-  const headers = { Cookie: await login() };
+  const authenticated = await loggedInRequest();
   const url = `/api/usage/overview?range=24h&until=${until}&model=PROOF`;
-  expect(JSON.parse((await request(url, { headers })).body.toString())).toMatchObject({ count: 0 });
+  expect(JSON.parse((await authenticated(url)).body.toString())).toMatchObject({ count: 0 });
   const [a, b] = await Promise.all([
-    request(url + "&refresh=1", { headers }),
-    request(url + "&refresh=1", { headers }),
+    authenticated(url + "&refresh=1"),
+    authenticated(url + "&refresh=1"),
   ]);
   for (const result of [a, b]) {
     expect(result.status).toBe(200);
@@ -268,9 +282,8 @@ it("imports a newly arrived native fact only on an explicit usage refresh", asyn
       ranking: [{ model: "refresh-proof", tokens: 10 }],
     });
   }
-  const page = await request(
+  const page = await authenticated(
     `/api/usage/journey?range=24h&until=${until}&session=111111111112&page=7`,
-    { headers },
   );
   expect(JSON.parse(page.body.toString())).toMatchObject({
     total: 1,
@@ -281,10 +294,10 @@ it("imports a newly arrived native fact only on an explicit usage refresh", asyn
 });
 
 it("serves the same runtime facts in both formats only after authentication", async () => {
-  const headers = { Cookie: await login() };
+  const authenticated = await loggedInRequest();
   for (const suffix of ["", "?format=text"]) {
     expect((await request(`/api/diagnostics${suffix}`)).status).toBe(401);
-    const response = await request(`/api/diagnostics${suffix}`, { headers });
+    const response = await authenticated(`/api/diagnostics${suffix}`);
     expect(response.headers["cache-control"]).toBe("no-store");
     if (suffix) {
       expect(response.body.toString()).toContain("pi: /test/pi [instance pin]");
@@ -301,8 +314,8 @@ it("serves the same runtime facts in both formats only after authentication", as
 
 describe("static files", () => {
   it("prefers local avatars, sandboxed and confined to regular files", async () => {
-    const headers = { cookie: await login() };
-    const get = (p: string) => request(`/avatars/${p}`, { headers });
+    const authenticated = await loggedInRequest("cookie");
+    const get = (p: string) => authenticated(`/avatars/${p}`);
     const local = path.join(base, "avatars");
     fs.mkdirSync(local);
     fs.mkdirSync(path.join(web, "avatars"));
@@ -323,15 +336,15 @@ describe("static files", () => {
       expect((await get(name)).status).toBe(404);
   });
   it("accepts absolute-form requests for bundled avatars", async () => {
-    const headers = { cookie: await login() };
+    const authenticated = await loggedInRequest("cookie");
     fs.mkdirSync(path.join(web, "avatars"), { recursive: true });
     fs.writeFileSync(path.join(web, "avatars", "absolute.png"), "absolute");
-    const res = await request(`http://127.0.0.1:${port}/avatars/absolute.png`, { headers });
+    const res = await authenticated(`http://127.0.0.1:${port}/avatars/absolute.png`);
     expect(res.body.toString()).toBe("absolute");
   });
 
   it("does not rely on a prior directory stat to confine an avatar read", async () => {
-    const headers = { cookie: await login() };
+    const authenticated = await loggedInRequest("cookie");
     const temp = fs.mkdtempSync(path.join(base, "avatar-test-"));
     fs.symlinkSync(web, path.join(temp, "avatars"));
     const stale = fs.statSync(web);
@@ -344,7 +357,7 @@ describe("static files", () => {
     const original = handler;
     try {
       handler = new HttpHandler(new Auth(() => authConfig), web, uploads, temp);
-      expect((await request("/avatars/logo.png", { headers })).status).toBe(404);
+      expect((await authenticated("/avatars/logo.png")).status).toBe(404);
     } finally {
       handler = original;
       spy.mockRestore();
@@ -354,7 +367,7 @@ describe("static files", () => {
   it.each(["win32", "freebsd"] as const)(
     "serves avatars on %s without /proc/self/fd while still rejecting symlinks",
     async (platform) => {
-      const headers = { cookie: await login() };
+      const authenticated = await loggedInRequest("cookie");
       const temp = fs.mkdtempSync(path.join(base, `avatar-${platform}-`));
       const webDir = path.join(temp, "web");
       const baseDir = path.join(temp, "base");
@@ -376,18 +389,18 @@ describe("static files", () => {
       const original = handler;
       try {
         handler = new HttpHandler(new Auth(() => authConfig), webDir, uploads, baseDir);
-        const bundled = await request("/avatars/default.jpg", { headers });
+        const bundled = await authenticated("/avatars/default.jpg");
         expect(bundled.status).toBe(200);
         expect(bundled.body.toString()).toBe("bundled-jpg");
 
-        const override = await request("/avatars/override.jpg", { headers });
+        const override = await authenticated("/avatars/override.jpg");
         expect(override.status).toBe(200);
         expect(override.body.toString()).toBe("local-new");
 
-        expect((await request("/avatars/linked.jpg", { headers })).status).toBe(404);
+        expect((await authenticated("/avatars/linked.jpg")).status).toBe(404);
 
         handler = new HttpHandler(new Auth(() => authConfig), webDir, uploads, symlinkBase);
-        expect((await request("/avatars/outside.jpg", { headers })).status).toBe(404);
+        expect((await authenticated("/avatars/outside.jpg")).status).toBe(404);
       } finally {
         handler = original;
         platformSpy.mockRestore();
@@ -396,22 +409,22 @@ describe("static files", () => {
   );
 
   it("gzip text assets for clients that accept it, and re-compress after a rebuild", async () => {
-    const cookie = await login();
+    const authenticated = await loggedInRequest();
     const file = path.join(web, "assets", "app.js");
-    const gz = await request("/assets/app.js", {
-      headers: { Cookie: cookie, "Accept-Encoding": "br, gzip" },
+    const gz = await authenticated("/assets/app.js", {
+      headers: { "Accept-Encoding": "br, gzip" },
     });
     expect(gz.headers["content-encoding"]).toBe("gzip");
     expect(gz.headers.vary).toBe("Accept-Encoding");
     expect(gz.headers["cache-control"]).toBe("public, max-age=31536000, immutable");
     expect(zlib.gunzipSync(gz.body).toString()).toBe(fs.readFileSync(file, "utf-8"));
 
-    const plain = await request("/assets/app.js", { headers: { Cookie: cookie } });
+    const plain = await authenticated("/assets/app.js");
     expect(plain.headers["content-encoding"]).toBeUndefined();
     expect(plain.body.toString()).toBe(fs.readFileSync(file, "utf-8"));
 
-    const png = await request("/logo.png", {
-      headers: { Cookie: cookie, "Accept-Encoding": "gzip" },
+    const png = await authenticated("/logo.png", {
+      headers: { "Accept-Encoding": "gzip" },
     });
     expect(png.headers["content-encoding"]).toBeUndefined();
     expect(png.headers["content-type"]).toBe("image/png");
@@ -419,21 +432,21 @@ describe("static files", () => {
     fs.writeFileSync(file, "console.log('rebuilt');");
     const later = new Date(Date.now() + 5000);
     fs.utimesSync(file, later, later);
-    const again = await request("/assets/app.js", {
-      headers: { Cookie: cookie, "Accept-Encoding": "gzip" },
+    const again = await authenticated("/assets/app.js", {
+      headers: { "Accept-Encoding": "gzip" },
     });
     expect(zlib.gunzipSync(again.body).toString()).toBe("console.log('rebuilt');");
   });
 
   it("serve index.html at the root, 404 missing files and never leave the web dir", async () => {
-    const cookie = await login();
-    const root = await request("/", { headers: { Cookie: cookie } });
+    const authenticated = await loggedInRequest();
+    const root = await authenticated("/");
     expect(root.body.toString()).toBe("<html>app</html>");
     expect(root.headers["content-type"]).toBe("text/html; charset=utf-8");
-    expect((await request("/nope.js", { headers: { Cookie: cookie } })).status).toBe(404);
+    expect((await authenticated("/nope.js")).status).toBe(404);
     fs.writeFileSync(path.join(base, "config.toml"), "secret");
     for (const p of ["/../config.toml", "/%2e%2e/config.toml", "/assets/..%2f..%2fconfig.toml"]) {
-      const res = await request(p, { headers: { Cookie: cookie } });
+      const res = await authenticated(p);
       expect(res.body.toString(), p).not.toContain("secret");
     }
   });
@@ -447,44 +460,32 @@ describe("static files", () => {
 
 describe("uploads and snapshots", () => {
   it("store an upload under a fresh name inside uploads/ and serve it back", async () => {
-    const cookie = await login();
-    const noName = await request("/upload", {
-      method: "POST",
-      headers: { Cookie: cookie },
-      body: "img",
-    });
+    const authenticated = await loggedInRequest();
+    const upload = uploadRequest(authenticated);
+    const noName = await upload("img");
     const a = JSON.parse(noName.body.toString()) as { url: string; name: string };
     expect(a.name).toBe("image.jpg");
     expect(a.url).toMatch(/^uploads\/\d+-[a-z0-9]+\.jpg$/);
 
-    const evil = await request("/upload", {
-      method: "POST",
-      headers: { Cookie: cookie, "x-filename": "../../escape.sh" },
-      body: "#!/bin/sh",
-    });
+    const evil = await upload("#!/bin/sh", { "x-filename": "../../escape.sh" });
     const b = JSON.parse(evil.body.toString()) as { url: string };
     expect(b.url).toMatch(/^uploads\/\d+-[a-z0-9]+\.jpg$/);
     expect(fs.existsSync(path.join(base, "escape.sh"))).toBe(false);
     expect(fs.readFileSync(path.join(uploads, path.basename(b.url)), "utf-8")).toBe("#!/bin/sh");
 
-    const nulSuffix = await request("/upload", {
-      method: "POST",
-      headers: {
-        Cookie: cookie,
-        "Content-Type": "application/octet-stream",
-        "x-filename": "bad.png%00evil",
-      },
-      body: "plain-bytes",
+    const nulSuffix = await upload("plain-bytes", {
+      "Content-Type": "application/octet-stream",
+      "x-filename": "bad.png%00evil",
     });
     expect(nulSuffix.status).toBe(200);
     const c = JSON.parse(nulSuffix.body.toString()) as { url: string; name: string };
     expect(c.name).toBe("bad.png\0evil");
     expect(c.url).toMatch(/^uploads\/\d+-[a-z0-9]+\.jpg$/);
 
-    const back = await request(`/${a.url}`, { headers: { Cookie: cookie } });
+    const back = await authenticated(`/${a.url}`);
     expect(back.body.toString()).toBe("img");
     expect(back.headers["content-security-policy"]).toBe("sandbox");
-    expect((await request("/uploads/none.png", { headers: { Cookie: cookie } })).status).toBe(404);
+    expect((await authenticated("/uploads/none.png")).status).toBe(404);
     expect((await request(`/${a.url}`)).status).toBe(302);
   });
 
@@ -502,17 +503,17 @@ describe("uploads and snapshots", () => {
   ])(
     "stores %s bytes with the matching extension for Pi attachments",
     async (mime, header, name, hex, ext) => {
-      const cookie = await login();
-      const uploaded = await request("/upload", {
-        method: "POST",
-        headers: { Cookie: cookie, "Content-Type": mime, "X-Filename": header },
-        body: Buffer.from(hex, "hex"),
+      const authenticated = await loggedInRequest();
+      const upload = uploadRequest(authenticated);
+      const uploaded = await upload(Buffer.from(hex, "hex"), {
+        "Content-Type": mime,
+        "X-Filename": header,
       });
       const image = JSON.parse(uploaded.body.toString()) as { url: string; name: string };
       expect(image.name).toBe(name);
       expect(image.url).toMatch(new RegExp(`^uploads/\\d+-[a-z0-9]+\\.${ext}$`));
       expect(() => validatePiAttachments(uploads, [path.basename(image.url)])).not.toThrow();
-      const served = await request(`/${image.url}`, { headers: { Cookie: cookie } });
+      const served = await authenticated(`/${image.url}`);
       expect(served.headers["content-type"]).toBe(mime);
     },
   );
@@ -522,11 +523,11 @@ describe("uploads and snapshots", () => {
     ["application/octet-stream", "photo.PNG", ".png"],
     ["constructor", "photo.unknown", ".jpg"],
   ])("restricts fallback to known MIME types and extensions (%s, %s)", async (mime, name, ext) => {
-    const cookie = await login();
-    const res = await request("/upload", {
-      method: "POST",
-      headers: { Cookie: cookie, "Content-Type": mime, "X-Filename": name },
-      body: "bytes with no supported signature",
+    const authenticated = await loggedInRequest();
+    const upload = uploadRequest(authenticated);
+    const res = await upload("bytes with no supported signature", {
+      "Content-Type": mime,
+      "X-Filename": name,
     });
     expect(res.status).toBe(200);
     const uploaded = JSON.parse(res.body.toString()) as { url: string };
@@ -534,10 +535,9 @@ describe("uploads and snapshots", () => {
   });
 
   it("write a layout snapshot under .agent-team/debug", async () => {
-    const cookie = await login();
-    const res = await request("/debug/snapshot", {
+    const authenticated = await loggedInRequest();
+    const res = await authenticated("/debug/snapshot", {
       method: "POST",
-      headers: { Cookie: cookie },
       body: '{"x":1}',
     });
     const { path: rel } = JSON.parse(res.body.toString()) as { path: string };
@@ -554,8 +554,8 @@ describe("file previews", () => {
     dir = path.join(base, "preview");
     fs.mkdirSync(dir);
   });
-  const get = (route: string, p: string) =>
-    request(`/api/${route}?path=${encodeURIComponent(p)}`, { headers: { Cookie: cookie } });
+  const get = (route: string, p: string, literal = false) =>
+    withCookie(cookie)(`/api/${route}?path=${encodeURIComponent(p)}${literal ? "&literal=1" : ""}`);
 
   it.skipIf(process.platform === "win32")(
     "refuse a file that cannot be opened, and keep serving",
@@ -643,12 +643,11 @@ describe("file previews", () => {
     // literal path selects the distinct file whose name ends in a space.
     const trimmed = JSON.parse((await get("file", spaced)).body.toString()) as { path: string };
     expect(trimmed.path).toBe(ordinary);
-    const query = `path=${encodeURIComponent(spaced)}&literal=1`;
-    const preview = await request(`/api/file?${query}`, { headers: { Cookie: cookie } });
+    const preview = await get("file", spaced, true);
     expect(preview.status).toBe(200);
     const view = JSON.parse(preview.body.toString()) as { path: string; kind: string };
     expect(view).toMatchObject({ path: spaced, kind: "image" });
-    const raw = await request(`/api/file/raw?${query}`, { headers: { Cookie: cookie } });
+    const raw = await get("file/raw", spaced, true);
     expect(raw.status).toBe(200);
     expect(raw.headers["content-type"]).toBe("image/png");
     expect(raw.body.equals(png)).toBe(true);
@@ -665,17 +664,15 @@ describe("file previews", () => {
     fs.writeFileSync(normalized, "normalized first");
     fs.writeFileSync(throughLink, "filesystem first");
     const input = `${root}${path.sep}link${path.sep}..${path.sep}one.txt`;
-    const headers = { Cookie: cookie };
-    const query = `path=${encodeURIComponent(input)}&literal=1`;
     expect(JSON.parse((await get("file", input)).body.toString())).toMatchObject({
       path: normalized,
     });
-    const preview = await request(`/api/file?${query}`, { headers });
+    const preview = await get("file", input, true);
     expect(preview.status).toBe(200);
     expect(JSON.parse(preview.body.toString())).toMatchObject({ path: input });
 
     expect((await get("file/raw", input)).body.toString()).toBe("normalized first");
-    const literal = await request(`/api/file/raw?${query}`, { headers });
+    const literal = await get("file/raw", input, true);
     expect(literal.status).toBe(200);
     // Win32 collapses `..` in a drive path before traversing the link.
     expect(literal.body.toString()).toBe(

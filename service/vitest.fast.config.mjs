@@ -1,7 +1,7 @@
 import { availableParallelism } from "node:os";
 import unit from "./vitest.config.ts";
 
-// A failure here blocks a turn, session ownership, or ordinary recovery.
+// Cover core journeys and keep their operator/contributor entry points usable.
 // Keep recorded abort and single crash here; repeated shutdown stress stays in Slow.
 export default {
   ...unit,
@@ -13,7 +13,8 @@ export default {
         ? ["tests/unit/test-output-governance.test.mjs"]
         : [
             "tests/snap/{snap,broadcast}.test.ts",
-            "tests/unit/{codex-session,deterministic-process-exit,pi-workspace-regressions}.test.ts",
+            "tests/unit/docs-contract.test.ts",
+            "tests/unit/{codex-session,deterministic-process-exit,pi-workspace-regressions,project-dispatch}.test.ts",
           ],
   },
 };

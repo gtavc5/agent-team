@@ -1,13 +1,11 @@
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { testDirectory } from "./helpers/temp-directory";
 import { expect, it, vi } from "vitest";
 import { parseUsageRequest } from "../../src/usage/request";
 import { usageView } from "../../src/usage/service";
 import * as sources from "../../src/usage/sync";
 
 it("shares one scan across overlapping explicit refreshes without rescanning on pagination", async () => {
-  const baseDir = mkdtempSync(join(tmpdir(), "usage-refresh-"));
+  const baseDir = testDirectory("usage-refresh-");
   const scan = vi.spyOn(sources, "syncSources").mockReturnValue(3);
   try {
     const request = (view: "overview" | "journey", query: string) =>
@@ -24,6 +22,5 @@ it("shares one scan across overlapping explicit refreshes without rescanning on 
     expect(scan).toHaveBeenCalledTimes(2);
   } finally {
     scan.mockRestore();
-    rmSync(baseDir, { recursive: true, force: true });
   }
 });

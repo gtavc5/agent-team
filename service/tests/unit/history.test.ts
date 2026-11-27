@@ -2,7 +2,7 @@
 // as changed for the next save.
 import { describe, it, expect, vi } from "vitest";
 import * as fs from "fs";
-import { historyMessage as msg, setupHistory as setup } from "./helpers/history";
+import { childTrace, historyMessage as msg, setupHistory as setup } from "./helpers/history";
 import { DatabaseSync } from "node:sqlite";
 import { entriesOf } from "../../src/workspace/history-index";
 import { HistoryService, sidebarHits } from "../../src/workspace/history-service";
@@ -29,15 +29,7 @@ describe("the sidebar's search", () => {
       msg("m4", "All tests green now", 400, {
         events: [
           { kind: "tool_use", content: "**Bash** ctest", toolResult: "crash" },
-          {
-            kind: "subagent_start",
-            content: "",
-            subagent: {
-              taskId: "k",
-              description: "look",
-              events: [{ kind: "text", content: "the crash is in the lexer" }],
-            },
-          },
+          childTrace("k", "look", [{ kind: "text", content: "the crash is in the lexer" }]),
         ],
       }),
     ]);
@@ -103,26 +95,20 @@ describe("a message cut into entries", () => {
       { kind: "tool_result", content: "late", toolUseId: "t2" },
       { kind: "error", content: "boom" },
       { kind: "notice", content: "skill text", level: "skill" },
-      {
-        kind: "subagent_start",
-        content: "",
-        subagent: {
-          taskId: "k",
-          description: "Explore",
-          prompt: "look",
-          summary: "done",
-          agentType: "Explore",
-          events: [
-            { kind: "text", content: "found it" },
-            {
-              kind: "tool_use",
-              content: "**Grep** `x` in `/src`",
-              toolName: "Grep",
-              toolResult: "hit",
-            },
-          ],
-        },
-      },
+      childTrace(
+        "k",
+        "Explore",
+        [
+          { kind: "text", content: "found it" },
+          {
+            kind: "tool_use",
+            content: "**Grep** `x` in `/src`",
+            toolName: "Grep",
+            toolResult: "hit",
+          },
+        ],
+        { prompt: "look", summary: "done", agentType: "Explore" },
+      ),
     ];
     const entries = entriesOf(msg("m", "Hello", 1, { events }));
     // An output knows its call; colours are gone.
@@ -148,6 +134,16 @@ describe("a message cut into entries", () => {
 });
 
 describe("the search index", () => {
+  const sqlSession = (lastActive: number) => ({
+    id: "w1",
+    name: "one",
+    cwd: "/tmp",
+    project: null,
+    role: null,
+    created_at: 1,
+    last_active: lastActive,
+    archived_at: null,
+  });
   const find = (history: HistoryService, word: string) =>
     history
       .search({ terms: [word], limit: 10 })
@@ -216,16 +212,7 @@ describe("the search index", () => {
   it("answers SQL read-only, a fresh connection each time, up to a number of rows", async () => {
     const { history, save } = setup();
     save("w1", [msg("m1", "one", 1), msg("m2", "two", 2), msg("m3", "three", 3)]);
-    const w1 = {
-      id: "w1",
-      name: "one",
-      cwd: "/tmp",
-      project: null,
-      role: null,
-      created_at: 1,
-      last_active: 3,
-      archived_at: null,
-    };
+    const w1 = sqlSession(3);
     const r = await history.sql("select message from entries order by ts", [w1], 2);
     expect(r).toEqual({
       columns: ["message"],
@@ -249,29 +236,10 @@ describe("the search index", () => {
       { kind: "tool_use", content: "**Bash** `make`", toolName: "Bash", durationMs: 4200 },
       { kind: "tool_use", content: "**Bash** `ls`", toolName: "Bash", durationMs: 30 },
       { kind: "tool_use", content: "**Read** `/x`", toolName: "Read" },
-      {
-        kind: "subagent_start",
-        content: "",
-        subagent: {
-          taskId: "b1",
-          description: "sleep 6",
-          agentType: "shell",
-          durationMs: 6000,
-          events: [],
-        },
-      },
+      childTrace("b1", "sleep 6", [], { agentType: "shell", durationMs: 6000 }),
     ];
     save("w1", [msg("m1", "built", 1, { events })]);
-    const w1 = {
-      id: "w1",
-      name: "one",
-      cwd: "/tmp",
-      project: null,
-      role: null,
-      created_at: 1,
-      last_active: 1,
-      archived_at: null,
-    };
+    const w1 = sqlSession(1);
     const r = await history.sql(
       `select kind, tool, count(*) as n, sum(duration_ms) as ms from entries
        where kind in ('tool_call', 'subagent') group by kind, tool order by kind, tool`,

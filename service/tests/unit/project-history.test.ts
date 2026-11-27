@@ -4,17 +4,9 @@ import { describe, it, expect } from "vitest";
 import { execFileSync } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
+import { childTrace, historyMessage, userMessage as msg } from "./helpers/history";
 import { setupProjects } from "./projectHarness";
 import { Workspace, type Message } from "../../src/workspace/workspace";
-
-const msg = (id: string, content: string, t: number): Message => ({
-  id,
-  kind: "user",
-  agentId: null,
-  content,
-  timestamp: t,
-  status: "done",
-});
 
 function setup() {
   const s = setupProjects();
@@ -35,7 +27,12 @@ function setup() {
     s.workspaces.set(w.id, w);
     return w;
   };
-  return { ...s, old };
+  function createLead() {
+    const { lead } = s.create("clice");
+    const search = (args: Record<string, unknown>) => s.call(lead, "search_history", args);
+    return { lead, search };
+  }
+  return { ...s, old, createLead };
 }
 
 describe("a folder's project", () => {
@@ -117,18 +114,16 @@ describe("a folder's project", () => {
 
 describe("the lead's history tools", () => {
   it("reach the archived sessions of no project in the repository's folders, the others with *", async () => {
-    const { create, call, root, base, old } = setup();
-    const { lead } = create("clice");
+    const { createLead, call, root, base, old } = setup();
+    const { lead, search } = createLead();
     old("parser work", root, [msg("m1", "zebra in the repo", 1000)]);
     old("sub", path.join(root, "wt"), [msg("m2", "zebra in a worktree", 2000)]);
     old("elsewhere", path.join(base, "other"), [msg("m3", "zebra elsewhere", 3000)]);
-    const here = await call(lead, "search_history", { query: "zebra" });
+    const here = await search({ query: "zebra" });
     expect(here).toContain("zebra in the repo");
     expect(here).toContain("zebra in a worktree");
     expect(here).not.toContain("zebra elsewhere");
-    expect(await call(lead, "search_history", { query: "zebra", project: "*" })).toContain(
-      "zebra elsewhere",
-    );
+    expect(await search({ query: "zebra", project: "*" })).toContain("zebra elsewhere");
     // query_history lists them, as far as search_history reaches.
     const sql = "select name from sessions where archived_at is not null order by name";
     expect(await call(lead, "query_history", { sql })).toBe("name\nparser work\nsub\n(2 rows)");
@@ -136,8 +131,8 @@ describe("the lead's history tools", () => {
   });
 
   it("search unloaded histories, and read a hit in its context", async () => {
-    const { create, call, root, old } = setup();
-    const { lead } = create("clice");
+    const { createLead, call, root, old } = setup();
+    const { lead, search } = createLead();
     const w = old(
       "crash hunt",
       root,
@@ -146,12 +141,10 @@ describe("the lead's history tools", () => {
       ),
     );
     expect(w.messagesLoaded).toBe(false);
-    const hits = await call(lead, "search_history", { query: "asan templateresolver" });
+    const hits = await search({ query: "asan templateresolver" });
     expect(hits).toContain(`${w.id} "crash hunt"`);
     expect(hits).toContain("message m12");
-    expect(await call(lead, "search_history", { query: "nothing like this" })).toContain(
-      "nothing matches",
-    );
+    expect(await search({ query: "nothing like this" })).toContain("nothing matches");
 
     const around = await call(lead, "read_session", { session_id: w.id, around: "m12" });
     expect(around).toContain(`Session ${w.id} "crash hunt" in ${root} — archived`);
@@ -163,17 +156,14 @@ describe("the lead's history tools", () => {
   });
 
   it("search everything recorded: tool calls and output, thinking, subagents; read an entry by lines", async () => {
-    const { create, call, root, old } = setup();
-    const { lead } = create("clice");
+    const { createLead, call, root, old } = setup();
+    const { lead, search } = createLead();
     const log = Array.from({ length: 300 }, (_, i) =>
       i === 249 ? "FAILED: TemplateResolver.PartialSpec" : `test ${i + 1} ok`,
     ).join("\n");
     const w = old("crash hunt", root, [
       msg("u1", "TemplateResolver 在偏特化上崩溃", 1000),
-      {
-        ...msg("a1", "Found it.", 2000),
-        kind: "agent",
-        agentId: "a",
+      historyMessage("a1", "Found it.", 2000, {
         events: [
           { kind: "thinking", content: "maybe the overload set is empty" },
           {
@@ -183,35 +173,29 @@ describe("the lead's history tools", () => {
             toolUseId: "t1",
             toolResult: log,
           },
-          {
-            kind: "subagent_start",
-            content: "",
-            subagent: {
-              taskId: "k1",
-              description: "Look at the resolver",
-              agentType: "Explore",
-              events: [
-                { kind: "text", content: "The bug is in resolver.cpp, line 88." },
-                {
-                  kind: "tool_use",
-                  content: "**Read** `/src/resolver.cpp`",
-                  toolName: "Read",
-                  toolInput: { tool: "Read", file_path: "/src/resolver.cpp" },
-                  toolResult: "int resolve();",
-                },
-              ],
-            },
-          },
+          childTrace(
+            "k1",
+            "Look at the resolver",
+            [
+              { kind: "text", content: "The bug is in resolver.cpp, line 88." },
+              {
+                kind: "tool_use",
+                content: "**Read** `/src/resolver.cpp`",
+                toolName: "Read",
+                toolInput: { tool: "Read", file_path: "/src/resolver.cpp" },
+                toolResult: "int resolve();",
+              },
+            ],
+            { agentType: "Explore" },
+          ),
         ],
-      },
+      }),
     ]);
     const hit = (out: string) => /^- #(\d+) /m.exec(out)?.[1];
 
     // What was said, unless asked for more.
-    expect(await call(lead, "search_history", { query: "PartialSpec" })).toContain(
-      "nothing matches",
-    );
-    const failed = await call(lead, "search_history", {
+    expect(await search({ query: "PartialSpec" })).toContain("nothing matches");
+    const failed = await search({
       query: "PartialSpec",
       in: ["tool_output"],
     });
@@ -219,39 +203,31 @@ describe("the lead's history tools", () => {
     expect(failed).toContain("tool_output Bash · message a1");
     expect(failed).toContain("250: FAILED: TemplateResolver.PartialSpec");
     // A tool's calls and output; a pattern, at lines; a subagent's work.
-    const bash = await call(lead, "search_history", { tool: "bash" });
+    const bash = await search({ tool: "bash" });
     expect(bash.match(/^- #/gm)).toHaveLength(2);
     expect(bash).toContain("tool_call Bash");
-    expect(
-      await call(lead, "search_history", { regex: "^FAILED: \\w+\\.Partial", in: ["tool_output"] }),
-    ).toContain("250: FAILED");
-    const sub = await call(lead, "search_history", { query: "resolver.cpp", level: "subagents" });
+    expect(await search({ regex: "^FAILED: \\w+\\.Partial", in: ["tool_output"] })).toContain(
+      "250: FAILED",
+    );
+    const sub = await search({ query: "resolver.cpp", level: "subagents" });
     expect(sub).toContain("said by subagent, in a subagent");
     expect(sub).not.toContain("tool_call");
-    expect(
-      await call(lead, "search_history", { query: "/src/resolver.cpp", in: ["tool_call"] }),
-    ).toContain("tool_call Read, in a subagent");
-    expect(await call(lead, "search_history", { query: "overload", in: ["thinking"] })).toContain(
-      "thinking",
+    expect(await search({ query: "/src/resolver.cpp", in: ["tool_call"] })).toContain(
+      "tool_call Read, in a subagent",
     );
+    expect(await search({ query: "overload", in: ["thinking"] })).toContain("thinking");
     // Two characters, and case.
-    expect(await call(lead, "search_history", { query: "偏特" })).toContain("message u1");
-    expect(
-      await call(lead, "search_history", { query: "templateresolver", case_sensitive: true }),
-    ).toContain("nothing matches");
+    expect(await search({ query: "偏特" })).toContain("message u1");
+    expect(await search({ query: "templateresolver", case_sensitive: true })).toContain(
+      "nothing matches",
+    );
     // Time and pages.
-    expect(
-      await call(lead, "search_history", { query: "resolver", since: "2030-01-01" }),
-    ).toContain("nothing matches");
-    const page = await call(lead, "search_history", { query: "resolver", limit: 1 });
+    expect(await search({ query: "resolver", since: "2030-01-01" })).toContain("nothing matches");
+    const page = await search({ query: "resolver", limit: 1 });
     expect(page).toContain("(more: offset 1)");
     expect(page).toContain("message a1");
-    expect(
-      await call(lead, "search_history", { query: "resolver", limit: 1, offset: 1 }),
-    ).toContain("message u1");
-    await expect(call(lead, "search_history", { query: "x", since: "someday" })).rejects.toThrow(
-      "since: not a date",
-    );
+    expect(await search({ query: "resolver", limit: 1, offset: 1 })).toContain("message u1");
+    await expect(search({ query: "x", since: "someday" })).rejects.toThrow("since: not a date");
 
     // The whole output, by lines.
     const entry = Number(hit(failed));
@@ -270,8 +246,8 @@ describe("the lead's history tools", () => {
   });
 
   it("search like grep: phrases, context, one message, a tool by its own name, and say where else to look", async () => {
-    const { create, call, root, old } = setup();
-    const { lead } = create("clice");
+    const { createLead, call, root, old } = setup();
+    const { lead, search } = createLead();
     const log = ["build started", "step 1", "error: undefined symbol", "step 3", "done"].join("\n");
     const call1 = {
       kind: "tool_use" as const,
@@ -287,20 +263,14 @@ describe("the lead's history tools", () => {
       toolUseId: "t2",
     };
     const w = old("link errors", root, [
-      {
-        ...msg("a1", "The build links now.", Date.parse("2026-09-29T02:00:00Z")),
-        kind: "agent",
-        agentId: "a",
+      historyMessage("a1", "The build links now.", Date.parse("2026-09-29T02:00:00Z"), {
         events: [call1, panel],
-      },
-      {
-        ...msg("a2", "undefined symbol again", Date.parse("2026-09-29T03:00:00Z")),
-        kind: "agent",
-        agentId: "a",
+      }),
+      historyMessage("a2", "undefined symbol again", Date.parse("2026-09-29T03:00:00Z"), {
         events: [call1],
-      },
+      }),
     ]);
-    const context = await call(lead, "search_history", {
+    const context = await search({
       query: '"undefined symbol"',
       in: ["tool_output"],
       message: "a1",
@@ -315,44 +285,44 @@ describe("the lead's history tools", () => {
       "  4- step 3",
     ]);
     // The output of a command, whatever it printed.
-    const ninja = await call(lead, "search_history", {
+    const ninja = await search({
       call: "ninja",
       query: "done",
       session: w.id,
     });
     expect(ninja.match(/^- #/gm)).toHaveLength(2);
     expect(ninja).toContain("tool_output Bash");
-    expect(
-      await call(lead, "search_history", { call: "cmake", query: "done", session: w.id }),
-    ).toContain("nothing matches");
+    expect(await search({ call: "cmake", query: "done", session: w.id })).toContain(
+      "nothing matches",
+    );
     // Sessions in a folder.
-    expect(
-      await call(lead, "search_history", { query: "undefined", folder: "wt", in: ["said"] }),
-    ).toContain("nothing matches");
-    expect(
-      await call(lead, "search_history", { query: "undefined", folder: root, in: ["said"] }),
-    ).toContain("message a2");
+    expect(await search({ query: "undefined", folder: "wt", in: ["said"] })).toContain(
+      "nothing matches",
+    );
+    expect(await search({ query: "undefined", folder: root, in: ["said"] })).toContain(
+      "message a2",
+    );
     // A phrase is not its words anywhere.
-    expect(
-      await call(lead, "search_history", { query: '"symbol undefined"', in: ["tool_output"] }),
-    ).toContain("nothing matches");
+    expect(await search({ query: '"symbol undefined"', in: ["tool_output"] })).toContain(
+      "nothing matches",
+    );
     // An MCP tool by its own name; the command first in a call.
-    expect(await call(lead, "search_history", { tool: "start_session" })).toContain("fix in wt");
-    const calls = await call(lead, "search_history", {
+    expect(await search({ tool: "start_session" })).toContain("fix in wt");
+    const calls = await search({
       tool: "bash",
       in: ["tool_call"],
       session: w.id,
     });
     expect(calls).toContain("  1: ninja -C build");
     // Nothing said: where else it is; no such tool: the ones there are.
-    const said = await call(lead, "search_history", { query: "ninja", session: w.id });
+    const said = await search({ query: "ninja", session: w.id });
     expect(said).toContain("(nothing matches in said)");
     expect(said).toContain("(it does in 2 tool_call entries: ask with in)");
-    expect(await call(lead, "search_history", { tool: "Rust", session: w.id })).toContain(
+    expect(await search({ tool: "Rust", session: w.id })).toContain(
       "(the tools used there: Bash, mcp__panel__start_session)",
     );
     // Times without a zone are UTC, as the hits print them.
-    const late = await call(lead, "search_history", {
+    const late = await search({
       query: "undefined",
       since: "2026-09-29T02:30",
     });
@@ -387,14 +357,12 @@ describe("the lead's history tools", () => {
   });
 
   it("search the lead's own conversation and its workers' as they go", async () => {
-    const { create, call, saveAll, workers } = setup();
-    const { lead } = create("clice");
+    const { createLead, call, saveAll, workers } = setup();
+    const { lead, search } = createLead();
     await call(lead, "start_session", { title: "fix", cwd: "wt", task: "fix the lexer overflow" });
     const [worker] = workers();
     saveAll();
-    expect(await call(lead, "search_history", { query: "lexer overflow" })).toContain(
-      `${worker.id} "fix"`,
-    );
+    expect(await search({ query: "lexer overflow" })).toContain(`${worker.id} "fix"`);
   });
 
   it("reach another project's sessions when asked, and read any by its id", async () => {

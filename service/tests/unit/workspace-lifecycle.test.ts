@@ -1,39 +1,12 @@
 import { describe, it, expect, vi } from "vitest";
 import { summarizeMessage } from "../../src/workspace/summary";
-import { EventEmitter } from "events";
+import { RecordingSession, emptyUsage } from "./fakes";
 import { Workspace, WorkspaceCallbacks } from "../../src/workspace/workspace";
 import { HostRegistry, Host, HostSessionHandle, HostInfo, LocalHost } from "../../src/session/host";
-import {
-  PromptEnvelope,
-  SessionConfig,
-  SessionState,
-  StreamEvent,
-  UsageStats,
-} from "../../src/session/types";
-
-const emptyUsage: UsageStats = {
-  input_tokens: 0,
-  output_tokens: 0,
-  cache_read_tokens: 0,
-  cache_creation_tokens: 0,
-  turns: 0,
-  duration_ms: 0,
-};
+import type { SessionConfig, SessionState, StreamEvent } from "../../src/session/types";
 
 // Like ClaudeSession: abort() clears the running flag synchronously.
-class FakeSession extends EventEmitter implements HostSessionHandle {
-  sessionId: string | null = null;
-  usage: UsageStats = { ...emptyUsage };
-  isRunning = false;
-  sent: string[] = [];
-  constructor(private config: SessionConfig) {
-    super();
-  }
-  send(prompt: string | PromptEnvelope): Promise<void> {
-    this.sent.push(typeof prompt === "string" ? prompt : prompt.text);
-    this.isRunning = true;
-    return Promise.resolve();
-  }
+class FakeSession extends RecordingSession {
   abort(): void {
     this.isRunning = false;
   }
@@ -49,8 +22,10 @@ class FakeSession extends EventEmitter implements HostSessionHandle {
     this.due = false;
     return w;
   }
-  getState(): SessionState {
-    return { sessionId: this.sessionId, config: this.config, usage: this.usage };
+  signalWake() {
+    this.pendingWake = { prompt: "Check the runs.", reason: "runs" };
+    this.due = true;
+    this.emit("wakeDue");
   }
 }
 
@@ -523,9 +498,7 @@ describe("Workspace wake-ups", () => {
     };
     await ws.sendMessage("first");
     await ws.sendMessage("queued");
-    session.pendingWake = { prompt: "Check the runs.", reason: "runs" };
-    session.due = true;
-    session.emit("wakeDue");
+    session.signalWake();
     await tick();
     expect(session.sent).toEqual(["first"]);
     await finish();
@@ -544,9 +517,7 @@ describe("Workspace wake-ups", () => {
   it("holds a due wake-up while the queue is paused, and sends it once the pause ends", async () => {
     const { ws, agent, session } = makeWorkspace();
     ws.pauseAgent(agent.id, Date.now() + 60_000);
-    session.pendingWake = { prompt: "Check the runs.", reason: "runs" };
-    session.due = true;
-    session.emit("wakeDue");
+    session.signalWake();
     await tick();
     expect(session.sent).toEqual([]);
     ws.endPause(agent.id);
@@ -561,9 +532,7 @@ describe("Workspace wake-ups", () => {
     session.emit("event", { kind: "error", content: "Usage limit reached (session)." });
     await tick();
     ws.pauseAgent(agent.id, Date.now() - 1, true);
-    session.pendingWake = { prompt: "Check the runs.", reason: "runs" };
-    session.due = true;
-    session.emit("wakeDue");
+    session.signalWake();
     await tick();
     expect(session.sent).toEqual(["first"]);
     expect(ws.retryLast(agent.id)).toBe(true);

@@ -1,30 +1,50 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, fireEvent, act } from "@testing-library/react";
-import { EventItem, BannerItem, StepGroup, MessageItem } from "../src/chat/messages";
+import { render, fireEvent } from "@testing-library/react";
+import { EventItem, BannerItem } from "../src/chat/messages";
 import { Sidebar, SidebarProps, SystemStatusPanel } from "../src/sidebar/Sidebar";
 import { ConfirmDialog } from "../src/workspace/dialogs";
-import { StreamEvent, Message, Workspace, SystemStatus } from "../src/state/useServer";
+import type { Message, StreamEvent, Workspace, SystemStatus } from "../src/state/useServer";
 import { formatPiToolUse } from "../../service/src/session/pi-tool-format";
 import { applyEventsToMessage } from "../src/state/stream";
 import { agent as makeAgent, message, workspace } from "./helpers/fixtures";
 import { sidebarProps } from "./helpers/sidebar";
-
-const ev = (kind: string, over: Partial<StreamEvent> = {}): StreamEvent => ({
-  kind,
-  content: "",
-  ...over,
-});
+import {
+  advanceTime,
+  event as ev,
+  expectStaticStep,
+  messageView,
+  renderCreateDialog,
+  renderStep,
+} from "./helpers/appTestKit";
 
 const agent = makeAgent("a1", { name: "Alice", model: "claude-fable-5-1", avatar: "🤖" });
+const viewMessage = messageView([agent]);
+const viewEvent = (event: StreamEvent, onLoadDetails?: () => void) => (
+  <EventItem ev={event} onLoadDetails={onLoadDetails} />
+);
+const viewBanner = (kind: string, content: string, level?: StreamEvent["level"]) => (
+  <BannerItem ev={ev(kind, level === undefined ? { content } : { level, content })} />
+);
+const tool = (name: string, args: Parameters<typeof formatPiToolUse>[1]) =>
+  ev("tool_use", formatPiToolUse(name, args));
+const viewTool = (fields: Partial<StreamEvent>, onLoadDetails?: () => void) =>
+  viewEvent(ev("tool_use", fields), onLoadDetails);
+const summarizeTool = (event: StreamEvent) => ({
+  ...event,
+  content: event.content.split("\n")[0],
+  bodyLength: event.content.length,
+});
+
 const turn = (id: string, fields: Partial<Message> = {}) =>
   message(id, { agentId: "a1", timestamp: 0, ...fields });
 const streaming = (id: string, fields: Partial<Message> = {}) =>
   turn(id, { status: "streaming", events: [], ...fields });
+const readAtStart = ev("tool_use", { toolName: "Read", content: "**Read** `a`", contentOffset: 0 });
 
 describe("EventItem", () => {
   it("renders a tool chip with a one-line summary for single-line tools", () => {
     const { container, queryByText } = render(
-      <EventItem ev={ev("tool_use", { toolName: "Read", content: "**Read** `src/a.ts`" })} />,
+      viewTool({ toolName: "Read", content: "**Read** `src/a.ts`" }),
     );
     expect(container.querySelector(".event-chip")!.textContent).toBe("Read");
     expect(container.querySelector(".event-row")!.textContent).toBe("Read");
@@ -48,16 +68,14 @@ describe("EventItem", () => {
       toolResult: "file body",
     };
     const onLoadDetails = vi.fn();
-    const { container, queryByRole, rerender } = render(<EventItem ev={event} />);
+    const { container, queryByRole, rerender } = render(viewEvent(event));
     const history = {
-      ...event,
-      content: event.content.split("\n")[0],
-      bodyLength: event.content.length,
+      ...summarizeTool(event),
       toolResult: undefined,
       resultLength: event.toolResult.length,
     };
     for (const row of [event, history]) {
-      rerender(<EventItem ev={row} onLoadDetails={row === event ? undefined : onLoadDetails} />);
+      rerender(viewEvent(row, row === event ? undefined : onLoadDetails));
       expect(container.querySelector(".event-summary-line code")?.textContent).toBe(
         `src/a.ts${suffix}`,
       );
@@ -71,20 +89,14 @@ describe("EventItem", () => {
   it.each([[undefined], [30]])(
     "shows Pi Bash with timeout %s without a second title",
     (timeout) => {
-      const event = ev("tool_use", formatPiToolUse("bash", { command: "npm test", timeout }));
-      const history = {
-        ...event,
-        content: event.content.split("\n")[0],
-        bodyLength: event.content.length,
-      };
+      const event = tool("bash", { command: "npm test", timeout });
+      const history = summarizeTool(event);
       const onLoadDetails = vi.fn();
-      const { container, getByText, rerender } = render(
-        <EventItem ev={history} onLoadDetails={onLoadDetails} />,
-      );
+      const { container, getByText, rerender } = render(viewEvent(history, onLoadDetails));
       expect(container.querySelector(".event-content pre")).toBeNull();
       fireEvent.click(getByText(/Load details/));
       expect(onLoadDetails).toHaveBeenCalledTimes(1);
-      rerender(<EventItem ev={event} />);
+      rerender(viewEvent(event));
       expect(container.querySelector(".event-chip")?.textContent).toBe("bash");
       expect(container.querySelector(".event-summary-line code")?.textContent).toBe(
         timeout === undefined ? undefined : "timeout 30s",
@@ -107,8 +119,8 @@ describe("EventItem", () => {
       "- old\n+ new\n\n- second\n+ changed\n",
     ],
   ])("shows formatted Pi Edit %j as a diff below its path", (edits, diff) => {
-    const event = ev("tool_use", formatPiToolUse("edit", { path: "a.ts", edits }));
-    const { container } = render(<EventItem ev={event} />);
+    const event = tool("edit", { path: "a.ts", edits });
+    const { container } = render(viewEvent(event));
     expect(container.querySelector(".event-summary-line code")?.textContent).toBe("a.ts");
     expect(container.querySelector(".event-content pre code.language-diff")?.textContent).toBe(
       diff,
@@ -117,41 +129,35 @@ describe("EventItem", () => {
   });
 
   it("renders a path-only Pi Edit without an empty diff or a separate heading", () => {
-    const event = ev("tool_use", formatPiToolUse("edit", { path: "a.ts", edits: [] }));
-    const { container } = render(<EventItem ev={event} />);
+    const event = tool("edit", { path: "a.ts", edits: [] });
+    const { container } = render(viewEvent(event));
     expect(container.querySelector(".event-summary-line code")?.textContent).toBe("a.ts");
     expect(container.querySelector(".event-content")).toBeNull();
   });
 
   it("keeps the content of a Pi Write even when it contains Markdown fences", () => {
     const content = "# Hello\n```sh\necho hello\n```";
-    const event = ev("tool_use", formatPiToolUse("write", { path: "notes.md", content }));
-    const { container } = render(<EventItem ev={event} />);
+    const event = tool("write", { path: "notes.md", content });
+    const { container } = render(viewEvent(event));
     expect(container.querySelector(".event-summary-line code")?.textContent).toBe("notes.md");
     expect(container.querySelector(".event-content pre code")?.textContent).toBe(`${content}\n`);
   });
 
   it("keeps the literal backticks in a Pi Grep glob", () => {
     const glob = "src/`draft`.ts";
-    const event = ev("tool_use", formatPiToolUse("grep", { pattern: "needle", glob }));
-    const { container } = render(<EventItem ev={event} />);
+    const event = tool("grep", { pattern: "needle", glob });
+    const { container } = render(viewEvent(event));
     expect(container.textContent).toContain(glob);
   });
 
   it("distinguishes literal line breaks from backslash-n in Pi Grep paths", () => {
-    const multiline = ev(
-      "tool_use",
-      formatPiToolUse("grep", { pattern: "needle", path: "src\nlog" }),
-    );
-    const literal = ev(
-      "tool_use",
-      formatPiToolUse("grep", { pattern: "needle", path: "src\\nlog" }),
-    );
-    const { container, rerender } = render(<EventItem ev={multiline} />);
+    const multiline = tool("grep", { pattern: "needle", path: "src\nlog" });
+    const literal = tool("grep", { pattern: "needle", path: "src\\nlog" });
+    const { container, rerender } = render(viewEvent(multiline));
     expect(container.querySelector(".event-content code.language-json")?.textContent).toContain(
       `"path": ${JSON.stringify("src\nlog")}`,
     );
-    rerender(<EventItem ev={literal} />);
+    rerender(viewEvent(literal));
     expect(container.querySelector(".event-summary-line code")?.textContent).toBe(
       "needle in src\\nlog",
     );
@@ -160,7 +166,7 @@ describe("EventItem", () => {
 
   it("keeps an indented code block even when its first line matches the tool chip", () => {
     const event = ev("tool_use", { toolName: "bash", content: "    **Bash**\n    echo hello" });
-    const { container } = render(<EventItem ev={event} />);
+    const { container } = render(viewEvent(event));
     expect(container.querySelector(".event-summary-line")).toBeNull();
     expect(container.querySelector(".event-content pre code")?.textContent).toBe(
       "**Bash**\necho hello\n",
@@ -169,21 +175,21 @@ describe("EventItem", () => {
 
   it("keeps a Markdown Setext heading even when its text matches the tool chip", () => {
     const event = ev("tool_use", { toolName: "Bash", content: "**Bash**\n===\n\nCommand notes" });
-    const { container } = render(<EventItem ev={event} />);
+    const { container } = render(viewEvent(event));
     expect(container.querySelector(".event-content h1")?.textContent).toBe("Bash");
     expect(container.querySelector(".event-content p")?.textContent).toBe("Command notes");
   });
 
   it("keeps a tool heading above a line that only resembles a backtick fence", () => {
     const event = ev("tool_use", { toolName: "Bash", content: "**Bash**\n```not a `fence`" });
-    const { container } = render(<EventItem ev={event} />);
+    const { container } = render(viewEvent(event));
     expect(container.querySelector(".event-content strong")?.textContent).toBe("Bash");
     expect(container.querySelector(".event-content pre")).toBeNull();
   });
 
   it("keeps a distinct MCP name and its arguments when shown under an aliased chip", () => {
-    const event = ev("tool_use", formatPiToolUse("mcp__docs__search", { query: "pi" }));
-    const { container } = render(<EventItem ev={event} />);
+    const event = tool("mcp__docs__search", { query: "pi" });
+    const { container } = render(viewEvent(event));
     expect(container.querySelector(".event-chip")?.textContent).toBe("docs · search");
     expect(container.querySelector(".event-content strong")?.textContent).toBe("mcp__docs__search");
     expect(container.querySelector(".event-content pre code.language-json")?.textContent).toContain(
@@ -192,33 +198,23 @@ describe("EventItem", () => {
   });
 
   it("shows the body of historical or Codex Bash calls without a duplicate heading", () => {
-    const { container } = render(
-      <EventItem ev={ev("tool_use", { content: "**Bash**\n```bash\nnpm test\n```" })} />,
-    );
+    const { container } = render(viewTool({ content: "**Bash**\n```bash\nnpm test\n```" }));
     expect(container.querySelector(".event-chip")!.textContent).toBe("Bash");
     expect(container.querySelector(".event-content")!.textContent).toContain("npm test");
     expect(container.querySelector(".event-content strong")).toBeNull();
   });
 
-  it("labels thinking with its own chip", () => {
-    const { container } = render(<EventItem ev={ev("thinking", { content: "hmm" })} />);
-    expect(container.querySelector(".chip-thinking")!.textContent).toBe("Thinking");
-  });
-
-  it("shows how long a finished thinking block took", () => {
-    const { container } = render(
-      <EventItem ev={ev("thinking", { content: "hmm", durationMs: 13_700 })} />,
-    );
-    expect(container.querySelector(".chip-thinking")!.textContent).toBe("Thought for 13.7s");
-  });
-
-  it("adds the block's tokens once they are known", () => {
-    const { container } = render(
-      <EventItem ev={ev("thinking", { content: "hmm", durationMs: 13_700, tokens: 1234 })} />,
-    );
-    expect(container.querySelector(".chip-thinking")!.textContent).toBe(
+  it.each([
+    ["labels thinking with its own chip", {}, "Thinking"],
+    ["shows how long a finished thinking block took", { durationMs: 13_700 }, "Thought for 13.7s"],
+    [
+      "adds the block's tokens once they are known",
+      { durationMs: 13_700, tokens: 1234 },
       "Thought for 13.7s · 1.2k tokens",
-    );
+    ],
+  ])("%s", (_name, fields, label) => {
+    const { container } = render(viewEvent(ev("thinking", { content: "hmm", ...fields })));
+    expect(container.querySelector(".chip-thinking")!.textContent).toBe(label);
   });
 });
 
@@ -227,9 +223,7 @@ describe("BannerItem folding", () => {
     "Wake up in 25m (01:23 AM) — codex migration run takes tens of minutes\n\n> Check on the background codex migration run: tail the log, check the report, and git log for new commits.";
 
   it("shows a scheduled wake-up's label and folds its prompt until opened", () => {
-    const { container, getByText } = render(
-      <BannerItem ev={ev("notice", { level: "schedule", content: long })} />,
-    );
+    const { container, getByText } = render(viewBanner("notice", long, "schedule"));
     const banner = container.querySelector(".banner")!;
     expect(banner.className).toContain("banner-schedule");
     expect(container.querySelector(".banner-label")!.textContent).toBe("Scheduled");
@@ -246,15 +240,11 @@ describe("BannerItem folding", () => {
 
   it("labels a skill expansion and leaves short banners unfolded", () => {
     const { container } = render(
-      <BannerItem
-        ev={ev("notice", { level: "skill", content: "Base directory for this skill: /x\n# Docs" })}
-      />,
+      viewBanner("notice", "Base directory for this skill: /x\n# Docs", "skill"),
     );
     expect(container.querySelector(".banner-label")!.textContent).toBe("Skill");
     expect(container.querySelector(".banner-toggle")).not.toBeNull();
-    const { container: short } = render(
-      <BannerItem ev={ev("notice", { level: "wakeup", content: "Scheduled wake-up fired." })} />,
-    );
+    const { container: short } = render(viewBanner("notice", "Scheduled wake-up fired.", "wakeup"));
     expect(short.querySelector(".banner-toggle")).toBeNull();
     expect(short.textContent).toContain("Scheduled wake-up fired.");
   });
@@ -262,9 +252,7 @@ describe("BannerItem folding", () => {
 
 describe("BannerItem", () => {
   it("renders notices with their level and markdown content", () => {
-    const { container } = render(
-      <BannerItem ev={ev("notice", { level: "warning", content: "**Plan**\n- [ ] step" })} />,
-    );
+    const { container } = render(viewBanner("notice", "**Plan**\n- [ ] step", "warning"));
     const el = container.querySelector(".banner")!;
     expect(el.className).toContain("banner-warning");
     expect(el.querySelector("strong")!.textContent).toBe("Plan");
@@ -273,8 +261,8 @@ describe("BannerItem", () => {
   it("renders retries and compaction with kind-specific styling", () => {
     const { container } = render(
       <>
-        <BannerItem ev={ev("retry", { content: "API retry 2/10" })} />
-        <BannerItem ev={ev("compact", { content: "compacted" })} />
+        {viewBanner("retry", "API retry 2/10")}
+        {viewBanner("compact", "compacted")}
       </>,
     );
     const banners = container.querySelectorAll(".banner");
@@ -290,7 +278,7 @@ describe("MessageItem retry recovery", () => {
       const initial = streaming("m1", {
         events: [ev("retry", { content: "Retrying (1/3 in 2s): 529 overloaded" })],
       });
-      const view = (msg: Message) => <MessageItem msg={msg} agents={[agent]} compact={compact} />;
+      const view = (msg: Message) => viewMessage(msg, { compact });
       const { container, rerender } = render(view(initial));
       const updated = applyEventsToMessage(initial, [
         ev("retry", { content: "Retrying (2/3 in 4s): 529 overloaded" }),
@@ -323,7 +311,7 @@ describe("StepGroup", () => {
       ev("tool_use", { content: "**Read** `b`" }),
       ev("notice", { level: "notice", content: "note" }),
     ];
-    const { container } = render(<StepGroup group={{ step: 0, events }} />);
+    const { container } = renderStep(events);
     const chips = [...container.querySelectorAll(".step-tools .event-chip")].map(
       (c) => c.textContent,
     );
@@ -341,24 +329,20 @@ describe("streaming turn footer", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
   const msg = (over?: Partial<Message>) => streaming("m1", over);
-  const read = ev("tool_use", { toolName: "Read", content: "**Read** `a`", contentOffset: 0 });
+  const view = (fields: Partial<Message>) => viewMessage(msg(fields));
   const footer = (c: HTMLElement) => c.querySelector(".turn-footer");
-  const tick = (ms: number) =>
-    act(() => {
-      vi.advanceTimersByTime(ms);
-    });
+  const beforeDeadline = (container: HTMLElement, ms: number) => {
+    advanceTime(ms - 1);
+    expect(footer(container)).toBeNull();
+    advanceTime(1);
+  };
 
   it.each(["done", "error"] as const)(
     "mounts the footer only when a turn status is active and clears it when %s",
     (status) => {
-      const view = (over: Partial<Message> = {}) => (
-        <MessageItem msg={msg(over)} agents={[agent]} />
-      );
       const { container, rerender } = render(view({ waitingSince: Date.now() }));
       expect(footer(container)).toBeNull();
-      tick(14_999);
-      expect(footer(container)).toBeNull();
-      tick(1);
+      beforeDeadline(container, 15_000);
       const node = footer(container)!;
       expect(node).toBe(container.querySelector(".message-body")!.lastElementChild);
       expect(node.textContent).toBe("No new events for 15s");
@@ -371,9 +355,8 @@ describe("streaming turn footer", () => {
 
   it.each([false, true])("shows only the highest priority status (compact: %s)", (compact) => {
     const since = Date.now() - 45_000;
-    const view = (over: Partial<Message>, activity?: string) => (
-      <MessageItem msg={msg(over)} agents={[{ ...agent, activity }]} compact={compact} />
-    );
+    const view = (over: Partial<Message>, activity?: string) =>
+      messageView([{ ...agent, activity }])(msg(over), { compact });
     const { container, rerender } = render(view({ waitingSince: since }));
     expect(footer(container)!.textContent).toBe("No new events for 45s");
 
@@ -389,7 +372,7 @@ describe("streaming turn footer", () => {
     expect(container.querySelector(".step-header .chip-live")!.textContent).toBe("Thinking · 45s");
 
     const thinking = {
-      events: [{ ...read, toolResult: "ok" }],
+      events: [{ ...readAtStart, toolResult: "ok" }],
       liveThinkingSince: since,
       waitingSince: since,
     };
@@ -406,29 +389,24 @@ describe("streaming turn footer", () => {
 
   it("uses exact phase deadlines and does not hide an older qualifying parallel call", () => {
     vi.setSystemTime(10_000);
-    const view = (over: Partial<Message> = {}) => <MessageItem msg={msg(over)} agents={[agent]} />;
     const { container, rerender } = render(view({ waitingSince: 10_000 }));
     expect(footer(container)).toBeNull();
-    tick(250);
-    const first = { ...read, toolUseId: "read", startedAt: Date.now() };
+    advanceTime(250);
+    const first = { ...readAtStart, toolUseId: "read", startedAt: Date.now() };
     rerender(view({ events: [first] }));
-    tick(2_999);
-    expect(footer(container)).toBeNull();
-    tick(1);
+    beforeDeadline(container, 3_000);
     expect(footer(container)!.textContent).toBe("Read · 3s");
 
-    tick(250);
+    advanceTime(250);
     const second = ev("tool_use", { toolName: "Bash", toolUseId: "bash", startedAt: Date.now() });
     rerender(view({ events: [first, second] }));
     expect(footer(container)!.textContent).toBe("Read · 3s");
-    tick(3_000);
+    advanceTime(3_000);
     expect(footer(container)!.textContent).toBe("Bash · 3s");
 
-    tick(250);
+    advanceTime(250);
     rerender(view({ waitingSince: Date.now() }));
-    tick(14_999);
-    expect(footer(container)).toBeNull();
-    tick(1);
+    beforeDeadline(container, 15_000);
     expect(footer(container)!.textContent).toBe("No new events for 15s");
   });
 
@@ -436,13 +414,11 @@ describe("streaming turn footer", () => {
     vi.setSystemTime(10_000);
     const clock = vi.spyOn(Date, "now");
     try {
-      const { container } = render(
-        <MessageItem msg={msg({ waitingSince: 10_000 })} agents={[agent]} />,
-      );
+      const { container } = render(view({ waitingSince: 10_000 }));
       clock.mockImplementation(() => new Date().getTime() - 1_000);
-      tick(15_000);
+      advanceTime(15_000);
       expect(footer(container)).toBeNull();
-      tick(1_000);
+      advanceTime(1_000);
       expect(footer(container)?.textContent).toBe("No new events for 15s");
     } finally {
       clock.mockRestore();
@@ -451,50 +427,50 @@ describe("streaming turn footer", () => {
 
   it("does not say Waiting during work, even before a tool can report activity", () => {
     const waitingSince = Date.now() - 45_000;
-    const view = (over: Partial<Message>) => <MessageItem msg={msg(over)} agents={[agent]} />;
     const { container, rerender } = render(view({ waitingSince }));
     expect(footer(container)!.textContent).toBe("No new events for 45s");
-    const call = { ...read, startedAt: Date.now() };
+    const call = { ...readAtStart, startedAt: Date.now() };
     rerender(view({ waitingSince, events: [call] }));
     expect(footer(container)).toBeNull();
-    tick(2_999);
-    expect(footer(container)).toBeNull();
-    tick(1);
+    beforeDeadline(container, 3_000);
     expect(footer(container)!.textContent).toBe("Read · 3s");
     const running = ev("subagent_start", {
       subagent: { taskId: "child", description: "Working", status: "running" },
     });
     rerender(view({ waitingSince, events: [running] }));
     expect(footer(container)).toBeNull();
-    tick(6_000);
+    advanceTime(6_000);
     expect(footer(container)).toBeNull();
   });
 });
 
+const SIDEBAR_NOW = 1_800_000_000_000;
+const sidebarWorkspace = (id: string, fields: Partial<Workspace> = {}) =>
+  workspace(id, {
+    git: null,
+    pr: null,
+    createdAt: SIDEBAR_NOW - 1000,
+    lastMessageAt: SIDEBAR_NOW - 1000,
+    ...fields,
+  });
+const sidebarFixture = (fields: Partial<SidebarProps>) =>
+  sidebarProps({ now: SIDEBAR_NOW, ...fields }, () => vi.fn());
+
 describe("Sidebar archived section", () => {
-  const NOW = 1_800_000_000_000;
-  const ws = (id: string, over: Partial<Workspace> = {}) =>
-    workspace(id, {
-      project: "proj",
-      git: null,
-      pr: null,
-      createdAt: NOW - 1000,
-      lastMessageAt: NOW - 1000,
-      ...over,
+  const ws = (id: string, fields: Partial<Workspace> = {}) =>
+    sidebarWorkspace(id, { project: "proj", ...fields });
+  const base = (fields: Partial<SidebarProps> = {}) =>
+    sidebarFixture({
+      workspaces: [
+        ws("live"),
+        ws("dusty", {
+          archivedAt: SIDEBAR_NOW - 86_400_000,
+          lastMessageAt: SIDEBAR_NOW - 20 * 86_400_000,
+        }),
+      ],
+      activeWsId: "live",
+      ...fields,
     });
-  const base = (over: Partial<SidebarProps> = {}) =>
-    sidebarProps(
-      {
-        workspaces: [
-          ws("live"),
-          ws("dusty", { archivedAt: NOW - 86_400_000, lastMessageAt: NOW - 20 * 86_400_000 }),
-        ],
-        activeWsId: "live",
-        now: NOW,
-        ...over,
-      },
-      () => vi.fn(),
-    );
 
   it("folds archived workspaces into a collapsed section, its count and Clear inside", () => {
     const props = base();
@@ -544,18 +520,14 @@ describe("Sidebar archived section", () => {
 });
 
 describe("ConfirmDialog", () => {
+  const dialog = (props: Partial<React.ComponentProps<typeof ConfirmDialog>>) => (
+    <ConfirmDialog title="T" body="B" onConfirm={() => {}} onClose={() => {}} {...props} />
+  );
+
   it("confirms then closes, and cancels without confirming", () => {
     const onConfirm = vi.fn();
     const onClose = vi.fn();
-    const { getByText } = render(
-      <ConfirmDialog
-        title="T"
-        body="B"
-        confirmLabel="Do it"
-        onConfirm={onConfirm}
-        onClose={onClose}
-      />,
-    );
+    const { getByText } = render(dialog({ confirmLabel: "Do it", onConfirm, onClose }));
     fireEvent.click(getByText("Do it"));
     expect(onConfirm).toHaveBeenCalledTimes(1);
     expect(onClose).toHaveBeenCalledTimes(1);
@@ -566,7 +538,7 @@ describe("ConfirmDialog", () => {
 
   it("closes on Escape", () => {
     const onClose = vi.fn();
-    render(<ConfirmDialog title="T" body="B" onConfirm={() => {}} onClose={onClose} />);
+    render(dialog({ onClose }));
     fireEvent.keyDown(document, { key: "Escape" });
     expect(onClose).toHaveBeenCalled();
   });
@@ -574,21 +546,13 @@ describe("ConfirmDialog", () => {
   it("leaves focus alone when the parent re-renders with a new onClose", () => {
     // App passes a fresh closure on every render (each stream frame, the
     // 3 s status tick); focus must not jump back to the destructive button.
-    const dialog = (onClose: () => void) => (
-      <ConfirmDialog
-        title="T"
-        body="B"
-        confirmLabel="Delete all"
-        danger
-        onConfirm={() => {}}
-        onClose={onClose}
-      />
-    );
-    const { getByText, rerender } = render(dialog(() => {}));
+    const view = (onClose: () => void) =>
+      dialog({ confirmLabel: "Delete all", danger: true, onClose });
+    const { getByText, rerender } = render(view(() => {}));
     expect(document.activeElement).toBe(getByText("Cancel"));
     getByText("Delete all").focus();
     const onClose = vi.fn();
-    rerender(dialog(onClose));
+    rerender(view(onClose));
     expect(document.activeElement).toBe(getByText("Delete all"));
     fireEvent.keyDown(document, { key: "Escape" });
     expect(onClose).toHaveBeenCalled();
@@ -605,7 +569,7 @@ describe("StepGroup timeline", () => {
       }),
       ev("tool_use", { toolName: "Bash", content: "**Bash** ls" }),
     ];
-    const { container } = render(<StepGroup group={{ step: 0, events }} />);
+    const { container } = renderStep(events);
     const kids = [...container.children].map((el) => el.className.split(" ")[0]);
     expect(kids).toEqual(["step-group", "subagent-item", "step-group"]);
     const summaries = [...container.querySelectorAll(".step-summary")].map((e) => e.textContent);
@@ -621,37 +585,22 @@ describe("StepGroup summary", () => {
       ev("error", { content: "boom" }),
       ev("notice", { level: "notice", content: "banner outside" }),
     ];
-    const { container } = render(<StepGroup group={{ step: 0, events }} />);
+    const { container } = renderStep(events);
     expect(container.querySelector(".step-summary")!.textContent).toBe("1 thinking");
     const error = container.querySelector(".banner-error")!;
     expect(error.querySelector(".banner-label")!.textContent).toBe("Error");
     expect(error.textContent).toContain("boom");
-    const { container: c2 } = render(
-      <StepGroup group={{ step: 0, events: [ev("tool_result", { content: "x" })] }} />,
-    );
+    const { container: c2 } = renderStep([ev("tool_result", { content: "x" })]);
     expect(c2.querySelector(".step-summary")!.textContent).toBe("1 result");
   });
 });
 
 describe("Sidebar group quick-create", () => {
   it("offers a + on each folder group that creates in that folder without toggling it", () => {
-    const NOW = 1_800_000_000_000;
-    const props = sidebarProps(
-      {
-        workspaces: [
-          workspace("w", {
-            cwd: "/home/me/repo",
-            git: null,
-            pr: null,
-            createdAt: NOW - 1000,
-            lastMessageAt: NOW - 1000,
-          }),
-        ],
-        activeWsId: "w",
-        now: NOW,
-      },
-      () => vi.fn(),
-    );
+    const props = sidebarFixture({
+      workspaces: [sidebarWorkspace("w", { cwd: "/home/me/repo" })],
+      activeWsId: "w",
+    });
     const { getByTitle } = render(<Sidebar {...props} />);
     fireEvent.click(getByTitle("New workspace in /home/me/repo"));
     expect(props.onCreateIn).toHaveBeenCalledWith("/home/me/repo");
@@ -660,20 +609,12 @@ describe("Sidebar group quick-create", () => {
 });
 
 describe("CreateWorkspaceDialog initial path", () => {
-  it("pre-fills the path and derives the default name from it", async () => {
-    const { CreateWorkspaceDialog } = await import("../src/workspace/dialogs");
-    const onCreate = vi.fn();
-    const { getByPlaceholderText, getByDisplayValue, getByText } = render(
-      <CreateWorkspaceDialog
-        hosts={[]}
-        onClose={() => {}}
-        onCreate={onCreate}
-        onListDirs={() => {}}
-        dirSuggestions={{ prefix: "", dirs: [] }}
-        initialPath="/home/me/repo"
-        projectFolders={["/home/me/repo"]}
-      />,
-    );
+  it("pre-fills the path and derives the default name from it", () => {
+    const { getByPlaceholderText, getByDisplayValue, getByText, onCreate } = renderCreateDialog({
+      hosts: [],
+      initialPath: "/home/me/repo",
+      projectFolders: ["/home/me/repo"],
+    });
     expect(getByDisplayValue("/home/me/repo")).toBeTruthy();
     expect(getByPlaceholderText("repo")).toBeTruthy();
     fireEvent.click(getByText("Create session"));
@@ -683,75 +624,55 @@ describe("CreateWorkspaceDialog initial path", () => {
 
 describe("message status row and timestamps", () => {
   const base = turn("m", { content: "done", timestamp: Date.UTC(2026, 0, 1, 10, 30), events: [] });
+  const view = (fields: Partial<Message> = {}) => viewMessage({ ...base, ...fields });
 
   it("shows effort and context occupancy under the header, colored by pressure", () => {
     const { container, rerender } = render(
-      <MessageItem
-        msg={{ ...base, effort: "high", context: { tokens: 84000, window: 200000 } }}
-        agents={[agent]}
-      />,
+      view({ effort: "high", context: { tokens: 84000, window: 200000 } }),
     );
     const row = container.querySelector(".message-status")!;
     expect(row.textContent).toContain("effort high");
     expect(row.textContent).toContain("ctx 84k / 200k · 42%");
     expect(row.querySelector(".ctx-chip")!.className).not.toContain("ctx-warn");
-    rerender(
-      <MessageItem
-        msg={{ ...base, context: { tokens: 185000, window: 200000 } }}
-        agents={[agent]}
-      />,
-    );
+    rerender(view({ context: { tokens: 185000, window: 200000 } }));
     expect(container.querySelector(".ctx-chip")!.className).toContain("ctx-high");
     expect(container.querySelector(".message-status")!.textContent).not.toContain("effort");
   });
 
   it("labels a context estimate and clears it on an explicit unknown boundary", () => {
     const { container, rerender } = render(
-      <MessageItem
-        msg={{ ...base, context: { tokens: 449, window: 272000, estimated: true } }}
-        agents={[agent]}
-      />,
+      view({ context: { tokens: 449, window: 272000, estimated: true } }),
     );
     const chip = container.querySelector(".ctx-chip")!;
     expect(chip.getAttribute("title")).toBe("Context estimate: 449 / 272,000 tokens");
     expect(chip.textContent).toBe("ctx 449 / 272k · 0%");
     expect(chip.textContent).not.toContain("~");
-    rerender(<MessageItem msg={{ ...base, context: null }} agents={[agent]} />);
+    rerender(view({ context: null }));
     expect(container.querySelector(".ctx-chip")?.textContent).toBe("ctx unknown");
     expect(container.querySelector(".ctx-bar")).toBeNull();
   });
 
   it("keeps thinking time and tokens out of the header", () => {
-    const { container } = render(
-      <MessageItem
-        msg={{ ...base, thinking: { tokens: 1234, durationMs: 45_000 } }}
-        agents={[agent]}
-      />,
-    );
+    const { container } = render(view({ thinking: { tokens: 1234, durationMs: 45_000 } }));
     expect(container.querySelector(".message-status")).toBeNull();
   });
 
   it("marks turns that ran in fast mode", () => {
-    const { container } = render(<MessageItem msg={{ ...base, fast: true }} agents={[agent]} />);
+    const { container } = render(view({ fast: true }));
     const chip = container.querySelector(".fast-chip")!;
     expect(chip.textContent).toContain("fast");
     expect(container.querySelector(".message-status")!.textContent).not.toContain("effort");
   });
 
   it("renders nothing for messages without effort or context, and never for user messages", () => {
-    const { container, rerender } = render(<MessageItem msg={base} agents={[agent]} />);
+    const { container, rerender } = render(view());
     expect(container.querySelector(".message-status")).toBeNull();
-    rerender(
-      <MessageItem
-        msg={{ ...base, kind: "user", agentId: null, effort: "high" }}
-        agents={[agent]}
-      />,
-    );
+    rerender(view({ kind: "user", agentId: null, effort: "high" }));
     expect(container.querySelector(".message-status")).toBeNull();
   });
 
   it("keeps a timestamp on compact continuation messages", () => {
-    const { container } = render(<MessageItem msg={base} agents={[agent]} compact />);
+    const { container } = render(viewMessage(base, { compact: true }));
     expect(container.querySelector(".message-header")).toBeNull();
     expect(container.querySelector(".compact-header .message-time")!.textContent).toMatch(/\d/);
   });
@@ -760,12 +681,10 @@ describe("message status row and timestamps", () => {
 describe("scheduled wake-ups", () => {
   it("gives ScheduleWakeup calls a schedule chip with a readable summary", () => {
     const { container } = render(
-      <EventItem
-        ev={ev("tool_use", {
-          toolName: "ScheduleWakeup",
-          content: "**ScheduleWakeup** in 8m — watching CI\n\n> check CI",
-        })}
-      />,
+      viewTool({
+        toolName: "ScheduleWakeup",
+        content: "**ScheduleWakeup** in 8m — watching CI\n\n> check CI",
+      }),
     );
     const chip = container.querySelector(".event-chip")!;
     expect(chip.className).toContain("chip-schedule");
@@ -774,9 +693,7 @@ describe("scheduled wake-ups", () => {
   });
 
   it("renders the fired wake-up as its own banner", () => {
-    const { container } = render(
-      <BannerItem ev={ev("notice", { level: "wakeup", content: "Scheduled wake-up: check CI" })} />,
-    );
+    const { container } = render(viewBanner("notice", "Scheduled wake-up: check CI", "wakeup"));
     const el = container.querySelector(".banner")!;
     expect(el.className).toContain("banner-wakeup");
     expect(el.querySelector(".banner-label")!.textContent).toBe("Woke up");
@@ -832,10 +749,7 @@ describe("summary pages and lazy details", () => {
   it("renders a summarised thinking event as a placeholder that requests details", () => {
     const onLoad = vi.fn();
     const { container, getByText } = render(
-      <EventItem
-        ev={ev("thinking", { content: "", contentLength: 4200 })}
-        onLoadDetails={onLoad}
-      />,
+      viewEvent(ev("thinking", { content: "", contentLength: 4200 }), onLoad),
     );
     expect(container.querySelector(".event-placeholder")!.textContent).toContain("4.2k chars");
     fireEvent.click(getByText(/Load details/));
@@ -845,10 +759,7 @@ describe("summary pages and lazy details", () => {
   it("shows the result size from the summary and loads on toggle", () => {
     const onLoad = vi.fn();
     const { getByText, container } = render(
-      <EventItem
-        ev={ev("tool_use", { toolName: "Read", content: "**Read** `a`", resultLength: 12000 })}
-        onLoadDetails={onLoad}
-      />,
+      viewTool({ toolName: "Read", content: "**Read** `a`", resultLength: 12000 }, onLoad),
     );
     fireEvent.click(getByText(/^Result · 12k chars/));
     expect(onLoad).toHaveBeenCalledTimes(1);
@@ -856,26 +767,25 @@ describe("summary pages and lazy details", () => {
     expect(container.querySelector(".event-result")).toBeNull();
   });
 
-  it("requests details when a step group of a summarised message is opened", () => {
+  function openThinkingStep(fields: Partial<Message>) {
     const onLoadDetails = vi.fn();
-    const msg = turn("m1", {
-      detail: "summary",
-      events: [ev("thinking", { content: "", contentLength: 10 })],
-    });
-    const { container } = render(
-      <MessageItem msg={msg} agents={[agent]} onLoadDetails={onLoadDetails} />,
-    );
+    const { container } = render(viewMessage(turn("m1", fields), { onLoadDetails }));
     fireEvent.click(container.querySelector(".step-header")!);
+    return { container, onLoadDetails };
+  }
+
+  it("requests details when a step group of a summarised message is opened", () => {
+    const { onLoadDetails } = openThinkingStep({
+      detail: "summary",
+      events: [ev("thinking", { contentLength: 10 })],
+    });
     expect(onLoadDetails).toHaveBeenCalledWith("m1");
   });
 
   it("does not request details once the message is full", () => {
-    const onLoadDetails = vi.fn();
-    const msg = turn("m1", { events: [ev("thinking", { content: "body" })] });
-    const { container } = render(
-      <MessageItem msg={msg} agents={[agent]} onLoadDetails={onLoadDetails} />,
-    );
-    fireEvent.click(container.querySelector(".step-header")!);
+    const { container, onLoadDetails } = openThinkingStep({
+      events: [ev("thinking", { content: "body" })],
+    });
     expect(onLoadDetails).not.toHaveBeenCalled();
     expect(container.querySelector(".event-content")!.textContent).toContain("body");
   });
@@ -899,36 +809,27 @@ describe("HistoryHint", () => {
 describe("live thinking", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
-  const live = (over?: Partial<Message>) => streaming("m", over);
+  const live = (fields?: Partial<Message>) => streaming("m", fields);
+  const viewLive = (fields: Partial<Message>) => viewMessage(live(fields));
+  const viewAtStart = (liveThinking: string) =>
+    viewLive({ liveThinking, liveThinkingSince: 10_000 });
 
   it.each(["", "\n  "])(
     "does not offer controls or an empty body for %j live thinking",
     (liveThinking) => {
       vi.setSystemTime(10_000);
-      const { container, queryByRole } = render(
-        <MessageItem msg={live({ liveThinking, liveThinkingSince: 10_000 })} agents={[agent]} />,
-      );
-      const header = container.querySelector<HTMLElement>(".step-header")!;
-      expect(header.textContent).toBe("Thinking · 0s");
-      expect(header.classList.contains("step-header-static")).toBe(true);
-      expect(queryByRole("button", { name: "Expand steps" })).toBeNull();
-      expect(container.querySelector(".events-list")).toBeNull();
-      expect(container.querySelector(".trace-collapse")).toBeNull();
-      fireEvent.click(header);
-      expect(container.querySelector(".events-list")).toBeNull();
+      const view = render(viewAtStart(liveThinking));
+      expectStaticStep(view, "Thinking · 0s");
     },
   );
 
   it("turns the same empty thinking box into an expandable trace when text arrives", () => {
     vi.setSystemTime(10_000);
-    const view = (liveThinking: string) => (
-      <MessageItem msg={live({ liveThinking, liveThinkingSince: 10_000 })} agents={[agent]} />
-    );
-    const { container, rerender, getByRole } = render(view(""));
+    const { container, rerender, getByRole } = render(viewAtStart(""));
     const box = container.querySelector(".step-group")!;
     const header = container.querySelector(".step-header")!;
 
-    rerender(view("Weighing the options."));
+    rerender(viewAtStart("Weighing the options."));
     expect(container.querySelector(".step-group")).toBe(box);
     expect(container.querySelector(".step-header")).toBe(header);
     const toggle = getByRole("button", { name: "Expand steps" });
@@ -938,19 +839,17 @@ describe("live thinking", () => {
       "Weighing the options.",
     );
 
-    rerender(view("Weighing the options. Still thinking."));
+    rerender(viewAtStart("Weighing the options. Still thinking."));
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
     expect(container.querySelector(".live-thinking")!.textContent).toContain("Still thinking.");
   });
 
   it("streams the whole block as an item of an open step box, with a ticking timer in its header", () => {
     vi.setSystemTime(10_000);
-    const events = [
-      ev("tool_use", { toolName: "Read", content: "**Read** `a`", contentOffset: 0 }),
-    ];
+    const events = [readAtStart];
     const view = (liveThinking: string) =>
-      live({ events, liveThinking, liveThinkingSince: 10_000 });
-    const { container, rerender } = render(<MessageItem msg={view("")} agents={[agent]} />);
+      viewLive({ events, liveThinking, liveThinkingSince: 10_000 });
+    const { container, rerender } = render(view(""));
     const panel = () => container.querySelector(".live-thinking");
     const boxes = () => container.querySelectorAll(".step-group");
     const header = boxes()[0].querySelector(".step-header")!;
@@ -964,18 +863,16 @@ describe("live thinking", () => {
     expect(boxes()[0].classList.contains("open")).toBe(true);
     expect(panel()!.querySelector(".event-row")).toBeNull();
     expect(panel()!.querySelector(".event-content")).toBeNull();
-    act(() => {
-      vi.advanceTimersByTime(3_000);
-    });
+    advanceTime(3_000);
     expect(header.querySelector(".chip-live")!.textContent).toBe("Thinking · 3s");
     expect(container.querySelector(".turn-footer")).toBeNull();
     expect(container.textContent.match(/Thinking · 3s/g)).toHaveLength(1);
 
     // Each fragment adds to what is shown; nothing scrolls away or is cut.
     const first = "First I check the **states**.";
-    rerender(<MessageItem msg={view(first)} agents={[agent]} />);
+    rerender(view(first));
     const long = first + "\n\n" + "x".repeat(2000) + " the tail";
-    rerender(<MessageItem msg={view(long)} agents={[agent]} />);
+    rerender(view(long));
     expect(panel()!.querySelector(".event-row")).toBeNull();
     const body = panel()!.querySelector(".event-content")!;
     expect(body.querySelector("strong")!.textContent).toBe("states");
@@ -983,15 +880,9 @@ describe("live thinking", () => {
 
     // Finished thinking replaces the live item without closing the box.
     rerender(
-      <MessageItem
-        msg={live({
-          events: [
-            ...events,
-            ev("thinking", { content: long, contentOffset: 0, durationMs: 5_000 }),
-          ],
-        })}
-        agents={[agent]}
-      />,
+      viewLive({
+        events: [...events, ev("thinking", { content: long, contentOffset: 0, durationMs: 5_000 })],
+      }),
     );
     expect(panel()).toBeNull();
     expect(boxes()).toHaveLength(1);
@@ -1008,10 +899,7 @@ describe("live thinking", () => {
 
   it("gives a first-thing thinking block a folded box of its own", () => {
     const { container, rerender } = render(
-      <MessageItem
-        msg={live({ liveThinking: "Let me see.", liveThinkingSince: Date.now() })}
-        agents={[agent]}
-      />,
+      viewLive({ liveThinking: "Let me see.", liveThinkingSince: Date.now() }),
     );
     const box = () => container.querySelector(".step-group")!;
     const original = box();
@@ -1022,26 +910,18 @@ describe("live thinking", () => {
     fireEvent.click(header);
     expect(box().querySelector(".live-thinking > .event-row")).toBeNull();
     expect(box().querySelector(".live-thinking")!.textContent).toBe("Let me see.");
-    void act(() => vi.advanceTimersByTime(1_000));
+    advanceTime(1_000);
     expect(header.querySelector("button")?.getAttribute("aria-expanded")).toBe("true");
     expect(header.textContent).toContain("Thinking · 1s");
     expect(container.textContent.match(/Thinking · 1s/g)).toHaveLength(1);
     expect(container.querySelector(".turn-footer")).toBeNull();
     fireEvent.click(box().querySelector(".step-header")!);
     expect(box().querySelector(".live-thinking")).toBeNull();
-    rerender(
-      <MessageItem
-        msg={live({ liveThinking: "Let me see. More.", liveThinkingSince: Date.now() })}
-        agents={[agent]}
-      />,
-    );
+    rerender(viewLive({ liveThinking: "Let me see. More.", liveThinkingSince: Date.now() }));
     expect(box().className).not.toContain("open");
     // Finished, the block lands in that same box.
     rerender(
-      <MessageItem
-        msg={live({ events: [ev("thinking", { content: "Let me see. More.", contentOffset: 0 })] })}
-        agents={[agent]}
-      />,
+      viewLive({ events: [ev("thinking", { content: "Let me see. More.", contentOffset: 0 })] }),
     );
     expect(container.querySelectorAll(".step-group")).toHaveLength(1);
     expect(box()).toBe(original);
@@ -1052,12 +932,11 @@ describe("live thinking", () => {
   it.each([false, true])(
     "keeps the first-thinking box across the closing flush (open: %s)",
     (open) => {
-      const view = (msg: Message) => <MessageItem msg={msg} agents={[agent]} />;
-      const { container, rerender } = render(view(live()));
+      const { container, rerender } = render(viewLive({}));
       let msg = applyEventsToMessage(live(), [
         ev("thinking_delta", { startedAt: Date.now(), content: "Reasoned." }),
       ]);
-      rerender(view(msg));
+      rerender(viewMessage(msg));
       const box = container.querySelector(".step-group")!;
       const toggle = box.querySelector("button")!;
       if (open) fireEvent.click(toggle);
@@ -1065,7 +944,7 @@ describe("live thinking", () => {
       msg = applyEventsToMessage(msg, [
         ev("thinking_delta", { durationMs: 6_000, thinkingFollows: true }),
       ]);
-      rerender(view(msg));
+      rerender(viewMessage(msg));
       expect(container.querySelector(".step-group")).toBe(box);
       expect(box.querySelector("button")).toBe(toggle);
       expect(toggle.getAttribute("aria-expanded")).toBe(String(open));
@@ -1075,7 +954,7 @@ describe("live thinking", () => {
       msg = applyEventsToMessage(msg, [
         ev("thinking", { content: "Reasoned.", durationMs: 6_000 }),
       ]);
-      rerender(view(msg));
+      rerender(viewMessage(msg));
       expect(container.querySelector(".step-group")).toBe(box);
       expect(toggle.getAttribute("aria-expanded")).toBe(String(open));
       expect(box.querySelector(".step-summary")!.textContent).toBe("1 thinking");
@@ -1087,24 +966,20 @@ describe("live thinking", () => {
     const initial = applyEventsToMessage(live(), [
       ev("thinking_delta", { startedAt: Date.now(), content: "Discarded draft." }),
     ]);
-    const view = (msg: Message) => <MessageItem msg={msg} agents={[agent]} />;
-    const { container, rerender } = render(view(initial));
+    const { container, rerender } = render(viewMessage(initial));
     fireEvent.click(container.querySelector(".step-header")!);
     expect(container.querySelector(".live-thinking")?.textContent).toBe("Discarded draft.");
-    rerender(view(applyEventsToMessage(initial, [ev("thinking_delta", { durationMs: 1_000 })])));
+    rerender(
+      viewMessage(applyEventsToMessage(initial, [ev("thinking_delta", { durationMs: 1_000 })])),
+    );
     expect(container.querySelector(".step-group")).toBeNull();
     expect(container.textContent).not.toContain("Discarded draft.");
   });
 
   it("keeps the folded box that follows text when its thinking ends", () => {
-    const events = [
-      ev("tool_use", { toolName: "Read", content: "**Read** `a`", contentOffset: 0 }),
-    ];
+    const events = [readAtStart];
     const { container, rerender } = render(
-      <MessageItem
-        msg={live({ events, content: "Found it.", liveThinking: "Now", liveThinkingSince: 0 })}
-        agents={[agent]}
-      />,
+      viewLive({ events, content: "Found it.", liveThinking: "Now", liveThinkingSince: 0 }),
     );
     const items = () => [...container.querySelectorAll(".message-content p, .step-group")];
     const before = items();
@@ -1113,13 +988,10 @@ describe("live thinking", () => {
     expect(before[2].textContent).toMatch(/^▸Thinking · \d+s$/);
     expect(container.querySelector(".turn-footer")).toBeNull();
     rerender(
-      <MessageItem
-        msg={live({
-          events: [...events, ev("thinking", { content: "Now", contentOffset: 9 })],
-          content: "Found it.",
-        })}
-        agents={[agent]}
-      />,
+      viewLive({
+        events: [...events, ev("thinking", { content: "Now", contentOffset: 9 })],
+        content: "Found it.",
+      }),
     );
     expect(items()).toHaveLength(3);
     expect(items()[2]).toBe(before[2]);
@@ -1141,14 +1013,11 @@ describe("live thinking", () => {
   ])("hosts live thinking in a trailing step header after a %s without a footer", (_kind, prev) => {
     vi.setSystemTime(20_000);
     const { container, rerender } = render(
-      <MessageItem
-        msg={live({
-          events: [prev],
-          liveThinking: "Reviewing result.",
-          liveThinkingSince: 16_000,
-        })}
-        agents={[agent]}
-      />,
+      viewLive({
+        events: [prev],
+        liveThinking: "Reviewing result.",
+        liveThinkingSince: 16_000,
+      }),
     );
     const box = container.querySelector(".step-group")!;
     expect(box.querySelector(".step-header .chip-live")!.textContent).toBe("Thinking · 4s");
@@ -1160,15 +1029,12 @@ describe("live thinking", () => {
     );
 
     rerender(
-      <MessageItem
-        msg={live({
-          events: [
-            prev,
-            ev("thinking", { content: "Reviewing result.", durationMs: 5_000, contentOffset: 0 }),
-          ],
-        })}
-        agents={[agent]}
-      />,
+      viewLive({
+        events: [
+          prev,
+          ev("thinking", { content: "Reviewing result.", durationMs: 5_000, contentOffset: 0 }),
+        ],
+      }),
     );
     expect(container.querySelector(".step-group")).toBe(box);
     expect(box.querySelector(".step-header .chip-live")).toBeNull();
@@ -1196,8 +1062,8 @@ describe("live thinking", () => {
       liveThinkingSince: 26_000,
     });
 
-    const a = render(<MessageItem msg={streamed} agents={[agent]} />);
-    const b = render(<MessageItem msg={snapshot} agents={[agent]} />);
+    const a = render(viewMessage(streamed));
+    const b = render(viewMessage(snapshot));
     for (const view of [a, b]) {
       expect(view.container.querySelector(".step-summary")!.textContent).toBe("1 tool call");
       expect(view.container.querySelector(".step-header .chip-live")!.textContent).toBe(
@@ -1213,7 +1079,7 @@ describe("live thinking", () => {
     const resumed = applyEventsToMessage(snapshot, [
       ev("thinking_delta", { startedAt: 26_000, content: "Next check." }),
     ]);
-    b.rerender(<MessageItem msg={resumed} agents={[agent]} />);
+    b.rerender(viewMessage(resumed));
     fireEvent.click(b.container.querySelector(".step-header")!);
     expect(b.container.querySelector(".live-thinking > .event-row")).toBeNull();
     expect(b.container.querySelector(".live-thinking .event-content")!.textContent).toBe(

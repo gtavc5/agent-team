@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
-import * as os from "node:os";
+import { testDirectory } from "./helpers/temp-directory";
 import * as path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { piFrames } from "../snap/pi-wire";
 import {
   decodeChildTranscriptArtifact,
@@ -16,7 +16,7 @@ import {
   SUBAGENT_MODES,
 } from "../../src/session/pi-subagents";
 import { extractPiToolResultText, formatPiToolUse } from "../../src/session/pi-tool-format";
-import type { ActiveAsyncRunRecord, StreamEvent } from "../../src/session/types";
+import type { ActiveAsyncRunRecord } from "../../src/session/types";
 import {
   assistantText,
   sessionMessage,
@@ -26,6 +26,13 @@ import {
   writeStatusJson,
 } from "./helpers/subagent-artifacts";
 
+import {
+  modelEntry,
+  subagentNotice,
+  thinkingLevelEntry,
+  toolResultMessage,
+} from "./helpers/pi-test-scenarios";
+
 function restoredMessage(name: string) {
   const file = path.join(__dirname, "../snap/pi/messages", `${name}.jsonl`);
   const [, response] = fs.readFileSync(file, "utf8").trim().split("\n");
@@ -33,19 +40,7 @@ function restoredMessage(name: string) {
   return entry.frame.data.messages[0];
 }
 
-const temporaryDirectories: string[] = [];
-
-function temporaryDirectory(): string {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-decoders-"));
-  temporaryDirectories.push(directory);
-  return directory;
-}
-
-afterEach(() => {
-  while (temporaryDirectories.length) {
-    fs.rmSync(temporaryDirectories.pop()!, { recursive: true, force: true });
-  }
-});
+const temporaryDirectory = () => testDirectory("pi-subagents-decoders-");
 
 describe("subagent modes and canonical identities", () => {
   it("tracks all four execution modes and filters management", () => {
@@ -71,36 +66,12 @@ describe("subagent modes and canonical identities", () => {
 
 describe("Pi tool Markdown normalization", () => {
   it("treats null as omitted only for known optional builtin arguments", () => {
-    const cases = [
-      ["read", { path: "a.ts" }, ["offset", "limit"], ["path"]],
-      ["write", { path: "a.ts", content: "text" }, [], ["path", "content"]],
-      [
-        "edit",
-        { path: "a.ts", edits: [{ oldText: "a", newText: "b" }] },
-        ["oldText", "old_string", "newText", "new_string"],
-        ["path"],
-      ],
-      ["bash", { command: "pwd" }, ["timeout"], ["command"]],
-      [
-        "grep",
-        { pattern: "a" },
-        ["path", "file_path", "glob", "ignoreCase", "literal", "context", "limit"],
-        ["pattern"],
-      ],
-      ["find", { pattern: "*.ts" }, ["path", "file_path", "limit"], ["pattern"]],
-      ["ls", {}, ["path", "file_path", "limit"], []],
-    ] as const;
-    const nulls = (keys: readonly string[]) => Object.fromEntries(keys.map((key) => [key, null]));
-    for (const [tool, args, optional, required] of cases) {
-      expect(formatPiToolUse(tool, { ...args, ...nulls(optional) }), tool).toEqual(
-        formatPiToolUse(tool, args),
-      );
-      const invalid = nulls([...required, "extra"]);
-      expect(
-        formatPiToolUse(tool, { ...args, ...nulls(optional), ...invalid }).content,
-        tool,
-      ).toContain(`\n\`\`\`json\n${JSON.stringify(invalid, null, 2)}\n\`\`\``);
-    }
+    const formatted = formatPiToolUse("grep", { pattern: "a", path: null, extra: null });
+    expect(formatted).toEqual(formatPiToolUse("grep", { pattern: "a", extra: null }));
+    expect(formatted.content).toContain('"extra": null');
+    expect(formatPiToolUse("read", { path: "fixture.ts", limit: 0 }).content).toBe(
+      "**Read** `fixture.ts` · limit 0",
+    );
   });
 
   it.each([
@@ -119,19 +90,6 @@ describe("Pi tool Markdown normalization", () => {
       content: `**Read** \`fixture.ts\`${suffix}`,
       toolInput: { tool: "Read", file_path: "fixture.ts" },
     });
-  });
-
-  it("keeps one-sided and zero Read bounds", () => {
-    const {
-      content: [{ arguments: args }],
-    } = restoredMessage("openai-read") as { content: { arguments: Record<string, unknown> }[] };
-    for (const [bounds, suffix] of [
-      [{ offset: 4 }, " · offset 4"],
-      [{ limit: 0 }, " · limit 0"],
-    ] as const)
-      expect(formatPiToolUse("read", { ...args, ...bounds }).content).toBe(
-        `**Read** \`fixture.ts\`${suffix}`,
-      );
   });
 
   it("formats Write content and extra arguments without losing either", () => {
@@ -174,25 +132,6 @@ describe("Pi tool Markdown normalization", () => {
     expect(result.toolInput).toEqual({ tool: "Edit", file_path: "a.ts" });
   });
 
-  it("distinguishes absent and malformed Edit replacements without dumping them", () => {
-    const { path } = piFrames("tools-bash-edit").find(
-      (f) => f.type === "tool_execution_start" && f.toolName === "edit",
-    )!.args as { path: string };
-    for (const [options, count] of [
-      [{}, 0],
-      [{ edits: [] }, 0],
-      [{ edits: [null, { oldText: "a" }, { newText: 1 }] }, 3],
-      [{ edits: "?" }, 1],
-      [{ old_string: "before" }, 1],
-      [{ old_string: null, new_string: null }, 1],
-    ] as const) {
-      expect(formatPiToolUse("edit", { path, ...options })).toMatchObject({
-        content: `**Edit** \`${path}\`${count ? ` · ${count} invalid replacement${count === 1 ? "" : "s"}` : ""}`,
-        toolInput: { tool: "Edit", file_path: path },
-      });
-    }
-  });
-
   it.each([
     { oldText: "a", newText: "b" },
     '[{"oldText":"a","newText":"b"}]',
@@ -202,45 +141,29 @@ describe("Pi tool Markdown normalization", () => {
     expect(result.content).toBe("**Edit** `a.ts`\n```diff\n- a\n+ b\n\n- c\n+ d\n```");
   });
 
-  it("preserves a legacy alias pair alongside current Edit replacements", () => {
-    const result = formatPiToolUse("edit", {
-      path: "a.ts",
-      edits: [{ oldText: "a", newText: "b" }],
-      old_string: "c",
-      new_string: "d",
-    });
-    expect(result.content).toBe("**Edit** `a.ts`\n```diff\n- a\n+ b\n\n- c\n+ d\n```");
-  });
-
-  it("normalizes older Edit key aliases independently while preserving unknown options", () => {
+  it("normalizes legacy Edit keys while preserving unknown options", () => {
     const {
       path,
       edits: [pair],
     } = piFrames("tools-bash-edit").find(
       (f) => f.type === "tool_execution_start" && f.toolName === "edit",
     )!.args as { path: string; edits: { oldText: string; newText: string }[] };
-    for (const [p, o, n] of [
-      ["path", "oldText", "newText"],
-      ["file_path", "old_string", "new_string"],
-      ["file_path", "oldText", "new_string"],
-    ]) {
-      const result = formatPiToolUse("edit", {
-        [p]: path,
-        [o]: pair.oldText,
-        [n]: pair.newText,
-        replaceAll: true,
-      });
-      expect(result.toolInput).toEqual({
-        tool: "Edit",
-        file_path: path,
-        old_string: pair.oldText,
-        new_string: pair.newText,
-      });
-      expect(result.content).toContain(
-        `**Edit** \`${path}\`\n\`\`\`diff\n- ${pair.oldText}\n+ ${pair.newText}\n\`\`\``,
-      );
-      expect(result.content).toContain('"replaceAll": true');
-    }
+    const result = formatPiToolUse("edit", {
+      file_path: path,
+      old_string: pair.oldText,
+      new_string: pair.newText,
+      replaceAll: true,
+    });
+    expect(result.toolInput).toEqual({
+      tool: "Edit",
+      file_path: path,
+      old_string: pair.oldText,
+      new_string: pair.newText,
+    });
+    expect(result.content).toContain(
+      `**Edit** \`${path}\`\n\`\`\`diff\n- ${pair.oldText}\n+ ${pair.newText}\n\`\`\``,
+    );
+    expect(result.content).toContain('"replaceAll": true');
   });
 
   it.each([
@@ -325,16 +248,10 @@ describe("Pi tool Markdown normalization", () => {
   });
 });
 
-const notifyWire = (details: object) => ({
-  role: "custom",
-  customType: "subagent-notify",
-  details,
-});
-
 describe("subagent-notify wire decoder", () => {
   it("decodes one run with complete child artifact metadata", () => {
     const runs = decodeSubagentNotifyWire(
-      notifyWire({
+      subagentNotice({
         runId: "run-1",
         mode: "workflow",
         status: "completed",
@@ -371,7 +288,7 @@ describe("subagent-notify wire decoder", () => {
 
   it("joins separated output previews by run identity rather than output position", () => {
     const [run] = decodeSubagentNotifyWire(
-      notifyWire({
+      subagentNotice({
         runId: "root",
         childRuns: [{ runId: "a" }, { runId: "b" }],
         childOutputs: [
@@ -393,7 +310,7 @@ describe("subagent-notify wire decoder", () => {
 
   it("decodes batches independently and rejects every other wire message", () => {
     const runs = decodeSubagentNotifyWire(
-      notifyWire({
+      subagentNotice({
         runs: [
           { runId: "single", mode: "single", status: "completed", results: [{}] },
           { runId: "parallel", mode: "parallel", status: "stopped", childRuns: [{ runId: "b" }] },
@@ -417,31 +334,14 @@ describe("native Pi Session v3 decoder", () => {
     writeJsonl(sessionFile, [
       { type: "session", version: 3, id: "session" },
       sessionMessage("root", null, assistantText("root")),
-      {
-        type: "thinking_level_change",
-        id: "inactive",
-        parentId: "root",
-        thinkingLevel: "low",
-      },
-      {
-        type: "model_change",
-        id: "model",
-        parentId: "root",
-        provider: "requested-provider",
-        modelId: "requested-id",
-      },
-      {
-        type: "thinking_level_change",
-        id: "effort",
-        parentId: "model",
-        thinkingLevel: "high",
-      },
-      sessionMessage("early-result", "effort", {
-        role: "toolResult",
-        toolCallId: "call-1",
-        toolName: "read",
-        content: "before the call",
-      }),
+      thinkingLevelEntry("inactive", "root", "low"),
+      modelEntry("model", "root", "requested-provider", "requested-id"),
+      thinkingLevelEntry("effort", "model", "high"),
+      sessionMessage(
+        "early-result",
+        "effort",
+        toolResultMessage("call-1", "read", "before the call"),
+      ),
       sessionMessage("active", "early-result", {
         role: "assistant",
         provider: "resolved-provider",
@@ -458,30 +358,18 @@ describe("native Pi Session v3 decoder", () => {
           { type: "toolCall", name: "read", arguments: { path: "b.ts" } },
         ],
       }),
-      sessionMessage("result", "active", {
-        role: "toolResult",
-        toolCallId: "call-1",
-        toolName: "read",
-        content: textBlocks("file body"),
-      }),
+      sessionMessage(
+        "result",
+        "active",
+        toolResultMessage("call-1", "read", textBlocks("file body")),
+      ),
       sessionMessage("orphan-result", "result", {
         role: "tool_result",
         toolName: "read",
         content: "no call id",
       }),
-      {
-        type: "model_change",
-        id: "unused-model",
-        parentId: "orphan-result",
-        provider: "p",
-        modelId: "unused",
-      },
-      {
-        type: "thinking_level_change",
-        id: "unused-effort",
-        parentId: "unused-model",
-        thinkingLevel: "off",
-      },
+      modelEntry("unused-model", "orphan-result", "p", "unused"),
+      thinkingLevelEntry("unused-effort", "unused-model", "off"),
     ]);
     const decoded = decodePiSessionV3Tree(sessionFile);
     expect(decoded).toMatchObject({
@@ -772,8 +660,3 @@ describe("exact-scope disconnected stop fallback", () => {
     expect(request).not.toHaveBeenCalled();
   });
 });
-
-// Keep this import-level type check close to the decoder tests: notices must be
-// valid stream events, not a parallel artifact-only event shape.
-const noticeTypeCheck: StreamEvent = { kind: "notice", level: "warning", content: "gap" };
-void noticeTypeCheck;

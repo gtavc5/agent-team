@@ -23,7 +23,7 @@
 [auth]
 username = "agent"
 # Plain-text password checked against the form input.
-# For production, consider hashing; the server compares raw values.
+# Use a long random password and restrict access to this file.
 password = "changeme"
 # Random hex string used to sign session cookies. Generate with:
 #   openssl rand -hex 32

@@ -1,7 +1,7 @@
 // A ProjectManager over real Workspaces whose sessions are fakes: tools are
 // called the way the CLI would, through the toolset the session was given.
 import * as fs from "fs";
-import * as os from "os";
+import { testDirectory } from "./helpers/temp-directory";
 import * as path from "path";
 import { afterEach, vi } from "vitest";
 import { ProjectManager, type ProjectHost } from "../../src/project/manager";
@@ -12,18 +12,12 @@ import { HistoryService } from "../../src/workspace/history-service";
 import { closeHistory, historyFile, historyIndexFile, historyOf } from "../../src/workspace/state";
 import { FakeHost, FakeSession } from "./fakes";
 
-const dirs: string[] = [];
 const managers: ProjectManager[] = [];
 const closers: Array<() => Promise<void> | void> = [];
-export function tmpDir(): string {
-  const d = fs.mkdtempSync(path.join(os.tmpdir(), "agent-team-projects-"));
-  dirs.push(d);
-  return d;
-}
+export const tmpDir = () => testDirectory("agent-team-projects-");
 afterEach(async () => {
   for (const m of managers.splice(0)) m.close();
   for (const c of closers.splice(0)) await c();
-  for (const d of dirs.splice(0)) fs.rmSync(d, { recursive: true, force: true });
 });
 
 export const tick = () => new Promise((r) => setTimeout(r, 0));

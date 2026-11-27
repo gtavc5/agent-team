@@ -1,10 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, renderHook } from "@testing-library/react";
-import { App } from "../src/App";
+import { act, fireEvent, render } from "@testing-library/react";
 import { MessageItem, StepGroup } from "../src/chat/messages";
 import { reachable } from "../src/project/NotesView";
 import {
-  useServer,
   type AgentInfo,
   type CommandInfo,
   type Message,
@@ -16,16 +14,27 @@ import {
 import { CreateProjectDialog } from "../src/workspace/dialogs";
 import { UiDialogModal } from "../src/workspace/UiDialogModal";
 import { QuotaPanel } from "../src/sidebar/QuotaPanel";
-import { QUOTA_STALE_AFTER } from "../../shared/quota";
-import { FakeSocket, initFrame as makeInit, messagePage } from "./fakeSocket";
+import { QUOTA_STALE_AFTER, type QuotaRow } from "../../shared/quota";
+import { type FakeSocket, initFrame as makeInit, messagePage } from "./fakeSocket";
 import { renderBoard } from "./helpers/board";
 import {
   agent as makeAgent,
   message,
+  messageDoneFrame,
+  newMessageFrame,
   project as makeProject,
   workspace as makeWorkspace,
 } from "./helpers/fixtures";
 import { stubAppSocket } from "./helpers/projectApp";
+import {
+  advanceTime,
+  latestSocket,
+  mountServerHook,
+  mountStateApp,
+  openSocket,
+  receive,
+  setVisibility,
+} from "./helpers/stateTestKit";
 
 const NOW = 1_800_000_000_000;
 const agent = makeAgent("a1", {
@@ -36,6 +45,7 @@ const agent = makeAgent("a1", {
 });
 const workspace = (id: string, agents: AgentInfo[] = [agent]) =>
   makeWorkspace(id, { cwd: `/${id}`, agents, createdAt: NOW });
+const twoWorkspaces = () => [workspace("w1"), workspace("w2")];
 const command = (name: string, source: CommandInfo["source"] = "pi"): CommandInfo => ({
   name,
   description: `${name} description`,
@@ -56,39 +66,30 @@ const dialog = (method: UiDialogMethod, over: Partial<UiDialogRequest> = {}): Ui
   ...over,
 });
 
-function receive(sock: FakeSocket, frame: unknown) {
-  act(() => sock.receive(frame));
-}
-
 const initFrame = (workspaces: Workspace[] = [workspace("w1")], fields?: Record<string, unknown>) =>
   makeInit(workspaces, fields);
 
+const quotaRow = (
+  provider: string,
+  name: string,
+  observedAt: number,
+  windows: QuotaRow["windows"],
+  fields: Partial<QuotaRow> = {},
+): QuotaRow => ({ provider, name, observedAt, windows, availability: "available", ...fields });
+const quotaState = (rows: QuotaRow[]) => ({ refreshing: false, rows });
+
 it("hydrates sidebar quota on init and reconnect, refreshes without a turn and expands inline details", () => {
-  const app = render(<App />);
-  const sock = FakeSocket.instances.at(-1)!;
-  act(() => sock.open());
+  const { view: app, sock } = mountStateApp();
   const now = Date.now();
-  const row = {
-    provider: "antigravity-acp",
-    name: "Gemini",
-    availability: "available",
-    observedAt: now - 120000,
-    windows: [{ label: "weekly", usedPct: 34, resetsAt: now + 3600000 }],
-  };
-  const quota = {
-    refreshing: false,
-    rows: [
-      row,
-      {
-        provider: "native-codex",
-        name: "",
-        availability: "unavailable",
-        reason: "usage unavailable",
-        observedAt: 0,
-        windows: [],
-      },
-    ],
-  };
+  const quota = quotaState([
+    quotaRow("antigravity-acp", "Gemini", now - 120000, [
+      { label: "weekly", usedPct: 34, resetsAt: now + 3600000 },
+    ]),
+    quotaRow("native-codex", "", 0, [], {
+      availability: "unavailable",
+      reason: "usage unavailable",
+    }),
+  ]);
   receive(sock, initFrame([], { quota }));
   expect(app.getByText("Quota used")).toBeTruthy();
   const agyRow = app.getByRole("button", { name: /Agy · Gemini/ });
@@ -130,7 +131,7 @@ it("hydrates sidebar quota on init and reconnect, refreshes without a turn and e
   expect((app.getByRole("button", { name: "Refreshing…" }) as HTMLButtonElement).disabled).toBe(
     true,
   );
-  receive(sock, initFrame([], { quota: { refreshing: false, rows: [] } }));
+  receive(sock, initFrame([], { quota: quotaState([]) }));
   expect(app.queryByRole("button", { name: /Agy · Gemini/ })).toBeNull();
 });
 
@@ -142,29 +143,14 @@ it("ages quota without websocket traffic", () => {
       <QuotaPanel
         now={now}
         connected={false}
-        quota={{
-          refreshing: false,
-          rows: [
-            {
-              provider: "acp",
-              name: "g",
-              availability: "available",
-              observedAt: now,
-              windows: [{ label: "5h", usedPct: 20 }],
-            },
-          ],
-        }}
+        quota={quotaState([quotaRow("acp", "g", now, [{ label: "5h", usedPct: 20 }])])}
       />,
     );
     const row = view.getByRole("button", { name: /acp · g/ });
     expect(row.textContent).not.toContain("stale");
-    act(() => {
-      vi.advanceTimersByTime(60_001);
-    });
+    advanceTime(60_001);
     expect(row.textContent).not.toContain("stale");
-    act(() => {
-      vi.advanceTimersByTime(QUOTA_STALE_AFTER - 60_001);
-    });
+    advanceTime(QUOTA_STALE_AFTER - 60_001);
     expect(row.textContent).not.toContain("stale");
     fireEvent.click(row);
     expect(view.getByText(/stale · Updated 15m ago/)).toBeTruthy();
@@ -175,17 +161,10 @@ it("ages quota without websocket traffic", () => {
 
 it("sends non-forced quota hints on open and foreground, not on the heartbeat", () => {
   vi.useFakeTimers();
-  const visibility = (state: "visible" | "hidden") => {
-    Object.defineProperty(document, "visibilityState", { value: state, configurable: true });
-    act(() => {
-      document.dispatchEvent(new Event("visibilitychange"));
-    });
-  };
+  const visibility = (state: "visible" | "hidden") => act(() => setVisibility(state));
   try {
     visibility("visible");
-    const { result } = renderHook(() => useServer());
-    const sock = FakeSocket.instances.at(-1)!;
-    act(() => sock.open());
+    const { result, sock } = mountServerHook();
     expect(sock.frames()).toEqual([{ type: "refresh_quota", force: false }]);
     act(() => {
       result.current.refreshQuota(true);
@@ -205,17 +184,13 @@ it("sends non-forced quota hints on open and foreground, not on the heartbeat", 
       if ((JSON.parse(data) as { type?: string }).type === "ping") sock.receive({ type: "pong" });
     });
     sock.sent = [];
-    act(() => {
-      vi.advanceTimersByTime(30_000);
-    });
+    advanceTime(30_000);
     expect(sock.frames()).toEqual([{ type: "ping" }]);
 
     act(() => sock.drop());
-    act(() => {
-      vi.advanceTimersByTime(2_000);
-    });
-    const next = FakeSocket.instances.at(-1)!;
-    act(() => next.open());
+    advanceTime(2_000);
+    const next = latestSocket();
+    act(() => openSocket(next));
     expect(next.frames()).toEqual([{ type: "refresh_quota", force: false }]);
   } finally {
     visibility("visible");
@@ -225,52 +200,24 @@ it("sends non-forced quota hints on open and foreground, not on the heartbeat", 
 
 it("deduplicates short names, prioritizes top-2 windows, and shows threshold tones and error badges", () => {
   const now = 1_800_000_000_000;
+  const panel = (rows: QuotaRow[]) => <QuotaPanel now={now} connected quota={quotaState(rows)} />;
   const view = render(
-    <QuotaPanel
-      now={now}
-      connected
-      quota={{
-        refreshing: false,
-        rows: [
-          {
-            provider: "openai-codex",
-            name: "Codex",
-            availability: "available",
-            observedAt: now - 10_000,
-            windows: [
-              { label: "5h", usedPct: 40, resetsAt: now + 3_600_000 },
-              { label: "weekly", usedPct: 55, resetsAt: now + 86_400_000 },
-            ],
-          },
-          {
-            provider: "kimi-coding",
-            name: "Kimi Code",
-            availability: "available",
-            observedAt: now - 10_000,
-            windows: [
-              { label: "5h", usedPct: 12 },
-              { label: "monthly total", usedPct: 86 },
-              { label: "monthly code", usedPct: 62 },
-            ],
-          },
-          {
-            provider: "antigravity-acp",
-            name: "Pro",
-            availability: "available",
-            observedAt: now - 10_000,
-            windows: [{ label: "5h", usedPct: 25 }],
-          },
-          {
-            provider: "antigravity-acp",
-            name: "Flash",
-            availability: "unavailable",
-            reason: "usage unavailable",
-            observedAt: now - 120_000,
-            windows: [{ label: "5h", usedPct: 91 }],
-          },
-        ],
-      }}
-    />,
+    panel([
+      quotaRow("openai-codex", "Codex", now - 10_000, [
+        { label: "5h", usedPct: 40, resetsAt: now + 3_600_000 },
+        { label: "weekly", usedPct: 55, resetsAt: now + 86_400_000 },
+      ]),
+      quotaRow("kimi-coding", "Kimi Code", now - 10_000, [
+        { label: "5h", usedPct: 12 },
+        { label: "monthly total", usedPct: 86 },
+        { label: "monthly code", usedPct: 62 },
+      ]),
+      quotaRow("antigravity-acp", "Pro", now - 10_000, [{ label: "5h", usedPct: 25 }]),
+      quotaRow("antigravity-acp", "Flash", now - 120_000, [{ label: "5h", usedPct: 91 }], {
+        availability: "unavailable",
+        reason: "usage unavailable",
+      }),
+    ]),
   );
 
   // Deduplicated short names keep Antigravity bucket labels intact.
@@ -305,29 +252,10 @@ it("deduplicates short names, prioritizes top-2 windows, and shows threshold ton
 
   // Disambiguates colliding Codex rows from distinct providers.
   view.rerender(
-    <QuotaPanel
-      now={now}
-      connected
-      quota={{
-        refreshing: false,
-        rows: [
-          {
-            provider: "openai-codex",
-            name: "Codex",
-            availability: "available",
-            observedAt: now - 5_000,
-            windows: [{ label: "5h", usedPct: 30 }],
-          },
-          {
-            provider: "native-codex",
-            name: "Codex",
-            availability: "available",
-            observedAt: now - 5_000,
-            windows: [{ label: "5h", usedPct: 70 }],
-          },
-        ],
-      }}
-    />,
+    panel([
+      quotaRow("openai-codex", "Codex", now - 5_000, [{ label: "5h", usedPct: 30 }]),
+      quotaRow("native-codex", "Codex", now - 5_000, [{ label: "5h", usedPct: 70 }]),
+    ]),
   );
   const names = [...view.container.querySelectorAll(".quota-name")].map((el) => el.textContent);
   expect(names).toEqual(["Codex · Pi", "Codex · native"]);
@@ -340,12 +268,10 @@ afterEach(() => {
 
 describe("per-agent commands and dynamic models", () => {
   it("isolates workspaces and agents, applies increments, and cleans removed owners", () => {
-    const { result } = renderHook(() => useServer());
-    const sock = FakeSocket.instances.at(-1)!;
-    act(() => sock.open());
+    const { result, sock } = mountServerHook();
     receive(
       sock,
-      initFrame([workspace("w1"), workspace("w2")], {
+      initFrame(twoWorkspaces(), {
         commands: [command("global", "panel")],
         commandsByAgent: {
           w1: { a1: [command("one")], a2: [command("two", "extension")] },
@@ -390,9 +316,7 @@ describe("per-agent commands and dynamic models", () => {
   });
 
   it("uses the selected agent's commands in the slash menu and labels their source", () => {
-    render(<App />);
-    const sock = FakeSocket.instances.at(-1)!;
-    act(() => sock.open());
+    const { sock } = mountStateApp();
     receive(
       sock,
       initFrame([workspace("w1")], {
@@ -418,11 +342,12 @@ describe("extension UI", () => {
     statuses: [{ key: "k", text: "ready" }],
     widgets: [{ key: "w", placement: "belowEditor", lines: ["<img src=x>", "**not markdown**"] }],
   };
+  const extensionUpdate = (change: object, fields: Partial<typeof owner> = {}) => ({
+    type: "extension_ui",
+    event: { ...owner, ...fields, change },
+  });
   it("hydrates and updates plain text on the requested side of the composer", () => {
-    const view = render(<App />);
-    const sock = FakeSocket.instances.at(-1)!;
-    act(() => sock.open());
-    receive(sock, initFrame(undefined, { extensionUi: [snapshot] }));
+    const { view, sock } = mountStateApp(initFrame(undefined, { extensionUi: [snapshot] }));
     const above = () => view.container.querySelector('[data-placement="aboveEditor"]');
     const below = () => view.container.querySelector('[data-placement="belowEditor"]');
     const row = view.container.querySelector(".input-row");
@@ -431,8 +356,7 @@ describe("extension UI", () => {
     expect(above()?.textContent).toContain("ready");
     expect(below()?.textContent).toContain("<img src=x>\n**not markdown**");
     expect(below()?.querySelector("img")).toBeNull();
-    const send = (change: object) =>
-      receive(sock, { type: "extension_ui", event: { ...owner, change } });
+    const send = (change: object) => receive(sock, extensionUpdate(change));
     send({ kind: "widget", key: "w", placement: "aboveEditor", lines: ["moved"] });
     expect(above()?.textContent).toContain("moved");
     expect(below()).toBeNull();
@@ -459,23 +383,15 @@ describe("extension UI", () => {
   it("keeps another owner's error visible through a burst of notices until its own expiry", () => {
     vi.useFakeTimers();
     try {
-      const { result } = renderHook(() => useServer());
-      const sock = FakeSocket.instances.at(-1)!;
-      act(() => sock.open());
-      receive(sock, initFrame([workspace("w1"), workspace("w2")]));
+      const { result, sock } = mountServerHook();
+      receive(sock, initFrame(twoWorkspaces()));
       const notice = (workspaceId: string, id: string) =>
-        receive(sock, {
-          type: "extension_ui",
-          event: {
-            ...owner,
-            workspaceId,
-            change: { kind: "notify", id, level: "error", message: id },
-          },
-        });
+        receive(
+          sock,
+          extensionUpdate({ kind: "notify", id, level: "error", message: id }, { workspaceId }),
+        );
       notice("w1", "first");
-      act(() => {
-        vi.advanceTimersByTime(100);
-      });
+      advanceTime(100);
       for (let i = 0; i < 10; i++) notice("w2", String(i));
       expect(result.current.extensionUi.notices.map((n) => n.id)).toEqual([
         "first",
@@ -488,26 +404,20 @@ describe("extension UI", () => {
         "8",
         "9",
       ]);
-      act(() => {
-        vi.advanceTimersByTime(7900);
-      });
+      advanceTime(7900);
       expect(result.current.extensionUi.notices).toHaveLength(8);
-      act(() => {
-        vi.advanceTimersByTime(100);
-      });
+      advanceTime(100);
       expect(result.current.extensionUi.notices).toEqual([]);
     } finally {
       vi.useRealTimers();
     }
   });
   it("isolates snapshots and live state across workspace, agent and retired generations", () => {
-    const { result } = renderHook(() => useServer());
-    const sock = FakeSocket.instances.at(-1)!;
-    act(() => sock.open());
+    const { result, sock } = mountServerHook();
     const other = { ...snapshot, workspaceId: "w2" };
     receive(sock, initFrame(undefined, { extensionUi: [snapshot, other] }));
     const send = (gen: number, change: object) =>
-      receive(sock, { type: "extension_ui", event: { ...owner, processGeneration: gen, change } });
+      receive(sock, extensionUpdate(change, { processGeneration: gen }));
     send(7, { kind: "notify", id: "n", message: "expiring", level: "info" });
     send(8, { kind: "reset" });
     send(7, { kind: "status", key: "late", text: "gone" });
@@ -518,13 +428,7 @@ describe("extension UI", () => {
       statuses: [],
       widgets: [],
     });
-    receive(sock, {
-      type: "workspace_messages",
-      workspaceId: "w1",
-      messages: [],
-      hasMore: false,
-      extensionUi: [],
-    });
+    receive(sock, { ...messagePage("w1", [], { hasMore: false }), extensionUi: [] });
     expect(result.current.extensionUi.agents).toEqual([other]);
     receive(sock, { type: "agent_removed", workspaceId: "w2", agentId: "a1" });
     expect(result.current.extensionUi.agents).toEqual([]);
@@ -532,13 +436,17 @@ describe("extension UI", () => {
 });
 
 describe("blocking UI dialog protocol", () => {
+  const renderDialog = (method: UiDialogMethod, fields?: Partial<UiDialogRequest>) => {
+    const onRespond = vi.fn(() => true);
+    const view = render(<UiDialogModal dialog={dialog(method, fields)} onRespond={onRespond} />);
+    return { ...view, onRespond };
+  };
+
   it("deduplicates identities, resolves exactly one generation, and replaces workspace snapshots", () => {
-    const { result } = renderHook(() => useServer());
-    const sock = FakeSocket.instances.at(-1)!;
-    act(() => sock.open());
+    const { result, sock } = mountServerHook();
     const first = dialog("select");
     const otherWorkspace = dialog("confirm", { workspaceId: "w2", requestId: "other" });
-    receive(sock, initFrame([workspace("w1"), workspace("w2")], { pendingDialogs: [first] }));
+    receive(sock, initFrame(twoWorkspaces(), { pendingDialogs: [first] }));
     receive(sock, { type: "ui_dialog_request", dialog: first });
     expect(result.current.pendingDialogs).toHaveLength(1);
 
@@ -550,13 +458,7 @@ describe("blocking UI dialog protocol", () => {
     expect(result.current.pendingDialogs.map((d) => d.processGeneration)).toEqual([4, 3]);
 
     const replacement = dialog("editor", { requestId: "replacement" });
-    receive(sock, {
-      type: "workspace_messages",
-      workspaceId: "w1",
-      messages: [],
-      hasMore: false,
-      pendingDialogs: [replacement],
-    });
+    receive(sock, { ...messagePage("w1", [], { hasMore: false }), pendingDialogs: [replacement] });
     expect(result.current.pendingDialogs).toEqual([otherWorkspace, replacement]);
 
     act(() => {
@@ -578,10 +480,7 @@ describe("blocking UI dialog protocol", () => {
   });
 
   it("offers non-current dialogs in the top bar and responds from the mounted modal", () => {
-    render(<App />);
-    const sock = FakeSocket.instances.at(-1)!;
-    act(() => sock.open());
-    receive(sock, initFrame([workspace("w1"), workspace("w2")]));
+    const { sock } = mountStateApp(initFrame(twoWorkspaces()));
     receive(sock, {
       type: "ui_dialog_request",
       dialog: dialog("select", {
@@ -617,52 +516,38 @@ describe("blocking UI dialog protocol", () => {
   });
 
   it("renders select and confirm, submits their answers, and allows cancellation", () => {
-    const onSelect = vi.fn(() => true);
-    const select = render(
-      <UiDialogModal dialog={dialog("select", { options: ["One", "Two"] })} onRespond={onSelect} />,
-    );
+    const select = renderDialog("select", { options: ["One", "Two"] });
     fireEvent.click(select.getByRole("button", { name: "Two" }));
-    expect(onSelect).toHaveBeenCalledWith(expect.objectContaining({ method: "select" }), {
+    expect(select.onRespond).toHaveBeenCalledWith(expect.objectContaining({ method: "select" }), {
       value: "Two",
     });
     expect((select.getByRole("button", { name: "One" }) as HTMLButtonElement).disabled).toBe(true);
     expect(select.getByLabelText("Time remaining").textContent).toMatch(/remaining/);
     select.unmount();
 
-    const onConfirm = vi.fn(() => true);
-    const confirm = render(<UiDialogModal dialog={dialog("confirm")} onRespond={onConfirm} />);
+    const confirm = renderDialog("confirm");
     fireEvent.click(confirm.getByRole("button", { name: "Confirm" }));
-    expect(onConfirm).toHaveBeenLastCalledWith(expect.anything(), { confirmed: true });
+    expect(confirm.onRespond).toHaveBeenLastCalledWith(expect.anything(), { confirmed: true });
     confirm.unmount();
 
-    const onCancel = vi.fn(() => true);
-    const cancelled = render(<UiDialogModal dialog={dialog("confirm")} onRespond={onCancel} />);
+    const cancelled = renderDialog("confirm");
     fireEvent.click(cancelled.getByRole("button", { name: "Cancel" }));
-    expect(onCancel).toHaveBeenCalledWith(expect.anything(), { cancelled: true });
+    expect(cancelled.onRespond).toHaveBeenCalledWith(expect.anything(), { cancelled: true });
   });
 
   it("renders input and editor with prefill and submits their current values", () => {
-    const onInput = vi.fn(() => true);
-    const input = render(
-      <UiDialogModal
-        dialog={dialog("input", { placeholder: "name", prefill: "before" })}
-        onRespond={onInput}
-      />,
-    );
+    const input = renderDialog("input", { placeholder: "name", prefill: "before" });
     fireEvent.change(input.getByLabelText("Response"), { target: { value: "typed" } });
     fireEvent.click(input.getByRole("button", { name: "Submit" }));
-    expect(onInput).toHaveBeenCalledWith(expect.anything(), { value: "typed" });
+    expect(input.onRespond).toHaveBeenCalledWith(expect.anything(), { value: "typed" });
     input.unmount();
 
-    const onEditor = vi.fn(() => true);
-    const editor = render(
-      <UiDialogModal dialog={dialog("editor", { prefill: "first line" })} onRespond={onEditor} />,
-    );
+    const editor = renderDialog("editor", { prefill: "first line" });
     const textarea = editor.getByLabelText("Response") as HTMLTextAreaElement;
     expect(textarea.value).toBe("first line");
     fireEvent.change(textarea, { target: { value: "first line\nsecond line" } });
     fireEvent.click(editor.getByRole("button", { name: "Submit" }));
-    expect(onEditor).toHaveBeenCalledWith(expect.anything(), {
+    expect(editor.onRespond).toHaveBeenCalledWith(expect.anything(), {
       value: "first line\nsecond line",
     });
   });
@@ -703,9 +588,7 @@ describe("Project v2", () => {
     expect(onCreate).toHaveBeenCalledWith("Research", null);
     view.unmount();
 
-    const { result } = renderHook(() => useServer());
-    const sock = FakeSocket.instances.at(-1)!;
-    act(() => sock.open());
+    const { result, sock } = mountServerHook();
     act(() => {
       result.current.createProject("Code", "/repo/code");
       result.current.sealProject("p1", "finished");
@@ -752,10 +635,7 @@ describe("Project v2", () => {
       projectLink: { projectId: "p1", role: "lead" as const },
     };
     localStorage.setItem("activeWsId", "w1");
-    render(<App />);
-    const sock = FakeSocket.instances.at(-1)!;
-    act(() => sock.open());
-    receive(sock, initFrame([lead], { projects: [project] }));
+    mountStateApp(initFrame([lead], { projects: [project] }));
     expect(document.querySelector(".sealed-banner")!.textContent).toContain("read-only");
     expect(document.querySelector<HTMLTextAreaElement>(".chat-input")!.disabled).toBe(true);
     expect(document.querySelector(".task-delete")).toBeNull();
@@ -767,15 +647,14 @@ describe("stream and message rendering", () => {
     const target = { ...agent, id: "a2", name: "Bob", avatar: "B", isDefault: false };
     const liveTarget = { ...target, effort: null, effectiveEffort: "high", fast: true };
     const ws = workspace("w1", [agent, target]);
-    const first: Message = {
-      id: "input-1",
+    const first = message("input-1", {
       kind: "user",
       agentId: null,
       content: "start Bob",
       timestamp: NOW,
       status: "starting",
       queuedFor: target.id,
-    };
+    });
     const second: Message = {
       ...first,
       id: "input-2",
@@ -789,25 +668,18 @@ describe("stream and message rendering", () => {
       replyTo: first.id,
     });
     const mount = (messages: Message[], agents = ws.agents) => {
-      const view = render(<App />);
-      const sock = FakeSocket.instances.at(-1)!;
-      act(() => sock.open());
-      receive(sock, initFrame([{ ...ws, agents }]));
+      const { view, sock } = mountStateApp(initFrame([{ ...ws, agents }]));
       receive(sock, messagePage(ws.id, messages, { hasMore: false }));
       const rows = () => [...view.container.querySelectorAll(".message-starting")];
       return { view, sock, rows };
     };
     const add = (sock: FakeSocket, message: Message) =>
-      receive(sock, { type: "new_message", workspaceId: ws.id, message });
+      receive(sock, newMessageFrame(ws.id, message));
     const update = (sock: FakeSocket, msg: Message, patch: Partial<Message>) =>
-      receive(sock, {
-        type: "message_done",
-        workspaceId: ws.id,
-        messageId: msg.id,
-        content: msg.content,
-        queuedFor: null,
-        ...patch,
-      });
+      receive(
+        sock,
+        messageDoneFrame(ws.id, msg.id, { content: msg.content, queuedFor: null, ...patch }),
+      );
 
     const live = mount([]);
     add(live.sock, first);
@@ -867,14 +739,13 @@ describe("stream and message rendering", () => {
   });
 
   it("warns that a message with an unknown delivery outcome will not be sent again", () => {
-    const msg: Message = {
-      id: "m1",
+    const msg = message("m1", {
       kind: "user",
       agentId: null,
       content: "do the work",
       timestamp: NOW,
       status: "outcome_unknown",
-    };
+    });
     const unknown = render(<MessageItem msg={msg} agents={[agent]} />);
     expect(unknown.getByRole("alert").textContent).toMatch(/may still process this message/i);
     expect(unknown.getByRole("alert").textContent).toMatch(/will not resend it automatically/i);

@@ -1,4 +1,11 @@
-import type { AgentInfo, Message, Objective, Project, Workspace } from "../../src/state/useServer";
+import type {
+  AgentInfo,
+  Message,
+  Objective,
+  Project,
+  StreamEvent,
+  Workspace,
+} from "../../src/state/useServer";
 
 export function agent(id: string, fields: Partial<AgentInfo> = {}): AgentInfo {
   return {
@@ -28,6 +35,35 @@ export function workspace(id: string, fields: Partial<Workspace> = {}): Workspac
 
 export function message(id: string, fields: Partial<Message> = {}): Message {
   return { id, kind: "agent", agentId: "a", content: "", timestamp: 1, status: "done", ...fields };
+}
+
+export const newMessageFrame = (
+  workspaceId: string,
+  message: Message,
+  fields: { queued?: boolean } = {},
+) => ({ type: "new_message", workspaceId, message, ...fields });
+
+type MessageDoneFields = Omit<Partial<Message>, "queuedFor"> & {
+  queuedFor?: string | null;
+  queued?: boolean;
+};
+
+export const messageDoneFrame = (
+  workspaceId: string,
+  messageId: string,
+  fields: MessageDoneFields,
+) => ({ type: "message_done", workspaceId, messageId, ...fields });
+
+export function streamEvent(kind: string, fields: Partial<StreamEvent> = {}): StreamEvent {
+  return { kind, content: "", ...fields };
+}
+
+export function subagentEvent(
+  kind: string,
+  taskId: string,
+  fields: Partial<NonNullable<StreamEvent["subagent"]>> = {},
+): StreamEvent {
+  return streamEvent(kind, { subagent: { taskId, description: "", ...fields } });
 }
 
 export function objective(id: string, fields: Partial<Objective> = {}): Objective {

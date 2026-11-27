@@ -7,6 +7,8 @@ import { MdBlock } from "../../src/chat/markdown";
 import { sanitizeDiagramSvg } from "../../src/chat/diagramRender";
 import { DiagramCache, DiagramCacheContext, DiagramCacheScope } from "../../src/chat/diagramCache";
 import { TranscriptChoiceScope } from "../../src/chat/transcriptChoices";
+import { themedViewport } from "../helpers/browser";
+import { paintedContrast } from "../helpers/contrast";
 import "../../src/styles.css";
 
 function Chat({ children, width }: { children: ReactNode; width?: number }) {
@@ -36,33 +38,12 @@ async function preview(container: HTMLElement): Promise<HTMLElement> {
   );
 }
 
-function luminance(channels: Uint8ClampedArray): number {
-  const [r, g, b] = Array.from(channels.slice(0, 3), (byte) => {
-    const c = byte / 255;
-    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+const contrastOf = (foreground: string, background: string) =>
+  paintedContrast(foreground, [background], {
+    opaque: true,
+    validateColors: true,
+    resetCanvas: true,
   });
-  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-}
-
-function contrastOf(foreground: string, background: string): number {
-  const canvas = document.createElement("canvas");
-  canvas.width = canvas.height = 1;
-  const context = canvas.getContext("2d", { willReadFrequently: true })!;
-  const paint = (color: string) => {
-    context.clearRect(0, 0, 1, 1);
-    // Invalid assignments leave fillStyle unchanged. Start transparent so
-    // invalid, missing, and non-opaque paints cannot yield a contrast ratio.
-    context.fillStyle = "transparent";
-    context.fillStyle = color;
-    context.fillRect(0, 0, 1, 1);
-    const pixel = context.getImageData(0, 0, 1, 1).data;
-    if (pixel[3] !== 255) throw new Error(`Expected opaque paint: ${color}`);
-    return luminance(pixel);
-  };
-  const bg = paint(background);
-  const fg = paint(foreground);
-  return (Math.max(bg, fg) + 0.05) / (Math.min(bg, fg) + 0.05);
-}
 
 afterEach(async () => {
   cleanup();
@@ -89,9 +70,8 @@ describe("diagram previews", () => {
     "keeps a cold $language preview still while loading ($theme, $width px)",
     { timeout: 20_000 },
     async ({ language, theme, width, source }) => {
-      await page.viewport(width, 844);
+      await themedViewport(width, 844, theme);
       await cdp().send("Emulation.setTouchEmulationEnabled", { enabled: width === 390 });
-      document.documentElement.dataset.theme = theme;
       const cache = new DiagramCache();
       const request = cache.request.bind(cache);
       let release!: () => void;
@@ -372,8 +352,7 @@ describe("diagram previews", () => {
     "keeps text and lines legible in both themes and re-renders open diagrams",
     { timeout: 30_000 },
     async () => {
-      await page.viewport(1100, 760);
-      document.documentElement.dataset.theme = "light";
+      await themedViewport(1100, 760, "light");
       const { container, getAllByRole } = render(
         <Chat>
           <MdBlock>
@@ -509,9 +488,8 @@ describe("diagram previews", () => {
     "keeps wide previews inside a 390px touch viewport and scrolls them locally (%s)",
     { timeout: 25_000 },
     async (theme) => {
-      document.documentElement.dataset.theme = theme;
       await cdp().send("Emulation.setTouchEmulationEnabled", { enabled: true });
-      await page.viewport(390, 844);
+      await themedViewport(390, 844, theme);
       expect(matchMedia("(hover: none)").matches).toBe(true);
       const source = `flowchart LR\n${Array.from({ length: 9 }, (_, i) => `N${i}[Node ${i}]`).join(" --> ")}`;
       const choices = new Map();

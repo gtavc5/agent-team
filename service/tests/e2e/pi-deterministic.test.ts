@@ -448,6 +448,16 @@ async function runDeterministicPiScenario() {
     }
     console.log("Pi E2E: blocking select click and timeout passed");
     const openGate = (name: string) => fs.writeFileSync(path.join(gates, name), "");
+    const queuedMessage = async (content: string, since: number) =>
+      (
+        await seen(
+          "new_message",
+          (f) => f.message?.content === content && f.message.status === "queued",
+          since,
+        )
+      ).message!;
+    const replyDone = (content: string, since: number) =>
+      seen("message_done", (f) => f.workspaceId === lead && f.content === content, since);
     const gateEntered = (gate: string) =>
       vi.waitFor(() => expect(fs.existsSync(path.join(gates, `seen-${gate}`))).toBe(true), {
         timeout: 8000,
@@ -459,22 +469,10 @@ async function runDeterministicPiScenario() {
       await gateEntered(`A${outcome}`);
       const follow = `pi-e2e-child:B${outcome}:reply${outcome}`;
       prompt(lead, follow);
-      const queued = (
-        await seen(
-          "new_message",
-          (f) => f.message?.content === follow && f.message.status === "queued",
-          since,
-        )
-      ).message!;
+      const queued = await queuedMessage(follow, since);
       if (outcome === "delivered") {
         prompt(lead, "pi-e2e-child:Cdelivered:thirdreply");
-        await seen(
-          "new_message",
-          (f) =>
-            f.message?.content === "pi-e2e-child:Cdelivered:thirdreply" &&
-            f.message.status === "queued",
-          since,
-        );
+        await queuedMessage("pi-e2e-child:Cdelivered:thirdreply", since);
       }
       if (outcome === "preclaim") wire({ type: "interrupt", workspaceId: lead });
       else openGate(`A${outcome}`);
@@ -509,24 +507,23 @@ async function runDeterministicPiScenario() {
           await gateEntered("Cdelivered");
           openGate("Cdelivered");
         }
-        await seen(
-          "message_done",
-          (f) => f.workspaceId === lead && f.content === `reply${outcome}`,
-          since,
-        );
-        if (outcome === "delivered") {
-          await seen(
-            "message_done",
-            (f) => f.workspaceId === lead && f.content === "thirdreply",
-            since,
-          );
-        }
+        await replyDone(`reply${outcome}`, since);
+        if (outcome === "delivered") await replyDone("thirdreply", since);
         expect(session(lead).usage.turns - before).toBe(outcome === "preclaim" ? 2 : 1);
       }
       expect(fs.readFileSync(path.join(gates, `seen-B${outcome}`), "utf8").trim()).toBe(
         `reply${outcome}`,
       );
     }
+    const childDone = (since: number, taskId: string, status?: string) =>
+      frames
+        .slice(since)
+        .some(
+          ({ event }) =>
+            event?.kind === "subagent_done" &&
+            event.subagent?.taskId === taskId &&
+            (status === undefined || event.subagent.status === status),
+        );
     const child = async (kind: string, since: number, taskId?: string) =>
       (
         await seen(
@@ -584,11 +581,7 @@ async function runDeterministicPiScenario() {
       await childToolSummary(a.taskId, offset);
       const activeTrace = await childTrace(a.taskId, offset);
       expect(activeTrace.events?.map((e) => e.content).join("\n")).toContain("seen-foregrounda");
-      expect(
-        frames
-          .slice(offset)
-          .some((f) => f.event?.kind === "subagent_done" && f.event.subagent?.taskId === a.taskId),
-      ).toBe(false);
+      expect(childDone(offset, a.taskId)).toBe(false);
       openGate("foregrounda");
       openGate("foregroundb");
       await done(lead, "pi-e2e-launch-returned:foreground");
@@ -631,13 +624,7 @@ async function runDeterministicPiScenario() {
         if (mode === "reconcile") {
           await childToolSummary(a.taskId, offset);
           expect(await childEvents(a.taskId, offset)).toContain("seen-reconcilea");
-          expect(
-            frames
-              .slice(offset)
-              .some(
-                (f) => f.event?.kind === "subagent_done" && f.event.subagent?.taskId === a.taskId,
-              ),
-          ).toBe(false);
+          expect(childDone(offset, a.taskId)).toBe(false);
           // Pi can now settle through async widgets even with the notify lost.
           // Hold that alternate live route and automatic reconciliation until
           // the test observes the missed notification; keep the real status RPC.
@@ -700,16 +687,7 @@ async function runDeterministicPiScenario() {
           await vi.waitFor(
             async () => {
               await leadSession.reconcileAsyncRuns();
-              expect(
-                frames
-                  .slice(offset)
-                  .some(
-                    (f) =>
-                      f.event?.kind === "subagent_done" &&
-                      f.event.subagent?.taskId === a.taskId &&
-                      f.event.subagent.status === "stopped",
-                  ),
-              ).toBe(true);
+              expect(childDone(offset, a.taskId, "stopped")).toBe(true);
             },
             { timeout: 8000, interval: 150 },
           );
@@ -721,16 +699,7 @@ async function runDeterministicPiScenario() {
         await vi.waitFor(
           async () => {
             await leadSession.reconcileAsyncRuns();
-            expect(
-              frames
-                .slice(offset)
-                .some(
-                  (f) =>
-                    f.event?.kind === "subagent_done" &&
-                    f.event.subagent?.taskId === b.taskId &&
-                    f.event.subagent.status === "completed",
-                ),
-            ).toBe(true);
+            expect(childDone(offset, b.taskId, "completed")).toBe(true);
             expect(leadSession.backgroundTaskList).toEqual([]);
           },
           { timeout: 12000, interval: 150 },

@@ -7,23 +7,32 @@ import {
   HEARTBEAT_MS,
   HIDDEN_FLUSH_MS,
   type Message,
+  type StreamEvent,
   type Workspace,
 } from "../src/state/useServer";
 import { FakeSocket, initFrame, messagePage } from "./fakeSocket";
-import { message, workspace } from "./helpers/fixtures";
+import {
+  message,
+  messageDoneFrame,
+  newMessageFrame,
+  subagentEvent,
+  workspace,
+} from "./helpers/fixtures";
+import {
+  advanceTime,
+  latestSocket,
+  mountServerHook,
+  openSocket,
+  receive,
+  setVisibility,
+} from "./helpers/stateTestKit";
 
 const init = initFrame([]);
-
-function setVisibility(state: "visible" | "hidden") {
-  Object.defineProperty(document, "visibilityState", { value: state, configurable: true });
-  document.dispatchEvent(new Event("visibilitychange"));
-}
 
 const W = workspace("w", { project: "p", hostId: "h", cwd: "/", createdAt: 0 });
 
 function openSnapshot(ws: FakeSocket, workspaces = [W]) {
-  ws.open();
-  ws.receive({ ...init, workspaces });
+  openSocket(ws, { ...init, workspaces });
 }
 
 // A hook connected to a fake server that has sent `init` with workspace "w".
@@ -31,16 +40,14 @@ function connected(
   wrapper?: ({ children }: { children: ReactNode }) => ReactNode,
   workspaces: Workspace[] = [W],
 ) {
-  const hook = renderHook(() => useServer(), wrapper ? { wrapper } : undefined);
-  const ws = FakeSocket.instances.at(-1)!;
-  act(() => openSnapshot(ws, workspaces));
-  return { result: hook.result, unmount: hook.unmount, ws };
+  const { sock: ws, result, unmount } = mountServerHook({ ...init, workspaces }, wrapper);
+  return { result, unmount, ws };
 }
 
 const workspacePage = (messages: Message[], before: number | null = null, hasMore = false) =>
   messagePage("w", messages, { before, hasMore });
 
-const streamEvent = (event: Record<string, unknown>, messageId = "m1") => ({
+const streamFrame = (event: StreamEvent, messageId = "m1") => ({
   type: "stream_event",
   workspaceId: "w",
   messageId,
@@ -49,12 +56,13 @@ const streamEvent = (event: Record<string, unknown>, messageId = "m1") => ({
 
 const liveMessage = (over: Partial<Message> = {}) =>
   message("m1", { content: "Hello", status: "streaming", events: [], ...over });
-const initialReply = () => message("m1", { status: "streaming" });
+const initialReply = (fields: Partial<Message> = {}) =>
+  message("m1", { status: "streaming", ...fields });
+const initialLivePage = () => messagePage("w", [liveMessage()]);
+const replyDone = (fields: Partial<Message>) =>
+  messageDoneFrame("w", "m1", { status: "done", content: "ok", ...fields });
 
-const frame = () =>
-  act(() => {
-    vi.advanceTimersByTime(32);
-  });
+const frame = () => advanceTime(32);
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -69,12 +77,7 @@ afterEach(() => {
 
 describe("connection liveness", () => {
   it("replaces a socket that stops answering when the app returns to the foreground", () => {
-    const { result } = renderHook(() => useServer());
-    const first = FakeSocket.instances[0];
-    act(() => {
-      first.open();
-      first.receive(init);
-    });
+    const { result, sock: first } = mountServerHook(init);
     expect(result.current.connected).toBe(true);
 
     act(() => setVisibility("hidden"));
@@ -82,45 +85,27 @@ describe("connection liveness", () => {
     expect(first.frames().at(-1)).toEqual({ type: "ping" });
 
     // No pong: the socket is dead even though the browser never said so.
-    act(() => {
-      vi.advanceTimersByTime(PROBE_TIMEOUT_MS);
-    });
+    advanceTime(PROBE_TIMEOUT_MS);
     expect(first.readyState).toBe(FakeSocket.CLOSED);
     expect(result.current.connected).toBe(false);
     expect(FakeSocket.instances).toHaveLength(2);
 
-    act(() => {
-      FakeSocket.instances[1].open();
-    });
+    act(() => openSocket(FakeSocket.instances[1]));
     expect(result.current.connected).toBe(true);
   });
 
   it("keeps a healthy socket when the server answers the probe", () => {
-    renderHook(() => useServer());
-    const ws = FakeSocket.instances[0];
-    act(() => {
-      ws.open();
-      ws.receive(init);
-    });
+    const { sock: ws } = mountServerHook(init);
     act(() => setVisibility("visible"));
-    act(() => ws.receive({ type: "pong" }));
-    act(() => {
-      vi.advanceTimersByTime(PROBE_TIMEOUT_MS);
-    });
+    receive(ws, { type: "pong" });
+    advanceTime(PROBE_TIMEOUT_MS);
     expect(ws.readyState).toBe(FakeSocket.OPEN);
     expect(FakeSocket.instances).toHaveLength(1);
   });
 
   it("probes on a timer while visible", () => {
-    renderHook(() => useServer());
-    const ws = FakeSocket.instances[0];
-    act(() => {
-      ws.open();
-      ws.receive(init);
-    });
-    act(() => {
-      vi.advanceTimersByTime(HEARTBEAT_MS);
-    });
+    const { sock: ws } = mountServerHook(init);
+    advanceTime(HEARTBEAT_MS);
     expect(ws.frames().filter((f) => f.type === "ping")).toHaveLength(1);
   });
 
@@ -134,26 +119,21 @@ describe("connection liveness", () => {
     expect(FakeSocket.instances).toHaveLength(1);
     act(() => setVisibility("visible"));
     expect(FakeSocket.instances).toHaveLength(2);
-    act(() => {
-      FakeSocket.instances[1].open();
-      FakeSocket.instances[1].receive(init);
-    });
+    act(() => openSocket(FakeSocket.instances[1], init));
     // The back-off timer was cancelled, so no third socket appears.
-    act(() => {
-      vi.advanceTimersByTime(10_000);
-    });
+    advanceTime(10_000);
     expect(FakeSocket.instances).toHaveLength(2);
   });
 
   it("uses the reconnected snapshot's timers even if no new thinking text arrives", () => {
     const { result, ws } = connected();
     const page = (over: Partial<Message>) => workspacePage([liveMessage(over)]);
-    act(() => ws.receive(page({ waitingSince: 1_000 })));
+    receive(ws, page({ waitingSince: 1_000 }));
     expect(result.current.workspaces[0].messages[0].waitingSince).toBe(1_000);
 
     act(() => ws.drop());
     act(() => setVisibility("visible"));
-    const next = FakeSocket.instances.at(-1)!;
+    const next = latestSocket();
     expect(next).not.toBe(ws);
     act(() => {
       openSnapshot(next);
@@ -164,7 +144,7 @@ describe("connection liveness", () => {
     expect(reply().liveThinking).toBeUndefined();
     expect(reply().waitingSince).toBeUndefined();
 
-    act(() => next.receive(streamEvent({ kind: "text_delta", content: "!", waitingSince: 8_000 })));
+    receive(next, streamFrame({ kind: "text_delta", content: "!", waitingSince: 8_000 }));
     frame();
     expect(reply().liveThinkingSince).toBeUndefined();
     expect(reply().waitingSince).toBe(8_000);
@@ -179,7 +159,7 @@ describe("resync detail refetch", () => {
       openSnapshot(ws);
       ws.receive(workspacePage([initialReply()]));
       // Streamed live: full thinking body on the client.
-      ws.receive(streamEvent({ kind: "thinking", content: "long reasoning" }));
+      ws.receive(streamFrame({ kind: "thinking", content: "long reasoning" }));
     });
     act(() => {
       vi.runOnlyPendingTimers();
@@ -187,30 +167,22 @@ describe("resync detail refetch", () => {
     expect(result.current.workspaces[0].messages[0].events?.[0].content).toBe("long reasoning");
 
     // Reconnect resync: the server sends the same message as a summary.
-    act(() => {
-      ws.receive(
-        workspacePage([
-          {
-            ...initialReply(),
-            events: [{ kind: "thinking", content: "", contentLength: 14 }],
-            detail: "summary",
-          },
-        ]),
-      );
+    const summary = initialReply({
+      events: [{ kind: "thinking", content: "", contentLength: 14 }],
+      detail: "summary",
     });
+    receive(ws, workspacePage([summary]));
     expect(ws.frames().at(-1)).toEqual({
       type: "load_message_details",
       workspaceId: "w",
       messageId: "m1",
     });
 
-    act(() => {
-      ws.receive({
-        type: "message_details",
-        workspaceId: "w",
-        messageId: "m1",
-        events: [{ kind: "thinking", content: "long reasoning" }],
-      });
+    receive(ws, {
+      type: "message_details",
+      workspaceId: "w",
+      messageId: "m1",
+      events: [{ kind: "thinking", content: "long reasoning" }],
     });
     const m = result.current.workspaces[0].messages[0];
     expect(m.detail).toBeUndefined();
@@ -224,16 +196,9 @@ describe("message_done status patch", () => {
     const ws = FakeSocket.instances[0];
     act(() => {
       openSnapshot(ws);
-      ws.receive({ type: "new_message", workspaceId: "w", message: initialReply() });
-      ws.receive({
-        type: "message_done",
-        workspaceId: "w",
-        messageId: "m1",
-        status: "done",
-        content: "ok",
-        effort: "medium",
-        context: { tokens: 4000, window: 264600 },
-      });
+      ws.receive(newMessageFrame("w", initialReply()));
+      const context = { tokens: 4000, window: 264600 };
+      ws.receive(replyDone({ effort: "medium", context }));
     });
     const m = result.current.workspaces[0].messages[0];
     expect(m.effort).toBe("medium");
@@ -243,17 +208,11 @@ describe("message_done status patch", () => {
   it("ends a live thinking block and records the turn's thinking", () => {
     const { result, ws } = connected();
     act(() => {
-      ws.receive({ type: "new_message", workspaceId: "w", message: liveMessage() });
-      ws.receive(streamEvent({ kind: "thinking_delta", content: "" }));
-      ws.receive(streamEvent({ kind: "thinking_delta", content: "weighing it" }));
-      ws.receive({
-        type: "message_done",
-        workspaceId: "w",
-        messageId: "m1",
-        status: "done",
-        content: "ok",
-        thinking: { tokens: 1200, durationMs: 45_000 },
-      });
+      ws.receive(newMessageFrame("w", liveMessage()));
+      ws.receive(streamFrame({ kind: "thinking_delta", content: "" }));
+      ws.receive(streamFrame({ kind: "thinking_delta", content: "weighing it" }));
+      const thinking = { tokens: 1200, durationMs: 45_000 };
+      ws.receive(replyDone({ thinking }));
     });
     const m = result.current.workspaces[0].messages[0];
     expect(m.liveThinking).toBeUndefined();
@@ -268,54 +227,16 @@ describe("message_done ordering", () => {
     const ws = FakeSocket.instances[0];
     act(() => {
       openSnapshot(ws);
-      ws.receive({ type: "new_message", workspaceId: "w", message: initialReply() });
-      ws.receive({
-        type: "stream_event",
-        workspaceId: "w",
-        messageId: "m1",
-        event: {
-          kind: "subagent_start",
-          content: "",
-          subagent: { taskId: "t", description: "d" },
-        },
-      });
-      ws.receive({
-        type: "stream_event",
-        workspaceId: "w",
-        messageId: "m1",
-        event: {
-          kind: "subagent_enrichment",
-          content: "",
-          subagent: {
-            taskId: "t",
-            description: "",
-            lastTool: "Read",
-            eventCount: 1,
-            transcriptRevision: 1,
-          },
-        },
-      });
+      ws.receive(newMessageFrame("w", initialReply()));
+      const trace = { eventCount: 1, transcriptRevision: 1, lastTool: "Read" };
+      ws.receive(streamFrame(subagentEvent("subagent_start", "t", { description: "d" })));
+      ws.receive(streamFrame(subagentEvent("subagent_enrichment", "t", trace)));
       // No animation frame yet: message_done arrives with the stripped copy.
-      ws.receive({
-        type: "message_done",
-        workspaceId: "w",
-        messageId: "m1",
-        status: "done",
-        content: "ok",
-        events: [
-          {
-            kind: "subagent_start",
-            content: "",
-            subagent: {
-              taskId: "t",
-              description: "d",
-              eventCount: 1,
-              transcriptRevision: 1,
-              lastTool: "Read",
-            },
-          },
-        ],
-      });
+      ws.receive(
+        replyDone({
+          events: [subagentEvent("subagent_start", "t", { description: "d", ...trace })],
+        }),
+      );
     });
     const m = result.current.workspaces[0].messages[0];
     expect(m.status).toBe("done");
@@ -330,24 +251,23 @@ describe("message_done ordering", () => {
 describe("snapshot replies after events still waiting for a frame", () => {
   it("does not apply them again on top of a page that already has them", () => {
     const { result, ws } = connected();
-    act(() =>
-      ws.receive({ type: "workspace_messages", workspaceId: "w", messages: [liveMessage()] }),
-    );
+    receive(ws, initialLivePage());
     // Same frame: a delta, a tool call, then a resync page that has both.
     act(() => {
-      ws.receive(streamEvent({ kind: "text_delta", content: " world" }));
-      ws.receive(streamEvent({ kind: "tool_use", content: "**Read** a", toolUseId: "t1" }));
-      ws.receive({
-        type: "workspace_messages",
-        workspaceId: "w",
-        before: null,
-        messages: [
-          liveMessage({
-            content: "Hello world",
-            events: [{ kind: "tool_use", content: "**Read** a", toolUseId: "t1" }],
-          }),
-        ],
-      });
+      ws.receive(streamFrame({ kind: "text_delta", content: " world" }));
+      ws.receive(streamFrame({ kind: "tool_use", content: "**Read** a", toolUseId: "t1" }));
+      ws.receive(
+        messagePage(
+          "w",
+          [
+            liveMessage({
+              content: "Hello world",
+              events: [{ kind: "tool_use", content: "**Read** a", toolUseId: "t1" }],
+            }),
+          ],
+          { before: null },
+        ),
+      );
     });
     frame();
     const m = result.current.workspaces[0].messages[0];
@@ -357,12 +277,10 @@ describe("snapshot replies after events still waiting for a frame", () => {
 
   it("does not repeat them on top of fetched details", () => {
     const { result, ws } = connected();
-    act(() =>
-      ws.receive({ type: "workspace_messages", workspaceId: "w", messages: [liveMessage()] }),
-    );
+    receive(ws, initialLivePage());
     const call = { kind: "tool_use", content: "**Read** a", toolUseId: "t1" };
     act(() => {
-      ws.receive(streamEvent(call));
+      ws.receive(streamFrame(call));
       ws.receive({ type: "message_details", workspaceId: "w", messageId: "m1", events: [call] });
     });
     frame();
@@ -372,11 +290,9 @@ describe("snapshot replies after events still waiting for a frame", () => {
   it("routes a requested trace page outside message state and drops cancelled or oversize replies", () => {
     const { result, ws } = connected(({ children }) => <StrictMode>{children}</StrictMode>);
     const target = { workspaceId: "w", messageId: "m1", taskId: "T" };
-    const receive = vi.fn();
+    const onTrace = vi.fn();
     const events = [{ kind: "text", content: "detail" }];
-    act(() =>
-      ws.receive({ type: "workspace_messages", workspaceId: "w", messages: [liveMessage()] }),
-    );
+    receive(ws, initialLivePage());
     const message = result.current.workspaces[0].messages[0];
     const sendPage = (events: unknown[]) => {
       const request = ws.frames().at(-1)!;
@@ -388,33 +304,25 @@ describe("snapshot replies after events still waiting for a frame", () => {
         revision: 1,
       });
     };
-    act(() => {
-      result.current.requestSubagentTrace(target, {}, receive)();
-      sendPage(events);
-    });
-    act(() => {
-      result.current.requestSubagentTrace(target, {}, receive);
-      sendPage([{ ...events[0], content: "🧪".repeat(10_000) }]);
-    });
-    act(() => {
-      result.current.requestSubagentTrace(target, {}, receive);
-      sendPage(Array(25).fill(events[0]));
-    });
-    expect(receive).not.toHaveBeenCalled();
-    act(() => {
-      result.current.requestSubagentTrace(target, {}, receive);
-      sendPage(events);
-    });
-    expect(receive).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ events }));
+    const requestPage = (events: unknown[], cancelBeforeReply = false) =>
+      act(() => {
+        const cancel = result.current.requestSubagentTrace(target, {}, onTrace);
+        if (cancelBeforeReply) cancel();
+        sendPage(events);
+      });
+    requestPage(events, true);
+    requestPage([{ ...events[0], content: "🧪".repeat(10_000) }]);
+    requestPage(Array(25).fill(events[0]));
+    expect(onTrace).not.toHaveBeenCalled();
+    requestPage(events);
+    expect(onTrace).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ events }));
     expect(result.current.workspaces[0].messages[0]).toBe(message);
   });
 
   it("ignores a stream_event without an event", () => {
     const { result, ws } = connected();
-    act(() =>
-      ws.receive({ type: "workspace_messages", workspaceId: "w", messages: [liveMessage()] }),
-    );
-    act(() => ws.receive({ type: "stream_event", workspaceId: "w" }));
+    receive(ws, initialLivePage());
+    receive(ws, { type: "stream_event", workspaceId: "w" });
     frame();
     expect(result.current.workspaces[0].messages[0].content).toBe("Hello");
   });
@@ -422,16 +330,12 @@ describe("snapshot replies after events still waiting for a frame", () => {
   it("keeps applying events while the tab is hidden and gets no frames", () => {
     vi.stubGlobal("requestAnimationFrame", () => 1);
     const { result, ws } = connected();
-    act(() =>
-      ws.receive({ type: "workspace_messages", workspaceId: "w", messages: [liveMessage()] }),
-    );
+    receive(ws, initialLivePage());
     // Scheduled for a frame, then the tab hides before one comes.
-    act(() => ws.receive(streamEvent({ kind: "text_delta", content: " a" })));
+    receive(ws, streamFrame({ kind: "text_delta", content: " a" }));
     act(() => setVisibility("hidden"));
-    act(() => ws.receive(streamEvent({ kind: "text_delta", content: " b" })));
-    act(() => {
-      vi.advanceTimersByTime(HIDDEN_FLUSH_MS);
-    });
+    receive(ws, streamFrame({ kind: "text_delta", content: " b" }));
+    advanceTime(HIDDEN_FLUSH_MS);
     expect(result.current.workspaces[0].messages[0].content).toBe("Hello a b");
   });
 });
@@ -473,26 +377,16 @@ describe("sending", () => {
   it("renders the same queue target, steering badge and actions live as in a fresh snapshot", () => {
     const live = connected();
     const fresh = connected();
-    const queued = {
-      id: "queued",
+    const queued = message("queued", {
       kind: "user",
       agentId: null,
       content: "Queued",
       timestamp: 2,
       status: "queued",
-    };
-    const page = (message: Record<string, unknown>) => ({
-      type: "workspace_messages",
-      workspaceId: "w",
-      messages: [message],
     });
-    const update = (message: Record<string, unknown>) => ({
-      type: "message_done",
-      workspaceId: "w",
-      messageId: queued.id,
-      content: queued.content,
-      ...message,
-    });
+    const page = (fields: Partial<Message>) => messagePage("w", [{ ...queued, ...fields }]);
+    const update = (fields: Parameters<typeof messageDoneFrame>[2]) =>
+      messageDoneFrame("w", queued.id, { content: queued.content, ...fields });
     const visible = (client: ReturnType<typeof connected>) => {
       const message = client.result.current.workspaces[0].messages[0];
       return {
@@ -501,16 +395,16 @@ describe("sending", () => {
         canCancel: message.status === "queued" && !message.steering,
       };
     };
-    act(() => live.ws.receive(page({ ...queued, queuedFor: "original", steering: true })));
+    act(() => live.ws.receive(page({ queuedFor: "original", steering: true })));
     act(() => {
       live.ws.receive(update({ status: "queued", queuedFor: "successor", steering: false }));
-      fresh.ws.receive(page({ ...queued, queuedFor: "successor" }));
+      fresh.ws.receive(page({ queuedFor: "successor" }));
     });
     expect(visible(live)).toEqual(visible(fresh));
     expect(visible(live)).toEqual({ queuedFor: "successor", steering: false, canCancel: true });
     act(() => {
       live.ws.receive(update({ status: "done", queuedFor: null, steering: false }));
-      fresh.ws.receive(page({ ...queued, status: "done" }));
+      fresh.ws.receive(page({ status: "done" }));
     });
     expect(visible(live)).toEqual(visible(fresh));
     expect(visible(live)).toEqual({ queuedFor: undefined, steering: false, canCancel: false });
@@ -566,16 +460,12 @@ describe("connection attempts", () => {
   it("replaces an attempt that hangs in CONNECTING (network switch)", () => {
     const { ws } = connected();
     act(() => ws.drop());
-    act(() => {
-      vi.advanceTimersByTime(2_000);
-    });
-    const attempt = FakeSocket.instances.at(-1)!;
+    advanceTime(2_000);
+    const attempt = latestSocket();
     expect(attempt).not.toBe(ws);
     expect(attempt.readyState).toBe(FakeSocket.CONNECTING);
     act(() => setVisibility("visible"));
-    act(() => {
-      vi.advanceTimersByTime(PROBE_TIMEOUT_MS);
-    });
+    advanceTime(PROBE_TIMEOUT_MS);
     expect(attempt.readyState).toBe(FakeSocket.CLOSED);
     expect(FakeSocket.instances.at(-1)).not.toBe(attempt);
   });
@@ -583,18 +473,11 @@ describe("connection attempts", () => {
   it("keeps an attempt that opens within the deadline", () => {
     const { ws } = connected();
     act(() => ws.drop());
-    act(() => {
-      vi.advanceTimersByTime(2_000);
-    });
-    const attempt = FakeSocket.instances.at(-1)!;
+    advanceTime(2_000);
+    const attempt = latestSocket();
     act(() => setVisibility("visible"));
-    act(() => {
-      attempt.open();
-      attempt.receive(init);
-    });
-    act(() => {
-      vi.advanceTimersByTime(PROBE_TIMEOUT_MS);
-    });
+    act(() => openSocket(attempt, init));
+    advanceTime(PROBE_TIMEOUT_MS);
     expect(FakeSocket.instances.at(-1)).toBe(attempt);
     expect(attempt.readyState).toBe(FakeSocket.OPEN);
   });
@@ -602,15 +485,11 @@ describe("connection attempts", () => {
   it("gives the attempt that replaces a dead socket the same deadline", () => {
     const { ws } = connected();
     act(() => setVisibility("visible"));
-    act(() => {
-      vi.advanceTimersByTime(PROBE_TIMEOUT_MS);
-    });
+    advanceTime(PROBE_TIMEOUT_MS);
     // Replaced; on the phone's new network the replacement hangs too.
-    const replacement = FakeSocket.instances.at(-1)!;
+    const replacement = latestSocket();
     expect(replacement).not.toBe(ws);
-    act(() => {
-      vi.advanceTimersByTime(PROBE_TIMEOUT_MS);
-    });
+    advanceTime(PROBE_TIMEOUT_MS);
     expect(replacement.readyState).toBe(FakeSocket.CLOSED);
     expect(FakeSocket.instances.at(-1)).not.toBe(replacement);
   });
@@ -620,9 +499,7 @@ describe("connection attempts", () => {
     unmount();
     // The browser reports the close asynchronously.
     act(() => ws.onclose?.());
-    act(() => {
-      vi.advanceTimersByTime(10_000);
-    });
+    advanceTime(10_000);
     expect(FakeSocket.instances).toHaveLength(1);
   });
 });
@@ -643,10 +520,10 @@ describe("history pages", () => {
 
   it("leaves no hole when a message came live before the resync reply", () => {
     const { result, ws } = connected();
-    act(() => ws.receive(page(1, 50)));
+    receive(ws, page(1, 50));
     act(() => {
       // Written while away (m51..m110) and just now (m111).
-      ws.receive({ type: "new_message", workspaceId: "w", message: page(111, 111).messages[0] });
+      ws.receive(newMessageFrame("w", settled(111)));
       ws.receive(page(62, 111));
     });
     expect(ids(result)).toEqual(page(62, 111).messages.map((m) => m.id));
@@ -655,12 +532,12 @@ describe("history pages", () => {
 
   it("does not take an older page as the history of an archived workspace", () => {
     const { result, ws } = connected();
-    act(() => ws.receive(page(51, 100)));
+    receive(ws, page(51, 100));
     act(() => {
       result.current.loadMessages("w", 51);
     });
-    act(() => ws.receive({ type: "workspace_archived", workspaceId: "w", archivedAt: 5 }));
-    act(() => ws.receive(page(1, 50, { before: 51, hasMore: false })));
+    receive(ws, { type: "workspace_archived", workspaceId: "w", archivedAt: 5 });
+    receive(ws, page(1, 50, { before: 51, hasMore: false }));
     const w = result.current.workspaces[0];
     expect(w.messagesLoaded).toBe(false);
     expect(w.messages).toEqual([]);
@@ -676,11 +553,8 @@ describe("history pages", () => {
     const select = result.current.setActiveTranscript;
     const prefix = settled(0, { content: large });
     const owner = settled(1, { content: large });
-    const child = (kind: string, status: "running" | "completed") => ({
-      kind,
-      content: "",
-      subagent: { taskId: "child", description: "detached task", status },
-    });
+    const child = (kind: string, status: "running" | "completed") =>
+      subagentEvent(kind, "child", { description: "detached task", status });
     const started = child("subagent_start", "running");
     act(() => {
       select("w");
@@ -691,7 +565,7 @@ describe("history pages", () => {
     });
     // Switch before the scheduled stream frame is applied.
     act(() => {
-      ws.receive(streamEvent(started, owner.id));
+      ws.receive(streamFrame(started, owner.id));
       select(other.id);
     });
     expect(current()).toMatchObject({
@@ -700,28 +574,27 @@ describe("history pages", () => {
       loadingOlder: false,
       messages: [{ id: owner.id, events: [started] }, queued],
     });
-    act(() => ws.receive(workspacePage([settled(-1), prefix], 0)));
+    receive(ws, workspacePage([settled(-1), prefix], 0));
     expect(ids(result)).toEqual([owner.id, queued.id]);
     act(() => {
       select("w");
       result.current.loadMessages("w", 1);
     });
-    act(() => ws.receive(workspacePage([settled(-1), prefix, owner], 1)));
+    receive(ws, workspacePage([settled(-1), prefix, owner], 1));
     expect(ids(result)).toEqual(["m-1", prefix.id, owner.id, queued.id]);
     expect(current().messages[2].events).toEqual([started]);
     act(() => {
       select(other.id);
-      ws.receive({
-        type: "message_done",
-        workspaceId: "w",
-        messageId: queued.id,
-        status: "done",
-        content: queued.content,
-        queuedFor: null,
-        steering: false,
-        queued: false,
-      });
-      ws.receive(streamEvent(child("subagent_done", "completed"), owner.id));
+      ws.receive(
+        messageDoneFrame("w", queued.id, {
+          status: "done",
+          content: queued.content,
+          queuedFor: null,
+          steering: false,
+          queued: false,
+        }),
+      );
+      ws.receive(streamFrame(child("subagent_done", "completed"), owner.id));
     });
     frame();
     expect(current()).toMatchObject({ messages: [], messagesLoaded: false, queued: false });
@@ -741,7 +614,7 @@ describe("history pages", () => {
     expect(current().messagesLoaded).toBe(false);
     act(() => {
       for (const message of [tied, queued, streaming]) {
-        ws.receive({ type: "new_message", workspaceId: "w", message, queued: true });
+        ws.receive(newMessageFrame("w", message, { queued: true }));
       }
     });
     act(() => {
@@ -758,7 +631,7 @@ describe("history pages", () => {
       ws.drop();
       vi.advanceTimersByTime(2_000);
     });
-    const next = FakeSocket.instances.at(-1)!;
+    const next = latestSocket();
     const done = { ...streaming, status: "done" as const, content: "finished while disconnected" };
     act(() => {
       openSnapshot(next, [{ ...W, queued: false, unread: 3 }, other]);

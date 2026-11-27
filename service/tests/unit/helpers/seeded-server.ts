@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { once } from "node:events";
 import WebSocket from "ws";
+import { emptyUsage } from "../fakes";
 import type { AgentState } from "../../../src/workspace/workspace";
 
 export function serverDirectories(prefix: string, register: (base: string) => void) {
@@ -30,14 +31,7 @@ export function savedAgent(id: string, name: string, cwd: string): AgentState {
     session: {
       sessionId: null,
       config: { cwd, backend: "codex", model },
-      usage: {
-        input_tokens: 0,
-        output_tokens: 0,
-        cache_read_tokens: 0,
-        cache_creation_tokens: 0,
-        turns: 0,
-        duration_ms: 0,
-      },
+      usage: { ...emptyUsage },
     },
   };
 }

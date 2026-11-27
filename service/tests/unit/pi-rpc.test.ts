@@ -21,6 +21,7 @@ import {
   runBudgetedShutdown,
   verifyPidCommand,
 } from "../../src/session/pi-rpc";
+import { deferred } from "./helpers/async";
 import { createPiWireTransport } from "./helpers/pi-wire-harness";
 
 function frameError(run: () => unknown): PiRpcFrameError {
@@ -149,7 +150,7 @@ describe("PiRpcClient", () => {
 
   it("runs onBeforeWrite synchronously immediately before prompt bytes and preserves images", async () => {
     const order: string[] = [];
-    let resolveWrite: (() => void) | undefined;
+    const written = deferred<void>();
     const { stdin, stdout, emit } = createPiWireTransport({
       write(chunk, _encoding, callback) {
         const command = JSON.parse(Buffer.from(chunk).toString()) as {
@@ -162,18 +163,15 @@ describe("PiRpcClient", () => {
         expect(command.images).toEqual(pngImages());
         emit(capturedResponse("prompt", command.id));
         callback();
-        resolveWrite?.();
+        written.resolve();
       },
     });
     const client = new PiRpcClient({ stdin, stdout });
-    const written = new Promise<void>((resolve) => {
-      resolveWrite = resolve;
-    });
     const result = client.prompt("hello", {
       images: pngImages(),
       onBeforeWrite: () => order.push("before"),
     });
-    await written;
+    await written.promise;
     expect(order).toEqual(["before", "write"]);
     await expect(result).resolves.toEqual({ disposition: "started" });
     stdout.end();
@@ -289,6 +287,9 @@ describe("runBudgetedShutdown", () => {
 describe("prepareControlledPiAgentHome", () => {
   const providerSource = "npm:pi-antigravity-acp-provider";
   const subagentsSource = "npm:pi-subagents";
+  const providerEntry = "extensions/index.ts";
+  const acpProfile = "antigravity-acp-provider/config.json";
+  const managedDefaults = { defaultProjectTrust: "always", packages: [] };
   const subagents = { agentOverridesByProvider: { test: { reviewer: { model: "test/model" } } } };
 
   function packageRoot(sourceAgentDir: string, source: string): string {
@@ -332,7 +333,7 @@ describe("prepareControlledPiAgentHome", () => {
     for (const name of npmPackages) {
       fs.mkdirSync(path.join(sourceAgentDir, "npm", "node_modules", name), { recursive: true });
     }
-    writeExtension(packageRoot(sourceAgentDir, providerSource), "extensions/index.ts");
+    writeExtension(packageRoot(sourceAgentDir, providerSource), providerEntry);
     if (subagentsExtension) {
       const root = packageRoot(sourceAgentDir, subagentsSource);
       writeExtension(root, "bundle/index.js");
@@ -365,7 +366,25 @@ describe("prepareControlledPiAgentHome", () => {
     const runtime = (
       options?: Omit<PrepareControlledPiAgentHomeOptions, "mode" | "sourceAgentDir" | "dataDir">,
     ) => prepareControlledPiAgentHome({ mode: "runtime", sourceAgentDir, dataDir, ...options });
-    return { sourceAgentDir, sourceGeminiDir, dataDir, runtime };
+    function isolatedHome(options: Omit<PrepareControlledPiAgentHomeOptions, "sourceAgentDir">) {
+      const home = prepareControlledPiAgentHome({ sourceAgentDir, ...options });
+      temporaryDirectories.push(home.piAgentDir, home.geminiHome!, home.env.PI_SUBAGENTS_TEMP_ROOT);
+      return home;
+    }
+    const providerRoot = packageRoot(sourceAgentDir, providerSource);
+    const subagentsRoot = packageRoot(sourceAgentDir, subagentsSource);
+    const resolveSource = (relative: string) =>
+      fs.realpathSync.native(path.join(sourceAgentDir, relative));
+    return {
+      sourceAgentDir,
+      sourceGeminiDir,
+      dataDir,
+      runtime,
+      isolatedHome,
+      providerRoot,
+      subagentsRoot,
+      resolveSource,
+    };
   }
 
   function readRuntimeSettings(home: { settingsPath: string }) {
@@ -390,20 +409,16 @@ describe("prepareControlledPiAgentHome", () => {
   }
 
   function expectControlledSettings(settingsPath: string): void {
-    const settings = JSON.parse(fs.readFileSync(settingsPath, "utf8")) as {
-      defaultProjectTrust: string;
-      packages: string[];
-      enabledModels: string[];
-      defaultProvider: string;
-      defaultModel: string;
-    };
+    const settings = readRuntimeSettings({ settingsPath });
+    const packages = settings.packages as string[];
     expect(settings.defaultProjectTrust).toBe("always");
     expect(settings.enabledModels).toEqual(["test/model"]);
     expect(settings.defaultProvider).toBe("test");
     expect(settings.defaultModel).toBe("model");
-    expect(settings.packages.every(path.isAbsolute)).toBe(true);
-    expect(settings.packages.some((entry) => entry.startsWith("npm:"))).toBe(false);
-    expect(settings.packages.map((entry) => path.basename(entry))).toEqual([
+    expect(packages.every(path.isAbsolute)).toBe(true);
+    expect(packages.some((entry) => entry.startsWith("npm:"))).toBe(false);
+    const packageNames = packages.map((entry) => path.basename(entry));
+    expect(packageNames).toEqual([
       "nzh10-skills",
       "pi-intercom",
       "pi-btw",
@@ -412,14 +427,8 @@ describe("prepareControlledPiAgentHome", () => {
       "pi-subagents",
       "pi-antigravity-acp-provider",
     ]);
-    expect(
-      settings.packages.indexOf(
-        settings.packages.find((entry) => path.basename(entry) === "pi-subagents")!,
-      ),
-    ).toBeLessThan(
-      settings.packages.indexOf(
-        settings.packages.find((entry) => path.basename(entry) === "pi-antigravity-acp-provider")!,
-      ),
+    expect(packageNames.indexOf("pi-subagents")).toBeLessThan(
+      packageNames.indexOf("pi-antigravity-acp-provider"),
     );
   }
 
@@ -453,7 +462,6 @@ describe("prepareControlledPiAgentHome", () => {
     const sourcePath = path.join(sourceAgentDir, "settings.json");
     fs.writeFileSync(sourcePath, JSON.stringify({ ...networkSettings, subagents, theme: "dark" }));
     const home = runtime();
-    const managedDefaults = { defaultProjectTrust: "always", packages: [] };
     expect(readRuntimeSettings(home)).toEqual({
       ...managedDefaults,
       ...networkSettings,
@@ -476,10 +484,7 @@ describe("prepareControlledPiAgentHome", () => {
       const home = prepareControlledPiAgentHome({ mode, sourceAgentDir });
       temporaryDirectories.push(home.piAgentDir, home.env.PI_SUBAGENTS_TEMP_ROOT);
       if (home.geminiHome) temporaryDirectories.push(home.geminiHome);
-      expect(readRuntimeSettings(home)).toEqual({
-        defaultProjectTrust: "always",
-        packages: [],
-      });
+      expect(readRuntimeSettings(home)).toEqual(managedDefaults);
     },
   );
 
@@ -586,18 +591,16 @@ describe("prepareControlledPiAgentHome", () => {
   it.each(["test-synthetic", "test-copied-creds"] as const)(
     "never maps host ACP login in %s",
     (mode) => {
-      const { sourceAgentDir, sourceGeminiDir } = makeSource();
+      const { sourceAgentDir, sourceGeminiDir, isolatedHome } = makeSource();
       fs.mkdirSync(path.join(sourceAgentDir, "antigravity-acp-provider/gemini"), {
         recursive: true,
       });
-      const home = prepareControlledPiAgentHome({
+      const home = isolatedHome({
         mode,
-        sourceAgentDir,
         sourceGeminiDir,
         isolateGeminiHome: true,
         packages: [providerSource],
       });
-      temporaryDirectories.push(home.piAgentDir, home.geminiHome!, home.env.PI_SUBAGENTS_TEMP_ROOT);
       expect(home.resolvedPackages.piAntigravityEntryPath).toBeDefined();
       expect(fs.existsSync(path.join(home.piAgentDir, "antigravity-acp-provider/gemini"))).toBe(
         false,
@@ -622,11 +625,10 @@ describe("prepareControlledPiAgentHome", () => {
   });
 
   it("builds a synthetic home without host credentials, settings or models", () => {
-    const { sourceAgentDir } = makeSource();
+    const { sourceAgentDir, isolatedHome } = makeSource();
     for (const file of ["models.json", "models-store.json", "settings.json"])
       fs.writeFileSync(path.join(sourceAgentDir, file), "not JSON; must not be read");
-    const home = prepareControlledPiAgentHome({ mode: "test-synthetic", sourceAgentDir });
-    temporaryDirectories.push(home.piAgentDir, home.geminiHome!, home.env.PI_SUBAGENTS_TEMP_ROOT);
+    const home = isolatedHome({ mode: "test-synthetic" });
     expect(JSON.parse(fs.readFileSync(path.join(home.piAgentDir, "auth.json"), "utf8"))).toEqual(
       {},
     );
@@ -636,10 +638,7 @@ describe("prepareControlledPiAgentHome", () => {
     expectIsolatedRouting(home);
     expectNoSymlinks(home.piAgentDir);
     expectNoSymlinks(home.geminiHome!);
-    expect(readRuntimeSettings(home)).toEqual({
-      defaultProjectTrust: "always",
-      packages: [],
-    });
+    expect(readRuntimeSettings(home)).toEqual(managedDefaults);
     expect(fs.existsSync(path.join(home.piAgentDir, "models.json"))).toBe(false);
     expect(fs.existsSync(path.join(home.piAgentDir, "models-store.json"))).toBe(false);
     expect(fs.existsSync(path.join(home.geminiHome!, "antigravity-acp-provider"))).toBe(false);
@@ -647,11 +646,11 @@ describe("prepareControlledPiAgentHome", () => {
 
   it("atomically applies the managed ACP profile without changing unrelated or standalone settings", () => {
     const { sourceAgentDir, runtime } = makeSource();
-    const standalone = path.join(sourceAgentDir, "antigravity-acp-provider", "config.json");
+    const standalone = path.join(sourceAgentDir, acpProfile);
     fs.mkdirSync(path.dirname(standalone), { recursive: true });
     fs.writeFileSync(standalone, '{"runtimeUpdates":"automatic"}');
     const home = runtime();
-    const profile = path.join(home.piAgentDir, "antigravity-acp-provider", "config.json");
+    const profile = path.join(home.piAgentDir, acpProfile);
     fs.writeFileSync(profile, '{"toolActivity":"full","nested":{"sample":true}}');
     const configured = {
       piAcp: { permissions: "auto_edit", runtime_updates: "notify" },
@@ -674,7 +673,7 @@ describe("prepareControlledPiAgentHome", () => {
   it.skipIf(process.platform === "win32")("does not follow a managed ACP profile symlink", () => {
     const { sourceAgentDir, runtime } = makeSource();
     const home = runtime();
-    const profile = path.join(home.piAgentDir, "antigravity-acp-provider", "config.json");
+    const profile = path.join(home.piAgentDir, acpProfile);
     const standalone = path.join(sourceAgentDir, "config.json");
     fs.writeFileSync(standalone, "{}");
     fs.unlinkSync(profile);
@@ -696,7 +695,7 @@ describe("prepareControlledPiAgentHome", () => {
   ])("quarantines only ACP when the managed profile has $reason", ({ contents, reason }) => {
     const { dataDir, runtime } = makeSource();
     const agentDir = path.join(dataDir, "pi-agent-home");
-    const profile = path.join(agentDir, "antigravity-acp-provider", "config.json");
+    const profile = path.join(agentDir, acpProfile);
     expect(inspectPiAcpProfile(agentDir)).toEqual({ path: profile, status: "missing" });
     expect(fs.existsSync(agentDir)).toBe(false);
     const initial = runtime();
@@ -727,9 +726,9 @@ describe("prepareControlledPiAgentHome", () => {
   });
 
   it("identifies a renamed ACP checkout by its manifest before starting Pi", () => {
-    const { sourceAgentDir, runtime } = makeSource();
+    const { sourceAgentDir, runtime, providerRoot } = makeSource();
     const alias = path.join(sourceAgentDir, "google-acp");
-    fs.renameSync(packageRoot(sourceAgentDir, providerSource), alias);
+    fs.renameSync(providerRoot, alias);
     fs.writeFileSync(
       path.join(alias, "package.json"),
       JSON.stringify({
@@ -743,7 +742,7 @@ describe("prepareControlledPiAgentHome", () => {
     } as const;
     const home = runtime(options);
     expect(home.resolvedPackages.piAntigravityEntryPath).toBe(
-      fs.realpathSync(path.join(alias, "extensions/index.ts")),
+      fs.realpathSync(path.join(alias, providerEntry)),
     );
     expect(inspectPiAcpProfile(home.piAgentDir).status).toBe("valid");
     const excluded = runtime({
@@ -868,22 +867,29 @@ describe("prepareControlledPiAgentHome", () => {
   });
 
   it("preserves object-form filters and deduplicates by resolved package source", () => {
-    const { sourceAgentDir, runtime } = makeSource();
-    const provider = { source: "npm:pi-antigravity-acp-provider", extensions: [] };
+    const { sourceAgentDir, runtime, resolveSource } = makeSource();
+    const provider = { source: providerSource, extensions: ["!extensions/index.ts"] };
     const subagents = { source: "npm:pi-subagents", skills: ["foo"], prompts: ["bar"] };
     const providerDir = "npm/node_modules/pi-antigravity-acp-provider";
-    writePackages(sourceAgentDir, provider, subagents, `./${providerDir}`, "./nzh10-skills");
+    writePackages(
+      sourceAgentDir,
+      `./${providerDir}`,
+      subagents,
+      provider,
+      "./npm/node_modules/pi-subagents",
+      "./nzh10-skills",
+    );
 
     const home = runtime();
-    const realSource = (relative: string) =>
-      fs.realpathSync.native(path.join(sourceAgentDir, relative));
     const settings = readRuntimeSettings(home);
     expect(settings.packages).toEqual([
-      realSource("nzh10-skills"),
-      { ...subagents, source: realSource("npm/node_modules/pi-subagents") },
-      { ...provider, source: realSource(providerDir) },
+      resolveSource("nzh10-skills"),
+      { ...subagents, source: resolveSource("npm/node_modules/pi-subagents") },
+      { ...provider, source: resolveSource(providerDir) },
     ]);
-    expect(home.resolvedPackages.piSubagentsRoot).toBe(realSource("npm/node_modules/pi-subagents"));
+    expect(home.resolvedPackages.piSubagentsRoot).toBe(
+      resolveSource("npm/node_modules/pi-subagents"),
+    );
     expect(home.resolvedPackages.piAntigravityEntryPath).toBeUndefined();
   });
 
@@ -895,11 +901,9 @@ describe("prepareControlledPiAgentHome", () => {
   });
 
   it("evaluates non-empty extension filter globs for piAntigravityEntryPath", () => {
-    const { sourceAgentDir, runtime } = makeSource();
+    const { sourceAgentDir, runtime, resolveSource } = makeSource();
     const providerDir = "npm/node_modules/pi-antigravity-acp-provider";
-    const expectedEntry = fs.realpathSync.native(
-      path.join(sourceAgentDir, providerDir, "extensions", "index.ts"),
-    );
+    const expectedEntry = resolveSource(path.join(providerDir, providerEntry));
 
     for (const { extensions, expected, assertRetainedFilter } of [
       {
@@ -916,9 +920,7 @@ describe("prepareControlledPiAgentHome", () => {
       expect(home.resolvedPackages.piAntigravityEntryPath).toBe(expected);
       if (assertRetainedFilter) {
         const settings = readRuntimeSettings(home);
-        expect(settings.packages).toEqual([
-          { ...provider, source: fs.realpathSync.native(path.join(sourceAgentDir, providerDir)) },
-        ]);
+        expect(settings.packages).toEqual([{ ...provider, source: resolveSource(providerDir) }]);
       }
     }
   });
@@ -928,16 +930,17 @@ describe("prepareControlledPiAgentHome", () => {
     return discoverLocalPiPackages(sourceAgentDir).piAntigravityEntryPath;
   }
 
+  function filterProvider(sourceAgentDir: string, ...extensions: string[]) {
+    return discoverProvider(sourceAgentDir, { source: providerSource, extensions });
+  }
+
   it("applies basename exclusions to the provider entrypoint", () => {
     const { sourceAgentDir } = makeSource();
-    expect(
-      discoverProvider(sourceAgentDir, { source: providerSource, extensions: ["!index.ts"] }),
-    ).toBeUndefined();
+    expect(filterProvider(sourceAgentDir, "!index.ts")).toBeUndefined();
   });
 
   it("does not treat a bare directory filter as an extension path prefix", () => {
-    const { sourceAgentDir } = makeSource({ subagentsExtension: false });
-    const root = packageRoot(sourceAgentDir, subagentsSource);
+    const { sourceAgentDir, subagentsRoot: root } = makeSource({ subagentsExtension: false });
     writeExtension(root, "extensions/worker/index.ts");
     writePackages(sourceAgentDir, { source: subagentsSource, extensions: ["extensions/worker"] });
     expect(discoverLocalPiPackages(sourceAgentDir).piSubagentsRoot).toBeUndefined();
@@ -951,11 +954,9 @@ describe("prepareControlledPiAgentHome", () => {
   });
 
   it("applies exact force-includes after exclusions and exact force-excludes last", () => {
-    const { sourceAgentDir } = makeSource();
-    const root = packageRoot(sourceAgentDir, providerSource);
-    const entry = fs.realpathSync.native(path.join(root, "extensions", "index.ts"));
-    const resolve = (...extensions: string[]) =>
-      discoverProvider(sourceAgentDir, { source: providerSource, extensions });
+    const { sourceAgentDir, providerRoot: root } = makeSource();
+    const entry = fs.realpathSync.native(path.join(root, providerEntry));
+    const resolve = (...extensions: string[]) => filterProvider(sourceAgentDir, ...extensions);
     expect(resolve("!index.ts", "+index.ts", "+extensions/*.ts")).toBeUndefined();
     expect(resolve("!index.ts", "+./extensions/index.ts")).toBe(entry);
     expect(resolve(`-${entry}`, "+extensions/index.ts", "!index.ts")).toBeUndefined();
@@ -963,9 +964,8 @@ describe("prepareControlledPiAgentHome", () => {
   });
 
   it("applies autoload:false rules as ordered deltas without enabling unmatched entries", () => {
-    const { sourceAgentDir } = makeSource();
-    const root = packageRoot(sourceAgentDir, providerSource);
-    const entry = fs.realpathSync.native(path.join(root, "extensions", "index.ts"));
+    const { sourceAgentDir, providerRoot: root } = makeSource();
+    const entry = fs.realpathSync.native(path.join(root, providerEntry));
     const resolve = (extensions?: string[]) =>
       discoverProvider(sourceAgentDir, { source: providerSource, autoload: false, extensions });
     expect(resolve()).toBeUndefined();
@@ -975,8 +975,7 @@ describe("prepareControlledPiAgentHome", () => {
   });
 
   it("resolves manifest source globs and directories before applying manifest and user overrides", () => {
-    const { sourceAgentDir } = makeSource();
-    const root = packageRoot(sourceAgentDir, providerSource);
+    const { sourceAgentDir, providerRoot: root } = makeSource();
     const first = writeExtension(root, "entry/nested/entry-a1.ts");
     const direct = writeExtension(root, "entry/entry-b2.ts");
     writeExtension(root, "entry/entry-z1.ts");
@@ -994,21 +993,19 @@ describe("prepareControlledPiAgentHome", () => {
     ]);
 
     expect(discoverProvider(sourceAgentDir)).toBe(first);
-    const filtered = (...extensions: string[]) =>
-      discoverProvider(sourceAgentDir, { source: providerSource, extensions });
+    const filtered = (...extensions: string[]) => filterProvider(sourceAgentDir, ...extensions);
     expect(filtered("worker/**", "index.js")).toBe(literal);
     expect(filtered("+entry/entry-b2.ts", "+entry/entry-z1.ts", "entry-a3.ts")).toBeUndefined();
 
     writeExtensionManifest(root, ["./entry/**/entry-[ab]?.ts", "./extensions/index.ts"]);
     expect(filtered("entry-b2.ts")).toBe(direct);
     expect(discoverProvider(sourceAgentDir)).toBe(
-      fs.realpathSync.native(path.join(root, "extensions", "index.ts")),
+      fs.realpathSync.native(path.join(root, providerEntry)),
     );
   });
 
   it("prefers explicit convention-directory entries over adjacent extensions", () => {
-    const { sourceAgentDir } = makeSource({ subagentsExtension: false });
-    const root = packageRoot(sourceAgentDir, subagentsSource);
+    const { sourceAgentDir, subagentsRoot: root } = makeSource({ subagentsExtension: false });
     const convention = path.join(root, "extensions");
     writeExtension(convention, "index.ts");
     writeExtension(convention, "index.js");
@@ -1026,8 +1023,7 @@ describe("prepareControlledPiAgentHome", () => {
   });
 
   it("scans only eligible convention children and honors ignore rules", () => {
-    const { sourceAgentDir } = makeSource({ subagentsExtension: false });
-    const root = packageRoot(sourceAgentDir, subagentsSource);
+    const { sourceAgentDir, subagentsRoot: root } = makeSource({ subagentsExtension: false });
     const convention = path.join(root, "extensions");
     writeExtension(convention, "ignore.ts");
     writeExtension(convention, "ignore.mjs");
@@ -1046,24 +1042,20 @@ describe("prepareControlledPiAgentHome", () => {
   });
 
   it("uses Pi's distinct bare, object-default, and explicit-filter manifest fallbacks", () => {
-    const { sourceAgentDir } = makeSource();
-    const root = packageRoot(sourceAgentDir, providerSource);
-    const entry = fs.realpathSync.native(path.join(root, "extensions", "index.ts"));
+    const { sourceAgentDir, providerRoot: root } = makeSource();
+    const entry = fs.realpathSync.native(path.join(root, providerEntry));
     fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ pi: { skills: [] } }));
     expect(discoverProvider(sourceAgentDir)).toBeUndefined();
     expect(discoverProvider(sourceAgentDir, { source: providerSource })).toBe(entry);
     writeExtensionManifest(root, []);
     expect(discoverLocalPiPackages(sourceAgentDir).piAntigravityEntryPath).toBeUndefined();
-    expect(
-      discoverProvider(sourceAgentDir, { source: providerSource, extensions: ["index.ts"] }),
-    ).toBe(entry);
+    expect(filterProvider(sourceAgentDir, "index.ts")).toBe(entry);
     writeExtensionManifest(root, ["./missing.ts"]);
     expect(discoverLocalPiPackages(sourceAgentDir).piAntigravityEntryPath).toBeUndefined();
   });
 
   it.each(["user filter", "manifest glob"])("rejects a non-matching repeated-star %s", (mode) => {
-    const { sourceAgentDir } = makeSource({ subagentsExtension: false });
-    const root = packageRoot(sourceAgentDir, subagentsSource);
+    const { sourceAgentDir, subagentsRoot: root } = makeSource({ subagentsExtension: false });
     writeExtension(root, `extensions/${"a".repeat(32)}.ts`);
     const pattern = `extensions/${"*a".repeat(16)}Z.ts`;
     if (mode === "user filter") {
@@ -1076,35 +1068,13 @@ describe("prepareControlledPiAgentHome", () => {
     expect(discoverLocalPiPackages(sourceAgentDir).piSubagentsRoot).toBeUndefined();
   });
 
-  it("prefers a filtered object over an earlier bare string for duplicate package sources", () => {
-    const { sourceAgentDir, runtime } = makeSource();
-    const providerDir = "npm/node_modules/pi-antigravity-acp-provider";
-    const filteredProvider = {
-      source: "npm:pi-antigravity-acp-provider",
-      extensions: ["!extensions/index.ts"],
-    };
-    writePackages(sourceAgentDir, "./nzh10-skills", `./${providerDir}`, filteredProvider);
-
-    const home = runtime();
-    const realSource = (relative: string) =>
-      fs.realpathSync.native(path.join(sourceAgentDir, relative));
-    const settings = readRuntimeSettings(home);
-    expect(settings.packages).toEqual([
-      realSource("nzh10-skills"),
-      { ...filteredProvider, source: realSource(providerDir) },
-    ]);
-    expect(home.resolvedPackages.piAntigravityEntryPath).toBeUndefined();
-  });
-
   it("copies Pi and optional Gemini credentials with mode 0600 and no symlinks", () => {
-    const { sourceAgentDir, sourceGeminiDir } = makeSource();
-    const home = prepareControlledPiAgentHome({
+    const { sourceGeminiDir, isolatedHome } = makeSource();
+    const home = isolatedHome({
       mode: "test-copied-creds",
-      sourceAgentDir,
       sourceGeminiDir,
       isolateGeminiHome: true,
     });
-    temporaryDirectories.push(home.piAgentDir, home.geminiHome!, home.env.PI_SUBAGENTS_TEMP_ROOT);
     expect(JSON.parse(fs.readFileSync(path.join(home.piAgentDir, "auth.json"), "utf8"))).toEqual({
       token: "secret",
     });

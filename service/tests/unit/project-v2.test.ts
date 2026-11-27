@@ -23,8 +23,9 @@ import {
   loadWorkspaceMessages,
 } from "../../src/workspace/state";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
-import { setupProjects } from "./projectHarness";
+import { setupProjects, tick } from "./projectHarness";
 import { createTaskAndStartWorker } from "./helpers/project-worker";
+import { deferred } from "./helpers/async";
 
 const objective = "core/modules";
 const callId = "worker-tool-call-1";
@@ -49,8 +50,12 @@ async function reportFixture() {
   const { lead, project } = f.create("journal");
   const worker = await createTaskAndStartWorker(f, lead, { title: "worker", task: "implement" });
   const initialInput = worker.lastDelivered()[0].input.id;
-  const inboxFile = path.join(f.base, ".agent-team", "projects", project.id, "inbox.json");
-  const journal = () => new ReportJournalStore().load(path.dirname(inboxFile));
+  const projectDir = path.join(f.base, ".agent-team", "projects", project.id);
+  const inboxFile = path.join(projectDir, "inbox.json");
+  const journal = () => new ReportJournalStore().load(projectDir);
+  const firstReport = () => journal()[0];
+  const storedLeadMessage = (id: string) =>
+    loadWorkspaceMessages(f.base, lead.id).find((message) => message.id === id);
   const restart = () => {
     for (const w of f.workspaces.values()) void w.dispose();
     f.workspaces.clear();
@@ -71,11 +76,20 @@ async function reportFixture() {
       for (const entry of w.agents.values()) entry.session.setPanelTools?.(manager.toolsFor(w));
     }
     const leadAfter = f.workspaces.get(lead.id)!;
-    const workerAfter = f.workspaces.get(worker.id)!;
+    const restoredManager = manager;
     return {
-      manager,
+      manager: restoredManager,
       lead: leadAfter,
-      worker: workerAfter,
+      worker: f.workspaces.get(worker.id)!,
+      drain: (dispatch?: boolean) => restoredManager.drainInbox(project.id, dispatch),
+      removeLeadAgent: (agentId = leadAfter.resolveAgent()!.info.id) => {
+        leadAfter.removeAgent(agentId);
+        save(leadAfter);
+      },
+      addSuccessor: () => {
+        leadAfter.addAgent("successor", "test", "", "", { backend: "codex" });
+        restoredManager.leadAgentsChanged(leadAfter);
+      },
       get session() {
         return f.session(leadAfter);
       },
@@ -100,7 +114,7 @@ async function reportFixture() {
   const stageQueuedReport = async () => {
     await finishOffline();
     const next = restartOnline();
-    await next.manager.drainInbox(project.id, false);
+    await next.drain(false);
     return next;
   };
   closeRestoredManagers.add(() => manager.close());
@@ -117,6 +131,8 @@ async function reportFixture() {
     stageQueuedReport,
     inboxFile,
     journal,
+    firstReport,
+    storedLeadMessage,
     restart,
     call,
     finish,
@@ -213,7 +229,7 @@ describe("Report outbox crash boundaries", () => {
       await f.finishOffline();
       await f.finish();
       expect(f.journal()).toHaveLength(1);
-      expect(f.journal()[0].callId).toBe(callId);
+      expect(f.firstReport().callId).toBe(callId);
     } finally {
       append.mockRestore();
     }
@@ -222,14 +238,14 @@ describe("Report outbox crash boundaries", () => {
   it("2: journal alone survives an offline ACK and replays without the worker retrying", async () => {
     const f = await reportFixture();
     await expect(f.finishOffline()).resolves.toContain("offline");
-    expect(f.journal()[0]).toMatchObject({
+    expect(f.firstReport()).toMatchObject({
       boardState: "pending",
       leadDelivery: { state: "pending" },
     });
     expect(f.objectives()[0].tasks[0].state).toBe("doing");
     const next = f.restartOnline();
-    await next.manager.drainInbox(f.project.id);
-    expect(f.journal()[0]).toMatchObject({
+    await next.drain();
+    expect(f.firstReport()).toMatchObject({
       boardState: "applied",
       leadDelivery: { state: "sent_to_pi" },
     });
@@ -251,7 +267,7 @@ describe("Report outbox crash boundaries", () => {
       });
     try {
       await f.finish();
-      expect(f.journal()[0].boardState).toBe("pending");
+      expect(f.firstReport().boardState).toBe("pending");
       expect(f.worker.lastDelivered()[0]).toMatchObject({ answered: true });
       expect(f.objectives()[0].tasks[0].state).toBe("review");
       await f.call(f.lead, "add_items", { objective_id: objective, tasks: ["new task"] });
@@ -271,7 +287,7 @@ describe("Report outbox crash boundaries", () => {
       await Promise.resolve();
       f.save(f.worker);
       const next = f.restart();
-      await next.manager.drainInbox(f.project.id);
+      await next.drain();
       expect(next.worker.lastDelivered()[0]).toMatchObject({
         input: { content: "new input" },
         answered: false,
@@ -300,23 +316,18 @@ describe("Report outbox crash boundaries", () => {
         });
       try {
         if (window === "4a")
-          await expect(next.manager.drainInbox(f.project.id, false)).rejects.toThrow(
-            "crash after history enqueue",
-          );
-        else await next.manager.drainInbox(f.project.id, false);
+          await expect(next.drain(false)).rejects.toThrow("crash after history enqueue");
+        else await next.drain(false);
       } finally {
         update.mockRestore();
       }
-      const [pending] = f.journal();
+      const pending = f.firstReport();
       expect(pending.leadDelivery.state).toBe(window === "4a" ? "pending" : "enqueued");
-      expect(
-        loadWorkspaceMessages(f.base, next.lead.id).find((m) => m.id === pending.leadMessageId)
-          ?.status,
-      ).toBe("queued");
+      expect(f.storedLeadMessage(pending.leadMessageId)?.status).toBe("queued");
       expect(next.session.sent).toEqual([]);
       const recovered = f.restart();
-      await recovered.manager.drainInbox(f.project.id);
-      await recovered.manager.drainInbox(f.project.id);
+      await recovered.drain();
+      await recovered.drain();
       expect(recovered.lead.messages.filter((m) => m.id === pending.leadMessageId)).toHaveLength(1);
       expect(recovered.session.sent).toHaveLength(1);
     },
@@ -325,14 +336,12 @@ describe("Report outbox crash boundaries", () => {
   it("keeps a queued report through removal of the last Lead and delivers it to the successor", async () => {
     const f = await reportFixture();
     const before = await f.stageQueuedReport();
-    const [report] = f.journal();
+    const report = f.firstReport();
     expect(before.lead.findMessage(report.leadMessageId)?.status).toBe("queued");
-    before.lead.removeAgent(before.lead.resolveAgent()!.info.id);
-    f.save(before.lead);
+    before.removeLeadAgent();
     const after = f.restart();
     expect(after.lead.agents.size).toBe(0);
-    after.lead.addAgent("successor", "test", "", "", { backend: "codex" });
-    after.manager.leadAgentsChanged(after.lead);
+    after.addSuccessor();
     await vi.waitFor(() => expect(after.session.sent).toHaveLength(1));
     expect(after.lead.findMessage(report.leadMessageId)?.status).toBe("done");
   });
@@ -342,23 +351,21 @@ describe("Report outbox crash boundaries", () => {
     async (evidence) => {
       const f = await reportFixture();
       const before = await f.stageQueuedReport();
-      const [report] = f.journal();
+      const report = f.firstReport();
       const file = path.join(f.base, "removed-pi.jsonl");
       const id = "removed-session";
-      let respond!: (receipt: SendReceipt) => void;
+      let receipt!: ReturnType<typeof deferred<SendReceipt>>;
       Object.assign(before.session, {
         send: (envelope: PromptEnvelope, hooks: SendHooks) => {
           hooks.onBeforeWrite?.({ ...attempt(envelope), piSession: { file, id } });
-          return new Promise<SendReceipt>((resolve) => {
-            respond = resolve;
-          });
+          receipt = deferred<SendReceipt>();
+          return receipt.promise;
         },
       });
       const oldAgent = before.lead.resolveAgent()!.info.id;
       before.lead.dequeueNext(oldAgent);
-      expect(f.journal()[0].leadDelivery.state).toBe("dispatching");
-      before.lead.removeAgent(oldAgent);
-      f.save(before.lead);
+      expect(f.firstReport().leadDelivery.state).toBe("dispatching");
+      before.removeLeadAgent(oldAgent);
       if (evidence === "received") {
         const timestamp = new Date().toISOString();
         fs.writeFileSync(
@@ -381,52 +388,45 @@ describe("Report outbox crash boundaries", () => {
             .join("\n") + "\n",
         );
       } else if (evidence === "rejected") {
-        respond({ disposition: "rejected", retryable: true });
-        await vi.waitFor(() => expect(f.journal()[0].leadDelivery.state).toBe("enqueued"));
+        receipt.resolve({ disposition: "rejected", retryable: true });
+        await vi.waitFor(() => expect(f.firstReport().leadDelivery.state).toBe("enqueued"));
       }
       const after = f.restart();
-      after.lead.addAgent("successor", "test", "", "", { backend: "codex" });
-      after.manager.leadAgentsChanged(after.lead);
+      after.addSuccessor();
       await vi.waitFor(() =>
         expect(after.lead.findMessage(report.leadMessageId)?.status).toBe(
           evidence === "unknown" ? "outcome_unknown" : "done",
         ),
       );
       expect(after.session.sent).toHaveLength(evidence === "rejected" ? 1 : 0);
-      if (evidence === "received") expect(f.journal()[0].leadDelivery.state).toBe("sent_to_pi");
+      if (evidence === "received") expect(f.firstReport().leadDelivery.state).toBe("sent_to_pi");
     },
   );
 
   it("does not let recovery of a removed Lead settle the successor's in-flight dispatch", async () => {
     const f = await reportFixture();
     const { lead, manager, session } = await f.stageQueuedReport();
-    const [report] = f.journal();
+    const report = f.firstReport();
     const original = lead.resolveAgent()!.info.id;
-    let respond!: (receipt: SendReceipt) => void;
-    let stopOld!: () => void;
-    vi.spyOn(f.registry.get("local")!, "destroySession").mockImplementationOnce(
-      () =>
-        new Promise<void>((resolve) => {
-          stopOld = resolve;
-        }),
-    );
+    let receipt!: ReturnType<typeof deferred<SendReceipt>>;
+    let stopped!: ReturnType<typeof deferred<void>>;
+    vi.spyOn(f.registry.get("local")!, "destroySession").mockImplementationOnce(() => {
+      stopped = deferred();
+      return stopped.promise;
+    });
     Object.assign(session, {
       send(envelope: PromptEnvelope, hooks: SendHooks) {
         hooks.onBeforeWrite?.(attempt(envelope));
-        return new Promise<SendReceipt>((resolve) => {
-          respond = resolve;
-        });
+        receipt = deferred<SendReceipt>();
+        return receipt.promise;
       },
     });
     const successor = lead.addAgent("successor", "test", "", "", { backend: "codex" });
-    let newWrite!: () => void;
-    const started = new Promise<void>((resolve) => {
-      newWrite = resolve;
-    });
+    const started = deferred<void>();
     Object.assign(lead.agents.get(successor.id)!.session, {
       send(envelope: PromptEnvelope, hooks: SendHooks) {
         hooks.onBeforeWrite?.(attempt(envelope));
-        newWrite();
+        started.resolve();
         return new Promise<SendReceipt>(() => {});
       },
     });
@@ -434,16 +434,16 @@ describe("Report outbox crash boundaries", () => {
     lead.removeAgent(original);
     f.save(lead);
     const recovering = manager.drainInbox(f.project.id);
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    respond({ disposition: "rejected" });
-    await started;
-    stopOld();
+    await tick();
+    receipt.resolve({ disposition: "rejected" });
+    await started.promise;
+    stopped.resolve();
     await recovering;
     expect(lead.findMessage(report.leadMessageId)).toMatchObject({
       status: "dispatching",
       queuedFor: successor.id,
     });
-    expect(f.journal()[0].leadDelivery.state).toBe("dispatching");
+    expect(f.firstReport().leadDelivery.state).toBe("dispatching");
   });
 
   it("journals a report with no Lead agent and retains the worker's report-time commit", async () => {
@@ -466,25 +466,23 @@ describe("Report outbox crash boundaries", () => {
     };
     const original = commit("before report");
     const before = f.restart();
-    before.lead.removeAgent(before.lead.resolveAgent()!.info.id);
-    f.save(before.lead);
+    before.removeLeadAgent();
     // Dispatch admission can independently defer the drain during deploy.
     let allowed = false;
     f.host.dispatchAllowed = () => allowed;
     expect(await f.finish(before.worker)).toMatch(/saved.*awaiting a Lead/);
-    expect(f.journal()[0]).toMatchObject({
+    expect(f.firstReport()).toMatchObject({
       boardState: "pending",
       leadDelivery: { state: "pending" },
     });
     expect(commit("after report")).not.toBe(original);
     allowed = true;
-    before.lead.addAgent("successor", "test", "", "", { backend: "codex" });
-    before.manager.leadAgentsChanged(before.lead);
+    before.addSuccessor();
     await vi.waitFor(() => expect(before.session.sent).toHaveLength(1));
     expect(f.frames.filter((frame) => frame.type === "project_updated").at(-1)).toMatchObject({
       project: {
         objectives: [
-          { id: objective, contextCommit: original, contextWritten: f.journal()[0].createdAt },
+          { id: objective, contextCommit: original, contextWritten: f.firstReport().createdAt },
         ],
       },
     });
@@ -493,7 +491,7 @@ describe("Report outbox crash boundaries", () => {
   it.each(["5a", "5b", "5c"])("%s: dispatching recovery never resends a report", async (window) => {
     const f = await reportFixture();
     const next = await f.stageQueuedReport();
-    const [report] = f.journal();
+    const report = f.firstReport();
     const msg = next.lead.findMessage(report.leadMessageId)!;
     const hook =
       window === "5a"
@@ -519,26 +517,22 @@ describe("Report outbox crash boundaries", () => {
     };
     next.lead.dequeueNext(msg.queuedFor!);
     hook?.mockRestore();
-    expect(loadWorkspaceMessages(f.base, next.lead.id).find((m) => m.id === msg.id)?.status).toBe(
-      "dispatching",
-    );
-    expect(f.journal()[0].leadDelivery.state).toBe(window === "5a" ? "enqueued" : "dispatching");
+    expect(f.storedLeadMessage(msg.id)?.status).toBe("dispatching");
+    expect(f.firstReport().leadDelivery.state).toBe(window === "5a" ? "enqueued" : "dispatching");
     expect(
       loadAll(f.base).find((state) => state.id === next.lead.id)?.agents[0].session.sessionId,
     ).toBe("allocated-first-session-id");
     const recovered = f.restart();
     const found = window === "5b";
     const probe = vi.fn(() => {
-      expect(f.journal()[0].leadDelivery.state).toBe("dispatching");
+      expect(f.firstReport().leadDelivery.state).toBe("dispatching");
       return Promise.resolve({ found, anchorMissing: false });
     });
     Object.assign(recovered.session, { probeDispatchedReport: probe });
-    await recovered.manager.drainInbox(f.project.id);
+    await recovered.drain();
     expect(probe).toHaveBeenCalledExactlyOnceWith(null, report.reportId);
-    expect(f.journal()[0].leadDelivery.state).toBe(found ? "sent_to_pi" : "outcome_unknown");
-    expect(
-      loadWorkspaceMessages(f.base, recovered.lead.id).find((m) => m.id === msg.id)?.status,
-    ).toBe(found ? "done" : "outcome_unknown");
+    expect(f.firstReport().leadDelivery.state).toBe(found ? "sent_to_pi" : "outcome_unknown");
+    expect(f.storedLeadMessage(msg.id)?.status).toBe(found ? "done" : "outcome_unknown");
     expect(recovered.session.sent).toEqual([]);
     expect(sends).toBe(window === "5a" ? 0 : 1);
     if (!found)
@@ -564,7 +558,7 @@ describe("Report outbox crash boundaries", () => {
       try {
         const positive = kind === "unique marker";
         const staged = await f.stageQueuedReport();
-        const [report] = f.journal();
+        const report = f.firstReport();
         const home = path.join(f.base, "pi-home");
         const sessions = path.join(f.base, "pi-sessions");
         fs.mkdirSync(home);
@@ -631,26 +625,23 @@ export default (pi) => {
         saveWorkspace(f.base, state);
         if (!positive) {
           const running = f.restart();
-          let observed!: (receipt: string | undefined) => void;
-          const sawReceipt = new Promise<string | undefined>((resolve) => {
-            observed = resolve;
-          });
+          const sawReceipt = deferred<string | undefined>();
           const pi = live.at(-1)!;
           const send = pi.send.bind(pi);
           vi.spyOn(pi, "send").mockImplementation(async (envelope, hooks) => {
             const receipt = await send(envelope, hooks);
-            observed(receipt.disposition);
+            sawReceipt.resolve(receipt.disposition);
             // Model loss of the Hub before it can record the real handled receipt.
             return new Promise(() => {});
           });
-          await running.manager.drainInbox(f.project.id);
+          await running.drain();
           expect(
             await Promise.race([
-              sawReceipt,
+              sawReceipt.promise,
               new Promise((resolve) => setTimeout(resolve, 5000, "receipt timed out").unref()),
             ]),
           ).toBe("handled");
-          expect(f.journal()[0].leadDelivery.state).toBe("dispatching");
+          expect(f.firstReport().leadDelivery.state).toBe("dispatching");
           expect(fs.readFileSync(count, "utf8")).toBe("handled\n");
           await pi.dispose();
         }
@@ -670,7 +661,9 @@ export default (pi) => {
         ).workspaces.get(staged.lead.id)!;
         const pi = recovered.resolveAgent()!.session as PiSession;
         expect(pi.sessionId).toBe(sessionBefore.sessionId);
-        expect(f.journal()[0].leadDelivery.state).toBe(positive ? "sent_to_pi" : "outcome_unknown");
+        expect(f.firstReport().leadDelivery.state).toBe(
+          positive ? "sent_to_pi" : "outcome_unknown",
+        );
         expect(recovered.findMessage(report.leadMessageId)?.status).toBe(
           positive ? "done" : "outcome_unknown",
         );
@@ -708,13 +701,13 @@ export default (pi) => {
         return Promise.resolve({ disposition: "rejected", error: mode });
       });
       Object.assign(next.session, { send });
-      await next.manager.drainInbox(f.project.id);
-      await vi.waitFor(() => expect(f.journal()[0].leadDelivery.state).toBe("error"));
+      await next.drain();
+      await vi.waitFor(() => expect(f.firstReport().leadDelivery.state).toBe("error"));
       expect(send).toHaveBeenCalledTimes(1);
       const recovered = f.restart();
-      await recovered.manager.drainInbox(f.project.id);
+      await recovered.drain();
       expect(recovered.session.sent).toEqual([]);
-      expect(recovered.lead.findMessage(f.journal()[0].leadMessageId)?.status).toBe("error");
+      expect(recovered.lead.findMessage(f.firstReport().leadMessageId)?.status).toBe("error");
     },
   );
 
@@ -767,13 +760,10 @@ export default (pi) => {
   it("6: persists the seal fence before stopping sessions and rejects concurrent new board writes and reports", async () => {
     const f = await reportFixture();
     const next = f.restart();
-    let stop!: () => void;
-    const blocked = new Promise<void>((resolve) => {
-      stop = resolve;
-    });
+    const blocked = deferred<void>();
     const destroy = vi
       .spyOn(f.registry.get("local")!, "destroySession")
-      .mockImplementationOnce(() => blocked);
+      .mockReturnValueOnce(blocked.promise);
     const seal = next.manager.sealProject(f.project.id, "done");
     const board = expect(
       f.call(next.lead, "write_objective", { id: objective, context: "late" }),
@@ -785,7 +775,7 @@ export default (pi) => {
       status: "sealed",
       sealedReason: "done",
     });
-    stop();
+    blocked.resolve();
     await Promise.all([seal, board, report]);
     destroy.mockRestore();
     expect(fs.existsSync(f.inboxFile)).toBe(false);

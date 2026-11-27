@@ -24,6 +24,13 @@ import {
   writeStatusJson,
 } from "./helpers/subagent-artifacts";
 
+import {
+  emptyPiUsage,
+  subagentCards,
+  thinkingLevelEntry,
+  toolResultMessage,
+} from "./helpers/pi-test-scenarios";
+
 const childA = "call:0";
 const childB = "call:1";
 const argsMarker = "priority-gate-a-extra-argument";
@@ -38,7 +45,7 @@ function scenario(base: string, nested = false) {
   const transcriptB = path.join(base, "transcript-b.jsonl");
   writeJsonl(nativeA, [
     { type: "session", version: 3, id: "child-a-session" },
-    { type: "thinking_level_change", id: "effort", parentId: null, thinkingLevel: "high" },
+    thinkingLevelEntry("effort", null, "high"),
     sessionMessage("call", "effort", {
       role: "assistant",
       provider: "test",
@@ -52,12 +59,7 @@ function scenario(base: string, nested = false) {
         },
       ],
     }),
-    sessionMessage("result", "call", {
-      role: "toolResult",
-      toolCallId: "inner",
-      toolName: "read",
-      content: textBlocks(outputMarker),
-    }),
+    sessionMessage("result", "call", toolResultMessage("inner", "read", textBlocks(outputMarker))),
   ]);
   writeJsonl(transcriptB, [
     transcriptMessage("assistant", { content: textBlocks("unrelated-sibling-b") }),
@@ -118,14 +120,7 @@ function scenario(base: string, nested = false) {
         session: {
           sessionId,
           config: { cwd: base, backend: "pi" },
-          usage: {
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
-            turns: 0,
-            duration_ms: 0,
-          },
+          usage: { ...emptyPiUsage },
           activeAsyncRuns: [activeRun],
         },
       },
@@ -156,6 +151,10 @@ function scenario(base: string, nested = false) {
   return { workspaceId, agentId, finishWithoutNotify };
 }
 
+function archivedWorkspace(server: Server, workspaceId: string) {
+  return (server as unknown as { workspaces: Map<string, Workspace> }).workspaces.get(workspaceId)!;
+}
+
 describe("Pi subagent projection", () => {
   it("keeps checkpointed nested work running when loading archived history", async () => {
     const base = fs.mkdtempSync(path.join(os.tmpdir(), "yaat-tree-restore-"));
@@ -163,9 +162,7 @@ describe("Pi subagent projection", () => {
     const server = new Server(0, base, base);
     try {
       await server.listening;
-      const live = (server as unknown as { workspaces: Map<string, Workspace> }).workspaces.get(
-        workspaceId,
-      )!;
+      const live = archivedWorkspace(server, workspaceId);
       live.setMessages(loadWorkspaceMessages(base, workspaceId));
       expect(
         live.messages.find((m) => m.id === "owner")?.events?.[0].subagent?.events?.[0].subagent
@@ -186,9 +183,7 @@ describe("Pi subagent projection", () => {
     try {
       server = new Server(0, base, base);
       await server.listening;
-      const live = (server as unknown as { workspaces: Map<string, Workspace> }).workspaces.get(
-        workspaceId,
-      )!;
+      const live = archivedWorkspace(server, workspaceId);
       const runtime = live.agents.get(agentId)!;
       expect(live.messagesLoaded).toBe(false);
       expect(runtime.session.runState).toBe("waiting");
@@ -205,9 +200,7 @@ describe("Pi subagent projection", () => {
       await runtime.session.reconcileAsyncRuns!();
       expect(live.messagesLoaded).toBe(true);
       expect(runtime.session.runState).toBe("idle");
-      expect(
-        UI.filter((event) => event.kind === "subagent_done").map((event) => event.subagent),
-      ).toEqual([
+      expect(subagentCards(UI, "subagent_done")).toEqual([
         expect.objectContaining({
           taskId: childA,
           eventCount: 1,

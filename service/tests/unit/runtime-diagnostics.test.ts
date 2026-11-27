@@ -1,5 +1,5 @@
+import { testDirectory } from "./helpers/temp-directory";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../../src/config/config";
@@ -8,17 +8,12 @@ import { formatReport, serviceReport } from "../../src/config/diagnostics";
 import { applyRuntimeEnvironment } from "../../src/config/runtime";
 import * as http from "node:http";
 
-const dirs: string[] = [];
 function base(toml?: string) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "yaat-runtime-test-"));
-  dirs.push(dir);
+  const dir = testDirectory("yaat-runtime-test-");
   if (toml !== undefined) fs.writeFileSync(path.join(dir, "config.toml"), toml);
   return dir;
 }
-afterEach(() => {
-  for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
-  vi.unstubAllEnvs();
-});
+afterEach(() => vi.unstubAllEnvs());
 
 describe("[pi.acp.proxy] config", () => {
   it("reads every supported field, including zero and disabled", () => {

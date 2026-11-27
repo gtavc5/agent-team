@@ -7,6 +7,7 @@ import { Readable } from "node:stream";
 import { text } from "node:stream/consumers";
 import tls from "node:tls";
 import { afterEach, expect, it } from "vitest";
+import { closeLoopback } from "./helpers/http-test-scenarios";
 import { UpstreamPool } from "../../src/acp-proxy/pool";
 
 // Public test credentials for loopback servers only.
@@ -40,7 +41,7 @@ afterEach(async () => {
 async function listen(server: net.Server, protocol = "https") {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  cleanup.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  cleanup.push(() => closeLoopback(server));
   return `${protocol}://127.0.0.1:${(server.address() as AddressInfo).port}`;
 }
 
@@ -86,6 +87,18 @@ function rawH2(socket: tls.TLSSocket, onFrame: (type: number, streamId: number) 
       input = input.subarray(size);
     }
   });
+}
+
+function rawH2Server(onFrame: (socket: tls.TLSSocket, type: number, streamId: number) => void) {
+  return tls.createServer({ ...credentials, ALPNProtocols: ["h2"] }, (socket) => {
+    rawH2(socket, (type, streamId) => onFrame(socket, type, streamId));
+  });
+}
+
+async function expectAbortedBody(stream: NodeJS.ReadableStream, controller: AbortController) {
+  const consuming = text(stream);
+  controller.abort();
+  await expect(consuming).rejects.toMatchObject({ code: "ABORT_ERR" });
 }
 
 it("pools concurrent HTTP/2 streams and waits for response headers, not the response body", async () => {
@@ -220,9 +233,7 @@ it("supports plaintext HTTP and cancels its response after headers", async () =>
   const controller = new AbortController();
   const response = await get(pool, "/", controller.signal);
   expect(response).toMatchObject({ httpProto: "http/1.1", tlsHandshakeMs: null });
-  const consuming = text(response.stream);
-  controller.abort();
-  await expect(consuming).rejects.toMatchObject({ code: "ABORT_ERR" });
+  await expectAbortedBody(response.stream, controller);
 });
 
 it("sends an HTTP/2 CANCEL on abort after headers", async () => {
@@ -237,22 +248,18 @@ it("sends an HTTP/2 CANCEL on abort after headers", async () => {
   const controller = new AbortController();
   const aborted = await get(pool, "/", controller.signal);
   const serverClose = once(lastStream!, "close");
-  const consuming = text(aborted.stream);
-  controller.abort();
-  await expect(consuming).rejects.toMatchObject({ code: "ABORT_ERR" });
+  await expectAbortedBody(aborted.stream, controller);
   await serverClose;
   expect(lastStream!.rstCode).toBe(http2.constants.NGHTTP2_CANCEL);
 });
 
 it("reports a peer HTTP/2 CANCEL reset after headers instead of a successful EOF", async () => {
   let reset!: () => void;
-  const server = tls.createServer({ ...credentials, ALPNProtocols: ["h2"] }, (socket) => {
-    rawH2(socket, (type, streamId) => {
-      if (type !== 1) return;
-      // HEADERS + END_HEADERS; static HPACK index 8 is :status 200.
-      socket.write(frame(1, 4, streamId, Buffer.from([0x88])));
-      reset = () => socket.write(frame(3, 0, streamId, Buffer.from([0, 0, 0, 8])));
-    });
+  const server = rawH2Server((socket, type, streamId) => {
+    if (type !== 1) return;
+    // HEADERS + END_HEADERS; static HPACK index 8 is :status 200.
+    socket.write(frame(1, 4, streamId, Buffer.from([0x88])));
+    reset = () => socket.write(frame(3, 0, streamId, Buffer.from([0, 0, 0, 8])));
   });
   const pool = makePool(await listen(server));
   const response = await get(pool);
@@ -294,10 +301,8 @@ it("streams a GET upload over HTTP/2 and uses the configured authority", async (
 });
 
 it("classifies HTTP/2 GOAWAY for a request the upstream did not accept", async () => {
-  const server = tls.createServer({ ...credentials, ALPNProtocols: ["h2"] }, (socket) => {
-    rawH2(socket, (type) => {
-      if (type === 1) socket.write(frame(7, 0, 0, Buffer.alloc(8))); // Last stream ID 0, NO_ERROR.
-    });
+  const server = rawH2Server((socket, type) => {
+    if (type === 1) socket.write(frame(7, 0, 0, Buffer.alloc(8))); // Last stream ID 0, NO_ERROR.
   });
   const pool = makePool(await listen(server));
   await expect(get(pool)).rejects.toMatchObject({ code: "h2_goaway" });

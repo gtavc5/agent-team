@@ -1,25 +1,56 @@
-# Local config (copy from config.example.toml)
-config.toml
+# Deny new top-level entries by default. Starting YAAT or a local script in
+# this checkout must never stage a stray secret, database, socket or runtime
+# file in an ordinary git add. Intentionally list each new tracked root here.
+*
+!/.gitignore
+!/.prettierignore
+!/.prettierrc.json
+!/AGENTS.md
+!/LICENSE
+!/NOTICE
+!/README.md
+!/config.example.toml
+!/eslint.config.mjs
+!/package-lock.json
+!/package.json
+!/pixi.lock
+!/pixi.toml
+!/tsconfig.json
 
-# Runtime data
-.agent-team/
+!/.agents/
+!/.agents/**
+!/.claude/
+!/.claude/**
+!/.github/
+!/.github/**
+!/.vscode/
+!/.vscode/**
+!/docs/
+!/docs/**
+!/scripts/
+!/scripts/**
+!/service/
+!/service/**
+!/shared/
+!/shared/**
+!/webview/
+!/webview/**
+
+# Keep generated, dependency and private artifacts out of allowed trees too.
+node_modules
+.yaat/
+config.toml
 .cache/
 .logs/
-pi-agent-home/
-pi-sessions/
-
-# Node
-node_modules
-node_modules/
+.tmp/
+.vitest-attachments/
+coverage/
+playwright-report/
+test-results/
 dist/
-
-# VSCode extension
-*.vsix
-
-# Pixi
+dist.prev/
 .pixi/
 uploads/
-
-# Local replay fixture (may contain private conversation data)
-webview/public/replay.jsonl
-dist.prev/
+__pycache__/
+*.vsix
+/webview/public/replay.jsonl

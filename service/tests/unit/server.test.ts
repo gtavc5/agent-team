@@ -10,6 +10,12 @@ import * as os from "os";
 import * as path from "path";
 import { pathToFileURL } from "url";
 import WebSocket from "ws";
+import {
+  closeLoopback,
+  listenOnLoopback,
+  loginForm,
+  sessionCookie,
+} from "./helpers/http-test-scenarios";
 import { loopbackRequest, type RequestOptions } from "./helpers/loopback-request";
 import type { Message, WorkspaceState } from "../../src/workspace/workspace";
 import { closeHistory, saveIndex, saveWorkspace } from "../../src/workspace/state";
@@ -23,7 +29,6 @@ let base: string;
 let child: ChildProcess;
 let port: number;
 let remote: http.Server;
-let remotePort: number;
 let cookie: string;
 
 async function request(pathname: string, opts?: RequestOptions) {
@@ -31,10 +36,11 @@ async function request(pathname: string, opts?: RequestOptions) {
   return { ...res, body: res.body.toString() };
 }
 
-function connect(): Promise<{
-  ws: WebSocket;
-  next: (type: string) => Promise<Record<string, unknown>>;
-}> {
+function authenticatedRequest(pathname: string, options: RequestOptions = {}) {
+  return request(pathname, { ...options, headers: { Cookie: cookie, ...options.headers } });
+}
+
+function connect() {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/`, { headers: { Cookie: cookie } });
   const inbox: Record<string, unknown>[] = [];
   const waiters: Array<{ type: string; resolve: (m: Record<string, unknown>) => void }> = [];
@@ -50,8 +56,9 @@ function connect(): Promise<{
       if (i >= 0) resolve(inbox.splice(i, 1)[0]);
       else waiters.push({ type, resolve });
     });
-  return new Promise((resolve, reject) => {
-    ws.once("open", () => resolve({ ws, next }));
+  const send = (message: Record<string, unknown>) => ws.send(JSON.stringify(message));
+  return new Promise<{ ws: WebSocket; next: typeof next; send: typeof send }>((resolve, reject) => {
+    ws.once("open", () => resolve({ ws, next, send }));
     ws.once("error", reject);
   });
 }
@@ -87,8 +94,7 @@ beforeAll(async () => {
     const delay = req.url?.includes("slow") ? 400 : 0;
     setTimeout(() => res.end(`remote:${req.url}`), delay);
   });
-  await new Promise<void>((r) => remote.listen(0, "127.0.0.1", r));
-  remotePort = (remote.address() as net.AddressInfo).port;
+  const remotePort = await listenOnLoopback(remote);
 
   fs.writeFileSync(
     path.join(base, "config.toml"),
@@ -158,12 +164,7 @@ type = "local"
     child.on("exit", (code) => reject(new Error(`server exited ${code}`)));
   });
 
-  const login = await request("/login", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: "username=u&password=p",
-  });
-  cookie = String(login.headers["set-cookie"]?.[0]).split(";")[0];
+  cookie = sessionCookie((await request("/login", loginForm)).headers);
 }, 30000);
 
 afterAll(async () => {
@@ -172,7 +173,7 @@ afterAll(async () => {
     child.kill("SIGKILL");
     await closed;
   }
-  await new Promise<void>((r) => remote?.close(() => r()));
+  if (remote) await closeLoopback(remote);
   fs.rmSync(base, { recursive: true, force: true, maxRetries: 5 });
 });
 
@@ -193,21 +194,19 @@ describe("server auth", () => {
   });
 
   it("caches content-hashed assets for good, fonts included", async () => {
-    const font = await request("/assets/KaTeX_Main-Regular-abc123.ttf", {
-      headers: { Cookie: cookie },
-    });
+    const font = await authenticatedRequest("/assets/KaTeX_Main-Regular-abc123.ttf");
     expect(font.headers["cache-control"]).toBe("public, max-age=31536000, immutable");
     expect(font.headers["content-type"]).toBe("font/ttf");
   });
 
   it("serves uploads sandboxed so they cannot script the app", async () => {
-    const up = await request("/upload", {
+    const up = await authenticatedRequest("/upload", {
       method: "POST",
-      headers: { Cookie: cookie, "x-filename": "x.html" },
+      headers: { "x-filename": "x.html" },
       body: "<script>alert(1)</script>",
     });
     const { url } = JSON.parse(up.body) as { url: string };
-    const res = await request(`/${url}`, { headers: { Cookie: cookie } });
+    const res = await authenticatedRequest(`/${url}`);
     expect(res.status).toBe(200);
     expect(res.headers["content-security-policy"]).toBe("sandbox");
     expect(res.headers["x-content-type-options"]).toBe("nosniff");
@@ -216,7 +215,7 @@ describe("server auth", () => {
 
 describe("file preview", () => {
   const get = async (query: string) => {
-    const res = await request(`/api/file?${query}`, { headers: { Cookie: cookie } });
+    const res = await authenticatedRequest(`/api/file?${query}`);
     return { status: res.status, body: JSON.parse(res.body) as Record<string, unknown> };
   };
 
@@ -262,13 +261,9 @@ describe("file preview", () => {
   });
 
   it("serves raw bytes, sandboxed so a previewed page cannot script the app", async () => {
-    const pic = await request("/api/file/raw?ws=ws-h&path=notes/pic.png", {
-      headers: { Cookie: cookie },
-    });
+    const pic = await authenticatedRequest("/api/file/raw?ws=ws-h&path=notes/pic.png");
     expect(pic.headers["content-type"]).toBe("image/png");
-    const page = await request("/api/file/raw?ws=ws-h&path=notes/page.html", {
-      headers: { Cookie: cookie },
-    });
+    const page = await authenticatedRequest("/api/file/raw?ws=ws-h&path=notes/page.html");
     expect(page.headers["content-security-policy"]).toBe("sandbox");
   });
 
@@ -295,12 +290,12 @@ describe("server websocket", () => {
         s.on("close", () => resolve());
       });
     });
-    expect((await request("/", { headers: { Cookie: cookie } })).status).toBe(200);
+    expect((await authenticatedRequest("/")).status).toBe(200);
     expect(child.exitCode).toBeNull();
   });
 
   it("returns no history rows for a zero limit, including timestamp ties", async () => {
-    const { ws, next } = await connect();
+    const { ws, next, send } = await connect();
     try {
       for (const [before, limit, hasMore] of [
         [undefined, 0, true],
@@ -308,10 +303,10 @@ describe("server websocket", () => {
         [1002, -1, true],
         [1, -1, false],
       ]) {
-        ws.send(JSON.stringify({ type: "load_messages", workspaceId: "ws-h", before, limit }));
+        send({ type: "load_messages", workspaceId: "ws-h", before, limit });
         expect(await next("workspace_messages")).toMatchObject({ messages: [], hasMore });
       }
-      ws.send(JSON.stringify({ type: "load_messages", workspaceId: "ws-h", limit: "bad" }));
+      send({ type: "load_messages", workspaceId: "ws-h", limit: "bad" });
       const page = await next("workspace_messages");
       expect(page.hasMore).toBe(false);
       expect((page.messages as Message[]).map(({ id }) => id)).toContain("m0");
@@ -321,11 +316,11 @@ describe("server websocket", () => {
   });
 
   it("pages back through history without skipping same-millisecond messages", async () => {
-    const { ws, next } = await connect();
+    const { ws, next, send } = await connect();
     const seen: Message[] = [];
     let before: number | undefined;
     for (let i = 0; i < 10; i++) {
-      ws.send(JSON.stringify({ type: "load_messages", workspaceId: "ws-h", before, limit: 2 }));
+      send({ type: "load_messages", workspaceId: "ws-h", before, limit: 2 });
       const page = await next("workspace_messages");
       const known = new Set(seen.map((m) => m.id));
       seen.unshift(...(page.messages as Message[]).filter((m) => !known.has(m.id)));
@@ -337,19 +332,17 @@ describe("server websocket", () => {
   });
 
   it("downloads missing images from the remote uploads host without a shell", async () => {
-    const { ws, next } = await connect();
+    const { ws, next, send } = await connect();
     const uploads = path.join(base, "uploads");
-    ws.send(
-      JSON.stringify({
-        type: "send_message",
-        workspaceId: "missing",
-        content: "hi",
-        images: [
-          { name: "a", url: "uploads/a.png" },
-          { name: "b", url: "uploads/$(touch pwned).png" },
-        ],
-      }),
-    );
+    send({
+      type: "send_message",
+      workspaceId: "missing",
+      content: "hi",
+      images: [
+        { name: "a", url: "uploads/a.png" },
+        { name: "b", url: "uploads/$(touch pwned).png" },
+      ],
+    });
     await next("error");
     ws.close();
     expect(fs.readFileSync(path.join(uploads, "a.png"), "utf-8")).toBe("remote:/up/a.png");
@@ -358,11 +351,14 @@ describe("server websocket", () => {
   });
 
   it("keeps the order of sends when one waits on an image download", async () => {
-    const { ws, next } = await connect();
-    const send = (content: string, images?: Array<{ name: string; url: string }>) =>
-      ws.send(JSON.stringify({ type: "send_message", workspaceId: "ws-h", content, images }));
-    send("@first look at this", [{ name: "s", url: "uploads/slow.png" }]);
-    send("@second then fix it");
+    const { ws, next, send } = await connect();
+    send({
+      type: "send_message",
+      workspaceId: "ws-h",
+      content: "@first look at this",
+      images: [{ name: "s", url: "uploads/slow.png" }],
+    });
+    send({ type: "send_message", workspaceId: "ws-h", content: "@second then fix it" });
     const errors = [(await next("error")).message, (await next("error")).message];
     ws.close();
     expect(errors).toEqual(["Agent not found: first", "Agent not found: second"]);
@@ -376,7 +372,7 @@ describe("server websocket", () => {
         .unread;
     expect(unread(await phone.next("init"))).toBeGreaterThan(0);
     await desk.next("init");
-    phone.ws.send(JSON.stringify({ type: "mark_seen", workspaceId: "ws-h" }));
+    phone.send({ type: "mark_seen", workspaceId: "ws-h" });
     expect(await desk.next("workspace_seen")).toEqual({
       type: "workspace_seen",
       workspaceId: "ws-h",
@@ -390,36 +386,32 @@ describe("server websocket", () => {
   });
 
   it("adds no agent at an effort its model lacks", async () => {
-    const { ws, next } = await connect();
-    ws.send(
-      JSON.stringify({
-        type: "add_agent",
-        workspaceId: "ws-h",
-        name: "G",
-        model: "gpt-5.5",
-        avatar: "x",
-        color: "#888",
-        effort: "max",
-      }),
-    );
+    const { ws, next, send } = await connect();
+    send({
+      type: "add_agent",
+      workspaceId: "ws-h",
+      name: "G",
+      model: "gpt-5.5",
+      avatar: "x",
+      color: "#888",
+      effort: "max",
+    });
     expect((await next("error")).message).toBe("gpt-5.5 has no effort max");
     ws.close();
   });
 
   it("adds an agent at the effort chosen, telling every client the levels it takes", async () => {
-    const { ws, next } = await connect();
+    const { ws, next, send } = await connect();
     await next("init");
-    ws.send(
-      JSON.stringify({
-        type: "add_agent",
-        workspaceId: "ws-h",
-        name: "G",
-        model: "gpt-5.6-sol",
-        avatar: "x",
-        color: "#888",
-        effort: "high",
-      }),
-    );
+    send({
+      type: "add_agent",
+      workspaceId: "ws-h",
+      name: "G",
+      model: "gpt-5.6-sol",
+      avatar: "x",
+      color: "#888",
+      effort: "high",
+    });
     expect((await next("agent_added")).agent).toMatchObject({
       name: "G",
       effort: "high",
@@ -429,19 +421,19 @@ describe("server websocket", () => {
   });
 
   it("stops turns without a word and says when there is no wake-up to cancel", async () => {
-    const { ws, next } = await connect();
-    ws.send(JSON.stringify({ type: "interrupt", workspaceId: "ws-h" }));
-    ws.send(JSON.stringify({ type: "cancel_wakeup", workspaceId: "ws-h", agentId: "nobody" }));
+    const { ws, next, send } = await connect();
+    send({ type: "interrupt", workspaceId: "ws-h" });
+    send({ type: "cancel_wakeup", workspaceId: "ws-h", agentId: "nobody" });
     expect((await next("error")).message).toBe("No wake-up to cancel");
     ws.close();
   });
 
   it("makes a new workspace a session of its folder's project, bringing the project once", async () => {
-    const { ws, next } = await connect();
+    const { ws, next, send } = await connect();
     expect((await next("init")).codexAuth).toMatchObject({ authenticated: true });
     const folder = path.join(base, "fresh");
     fs.mkdirSync(folder, { recursive: true });
-    ws.send(JSON.stringify({ type: "create_workspace", name: "first", path: folder }));
+    send({ type: "create_workspace", name: "first", path: folder });
     const lead = (await next("workspace_created")).workspace as Record<string, unknown>;
     const project = (await next("project_updated")).project as Record<string, unknown>;
     const first = (await next("workspace_created")).workspace as Record<string, unknown>;
@@ -453,34 +445,30 @@ describe("server websocket", () => {
       cwd: folder,
       projectLink: { projectId: project.id, role: "worker", unreported: true },
     });
-    ws.send(JSON.stringify({ type: "set_reporting", workspaceId: first.id, reports: true }));
+    send({ type: "set_reporting", workspaceId: first.id, reports: true });
     const on = (await next("workspace_updated")).workspace as Record<string, unknown>;
     expect(on).toMatchObject({ id: first.id, projectLink: { role: "worker" } });
     expect((on.projectLink as Record<string, unknown>).unreported).toBeUndefined();
-    ws.send(JSON.stringify({ type: "set_reporting", workspaceId: lead.id, reports: false }));
+    send({ type: "set_reporting", workspaceId: lead.id, reports: false });
     expect((await next("error")).message).toMatch(/report to its lead/);
     // A name given for the project is the project's only when it brings one.
-    ws.send(
-      JSON.stringify({ type: "create_workspace", name: "second", path: folder, projectName: "X" }),
-    );
+    send({ type: "create_workspace", name: "second", path: folder, projectName: "X" });
     const second = (await next("workspace_created")).workspace as Record<string, unknown>;
     expect(second).toMatchObject({ projectLink: { projectId: project.id, role: "worker" } });
     const other = path.join(base, "other");
     fs.mkdirSync(other, { recursive: true });
-    ws.send(
-      JSON.stringify({ type: "create_workspace", name: "w", path: other, projectName: " Named " }),
-    );
+    send({ type: "create_workspace", name: "w", path: other, projectName: " Named " });
     const named = (await next("workspace_created")).workspace as Record<string, unknown>;
     ws.close();
     expect(named).toMatchObject({ name: "Named · lead", cwd: other });
   });
 
   it("creates a project with its lead workspace and lists it on connect", async () => {
-    const { ws, next } = await connect();
+    const { ws, next, send } = await connect();
     // Its own folder: the base dir already is a project, brought by a workspace there.
     const root = path.join(base, "demo");
     fs.mkdirSync(root, { recursive: true });
-    ws.send(JSON.stringify({ type: "create_project", name: "demo", path: root }));
+    send({ type: "create_project", name: "demo", path: root });
     const created = (await next("workspace_created")).workspace as Record<string, unknown>;
     const agent = (await next("agent_added")).agent as Record<string, unknown>;
     const project = (await next("project_updated")).project as Record<string, unknown>;
@@ -500,7 +488,7 @@ describe("server websocket", () => {
     const init = await again.next("init");
     expect(init.projects).toContainEqual({ ...project, objectives: [] });
 
-    again.ws.send(JSON.stringify({ type: "rename_project", projectId: project.id, name: "demo2" }));
+    again.send({ type: "rename_project", projectId: project.id, name: "demo2" });
     const renamed = (await again.next("workspace_updated")).workspace as Record<string, unknown>;
     expect(renamed).toMatchObject({ id: created.id, name: "demo2 · lead" });
     expect(((await again.next("project_updated")).project as Record<string, unknown>).name).toBe(
@@ -508,7 +496,7 @@ describe("server websocket", () => {
     );
 
     // The lead's delete takes the project with it.
-    again.ws.send(JSON.stringify({ type: "delete_workspace", workspaceId: created.id }));
+    again.send({ type: "delete_workspace", workspaceId: created.id });
     expect((await again.next("workspace_deleted")).workspaceId).toBe(created.id);
     expect((await again.next("project_deleted")).projectId).toBe(project.id);
     again.ws.close();

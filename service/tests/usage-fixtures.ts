@@ -1,5 +1,18 @@
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type { UsageObservation, JourneyEvent } from "../../shared/usage";
 import { maintainUsageLedger, observationFromRow, withUsageSnapshot } from "../src/usage/ledger";
+
+export function withCompetingWriter(baseDir: string, write: () => void) {
+  using lock = new DatabaseSync(join(baseDir, ".agent-team", "usage.sqlite"));
+  lock.exec("BEGIN IMMEDIATE");
+  write();
+}
+
+export function writePricing(baseDir: string, config: object) {
+  writeFileSync(join(baseDir, "usage-pricing.json"), JSON.stringify(config));
+}
 
 // Fixture assertions inspect an entire scratch ledger, including undated facts.
 export function queryUsage(baseDir: string): UsageObservation[] {

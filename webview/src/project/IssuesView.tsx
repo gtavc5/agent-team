@@ -1,7 +1,6 @@
 import { useEffect, useRef } from "react";
 import type { Evidence, IssueModule, IssueState, Objective } from "../state/useServer";
-import { InlineMd, MdBlock, NoLinks } from "../chat/markdown";
-import { Icon } from "../panels/Icon";
+import { InlineMd, NoLinks } from "../chat/markdown";
 import { formatRelative } from "../format";
 import {
   issueMatches,
@@ -12,7 +11,7 @@ import {
   type IssueEntry,
   type IssueFilter,
 } from "./issues";
-import { DetailSection, FilterChip } from "./parts";
+import { DetailHead, detailMarkdown, DetailSection, FilterChip } from "./parts";
 
 // The project's issues on the board page: modules and filters on the left,
 // the issues by module and group in the middle, the selected one in full on
@@ -253,19 +252,7 @@ export function IssueDetail({
   const linked = linkedObjectives(e);
   return (
     <aside ref={self} tabIndex={-1} className="bp-detail" aria-label={`Issue ${x.id}`}>
-      <div className="bp-detail-head">
-        <button className="bp-back" aria-label="Back" onClick={onClose}>
-          ‹
-        </button>
-        <span className="bp-id">{x.id}</span>
-        <button
-          className="side-panel-btn bp-close bp-detail-close"
-          aria-label="Close details"
-          onClick={onClose}
-        >
-          <Icon name="close" />
-        </button>
-      </div>
+      <DetailHead id={x.id} close={onClose} />
       <div className="bp-meta bi-meta">
         <span className={`bp-pill is-${x.state}`}>{ISSUE_STATE_LABEL[x.state]}</span>
         {x.evidence && (
@@ -289,22 +276,14 @@ export function IssueDetail({
         {e.module.title}
         {e.group && <> › {e.group.title}</>}
       </p>
-      <div className="message-content bp-md">
-        <MdBlock>{x.text}</MdBlock>
-      </div>
+      {detailMarkdown(x.text)}
       {e.group?.notes && (
         <DetailSection title="In common with its group">
-          <div className="message-content bp-md">
-            <MdBlock>{e.group.notes}</MdBlock>
-          </div>
+          {detailMarkdown(e.group.notes)}
         </DetailSection>
       )}
       {e.module.notes && (
-        <DetailSection title="About the module">
-          <div className="message-content bp-md">
-            <MdBlock>{e.module.notes}</MdBlock>
-          </div>
-        </DetailSection>
+        <DetailSection title="About the module">{detailMarkdown(e.module.notes)}</DetailSection>
       )}
       <DetailSection title="Objectives">
         {linked.length ? (

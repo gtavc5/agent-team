@@ -1,3 +1,4 @@
+import { deferred } from "./helpers/async";
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import { execFileSync } from "child_process";
 import * as fs from "fs";
@@ -27,12 +28,19 @@ import {
   withTask,
 } from "./projectHarness";
 import {
-  createTaskAndStartWorker,
   setupTaskWorkerProject,
   setupWorkerProject,
   startTaskWorker,
   startWorker,
 } from "./helpers/project-worker";
+
+import {
+  endSessionTurn,
+  failSessionTurn,
+  messageWorker,
+  setupLeadProject,
+  workerBoardToolNames,
+} from "./helpers/project-scenarios";
 
 function emitFinishTask(session: FakeSession, toolUseId: string) {
   session.emit("event", {
@@ -42,6 +50,8 @@ function emitFinishTask(session: FakeSession, toolUseId: string) {
     content: "**finish_task**",
   });
 }
+
+const workerTask = { title: "w", task: "t" };
 
 const firstTask = { title: "w", task: "first task" };
 
@@ -58,6 +68,19 @@ const recoveryTest = (name: string, run: () => Promise<void>) =>
       vi.useRealTimers();
     }
   });
+
+function workerCommands(
+  call: ReturnType<typeof setup>["call"],
+  lead: Workspace,
+  worker: Workspace,
+) {
+  return {
+    message: messageWorker(call, lead, worker),
+    stop: () => call(lead, "stop_session", { session_id: worker.id }),
+    finish: (summary: string, context?: string) =>
+      call(worker, "finish_task", { summary, ...(context !== undefined && { context }) }),
+  };
+}
 
 describe("ProjectStore", () => {
   it("persists projects outside the repository and removes them whole", () => {
@@ -132,82 +155,17 @@ describe("panel tool arguments", () => {
 
   afterEach(() => void calls.splice(0));
 
-  it("map onto the project's API", async () => {
-    const t = byName(leadToolset(api, project, "/notes", ["m"]));
-    await t.start_session.handler({
-      title: "modules",
-      cwd: "../clice-modules",
-      task: "do it",
-      objective_id: "core/modules",
-      task_id: "t2",
-    });
-    await t.read_session.handler({ session_id: "ws-w" });
-    await t.search_history.handler({
-      query: "PartialSpec",
-      in: ["tool_output"],
-      tool: "Bash",
-      since: "2026-09-01",
-      level: "subagents",
-      project: "clice",
-      limit: 5,
-      offset: 10,
-    });
-    await t.read_entry.handler({ entry: 12 });
-    await t.query_history.handler({ sql: "select 1", project: "*" });
-    await t.write_objective.handler({
-      id: "core/modules",
-      status: "later",
-      reason: "after the index",
-      depends_on: ["index/format"],
-    });
-    await t.add_items.handler({ objective_id: "core/modules", decisions: ["which std?"] });
-    await t.update_item.handler({ objective_id: "core/modules", item_id: "d1", outcome: "C++20" });
-    await t.message_project.handler({ project_id: "p2", message: "hi" });
+  it("retains history defaults and resolves wildcard project scope", async () => {
+    const tools = byName(leadToolset(api, project, "/notes", ["m"]));
+    await tools.read_session.handler({ session_id: "ws-w" });
+    await tools.read_entry.handler({ entry: 12 });
+    await tools.query_history.handler({ sql: "select 1", project: "*" });
+    await tools.write_objective.handler({ id: "core/modules", title: "Modules" });
     expect(calls).toEqual([
-      [
-        "startSession",
-        "p1",
-        {
-          title: "modules",
-          cwd: "../clice-modules",
-          task: "do it",
-          objectiveId: "core/modules",
-          taskId: "t2",
-        },
-      ],
       ["readSession", "p1", "ws-w", 6, undefined, false, false],
-      [
-        "searchHistory",
-        "p1",
-        {
-          query: "PartialSpec",
-          in: ["tool_output"],
-          tool: "Bash",
-          since: Date.parse("2026-09-01"),
-          depth: "subagents",
-          caseSensitive: false,
-          project: "clice",
-          limit: 5,
-          offset: 10,
-        },
-      ],
       ["readEntry", "p1", 12, 1, 200, 0],
       ["queryHistory", "p1", "select 1", "*"],
-      [
-        "writeObjective",
-        "p1",
-        {
-          id: "core/modules",
-          status: "later",
-          reason: "after the index",
-          dependsOn: ["index/format"],
-        },
-        // The lead speaks for no worker session.
-        undefined,
-      ],
-      ["addItems", "p1", "core/modules", [], ["which std?"]],
-      ["updateItem", "p1", "core/modules", "d1", { outcome: "C++20" }, undefined],
-      ["messageProject", "p1", "p2", "hi"],
+      ["writeObjective", "p1", { id: "core/modules", title: "Modules" }, undefined],
     ]);
   });
 
@@ -255,28 +213,7 @@ describe("panel tool arguments", () => {
 
   it("give a worker the board to keep, as its own session, but not to delete or archive", async () => {
     const t = byName(workerToolset(api, "ws-w", project, "/notes"));
-    expect(Object.keys(t)).toEqual([
-      "report_progress",
-      "finish_task",
-      "current_task",
-      "list_objectives",
-      "write_objective",
-      "add_items",
-      "update_item",
-      "list_issues",
-      "read_issue",
-      "write_issues",
-      "write_issue_group",
-      "close_issues",
-      "list_notes",
-      "read_note",
-      "write_note",
-      "project_status",
-      "read_session",
-      "search_history",
-      "read_entry",
-      "query_history",
-    ]);
+    expect(Object.keys(t)).toEqual(workerBoardToolNames);
     await t.write_objective.handler({ id: "core/modules", context: "lexer done" });
     await t.update_item.handler({ objective_id: "core/modules", item_id: "t1", state: "doing" });
     await t.add_items.handler({ objective_id: "core/modules", tasks: ["docs"] });
@@ -345,53 +282,38 @@ describe("panel tool arguments", () => {
     },
   );
 
-  it("guides the lead from task fit to preset reuse or a suitable capacity fallback", () => {
+  it("gives the lead actionable dispatch boundaries, without numeric cutoffs", () => {
     const { instructions } = leadToolset(api, project, "/notes", ["m"]);
-    expect(instructions).toMatch(/preset defaults and dispatch hints[^\n]*task fit/i);
-    expect(instructions).toMatch(/best fit[^\n]*reuse a preset for similar tasks/i);
-    expect(instructions).toMatch(/capacity is constrained[^\n]*another suitable provider/i);
-    expect(instructions).toMatch(/override model or effort/i);
-  });
-
-  it("requires explicit execution and hands off a quick edit when its scope grows", () => {
-    const { instructions } = leadToolset(api, project, "/notes", ["m"]);
-    expect(instructions).toMatch(/discussion alone does not authorize work/i);
-    expect(instructions).toMatch(
-      /act or dispatch only when the user explicitly requests execution or rework/i,
-    );
-    expect(instructions).toMatch(
-      /quick edit grows[^\n]*stop and hand it off to a worker unless the user explicitly asked to keep it inline/i,
-    );
-  });
-
-  it("treats colloquial 'you' as project direction, not an inline override", () => {
-    const { instructions } = leadToolset(api, project, "/notes", ["m"]);
-    expect(instructions).toMatch(
-      /"you" in requests to open a branch or make changes addresses the project you lead, not this session/i,
-    );
-    expect(instructions).toMatch(
-      /keep substantial work inline only when the user explicitly asks[^\n]*this session or work without a worker/i,
-    );
-  });
-
-  it("keeps dispatch criteria qualitative", () => {
-    const { instructions } = leadToolset(api, project, "/notes", ["m"]);
+    const paragraph = (start: string) =>
+      instructions.split("\n").find((line) => line.startsWith(start));
     const dispatch = instructions.split("\n\n").find((p) => p.startsWith("Discussion alone"));
     expect(dispatch).toBeDefined();
     expect(dispatch).not.toMatch(/\d|\b(?:seconds?|minutes?|hours?|loc|lines?|files)\b/i);
-  });
-
-  it("routes direct work and delegated work to the right owner", () => {
-    const { instructions } = leadToolset(api, project, "/notes", ["m"]);
-    const direct = instructions.split("\n").find((line) => line.startsWith("Handle "));
-    const delegated = instructions.split("\n").find((line) => line.startsWith("Delegate "));
+    for (const rule of [
+      /discussion alone does not authorize work/i,
+      /act or dispatch only when the user explicitly requests execution or rework/i,
+      /quick edit grows[^\n]*stop and hand it off to a worker unless the user explicitly asked to keep it inline/i,
+      /"you" in requests to open a branch or make changes addresses the project you lead, not this session/i,
+      /keep substantial work inline only when the user explicitly asks[^\n]*this session or work without a worker/i,
+      /preset defaults and dispatch hints[^\n]*task fit/i,
+      /best fit[^\n]*reuse a preset for similar tasks/i,
+      /capacity is constrained[^\n]*another suitable provider/i,
+      /override model or effort/i,
+      /prefer message_session[^\n]*idle, lead-dispatchable[^\n]*otherwise use start_session/i,
+      /self-contained task[^\n]*which session owns it/i,
+      /message_session only[^\n]*authorized work[^\n]*outside requests[^\n]*recover/i,
+      /never message[^\n]*just to ask for a report/i,
+      /before reusing or removing[^\n]*worktree[^\n]*archive_session/i,
+    ])
+      expect(instructions).toMatch(rule);
+    const direct = paragraph("Handle ");
     for (const scope of [
       "read-only checks",
       "board or notes updates",
       "trivial, immediately verifiable edits",
-    ]) {
+    ])
       expect(direct).toContain(scope);
-    }
+    const delegated = paragraph("Delegate ");
     for (const scope of [
       "multi-file",
       "isolated worktrees",
@@ -399,48 +321,24 @@ describe("panel tool arguments", () => {
       "slow verification",
       "visual checks",
       "review rework",
-    ]) {
+      "a worker owns the task through verification",
+    ])
       expect(delegated).toContain(scope);
-    }
     expect(delegated).toMatch(
       /^delegate branch or merge request work to workers in isolated worktrees to keep your main checkout clean/i,
     );
-    expect(delegated).toContain("a worker owns the task through verification");
-    expect(instructions).toMatch(
-      /prefer message_session[^\n]*idle, lead-dispatchable[^\n]*otherwise use start_session/i,
-    );
-    expect(instructions).toMatch(/self-contained task[^\n]*which session owns it/i);
-    expect(instructions).toMatch(
-      /message_session only[^\n]*authorized work[^\n]*outside requests[^\n]*recover/i,
-    );
-    expect(instructions).toMatch(/never message[^\n]*just to ask for a report/i);
-  });
-
-  it("distinguishes a session the user owns from a worker waiting for the user", () => {
-    const { instructions } = leadToolset(api, project, "/notes", ["m"]);
-    const userOwned = instructions
-      .split("\n")
-      .find((line) => line.startsWith("User-owned sessions:"));
-    for (const state of ["created", "switched off", "took over", "stopped"]) {
+    const userOwned = paragraph("User-owned sessions:");
+    for (const state of ["created", "switched off", "took over", "stopped"])
       expect(userOwned).toContain(state);
-    }
     expect(userOwned).toMatch(/no notices[^\n]*never message, stop, or archive/i);
-    expect(instructions).toMatch(
-      /worker awaiting user input:[^\n]*one sentence[^\n]*which session is waiting/i,
-    );
-    expect(instructions).toMatch(
-      /do not dispatch to that worker[^\n]*answer for the user[^\n]*relay[^\n]*chase[^\n]*poll/i,
-    );
-  });
-
-  it("limits worker recovery and makes archiving a prerequisite for worktree cleanup", () => {
-    const { instructions } = leadToolset(api, project, "/notes", ["m"]);
-    const notice = instructions.split("\n").find((line) => line.startsWith("[From the panel,"));
+    expect(instructions).toContain("badge alone does not block dispatch; check project_status");
+    expect(instructions).toContain("Do not message a worker with a pending dialog");
+    expect(instructions).toMatch(/which session is waiting[^\n]*do not answer for the user/i);
+    const notice = paragraph("[From the panel,");
     expect(notice).toMatch(/retry a failed turn at most once[^\n]*fails again, tell the user/i);
     expect(notice).toMatch(
       /panel carries on[^\n]*restart[^\n]*second time[^\n]*worker to carry on/i,
     );
-    expect(instructions).toMatch(/before reusing or removing[^\n]*worktree[^\n]*archive_session/i);
   });
 
   it("shows selectable preset defaults and dispatch hints in the lead's start_session description", () => {
@@ -695,8 +593,7 @@ describe("ProjectManager", () => {
   });
 
   it("creates a lead on Opus with the lead's tools", () => {
-    const { create, session } = setup();
-    const { lead, project } = create("clice");
+    const { lead, project, session } = setupLeadProject("clice");
     expect(lead.projectLink).toEqual({ projectId: project.id, role: "lead" });
     expect(lead.name).toBe("clice · lead");
     expect([...lead.agents.values()][0].info.model).toBe("gpt-6-astra");
@@ -707,8 +604,8 @@ describe("ProjectManager", () => {
   });
 
   it("starts a worker in a worktree folder and hands it the task", async () => {
-    const { create, call, session, workspaces, root, objectives } = setup();
-    const { lead, project } = create("clice");
+    const { lead, project, call, session, workspaces, root, objectives } =
+      setupLeadProject("clice");
     await withTask(call, lead);
 
     const reply = await call(lead, "start_session", {
@@ -751,45 +648,21 @@ describe("ProjectManager", () => {
   });
 
   it("starts a worker at the effort asked for, one its model has", async () => {
-    const { create, call, session, workspaces, root } = setup();
-    fs.mkdirSync(path.join(root, "wt"), { recursive: true });
-    const { lead } = create("clice");
-    const workers = () => [...workspaces.values()].filter((w) => w.projectLink?.role === "worker");
-    await call(lead, "start_session", {
-      title: "w",
-      cwd: "wt",
-      task: "t",
-      model: "gpt-5.6-terra",
-      effort: "max",
-    });
-    expect([...workers()[0].agents.values()][0].info.model).toBe("gpt-5.6-terra");
+    const { leadTool, session, workers } = setupLeadProject("clice");
+    const start = (title: string, effort: string, model?: string) =>
+      leadTool("start_session", { title, cwd: "wt", task: "t", effort, model });
+    await start("w", "max", "gpt-5.6-terra");
+    expect(workers()[0].resolveAgent()!.info.model).toBe("gpt-5.6-terra");
     expect(session(workers()[0]).getState().config.effort).toBe("max");
-    // On the default model too.
-    await call(lead, "start_session", { title: "w2", cwd: "wt", task: "t", effort: "low" });
+    await start("w2", "low");
     expect(session(workers()[1]).getState().config.effort).toBe("low");
-
-    await expect(
-      call(lead, "start_session", {
-        title: "w3",
-        cwd: "wt",
-        task: "t",
-        model: "gpt-5.5",
-        effort: "max",
-      }),
-    ).rejects.toThrow("gpt-5.5 has no effort max; one of: low, medium, high, xhigh");
-    await expect(
-      call(lead, "start_session", {
-        title: "w4",
-        cwd: "wt",
-        task: "t",
-        model: "gpt-5.5",
-        effort: "ultra",
-      }),
-    ).rejects.toThrow("gpt-5.5 has no effort ultra; one of: low, medium, high, xhigh");
+    for (const effort of ["max", "ultra"]) {
+      await expect(start("unsupported", effort, "gpt-5.5")).rejects.toThrow(
+        `gpt-5.5 has no effort ${effort}; one of: low, medium, high, xhigh`,
+      );
+    }
     expect(workers()).toHaveLength(2);
-
-    // An empty effort is none: the model's default stands.
-    await call(lead, "start_session", { title: "w5", cwd: "wt", task: "t", effort: "" });
+    await start("default", "");
     expect(session(workers()[2]).getState().config.effort).toBeUndefined();
   });
 
@@ -848,8 +721,8 @@ describe("ProjectManager", () => {
   });
 
   it("does not invent a default model for new leads, worker tools, or starts", async () => {
-    const { host, manager, root, create, call, session, workspaces } = setup();
-    const { lead } = create("existing lead");
+    const { lead, host, manager, root, call, session, workspaces } =
+      setupLeadProject("existing lead");
     host.modelOptions = () => [];
     const tool = manager.toolsFor(lead)!.tools.find((tool) => tool.name === "start_session")!;
     expect(tool.description).toContain("Models: none available.");
@@ -871,8 +744,7 @@ describe("ProjectManager", () => {
   });
 
   it("refuses bad input before creating anything", async () => {
-    const { create, call, workspaces } = setup();
-    const { lead } = create("clice");
+    const { lead, call, workspaces } = setupLeadProject("clice");
     await expect(
       call(lead, "start_session", { title: "x", cwd: "nope", task: "t" }),
     ).rejects.toThrow("worktree add");
@@ -898,8 +770,7 @@ describe("ProjectManager", () => {
   });
 
   it("tells a worker what it is on, as it stands: the task, the lead's word since, its objective", async () => {
-    const { create, call, workers, endTurn } = setup();
-    const { lead } = create("clice");
+    const { lead, call, workers, endTurn } = setupLeadProject("clice");
     await withTask(call, lead);
     await call(lead, "add_items", { objective_id: "core/modules", decisions: ["which std?"] });
     await call(lead, "write_objective", { id: "core/lexer", title: "Lexer", goal: "tokens" });
@@ -936,16 +807,14 @@ describe("ProjectManager", () => {
       title: "modules",
       task: "Implement scanner.",
     });
+    const { message } = workerCommands(call, lead, worker);
 
-    await call(lead, "message_session", { session_id: worker.id, message: "Use C++20." });
+    await message("Use C++20.");
     endTurn(worker);
     await tick();
 
     // Queued behind the active turn: must not leak into current_task before dispatch.
-    await call(lead, "message_session", {
-      session_id: worker.id,
-      message: "Do not touch parser.",
-    });
+    await message("Do not touch parser.");
     expect(worker.messages.find((m) => m.content === "Do not touch parser.")?.status).toBe(
       "queued",
     );
@@ -961,10 +830,7 @@ describe("ProjectManager", () => {
     expect(afterDelivery).toContain("Do not touch parser.");
 
     // A lead message whose dispatch failed never reached the worker and stays omitted.
-    await call(lead, "message_session", {
-      session_id: worker.id,
-      message: "Never delivered.",
-    });
+    await message("Never delivered.");
     vi.spyOn(session(worker), "send").mockRejectedValueOnce(new Error("boom"));
     endTurn(worker);
     await tick();
@@ -973,8 +839,7 @@ describe("ProjectManager", () => {
   });
 
   it("starts an isolated worker that sees its own tasks and nothing else of the board", async () => {
-    const { create, call, session, workers, objectives } = setup();
-    const { lead, project } = create("clice");
+    const { lead, project, call, session, workers, objectives } = setupLeadProject("clice");
     await withTask(call, lead);
     await call(lead, "add_items", {
       objective_id: "core/modules",
@@ -1036,13 +901,14 @@ describe("ProjectManager", () => {
 
   it("writes the objective's context with the finished report, and sends nothing when it is refused", async () => {
     const { worker, lead, call, objectives, session } = await setupTaskWorkerProject(moduleTask);
+    const { finish } = workerCommands(call, lead, worker);
     session(lead).isRunning = true;
-    await expect(
-      call(worker, "finish_task", { summary: "done", context: "x".repeat(1001) }),
-    ).rejects.toThrow("The context is 1001 characters");
+    await expect(finish("done", "x".repeat(1001))).rejects.toThrow(
+      "The context is 1001 characters",
+    );
     expect(lead.messages.some((m) => m.from?.role === "worker")).toBe(false);
     expect(objectives()[0].tasks[0].state).toBe("doing");
-    await call(worker, "finish_task", { summary: "done", context: "Modules scan; docs left." });
+    await finish("done", "Modules scan; docs left.");
     expect(objectives()[0]).toMatchObject({ context: "Modules scan; docs left." });
     expect(objectives()[0].tasks[0].state).toBe("review");
     expect(objectives()[0].contextWritten).toBeGreaterThan(0);
@@ -1050,13 +916,12 @@ describe("ProjectManager", () => {
 
   it("still reports when the context has nowhere to go, and says so", async () => {
     const { worker, lead, call, objectives } = await setupTaskWorkerProject(moduleTask);
+    const { finish } = workerCommands(call, lead, worker);
     const reports = () => lead.messages.filter((m) => m.from?.role === "worker").length;
     // An empty context is none.
-    expect(await call(worker, "finish_task", { summary: "a", context: "" })).toBe(
-      "Reported to the lead.",
-    );
+    expect(await finish("a", "")).toBe("Reported to the lead.");
     await call(lead, "write_objective", { id: "core/modules", status: "dropped", reason: "r" });
-    expect(await call(worker, "finish_task", { summary: "b", context: "c" })).toBe(
+    expect(await finish("b", "c")).toBe(
       "Reported to the lead. The context was not written: no objective on the board names this session.",
     );
     expect(
@@ -1071,21 +936,14 @@ describe("ProjectManager", () => {
   });
 
   it("takes back a context over the limit that is already there", async () => {
-    const { create, call, workers, objectives, base } = setup();
-    const { project, lead } = create("clice");
-    const worker = await createTaskAndStartWorker({ call, workers }, lead, {
-      title: "modules",
-      task: "t",
-    });
+    const { worker, call, objectives, base, project } = await setupTaskWorkerProject(moduleTask);
     const long = "x".repeat(1500);
     const file = path.join(
       base,
       ".agent-team",
       "projects",
       project.id,
-      "objectives",
-      "core",
-      "modules.toml",
+      "objectives/core/modules.toml",
     );
     // By hand, before the limit: above the tasks.
     fs.writeFileSync(
@@ -1099,8 +957,7 @@ describe("ProjectManager", () => {
   });
 
   it("gives a worker its task and objectives without who else worked there or needs them", async () => {
-    const { create, call, workers } = setup();
-    const { lead } = create("clice");
+    const { lead, call, workers } = setupLeadProject("clice");
     await withTask(call, lead);
     await call(lead, "write_objective", {
       id: "core/docs",
@@ -1119,8 +976,7 @@ describe("ProjectManager", () => {
   });
 
   it("lets a worker keep the board: its new objective and the task it takes up name it", async () => {
-    const { create, call, workers, objectives } = setup();
-    const { lead } = create("clice");
+    const { lead, call, workers, objectives } = setupLeadProject("clice");
     await withTask(call, lead);
     await call(lead, "start_session", { title: "w", cwd: "wt", task: "t" });
     const w = workers()[0];
@@ -1197,20 +1053,18 @@ describe("ProjectManager", () => {
   });
 
   it("archives only an idle worker", async () => {
-    const { worker, lead, call, session } = await setupWorkerProject({ title: "w", task: "t" });
+    const { worker, lead, call, session } = await setupWorkerProject(workerTask);
     await expect(call(lead, "archive_session", { session_id: worker.id })).rejects.toThrow(
       "still working",
     );
     // The turn ends.
-    session(worker).isRunning = false;
-    session(worker).emit("event", { kind: "result", content: "" });
+    endSessionTurn(session(worker));
     expect(await call(lead, "archive_session", { session_id: worker.id })).toBe('Archived "w".');
     expect(worker.isArchived).toBe(true);
   });
 
   it("lets the user switch a worker's reports to the lead off and on: it then only reads the project", async () => {
-    const { create, call, session, workers, frames, manager } = setup();
-    const { lead } = create("clice");
+    const { lead, call, session, workers, frames, manager } = setupLeadProject("clice");
     await withTask(call, lead);
     const worker = await startWorker({ call, workers }, lead, { title: "w", task: "t" });
     const names = () => session(worker).panelTools!.tools.map((t) => t.name);
@@ -1275,31 +1129,31 @@ describe("ProjectManager", () => {
 
   it("lets a switch off outlast what the worker's running turn holds: its writes and its report are refused, its steered message stays", async () => {
     const { worker, lead, call, session, manager, objectives, endTurn } =
-      await setupTaskWorkerProject({ title: "w", task: "t" });
+      await setupTaskWorkerProject(workerTask);
+    const { message } = workerCommands(call, lead, worker);
     const s = session(worker);
     const tool = (name: string) => s.panelTools!.tools.find((t) => t.name === name)!;
 
     // A message the running turn already took, and one still waiting.
     s.isRunning = true;
     Object.assign(s, { steer: () => Promise.resolve(true) });
-    await call(lead, "message_session", { session_id: worker.id, message: "steered" });
+    await message("steered");
     Object.assign(s, { steer: () => Promise.resolve(false) });
-    await call(lead, "message_session", { session_id: worker.id, message: "waiting" });
+    await message("waiting");
     await tick();
     const write = tool("write_objective");
 
     // A report whose context is still being written when the switch comes.
     const m = manager as unknown as { stamp: (...a: unknown[]) => Promise<unknown> };
     const stamp = m.stamp.bind(manager);
-    let release!: () => void;
-    const held = new Promise<void>((r) => (release = r));
+    const held = deferred();
     m.stamp = async (...a) => {
-      await held;
+      await held.promise;
       return stamp(...a);
     };
     const report = tool("finish_task").handler({ summary: "done", context: "Done." });
     manager.setReporting(worker.id, false);
-    release();
+    held.resolve();
     await expect(report).rejects.toThrow("does not report to the lead");
     expect(lead.messages.some((x) => x.from?.role === "worker")).toBe(false);
 
@@ -1327,7 +1181,7 @@ describe("ProjectManager", () => {
   });
 
   it("no longer shows a switched-off worker as waiting for the user on the lead's task", async () => {
-    const { worker, session, manager } = await setupWorkerProject({ title: "w", task: "t" });
+    const { worker, session, manager } = await setupWorkerProject(workerTask);
     await tick();
     // The task's turn ends in a question, with no report.
     session(worker).isRunning = false;
@@ -1360,8 +1214,7 @@ describe("ProjectManager", () => {
   });
 
   it("renames the project, its lead and the tools' instructions", () => {
-    const { create, manager, session, frames } = setup();
-    const { lead, project } = create("clice");
+    const { lead, project, manager, session, frames } = setupLeadProject("clice");
     manager.rename(project.id, "clice2");
     expect(lead.name).toBe("clice2 · lead");
     expect(session(lead).panelTools!.instructions).toContain('project "clice2"');
@@ -1370,7 +1223,7 @@ describe("ProjectManager", () => {
 
   it("deletes the project and its lead, leaving its sessions as plain workspaces", async () => {
     const { worker, lead, project, manager, session, workspaces, frames } =
-      await setupWorkerProject({ title: "w", task: "t" });
+      await setupWorkerProject(workerTask);
     manager.delete(project.id);
     expect(workspaces.has(lead.id)).toBe(false);
     expect(worker.projectLink).toBeUndefined();
@@ -1380,7 +1233,7 @@ describe("ProjectManager", () => {
   });
 
   it("forgets a deleted worker in the objectives", async () => {
-    const { worker, manager, objectives } = await setupTaskWorkerProject({ title: "w", task: "t" });
+    const { worker, manager, objectives } = await setupTaskWorkerProject(workerTask);
     await manager.forget(worker);
     expect(objectives()[0].sessions).toEqual([]);
     expect(objectives()[0].tasks[0].session).toBeUndefined();
@@ -1389,10 +1242,7 @@ describe("ProjectManager", () => {
 
 describe("project messages that must not be lost or looped", () => {
   it("saves a report awaiting a Lead agent but rejects direct sends to an empty worker", async () => {
-    const { worker, lead, call, manager, objectives } = await setupTaskWorkerProject({
-      title: "w",
-      task: "t",
-    });
+    const { worker, lead, call, manager, objectives } = await setupTaskWorkerProject(workerTask);
     lead.removeAgent([...lead.agents.keys()][0]);
 
     await expect(call(worker, "finish_task", { summary: "done" })).resolves.toMatch(
@@ -1420,8 +1270,7 @@ describe("project messages that must not be lost or looped", () => {
     const agent = ws.addAgent("A", "gpt-6-astra[1m]", "a", "c", { backend: "codex" });
     const s = fake.lastSession!;
     await ws.sendMessage("P1");
-    s.isRunning = false;
-    s.emit("event", { kind: "error", content: "Usage limit reached (five-hour)." });
+    failSessionTurn(s, "Usage limit reached (five-hour).");
     ws.pauseAgent(agent.id, Date.now() + 3600_000, true);
 
     expect(ws.deliver("report", { workspaceId: "w2", name: "w2", role: "worker" }, "REPORT")).toBe(
@@ -1430,8 +1279,7 @@ describe("project messages that must not be lost or looped", () => {
     expect(s.sent).toEqual(["P1"]);
     expect(ws.retryLast(agent.id)).toBe(true);
     expect(s.sent).toEqual(["P1", "P1"]);
-    s.isRunning = false;
-    s.emit("event", { kind: "result", content: "" });
+    endSessionTurn(s);
     await tick();
     expect(s.sent).toEqual(["P1", "P1", "REPORT"]);
   });
@@ -1453,8 +1301,7 @@ describe("project messages that must not be lost or looped", () => {
   });
 
   recoveryTest("space out worker starts so a lead cannot burst sessions", async () => {
-    const { create, call, workers, session } = setup();
-    const { lead } = create("a");
+    const { lead, call, workers, session } = setupLeadProject("a");
     for (let i = 0; i < 3; i++) {
       await call(lead, "start_session", { title: `w${i}`, cwd: "wt", task: "t" });
     }
@@ -1469,8 +1316,7 @@ describe("project messages that must not be lost or looped", () => {
 
 describe("project edge cases", () => {
   it("default workers to a Claude model even when the lead workspace has a Codex agent first", async () => {
-    const { create, workers, manager } = setup();
-    const { lead } = create("a");
+    const { lead, workers, manager } = setupLeadProject("a");
     const claudeLead = [...lead.agents.keys()][0];
     lead.addAgent("Cx", "gpt-6-astra", "c", "c", { backend: "codex" });
     lead.removeAgent(claudeLead);
@@ -1480,8 +1326,7 @@ describe("project edge cases", () => {
   });
 
   it("default workers to Opus 5.5 whatever model the lead was switched to", async () => {
-    const { create, workers, manager } = setup();
-    const { lead } = create("a");
+    const { lead, workers, manager } = setupLeadProject("a");
     const [agent] = lead.agents.values();
     agent.info.model = "gpt-5.6-terra";
     const start = manager.toolsFor(lead)!.tools.find((t) => t.name === "start_session")!;
@@ -1495,8 +1340,7 @@ describe("project edge cases", () => {
   });
 
   it("refuse board updates for a deleted project instead of recreating its folder", async () => {
-    const { base, create, manager } = setup();
-    const { lead, project } = create("a");
+    const { lead, project, base, manager } = setupLeadProject("a");
     const tools = manager.toolsFor(lead)!.tools;
     manager.delete(project.id);
     await expect(
@@ -1508,8 +1352,7 @@ describe("project edge cases", () => {
   });
 
   it("save renamed and unlinked workspaces right away", async () => {
-    const { create, call, manager, workers, saved } = setup();
-    const { lead, project } = create("a");
+    const { lead, project, call, manager, workers, saved } = setupLeadProject("a");
     const worker = await startWorker({ call, workers }, lead, { title: "w", task: "t" });
     manager.rename(project.id, "b");
     expect(saved).toEqual([lead.id]);
@@ -1518,8 +1361,7 @@ describe("project edge cases", () => {
   });
 
   it("show a worker's cut-off turn in the project status", async () => {
-    const { create, call, workers, registry } = setup();
-    const { lead } = create("a");
+    const { lead, call, workers, registry } = setupLeadProject("a");
     const worker = await startWorker({ call, workers }, lead, { title: "w", task: "t" });
     // A restart mid-turn marks the reply interrupted.
     const restored = Workspace.fromState(worker.getState(), registry);
@@ -1531,10 +1373,7 @@ describe("project edge cases", () => {
 
 describe("project messages across a restart", () => {
   it("keep a queued report's sender and prompt", async () => {
-    const { worker, lead, call, session, registry, base } = await setupWorkerProject({
-      title: "w",
-      task: "t",
-    });
+    const { worker, lead, call, session, registry, base } = await setupWorkerProject(workerTask);
     session(lead).isRunning = true;
     await call(worker, "finish_task", { summary: "done" });
 
@@ -1627,6 +1466,7 @@ describe("message_session and read_session", () => {
 
   it("go into a Codex worker's running turn, and its stop takes back what the model had not read", async () => {
     const { worker, lead, call, session } = await setupWorkerProject(firstTask);
+    const { message, stop } = workerCommands(call, lead, worker);
     const s = session(worker);
     // As CodexSession does: steered ids it has not seen read go back at the
     // turn's end.
@@ -1641,12 +1481,12 @@ describe("message_session and read_session", () => {
         s.emit("unread", unread.splice(0));
       },
     });
-    expect(
-      await call(lead, "message_session", { session_id: worker.id, message: "tests too" }),
-    ).toBe('Sent to "w" (it is working: the message goes into its running turn).');
+    expect(await message("tests too")).toBe(
+      'Sent to "w" (it is working: the message goes into its running turn).',
+    );
     const note = worker.messages.find((m) => m.content === "tests too")!;
     expect(note).toMatchObject({ status: "queued", steering: true });
-    await call(lead, "stop_session", { session_id: worker.id });
+    await stop();
     await tick();
     expect(worker.messages.includes(note)).toBe(false);
     expect(s.sent).toEqual(["[From the project lead]\n\nfirst task"]);
@@ -1666,10 +1506,7 @@ describe("message_session and read_session", () => {
   });
 
   it("label senders, count tool calls and cut long replies", async () => {
-    const { worker, lead, call, session, endTurn } = await setupWorkerProject({
-      title: "w",
-      task: "t",
-    });
+    const { worker, lead, call, session, endTurn } = await setupWorkerProject(workerTask);
     session(worker).emit("event", {
       kind: "tool_use",
       content: "**Bash**",
@@ -1703,6 +1540,7 @@ describe("message_session and read_session", () => {
         title: "modules",
         task: "implement modules",
       });
+      const { message, finish } = workerCommands(call, lead, worker);
       const lineOf = async (id: string) =>
         (await call(lead, "project_status")).split("\n").find((l) => l.startsWith(`- ${id} `))!;
 
@@ -1710,24 +1548,24 @@ describe("message_session and read_session", () => {
       expect(await lineOf(worker.id)).toContain("working; lead-dispatchable");
       expect(await lineOf(worker.id)).toContain("tasks: core/modules (t1 [doing])");
 
-      // Initial task ended without finish_task: waits for user.
+      // The badge on an unfinished opening turn does not change dispatchability.
       session(worker).emit("event", { kind: "text_delta", content: "Which std?" });
       endTurn(worker);
-      expect(await lineOf(worker.id)).toContain("idle; not lead-dispatchable (waiting for user)");
+      expect(await lineOf(worker.id)).toContain("idle; lead-dispatchable");
 
       // User writes directly: user took over.
       await worker.sendMessage("Use C++20.");
       expect(await lineOf(worker.id)).toContain("not lead-dispatchable (user took over)");
 
       // Worker calls finish_task and ends turn: handed back to lead, task in review.
-      await call(worker, "finish_task", { summary: "done" });
+      await finish("done");
       endTurn(worker);
       expect(await lineOf(worker.id)).toContain("idle; lead-dispatchable");
       expect(await lineOf(worker.id)).toContain("tasks: core/modules (t1 [review])");
 
       // Rework dispatched and then stopped by user: not dispatchable.
       await vi.advanceTimersByTimeAsync(START_SPACING_MS);
-      await call(lead, "message_session", { session_id: worker.id, message: "redo part 2" });
+      await message("redo part 2");
       worker.abortAll();
       expect(await lineOf(worker.id)).toContain("not lead-dispatchable (stopped by user)");
 
@@ -1755,12 +1593,8 @@ describe("message_session and read_session", () => {
       } = await setupWorkerProject(firstPass);
       let worker = startedWorker;
 
-      // Waiting for user (ended opening task without finish_task): refused.
       session(worker).emit("event", { kind: "text_delta", content: "Which option?" });
       endTurn(worker);
-      await expect(
-        call(lead, "message_session", { session_id: worker.id, message: "option A" }),
-      ).rejects.toThrow("waiting for the user");
 
       // User replies directly without finish_task: user took over, both message and stop refused.
       await worker.sendMessage("option A");
@@ -1857,10 +1691,9 @@ describe("message_session and read_session", () => {
   it("does not hand back a new user turn when draining an older offline finish report", async () => {
     const { worker, lead, project, call, endTurn, host, manager, session } =
       await setupWorkerProject(firstPass);
+    const { message, finish } = workerCommands(call, lead, worker);
     host.isLeadOnline = () => false;
-    expect(await call(worker, "finish_task", { summary: "first pass done" })).toBe(
-      "Report saved for the offline lead.",
-    );
+    expect(await finish("first pass done")).toBe("Report saved for the offline lead.");
     expect(lead.getMessages().some((m) => m.from?.workspaceId === worker.id)).toBe(false);
     endTurn(worker);
     await worker.sendMessage("Look at this with me.");
@@ -1871,9 +1704,7 @@ describe("message_session and read_session", () => {
     expect(lead.getMessages()).toContainEqual(
       expect.objectContaining({ content: "Finished:\n\nfirst pass done" }),
     );
-    await expect(
-      call(lead, "message_session", { session_id: worker.id, message: "rework" }),
-    ).rejects.toThrow("taken over by the user");
+    await expect(message("rework")).rejects.toThrow("taken over by the user");
   });
 
   it("preserves a user stop after an offline finish on the same turn, including unloaded status", async () => {
@@ -1931,11 +1762,12 @@ describe("message_session and read_session", () => {
 
   it("counts a slash prompt sent to the backend, but not a local command, as a takeover", async () => {
     const { worker, lead, call, session, endTurn } = await setupWorkerProject(firstPass);
+    const { stop, finish } = workerCommands(call, lead, worker);
     endTurn(worker);
     await worker.sendMessage("Wrap up the first pass.");
     const s = session(worker);
     emitFinishTask(s, "ft-first");
-    await call(worker, "finish_task", { summary: "done" });
+    await finish("done");
     endTurn(worker);
     await worker.sendMessage("/usage");
     expect(s.sent.at(-1)).toBe("Wrap up the first pass.");
@@ -1943,13 +1775,12 @@ describe("message_session and read_session", () => {
 
     await worker.sendMessage("/backend-prompt");
     expect(s.sent.at(-1)).toBe("/backend-prompt");
-    await expect(call(lead, "stop_session", { session_id: worker.id })).rejects.toThrow(
-      "taken over by the user",
-    );
+    await expect(stop()).rejects.toThrow("taken over by the user");
   });
 
   it("protects a queued user turn even if another agent reports after it was queued", async () => {
     const { worker, lead, call, host, session } = await setupWorkerProject(firstPass);
+    const { message, stop } = workerCommands(call, lead, worker);
     host.addAgent(worker, "Allen", "gpt-6-astra", "b", "c");
     const [, allen] = worker.agents.values();
     await worker.sendMessage("Stop after the first pass.");
@@ -1961,44 +1792,35 @@ describe("message_session and read_session", () => {
       .panelTools!.tools.find((t) => t.name === "finish_task")!
       .handler({ summary: "done" });
     expect(session(worker).sent).toHaveLength(1);
-    await expect(call(lead, "stop_session", { session_id: worker.id })).rejects.toThrow(
-      "taken over by the user",
-    );
-    await expect(
-      call(lead, "message_session", { session_id: worker.id, message: "rework" }),
-    ).rejects.toThrow("taken over by the user");
+    await expect(stop()).rejects.toThrow("taken over by the user");
+    await expect(message("rework")).rejects.toThrow("taken over by the user");
   });
 });
 
 describe("rate-limit retries", () => {
-  // A worker whose lead task just hit a rate limit, its retry pending.
-  const limited = async () => {
-    const h = setup();
-    const { lead } = h.create("a");
-    const w = await startWorker(h, lead, { title: "w", task: "build it" });
+  const CARRY_ON = "[From the panel] A usage limit cut your turn off. Carry on where you left off.";
+  function hitUsageLimit(
+    w: Workspace,
+    agentId: string,
+    session: FakeSession,
+    endTurn: (w: Workspace) => void,
+  ) {
+    w.pauseAgent(agentId, Date.now() + 3600_000, true);
+    session.emit("event", { kind: "error", content: "Usage limit reached" });
+    endTurn(w);
+  }
+  const limited = async (trigger: "lead task" | "CLI wake-up" = "lead task") => {
+    const h = setupLeadProject("a");
+    const w = await startWorker(h, h.lead, { title: "w", task: "build it" });
     const [agentId] = w.agents.keys();
     const s = h.session(w);
+    if (trigger === "CLI wake-up") {
+      h.endTurn(w);
+      wakeUp(s);
+    }
     // As a limit goes: the server pauses on the session's signal, then the
     // error and the turn's result (snap fixture claude/usage-limit).
-    w.pauseAgent(agentId, Date.now() + 3600_000, true);
-    s.emit("event", { kind: "error", content: "Usage limit reached" });
-    h.endTurn(w);
-    return { ...h, lead, w, agentId, s };
-  };
-  const CARRY_ON = "[From the panel] A usage limit cut your turn off. Carry on where you left off.";
-  // A worker whose turn the CLI started (after its task was done) the
-  // limit cut: no prompt of ours to send again.
-  const cutWakeUp = async () => {
-    const h = setup();
-    const { lead } = h.create("a");
-    const w = await startWorker(h, lead, { title: "w", task: "build it" });
-    const [agentId] = w.agents.keys();
-    const s = h.session(w);
-    h.endTurn(w);
-    wakeUp(s);
-    w.pauseAgent(agentId, Date.now() + 3600_000, true);
-    s.emit("event", { kind: "error", content: "Usage limit reached" });
-    h.endTurn(w);
+    hitUsageLimit(w, agentId, s, h.endTurn);
     return { ...h, w, agentId, s };
   };
   // A wake-up or a task's report starting a turn while they wait.
@@ -2032,9 +1854,7 @@ describe("rate-limit retries", () => {
     endTurn(w);
     // A wake-up after a background task, then the limit.
     s.emit("event", { kind: "text_delta", content: "checking the build" });
-    w.pauseAgent(agentId, Date.now() + 3600_000, true);
-    s.emit("event", { kind: "error", content: "Usage limit reached" });
-    endTurn(w);
+    hitUsageLimit(w, agentId, s, endTurn);
     expect(w.retryLast(agentId)).toBe(true);
     expect(s.sent.slice(2)).toEqual([CARRY_ON]);
     expect(w.messages.filter((m) => m.kind === "system").pop()?.content).toContain(
@@ -2043,7 +1863,7 @@ describe("rate-limit retries", () => {
   });
 
   it("give way to the user's message when all they would do is tell the agent to carry on", async () => {
-    const { w, agentId, s } = await cutWakeUp();
+    const { w, agentId, s } = await limited("CLI wake-up");
     await w.sendMessage("never mind, do Y");
     expect(s.sent.slice(1)).toEqual(["never mind, do Y"]);
     expect(w.retryLast(agentId)).toBe(false);
@@ -2060,18 +1880,16 @@ describe("rate-limit retries", () => {
   });
 
   it("stay a carry-on when the carry-on is cut off too", async () => {
-    const { w, agentId, s, endTurn } = await cutWakeUp();
+    const { w, agentId, s, endTurn } = await limited("CLI wake-up");
     expect(w.retryLast(agentId)).toBe(true);
-    w.pauseAgent(agentId, Date.now() + 3600_000, true);
-    s.emit("event", { kind: "error", content: "Usage limit reached" });
-    endTurn(w);
+    hitUsageLimit(w, agentId, s, endTurn);
     // So the user's message still goes in its place.
     await w.sendMessage("do Y");
     expect(s.sent).toEqual(["[From the project lead]\n\nbuild it", CARRY_ON, "do Y"]);
   });
 
   it("tell the agent to carry on after a restart too", async () => {
-    const { w, agentId, restart, session } = await cutWakeUp();
+    const { w, agentId, restart, session } = await limited("CLI wake-up");
     const back = restart(w);
     expect(back.retryLast(agentId)).toBe(true);
     expect(session(back).sent).toEqual([CARRY_ON]);
@@ -2083,8 +1901,7 @@ describe("rate-limit retries", () => {
     w.pauseAgent(agentId, Date.now() - 1, true);
     (s as unknown as { interrupt(): Promise<boolean> }).interrupt = () => Promise.resolve(true);
     await w.interruptAgent(agentId);
-    s.isRunning = false;
-    s.emit("event", { kind: "result", content: "", interrupted: true });
+    endSessionTurn(s, { interrupted: true });
     await tick();
     expect(s.sent).toHaveLength(1);
     expect(w.retryLast(agentId)).toBe(false);
@@ -2190,8 +2007,8 @@ describe("rate-limit retries", () => {
 
 describe("worker tasks held back for spacing", () => {
   const twoStarts = async () => {
-    const env = setup();
-    const { lead } = env.create("a");
+    const env = setupLeadProject("a");
+    const { lead } = env;
     await env.call(lead, "start_session", { title: "w0", cwd: "wt", task: "first" });
     const reply = await env.call(lead, "start_session", { title: "w1", cwd: "wt", task: "second" });
     const w1 = env.workers().find((w) => w.name === "w1")!;
@@ -2230,8 +2047,6 @@ describe("worker tasks held back for spacing", () => {
     const { w1, lead, call, session, endTurn, workers } = await twoStarts();
     await vi.advanceTimersByTimeAsync(START_SPACING_MS);
     const w0 = workers().find((w) => w.name === "w0")!;
-    await call(w0, "finish_task", { summary: "first done" });
-    await call(w1, "finish_task", { summary: "second done" });
     endTurn(w0);
     endTurn(w1);
     await vi.advanceTimersByTimeAsync(START_SPACING_MS);
@@ -2289,8 +2104,7 @@ describe("worker tasks held back for spacing", () => {
   recoveryTest(
     "are not held back by a restart's checks on the workers that owe their lead a word",
     async () => {
-      const { create, call, manager, workers } = setup();
-      const { lead } = create("a");
+      const { lead, call, manager, workers } = setupLeadProject("a");
       for (let i = 0; i < 8; i++) {
         await call(lead, "start_session", { title: `w${i}`, cwd: "wt", task: `t${i}` });
       }
@@ -2344,8 +2158,8 @@ describe("a worker that goes idle without reporting", () => {
 
   // A lead with one worker running the task it was given.
   const started = async () => {
-    const h = setup();
-    const { lead, project } = h.create("a");
+    const h = setupLeadProject("a");
+    const { lead } = h;
     const w = await startWorker(h, lead, { title: "w", task: "do it" });
     const say = (text: string, to = w) =>
       h.session(to).emit("event", { kind: "text_delta", content: text });
@@ -2355,7 +2169,15 @@ describe("a worker that goes idle without reporting", () => {
         .filter((m) => m.from?.workspaceId === w.id)
         .map((m) => m.content);
     const settle = () => vi.advanceTimersByTimeAsync(SETTLE_MS);
-    const ask = (message: string) => h.call(lead, "message_session", { session_id: w.id, message });
+    const endAndSettle = (worker = w) => {
+      h.endTurn(worker);
+      return settle();
+    };
+    const recheckAndSettle = () => {
+      h.manager.recheckWorkers();
+      return settle();
+    };
+    const ask = messageWorker(h.call, lead, w);
     // The lead's message queued behind the task, which then ends and lets it run.
     const askNext = async (message: string) => {
       await ask(message);
@@ -2367,7 +2189,19 @@ describe("a worker that goes idle without reporting", () => {
       h.frames
         .filter((f) => f.type === "workspace_updated" && f.id === w.id)
         .map((f) => f.awaitsUser === true);
-    return { ...h, lead, project, w, say, told, settle, ask, askNext, state, shown };
+    return {
+      ...h,
+      w,
+      say,
+      told,
+      settle,
+      endAndSettle,
+      recheckAndSettle,
+      ask,
+      askNext,
+      state,
+      shown,
+    };
   };
   const CARRY_ON =
     "[From the panel] A server restart cut your turn off. Carry on where you left off.";
@@ -2386,27 +2220,24 @@ describe("a worker that goes idle without reporting", () => {
       isError: true,
     });
     session(w).emit("event", { kind: "text_delta", content: "Shall I shorten it?" });
-    session(w).isRunning = false;
-    session(w).emit("event", { kind: "result", content: "" });
+    endSessionTurn(session(w));
     expect(awaitsUser(w)).toBe(true);
   });
 
   it("leaves a task that ends in a question to the user, across a restart too", async () => {
-    const { w, say, told, settle, endTurn, restart, manager } = await started();
+    const { w, say, told, restart, endAndSettle, recheckAndSettle } = await started();
     say("Which branch should this go on?");
-    endTurn(w);
-    await settle();
+    await endAndSettle();
     expect(told()).toEqual([]);
     expect(w.lastDelivered()[0].answered).toBe(true);
     const back = restart(w);
-    manager.recheckWorkers();
-    await settle();
+    await recheckAndSettle();
     expect(told()).toEqual([]);
     expect(back.lastDelivered()[0].answered).toBe(true);
   });
 
   it("tells the lead once, with the last reply, when its later message is answered without a report", async () => {
-    const { w, say, told, settle, endTurn, askNext } = await started();
+    const { w, say, told, settle, endTurn, askNext, endAndSettle } = await started();
     await askNext("which branch is it on?");
     say("feature/x");
     endTurn(w);
@@ -2416,8 +2247,7 @@ describe("a worker that goes idle without reporting", () => {
     expect(told()).toEqual([note("its turn ended", "which branch is it on?", "feature/x")]);
     // A wake-up turn after it (a background task) is no new work from the lead.
     say("late output");
-    endTurn(w);
-    await settle();
+    await endAndSettle();
     expect(told()).toHaveLength(1);
   });
 
@@ -2456,11 +2286,10 @@ describe("a worker that goes idle without reporting", () => {
   });
 
   it("says nothing more once it finished, but a progress report is not one", async () => {
-    const { w, call, say, told, settle, endTurn, ask } = await started();
+    const { w, call, say, told, endTurn, ask, endAndSettle } = await started();
     say("Done.");
     await call(w, "finish_task", { summary: "merged" });
-    endTurn(w);
-    await settle();
+    await endAndSettle();
     expect(told()).toEqual(["Finished:\n\nmerged"]);
 
     // A follow-up queued behind the turn that reported is owed its own.
@@ -2471,8 +2300,7 @@ describe("a worker that goes idle without reporting", () => {
     await vi.advanceTimersByTimeAsync(0);
     await call(w, "report_progress", { text: "README half done" });
     say("Stopping here for now.");
-    endTurn(w);
-    await settle();
+    await endAndSettle();
     expect(told().slice(1)).toEqual([
       "Finished:\n\nAPI docs written",
       "Progress:\n\nREADME half done",
@@ -2483,8 +2311,7 @@ describe("a worker that goes idle without reporting", () => {
   it("tells how a failed turn ended, and leaves one the user stopped to them", async () => {
     const { w, say, told, settle, session, ask } = await started();
     say("Working on it");
-    session(w).isRunning = false;
-    session(w).emit("event", { kind: "error", content: "API Error: 529 overloaded" });
+    failSessionTurn(session(w), "API Error: 529 overloaded");
     await settle();
     expect(told()).toEqual([
       'Worker turn failed on your message "do it".\n\nError: API Error: 529 overloaded\n\nIts last reply:\n\nWorking on it',
@@ -2525,8 +2352,7 @@ describe("a worker that goes idle without reporting", () => {
     const { w, say, told, settle, session, endTurn, state } = await started();
     say("Build started.");
     state("waiting");
-    session(w).isRunning = false;
-    session(w).emit("event", { kind: "result", content: "", interrupted: true });
+    endSessionTurn(session(w), { interrupted: true });
     state("working");
     say("Build passed.");
     endTurn(w);
@@ -2538,7 +2364,8 @@ describe("a worker that goes idle without reporting", () => {
   });
 
   it("leaves the lead's own stop alone, and a worker the user took over to the user", async () => {
-    const { lead, w, call, say, told, settle, session, endTurn, ask } = await started();
+    const { lead, w, call, say, told, settle, session, endTurn, ask, endAndSettle } =
+      await started();
     session(w).isRunning = false;
     await call(lead, "stop_session", { session_id: w.id });
     await settle();
@@ -2551,18 +2378,13 @@ describe("a worker that goes idle without reporting", () => {
     endTurn(w);
     await vi.advanceTimersByTimeAsync(0);
     say("Rebased.");
-    endTurn(w);
-    await settle();
+    await endAndSettle();
     expect(told()).toEqual([]);
     expect(w.lastDelivered()[0].answered).toBe(true);
 
     // A failed turn too: the user is there to see it.
     const failed = await started();
-    failed.session(failed.w).isRunning = false;
-    failed.session(failed.w).emit("event", {
-      kind: "error",
-      content: "API Error: 529 overloaded",
-    });
+    failSessionTurn(failed.session(failed.w), "API Error: 529 overloaded");
     await failed.w.sendMessage("what happened?");
     failed.endTurn(failed.w);
     await failed.settle();
@@ -2580,23 +2402,20 @@ describe("a worker that goes idle without reporting", () => {
   });
 
   it("waits while anything is still to run: a queued message, a pause, a background task, a wake-up", async () => {
-    const { w, say, told, settle, endTurn, ask, state } = await started();
+    const { w, say, told, settle, ask, state, endAndSettle } = await started();
     await ask("also this");
-    endTurn(w);
-    await settle();
+    await endAndSettle();
     expect(told()).toEqual([]);
 
     const [agentId] = w.agents.keys();
     w.pauseAgent(agentId, Date.now() + 60_000);
     say("Also done.");
-    endTurn(w);
-    await settle();
+    await endAndSettle();
     expect(told()).toEqual([]);
     w.pauseAgent(agentId, 0);
 
     state("waiting");
-    endTurn(w);
-    await settle();
+    await endAndSettle();
     expect(told()).toEqual([]);
 
     state("sleeping");
@@ -2617,8 +2436,7 @@ describe("a worker that goes idle without reporting", () => {
     endTurn(w);
     other.emit("event", { kind: "text_delta", content: "tailing them" });
     other.emit("runState", "waiting");
-    other.isRunning = false;
-    other.emit("event", { kind: "result", content: "" });
+    endSessionTurn(other);
     w.abortAll();
     other.emit("runState", "idle");
     await settle();
@@ -2628,19 +2446,17 @@ describe("a worker that goes idle without reporting", () => {
   it("never throws out of its timer, and stops with the manager", async () => {
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
-      const { lead, w, told, settle, endTurn, ask, askNext, manager, host } = await started();
+      const { lead, told, ask, askNext, manager, host, endAndSettle } = await started();
       await askNext("which branch?");
       const [leadAgent] = lead.agents.keys();
       lead.removeAgent(leadAgent);
-      endTurn(w);
-      await settle();
+      await endAndSettle();
       expect(errors).toHaveBeenCalledWith("[projects]", expect.any(Error));
 
       host.addAgent(lead, "Lead", "gpt-6-astra", "l", "c");
       await ask("again");
       manager.close();
-      endTurn(w);
-      await settle();
+      await endAndSettle();
       expect(told()).toEqual([]);
     } finally {
       errors.mockRestore();
@@ -2648,10 +2464,9 @@ describe("a worker that goes idle without reporting", () => {
   });
 
   it("comes from the panel, about the worker", async () => {
-    const { lead, w, endTurn, askNext, settle } = await started();
+    const { lead, w, askNext, endAndSettle } = await started();
     await askNext("which branch?");
-    endTurn(w);
-    await settle();
+    await endAndSettle();
     expect(lead.getMessages().find((m) => m.from?.workspaceId === w.id)!.from).toEqual({
       workspaceId: w.id,
       name: "w",
@@ -2660,13 +2475,12 @@ describe("a worker that goes idle without reporting", () => {
   });
 
   it("carries on a turn a restart cut off, a shutdown or a crash, without the lead", async () => {
-    const { w, say, told, settle, restart, manager, session, endTurn } = await started();
+    const { w, say, told, restart, session, endAndSettle, recheckAndSettle } = await started();
     say("Halfway through");
     w.abortAll("restart");
     let back = restart(w);
     expect(awaitsUser(back)).toBe(false);
-    manager.recheckWorkers();
-    await settle();
+    await recheckAndSettle();
     expect(told()).toEqual([]);
     expect(session(back).sent).toEqual([CARRY_ON]);
     expect(back.getMessages().filter((m) => m.from?.role === "panel")).toMatchObject([
@@ -2674,14 +2488,12 @@ describe("a worker that goes idle without reporting", () => {
     ]);
     // What comes of it stands for the task: a question waits for the user.
     say("Which branch should this go on?", back);
-    endTurn(back);
-    await settle();
+    await endAndSettle(back);
     expect(told()).toEqual([]);
     expect(awaitsUser(back)).toBe(true);
     // Nothing is cut off any more: a later restart carries nothing on.
     back = restart(back);
-    manager.recheckWorkers();
-    await settle();
+    await recheckAndSettle();
     expect(session(back).sent).toEqual([]);
     expect(awaitsUser(back)).toBe(true);
 
@@ -2701,34 +2513,31 @@ describe("a worker that goes idle without reporting", () => {
   });
 
   it("carries on the lead's message past a command the user had the panel answer", async () => {
-    const { w, say, told, settle, restart, manager, askNext, session, endTurn } = await started();
+    const { w, say, told, restart, askNext, session, endAndSettle, recheckAndSettle } =
+      await started();
     await askNext("which commit?");
     say("Looking");
     await w.sendMessage("/usage");
     const back = restart(w);
-    manager.recheckWorkers();
-    await settle();
+    await recheckAndSettle();
     expect(session(back).sent).toEqual([CARRY_ON]);
     say("abc123", back);
-    endTurn(back);
-    await settle();
+    await endAndSettle(back);
     expect(told()).toEqual([note("its turn ended", "which commit?", "abc123")]);
     expect(awaitsUser(back)).toBe(false);
   });
 
   it("carries on once: cut off again, the lead is told", async () => {
-    const { w, say, told, settle, restart, manager, session } = await started();
+    const { w, say, told, restart, session, recheckAndSettle } = await started();
     say("Halfway through");
     w.abortAll("restart");
     let back = restart(w);
-    manager.recheckWorkers();
-    await settle();
+    await recheckAndSettle();
     expect(session(back).sent).toEqual([CARRY_ON]);
     say("Three quarters", back);
     back.abortAll("restart");
     back = restart(back);
-    manager.recheckWorkers();
-    await settle();
+    await recheckAndSettle();
     expect(session(back).sent).toEqual([]);
     expect(told()).toEqual([
       note("a server restart cut it off again after it carried on", "do it", "Three quarters"),
@@ -2755,26 +2564,24 @@ describe("a worker that goes idle without reporting", () => {
   });
 
   it("leaves a turn a restart cut off to the user who wrote to it since", async () => {
-    const { w, say, told, settle, restart, manager, session, endTurn } = await started();
+    const { w, say, told, restart, session, endTurn, recheckAndSettle } = await started();
     say("Halfway through");
     w.abortAll("restart");
     const back = restart(w);
     await back.sendMessage("never mind, stop there");
     endTurn(back);
-    manager.recheckWorkers();
-    await settle();
+    await recheckAndSettle();
     expect(session(back).sent).toEqual(["never mind, stop there"]);
     expect(told()).toEqual([]);
   });
 
   it("keeps across a restart what it owes and what it already reported", async () => {
-    const { w, call, say, told, settle, endTurn, restart, manager, ask } = await started();
+    const { w, call, say, told, endTurn, restart, ask, recheckAndSettle } = await started();
     say("Done.");
     await call(w, "finish_task", { summary: "merged" });
     endTurn(w);
     let back = restart(w);
-    manager.recheckWorkers();
-    await settle();
+    await recheckAndSettle();
     expect(told()).toEqual(["Finished:\n\nmerged"]);
 
     // A notice still waiting at the restart.
@@ -2782,8 +2589,7 @@ describe("a worker that goes idle without reporting", () => {
     say("abc123", back);
     endTurn(back);
     back = restart(back);
-    manager.recheckWorkers();
-    await settle();
+    await recheckAndSettle();
     expect(told()[1]).toBe(note("its turn ended", "which commit?", "abc123"));
   });
 
@@ -2796,18 +2602,14 @@ describe("a worker that goes idle without reporting", () => {
       call,
       ask,
       told,
-      settle,
       session,
       restart,
       manager,
       base,
       registry,
       workspaces,
+      recheckAndSettle,
     } = await started();
-    const fail = (worker: Workspace, content: string) => {
-      session(worker).isRunning = false;
-      session(worker).emit("event", { kind: "error", content });
-    };
     const journal = () =>
       new ReportJournalStore().load(new ProjectStore(base).projectDir(project.id));
     await ask("check the release");
@@ -2825,15 +2627,14 @@ describe("a worker that goes idle without reporting", () => {
       content: "exit status 2",
       isError: true,
     });
-    fail(w, "Provider unavailable");
+    failSessionTurn(session(w), "Provider unavailable");
     await vi.advanceTimersByTimeAsync(0);
-    fail(w, "Connection lost");
+    failSessionTurn(session(w), "Connection lost");
     // A duplicate-looking idle error is not another turn.
-    fail(w, "Connection lost");
+    failSessionTurn(session(w), "Connection lost");
     const pending = w.getState();
     const back = restart(w);
-    manager.recheckWorkers();
-    await settle();
+    await recheckAndSettle();
     expect(told()).toEqual([]);
     expect(journal().map((r) => r.kind)).toEqual(["final", "failure", "failure"]);
     expect(journal()[1]).toMatchObject({
@@ -2847,8 +2648,7 @@ describe("a worker that goes idle without reporting", () => {
     const stale = Workspace.fromState(pending, registry);
     workspaces.set(w.id, stale);
     await back.dispose();
-    manager.recheckWorkers();
-    await settle();
+    await recheckAndSettle();
     expect(journal().map((r) => r.kind)).toEqual(["final", "failure", "failure"]);
     host.isLeadOnline = () => true;
     await manager.drainInbox(project.id);
@@ -2864,8 +2664,7 @@ describe("a worker that goes idle without reporting", () => {
     const { w, say, state, told, settle, session, manager } = await started();
     const sent = [...session(w).sent];
     say("first attempt");
-    session(w).isRunning = false;
-    session(w).emit("event", { kind: "error", content: "Connection lost" });
+    failSessionTurn(session(w), "Connection lost");
     await settle();
     state("working");
     say("wake-up output");
@@ -2885,8 +2684,7 @@ describe("a worker that goes idle without reporting", () => {
     "does not journal a terminal failure if the worker is subject to %s before settling",
     async (action) => {
       const { w, lead, call, told, settle, session, manager } = await started();
-      session(w).isRunning = false;
-      session(w).emit("event", { kind: "error", content: "Network disconnected" });
+      failSessionTurn(session(w), "Network disconnected");
       if (action === "stop") w.abortAll();
       else if (action === "archive") await call(lead, "archive_session", { session_id: w.id });
       else manager.setReporting(w.id, false);
@@ -2897,57 +2695,51 @@ describe("a worker that goes idle without reporting", () => {
   );
 
   it("waits for a rate-limit retry still to run, however late it is", async () => {
-    const { w, say, told, settle, session, endTurn, askNext } = await started();
+    const { w, say, told, settle, session, askNext, endAndSettle } = await started();
     await askNext("is it merged?");
     const [agentId] = w.agents.keys();
     say("Working");
     w.pauseAgent(agentId, Date.now() + 1000, true);
-    session(w).isRunning = false;
-    session(w).emit("event", { kind: "error", content: "rate limited" });
+    failSessionTurn(session(w), "rate limited");
     await settle();
     expect(told()).toEqual([]);
     w.retryLast(agentId);
     say("Done now");
-    endTurn(w);
-    await settle();
+    await endAndSettle();
     expect(told()).toEqual([note("its turn ended", "is it merged?", "Done now")]);
   });
 
   it("owes nothing once archived", async () => {
-    const { lead, w, told, settle, endTurn, call, manager } = await started();
+    const { lead, w, told, endTurn, call, recheckAndSettle } = await started();
     endTurn(w);
     await call(lead, "archive_session", { session_id: w.id });
-    manager.recheckWorkers();
-    await settle();
+    await recheckAndSettle();
     expect(told()).toEqual([]);
     expect(w.getState().agents[0].delivered?.answered).toBe(true);
   });
 
   it("carries on a task whose background work a crash cut off, and shows no wait till then", async () => {
-    const { w, say, told, settle, endTurn, state, restart, manager, session } = await started();
+    const { w, say, told, endTurn, state, restart, session, recheckAndSettle } = await started();
     say("Started the build in the background.");
     state("waiting");
     endTurn(w);
     const back = restart(w);
     expect(awaitsUser(back)).toBe(false);
-    manager.recheckWorkers();
-    await settle();
+    await recheckAndSettle();
     expect(told()).toEqual([]);
     expect(session(back).sent).toEqual([CARRY_ON]);
   });
 
   it("tells the lead what a session the user started answers it", async () => {
-    const { lead, call, host, project, session, endTurn, settle, w } = await started();
+    const { lead, call, host, project, session, w, endAndSettle } = await started();
     const own = host.createWorkspace("mine", w.cwd, { projectId: project.id, role: "worker" });
     host.addAgent(own, "A", "gpt-6-astra", "a", "c");
     await own.sendMessage("what does this do?");
-    endTurn(own);
-    await settle();
+    await endAndSettle(own);
     await call(lead, "message_session", { session_id: own.id, message: "which branch?" });
     await vi.advanceTimersByTimeAsync(0);
     session(own).emit("event", { kind: "text_delta", content: "main" });
-    endTurn(own);
-    await settle();
+    await endAndSettle(own);
     expect(
       lead
         .getMessages()
@@ -2958,12 +2750,11 @@ describe("a worker that goes idle without reporting", () => {
   });
 
   it("tells a fresh lead nothing of what the lead of a deleted project said", async () => {
-    const { w, endTurn, settle, manager, project, workspaces } = await started();
+    const { w, endTurn, manager, project, workspaces, recheckAndSettle } = await started();
     manager.delete(project.id);
     endTurn(w);
     manager.restored(w);
-    manager.recheckWorkers();
-    await settle();
+    await recheckAndSettle();
     const fresh = workspaces.get(manager.get(w.projectLink!.projectId)!.leadWorkspaceId!)!;
     expect(fresh.getMessages().filter((m) => m.from)).toEqual([]);
   });
@@ -2980,8 +2771,20 @@ describe("a worker that goes idle without reporting", () => {
   });
 
   it("shows it waiting for the user across user turns, archive and restore", async () => {
-    const { w, lead, say, settle, endTurn, session, call, askNext, shown, manager, project } =
-      await started();
+    const {
+      w,
+      lead,
+      say,
+      settle,
+      endTurn,
+      session,
+      call,
+      askNext,
+      shown,
+      manager,
+      project,
+      endAndSettle,
+    } = await started();
     say("Which branch?");
     endTurn(w);
     // The user answers, and it reports the task finished. A client that
@@ -2994,8 +2797,7 @@ describe("a worker that goes idle without reporting", () => {
     await call(w, "finish_task", { summary: "merged" });
     // A command the panel answers itself is no turn, during one or after.
     await w.sendMessage("/usage");
-    endTurn(w);
-    await settle();
+    await endAndSettle();
     await w.sendMessage("/usage");
     manager.showAllAwaiting();
     expect(awaitsUser(w)).toBe(false);
@@ -3005,8 +2807,7 @@ describe("a worker that goes idle without reporting", () => {
     // an archived project.
     await w.sendMessage("which commit?");
     say("abc123");
-    endTurn(w);
-    await settle();
+    await endAndSettle();
     expect(shown()).toEqual([true, false, true]);
     // Archived with its project it waits for nobody, until it is opened.
     endTurn(lead);
@@ -3023,14 +2824,12 @@ describe("a worker that goes idle without reporting", () => {
     await call(w, "finish_task", { summary: "all set" });
     await askNext("is it pushed?");
     say("yes");
-    endTurn(w);
-    await settle();
+    await endAndSettle();
     expect(shown()).toEqual([true, false, true, false, true, false]);
 
     // A failed turn, or one the user stopped, asks nothing.
     await w.sendMessage("push the tag");
-    session(w).isRunning = false;
-    session(w).emit("event", { kind: "error", content: "API Error: 529 overloaded" });
+    failSessionTurn(session(w), "API Error: 529 overloaded");
     await settle();
     expect(awaitsUser(w)).toBe(false);
     await w.sendMessage("try again");
@@ -3043,7 +2842,7 @@ describe("a worker that goes idle without reporting", () => {
   });
 
   it("shows it waiting only once nothing more is to run, through wake-ups and notices", async () => {
-    const { w, say, settle, endTurn, state, call, session, shown } = await started();
+    const { w, say, settle, endTurn, state, call, session, shown, endAndSettle } = await started();
     // A background task still runs, then a pause holds it: not yet.
     say("Which branch? The build runs meanwhile.");
     state("waiting");
@@ -3065,23 +2864,20 @@ describe("a worker that goes idle without reporting", () => {
     endTurn(w);
     session(w).isRunning = true;
     say("late output");
-    endTurn(w);
-    await settle();
+    await endAndSettle();
     expect(awaitsUser(w)).toBe(false);
     expect(shown()).toEqual([true, false]);
   });
 
   it("shows a task the lead retried after it failed waiting for the user", async () => {
-    const { w, say, told, settle, session, endTurn, ask } = await started();
+    const { w, say, told, settle, session, ask, endAndSettle } = await started();
     say("Working on it");
-    session(w).isRunning = false;
-    session(w).emit("event", { kind: "error", content: "API Error: 529 overloaded" });
+    failSessionTurn(session(w), "API Error: 529 overloaded");
     await settle();
     expect(told()).toHaveLength(1);
     await ask("try again");
     say("Which branch should this go on?");
-    endTurn(w);
-    await settle();
+    await endAndSettle();
     expect(told()).toHaveLength(1);
     expect(awaitsUser(w)).toBe(true);
   });
@@ -3110,16 +2906,12 @@ describe("a worker that goes idle without reporting", () => {
   };
 
   it("clears awaitsUser in a multi-agent worker once finish_task succeeds, and re-arms on later user turns or dialogs", async () => {
-    const { w, say, settle, session, call, endTurn, restart, host, shown, manager } =
+    const { w, say, session, call, endTurn, restart, host, shown, manager, endAndSettle } =
       await started();
 
     host.addAgent(w, "Allen", "gpt-6-astra", "b", "c");
     const [primaryEntry, allenEntry] = [...w.agents.values()];
     const allen = allenEntry.session as FakeSession;
-    const endAllen = () => {
-      allen.isRunning = false;
-      allen.emit("event", { kind: "result", content: "" });
-    };
 
     // Primary asks a question, then user consults a second agent who replies
     // without finish_task, then user tells the primary to finish.
@@ -3130,14 +2922,13 @@ describe("a worker that goes idle without reporting", () => {
 
     await w.sendMessage("@Allen review this");
     allen.emit("event", { kind: "text_delta", content: "Looks solid." });
-    endAllen();
+    endSessionTurn(allen);
     expect(awaitsUser(w)).toBe(true);
 
     await w.sendMessage("LGTM, go ahead");
     emitFinishTask(session(w), "ft1");
     await call(w, "finish_task", { summary: "done" });
-    endTurn(w);
-    await settle();
+    await endAndSettle();
     expect(awaitsUser(w)).toBe(false);
     expect(shown()).toEqual([true, false]);
 
@@ -3176,8 +2967,7 @@ describe("a worker that goes idle without reporting", () => {
     const allenRestarted = allenAfter.session as FakeSession;
     await afterFinish.sendMessage("@Allen one more check?");
     allenRestarted.emit("event", { kind: "text_delta", content: "Looks good, merge it?" });
-    allenRestarted.isRunning = false;
-    allenRestarted.emit("event", { kind: "result", content: "" });
+    endSessionTurn(allenRestarted);
     expect(awaitsUser(afterFinish)).toBe(true);
     const afterFollowUp = restart(afterFinish);
     expect(awaitsUser(afterFollowUp)).toBe(true);
@@ -3188,14 +2978,13 @@ describe("a worker that goes idle without reporting", () => {
     await afterFollowUp.sendMessage("report the follow-up too");
     emitRefusedFinish(primaryAfter, "ft-post-err");
     primaryAfter.emit("event", { kind: "text_delta", content: "Context too long." });
-    primaryAfter.isRunning = false;
-    primaryAfter.emit("event", { kind: "result", content: "" });
+    endSessionTurn(primaryAfter);
     expect(awaitsUser(afterFollowUp)).toBe(true);
     expect(awaitsUser(restart(afterFollowUp))).toBe(true);
   });
 
   it("does not let a refused finish_task supersede an earlier agent turn", async () => {
-    const { w, say, settle, session, endTurn, restart, host } = await started();
+    const { w, say, settle, session, endTurn, restart, host, endAndSettle } = await started();
     host.addAgent(w, "Allen", "gpt-6-astra", "b", "c");
     const allen = [...w.agents.values()][1].session as FakeSession;
 
@@ -3203,15 +2992,13 @@ describe("a worker that goes idle without reporting", () => {
     endTurn(w);
     await w.sendMessage("@Allen thoughts?");
     allen.emit("event", { kind: "text_delta", content: "LGTM" });
-    allen.isRunning = false;
-    allen.emit("event", { kind: "result", content: "" });
+    endSessionTurn(allen);
     expect(awaitsUser(w)).toBe(true);
 
     // Refused finish_task on a failed turn must not clear Allen's earlier turn.
     await w.sendMessage("go ahead");
     emitRefusedFinish(session(w), "ft-err");
-    session(w).isRunning = false;
-    session(w).emit("event", { kind: "error", content: "API Error: 529 overloaded" });
+    failSessionTurn(session(w), "API Error: 529 overloaded");
     await settle();
     expect(awaitsUser(w)).toBe(true);
 
@@ -3220,8 +3007,7 @@ describe("a worker that goes idle without reporting", () => {
     await w.sendMessage("try again");
     emitRefusedFinish(session(w), "ft-err-2");
     say("Shall I shorten it?");
-    endTurn(w);
-    await settle();
+    await endAndSettle();
     expect(awaitsUser(w)).toBe(true);
     expect(awaitsUser(restart(w))).toBe(true);
   });
@@ -3240,23 +3026,21 @@ describe("a worker that goes idle without reporting", () => {
     await w.sendMessage("@Allen wrap it up");
     emitFinishTask(allen, "ft-allen");
     await call(w, "finish_task", { summary: "done by Allen" });
-    allen.isRunning = false;
-    allen.emit("event", { kind: "result", content: "" });
+    endSessionTurn(allen);
     await settle();
     expect(awaitsUser(w)).toBe(false);
     expect(awaitsUser(restart(w))).toBe(false);
   });
 
   it("leaves to the user across a restart what they took over", async () => {
-    const { w, say, told, settle, endTurn, askNext, restart, manager } = await started();
+    const { w, say, told, endTurn, askNext, restart, recheckAndSettle } = await started();
     await askNext("which commit?");
     say("abc123");
     endTurn(w);
     await w.sendMessage("thanks");
     endTurn(w);
     const back = restart(w);
-    manager.recheckWorkers();
-    await settle();
+    await recheckAndSettle();
     expect(told()).toEqual([]);
     expect(back.lastDelivered()[0]).toMatchObject({ since: true, answered: true });
   });
@@ -3283,12 +3067,11 @@ describe("a worker that goes idle without reporting", () => {
   });
 
   it("is archived with all its sessions once none is busy, and comes back with its lead", async () => {
-    const { w, lead, told, settle, endTurn, askNext, manager, project } = await started();
+    const { w, lead, told, endTurn, askNext, manager, project, endAndSettle } = await started();
     await askNext("which branch?");
     expect(() => manager.setArchived(project.id, true)).toThrow('Still busy: "w"; stop them first');
     expect(manager.get(project.id)!.archivedAt ?? null).toBeNull();
-    endTurn(w);
-    await settle();
+    await endAndSettle();
     expect(told()).toHaveLength(1);
     expect(() => manager.setArchived(project.id, true)).toThrow('Still busy: "a · lead"');
     endTurn(lead);

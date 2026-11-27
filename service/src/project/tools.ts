@@ -274,7 +274,7 @@ export function leadToolset(
       ].join("\n"),
       [
         "User-owned sessions: Step back completely from sessions the user created, switched off, took over, or stopped. You receive no notices for them; never message, stop, or archive them.",
-        "Worker awaiting user input: Tell the user in one sentence which session is waiting for them. Workers ask the user directly; do not dispatch to that worker, answer for the user, relay, chase, or poll.",
+        "A “Your turn” badge alone does not block dispatch; check project_status. Do not message a worker with a pending dialog. If a worker asks the user a question, tell them which session is waiting; do not answer for the user, relay, chase, or poll.",
       ].join("\n"),
       [
         "[From session …]: Finished reports move the worker's tasks to review. Mark completed tasks done (dropped if called off), delete the objective when all its work is done, and summarize the result to the user in one sentence. Inspect the session (read_session) or diff only when unclear or risky. Tell the user what looks missing or wrong so they can take it up with the worker. Surface progress only if it changes the plan.",

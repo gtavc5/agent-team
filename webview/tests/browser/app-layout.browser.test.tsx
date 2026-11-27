@@ -1,16 +1,25 @@
 import { act, cleanup, fireEvent } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { cdp, page, userEvent } from "vitest/browser";
+import { page, userEvent } from "vitest/browser";
 import type {} from "@vitest/browser-playwright";
 import type { Message } from "../../src/state/useServer";
 import { FakeSocket, initFrame } from "../fakeSocket";
+import { nextPaint, rowOffset, scrollGap as gap, scrollTo as move } from "../helpers/browser";
 import {
-  mountFixedApp,
-  nextPaint,
-  rowOffset,
-  scrollGap as gap,
-  scrollTo as move,
-} from "../helpers/browser";
+  box,
+  centerY,
+  contentsRange,
+  emulateMotion,
+  emulateTouch,
+  get,
+  hover,
+  mountSocketApp,
+  openMobileSidebar,
+  socketReceiver,
+  styleOf,
+  themes,
+  useTheme,
+} from "../helpers/appBrowserKit";
 import { agent as makeAgent, message, workspace } from "../helpers/fixtures";
 import { healViewport, settleScroller } from "../../src/viewport/viewportHeal";
 import { paintedContrast } from "../helpers/contrast";
@@ -19,6 +28,7 @@ import "../../src/styles.css";
 const agent = makeAgent("a");
 const title = "A workspace with a title much too long for a phone to show on a single line";
 const ws = workspace("w", { name: title, agents: [agent] });
+const otherWorkspace = { ...ws, id: "other", name: "Other workspace" };
 const turn = (i: number, extra: Partial<Message> = {}) =>
   message(`m${i}`, {
     timestamp: 1000 + i,
@@ -26,59 +36,53 @@ const turn = (i: number, extra: Partial<Message> = {}) =>
     ...extra,
   });
 const history = Array.from({ length: 18 }, (_, i) => turn(i));
-const get = <T extends HTMLElement = HTMLElement>(selector: string) =>
-  document.querySelector<T>(selector)!;
+const fakeTimeouts = () => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+const advanceTimeouts = (ms: number) => {
+  void act(() => vi.advanceTimersByTime(ms));
+};
 const bottom = (el: HTMLElement) => expect.poll(() => gap(el)).toBeLessThanOrEqual(1);
 
 function connect(sock: FakeSocket, workspaces = [ws]) {
+  const compact = {
+    name: "compact",
+    description: "Summarize the conversation before continuing",
+    source: "extension",
+  };
+  const config = { ...initFrame([]).config, commands: [compact] };
   act(() => {
     sock.open();
-    sock.receive(
-      initFrame(workspaces, {
-        config: {
-          presets: [],
-          models: [],
-          commands: [
-            {
-              name: "compact",
-              description: "Summarize the conversation before continuing",
-              source: "extension",
-            },
-          ],
-          hosts: {},
-        },
-      }),
-    );
+    sock.receive(initFrame(workspaces, { config }));
   });
 }
 async function mountTranscript(workspaces: (typeof ws)[], width: number, height = 760) {
   await page.viewport(width, height);
   localStorage.clear();
   FakeSocket.instances = [];
-  vi.stubGlobal("WebSocket", FakeSocket);
-  mountFixedApp();
-  const sock = FakeSocket.instances.at(-1)!;
+  const { sock } = mountSocketApp();
   connect(sock, workspaces);
-  const receive = (frame: object) => {
-    act(() => sock.receive({ workspaceId: "w", ...frame }));
-  };
-  return { scroll: get(".messages"), sock, receive };
+  return { scroll: get(".messages"), sock, ...socketReceiver(sock, ws.id) };
 }
-async function boot(tail: Message[] = [], workspaces = [ws], hasMore = false, width = 390) {
-  const { scroll, sock, receive } = await mountTranscript(workspaces, width);
-  receive({ type: "workspace_messages", messages: [...history, ...tail], hasMore });
+async function boot(
+  tail: Message[] = [],
+  { workspaces = [ws], hasMore = false, width = 390 } = {},
+) {
+  const transcript = await mountTranscript(workspaces, width);
+  const { scroll, historyPage } = transcript;
+  historyPage(ws.id, [...history, ...tail], { hasMore });
   expect(scroll.clientHeight).toBeGreaterThan(350);
   expect(scroll.scrollHeight).toBeGreaterThan(scroll.clientHeight);
   await bottom(scroll);
   await nextPaint();
-  return { scroll, sock, receive };
+  return transcript;
 }
-function chooseWorkspace(name: string) {
-  if (window.innerWidth < 768) fireEvent.click(get(".mobile-menu-btn"));
-  const row = [...document.querySelectorAll(".task-item")].find((el) =>
+const workspaceRow = (name: string) =>
+  [...document.querySelectorAll<HTMLElement>(".task-item")].find((el) =>
     el.textContent?.includes(name),
-  );
-  fireEvent.click(row!);
+  )!;
+
+function chooseWorkspace(name: string) {
+  if (window.innerWidth < 768) openMobileSidebar();
+  fireEvent.click(workspaceRow(name));
 }
 afterEach(async () => {
   cleanup();
@@ -86,42 +90,43 @@ afterEach(async () => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   localStorage.clear();
-  await cdp().send("Emulation.setTouchEmulationEnabled", { enabled: false });
-  await cdp().send("Emulation.setEmulatedMedia", { features: [] });
+  await emulateTouch(false);
+  await emulateMotion();
 });
 
 it("delays only a cold in-flight 25-row mobile page and never holds ready content", async () => {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  fakeTimeouts();
   const second = { ...ws, id: "later", name: "Cold conversation" };
   const failed = { ...ws, id: "failed", name: "Unreadable history" };
   const next = { ...ws, id: "next", name: "Another cold conversation" };
-  const { scroll, sock, receive } = await mountTranscript([ws, second, failed, next], 390, 844);
+  const { scroll, sock, receive, historyPage } = await mountTranscript(
+    [ws, second, failed, next],
+    390,
+    844,
+  );
   const hint = () => scroll.querySelector(".history-loading");
-  const tick = (ms: number) => {
-    void act(() => vi.advanceTimersByTime(ms));
-  };
   expect(sock.frames().at(-1)).toMatchObject({ type: "load_messages", limit: 25 });
-  tick(119);
+  advanceTimeouts(119);
   expect(hint()).toBeNull();
-  receive({ type: "workspace_messages", messages: [turn(0)] });
-  tick(1);
+  historyPage(ws.id, [turn(0)]);
+  advanceTimeouts(1);
   expect(hint()).toBeNull();
   expect(get("#msg-m0")).not.toBeNull();
 
   chooseWorkspace(second.name);
   expect(get("#msg-m0")).toBeNull();
   expect(hint()).toBeNull();
-  tick(119);
+  advanceTimeouts(119);
   chooseWorkspace(ws.name);
-  tick(1);
+  advanceTimeouts(1);
   expect(hint()).toBeNull();
   expect(get("#msg-m0")).not.toBeNull();
   chooseWorkspace(second.name);
-  tick(119);
+  advanceTimeouts(119);
   expect(hint()).toBeNull();
-  tick(1);
+  advanceTimeouts(1);
   expect(hint()?.classList.contains("history-cold-reveal")).toBe(true);
-  receive({ type: "workspace_messages", workspaceId: second.id, messages: [] });
+  historyPage(second.id, []);
   expect(hint()).toBeNull();
   expect(scroll.querySelector(".empty-state")?.textContent).toBe(
     "Send a message to start working.",
@@ -136,53 +141,46 @@ it("delays only a cold in-flight 25-row mobile page and never holds ready conten
   expect(hint()).not.toBeNull();
 });
 
-it.each(["light", "dark"] as const)(
-  "uses compact avatar rings in UI chrome and the full ring only in chat (%s)",
-  async (theme) => {
-    await boot(
-      [],
-      [{ ...ws, agents: [agent, { ...agent, id: "b", name: "Second", avatar: "B" }] }],
-    );
-    document.documentElement.dataset.theme = theme;
-    const chatAvatar = get("#msg-m0 .message-gutter .agent-avatar");
-    const chipAvatars = [...document.querySelectorAll<HTMLElement>(".agents-chip .agent-avatar")];
-    expect(chipAvatars).toHaveLength(2);
-    const compactShadow = getComputedStyle(chipAvatars[0]).boxShadow;
-    const expectCompact = (avatar: HTMLElement) => {
-      expect(avatar.classList.contains("agent-avatar-compact")).toBe(true);
-      expect(getComputedStyle(avatar).boxShadow).toBe(compactShadow);
-    };
-    for (const avatar of chipAvatars) {
-      expectCompact(avatar);
-      expect(getComputedStyle(avatar).boxShadow).toContain("0px 0px 0px 1px");
-    }
-    expect(chipAvatars[1].getBoundingClientRect().left).toBeLessThan(
-      chipAvatars[0].getBoundingClientRect().right,
-    );
+it.each(themes)("compact avatar rings stay out of chat (%s)", async (theme) => {
+  const agents = [agent, { ...agent, id: "b", name: "Second", avatar: "B" }];
+  await boot([], { workspaces: [{ ...ws, agents }] });
+  useTheme(theme);
+  const chatAvatar = get("#msg-m0 .message-gutter .agent-avatar");
+  const chipAvatars = [...document.querySelectorAll<HTMLElement>(".agents-chip .agent-avatar")];
+  expect(chipAvatars).toHaveLength(2);
+  const compactShadow = styleOf(chipAvatars[0]).boxShadow;
+  const expectCompact = (avatar: HTMLElement) => {
+    expect(avatar.classList.contains("agent-avatar-compact")).toBe(true);
+    expect(styleOf(avatar).boxShadow).toBe(compactShadow);
+  };
+  for (const avatar of chipAvatars) {
+    expectCompact(avatar);
+    expect(styleOf(avatar).boxShadow).toContain("0px 0px 0px 1px");
+  }
+  expect(box(chipAvatars[1]).left).toBeLessThan(box(chipAvatars[0]).right);
 
-    fireEvent.click(get(".agents-chip"));
-    expect(get(".agents-chip").getAttribute("aria-pressed")).toBe("true");
-    expect(getComputedStyle(get(".agents-chip")).borderTopWidth).toBe("1px");
-    expect(getComputedStyle(get(".ap-session")).borderTopWidth).toBe("1px");
-    expectCompact(get(".agents-panel .ap-agent > .agent-avatar"));
-    fireEvent.click(get(".side-panel-close"));
+  fireEvent.click(get(".agents-chip"));
+  expect(get(".agents-chip").getAttribute("aria-pressed")).toBe("true");
+  expect(styleOf(get(".agents-chip")).borderTopWidth).toBe("1px");
+  expect(styleOf(get(".ap-session")).borderTopWidth).toBe("1px");
+  expectCompact(get(".agents-panel .ap-agent > .agent-avatar"));
+  fireEvent.click(get(".side-panel-close"));
 
-    const input = get<HTMLTextAreaElement>("textarea");
-    fireEvent.change(input, { target: { value: "@", selectionStart: 1 } });
-    expectCompact(get(".mention-popup .agent-avatar"));
-    fireEvent.change(input, { target: { value: "", selectionStart: 0 } });
-    fireEvent.click(get("#msg-m0 .btn-quote"));
-    expectCompact(get(".quote-bar .agent-avatar"));
+  const input = get<HTMLTextAreaElement>("textarea");
+  fireEvent.change(input, { target: { value: "@", selectionStart: 1 } });
+  expectCompact(get(".mention-popup .agent-avatar"));
+  fireEvent.change(input, { target: { value: "", selectionStart: 0 } });
+  fireEvent.click(get("#msg-m0 .btn-quote"));
+  expectCompact(get(".quote-bar .agent-avatar"));
 
-    expect(chatAvatar.classList.contains("agent-avatar-compact")).toBe(false);
-    expect(getComputedStyle(chatAvatar).boxShadow).not.toBe(compactShadow);
-  },
-);
+  expect(chatAvatar.classList.contains("agent-avatar-compact")).toBe(false);
+  expect(styleOf(chatAvatar).boxShadow).not.toBe(compactShadow);
+});
 
 it("follows a growing tail only until the reader moves up, and resumes at the bottom", async () => {
   const live = turn(18, { status: "streaming", content: "Working" });
-  const { scroll, receive } = await boot();
-  receive({ type: "new_message", message: live });
+  const { scroll, append, streamText } = await boot();
+  append(live);
   expect(gap(scroll)).toBeLessThanOrEqual(1);
   const row = get("#msg-m18");
   expect(scroll.getAnimations()).toEqual([]);
@@ -191,11 +189,7 @@ it("follows a growing tail only until the reader moves up, and resumes at the bo
   expect(content.getAnimations({ subtree: true })).toEqual([]);
   async function grow() {
     const oldHeight = scroll.scrollHeight;
-    receive({
-      type: "stream_event",
-      messageId: live.id,
-      event: { kind: "text_delta", content: "\n\nAnother paragraph at the streaming tail." },
-    });
+    streamText(live.id, "\n\nAnother paragraph at the streaming tail.");
     await expect.poll(() => scroll.scrollHeight).toBeGreaterThan(oldHeight);
     await nextPaint();
   }
@@ -205,11 +199,7 @@ it("follows a growing tail only until the reader moves up, and resumes at the bo
   // A coalesced native scroll has changed scrollTop but not notified App yet.
   scroll.scrollTop -= 3;
   const slightlyUp = scroll.scrollTop;
-  receive({
-    type: "stream_event",
-    messageId: live.id,
-    event: { kind: "text_delta", content: "." },
-  });
+  streamText(live.id, ".");
   expect(scroll.scrollTop).toBe(slightlyUp);
   for (const top of [scroll.scrollTop - 40, 200]) {
     move(scroll, top);
@@ -219,7 +209,7 @@ it("follows a growing tail only until the reader moves up, and resumes at the bo
   fireEvent.click(get(".jump-latest"));
   scroll.scrollTop -= 220;
   const beforeSend = scroll.scrollTop;
-  receive({ type: "new_message", message: turn(99) });
+  append(turn(99));
   expect(get("#msg-m99")).toBeTruthy();
   expect(scroll.scrollTop).toBe(beforeSend);
   await nextPaint();
@@ -230,7 +220,7 @@ it("follows a growing tail only until the reader moves up, and resumes at the bo
 });
 
 it("follows a delayed starting row without moving a reader who has scrolled up", async () => {
-  const { scroll, receive } = await boot();
+  const { scroll, receive, append } = await boot();
   const start = (i: number) => {
     const input = turn(i, {
       kind: "user",
@@ -239,7 +229,7 @@ it("follows a delayed starting row without moving a reader who has scrolled up",
       status: "starting",
       queuedFor: agent.id,
     });
-    receive({ type: "new_message", message: input });
+    append(input);
     return input;
   };
   const reveal = (input: Message) =>
@@ -286,88 +276,71 @@ function reply(i: number, messageId: string) {
 }
 
 function expectInView(scroll: HTMLElement, target: HTMLElement) {
-  const viewport = scroll.getBoundingClientRect();
-  const rect = target.getBoundingClientRect();
+  const viewport = box(scroll);
+  const rect = box(target);
   expect(rect.top).toBeGreaterThanOrEqual(viewport.top);
   expect(rect.bottom).toBeLessThanOrEqual(viewport.bottom);
 }
 
-it.each([
-  { width: 390, theme: "dark", motion: "reduce" },
-  { width: 1200, theme: "light", motion: "no-preference" },
-])(
-  "lands immediately for search and quotes without stealing search focus ($width, $theme, $motion)",
+const jumpViewports = [
+  { name: "mobile dark, reduced motion", width: 390, theme: "dark", motion: "reduce" },
+  { name: "desktop light, default motion", width: 1200, theme: "light", motion: "no-preference" },
+];
+it.each(jumpViewports)(
+  "quote and search jumps preserve search focus ($name)",
   async ({ width, theme, motion }) => {
-    await cdp().send("Emulation.setEmulatedMedia", {
-      features: [{ name: "prefers-reduced-motion", value: motion }],
+    await emulateMotion(motion);
+    const { scroll, receive, sock } = await boot([reply(18, "m3")], { width });
+    useTheme(theme);
+    const search = get<HTMLInputElement>(".search-bar input");
+    fireEvent.change(search, { target: { value: "keep the query" } });
+    fireEvent.click(get("#msg-m18 .forward-ref-icon"));
+    expect(document.activeElement).toBe(get("#msg-m3.message-highlight"));
+    expectInView(scroll, get("#msg-m3"));
+    expect(search.value).toBe("keep the query");
+    expect(sock.frames().filter(({ type }) => type === "load_messages")).toHaveLength(1);
+    fakeTimeouts();
+    advanceTimeouts(1000);
+    search.focus();
+    fireEvent.change(search, { target: { value: "needle" } });
+    receive({
+      type: "search_results",
+      query: "needle",
+      hits: [
+        {
+          workspaceId: "w",
+          workspaceName: title,
+          messageId: "m7",
+          timestamp: 1007,
+          snippet: "needle",
+        },
+      ],
     });
-    try {
-      const { scroll, receive, sock } = await boot([reply(18, "m3")], [ws], false, width);
-      document.documentElement.dataset.theme = theme;
-      const search = get<HTMLInputElement>(".search-bar input");
-      fireEvent.change(search, { target: { value: "keep the query" } });
-      fireEvent.click(get("#msg-m18 .forward-ref-icon"));
-      expect(document.activeElement).toBe(get("#msg-m3.message-highlight"));
-      expectInView(scroll, get("#msg-m3"));
-      expect(search.value).toBe("keep the query");
-      expect(sock.frames().filter(({ type }) => type === "load_messages")).toHaveLength(1);
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-      void act(() => vi.advanceTimersByTime(1000));
-      search.focus();
-      fireEvent.change(search, { target: { value: "needle" } });
-      receive({
-        type: "search_results",
-        query: "needle",
-        hits: [
-          {
-            workspaceId: "w",
-            workspaceName: title,
-            messageId: "m7",
-            timestamp: 1007,
-            snippet: "needle",
-          },
-        ],
-      });
-      fireEvent.click(get(".search-result-item"));
-      expect([...document.querySelectorAll(".message-highlight")]).toEqual([get("#msg-m7")]);
-      expect(document.activeElement).not.toBe(get("#msg-m7"));
-      expectInView(scroll, get("#msg-m7"));
-      void act(() => vi.advanceTimersByTime(1000));
-      expect(get("#msg-m7.message-highlight")).not.toBeNull();
-      fireEvent.click(get(".jump-latest"));
-      expect(gap(scroll)).toBeLessThanOrEqual(1);
-      expect(document.querySelector(".message-highlight")).toBeNull();
-    } finally {
-      await cdp().send("Emulation.setEmulatedMedia", { features: [] });
-    }
+    fireEvent.click(get(".search-result-item"));
+    expect([...document.querySelectorAll(".message-highlight")]).toEqual([get("#msg-m7")]);
+    expect(document.activeElement).not.toBe(get("#msg-m7"));
+    expectInView(scroll, get("#msg-m7"));
+    advanceTimeouts(1000);
+    expect(get("#msg-m7.message-highlight")).not.toBeNull();
+    fireEvent.click(get(".jump-latest"));
+    expect(gap(scroll)).toBeLessThanOrEqual(1);
+    expect(document.querySelector(".message-highlight")).toBeNull();
   },
 );
 
 it("pages back to a quote and recovers from a reference missing from history", async () => {
-  const { scroll, sock, receive } = await boot(
+  const { scroll, sock, historyPage } = await boot(
     [reply(18, "m-2"), reply(19, "deleted"), reply(20, "m3")],
-    [ws],
-    true,
+    { hasMore: true },
   );
   fireEvent.click(get("#msg-m18 .forward-ref"));
-  const first = turn(-1);
-  expect(sock.frames().at(-1)).toMatchObject({
-    type: "load_messages",
-    before: history[0].timestamp,
-  });
-  receive({
-    type: "workspace_messages",
-    before: history[0].timestamp,
-    messages: [first],
-    hasMore: true,
-  });
-  expect(sock.frames().at(-1)).toMatchObject({ type: "load_messages", before: first.timestamp });
-  receive({
-    type: "workspace_messages",
-    before: first.timestamp,
-    messages: [turn(-2)],
-    hasMore: true,
-  });
+  for (const [cursor, previous] of [
+    [history[0], turn(-1)],
+    [turn(-1), turn(-2)],
+  ]) {
+    expect(sock.frames().at(-1)).toMatchObject({ type: "load_messages", before: cursor.timestamp });
+    historyPage(ws.id, [previous], { before: cursor.timestamp, hasMore: true });
+  }
   await expect.poll(() => get("#msg-m-2").matches(".message-highlight")).toBe(true);
   await expect.poll(() => scroll.scrollTop).toBe(0);
   expectInView(scroll, get("#msg-m-2"));
@@ -377,55 +350,40 @@ it("pages back to a quote and recovers from a reference missing from history", a
   fireEvent.click(get("#msg-m19 .forward-ref"));
   move(scroll, 500);
   const anchor = get("#msg-m3");
-  const top = anchor.getBoundingClientRect().top;
-  receive({
-    type: "workspace_messages",
-    before: turn(-2).timestamp,
-    messages: [turn(-3)],
-    hasMore: false,
-  });
+  const top = box(anchor).top;
+  historyPage(ws.id, [turn(-3)], { before: turn(-2).timestamp, hasMore: false });
   await nextPaint();
   expect(get("#msg-m-3")).toBeTruthy();
-  expect(anchor.getBoundingClientRect().top).toBeCloseTo(top, 0);
+  expect(box(anchor).top).toBeCloseTo(top, 0);
   const sent = sock.frames().length;
   fireEvent.click(get("#msg-m19 .forward-ref"));
   expect(document.querySelector(".message-highlight")).toBeNull();
   expect(sock.frames()).toHaveLength(sent);
-  expect(anchor.getBoundingClientRect().top).toBeCloseTo(top, 0);
+  expect(box(anchor).top).toBeCloseTo(top, 0);
   fireEvent.click(get("#msg-m20 .forward-ref"));
   await expect.poll(() => get("#msg-m3").matches(".message-highlight")).toBe(true);
 });
 
 it("does not take focus or seek when a paged quote arrives after new reader input", async () => {
-  const { scroll, receive } = await boot([reply(18, "m-2")], [ws], true);
+  const { scroll, historyPage } = await boot([reply(18, "m-2")], { hasMore: true });
   move(scroll, 350);
   fireEvent.click(get("#msg-m18 .forward-ref"));
   fireEvent.wheel(scroll, { deltaY: -80 });
   move(scroll, 270);
-  const anchor = get("#msg-m3").getBoundingClientRect().top;
-  receive({
-    type: "workspace_messages",
-    before: history[0].timestamp,
-    messages: [turn(-2)],
-    hasMore: false,
-  });
+  const anchor = box("#msg-m3").top;
+  historyPage(ws.id, [turn(-2)], { before: history[0].timestamp, hasMore: false });
   expect(get("#msg-m-2")).toBeTruthy();
   expect(document.querySelector(".message-highlight")).toBeNull();
   expect(document.activeElement).not.toBe(get("#msg-m-2"));
-  expect(get("#msg-m3").getBoundingClientRect().top).toBeCloseTo(anchor, 0);
+  expect(box("#msg-m3").top).toBeCloseTo(anchor, 0);
 });
 
 it("keeps a quote from another workspace visible without paging unrelated history", async () => {
-  const { sock, receive } = await boot([], [ws, { ...ws, id: "other", name: "Other workspace" }]);
+  const { sock, historyPage } = await boot([], { workspaces: [ws, otherWorkspace] });
   fireEvent.click(get("#msg-m3 .btn-quote"));
   expect(get("button.quote-bar-content")).toBeTruthy();
-  chooseWorkspace("Other workspace");
-  receive({
-    type: "workspace_messages",
-    workspaceId: "other",
-    messages: [turn(100)],
-    hasMore: true,
-  });
+  chooseWorkspace(otherWorkspace.name);
+  historyPage(otherWorkspace.id, [turn(100)], { hasMore: true });
   const sent = sock.frames().length;
   const preview = get("div.quote-bar-content");
   expect(preview.textContent).toContain("Reply 3");
@@ -440,127 +398,117 @@ it("jumps from the composer preview and closes the quote without a second jump",
   const preview = get("button.quote-bar-content");
   const close = get("button.quote-bar-close");
   expect(preview.nextElementSibling).toBe(close);
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  fakeTimeouts();
   preview.focus();
   await userEvent.keyboard("{Enter}");
   expect(target.matches(".message-highlight")).toBe(true);
   expect(document.activeElement).toBe(target);
   expectInView(scroll, target);
   expect(get(".quote-bar-content")).toBe(preview);
-  void act(() => vi.advanceTimersByTime(2000));
+  advanceTimeouts(2000);
   expect(target.matches(".message-highlight")).toBe(false);
 
   move(scroll, scroll.scrollHeight);
   fireEvent.click(close);
-  void act(() => vi.advanceTimersByTime(100));
+  advanceTimeouts(100);
   expect(document.querySelector(".quote-bar")).toBeNull();
   expect(target.matches(".message-highlight")).toBe(false);
   expect(gap(scroll)).toBeLessThanOrEqual(1);
 });
 
-const centerY = (element: Element) => {
-  const box = element.getBoundingClientRect();
-  return box.top + box.height / 2;
-};
-
 function textCenterY(node: Node) {
-  const range = document.createRange();
-  range.selectNodeContents(node);
-  const boxes = [...range.getClientRects()].filter((box) => box.width > 0 && box.height > 0);
+  const boxes = [...contentsRange(node).getClientRects()].filter(
+    ({ width, height }) => width > 0 && height > 0,
+  );
   expect(boxes.length).toBeGreaterThan(0);
   return (
     (Math.min(...boxes.map((box) => box.top)) + Math.max(...boxes.map((box) => box.bottom))) / 2
   );
 }
 
+function expectAlignedCenter(element: HTMLElement, root: HTMLElement, label?: string) {
+  expect(Math.abs(centerY(box(element)) - centerY(box(root))), label).toBeLessThanOrEqual(0.75);
+}
+
 function expectQuoteCenters(root: HTMLElement, selectors: string[]) {
-  const center = centerY(root);
   for (const selector of selectors) {
     const element = root.querySelector<HTMLElement>(selector)!;
-    expect(Math.abs(centerY(element) - center), selector).toBeLessThanOrEqual(0.75);
-    expect(getComputedStyle(element).lineHeight, selector).toBe("16px");
+    expectAlignedCenter(element, root, selector);
+    expect(styleOf(element).lineHeight, selector).toBe("16px");
   }
 }
 
-it.each([390, 1200])("centers every quoted-strip mark at %ipx", async (width) => {
+function expectCenteredFlex(elements: HTMLElement[]) {
+  for (const element of elements) {
+    const style = styleOf(element);
+    expect(style, element.className).toMatchObject({ display: "flex", alignItems: "center" });
+  }
+}
+
+function expectTextCentered(node: Node, root: HTMLElement, label?: string) {
+  expect(Math.abs(textCenterY(node) - centerY(box(root))), label).toBeLessThanOrEqual(1);
+}
+
+function expectSingleLinePreview(preview: HTMLElement, clipped: boolean) {
+  if (clipped) expect(preview.scrollWidth).toBeGreaterThan(preview.clientWidth);
+  expect(box(preview).height).toBe(16);
+  expect(styleOf(preview)).toMatchObject({ textOverflow: "ellipsis", whiteSpace: "nowrap" });
+}
+
+const quoteWidths = [
+  { name: "mobile 390px", width: 390 },
+  { name: "desktop 1200px", width: 1200 },
+];
+it.each(quoteWidths)("centers every quoted-strip mark ($name)", async ({ width }) => {
   const quoted = reply(18, "m3");
   quoted.forwardRef!.preview = "A quoted preview that must still truncate. ".repeat(8);
-  await boot([quoted], [ws], false, width);
+  await boot([quoted], { width });
   fireEvent.click(get("#msg-m3 .btn-quote"));
 
   const forward = get("#msg-m18 .forward-ref");
-  expect(getComputedStyle(forward).lineHeight).toBe("16px");
-  expectQuoteCenters(forward, [".forward-ref-icon", ".forward-ref-agent", ".forward-ref-preview"]);
   const forwardAgent = get("#msg-m18 .forward-ref-agent");
-  expect(
-    Math.abs(centerY(get("#msg-m18 .agent-avatar")) - centerY(forwardAgent)),
-  ).toBeLessThanOrEqual(0.75);
-  for (const selector of [".forward-ref-icon", ".forward-ref-agent"]) {
-    const style = getComputedStyle(get(`#msg-m18 ${selector}`));
-    expect(style.display, selector).toBe("flex");
-    expect(style.alignItems, selector).toBe("center");
-  }
-  for (const selector of [".forward-ref-icon", ".forward-ref-preview"]) {
-    expect(
-      Math.abs(textCenterY(get(`#msg-m18 ${selector}`)) - centerY(forward)),
-    ).toBeLessThanOrEqual(1);
-  }
-  expect(
-    Math.abs(textCenterY(forwardAgent.lastChild!) - centerY(forward)),
-    "quoted author text",
-  ).toBeLessThanOrEqual(1);
+  const forwardIcon = get("#msg-m18 .forward-ref-icon");
   const forwardPreview = get("#msg-m18 .forward-ref-preview");
-  expect(forwardPreview.scrollWidth).toBeGreaterThan(forwardPreview.clientWidth);
-  expect(forwardPreview.getBoundingClientRect().height).toBe(16);
-  expect(getComputedStyle(forwardPreview).textOverflow).toBe("ellipsis");
-  expect(getComputedStyle(forwardPreview).whiteSpace).toBe("nowrap");
+  expect(styleOf(forward).lineHeight).toBe("16px");
+  expectQuoteCenters(forward, [".forward-ref-icon", ".forward-ref-agent", ".forward-ref-preview"]);
+  expectAlignedCenter(get("#msg-m18 .agent-avatar"), forwardAgent);
+  expectCenteredFlex([forwardIcon, forwardAgent]);
+  expectTextCentered(forwardIcon, forward);
+  expectTextCentered(forwardPreview, forward);
+  expectTextCentered(forwardAgent.lastChild!, forward, "quoted author text");
+  expectSingleLinePreview(forwardPreview, true);
 
   const bar = get(".quote-bar");
-  expect(getComputedStyle(bar).lineHeight).toBe("16px");
-  expectQuoteCenters(bar, [".quote-bar-content", ".quote-bar-close"]);
   const content = get(".quote-bar-content");
-  expectQuoteCenters(content, [".quote-bar-agent", ".quote-bar-preview"]);
+  const close = get(".quote-bar-close");
   const quoteAgent = get(".quote-bar-agent");
-  expect(
-    Math.abs(centerY(get(".quote-bar .agent-avatar")) - centerY(quoteAgent)),
-  ).toBeLessThanOrEqual(0.75);
-  for (const selector of [".quote-bar-agent", ".quote-bar-close"]) {
-    const style = getComputedStyle(get(selector));
-    expect(style.display, selector).toBe("flex");
-    expect(style.alignItems, selector).toBe("center");
-  }
-  expect(Math.abs(textCenterY(get(".quote-bar-close")) - centerY(bar))).toBeLessThanOrEqual(1);
-  expect(
-    Math.abs(textCenterY(quoteAgent.lastChild!) - centerY(content)),
-    "composer author text",
-  ).toBeLessThanOrEqual(1);
   const quotePreview = get(".quote-bar-preview");
-  expect(Math.abs(textCenterY(quotePreview) - centerY(content))).toBeLessThanOrEqual(1);
-  expect(quotePreview.getBoundingClientRect().height).toBe(16);
-  expect(getComputedStyle(quotePreview).textOverflow).toBe("ellipsis");
-  expect(getComputedStyle(quotePreview).whiteSpace).toBe("nowrap");
-  const previewLines = document.createRange();
-  previewLines.selectNodeContents(quotePreview);
-  expect(new Set([...previewLines.getClientRects()].map((box) => box.top)).size).toBe(1);
-  if (width === 390) expect(quotePreview.scrollWidth).toBeGreaterThan(quotePreview.clientWidth);
+  expect(styleOf(bar).lineHeight).toBe("16px");
+  expectQuoteCenters(bar, [".quote-bar-content", ".quote-bar-close"]);
+  expectQuoteCenters(content, [".quote-bar-agent", ".quote-bar-preview"]);
+  expectAlignedCenter(get(".quote-bar .agent-avatar"), quoteAgent);
+  expectCenteredFlex([quoteAgent, close]);
+  expectTextCentered(close, bar);
+  expectTextCentered(quoteAgent.lastChild!, content, "composer author text");
+  expectTextCentered(quotePreview, content);
+  expectSingleLinePreview(quotePreview, width === 390);
+  expect(
+    new Set([...contentsRange(quotePreview).getClientRects()].map((box) => box.top)).size,
+  ).toBe(1);
 });
 
-it.each([
-  { theme: "light", width: 1200, touch: false, motion: "no-preference" },
-  { theme: "dark", width: 1200, touch: false, motion: "no-preference" },
-  { theme: "light", width: 390, touch: true, motion: "no-preference" },
-  { theme: "dark", width: 390, touch: true, motion: "no-preference" },
-  { theme: "light", width: 1200, touch: false, motion: "reduce" },
-  { theme: "dark", width: 1200, touch: false, motion: "reduce" },
-])(
-  "separates the composer quote surface in $theme at $width px with $motion motion",
+const quoteSurfaces = [
+  { name: "desktop pointer", width: 1200, touch: false, motion: "no-preference" },
+  { name: "mobile touch", width: 390, touch: true, motion: "no-preference" },
+  { name: "desktop reduced motion", width: 1200, touch: false, motion: "reduce" },
+].flatMap((scenario) => themes.map((theme) => ({ ...scenario, theme })));
+it.each(quoteSurfaces)(
+  "keeps the quote surface distinct ($name, $theme)",
   async ({ theme, width, touch, motion }) => {
-    await cdp().send("Emulation.setEmulatedMedia", {
-      features: [{ name: "prefers-reduced-motion", value: motion }],
-    });
-    if (touch) await cdp().send("Emulation.setTouchEmulationEnabled", { enabled: true });
-    await boot([], [ws], false, width);
-    document.documentElement.dataset.theme = theme;
+    await emulateMotion(motion);
+    if (touch) await emulateTouch(true);
+    await boot([], { width });
+    useTheme(theme);
     expect(matchMedia("(hover: hover)").matches).toBe(!touch);
     fireEvent.click(get("#msg-m3 .btn-quote"));
     const dock = get(".input-area");
@@ -568,13 +516,13 @@ it.each([
     const content = get("button.quote-bar-content");
     const close = get("button.quote-bar-close");
     const controls = [get(".quote-bar-agent"), get(".quote-bar-preview"), close];
-    await page.elementLocator(get(".panel-header")).hover();
+    await hover(get(".panel-header"));
 
     const colors = () => ({
-      dock: getComputedStyle(dock).backgroundColor,
-      bar: getComputedStyle(bar).backgroundColor,
-      border: getComputedStyle(bar).borderTopColor,
-      content: getComputedStyle(content).backgroundColor,
+      dock: styleOf(dock).backgroundColor,
+      bar: styleOf(bar).backgroundColor,
+      border: styleOf(bar).borderTopColor,
+      content: styleOf(content).backgroundColor,
     });
     const expectReadableSurface = ({ dock, bar, border, content }: ReturnType<typeof colors>) => {
       expect(content).toBe("rgba(0, 0, 0, 0)");
@@ -582,66 +530,71 @@ it.each([
       expect(paintedContrast(border, [dock], { opaque: true })).toBeGreaterThan(1.1);
       for (const control of controls) {
         expect(
-          paintedContrast(getComputedStyle(control).color, [dock, bar, content], { opaque: true }),
+          paintedContrast(styleOf(control).color, [dock, bar, content], { opaque: true }),
           control.className,
         ).toBeGreaterThanOrEqual(4.5);
       }
     };
     const rest = colors();
-    expect(getComputedStyle(bar).borderTopWidth).toBe("1px");
-    expect(getComputedStyle(bar).borderLeftWidth).toBe("3px");
-    for (const duration of getComputedStyle(bar).transitionDuration.split(", "))
+    const barStyle = styleOf(bar);
+    expect(barStyle).toMatchObject({ borderTopWidth: "1px", borderLeftWidth: "3px" });
+    for (const duration of barStyle.transitionDuration.split(", "))
       expect(duration).toBe(motion === "reduce" ? "0s" : "0.12s");
     if (motion !== "reduce") {
-      expect(getComputedStyle(bar).transitionProperty).toContain("background-color");
-      expect(getComputedStyle(bar).transitionProperty).toContain("border-color");
+      expect(barStyle.transitionProperty).toContain("background-color");
+      expect(barStyle.transitionProperty).toContain("border-color");
     }
     expectReadableSurface(rest);
 
+    const expectVisibleFocus = (element: HTMLElement) => {
+      expect(document.activeElement).toBe(element);
+      expect(element.matches(":focus-visible")).toBe(true);
+    };
     content.focus();
     await userEvent.keyboard("{Tab}");
-    expect(document.activeElement).toBe(close);
-    expect(close.matches(":focus-visible")).toBe(true);
-    expect(getComputedStyle(close).outlineStyle).not.toBe("none");
-    expect(Number.parseFloat(getComputedStyle(close).outlineWidth)).toBeGreaterThan(0);
+    expectVisibleFocus(close);
+    expect(styleOf(close).outlineStyle).not.toBe("none");
+    expect(Number.parseFloat(styleOf(close).outlineWidth)).toBeGreaterThan(0);
     expectReadableSurface(colors());
     await userEvent.keyboard("{Shift>}{Tab}{/Shift}");
-    expect(document.activeElement).toBe(content);
-    expect(content.matches(":focus-visible")).toBe(true);
-    expect(getComputedStyle(content).outlineWidth).toBe("2px");
+    expectVisibleFocus(content);
+    expect(styleOf(content).outlineWidth).toBe("2px");
     expectReadableSurface(colors());
 
-    await page.elementLocator(content).hover();
+    await hover(content);
     if (touch) {
       expect(content.matches(":hover")).toBe(true);
       await nextPaint();
       expect(colors()).toEqual(rest);
       return;
     }
+    const settleQuoteTransition = async () => {
+      const animations = bar.getAnimations();
+      if (motion === "reduce") expect(animations).toEqual([]);
+      else await Promise.all(animations.map((animation) => animation.finished));
+    };
     await expect.poll(() => colors().bar).not.toBe(rest.bar);
-    if (motion === "reduce") expect(bar.getAnimations()).toEqual([]);
-    else await Promise.all(bar.getAnimations().map((animation) => animation.finished));
+    await settleQuoteTransition();
     const hovered = colors();
     expect(hovered.bar).not.toBe(rest.bar);
     expect(hovered.border).not.toBe(rest.border);
     expectReadableSurface(hovered);
 
-    await page.elementLocator(close).hover();
-    if (motion === "reduce") expect(bar.getAnimations()).toEqual([]);
-    else await Promise.all(bar.getAnimations().map((animation) => animation.finished));
+    await hover(close);
+    await settleQuoteTransition();
     expectReadableSurface(colors());
-    expect(getComputedStyle(close).color).toBe(getComputedStyle(get(".quote-bar-agent")).color);
+    expect(styleOf(close).color).toBe(styleOf(get(".quote-bar-agent")).color);
   },
 );
 
 it("fits the phone header and composer, and keeps the bottom in view while composing", async () => {
   const { scroll } = await boot();
-  const header = get(".panel-header-top").getBoundingClientRect();
+  const header = box(".panel-header-top");
   const heading = get(".panel-title");
-  const chip = get(".agents-chip").getBoundingClientRect();
-  const label = heading.getBoundingClientRect();
+  const chip = box(".agents-chip");
+  const label = box(heading);
   expect(heading.scrollWidth).toBeGreaterThan(heading.clientWidth);
-  expect(getComputedStyle(heading).textOverflow).toBe("ellipsis");
+  expect(styleOf(heading).textOverflow).toBe("ellipsis");
   expect(label.right).toBeLessThanOrEqual(chip.left);
   expect(label.top).toBeLessThan(chip.bottom);
   expect(label.bottom).toBeGreaterThan(chip.top);
@@ -650,8 +603,8 @@ it("fits the phone header and composer, and keeps the bottom in view while compo
   expect(input.placeholder).toBe("Message, or / for commands");
   fireEvent.change(input, { target: { value: "/", selectionStart: 1 } });
   const command = get(".command-item");
-  expect(get(".command-desc").getBoundingClientRect().top).toBeGreaterThanOrEqual(
-    command.querySelector(".command-name")!.getBoundingClientRect().bottom,
+  expect(box(".command-desc").top).toBeGreaterThanOrEqual(
+    box(command.querySelector(".command-name")!).bottom,
   );
   fireEvent.change(input, { target: { value: "" } });
   await nextPaint();
@@ -669,7 +622,7 @@ it("fits the phone header and composer, and keeps the bottom in view while compo
   scroll.style.overflowAnchor = "none";
   await nextPaint();
   const before = scroll.scrollTop;
-  input.style.height = `${parseFloat(getComputedStyle(input).height) + 1}px`;
+  input.style.height = `${parseFloat(styleOf(input).height) + 1}px`;
   expect(scroll.clientHeight).toBe(oldHeight - 1);
   await nextPaint();
   expect(scroll.scrollTop).toBe(before);
@@ -682,48 +635,39 @@ it("fits the phone header and composer, and keeps the bottom in view while compo
 });
 
 it.each(["no-preference", "reduce"])(
-  "opens the mobile drawer in place and shields a second tap (%s)",
+  "opens the drawer in place and shields a second tap (%s)",
   async (motion) => {
-    const session = cdp();
-    await session.send("Emulation.setEmulatedMedia", {
-      features: [{ name: "prefers-reduced-motion", value: motion }],
-    });
-    try {
-      const { scroll } = await boot([], [ws, { ...ws, id: "other", name: "Other workspace" }]);
-      move(scroll, 220);
-      const geometry = () => {
-        const { x, y, width, height } = scroll.getBoundingClientRect();
-        return [x, y, width, height, scroll.scrollTop];
-      };
-      const before = geometry();
-      fireEvent.click(get(".mobile-menu-btn"));
-      const sidebar = get(".sidebar-open");
-      expect(sidebar.getBoundingClientRect().left).toBe(0);
-      expect(getComputedStyle(sidebar).animationName).toBe(
-        motion === "reduce" ? "none" : "chrome-reveal",
-      );
-      expect(geometry()).toEqual(before);
-      await nextPaint();
-      expect(geometry()).toEqual(before);
-      const target = [...document.querySelectorAll<HTMLElement>(".task-item")].find((item) =>
-        item.textContent?.includes("Other workspace"),
-      )!;
-      const { x, y, width, height } = target.getBoundingClientRect();
-      fireEvent.click(target);
-      expect(sidebar.getBoundingClientRect().right).toBe(0);
-      const shield = get(".sidebar-overlay.closing");
-      expect(document.elementFromPoint(x + width / 2, y + height / 2)).toBe(shield);
-      fireEvent.click(shield);
-      expect(document.querySelector(".sidebar-open")).toBeNull();
-      await expect.poll(() => document.querySelector(".sidebar-overlay")).toBeNull();
-    } finally {
-      await session.send("Emulation.setEmulatedMedia", { features: [] });
-    }
+    await emulateMotion(motion);
+    const { scroll } = await boot([], { workspaces: [ws, otherWorkspace] });
+    move(scroll, 220);
+    const geometry = () => {
+      const { x, y, width, height } = box(scroll);
+      return [x, y, width, height, scroll.scrollTop];
+    };
+    const before = geometry();
+    openMobileSidebar();
+    const sidebar = get(".sidebar-open");
+    expect(box(sidebar).left).toBe(0);
+    expect(styleOf(sidebar).animationName).toBe(motion === "reduce" ? "none" : "chrome-reveal");
+    expect(geometry()).toEqual(before);
+    await nextPaint();
+    expect(geometry()).toEqual(before);
+    const target = workspaceRow(otherWorkspace.name);
+    const { x, y, width, height } = box(target);
+    fireEvent.click(target);
+    expect(box(sidebar).right).toBe(0);
+    const shield = get(".sidebar-overlay.closing");
+    expect(document.elementFromPoint(x + width / 2, y + height / 2)).toBe(shield);
+    fireEvent.click(shield);
+    expect(document.querySelector(".sidebar-open")).toBeNull();
+    await expect.poll(() => document.querySelector(".sidebar-overlay")).toBeNull();
   },
 );
 
 it("anchors a prepend that crosses into the windowed range after an earlier quote jump", async () => {
-  const { scroll, receive, sock } = await boot([turn(18), turn(19), reply(20, "m19")], [ws], true);
+  const { scroll, append, historyPage, sock } = await boot([turn(18), turn(19), reply(20, "m19")], {
+    hasMore: true,
+  });
   scroll.style.overflowAnchor = "none";
   fireEvent.click(get("#msg-m20 .forward-ref"));
   expect(document.activeElement?.id).toBe("msg-m19");
@@ -733,23 +677,14 @@ it("anchors a prepend that crosses into the windowed range after an earlier quot
     type: "load_messages",
     before: history[0].timestamp,
   });
-  const offset = () =>
-    get("#msg-m0").getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+  const offset = () => rowOffset(scroll, get("#msg-m0"));
   const before = offset();
-  receive({
-    type: "new_message",
-    message: turn(99, { content: "New content below\n\n".repeat(20) }),
-  });
+  append(turn(99, { content: "New content below\n\n".repeat(20) }));
   await nextPaint();
   expect(offset()).toBe(before);
   const older = Array.from({ length: 50 }, (_, i) => turn(i - 50));
   older.at(-1)!.content = `\`\`\`ts\nconst long = '${"abcdef".repeat(90)}';\n\`\`\``;
-  receive({
-    type: "workspace_messages",
-    before: history[0].timestamp,
-    messages: older,
-    hasMore: true,
-  });
+  historyPage(ws.id, older, { before: history[0].timestamp, hasMore: true });
   await nextPaint();
   expect(Math.abs(offset() - before)).toBeLessThanOrEqual(3);
   const code = get("#msg-m-1 pre");
@@ -762,15 +697,19 @@ it("anchors a prepend that crosses into the windowed range after an earlier quot
   expect(get("#msg-m-1").getAnimations({ subtree: true })).toEqual([]);
 });
 
-it.each([
-  { width: 1280, theme: "light" },
-  { width: 390, theme: "dark" },
-])(
-  "keeps a paged 350+ row reading stream bounded across reader interactions ($width, $theme)",
+const readingViewports = [
+  { name: "desktop 1280px, light", width: 1280, theme: "light" },
+  { name: "mobile 390px, dark", width: 390, theme: "dark" },
+];
+it.each(readingViewports)(
+  "bounds the paged 350+ row reading stream ($name)",
   async ({ width, theme }) => {
-    const other = { ...ws, id: "other", name: "Other workspace" };
-    const { scroll, sock, receive } = await mountTranscript([ws, other], width, 844);
-    document.documentElement.dataset.theme = theme;
+    const { scroll, sock, receive, historyPage } = await mountTranscript(
+      [ws, otherWorkspace],
+      width,
+      844,
+    );
+    useTheme(theme);
     scroll.style.overflowAnchor = "none";
     const summary = {
       kind: "tool_use",
@@ -805,14 +744,10 @@ it.each([
       const end =
         before === undefined ? messages.length : messages.findIndex((m) => m.timestamp === before);
       const start = Math.max(0, end - limit);
-      act(() =>
-        socket.receive({
-          type: "workspace_messages",
-          workspaceId: ws.id,
-          before: before ?? null,
-          messages: messages.slice(start, before === undefined ? end : end + 1),
-          hasMore: start > 0,
-        }),
+      socketReceiver(socket).historyPage(
+        ws.id,
+        messages.slice(start, before === undefined ? end : end + 1),
+        { before: before ?? null, hasMore: start > 0 },
       );
       await nextPaint();
       return messages[start];
@@ -869,29 +804,23 @@ it.each([
     expect(sock.frames()).toContainEqual(
       expect.objectContaining({ type: "load_message_details", messageId: "m160" }),
     );
-    const events = [
-      {
-        ...summary,
-        content: "**Bash**\n```bash\n" + "echo sample\n".repeat(50) + "```",
-        toolResult: "result",
-      },
-    ];
-    receive({ type: "message_details", messageId: "m160", events });
+    const content = "**Bash**\n```bash\n" + "echo sample\n".repeat(50) + "```";
+    const detail = { ...summary, content, toolResult: "result" };
+    receive({ type: "message_details", messageId: "m160", events: [detail] });
     await nextPaint();
     const expectAnchored = () => expect(Math.abs(y(anchor) - anchored)).toBeLessThanOrEqual(3);
     expectAnchored();
     const input = get<HTMLTextAreaElement>("textarea");
     const height = scroll.clientHeight;
-    const headerY = steps().getBoundingClientRect().top;
+    const headerY = box(steps()).top;
     fireEvent.change(input, { target: { value: "A longer draft\n".repeat(10) } });
     await expect.poll(() => scroll.clientHeight).toBeLessThan(height);
-    expect(steps().getBoundingClientRect().top).toBeCloseTo(headerY, 0);
+    expect(box(steps()).top).toBeCloseTo(headerY, 0);
     fireEvent.change(input, { target: { value: "" } });
     input.focus();
     const paragraph = get("#msg-m160 .message-content p");
     const selection = window.getSelection()!;
-    const range = document.createRange();
-    range.selectNodeContents(paragraph);
+    const range = contentsRange(paragraph);
     selection.removeAllRanges();
     selection.addRange(range);
     expect(scroll.contains(document.activeElement)).toBe(false);
@@ -936,13 +865,8 @@ it.each([
       expectAnchored();
     }
 
-    chooseWorkspace(other.name);
-    receive({
-      workspaceId: other.id,
-      type: "workspace_messages",
-      messages: [turn(600)],
-      hasMore: false,
-    });
+    chooseWorkspace(otherWorkspace.name);
+    historyPage(otherWorkspace.id, [turn(600)], { hasMore: false });
     expect(get(".messages")).toBe(scroll);
     const switchRequest = sock.frames().length;
     chooseWorkspace(ws.name);
@@ -952,20 +876,17 @@ it.each([
     fireEvent.change(input, { target: { value: "half a thought" } });
     input.setSelectionRange(4, 4);
 
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    fakeTimeouts();
     act(() => sock.drop());
-    act(() => {
-      vi.advanceTimersByTime(2_000);
-    });
+    advanceTimeouts(2_000);
     const next = FakeSocket.instances.at(-1)!;
     expect(next).not.toBe(sock);
-    connect(next, [ws, other]);
+    connect(next, [ws, otherWorkspace]);
     vi.useRealTimers();
     await servePage(next);
     expectAnchored();
     expect(get("textarea")).toBe(input);
-    expect(input.value).toBe("half a thought");
-    expect(input.selectionStart).toBe(4);
+    expect(input).toMatchObject({ value: "half a thought", selectionStart: 4 });
 
     await latest();
     await prepend(next);
@@ -990,7 +911,7 @@ it("heals the shell without moving a reader, then can settle the transcript at t
   healViewport(get(".app"), scroll);
   await nextPaint();
   expect(scroll.scrollTop).toBe(120);
-  expect(get(".app").getBoundingClientRect().height).toBe(window.innerHeight);
+  expect(box(".app").height).toBe(window.innerHeight);
   settleScroller(scroll, true);
   expect(gap(scroll)).toBe(1);
   await nextPaint();

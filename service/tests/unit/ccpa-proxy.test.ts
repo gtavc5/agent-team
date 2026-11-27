@@ -7,13 +7,7 @@ import { performance } from "node:perf_hooks";
 import { afterEach, expect, it, vi } from "vitest";
 import { startCcpaProxy, type CcpaProxyOptions } from "../../src/acp-proxy/proxy";
 
-function latch() {
-  let resolve!: () => void;
-  const promise = new Promise<void>((done) => {
-    resolve = done;
-  });
-  return { resolve, promise };
-}
+import { deferred } from "./helpers/async";
 
 const clean: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
@@ -61,16 +55,25 @@ async function setup(
   return { proxy, post, close, log: path.join(baseDir, ".agent-team/ccpa-proxy-metrics.jsonl") };
 }
 
+async function readBody(message: http.IncomingMessage) {
+  const chunks = [];
+  for await (const chunk of message) chunks.push(chunk);
+  return Buffer.concat(chunks).toString();
+}
+
+async function expectPostStatuses(post: () => Promise<Response>, statuses: number[]) {
+  for (const status of statuses) {
+    const response = await post();
+    expect(response.status).toBe(status);
+    await response.text();
+  }
+}
+
 it("retries exactly one pre-header reset, forwards the original request, and records only redacted metrics", async () => {
   const seen: { url: string | undefined; body: string; auth: string | undefined }[] = [];
   const { post, proxy, close, log } = await setup(async (req, res) => {
-    const chunks = [];
-    for await (const c of req) chunks.push(c);
-    seen.push({
-      url: req.url,
-      body: Buffer.concat(chunks).toString(),
-      auth: req.headers.authorization,
-    });
+    const body = await readBody(req);
+    seen.push({ url: req.url, body, auth: req.headers.authorization });
     if (seen.length === 1) req.socket.destroy();
     else res.end("secret-response");
   });
@@ -92,7 +95,7 @@ it("retries exactly one pre-header reset, forwards the original request, and rec
 }, 10000);
 
 it("forwards headers and SSE chunks before completion and cancels on client disconnect", async () => {
-  const cancelled = latch();
+  const cancelled = deferred();
   const { proxy } = await setup((_req, res) => {
     res.writeHead(200, { "content-type": "text/event-stream" });
     res.write("data: live\n\n");
@@ -177,7 +180,7 @@ it("isolates session routes, observes only model-specific exhaustion, and forwar
 
 it("never retries after response headers or bytes", async () => {
   let calls = 0;
-  const cut = latch();
+  const cut = deferred();
   const { post, close, log } = await setup(async (_req, res) => {
     calls++;
     res.write("incomplete");
@@ -219,11 +222,7 @@ it("clears partial failure budgets on success, then short-circuits repeated fail
     },
     { maxRetries: 0 },
   );
-  for (const status of [502, 200, 502, 502]) {
-    const r = await post();
-    expect(r.status).toBe(status);
-    await r.text();
-  }
+  await expectPostStatuses(post, [502, 200, 502, 502]);
   const start = performance.now();
   const r = await post();
   expect(r.status).toBe(503);
@@ -250,11 +249,7 @@ it("retains a prior failure when a retry outlasts the TTL, and admits traffic ag
       },
       { maxRetries: 0 },
     );
-    for (const expected of [502, 502, 503]) {
-      const r = await post();
-      expect(r.status).toBe(expected);
-      await r.text();
-    }
+    await expectPostStatuses(post, [502, 502, 503]);
     time += 180_001;
     expect(await (await post()).text()).toBe("ok");
     expect(calls).toBe(3);
@@ -286,8 +281,8 @@ it("charges a single long pre-header wait to the breaker without starting anothe
 });
 
 it("cancels before headers without retrying or charging the breaker", async () => {
-  const received = latch(),
-    cancelled = latch();
+  const received = deferred(),
+    cancelled = deferred();
   const { proxy, close, log } = await setup((_req, res) => {
     res.once("close", cancelled.resolve);
     received.resolve();
@@ -311,7 +306,7 @@ it("cancels before headers without retrying or charging the breaker", async () =
 });
 
 it("streams uploads over the retry cap before the client finishes sending", async () => {
-  const observed = latch();
+  const observed = deferred();
   let size = 0;
   const { proxy } = await setup(async (req, res) => {
     for await (const chunk of req as AsyncIterable<Buffer>) {
@@ -332,7 +327,5 @@ it("streams uploads over the retry cap before the client finishes sending", asyn
   for (let i = 0; i < 32; i++) if (!req.write(block)) await once(req, "drain");
   req.end();
   const [resp] = (await response) as [http.IncomingMessage];
-  const chunks = [];
-  for await (const c of resp) chunks.push(c);
-  expect(Buffer.concat(chunks).toString()).toBe(String(length));
+  expect(await readBody(resp)).toBe(String(length));
 });

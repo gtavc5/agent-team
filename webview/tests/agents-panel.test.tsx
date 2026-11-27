@@ -17,8 +17,30 @@ import type {
   Workspace,
 } from "../src/state/useServer";
 import { agentsActions, renderAgents } from "./helpers/agentsPanel";
-import { agent as makeAgent, workspace } from "./helpers/fixtures";
+import {
+  agent as makeAgent,
+  message,
+  newMessageFrame,
+  objective as makeObjective,
+  project as makeProject,
+  workspace,
+} from "./helpers/fixtures";
+import { receive } from "./helpers/stateTestKit";
 import { bootProjectApp, stubAppSocket } from "./helpers/projectApp";
+
+const model = (id: string, label: string, fields: Partial<ModelOption> = {}): ModelOption => ({
+  id,
+  label,
+  backend: "pi",
+  ...fields,
+});
+const unauthenticated: CodexAuthState = {
+  cliAvailable: true,
+  authenticated: false,
+  status: "unauthenticated",
+  accountType: null,
+  checkedAt: 1,
+};
 
 const NOW = Date.now();
 const agent = (id: string, over: Partial<AgentInfo> = {}) =>
@@ -33,25 +55,10 @@ const ws = (id: string, over: Partial<Workspace> = {}) =>
     lastMessageAt: NOW - 50_000,
     ...over,
   });
-const objective = (over: Partial<Objective>): Objective => ({
-  id: "core/modules",
-  area: "core",
-  title: "C++20 modules",
-  goal: "g",
-  status: "active",
-  priority: "normal",
-  dependsOn: [],
-  tasks: [],
-  decisions: [],
-  sessions: [],
-  updatedAt: NOW,
-  ...over,
-});
-const project: Project = {
-  id: "p1",
+const objective = (over: Partial<Objective>) =>
+  makeObjective("core/modules", { title: "C++20 modules", goal: "g", updatedAt: NOW, ...over });
+const project = makeProject("p1", {
   name: "clice",
-  root: "/repo",
-  leadWorkspaceId: "lead",
   createdAt: 0,
   objectives: [
     objective({
@@ -59,7 +66,7 @@ const project: Project = {
       tasks: [{ id: "t1", text: "scan imports", state: "doing", session: "w1" }],
     }),
   ],
-};
+});
 const lead = ws("lead", {
   name: "clice · lead",
   cwd: "/repo",
@@ -278,11 +285,11 @@ describe("the agents panel in the app", () => {
   beforeEach(stubAppSocket);
   afterEach(() => vi.unstubAllGlobals());
 
-  const opus = { id: "claude-opus-5-5", label: "Opus", backend: "pi" };
+  const opus = model("claude-opus-5-5", "Opus");
   const boot = (
     active = "lead",
     workspaces = [lead, w1, w2],
-    models: object[] = [opus],
+    models: ModelOption[] = [opus],
     codexAuth?: CodexAuthState,
   ) =>
     bootProjectApp(workspaces, [project], active, {
@@ -293,7 +300,21 @@ describe("the agents panel in the app", () => {
         hosts: {},
         ...(codexAuth ? { codexAuth } : {}),
       },
-    }).sock;
+    });
+
+  const openAgents = () => fireEvent.click(document.querySelector(".agents-chip")!);
+  const bootAgents = () => {
+    boot();
+    openAgents();
+  };
+  const sessionCard = (name: string) =>
+    document.querySelector<HTMLElement>(`[aria-label="${name}"]`)!;
+  const openAddAgent = () => {
+    openAgents();
+    const leadCard = sessionCard("clice · lead");
+    fireEvent.click(leadCard.querySelector(".ap-toggle")!);
+    fireEvent.click(within(leadCard).getByText("+ Agent"));
+  };
 
   it("opens from the header chip, which sums up the open session's agents", () => {
     boot("w1");
@@ -311,7 +332,7 @@ describe("the agents panel in the app", () => {
       projectLink: { projectId: "p1", role: "worker" as const, isolated: true },
     };
     boot("lead", [lead, isolated, w2]);
-    fireEvent.click(document.querySelector(".agents-chip")!);
+    openAgents();
     const tags = (selector: string) =>
       [...document.querySelectorAll(selector)].map((e) => [
         e.querySelector(".clip")!.textContent,
@@ -350,15 +371,13 @@ describe("the agents panel in the app", () => {
   });
 
   it("opens beside the chat, where floating would cut its lines", () => {
-    boot();
-    fireEvent.click(document.querySelector(".agents-chip")!);
+    bootAgents();
     expect(document.querySelector(".side-panel")!.className).toContain("docked");
     expect(localStorage.getItem("panelDock")).toBeNull();
   });
 
   it("names project sessions without the project's name, the lead once", () => {
-    boot();
-    fireEvent.click(document.querySelector(".agents-chip")!);
+    bootAgents();
     const names = [...document.querySelectorAll(".ap-session-name")].map((n) => n.textContent);
     expect(names).toContain("lead");
     expect(names.some((n) => n?.includes("clice"))).toBe(false);
@@ -367,16 +386,14 @@ describe("the agents panel in the app", () => {
   it("fits a width saved on a wider screen, leaving the chat its room", () => {
     localStorage.setItem("listPanelWidth", "5000");
     vi.stubGlobal("innerWidth", 1000);
-    boot();
-    fireEvent.click(document.querySelector(".agents-chip")!);
+    bootAgents();
     // 1000 - 260 (sidebar) - 44 (rail) - 360 (the chat's least).
     expect((document.querySelector(".side-panel") as HTMLElement).style.width).toBe("336px");
   });
 
   it("grows with the window until dragged, and goes back to that on a double-click", () => {
     vi.stubGlobal("innerWidth", 2560);
-    boot();
-    fireEvent.click(document.querySelector(".agents-chip")!);
+    bootAgents();
     const panel = () => document.querySelector(".side-panel") as HTMLElement;
     expect(panel().style.width).toBe("560px");
     expect(localStorage.getItem("listPanelWidth")).toBeNull();
@@ -411,8 +428,7 @@ describe("the agents panel in the app", () => {
   });
 
   it("maximises over the chat until closed", () => {
-    boot();
-    fireEvent.click(document.querySelector(".agents-chip")!);
+    bootAgents();
     fireEvent.click(document.querySelector(".side-panel-max")!);
     const panel = () => document.querySelector(".side-panel") as HTMLElement;
     expect(panel().className).toContain("maximized");
@@ -424,7 +440,7 @@ describe("the agents panel in the app", () => {
     expect(panel().className).not.toContain("maximized");
     fireEvent.click(document.querySelector(".side-panel-max")!);
     fireEvent.click(document.querySelector(".side-panel-close")!);
-    fireEvent.click(document.querySelector(".agents-chip")!);
+    openAgents();
     expect(panel().className).not.toContain("maximized");
   });
 
@@ -433,146 +449,89 @@ describe("the agents panel in the app", () => {
       "matchMedia",
       (q: string) => ({ matches: q.includes("(max-height: 500px)") }) as MediaQueryList,
     );
-    boot();
-    fireEvent.click(document.querySelector(".agents-chip")!);
+    bootAgents();
     fireEvent.click(document.querySelector('[aria-label="clice · lead"] .ap-session-name')!);
     expect(document.querySelector(".side-panel")).toBeNull();
   });
 
+  const usedContext = { tokens: 96_000, window: 1_000_000 };
+  const bootContextCard = (agent: AgentInfo) => {
+    const used = ws("w1", { name: "modules", projectLink: w1.projectLink, agents: [agent] });
+    const app = boot("w1", [lead, used, w2]);
+    openAgents();
+    return app;
+  };
+  const card = () => sessionCard("modules");
+  const foldContextCard = () => {
+    fireEvent.click(card().querySelector(".ap-toggle")!);
+    return card().querySelector(".ap-brief")!.textContent;
+  };
+
   for (const state of ["idle", "waiting"] as const) {
-    it(`clears stale context when agent_updated omits it (${state}), matching a fresh snapshot`, () => {
-      const baseAgent =
-        state === "waiting"
-          ? agent("kisara", {
-              state: "waiting",
-              busy: false,
-              backgroundTasks: [
-                { id: "bg-1", type: "bash", description: "sleep 10", since: NOW - 1000 },
-              ],
-              context: { tokens: 96_000, window: 1_000_000 },
-            })
-          : agent("kisara", { context: { tokens: 96_000, window: 1_000_000 } });
-      const clearedAgent = { ...baseAgent };
-      delete clearedAgent.context;
-      const used = ws("w1", {
-        name: "modules",
-        projectLink: { projectId: "p1", role: "worker" },
-        agents: [baseAgent],
+    it.each([
+      { update: "omits context", context: undefined, label: "" },
+      { update: "sets context to null", context: null, label: "ctx unknown" },
+    ])(`matches a fresh snapshot when agent_updated $update (${state})`, ({ context, label }) => {
+      const baseAgent = agent("kisara", {
+        context: usedContext,
+        ...(state === "waiting" && {
+          state,
+          busy: false,
+          backgroundTasks: [
+            { id: "bg-1", type: "bash", description: "sleep 10", since: NOW - 1000 },
+          ],
+        }),
       });
-      const sock = boot("w1", [lead, used, w2]);
-      fireEvent.click(document.querySelector(".agents-chip")!);
-      const card = () => document.querySelector('[aria-label="modules"]')!;
+      const updated = { ...baseAgent, context };
+      if (context === undefined) delete updated.context;
+      const live = bootContextCard(baseAgent);
       expect(card().textContent).toContain("96k / 1M");
 
       act(() => {
-        sock.receive({ type: "agent_updated", workspaceId: "w1", agent: clearedAgent });
-        sock.receive({
-          type: "new_message",
-          workspaceId: "w1",
-          message: {
-            id: "sys-1",
-            kind: "system",
-            agentId: "kisara",
-            content: "A **kisara** context cleared",
-            timestamp: NOW,
-            status: "done",
-          },
-        });
+        live.sock.receive({ type: "agent_updated", workspaceId: "w1", agent: updated });
+        if (context === undefined) {
+          live.sock.receive(
+            newMessageFrame(
+              "w1",
+              message("sys-1", {
+                kind: "system",
+                agentId: "kisara",
+                content: "A **kisara** context cleared",
+                timestamp: NOW,
+              }),
+            ),
+          );
+        }
       });
 
-      expect(card().querySelector(".ap-context")).toBeNull();
+      const expectClearedContext = () => {
+        const contextLine = card().querySelector(".ap-context");
+        if (context === undefined) {
+          expect(contextLine).toBeNull();
+          expect(card().textContent).not.toContain("ctx unknown");
+        } else {
+          expect(contextLine!.textContent).toBe(label);
+        }
+      };
+      expectClearedContext();
       expect(card().textContent).not.toContain("96k / 1M");
-      expect(card().textContent).not.toContain("ctx unknown");
-      fireEvent.click(card().querySelector(".ap-toggle")!);
-      const liveBrief = card().querySelector(".ap-brief")!.textContent;
-      if (state === "idle") expect(card().querySelector(".ap-brief-meta")!.textContent).toBe("");
+      const liveBrief = foldContextCard();
+      if (state === "idle") expect(card().querySelector(".ap-brief-meta")!.textContent).toBe(label);
       else expect(liveBrief).toContain("waiting on background work");
 
-      const freshUsed = ws("w1", {
-        name: "modules",
-        projectLink: { projectId: "p1", role: "worker" },
-        agents: [clearedAgent],
-      });
-      document.body.innerHTML = "";
-      boot("w1", [lead, freshUsed, w2]);
-      fireEvent.click(document.querySelector(".agents-chip")!);
-      expect(card().querySelector(".ap-context")).toBeNull();
-      expect(card().textContent).not.toContain("ctx unknown");
-      fireEvent.click(card().querySelector(".ap-toggle")!);
-      expect(card().querySelector(".ap-brief")!.textContent).toBe(liveBrief);
-    });
-  }
-
-  for (const state of ["idle", "waiting"] as const) {
-    it(`shows unknown for agent_updated with context: null (${state}), matching a fresh snapshot`, () => {
-      const baseAgent =
-        state === "waiting"
-          ? agent("kisara", {
-              state: "waiting",
-              busy: false,
-              backgroundTasks: [
-                { id: "bg-1", type: "bash", description: "sleep 10", since: NOW - 1000 },
-              ],
-              context: { tokens: 96_000, window: 1_000_000 },
-            })
-          : agent("kisara", { context: { tokens: 96_000, window: 1_000_000 } });
-      const used = ws("w1", {
-        name: "modules",
-        projectLink: { projectId: "p1", role: "worker" },
-        agents: [baseAgent],
-      });
-      const sock = boot("w1", [lead, used, w2]);
-      fireEvent.click(document.querySelector(".agents-chip")!);
-      const card = () => document.querySelector('[aria-label="modules"]')!;
-      expect(card().textContent).toContain("96k / 1M");
-
-      act(() => {
-        sock.receive({
-          type: "agent_updated",
-          workspaceId: "w1",
-          agent: { ...baseAgent, context: null },
-        });
-      });
-
-      expect(card().querySelector(".ap-context")!.textContent).toBe("ctx unknown");
-      expect(card().textContent).not.toContain("96k / 1M");
-      // Folded overview brief also matches the fresh snapshot.
-      fireEvent.click(card().querySelector(".ap-toggle")!);
-      const liveBrief = card().querySelector(".ap-brief")!.textContent;
-      if (state === "idle")
-        expect(card().querySelector(".ap-brief-meta")!.textContent).toBe("ctx unknown");
-      else expect(liveBrief).toContain("waiting on background work");
-
-      // Fresh snapshot from init renders the exact same cleared state.
-      const freshUsed = ws("w1", {
-        name: "modules",
-        projectLink: { projectId: "p1", role: "worker" },
-        agents: [{ ...baseAgent, context: null }],
-      });
-      document.body.innerHTML = "";
-      boot("w1", [lead, freshUsed, w2]);
-      fireEvent.click(document.querySelector(".agents-chip")!);
-      expect(card().querySelector(".ap-context")!.textContent).toBe("ctx unknown");
-      fireEvent.click(card().querySelector(".ap-toggle")!);
-      expect(card().querySelector(".ap-brief")!.textContent).toBe(liveBrief);
+      live.unmount();
+      bootContextCard(updated);
+      expectClearedContext();
+      expect(foldContextCard()).toBe(liveBrief);
     });
   }
 
   it("hides unloaded context on archive and accepts the restored agent snapshot", () => {
     const baseAgent = agent("kisara", { context: null });
-    const used = ws("w1", {
-      name: "modules",
-      projectLink: { projectId: "p1", role: "worker" },
-      agents: [baseAgent],
-    });
-    const sock = boot("w1", [lead, used, w2]);
-    fireEvent.click(document.querySelector(".agents-chip")!);
-    const card = () => document.querySelector('[aria-label="modules"]')!;
+    const { sock } = bootContextCard(baseAgent);
     expect(card().querySelector(".ap-context")!.textContent).toBe("ctx unknown");
 
-    act(() =>
-      sock.receive({ type: "workspace_archived", workspaceId: "w1", archivedAt: NOW + 1000 }),
-    );
+    receive(sock, { type: "workspace_archived", workspaceId: "w1", archivedAt: NOW + 1000 });
     expect(card().querySelector(".ap-context")).toBeNull();
     expect(card().textContent).not.toContain("ctx unknown");
 
@@ -581,23 +540,20 @@ describe("the agents panel in the app", () => {
       sock.receive({
         type: "agent_updated",
         workspaceId: "w1",
-        agent: { ...baseAgent, context: { tokens: 96_000, window: 1_000_000 } },
+        agent: { ...baseAgent, context: usedContext },
       });
     });
     expect(card().querySelector(".ap-context")!.textContent).toBe("96k / 1M");
   });
 
   it("ignores legacy account updates and offers no account control", () => {
-    const sock = boot(
+    const { sock } = boot(
       "lead",
       [lead, w1, w2],
-      [opus, { id: "cursor/composer-2.5", label: "Composer 2.5", backend: "pi" }],
+      [opus, model("cursor/composer-2.5", "Composer 2.5")],
     );
     act(() => sock.receive({ type: "config_update", accounts: ["work"], defaultAccount: null }));
-    fireEvent.click(document.querySelector(".agents-chip")!);
-    fireEvent.click(document.querySelector('[aria-label="clice · lead"] .ap-toggle')!);
-    const leadCard = within(document.querySelector('[aria-label="clice · lead"]') as HTMLElement);
-    fireEvent.click(leadCard.getByText("+ Agent"));
+    openAddAgent();
     const fields = () =>
       [...document.querySelectorAll(".dialog-field > span")].map((e) => e.textContent);
     expect(fields()).not.toContain("Account");
@@ -611,19 +567,10 @@ describe("the agents panel in the app", () => {
   });
 
   it("gates unauthenticated Codex models, preserves Pi openai-codex models, and unlocks live on recheck", () => {
-    const piCodex = { id: "openai-codex/gpt-5.4", label: "GPT-5.4", backend: "pi" };
-    const nativeCodex = { id: "gpt-6-astra", label: "GPT-6 Astra", backend: "codex" };
-    const sock = boot("lead", [lead, w1, w2], [opus, piCodex, nativeCodex], {
-      cliAvailable: true,
-      authenticated: false,
-      status: "unauthenticated",
-      accountType: null,
-      checkedAt: 1,
-    });
-    fireEvent.click(document.querySelector(".agents-chip")!);
-    fireEvent.click(document.querySelector('[aria-label="clice · lead"] .ap-toggle')!);
-    const leadCard = within(document.querySelector('[aria-label="clice · lead"]') as HTMLElement);
-    fireEvent.click(leadCard.getByText("+ Agent"));
+    const piCodex = model("openai-codex/gpt-5.4", "GPT-5.4");
+    const nativeCodex = model("gpt-6-astra", "GPT-6 Astra", { backend: "codex" });
+    const { sock } = boot("lead", [lead, w1, w2], [opus, piCodex, nativeCodex], unauthenticated);
+    openAddAgent();
 
     const select = document.querySelector<HTMLSelectElement>("#add-agent-model")!;
     const optionValues = [...select.options].map((o) => o.value);
@@ -716,59 +663,37 @@ describe("the summary of a workspace on its own", () => {
 describe("switching an agent's model and effort", () => {
   const five = ["low", "medium", "high", "xhigh", "max"];
   const models = [
-    { id: "claude-opus-5-5", label: "Opus 5.5", backend: "pi" as const, effortLevels: five },
-    { id: "claude-fable-5-1", label: "Fable 5.1", backend: "pi" as const, effortLevels: five },
-    {
-      id: "gpt-6-astra",
-      label: "GPT-6 Astra",
-      backend: "codex" as const,
+    model("claude-opus-5-5", "Opus 5.5", { effortLevels: five }),
+    model("claude-fable-5-1", "Fable 5.1", { effortLevels: five }),
+    model("gpt-6-astra", "GPT-6 Astra", {
+      backend: "codex",
       effortLevels: ["low", "high"],
       defaultEffort: "high",
-    },
-    { id: "gpt-5.6-sol", label: "GPT-5.6 Sol", backend: "codex" as const, effortLevels: ["low"] },
-    { id: "cursor/composer-2.5", label: "Composer", backend: "pi" as const, effortLevels: [] },
-    {
-      id: "agy/gemini-4-carbon",
-      label: "Gemini 4 Carbon",
-      backend: "pi" as const,
-      effortLevels: ["low", "medium", "high"],
-    },
-    {
-      id: "agy/gemini-3.8-flash",
-      label: "Gemini 3.8 Flash",
-      backend: "pi" as const,
-      effortLevels: ["low", "medium", "high"],
-    },
+    }),
+    model("gpt-5.6-sol", "GPT-5.6 Sol", { backend: "codex", effortLevels: ["low"] }),
+    model("cursor/composer-2.5", "Composer", { effortLevels: [] }),
+    model("agy/gemini-4-carbon", "Gemini 4 Carbon", { effortLevels: ["low", "medium", "high"] }),
+    model("agy/gemini-3.8-flash", "Gemini 3.8 Flash", { effortLevels: ["low", "medium", "high"] }),
   ];
-  const render1 = (a: AgentInfo, connected = true, available: ModelOption[] = models) => {
-    const onSetModel = vi.fn();
-    const onSetEffort = vi.fn();
-    const utils = renderAgents([ws("s", { agents: [a] })], {
-      connected,
-      models: available,
-      actions: agentsActions({ onSetModel, onSetEffort }),
-    });
-    return { ...utils, onSetModel, onSetEffort };
-  };
-  const options = (el: Element | null) =>
-    [...(el as HTMLSelectElement).options].map((o) => o.textContent);
+  const renderModelAgent = (agent: AgentInfo, connected = true, available = models) =>
+    renderAgents([ws("s", { agents: [agent] })], { connected, models: available });
+  const modelSelect = (root: ParentNode) =>
+    root.querySelector<HTMLSelectElement>(".ap-model:not(.ap-effort)")!;
+  const effortSelect = (root: ParentNode) => root.querySelector<HTMLSelectElement>(".ap-effort");
+  const options = (el: HTMLSelectElement) => [...el.options].map((o) => o.textContent);
 
   it("offers both backends when the server says the session is empty", () => {
-    const { container, onSetModel } = render1(
-      agent("a", {
-        model: "claude-opus-5-5",
-        canSwitchBackend: true,
-      }),
-    );
+    const emptyAgent = agent("a", { model: "claude-opus-5-5", canSwitchBackend: true });
+    const { container, actions } = renderModelAgent(emptyAgent);
     const select = container.querySelector(".ap-model") as HTMLSelectElement;
     expect([...select.options].map((o) => o.value)).toEqual(models.map((m) => m.id));
     fireEvent.change(select, { target: { value: "gpt-6-astra" } });
-    expect(onSetModel).toHaveBeenCalledWith("s", "a", "gpt-6-astra");
+    expect(actions.onSetModel).toHaveBeenCalledWith("s", "a", "gpt-6-astra");
   });
 
   it("moves a Pi conversation between provider models, one the list lacks first", () => {
-    const { container, onSetModel } = render1(agent("g", { model: "agy/gemini-4-argon" }));
-    const select = container.querySelector(".ap-model:not(.ap-effort)") as HTMLSelectElement;
+    const { container, actions } = renderModelAgent(agent("g", { model: "agy/gemini-4-argon" }));
+    const select = modelSelect(container);
     expect([...select.options].map((o) => o.value)).toEqual([
       "agy/gemini-4-argon",
       "claude-opus-5-5",
@@ -778,128 +703,111 @@ describe("switching an agent's model and effort", () => {
       "agy/gemini-3.8-flash",
     ]);
     fireEvent.change(select, { target: { value: "agy/gemini-3.8-flash" } });
-    expect(onSetModel).toHaveBeenCalledWith("s", "g", "agy/gemini-3.8-flash");
+    expect(actions.onSetModel).toHaveBeenCalledWith("s", "g", "agy/gemini-3.8-flash");
   });
 
   it("moves a Codex thread between Codex models, and offers nothing while offline", () => {
-    const { container, onSetModel } = render1(agent("c", { model: "gpt-6-astra" }));
-    const select = container.querySelector(".ap-model:not(.ap-effort)")!;
+    const { container, actions } = renderModelAgent(agent("c", { model: "gpt-6-astra" }));
+    const select = modelSelect(container);
     expect(options(select)).toEqual(["gpt 6 astra", "gpt 5.6 sol"]);
     fireEvent.change(select, { target: { value: "gpt-5.6-sol" } });
-    expect(onSetModel).toHaveBeenCalledWith("s", "c", "gpt-5.6-sol");
+    expect(actions.onSetModel).toHaveBeenCalledWith("s", "c", "gpt-5.6-sol");
     expect(
-      render1(agent("a", { model: "claude-opus-5-5" }), false).container.querySelector(".ap-model"),
+      renderModelAgent(agent("a", { model: "claude-opus-5-5" }), false).container.querySelector(
+        ".ap-model",
+      ),
     ).toBeNull();
   });
 
   it("offers the model's effort levels, its default while none is set", () => {
-    const fresh = render1(agent("c", { model: "gpt-6-astra", effortLevels: ["low", "high"] }));
-    const select = fresh.container.querySelector(".ap-effort")!;
+    const fresh = renderModelAgent(
+      agent("c", { model: "gpt-6-astra", effortLevels: ["low", "high"] }),
+    );
+    const select = effortSelect(fresh.container)!;
     expect(options(select)).toEqual(["default (high)", "low", "high"]);
     fireEvent.change(select, { target: { value: "low" } });
-    expect(fresh.onSetEffort).toHaveBeenCalledWith("s", "c", "low");
+    expect(fresh.actions.onSetEffort).toHaveBeenCalledWith("s", "c", "low");
     fresh.unmount();
 
-    const set = render1(
+    const set = renderModelAgent(
       agent("a", { model: "claude-opus-5-5", effort: "max", effortLevels: five }),
     );
-    expect(options(set.container.querySelector(".ap-effort"))).toEqual(five);
-    expect((set.container.querySelector(".ap-effort") as HTMLSelectElement).value).toBe("max");
+    expect(options(effortSelect(set.container)!)).toEqual(five);
+    expect(effortSelect(set.container)!.value).toBe("max");
     set.unmount();
 
     // A level its model's list has since lost still shows as it is.
-    const lost = render1(
+    const lost = renderModelAgent(
       agent("c", { model: "gpt-6-astra", effort: "xhigh", effortLevels: ["low", "high"] }),
     );
-    const kept = lost.container.querySelector(".ap-effort") as HTMLSelectElement;
+    const kept = effortSelect(lost.container)!;
     expect(options(kept)).toEqual(["xhigh", "low", "high"]);
     expect(kept.value).toBe("xhigh");
     lost.unmount();
 
     // A model with no levels, or no connection: the effort as text, if any.
-    const none = render1(agent("k", { model: "cursor/composer-2.5", effortLevels: [] }));
-    expect(none.container.querySelector(".ap-effort")).toBeNull();
-    const off = render1(agent("k", { model: "cursor/composer-2.5", effortLevels: ["off"] }));
-    expect(off.container.querySelector(".ap-effort")).toBeNull();
+    const none = renderModelAgent(agent("k", { model: "cursor/composer-2.5", effortLevels: [] }));
+    expect(effortSelect(none.container)).toBeNull();
+    const offOnly = agent("k", { model: "cursor/composer-2.5", effortLevels: ["off"] });
+    const off = renderModelAgent(offOnly);
+    expect(effortSelect(off.container)).toBeNull();
     none.unmount();
-    const offline = render1(
+    const offline = renderModelAgent(
       agent("a", { model: "claude-opus-5-5", effort: "max", effortLevels: five }),
       false,
     );
-    expect(offline.container.querySelector(".ap-effort")).toBeNull();
+    expect(effortSelect(offline.container)).toBeNull();
     expect(offline.container.querySelector(".ap-meta")!.textContent).toContain(" · max");
   });
 
   it("shortens provider prefixes locally and disambiguates colliding model labels while submitting full IDs", () => {
     const colliding = [
-      {
-        id: "anthropic/claude-opus-4-6",
-        label: "Opus 4.6",
-        backend: "pi" as const,
+      model("anthropic/claude-opus-4-6", "Opus 4.6", {
         effortLevels: ["low", "high"],
         defaultEffort: "high",
-      },
-      {
-        id: "github-copilot/claude-opus-4-6",
-        label: "Opus 4.6",
-        backend: "pi" as const,
-        effortLevels: ["low", "high"],
-      },
-      {
-        id: "claude-haiku-4-5-20251001",
-        label: "Haiku 4.5",
-        backend: "pi" as const,
-        effortLevels: ["low"],
-      },
-      {
-        id: "claude-haiku-4-5-20260115",
-        label: "Haiku 4.5",
-        backend: "pi" as const,
-        effortLevels: ["low"],
-      },
-      {
-        id: "google-antigravity/gemini-3.8-flash",
-        label: "Gemini 3.8 Flash",
-        backend: "pi" as const,
-        effortLevels: ["low"],
-      },
+      }),
+      model("github-copilot/claude-opus-4-6", "Opus 4.6", { effortLevels: ["low", "high"] }),
+      model("claude-haiku-4-5-20251001", "Haiku 4.5", { effortLevels: ["low"] }),
+      model("claude-haiku-4-5-20260115", "Haiku 4.5", { effortLevels: ["low"] }),
+      model("google-antigravity/gemini-3.8-flash", "Gemini 3.8 Flash", { effortLevels: ["low"] }),
     ];
-    const { container, onSetModel } = render1(
+    const { container, actions } = renderModelAgent(
       agent("a", { model: colliding[0].id, effortLevels: ["low", "high"] }),
       true,
       colliding,
     );
-    const modelSelect = container.querySelector(".ap-model:not(.ap-effort)") as HTMLSelectElement;
-    expect([...modelSelect.options].map((o) => o.value)).toEqual([
+    const select = modelSelect(container);
+    expect([...select.options].map((o) => o.value)).toEqual([
       "anthropic/claude-opus-4-6",
       "github-copilot/claude-opus-4-6",
       "claude-haiku-4-5-20251001",
       "claude-haiku-4-5-20260115",
       "google-antigravity/gemini-3.8-flash",
     ]);
-    expect([...modelSelect.options].map((o) => o.textContent)).toEqual([
+    expect([...select.options].map((o) => o.textContent)).toEqual([
       "opus 4.6 (anthropic)",
       "opus 4.6 (github-copilot)",
       "haiku 4.5 (20251001)",
       "haiku 4.5 (20260115)",
       "gemini 3.8 flash",
     ]);
-    fireEvent.change(modelSelect, { target: { value: "github-copilot/claude-opus-4-6" } });
-    expect(onSetModel).toHaveBeenCalledWith("s", "a", "github-copilot/claude-opus-4-6");
-    fireEvent.change(modelSelect, { target: { value: "claude-haiku-4-5-20260115" } });
-    expect(onSetModel).toHaveBeenCalledWith("s", "a", "claude-haiku-4-5-20260115");
+    fireEvent.change(select, { target: { value: "github-copilot/claude-opus-4-6" } });
+    expect(actions.onSetModel).toHaveBeenCalledWith("s", "a", "github-copilot/claude-opus-4-6");
+    fireEvent.change(select, { target: { value: "claude-haiku-4-5-20260115" } });
+    expect(actions.onSetModel).toHaveBeenCalledWith("s", "a", "claude-haiku-4-5-20260115");
   });
 
   it("handles mixed provider+date collisions, undated vs dated pairs, and single-model effort rows", () => {
     const mixed = [
-      { id: "anthropic/claude-haiku-4-5-20251001", label: "Haiku", backend: "pi" as const },
-      { id: "anthropic/claude-haiku-4-5-20260115", label: "Haiku", backend: "pi" as const },
-      { id: "bedrock/claude-haiku-4-5-20251001", label: "Haiku", backend: "pi" as const },
-      { id: "claude-opus-4-6", label: "Opus", backend: "pi" as const },
-      { id: "claude-opus-4-6-20251001", label: "Opus", backend: "pi" as const },
+      model("anthropic/claude-haiku-4-5-20251001", "Haiku"),
+      model("anthropic/claude-haiku-4-5-20260115", "Haiku"),
+      model("bedrock/claude-haiku-4-5-20251001", "Haiku"),
+      model("claude-opus-4-6", "Opus"),
+      model("claude-opus-4-6-20251001", "Opus"),
     ];
-    const { container, unmount } = render1(agent("a", { model: mixed[0].id }), true, mixed);
-    const select = container.querySelector(".ap-model:not(.ap-effort)") as HTMLSelectElement;
+    const candidate = agent("a", { model: mixed[0].id });
+    const { container, unmount } = renderModelAgent(candidate, true, mixed);
+    const select = modelSelect(container);
     expect([...select.options].map((o) => o.textContent)).toEqual([
       "haiku 4.5 (anthropic, 20251001)",
       "haiku 4.5 (anthropic, 20260115)",
@@ -913,14 +821,16 @@ describe("switching an agent's model and effort", () => {
   it("keeps model and effort independently visible when only one is switchable", () => {
     const id = "anthropic/claude-opus-5-5";
     const effortLevels = ["low", "high"];
-    const single = render1(agent("a", { model: id, effort: "high", effortLevels }), true, [
+    const single = renderModelAgent(agent("a", { model: id, effort: "high", effortLevels }), true, [
       { id, label: "Opus 5.5", backend: "pi", effortLevels },
     ]);
     expect(single.container.querySelector(".ap-meta-model")!.textContent).toBe("opus 5.5");
-    expect(single.container.querySelector(".ap-effort")).not.toBeNull();
+    expect(effortSelect(single.container)).not.toBeNull();
     single.unmount();
 
-    const modelOnly = render1(agent("a", { model: "cursor/composer-2.5", effort: "high" }));
+    const modelOnly = renderModelAgent(
+      agent("a", { model: "cursor/composer-2.5", effort: "high" }),
+    );
     expect(modelOnly.container.querySelector(".ap-meta-effort")!.textContent).toBe(" · high");
   });
 
@@ -928,27 +838,24 @@ describe("switching an agent's model and effort", () => {
     const onSetModel = vi.fn();
     const onOpenCodexSetup = vi.fn();
     const mixedModels: ModelOption[] = [
-      { id: "claude-opus-5-5", label: "Opus 5.5", backend: "pi" },
-      { id: "openai-codex/gpt-5.4", label: "GPT-5.4", backend: "pi" },
-      { id: "gpt-6-astra", label: "GPT-6 Astra", backend: "codex" },
-      { id: "gpt-5.6-sol", label: "GPT-5.6 Sol", backend: "codex" },
+      model("claude-opus-5-5", "Opus 5.5"),
+      model("openai-codex/gpt-5.4", "GPT-5.4"),
+      model("gpt-6-astra", "GPT-6 Astra", { backend: "codex" }),
+      model("gpt-5.6-sol", "GPT-5.6 Sol", { backend: "codex" }),
     ];
-    const unauth: CodexAuthState = {
-      cliAvailable: true,
-      authenticated: false,
-      status: "unauthenticated",
-      accountType: null,
-      checkedAt: 1,
-    };
-    const baseActions = agentsActions({ onSetModel });
+    const actions = agentsActions({ onSetModel });
+    const renderEmpty = (id: string, agentId: string, model: string, models: ModelOption[]) =>
+      renderAgents([ws(id, { agents: [agent(agentId, { model, canSwitchBackend: true })] })], {
+        models,
+        codexAuth: unauthenticated,
+        onOpenCodexSetup,
+        actions,
+      });
 
     // Empty session with backend switching enabled hides native codex models, keeps Pi openai-codex/*,
     // shows italic Codex (not signed in) entry, and invokes onOpenCodexSetup instead of onSetModel.
-    const empty = renderAgents(
-      [ws("s", { agents: [agent("a", { model: "claude-opus-5-5", canSwitchBackend: true })] })],
-      { models: mixedModels, codexAuth: unauth, onOpenCodexSetup, actions: baseActions },
-    );
-    const select = empty.container.querySelector(".ap-model:not(.ap-effort)") as HTMLSelectElement;
+    const empty = renderEmpty("s", "a", "claude-opus-5-5", mixedModels);
+    const select = modelSelect(empty.container);
     expect([...select.options].map((o) => o.value)).toEqual([
       "claude-opus-5-5",
       "openai-codex/gpt-5.4",
@@ -961,22 +868,11 @@ describe("switching an agent's model and effort", () => {
     empty.unmount();
 
     // Even when only 1 Pi model exists, an empty session with unauthenticated Codex still exposes the setup entry.
-    const singlePi = renderAgents(
-      [
-        ws("s2", {
-          agents: [agent("b", { model: "openai-codex/gpt-5.4", canSwitchBackend: true })],
-        }),
-      ],
-      {
-        models: [mixedModels[1], mixedModels[2]],
-        codexAuth: unauth,
-        onOpenCodexSetup,
-        actions: baseActions,
-      },
-    );
-    const singleSelect = singlePi.container.querySelector(
-      ".ap-model:not(.ap-effort)",
-    ) as HTMLSelectElement;
+    const singlePi = renderEmpty("s2", "b", "openai-codex/gpt-5.4", [
+      mixedModels[1],
+      mixedModels[2],
+    ]);
+    const singleSelect = modelSelect(singlePi.container);
     expect(singleSelect).not.toBeNull();
     expect([...singleSelect.options].map((o) => o.value)).toEqual([
       "openai-codex/gpt-5.4",

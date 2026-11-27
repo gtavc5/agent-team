@@ -7,7 +7,7 @@ import { syncAcp } from "../../src/usage/sync";
 import { queryUsage } from "../usage-fixtures";
 import { withLedger } from "../../src/usage/ledger";
 import { journey, overview } from "../../src/usage/queries";
-import { discoverAcpUsageSources, readAcpUsage } from "../../src/usage/acp";
+import { type AcpUsageRow, discoverAcpUsageSources, readAcpUsage } from "../../src/usage/acp";
 
 const piId = "00000000-0000-0000-0000-000000000001";
 const otherPi = "00000000-0000-0000-0000-000000000002";
@@ -129,6 +129,29 @@ describe("discoverAcpUsageSources", () => {
 });
 
 describe("readAcpUsage", () => {
+  function page(
+    nextAfterIdx: number,
+    rows: Partial<AcpUsageRow>[],
+    { skippedRows = 0, hasMore = false } = {},
+  ) {
+    return { status: "ok", rows, nextAfterIdx, hasMore, skippedRows };
+  }
+  function counters(
+    idx: number,
+    timestampMs: number,
+    tokens: Partial<Omit<AcpUsageRow, "idx" | "modelId" | "timestampMs">>,
+  ) {
+    return {
+      idx,
+      modelId: model,
+      timestampMs,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      ...tokens,
+    };
+  }
   it("reopens the same unpriced observations after syncing both native databases twice", () => {
     const base = join(home, ".yaat");
     const sessions = join(base, "pi-sessions", "ws-sample");
@@ -220,23 +243,9 @@ describe("readAcpUsage", () => {
       ],
     ]);
     const before = readFileSync(path);
-    expect(readAcpUsage(source())).toEqual({
-      status: "ok",
-      rows: [
-        {
-          idx: 1,
-          modelId: model,
-          timestampMs: 1795572937358,
-          inputTokens: 75065,
-          outputTokens: 323,
-          cacheWriteTokens: 0,
-          cacheReadTokens: 0,
-        },
-      ],
-      nextAfterIdx: 1,
-      hasMore: false,
-      skippedRows: 0,
-    });
+    expect(readAcpUsage(source())).toEqual(
+      page(1, [counters(1, 1795572937358, { inputTokens: 75065, outputTokens: 323 })]),
+    );
     expect(readFileSync(path).equals(before)).toBe(true);
   });
 
@@ -255,23 +264,15 @@ describe("readAcpUsage", () => {
         ),
       ],
     ]);
-    expect(readAcpUsage(source(otherPi), { afterIdx: 69 })).toEqual({
-      status: "ok",
-      rows: [
-        {
-          idx: 70,
-          modelId: model,
-          timestampMs: 1795578754153,
+    expect(readAcpUsage(source(otherPi), { afterIdx: 69 })).toEqual(
+      page(70, [
+        counters(70, 1795578754153, {
           inputTokens: 23325,
           outputTokens: 207,
-          cacheWriteTokens: 0,
           cacheReadTokens: 143166,
-        },
-      ],
-      nextAfterIdx: 70,
-      hasMore: false,
-      skippedRows: 0,
-    });
+        }),
+      ]),
+    );
   });
 
   it("pages from idx zero, advancing over malformed, mismatched, or oversized rows", () => {
@@ -284,37 +285,11 @@ describe("readAcpUsage", () => {
       [10, metadata(2, 0, scalar(2, 4))],
     ]);
     const binding = source();
-    expect(readAcpUsage(binding, { limit: 5 })).toEqual({
-      status: "ok",
-      rows: [
-        {
-          idx: 0,
-          modelId: model,
-          timestampMs: 1000,
-          inputTokens: 0,
-          outputTokens: 0,
-          cacheWriteTokens: 27,
-          cacheReadTokens: 0,
-        },
-      ],
-      nextAfterIdx: 8,
-      hasMore: true,
-      skippedRows: 4,
-    });
-    expect(readAcpUsage(binding, { afterIdx: 8, limit: 1 })).toMatchObject({
-      status: "ok",
-      rows: [{ idx: 10 }],
-      nextAfterIdx: 10,
-      hasMore: false,
-      skippedRows: 0,
-    });
-    expect(readAcpUsage(binding, { afterIdx: 10 })).toEqual({
-      status: "ok",
-      rows: [],
-      nextAfterIdx: 10,
-      hasMore: false,
-      skippedRows: 0,
-    });
+    expect(readAcpUsage(binding, { limit: 5 })).toEqual(
+      page(8, [counters(0, 1000, { cacheWriteTokens: 27 })], { skippedRows: 4, hasMore: true }),
+    );
+    expect(readAcpUsage(binding, { afterIdx: 8, limit: 1 })).toMatchObject(page(10, [{ idx: 10 }]));
+    expect(readAcpUsage(binding, { afterIdx: 10 })).toEqual(page(10, []));
   });
 
   it("reports redacted errors without opening missing, symlinked, or invalid databases", () => {

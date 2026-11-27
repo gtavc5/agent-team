@@ -1,3 +1,4 @@
+import type { ComponentProps } from "react";
 import { cleanup, fireEvent, render, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { page, cdp, userEvent } from "vitest/browser";
@@ -17,7 +18,7 @@ import "../../src/fonts/sarasa-mono-sc/regular/result.css";
 import "../../src/fonts/sarasa-mono-sc/bold/result.css";
 import "../../src/fonts/sarasa-mono-sc/italic/result.css";
 import "../../src/fonts/sarasa-mono-sc/bold-italic/result.css";
-import type { Message } from "../../src/state/useServer";
+import type { Message, StreamEvent } from "../../src/state/useServer";
 import { boardProps } from "../helpers/board";
 import { paintedContrast } from "../helpers/contrast";
 import {
@@ -26,80 +27,113 @@ import {
   objective as makeObjective,
   project as makeProject,
 } from "../helpers/fixtures";
+import {
+  expectEllipsis,
+  expectNoHorizontalOverflow,
+  get,
+  lines,
+  rect,
+  reducedMotion,
+  style,
+  textRange,
+  themedWidths,
+  traceCard,
+  Transcript,
+  renderTranscript,
+  resolveColor,
+  subagentEvent,
+} from "../helpers/transcriptBrowserKit";
 import "../../src/styles.css";
 
 afterEach(cleanup);
-const get = (root: ParentNode, selector: string) => root.querySelector<HTMLElement>(selector)!;
-const rect = (el: Element) => el.getBoundingClientRect();
 const long = "A very long title that has to share a row with the other controls ".repeat(10).trim();
 const path = `/repo/${"very-long-directory/".repeat(20)}module.ts`;
 const no = () => {};
 const agent = makeAgent("a", { name: "Alice" });
 const message = makeMessage("m", { content: "The tests passed." });
 
-function lines(el: HTMLElement) {
-  const range = document.createRange();
-  range.selectNodeContents(el);
-  return new Set([...range.getClientRects()].map((r) => r.top)).size;
+type MessageRowProps = Partial<Omit<ComponentProps<typeof MessageItem>, "msg">>;
+
+function messageRow(fields?: Partial<Message>, props?: MessageRowProps) {
+  return (
+    <MessageItem key={fields?.id} msg={{ ...message, ...fields }} agents={[agent]} {...props} />
+  );
 }
 
-it.each([320, 1200])(
-  "fits subagent execution fields at %ipx without exposing trace details",
-  async (width) => {
-    await page.viewport(width, 720);
-    const model = "provider/" + "long-model-identifier-".repeat(12);
-    const { container } = render(
-      <div className="messages">
-        <SubAgentItem
-          ev={{
-            kind: "subagent_start",
-            content: "",
-            subagent: {
-              taskId: "obs",
-              description: "Reviewer",
-              model,
-              effort: "high",
-              status: "completed",
-              durationMs: 3000,
-              lastTool: "Read",
-              eventCount: 100,
-            },
-          }}
-        />
-      </div>,
-    );
-    const header = get(container, ".subagent-header");
-    const compactModel = "long model identifier ".repeat(12);
-    expect(header.textContent).toBe(`▸✓Reviewer${compactModel}high3s`);
-    for (const selector of [
-      ".subagent-desc",
-      ".subagent-model",
-      ".subagent-effort",
-      ".subagent-time",
-      ".subagent-status-icon",
-    ]) {
-      const field = get(header, selector);
-      expect(rect(field).width).toBeGreaterThan(0);
-      expect(rect(field).right).toBeLessThanOrEqual(rect(header).right + 0.5);
-    }
-    expect(header.scrollWidth).toBeLessThanOrEqual(header.clientWidth + 1);
-    const modelField = get(header, ".subagent-model");
-    expect(modelField.scrollWidth).toBeGreaterThan(modelField.clientWidth);
-    expect(modelField.title).toBe(model);
-  },
+function userMessage(fields: Partial<Message>): Message {
+  return { ...message, kind: "user", agentId: null, ...fields };
+}
+
+function toolUse(content: string, fields?: Partial<StreamEvent>): StreamEvent {
+  return { kind: "tool_use", content, ...fields };
+}
+
+const toolRow = (content: string, fields?: Partial<StreamEvent>) => (
+  <EventItem ev={toolUse(content, fields)} />
 );
+
+function expectStepFooterHeight(footer: HTMLElement, width: number) {
+  const { height } = rect(footer);
+  expect(height).toBeGreaterThanOrEqual(width === 390 ? 44 : 26);
+  if (width === 1200) expect(height).toBeLessThan(44);
+}
+
+function expectCenteredControl(control: HTMLElement, content: Element) {
+  const button = rect(control);
+  const body = rect(content);
+  const midpoint = ({ left, width }: DOMRect) => left + width / 2;
+  expect(Math.abs(midpoint(button) - midpoint(body))).toBeLessThanOrEqual(1);
+  expect(button.left).toBeGreaterThanOrEqual(body.left - 1);
+  expect(button.right).toBeLessThanOrEqual(body.right + 1);
+}
+
+function stepTrace(...events: NonNullable<Message["events"]>) {
+  return <StepGroup group={{ step: 0, events }} />;
+}
+
+function thinkingSteps(count: number, content: string) {
+  return stepTrace(...Array.from({ length: count }, () => ({ kind: "thinking", content })));
+}
+
+it.each([320, 1200])("fits subagent fields without trace details at %ipx", async (width) => {
+  await page.viewport(width, 720);
+  const model = "provider/" + "long-model-identifier-".repeat(12);
+  const { container } = renderTranscript(
+    traceCard({
+      taskId: "obs",
+      description: "Reviewer",
+      model,
+      effort: "high",
+      status: "completed",
+      durationMs: 3000,
+      lastTool: "Read",
+      eventCount: 100,
+    }),
+  );
+  const header = get(container, ".subagent-header");
+  const compactModel = "long model identifier ".repeat(12);
+  expect(header.textContent).toBe(`▸✓Reviewer${compactModel}high3s`);
+  for (const selector of [
+    ".subagent-desc",
+    ".subagent-model",
+    ".subagent-effort",
+    ".subagent-time",
+    ".subagent-status-icon",
+  ]) {
+    const field = get(header, selector);
+    expect(rect(field).width).toBeGreaterThan(0);
+    expect(rect(field).right).toBeLessThanOrEqual(rect(header).right + 0.5);
+  }
+  expectNoHorizontalOverflow(header, 1);
+  const modelField = get(header, ".subagent-model");
+  expect(modelField.scrollWidth).toBeGreaterThan(modelField.clientWidth);
+  expect(modelField.title).toBe(model);
+});
 
 it("keeps the native toggle leading and Cancel trailing in a running subagent header", async () => {
   await page.viewport(1200, 720);
   const { container } = render(
-    <SubAgentItem
-      ev={{
-        kind: "subagent_start",
-        content: "",
-        subagent: { taskId: "running", description: "Reviewer", status: "running" },
-      }}
-      onCancel={no}
-    />,
+    traceCard({ taskId: "running", description: "Reviewer", status: "running" }, no),
   );
   const header = get(container, ".subagent-header");
   const cancel = get(header, ".btn-cancel-subagent");
@@ -109,47 +143,58 @@ it("keeps the native toggle leading and Cancel trailing in a running subagent he
   expect(rect(cancel).right).toBeCloseTo(rect(header).right);
 });
 
-it.each([390, 1200])(
-  "collapsing the %ipx step trace from the bottom restores its off-screen header",
-  async (width) => {
-    await page.viewport(width, width === 390 ? 844 : 720);
-    const { container } = render(
-      <div className="messages" style={{ height: 360, overflowAnchor: "none" }}>
-        <div style={{ flex: "none", height: 210 }} />
-        <StepGroup
-          group={{
-            step: 0,
-            events: Array.from({ length: 50 }, () => ({
-              kind: "thinking",
-              content: "Thinking about the next step.",
-            })),
-          }}
-        />
-        <div style={{ flex: "none", height: 2000 }} />
-      </div>,
-    );
-    const scroller = get(container, ".messages");
-    const header = get(container, ".step-header");
-    const toggle = get(header, "button");
-    fireEvent.click(toggle);
-    const footer = within(get(container, ".trace-collapse-footer")).getByRole("button", {
-      name: "Collapse steps",
-    });
-    expect(rect(footer).height).toBeGreaterThanOrEqual(width === 390 ? 44 : 26);
-    if (width === 1200) expect(rect(footer).height).toBeLessThan(44);
-    expect(rect(footer).width).toBeCloseTo(rect(footer.parentElement!).width, 1);
-    expect(scroller.scrollWidth).toBeLessThanOrEqual(scroller.clientWidth + 1);
-    scroller.scrollTop += rect(footer).bottom - rect(scroller).bottom + 16;
-    expect(rect(footer).top).toBeGreaterThan(rect(scroller).top);
-    expect(rect(footer).bottom).toBeLessThan(rect(scroller).bottom);
+it.each([
+  { interaction: "click", width: 390, height: 844 },
+  { interaction: "click", width: 1200, height: 720 },
+  { interaction: "keyboard with normal scroll anchoring", width: 320, height: 720 },
+])("restores the off-screen step header on $interaction at $width px", async (scenario) => {
+  const { interaction, width, height } = scenario;
+  await page.viewport(width, height);
+  const keyboard = interaction !== "click";
+  const { container } = render(
+    <Transcript style={keyboard ? { height: 340 } : { height: 360, overflowAnchor: "none" }}>
+      <div style={{ flex: "none", height: keyboard ? 500 : 210 }} />
+      {keyboard
+        ? thinkingSteps(24, "A long trace paragraph.")
+        : thinkingSteps(50, "Thinking about the next step.")}
+      {!keyboard && <div style={{ flex: "none", height: 2000 }} />}
+    </Transcript>,
+  );
+  const scroller = get(container, ".messages");
+  const header = get(container, ".step-header");
+  const toggle = get(header, "button");
+  for (let i = 0; i < (keyboard ? 2 : 1); i++) {
+    if (keyboard) await page.getByRole("button", { name: "Expand steps" }).click();
+    else fireEvent.click(toggle);
+    const footer = keyboard
+      ? get(container, ".trace-collapse")
+      : within(get(container, ".trace-collapse-footer")).getByRole("button", {
+          name: "Collapse steps",
+        });
+    if (keyboard) {
+      footer.focus();
+    } else {
+      expectStepFooterHeight(footer, width);
+      expect(rect(footer).width).toBeCloseTo(rect(footer.parentElement!).width, 1);
+      expectNoHorizontalOverflow(scroller, 1);
+      scroller.scrollTop += rect(footer).bottom - rect(scroller).bottom + 16;
+      expect(rect(footer).top).toBeGreaterThan(rect(scroller).top);
+      expect(rect(footer).bottom).toBeLessThan(rect(scroller).bottom);
+    }
     expect(rect(header).bottom).toBeLessThan(rect(scroller).top);
-    fireEvent.click(footer);
-    expect(footer.isConnected).toBe(false);
+    if (keyboard) {
+      await userEvent.keyboard("{Enter}");
+      expect(document.activeElement).toBe(toggle);
+      expect(rect(header).bottom).toBeLessThanOrEqual(rect(scroller).bottom + 1);
+    } else {
+      fireEvent.click(footer);
+      expect(footer.isConnected).toBe(false);
+      expect(rect(header).bottom).toBeLessThan(rect(scroller).bottom);
+    }
     expect(toggle.getAttribute("aria-expanded")).toBe("false");
     expect(rect(header).top).toBeGreaterThanOrEqual(rect(scroller).top - 1);
-    expect(rect(header).bottom).toBeLessThan(rect(scroller).bottom);
-  },
-);
+  }
+});
 
 it.each([
   [390, 844],
@@ -158,21 +203,10 @@ it.each([
   "keeps empty thinking static and the expanded footer proportional at %ipx",
   async (width, height) => {
     await page.viewport(width, height);
-    const since = Date.now();
+    const liveThinkingSince = Date.now();
+    const streaming = { content: "", events: [], status: "streaming" as const, liveThinkingSince };
     const view = (liveThinking: string) => (
-      <div className="messages">
-        <MessageItem
-          msg={{
-            ...message,
-            content: "",
-            events: [],
-            status: "streaming",
-            liveThinking,
-            liveThinkingSince: since,
-          }}
-          agents={[agent]}
-        />
-      </div>
+      <Transcript>{messageRow({ ...streaming, liveThinking })}</Transcript>
     );
     const { container, rerender } = render(view(""));
     await document.fonts.ready;
@@ -181,9 +215,9 @@ it.each([
     const status = get(header, ".chip-live");
     const headerHeight = rect(header).height;
     const statusLeft = rect(status).left;
-    expect(container.querySelector(".trace-header-toggle")).toBeNull();
-    expect(container.querySelector(".events-list")).toBeNull();
-    expect(container.querySelector(".trace-collapse")).toBeNull();
+    for (const selector of [".trace-header-toggle", ".events-list", ".trace-collapse"]) {
+      expect(container.querySelector(selector), selector).toBeNull();
+    }
 
     rerender(view("Reasoning through the trace layout."));
     expect(get(container, ".step-group")).toBe(box);
@@ -195,87 +229,51 @@ it.each([
     const footer = get(container, ".trace-collapse");
     const footerBar = get(container, ".trace-collapse-footer");
     const events = get(container, ".events-list");
-    expect(rect(footer).height).toBeGreaterThanOrEqual(width === 390 ? 44 : 26);
-    if (width === 1200) expect(rect(footer).height).toBeLessThan(44);
-    expect(Number.parseFloat(getComputedStyle(footer).fontSize)).toBe(width === 390 ? 12 : 11);
-    const reference = document.createElement("span");
-    container.append(reference);
-    reference.style.color = "var(--text-secondary)";
-    expect(getComputedStyle(footer).color).toBe(getComputedStyle(reference).color);
+    expectStepFooterHeight(footer, width);
+    expect(Number.parseFloat(style(footer).fontSize)).toBe(width === 390 ? 12 : 11);
+    expect(style(footer).color).toBe(resolveColor(container, "var(--text-secondary)"));
     if (width === 1200) {
       await page.elementLocator(footer).hover();
-      reference.style.color = "var(--text-primary)";
-      expect(getComputedStyle(footer).color).toBe(getComputedStyle(reference).color);
+      expect(style(footer).color).toBe(resolveColor(container, "var(--text-primary)"));
     }
     expect(rect(footerBar).width).toBeCloseTo(rect(events).width, 1);
     expect(rect(footer).width).toBeCloseTo(rect(footerBar).width, 1);
     expect(rect(footer).left).toBeGreaterThanOrEqual(rect(footerBar).left - 0.5);
     expect(rect(footer).right).toBeLessThanOrEqual(rect(footerBar).right + 0.5);
-    expect(container.scrollWidth).toBeLessThanOrEqual(container.clientWidth + 1);
+    expectNoHorizontalOverflow(container, 1);
     expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(width);
   },
 );
 
-it("restores keyboard focus and keeps the last collapsed card in view with normal scroll anchoring", async () => {
-  await page.viewport(320, 720);
-  const { container } = render(
-    <div className="messages" style={{ height: 340 }}>
+it.each([390, 1200])("refocuses the result toggle on repeated collapse at %ipx", async (width) => {
+  await page.viewport(width, 720);
+  const { container, getByRole } = render(
+    <Transcript style={{ height: 340, overflowAnchor: "none" }}>
       <div style={{ flex: "none", height: 500 }} />
-      <StepGroup
-        group={{
-          step: 0,
-          events: Array.from({ length: 24 }, () => ({
-            kind: "thinking",
-            content: "A long trace paragraph.",
-          })),
+      <EventItem
+        ev={{
+          kind: "tool_result",
+          content: "Trace paragraph.\n\n".repeat(90),
+          isMarkdown: true,
         }}
       />
-    </div>,
+      <div style={{ flex: "none", height: 600 }} />
+    </Transcript>,
   );
   const scroller = get(container, ".messages");
-  const header = get(container, ".step-header");
-  const toggle = get(header, "button");
+  const toggle = get(container, ".btn-diff");
   for (let i = 0; i < 2; i++) {
-    await page.getByRole("button", { name: "Expand steps" }).click();
-    const footer = get(container, ".trace-collapse");
+    fireEvent.click(toggle);
+    const footer = getByRole("button", { name: "Hide result" });
     footer.focus();
-    expect(rect(header).bottom).toBeLessThan(rect(scroller).top);
-    await userEvent.keyboard("{Enter}");
-    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(rect(toggle).bottom).toBeLessThan(rect(scroller).top);
+    fireEvent.click(footer);
     expect(document.activeElement).toBe(toggle);
-    expect(rect(header).top).toBeGreaterThanOrEqual(rect(scroller).top - 1);
-    expect(rect(header).bottom).toBeLessThanOrEqual(rect(scroller).bottom + 1);
+    expect(footer.isConnected).toBe(false);
+    expect(rect(toggle).top).toBeGreaterThanOrEqual(rect(scroller).top - 1);
+    expect(rect(toggle).bottom).toBeLessThanOrEqual(rect(scroller).bottom);
   }
 });
-
-it.each([390, 1200])(
-  "returns focus to the tool result toggle on successive bottom collapses at %ipx",
-  async (width) => {
-    await page.viewport(width, 720);
-    const { container, getByRole } = render(
-      <div className="messages" style={{ height: 340, overflowAnchor: "none" }}>
-        <div style={{ flex: "none", height: 500 }} />
-        <EventItem
-          ev={{ kind: "tool_result", content: "Trace paragraph.\n\n".repeat(90), isMarkdown: true }}
-        />
-        <div style={{ flex: "none", height: 600 }} />
-      </div>,
-    );
-    const scroller = get(container, ".messages");
-    const toggle = get(container, ".btn-diff");
-    for (let i = 0; i < 2; i++) {
-      fireEvent.click(toggle);
-      const footer = getByRole("button", { name: "Hide result" });
-      footer.focus();
-      expect(rect(toggle).bottom).toBeLessThan(rect(scroller).top);
-      fireEvent.click(footer);
-      expect(document.activeElement).toBe(toggle);
-      expect(footer.isConnected).toBe(false);
-      expect(rect(toggle).top).toBeGreaterThanOrEqual(rect(scroller).top - 1);
-      expect(rect(toggle).bottom).toBeLessThanOrEqual(rect(scroller).bottom);
-    }
-  },
-);
 
 it.each([
   { theme: "light", width: 1200 },
@@ -286,64 +284,54 @@ it.each([
   await cdp().send("Emulation.setTouchEmulationEnabled", { enabled: touch });
   document.documentElement.dataset.theme = theme;
   try {
+    const tool = toolUse("**Bash** `pwd`", {
+      toolName: "Bash",
+      toolResult: "The current directory is `/repo`.",
+      toolResultIsMarkdown: true,
+    });
+    const review = subagentEvent("subagent_done", {
+      taskId: "review",
+      description: "Review",
+      status: "completed",
+    });
     const { container, getByRole } = render(
-      <div className="messages" style={{ height: 400 }}>
+      <Transcript style={{ height: 400 }}>
         <div style={{ flex: "none", height: 40 }} />
-        <StepGroup
-          group={{
-            step: 0,
-            events: [
-              {
-                kind: "tool_use",
-                toolName: "Bash",
-                content: "**Bash** `pwd`",
-                toolResult: "The current directory is `/repo`.",
-                toolResultIsMarkdown: true,
-              },
-            ],
-          }}
-        />
-        <SubAgentItem
-          ev={{
-            kind: "subagent_done",
-            content: "",
-            subagent: { taskId: "review", description: "Review", status: "completed" },
-          }}
-        />
+        {stepTrace(tool)}
+        <SubAgentItem ev={review} />
         <div style={{ flex: "none", height: 600 }} />
-      </div>,
+      </Transcript>,
     );
     await document.fonts.ready;
-    const stepToggle = getByRole("button", { name: "Expand steps" });
-    const subagentToggle = getByRole("button", { name: "Expand subagent: Review" });
-    fireEvent.click(stepToggle);
-    fireEvent.click(subagentToggle);
-    const resultToggle = getByRole("button", { name: /^Result ·/ });
+    const button = (name: string | RegExp) => getByRole("button", { name });
+    const outerScopes = [
+      { open: "Expand steps", close: "Collapse steps", selector: ".events-list" },
+      {
+        open: "Expand subagent: Review",
+        close: "Collapse subagent",
+        selector: ".subagent-details",
+      },
+    ].map(({ open, close, selector }) => {
+      const toggle = button(open);
+      fireEvent.click(toggle);
+      const body = get(container, selector);
+      const bar = get(body, ":scope > .trace-collapse-footer");
+      const footer = within(bar).getByRole("button", { name: close });
+      return { bar, body, toggle, footer };
+    });
+    const resultToggle = button(/^Result ·/);
     fireEvent.click(resultToggle);
-    const inner = getByRole("button", { name: "Hide result" });
+    const inner = button("Hide result");
     const result = get(container, ".event-result");
-    const events = get(container, ".events-list");
-    const details = get(container, ".subagent-details");
-    const stepBar = get(events, ":scope > .trace-collapse-footer");
-    const subagentBar = get(details, ":scope > .trace-collapse-footer");
-    const steps = within(stepBar).getByRole("button", { name: "Collapse steps" });
-    const subagent = within(subagentBar).getByRole("button", { name: "Collapse subagent" });
 
     expect(inner.previousElementSibling).toBe(result);
     expect(result.parentElement!.querySelector(".trace-collapse-footer")).toBeNull();
-    expect(getComputedStyle(inner).borderTopWidth).toBe("0px");
-    const innerCenter = rect(inner).left + rect(inner).width / 2;
-    const resultCenter = rect(result).left + rect(result).width / 2;
-    expect(Math.abs(innerCenter - resultCenter)).toBeLessThanOrEqual(1);
-    expect(rect(inner).left).toBeGreaterThanOrEqual(rect(result).left - 1);
-    expect(rect(inner).right).toBeLessThanOrEqual(rect(result).right + 1);
+    expect(style(inner).borderTopWidth).toBe("0px");
+    expectCenteredControl(inner, result);
     expect(rect(inner).width).toBeLessThan(rect(result).width / 2);
     expect(rect(inner).height).toBeGreaterThanOrEqual(touch ? 36 : 24);
-    for (const [bar, footer, body] of [
-      [stepBar, steps, events],
-      [subagentBar, subagent, details],
-    ]) {
-      expect(getComputedStyle(bar).borderTopWidth).toBe("1px");
+    for (const { bar, footer, body } of outerScopes) {
+      expect(style(bar).borderTopWidth).toBe("1px");
       expect(rect(bar).width).toBe(rect(body).width);
       expect(rect(footer).width).toBe(rect(bar).width);
       expect(rect(footer).height).toBeGreaterThanOrEqual(touch ? 44 : 28);
@@ -352,33 +340,30 @@ it.each([
     const canvas = document.createElement("canvas");
     canvas.width = canvas.height = 1;
     const paint = canvas.getContext("2d", { willReadFrequently: true })!;
-    for (const control of [inner, steps, subagent]) {
+    const controls = [{ footer: inner, toggle: resultToggle }, ...outerScopes];
+    for (const { footer } of controls) {
       const backdrop: string[] = [];
-      for (let node: HTMLElement | null = control; node; node = node.parentElement) {
-        backdrop.unshift(getComputedStyle(node).backgroundColor);
+      for (let node: HTMLElement | null = footer; node; node = node.parentElement) {
+        backdrop.unshift(style(node).backgroundColor);
       }
       expect(
-        paintedContrast(getComputedStyle(control).color, backdrop, { opaque: true }),
+        paintedContrast(style(footer).color, backdrop, { opaque: true }),
       ).toBeGreaterThanOrEqual(4.5);
     }
 
     const scroller = get(container, ".messages");
     scroller.scrollTop = 32;
     // Tab from the tool's Copy button, then collapse each scope from the bottom.
-    for (const [control, toggle] of [
-      [inner, resultToggle],
-      [steps, stepToggle],
-      [subagent, subagentToggle],
-    ]) {
+    for (const { footer: control, toggle } of controls) {
       if (control === inner) {
-        getByRole("button", { name: "Copy" }).focus({ preventScroll: true });
+        button("Copy").focus({ preventScroll: true });
         await userEvent.keyboard("{Tab}");
       } else {
         control.focus({ preventScroll: true });
       }
       expect(document.activeElement).toBe(control);
       expect(control.matches(":focus-visible")).toBe(true);
-      const focus = getComputedStyle(control);
+      const focus = style(control);
       expect(focus.outlineWidth).toBe("2px");
       paint.fillStyle = focus.getPropertyValue("--focus-ring").trim();
       const ring = paint.fillStyle;
@@ -400,11 +385,8 @@ it.each([
 
 it("returns focus to Details rather than Result when both tool folds are open", async () => {
   await page.viewport(1200, 720);
-  const { getByRole } = render(
-    <EventItem
-      ev={{ kind: "tool_use", content: "**SomeLongToolName** reading", toolResult: "completed" }}
-    />,
-  );
+  const event = toolRow("**SomeLongToolName** reading", { toolResult: "completed" });
+  const { getByRole } = render(event);
   const details = getByRole("button", { name: "Details" });
   const result = getByRole("button", { name: /^Result/ });
   fireEvent.click(result);
@@ -413,11 +395,7 @@ it("returns focus to Details rather than Result when both tool folds are open", 
     const footer = getByRole("button", { name: "Hide details" });
     const content = footer.previousElementSibling!;
     expect(content.classList.contains("event-content")).toBe(true);
-    const footerCenter = rect(footer).left + rect(footer).width / 2;
-    const contentCenter = rect(content).left + rect(content).width / 2;
-    expect(Math.abs(footerCenter - contentCenter)).toBeLessThanOrEqual(1);
-    expect(rect(footer).left).toBeGreaterThanOrEqual(rect(content).left - 1);
-    expect(rect(footer).right).toBeLessThanOrEqual(rect(content).right + 1);
+    expectCenteredControl(footer, content);
     footer.focus();
     fireEvent.click(footer);
     expect(document.activeElement).toBe(details);
@@ -429,24 +407,15 @@ it("opens a ViewImage path by mouse and keyboard with visible file-link affordan
   await page.viewport(800, 600);
   const open = vi.fn();
   const imagePath = "C:\\captures\\one.png";
+  const imageTool = { toolName: "ViewImage", toolUseId: "image-1", toolResult: "done" };
   const { container } = render(
     <FileOpenContext.Provider value={open}>
-      <div className="messages">
-        <EventItem
-          ev={{
-            kind: "tool_use",
-            toolName: "ViewImage",
-            toolUseId: "image-1",
-            content: `**ViewImage** \`${imagePath}\``,
-            toolResult: "done",
-          }}
-        />
-      </div>
+      <Transcript>{toolRow(`**ViewImage** \`${imagePath}\``, imageTool)}</Transcript>
     </FileOpenContext.Provider>,
   );
   const ref = get(container, ".event-summary-line code");
   expect(ref.getAttribute("role")).toBe("button");
-  expect(getComputedStyle(ref).cursor).toBe("pointer");
+  expect(style(ref).cursor).toBe("pointer");
   expect(container.querySelector(".btn-diff")).toBeNull();
   await page.elementLocator(ref).click();
   expect(open).toHaveBeenCalledExactlyOnceWith(imagePath, { literalPath: true });
@@ -460,53 +429,34 @@ it("opens a ViewImage path by mouse and keyboard with visible file-link affordan
 
 it("keeps the quote control out of the text and truncates a long sender on one line", async () => {
   await page.viewport(320, 820);
+  const from = { workspaceId: "w", role: "worker" as const, name: long };
   const { container } = render(
-    <div className="messages">
-      <MessageItem msg={message} agents={[agent]} onQuote={no} />
-      <MessageItem
-        msg={{
-          ...message,
-          id: "m2",
-          kind: "user",
-          agentId: null,
-          from: { workspaceId: "w", role: "worker", name: long },
-        }}
-        agents={[agent]}
-      />
-    </div>,
+    <Transcript>
+      {messageRow(undefined, { onQuote: no })}
+      {messageRow(userMessage({ id: "m2", from }))}
+    </Transcript>,
   );
   const header = get(container, ".message-header");
   const actions = get(header, ".message-actions");
   expect(rect(actions).bottom).toBeLessThanOrEqual(rect(get(container, ".message-content")).top);
   expect(rect(actions).right).toBeCloseTo(rect(header).right, 0);
   expect(get(actions, ".btn-quote").nextElementSibling).toBe(get(actions, ".btn-copy-message"));
-  const phoneBodySize = getComputedStyle(document.documentElement)
-    .getPropertyValue("--fs-text")
-    .trim();
-  expect(getComputedStyle(get(container, ".message-content")).fontSize).toBe(phoneBodySize);
+  const phoneBodySize = style(document.documentElement).getPropertyValue("--fs-text").trim();
+  expect(style(get(container, ".message-content")).fontSize).toBe(phoneBodySize);
   const sender = get(container, ".from-author");
-  expect(sender.scrollWidth).toBeGreaterThan(sender.clientWidth);
+  expectEllipsis(sender);
   expect(lines(sender)).toBe(1);
-  expect(getComputedStyle(sender).textOverflow).toBe("ellipsis");
-  expect(getComputedStyle(sender).textAlign).toBe("left");
+  expect(style(sender).textAlign).toBe("left");
 });
 
 it("keeps a cross-year timestamp and quote button inside a narrow desktop header", async () => {
   await page.viewport(900, 600);
   const prevYear = new Date(new Date().getFullYear() - 1, 11, 31, 23, 55, 0).getTime();
-  const { container } = render(
-    <div className="messages" style={{ width: 300 }}>
-      <MessageItem
-        msg={{
-          ...message,
-          model: "provider/long-model-identifier-for-narrow-header[1m]",
-          timestamp: prevYear,
-        }}
-        agents={[agent]}
-        onQuote={no}
-      />
-    </div>,
-  );
+  const fields = {
+    model: "provider/long-model-identifier-for-narrow-header[1m]",
+    timestamp: prevYear,
+  };
+  const { container } = renderTranscript(messageRow(fields, { onQuote: no }), { width: 300 });
   await document.fonts.ready;
   const header = get(container, ".message-header");
   const model = get(header, ".message-model");
@@ -515,8 +465,7 @@ it("keeps a cross-year timestamp and quote button inside a narrow desktop header
   expect(lines(time)).toBe(1);
   expect(rect(time).right).toBeLessThanOrEqual(rect(actions).left);
   expect(rect(actions).right).toBeLessThanOrEqual(rect(header).right + 0.5);
-  expect(model.scrollWidth).toBeGreaterThan(model.clientWidth);
-  expect(getComputedStyle(model).textOverflow).toBe("ellipsis");
+  expectEllipsis(model);
   expect(model.title).toBe(model.textContent);
 });
 
@@ -526,20 +475,14 @@ it("keeps attached images unstretched and gives queue cancellation a larger targ
     name: `${width}x${height}`,
     url: `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"/>`)}`,
   });
-  const { container } = render(
-    <div className="messages">
-      <MessageItem
-        agents={[agent]}
-        onCancelQueued={no}
-        msg={{
-          ...message,
-          kind: "user",
-          agentId: null,
-          status: "queued",
-          images: [image(80, 60), image(48, 96)],
-        }}
-      />
-    </div>,
+  const { container } = renderTranscript(
+    messageRow(
+      userMessage({
+        status: "queued",
+        images: [image(80, 60), image(48, 96)],
+      }),
+      { onCancelQueued: no },
+    ),
   );
   const images = [...container.querySelectorAll(".msg-images img")];
   await Promise.all(images.map((img) => (img as HTMLImageElement).decode()));
@@ -547,46 +490,37 @@ it("keeps attached images unstretched and gives queue cancellation a larger targ
   expect(wide.top).toBe(tall.top);
   expect([wide.width, wide.height, tall.width, tall.height]).toEqual([80, 60, 48, 96]);
   const cancel = get(container, ".queued-cancel");
-  const glyph = document.createRange();
-  glyph.selectNodeContents(cancel);
+  const glyph = textRange(cancel);
   expect(rect(cancel).width - glyph.getBoundingClientRect().width).toBeGreaterThanOrEqual(10);
 });
 
 it("replaces the delayed starting row with a real reply or removes it on failure", () => {
   const cancelled: string[] = [];
-  const input: Message = {
-    ...message,
+  const cancelQueued = (id: string) => cancelled.push(id);
+  const input = userMessage({
     id: "input",
-    kind: "user",
-    agentId: null,
     content: "Please start",
     queuedFor: agent.id,
-  };
+  });
   const view = (
     status: Message["status"],
     pendingDelivery?: "starting",
     replies: Message[] = [],
   ) => (
-    <div className="messages">
-      <MessageItem
-        msg={{ ...input, status, pendingDelivery }}
-        agents={[agent]}
-        onCancelQueued={(id) => cancelled.push(id)}
-      />
-      {replies.map((reply) => (
-        <MessageItem key={reply.id} msg={reply} agents={[agent]} />
-      ))}
-    </div>
+    <Transcript>
+      {messageRow({ ...input, status, pendingDelivery }, { onCancelQueued: cancelQueued })}
+      {replies.map((reply) => messageRow(reply))}
+    </Transcript>
   );
   const { container, queryByRole, rerender } = render(view("starting"));
-  expect(queryByRole("status")).toBeNull();
-  expect(container.querySelector(".queued-badge")).toBeNull();
-  expect(container.querySelectorAll(".message-agent")).toHaveLength(0);
-
+  function expectNoStartingRow(queuedControl: string) {
+    expect(queryByRole("status")).toBeNull();
+    expect(container.querySelector(queuedControl)).toBeNull();
+    expect(container.querySelectorAll(".message-agent")).toHaveLength(0);
+  }
+  expectNoStartingRow(".queued-badge");
   rerender(view("dispatching"));
-  expect(queryByRole("status")).toBeNull();
-  expect(container.querySelector(".queued-cancel")).toBeNull();
-  expect(container.querySelectorAll(".message-agent")).toHaveLength(0);
+  expectNoStartingRow(".queued-cancel");
 
   rerender(view("starting", "starting"));
   expect(queryByRole("status")?.textContent).toBe("Starting…");
@@ -601,14 +535,14 @@ it("replaces the delayed starting row with a real reply or removes it on failure
   expect(container.querySelector(".message-starting")).toBeNull();
   expect(get(container, "#msg-input").nextElementSibling?.id).toBe("msg-m");
 
-  const first = { ...message, status: "done" as const };
-  rerender(view("queued", undefined, [first]));
+  const finishedReplies = [message];
+  rerender(view("queued", undefined, finishedReplies));
   fireEvent.click(get(container, ".queued-cancel"));
   expect(cancelled).toEqual([input.id]);
-  rerender(view("starting", "starting", [first]));
+  rerender(view("starting", "starting", finishedReplies));
   expect(container.querySelector(".queued-cancel")).toBeNull();
   expect(queryByRole("status")?.textContent).toBe("Starting…");
-  rerender(view("error", undefined, [first]));
+  rerender(view("error", undefined, finishedReplies));
   expect(container.querySelector(".message-starting")).toBeNull();
   expect(container.querySelectorAll(".message-agent")).toHaveLength(1);
 });
@@ -616,23 +550,13 @@ it("replaces the delayed starting row with a real reply or removes it on failure
 it.each([320, 1200])("shows Sending… inline with zero layout shift at %ipx", async (width) => {
   await page.viewport(width, 720);
   const target = { ...agent, name: long };
+  const input = userMessage({ id: "input", queuedFor: target.id });
+  const user = { name: width === 320 ? long.replaceAll(" ", "") : long, avatar: "A" };
   const view = (status: Message["status"], pendingDelivery?: "sending") => (
-    <div className="messages">
-      <MessageItem
-        msg={{
-          ...message,
-          id: "input",
-          kind: "user",
-          agentId: null,
-          status,
-          queuedFor: target.id,
-          pendingDelivery,
-        }}
-        agents={[target]}
-        user={{ name: width === 320 ? long.replaceAll(" ", "") : long, avatar: "A" }}
-      />
-      <MessageItem msg={message} agents={[agent]} onQuote={no} />
-    </div>
+    <Transcript>
+      {messageRow({ ...input, status, pendingDelivery }, { agents: [target], user })}
+      {messageRow(undefined, { onQuote: no })}
+    </Transcript>
   );
   const { container, queryByRole, rerender } = render(view("done"));
   await document.fonts.ready;
@@ -641,7 +565,7 @@ it.each([320, 1200])("shows Sending… inline with zero layout shift at %ipx", a
   const time = get(header, ".message-time");
   if (width === 320) {
     // Without reserved status space, only 4px remain after the timestamp.
-    const gap = parseFloat(getComputedStyle(header).columnGap);
+    const gap = parseFloat(style(header).columnGap);
     author.style.width = `${rect(header).width - rect(time).width - gap - 4}px`;
   }
   const content = get(container, "#msg-input .message-content");
@@ -667,29 +591,27 @@ it.each([320, 1200])("shows Sending… inline with zero layout shift at %ipx", a
   expect(inline.closest(".message-header")).toBe(header);
   expect(time.nextElementSibling?.contains(inline)).toBe(true);
   expect(layout()).toEqual(before);
-  expect(inline.scrollWidth).toBeLessThanOrEqual(inline.clientWidth);
+  expectNoHorizontalOverflow(inline, 0);
   expect(rect(inline).width).toBeGreaterThanOrEqual(75);
   expect(lines(author)).toBe(1);
   expect(author.scrollWidth).toBeGreaterThan(author.clientWidth);
   expect(author.title).toBe(author.textContent);
   expect(rect(inline).right).toBeLessThanOrEqual(rect(header).right);
 
-  await cdp().send("Emulation.setEmulatedMedia", {
-    features: [{ name: "prefers-reduced-motion", value: "reduce" }],
-  });
+  await reducedMotion("reduce");
   try {
-    expect(getComputedStyle(get(inline, ".streaming-dot")).animationName).toBe("none");
+    expect(style(get(inline, ".streaming-dot")).animationName).toBe("none");
   } finally {
-    await cdp().send("Emulation.setEmulatedMedia", { features: [] });
+    await reducedMotion();
   }
   rerender(view("done"));
   expect(queryByRole("status")).toBeNull();
   expect(layout()).toEqual(before);
 });
 
-it.each([320, 390, 1200])(
-  "keeps the cold reply slot still at %ipx in both themes",
-  async (width) => {
+it.each(themedWidths([320, 390, 1200]))(
+  "keeps the cold reply slot still ($theme, $width px)",
+  async ({ width, theme }) => {
     await page.viewport(width, 720);
     const target = {
       ...agent,
@@ -699,16 +621,13 @@ it.each([320, 390, 1200])(
       effectiveEffort: "medium",
       fast: true,
     };
-    const input: Message = {
-      ...message,
+    const input = userMessage({
       id: "input",
-      kind: "user",
-      agentId: null,
       content: "Start the agent",
       queuedFor: target.id,
       timestamp: Date.now(),
       status: "starting",
-    };
+    });
     const reply: Message = {
       ...message,
       content: "",
@@ -720,93 +639,87 @@ it.each([320, 390, 1200])(
       effort: target.effectiveEffort,
       fast: target.fast,
     };
+    const agents = [target];
     const view = (input: Message, hasReply = false) => (
-      <div className="messages">
-        <MessageItem msg={input} agents={[target]} hasReply={hasReply} />
-        {hasReply && <MessageItem msg={reply} agents={[target]} />}
+      <Transcript>
+        {messageRow(input, { agents, hasReply })}
+        {hasReply && messageRow(reply, { agents })}
         <div data-tail />
-      </div>
+      </Transcript>
     );
     const root = document.documentElement;
     const themeBefore = root.getAttribute("data-theme");
-    await cdp().send("Emulation.setEmulatedMedia", {
-      features: [{ name: "prefers-reduced-motion", value: "reduce" }],
-    });
+    await reducedMotion("reduce");
     try {
-      for (const theme of ["light", "dark"]) {
-        root.setAttribute("data-theme", theme);
-        const { container, queryByRole, rerender, unmount } = render(view(input));
-        await document.fonts.ready;
-        expect(queryByRole("status")).toBeNull();
-        expect(container.querySelector(".message-agent")).toBeNull();
-        // The Workspace publishes the reveal after the 350ms startup delay.
-        const opened = { ...input, pendingDelivery: "starting" } as const;
-        rerender(view(opened));
-        const row = get(container, ".message-starting");
-        expect(queryByRole("status")?.textContent).toBe("Starting…");
-        expect(get(container, "#msg-input").nextElementSibling).toBe(row);
-        const cold = { ...opened, status: "dispatching" } as const;
-        // Compare element boxes, plus the visible author/model/chip text line positions and colors.
-        const selectors = [
-          ".message-gutter .agent-avatar",
-          ".message-header",
+      root.setAttribute("data-theme", theme);
+      const { container, queryByRole, rerender } = render(view(input));
+      await document.fonts.ready;
+      expect(queryByRole("status")).toBeNull();
+      expect(container.querySelector(".message-agent")).toBeNull();
+      // The Workspace publishes the reveal after the 350ms startup delay.
+      const opened = { ...input, pendingDelivery: "starting" } as const;
+      rerender(view(opened));
+      const row = get(container, ".message-starting");
+      expect(queryByRole("status")?.textContent).toBe("Starting…");
+      expect(get(container, "#msg-input").nextElementSibling).toBe(row);
+      const cold = { ...opened, status: "dispatching" } as const;
+      // Compare element boxes, plus the visible author/model/chip text line positions and colors.
+      const selectors = [
+        ".message-gutter .agent-avatar",
+        ".message-header",
+        ".message-author",
+        ".message-model",
+        ".message-time",
+        ".streaming-dot",
+        ".message-status",
+        ".status-chip:not(.fast-chip)",
+        ".fast-chip",
+      ];
+      const measure = (row: HTMLElement) => ({
+        boxes: [row, ...selectors.map((selector) => get(row, selector))].map((el) => {
+          const { x, y, width, height } = rect(el);
+          return { x, y, width, height };
+        }),
+        text: [
           ".message-author",
           ".message-model",
-          ".message-time",
-          ".streaming-dot",
-          ".message-status",
           ".status-chip:not(.fast-chip)",
           ".fast-chip",
-        ];
-        const measure = (row: HTMLElement) => ({
-          boxes: [row, ...selectors.map((selector) => get(row, selector))].map((el) => {
-            const { x, y, width, height } = rect(el);
-            return { x, y, width, height };
-          }),
-          text: [
-            ".message-author",
-            ".message-model",
-            ".status-chip:not(.fast-chip)",
-            ".fast-chip",
-          ].map((selector) => {
-            const el = get(row, selector);
-            const range = document.createRange();
-            range.selectNodeContents(el);
-            const { x, y, height } = range.getBoundingClientRect();
-            return { x, y, height, color: getComputedStyle(el).color, text: el.textContent };
-          }),
-          tailY: rect(get(container, "[data-tail]")).y,
-        });
-        const before = measure(row);
-        expect(getComputedStyle(get(row, ".streaming-dot")).animationName).toBe("none");
-        for (const selector of [".message-author", ".message-model", ".message-time"]) {
-          const mark = get(row, selector);
-          expect(lines(mark)).toBe(1);
-          expect(rect(mark).width).toBeGreaterThan(0);
-          expect(rect(mark).right).toBeLessThanOrEqual(rect(get(row, ".message-header")).right);
-        }
-        rerender(view(cold));
-        expect(get(container, ".message-starting")).toBe(row);
-        expect(queryByRole("status")?.textContent).toBe("Starting…");
-        expect(measure(row)).toEqual(before);
-
-        // An individually delivered new_message takes over before the input's message_done.
-        rerender(view(cold, true));
-        const actual = get(container, "#msg-m");
-        expect(container.querySelectorAll(".message-agent")).toHaveLength(1);
-        expect(get(container, "#msg-input").nextElementSibling).toBe(actual);
-        expect(queryByRole("status")).toBeNull();
-        expect(measure(actual)).toEqual(before);
-        rerender(view({ ...input, status: "done", queuedFor: undefined }, true));
-        expect(get(container, "#msg-m")).toBe(actual);
-        expect(measure(actual)).toEqual(before);
-        expect(container.scrollWidth).toBeLessThanOrEqual(container.clientWidth + 1);
-        unmount();
+        ].map((selector) => {
+          const el = get(row, selector);
+          const { x, y, height } = rect(textRange(el));
+          return { x, y, height, color: style(el).color, text: el.textContent };
+        }),
+        tailY: rect(get(container, "[data-tail]")).y,
+      });
+      const before = measure(row);
+      expect(style(get(row, ".streaming-dot")).animationName).toBe("none");
+      for (const selector of [".message-author", ".message-model", ".message-time"]) {
+        const mark = get(row, selector);
+        expect(lines(mark)).toBe(1);
+        expect(rect(mark).width).toBeGreaterThan(0);
+        expect(rect(mark).right).toBeLessThanOrEqual(rect(get(row, ".message-header")).right);
       }
+      rerender(view(cold));
+      expect(get(container, ".message-starting")).toBe(row);
+      expect(queryByRole("status")?.textContent).toBe("Starting…");
+      expect(measure(row)).toEqual(before);
+
+      // An individually delivered new_message takes over before the input's message_done.
+      rerender(view(cold, true));
+      const actual = get(container, "#msg-m");
+      expect(container.querySelectorAll(".message-agent")).toHaveLength(1);
+      expect(get(container, "#msg-input").nextElementSibling).toBe(actual);
+      expect(queryByRole("status")).toBeNull();
+      expect(measure(actual)).toEqual(before);
+      rerender(view({ ...input, status: "done", queuedFor: undefined }, true));
+      expect(get(container, "#msg-m")).toBe(actual);
+      expect(measure(actual)).toEqual(before);
+      expectNoHorizontalOverflow(container, 1);
     } finally {
       if (themeBefore === null) root.removeAttribute("data-theme");
       else root.setAttribute("data-theme", themeBefore);
-      await cdp().send("Emulation.setEmulatedMedia", { features: [] });
+      await reducedMotion();
     }
   },
 );
@@ -838,10 +751,10 @@ it("fits a workspace dialog and board detail on a narrow phone", async () => {
   const goal = get(detail, ".bp-goal");
   const notes = get(detail, ".bp-md");
   expect(lines(goal)).toBeGreaterThan(1);
-  expect(goal.scrollWidth).toBeLessThanOrEqual(goal.clientWidth);
-  expect(getComputedStyle(notes).lineHeight).toBe(getComputedStyle(goal).lineHeight);
-  expect(parseFloat(getComputedStyle(get(notes, "p")).marginBottom)).toBeGreaterThan(4);
-  expect(getComputedStyle(get(detail, ".bp-detail-close")).display).toBe("none");
+  expectNoHorizontalOverflow(goal, 0);
+  expect(style(notes).lineHeight).toBe(style(goal).lineHeight);
+  expect(parseFloat(style(get(notes, "p")).marginBottom)).toBeGreaterThan(4);
+  expect(style(get(detail, ".bp-detail-close")).display).toBe("none");
   expect(rect(get(container, ".bp-close")).width).toBeGreaterThan(0);
 });
 
@@ -866,7 +779,7 @@ it("uses the space under board warnings and keeps Archive on a short desktop", a
   const warning = get(main, ".bp-broken");
   expect(rect(graph).top).toBeGreaterThanOrEqual(rect(warning).bottom);
   expect(rect(graph).bottom).toBeCloseTo(
-    rect(main).bottom - parseFloat(getComputedStyle(main).paddingBottom),
+    rect(main).bottom - parseFloat(style(main).paddingBottom),
     0,
   );
 });
@@ -900,13 +813,13 @@ it("keeps the branch and PR number visible on a narrow phone", async () => {
   expect(rect(branch).right).toBeLessThanOrEqual(rect(pr).left);
   expect(rect(pr).right).toBeLessThanOrEqual(320);
   expect(pr.textContent).toBe("#243");
-  expect(getComputedStyle(pr).color).toBe(getComputedStyle(branch).color);
+  expect(style(pr).color).toBe(style(branch).color);
   for (const selector of [".pr-title", ".pr-state"])
     expect(rect(get(container, selector)).width).toBe(0);
 });
 
 it("loads all four real Sarasa faces for Latin and CJK text", async () => {
-  const family = getComputedStyle(document.documentElement).getPropertyValue("--font-mono");
+  const family = style(document.documentElement).getPropertyValue("--font-mono");
   expect(family.trim().split(",")[0]).toBe('"Sarasa Mono SC"');
   for (const face of ["400", "700", "italic 400", "italic 700"]) {
     const loaded = await document.fonts.load(`${face} 14px \"Sarasa Mono SC\"`, "Read 中");
@@ -919,71 +832,50 @@ it("distinguishes error labels from normal text", () => {
   const { container } = render(
     <>
       <SubAgentItem
-        ev={{
-          kind: "subagent_done",
-          content: "",
-          subagent: {
-            taskId: "b",
-            description: "Run checks",
-            taskType: "local_agent",
-            status: "failed",
-            summary: "Checks failed",
-          },
-        }}
+        ev={subagentEvent("subagent_done", {
+          taskId: "b",
+          description: "Run checks",
+          taskType: "local_agent",
+          status: "failed",
+          summary: "Checks failed",
+        })}
       />
       <BannerItem ev={{ kind: "error", content: "Checks failed" }} />
       <BannerItem ev={{ kind: "notice", level: "wakeup", content: "Checks complete" }} />
     </>,
   );
-  const error = getComputedStyle(get(container, ".banner-error .banner-label")).color;
-  expect(getComputedStyle(get(container, ".subagent-failed .subagent-status-icon")).color).toBe(
-    error,
-  );
-  expect(getComputedStyle(get(container, ".banner-wakeup .banner-label")).color).not.toBe(error);
+  const error = style(get(container, ".banner-error .banner-label")).color;
+  expect(style(get(container, ".subagent-failed .subagent-status-icon")).color).toBe(error);
+  expect(style(get(container, ".banner-wakeup .banner-label")).color).not.toBe(error);
 });
 
 // Headless Chromium may keep hover disabled after touch emulation is turned off.
 it("wraps shell commands and tool paths without letting a long name displace controls", async () => {
   await page.viewport(320, 820);
   const command = `npm run build && ${"node scripts/check.ts --all ".repeat(20)}`;
+  const task = {
+    taskId: "b",
+    description: long,
+    taskType: "local_bash",
+    status: "running" as const,
+  };
+  const bash = toolRow(`**Bash**\n\`\`\`bash\n${command}\n\`\`\``, { toolName: "Bash" });
+  const read = toolRow(`**Read** \`${path}\``, {
+    toolName: `Read${"Long".repeat(40)}`,
+    durationMs: 4200,
+    toolResult: "ok",
+  });
   const { container } = render(
-    <div className="messages">
-      <MessageItem msg={message} agents={[agent]} onQuote={no} />
-      <SubAgentItem
-        ev={{
-          kind: "subagent_start",
-          content: "",
-          subagent: {
-            taskId: "b",
-            description: long,
-            taskType: "local_bash",
-            status: "running",
-          },
-        }}
-        onCancel={no}
-      />
-      <EventItem
-        ev={{
-          kind: "tool_use",
-          toolName: "Bash",
-          content: `**Bash**\n\`\`\`bash\n${command}\n\`\`\``,
-        }}
-      />
-      <EventItem
-        ev={{
-          kind: "tool_use",
-          toolName: `Read${"Long".repeat(40)}`,
-          content: `**Read** \`${path}\``,
-          durationMs: 4200,
-          toolResult: "ok",
-        }}
-      />
-    </div>,
+    <Transcript>
+      {messageRow(undefined, { onQuote: no })}
+      {traceCard(task, no)}
+      {bash}
+      {read}
+    </Transcript>,
   );
   const header = get(container, ".subagent-header");
   const desc = get(header, ".subagent-desc");
-  expect(desc.scrollWidth).toBeGreaterThan(desc.clientWidth);
-  expect(getComputedStyle(desc).textOverflow).toBe("ellipsis");
+  expectEllipsis(desc);
   for (const selector of [".event-content pre", ".event-summary-line code"]) {
     const text = get(container, selector);
     expect(lines(text)).toBeGreaterThan(1);
@@ -1010,21 +902,19 @@ it("wraps shell commands and tool paths without letting a long name displace con
   ).toBe(copy);
 
   const pathCopy = get(container, ".event-summary-line .copy-btn");
-  const pathRange = document.createRange();
-  pathRange.selectNodeContents(get(container, ".event-summary-line code"));
-  const firstLine = pathRange.getClientRects()[0];
+  const firstLine = textRange(get(container, ".event-summary-line code")).getClientRects()[0];
   expect(firstLine.right).toBeLessThanOrEqual(rect(pathCopy).left);
   expect(firstLine.top).toBeLessThan(rect(pathCopy).bottom);
   await page.elementLocator(get(container, ".event-summary-line")).hover();
-  await expect.poll(() => getComputedStyle(pathCopy).opacity).toBe("1");
+  await expect.poll(() => style(pathCopy).opacity).toBe("1");
   await cdp().send("Emulation.setTouchEmulationEnabled", { enabled: true });
   try {
     expect(matchMedia("(hover: none)").matches).toBe(true);
-    await expect.poll(() => getComputedStyle(copy).opacity).toBe("1");
+    await expect.poll(() => style(copy).opacity).toBe("1");
     expect(rect(copy).height).toBeGreaterThan(20);
     expect(rect(pathCopy).height).toBeGreaterThan(20);
     const quote = get(container, ".btn-quote");
-    await expect.poll(() => getComputedStyle(quote).opacity).toBe("1");
+    await expect.poll(() => style(quote).opacity).toBe("1");
   } finally {
     await cdp().send("Emulation.setTouchEmulationEnabled", { enabled: false });
   }

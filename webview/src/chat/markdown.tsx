@@ -26,6 +26,9 @@ import {
 } from "./fileRef";
 import { codeText, copyText } from "./clipboard";
 import { Icon } from "../panels/Icon";
+import { AgentAvatar } from "../workspace/avatar";
+import { agentNameColor } from "../workspace/agents";
+import type { AgentInfo } from "../state/useServer";
 import {
   DiagramPreview,
   diagramLanguage,
@@ -506,7 +509,56 @@ function remarkDetails() {
   return walk;
 }
 
-const mdComponents = { pre: CodeBlock, table: ScrollTable, a: Link, code: InlineCode };
+type WorkerReport = { agent: AgentInfo; prefix: string };
+const WorkerReportContext = createContext<WorkerReport | null>(null);
+
+function WorkerReportIdentity() {
+  const report = useContext(WorkerReportContext);
+  if (!report) return null;
+  return (
+    <span className="worker-report-prefix">
+      <span className="worker-report-avatar">
+        <AgentAvatar agent={report.agent} size={16} inline />
+      </span>
+      <span className="worker-report-agent" style={{ color: agentNameColor(report.agent.color) }}>
+        {report.agent.name}
+      </span>{" "}
+      {report.prefix}
+    </span>
+  );
+}
+
+// Decorate the first parsed text token in place so a soft line ending, a
+// Setext underline, or any other Markdown after the prefix keeps its meaning.
+function remarkWorkerReport(prefix: string) {
+  return () => (tree: MdNode) => {
+    const walk = (node: MdNode): boolean => {
+      for (const [index, child] of (node.children ?? []).entries()) {
+        if (child.type === "text") {
+          if (child.value?.startsWith(prefix)) {
+            child.value = child.value.slice(prefix.length);
+            node.children!.splice(index, 0, {
+              type: "workerReportIdentity",
+              data: { hName: "worker-report-identity" },
+            });
+          }
+          return true;
+        }
+        if (walk(child)) return true;
+      }
+      return false;
+    };
+    walk(tree);
+  };
+}
+
+const mdComponents = {
+  pre: CodeBlock,
+  table: ScrollTable,
+  a: Link,
+  code: InlineCode,
+  "worker-report-identity": WorkerReportIdentity,
+};
 // CommonMark opens **…** only where the ** is not stuck between a letter
 // and punctuation: in Chinese prose ("状态是**“done”**。") it stayed literal.
 const mdRemarkPlugins: Options["remarkPlugins"] = [
@@ -562,8 +614,20 @@ function useMathPlugins(needed: boolean): MathPlugins | null {
 // Markdown parsing + highlighting is the hottest path during streaming.
 // Memoized so a re-render only re-parses blocks whose text actually changed
 // (inline plugin arrays would defeat react-markdown's own memoization).
-type MdBlockProps = { children: string; thinking?: boolean; diagramSlot?: string };
-export const MdBlock = memo(function MdBlock({ children, thinking, diagramSlot }: MdBlockProps) {
+type MdBlockProps = {
+  children: string;
+  thinking?: boolean;
+  diagramSlot?: string;
+  workerAgent?: AgentInfo;
+  workerPrefix?: string;
+};
+export const MdBlock = memo(function MdBlock({
+  children,
+  thinking,
+  diagramSlot,
+  workerAgent,
+  workerPrefix,
+}: MdBlockProps) {
   const { text, hasMath } = useMemo(() => prepareSource(children, thinking), [children, thinking]);
   const math = useMathPlugins(hasMath);
   const resolveImage = useContext(ImagePathContext);
@@ -580,24 +644,28 @@ export const MdBlock = memo(function MdBlock({ children, thinking, diagramSlot }
   const remark = math?.remark ?? mdRemarkPlugins;
   const remarkPlugins = useMemo(
     () =>
-      refs || paths
+      refs || paths || workerPrefix
         ? [
             ...(remark ?? []),
             ...(refs ? [remarkIssueRefs(refs.pattern)] : []),
             ...(paths ? [remarkProsePaths(paths)] : []),
+            ...(workerPrefix ? [remarkWorkerReport(workerPrefix)] : []),
           ]
         : remark,
-    [refs, paths, remark],
+    [refs, paths, remark, workerPrefix],
   );
+  const report = workerAgent && workerPrefix ? { agent: workerAgent, prefix: workerPrefix } : null;
   const block = (
-    <Markdown
-      remarkPlugins={remarkPlugins}
-      rehypePlugins={math?.rehype ?? mdRehypePlugins}
-      components={mdComponents}
-      urlTransform={urlTransform}
-    >
-      {text}
-    </Markdown>
+    <WorkerReportContext.Provider value={report}>
+      <Markdown
+        remarkPlugins={remarkPlugins}
+        rehypePlugins={math?.rehype ?? mdRehypePlugins}
+        components={mdComponents}
+        urlTransform={urlTransform}
+      >
+        {text}
+      </Markdown>
+    </WorkerReportContext.Provider>
   );
   return diagramSlot ? <DiagramSlot value={diagramSlot}>{block}</DiagramSlot> : block;
 });

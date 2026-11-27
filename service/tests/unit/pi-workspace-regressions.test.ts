@@ -1,7 +1,8 @@
+import { deferred } from "./helpers/async";
 import { EventEmitter, once } from "node:events";
 import * as fs from "node:fs";
 import * as http from "node:http";
-import * as os from "node:os";
+import { testDirectory } from "./helpers/temp-directory";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { listNotes, readNote, writeNote } from "../../src/project/notes";
@@ -9,8 +10,7 @@ import { PanelHttpServer } from "../../src/session/panel-http";
 import { PiSession, type PiSessionOptions } from "../../src/session/pi";
 import { startCcpaProxy } from "../../src/acp-proxy/proxy";
 import { PushCues } from "../../src/push/cues";
-import type { BoundarySteer, Host, HostSessionHandle } from "../../src/session/host";
-import { HostRegistry } from "../../src/session/host";
+import type { BoundarySteer, HostSessionHandle } from "../../src/session/host";
 import type {
   DispatchAttempt,
   PromptEnvelope,
@@ -18,38 +18,30 @@ import type {
   SendReceipt,
   SessionConfig,
   SessionState,
-  StreamEvent,
   UsageStats,
 } from "../../src/session/types";
 import { summarizeEvent, toWireMessage } from "../../src/workspace/summary";
 import { Workspace, type Message, type WorkspaceCallbacks } from "../../src/workspace/workspace";
 import { PiRpcPlayer } from "../snap/pi-rpc-player";
 import { piFrame, piFrames, piReply } from "../snap/pi-wire";
+import {
+  capturedUserEnd,
+  collectPiEvents,
+  emptyPiUsage,
+  subagentNotice,
+  stubLocalRegistry,
+} from "./helpers/pi-test-scenarios";
+import { writeStatusJson } from "./helpers/subagent-artifacts";
 import { setupProjects } from "./projectHarness";
 
-const dirs: string[] = [];
 const cleanups: Array<() => Promise<void> | void> = [];
 
-function tempDir(prefix: string): string {
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
-  dirs.push(dir);
-  return dir;
-}
+const tempDir = (prefix: string) => fs.realpathSync(testDirectory(prefix));
 
 afterEach(async () => {
   for (const fn of cleanups.splice(0).reverse()) await fn();
-  for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
   vi.restoreAllMocks();
 });
-
-const emptyUsage = {
-  input_tokens: 0,
-  output_tokens: 0,
-  cache_read_tokens: 0,
-  cache_creation_tokens: 0,
-  turns: 0,
-  duration_ms: 0,
-} satisfies UsageStats;
 
 function firstWrite(
   input: { inputId: string; reportId?: string },
@@ -60,7 +52,7 @@ function firstWrite(
 
 class StubSession extends EventEmitter implements HostSessionHandle {
   sessionId: string | null = "sess-1";
-  usage: UsageStats = { ...emptyUsage };
+  usage: UsageStats = { ...emptyPiUsage };
   isRunning = false;
   effectiveEffort?: string;
   resetCalled = 0;
@@ -105,18 +97,10 @@ class StubSession extends EventEmitter implements HostSessionHandle {
 function makeWorkspace(overrides: Partial<WorkspaceCallbacks> = {}, pi?: PiSession) {
   const dir = tempDir("yaat-w5-ws-");
   const session = new StubSession({ cwd: dir, backend: "pi", model: "mock/model" });
-  const host: Host = {
-    id: "local",
-    label: "local",
-    type: "local",
-    connected: true,
-    getInfo: () => ({ id: "local", label: "local", type: "local", connected: true }),
+  const registry = stubLocalRegistry("local", {
     createSession: () => pi ?? session,
-    destroySession: () => Promise.resolve(),
     restoreSession: () => session,
-  };
-  const registry = new HostRegistry();
-  registry.register(host);
+  });
   const newMsgs: Message[] = [];
   const removed: string[] = [];
   const cb: WorkspaceCallbacks = {
@@ -174,22 +158,17 @@ describe("Pi workspace lifecycle regressions", () => {
   });
 
   function deferSend(session: StubSession) {
-    let resolve!: (receipt: SendReceipt) => void;
-    let reject!: (error: Error) => void;
-    const promise = new Promise<SendReceipt>((yes, no) => {
-      resolve = yes;
-      reject = no;
-    });
-    let beforeWrite: (() => void) | undefined;
+    const pending = deferred<SendReceipt>();
+    let beforeWrite: () => void;
     session.sendImpl = (input, hooks) => {
       const envelope = input as PromptEnvelope;
       beforeWrite = () =>
         hooks?.onBeforeWrite?.(
           firstWrite({ inputId: envelope.inputId, reportId: envelope.reportId }),
         );
-      return promise;
+      return pending.promise;
     };
-    return { promise, resolve, reject, write: () => beforeWrite!() };
+    return { ...pending, write: () => beforeWrite() };
   }
 
   async function acceptFirstTurn(ws: Workspace, session: StubSession, text: string) {
@@ -496,14 +475,7 @@ describe("Pi workspace lifecycle regressions", () => {
       minEntryCount: 9,
       hasConfirmedTurns: true,
       config: { cwd: dir, backend: "pi" },
-      usage: {
-        input_tokens: 1,
-        output_tokens: 1,
-        cache_read_tokens: 0,
-        cache_creation_tokens: 0,
-        turns: 1,
-        duration_ms: 10,
-      },
+      usage: { ...emptyPiUsage, input_tokens: 1, output_tokens: 1, turns: 1, duration_ms: 10 },
     });
     cleanups.push(() => pi.dispose());
     pi.resetContext();
@@ -569,22 +541,19 @@ describe("Pi workspace lifecycle regressions", () => {
       childFile,
       '{"type":"session","version":3,"id":"c1"}\n{"type":"message","id":"m1","parentId":null,"message":{"role":"assistant","content":[{"type":"text","text":"DISK_CHILD_TEXT"}]}}\n',
     );
-    fs.writeFileSync(
-      path.join(asyncDir, "status.json"),
-      JSON.stringify({
-        runId: "run-1",
-        sessionId: sessionFile,
-        mode: "workflow",
-        state: "completed",
-        steps: [{ workflowKey: "task-1", status: "completed", sessionFile: childFile }],
-      }),
-    );
+    writeStatusJson(asyncDir, {
+      runId: "run-1",
+      sessionId: sessionFile,
+      mode: "workflow",
+      state: "completed",
+      steps: [{ workflowKey: "task-1", status: "completed", sessionFile: childFile }],
+    });
     const pi = PiSession.fromState({
       sessionId: "p1",
       sessionFile,
       normalizedCwd: dir,
       config: { cwd: dir, backend: "pi" },
-      usage: { ...emptyUsage },
+      usage: { ...emptyPiUsage },
       activeAsyncRuns: [
         {
           runId: "run-1",
@@ -600,19 +569,14 @@ describe("Pi workspace lifecycle regressions", () => {
       ],
     });
     cleanups.push(() => pi.dispose());
-    const events: StreamEvent[] = [];
-    pi.on("event", (ev: StreamEvent) => events.push(ev));
+    const events = collectPiEvents(pi);
     (pi as unknown as { handleEvent(e: unknown): void }).handleEvent({
       type: "message_end",
-      message: {
-        role: "custom",
-        customType: "subagent-notify",
-        details: {
-          runId: "run-1",
-          status: "completed",
-          childRuns: [{ workflowKey: "task-1", status: "completed" }],
-        },
-      },
+      message: subagentNotice({
+        runId: "run-1",
+        status: "completed",
+        childRuns: [{ workflowKey: "task-1", status: "completed" }],
+      }),
     });
     const done = events.find((e) => e.kind === "subagent_done");
     expect(done?.subagent?.events).toEqual([{ kind: "text", content: "DISK_CHILD_TEXT" }]);
@@ -946,8 +910,7 @@ describe("Pi workspace lifecycle regressions", () => {
       if (receipt !== "started") await player.expect(prompt);
       player.play(piReply("prompt"));
       player.play(piFrame("agent_start"));
-      const user = piFrame("message_end", { role: "user" });
-      player.play({ ...user, message: { ...user.message, content: [{ type: "text", text }] } });
+      player.play(capturedUserEnd(text));
       player.play(piFrame("agent_settled"));
       expect(report.status).toBe("done");
       expect(states).toEqual([

@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { ProjectStore } from "../service/src/project/store";
 import { ObjectiveStore, type Objective } from "../service/src/project/objectives";
-import { IssueStore } from "../service/src/project/issues";
+import { IssueStore, type Issue, type IssueModule } from "../service/src/project/issues";
 import { writeNote } from "../service/src/project/notes";
 import { saveIndex } from "../service/src/workspace/state";
 import { LEAD_MODEL } from "../service/src/project/manager";
@@ -205,13 +205,14 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
       },
     });
 
+    const message = (
+      kind: Message["kind"],
+      min: number,
+      content: string,
+      agentId: string | null = null,
+    ): Message => ({ id: id("msg"), kind, agentId, content, timestamp: ago(min), status: "done" });
     const user = (min: number, content: string, from?: MessageOrigin): Message => ({
-      id: id("msg"),
-      kind: "user",
-      agentId: null,
-      content,
-      timestamp: ago(min),
-      status: "done",
+      ...message("user", min, content),
       ...(from && { from }),
     });
     const reply = (
@@ -221,24 +222,13 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
       events: StreamEvent[],
       tokens: number,
     ): Message => ({
-      id: id("msg"),
-      kind: "agent",
-      agentId: a.id,
-      content,
-      timestamp: ago(min),
-      status: "done",
+      ...message("agent", min, content, a.id),
       events,
       ...(effort && { effort }),
       context: { tokens, window: 1_000_000 },
     });
-    const joined = (min: number, a: AgentState): Message => ({
-      id: id("msg"),
-      kind: "system",
-      agentId: null,
-      content: `${a.avatar} **${a.name}** joined the team`,
-      timestamp: ago(min),
-      status: "done",
-    });
+    const joined = (min: number, a: AgentState) =>
+      message("system", min, `${a.avatar} **${a.name}** joined the team`);
     let tool = 0;
     const toolCall = (
       toolName: string,
@@ -268,22 +258,23 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
       toolCall("Read", `**Read** \`${file}\``, result, step);
     const bash = (command: string, result: string, step: number) =>
       toolCall("Bash", `**Bash**\n\`\`\`bash\n${command}\n\`\`\``, result, step);
-    const edit = (file: string, from: string, to: string, step: number, at = 0): StreamEvent => ({
-      kind: "tool_use",
-      content: `**Edit** \`${file}\`\n\`\`\`diff\n${from
-        .split("\n")
-        .map((l) => `- ${l}`)
-        .join("\n")}\n${to
-        .split("\n")
-        .map((l) => `+ ${l}`)
-        .join("\n")}\n\`\`\``,
-      toolName: "Edit",
-      toolInput: { tool: "Edit", file_path: file, old_string: from, new_string: to },
-      toolUseId: `toolu_demo${++tool}`,
-      toolResult: `The file ${file} has been updated.`,
-      step,
-      contentOffset: at,
-    });
+    const edit = (file: string, from: string, to: string, step: number, at = 0): StreamEvent => {
+      const lines = (src: string, sign: string) =>
+        src
+          .split("\n")
+          .map((line) => `${sign} ${line}`)
+          .join("\n");
+      return {
+        ...toolCall(
+          "Edit",
+          `**Edit** \`${file}\`\n\`\`\`diff\n${lines(from, "-")}\n${lines(to, "+")}\n\`\`\``,
+          `The file ${file} has been updated.`,
+          step,
+          at,
+        ),
+        toolInput: { tool: "Edit", file_path: file, old_string: from, new_string: to },
+      };
+    };
     const thinking = (content: string, step: number, at = 0): StreamEvent => ({
       kind: "thinking",
       content,
@@ -354,23 +345,45 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
       ...(role && { projectLink: { projectId: project.id, role } }),
     });
 
+    const worker = (
+      name: string,
+      worktree: string,
+      who: string,
+      color: string,
+      created: number,
+    ) => {
+      const cwd = tree(worktree);
+      const identity = agent(who, `avatars/${who}.jpg`, color, cwd);
+      return [session(name, cwd, identity, "worker", created), identity] as const;
+    };
     const leadAgent = agent("Lead", "avatars/Laffey.jpg", "#D8A0D8", repo);
     const lead = session("agent-team · lead", repo, leadAgent, "lead", 300);
-    const mobileAgent = agent("Perseus", "avatars/Perseus.jpg", "#C0C0C0", tree("mobile-panels"));
-    const mobile = session("mobile panels", tree("mobile-panels"), mobileAgent, "worker", 90);
-    const wakeAgent = agent("Allen", "avatars/Allen.jpg", "#8AB4F8", tree("wake-time"));
-    const wake = session("wake-up time", tree("wake-time"), wakeAgent, "worker", 70);
-    const routesAgent = agent(
-      "Shorekeeper",
-      "avatars/Shorekeeper.jpg",
-      "#7DD3FC",
-      tree("file-routes"),
+    const [mobile, mobileAgent] = worker(
+      "mobile panels",
+      "mobile-panels",
+      "Perseus",
+      "#C0C0C0",
+      90,
     );
-    const routes = session("file routes", tree("file-routes"), routesAgent, "worker", 200);
+    const [wake, wakeAgent] = worker("wake-up time", "wake-time", "Allen", "#8AB4F8", 70);
+    const [routes, routesAgent] = worker(
+      "file routes",
+      "file-routes",
+      "Shorekeeper",
+      "#7DD3FC",
+      200,
+    );
     routes.archivedAt = ago(120);
     project.lead = { hostId: lead.hostId, workspaceId: lead.id };
     store.save(project);
 
+    const startSession = (ws: WorkspaceState, prompt: string, step: number) =>
+      toolCall(
+        "mcp__panel__start_session",
+        `**start_session** ${ws.name} in \`${ws.cwd}\`\n\n> ${prompt}`,
+        `Started session ${ws.id} ("${ws.name}") in ${ws.cwd} on ${model}.`,
+        step,
+      );
     lead.messages = [
       joined(300, leadAgent),
       user(
@@ -397,24 +410,8 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
             "Find where the wake-up time is computed",
             "service/src/session/codex.ts noteSchedule: at = now + delaySeconds; the CLI's result says the real delay.",
           ),
-          {
-            kind: "tool_use",
-            content: `**start_session** mobile panels in \`${tree("mobile-panels")}\`\n\n> Sheet header and Files toolbar: 44px touch targets.`,
-            toolName: "mcp__panel__start_session",
-            toolUseId: `toolu_demo${++tool}`,
-            toolResult: `Started session ${mobile.id} ("mobile panels") in ${tree("mobile-panels")} on ${model}.`,
-            step: 4,
-            contentOffset: 0,
-          },
-          {
-            kind: "tool_use",
-            content: `**start_session** wake-up time in \`${tree("wake-time")}\`\n\n> Take the wake-up time from the CLI's result.`,
-            toolName: "mcp__panel__start_session",
-            toolUseId: `toolu_demo${++tool}`,
-            toolResult: `Started session ${wake.id} ("wake-up time") in ${tree("wake-time")} on ${model}.`,
-            step: 5,
-            contentOffset: 0,
-          },
+          startSession(mobile, "Sheet header and Files toolbar: 44px touch targets.", 4),
+          startSession(wake, "Take the wake-up time from the CLI's result.", 5),
         ],
         48_300,
       ),
@@ -581,8 +578,7 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
     ];
 
     // A session the user opened in the project (a worktree of its repository).
-    const soloAgent = agent("Laffey", "avatars/Laffey.jpg", "#D8A0D8", tree("readme"));
-    const solo = session("readme", tree("readme"), soloAgent, "worker", 20);
+    const [solo, soloAgent] = worker("readme", "readme", "Laffey", "#D8A0D8", 20);
     solo.messages = [
       joined(20, soloAgent),
       user(18, "README 里的部署一节还准确吗？"),
@@ -706,23 +702,29 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
 
     // Known defects on the board (issues/<module>.toml).
     const issues = new IssueStore(store.issuesDir(project.id));
+    const issueModule = (
+      module: Omit<IssueModule, "updatedAt" | "objectives" | "groups"> &
+        Pick<Partial<IssueModule>, "objectives" | "groups">,
+    ): IssueModule => ({ objectives: [], groups: [], updatedAt: now, ...module });
+    const mobileIssue = (issue: Omit<Issue, "objectives">): Issue => ({
+      ...issue,
+      objectives: ["ui/mobile-panels"],
+    });
     issues.writeAll([
-      {
+      issueModule({
         id: "ui",
         title: "Mobile & Panel UI",
         notes: "Touch-target and responsive layout issues tracked alongside the UI objectives.",
         objectives: ["ui/mobile-panels", "ui/panel-size"],
-        updatedAt: now,
         issues: [
-          {
+          mobileIssue({
             id: "04-12#1",
             state: "open",
             evidence: "R",
             tags: ["mobile", "touch"],
             text: "Files toolbar buttons stay 24px wide on phones (`webview/src/panels/FilesPanel.tsx`).",
             written: ago(30),
-            objectives: ["ui/mobile-panels"],
-          },
+          }),
         ],
         groups: [
           {
@@ -731,25 +733,22 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
             notes: "Shared by `SidePanel.tsx` and mobile sheet styles.",
             objectives: ["ui/mobile-panels"],
             issues: [
-              {
+              mobileIssue({
                 id: "04-12#2",
                 state: "decision",
                 evidence: "V",
                 tags: ["mobile", "gesture"],
                 text: "Swipe-down to dismiss conflicts with vertical scrolling inside the Files diff view.",
                 written: ago(18),
-                objectives: ["ui/mobile-panels"],
-              },
+              }),
             ],
           },
         ],
-      },
-      {
+      }),
+      issueModule({
         id: "session",
         title: "Session Runtime",
         notes: "CLI process lifecycle and streaming invariants.",
-        objectives: [],
-        updatedAt: now,
         issues: [
           {
             id: "04-11#1",
@@ -761,41 +760,33 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
             objectives: [],
           },
         ],
-        groups: [],
-      },
+      }),
     ]);
     issues.reserve(["04-12#1", "04-12#2", "04-11#1"]);
 
     // Project notes (notes/*.md).
     const notesDir = store.notesDir(project.id);
-    writeNote(
-      notesDir,
+    const note = (slug: string, title: string, intro: string, ...items: string[]) =>
+      writeNote(
+        notesDir,
+        slug,
+        [`# ${title}`, "", intro, "", ...items.map((item) => `- ${item}`), ""].join("\n"),
+        null,
+      );
+    note(
       "architecture",
-      [
-        "# Architecture Notes",
-        "",
-        "Live server + webview overview for the demo project:",
-        "",
-        "- Side panels live in `webview/src/panels/SidePanel.tsx`.",
-        "- Server HTTP & WebSocket routing lives in `service/src/server/server.ts`.",
-        "- Board data is stored as TOML under `.agent-team/projects/<id>/`.",
-        "",
-      ].join("\n"),
-      null,
+      "Architecture Notes",
+      "Live server + webview overview for the demo project:",
+      "Side panels live in `webview/src/panels/SidePanel.tsx`.",
+      "Server HTTP & WebSocket routing lives in `service/src/server/server.ts`.",
+      "Board data is stored as TOML under `.agent-team/projects/<id>/`.",
     );
-    writeNote(
-      notesDir,
+    note(
       "mobile-spec",
-      [
-        "# Mobile Panels Spec",
-        "",
-        "Touch targets on viewports `<= 600px` must be at least **44px**.",
-        "",
-        "- Sheet header close & pin controls: `44px`",
-        "- Directory entries in `webview/src/panels/FilesPanel.tsx`: `44px` row height",
-        "",
-      ].join("\n"),
-      null,
+      "Mobile Panels Spec",
+      "Touch targets on viewports `<= 600px` must be at least **44px**.",
+      "Sheet header close & pin controls: `44px`",
+      "Directory entries in `webview/src/panels/FilesPanel.tsx`: `44px` row height",
     );
 
     // Last: the index is what makes the server load the workspaces.

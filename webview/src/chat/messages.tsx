@@ -44,10 +44,19 @@ import {
 import { shortModel } from "../workspace/models";
 import { agentNameColor } from "../workspace/agents";
 
-function renderMentionContent(content: string, agents: AgentInfo[]) {
+export function workerReportPrefix(content: string): string | undefined {
+  return /^(Finished|Progress):(?=\r?\n|$)/.exec(content)?.[0];
+}
+
+function renderMentionContent(content: string, agents: AgentInfo[], workerAgent?: AgentInfo) {
   const match = content.match(/^@(\S+)(\s+|$)/);
   if (!match) {
-    return <MdBlock>{content}</MdBlock>;
+    const workerPrefix = workerAgent && workerReportPrefix(content);
+    return (
+      <MdBlock workerAgent={workerPrefix ? workerAgent : undefined} workerPrefix={workerPrefix}>
+        {content}
+      </MdBlock>
+    );
   }
   const mentionName = match[1];
   const rest = content.slice(match[0].length);
@@ -1427,6 +1436,7 @@ export const MessageItem = memo(function MessageItem({
   user = DEFAULT_USER,
   msg,
   agents,
+  workerAgent,
   compact,
   highlight,
   hasReply,
@@ -1440,6 +1450,7 @@ export const MessageItem = memo(function MessageItem({
 }: {
   msg: Message;
   agents: AgentInfo[];
+  workerAgent?: AgentInfo;
   user?: typeof DEFAULT_USER;
   compact?: boolean;
   highlight?: boolean;
@@ -1754,7 +1765,11 @@ export const MessageItem = memo(function MessageItem({
             {isUser
               ? msg.content && (
                   <div className="message-content" onCopy={copySelectionAsMarkdown}>
-                    {renderMentionContent(msg.content, agents)}
+                    {renderMentionContent(
+                      msg.content,
+                      agents,
+                      from?.role === "worker" ? workerAgent : undefined,
+                    )}
                   </div>
                 )
               : segments.length > 0 && (

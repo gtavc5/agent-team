@@ -1,13 +1,20 @@
 import { describe, it, expect, vi } from "vitest";
-import { render, fireEvent, act } from "@testing-library/react";
-import { SubAgentItem, StepGroup, MessageItem, CreateWorkspaceDialog } from "../src/App";
-import { HostInfo } from "../src/state/useServer";
-import { StreamEvent, Message, AgentInfo } from "../src/state/useServer";
+import { render, fireEvent } from "@testing-library/react";
+import { SubAgentItem } from "../src/App";
+import type { StreamEvent, Message } from "../src/state/useServer";
 import { applyEventsToMessage } from "../src/state/stream";
 import { readTracePage } from "../../shared/subagent-trace";
 import { MessageBoundary } from "../src/chat/messages";
 import { SubagentTraceContext } from "../src/chat/subagentTrace";
 import { TranscriptChoiceScope } from "../src/chat/transcriptChoices";
+import {
+  advanceTime,
+  event,
+  expectStaticStep,
+  messageView,
+  renderCreateDialog,
+  renderStep,
+} from "./helpers/appTestKit";
 import { agent, message } from "./helpers/fixtures";
 
 const sa = (over: Partial<NonNullable<StreamEvent["subagent"]>> = {}): StreamEvent => ({
@@ -116,47 +123,33 @@ describe("StepGroup", () => {
   it.each(["", "\n  "])(
     "keeps %j persisted thinking static even when steps default open",
     (content) => {
-      const { container, queryByRole } = render(
-        <StepGroup
-          defaultOpen
-          group={{
-            step: 0,
-            events: [{ kind: "thinking", content, contentLength: 0 }],
-          }}
-        />,
-      );
-      const header = container.querySelector<HTMLElement>(".step-header")!;
-      expect(header.textContent).toBe("1 thinking");
-      expect(header.classList.contains("step-header-static")).toBe(true);
-      expect(queryByRole("button", { name: "Expand steps" })).toBeNull();
-      expect(container.querySelector(".events-list")).toBeNull();
-      expect(container.querySelector(".trace-collapse")).toBeNull();
-      fireEvent.click(header);
-      expect(container.querySelector(".events-list")).toBeNull();
+      const view = renderStep([event("thinking", { content, contentLength: 0 })], {
+        defaultOpen: true,
+      });
+      expectStaticStep(view, "1 thinking");
     },
   );
 
   it("omits the step box entirely when a segment only contains a subagent", () => {
-    const { container } = render(<StepGroup group={{ step: 0, events: [sa()] }} />);
+    const { container } = renderStep([sa()]);
     expect(container.querySelector(".step-group")).toBeNull();
     expect(container.querySelector(".subagent-item")).toBeTruthy();
   });
 });
 
 describe("MessageItem", () => {
-  const agents = [agent("a1", { name: "Alice", model: "claude-fable-5", avatar: "🤖" })];
+  const view = messageView([agent("a1", { name: "Alice", model: "claude-fable-5", avatar: "🤖" })]);
   const msg = (over: Partial<Message>) => message("m1", { agentId: "a1", timestamp: 0, ...over });
 
   it("renders the user's name and image or text avatar", () => {
     const message = msg({ kind: "user", content: "Hello" });
-    const d = render(<MessageItem msg={message} agents={[]} />);
+    const view = messageView([]);
+    const d = render(view(message));
     expect(d.getByAltText("You").getAttribute("src")).toBe("avatars/header.jpg");
     expect(d.getByText("You")).toBeTruthy();
-    d.rerender(
-      <MessageItem msg={message} agents={[]} user={{ name: "Ada", avatar: "avatars/ada.png" }} />,
-    );
+    d.rerender(view(message, { user: { name: "Ada", avatar: "avatars/ada.png" } }));
     expect(d.getByAltText("Ada").getAttribute("src")).toBe("avatars/ada.png");
-    d.rerender(<MessageItem msg={message} agents={[]} user={{ name: "Ada", avatar: "⭐" }} />);
+    d.rerender(view(message, { user: { name: "Ada", avatar: "⭐" } }));
     expect(d.getByText("Ada")).toBeTruthy();
     expect(d.getByText("⭐")).toBeTruthy();
     expect(d.queryByRole("img")).toBeNull();
@@ -166,17 +159,10 @@ describe("MessageItem", () => {
     const part1 = "Let me read the file first.";
     const part2 = "Done — the bug is in the parser.";
     const events: StreamEvent[] = [
-      {
-        kind: "tool_use",
-        content: "Read /a",
-        toolUseId: "t1",
-        contentOffset: part1.length,
-      },
+      event("tool_use", { content: "Read /a", toolUseId: "t1", contentOffset: part1.length }),
       { ...sa({ status: "completed" }), contentOffset: part1.length },
     ];
-    const { container, getByText } = render(
-      <MessageItem msg={msg({ content: part1 + part2, events })} agents={agents} />,
-    );
+    const { container, getByText } = render(view(msg({ content: part1 + part2, events })));
 
     // Both text segments render, split around the event group.
     expect(getByText(part1)).toBeTruthy();
@@ -211,9 +197,7 @@ describe("MessageItem", () => {
             ]
           : [["thinking", 0]],
       );
-      const { container } = render(
-        <MessageItem msg={{ ...streamed, status: "done" }} agents={agents} />,
-      );
+      const { container } = render(view({ ...streamed, status: "done" }));
       const segments = container.querySelectorAll(".message-content > div");
       expect(segments).toHaveLength(2);
       expect(segments[0].querySelector(".step-summary")?.textContent).toBe("1 thinking");
@@ -234,31 +218,25 @@ describe("MessageItem", () => {
       { kind: "tool_use", toolName: "Read", content: "**Read** `a.ts`", contentOffset: 0 },
     ];
     const live = msg({ events, status: "streaming" });
-    const { container, rerender } = render(<MessageItem msg={live} agents={agents} />);
+    const { container, rerender } = render(view(live));
     fireEvent.click(container.querySelector(".step-header")!);
     expect(container.querySelector(".step-group.open")).not.toBeNull();
-    rerender(<MessageItem msg={{ ...live, content: "Found it" }} agents={agents} />);
+    rerender(view({ ...live, content: "Found it" }));
     expect(container.querySelector(".step-group.open")).not.toBeNull();
     expect(container.textContent).toContain("Found it");
   });
 
+  function quotedReply(messageId: string, fromAvatar = "A", fields: Partial<Message> = {}) {
+    return msg({
+      kind: "user",
+      forwardRef: { messageId, fromAgent: "Alice", fromAvatar, preview: "the answer" },
+      ...fields,
+    });
+  }
+
   it("shows a forwarded message's agent avatar as an image", () => {
-    const { container } = render(
-      <MessageItem
-        msg={msg({
-          kind: "user",
-          agentId: null,
-          content: "look at this",
-          forwardRef: {
-            messageId: "x",
-            fromAgent: "Alice",
-            fromAvatar: "avatars/Alice.jpg",
-            preview: "the answer",
-          },
-        })}
-        agents={agents}
-      />,
-    );
+    const reply = quotedReply("x", "avatars/Alice.jpg", { agentId: null, content: "look at this" });
+    const { container } = render(view(reply));
     const who = container.querySelector(".forward-ref-agent")!;
     expect(who.textContent).toBe("Alice");
     expect(who.querySelector("img")!.getAttribute("src")).toBe("avatars/Alice.jpg");
@@ -266,18 +244,8 @@ describe("MessageItem", () => {
 
   it("jumps from the reference button, its arrow, and its preview", () => {
     const onJumpToMessage = vi.fn();
-    const reply = msg({
-      kind: "user",
-      forwardRef: {
-        messageId: "original",
-        fromAgent: "Alice",
-        fromAvatar: "A",
-        preview: "the answer",
-      },
-    });
-    const { getByRole, getByText } = render(
-      <MessageItem msg={reply} agents={agents} onJumpToMessage={onJumpToMessage} />,
-    );
+    const reply = quotedReply("original");
+    const { getByRole, getByText } = render(view(reply, { onJumpToMessage }));
     const ref = getByRole("button", { name: "Jump to quoted message from Alice: the answer" });
     expect(ref.getAttribute("type")).toBe("button");
     fireEvent.click(ref);
@@ -290,13 +258,8 @@ describe("MessageItem", () => {
     ["missing handler", "original", undefined],
     ["empty ID", "", vi.fn()],
   ])("keeps a static preview with %s", (_, messageId, onJumpToMessage) => {
-    const reply = msg({
-      kind: "user",
-      forwardRef: { messageId, fromAgent: "Alice", fromAvatar: "A", preview: "the answer" },
-    });
-    const { container, queryByRole } = render(
-      <MessageItem msg={reply} agents={agents} onJumpToMessage={onJumpToMessage} />,
-    );
+    const reply = quotedReply(messageId);
+    const { container, queryByRole } = render(view(reply, { onJumpToMessage }));
     const ref = container.querySelector("div.forward-ref")!;
     expect(ref.textContent).toContain("the answer");
     expect(queryByRole("button", { name: /jump to quoted message/i })).toBeNull();
@@ -307,89 +270,71 @@ describe("MessageItem", () => {
   it("wires cancel through to the owning agent", () => {
     const onCancelSubagent = vi.fn();
     const events: StreamEvent[] = [sa({ status: "running" })];
-    const { getByTitle } = render(
-      <MessageItem
-        msg={msg({ events, status: "streaming" })}
-        agents={agents}
-        onCancelSubagent={onCancelSubagent}
-      />,
-    );
+    const { getByTitle } = render(view(msg({ events, status: "streaming" }), { onCancelSubagent }));
     fireEvent.click(getByTitle("Cancel this subagent"));
     expect(onCancelSubagent).toHaveBeenCalledWith("a1", "task-1");
   });
 });
 
 describe("CreateWorkspaceDialog", () => {
-  const hosts: HostInfo[] = [{ id: "local", label: "Local", type: "local", connected: true }];
-
-  function setup(dirSuggestions = { prefix: "", dirs: [] as string[] }) {
-    const onCreate = vi.fn();
-    const onListDirs = vi.fn();
-    const dialog = (suggestions: typeof dirSuggestions) => (
-      <CreateWorkspaceDialog
-        hosts={hosts}
-        onClose={() => {}}
-        onCreate={onCreate}
-        onListDirs={onListDirs}
-        dirSuggestions={suggestions}
-      />
-    );
-    const utils = render(dialog(dirSuggestions));
-    const pathInput = utils.getByPlaceholderText("~/workspace/...") as HTMLInputElement;
-    const suggest = (prefix: string, ...dirs: string[]) => utils.rerender(dialog({ prefix, dirs }));
-    return { ...utils, onCreate, onListDirs, pathInput, suggest };
+  function setup() {
+    const view = renderCreateDialog();
+    const pathInput = view.getByPlaceholderText("~/workspace/...") as HTMLInputElement;
+    const typePath = (value: string) => fireEvent.change(pathInput, { target: { value } });
+    return { ...view, pathInput, typePath };
   }
 
-  it("requests directory completion while typing (debounced)", () => {
+  function withSuggestions(path = "/home/ex") {
+    const view = setup();
+    view.typePath(path);
+    view.suggest("/home/ex", "/home/example/");
+    return view;
+  }
+
+  const withDirectoryTimers = (test: () => void) => () => {
     vi.useFakeTimers();
     try {
-      const { onListDirs, pathInput } = setup();
-      fireEvent.change(pathInput, { target: { value: "/home/e" } });
-      fireEvent.change(pathInput, { target: { value: "/home/ex" } });
+      test();
+    } finally {
+      vi.useRealTimers();
+    }
+  };
+
+  it(
+    "requests directory completion while typing (debounced)",
+    withDirectoryTimers(() => {
+      const { onListDirs, typePath } = setup();
+      typePath("/home/e");
+      typePath("/home/ex");
       expect(onListDirs).not.toHaveBeenCalled();
       vi.advanceTimersByTime(150);
       // Only the final value survives the debounce.
       expect(onListDirs).toHaveBeenCalledTimes(1);
       expect(onListDirs).toHaveBeenCalledWith("/home/ex");
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+    }),
+  );
 
   it("shows suggestions matching the current input and completes on click", () => {
-    const { pathInput, getByText, suggest } = setup();
-    fireEvent.change(pathInput, { target: { value: "/home/ex" } });
-    suggest("/home/ex", "/home/example/");
+    const { pathInput, getByText } = withSuggestions();
     fireEvent.mouseDown(getByText("/home/example/"));
     expect(pathInput.value).toBe("/home/example/");
   });
 
   it("ignores stale suggestions for older input", () => {
-    const { pathInput, baseElement, suggest } = setup();
-    fireEvent.change(pathInput, { target: { value: "/tmp/x" } });
-    suggest("/home/ex", "/home/example/");
+    const { baseElement } = withSuggestions("/tmp/x");
     expect(baseElement.querySelector(".dir-suggest")).toBeNull();
   });
 
   it("submits name + path, defaulting the name to the folder basename", () => {
-    const { pathInput, onCreate, getByText } = setup();
-    fireEvent.change(pathInput, { target: { value: "/home/example/clice" } });
+    const { typePath, onCreate, getByText } = setup();
+    typePath("/home/example/clice");
     fireEvent.click(getByText("Create session"));
     expect(onCreate).toHaveBeenCalledWith("clice", "/home/example/clice", "local", undefined);
   });
 
   it("names the project a folder outside every project starts, and only that", () => {
-    const onCreate = vi.fn();
-    const { getByPlaceholderText, queryByLabelText, getByLabelText, getByText } = render(
-      <CreateWorkspaceDialog
-        hosts={hosts}
-        onClose={() => {}}
-        onCreate={onCreate}
-        onListDirs={() => {}}
-        dirSuggestions={{ prefix: "", dirs: [] }}
-        projectFolders={["/repo/clice", "/wt/clice-x"]}
-      />,
-    );
+    const { getByPlaceholderText, queryByLabelText, getByLabelText, getByText, onCreate } =
+      renderCreateDialog({ projectFolders: ["/repo/clice", "/wt/clice-x"] });
     const pathInput = getByPlaceholderText("~/workspace/...");
     for (const known of ["/repo/clice", "/repo/clice/src/", "/wt/clice-x"]) {
       fireEvent.change(pathInput, { target: { value: known } });
@@ -402,81 +347,53 @@ describe("CreateWorkspaceDialog", () => {
     expect(onCreate).toHaveBeenCalledWith("clice2", "/repo/clice2", "local", "Clice Two");
   });
 
-  it("closes the suggestion list when the path input loses focus (mobile has no Esc)", () => {
-    vi.useFakeTimers();
-    try {
-      const { pathInput, baseElement, suggest } = setup();
-      fireEvent.change(pathInput, { target: { value: "/home/ex" } });
-      suggest("/home/ex", "/home/example/");
+  it(
+    "closes the suggestion list when the path input loses focus (mobile has no Esc)",
+    withDirectoryTimers(() => {
+      const { pathInput, baseElement } = withSuggestions();
       expect(baseElement.querySelector(".dir-suggest")).not.toBeNull();
 
       fireEvent.blur(pathInput);
-      act(() => {
-        vi.advanceTimersByTime(200);
-      });
+      advanceTime(200);
       expect(baseElement.querySelector(".dir-suggest")).toBeNull();
 
       // Refocusing brings it back before the user types anything.
       fireEvent.focus(pathInput);
       expect(baseElement.querySelector(".dir-suggest")).not.toBeNull();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+    }),
+  );
 
-  it("keeps the list open across a quick blur/focus (tapping a suggestion)", () => {
-    vi.useFakeTimers();
-    try {
-      const { pathInput, baseElement, suggest } = setup();
-      fireEvent.change(pathInput, { target: { value: "/home/ex" } });
-      suggest("/home/ex", "/home/example/");
+  it(
+    "keeps the list open across a quick blur/focus (tapping a suggestion)",
+    withDirectoryTimers(() => {
+      const { pathInput, baseElement } = withSuggestions();
       fireEvent.blur(pathInput);
       fireEvent.focus(pathInput); // cancels the pending close
-      act(() => {
-        vi.advanceTimersByTime(300);
-      });
+      advanceTime(300);
       expect(baseElement.querySelector(".dir-suggest")).not.toBeNull();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+    }),
+  );
 });
 
 describe("MessageItem delivery state", () => {
-  const agents: AgentInfo[] = [
-    {
-      id: "a1",
-      name: "Alice",
-      model: "m",
-      avatar: "A",
-      color: "#888",
-      isDefault: true,
-      effort: "high",
-      fast: true,
-    },
-  ];
-  const queuedMsg: Message = {
-    id: "mq",
+  const viewMessage = messageView([
+    agent("a1", { name: "Alice", model: "m", effort: "high", fast: true }),
+  ]);
+  const queuedMsg = message("mq", {
     kind: "user",
     agentId: null,
     content: "do this next",
     timestamp: 0,
     status: "queued",
     queuedFor: "a1",
-  };
+  });
 
   const view = (
     status: Message["status"],
     queuedFor = "a1",
     pendingDelivery?: Message["pendingDelivery"],
     hasReply = false,
-  ) => (
-    <MessageItem
-      msg={{ ...queuedMsg, status, queuedFor, pendingDelivery }}
-      agents={agents}
-      hasReply={hasReply}
-    />
-  );
+  ) => viewMessage({ ...queuedMsg, status, queuedFor, pendingDelivery }, { hasReply });
 
   it.each([
     ["starting", "done"],
@@ -549,11 +466,7 @@ describe("MessageItem delivery state", () => {
 
   it("offers no cancel for a message handed to the running turn", () => {
     const { container, queryByTitle } = render(
-      <MessageItem
-        msg={{ ...queuedMsg, steering: true }}
-        agents={agents}
-        onCancelQueued={vi.fn()}
-      />,
+      viewMessage({ ...queuedMsg, steering: true }, { onCancelQueued: vi.fn() }),
     );
     expect(container.querySelector(".queued-badge")!.textContent).toBe("queued");
     expect(queryByTitle("Remove from queue")).toBeNull();
@@ -561,33 +474,26 @@ describe("MessageItem delivery state", () => {
 
   it("renders normally once the message leaves the queue", () => {
     const { container } = render(
-      <MessageItem msg={{ ...queuedMsg, status: "done", queuedFor: undefined }} agents={agents} />,
+      viewMessage({ ...queuedMsg, status: "done", queuedFor: undefined }),
     );
     expect(container.querySelector(".queued-badge")).toBeNull();
     expect(container.querySelector(".message")!.className).not.toContain("message-queued");
   });
 });
 
+const legacyMessage = (content: string, events: StreamEvent[]) =>
+  messageView([agent("a1", { name: "A", model: "m", avatar: "x", color: "#fff" })])(
+    message("m", { agentId: "a1", timestamp: 0, content, events }),
+  );
+
 describe("MessageItem events without contentOffset", () => {
   it("renders them after the text instead of dropping them", () => {
-    const agents: AgentInfo[] = [
-      { id: "a1", name: "A", model: "m", avatar: "x", color: "#fff", isDefault: true },
-    ];
     const events: StreamEvent[] = [
       { kind: "tool_use", content: "**Read** `a`", contentOffset: 0 },
       { kind: "notice", level: "warning", content: "late banner" },
       { kind: "error", content: "boom" },
     ];
-    const msg: Message = {
-      id: "m",
-      kind: "agent",
-      agentId: "a1",
-      content: "Some text.",
-      timestamp: 0,
-      status: "done",
-      events,
-    };
-    const { container } = render(<MessageItem msg={msg} agents={agents} />);
+    const { container } = render(legacyMessage("Some text.", events));
     expect(container.querySelector(".banner")!.textContent).toContain("late banner");
     // The tool call is the only boxed event; notice and error are banners.
     const stepGroups = container.querySelectorAll(".step-group");
@@ -607,32 +513,14 @@ describe("MessageItem events without contentOffset", () => {
 
 describe("MessageItem subagent lifecycle placement", () => {
   it("keeps progress/done events with their start even without an offset", () => {
-    const agents: AgentInfo[] = [
-      { id: "a1", name: "A", model: "m", avatar: "x", color: "#fff", isDefault: true },
-    ];
-    const events: StreamEvent[] = [
-      {
-        kind: "subagent_start",
-        content: "",
+    const events = [
+      event("subagent_start", {
         contentOffset: 0,
         subagent: { taskId: "t", description: "search", agentType: "Explore", status: "running" },
-      },
-      {
-        kind: "subagent_done",
-        content: "",
-        subagent: { taskId: "t", description: "", status: "completed" },
-      },
+      }),
+      event("subagent_done", { subagent: { taskId: "t", description: "", status: "completed" } }),
     ];
-    const msg: Message = {
-      id: "m",
-      kind: "agent",
-      agentId: "a1",
-      content: "Delegating.",
-      timestamp: 0,
-      status: "done",
-      events,
-    };
-    const { container } = render(<MessageItem msg={msg} agents={agents} />);
+    const { container } = render(legacyMessage("Delegating.", events));
     const items = container.querySelectorAll(".subagent-item");
     expect(items).toHaveLength(1);
     expect(items[0].className).toContain("subagent-completed");
@@ -642,22 +530,12 @@ describe("MessageItem subagent lifecycle placement", () => {
 
 describe("legacy messages without any contentOffset", () => {
   it("renders the work before the answer, as it happened", () => {
-    const agents: AgentInfo[] = [
-      { id: "a1", name: "A", model: "m", avatar: "x", color: "#fff", isDefault: true },
-    ];
-    const msg: Message = {
-      id: "m",
-      kind: "agent",
-      agentId: "a1",
-      content: "The answer.",
-      timestamp: 0,
-      status: "done",
-      events: [
+    const { container } = render(
+      legacyMessage("The answer.", [
         { kind: "thinking", content: "hmm" },
         { kind: "tool_use", content: "**Read** `a`" },
-      ],
-    };
-    const { container } = render(<MessageItem msg={msg} agents={agents} />);
+      ]),
+    );
     const body = container.querySelector(".message-content")!;
     const order = [...body.querySelectorAll(".step-group, p")].map((el) =>
       el.classList.contains("step-group") ? "step" : "text",
@@ -667,19 +545,12 @@ describe("legacy messages without any contentOffset", () => {
 });
 
 describe("system messages", () => {
-  const system = (content: string): Message => ({
-    id: "s",
-    kind: "system",
-    agentId: null,
-    content,
-    timestamp: 1,
-    status: "done",
-  });
+  const view = messageView([]);
+  const system = (content: string) =>
+    view(message("s", { kind: "system", agentId: null, content }));
 
   it("show an image avatar as the image, not its path", () => {
-    const { container } = render(
-      <MessageItem msg={system("avatars/Alice.jpg **Alice** joined the team")} agents={[]} />,
-    );
+    const { container } = render(system("avatars/Alice.jpg **Alice** joined the team"));
     expect(container.querySelector(".system-avatar")!.getAttribute("src")).toBe(
       "avatars/Alice.jpg",
     );
@@ -687,9 +558,7 @@ describe("system messages", () => {
   });
 
   it("leave an emoji avatar, and other text, as written", () => {
-    const { container } = render(
-      <MessageItem msg={system("🤖 **Bot** context cleared")} agents={[]} />,
-    );
+    const { container } = render(system("🤖 **Bot** context cleared"));
     expect(container.querySelector(".system-avatar")).toBeNull();
     expect(container.textContent).toBe("🤖 Bot context cleared");
   });
@@ -697,29 +566,13 @@ describe("system messages", () => {
 
 describe("the model in a reply's header", () => {
   it("is the one the turn ran on, not the agent's model now", () => {
-    const agents: AgentInfo[] = [
-      {
-        id: "a",
-        name: "A",
-        model: "claude-fable-5-1",
-        avatar: "A",
-        color: "#fff",
-        isDefault: true,
-      },
-    ];
-    const reply = (model?: string): Message => ({
-      id: "r",
-      kind: "agent",
-      agentId: "a",
-      content: "done",
-      timestamp: 1,
-      status: "done",
-      ...(model && { model }),
-    });
-    const before = render(<MessageItem msg={reply("claude-opus-5-5")} agents={agents} />);
+    const view = messageView([agent("a", { name: "A", model: "claude-fable-5-1", color: "#fff" })]);
+    const reply = (model?: string) =>
+      view(message("r", { content: "done", ...(model && { model }) }));
+    const before = render(reply("claude-opus-5-5"));
     expect(before.container.querySelector(".message-model")!.textContent).toBe("opus 5.5");
     before.unmount();
-    const old = render(<MessageItem msg={reply()} agents={agents} />);
+    const old = render(reply());
     expect(old.container.querySelector(".message-model")!.textContent).toBe("fable 5.1");
   });
 });

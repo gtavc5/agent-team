@@ -1,3 +1,4 @@
+import { deferred } from "./helpers/async";
 // The real Server in-process over a seeded data dir, with in-memory sessions.
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import * as fs from "fs";
@@ -9,6 +10,7 @@ import WebSocket from "ws";
 import type { Message, WorkspaceState, AgentState } from "../../src/workspace/workspace";
 import type { Project } from "../../src/project/store";
 import type { Objective } from "../../src/project/objectives";
+import { workerBoardToolNames } from "./helpers/project-scenarios";
 
 import { PushStore } from "../../src/push/store";
 import { Server } from "../../src/server/server";
@@ -177,9 +179,6 @@ afterEach(async () => {
   }
 });
 
-const deployRpc = (server: Server) => (message: Record<string, unknown>) =>
-  server["deploy"]!.request(message);
-
 function trackStartSessionDescription() {
   const setPanelTools = vi.spyOn(TestSession.prototype, "setPanelTools");
   return () =>
@@ -191,18 +190,12 @@ function trackStartSessionDescription() {
 
 function holdFirstSend(leadSession: TestSession): () => void {
   const origSend = leadSession.send.bind(leadSession);
-  let releaseColdStart!: () => void;
-  let firstSend = true;
-  vi.spyOn(leadSession, "send").mockImplementation((input) => {
-    if (!firstSend) return origSend(input);
-    firstSend = false;
-    return new Promise<void>((resolve) => {
-      releaseColdStart = () => {
-        void origSend(input).then(resolve);
-      };
-    });
+  const gate = deferred();
+  vi.spyOn(leadSession, "send").mockImplementationOnce(async (input) => {
+    await gate.promise;
+    await origSend(input);
   });
-  return () => releaseColdStart();
+  return gate.resolve;
 }
 
 const useRecoveryClock = () => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
@@ -217,6 +210,29 @@ const until = async (cond: () => boolean, what: string) => {
   }
   if (!cond()) throw new Error(`timed out waiting for ${what}`);
 };
+
+type Frame = Record<string, unknown>;
+
+const framesOfType = (frames: Frame[], type: string) =>
+  frames.filter((frame) => frame.type === type);
+const hasFrame = (frames: Frame[], type: string, matches: (frame: Frame) => boolean = () => true) =>
+  frames.some((frame) => frame.type === type && matches(frame));
+const newMessage = (frames: Frame[], content: string, status?: Message["status"]) =>
+  hasFrame(frames, "new_message", (f) => {
+    const message = f.message as Message | undefined;
+    return message?.content === content && (status === undefined || message?.status === status);
+  });
+
+function waitForLaunch(count: number, what: string) {
+  return until(() => launches.length === count, what);
+}
+
+function workspaceUpdates(frames: Frame[], workspaceId: string) {
+  return frames
+    .filter((f) => f.type === "workspace_updated")
+    .map((f) => f.workspace as { id: string; awaitsUser?: boolean })
+    .filter((w) => w.id === workspaceId);
+}
 
 const HISTORY: Message[] = [
   { id: "h1", kind: "user", agentId: null, content: "old prompt", timestamp: 1000, status: "done" },
@@ -269,37 +285,36 @@ function seed(
     ms !== undefined && { pausedUntil: now + ms, lastPrompt: "carry on" };
   const cache = path.join(base, ".agent-team", "cache");
   fs.mkdirSync(path.join(cache, "workspaces"), { recursive: true });
-  const states: WorkspaceState[] = [
-    {
+  const savedWorkspace = (
+    state: Omit<WorkspaceState, "project" | "hostId" | "cwd">,
+  ): WorkspaceState => ({
+    project: "repo",
+    hostId: "local",
+    cwd: root,
+    ...state,
+  });
+  const states = [
+    savedWorkspace({
       id: "ws-lead",
       name: "demo · lead",
-      project: "repo",
-      hostId: "local",
-      cwd: root,
       agents: [agent("a-lead", "Lead", root)],
       createdAt: 1,
       archivedAt: opts.leadArchived ? 5 : null,
       messages: [],
       projectLink: { projectId: "proj-1", role: "lead" },
-    },
-    {
+    }),
+    savedWorkspace({
       id: "ws-w",
       name: "worker",
-      project: "repo",
-      hostId: "local",
-      cwd: root,
       agents: [agent("a-w", "Worker", root)],
       createdAt: 1,
       archivedAt: 5,
       messages: HISTORY,
       projectLink: { projectId: "proj-1", role: "worker" },
-    },
-    {
+    }),
+    savedWorkspace({
       id: "ws-live",
       name: "live",
-      project: "repo",
-      hostId: "local",
-      cwd: root,
       agents: [{ ...agent("a-live", "Live", root), ...paused(opts.livePaused) }],
       createdAt: now,
       messages: opts.liveQueued
@@ -317,18 +332,15 @@ function seed(
           ]
         : [],
       projectLink: { projectId: "proj-1", role: "worker" },
-    },
-    {
+    }),
+    savedWorkspace({
       id: "ws-orphan",
       name: "orphan",
-      project: "repo",
-      hostId: "local",
-      cwd: root,
       agents: [{ ...agent("a-o", "O", root), ...paused(opts.orphanPaused ?? opts.livePaused) }],
       createdAt: now,
       messages: [],
       projectLink: { projectId: "proj-gone", role: "worker" },
-    },
+    }),
   ];
   for (const s of states) saveWorkspace(base, s);
   saveIndex(
@@ -363,7 +375,33 @@ async function start(base: string, web: string, deploy = false, bootFence?: stri
   const client = (ws = new WebSocket(`ws://127.0.0.1:${port}/`));
   const { frames, send } = await watchClient(client, until);
   const init = frames.find((f) => f.type === "init")!;
-  return { server, port, frames, init, send, stop };
+  const prompt = (
+    workspaceId: string,
+    content: string,
+    extra: { requestId?: string; images?: unknown[] } = {},
+  ) => send({ type: "send_message", workspaceId, content, ...extra });
+  const waitForFrame = (
+    type: string,
+    what: string,
+    matches: (frame: Frame) => boolean = () => true,
+  ) => until(() => hasFrame(frames, type, matches), what);
+  const rpc = (message: Record<string, unknown>) => server["deploy"]!.request(message);
+  return { server, port, frames, init, send, stop, prompt, waitForFrame, rpc };
+}
+
+async function startQuietly(base: string, web: string) {
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  const running = await start(base, web);
+  const stopQuietly = async () => {
+    await running.stop();
+    log.mockRestore();
+  };
+  return { ...running, stopQuietly };
+}
+
+async function startSeeded(options?: Parameters<typeof seed>[0], deploy = false) {
+  const dirs = seed(options);
+  return { ...dirs, ...(await start(dirs.base, dirs.web, deploy)) };
 }
 
 // A workspace as saved: what it is, and its history.
@@ -421,44 +459,22 @@ describe("server ACP proxy lifecycle", () => {
 
 describe("server restart with projects", () => {
   it("persists a local model change before sending its receipt and correlates malformed-image errors", async () => {
-    const { base, web } = seed();
-    const { frames, send } = await start(base, web);
-    send({
-      type: "send_message",
-      workspaceId: "ws-lead",
-      content: "/model gpt-5.6-sol",
-      requestId: "model",
-    });
-    await until(
-      () => frames.some((f) => f.type === "send_receipt" && f.requestId === "model"),
-      "model receipt",
-    );
+    const { base, frames, prompt, waitForFrame } = await startSeeded();
+    prompt("ws-lead", "/model gpt-5.6-sol", { requestId: "model" });
+    await waitForFrame("send_receipt", "model receipt", (f) => f.requestId === "model");
     expect(readState(base, "ws-lead").agents[0].model).toBe("gpt-5.6-sol");
-    send({
-      type: "send_message",
-      workspaceId: "ws-lead",
-      content: "look",
+    prompt("ws-lead", "look", {
       images: [{ url: null }],
       requestId: "bad-image",
     });
-    await until(
-      () => frames.some((f) => f.type === "error" && f.requestId === "bad-image"),
-      "correlated image error",
-    );
-    expect(frames.some((f) => f.type === "send_receipt" && f.requestId === "bad-image")).toBe(
-      false,
-    );
+    await waitForFrame("error", "correlated image error", (f) => f.requestId === "bad-image");
+    expect(hasFrame(frames, "send_receipt", (f) => f.requestId === "bad-image")).toBe(false);
   });
   it("treats the lead's own turn as busy, then gates sends and resumes after unseal", async () => {
-    const { base, web } = seed();
-    const { server, frames, send } = await start(base, web, true);
-    const rpc = deployRpc(server);
+    const { send, rpc, waitForFrame } = await startSeeded(undefined, true);
     const input = { type: "send_message", workspaceId: "ws-lead", content: "schedule deploy" };
     send({ ...input, requestId: "one" });
-    await until(
-      () => frames.some((f) => f.type === "send_receipt" && f.requestId === "one"),
-      "admitted lead send",
-    );
+    await waitForFrame("send_receipt", "admitted lead send", (f) => f.requestId === "one");
     expect(launches).toHaveLength(1);
     const status = await rpc({ cmd: "status" });
     expect(status.blockers).toMatchObject({ workspaces: 1 });
@@ -470,40 +486,27 @@ describe("server restart with projects", () => {
     );
     expect(await rpc(seal)).toMatchObject({ sealed: true, commitReady: true });
     send({ ...input, requestId: "two", content: "keep this draft" });
-    await until(
-      () => frames.some((f) => f.type === "error" && f.requestId === "two" && f.retryable === true),
+    await waitForFrame(
+      "error",
       "retryable seal rejection",
+      (f) => f.requestId === "two" && f.retryable === true,
     );
     expect(launches[0].prompts).toEqual(["schedule deploy"]);
     await rpc({ ...seal, cmd: "unseal" });
     send({ ...input, requestId: "three", content: "keep this draft" });
-    await until(
-      () => frames.some((f) => f.type === "send_receipt" && f.requestId === "three"),
-      "admitted retry",
-    );
+    await waitForFrame("send_receipt", "admitted retry", (f) => f.requestId === "three");
     expect(launches[0].prompts).toEqual(["schedule deploy", "keep this draft"]);
   });
 
   it("sends send_receipt on acceptance without waiting for cold-start session.send()", async () => {
-    const { base, web } = seed();
-    const { server, frames, send } = await start(base, web, true);
-    const rpc = deployRpc(server);
+    const { frames, rpc, prompt } = await startSeeded(undefined, true);
     const releaseColdStart = holdFirstSend(sessionsByAgent.get("a-lead")!);
 
-    send({
-      type: "send_message",
-      workspaceId: "ws-lead",
-      content: "cold start msg",
-      requestId: "cold-1",
-    });
+    prompt("ws-lead", "cold start msg", { requestId: "cold-1" });
     await until(
       () =>
-        frames.some((f) => f.type === "send_receipt" && f.requestId === "cold-1") &&
-        frames.some(
-          (f) =>
-            f.type === "new_message" &&
-            (f.message as Message | undefined)?.content === "cold start msg",
-        ),
+        hasFrame(frames, "send_receipt", (f) => f.requestId === "cold-1") &&
+        newMessage(frames, "cold start msg"),
       "immediate receipt and user message during cold start",
     );
     expect(launches).toHaveLength(0);
@@ -511,26 +514,16 @@ describe("server restart with projects", () => {
     expect(status.blockers).toMatchObject({ workspaces: 1 });
     expect((status.blockers as { requests: number }).requests).toBeGreaterThanOrEqual(1);
 
-    send({
-      type: "send_message",
-      workspaceId: "ws-lead",
-      content: "queued while cold",
-      requestId: "cold-2",
-    });
+    prompt("ws-lead", "queued while cold", { requestId: "cold-2" });
     await until(
       () =>
-        frames.some((f) => f.type === "send_receipt" && f.requestId === "cold-2") &&
-        frames.some(
-          (f) =>
-            f.type === "new_message" &&
-            (f.message as Message | undefined)?.content === "queued while cold" &&
-            (f.message as Message | undefined)?.status === "queued",
-        ),
+        hasFrame(frames, "send_receipt", (f) => f.requestId === "cold-2") &&
+        newMessage(frames, "queued while cold", "queued"),
       "immediate receipt for follow-up queued during cold start",
     );
 
     releaseColdStart();
-    await until(() => launches.length === 1, "cold start completed");
+    await waitForLaunch(1, "cold start completed");
     expect(launches[0].prompts).toEqual(["cold start msg"]);
     launches[0].emit({ kind: "result", content: "" });
     await until(
@@ -541,9 +534,7 @@ describe("server restart with projects", () => {
   });
 
   it("preserves sendOrder admission receipts across a slow image download while dispatch stays pending", async () => {
-    const { base, web } = seed();
-    const { server, frames, send } = await start(base, web, true);
-    const rpc = deployRpc(server);
+    const { server, frames, rpc, prompt } = await startSeeded(undefined, true);
     let releaseDownload!: () => void;
     let downloadStarted = false;
     vi.spyOn(
@@ -565,28 +556,20 @@ describe("server restart with projects", () => {
 
     const releaseColdStart = holdFirstSend(sessionsByAgent.get("a-lead")!);
 
-    send({
-      type: "send_message",
-      workspaceId: "ws-lead",
-      content: "with slow image",
+    prompt("ws-lead", "with slow image", {
       images: [{ name: "delayed.png", url: "/uploads/delayed.png" }],
       requestId: "img-1",
     });
-    send({
-      type: "send_message",
-      workspaceId: "ws-lead",
-      content: "after slow image",
-      requestId: "img-2",
-    });
+    prompt("ws-lead", "after slow image", { requestId: "img-2" });
     await until(() => downloadStarted, "slow image download started");
-    expect(frames.filter((f) => f.type === "send_receipt")).toEqual([]);
+    expect(framesOfType(frames, "send_receipt")).toEqual([]);
 
     releaseDownload();
     await until(
-      () => frames.filter((f) => f.type === "send_receipt").length === 2,
+      () => framesOfType(frames, "send_receipt").length === 2,
       "both receipts emitted in order before cold-start send resolves",
     );
-    expect(frames.filter((f) => f.type === "send_receipt").map((f) => f.requestId)).toEqual([
+    expect(framesOfType(frames, "send_receipt").map((f) => f.requestId)).toEqual([
       "img-1",
       "img-2",
     ]);
@@ -597,7 +580,7 @@ describe("server restart with projects", () => {
     expect((busyStatus.blockers as { requests: number }).requests).toBeGreaterThanOrEqual(1);
 
     releaseColdStart();
-    await until(() => launches.length === 1, "first image send dispatched");
+    await waitForLaunch(1, "first image send dispatched");
     launches[0].emit({ kind: "result", content: "" });
     await until(
       () => launches[0].prompts.includes("after slow image"),
@@ -621,7 +604,7 @@ describe("server restart with projects", () => {
     const { base, web } = seed();
     const transaction = path.join(base, "transaction.json");
     fs.writeFileSync(transaction, "{}");
-    const { frames, send } = await start(base, web, true, transaction);
+    const { send, waitForFrame } = await start(base, web, true, transaction);
     const input = {
       type: "send_message",
       workspaceId: "ws-lead",
@@ -635,10 +618,10 @@ describe("server restart with projects", () => {
     const inbox = path.join(base, ".agent-team/projects/proj-1/inbox.json");
     expect(fs.readFileSync(inbox, "utf8")).toContain("durable report behind the fence");
     send(input);
-    await until(
-      () =>
-        frames.some((f) => f.type === "error" && f.requestId === "fenced" && f.retryable === true),
+    await waitForFrame(
+      "error",
       "fenced send",
+      (f) => f.requestId === "fenced" && f.retryable === true,
     );
     expect(launches).toHaveLength(0);
     fs.unlinkSync(transaction);
@@ -659,24 +642,19 @@ describe("server restart with projects", () => {
     state.agents[0].session.config.effort = "low";
     saveWorkspace(base, state);
     closeHistory(base);
-    const { server, frames, send } = await start(base, web);
+    const { server, frames, prompt, waitForFrame } = await start(base, web);
     await until(
       () => frames.some((f) => JSON.stringify(f.models ?? f.config ?? null).includes("demo/model")),
       "Pi catalog",
     );
-    send({ type: "send_message", workspaceId: "ws-live", content: "/model demo/model" });
-    await until(
-      () =>
-        frames.some(
-          (f) =>
-            f.type === "agent_updated" &&
-            f.workspaceId === "ws-live" &&
-            (f.agent as AgentState).model === "demo/model",
-        ),
+    prompt("ws-live", "/model demo/model");
+    await waitForFrame(
+      "agent_updated",
       "replacement",
+      (f) => f.workspaceId === "ws-live" && (f.agent as AgentState).model === "demo/model",
     );
-    send({ type: "send_message", workspaceId: "ws-live", content: "first prompt" });
-    await until(() => launches.length === 1, "first dispatch");
+    prompt("ws-live", "first prompt");
+    await waitForLaunch(1, "first dispatch");
     expect(launches[0]).toMatchObject({
       cwd: root,
       model: "demo/model",
@@ -739,7 +717,7 @@ describe("server restart with projects", () => {
     });
     const { frames, send } = await start(base, web);
     const latestQuota = () =>
-      frames.filter((f) => f.type === "quota_snapshot").at(-1)?.quota as QuotaState | undefined;
+      framesOfType(frames, "quota_snapshot").at(-1)?.quota as QuotaState | undefined;
     const acpRow = (quota?: QuotaState) => quota?.rows.find((r) => r.provider === ACP);
     const initQuota = frames.find((f) => f.type === "init")?.quota as QuotaState;
     expect(initQuota.acpPrepareStep).toBe(acpReadiness.ACP_PREPARE_STEP);
@@ -778,8 +756,7 @@ describe("server restart with projects", () => {
   });
 
   it("distinguishes forced manual and non-forced provider-scoped WS refreshes", async () => {
-    const { base, web } = seed();
-    const { server, send } = await start(base, web);
+    const { server, send } = await startSeeded();
     const refresh = vi.spyOn(server["quota"], "refresh").mockResolvedValue();
     send({ type: "refresh_quota", force: true });
     send({ type: "refresh_quota", force: false, providers: ["kimi-coding"] });
@@ -791,10 +768,9 @@ describe("server restart with projects", () => {
   });
 
   it("refreshes only the completed turn's provider while a UI client is connected", async () => {
-    const { base, web } = seed();
-    const { server, send } = await start(base, web);
+    const { server, prompt } = await startSeeded();
     const refresh = vi.spyOn(server["quota"], "refresh").mockResolvedValue();
-    send({ type: "send_message", workspaceId: "ws-live", content: "use quota" });
+    prompt("ws-live", "use quota");
     await until(() => launches[0]?.prompts.length === 1, "turn start");
     launches[0].emit({ kind: "result", content: "" });
     await until(() => refresh.mock.calls.length === 1, "turn-end quota refresh");
@@ -836,14 +812,11 @@ describe("server restart with projects", () => {
         primary: { usedPercent: 27, windowDurationMins: 300, resetsAt: null },
         secondary: null,
       };
-      let resolveNative!: (value: typeof limits) => void;
-      const native = new Promise<typeof limits>((resolve) => {
-        resolveNative = resolve;
-      });
-      const readLimits = vi.spyOn(codex, "readCodexRateLimits").mockReturnValue(native);
+      const native = deferred<typeof limits>();
+      const readLimits = vi.spyOn(codex, "readCodexRateLimits").mockReturnValue(native.promise);
       const controlAbort = new AbortController();
       const { server, port, frames, send } = await start(base, web);
-      const snapshots = () => frames.filter((f) => f.type === "quota_snapshot");
+      const snapshots = () => framesOfType(frames, "quota_snapshot");
       const latestQuota = () => snapshots().at(-1)?.quota as QuotaState | undefined;
       const provider = "antigravity-acp";
       const piRow = (state: QuotaState | undefined) =>
@@ -864,7 +837,7 @@ describe("server restart with projects", () => {
         }
         expect(readLimits.mock.calls[0]?.[0]?.CODEX_API_KEY).toBe("test-key");
         if (!overlap) {
-          resolveNative(limits);
+          native.resolve(limits);
           await until(() => latestQuota()?.refreshing === false, "cold refresh completion");
         }
         const cold = latestQuota();
@@ -928,7 +901,7 @@ describe("server restart with projects", () => {
         }
         if (overlap) {
           expect(latestQuota()?.refreshing).toBe(true);
-          resolveNative(limits);
+          native.resolve(limits);
         }
         if (order === "control reconnect after a failed read") {
           await until(() => latestQuota()?.refreshing === true, "Pi read in flight");
@@ -1031,7 +1004,7 @@ describe("server restart with projects", () => {
       } finally {
         controlAbort.abort();
         reconnect?.close();
-        resolveNative(limits);
+        native.resolve(limits);
         vi.unstubAllEnvs();
         await (closing ?? server.close());
       }
@@ -1133,7 +1106,7 @@ describe("server restart with projects", () => {
     const setPanelTools = vi.spyOn(TestSession.prototype, "setPanelTools");
     const { base, web } = seed();
     fs.writeFileSync(path.join(base, "config.toml"), "[pi]\n");
-    const { frames, send } = await start(base, web);
+    const { send, prompt, waitForFrame } = await start(base, web);
     const leadSession = sessionsByAgent.get("a-lead")!;
     const liveSession = sessionsByAgent.get("a-live")!;
     const startDescription = (session: TestSession) =>
@@ -1145,21 +1118,18 @@ describe("server restart with projects", () => {
     // Create a second project whose lead stays unstarted/idle.
     const beforeIds = new Set(sessionsByAgent.keys());
     send({ type: "create_project", root: null, cwd: base, name: "idle-proj" });
-    await until(
-      () =>
-        frames.some(
-          (f) =>
-            f.type === "project_updated" && (f.project as { name?: string }).name === "idle-proj",
-        ),
+    await waitForFrame(
+      "project_updated",
       "second project created",
+      (f) => (f.project as { name?: string }).name === "idle-proj",
     );
     const idleLeadId = [...sessionsByAgent.keys()].find((id) => !beforeIds.has(id))!;
     const idleLeadSession = sessionsByAgent.get(idleLeadId)!;
     expect(startDescription(idleLeadSession)).toContain("antigravity-acp/claude-opus-4-6-thinking");
 
     // Start a turn on ws-lead so it is actively running.
-    send({ type: "send_message", workspaceId: "ws-lead", content: "hello" });
-    await until(() => launches.length === 1, "lead turn running");
+    prompt("ws-lead", "hello");
+    await waitForLaunch(1, "lead turn running");
     setPanelTools.mockClear();
 
     // Discover a new Pi model while ws-lead is running.
@@ -1171,14 +1141,8 @@ describe("server restart with projects", () => {
       },
     ];
     liveSession.emit("commands", []);
-    await until(
-      () =>
-        frames.some(
-          (f) =>
-            f.type === "models_update" &&
-            (f.models as Array<{ id: string }>).some((m) => m.id === "kimi-coding/k2p5"),
-        ),
-      "models_update broadcast",
+    await waitForFrame("models_update", "models_update broadcast", (f) =>
+      (f.models as Array<{ id: string }>).some((m) => m.id === "kimi-coding/k2p5"),
     );
 
     // The unstarted/idle lead updates immediately; the running lead is untouched mid-turn.
@@ -1197,8 +1161,7 @@ describe("server restart with projects", () => {
 
   it("re-attaches the panel tools and delivers to an archived worker without losing its history", async () => {
     const { base, root, web } = seed();
-    const log = vi.spyOn(console, "log").mockImplementation(() => {});
-    const { frames, send, stop, init } = await start(base, web);
+    const { frames, init, prompt, waitForFrame, stopQuietly } = await startQuietly(base, web);
     const infos = init.workspaces as Array<{
       id: string;
       projectLink?: unknown;
@@ -1214,8 +1177,8 @@ describe("server restart with projects", () => {
     expect(infos.find((w) => w.id === "ws-orphan")!.projectLink).toBeDefined();
     expect((init.projects as Project[]).map((p) => p.id)).toEqual(["proj-1"]);
 
-    send({ type: "send_message", workspaceId: "ws-lead", content: "hello" });
-    await until(() => launches.length === 1, "lead query");
+    prompt("ws-lead", "hello");
+    await waitForLaunch(1, "lead query");
     const lead = launches[0].panel;
     expect(lead, "lead launched without the panel MCP server after restart").toBeDefined();
     expect(lead!.instructions).toContain('project "demo"');
@@ -1229,34 +1192,10 @@ describe("server restart with projects", () => {
       message: "please rebase",
     });
     expect(reply.content[0].text).toBe('Sent to "worker".');
-    await until(() => launches.length === 2, "worker query");
+    await waitForLaunch(2, "worker query");
     expect(launches[1].cwd).toBe(root);
-    expect(launches[1].panel?.tools.map((t) => t.name)).toEqual([
-      "report_progress",
-      "finish_task",
-      "current_task",
-      "list_objectives",
-      "write_objective",
-      "add_items",
-      "update_item",
-      "list_issues",
-      "read_issue",
-      "write_issues",
-      "write_issue_group",
-      "close_issues",
-      "list_notes",
-      "read_note",
-      "write_note",
-      "project_status",
-      "read_session",
-      "search_history",
-      "read_entry",
-      "query_history",
-    ]);
-    await until(
-      () => frames.some((f) => f.type === "new_message" && f.workspaceId === "ws-w"),
-      "delivered frame",
-    );
+    expect(launches[1].panel?.tools.map((t) => t.name)).toEqual(workerBoardToolNames);
+    await waitForFrame("new_message", "delivered frame", (f) => f.workspaceId === "ws-w");
     expect(frames).toContainEqual({ type: "workspace_unarchived", workspaceId: "ws-w" });
     const delivered = frames.find((f) => f.type === "new_message" && f.workspaceId === "ws-w")!
       .message as Message;
@@ -1265,8 +1204,7 @@ describe("server restart with projects", () => {
       status: "starting",
       from: { workspaceId: "ws-lead", role: "lead" },
     });
-    await stop();
-    log.mockRestore();
+    await stopQuietly();
     const saved = readState(base, "ws-w");
     expect(saved.archivedAt).toBeNull();
     expect(saved.messages!.map((m) => m.id).slice(0, 2)).toEqual(["h1", "h2"]);
@@ -1278,14 +1216,14 @@ describe("server restart with projects", () => {
     const push = vi
       .spyOn(PushStore.prototype, "broadcast")
       .mockResolvedValue({ accepted: 0, expired: 0, failed: 0, errors: {} });
-    const { send } = await start(base, web);
-    send({ type: "send_message", workspaceId: "ws-live", content: "Finish the report" });
-    await until(() => launches.length === 1, "worker launch");
+    const { prompt } = await start(base, web);
+    prompt("ws-live", "Finish the report");
+    await waitForLaunch(1, "worker launch");
     const worker = launches[0];
     await worker
       .panel!.tools.find((tool) => tool.name === "finish_task")!
       .handler({ summary: "Ready." });
-    await until(() => launches.length === 2, "Lead launch");
+    await waitForLaunch(2, "Lead launch");
     const lead = launches[1];
     lead.emit({ kind: "text_delta", content: "**Ready to merge**." });
     lead.emit({ kind: "result", content: "" });
@@ -1325,7 +1263,7 @@ describe("server restart with projects", () => {
     historyOf(base).save("ws-w", waiting("a-w"), "all");
     closeHistory(base);
     vi.spyOn(console, "log").mockImplementation(() => {});
-    const { frames, send, port } = await start(base, web);
+    const { frames, send, port, prompt } = await start(base, web);
     const infos = frames.find((f) => f.type === "init")!.workspaces as Array<{
       id: string;
       awaitsUser?: boolean;
@@ -1336,8 +1274,8 @@ describe("server restart with projects", () => {
 
     // The user writes to it: what a client that connects now gets, the
     // first is told too.
-    send({ type: "send_message", workspaceId: "ws-live", content: "main" });
-    await until(() => launches.length === 1, "the turn");
+    prompt("ws-live", "main");
+    await waitForLaunch(1, "the turn");
     const other = new WebSocket(`ws://127.0.0.1:${port}/`);
     const got: Array<Record<string, unknown>> = [];
     other.on("message", (raw: Buffer) => got.push(JSON.parse(raw.toString()) as never));
@@ -1348,20 +1286,13 @@ describe("server restart with projects", () => {
     )!;
     expect(live.awaitsUser).toBeUndefined();
     const told = () => {
-      const updates = frames
-        .filter((f) => f.type === "workspace_updated")
-        .map((f) => f.workspace as { id: string; awaitsUser?: boolean })
-        .filter((w) => w.id === "ws-live");
+      const updates = workspaceUpdates(frames, "ws-live");
       return updates.length > 0 && updates[updates.length - 1].awaitsUser === undefined;
     };
     await until(told, "the first client told it no longer waits");
 
     send({ type: "unarchive_workspace", workspaceId: "ws-w" });
-    const updated = () =>
-      frames
-        .filter((f) => f.type === "workspace_updated")
-        .map((f) => f.workspace as { id: string; awaitsUser?: boolean })
-        .filter((w) => w.id === "ws-w");
+    const updated = () => workspaceUpdates(frames, "ws-w");
     await until(() => updated().length > 0, "the restored worker's update");
     expect(updated()[0].awaitsUser).toBe(true);
     expect(push).not.toHaveBeenCalled(); // History load, restore, and both init snapshots.
@@ -1411,7 +1342,7 @@ describe("server restart with projects", () => {
     const { frames, send } = await start(base, web);
     const workspaceId = "ws-live";
     send({ type: "send_message", workspaceId, content: "First turn" });
-    await until(() => launches.length === 1, "first turn");
+    await waitForLaunch(1, "first turn");
     const queued = (content: string) =>
       frames.find(
         (f) =>
@@ -1456,15 +1387,13 @@ describe("server restart with projects", () => {
 
   it("saves a worker's turn a shutdown cut off as cut by the restart, and what drove it", async () => {
     const { base, web } = seed();
-    const log = vi.spyOn(console, "log").mockImplementation(() => {});
-    const { send, stop } = await start(base, web);
+    const { send, stopQuietly } = await startQuietly(base, web);
     send({ type: "send_message", workspaceId: "ws-lead", content: "hello" });
-    await until(() => launches.length === 1, "lead query");
+    await waitForLaunch(1, "lead query");
     const tools = Object.fromEntries(launches[0].panel!.tools.map((t) => [t.name, t]));
     await tools.message_session.handler({ session_id: "ws-live", message: "build it" });
-    await until(() => launches.length === 2, "worker query");
-    await stop();
-    log.mockRestore();
+    await waitForLaunch(2, "worker query");
+    await stopQuietly();
     const saved = readState(base, "ws-live");
     const asked = saved.messages!.find((m) => m.content === "build it")!;
     expect(saved.agents[0].delivered).toMatchObject({ id: asked.id, stopped: "restart" });
@@ -1517,31 +1446,24 @@ describe("server restart with projects", () => {
   it("runs no retry for a worker archived while it waited for it", async () => {
     useRecoveryClock();
     const { base, web } = seed({ livePaused: -1000 });
-    const log = vi.spyOn(console, "log").mockImplementation(() => {});
-    const { frames, send, stop } = await start(base, web);
+    const { frames, send, stopQuietly } = await startQuietly(base, web);
     send({ type: "archive_workspace", workspaceId: "ws-live" });
     send({ type: "archive_workspace", workspaceId: "ws-orphan" });
-    await until(
-      () => frames.filter((f) => f.type === "workspace_archived").length === 2,
-      "workers archived",
-    );
+    await until(() => framesOfType(frames, "workspace_archived").length === 2, "workers archived");
     await vi.advanceTimersByTimeAsync(20_000);
     expect(launches).toEqual([]);
-    await stop();
-    log.mockRestore();
+    await stopQuietly();
     expect(readState(base, "ws-live").agents[0].pausedUntil).toBeUndefined();
   });
 
   it("archives a lead only with its project, which a session opened again brings back", async () => {
     const { base, web } = seed();
-    const log = vi.spyOn(console, "log").mockImplementation(() => {});
-    const { frames, send, stop } = await start(base, web);
-    const archived = () =>
-      frames.filter((f) => f.type === "workspace_archived").map((f) => f.workspaceId);
+    const { frames, send, waitForFrame, stopQuietly } = await startQuietly(base, web);
+    const archived = () => framesOfType(frames, "workspace_archived").map((f) => f.workspaceId);
     const project = () =>
-      frames.filter((f) => f.type === "project_updated").at(-1)?.project as { archivedAt?: number };
+      framesOfType(frames, "project_updated").at(-1)?.project as { archivedAt?: number };
     send({ type: "archive_workspace", workspaceId: "ws-lead" });
-    await until(() => frames.some((f) => f.type === "error"), "the refusal");
+    await waitForFrame("error", "the refusal");
     expect(frames.find((f) => f.type === "error")!.message).toBe(
       "A lead goes with its project: archive the project",
     );
@@ -1550,24 +1472,20 @@ describe("server restart with projects", () => {
     const beforeArchive = frames.length;
     send({ type: "archive_project", projectId: "proj-1", archived: true });
     await until(
-      () =>
-        archived().length === 2 &&
-        frames.slice(beforeArchive).some((f) => f.type === "project_updated"),
+      () => archived().length === 2 && hasFrame(frames.slice(beforeArchive), "project_updated"),
       "the project's sessions archived",
     );
     expect(archived().sort()).toEqual(["ws-lead", "ws-live"]);
     expect(project().archivedAt).toBeGreaterThan(0);
 
-    const unarchived = () =>
-      frames.filter((f) => f.type === "workspace_unarchived").map((f) => f.workspaceId);
+    const unarchived = () => framesOfType(frames, "workspace_unarchived").map((f) => f.workspaceId);
     send({ type: "unarchive_workspace", workspaceId: "ws-w" });
     await until(
       () => project()?.archivedAt === null && unarchived().length === 2,
       "the project back",
     );
     expect(unarchived().sort()).toEqual(["ws-lead", "ws-w"]);
-    await stop();
-    log.mockRestore();
+    await stopQuietly();
     expect(readState(base, "ws-lead").archivedAt).toBeNull();
     expect(readState(base, "ws-live").archivedAt).toBeGreaterThan(0);
   });
@@ -1577,10 +1495,8 @@ describe("server restart with projects", () => {
     const file = path.join(base, ".agent-team", "projects", "proj-1", "project.json");
     const saved = JSON.parse(fs.readFileSync(file, "utf-8")) as Record<string, unknown>;
     fs.writeFileSync(file, JSON.stringify({ ...saved, archivedAt: 5 }));
-    const log = vi.spyOn(console, "log").mockImplementation(() => {});
-    const { stop } = await start(base, web);
-    await stop();
-    log.mockRestore();
+    const { stopQuietly } = await startQuietly(base, web);
+    await stopQuietly();
     for (const id of ["ws-lead", "ws-live"]) {
       expect(readState(base, id).archivedAt).toBeGreaterThan(0);
     }
@@ -1589,7 +1505,7 @@ describe("server restart with projects", () => {
   it("runs a new lead and its workers on the default Codex model unless asked otherwise", async () => {
     const { base, web } = seed();
     vi.spyOn(console, "log").mockImplementation(() => {});
-    const { frames, send } = await start(base, web);
+    const { frames, send, prompt } = await start(base, web);
     const root = path.join(base, "other");
     fs.mkdirSync(root);
     send({ type: "create_project", name: "other", path: root });
@@ -1599,40 +1515,40 @@ describe("server restart with projects", () => {
       );
     await until(() => created() !== undefined, "the new lead");
     const leadId = (created()!.workspace as { id: string }).id;
-    send({ type: "send_message", workspaceId: leadId, content: "hello" });
-    await until(() => launches.length === 1, "lead query");
+    prompt(leadId, "hello");
+    await waitForLaunch(1, "lead query");
     expect(launches[0]).toMatchObject({ model: "gpt-6-astra", effort: undefined });
 
     const start_session = launches[0].panel!.tools.find((t) => t.name === "start_session")!;
     await start_session.handler({ title: "w", cwd: ".", task: "t" });
-    await until(() => launches.length === 2, "worker query");
+    await waitForLaunch(2, "worker query");
     expect(launches[1]).toMatchObject({ model: "gpt-6-astra", effort: undefined });
   });
 
   it("purges archived workers but never an archived lead, and the board forgets them", async () => {
     const { base, web } = seed({ leadArchived: true });
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
-    const { frames, send, stop } = await start(base, web);
+    const { frames, send, stop, waitForFrame } = await start(base, web);
     try {
       send({ type: "purge_archived" });
       await until(
         () =>
-          frames.some((f) => f.type === "workspace_deleted" && f.workspaceId === "ws-w") &&
-          frames.some((f) => f.type === "project_updated"),
+          hasFrame(frames, "workspace_deleted", (f) => f.workspaceId === "ws-w") &&
+          hasFrame(frames, "project_updated"),
         "worker purge",
       );
-      expect(frames.filter((f) => f.type === "workspace_deleted")).toEqual([
+      expect(framesOfType(frames, "workspace_deleted")).toEqual([
         { type: "workspace_deleted", workspaceId: "ws-w" },
       ]);
-      expect(frames.some((f) => f.type === "project_deleted")).toBe(false);
-      const updated = frames.filter((f) => f.type === "project_updated").pop()!;
+      expect(hasFrame(frames, "project_deleted")).toBe(false);
+      const updated = framesOfType(frames, "project_updated").pop()!;
       expect((updated.project as { objectives: Objective[] }).objectives[0].sessions).toEqual([
         "ws-live",
       ]);
 
       // Deleting the project unlinks its live worker; that survives a restart.
       send({ type: "delete_project", projectId: "proj-1" });
-      await until(() => frames.some((f) => f.type === "project_deleted"), "project delete");
+      await waitForFrame("project_deleted", "project delete");
       expect(frames).toContainEqual({ type: "workspace_deleted", workspaceId: "ws-lead" });
     } finally {
       await stop();
@@ -1697,8 +1613,8 @@ describe("rate limits on the server", () => {
       .map((f) => (f.message as Message).content)
       .filter((c) => c.includes("hit the 5-hour limit") || c.includes("hit the weekly limit"));
 
-  const startOriginalTurn = async (send: Awaited<ReturnType<typeof start>>["send"]) => {
-    send({ type: "send_message", workspaceId: "ws-live", content: "P" });
+  const startOriginalTurn = async (prompt: Awaited<ReturnType<typeof start>>["prompt"]) => {
+    prompt("ws-live", "P");
     await until(() => launches[0]?.prompts.length === 1, "the turn");
     return launches[0];
   };
@@ -1782,11 +1698,11 @@ describe("rate limits on the server", () => {
     const { base, web } = seed();
     fs.writeFileSync(path.join(base, "config.toml"), '[accounts.other]\noauth_token = "t"\n');
     vi.spyOn(console, "log").mockImplementation(() => {});
-    const { frames, send } = await start(base, web);
-    await startOriginalTurn(send);
+    const { frames, prompt } = await start(base, web);
+    await startOriginalTurn(prompt);
     launches[0].emit(limit("seven_day"));
     await pauseOnRefusal(launches[0], frames);
-    send({ type: "send_message", workspaceId: "ws-live", content: "U" });
+    prompt("ws-live", "U");
     await until(() => launches[0].prompts.length === 2, "the retry");
     await vi.advanceTimersByTimeAsync(1500);
     expect(launches.map((l) => l.prompts)).toEqual([["P", "P"]]);
@@ -1802,8 +1718,8 @@ describe("rate limits on the server", () => {
     fs.writeFileSync(path.join(base, "config.toml"), '[accounts.other]\noauth_token = "t"\n');
     const resetsAt = Math.floor(Date.now() / 1000) + 3 * 86400;
     vi.spyOn(console, "log").mockImplementation(() => {});
-    const { frames, send } = await start(base, web);
-    await startOriginalTurn(send);
+    const { frames, prompt } = await start(base, web);
+    await startOriginalTurn(prompt);
     launches[0].emit({
       type: "rate_limit_event",
       rate_limit_info: { rateLimitType: "seven_day", resetsAt },
@@ -1819,15 +1735,13 @@ describe("rate limits on the server", () => {
 
   it("tells the agent to carry on after a limit on a turn the CLI started itself", async () => {
     const { base, web } = seed();
-    const log = vi.spyOn(console, "log").mockImplementation(() => {});
-    const { frames, send, stop } = await start(base, web);
-    const q = await startOriginalTurn(send);
+    const { frames, prompt, stopQuietly } = await startQuietly(base, web);
+    const q = await startOriginalTurn(prompt);
     q.emit(result("done"));
     q.emit(limit("five_hour"));
     await pauseOnRefusal(q, frames);
     expect(paused(frames)[0]).toContain("it will be told to carry on at");
-    await stop();
-    log.mockRestore();
+    await stopQuietly();
     const saved = readState(base, "ws-live").agents[0];
     expect(saved.pausedUntil).toBeDefined();
     expect(saved.lastEnvelope).toBeUndefined();
@@ -1836,10 +1750,9 @@ describe("rate limits on the server", () => {
   it("reports a wake-up the limit refuses while the retry waits, and keeps that retry", async () => {
     useRecoveryClock();
     const { base, web } = seed();
-    const log = vi.spyOn(console, "log").mockImplementation(() => {});
-    const { frames, send, stop } = await start(base, web);
+    const { frames, prompt, stopQuietly } = await startQuietly(base, web);
     const resetsAt = Math.floor(Date.now() / 1000) + 3600;
-    const q = await startOriginalTurn(send);
+    const q = await startOriginalTurn(prompt);
     q.emit(limit("five_hour", resetsAt));
     await pauseOnRefusal(q, frames);
     // A wake-up: the CLI sends no rate_limit_event again, only the refusal.
@@ -1851,8 +1764,7 @@ describe("rate limits on the server", () => {
     expect(paused(frames)).toHaveLength(1);
     expect(slots).not.toHaveBeenCalled();
     slots.mockRestore();
-    await stop();
-    log.mockRestore();
+    await stopQuietly();
     const saved = readState(base, "ws-live");
     const replies = saved.messages!.filter((m) => m.kind === "agent");
     expect(replies.map((m) => m.status)).toEqual(["error", "error"]);
@@ -1870,16 +1782,14 @@ describe("rate limits on the server", () => {
 
   it("pauses for no 429 while no usage limit stands", async () => {
     const { base, web } = seed();
-    const log = vi.spyOn(console, "log").mockImplementation(() => {});
-    const { frames, send, stop } = await start(base, web);
-    await startOriginalTurn(send);
+    const { frames, waitForFrame, prompt, stopQuietly } = await startQuietly(base, web);
+    await startOriginalTurn(prompt);
     const busy = "API Error: Server is temporarily limiting requests (not your usage limit)";
     launches[0].emit({ ...refused, message: { content: [{ type: "text", text: busy }] } });
     launches[0].emit({ ...result(busy), is_error: true });
-    await until(() => frames.some((f) => f.type === "message_done"), "turn done");
+    await waitForFrame("message_done", "turn done");
     expect(paused(frames)).toEqual([]);
-    await stop();
-    log.mockRestore();
+    await stopQuietly();
     const saved = readState(base, "ws-live");
     expect(saved.agents[0].pausedUntil).toBeUndefined();
     const reply = saved.messages!.find((m) => m.kind === "agent");
@@ -1891,14 +1801,12 @@ describe("rate limits on the server", () => {
   it("waits half an hour, not a minute, when a refusal names a reset already past", async () => {
     useRecoveryClock();
     const { base, web } = seed();
-    const log = vi.spyOn(console, "log").mockImplementation(() => {});
-    const { frames, send, stop } = await start(base, web);
+    const { frames, prompt, stopQuietly } = await startQuietly(base, web);
     const before = Date.now();
-    await startOriginalTurn(send);
+    await startOriginalTurn(prompt);
     launches[0].emit(limit("five_hour", Math.floor(before / 1000) - 600));
     await pauseOnRefusal(launches[0], frames);
-    await stop();
-    log.mockRestore();
+    await stopQuietly();
     const retryAt = readState(base, "ws-live").agents[0].pausedUntil!;
     expect(retryAt - before).toBeGreaterThanOrEqual(30 * 60_000);
   });
@@ -1918,19 +1826,20 @@ describe("rate limits on the server", () => {
     useRecoveryClock();
     const { base, web } = seed();
     const readLimits = vi.spyOn(codex, "readCodexRateLimits").mockResolvedValue(null);
-    const { server, frames, send, init } = await start(base, web);
+    const { server, send, init, waitForFrame } = await start(base, web);
     const isNeutral = (quota: QuotaState) =>
       quota.rows.some((r) => r.provider === "native-codex" && r.reason === "not configured");
     expect(init.codexAuth).toMatchObject({ authenticated: true, accountType: "apiKey" });
     expect(init.models).toContainEqual(expect.objectContaining({ backend: "codex" }));
     expect(isNeutral(init.quota as QuotaState)).toBe(true);
     send({ type: "refresh_quota", force: true });
-    await until(
-      () => frames.some((f) => f.type === "quota_snapshot" && !(f.quota as QuotaState).refreshing),
+    await waitForFrame(
+      "quota_snapshot",
       "API-key quota refresh",
+      (f) => !(f.quota as QuotaState).refreshing,
     );
     send({ type: "recheck_codex_auth" });
-    await until(() => frames.some((f) => f.type === "codex_auth_update"), "API-key recheck");
+    await waitForFrame("codex_auth_update", "API-key recheck");
     await vi.advanceTimersByTimeAsync(4 * QUOTA_AUTO_REFRESH_INTERVAL);
     expect(readLimits).not.toHaveBeenCalled();
     expect(isNeutral(server["quota"].state())).toBe(true);
@@ -1965,7 +1874,32 @@ describe("rate limits on the server", () => {
       secondary: null,
     });
     const log = vi.spyOn(console, "log").mockImplementation(() => {});
-    const { frames, send, stop, init } = await start(base, web);
+    const { frames, send, stop, init, waitForFrame } = await start(base, web);
+    const hasCodexAuth = (events: Frame[], authenticated: boolean) =>
+      hasFrame(
+        events,
+        "codex_auth_update",
+        (f) => (f.codexAuth as { authenticated?: boolean }).authenticated === authenticated,
+      );
+    const hasCodexCatalog = (events: Frame[], enabled: boolean) =>
+      hasFrame(
+        events,
+        "models_update",
+        (f) =>
+          (f.models as Array<{ backend: string }>).some((m) => m.backend === "codex") === enabled,
+      );
+    const hasCodexQuota = (
+      events: Frame[],
+      matches: (row: QuotaState["rows"][number]) => boolean,
+    ) =>
+      hasFrame(events, "quota_snapshot", (f) =>
+        (f.quota as QuotaState).rows.some((row) => row.provider === "native-codex" && matches(row)),
+      );
+    const latestModels = () =>
+      framesOfType(frames, "models_update").at(-1)?.models as Array<{
+        id: string;
+        backend: string;
+      }>;
     try {
       expect(init.codexAuth).toMatchObject({ cliAvailable: true, authenticated: false });
       const initModels = init.models as Array<{ id: string; backend: string }>;
@@ -1983,12 +1917,10 @@ describe("rate limits on the server", () => {
 
       // Refreshing quota while unauthenticated does not invoke readCodexRateLimits.
       send({ type: "refresh_quota", force: true });
-      await until(
-        () =>
-          frames.some(
-            (f) => f.type === "quota_snapshot" && (f.quota as QuotaState).refreshing === false,
-          ),
+      await waitForFrame(
+        "quota_snapshot",
         "unauthenticated quota refresh",
+        (f) => (f.quota as QuotaState).refreshing === false,
       );
       expect(readLimitsSpy).not.toHaveBeenCalled();
 
@@ -1997,34 +1929,18 @@ describe("rate limits on the server", () => {
       send({ type: "recheck_codex_auth" });
       await until(
         () =>
-          frames.some(
-            (f) =>
-              f.type === "codex_auth_update" &&
-              (f.codexAuth as { authenticated?: boolean }).authenticated === true,
-          ) &&
-          frames.some(
-            (f) =>
-              f.type === "models_update" &&
-              (f.models as Array<{ backend: string }>).some((m) => m.backend === "codex"),
-          ) &&
-          frames.some(
-            (f) =>
-              f.type === "quota_snapshot" &&
-              (f.quota as QuotaState).rows.some(
-                (r) => r.provider === "native-codex" && r.availability === "available",
-              ),
-          ),
+          hasCodexAuth(frames, true) &&
+          hasCodexCatalog(frames, true) &&
+          hasCodexQuota(frames, (row) => row.availability === "available"),
         "live codex unlock after re-check",
       );
 
       expect(probeSpy).toHaveBeenCalledTimes(2);
       expect(readLimitsSpy).toHaveBeenCalledTimes(1);
-      const latestModels = frames.filter((f) => f.type === "models_update").at(-1)
-        ?.models as Array<{ id: string; backend: string }>;
-      expect(latestModels).toContainEqual(
+      expect(latestModels()).toContainEqual(
         expect.objectContaining({ id: "gpt-6-astra", backend: "codex" }),
       );
-      expect(latestModels).toContainEqual(
+      expect(latestModels()).toContainEqual(
         expect.objectContaining({ id: "openai-codex/gpt-5.4", backend: "pi" }),
       );
 
@@ -2032,40 +1948,21 @@ describe("rate limits on the server", () => {
       authenticated = false;
       const beforeSignoutCount = frames.length;
       send({ type: "recheck_codex_auth" });
-      await until(
-        () =>
-          frames
-            .slice(beforeSignoutCount)
-            .some(
-              (f) =>
-                f.type === "codex_auth_update" &&
-                (f.codexAuth as { authenticated?: boolean }).authenticated === false,
-            ) &&
-          frames
-            .slice(beforeSignoutCount)
-            .some(
-              (f) =>
-                f.type === "models_update" &&
-                !(f.models as Array<{ backend: string }>).some((m) => m.backend === "codex"),
-            ) &&
-          frames
-            .slice(beforeSignoutCount)
-            .some(
-              (f) =>
-                f.type === "quota_snapshot" &&
-                (f.quota as QuotaState).rows.some(
-                  (r) =>
-                    r.provider === "native-codex" &&
-                    r.availability === "unavailable" &&
-                    r.reason === "not configured" &&
-                    r.observedAt > 0,
-                ),
-            ),
-        "live codex lock after sign-out re-check",
-      );
-      const afterSignoutModels = frames.filter((f) => f.type === "models_update").at(-1)
-        ?.models as Array<{ id: string; backend: string }>;
-      expect(afterSignoutModels).toContainEqual(
+      await until(() => {
+        const fresh = frames.slice(beforeSignoutCount);
+        return (
+          hasCodexAuth(fresh, false) &&
+          hasCodexCatalog(fresh, false) &&
+          hasCodexQuota(
+            fresh,
+            (row) =>
+              row.availability === "unavailable" &&
+              row.reason === "not configured" &&
+              row.observedAt > 0,
+          )
+        );
+      }, "live codex lock after sign-out re-check");
+      expect(latestModels()).toContainEqual(
         expect.objectContaining({ id: "openai-codex/gpt-5.4", backend: "pi" }),
       );
     } finally {

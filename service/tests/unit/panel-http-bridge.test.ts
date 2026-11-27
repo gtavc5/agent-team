@@ -34,8 +34,9 @@ import {
   assertNoEmptyEnum,
   forGeminiSchema,
   zodShapeToRestrictedJsonSchema,
-  type RestrictedJsonSchema,
 } from "../../src/session/panel-schema";
+
+import { deferred } from "./helpers/async";
 
 const piRequire = createRequire(localPiSdkAnchor ?? __filename);
 const subagents = localPiBinary && discoverLocalPiPackages().piSubagentsRoot;
@@ -45,7 +46,11 @@ import piPanelBridge, {
   encodePiPairedPrompt,
   PI_PANEL_CONTEXT_TYPE,
 } from "../../src/session/pi-panel-bridge";
-const { Value } = piRequire("typebox/value") as typeof import("typebox/value");
+const { Value } = piRequire("typebox/value") as {
+  Value: typeof import("typebox/value").Value & {
+    Create(schema: import("typebox").TSchema): unknown;
+  };
+};
 
 const servers: PanelHttpServer[] = [];
 const clients: PiRpcClient[] = [];
@@ -80,22 +85,55 @@ async function createPanelServer(): Promise<{ server: PanelHttpServer; baseUrl: 
   return { server: instance, baseUrl };
 }
 
-function request(
-  baseUrl: string,
+function panelSessionRequests(baseUrl: string, key: string, token: string) {
+  const sessionUrl = `${baseUrl}/v1/sessions/${encodeURIComponent(key)}`;
+  const get = (endpoint: string, bearer = token) =>
+    fetch(`${sessionUrl}/${endpoint}`, { headers: { authorization: `Bearer ${bearer}` } });
+  const post = (
+    endpoint: string,
+    body: unknown,
+    { bearer = token, signal }: { bearer?: string; signal?: AbortSignal } = {},
+  ) =>
+    fetch(`${sessionUrl}/${endpoint}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json" },
+      body: JSON.stringify(body),
+      ...(signal && { signal }),
+    });
+  return { get, post };
+}
+
+function stubBridgeSession(
+  { server, baseUrl }: Awaited<ReturnType<typeof createPanelServer>>,
   key: string,
-  endpoint: string,
-  token: string,
-  options: { method?: string; body?: unknown; signal?: AbortSignal } = {},
-): Promise<Response> {
-  return fetch(`${baseUrl}/v1/sessions/${encodeURIComponent(key)}/${endpoint}`, {
-    method: options.method ?? "GET",
-    headers: {
-      authorization: `Bearer ${token}`,
-      ...(options.body !== undefined && { "content-type": "application/json" }),
-    },
-    ...(options.body !== undefined && { body: JSON.stringify(options.body) }),
-    ...(options.signal && { signal: options.signal }),
-  });
+  getToolset: () => PanelToolset | null,
+) {
+  const token = server.registerSession({ sessionKey: key, getToolset });
+  vi.stubEnv("YAAT_PANEL_URL", baseUrl);
+  vi.stubEnv("YAAT_PANEL_TOKEN", token);
+  vi.stubEnv("YAAT_PANEL_KEY", key);
+}
+
+type PanelExtensionApi = Parameters<typeof piPanelBridge>[0];
+type RegisteredTool = { name: string; parameters: import("typebox").TSchema };
+type BeforeStart = (event: object, ctx: { model?: { provider: string } }) => Promise<void>;
+
+function mockToolRegistry(
+  options: {
+    registerTool?: (tool: RegisteredTool) => unknown;
+    setActiveTools?: () => void;
+  } = {},
+) {
+  const hooks = new Map<string, BeforeStart>();
+  piPanelBridge({
+    on: (name: string, hook: BeforeStart) => hooks.set(name, hook),
+    events: { on: () => () => {} },
+    getAllTools: () => [],
+    getActiveTools: () => [],
+    setActiveTools: options.setActiveTools ?? (() => {}),
+    registerTool: options.registerTool ?? (() => {}),
+  } as unknown as PanelExtensionApi);
+  return hooks.get("before_agent_start")!;
 }
 
 async function openControl(
@@ -136,74 +174,28 @@ async function openControl(
   return () => abort.abort();
 }
 
-async function waitUntil(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!predicate()) {
-    if (Date.now() >= deadline) throw new Error("Condition did not become true before timeout");
-    await new Promise((resolve) => setTimeout(resolve, 5));
-  }
-}
+const waitUntil = (condition: () => boolean, timeout = 5_000) =>
+  vi.waitUntil(condition, { timeout, interval: 5 });
 
-function sampleFor(schema: RestrictedJsonSchema): unknown {
-  if (schema.enum) return schema.enum[0];
-  if (schema.anyOf) {
-    const nonNull = schema.anyOf.find((part) => part.type !== "null") ?? schema.anyOf[0];
-    return sampleFor(nonNull);
-  }
-  if (Array.isArray(schema.type)) {
-    const type = schema.type.find((part) => part !== "null") ?? schema.type[0];
-    return sampleFor({ ...schema, type });
-  }
-  switch (schema.type) {
-    case "object": {
-      const result: Record<string, unknown> = {};
-      for (const name of schema.required ?? []) {
-        result[name] = sampleFor(schema.properties![name]);
-      }
-      return result;
-    }
-    case "array":
-      return schema.items ? [sampleFor(schema.items)] : [];
-    case "string":
-      return "sample";
-    case "number":
-    case "integer":
-      return schema.minimum ?? 0;
-    case "boolean":
-      return true;
-    case "null":
-      return null;
-    default:
-      throw new Error(`Cannot sample schema ${JSON.stringify(schema)}`);
-  }
+function fixedReplyTool(
+  name: string,
+  description: string,
+  reply: string,
+  schema: { shape: PanelTool["shape"]; promptSnippet?: string } = { shape: {} },
+): PanelTool {
+  return { name, description, handler: () => Promise.resolve(reply), ...schema };
 }
 
 async function registerParameters(
   tools: PanelTool[],
 ): Promise<Map<string, import("typebox").TSchema>> {
-  const { server, baseUrl } = await createPanelServer();
-  const key = "schema-test";
-  const token = server.registerSession({
-    sessionKey: key,
-    getToolset: () => ({ instructions: "", tools }),
-  });
-  vi.stubEnv("YAAT_PANEL_URL", baseUrl);
-  vi.stubEnv("YAAT_PANEL_TOKEN", token);
-  vi.stubEnv("YAAT_PANEL_KEY", key);
+  const panel = await createPanelServer();
+  stubBridgeSession(panel, "schema-test", () => ({ instructions: "", tools }));
   const schemas = new Map<string, import("typebox").TSchema>();
-  const hooks = new Map<string, (event: object, ctx: object) => Promise<void>>();
-  const api = {
-    on: (name: string, hook: (event: object, ctx: object) => Promise<void>) =>
-      hooks.set(name, hook),
-    events: { on: () => () => {} },
-    getAllTools: () => [],
-    getActiveTools: () => [],
-    setActiveTools: () => {},
-    registerTool: (tool: { name: string; parameters: import("typebox").TSchema }) =>
-      schemas.set(tool.name, tool.parameters),
-  };
-  piPanelBridge(api as unknown as Parameters<typeof piPanelBridge>[0]);
-  await hooks.get("before_agent_start")!({}, {});
+  const beforeStart = mockToolRegistry({
+    registerTool: (tool) => schemas.set(tool.name, tool.parameters),
+  });
+  await beforeStart({}, {});
   return schemas;
 }
 
@@ -211,7 +203,7 @@ describe("Antigravity ACP panel prompt", () => {
   it.each(["standalone", "lead", "worker"])(
     "scopes and clears the ACP rules on both toolset paths for a %s session",
     async (role) => {
-      const { server, baseUrl } = await createPanelServer();
+      const panel = await createPanelServer();
       const project = { id: "project", name: "Project", root: "/tmp/project" } as Project;
       const panelApi = {} as PanelApi;
       const toolset =
@@ -221,25 +213,13 @@ describe("Antigravity ACP panel prompt", () => {
             ? workerToolset(panelApi, "worker", project, "/tmp/notes", false, false)
             : null;
       const key = "acp-prompt-test";
-      const token = server.registerSession({ sessionKey: key, getToolset: () => toolset });
-      vi.stubEnv("YAAT_PANEL_URL", baseUrl);
-      vi.stubEnv("YAAT_PANEL_TOKEN", token);
-      vi.stubEnv("YAAT_PANEL_KEY", key);
-      type BeforeStart = (event: object, ctx: { model?: { provider: string } }) => Promise<void>;
-      const hooks = new Map<string, BeforeStart>();
+      stubBridgeSession(panel, key, () => toolset);
       const setActiveTools = vi.fn();
-      piPanelBridge({
-        on: (name: string, hook: BeforeStart) => hooks.set(name, hook),
-        events: { on: () => () => {} },
-        getAllTools: () => [],
-        getActiveTools: () => [],
-        setActiveTools,
-        registerTool: () => {},
-      } as unknown as Parameters<typeof piPanelBridge>[0]);
+      const beforeStart = mockToolRegistry({ setActiveTools });
 
       const sections: Record<string, string> = { unrelated_section: "Keep this" };
       const turn = async (provider?: string) => {
-        await hooks.get("before_agent_start")!(
+        await beforeStart(
           { systemPromptOptions: { sections } },
           { model: provider ? { provider } : undefined },
         );
@@ -264,10 +244,10 @@ describe("Antigravity ACP panel prompt", () => {
       await turn("anthropic"); // Switch away without a toolset update.
       expect(setActiveTools).toHaveBeenCalledTimes(1);
 
-      server.notifyToolsetChanged(key);
+      panel.server.notifyToolsetChanged(key);
       await turn("antigravity-acp"); // New toolset version.
       expect(setActiveTools).toHaveBeenCalledTimes(2);
-      server.notifyToolsetChanged(key);
+      panel.server.notifyToolsetChanged(key);
       await turn("openai-codex"); // Switch away with a toolset update.
       expect(setActiveTools).toHaveBeenCalledTimes(3);
       await turn("antigravity-acp");
@@ -294,7 +274,7 @@ describe("native provider evidence on the bridge", () => {
         },
         events: { on: () => () => {} },
       };
-      piPanelBridge(api as unknown as Parameters<typeof piPanelBridge>[0]);
+      piPanelBridge(api as unknown as PanelExtensionApi);
       const error = (errorMessage: string) =>
         hooks.get("message_end")!({
           message: { role: "assistant", stopReason: "error", errorMessage },
@@ -352,8 +332,10 @@ describe("panel schema bridge", () => {
     for (const [name, tool] of tools) {
       const schema = zodShapeToRestrictedJsonSchema(tool.shape);
       expect(schema.additionalProperties).toBe(false);
-      const sample = sampleFor(schema);
       const parameters = parametersByTool.get(name)!;
+      const sample = Value.Create(parameters) as Record<string, unknown>;
+      // TypeBox defaults strings to empty. Note slugs must name a file at the handler boundary.
+      if ("slug" in sample) sample.slug = "guide";
       expect(parameters, name).toMatchObject({ type: "object", additionalProperties: false });
       expect(JSON.stringify(parameters), name).not.toContain('"const":""');
       assertNoEmptyEnum(parameters);
@@ -386,9 +368,7 @@ describe("panel schema bridge", () => {
       rows: z.array(z.object({ id: z.string(), flag: z.boolean().optional() }).strict()),
     };
     const parameters = (
-      await registerParameters([
-        { name: "limits", description: "Limits", shape, handler: () => Promise.resolve("") },
-      ])
+      await registerParameters([fixedReplyTool("limits", "Limits", "", { shape })])
     ).get("limits")!;
     expect(parameters.properties).toMatchObject({
       mode: { default: "a" },
@@ -398,9 +378,6 @@ describe("panel schema bridge", () => {
     expect(evidence.description).toContain('One of "R", "V", ""');
     const valid = { count: 2, note: null, rows: [{ id: "r1" }] };
     expect(Value.Check(parameters, valid)).toBe(true);
-    expect(z.object({ count: z.number().int().min(2).max(4) }).parse({ count: 2 })).toEqual({
-      count: 2,
-    });
     expect(Value.Check(parameters, { ...valid, count: 5 })).toBe(false);
     expect(Value.Check(parameters, { ...valid, rows: [{ id: "r1", extra: true }] })).toBe(false);
     expect(Value.Check(parameters, { ...valid, unknown: true })).toBe(false);
@@ -478,12 +455,9 @@ async function startRealPi(options: {
   const toolset: PanelToolset = {
     instructions: "Panel handshake instructions",
     tools: [
-      {
-        name: "panel_probe",
-        description: "Probe the live panel HTTP path",
+      fixedReplyTool("panel_probe", "Probe the live panel HTTP path", "ok", {
         shape: { value: z.string().optional() },
-        handler: () => Promise.resolve("ok"),
-      },
+      }),
     ],
   };
   const token = server.registerSession({
@@ -563,6 +537,13 @@ async function startRealPi(options: {
   return { report, state, server, client, key, token };
 }
 
+async function expectSubagentsSession({ server, key, state }: RealPiFixture) {
+  const pong = (await server.sendSubagentsRpc(key, "ping")) as {
+    session?: { sessionId?: string };
+  };
+  expect(pong.session?.sessionId).toBe(state.sessionId);
+}
+
 it.skipIf(!localPiBinary)(
   "loads published Pi bridge and quota extensions from a flat staged release",
   async () => {
@@ -639,6 +620,20 @@ export default function observe(pi) {
   return file;
 }
 
+async function startObservedPi(
+  directory: string,
+  snapshot: string,
+  onQuota?: (snapshot: QuotaSnapshot) => void,
+) {
+  const fixture = await startRealPi({
+    additionalExtension: writeSyntheticProviderObserver(directory),
+    extraEnv: { YAAT_TEST_BEFORE_SNAPSHOT: snapshot },
+    onQuota,
+  });
+  await fixture.client.setModel("panel-test", "synthetic");
+  return fixture;
+}
+
 describe.skipIf(!localPiBinary)("real Pi panel bridge gate", () => {
   it.skipIf(!subagents)(
     "starts without notInitialized, completes post-session_start ping, and serves bounded controls",
@@ -649,21 +644,14 @@ describe.skipIf(!localPiBinary)("real Pi panel bridge gate", () => {
       const checkpoint = await fixture.server.requestSessionCheckpoint(fixture.key);
       expect(checkpoint.sessionId).toBe(fixture.state.sessionId);
       expect(checkpoint.entryCount).toBe(fixture.report.sessionProof.entryCount);
-      const pong = (await fixture.server.sendSubagentsRpc(fixture.key, "ping")) as {
-        session?: { sessionId?: string };
-      };
-      expect(pong.session?.sessionId).toBe(fixture.state.sessionId);
+      await expectSubagentsSession(fixture);
     },
     30_000,
   );
 
   it("unwraps a paired RPC prompt into separate user and panel context entries in one real Pi turn", async () => {
     const directory = temporaryDirectory("panel-pi-paired-");
-    const fixture = await startRealPi({
-      additionalExtension: writeSyntheticProviderObserver(directory),
-      extraEnv: { YAAT_TEST_BEFORE_SNAPSHOT: path.join(directory, "before.json") },
-    });
-    await fixture.client.setModel("panel-test", "synthetic");
+    const fixture = await startObservedPi(directory, path.join(directory, "before.json"));
     const reportId = "outage-batch";
     const userText = "Please continue.\nThis is the user's message.";
     const panelContext = "Outage report:\nThe connector has recovered.";
@@ -712,12 +700,7 @@ describe.skipIf(!localPiBinary)("real Pi panel bridge gate", () => {
     const directory = temporaryDirectory("panel-pi-quota-");
     const beforeTurn = path.join(directory, "before-turn.json");
     const snapshots: QuotaSnapshot[] = [];
-    const fixture = await startRealPi({
-      additionalExtension: writeSyntheticProviderObserver(directory),
-      extraEnv: { YAAT_TEST_BEFORE_SNAPSHOT: beforeTurn },
-      onQuota: (s) => snapshots.push(s),
-    });
-    await fixture.client.setModel("panel-test", "synthetic");
+    const fixture = await startObservedPi(directory, beforeTurn, (s) => snapshots.push(s));
     await expect(fixture.client.prompt("/quota")).resolves.toMatchObject({
       disposition: "handled",
     });
@@ -734,22 +717,14 @@ describe.skipIf(!localPiBinary)("real Pi panel bridge gate", () => {
     const directory = temporaryDirectory("panel-pi-dynamic-tools-");
     const snapshot = path.join(directory, "before-agent-start.json");
     const observer = writeSyntheticProviderObserver(directory, ["panel-test", "antigravity-acp"]);
-    const stable: PanelTool = {
-      name: "panel_stable",
-      description: 'Presets: "One".',
-      shape: {},
-      handler: () => Promise.resolve("stable"),
-    };
+    const stable = fixedReplyTool("panel_stable", 'Presets: "One".', "stable");
     let toolset: PanelToolset = {
       instructions: "first instructions",
       tools: [
-        {
-          name: "panel_alpha",
-          description: "Alpha",
+        fixedReplyTool("panel_alpha", "Alpha", "alpha", {
           shape: {},
-          handler: () => Promise.resolve("alpha"),
-          ...{ promptSnippet: "Use panel_alpha for alpha." },
-        },
+          promptSnippet: "Use panel_alpha for alpha.",
+        }),
         stable,
       ],
     };
@@ -784,13 +759,10 @@ describe.skipIf(!localPiBinary)("real Pi panel bridge gate", () => {
     toolset = {
       instructions: "expanded instructions",
       tools: [
-        {
-          name: "panel_beta",
-          description: "Beta",
+        fixedReplyTool("panel_beta", "Beta", "beta", {
           shape: { value: z.string() },
-          handler: () => Promise.resolve("beta"),
-          ...{ promptSnippet: "Use panel_beta for beta." },
-        },
+          promptSnippet: "Use panel_beta for beta.",
+        }),
         { ...stable, description: 'Presets: "Two".' },
       ],
     };
@@ -846,35 +818,27 @@ describe.skipIf(!localPiBinary)("real Pi panel bridge gate", () => {
     expect(fixture.report.sessionProof.anchorExistsInFile).toBe(true);
     expect(fixture.report.sessionProof.sessionFile).toBe(sessionFile);
 
-    const checkpoint = await fixture.server.requestSessionCheckpoint(fixture.key);
+    const { server, key } = fixture;
+    const checkpoint = await server.requestSessionCheckpoint(key);
     expect(checkpoint).toMatchObject({
       leafId: fixture.report.sessionProof.leafId,
       entryCount: fixture.report.sessionProof.entryCount,
       sessionFile,
     });
-    await expect(
-      fixture.server.probeDispatchedReport(fixture.key, "before", reportId),
-    ).resolves.toEqual({ found: true, anchorMissing: false, matchedEntryId: "report" });
-    await expect(
-      fixture.server.probeDispatchedReport(
-        fixture.key,
-        "before",
-        "00000000-0000-4000-8000-000000000002",
-      ),
-    ).resolves.toEqual({ found: false, anchorMissing: false });
+    const probe = (anchor: string, id = reportId) => server.probeDispatchedReport(key, anchor, id);
+    await expect(probe("before")).resolves.toEqual({
+      found: true,
+      anchorMissing: false,
+      matchedEntryId: "report",
+    });
+    await expect(probe("before", "00000000-0000-4000-8000-000000000002")).resolves.toEqual({
+      found: false,
+      anchorMissing: false,
+    });
     // The next user entry has the same ordinary text but no unique marker.
-    await expect(
-      fixture.server.probeDispatchedReport(fixture.key, "report", reportId),
-    ).resolves.toEqual({ found: false, anchorMissing: false });
-    await expect(
-      fixture.server.probeDispatchedReport(fixture.key, "missing-anchor", reportId),
-    ).resolves.toEqual({ found: false, anchorMissing: true });
-    if (subagents) {
-      const pong = (await fixture.server.sendSubagentsRpc(fixture.key, "ping")) as {
-        session?: { sessionId?: string };
-      };
-      expect(pong.session?.sessionId).toBe(fixture.state.sessionId);
-    }
+    await expect(probe("report")).resolves.toEqual({ found: false, anchorMissing: false });
+    await expect(probe("missing-anchor")).resolves.toEqual({ found: false, anchorMissing: true });
+    if (subagents) await expectSubagentsSession(fixture);
   }, 40_000);
 });
 
@@ -910,9 +874,8 @@ describe("PanelHttpServer", () => {
         getToolset: () => null,
         onQuota: (s) => samples.push(s),
       });
-      const post = (body: unknown, auth = token) =>
-        request(baseUrl, key, "quota", auth, { method: "POST", body });
-      expect((await post(sample, "wrong")).status).toBe(401);
+      const { post } = panelSessionRequests(baseUrl, key, token);
+      expect((await post("quota", sample, { bearer: "wrong" })).status).toBe(401);
       for (const invalid of [
         { ...sample, headers: "secret" },
         { ...sample, provider: "native-codex" },
@@ -923,26 +886,20 @@ describe("PanelHttpServer", () => {
         },
         { ...sample, groups: [{ name: "g".repeat(101), windows: sample.groups[0].windows }] },
       ])
-        expect((await post(invalid)).status).toBe(400);
-      expect((await post(sample)).status).toBe(200);
-      await request(baseUrl, key, "ready", token, {
-        method: "POST",
-        body: {
-          sessionProof: proof,
-          ownerToolNames: [],
-          quotaProviders: [reply.provider],
-          requiredExtensionsRegistered: false,
-          subagentsRpcReady: false,
-          subagentsSessionId: null,
-        },
+        expect((await post("quota", invalid)).status).toBe(400);
+      expect((await post("quota", sample)).status).toBe(200);
+      await post("ready", {
+        sessionProof: proof,
+        ownerToolNames: [],
+        quotaProviders: [reply.provider],
+        requiredExtensionsRegistered: false,
+        subagentsRpcReady: false,
+        subagentsSessionId: null,
       });
       await openControl(baseUrl, key, token, (msg) => {
         calls.push(key);
         controls.push(msg);
-        void request(baseUrl, key, "control-reply", token, {
-          method: "POST",
-          body: { controlId: msg.controlId, result: reply },
-        });
+        void post("control-reply", { controlId: msg.controlId, result: reply });
       });
     }
     const reader = server.quotaReader();
@@ -977,99 +934,68 @@ describe("PanelHttpServer", () => {
     };
     const key = "workspace/agent";
     const token = server.registerSession({ sessionKey: key, getToolset: () => toolset });
+    const { get, post } = panelSessionRequests(baseUrl, key, token);
+    const call = (name: string, params: object) => post("call", { name, params });
 
-    const unauthorized = await fetch(`${baseUrl}/v1/sessions/${encodeURIComponent(key)}/toolset`, {
-      headers: { authorization: "Bearer wrong" },
-    });
+    const unauthorized = await get("toolset", "wrong");
     expect(unauthorized.status).toBe(401);
-    const first = await request(baseUrl, key, "toolset", token);
+    const first = await get("toolset");
     expect(first.status).toBe(200);
     expect(await first.json()).toMatchObject({ version: 0, instructions: "first" });
-    expect(
-      await (
-        await request(baseUrl, key, "call", token, {
-          method: "POST",
-          body: { name: "alpha", params: { value: "one" } },
-        })
-      ).json(),
-    ).toEqual({ text: "alpha:one", isError: false });
+    expect(await (await call("alpha", { value: "one" })).json()).toEqual({
+      text: "alpha:one",
+      isError: false,
+    });
 
+    const checkpoint: SessionCheckpoint = {
+      leafId: "leaf",
+      entryCount: 3,
+      sessionId: "session",
+      sessionFile: "/tmp/session.jsonl",
+    };
     const messages: Record<string, unknown>[] = [];
     const closeControl = await openControl(baseUrl, key, token, (message) => {
       messages.push(message);
       if (message.type === "session_checkpoint") {
-        const result: SessionCheckpoint = {
-          leafId: "leaf",
-          entryCount: 3,
-          sessionId: "session",
-          sessionFile: "/tmp/session.jsonl",
-        };
-        void request(baseUrl, key, "control-reply", token, {
-          method: "POST",
-          body: { controlId: message.controlId, result },
-        });
+        void post("control-reply", { controlId: message.controlId, result: checkpoint });
       } else if (message.type === "subagents_rpc") {
-        void request(baseUrl, key, "control-reply", token, {
-          method: "POST",
-          body: { controlId: message.controlId, result: { pong: true } },
-        });
+        void post("control-reply", { controlId: message.controlId, result: { pong: true } });
       }
     });
     await waitUntil(() => server.isControlConnected(key));
     server.notifyToolsetChanged(key);
     await waitUntil(() => messages.some((message) => message.type === "toolset_changed"));
-    await expect(server.requestSessionCheckpoint(key)).resolves.toEqual({
-      leafId: "leaf",
-      entryCount: 3,
-      sessionId: "session",
-      sessionFile: "/tmp/session.jsonl",
-    });
+    await expect(server.requestSessionCheckpoint(key)).resolves.toEqual(checkpoint);
     await expect(server.sendSubagentsRpc(key, "ping")).resolves.toEqual({ pong: true });
 
     toolset = {
       instructions: "second",
-      tools: [
-        {
-          name: "beta",
-          description: "Beta",
-          shape: {},
-          handler: () => Promise.resolve("beta"),
-        },
-      ],
+      tools: [fixedReplyTool("beta", "Beta", "beta")],
     };
     server.notifyToolsetChanged(key);
-    const expanded = (await (await request(baseUrl, key, "toolset", token)).json()) as {
+    const expanded = (await (await get("toolset")).json()) as {
       tools: Array<{ name: string }>;
       version: number;
       instructions: string;
     };
     expect(expanded).toMatchObject({ version: 2, instructions: "second" });
     expect(expanded.tools.map((tool: { name: string }) => tool.name)).toEqual(["beta"]);
-    const revoked = await request(baseUrl, key, "call", token, {
-      method: "POST",
-      body: { name: "alpha", params: { value: "two" } },
-    });
+    const revoked = await call("alpha", { value: "two" });
     expect(revoked.status).toBe(403);
     toolset = null;
-    const betaRevoked = await request(baseUrl, key, "call", token, {
-      method: "POST",
-      body: { name: "beta", params: {} },
-    });
+    const betaRevoked = await call("beta", {});
     expect(betaRevoked.status).toBe(403);
 
     closeControl();
     server.unregisterSession(key);
-    const unregistered = await request(baseUrl, key, "toolset", token);
+    const unregistered = await get("toolset");
     expect(unregistered.status).toBe(403);
   });
 
   it("propagates an aborted HTTP tool call to its handler signal", async () => {
     const { server, baseUrl } = await createPanelServer();
     let handlerSignal: AbortSignal | undefined;
-    let markStarted!: () => void;
-    const started = new Promise<void>((resolve) => {
-      markStarted = resolve;
-    });
+    const { promise: started, resolve: markStarted } = deferred();
     const tool: PanelTool = {
       name: "slow",
       description: "Slow",
@@ -1097,11 +1023,8 @@ describe("PanelHttpServer", () => {
       getToolset: () => ({ instructions: "", tools: [tool] }),
     });
     const abort = new AbortController();
-    const pending = request(baseUrl, "abort", "call", token, {
-      method: "POST",
-      body: { name: "slow", params: {} },
-      signal: abort.signal,
-    });
+    const { post } = panelSessionRequests(baseUrl, "abort", token);
+    const pending = post("call", { name: "slow", params: {} }, { signal: abort.signal });
     await started;
     abort.abort();
     await expect(pending).rejects.toThrow();
