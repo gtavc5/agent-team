@@ -3604,12 +3604,10 @@ button.quote-bar-content {
 button.forward-ref {
   width: 100%;
 }
-button.forward-ref:hover,
-button.quote-bar-content:hover {
+button.forward-ref:hover {
   background: color-mix(in srgb, var(--text-primary) 6%, var(--bg-secondary));
 }
-button.forward-ref:active,
-button.quote-bar-content:active {
+button.forward-ref:active {
   background: color-mix(in srgb, var(--text-primary) 10%, var(--bg-secondary));
 }
 button.forward-ref:focus-visible,
@@ -3626,12 +3624,17 @@ button.quote-bar-content:focus-visible {
   border-left: 2px solid var(--text-muted);
   border-radius: 2px;
   font-size: 12px;
+  line-height: 16px;
   color: var(--text-secondary);
   background: var(--bg-secondary);
   overflow: hidden;
 }
 .forward-ref-icon {
   flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 16px;
   color: var(--text-muted);
 }
 .forward-ref-agent {
@@ -3640,23 +3643,41 @@ button.quote-bar-content:focus-visible {
   align-items: center;
   gap: 4px;
   font-weight: 600;
+  line-height: 16px;
   color: var(--text-primary);
 }
 .forward-ref-preview {
+  min-width: 0;
+  line-height: 16px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .quote-bar {
+  --quote-bar-surface: color-mix(in srgb, var(--accent) 7%, var(--bg-secondary));
+  --quote-bar-border: color-mix(in srgb, var(--accent) 28%, var(--border));
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 6px 10px;
   margin-bottom: 8px;
-  background: var(--bg-secondary);
-  border: 1px solid var(--border);
+  background: var(--quote-bar-surface);
+  border: 1px solid var(--quote-bar-border);
   border-radius: var(--radius);
   border-left: 3px solid var(--accent);
+  line-height: 16px;
+  transition:
+    background-color var(--motion-quick),
+    border-color var(--motion-quick);
+}
+@media (hover: hover) {
+  .quote-bar:hover {
+    --quote-bar-surface: color-mix(in srgb, var(--accent) 12%, var(--bg-secondary));
+    --quote-bar-border: color-mix(in srgb, var(--accent) 42%, var(--border));
+  }
+}
+.quote-bar:has(.quote-bar-content:active) {
+  --quote-bar-surface: color-mix(in srgb, var(--accent) 16%, var(--bg-secondary));
 }
 .quote-bar-content {
   flex: 1;
@@ -3672,10 +3693,13 @@ button.quote-bar-content:focus-visible {
   gap: 4px;
   font-size: 12px;
   font-weight: 600;
+  line-height: 16px;
   color: var(--text-primary);
 }
 .quote-bar-preview {
+  min-width: 0;
   font-size: 12px;
+  line-height: 16px;
   color: var(--text-secondary);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3683,16 +3707,21 @@ button.quote-bar-content:focus-visible {
 }
 .quote-bar-close {
   flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   background: none;
   border: none;
   color: var(--text-muted);
   cursor: pointer;
   font-size: 14px;
   padding: 0 4px;
-  line-height: 1;
+  line-height: 16px;
 }
-.quote-bar-close:hover {
-  color: var(--text-primary);
+@media (hover: hover) {
+  .quote-bar-close:hover {
+    color: var(--text-primary);
+  }
 }
 
 /* Queued messages */
@@ -7849,6 +7878,7 @@ button.from-author {
   .message-actions button,
   .input-row,
   .input-row button,
+  .quote-bar,
   .bp-node,
   .ws-group-header .events-toggle,
   .ws-archive-toggle .events-toggle,

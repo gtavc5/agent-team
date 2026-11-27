@@ -179,10 +179,15 @@ describe("readAcpUsage", () => {
       cacheRead: 143166,
       cacheWrite: 0,
       output: 530,
-      ranking: [{ model: "gemini-4-neon", tokens: 242086 }],
+      ranking: [{ model: "gemini-4-neon", tokens: 242086, calls: 2 }],
+      sessionRanking: [
+        { workspaceId: "ws-sample", tokens: 75388, calls: 1, prompt: 75065, cacheRead: 0 },
+      ],
+      costs: { reported: null, "channel-estimate": null, "api-equivalent": null },
     });
     expect(journey(base, q)).toEqual({
       total: 2,
+      availableUnits: ["inference"],
       page: 1,
       pageSize: 30,
       rows: [

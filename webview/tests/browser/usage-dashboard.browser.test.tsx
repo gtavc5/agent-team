@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import type {} from "@vitest/browser-playwright";
-import { UsageDashboard } from "../../src/usage/UsageDashboard";
+import { formatRecordTime, UsageDashboard } from "../../src/usage/UsageDashboard";
 import { FakeSocket } from "../fakeSocket";
 import { mountFixedApp } from "../helpers/browser";
 import { paintedContrast } from "../helpers/contrast";
@@ -11,6 +11,7 @@ import {
   compaction,
   journeyResponse,
   observation,
+  overview,
   overviewResponse,
   recordsUntil,
   usageUrl,
@@ -52,7 +53,9 @@ function expectNoHorizontalOverflow(dialog: HTMLElement, label: string) {
     ["body", dialog.querySelector<HTMLElement>(".usage-body")!],
     ["actions", dialog.querySelector<HTMLElement>(".usage-actions")!],
     ...Array.from(
-      dialog.querySelectorAll<HTMLElement>(".usage-card, .usage-row summary, .usage-pages"),
+      dialog.querySelectorAll<HTMLElement>(
+        ".usage-card, .usage-trend, .usage-row summary, .usage-pages",
+      ),
       (element, index): [string, HTMLElement] => [`${element.className}[${index}]`, element],
     ),
   ];
@@ -75,6 +78,7 @@ it("opens the mobile overview without shifting chat and renders a bounded token 
   await page.viewport(390, 760);
   vi.stubGlobal("WebSocket", FakeSocket);
   const ranking = Array.from({ length: 8 }, (_, index) => ({
+    ...overview.ranking[0],
     model: `model-${index + 1}`,
     tokens: 100 - index * 10,
   }));
@@ -110,18 +114,17 @@ it("opens the mobile overview without shifting chat and renders a bounded token 
   expect(top).toBeGreaterThanOrEqual(0);
   expect(right).toBeLessThanOrEqual(window.innerWidth);
   expect(bottom).toBeLessThanOrEqual(window.innerHeight);
-  const charts = panel.querySelectorAll("svg");
-  expect(charts).toHaveLength(2);
-  expect(charts[1].querySelectorAll("rect")).toHaveLength(6);
-  expect(panel.querySelectorAll(".usage-overview-ranking li")).toHaveLength(6);
-  for (const chart of charts) {
-    const box = bounds(chart);
-    expect(box.width).toBeGreaterThan(0);
-    expect(box.x + box.width).toBeLessThanOrEqual(right);
-    expect(box.height).toBeLessThan(200);
-  }
+  const chart = screen.getByRole("img", { name: "Token types by UTC day" });
+  const rankedModels = screen.getByRole("list", { name: "Ranked model totals" });
+  expect(rankedModels.querySelectorAll(".usage-overview-rank-bar")).toHaveLength(6);
+  expect(rankedModels.querySelectorAll("li")).toHaveLength(6);
+  expect(screen.getByRole("list", { name: "Ranked session totals" })).toBeTruthy();
+  const box = bounds(chart);
+  expect(box.width).toBeGreaterThan(0);
+  expect(box.x + box.width).toBeLessThanOrEqual(right);
+  expect(box.height).toBeLessThan(200);
   expect(
-    Number(charts[0].querySelector("g:last-child .usage-fill-cacheWrite")?.getAttribute("height")),
+    Number(chart.querySelector(".usage-fill-cacheWrite")?.getAttribute("height")),
   ).toBeGreaterThan(0);
   await expect
     .element(
@@ -187,7 +190,7 @@ it("shares instant picks and Enter-applied fuzzy filters with responsive numbere
     dialog.getByRole("combobox", { name, exact: true }).selectOptions(value);
   await applied(select("Window (UTC)", "7d"), { range: "7d" });
   await applied(select("Reporting unit", "turn"), { unit: "turn" });
-  const rank = dialog.getByRole("button", { name: "example-model, 104 tokens" });
+  const rank = dialog.getByRole("button", { name: /^example-model 104 tokens/ });
   await applied(() => rank.click(), { model: "example-model" });
   await expect.element(rank).toHaveAttribute("aria-pressed", "true");
   await applied(() => rank.click(), {});
@@ -230,12 +233,15 @@ it("shares instant picks and Enter-applied fuzzy filters with responsive numbere
   const rows = dialog.getByRole("list", { name: "Recorded observations and events" });
   await expect.element(rows.getByText("example-model", { exact: true })).toBeVisible();
   expect(params()).toEqual({ ...filters, page: "1" });
-  await expect.element(rows.getByText("01 Jun 2026, 00:00 UTC", { exact: true })).toBeVisible();
-  await expect.element(rows.getByText(/^\(.*UTC[+-].*\)$/)).toBeVisible();
+  const date = new Date(observation.timestamp);
+  await expect.element(rows.getByText(formatRecordTime(date), { exact: true })).toBeVisible();
   const receipt = rows.getByText("inference-receipt", { exact: true });
+  const utc = rows.getByText(date.toISOString(), { exact: true });
   await expect.element(receipt).not.toBeVisible();
+  await expect.element(utc).not.toBeVisible();
   await rows.getByText("example-model", { exact: true }).click();
   await expect.element(receipt).toBeVisible();
+  await expect.element(utc).toBeVisible();
   await expect.element(rows.getByText(/API-equivalent · \$0.125 USD/)).toBeVisible();
   const pages = dialog.getByRole("form", { name: "Record pages" });
   const next = pages.getByRole("button", { name: "Next" });
@@ -393,7 +399,7 @@ it.each(["light", "dark"].flatMap((theme) => [280, 390].map((width) => ({ theme,
     document.documentElement.dataset.theme = theme;
     await page.viewport(width, 700);
     const longModel = "enterprise-model-with-a-long-name-and-a-quantized-variant";
-    const ranking = [{ model: longModel, tokens: 104 }];
+    const ranking = [{ ...overview.ranking[0], model: longModel }];
     const failedReply = deferred<Response>();
     const request = vi
       .fn<typeof fetch>()
@@ -403,7 +409,9 @@ it.each(["light", "dark"].flatMap((theme) => [280, 390].map((width) => ({ theme,
       .mockReturnValueOnce(failedReply.promise);
     vi.stubGlobal("fetch", request);
     render(<UsageDashboard onClose={vi.fn()} />);
-    const rank = await screen.findByRole("button", { name: `${longModel}, 104 tokens` });
+    const rank = await screen.findByRole("button", {
+      name: new RegExp(`^${longModel} 104 tokens`),
+    });
     fireEvent.click(rank);
     await screen.findByText("3 of 3 records with prompt tokens");
     fireEvent.click(document.querySelector(".usage-filters > summary")!);
@@ -645,6 +653,185 @@ it.each(responsiveCases)(
   },
 );
 
+it.each(["light", "dark"].flatMap((theme) => [280, 390, 1000].map((width) => ({ theme, width }))))(
+  "keeps both trend modes and rankings legible in $theme at $width",
+  async ({ theme, width }) => {
+    document.documentElement.dataset.theme = theme;
+    await page.viewport(width, 800);
+    const ranking = Array.from({ length: 6 }, (_, index) => ({
+      ...overview.ranking[0],
+      model: `ranked-model-${index}-with-a-long-variant-name`,
+      tokens: (6 - index) * 200,
+    }));
+    const bucket = {
+      input: 200,
+      cacheRead: 200,
+      cacheWrite: 100,
+      prompt: 500,
+      output: 200,
+      models: ranking.map(({ model }) => ({ model, tokens: 100 })),
+      other: 100,
+    };
+    const trend = [
+      { ...bucket, day: "2026-06-01T00:00:00Z" },
+      { ...bucket, day: "2026-06-01T01:00:00Z", input: 100, cacheRead: 300 },
+      { ...bucket, day: "2026-06-01T03:00:00Z" },
+    ];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn<typeof fetch>(() =>
+        Promise.resolve(
+          overviewResponse({
+            ranking,
+            sessionRanking: [
+              {
+                ...overview.sessionRanking[0],
+                workspaceName: "A long ranked panel session name that does not fit a narrow row",
+                tokens: 123_456,
+                calls: 47,
+              },
+            ],
+            trend,
+            since: Date.parse("2026-06-01T00:30:00Z"),
+            until: Date.parse("2026-06-01T04:00:00Z"),
+          }),
+        ),
+      ),
+    );
+    render(<UsageDashboard onClose={vi.fn()} />);
+    await screen.findByRole("img", { name: "Token types by UTC day" });
+    fireEvent.change(screen.getByRole("combobox", { name: "Window (UTC)" }), {
+      target: { value: "24h" },
+    });
+    await screen.findByRole("img", { name: "Token types by UTC hour" });
+    await document.fonts.ready;
+    const dialog = screen.getByRole("dialog");
+    for (const animation of dialog.getAnimations()) animation.finish();
+    const caption = (heading: string) =>
+      screen.getByRole("heading", { name: heading }).closest("figure")!;
+    const trendCard = caption("Token usage over time");
+    const models = caption("Top models");
+    const sessions = caption("Top sessions");
+    const check = (chart: HTMLElement, paletteSize: number) => {
+      expectNoHorizontalOverflow(dialog, `${theme} ${width}`);
+      const surface = getComputedStyle(trendCard).backgroundColor;
+      const plot = chart.getBoundingClientRect();
+      const [leftAxis, rightAxis] = trendCard.querySelectorAll(".usage-axis");
+      expect(leftAxis.getBoundingClientRect().right).toBeLessThan(plot.left);
+      expect(rightAxis.getBoundingClientRect().left).toBeGreaterThan(plot.right);
+      const ticks = Array.from(rightAxis.children);
+      expect(ticks.map((tick) => tick.textContent)).toEqual(["100%", "50%", "0%"]);
+      // Measure text and visible mark positions, not just chart/card boxes.
+      ticks.forEach((tick, index) => {
+        const text = textBounds(tick);
+        expect(text.y + text.height / 2).toBeCloseTo(plot.top + index * (plot.height / 2), -0.5);
+        expect(contrastRatio(getComputedStyle(tick).color, surface)).toBeGreaterThanOrEqual(4.5);
+      });
+      const [firstDate, lastDate] = trendCard.querySelectorAll(".usage-dates time");
+      const first = textBounds(firstDate);
+      const last = textBounds(lastDate);
+      expect(first.x).toBeGreaterThanOrEqual(plot.left - 1);
+      expect(first.x + first.width).toBeLessThan(last.x);
+      expect(last.x + last.width).toBeLessThanOrEqual(plot.right + 1);
+      for (const label of trendCard.querySelectorAll(".usage-legend li")) {
+        expectTextContained(label, "plot legend");
+        expect(contrastRatio(getComputedStyle(label).color, surface)).toBeGreaterThanOrEqual(4.5);
+      }
+      const trace = chart.querySelector<SVGPathElement>(".usage-share-foreground path")!;
+      const halo = chart.querySelector<SVGPathElement>(".usage-share-halo path")!;
+      const point = chart.querySelector<SVGPathElement>(
+        ".usage-share-foreground .usage-share-point",
+      )!;
+      expect(trace.getTotalLength()).toBeGreaterThan(0);
+      expect(point.getTotalLength()).toBeGreaterThan(0);
+      expect(bounds(trace).width).toBeGreaterThan(0);
+      const start = trace.getPointAtLength(0);
+      const firstBar = chart.querySelector("rect:not(.usage-overview-bucket-hit)")!;
+      expect(start.x).toBeCloseTo(
+        Number(firstBar.getAttribute("x")) + Number(firstBar.getAttribute("width")) / 2,
+        3,
+      );
+      expect(start.y).toBeCloseTo(60);
+      const foreground = getComputedStyle(trace).stroke;
+      const edge = getComputedStyle(halo).stroke;
+      expect(contrastRatio(foreground, edge)).toBeGreaterThanOrEqual(4.5);
+      expect(contrastRatio(foreground, surface)).toBeGreaterThanOrEqual(3);
+      const fills = new Set(
+        Array.from(
+          chart.querySelectorAll("rect:not(.usage-overview-bucket-hit)"),
+          (bar) => getComputedStyle(bar).fill,
+        ),
+      );
+      expect(fills.size).toBe(paletteSize);
+      for (const fill of fills) {
+        expect(
+          contrastRatio(fill, surface),
+          `${fill}: bar on chart surface`,
+        ).toBeGreaterThanOrEqual(3);
+        expect(
+          Math.max(contrastRatio(foreground, fill), contrastRatio(edge, fill)),
+          `${fill}: trace on bar`,
+        ).toBeGreaterThanOrEqual(3);
+      }
+    };
+    check(screen.getByRole("img", { name: "Token types by UTC hour" }), 4);
+    fireEvent.click(screen.getByRole("button", { name: "Top models" }));
+    check(screen.getByRole("img", { name: "Top model families by UTC hour" }), 7);
+
+    const modelCard = models.getBoundingClientRect();
+    const sessionCard = sessions.getBoundingClientRect();
+    if (width > 680) expect(trendCard.getBoundingClientRect().right).toBeLessThan(modelCard.left);
+    else expect(trendCard.getBoundingClientRect().bottom).toBeLessThan(modelCard.top);
+    expect(modelCard.bottom).toBeLessThan(sessionCard.top);
+    for (const card of [models, sessions]) {
+      const surface = getComputedStyle(card).backgroundColor;
+      for (const row of card.querySelectorAll("li")) {
+        const label = row.querySelector(".usage-overview-rank-label")!;
+        const total = label.querySelector("strong")!;
+        const meta = row.querySelector(".usage-overview-rank-meta")!;
+        const bar = row.querySelector(".usage-overview-rank-bar")!;
+        expect(label.getBoundingClientRect().bottom).toBeLessThan(meta.getBoundingClientRect().top);
+        expect(meta.getBoundingClientRect().bottom).toBeLessThan(bar.getBoundingClientRect().top);
+        expectTextContained(total, "ranking total");
+        expectTextContained(meta, "ranking metadata");
+        for (const text of [label.firstElementChild!, total, meta])
+          expect(contrastRatio(getComputedStyle(text).color, surface)).toBeGreaterThanOrEqual(4.5);
+        expect(bounds(bar).width).toBeGreaterThan(0);
+        expect(
+          contrastRatio(getComputedStyle(bar).backgroundColor, surface),
+        ).toBeGreaterThanOrEqual(3);
+      }
+    }
+    expect(sessions.textContent).toContain("123,456 tokens");
+    expect(sessions.textContent).toContain("47 calls · 96% cache read share");
+
+    const rank = models.querySelector<HTMLButtonElement>("button")!;
+    const surface = getComputedStyle(models).backgroundColor;
+    const expectRankContrast = () => {
+      const background = getComputedStyle(rank).backgroundColor;
+      for (const text of rank.querySelectorAll("[title], strong, .usage-overview-rank-meta"))
+        expect(
+          contrastRatio(getComputedStyle(text).color, surface, background),
+        ).toBeGreaterThanOrEqual(4.5);
+    };
+    const restingSize = bounds(rank);
+    await page.elementLocator(rank).hover();
+    expect(rank.matches(":hover")).toBe(true);
+    expectRankContrast();
+    await page.getByRole("button", { name: "Refresh", exact: true }).hover();
+    screen.getByRole("button", { name: "Top models" }).focus();
+    await userEvent.keyboard("{Tab}");
+    expect(rank.matches(":focus-visible")).toBe(true);
+    expect(contrastRatio(getComputedStyle(rank).outlineColor, surface)).toBeGreaterThanOrEqual(3);
+    expectRankContrast();
+    await userEvent.keyboard("{Enter}");
+    await expect.poll(() => rank.getAttribute("aria-pressed")).toBe("true");
+    expectRankContrast();
+    expect(bounds(rank)).toMatchObject({ width: restingSize.width, height: restingSize.height });
+    expectNoHorizontalOverflow(dialog, `${theme} ${width} selected model`);
+  },
+);
+
 it("aligns ranked bar origins with long labels at browser zoom", async () => {
   await page.viewport(1000, 800);
   const longModel = "enterprise-very-long-model-name-with-a-version-and-a-quantized-variant";
@@ -653,22 +840,22 @@ it("aligns ranked bar origins with long labels at browser zoom", async () => {
     vi.fn<typeof fetch>().mockResolvedValue(
       overviewResponse({
         ranking: [
-          { model: longModel, tokens: 100 },
-          { model: "short", tokens: 50 },
+          { ...overview.ranking[0], model: longModel },
+          { ...overview.ranking[1], model: "short" },
         ],
       }),
     ),
   );
   render(<UsageDashboard onClose={vi.fn()} />);
-  const chart = await screen.findByRole("img", { name: "Ranked model tokens chart" });
-  const label = document.querySelector(".usage-overview-rank-label")!;
-  const bar = chart.querySelector("rect")!;
+  const ranking = await screen.findByRole("list", { name: "Ranked model totals" });
+  const label = ranking.querySelector(".usage-overview-rank-label")!;
+  const bar = ranking.querySelector(".usage-overview-rank-bar")!;
   for (const zoom of ["100%", "175%"]) {
     document.body.style.zoom = zoom;
     await new Promise(requestAnimationFrame);
     const scale = Number.parseInt(zoom, 10) / 100;
     const divergence = Math.abs(bounds(bar).x - bounds(label).x) / scale;
-    // SVG rasterization is subpixel; the old one-CSS-pixel inset gap remains a failure.
+    // Compare rendered bar and label origins, not the surrounding hit box.
     expect(
       divergence,
       `${zoom}: ${JSON.stringify({ bar: bounds(bar), label: bounds(label) })}`,

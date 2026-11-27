@@ -1,10 +1,11 @@
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { z } from "zod";
-import type {
-  JourneyEvent,
-  UsageFilters,
-  UsageJourney,
-  UsageOverview,
+import {
+  type JourneyEvent,
+  type UsageFilters,
+  type UsageJourney,
+  type UsageOverview,
+  usageUnits,
 } from "../../../shared/usage";
 import { readWorkspaceMetadata } from "../workspace/state";
 import { observationFromRow, withUsageSnapshot } from "./ledger";
@@ -58,6 +59,7 @@ function filter(q: UsageFilters, event = false, after?: z.infer<typeof cursorKey
     "usage_contains(json_extract(u.fact,'$.piSessionId'), ?)",
   );
   match("json_extract(u.fact,'$.turnId')", q.turn);
+  match(resolvedWorkspace, q.workspaceId);
   contains(
     q.workspace,
     `usage_workspace_matches(${factWorkspace}, ?)`,
@@ -74,6 +76,14 @@ const events = "journey AS u";
 const receipts = "LEFT JOIN receipts AS r USING(source,session,id)";
 const factWorkspace = "json_extract(u.fact,'$.workspaceId')";
 const workspaceBinding = "w.source=u.source AND w.session=u.session";
+// Explicit ownership wins. Only a unique native binding can attribute an otherwise unlinked fact.
+const resolvedWorkspace = `coalesce(${factWorkspace}, (SELECT min(w.workspace) FROM usage_workspace w
+  WHERE ${workspaceBinding} HAVING count(*) = 1))`;
+
+function availableUnits(db: DatabaseSync) {
+  const hasUnit = db.prepare("SELECT 1 FROM observations WHERE unit = ? LIMIT 1");
+  return usageUnits.filter((unit) => hasUnit.get(unit) !== undefined);
+}
 
 function registerFilters(db: DatabaseSync, workspaceNames: ReadonlyMap<string, string>) {
   const contains = (value: SQLOutputValue, needle: SQLOutputValue) =>
@@ -105,10 +115,19 @@ const prompt = `(${input} + ${cacheRead} + ${cacheWrite})`;
 const sums = `total(${input}) AS input, total(${cacheRead}) AS cacheRead,
   total(${cacheWrite}) AS cacheWrite, total(${output}) AS output`;
 
+const rankSums = `total(${prompt} + ${output}) AS tokens, count(*) AS calls,
+  total(${cacheRead}) AS cacheRead, total(${prompt}) AS prompt`;
+const rankTotals = (row: Record<string, SQLOutputValue>) => ({
+  tokens: Number(row.tokens),
+  calls: Number(row.calls),
+  cacheRead: Number(row.cacheRead),
+  prompt: Number(row.prompt),
+});
+
 export function overview(baseDir: string, q: UsageFilters): UsageOverview {
   validateWindow(q);
   const { where, args } = filter(q);
-  const workspaceNames = q.workspace === undefined ? new Map() : readWorkspaceNames(baseDir);
+  const workspaceNames = readWorkspaceNames(baseDir);
   return withUsageSnapshot(baseDir, (db) => {
     registerFilters(db, workspaceNames);
     db.function("usage_model_family", { deterministic: true }, (value) =>
@@ -141,15 +160,26 @@ export function overview(baseDir: string, q: UsageFilters): UsageOverview {
     const ranking = db
       .prepare(
         `
-      SELECT ${modelFamily} AS model, total(${prompt} + ${output}) AS tokens
+      SELECT ${modelFamily} AS model, ${rankSums}
       FROM ${observations} ${selection} GROUP BY model ORDER BY tokens DESC, model LIMIT 6
     `,
       )
       .all(...args)
-      .map((row) => ({
-        model: row.model === null ? null : String(row.model),
-        tokens: Number(row.tokens),
-      }));
+      .map((row) => ({ model: row.model === null ? null : String(row.model), ...rankTotals(row) }));
+    const sessionRanking = db
+      .prepare(
+        `
+        SELECT ${resolvedWorkspace} AS workspaceId, ${rankSums}
+        FROM ${observations} ${selection} GROUP BY workspaceId HAVING workspaceId IS NOT NULL
+        ORDER BY tokens DESC, workspaceId LIMIT 6
+      `,
+      )
+      .all(...args)
+      .map((row) => {
+        const workspaceId = String(row.workspaceId);
+        const workspaceName = workspaceNames.get(workspaceId);
+        return { workspaceId, workspaceName, ...rankTotals(row) };
+      });
     const families = new Set(ranking.map(({ model }) => model));
     const buckets = new Map<number, UsageOverview["trend"][number]>();
     const grouped = db.prepare(`
@@ -167,6 +197,7 @@ export function overview(baseDir: string, q: UsageFilters): UsageOverview {
           cacheRead: 0,
           cacheWrite: 0,
           output: 0,
+          prompt: 0,
           models: [],
           other: 0,
         };
@@ -183,6 +214,7 @@ export function overview(baseDir: string, q: UsageFilters): UsageOverview {
       else bucket.other += tokens;
     }
     const trend = [...buckets.values()];
+    for (const bucket of trend) bucket.prompt = bucket.input + bucket.cacheRead + bucket.cacheWrite;
     const amount = (key: string) => (totals[key] === null ? null : Number(totals[key]));
     return {
       count: Number(totals.count),
@@ -201,6 +233,8 @@ export function overview(baseDir: string, q: UsageFilters): UsageOverview {
       },
       trend,
       ranking,
+      sessionRanking,
+      availableUnits: availableUnits(db),
     };
   });
 }
@@ -278,8 +312,7 @@ export function journey(
     const rows = db
       .prepare(
         `
-      SELECT u.*, coalesce(${factWorkspace}, (SELECT min(w.workspace) FROM usage_workspace w
-        WHERE ${workspaceBinding} HAVING count(*) = 1)) AS workspaceId
+      SELECT u.*, ${resolvedWorkspace} AS workspaceId
       FROM (${scans.join(" UNION ALL ")}
         ORDER BY ${journeyOrder} LIMIT ${PAGE_SIZE + 1} OFFSET ${offset}) AS u
       ORDER BY ${journeyOrder}
@@ -292,6 +325,7 @@ export function journey(
       total,
       page,
       pageSize: PAGE_SIZE,
+      availableUnits: availableUnits(db),
       rows: visible.map(({ isEvent, fact, dated, usd, workspaceId }) => {
         const row = isEvent
           ? (JSON.parse(String(fact)) as JourneyEvent)

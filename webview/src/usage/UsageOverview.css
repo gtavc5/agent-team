@@ -30,6 +30,7 @@
   color: var(--usage-output);
 }
 .usage-overview {
+  --usage-input: var(--accent-text);
   --usage-family-4: #a2365d;
   --usage-family-5: #17737d;
 }
@@ -52,27 +53,63 @@
 .usage-overview-bucket-hit {
   fill: transparent;
 }
+.usage-overview .usage-trend {
+  grid-template-columns: max-content minmax(0, 1fr) max-content;
+  font-size: var(--fs-meta);
+}
+.usage-overview .usage-plot {
+  margin-block: 0.75em;
+}
+.usage-overview .usage-share-axis {
+  text-align: left;
+}
+.usage-overview .usage-plot svg {
+  overflow: visible;
+}
+.usage-overview .usage-share-key {
+  width: 16px;
+  height: 2px;
+  background: var(--text-strong);
+}
+.usage-share-foreground,
+.usage-share-halo {
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+.usage-share-foreground {
+  stroke: var(--text-strong);
+  stroke-width: 2px;
+}
+/* A contrasting edge keeps the line legible over every stack color and the plot background. */
+.usage-share-halo {
+  stroke: var(--bg-tertiary);
+  stroke-width: 5px;
+}
+.usage-share-foreground .usage-share-point {
+  stroke-width: 4px;
+}
+.usage-share-halo .usage-share-point {
+  stroke-width: 7px;
+}
 .usage-overview .usage-dates {
   gap: 8px;
 }
 .usage-overview .usage-dates time + time {
   text-align: right;
 }
-.usage-overview-ranks {
-  position: relative;
+.usage-rankings {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 10px;
 }
-.usage-overview-ranks > svg {
-  position: absolute;
-  inset: 0 7px;
-  height: 100%;
-  width: calc(100% - 14px);
-  fill: var(--usage-input);
-  pointer-events: none;
-  z-index: 1;
+.usage-overview > .usage-charts {
+  align-items: start;
 }
 .usage-overview-ranking {
   display: grid;
-  grid-auto-rows: 32px;
   list-style: none;
   padding: 0;
   margin: 0;
@@ -84,7 +121,7 @@
 .usage-overview-rank-static {
   display: grid;
   align-content: start;
-  height: 100%;
+  gap: 2px;
   width: 100%;
   min-width: 0;
   box-sizing: border-box;
@@ -97,8 +134,20 @@
   font-size: var(--fs-meta);
   text-align: start;
 }
-.usage-overview-ranking button:hover:not([aria-pressed="true"]) {
+.usage-overview-ranking button:hover:not(:disabled, [aria-pressed="true"]) {
   background: var(--bg-hover);
+}
+.usage-overview-ranking button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+.usage-overview-rank-meta {
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.usage-overview-rank-bar {
+  height: 3px;
+  background: var(--usage-input);
 }
 .usage-overview-rank-label {
   display: flex;
@@ -114,4 +163,5 @@
 .usage-overview-rank-label strong {
   color: var(--text-strong);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }

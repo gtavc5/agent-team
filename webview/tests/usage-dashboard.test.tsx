@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { App } from "../src/App";
 import { ICONS } from "../src/panels/Icon";
@@ -35,9 +35,12 @@ it("opens Usage from the sidebar and displays server aggregates and distinct pri
   expect(dialog.getByText(/Inferences with ≥96% cache reads: 50%/).textContent).toContain(
     "1 of 2 eligible",
   );
-  expect(dialog.getByText("Reported").nextElementSibling?.textContent).toBe("$0");
-  expect(dialog.getByText("API-equivalent").nextElementSibling?.textContent).toBe("$0.125");
-  expect(dialog.getByText("Channel estimate").nextElementSibling?.textContent).toBe("—");
+  expect(dialog.getByText("API-equivalent estimate").nextElementSibling?.textContent).toBe(
+    "$0.125",
+  );
+  expect(dialog.getByText("1 of 2 records priced")).toBeTruthy();
+  expect(dialog.queryByText("Reported")).toBeNull();
+  expect(dialog.queryByText("Channel estimate")).toBeNull();
   expect(dialog.getByText("2 sources unavailable or partially read")).toBeTruthy();
   expect(dialog.getByText("Source scan pending")).toBeTruthy();
   expect(request.mock.calls[0][0]).toBe(
@@ -85,7 +88,8 @@ it("shows newest-first records, source status, and details on their own rows", a
             ...observation,
             model: "Other model",
             sessionId: "different-session",
-            timestamp: Date.UTC(2026, 5, 3),
+            timestamp: Date.UTC(2026, 5, 3, 15, 10, 47, 321),
+            cacheWrite: 0,
           },
           observation,
           compaction,
@@ -109,7 +113,19 @@ it("shows newest-first records, source status, and details on their own rows", a
   expect(rows[2].querySelector("time")).toBeNull();
   expect(rows[2].querySelector("details")?.open).toBe(false);
   expect(within(rows[2]).queryByText("Price")).toBeNull();
-  expect(rows[1].querySelector("time")?.dateTime).toBe("2026-06-01T00:00:00.000Z");
+  const iso = "2026-06-03T15:10:47.321Z";
+  const summary = rows[0].querySelector("summary")!;
+  expect(summary.querySelector("time")?.dateTime).toBe(iso);
+  expect(summary.querySelector("time")?.textContent).toBe(formatRecordTime(new Date(iso)));
+  expect(within(summary).queryByText(/UTC/)).toBeNull();
+  rows[0].querySelector("details")!.open = true;
+  rows[1].querySelector("details")!.open = true;
+  const expanded = within(rows[0].querySelector(".usage-details")!);
+  expect(expanded.getByText("Timestamp (UTC)").nextElementSibling?.firstElementChild).toBe(
+    expanded.getByText(iso),
+  );
+  expect(expanded.queryByText("Cache write")).toBeNull();
+  expect(within(rows[1]).getByText("Cache write").nextElementSibling?.textContent).toBe("4");
   expect(within(rows[1]).getByText("API-equivalent · $0.125 USD · as of 2026-06-01")).toBeTruthy();
   expect(within(rows[0]).getByText("different-session")).toBeTruthy();
 });
@@ -240,14 +256,129 @@ it("pins all numbered navigation, then explicitly refreshes a new first page", a
   await go("Next", 2, refreshedUntil);
 });
 
-it("formats UTC and fractional local offsets across both date boundaries", () => {
-  expect(formatRecordTime(new Date("2026-06-01T20:45:00Z"), "Asia/Kolkata")).toEqual({
-    utc: "01 Jun 2026, 20:45 UTC",
-    local: "02 Jun, 02:15 UTC+5:30",
+it("formats full local dates across boundaries with fractional offsets", () => {
+  expect(formatRecordTime(new Date("2026-06-01T20:45:00Z"), "Asia/Kolkata")).toBe(
+    "02 Jun 2026, 02:15",
+  );
+  expect(formatRecordTime(new Date("2026-01-01T01:00:00Z"), "America/St_Johns")).toBe(
+    "31 Dec 2025, 21:30",
+  );
+  expect(formatRecordTime(new Date("2026-06-01T00:00:00Z"), "UTC")).toBe("01 Jun 2026, 00:00");
+});
+
+it("drills into an exact panel session without replacing existing filters or moving the UTC window", async () => {
+  const request = vi.fn<typeof fetch>().mockImplementation((url) => {
+    if (usageUrl(url).pathname.endsWith("/overview")) return Promise.resolve(overviewResponse());
+    return Promise.resolve(journeyResponse([observation]));
   });
-  expect(formatRecordTime(new Date("2026-01-01T01:00:00Z"), "America/St_Johns")).toEqual({
-    utc: "01 Jan 2026, 01:00 UTC",
-    local: "31 Dec 2025, 21:30 UTC-3:30",
+  vi.stubGlobal("fetch", request);
+  render(<UsageDashboard onClose={vi.fn()} />);
+  const query = () => Object.fromEntries(usageParams(request.mock.lastCall![0]));
+  const sessionRank = () =>
+    within(
+      screen.getByRole("list", { name: "Ranked session totals" }),
+    ).getByRole<HTMLButtonElement>("button", { name: /Design workspace/ });
+  await screen.findByRole("heading", { name: "Top sessions" });
+  fireEvent.click(screen.getByText("Filters", { exact: true }));
+  fireEvent.change(screen.getByRole("combobox", { name: "Source" }), { target: { value: "pi" } });
+  fireEvent.change(screen.getByRole("textbox", { name: "Workspace contains" }), {
+    target: { value: "Design" },
   });
-  expect(formatRecordTime(new Date("2026-06-01T00:00:00Z"), "UTC").local).toBe("00:00 UTC+0");
+  fireEvent.change(screen.getByRole("textbox", { name: "Channel contains" }), {
+    target: { value: "gateway" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Apply changes" }));
+  expect(sessionRank().disabled).toBe(true);
+  await screen.findByRole("button", { name: "Remove channel filter: gateway" });
+  const filters = {
+    range: "30d",
+    unit: "inference",
+    granularity: "day",
+    workspace: "Design",
+    channel: "gateway",
+    source: "pi",
+  };
+  expect(query()).toEqual(filters);
+  await waitFor(() => expect(sessionRank().disabled).toBe(false));
+  expect(sessionRank().textContent).toContain("104 tokens");
+  expect(sessionRank().textContent).toContain("1 call · 96% cache read share");
+  fireEvent.click(sessionRank());
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "Records" }));
+  await screen.findByRole("list", { name: "Recorded observations and events" });
+  expect(query()).toEqual({
+    ...filters,
+    page: "1",
+    workspaceId: observation.workspaceId,
+    until: String(recordsUntil),
+  });
+  expect(
+    screen.getByRole("button", { name: /Remove panel session filter: Design workspace/ }),
+  ).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Overview" }));
+  await screen.findByRole("heading", { name: "Top sessions" });
+  expect(query()).toEqual({ ...filters, until: String(recordsUntil) });
+  expect(screen.queryByRole("button", { name: /Remove panel session filter/ })).toBeNull();
+  expect(screen.getByRole("button", { name: "Remove workspace filter: Design" })).toBeTruthy();
+});
+
+it.each(["pending", "failed"])(
+  "keeps the window when returning to Overview from a %s drilldown",
+  async (state) => {
+    const records =
+      state === "pending"
+        ? new Promise<Response>(() => {})
+        : Promise.resolve(new Response(null, { status: 503 }));
+    const request = vi
+      .fn<typeof fetch>()
+      .mockImplementation((url) =>
+        usageUrl(url).pathname.endsWith("/overview")
+          ? Promise.resolve(overviewResponse())
+          : records,
+      );
+    vi.stubGlobal("fetch", request);
+    render(<UsageDashboard onClose={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: /^Design workspace/ }));
+    expect(usageParams(request.mock.lastCall![0]).get("until")).toBe(String(recordsUntil));
+    if (state === "failed") await screen.findByText(/Could not load usage/);
+    fireEvent.click(screen.getByRole("button", { name: "Overview" }));
+    expect(usageParams(request.mock.lastCall![0]).get("until")).toBe(String(recordsUntil));
+    expect(usageParams(request.mock.lastCall![0]).has("workspaceId")).toBe(false);
+    await screen.findByRole("heading", { name: "Top sessions" });
+  },
+);
+
+it("hides a single inference unit and keeps the selector if a non-default unit is selected", async () => {
+  const request = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(overviewResponse({ availableUnits: ["inference"] }))
+    .mockResolvedValueOnce(journeyResponse([], { availableUnits: ["inference", "turn"] }))
+    .mockResolvedValueOnce(journeyResponse([], { availableUnits: ["inference"] }));
+  vi.stubGlobal("fetch", request);
+  render(<UsageDashboard onClose={vi.fn()} />);
+  await screen.findByRole("heading", { name: "Top sessions" });
+  const unit = { name: "Reporting unit" };
+  expect(screen.queryByRole("combobox", unit)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Records" }));
+  const selector = await screen.findByRole<HTMLSelectElement>("combobox", unit);
+  fireEvent.change(selector, { target: { value: "turn" } });
+  await waitFor(() =>
+    expect(
+      selector.closest(".usage-dialog")?.querySelector(".usage-body")?.getAttribute("aria-busy"),
+    ).toBe("false"),
+  );
+  expect(usageParams(request.mock.lastCall![0]).get("unit")).toBe("turn");
+  expect(screen.getByRole<HTMLSelectElement>("combobox", unit).value).toBe("turn");
+});
+
+it("opens a ledger that has only turns on that reporting unit", async () => {
+  const request = vi
+    .fn<typeof fetch>()
+    .mockImplementation(() => Promise.resolve(overviewResponse({ availableUnits: ["turn"] })));
+  vi.stubGlobal("fetch", request);
+  render(<UsageDashboard onClose={vi.fn()} />);
+  await screen.findByText("Turn records");
+  expect(request.mock.calls.map(([url]) => usageParams(url).get("unit"))).toEqual([
+    "inference",
+    "turn",
+  ]);
 });

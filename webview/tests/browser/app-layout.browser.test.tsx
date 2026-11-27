@@ -13,6 +13,7 @@ import {
 } from "../helpers/browser";
 import { agent as makeAgent, message, workspace } from "../helpers/fixtures";
 import { healViewport, settleScroller } from "../../src/viewport/viewportHeal";
+import { paintedContrast } from "../helpers/contrast";
 import "../../src/styles.css";
 
 const agent = makeAgent("a");
@@ -79,12 +80,14 @@ function chooseWorkspace(name: string) {
   );
   fireEvent.click(row!);
 }
-afterEach(() => {
+afterEach(async () => {
   cleanup();
   delete document.documentElement.dataset.theme;
   vi.useRealTimers();
   vi.unstubAllGlobals();
   localStorage.clear();
+  await cdp().send("Emulation.setTouchEmulationEnabled", { enabled: false });
+  await cdp().send("Emulation.setEmulatedMedia", { features: [] });
 });
 
 it("delays only a cold in-flight 25-row mobile page and never holds ready content", async () => {
@@ -454,6 +457,182 @@ it("jumps from the composer preview and closes the quote without a second jump",
   expect(target.matches(".message-highlight")).toBe(false);
   expect(gap(scroll)).toBeLessThanOrEqual(1);
 });
+
+const centerY = (element: Element) => {
+  const box = element.getBoundingClientRect();
+  return box.top + box.height / 2;
+};
+
+function textCenterY(node: Node) {
+  const range = document.createRange();
+  range.selectNodeContents(node);
+  const boxes = [...range.getClientRects()].filter((box) => box.width > 0 && box.height > 0);
+  expect(boxes.length).toBeGreaterThan(0);
+  return (
+    (Math.min(...boxes.map((box) => box.top)) + Math.max(...boxes.map((box) => box.bottom))) / 2
+  );
+}
+
+function expectQuoteCenters(root: HTMLElement, selectors: string[]) {
+  const center = centerY(root);
+  for (const selector of selectors) {
+    const element = root.querySelector<HTMLElement>(selector)!;
+    expect(Math.abs(centerY(element) - center), selector).toBeLessThanOrEqual(0.75);
+    expect(getComputedStyle(element).lineHeight, selector).toBe("16px");
+  }
+}
+
+it.each([390, 1200])("centers every quoted-strip mark at %ipx", async (width) => {
+  const quoted = reply(18, "m3");
+  quoted.forwardRef!.preview = "A quoted preview that must still truncate. ".repeat(8);
+  await boot([quoted], [ws], false, width);
+  fireEvent.click(get("#msg-m3 .btn-quote"));
+
+  const forward = get("#msg-m18 .forward-ref");
+  expect(getComputedStyle(forward).lineHeight).toBe("16px");
+  expectQuoteCenters(forward, [".forward-ref-icon", ".forward-ref-agent", ".forward-ref-preview"]);
+  const forwardAgent = get("#msg-m18 .forward-ref-agent");
+  expect(
+    Math.abs(centerY(get("#msg-m18 .agent-avatar")) - centerY(forwardAgent)),
+  ).toBeLessThanOrEqual(0.75);
+  for (const selector of [".forward-ref-icon", ".forward-ref-agent"]) {
+    const style = getComputedStyle(get(`#msg-m18 ${selector}`));
+    expect(style.display, selector).toBe("flex");
+    expect(style.alignItems, selector).toBe("center");
+  }
+  for (const selector of [".forward-ref-icon", ".forward-ref-preview"]) {
+    expect(
+      Math.abs(textCenterY(get(`#msg-m18 ${selector}`)) - centerY(forward)),
+    ).toBeLessThanOrEqual(1);
+  }
+  expect(
+    Math.abs(textCenterY(forwardAgent.lastChild!) - centerY(forward)),
+    "quoted author text",
+  ).toBeLessThanOrEqual(1);
+  const forwardPreview = get("#msg-m18 .forward-ref-preview");
+  expect(forwardPreview.scrollWidth).toBeGreaterThan(forwardPreview.clientWidth);
+  expect(forwardPreview.getBoundingClientRect().height).toBe(16);
+  expect(getComputedStyle(forwardPreview).textOverflow).toBe("ellipsis");
+  expect(getComputedStyle(forwardPreview).whiteSpace).toBe("nowrap");
+
+  const bar = get(".quote-bar");
+  expect(getComputedStyle(bar).lineHeight).toBe("16px");
+  expectQuoteCenters(bar, [".quote-bar-content", ".quote-bar-close"]);
+  const content = get(".quote-bar-content");
+  expectQuoteCenters(content, [".quote-bar-agent", ".quote-bar-preview"]);
+  const quoteAgent = get(".quote-bar-agent");
+  expect(
+    Math.abs(centerY(get(".quote-bar .agent-avatar")) - centerY(quoteAgent)),
+  ).toBeLessThanOrEqual(0.75);
+  for (const selector of [".quote-bar-agent", ".quote-bar-close"]) {
+    const style = getComputedStyle(get(selector));
+    expect(style.display, selector).toBe("flex");
+    expect(style.alignItems, selector).toBe("center");
+  }
+  expect(Math.abs(textCenterY(get(".quote-bar-close")) - centerY(bar))).toBeLessThanOrEqual(1);
+  expect(
+    Math.abs(textCenterY(quoteAgent.lastChild!) - centerY(content)),
+    "composer author text",
+  ).toBeLessThanOrEqual(1);
+  const quotePreview = get(".quote-bar-preview");
+  expect(Math.abs(textCenterY(quotePreview) - centerY(content))).toBeLessThanOrEqual(1);
+  expect(quotePreview.getBoundingClientRect().height).toBe(16);
+  expect(getComputedStyle(quotePreview).textOverflow).toBe("ellipsis");
+  expect(getComputedStyle(quotePreview).whiteSpace).toBe("nowrap");
+  const previewLines = document.createRange();
+  previewLines.selectNodeContents(quotePreview);
+  expect(new Set([...previewLines.getClientRects()].map((box) => box.top)).size).toBe(1);
+  if (width === 390) expect(quotePreview.scrollWidth).toBeGreaterThan(quotePreview.clientWidth);
+});
+
+it.each([
+  { theme: "light", width: 1200, touch: false, motion: "no-preference" },
+  { theme: "dark", width: 1200, touch: false, motion: "no-preference" },
+  { theme: "light", width: 390, touch: true, motion: "no-preference" },
+  { theme: "dark", width: 390, touch: true, motion: "no-preference" },
+  { theme: "light", width: 1200, touch: false, motion: "reduce" },
+  { theme: "dark", width: 1200, touch: false, motion: "reduce" },
+])(
+  "separates the composer quote surface in $theme at $width px with $motion motion",
+  async ({ theme, width, touch, motion }) => {
+    await cdp().send("Emulation.setEmulatedMedia", {
+      features: [{ name: "prefers-reduced-motion", value: motion }],
+    });
+    if (touch) await cdp().send("Emulation.setTouchEmulationEnabled", { enabled: true });
+    await boot([], [ws], false, width);
+    document.documentElement.dataset.theme = theme;
+    expect(matchMedia("(hover: hover)").matches).toBe(!touch);
+    fireEvent.click(get("#msg-m3 .btn-quote"));
+    const dock = get(".input-area");
+    const bar = get(".quote-bar");
+    const content = get("button.quote-bar-content");
+    const close = get("button.quote-bar-close");
+    const controls = [get(".quote-bar-agent"), get(".quote-bar-preview"), close];
+    await page.elementLocator(get(".panel-header")).hover();
+
+    const colors = () => ({
+      dock: getComputedStyle(dock).backgroundColor,
+      bar: getComputedStyle(bar).backgroundColor,
+      border: getComputedStyle(bar).borderTopColor,
+      content: getComputedStyle(content).backgroundColor,
+    });
+    const expectReadableSurface = ({ dock, bar, border, content }: ReturnType<typeof colors>) => {
+      expect(content).toBe("rgba(0, 0, 0, 0)");
+      expect(paintedContrast(bar, [dock], { opaque: true })).toBeGreaterThan(1.05);
+      expect(paintedContrast(border, [dock], { opaque: true })).toBeGreaterThan(1.1);
+      for (const control of controls) {
+        expect(
+          paintedContrast(getComputedStyle(control).color, [dock, bar, content], { opaque: true }),
+          control.className,
+        ).toBeGreaterThanOrEqual(4.5);
+      }
+    };
+    const rest = colors();
+    expect(getComputedStyle(bar).borderTopWidth).toBe("1px");
+    expect(getComputedStyle(bar).borderLeftWidth).toBe("3px");
+    for (const duration of getComputedStyle(bar).transitionDuration.split(", "))
+      expect(duration).toBe(motion === "reduce" ? "0s" : "0.12s");
+    if (motion !== "reduce") {
+      expect(getComputedStyle(bar).transitionProperty).toContain("background-color");
+      expect(getComputedStyle(bar).transitionProperty).toContain("border-color");
+    }
+    expectReadableSurface(rest);
+
+    content.focus();
+    await userEvent.keyboard("{Tab}");
+    expect(document.activeElement).toBe(close);
+    expect(close.matches(":focus-visible")).toBe(true);
+    expect(getComputedStyle(close).outlineStyle).not.toBe("none");
+    expect(Number.parseFloat(getComputedStyle(close).outlineWidth)).toBeGreaterThan(0);
+    expectReadableSurface(colors());
+    await userEvent.keyboard("{Shift>}{Tab}{/Shift}");
+    expect(document.activeElement).toBe(content);
+    expect(content.matches(":focus-visible")).toBe(true);
+    expect(getComputedStyle(content).outlineWidth).toBe("2px");
+    expectReadableSurface(colors());
+
+    await page.elementLocator(content).hover();
+    if (touch) {
+      expect(content.matches(":hover")).toBe(true);
+      await nextPaint();
+      expect(colors()).toEqual(rest);
+      return;
+    }
+    await expect.poll(() => colors().bar).not.toBe(rest.bar);
+    if (motion === "reduce") expect(bar.getAnimations()).toEqual([]);
+    else await Promise.all(bar.getAnimations().map((animation) => animation.finished));
+    const hovered = colors();
+    expect(hovered.bar).not.toBe(rest.bar);
+    expect(hovered.border).not.toBe(rest.border);
+    expectReadableSurface(hovered);
+
+    await page.elementLocator(close).hover();
+    if (motion === "reduce") expect(bar.getAnimations()).toEqual([]);
+    else await Promise.all(bar.getAnimations().map((animation) => animation.finished));
+    expectReadableSurface(colors());
+    expect(getComputedStyle(close).color).toBe(getComputedStyle(get(".quote-bar-agent")).color);
+  },
+);
 
 it("fits the phone header and composer, and keeps the bottom in view while composing", async () => {
   const { scroll } = await boot();

@@ -77,6 +77,8 @@ it("aggregates exactly one unit, disjoint counts, eligible inference shares, and
     at96: 1,
     unpriced: 2,
     costs: { reported: null, "channel-estimate": null, "api-equivalent": null },
+    availableUnits: ["inference", "turn", "session"],
+    sessionRanking: [],
     trend: [
       {
         day: "2026-04-10",
@@ -84,6 +86,7 @@ it("aggregates exactly one unit, disjoint counts, eligible inference shares, and
         cacheRead: 96,
         cacheWrite: 1,
         output: 10,
+        prompt: 100,
         models: [{ model: "example", tokens: 110 }],
         other: 0,
       },
@@ -93,13 +96,14 @@ it("aggregates exactly one unit, disjoint counts, eligible inference shares, and
         cacheRead: 0,
         cacheWrite: 0,
         output: 10,
+        prompt: 0,
         models: [{ model: null, tokens: 10 }],
         other: 0,
       },
     ],
     ranking: [
-      { model: "example", tokens: 110 },
-      { model: null, tokens: 10 },
+      { model: "example", tokens: 110, calls: 1, cacheRead: 96, prompt: 100 },
+      { model: null, tokens: 10, calls: 1, cacheRead: 0, prompt: 0 },
     ],
   });
   expect(overview(dir, { ...q, unit: "turn" })).toMatchObject({
@@ -113,6 +117,7 @@ it("aggregates exactly one unit, disjoint counts, eligible inference shares, and
     page: 1,
     pageSize: 30,
     rows: [{ ...obs, id: "session", unit: "session" }],
+    availableUnits: ["inference", "turn", "session"],
     nextCursor: null,
   });
 });
@@ -143,6 +148,98 @@ it("returns only the top six models without dropping other models from token and
     unpriced: 17,
     costs: { reported: 1, "channel-estimate": 2, "api-equivalent": 3 },
   });
+});
+
+it("reports ledger units even when a window or filter excludes every fact", () => {
+  expect(overview(dir, q).availableUnits).toEqual([]);
+  recordUsage(dir, { ...obs, timestamp: q.until });
+  expect(overview(dir, { ...q, unit: "session", model: "absent" }).availableUnits).toEqual([
+    "inference",
+  ]);
+  recordUsage(dir, { ...obs, id: "turn-outside-window", unit: "turn", timestamp: since - 1 });
+  expect(journey(dir, { ...q, source: "codex" }).availableUnits).toEqual(["inference", "turn"]);
+});
+
+it("counts partial API-equivalent prices without estimating unpriced records", () => {
+  recordUsage(dir, { ...obs, price: { kind: "api-equivalent", usd: 0.125 } });
+  recordUsage(dir, { ...obs, id: "unknown", source: "acp", model: "uncatalogued" });
+  expect(overview(dir, q)).toMatchObject({
+    count: 2,
+    unpriced: 1,
+    costs: { reported: null, "channel-estimate": null, "api-equivalent": 0.125 },
+  });
+});
+
+it("reconciles each ranked panel session with exact Records under the same filters", () => {
+  const panel = {
+    id: "panel",
+    name: "Matching archive",
+    project: "p",
+    hostId: "h",
+    cwd: dir,
+    agents: [],
+    createdAt: since,
+    archivedAt: since,
+  };
+  saveWorkspace(dir, panel);
+  saveIndex(dir, [panel.id]);
+  const base = { ...obs, source: "codex", model: "example-high" } as const;
+  for (const fact of [
+    { ...base, workspaceId: "panel" },
+    { ...base, id: "inferred-binding", timestamp: q.until - 1 },
+    { ...base, id: "prefix", sessionId: "session-prefix", workspaceId: "panel-other", output: 75 },
+    { ...base, id: "ambiguous-binding", sessionId: "session-ambiguous", output: 500 },
+    { ...base, id: "before", workspaceId: "panel", timestamp: since - 1 },
+    { ...base, id: "after", workspaceId: "panel", timestamp: q.until },
+    { ...base, id: "other-unit", workspaceId: "panel", unit: "turn" },
+    { ...base, id: "other-turn", workspaceId: "panel", turnId: "turn-next" },
+    { ...base, id: "other-model", workspaceId: "panel", model: "unrelated" },
+    { ...base, id: "other-channel", workspaceId: "panel", channel: "other" },
+    { ...base, id: "other-source", workspaceId: "panel", source: "pi" },
+    { ...base, id: "other-session", workspaceId: "panel", sessionId: "foreign" },
+  ] satisfies UsageObservation[])
+    recordUsage(dir, fact);
+  for (const workspaceId of ["panel", "panel-other"])
+    recordJourney(dir, { ...event, source: "codex", sessionId: "session-ambiguous", workspaceId });
+  const scope = {
+    ...q,
+    source: base.source,
+    workspace: "panel",
+    session: "session",
+    turn: base.turnId,
+    model: "example",
+    channel: base.channel,
+  };
+  const result = overview(dir, scope);
+  expect(result.count).toBe(4);
+  expect(result.sessionRanking).toEqual([
+    {
+      workspaceId: "panel",
+      workspaceName: panel.name,
+      tokens: 220,
+      calls: 2,
+      cacheRead: 192,
+      prompt: 200,
+    },
+    { workspaceId: "panel-other", tokens: 175, calls: 1, cacheRead: 96, prompt: 100 },
+  ]);
+  for (const rank of result.sessionRanking) {
+    const rows = journey(dir, { ...scope, workspaceId: rank.workspaceId }).rows;
+    let tokens = 0,
+      cacheRead = 0,
+      prompt = 0;
+    for (const row of rows) {
+      if ("kind" in row) throw new Error("Model filter should exclude events");
+      expect(row.workspaceId).toBe(rank.workspaceId);
+      const rowPrompt = row.input + row.cacheRead + row.cacheWrite;
+      tokens += rowPrompt + row.output;
+      prompt += rowPrompt;
+      cacheRead += row.cacheRead;
+    }
+    expect(rank).toMatchObject({ calls: rows.length, tokens, cacheRead, prompt });
+  }
+  expect(journey(dir, { ...scope, workspaceId: "PANEL" }).total).toBe(0);
+  expect(journey(dir, { ...scope, workspace: "unrelated", workspaceId: "panel" }).total).toBe(0);
 });
 
 it("applies combined filters and verified many-to-many workspace linkage without imputing event models", () => {
@@ -192,6 +289,7 @@ it("orders the complete identity DESC and pages across an event and observation 
     pageSize: 30,
     page: 2,
     rows: Array.from({ length: 7 }, (_, i) => ({ ...obs, id: `0${6 - i}` })),
+    availableUnits: ["inference"],
     nextCursor: null,
   };
   expect(journey(dir, q, first.nextCursor!)).toEqual(second);
@@ -200,6 +298,7 @@ it("orders the complete identity DESC and pages across an event and observation 
   expect(journey(dir, { ...q, model: "no match" }, undefined, 99)).toEqual({
     rows: [],
     total: 0,
+    availableUnits: ["inference"],
     page: 1,
     pageSize: 30,
     nextCursor: null,
@@ -308,6 +407,7 @@ it("migrates v1 JSON facts, supporting dated indexes without changing stored dat
   expect(overview(dir, q)).toMatchObject({ count: 1, at96: 1 });
   expect(journey(dir, q)).toEqual({
     rows: [event, obs],
+    availableUnits: ["inference"],
     total: 2,
     page: 1,
     pageSize: 30,
@@ -353,16 +453,17 @@ it("floors epoch ms to UTC hours across midnight and merges effort variants befo
   }
   const result = overview(dir, { ...q, granularity: "hour" });
   expect(result.ranking).toEqual([
-    { model: "family", tokens: 14 },
-    { model: "family-highspeed", tokens: 10 },
-    { model: "v1", tokens: 9 },
-    { model: "v2", tokens: 8 },
-    { model: "v3", tokens: 7 },
-    { model: null, tokens: 6 },
+    { model: "family", tokens: 14, calls: 7, cacheRead: 0, prompt: 14 },
+    { model: "family-highspeed", tokens: 10, calls: 1, cacheRead: 0, prompt: 10 },
+    { model: "v1", tokens: 9, calls: 1, cacheRead: 0, prompt: 9 },
+    { model: "v2", tokens: 8, calls: 1, cacheRead: 0, prompt: 8 },
+    { model: "v3", tokens: 7, calls: 1, cacheRead: 0, prompt: 7 },
+    { model: null, tokens: 6, calls: 1, cacheRead: 0, prompt: 6 },
   ]);
   expect(result.trend).toEqual([
     {
       day: "2026-04-10T23:00:00Z",
+      prompt: 2,
       input: 2,
       cacheRead: 0,
       cacheWrite: 0,
@@ -372,6 +473,7 @@ it("floors epoch ms to UTC hours across midnight and merges effort variants befo
     },
     {
       day: "2026-04-11T00:00:00Z",
+      prompt: 61,
       input: 61,
       cacheRead: 0,
       cacheWrite: 0,

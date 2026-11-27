@@ -60,6 +60,8 @@ type TrendRow = OverviewData["trend"][number];
 type TrendWindow = { since: number; until: number; granularity: "day" | "hour" };
 type Series = { label: string; fill: string; tokens: (row: TrendRow) => number };
 
+const cacheReadShare = "Cache read share";
+
 const tokenSeries: Series[] = tokenParts.map(([key, label]) => ({
   label,
   fill: `usage-fill-${key}`,
@@ -103,16 +105,44 @@ function TokenTrend({
   const bucketCount = Math.ceil((until - first) / step);
   const valid = until > since && (granularity !== "hour" || bucketCount <= MAX_HOURLY_BUCKETS);
   const rows = new Map(trend.map((row) => [Date.parse(row.day), row]));
+  const position = (time: number) => ((time - since) / (until - since)) * 100;
   const buckets = Array.from({ length: valid ? bucketCount : 0 }, (_, index) => {
     const start = first + index * step;
-    return { start, row: rows.get(start) };
+    const row = rows.get(start);
+    const left = position(Math.max(since, start));
+    const width = position(Math.min(until, start + step)) - left;
+    return { start, row, left, width, center: left + width / 2 };
   });
   const series =
-    mode === "types" ? tokenSeries : modelSeries(buckets.flatMap(({ row }) => (row ? [row] : [])));
+    mode === "types"
+      ? tokenSeries.filter(
+          ({ fill }) =>
+            fill !== "usage-fill-cacheWrite" ||
+            buckets.some(({ row }) => row && row.cacheWrite > 0),
+        )
+      : modelSeries(buckets.flatMap(({ row }) => (row ? [row] : [])));
   const peak = Math.max(0, ...buckets.map(({ row }) => (row ? totalTokens(row) : 0)));
+  const runs: string[][] = [];
+  let run: string[] | undefined;
+  for (const { row, center } of buckets) {
+    if (!row || !(row.prompt > 0)) {
+      run = undefined;
+      continue;
+    }
+    if (!run) runs.push((run = []));
+    run.push(`${center} ${100 * (1 - row.cacheRead / row.prompt)}`);
+  }
+  const sharePath = runs
+    .filter((points) => points.length > 1)
+    .map((points) => `M ${points.join(" L ")}`)
+    .join(" ");
+  // A tiny round-capped stroke stays circular in CSS pixels under the non-uniform SVG scaling.
+  const sharePoints = runs
+    .filter((points) => points.length === 1)
+    .map(([point]) => `M ${point} h .001`)
+    .join(" ");
   const axisFormat = granularity === "hour" ? shortHour : shortDate;
   const chartLabel = `${mode === "types" ? "Token types" : "Top model families"} by UTC ${granularity}`;
-  const position = (time: number) => ((time - since) / (until - since)) * 100;
   return (
     <figure className="usage-card usage-chart">
       <figcaption className="usage-overview-caption">
@@ -129,16 +159,18 @@ function TokenTrend({
           </button>
         </div>
       </figcaption>
-      {series.length > 0 && (
-        <ul className="usage-legend" role="list" aria-label={`${chartLabel} legend`}>
-          {series.map(({ label, fill }, index) => (
-            <li key={index}>
-              <i className={fill} aria-hidden="true" />
-              {label}
-            </li>
-          ))}
-        </ul>
-      )}
+      <ul className="usage-legend" role="list" aria-label={`${chartLabel} legend`}>
+        {series.map(({ label, fill }, index) => (
+          <li key={index}>
+            <i className={fill} aria-hidden="true" />
+            {label}
+          </li>
+        ))}
+        <li>
+          <i className="usage-share-key" aria-hidden="true" />
+          {cacheReadShare}
+        </li>
+      </ul>
       {valid ? (
         <div className="usage-trend">
           <div className="usage-axis" aria-hidden="true">
@@ -158,22 +190,24 @@ function TokenTrend({
               preserveAspectRatio="none"
             >
               <desc id={description}>
-                {`${new Date(since).toISOString()} to ${new Date(until).toISOString()} (end exclusive). ${bucketCount} UTC ${granularity} buckets. ${peak > 0 ? `Peak ${count.format(peak)} tokens.` : "No dated tokens returned."}`}
+                {`${new Date(since).toISOString()} to ${new Date(until).toISOString()} (end exclusive). ${bucketCount} UTC ${granularity} buckets. ${peak > 0 ? `Peak ${count.format(peak)} tokens.` : "No dated tokens returned."} Cache read share uses the right axis, 0% to 100%. Gaps have no prompt tokens.`}
               </desc>
               {[0, 50, 100].map((y) => (
                 <line key={y} x1="0" x2="100" y1={y} y2={y} vectorEffect="non-scaling-stroke" />
               ))}
-              {buckets.map(({ start, row }) => {
-                if (!row || !totalTokens(row)) return null;
-                const left = position(Math.max(since, start));
-                const width = position(Math.min(until, start + step)) - left;
+              {buckets.map(({ start, row, left, width, center }) => {
                 const bar = Math.min(width * 0.82, 12);
-                const x = left + (width - bar) / 2;
-                const parts = series.map((part) => ({ ...part, value: part.tokens(row) }));
+                const parts = row
+                  ? series.map((part) => ({ ...part, value: part.tokens(row) }))
+                  : [];
+                const label = row?.day ?? axisFormat.format(start);
+                const counts = parts.length
+                  ? parts.map(({ label, value }) => `${label}: ${count.format(value)}`).join(" · ")
+                  : "No tokens";
                 let stacked = 0;
                 return (
                   <g key={start}>
-                    <title>{`${row.day} UTC · ${parts.map(({ label, value }) => `${label}: ${count.format(value)}`).join(" · ")}`}</title>
+                    <title>{`${label} UTC · ${counts} · ${cacheReadShare}: ${share(row?.cacheRead ?? 0, row?.prompt ?? 0)}`}</title>
                     <rect
                       className="usage-overview-bucket-hit"
                       x={left}
@@ -188,7 +222,7 @@ function TokenTrend({
                         <rect
                           key={index}
                           className={fill}
-                          x={x}
+                          x={center - bar / 2}
                           y={(1 - stacked / peak) * 100}
                           width={bar}
                           height={(value / peak) * 100}
@@ -198,8 +232,29 @@ function TokenTrend({
                   </g>
                 );
               })}
+              {[false, true].map((foreground) => (
+                <g
+                  key={String(foreground)}
+                  className={foreground ? "usage-share-foreground" : "usage-share-halo"}
+                  aria-hidden="true"
+                >
+                  {sharePath && <path d={sharePath} vectorEffect="non-scaling-stroke" />}
+                  {sharePoints && (
+                    <path
+                      className="usage-share-point"
+                      d={sharePoints}
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  )}
+                </g>
+              ))}
             </svg>
             {peak === 0 && <span className="usage-chart-empty">No dated tokens returned</span>}
+          </div>
+          <div className="usage-axis usage-share-axis" aria-hidden="true">
+            <span>100%</span>
+            <span>50%</span>
+            <span>0%</span>
           </div>
           <div className="usage-dates">
             <time dateTime={new Date(since).toISOString()}>{axisFormat.format(since)}</time>
@@ -215,60 +270,55 @@ function TokenTrend({
   );
 }
 
-function RankedModels({
-  ranking,
-  model,
-  onModelChange,
-}: Pick<OverviewData, "ranking"> & {
-  model: string;
-  onModelChange: (model: string) => void;
-}) {
-  const models = ranking.slice(0, modelLimit);
-  const peak = Math.max(1, ...models.map(({ tokens }) => tokens));
+type Rank = Pick<OverviewData["ranking"][number], "tokens" | "calls" | "cacheRead" | "prompt"> & {
+  id: string | null;
+  name: string;
+  onSelect?: () => void;
+  selected?: boolean;
+  disabled?: boolean;
+};
+
+function Ranking({ entity, rows }: { entity: "model" | "session"; rows: Rank[] }) {
+  const isSession = entity === "session";
+  const visible = rows.slice(0, 6);
+  const peak = Math.max(1, ...visible.map(({ tokens }) => tokens));
   return (
     <figure className="usage-card usage-chart">
       <figcaption>
-        <h3>Top models</h3>
-        <span>Ranked by total tokens</span>
+        <h3>Top {entity}s</h3>
+        <span>{isSession ? "Select a session to see its records" : "Ranked by total tokens"}</span>
       </figcaption>
-      {models.length > 0 ? (
-        <div className="usage-overview-ranks">
-          <svg
-            role="img"
-            aria-label="Ranked model tokens chart"
-            viewBox={`0 0 100 ${models.length * 32}`}
-            preserveAspectRatio="none"
-          >
-            {models.map(({ model: name, tokens }, i) => (
-              <rect
-                key={JSON.stringify(name)}
-                x={0}
-                y={i * 32 + 27}
-                width={(100 * tokens) / peak}
-                height={3}
-              />
-            ))}
-          </svg>
-          <ol className="usage-overview-ranking" role="list" aria-label="Ranked model totals">
-            {models.map(({ model: name, tokens }) => {
+      {visible.length > 0 ? (
+        <ol className="usage-overview-ranking" role="list" aria-label={`Ranked ${entity} totals`}>
+          {visible.map(
+            ({ id, name, tokens, calls, cacheRead, prompt, onSelect, selected, disabled }) => {
               const contents = (
                 <>
                   <span className="usage-overview-rank-label">
-                    <span title={modelName(name)}>{modelName(name)}</span>
-                    <strong title={`${count.format(tokens)} tokens`}>
-                      {compact.format(tokens)}
-                    </strong>
+                    <span title={isSession && id !== name ? `${name} · ${id}` : name}>{name}</span>{" "}
+                    <strong>{count.format(tokens)} tokens</strong>
                   </span>
+                  <span className="usage-overview-rank-meta">
+                    {count.format(calls)} {calls === 1 ? "call" : "calls"} ·{" "}
+                    {prompt > 0
+                      ? `${share(cacheRead, prompt)} cache read share`
+                      : "Cache read share unavailable"}
+                  </span>
+                  <span
+                    className="usage-overview-rank-bar"
+                    aria-hidden="true"
+                    style={{ width: `${(100 * tokens) / peak}%` }}
+                  />
                 </>
               );
               return (
-                <li key={JSON.stringify(name)}>
-                  {name !== null && name !== "" ? (
+                <li key={JSON.stringify(id)}>
+                  {onSelect ? (
                     <button
                       type="button"
-                      aria-label={`${name}, ${count.format(tokens)} tokens`}
-                      aria-pressed={model === name}
-                      onClick={() => onModelChange(model === name ? "" : name)}
+                      aria-pressed={selected}
+                      disabled={disabled}
+                      onClick={onSelect}
                     >
                       {contents}
                     </button>
@@ -277,11 +327,11 @@ function RankedModels({
                   )}
                 </li>
               );
-            })}
-          </ol>
-        </div>
+            },
+          )}
+        </ol>
       ) : (
-        <p>No model totals returned</p>
+        <p>No {entity} totals returned</p>
       )}
     </figure>
   );
@@ -297,6 +347,8 @@ export function UsageOverview({
   unit,
   model,
   onModelChange,
+  onSessionSelect,
+  canOpenSession = true,
   mode,
   setMode,
 }: TrendWindow &
@@ -307,8 +359,14 @@ export function UsageOverview({
     unit: UsageObservation["unit"];
     model: string;
     onModelChange: (model: string) => void;
+    onSessionSelect: (session: OverviewData["sessionRanking"][number]) => void;
+    canOpenSession?: boolean;
   }) {
   const prompt = data.input + data.cacheRead + data.cacheWrite;
+  const priced = priceBases.flatMap((kind) => {
+    const amount = data.costs[kind];
+    return amount === null ? [] : [{ kind, amount }];
+  });
   return (
     <section className="usage-overview" aria-label="Overview">
       {!data.count && (
@@ -338,23 +396,31 @@ export function UsageOverview({
           <h3>
             Cost by basis <small>USD</small>
           </h3>
-          <dl>
-            {priceBases.map((kind) => (
-              <div key={kind}>
-                <dt>{priceLabel[kind]}</dt>
-                <dd>{data.costs[kind] === null ? "—" : usd.format(data.costs[kind])}</dd>
-              </div>
-            ))}
-          </dl>
+          {priced.length ? (
+            <>
+              <dl>
+                {priced.map(({ kind, amount }) => (
+                  <div key={kind}>
+                    <dt>
+                      {kind === "api-equivalent" ? "API-equivalent estimate" : priceLabel[kind]}
+                    </dt>
+                    <dd>{usd.format(amount)}</dd>
+                  </div>
+                ))}
+              </dl>
+              <p>
+                {count.format(data.count - data.unpriced)} of {count.format(data.count)} records
+                priced
+              </p>
+            </>
+          ) : (
+            <p>No priced records in this window</p>
+          )}
         </div>
         <div className="usage-card">
           <h3>Usage records</h3>
           <strong>{count.format(data.count)}</strong>
           <p>{recordUnit[unit]} records</p>
-          <p>
-            {count.format(data.count - data.unpriced)} priced · {count.format(data.unpriced)}{" "}
-            unpriced
-          </p>
           {sourcesPending && (
             <p className="usage-warning" role="status">
               Source scan pending
@@ -378,17 +444,42 @@ export function UsageOverview({
           until={until}
           granularity={granularity}
         />
-        <RankedModels ranking={data.ranking} model={model} onModelChange={onModelChange} />
+        <div className="usage-rankings">
+          <Ranking
+            entity="model"
+            rows={data.ranking.map((row) => ({
+              ...row,
+              id: row.model,
+              name: modelName(row.model),
+              selected: row.model ? model === row.model : undefined,
+              onSelect: row.model
+                ? () => onModelChange(model === row.model ? "" : row.model!)
+                : undefined,
+            }))}
+          />
+          <Ranking
+            entity="session"
+            rows={data.sessionRanking.map((row) => ({
+              ...row,
+              id: row.workspaceId,
+              name: row.workspaceName || row.workspaceId,
+              disabled: !canOpenSession,
+              onSelect: () => onSessionSelect(row),
+            }))}
+          />
+        </div>
       </div>
       <details className="usage-method">
         <summary tabIndex={0}>Measurement details and benchmarks</summary>
         <dl>
-          {tokenParts.map(([key, label]) => (
-            <div key={key}>
-              <dt>{label}</dt>
-              <dd>{count.format(data[key])}</dd>
-            </div>
-          ))}
+          {tokenParts
+            .filter(([key]) => key !== "cacheWrite" || data.cacheWrite > 0)
+            .map(([key, label]) => (
+              <div key={key}>
+                <dt>{label}</dt>
+                <dd>{count.format(data[key])}</dd>
+              </div>
+            ))}
         </dl>
         <p>
           Weighted cache read share: {count.format(data.cacheRead)} cache-read /{" "}
@@ -403,8 +494,8 @@ export function UsageOverview({
           </p>
         )}
         <p>
-          Price bases are not added together. API-equivalent costs are not account charges. A dash
-          means no priced records for that basis.
+          Each amount covers only records priced on that basis. API-equivalent estimates are not
+          account charges.
         </p>
       </details>
     </section>

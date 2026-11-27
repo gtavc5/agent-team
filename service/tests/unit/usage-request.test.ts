@@ -17,7 +17,7 @@ describe("bounded usage requests", () => {
       parseUsageRequest(
         "journey",
         params(
-          `range=7d&unit=turn&until=${end}&source=codex&model=a%2Fb&channel=x&workspace=w&session=s&turn=t&cursor=abc`,
+          `range=7d&unit=turn&until=${end}&source=codex&model=a%2Fb&channel=x&workspace=w&workspaceId=w-123&session=s&turn=t&cursor=abc`,
         ),
         now + day,
       ),
@@ -33,6 +33,7 @@ describe("bounded usage requests", () => {
         channel: "x",
         source: "codex",
         workspace: "w",
+        workspaceId: "w-123",
         session: "s",
         turn: "t",
       },

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { Page } from "playwright";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { SeedDemoResult } from "../../../scripts/seed-demo";
+import type { UsageFilters, UsageOverview } from "../../../shared/usage";
 import * as codex from "../../src/session/codex";
 import { recordUsage } from "../../src/usage/ledger";
 import { LocalHost } from "../../src/session/host";
@@ -109,31 +110,48 @@ const card = (page: Page, name: string) => page.getByRole("region", { name, exac
 
 it("opens the usage ledger and reopens the same observation after reload", async () => {
   await journey(
-    async (page) => {
+    async (page, { workspaces }) => {
       for (const reload of [false, true]) {
         if (reload) await page.reload();
         const [overview] = await Promise.all([
           page.waitForResponse((res) => new URL(res.url()).pathname === "/api/usage/overview"),
           page.getByRole("button", { name: "Usage", exact: true }).click(),
         ]);
-        expect(await overview.json()).toMatchObject({
+        const totals = (await overview.json()) as UsageOverview &
+          Pick<UsageFilters, "since" | "until">;
+        expect(totals).toMatchObject({
           count: 1,
           cacheRead: 143166,
           input: 23325,
           unpriced: 1,
-          ranking: [{ model: "offline-acceptance-model", tokens: 166698 }],
+          ranking: [{ model: "offline-acceptance-model", tokens: 166698, calls: 1 }],
+          sessionRanking: [{ workspaceId: workspaces.lead, tokens: 166698, calls: 1 }],
+          availableUnits: ["inference"],
         });
         const dashboard = page.getByRole("dialog", { name: "Usage dashboard" });
-        await expect.poll(() => dashboard.locator('svg[role="img"]').count()).toBe(2);
+        await dashboard.getByRole("img", { name: "Token types by UTC day" }).waitFor();
+        const sessions = dashboard.getByRole("list", { name: "Ranked session totals" });
         const [journey] = await Promise.all([
           page.waitForResponse((res) => new URL(res.url()).pathname === "/api/usage/journey"),
-          dashboard.getByRole("button", { name: "Records", exact: true }).click(),
+          sessions.getByRole("button", { name: /166,698 tokens/ }).click(),
         ]);
+        const params = new URL(journey.url()).searchParams;
+        expect(params.get("workspaceId")).toBe(workspaces.lead);
+        expect(params.get("until")).toBe(String(totals.until));
         expect(await journey.json()).toMatchObject({
           total: 1,
           page: 1,
           pageSize: 30,
-          rows: [{ id: "70", cacheRead: 143166, model: "offline-acceptance-model-high" }],
+          rows: [
+            {
+              id: "70",
+              workspaceId: workspaces.lead,
+              cacheRead: 143166,
+              model: "offline-acceptance-model-high",
+            },
+          ],
+          since: totals.since,
+          until: totals.until,
           nextCursor: null,
         });
         await dashboard
@@ -150,12 +168,13 @@ it("opens the usage ledger and reopens the same observation after reload", async
         expect(await refreshed.json()).toMatchObject({ page: 1, total: 1, sourcesPending: false });
       }
     },
-    ({ baseDir }) =>
+    ({ baseDir, workspaces }) =>
       recordUsage(baseDir, {
         source: "acp",
         unit: "inference",
         id: "70",
         sessionId: "offline-acp",
+        workspaceId: workspaces.lead,
         timestamp: Date.now() - 1000,
         model: "offline-acceptance-model-high",
         input: 23325,

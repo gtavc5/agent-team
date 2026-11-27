@@ -46,12 +46,28 @@ export interface UsageFilters {
   channel?: string;
   model?: string;
   workspace?: string;
+  /** Exact panel session ID, independent of the workspace text filter. */
+  workspaceId?: string;
   session?: string;
   turn?: string;
 }
 
 type TokenCounts = Pick<UsageObservation, "input" | "cacheRead" | "cacheWrite" | "output">;
-export interface UsageOverview extends TokenCounts {
+export const usageUnits = ["inference", "turn", "session"] as const;
+
+interface UsageMetadata {
+  /** Units present in the ledger, independent of the selected window and filters. */
+  availableUnits: UsageObservation["unit"][];
+}
+
+interface UsageRankTotals {
+  tokens: number;
+  calls: number;
+  cacheRead: number;
+  prompt: number;
+}
+
+export interface UsageOverview extends TokenCounts, UsageMetadata {
   count: number;
   promptBearing: number;
   eligible: number;
@@ -60,13 +76,15 @@ export interface UsageOverview extends TokenCounts {
   costs: Record<Exclude<UsagePrice["kind"], "unpriced">, number | null>;
   trend: ({
     day: string;
+    prompt: number;
     models: { model: string | null; tokens: number }[];
     other: number;
   } & TokenCounts)[];
-  ranking: { model: string | null; tokens: number }[];
+  ranking: (UsageRankTotals & { model: string | null })[];
+  sessionRanking: (UsageRankTotals & { workspaceId: string; workspaceName?: string })[];
 }
 
-export interface UsageJourney {
+export interface UsageJourney extends UsageMetadata {
   rows: ((UsageObservation | JourneyEvent) & { workspaceName?: string })[];
   total: number;
   page: number;
