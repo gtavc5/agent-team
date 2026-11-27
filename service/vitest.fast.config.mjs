@@ -13,7 +13,7 @@ export default {
         ? ["tests/unit/test-output-governance.test.mjs"]
         : [
             "tests/snap/{snap,broadcast}.test.ts",
-            "tests/unit/docs-contract.test.ts",
+            "tests/unit/{instance-layout,deployment-scripts,filesystem-boundaries,migrate-layout}.test.ts",
             "tests/unit/{codex-session,deterministic-process-exit,pi-workspace-regressions,project-dispatch}.test.ts",
           ],
   },

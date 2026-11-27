@@ -1,4 +1,5 @@
 import * as crypto from "crypto";
+import { yaatLayout, ensurePrivateDir, PRIVATE_FILE_MODE } from "../storage/layout";
 import * as fs from "fs";
 import * as os from "os";
 import type * as http from "http";
@@ -643,7 +644,7 @@ export class HttpHandler {
       const filename = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}${ext}`;
       const filePath = path.join(this.uploadsDir, filename);
       try {
-        fs.writeFileSync(filePath, buffer);
+        fs.writeFileSync(filePath, buffer, { flag: "wx", mode: PRIVATE_FILE_MODE });
       } catch (err) {
         console.error(`[upload] failed to save ${filename}:`, err);
         res.statusCode = 500;
@@ -660,7 +661,7 @@ export class HttpHandler {
   }
 
   // Layout debug snapshots from the webview (see debugSnapshot.ts) land in
-  // .agent-team/debug/ so they can be inspected with the repo tools.
+  // logs/debug/ so they can be inspected with the repo tools.
   private handleSnapshot(req: http.IncomingMessage, res: http.ServerResponse): void {
     const MAX = 8 * 1024 * 1024;
     const chunks: Buffer[] = [];
@@ -676,11 +677,11 @@ export class HttpHandler {
       chunks.push(c);
     });
     req.on("end", () => {
-      const dir = path.join(this.baseDir, ".agent-team", "debug");
-      fs.mkdirSync(dir, { recursive: true });
+      const { debugDir: dir, root } = yaatLayout(this.baseDir);
+      ensurePrivateDir(dir, root);
       const stamp = new Date().toISOString().replace(/[:.]/g, "-");
       const file = path.join(dir, `snapshot-${stamp}.json`);
-      fs.writeFileSync(file, Buffer.concat(chunks));
+      fs.writeFileSync(file, Buffer.concat(chunks), { flag: "wx", mode: PRIVATE_FILE_MODE });
       const rel = path.relative(this.baseDir, file);
       console.log(`[debug] snapshot saved ${rel} (${size} bytes)`);
       res.setHeader("Content-Type", "application/json");

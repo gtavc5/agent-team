@@ -49,10 +49,10 @@ describe("deploy control", () => {
     "waits for the requesting turn and rejects wrong generation/boot/repo/target over an owner-only socket",
     async () => {
       const { control, seal, blockers } = setup();
-      const socket = join(baseDir, "deploy-control/control.sock");
+      const socket = join(baseDir, "run/deploy.sock");
       try {
         await control.listen();
-        expect(lstatSync(join(baseDir, "deploy-control")).mode & 0o777).toBe(0o700);
+        expect(lstatSync(join(baseDir, "run")).mode & 0o777).toBe(0o700);
         expect(lstatSync(socket).mode & 0o777).toBe(0o600);
         expect(await rpc(socket, { cmd: "status" })).toMatchObject({
           pid: process.pid,
@@ -93,15 +93,16 @@ describe("deploy control", () => {
   );
 
   it.skipIf(process.platform === "win32")(
-    "will not replace a live listener or use an exposed directory",
+    "does not replace a live listener and hardens an existing run directory",
     async () => {
       const first = setup().control;
       const another = setup().control;
       try {
         await first.listen();
         await expect(another.listen()).rejects.toThrow("already listening");
-        chmodSync(join(baseDir, "deploy-control"), 0o755);
-        await expect(another.listen()).rejects.toThrow("owner-only");
+        chmodSync(join(baseDir, "run"), 0o755);
+        await expect(another.listen()).rejects.toThrow("already listening");
+        expect(lstatSync(join(baseDir, "run")).mode & 0o777).toBe(0o700);
       } finally {
         await first.close();
         await another.close();

@@ -1,15 +1,25 @@
+// @vitest-environment node
 import { globSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { scanMarkdown } from "../../../webview/tests/helpers/scanMarkdown";
-import manifest from "../../../package.json";
+import { scanMarkdown } from "./helpers/scanMarkdown";
+import manifest from "../../package.json";
 
-const root = resolve(__dirname, "../../..");
+const root = resolve(__dirname, "../..");
 const arch = "docs/ARCHITECTURE.md";
 const skills = globSync(".agents/skills/*/SKILL.md", { cwd: root }).map((p) =>
   p.replaceAll("\\", "/"),
 );
-const guides = ["README.md", "AGENTS.md", arch, "docs/CHEATSHEET.md", "docs/DEPLOY.md", ...skills];
+const guides = [
+  "README.md",
+  "AGENTS.md",
+  arch,
+  "docs/CHEATSHEET.md",
+  "docs/DEPLOY.md",
+  "docs/NOTIFICATIONS.md",
+  "service/src/usage/README.md",
+  ...skills,
+];
 const read = (file: string) => readFileSync(resolve(root, file), "utf8");
 const cache = new Map<string, ReturnType<typeof scanMarkdown>>();
 function doc(file: string) {
@@ -67,10 +77,28 @@ describe("documentation entry points", () => {
     }
   });
 
+  it("keeps operator paths and upgrades aligned with the private instance", () => {
+    for (const file of guides) {
+      expect(read(file), file).not.toMatch(
+        /(?:\.agent-team\/|\.yaat\/(?:\.yaat\/|pi-sessions\/)|cp config\.example\.toml config\.toml)/,
+      );
+    }
+    for (const file of ["README.md", "docs/DEPLOY.md"]) {
+      expect(read(file), file).toContain("[runtime]");
+      expect(read(file), file).toContain("[[usage.pricing.schedules]]");
+    }
+    for (const command of ["--check", "--apply"]) {
+      expect(read("docs/DEPLOY.md")).toContain(`migrate-layout ${command}`);
+    }
+  });
+
   it("checks npm scripts and service commands against their dispatchers", () => {
     const scripts = Object.keys(manifest.scripts);
-    const dispatch = read("scripts/yaat-service.sh").split('case "$SUBCOMMAND" in')[1];
+    const cli = read("scripts/yaat-service.sh");
+    // Bootstrap-only commands must be usable before the normal runtime dispatcher.
+    const dispatch = cli.split('case "$SUBCOMMAND" in').at(-1)!;
     const commands = [...dispatch.matchAll(/^\s*([\w-]+)\)\s*$/gm)].map((m) => m[1]);
+    if (/exec [^\n]*migrate-layout\.mjs/.test(cli)) commands.push("migrate-layout");
     // Document CLI examples command-first so an option value cannot look like a subcommand.
     for (const file of guides) {
       const source = read(file);

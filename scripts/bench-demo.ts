@@ -71,6 +71,7 @@ export interface DemoSuiteResult {
 }
 
 export interface DemoSuiteOptions {
+  afterSeed?: (instance: ReturnType<typeof seedDemo>) => void;
   rebuildWebview?: boolean;
   switchRounds?: number;
   quiet?: boolean;
@@ -163,6 +164,7 @@ export async function runDemoBrowserSuite(
     const tSeed = performance.now();
     const seeded = seedDemo(tmpDir, { quiet: true, writeConfig: true });
     const seedMs = round(performance.now() - tSeed);
+    options.afterSeed?.(seeded);
 
     const tServer = performance.now();
     server = await startLoopbackServer(tmpDir);

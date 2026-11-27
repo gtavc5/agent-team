@@ -1,5 +1,26 @@
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { formatBenchmarkTable, runDemoBrowserSuite } from "../../../scripts/bench-demo";
+import { seedDemo } from "../../../scripts/seed-demo";
+
+function checkSeed({ baseDir: base, projectId, workspaces }: ReturnType<typeof seedDemo>) {
+  const config = join(base, "config.toml");
+  const project = join(base, "projects", projectId, "project.json");
+  const index = join(base, "cache", "index.json");
+  const projectsBefore = readFileSync(project, "utf8");
+  const { workspaceIds } = JSON.parse(readFileSync(index, "utf8")) as { workspaceIds: string[] };
+  expect(workspaceIds).toContain(workspaces.lead);
+  expect(existsSync(join(base, ".agent-team"))).toBe(false);
+  expect(existsSync(join(base, ".yaat"))).toBe(false);
+  if (process.platform !== "win32") {
+    expect(statSync(config).mode & 0o777).toBe(0o600);
+    expect(statSync(join(base, "projects")).mode & 0o777).toBe(0o700);
+    expect(statSync(join(base, "cache")).mode & 0o777).toBe(0o700);
+  }
+  expect(() => seedDemo(base, { quiet: true })).toThrow("seed an empty instance dir");
+  expect(readFileSync(project, "utf8")).toBe(projectsBefore);
+}
 
 // Full-stack Chromium Demo E2E + Performance Regression Gate.
 // Runs against the real seeded demo (scripts/seed-demo.ts), real Server +
@@ -22,7 +43,7 @@ const CEILINGS = {
 
 describe("full-stack Demo Browser E2E + Performance Benchmark", () => {
   it("drives all seeded Demo and Replay Demo journeys in Chromium within performance ceilings", async () => {
-    const result = await runDemoBrowserSuite();
+    const result = await runDemoBrowserSuite({ afterSeed: checkSeed });
     console.log(`\n${formatBenchmarkTable(result)}\n`);
 
     expect(result.journeysVerified).toEqual([

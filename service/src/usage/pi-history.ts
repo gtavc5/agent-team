@@ -2,13 +2,13 @@ import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import { piUsage } from "../session/usage-observation";
 import { insertObservation } from "./ledger";
-import type { Prices } from "./pricing";
+import type { UsagePricingConfig } from "../config/config";
 
 // Pi appends newline-terminated JSON. Commit a byte offset only after the whole line:
 // a torn write is retried, and a crash before checkpointing can only replay stable IDs.
 export function importPiFile(
   db: DatabaseSync,
-  prices: Prices,
+  prices: UsagePricingConfig,
   file: string,
   sessionId: string,
 ): boolean {

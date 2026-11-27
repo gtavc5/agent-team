@@ -136,7 +136,9 @@ it.each([true, false])(
       } else {
         expect(posts).toBe(0);
         expect(await summary(origin)).toMatchObject({ enabled: false, recentChains: [] });
-        expect(readdirSync(dir).filter((name) => name.startsWith("telemetry.db"))).toEqual([]);
+        expect(
+          readdirSync(join(dir, "state")).filter((name) => name.startsWith("telemetry.db")),
+        ).toEqual([]);
       }
     } finally {
       await dispose(dir, browser, server);

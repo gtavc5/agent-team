@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import * as http from "http";
 import type { AddressInfo } from "net";
 import * as fs from "fs";
@@ -62,6 +63,14 @@ import {
 import { PushCues } from "../push/cues";
 import { PushStore } from "../push/store";
 import { HttpHandler } from "./http";
+import {
+  assertCurrentLayout,
+  assertDeploySocketPath,
+  yaatLayout,
+  ensurePrivateDir,
+  initializePrivateStorage,
+  PRIVATE_FILE_MODE,
+} from "../storage/layout";
 import { DeployControl, DEPLOY_RETRY, type DeployTarget } from "./deploy-control";
 import { QuotaMonitor, type QuotaRefreshOptions } from "./quota";
 import { inspectAcpRuntime, ACP_PREPARE_STEP } from "../session/acp-readiness";
@@ -195,13 +204,17 @@ export class Server {
     deployTarget?: DeployTarget,
     bootFence?: string,
   ) {
+    const layout = yaatLayout(baseDir);
+    assertCurrentLayout(baseDir, { installedRepoDir: deployTarget?.installedRepoDir });
+    if (deployTarget) assertDeploySocketPath(yaatLayout(deployTarget.baseDir).deploySocketFile);
+    this.config = loadConfig(baseDir);
+    initializePrivateStorage(layout);
     this.baseDir = baseDir;
     this.push = new PushStore(baseDir);
     this.bootFence = bootFence;
     this.history = new HistoryService(historyIndexFile(baseDir), historyFile(baseDir));
-    this.uploadsDir = path.join(baseDir, "uploads");
-    if (!fs.existsSync(this.uploadsDir)) fs.mkdirSync(this.uploadsDir, { recursive: true });
-    this.config = loadConfig(baseDir);
+    this.uploadsDir = layout.uploadsDir;
+    ensurePrivateDir(this.uploadsDir, layout.root);
     this.startupPiAcp = this.config.pi?.acp ? { ...this.config.pi.acp } : undefined;
     this.telemetry = new TelemetryStore(baseDir, this.config.telemetry);
     applyRuntimeEnvironment(this.config.server.proxy, this.config.pi?.acp?.binary);
@@ -1182,7 +1195,7 @@ export class Server {
   // Hot-reload user settings (the port and auth cookie secret need a
   // restart). watchFile (polling) survives atomic rename-writes editors do.
   private watchConfig(): void {
-    const configPath = path.join(this.baseDir, "config.toml");
+    const configPath = yaatLayout(this.baseDir).configFile;
     fs.watchFile(configPath, { interval: 2000 }, () => {
       const previousPresets = this.config.presets;
       const previousLanguage = this.config.user.language;
@@ -1274,15 +1287,20 @@ export class Server {
         const filename = path.basename(img.url);
         if (!/^[\w.-]+$/.test(filename)) return;
         const url = `${remoteBase}/${filename}`;
+        const temporary = `${img.path}.${randomUUID()}.tmp`;
         try {
+          fs.closeSync(fs.openSync(temporary, "wx", PRIVATE_FILE_MODE));
           await execFileAsync(
             "curl",
-            ["-sfL", "--connect-timeout", "10", "--max-time", "30", "-o", img.path, url],
+            ["-sfL", "--connect-timeout", "10", "--max-time", "30", "-o", temporary, url],
             { timeout: 35000 },
           );
+          fs.renameSync(temporary, img.path);
           console.log(`[fetchRemoteImages] ${url} → ${img.path}`);
         } catch (e) {
           console.error(`[fetchRemoteImages] failed to download ${url}:`, e);
+        } finally {
+          fs.rmSync(temporary, { force: true });
         }
       }),
     );
@@ -2086,7 +2104,7 @@ export class Server {
     if (!this.restored) await this.restoring.catch(() => undefined);
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
     this.projects.close();
-    fs.unwatchFile(path.join(this.baseDir, "config.toml"));
+    fs.unwatchFile(yaatLayout(this.baseDir).configFile);
     for (const t of this.retryTimers.values()) clearTimeout(t);
     if (this.statusTimer) clearInterval(this.statusTimer);
     if (this.branchTimer) clearInterval(this.branchTimer);

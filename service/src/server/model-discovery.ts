@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { hostPaths } from "../storage/host-paths";
 import type { AppConfig } from "../config/config";
 import { selectDefaultModel, type ModelDiscoveryIssue } from "../config/model-diagnostics";
 import { availableModelOptions, backendForModel, type ModelOption } from "../config/presets";
@@ -151,7 +152,7 @@ export function codexModelIssue(status: CodexAuthState["status"]): ModelDiscover
 
 function hasCodexCredentials(env: NodeJS.ProcessEnv): boolean {
   if (env.OPENAI_API_KEY !== undefined || env.CODEX_API_KEY !== undefined) return true;
-  const codexHome = env.CODEX_HOME || path.join(os.homedir(), ".codex");
+  const codexHome = hostPaths(env).codex;
   try {
     fs.lstatSync(path.join(codexHome, "auth.json"));
     return true;

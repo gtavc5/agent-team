@@ -81,7 +81,8 @@ it.each([
 it("reads cache and SQLite rows without rewriting them and validates the committed slice", () => {
   const base = mkdtempSync(join(tmpdir(), "yaat 语料-"));
   try {
-    const cache = join(base, ".agent-team", "cache");
+    const cache = join(base, "cache");
+    mkdirSync(join(base, "state"));
     mkdirSync(join(cache, "workspaces"), { recursive: true });
     writeFileSync(join(cache, "index.json"), '{"workspaceIds":["ws-secret"]}');
     const metadataFile = join(cache, "workspaces", "ws-secret.json");
@@ -92,7 +93,7 @@ it("reads cache and SQLite rows without rewriting them and validates the committ
     history
       .prepare("INSERT INTO messages VALUES (?, ?, ?)")
       .run("ws-secret", 0, '{"content":"private prompt","kind":"agent"}');
-    using telemetry = new DatabaseSync(join(base, "telemetry.db"));
+    using telemetry = new DatabaseSync(join(base, "state", "telemetry.db"));
     telemetry.exec(`CREATE TABLE ui_events (id, ts, tab_run_id, layout, action, outcome);
       INSERT INTO ui_events VALUES (1, 10, 'tab-secret', 'wide', 'workspace.switch', 'trigger'),
         (2, 20, 'tab-secret', 'wide', 'chat.send', 'trigger'),
@@ -152,5 +153,15 @@ it("allows only ordered action and row enums in the published journey", () => {
     { ...fixture, actions: [{ "chat.send": 42 }] },
   ]) {
     expect(() => assertJourneyCorpus(leak)).toThrow("Invalid journey corpus");
+  }
+});
+
+it("refuses a legacy corpus base before opening SQLite", () => {
+  const base = mkdtempSync(join(tmpdir(), "yaat-corpus-layout-"));
+  try {
+    mkdirSync(join(base, ".agent-team"));
+    expect(() => exportCorpus(base, [0])).toThrow("migrate-layout");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
   }
 });

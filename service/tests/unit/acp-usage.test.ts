@@ -52,8 +52,8 @@ let conversations: string;
 
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), "yaat-acp-usage-"));
-  vi.stubEnv("AGENT_TEAM_BASE_DIR", undefined);
-  registry = join(home, ".yaat/pi-agent-home/antigravity-acp-provider/sessions.json");
+  vi.stubEnv("AGENT_TEAM_BASE_DIR", join(home, ".yaat"));
+  registry = join(home, ".yaat/state/pi-home/antigravity-acp-provider/sessions.json");
   conversations = join(home, ".gemini/antigravity-acp/conversations");
   mkdirSync(dirname(registry), { recursive: true });
   mkdirSync(conversations, { recursive: true });
@@ -154,7 +154,7 @@ describe("readAcpUsage", () => {
   }
   it("reopens the same unpriced observations after syncing both native databases twice", () => {
     const base = join(home, ".yaat");
-    const sessions = join(base, "pi-sessions", "ws-sample");
+    const sessions = join(base, "logs", "pi-sessions", "ws-sample");
     mkdirSync(sessions, { recursive: true });
     for (const id of [piId, otherPi]) writeFileSync(join(sessions, `sample_${id}.jsonl`), "");
     createDb(acpId, [[1, metadata(1795572937, 358159062, scalar(2, 75065), scalar(3, 323))]]);

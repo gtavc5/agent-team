@@ -9,7 +9,7 @@ import { readLifecycle, lifecycleWriter } from "../../src/usage/lifecycle";
 
 it("waits for the initial exclusive schema transaction on the reader thread", async () => {
   const baseDir = mkdtempSync(join(tmpdir(), "stats-schema-"));
-  const dir = join(baseDir, ".agent-team");
+  const dir = join(baseDir, "state");
   mkdirSync(dir);
   const signal = new Int32Array(new SharedArrayBuffer(4));
   const worker = new Worker(
@@ -36,7 +36,7 @@ it("retains a boundary after another writer holds the lifecycle database", async
   const step = { turnId: "turn", stepId: "step", kind: "model" as const };
   try {
     write({ ...step, marker: "stepStart", at: 1 });
-    const db = new DatabaseSync(join(baseDir, ".agent-team", "lifecycle.sqlite"));
+    const db = new DatabaseSync(join(baseDir, "state", "lifecycle.sqlite"));
     try {
       db.exec("BEGIN IMMEDIATE");
       write({ ...step, marker: "firstDelta", at: 2 });

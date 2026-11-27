@@ -1,4 +1,6 @@
+import { resolveInstanceDir, yaatLayout } from "../storage/layout";
 import { constants, closeSync, fstatSync, lstatSync, openSync, readSync } from "node:fs";
+import { hostPaths } from "../storage/host-paths";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -79,9 +81,9 @@ export function discoverAcpUsageSources(options: {
   const allowed = new Set(options.piSessionIds);
   if (!allowed.size) return { status: "ok", sources: [] };
   const home = options.homeDir ?? homedir();
-  const dataDir = options.dataDir ?? process.env.AGENT_TEAM_BASE_DIR ?? join(home, ".yaat");
+  const dataDir = resolveInstanceDir(options.dataDir ?? process.env.AGENT_TEAM_BASE_DIR);
   const registry = readRegistry(
-    join(dataDir, "pi-agent-home/antigravity-acp-provider/sessions.json"),
+    join(yaatLayout(dataDir).piHomeDir, "antigravity-acp-provider/sessions.json"),
   );
   if (!Array.isArray(registry)) return registry;
 
@@ -116,7 +118,7 @@ export function discoverAcpUsageSources(options: {
     const source = Object.freeze({ piSessionId, acpSessionId });
     sourcePaths.set(
       source,
-      resolve(home, ".gemini/antigravity-acp/conversations", `${acpSessionId}.db`),
+      resolve(hostPaths(process.env, home).acpConversations, `${acpSessionId}.db`),
     );
     sources.push(source);
   }

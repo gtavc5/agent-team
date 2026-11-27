@@ -3,6 +3,7 @@ import * as fs from "fs";
 import * as net from "net";
 import * as os from "os";
 import * as path from "path";
+import { hostPaths } from "../storage/host-paths";
 
 // Opens a file in the user's VS Code, connected to this machine over Remote
 // (WSL, SSH, a dev container), through the `code` its server ships. The
@@ -30,7 +31,7 @@ export interface VSCodeEnv {
 export function vscodeEnv(): VSCodeEnv {
   const uid = process.getuid?.() ?? 0;
   return {
-    serverDir: path.join(os.homedir(), ".vscode-server"),
+    serverDir: hostPaths().vscodeServer,
     runtimeDirs: [...new Set([process.env.XDG_RUNTIME_DIR || `/run/user/${uid}`, os.tmpdir()])],
     ...(process.env.VSCODE_IPC_HOOK_CLI && { hook: process.env.VSCODE_IPC_HOOK_CLI }),
   };

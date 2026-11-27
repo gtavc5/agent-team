@@ -1,8 +1,9 @@
 import { readFileSync, writeFileSync } from "node:fs";
-import { resolve, join } from "node:path";
+import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { TELEMETRY_ACTIONS, TELEMETRY_LAYOUTS, TELEMETRY_OUTCOMES } from "../shared/telemetry";
+import { assertCurrentLayout, yaatLayout } from "../service/src/storage/layout";
 import { jsonLine } from "./capture-io";
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
@@ -198,8 +199,9 @@ export function exportCorpus(
   ) {
     throw new Error("Select 1–20 distinct workspace ordinals and at most 20 message rows");
   }
-  const cache = join(base, ".agent-team", "cache");
-  const { workspaceIds } = object(readJson(join(cache, "index.json")));
+  assertCurrentLayout(base);
+  const layout = yaatLayout(base);
+  const { workspaceIds } = object(readJson(layout.workspaceIndexFile));
   if (!Array.isArray(workspaceIds)) throw new Error("Invalid cache index");
   const ids = new Map<number, string>();
   const workspaces = indices.map((index) => {
@@ -208,13 +210,13 @@ export function exportCorpus(
       throw new Error("Invalid workspace ordinal or cache identifier");
     }
     ids.set(index, id);
-    const metadata = object(readJson(join(cache, "workspaces", `${id}.json`)));
+    const metadata = object(readJson(layout.workspaceMetadataFile(id)));
     if (metadata.id !== id || !Array.isArray(metadata.agents))
       throw new Error("Invalid workspace cache row");
     return { metadata, messages: [] as Row[] };
   });
   if (messages.length) {
-    const db = new DatabaseSync(join(cache, "history.db"), { readOnly: true });
+    const db = new DatabaseSync(layout.historyFile, { readOnly: true });
     try {
       const select = db.prepare(
         "SELECT body FROM messages WHERE session = ? AND seq = ? AND length(body) <= 262144",
@@ -233,7 +235,7 @@ export function exportCorpus(
       db.close();
     }
   }
-  const db = new DatabaseSync(join(base, "telemetry.db"), { readOnly: true });
+  const db = new DatabaseSync(layout.telemetryFile, { readOnly: true });
   let telemetry: Row[];
   try {
     // Keep a contiguous recent action sequence from the most active tab which

@@ -1,8 +1,8 @@
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { writeAtomicJson } from "../storage/atomic-write";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { yaatLayout, ensurePrivateDir, openPrivateDatabase } from "../storage/layout";
 
 export interface LifecycleRecord {
   turnId: string;
@@ -28,21 +28,12 @@ export interface LifecycleRecord {
   promptTokens?: number;
 }
 
-const file = (baseDir: string) => join(baseDir, ".agent-team", "lifecycle.sqlite");
-
-const recoveryDir = (baseDir: string, workspaceId: string) =>
-  join(
-    baseDir,
-    ".agent-team",
-    "lifecycle-overflow",
-    Buffer.from(workspaceId).toString("base64url"),
-  );
 const identity = (f: LifecycleRecord) =>
   JSON.stringify([f.source, f.sessionId, f.turnId, f.stepId, f.marker]);
 
 export function readLifecycle(baseDir: string, workspaceId: string): LifecycleRecord[] {
   const rows = readStored(baseDir, workspaceId);
-  const overflow = recoveryDir(baseDir, workspaceId);
+  const overflow = yaatLayout(baseDir).lifecycleRecoveryDir(workspaceId);
   if (!existsSync(overflow)) return rows;
   const seen = new Set(rows.map(identity));
   for (const name of readdirSync(overflow)) {
@@ -58,9 +49,9 @@ export function readLifecycle(baseDir: string, workspaceId: string): LifecycleRe
 }
 
 function readStored(baseDir: string, workspaceId: string): LifecycleRecord[] {
-  const path = file(baseDir);
+  const { root, lifecycleFile: path } = yaatLayout(baseDir);
   if (!existsSync(path)) return [];
-  const db = new DatabaseSync(path, { readOnly: true, timeout: 250 });
+  const db = openPrivateDatabase(path, { readOnly: true, timeout: 250 }, root);
   try {
     if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'lifecycle'").get()) return [];
     return db
@@ -81,18 +72,16 @@ export function lifecycleWriter(
 ): ((mark: Mark, nativeSessionId?: string) => void) | undefined {
   const { dataDir, workspaceId } = config;
   if (!dataDir || !workspaceId) return;
-  const path = file(dataDir);
+  const layout = yaatLayout(dataDir);
   let initialized = false;
   let warned = false;
   return (mark, nativeSessionId) => {
     const sessionId = nativeSessionId ?? session() ?? undefined;
     const fact: LifecycleRecord = { ...mark, source, sessionId };
     try {
-      if (!initialized) mkdirSync(join(dataDir, ".agent-team"), { recursive: true, mode: 0o700 });
-      const db = new DatabaseSync(path);
+      const db = openPrivateDatabase(layout.lifecycleFile, undefined, layout.root);
       try {
         if (!initialized) {
-          chmodSync(path, 0o600);
           db.exec(`PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS lifecycle (
               workspace TEXT NOT NULL, at INTEGER NOT NULL, identity TEXT NOT NULL, fact TEXT NOT NULL,
@@ -114,7 +103,9 @@ export function lifecycleWriter(
       // Never wait for a SQLite writer on the stream thread. A separate atomic record
       // survives a process exit; stats readers union it by the same idempotency key.
       try {
-        writeAtomicJson(join(recoveryDir(dataDir, workspaceId), `${randomUUID()}.json`), fact);
+        const dir = layout.lifecycleRecoveryDir(workspaceId);
+        ensurePrivateDir(dir, layout.root);
+        writeAtomicJson(join(dir, `${randomUUID()}.json`), fact);
       } catch {
         if (!warned) console.warn("[lifecycle] Could not persist session boundary");
         warned = true;

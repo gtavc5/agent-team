@@ -50,7 +50,7 @@ async function reportFixture() {
   const { lead, project } = f.create("journal");
   const worker = await createTaskAndStartWorker(f, lead, { title: "worker", task: "implement" });
   const initialInput = worker.lastDelivered()[0].input.id;
-  const projectDir = path.join(f.base, ".agent-team", "projects", project.id);
+  const projectDir = path.join(f.base, "projects", project.id);
   const inboxFile = path.join(projectDir, "inbox.json");
   const journal = () => new ReportJournalStore().load(projectDir);
   const firstReport = () => journal()[0];
@@ -560,9 +560,9 @@ describe("Report outbox crash boundaries", () => {
         const staged = await f.stageQueuedReport();
         const report = f.firstReport();
         const home = path.join(f.base, "pi-home");
-        const sessions = path.join(f.base, "pi-sessions");
+        const sessions = path.join(f.base, "logs", "pi-sessions");
         fs.mkdirSync(home);
-        fs.mkdirSync(sessions);
+        fs.mkdirSync(sessions, { recursive: true });
         fs.writeFileSync(path.join(home, "settings.json"), '{"packages":[]}');
         const count = path.join(f.base, "input-side-effect");
         const extension = path.join(f.base, "consume.mjs");

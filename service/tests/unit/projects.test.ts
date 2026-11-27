@@ -938,13 +938,7 @@ describe("ProjectManager", () => {
   it("takes back a context over the limit that is already there", async () => {
     const { worker, call, objectives, base, project } = await setupTaskWorkerProject(moduleTask);
     const long = "x".repeat(1500);
-    const file = path.join(
-      base,
-      ".agent-team",
-      "projects",
-      project.id,
-      "objectives/core/modules.toml",
-    );
+    const file = path.join(base, "projects", project.id, "objectives/core/modules.toml");
     // By hand, before the limit: above the tasks.
     fs.writeFileSync(
       file,
@@ -1348,7 +1342,7 @@ describe("project edge cases", () => {
         .find((t) => t.name === "write_objective")!
         .handler({ id: "core/late", title: "late", goal: "g" }),
     ).rejects.toThrow(`No project ${project.id}`);
-    expect(fs.existsSync(path.join(base, ".agent-team", "projects", project.id))).toBe(false);
+    expect(fs.existsSync(path.join(base, "projects", project.id))).toBe(false);
   });
 
   it("save renamed and unlinked workspaces right away", async () => {

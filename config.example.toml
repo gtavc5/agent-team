@@ -1,8 +1,14 @@
 # Agent Team / YAAT Configuration
 # Recommended: generate config.toml automatically with random auth secrets:
 #   ./scripts/yaat-service.sh init-config
-# Or copy this file manually:
-#   cp config.example.toml config.toml
+# Or copy this file manually for a new default installation (not to the repo root):
+#   mkdir -p ~/.yaat && cp config.example.toml ~/.yaat/config.toml
+
+# Optional executable pins. Specify all three absolute paths or omit the section.
+# [runtime]
+# node = "/absolute/path/to/node"
+# npm = "/absolute/path/to/npm"
+# pi = "/absolute/path/to/pi"
 
 # Server settings
 [server]
@@ -115,3 +121,62 @@ language = "简体中文"
 # model = "provider/model"
 # effort = "medium"
 # when_to_use = "Broad codebase exploration and fact-finding"
+
+[usage.pricing]
+# Standard Paid-Tier USD per million tokens, from the supplied Gemini API price list:
+# https://ai.google.dev/gemini-api/docs/pricing
+# 2026-01-01 is YAAT's backfill effective date, not a market launch date.
+# These rates produce channel estimates, not subscription charges.
+[[usage.pricing.schedules]]
+channel = "antigravity-acp"
+model = "gemini-4-neon"
+effective = "2026-01-01"
+input = 3
+cacheRead = 0.15
+cacheWrite = 0
+output = 15
+
+[[usage.pricing.schedules]]
+channel = "antigravity-acp"
+model = "gemini-4-carbon"
+effective = "2026-01-01"
+input = 2
+cacheRead = 0.1
+cacheWrite = 0
+output = 10
+
+[[usage.pricing.schedules]]
+channel = "antigravity-acp"
+model = "gemini-4-argon"
+effective = "2026-01-01"
+input = 2
+cacheRead = 0.1
+cacheWrite = 0
+output = 10
+
+[[usage.pricing.schedules]]
+channel = "antigravity-acp"
+model = "gemini-4-hydrogen"
+effective = "2026-01-01"
+input = 1.5
+cacheRead = 0.075
+cacheWrite = 0
+output = 7.5
+
+[[usage.pricing.schedules]]
+channel = "antigravity-acp"
+model = "gemini-4-carbon"
+effective = "2026-12-01"
+input = 4
+cacheRead = 0.2
+cacheWrite = 0
+output = 20
+
+[[usage.pricing.schedules]]
+channel = "antigravity-acp"
+model = "gemini-4-argon"
+effective = "2026-12-01"
+input = 4
+cacheRead = 0.2
+cacheWrite = 0
+output = 20

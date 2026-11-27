@@ -9,6 +9,7 @@ import {
 } from "../../../shared/usage";
 import { readWorkspaceMetadata } from "../workspace/state";
 import { observationFromRow, withUsageSnapshot } from "./ledger";
+import { modelFamily } from "./pricing";
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -131,11 +132,9 @@ export function overview(baseDir: string, q: UsageFilters): UsageOverview {
   return withUsageSnapshot(baseDir, (db) => {
     registerFilters(db, workspaceNames);
     db.function("usage_model_family", { deterministic: true }, (value) =>
-      typeof value === "string"
-        ? value.replace(/-(minimal|low|medium|high|xhigh|max)$/i, "")
-        : null,
+      typeof value === "string" ? modelFamily(value) : null,
     );
-    const modelFamily = "usage_model_family(json_extract(u.fact,'$.model'))";
+    const modelFamilySql = "usage_model_family(json_extract(u.fact,'$.model'))";
     const bucketMs = q.granularity === "hour" ? HOUR : DAY;
     const selection = `WHERE ${where.join(" AND ")}`;
     const totals = db
@@ -160,7 +159,7 @@ export function overview(baseDir: string, q: UsageFilters): UsageOverview {
     const ranking = db
       .prepare(
         `
-      SELECT ${modelFamily} AS model, ${rankSums}
+      SELECT ${modelFamilySql} AS model, ${rankSums}
       FROM ${observations} ${selection} GROUP BY model ORDER BY tokens DESC, model LIMIT 6
     `,
       )
@@ -183,7 +182,7 @@ export function overview(baseDir: string, q: UsageFilters): UsageOverview {
     const families = new Set(ranking.map(({ model }) => model));
     const buckets = new Map<number, UsageOverview["trend"][number]>();
     const grouped = db.prepare(`
-      SELECT floor(u.timestamp / ${bucketMs}) * ${bucketMs} AS bucket, ${modelFamily} AS model, ${sums}
+      SELECT floor(u.timestamp / ${bucketMs}) * ${bucketMs} AS bucket, ${modelFamilySql} AS model, ${sums}
       FROM ${observations} ${selection} GROUP BY bucket,model ORDER BY bucket,model
     `);
     for (const row of grouped.iterate(...args)) {

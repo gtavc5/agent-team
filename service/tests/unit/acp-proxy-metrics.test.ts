@@ -30,7 +30,7 @@ let baseDir: string;
 let logPath: string;
 beforeEach(async () => {
   baseDir = await mkdtemp(join(tmpdir(), "ccpa-proxy-metrics-"));
-  logPath = join(baseDir, ".agent-team", "ccpa-proxy-metrics.jsonl");
+  logPath = join(baseDir, "logs", "ccpa-proxy-metrics.jsonl");
 });
 afterEach(async () => {
   await rm(baseDir, { recursive: true, force: true });
@@ -64,7 +64,7 @@ it("rotates before exceeding the size cap and keeps exactly one backup", async (
   metrics.record(row);
   await metrics.close();
   expect(await readFile(logPath, "utf8")).toBe(`${JSON.stringify(row)}\n`);
-  expect((await readdir(join(baseDir, ".agent-team"))).sort()).toEqual([
+  expect((await readdir(join(baseDir, "logs"))).sort()).toEqual([
     "ccpa-proxy-metrics.jsonl",
     "ccpa-proxy-metrics.jsonl.1",
   ]);
@@ -132,7 +132,7 @@ it("drops oversized log rows without dropping their health counts", async () => 
 });
 
 it("keeps health available when the log directory cannot be created", async () => {
-  await writeFile(join(baseDir, ".agent-team"), "not a directory");
+  await writeFile(join(baseDir, "logs"), "not a directory");
   const metrics = new ProxyMetrics(baseDir);
   expect(metrics.health(0, null).connectionReuseRate).toBe(0);
   metrics.record(row);

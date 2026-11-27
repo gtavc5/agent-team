@@ -1,5 +1,7 @@
 import * as fs from "fs";
 import * as path from "path";
+import { writeAtomicText } from "../storage/atomic-write";
+import { ensurePrivateDir } from "../storage/layout";
 import TOML from "@iarna/toml";
 import { DirWatcher, filesSignature } from "./watch";
 
@@ -200,10 +202,8 @@ export class ObjectiveStore {
     }
     const text = serialize(objective);
     parse(objective.id, text);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, text);
-    fs.renameSync(tmp, file);
+    ensurePrivateDir(path.dirname(file), this.dir);
+    writeAtomicText(file, text);
     this.cache.delete(file);
     this.settled();
   }
@@ -221,7 +221,7 @@ export class ObjectiveStore {
   // Calls `onChange` (debounced) when files change on disk by other hands;
   // the store's own writes do not echo back.
   watch(onChange: () => void): void {
-    fs.mkdirSync(this.dir, { recursive: true });
+    ensurePrivateDir(this.dir);
     this.watcher?.close();
     this.watcher = new DirWatcher(
       () => {

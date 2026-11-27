@@ -98,8 +98,9 @@ describe.skipIf(process.platform === "win32")("release garbage collection", () =
     register("building", "building", true);
     register("queued", "queued");
     register("failed", "failed", true);
-    fs.symlinkSync("gen-current", path.join(root, "current"));
-    fs.symlinkSync("gen-previous", path.join(root, "previous"));
+    for (const name of ["current", "previous"]) {
+      fs.symlinkSync(`gen-${name}`, path.join(root, `pre-layout-${name}`));
+    }
     const alias = path.join(dir, "alias");
     fs.symlinkSync(root, alias);
     const options = {
@@ -112,8 +113,11 @@ describe.skipIf(process.platform === "win32")("release garbage collection", () =
       releases: ["gen-failed", "gen-failed-prior"],
       jobs: ["failed"],
     });
-    expect(fs.readlinkSync(path.join(root, "current"))).toBe("gen-current");
-    expect(fs.readlinkSync(path.join(root, "previous"))).toBe("gen-previous");
+    for (const name of ["current", "previous"]) {
+      expect(fs.statSync(path.join(root, `pre-layout-${name}`)).isDirectory()).toBe(true);
+      register(`compatible-${name}`, "succeeded");
+      fs.symlinkSync(`gen-compatible-${name}`, path.join(root, name));
+    }
     for (const id of ["current", "previous", "live", "building", "queued"]) {
       expect(fs.lstatSync(path.join(root, `gen-${id}`)).isDirectory()).toBe(true);
       expect(fs.lstatSync(path.join(jobs, id)).isDirectory()).toBe(true);
@@ -127,6 +131,8 @@ describe.skipIf(process.platform === "win32")("release garbage collection", () =
     ).toEqual({ releases: ["gen-live"], jobs: ["live"] });
     expect(fs.existsSync(path.join(root, "gen-live"))).toBe(false);
     expect(fs.existsSync(path.join(jobs, "live"))).toBe(false);
+    fs.unlinkSync(path.join(root, "pre-layout-previous"));
+    expect(await gcReleases(options)).toEqual({ releases: ["gen-previous"], jobs: ["previous"] });
   });
 
   it("keeps a verified fallback when rollback leaves both pointers on the same generation", async () => {
@@ -202,10 +208,11 @@ it("re-publishes backend extensions when watch-only source files change or disap
 }, 20_000);
 
 function fixture() {
-  const root = path.join(dir, "releases");
+  const root = path.join(dir, ".yaat", "releases");
   const job = path.join(root, "jobs/one");
   fs.mkdirSync(job, { recursive: true });
   fs.mkdirSync(path.join(root, "gen-old"));
+  fs.writeFileSync(path.join(root, "gen-old", "instance-layout-v1"), "");
   fs.symlinkSync("gen-old", path.join(root, "current"));
   const target = { port: 19991, label: "test", installedRepoDir: dir, baseDir: dir };
   let time = 1;
@@ -235,6 +242,7 @@ function fixture() {
     fs.mkdirSync(path.join(candidate, "webview"));
     fs.mkdirSync(path.join(candidate, "quota"));
     for (const file of files) fs.writeFileSync(path.join(candidate, file), "fixture");
+    fs.writeFileSync(path.join(candidate, "instance-layout-v1"), "");
     return Promise.resolve();
   });
   const rpc = vi.fn((_base: string, msg: Record<string, unknown>) => {
@@ -303,6 +311,9 @@ describe("deferred cutover", () => {
       const baseDir = path.join(dir, "live");
       f.options.target.baseDir = f.state.baseDir = baseDir;
       const home = path.join(dir, "host");
+      const inheritedRepo = path.join(dir, "unrelated-repo");
+      fs.mkdirSync(path.join(inheritedRepo, ".agent-team", "releases"), { recursive: true });
+      vi.stubEnv("AGENT_TEAM_INSTALLED_REPO", inheritedRepo);
       vi.stubEnv("HOME", home);
       vi.stubEnv("USERPROFILE", home);
       const sourceAgentDir = path.join(home, ".pi", "agent");
@@ -323,7 +334,7 @@ describe("deferred cutover", () => {
       const store = "antigravity-acp-provider/gemini/antigravity-acp";
       for (const [agentDir, token] of [
         [sourceAgentDir, "synthetic-host-secret"],
-        [path.join(baseDir, "pi-agent-home"), "synthetic-managed-secret"],
+        [path.join(baseDir, "state", "pi-home"), "synthetic-managed-secret"],
       ]) {
         const folder = path.join(agentDir, store);
         fs.mkdirSync(folder, { recursive: true });
@@ -409,7 +420,23 @@ describe("deferred cutover", () => {
     expect(f.manager.restart).not.toHaveBeenCalled();
     expect(f.rpc.mock.calls.every(([, request]) => request.cmd === "status")).toBe(true);
   });
-  it("can stage over legacy dist without requiring new quota artifacts in its rollback snapshot", async () => {
+  it.each(["active", "candidate"])(
+    "refuses an unmarked %s binary before sealing",
+    async (which) => {
+      const f = fixture();
+      if (which === "active") fs.unlinkSync(path.join(f.root, "gen-old", "instance-layout-v1"));
+      else
+        f.options.stage = async (candidate) => {
+          await f.stage(candidate);
+          fs.unlinkSync(path.join(candidate, "instance-layout-v1"));
+        };
+      await expect(deploy(f.options)).rejects.toThrow("instance layout build marker");
+      expect(f.current()).toBe("gen-old");
+      expect(f.manager.restart).not.toHaveBeenCalled();
+      expect(f.rpc.mock.calls.every(([, request]) => request.cmd === "status")).toBe(true);
+    },
+  );
+  it("can stage over compatible dist without requiring all candidate artifacts in its rollback snapshot", async () => {
     const f = fixture();
     fs.unlinkSync(path.join(f.root, "current"));
     f.state.releaseId = "legacy";
@@ -424,6 +451,7 @@ describe("deferred cutover", () => {
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, "legacy fixture");
     }
+    fs.writeFileSync(path.join(legacy, "instance-layout-v1"), "");
     await deploy(f.options);
     expect(f.status().phase).toBe("succeeded");
     expect(f.current()).toBe("gen-one");
@@ -591,7 +619,7 @@ describe("deferred cutover", () => {
       );
       expect(result.status, result.stderr).toBe(1);
       expect(
-        fs.readFileSync(path.join(dir, ".agent-team/releases/jobs/two/status.json"), "utf8"),
+        fs.readFileSync(path.join(dir, ".yaat/releases/jobs/two/status.json"), "utf8"),
       ).toContain("lock-failed");
     },
   );

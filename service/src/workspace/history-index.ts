@@ -1,11 +1,6 @@
+import { openPrivateDatabase } from "../storage/layout";
 import * as fs from "fs";
-import * as path from "path";
-import {
-  DatabaseSync,
-  type SQLInputValue,
-  type SQLOutputValue,
-  type StatementSync,
-} from "node:sqlite";
+import type { DatabaseSync, SQLInputValue, SQLOutputValue, StatementSync } from "node:sqlite";
 import type { StreamEvent } from "../session/types";
 import type { Message } from "./workspace";
 
@@ -433,7 +428,6 @@ export class HistoryIndex {
     readonly file: string,
     readonly historyFile: string,
   ) {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
     try {
       this.db = this.open();
     } catch (e) {
@@ -450,9 +444,7 @@ export class HistoryIndex {
   }
 
   private open(): DatabaseSync {
-    let db = new DatabaseSync(this.file);
-    // Before WAL mode: SQLite gives its side files the file's permissions.
-    fs.chmodSync(this.file, 0o600);
+    let db = openPrivateDatabase(this.file);
     try {
       const { user_version } = db.prepare("pragma user_version").get() as {
         user_version: number;
@@ -462,8 +454,7 @@ export class HistoryIndex {
       } else {
         db.close();
         this.remove();
-        db = new DatabaseSync(this.file);
-        fs.chmodSync(this.file, 0o600);
+        db = openPrivateDatabase(this.file);
         db.exec(`
           pragma journal_mode = wal;
           create table docs (
@@ -578,7 +569,7 @@ export class HistoryIndex {
 
   private openSource(): DatabaseSync | null {
     if (!this.source && fs.existsSync(this.historyFile)) {
-      this.source = new DatabaseSync(this.historyFile, { readOnly: true, timeout: 5000 });
+      this.source = openPrivateDatabase(this.historyFile, { readOnly: true, timeout: 5000 });
     }
     return this.source;
   }
@@ -729,7 +720,7 @@ export function querySql(
   sessions: SessionRow[],
   maxRows: number,
 ): SqlResult {
-  const db = new DatabaseSync(file, { readOnly: true });
+  const db = openPrivateDatabase(file, { readOnly: true });
   try {
     db.exec(`attach database '${historyFile.replace(/'/g, "''")}' as history`);
     regexpFunctions(db);

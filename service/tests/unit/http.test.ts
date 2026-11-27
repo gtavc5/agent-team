@@ -83,9 +83,9 @@ function uploadRequest(authenticated: ReturnType<typeof withCookie>) {
 beforeAll(async () => {
   base = fs.mkdtempSync(path.join(os.tmpdir(), "agent-team-http-"));
   web = path.join(base, "web");
-  uploads = path.join(base, "uploads");
+  uploads = path.join(base, "state", "uploads");
   fs.mkdirSync(path.join(web, "assets"), { recursive: true });
-  fs.mkdirSync(uploads);
+  fs.mkdirSync(uploads, { recursive: true });
   fs.writeFileSync(path.join(web, "index.html"), "<html>app</html>");
   fs.writeFileSync(path.join(web, "assets", "app.js"), "console.log('a');".repeat(200));
   fs.writeFileSync(path.join(web, "logo.png"), "png-bytes");
@@ -242,7 +242,7 @@ it("requires auth for bounded usage queries and never serves the retired full-hi
 
 it("imports a newly arrived native fact only on an explicit usage refresh", async () => {
   const id = "00000000-0000-4000-9000-111111111112";
-  const folder = path.join(base, "pi-sessions", "ws-audit");
+  const folder = path.join(base, "logs", "pi-sessions", "ws-audit");
   fs.mkdirSync(folder, { recursive: true });
   const timestamp = Date.UTC(2026, 4, 22, 13, 4);
   const until = Date.UTC(2026, 4, 22, 14);
@@ -534,14 +534,14 @@ describe("uploads and snapshots", () => {
     expect(path.extname(uploaded.url)).toBe(ext);
   });
 
-  it("write a layout snapshot under .agent-team/debug", async () => {
+  it("write a layout snapshot under logs/debug", async () => {
     const authenticated = await loggedInRequest();
     const res = await authenticated("/debug/snapshot", {
       method: "POST",
       body: '{"x":1}',
     });
     const { path: rel } = JSON.parse(res.body.toString()) as { path: string };
-    expect(rel.split(path.sep).join("/")).toMatch(/^\.agent-team\/debug\/snapshot-.*\.json$/);
+    expect(rel.split(path.sep).join("/")).toMatch(/^logs\/debug\/snapshot-.*\.json$/);
     expect(fs.readFileSync(path.join(base, rel), "utf-8")).toBe('{"x":1}');
   });
 });

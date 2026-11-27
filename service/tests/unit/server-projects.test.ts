@@ -264,7 +264,7 @@ function seed(
     seededDirs.add(dir),
   );
 
-  const pdir = path.join(base, ".agent-team", "projects", "proj-1");
+  const pdir = path.join(base, "projects", "proj-1");
   fs.mkdirSync(path.join(pdir, "notes"), { recursive: true });
   const project: Omit<Project, "schemaVersion" | "status" | "lead"> = {
     id: "proj-1",
@@ -283,7 +283,7 @@ function seed(
   const now = Date.now();
   const paused = (ms?: number) =>
     ms !== undefined && { pausedUntil: now + ms, lastPrompt: "carry on" };
-  const cache = path.join(base, ".agent-team", "cache");
+  const cache = path.join(base, "cache");
   fs.mkdirSync(path.join(cache, "workspaces"), { recursive: true });
   const savedWorkspace = (
     state: Omit<WorkspaceState, "project" | "hostId" | "cwd">,
@@ -406,7 +406,7 @@ async function startSeeded(options?: Parameters<typeof seed>[0], deploy = false)
 
 // A workspace as saved: what it is, and its history.
 const readState = (base: string, id: string): WorkspaceState => {
-  const dir = path.join(base, ".agent-team", "cache", "workspaces");
+  const dir = path.join(base, "cache", "workspaces");
   const meta = JSON.parse(fs.readFileSync(path.join(dir, `${id}.json`), "utf-8")) as WorkspaceState;
   const messages = historyOf(base).load(id);
   closeHistory(base);
@@ -615,7 +615,7 @@ describe("server restart with projects", () => {
       .get("a-live")!
       .panelTools!.tools.find((tool) => tool.name === "report_progress")!;
     await report.handler({ text: "durable report behind the fence" }, undefined, "test-call");
-    const inbox = path.join(base, ".agent-team/projects/proj-1/inbox.json");
+    const inbox = path.join(base, "projects/proj-1/inbox.json");
     expect(fs.readFileSync(inbox, "utf8")).toContain("durable report behind the fence");
     send(input);
     await waitForFrame(
@@ -1492,7 +1492,7 @@ describe("server restart with projects", () => {
 
   it("archives at startup the sessions an archived project still had live", async () => {
     const { base, web } = seed();
-    const file = path.join(base, ".agent-team", "projects", "proj-1", "project.json");
+    const file = path.join(base, "projects", "proj-1", "project.json");
     const saved = JSON.parse(fs.readFileSync(file, "utf-8")) as Record<string, unknown>;
     fs.writeFileSync(file, JSON.stringify({ ...saved, archivedAt: 5 }));
     const { stopQuietly } = await startQuietly(base, web);
@@ -1561,7 +1561,7 @@ describe("server restart with projects", () => {
         cwd: string;
         projectLink?: { projectId: string; role: string };
       }>;
-      expect(fs.existsSync(path.join(base, ".agent-team", "projects", "proj-1"))).toBe(false);
+      expect(fs.existsSync(path.join(base, "projects", "proj-1"))).toBe(false);
       // Every workspace belongs to its folder's project: the deleted project's
       // live worker joins a new one, with a fresh lead and no memory.
       const live = infos.find((w) => w.id === "ws-live")!;

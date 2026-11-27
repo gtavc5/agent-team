@@ -1,4 +1,5 @@
-import { statSync, writeFileSync } from "node:fs";
+import { migrateInstance } from "./helpers/migrate-instance";
+import { renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { testDirectory } from "./helpers/temp-directory";
 import {
@@ -57,7 +58,7 @@ function decrypt({ body }: Delivery) {
   expect(plain.at(-1)).toBe(2);
   return JSON.parse(plain.subarray(0, -1).toString()) as unknown;
 }
-it("authenticates the push API, broadcasts an independently verified Web Push and prunes only gone subscriptions", async () => {
+it("authenticates the push API, keeps migrated delivery verifiable and prunes only gone subscriptions", async () => {
   const dir = testDirectory("yaat-push-");
   const send = vi.fn((endpoint: string, _wire: Delivery) =>
     Promise.resolve(Number(endpoint.split("/").pop())),
@@ -131,6 +132,9 @@ it("authenticates the push API, broadcasts an independently verified Web Push an
         })
       ).status,
     ).toBe(400);
+    for (const name of ["vapid", "subscriptions"])
+      renameSync(join(dir, `state/push/${name}.json`), join(dir, `push-${name}.json`));
+    migrateInstance(dir, testDirectory("yaat-release-control-"));
     store = new PushStore(dir, send, resolvePublic);
     expect(store.publicKey()).toBe(key);
     expect(await (await post("test", {})).json()).toEqual({
@@ -178,8 +182,8 @@ it("authenticates the push API, broadcasts an independently verified Web Push an
       ),
     ).toBe(true);
     if (process.platform !== "win32")
-      for (const file of ["push-vapid.json", "push-subscriptions.json"])
-        expect(statSync(join(dir, file)).mode & 0o777).toBe(0o600);
+      for (const file of ["vapid.json", "subscriptions.json"])
+        expect(statSync(join(dir, "state", "push", file)).mode & 0o777).toBe(0o600);
     await post("unsubscribe", { endpoint: endpoint(503) });
     store = new PushStore(dir, send, resolvePublic);
     expect(await (await post("test", {})).json()).toMatchObject({
@@ -191,7 +195,7 @@ it("authenticates the push API, broadcasts an independently verified Web Push an
       endpoint: `https://push.example/sub/${i}`,
       keys,
     }));
-    writeFileSync(join(dir, "push-subscriptions.json"), JSON.stringify(full));
+    writeFileSync(join(dir, "state", "push", "subscriptions.json"), JSON.stringify(full));
     store = new PushStore(dir, send, resolvePublic);
     expect((await post("subscribe", full[0])).status).toBe(200);
     expect((await post("subscribe", { endpoint: "https://push.example/extra", keys })).status).toBe(
@@ -201,6 +205,7 @@ it("authenticates the push API, broadcasts an independently verified Web Push an
     await closeLoopback(server);
   }
 });
+
 it("rejects private addresses, local names, non-HTTPS endpoints and mixed DNS answers before delivery", async () => {
   for (const url of [
     "http://example.com",

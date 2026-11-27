@@ -13,19 +13,23 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { parse } from "@iarna/toml";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 const scripts = resolve(__dirname, "../../../scripts");
 const scriptNames = [
-  "runtime-paths",
-  "setup-prereqs",
-  "start-server",
-  "yaat-service",
-  "deploy-deferred",
-  "deploy-lock",
+  "runtime-paths.sh",
+  "runtime-pins.awk",
+  "setup-prereqs.sh",
+  "start-server.sh",
+  "yaat-service.sh",
+  "deploy-deferred.sh",
+  "deploy-lock.sh",
+  "deploy-controller.mjs",
 ];
 const tools = [
+  "awk",
   "basename",
   "cat",
   "chmod",
@@ -43,6 +47,7 @@ const tools = [
   "rm",
   "sed",
   "sleep",
+  "touch",
   "uname",
 ];
 const shellQuote = (value: string) => `'${value.replaceAll("'", `'"'"'`)}'`;
@@ -70,6 +75,7 @@ exec ${shellQuote(process.execPath)} "$@"`,
   return { node, npm, pi };
 }
 
+let scratch: string;
 let root: string;
 let home: string;
 let bin: string;
@@ -79,17 +85,16 @@ let env: NodeJS.ProcessEnv;
 let nvm: ReturnType<typeof runtime>;
 
 beforeEach(() => {
-  root = realpathSync(mkdtempSync(join(tmpdir(), "yaat deployment ")));
-  home = join(root, "home");
-  bin = join(root, "bin");
+  if (process.platform === "win32") return;
+  scratch = realpathSync(mkdtempSync(join(tmpdir(), "yaat deployment ")));
+  root = join(scratch, "checkout");
+  home = join(scratch, "home");
+  bin = join(scratch, "bin");
   base = join(home, "service base");
-  trace = join(root, "trace");
-  mkdirSync(bin);
-  mkdirSync(join(root, "scripts"));
-  for (const name of scriptNames) {
-    cpSync(join(scripts, `${name}.sh`), join(root, "scripts", `${name}.sh`));
-  }
-  cpSync(join(scripts, "deploy-controller.mjs"), join(root, "scripts/deploy-controller.mjs"));
+  trace = join(scratch, "trace");
+  for (const dir of [bin, home, join(root, "scripts")]) mkdirSync(dir, { recursive: true });
+  for (const name of scriptNames) cpSync(join(scripts, name), join(root, "scripts", name));
+  cpSync(join(scripts, "../config.example.toml"), join(root, "config.example.toml"));
   for (const tool of ["bash", ...tools]) {
     const source = ["/bin", "/usr/bin"].map((dir) => join(dir, tool)).find(existsSync);
     if (!source) throw new Error(`test requires ${tool}`);
@@ -108,8 +113,8 @@ beforeEach(() => {
     YAAT_SETUP_ARCH: "arm64",
     YAAT_SERVICE_OS: "Linux",
     YAAT_UID: "1000",
-    YAAT_UNIT_DIR: join(root, "units"),
-    YAAT_PLIST_DIR: join(root, "plists"),
+    YAAT_UNIT_DIR: join(scratch, "units"),
+    YAAT_PLIST_DIR: join(scratch, "plists"),
     YAAT_DEPLOY_LOG: join(root, "deploy.log"),
     // Forbid accidental calls to the host's managers even where the fake PATH is bypassed.
     YAAT_SYSTEMCTL_BIN: join(bin, "systemctl"),
@@ -118,15 +123,25 @@ beforeEach(() => {
   };
 });
 
-afterEach(() => rmSync(root, { recursive: true, force: true }));
+afterEach(() => rmSync(scratch, { recursive: true, force: true, maxRetries: 5 }));
 
 function run(script: string, args: string[], extraEnv: NodeJS.ProcessEnv = {}, cwd = root) {
-  const result = spawnSync("/bin/bash", [join(root, "scripts", `${script}.sh`), ...args], {
-    cwd,
-    encoding: "utf8",
-    env: { ...env, ...extraEnv },
-    timeout: 10000,
-  });
+  const result = spawnSync(
+    "/bin/bash",
+    [
+      "-c",
+      'umask 022; exec /bin/bash "$@"',
+      "bash",
+      join(root, "scripts", `${script}.sh`),
+      ...args,
+    ],
+    {
+      cwd,
+      encoding: "utf8",
+      env: { ...env, ...extraEnv },
+      timeout: 10000,
+    },
+  );
   if (result.error) throw result.error;
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
@@ -143,7 +158,7 @@ it.skipIf(process.platform === "win32").each([true, false])(
     const darwin = { YAAT_SERVICE_OS: "Darwin" };
     const args = ["deploy-deferred", "--when-idle", "--timeout", "600"];
     ok("yaat-service", [...args, "--dry-run"], darwin);
-    const jobs = join(root, ".agent-team/releases/jobs");
+    const jobs = join(root, ".yaat/releases/jobs");
     expect(existsSync(jobs)).toBe(false);
     executable(bin, "launchctl", `printf '%s\\n' "$@" > "$TRACE"; exit ${success ? 0 : 1}`);
     const result = run("yaat-service", args, darwin);
@@ -158,16 +173,40 @@ it.skipIf(process.platform === "win32").each([true, false])(
     const plist = readFileSync(join(job, "controller.plist"), "utf8");
     for (const field of [
       `com.yaat.deploy.${id}`,
-      join(job, "controller.log"),
+      join(base, "logs", "deploy", `${id}.log`),
       join(bin, "launchctl"),
       "--when-idle",
       base,
     ])
       expect(plist).toContain(field);
-    expect(statSync(join(job, "controller.log")).mode & 0o777).toBe(0o600);
+    expect(modeOf(join(base, "logs", "deploy", `${id}.log`))).toBe(0o600);
+    expect(modeOf(join(base, "logs", "deploy"))).toBe(0o700);
+    expect(existsSync(join(job, "controller.log"))).toBe(false);
     expect(readFileSync(join(job, "status.json"), "utf8")).toContain(
       success ? "queued" : "launch-failed",
     );
+  },
+);
+
+it.skipIf(process.platform !== "linux")(
+  "schedules staged deploy logging only in the systemd journal",
+  () => {
+    executable(bin, "systemctl", '[ "$*" = "--user show-environment" ]');
+    executable(bin, "systemd-run", 'printf "%s\\n" "$@" > "$TRACE"');
+    const args = ["deploy-deferred", "--when-idle", "--timeout", "600"];
+    expect(ok("yaat-service", args)).toContain("Scheduled safe deploy");
+    const [id] = readdirSync(join(root, ".yaat", "releases", "jobs"));
+    expect(traces().trimEnd().split("\n")).toEqual(
+      expect.arrayContaining([
+        `--unit=yaat-deploy-${id}`,
+        "--setenv=AGENT_TEAM_BASE_DIR",
+        join(root, "scripts", "deploy-deferred.sh"),
+        "--when-idle",
+        "600",
+        id,
+      ]),
+    );
+    expect(existsSync(base)).toBe(false);
   },
 );
 
@@ -178,7 +217,7 @@ it.skipIf(process.platform !== "darwin")(
     ok("yaat-service", ["deploy-deferred", "--when-idle", "--timeout", "10"], {
       YAAT_SERVICE_OS: "Darwin",
     });
-    const jobs = join(root, ".agent-team/releases/jobs");
+    const jobs = join(root, ".yaat/releases/jobs");
     const [id] = readdirSync(jobs);
     const job = join(jobs, id);
     const plist = spawnSync(
@@ -193,7 +232,7 @@ it.skipIf(process.platform !== "darwin")(
       ProgramArguments: [string, ...string[]];
       EnvironmentVariables: Record<string, string>;
     };
-    expect(existsSync(base)).toBe(false);
+    mkdirSync(join(base, "pi-agent-home")); // Force an early worker failure before the controller runs.
     const result = spawnSync(cmd, args, {
       env: { HOME: home, ...EnvironmentVariables },
       encoding: "utf8",
@@ -209,20 +248,29 @@ it.skipIf(process.platform !== "darwin")(
   },
 );
 
+const englishForArtifacts =
+  "default to English unless you explicitly request another language for that content";
+const modeOf = (path: string) => statSync(path).mode & 0o777;
+function expectAbsent(...paths: string[]) {
+  for (const path of paths) expect(existsSync(path), path).toBe(false);
+}
 const installArgs = ["install", "--no-start", "--no-build", "--no-auth"];
 
 function install(os = "Linux") {
   ok("yaat-service", installArgs, { YAAT_SERVICE_OS: os });
 }
 
-function stubBundle() {
-  mkdirSync(join(root, "dist"));
+function stubBundle(dir = join(root, "dist")) {
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "instance-layout-v1"), "");
   writeFileSync(
-    join(root, "dist", "server.js"),
+    join(dir, "server.js"),
     `console.log(JSON.stringify({
       args: process.argv.slice(2),
+      base: process.env.AGENT_TEAM_BASE_DIR,
       cwd: process.cwd(),
       node: process.env.YAAT_NODE_BIN,
+      npm: process.env.YAAT_NPM_BIN,
       pi: process.env.YAAT_PI_BIN,
       pins: process.env.YAAT_RUNTIME_PINS,
     }));`,
@@ -230,7 +278,16 @@ function stubBundle() {
 }
 
 function expectPins({ node, npm, pi }: ReturnType<typeof runtime>) {
-  expect(readFileSync(join(base, ".yaat-runtime-paths"), "utf8")).toBe(`${node}\n${npm}\n${pi}\n`);
+  const config = join(base, "config.toml");
+  expect(readFileSync(config, "utf8")).toContain(
+    `[runtime]\nnode = ${JSON.stringify(node)}\nnpm = ${JSON.stringify(npm)}\npi = ${JSON.stringify(pi)}\n`,
+  );
+  expect(modeOf(config)).toBe(0o600);
+  expect(existsSync(join(base, ".yaat-runtime-paths"))).toBe(false);
+}
+
+function start(args: string[] = [], extraEnv?: NodeJS.ProcessEnv, cwd?: string): unknown {
+  return JSON.parse(ok("start-server", args, extraEnv, cwd));
 }
 
 function traces() {
@@ -255,8 +312,7 @@ describe.skipIf(process.platform === "win32")("setup-prereqs.sh", () => {
     expect(output).toContain(nvm.pi);
     expect(output).not.toContain("dummy-auth-token");
     expect(readFileSync(join(agentDir, "auth.json"), "utf8")).toBe(auth);
-    expect(existsSync(trace)).toBe(false);
-    expect(existsSync(base)).toBe(false);
+    expectAbsent(trace, base);
   });
 
   it("fails for missing required tools and only requires Pi auth and extensions in strict mode", () => {
@@ -279,8 +335,7 @@ describe.skipIf(process.platform === "win32")("setup-prereqs.sh", () => {
     const output = ok("setup-prereqs", ["--install", "--dry-run"]);
     expect(output).not.toMatch(/brew|openssl|python/i);
     expect(output).toContain("npm:pi-subagents");
-    expect(existsSync(trace)).toBe(false);
-    expect(existsSync(base)).toBe(false);
+    expectAbsent(trace, base);
   });
 });
 
@@ -290,25 +345,36 @@ describe.skipIf(process.platform === "win32")("yaat-service.sh and start-server.
     (os) => {
       install(os);
       expect(traces()).toBe("nvm-pi\n--version\n");
-      const pins = join(base, ".yaat-runtime-paths");
+      const pins = join(base, "config.toml");
       expectPins(nvm);
-      expect(readdirSync(base)).not.toContainEqual(
-        expect.stringMatching(/^\.yaat-runtime-paths\./),
-      );
+      expect(readdirSync(base)).not.toContainEqual(expect.stringMatching(/^config\.toml\./));
       const service =
         os === "Linux" ? "units/agent-team-server.service" : "plists/com.yaat.server.plist";
-      expect(readFileSync(join(root, service), "utf8")).toContain(base);
-      expect(readFileSync(join(root, service), "utf8")).toContain("scripts/start-server.sh");
+      const registration = readFileSync(join(scratch, service), "utf8");
+      expect(registration).toContain(base);
+      expect(registration).toContain("scripts/start-server.sh");
+      expect(modeOf(base)).toBe(0o700);
+      if (os === "Darwin") {
+        const logs = join(base, "logs");
+        expect(modeOf(logs)).toBe(0o700);
+        for (const log of ["server.out.log", "server.err.log"]) {
+          expect(registration).toContain(join(logs, log));
+          expect(modeOf(join(logs, log))).toBe(0o600);
+        }
+      } else {
+        expect(registration).not.toMatch(/server\.(out|err)\.log/);
+        expect(existsSync(join(base, "logs"))).toBe(false);
+      }
 
       const other = runtime(join(root, "other"), "v28.0.0", "other");
       const unrelated = { PATH: `${join(root, "other")}:${bin}`, YAAT_PI_BIN: other.pi };
       expect(ok("setup-prereqs", ["--check"], unrelated)).toContain(nvm.pi);
       stubBundle();
-      expect(JSON.parse(ok("start-server", [], unrelated))).toEqual({
+      expect(start([], unrelated)).toEqual({
         args: [],
+        base,
         cwd: root,
-        node: nvm.node,
-        pi: nvm.pi,
+        ...nvm,
         pins,
       });
       install(os);
@@ -321,27 +387,218 @@ describe.skipIf(process.platform === "win32")("yaat-service.sh and start-server.
     },
   );
 
+  it("preserves existing config comments and sections when re-pinning and tightens permissions", () => {
+    const oldRuntime = runtime(join(root, 'résumé\\#" old'), "v26.3.0", "old");
+    mkdirSync(join(base, "logs"), { recursive: true, mode: 0o755 });
+    const config = join(base, "config.toml");
+    const prefix =
+      '[user]\nname = """\n[runtime]\nnode = a decoy\n"""\n  [ "runtime" ] # operator note\n';
+    const suffix = "\n[workspace]\narchive_after_days = 4 # keep me\n";
+    const withPins = ({ node, npm, pi }: ReturnType<typeof runtime>) =>
+      prefix +
+      `  node = ${JSON.stringify(node)} # node note\n  npm = ${JSON.stringify(npm)}\n  pi = ${JSON.stringify(pi)}\n` +
+      suffix;
+    writeFileSync(config, withPins(oldRuntime), { mode: 0o644 });
+    stubBundle();
+    expect(start()).toMatchObject({
+      node: oldRuntime.node,
+      pi: oldRuntime.pi,
+    });
+    install("Darwin");
+    expect(readFileSync(config, "utf8")).toBe(withPins(nvm));
+    expect(modeOf(config)).toBe(0o600);
+    expect(modeOf(join(base, "logs"))).toBe(0o700);
+  });
+
+  it.each(["installed default", "explicit"])(
+    "initializes and pins only config.toml (%s)",
+    (mode) => {
+      const explicit = mode === "explicit";
+      const instance = explicit ? join(scratch, "explicit instance") : join(home, ".yaat");
+      const unselected = { AGENT_TEAM_BASE_DIR: undefined };
+      rmSync(join(home, ".nvm"), { recursive: true });
+      const configRuntime = runtime(bin, process.version, "config");
+      executable(bin, "npm", "exit 99");
+      executable(bin, "pi", '[[ "$*" = --version && "$PI_OFFLINE" = 1 ]]');
+      const flags = explicit ? ["--base-dir", instance] : [];
+      const service = (args: string[]) => ok("yaat-service", [...args, ...flags], unselected);
+      service(["init-config", "--dry-run"]);
+      expect(existsSync(instance)).toBe(false);
+      const output = service(["init-config"]);
+      const configFile = join(instance, "config.toml");
+      const generated = readFileSync(configFile, "utf8");
+      const parsed = parse(generated);
+      expect(parsed.auth).toHaveProperty("password");
+      const auth = parsed.auth as { password: string; session_secret: string };
+      expect(auth.password).toMatch(/^[a-f0-9]{24}$/);
+      expect(auth.session_secret).toMatch(/^[a-f0-9]{64}$/);
+      expect(parsed.usage).toHaveProperty("pricing");
+      expect(parsed).not.toHaveProperty("runtime");
+      expect(generated).toContain('[user]\nlanguage = "简体中文"\n');
+      expect(generated.split("[usage.pricing]")[1]).toBe(
+        readFileSync(join(root, "config.example.toml"), "utf8").split("[usage.pricing]")[1],
+      );
+      for (const reminder of [
+        `[note] [user].language is set to "简体中文" in ${configFile}`,
+        "user-facing chat language only",
+        englishForArtifacts,
+      ])
+        expect(output).toContain(reminder);
+
+      const config = `# operator comment\n${generated}`;
+      writeFileSync(configFile, config);
+      service(["init-config"]);
+      expect(readFileSync(configFile, "utf8")).toBe(config);
+      const args = ["install", "--no-start", "--no-build"];
+      service([...args, "--dry-run"]);
+      expect(readFileSync(configFile, "utf8")).toBe(config);
+      expect(existsSync(join(scratch, "units"))).toBe(false);
+      service(args);
+      const installed = readFileSync(configFile, "utf8");
+      expect(installed).toContain("# operator comment\n");
+      const { runtime: pins, ...remaining } = parse(installed);
+      expect(remaining).toEqual(parsed);
+      expect(pins).toEqual(configRuntime);
+      expect(readdirSync(instance)).toEqual(["config.toml"]);
+      expect(modeOf(instance)).toBe(0o700);
+      expect(modeOf(configFile)).toBe(0o600);
+      expect(readdirSync(root).sort()).toEqual(["config.example.toml", "scripts"]);
+      expect(readdirSync(home)).toEqual(explicit ? [] : [".yaat"]);
+      expect(readFileSync(join(scratch, "units/agent-team-server.service"), "utf8")).toContain(
+        `AGENT_TEAM_BASE_DIR=${instance}`,
+      );
+
+      stubBundle();
+      const launched = start([], {
+        AGENT_TEAM_BASE_DIR: explicit ? instance : undefined,
+        YAAT_NODE_BIN: "/incorrect/node",
+        YAAT_NPM_BIN: "/incorrect/npm",
+        YAAT_PI_BIN: "/incorrect/pi",
+      });
+      expect(launched).toMatchObject({ ...configRuntime, base: instance, pins: configFile });
+      expect(readFileSync(configFile, "utf8")).toBe(installed);
+    },
+  );
+
+  it("installs and launches the unauthenticated service in ~/.yaat without a base override", () => {
+    const defaultEnv = { AGENT_TEAM_BASE_DIR: undefined };
+    const instance = join(home, ".yaat");
+    ok("yaat-service", installArgs, defaultEnv);
+    stubBundle();
+    expect(start([], defaultEnv)).toMatchObject({
+      base: instance,
+      pins: join(instance, "config.toml"),
+    });
+    expect(readdirSync(instance)).toEqual(["config.toml"]);
+  });
+
+  it("dispatches migration using Node 26 before pin and layout checks, with flags in either position", () => {
+    const options = ["--base-dir", base, "--repo-dir", root];
+    rmSync(join(root, "scripts/deploy-lock.sh"));
+    mkdirSync(join(root, ".agent-team/releases"), { recursive: true });
+    executable(bin, "python3", "exit 99");
+    const migrator = join(root, "scripts/migrate-layout.mjs");
+    writeFileSync(migrator, "console.log(JSON.stringify(process.argv.slice(1)));\n");
+    for (const [args, forwarded] of [
+      [
+        ["migrate-layout", "--check", ...options],
+        ["--check", ...options],
+      ],
+      [
+        [...options, "migrate-layout", "--apply"],
+        [...options, "--apply"],
+      ],
+    ]) {
+      const output = ok("yaat-service", args, {
+        PATH: `${dirname(nvm.node)}:${bin}`,
+        YAAT_NODE_BIN: "/invalid/service-pin",
+      });
+      expect(JSON.parse(output)).toEqual([migrator, ...forwarded]);
+    }
+    rmSync(nvm.node);
+    executable(bin, "node", "echo v24.1.0");
+    const unsupported = run("yaat-service", ["migrate-layout", "--check", ...options]);
+    expect(unsupported.status).toBe(1);
+    expect(unsupported.stderr).toContain("migrate-layout requires Node.js >= 26");
+    expectAbsent(base, trace);
+  });
+
+  it.each(["Linux", "Darwin"])(
+    "refuses unmigrated %s service commands without touching data or the manager",
+    (os) => {
+      const osEnv = { YAAT_SERVICE_OS: os };
+      const legacy = join(base, "pi-agent-home");
+      mkdirSync(legacy, { recursive: true });
+      for (const args of [
+        installArgs,
+        ["init-config", "--force"],
+        ["doctor", "--json"],
+        ["deploy"],
+        ["start"],
+      ]) {
+        const result = run("yaat-service", args, osEnv);
+        expect(result.status).toBe(1);
+        expect(result.stderr).toContain(`legacy YAAT data at ${legacy}`);
+        expect(result.stderr).toContain("migrate-layout --check");
+      }
+      expect(readdirSync(base)).toEqual(["pi-agent-home"]);
+      expectAbsent(join(root, ".yaat"), trace);
+      const launcher = run("start-server", ["--doctor"], osEnv);
+      expect(launcher.stderr).toContain(legacy);
+
+      executable(
+        bin,
+        os === "Linux" ? "systemctl" : "launchctl",
+        'printf "%s\\n" "$@" >> "$TRACE"',
+      );
+      ok("yaat-service", ["status"], osEnv);
+      ok("yaat-service", ["stop"], osEnv);
+      expect(traces()).toContain(os === "Linux" ? "stop" : "bootout");
+      expect(run("deploy-deferred", ["0"], osEnv).stderr).toContain(legacy);
+    },
+  );
+
+  it("refuses init-config when a symlinked foreground base has an unmigrated root config", () => {
+    const alias = join(scratch, "checkout link");
+    symlinkSync(root, alias);
+    const legacy = join(root, "config.toml");
+    const original = "[telemetry]\nenabled = true\n";
+    writeFileSync(legacy, original);
+    const result = run("yaat-service", ["init-config", "--base-dir", join(alias, ".yaat")]);
+    expect(result.status, result.stdout).toBe(1);
+    expect(result.stderr).toContain(legacy);
+    expect(result.stderr).toContain("migrate-layout --check");
+    expect(result.stderr).toContain("./scripts/yaat-service.sh migrate-layout --apply");
+    expect(readFileSync(legacy, "utf8")).toBe(original);
+    expectAbsent(join(root, ".yaat"), trace);
+  });
+
+  it("guards old checkout deployment state when the instance is separate", () => {
+    mkdirSync(join(root, ".agent-team", "releases"), { recursive: true });
+    const result = run("yaat-service", ["doctor"]);
+    expect(result.stderr).toContain(join(root, ".agent-team", "releases"));
+    expect(existsSync(base)).toBe(false);
+  });
+
+  it("checks only the selected build's marker, including for offline doctor", () => {
+    stubBundle();
+    rmSync(join(root, "dist", "instance-layout-v1"));
+    expect(run("start-server", ["--doctor"]).stderr).toContain("npm run build");
+    const releases = join(root, ".yaat", "releases");
+    const current = join(releases, "gen-fixture");
+    stubBundle(current);
+    symlinkSync("gen-fixture", join(releases, "current"));
+    expect(start(["--doctor"])).toMatchObject({ args: ["--doctor"] });
+    rmSync(join(current, "instance-layout-v1"));
+    expect(run("start-server", ["--doctor"]).stderr).toContain(current);
+  });
+
   it("does not run Pi or write pins in a service install dry-run", () => {
     const output = ok("yaat-service", ["install", "--dry-run", "--no-start"]);
     expect(output).toContain("pin runtime");
     expect(output).toContain(nvm.node);
     expect(output).toContain("run build");
-    expect(existsSync(base)).toBe(false);
-    expect(existsSync(trace)).toBe(false);
-  });
-
-  it("generates credentials using verified Node without openssl and reminds about [user].language", () => {
-    const output = ok("yaat-service", ["init-config"]);
-    const configPath = join(base, "config.toml");
-    const config = readFileSync(configPath, "utf8");
-    expect(config).toMatch(/password = "[a-f0-9]{24}"/);
-    expect(config).toMatch(/session_secret = "[a-f0-9]{64}"/);
-    expect(config).toContain('[user]\nlanguage = "简体中文"\n');
-    expect(output).toContain(`[note] [user].language is set to "简体中文" in ${configPath}`);
-    expect(output).toContain("user-facing chat language only");
-    expect(output).toContain(
-      "default to English unless you explicitly request another language for that content",
-    );
+    expectAbsent(base, trace);
   });
 
   const missingLanguage = (name: string, toml: string) => ({ name, toml, expectReminder: true });
@@ -397,9 +654,7 @@ describe.skipIf(process.platform === "win32")("yaat-service.sh and start-server.
       checkReminder(bashFallbackOutput);
       if (expectReminder) {
         expect(bashFallbackOutput).toContain("defaults to model choice");
-        expect(bashFallbackOutput).toContain(
-          "default to English unless you explicitly request another language for that content",
-        );
+        expect(bashFallbackOutput).toContain(englishForArtifacts);
       }
 
       // Exercise the python3 tomllib inspection path when available.
@@ -432,16 +687,15 @@ describe.skipIf(process.platform === "win32")("yaat-service.sh and start-server.
     expect(brokenBundle.stderr).toContain("dist/server.js not found");
     rmSync(nvm.pi);
     stubBundle();
-    const diagnostic: unknown = JSON.parse(ok("start-server", ["--doctor", "--json"]));
-    expect(diagnostic).toEqual({ args: ["--doctor", "--json"], cwd: root, node: nvm.node });
+    const diagnostic: unknown = start(["--doctor", "--json"]);
+    expect(diagnostic).toEqual({ args: ["--doctor", "--json"], base, cwd: root, node: nvm.node });
     expect(JSON.parse(ok("yaat-service", ["doctor", "--json", "--base-dir", base]))).toEqual(
       diagnostic,
     );
     const regular = run("start-server", []);
     expect(regular.status).toBe(1);
     expect(regular.stderr).toContain("config.toml not found");
-    expect(existsSync(trace)).toBe(false);
-    expect(existsSync(base)).toBe(false);
+    expectAbsent(trace, base);
   });
 
   it("does not fall back to unrelated Pi or Node if a service pin disappears", () => {
@@ -450,9 +704,9 @@ describe.skipIf(process.platform === "win32")("yaat-service.sh and start-server.
     const other = runtime(join(root, "other"), "v28.0.0", "other");
     const unrelated = { PATH: `${join(root, "other")}:${bin}` };
     rmSync(nvm.pi);
-    const expected = { pi: nvm.pi, pins: join(base, ".yaat-runtime-paths") };
-    expect(JSON.parse(ok("start-server", [], unrelated))).toMatchObject(expected);
-    expect(JSON.parse(ok("start-server", ["--doctor"], unrelated))).toMatchObject(expected);
+    const expected = { pi: nvm.pi, pins: join(base, "config.toml") };
+    expect(start([], unrelated)).toMatchObject(expected);
+    expect(start(["--doctor"], unrelated)).toMatchObject(expected);
     expect(run("setup-prereqs", ["--check"], unrelated).status).toBe(1);
     rmSync(nvm.node);
     expect(run("start-server", ["--doctor"], unrelated).stderr).toContain(
@@ -463,8 +717,12 @@ describe.skipIf(process.platform === "win32")("yaat-service.sh and start-server.
 
   it("rejects malformed pins without evaluating their contents", () => {
     install();
-    const pins = join(base, ".yaat-runtime-paths");
-    writeFileSync(pins, `printf 'evaluated' >> "$TRACE"\n${nvm.npm}\n${nvm.pi}\n`);
+    stubBundle();
+    const pins = join(base, "config.toml");
+    writeFileSync(
+      pins,
+      `[runtime]\nnode = '$(printf evaluated >> "$TRACE")'\nnpm = '${nvm.npm}'\npi = '${nvm.pi}'\n`,
+    );
     const previousTrace = traces();
     const result = run("start-server", ["--doctor"]);
     expect(result.status).toBe(1);
@@ -498,7 +756,7 @@ describe.skipIf(process.platform === "win32")("runtime-paths.sh version managers
       expectPins(fnm);
       rmSync(multishell, { recursive: true });
       stubBundle();
-      const actual: unknown = JSON.parse(ok("start-server", [], undefined, home));
+      const actual: unknown = start([], undefined, home);
       expect(actual).toMatchObject({ node: fnm.node, pi: fnm.pi });
     },
   );
@@ -552,9 +810,7 @@ esac`,
       "--prefix",
       root,
     ]);
-    expect(existsSync(base)).toBe(false);
-    expect(existsSync(join(root, "units"))).toBe(false);
-    expect(existsSync(join(root, "plists"))).toBe(false);
+    expectAbsent(base, join(scratch, "units"), join(scratch, "plists"));
     writeFileSync(trace, "");
 
     ok("yaat-service", installArgs, active, home);
@@ -562,7 +818,7 @@ esac`,
     const installTrace = `${root}:node\n${root}:npm\n${root}:pi\n--version\n`;
     expect(traces()).toBe(installTrace);
     stubBundle();
-    const actual: unknown = JSON.parse(ok("start-server", [], active, home));
+    const actual: unknown = start([], active, home);
     expect(actual).toMatchObject({ node: mise.node, pi });
     expect(traces()).toBe(installTrace);
   });
@@ -594,9 +850,7 @@ describe.skipIf(process.platform === "win32")("yaat-service.sh install-deps", ()
   it("uses the requested instance pins instead of the caller's runtime without changing the instance", () => {
     const instance = join(home, "installed instance");
     ok("yaat-service", [...installArgs, "--base-dir", instance]);
-    const pinsPath = join(instance, ".yaat-runtime-paths");
     const configPath = join(instance, "config.toml");
-    const pins = readFileSync(pinsPath, "utf8");
     const config = readFileSync(configPath, "utf8");
     const other = join(root, "other");
     const otherRuntime = runtime(other, "v28.0.0", "other");
@@ -624,7 +878,7 @@ describe.skipIf(process.platform === "win32")("yaat-service.sh install-deps", ()
       nvm.pi,
     ]);
     expect(readFileSync(configPath, "utf8")).toBe(config);
-    expect(readFileSync(pinsPath, "utf8")).toBe(pins);
+    expect(existsSync(join(instance, ".yaat-runtime-paths"))).toBe(false);
     expect(existsSync(base)).toBe(false);
   });
 
@@ -633,9 +887,7 @@ describe.skipIf(process.platform === "win32")("yaat-service.sh install-deps", ()
     expect(output).toContain("[dry-run]");
     expect(output.replaceAll("\\ ", " ")).toContain(nvm.npm);
     expect(output).toContain("install --global=false --location=project --prefix");
-    expect(existsSync(trace)).toBe(false);
-    expect(existsSync(base)).toBe(false);
-    expect(existsSync(join(root, "units"))).toBe(false);
+    expectAbsent(trace, base, join(scratch, "units"));
   });
 });
 
@@ -664,5 +916,10 @@ describe.skipIf(process.platform === "win32")("deploy-deferred.sh", () => {
     });
     expect(traces()).toBe(`nvm-npm\nrun\nbuild\n${nvm.node}\n${nvm.pi}\nfake restart\ncurl\n`);
     expect(readFileSync(env.YAAT_DEPLOY_LOG!, "utf8")).toContain("health check ok");
+    expect(modeOf(join(root, ".yaat"))).toBe(0o700);
+    expect(modeOf(join(root, ".yaat", "deploy.lock"))).toBe(0o600);
+    ok("deploy-deferred", ["0"], { YAAT_DEPLOY_LOG: undefined, YAAT_DEPLOY_RESTART_CMD: ":" });
+    expect(readFileSync(join(base, "logs", "deploy.log"), "utf8")).toContain("health check ok");
+    expect(modeOf(join(base, "logs", "deploy.log"))).toBe(0o600);
   });
 });

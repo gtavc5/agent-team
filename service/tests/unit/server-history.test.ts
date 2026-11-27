@@ -67,7 +67,7 @@ function seed(workspaces: Array<{ state: WorkspaceState; messages: Message[] }>)
   const { base, root, web } = serverDirectories("agent-team-server-history-", (dir) =>
     bases.push(dir),
   );
-  const dir = path.join(base, ".agent-team", "cache", "workspaces");
+  const dir = path.join(base, "cache", "workspaces");
   fs.mkdirSync(dir, { recursive: true });
   const db = new HistoryDb(historyFile(base));
   for (const { state: s, messages } of workspaces) {
@@ -76,7 +76,7 @@ function seed(workspaces: Array<{ state: WorkspaceState; messages: Message[] }>)
   }
   db.close();
   fs.writeFileSync(
-    path.join(base, ".agent-team", "cache", "index.json"),
+    path.join(base, "cache", "index.json"),
     JSON.stringify({ workspaceIds: workspaces.map((w) => w.state.id) }),
   );
   vi.spyOn(console, "log").mockImplementation(() => {});

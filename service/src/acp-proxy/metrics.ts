@@ -1,6 +1,13 @@
 import { constants } from "node:fs";
-import { mkdir, open, rename } from "node:fs/promises";
-import { join } from "node:path";
+import { open, rename } from "node:fs/promises";
+import {
+  yaatLayout,
+  type YaatLayout,
+  ensurePrivateDir,
+  PRIVATE_FILE_MODE,
+  restrictPrivateFile,
+  restrictPrivateHandle,
+} from "../storage/layout";
 
 export interface MetricRow {
   ts: string;
@@ -52,8 +59,7 @@ type HealthRow = Pick<
 >;
 
 export class ProxyMetrics {
-  private readonly logDir: string;
-  private readonly logPath: string;
+  private readonly layout: YaatLayout;
   private readonly recent: HealthRow[] = [];
   private nextRecent = 0;
   private readonly pending: { line: string; bytes: number }[] = [];
@@ -61,8 +67,7 @@ export class ProxyMetrics {
   private closed = false;
 
   constructor(baseDir: string) {
-    this.logDir = join(baseDir, ".agent-team");
-    this.logPath = join(this.logDir, "ccpa-proxy-metrics.jsonl");
+    this.layout = yaatLayout(baseDir);
   }
 
   record(row: MetricRow): void {
@@ -129,19 +134,17 @@ export class ProxyMetrics {
   }
 
   private async appendBatch(batch: { line: string; bytes: number }[]): Promise<void> {
-    await mkdir(this.logDir, { recursive: true, mode: 0o700 });
+    const { root, logsDir, proxyMetricsFile: logPath, proxyMetricsRotatedFile } = this.layout;
+    ensurePrivateDir(logsDir, root);
+    restrictPrivateFile(proxyMetricsRotatedFile, root);
     let offset = 0;
+    let flags = appendFlags | constants.O_NONBLOCK;
     while (offset < batch.length) {
-      // Use a nonblocking open so an unexpected FIFO cannot hang shutdown.
-      const file = await open(this.logPath, appendFlags | constants.O_NONBLOCK, 0o600);
-      let rotate = false;
+      const file = await open(logPath, flags, PRIVATE_FILE_MODE);
       try {
         const info = await file.stat();
         if (!info.isFile()) return;
-        // Windows uses directory ACLs, not POSIX mode bits.
-        if (process.platform !== "win32" && (info.mode & 0o777) !== 0o600) {
-          await file.chmod(0o600);
-        }
+        await restrictPrivateHandle(file, info);
         let size = info.size;
         let chunk = "";
         while (offset < batch.length && size + batch[offset].bytes <= maxLogBytes) {
@@ -150,26 +153,12 @@ export class ProxyMetrics {
           offset++;
         }
         if (chunk) await file.appendFile(chunk);
-        if (offset < batch.length) rotate = true;
       } finally {
         await file.close();
       }
-      if (!rotate) return;
-      await rename(this.logPath, `${this.logPath}.1`);
-      const next = await open(this.logPath, appendFlags | constants.O_EXCL, 0o600);
-      try {
-        if (process.platform !== "win32") await next.chmod(0o600);
-        let size = 0;
-        let chunk = "";
-        while (offset < batch.length && size + batch[offset].bytes <= maxLogBytes) {
-          chunk += batch[offset].line;
-          size += batch[offset].bytes;
-          offset++;
-        }
-        if (chunk) await next.appendFile(chunk);
-      } finally {
-        await next.close();
-      }
+      if (offset === batch.length) return;
+      await rename(logPath, proxyMetricsRotatedFile);
+      flags |= constants.O_EXCL;
     }
   }
 }

@@ -14,7 +14,7 @@ new work. The panel provides the orchestration and UI, not a model of its own.
 
 **Fresh install:** `git clone https://github.com/nzh10/agent-team.git`, enter `agent-team`, and follow the [three-command setup](docs/CHEATSHEET.md#quick-deploy-fresh-install). It builds the panel, creates a login and starts a macOS or Linux user service on port 9800.
 
-**Update:** for a code-only change, pull with `git pull --ff-only` in the installed checkout, then run `./scripts/yaat-service.sh deploy-deferred --when-idle --timeout 600`. Save the job ID; check its terminal status before treating the new release as live. For dependencies or an older install, use the [update decision table](docs/CHEATSHEET.md#quick-update-choose-the-path-before-building), not an in-place rebuild of a staged release.
+**Update:** to upgrade an existing instance to the private `.yaat` layout, first follow the [offline migration procedure](docs/DEPLOY.md#migrate-an-existing-instance). For a subsequent code-only change, pull with `git pull --ff-only` in the installed checkout, then run `./scripts/yaat-service.sh deploy-deferred --when-idle --timeout 600`. Save the job ID; check its terminal status before treating the new release as live. For dependencies or an older install, use the [update decision table](docs/CHEATSHEET.md#quick-update-choose-the-path-before-building), not an in-place rebuild of a staged release.
 
 Use TLS and keep authentication enabled when exposing the panel beyond localhost: agents have filesystem access as the service user.
 
@@ -45,7 +45,7 @@ Use TLS and keep authentication enabled when exposing the panel beyond localhost
 - **An objectives board** — objectives with tasks, decisions and dependencies,
   kept current by the workers as they go and read by the lead to talk things
   over with you. A list by area and a dependency graph; each objective is a
-  TOML file under `.agent-team/projects/`, editable by hand, with the
+  TOML file under the instance's `projects/` directory, editable by hand, with the
   project's notes beside it.
 - **A shared, searchable history** — every message, thinking block, tool call
   (input, output and how long it ran) and subagent run of every session is
@@ -153,8 +153,7 @@ model ids are rejected.
 For an isolated instance with sample sessions, use the [demo on port 9801](docs/CHEATSHEET.md#day-2-operations). For a plain foreground instance in a development checkout:
 
 ```bash
-cp config.example.toml config.toml
-$EDITOR config.toml          # replace the sample password and session secret before starting
+./scripts/yaat-service.sh init-config --base-dir "$PWD/.yaat"  # save the generated login
 
 npm install
 npm run build                # webview, then service
@@ -167,7 +166,7 @@ Use `pixi run dev-webview` for the Vite dev server, `npm test` for unit tests, `
 
 ## Configuration
 
-Use `config.toml` for YAAT settings (`config.example.toml` is the template).
+Use the instance's `config.toml` for all YAAT settings (`config.example.toml` is the template). Installation pins Node, npm and Pi in `[runtime]`. Edit `[[usage.pricing.schedules]]` and `[[usage.pricing.receipts]]` here for [usage estimates](service/src/usage/README.md).
 The port and auth cookie secret need a restart. Pi owns provider configuration.
 
 ```toml
@@ -233,7 +232,7 @@ retention_days = 30          # 1–365
 
 Telemetry is off by default. When enabled, ordered UI interaction events from
 browsers visiting your panel (including mobile browsers) are stored only on your
-self-hosted YAAT server, in `telemetry.db` in its data directory. Nothing is sent
+self-hosted YAAT server, in `state/telemetry.db` under its instance directory. Nothing is sent
 to YAAT maintainers or third parties; v1 has no external upload or sharing feature.
 
 Events contain a timestamp, an ephemeral random token per page load, a narrow or
@@ -260,12 +259,11 @@ existing files. Retention pruning runs while telemetry is enabled.
 | --------------------- | --------- | --------------------------------------------------- |
 | `AGENT_TEAM_PORT`     | `9800`    | HTTP + WebSocket port                               |
 | `AGENT_TEAM_HOST`     | `0.0.0.0` | Address the server listens on                       |
-| `AGENT_TEAM_BASE_DIR` | cwd       | Where `.agent-team/` is stored                      |
+| `AGENT_TEAM_BASE_DIR` | `./.yaat` | The instance directory itself (service: `~/.yaat`)  |
 | `AGENT_TEAM_WEB_DIR`  | bundled   | Where the built UI is served from                   |
 | `AGENT_TEAM_DEBUG`    | unset     | `1` enables the debug rate-limit simulation command |
 
-State (workspaces, `history.db` and its search index, projects and their
-boards, debug snapshots) lives under `.agent-team/` in the base directory.
+All instance writes stay inside that directory; YAAT does not add a second `.yaat` below an explicit base. See the [layout and backup map](docs/ARCHITECTURE.md#runtime-layout-distinguish-the-two-roots).
 
 ## Available models
 

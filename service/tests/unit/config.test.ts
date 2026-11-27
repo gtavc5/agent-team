@@ -1,83 +1,58 @@
 import { testDirectory } from "./helpers/temp-directory";
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect } from "vitest";
 import * as fs from "fs";
-import * as os from "os";
 import * as path from "path";
 import { AGENT_PRESETS } from "../../src/config/presets";
-import { loadConfig } from "../../src/config/config";
-import { loadSettings, saveSettings } from "../../src/workspace/state";
+import { loadConfig, loadUsagePricing } from "../../src/config/config";
+import { channelEstimate } from "../../src/usage/pricing";
+import { type TomlTable, usageObservation, writeConfig, writePricing } from "../usage-fixtures";
+import { loadCachedCommands, saveCachedCommands } from "../../src/workspace/state";
 
-let dir: string;
+const baseDir = () => testDirectory("config-test-");
+const configDir = (input: TomlTable | string = "") => writeConfig(baseDir(), input);
+const config = (input?: TomlTable | string) => loadConfig(configDir(input));
 
-function writeConfig(toml: string, d = testDirectory("config-test-")): string {
-  fs.writeFileSync(path.join(d, "config.toml"), toml);
-  return d;
-}
+it.each<TomlTable>([{}, { enabled: true, retention_days: 365 }, { retention_days: 1 }])(
+  "reads telemetry with defaults (%j)",
+  (telemetry) =>
+    expect(config({ telemetry }).telemetry).toEqual({
+      enabled: false,
+      retention_days: 30,
+      ...telemetry,
+    }),
+);
 
-beforeAll(() => {
-  dir = writeConfig(
-    `
-[server]
-port = 9800
-
-[hosts.local]
-label = "Local"
-type = "local"
-
-[accounts.work]
-oauth_token = "legacy-token"
-
-[cursor]
-api_key = "legacy-key"
-`,
-    fs.mkdtempSync(path.join(os.tmpdir(), "config-test-")),
-  );
-});
-
-afterAll(() => {
-  fs.rmSync(dir, { recursive: true, force: true });
-});
-
-describe("telemetry config", () => {
-  it("defaults to disabled with 30 days of retention", () => {
-    expect(loadConfig(dir).telemetry).toEqual({ enabled: false, retention_days: 30 });
-  });
-
-  it.each([
-    ["[telemetry]\nenabled = true\nretention_days = 365", { enabled: true, retention_days: 365 }],
-    ["[telemetry]\nretention_days = 1", { enabled: false, retention_days: 1 }],
-  ])("reads %s", (toml, expected) => {
-    expect(loadConfig(writeConfig(toml)).telemetry).toEqual(expected);
-  });
-
-  it.each([
-    ['telemetry = "yes"', "must be a table"],
-    ['[telemetry]\nenabled = "yes"', "enabled must be a boolean"],
-    ...[0, 366, 1.5].map((n) => [
-      `[telemetry]\nretention_days = ${n}`,
-      "retention_days must be an integer",
-    ]),
-  ])("rejects %s", (toml, error) => {
-    const base = writeConfig(toml);
-    expect(() => loadConfig(base)).toThrow(error);
-  });
-});
+it.each([
+  ["yes", "must be a table"],
+  [{ enabled: "yes" }, "enabled must be a boolean"],
+  ...[0, 366, 1.5].map(
+    (retention_days) => [{ retention_days }, "retention_days must be an integer"] as const,
+  ),
+] as const)("rejects telemetry %j", (telemetry, error) =>
+  expect(() => config({ telemetry })).toThrow(error),
+);
 
 describe("loadConfig", () => {
-  it("ignores legacy account and cursor sections", () => {
-    expect(loadConfig(dir)).not.toHaveProperty("accounts");
-    expect(loadConfig(dir)).not.toHaveProperty("cursor");
+  it("ignores legacy account and cursor sections and keeps defaults", () => {
+    const legacy = config({
+      accounts: { work: { oauth_token: "legacy-token" } },
+      cursor: { api_key: "legacy-key" },
+    });
+    for (const key of ["accounts", "cursor"]) expect(legacy).not.toHaveProperty(key);
+    expect(legacy.telemetry).toEqual({ enabled: false, retention_days: 30 });
+    expect(legacy.workspace.archive_after_days).toBe(14);
+    expect(legacy.auth).toBeNull();
+    expect(legacy.projects).toEqual({});
+    expect(legacy.usage.pricing).toEqual({ schedules: [], receipts: [] });
   });
 
   it("reads an optional user-facing language", () => {
-    expect(loadConfig(dir).user).not.toHaveProperty("language");
-    expect(loadConfig(writeConfig('[user]\nlanguage = " Icelandic "\n')).user.language).toBe(
-      "Icelandic",
-    );
+    expect(config().user).not.toHaveProperty("language");
+    expect(config({ user: { language: " Icelandic " } }).user.language).toBe("Icelandic");
   });
 
   it("reports the provider migration without exposing the section name or credentials", () => {
-    const d = writeConfig(
+    const d = configDir(
       '[providers.sensitive-name]\napi_key = "private-test-token"\nbase_url = "https://secret.example"\n',
     );
     expect(() => loadConfig(d)).toThrow(
@@ -85,141 +60,198 @@ describe("loadConfig", () => {
     );
   });
 
-  it("reads the lead's default model and effort", () => {
-    const d = writeConfig(`[projects]\nmodel = "provider/model"\neffort = "high"\n`);
-    expect(loadConfig(d).projects).toEqual({ model: "provider/model", effort: "high" });
-    expect(loadConfig(dir).projects).toEqual({});
-  });
-
   it("reads user, lead and agent identities without changing built-in defaults", () => {
-    for (const source of ["", "agent_presets = []"]) {
-      expect(loadConfig(writeConfig(source))).toMatchObject({
-        user: { name: "You", avatar: "avatars/header.jpg" },
-        presets: AGENT_PRESETS,
-      });
+    for (const agent_presets of [undefined, []]) {
+      const { user, presets } = agent_presets ? config({ agent_presets }) : config();
+      expect(user).toEqual({ name: "You", avatar: "avatars/header.jpg" });
+      expect(presets).toEqual(AGENT_PRESETS);
     }
-    const cfg = loadConfig(
-      writeConfig(`
-[user]
-name="Ada"
-avatar="avatars/me.png"
-[projects]
-lead_name="Boss"
-lead_avatar="B"
-lead_color="red"
-[[agent_presets]]
-name="One"
-avatar="1"
-color="blue"
-model="p/model"
-effort="high"
-[[agent_presets]]
-name="Two"
-avatar="2"
-color="green"`),
-    );
-    expect(cfg.user).toEqual({ name: "Ada", avatar: "avatars/me.png" });
-    expect(cfg.projects).toEqual({ lead_name: "Boss", lead_avatar: "B", lead_color: "red" });
-    expect(cfg.presets).toEqual([
+    const user = { name: "Ada", avatar: "avatars/me.png" };
+    const projects = {
+      lead_name: "Boss",
+      lead_avatar: "B",
+      lead_color: "red",
+      model: "provider/model",
+      effort: "high",
+    };
+    const presets: { [field: string]: string }[] = [
       { name: "One", avatar: "1", color: "blue", model: "p/model", effort: "high" },
       { name: "Two", avatar: "2", color: "green" },
-    ]);
+    ];
+    const loaded = config({ user, projects, agent_presets: presets });
+    expect(loaded.user).toEqual(user);
+    expect(loaded.projects).toEqual(projects);
+    expect(loaded.presets).toEqual(presets);
   });
 
-  it("reads optional preset dispatch hints, trimming and ignoring blank values", () => {
-    const cfg = loadConfig(
-      writeConfig(`
-[[agent_presets]]
-name="Scout"
-avatar="S"
-color="blue"
-when_to_use="  Broad codebase exploration  "
-[[agent_presets]]
-name="Plain"
-avatar="P"
-color="green"
-[[agent_presets]]
-name="Empty"
-avatar="E"
-color="red"
-when_to_use=""
-[[agent_presets]]
-name="Blank"
-avatar="B"
-color="yellow"
-when_to_use="   "`),
-    );
-    expect(cfg.presets).toEqual([
-      {
-        name: "Scout",
-        avatar: "S",
-        color: "blue",
-        when_to_use: "Broad codebase exploration",
-      },
-      { name: "Plain", avatar: "P", color: "green" },
-      { name: "Empty", avatar: "E", color: "red" },
-      { name: "Blank", avatar: "B", color: "yellow" },
-    ]);
+  it.each([
+    ["  Broad codebase exploration  ", "Broad codebase exploration"],
+    [undefined, undefined],
+    ["", undefined],
+    ["   ", undefined],
+  ])("reads or omits the optional preset dispatch hint %j", (hint, expected) => {
+    const preset = { name: "Scout", avatar: "S", color: "blue" };
+    const { presets } = config({
+      agent_presets: [hint === undefined ? preset : { ...preset, when_to_use: hint }],
+    });
+    expect(presets[0].when_to_use).toBe(expected);
+    if (expected === undefined) expect(presets[0]).not.toHaveProperty("when_to_use");
   });
 
   it("reads Pi and restart settings", () => {
-    const d = writeConfig(`
-[server]
-restart_command = ["launchctl", "kickstart", "-k", "gui/501/test"]
-[pi]
-packages = ["pkg:a", "pkg:b"]
-exclude_packages = ["pkg:c"]
-default_model = "provider/model"
-default_effort = "high"
-offline = true
-`);
-    expect(loadConfig(d).server.restart_command).toEqual([
-      "launchctl",
-      "kickstart",
-      "-k",
-      "gui/501/test",
-    ]);
-    expect(loadConfig(d).pi).toEqual({
+    const restart_command = ["launchctl", "kickstart", "-k", "gui/501/test"];
+    const pi = {
       packages: ["pkg:a", "pkg:b"],
       exclude_packages: ["pkg:c"],
       default_model: "provider/model",
       default_effort: "high",
       offline: true,
-    });
+    };
+    const loaded = config({ pi, server: { restart_command } });
+    expect(loaded.pi).toEqual(pi);
+    expect(loaded.server.restart_command).toEqual(restart_command);
   });
 });
 
-describe("runtime settings", () => {
-  it("round-trips commands", () => {
-    const d = testDirectory("settings-test-");
-    const commands = [{ name: "context", description: "Context", argumentHint: "" }];
-    saveSettings(d, { commands });
-    expect(loadSettings(d).commands).toEqual(commands);
+describe("executable pins", () => {
+  it("allows omitting the table or supplying all three absolute paths", () => {
+    expect(config().runtime).toBeUndefined();
+    expect(config("[runtime]").runtime).toEqual({});
+    const runtime = Object.fromEntries(
+      ["node", "npm", "pi"].map((name) => [name, path.resolve(name)]),
+    );
+    expect(config({ runtime }).runtime).toEqual(runtime);
+  });
+
+  it.each([
+    ["secret", "Invalid runtime"],
+    [{ node: "bin/node" }, "runtime.node"],
+    [{ npm: 1 }, "runtime.npm"],
+    [{ pi: path.resolve("path/to/\npi") }, "runtime.pi"],
+    [{ node: path.resolve("node") }, "expected all three pins"],
+    [{ secret: "private value" }, "unsupported key"],
+  ])("rejects malformed pins in %j", (runtime, error) => {
+    expect(() => config({ runtime })).toThrow(error);
   });
 });
 
-describe("workspace housekeeping config", () => {
-  it("defaults archive_after_days to 14 and accepts an override (0 disables)", () => {
-    expect(loadConfig(dir).workspace.archive_after_days).toBe(14);
-    for (const days of [0, 30]) {
-      const base = writeConfig(`[workspace]\narchive_after_days = ${days}\n`);
-      expect(loadConfig(base).workspace.archive_after_days).toBe(days);
+describe("usage pricing config", () => {
+  const schedule = {
+    channel: "gateway",
+    effective: "2026-01-01",
+    input: 1,
+    cacheRead: 0.1,
+    cacheWrite: 0,
+    output: 5,
+  };
+  const receipt = {
+    source: "pi",
+    sessionId: "session",
+    id: "inference",
+    asOf: "2026-01-01",
+    usd: 0,
+  };
+
+  it("accepts both optional pricing tables", () => {
+    const pricing = { schedules: [schedule], receipts: [receipt] };
+    expect(loadConfig(writePricing(baseDir(), pricing)).usage.pricing).toEqual(pricing);
+  });
+
+  it.each([
+    ["usage:", { usage: "wrong" }],
+    ["usage.pricing:", { usage: { pricing: "wrong" } }],
+  ])("rejects invalid %s", (field, input) => expect(() => config(input)).toThrow(field));
+
+  it.each(["schedules", "receipts"])("rejects a non-array %s", (key) => {
+    expect(() => config({ usage: { pricing: { [key]: 1 } } })).toThrow(`usage.pricing.${key}:`);
+  });
+
+  it.each([
+    ["schedules", "channel", " "],
+    ["schedules", "model", 17],
+    ["schedules", "model", " "],
+    ["schedules", "effective", "2026-02-30"],
+    ["schedules", "input", -1],
+    ["schedules", "input", Infinity],
+    ["schedules", "output", undefined],
+    ["receipts", "source", "unexpected"],
+    ["receipts", "id", ""],
+    ["receipts", "sessionId", ""],
+    ["receipts", "asOf", "2026-1-1"],
+    ["receipts", "usd", -0.01],
+  ])("rejects %s.0.%s = %j", (table, key, value) => {
+    const row: Record<string, string | number> =
+      table === "schedules" ? { ...schedule } : { ...receipt };
+    if (value === undefined) delete row[key];
+    else row[key] = value;
+    const d = writePricing(baseDir(), { [table]: [row] });
+    expect(() => loadConfig(d)).toThrow(`${table}.0.${key}`);
+  });
+
+  it("prices each example rate identically from the full file or reusable EOF block", () => {
+    const example = fs.readFileSync(
+      path.resolve(__dirname, "../../../config.example.toml"),
+      "utf8",
+    );
+    const pricing = loadUsagePricing(configDir(example.slice(example.indexOf("[usage.pricing]"))));
+    expect(config(example).usage.pricing.schedules).toEqual(pricing.schedules);
+    const rows = [
+      ["carbon", "2026-12-01", 4, 0.2, 0, 20],
+      ["argon", "2026-12-01", 4, 0.2, 0, 20],
+      ["neon", "2026-01-01", 3, 0.15, 0, 15],
+      ["carbon", "2026-01-01", 2, 0.1, 0, 10],
+      ["argon", "2026-01-01", 2, 0.1, 0, 10],
+      ["hydrogen", "2026-01-01", 1.5, 0.075, 0, 7.5],
+    ] as const;
+    expect(pricing.schedules).toHaveLength(rows.length);
+    for (const [index, [name, asOf, ...rates]] of rows.entries()) {
+      const obs = {
+        ...usageObservation,
+        model: `gemini-4-${name}`,
+        timestamp: Date.parse(asOf),
+        channel: "antigravity-acp",
+        input: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        output: 0,
+      };
+      expect(pricing.schedules[index]).toMatchObject({
+        channel: obs.channel,
+        model: obs.model,
+        effective: asOf,
+      });
+      expect(
+        ["input", "cacheRead", "cacheWrite", "output"].map((key) =>
+          channelEstimate({ ...obs, [key]: 1_000_000 }, pricing),
+        ),
+      ).toEqual(rates.map((usd) => ({ kind: "channel-estimate", usd, asOf })));
     }
   });
 });
 
+it("round-trips the slash-command cache", () => {
+  const d = baseDir();
+  const commands = [{ name: "context", description: "Context", argumentHint: "" }];
+  saveCachedCommands(d, commands);
+  expect(loadCachedCommands(d)).toEqual(commands);
+});
+
+it.each([0, 30])("overrides archive_after_days with %d (0 disables)", (archive_after_days) => {
+  const workspace = { archive_after_days };
+  expect(config({ workspace }).workspace).toEqual(workspace);
+});
+
 describe("auth config", () => {
+  const auth = { username: "u", password: "p" };
+
   it("a complete [auth] enables login", () => {
-    const d = writeConfig(`[auth]\nusername = "u"\npassword = "p"\nsession_secret = "s"\n`);
-    expect(loadConfig(d).auth).toMatchObject({ username: "u", max_age_days: 30 });
+    expect(config({ auth: { ...auth, session_secret: "s" } }).auth).toMatchObject({
+      username: "u",
+      max_age_days: 30,
+    });
   });
 
   it("a half-filled [auth] is an error, not a server without login", () => {
-    const d = writeConfig(`[auth]\nusername = "u"\npassword = "p"\n`);
-    expect(() => loadConfig(d)).toThrow(/session_secret/);
-  });
-
-  it("no [auth] section means no login", () => {
-    expect(loadConfig(dir).auth).toBeNull();
+    expect(() => config({ auth })).toThrow(/session_secret/);
   });
 });

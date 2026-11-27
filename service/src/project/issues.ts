@@ -1,5 +1,7 @@
 import * as fs from "fs";
 import * as path from "path";
+import { writeAtomicText } from "../storage/atomic-write";
+import { ensurePrivateDir } from "../storage/layout";
 import TOML from "@iarna/toml";
 import { tomlString } from "./objectives";
 import { DirWatcher, filesSignature } from "./watch";
@@ -242,10 +244,8 @@ export class IssueStore {
   }
 
   private put(file: string, text: string): void {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, text);
-    fs.renameSync(tmp, file);
+    ensurePrivateDir(path.dirname(file), this.dir);
+    writeAtomicText(file, text);
   }
 
   private fileOf(id: string): string {

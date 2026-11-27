@@ -2,6 +2,14 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { hostPaths } from "../storage/host-paths";
+import {
+  yaatLayout,
+  ensurePrivateDir,
+  restrictPrivateFile,
+  restrictPiHome,
+} from "../storage/layout";
+import { writeAtomicJson } from "../storage/atomic-write";
 import type { SessionConfig } from "./types";
 import { PI_ACP_PACKAGE, preparePiAcpMapping } from "./pi-acp-auth";
 
@@ -595,7 +603,7 @@ function resolveLocalPiPackages(
 
 /** Resolve package sources to real, absolute local paths without dropping resource filters. */
 export function discoverLocalPiPackages(
-  sourceAgentDir: string = path.join(os.homedir(), ".pi", "agent"),
+  sourceAgentDir: string = hostPaths().piAgent,
   excludePackages?: readonly string[],
 ): LocalPiPackages {
   const entries = packageEntries(readSettings(sourceAgentDir)).filter((entry) =>
@@ -616,11 +624,6 @@ export function inspectRuntimePiPackages(
 
 function freshDirectory(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-}
-
-function writeJson(filePath: string, value: unknown): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
 }
 
 type PiAcpProfileState =
@@ -709,22 +712,14 @@ function preparePiAcpProfile(agentDir: string, profile?: SessionConfig["piAcp"])
   const runtimeUpdates = profile?.runtime_updates ?? "manual";
   if (settings.permissions === permissions && settings.runtimeUpdates === runtimeUpdates) return;
 
-  const directory = path.dirname(file);
-  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const temporary = fs.mkdtempSync(path.join(directory, ".profile-"));
-  try {
-    const staged = path.join(temporary, "config.json");
-    writeJson(staged, { ...settings, permissions, runtimeUpdates });
-    fs.renameSync(staged, file);
-  } finally {
-    fs.rmSync(temporary, { recursive: true, force: true });
-  }
+  ensurePrivateDir(path.dirname(file), agentDir);
+  writeAtomicJson(file, { ...settings, permissions, runtimeUpdates });
 }
 
 function copyCredential(source: string, destination: string): void {
-  fs.mkdirSync(path.dirname(destination), { recursive: true });
-  fs.copyFileSync(source, destination);
-  fs.chmodSync(destination, 0o600);
+  ensurePrivateDir(path.dirname(destination));
+  fs.copyFileSync(source, destination, fs.constants.COPYFILE_EXCL);
+  restrictPrivateFile(destination);
 }
 
 function linkIfPresent(source: string, destination: string): void {
@@ -755,15 +750,11 @@ export function prepareControlledPiAgentHome(
   if (options.mode === "runtime" && !options.dataDir) {
     throw new Error("dataDir is required for a runtime PI_CODING_AGENT_DIR");
   }
-  const defaultSource =
-    options.mode === "test-synthetic" ? undefined : path.join(os.homedir(), ".pi", "agent");
-  const piAgentDir =
-    options.mode === "runtime"
-      ? path.join(options.dataDir!, "pi-agent-home")
-      : freshDirectory("agent-team-pi-agent-home-");
-  fs.mkdirSync(piAgentDir, { recursive: true, mode: 0o700 });
-  if (!fs.lstatSync(piAgentDir).isDirectory())
-    throw new Error("Managed Pi agent home must be a directory, not a symlink");
+  const defaultSource = options.mode === "test-synthetic" ? undefined : hostPaths().piAgent;
+  const layout = options.mode === "runtime" ? yaatLayout(options.dataDir!) : undefined;
+  const piAgentDir = layout?.piHomeDir ?? freshDirectory("agent-team-pi-agent-home-");
+  ensurePrivateDir(piAgentDir, layout?.root);
+  restrictPiHome(piAgentDir);
 
   const sourceAgentDir = options.sourceAgentDir ?? defaultSource ?? piAgentDir;
   const synthetic = options.mode === "test-synthetic";
@@ -791,7 +782,7 @@ export function prepareControlledPiAgentHome(
   const authSource = path.join(sourceAgentDir, "auth.json");
   const authDestination = path.join(piAgentDir, "auth.json");
   if (options.mode === "test-synthetic") {
-    writeJson(authDestination, {});
+    writeAtomicJson(authDestination, {});
   } else if (options.mode === "test-copied-creds") {
     if (!fs.existsSync(authSource)) throw new Error(`Pi credentials not found: ${authSource}`);
     copyCredential(authSource, authDestination);
@@ -855,7 +846,7 @@ export function prepareControlledPiAgentHome(
     }
   }
   const settingsPath = path.join(piAgentDir, "settings.json");
-  writeJson(settingsPath, settings);
+  writeAtomicJson(settingsPath, settings);
 
   const env: Record<string, string> = { PI_CODING_AGENT_DIR: piAgentDir };
   if (options.offline !== false) env.PI_OFFLINE = "1";
@@ -863,10 +854,7 @@ export function prepareControlledPiAgentHome(
   if (options.mode === "test-synthetic") {
     geminiHome = prepareGeminiHome(undefined, false);
   } else if (options.mode === "test-copied-creds" && options.isolateGeminiHome) {
-    geminiHome = prepareGeminiHome(
-      options.sourceGeminiDir ?? path.join(os.homedir(), ".gemini"),
-      true,
-    );
+    geminiHome = prepareGeminiHome(options.sourceGeminiDir ?? hostPaths().gemini, true);
   }
   if (geminiHome) {
     env.GEMINI_HOME = geminiHome;

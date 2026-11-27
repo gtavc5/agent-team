@@ -1,18 +1,17 @@
-import { chmodSync, mkdirSync, readFileSync, readdirSync, unlinkSync } from "node:fs";
+import { readFileSync, readdirSync, unlinkSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { yaatLayout, ensurePrivateDir, openPrivateDatabase } from "../storage/layout";
 import { writeAtomicJson } from "../storage/atomic-write";
 import { join } from "node:path";
-import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
+import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import type { JourneyEvent, UsageObservation, UsagePrice } from "../../../shared/usage";
-import { entryPrice, readPrices, type Prices } from "./pricing";
+import { loadUsagePricing, type UsagePricingConfig } from "../config/config";
+import { channelEstimate } from "./pricing";
 
 export function withLedger<T>(baseDir: string, work: (db: DatabaseSync) => T): T {
-  const dir = join(baseDir, ".agent-team");
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const file = join(dir, "usage.sqlite");
-  const db = new DatabaseSync(file);
+  const { root, usageFile } = yaatLayout(baseDir);
+  const db = openPrivateDatabase(usageFile, undefined, root);
   try {
-    chmodSync(file, 0o600);
     db.exec("PRAGMA busy_timeout=50");
     if (schemaVersion(db) < 2) migrate(db);
     return work(db);
@@ -59,19 +58,30 @@ function migrate(db: DatabaseSync): void {
   db.exec("COMMIT");
 }
 
-export function insertObservation(db: DatabaseSync, obs: UsageObservation, prices: Prices): void {
+export function insertObservation(
+  db: DatabaseSync,
+  obs: UsageObservation,
+  prices: UsagePricingConfig,
+): void {
   if (
     ![obs.input, obs.cacheRead, obs.cacheWrite, obs.output].every(
       (n) => Number.isSafeInteger(n) && n >= 0,
     )
   )
     return;
-  insertLive(db, { ...obs, price: entryPrice(obs, prices) });
+  const price = channelEstimate(obs, prices);
+  insertLive(db, price ? { ...obs, price } : obs);
 }
 
 /** An unavailable observer must not interrupt a running assistant turn. */
 export function recordUsage(baseDir: string, obs: UsageObservation): void {
-  storeLive(baseDir, { ...obs, price: entryPrice(obs, readPrices(baseDir)) });
+  try {
+    const price = channelEstimate(obs, () => loadUsagePricing(baseDir));
+    if (price) obs = { ...obs, price };
+  } catch {
+    // An invalid on-disk config must not lose live counts; a later sync can price them.
+  }
+  storeLive(baseDir, obs);
 }
 
 export function recordJourney(baseDir: string, event: JourneyEvent): void {
@@ -101,7 +111,9 @@ function storeLive(baseDir: string, fact: Fact) {
     withLedger(baseDir, (db) => insertLive(db, fact));
   } catch {
     try {
-      writeAtomicJson(join(baseDir, ".agent-team", "usage-pending", `${randomUUID()}.json`), fact);
+      const { root, usagePendingDir } = yaatLayout(baseDir);
+      ensurePrivateDir(usagePendingDir, root);
+      writeAtomicJson(join(usagePendingDir, `${randomUUID()}.json`), fact);
     } catch {
       console.warn("[usage] Could not persist native fact or its recovery record");
     }
@@ -109,7 +121,7 @@ function storeLive(baseDir: string, fact: Fact) {
 }
 
 function recover(baseDir: string, db: DatabaseSync) {
-  const dir = join(baseDir, ".agent-team", "usage-pending");
+  const dir = yaatLayout(baseDir).usagePendingDir;
   let names: string[];
   try {
     names = readdirSync(dir);
@@ -127,11 +139,26 @@ function recover(baseDir: string, db: DatabaseSync) {
   }
 }
 
-/** Collector maintenance: replay pending writes and reconcile the configured receipts. */
-export function maintainUsageLedger(baseDir: string): void {
-  const prices = readPrices(baseDir);
+function priceUnpriced(db: DatabaseSync, prices: UsagePricingConfig): void {
+  if (!prices.schedules.length) return;
+  db.function("usage_channel_estimate", { deterministic: true }, (fact) => {
+    const price = channelEstimate(JSON.parse(String(fact)) as UsageObservation, prices);
+    return price ? JSON.stringify(price) : null;
+  });
+  db.exec(`WITH estimates AS MATERIALIZED (
+      SELECT rowid, usage_channel_estimate(fact) AS price FROM observations
+      WHERE timestamp IS NOT NULL AND json_extract(fact,'$.channel') IS NOT NULL
+        AND json_extract(fact,'$.price.kind')='unpriced'
+    )
+    UPDATE observations SET fact=json_set(fact,'$.price',json(estimates.price))
+    FROM estimates WHERE observations.rowid=estimates.rowid AND estimates.price IS NOT NULL`);
+}
+
+/** Collector maintenance: replay pending writes, fill missing estimates and reconcile receipts. */
+export function maintainUsageLedger(baseDir: string, prices = loadUsagePricing(baseDir)): void {
   withLedger(baseDir, (db) => {
     recover(baseDir, db);
+    priceUnpriced(db, prices);
     if (!prices.receipts.length) return;
     const reconcile = db.prepare(`INSERT INTO receipts VALUES(?,?,?,?,?)
       ON CONFLICT(source,session,id) DO UPDATE SET dated=excluded.dated,usd=excluded.usd

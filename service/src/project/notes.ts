@@ -1,6 +1,7 @@
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
+import { ensurePrivateDir } from "../storage/layout";
 import { writeAtomicText } from "../storage/atomic-write";
 
 export const NOTE_SLUG_PATTERN =
@@ -60,7 +61,7 @@ function resolveNotesDir(notesDir: string, create: boolean): string | null {
   } catch (error) {
     if (!missingPath(error)) throw error;
     if (!create) return null;
-    fs.mkdirSync(notesDir, { recursive: true });
+    ensurePrivateDir(notesDir);
     linkStat = fs.lstatSync(notesDir);
   }
   if (linkStat.isSymbolicLink()) {

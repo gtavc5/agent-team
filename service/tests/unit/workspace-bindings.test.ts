@@ -21,7 +21,7 @@ it("links previously imported Pi facts to a managed directory only after native 
   const mismatch = randomUUID();
   const ambiguous = randomUUID();
   function writePi(folder: string, fileId: string, headerId = fileId) {
-    const dir = join(base, "pi-sessions", folder);
+    const dir = join(base, "logs", "pi-sessions", folder);
     mkdirSync(dir, { recursive: true });
     writeFileSync(
       join(dir, `sample_${fileId}.jsonl`),
@@ -47,7 +47,7 @@ it("backfills only exact Codex session IDs from indexed YAAT workspace metadata"
   const unrelated = randomUUID();
   const ambiguous = randomUUID();
   const wrongBackend = randomUUID();
-  const folder = join(base, ".agent-team", "cache", "workspaces");
+  const folder = join(base, "cache", "workspaces");
   mkdirSync(folder, { recursive: true });
   saveIndex(base, ["ws-owner", "ws-other", "ws-missing"]);
   function save(id: string, agents: { sessionId: string; backend: string }[]) {

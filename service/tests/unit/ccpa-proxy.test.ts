@@ -52,7 +52,7 @@ async function setup(
       headers: { authorization: "Bearer secret-auth", cookie: "secret-cookie" },
       body,
     });
-  return { proxy, post, close, log: path.join(baseDir, ".agent-team/ccpa-proxy-metrics.jsonl") };
+  return { proxy, post, close, log: path.join(baseDir, "logs/ccpa-proxy-metrics.jsonl") };
 }
 
 async function readBody(message: http.IncomingMessage) {

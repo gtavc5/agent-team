@@ -790,7 +790,7 @@ async function runDeterministicPiScenario() {
       (f) =>
         f.project?.id === plainProject.id && f.project.objectives[0]?.tasks[0]?.state === "review",
     );
-    const directory = path.join(data, ".agent-team", "projects", plainProject.id);
+    const directory = path.join(data, "projects", plainProject.id);
     const inbox = path.join(directory, "inbox.json");
     await vi.waitFor(() => {
       const journal = new ReportJournalStore().load(directory);

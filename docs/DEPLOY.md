@@ -29,6 +29,30 @@ Verify the server is serving on `http://127.0.0.1:9800`:
 
 Run installation from a shell where your preferred Node 26+ and Pi are available. Service startup and deferred deploy use the instance's verified executables without loading a login shell. After removing or moving a pinned installation, run the installer again with the intended toolchain. Python/pip and OpenSSL are not server prerequisites; Node crypto can generate login secrets.
 
+### Migrate an existing instance
+
+The private layout is a breaking change. Use a maintenance window, not deferred deployment. Drain sessions, stop the target service, and ensure no foreground server or deployment controller uses the same data. Back up the **stopped** instance, checkout release control and previous installation together. Release rollback alone cannot undo a storage migration.
+
+From the updated checkout, inspect the plan first. The one-shot utility runs on Node.js 26+ before the launcher loads runtime pins. It uses the checkout's pinned TOML parser and schema dependencies, not Python or a built server bundle. If dependencies are absent, prepare them in the updated checkout with `npm ci` using Node.js 26+ before the maintenance window; the migration itself installs nothing. For a previously installed service with the default data directory:
+
+```sh
+./scripts/yaat-service.sh migrate-layout --check --base-dir "$HOME/.yaat" --repo-dir "$PWD"
+./scripts/yaat-service.sh migrate-layout --apply --base-dir "$HOME/.yaat" --repo-dir "$PWD"
+```
+
+For an old foreground instance stored in the checkout, use `--base-dir "$PWD/.yaat" --repo-dir "$PWD"` with both commands. Resolve reported conflicts from backup; never merge databases or discard an active transaction. The migration checkpoints SQLite, moves the ledgers and keys, updates Pi resume paths, and folds pricing and executable pins into TOML. Running it again is safe. An unfinished `transaction.json` blocks migration. Old `gen-*` directories are **preserved**, but their `current` and `previous` pointers are disarmed: **never launch or relink an old bundle against migrated data**. The launcher requires a bundle built for the current layout. While still stopped, install any changed dependencies and build in the installed checkout:
+
+```sh
+npm run build
+./scripts/yaat-service.sh doctor --json
+./scripts/yaat-service.sh start
+./scripts/yaat-service.sh health --wait 15
+```
+
+Verify a known project, transcript, Pi session resume path and usage totals, and check that the original Web Push public key and subscriptions survived. The next staged job snapshots the freshly built `dist/` as its compatible rollback generation. To return to the old layout, restore the stopped backup **and** the matching release.
+
+**Archive cleanup is separate from migration.** Keep the old generations and offline backup until verification and a compatible staged cutover both succeed. `deploy-gc` protects the generations named by `pre-layout-current` and `pre-layout-previous`. Before releasing an archival pointer or manually removing its generation, verify its exact directory in `<installed-checkout>/.yaat/releases/`, check the live process path, current and previous targets, transaction journal and unfinished jobs. If an active pointer, process or unfinished job references it, or recovery is unresolved, keep it. Otherwise remove only the verified archival pointer, then use `deploy-gc` for eligible completed jobs. Remove an unowned, inactive generation only by its verified individual path, never the entire releases directory.
+
 ### Diagnose a new installation
 
 Open **# → Service diagnostics** in the sidebar for the running service's effective settings and last model probe; `?debug=1` opens that debug toolbar on load. Offline, unhealthy, or degraded installations show an indicator dot on **#** while collapsed and on **Service diagnostics** when expanded. `GET /api/diagnostics` exposes the same report as JSON to an agent, with the panel's normal authentication. Each issue gives a stage, stable code, effective value/source, affected capability, and next step. Proxy values are not printed.
@@ -48,7 +72,7 @@ YAAT does not install a missing ACP runtime on startup, first prompt, or quota r
 
 Catalog probes use Pi's offline mode. If ACP is loaded but its runtime is missing, normal Pi sessions also skip online background model refresh: the provider can otherwise start its installer while refreshing the catalog, even for a non-ACP session. Other providers can still serve prompts. Once a runtime exists, a new session uses the configured online/offline policy; `automatic` explicitly permits managed-runtime updates.
 
-YAAT manages `permissions` and `runtimeUpdates` in its own `pi-agent-home/antigravity-acp-provider/config.json`, not the host profile. Defaults are `yolo` (commands and edits without confirmation) and `manual` (no automatic runtime upgrades). To request confirmation, set `[pi.acp].permissions = "default"`. With a custom runtime, diagnostics report enforcement as **unverified**. Configure outbound proxies in `[server.proxy]`; see `config.example.toml`. Restart the service after changing these ACP or proxy settings.
+YAAT manages `permissions` and `runtimeUpdates` in its own `state/pi-home/antigravity-acp-provider/config.json`, not the host profile. Defaults are `yolo` (commands and edits without confirmation) and `manual` (no automatic runtime upgrades). To request confirmation, set `[pi.acp].permissions = "default"`. With a custom runtime, diagnostics report enforcement as **unverified**. Configure outbound proxies in `[server.proxy]`; see `config.example.toml`. Restart the service after changing these ACP or proxy settings.
 
 For Google OAuth, run `/login antigravity-acp` in standalone host Pi as the service user, then start a new YAAT Pi session. YAAT links only `antigravity-acp-provider/gemini` from the host Pi profile when the managed path is absent or an empty directory. An existing link to the host stays in place; re-login updates are available without redeploying. Without a host directory, YAAT leaves an existing local directory alone. If separate directories exist and the managed one is nonempty, YAAT disables ACP for the new session without modifying either store, even if their files look identical or the managed store contains only runtime subdirectories. Stop sessions using the managed copy, choose the login to keep, and move the managed `gemini` aside before trying again. Diagnostics show both paths and the next step. The ACP profile and `sessions.json` remain managed by YAAT.
 
@@ -63,15 +87,15 @@ node dist/ccpa-proxy.js --port 18080 --base-dir ./proxy-state
 
 Run the printed `export AGY_ACP_CCPA_BASE_URL=http://127.0.0.1:<port>` in the terminal that launches `pi`. If that terminal uses an HTTP proxy, include `127.0.0.1,localhost` in `NO_PROXY` and `no_proxy`. `GET /__health` shows local request statistics. YAAT starts its own loopback proxy by default and supplies its URL to Pi unless the child environment already sets `AGY_ACP_CCPA_BASE_URL`; use `[pi.acp.proxy].enabled = false` to disable it. The proxy connects directly to the configured upstream origin, so a system tunnel works but environment HTTP forward proxies are not used for that leg.
 
-Omit `--port` (or use `0`) to select an available port. `--upstream-url` overrides the default upstream. If `--base-dir` is omitted, the proxy uses `AGENT_TEAM_BASE_DIR` or the current working directory. Stop it with Ctrl-C or `SIGTERM` to flush queued metrics. The bundled CLI only needs Node.js at runtime and does not start the YAAT panel.
+Omit `--port` (or use `0`) to select an available port. `--upstream-url` overrides the default upstream. If `--base-dir` is omitted, the proxy uses `AGENT_TEAM_BASE_DIR` or `.yaat` in the current working directory. Stop it with Ctrl-C or `SIGTERM` to flush queued metrics. The bundled CLI only needs Node.js at runtime and does not start the YAAT panel.
 
-Use a separate base directory per proxy instance. Request metrics are appended to `.agent-team/ccpa-proxy-metrics.jsonl` under that directory, with one rotated `.1` file (8 MiB per file). On Unix, the files use mode `0600`. On Windows, restrict access through the base directory's access control list (ACL). Logging is best effort: rows can be dropped when the write queue fills or disk writes fail. Health request statistics summarize the latest 1,024 requests in memory, independent of the log.
+Use a separate base directory per proxy instance. Request metrics are appended to `logs/ccpa-proxy-metrics.jsonl` under that directory, with one rotated `.1` file (8 MiB per file). On Unix, the files use mode `0600`. On Windows, restrict access through the base directory's access control list (ACL). Logging is best effort: rows can be dropped when the write queue fills or disk writes fail. Health request statistics summarize the latest 1,024 requests in memory, independent of the log.
 
 ---
 
 ## Configuration (`config.toml`)
 
-By default `yaat-service.sh` stores runtime state, logs, and `config.toml` under `~/.yaat` (`AGENT_TEAM_BASE_DIR`). Running `node dist/server.js` directly without `AGENT_TEAM_BASE_DIR` uses the current working directory instead. Release generations are checkout-local, not stored under the instance base.
+By default `yaat-service.sh` stores runtime state, logs, and `config.toml` under `~/.yaat` (`AGENT_TEAM_BASE_DIR`). Running `node dist/server.js` directly without `AGENT_TEAM_BASE_DIR` uses `.yaat` in the current working directory. An explicit base is the instance directory itself. `[runtime]` in `config.toml` records the launcher's Node, npm and Pi pins; `[[usage.pricing.schedules]]` and `[[usage.pricing.receipts]]` configure the ledger. Release generations are checkout-local, not stored under the instance base.
 
 Common `init-config` flags (run automatically by `install` if `config.toml` does not exist):
 
@@ -131,11 +155,11 @@ printf 'Deploy job ID: '; read -r id
 ./scripts/yaat-service.sh health
 ```
 
-Pass the installed `--base-dir`, `--label`, and `--port` when they are not inherited. On Linux, `systemd-run --user` starts a separate controller. On macOS, `launchctl bootstrap` starts a one-shot LaunchAgent in the same GUI domain but with its own label and process group. Restarting the server therefore does not kill the controller. On macOS its build output and errors go to the private (0600) `.agent-team/releases/jobs/<id>/controller.log` in the installed checkout; on Linux they go to the transient service journal. On both platforms, the command returns the job ID before building. If you schedule from a session, finish your turn rather than polling in it. Your own active turn, background runs, queued work, and scheduled retries prevent cutover. Timeout includes the build and idle wait. Timeout and cancellation before commit do not change either live release pointer or restart the service.
+Pass the installed `--base-dir`, `--label`, and `--port` when they are not inherited. On Linux, `systemd-run --user` starts a separate controller. On macOS, `launchctl bootstrap` starts a one-shot LaunchAgent in the same GUI domain but with its own label and process group. Restarting the server therefore does not kill the controller. On macOS its build output and errors go to the private (0600) `logs/deploy/<id>.log` in the instance directory; on Linux they go to the transient service journal. On both platforms, the command returns the job ID before building. If you schedule from a session, finish your turn rather than polling in it. Your own active turn, background runs, queued work, and scheduled retries prevent cutover. Timeout includes the build and idle wait. Timeout and cancellation before commit do not change either live release pointer or restart the service.
 
-The job builds into `.agent-team/releases/<generation>` using the installed runtime pins. Before it waits for idle or seals admission, it runs the built candidate's offline `doctor` with writes, network and subprocesses disabled. A startup blocker or a doctor failure stops the job before cutover; optional ACP warnings do not. The first staged deploy snapshots the legacy `dist/` as its rollback generation. Do not edit staged releases or change shared `node_modules` while deploying. The running launcher resolves `current` once, so an old process never loads assets from the replacement. After sealing admission, the controller records the prior generation, switches the symlink atomically, and verifies the new process identity and public static assets. If verification fails, it restores and verifies the prior generation. This rolls back release files, not application data; use maintenance for incompatible data or dependency changes.
+The job builds into `.yaat/releases/<generation>` using the installed runtime pins. Before it waits for idle or seals admission, it runs the built candidate's offline `doctor` with writes, network and subprocesses disabled. A startup blocker or a doctor failure stops the job before cutover; optional ACP warnings do not. The first staged deploy snapshots the legacy `dist/` as its rollback generation. Do not edit staged releases or change shared `node_modules` while deploying. The running launcher resolves `current` once, so an old process never loads assets from the replacement. After sealing admission, the controller records the prior generation, switches the symlink atomically, and verifies the new process identity and public static assets. If verification fails, it restores and verifies the prior generation. This rolls back release files, not application data; use maintenance for incompatible data or dependency changes.
 
-`deploy-status` shows the job phase, the candidate's `preflight` result (including optional ACP auth warnings and unverified remote authorization), and aggregate activity blockers while waiting. To cancel before cutover, run `./scripts/yaat-service.sh deploy-cancel "$id"` and confirm the terminal phase with `deploy-status`. Job state and the rollback journal are under `.agent-team/releases/`. If `recoveryRequired` is true, inspect `transaction.json`, `current`, and the target unit before taking manual action. A boot from an unfinished transaction does not admit work; clear the journal only after you verify the intended release and unit are healthy. No staged release is automatically deleted.
+`deploy-status` shows the job phase, the candidate's `preflight` result (including optional ACP auth warnings and unverified remote authorization), and aggregate activity blockers while waiting. To cancel before cutover, run `./scripts/yaat-service.sh deploy-cancel "$id"` and confirm the terminal phase with `deploy-status`. Job state and the rollback journal are under `.yaat/releases/`. If `recoveryRequired` is true, inspect `transaction.json`, `current`, and the target unit before taking manual action. A boot from an unfinished transaction does not admit work; clear the journal only after you verify the intended release and unit are healthy. No staged release is automatically deleted.
 
 Run `./scripts/yaat-service.sh deploy-gc` in the installed checkout to prune staging jobs finished at least a day ago and their unused generations. It keeps the current and rollback generations, any generation still used by a running process, and unfinished jobs. An unresolved cutover blocks pruning.
 
@@ -145,12 +169,13 @@ Custom supervisors and Linux without a systemd user bus do not support `--when-i
 
 ## Running a Dev Instance
 
-Use a separate development checkout with dependencies installed and `npm run build` complete. Run a second instance on another port and a fresh base directory so it never touches production `.agent-team/` state:
+Use a separate development checkout with dependencies installed and `npm run build` complete. Run a second instance on another port and a fresh base directory so it never touches the production instance:
 
 ```bash
-npm run demo -- "$PWD/.agent-team/dev"
-./scripts/yaat-service.sh init-config --base-dir "$PWD/.agent-team/dev" --no-auth
-AGENT_TEAM_HOST=127.0.0.1 AGENT_TEAM_PORT=9801 AGENT_TEAM_BASE_DIR="$PWD/.agent-team/dev" node dist/server.js
+demo_dir="$(mktemp -d)"
+npm run demo -- "$demo_dir"
+./scripts/yaat-service.sh init-config --base-dir "$demo_dir" --no-auth
+AGENT_TEAM_HOST=127.0.0.1 AGENT_TEAM_PORT=9801 AGENT_TEAM_BASE_DIR="$demo_dir" node dist/server.js
 ```
 
 To register a separate background service for dev, pass distinct `--label`, `--port`, and `--base-dir` flags to `yaat-service.sh install`.
@@ -161,6 +186,7 @@ To register a separate background service for dev, pass distinct `--label`, `--p
 
 | Command                                       | Purpose                                                                                                   |
 | --------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `migrate-layout [--check\|--apply]`           | Inspect or migrate a stopped instance before startup; accepts `--base-dir` and `--repo-dir`               |
 | `install-deps`                                | Install checkout dependencies with the selected Node and npm                                              |
 | `init-config`                                 | Create base dir (`700`) and `config.toml` (`600`); keeps existing unless `--force`                        |
 | `install`                                     | Init config if missing, `npm run build` (unless `--no-build`), write & load service (unless `--no-start`) |

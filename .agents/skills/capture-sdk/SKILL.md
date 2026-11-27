@@ -53,11 +53,11 @@ npm run capture -- pi compaction-and-retry
 npm run capture -- pi retry-failed
 
 # Passive anonymized get_messages excerpt from an existing Pi v3 session transcript:
-npm run --silent capture -- pi extract ~/.yaat/pi-sessions/<ws>/<file>.jsonl <1-based-line>
+npm run --silent capture -- pi extract ~/.yaat/logs/pi-sessions/<ws>/<file>.jsonl <1-based-line>
 npm run summarize -- service/tests/snap/pi/basic-turn.jsonl   # Pi RPC commands and events
 ```
 
-- **Do not reconstruct RPC deltas** from `~/.yaat/.agent-team/logs/*/stream.jsonl` (Workspace projections) or Pi v3 transcripts (final messages only). Use live `pi --mode rpc`, offline `pi scenario`, or `pi extract` (which restores the redacted entry inside a credential-free offline Pi to serialize its true `get_messages` RPC shape).
+- **Do not reconstruct RPC deltas** from `~/.yaat/logs/workspaces/*/stream.jsonl` (Workspace projections) or Pi v3 transcripts (final messages only). Use live `pi --mode rpc`, offline `pi scenario`, or `pi extract` (which restores the redacted entry inside a credential-free offline Pi to serialize its true `get_messages` RPC shape).
 - Inspect every changed `.jsonl` (including object keys) before committing; run `snap.test.ts`, `broadcast.test.ts`, and `sentinel.test.ts`.
 
 ## Workflow for a stream bug

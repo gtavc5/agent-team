@@ -1,12 +1,38 @@
 import * as fs from "node:fs";
-import * as path from "node:path";
+import {
+  assertCurrentLayout,
+  assertDeploySocketPath,
+  LegacyLayoutError,
+  yaatLayout,
+} from "../storage/layout";
 import { loadConfig } from "./config";
 import { runtimeReport, serviceReport, type RuntimeReport } from "./diagnostics";
 import { RuntimeConfigError } from "./runtime";
 
 // Inspect candidate inputs, not a running Server or scratch backend. Even an
 // offline Pi extension or Codex process can write to the real user's home.
-export function doctor(baseDir: string): { report: RuntimeReport; ok: boolean } {
+export function doctor(
+  baseDir: string,
+  layoutContext: Parameters<typeof assertCurrentLayout>[1] = {},
+): { report: RuntimeReport; ok: boolean } {
+  const layout = yaatLayout(baseDir);
+  try {
+    assertCurrentLayout(baseDir, layoutContext);
+    if (layoutContext.installedRepoDir) assertDeploySocketPath(layout.deploySocketFile);
+  } catch (error) {
+    const report = runtimeReport(baseDir);
+    const legacy = error instanceof LegacyLayoutError;
+    report.facts.startup = { value: "blocked", source: "storage layout check" };
+    report.issues.push({
+      stage: "startup",
+      code: legacy ? "LEGACY_LAYOUT" : "STORAGE_LAYOUT_UNAVAILABLE",
+      source: legacy ? error.artifact : layout.root,
+      value: error instanceof Error ? error.message : String(error),
+      impact: "Startup blocker: the service cannot start with this storage layout.",
+      nextStep: legacy ? `Run ${error.command}.` : "Check the instance path and its permissions.",
+    });
+    return { report, ok: false };
+  }
   let config;
   try {
     config = loadConfig(baseDir);
@@ -54,11 +80,16 @@ export function doctor(baseDir: string): { report: RuntimeReport; ok: boolean } 
       "Select a supported Node.js runtime.",
     );
 
-  const uploads = path.resolve(baseDir, "uploads");
+  const uploads = layout.uploadsDir;
   try {
-    const exists = fs.lstatSync(uploads, { throwIfNoEntry: false });
-    if (exists && !fs.statSync(uploads).isDirectory()) throw new Error("not a directory");
-    fs.accessSync(exists ? uploads : baseDir, fs.constants.W_OK | fs.constants.X_OK);
+    let parent = layout.root;
+    for (const dir of [layout.root, layout.stateDir, uploads]) {
+      const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
+      if (!stat) break;
+      if (!stat.isDirectory()) throw new Error("not a directory");
+      parent = dir;
+    }
+    fs.accessSync(parent, fs.constants.W_OK | fs.constants.X_OK);
   } catch {
     blocker(
       "UPLOADS_UNAVAILABLE",
@@ -68,9 +99,11 @@ export function doctor(baseDir: string): { report: RuntimeReport; ok: boolean } 
     );
   }
 
-  const projects = path.resolve(baseDir, ".agent-team", "projects");
+  const projects = layout.projectsDir;
   try {
-    if (fs.statSync(projects, { throwIfNoEntry: false })) fs.readdirSync(projects);
+    const stat = fs.lstatSync(projects, { throwIfNoEntry: false });
+    if (stat && !stat.isDirectory()) throw new Error("not a directory");
+    if (stat) fs.readdirSync(projects);
   } catch {
     blocker(
       "PROJECTS_UNREADABLE",

@@ -1,6 +1,6 @@
 # Usage observations
 
-YAAT stores token counts under `<data directory>/.agent-team/usage.sqlite`. No pricing configuration is required. Missing prices are unknown, not zero. A model catalog amount is an API equivalent, not a subscription charge. Overview is the default view and never downloads individual observations. Records is a secondary audit view of the same ledger, not a per-session execution timeline. A dated observation remains available there even if its session is deleted, or its workspace link or usage details are incomplete.
+YAAT stores token counts under `<yaat-dir>/state/usage.sqlite`. No pricing configuration is required. Missing prices are unknown, not zero. A model catalog amount is an API equivalent, not a subscription charge. Overview is the default view and never downloads individual observations. Records is a secondary audit view of the same ledger, not a per-session execution timeline. A dated observation remains available there even if its session is deleted, or its workspace link or usage details are incomplete.
 
 - `GET /api/usage/overview` returns token and price totals for **one reporting unit**, hourly or daily UTC token composition, and the six highest-volume model families and panel sessions (workspaces). Both rankings include observation counts, total tokens, and cache-read and prompt tokens. Explicit workspace ownership wins; otherwise only a unique native binding can attribute a fact to a panel session. Unknown ownership is excluded from the session ranking, not from overall totals. The `trend` gives token categories, prompt tokens, and the ranked families' tokens per bucket, with unranked families grouped as `other`. Model ranking combines trailing reasoning-effort variants (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`, case-insensitive) before choosing the top six; Records retains raw model IDs. Cache writes are counted separately from ordinary input; all prices remain separated by basis.
 - `GET /api/usage/journey` serves the Records view with newest-first observations and events. The response includes `total`, `page`, `pageSize` (30), `rows`, and `nextCursor`. Send a 1-indexed `page` to jump, or send the returned `nextCursor` to continue (not both). Preserve the same filters and exclusive `until` across pages. Empty results report page 1. Late imports can change a previously requested page. Events have no reporting unit. Session, workspace, source, turn and date filters apply to events; model and channel filters select observations only.
@@ -13,30 +13,30 @@ YAAT stores token counts under `<data directory>/.agent-team/usage.sqlite`. No p
 
 Prompt tokens include ordinary input and cache reads and writes. A prompt delta compares adjacent eligible model steps in the same native session. Compaction, a model change, or a gap breaks the comparison. Missing counts, times and deltas are absent from the contract and display as `—`; a measured zero remains zero. Lifecycle timestamps describe when the server observed backend events, not provider execution or billing latency.
 
-For a channel with a known price list, place an optional `usage-pricing.json` in the YAAT data directory. Use the exact channel identifier supplied by the backend. Rates are USD per million tokens; effective dates are UTC. A rate applies when YAAT first records a matching observation at or after that date. Add a new dated schedule for a rate change. Do not infer a private channel from a model name. The newest applicable schedule wins.
+### Pricing configuration
 
-```json
-{
-  "schedules": [
-    {
-      "channel": "example-gateway",
-      "effective": "2026-01-01",
-      "input": 2,
-      "cacheRead": 0.2,
-      "cacheWrite": 2,
-      "output": 8
-    }
-  ],
-  "receipts": [
-    {
-      "source": "pi",
-      "sessionId": "example-session",
-      "id": "example-inference",
-      "asOf": "2026-02-01",
-      "usd": 0.023
-    }
-  ]
-}
+Configure schedules and receipts under `[usage.pricing]` in the instance's `config.toml` (`~/.yaat/config.toml` in service mode, `.yaat/config.toml` in a foreground checkout). Use the exact channel identifier supplied by the backend; a model name alone does not establish the channel. A schedule with `model` matches the exact model family, ignoring case and one trailing effort suffix (`-minimal`, `-low`, `-medium`, `-high`, `-xhigh`, `-max`). A schedule without `model` is a channel-wide fallback. YAAT chooses the newest model schedule effective on the observation's UTC date, or the newest applicable fallback if there is no applicable model schedule.
+
+Rates are USD per million tokens. Add a new schedule with a quoted `YYYY-MM-DD` effective date for a rate change. On sync, applicable schedules also price previously unpriced observations. Existing channel estimates, provider-reported amounts, and catalog API equivalents are not recalculated by schedules.
+
+```toml
+[usage.pricing]
+
+[[usage.pricing.schedules]]
+channel = "example-gateway"
+model = "example-model"
+effective = "2026-01-01"
+input = 2
+cacheRead = 0.2
+cacheWrite = 2
+output = 8
+
+[[usage.pricing.receipts]]
+source = "pi"
+sessionId = "example-session"
+id = "example-inference"
+asOf = "2026-02-01"
+usd = 0.023
 ```
 
 Supply a receipt only when the amount can be reconciled to the exact observation identity. The latest dated receipt replaces the estimate in the dashboard and remains available after restart. It does not add tokens or create another request. The original estimate remains stored with the observation. Output tokens already include any backend-reported reasoning subset. Prompt tokens are ordinary input plus cache reads plus cache writes.

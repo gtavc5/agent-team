@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -24,7 +24,7 @@ let store: TelemetryStore | undefined;
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "yaat-telemetry-"));
-  file = join(dir, "telemetry.db");
+  file = join(dir, "state", "telemetry.db");
 });
 afterEach(async () => {
   try {
@@ -56,7 +56,10 @@ async function start(enabled: boolean) {
   };
 }
 
-const files = () => readdirSync(dir).filter((name) => name.startsWith("telemetry.db"));
+const files = () =>
+  (existsSync(join(dir, "state")) ? readdirSync(join(dir, "state")) : []).filter((name) =>
+    name.startsWith("telemetry.db"),
+  );
 
 describe("server telemetry", () => {
   it("ignores requests without creating database files when disabled", async () => {
@@ -171,6 +174,11 @@ describe("server telemetry", () => {
     const step = event(Date.now());
     expect((await api.post({ tab_run_id: run, events: [step] })).status).toBe(204);
     expect(existsSync(`${file}-wal`)).toBe(true);
+    if (process.platform !== "win32") {
+      for (const entry of [file, `${file}-wal`, `${file}-shm`]) {
+        expect(statSync(entry).mode & 0o777).toBe(0o600);
+      }
+    }
     await server!.close();
     expect(files()).toEqual(["telemetry.db"]);
     store = new TelemetryStore(dir, { enabled: true, retention_days: 30 });

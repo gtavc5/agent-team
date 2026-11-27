@@ -1,5 +1,5 @@
 // Seed a dev instance with a remote-free Git clone, worktrees, transcripts and a board.
-// No sessions start. Usage: npm run demo -- .agent-team/dev-9801
+// No sessions start. Usage: npm run demo -- .yaat/dev-9801
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -8,6 +8,7 @@ import { ProjectStore } from "../service/src/project/store";
 import { ObjectiveStore, type Objective } from "../service/src/project/objectives";
 import { IssueStore, type Issue, type IssueModule } from "../service/src/project/issues";
 import { writeNote } from "../service/src/project/notes";
+import { assertCurrentLayout, yaatLayout, ensurePrivateDir } from "../service/src/storage/layout";
 import { saveIndex } from "../service/src/workspace/state";
 import { LEAD_MODEL } from "../service/src/project/manager";
 import { backendForModel, defaultEffortForModel } from "../service/src/config/presets";
@@ -70,27 +71,38 @@ export interface SeedDemoResult {
 }
 
 export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDemoResult {
-  const base = path.resolve(baseDir);
-  const inRepo = path.relative(ROOT, base);
+  const {
+    root: base,
+    configFile,
+    projectsDir,
+    cacheDir,
+    stateDir,
+    logsDir,
+    runDir,
+  } = yaatLayout(baseDir);
   if (path.basename(base) === ".agent-team") {
-    throw new Error(`${base} is a data dir; pass the dir that holds it (AGENT_TEAM_BASE_DIR)`);
+    throw new Error(`${base} is a legacy data directory; seed a new instance instead`);
   }
-  // The production data lives in the repository root; a clone elsewhere in
-  // the working tree would show up as untracked files.
+  const inRepo = path.relative(ROOT, base);
   if (
-    !inRepo.startsWith("..") &&
+    inRepo !== ".." &&
+    !inRepo.startsWith(`..${path.sep}`) &&
     !path.isAbsolute(inRepo) &&
-    !inRepo.startsWith(`.agent-team${path.sep}`)
+    !inRepo.startsWith(`.yaat${path.sep}`)
   ) {
-    throw new Error(`${base} is in the repository; use a dir under .agent-team/ or outside it`);
+    throw new Error(`${base} is in the repository; use a dir under .yaat/ or outside it`);
   }
-  for (const taken of [".agent-team", "demo"]) {
-    if (fs.existsSync(path.join(base, taken))) {
-      throw new Error(`${base} already has ${taken}/; seed an empty dir`);
+  assertCurrentLayout(base);
+  const config = fs.lstatSync(configFile, { throwIfNoEntry: false });
+  if (config && !config.isFile()) throw new Error(`${configFile} must be a regular file`);
+  const demo = path.join(base, "demo");
+  const seedDirs = [demo, projectsDir, cacheDir];
+  for (const taken of [...seedDirs, stateDir, logsDir, runDir]) {
+    if (fs.lstatSync(taken, { throwIfNoEntry: false })) {
+      throw new Error(`${taken} already exists; seed an empty instance dir`);
     }
   }
 
-  const demo = path.join(base, "demo");
   const repo = path.join(demo, "agent-team");
   const tree = (name: string) => path.join(demo, "agent-team-wt", name);
   const commit = (dir: string, file: string, text: string, message: string) => {
@@ -102,16 +114,14 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
   try {
     result = populate();
   } catch (e) {
-    // Both were checked to be new: a failed run leaves nothing behind.
-    fs.rmSync(demo, { recursive: true, force: true });
-    fs.rmSync(path.join(base, ".agent-team"), { recursive: true, force: true });
+    // These were checked to be new: leave no partial seed behind.
+    for (const dir of seedDirs) fs.rmSync(dir, { recursive: true, force: true });
     throw e;
   }
 
-  const configPath = path.join(base, "config.toml");
-  if (options.writeConfig && !fs.existsSync(configPath)) {
+  if (options.writeConfig && !config) {
     fs.writeFileSync(
-      configPath,
+      configFile,
       [
         "[user]",
         'name = "Demo"',
@@ -125,17 +135,24 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
         'type = "local"',
         "",
       ].join("\n"),
+      { mode: 0o600, flag: "wx" },
     );
-  } else if (!options.quiet && !fs.existsSync(configPath)) {
-    console.log(`note: the server needs ${configPath} (see config.example.toml)`);
+  } else if (!options.quiet && !config) {
+    console.log(`note: the server needs ${configFile} (see config.example.toml)`);
   }
   return result;
 
   function populate(): SeedDemoResult {
-    fs.mkdirSync(demo, { recursive: true });
+    ensurePrivateDir(demo, base);
     git("clone", "--quiet", "--no-hardlinks", ROOT, repo);
     // Agents here must not push to the real repository.
     git("-C", repo, "remote", "remove", "origin");
+    // Only the remote-free Demo clone has these four intentional root fixtures.
+    fs.appendFileSync(
+      path.join(repo, ".gitignore"),
+      "\n!/WAKE-TIME.md\n!/FILE-ROUTES.md\n!/NOTES.md\n!/fresh.txt\n",
+    );
+    seedCommit(repo, "demo", "demo@localhost", ".gitignore", "Allow Demo journey fixtures");
     let baseBranch = git("-C", repo, "rev-parse", "--abbrev-ref", "HEAD").toString("utf-8").trim();
     if (!baseBranch || baseBranch === "HEAD") {
       baseBranch = "demo-base";
@@ -779,7 +796,7 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
       "Live server + webview overview for the demo project:",
       "Side panels live in `webview/src/panels/SidePanel.tsx`.",
       "Server HTTP & WebSocket routing lives in `service/src/server/server.ts`.",
-      "Board data is stored as TOML under `.agent-team/projects/<id>/`.",
+      "Board data is stored as TOML under `projects/<id>/`.",
     );
     note(
       "mobile-spec",

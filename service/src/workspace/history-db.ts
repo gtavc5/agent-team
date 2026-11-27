@@ -1,7 +1,6 @@
 import { createHash } from "crypto";
-import * as fs from "fs";
-import * as path from "path";
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
+import { openPrivateDatabase } from "../storage/layout";
 import type { Message } from "./workspace";
 
 // Every workspace's messages, one row each, the Message as JSON. A save
@@ -17,10 +16,7 @@ export class HistoryDb {
   private nextSeq = new Map<string, number>();
 
   constructor(readonly file: string) {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    this.db = new DatabaseSync(file);
-    // Before WAL mode: SQLite gives its side files the file's permissions.
-    fs.chmodSync(file, 0o600);
+    this.db = openPrivateDatabase(file);
     this.db.exec(`
       pragma journal_mode = wal;
       pragma synchronous = normal;

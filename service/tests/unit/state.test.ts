@@ -1,4 +1,5 @@
 import { describe, it, expect, afterEach } from "vitest";
+import { yaatLayout, initializePrivateStorage } from "../../src/storage/layout";
 import { DatabaseSync } from "node:sqlite";
 import * as fs from "fs";
 import * as os from "os";
@@ -71,7 +72,7 @@ function wsWithRaw(): WorkspaceState {
 describe("loading", () => {
   it("refuses a workspace file that still holds its messages, and leaves it as it is", () => {
     const base = tmpBase();
-    const dir = path.join(base, ".agent-team", "cache", "workspaces");
+    const dir = path.join(base, "cache", "workspaces");
     fs.mkdirSync(dir, { recursive: true });
     const file = path.join(dir, "ws-1.json");
     const text = JSON.stringify(wsWithRaw());
@@ -167,12 +168,12 @@ describe("unloaded workspaces", () => {
     const base = tmpBase();
     saveWorkspace(base, wsWithRaw());
     appendLog(base, "ws-1", { hello: 1 });
-    const logDir = path.join(base, ".agent-team", "logs", "ws-1");
+    const logDir = path.join(base, "logs", "workspaces", "ws-1");
     expect(fs.existsSync(logDir)).toBe(true);
     deleteWorkspaceState(base, "ws-1");
     expect(fs.existsSync(logDir)).toBe(false);
     expect(loadWorkspaceMessages(base, "ws-1")).toEqual([]);
-    expect(fs.readdirSync(path.join(base, ".agent-team", "cache", "workspaces"))).toEqual([]);
+    expect(fs.readdirSync(path.join(base, "cache", "workspaces"))).toEqual([]);
     closeHistory(base);
     expect(loadWorkspaceMessages(base, "ws-1")).toEqual([]);
   });
@@ -190,11 +191,32 @@ describe("unloaded workspaces", () => {
   it.skipIf(process.platform === "win32")("state files are private to the user", () => {
     const base = tmpBase();
     saveWorkspace(base, wsWithRaw());
-    const file = path.join(base, ".agent-team", "cache", "workspaces", "ws-1.json");
-    expect(fs.statSync(file).mode & 0o077).toBe(0);
-    for (const f of [historyFile(base), `${historyFile(base)}-wal`]) {
-      expect(fs.statSync(f).mode & 0o077).toBe(0);
+    saveIndex(base, ["ws-1"]);
+    appendLog(base, "ws-1", { event: "test" });
+    const workspaceDir = path.join(base, "cache", "workspaces");
+    const logDir = path.join(base, "logs", "workspaces", "ws-1");
+    for (const dir of [workspaceDir, logDir]) expect(fs.statSync(dir).mode & 0o777).toBe(0o700);
+    for (const file of [
+      path.join(workspaceDir, "ws-1.json"),
+      path.join(base, "cache", "index.json"),
+      path.join(logDir, "stream.jsonl"),
+      historyFile(base),
+      `${historyFile(base)}-wal`,
+      `${historyFile(base)}-shm`,
+    ]) {
+      expect(fs.statSync(file).mode & 0o777).toBe(0o600);
     }
+  });
+
+  it.skipIf(process.platform === "win32")("never chmods an outside hard link on startup", () => {
+    const layout = yaatLayout(tmpBase());
+    const external = path.join(tmpBase(), "operator-note");
+    fs.writeFileSync(external, "keep", { mode: 0o644 });
+    fs.mkdirSync(layout.projectsDir);
+    fs.linkSync(external, path.join(layout.projectsDir, "note"));
+    const mode = fs.statSync(external).mode;
+    expect(() => initializePrivateStorage(layout)).toThrow("hard-linked");
+    expect(fs.statSync(external).mode).toBe(mode);
   });
 
   it("an unreadable history is an error, not an empty one", () => {
@@ -207,7 +229,7 @@ describe("unloaded workspaces", () => {
 
   it("loading scrubs account tokens older builds saved, and makes the file private", () => {
     const base = tmpBase();
-    const dir = path.join(base, ".agent-team", "cache", "workspaces");
+    const dir = path.join(base, "cache", "workspaces");
     fs.mkdirSync(dir, { recursive: true });
     const file = path.join(dir, "ws-1.json");
     const ws = wsWithRaw();

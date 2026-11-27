@@ -1,5 +1,6 @@
+import { yaatLayout } from "../storage/layout";
 import * as fs from "node:fs";
-import * as os from "node:os";
+import { hostPaths } from "../storage/host-paths";
 import * as path from "node:path";
 
 import type { AppConfig } from "./config";
@@ -50,7 +51,7 @@ export function runtimeReport(
   baseDir: string,
   env: NodeJS.ProcessEnv = process.env,
 ): RuntimeReport {
-  const config = path.resolve(baseDir, "config.toml");
+  const config = yaatLayout(baseDir).configFile;
   const pi = env.YAAT_PI_BIN ?? findExecutable("pi", env);
   const report: RuntimeReport = {
     facts: {
@@ -131,7 +132,7 @@ export function serviceReport(
             ? "config.toml: pi.default_model"
             : "available model catalog",
     };
-  const managedHome = path.resolve(baseDir, "pi-agent-home");
+  const managedHome = yaatLayout(baseDir).piHomeDir;
   const profile = inspectPiAcpProfile(managedHome, settings);
   report.facts.acpProfile = { value: profile.status, source: profile.path };
   if (profile.status === "invalid" && !acpExcluded) {
@@ -144,11 +145,7 @@ export function serviceReport(
       nextStep: "Repair the profile JSON, then restart the affected Pi session.",
     });
   }
-  const hostHome = path.resolve(
-    (process.platform === "win32" ? env.USERPROFILE : env.HOME) || os.homedir(),
-    ".pi",
-    "agent",
-  );
+  const hostHome = hostPaths(env).piAgent;
   let acpEnabled = false;
   try {
     acpEnabled = Boolean(

@@ -1,6 +1,13 @@
 import type { CcpaProxy } from "../acp-proxy/proxy";
 import type { AcpRejectionStatus, ObserveRequest } from "../acp-proxy/limit-evidence";
 import { futureReset, refusalText, type PiTurnLimit } from "./pi-rate-limit";
+import {
+  resolveInstanceDir,
+  yaatLayout,
+  ensurePrivateDir,
+  restrictPrivateFile,
+  PRIVATE_DIR_MODE,
+} from "../storage/layout";
 import { lifecycleWriter } from "../usage/lifecycle";
 import { estimatedContext, type ContextUsage } from "../../../shared/context-usage";
 import { execFile } from "node:child_process";
@@ -986,14 +993,10 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       sessionArgs = ["--session", this.sessionFile];
     } else {
       this.sessionId ??= randomUUID();
-      const dir =
-        this.config.piSessionDir ??
-        path.join(
-          this.config.dataDir ?? this.normalizedCwd,
-          "pi-sessions",
-          this.config.workspaceId ?? "local",
-        );
-      fs.mkdirSync(dir, { recursive: true });
+      const { root, dir: managed } = this.managedSessionStorage();
+      const dir = this.config.piSessionDir ?? managed;
+      if (this.config.piSessionDir) fs.mkdirSync(dir, { recursive: true, mode: PRIVATE_DIR_MODE });
+      else ensurePrivateDir(dir, root);
       sessionArgs = ["--session-dir", dir, "--session-id", this.sessionId];
     }
     const bundledBridge = [
@@ -1220,7 +1223,10 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       this.emit("thinking_levels");
       this.sessionProof = proof;
       if (strictResume) this.updateCheckpoint(proof.leafId, proof.entryCount, proof.sessionFile);
-      else this.sessionFile = proof.sessionFile;
+      else {
+        this.restrictManagedSessionFile(proof.sessionFile);
+        this.sessionFile = proof.sessionFile;
+      }
       this.subagentsSessionId = ready.subagentsSessionId ?? undefined;
       this.bridgeOwnedToolNames = new Set(ready.ownerToolNames);
       this.appliedPanelTools = this.panelTools;
@@ -2377,6 +2383,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
               return;
             this.persistedSessionAnchor = anchor;
             this.hasUnanchoredInput = false;
+            this.restrictManagedSessionFile(sessionFile);
             this.sessionFile = sessionFile;
             if (anchor.entryCount >= this.minEntryCount) {
               this.expectedLeafAnchorId = anchor.leafId;
@@ -2455,6 +2462,25 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       .catch(() => undefined);
   }
 
+  private managedSessionStorage(): { root: string; dir: string } {
+    const layout = yaatLayout(resolveInstanceDir(this.config.dataDir, this.normalizedCwd));
+    return { root: layout.root, dir: layout.piSessionDir(this.config.workspaceId ?? "local") };
+  }
+
+  private restrictManagedSessionFile(file: string | null): void {
+    if (!file || this.config.piSessionDir) return;
+    const { root, dir } = this.managedSessionStorage();
+    try {
+      // Alternate and restored session paths may be caller-owned; only touch direct
+      // children of the managed directory, and never follow their symlinks.
+      if (!fs.lstatSync(dir).isDirectory() || path.dirname(realpath(file)) !== realpath(dir))
+        return;
+      restrictPrivateFile(file, root);
+    } catch {
+      // Pi can report the path before its first durable append.
+    }
+  }
+
   private updateCheckpoint(leafId: string | null, count: number, file: string | null): void {
     if (count < this.minEntryCount) return;
     this.expectedLeafAnchorId = leafId;
@@ -2469,6 +2495,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
           // A later strict restore will report an unreadable checkpoint path.
         }
       }
+      this.restrictManagedSessionFile(checkpointFile);
       this.sessionFile = checkpointFile;
     }
     if (this.sessionProof)

@@ -4,6 +4,7 @@ Start with the [architecture and ownership map](docs/ARCHITECTURE.md). For servi
 
 ## Invariants
 
+- Resolve YAAT instance and checkout storage through `service/src/storage/layout.ts`. Keep instance data private and keep configuration in the instance TOML file. Resolve host tool directories through `service/src/storage/host-paths.ts`. Use `service/src/repo/` and `service/src/project/paths.ts` for user repository paths. Do not add a legacy path fallback. Keep new top-level repository entries on the explicit Git allowlist.
 - Use Node.js 26+ and install workspaces from the repository root. Do not add `"type": "module"` to the root package: the generated server bundle is CommonJS.
 - Do not restart, kill, or deploy the live service from a session without explicit permission in the current request. An authorized staged deployment must use `scripts/yaat-service.sh deploy-deferred --when-idle --timeout 600`; see the deploy skill. Do not match server processes with `pkill -f`; target a specific PID when authorized.
 - Run affected tests during development. After review, run `npm run test:fast`, `npm run test:slow`, and `npm run build` on the final candidate. Add a regression test for each behavior change. Do not skip a failing test.

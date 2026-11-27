@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { DatabaseSync } from "node:sqlite";
+import { openPrivateDatabase } from "../storage/layout";
 import { historyFile } from "../workspace/state";
 import type { SessionStatsPage, StatsStep, StatsTurn } from "../../../shared/session-stats";
 import type { JourneyEvent, UsageObservation } from "../../../shared/usage";
@@ -239,7 +239,7 @@ export function sessionStats(baseDir: string, { workspaceId, offset, limit }: St
   // Read only the ID and model, without migrating history or treating reply time as a model clock.
   const file = historyFile(baseDir);
   if (!existsSync(file)) return page;
-  const db = new DatabaseSync(file, { readOnly: true });
+  const db = openPrivateDatabase(file, { readOnly: true });
   try {
     const query = `FROM messages WHERE session = ? AND kind = 'agent' AND status IN ('done','error') AND json_type(body,'$.turnId')='text'`;
     db.exec("BEGIN");

@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
+import { yaatLayout } from "../../src/storage/layout";
 import { PanelHttpServer } from "../../src/session/panel-http";
 import { readLifecycle } from "../../src/usage/lifecycle";
 import { sessionStats } from "../../src/usage/session-stats";
@@ -39,7 +40,7 @@ it("joins a replayed Pi compaction and responseId-less inference with their impo
       if (!sessionFile) {
         nativeSession = readLifecycle(dir, "ws").find((mark) => mark.sessionId)?.sessionId;
         if (!nativeSession) return Promise.reject(new Error("Awaiting initial Pi lifecycle"));
-        const folder = join(dir, "pi-sessions", "ws");
+        const folder = yaatLayout(dir).piSessionDir("ws");
         mkdirSync(folder, { recursive: true });
         sessionFile = join(folder, `test_${nativeSession}.jsonl`);
         writeFileSync(

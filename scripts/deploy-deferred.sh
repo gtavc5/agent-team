@@ -11,6 +11,7 @@ runtime_init_path
 if [ "${1:-}" = --when-idle ]; then
   [ "$#" -eq 5 ] && [ "$2" = --timeout ] && [ "$4" = --job ] || exit 2
   BASE_DIR="${AGENT_TEAM_BASE_DIR:?Missing deploy target base dir}"
+  runtime_require_migrated "$BASE_DIR" "$REPO_DIR"
   runtime_load_pins "$BASE_DIR"
   runtime_require_node
   runtime_require_npm
@@ -27,18 +28,30 @@ fi
 
 DELAY="${1:-10}"
 [[ "$DELAY" =~ ^[0-9]+$ ]] && [ "$#" -le 1 ] || exit 2
+BASE_DIR="${AGENT_TEAM_BASE_DIR:-$HOME/.yaat}"
+case "$BASE_DIR" in /*) ;; *) BASE_DIR="$PWD/$BASE_DIR" ;; esac
+runtime_require_migrated "$BASE_DIR" "$REPO_DIR"
 sleep "$DELAY"
 
 cd "$REPO_DIR" || exit 1
-BASE_DIR="${AGENT_TEAM_BASE_DIR:-$HOME/.yaat}"
+runtime_require_migrated "$BASE_DIR" "$REPO_DIR"
 deploy_lock || { echo 'Another deploy holds the release lock' >&2; exit 1; }
-if [ -L "$REPO_DIR/.agent-team/releases/current" ] || [ -e "$REPO_DIR/.agent-team/releases/transaction.json" ]; then
+if [ -L "$REPO_DIR/.yaat/releases/current" ] || [ -e "$REPO_DIR/.yaat/releases/transaction.json" ]; then
   echo 'Use deploy-deferred --when-idle --timeout <seconds> for staged releases' >&2
   exit 1
 fi
 
-LOG="${YAAT_DEPLOY_LOG:-$HOME/.cache/agent-team-deploy.log}"
-mkdir -p "$(dirname "$LOG")"
+umask 077
+LOG="${YAAT_DEPLOY_LOG:-$BASE_DIR/logs/deploy.log}"
+if [ -z "${YAAT_DEPLOY_LOG:-}" ]; then
+  runtime_private_dir "$BASE_DIR"
+  runtime_private_dir "$BASE_DIR/logs"
+else
+  mkdir -p -- "$(dirname "$LOG")"
+fi
+[ ! -L "$LOG" ] && { [ ! -e "$LOG" ] || [ -f "$LOG" ]; } || { echo "Expected a regular file at $LOG" >&2; exit 1; }
+touch -- "$LOG"
+chmod 600 -- "$LOG"
 
 OS_NAME="${YAAT_SERVICE_OS:-$(uname -s)}"
 UID_VAL="${YAAT_UID:-$(id -u)}"

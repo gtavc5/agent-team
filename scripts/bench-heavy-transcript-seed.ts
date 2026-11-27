@@ -5,6 +5,7 @@ import type { StreamEvent } from "../service/src/session/types";
 import { saveIndex } from "../service/src/workspace/state";
 import { summarizeMessages } from "../service/src/workspace/summary";
 import type { AgentState, Message, WorkspaceState } from "../service/src/workspace/workspace";
+import { assertCurrentLayout, yaatLayout, ensurePrivateDir } from "../service/src/storage/layout";
 import { seedCommit, seedGit, seedWorkspaces } from "./seed-corpus";
 
 // [Messages per archive, number of archives] from aggregate quantiles.
@@ -191,8 +192,10 @@ function messagesFor(ws: Fixture, ordinal: number): Message[] {
 }
 
 export function seedHeavyTranscript(base: string) {
+  assertCurrentLayout(base);
+  ensurePrivateDir(base);
   writeFileSync(
-    join(base, "config.toml"),
+    yaatLayout(base).configFile,
     [
       "[user]",
       'name = "Benchmark"',
@@ -205,6 +208,7 @@ export function seedHeavyTranscript(base: string) {
       "enabled = false",
       "",
     ].join("\n"),
+    { mode: 0o600, flag: "wx" },
   );
   const projects = new ProjectStore(base);
   const repos = fixtures.slice(0, 3).map((ws, i) => {

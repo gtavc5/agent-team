@@ -13,7 +13,7 @@ export function setupLeadProject(name: string) {
     ...harness,
     project,
     lead,
-    projectDir: path.join(harness.base, ".agent-team", "projects", project.id),
+    projectDir: path.join(harness.base, "projects", project.id),
     leadTool: (tool: string, args?: Record<string, unknown>) => harness.call(lead, tool, args),
   };
 }

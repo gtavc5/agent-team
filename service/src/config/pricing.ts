@@ -1,0 +1,28 @@
+import { z } from "zod";
+
+const rate = z.number().finite().nonnegative();
+const identifier = z.string().refine((value) => value.trim().length > 0, {
+  message: "must not be blank",
+});
+const scheduleSchema = z.strictObject({
+  channel: identifier,
+  model: identifier.optional(),
+  effective: z.iso.date(),
+  input: rate,
+  cacheRead: rate,
+  cacheWrite: rate,
+  output: rate,
+});
+const receiptSchema = z.strictObject({
+  source: z.enum(["pi", "acp", "codex"]),
+  sessionId: identifier,
+  id: identifier,
+  asOf: z.iso.date(),
+  usd: rate,
+});
+export const usagePricingSchema = z.strictObject({
+  schedules: z.array(scheduleSchema).default([]),
+  receipts: z.array(receiptSchema).default([]),
+});
+
+export type UsagePricingConfig = z.infer<typeof usagePricingSchema>;

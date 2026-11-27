@@ -23,7 +23,7 @@ import { saveIndex, saveWorkspace } from "../../src/workspace/state";
 const DAY = 86_400_000;
 const since = Date.UTC(2026, 3, 10);
 const q: UsageFilters = { since, until: since + 2 * DAY, unit: "inference" };
-const obs: UsageObservation = {
+const obs: UsageObservation & { channel: string } = {
   id: "response",
   source: "pi",
   sessionId: "session",
@@ -381,7 +381,7 @@ it("reads only committed facts and prices until collector maintenance replays pe
 });
 
 it("migrates v1 JSON facts, supporting dated indexes without changing stored data", () => {
-  const store = join(dir, ".agent-team");
+  const store = join(dir, "state");
   mkdirSync(store);
   const old = new DatabaseSync(join(store, "usage.sqlite"));
   try {

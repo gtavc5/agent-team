@@ -10,7 +10,7 @@ import { syncPi } from "../../src/usage/sync";
 it("joins live and persisted Pi evidence once, resuming after an incomplete line", () => {
   const base = testDirectory("pi-usage-");
   const id = "00000000-0000-4000-9000-111111111111";
-  const folder = join(base, "pi-sessions", "workspace");
+  const folder = join(base, "logs", "pi-sessions", "workspace");
   mkdirSync(folder, { recursive: true });
   const path = join(folder, `sample_${id}.jsonl`);
   const msg = {

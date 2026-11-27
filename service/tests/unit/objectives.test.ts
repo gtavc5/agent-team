@@ -415,7 +415,7 @@ describe("the lead's objective tools", () => {
 
   it("does not bring back a project deleted while a write waited for git", async () => {
     const { project, leadTool, manager, base } = setupLeadProject("clice");
-    const dir = path.join(base, ".agent-team", "projects", project.id);
+    const dir = path.join(base, "projects", project.id);
     const write = leadTool("write_objective", { id: "a/x", title: "x", goal: "g", context: "c" });
     manager.delete(project.id);
     await expect(write).rejects.toThrow(`No project ${project.id}`);
@@ -440,7 +440,7 @@ describe("the lead's objective tools", () => {
   it("broadcast the board when a file is edited by hand", async () => {
     await withProjectWatchClock(async () => {
       const { project, frames, manager, base } = setupLeadProject("clice");
-      const dir = path.join(base, ".agent-team", "projects", project.id, "objectives", "core");
+      const dir = path.join(base, "projects", project.id, "objectives", "core");
       fs.mkdirSync(dir, { recursive: true });
       manager.list();
       await vi.advanceTimersByTimeAsync(250);

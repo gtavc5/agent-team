@@ -1,4 +1,5 @@
 import { deferred } from "./helpers/async";
+import { migrateInstance } from "./helpers/migrate-instance";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import * as fs from "node:fs";
@@ -531,6 +532,37 @@ function anchored(cfg: SessionConfig): SessionState {
   };
 }
 
+it("resumes the exact migrated Pi leaf without sending a new prompt", async () => {
+  const h = harness({
+    state(cfg) {
+      const state = anchored(cfg);
+      const base = path.join(cfg.cwd, "instance");
+      const repo = path.join(cfg.cwd, "checkout");
+      fs.mkdirSync(repo);
+      const old = path.join(base, "pi-sessions", "ws", "native.jsonl");
+      fs.mkdirSync(path.dirname(old), { recursive: true });
+      fs.renameSync(state.sessionFile!, old);
+      state.sessionFile = state.persistedSessionAnchor!.sessionFile = old;
+      const workspace = { agents: [{ session: state }] };
+      const cache = path.join(base, ".agent-team/cache/workspaces");
+      fs.mkdirSync(cache, { recursive: true });
+      fs.writeFileSync(path.join(cache, "ws.json"), JSON.stringify(workspace));
+      migrateInstance(base, repo);
+      const restored = JSON.parse(
+        fs.readFileSync(path.join(base, "cache/workspaces/ws.json"), "utf8"),
+      ) as typeof workspace;
+      return restored.agents[0].session;
+    },
+    ready: proofAt("input", 1),
+  });
+  await h.session.ensureStarted();
+  expect(h.factory.mock.calls[0][0].args).toContain(
+    path.join(h.dir, "instance/logs/pi-sessions/ws/native.jsonl"),
+  );
+  expect(h.session.getState().persistedSessionAnchor?.leafId).toBe("input");
+  expect(promptTexts(h.clients[0].wire)).toEqual([]);
+});
+
 describe("Pi deployment retirement", () => {
   it("holds a busy turn and can start a replacement after clean idle retirement", async () => {
     const active = harness({ retire: {} });
@@ -818,7 +850,7 @@ describe("PiSession ACP readiness", () => {
     const provider = path.join(dataDir, "pi-antigravity-acp-provider");
     const store = "antigravity-acp-provider/gemini/antigravity-acp";
     const host = path.join(home, ".pi/agent", store);
-    const managed = path.join(dataDir, "pi-agent-home", store);
+    const managed = path.join(dataDir, "state", "pi-home", store);
     for (const [folder, token] of [
       [host, "fake-host"],
       [managed, "fake-managed"],
@@ -907,7 +939,7 @@ describe("PiSession ACP readiness", () => {
   it("leaves a broken managed profile intact and still dispatches a non-ACP model online", async () => {
     const dataDir = temp();
     const provider = path.join(dataDir, "pi-antigravity-acp-provider");
-    const profile = path.join(dataDir, "pi-agent-home/antigravity-acp-provider/config.json");
+    const profile = path.join(dataDir, "state/pi-home/antigravity-acp-provider/config.json");
     fs.mkdirSync(path.dirname(profile), { recursive: true });
     fs.writeFileSync(profile, "{");
     writeProviderEntry(provider);
@@ -946,7 +978,7 @@ describe("PiSession ACP readiness", () => {
     });
     await h.session.ensureStarted();
     const settings = JSON.parse(
-      fs.readFileSync(path.join(dataDir, "pi-agent-home/settings.json"), "utf8"),
+      fs.readFileSync(path.join(dataDir, "state/pi-home/settings.json"), "utf8"),
     ) as { packages: string[] };
     expect(settings.packages).toEqual([fs.realpathSync.native(keepPkg)]);
     expect(h.factory.mock.calls[0][0].env?.PI_OFFLINE).toBe("1");

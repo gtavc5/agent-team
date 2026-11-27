@@ -109,7 +109,7 @@ label = "Local"
 type = "local"
 `,
   );
-  const cache = path.join(base, ".agent-team", "cache");
+  const cache = path.join(base, "cache");
   fs.mkdirSync(path.join(cache, "workspaces"), { recursive: true });
   const state: WorkspaceState = {
     id: "ws-h",
@@ -333,7 +333,7 @@ describe("server websocket", () => {
 
   it("downloads missing images from the remote uploads host without a shell", async () => {
     const { ws, next, send } = await connect();
-    const uploads = path.join(base, "uploads");
+    const uploads = path.join(base, "state", "uploads");
     send({
       type: "send_message",
       workspaceId: "missing",
@@ -480,9 +480,7 @@ describe("server websocket", () => {
     });
     expect(agent).toMatchObject({ name: "Lead", model: "gpt-6-astra" });
     expect(project).toMatchObject({ name: "demo", root, leadWorkspaceId: created.id });
-    expect(
-      fs.existsSync(path.join(base, ".agent-team", "projects", String(project.id), "notes")),
-    ).toBe(true);
+    expect(fs.existsSync(path.join(base, "projects", String(project.id), "notes"))).toBe(true);
 
     const again = await connect();
     const init = await again.next("init");
@@ -500,8 +498,6 @@ describe("server websocket", () => {
     expect((await again.next("workspace_deleted")).workspaceId).toBe(created.id);
     expect((await again.next("project_deleted")).projectId).toBe(project.id);
     again.ws.close();
-    expect(fs.existsSync(path.join(base, ".agent-team", "projects", String(project.id)))).toBe(
-      false,
-    );
+    expect(fs.existsSync(path.join(base, "projects", String(project.id)))).toBe(false);
   });
 });

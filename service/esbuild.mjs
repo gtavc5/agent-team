@@ -61,7 +61,11 @@ const copyExtensions = {
         };
       });
     build.onEnd(({ errors }) => {
-      if (!errors.length) copyPiExtensions();
+      if (!errors.length) {
+        copyPiExtensions();
+        // The launcher must not run a pre-migration generation against the new database paths.
+        fs.writeFileSync(path.join(outdir, "instance-layout-v1"), "");
+      }
     });
   },
 };

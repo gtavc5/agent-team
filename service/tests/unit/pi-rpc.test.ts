@@ -561,7 +561,7 @@ describe("prepareControlledPiAgentHome", () => {
       const { sourceAgentDir, dataDir, runtime } = makeSource();
       const relative = "antigravity-acp-provider/gemini/antigravity-acp";
       const host = path.join(sourceAgentDir, relative);
-      const managed = path.join(dataDir, "pi-agent-home", relative);
+      const managed = path.join(dataDir, "state", "pi-home", relative);
       fs.mkdirSync(host, { recursive: true });
       fs.mkdirSync(managed, { recursive: true });
       const file = "acp_token.json";
@@ -610,12 +610,21 @@ describe("prepareControlledPiAgentHome", () => {
 
   it("preserves existing runtime agent definitions when switching to host agents", () => {
     const { sourceAgentDir, dataDir, runtime } = makeSource();
-    const piAgentDir = path.join(dataDir, "pi-agent-home");
+    const piAgentDir = path.join(dataDir, "state", "pi-home");
     const agents = path.join(piAgentDir, "agents");
     fs.mkdirSync(agents, { recursive: true });
     fs.writeFileSync(path.join(agents, "local.md"), "local definition");
+    const tool = path.join(piAgentDir, "tools", "local-tool.sh");
+    const hostAgent = path.join(sourceAgentDir, "agents", "example.md");
+    fs.mkdirSync(path.dirname(tool));
+    fs.writeFileSync(tool, "#!/bin/sh\n", { mode: 0o755 });
+    fs.writeFileSync(hostAgent, "host agent", { mode: 0o644 });
     runtime();
     runtime();
+    if (process.platform !== "win32") {
+      expect(fs.statSync(tool).mode & 0o777).toBe(0o755);
+      expect(fs.statSync(hostAgent).mode & 0o777).toBe(0o644);
+    }
     expect(fs.readlinkSync(agents)).toBe(path.join(sourceAgentDir, "agents"));
     const backups = fs.readdirSync(piAgentDir).filter((name) => name.startsWith("agents-backup-"));
     expect(backups).toHaveLength(1);
@@ -694,7 +703,7 @@ describe("prepareControlledPiAgentHome", () => {
     { contents: "[]", reason: "expected a JSON object" },
   ])("quarantines only ACP when the managed profile has $reason", ({ contents, reason }) => {
     const { dataDir, runtime } = makeSource();
-    const agentDir = path.join(dataDir, "pi-agent-home");
+    const agentDir = path.join(dataDir, "state", "pi-home");
     const profile = path.join(agentDir, acpProfile);
     expect(inspectPiAcpProfile(agentDir)).toEqual({ path: profile, status: "missing" });
     expect(fs.existsSync(agentDir)).toBe(false);
@@ -755,7 +764,7 @@ describe("prepareControlledPiAgentHome", () => {
   });
 
   it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
-    "checks directory access only when staging a managed profile is necessary",
+    "keeps profile inspection read-only and hardens the runtime profile directory",
     () => {
       const { runtime } = makeSource();
       const home = runtime();
@@ -766,7 +775,8 @@ describe("prepareControlledPiAgentHome", () => {
         expect(inspectPiAcpProfile(home.piAgentDir).status).toBe("valid");
         const policy = { permissions: "default" } as const;
         expect(inspectPiAcpProfile(home.piAgentDir, policy).status).toBe("invalid");
-        expect(runtime({ piAcp: policy }).piAcpProfileError).toBeDefined();
+        expect(runtime({ piAcp: policy }).piAcpProfileError).toBeUndefined();
+        expect(fs.statSync(dir).mode & 0o777).toBe(0o700);
       } finally {
         fs.chmodSync(dir, 0o700);
       }

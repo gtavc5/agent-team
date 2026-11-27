@@ -10,6 +10,7 @@ const exec = promisify(execFile);
 const keys = ["pid", "bootId", "installedRepoDir", "label", "port", "baseDir", "releaseId"];
 const generation = /^gen-[a-zA-Z0-9-]+$/;
 const jobId = /^[a-zA-Z0-9-]{1,80}$/;
+const layoutMarker = "instance-layout-v1";
 const baselineArtifacts = [
   "server.js",
   "history-worker.js",
@@ -51,7 +52,7 @@ function ownerOnly(dir) {
 
 export function controlRequest(baseDir, msg, timeout = 1000) {
   return new Promise((resolve, reject) => {
-    const socket = path.join(baseDir, "deploy-control/control.sock");
+    const socket = path.join(baseDir, "run/deploy.sock");
     const parent = fs.lstatSync(path.dirname(socket));
     const stat = fs.lstatSync(socket);
     if (
@@ -146,7 +147,12 @@ export async function gcReleases({
     throw new Error("Unresolved cutover: do not prune until recovery is complete");
   const currentRelease = readPointer(root, "current");
   const previous = readPointer(root, "previous");
-  const protectedReleases = new Set([currentRelease, previous]);
+  const protectedReleases = new Set([
+    currentRelease,
+    previous,
+    readPointer(root, "pre-layout-current"),
+    readPointer(root, "pre-layout-previous"),
+  ]);
   const verified = new Map();
   const jobs = path.join(root, "jobs");
   ownerOnly(jobs);
@@ -222,6 +228,13 @@ export async function gcReleases({
     removed.jobs.push(id);
   }
   return removed;
+}
+
+function requireLayoutBuild(dir) {
+  if (!fs.lstatSync(path.join(dir, layoutMarker), { throwIfNoEntry: false })?.isFile())
+    throw new Error(
+      `Release ${dir} lacks the instance layout build marker. Build a compatible release before deploying (npm run build for dist/).`,
+    );
 }
 
 function validateArtifacts(dir, manifest = artifacts) {
@@ -342,7 +355,7 @@ function build(repo, dir, npm, abort) {
   );
 }
 
-async function candidatePreflight(directory, baseDir, signal) {
+async function candidatePreflight(directory, baseDir, signal, installedRepoDir) {
   let stdout;
   let exit = 0;
   try {
@@ -356,9 +369,11 @@ async function candidatePreflight(directory, baseDir, signal) {
         "--json",
       ],
       {
+        cwd: installedRepoDir,
         env: {
           ...process.env,
           AGENT_TEAM_BASE_DIR: baseDir,
+          AGENT_TEAM_INSTALLED_REPO: installedRepoDir,
           NODE_OPTIONS: "",
           NODE_V8_COVERAGE: "",
           NODE_DISABLE_COMPILE_CACHE: "1",
@@ -445,6 +460,9 @@ export async function deploy({
     if (fs.existsSync(journal))
       throw new Error("Unresolved cutover: inspect transaction.json before deploying");
     const before = current(root);
+    const activeDirectory =
+      before === "legacy" ? path.join(target.installedRepoDir, "dist") : path.join(root, before);
+    requireLayoutBuild(activeDirectory);
     old = await rpc({ cmd: "status" });
     verifyIdentity(old, { ...target, releaseId: before });
     await manager.verify(old.pid);
@@ -460,16 +478,22 @@ export async function deploy({
       const directory = path.join(root, candidate);
       fs.mkdirSync(directory, { mode: 0o700 });
       await stage(directory, abort.signal);
+      requireLayoutBuild(directory);
       validateArtifacts(directory);
       if (stopping()) return write(stopping(), { candidate });
       write("preflight", { candidate });
-      preflightReport = await preflight(directory, target.baseDir, abort.signal);
+      preflightReport = await preflight(
+        directory,
+        target.baseDir,
+        abort.signal,
+        target.installedRepoDir,
+      );
       if (!preflightReport.ok)
         throw new Error("Candidate offline preflight found a startup blocker");
       if (before === "legacy" && !stopping()) {
-        const source = path.join(target.installedRepoDir, "dist");
-        validateArtifacts(source, baselineArtifacts);
-        fs.cpSync(source, path.join(root, prior), {
+        requireLayoutBuild(activeDirectory);
+        validateArtifacts(activeDirectory, baselineArtifacts);
+        fs.cpSync(activeDirectory, path.join(root, prior), {
           recursive: true,
           errorOnExist: true,
           force: false,
@@ -617,9 +641,15 @@ async function main() {
   const [cmd, repoArg, id, seconds] = process.argv.slice(2);
   if (cmd !== "gc" && !jobId.test(id ?? "")) throw new Error("Invalid deploy ID");
   const repo = fs.realpathSync(repoArg);
-  const control = path.join(repo, ".agent-team");
-  fs.mkdirSync(control, { recursive: true, mode: 0o700 });
-  if (!fs.lstatSync(control).isDirectory()) throw new Error("Invalid release parent");
+  const control = path.join(repo, ".yaat");
+  for (const name of ["releases", "deploy.lock"]) {
+    const legacy = path.join(repo, ".agent-team", name);
+    if (fs.lstatSync(legacy, { throwIfNoEntry: false }))
+      throw new Error(
+        `Legacy YAAT data at ${legacy}; run scripts/yaat-service.sh migrate-layout --check before continuing.`,
+      );
+  }
+  ownerOnly(control);
   const root = path.join(control, "releases");
   ownerOnly(root);
   const jobs = path.join(root, "jobs");

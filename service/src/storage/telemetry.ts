@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
-import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { yaatLayout, type YaatLayout, openPrivateDatabase } from "./layout";
+import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import {
   TELEMETRY_ACTIONS,
@@ -32,13 +32,13 @@ export const telemetryBatchSchema = z.strictObject({
 });
 
 export class TelemetryStore {
-  private file: string;
+  private layout: YaatLayout;
   private db?: DatabaseSync;
   private timer?: ReturnType<typeof setInterval>;
   private config: TelemetryConfig = { enabled: false, retention_days: 30 };
 
   constructor(dataDir: string, config: TelemetryConfig) {
-    this.file = join(dataDir, "telemetry.db");
+    this.layout = yaatLayout(dataDir);
     this.configure(config);
   }
 
@@ -57,8 +57,9 @@ export class TelemetryStore {
   private open(create: boolean): DatabaseSync | undefined {
     if (!this.enabled) return;
     if (this.db) return this.db;
-    if (!create && !existsSync(this.file)) return;
-    const db = new DatabaseSync(this.file);
+    const { root, telemetryFile } = this.layout;
+    if (!create && !existsSync(telemetryFile)) return;
+    const db = openPrivateDatabase(telemetryFile, undefined, root);
     try {
       db.exec(`
         PRAGMA journal_mode = WAL;

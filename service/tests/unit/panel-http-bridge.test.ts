@@ -548,7 +548,7 @@ it.skipIf(!localPiBinary)(
   "loads published Pi bridge and quota extensions from a flat staged release",
   async () => {
     const root = temporaryDirectory("yaat-published-pi-");
-    const extensionDir = path.join(root, ".agent-team", "releases", "gen-test");
+    const extensionDir = path.join(root, ".yaat", "releases", "gen-test");
     // Staged generations resolve regular dependencies from the installed
     // checkout's node_modules. Only expose dependencies, not repository source.
     const modules = path.join(root, "node_modules");

@@ -83,7 +83,8 @@ describe("service diagnostics", () => {
   });
   it("blocks startup if uploads cannot be a directory", () => {
     const dir = base("");
-    const uploads = path.join(dir, "uploads");
+    const uploads = path.join(dir, "state", "uploads");
+    fs.mkdirSync(path.dirname(uploads));
     fs.writeFileSync(uploads, "existing file");
     const { ok, report } = doctor(dir);
     expect(ok).toBe(false);
@@ -121,7 +122,7 @@ describe("service diagnostics", () => {
   });
   it("diagnoses the existing instance profile without overwriting or quoting it", () => {
     const dir = base("");
-    const folder = path.join(dir, "pi-agent-home", "antigravity-acp-provider");
+    const folder = path.join(dir, "state", "pi-home", "antigravity-acp-provider");
     fs.mkdirSync(folder, { recursive: true });
     const file = path.join(folder, "config.json");
     fs.writeFileSync(file, "[malformed:supersecret");
@@ -149,7 +150,7 @@ describe("service diagnostics", () => {
       path.join(source, "settings.json"),
       '{"packages":["npm:pi-antigravity-acp-provider"]}',
     );
-    const managed = path.join(dir, "pi-agent-home");
+    const managed = path.join(dir, "state", "pi-home");
     const authFile = path.join(source, "auth.json");
     const store = path.join(source, "antigravity-acp-provider/gemini/antigravity-acp");
     const { ok, report } = doctor(dir);
@@ -201,7 +202,7 @@ describe("service diagnostics", () => {
     const dir = base(
       '[pi]\nexclude_packages = ["npm:pi-antigravity-acp-provider"]\n[pi.acp]\nbinary = "/missing/agy"',
     );
-    const profile = path.join(dir, "pi-agent-home/antigravity-acp-provider/config.json");
+    const profile = path.join(dir, "state/pi-home/antigravity-acp-provider/config.json");
     fs.mkdirSync(path.dirname(profile), { recursive: true });
     fs.writeFileSync(profile, "{");
     const report = serviceReport(dir, loadConfig(dir), undefined, {

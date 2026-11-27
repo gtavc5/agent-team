@@ -23,4 +23,4 @@ On the next turn, or when the user asks whether the restart happened:
 ./scripts/yaat-service.sh status
 ```
 
-`succeeded` proves the candidate process and assets were verified; `rolled_back` proves the prior generation was verified. A pre-cutover timeout or cancellation does not restart the app. If `recoveryRequired` is true, inspect the installed checkout's `.agent-team/releases/transaction.json` and active unit before doing anything. Do not hand-edit release pointers or prune during recovery. See [deployment operations](../../../docs/DEPLOY.md#safe-deferred-deployment).
+`succeeded` proves the candidate process and assets were verified; `rolled_back` proves the prior generation was verified. A pre-cutover timeout or cancellation does not restart the app. If `recoveryRequired` is true, inspect the installed checkout's `.yaat/releases/transaction.json` and active unit before doing anything. Do not hand-edit release pointers or prune during recovery. See [deployment operations](../../../docs/DEPLOY.md#safe-deferred-deployment).

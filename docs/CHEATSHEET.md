@@ -25,6 +25,8 @@ Clone `https://github.com/nzh10/agent-team.git`, enter `agent-team`, then run:
 
 ## Quick update: choose the path before building
 
+For the one-time storage layout change, use the [offline migration procedure](DEPLOY.md#migrate-an-existing-instance) **before** starting the new server. Migration rejects unfinished transactions, keeps old `gen-*` directories and disarms their release pointers. Build fresh while stopped; run `doctor --json`, start, check health and inspect a known project, transcript and usage record. A staged application rollback alone does not restore data paths. Keep the old generations until you have verified a compatible staged release and backup; then use the [archive cleanup checks](DEPLOY.md#migrate-an-existing-instance), not a bulk deletion.
+
 To check for incoming dependency changes before pulling, run `git fetch && git diff --name-only HEAD..@{upstream} -- package-lock.json package.json service/package.json webview/package.json` and inspect any changed manifests.
 
 | Installed instance / change                                                              | Action                                                                                                                                |
@@ -73,7 +75,7 @@ git pull --ff-only && ./scripts/yaat-service.sh deploy --verify
 ./scripts/yaat-service.sh deploy-gc             # optional cleanup after resolution, not a rollback
 ```
 
-If automatic rollback cannot be verified, inspect `.agent-team/releases/transaction.json`, `current`, job status and the active unit **in the installed checkout**. Do not change pointers, prune or clear the journal as a shortcut.
+If automatic rollback cannot be verified, inspect `.yaat/releases/transaction.json`, `current`, job status and the active unit **in the installed checkout**. Do not change pointers, prune or clear the journal as a shortcut.
 
 ## Day-2 operations
 
@@ -90,20 +92,21 @@ If automatic rollback cannot be verified, inspect `.agent-team/releases/transact
 **Isolated demo:** use a separate development checkout with dependencies installed, an unused port and a fresh base directory. This seeds history without starting agent turns. Sending a prompt still uses the selected account.
 
 ```sh
-npm run build && npm run demo -- "$PWD/.agent-team/dev"
-./scripts/yaat-service.sh init-config --base-dir "$PWD/.agent-team/dev" --no-auth
-AGENT_TEAM_HOST=127.0.0.1 AGENT_TEAM_PORT=9801 AGENT_TEAM_BASE_DIR="$PWD/.agent-team/dev" node dist/server.js
+demo_dir="$(mktemp -d)"
+npm run build && npm run demo -- "$demo_dir"
+./scripts/yaat-service.sh init-config --base-dir "$demo_dir" --no-auth
+AGENT_TEAM_HOST=127.0.0.1 AGENT_TEAM_PORT=9801 AGENT_TEAM_BASE_DIR="$demo_dir" node dist/server.js
 ```
 
 ## Development and tests
 
 Run from the repository root in a development checkout (not an installed checkout serving its `dist/`). Install Chromium once with `npx playwright install chromium` for Slow/CI; on Linux use `--with-deps` if browser libraries are missing. Linux CI also provisions offline Pi; see the [workflow](../.github/workflows/ci.yml).
 
-| Task                                                     | Command                                                            |
-| -------------------------------------------------------- | ------------------------------------------------------------------ |
-| Typecheck, lint, format check                            | `npm run check`                                                    |
-| Core usability, no browser                               | `npm run test:fast`                                                |
-| One Fast file, workspace-relative                        | `npm run test:fast -w service -- tests/unit/docs-contract.test.ts` |
-| Local stability, browser geometry and journeys           | `npm run test:slow`                                                |
-| Cross-platform reliability, including build and Chromium | `npm run test:ci`                                                  |
-| Build UI then server                                     | `npm run build`                                                    |
+| Task                                                     | Command                                                       |
+| -------------------------------------------------------- | ------------------------------------------------------------- |
+| Typecheck, lint, format check                            | `npm run check`                                               |
+| Core usability, no browser                               | `npm run test:fast`                                           |
+| One Fast file, workspace-relative                        | `npm run test:fast -w webview -- tests/docs-contract.test.ts` |
+| Local stability, browser geometry and journeys           | `npm run test:slow`                                           |
+| Cross-platform reliability, including build and Chromium | `npm run test:ci`                                             |
+| Build UI then server                                     | `npm run build`                                               |

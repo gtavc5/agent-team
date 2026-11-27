@@ -1,6 +1,12 @@
-import { ECDH, generateKeyPairSync, randomUUID, type webcrypto } from "node:crypto";
-import { readFileSync, renameSync, writeFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { ECDH, generateKeyPairSync, type webcrypto } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { writeAtomicJson } from "../storage/atomic-write";
+import {
+  yaatLayout,
+  type YaatLayout,
+  ensurePrivateDir,
+  restrictPrivateFile,
+} from "../storage/layout";
 import {
   destination,
   encodePush,
@@ -17,21 +23,13 @@ export interface PushNotice {
   body: string;
   test?: true;
 }
-function load<T>(file: string, fallback: () => T): T {
+function load<T>(file: string, root: string, fallback: () => T): T {
   try {
+    restrictPrivateFile(file, root);
     return JSON.parse(readFileSync(file, "utf8")) as T;
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code === "ENOENT") return fallback();
     throw e;
-  }
-}
-function save(file: string, value: unknown) {
-  const tmp = `${file}.${randomUUID()}.tmp`;
-  try {
-    writeFileSync(tmp, JSON.stringify(value), { mode: 0o600, flag: "wx" });
-    renameSync(tmp, file);
-  } finally {
-    rmSync(tmp, { force: true });
   }
 }
 export class SubscriptionLimit extends Error {}
@@ -40,18 +38,25 @@ export const MAX_SUBSCRIPTIONS = 1024;
 export class PushStore {
   private key?: webcrypto.JsonWebKey;
   private subs?: Map<string, Subscription>;
+  private readonly layout: YaatLayout;
   constructor(
-    private baseDir: string,
+    baseDir: string,
     private send = sendPush,
     private resolve = destination,
-  ) {}
+  ) {
+    this.layout = yaatLayout(baseDir);
+  }
+  private save(file: string, data: unknown) {
+    ensurePrivateDir(this.layout.pushDir, this.layout.root);
+    writeAtomicJson(file, data);
+  }
   private get signingKey() {
-    const file = join(this.baseDir, "push-vapid.json");
-    return (this.key ??= load(file, () => {
+    const { root, vapidFile: file } = this.layout;
+    return (this.key ??= load(file, root, () => {
       const key = generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({
         format: "jwk",
       });
-      save(file, key);
+      this.save(file, key);
       return key;
     }));
   }
@@ -60,14 +65,14 @@ export class PushStore {
   }
   private get subscriptions() {
     return (this.subs ??= new Map(
-      load<Subscription[]>(join(this.baseDir, "push-subscriptions.json"), () => []).map((s) => [
+      load<Subscription[]>(this.layout.subscriptionsFile, this.layout.root, () => []).map((s) => [
         s.endpoint,
         s,
       ]),
     ));
   }
   private commit(next: Map<string, Subscription>) {
-    save(join(this.baseDir, "push-subscriptions.json"), Array.from(next.values()));
+    this.save(this.layout.subscriptionsFile, Array.from(next.values()));
     this.subs = next;
   }
   async subscribe(value: unknown) {
