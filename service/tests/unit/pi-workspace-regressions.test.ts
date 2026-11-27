@@ -1,4 +1,4 @@
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as os from "node:os";
@@ -6,7 +6,9 @@ import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { listNotes, readNote, writeNote } from "../../src/project/notes";
 import { PanelHttpServer } from "../../src/session/panel-http";
-import { PiSession } from "../../src/session/pi";
+import { PiSession, type PiSessionOptions } from "../../src/session/pi";
+import { startCcpaProxy } from "../../src/acp-proxy/proxy";
+import { PushCues } from "../../src/push/cues";
 import type { BoundarySteer, Host, HostSessionHandle } from "../../src/session/host";
 import { HostRegistry } from "../../src/session/host";
 import type {
@@ -21,6 +23,8 @@ import type {
 } from "../../src/session/types";
 import { summarizeEvent, toWireMessage } from "../../src/workspace/summary";
 import { Workspace, type Message, type WorkspaceCallbacks } from "../../src/workspace/workspace";
+import { PiRpcPlayer } from "../snap/pi-rpc-player";
+import { piFrame, piFrames, piReply } from "../snap/pi-wire";
 import { setupProjects } from "./projectHarness";
 
 const dirs: string[] = [];
@@ -98,7 +102,7 @@ class StubSession extends EventEmitter implements HostSessionHandle {
   }
 }
 
-function makeWorkspace(overrides: Partial<WorkspaceCallbacks> = {}) {
+function makeWorkspace(overrides: Partial<WorkspaceCallbacks> = {}, pi?: PiSession) {
   const dir = tempDir("yaat-w5-ws-");
   const session = new StubSession({ cwd: dir, backend: "pi", model: "mock/model" });
   const host: Host = {
@@ -107,7 +111,7 @@ function makeWorkspace(overrides: Partial<WorkspaceCallbacks> = {}) {
     type: "local",
     connected: true,
     getInfo: () => ({ id: "local", label: "local", type: "local", connected: true }),
-    createSession: () => session,
+    createSession: () => pi ?? session,
     destroySession: () => Promise.resolve(),
     restoreSession: () => session,
   };
@@ -706,6 +710,257 @@ describe("Pi workspace lifecycle regressions", () => {
     await h.manager.sealProject(project.id, "done");
     expect(() => h.manager.ensureFor(h.root)).toThrow(/sealed/i);
   });
+
+  function notifyPlayer(model = "mock/model", options: PiSessionOptions = {}) {
+    const dir = tempDir("yaat-pi-notify-");
+    const player = new PiRpcPlayer(dir, model, 1000);
+    const panel = new PanelHttpServer();
+    const connect = vi.fn(player.connect);
+    const pi = new PiSession(
+      { backend: "pi", cwd: dir, piAgentDir: dir },
+      {
+        panelHttp: panel,
+        rpcFactory: connect,
+        ...options,
+      },
+    );
+    cleanups.push(
+      () => panel.close(),
+      () => pi.dispose(),
+    );
+    return { player, pi, connect };
+  }
+
+  it.each([
+    [400, "rejected"],
+    [401, "rejected"],
+    [403, "rejected"],
+    [400, "successful retry"],
+    [403, "quota endpoint"],
+    [404, "different status"],
+    [200, "no failure"],
+    [400, "different request model"],
+    [401, "different reply model"],
+    [400, "positive total"],
+    [400, "positive output"],
+    [403, "unknown usage"],
+    [401, "tool call"],
+  ] as const)(
+    "projects ACP HTTP %i (%s) through the proxy, terminal and snapshot",
+    async (status, scenario) => {
+      const origin = http.createServer((_req, res) => res.writeHead(upstreamStatus).end());
+      let upstreamStatus: number = status;
+      origin.listen(0, "127.0.0.1");
+      await once(origin, "listening");
+      cleanups.push(() => new Promise<void>((resolve) => origin.close(() => resolve())));
+      const port = (origin.address() as import("node:net").AddressInfo).port;
+      const proxy = await startCcpaProxy({
+        baseDir: tempDir("yaat-acp-"),
+        upstreamUrl: `http://127.0.0.1:${port}`,
+      });
+      cleanups.push(() => proxy.close());
+      const model = "gemini-4-neon";
+      const { pi, player, connect } = notifyPlayer(`antigravity-acp/${model}`, {
+        ccpaProxy: proxy,
+        env: { AGY_ACP_BIN: process.execPath, AGY_ACP_CCPA_BASE_URL: undefined },
+      });
+      const onMessageDone = vi.fn<WorkspaceCallbacks["onMessageDone"]>();
+      const onRateLimit = vi.fn();
+      const push = vi.fn();
+      const cues = new PushCues(
+        () => true,
+        () => "ready",
+        push,
+      );
+      const { ws } = makeWorkspace(
+        {
+          onMessageDone,
+          onRateLimit,
+          onLeadTerminal(w, id, reply, interrupted, liveTurn) {
+            if (liveTurn) cues.terminal(w, id, reply, interrupted);
+          },
+        },
+        pi,
+      );
+      const sending = ws.sendMessage("work");
+      await player.expect({ type: "prompt", message: "work" });
+      player.play(piReply("prompt"));
+      await sending;
+      player.play(piFrame("agent_start"));
+      player.play(piFrame("message_end", { role: "user" }));
+      const post = async () => {
+        const op = scenario === "quota endpoint" ? "fetchAvailableModels" : "streamGenerateContent";
+        const response = await fetch(
+          `${connect.mock.calls[0][0].env!.AGY_ACP_CCPA_BASE_URL}/v1internal:${op}?alt=sse`,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              model: scenario === "different request model" ? "other" : model,
+            }),
+          },
+        );
+        expect(response.status).toBe(upstreamStatus);
+        await response.text();
+      };
+      await post();
+      if (scenario === "successful retry") {
+        upstreamStatus = 200;
+        await post();
+      }
+      // Use the ACP recording's completed assistant and toolCall envelopes. Vary
+      // only the refusal and the evidence being tested, never infer from its text.
+      const frames = piFrames("antigravity-acp-turn");
+      const end = frames.find((f) => f.type === "message_end" && f.message?.stopReason === "stop")!;
+      const content =
+        scenario === "tool call"
+          ? frames.find((f) => f.type === "message_end" && f.message?.stopReason === "toolUse")!
+              .message!.content
+          : [{ type: "text", text: "User location is not supported for the API use." }];
+      player.play(piFrame("message_start", { role: "assistant" }));
+      player.play({
+        ...end,
+        message: {
+          ...end.message,
+          model: scenario === "different reply model" ? "other" : model,
+          content,
+          usage:
+            scenario === "unknown usage"
+              ? undefined
+              : {
+                  input: 0,
+                  output: Number(scenario === "positive output"),
+                  totalTokens: Number(scenario === "positive total"),
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                },
+        },
+      });
+      player.play(piFrame("agent_settled"));
+      await player.expect({ type: "get_session_stats" });
+      player.play(piReply("get_session_stats"));
+      await player.finish();
+      const failed = scenario === "rejected";
+      const snapshot = ws.getInfo();
+      const reply = snapshot.messages.find((m) => m.kind === "agent")!;
+      expect(reply.status).toBe(failed ? "error" : "done");
+      const done = onMessageDone.mock.calls.filter(([, id]) => id === reply.id);
+      expect(done.map(([, , status]) => status)).not.toContain(failed ? "done" : "error");
+      expect(done.at(-1)?.slice(2, 5)).toEqual([reply.status, reply.content, reply.events]);
+      expect(onRateLimit).not.toHaveBeenCalled();
+      if (failed) {
+        expect(snapshot.lastResult).toBe("failed");
+        expect(reply.content).toBe("User location is not supported for the API use.");
+        expect(reply.events).toContainEqual(
+          expect.objectContaining({
+            kind: "error",
+            content: `Antigravity ACP request failed (HTTP ${status}).`,
+          }),
+        );
+        expect(push).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ trigger: "failed" }),
+        );
+      } else expect(push).not.toHaveBeenCalled();
+    },
+  );
+
+  it("retires a questionable report write even when a wake has taken over the stream", async () => {
+    const { pi, player } = notifyPlayer();
+    const unknown = vi.fn();
+    pi.on("prompt_outcome_unknown", unknown);
+    const sending = pi.send({ inputId: "report", text: "worker report", reportId: "r1" });
+    await player.expect({ type: "prompt", message: "worker report" });
+    player.play(piFrame("agent_start"));
+    player.play({ ...piReply("prompt"), data: {} });
+    await expect(sending).rejects.toThrow("unknown prompt disposition");
+    expect(unknown).toHaveBeenCalledExactlyOnceWith({
+      inputId: "report",
+      reason: "Pi returned an unknown prompt disposition",
+    });
+    expect(pi.isRunning).toBe(false);
+    await pi.ensureStarted();
+    expect(player.connections).toHaveLength(2);
+    await player.finish();
+  });
+
+  it("waits for manual compaction acceptance when Pi aborts a wake first", async () => {
+    const { pi, player } = notifyPlayer();
+    const { ws } = makeWorkspace({}, pi);
+    const sending = ws.sendMessage("/compact");
+    await player.expect({ type: "compact" });
+    const row = firstUserMessage(ws)!;
+    player.play(piFrame("agent_start"));
+    player.play({ ...piFrame("agent_settled"), aborted: true });
+    expect(row.status).toBe("dispatching");
+    await player.expect({ type: "get_session_stats" });
+    player.play(piReply("get_session_stats"));
+    player.play({ type: "compaction_start", reason: "manual" });
+    expect(row.status).toBe("done");
+    player.play({ type: "compaction_end", reason: "manual", aborted: true, willRetry: false });
+    player.play({
+      type: "response",
+      command: "compact",
+      success: false,
+      error: "Compaction cancelled",
+    });
+    await sending;
+    expect(pi.isRunning).toBe(false);
+    await player.finish();
+  });
+
+  it.each(["before write", "busy", "started"])(
+    "keeps a worker report separate from a native wake (%s)",
+    async (receipt) => {
+      const { pi, player } = notifyPlayer();
+      const states: string[] = [];
+      const { ws, agent } = makeWorkspace(
+        { onReportDeliveryState: (_id, state) => states.push(state) },
+        pi,
+      );
+      const text = "[agent-team:report:r1]\nFinished: worker report";
+      const report = queueWorkerReport(ws, agent.id, "input", "r1", text);
+      await pi.ensureStarted();
+      ws.dequeueNext(agent.id);
+      const prompt = { type: "prompt", message: text };
+      if (receipt !== "before write") await player.expect(prompt);
+      const wake = piFrames("pi-subagents-async");
+      // Do not yield between frames: one stdout read can contain the wake, a busy
+      // rejection and settlement before the rejected send() promise resumes.
+      for (const frame of wake.slice(wake.map((f) => f.type).lastIndexOf("agent_start"))) {
+        if (frame.type === "response") continue;
+        if (frame.type === "agent_settled" && receipt === "busy") {
+          player.play({
+            type: "response",
+            command: "prompt",
+            success: false,
+            error:
+              "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
+          });
+        }
+        player.play(frame);
+      }
+      const written = receipt !== "before write";
+      expect(report.status).toBe(written ? "dispatching" : "starting");
+      expect(states).toEqual(written ? ["dispatching"] : []);
+      await player.expect({ type: "get_session_stats" });
+      player.play(piReply("get_session_stats"));
+      if (receipt !== "started") await player.expect(prompt);
+      player.play(piReply("prompt"));
+      player.play(piFrame("agent_start"));
+      const user = piFrame("message_end", { role: "user" });
+      player.play({ ...user, message: { ...user.message, content: [{ type: "text", text }] } });
+      player.play(piFrame("agent_settled"));
+      expect(report.status).toBe("done");
+      expect(states).toEqual([
+        ...(written ? ["dispatching"] : []),
+        ...(receipt !== "started" ? ["enqueued", "dispatching"] : []),
+        "sent_to_pi",
+        "settled",
+      ]);
+      await player.expect({ type: "get_session_stats" });
+      player.play(piReply("get_session_stats"));
+      await player.finish();
+    },
+  );
 
   it("requeues retryable busy prompt rejections instead of permanently failing reports", async () => {
     vi.useFakeTimers();

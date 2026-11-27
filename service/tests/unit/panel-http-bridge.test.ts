@@ -41,6 +41,7 @@ const piRequire = createRequire(localPiSdkAnchor ?? __filename);
 const subagents = localPiBinary && discoverLocalPiPackages().piSubagentsRoot;
 import { hasPersistedPiReport } from "../../src/session/pi";
 import piPanelBridge, {
+  ANTIGRAVITY_ACP_INSTRUCTIONS,
   encodePiPairedPrompt,
   PI_PANEL_CONTEXT_TYPE,
 } from "../../src/session/pi-panel-bridge";
@@ -190,9 +191,10 @@ async function registerParameters(
   vi.stubEnv("YAAT_PANEL_TOKEN", token);
   vi.stubEnv("YAAT_PANEL_KEY", key);
   const schemas = new Map<string, import("typebox").TSchema>();
-  const hooks = new Map<string, (event: object) => Promise<void>>();
+  const hooks = new Map<string, (event: object, ctx: object) => Promise<void>>();
   const api = {
-    on: (name: string, hook: (event: object) => Promise<void>) => hooks.set(name, hook),
+    on: (name: string, hook: (event: object, ctx: object) => Promise<void>) =>
+      hooks.set(name, hook),
     events: { on: () => () => {} },
     getAllTools: () => [],
     getActiveTools: () => [],
@@ -201,9 +203,78 @@ async function registerParameters(
       schemas.set(tool.name, tool.parameters),
   };
   piPanelBridge(api as unknown as Parameters<typeof piPanelBridge>[0]);
-  await hooks.get("before_agent_start")!({});
+  await hooks.get("before_agent_start")!({}, {});
   return schemas;
 }
+
+describe("Antigravity ACP panel prompt", () => {
+  it.each(["standalone", "lead", "worker"])(
+    "scopes and clears the ACP rules on both toolset paths for a %s session",
+    async (role) => {
+      const { server, baseUrl } = await createPanelServer();
+      const project = { id: "project", name: "Project", root: "/tmp/project" } as Project;
+      const panelApi = {} as PanelApi;
+      const toolset =
+        role === "lead"
+          ? leadToolset(panelApi, project, "/tmp/notes", [])
+          : role === "worker"
+            ? workerToolset(panelApi, "worker", project, "/tmp/notes", false, false)
+            : null;
+      const key = "acp-prompt-test";
+      const token = server.registerSession({ sessionKey: key, getToolset: () => toolset });
+      vi.stubEnv("YAAT_PANEL_URL", baseUrl);
+      vi.stubEnv("YAAT_PANEL_TOKEN", token);
+      vi.stubEnv("YAAT_PANEL_KEY", key);
+      type BeforeStart = (event: object, ctx: { model?: { provider: string } }) => Promise<void>;
+      const hooks = new Map<string, BeforeStart>();
+      const setActiveTools = vi.fn();
+      piPanelBridge({
+        on: (name: string, hook: BeforeStart) => hooks.set(name, hook),
+        events: { on: () => () => {} },
+        getAllTools: () => [],
+        getActiveTools: () => [],
+        setActiveTools,
+        registerTool: () => {},
+      } as unknown as Parameters<typeof piPanelBridge>[0]);
+
+      const sections: Record<string, string> = { unrelated_section: "Keep this" };
+      const turn = async (provider?: string) => {
+        await hooks.get("before_agent_start")!(
+          { systemPromptOptions: { sections } },
+          { model: provider ? { provider } : undefined },
+        );
+        if (toolset) expect(sections.agent_team_panel).toBe(toolset.instructions);
+        else expect(sections).not.toHaveProperty("agent_team_panel");
+        expect(sections.unrelated_section).toBe("Keep this");
+        if (provider !== "antigravity-acp") {
+          expect(sections).not.toHaveProperty("antigravity_acp_panel");
+          return;
+        }
+        expect(sections.antigravity_acp_panel).toBe(ANTIGRAVITY_ACP_INSTRUCTIONS);
+        expect(sections.antigravity_acp_panel).toContain("MUST NOT call `ask_question`");
+        expect(sections.antigravity_acp_panel).toContain("MUST NOT use `schedule`");
+        expect(sections.antigravity_acp_panel).toContain(
+          "or wait or poll in the background to keep the current ACP turn open",
+        );
+      };
+
+      await turn("openai-codex");
+      expect(setActiveTools).toHaveBeenCalledTimes(1);
+      await turn("antigravity-acp"); // Cached toolset.
+      await turn("anthropic"); // Switch away without a toolset update.
+      expect(setActiveTools).toHaveBeenCalledTimes(1);
+
+      server.notifyToolsetChanged(key);
+      await turn("antigravity-acp"); // New toolset version.
+      expect(setActiveTools).toHaveBeenCalledTimes(2);
+      server.notifyToolsetChanged(key);
+      await turn("openai-codex"); // Switch away with a toolset update.
+      expect(setActiveTools).toHaveBeenCalledTimes(3);
+      await turn("antigravity-acp");
+      await turn(); // No model is not an ACP model.
+    },
+  );
+});
 
 describe("native provider evidence on the bridge", () => {
   it.each([true, false])(
@@ -519,21 +590,25 @@ it.skipIf(!localPiBinary)(
   30_000,
 );
 
-function writeSyntheticProviderObserver(directory: string): string {
+function writeSyntheticProviderObserver(directory: string, providers = ["panel-test"]): string {
   const file = path.join(directory, "synthetic-provider-observer.mjs");
   fs.writeFileSync(
     file,
     `import fs from "node:fs";
-import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, getCurrentSystemPrompt } from "@earendil-works/pi-ai";
 export default function observe(pi) {
-  pi.registerProvider("panel-test", {
+  for (const provider of ${JSON.stringify(providers)}) pi.registerProvider(provider, {
     baseUrl: "http://127.0.0.1",
     apiKey: "synthetic",
     api: "panel-test-api",
     models: [{ id: "synthetic", name: "Synthetic", reasoning: false, input: ["text"],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       contextWindow: 100000, maxTokens: 1000 }],
-    streamSimple(model) {
+    streamSimple(model, context) {
+      fs.writeFileSync(process.env.YAAT_TEST_BEFORE_SNAPSHOT + ".request", JSON.stringify({
+        provider: model.provider,
+        systemPrompt: getCurrentSystemPrompt(context.messages),
+      }));
       const stream = createAssistantMessageEventStream();
       queueMicrotask(() => {
         const message = { role: "assistant", content: [{ type: "text", text: "ok" }],
@@ -554,6 +629,7 @@ export default function observe(pi) {
       activeTools: pi.getActiveTools(),
       toolSnippets: event.systemPromptOptions.toolSnippets,
       section: event.systemPromptOptions.sections.agent_team_panel,
+      systemPrompt: event.systemPrompt,
       panelTools: Object.fromEntries(pi.getAllTools().filter((tool) => tool.name.startsWith("panel_")).map((tool) => [tool.name, tool.description])),
     }));
   });
@@ -654,10 +730,10 @@ describe.skipIf(!localPiBinary)("real Pi panel bridge gate", () => {
     expect(fs.existsSync(beforeTurn)).toBe(false);
   }, 30_000);
 
-  it("updates real Pi tool descriptions, selected tools, and snippets on toolset changes", async () => {
+  it("updates real Pi tools on toolset changes and ACP prompt sections on provider switches", async () => {
     const directory = temporaryDirectory("panel-pi-dynamic-tools-");
     const snapshot = path.join(directory, "before-agent-start.json");
-    const observer = writeSyntheticProviderObserver(directory);
+    const observer = writeSyntheticProviderObserver(directory, ["panel-test", "antigravity-acp"]);
     const stable: PanelTool = {
       name: "panel_stable",
       description: 'Presets: "One".',
@@ -682,7 +758,29 @@ describe.skipIf(!localPiBinary)("real Pi panel bridge gate", () => {
       additionalExtension: observer,
       extraEnv: { YAAT_TEST_BEFORE_SNAPSHOT: snapshot },
     });
+    let settled = 0;
+    fixture.client.on("event", (event: { type: string }) => {
+      if (event.type === "agent_settled") settled++;
+    });
+    const prompt = async (text: string) => {
+      const next = settled + 1;
+      await expect(fixture.client.prompt(text)).resolves.toMatchObject({ disposition: "started" });
+      await waitUntil(() => settled === next);
+      return JSON.parse(fs.readFileSync(`${snapshot}.request`, "utf8")) as {
+        provider: string;
+        systemPrompt: string;
+      };
+    };
+    const acpSection = `<antigravity_acp_panel>\n${ANTIGRAVITY_ACP_INSTRUCTIONS}\n</antigravity_acp_panel>`;
     await fixture.client.setModel("panel-test", "synthetic");
+    const before = await prompt("Non-ACP turn before switching");
+    expect(before.provider).toBe("panel-test");
+    expect(before.systemPrompt).not.toContain("<antigravity_acp_panel>");
+
+    await fixture.client.setModel("antigravity-acp", "synthetic");
+    const cached = await prompt("ACP turn on cached toolset");
+    expect(cached.provider).toBe("antigravity-acp");
+    expect(cached.systemPrompt).toContain(acpSection);
     toolset = {
       instructions: "expanded instructions",
       tools: [
@@ -697,15 +795,18 @@ describe.skipIf(!localPiBinary)("real Pi panel bridge gate", () => {
       ],
     };
     fixture.server.notifyToolsetChanged(fixture.key);
-    await expect(fixture.client.prompt("trigger before_agent_start")).resolves.toMatchObject({
-      disposition: "started",
-    });
-    await waitUntil(() => fs.existsSync(snapshot));
+    const updated = await prompt("ACP turn after toolset change");
+    expect(updated.provider).toBe("antigravity-acp");
+    expect(updated.systemPrompt).toContain(acpSection);
+    expect(updated.systemPrompt).toContain(
+      "<agent_team_panel>\nexpanded instructions\n</agent_team_panel>",
+    );
     const observed = JSON.parse(fs.readFileSync(snapshot, "utf8")) as {
       selectedTools: string[];
       activeTools: string[];
       toolSnippets: Record<string, string>;
       section: string;
+      systemPrompt: string;
       panelTools: Record<string, string>;
     };
     expect(observed.selectedTools).toContain("panel_beta");
@@ -715,11 +816,20 @@ describe.skipIf(!localPiBinary)("real Pi panel bridge gate", () => {
     expect(observed.toolSnippets.panel_beta).toBe("Use panel_beta for beta.");
     expect(observed.toolSnippets.panel_alpha).toBeUndefined();
     expect(observed.section).toBe("expanded instructions");
+    expect(observed.systemPrompt).toContain(acpSection);
     expect(observed.panelTools).toMatchObject({
       panel_alpha: "Alpha",
       panel_beta: "Beta",
       panel_stable: 'Presets: "Two".',
     });
+
+    await fixture.client.setModel("panel-test", "synthetic");
+    const switched = await prompt("Non-ACP turn after switching back");
+    expect(switched.provider).toBe("panel-test");
+    expect(switched.systemPrompt).not.toContain("<antigravity_acp_panel>");
+    expect(switched.systemPrompt).toContain(
+      "<agent_team_panel>\nexpanded instructions\n</agent_team_panel>",
+    );
   }, 30_000);
 
   it("restores >32 MiB compacted Pi v3 history and probes only exact report markers", async () => {

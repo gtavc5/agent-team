@@ -297,14 +297,15 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
         row.tlsHandshakeMs = reply.tlsHandshakeMs;
         if (reply.status >= 200 && reply.status < 300 && key) budget.clear(key);
         row.errorClass = null;
+        // agy can act on an HTTP rejection before it consumes the body. Publish
+        // status-only evidence before forwarding headers; never sample its text.
+        const observeBody = row.isStream ? reply.status === 429 : reply.status === 200;
+        if (observe && !observeBody)
+          observe(ccpaObservation(operation, row.model, reply.status, reply.headers));
         res.writeHead(reply.status, reply.headers);
         res.flushHeaders();
         let sample: Buffer[] | undefined;
-        if (
-          observe &&
-          observationSlots > 0 &&
-          (row.isStream ? reply.status === 429 : reply.status === 200)
-        ) {
+        if (observe && observeBody && observationSlots > 0) {
           observationSlots--;
           observingBody = true;
           sample = [];
@@ -315,7 +316,7 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
           else sample = undefined;
           if (!res.write(chunk)) await once(res, "drain", { signal: control.signal });
         }
-        if (observe)
+        if (observe && observeBody)
           observe(
             ccpaObservation(
               operation,

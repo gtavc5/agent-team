@@ -14,6 +14,11 @@ import {
 const PREFIX = "[yaat-paired-prompt]";
 export const PI_PANEL_CONTEXT_TYPE = "yaat-panel-context";
 
+export const ANTIGRAVITY_ACP_INSTRUCTIONS = [
+  "You MUST NOT call `ask_question`. The panel cannot answer ACP elicitation requests, so calling it can stall or drop the interaction. Ask the user in plain text in your reply and end your turn; their next message is the answer.",
+  "You MUST NOT use `schedule` (one-shot timers or `IsDaemon=false` cron polling), or wait or poll in the background to keep the current ACP turn open for external results such as CI, builds, deployments, or long commands. While an ACP turn stays open, the panel locks the session's message queue, blocking user follow-ups and worker reports, and does not surface native timer state. Report the current status and end your turn to return control. If you are the project lead and ongoing waiting or follow-up is authorized, hand it off to a worker via `start_session` or `message_session` and end your turn; the panel delivers the worker's result asynchronously.",
+].join("\n\n");
+
 interface PairedPrompt {
   userText: string;
   panelContext: string;
@@ -526,10 +531,6 @@ export default function piPanelBridge(pi: PiExtensionApi): void {
         if (!desired.has(name)) delete options.toolSnippets[name];
       }
     }
-    if (options?.sections) {
-      if (toolset.instructions) options.sections.agent_team_panel = toolset.instructions;
-      else delete options.sections.agent_team_panel;
-    }
     activePanelToolNames = desired;
   }
 
@@ -832,7 +833,7 @@ export default function piPanelBridge(pi: PiExtensionApi): void {
     if (pairedPrompt) return { action: "transform", text: pairedPrompt.userText };
   });
 
-  pi.on("before_agent_start", async (event) => {
+  pi.on("before_agent_start", async (event, ctx) => {
     const paired = pairedPrompt;
     pairedPrompt = undefined;
     const context =
@@ -850,15 +851,15 @@ export default function piPanelBridge(pi: PiExtensionApi): void {
       if (context) return currentToolset;
       throw error;
     });
-    if (stopped || latest.version === currentToolset.version) {
-      if (event.systemPromptOptions?.sections) {
-        if (currentToolset.instructions) {
-          event.systemPromptOptions.sections.agent_team_panel = currentToolset.instructions;
-        } else delete event.systemPromptOptions.sections.agent_team_panel;
-      }
-      return context;
+    if (!stopped && latest.version !== currentToolset.version) applyToolset(latest, event);
+    const sections = event.systemPromptOptions?.sections;
+    if (sections) {
+      if (currentToolset.instructions) sections.agent_team_panel = currentToolset.instructions;
+      else delete sections.agent_team_panel;
+      if (ctx.model?.provider === "antigravity-acp") {
+        sections.antigravity_acp_panel = ANTIGRAVITY_ACP_INSTRUCTIONS;
+      } else delete sections.antigravity_acp_panel;
     }
-    applyToolset(latest, event);
     return context;
   });
 
