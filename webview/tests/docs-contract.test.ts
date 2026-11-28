@@ -14,6 +14,7 @@ const guides = [
   "README.md",
   "AGENTS.md",
   arch,
+  "docs/UI_ZEN.md",
   "docs/CHEATSHEET.md",
   "docs/DEPLOY.md",
   "docs/NOTIFICATIONS.md",
@@ -64,7 +65,7 @@ describe("documentation entry points", () => {
   });
 
   it("checks source paths and names every service and webview subsystem", () => {
-    for (const file of [arch, "AGENTS.md"]) {
+    for (const file of [arch, "docs/UI_ZEN.md", "AGENTS.md"]) {
       for (const path of sourcePaths(file)) {
         const stat = statSync(resolve(root, path), { throwIfNoEntry: false });
         expect(path.endsWith("/") ? stat?.isDirectory() : !!stat, `${file}: ${path}`).toBe(true);

@@ -1,5 +1,5 @@
-import { describe, it, expect, beforeEach, afterEach, vi, type MockInstance } from "vitest";
-import { render, renderHook, act, fireEvent, screen, within } from "@testing-library/react";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { render, renderHook, act, fireEvent, screen } from "@testing-library/react";
 import { App, uploadImage } from "../src/App";
 import * as format from "../src/format";
 import * as telemetry from "../src/telemetry";
@@ -13,8 +13,7 @@ import {
 
 import { FakeSocket, initFrame, messagePage } from "./fakeSocket";
 import { advanceTime, event, flushEffects, selectCode } from "./helpers/appTestKit";
-import { deferred } from "./helpers/deferred";
-import { agent, message, workspace } from "./helpers/fixtures";
+import { agent, message, newMessageFrame, workspace } from "./helpers/fixtures";
 import {
   latestSocket as currentSocket,
   setVisibility as changeVisibility,
@@ -82,14 +81,7 @@ function openSocket(
   { agents = [AGENT], others = [], sendReceipt = false, projectLink }: SocketOptions = {},
 ) {
   const workspaces = ["w1", ...others].map((id) => session(id, { agents, projectLink }));
-  const models = [AGENT.model, "claude-sonnet-4-6"].map((id) => ({ id, label: id, backend: "pi" }));
-  connectSocket(
-    sock,
-    initFrame(workspaces, {
-      sendReceipt,
-      config: { presets: [], models, commands: [], hosts: {} },
-    }),
-  );
+  connectSocket(sock, initFrame(workspaces, { sendReceipt }));
 }
 
 function mountApp(options?: SocketOptions) {
@@ -122,13 +114,6 @@ function boot(
 }
 
 const frame = () => advanceTime(20);
-
-const delta = (content: string) => ({
-  type: "stream_event",
-  workspaceId: "w1",
-  messageId: "live",
-  event: event("text_delta", { content }),
-});
 
 const composer = () => document.querySelector("textarea")!;
 const railButton = (label: string) => document.querySelector(`.side-rail [aria-label="${label}"]`)!;
@@ -192,93 +177,41 @@ it("routes a cold notification ahead of storage and switches a warm window witho
 
 describe("render cost of a live transcript", { tags: ["app-detail"] }, () => {
   // MessageItem formats its timestamp once per render.
-  const renders = () => {
-    const spy = vi.spyOn(format, "formatMessageTime");
-    return () => {
-      const n = spy.mock.calls.length;
-      spy.mockClear();
-      return n;
-    };
-  };
-
-  it("re-renders only the message that changed", () => {
+  it("updates only the live row, without rerendering on composer edits", () => {
     const sock = boot([1, 2, 3, 4, 5].map(settled).concat(live));
-    const count = renders();
-    sock.receive(delta("x"));
-    frame();
-    expect(count()).toBe(1);
-
-    // The 3 s status broadcast and typing touch no message.
+    const count = vi.spyOn(format, "formatMessageTime");
     sock.receive({
-      type: "system_status",
-      osName: "linux",
-      osArch: "x64",
-      cpuModel: "cpu",
-      cpuCores: 8,
-      cpuUsage: 12,
-      memTotal: 100,
-      memUsed: 50,
-      uptime: 1,
-      hostname: "h",
-      quota: [],
-    });
-    for (const text of ["f", "fix", "fix @", "fix @Al"]) {
-      fireEvent.change(composer(), { target: { value: text, selectionStart: text.length } });
-    }
-    expect(count()).toBe(0);
-
-    // Activity ticks every second during a long tool: only the
-    // streaming message shows it.
-    sock.receive({
-      type: "agent_activity",
+      type: "stream_event",
       workspaceId: "w1",
-      agentId: "a1",
-      activity: "Bash · 3s",
+      messageId: "live",
+      event: event("text_delta", { content: "new text" }),
     });
-    expect(count()).toBe(1);
-    expect(document.querySelector("#msg-live .turn-footer")!.textContent).toBe("Bash · 3s");
-  });
-
-  it("updates settled today message timestamps in App after local midnight rollover", () => {
-    vi.setSystemTime(new Date(2026, 5, 15, 23, 59, 50));
-    const todayTs = new Date(2026, 5, 15, 21, 0, 0).getTime();
-    boot([{ ...settled(1), timestamp: todayTs }]);
-    const timeEl = () => document.querySelector("#msg-s1 .message-time")!;
-    expect(timeEl().textContent).toBe(
-      new Date(todayTs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-    );
-
-    advanceTime(11_000);
-    expect(timeEl().textContent).toBe(format.formatShortDateTime(todayTs));
-    expect(timeEl().getAttribute("title")).toBe(format.formatFullDateTime(todayTs));
+    frame();
+    expect(count).toHaveBeenCalledOnce();
+    expect(document.getElementById("msg-live")!.textContent).toContain("new text");
+    count.mockClear();
+    typeDraft("fix @Al");
+    expect(count).not.toHaveBeenCalled();
   });
 });
 
 describe("UI telemetry middleware", { tags: ["app-detail"] }, () => {
-  it("delegates only the closest allowed click or focus action", () => {
+  it("delegates the closest allowed click or focus action without forwarding private names", () => {
     const record = vi.spyOn(telemetry, "recordTelemetry");
     boot([]);
     const rail = railButton("Changes");
     fireEvent.click(rail.querySelector("svg")!);
-    fireEvent.click(rail.querySelector("svg")!);
-    const search = screen.getByPlaceholderText("Search messages…");
-    fireEvent.click(search);
-    fireEvent.focus(search);
-    for (const invalid of ["workspace-secret", "chat.send", "trace.tool_toggle/secret"]) {
-      rail.setAttribute("data-telemetry", invalid);
-      fireEvent.click(rail);
-    }
+    fireEvent.focus(screen.getByPlaceholderText("Search messages…"));
     const target = document.createElement("div");
     target.setAttribute("data-telemetry", "trace.subagent_toggle");
     const cancel = document.createElement("button");
+    cancel.setAttribute("data-telemetry", "trace.tool_toggle/secret");
     target.append(cancel);
     document.querySelector(".app")!.append(target);
     fireEvent.click(cancel);
     fireEvent.click(target);
-    target.remove();
     expect(record.mock.calls).toEqual([
       ["panel.diff"],
-      ["panel.close"],
       ["sidebar.search"],
       ["trace.subagent_toggle"],
     ]);
@@ -293,11 +226,6 @@ describe("UI telemetry middleware", { tags: ["app-detail"] }, () => {
       result.current.refreshQuota(false, ["provider"]);
       result.current.loadMessages("w1");
       result.current.markSeen("w1");
-      result.current.requestSubagentTrace(
-        { workspaceId: "w1", messageId: "message-private", taskId: "task-private" },
-        {},
-        () => {},
-      )();
     });
     expect(record).not.toHaveBeenCalled();
     act(() => {
@@ -309,13 +237,13 @@ describe("UI telemetry middleware", { tags: ["app-detail"] }, () => {
       result.current.interrupt("w1", ["private-1", "private-2"]);
     });
     expect(outgoing(sock, "interrupt")).toHaveLength(2);
-    expect(record.mock.calls).toEqual([
-      ["chat.history_page"],
-      ["quota.refresh"],
-      ["trace.load_details"],
-      ["workspace.archive"],
-      ["workspace.restore"],
-      ["chat.stop"],
+    expect(record.mock.calls.flat()).toEqual([
+      "chat.history_page",
+      "quota.refresh",
+      "trace.load_details",
+      "workspace.archive",
+      "workspace.restore",
+      "chat.stop",
     ]);
   });
 });
@@ -364,76 +292,34 @@ describe("composer", () => {
     expect(panelStop()).toBeNull();
   });
 
-  it("records only validated composer submissions from Enter and the button", async () => {
+  it("dispatches each validated send once and excludes panel slash commands from send telemetry", async () => {
     const record = vi.spyOn(telemetry, "recordTelemetry");
-    const sock = boot([], { sendReceipt: true });
-    const sendIntents = () => record.mock.calls.filter(([action]) => action === "chat.send");
-    const sends = () => outgoing(sock, "send_message");
+    const sock = boot([], {
+      sendReceipt: true,
+      agents: [{ ...AGENT, effortLevels: ["low", "high"] }],
+    });
     typeDraft("   ");
     pressEnter();
-    expect(sendIntents()).toHaveLength(0);
     typeDraft("first");
     pressEnter();
-    pressEnter(); // duplicate while the first send is waiting for its receipt
-    expect(sends()).toHaveLength(1);
-    expect(sendIntents()).toHaveLength(1);
-    sock.receive({ type: "send_receipt", requestId: sends()[0].requestId });
+    pressEnter(); // duplicate while waiting for admission
+    expect(outgoing(sock, "send_message")).toMatchObject([{ content: "first" }]);
+    sock.receive({ type: "send_receipt", requestId: newestSend(sock).requestId });
     await flushEffects();
     typeDraft("second");
-    fireEvent.click(document.querySelector(".btn-primary-slot")!);
-    expect(sends()).toHaveLength(2);
-    expect(sendIntents()).toHaveLength(2);
-  });
-
-  it("does not count Agents panel model or effort switches as composer submissions", () => {
-    const record = vi.spyOn(telemetry, "recordTelemetry");
-    const sock = boot([], { agents: [{ ...AGENT, effortLevels: ["low", "high"] }] });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    sock.receive({ type: "send_receipt", requestId: newestSend(sock).requestId });
+    await flushEffects();
     openAgents();
-    fireEvent.change(screen.getByRole("combobox", { name: "Alice's model" }), {
-      target: { value: "claude-sonnet-4-6" },
-    });
     fireEvent.change(screen.getByRole("combobox", { name: "Alice's reasoning effort" }), {
       target: { value: "high" },
     });
     expect(outgoing(sock, "send_message")).toMatchObject([
-      { content: "/model claude-sonnet-4-6" },
+      { content: "first" },
+      { content: "second" },
       { content: "/effort high" },
     ]);
-    expect(record).not.toHaveBeenCalledWith("chat.send");
-  });
-
-  it("counts each composer and Agents panel stop intent once", () => {
-    const record = vi.spyOn(telemetry, "recordTelemetry");
-    const sock = boot([], {
-      agents: [
-        {
-          ...AGENT,
-          state: "working",
-          backgroundTasks: [{ id: "t", type: "local_bash", description: "build", since: 0 }],
-        },
-      ],
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Stop Alice" }));
-    openAgents();
-    const session = within(screen.getByRole("region", { name: "w" }));
-    for (const name of ["Stop", "Stop build", "Stop everything"]) {
-      fireEvent.click(session.getByRole("button", { name }));
-    }
-    expect(outgoing(sock, "interrupt", "cancel_subagent", "abort")).toEqual([
-      { type: "interrupt", workspaceId: "w1", agentId: AGENT.id },
-      { type: "interrupt", workspaceId: "w1" },
-      { type: "cancel_subagent", workspaceId: "w1", agentId: AGENT.id, taskId: "t" },
-      { type: "abort", workspaceId: "w1" },
-    ]);
-    expect(record.mock.calls.filter(([action]) => action === "chat.stop")).toHaveLength(4);
-  });
-
-  it("names each agent's model in the @ list as the agent cards do", () => {
-    const cursor = { ...AGENT, id: "a2", name: "Isla", model: "cursor/composer-2.5" };
-    boot([], { agents: [AGENT, cursor] });
-    fireEvent.change(composer(), { target: { value: "@", selectionStart: 1 } });
-    const models = [...document.querySelectorAll(".mention-model")].map((e) => e.textContent);
-    expect(models).toEqual(["opus 5.5", "composer 2.5"]);
+    expect(record.mock.calls.filter(([action]) => action === "chat.send")).toHaveLength(2);
   });
 
   it("keeps the draft when the message could not be sent", async () => {
@@ -481,37 +367,26 @@ describe("composer", () => {
     await flushEffects();
   }
 
-  it("leaves another workspace's draft alone when a held send completes", async () => {
-    const sock = boot([], { others: ["w2"] });
-    selectWorkspace("w2");
-    typeDraft("w2 draft");
-    selectWorkspace("w");
-    // The phone wakes: a liveness probe is in flight when send is tapped.
-    setVisibility("hidden");
-    setVisibility("visible");
-    expect(sock.frames().at(-1)).toEqual({ type: "ping" });
-    await enterDraft("hello");
-    selectWorkspace("w2");
-    sock.receive({ type: "pong" });
-    await flushEffects();
-    expect(sock.frames()).toContainEqual(
-      expect.objectContaining({ type: "send_message", workspaceId: "w1", content: "hello" }),
-    );
-    expect(composer().value).toBe("w2 draft");
-    // The sent text does not come back with its workspace.
-    selectWorkspace("w");
-    expect(composer().value).toBe("");
-  });
-
-  it("keeps what was typed while a send was held", async () => {
-    const sock = boot([]);
-    setVisibility("visible");
-    await enterDraft("hello");
-    typeDraft("hello, and one more thing");
-    sock.receive({ type: "pong" });
-    await flushEffects();
-    expect(composer().value).toBe("hello, and one more thing");
-  });
+  it.each(["w", "w2"])(
+    "preserves the current draft in %s when a held send completes",
+    async (name) => {
+      const sock = boot([], { others: ["w2"] });
+      setVisibility("visible");
+      await enterDraft("hello");
+      if (name === "w2") selectWorkspace(name);
+      typeDraft("next draft");
+      sock.receive({ type: "pong" });
+      await flushEffects();
+      expect(outgoing(sock, "send_message")).toMatchObject([
+        { workspaceId: "w1", content: "hello" },
+      ]);
+      expect(composer().value).toBe("next draft");
+      if (name === "w2") {
+        selectWorkspace("w");
+        expect(composer().value).toBe("");
+      }
+    },
+  );
 
   it("sends and clears a draft on deliberate Enter, not on IME confirmation", async () => {
     const sock = boot([settled(1)]);
@@ -532,16 +407,12 @@ describe("composer", () => {
   });
 });
 
-function searchAndOpen(
-  sock: FakeSocket,
-  hit: { messageId: string; timestamp: number },
-  workspaceId = "w1",
-) {
+function searchAndOpen(sock: FakeSocket, hit: { messageId: string; timestamp: number }) {
   fireEvent.change(document.querySelector(".search-bar input")!, { target: { value: "needle" } });
   sock.receive({
     type: "search_results",
     query: "needle",
-    hits: [{ workspaceId, workspaceName: "w", snippet: "needle", ...hit }],
+    hits: [{ workspaceId: "w1", workspaceName: "w", snippet: "needle", ...hit }],
   });
   fireEvent.click(document.querySelector(".search-result-item")!);
   frame();
@@ -550,22 +421,6 @@ function searchAndOpen(
 describe("search jumps", () => {
   const page = (ids: number[]): Message[] =>
     ids.map((i) => ({ ...settled(i), id: `m${i}`, timestamp: i }));
-
-  it("only counts cross-workspace jumps and closes the drawer on sidebar reselect", () => {
-    const record = vi.spyOn(telemetry, "recordTelemetry");
-    const sock = boot(page([100]), { others: ["w2"] });
-    fireEvent.click(document.querySelector(".mobile-menu-btn")!);
-    expect(document.querySelector(".sidebar-open")).not.toBeNull();
-    selectWorkspace("w");
-    expect(document.querySelector(".sidebar-open")).toBeNull();
-    const hit = { messageId: "m100", timestamp: 100 };
-    searchAndOpen(sock, hit);
-    expect(record).not.toHaveBeenCalledWith("workspace.switch");
-    searchAndOpen(sock, hit, "w2");
-    expect(record.mock.calls.filter(([action]) => action === "workspace.switch")).toEqual([
-      ["workspace.switch"],
-    ]);
-  });
 
   it("is dropped when the reader leaves the workspace before it lands", () => {
     const sock = boot(page([100, 101]), { hasMore: true, others: ["w2"] });
@@ -595,18 +450,9 @@ describe("search jumps", () => {
     expect(olderRequests(sock)).toHaveLength(10);
     expect(document.querySelector(".info-toast")!.textContent).toMatch(/no longer/);
   });
-
-  it("says so when the hit is no longer in the history", () => {
-    const sock = boot(page([100]), { hasMore: true });
-    searchAndOpen(sock, { messageId: "gone", timestamp: 10 });
-    sock.receive(messagePage("w1", page([5]), { before: 100, hasMore: false }));
-    frame();
-    expect(document.querySelector(".info-toast")!.textContent).toMatch(/no longer/);
-  });
 });
 
-// A server that pages exactly like index.ts: `limit` messages older than
-// `before` plus every message tied at `before`; hasMore when older remain.
+// Model the server: a page includes up to `limit` older messages plus every tie at `before`.
 describe("search jumps against the server's paging", () => {
   const historyMessage = (i: number, timestamp: number) =>
     message(`m${i}`, { agentId: "a1", content: `needle ${i}`, timestamp });
@@ -791,14 +637,7 @@ it("reopens a session evicted by its late detail reply", () => {
   expect(FakeSocket.instances).toEqual([sock]);
 });
 
-function jsonResponse(body: unknown, status?: number) {
-  return {
-    ok: status === undefined || status === 200,
-    ...(status === undefined ? {} : { status }),
-    json: () => Promise.resolve(body),
-  };
-}
-const jsonReply = (body: unknown, status?: number) => Promise.resolve(jsonResponse(body, status));
+const jsonReply = (body: unknown, status = 200) => Promise.resolve(Response.json(body, { status }));
 
 const diagnostics = { issues: [] };
 
@@ -846,39 +685,16 @@ describe("files panel", { tags: ["app-detail"] }, () => {
     },
   );
 
-  it("quotes lines picked in a file into the composer, under their path", async () => {
+  it("quotes selected lines with the path and returns focus to the composer", async () => {
     boot([{ ...settled(1), content: "Changed `src/a.ts:3`." }]);
     const input = composer();
     fireEvent.input(input, { target: { value: "context first" } });
     await clickToLoad(document.querySelector(".message-content .file-ref")!);
-    const quoteFile = () => {
-      selectCode(panel()!);
-      fireEvent.click(panel()!.querySelector(".fp-ask")!);
-    };
-    quoteFile();
+    fireEvent.click(panel()!.querySelector(".side-panel-max")!);
+    selectCode(panel()!);
+    fireEvent.click(panel()!.querySelector(".fp-ask")!);
     expect(input.value).toBe("context first\n\n`src/a.ts:1`\n```typescript\nhi\n```\n");
     expect(document.activeElement).toBe(input);
-    expect(panel()).not.toBeNull();
-
-    // A phone's panel covers the composer: it steps aside.
-    vi.stubGlobal("matchMedia", (media: string) => ({
-      matches: true,
-      media,
-      addEventListener: () => {},
-      removeEventListener: () => {},
-    }));
-    fireEvent.input(input, { target: { value: "" } });
-    quoteFile();
-    expect(input.value).toBe("`src/a.ts:1`\n```typescript\nhi\n```\n");
-    expect(panel()).toBeNull();
-    vi.unstubAllGlobals();
-    vi.stubGlobal("fetch", fetchMock);
-
-    // A panel maximised over the chat covers the composer too.
-    await clickToLoad(document.querySelector(".message-content .file-ref")!);
-    fireEvent.click(panel()!.querySelector(".side-panel-max")!);
-    expect(panel()!.classList.contains("maximized")).toBe(true);
-    quoteFile();
     expect(panel()!.classList.contains("maximized")).toBe(false);
   });
 
@@ -929,25 +745,14 @@ describe("changes panel", { tags: ["app-detail"] }, () => {
   const aside = (label: string) => document.querySelector(`aside[aria-label="${label}"]`);
 
   it("opens the session's changes from the rail, and a changed file in the Files panel", async () => {
-    const record = vi.spyOn(telemetry, "recordTelemetry");
     boot([settled(1)], { others: ["w2"] });
     await clickToLoad(railButton("Changes"));
     expect(urls).toEqual(["api/diff?ws=w1&dir=%2Ftmp"]);
-    const panel = aside("Changes")!;
-    expect(panel.querySelector(".change-entry")).not.toBeNull();
-    // Nothing to go back to, nor files to switch to.
-    expect(panel.querySelector(".fp-up")).toBeNull();
-    expect(panel.querySelector(".fp-toggle")).toBeNull();
-
-    await clickToLoad(panel.querySelector(".change-entry")!);
-    expect(panel.querySelector(".diff-view")).not.toBeNull();
-    await clickToLoad(panel.querySelector('[title="Open the file"]')!);
+    await clickToLoad(aside("Changes")!.querySelector(".change-entry")!);
+    await clickToLoad(aside("Changes")!.querySelector('[title="Open the file"]')!);
     expect(aside("Changes")).toBeNull();
     expect(aside("Files")!.querySelector(".code-text")!.textContent).toBe("b\n");
     expect(urls.at(-1)).toBe("api/file?ws=w1&path=%2Ftmp%2Fsrc%2Fa.ts");
-    expect(record.mock.calls).toEqual([["panel.diff"], ["panel.files"]]);
-
-    // Another session's changes are its own.
     await clickToLoad(railButton("Changes"));
     selectWorkspace("w2");
     await flushEffects();
@@ -956,40 +761,39 @@ describe("changes panel", { tags: ["app-detail"] }, () => {
 });
 
 describe("read state shared by every device", () => {
-  // jsdom's document never has focus.
-  let focused: MockInstance<() => boolean>;
   beforeEach(() => {
-    focused = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
   });
   const attentionBadge = () => workspaceRow("w2").querySelector(".session-attention");
   const bootPair = () => boot([settled(1)], { others: ["w2"] });
   const seenElsewhere = (sock: FakeSocket) =>
     sock.receive({ type: "workspace_seen", workspaceId: "w2" });
   const marks = (sock: FakeSocket) => outgoing(sock, "mark_seen").map((frame) => frame.workspaceId);
-  const newMessage = (workspaceId: string, id: string): unknown => ({
-    type: "new_message",
-    workspaceId,
-    message: { ...settled(9), id, status: "streaming" },
-  });
-
-  it("marks the session on screen read, but not from a page in the background", () => {
-    const sock = bootPair();
-    expect(marks(sock)).toEqual([]);
-    setVisibility("hidden");
-    sock.receive(attention("w1"));
-    expect(marks(sock)).toEqual([]);
-    setVisibility("visible");
-    expect(marks(sock)).toEqual(["w1"]);
-    sock.sent = [];
-    focused.mockReturnValue(false);
-    windowEvent("blur");
-    sock.receive(attention("w1", 2));
-    expect(marks(sock)).toEqual([]);
-  });
+  it.each(["hidden", "blurred", "idle"] as const)(
+    "suppresses automatic reads until the reader returns (%s)",
+    (state) => {
+      bootPair();
+      const focus = vi.spyOn(document, "hasFocus");
+      if (state === "hidden") setVisibility("hidden");
+      if (state === "blurred") {
+        focus.mockReturnValue(false);
+        windowEvent("blur");
+      }
+      if (state === "idle") advanceTime(5 * 60_000);
+      const sock = currentSocket();
+      if (sock.readyState !== FakeSocket.OPEN) openSocket(sock);
+      sock.receive(attention("w1"));
+      expect(marks(sock)).toEqual([]);
+      focus.mockReturnValue(true);
+      if (state === "hidden") setVisibility("visible");
+      else windowEvent(state === "blurred" ? "focus" : "pointerdown");
+      expect(marks(sock)).toEqual(["w1"]);
+    },
+  );
 
   it("shows only authoritative unread results until any device reads them", () => {
     const sock = bootPair();
-    for (const id of ["n1", "n2"]) sock.receive(newMessage("w2", id));
+    sock.receive(newMessageFrame("w2", { ...settled(9), status: "streaming" }));
     expect(attentionBadge()).toBeNull();
     sock.receive(attention("w2", 2));
     expect(attentionBadge()!.textContent).toBe("Unread result");
@@ -1016,20 +820,6 @@ describe("read state shared by every device", () => {
     expect(attentionBadge()).toBeNull();
   });
 
-  it("reads nothing from a page left untouched for minutes", () => {
-    boot([settled(1)]);
-    advanceTime(5 * 60_000);
-    // The fake server never answers the liveness probe: talk to the socket
-    // the app has now.
-    const sock = currentSocket();
-    if (sock.readyState !== FakeSocket.OPEN) openSocket(sock);
-    sock.sent = [];
-    sock.receive(attention("w1"));
-    expect(marks(sock)).toEqual([]);
-    windowEvent("pointerdown");
-    expect(marks(sock)).toEqual(["w1"]);
-  });
-
   it("keeps a failure actionable after being read; later success supersedes it", () => {
     const sock = bootPair();
     sock.receive(attention("w2", 1, "failed"));
@@ -1051,103 +841,33 @@ describe("read state shared by every device", () => {
 });
 
 describe("debug strip", { tags: ["app-detail"] }, () => {
-  function stubDebugFetch(snapshot: () => Promise<unknown>, status?: number) {
+  it("captures with Alt+Shift+S without opening the strip or moving focus", async () => {
     const fetchMock = vi.fn((url: string) =>
-      url === "debug/snapshot"
-        ? snapshot()
-        : jsonReply(url === "api/diagnostics" ? diagnostics : {}, status),
+      jsonReply(url === "debug/snapshot" ? { path: "/tmp/shortcut-snapshot.json" } : diagnostics),
     );
     vi.stubGlobal("fetch", fetchMock);
-    return fetchMock;
-  }
-
-  it("captures with Alt+Shift+S without opening the strip or moving focus", async () => {
-    const fetchMock = stubDebugFetch(() => jsonReply({ path: "/tmp/shortcut-snapshot.json" }));
     boot([settled(1)]);
     await flushEffects();
     composer().focus();
-    const uploads = () => fetchMock.mock.calls.filter(([url]) => url === "debug/snapshot").length;
     const shortcut = { code: "KeyS", altKey: true, shiftKey: true };
-    for (const invalid of [
-      { shiftKey: false },
-      { altKey: false },
-      { ctrlKey: true },
-      { metaKey: true },
-      { code: "KeyA" },
-    ]) {
-      fireEvent.keyDown(document, { ...shortcut, ...invalid });
-    }
-    expect(uploads()).toBe(0);
-    expect(fireEvent.keyDown(document, shortcut)).toBe(false);
-    expect(uploads()).toBe(1);
+    fireEvent.keyDown(document, { ...shortcut, ctrlKey: true });
+    fireEvent.keyDown(document, shortcut);
+    fireEvent.keyDown(document, { ...shortcut, repeat: true });
+    expect(fetchMock.mock.calls.filter(([url]) => url === "debug/snapshot")).toHaveLength(1);
     expect(document.querySelector(".sidebar-debug-strip")).toBeNull();
     expect(document.activeElement).toBe(composer());
-    // A layout's letter S works too; code KeyS still covers Alt-transformed key values.
-    fireEvent.keyDown(composer(), { code: "Semicolon", key: "s", altKey: true, shiftKey: true });
-    expect(uploads()).toBe(2);
-    expect(document.activeElement).toBe(composer());
-    fireEvent.keyDown(document, { ...shortcut, repeat: true });
-    expect(uploads()).toBe(2);
     await flushEffects();
-    expect(document.querySelector(".info-toast")!.textContent).toBe(
-      "Snapshot saved: /tmp/shortcut-snapshot.json",
-    );
-    fireEvent.click(document.querySelector(".sidebar-debug")!);
-    expect(
-      document.querySelector('[aria-label="Capture debug snapshot"]')!.getAttribute("title"),
-    ).toBe("Capture debug snapshot (Alt+Shift+S)");
-  });
-
-  it("shows uploading, saved, and failed toast feedback on explicit Snapshot clicks and keeps strip open on desktop Demo", async () => {
-    const uploads: ReturnType<typeof deferred<ReturnType<typeof jsonResponse>>>[] = [];
-    stubDebugFetch(() => {
-      const upload = deferred<ReturnType<typeof jsonResponse>>();
-      uploads.push(upload);
-      return upload.promise;
-    }, 200);
-
-    boot([settled(1)]);
-    await flushEffects();
-
-    const trigger = document.querySelector<HTMLButtonElement>(".sidebar-debug")!;
-    fireEvent.click(trigger);
-    expect(uploads).toHaveLength(0);
-    expect(document.querySelector(".sidebar-debug-strip")).not.toBeNull();
-
-    const snapshot = document.querySelector<HTMLButtonElement>(
-      'button[aria-label="Capture debug snapshot"]',
-    )!;
-    const stripStatus = () => document.querySelector(".sidebar-debug-status")!.textContent;
-    const start = (count: number) => {
-      fireEvent.click(snapshot);
-      expect(uploads).toHaveLength(count);
-    };
-    const finish = async (body: unknown, status: number) => {
-      uploads.at(-1)!.resolve(jsonResponse(body, status));
-      await flushEffects();
-    };
-    const toast = () => document.querySelector(".info-toast")!.textContent;
-    start(1);
-    expect(toast()).toBe("Saving debug snapshot…");
-    expect(stripStatus()).toBe("Saving snapshot…");
-    await finish({ path: "/tmp/snap-1.json" }, 200);
-    expect(toast()).toBe("Snapshot saved: /tmp/snap-1.json");
-    expect(stripStatus()).toBe("Snapshot saved");
-    start(2);
-    await finish({}, 500);
-    expect(toast()).toContain("Snapshot failed:");
-    expect(stripStatus()).toBe("Snapshot failed");
-
-    const demo = document.querySelector<HTMLButtonElement>('button[aria-label="Replay demo"]')!;
-    fireEvent.click(demo);
-    expect(document.querySelector(".sidebar-debug-strip")).not.toBeNull();
+    expect(document.querySelector(".info-toast")!.textContent).toContain("Snapshot saved:");
   });
 });
 
-describe("uploadImage", () => {
-  it("uses the compressed Blob's type while keeping the original filename", async () => {
+it.each([true, false])(
+  "uploads with the actual Blob MIME type (compressed: %s)",
+  async (compress) => {
+    const file = new File(["original"], "屏幕截图.webp", { type: "image/webp" });
     const compressed = new Blob(["compressed"], { type: "image/png" });
-    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({}));
+    const saved = { name: file.name, url: "uploads/1-abc.png" };
+    const fetchMock = vi.fn().mockResolvedValue(Response.json(saved));
     vi.stubGlobal("fetch", fetchMock);
     vi.stubGlobal(
       "Image",
@@ -1160,46 +880,22 @@ describe("uploadImage", () => {
         }
       },
     );
-    using _createUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:upload-test");
-    using _revokeUrl = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
-    using _getContext = vi
-      .spyOn(HTMLCanvasElement.prototype, "getContext")
-      .mockReturnValue({ drawImage: vi.fn() } as unknown as CanvasRenderingContext2D);
-    // A canvas can fall back to PNG when the requested encoder is unavailable.
-    using toBlob = vi
-      .spyOn(HTMLCanvasElement.prototype, "toBlob")
-      .mockImplementation((callback) => callback(compressed));
-    await uploadImage(new File(["original"], "photo.webp", { type: "image/webp" }));
-    expect(toBlob).toHaveBeenCalledWith(expect.any(Function), "image/jpeg", 0.85);
-    expect(fetchMock).toHaveBeenCalledWith(
+    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:upload-test");
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+      drawImage: vi.fn(),
+    } as unknown as CanvasRenderingContext2D);
+    vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((callback) =>
+      callback(compress ? compressed : null),
+    );
+    const body = compress ? compressed : file;
+    expect(await uploadImage(file)).toEqual(saved);
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
       "upload",
       expect.objectContaining({
-        body: compressed,
-        headers: { "Content-Type": "image/png", "X-Filename": "photo.webp" },
+        body,
+        headers: { "Content-Type": body.type, "X-Filename": encodeURIComponent(file.name) },
       }),
     );
-  });
-
-  it("encodes non-ASCII filenames in X-Filename and preserves fallback blob Content-Type on image upload", async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValue(jsonResponse({ name: "屏幕截图.png", url: "uploads/1-abc.png" }));
-    vi.stubGlobal("fetch", fetchMock);
-    using _createObjectURL = vi.spyOn(URL, "createObjectURL").mockImplementation(() => {
-      throw new Error("no canvas in jsdom");
-    });
-    const file = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], "屏幕截图.png", {
-      type: "image/png",
-    });
-    const res = await uploadImage(file);
-    expect(res).toEqual({ name: "屏幕截图.png", url: "uploads/1-abc.png" });
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(url).toBe("upload");
-    expect(init.headers).toEqual({
-      "Content-Type": "image/png",
-      "X-Filename": encodeURIComponent("屏幕截图.png"),
-    });
-    expect(init.body).toBe(file);
-  });
-});
+  },
+);

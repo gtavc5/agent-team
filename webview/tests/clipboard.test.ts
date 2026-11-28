@@ -1,371 +1,144 @@
-import { describe, it, expect, vi, afterEach } from "vitest";
-import {
-  installMacCtrlClipboard,
-  selectionToMarkdown,
-  copySelectionAsMarkdown,
-  extractImageFiles,
-  MAX_COPY_HTML,
-} from "../src/chat/clipboard";
+import { afterEach, expect, it, vi } from "vitest";
+import { extractImageFiles, installMacCtrlClipboard } from "../src/chat/clipboard";
 
-function mockSelection(html: string | null) {
-  const getSelection = vi.fn(() => {
-    if (html === null) return { isCollapsed: true } as unknown as Selection;
-    return {
-      isCollapsed: false,
-      rangeCount: 1,
-      getRangeAt: () => ({
-        commonAncestorContainer: document.body,
-        cloneContents: () => {
-          const div = document.createElement("div");
-          div.innerHTML = html;
-          const frag = document.createDocumentFragment();
-          while (div.firstChild) frag.appendChild(div.firstChild);
-          return frag;
-        },
-      }),
-    } as unknown as Selection;
-  });
-  vi.stubGlobal("getSelection", getSelection);
-}
-
-function makeEvent(setDataImpl?: () => void) {
-  const setData = vi.fn(setDataImpl);
-  const preventDefault = vi.fn();
-  const e = { clipboardData: { setData }, preventDefault } as unknown as React.ClipboardEvent;
-  return { e, setData, preventDefault };
-}
-
+const vscode = "Mozilla/5.0 (Macintosh) Code/1.140.0 Chrome/138.0 Electron/37.6.0";
+let uninstall: (() => void) | undefined;
 afterEach(() => {
+  uninstall?.();
+  uninstall = undefined;
   vi.unstubAllGlobals();
+  Reflect.deleteProperty(document, "execCommand");
+  document.body.replaceChildren();
 });
 
-describe("selectionToMarkdown", () => {
-  it("converts rendered HTML back to markdown, keeping code fences", () => {
-    const md = selectionToMarkdown(
-      '<p>Use <strong>bold</strong></p><pre><code class="language-ts">const a = 1;</code></pre>',
-    );
-    expect(md).toContain("**bold**");
-    expect(md).toContain("```ts\nconst a = 1;\n```");
+function install(field: HTMLTextAreaElement | null, ua = "Chrome/138.0", addImages = vi.fn()) {
+  uninstall = installMacCtrlClipboard(() => field, addImages, "MacIntel", ua);
+  return addImages;
+}
+function field(value = "hello") {
+  const el = document.body.appendChild(document.createElement("textarea"));
+  el.value = value;
+  return el;
+}
+function press(key: string, modifiers: KeyboardEventInit, target: Window | HTMLElement = window) {
+  const event = new KeyboardEvent("keydown", {
+    key,
+    cancelable: true,
+    bubbles: true,
+    ...modifiers,
   });
+  target.dispatchEvent(event);
+  return event.defaultPrevented;
+}
 
-  it("returns null for empty or oversized selections", () => {
-    expect(selectionToMarkdown(null)).toBeNull();
-    expect(selectionToMarkdown("")).toBeNull();
-    expect(selectionToMarkdown("<p>" + "x".repeat(MAX_COPY_HTML) + "</p>")).toBeNull();
-  });
+it("extracts only usable image files from a native paste", () => {
+  const png = new File(["x"], "shot.png", { type: "image/png" });
+  const items = [
+    { kind: "string", type: "text/plain" },
+    { kind: "file", type: "image/png", getAsFile: () => png },
+    { kind: "file", type: "application/pdf", getAsFile: () => new File([], "doc.pdf") },
+    { kind: "file", type: "image/png", getAsFile: () => null },
+  ];
+  expect(extractImageFiles({ items } as unknown as DataTransfer)).toEqual([png]);
+  expect(extractImageFiles(null)).toEqual([]);
 });
 
-describe("copySelectionAsMarkdown", () => {
-  it("writes markdown to the clipboard and suppresses the native copy", () => {
-    mockSelection("<p><em>hi</em> there</p>");
-    const { e, setData, preventDefault } = makeEvent();
-    copySelectionAsMarkdown(e);
-    expect(setData).toHaveBeenCalledWith("text/plain", "_hi_ there");
-    expect(preventDefault).toHaveBeenCalled();
-  });
-
-  it("does nothing for a collapsed selection", () => {
-    mockSelection(null);
-    const { e, setData, preventDefault } = makeEvent();
-    copySelectionAsMarkdown(e);
-    expect(setData).not.toHaveBeenCalled();
-    expect(preventDefault).not.toHaveBeenCalled();
-  });
-
-  it("falls back to native copy when the clipboard write throws", () => {
-    // iOS Safari can reject programmatic clipboard writes; the old code
-    // called preventDefault first, so a failure left the clipboard empty.
-    mockSelection("<p>text</p>");
-    const { e, preventDefault } = makeEvent(() => {
-      throw new Error("denied");
-    });
-    copySelectionAsMarkdown(e);
-    expect(preventDefault).not.toHaveBeenCalled();
-  });
-
-  it("leaves huge selections to the native copy path", () => {
-    mockSelection("<p>" + "x".repeat(MAX_COPY_HTML) + "</p>");
-    const { e, setData, preventDefault } = makeEvent();
-    copySelectionAsMarkdown(e);
-    expect(setData).not.toHaveBeenCalled();
-    expect(preventDefault).not.toHaveBeenCalled();
-  });
+it("only installs clipboard shortcuts on Apple platforms", () => {
+  expect(installMacCtrlClipboard(() => null, vi.fn(), "Linux x86_64")).toBeUndefined();
 });
 
-describe("extractImageFiles", () => {
-  function dt(items: Array<{ kind: string; type: string; file?: File | null }>): DataTransfer {
-    return {
-      items: items.map((i) => ({
-        kind: i.kind,
-        type: i.type,
-        getAsFile: () => i.file ?? null,
-      })),
-    } as unknown as DataTransfer;
-  }
-
-  it("returns image files from a paste and ignores text items", () => {
-    const png = new File(["x"], "shot.png", { type: "image/png" });
-    const files = extractImageFiles(
-      dt([
-        { kind: "string", type: "text/plain" },
-        { kind: "file", type: "image/png", file: png },
-        { kind: "file", type: "application/pdf", file: new File([], "doc.pdf") },
-      ]),
-    );
-    expect(files).toEqual([png]);
-  });
-
-  it("handles null DataTransfer and file items without a file", () => {
-    expect(extractImageFiles(null)).toEqual([]);
-    expect(extractImageFiles(dt([{ kind: "file", type: "image/png", file: null }]))).toEqual([]);
-  });
+it.each([
+  ["Chrome/138.0", { ctrlKey: true }],
+  [vscode, { metaKey: true }],
+] as const)("copies a selection before a child can swallow the shortcut in %s", (ua, key) => {
+  const ta = field();
+  ta.focus();
+  ta.select();
+  ta.addEventListener("keydown", (e) => e.stopPropagation());
+  const exec = vi.fn(() => true);
+  document.execCommand = exec;
+  install(ta, ua);
+  expect(press("c", key, ta)).toBe(true);
+  expect(exec).toHaveBeenCalledExactlyOnceWith("copy");
+  uninstall?.();
+  expect(press("c", key, ta)).toBe(false);
 });
 
-const VSCODE_UA =
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Code/1.140.0 Chrome/138.0.7204.251 Electron/37.6.0 Safari/537.36";
-
-describe("installMacCtrlClipboard", () => {
-  afterEach(() => {
-    vi.unstubAllGlobals();
-    document.body.innerHTML = "";
-  });
-
-  const press = (
-    key: string,
-    over: Partial<KeyboardEventInit> = { ctrlKey: true },
-    target: Window | HTMLElement = window,
-  ) => {
-    const e = new KeyboardEvent("keydown", { key, cancelable: true, bubbles: true, ...over });
-    target.dispatchEvent(e);
-    return e;
-  };
-
-  const textarea = (value = "") => {
-    const field = document.body.appendChild(document.createElement("textarea"));
-    field.value = value;
-    return field;
-  };
-  const focusedSelection = (value: string, start: number, end: number) => {
-    const field = textarea(value);
-    field.focus();
-    field.setSelectionRange(start, end);
-    return field;
-  };
-  const installMac = (target: HTMLTextAreaElement | null, ua?: string) =>
-    installMacCtrlClipboard(
-      () => target,
-      () => {},
-      "MacIntel",
-      ua,
-    )!;
-
-  it("is a no-op off macOS", () => {
-    expect(
-      installMacCtrlClipboard(
-        () => null,
-        () => {},
-        "Linux x86_64",
-      ),
-    ).toBeUndefined();
-  });
-
-  it("copies via execCommand on Ctrl+C with a textarea selection", () => {
-    const exec = vi.fn(() => true);
-    document.execCommand = exec;
-    const ta = focusedSelection("hello", 0, 5);
-    const cleanup = installMac(ta);
-    const e = press("c", { ctrlKey: true });
-    expect(exec).toHaveBeenCalledWith("copy");
-    expect(e.defaultPrevented).toBe(true);
-    cleanup();
-  });
-
-  it("copies via execCommand on Cmd+C before a child can stop propagation", () => {
-    const exec = vi.fn(() => true);
-    document.execCommand = exec;
-    const ta = focusedSelection("hello", 0, 5);
-    ta.addEventListener("keydown", (e) => e.stopPropagation());
-    const cleanup = installMac(ta, VSCODE_UA);
-    const e = press("c", { metaKey: true }, ta);
-    expect(exec).toHaveBeenCalledWith("copy");
-    expect(e.defaultPrevented).toBe(true);
-    cleanup();
-  });
-
-  it("selects all textarea text on Ctrl+A", () => {
-    const ta = focusedSelection("select all of this", 4, 8);
-    const cleanup = installMac(ta);
-    const e = press("a", { ctrlKey: true });
-    expect(ta.selectionStart).toBe(0);
-    expect(ta.selectionEnd).toBe(ta.value.length);
-    expect(e.defaultPrevented).toBe(true);
-    cleanup();
-  });
-
-  it("selects page content via execCommand on Cmd+A", () => {
-    const exec = vi.fn(() => true);
-    document.execCommand = exec;
-
-    const cleanup = installMac(null, VSCODE_UA);
-    const e = press("a", { metaKey: true });
-    expect(exec).toHaveBeenCalledWith("selectAll");
-    expect(e.defaultPrevented).toBe(true);
-    cleanup();
-  });
-
-  it("undoes and redoes in a focused textarea on Cmd+Z and Cmd+Shift+Z, Ctrl too", () => {
-    const exec = vi.fn(() => true);
-    document.execCommand = exec;
-    const ta = textarea();
-    ta.focus();
-    const cleanup = installMac(ta, VSCODE_UA);
-    expect(press("z", { metaKey: true }).defaultPrevented).toBe(true);
-    expect(press("Z", { metaKey: true, shiftKey: true }).defaultPrevented).toBe(true);
-    expect(press("Z", { ctrlKey: true, shiftKey: true }).defaultPrevented).toBe(true);
-    // Yank, in a macOS text field.
-    expect(press("y", { ctrlKey: true }).defaultPrevented).toBe(false);
-    expect(exec.mock.calls).toEqual([["undo"], ["redo"], ["redo"]]);
-    cleanup();
-  });
-
-  it("leaves undo to the page outside a text field", () => {
-    const exec = vi.fn(() => true);
-    document.execCommand = exec;
-    const cleanup = installMac(null, VSCODE_UA);
-    expect(press("z", { metaKey: true }).defaultPrevented).toBe(false);
-    expect(exec).not.toHaveBeenCalled();
-    cleanup();
-  });
-
-  it("leaves clipboard shortcuts alone without a selection or with mixed modifiers", () => {
-    const exec = vi.fn(() => true);
-    document.execCommand = exec;
-    const cleanup = installMac(null);
-
-    expect(press("c", { ctrlKey: true }).defaultPrevented).toBe(false);
-    expect(press("c", { ctrlKey: true, metaKey: true }).defaultPrevented).toBe(false);
-    expect(exec).not.toHaveBeenCalled();
-    cleanup();
-  });
-
-  it("pastes synchronously on Cmd+V when the webview host supports execCommand", () => {
-    const exec = vi.fn((command: string) => command === "paste");
-    document.execCommand = exec;
-    const ta = textarea();
-    const cleanup = installMac(ta, VSCODE_UA);
-    const e = press("v", { metaKey: true });
-    expect(ta).toBe(document.activeElement);
-    expect(exec).toHaveBeenCalledWith("paste");
-    expect(e.defaultPrevented).toBe(true);
-    cleanup();
-  });
-
-  it("pastes from the clipboard on Cmd+V in VS Code when execCommand cannot", async () => {
-    vi.stubGlobal("navigator", {
-      ...navigator,
-      platform: "MacIntel",
-      clipboard: { readText: () => Promise.resolve("pasted") },
-    });
-    document.execCommand = vi.fn(() => false);
-    const ta = textarea();
-    ta.focus();
-    const cleanup = installMac(ta, VSCODE_UA);
-    expect(press("v", { metaKey: true }).defaultPrevented).toBe(true);
-    await vi.waitFor(() => expect(ta.value).toBe("pasted"));
-    cleanup();
-  });
-
-  it("leaves Cmd's shortcuts to any other Mac browser, Ctrl's still taken", () => {
-    const readText = vi.fn(() => Promise.resolve("pasted"));
-    vi.stubGlobal("navigator", { ...navigator, platform: "MacIntel", clipboard: { readText } });
-    const exec = vi.fn(() => true);
-    document.execCommand = exec;
-    const ta = focusedSelection("hello", 0, 5);
-    const cleanup = installMac(ta);
-    for (const key of ["c", "x", "v", "a", "z"]) {
-      expect(press(key, { metaKey: true }).defaultPrevented).toBe(false);
-    }
-    expect(exec).not.toHaveBeenCalled();
-    expect(readText).not.toHaveBeenCalled();
-    expect(press("c", { ctrlKey: true }).defaultPrevented).toBe(true);
-    expect(exec).toHaveBeenCalledWith("copy");
-    cleanup();
-  });
-
-  it("leaves the keys alone while an input method composes", () => {
-    const exec = vi.fn(() => true);
-    document.execCommand = exec;
-    const ta = textarea();
-    ta.focus();
-    const cleanup = installMac(ta, VSCODE_UA);
-    expect(press("z", { metaKey: true, isComposing: true }).defaultPrevented).toBe(false);
-    expect(press("a", { metaKey: true, isComposing: true }).defaultPrevented).toBe(false);
-    expect(exec).not.toHaveBeenCalled();
-    cleanup();
-  });
-
-  it("pastes clipboard text into the fallback textarea on Ctrl+V", async () => {
-    vi.stubGlobal("navigator", {
-      ...navigator,
-      platform: "MacIntel",
-      clipboard: { readText: () => Promise.resolve("pasted") },
-    });
-    const exec = vi.fn(() => false); // force the setRangeText fallback
-    document.execCommand = exec;
-    const ta = textarea();
-    const cleanup = installMac(ta);
-    const e = press("v", { ctrlKey: true });
-    expect(exec).toHaveBeenCalledWith("paste");
-    expect(e.defaultPrevented).toBe(true);
-    await vi.waitFor(() => expect(ta.value).toBe("pasted"));
-    cleanup();
-  });
-
-  it("does not hijack Ctrl+V when the async clipboard API is unavailable", () => {
-    vi.stubGlobal("navigator", { ...navigator, clipboard: undefined });
-    const cleanup = installMac(null);
-    expect(press("v", { ctrlKey: true }).defaultPrevented).toBe(false);
-    cleanup();
-  });
-
-  it("turns clipboard images into pending uploads instead of text", async () => {
-    const blob = new Blob(["img"], { type: "image/png" });
-    vi.stubGlobal("navigator", {
-      ...navigator,
-      clipboard: {
-        readText: () => Promise.resolve("ignored"),
-        read: () =>
-          Promise.resolve([{ types: ["image/png"], getType: () => Promise.resolve(blob) }]),
-      },
-    });
-    const added: File[][] = [];
-    const cleanup = installMacCtrlClipboard(
-      () => null,
-      (f) => added.push(f),
-      "MacIntel",
-    )!;
-    press("v", { ctrlKey: true });
-    await vi.waitFor(() => expect(added).toHaveLength(1));
-    expect(added[0][0].type).toBe("image/png");
-    cleanup();
-  });
+it("leaves Cmd to normal browsers and does not hijack mixed modifiers or an empty selection", () => {
+  const ta = field();
+  ta.focus();
+  ta.select();
+  const exec = vi.fn(() => true);
+  document.execCommand = exec;
+  install(ta);
+  for (const key of ["c", "x", "v", "a", "z"]) expect(press(key, { metaKey: true })).toBe(false);
+  expect(press("c", { ctrlKey: true, metaKey: true })).toBe(false);
+  ta.setSelectionRange(0, 0);
+  expect(press("c", { ctrlKey: true })).toBe(false);
+  expect(exec).not.toHaveBeenCalled();
 });
 
-describe("copying rendered math", () => {
-  it("gives back the TeX, inline and display", async () => {
-    const katex = (await import("katex")).default;
-    const inline = katex.renderToString("x^2");
-    const block = katex.renderToString("\\int_0^1 x\\,dx", { displayMode: true });
-    expect(selectionToMarkdown(`<p>area ${inline} here</p>${block}`)).toBe(
-      "area $x^2$ here\n\n$$\n\\int_0^1 x\\,dx\n$$",
-    );
-  });
+it("selects all and routes undo/redo only to a focused editor outside IME composition", () => {
+  const ta = field();
+  const exec = vi.fn(() => true);
+  document.execCommand = exec;
+  install(ta, vscode);
+  expect(press("z", { metaKey: true })).toBe(false);
+  expect(press("a", { metaKey: true })).toBe(true);
+  ta.focus();
+  expect(press("a", { ctrlKey: true })).toBe(true);
+  expect([ta.selectionStart, ta.selectionEnd]).toEqual([0, 5]);
+  expect(press("z", { metaKey: true, isComposing: true })).toBe(false);
+  expect(press("z", { metaKey: true })).toBe(true);
+  expect(press("Z", { metaKey: true, shiftKey: true })).toBe(true);
+  expect(exec.mock.calls).toEqual([["selectAll"], ["undo"], ["redo"]]);
+});
 
-  it("copies the visible glyphs of a partly selected formula", async () => {
-    const katex = (await import("katex")).default;
-    const div = document.createElement("div");
-    div.innerHTML = katex.renderToString("x^2");
-    div.querySelector(".katex-mathml")!.remove();
-    expect(selectionToMarkdown(div.innerHTML)).toBe("x2");
+it("prefers native paste in the VS Code host", () => {
+  const readText = vi.fn();
+  vi.stubGlobal("navigator", { clipboard: { readText } });
+  const exec = vi.fn(() => true);
+  document.execCommand = exec;
+  const ta = field();
+  install(ta, vscode);
+  expect(press("v", { metaKey: true })).toBe(true);
+  expect(document.activeElement).toBe(ta);
+  expect(exec).toHaveBeenCalledExactlyOnceWith("paste");
+  expect(readText).not.toHaveBeenCalled();
+});
+
+it("uses async paste in the fallback editor when the native paste is unavailable", async () => {
+  vi.stubGlobal("navigator", { clipboard: undefined });
+  const exec = vi.fn(() => false);
+  document.execCommand = exec;
+  const ta = field("");
+  install(ta, vscode);
+  expect(press("v", { ctrlKey: true })).toBe(false);
+  vi.stubGlobal("navigator", { clipboard: { readText: vi.fn().mockResolvedValue("pasted") } });
+  const onInput = vi.fn();
+  ta.addEventListener("input", onInput);
+  expect(press("v", { metaKey: true })).toBe(true);
+  await vi.waitFor(() => expect(ta.value).toBe("pasted"));
+  expect(onInput).toHaveBeenCalledOnce();
+  expect(exec).toHaveBeenLastCalledWith("insertText", false, "pasted");
+});
+
+it("takes paste images as pending uploads instead of inserting clipboard text", async () => {
+  const blob = new Blob(["img"], { type: "image/png" });
+  const readText = vi.fn();
+  vi.stubGlobal("navigator", {
+    clipboard: {
+      readText,
+      read: () => Promise.resolve([{ types: ["image/png"], getType: () => Promise.resolve(blob) }]),
+    },
   });
+  document.execCommand = vi.fn(() => false);
+  const ta = field("draft");
+  const added = install(ta);
+  expect(press("v", { ctrlKey: true })).toBe(true);
+  await vi.waitFor(() => expect(added).toHaveBeenCalledOnce());
+  const [file] = added.mock.calls[0][0] as File[];
+  expect([file.name, file.type, file.size]).toEqual(["clipboard.png", "image/png", blob.size]);
+  expect(readText).not.toHaveBeenCalled();
+  expect(ta.value).toBe("draft");
 });

@@ -1,531 +1,169 @@
-import { describe, it, expect, vi } from "vitest";
-import { render } from "@testing-library/react";
+import { fireEvent, render } from "@testing-library/react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { ComponentProps } from "react";
+import { expect, it, vi } from "vitest";
+import { FileOpenContext } from "../src/chat/fileRef";
+import { InlineMd, loadMath, MdBlock, StreamingMdBlock } from "../src/chat/markdown";
+import { EventItem } from "../src/chat/messages";
 
-const parsed = vi.hoisted(() => ({ texts: [] as string[] }));
+const parsed = vi.hoisted(() => [] as unknown[]);
 vi.mock("react-markdown", async (importOriginal) => {
   const real = await importOriginal<typeof import("react-markdown")>();
-  const Counted = (props: ComponentProps<typeof real.default>) => {
-    parsed.texts.push(typeof props.children === "string" ? props.children : "");
-    return real.default(props);
+  return {
+    ...real,
+    default: (props: ComponentProps<typeof real.default>) => {
+      parsed.push(props.children);
+      return real.default(props);
+    },
   };
-  return { ...real, default: Counted };
 });
 
-import {
-  InlineMd,
-  MdBlock,
-  StreamingMdBlock,
-  markdownBlocks,
-  loadMath,
-  ProsePathContext,
-} from "../src/chat/markdown";
-import { EventItem, MessageItem } from "../src/chat/messages";
-import type { AgentInfo, Message } from "../src/state/useServer";
-import { FileOpenContext } from "../src/chat/fileRef";
-
-const agents: AgentInfo[] = [
-  { id: "a1", name: "Alice", model: "m", avatar: "🤖", color: "#888", isDefault: true },
-];
-
-describe("links in agent markdown", () => {
-  it("opens web links in a new tab and never navigates the app itself", () => {
-    // Real agent output links local files; in a home-screen app a
-    // same-origin href lands on "Not found" with no way back.
-    const { container } = render(
-      <MdBlock>
-        {"See [ASTImporter.cpp:514](/home/u/llvm/ASTImporter.cpp:514) and [PR](https://x.y/pull/1)"}
-      </MdBlock>,
-    );
-    const links = [...container.querySelectorAll("a")];
-    expect(links.map((a) => [a.getAttribute("href"), a.target, a.rel])).toEqual([
-      ["https://x.y/pull/1", "_blank", "noopener noreferrer"],
-    ]);
-    const path = container.querySelector("code")!;
-    expect(path.textContent).toBe("ASTImporter.cpp:514");
-    expect(path.title).toBe("/home/u/llvm/ASTImporter.cpp:514");
-  });
-
-  it("uses one code box for backticked file-ref labels and keeps web code inside its anchor", () => {
-    const open = vi.fn();
-    const { container } = render(
-      <FileOpenContext.Provider value={open}>
-        <MdBlock>
-          {
-            "[`initialIdleWorkers()`](file:///repo/groups.ts#L133-L146) and [`docs`](https://example.test)"
-          }
-        </MdBlock>
-      </FileOpenContext.Provider>,
-    );
-    const local = container.querySelector<HTMLElement>("code.file-ref")!;
-    expect(local.textContent).toBe("initialIdleWorkers()");
-    expect(local.querySelector("code")).toBeNull();
-    expect(container.querySelectorAll("code code")).toHaveLength(0);
-    expect(local.title).toBe("/repo/groups.ts#L133-L146");
-    const external = container.querySelector("a")!;
-    expect(external.href).toBe("https://example.test/");
-    expect(external.querySelector("code")?.textContent).toBe("docs");
-  });
-});
-
-// Markdown whose top-level blocks a naive blank-line split would break.
-const SAMPLE = [
-  "## Plan",
-  "Intro paragraph with `code`.",
-  "",
-  "- tight item",
-  "- second",
-  "",
-  "- loose item after a blank",
-  "",
-  "  continued inside the item",
-  "",
-  "1. one",
-  "",
-  "2. two",
-  "",
-  "```ts",
-  "const a = 1;",
-  "",
-  "const b = 2;",
-  "```",
-  "",
-  "    indented code",
-  "",
-  "    more indented code",
-  "",
-  "> quote",
-  "",
-  "| a | b |",
-  "| - | - |",
-  "| 1 | 2 |",
-  "",
-  "~~~",
-  "tilde fence",
-  "",
-  "~~~",
-  "Last paragraph.",
-].join("\n");
-
-const staticMd = (text: string) => renderToStaticMarkup(<MdBlock>{text}</MdBlock>);
-const staticStream = (text: string) =>
-  renderToStaticMarkup(<StreamingMdBlock>{text}</StreamingMdBlock>);
-const md = (text: string) => render(<MdBlock>{text}</MdBlock>).container;
-const html = (text: string) => md(text).innerHTML;
-async function math(text: string) {
-  await loadMath();
-  return md(text);
-}
-
-describe("streaming markdown blocks", () => {
-  it("splits only where a new top-level block starts", () => {
-    // A list item or an indented line may continue what came before.
-    expect(markdownBlocks("a\n\nb\n\n- x\n\n- y\n\n  z\n\nc")).toEqual([
-      "a\n",
-      "b\n\n- x\n\n- y\n\n  z\n",
-      "c",
-    ]);
-    expect(markdownBlocks("```\na\n\nb\n```\n\nc")).toEqual(["```\na\n\nb\n```\n", "c"]);
-    // Reference definitions resolve across the whole text, also from a quote.
-    expect(markdownBlocks("see [x]\n\n[x]: https://a.b")).toHaveLength(1);
-    expect(markdownBlocks("see [x]\n\n> [x]: https://a.b")).toHaveLength(1);
-    // HTML blocks that run across blank lines.
-    expect(markdownBlocks("a\n\n<pre>\nx\n\ny\n</pre>\n\nb")).toHaveLength(1);
-  });
-
-  it("resolves references with escaped closing brackets in their label", () => {
-    const text = "See [docs][a\\]b].\n\n[a\\]b]: https://example.com";
-    const whole = staticMd(text);
-    expect(whole).toContain('href="https://example.com"');
-    expect(staticStream(text)).toBe(whole);
-  });
-
-  it("matches one parse around HTML comments and inline triple backticks", () => {
-    const same = (text: string) => expect(staticStream(text)).toBe(staticMd(text));
-    same("Before.\n\n<!--\nhidden\n\nstill hidden\n-->\n\nAfter.");
-    same("```x``` is inline here.\n\nText.\n\n```\ncode 1\n\ncode 2\n```\n\nEnd.");
-  });
-
-  it("renders exactly what one parse of the whole text renders, at every length", () => {
-    for (let cut = 1; cut <= SAMPLE.length; cut += 7) {
-      const text = SAMPLE.slice(0, cut);
-      expect(staticStream(text)).toBe(staticMd(text));
-    }
-  });
-
-  it("re-parses only the last block of a growing reply", () => {
-    const msg = (content: string): Message => ({
-      id: "m1",
-      kind: "agent",
-      agentId: "a1",
-      content,
-      timestamp: 0,
-      status: "streaming",
-    });
-    const head = "First paragraph.\n\n```ts\nconst a = 1;\n```\n\nSecond ";
-    const { rerender } = render(<MessageItem msg={msg(head)} agents={agents} />);
-    parsed.texts.length = 0;
-    rerender(<MessageItem msg={msg(head + "paragraph")} agents={agents} />);
-    expect(parsed.texts).toEqual(["Second paragraph"]);
-  });
-});
-
-describe("code highlighting", () => {
-  it("highlights fenced code in a known language", () => {
-    const { container } = render(<MdBlock>{"```cpp\nint main() { return 0; }\n```"}</MdBlock>);
-    const code = container.querySelector("pre code")!;
-    expect(code.classList.contains("hljs")).toBe(true);
-    expect(code.querySelector(".hljs-keyword, .hljs-type")).not.toBeNull();
-  });
-
-  it("styles an unknown language as code without colouring it", () => {
-    const { container } = render(<MdBlock>{"```nosuchlang\nx = 1\n```"}</MdBlock>);
-    const code = container.querySelector("pre code")!;
-    expect(code.classList.contains("hljs")).toBe(true);
-    expect(code.children).toHaveLength(0);
-    expect(code.textContent).toBe("x = 1\n");
-  });
-
-  it("leaves a block without a language untouched", () => {
-    const { container } = render(<MdBlock>{"```\nplain text\n```"}</MdBlock>);
-    const code = container.querySelector("pre code")!;
-    expect(code.className).toBe("");
-    expect(code.textContent).toBe("plain text\n");
-  });
-});
-
-describe("bare links in Chinese prose", () => {
-  const links = (md: string) => {
-    const { container } = render(<MdBlock>{md}</MdBlock>);
-    return {
-      hrefs: [...container.querySelectorAll("a")].map((a) => a.getAttribute("href")),
-      text: container.textContent,
-    };
-  };
-
-  it("ends a bare URL at the first CJK character or full-width punctuation", () => {
-    expect(links("见 https://github.com/a/b，然后看").hrefs).toEqual(["https://github.com/a/b"]);
-    expect(links("https://x.com/path的说明").hrefs).toEqual(["https://x.com/path"]);
-    expect(links("访问https://x.com/a.。好")).toEqual({
-      hrefs: ["https://x.com/a"],
-      text: "访问https://x.com/a.。好",
-    });
-    expect(links("www.example.com。下一句").hrefs).toEqual(["http://www.example.com"]);
-  });
-
-  it("keeps a bold URL bold", () => {
-    const { container } = render(<MdBlock>{"链接：**https://x.com/a**，然后看"}</MdBlock>);
-    const link = container.querySelector("strong > a")!;
-    expect(link.getAttribute("href")).toBe("https://x.com/a");
-    expect(container.textContent).toBe("链接：https://x.com/a，然后看");
-  });
-
-  it("links every URL GFM had folded into one", () => {
-    expect(links("https://a.com，https://b.com/x。").hrefs).toEqual([
-      "https://a.com",
-      "https://b.com/x",
-    ]);
-  });
-
-  it("keeps links whose extent is spelled out", () => {
-    const wiki = "https://zh.wikipedia.org/wiki/中文";
-    expect(links(`<${wiki}> 和 [中文](${wiki})`).hrefs).toEqual([encodeURI(wiki), encodeURI(wiki)]);
-    expect(links("plain https://x.com/a, then").hrefs).toEqual(["https://x.com/a"]);
-  });
-});
-
-describe("math", () => {
-  it("renders inline and display math once KaTeX has loaded", async () => {
-    const { container, findAllByText } = render(
-      <MdBlock>{"Euler: $e^{i\\pi} + 1 = 0$\n\n$$\n\\int_0^1 x\\,dx\n$$"}</MdBlock>,
-    );
-    await loadMath();
-    await findAllByText((_, el) => el?.classList.contains("katex") ?? false);
-    expect(container.querySelectorAll(".katex")).toHaveLength(2);
-    expect(container.querySelectorAll(".katex-display")).toHaveLength(1);
-    expect(container.textContent).not.toContain("$");
-  });
-
-  it("renders formulas with Chinese in \\text{…}, a slipped underscore there included", async () => {
-    await loadMath();
-    const { container } = render(
+it("isolates external navigation and only opens a file reference through the workspace", () => {
+  const open = vi.fn();
+  const { container, getByRole } = render(
+    <FileOpenContext.Provider value={open}>
       <MdBlock>
         {[
-          "*   原来需要：$\\text{模型数} \\times (8\\text{ Prologue} \\times \\text{split_k} + 14\\text{ Mega})$；",
-          "*   **精简后只需要**：**$3\\text{ 个 Prologue} + 4\\text{ 个 Mega} = 7\\text{ 个实例}$**（最多十几个）",
-        ].join("\n")}
-      </MdBlock>,
-    );
-    expect(container.querySelectorAll(".katex")).toHaveLength(2);
-    expect(container.querySelector(".katex-error")).toBeNull();
-    expect(container.querySelector("strong .katex")).not.toBeNull();
-    expect(container.textContent).not.toContain("$");
-  });
-
-  it("renders text inside embedded math without losing subscripts", async () => {
-    const container = await math(String.raw`$$\text{first_item $x_i=\text{foo_bar}$ last_item}$$`);
-    expect(container.querySelector(".katex-error")).toBeNull();
-    expect(container.querySelector(".katex math msub > mi")?.textContent).toBe("x");
-    expect(container.querySelector(".katex math mtext")?.textContent).toContain("first_item");
-    expect(container.querySelector(".katex math")?.textContent).toContain("foo_bar");
-  });
-
-  it("ignores TeX comments when tracking text and math modes", async () => {
-    const source = ["$$", String.raw`\text{Label $x % \text{`, "_i", "% }", "$}", "$$"].join("\n");
-    const container = await math(source);
-    expect(container.querySelector(".katex-error")).toBeNull();
-    expect(container.querySelector(".katex math msub")?.textContent).toBe("xi");
-  });
-
-  it("leaves prices and code alone", async () => {
-    const container = await math("costs $5 and $10, run `echo $a$`");
-    expect(container.querySelector(".katex")).toBeNull();
-    expect(container.textContent).toBe("costs $5 and $10, run echo $a$");
-  });
-
-  it("renders a ```math fence as display math, not as highlighted code", async () => {
-    const container = await math("```math\nE = mc^2\n```");
-    expect(container.querySelector(".katex-display")).not.toBeNull();
-    expect(container.querySelector(".hljs")).toBeNull();
-  });
-
-  it("renders display math with TeX on its $$ lines, and what follows as text", async () => {
-    const container = await math("$$\\begin{aligned}\na &= b\n\\end{aligned}$$\n\nAfter.");
-    expect(container.querySelector(".katex-display")).not.toBeNull();
-    expect(container.querySelector(".katex-error")).toBeNull();
-    expect(container.querySelector("p")?.textContent).toBe("After.");
-  });
-
-  it("keeps splitting a streaming reply after a display block with TeX on its lines", () => {
-    expect(markdownBlocks("$$x = 1 \\\\\ny = 2\n$$\n\nA\n\nB")).toHaveLength(3);
-  });
-
-  it("keeps a display block whole while streaming across a blank line", () => {
-    expect(markdownBlocks("a\n\n$$\nx\n\ny\n$$\n\nb")).toEqual(["a\n", "$$\nx\n\ny\n$$\n", "b"]);
-  });
+          "[`local`](file:///repo/my%20file.ts#L3-L5)",
+          "[docs](https://example.test/guide)",
+          "[unsafe](javascript:void)",
+          "[unsupported](irc://example.test/room)",
+          "[fragment](#local)",
+        ].join(" · ")}
+      </MdBlock>
+    </FileOpenContext.Provider>,
+  );
+  const links = [...container.querySelectorAll("a")];
+  expect(links.map((a) => [a.textContent, a.getAttribute("href"), a.target, a.rel])).toEqual([
+    ["docs", "https://example.test/guide", "_blank", "noopener noreferrer"],
+  ]);
+  const local = getByRole("button", { name: "local" });
+  expect(local.querySelector("code")).toBeNull();
+  expect(container.querySelectorAll(".file-ref")).toHaveLength(1);
+  const inert = [...container.querySelectorAll("code:not(.file-ref)")];
+  expect(inert.map((el) => el.textContent)).toEqual(["unsafe", "unsupported", "fragment"]);
+  inert.forEach((el) => fireEvent.click(el));
+  expect(open).not.toHaveBeenCalled();
+  fireEvent.click(local);
+  expect(open).toHaveBeenCalledExactlyOnceWith("/repo/my file.ts#L3-L5");
 });
 
-describe("thinking Markdown", () => {
-  it("shows shell text and paths verbatim alongside real math and emphasis", async () => {
-    await loadMath();
-    const shell = String.raw`find . \( -name '*.ts' -o -name '*.tsx' \); echo $(cmd1):$(cmd2); \[ -f foo_bar.ts \]; test \[ $a = $b \]; sed 's/\(foo\)/bar/'; grep '\(a\|b\)'; git log --grep="*foo*"; awk '{ print $1/$2 }'; $HOME/$USER`;
-    const paths = "/a/_b_/c, /tmp/_test_dir_/file.ts, src/foo/*/bar/*/baz.ts, rm *.tmp *.bak";
-    const { container } = render(
-      <EventItem
-        ev={{
-          kind: "thinking",
-          content: `${shell}; $O(n \\log n)$; ${paths}; *见下文* **重点** _note_`,
-        }}
-      />,
-    );
-    const body = container.querySelector(".event-thinking .event-content p")!;
-    expect(body.textContent).toContain(shell);
-    expect(body.textContent).toContain(paths);
-    expect([...body.querySelectorAll("em, strong")].map((node) => node.textContent)).toEqual([
-      "见下文",
-      "重点",
-      "note",
-    ]);
-    expect(body.querySelectorAll(".katex")).toHaveLength(1);
-    expect(body.querySelector(".katex-error")).toBeNull();
-  });
-
-  it.each([
-    String.raw`find . \( -name '*.ts'`,
-    'git log --grep="*foo*',
-    'printf "*foo*"',
-    "echo $(printf $x$)",
-    "$HOME:$(pwd) and PATH=$PATH:$(pwd)/bin and $HOME:${USER}",
-    String.raw`test \[ ! -f foo_bar.ts \]; test \[ "$a" = "$b" \]; \[ $? -eq 0 \]; \[ ${"${#arr[@]}"} -gt 0 \]`,
-    String.raw`find . \( ! -name '*.ts' -o \( -name '*.tsx' \) \)`,
-    String.raw`find . -name '*foo*'; grep --color=always -e 'a|b' -e '\(c\)'; sed -e 's/\(a\)/b/' -e 's/\(c\)/d/'`,
-    "rm **/foo/** */foo/*",
-  ])("keeps draft or shell syntax literal in %s", async (source) => {
-    await loadMath();
-    const { container } = render(<MdBlock thinking>{source}</MdBlock>);
-    expect(container.textContent).toBe(source);
-    expect(container.querySelector("em, strong, .katex, .katex-error")).toBeNull();
-  });
-
-  it("distinguishes unary minus and emphasis around a path from shell markers", async () => {
-    await loadMath();
-    const source = String.raw`\( -x \) and \( -x + y \) and \(-x_1 + x_2\) and \[ -a + b = 0 \]; **src/foo/*/bar.ts**`;
-    const { container } = render(<MdBlock thinking>{source}</MdBlock>);
-    expect(container.querySelectorAll(".katex")).toHaveLength(4);
-    expect(container.querySelector(".katex-error")).toBeNull();
-    expect(container.querySelector("strong")?.textContent).toBe("src/foo/*/bar.ts");
-  });
-
-  it("keeps ordinary Markdown and TeX in a thinking block", async () => {
-    await loadMath();
-    const content = [
-      "## Plan",
-      "- **Use** *this*: `echo $x$`",
-      "> [Docs](https://example.test/$v$/a), https://example.test/a?$x=$y",
-      "",
-      String.raw`$a + b$; \(\sum_i x_i\); SiO$_2$`,
-      "",
-      String.raw`\[\frac{a}{b}\]`,
-      "",
-      String.raw`$$\text{sample}$$`,
-      "",
-      "```sh",
-      String.raw`rm /tmp/_a_/*.tmp; find . \( -name '*x*' \)`,
-      "```",
-    ];
-    const { container } = render(
-      <EventItem ev={{ kind: "thinking", content: content.join("\n") }} />,
-    );
-    const body = container.querySelector(".event-thinking .event-content")!;
-    expect(body.querySelector("h2")?.textContent).toBe("Plan");
-    expect(body.querySelector("li strong")?.textContent).toBe("Use");
-    expect(body.querySelector("li em")?.textContent).toBe("this");
-    expect(body.querySelector("li code")?.textContent).toBe("echo $x$");
-    expect(
-      [...body.querySelectorAll("blockquote a")].map((link) => link.getAttribute("href")),
-    ).toEqual(["https://example.test/$v$/a", "https://example.test/a?$x=$y"]);
-    expect(body.querySelector("pre code")?.textContent).toBe(`${content.at(-2)}\n`);
-    expect(body.querySelectorAll(".katex")).toHaveLength(5);
-    expect(body.querySelectorAll(".katex-display")).toHaveLength(2);
-    expect(body.querySelector(".katex-error")).toBeNull();
-  });
+it("admits Markdown line breaks and block folds, not raw HTML or event attributes", () => {
+  const { container } = render(
+    <MdBlock>
+      {[
+        "- first<br>second",
+        "| Head |\n|---|\n| one<BR />two |",
+        "<details open><summary>Facts</summary>\n\n**body**\n\n</details>",
+        'use <details> here; <script>probe</script> and <kbd onmouseover="probe">key</kbd>',
+      ].join("\n\n")}
+    </MdBlock>,
+  );
+  expect(container.querySelector("li br")).not.toBeNull();
+  expect(container.querySelector("td br")).not.toBeNull();
+  expect(container.querySelector("details[open] summary")?.textContent).toBe("Facts");
+  expect(container.querySelector("details strong")?.textContent).toBe("body");
+  expect(container.querySelectorAll("details")).toHaveLength(1);
+  expect(container.querySelector("script, kbd, [onmouseover]")).toBeNull();
+  expect(container.textContent).toContain("use <details> here; <script>probe</script>");
 });
 
-describe("math loading", () => {
-  it("retries after a failed load instead of staying raw", async () => {
-    vi.resetModules();
-    let fail = true;
-    vi.doMock("../src/chat/mathPlugins", async (importOriginal) => {
-      if (fail) throw new Error("chunk gone");
-      return importOriginal();
-    });
+it.each([
+  "Intro\n\n- one\n\n- two\n\n  continued\n\n```ts\nconst a = 1;\n\nconst b = 2;\n```\n\nEnd.",
+  "```x``` is inline.\n\n<!--\nhidden\n\ncomment\n-->\n\nAfter.",
+  "Intro\n\n<details><summary>S</summary>\n\n- x\n\n</details>\n\nEnd.",
+])("matches a full Markdown parse during streaming: %s", (source) => {
+  for (let end = 1; end <= source.length; end++) {
+    const text = source.slice(0, end);
+    expect(renderToStaticMarkup(<StreamingMdBlock>{text}</StreamingMdBlock>)).toBe(
+      renderToStaticMarkup(<MdBlock>{text}</MdBlock>),
+    );
+  }
+});
+
+it("resolves escaped reference labels across streamed blocks", () => {
+  const { getByRole } = render(
+    <StreamingMdBlock>{"See [docs][a\\]b].\n\n[a\\]b]: https://example.test"}</StreamingMdBlock>,
+  );
+  expect(getByRole("link", { name: "docs" }).getAttribute("href")).toBe("https://example.test");
+});
+
+it("re-parses only the growing block", () => {
+  const head = "First paragraph.\n\n```ts\nconst a = 1;\n```\n\nSecond ";
+  const { rerender } = render(<StreamingMdBlock>{head}</StreamingMdBlock>);
+  parsed.length = 0;
+  rerender(<StreamingMdBlock>{head + "paragraph"}</StreamingMdBlock>);
+  expect(parsed).toEqual(["Second paragraph"]);
+});
+
+it("highlights supported code without interpreting an unknown language", () => {
+  const { container } = render(
+    <MdBlock>{"```cpp\nint x = 0;\n```\n\n```unknown\nx = 1\n```"}</MdBlock>,
+  );
+  const [known, unknown] = container.querySelectorAll("pre code");
+  expect(known.querySelector(".hljs-type, .hljs-keyword")).not.toBeNull();
+  expect(unknown.childElementCount).toBe(0);
+  expect(unknown.textContent).toBe("x = 1\n");
+});
+
+it("preserves CJK emphasis and separates bare URLs at punctuation, not explicit URLs", () => {
+  const { container } = render(
+    <MdBlock>
+      {"状态是**“done”**。链接：**https://x.com/a**，https://y.com/b。 [中文](https://z.com/中文)"}
+    </MdBlock>,
+  );
+  expect([...container.querySelectorAll("a")].map((a) => a.getAttribute("href"))).toEqual([
+    "https://x.com/a",
+    "https://y.com/b",
+    encodeURI("https://z.com/中文"),
+  ]);
+  expect([...container.querySelectorAll("strong")].map((el) => el.textContent)).toEqual([
+    "“done”",
+    "https://x.com/a",
+  ]);
+});
+
+it("renders real math and emphasis in thinking without interpreting shell or path syntax", async () => {
+  await loadMath();
+  const literal = String.raw`find . \( -name '*.ts' \); echo $(a):$(b); test \[ $a = $b \]; /a/_b_/c`;
+  const { container } = render(
+    <EventItem
+      ev={{
+        kind: "thinking",
+        content: `${literal}; **src/foo/*/bar.ts**; ${String.raw`\(-x_1 + x_2\)`}`,
+      }}
+    />,
+  );
+  const body = container.querySelector(".event-thinking .event-content")!;
+  expect(body.textContent).toContain(literal);
+  expect([...body.querySelectorAll("em, strong")].map((node) => node.textContent)).toEqual([
+    "src/foo/*/bar.ts",
+  ]);
+  expect(body.querySelectorAll(".katex")).toHaveLength(1);
+  expect(body.querySelector(".katex-error")).toBeNull();
+});
+
+it("retries the math chunk after a failed load", async () => {
+  vi.resetModules();
+  let fail = true;
+  vi.doMock("../src/chat/mathPlugins", async (importOriginal) => {
+    if (fail) throw new Error("chunk gone");
+    return importOriginal();
+  });
+  try {
     const { loadMath: load } = await import("../src/chat/markdown");
     await expect(load()).rejects.toThrow();
     fail = false;
-    const plugins = await load();
-    expect(Array.isArray(plugins.remark)).toBe(true);
+    await expect(load()).resolves.toHaveProperty("remark");
+  } finally {
     vi.doUnmock("../src/chat/mathPlugins");
-  });
+  }
 });
 
-describe("GFM strikethrough", () => {
-  it.each([MdBlock, InlineMd])("requires two tildes in %s", (Markdown) => {
-    const { container } = render(<Markdown>{"~/a ~/b; ~1s to ~10s; ~~obsolete~~"}</Markdown>);
-    expect([...container.querySelectorAll("del")].map((node) => node.textContent)).toEqual([
-      "obsolete",
-    ]);
-    expect(container.textContent).toContain("~/a ~/b; ~1s to ~10s");
-  });
-});
-
-describe("markdown in a row", () => {
-  it("keeps a line's own marks and brackets as text: no list, heading or tag", () => {
-    const html = (text: string) => renderToStaticMarkup(<InlineMd>{text}</InlineMd>);
-    expect(html("1. scan `imports`")).toBe('1. scan <code class="inline-code">imports</code>');
-    expect(html("- one\n- two")).toBe("- one - two");
-    expect(html("# 640 first")).toBe("# 640 first");
-    expect(html("std::vector<int> **x**")).toBe("std::vector&lt;int&gt; <strong>x</strong>");
-    expect(html("**bold** start")).toBe("<strong>bold</strong> start");
-    expect(html("first<br>second")).toBe("first\nsecond");
-  });
-
-  it("keeps one inline-code box on a backticked local link", () => {
-    const { container } = render(
-      <FileOpenContext.Provider value={vi.fn()}>
-        <ProsePathContext.Provider value={() => true}>
-          <InlineMd>{"[`initialIdleWorkers()`](/repo/groups.ts#L133-L146)"}</InlineMd>
-        </ProsePathContext.Provider>
-      </FileOpenContext.Provider>,
-    );
-    const ref = container.querySelector<HTMLElement>("code.file-ref.inline-code")!;
-    expect(ref.textContent).toBe("initialIdleWorkers()");
-    expect(ref.querySelector("code")).toBeNull();
-  });
-});
-
-describe("html in agent markdown", () => {
-  it("breaks the line at a <br> in a list item, a table cell or a paragraph; other tags stay text", () => {
-    expect(html("- first<br>second\n- x<br/>y")).toBe(
-      "<ul>\n<li>first<br>\nsecond</li>\n<li>x<br>\ny</li>\n</ul>",
-    );
-    expect(html("| a |\n|---|\n| one<BR />two |")).toContain("<td>one<br>\ntwo</td>");
-    expect(html("line one<br>line two")).toBe("<p>line one<br>\nline two</p>");
-    expect(html("a <kbd>Ctrl</kbd>")).toBe("<p>a &lt;kbd&gt;Ctrl&lt;/kbd&gt;</p>");
-  });
-
-  it("folds <details><summary> around the markdown between the tags, however they are laid out", () => {
-    expect(
-      html("Done.\n\n<details><summary>Facts so far</summary>\n\n- **a**: `b`\n- c\n\n</details>"),
-    ).toBe(
-      "<p>Done.</p>\n<details><summary>Facts so far</summary>" +
-        "<ul>\n<li><strong>a</strong>: <code>b</code></li>\n<li>c</li>\n</ul></details>",
-    );
-    expect(html("<details>\n<summary>Two lines</summary>\n\nbody *x*\n\n</details>\nafter")).toBe(
-      "<details><summary>Two lines</summary><p>body <em>x</em></p></details>\n<p>after</p>",
-    );
-    // One HTML block, no blank line inside: its body stays text.
-    expect(html("<details>\n<summary>Tight</summary>\nbody *x*\n</details>")).toBe(
-      "<details><summary>Tight</summary><p>body *x*</p></details>",
-    );
-    expect(html("<details open>\n\nno summary\n\n</details>")).toBe(
-      '<details open=""><summary>Details</summary><p>no summary</p></details>',
-    );
-    // Still streaming: the fold holds everything so far.
-    expect(html("<details><summary>S</summary>\n\nfirst")).toBe(
-      "<details><summary>S</summary><p>first</p></details>",
-    );
-    expect(html("a </details> b\n\n</details>")).toBe(
-      "<p>a &lt;/details&gt; b</p>\n&lt;/details&gt;",
-    );
-  });
-
-  it("bolds **…** around quotes, brackets and code in Chinese prose", () => {
-    expect(html("状态是**“done”**。")).toBe("<p>状态是<strong>“done”</strong>。</p>");
-    expect(html('看**"x"**和**「y」**')).toBe(
-      '<p>看<strong>"x"</strong>和<strong>「y」</strong></p>',
-    );
-    expect(html("说明**`code`**结束")).toBe("<p>说明<strong><code>code</code></strong>结束</p>");
-    expect(html("**注意：**后面")).toBe("<p><strong>注意：</strong>后面</p>");
-    expect(html("这是*“斜体”*字")).toBe("<p>这是<em>“斜体”</em>字</p>");
-  });
-
-  it("takes a fold's tags only where they stand as blocks", () => {
-    // In a sentence the tag is text, in a reply and in a board row alike.
-    expect(html("use <details> here")).toBe("<p>use &lt;details&gt; here</p>");
-    expect(html("<details> is an HTML element.\n\n## Next")).toBe(
-      "&lt;details&gt; is an HTML element.\n<h2>Next</h2>",
-    );
-    expect(render(<InlineMd>{"Render <details> folds"}</InlineMd>).container.textContent).toBe(
-      "Render <details> folds",
-    );
-    // Folds back to back, with no blank line, and on one line.
-    const fold = (title: string, body: string) =>
-      `<details><summary>${title}</summary>\n\n${body}\n\n</details>`;
-    const two = md(`${fold("A", "x")}\n${fold("B", "y")}`);
-    expect([...two.querySelectorAll("summary")].map((s) => s.textContent)).toEqual(["A", "B"]);
-    expect(two.innerHTML).not.toContain("&lt;");
-    expect(
-      html("<details><summary>A</summary>a</details><details><summary>B</summary>b</details>"),
-    ).toBe(
-      "<details><summary>A</summary><p>a</p></details>\n<details><summary>B</summary><p>b</p></details>",
-    );
-    // A summary written as a block of its own titles the fold.
-    expect(html("<details>\n\n<summary>Title</summary>\n\nbody\n\n</details>")).toBe(
-      "<details><summary>Title</summary><p>body</p></details>",
-    );
-  });
-
-  it("keeps a reply with a fold in one block while it streams", () => {
-    const text = "intro\n\n<details><summary>S</summary>\n\n- x\n\n</details>\n\nend";
-    expect(markdownBlocks(text)).toEqual([text]);
-    const { container } = render(<StreamingMdBlock>{text}</StreamingMdBlock>);
-    expect(container.querySelector("details ul li")!.textContent).toBe("x");
-  });
-
-  it("puts no stray attribute on a table or a code block", () => {
-    const { container } = render(<MdBlock>{"| a |\n|---|\n| b |\n\n```\nx\n```"}</MdBlock>);
-    expect(container.querySelector("table")!.getAttributeNames()).toEqual([]);
-    expect(container.querySelector("pre")!.getAttributeNames()).toEqual([]);
-  });
+it("renders inline row formatting without promoting list or tag markers", () => {
+  const { container } = render(<InlineMd>{"1. **scan** <details> ~/file ~~old~~"}</InlineMd>);
+  expect(container.textContent).toBe("1. scan <details> ~/file old");
+  expect(container.querySelector("strong")?.textContent).toBe("scan");
+  expect(container.querySelector("del")?.textContent).toBe("old");
+  expect(container.querySelector("li, details")).toBeNull();
 });

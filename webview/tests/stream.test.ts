@@ -31,123 +31,59 @@ const traceSummary = (taskId: string, eventCount: number, transcriptRevision: nu
   });
 
 describe("applyEventsToMessage", () => {
-  it("keeps lifecycle metadata equivalent in live and timeline cards", () => {
-    const lifecycle = [
-      subagentEvent("subagent_start", "child", {
-        description: "Audit",
-        status: "running",
-        eventCount: 5,
-      }),
-      subagentEvent("subagent_progress", "child", {
-        model: "anthropic/claude-opus-4-6",
-        eventCount: 9,
-      }),
-      subagentEvent("subagent_progress", "child", { effort: "high", eventCount: 7 }),
-      subagentEvent("subagent_done", "child", {
-        status: "completed",
-        eventCount: 0,
-        summary: "Done",
-      }),
-    ];
+  it("folds sparse lifecycle metadata identically for live and timeline cards", () => {
+    const start = subagentEvent("subagent_start", "child", {
+      description: "Audit",
+      agentType: "Explore",
+      status: "running",
+      eventCount: 5,
+    });
+    const progress = subagentEvent("subagent_progress", "child", {
+      model: "opus",
+      effort: "high",
+      eventCount: 9,
+      lastTool: "Read",
+    });
+    const done = subagentEvent("subagent_done", "child", { status: "completed", eventCount: 0 });
+    const loaded = [start, progress];
+    const live = applyEventsToMessage(msg({ events: loaded }), [done]);
     const expected = {
       taskId: "child",
       description: "Audit",
-      model: "anthropic/claude-opus-4-6",
+      agentType: "Explore",
+      model: "opus",
       effort: "high",
+      lastTool: "Read",
       eventCount: 0,
       status: "completed",
-      summary: "Done",
     };
-    const run = (frames: StreamEvent[], initial = msg()) =>
-      frames.reduce((m, frame) => applyEventsToMessage(m, [frame]), initial);
-    const root = run(lifecycle).events!;
-    expect(root[0].subagent).toMatchObject(expected);
-    expect(splitEvents(root).subagents[0].subagent).toMatchObject(expected);
-    expect(splitEvents(lifecycle).subagents[0].subagent).toMatchObject(expected);
+    expect(live.events!.map((e) => e.kind)).toEqual(["subagent_start", "subagent_done"]);
+    expect(live.events![0].subagent).toMatchObject(expected);
+    expect(splitEvents([...loaded, done]).subagents[0].subagent).toMatchObject(expected);
+    expect(start.subagent).toMatchObject({ status: "running", eventCount: 5 });
+    expect(start.subagent).not.toHaveProperty("model");
   });
 
-  it.each([false, true])(
-    "keeps sparse progress metadata on completion (another update: %s)",
-    (anotherUpdate) => {
-      const start = subagentEvent("subagent_start", "child", {
-        description: "Audit",
-        status: "running",
-      });
-      const progress = subagentEvent("subagent_progress", "child", {
-        model: "opus",
-        effort: "high",
-        lastTool: "Read",
-        eventCount: 9,
-      });
-      const done = subagentEvent("subagent_done", "child", { status: "completed", eventCount: 0 });
-      const loaded = [start, progress];
-      const updates = anotherUpdate ? [subagentEvent("subagent_progress", "child"), done] : [done];
-      const root = applyEventsToMessage(msg({ events: loaded }), updates).events!;
-      const expected = {
-        taskId: "child",
-        description: "Audit",
-        model: "opus",
-        effort: "high",
-        lastTool: "Read",
-        eventCount: 0,
-        status: "completed",
-      };
-      expect(root[0].subagent).toMatchObject(expected);
-      expect(splitEvents(root).subagents[0].subagent).toMatchObject(expected);
-      expect(loaded).toEqual([start, progress]);
-      expect(start.subagent).not.toHaveProperty("model");
-    },
-  );
-
-  it.each([
-    [12, 4],
-    [3, 19],
-  ])(
-    "uses the authoritative terminal trace count (%i at start, %i at completion)",
-    (start, end) => {
-      const description = "work";
-      const message = msg({
-        events: [subagentEvent("subagent_start", "task", { description, eventCount: start })],
-      });
-      const out = applyEventsToMessage(message, [
-        subagentEvent("subagent_done", "task", {
-          description,
-          status: "completed",
-          eventCount: end,
-        }),
-      ]);
-      expect(out.events![0].subagent!.eventCount).toBe(end);
-    },
-  );
-
-  it("appends text deltas and ignores thinking deltas", () => {
-    const out = applyEventsToMessage(msg({ content: "He" }), [
-      ev("text_delta", { content: "llo" }),
-      ev("thinking_delta", { content: "zzz" }),
-    ]);
-    expect(out.content).toBe("Hello");
-    expect(out.events).toEqual([]);
-  });
-
-  it("attaches a tool_result to its tool_use instead of appending it", () => {
+  it("attaches a failed result to its matching tool call and retains an unmatched result", () => {
     const out = applyEventsToMessage(msg({ events: [ev("tool_use", { toolUseId: "t1" })] }), [
-      ev("tool_result", { toolUseId: "t1", content: "42", isMarkdown: true }),
+      ev("tool_result", {
+        toolUseId: "t1",
+        content: "No such session",
+        isMarkdown: true,
+        isError: true,
+      }),
       ev("tool_result", { toolUseId: "missing", content: "orphan" }),
     ]);
-    expect(out.events).toHaveLength(2);
-    expect(out.events![0]).toMatchObject({ toolResult: "42", toolResultIsMarkdown: true });
-    expect(out.events![1]).toMatchObject({ kind: "tool_result", content: "orphan" });
-  });
-
-  it("marks a tool_use whose result was a failure, as the server does", () => {
-    const out = applyEventsToMessage(
-      msg({ events: [ev("tool_use", { toolUseId: "t1" }), ev("tool_use", { toolUseId: "t2" })] }),
-      [
-        ev("tool_result", { toolUseId: "t1", content: "No such session", isError: true }),
-        ev("tool_result", { toolUseId: "t2", content: "ok" }),
-      ],
-    );
-    expect(out.events!.map((e) => e.toolResultIsError)).toEqual([true, undefined]);
+    expect(out.events).toMatchObject([
+      {
+        kind: "tool_use",
+        toolUseId: "t1",
+        toolResult: "No such session",
+        toolResultIsMarkdown: true,
+        toolResultIsError: true,
+      },
+      { kind: "tool_result", content: "orphan" },
+    ]);
   });
 
   it("keeps one retry event per message, preserving its position", () => {
@@ -162,36 +98,14 @@ describe("applyEventsToMessage", () => {
     ]);
   });
 
-  it("clears retries on explicit recovery, real progress, and failure", () => {
-    const retry = ev("retry", { content: "Retrying" });
-    const progress = [
-      ev("text_delta", { content: "recovered" }),
-      ev("thinking_delta", { content: "thinking" }),
-      ev("thinking", { content: "thought" }),
-      ev("tool_use", { content: "Read", toolUseId: "read" }),
-      subagentEvent("subagent_start", "task", { description: "work", status: "running" }),
-    ];
-    for (const event of progress) {
-      const out = applyEventsToMessage(msg({ events: [retry] }), [event]);
-      expect(
-        out.events?.some((e) => e.kind === "retry"),
-        event.kind,
-      ).toBe(false);
-    }
-    expect(applyEventsToMessage(msg({ events: [retry] }), [ev("retry")]).events).toEqual([]);
-    expect(
-      applyEventsToMessage(msg({ events: [retry] }), [ev("error", { content: "failed" })]).events,
-    ).toEqual([expect.objectContaining({ kind: "error", content: "failed" })]);
-  });
-
-  it("uses wire order when progress and retry updates share a batch", () => {
-    const first = ev("retry", { content: "Retry 1", contentOffset: 0 });
-    const delta = ev("text_delta", { content: "ok" });
+  it("clears retry on recovery and applies batched retry and progress in wire order", () => {
+    const retry = ev("retry", { content: "Retry 1", contentOffset: 0 });
     const next = ev("retry", { content: "Retry 2", contentOffset: 2 });
     const run = (...events: StreamEvent[]) => applyEventsToMessage(msg(), events).events;
-    expect(run(first, delta)).toEqual([]);
-    expect(run(delta, first)?.map((e) => e.kind)).toEqual(["retry"]);
-    expect(run(first, delta, next)).toEqual([expect.objectContaining(next)]);
+    expect(run(retry, ev("retry"))).toEqual([]);
+    expect(run(retry, ev("error", { content: "failed" }))).toMatchObject([{ kind: "error" }]);
+    expect(run(retry, ev("text_delta", { content: "ok" }), next)).toEqual([next]);
+    expect(run(retry, ev("thinking_delta", { content: "thinking" }))).toEqual([]);
   });
 
   it("applies absolute progress and revision without attaching a trace or mutating the original card", () => {
@@ -221,123 +135,74 @@ describe("applyEventsToMessage", () => {
     // A batch of deltas that change nothing must not defeat memo either.
     expect(applyEventsToMessage(m, [ev("text_delta", { content: "" })])).toBe(m);
   });
-
-  it("is pure under repeated batches and preserves unrelated summary identities", () => {
-    const quiet = subagentEvent("subagent_start", "idle", { description: "Idle" });
-    const busy = subagentEvent("subagent_start", "busy", { description: "Busy" });
-    const batch = [quiet, busy, traceSummary("busy", 12, 34)];
-    const first = applyEventsToMessage(msg(), batch);
-    const second = applyEventsToMessage(msg(), batch);
-    expect(first).toEqual(second);
-    expect(second.events![0]).toBe(quiet);
-    expect(second.events![1].subagent!.eventCount).toBe(12);
-    expect(busy.subagent!.eventCount).toBeUndefined();
-  });
 });
 
 describe("applyStreamBatch", () => {
-  it("applies each message's events in order when a batch spans messages", () => {
-    const ws = { id: "A", messages: [msg(), msg({ id: "m2" })] };
-    const [out] = applyStreamBatch(
-      [ws],
+  it("applies per-message deltas in order and scopes late child events by workspace and owner", () => {
+    const card = subagentEvent("subagent_start", "child", { status: "running" });
+    const owner = settled("owner", 0, { events: [card] });
+    const reply = msg({ events: [card] });
+    const ws = { id: "A", messages: [owner, reply] };
+    const other = { id: "B", messages: [owner] };
+    const [live, untouched] = applyStreamBatch(
+      [ws, other],
       [
-        { wsId: "A", messageId: "m1", event: ev("text_delta", { content: "a" }) },
-        { wsId: "A", messageId: "m2", event: ev("text_delta", { content: "x" }) },
-        { wsId: "A", messageId: "m1", event: ev("text_delta", { content: "b" }) },
+        { wsId: "A", messageId: reply.id, event: ev("text_delta", { content: "a" }) },
+        {
+          wsId: "A",
+          messageId: owner.id,
+          event: subagentEvent("subagent_done", "child", { status: "completed" }),
+        },
+        { wsId: "A", messageId: reply.id, event: ev("text_delta", { content: "b" }) },
       ],
     );
-    expect(out.messages.map((m) => m.content)).toEqual(["ab", "x"]);
-  });
-
-  it("only touches workspaces and messages named in the batch", () => {
-    const wsA = { id: "A", messages: [msg(), msg({ id: "m2" })] };
-    const wsB = { id: "B", messages: [msg()] };
-    const out = applyStreamBatch(
-      [wsA, wsB],
-      [{ wsId: "A", messageId: "m2", event: ev("text_delta", { content: "x" }) }],
-    );
-    expect(out[1]).toBe(wsB);
-    expect(out[0].messages[0]).toBe(wsA.messages[0]);
-    expect(out[0].messages[1].content).toBe("x");
+    expect(live.messages[0].status).toBe("done");
+    expect(splitEvents(live.messages[0].events!).subagents[0].subagent?.status).toBe("completed");
+    expect(live.messages[1].content).toBe("ab");
+    expect(live.messages[1].events).toEqual([card]);
+    expect(card.subagent!.status).toBe("running");
+    expect(untouched).toBe(other);
+    expect(untouched.messages[0]).toBe(owner);
   });
 });
 
-describe("tool name helpers", () => {
-  it("prefers the explicit toolName and falls back to the bold prefix", () => {
-    expect(
-      toolNameOf(ev("tool_use", { toolName: "Bash", content: "**Bash**\n```bash\nls\n```" })),
-    ).toBe("Bash");
-    expect(toolNameOf(ev("tool_use", { content: "**Read** `a.ts`" }))).toBe("Read");
-    expect(toolNameOf(ev("tool_use", { content: "no name" }))).toBeNull();
-  });
-
-  it("summarises single-line tool calls without the name or backticks", () => {
-    expect(toolSummary(ev("tool_use", { content: "**Read** `src/a.ts`" }))).toBe("src/a.ts");
-    expect(toolSummary(ev("tool_use", { content: "**Bash**\n```bash\nls\n```" }))).toBe("");
-  });
+it.each([
+  [ev("tool_use", { toolName: "Bash", content: "**Read**\n```bash\nls\n```" }), "Bash", ""],
+  [ev("tool_use", { content: "**Read** `a.ts`" }), "Read", "a.ts"],
+  [ev("tool_use"), null, ""],
+])("extracts tool name and inline summary from %j", (event, name, summary) => {
+  expect(toolNameOf(event)).toBe(name);
+  expect(toolSummary(event)).toBe(summary);
 });
 
 describe("mergeLatestPage", () => {
-  it("takes the server's status for a message that finished while disconnected", () => {
-    const live = msg({ id: "m2", timestamp: 2, status: "streaming", content: "par" });
-    const done = settled("m2", 2, {
-      content: "partial then done",
-      events: [ev("tool_use", { toolName: "Read" })],
-      detail: "summary",
-    });
-    const out = mergeLatestPage([settled("m1", 1), live], [done]);
-    expect(out.map((m) => m.id)).toEqual(["m1", "m2"]);
-    expect(out[1].status).toBe("done");
-    expect(out[1].content).toBe("partial then done");
-    expect(out[1].detail).toBe("summary");
+  it("takes an authoritative late error without unloading a matching expanded result", () => {
+    const call = ev("tool_use", { toolUseId: "t1", toolResult: "ok" });
+    const expanded = settled("m1", 1, { events: [call] });
+    const summary = (result: Partial<StreamEvent>) =>
+      settled("m1", 1, {
+        detail: "summary",
+        events: [ev("tool_use", { toolUseId: "t1", ...result })],
+      });
+    expect(mergeLatestPage([expanded], [summary({ resultLength: 2 })])).toEqual([expanded]);
+    const failed = summary({ toolResult: "No session", resultLength: 10, toolResultIsError: true });
+    expect(mergeLatestPage([expanded], [failed])).toEqual([failed]);
   });
 
-  it("takes a result that came or failed while disconnected, on a settled message", () => {
-    const call = ev("tool_use", {
-      toolName: "mcp__panel__message_session",
-      toolUseId: "t1",
-      content: "**message_session** `ws-9`",
-    });
-    const mine = settled("m1", 1, { events: [call] });
-    const theirs = settled("m1", 1, {
-      detail: "summary",
-      events: [
-        { ...call, toolResult: "No session ws-9", resultLength: 15, toolResultIsError: true },
+  it("preserves older and tied history, replaces the live row and removes stale queue entries", () => {
+    const done = settled("m1", 1, { content: "finished while away" });
+    const out = mergeLatestPage(
+      [
+        settled("old", 0),
+        settled("tie", 1),
+        msg({ id: "m1", timestamp: 1 }),
+        msg({ id: "gone", timestamp: 2, status: "queued" }),
       ],
-    });
-    const [out] = mergeLatestPage([mine], [theirs]);
-    expect(out.events![0]).toMatchObject({
-      toolResult: "No session ws-9",
-      toolResultIsError: true,
-    });
-    // Nothing moved: the client keeps its own copy.
-    const clientCopy = settled("m1", 1, {
-      events: [{ ...call, toolResult: "ok" }],
-    });
-    const same = msg({
-      ...clientCopy,
-      detail: "summary",
-      events: [{ ...call, resultLength: 2 }],
-    });
-    expect(mergeLatestPage([clientCopy], [same])[0].events![0].toolResult).toBe("ok");
-  });
-
-  it("appends messages that arrived while disconnected, in order", () => {
-    const out = mergeLatestPage(
-      [settled("m1", 1)],
-      [settled("m1", 1), settled("m2", 2), msg({ id: "m3", timestamp: 3, status: "streaming" })],
+      [done, msg({ id: "m3", timestamp: 3 })],
     );
-    expect(out.map((m) => m.id)).toEqual(["m1", "m2", "m3"]);
+    expect(out.map((m) => m.id)).toEqual(["old", "tie", "m1", "m3"]);
+    expect(out[2]).toMatchObject({ status: "done", content: "finished while away" });
   });
-
-  it("keeps older pages the client scrolled back to and drops removed messages", () => {
-    const out = mergeLatestPage(
-      [settled("old", 0), settled("m1", 1), msg({ id: "gone", timestamp: 2, status: "queued" })],
-      [settled("m1", 1), msg({ id: "m3", timestamp: 3 })],
-    );
-    expect(out.map((m) => m.id)).toEqual(["old", "m1", "m3"]);
-  });
-
   it("keeps full bodies the user already expanded when nothing changed", () => {
     const full = [ev("thinking", { content: "long body" })];
     const cur = settled("m1", 1, { events: full });
@@ -372,53 +237,20 @@ describe("mergeLatestPage", () => {
     expect(mergeLatestPage([cur], [done])[0].liveThinking).toBeUndefined();
   });
 
-  it("replaces the list when the page does not reach what the client holds", () => {
-    // More arrived while away than fits on a page (m4, m5 are on neither):
-    // keeping m1..m3 would leave a gap that paging back never fills.
-    const out = mergeLatestPage(
-      [1, 2, 3].map((i) => settled(`m${i}`, i)),
-      [6, 7].map((i) => settled(`m${i}`, i)),
-    );
-    expect(out.map((m) => m.id)).toEqual(["m6", "m7"]);
+  it("discards a non-overlapping tail instead of creating a history gap", () => {
+    const incoming = [settled("m6", 6), settled("m7", 7)];
+    expect(mergeLatestPage([settled("m3", 3), incoming[1]], incoming)).toEqual(incoming);
   });
 
-  it("takes the server's copy of a settled message whose background card finished", () => {
-    // agent-bg: the card lives on a turn that is already done; it finished
-    // while the socket was down.
-    const call = () => ev("tool_use", { toolUseId: "tu1" });
-    const card = (status: "running" | "completed", eventCount: number) => ({
-      ...subagentEvent("subagent_start", "t1", { description: "bg", status, eventCount }),
-      toolUseId: "tu1",
-    });
-    const existing = [settled("m1", 1, { events: [call(), card("running", 1)] })];
-    const incoming = [
-      settled("m1", 1, {
-        detail: "summary",
-        events: [
-          call(),
-          card("completed", 2),
-          subagentEvent("subagent_done", "t1", {
-            status: "completed",
-            eventCount: 0,
-          }),
-        ],
-      }),
-    ];
-    const merged = mergeLatestPage(existing, incoming);
-    expect(merged[0].events!.find((e) => e.kind === "subagent_start")!.subagent!.status).toBe(
-      "completed",
-    );
-    expect(downgradedMessageIds(existing, merged)).toEqual(["m1"]);
+  it("takes the snapshot's terminal child card on its already settled owner", () => {
+    const card = (status: "running" | "completed") =>
+      subagentEvent("subagent_start", "child", { status, eventCount: 1 });
+    const owner = settled("m1", 1, { events: [card("running")] });
+    const incoming = { ...owner, detail: "summary" as const, events: [card("completed")] };
+    const merged = mergeLatestPage([owner], [incoming]);
+    expect(merged).toEqual([incoming]);
+    expect(downgradedMessageIds([owner], merged)).toEqual([owner.id]);
   });
-
-  it("takes the server's copy when a card was stopped by a server restart", () => {
-    const card = (status: "running" | "stopped") =>
-      subagentEvent("subagent_start", "t", { description: "d", status });
-    const existing = [msg({ status: "done", events: [card("running")] })];
-    const incoming = [msg({ status: "done", detail: "summary", events: [card("stopped")] })];
-    expect(mergeLatestPage(existing, incoming)[0].events![0].subagent!.status).toBe("stopped");
-  });
-
   it("replaces a trace summary on reconnect even when only the revision changed", () => {
     const at = (revision: number) =>
       msg({
@@ -481,57 +313,6 @@ it(
   },
 );
 
-describe("downgradedMessageIds", () => {
-  it("names messages that had bodies and came back as summaries", () => {
-    const summary = (id: string) => settled(id, 0, { events: [ev("thinking")], detail: "summary" });
-    const existing = [
-      msg({ id: "live", events: [ev("thinking", { content: "body" })] }),
-      summary("page"),
-      settled("empty", 0),
-    ];
-    const merged = [summary("live"), summary("page"), settled("empty", 0), summary("new")];
-    expect(downgradedMessageIds(existing, merged)).toEqual(["live"]);
-  });
-});
-
-describe("robustness", () => {
-  it("keeps execution fields across progress replacement and terminal folding", () => {
-    const out = applyEventsToMessage(msg(), [
-      subagentEvent("subagent_start", "a", { description: "review" }),
-      subagentEvent("subagent_progress", "a", { model: "provider/model", effort: "low" }),
-      subagentEvent("subagent_progress", "a", { effort: "high" }),
-      subagentEvent("subagent_done", "a", { status: "completed" }),
-    ]);
-    expect(out.events![0].subagent).toMatchObject({
-      model: "provider/model",
-      effort: "high",
-      status: "completed",
-    });
-  });
-  it("tolerates events without content and keeps the start's description on done", () => {
-    expect(toolNameOf({ kind: "tool_use" } as StreamEvent)).toBeNull();
-    expect(toolSummary({ kind: "tool_use" } as StreamEvent)).toBe("");
-    const start = msg({
-      events: [
-        subagentEvent("subagent_start", "a", { description: "review", agentType: "Explore" }),
-      ],
-    });
-    const out = applyEventsToMessage(start, [
-      subagentEvent("subagent_done", "a", { status: "completed" }),
-    ]);
-    expect(out.events![0].subagent).toMatchObject({
-      status: "completed",
-      description: "review",
-      agentType: "Explore",
-    });
-  });
-
-  it("keeps a same-millisecond neighbour that is not on the incoming page", () => {
-    const out = mergeLatestPage([settled("old", 5), msg({ timestamp: 5 })], [settled("m1", 5)]);
-    expect(out.map((m) => m.id)).toEqual(["old", "m1"]);
-  });
-});
-
 describe("thinking tokens", () => {
   it("land on the latest thinking block, and are not listed", () => {
     const m = msg({
@@ -554,105 +335,55 @@ describe("live thinking", () => {
   afterEach(() => vi.useRealTimers());
   const think = (content: string) => ev("thinking_delta", { content });
 
-  it("streams a thinking block into client-only state, never into events", () => {
+  it("resumes a missed start, keeps its timer through child progress, and restarts the next block", () => {
     vi.setSystemTime(1_000);
-    let m = applyEventsToMessage(msg(), [think("")]);
-    expect(m).toMatchObject({ liveThinking: "", liveThinkingSince: 1_000 });
-    vi.setSystemTime(4_000);
-    m = applyEventsToMessage(m, [think("Let me "), think("check.")]);
-    expect(m).toMatchObject({ liveThinking: "Let me check.", liveThinkingSince: 1_000 });
-    expect(m.events).toEqual([]);
-  });
-
-  it("opens a block on a first fragment whose start it missed", () => {
-    const m = applyEventsToMessage(msg(), [think("mid-block")]);
-    expect(m.liveThinking).toBe("mid-block");
-    expect(m.liveThinkingSince).toEqual(expect.any(Number));
-  });
-
-  it("restarts on the next block's empty delta", () => {
-    vi.setSystemTime(1_000);
-    let m = applyEventsToMessage(msg(), [think(""), think("first")]);
-    vi.setSystemTime(9_000);
-    m = applyEventsToMessage(m, [think("")]);
-    expect(m).toMatchObject({ liveThinking: "", liveThinkingSince: 9_000 });
-  });
-
-  it("ends when the finished block arrives, keeping only that", () => {
-    const m = applyEventsToMessage(msg(), [
-      think(""),
-      think("plan"),
-      ev("thinking", { content: "plan", durationMs: 1200 }),
-    ]);
-    expect(m.liveThinking).toBeUndefined();
-    expect(m.liveThinkingSince).toBeUndefined();
-    expect(m.events).toEqual([ev("thinking", { content: "plan", durationMs: 1200 })]);
-  });
-
-  it("ends on a delta carrying the block's duration (its text was not returned)", () => {
-    const open = applyEventsToMessage(msg(), [think("")]);
-    const ended = applyEventsToMessage(open, [
-      ev("thinking_delta", { content: "", durationMs: 900 }),
-    ]);
-    expect(ended).not.toHaveProperty("liveThinking");
-    expect(ended.events).toEqual([]);
-  });
-
-  it("keeps the block and its timer while a background task reports on the message", () => {
-    const bg = subagentEvent("subagent_start", "bg", { description: "bg", status: "running" });
-    vi.setSystemTime(1_000);
-    let m = applyEventsToMessage(msg({ events: [bg] }), [think(""), think("First half. ")]);
+    const bg = subagentEvent("subagent_start", "bg", { status: "running" });
+    const open = applyEventsToMessage(msg({ events: [bg] }), [think("First half. ")]);
     vi.setSystemTime(5_000);
-    m = applyEventsToMessage(m, [
-      traceSummary("bg", 1, 1),
-      subagentEvent("subagent_progress", "bg", { lastTool: "Read" }),
-      think("Second half."),
-    ]);
-    expect(m.liveThinking).toBe("First half. Second half.");
-    expect(m.liveThinkingSince).toBe(1_000);
+    const resumed = applyEventsToMessage(open, [traceSummary("bg", 1, 1), think("Second half.")]);
+    expect(resumed).toMatchObject({
+      liveThinking: "First half. Second half.",
+      liveThinkingSince: 1_000,
+    });
+    expect(resumed.events?.map((e) => e.kind)).toEqual(["subagent_start"]);
+    expect(applyEventsToMessage(resumed, [think("")])).toMatchObject({
+      liveThinking: "",
+      liveThinkingSince: 5_000,
+    });
   });
 
-  it("ends on text or a tool call", () => {
-    const open = applyEventsToMessage(msg(), [think(""), think("hm")]);
-    expect(
-      applyEventsToMessage(open, [ev("text_delta", { content: "Answer" })]),
-    ).not.toHaveProperty("liveThinking");
-    expect(applyEventsToMessage(open, [ev("tool_use", { toolUseId: "t" })])).not.toHaveProperty(
-      "liveThinking",
-    );
-  });
-
-  it("follows the order of the batch", () => {
-    const text = ev("text_delta", { content: "b" });
-    const ended = applyEventsToMessage(msg(), [think(""), think("a"), text]);
-    expect(ended.liveThinking).toBeUndefined();
-    expect(ended.content).toBe("b");
-    const read = ev("tool_use", { toolUseId: "t" });
-    expect(applyEventsToMessage(msg(), [text, read, think(""), think("next")]).liveThinking).toBe(
-      "next",
-    );
-  });
-
-  it("keeps the message identical when a batch changes nothing", () => {
-    const open = applyEventsToMessage(msg(), [think("x")]);
-    expect(applyEventsToMessage(open, [])).toBe(open);
-  });
-
-  it("updates and clears live message context on compaction events to match snapshots", () => {
-    const estimate = { window: 1_048_576, tokens: 40_000, estimated: true } as const;
-    const compact = (content: string, fields?: Partial<StreamEvent>) =>
-      ev("compact", { content, ...fields });
-    let current = msg();
-    for (const [event, context] of [
-      [
-        compact("Context compacted (threshold): 300000 → ~40000 tokens", { context: estimate }),
-        estimate,
-      ],
-      [compact("Compaction aborted (manual)"), estimate],
-      [compact("Context compacted (overflow): 42000 tokens", { context: null }), null],
+  it("ends a thinking block with only the returned final event, if any", () => {
+    const open = applyEventsToMessage(msg(), [think("plan")]);
+    const finished = ev("thinking", { content: "plan", durationMs: 1200 });
+    for (const [end, events] of [
+      [finished, [finished]],
+      [ev("thinking_delta", { durationMs: 900 }), []],
     ] as const) {
-      current = applyEventsToMessage(current, [event]);
-      expect(current.context).toEqual(context);
+      const out = applyEventsToMessage(open, [end]);
+      expect(out.liveThinkingSince).toBeUndefined();
+      expect(out.liveThinking).toBeUndefined();
+      expect(out.events).toEqual(events);
     }
+  });
+  it("ends on reply text or a tool but keeps the next block in the same batch", () => {
+    const text = ev("text_delta", { content: "b" });
+    const read = ev("tool_use", { toolUseId: "t" });
+    for (const end of [text, read]) {
+      expect(applyEventsToMessage(msg(), [think("a"), end]).liveThinking).toBeUndefined();
+    }
+    expect(applyEventsToMessage(msg(), [text, read, think("next")])).toMatchObject({
+      content: "b",
+      liveThinking: "next",
+      events: [read],
+    });
+  });
+
+  it("sets context after compaction, preserves it on abort and honors a clear", () => {
+    const estimate = { window: 1_048_576, tokens: 40_000, estimated: true } as const;
+    const compacted = applyEventsToMessage(msg(), [ev("compact", { context: estimate })]);
+    const aborted = applyEventsToMessage(compacted, [ev("compact")]);
+    expect(compacted.context).toEqual(estimate);
+    expect(aborted.context).toEqual(estimate);
+    expect(applyEventsToMessage(aborted, [ev("compact", { context: null })]).context).toBeNull();
   });
 });

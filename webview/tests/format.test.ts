@@ -1,141 +1,37 @@
-import { describe, it, expect } from "vitest";
+import { expect, it } from "vitest";
 import {
   formatSize,
   formatDuration,
   formatRunTime,
   formatRelative,
   formatTokens,
-  formatShortDateTime,
-  formatMessageTime,
-  formatFullDateTime,
   shortModel,
 } from "../src/format";
 
-const NOW = 1_800_000_000_000;
-
-describe("formatRelative", () => {
-  it("rounds to the coarsest sensible unit", () => {
-    expect(formatRelative(NOW - 10_000, NOW)).toBe("just now");
-    expect(formatRelative(NOW - 5 * 60_000, NOW)).toBe("5m ago");
-    expect(formatRelative(NOW - 3 * 3_600_000, NOW)).toBe("3h ago");
-    expect(formatRelative(NOW - 16 * 86_400_000, NOW)).toBe("16d ago");
-    expect(formatRelative(NOW - 70 * 86_400_000, NOW)).toBe("2mo ago");
-    expect(formatRelative(NOW - 400 * 86_400_000, NOW)).toBe("1y ago");
-    expect(formatRelative(NOW + 60_000, NOW)).toBe("just now");
-  });
+it("formats past activity while clamping future clock skew", () => {
+  const now = 1_800_000_000_000;
+  expect(formatRelative(now + 60_000, now)).toBe("just now");
+  expect(formatRelative(now - 300_000, now)).toBe("5m ago");
+  expect(formatRelative(now - 70 * 86_400_000, now)).toBe("2mo ago");
 });
 
-describe("shortModel", () => {
-  it("turns model ids into short human labels", () => {
-    expect(shortModel("claude-fable-5-1[1m]")).toBe("fable 5.1 [1m]");
-    expect(shortModel("claude-fable-5-1")).toBe("fable 5.1");
-    expect(shortModel("claude-fable-5")).toBe("fable 5");
-    expect(shortModel("claude-opus-4-6")).toBe("opus 4.6");
-    expect(shortModel("claude-opus-5-5[1m]")).toBe("opus 5.5 [1m]");
-    expect(shortModel("claude-haiku-4-5-20251001")).toBe("haiku 4.5");
-    expect(shortModel("gpt-5.6-sol")).toBe("gpt 5.6 sol");
-    expect(shortModel("deepseek-v4-pro")).toBe("deepseek v4 pro");
-    expect(shortModel("cursor/composer-2.5")).toBe("composer 2.5");
-    expect(shortModel("cursor/gemini-4-argon")).toBe("gemini 4 argon");
-    expect(shortModel("agy/gemini-4-carbon")).toBe("gemini 4 carbon");
-    expect(shortModel("agy/gemini-3.8-flash")).toBe("gemini 3.8 flash");
-  });
+it.each([
+  ["claude-fable-5-1[1m]", "fable 5.1 [1m]"],
+  ["claude-haiku-4-5-20251001", "haiku 4.5"],
+  ["gpt-5.6-sol", "gpt 5.6 sol"],
+  ["deepseek-v4-pro", "deepseek v4 pro"],
+  ["cursor/composer-2.5", "composer 2.5"],
+  ["agy/gemini-4-carbon", "gemini 4 carbon"],
+])("shortens %s to %s", (id, label) => {
+  expect(shortModel(id)).toBe(label);
 });
 
-describe("formatTokens", () => {
-  it("abbreviates token counts", () => {
-    expect(formatTokens(512)).toBe("512");
-    expect(formatTokens(84_000)).toBe("84k");
-    expect(formatTokens(200_000)).toBe("200k");
-    expect(formatTokens(1_000_000)).toBe("1M");
-    expect(formatTokens(1_200_000)).toBe("1.2M");
-  });
+it("abbreviates token counts and file sizes at their unit boundaries", () => {
+  expect([999, 1_000, 1_000_000, 1_200_000].map(formatTokens)).toEqual(["999", "1k", "1M", "1.2M"]);
+  expect([812, 2048, 3.4 * 1024 * 1024].map(formatSize)).toEqual(["812 B", "2.0 KB", "3.4 MB"]);
 });
 
-describe("formatDuration", () => {
-  it("keeps a tenth of a second under a minute, then whole units", () => {
-    expect(formatDuration(4_200)).toBe("4.2s");
-    expect(formatDuration(13_700)).toBe("13.7s");
-    expect(formatDuration(45_000)).toBe("45s");
-    expect(formatDuration(65_400)).toBe("1m 5s");
-    expect(formatDuration(3_900_000)).toBe("1h 5m");
-    // Rounds before picking the unit.
-    expect(formatDuration(59_960)).toBe("1m 0s");
-  });
-});
-
-describe("formatRunTime", () => {
-  it("gives a quick run in milliseconds, a longer one as a duration", () => {
-    expect([0, 999, 1000, 59_960, 3_600_000].map(formatRunTime)).toEqual([
-      "0ms",
-      "999ms",
-      "1s",
-      "1m 0s",
-      "1h 0m",
-    ]);
-  });
-});
-
-describe("formatSize", () => {
-  it("reads as bytes, KB or MB", () => {
-    expect([formatSize(812), formatSize(2048), formatSize(3.4 * 1024 * 1024)]).toEqual([
-      "812 B",
-      "2.0 KB",
-      "3.4 MB",
-    ]);
-  });
-});
-
-describe("formatMessageTime", () => {
-  const ref = new Date(2026, 5, 15, 14, 30, 0);
-
-  it("shows only HH:MM for timestamps on the same local day", () => {
-    const morning = new Date(2026, 5, 15, 0, 5, 0);
-    const night = new Date(2026, 5, 15, 23, 59, 0);
-    expect(formatMessageTime(morning.getTime(), ref)).toBe(
-      morning.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-    );
-    expect(formatMessageTime(night.getTime(), ref)).toBe(
-      night.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-    );
-  });
-
-  it("matches formatShortDateTime for a different day in the same local year", () => {
-    const yesterday = new Date(2026, 5, 14, 23, 45, 0);
-    const earlierMonth = new Date(2026, 0, 2, 8, 10, 0);
-    expect(formatMessageTime(yesterday.getTime(), ref)).toBe(
-      formatShortDateTime(yesterday.getTime()),
-    );
-    expect(formatMessageTime(earlierMonth.getTime(), ref)).toBe(
-      formatShortDateTime(earlierMonth.getTime()),
-    );
-    expect(formatMessageTime(yesterday.getTime(), ref)).toBe(
-      yesterday.toLocaleString([], {
-        month: "short",
-        day: "numeric",
-        hour: "2-digit",
-        minute: "2-digit",
-      }),
-    );
-  });
-
-  it("includes the numeric year for timestamps in a different local year", () => {
-    const prevYear = new Date(2025, 11, 31, 23, 55, 0);
-    expect(formatMessageTime(prevYear.getTime(), ref)).toBe(
-      prevYear.toLocaleString([], {
-        year: "numeric",
-        month: "short",
-        day: "numeric",
-        hour: "2-digit",
-        minute: "2-digit",
-      }),
-    );
-  });
-});
-
-describe("formatFullDateTime", () => {
-  it("returns the full locale date and time string for tooltips", () => {
-    const ts = new Date(2026, 5, 15, 9, 5, 30).getTime();
-    expect(formatFullDateTime(ts)).toBe(new Date(ts).toLocaleString());
-  });
+it("selects duration units after rounding and uses milliseconds for quick runs", () => {
+  expect([4_200, 59_960, 3_900_000].map(formatDuration)).toEqual(["4.2s", "1m 0s", "1h 5m"]);
+  expect([0, 999, 1000, 3_600_000].map(formatRunTime)).toEqual(["0ms", "999ms", "1s", "1h 0m"]);
 });

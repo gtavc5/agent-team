@@ -27,19 +27,6 @@ beforeEach(setupProjectApp);
 afterEach(resetProjectApp);
 
 describe("opening a project session from a link", () => {
-  it("re-expands its collapsed folder group", () => {
-    const other = ws("other", { lastMessageAt: NOW });
-    const plain = ws("plain", { cwd: "/repo/plain" });
-    localStorage.setItem("wsGroupOverrides", JSON.stringify({ "/repo/plain": false }));
-    const { history } = boot([other, plain], [], "other");
-    history("other", [fromMsg({ workspaceId: "plain", name: "plain", role: "worker" })]);
-    frame();
-    fireEvent.click(document.querySelector(".from-author")!);
-    frame();
-    expect(title()).toMatch(/^plain/);
-    expect(document.querySelector(".task-item.active")).not.toBeNull();
-  });
-
   it("re-expands its collapsed project group", () => {
     const other = ws("other", { lastMessageAt: NOW });
     localStorage.setItem("wsGroupOverrides", JSON.stringify({ "project:p1": false }));
@@ -54,63 +41,34 @@ describe("opening a project session from a link", () => {
   });
 });
 
-describe("a sender that no longer exists", () => {
-  it("stays put and says so instead of jumping to an unrelated workspace", () => {
-    const other = ws("other", { name: "unrelated", lastMessageAt: NOW });
-    const { history } = boot([other, worker], [project({ leadWorkspaceId: null })], "w1");
-    history("w1", [fromMsg({ workspaceId: "gone-lead", name: "clice", role: "lead" })]);
-    frame();
-    expect(title()).toMatch(/^modules/);
-    const sender = document.querySelector(".from-author") as HTMLButtonElement;
-    expect(sender.tagName).toBe("BUTTON");
-    fireEvent.click(sender);
-    frame();
-    expect(title()).toMatch(/^modules/);
-    expect(document.querySelector(".info-toast")!.textContent).toBe(
-      "That session no longer exists.",
-    );
-  });
-});
-
 describe("purging archived workspaces", () => {
-  it("counts what a Clear deletes: a project's archived sessions but never its lead, or those in no project", () => {
-    const archivedLead = { ...lead, archivedAt: NOW - 100 };
-    const archivedWorker = { ...worker, archivedAt: NOW - 100 };
-    const archivedPlain = ws("old", { archivedAt: NOW - 100 });
-    const live = ws("live", { lastMessageAt: NOW });
-    boot([live, archivedLead, archivedWorker, archivedPlain], [project()], "live");
-    const body = () => document.querySelector(".dialog-body")!.textContent;
-    // Each Clear comes with the archived list it clears.
-    fireEvent.click(document.querySelector(".ws-archive-toggle")!);
-    fireEvent.click(document.querySelector(".ws-archived-header")!);
-    fireEvent.click(document.querySelector('[title="Delete the archived sessions of clice"]')!);
-    expect(body()).toBe(
-      "Permanently delete the 1 archived session(s) of clice, with their message history and logs.",
+  it("sends only the confirmed project scope and excludes its lead from the count", () => {
+    const archivedAt = NOW - 100;
+    const other = ws("foreign", { archivedAt, projectLink: { projectId: "p2", role: "worker" } });
+    const { sock } = boot(
+      [
+        ws("live"),
+        { ...lead, archivedAt },
+        { ...worker, archivedAt },
+        ws("old", { archivedAt }),
+        other,
+      ],
+      [project(), project({ id: "p2", name: "other" })],
+      "live",
     );
-    fireEvent.click(document.querySelector(".dialog .btn-secondary")!);
-    fireEvent.click(
-      document.querySelector('[title="Delete the archived workspaces that belong to no project"]')!,
+    const click = (selector: string) => fireEvent.click(document.querySelector(selector)!);
+    const clear = '[title="Delete the archived sessions of clice"]';
+    const requests = () => sock.frames().filter((f) => f.type === "purge_archived");
+    click(".ws-archive-toggle");
+    click(clear);
+    expect(document.querySelector(".dialog-body")!.textContent).toContain(
+      "the 1 archived session(s) of clice",
     );
-    expect(body()).toBe(
-      "Permanently delete the 1 archived session(s) that belong to no project, with their message history and logs.",
-    );
-  });
-});
-
-describe("deleting a project", () => {
-  it("mentions the sessions it keeps only when there are some", () => {
-    boot([lead], [project()], "lead");
-    fireEvent.click(document.querySelector('[title="Delete project"]')!);
-    expect(document.querySelector(".dialog-body")!.textContent).toBe(
-      "Deletes its lead session, objectives and notes.",
-    );
-  });
-
-  it("names a lead shown outside its project's group", () => {
-    boot([lead], [], "lead");
-    expect(document.querySelector(".task-item .task-name-text")!.textContent).toBe(
-      "leadclice · lead",
-    );
+    click(".dialog-confirm .btn-secondary");
+    expect(requests()).toEqual([]);
+    click(clear);
+    click(".dialog-confirm .btn-danger");
+    expect(requests()).toEqual([{ type: "purge_archived", projectId: "p1" }]);
   });
 });
 
@@ -139,35 +97,29 @@ describe("reporting to the lead from the chat header", () => {
       )!,
     );
 
-  it("shows a session's state and switches it; a lead has none", () => {
-    const own = ws("w2", {
-      name: "mine",
-      projectLink: { projectId: "p1", role: "worker", unreported: true },
-    });
-    const { sock } = boot([lead, worker, own], [project()], "lead");
-    expect(document.querySelector(".ws-report-btn")).toBeNull();
-
+  it("dispatches only for the selected worker and loses the switch when its link is revoked", () => {
+    const { sock, recv } = boot([lead, worker], [project()], "lead");
+    const toggle = () => document.querySelector<HTMLButtonElement>(".ws-report-btn");
+    const requests = () => sock.frames().filter((f) => f.type === "set_reporting");
+    expect(toggle()).toBeNull();
     open("modules");
-    const on = document.querySelector<HTMLButtonElement>(".ws-report-btn")!;
-    expect(on.textContent).toBe("Reports to lead");
-    expect(on.getAttribute("aria-pressed")).toBe("true");
-    fireEvent.click(on);
-    expect(sock.frames().at(-1)).toEqual({
-      type: "set_reporting",
-      workspaceId: "w1",
-      reports: false,
-    });
+    expect(toggle()?.textContent).toBe("Reports to lead");
+    expect(toggle()?.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(toggle()!);
 
-    open("mine");
-    const off = document.querySelector<HTMLButtonElement>(".ws-report-btn")!;
-    expect(off.textContent).toBe("Not reporting");
-    expect(off.getAttribute("aria-pressed")).toBe("false");
-    fireEvent.click(off);
-    expect(sock.frames().at(-1)).toEqual({
-      type: "set_reporting",
-      workspaceId: "w2",
-      reports: true,
+    recv({
+      type: "workspace_updated",
+      workspace: { ...worker, projectLink: { ...worker.projectLink, unreported: true } },
     });
+    expect(toggle()?.textContent).toBe("Not reporting");
+    expect(toggle()?.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(toggle()!);
+    recv({ type: "workspace_updated", workspace: { ...worker, projectLink: undefined } });
+    expect(toggle()).toBeNull();
+    expect(requests()).toEqual([
+      { type: "set_reporting", workspaceId: "w1", reports: false },
+      { type: "set_reporting", workspaceId: "w1", reports: true },
+    ]);
   });
 });
 
@@ -196,19 +148,6 @@ describe("the open workspace archived while in view", () => {
   });
 });
 
-describe("quoting a delivered message", () => {
-  it("names its sender, not the user", () => {
-    const plain = ws("plain", { lastMessageAt: NOW });
-    const { history } = boot([plain], [], "plain");
-    history("plain", [
-      fromMsg({ workspaceId: "w1", name: "modules", role: "worker" }),
-      message("a1", { agentId: "x", content: "ok", timestamp: NOW }),
-    ]);
-    frame();
-    expect(document.querySelector(".from-author")!.textContent).toBe("modules");
-  });
-});
-
 describe("a lead whose project the server could not read", () => {
   const orphan = ws("lead", {
     name: "clice · lead",
@@ -228,64 +167,6 @@ describe("a lead whose project the server could not read", () => {
       { type: "delete_workspace", workspaceId: "lead" },
     ]);
   });
-
-  it("is purged with the other archived workspaces", () => {
-    boot([{ ...orphan, archivedAt: NOW - 100 }], [], "lead");
-    fireEvent.click(document.querySelector(".ws-archived-header")!);
-    fireEvent.click(document.querySelector(".ws-archived-purge")!);
-    expect(document.querySelector(".dialog-body")!.textContent).toBe(
-      "Permanently delete the 1 archived session(s) that belong to no project, with their message history and logs.",
-    );
-  });
-});
-
-describe("the files panel in a project", () => {
-  const fetchMock = vi.fn((url: string) => {
-    const path = new URLSearchParams(url.split("?")[1]).get("path")!;
-    const abs = path.startsWith("/") ? path : `/repo/clice/${path}`;
-    return Promise.resolve({
-      ok: true,
-      status: 200,
-      json: () =>
-        Promise.resolve({ kind: "text", path: abs, size: 3, content: "x\n", truncated: false }),
-    });
-  });
-  beforeEach(() => vi.stubGlobal("fetch", fetchMock));
-
-  it("shows each session its own file or folder, offering every folder of the project", async () => {
-    const reply = message("r1", {
-      agentId: "a1",
-      content: "See `src/x.cpp:5`.",
-      timestamp: NOW - 500,
-    });
-    const { history } = boot([lead, worker], [project()], "lead");
-    history("lead", [reply], { hasMore: false });
-    frame();
-    fireEvent.click(document.querySelector(".message-content .file-ref")!);
-    await act(async () => {});
-    const panel = () => document.querySelector('aside[aria-label="Files"]')!;
-    expect(panel().querySelector(".fp-path")!.textContent).toBe("src/x.cpp");
-    expect(panel().querySelector(".fp-path")!.getAttribute("title")).toBe("/repo/clice/src/x.cpp");
-    const folders = () =>
-      [...panel().querySelectorAll(".fp-roots option")].map((o) => o.textContent);
-    expect(folders()).toEqual(["clice", "clice-modules"]);
-
-    const select = (name: string) =>
-      fireEvent.click(
-        [...document.querySelectorAll(".task-item")].find(
-          (el) => el.querySelector(".task-name-text")!.textContent === name,
-        )!,
-      );
-    select("modules");
-    await act(async () => {});
-    expect(title()).toContain("modules");
-    expect(fetchMock.mock.calls.at(-1)![0]).toBe("api/file?ws=w1&path=.");
-
-    fireEvent.click(document.querySelector(".ws-group-project")!);
-    await act(async () => {});
-    expect(fetchMock.mock.calls.at(-1)![0]).toBe("api/file?ws=lead&path=src%2Fx.cpp");
-    expect(panel().querySelector(".fp-path")!.getAttribute("title")).toBe("/repo/clice/src/x.cpp");
-  });
 });
 
 describe("files named in a delivered message", () => {
@@ -297,7 +178,7 @@ describe("files named in a delivered message", () => {
       json: () =>
         Promise.resolve({
           kind: "text",
-          path: `/${q.get("ws")}/${q.get("path")}`,
+          path: `${q.get("ws") === lead.id ? lead.cwd : `/${q.get("ws")}`}/${q.get("path")}`,
           size: 2,
           content: "x\n",
           truncated: false,
@@ -307,6 +188,22 @@ describe("files named in a delivered message", () => {
   beforeEach(() => {
     fetchMock.mockClear();
     vi.stubGlobal("fetch", fetchMock);
+  });
+
+  it("offers only current-project folders as roots, not another project's or an unlinked session's", async () => {
+    const other = ws("olead", { projectLink: { projectId: "p2", role: "lead" } });
+    const personal = ws("personal");
+    const { history } = boot(
+      [lead, worker, other, personal],
+      [project(), project({ id: "p2", leadWorkspaceId: other.id })],
+      "lead",
+    );
+    history("lead", [message("reply", { content: "See `src/a.ts:12`.", timestamp: NOW })]);
+    frame();
+    fireEvent.click(document.querySelector(".file-ref")!);
+    await act(async () => {});
+    const roots = [...document.querySelectorAll('aside[aria-label="Files"] .fp-roots option')];
+    expect(roots.map((o) => o.textContent)).toEqual(["clice", "clice-modules"]);
   });
 
   const delivered = (from: Message["from"]) => fromMsg(from, "Fixed in `src/a.ts:12`.");

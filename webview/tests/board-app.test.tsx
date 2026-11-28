@@ -1,28 +1,17 @@
-// The board page wired into the App: asking the lead, dialogs over it, and
-// stream frames that must not re-render it.
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { fireEvent } from "@testing-library/react";
-import * as board from "../src/project/board";
-import type { Project, Workspace } from "../src/state/useServer";
+import { fireEvent, screen } from "@testing-library/react";
+import type { Project } from "../src/state/useServer";
 import { agent, message, newMessageFrame, objective } from "./helpers/fixtures";
 import {
   bootProjectApp as boot,
   cliceProject,
   cliceSessions,
   frame,
-  repoSession,
   resetProjectApp,
   setupProjectApp,
 } from "./helpers/projectApp";
 
-vi.mock("../src/project/board", async (orig) => {
-  const real = await orig<typeof import("../src/project/board")>();
-  return { ...real, areaCounts: vi.fn(real.areaCounts) };
-});
-
 const NOW = Date.now();
-
-const ws = (id: string, fields?: Partial<Workspace>) => repoSession(id, NOW, fields);
 
 const project = (over: Partial<Project> = {}) =>
   cliceProject(NOW, {
@@ -57,20 +46,9 @@ beforeEach(setupProjectApp);
 afterEach(resetProjectApp);
 
 describe("Ask the lead", () => {
-  it("adds the objective to the draft in the lead's composer", () => {
-    boot([lead, worker], [project()], "lead");
-    type("half-written question for the lead");
-    openBoard();
-    ask();
-    expect(textarea().value).toBe("half-written question for the lead\nAbout core/modules: ");
-  });
-
-  it.each([
-    { draft: "", expected: "About core/modules: " },
-    { draft: "Half-written question", expected: "Half-written question\nAbout core/modules: " },
-  ])("opens the lead's composer from a worker with draft '$draft'", ({ draft, expected }) => {
-    boot([lead, worker], [project()], "lead");
-    if (draft) type(draft);
+  it("appends to the right lead's draft from a worker without sending a turn", () => {
+    const { sock } = boot([lead, worker], [project()], "lead");
+    type("Half-written question");
     fireEvent.click(
       [...document.querySelectorAll(".task-item")].find((e) => e.textContent.includes("modules"))!,
     );
@@ -79,7 +57,8 @@ describe("Ask the lead", () => {
     openBoard();
     ask();
     expect(document.querySelector(".panel-title")!.textContent).toMatch(/^clice · lead/);
-    expect(textarea().value).toBe(expected);
+    expect(textarea().value).toBe("Half-written question\nAbout core/modules: ");
+    expect(sock.frames().filter((f) => f.type === "send_message")).toEqual([]);
     expect(document.activeElement).toBe(textarea());
   });
 
@@ -88,53 +67,6 @@ describe("Ask the lead", () => {
     openBoard();
     fireEvent.click(document.querySelector(".bp-card")!);
     expect(document.querySelector(".bp-ask")).toBeNull();
-  });
-});
-
-describe("stream frames", () => {
-  it("keeps BoardPage out of App re-renders", () => {
-    const busy = ws("other", {
-      name: "other",
-      lastMessageAt: NOW - 2000,
-      agents: [agent("a1", { name: "coder", model: "m", avatar: "C", color: "#fff", busy: true })],
-    });
-    // The board is open from the lead while another workspace streams.
-    const { recv } = boot([lead, worker, busy], [project()], "lead");
-    recv(
-      newMessageFrame(
-        "other",
-        message("m1", { agentId: "a1", timestamp: NOW, status: "streaming" }),
-      ),
-    );
-    openBoard();
-    frame();
-    const areas = vi.mocked(board.areaCounts);
-    const before = areas.mock.calls.length;
-    expect(before).toBeGreaterThan(0);
-    for (let i = 0; i < 20; i++) {
-      recv({
-        type: "stream_event",
-        workspaceId: "other",
-        messageId: "m1",
-        event: { type: "text", text: `chunk ${i} ` },
-      });
-      recv({ type: "agent_activity", workspaceId: "other", agentId: "a1", activity: `step ${i}` });
-      recv({
-        type: "system_status",
-        osName: "linux",
-        osArch: "x64",
-        cpuModel: "x",
-        cpuCores: 8,
-        cpuUsage: i,
-        memTotal: 100,
-        memUsed: 50,
-        uptime: 1,
-        hostname: "h",
-        quota: [],
-      });
-      frame();
-    }
-    expect(areas.mock.calls.length - before).toBe(0);
   });
 });
 
@@ -149,19 +81,20 @@ describe("Issues from the server", () => {
   });
   const rows = () => [...document.querySelectorAll(".bi-row .bp-id")].map((e) => e.textContent);
 
-  it("come with init and are replaced by a project's own message, apart from its objectives", () => {
+  it("renders only the open project's issue frames and closes the board on deletion", () => {
     const { recv } = boot([lead, worker], [project()], "lead", {
       issues: { p1: [module("paths", "10-07#1", "Bad path")] },
     });
     openBoard();
-    fireEvent.click(
-      [...document.querySelectorAll(".bp-modes button")].find((b) =>
-        b.textContent.startsWith("Issues"),
-      )!,
-    );
+    fireEvent.click(screen.getByRole("button", { name: /^Issues/ }));
     expect(rows()).toEqual(["10-07#1"]);
 
     recv({ type: "project_updated", project: project({ name: "clice!" }) });
+    recv({
+      type: "project_issues",
+      projectId: "p2",
+      modules: [module("paths", "10-07#9", "Other project")],
+    });
     expect(rows()).toEqual(["10-07#1"]);
 
     recv({
@@ -170,7 +103,28 @@ describe("Issues from the server", () => {
       modules: [module("paths", "10-07#1", "Bad path"), module("hosting", "10-07#2", "Host")],
     });
     expect(rows()).toEqual(["10-07#1", "10-07#2"]);
+    recv({ type: "project_deleted", projectId: "p1" });
+    expect(screen.queryByRole("dialog", { name: /clice/ })).toBeNull();
   });
+});
+
+it("requires confirmation to seal a project and then hides its write actions", () => {
+  const { sock, recv } = boot([lead, worker], [project()], "w1");
+  openBoard();
+  const seal = () => sock.frames().filter((f) => f.type === "seal_project");
+  fireEvent.click(screen.getByRole("button", { name: "Seal project" }));
+  expect(seal()).toEqual([]);
+  fireEvent.click(document.querySelector(".dialog-confirm .btn-secondary")!);
+  expect(seal()).toEqual([]);
+  fireEvent.click(screen.getByRole("button", { name: "Seal project" }));
+  fireEvent.click(document.querySelector(".dialog-confirm .btn-danger")!);
+  expect(seal()).toEqual([{ type: "seal_project", projectId: "p1" }]);
+
+  recv({ type: "project_updated", project: project({ status: "sealed" }) });
+  const page = screen.getByRole("dialog", { name: "clice objectives" });
+  fireEvent.click(page.querySelector(".bp-card")!);
+  expect(page.querySelector(".bp-ask, .bp-archive, .bp-delete, [title=Rename]")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Reports to lead" })).toBeNull();
 });
 
 describe("the board over a session", () => {

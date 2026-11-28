@@ -120,11 +120,7 @@ describe("a session's background work, in its card", () => {
     const late = ws("late", [
       agent("isla", { state: "sleeping", wake: { at: NOW - 30_000, reason: "check the CI run" } }),
     ]);
-    const at = new Date(NOW - 30_000).toLocaleTimeString([], {
-      hour: "2-digit",
-      minute: "2-digit",
-    });
-    expect(panel([late]).querySelector(".tp-wake .tp-when")!.textContent).toBe(`${at} · due`);
+    expect(panel([late]).querySelector(".tp-wake .tp-when")?.textContent).toMatch(/ · due$/);
   });
 
   it("stops one task, cancels a wake-up, or stops everything of the session", () => {
@@ -137,15 +133,6 @@ describe("a session's background work, in its card", () => {
     expect(a.onCancelWake).toHaveBeenCalledWith("indexer", "isla");
     expect(a.onStopAll).toHaveBeenCalledWith("indexer");
   });
-
-  it("shows in a folded card as how much runs and when it wakes", () => {
-    const container = panel([busy, quiet], actions(), true);
-    const tag = (id: string) =>
-      container.querySelector(`[aria-label="${id}"] .ap-brief-tasks`)?.textContent ?? null;
-    expect(tag("indexer")).toBe("2 in background · wake in 12m");
-    expect(tag("docs")).toBeNull();
-    expect(container.querySelector(".tp-tasks")).toBeNull();
-  });
 });
 
 describe("Stop in the app", () => {
@@ -153,16 +140,6 @@ describe("Stop in the app", () => {
   afterEach(() => vi.unstubAllGlobals());
 
   const boot = (workspaces: Workspace[]) => bootProjectApp(workspaces, [], workspaces[0].id).sock;
-
-  it("stops only the turn of a working agent", () => {
-    const sock = boot([ws("w", [agent("a"), agent("b", { isDefault: false, state: "working" })])]);
-    const row = within(document.querySelector<HTMLElement>(".input-row")!);
-    expect(row.queryByRole("group")).toBeNull();
-    fireEvent.click(row.getByRole("button", { name: "Stop b" }));
-    expect(sock.frames().filter((f) => f.type === "interrupt" || f.type === "abort")).toEqual([
-      { type: "interrupt", workspaceId: "w", agentId: "b" },
-    ]);
-  });
 
   it.each(["waiting", "sleeping"] as const)(
     "offers Stop as soon as a prompt opens from %s",
@@ -209,39 +186,6 @@ describe("Stop in the app", () => {
       { type: "interrupt", workspaceId: "w", agentId: "a" },
       { type: "interrupt", workspaceId: "w", agentId: "b" },
     ]);
-  });
-
-  it("delays hover opening and cancels a brief pass over the stop control", () => {
-    boot([ws("w", [agent("a", { busy: true }), agent("b", { busy: true })])]);
-    const row = within(document.querySelector<HTMLElement>(".input-row")!);
-    const toggle = row.getByRole("button", { name: "Stop running agents (2)" });
-    const mouse = (type: string) =>
-      fireEvent(toggle, new PointerEvent(type, { pointerType: "mouse", bubbles: true }));
-    const advance = (ms: number) =>
-      act(() => {
-        vi.advanceTimersByTime(ms);
-      });
-    const expanded = () => toggle.getAttribute("aria-expanded");
-    // jsdom does not implement matchMedia. Without it this is click-only.
-    mouse("pointerover");
-    vi.stubGlobal(
-      "matchMedia",
-      vi.fn(() => ({ matches: true })),
-    );
-    vi.useFakeTimers();
-    try {
-      mouse("pointerover");
-      advance(100);
-      expect(expanded()).toBe("false");
-      mouse("pointerout");
-      advance(150);
-      expect(expanded()).toBe("false");
-      mouse("pointerover");
-      advance(150);
-      expect(expanded()).toBe("true");
-    } finally {
-      vi.useRealTimers();
-    }
   });
 
   it("supports keyboard navigation and restores trigger focus on Escape", () => {

@@ -1,0 +1,396 @@
+import { cleanup } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { cdp, page, userEvent } from "vitest/browser";
+import type {} from "@vitest/browser-playwright";
+import pilotJson from "../../../service/tests/corpus/anon-pilot.jsonl?raw";
+import type { DebugSnapshot } from "../../src/dev/debugSnapshot";
+import { FOLDED_IDLE_STORAGE_KEY } from "../../src/sidebar/Sidebar";
+import type { Workspace } from "../../src/state/useServer";
+import { FakeSocket, initFrame } from "../fakeSocket";
+import {
+  box,
+  contentsRange,
+  emulateMotion,
+  emulateTouch,
+  get,
+  mountSocketApp,
+  socketReceiver,
+  tapCenter,
+} from "../helpers/appBrowserKit";
+import { nextPaint } from "../helpers/browser";
+import { agent, message, mobileAttention, project, workspace } from "../helpers/fixtures";
+import { stubHealth } from "../helpers/sidebar";
+import "../../src/styles.css";
+
+const team = project("team");
+const teamAgent = agent("team-agent");
+const search = () => page.getByPlaceholder("Search messages…");
+const row = (name: string) =>
+  [...document.querySelectorAll<HTMLElement>(".task-item")].find(
+    (item) => item.querySelector(".task-name-text .clip")?.textContent === name,
+  );
+const button = (name: string | RegExp) => page.getByRole("button", { name, exact: true });
+
+function teamSession(id: string, fields: Partial<Workspace> = {}) {
+  return workspace(id, {
+    agents: [teamAgent],
+    lastMessageAt: Date.now(),
+    projectLink: { projectId: team.id, role: id === team.leadWorkspaceId ? "lead" : "worker" },
+    ...fields,
+  });
+}
+
+function mountTeam(active: string, sessions: Workspace[], projects = [team]) {
+  const { view, sock } = mountSocketApp(active, initFrame(sessions, { projects }));
+  return { view, sock, ...socketReceiver(sock) };
+}
+
+function expectNoHorizontalOverflow() {
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(innerWidth);
+  for (const element of [document.body, get(".main-panel"), get(".sidebar")]) {
+    expect(element.scrollWidth, element.className).toBeLessThanOrEqual(element.clientWidth);
+  }
+}
+
+const rectCoords = ({ left, top, width, height }: DOMRect) => [left, top, width, height];
+
+function isHitTarget(element: Element, rect = box(element)) {
+  return element.contains(
+    document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2),
+  );
+}
+
+let touch = false;
+let reducedMotion = false;
+beforeEach(() => {
+  stubHealth();
+});
+afterEach(async () => {
+  cleanup();
+  document.getElementById("root")?.remove();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  FakeSocket.instances = [];
+  localStorage.clear();
+  sessionStorage.clear();
+  if (touch) await emulateTouch(false);
+  if (reducedMotion) await emulateMotion();
+  touch = reducedMotion = false;
+});
+
+it("converges the live failure and unread badges with a fresh sidebar after resume", async () => {
+  await page.viewport(1280, 800);
+  const lead = teamSession("lead");
+  const failed = teamSession("Resumed", { lastResult: "failed", unread: 0 });
+  const unread = teamSession("Unread", { unread: 1, lastResult: "done" });
+  const live = mountTeam(lead.id, [lead, failed, unread]);
+  const expectRollup = (label: string) =>
+    expect
+      .element(page.getByRole("status", { name: `Project: ${label}`, exact: true }))
+      .toBeVisible();
+  const badge = (name: string) => row(name)?.querySelector(".session-attention")?.textContent;
+  const running = () => row(failed.name)?.querySelector(".task-status.running");
+
+  expect(badge(failed.name)).toBe("Failed");
+  await expectRollup("1 failed · 1 unread");
+  live.receive({
+    type: "agent_busy",
+    workspaceId: failed.id,
+    agentId: teamAgent.id,
+    streamAt: Date.now(),
+  });
+  expect(running()).toBeTruthy();
+  expect(badge(failed.name)).toBeUndefined();
+  live.receive({ type: "workspace_attention", workspaceId: failed.id, unread: 0 });
+  live.receive({ type: "agent_idle", workspaceId: failed.id, agentId: teamAgent.id });
+
+  const expectOnlyUnread = async () => {
+    expect(row(failed.name)).toBeTruthy();
+    expect(running()).toBeNull();
+    expect(badge(failed.name)).toBeUndefined();
+    expect(badge(unread.name)).toBe("Unread result");
+    await expectRollup("1 unread");
+  };
+  await expectOnlyUnread();
+  live.view.unmount();
+  document.getElementById("root")?.remove();
+  mountTeam(lead.id, [lead, { ...failed, lastResult: undefined }, unread]);
+  await expectOnlyUnread();
+});
+
+it("keeps the drawer badge through native mobile reading, peeking and resolving", async () => {
+  await page.viewport(390, 844);
+  touch = true;
+  await emulateTouch(true);
+  expect(matchMedia("(hover: none)").matches).toBe(true);
+  const consoleError = vi.spyOn(console, "error");
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  localStorage.setItem("wsGroupOverrides", JSON.stringify({ "project:p1": false }));
+  const { active, waiting, unread, workspaces, projects } = mobileAttention(Date.now());
+  const { sock, receive, historyPage } = mountTeam(active.id, workspaces, projects);
+  historyPage(active.id, [], { hasMore: false });
+
+  const menu = get<HTMLButtonElement>(".panel-header .mobile-menu-btn");
+  const expectBadge = async (count: number) => {
+    const name = count
+      ? `Open workspace menu: ${count} background session${count === 1 ? "" : "s"} need${count === 1 ? "s" : ""} attention, 1 your turn`
+      : "Open workspace menu: no background sessions need attention";
+    await expect.element(page.elementLocator(menu)).toHaveAccessibleName(name);
+    const badge = menu.querySelector(".attention-badge");
+    if (count) {
+      expect(badge?.textContent).toBe(String(count));
+      expect(badge?.classList.contains("attention-badge-your-turn")).toBe(true);
+    } else expect(badge).toBeNull();
+    expectNoHorizontalOverflow();
+  };
+  const openMenu = async () => {
+    // The closing shield must clear before another native tap can reach the menu.
+    await expect.poll(() => document.querySelector(".sidebar-overlay")).toBeNull();
+    await tapCenter(menu, true);
+    await expect.poll(() => Math.round(box(".sidebar").left)).toBe(0);
+  };
+  const tapRow = async (name: string) => {
+    await expect.poll(() => row(name)).toBeTruthy();
+    await tapCenter(row(name)!, true);
+  };
+
+  // Eight unread messages still count as just one session.
+  await expectBadge(2);
+  await openMenu();
+  await expectBadge(2);
+  const unfold = button("Unfold Project");
+  await expect.element(unfold).toHaveAttribute("aria-expanded", "false");
+  expect(row(unread.name)).toBeUndefined();
+  await expect
+    .element(page.getByRole("status", { name: "Project: 1 need you · 1 unread" }))
+    .toBeVisible();
+  await tapCenter(unfold.element(), true);
+  await tapRow(unread.name);
+  historyPage(unread.id, [], { hasMore: false });
+  await expect
+    .poll(() => sock.frames())
+    .toContainEqual({
+      type: "mark_seen",
+      workspaceId: unread.id,
+    });
+  receive({ type: "workspace_seen", workspaceId: unread.id });
+  await expectBadge(1);
+
+  // Selecting B excludes it from the count but cannot resolve it.
+  await openMenu();
+  await tapRow(waiting.name);
+  await expectBadge(0);
+  await openMenu();
+  const selected = row(waiting.name)!;
+  expect(selected.classList.contains("active")).toBe(true);
+  const yourTurn = get(".session-attention", selected);
+  expect(yourTurn.textContent).toBe("Your turn");
+  expect(isHitTarget(yourTurn)).toBe(true);
+  expect(isHitTarget(get(".task-delete", selected))).toBe(true);
+  await tapRow(active.name);
+  await expectBadge(1);
+  receive({ type: "workspace_updated", workspace: { ...waiting, awaitsUser: false } });
+  await expectBadge(0);
+  expect(consoleError).not.toHaveBeenCalled();
+});
+
+it("opens a folded session from search and uploads a snapshot only on explicit capture", async () => {
+  await page.viewport(1280, 800);
+  const savedPath = "fixture-snapshot.json";
+  const fetch = vi.fn((url: string, _options?: RequestInit) =>
+    Promise.resolve({
+      ok: true,
+      json: () => Promise.resolve(url === "debug/snapshot" ? { path: savedPath } : { issues: [] }),
+    }),
+  );
+  vi.stubGlobal("fetch", fetch);
+  const uploads = () => fetch.mock.calls.filter(([url]) => url === "debug/snapshot");
+  const lead = teamSession("lead");
+  const worker = teamSession("Parser worker");
+  const { sock, receive, historyPage } = mountTeam(lead.id, [lead, worker]);
+  historyPage(lead.id, [], { hasMore: false });
+
+  const fold = button("Fold (1)");
+  await fold.click();
+  const showFolded = button("Show 1 folded session");
+  await expect.element(showFolded).toHaveAttribute("aria-expanded", "false");
+  expect(row(worker.name)).toBeUndefined();
+  await showFolded.click();
+  await expect.element(page.elementLocator(row(worker.name)!)).toBeVisible();
+  await button("Hide 1 folded session").click();
+  expect(JSON.parse(localStorage.getItem(FOLDED_IDLE_STORAGE_KEY)!)).toEqual([worker.id]);
+
+  const query = "parser";
+  const target = message("parser-hit", {
+    content: "The parser regression is fixed.",
+    agentId: teamAgent.id,
+  });
+  await search().fill(query);
+  await expect.poll(() => sock.frames()).toContainEqual({ type: "search", query });
+  receive({
+    type: "search_results",
+    query,
+    hits: [
+      {
+        workspaceName: worker.name,
+        workspaceId: worker.id,
+        messageId: target.id,
+        timestamp: target.timestamp,
+        snippet: target.content,
+      },
+    ],
+  });
+  await page.elementLocator(get(".search-results")).getByText(target.content).click();
+  await expect
+    .poll(() => sock.frames())
+    .toContainEqual(expect.objectContaining({ type: "load_messages", workspaceId: worker.id }));
+  historyPage(worker.id, [target], { hasMore: false });
+  await expect.element(search()).toHaveValue("");
+  await expect
+    .poll(() => document.querySelector(".message-highlight")?.textContent)
+    .toContain(target.content);
+  await expect.element(page.elementLocator(row(worker.name)!)).toBeVisible();
+  expect(localStorage.getItem(FOLDED_IDLE_STORAGE_KEY)).toBeNull();
+
+  const composer = get(".chat-input");
+  await page.elementLocator(composer).click();
+  const before = rectCoords(box(".main-panel"));
+  const debug = button("Debug tools");
+  await expect.element(debug).toHaveAttribute("aria-expanded", "false");
+  expect(uploads()).toHaveLength(0);
+  await debug.click();
+  await expect.element(debug).toHaveAttribute("aria-expanded", "true");
+  const capture = button("Capture debug snapshot");
+  await expect.element(capture).toBeVisible();
+  expect(document.activeElement).toBe(composer);
+  expect(rectCoords(box(".main-panel"))).toEqual(before);
+  expect(uploads()).toHaveLength(0);
+
+  await capture.click();
+  await expect.element(page.getByText("Snapshot saved", { exact: true })).toBeVisible();
+  expect(uploads()).toHaveLength(1);
+  const [, request] = uploads()[0];
+  expect(request?.method).toBe("POST");
+  if (typeof request?.body !== "string") throw new Error("Expected JSON snapshot body");
+  const snapshot = JSON.parse(request.body) as DebugSnapshot;
+  expect(snapshot.window.innerWidth).toBe(1280);
+  expect(snapshot.elements.find(({ selector }) => selector === ".sidebar")?.rect.width).toBe(
+    box(".sidebar").width,
+  );
+  await expect.element(page.getByText(`Snapshot saved: ${savedPath}`)).toBeVisible();
+  expectNoHorizontalOverflow();
+});
+
+type PilotMetadata = Pick<Workspace, "archivedAt" | "createdAt"> & {
+  projectLink: NonNullable<Workspace["projectLink"]>;
+};
+
+function archivePilotSessions() {
+  // Keep the pilot's active/archive split and lead/worker topology. Repeat just
+  // the archive slice to make the same list cross the native scroll boundary.
+  const { workspaces } = JSON.parse(pilotJson) as { workspaces: { metadata: PilotMetadata }[] };
+  return workspaces.flatMap(({ metadata }, i) =>
+    Array.from({ length: metadata.archivedAt == null ? 1 : 12 }, (_, copy) =>
+      teamSession(metadata.projectLink.role === "lead" ? "lead" : `Pilot ${i}-${copy}`, {
+        createdAt: metadata.createdAt,
+        archivedAt: metadata.archivedAt,
+        projectLink: { ...metadata.projectLink, projectId: team.id },
+      }),
+    ),
+  );
+}
+
+it("keeps the archive label and scroll width anchored when a native drawer list overflows", async () => {
+  await page.viewport(1280, 650);
+  reducedMotion = true;
+  await emulateMotion("reduce");
+  expect(matchMedia("(prefers-reduced-motion: reduce)").matches).toBe(true);
+  const sessions = archivePilotSessions();
+  mountTeam("lead", sessions);
+  const list = get(".task-list");
+  const toggle = button(/^Archived\b/);
+  const archive = toggle.element();
+  const label = toggle.getByText("Archived", { exact: true });
+  const mark = get(".events-toggle", archive);
+  const renderedLabel = () => contentsRange(label.element()).getBoundingClientRect();
+  const labelBefore = rectCoords(renderedLabel());
+  const caretBefore = getComputedStyle(mark).transform;
+  const widthBefore = list.clientWidth;
+  expect(list.scrollHeight).toBe(list.clientHeight);
+  await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
+
+  await label.click();
+  await expect.element(toggle).toHaveAttribute("aria-expanded", "true");
+  const archivedRows = [...list.querySelectorAll<HTMLElement>(".task-item-archived")];
+  expect(archivedRows).toHaveLength(sessions.filter((ws) => ws.archivedAt != null).length);
+  expect(list.scrollHeight).toBeGreaterThan(list.clientHeight);
+  expect(list.clientWidth).toBe(widthBefore);
+  expect(rectCoords(renderedLabel())).toEqual(labelBefore);
+  expect(isHitTarget(archive, renderedLabel())).toBe(true);
+  expect(getComputedStyle(mark).transform).not.toBe(caretBefore);
+  expect(mark.getAnimations()).toHaveLength(0);
+  expectNoHorizontalOverflow();
+
+  // Send a platform wheel event, not a scripted scrollTop assignment.
+  const frame = window.frameElement!.getBoundingClientRect();
+  const listBox = box(list);
+  await cdp().send("Input.dispatchMouseEvent", {
+    type: "mouseWheel",
+    x: frame.x + ((listBox.left + listBox.width / 2) * frame.width) / innerWidth,
+    y: frame.y + ((listBox.top + listBox.height / 2) * frame.height) / innerHeight,
+    deltaX: 0,
+    deltaY: list.scrollHeight,
+  });
+  const last = archivedRows.at(-1)!;
+  await expect.poll(() => isHitTarget(last)).toBe(true);
+  expect(list.scrollTop).toBeGreaterThan(0);
+  expect(document.scrollingElement?.scrollTop).toBe(0);
+
+  await label.click();
+  await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
+  expect(list.scrollHeight).toBe(list.clientHeight);
+  expect(list.clientWidth).toBe(widthBefore);
+  expect(rectCoords(renderedLabel())).toEqual(labelBefore);
+});
+
+it("keeps Quiet and the archive action reachable on a selected row by hover and keyboard", async () => {
+  await page.viewport(1280, 800);
+  const now = Date.now();
+  vi.spyOn(Date, "now").mockReturnValue(now);
+  const namedTeam = { ...team, name: "very-long-project-name-for-narrow-sidebar-regression" };
+  const lead = teamSession("lead", {
+    agents: [{ ...teamAgent, busy: true, lastStreamAt: now - 120_000 }],
+  });
+  const worker = teamSession("Very long worker name beside its actions");
+  const { sock } = mountTeam(lead.id, [lead, worker], [namedTeam]);
+  const header = get(".ws-group-project");
+  const quiet = get(".session-silence-quiet", header);
+  const controls = get(".ws-group-actions", header);
+  const headerHeight = box(header).height;
+  await page.elementLocator(header).hover();
+  await expect.poll(() => getComputedStyle(controls).opacity).toBe("1");
+  const quietText = contentsRange(quiet).getBoundingClientRect();
+  expect(quietText.right).toBeLessThanOrEqual(box(controls).left + 1);
+  expect(isHitTarget(quiet, quietText)).toBe(true);
+  expect(box(header).height).toBe(headerHeight);
+
+  await page.elementLocator(get(".sidebar-header")).hover();
+  get(".ws-group-toggle", header).focus();
+  await userEvent.tab();
+  expect(document.activeElement).toBe(quiet);
+  const tooltip = page.getByRole("tooltip");
+  await expect.element(tooltip).toHaveTextContent("No new events for 120s");
+  expect(box(tooltip.element()).right).toBeLessThanOrEqual(box(".sidebar").right);
+  await userEvent.keyboard("{Escape}");
+  await expect.element(tooltip).not.toBeInTheDocument();
+
+  await page.elementLocator(row(worker.name)!).click();
+  const selected = row(worker.name)!;
+  expect(selected.classList.contains("active")).toBe(true);
+  const archive = page.elementLocator(selected).getByRole("button", { name: "Archive session" });
+  await expect.poll(() => isHitTarget(archive.element())).toBe(true);
+  await archive.click();
+  expect(sock.frames()).toContainEqual({ type: "archive_workspace", workspaceId: worker.id });
+  await nextPaint();
+  expectNoHorizontalOverflow();
+});

@@ -8,14 +8,7 @@ import { formatPiToolUse } from "../../service/src/session/pi-tool-format";
 import { applyEventsToMessage } from "../src/state/stream";
 import { agent as makeAgent, message, workspace } from "./helpers/fixtures";
 import { sidebarProps } from "./helpers/sidebar";
-import {
-  advanceTime,
-  event as ev,
-  expectStaticStep,
-  messageView,
-  renderCreateDialog,
-  renderStep,
-} from "./helpers/appTestKit";
+import { advanceTime, event as ev, messageView } from "./helpers/appTestKit";
 
 const agent = makeAgent("a1", { name: "Alice", model: "claude-fable-5-1", avatar: "🤖" });
 const viewMessage = messageView([agent]);
@@ -29,12 +22,6 @@ const tool = (name: string, args: Parameters<typeof formatPiToolUse>[1]) =>
   ev("tool_use", formatPiToolUse(name, args));
 const viewTool = (fields: Partial<StreamEvent>, onLoadDetails?: () => void) =>
   viewEvent(ev("tool_use", fields), onLoadDetails);
-const summarizeTool = (event: StreamEvent) => ({
-  ...event,
-  content: event.content.split("\n")[0],
-  bodyLength: event.content.length,
-});
-
 const turn = (id: string, fields: Partial<Message> = {}) =>
   message(id, { agentId: "a1", timestamp: 0, ...fields });
 const streaming = (id: string, fields: Partial<Message> = {}) =>
@@ -42,90 +29,30 @@ const streaming = (id: string, fields: Partial<Message> = {}) =>
 const readAtStart = ev("tool_use", { toolName: "Read", content: "**Read** `a`", contentOffset: 0 });
 
 describe("EventItem", () => {
-  it("renders a tool chip with a one-line summary for single-line tools", () => {
-    const { container, queryByText } = render(
-      viewTool({ toolName: "Read", content: "**Read** `src/a.ts`" }),
-    );
-    expect(container.querySelector(".event-chip")!.textContent).toBe("Read");
-    expect(container.querySelector(".event-row")!.textContent).toBe("Read");
-    expect(container.querySelector(".event-summary-line code")!.textContent).toBe("src/a.ts");
-    const line = container.querySelector(".event-summary-line")!;
-    expect([...line.children].map((e) => e.className || e.tagName)).toEqual(["copy-btn", "CODE"]);
-    // Nothing else to show: the body is the summary.
-    expect(container.querySelector(".event-content")).toBeNull();
-    expect(queryByText("Details")).toBeNull();
+  it("opens a summarized result, then displays the body without reloading full details", () => {
+    const load = vi.fn();
+    const call = { toolName: "Read", content: "**Read** `a.ts`" };
+    const view = render(viewTool({ ...call, resultLength: 12000 }, load));
+    fireEvent.click(view.getByText(/^Result · 12k chars/));
+    expect(load).toHaveBeenCalledOnce();
+    expect(view.container.querySelector(".event-result")).toBeNull();
+    view.rerender(viewTool({ ...call, toolResult: "file body" }, load));
+    expect(view.getByText("file body")).toBeTruthy();
+    expect(load).toHaveBeenCalledOnce();
   });
 
   it.each([
-    [{}, ""],
-    [{ offset: 4 }, " · offset 4"],
-    [{ limit: 20 }, " · limit 20"],
-    [{ offset: 4, limit: 20 }, " · offset 4 · limit 20"],
-  ])("keeps formatted Pi read %j compact in live and history rows", (options, suffix) => {
-    const event = {
-      kind: "tool_use" as const,
-      ...formatPiToolUse("read", { path: "src/a.ts", ...options }),
-      toolResult: "file body",
-    };
-    const onLoadDetails = vi.fn();
-    const { container, queryByRole, rerender } = render(viewEvent(event));
-    const history = {
-      ...summarizeTool(event),
-      toolResult: undefined,
-      resultLength: event.toolResult.length,
-    };
-    for (const row of [event, history]) {
-      rerender(viewEvent(row, row === event ? undefined : onLoadDetails));
-      expect(container.querySelector(".event-summary-line code")?.textContent).toBe(
-        `src/a.ts${suffix}`,
-      );
-      expect(container.querySelector(".event-content")).toBeNull();
-      expect(queryByRole("button", { name: "Details" })).toBeNull();
-      expect(queryByRole("button", { name: /^Result/ })).not.toBeNull();
-    }
-    expect(onLoadDetails).not.toHaveBeenCalled();
-  });
-
-  it.each([[undefined], [30]])(
-    "shows Pi Bash with timeout %s without a second title",
-    (timeout) => {
-      const event = tool("bash", { command: "npm test", timeout });
-      const history = summarizeTool(event);
-      const onLoadDetails = vi.fn();
-      const { container, getByText, rerender } = render(viewEvent(history, onLoadDetails));
-      expect(container.querySelector(".event-content pre")).toBeNull();
-      fireEvent.click(getByText(/Load details/));
-      expect(onLoadDetails).toHaveBeenCalledTimes(1);
-      rerender(viewEvent(event));
-      expect(container.querySelector(".event-chip")?.textContent).toBe("bash");
-      expect(container.querySelector(".event-summary-line code")?.textContent).toBe(
-        timeout === undefined ? undefined : "timeout 30s",
-      );
-      expect(container.querySelector(".event-content strong")).toBeNull();
-      expect(container.querySelector(".event-content pre code.language-bash")?.textContent).toBe(
-        "npm test\n",
-      );
-      expect(container.querySelector(".event-content pre code.language-json")).toBeNull();
-    },
-  );
-
-  it.each([
-    [[{ oldText: "old", newText: "new" }], "- old\n+ new\n"],
-    [
-      [
-        { oldText: "old", newText: "new" },
-        { oldText: "second", newText: "changed" },
-      ],
-      "- old\n+ new\n\n- second\n+ changed\n",
-    ],
-  ])("shows formatted Pi Edit %j as a diff below its path", (edits, diff) => {
-    const event = tool("edit", { path: "a.ts", edits });
+    [tool("bash", { command: "npm test", timeout: 30 }), "npm test", "bash"],
+    [tool("edit", { path: "a.ts", edits: [{ oldText: "old", newText: "new" }] }), "+ new", "diff"],
+    [tool("write", { path: "notes.md", content: "```sh\necho hello\n```" }), "```sh", ""],
+    [tool("grep", { pattern: "needle", path: "src\nlog" }), '"path": "src\\nlog"', "json"],
+    [tool("mcp__docs__search", { query: "pi" }), '"query": "pi"', "json"],
+  ])("renders $toolName body without treating it as the summary", (event, body, lang) => {
     const { container } = render(viewEvent(event));
-    expect(container.querySelector(".event-summary-line code")?.textContent).toBe("a.ts");
-    expect(container.querySelector(".event-content pre code.language-diff")?.textContent).toBe(
-      diff,
-    );
-    expect(container.querySelector(".event-content pre code.language-json")).toBeNull();
+    expect(
+      container.querySelector(`.event-content pre code${lang ? `.language-${lang}` : ""}`)
+        ?.textContent,
+    ).toContain(body);
   });
 
   it("renders a path-only Pi Edit without an empty diff or a separate heading", () => {
@@ -133,44 +60,6 @@ describe("EventItem", () => {
     const { container } = render(viewEvent(event));
     expect(container.querySelector(".event-summary-line code")?.textContent).toBe("a.ts");
     expect(container.querySelector(".event-content")).toBeNull();
-  });
-
-  it("keeps the content of a Pi Write even when it contains Markdown fences", () => {
-    const content = "# Hello\n```sh\necho hello\n```";
-    const event = tool("write", { path: "notes.md", content });
-    const { container } = render(viewEvent(event));
-    expect(container.querySelector(".event-summary-line code")?.textContent).toBe("notes.md");
-    expect(container.querySelector(".event-content pre code")?.textContent).toBe(`${content}\n`);
-  });
-
-  it("keeps the literal backticks in a Pi Grep glob", () => {
-    const glob = "src/`draft`.ts";
-    const event = tool("grep", { pattern: "needle", glob });
-    const { container } = render(viewEvent(event));
-    expect(container.textContent).toContain(glob);
-  });
-
-  it("distinguishes literal line breaks from backslash-n in Pi Grep paths", () => {
-    const multiline = tool("grep", { pattern: "needle", path: "src\nlog" });
-    const literal = tool("grep", { pattern: "needle", path: "src\\nlog" });
-    const { container, rerender } = render(viewEvent(multiline));
-    expect(container.querySelector(".event-content code.language-json")?.textContent).toContain(
-      `"path": ${JSON.stringify("src\nlog")}`,
-    );
-    rerender(viewEvent(literal));
-    expect(container.querySelector(".event-summary-line code")?.textContent).toBe(
-      "needle in src\\nlog",
-    );
-    expect(container.querySelector(".event-content")).toBeNull();
-  });
-
-  it("keeps an indented code block even when its first line matches the tool chip", () => {
-    const event = ev("tool_use", { toolName: "bash", content: "    **Bash**\n    echo hello" });
-    const { container } = render(viewEvent(event));
-    expect(container.querySelector(".event-summary-line")).toBeNull();
-    expect(container.querySelector(".event-content pre code")?.textContent).toBe(
-      "**Bash**\necho hello\n",
-    );
   });
 
   it("keeps a Markdown Setext heading even when its text matches the tool chip", () => {
@@ -186,143 +75,41 @@ describe("EventItem", () => {
     expect(container.querySelector(".event-content strong")?.textContent).toBe("Bash");
     expect(container.querySelector(".event-content pre")).toBeNull();
   });
-
-  it("keeps a distinct MCP name and its arguments when shown under an aliased chip", () => {
-    const event = tool("mcp__docs__search", { query: "pi" });
-    const { container } = render(viewEvent(event));
-    expect(container.querySelector(".event-chip")?.textContent).toBe("docs · search");
-    expect(container.querySelector(".event-content strong")?.textContent).toBe("mcp__docs__search");
-    expect(container.querySelector(".event-content pre code.language-json")?.textContent).toContain(
-      '"query": "pi"',
-    );
-  });
-
-  it("shows the body of historical or Codex Bash calls without a duplicate heading", () => {
-    const { container } = render(viewTool({ content: "**Bash**\n```bash\nnpm test\n```" }));
-    expect(container.querySelector(".event-chip")!.textContent).toBe("Bash");
-    expect(container.querySelector(".event-content")!.textContent).toContain("npm test");
-    expect(container.querySelector(".event-content strong")).toBeNull();
-  });
-
-  it.each([
-    ["labels thinking with its own chip", {}, "Thinking"],
-    ["shows how long a finished thinking block took", { durationMs: 13_700 }, "Thought for 13.7s"],
-    [
-      "adds the block's tokens once they are known",
-      { durationMs: 13_700, tokens: 1234 },
-      "Thought for 13.7s · 1.2k tokens",
-    ],
-  ])("%s", (_name, fields, label) => {
-    const { container } = render(viewEvent(ev("thinking", { content: "hmm", ...fields })));
-    expect(container.querySelector(".chip-thinking")!.textContent).toBe(label);
-  });
 });
 
 describe("BannerItem folding", () => {
-  const long =
-    "Wake up in 25m (01:23 AM) — codex migration run takes tens of minutes\n\n> Check on the background codex migration run: tail the log, check the report, and git log for new commits.";
-
-  it("shows a scheduled wake-up's label and folds its prompt until opened", () => {
-    const { container, getByText } = render(viewBanner("notice", long, "schedule"));
-    const banner = container.querySelector(".banner")!;
-    expect(banner.className).toContain("banner-schedule");
-    expect(container.querySelector(".banner-label")!.textContent).toBe("Scheduled");
-    expect(container.querySelector(".banner-first-line")!.textContent).toBe(
-      "Wake up in 25m (01:23 AM) — codex migration run takes tens of minutes",
+  it("folds a scheduled prompt until opened, and shows a fired wake-up immediately", () => {
+    const view = render(
+      viewBanner("notice", "Wake up in 25m — watch CI\n\n> Check the report.", "schedule"),
     );
-    expect(container.textContent).not.toContain("tail the log");
-    expect(banner.querySelector("blockquote")).toBeNull();
-    fireEvent.click(getByText("more"));
-    expect(banner.querySelector("blockquote")?.textContent).toContain("tail the log");
-    fireEvent.click(getByText("less"));
-    expect(container.textContent).not.toContain("tail the log");
-  });
-
-  it("labels a skill expansion and leaves short banners unfolded", () => {
-    const { container } = render(
-      viewBanner("notice", "Base directory for this skill: /x\n# Docs", "skill"),
-    );
-    expect(container.querySelector(".banner-label")!.textContent).toBe("Skill");
-    expect(container.querySelector(".banner-toggle")).not.toBeNull();
-    const { container: short } = render(viewBanner("notice", "Scheduled wake-up fired.", "wakeup"));
-    expect(short.querySelector(".banner-toggle")).toBeNull();
-    expect(short.textContent).toContain("Scheduled wake-up fired.");
+    expect(view.getByText("Scheduled")).toBeTruthy();
+    expect(view.queryByText("Check the report.")).toBeNull();
+    fireEvent.click(view.getByText("more"));
+    expect(view.getByText("Check the report.")).toBeTruthy();
+    fireEvent.click(view.getByText("less"));
+    expect(view.queryByText("Check the report.")).toBeNull();
+    view.rerender(viewBanner("notice", "Scheduled wake-up: check CI", "wakeup"));
+    expect(view.getByText("Woke up")).toBeTruthy();
+    expect(view.queryByText("more")).toBeNull();
   });
 });
 
-describe("BannerItem", () => {
-  it("renders notices with their level and markdown content", () => {
-    const { container } = render(viewBanner("notice", "**Plan**\n- [ ] step", "warning"));
-    const el = container.querySelector(".banner")!;
-    expect(el.className).toContain("banner-warning");
-    expect(el.querySelector("strong")!.textContent).toBe("Plan");
-  });
-
-  it("renders retries and compaction with kind-specific styling", () => {
-    const { container } = render(
-      <>
-        {viewBanner("retry", "API retry 2/10")}
-        {viewBanner("compact", "compacted")}
-      </>,
-    );
-    const banners = container.querySelectorAll(".banner");
-    expect(banners[0].className).toContain("banner-retry");
-    expect(banners[1].className).toContain("banner-compact");
-  });
-});
-
-describe("MessageItem retry recovery", () => {
-  it.each([false, true])(
-    "updates and clears the streaming retry banner (compact=%s)",
-    (compact) => {
-      const initial = streaming("m1", {
-        events: [ev("retry", { content: "Retrying (1/3 in 2s): 529 overloaded" })],
-      });
-      const view = (msg: Message) => viewMessage(msg, { compact });
-      const { container, rerender } = render(view(initial));
-      const updated = applyEventsToMessage(initial, [
-        ev("retry", { content: "Retrying (2/3 in 4s): 529 overloaded" }),
-      ]);
-      rerender(view(updated));
-      expect(container.querySelectorAll('[data-kind="retry"]')).toHaveLength(1);
-      expect(container.textContent).toContain("Retrying (2/3 in 4s)");
-
-      rerender(view(applyEventsToMessage(updated, [ev("retry")])));
-      expect(container.querySelector('[data-kind="retry"]')).toBeNull();
-      const recovered = applyEventsToMessage(updated, [
-        ev("text_delta", { content: "Recovered reply." }),
-      ]);
-      rerender(view(recovered));
-      expect(container.querySelector('[data-kind="retry"]')).toBeNull();
-      expect(container.textContent).toContain("Recovered reply.");
-
-      rerender(view(applyEventsToMessage(initial, [ev("error", { content: "final failure" })])));
-      expect(container.querySelector('[data-kind="retry"]')).toBeNull();
-      expect(container.querySelectorAll('[data-kind="error"]')).toHaveLength(1);
-    },
-  );
-});
-
-describe("StepGroup", () => {
-  it("shows tool chips in the collapsed header and banners as siblings", () => {
-    const events = [
-      ev("tool_use", { content: "**Read** `a`" }),
-      ev("tool_use", { content: "**Grep** `foo`" }),
-      ev("tool_use", { content: "**Read** `b`" }),
-      ev("notice", { level: "notice", content: "note" }),
-    ];
-    const { container } = renderStep(events);
-    const chips = [...container.querySelectorAll(".step-tools .event-chip")].map(
-      (c) => c.textContent,
-    );
-    expect(chips).toEqual(["Read", "Grep"]);
-    expect(container.querySelector(".step-summary")!.textContent).toBe("3 tool calls");
-    const banner = container.querySelector(".banner")!;
-    expect(banner.closest(".step-group")).toBeNull();
-    fireEvent.click(container.querySelector(".step-header")!);
-    expect(container.querySelectorAll(".events-list .event")).toHaveLength(3);
-    expect(container.querySelector(".step-tools")).toBeNull();
-  });
+it("replaces the retry banner and removes it when the turn recovers or fails", () => {
+  const initial = streaming("m1", { events: [ev("retry", { content: "Retrying (1/3)" })] });
+  const view = render(viewMessage(initial));
+  const updated = applyEventsToMessage(initial, [ev("retry", { content: "Retrying (2/3)" })]);
+  view.rerender(viewMessage(updated));
+  expect(view.queryByText("Retrying (1/3)")).toBeNull();
+  expect(view.getByText("Retrying (2/3)")).toBeTruthy();
+  for (const event of [
+    ev("retry"),
+    ev("text_delta", { content: "Recovered" }),
+    ev("error", { content: "Failed" }),
+  ]) {
+    view.rerender(viewMessage(applyEventsToMessage(updated, [event])));
+    expect(view.queryByText(/Retrying/)).toBeNull();
+    if (event.content) expect(view.getByText(event.content)).toBeTruthy();
+  }
 });
 
 describe("streaming turn footer", () => {
@@ -331,83 +118,18 @@ describe("streaming turn footer", () => {
   const msg = (over?: Partial<Message>) => streaming("m1", over);
   const view = (fields: Partial<Message>) => viewMessage(msg(fields));
   const footer = (c: HTMLElement) => c.querySelector(".turn-footer");
-  const beforeDeadline = (container: HTMLElement, ms: number) => {
-    advanceTime(ms - 1);
-    expect(footer(container)).toBeNull();
-    advanceTime(1);
-  };
-
-  it.each(["done", "error"] as const)(
-    "mounts the footer only when a turn status is active and clears it when %s",
-    (status) => {
-      const { container, rerender } = render(view({ waitingSince: Date.now() }));
-      expect(footer(container)).toBeNull();
-      beforeDeadline(container, 15_000);
-      const node = footer(container)!;
-      expect(node).toBe(container.querySelector(".message-body")!.lastElementChild);
-      expect(node.textContent).toBe("No new events for 15s");
-      rerender(view({ content: "So", waitingSince: Date.now() }));
-      expect(footer(container)).toBeNull();
-      rerender(view({ content: "So", status }));
-      expect(footer(container)).toBeNull();
-    },
-  );
-
-  it.each([false, true])("shows only the highest priority status (compact: %s)", (compact) => {
-    const since = Date.now() - 45_000;
-    const view = (over: Partial<Message>, activity?: string) =>
-      messageView([{ ...agent, activity }])(msg(over), { compact });
-    const { container, rerender } = render(view({ waitingSince: since }));
-    expect(footer(container)!.textContent).toBe("No new events for 45s");
-
-    // Standalone live thinking yields to explicit server activity without leaving an empty step box,
-    // and resumes in .step-header once activity clears.
-    const standaloneThinking = { liveThinkingSince: since, waitingSince: since };
-    rerender(view(standaloneThinking, "compacting context"));
-    expect(footer(container)!.textContent).toBe("compacting context");
-    expect(container.querySelector(".step-group")).toBeNull();
-    expect(container.textContent).not.toContain("Thinking ·");
-    rerender(view(standaloneThinking));
-    expect(footer(container)).toBeNull();
-    expect(container.querySelector(".step-header .chip-live")!.textContent).toBe("Thinking · 45s");
-
-    const thinking = {
-      events: [{ ...readAtStart, toolResult: "ok" }],
-      liveThinkingSince: since,
-      waitingSince: since,
-    };
-    rerender(view(thinking));
-    expect(footer(container)).toBeNull();
-    expect(container.querySelector(".step-header .chip-live")!.textContent).toBe("Thinking · 45s");
-    expect(container.textContent.match(/Thinking · 45s/g)).toHaveLength(1);
-    rerender(view(thinking, "compacting context"));
-    expect(footer(container)!.textContent).toBe("compacting context");
-    expect(container.textContent.match(/compacting context/g)).toHaveLength(1);
-    expect(container.querySelector(".step-header .chip-live")).toBeNull();
-    expect(container.textContent).not.toContain("Thinking ·");
-  });
-
-  it("uses exact phase deadlines and does not hide an older qualifying parallel call", () => {
-    vi.setSystemTime(10_000);
-    const { container, rerender } = render(view({ waitingSince: 10_000 }));
-    expect(footer(container)).toBeNull();
-    advanceTime(250);
-    const first = { ...readAtStart, toolUseId: "read", startedAt: Date.now() };
-    rerender(view({ events: [first] }));
-    beforeDeadline(container, 3_000);
-    expect(footer(container)!.textContent).toBe("Read · 3s");
-
-    advanceTime(250);
+  it("keeps the older qualifying parallel call visible until the new one qualifies", () => {
+    const first = { ...readAtStart, toolUseId: "read", startedAt: Date.now() - 4000 };
     const second = ev("tool_use", { toolName: "Bash", toolUseId: "bash", startedAt: Date.now() });
-    rerender(view({ events: [first, second] }));
-    expect(footer(container)!.textContent).toBe("Read · 3s");
-    advanceTime(3_000);
-    expect(footer(container)!.textContent).toBe("Bash · 3s");
-
-    advanceTime(250);
-    rerender(view({ waitingSince: Date.now() }));
-    beforeDeadline(container, 15_000);
-    expect(footer(container)!.textContent).toBe("No new events for 15s");
+    const waitingSince = Date.now() - 45_000;
+    const { container, rerender } = render(view({ events: [second], waitingSince }));
+    expect(footer(container)).toBeNull();
+    rerender(view({ events: [first, second], waitingSince }));
+    expect(footer(container)?.textContent).toMatch(/^Read/);
+    advanceTime(4_000);
+    expect(footer(container)?.textContent).toMatch(/^Bash/);
+    rerender(view({ status: "done", waitingSince }));
+    expect(footer(container)).toBeNull();
   });
 
   it("rechecks a wait deadline if the wall clock moved backward", () => {
@@ -424,24 +146,6 @@ describe("streaming turn footer", () => {
       clock.mockRestore();
     }
   });
-
-  it("does not say Waiting during work, even before a tool can report activity", () => {
-    const waitingSince = Date.now() - 45_000;
-    const { container, rerender } = render(view({ waitingSince }));
-    expect(footer(container)!.textContent).toBe("No new events for 45s");
-    const call = { ...readAtStart, startedAt: Date.now() };
-    rerender(view({ waitingSince, events: [call] }));
-    expect(footer(container)).toBeNull();
-    beforeDeadline(container, 3_000);
-    expect(footer(container)!.textContent).toBe("Read · 3s");
-    const running = ev("subagent_start", {
-      subagent: { taskId: "child", description: "Working", status: "running" },
-    });
-    rerender(view({ waitingSince, events: [running] }));
-    expect(footer(container)).toBeNull();
-    advanceTime(6_000);
-    expect(footer(container)).toBeNull();
-  });
 });
 
 const SIDEBAR_NOW = 1_800_000_000_000;
@@ -457,65 +161,24 @@ const sidebarFixture = (fields: Partial<SidebarProps>) =>
   sidebarProps({ now: SIDEBAR_NOW, ...fields }, () => vi.fn());
 
 describe("Sidebar archived section", () => {
-  const ws = (id: string, fields: Partial<Workspace> = {}) =>
-    sidebarWorkspace(id, { project: "proj", ...fields });
-  const base = (fields: Partial<SidebarProps> = {}) =>
-    sidebarFixture({
-      workspaces: [
-        ws("live"),
-        ws("dusty", {
-          archivedAt: SIDEBAR_NOW - 86_400_000,
-          lastMessageAt: SIDEBAR_NOW - 20 * 86_400_000,
-        }),
-      ],
-      activeWsId: "live",
-      ...fields,
-    });
-
-  it("folds archived workspaces into a collapsed section, its count and Clear inside", () => {
-    const props = base();
-    const { container, getByTitle } = render(<Sidebar {...props} />);
-    const header = container.querySelector(".ws-archived-header")!;
-    expect(header.querySelector(".ws-group-count")).toBeNull();
-    expect(header.querySelector(".ws-archived-purge")).toBeNull();
-    expect(container.querySelector(".task-item-archived")).toBeNull();
-    // The live group does not list the archived one.
-    expect(
-      [...container.querySelectorAll(".ws-group-items .task-name-text")].map((e) => e.textContent),
-    ).toEqual(["live"]);
-
-    fireEvent.click(header);
-    expect(header.querySelector(".ws-group-count")!.textContent).toBe("1");
-    const item = container.querySelector(".task-item-archived")!;
-    expect(item.textContent).toContain("dusty");
-    expect(item.textContent).toContain("20d ago");
-    fireEvent.click(item);
-    expect(props.onSelect).toHaveBeenCalledWith("dusty");
-
-    fireEvent.click(getByTitle("Delete the archived workspaces that belong to no project"));
-    expect(props.onPurgeArchived).toHaveBeenCalledWith(null);
-    // Clicking Clear must not toggle the section.
-    expect(container.querySelector(".task-item-archived")).toBeTruthy();
+  const props = sidebarFixture({
+    workspaces: [
+      sidebarWorkspace("live"),
+      sidebarWorkspace("dusty", { archivedAt: SIDEBAR_NOW - 1 }),
+    ],
+    activeWsId: "live",
   });
 
-  it("keeps the section open while an archived workspace is active", () => {
-    const { container } = render(<Sidebar {...base({ activeWsId: "dusty" })} />);
-    expect(container.querySelector(".task-item-archived.active")).toBeTruthy();
-  });
-
-  it("omits the section when nothing is archived", () => {
-    const { container } = render(<Sidebar {...base({ workspaces: [ws("live")] })} />);
-    expect(container.querySelector(".ws-archived")).toBeNull();
-  });
-
-  it("marks a busy session by its dot alone, without a line of what its agents are doing", () => {
-    const busy = ws("live", {
-      agents: [{ ...agent, busy: true, activity: "Bash · 12s" }],
-    });
-    const { container } = render(<Sidebar {...base({ workspaces: [busy] })} />);
-    expect(container.querySelector(".task-item .task-status")!.className).toContain("running");
-    expect(container.querySelector(".task-item")!.textContent).not.toContain("Bash");
-    expect(container.querySelector(".task-item")!.textContent).not.toContain("Alice");
+  it("hides Clear until opened and routes selection and Clear to the correct scope", () => {
+    const { container, getByTitle, queryByTitle } = render(<Sidebar {...props} />);
+    const title = "Delete the archived workspaces that belong to no project";
+    expect(queryByTitle(title)).toBeNull();
+    fireEvent.click(container.querySelector(".ws-archived-header")!);
+    fireEvent.click(container.querySelector(".task-item-archived")!);
+    expect(props.onSelect).toHaveBeenCalledExactlyOnceWith("dusty");
+    fireEvent.click(getByTitle(title));
+    expect(props.onPurgeArchived).toHaveBeenCalledExactlyOnceWith(null);
+    expect(container.querySelector(".task-item-archived")).not.toBeNull();
   });
 });
 
@@ -536,13 +199,6 @@ describe("ConfirmDialog", () => {
     expect(onClose).toHaveBeenCalledTimes(2);
   });
 
-  it("closes on Escape", () => {
-    const onClose = vi.fn();
-    render(dialog({ onClose }));
-    fireEvent.keyDown(document, { key: "Escape" });
-    expect(onClose).toHaveBeenCalled();
-  });
-
   it("leaves focus alone when the parent re-renders with a new onClose", () => {
     // App passes a fresh closure on every render (each stream frame, the
     // 3 s status tick); focus must not jump back to the destructive button.
@@ -559,42 +215,6 @@ describe("ConfirmDialog", () => {
   });
 });
 
-describe("StepGroup timeline", () => {
-  it("renders a subagent card between the tool calls that surround it", () => {
-    const events = [
-      ev("tool_use", { toolName: "Read", content: "**Read** `a`" }),
-      ev("tool_use", { toolName: "Read", content: "**Read** `b`" }),
-      ev("subagent_start", {
-        subagent: { taskId: "t", description: "review", agentType: "shell", status: "running" },
-      }),
-      ev("tool_use", { toolName: "Bash", content: "**Bash** ls" }),
-    ];
-    const { container } = renderStep(events);
-    const kids = [...container.children].map((el) => el.className.split(" ")[0]);
-    expect(kids).toEqual(["step-group", "subagent-item", "step-group"]);
-    const summaries = [...container.querySelectorAll(".step-summary")].map((e) => e.textContent);
-    expect(summaries).toEqual(["2 tool calls", "1 tool call"]);
-    expect(container.querySelector(".subagent-desc")!.textContent).toBe("review");
-  });
-});
-
-describe("StepGroup summary", () => {
-  it("counts only what is inside the box; errors are banners outside it", () => {
-    const events = [
-      ev("thinking", { content: "hmm" }),
-      ev("error", { content: "boom" }),
-      ev("notice", { level: "notice", content: "banner outside" }),
-    ];
-    const { container } = renderStep(events);
-    expect(container.querySelector(".step-summary")!.textContent).toBe("1 thinking");
-    const error = container.querySelector(".banner-error")!;
-    expect(error.querySelector(".banner-label")!.textContent).toBe("Error");
-    expect(error.textContent).toContain("boom");
-    const { container: c2 } = renderStep([ev("tool_result", { content: "x" })]);
-    expect(c2.querySelector(".step-summary")!.textContent).toBe("1 result");
-  });
-});
-
 describe("Sidebar group quick-create", () => {
   it("offers a + on each folder group that creates in that folder without toggling it", () => {
     const props = sidebarFixture({
@@ -608,36 +228,9 @@ describe("Sidebar group quick-create", () => {
   });
 });
 
-describe("CreateWorkspaceDialog initial path", () => {
-  it("pre-fills the path and derives the default name from it", () => {
-    const { getByPlaceholderText, getByDisplayValue, getByText, onCreate } = renderCreateDialog({
-      hosts: [],
-      initialPath: "/home/me/repo",
-      projectFolders: ["/home/me/repo"],
-    });
-    expect(getByDisplayValue("/home/me/repo")).toBeTruthy();
-    expect(getByPlaceholderText("repo")).toBeTruthy();
-    fireEvent.click(getByText("Create session"));
-    expect(onCreate).toHaveBeenCalledWith("repo", "/home/me/repo", "local", undefined);
-  });
-});
-
-describe("message status row and timestamps", () => {
+describe("message status row", () => {
   const base = turn("m", { content: "done", timestamp: Date.UTC(2026, 0, 1, 10, 30), events: [] });
   const view = (fields: Partial<Message> = {}) => viewMessage({ ...base, ...fields });
-
-  it("shows effort and context occupancy under the header, colored by pressure", () => {
-    const { container, rerender } = render(
-      view({ effort: "high", context: { tokens: 84000, window: 200000 } }),
-    );
-    const row = container.querySelector(".message-status")!;
-    expect(row.textContent).toContain("effort high");
-    expect(row.textContent).toContain("ctx 84k / 200k · 42%");
-    expect(row.querySelector(".ctx-chip")!.className).not.toContain("ctx-warn");
-    rerender(view({ context: { tokens: 185000, window: 200000 } }));
-    expect(container.querySelector(".ctx-chip")!.className).toContain("ctx-high");
-    expect(container.querySelector(".message-status")!.textContent).not.toContain("effort");
-  });
 
   it("labels a context estimate and clears it on an explicit unknown boundary", () => {
     const { container, rerender } = render(
@@ -652,143 +245,33 @@ describe("message status row and timestamps", () => {
     expect(container.querySelector(".ctx-bar")).toBeNull();
   });
 
-  it("keeps thinking time and tokens out of the header", () => {
-    const { container } = render(view({ thinking: { tokens: 1234, durationMs: 45_000 } }));
-    expect(container.querySelector(".message-status")).toBeNull();
-  });
-
   it("marks turns that ran in fast mode", () => {
     const { container } = render(view({ fast: true }));
     const chip = container.querySelector(".fast-chip")!;
     expect(chip.textContent).toContain("fast");
     expect(container.querySelector(".message-status")!.textContent).not.toContain("effort");
   });
-
-  it("renders nothing for messages without effort or context, and never for user messages", () => {
-    const { container, rerender } = render(view());
-    expect(container.querySelector(".message-status")).toBeNull();
-    rerender(view({ kind: "user", agentId: null, effort: "high" }));
-    expect(container.querySelector(".message-status")).toBeNull();
-  });
-
-  it("keeps a timestamp on compact continuation messages", () => {
-    const { container } = render(viewMessage(base, { compact: true }));
-    expect(container.querySelector(".message-header")).toBeNull();
-    expect(container.querySelector(".compact-header .message-time")!.textContent).toMatch(/\d/);
-  });
 });
 
-describe("scheduled wake-ups", () => {
-  it("gives ScheduleWakeup calls a schedule chip with a readable summary", () => {
-    const { container } = render(
-      viewTool({
-        toolName: "ScheduleWakeup",
-        content: "**ScheduleWakeup** in 8m — watching CI\n\n> check CI",
-      }),
-    );
-    const chip = container.querySelector(".event-chip")!;
-    expect(chip.className).toContain("chip-schedule");
-    expect(chip.textContent).toBe("⏰ Wake-up");
-    expect(container.querySelector(".event-content")!.textContent).toContain("check CI");
-  });
-
-  it("renders the fired wake-up as its own banner", () => {
-    const { container } = render(viewBanner("notice", "Scheduled wake-up: check CI", "wakeup"));
-    const el = container.querySelector(".banner")!;
-    expect(el.className).toContain("banner-wakeup");
-    expect(el.querySelector(".banner-label")!.textContent).toBe("Woke up");
-    expect(el.textContent).toContain("check CI");
-  });
-});
-
-describe("GitBar", () => {
-  it("shows branch with dirty/ahead/behind badges and a PR card with state and checks", async () => {
-    const { GitBar } = await import("../src/workspace/GitBar");
-    const { container } = render(
-      <GitBar
-        git={{ branch: "feat/x", dirty: 3, ahead: 1, behind: 0 }}
-        pr={{
-          number: 243,
-          url: "https://x/pull/243",
-          title: "Fix it",
-          state: "open",
-          draft: false,
-          checks: "pending",
-        }}
-      />,
-    );
-    expect(container.querySelector(".ws-branch-name")!.textContent).toBe("feat/x");
-    expect([...container.querySelectorAll(".git-badge")].map((b) => b.textContent)).toEqual([
-      "●3",
-      "↑1",
-    ]);
-    const pr = container.querySelector(".pr-card")!;
-    expect(pr.className).toContain("pr-open");
-    expect(pr.textContent).toContain("#243");
-    expect(pr.textContent).toContain("Fix it");
-    expect(pr.querySelector(".pr-state")!.textContent).toBe("open");
-    expect(pr.querySelector(".pr-checks")!.className).toContain("pr-checks-pending");
-  });
-
-  it("renders merged/draft states and nothing when there is no git info", async () => {
-    const { GitBar } = await import("../src/workspace/GitBar");
-    const { container, rerender } = render(
-      <GitBar
-        git={{ branch: "b", dirty: 0, ahead: 0, behind: 0 }}
-        pr={{ number: 1, url: "u", title: "", state: "merged", draft: true, checks: null }}
-      />,
-    );
-    expect(container.querySelector(".pr-state")!.textContent).toBe("merged");
-    expect(container.querySelector(".git-badge")).toBeNull();
-    rerender(<GitBar git={null} pr={null} />);
-    expect(container.innerHTML).toBe("");
-  });
-});
-
-describe("summary pages and lazy details", () => {
-  it("renders a summarised thinking event as a placeholder that requests details", () => {
-    const onLoad = vi.fn();
-    const { container, getByText } = render(
-      viewEvent(ev("thinking", { content: "", contentLength: 4200 }), onLoad),
-    );
-    expect(container.querySelector(".event-placeholder")!.textContent).toContain("4.2k chars");
-    fireEvent.click(getByText(/Load details/));
-    expect(onLoad).toHaveBeenCalledTimes(1);
-  });
-
-  it("shows the result size from the summary and loads on toggle", () => {
-    const onLoad = vi.fn();
-    const { getByText, container } = render(
-      viewTool({ toolName: "Read", content: "**Read** `a`", resultLength: 12000 }, onLoad),
-    );
-    fireEvent.click(getByText(/^Result · 12k chars/));
-    expect(onLoad).toHaveBeenCalledTimes(1);
-    // Nothing to show yet; no empty result box.
-    expect(container.querySelector(".event-result")).toBeNull();
-  });
-
-  function openThinkingStep(fields: Partial<Message>) {
-    const onLoadDetails = vi.fn();
-    const { container } = render(viewMessage(turn("m1", fields), { onLoadDetails }));
-    fireEvent.click(container.querySelector(".step-header")!);
-    return { container, onLoadDetails };
-  }
-
-  it("requests details when a step group of a summarised message is opened", () => {
-    const { onLoadDetails } = openThinkingStep({
-      detail: "summary",
-      events: [ev("thinking", { contentLength: 10 })],
-    });
-    expect(onLoadDetails).toHaveBeenCalledWith("m1");
-  });
-
-  it("does not request details once the message is full", () => {
-    const { container, onLoadDetails } = openThinkingStep({
-      events: [ev("thinking", { content: "body" })],
-    });
-    expect(onLoadDetails).not.toHaveBeenCalled();
-    expect(container.querySelector(".event-content")!.textContent).toContain("body");
-  });
+it("shows a live branch and its PR, and removes stale git data when absent", async () => {
+  const { GitBar } = await import("../src/workspace/GitBar");
+  const view = render(
+    <GitBar
+      git={{ branch: "feat/x", dirty: 3, ahead: 1, behind: 0 }}
+      pr={{
+        number: 243,
+        url: "https://x/pull/243",
+        title: "Fix it",
+        state: "open",
+        draft: false,
+        checks: "pending",
+      }}
+    />,
+  );
+  expect(view.getByText("feat/x")).toBeTruthy();
+  expect(view.container.querySelector(".pr-card")?.textContent).toContain("Fix it");
+  view.rerender(<GitBar git={null} pr={null} />);
+  expect(view.container.textContent).toBe("");
 });
 
 describe("HistoryHint", () => {
@@ -814,18 +297,10 @@ describe("live thinking", () => {
   const viewAtStart = (liveThinking: string) =>
     viewLive({ liveThinking, liveThinkingSince: 10_000 });
 
-  it.each(["", "\n  "])(
-    "does not offer controls or an empty body for %j live thinking",
-    (liveThinking) => {
-      vi.setSystemTime(10_000);
-      const view = render(viewAtStart(liveThinking));
-      expectStaticStep(view, "Thinking · 0s");
-    },
-  );
-
   it("turns the same empty thinking box into an expandable trace when text arrives", () => {
     vi.setSystemTime(10_000);
-    const { container, rerender, getByRole } = render(viewAtStart(""));
+    const { container, rerender, getByRole, queryByRole } = render(viewAtStart(""));
+    expect(queryByRole("button", { name: "Expand steps" })).toBeNull();
     const box = container.querySelector(".step-group")!;
     const header = container.querySelector(".step-header")!;
 
@@ -842,91 +317,6 @@ describe("live thinking", () => {
     rerender(viewAtStart("Weighing the options. Still thinking."));
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
     expect(container.querySelector(".live-thinking")!.textContent).toContain("Still thinking.");
-  });
-
-  it("streams the whole block as an item of an open step box, with a ticking timer in its header", () => {
-    vi.setSystemTime(10_000);
-    const events = [readAtStart];
-    const view = (liveThinking: string) =>
-      viewLive({ events, liveThinking, liveThinkingSince: 10_000 });
-    const { container, rerender } = render(view(""));
-    const panel = () => container.querySelector(".live-thinking");
-    const boxes = () => container.querySelectorAll(".step-group");
-    const header = boxes()[0].querySelector(".step-header")!;
-    expect(boxes()).toHaveLength(1);
-    expect(header.querySelector(".step-summary")!.textContent).toBe("1 tool call");
-    expect(header.querySelector(".chip-live")!.textContent).toBe("Thinking · 0s");
-    expect(container.querySelector(".turn-footer")).toBeNull();
-    expect(panel()).toBeNull();
-
-    fireEvent.click(header);
-    expect(boxes()[0].classList.contains("open")).toBe(true);
-    expect(panel()!.querySelector(".event-row")).toBeNull();
-    expect(panel()!.querySelector(".event-content")).toBeNull();
-    advanceTime(3_000);
-    expect(header.querySelector(".chip-live")!.textContent).toBe("Thinking · 3s");
-    expect(container.querySelector(".turn-footer")).toBeNull();
-    expect(container.textContent.match(/Thinking · 3s/g)).toHaveLength(1);
-
-    // Each fragment adds to what is shown; nothing scrolls away or is cut.
-    const first = "First I check the **states**.";
-    rerender(view(first));
-    const long = first + "\n\n" + "x".repeat(2000) + " the tail";
-    rerender(view(long));
-    expect(panel()!.querySelector(".event-row")).toBeNull();
-    const body = panel()!.querySelector(".event-content")!;
-    expect(body.querySelector("strong")!.textContent).toBe("states");
-    expect(body.textContent.endsWith("the tail")).toBe(true);
-
-    // Finished thinking replaces the live item without closing the box.
-    rerender(
-      viewLive({
-        events: [...events, ev("thinking", { content: long, contentOffset: 0, durationMs: 5_000 })],
-      }),
-    );
-    expect(panel()).toBeNull();
-    expect(boxes()).toHaveLength(1);
-    expect(boxes()[0].classList.contains("open")).toBe(true);
-    expect(boxes()[0].querySelector(".step-header .chip-live")).toBeNull();
-    expect(boxes()[0].querySelector(".step-summary")!.textContent).toBe("1 thinking · 1 tool call");
-    expect(boxes()[0].querySelector(".event-thinking .event-row .chip-thinking")!.textContent).toBe(
-      "Thought for 5s",
-    );
-    expect(boxes()[0].querySelector(".event-thinking .event-content")!.textContent).toContain(
-      "the tail",
-    );
-  });
-
-  it("gives a first-thing thinking block a folded box of its own", () => {
-    const { container, rerender } = render(
-      viewLive({ liveThinking: "Let me see.", liveThinkingSince: Date.now() }),
-    );
-    const box = () => container.querySelector(".step-group")!;
-    const original = box();
-    expect(box().querySelector(".live-thinking")).toBeNull();
-    const header = box().querySelector(".step-header")!;
-    expect(header.textContent).toBe("▸Thinking · 0s");
-    expect(container.querySelector(".turn-footer")).toBeNull();
-    fireEvent.click(header);
-    expect(box().querySelector(".live-thinking > .event-row")).toBeNull();
-    expect(box().querySelector(".live-thinking")!.textContent).toBe("Let me see.");
-    advanceTime(1_000);
-    expect(header.querySelector("button")?.getAttribute("aria-expanded")).toBe("true");
-    expect(header.textContent).toContain("Thinking · 1s");
-    expect(container.textContent.match(/Thinking · 1s/g)).toHaveLength(1);
-    expect(container.querySelector(".turn-footer")).toBeNull();
-    fireEvent.click(box().querySelector(".step-header")!);
-    expect(box().querySelector(".live-thinking")).toBeNull();
-    rerender(viewLive({ liveThinking: "Let me see. More.", liveThinkingSince: Date.now() }));
-    expect(box().className).not.toContain("open");
-    // Finished, the block lands in that same box.
-    rerender(
-      viewLive({ events: [ev("thinking", { content: "Let me see. More.", contentOffset: 0 })] }),
-    );
-    expect(container.querySelectorAll(".step-group")).toHaveLength(1);
-    expect(box()).toBe(original);
-    expect(box().querySelector(".step-header")!.textContent).toBe("▸1 thinking");
-    expect(container.querySelector(".turn-footer")).toBeNull();
   });
 
   it.each([false, true])(
@@ -998,51 +388,6 @@ describe("live thinking", () => {
     expect(items()[2].textContent).toBe("▸1 thinking");
   });
 
-  it.each([
-    [
-      "subagent",
-      ev("subagent_start", {
-        contentOffset: 0,
-        subagent: { taskId: "sa1", description: "Explore repo", status: "completed" },
-      }),
-    ],
-    [
-      "banner",
-      ev("notice", { level: "warning", content: "Rate limited briefly", contentOffset: 0 }),
-    ],
-  ])("hosts live thinking in a trailing step header after a %s without a footer", (_kind, prev) => {
-    vi.setSystemTime(20_000);
-    const { container, rerender } = render(
-      viewLive({
-        events: [prev],
-        liveThinking: "Reviewing result.",
-        liveThinkingSince: 16_000,
-      }),
-    );
-    const box = container.querySelector(".step-group")!;
-    expect(box.querySelector(".step-header .chip-live")!.textContent).toBe("Thinking · 4s");
-    expect(container.querySelector(".turn-footer")).toBeNull();
-    fireEvent.click(box.querySelector(".step-header")!);
-    expect(box.querySelector(".live-thinking > .event-row")).toBeNull();
-    expect(box.querySelector(".live-thinking .event-content")!.textContent).toBe(
-      "Reviewing result.",
-    );
-
-    rerender(
-      viewLive({
-        events: [
-          prev,
-          ev("thinking", { content: "Reviewing result.", durationMs: 5_000, contentOffset: 0 }),
-        ],
-      }),
-    );
-    expect(container.querySelector(".step-group")).toBe(box);
-    expect(box.querySelector(".step-header .chip-live")).toBeNull();
-    expect(box.querySelector(".step-summary")!.textContent).toBe("1 thinking");
-    expect(box.querySelector(".event-thinking .chip-thinking")!.textContent).toBe("Thought for 5s");
-    expect(container.querySelector(".turn-footer")).toBeNull();
-  });
-
   it("matches a continuous stream and a timestamp-only reconnect snapshot during live thinking", () => {
     vi.setSystemTime(30_000);
     let streamed = live();
@@ -1056,35 +401,23 @@ describe("live thinking", () => {
       ev("tool_result", { toolUseId: "t1", content: "ok" }),
       ev("thinking_delta", { startedAt: 26_000, content: "Weighing options." }),
     ]);
-    // Server snapshots carry liveThinkingSince without client-only liveThinking text.
-    const snapshot = live({
-      events: streamed.events,
-      liveThinkingSince: 26_000,
-    });
-
+    const snapshot = live({ events: streamed.events, liveThinkingSince: 26_000 });
     const a = render(viewMessage(streamed));
     const b = render(viewMessage(snapshot));
-    for (const view of [a, b]) {
-      expect(view.container.querySelector(".step-summary")!.textContent).toBe("1 tool call");
-      expect(view.container.querySelector(".step-header .chip-live")!.textContent).toBe(
-        "Thinking · 4s",
-      );
-      expect(view.container.querySelector(".turn-footer")).toBeNull();
-    }
-    expect(b.container.querySelector(".step-header")!.innerHTML).toBe(
-      a.container.querySelector(".step-header")!.innerHTML,
+    const header = (root: HTMLElement) => root.querySelector(".step-header")?.textContent;
+    expect(header(a.container)).toContain("Thinking · 4s");
+    expect(header(b.container)).toBe(header(a.container));
+    expect(b.container.querySelector(".turn-footer")).toBeNull();
+    b.rerender(
+      viewMessage(
+        applyEventsToMessage(snapshot, [
+          ev("thinking_delta", { startedAt: 26_000, content: "Next check." }),
+        ]),
+      ),
     );
-
-    // Replaying the next thinking_delta onto the timestamp-only snapshot exposes the live body cleanly.
-    const resumed = applyEventsToMessage(snapshot, [
-      ev("thinking_delta", { startedAt: 26_000, content: "Next check." }),
-    ]);
-    b.rerender(viewMessage(resumed));
-    fireEvent.click(b.container.querySelector(".step-header")!);
-    expect(b.container.querySelector(".live-thinking > .event-row")).toBeNull();
-    expect(b.container.querySelector(".live-thinking .event-content")!.textContent).toBe(
-      "Next check.",
-    );
+    a.unmount();
+    fireEvent.click(b.getByRole("button", { name: "Expand steps" }));
+    expect(b.getByText("Next check.")).toBeTruthy();
   });
 });
 

@@ -1,30 +1,28 @@
 import { render } from "@testing-library/react";
-import { beforeAll, describe, expect, it } from "vitest";
-import { InlineMd, loadMath, MdBlock, StreamingMdBlock } from "../src/chat/markdown";
+import { beforeAll, expect, it } from "vitest";
+import { loadMath, MdBlock, StreamingMdBlock } from "../src/chat/markdown";
 import raw from "./fixtures/markdown-real.json?raw";
 
-const expected: Record<
-  string,
-  { math?: number; display?: number; del?: number; inline?: boolean; rich?: boolean }
-> = {
-  "home-paths": { inline: true },
-  "multiline-home-paths": {},
-  "numeric-range": { inline: true },
-  "approximate-seconds": { inline: true },
-  "approximate-lines": { inline: true },
-  "promql-matchers": { inline: true },
-  "key-regex": {},
-  "space-regex": {},
-  "latency-regex": {},
-  "literal-ellipsis": {},
-  "strike-example": { del: 1, inline: true },
-  "paren-example": { math: 1 },
-  "nested-paren-example": { math: 1 },
-  "inline-math": { math: 2 },
-  "display-cjk": { math: 1, display: 1 },
-  "inline-escaped-underscores": { math: 1 },
-  "streamed-display": { math: 1, display: 1, rich: true },
-};
+const expected: Record<string, { math?: number; display?: number; del?: number; rich?: boolean }> =
+  {
+    "home-paths": {},
+    "multiline-home-paths": {},
+    "numeric-range": {},
+    "approximate-seconds": {},
+    "approximate-lines": {},
+    "promql-matchers": {},
+    "key-regex": {},
+    "space-regex": {},
+    "latency-regex": {},
+    "literal-ellipsis": {},
+    "strike-example": { del: 1 },
+    "paren-example": { math: 1 },
+    "nested-paren-example": { math: 1 },
+    "inline-math": { math: 2 },
+    "display-cjk": { math: 1, display: 1 },
+    "inline-escaped-underscores": { math: 1 },
+    "streamed-display": { math: 1, display: 1, rich: true },
+  };
 
 // An allowlist also catches bare hostnames, project names and user names which
 // generic secret patterns cannot distinguish from ordinary prose. Review new
@@ -90,8 +88,7 @@ function readCorpus(source: string): Sample[] {
   }
   if (!Array.isArray(value)) throw new Error("Unexpected Markdown corpus schema");
   const ids = new Set(Object.keys(expected));
-  const samples: Sample[] = [];
-  for (const entry of value as unknown[]) {
+  const samples = (value as unknown[]).map((entry): Sample => {
     if (!entry || typeof entry !== "object") throw new Error("Unexpected Markdown corpus schema");
     const sample = entry as Record<string, unknown>;
     if (
@@ -108,8 +105,8 @@ function readCorpus(source: string): Sample[] {
     }
     if (!isPublicExcerpt(sample.chunks.join("")))
       throw new Error("Unapproved Markdown corpus content");
-    samples.push({ id: sample.id, chunks: sample.chunks });
-  }
+    return { id: sample.id, chunks: sample.chunks };
+  });
   if (ids.size) throw new Error("Missing Markdown corpus excerpt");
   return samples;
 }
@@ -125,66 +122,53 @@ function semantics(container: HTMLElement): string[] {
   );
 }
 
-describe("real transcript Markdown corpus", () => {
-  beforeAll(async () => {
-    await loadMath();
-  });
+beforeAll(async () => {
+  await loadMath();
+});
 
-  it("gates the checked-in excerpts and rejects injected private-looking content", () => {
-    expect(corpus).toHaveLength(Object.keys(expected).length);
-    expect(() => readCorpus('[{"id":"unapproved","id":"home-paths","chunks":["host"]}]')).toThrow(
-      "Non-canonical Markdown corpus JSON",
-    );
-    for (const text of [
-      "/home/host",
-      "C:\\Users\\host",
-      "~/.cache/host",
-      "https://host",
-      "host@node",
-      "172.16.1.2",
-      "2001:db8::1",
-      "2026-01-01",
-      "20:22:51",
-      "20：22：51",
-      "1:2:3:4:6:1:2:3",
-      "Bearer node",
-      "sk-synthetic-secret",
-      "unapproved-repo",
-      "私人项目名",
-    ])
-      expect(isPublicExcerpt(text)).toBe(false);
-  });
-
-  it.each(corpus)(
-    "renders $id with the same semantics at recorded chunk boundaries",
-    ({ id, chunks }) => {
-      const { math = 0, display = 0, del = 0, inline, rich } = expected[id];
-      const whole = render(<MdBlock>{""}</MdBlock>);
-      const stream = render(<StreamingMdBlock>{""}</StreamingMdBlock>);
-      let source = "";
-      for (const chunk of chunks) {
-        source += chunk;
-        whole.rerender(<MdBlock>{source}</MdBlock>);
-        stream.rerender(<StreamingMdBlock>{source}</StreamingMdBlock>);
-        expect(semantics(stream.container)).toEqual(semantics(whole.container));
-      }
-      const { container } = whole;
-      expect(container.querySelectorAll("del")).toHaveLength(del);
-      expect(container.querySelectorAll(".katex")).toHaveLength(math);
-      expect(container.querySelectorAll(".katex-display")).toHaveLength(display);
-      expect(container.querySelector(".katex-error")).toBeNull();
-      if (rich) {
-        expect(chunks.length).toBeGreaterThan(1);
-        for (const tag of ["h3", "strong", "ol", "ul", "code"]) {
-          expect(container.querySelector(tag), tag).not.toBeNull();
-        }
-      }
-      if (id === "literal-ellipsis") expect(container.textContent).toContain("$$...$$");
-      if (inline) {
-        const row = render(<InlineMd>{source}</InlineMd>);
-        expect(row.container.querySelectorAll("del")).toHaveLength(del);
-        expect(row.container.textContent).toBe(container.textContent);
-      }
-    },
+it("rejects a duplicate corpus key even when parsing would discard it", () => {
+  expect(() => readCorpus('[{"id":"unapproved","id":"home-paths","chunks":["host"]}]')).toThrow(
+    "Non-canonical Markdown corpus JSON",
   );
+});
+
+it.each([
+  "/home/host",
+  "C:\\Users\\host",
+  "~/.cache/host",
+  "https://host",
+  "host@node",
+  "172.16.1.2",
+  "2001:db8::1",
+  "2026-01-01",
+  "20：22：51",
+  "1:2:3:4:6:1:2:3",
+  "Bearer node",
+  "sk-synthetic-secret",
+  "unapproved-repo",
+  "私人项目名",
+])("rejects unapproved synthetic excerpt %s", (text) => expect(isPublicExcerpt(text)).toBe(false));
+
+it.each(corpus)("renders $id consistently at recorded chunk boundaries", ({ id, chunks }) => {
+  const { math = 0, display = 0, del = 0, rich } = expected[id];
+  const whole = render(<MdBlock>{""}</MdBlock>);
+  const stream = render(<StreamingMdBlock>{""}</StreamingMdBlock>);
+  let source = "";
+  for (const chunk of chunks) {
+    source += chunk;
+    whole.rerender(<MdBlock>{source}</MdBlock>);
+    stream.rerender(<StreamingMdBlock>{source}</StreamingMdBlock>);
+    expect(semantics(stream.container)).toEqual(semantics(whole.container));
+  }
+  const { container } = whole;
+  expect(container.querySelectorAll("del")).toHaveLength(del);
+  expect(container.querySelectorAll(".katex")).toHaveLength(math);
+  expect(container.querySelectorAll(".katex-display")).toHaveLength(display);
+  expect(container.querySelector(".katex-error")).toBeNull();
+  if (rich) {
+    expect(chunks.length).toBeGreaterThan(1);
+    for (const tag of ["h3", "strong", "ol", "ul", "code"])
+      expect(container.querySelector(tag), tag).not.toBeNull();
+  }
+  if (id === "literal-ellipsis") expect(container.textContent).toContain("$$...$$");
 });

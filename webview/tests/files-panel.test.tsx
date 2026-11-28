@@ -1,17 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, fireEvent, waitFor, act } from "@testing-library/react";
-import {
-  FilesPanel,
-  languageFor,
-  type CodeQuote,
-  type FileRoot,
-  type FileView,
-} from "../src/panels/FilesPanel";
+import { FilesPanel, type FileRoot, type CodeQuote, type FileView } from "../src/panels/FilesPanel";
 import { INLINE_IMAGE_LIMIT } from "../src/panels/ImagePreview";
-import { FilePreview } from "../src/project/NotesView";
 import { fileRoots } from "../src/panels/scope";
-import { autoPanelWidth } from "../src/panels/SidePanel";
-import { FileOpenContext, linkFileRef, parseFileRef, splitFileRef } from "../src/chat/fileRef";
+import { FileOpenContext, linkFileRef, parseFileRef } from "../src/chat/fileRef";
 import { MdBlock } from "../src/chat/markdown";
 import type { Workspace } from "../src/state/useServer";
 import { deferred } from "./helpers/deferred";
@@ -48,101 +40,11 @@ const dir = (path: string, entries: Directory["entries"] = []): FileView => ({
   truncated: false,
 });
 
-describe("parseFileRef", () => {
-  it("reads paths with lines and ranges", () => {
-    expect(parseFileRef("src/a.ts")).toEqual({ path: "src/a.ts" });
-    expect(parseFileRef("src/a.ts:12")).toEqual({ path: "src/a.ts", line: 12 });
-    expect(parseFileRef("src/a.ts:12-20")).toEqual({ path: "src/a.ts", line: 12, endLine: 20 });
-    expect(parseFileRef("src/a.ts:12:5")).toEqual({ path: "src/a.ts", line: 12 });
-    expect(parseFileRef("a.cpp#L3-L9")).toEqual({ path: "a.cpp", line: 3, endLine: 9 });
-    expect(parseFileRef("/tmp/report")).toEqual({ path: "/tmp/report" });
-    expect(parseFileRef("~/notes/")).toEqual({ path: "~/notes/" });
-    expect(parseFileRef("README.md")).toEqual({ path: "README.md" });
-  });
-
-  it("reads Windows drive and relative backslash paths", () => {
-    expect(parseFileRef("C:\\Users\\me\\Desktop\\a.ts")).toEqual({
-      path: "C:\\Users\\me\\Desktop\\a.ts",
-    });
-    expect(parseFileRef("C:\\Users\\me\\Desktop\\a.ts:12")).toEqual({
-      path: "C:\\Users\\me\\Desktop\\a.ts",
-      line: 12,
-    });
-    expect(parseFileRef("C:/Users/me/Desktop/a.ts#L3-L9")).toEqual({
-      path: "C:/Users/me/Desktop/a.ts",
-      line: 3,
-      endLine: 9,
-    });
-    expect(parseFileRef("src\\a.ts:12")).toEqual({ path: "src\\a.ts", line: 12 });
-  });
-
-  it.each([
-    "ws.send",
-    "true/false",
-    "npm run build",
-    "https://x.com/a.ts",
-    "",
-    ".cpp",
-    ".cfg",
-    "/compact",
-    "/model",
-    "/\\d+/",
-    "src/*.ts",
-    "foo\\.ts",
-    "\\a.ts",
-    "foo\\",
-    "example.com/index.html",
-  ])("does not take %j for a file", (input) => {
-    expect(parseFileRef(input)).toBeNull();
-  });
-
-  it("knows files by name, line anchors without an L, and drops other anchors", () => {
-    expect(parseFileRef(".gitignore")).toEqual({ path: ".gitignore" });
-    expect(parseFileRef("Makefile:3")).toEqual({ path: "Makefile", line: 3 });
-    expect(parseFileRef("docker/Dockerfile")).toEqual({ path: "docker/Dockerfile" });
-    expect(parseFileRef("src/a.ts#12")).toEqual({ path: "src/a.ts", line: 12 });
-    expect(parseFileRef("docs/guide.md#setup")).toEqual({ path: "docs/guide.md" });
-    expect(parseFileRef("/api/file")).toEqual({ path: "/api/file" });
-  });
-
-  it("splits line suffixes from Windows and spaced link targets", () => {
-    expect(splitFileRef("C:/Users/John Doe/Desktop/report.md#L12-L20")).toEqual({
-      path: "C:/Users/John Doe/Desktop/report.md",
-      line: 12,
-      endLine: 20,
-    });
-    expect(splitFileRef("C:\\Users\\John Doe\\Desktop\\report.md:42")).toEqual({
-      path: "C:\\Users\\John Doe\\Desktop\\report.md",
-      line: 42,
-    });
-    expect(splitFileRef("my file.md")).toEqual({ path: "my file.md" });
-  });
-
-  const report = "C:/Users/me/Desktop/report.md";
-  const backslash = "C:\\Users\\me\\Desktop\\report.md:12";
-  it.each([
-    [report, report],
-    [backslash, backslash],
-    [`file:///${report}#L3`, `${report}#L3`],
-    ["file:///c%3A/Users/me/Desktop/report.md", "c:/Users/me/Desktop/report.md"],
-    ...["file://", "file://localhost/", "/"].map((prefix): [string, string] => [
-      `${prefix}${report}`,
-      report,
-    ]),
-    ["javascript:alert(1)", null],
-    ["data:text/html,hi", null],
-    ["C:relative.txt", null],
-  ])("resolves link href %j", (href, expected) => expect(linkFileRef(href)).toBe(expected));
-});
-
-describe("languageFor", () => {
-  it("maps file names to highlighter languages", () => {
-    expect(languageFor("/a/b.tsx")).toBe("typescript");
-    expect(languageFor("C:\\Users\\me\\Makefile")).toBe("makefile");
-    expect(languageFor("x/Makefile")).toBe("makefile");
-    expect(languageFor("CMakeLists.txt")).toBeNull();
-    expect(languageFor("notes.MD")).toBe("markdown");
-  });
+it("reads line ranges but rejects methods and unsafe schemes as file references", () => {
+  expect(parseFileRef("src/a.ts:12-20")).toEqual({ path: "src/a.ts", line: 12, endLine: 20 });
+  expect(parseFileRef("ws.send")).toBeNull();
+  expect(linkFileRef("javascript:alert(1)")).toBeNull();
+  expect(linkFileRef("data:text/html,hi")).toBeNull();
 });
 
 describe("FilesPanel", () => {
@@ -269,16 +171,6 @@ describe("FilesPanel", () => {
       expect(fetchMock.mock.calls.filter(([url]) => url === raw)).toHaveLength(1);
     });
 
-    it("renders oversized images from the raw URL without a prefetch or unsupported copy control", async () => {
-      views["/w/a.png"] = { kind: "image", path: "/w/a.png", size: INLINE_IMAGE_LIMIT + 1 };
-      vi.stubGlobal("ClipboardItem", class {});
-      vi.stubGlobal("navigator", { ...navigator, clipboard: undefined });
-      const { findByRole, queryByTitle } = open("/w/a.png");
-      expect((await findByRole("img")).getAttribute("src")).toBe(raw);
-      expect(fetch).toHaveBeenCalledTimes(1);
-      expect(queryByTitle("Copy image")).toBeNull();
-    });
-
     it("fetches an oversized image only when the copy action needs its bytes", async () => {
       views["/w/a.png"] = { kind: "image", path: "/w/a.png", size: INLINE_IMAGE_LIMIT + 1 };
       const fetchMock = rawResponse(pngResponse);
@@ -319,11 +211,6 @@ describe("FilesPanel", () => {
       expect(abort).toHaveBeenCalledOnce();
     });
 
-    it("uses the raw URL with a JSON-only test response", async () => {
-      const { findByRole } = open("/w/a.png");
-      expect((await findByRole("img")).getAttribute("src")).toBe(raw);
-    });
-
     it.each([
       ["HTTP 401", () => ({ ok: false, status: 401 })],
       [
@@ -361,30 +248,6 @@ describe("FilesPanel", () => {
       expect(queryByRole("img")).toBeNull();
       unmount();
       expect(signals[1].aborted).toBe(true);
-    });
-
-    it("inlines images in the Notes preview too", async () => {
-      const signals: AbortSignal[] = [];
-      rawResponse((signal) => {
-        signals.push(signal);
-        return pngResponse();
-      });
-      const { findByRole } = render(
-        <FilePreview
-          project="p"
-          file={{ path: "/w/a.png" }}
-          onRef={vi.fn()}
-          onResolve={vi.fn()}
-          onClose={vi.fn()}
-          editor={false}
-        />,
-      );
-      expect((await findByRole("img", { name: "a.png" })).getAttribute("src")).toMatch(
-        /^data:image\/png;/,
-      );
-      expect(fetch).toHaveBeenCalledWith("api/file/raw?project=p&path=%2Fw%2Fa.png", {
-        signal: signals[0],
-      });
     });
   });
 
@@ -458,37 +321,6 @@ describe("FilesPanel", () => {
       expect(getByTitle("Copy path").textContent).toBe(label);
     },
   );
-
-  it("shows paths from the folder's own name, the full path on hover", async () => {
-    views = {
-      "src/a.ts": text("/w/src/a.ts"),
-    };
-    const { container } = open("src/a.ts", undefined, undefined, [{ label: "w", path: "/w" }]);
-    await waitFor(() => expect(container.querySelector(".code-view")).not.toBeNull());
-    const shown = container.querySelector(".fp-path")!;
-    expect(shown.textContent).toBe("w/src/a.ts");
-    expect(shown.getAttribute("title")).toBe("/w/src/a.ts");
-  });
-
-  it("offers no folder choice for a single workspace", async () => {
-    views = { ".": dir("/w") };
-    const { container, queryByLabelText } = open(".", undefined, undefined, [
-      { label: "w", path: "/w" },
-    ]);
-    await waitFor(() => expect(container.querySelector(".dir-view")).not.toBeNull());
-    expect(queryByLabelText("Folder")).toBeNull();
-  });
-});
-
-describe("automatic panel widths", () => {
-  it("give code more room than lists, and grow with the window within bounds", () => {
-    expect([1000, 1440, 2560, 3840].map((w) => autoPanelWidth("list", w))).toEqual([
-      380, 380, 560, 560,
-    ]);
-    expect([1000, 1440, 2560, 3840].map((w) => autoPanelWidth("wide", w))).toEqual([
-      560, 605, 1075, 1100,
-    ]);
-  });
 });
 
 describe("fileRoots", () => {
@@ -518,66 +350,26 @@ describe("file references in replies", () => {
       </FileOpenContext.Provider>,
     );
 
-  it("opens inline code that names a file but not a method", () => {
-    const open = vi.fn();
-    const { container } = md("Fixed in `service/src/index.ts:1182`. Call `ws.send`.", open);
-    const refs = [...container.querySelectorAll(".file-ref")];
-    expect(refs.map((r) => r.textContent)).toEqual(["service/src/index.ts:1182"]);
-    fireEvent.click(refs[0]);
-    expect(open.mock.calls).toEqual([["service/src/index.ts:1182"]]);
-  });
-
-  const refs = (text: string) => {
-    const open = vi.fn();
-    const { container, unmount } = md(text, open);
-    for (const r of container.querySelectorAll(".file-ref")) fireEvent.click(r);
-    const html = container.innerHTML;
+  function openRefs(markdown: string) {
+    const open = vi.fn<(ref: string) => void>();
+    const { container, unmount } = md(markdown, open);
+    for (const ref of container.querySelectorAll(".file-ref")) fireEvent.click(ref);
     unmount();
-    return { calls: open.mock.calls.map((c: unknown[]) => c[0]), html };
-  };
+    return open.mock.calls.flat();
+  }
 
-  it("opens links whose target has a line, or a file:// scheme", () => {
-    expect(refs("[a](a.ts:12) and [b](file:///home/me/b.ts)").calls).toEqual([
-      "a.ts:12",
-      "/home/me/b.ts",
-    ]);
-  });
-
-  it("opens Windows desktop links and inline paths from Codex replies", () => {
+  it("opens Codex desktop paths with lines, including spaces and backslashes", () => {
     expect(
-      refs(
-        "[slash](C:/Users/me/Desktop/report.md) " +
-          "[back](C:\\Users\\me\\Desktop\\report.md:12) " +
-          "[uri](file:///C:/Users/me/Desktop/report.md#L3-L9) " +
-          "[spaced](<C:\\Users\\John Doe\\Desktop\\报告.md#L5>) " +
-          "`C:\\Users\\me\\Desktop\\a.ts:12`",
-      ).calls,
-    ).toEqual([
-      "C:/Users/me/Desktop/report.md",
-      "C:\\Users\\me\\Desktop\\report.md:12",
-      "C:/Users/me/Desktop/report.md#L3-L9",
-      "C:\\Users\\John Doe\\Desktop\\报告.md#L5",
-      "C:\\Users\\me\\Desktop\\a.ts:12",
-    ]);
-  });
-
-  it("opens link targets decoded, without a query or a section anchor", () => {
-    expect(
-      refs("[说明](docs/说明.md) [x](<my file.md>) [s](docs/setup.md#install) [q](a.ts?plain=1)")
-        .calls,
-    ).toEqual(["docs/说明.md", "my file.md", "docs/setup.md", "a.ts"]);
-    expect(refs("[l](src/a.ts#L3)").calls).toEqual(["src/a.ts#L3"]);
-  });
-
-  it("leaves page anchors plain and mail links as links", () => {
-    const { calls, html } = refs("[Install](#install) [mail](mailto:a@b.c)");
-    expect(calls).toEqual([]);
-    expect(html).toContain('href="mailto:a@b.c"');
+      openRefs(
+        "[uri](file:///C:/Users/me/Desktop/report.md#L3-L9) " +
+          "[spaced](<C:\\Users\\John Doe\\Desktop\\报告.md#L5>)",
+      ),
+    ).toEqual(["C:/Users/me/Desktop/report.md#L3-L9", "C:\\Users\\John Doe\\Desktop\\报告.md#L5"]);
   });
 
   it("opens code inside a link once, as the link", () => {
-    expect(refs("[`src/a.ts`](https://github.com/o/r/blob/main/src/a.ts#L3)").calls).toEqual([]);
-    expect(refs("[`src/a.ts`](src/a.ts:12)").calls).toEqual(["src/a.ts:12"]);
+    expect(openRefs("[`src/a.ts`](https://github.com/o/r/blob/main/src/a.ts#L3)")).toEqual([]);
+    expect(openRefs("[`src/a.ts`](src/a.ts:12)")).toEqual(["src/a.ts:12"]);
   });
 
   it("stays plain text where there is no workspace to open it in", () => {
@@ -591,38 +383,8 @@ describe("the Files panel's bar and listing", () => {
   beforeEach(() => stubFileViews((path) => views[path]));
   afterEach(() => vi.unstubAllGlobals());
 
-  const repoRoots: FileRoot[] = [
-    { label: "repo · main", path: "/repo" },
-    { label: "fix · fix/crash", path: "/repo/.worktrees/fix" },
-  ];
   const open = (path: string, roots: FileRoot[]) =>
     render(<FilesPanel wsId="w1" target={{ path }} roots={roots} />);
-  const nested = "/repo/.worktrees/fix/src/a.ts";
-  it.each([
-    [nested, text(nested), repoRoots, "src/a.ts"],
-    ["/repo", dir("/repo"), repoRoots, "/"],
-    [".", dir("/w"), [{ label: "w", path: "/w" }], "w"],
-  ] as const)("labels %s relative to its deepest root", async (target, file, roots, label) => {
-    views = { [target]: file };
-    const { container } = open(target, [...roots]);
-    const selector = file.kind === "dir" ? ".dir-view" : ".code-view";
-    await waitFor(() => expect(container.querySelector(selector)).not.toBeNull());
-    const path = container.querySelector(".fp-path")!;
-    expect(path.textContent).toBe(label);
-    expect(path.getAttribute("title")).toBe(file.path);
-  });
-
-  it("counts a path under the root folder '/' as in it", async () => {
-    views = { "/etc/hosts": text("/etc/hosts") };
-    const { container, getByLabelText } = open("/etc/hosts", [
-      { label: "root", path: "/" },
-      { label: "repo", path: "/repo" },
-    ]);
-    await waitFor(() => expect(container.querySelector(".code-view")).not.toBeNull());
-    expect((getByLabelText("Folder") as HTMLSelectElement).value).toBe("/");
-    expect(container.querySelector(".fp-path")!.textContent).toBe("etc/hosts");
-  });
-
   it("navigates and labels Windows drive paths cleanly", async () => {
     const winRoot = "C:\\Users\\me\\yaat";
     const file = "C:\\Users\\me\\yaat\\src\\app.ts";

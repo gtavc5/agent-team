@@ -22,24 +22,15 @@ describe("model IDs", () => {
   });
 
   it("only adds provider and date to labels that collide", () => {
-    const ids = [
-      "anthropic/claude-opus-4-6-20260401",
-      "anthropic/claude-opus-4-6-20260501",
-      "other/claude-opus-4-6",
-      "claude-opus-4-6",
-      "provider/gpt-5.6-sol",
+    const labels = [
+      ["anthropic/claude-opus-4-6-20260401", "opus 4.6 (anthropic, 20260401)"],
+      ["anthropic/claude-opus-4-6-20260501", "opus 4.6 (anthropic, 20260501)"],
+      ["other/claude-opus-4-6", "opus 4.6 (other)"],
+      ["claude-opus-4-6", "opus 4.6"],
+      ["provider/gpt-5.6-sol", "gpt 5.6 sol"],
     ];
-    expect(modelLabels(ids)).toEqual(
-      ids.map((id, i) => ({
-        id,
-        label: [
-          "opus 4.6 (anthropic, 20260401)",
-          "opus 4.6 (anthropic, 20260501)",
-          "opus 4.6 (other)",
-          "opus 4.6",
-          "gpt 5.6 sol",
-        ][i],
-      })),
+    expect(modelLabels(labels.map(([id]) => id))).toEqual(
+      labels.map(([id, label]) => ({ id, label })),
     );
   });
 });

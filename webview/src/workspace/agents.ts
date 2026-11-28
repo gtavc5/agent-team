@@ -2,7 +2,7 @@ import type { AgentInfo, RunState } from "../state/useServer";
 
 type Rgb = readonly [number, number, number];
 
-// These mirror the theme tokens measured in theme-contrast.browser.test.ts.
+// These mirror theme tokens exercised in visual-contract.browser.test.tsx.
 // A 4.55 target leaves room for the browser's 8-bit color-mix rounding.
 const NAME_THEMES = {
   light: {

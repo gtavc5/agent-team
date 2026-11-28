@@ -1,166 +1,100 @@
-// Lines selected in the Files panel, a file's or a diff's, offered to ask
-// about in the chat: which whole lines a selection covers, how they are
-// numbered, and the button that hands them over.
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, fireEvent, waitFor, act } from "@testing-library/react";
-import { FilesPanel, type CodeQuote } from "../src/panels/FilesPanel";
+import { afterEach, expect, it, vi } from "vitest";
+import { act, fireEvent, render, waitFor } from "@testing-library/react";
+import { FilesPanel } from "../src/panels/FilesPanel";
 import { parseDiff, pickRows } from "../src/panels/ChangesView";
 import { pickLines } from "../src/panels/selection";
 
-describe("the lines a selection covers", () => {
-  const text = "one\ntwo\nthree\nfour\n";
-
-  it("takes every line it touches, whole", () => {
-    expect(pickLines(text, 1, 2)).toEqual({ from: 1, to: 1, text: "one" });
-    expect(pickLines(text, 5, 10)).toEqual({ from: 2, to: 3, text: "two\nthree" });
-    expect(pickLines(text, 0, text.length - 1)).toEqual({
-      from: 1,
-      to: 4,
-      text: "one\ntwo\nthree\nfour",
-    });
-    expect(pickLines(text, 3, 3)).toBeNull();
-  });
-
-  it("leaves out a line the selection only touches the end or the start of", () => {
-    // From "two" to just after its newline: the next line is not picked.
-    expect(pickLines(text, 4, 8)).toEqual({ from: 2, to: 2, text: "two" });
-    // From past the end of "one" into "three": "one" is not picked.
-    expect(pickLines(text, 3, 10)).toEqual({ from: 2, to: 3, text: "two\nthree" });
-    expect(pickLines(text, 3, 4)).toEqual({ from: 1, to: 1, text: "one" });
-  });
-
-  it("quotes a diff's rows as a diff, numbered by the new side unless they only remove", () => {
-    const rows = parseDiff(
-      ["@@ -10,3 +10,3 @@", " a", "-b", "+B", " c", "\\ No newline at end of file"].join("\n"),
-    );
-    expect(pickRows(rows)).toEqual({
-      from: 10,
-      to: 12,
-      text: "@@ -10,3 +10,3 @@\n a\n-b\n+B\n c",
-    });
-    expect(pickRows(rows.slice(2, 3))).toEqual({ from: 11, to: 11, text: "-b" });
-    expect(pickRows(rows.slice(0, 1))).toBeNull();
-  });
+it("quotes touched file lines, not zero-width selections or a line touched only at its start", () => {
+  const source = "one\ntwo\nthree\n";
+  expect(pickLines(source, 5, 10)).toEqual({ from: 2, to: 3, text: "two\nthree" });
+  expect(pickLines(source, 4, 8)).toEqual({ from: 2, to: 2, text: "two" });
+  expect(pickLines(source, 3, 10)).toEqual({ from: 2, to: 3, text: "two\nthree" });
+  expect(pickLines(source, 3, 3)).toBeNull();
 });
 
-describe("asking about lines from the Files panel", () => {
-  const file = {
-    kind: "text",
-    path: "/w/src/lex.cpp",
-    size: 30,
-    content: "int a;\nint b;\nint c;\nint d;\n",
-    truncated: false,
-  };
+it("uses old line numbers for removal-only diff selections and ignores hunk headings", () => {
+  const rows = parseDiff("@@ -10,3 +20,3 @@\n a\n-b\n+B\n c\n\\ No newline at end of file");
+  expect(pickRows(rows)).toEqual({ from: 20, to: 22, text: "@@ -10,3 +20,3 @@\n a\n-b\n+B\n c" });
+  expect(pickRows(rows.slice(2, 3))).toEqual({ from: 11, to: 11, text: "-b" });
+  expect(pickRows(rows.slice(0, 1))).toBeNull();
+});
+
+function select(start: Node, from: number, end: Node, to: number) {
+  const range = document.createRange();
+  range.setStart(start, from);
+  range.setEnd(end, to);
+  act(() => {
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+    document.dispatchEvent(new Event("selectionchange"));
+  });
+}
+afterEach(() => {
+  window.getSelection()?.removeAllRanges();
+  vi.unstubAllGlobals();
+});
+
+it("hands off the selected diff with its resolved file identity and drops it on leaving the diff", async () => {
+  const path = "src/lex.cpp";
+  const file = { kind: "text", path: `/w/${path}`, size: 21, content: "int a;\nint b;\nint c;\n" };
+  const change = { path, status: "modified", added: 1, removed: 1 };
   const changes = {
     top: "/w",
     branch: "feature",
     base: "origin/main",
     against: "a".repeat(40),
-    truncated: false,
-    files: [{ path: "src/lex.cpp", status: "modified", added: 1, removed: 1 }],
+    files: [change],
   };
-  const diff = {
-    path: "src/lex.cpp",
-    binary: false,
-    truncated: false,
-    diff: "@@ -1,3 +1,3 @@\n int a;\n-int b;\n+int b2;\n int c;\n",
-  };
-  beforeEach(() => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn((url: string) => {
-        const body = url.startsWith("api/diff/file")
-          ? diff
-          : url.startsWith("api/diff")
-            ? changes
-            : file;
-        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
-      }),
-    );
-  });
-  afterEach(() => {
-    document.getSelection()?.removeAllRanges();
-    vi.unstubAllGlobals();
-  });
-
-  // The text node and offset in it where `el`'s text reaches `offset`:
-  // highlighting splits code into many nodes.
-  const at = (el: Node, offset: number): [Node, number] => {
-    const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-    for (let n = walk.nextNode(); n; n = walk.nextNode()) {
-      const len = n.textContent!.length;
-      if (offset <= len) return [n, offset];
-      offset -= len;
-    }
-    throw new Error("past the end");
-  };
-  const select = (start: Node, startOffset: number, end: Node, endOffset: number) =>
-    act(() => {
-      const range = document.createRange();
-      range.setStart(...at(start, startOffset));
-      range.setEnd(...at(end, endOffset));
-      const sel = document.getSelection()!;
-      sel.removeAllRanges();
-      sel.addRange(range);
-      document.dispatchEvent(new Event("selectionchange"));
-    });
-  const selectRaw = (start: Node, startOffset: number, end: Node, endOffset: number) =>
-    act(() => {
-      const range = document.createRange();
-      range.setStart(start, startOffset);
-      range.setEnd(end, endOffset);
-      document.getSelection()!.removeAllRanges();
-      document.getSelection()!.addRange(range);
-      document.dispatchEvent(new Event("selectionchange"));
-    });
-  const panel = (onAsk: (q: CodeQuote) => void) =>
-    render(
-      <FilesPanel
-        wsId="w1"
-        target={{ path: "src/lex.cpp" }}
-        roots={[{ label: "w", path: "/w" }]}
-        onAsk={onAsk}
-      />,
-    );
-
-  it("offers the rows selected in a diff, as a diff", async () => {
-    const asked: CodeQuote[] = [];
-    const { container, getByTitle } = panel((q) => asked.push(q));
-    await waitFor(() => expect(container.querySelector(".code-text")).not.toBeNull());
-    fireEvent.click(getByTitle("Changes against the base branch"));
+  const diff = { path, diff: "@@ -1,3 +1,3 @@\n int a;\n-int b;\n+int b2;\n int c;\n" };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((url: string) => {
+      const body = url.startsWith("api/diff/file")
+        ? diff
+        : url.startsWith("api/diff")
+          ? changes
+          : file;
+      return Promise.resolve(Response.json(body));
+    }),
+  );
+  const onAsk = vi.fn();
+  const { container, getByTitle, queryByTitle } = render(
+    <FilesPanel wsId="w1" target={{ path }} roots={[{ label: "w", path: "/w" }]} onAsk={onAsk} />,
+  );
+  const ask = "Ask about these lines in the chat";
+  fireEvent.click(getByTitle("Changes against the base branch"));
+  const enterDiff = async () => {
     await waitFor(() => expect(container.querySelector(".change-entry")).not.toBeNull());
     fireEvent.click(container.querySelector(".change-entry")!);
     await waitFor(() => expect(container.querySelector(".diff-row")).not.toBeNull());
     await act(async () => {});
-
-    const rows = [...container.querySelectorAll(".diff-row .diff-code")];
-    // From the removed line into the added one.
-    select(rows[2], 1, rows[3], 2);
-    fireEvent.click(getByTitle("Ask about these lines in the chat"));
-    expect(asked).toEqual([
-      { path: "/w/src/lex.cpp", lang: "diff", from: 2, to: 2, text: "-int b;\n+int b2;" },
-    ]);
-
-    // A triple-click ends at the start of the next row's code; a drag can
-    // start past the end of a row. Neither row is picked.
-    selectRaw(rows[1].firstChild!.firstChild ?? rows[1], 0, rows[2], 0);
-    fireEvent.click(getByTitle("Ask about these lines in the chat"));
-    expect(asked.at(-1)).toMatchObject({ from: 1, to: 1, text: " int a;" });
-    const end = rows[1].textContent.length;
-    select(rows[1], end, rows[3], 2);
-    fireEvent.click(getByTitle("Ask about these lines in the chat"));
-    expect(asked.at(-1)).toMatchObject({ from: 2, to: 2, text: "-int b;\n+int b2;" });
-    // Ending in the gutter of a row leaves it out too.
-    selectRaw(rows[1].firstChild!.firstChild ?? rows[1], 0, rows[4].previousSibling!, 0);
-    expect(getByTitle("Ask about these lines in the chat").textContent).toBe("Ask · L1–2");
-
-    // Leaving the diff drops what was picked in it.
-    select(rows[1], 0, rows[4], 3);
-    expect(getByTitle("Ask about these lines in the chat").textContent).toBe("Ask · L1–3");
-    fireEvent.click(getByTitle("All changes"));
-    await waitFor(() => expect(container.querySelector(".changes")).not.toBeNull());
-    fireEvent.click(container.querySelector(".change-entry")!);
-    await waitFor(() => expect(container.querySelector(".diff-row")).not.toBeNull());
-    expect(container.querySelector(".fp-ask")).toBeNull();
+    return container.querySelectorAll(".diff-row .diff-code");
+  };
+  const [, context, removed, added, next] = await enterDiff();
+  expect(queryByTitle(ask)).toBeNull();
+  select(removed.firstChild!, 0, added, added.childNodes.length);
+  fireEvent.click(getByTitle(ask));
+  expect(onAsk).toHaveBeenCalledExactlyOnceWith({
+    path: `/w/${path}`,
+    lang: "diff",
+    from: 2,
+    to: 2,
+    text: "-int b;\n+int b2;",
   });
+
+  // A triple click reaches the next row's start without selecting its contents.
+  select(context.firstChild!.firstChild ?? context, 0, removed, 0);
+  fireEvent.click(getByTitle(ask));
+  expect(onAsk).toHaveBeenLastCalledWith({
+    path: `/w/${path}`,
+    lang: "diff",
+    from: 1,
+    to: 1,
+    text: " int a;",
+  });
+  select(context, 0, next, next.childNodes.length);
+  expect(getByTitle(ask).textContent).toBe("Ask · L1–3");
+  fireEvent.click(getByTitle("All changes"));
+  await enterDiff();
+  expect(queryByTitle(ask)).toBeNull();
 });
