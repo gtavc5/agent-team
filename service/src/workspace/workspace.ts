@@ -1308,7 +1308,7 @@ export class Workspace {
           entry.session.getState().config.backend === "codex"
         )
           this.ensureAgentMsg(entry);
-        if (event.interrupted && entry.input) entry.input.stopped = "user";
+        if (event.interrupted && entry.input) entry.input.stopped ??= "user";
         if (entry.currentMsg) {
           if (!event.interrupted && (concludingText(entry.currentMsg) || entry.input?.finished)) {
             this.recordResult("done");
@@ -2961,6 +2961,7 @@ export class Workspace {
         by === "lead" ? "Cancelled by project lead" : "Cancelled by user",
       );
     if (by === "user") this.dropQueuedLeadFor(agentId ?? entry.info.id);
+    if (busy && entry.input) entry.input.stopped = by;
     entry.session.abort();
     this.finalizeAbort(entry, busy, by);
   }

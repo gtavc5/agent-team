@@ -1645,9 +1645,14 @@ describe("message_session and read_session", () => {
       await vi.advanceTimersByTimeAsync(START_SPACING_MS);
       expect(await message("rework per review")).toBe('Sent to "w".');
 
-      // Lead's own stop_session does not lock lead out of follow-up dispatch.
+      // A backend may finish the input inside abort(), before stop_session returns.
+      const backend = session(worker);
+      vi.spyOn(backend, "abort").mockImplementationOnce(() => {
+        backend.isRunning = false;
+        backend.emit("event", { kind: "result", interrupted: true, content: "" });
+        expect(worker.getState().agents[0].delivered?.stopped).toBe("lead");
+      });
       await stop();
-      session(worker).isRunning = false;
       await vi.advanceTimersByTimeAsync(START_SPACING_MS);
       expect(await message("revised rework")).toBe('Sent to "w".');
 
