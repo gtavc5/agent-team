@@ -1,5 +1,4 @@
 import { z } from "zod";
-import { forGeminiSchema, type RestrictedJsonSchema } from "../session/panel-schema";
 import { definedFields as defined } from "../session/types";
 import type { AgentPreset } from "../config/presets";
 import { ENTRY_KINDS, type EntryKind } from "../workspace/history-index";
@@ -40,12 +39,6 @@ export interface PanelTool {
 export interface PanelToolset {
   instructions: string;
   tools: PanelTool[];
-}
-
-// Gemini rejects a tool schema whose enum contains an empty string. Keep the
-// allowed values in the description instead; calls still use the original schema.
-export function forGemini(v: unknown): unknown {
-  return forGeminiSchema(v as RestrictedJsonSchema);
 }
 
 export interface StartSessionArgs {

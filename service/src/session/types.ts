@@ -170,6 +170,15 @@ export interface UsageStats {
   cost_usd?: number;
 }
 
+export const emptyUsage = (): UsageStats => ({
+  input_tokens: 0,
+  output_tokens: 0,
+  cache_read_tokens: 0,
+  cache_creation_tokens: 0,
+  turns: 0,
+  duration_ms: 0,
+});
+
 export interface BackgroundTask {
   id: string;
   type: string;
@@ -218,44 +227,6 @@ export interface SendHooks {
   onBeforeWrite?: (attempt: DispatchAttempt) => void;
 }
 
-export interface ActiveAsyncChildRecord {
-  taskId: string;
-  stepIndex: number;
-  canonicalChildId: string;
-  childRunId?: string;
-  detailSignature?: string;
-  tree?: import("./pi-subagent-tree").PiSubagentTreeState;
-  status?: "pending" | SubagentStatus;
-  startedAt?: number;
-  endedAt?: number;
-  // Observed execution, retained across restore even if the runner artifacts disappear.
-  execution?: Pick<SubAgentInfo, "model" | "effort">;
-  hasLiveEvents?: boolean;
-}
-
-export interface ActiveAsyncRunRecord {
-  runId: string;
-  mode: "single" | "parallel" | "chain" | "workflow";
-  asyncDir: string;
-  startedAt: number;
-  ownerMessageId: string;
-  toolCallId: string;
-  children: ActiveAsyncChildRecord[];
-  // Persisted JSONL byte offsets so restored sessions resume live tailing without replaying prior events.
-  tailCursors?: Record<string, number>;
-}
-
-export interface BoundedSessionProof {
-  sessionId: string | null;
-  sessionFile: string | null;
-  cwd: string;
-  headerCwd: string | null;
-  entryCount: number;
-  leafId: string | null;
-  anchorOnActiveBranch: boolean;
-  anchorExistsInFile: boolean;
-}
-
 export type { ExtensionUiEvent, ExtensionUiSnapshot, UiChange } from "../../../shared/extension-ui";
 
 export type UiDialogMethod = "select" | "confirm" | "input" | "editor";
@@ -297,7 +268,6 @@ export interface DispatchedReportProbeResult {
   found: boolean;
   anchorMissing: boolean;
   matchedEntryId?: string;
-  sessionProof?: BoundedSessionProof;
 }
 
 export interface SessionConfig {
@@ -335,13 +305,6 @@ export interface SessionConfig {
   agentId?: string;
 }
 
-export interface PersistedSessionAnchor {
-  sessionFile: string;
-  sessionId: string;
-  leafId: string;
-  entryCount: number;
-}
-
 export interface CodexRecoveryProof {
   outageId: string;
   inputId: string;
@@ -355,20 +318,9 @@ export interface SessionState {
   config: SessionConfig;
   usage: UsageStats;
   sessionFile?: string | null;
-  normalizedCwd?: string;
-  expectedLeafAnchorId?: string | null;
-  minEntryCount?: number;
-  // A first input crossed the write claim before its durable file anchor was saved.
-  hasUnanchoredInput?: boolean;
-  // Directly verified on disk; independent of turn or dispatch completion.
-  persistedSessionAnchor?: PersistedSessionAnchor;
-  hasConfirmedTurns?: boolean;
   // Observed settled admission; Codex must independently confirm the latest failed turn.
   codexRecoveryProof?: CodexRecoveryProof;
-  desiredModel?: string;
-  desiredEffort?: string;
-  activeAsyncRuns?: ActiveAsyncRunRecord[];
-  settledAsyncRuns?: ActiveAsyncRunRecord[];
+  asyncTasks?: { runId: string; taskId: string; asyncDir: string }[];
 }
 
 export const REPORT_MARKER_PREFIX = "[agent-team:report:";
@@ -474,22 +426,33 @@ export function formatToolUse(block: Record<string, unknown>): string {
 }
 
 // The panel's own tools (project/tools.ts), shown by what they do.
-export function formatPanelTool(tool: string, input: Record<string, unknown>): string {
+export function formatPanelTool(
+  tool: string,
+  input: Record<string, unknown>,
+  remaining?: Record<string, unknown>,
+): string {
+  // Callers can show arguments not already in the heading without duplicating the tool schema.
+  const field = (key: string) => {
+    if (remaining) delete remaining[key];
+    return input[key];
+  };
   const head = `**${tool}**`;
   const quote = (v: unknown) => `\n\n> ${str(v).replace(/\n/g, "\n> ")}`;
   switch (tool) {
     case "start_session":
-      return `${head} ${str(input.title)} in \`${str(input.cwd)}\`${quote(input.task)}`;
+      return `${head} ${str(field("title"))} in \`${str(field("cwd"))}\`${quote(input.task)}`;
     case "message_session":
-      return `${head} \`${str(input.session_id)}\`${quote(input.message)}`;
+      return `${head} \`${str(field("session_id"))}\`${quote(input.message)}`;
     case "message_project":
-      return `${head} \`${str(input.project_id)}\`${quote(input.message)}`;
+      return `${head} \`${str(field("project_id"))}\`${quote(input.message)}`;
     case "read_session":
     case "stop_session":
     case "archive_session":
-      return `${head} \`${str(input.session_id)}\``;
+      return `${head} \`${str(field("session_id"))}\``;
     case "update_objective": {
-      const what = [input.id ?? "new", input.status && `→ ${str(input.status)}`, input.title];
+      const id = field("id"),
+        status = field("status");
+      const what = [id ?? "new", status && `→ ${str(status)}`, field("title")];
       const notes = input.notes ? quote(input.notes) : "";
       return `${head} ${what.filter(Boolean).map(str).join(" ")}${notes}`;
     }
@@ -498,12 +461,15 @@ export function formatPanelTool(tool: string, input: Record<string, unknown>): s
     case "finish_task":
       return `${head}${quote(input.summary)}`;
     case "read_note":
-      return `${head} \`${str(input.slug)}\``;
-    case "write_note":
-      return `${head} \`${str(input.slug)}\`${input.expected_version ? ` (v:${str(input.expected_version)})` : ""}`;
+      return `${head} \`${str(field("slug"))}\``;
+    case "write_note": {
+      const version = field("expected_version");
+      return `${head} \`${str(field("slug"))}\`${version ? ` (v:${str(version)})` : ""}`;
+    }
     case "list_notes":
       return head;
     default:
+      if (remaining) return head;
       return Object.keys(input).length
         ? `${head}\n${fenced(JSON.stringify(input, null, 2), "json")}`
         : head;

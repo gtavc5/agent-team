@@ -1,5 +1,6 @@
 import { resolveInstanceDir, yaatLayout } from "../storage/layout";
-import { constants, closeSync, fstatSync, lstatSync, openSync, readSync } from "node:fs";
+import { lstatSync } from "node:fs";
+import { InvalidRegularFile, readBounded } from "../storage/regular";
 import { hostPaths } from "../storage/host-paths";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -46,28 +47,12 @@ function isMissing(error: unknown): boolean {
 
 function readRegistry(path: string): AcpUsageDiscovery | unknown[] {
   try {
-    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try {
-      const stat = fstatSync(fd);
-      if (!stat.isFile() || stat.size > MAX_REGISTRY_BYTES) return { status: "invalid-registry" };
-      const bytes = Buffer.alloc(stat.size + 1);
-      let length = 0;
-      while (length < bytes.length) {
-        const count = readSync(fd, bytes, length, bytes.length - length, null);
-        if (!count) break;
-        length += count;
-      }
-      if (length !== stat.size) return { status: "invalid-registry" };
-      try {
-        const registry: unknown = JSON.parse(bytes.toString("utf8", 0, length));
-        return Array.isArray(registry) ? registry : { status: "invalid-registry" };
-      } catch {
-        return { status: "invalid-registry" };
-      }
-    } finally {
-      closeSync(fd);
-    }
+    const { bytes } = readBounded(path, MAX_REGISTRY_BYTES, "Oversized registry");
+    const registry: unknown = JSON.parse(bytes.toString());
+    return Array.isArray(registry) ? registry : { status: "invalid-registry" };
   } catch (error) {
+    if (error instanceof SyntaxError || error instanceof InvalidRegularFile)
+      return { status: "invalid-registry" };
     return { status: isMissing(error) ? "missing" : "unavailable" };
   }
 }

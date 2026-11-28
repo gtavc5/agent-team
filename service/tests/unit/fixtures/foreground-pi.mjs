@@ -45,32 +45,27 @@ const state = () => ({
 });
 const print = (frame) => process.stdout.write(`${JSON.stringify(frame)}\n`);
 
-const ready = await fetch(
-  `${env.YAAT_PANEL_URL}/v1/sessions/${encodeURIComponent(env.YAAT_PANEL_KEY)}/ready`,
-  {
-    method: "POST",
-    headers: {
-      authorization: `Bearer ${env.YAAT_PANEL_TOKEN}`,
-      "content-type": "application/json",
-    },
-    body: JSON.stringify({
-      sessionProof: {
-        sessionId,
-        sessionFile,
-        cwd,
-        headerCwd: null,
-        entryCount: 0,
-        leafId: null,
-        anchorOnActiveBranch: false,
-        anchorExistsInFile: false,
-      },
+const panel = `${env.YAAT_PANEL_URL}/v1/sessions/${encodeURIComponent(env.YAAT_PANEL_KEY)}`;
+const headers = {
+  authorization: `Bearer ${env.YAAT_PANEL_TOKEN}`,
+  "content-type": "application/json",
+};
+const life = new AbortController();
+const stream = await fetch(`${panel}/events`, { headers, signal: life.signal });
+if (!stream.ok) throw Error(`Panel events: ${stream.status}`);
+const ready = await fetch(`${panel}/rpc`, {
+  method: "POST",
+  headers,
+  body: JSON.stringify({
+    kind: "ready",
+    report: {
       ownerToolNames: [],
+      quotaProviders: [],
       requiredExtensionsRegistered: false,
-      subagentsRpcReady: false,
       subagentsSessionId: null,
-    }),
-  },
-);
+    },
+  }),
+});
 if (!ready.ok) throw new Error(`Panel ready: ${ready.status} ${await ready.text()}`);
 
 const responses = {
@@ -127,3 +122,4 @@ for await (const line of createInterface({ input: process.stdin })) {
   reply(recordedReply(type));
   for (const frame of frames) print(frame);
 }
+life.abort();

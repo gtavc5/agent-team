@@ -112,8 +112,10 @@ async function runRoot() {
           await chromiumReady;
           return build;
         }
+        const windows = process.platform === "win32";
+        const tags = windows ? "!shutdown-stress and !offline-migration" : "!shutdown-stress";
         const units = parallel(
-          workspaceRun("service", "unit", [workerFlag, "--tagsFilter=!shutdown-stress"]),
+          workspaceRun("service", "unit", [workerFlag, `--tagsFilter=${tags}`]),
           workspaceRun("webview", "unit", [workerFlag]),
         );
         const browserReliability = async () =>
@@ -121,7 +123,16 @@ async function runRoot() {
           (await browser()) ||
           (await browserE2e(["demo-browser.test.ts", "journey-", "telemetry-browser.test.ts"]));
         const common = await parallel(units, browserReliability(), tooling());
-        if (common || process.platform !== "linux") return common;
+        if (common) return common;
+        // The Windows migrator must refuse ANY running YAAT process; the host is now idle.
+        if (windows)
+          return workspaceRun("service", "unit", [
+            "--maxWorkers=1",
+            "--tagsFilter=offline-migration",
+            "pi-session.test.ts",
+            "web-push.test.ts",
+          ]);
+        if (process.platform !== "linux") return 0;
         // Pi takes a host-level port baseline. Run it after all other test listeners close.
         return workspaceRun("service", "e2e", [
           "--from-suite",

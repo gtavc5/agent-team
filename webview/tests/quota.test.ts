@@ -8,7 +8,7 @@ import {
 import type {
   QuotaSnapshot as ServiceQuotaSnapshot,
   QuotaState as ServiceQuotaState,
-} from "../../service/src/session/quota-schema";
+} from "../../service/src/quota/schema";
 import {
   isQuotaStale,
   quotaRowLabels,

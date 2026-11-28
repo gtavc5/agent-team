@@ -5,7 +5,13 @@ import { parseCLI } from "vitest/node";
 // and webview has its own vitest setup (jsdom + browser).
 const unit = {
   include: ["tests/**/*.test.{ts,mjs}"],
-  tags: [{ name: "shutdown-stress", description: "Orphan and leak stress for local Slow runs" }],
+  tags: [
+    { name: "shutdown-stress", description: "Orphan and leak stress for local Slow runs" },
+    {
+      name: "offline-migration",
+      description: "Requires no running YAAT or deploy process on Windows",
+    },
+  ],
   exclude: [...configDefaults.exclude, "tests/e2e/**"],
   // Wake-up times render as local clock times in the snap transcripts.
   env: { TZ: "UTC" },

@@ -4,11 +4,7 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, it } from "vitest";
 import { LfJsonLineDecoder, PiRpcFrameError } from "../../src/session/pi-rpc";
-import {
-  decodeChildTranscriptArtifact,
-  decodePiSessionV3Tree,
-  decodeSubagentNotifyWire,
-} from "../../src/session/pi-subagents";
+import { PiSubagents } from "../../src/session/pi-subagents";
 import { HistoryDb } from "../../src/workspace/history-db";
 import { HistoryIndex } from "../../src/workspace/history-index";
 import { summarizeMessages } from "../../src/workspace/summary";
@@ -23,12 +19,6 @@ const SESSION_FILES = [
   "subagent-siblings-tree.jsonl",
 ] as const;
 const CORPUS_FILES = [...SESSION_FILES, "child-transcript-truncated.jsonl"] as const;
-const SEARCH_MARKERS: Readonly<Record<(typeof CORPUS_FILES)[number], string>> = {
-  "branching-compacted.jsonl": "active-inner-output",
-  "framing-edge-lines.jsonl": "合成推理",
-  "subagent-siblings-tree.jsonl": "sibling-alpha-thinking",
-  "child-transcript-truncated.jsonl": "sibling-beta-thinking",
-};
 
 function corpusFile(name: (typeof CORPUS_FILES)[number]): string {
   return path.join(CORPUS, name);
@@ -70,15 +60,6 @@ function message(id: string, events: StreamEvent[], timestamp = 1): Message {
     status: "done",
     events,
   };
-}
-
-function decodeArtifact(filePath: string): StreamEvent[] {
-  if (path.basename(filePath).startsWith("child-transcript")) {
-    return decodeChildTranscriptArtifact(filePath).events;
-  }
-  const decoded = decodePiSessionV3Tree(filePath);
-  expect(decoded.ok).toBe(true);
-  return decoded.ok ? decoded.events : [];
 }
 
 function withHistory(messages: Message[], check: (index: HistoryIndex) => void): void {
@@ -194,145 +175,42 @@ describe("Synthetic Pi corpus privacy", () => {
     );
   });
 
-  it.each(CORPUS_FILES)("runs the complete offline history pipeline for %s", (name) => {
+  it.each(CORPUS_FILES)("preserves every corpus record across UTF-8 byte splits: %s", (name) => {
     expect(decodeChunked(corpusFile(name))).toEqual(expectedRecords(corpusFile(name)));
-    const events = decodeArtifact(corpusFile(name));
-    expect(events.length).toBeGreaterThan(0);
-    const original = [message(`message-${name}`, events)];
+  });
+  it("indexes returned output under separate sibling cards without reading their private transcripts", () => {
+    const events: StreamEvent[] = [];
+    const cards = new PiSubagents(
+      (e) => events.push(e),
+      () => Promise.resolve(undefined),
+    );
+    for (const [index, agent] of ["alpha", "beta"].entries())
+      cards.tool(
+        "call",
+        {
+          runId: "siblings",
+          results: [{ index, agent, exitCode: 0, finalOutput: agent + " retained output" }],
+        },
+        true,
+      );
+    const original = [message("reply", events)];
     withHistory(original, (index) => {
-      const result = index.search({ terms: [SEARCH_MARKERS[name]], limit: 20 });
-      expect(result.pending).toBe(0);
-      expect(result.hits.length).toBeGreaterThan(0);
+      for (const sibling of ["alpha", "beta"]) {
+        const task = events.find(
+          (e) => e.kind === "subagent_done" && e.subagent?.summary?.startsWith(sibling),
+        )?.subagent?.taskId;
+        expect(task).toBeTruthy();
+        expect(
+          index.search({ terms: [sibling + " retained output"], subagentTaskId: task, limit: 10 })
+            .hits.length,
+        ).toBeGreaterThan(0);
+      }
       const version = new DatabaseSync(index.file, { readOnly: true });
       try {
         expect(version.prepare("pragma user_version").get()).toEqual({ user_version: 5 });
       } finally {
         version.close();
       }
-      assertSummaryShape(original, summarizeMessages(original));
-    });
-  });
-
-  it("projects only the active branch through compaction and summarizes long error output", () => {
-    const decoded = decodePiSessionV3Tree(corpusFile("branching-compacted.jsonl"));
-    expect(decoded.ok).toBe(true);
-    if (!decoded.ok) return;
-    expect(decoded.events.map((event) => event.kind)).toEqual([
-      "thinking",
-      "text",
-      "tool_use",
-      "thinking",
-      "text",
-      "tool_use",
-    ]);
-    expect(decoded.events.map((event) => event.content)).toContain("active-branch-start");
-    expect(decoded.events.map((event) => event.content)).toContain("active-after-compaction");
-    expect(JSON.stringify(decoded.events)).not.toContain("inactive-branch");
-    expect(JSON.stringify(decoded.events)).not.toContain("must-not-leak");
-
-    const call = decoded.events[2];
-    expect(call).toMatchObject({ toolUseId: "call-active", toolResultIsError: true });
-    expect(call.toolResult).toContain("active-inner-output");
-    expect(call.toolResult!.length).toBeGreaterThan(1_000);
-    expect(decoded.events[5]).toMatchObject({
-      toolUseId: "call-after",
-      toolResult: "active-command-output",
-    });
-    const summarized = summarizeMessages([message("branching", decoded.events)]);
-    expect(summarized[0].events![2]).toMatchObject({
-      kind: "tool_use",
-      toolResultIsError: true,
-      resultLength: call.toolResult!.length,
-    });
-    expect(summarized[0].events![2]).not.toHaveProperty("toolResult");
-  });
-
-  it("decodes notify, Session v3, and truncated child protocols with exact sibling ownership", () => {
-    const records = expectedRecords(corpusFile("subagent-siblings-tree.jsonl")) as Array<
-      Record<string, unknown>
-    >;
-    // Native tree entries stay in decodePiSessionV3Tree and are never passed
-    // to the RPC wire reducer. Only this explicitly adapted notification is wire input.
-    const custom = records.find((record) => record.type === "custom")!;
-    const runs = decodeSubagentNotifyWire({
-      role: "custom",
-      customType: custom.customType,
-      details: custom.data,
-    });
-    expect(runs).toHaveLength(1);
-    expect(runs[0].children.map((child) => child.canonicalChildId)).toEqual([
-      "sibling-alpha",
-      "sibling-beta",
-    ]);
-
-    const alpha = decodePiSessionV3Tree(corpusFile("subagent-siblings-tree.jsonl"));
-    expect(alpha.ok).toBe(true);
-    if (!alpha.ok) return;
-    const betaMeta = runs[0].children[1];
-    const { events: beta } = decodeChildTranscriptArtifact(
-      corpusFile("child-transcript-truncated.jsonl"),
-      undefined,
-      betaMeta,
-    );
-    expect(beta.filter((event) => event.kind === "tool_use")).toEqual([
-      expect.objectContaining({
-        isError: true,
-        toolResult: "sibling-beta-output-v8n2\ninner beta output",
-        toolResultIsError: true,
-      }),
-    ]);
-    expect(beta.some((event) => event.kind === "tool_result")).toBe(false);
-    const notices = beta.filter((event) => event.kind === "notice");
-    expect(notices.length).toBeGreaterThanOrEqual(3);
-    expect(notices.map((event) => event.content).join("\n")).toContain(
-      "synthetic child gap notice",
-    );
-    expect(notices.every((event) => event.level === "warning")).toBe(true);
-
-    const original = [
-      message("siblings", [
-        {
-          kind: "subagent_start",
-          content: "",
-          subagent: {
-            taskId: "call-siblings:0",
-            description: "synthetic sibling alpha",
-            events: alpha.events,
-          },
-        },
-        {
-          kind: "subagent_start",
-          content: "",
-          subagent: {
-            taskId: "call-siblings:1",
-            description: "synthetic sibling beta",
-            events: beta,
-          },
-        },
-      ]),
-    ];
-    withHistory(original, (index) => {
-      for (const [marker, kind, taskId] of [
-        ["sibling-alpha-parameter-q7v9", "tool_call", "call-siblings:0"],
-        ["sibling-alpha-output-z4k8", "tool_output", "call-siblings:0"],
-        ["sibling-beta-parameter-p3m6", "tool_call", "call-siblings:1"],
-        ["sibling-beta-output-v8n2", "tool_output", "call-siblings:1"],
-      ] as const) {
-        const hits = index.search({ terms: [marker], depth: "subagents", limit: 20 }).hits;
-        expect(hits).toHaveLength(1);
-        expect(hits[0]).toMatchObject({ kind, depth: 1, subagentTaskId: taskId });
-        if (kind === "tool_call") {
-          expect(hits[0].lines.map((line) => line.n)).toEqual([1]);
-          expect(hits[0].lines[0].text).toContain(`in corpus/${marker}`);
-        }
-      }
-      expect(
-        index.search({
-          terms: ["inner beta output"],
-          subagentTaskId: "call-siblings:1",
-          limit: 20,
-        }).hits,
-      ).toHaveLength(1);
       assertSummaryShape(original, summarizeMessages(original));
     });
   });
@@ -408,60 +286,33 @@ function runTrackA(root: string, limit?: number): TrackAResult {
   const failures: TrackAFailure[] = [];
   if (!files.length) return { filesSeen: 0, failures };
 
-  const directory = temporaryDirectory("local-corpus-history-");
-  const history = new HistoryDb(path.join(directory, "history.db"));
-  const index = new HistoryIndex(path.join(directory, "history-index.db"), history.file);
-  try {
-    for (const [fileIndex, filePath] of files.entries()) {
-      const anonymousFile = fileIndex + 1;
-      let bytes = Buffer.alloc(0);
-      let completedLines = 0;
+  for (const [fileIndex, filePath] of files.entries()) {
+    const anonymousFile = fileIndex + 1;
+    let bytes = Buffer.alloc(0);
+    let completedLines = 0;
+    try {
+      bytes = fs.readFileSync(filePath);
       try {
-        bytes = fs.readFileSync(filePath);
-        try {
-          trackAFrames(bytes, (completed) => {
-            completedLines = completed;
-          });
-        } catch (error) {
-          failures.push({
-            file: anonymousFile,
-            line: Math.max(1, completedLines + 1),
-            bytes: bytes.length,
-            type: error instanceof PiRpcFrameError ? error.code : "frame_error",
-          });
-          continue;
-        }
-        const decoded = decodePiSessionV3Tree(filePath);
-        if (!decoded.ok) {
-          failures.push({
-            file: anonymousFile,
-            line: 1,
-            bytes: bytes.length,
-            type: decoded.reason,
-          });
-          continue;
-        }
-        const session = `track-a-${anonymousFile}`;
-        const original = [message("message", decoded.events)];
-        history.save(session, original, "all");
-        if (!index.sync(5_000)) throw new Error("index budget exhausted");
-        index.search({ terms: [], sessions: [session], limit: 1 });
-        const summarized = summarizeMessages(original);
-        if (summarized.length !== 1 || summarized[0].detail !== "summary") {
-          throw new Error("invalid summary");
-        }
-      } catch {
+        trackAFrames(bytes, (completed) => {
+          completedLines = completed;
+        });
+      } catch (error) {
         failures.push({
           file: anonymousFile,
-          line: Math.max(1, completedLines),
+          line: Math.max(1, completedLines + 1),
           bytes: bytes.length,
-          type: "offline_pipeline_error",
+          type: error instanceof PiRpcFrameError ? error.code : "frame_error",
         });
+        continue;
       }
+    } catch {
+      failures.push({
+        file: anonymousFile,
+        line: Math.max(1, completedLines),
+        bytes: bytes.length,
+        type: "offline_pipeline_error",
+      });
     }
-  } finally {
-    index.close();
-    history.close();
   }
   return { filesSeen: files.length, failures };
 }

@@ -590,13 +590,16 @@ unixSuite("yaat-service.sh and start-server.sh", shellTest, () => {
     expectAbsent(trace, base);
   });
 
-  it("does not fall back to unrelated Pi or Node if a service pin disappears", () => {
+  it("keeps production runtime pins even when a workspace dev Pi is first on PATH", () => {
     install();
     stubBundle();
     const other = alternateRuntime();
-    const unrelated = { PATH: prependPath(join(root, "other")) };
-    rmSync(nvm.pi);
+    const devBin = join(root, "node_modules/.bin");
+    link(other.pi, join(devBin, "pi"));
+    const unrelated = { PATH: prependPath(`${devBin}:${join(root, "other")}`) };
     const expected = { pi: nvm.pi, pins: configAt() };
+    expect(start([], unrelated)).toMatchObject(expected);
+    rmSync(nvm.pi);
     expect(start([], unrelated)).toMatchObject(expected);
     expect(start(["--doctor"], unrelated)).toMatchObject(expected);
     expect(run("setup-prereqs", ["--check"], unrelated).status).toBe(1);

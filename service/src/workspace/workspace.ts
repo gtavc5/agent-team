@@ -2,8 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { isOutstandingSubagentStatus } from "../../../shared/subagent-status";
 import { applyExtensionUi } from "../../../shared/extension-ui";
-import { classifyProbeDelivery } from "../project/network-failure";
-import { hasPersistedPiReport, validatePiAttachments } from "../session/pi";
+import { hasPersistedPiReport, validatePiAttachments } from "../session/pi-storage";
 import {
   SessionConfig,
   StreamEvent,
@@ -23,6 +22,7 @@ import {
   UiDialogRequest,
   UiDialogResponse,
   mergeToolResult,
+  emptyUsage,
   definedFields,
 } from "../session/types";
 import type { GitInfo, PrInfo } from "../repo/git";
@@ -449,6 +449,7 @@ function copySubagentExecution(target: SubAgentInfo, source: SubAgentInfo | unde
   if (source?.model != null) target.model = source.model;
   if (source?.effort != null) target.effort = source.effort;
   if (source?.lastTool != null) target.lastTool = source.lastTool;
+  if (source?.cancellable != null) target.cancellable = source.cancellable;
 }
 
 function enrichSubagent(events: StreamEvent[], patch: SubAgentInfo): number | undefined {
@@ -993,22 +994,6 @@ export class Workspace {
         ? events.find(matches("subagent_start"))
         : undefined;
 
-    if (
-      event.subagent?.events &&
-      (event.kind === "subagent_enrichment" || event.kind === "subagent_done")
-    ) {
-      // A child's own Pi transcript does not contain host-observed nested jobs or monitors.
-      const nested = start?.subagent?.events?.filter(
-        (e) =>
-          e.subagent?.taskId.startsWith("pi-subagent-tree:") ||
-          e.toolUseId?.startsWith("pi-host-step:"),
-      );
-      if (nested?.length)
-        event = {
-          ...event,
-          subagent: { ...event.subagent, events: [...event.subagent.events, ...nested] },
-        };
-    }
     if (event.kind === "subagent_enrichment") {
       const patch = event.subagent;
       if (!patch) return;
@@ -1162,7 +1147,7 @@ export class Workspace {
     return (
       event: StreamEvent,
       contextPending?: Promise<ContextUsage | null>,
-      limit?: import("../session/pi-rate-limit").PiTurnLimit,
+      limit?: import("../quota/reset").TurnLimit,
     ) => {
       const entry = this.agents.get(agentId);
       if (!entry) return;
@@ -1187,7 +1172,9 @@ export class Workspace {
       if (event.kind === "subagent_progress" || event.kind === "subagent_done" || enrichment) {
         if (
           !this.messagesLoaded &&
-          (event.kind === "subagent_progress" || !this.cb?.ensureLoaded?.(this))
+          ((event.kind === "subagent_progress" &&
+            isOutstandingSubagentStatus(event.subagent?.status ?? "running")) ||
+            !this.cb?.ensureLoaded?.(this))
         )
           return;
         const taskId = event.subagent?.taskId;
@@ -1775,9 +1762,6 @@ export class Workspace {
       !agent.delivered &&
       !state.sessionId &&
       !state.sessionFile &&
-      !state.hasUnanchoredInput &&
-      !state.persistedSessionAnchor &&
-      !state.hasConfirmedTurns &&
       !state.usage.turns &&
       !this.messages.some(
         (m, index) =>
@@ -2632,18 +2616,8 @@ export class Workspace {
     try {
       // Set the queue fence synchronously; run the probe outside the caller’s board commit.
       await Promise.resolve();
-      let found = false;
-      if (probe && attempt?.reportId && this.isWritable()) {
-        try {
-          const result = await entry.session.probeDispatchedReport?.(
-            attempt.beforeLeafId,
-            attempt.reportId,
-          );
-          found = classifyProbeDelivery({ result }) === "delivered";
-        } catch {
-          /* No positive proof: never resend. */
-        }
-      }
+      const found =
+        probe && attempt && this.isWritable() && hasPersistedPiReport(attempt, this.normalizedCwd);
       if (!this.agents.has(entry.info.id)) {
         await this.recoverDispatchingReport(msg, commit, probe);
       } else {
@@ -3063,14 +3037,7 @@ export class Workspace {
       entry.session.abort();
       entry.session.sessionId = null;
     }
-    entry.session.usage = {
-      input_tokens: 0,
-      output_tokens: 0,
-      cache_read_tokens: 0,
-      cache_creation_tokens: 0,
-      turns: 0,
-      duration_ms: 0,
-    };
+    entry.session.usage = emptyUsage();
     this.settleStale(entry);
     this.updateLastContext(entry, undefined);
     this.pushSystemMessage(`${entry.info.avatar} **${entry.info.name}** context cleared`, {
@@ -3354,16 +3321,7 @@ function dialogKey(agentId: string, generation: number, requestId: string): stri
 }
 
 function activeSubagentTaskIds(session: SessionState): Set<string> {
-  return new Set(
-    session.activeAsyncRuns?.flatMap((run) =>
-      run.children.flatMap((child) => [
-        child.taskId,
-        ...Object.entries(child.tree?.nodes ?? {})
-          .filter(([, facts]) => isOutstandingSubagentStatus(facts.status))
-          .map(([id]) => id),
-      ]),
-    ),
-  );
+  return new Set(session.asyncTasks?.map((task) => task.taskId));
 }
 
 function restoreMessage(

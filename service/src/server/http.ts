@@ -1,4 +1,6 @@
 import * as crypto from "crypto";
+import { detectImageExt } from "../storage/image";
+import { json, readJson } from "./response";
 import { yaatLayout, ensurePrivateDir, PRIVATE_FILE_MODE } from "../storage/layout";
 import * as fs from "fs";
 import * as os from "os";
@@ -259,19 +261,9 @@ export class HttpHandler {
       return json(res, 404, { error: "No such push action" });
     if (req.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase() !== "application/json")
       return json(res, 415, { error: "Send JSON" });
-    const chunks: Buffer[] = [];
-    let size = 0;
-    for await (const chunk of req as AsyncIterable<Buffer>) {
-      size += chunk.length;
-      if (size > 8192) return json(res, 413, { error: "Too large" });
-      chunks.push(chunk);
-    }
-    let body: unknown;
-    try {
-      body = JSON.parse(Buffer.concat(chunks).toString());
-    } catch {
-      return json(res, 400, { error: "Invalid JSON" });
-    }
+    const payload = await readJson(req, res, 8192);
+    if (!payload) return;
+    const body = payload.value;
     if (action === "test")
       return json(
         res,
@@ -732,13 +724,6 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function json(res: http.ServerResponse, status: number, body: unknown): void {
-  res.statusCode = status;
-  res.setHeader("Content-Type", "application/json; charset=utf-8");
-  res.setHeader("Cache-Control", "no-store");
-  res.end(JSON.stringify(body));
-}
-
 function isConfinedAvatar(fd: number, file: string, platform: NodeJS.Platform): boolean {
   const fdStat = fs.fstatSync(fd, { bigint: true });
   if (!fdStat.isFile()) return false;
@@ -769,26 +754,6 @@ const UPLOAD_MIME_EXT = new Map([
 ]);
 
 const ALLOWED_UPLOAD_EXTS = new Set([".jpg", ".jpeg", ".png", ".gif", ".webp"]);
-
-function detectImageExt(bytes: Buffer): string | null {
-  if (bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"))) {
-    return ".png";
-  }
-  if (bytes.length >= 3 && bytes.subarray(0, 3).equals(Buffer.from("ffd8ff", "hex"))) {
-    return ".jpg";
-  }
-  if (bytes.length >= 6 && /^GIF8[79]a$/.test(bytes.toString("ascii", 0, 6))) {
-    return ".gif";
-  }
-  if (
-    bytes.length >= 12 &&
-    bytes.toString("ascii", 0, 4) === "RIFF" &&
-    bytes.toString("ascii", 8, 12) === "WEBP"
-  ) {
-    return ".webp";
-  }
-  return null;
-}
 
 function decodeUploadFilename(header: string | string[] | undefined): string {
   const raw = Array.isArray(header) ? header[0] : header;

@@ -20,6 +20,16 @@ export function writeAtomicText(file: string, text: string, beforeRename?: () =>
   }
 }
 
+/** Read optional JSON written by YAAT or host tools; malformed and inaccessible files are errors. */
+export function readJson<T>(file: string, name?: string): T | undefined {
+  try {
+    return JSON.parse(
+      fs.readFileSync(name ? path.join(file, name) : file, "utf8").replace(/^\uFEFF/, ""),
+    ) as T;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
 export function writeAtomicJson(file: string, value: unknown, beforeRename?: () => void): void {
   ensurePrivateDir(path.dirname(file));
   writeAtomicText(file, `${JSON.stringify(value, null, 2)}\n`, beforeRename);

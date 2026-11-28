@@ -1,18 +1,19 @@
 import { yaatLayout } from "../storage/layout";
-import * as fs from "node:fs";
+import { findExecutable } from "./runtime";
+export { executable, findExecutable } from "./runtime";
 import { hostPaths } from "../storage/host-paths";
-import * as path from "node:path";
 
 import type { AppConfig } from "./config";
 import type { ProxyHealth } from "../acp-proxy/metrics";
+import { discoverLocalPiPackages, packageName } from "../session/pi-agent-home";
+import type { ModelDiscoverySnapshot } from "../server/model-discovery";
 import {
   inspectPiAcpProfile,
-  inspectRuntimePiPackages,
-  packageName,
-} from "../session/pi-agent-home";
-import { inspectPiAcpLocalAuth, PI_ACP_PACKAGE } from "../session/pi-acp-auth";
-import type { ModelDiscoverySnapshot } from "../server/model-discovery";
-import { inspectAcpRuntime, ACP_PREPARE_STEP } from "../session/acp-readiness";
+  inspectPiAcpLocalAuth,
+  PI_ACP_PACKAGE,
+  inspectAcpRuntime,
+  ACP_PREPARE_STEP,
+} from "../session/acp/auth";
 
 export interface DiagnosticIssue {
   severity?: "info" | "warning";
@@ -28,23 +29,6 @@ export interface RuntimeReport {
   facts: Record<string, { value: string; source: string }>;
   issues: DiagnosticIssue[];
   ccpaProxy: ProxyHealth | null;
-}
-
-export function executable(file: string): boolean {
-  try {
-    fs.accessSync(file, fs.constants.X_OK);
-    return fs.statSync(file).isFile();
-  } catch {
-    return false;
-  }
-}
-
-export function findExecutable(name: string, env: NodeJS.ProcessEnv): string | undefined {
-  return (env.PATH ?? "")
-    .split(path.delimiter)
-    .filter(path.isAbsolute)
-    .map((dir) => path.join(dir, name))
-    .find(executable);
 }
 
 const fact = (value: string, source: string) => ({ value, source });
@@ -139,7 +123,7 @@ export function serviceReport(
       stage: "acp",
       code: "acp_profile_invalid",
       source: profile.path,
-      value: profile.reason,
+      value: profile.reason ?? null,
       impact: "ACP cannot use the managed profile. Other configured providers can still be used.",
       nextStep: "Repair the profile JSON, then restart the affected Pi session.",
     });
@@ -148,7 +132,7 @@ export function serviceReport(
   let acpEnabled = false;
   try {
     acpEnabled = Boolean(
-      inspectRuntimePiPackages(hostHome, config.pi?.packages, config.pi?.exclude_packages)
+      discoverLocalPiPackages(hostHome, config.pi?.packages, config.pi?.exclude_packages)
         .piAntigravityEntryPath,
     );
   } catch {

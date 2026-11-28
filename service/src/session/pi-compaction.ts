@@ -1,0 +1,36 @@
+import { estimatedContext } from "../../../shared/context-usage";
+import type { StreamEvent } from "./types";
+import { entries, type NativeSession } from "./pi-storage";
+import { optional, row, string, type Row } from "./pi-values";
+// Unreadable history cannot prove a lifecycle marker.
+export const compactionEntries = (session: NativeSession | undefined, cwd: string) =>
+  session && optional(() => entries(session, cwd, "append"));
+
+// Pi appends the native compaction before emitting compaction_end. A legacy
+// compaction with the same kept entry is not evidence for the current operation.
+export function completedCompaction(
+  frame: Row,
+  window: number | undefined,
+  history: () => ReturnType<typeof compactionEntries>,
+  floor?: number,
+) {
+  const result = row(frame.result);
+  const { tokensBefore: before, estimatedTokensAfter: after, firstKeptEntryId, summary } = result;
+  const success = !!frame.result && !frame.aborted && !frame.errorMessage;
+  const estimate = typeof after === "number" ? ` → ~${after}` : "";
+  const count = typeof before === "number" ? `: ${before}${estimate} tokens` : "";
+  const status = frame.aborted ? "Compaction aborted" : "Context compacted";
+  const content = string(frame.errorMessage) ?? `${status} (${String(frame.reason)})${count}`;
+  const event: StreamEvent = { kind: "compact", content };
+  if (success) event.context = estimatedContext(after, window);
+  const evidence = { type: "compaction", firstKeptEntryId, summary, tokensBefore: before };
+  const matches = (entry: unknown) =>
+    Object.entries(evidence).every(([k, v]) => row(entry)[k] === v);
+  const identifiable = typeof firstKeptEntryId === "string" && typeof summary === "string";
+  const found =
+    success && identifiable && floor !== undefined
+      ? history()?.slice(floor).filter(matches)
+      : undefined;
+  const piCompactionEntryId = found?.length === 1 ? string(found[0].id) : undefined;
+  return { event, marker: success ? { piCompactionEntryId } : undefined };
+}

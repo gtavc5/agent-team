@@ -7,7 +7,11 @@ import { it } from "vitest";
 export const migrator = resolve(__dirname, "../../../../scripts/migrate-layout.mjs");
 // The Windows process inventory has its own 10-second limit before the test can resume.
 export function migrationTest(name: string, run: () => Promise<void>) {
-  it(name, run, process.platform === "win32" ? 15_000 : undefined);
+  it(
+    name,
+    { tags: ["offline-migration"], timeout: process.platform === "win32" ? 15_000 : undefined },
+    run,
+  );
 }
 export function migrateArgs(base: string, repo: string, action = "--apply") {
   return [migrator, action, "--base-dir", base, "--repo-dir", repo];

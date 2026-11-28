@@ -8,6 +8,29 @@ import {
 } from "../quota/schema";
 import type { QuotaAdapterRegistry } from "../quota/registry";
 
+export interface QuotaReader {
+  configured: string[];
+  read(provider: string, options?: { force?: boolean }): Promise<QuotaSnapshot>;
+}
+/** Aggregate readers in preference order. Keep even an empty connected reader distinguishable from no reader. */
+export function quotaRoutes<T>(
+  owners: T[],
+  providers: (owner: T) => string[],
+  read: (owner: T, ...args: Parameters<QuotaReader["read"]>) => Promise<QuotaSnapshot>,
+): QuotaReader | undefined {
+  if (!owners.length) return;
+  const byProvider = new Map<string, T>();
+  for (const owner of owners)
+    for (const id of providers(owner)) if (!byProvider.has(id)) byProvider.set(id, owner);
+  return {
+    configured: [...byProvider.keys()],
+    read: async (id, options) => {
+      const owner = byProvider.get(id);
+      if (!owner) throw Error("Quota provider is not configured");
+      return read(owner, id, options);
+    },
+  };
+}
 const MAX_QUOTA_RETRIES = 2;
 export interface QuotaRefreshOptions {
   force?: boolean;

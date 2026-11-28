@@ -1,101 +1,57 @@
-import * as fs from "fs";
-import * as path from "path";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import esbuild from "esbuild";
 
 const watch = process.argv.includes("--watch");
 const outdir = path.resolve(process.env.YAAT_BUILD_OUT_DIR ?? "../dist");
-
-const sessionDir = path.resolve("src/session");
-const quotaDir = path.join(sessionDir, "quota");
-const extensionFiles = [
-  "acp-readiness.ts",
-  "pi-panel-bridge.ts",
-  "pi-quota.ts",
-  "pi-recovery-context.ts",
-  "pi-rate-limit.ts",
-  "quota-schema.ts",
-];
-
-function quotaFiles() {
-  return fs.readdirSync(quotaDir).filter((file) => file.endsWith(".ts"));
-}
-
-function copyPiExtensions() {
-  const quota = quotaFiles();
-  const outQuota = path.join(outdir, "quota");
-  fs.mkdirSync(outQuota, { recursive: true });
-  for (const file of [...extensionFiles, ...quota.map((file) => path.join("quota", file))]) {
-    const target = path.join(outdir, file);
-    const tmp = `${target}.${process.pid}.tmp`;
-    try {
-      fs.copyFileSync(path.join(sessionDir, file), tmp);
-      fs.renameSync(tmp, target);
-    } finally {
-      fs.rmSync(tmp, { force: true });
-    }
-  }
-  for (const file of fs.readdirSync(outQuota)) {
-    if (file.endsWith(".ts") && !quota.includes(file)) fs.rmSync(path.join(outQuota, file));
-  }
-}
-
-const entry = path.resolve("src/index.ts");
-const copyExtensions = {
-  name: "publish-pi-extensions",
+const built = new Set();
+const releaseMarker = (name) => ({
+  name: "release-marker",
   setup(build) {
-    // Pi (not the server bundle) loads these files. Add them to esbuild's
-    // watch graph, including directory membership so removed files disappear.
-    if (watch)
-      build.onLoad({ filter: /[\\/]index\.ts$/ }, ({ path: file }) => {
-        if (file !== entry) return;
-        return {
-          contents: fs.readFileSync(file, "utf8"),
-          loader: "ts",
-          resolveDir: path.dirname(file),
-          watchDirs: [quotaDir],
-          watchFiles: [
-            file,
-            ...extensionFiles.map((name) => path.join(sessionDir, name)),
-            ...quotaFiles().map((name) => path.join(quotaDir, name)),
-          ],
-        };
-      });
     build.onEnd(({ errors }) => {
-      if (!errors.length) {
-        copyPiExtensions();
-        // The launcher must not run a pre-migration generation against the new database paths.
-        fs.writeFileSync(path.join(outdir, "instance-layout-v1"), "");
-      }
+      if (errors.length) built.delete(name);
+      else built.add(name);
+      // Both the server and its standalone child extension must be present.
+      if (built.size === 2) fs.writeFileSync(path.join(outdir, "instance-layout-v1"), "");
     });
   },
-};
+});
 
 /** @type {import('esbuild').BuildOptions} */
-const build = {
+const common = {
   bundle: true,
   format: "cjs",
   platform: "node",
   target: "node26",
   sourcemap: true,
-  minify: false,
-  // The search index runs in a worker thread of its own (history-service.ts).
-  entryPoints: {
-    server: "src/index.ts",
-    "ccpa-proxy": "src/acp-proxy/cli.ts",
-    "usage-worker": "src/usage/worker.ts",
-    "history-worker": "src/workspace/history-worker.ts",
-  },
   outdir,
-  plugins: [copyExtensions],
 };
+const builds = [
+  {
+    ...common,
+    // The search index runs in a worker thread (history-service.ts).
+    entryPoints: {
+      server: "src/index.ts",
+      "ccpa-proxy": "src/acp-proxy/cli.ts",
+      "usage-worker": "src/usage/worker.ts",
+      "history-worker": "src/workspace/history-worker.ts",
+    },
+    plugins: [releaseMarker("server")],
+  },
+  {
+    ...common,
+    entryPoints: { "pi-extension": "src/session/pi-extension.ts" },
+    format: "esm",
+    outExtension: { ".js": ".mjs" },
+    plugins: [releaseMarker("pi-extension")],
+  },
+];
 
 if (watch) {
-  esbuild.context(build).then((ctx) => {
-    ctx.watch();
-    console.log("Watching for changes...");
-  });
+  const contexts = await Promise.all(builds.map((build) => esbuild.context(build)));
+  await Promise.all(contexts.map((context) => context.watch()));
+  console.log("Watching for changes...");
 } else {
-  esbuild.build(build).then(() => {
-    console.log("Server built.");
-  });
+  await Promise.all(builds.map((build) => esbuild.build(build)));
+  console.log("Server and Pi extension built.");
 }

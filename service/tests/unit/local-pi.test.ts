@@ -4,7 +4,28 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { expect, it } from "vitest";
 import { resolveLocalPi } from "../local-pi";
+import { windowsPiEntry } from "../../src/session/pi-package-entry";
+import { testDirectory } from "./helpers/temp-directory";
 
+it.skipIf(process.platform !== "win32")(
+  "selects the Windows npm shim’s own declared bin, never a sibling executable",
+  () => {
+    const root = testDirectory("pi-win-bin-"),
+      bin = join(root, "node_modules", ".bin"),
+      pkg = join(root, "node_modules", "@earendil-works", "pi-coding-agent");
+    mkdirSync(bin, { recursive: true });
+    mkdirSync(pkg, { recursive: true });
+    const shim = join(bin, "pi.cmd"),
+      entry = join(pkg, "start.js");
+    writeFileSync(shim, "@echo off");
+    writeFileSync(entry, "");
+    const manifest = join(pkg, "package.json");
+    writeFileSync(manifest, JSON.stringify({ bin: { pi: "start.js" } }));
+    expect(windowsPiEntry(shim)).toBe(entry);
+    writeFileSync(manifest, JSON.stringify({ bin: { pi: shim } }));
+    expect(windowsPiEntry(shim)).toBeUndefined();
+  },
+);
 it("keeps the PATH launcher but resolves SDK dependencies from the managed release", () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "yaat-pi-launcher-")));
   const fixture = (file: string, content: string) => {

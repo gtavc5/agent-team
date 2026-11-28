@@ -54,21 +54,7 @@ const legacyFiles = [
   "webview/index.html",
   "webview/manifest.webmanifest",
 ];
-const candidateFiles = [
-  ...legacyFiles,
-  "pi-panel-bridge.ts",
-  "pi-rate-limit.ts",
-  "pi-quota.ts",
-  "quota-schema.ts",
-  "acp-readiness.ts",
-  "quota/antigravity.ts",
-  "quota/kimi-coding.ts",
-  "quota/oauth.ts",
-  "quota/openai-codex.ts",
-  "quota/pi-adapters.ts",
-  "quota/pi-context.ts",
-  "quota/registry.ts",
-];
+const candidateFiles = [...legacyFiles, "pi-extension.mjs"];
 let dir: string;
 beforeEach(() => {
   dir = fs.realpathSync.native(fs.mkdtempSync(path.join(tmpdir(), "yaat-job-")));
@@ -176,7 +162,7 @@ describe.skipIf(process.platform === "win32")("release garbage collection", () =
   });
 });
 
-it("re-publishes backend extensions when watch-only source files change or disappear", async () => {
+it("rebuilds the standalone Pi extension when a dependency changes", async () => {
   const repo = path.resolve(__dirname, "../../..");
   const service = path.join(dir, "service");
   const out = path.join(dir, "dist");
@@ -191,24 +177,17 @@ it("re-publishes backend extensions when watch-only source files change or disap
   });
   const closed = once(child, "close");
   try {
-    const bridge = "pi-panel-bridge.ts";
-    const extra = "quota/watch-only.ts";
-    const src = (name: string) => path.join(service, "src/session", name);
-    const dst = (name: string) => path.join(out, name);
-    const published = (name: string, marker: string) =>
-      vi.waitFor(
-        () => {
-          expect(read(dst(name))).toContain(marker);
-        },
-        { timeout: 5_000 },
-      );
-    await published(bridge, "function piPanelBridge");
-    fs.appendFileSync(src(bridge), "\n// test edit\n");
-    await published(bridge, "// test edit");
-    fs.writeFileSync(src(extra), "export const watched = true;\n");
-    await published(extra, "watched = true");
-    fs.unlinkSync(src(extra));
-    await vi.waitFor(() => expect(fs.existsSync(dst(extra))).toBe(false), { timeout: 5_000 });
+    const bundled = path.join(out, "pi-extension.mjs");
+    const published = (marker: string) =>
+      vi.waitFor(() => expect(read(bundled)).toContain(marker), { timeout: 5_000 });
+    await published("yaat-paired-prompt");
+    const dependency = path.join(service, "src/session/pi-recovery.ts");
+    fs.writeFileSync(
+      dependency,
+      read(dependency).replaceAll("yaat-paired-prompt", "watch-test-new-pair-marker"),
+    );
+    await published("watch-test-new-pair-marker");
+    expect(read(bundled)).not.toContain("yaat-paired-prompt");
   } finally {
     child.kill();
     await closed;
@@ -424,10 +403,10 @@ describe("deferred cutover", () => {
     expectNoSwitch(f);
   });
 
-  it("rejects a staged build missing a nested quota artifact before sealing", async () => {
+  it("rejects a staged build missing its bundled Pi extension before sealing", async () => {
     const f = fixture();
-    f.afterStage((candidate) => fs.unlinkSync(path.join(candidate, "quota/oauth.ts")));
-    await expect(f.deploy()).rejects.toThrow("Missing release artifact: quota/oauth.ts");
+    f.afterStage((candidate) => fs.unlinkSync(path.join(candidate, "pi-extension.mjs")));
+    await expect(f.deploy()).rejects.toThrow("Missing release artifact: pi-extension.mjs");
     expectNoSwitch(f);
     expect(f.onlyStatusRequests()).toBe(true);
   });

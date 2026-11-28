@@ -59,6 +59,7 @@ it("server close cancels recovery before waiting for deploy retirement", async (
     baseDir: base,
     closing: false,
     deploy: { close: () => retiring },
+    git: { pending: undefined },
     history: { close: () => {} },
     hostRegistry: { getAll: () => [] },
     httpServer: socket,

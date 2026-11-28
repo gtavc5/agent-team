@@ -46,6 +46,18 @@ it("masks unknown keys, opaque strings and numbers while preserving aliases, len
   expect(values).toEqual([null, true, 0, expect.any(String)]);
   expect(values[3]).toHaveLength(secret.length);
   expect(metadata.attention).toEqual({ unread: 3 });
+  const [{ metadata: current }] = redactCorpus({
+    workspaces: [
+      {
+        metadata: { session: { asyncTasks: [{ runId: "r", taskId: "t", asyncDir: "/private" }] } },
+        messages: [],
+      },
+    ],
+    telemetry: [],
+  }).workspaces;
+  expect(current.session).toMatchObject({
+    asyncTasks: [{ asyncDir: "~~~~~~~~" }],
+  });
   expect(metadata.archivedAt).toBe(1234);
   expect(messages[0]).toMatchObject({ kind: "user", status: "done" });
   expect(messages[0].content).toHaveLength(input.workspaces[0].messages[0].content.length);

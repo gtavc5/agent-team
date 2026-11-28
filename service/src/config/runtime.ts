@@ -1,5 +1,23 @@
+import * as fs from "node:fs";
 import * as http from "node:http";
 import * as path from "node:path";
+
+export function executable(file: string): boolean {
+  try {
+    fs.accessSync(file, fs.constants.X_OK);
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function findExecutable(name: string, env: NodeJS.ProcessEnv): string | undefined {
+  return (env.PATH ?? "")
+    .split(path.delimiter)
+    .filter(path.isAbsolute)
+    .map((dir) => path.join(dir, name))
+    .find(executable);
+}
 
 export class RuntimeConfigError extends Error {}
 
@@ -136,10 +154,18 @@ export function applyRuntimeEnvironment(proxy?: ProxyConfig, binary?: string) {
     if (proxy?.[key] !== undefined) process.env[key] = process.env[key.toUpperCase()] = proxy[key];
   }
   // The Pi bridge is on loopback, including when external traffic needs a proxy.
-  const bypass = process.env.no_proxy ?? process.env.NO_PROXY;
-  process.env.no_proxy = process.env.NO_PROXY = [
-    ...new Set([...(bypass ?? "").split(","), "localhost", "127.0.0.1", "[::1]"].filter(Boolean)),
-  ].join(",");
+  bypassLoopbackProxy(process.env);
   if (explicit) process.env.NODE_USE_ENV_PROXY = "1";
   if (explicit || process.env.NODE_USE_ENV_PROXY === "1") http.setGlobalProxyFromEnv();
+}
+
+export function bypassLoopbackProxy(env: NodeJS.ProcessEnv) {
+  const bypass = env.no_proxy ?? env.NO_PROXY;
+  for (const key of ["no_proxy", "NO_PROXY"]) {
+    const hosts = (env[key] ?? bypass ?? "")
+      .split(",")
+      .map((host) => host.trim())
+      .filter(Boolean);
+    env[key] = [...new Set([...hosts, "localhost", "127.0.0.1", "[::1]"])].join(",");
+  }
 }

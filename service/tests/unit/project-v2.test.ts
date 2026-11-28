@@ -502,14 +502,26 @@ describe("Report outbox crash boundaries", () => {
     const wire = next.session as unknown as {
       send: (envelope: PromptEnvelope, hooks: SendHooks) => Promise<unknown>;
     };
+    const file = path.join(f.base, "dispatch.jsonl"),
+      id = "allocated-first-session-id";
+    const header = { type: "session", id, cwd: next.lead.normalizedCwd };
+    writeJsonl(file, [header]);
     wire.send = async (envelope, hooks) => {
-      next.session.sessionId = "allocated-first-session-id";
+      next.session.sessionId = id;
       try {
-        hooks.onBeforeWrite?.(attempt(envelope));
+        hooks.onBeforeWrite?.({ ...attempt(envelope), piSession: { id, file } });
       } catch (error) {
         if (window !== "5a") throw error;
       }
       if (window !== "5a") sends++;
+      if (window === "5b")
+        writeJsonl(file, [
+          header,
+          {
+            type: "message",
+            message: { role: "user", content: formatReportMarker(report.reportId) },
+          },
+        ]);
       return new Promise(() => {});
     };
     next.lead.dequeueNext(msg.queuedFor!);
@@ -521,13 +533,7 @@ describe("Report outbox crash boundaries", () => {
     );
     const recovered = f.restart();
     const found = window === "5b";
-    const probe = vi.fn(() => {
-      expect(f.firstReport().leadDelivery.state).toBe("dispatching");
-      return Promise.resolve({ found, anchorMissing: false });
-    });
-    Object.assign(recovered.session, { probeDispatchedReport: probe });
     await recovered.drain();
-    expect(probe).toHaveBeenCalledExactlyOnceWith(null, report.reportId);
     expect(f.firstReport().leadDelivery.state).toBe(found ? "sent_to_pi" : "outcome_unknown");
     expect(f.storedLeadMessage(msg.id)?.status).toBe(found ? "done" : "outcome_unknown");
     expect(recovered.session.sent).toEqual([]);
@@ -585,14 +591,17 @@ export default (pi) => {
           piSessionDir: sessions,
           piArgs: ["-e", extension],
         };
-        agent.hasConfirmedTurns = false;
         if (positive) {
           agent.sessionId = randomUUID();
           const file = path.join(sessions, "first.jsonl");
           const timestamp = new Date().toISOString();
           const msg = state.messages!.find((message) => message.id === report.leadMessageId)!;
           msg.status = "dispatching";
-          msg.dispatchAttempt = attempt(msg.queuedEnvelope!);
+          msg.dispatchAttempt = {
+            ...attempt(msg.queuedEnvelope!),
+            piSession: { file, id: agent.sessionId },
+          };
+          agent.sessionFile = file;
           writeJsonl(file, [
             {
               type: "session",
@@ -640,7 +649,6 @@ export default (pi) => {
         const before = f.storedWorkspace(staged.lead);
         const sessionBefore = before.agents[0].session;
         expect(sessionBefore.sessionId).toBeTruthy();
-        expect(sessionBefore.hasConfirmedTurns).toBe(false);
         expect(before.messages!.some((m) => m.status === "queued")).toBe(false);
         fs.writeFileSync(path.join(f.base, "config.toml"), "");
         const send = vi.spyOn(PiSession.prototype, "send");
@@ -658,16 +666,12 @@ export default (pi) => {
           positive ? "done" : "outcome_unknown",
         );
         if (positive) {
-          expect(pi.getState()).toMatchObject({
-            hasConfirmedTurns: true,
+          const expected = {
             sessionFile: path.join(sessions, "first.jsonl"),
-          });
-          expect(pi.getState().expectedLeafAnchorId).toBeTruthy();
-          const confirmed = f.storedWorkspace(recovered).agents[0].session;
-          expect(confirmed).toMatchObject({
-            hasConfirmedTurns: true,
-            expectedLeafAnchorId: pi.getState().expectedLeafAnchorId,
-          });
+            sessionId: sessionBefore.sessionId,
+          };
+          expect(pi.getState()).toMatchObject(expected);
+          expect(f.storedWorkspace(recovered).agents[0].session).toMatchObject(expected);
         } else expect(fs.readFileSync(count, "utf8")).toBe("handled\n");
       } finally {
         wrap.mockRestore();
@@ -729,12 +733,9 @@ export default (pi) => {
     leadSession.sessionFile = extensionHistory;
     saveWorkspace(f.base, state);
     const recovered = f.restart();
-    const probe = vi.fn(() => Promise.resolve({ found: true, anchorMissing: false }));
-    Object.assign(recovered.session, { probeDispatchedReport: probe });
     recovered.lead.settlePlainDispatchingOnRestore();
     expect(recovered.lead.isIdle).toBe(true);
     expect(recovered.session.sent).toEqual([]);
-    expect(probe).not.toHaveBeenCalled();
     const stored = loadWorkspaceMessages(f.base, recovered.lead.id);
     expect(stored.find((m) => m.kind === "user")?.status).toBe("outcome_unknown");
     expect(stored.some((m) => m.content.includes("Verify it before retrying"))).toBe(true);

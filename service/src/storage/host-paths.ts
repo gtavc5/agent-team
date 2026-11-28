@@ -1,6 +1,9 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+export const expandHome = (value: string, home = homedir()) =>
+  value.replace(/^~(?:[\\/](.*))?$/, (_, suffix: string | undefined) => join(home, suffix ?? ""));
+
 /** Host-owned tool installations and account stores, never YAAT instance data.
  * Keep resolution side-effect free: a doctor/probe may have read-only access. */
 export function hostPaths(

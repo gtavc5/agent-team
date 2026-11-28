@@ -1,10 +1,16 @@
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createHash } from "node:crypto";
+import {
+  appendFileSync,
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { yaatLayout } from "../../src/storage/layout";
-import { PanelHttpServer } from "../../src/session/panel-http";
+import { PiRpcPlayer } from "./pi-rpc-player";
 import { readLifecycle } from "../../src/usage/lifecycle";
 import { sessionStats } from "../../src/usage/session-stats";
 import { syncPi } from "../../src/usage/sync";
@@ -35,54 +41,34 @@ it("joins a replayed Pi compaction and responseId-less inference with their impo
   }
   expect(assistant).toBeDefined();
   try {
-    vi.spyOn(PanelHttpServer.prototype, "isControlConnected").mockReturnValue(true);
-    vi.spyOn(PanelHttpServer.prototype, "requestSessionCheckpoint").mockImplementation(() => {
-      if (!sessionFile) {
-        nativeSession = readLifecycle(dir, "ws").find((mark) => mark.sessionId)?.sessionId;
-        if (!nativeSession) return Promise.reject(new Error("Awaiting initial Pi lifecycle"));
-        const folder = yaatLayout(dir).piSessionDir("ws");
-        mkdirSync(folder, { recursive: true });
-        sessionFile = join(folder, `test_${nativeSession}.jsonl`);
-        writeFileSync(
-          sessionFile,
-          line({ type: "session", version: 3, id: nativeSession }) +
-            line({
-              type: "message",
-              id: result!.firstKeptEntryId,
-              parentId: null,
-              message: { role: "user", content: "Retry a sample." },
-            }) +
-            line({
-              type: "compaction",
-              id: "legacy",
-              parentId: result!.firstKeptEntryId,
-              firstKeptEntryId: result!.firstKeptEntryId,
-              tokensBefore: 123,
-              summary: "Earlier",
-              timestamp: new Date(legacyTime).toISOString(),
-            }) +
-            line({
-              ...result!,
-              type: "compaction",
-              id: "observed",
-              parentId: "legacy",
-              timestamp: new Date(nativeTime).toISOString(),
-            }),
+    // The native writer appends before emitting compaction_end. Seed an older
+    // compaction with identical contents: only the fresh entry may join the mark.
+    // eslint-disable-next-line @typescript-eslint/unbound-method
+    const play = PiRpcPlayer.prototype.play;
+    vi.spyOn(PiRpcPlayer.prototype, "play").mockImplementation(function (this: PiRpcPlayer, frame) {
+      if (frame.type === "compaction_start" || frame.type === "compaction_end") {
+        const finished = frame.type === "compaction_end";
+        appendFileSync(
+          this.sessionFile,
+          line({
+            ...result,
+            type: "compaction",
+            id: finished ? "observed" : "legacy",
+            parentId: finished ? "legacy" : "entry-1",
+            timestamp: new Date(finished ? nativeTime : legacyTime).toISOString(),
+          }),
         );
+        if (finished) {
+          nativeSession = (
+            JSON.parse(readFileSync(this.sessionFile, "utf8").split("\n")[0]) as { id: string }
+          ).id;
+          const folder = yaatLayout(dir).piSessionDir("ws");
+          mkdirSync(folder, { recursive: true });
+          sessionFile = join(folder, `test_${nativeSession}.jsonl`);
+          copyFileSync(this.sessionFile, sessionFile);
+        }
       }
-      return Promise.resolve({
-        sessionId: nativeSession!,
-        sessionFile,
-        leafId: "observed",
-        entryCount: 3,
-        compaction: {
-          id: "observed",
-          index: 2,
-          firstKeptEntryId: String(result!.firstKeptEntryId),
-          tokensBefore: Number(result!.tokensBefore),
-          summaryKey: createHash("sha256").update(String(result!.summary)).digest("hex"),
-        },
-      });
+      play.call(this, frame);
     });
     await replay("pi", rec, await loadFixture("pi", name), undefined, undefined, dir);
     const live = sessionStats(dir, query).turns.flatMap((turn) => turn.steps);

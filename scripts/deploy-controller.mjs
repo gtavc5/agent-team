@@ -17,21 +17,7 @@ const baselineArtifacts = [
   "webview/index.html",
   "webview/manifest.webmanifest",
 ];
-const artifacts = [
-  ...baselineArtifacts,
-  "pi-panel-bridge.ts",
-  "pi-rate-limit.ts",
-  "pi-quota.ts",
-  "quota-schema.ts",
-  "acp-readiness.ts",
-  "quota/antigravity.ts",
-  "quota/kimi-coding.ts",
-  "quota/oauth.ts",
-  "quota/openai-codex.ts",
-  "quota/pi-adapters.ts",
-  "quota/pi-context.ts",
-  "quota/registry.ts",
-];
+const artifacts = [...baselineArtifacts, "pi-extension.mjs"];
 
 function atomicJson(file, value) {
   const temporary = `${file}.${process.pid}.tmp`;

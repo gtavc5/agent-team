@@ -1,6 +1,5 @@
 import { deferred } from "./helpers/async";
 import { closeLoopback, listenOnLoopback } from "./helpers/http-test-scenarios";
-import { openControl, panelSessionRequests } from "./helpers/panel-http-fixture";
 import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import * as http from "node:http";
@@ -8,8 +7,9 @@ import { testDirectory } from "./helpers/temp-directory";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { listNotes, readNote, writeNote } from "../../src/project/notes";
-import { PanelHttpServer } from "../../src/session/panel-http";
+import { PanelBridge } from "../../src/session/panel-bridge";
 import { PiSession, type PiSessionOptions } from "../../src/session/pi";
+import { PiProviderAdapter } from "../../src/session/acp/adapter";
 import { startCcpaProxy } from "../../src/acp-proxy/proxy";
 import { PushCues } from "../../src/push/cues";
 import type { BoundarySteer, HostSessionHandle } from "../../src/session/host";
@@ -26,14 +26,7 @@ import { summarizeEvent, toWireMessage } from "../../src/workspace/summary";
 import { Workspace, type Message, type WorkspaceCallbacks } from "../../src/workspace/workspace";
 import { PiRpcPlayer } from "../snap/pi-rpc-player";
 import { piFrame, piFrames, piReply } from "../snap/pi-wire";
-import {
-  capturedUserEnd,
-  collectPiEvents,
-  emptyPiUsage,
-  subagentNotice,
-  stubLocalRegistry,
-} from "./helpers/pi-test-scenarios";
-import { writeStatusJson } from "./helpers/subagent-artifacts";
+import { capturedUserEnd, emptyPiUsage, stubLocalRegistry } from "./helpers/pi-test-scenarios";
 import { setupProjects } from "./projectHarness";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -466,15 +459,11 @@ describe("Pi workspace lifecycle regressions", () => {
     expect(session.abortCalled).toBe(0);
   });
 
-  it("clearContext resets PiSession confirmation state, file, and anchors", () => {
+  it("resetContext clears native session identity and file", () => {
     const dir = tempDir("yaat-w5-clear-");
     const pi = PiSession.fromState({
       sessionId: "old-id",
       sessionFile: path.join(dir, "old.jsonl"),
-      normalizedCwd: dir,
-      expectedLeafAnchorId: "leaf-9",
-      minEntryCount: 9,
-      hasConfirmedTurns: true,
       config: { cwd: dir, backend: "pi" },
       usage: { ...emptyPiUsage, input_tokens: 1, output_tokens: 1, turns: 1, duration_ms: 10 },
     });
@@ -483,14 +472,11 @@ describe("Pi workspace lifecycle regressions", () => {
     expect(pi.getState()).toMatchObject({
       sessionId: null,
       sessionFile: null,
-      hasConfirmedTurns: false,
-      expectedLeafAnchorId: null,
-      minEntryCount: 0,
     });
   });
 
-  it("PanelHttpServer rejects in-flight POST /call if route is unregistered during body read", async () => {
-    const panel = new PanelHttpServer();
+  it("PanelBridge rejects in-flight POST /call if route is unregistered during body read", async () => {
+    const panel = new PanelBridge();
     cleanups.push(() => panel.close());
     const { port } = await panel.listen();
     const handler = vi.fn(() => Promise.resolve("should-not-run"));
@@ -506,7 +492,7 @@ describe("Pi workspace lifecycle regressions", () => {
         {
           host: "127.0.0.1",
           port,
-          path: "/v1/sessions/s1/call",
+          path: "/v1/sessions/s1/rpc",
           method: "POST",
           headers: {
             authorization: `Bearer ${token}`,
@@ -525,62 +511,10 @@ describe("Pi workspace lifecycle regressions", () => {
           req.end('ng","params":{}}');
         });
       });
-      req.write('{"name":"pi');
+      req.write('{"kind":"call","callId":"c","name":"pi');
     });
     expect(status).toBe(403);
     expect(handler).not.toHaveBeenCalled();
-  });
-
-  it("merges disk status.json sessionFile (with path sessionId) when childRuns omits paths", () => {
-    const dir = tempDir("yaat-w5-merge-");
-    const sessionFile = path.join(dir, "parent.jsonl");
-    const childFile = path.join(dir, "child.jsonl");
-    const asyncDir = path.join(dir, "run-1");
-    fs.mkdirSync(asyncDir, { recursive: true });
-    fs.writeFileSync(sessionFile, '{"type":"session","version":3,"id":"p1"}\n');
-    fs.writeFileSync(
-      childFile,
-      '{"type":"session","version":3,"id":"c1"}\n{"type":"message","id":"m1","parentId":null,"message":{"role":"assistant","content":[{"type":"text","text":"DISK_CHILD_TEXT"}]}}\n',
-    );
-    writeStatusJson(asyncDir, {
-      runId: "run-1",
-      sessionId: sessionFile,
-      mode: "workflow",
-      state: "completed",
-      steps: [{ workflowKey: "task-1", status: "completed", sessionFile: childFile }],
-    });
-    const pi = PiSession.fromState({
-      sessionId: "p1",
-      sessionFile,
-      normalizedCwd: dir,
-      config: { cwd: dir, backend: "pi" },
-      usage: { ...emptyPiUsage },
-      activeAsyncRuns: [
-        {
-          runId: "run-1",
-          mode: "workflow",
-          asyncDir,
-          startedAt: Date.now(),
-          ownerMessageId: "msg-1",
-          toolCallId: "tc-1",
-          children: [
-            { taskId: "tc-1:0", stepIndex: 0, canonicalChildId: "step:0", status: "running" },
-          ],
-        },
-      ],
-    });
-    cleanups.push(() => pi.dispose());
-    const events = collectPiEvents(pi);
-    (pi as unknown as { handleEvent(e: unknown): void }).handleEvent({
-      type: "message_end",
-      message: subagentNotice({
-        runId: "run-1",
-        status: "completed",
-        childRuns: [{ workflowKey: "task-1", status: "completed" }],
-      }),
-    });
-    const done = events.find((e) => e.kind === "subagent_done");
-    expect(done?.subagent?.events).toEqual([{ kind: "text", content: "DISK_CHILD_TEXT" }]);
   });
 
   it("rejects a symlinked notes base directory escaping the project", () => {
@@ -605,29 +539,6 @@ describe("Pi workspace lifecycle regressions", () => {
     order.length = 0;
     expect(ws.cancelQueued("rep-cancel")).toBe(true);
     expect(order).toEqual(["save", "journal:rep-99:error"]);
-  });
-
-  it("probeDispatchedReport waits for SSE control connection instead of failing immediately", async () => {
-    const panel = new PanelHttpServer();
-    cleanups.push(() => panel.close());
-    const { baseUrl } = await panel.listen();
-    const token = panel.registerSession({ sessionKey: "s-sse", getToolset: () => null });
-
-    const probePromise = panel.probeDispatchedReport("s-sse", null, "rep-1", 2_000);
-    // The probe registers its waiter synchronously, before fetch opens the stream.
-    expect(panel.isControlConnected("s-sse")).toBe(false);
-    const probe = deferred<Record<string, unknown>>();
-    const close = await openControl(baseUrl, "s-sse", token, (message) => {
-      if (message.type === "probe_dispatched_inputs") probe.resolve(message);
-    });
-    cleanups.push(close);
-    const { reply } = panelSessionRequests(baseUrl, "s-sse", token);
-    await reply(await probe.promise, { found: true, anchorMissing: false, matchedEntryId: "e-1" });
-    await expect(probePromise).resolves.toEqual({
-      found: true,
-      anchorMissing: false,
-      matchedEntryId: "e-1",
-    });
   });
 
   it("preserves cancellable in summary, strips internal wire fields, and blocks sealed ensureFor", async () => {
@@ -665,12 +576,12 @@ describe("Pi workspace lifecycle regressions", () => {
   function notifyPlayer(model = "mock/model", options: PiSessionOptions = {}) {
     const dir = tempDir("yaat-pi-notify-");
     const player = new PiRpcPlayer(dir, model, 1000);
-    const panel = new PanelHttpServer();
+    const panel = new PanelBridge();
     const connect = vi.fn(player.connect);
     const pi = new PiSession(
       { backend: "pi", cwd: dir, piAgentDir: dir },
       {
-        panelHttp: panel,
+        panel,
         rpcFactory: connect,
         ...options,
       },
@@ -710,7 +621,7 @@ describe("Pi workspace lifecycle regressions", () => {
       cleanups.push(() => proxy.close());
       const model = "gemini-4-neon";
       const { pi, player, connect } = notifyPlayer(`antigravity-acp/${model}`, {
-        ccpaProxy: proxy,
+        provider: new PiProviderAdapter(proxy),
         env: { AGY_ACP_BIN: process.execPath, AGY_ACP_CCPA_BASE_URL: undefined },
       });
       const onMessageDone = vi.fn<WorkspaceCallbacks["onMessageDone"]>();

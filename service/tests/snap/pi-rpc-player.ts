@@ -1,11 +1,12 @@
 import { ChildProcess } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { PassThrough, Writable } from "node:stream";
+import { PassThrough, Readable, Writable } from "node:stream";
+import { createInterface } from "node:readline";
 import { expect } from "vitest";
 import { PiRpcClient, type PiRpcSpawnOptions } from "../../src/session/pi-rpc";
-import type { PanelReadyReport } from "../../src/session/panel-http";
-import type { PiFrame } from "./fixture";
+import type { PanelReadyReport } from "../../src/session/panel-bridge";
+import type { Entry, PiFrame } from "./fixture";
 import { piReply } from "./pi-wire";
 
 // A real PiRpcClient reads LF-delimited stdout and writes to a controlled stdin.
@@ -19,10 +20,19 @@ export class PiRpcPlayer {
   private readonly anchors = new Map<string, PiFrame>();
   private readonly streams: PassThrough[] = [];
   private readonly ready: Promise<unknown>[] = [];
+  private readonly life = new AbortController();
   private route?: { url: string; token: string };
   private stdout?: PassThrough;
   private exit?: (code: number) => void;
   private readonly entries: Array<Record<string, unknown>> = [];
+  private input?: PiFrame;
+  private snapshot?: unknown;
+  private streamError?: unknown;
+  async panel(frame: Extract<Entry, { panel: unknown }>["panel"]) {
+    if (frame.kind !== "status") return this.post(frame);
+    this.snapshot = frame.result;
+    return this.post({ kind: "jobs_changed" });
+  }
   image?: Buffer;
 
   constructor(
@@ -31,13 +41,16 @@ export class PiRpcPlayer {
     private readonly contextWindow: number,
   ) {}
 
+  get sessionFile() {
+    return path.join(this.dir, "session.jsonl");
+  }
   connect = (opts: PiRpcSpawnOptions): PiRpcClient => {
     const arg = (name: string) => {
       const i = opts.args!.indexOf(name);
       return i < 0 ? undefined : opts.args![i + 1];
     };
     const saved = arg("--session");
-    const sessionFile = path.join(this.dir, "session.jsonl");
+    const sessionFile = this.sessionFile;
     if (saved)
       expect(saved === sessionFile, "restore reopens the synthetic session file").toBe(true);
     const sessionId = saved
@@ -54,22 +67,44 @@ export class PiRpcPlayer {
       token: opts.env!.YAAT_PANEL_TOKEN!,
     };
     const ready: PanelReadyReport = {
-      sessionProof: {
-        sessionId,
-        sessionFile,
-        cwd: opts.cwd!,
-        headerCwd: opts.cwd!,
-        entryCount: this.entries.length,
-        leafId: (this.entries.at(-1)?.id as string | undefined) ?? null,
-        anchorOnActiveBranch: true,
-        anchorExistsInFile: true,
-      },
+      quotaProviders: [],
       ownerToolNames: [],
       requiredExtensionsRegistered: true,
-      subagentsRpcReady: true,
       subagentsSessionId: sessionId,
     };
-    const bridge = this.post("ready", ready);
+    const bridge = fetch(`${this.route.url}/events`, {
+      headers: { authorization: `Bearer ${this.route.token}` },
+      signal: this.life.signal,
+    }).then(async (res) => {
+      expect(res.status).toBe(200);
+      const reader = res.body!.getReader();
+      const input = Readable.from(
+        (async function* () {
+          for (;;) {
+            const chunk = await reader.read();
+            if (chunk.done) return;
+            yield chunk.value;
+          }
+        })(),
+      );
+      const lines = createInterface({ input })[Symbol.asyncIterator]();
+      const initial = await lines.next();
+      const { tools } = JSON.parse(String(initial.value).slice(6)) as { tools: { name: string }[] };
+      void (async () => {
+        for await (const line of lines) {
+          if (!line.startsWith("data: ")) continue;
+          const op = JSON.parse(line.slice(6)) as { kind: string; method?: string; id: string };
+          if (op.kind === "subagents" && op.method === "status")
+            await this.post({ kind: "reply", id: op.id, result: this.snapshot ?? null });
+        }
+      })().catch((error: unknown) => {
+        if (!this.life.signal.aborted) this.streamError = error;
+      });
+      return this.post({
+        kind: "ready",
+        report: { ...ready, ownerToolNames: tools.map((t) => t.name) },
+      });
+    });
     void bridge.catch(() => undefined);
     this.ready.push(bridge);
     const stdout = new PassThrough();
@@ -95,7 +130,7 @@ export class PiRpcPlayer {
         } else {
           this.sent.push(command);
           this.written.push(command);
-          if (command.type === "prompt") this.persistPrompt(command);
+          if (command.type === "prompt") this.input = command;
         }
         done();
       },
@@ -123,18 +158,18 @@ export class PiRpcPlayer {
       message: { role: "user", content: String(command.message) },
     };
     this.entries.push(entry);
-    fs.appendFileSync(path.join(this.dir, "session.jsonl"), JSON.stringify(entry) + "\n");
+    fs.appendFileSync(this.sessionFile, JSON.stringify(entry) + "\n");
   }
 
-  private async post(endpoint: string, body: unknown): Promise<unknown> {
+  private async post(body: { kind: string; [key: string]: unknown }): Promise<unknown> {
     const { url, token } = this.route!;
-    const response = await fetch(`${url}/${endpoint}`, {
+    const response = await fetch(`${url}/rpc`, {
       method: "POST",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(1500),
     });
-    expect(response.status, `Panel HTTP ${endpoint}`).toBe(200);
+    expect(response.status, `Panel RPC ${body.kind}`).toBe(200);
     return response.json();
   }
 
@@ -176,6 +211,14 @@ export class PiRpcPlayer {
       this.awaiting.delete(command);
       frame = { success: true, ...frame, id };
     }
+    if (
+      this.input &&
+      frame.type === "message_end" &&
+      (frame.message as { role?: string })?.role === "user"
+    ) {
+      this.persistPrompt(this.input);
+      this.input = undefined;
+    }
     if (frame.type === "tool_execution_start") this.anchors.set(String(frame.toolCallId), frame);
     if (frame.type === "tool_execution_end") this.anchors.delete(String(frame.toolCallId));
     this.stdout!.write(JSON.stringify(frame) + "\n");
@@ -184,7 +227,8 @@ export class PiRpcPlayer {
   async panelCall(callId: string): Promise<void> {
     const call = this.anchors.get(callId);
     expect(call, "open Pi tool call before Panel HTTP dispatch").toBeDefined();
-    const { text, isError } = (await this.post("call", {
+    const { text, isError } = (await this.post({
+      kind: "call",
       name: call!.toolName,
       params: call!.args,
       callId,
@@ -215,11 +259,13 @@ export class PiRpcPlayer {
 
   async finish(): Promise<void> {
     await Promise.all(this.ready);
+    if (this.streamError) throw new Error("Pi replay stream failed", { cause: this.streamError });
     this.finishWrites();
     expect([...this.awaiting.keys()], "unanswered Pi requests").toEqual([]);
   }
 
   close(): void {
+    this.life.abort();
     for (const stream of this.streams) stream.destroy();
   }
 }

@@ -18,7 +18,8 @@ import {
 } from "../../src/workspace/state";
 import { historyMessage, userMessage as msg } from "./helpers/history";
 import { emptyUsage } from "./fakes";
-import { Message, WorkspaceState } from "../../src/workspace/workspace";
+import { Message, Workspace, WorkspaceState } from "../../src/workspace/workspace";
+import { HostRegistry, LocalHost } from "../../src/session/host";
 
 const bases: string[] = [];
 function tmpBase(): string {
@@ -81,6 +82,95 @@ describe("loading", () => {
     expect(() => loadAll(base)).toThrow("still holds its messages, from before history.db");
     expect(fs.readFileSync(file, "utf-8")).toBe(text);
   });
+
+  it.each(["explicit", "anchor-only", "invalid anchor"] as const)(
+    "restores legacy Pi history (%s)",
+    async (mode) => {
+      const base = tmpBase();
+      const sessionId = "11111111-2222-4333-8444-555555555555";
+      const sessionFile = path.join(base, "legacy-session.jsonl");
+      const taskId = 'pi-subagent-tree:["run-1",[["subagent","child-1"]]]';
+      const events: Message["events"] = [
+        {
+          kind: "subagent_start",
+          content: "",
+          subagent: {
+            taskId,
+            description: "Legacy child",
+            status: "completed",
+            cancellable: false,
+            events: [{ kind: "thinking", content: "Earlier child work" }],
+          },
+        },
+      ];
+      const legacyRun = {
+        mode: "single",
+        asyncDir: path.join(base, "old-run"),
+        startedAt: 1,
+        ownerMessageId: "r",
+        toolCallId: "old-tool",
+        children: [],
+      };
+      const anchorIdentity = {
+        explicit: { sessionId: "stale-id", sessionFile: path.join(base, "stale.jsonl") },
+        "anchor-only": { sessionId, sessionFile },
+        "invalid anchor": { sessionId: "", sessionFile: "" },
+      }[mode];
+      const session = {
+        config: { cwd: base, backend: "pi" as const },
+        usage: emptyUsage,
+        sessionId: mode === "explicit" ? sessionId : null,
+        ...(mode === "explicit" && { sessionFile }),
+        persistedSessionAnchor: { ...anchorIdentity, leafId: "end", entryCount: 4 },
+        expectedLeafAnchorId: "end",
+        minEntryCount: 4,
+        activeAsyncRuns: [{ ...legacyRun, runId: "old-active" }],
+        settledAsyncRuns: [{ ...legacyRun, runId: "old-settled" }],
+      };
+      const messages = [
+        msg("u", "Previous question"),
+        historyMessage("r", "Previous reply", 2, { events }),
+      ];
+      saveWorkspace(base, {
+        id: "ws-1",
+        name: "Legacy Pi",
+        project: "test",
+        hostId: "local",
+        cwd: base,
+        createdAt: 1,
+        agents: [
+          { id: "a", name: "A", model: "m", avatar: "", color: "", isDefault: true, session },
+        ],
+        messages,
+      });
+      saveIndex(base, ["ws-1"]);
+      closeHistory(base);
+
+      const registry = new HostRegistry();
+      const host = new LocalHost("local", "Local");
+      registry.register(host);
+      const ws = Workspace.fromState(loadAll(base)[0], registry);
+      try {
+        const restored = ws.getState();
+        const { config, ...identity } = restored.agents[0].session;
+        expect(config.backend).toBe("pi");
+        expect(identity).toEqual({
+          usage: emptyUsage,
+          sessionId: mode === "invalid anchor" ? null : sessionId,
+          sessionFile: mode === "invalid anchor" ? null : sessionFile,
+          asyncTasks: [],
+        });
+        expect(restored.messages).toEqual(messages);
+        saveWorkspace(base, restored);
+        const [reloaded] = loadAll(base);
+        expect(reloaded.agents[0].session).toEqual(restored.agents[0].session);
+        expect(reloaded.messages).toEqual(messages);
+      } finally {
+        await ws.dispose();
+        await host.close();
+      }
+    },
+  );
 
   it("keeps any text as it was", () => {
     const base = tmpBase();

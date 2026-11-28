@@ -4,7 +4,7 @@ import {
   projectPiRecoveryContext,
   signPiRecoveryPrompt,
   type PiContextMessage,
-} from "../../src/session/pi-recovery-context";
+} from "../../src/session/pi-recovery";
 
 it("leaves ordinary context untouched and preserves tool-bearing and successful recovery turns", () => {
   const first = { role: "user", content: "ordinary prompt" };

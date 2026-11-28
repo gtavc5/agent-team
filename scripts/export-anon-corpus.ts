@@ -73,13 +73,13 @@ const keys = new Set([
   ...identities,
   ...`workspaces metadata messages telemetry agents session config usage sessionFile expectedLeafAnchorId
     persistedSessionAnchor hasUnanchoredInput hasConfirmedTurns desiredModel desiredEffort effort delivered
-    activeAsyncRuns settledAsyncRuns piExcludePackages dataDir uploadsDir model avatar color isDefault
+    asyncTasks asyncDir activeAsyncRuns settledAsyncRuns piExcludePackages dataDir uploadsDir model avatar color isDefault
     projectLink attention awaitsUser content events subagent transcript summary toolName toolResult
     thinking text title label description type level error images mimeType data`.split(/\s+/),
 ]);
 const containers = new Set(
   `workspaces metadata messages telemetry agents session config usage attention projectLink delivered
-   persistedSessionAnchor activeAsyncRuns settledAsyncRuns events subagent transcript images`.split(
+   asyncTasks persistedSessionAnchor activeAsyncRuns settledAsyncRuns events subagent transcript images`.split(
     /\s+/,
   ),
 );

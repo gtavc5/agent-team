@@ -1,14 +1,11 @@
+import { prepareControlledPiAgentHome } from "./fixtures/pi-test-home";
 import { once } from "node:events";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { ACP_PREPARE_STEP, inspectAcpRuntime } from "../service/src/session/acp-readiness";
-import {
-  discoverLocalPiPackages,
-  packageSource,
-  prepareControlledPiAgentHome,
-} from "../service/src/session/pi-agent-home";
+import { ACP_PREPARE_STEP, inspectAcpRuntime } from "../service/src/session/acp/auth";
+import { discoverLocalPiPackages, packageSource } from "../service/src/session/pi-agent-home";
 import { PiRpcClient } from "../service/src/session/pi-rpc";
 import { PiSession } from "../service/src/session/pi";
 import type { StreamEvent, UiDialogRequest } from "../service/src/session/types";
@@ -192,7 +189,6 @@ export default function (pi) {
       },
       {
         env,
-        reconcileIntervalMs: 500,
         readyTimeoutMs: 20_000,
         rpcFactory: (options) => {
           const rpc = PiRpcClient.spawn(options);
@@ -236,7 +232,7 @@ export default function (pi) {
     report.model =
       report.models.find((id) => /\/gemini-4-(hydrogen|neon)$/.test(id)) ?? report.models[0];
     console.error(
-      `ACP models: ${report.models.join(", ")}; packages: ${report.extensions.map(({ name, version }) => `${name}@${version}`).join(", ")}; bridge: pi-panel-bridge.ts; commands: ${extensionCommands}`,
+      `ACP models: ${report.models.join(", ")}; packages: ${report.extensions.map(({ name, version }) => `${name}@${version}`).join(", ")}; bridge: pi-extension.mjs; commands: ${extensionCommands}`,
     );
     session.setModel(report.model);
     phase = "parent ACP turn";
@@ -306,7 +302,7 @@ export default function (pi) {
       failures.push(String(error));
     }
     try {
-      await session?.dispose(10_000);
+      await session?.dispose();
     } catch (error) {
       failures.push(String(error));
     }

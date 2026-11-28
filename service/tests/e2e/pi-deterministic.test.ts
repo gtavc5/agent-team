@@ -1,7 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import * as fs from "node:fs";
-import type { ServerResponse } from "node:http";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { createConnection } from "node:net";
@@ -23,18 +22,15 @@ import { ReportJournalStore } from "../../src/project/report-journal";
 import type { Project } from "../../src/project/store";
 import { Server } from "../../src/server/server";
 import { LocalHost } from "../../src/session/host";
-import { PanelHttpServer } from "../../src/session/panel-http";
+import { PanelBridge } from "../../src/session/panel-bridge";
 import { PiRpcClient } from "../../src/session/pi-rpc";
 import { PiSession } from "../../src/session/pi";
-import { decodePiSubagentWidget } from "../../src/session/pi-subagent-widget";
-import {
-  discoverLocalPiPackages,
-  prepareControlledPiAgentHome,
-} from "../../src/session/pi-agent-home";
+import { discoverLocalPiPackages } from "../../src/session/pi-agent-home";
+import { prepareControlledPiAgentHome } from "../../../scripts/fixtures/pi-test-home";
 import type { StreamEvent, UiDialogRequest } from "../../src/session/types";
 import { HistoryService } from "../../src/workspace/history-service";
 import { historyFile, historyIndexFile } from "../../src/workspace/state";
-import type { Workspace, WorkspaceInfo } from "../../src/workspace/workspace";
+import type { Message, Workspace, WorkspaceInfo } from "../../src/workspace/workspace";
 import { localPiBinary, localPiSdkAnchor } from "../local-pi";
 
 const model = "pi-e2e/scenario";
@@ -64,6 +60,12 @@ const note = ${JSON.stringify(note)};
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const call = (name, args) => ({ name, args });
 export default function (pi) {
+  pi.registerTool({name:"hold_fixture",label:"Hold",description:"Wait for the offline test gate",parameters:{type:"object",properties:{gate:{type:"string"}},required:["gate"]},async execute(_id,{gate},signal){
+    if(!["foregrounda","reconcilea"].includes(gate)) throw Error("Unexpected fixture gate");
+    const deadline=Date.now()+45000;
+    while(!signal?.aborted && !fs.existsSync(path.join(gates,gate)) && Date.now()<deadline) await pause(30);
+    return {content:[{type:"text",text:"gate released"}],details:{}};
+  }});
   let selected;
   if (!process.env.PI_SUBAGENT_CHILD) {
     let registration;
@@ -100,7 +102,7 @@ export default function (pi) {
           const seenFile = path.join(gates, "seen-" + gate);
           if (!count) fs.appendFileSync(seenFile, marker + "\\n");
           if ((gate === "foregrounda" || gate === "reconcilea") && count === 0) {
-            step = call("read", { path: seenFile });
+            step = call("hold_fixture", { gate });
           } else {
             const deadline = Date.now() + 45000;
             if (gate === "Bunknown") pi.sendMessage({customType:"steer-test-notice",content:"background-notice-survived",display:true}, { triggerTurn:true });
@@ -164,6 +166,7 @@ export default function (pi) {
 interface Frame extends Partial<Pick<TracePage, "revision" | "prompt" | "result" | "unavailable">> {
   type: string;
   workspaceId?: string;
+  agentId?: string;
   workspace?: WorkspaceInfo;
   project?: Project & { objectives: Array<{ tasks: Array<{ state: string }> }> };
   dialog?: UiDialogRequest;
@@ -176,7 +179,7 @@ interface Frame extends Partial<Pick<TracePage, "revision" | "prompt" | "result"
   status?: string;
   content?: string;
   message?: { id: string; content?: string; status?: string };
-  messages?: unknown[];
+  messages?: Message[];
   models?: Array<{ id: string }>;
 }
 
@@ -214,7 +217,7 @@ async function verifyPortClosed(port: number) {
 
 const subagents = localPiBinary && discoverLocalPiPackages().piSubagentsRoot;
 
-it.skipIf(!process.env.CI && !subagents)(
+it.skipIf(!process.env.CI && !process.env.PI_BINARY && !subagents)(
   "runs a deterministic scenario against real WebSocket, Pi RPC and pi-subagents",
   runDeterministicPiScenario,
   180_000,
@@ -224,6 +227,9 @@ async function runDeterministicPiScenario() {
   if (!localPiBinary)
     throw new Error("Pi E2E requires the pi binary (@earendil-works/pi-coding-agent) on PATH");
   if (!subagents) throw new Error("Pi E2E requires a local pi-subagents installation");
+  const bridgeExtension = fs.realpathSync(
+    path.resolve(__dirname, "../../../dist/pi-extension.mjs"),
+  );
   const basePorts = listeningPorts();
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "yaat-pi-e2e-")));
   const home = prepareControlledPiAgentHome({
@@ -238,8 +244,16 @@ async function runDeterministicPiScenario() {
   let ws: WebSocket | undefined;
   const searches: Array<{ session: string; marker: string; taskId: string }> = [];
   const failures: unknown[] = [];
-  let dropped = 0;
-  let muteAsyncWidget: PiSession | undefined;
+  let jobsChanged = 0;
+  let muteJobsChanged = false;
+  let reconnect: (() => Promise<void>) | undefined;
+  const captureDir = process.env.PI_CAPTURE_SCENARIO;
+  const capturePanel = (entry: object) => {
+    if (captureDir)
+      fs.appendFileSync(path.join(captureDir, "panel.ndjson"), JSON.stringify(entry) + "\n", {
+        mode: 0o600,
+      });
+  };
   const collectFailure = async (run: () => unknown) => {
     try {
       await run();
@@ -268,7 +282,11 @@ async function runDeterministicPiScenario() {
     fs.mkdirSync(subagentConfig);
     fs.writeFileSync(
       path.join(subagentConfig, "config.json"),
-      JSON.stringify({ disabledFeatures: ["workflow-scripts"], toolActivation: "eager" }),
+      JSON.stringify({
+        asyncByDefault: false,
+        disabledFeatures: ["workflow-scripts"],
+        toolActivation: "eager",
+      }),
     );
     fs.writeFileSync(
       home.settingsPath,
@@ -284,7 +302,7 @@ async function runDeterministicPiScenario() {
     fs.mkdirSync(agentDir);
     fs.writeFileSync(
       path.join(agentDir, "pi-e2e-child.md"),
-      `---\nname: pi-e2e-child\ndescription: Deterministic Pi test child\nextensions: []\ntools: read\n---\nFollow the acceptance scenario.\n`,
+      `---\nname: pi-e2e-child\ndescription: Deterministic Pi test child\nextensions: []\ntools: read, hold_fixture\n---\nFollow the acceptance scenario.\n`,
     );
     fs.writeFileSync(
       path.join(data, "config.toml"),
@@ -308,10 +326,20 @@ async function runDeterministicPiScenario() {
           TMPDIR: root,
         },
       });
+      const emit = rpc.emit.bind(rpc);
+      // A missed native notice must not hide completion when the v1 status is fetched.
+      vi.spyOn(rpc, "emit").mockImplementation((name, ...args: unknown[]) => {
+        const event = args[0] as { message?: { customType?: string } } | undefined;
+        if (muteJobsChanged && name === "event" && event?.message?.customType === "subagent-notify")
+          return true;
+        return emit(name, ...args);
+      });
       rpc.on("stderr", (text: string) => {
         if (!text.startsWith("Warning: No project session found with id")) console.error(text);
       });
-      rpc.on("event", (event: { type?: string }) => {
+      expect(options?.args).toContain(bridgeExtension);
+      rpc.on("event", (event: { type?: string; toolName?: string }) => {
+        if (captureDir && event.toolName === "subagent") capturePanel({ frame: event });
         if (event.type === "extension_error") console.error(event);
       });
       return rpc;
@@ -320,6 +348,7 @@ async function runDeterministicPiScenario() {
       piBinary: localPiBinary,
       piArgs: ["-e", extension],
       piAgentDir: home.piAgentDir,
+      piBridgeExtensionPath: bridgeExtension,
     };
     // The production LocalHost constructs every PiSession; inject only the test home.
     // Preserve the actual receiver when calling the original methods below.
@@ -339,32 +368,61 @@ async function runDeterministicPiScenario() {
       config,
     ) {
       expect(config.backend).toBe("pi");
-      const session = create.call(this, id, { ...config, ...isolate });
-      // Fault injection stays on actual Pi wire notifications and async widget pushes.
-      const receiver = session as unknown as {
-        handleEvent(event: Record<string, unknown> & { message?: { customType?: string } }): void;
-      };
-      const handle = receiver.handleEvent.bind(receiver);
-      vi.spyOn(receiver, "handleEvent").mockImplementation((event) => {
-        if (event.message?.customType === "subagent-notify") {
-          dropped++;
-          return;
-        }
-        if (muteAsyncWidget === session && decodePiSubagentWidget(event)?.runs) return;
-        handle(event);
-      });
-      return session;
+      return create.call(this, id, { ...config, ...isolate });
     });
+    // Observe the actual authenticated stream and RPC operations; keep the extension real.
     // eslint-disable-next-line @typescript-eslint/unbound-method
-    const listen = PanelHttpServer.prototype.listen;
-    vi.spyOn(PanelHttpServer.prototype, "listen").mockImplementation(async function (
-      this: PanelHttpServer,
+    const listen = PanelBridge.prototype.listen;
+    vi.spyOn(PanelBridge.prototype, "listen").mockImplementation(async function (
+      this: PanelBridge,
     ) {
       const address = await listen.call(this);
       ports.add(address.port);
       return address;
     });
-    const sendRpc = vi.spyOn(PanelHttpServer.prototype, "sendSubagentsRpc");
+    // eslint-disable-next-line @typescript-eslint/unbound-method
+    const register = PanelBridge.prototype.registerSession;
+    vi.spyOn(PanelBridge.prototype, "registerSession").mockImplementation(function (
+      this: PanelBridge,
+      options,
+    ) {
+      return register.call(this, {
+        ...options,
+        onOp(op) {
+          if (op.kind === "jobs_changed") {
+            capturePanel(op);
+            jobsChanged++;
+            if (muteJobsChanged && op.completion) {
+              reconnect = options.onReconnect;
+              return;
+            }
+          }
+          return options.onOp?.(op);
+        },
+      });
+    });
+    const request = vi.spyOn(PanelBridge.prototype, "request");
+    const requestsSince = (since: number, method: string) =>
+      request.mock.calls
+        .slice(since)
+        .filter(([, call]) => call.kind === "subagents" && call.method === method);
+    const statusSince = async (since: number) => {
+      const statuses = request.mock.calls.flatMap(([, call], index) =>
+        index >= since && call.kind === "subagents" && call.method === "status"
+          ? [request.mock.results[index].value as Promise<unknown>]
+          : [],
+      );
+      const replies = await Promise.all(statuses);
+      expect(replies).toContainEqual(
+        expect.objectContaining({
+          asyncSnapshot: expect.objectContaining({
+            kind: "pi-subagents.async-status-snapshot",
+            version: 1,
+          }) as unknown,
+        }),
+      );
+      for (const result of replies) capturePanel({ kind: "status", result });
+    };
     server = new Server(0, data, data);
     const port = await server.listening;
     ports.add(port);
@@ -482,6 +540,28 @@ async function runDeterministicPiScenario() {
       const before = session(lead).usage.turns;
       prompt(lead, `pi-e2e-child:A${outcome}:initial`);
       await gateEntered(`A${outcome}`);
+      // The provider gate is still held. Verify the native append without a panel-side checkpoint.
+      const state = session(lead).getState();
+      const native = fs
+        .readFileSync(state.sessionFile!, "utf8")
+        .trim()
+        .split("\n")
+        .map(
+          (line) =>
+            JSON.parse(line) as {
+              type: string;
+              id: string;
+              message?: { role: string; content: unknown };
+            },
+        );
+      expect(native[0]).toMatchObject({ type: "session", id: state.sessionId });
+      expect(
+        native.some(
+          (e) =>
+            e.message?.role === "user" &&
+            JSON.stringify(e.message.content).includes(`pi-e2e-child:A${outcome}:initial`),
+        ),
+      ).toBe(true);
       const follow = `pi-e2e-child:B${outcome}:reply${outcome}`;
       prompt(lead, follow);
       const queued = await queuedMessage(follow, since);
@@ -526,15 +606,10 @@ async function runDeterministicPiScenario() {
         `reply${outcome}`,
       );
     }
-    const childDone = (since: number, taskId: string, status?: string) =>
+    const childDone = (since: number, taskId: string) =>
       frames
         .slice(since)
-        .some(
-          ({ event }) =>
-            event?.kind === "subagent_done" &&
-            event.subagent?.taskId === taskId &&
-            (status === undefined || event.subagent.status === status),
-        );
+        .some(({ event }) => event?.kind === "subagent_done" && event.subagent?.taskId === taskId);
     const child = async (kind: string, since: number, taskId?: string) =>
       (
         await seen(
@@ -548,7 +623,15 @@ async function runDeterministicPiScenario() {
       ).event!.subagent!;
     const siblings = async (since: number) => {
       const first = await child("subagent_start", since);
-      return [first, await child("subagent_start", since, first.taskId.replace(/0$/, "1"))];
+      const second = await seen(
+        "stream_event",
+        (f) =>
+          f.workspaceId === lead &&
+          f.event?.kind === "subagent_start" &&
+          f.event.subagent?.taskId !== first.taskId,
+        since,
+      );
+      return [first, second.event!.subagent!].sort((a, b) => a.taskId.localeCompare(b.taskId));
     };
     const childToolSummary = async (taskId: string, since: number) => {
       const frame = await seen(
@@ -595,7 +678,7 @@ async function runDeterministicPiScenario() {
       const [a, b] = await siblings(offset);
       await childToolSummary(a.taskId, offset);
       const activeTrace = await childTrace(a.taskId, offset);
-      expect(traceText(activeTrace)).toContain("seen-foregrounda");
+      expect(traceText(activeTrace)).toContain("hold_fixture");
       expect(childDone(offset, a.taskId)).toBe(false);
       openGate("foregrounda", "foregroundb");
       await done(lead, "pi-e2e-launch-returned:foreground");
@@ -613,16 +696,15 @@ async function runDeterministicPiScenario() {
       console.log("Pi E2E: foreground siblings completed with separate transcripts");
     } catch (error) {
       failures.push(new Error("Foreground sibling execution", { cause: error }));
+    } finally {
+      openGate("foregrounda", "foregroundb");
+      await collectFailure(() => done(lead, "pi-e2e-launch-returned:foreground"));
     }
 
     const leadSession = session(lead);
-    const control = leadSession as unknown as { sessionKey: string; panelHttp: PanelHttpServer };
-    const { sessionKey, panelHttp } = control;
-    const routes = (panelHttp as unknown as { sessions: Map<string, { control?: ServerResponse }> })
-      .sessions;
-    for (const mode of ["reconcile", "rpcstop", "fallback"]) {
+    for (const mode of ["reconcile", "rpcstop", "busy"]) {
+      const beforeLaunch = request.mock.calls.length;
       offset = frames.length;
-      const notifyBaseline = dropped;
       prompt(lead, `pi-e2e-launch:${mode}`);
       try {
         const [a, b] = await siblings(offset);
@@ -630,94 +712,74 @@ async function runDeterministicPiScenario() {
         await done(lead, `pi-e2e-launch-returned:${mode}`);
         await seen("agent_state", (f) => f.workspaceId === lead && f.state === "waiting", offset);
         expect(leadSession.backgroundTaskList).toHaveLength(2);
-        const runs = leadSession.getState().activeAsyncRuns ?? [];
-        expect(runs).toHaveLength(1);
-        const statusFile = path.join(runs[0].asyncDir, "status.json");
-        await vi.waitFor(() => expect(fs.existsSync(statusFile)).toBe(true));
+        expect(leadSession.getState().asyncTasks).toHaveLength(2);
+        await waitForFiles([`seen-${mode}a`, `seen-${mode}b`], 15000);
+        const calls = request.mock.calls.length;
         if (mode === "reconcile") {
           await childToolSummary(a.taskId, offset);
-          expect(await childEvents(a.taskId, offset)).toContain("seen-reconcilea");
+          expect(await childEvents(a.taskId, offset)).toContain("hold_fixture");
           expect(childDone(offset, a.taskId)).toBe(false);
-          // Pi can now settle through async widgets even with the notify lost.
-          // Hold that alternate live route and automatic reconciliation until
-          // the test observes the missed notification; keep the real status RPC.
-          muteAsyncWidget = leadSession;
-          const automatic = vi
-            .spyOn(leadSession, "reconcileAsyncRuns")
-            .mockResolvedValue(undefined);
+          await statusSince(beforeLaunch);
+          const baseline = jobsChanged;
+          muteJobsChanged = true;
           try {
             openGate(`${mode}a`, `${mode}b`);
-            await vi.waitFor(() => expect(dropped).toBeGreaterThan(notifyBaseline), {
+            await vi.waitFor(() => expect(jobsChanged).toBeGreaterThan(baseline), {
               timeout: 15000,
             });
-            expect(leadSession.backgroundTaskList).toHaveLength(2);
+            await vi.waitFor(
+              async () => {
+                await reconnect?.();
+                expect(childDone(offset, a.taskId) && childDone(offset, b.taskId)).toBe(true);
+              },
+              { timeout: 15000, interval: 150 },
+            );
+            await statusSince(calls);
           } finally {
-            automatic.mockRestore();
+            muteJobsChanged = false;
           }
-          const {
-            sessionId,
-            mode: runMode,
-            steps,
-          } = JSON.parse(fs.readFileSync(statusFile, "utf8")) as {
-            sessionId: string;
-            mode: string;
-            steps: Array<{ status: string; workflowKey?: string; sessionFile?: string }>;
-          };
-          console.log("Pi E2E async status.json", {
-            sessionId,
-            mode: runMode,
-            steps: steps.map(({ status, workflowKey, sessionFile }) => ({
-              status,
-              workflowKey,
-              sessionFile,
-            })),
-          });
-          await leadSession.reconcileAsyncRuns();
           searches.push(
             { session: lead, marker: markerA, taskId: a.taskId },
             { session: lead, marker: markerB, taskId: b.taskId },
           );
-        } else {
-          expect(panelHttp.isControlConnected(sessionKey)).toBe(true);
-          if (mode === "fallback") {
-            routes.get(sessionKey)!.control!.destroy();
-            await vi.waitFor(() => expect(panelHttp.isControlConnected(sessionKey)).toBe(false), {
-              interval: 10,
-            });
-          }
-          const calls = sendRpc.mock.calls.length;
-          try {
-            await leadSession.stopTask(a.taskId);
-          } finally {
-            const stops = sendRpc.mock.calls.slice(calls).filter(([, method]) => method === "stop");
-            if (mode === "rpcstop") {
-              expect(stops).toHaveLength(1);
-              expect(stops[0][0]).toBe(sessionKey);
-              expect(typeof (stops[0][2] as { childId?: unknown })?.childId).toBe("string");
-            } else expect(stops).toHaveLength(0);
-          }
-          await vi.waitFor(
-            async () => {
-              await leadSession.reconcileAsyncRuns();
-              expect(childDone(offset, a.taskId, "stopped")).toBe(true);
-            },
-            { timeout: 8000, interval: 150 },
+        } else if (mode === "rpcstop") {
+          wire({
+            type: "cancel_subagent",
+            workspaceId: lead,
+            agentId: workspace(lead).resolveAgent()!.info.id,
+            taskId: a.taskId,
+          });
+          await vi.waitFor(() => expect(requestsSince(calls, "stop")).toHaveLength(1));
+          const stops = requestsSince(calls, "stop");
+          expect(stops[0][1]).toMatchObject({ params: { childId: expect.any(String) as unknown } });
+          expect((await child("subagent_done", offset, a.taskId)).status).toBe("stopped");
+          expect(fs.existsSync(path.join(gates, `${mode}a`)), "Stop did not release the gate").toBe(
+            false,
           );
           expect(leadSession.backgroundTaskList).toEqual([
             expect.objectContaining({ id: b.taskId }),
           ]);
           openGate(`${mode}b`);
+        } else {
+          prompt(lead, "pi-e2e-hold-parent");
+          await waitForFiles(["parent-started"]);
+          const jobsBeforeRelease = jobsChanged;
+          const callsBeforeRelease = request.mock.calls.length;
+          openGate(`${mode}a`, `${mode}b`);
+          expect((await child("subagent_done", offset, a.taskId)).status).toBe("completed");
+          expect((await child("subagent_done", offset, b.taskId)).status).toBe("completed");
+          expect(jobsChanged).toBeGreaterThan(jobsBeforeRelease);
+          await statusSince(callsBeforeRelease);
+          expect(leadSession.runState).toBe("working");
+          openGate("parent-release");
+          await done(lead, "pi-e2e-parent-released");
         }
-        await vi.waitFor(
-          async () => {
-            await leadSession.reconcileAsyncRuns();
-            expect(childDone(offset, b.taskId, "completed")).toBe(true);
-            expect(leadSession.backgroundTaskList).toEqual([]);
-          },
-          { timeout: 12000, interval: 150 },
-        );
+        const finalA = await child("subagent_done", offset, a.taskId);
+        const finalB = await child("subagent_done", offset, b.taskId);
+        expect(finalA.status).toBe(mode === "rpcstop" ? "stopped" : "completed");
+        expect(finalB.status).toBe("completed");
         await seen("agent_state", (f) => f.workspaceId === lead && f.state === "idle", offset);
-        console.log(`Pi E2E: ${mode} waiting-to-idle passed`);
+        expect(leadSession.backgroundTaskList).toEqual([]);
         const expectedB = mode === "reconcile" ? markerB : `e2e${mode}beta`;
         expect(await childEvents(b.taskId, offset), `${mode} sibling B transcript`).toContain(
           expectedB,
@@ -726,15 +788,35 @@ async function runDeterministicPiScenario() {
           expect(await childEvents(a.taskId, offset), "reconcile sibling A transcript").toContain(
             markerA,
           );
+
+        // A replacement WebSocket must recover both card statuses and the same child detail.
+        const previous = ws!;
+        previous.close();
+        await once(previous, "close");
+        await connect();
+        const reopened = frames.length;
+        wire({ type: "open_workspace", workspaceId: lead });
+        const page = await seen("workspace_messages", (f) => f.workspaceId === lead, reopened);
+        const cards = page
+          .messages!.flatMap((message) => message.events ?? [])
+          .filter((event) => event.kind === "subagent_start");
+        for (const { taskId, status } of [finalA, finalB])
+          expect(cards.find((event) => event.subagent?.taskId === taskId)?.subagent?.status).toBe(
+            status,
+          );
+        expect(
+          await childEvents(b.taskId, offset),
+          `${mode} reconnected sibling B transcript`,
+        ).toContain(expectedB);
+        console.log(`Pi E2E: ${mode} live and reconnected child cards passed`);
       } catch (error) {
         failures.push(new Error(`Async subagent ${mode}`, { cause: error }));
       } finally {
-        muteAsyncWidget = undefined;
-        openGate(`${mode}a`, `${mode}b`);
+        muteJobsChanged = false;
+        openGate(`${mode}a`, `${mode}b`, ...(mode === "busy" ? ["parent-release"] : []));
         try {
           await vi.waitFor(
-            async () => {
-              await leadSession.reconcileAsyncRuns();
+            () => {
               expect(leadSession.backgroundTaskList).toEqual([]);
             },
             { timeout: 12000, interval: 200 },
@@ -744,44 +826,6 @@ async function runDeterministicPiScenario() {
         }
       }
     }
-
-    offset = frames.length;
-    const { rpc } = leadSession as unknown as { rpc: PiRpcClient };
-    const widgets: Array<{ runs: Array<{ id: string; state: string }> }> = [];
-    const captureWidget = (event: { type?: string; widgetLines?: string[] }) => {
-      const prefix = "PI_SUBAGENT_ASYNC_JSON:";
-      const line = event.widgetLines?.[0];
-      if (event.type === "extension_ui_request" && line?.startsWith(prefix))
-        widgets.push(JSON.parse(line.slice(prefix.length)) as (typeof widgets)[number]);
-    };
-    rpc.on("event", captureWidget);
-    try {
-      prompt(lead, "pi-e2e-launch:widgetbusy");
-      await done(lead, "pi-e2e-launch-returned:widgetbusy");
-      await seen("agent_state", (f) => f.workspaceId === lead && f.state === "waiting", offset);
-      const [run] = leadSession.getState().activeAsyncRuns ?? [];
-      expect(run).toBeDefined();
-      await waitForFiles(["seen-widgetbusya", "seen-widgetbusyb"], 15000);
-      await rpc.prompt(`/subagents-inspect-rpc fixture-request ${run.runId} step:0 --lines 2`);
-      prompt(lead, "pi-e2e-hold-parent");
-      await waitForFiles(["parent-started"]);
-      openGate("widgetbusya", "widgetbusyb");
-      await vi.waitFor(
-        () =>
-          expect(
-            widgets.some((w) => w.runs.some((r) => r.id === run.runId && r.state === "complete")),
-          ).toBe(true),
-        {
-          timeout: 15000,
-        },
-      );
-      expect(leadSession.runState).toBe("working");
-    } finally {
-      rpc.off("event", captureWidget);
-      openGate("widgetbusya", "widgetbusyb", "parent-release");
-    }
-    await done(lead, "pi-e2e-parent-released");
-    await seen("agent_state", (f) => f.workspaceId === lead && f.state === "idle", offset);
 
     // Finish and seal the plain project after the real worker's report reached Pi.
     prompt(worker, "pi-e2e-finish");

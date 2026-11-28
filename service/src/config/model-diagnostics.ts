@@ -1,4 +1,4 @@
-import { inspectAcpRuntime } from "../session/acp-readiness";
+import { inspectAcpRuntime } from "../session/acp/auth";
 import type { DiagnosticIssue } from "./diagnostics";
 
 export interface ModelDiscoveryIssue extends DiagnosticIssue {

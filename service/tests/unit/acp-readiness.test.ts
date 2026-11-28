@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { inspectAcpRuntime } from "../../src/session/acp-readiness";
+import { inspectAcpRuntime } from "../../src/session/acp/auth";
 
 let root: string;
 let env: NodeJS.ProcessEnv;

@@ -1,24 +1,22 @@
-import { execFileSync, spawn } from "node:child_process";
+import { inspectPiAcpProfile } from "../../src/session/acp/auth";
+import {
+  prepareControlledPiAgentHome,
+  type PrepareControlledPiAgentHomeOptions,
+} from "../../../scripts/fixtures/pi-test-home";
+import { spawn } from "node:child_process";
+import { createServer } from "node:net";
+import { once } from "node:events";
 import * as fs from "node:fs";
 import { piFrame } from "../snap/pi-wire";
-import { waitForState } from "../e2e/pilot-assertions";
 import * as path from "node:path";
 import type { WritableOptions } from "node:stream";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  discoverLocalPiPackages,
-  inspectPiAcpProfile,
-  prepareControlledPiAgentHome,
-  type PiPackageEntry,
-  type PrepareControlledPiAgentHomeOptions,
-} from "../../src/session/pi-agent-home";
+import { discoverLocalPiPackages, type PiPackageEntry } from "../../src/session/pi-agent-home";
 import {
   LfJsonLineDecoder,
   MAX_FRAME_BYTES,
   PiRpcClient,
   PiRpcFrameError,
-  runBudgetedShutdown,
-  verifyPidCommand,
 } from "../../src/session/pi-rpc";
 import { deferred } from "./helpers/async";
 import { createPiWireTransport } from "./helpers/pi-wire-harness";
@@ -106,8 +104,8 @@ describe("LfJsonLineDecoder", () => {
 describe("PiRpcClient", () => {
   it("matches out-of-order responses and drains concurrent stdout messages synchronously", async () => {
     const { client, stdout, emit, writes } = recordingClient();
-    const first = client.prompt("one");
-    const second = client.getSessionStats();
+    const first = client.input("prompt", "one");
+    const second = client.call("get_session_stats");
     await flushWrites();
     const commands = writes.map(
       (bytes) => JSON.parse(bytes.toString()) as { id: string; type: string },
@@ -135,7 +133,7 @@ describe("PiRpcClient", () => {
 
   it("writes a steer with image blocks, returning acceptance rather than delivery", async () => {
     const { client, stdout, emit, writes } = recordingClient();
-    const result = client.steer("follow", { images: pngImages() });
+    const result = client.input("steer", "follow", { images: pngImages() });
     await flushWrites();
     expect(JSON.parse(writes[0].toString())).toEqual({
       type: "steer",
@@ -167,7 +165,7 @@ describe("PiRpcClient", () => {
       },
     });
     const client = new PiRpcClient({ stdin, stdout });
-    const result = client.prompt("hello", {
+    const result = client.input("prompt", "hello", {
       images: pngImages(),
       onBeforeWrite: () => order.push("before"),
     });
@@ -182,7 +180,7 @@ describe("PiRpcClient", () => {
     const { stdin, stdout, client } = backpressuredClient((_chunk, _encoding, callback) => {
       finishWrite = () => callback();
     });
-    const pending = client.getState();
+    const pending = client.call("get_state");
     await flushWrites();
     const queued = client.sendExtensionUIResponse({
       type: "extension_ui_response",
@@ -200,7 +198,7 @@ describe("PiRpcClient", () => {
     const { stdin, stdout, client } = backpressuredClient(() => {
       // Keep the write unfinished so the client is waiting for drain.
     });
-    const pending = client.getCommands();
+    const pending = client.call("get_commands");
     await flushWrites();
     stdin.destroy();
     await expect(pending).rejects.toThrow("stdin closed");
@@ -214,71 +212,53 @@ afterEach(() => {
     fs.rmSync(directory, { recursive: true, force: true });
 });
 
-describe("runBudgetedShutdown", () => {
-  it.skipIf(process.platform === "win32")(
-    "reaps a real detached grandchild in another process group after its parent exits",
-    { tags: ["shutdown-stress"], timeout: 15_000 },
-    async () => {
-      const directory = testDirectory("pi-rpc-pgid-test-");
-      const pidFile = path.join(directory, "grandchild.pid");
-      const token = `pi-rpc-detached-${process.pid}-${Date.now()}`;
-      const parentSource = `
-      const { spawn } = require("node:child_process");
-      const fs = require("node:fs");
-      const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000); // ${token}"], {
-        detached: true,
-        stdio: "ignore",
-      });
-      fs.writeFileSync(process.argv[1], String(child.pid));
-      process.stdin.on("end", () => process.exit(0));
-      process.stdin.resume();
-      setInterval(() => {}, 1000);
-    `;
-      const parent = spawn(process.execPath, ["-e", parentSource, pidFile], {
-        detached: true,
-        stdio: ["pipe", "ignore", "ignore"],
-      });
-      let grandchildPid = 0;
-      try {
-        grandchildPid = await waitForState(
-          "detached grandchild PID is published",
-          () => (fs.existsSync(pidFile) ? Number(fs.readFileSync(pidFile, "utf8")) : 0),
-          (pid) => Number.isSafeInteger(pid) && pid > 0,
-        );
-        const pgid = (pid: number) =>
-          Number(execFileSync("ps", ["-o", "pgid=", "-p", String(pid)], { encoding: "utf8" }));
-        const parentPgid = pgid(parent.pid!);
-        const childPgid = pgid(grandchildPid);
-        expect(childPgid).toBe(grandchildPid);
-        expect(parentPgid).not.toBe(childPgid);
-        await expect(verifyPidCommand(grandchildPid, [token])).resolves.toBe(true);
-
-        await runBudgetedShutdown({
-          totalTimeoutMs: 10_000,
-          child: parent,
-          stdin: parent.stdin,
-          stopDetachedChildren: () => Promise.resolve([{ pid: grandchildPid, matchers: [token] }]),
-        });
-        expect(parent.exitCode).toBe(0);
-        await expect(verifyPidCommand(grandchildPid, [token])).resolves.toBe(false);
-      } finally {
-        if (parent.exitCode === null && parent.signalCode === null && parent.pid) {
-          try {
-            process.kill(-parent.pid, "SIGKILL");
-          } catch {
-            // The graceful path already exited.
-          }
-        }
-        if (grandchildPid > 0) {
-          try {
-            process.kill(grandchildPid, "SIGKILL");
-          } catch {
-            // The shutdown helper already reaped it.
-          }
-        }
-      }
-    },
-  );
+describe("Pi RPC process-tree shutdown", () => {
+  it("shuts down the spawned process tree, releasing the port held by its child", async () => {
+    const dir = testDirectory("pi-rpc-tree-");
+    const worker = path.join(dir, "worker.cjs"),
+      parent = path.join(dir, "parent.cjs");
+    fs.writeFileSync(
+      worker,
+      `const server=require("node:net").createServer();server.listen(0,"127.0.0.1",()=>process.send(server.address().port));`,
+    );
+    fs.writeFileSync(
+      parent,
+      `const child=require("node:child_process").fork(${JSON.stringify(worker)},[],{stdio:["ignore","ignore","ignore","ipc"]});child.on("message",port=>console.log(JSON.stringify({type:"ready",port})));process.on('SIGTERM',()=>{});process.stdin.resume();setInterval(()=>{},1000);`,
+    );
+    const proc = spawn(process.execPath, [parent], {
+      detached: true,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const client = new PiRpcClient({ child: proc, stdin: proc.stdin, stdout: proc.stdout });
+    try {
+      const [ready] = (await once(client, "event", { signal: AbortSignal.timeout(5000) })) as [
+        { port: number },
+      ];
+      expect(ready.port).toBeGreaterThan(0);
+      await client.shutdown(1800);
+      expect(proc.exitCode ?? proc.signalCode).not.toBeNull();
+      await expect
+        .poll(
+          async () => {
+            const probe = createServer();
+            try {
+              await new Promise((res, rej) =>
+                probe.once("error", rej).listen(ready.port, "127.0.0.1", () => res(true)),
+              );
+              return true;
+            } catch {
+              return false;
+            } finally {
+              probe.close();
+            }
+          },
+          { timeout: 3000 },
+        )
+        .toBe(true);
+    } finally {
+      await client.shutdown(1000);
+    }
+  });
 });
 
 describe("prepareControlledPiAgentHome", () => {
@@ -526,7 +506,7 @@ describe("prepareControlledPiAgentHome", () => {
     fs.writeFileSync(path.join(managed, "sessions.json"), "managed sessions");
 
     const next = runtime();
-    expect(next.piAcpAuthError).toBeUndefined();
+    expect(next.providerError).toBeUndefined();
     expect(next.resolvedPackages.piAntigravityEntryPath).toBe(
       initial.resolvedPackages.piAntigravityEntryPath,
     );
@@ -546,7 +526,7 @@ describe("prepareControlledPiAgentHome", () => {
     fs.writeFileSync(path.join(host, tokenPath + ".new"), '{"refresh_token":"fake-next"}');
     fs.renameSync(path.join(host, tokenPath + ".new"), path.join(host, tokenPath));
     const latest = runtime();
-    expect(latest.piAcpAuthError).toBeUndefined();
+    expect(latest.providerError).toBeUndefined();
     expect(fs.lstatSync(path.join(managed, "gemini")).ino).toBe(link.ino);
     expect(fs.readFileSync(path.join(managed, tokenPath), "utf8")).toBe(
       '{"refresh_token":"fake-next"}',
@@ -571,8 +551,8 @@ describe("prepareControlledPiAgentHome", () => {
       else fs.writeFileSync(path.join(managed, file), managedToken);
 
       const home = runtime();
-      expect(home.piAcpAuthError).toContain("separate");
-      expect(home.piAcpAuthError).toContain("move the managed gemini directory");
+      expect(home.providerError).toContain("separate");
+      expect(home.providerError).toContain("move the managed gemini directory");
       expect(home.resolvedPackages.piAntigravityEntryPath).toBeUndefined();
       expect(home.resolvedPackages.piSubagentsRoot).toBeDefined();
       expect(fs.readFileSync(home.settingsPath, "utf8")).not.toContain(
@@ -697,7 +677,10 @@ describe("prepareControlledPiAgentHome", () => {
 
   it.each([
     { contents: '{"permissions":"default",', reason: "invalid JSON" },
-    { contents: '{"permissions":"unexpected"}', reason: "invalid permissions mode" },
+    {
+      contents: '{"permissions":"unexpected"}',
+      reason: "pi.acp.permissions must be default, auto_edit, or yolo",
+    },
     { contents: "[]", reason: "expected a JSON object" },
   ])("quarantines only ACP when the managed profile has $reason", ({ contents, reason }) => {
     const { dataDir, runtime } = makeSource();
@@ -711,7 +694,7 @@ describe("prepareControlledPiAgentHome", () => {
     expect(inspectPiAcpProfile(agentDir)).toEqual({ path: profile, status: "invalid", reason });
 
     const broken = runtime();
-    expect(broken.piAcpProfileError).toContain(profile);
+    expect(broken.providerError).toContain(profile);
     expect(broken.resolvedPackages.piAntigravityEntryPath).toBeUndefined();
     expect(broken.resolvedPackages.piSubagentsRoot).toBe(initial.resolvedPackages.piSubagentsRoot);
     expect(fs.readFileSync(broken.settingsPath, "utf8")).not.toContain(
@@ -723,7 +706,7 @@ describe("prepareControlledPiAgentHome", () => {
     const repaired = runtime({
       piAcp: { permissions: "default" },
     });
-    expect(repaired.piAcpProfileError).toBeUndefined();
+    expect(repaired.providerError).toBeUndefined();
     expect(repaired.resolvedPackages.piAntigravityEntryPath).toBe(
       initial.resolvedPackages.piAntigravityEntryPath,
     );
@@ -773,7 +756,7 @@ describe("prepareControlledPiAgentHome", () => {
         expect(inspectPiAcpProfile(home.piAgentDir).status).toBe("valid");
         const policy = { permissions: "default" } as const;
         expect(inspectPiAcpProfile(home.piAgentDir, policy).status).toBe("invalid");
-        expect(runtime({ piAcp: policy }).piAcpProfileError).toBeUndefined();
+        expect(runtime({ piAcp: policy }).providerError).toBeUndefined();
         expect(fs.statSync(dir).mode & 0o777).toBe(0o700);
       } finally {
         fs.chmodSync(dir, 0o700);
@@ -796,7 +779,7 @@ describe("prepareControlledPiAgentHome", () => {
     expect(fs.existsSync(path.dirname(profile))).toBe(false);
     fs.mkdirSync(path.dirname(profile));
     fs.writeFileSync(profile, "{");
-    expect(runtime(options).piAcpProfileError).toBeUndefined();
+    expect(runtime(options).providerError).toBeUndefined();
     expect(fs.readFileSync(profile, "utf8")).toBe("{");
   });
 

@@ -177,6 +177,11 @@ export type Entry = { t: number } & (
   | { step: Step & { i: number } }
   | { frame: unknown }
   | { artifacts: Record<string, unknown[]> }
+  | {
+      panel:
+        | { kind: "status"; result: unknown }
+        | Extract<import("../../src/session/panel-dispatch").PanelEvent, { kind: "jobs_changed" }>;
+    }
   // A JSON-RPC message the recorder sent to the backend.
   | { sent: unknown }
   | { error: string }

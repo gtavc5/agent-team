@@ -10,7 +10,7 @@ import * as path from "path";
 import * as zlib from "zlib";
 import { Auth } from "../../src/server/auth";
 import { HttpHandler } from "../../src/server/http";
-import { validatePiAttachments } from "../../src/session/pi";
+import { validatePiAttachments } from "../../src/session/pi-storage";
 import { resolveFilePath } from "../../src/repo/files";
 import type { AuthConfig } from "../../src/config/config";
 import { lsofBinary } from "../lsof";

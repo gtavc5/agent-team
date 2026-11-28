@@ -1,6 +1,7 @@
 import { PassThrough, Writable, type WritableOptions } from "node:stream";
-import type { PanelReadyReport } from "../../../src/session/panel-http";
-import type { PiRpcSessionState, PiRpcSpawnOptions } from "../../../src/session/pi-rpc";
+import type { PanelReadyReport } from "../../../src/session/panel-bridge";
+import type { RpcSessionState as PiRpcSessionState } from "@earendil-works/pi-coding-agent";
+import type { PiRpcSpawnOptions } from "../../../src/session/pi-rpc";
 import { piReply } from "../../snap/pi-wire";
 
 export function piPanelConnection({ env }: PiRpcSpawnOptions) {
@@ -13,15 +14,12 @@ export function piPanelConnection({ env }: PiRpcSpawnOptions) {
   };
 }
 
-export function piReadyReport(
-  proof: Omit<PanelReadyReport["sessionProof"], "anchorOnActiveBranch" | "anchorExistsInFile">,
-): PanelReadyReport {
+export function piReadyReport(sessionId: string): PanelReadyReport {
   return {
-    sessionProof: { ...proof, anchorOnActiveBranch: true, anchorExistsInFile: true },
+    quotaProviders: [],
     ownerToolNames: ["write_note"],
     requiredExtensionsRegistered: true,
-    subagentsRpcReady: true,
-    subagentsSessionId: proof.sessionId,
+    subagentsSessionId: sessionId,
   };
 }
 

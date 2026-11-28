@@ -7,7 +7,7 @@ import { selectDefaultModel, type ModelDiscoveryIssue } from "../config/model-di
 import { availableModelOptions, backendForModel, type ModelOption } from "../config/presets";
 import { codexProcessEnv, probeCodexAuth, type CodexAuthState } from "../session/codex";
 import { LocalHost, type Host } from "../session/host";
-import { PiModelsFilteredError } from "../session/pi";
+import { PiModelsFilteredError } from "../session/pi-catalog";
 import type { Backend, PiAvailableModel, SessionConfig } from "../session/types";
 
 export type { ModelDiscoveryIssue } from "../config/model-diagnostics";

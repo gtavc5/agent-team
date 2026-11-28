@@ -1,4 +1,5 @@
-import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
+import { readSync } from "node:fs";
+import { readRegular } from "../storage/regular";
 import type { DatabaseSync } from "node:sqlite";
 import type { UsageObservation } from "../../../shared/usage";
 import { readWorkspaceMetadata } from "../workspace/state";
@@ -8,9 +9,7 @@ const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 /** A managed path names the candidate owner; the native header must agree with its ID. */
 export function verifiesPiSession(file: string, sessionId: string): boolean {
   try {
-    const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try {
-      if (!fstatSync(fd).isFile()) return false;
+    return readRegular(file, (fd) => {
       const buffer = Buffer.allocUnsafe(64 * 1024);
       let length = 0;
       while (length < buffer.length) {
@@ -31,13 +30,12 @@ export function verifiesPiSession(file: string, sessionId: string): boolean {
         }
         length += count;
       }
-    } finally {
-      closeSync(fd);
-    }
+      return false;
+    });
   } catch {
     // Absent, torn, or unreadable headers are not ownership evidence.
+    return false;
   }
-  return false;
 }
 
 export function recordWorkspaceBinding(

@@ -6,18 +6,19 @@ YAAT runs a project lead and its workers as separate conversations. A browser ma
 
 Install from the root [package.json](../package.json). Only `service/` and `webview/` are npm workspaces. Vite builds `webview/index.html` and `webview/src/main.tsx` into the browser bundle first. Then `service/esbuild.mjs` builds the **CommonJS** server (`<checkout>/dist/server.js`), history and usage workers, and standalone CCPA proxy, and copies the Pi extensions that load outside the server process. Keep the root package CommonJS-compatible. `service/src/index.ts` selects offline doctor or server startup and the static asset root.
 
-| Service source           | Owns                                                                                                                                                                                       |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `service/src/session/`   | Backend processes, Pi RPC and native Codex app-server adapters, queue/receipt signals, panel tool transports, Pi profile and provider quota readers. Older backend sessions are read-only. |
-| `service/src/workspace/` | Agent lifecycle, transcript aggregation, snapshots, archive/restore, message database and derived search index.                                                                            |
-| `service/src/server/`    | HTTP, auth, WebSocket dispatch/projection, model discovery, quota, process diagnostics and deployment admission.                                                                           |
-| `service/src/project/`   | Lead/worker dispatch, roles, worktrees, objectives, notes, issues, report delivery and lead recovery.                                                                                      |
-| `service/src/config/`    | TOML loading, runtime resolution, doctor/diagnostics, agent presets and native model routing.                                                                                              |
-| `service/src/repo/`      | Files, git status/diff, scanning, directory completion and editor integration.                                                                                                             |
-| `service/src/push/`      | Attention cues, Web Push keys/subscriptions and encrypted delivery.                                                                                                                        |
-| `service/src/storage/`   | Private instance and checkout layout and permissions, host tool roots, atomic persistence and opt-in local UI telemetry.                                                                   |
-| `service/src/usage/`     | Usage ingestion, native session bindings, ledger, pricing, overview/records queries and per-session stats.                                                                                 |
-| `service/src/acp-proxy/` | Loopback CCPA proxy for Antigravity ACP: upstream connection pool, rate-limit evidence, metrics and standalone CLI.                                                                        |
+| Service source           | Owns                                                                                                                                                                              |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `service/src/session/`   | Backend processes, Pi RPC and native Codex app-server adapters, queue/receipt signals, panel tool transports, and Pi provider integrations. Older backend sessions are read-only. |
+| `service/src/quota/`     | Provider-independent quota schemas, reader registry and reset validation.                                                                                                         |
+| `service/src/workspace/` | Agent lifecycle, transcript aggregation, snapshots, archive/restore, message database and derived search index.                                                                   |
+| `service/src/server/`    | HTTP, auth, WebSocket dispatch/projection, model discovery, quota, process diagnostics and deployment admission.                                                                  |
+| `service/src/project/`   | Lead/worker dispatch, roles, worktrees, objectives, notes, issues, report delivery and lead recovery.                                                                             |
+| `service/src/config/`    | TOML loading, runtime resolution, doctor/diagnostics, agent presets and native model routing.                                                                                     |
+| `service/src/repo/`      | Files, git status/diff, scanning, directory completion and editor integration.                                                                                                    |
+| `service/src/push/`      | Attention cues, Web Push keys/subscriptions and encrypted delivery.                                                                                                               |
+| `service/src/storage/`   | Private instance and checkout layout and permissions, host tool roots, atomic persistence and opt-in local UI telemetry.                                                          |
+| `service/src/usage/`     | Usage ingestion, native session bindings, ledger, pricing, overview/records queries and per-session stats.                                                                        |
+| `service/src/acp-proxy/` | Loopback CCPA proxy for Antigravity ACP: upstream connection pool, rate-limit evidence, metrics and standalone CLI.                                                               |
 
 | Webview source           | Owns                                                                                       |
 | ------------------------ | ------------------------------------------------------------------------------------------ |
@@ -49,7 +50,7 @@ Install from the root [package.json](../package.json). Only `service/` and `webv
 
 ## Project orchestration
 
-`service/src/project/tools.ts` defines the role-scoped panel tools (the panel's MCP-style interface); `service/src/project/manager.ts` implements dispatch and report delivery. Native Codex calls dynamic tools on app-server RPC. In Pi, `service/src/session/pi-panel-bridge.ts` registers tools in the child and calls `service/src/session/panel-http.ts` on loopback. Both reach the same project operations; this is not a public MCP listener.
+`service/src/project/tools.ts` defines the role-scoped panel tools (the panel's MCP-style interface); `service/src/project/manager.ts` implements dispatch and report delivery. Native Codex calls dynamic tools on app-server RPC. In Pi, `service/src/session/pi-extension.ts` builds as a standalone child extension. Its authenticated loopback connection to `service/src/session/panel-bridge.ts` receives versioned toolsets and checks permissions at each call. Foreground child cards follow native tool events; background lifecycle events trigger status refreshes, and connected completions carry bounded child output. Both reach the same project operations; this is not a public MCP listener.
 
 A lead starts a worker in a repo or reusable worktree. An isolated worker sees only its own task/report tools. `service/src/project/store.ts` owns project records; objective/issue TOML and Markdown notes are editable on disk. `service/src/project/report-journal.ts` persists worker reports and their delivery states. `service/src/project/lead-recovery.ts` coordinates lead network-outage recovery with that inbox; uncertain delivery does not authorize rerunning a worker's task.
 

@@ -24,14 +24,10 @@ import {
 } from "../../src/workspace/state";
 import type { PiAvailableModel, PromptEnvelope, SessionConfig } from "../../src/session/types";
 import * as codex from "../../src/session/codex";
-import * as acpReadiness from "../../src/session/acp-readiness";
+import * as acpReadiness from "../../src/session/acp/auth";
+import { ACP } from "../../src/session/acp/auth";
 import { LocalHost } from "../../src/session/host";
-import {
-  ACP,
-  NATIVE_CODEX,
-  QUOTA_AUTO_REFRESH_INTERVAL,
-  type QuotaState,
-} from "../../src/session/quota-schema";
+import { NATIVE_CODEX, QUOTA_AUTO_REFRESH_INTERVAL, type QuotaState } from "../../src/quota/schema";
 import { FakeSession } from "./fakes";
 import { historyMessage, userMessage } from "./helpers/history";
 import {
@@ -849,12 +845,11 @@ describe("server restart with projects", () => {
 
         const host = server["hostRegistry"].get("local") as LocalHost;
         host.createSession("quota-pi", { cwd: root, backend: "pi" });
-        const panel = host["panelHttp"]!;
+        const panel = host["panel"]!;
         const { baseUrl } = await panel.listen();
         const token = panel.registerSession({
           sessionKey: "quota-pi",
           getToolset: () => null,
-          onQuota: () => {},
         });
         const request = (endpoint: string, body?: unknown) =>
           fetch(`${baseUrl}/v1/sessions/quota-pi/${endpoint}`, {
@@ -864,30 +859,21 @@ describe("server restart with projects", () => {
             signal: controlAbort.signal,
           });
         const ready = async (quotaProviders: string[]) => {
-          const response = await request("ready", {
-            quotaProviders,
-            sessionProof: {
-              sessionId: null,
-              sessionFile: null,
-              cwd: root,
-              headerCwd: null,
-              entryCount: 0,
-              leafId: null,
-              anchorOnActiveBranch: false,
-              anchorExistsInFile: false,
+          return request("rpc", {
+            kind: "ready",
+            report: {
+              quotaProviders,
+              ownerToolNames: [],
+              requiredExtensionsRegistered: true,
+              subagentsSessionId: null,
             },
-            ownerToolNames: [],
-            requiredExtensionsRegistered: true,
-            subagentsRpcReady: false,
-            subagentsSessionId: null,
           });
-          expect(await response.json()).toEqual({ ok: true });
         };
-        if (order === "ready before control") await ready([provider]);
+        if (order === "ready before control") expect((await ready([provider])).status).toBe(400);
         expect(panel.quotaReader()).toBeUndefined();
-        let control = await request("control");
+        let control = await request("events");
         expect(control.status).toBe(200);
-        if (order !== "ready before control") {
+        {
           expect(panel.quotaReader()).toBeUndefined();
           if (order === "provider added after ready") {
             await ready([]);
@@ -911,7 +897,8 @@ describe("server restart with projects", () => {
           await control.body!.cancel();
           await until(() => latestQuota()?.refreshing === false, "failed Pi read completion");
           expect(piRow(latestQuota())?.reason).toBe("usage unavailable");
-          control = await request("control");
+          control = await request("events");
+          await ready([provider]);
           expect(control.status).toBe(200);
         }
         if (order === "shutdown with a queued provider expansion") {
@@ -928,9 +915,9 @@ describe("server restart with projects", () => {
         const decoder = new TextDecoder();
         const reader = (control.body as ReadableStream<Uint8Array>).getReader();
         const messages: Array<{
-          type: string;
+          kind: string;
           provider: string;
-          controlId: string;
+          id: string;
           force: boolean;
         }> = [];
         const reply = (async () => {
@@ -944,9 +931,11 @@ describe("server restart with projects", () => {
             for (const event of events) {
               if (!event.startsWith("data: ")) continue;
               const message = JSON.parse(event.slice(6)) as (typeof messages)[number];
+              if (message.kind !== "quota") continue;
               messages.push(message);
-              const response = await request("control-reply", {
-                controlId: message.controlId,
+              const response = await request("rpc", {
+                kind: "reply",
+                id: message.id,
                 result: {
                   provider: message.provider,
                   observedAt: Date.now(),
@@ -954,7 +943,7 @@ describe("server restart with projects", () => {
                   groups: [{ name: "Pi plan", windows: [{ label: "weekly", usedPct: 42 }] }],
                 },
               });
-              expect(await response.json()).toEqual({ ok: true });
+              expect(response.status).toBe(200);
             }
           }
         })();
@@ -975,7 +964,7 @@ describe("server restart with projects", () => {
           });
         }
         expect(messages).toHaveLength(1);
-        expect(messages[0]).toMatchObject({ type: "refresh_quota", provider, force: overlap });
+        expect(messages[0]).toMatchObject({ kind: "quota", provider, force: overlap });
         expect(piRow(cold)?.reason).toBe("waiting for Pi session");
         const recovered = latestQuota();
         expect(recovered?.rows).toEqual(

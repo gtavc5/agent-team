@@ -1,4 +1,4 @@
-// Browser wire contract mirrors service/src/session/quota-schema.ts. The
+// Browser and service share the quota wire contract. The
 // service's standalone Pi extension keeps its own runtime schema for jiti.
 export const QUOTA_STALE_AFTER = 15 * 60_000;
 

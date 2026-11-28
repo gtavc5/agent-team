@@ -7,6 +7,7 @@ import {
   PRIVATE_FILE_MODE,
 } from "../storage/layout";
 import { HistoryDb } from "./history-db";
+import { readJson as readStoredJson } from "../storage/atomic-write";
 import { Message, WorkspaceState } from "./workspace";
 import type { CommandInfo, StreamEvent } from "../session/types";
 
@@ -29,9 +30,8 @@ function writeJson(file: string, data: unknown, root: string): void {
 }
 
 function readJson<T>(file: string): T | null {
-  if (!fs.existsSync(file)) return null;
   try {
-    return JSON.parse(fs.readFileSync(file, "utf-8")) as T;
+    return readStoredJson<T>(file) ?? null;
   } catch {
     return null;
   }

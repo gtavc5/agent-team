@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { expect, vi } from "vitest";
 import type { SessionConfig, StreamEvent } from "../../src/session/types";
 import { PiSession } from "../../src/session/pi";
-import { PanelHttpServer } from "../../src/session/panel-http";
+import { PanelBridge } from "../../src/session/panel-bridge";
 import { ProjectManager, type ProjectHost } from "../../src/project/manager";
 import { ObjectiveStore } from "../../src/project/objectives";
 import { ProjectStore } from "../../src/project/store";
@@ -321,7 +321,7 @@ async function replayPi(
   const base = Date.parse(rec.header.recordedAt) - (rec.entries.at(-1)?.t ?? 0);
   if (vi.isFakeTimers()) vi.setSystemTime(base);
   const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "yaat-pi-snap-")));
-  const panel = new PanelHttpServer();
+  const panel = new PanelBridge();
   const stats = rec.entries
     .flatMap((entry) =>
       "frame" in entry
@@ -357,7 +357,7 @@ async function replayPi(
         const session = new PiSession(
           { ...config, agentId, piAgentDir: dir, uploadsDir },
           {
-            panelHttp: panel,
+            panel,
             recordUsage: this.workspaceUsageRecorder(config.workspaceId)?.recordUsage,
             rpcFactory: player.connect,
             readyTimeoutMs: 1500,
@@ -461,6 +461,7 @@ async function replayPi(
         }
       } else if ("sent" in entry) await player.expect(entry.sent as PiFrame);
       else if ("frame" in entry) player.play(piArtifacts(entry.frame, dir) as PiFrame);
+      else if ("panel" in entry) await player.panel(entry.panel);
       else if ("artifacts" in entry) {
         for (const [slot, records] of Object.entries(entry.artifacts)) {
           if (!/^\$child-\d+$/.test(slot) && slot !== "$async-status")
@@ -494,7 +495,7 @@ async function replayPi(
     };
   } finally {
     try {
-      await Promise.all(sessions.map((s) => s.dispose(1000)));
+      await Promise.all(sessions.map((s) => s.dispose()));
       await project?.close();
     } finally {
       player.close();

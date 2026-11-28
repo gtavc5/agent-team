@@ -74,18 +74,12 @@ import {
 } from "../storage/layout";
 import { DeployControl, DEPLOY_RETRY, type DeployTarget } from "./deploy-control";
 import { QuotaMonitor, type QuotaRefreshOptions } from "./quota";
-import { inspectAcpRuntime, ACP_PREPARE_STEP } from "../session/acp-readiness";
+import { ACP, inspectAcpRuntime, ACP_PREPARE_STEP } from "../session/acp/auth";
+import { quotaRoutes, type QuotaReader } from "./quota";
 import { CodexQuotaSource } from "./native-codex-quota";
-import { QuotaAdapterRegistry } from "../session/quota/registry";
-import { piAdapters } from "../session/quota/pi-adapters";
-import {
-  ACP,
-  NATIVE_CODEX,
-  providerId,
-  unavailable,
-  type PiQuotaReader,
-  type QuotaReadOptions,
-} from "../session/quota-schema";
+import { QuotaAdapterRegistry } from "../quota/registry";
+import { oauthAdapters } from "../quota/oauth";
+import { NATIVE_CODEX, providerId, unavailable, type QuotaReadOptions } from "../quota/schema";
 import { SystemMonitor } from "./system";
 import { serviceReport } from "../config/diagnostics";
 import { applyRuntimeEnvironment, RuntimeConfigError } from "../config/runtime";
@@ -97,7 +91,7 @@ const execFileAsync = promisify(execFile);
 const HEARTBEAT_INTERVAL_MS = 30_000;
 
 interface QuotaReadContext {
-  reader: PiQuotaReader | undefined;
+  reader: QuotaReader | undefined;
   acpReady: boolean;
 }
 
@@ -168,7 +162,7 @@ export class Server {
     new QuotaAdapterRegistry<QuotaReadContext>(
       [
         this.codexQuota,
-        ...piAdapters().ids.map((id) => ({
+        ...[ACP, ...oauthAdapters().map((a) => a.id)].map((id) => ({
           id,
           isConfigured: ({ reader, acpReady }: QuotaReadContext) =>
             (id !== ACP || acpReady) && !!reader?.configured.includes(id),
@@ -431,26 +425,17 @@ export class Server {
       : undefined;
   }
 
-  private piQuotaReader(): PiQuotaReader | undefined {
+  private piQuotaReader(): QuotaReader | undefined {
     const readers = this.hostRegistry
       .getAll()
       .flatMap((host) => host.quotaReader?.() ?? [])
       .sort((a, b) => b.configured.length - a.configured.length);
     if (readers.length <= 1) return readers[0];
-    const routes = new Map<string, PiQuotaReader>();
-    for (const reader of readers) {
-      for (const provider of reader.configured) {
-        if (!routes.has(provider)) routes.set(provider, reader);
-      }
-    }
-    return {
-      configured: [...routes.keys()],
-      read: (provider, options) => {
-        const reader = routes.get(provider);
-        if (!reader) return Promise.reject(new Error("Quota provider is not configured"));
-        return reader.read(provider, options);
-      },
-    };
+    return quotaRoutes(
+      readers,
+      (r) => r.configured,
+      (r, id, o) => r.read(id, o),
+    );
   }
 
   private getSystemStatus(): Record<string, unknown> {
@@ -1962,6 +1947,7 @@ export class Server {
     for (const t of this.retryTimers.values()) clearTimeout(t);
     if (this.statusTimer) clearInterval(this.statusTimer);
     if (this.branchTimer) clearInterval(this.branchTimer);
+    await this.git.pending; // git retains its Windows cwd until the scan process exits.
     if (this.archiveTimer) clearInterval(this.archiveTimer);
     for (const ws of this.workspaces.values()) {
       try {

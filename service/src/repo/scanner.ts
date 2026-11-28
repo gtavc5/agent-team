@@ -18,7 +18,7 @@ interface FolderState extends Pick<GitTarget, "git" | "pr"> {
 // turn ends, or once a minute. A pass still in flight skips the next tick
 // instead of piling up.
 export class GitScanner<T extends GitTarget> {
-  private scanning = false;
+  pending?: Promise<void>;
   private cache = new Map<string, FolderState>();
 
   constructor(
@@ -36,23 +36,22 @@ export class GitScanner<T extends GitTarget> {
     if (entry) entry.prFetchedAt = 0;
   }
 
-  async scan(): Promise<void> {
-    if (this.scanning) return;
-    this.scanning = true;
-    try {
-      const folders = new Map<string, T[]>();
-      for (const target of this.targets()) {
-        const group = folders.get(target.cwd);
-        if (group) group.push(target);
-        else folders.set(target.cwd, [target]);
-      }
-      for (const cwd of this.cache.keys()) {
-        if (!folders.has(cwd)) this.cache.delete(cwd);
-      }
-      await Promise.all([...folders].map(([cwd, targets]) => this.scanFolder(cwd, targets)));
-    } finally {
-      this.scanning = false;
+  scan(): Promise<void> {
+    return (this.pending ??= this.scanFolders().finally(() => {
+      this.pending = undefined;
+    }));
+  }
+  private async scanFolders() {
+    const folders = new Map<string, T[]>();
+    for (const target of this.targets()) {
+      const group = folders.get(target.cwd);
+      if (group) group.push(target);
+      else folders.set(target.cwd, [target]);
     }
+    for (const cwd of this.cache.keys()) {
+      if (!folders.has(cwd)) this.cache.delete(cwd);
+    }
+    await Promise.all([...folders].map(([cwd, targets]) => this.scanFolder(cwd, targets)));
   }
 
   private async scanFolder(cwd: string, targets: T[]): Promise<void> {
