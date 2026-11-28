@@ -5,8 +5,8 @@ import {
   type QuotaRow,
   type QuotaState,
   type QuotaSnapshot,
-} from "../session/quota-schema";
-import type { QuotaAdapterRegistry } from "../session/quota/registry";
+} from "../quota/schema";
+import type { QuotaAdapterRegistry } from "../quota/registry";
 
 const MAX_QUOTA_RETRIES = 2;
 export interface QuotaRefreshOptions {
@@ -51,7 +51,10 @@ export class QuotaMonitor<C> {
 
   constructor(
     private readonly changed: (state: QuotaState) => void,
-    private readonly registry: QuotaAdapterRegistry<C>,
+    private readonly registry: Pick<
+      QuotaAdapterRegistry<C>,
+      "ids" | "configured" | "unconfigured" | "read"
+    >,
     private readonly canRefresh = () => true,
   ) {
     for (const id of registry.ids) this.merge(unavailable(id, 0));

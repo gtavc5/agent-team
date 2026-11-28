@@ -1,12 +1,7 @@
 import { codexProcessEnv, readCodexRateLimits } from "../session/codex";
 import type { RateLimitSnapshot } from "../session/codex-rpc";
-import type { QuotaProviderAdapter } from "../session/quota/registry";
-import {
-  NATIVE_CODEX,
-  snapshotSchema,
-  unavailable,
-  type QuotaSnapshot,
-} from "../session/quota-schema";
+import type { QuotaProviderAdapter } from "../quota/registry";
+import { NATIVE_CODEX, snapshotSchema, unavailable, type QuotaSnapshot } from "../quota/schema";
 
 export function codexQuota(limits: RateLimitSnapshot | null, at = Date.now()): QuotaSnapshot {
   const windows = [limits?.primary, limits?.secondary].flatMap((w, i) => {
