@@ -36,8 +36,8 @@ it("loads server aggregates only after Usage opens from the sidebar", async () =
   const opener = button("Usage");
   opener.focus();
   click("Usage");
+  expect(await screen.findByText("92.31%")).toBeTruthy();
   const dialog = screen.getByRole("dialog", { name: "Usage dashboard" });
-  expect(await within(dialog).findByText("92.31%")).toBeTruthy();
   expect(within(dialog).getByText("2 sources unavailable or partially read")).toBeTruthy();
   expect(within(dialog).getByText("Source scan pending")).toBeTruthy();
   expect(lastQuery(request)).toEqual(baseQuery);

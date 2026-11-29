@@ -200,6 +200,23 @@ it("reads every history window, preserves the reconnect anchor and restores evic
       expect(pressureBody.length).toBeLessThan(budget);
       expect(Buffer.byteLength(pressureBody, "utf8")).toBeGreaterThan(budget);
       await openPressure();
+      // Scroll to the last line without unfolding one giant text layout.
+      await expect
+        .poll(() =>
+          output.evaluate((code) => {
+            const pre = code.closest("pre")!;
+            pre.scrollTop = pre.scrollHeight;
+            const tail = code.lastElementChild;
+            if (!tail || getComputedStyle(tail).contentVisibility !== "auto") return false;
+            const range = document.createRange();
+            range.selectNodeContents(tail);
+            const rects = range.getClientRects();
+            const last = rects.item(rects.length - 1);
+            const viewport = pre.getBoundingClientRect();
+            return !!last && last.top >= viewport.top && last.bottom <= viewport.bottom;
+          }),
+        )
+        .toBe(true);
       expect(detailRequests).toBe(1);
       await pressure
         .locator(".trace-collapse-footer")

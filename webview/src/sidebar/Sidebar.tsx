@@ -29,13 +29,46 @@ import { formatBytes, formatRelative } from "../format";
 import { RoleTag } from "../workspace/RoleTag";
 import { NameInput } from "../project/NameInput";
 import { ConfirmDialog } from "../workspace/dialogs";
+import { DialogFrame } from "../workspace/DialogFrame";
+import { LazyOverlay } from "../workspace/LazyOverlay";
 import { QuotaPanel } from "./QuotaPanel";
 import { SidebarDisclosure } from "./SidebarDisclosure";
 import { formatShortDateTime, quotaTone } from "./quota";
 import { attentionBreakdown, sessionAttention, summarizeAttention } from "./attention";
 import { usePush } from "./usePush";
 import { StreamSilence } from "./StreamSilence";
-import { UsageDashboard } from "../usage/UsageDashboard";
+const loadUsageDashboard = () =>
+  import("../usage/UsageDashboard").then((module) => ({ default: module.UsageDashboard }));
+
+export function UsageFallback({
+  onClose,
+  failed = false,
+  retry,
+}: {
+  onClose: () => void;
+  failed?: boolean;
+  retry?: () => void;
+}) {
+  return (
+    <DialogFrame title="Usage dashboard" className="usage-dialog" onClose={onClose}>
+      <div className="dialog-body usage-body" aria-busy={!failed}>
+        <p className="usage-notice" role={failed ? "alert" : "status"}>
+          {failed ? "Could not load usage. Check your connection and try again." : "Loading usage…"}
+        </p>
+      </div>
+      <div className="dialog-actions usage-actions">
+        {failed && (
+          <button type="button" className="btn-secondary" onClick={retry}>
+            Retry
+          </button>
+        )}
+        <button type="button" className="btn-secondary" onClick={onClose}>
+          Close
+        </button>
+      </div>
+    </DialogFrame>
+  );
+}
 
 interface ThemeController {
   get: () => "light" | "dark";
@@ -1060,7 +1093,14 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
         </SidebarDisclosure>
       )}
       {showUsage && (
-        <UsageDashboard workspaces={p.workspaces} onClose={() => setShowUsage(false)} />
+        <LazyOverlay
+          loader={loadUsageDashboard}
+          loading={<UsageFallback onClose={() => setShowUsage(false)} />}
+          error={(retry) => (
+            <UsageFallback onClose={() => setShowUsage(false)} failed retry={retry} />
+          )}
+          properties={{ workspaces: p.workspaces, onClose: () => setShowUsage(false) }}
+        />
       )}
       {deleting && (
         <ConfirmDialog

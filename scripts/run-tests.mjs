@@ -80,6 +80,7 @@ async function runRoot() {
         browserE2e([
           "demo-browser.test.ts",
           "journey-markdown-images.test.ts",
+          "journey-mermaid.test.ts",
           "journey-pilot-subagent.test.ts",
         ]);
       return timed("slow", () =>

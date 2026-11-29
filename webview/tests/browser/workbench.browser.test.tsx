@@ -141,6 +141,7 @@ it.each(viewports)(
     const boardRail = page.getByRole("button", { name: "Objectives of Workbench" });
     await boardRail.click();
     const board = page.getByRole("dialog", { name: "Workbench objectives" });
+    await expect.element(board.getByPlaceholder("Search objectives…")).toBeVisible();
     const search = box(board.getByPlaceholder("Search objectives…").element());
     const views = box(board.getByRole("group", { name: "View" }).element());
     if (width === 390) {
@@ -622,7 +623,11 @@ it(
   async () => {
     await themedViewport(390, 844, "light");
     const choices = new Map();
-    const source = fence("mermaid", "flowchart LR\nA[Start] --> B[Finish]");
+    const source = fence(
+      "mermaid",
+      "---\nconfig:\n  layout: elk\n---\nflowchart LR\nA[Start] --> B[Finish]",
+    );
+    const posted = vi.spyOn(Worker.prototype, "postMessage");
     const chat = (ids: string[], width = 350) => (
       <DiagramCacheScope workspaceId="w">
         <div style={{ width }}>
@@ -645,6 +650,7 @@ it(
     await expect.poll(() => previews().length).toBe(2);
     const markerIds = (preview: HTMLElement) =>
       [...preview.querySelectorAll("marker[id]")].map((el) => el.id);
+    expect(posted).toHaveBeenCalledWith(expect.objectContaining({ cmd: "layout" }));
     const first = markerIds(previews()[0]);
     expect(first.length).toBeGreaterThan(0);
     expect(markerIds(previews()[1]).filter((id) => first.includes(id))).toEqual([]);

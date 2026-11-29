@@ -26,9 +26,11 @@ export function ensureWebviewBuilt(force = false, quiet = false, outDir = WEB_DI
   if (!force && existsSync(index)) {
     const built = statSync(index).mtimeMs;
     if (
-      ["src", "index.html", "vite.config.ts"].every(
-        (file) => latestMtimeMs(join(REPO_ROOT, "webview", file)) <= built,
-      )
+      [
+        "src",
+        "index.html",
+        ...readdirSync(join(REPO_ROOT, "webview")).filter((name) => /^vite\..+\.ts$/.test(name)),
+      ].every((file) => latestMtimeMs(join(REPO_ROOT, "webview", file)) <= built)
     )
       return;
   }
@@ -48,7 +50,11 @@ export function ensureWebviewBuilt(force = false, quiet = false, outDir = WEB_DI
       "webview",
       ...(outDir === WEB_DIR ? [] : ["--", "--outDir", outDir]),
     ],
-    { cwd: REPO_ROOT, stdio: ["ignore", "pipe", "pipe"] },
+    {
+      cwd: REPO_ROOT,
+      env: { ...process.env, NODE_ENV: "production" },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
   );
   if (!quiet && output.length) process.stderr.write(output);
   if (!existsSync(index)) throw new Error(`Webview build did not produce ${index}`);

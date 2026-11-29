@@ -50,13 +50,15 @@ import {
 } from "./workspace/dialogs";
 import { ExtensionUi } from "./workspace/ExtensionUi";
 import { UiDialogModal } from "./workspace/UiDialogModal";
+import { useDialogKeys } from "./workspace/DialogFrame";
+import { LazyOverlay } from "./workspace/LazyOverlay";
 import { selectUiDialogs, uiDialogKey } from "./state/uiDialogs";
 import { Sidebar } from "./sidebar/Sidebar";
 import { summarizeAttention } from "./sidebar/attention";
 import { MobileMenuButton } from "./sidebar/MobileMenuButton";
 import { GitBar } from "./workspace/GitBar";
 import { ReportSwitch } from "./workspace/ReportSwitch";
-import { BoardPage, type SessionInfo } from "./project/BoardPage";
+import type { SessionInfo } from "./project/BoardPage";
 import { ColdHistoryHint, HistoryHint } from "./chat/HistoryHint";
 import { DiagramCacheScope } from "./chat/diagramCache";
 import { isLatestMessageVisible, shouldShowJumpToLatest } from "./chat/jumpLatest";
@@ -97,6 +99,62 @@ export {
 } from "./workspace/dialogs";
 export { UiDialogModal } from "./workspace/UiDialogModal";
 export { Sidebar } from "./sidebar/Sidebar";
+
+const loadBoardPage = () =>
+  import("./project/BoardPage").then((module) => ({ default: module.BoardPage }));
+
+export function BoardFallback({
+  projectName,
+  onClose,
+  failed = false,
+  retry,
+}: {
+  projectName: string;
+  onClose: () => void;
+  failed?: boolean;
+  retry?: () => void;
+}) {
+  const page = useRef<HTMLDivElement>(null);
+  useDialogKeys(page, { onEscape: onClose });
+  return (
+    <div className="board-overlay" onClick={onClose}>
+      <div
+        ref={page}
+        className="board-page"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`${projectName} objectives`}
+        tabIndex={-1}
+        onClick={(event) => event.stopPropagation()}
+      >
+        <header className="bp-head no-search">
+          <span className="bp-name">{projectName}</span>
+          <button
+            type="button"
+            className="side-panel-btn bp-close"
+            aria-label="Close"
+            data-dialog-focus
+            onClick={onClose}
+          >
+            <Icon name="close" />
+          </button>
+        </header>
+        <div className="bp-empty">
+          <p role={failed ? "alert" : "status"}>
+            {failed
+              ? "Could not load objectives. Check your connection and try again."
+              : "Loading objectives…"}
+          </p>
+          {failed && (
+            <button type="button" className="btn-secondary" onClick={retry}>
+              Retry
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 function compressToBlob(file: File, maxDim = 1600, quality = 0.85): Promise<Blob> {
   return new Promise((resolve, reject) => {
@@ -2590,25 +2648,36 @@ export function App() {
         )}
 
         {boardProject && (
-          <BoardPage
-            project={boardProject}
-            issues={issues[boardProject.id] ?? NO_ISSUES}
-            sessions={boardSessions}
-            onClose={closeBoard}
-            onOpenSession={openSessionFromBoard}
-            onAskLead={
-              boardProject.status !== "sealed" &&
-              (boardProject.leadWorkspaceId ?? boardProject.lead?.workspaceId) &&
-              workspaces.some(
-                (w) => w.id === (boardProject.leadWorkspaceId ?? boardProject.lead?.workspaceId),
-              )
-                ? askLead
-                : null
-            }
-            onRename={onRenameProject}
-            onArchive={boardProject.status === "sealed" ? undefined : onArchiveBoardProject}
-            onSeal={boardProject.status === "sealed" ? undefined : onSealBoardProject}
-            onDelete={onDeleteBoardProject}
+          <LazyOverlay
+            loader={loadBoardPage}
+            loading={<BoardFallback projectName={boardProject.name} onClose={closeBoard} />}
+            error={(retry) => (
+              <BoardFallback
+                projectName={boardProject.name}
+                onClose={closeBoard}
+                failed
+                retry={retry}
+              />
+            )}
+            properties={{
+              project: boardProject,
+              issues: issues[boardProject.id] ?? NO_ISSUES,
+              sessions: boardSessions,
+              onClose: closeBoard,
+              onOpenSession: openSessionFromBoard,
+              onAskLead:
+                boardProject.status !== "sealed" &&
+                (boardProject.leadWorkspaceId ?? boardProject.lead?.workspaceId) &&
+                workspaces.some(
+                  (w) => w.id === (boardProject.leadWorkspaceId ?? boardProject.lead?.workspaceId),
+                )
+                  ? askLead
+                  : null,
+              onRename: onRenameProject,
+              onArchive: boardProject.status === "sealed" ? undefined : onArchiveBoardProject,
+              onSeal: boardProject.status === "sealed" ? undefined : onSealBoardProject,
+              onDelete: onDeleteBoardProject,
+            }}
           />
         )}
 

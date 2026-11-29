@@ -363,6 +363,20 @@ describe("static files", () => {
     expect(zlib.gunzipSync((await authenticated(js, gzip)).body).toString()).toBe(rebuilt);
   });
 
+  it("serves content-hashed WASM with gzip and immutable caching", async () => {
+    const pathname = "/assets/graphviz-CU9tYWJjLm5wbg.wasm";
+    const bytes = Buffer.from([0, 97, 115, 109, 1, 0, 0, 0]);
+    fs.writeFileSync(path.join(web, pathname), bytes);
+    const response = await authenticated(pathname, { headers: { "Accept-Encoding": "gzip" } });
+    expect(response.headers).toMatchObject({
+      "content-type": "application/wasm",
+      "content-encoding": "gzip",
+      vary: "Accept-Encoding",
+      "cache-control": "public, max-age=31536000, immutable",
+    });
+    expect(zlib.gunzipSync(response.body)).toEqual(bytes);
+  });
+
   it("serves the SPA and hashes its build without leaving the web root", async () => {
     const root = await authenticated("/");
     expect(text(root)).toBe("<html>app</html>");

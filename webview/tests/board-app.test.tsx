@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { fireEvent, screen } from "@testing-library/react";
+import { act, fireEvent, screen } from "@testing-library/react";
 import type { Project } from "../src/state/useServer";
 import { issue, issueModule } from "./helpers/board";
 import { agent, message, newMessageFrame, objective } from "./helpers/fixtures";
@@ -36,7 +36,10 @@ const lead = {
 const textarea = () => document.querySelector("textarea") as HTMLTextAreaElement;
 const type = (text: string) => fireEvent.change(textarea(), { target: { value: text } });
 const openBoard = () =>
-  fireEvent.click(document.querySelector('.side-rail [aria-label^="Objectives of"]')!);
+  act(async () => {
+    fireEvent.click(document.querySelector('.side-rail [aria-label^="Objectives of"]')!);
+    await import("../src/project/BoardPage");
+  });
 const ask = () => {
   fireEvent.click(document.querySelector(".bp-card")!);
   fireEvent.click(document.querySelector(".bp-ask")!);
@@ -47,7 +50,7 @@ beforeEach(setupProjectApp);
 afterEach(resetProjectApp);
 
 describe("Ask the lead", () => {
-  it("appends to the right lead's draft from a worker without sending a turn", () => {
+  it("appends to the right lead's draft from a worker without sending a turn", async () => {
     const { sock } = boot([lead, worker], [project()], "lead");
     type("Half-written question");
     fireEvent.click(
@@ -55,7 +58,7 @@ describe("Ask the lead", () => {
     );
     frame();
     expect(textarea().value).toBe("");
-    openBoard();
+    await openBoard();
     ask();
     expect(document.querySelector(".panel-title")!.textContent).toMatch(/^clice · lead/);
     expect(textarea().value).toBe("Half-written question\nAbout core/modules: ");
@@ -63,9 +66,9 @@ describe("Ask the lead", () => {
     expect(document.activeElement).toBe(textarea());
   });
 
-  it("is not offered when the project has no lead", () => {
+  it("is not offered when the project has no lead", async () => {
     boot([worker], [project({ leadWorkspaceId: null })], "w1");
-    openBoard();
+    await openBoard();
     fireEvent.click(document.querySelector(".bp-card")!);
     expect(document.querySelector(".bp-ask")).toBeNull();
   });
@@ -76,11 +79,11 @@ describe("Issues from the server", () => {
     issueModule(id, { updatedAt: NOW, issues: [issue(issueId, { text })] });
   const rows = () => [...document.querySelectorAll(".bi-row .bp-id")].map((e) => e.textContent);
 
-  it("renders only the open project's issue frames and closes the board on deletion", () => {
+  it("renders only the open project's issue frames and closes the board on deletion", async () => {
     const { recv } = boot([lead, worker], [project()], "lead", {
       issues: { p1: [module("paths", "10-07#1", "Bad path")] },
     });
-    openBoard();
+    await openBoard();
     fireEvent.click(screen.getByRole("button", { name: /^Issues/ }));
     expect(rows()).toEqual(["10-07#1"]);
 
@@ -103,9 +106,9 @@ describe("Issues from the server", () => {
   });
 });
 
-it("requires confirmation to seal a project and then hides its write actions", () => {
+it("requires confirmation to seal a project and then hides its write actions", async () => {
   const { sock, recv } = boot([lead, worker], [project()], "w1");
-  openBoard();
+  await openBoard();
   const seal = () => sock.frames("seal_project");
   fireEvent.click(screen.getByRole("button", { name: "Seal project" }));
   expect(seal()).toEqual([]);
@@ -123,11 +126,11 @@ it("requires confirmation to seal a project and then hides its write actions", (
 });
 
 describe("the board over a session", () => {
-  it("leaves the session's new messages unread while it covers it", () => {
+  it("leaves the session's new messages unread while it covers it", async () => {
     vi.spyOn(document, "hasFocus").mockReturnValue(true);
     const { sock, recv } = boot([lead, worker], [project()], "lead");
     const marks = () => sock.frames("mark_seen");
-    openBoard();
+    await openBoard();
     sock.sent = [];
     recv(
       newMessageFrame("lead", message("n1", { agentId: "a-lead", content: "x", timestamp: NOW })),

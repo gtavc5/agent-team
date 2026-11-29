@@ -1,8 +1,10 @@
 import { configDefaults, defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
 
+import { elkWorkerAlias } from "./vite.elk";
+
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), elkWorkerAlias()],
   test: {
     environment: "jsdom",
     // Use jsdom storage, not Node's experimental global localStorage.
