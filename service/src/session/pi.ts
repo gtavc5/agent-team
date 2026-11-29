@@ -113,7 +113,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       },
       async (method, params) => {
         const engine = this.engine;
-        if (!engine) throw new Error("Panel stream unavailable");
+        if (!engine) throw new Error("Panel connection unavailable");
         return this.bridge.request(engine.key, { kind: "subagents", method, params });
       },
       restored?.asyncTasks,
@@ -249,7 +249,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       home?.resolvedPackages ??
       discoverLocalPiPackages(agentDir, c.piPackages, c.piExcludePackages);
     this.childRoot = c.piSubagentsRoot ?? packages.piSubagentsRoot;
-    const base = await this.bridge.listen();
+    const { port } = await this.bridge.listen();
     if (generation !== this.generation) throw new Error("Pi startup cancelled");
     const key = randomUUID();
     const reconcile = async () => {
@@ -281,7 +281,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         PI_CODING_AGENT_DIR: agentDir,
         YAAT_PANEL_KEY: key,
         YAAT_PANEL_TOKEN: token,
-        YAAT_PANEL_URL: base.baseUrl,
+        YAAT_PANEL_PORT: String(port),
         YAAT_PI_SUBAGENTS_ROOT: this.childRoot,
       });
       for (const name of Object.keys(env))

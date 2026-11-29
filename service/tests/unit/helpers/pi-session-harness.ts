@@ -67,29 +67,11 @@ export function piHarness(
       : piSpawnArg(opts, "--session-id", "");
     if (!restored) writeSession(sessionFile, sessionId, cfg.cwd, []);
 
-    const { headers, endpoint } = piPanelConnection(opts);
-    const life = new AbortController();
-    const bridgeReady = fetch(`${endpoint}/events`, { headers, signal: life.signal })
-      .then(async (response) => {
-        if (!response.ok) throw new Error(`bridge toolset fetch failed: ${response.status}`);
-        const stream = response.body!.getReader();
-        await stream.read(); // A real extension receives its initial toolset before sending ready.
-        cleanup.push(async () => {
-          life.abort();
-          await stream.cancel().catch(() => undefined);
-        });
-        return fetch(`${endpoint}/rpc`, {
-          method: "POST",
-          headers,
-          body: JSON.stringify({ kind: "ready", report: piReadyReport(sessionId) }),
-        });
-      })
-      .then(async (response) => {
-        if (!response.ok) throw new Error(`bridge ready failed: ${response.status}`);
-        await response.text();
-      });
-    void bridgeReady.catch(() => undefined);
-    cleanup.push(() => bridgeReady);
+    const peer = piPanelConnection(opts);
+    peer.read((frame) => {
+      if (frame.kind === "toolset") peer.send({ kind: "ready", report: piReadyReport(sessionId) });
+    });
+    cleanup.push(() => peer.close());
     const wire: Frame[] = [];
     const {
       stdin,

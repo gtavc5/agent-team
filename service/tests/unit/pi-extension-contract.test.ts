@@ -1,3 +1,6 @@
+import { once } from "node:events";
+import { createServer, type AddressInfo } from "node:net";
+import { PanelSocket, type ToHost } from "../../src/session/panel-socket";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { z } from "zod";
@@ -15,31 +18,23 @@ import type { Project } from "../../src/project/store";
 
 afterEach(() => {
   vi.unstubAllEnvs();
-  vi.unstubAllGlobals();
 });
-function fixture() {
+async function fixture(child?: "env" | "header") {
+  const frames: ToHost[] = [];
+  let peer!: PanelSocket;
+  const server = createServer((socket) => {
+    peer = new PanelSocket(socket);
+    peer.read<ToHost>((op) => frames.push(op));
+  });
+  await once(server.listen(0, "127.0.0.1"), "listening");
   for (const [key, value] of Object.entries({
-    YAAT_PANEL_URL: "http://127.0.0.1:1",
+    YAAT_PANEL_PORT: String((server.address() as AddressInfo).port),
     YAAT_PANEL_KEY: "test",
     YAAT_PANEL_TOKEN: "offline",
-    PI_SUBAGENT_CHILD: undefined,
+    PI_SUBAGENT_CHILD: child === "env" ? "1" : undefined,
     YAAT_PI_SUBAGENTS_ROOT: undefined,
   }))
     vi.stubEnv(key, value);
-  let stream!: ReadableStreamDefaultController<Uint8Array>;
-  const body = new ReadableStream<Uint8Array>({
-    start(c) {
-      stream = c;
-    },
-  });
-  const fetch = vi.fn((url: string) =>
-    Promise.resolve(
-      url.endsWith("/events")
-        ? new Response(body, { headers: { "x-yaat-panel-version": "1" } })
-        : Response.json({ ok: true }),
-    ),
-  );
-  vi.stubGlobal("fetch", fetch);
   const hooks = new Map<string, (e: object, ctx: object) => unknown>();
   const registered = new Map<string, { name: string; parameters: object }>();
   let active = ["read"];
@@ -54,28 +49,30 @@ function fixture() {
     },
     registerTool: (t: { name: string; parameters: object }) => registered.set(t.name, t),
   } as unknown as ExtensionAPI);
-  const sessionManager = { getSessionId: () => "session", getHeader: () => ({}) };
+  const sessionManager = {
+    getSessionId: () => "session",
+    getHeader: () => ({ parentSession: child === "header" ? "owner" : undefined }),
+  };
   const modelRegistry = { getProvider: () => undefined, getProviderAuthStatus: () => ({}) };
   const ctx = { sessionManager, modelRegistry };
   const run = (name: string, e = {}, context: object = ctx) => hooks.get(name)!(e, context);
-  run("session_start");
-  let ended = false;
-  const end = () => {
-    if (!ended) stream.close();
-    ended = true;
-  };
-  onTestFinished(() => {
-    end();
-    run("session_shutdown");
+  hooks.get("session_start")?.({}, ctx);
+  onTestFinished(async () => {
+    hooks.get("session_shutdown")?.({}, ctx);
+    peer?.close();
+    await once(server.close(), "close");
   });
+  if (!child)
+    await vi.waitFor(() =>
+      expect(frames[0]).toEqual({ kind: "auth", key: "test", token: "offline" }),
+    );
   return {
     run,
     registered,
-    fetch,
+    frames,
     active: () => active,
-    send: (f: unknown) =>
-      stream.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(f)}\n\n`)),
-    end,
+    send: (f: object) => peer.send(f),
+    end: () => peer.close(),
   };
 }
 const tools = (label: string): PanelToolset => ({
@@ -89,8 +86,8 @@ const tools = (label: string): PanelToolset => ({
     },
   ],
 });
-it("updates same-name schemas, ignores older versions, and revokes tools on disconnect without fetching per turn", async () => {
-  const h = fixture();
+it("updates same-name schemas, ignores older versions, and reactivates current tools only on reconnect", async () => {
+  const h = await fixture();
   h.send(panelToolset(1, tools("old")));
   await vi.waitFor(() => expect(h.active()).toContain("finish_task"));
   h.send(panelToolset(3, tools("new")));
@@ -98,12 +95,49 @@ it("updates same-name schemas, ignores older versions, and revokes tools on disc
   await vi.waitFor(() =>
     expect(JSON.stringify(h.registered.get("finish_task")?.parameters)).toContain('"new"'),
   );
-  expect(h.fetch.mock.calls.filter(([u]) => u.endsWith("/events"))).toHaveLength(1);
+  const attempts = () => h.frames.filter((f) => f.kind === "auth").length;
+  expect(attempts()).toBe(1);
   h.end();
   await vi.waitFor(() => expect(h.active()).toEqual(["read"]));
+  await vi.waitFor(() => expect(attempts()).toBe(2));
+  h.send(panelToolset(3, tools("new")));
+  await vi.waitFor(() => expect(h.active()).toContain("finish_task"));
+  h.send({ kind: "auth_error", code: "unauthorized" });
+  await vi.waitFor(() => expect(h.active()).toEqual(["read"]));
+  await new Promise((done) => setTimeout(done, 350));
+  expect(attempts()).toBe(2);
+});
+it.each(["env", "header"] as const)("never connects from a child marked by %s", async (child) => {
+  const connect = vi.spyOn(PanelSocket, "connect");
+  try {
+    await fixture(child);
+    expect(connect).not.toHaveBeenCalled();
+  } finally {
+    connect.mockRestore();
+  }
+});
+it("sends cancel for a running Pi tool and rejects pending calls on disconnect", async () => {
+  const h = await fixture();
+  h.send(panelToolset(1, tools("worker")));
+  await vi.waitFor(() => expect(h.active()).toContain("finish_task"));
+  const { execute } = h.registered.get("finish_task") as unknown as {
+    execute: (callId: string, params: object, signal?: AbortSignal) => Promise<unknown>;
+  };
+  const stop = new AbortController();
+  const stopped = expect(execute("a", {}, stop.signal)).rejects.toThrow();
+  const lost = expect(execute("b", {})).rejects.toThrow();
+  await vi.waitFor(() => expect(h.frames.filter((f) => f.kind === "call")).toHaveLength(2));
+  const first = h.frames.find((f) => f.kind === "call");
+  stop.abort();
+  await stopped;
+  await vi.waitFor(() =>
+    expect(h.frames).toContainEqual({ kind: "cancel", id: first?.kind === "call" && first.id }),
+  );
+  h.end();
+  await lost;
 });
 it("applies standalone instructions to native Pi and ACP without registering panel tools", async () => {
-  const h = fixture();
+  const h = await fixture();
   const set = standaloneToolset("Icelandic");
   h.send(panelToolset(1, set));
   const options = { selectedTools: ["read"], sections: {} as Record<string, string> };
@@ -132,8 +166,8 @@ it("applies standalone instructions to native Pi and ACP without registering pan
     ),
   ).toBeUndefined();
 });
-it("keeps signed paired context across a custom wake, consuming it exactly once", () => {
-  const h = fixture();
+it("keeps signed paired context across a custom wake, consuming it exactly once", async () => {
+  const h = await fixture();
   const text = encodePiPairedPrompt(
     { userText: "user", panelContext: "context", reportId: "r" },
     "offline",
@@ -151,8 +185,8 @@ it("keeps signed paired context across a custom wake, consuming it exactly once"
   });
   expect(before("user", "user")).toBeUndefined();
 });
-it("keeps native rate-limit evidence on its own failed response", () => {
-  const h = fixture();
+it("keeps native rate-limit evidence on its own failed response", async () => {
+  const h = await fixture();
   const at = Math.floor(Date.now() / 1000) + 300;
   const error = (errorMessage: string) =>
     (

@@ -1,17 +1,16 @@
 import { PassThrough, Writable, type WritableOptions } from "node:stream";
 import type { PanelReadyReport } from "../../../src/session/panel-bridge";
 import type { RpcSessionState as PiRpcSessionState } from "@earendil-works/pi-coding-agent";
+import { PanelSocket } from "../../../src/session/panel-socket";
 import type { PiRpcSpawnOptions } from "../../../src/session/pi-rpc";
 import { piReply } from "../../snap/pi-wire";
 
 export function piPanelConnection({ env }: PiRpcSpawnOptions) {
-  return {
-    headers: {
-      authorization: `Bearer ${env?.YAAT_PANEL_TOKEN ?? ""}`,
-      "content-type": "application/json",
-    },
-    endpoint: `${env?.YAAT_PANEL_URL ?? ""}/v1/sessions/${env?.YAAT_PANEL_KEY ?? ""}`,
-  };
+  return PanelSocket.connect(
+    Number(env!.YAAT_PANEL_PORT),
+    env!.YAAT_PANEL_KEY!,
+    env!.YAAT_PANEL_TOKEN!,
+  );
 }
 
 export function piReadyReport(sessionId: string): PanelReadyReport {

@@ -228,7 +228,7 @@ async function runDeterministicPiScenario() {
   const failures: unknown[] = [];
   let jobsChanged = 0;
   let muteJobsChanged = false;
-  let reconnect: (() => Promise<void>) | undefined;
+  let disconnect: (() => void) | undefined;
   const captureDir = process.env.PI_CAPTURE_SCENARIO;
   const capturePanel = (entry: object) => {
     if (captureDir)
@@ -344,7 +344,7 @@ async function runDeterministicPiScenario() {
       expect(config.backend).toBe("pi");
       return create.call(this, id, { ...config, ...isolate });
     });
-    // Observe the actual authenticated stream and RPC operations; keep the extension real.
+    // Observe the authenticated socket and RPC operations; keep the extension real.
     // eslint-disable-next-line @typescript-eslint/unbound-method
     const listen = PanelBridge.prototype.listen;
     vi.spyOn(PanelBridge.prototype, "listen").mockImplementation(async function (
@@ -362,12 +362,13 @@ async function runDeterministicPiScenario() {
     ) {
       return register.call(this, {
         ...options,
-        onOp(op) {
+        onOp: (op) => {
           if (op.kind === "jobs_changed") {
             capturePanel(op);
             jobsChanged++;
             if (muteJobsChanged && op.completion) {
-              reconnect = options.onReconnect;
+              const peer = this["routes"].get(options.sessionKey)?.peer;
+              disconnect = () => peer?.close();
               return;
             }
           }
@@ -696,8 +697,9 @@ async function runDeterministicPiScenario() {
               timeout: 15000,
             });
             await vi.waitFor(
-              async () => {
-                await reconnect?.();
+              () => {
+                disconnect?.();
+                disconnect = undefined;
                 expect(childDone(offset, a.taskId) && childDone(offset, b.taskId)).toBe(true);
               },
               { timeout: 15000, interval: 150 },

@@ -1,5 +1,6 @@
 // Snap fixtures: scripted Codex and Pi tapes replayed
 // through the real session and workspace.
+import { EventEmitter, once } from "node:events";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
@@ -10,7 +11,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { expect, vi } from "vitest";
 import type { SessionConfig, StreamEvent } from "../../src/session/types";
 import { PiSession } from "../../src/session/pi";
-import { PanelBridge } from "../../src/session/panel-bridge";
+import { PanelBridge, type PanelSessionRegistration } from "../../src/session/panel-bridge";
 import { ProjectManager, type ProjectHost } from "../../src/project/manager";
 import { ObjectiveStore } from "../../src/project/objectives";
 import { ProjectStore } from "../../src/project/store";
@@ -309,7 +310,19 @@ async function replayPi(
   const base = Date.parse(rec.header.recordedAt) - (rec.entries.at(-1)?.t ?? 0);
   if (vi.isFakeTimers()) vi.setSystemTime(base);
   const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "yaat-pi-snap-")));
-  const panel = new PanelBridge();
+  // Notifications have no wire acknowledgement. Advance the tape when the real handler finishes.
+  const handled = new EventEmitter();
+  const panel = new (class extends PanelBridge {
+    override registerSession(options: PanelSessionRegistration) {
+      return super.registerSession({
+        ...options,
+        onOp: async (op) => {
+          await options.onOp?.(op);
+          handled.emit(op.kind);
+        },
+      });
+    }
+  })();
   const stats = rec.entries
     .flatMap((entry) => ("frame" in entry ? [entry.frame as PiFrame] : []))
     .find((frame) => frame.command === "get_session_stats");
@@ -439,8 +452,11 @@ async function replayPi(
         }
       } else if ("sent" in entry) await player.expect(entry.sent as PiFrame);
       else if ("frame" in entry) player.play(piArtifacts(entry.frame, dir) as PiFrame);
-      else if ("panel" in entry) await player.panel(entry.panel);
-      else if ("artifacts" in entry) {
+      else if ("panel" in entry) {
+        const done = once(handled, "jobs_changed", { signal: AbortSignal.timeout(1500) });
+        player.panel(entry.panel);
+        await done;
+      } else if ("artifacts" in entry) {
         for (const [slot, records] of Object.entries(entry.artifacts)) {
           if (!/^\$child-\d+$/.test(slot) && slot !== "$async-status")
             throw new Error("Unknown artifact slot");
@@ -458,7 +474,7 @@ async function replayPi(
       else throw new Error("Unsupported Pi tape entry");
       await flush();
     }
-    await player.finish();
+    player.finish();
     await Promise.all(running);
     project?.verify();
     return {

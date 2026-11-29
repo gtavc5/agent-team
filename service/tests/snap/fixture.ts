@@ -83,7 +83,7 @@ export interface Fixture {
   // limit is recorded without spending the account's.
   api?: "usage-limit";
   steps: Step[];
-  // Runs real project tools over Panel HTTP at the tape's tool anchors.
+  // Runs real project tools over panel RPC at the tape's tool anchors.
   piProject?: true;
   verify?: (replay: Replay) => void;
 }

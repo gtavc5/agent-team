@@ -90,7 +90,7 @@ it.skipIf(!process.env.CI && !localPiBinary)(
         return {dispose() {}};
       };`,
       );
-      const { baseUrl } = await bridge.listen();
+      const { port } = await bridge.listen();
       const completion = vi.fn();
       const handler = vi.fn(({ text }: Record<string, unknown>) => Promise.resolve(String(text)));
       const token = bridge.registerSession({
@@ -138,7 +138,7 @@ it.skipIf(!process.env.CI && !localPiBinary)(
           XDG_CONFIG_HOME: dir,
           PI_CODING_AGENT_DIR: dir,
           PI_OFFLINE: "1",
-          YAAT_PANEL_URL: baseUrl,
+          YAAT_PANEL_PORT: String(port),
           YAAT_PANEL_KEY: "staged",
           YAAT_PANEL_TOKEN: token,
           YAAT_PI_SUBAGENTS_ROOT: dir,

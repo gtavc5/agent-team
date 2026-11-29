@@ -59,10 +59,10 @@ export type PanelEvent =
 type Call = { kind: "call"; name: string; params: unknown; callId: string };
 export type PanelOp =
   | PanelEvent
-  | Call
+  | (Call & { id: string })
   | { kind: "ready"; report: PanelReadyReport }
   | { kind: "reply"; id: string; result: unknown; error?: string }
-  | { kind: "steer"; until: number };
+  | { kind: "steer"; id: string; until: number };
 export type PanelRequest =
   | { kind: "quota"; provider: string; force: boolean }
   | { kind: "subagents"; method: string; params?: unknown };

@@ -1,5 +1,6 @@
 // Stand in for the native executable, not the YAAT session, storage or panel bridge.
 import { readFileSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 
@@ -45,18 +46,11 @@ const state = () => ({
 });
 const print = (frame) => process.stdout.write(`${JSON.stringify(frame)}\n`);
 
-const panel = `${env.YAAT_PANEL_URL}/v1/sessions/${encodeURIComponent(env.YAAT_PANEL_KEY)}`;
-const headers = {
-  authorization: `Bearer ${env.YAAT_PANEL_TOKEN}`,
-  "content-type": "application/json",
-};
-const life = new AbortController();
-const stream = await fetch(`${panel}/events`, { headers, signal: life.signal });
-if (!stream.ok) throw Error(`Panel events: ${stream.status}`);
-const ready = await fetch(`${panel}/rpc`, {
-  method: "POST",
-  headers,
-  body: JSON.stringify({
+const panel = createConnection({ host: "127.0.0.1", port: Number(env.YAAT_PANEL_PORT) });
+const send = (frame) => panel.write(JSON.stringify(frame) + "\n");
+createInterface({ input: panel }).on("line", (line) => {
+  if (JSON.parse(line).kind !== "toolset") return;
+  send({
     kind: "ready",
     report: {
       ownerToolNames: [],
@@ -64,9 +58,9 @@ const ready = await fetch(`${panel}/rpc`, {
       requiredExtensionsRegistered: false,
       subagentsSessionId: null,
     },
-  }),
+  });
 });
-if (!ready.ok) throw new Error(`Panel ready: ${ready.status} ${await ready.text()}`);
+send({ kind: "auth", key: env.YAAT_PANEL_KEY, token: env.YAAT_PANEL_TOKEN });
 
 const responses = {
   get_state: state,
@@ -122,4 +116,4 @@ for await (const line of createInterface({ input: process.stdin })) {
   reply(recordedReply(type));
   for (const frame of frames) print(frame);
 }
-life.abort();
+panel.destroy();

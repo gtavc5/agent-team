@@ -227,7 +227,7 @@ it("sends, streams, cancels, switches sessions, resyncs and stops through the Hu
           expect(
             player!.sent.filter(({ type }) => type === "prompt").map(({ message }) => message),
           ).toEqual([prompt(0), prompt(1)]);
-          await player!.finish();
+          player!.finish();
           const settled = state();
           app.unmount();
           app = render(<App />);
@@ -242,7 +242,7 @@ it("sends, streams, cancels, switches sessions, resyncs and stops through the Hu
           await expect
             .poll(() => app.container.querySelector(".messages")?.textContent, { interval: 10 })
             .toContain("interrupted");
-          await player!.finish();
+          player!.finish();
         } finally {
           app.unmount();
           localStorage.clear();

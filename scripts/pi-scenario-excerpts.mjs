@@ -90,8 +90,8 @@ export function moreExcerpts(sessions, snap) {
   // against a fresh Project; no captured filesystem or journal is installed.
   const panel = tape(
     "panel-tools-roundtrip",
-    "Recorded Panel calls persist Notes, Board and Journal effects through HTTP.",
-    "three pi-deterministic E2E turn excerpts; real Panel HTTP handlers at tool anchors",
+    "Recorded Panel calls persist Notes, Board and Journal effects through panel RPC.",
+    "three pi-deterministic E2E turn excerpts; real Panel handlers at tool anchors",
   );
   for (const [prompt, tool, callId, expected] of [
     [

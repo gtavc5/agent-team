@@ -1,8 +1,9 @@
 import { ChildProcess } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { PassThrough, Readable, Writable } from "node:stream";
-import { createInterface } from "node:readline";
+import { PassThrough, Writable } from "node:stream";
+import { piPanelConnection } from "../unit/helpers/pi-wire-harness";
+import type { ToPi, PanelSocket } from "../../src/session/panel-socket";
 import { expect } from "vitest";
 import { PiRpcClient, type PiRpcSpawnOptions } from "../../src/session/pi-rpc";
 import type { PanelReadyReport } from "../../src/session/panel-bridge";
@@ -19,19 +20,15 @@ export class PiRpcPlayer {
   private readonly awaiting = new Map<string, string>();
   private readonly anchors = new Map<string, PiFrame>();
   private readonly streams: PassThrough[] = [];
-  private readonly ready: Promise<unknown>[] = [];
-  private readonly life = new AbortController();
-  private route?: { url: string; token: string };
+  private peer?: PanelSocket;
   private stdout?: PassThrough;
   private exit?: (code: number) => void;
   private promptCount = 0;
   private input?: PiFrame;
   private snapshot?: unknown;
-  private streamError?: unknown;
-  async panel(frame: Extract<Entry, { panel: unknown }>["panel"]) {
-    if (frame.kind !== "status") return this.post(frame);
-    this.snapshot = frame.result;
-    return this.post({ kind: "jobs_changed" });
+  panel(frame: Extract<Entry, { panel: unknown }>["panel"]) {
+    if (frame.kind === "status") this.snapshot = frame.result;
+    this.peer!.send(frame.kind === "status" ? { kind: "jobs_changed" } : frame);
   }
   image?: Buffer;
 
@@ -62,44 +59,23 @@ export class PiRpcPlayer {
         JSON.stringify({ type: "session", version: 3, id: sessionId, cwd: opts.cwd }) + "\n",
       );
     this.connections.push({ restored: Boolean(saved) });
-    this.route = {
-      url: `${opts.env!.YAAT_PANEL_URL}/v1/sessions/${encodeURIComponent(opts.env!.YAAT_PANEL_KEY!)}`,
-      token: opts.env!.YAAT_PANEL_TOKEN!,
-    };
+    const peer = (this.peer = piPanelConnection(opts));
     const ready: PanelReadyReport = {
       quotaProviders: [],
       ownerToolNames: [],
       requiredExtensionsRegistered: true,
       subagentsSessionId: sessionId,
     };
-    const bridge = fetch(`${this.route.url}/events`, {
-      headers: { authorization: `Bearer ${this.route.token}` },
-      signal: this.life.signal,
-    }).then(async (res) => {
-      expect(res.status).toBe(200);
-      const lines = createInterface({
-        input: Readable.fromWeb(res.body! as Parameters<typeof Readable.fromWeb>[0]),
-      });
-      const iterator = lines[Symbol.asyncIterator]();
-      const initial = await iterator.next();
-      const { tools } = JSON.parse(String(initial.value).slice(6)) as { tools: { name: string }[] };
-      void (async () => {
-        for await (const line of iterator) {
-          if (!line.startsWith("data: ")) continue;
-          const op = JSON.parse(line.slice(6)) as { kind: string; method?: string; id: string };
-          if (op.kind === "subagents" && op.method === "status")
-            await this.post({ kind: "reply", id: op.id, result: this.snapshot ?? null });
-        }
-      })().catch((error: unknown) => {
-        if (!this.life.signal.aborted) this.streamError = error;
-      });
-      return this.post({
-        kind: "ready",
-        report: { ...ready, ownerToolNames: tools.map((t) => t.name) },
-      });
+    peer.read<ToPi>((op) => {
+      if (op.kind === "toolset")
+        peer.send({
+          kind: "ready",
+          report: { ...ready, ownerToolNames: op.tools.map((t) => t.name) },
+        });
+      else if (op.kind === "call_reply") peer.resolve(op);
+      else if (op.kind === "subagents" && op.method === "status")
+        peer.send({ kind: "reply", id: op.id, result: this.snapshot ?? null });
     });
-    void bridge.catch(() => undefined);
-    this.ready.push(bridge);
     const stdout = new PassThrough();
     this.stdout = stdout;
     this.streams.push(stdout);
@@ -151,18 +127,6 @@ export class PiRpcPlayer {
       message: { role: "user", content: String(command.message) },
     };
     fs.appendFileSync(this.sessionFile, JSON.stringify(entry) + "\n");
-  }
-
-  private async post(body: { kind: string; [key: string]: unknown }): Promise<unknown> {
-    const { url, token } = this.route!;
-    const response = await fetch(`${url}/rpc`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(1500),
-    });
-    expect(response.status, `Panel RPC ${body.kind}`).toBe(200);
-    return response.json();
   }
 
   async expect(expected: PiFrame): Promise<void> {
@@ -218,8 +182,8 @@ export class PiRpcPlayer {
 
   async panelCall(callId: string): Promise<void> {
     const call = this.anchors.get(callId);
-    expect(call, "open Pi tool call before Panel HTTP dispatch").toBeDefined();
-    const { text, isError } = (await this.post({
+    expect(call, "open Pi tool call before Panel RPC dispatch").toBeDefined();
+    const { text, isError } = (await this.peer!.request({
       kind: "call",
       name: call!.toolName,
       params: call!.args,
@@ -249,15 +213,13 @@ export class PiRpcPlayer {
     ).toEqual([]);
   }
 
-  async finish(): Promise<void> {
-    await Promise.all(this.ready);
-    if (this.streamError) throw new Error("Pi replay stream failed", { cause: this.streamError });
+  finish(): void {
     this.finishWrites();
     expect([...this.awaiting.keys()], "unanswered Pi requests").toEqual([]);
   }
 
   close(): void {
-    this.life.abort();
+    this.peer?.close();
     for (const stream of this.streams) stream.destroy();
   }
 }

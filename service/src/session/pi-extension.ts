@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { createInterface } from "node:readline";
-import { Readable } from "node:stream";
+import { once } from "node:events";
+import { PanelSocket, type ToPi } from "./panel-socket";
 import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { oauthAdapters, type OAuthQuotaContext } from "../quota/oauth";
@@ -16,7 +16,6 @@ import * as recovery from "./pi-recovery";
 type QuotaContext = OAuthQuotaContext &
   Parameters<typeof provider.antigravityAdapter.isConfigured>[0];
 type Tool = Parameters<ExtensionAPI["registerTool"]>[0];
-type Frame = Wire.PanelToolsetFrame | (Wire.PanelRequest & { id: string });
 const bus = "subagents:rpc:v1";
 const resetLabel = ({ resetsAt }: QuotaWindow) =>
   resetsAt ? ` (resets ${new Date(resetsAt).toISOString()})` : "";
@@ -42,26 +41,16 @@ export default function piExtension(pi: ExtensionAPI) {
   });
   const env = process.env;
   const token = env.YAAT_PANEL_TOKEN;
-  const base = `${env.YAAT_PANEL_URL}/v1/sessions/${encodeURIComponent(env.YAAT_PANEL_KEY ?? "")}`;
+  const port = Number(env.YAAT_PANEL_PORT),
+    key = env.YAAT_PANEL_KEY;
+  let peer: PanelSocket | undefined;
   const life = new AbortController();
   const signal = life.signal;
   let started = false;
-  const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
-  const local = { headers, signal, redirect: "error" as const };
-  async function post<T = unknown>(
-    op: Wire.PanelOp,
-    cancel = AbortSignal.timeout(5000),
-  ): Promise<T> {
-    const response = await fetch(`${base}/rpc`, {
-      ...local,
-      method: "POST",
-      body: JSON.stringify(op),
-      signal: AbortSignal.any([signal, cancel]),
-    });
-    if (!response.ok) throw new Error(`Panel RPC: HTTP ${response.status}`);
-    return response.json() as Promise<T>;
-  }
-  const note = (op: Wire.PanelOp, cancel?: AbortSignal) => post(op, cancel).catch(() => undefined);
+  signal.addEventListener("abort", () => peer?.close(), { once: true });
+  const note = (op: Wire.PanelEvent) => {
+    if (peer && !peer.signal.aborted) peer.send(op);
+  };
   pi.registerCommand("quota", {
     description: "Show account quota across configured providers",
     handler: async (_args, ctx) => {
@@ -78,7 +67,7 @@ export default function piExtension(pi: ExtensionAPI) {
       ctx.ui.notify(lines.join("\n"));
     },
   });
-  if (!env.YAAT_PANEL_URL || !env.YAAT_PANEL_KEY || !token || env.PI_SUBAGENT_CHILD) return;
+  if (!port || !key || !token || env.PI_SUBAGENT_CHILD) return;
   let toolset: Wire.PanelToolsetFrame | undefined;
   let connected = false;
   const owned = new Map<string, string>();
@@ -95,7 +84,11 @@ export default function piExtension(pi: ExtensionAPI) {
       if (owned.get(name) === signature || (!owned.has(name) && existing.has(name))) continue;
       const execute: Tool["execute"] = async (callId, params: unknown, cancel = signal) => {
         const op = { kind: "call" as const, name, params, callId };
-        const { text, isError } = await post<{ text: string; isError: boolean }>(op, cancel);
+        if (!connected || !peer) throw new Error("Panel connection unavailable");
+        const { text, isError } = (await peer.request(op, cancel)) as {
+          text: string;
+          isError: boolean;
+        };
         if (isError) throw new Error(text);
         return { content: [{ type: "text", text }], details: {} };
       };
@@ -121,16 +114,20 @@ export default function piExtension(pi: ExtensionAPI) {
       off();
     }
   }
-  async function answer(f: Wire.PanelRequest & { id: string }, ctx: ExtensionContext) {
+  async function answer(
+    socket: PanelSocket,
+    f: Wire.PanelRequest & { id: string },
+    ctx: ExtensionContext,
+  ) {
     const reply = { kind: "reply" as const, id: f.id };
     try {
       const result =
         f.kind === "quota"
-          ? await registry.read(f.provider, quota(ctx), signal, f)
+          ? await registry.read(f.provider, quota(ctx), socket.signal, f)
           : await subagents(f.method, f.params);
-      await note({ ...reply, result });
+      if (!socket.signal.aborted) socket.send({ ...reply, result });
     } catch (error) {
-      await note({ ...reply, result: null, error: String(error) });
+      if (!socket.signal.aborted) socket.send({ ...reply, error: String(error).slice(0, 1024) });
     }
   }
   async function start(ctx: ExtensionContext) {
@@ -155,25 +152,26 @@ export default function piExtension(pi: ExtensionAPI) {
     };
     while (!signal.aborted) {
       try {
-        const response = await fetch(`${base}/events`, local);
-        if (response.status === 401) return life.abort();
-        if (response.headers.get("x-yaat-panel-version") !== "1" || !response.body)
-          throw new Error("Invalid panel stream");
-        const input = Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0]);
-        for await (const line of createInterface({ input })) {
-          if (!line.startsWith("data: ")) continue;
-          const frame = JSON.parse(line.slice(6)) as Frame;
+        const socket = (peer = PanelSocket.connect(port, key!, token!));
+        socket.read<ToPi>((frame) => {
+          if (frame.kind === "auth_error") return life.abort();
+          if (!connected && frame.kind !== "toolset") return socket.close();
           if (frame.kind === "toolset") {
             apply(frame);
             pi.setActiveTools(select(pi.getActiveTools()));
             connected = true;
             report.ownerToolNames = names();
-            await post({ kind: "ready", report });
-          } else void answer(frame, ctx);
-        }
+            socket.send({ kind: "ready", report });
+          } else if (frame.kind === "call_reply") socket.resolve(frame);
+          else if (frame.kind === "quota" || frame.kind === "subagents")
+            void answer(socket, frame, ctx);
+        });
+        await once(socket.socket, "close");
       } catch {
         /* Reconnect and receive a fresh snapshot. */
       }
+      peer?.close();
+      peer = undefined;
       connected = false;
       pi.setActiveTools(select(pi.getActiveTools(), false));
       await delay(250, undefined, { signal }).catch(() => undefined);
@@ -254,6 +252,7 @@ export default function piExtension(pi: ExtensionAPI) {
     if (!started || !ctx.model || ctx.signal?.aborted || event.outcome !== "completed") return;
     if (event.context.pendingMessages.length || !provider.allowsBoundarySteer(ctx.model.provider))
       return;
-    await note({ kind: "steer", until: Date.now() + 2000 }, signal);
+    // Pi must stay at the turn boundary until the host finishes claiming the input.
+    await peer?.request({ kind: "steer", until: Date.now() + 2000 }).catch(() => undefined);
   });
 }
