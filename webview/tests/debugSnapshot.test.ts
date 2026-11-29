@@ -1,4 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
+import activeTurn from "./fixtures/debug-active-turn.html?raw";
+import queuedTurn from "./fixtures/debug-queued-turn.html?raw";
 import { collectSnapshot, uploadSnapshot } from "../src/dev/debugSnapshot";
 
 afterEach(() => {
@@ -14,18 +16,7 @@ it("retains the active turn past trailing messages and bounds the captured histo
       <span class="event-chip chip-tool">Tool${i + 1}</span>
     </div></div>`,
   ).join("");
-  document.body.innerHTML = `
-    <div class="messages">
-      <div id="old" class="message message-agent">OLD_TRANSCRIPT</div>
-      <div id="live" class="message message-agent"><div class="message-body">
-        <div class="message-header"><span class="streaming-dot"></span></div>
-        <div class="step-group open"><div class="events-list">${tools}</div></div>
-      </div></div>
-      <div class="message message-user message-queued">OLDER_QUEUE_ENTRY</div>
-      <div class="system-message">System notice</div>
-      <div class="message message-user message-queued">Recent queue entry</div>
-      <div class="message message-user message-queued">Latest queue entry</div>
-    </div>`;
+  document.body.innerHTML = queuedTurn.replace("TOOL_CHIPS", tools);
   const snapshot = collectSnapshot();
   expect(snapshot.activeTurn).toMatchObject({ id: "live", trailingSiblings: 4 });
   const step = snapshot.activeTurn?.stepGroup;
@@ -40,29 +31,7 @@ it("retains the active turn past trailing messages and bounds the captured histo
 });
 
 it("removes tool, panel action and subagent payloads from the serialized snapshot, not the DOM", () => {
-  document.body.innerHTML = `
-    <div class="messages"><div id="live" class="message message-agent"><div class="message-body">
-      <div class="message-header"><span class="streaming-dot"></span></div>
-      <div class="step-group open"><div class="events-list">
-        <div class="event-tool_use">
-          <div class="event-row"><span class="event-chip chip-tool">Read</span></div>
-          <div class="event-summary-line">PRIVATE_TOOL_SUMMARY</div>
-          <div class="event-content">PRIVATE_TOOL_INPUT</div>
-          <div class="event-result">PRIVATE_TOOL_OUTPUT</div>
-        </div>
-      </div></div>
-      <div class="banner-action"><div class="banner-text">
-        <span class="banner-label">Message</span><span class="action-target">worker</span>
-        <div class="banner-first-line">PRIVATE_ACTION_INPUT</div>
-        <div class="action-result">PRIVATE_ACTION_OUTPUT</div>
-      </div></div>
-      <div class="subagent-prompt">PRIVATE_PROMPT</div>
-      <div class="subagent-summary">PRIVATE_SUMMARY</div>
-      <div class="subagent-events">
-        <div class="event-content">PRIVATE_EVENT</div><div class="banner-text">PRIVATE_BANNER</div>
-      </div>
-      <script>/* PRIVATE_SCRIPT */</script>
-    </div></div></div>`;
+  document.body.innerHTML = activeTurn;
   const snapshot = collectSnapshot();
   expect(snapshot.activeTurn?.stepGroup?.toolChips).toMatchObject([{ label: "Read" }]);
   expect(snapshot.html).toContain('class="action-target">worker');

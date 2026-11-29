@@ -1,0 +1,68 @@
+[
+  {
+    "id": "foundation/identity",
+    "title": "Declaration identity",
+    "priority": "high",
+    "tasks": [
+      {
+        "id": "t1",
+        "text": "entity hash",
+        "state": "done"
+      },
+      {
+        "id": "t2",
+        "text": "content closure",
+        "state": "doing",
+        "session": "w1"
+      },
+      {
+        "id": "t3",
+        "text": "old USR path",
+        "state": "dropped"
+      }
+    ],
+    "decisions": [
+      {
+        "id": "d1",
+        "question": "hash width?",
+        "outcome": "64 bits"
+      }
+    ],
+    "sessions": ["w1"],
+    "context": "Half of the **index** uses it."
+  },
+  {
+    "id": "index/name-ranges",
+    "title": "Multi-token name ranges",
+    "dependsOn": ["foundation/identity"],
+    "decisions": [
+      {
+        "id": "d1",
+        "question": "store ranges or recompute?"
+      }
+    ]
+  },
+  {
+    "id": "cli/refactor",
+    "title": "Rename across the project",
+    "dependsOn": ["index/name-ranges", "foundation/identity", "cli/edits"]
+  },
+  {
+    "id": "infra/lto",
+    "title": "LTO build",
+    "status": "later",
+    "priority": "low",
+    "reason": "after the toolchain bump"
+  },
+  {
+    "id": "infra/codec",
+    "title": "Drop codec",
+    "status": "dropped",
+    "reason": "not worth it"
+  },
+  {
+    "id": "foundation/paths",
+    "title": "Canonical paths",
+    "status": "done"
+  }
+]

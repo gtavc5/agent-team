@@ -5,55 +5,9 @@ import type {
   UsageOverview,
 } from "../../shared/usage";
 
-export const overview: UsageOverview = {
-  count: 2,
-  input: 4,
-  cacheRead: 96,
-  cacheWrite: 4,
-  output: 6,
-  promptBearing: 2,
-  eligible: 2,
-  at96: 1,
-  unpriced: 1,
-  costs: { reported: null, "api-equivalent": 0.125, "channel-estimate": null },
-  availableUnits: ["inference", "turn"],
-  trend: [
-    {
-      day: "2026-06-01",
-      input: 4,
-      cacheRead: 0,
-      cacheWrite: 0,
-      output: 2,
-      prompt: 4,
-      models: [{ model: null, tokens: 6 }],
-      other: 0,
-    },
-    {
-      day: "2026-06-03",
-      input: 0,
-      cacheRead: 96,
-      cacheWrite: 4,
-      output: 4,
-      prompt: 100,
-      models: [{ model: "example-model", tokens: 104 }],
-      other: 0,
-    },
-  ],
-  ranking: [
-    { model: "example-model", tokens: 104, calls: 1, cacheRead: 96, prompt: 100 },
-    { model: null, tokens: 6, calls: 1, cacheRead: 0, prompt: 4 },
-  ],
-  sessionRanking: [
-    {
-      workspaceId: "ws-123456789",
-      workspaceName: "Design workspace",
-      tokens: 104,
-      calls: 1,
-      cacheRead: 96,
-      prompt: 100,
-    },
-  ],
-};
+import overviewData from "./fixtures/usage-overview.json";
+
+export const overview: UsageOverview = { ...overviewData, availableUnits: ["inference", "turn"] };
 export const observation = {
   id: "inference-receipt",
   source: "pi",

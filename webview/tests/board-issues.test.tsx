@@ -3,6 +3,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, fireEvent, within, screen } from "@testing-library/react";
 import { MdBlock } from "../src/chat/markdown";
+import issueFixture from "./fixtures/board-issues.json";
 import type { IssueModules } from "../src/state/useServer";
 import { boardProject, issue, issueModule as mod, renderBoard } from "./helpers/board";
 import { objective as o } from "./helpers/fixtures";
@@ -16,52 +17,19 @@ const project = boardProject([
   o("index/hosts", { title: "Hosts" }),
 ]);
 
-const issues: IssueModules = [
-  mod("02-hosting", {
-    title: "宿主选择与依赖图（hosting.cpp、dependency_graph.cpp）",
-    issues: [
-      issue("10-07#5", {
-        state: "accepted",
-        text: "One include tree per host.",
-        objectives: ["index/hosts"],
-      }),
-    ],
-    groups: [
-      {
-        id: "chain",
-        title: "Host chains",
-        notes: "Startup scan mixes configurations.\n\nRe-run on a75797dc.",
-        objectives: ["index/hosts"],
-        issues: [
-          issue("09-23#12", {
-            evidence: "R",
-            tags: ["部分"],
-            text: "Header picks a.cpp as its host.\n\nwhere: `dependency_graph.cpp:175`",
-            written: Date.now() - 2 * 86_400_000,
-            commit: "a75797dc1",
-          }),
-          issue("h3r2#1", {
-            state: "decision",
-            evidence: "H",
-            text: "Edges lost when b.cpp comes first.",
-          }),
-        ],
-      },
-    ],
-  }),
-  mod("14-features", {
-    title: "Features (src/feature)",
-    objectives: ["service/release-fixes"],
-    issues: [
-      issue("10-06#1", {
-        evidence: "V",
-        tags: ["崩溃"],
-        text: "CUDA from the Ubuntu packages: every .cu is wrong.",
-      }),
-    ],
-  }),
-  { id: "03-paths", error: "Unexpected character at row 2" },
-];
+const issues = (issueFixture as IssueModules).map((module) => {
+  if (!("groups" in module)) return module;
+  // Fixture timestamps are relative day offsets so age labels age with the test.
+  const groups = module.groups.map((group) => ({
+    ...group,
+    issues: group.issues.map((entry) =>
+      entry.written === undefined
+        ? entry
+        : { ...entry, written: Date.now() + entry.written * 86_400_000 },
+    ),
+  }));
+  return { ...module, groups };
+});
 
 const rows = () => [...document.querySelectorAll(".bi-row .bp-id")].map((e) => e.textContent);
 const toIssues = () => fireEvent.click(screen.getByRole("button", { name: /^Issues/ }));

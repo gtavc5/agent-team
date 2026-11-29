@@ -3,10 +3,16 @@ import { act, render, fireEvent } from "@testing-library/react";
 import { EventItem, BannerItem } from "../src/chat/messages";
 import { Sidebar, SidebarProps, SystemStatusPanel } from "../src/sidebar/Sidebar";
 import { ConfirmDialog } from "../src/workspace/dialogs";
-import type { Message, StreamEvent, Workspace, SystemStatus } from "../src/state/useServer";
+import type { Message, StreamEvent, Workspace } from "../src/state/useServer";
 import { formatPiToolUse } from "../../service/src/session/pi-tool-format";
 import { applyEventsToMessage } from "../src/state/stream";
-import { agent as makeAgent, message, workspace } from "./helpers/fixtures";
+import {
+  agent as makeAgent,
+  message,
+  quotaReading,
+  systemStatusFixture as systemStatus,
+  workspace,
+} from "./helpers/fixtures";
 import { sidebarProps, stubHealth } from "./helpers/sidebar";
 import { advanceTime, event as ev, messageView } from "./helpers/appTestKit";
 
@@ -184,17 +190,6 @@ describe("streaming turn footer", () => {
 });
 
 const SIDEBAR_NOW = 1_800_000_000_000;
-const systemStatus = {
-  osName: "macOS",
-  osArch: "arm64",
-  cpuModel: "Test CPU",
-  cpuCores: 8,
-  cpuUsage: 10,
-  memUsed: 1,
-  memTotal: 4,
-  uptime: 1,
-  hostname: "test",
-} satisfies SystemStatus;
 const sidebarWorkspace = (id: string, fields: Partial<Workspace> = {}) =>
   workspace(id, {
     git: null,
@@ -342,6 +337,8 @@ describe("live thinking", () => {
   const viewLive = (fields: Partial<Message>) => viewMessage(live(fields));
   const viewAtStart = (liveThinking: string) =>
     viewLive({ liveThinking, liveThinkingSince: 10_000 });
+  const thought = (content: string, startedAt = Date.now()) =>
+    ev("thinking_delta", { startedAt, content });
 
   it("turns the same empty thinking box into an expandable trace when text arrives", () => {
     vi.setSystemTime(10_000);
@@ -369,28 +366,24 @@ describe("live thinking", () => {
     "keeps the first-thinking box across the closing flush (open: %s)",
     (open) => {
       const { container, rerender } = render(viewLive({}));
-      let msg = applyEventsToMessage(live(), [
-        ev("thinking_delta", { startedAt: Date.now(), content: "Reasoned." }),
-      ]);
+      let msg = applyEventsToMessage(live(), [thought("Reasoned.")]);
+      const advance = (event: StreamEvent) => {
+        msg = applyEventsToMessage(msg, [event]);
+        rerender(viewMessage(msg));
+      };
       rerender(viewMessage(msg));
       const box = container.querySelector(".step-group")!;
       const toggle = box.querySelector("button")!;
       if (open) fireEvent.click(toggle);
 
-      msg = applyEventsToMessage(msg, [
-        ev("thinking_delta", { durationMs: 6_000, thinkingFollows: true }),
-      ]);
-      rerender(viewMessage(msg));
+      advance(ev("thinking_delta", { durationMs: 6_000, thinkingFollows: true }));
       expect(container.querySelector(".step-group")).toBe(box);
       expect(box.querySelector("button")).toBe(toggle);
       expect(toggle.getAttribute("aria-expanded")).toBe(String(open));
       expect(box.querySelector(".chip-live, .step-summary")).toBeNull();
       expect(box.querySelector(".live-thinking")?.textContent).toBe(open ? "Reasoned." : undefined);
       expect(container.querySelector(".turn-footer")).toBeNull();
-      msg = applyEventsToMessage(msg, [
-        ev("thinking", { content: "Reasoned.", durationMs: 6_000 }),
-      ]);
-      rerender(viewMessage(msg));
+      advance(ev("thinking", { content: "Reasoned.", durationMs: 6_000 }));
       expect(container.querySelector(".step-group")).toBe(box);
       expect(toggle.getAttribute("aria-expanded")).toBe(String(open));
       expect(box.querySelector(".step-summary")!.textContent).toBe("1 thinking");
@@ -399,9 +392,7 @@ describe("live thinking", () => {
   );
 
   it("drops the open draft when a duration-only close has no persisted thinking", () => {
-    const initial = applyEventsToMessage(live(), [
-      ev("thinking_delta", { startedAt: Date.now(), content: "Discarded draft." }),
-    ]);
+    const initial = applyEventsToMessage(live(), [thought("Discarded draft.")]);
     const { container, rerender } = render(viewMessage(initial));
     fireEvent.click(container.querySelector(".step-header")!);
     expect(container.querySelector(".live-thinking")?.textContent).toBe("Discarded draft.");
@@ -445,7 +436,7 @@ describe("live thinking", () => {
         contentOffset: 0,
       }),
       ev("tool_result", { toolUseId: "t1", content: "ok" }),
-      ev("thinking_delta", { startedAt: 26_000, content: "Weighing options." }),
+      thought("Weighing options.", 26_000),
     ]);
     const snapshot = live({ events: streamed.events, liveThinkingSince: 26_000 });
     const a = render(viewMessage(streamed));
@@ -454,13 +445,7 @@ describe("live thinking", () => {
     expect(header(a.container)).toContain("Thinking · 4s");
     expect(header(b.container)).toBe(header(a.container));
     expect(b.container.querySelector(".turn-footer")).toBeNull();
-    b.rerender(
-      viewMessage(
-        applyEventsToMessage(snapshot, [
-          ev("thinking_delta", { startedAt: 26_000, content: "Next check." }),
-        ]),
-      ),
-    );
+    b.rerender(viewMessage(applyEventsToMessage(snapshot, [thought("Next check.", 26_000)])));
     a.unmount();
     fireEvent.click(b.getByRole("button", { name: "Expand steps" }));
     expect(b.getByText("Next check.")).toBeTruthy();
@@ -472,21 +457,7 @@ describe("Sidebar disclosure accessibility", () => {
 
   it("keeps collapsed debug, resource and quota content inert until its own trigger opens it", async () => {
     stubHealth();
-    const props = sidebarFixture({
-      systemStatus,
-      quota: {
-        refreshing: false,
-        rows: [
-          {
-            provider: "openai-codex",
-            name: "Codex",
-            availability: "available",
-            observedAt: SIDEBAR_NOW,
-            windows: [{ label: "5h", usedPct: 40 }],
-          },
-        ],
-      },
-    });
+    const props = sidebarFixture({ systemStatus, quota: quotaReading(SIDEBAR_NOW) });
     const { container, getByRole } = render(<Sidebar {...props} />);
     await act(async () => {});
     const debug = container.querySelector<HTMLElement>(".sidebar-debug-strip")!;

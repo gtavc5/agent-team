@@ -2,44 +2,14 @@ import { describe, it, expect, vi } from "vitest";
 import { fireEvent, within } from "@testing-library/react";
 import type { SessionInfo } from "../src/project/BoardPage";
 import { layout } from "../src/project/board";
+import data from "./fixtures/board-objectives.json";
 import type { Objective } from "../src/state/useServer";
 import { boardProject, renderBoard } from "./helpers/board";
 import { objective as o, project as makeProject } from "./helpers/fixtures";
 
 // A slice of a real board: prerequisites across areas, work in progress,
 // things put off and dropped, open and settled decisions.
-const objectives: Objective[] = [
-  o("foundation/identity", {
-    title: "Declaration identity",
-    priority: "high",
-    tasks: [
-      { id: "t1", text: "entity hash", state: "done" },
-      { id: "t2", text: "content closure", state: "doing", session: "w1" },
-      { id: "t3", text: "old USR path", state: "dropped" },
-    ],
-    decisions: [{ id: "d1", question: "hash width?", outcome: "64 bits" }],
-    sessions: ["w1"],
-    context: "Half of the **index** uses it.",
-  }),
-  o("index/name-ranges", {
-    title: "Multi-token name ranges",
-    dependsOn: ["foundation/identity"],
-    decisions: [{ id: "d1", question: "store ranges or recompute?" }],
-  }),
-  o("cli/refactor", {
-    title: "Rename across the project",
-    dependsOn: ["index/name-ranges", "foundation/identity", "cli/edits"],
-  }),
-  o("infra/lto", {
-    title: "LTO build",
-    status: "later",
-    priority: "low",
-    reason: "after the toolchain bump",
-  }),
-  o("infra/codec", { title: "Drop codec", status: "dropped", reason: "not worth it" }),
-  o("foundation/paths", { title: "Canonical paths", status: "done" }),
-];
-
+const objectives = data.map(({ id, ...fields }) => o(id, fields as Partial<Objective>));
 const project = boardProject([
   ...objectives,
   { id: "infra/broken", error: "Unexpected character at row 2" },

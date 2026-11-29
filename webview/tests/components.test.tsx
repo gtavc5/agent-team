@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from "vitest";
+import { afterEach, describe, it, expect, vi } from "vitest";
 import { act, render, fireEvent, within } from "@testing-library/react";
 import { SubAgentItem } from "../src/App";
 import type { StreamEvent, Message } from "../src/state/useServer";
@@ -21,6 +21,10 @@ const sa = (over: Partial<NonNullable<TestTrace[number]["subagent"]>> = {}) => (
 });
 
 describe("SubAgentItem", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
   it("does not copy a positional action's expanded state to an earlier trace page", () => {
     const events = ["Earlier", "Latest"].map((name) => ({
       kind: "tool_use",
@@ -65,98 +69,89 @@ describe("SubAgentItem", () => {
   it("ignores a timed-out Pi trace and keeps Retry scoped to its open card", () => {
     stubAppSocket();
     vi.useFakeTimers();
-    try {
-      const ev = sa({ status: "completed" });
-      const { view, sock } = mountStateApp(initFrame([workspace("w")]));
-      receive(sock, messagePage("w", [message("reply", { events: [ev] })]));
-      const click = (name: string | RegExp) => fireEvent.click(view.getByRole("button", { name }));
-      const request = () =>
-        sock
-          .frames()
-          .reverse()
-          .find((frame) => frame.type === "load_subagent_trace")!.requestId as number;
-      const reply = (id: number, ...events: StreamEvent[]) =>
-        receive(sock, readTracePage(id, events, "task-1", {}));
-      const result = (id: number, content: string) =>
-        reply(id, sa({ events: [event("text", { content })] }));
-      click(/Expand subagent/);
-      const retired = request();
-      advanceTime(5000);
-      expect(view.getByText("Trace request timed out.")).toBeTruthy();
-      click("Retry");
-      expect(view.getByText("Loading trace…")).toBeTruthy();
-      expect(request()).not.toBe(retired);
-      result(retired, "Late trace");
-      expect(view.queryByText("Late trace")).toBeNull();
-      reply(request());
-      expect(view.getByText("Trace is unavailable.")).toBeTruthy();
-      click("Retry");
-      result(request(), "Recovered trace");
-      expect(view.getByText("Recovered trace")).toBeTruthy();
-      act(() => sock.drop());
-      expect(view.getByText("Offline. Waiting to reconnect…")).toBeTruthy();
-    } finally {
-      vi.useRealTimers();
-      vi.unstubAllGlobals();
-    }
+    const ev = sa({ status: "completed" });
+    const { view, sock } = mountStateApp(initFrame([workspace("w")]));
+    receive(sock, messagePage("w", [message("reply", { events: [ev] })]));
+    const click = (name: string | RegExp) => fireEvent.click(view.getByRole("button", { name }));
+    const request = () =>
+      sock
+        .frames()
+        .reverse()
+        .find((frame) => frame.type === "load_subagent_trace")!.requestId as number;
+    const reply = (id: number, ...events: StreamEvent[]) =>
+      receive(sock, readTracePage(id, events, "task-1", {}));
+    const result = (id: number, content: string) =>
+      reply(id, sa({ events: [event("text", { content })] }));
+    click(/Expand subagent/);
+    const retired = request();
+    advanceTime(5000);
+    expect(view.getByText("Trace request timed out.")).toBeTruthy();
+    click("Retry");
+    expect(view.getByText("Loading trace…")).toBeTruthy();
+    expect(request()).not.toBe(retired);
+    result(retired, "Late trace");
+    expect(view.queryByText("Late trace")).toBeNull();
+    reply(request());
+    expect(view.getByText("Trace is unavailable.")).toBeTruthy();
+    click("Retry");
+    result(request(), "Recovered trace");
+    expect(view.getByText("Recovered trace")).toBeTruthy();
+    act(() => sock.drop());
+    expect(view.getByText("Offline. Waiting to reconnect…")).toBeTruthy();
   });
 
   it("keeps inner and outer refresh results at their distinct trace paths", () => {
     vi.useFakeTimers();
-    try {
-      const ev = sa({ status: "completed" });
-      const pending: { path: string[]; answer: (events: StreamEvent[]) => void }[] = [];
-      const scope: NonNullable<React.ContextType<typeof SubagentTraceContext>> = {
-        workspaceId: "ws",
-        epoch: 1,
-        requestPage: ({ taskId }, window, receive) => {
-          pending.push({
-            path: [...(window.path ?? [])],
-            answer: (events) => receive(readTracePage(1, events, taskId, window)),
-          });
-          return () => {};
-        },
-      };
-      const view = (revision: number) => (
-        <SubagentTraceContext value={scope}>
-          <SubAgentItem
-            ev={{ ...ev, subagent: { ...ev.subagent, transcriptRevision: revision } }}
-            messageId="reply"
-          />
-        </SubagentTraceContext>
-      );
-      const trace = (n: number) => [
-        sa({
-          events: [
-            event("text", { content: `Outer ${n}` }),
-            sa({
-              taskId: "inner",
-              description: "Inner",
-              events: [event("text", { content: `Inner ${n}` })],
-            }),
-          ],
-        }),
-      ];
-      const dom = render(view(1));
-      fireEvent.click(dom.getByRole("button", { name: /Expand subagent: explore/ }));
-      act(() => pending[0].answer(trace(1)));
-      const toggle = dom.getByRole("button", { name: "Expand subagent: Inner" });
-      const card = within(toggle.closest<HTMLElement>(".subagent-item")!);
-      fireEvent.click(toggle);
-      expect(pending.map(({ path }) => path)).toEqual([[], ["inner"]]);
-      act(() => pending[1].answer(trace(1)));
-      expect(card.getByText("Inner 1")).toBeTruthy();
-      dom.rerender(view(2));
-      advanceTime(400);
-      const refreshes = pending.slice(2).sort((a, b) => b.path.length - a.path.length);
-      expect(refreshes.map(({ path }) => path)).toEqual([["inner"], []]);
-      act(() => refreshes.forEach(({ answer }) => answer(trace(2))));
-      expect(card.getByText("Inner 2")).toBeTruthy();
-      expect(card.queryByText("Outer 2")).toBeNull();
-      expect(dom.getByText("Outer 2")).toBeTruthy();
-    } finally {
-      vi.useRealTimers();
-    }
+    const ev = sa({ status: "completed" });
+    const pending: { path: string[]; answer: (events: StreamEvent[]) => void }[] = [];
+    const scope: NonNullable<React.ContextType<typeof SubagentTraceContext>> = {
+      workspaceId: "ws",
+      epoch: 1,
+      requestPage: ({ taskId }, window, receive) => {
+        pending.push({
+          path: [...(window.path ?? [])],
+          answer: (events) => receive(readTracePage(1, events, taskId, window)),
+        });
+        return () => {};
+      },
+    };
+    const view = (revision: number) => (
+      <SubagentTraceContext value={scope}>
+        <SubAgentItem
+          ev={{ ...ev, subagent: { ...ev.subagent, transcriptRevision: revision } }}
+          messageId="reply"
+        />
+      </SubagentTraceContext>
+    );
+    const trace = (n: number) => [
+      sa({
+        events: [
+          event("text", { content: `Outer ${n}` }),
+          sa({
+            taskId: "inner",
+            description: "Inner",
+            events: [event("text", { content: `Inner ${n}` })],
+          }),
+        ],
+      }),
+    ];
+    const dom = render(view(1));
+    fireEvent.click(dom.getByRole("button", { name: /Expand subagent: explore/ }));
+    act(() => pending[0].answer(trace(1)));
+    const toggle = dom.getByRole("button", { name: "Expand subagent: Inner" });
+    const card = within(toggle.closest<HTMLElement>(".subagent-item")!);
+    fireEvent.click(toggle);
+    expect(pending.map(({ path }) => path)).toEqual([[], ["inner"]]);
+    act(() => pending[1].answer(trace(1)));
+    expect(card.getByText("Inner 1")).toBeTruthy();
+    dom.rerender(view(2));
+    advanceTime(400);
+    const refreshes = pending.slice(2).sort((a, b) => b.path.length - a.path.length);
+    expect(refreshes.map(({ path }) => path)).toEqual([["inner"], []]);
+    act(() => refreshes.forEach(({ answer }) => answer(trace(2))));
+    expect(card.getByText("Inner 2")).toBeTruthy();
+    expect(card.queryByText("Outer 2")).toBeNull();
+    expect(dom.getByText("Outer 2")).toBeTruthy();
   });
 
   it.each([undefined, false] as const)(
@@ -241,8 +236,9 @@ describe("MessageItem", () => {
 });
 
 describe("CreateWorkspaceDialog", () => {
-  function setup() {
-    const view = renderCreateDialog();
+  afterEach(() => vi.useRealTimers());
+  function setup(props?: Parameters<typeof renderCreateDialog>[0]) {
+    const view = renderCreateDialog(props);
     const pathInput = view.getByPlaceholderText("~/workspace/...") as HTMLInputElement;
     const typePath = (value: string) => fireEvent.change(pathInput, { target: { value } });
     return { ...view, pathInput, typePath };
@@ -267,39 +263,34 @@ describe("CreateWorkspaceDialog", () => {
   });
 
   it("names the project a folder outside every project starts, and only that", () => {
-    const { getByPlaceholderText, queryByLabelText, getByLabelText, getByText, onCreate } =
-      renderCreateDialog({ projectFolders: ["/repo/clice", "/wt/clice-x"] });
-    const pathInput = getByPlaceholderText("~/workspace/...");
+    const view = setup({ projectFolders: ["/repo/clice", "/wt/clice-x"] });
     for (const known of ["/repo/clice", "/repo/clice/src/", "/wt/clice-x"]) {
-      fireEvent.change(pathInput, { target: { value: known } });
-      expect(queryByLabelText("Project")).toBeNull();
+      view.typePath(known);
+      expect(view.queryByLabelText("Project")).toBeNull();
     }
-    fireEvent.change(pathInput, { target: { value: "/repo/clice2" } });
-    expect((getByLabelText("Project") as HTMLInputElement).placeholder).toBe("clice2");
-    fireEvent.change(getByLabelText("Project"), { target: { value: " Clice Two " } });
-    fireEvent.click(getByText("Create session"));
-    expect(onCreate).toHaveBeenCalledWith("clice2", "/repo/clice2", "local", "Clice Two");
+    view.typePath("/repo/clice2");
+    const project = view.getByLabelText("Project") as HTMLInputElement;
+    expect(project.placeholder).toBe("clice2");
+    fireEvent.change(project, { target: { value: " Clice Two " } });
+    fireEvent.click(view.getByText("Create session"));
+    expect(view.onCreate).toHaveBeenCalledWith("clice2", "/repo/clice2", "local", "Clice Two");
   });
 
   it.each([false, true])(
     "closes suggestions only if focus stays away (quick refocus: %s)",
     (quick) => {
       vi.useFakeTimers();
-      try {
-        const { pathInput, baseElement } = withSuggestions();
-        const suggestions = () => baseElement.querySelector(".dir-suggest");
-        expect(suggestions()).not.toBeNull();
-        fireEvent.blur(pathInput);
-        if (quick) fireEvent.focus(pathInput); // Tapping a suggestion cancels the pending close.
-        advanceTime(quick ? 300 : 200);
-        if (!quick) {
-          expect(suggestions()).toBeNull();
-          fireEvent.focus(pathInput);
-        }
-        expect(suggestions()).not.toBeNull();
-      } finally {
-        vi.useRealTimers();
+      const { pathInput, baseElement } = withSuggestions();
+      const suggestions = () => baseElement.querySelector(".dir-suggest");
+      expect(suggestions()).not.toBeNull();
+      fireEvent.blur(pathInput);
+      if (quick) fireEvent.focus(pathInput); // Tapping a suggestion cancels the pending close.
+      advanceTime(quick ? 300 : 200);
+      if (!quick) {
+        expect(suggestions()).toBeNull();
+        fireEvent.focus(pathInput);
       }
+      expect(suggestions()).not.toBeNull();
     },
   );
 });
@@ -356,49 +347,36 @@ describe("MessageItem delivery state", () => {
     expect(queryByRole("status")).toBeNull();
   });
 
-  it("cancels directly when the composer is empty", () => {
+  it.each(["direct", "dismiss", "confirm then steer"])("settles queue removal via %s", (action) => {
     const onCancelQueued = vi.fn();
-    const { getByRole, queryByRole } = render(
-      viewMessage(queuedMsg, { onCancelQueued, composerHasDraft: () => false }),
-    );
-    fireEvent.click(getByRole("button", { name: "Remove from queue" }));
-    expect(onCancelQueued).toHaveBeenCalledExactlyOnceWith(queuedMsg);
-    expect(queryByRole("button", { name: /replace composer draft/ })).toBeNull();
-  });
-
-  it("aborts a draft conflict by button or Escape without cancelling", () => {
-    const onCancelQueued = vi.fn();
-    const { getByRole, queryByRole } = render(
-      viewMessage(queuedMsg, { onCancelQueued, composerHasDraft: () => true }),
-    );
-    const open = () => fireEvent.click(getByRole("button", { name: "Remove from queue" }));
-    for (const abort of [
-      () =>
-        fireEvent.click(getByRole("button", { name: "Keep queued message and composer draft" })),
-      () => fireEvent.keyDown(document.querySelector(".queued-badge")!, { key: "Escape" }),
-    ]) {
-      open();
-      abort();
-      expect(onCancelQueued).not.toHaveBeenCalled();
-      expect(queryByRole("button", { name: /replace composer draft/ })).toBeNull();
-    }
-  });
-
-  it("confirms a draft conflict, and dismisses it if the message starts steering", () => {
-    const onCancelQueued = vi.fn();
-    const props = { onCancelQueued, composerHasDraft: () => true };
+    const props = { onCancelQueued, composerHasDraft: () => action !== "direct" };
     const { getByRole, queryByRole, rerender } = render(viewMessage(queuedMsg, props));
-    fireEvent.click(getByRole("button", { name: "Remove from queue" }));
-    fireEvent.click(getByRole("button", { name: /replace composer draft/ }));
+    const remove = "Remove from queue";
+    const conflict = /replace composer draft/;
+    const click = (name: string | RegExp) => fireEvent.click(getByRole("button", { name }));
+    click(remove);
+    const closed = () => expect(queryByRole("button", { name: conflict })).toBeNull();
+    const preserved = () => {
+      expect(onCancelQueued).not.toHaveBeenCalled();
+      closed();
+    };
+    if (action === "dismiss") {
+      click("Keep queued message and composer draft");
+      preserved();
+      click(remove);
+      fireEvent.keyDown(document.querySelector(".queued-badge")!, { key: "Escape" });
+      preserved();
+      return;
+    }
+    if (action === "confirm then steer") click(conflict);
     expect(onCancelQueued).toHaveBeenCalledExactlyOnceWith(queuedMsg);
-
+    if (action === "direct") return void closed();
     onCancelQueued.mockClear();
     rerender(viewMessage(queuedMsg, props));
-    fireEvent.click(getByRole("button", { name: "Remove from queue" }));
+    click(remove);
     rerender(viewMessage({ ...queuedMsg, steering: true }, props));
-    expect(queryByRole("button", { name: /replace composer draft/ })).toBeNull();
-    expect(queryByRole("button", { name: "Remove from queue" })).toBeNull();
-    expect(onCancelQueued).not.toHaveBeenCalled();
+    expect(queryByRole("button", { name: remove })).toBeNull();
+    preserved();
   });
 
   it("offers no cancel for a message handed to the running turn", () => {

@@ -4,6 +4,7 @@ import type {
   Objective,
   Project,
   StreamEvent,
+  SystemStatus,
   Workspace,
 } from "../../src/state/useServer";
 
@@ -32,6 +33,31 @@ export function workspace(id: string, fields: Partial<Workspace> = {}): Workspac
     ...fields,
   };
 }
+
+export const systemStatusFixture: SystemStatus = {
+  osName: "macOS",
+  osArch: "arm64",
+  cpuModel: "Test CPU",
+  cpuCores: 8,
+  cpuUsage: 10,
+  memUsed: 1,
+  memTotal: 4,
+  uptime: 1,
+  hostname: "test",
+};
+
+export const quotaReading = (now: number) => ({
+  refreshing: false,
+  rows: [
+    {
+      provider: "openai-codex",
+      name: "Codex",
+      availability: "available" as const,
+      observedAt: now,
+      windows: [{ label: "5h", usedPct: 40 }],
+    },
+  ],
+});
 
 export function mobileAttention(now: number) {
   const session = (id: string, over: Partial<Workspace> = {}) =>

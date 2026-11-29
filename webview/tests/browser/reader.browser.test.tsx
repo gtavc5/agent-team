@@ -18,6 +18,8 @@ import {
   emulateMotion,
   emulateTouch,
   get,
+  hits,
+  hover,
   mountSocketApp,
   socketReceiver,
   styleOf,
@@ -26,7 +28,7 @@ import {
 import { nextPaint, rowOffset, scrollGap, scrollTo, themedViewport } from "../helpers/browser";
 import { paintedContrast } from "../helpers/contrast";
 import { agent as makeAgent, message, workspace } from "../helpers/fixtures";
-import { Transcript } from "../helpers/transcriptBrowserKit";
+import { renderTranscript, Transcript } from "../helpers/transcriptBrowserKit";
 import "../../src/fonts/sarasa-mono-sc/regular/result.css";
 import "../../src/fonts/sarasa-mono-sc/bold/result.css";
 import "../../src/styles.css";
@@ -51,6 +53,10 @@ const quote = (index: number, messageId: string) =>
     },
   });
 const row = (id: string) => get(`#msg-${id}`);
+const history = (count: number, start = 0) =>
+  Array.from({ length: count }, (_, i) => prompt(start + i));
+const enter = () => userEvent.keyboard("{Enter}");
+const click = (element: Element) => page.elementLocator(element).click();
 const bottom = (scroll: HTMLElement) => expect.poll(() => scrollGap(scroll)).toBeLessThanOrEqual(1);
 const fakeTimeouts = () => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 const advance = (ms: number) => void act(() => vi.advanceTimersByTime(ms));
@@ -376,8 +382,8 @@ it.each(readerViewports)(
 it("retries the cursor for a missing reader anchor after reconnect without following the new tail", async () => {
   const { scroll, sock, historyPage } = await boot(1280, "light");
   scroll.style.overflowAnchor = "none";
-  const history = Array.from({ length: 30 }, (_, index) => prompt(index));
-  historyPage(chat.id, history, { hasMore: false });
+  const priorHistory = history(30);
+  historyPage(chat.id, priorHistory, { hasMore: false });
   await bottom(scroll);
   const offset = () => rowOffset(scroll, row("m10"));
   scrollTo(scroll, scroll.scrollTop + offset() + 17);
@@ -385,7 +391,7 @@ it("retries the cursor for a missing reader anchor after reconnect without follo
   const original = offset();
   expect(original).toBeCloseTo(-17, 0);
 
-  const newer = Array.from({ length: 50 }, (_, index) => prompt(index + 50));
+  const newer = history(50, 50);
   const before = newer[0].timestamp;
   const requests = (socket: FakeSocket) =>
     socket
@@ -407,11 +413,10 @@ it("retries the cursor for a missing reader anchor after reconnect without follo
   expect(requests(next)).toHaveLength(1);
   scrollTo(scroll, scroll.scrollHeight);
   expect(get(".jump-latest")).toBeNull();
-  socketReceiver(next).historyPage(
-    chat.id,
-    [...history, ...Array.from({ length: 20 }, (_, i) => prompt(i + 30))],
-    { before, hasMore: false },
-  );
+  socketReceiver(next).historyPage(chat.id, [...priorHistory, ...history(20, 30)], {
+    before,
+    hasMore: false,
+  });
   await nextPaint();
   expect(row("m10").textContent).toContain("Reply 10");
   expect(Math.abs(offset() - original)).toBeLessThanOrEqual(3);
@@ -529,7 +534,7 @@ it("keeps an expansion and a quoted reference scoped to the owning workspace", a
 it("lets the reader cancel a pending quote seek and focus the actual search result instead", async () => {
   await emulateMotion("reduce");
   const { scroll, sock, receive, historyPage } = await boot(390, "dark");
-  const rows = Array.from({ length: 18 }, (_, i) => prompt(i));
+  const rows = history(18);
   historyPage(chat.id, [...rows, quote(18, "m-2")], { hasMore: true });
   await bottom(scroll);
   await page.elementLocator(get("#msg-m18 .forward-ref")).click();
@@ -570,11 +575,7 @@ it("lets the reader cancel a pending quote seek and focus the actual search resu
 
 it("keeps the mobile composer and transcript anchored without a one-pixel auto-scroll", async () => {
   const { scroll, historyPage } = await boot(390, "light");
-  historyPage(
-    chat.id,
-    Array.from({ length: 18 }, (_, index) => prompt(index)),
-    { hasMore: false },
-  );
+  historyPage(chat.id, history(18), { hasMore: false });
   await bottom(scroll);
   const input = get<HTMLTextAreaElement>("textarea");
   const height = scroll.clientHeight;
@@ -704,20 +705,21 @@ it("focuses the correct trace scope after collapsing an offscreen detail", async
     kind: "thinking",
     content: "A long trace paragraph.",
   }));
-  const { container, getByRole } = render(
-    <Transcript style={{ height: 340 }}>
+  const { container, getByRole } = renderTranscript(
+    <>
       <div style={{ flex: "none", height: 500 }} />
       <StepGroup group={{ step: 0, events }} />
-    </Transcript>,
+    </>,
+    { height: 340 },
   );
   const scroller = get(".messages", container);
   const toggle = getByRole("button", { name: "Expand steps" });
-  await page.elementLocator(toggle).click();
+  await click(toggle);
   const footer = get(".trace-collapse", container);
   footer.focus();
   expect(box(footer).height).toBeGreaterThanOrEqual(44);
   expect(box(toggle).bottom).toBeLessThan(box(scroller).top);
-  await userEvent.keyboard("{Enter}");
+  await enter();
   expect(footer.isConnected).toBe(false);
   expect(document.activeElement).toBe(toggle);
   expect(toggle.matches(":focus-visible")).toBe(true);
@@ -735,11 +737,11 @@ it("keeps Result open when keyboard activation collapses Details", async () => {
   );
   const details = getByRole("button", { name: "Details" });
   const result = getByRole("button", { name: /^Result/ });
-  await page.elementLocator(result).click();
-  await page.elementLocator(details).click();
+  await click(result);
+  await click(details);
   const close = getByRole("button", { name: "Hide details" });
   close.focus();
-  await userEvent.keyboard("{Enter}");
+  await enter();
   expect(close.isConnected).toBe(false);
   expect(document.activeElement).toBe(details);
   expect(result.getAttribute("aria-expanded")).toBe("true");
@@ -766,16 +768,15 @@ it("scrolls highlighted code in one native container and keeps an exact keyboard
   expect(pre.scrollLeft).toBe(140);
   expect(code.scrollLeft).toBe(0);
   expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(390);
-  await page.elementLocator(get(".code-block", container)).hover();
-  const { left, top, width, height } = box(copy);
+  await hover(get(".code-block", container));
   expect(box(copy).right).toBeLessThanOrEqual(box(pre).right);
-  expect(copy.contains(document.elementFromPoint(left + width / 2, top + height / 2))).toBe(true);
+  expect(hits(copy)).toBe(true);
   getByRole("button", { name: "Before code" }).focus();
   await userEvent.tab();
   expect(document.activeElement).toBe(copy);
   expect(copy.matches(":focus-visible")).toBe(true);
   await expect.poll(() => styleOf(copy).opacity).toBe("1");
-  await userEvent.keyboard("{Enter}");
+  await enter();
   expect(copyText).toHaveBeenCalledExactlyOnceWith(line);
 });
 

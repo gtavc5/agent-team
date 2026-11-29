@@ -1,16 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { fireEvent, within, act } from "@testing-library/react";
 import { scopeSessions, scopeSummary } from "../src/panels/scope";
-import type { AgentInfo, ModelOption, Objective, Workspace } from "../src/state/useServer";
+import type { AgentInfo, ModelOption, Objective, Project, Workspace } from "../src/state/useServer";
 import { renderAgents } from "./helpers/agentsPanel";
-import {
-  agent as makeAgent,
-  message,
-  newMessageFrame,
-  objective as makeObjective,
-  project as makeProject,
-  workspace,
-} from "./helpers/fixtures";
+import { agent as makeAgent, message, newMessageFrame } from "./helpers/fixtures";
+import panelFixture from "./fixtures/agents-panel-sessions.json";
 import { receive } from "./helpers/stateTestKit";
 import { bootProjectApp, stubAppSocket } from "./helpers/projectApp";
 const model = (id: string, label: string, fields: Partial<ModelOption> = {}): ModelOption => ({
@@ -22,57 +16,27 @@ const model = (id: string, label: string, fields: Partial<ModelOption> = {}): Mo
 const NOW = Date.now();
 const agent = (id: string, over: Partial<AgentInfo> = {}) =>
   makeAgent(id, { name: id, model: "claude-opus-5-5[1m]", color: "#fff", ...over });
-const ws = (id: string, over: Partial<Workspace> = {}) =>
-  workspace(id, {
-    cwd: `/home/me/work/${id}`,
-    git: null,
-    pr: null,
-    agents: [agent(`${id}-a`)],
-    createdAt: NOW - 50_000,
-    lastMessageAt: NOW - 50_000,
-    ...over,
-  });
-const objective = (over: Partial<Objective>) =>
-  makeObjective("core/modules", { title: "C++20 modules", goal: "g", updatedAt: NOW, ...over });
-const project = makeProject("p1", {
-  name: "clice",
-  createdAt: 0,
-  objectives: [
-    objective({
-      sessions: ["w1"],
-      tasks: [{ id: "t1", text: "scan imports", state: "doing", session: "w1" }],
-    }),
-  ],
+// The fixture stores session times relative to the test clock.
+const [lead, w1, w2, other] = (panelFixture.sessions as Workspace[]).map((session) => ({
+  ...session,
+  createdAt: NOW + session.createdAt,
+  lastMessageAt: NOW + session.lastMessageAt!,
+  ...(session.archivedAt == null ? {} : { archivedAt: NOW + session.archivedAt }),
+}));
+const ws = (id: string, fields: Partial<Workspace>) => ({
+  ...other,
+  id,
+  name: id,
+  cwd: `/home/me/work/${id}`,
+  ...fields,
 });
-const lead = ws("lead", {
-  name: "clice · lead",
-  cwd: "/repo",
-  git: { branch: "main", dirty: 1, ahead: 0, behind: 0 },
-  agents: [agent("lead-a", { context: { tokens: 225_000, window: 1_000_000 } })],
-  projectLink: { projectId: "p1", role: "lead" },
-  lastMessageAt: NOW - 90_000,
-});
-const w1 = ws("w1", {
-  name: "modules",
-  projectLink: { projectId: "p1", role: "worker" },
-  git: { branch: "feat/modules", dirty: 2, ahead: 0, behind: 0 },
-  lastMessageAt: NOW - 1000,
-  agents: [
-    agent("kisara", {
-      busy: true,
-      state: "working",
-      activity: "running tests",
-      context: { tokens: 850_000, window: 1_000_000 },
-      effort: "high",
-    }),
-  ],
-});
-const w2 = ws("w2", {
-  name: "docs",
-  projectLink: { projectId: "p1", role: "worker" },
-  archivedAt: NOW - 10,
-});
-const other = ws("other");
+const project: Project = {
+  ...panelFixture.project,
+  objectives: (panelFixture.project.objectives as Objective[]).map((objective) => ({
+    ...objective,
+    updatedAt: NOW,
+  })),
+};
 
 describe("panel scope", () => {
   it("covers the project's sessions, lead first, or the open workspace alone", () => {

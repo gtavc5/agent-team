@@ -9,9 +9,18 @@ import { advanceTime, mountServerHook, mountStateApp, receive } from "./helpers/
 const alpha = agent("a1", { name: "Alpha", avatar: "A" });
 const session = workspace("w1", { name: "Queue restore", agents: [alpha] });
 const original = message("original", {
-  agentId: "a1",
+  agentId: alpha.id,
   content: "The original answer",
   timestamp: 1,
+});
+const quote = (reply: Message, agent: typeof alpha, workspaceId: string) => ({
+  forwardRef: {
+    messageId: reply.id,
+    fromAgent: agent.name,
+    fromAvatar: agent.avatar,
+    preview: reply.content,
+  },
+  quote: { messageId: reply.id, agentId: agent.id, content: reply.content, workspaceId },
 });
 const queued = message("queued", {
   kind: "user",
@@ -21,24 +30,14 @@ const queued = message("queued", {
   queuedFor: "a1",
   timestamp: 2,
   images: [{ name: "diagram.png", url: "uploads/diagram.png" }],
-  forwardRef: {
-    messageId: "original",
-    fromAgent: "Alpha",
-    fromAvatar: "A",
-    preview: "The original answer",
-  },
-  quote: {
-    messageId: "original",
-    agentId: "a1",
-    content: "The original answer",
-    workspaceId: "w1",
-  },
+  ...quote(original, alpha, session.id),
 });
 
 const composer = () => document.querySelector<HTMLTextAreaElement>("textarea.chat-input")!;
 const removeButton = () =>
   document.querySelector<HTMLButtonElement>(".queued-cancel:not(.queued-confirm-action)")!;
-const cancelFrames = (sock: FakeSocket) => sock.frames("cancel_queued");
+const expectCancels = (sock: FakeSocket, count: number) =>
+  expect(sock.frames("cancel_queued")).toHaveLength(count);
 const lastSend = (sock: FakeSocket) => sock.frames("send_message").at(-1)!;
 const typeDraft = (value = "current draft") => fireEvent.change(composer(), { target: { value } });
 const remove = () => fireEvent.click(removeButton());
@@ -51,14 +50,10 @@ const removeFrame = (msg: Message) => ({
 
 function expectDraft(value: string, restored = false) {
   expect(composer().value).toBe(value);
-  const images = document.querySelectorAll(".image-preview-item");
-  if (restored) {
+  expect(document.querySelectorAll(".image-preview-item")).toHaveLength(restored ? 1 : 0);
+  if (restored)
     expect(document.querySelector(".quote-bar-preview")?.textContent).toBe(original.content);
-    expect(images).toHaveLength(1);
-  } else {
-    expect(document.querySelector(".quote-bar")).toBeNull();
-    expect(images).toHaveLength(0);
-  }
+  else expect(document.querySelector(".quote-bar")).toBeNull();
 }
 
 const dispatchQueued = (sock: FakeSocket) =>
@@ -76,9 +71,8 @@ function boot(
   options: { workspaces?: Workspace[]; sendReceipt?: boolean } = {},
 ) {
   localStorage.setItem("activeWsId", session.id);
-  const { sock } = mountStateApp(
-    initFrame(options.workspaces ?? [session], { sendReceipt: options.sendReceipt === true }),
-  );
+  const { workspaces = [session], sendReceipt = false } = options;
+  const { sock } = mountStateApp(initFrame(workspaces, { sendReceipt }));
   receive(sock, messagePage(session.id, messages));
   advanceTime(20);
   return { sock };
@@ -90,7 +84,7 @@ async function answerCancel(
   message: Message = queued,
   includeMessage = true,
 ) {
-  const request = cancelFrames(sock).at(-1)!;
+  const request = sock.frames("cancel_queued").at(-1)!;
   await act(async () => {
     if (cancelled) sock.receive(removeFrame(message));
     sock.receive({
@@ -126,7 +120,7 @@ describe("queued message draft restore", () => {
   it("restores text, mention, quote and uploaded images only after removal is confirmed", async () => {
     const { sock } = boot();
     remove();
-    expect(cancelFrames(sock)).toHaveLength(1);
+    expectCancels(sock, 1);
     expectDraft("");
 
     await answerCancel(sock, true);
@@ -149,9 +143,9 @@ describe("queued message draft restore", () => {
     const { sock } = boot();
     typeDraft();
     remove();
-    expect(cancelFrames(sock)).toHaveLength(0);
+    expectCancels(sock, 0);
     confirm();
-    expect(cancelFrames(sock)).toHaveLength(1);
+    expectCancels(sock, 1);
     expect(composer().value).toBe("current draft");
 
     await answerCancel(sock, true);
@@ -182,7 +176,7 @@ describe("queued message draft restore", () => {
       else fireEvent.keyDown(action === "Escape from badge" ? badge : document, { key: "Escape" });
       expectDisclosure(false);
       expect(document.activeElement).toBe(removeButton());
-      expect(cancelFrames(sock)).toHaveLength(0);
+      expectCancels(sock, 0);
       expect(composer().value).toBe("current draft");
       expect(document.querySelector(".queued-label")?.textContent).toBe("queued");
     },
@@ -196,7 +190,7 @@ describe("queued message draft restore", () => {
 
     dispatchQueued(sock);
     expect(document.querySelector(".queued-badge")).toBeNull();
-    expect(cancelFrames(sock)).toHaveLength(0);
+    expectCancels(sock, 0);
     expect(composer().value).toBe("current draft");
   });
 
@@ -207,7 +201,7 @@ describe("queued message draft restore", () => {
       if (hasDraft) typeDraft();
       remove();
       if (hasDraft) confirm();
-      expect(cancelFrames(sock)).toHaveLength(1);
+      expectCancels(sock, 1);
       dispatchQueued(sock);
       await answerCancel(sock, false);
       expectDraft(hasDraft ? "current draft" : "");
@@ -216,8 +210,8 @@ describe("queued message draft restore", () => {
 
   it("does not overwrite a draft typed while cancellation is pending", async () => {
     const { sock } = boot();
-    fireEvent.click(removeButton());
-    fireEvent.change(composer(), { target: { value: "newer draft" } });
+    remove();
+    typeDraft("newer draft");
     await answerCancel(sock, true);
     expect(composer().value).toBe("newer draft");
     expect(document.querySelector(".quote-bar")).toBeNull();
@@ -228,13 +222,13 @@ describe("queued message draft restore", () => {
 
   it("does not let an older send receipt clear a concurrently restored draft", async () => {
     const { sock } = boot([original, queued], { sendReceipt: true });
-    fireEvent.change(composer(), { target: { value: "first draft" } });
+    typeDraft("first draft");
     await pressEnter();
-    const send = sock.frames().find((frame) => frame.type === "send_message")!;
+    const send = lastSend(sock);
     expect(composer().value).toBe("first draft");
 
-    fireEvent.click(removeButton());
-    fireEvent.click(document.querySelector(".queued-confirm-action")!);
+    remove();
+    confirm();
     await answerCancel(sock, true);
     expect(composer().value).toBe("@Alpha follow up");
 
@@ -255,7 +249,7 @@ describe("queued message draft restore", () => {
         fireEvent.click(
           within(document.querySelector(".sidebar")!).getByText(name, { exact: true }),
         );
-      fireEvent.click(removeButton());
+      remove();
       if (ackFirst) await answerCancel(sock, true);
       open("Other");
       typeDraft("Other draft");
@@ -271,29 +265,19 @@ describe("queued message draft restore", () => {
 
   it("restores an explicit target and the quote's source workspace", async () => {
     const beta = agent("b1", { name: "Beta", isDefault: false });
-    const source = agent("source", { name: "Source" });
+    const source = agent("source", { name: "Source", avatar: "S" });
     const sourceWorkspace = workspace("w2", { name: "Source session", agents: [source] });
+    const sourceReply = message("source-reply", { content: "Source answer" });
     const targeted = {
       ...queued,
+      ...quote(sourceReply, source, sourceWorkspace.id),
       content: "follow up",
-      queuedFor: "b1",
-      forwardRef: {
-        messageId: "source-reply",
-        fromAgent: "Source",
-        fromAvatar: "S",
-        preview: "Source answer",
-      },
-      quote: {
-        messageId: "source-reply",
-        agentId: "source",
-        content: "Source answer",
-        workspaceId: "w2",
-      },
+      queuedFor: beta.id,
     };
     const { sock } = boot([targeted], {
       workspaces: [{ ...session, agents: [alpha, beta] }, sourceWorkspace],
     });
-    fireEvent.click(removeButton());
+    remove();
     await answerCancel(sock, true, targeted);
 
     expect(document.querySelector(".quote-bar-agent")?.textContent).toContain("Source");
@@ -310,7 +294,7 @@ describe("queued message draft restore", () => {
     "restores after authoritative removal even if the reply is lost by %s",
     async (loss) => {
       const { sock } = boot();
-      fireEvent.click(removeButton());
+      remove();
       receive(sock, removeFrame(queued));
       if (loss === "disconnect") {
         act(() => sock.drop());
@@ -345,7 +329,7 @@ describe("queued message draft restore", () => {
       const { sock } = boot([msg]);
       typeDraft();
       remove();
-      expect(cancelFrames(sock)).toHaveLength(1);
+      expectCancels(sock, 1);
       if (kind === "delivery")
         expect(document.querySelector(".queued-label")?.textContent).toBe("queued");
       await answerCancel(sock, true, msg, false);

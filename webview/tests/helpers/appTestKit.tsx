@@ -1,8 +1,8 @@
 import type { ComponentProps } from "react";
-import { act, fireEvent, render } from "@testing-library/react";
-import { expect, vi } from "vitest";
-import { MessageItem, StepGroup } from "../../src/chat/messages";
-import type { Message, StreamEvent } from "../../src/state/useServer";
+import { act, render } from "@testing-library/react";
+import { vi } from "vitest";
+import { MessageItem } from "../../src/chat/messages";
+import type { Message } from "../../src/state/useServer";
 import { CreateWorkspaceDialog } from "../../src/workspace/dialogs";
 
 export { streamEvent as event } from "./fixtures";
@@ -32,27 +32,6 @@ export function messageView(agents: ComponentProps<typeof MessageItem>["agents"]
   return (msg: Message, props: Omit<ComponentProps<typeof MessageItem>, "msg" | "agents"> = {}) => (
     <MessageItem msg={msg} agents={agents} {...props} />
   );
-}
-
-export function renderStep(
-  events: StreamEvent[],
-  props: Pick<ComponentProps<typeof StepGroup>, "defaultOpen"> = {},
-) {
-  return render(<StepGroup group={{ step: 0, events }} {...props} />);
-}
-
-export function expectStaticStep(
-  { container, queryByRole }: ReturnType<typeof render>,
-  text: string,
-) {
-  const header = container.querySelector<HTMLElement>(".step-header")!;
-  expect(header.textContent).toBe(text);
-  expect(header.classList.contains("step-header-static")).toBe(true);
-  expect(queryByRole("button", { name: "Expand steps" })).toBeNull();
-  expect(container.querySelector(".events-list")).toBeNull();
-  expect(container.querySelector(".trace-collapse")).toBeNull();
-  fireEvent.click(header);
-  expect(container.querySelector(".events-list")).toBeNull();
 }
 
 type CreateDialogOptions = Partial<

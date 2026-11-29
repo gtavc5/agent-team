@@ -31,17 +31,21 @@ const init = initFrame([]);
 
 const W = workspace("w", { project: "p", hostId: "h", cwd: "/", createdAt: 0 });
 
-function openSnapshot(ws: FakeSocket, workspaces = [W]) {
-  openSocket(ws, { ...init, workspaces });
-}
+const snapshot = (workspaces = [W]) => ({ ...init, workspaces });
+const openSnapshot = (ws: FakeSocket, workspaces?: Workspace[]) =>
+  openSocket(ws, snapshot(workspaces));
+const foreground = () => act(() => setVisibility("visible"));
+const pong = { type: "pong" };
 
 // A hook connected to a fake server that has sent `init` with workspace "w".
 function connected(
   wrapper?: ({ children }: { children: ReactNode }) => ReactNode,
   workspaces: Workspace[] = [W],
 ) {
-  const { sock: ws, result, unmount } = mountServerHook({ ...init, workspaces }, wrapper);
-  return { result, unmount, ws };
+  const { sock: ws, result, unmount } = mountServerHook(snapshot(workspaces), wrapper);
+  const current = () => result.current.workspaces[0];
+  const reply = () => current().messages[0];
+  return { result, unmount, ws, current, reply };
 }
 
 const workspacePage = (messages: Message[], before: number | null = null, hasMore = false) =>
@@ -87,38 +91,33 @@ describe("connection liveness", () => {
   });
 
   it("uses the reconnected snapshot's timers even if no new thinking text arrives", () => {
-    const { result, ws } = connected();
+    const { reply, ws } = connected();
     const page = (over: Partial<Message>) => workspacePage([liveMessage(over)]);
     receive(ws, page({ waitingSince: 1_000 }));
-    expect(result.current.workspaces[0].messages[0].waitingSince).toBe(1_000);
-
+    expect(reply().waitingSince).toBe(1_000);
     act(() => ws.drop());
-    act(() => setVisibility("visible"));
+    foreground();
     const next = latestSocket();
     expect(next).not.toBe(ws);
     act(() => {
       openSnapshot(next);
       next.receive(page({ liveThinkingSince: 3_000 }));
     });
-    const reply = () => result.current.workspaces[0].messages[0];
-    expect(reply().liveThinkingSince).toBe(3_000);
+    const timing = () => [reply().liveThinkingSince, reply().waitingSince];
+    expect(timing()).toEqual([3_000, undefined]);
     expect(reply().liveThinking).toBeUndefined();
-    expect(reply().waitingSince).toBeUndefined();
-
     receive(next, streamFrame({ kind: "text_delta", content: "!", waitingSince: 8_000 }));
     frame();
-    expect(reply().liveThinkingSince).toBeUndefined();
-    expect(reply().waitingSince).toBe(8_000);
+    expect(timing()).toEqual([undefined, 8_000]);
   });
 });
 
 it("re-fetches a live body when the resync page downgrades it to a summary", () => {
-  const { result, ws } = connected();
+  const { reply, ws } = connected();
   const thinking = { kind: "thinking", content: "long reasoning" };
   receive(ws, initialLivePage(), streamFrame(thinking));
   frame();
-  const current = () => result.current.workspaces[0].messages[0];
-  expect(current().events).toEqual([thinking]);
+  expect(reply().events).toEqual([thinking]);
   const summary = { ...thinking, content: "", contentLength: 14 };
   receive(ws, workspacePage([liveMessage({ detail: "summary", events: [summary] })]));
   expect(ws.frames().at(-1)).toEqual({
@@ -127,12 +126,12 @@ it("re-fetches a live body when the resync page downgrades it to a summary", () 
     messageId: "m1",
   });
   receive(ws, { type: "message_details", workspaceId: "w", messageId: "m1", events: [thinking] });
-  expect(current().detail).toBeUndefined();
-  expect(current().events).toEqual([thinking]);
+  expect(reply().detail).toBeUndefined();
+  expect(reply().events).toEqual([thinking]);
 });
 
 it("finishes a turn with pending stream events, final thinking and context", () => {
-  const { result, ws } = connected();
+  const { reply, ws } = connected();
   const trace = { eventCount: 1, transcriptRevision: 1, lastTool: "Read" };
   const start = subagentEvent("subagent_start", "t", { description: "d" });
   const thinking = { tokens: 1200, durationMs: 45_000 };
@@ -155,16 +154,14 @@ it("finishes a turn with pending stream events, final thinking and context", () 
       events: [{ ...start, subagent: { ...start.subagent!, ...trace } }],
     }),
   );
-  const m = result.current.workspaces[0].messages[0];
-  expect(m).toMatchObject({
+  expect([reply().liveThinking, reply().liveThinkingSince]).toEqual([undefined, undefined]);
+  expect(reply()).toMatchObject({
     status: "done",
     thinking,
     effort: "medium",
     context,
     events: [{ subagent: trace }],
   });
-  expect(m.liveThinking).toBeUndefined();
-  expect(m.liveThinkingSince).toBeUndefined();
 });
 
 describe("snapshot replies after events still waiting for a frame", () => {
@@ -252,7 +249,7 @@ describe("sending", () => {
         else {
           for (let i = 0; i < Math.ceil(120_000 / HEARTBEAT_MS); i++) {
             vi.advanceTimersByTime(HEARTBEAT_MS);
-            ws.receive({ type: "pong" });
+            ws.receive(pong);
           }
         }
         await sent;
@@ -265,7 +262,7 @@ describe("sending", () => {
   );
 
   it("clears the steering projection on retarget and the queue target on settlement", () => {
-    const { result, ws } = connected();
+    const { reply, ws } = connected();
     const queued = message("queued", {
       kind: "user",
       status: "queued",
@@ -273,14 +270,13 @@ describe("sending", () => {
       steering: true,
     });
     receive(ws, workspacePage([queued]));
-    const current = () => result.current.workspaces[0].messages[0];
     for (const [status, queuedFor] of [
       ["queued", "successor"],
       ["done", null],
     ] as const) {
       const update = { content: queued.content, status, queuedFor, steering: false };
       receive(ws, messageDoneFrame("w", queued.id, update));
-      expect(current()).toMatchObject({
+      expect(reply()).toMatchObject({
         status,
         queuedFor: queuedFor ?? undefined,
         steering: undefined,
@@ -292,15 +288,13 @@ describe("sending", () => {
     "holds a send until the foreground probe gets %s",
     async (outcome) => {
       const { result, ws } = connected();
-      act(() => setVisibility("visible"));
+      foreground();
       expect(ws.frames().at(-1)).toEqual({ type: "ping" });
       let sent!: ReturnType<typeof result.current.sendMessage>;
-      act(() => {
-        sent = result.current.sendMessage("w", "hi");
-      });
+      act(() => void (sent = result.current.sendMessage("w", "hi")));
       expect(sentMessages()).toEqual([]);
       await act(async () => {
-        if (outcome === "pong") ws.receive({ type: "pong" });
+        if (outcome === "pong") ws.receive(pong);
         else vi.advanceTimersByTime(PROBE_TIMEOUT_MS);
         await sent;
       });
@@ -321,7 +315,7 @@ describe("connection attempts", () => {
     "replaces an unresponsive socket, then a hanging replacement (opens: %s)",
     (opens) => {
       const { ws } = connected();
-      act(() => setVisibility("visible"));
+      foreground();
       expect(ws.frames().at(-1)).toEqual({ type: "ping" });
       advanceTime(PROBE_TIMEOUT_MS);
       expect(ws.readyState).toBe(FakeSocket.CLOSED);
@@ -365,8 +359,7 @@ describe("history pages", () => {
   const queued = settled(2, { kind: "user", status: "queued", steering: true, queuedFor: "a" });
 
   it("flushes a detached event on switch, keeping its owner until the queue and child settle", () => {
-    const { result, ws } = connected(undefined, [W, other]);
-    const current = () => result.current.workspaces[0];
+    const { result, ws, current } = connected(undefined, [W, other]);
     const select = result.current.setActiveTranscript;
     const prefix = settled(0, { content: large });
     const owner = settled(1, { content: large });
@@ -418,8 +411,7 @@ describe("history pages", () => {
   });
 
   it("keeps an overlapping live tail after eviction and reconciles queue state on reconnect", () => {
-    const { result, ws } = connected(undefined, [W, other]);
-    const current = () => result.current.workspaces[0];
+    const { result, ws, current } = connected(undefined, [W, other]);
     const select = result.current.setActiveTranscript;
     const tied = settled(2, { id: "earlier-tie" });
     const streaming = settled(3, { status: "streaming", content: "live" });

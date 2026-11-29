@@ -1,9 +1,8 @@
-import { act, cleanup, fireEvent } from "@testing-library/react";
+import { act, cleanup } from "@testing-library/react";
 import { expect, vi } from "vitest";
 import { cdp, page } from "vitest/browser";
 import type { Message } from "../../src/state/useServer";
 import { FakeSocket, messagePage } from "../fakeSocket";
-import { paintedContrast } from "./contrast";
 import { mountFixedApp } from "./browser";
 
 export function mountSocketApp(activeWorkspace?: string, snapshot?: unknown) {
@@ -52,23 +51,47 @@ export function socketReceiver(sock: FakeSocket, defaultWorkspace?: string) {
   };
 }
 
+export const button = (name: string | RegExp, scope: Pick<typeof page, "getByRole"> = page) =>
+  scope.getByRole("button", { name, exact: true });
+
 export const get = <T extends HTMLElement = HTMLElement>(
   selector: string,
   root: ParentNode = document,
 ) => root.querySelector<T>(selector)!;
 
 export const styleOf = (element: Element) => getComputedStyle(element);
-export const foregroundContrast = (element: Element, layers: Element[]) =>
-  paintedContrast(
-    styleOf(element).color,
-    layers.map((layer) => styleOf(layer).backgroundColor),
-  );
-
-export const openMobileSidebar = () => fireEvent.click(get(".mobile-menu-btn"));
 export const hover = (element: Element) => page.elementLocator(element).hover();
 export const box = (target: Element | string) =>
   (typeof target === "string" ? get(target) : target).getBoundingClientRect();
 export const centerY = ({ top, bottom }: DOMRect) => (top + bottom) / 2;
+export function bounds(element: Element | string) {
+  const { x, y, width, height } = box(element);
+  return { x, y, width, height };
+}
+
+export function expectInViewport(element: Element, slack = 0) {
+  const { left, right, top, bottom } = box(element);
+  expect(Math.min(left, top)).toBeGreaterThanOrEqual(-slack);
+  expect(right).toBeLessThanOrEqual(innerWidth + slack);
+  expect(bottom).toBeLessThanOrEqual(innerHeight + slack);
+}
+
+export function expectNoHorizontalOverflow(slack: number, ...regions: Element[]) {
+  for (const region of regions) {
+    expect(region.scrollWidth, region.className).toBeLessThanOrEqual(region.clientWidth + slack);
+  }
+}
+export const centerX = ({ left, right }: DOMRect) => (left + right) / 2;
+export const hits = (element: Element, rect = box(element), dx = 0, dy = 0) =>
+  element.contains(document.elementFromPoint(centerX(rect) + dx, centerY(rect) + dy));
+
+export function expectTouchCorners(element: Element, width: number, height: number) {
+  const mark = box(element);
+  const dx = width / 2 - 0.25;
+  const dy = height / 2 - 0.25;
+  for (const x of [-dx, dx])
+    for (const y of [-dy, dy]) expect(hits(element, mark, x, y)).toBe(true);
+}
 
 export function contentsRange(node: Node) {
   const range = document.createRange();
@@ -80,9 +103,12 @@ export const themes = ["light", "dark"] as const;
 export const useTheme = (theme: string) => (document.documentElement.dataset.theme = theme);
 
 export async function tapCenter(element: Element, checkHit = false, session = cdp()) {
-  const { x, y, width, height } = box(element);
-  const point = { x: x + width / 2, y: y + height / 2 };
-  if (checkHit) expect(element.contains(document.elementFromPoint(point.x, point.y))).toBe(true);
+  const rect = box(element);
+  if (checkHit) expect(hits(element, rect)).toBe(true);
+  await tapPoint({ x: centerX(rect), y: centerY(rect) }, session);
+}
+
+export async function tapPoint(point: { x: number; y: number }, session = cdp()) {
   // The runner scales the test iframe; CDP takes outer viewport coordinates.
   const frame = window.frameElement!.getBoundingClientRect();
   await session.send("Input.dispatchTouchEvent", {

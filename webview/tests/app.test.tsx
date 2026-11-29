@@ -610,12 +610,10 @@ it("reopens a session evicted by its late detail reply", () => {
     lastResult: "done",
   };
   expect(transcript()).toMatchObject(evicted);
-  const older = {
-    ...newest,
+  const older = messagePage("w1", [{ ...settled(-1), timestamp: -1 }, message], {
     before: 0,
     hasMore: false,
-    messages: [{ ...settled(-1), timestamp: -1 }, message],
-  };
+  });
   for (const reply of [older, detail, older, detail]) {
     sock.receive(reply);
     expect(transcript()).toMatchObject(evicted);
@@ -625,12 +623,13 @@ it("reopens a session evicted by its late detail reply", () => {
   expect(sock.frames().at(-1)).toEqual({ type: "load_messages", workspaceId: "w1", limit: 50 });
   expect(document.getElementById(`msg-${message.id}`)).toBeNull();
   sock.receive(newest);
+  const { unread, lastResult } = evicted;
   expect(transcript()).toMatchObject({
+    unread,
+    lastResult,
     messagesLoaded: true,
     messages: [message],
     hasMore: true,
-    unread: 2,
-    lastResult: "done",
   });
   expect(document.getElementById(`msg-${message.id}`)).not.toBeNull();
   openStep();
@@ -774,15 +773,27 @@ describe("read state shared by every device", () => {
     },
   );
 
-  it("shows only authoritative unread results until any device reads them", () => {
-    const sock = bootPair();
-    sock.receive(newMessageFrame("w2", { ...settled(9), status: "streaming" }));
-    expect(attentionBadge()).toBeNull();
-    sock.receive(attention("w2", 2));
-    expect(attentionBadge()!.textContent).toBe("Unread result");
-    seenElsewhere(sock);
-    expect(attentionBadge()).toBeNull();
-  });
+  it.each(["device", "reconnect", "failure"])(
+    "reconciles authoritative worker attention via %s",
+    (source) => {
+      const sock = bootPair();
+      const badge = () => attentionBadge()?.textContent ?? null;
+      if (source === "device") {
+        sock.receive(newMessageFrame("w2", { ...settled(9), status: "streaming" }));
+        expect(attentionBadge()).toBeNull();
+      }
+      const failed = source === "failure";
+      sock.receive(attention("w2", source === "device" ? 2 : 1, failed ? "failed" : "done"));
+      expect(badge()).toBe(failed ? "Failed" : "Unread result");
+      if (source === "reconnect") openSocket(reconnect(sock), { others: ["w2"] });
+      else seenElsewhere(sock);
+      if (failed) {
+        expect(badge()).toBe("Failed");
+        sock.receive(attention("w2"));
+        expect(badge()).toBe("Unread result");
+      } else expect(attentionBadge()).toBeNull();
+    },
+  );
 
   it("marks again after a reconnect when a mark went into a dead socket", () => {
     const sock = boot([settled(1)]);
@@ -793,24 +804,6 @@ describe("read state shared by every device", () => {
     const next = reconnect(sock);
     act(() => openStateSocket(next, initFrame([session("w1", { unread: 1 })])));
     expect(marks(next)).toContain("w1");
-  });
-
-  it("uses the reconnect snapshot instead of a remembered completion", () => {
-    const sock = bootPair();
-    sock.receive(attention("w2"));
-    expect(attentionBadge()!.textContent).toBe("Unread result");
-    openSocket(reconnect(sock), { others: ["w2"] });
-    expect(attentionBadge()).toBeNull();
-  });
-
-  it("keeps a failure actionable after being read; later success supersedes it", () => {
-    const sock = bootPair();
-    sock.receive(attention("w2", 1, "failed"));
-    expect(attentionBadge()!.textContent).toBe("Failed");
-    seenElsewhere(sock);
-    expect(attentionBadge()!.textContent).toBe("Failed");
-    sock.receive(attention("w2"));
-    expect(attentionBadge()!.textContent).toBe("Unread result");
   });
 
   it("reads nothing after reloading itself for a new build until someone touches the page", () => {
