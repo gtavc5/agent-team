@@ -502,4 +502,61 @@ describe("Pi child cards", () => {
     });
     expect(next.events.at(-1)?.subagent?.summary).toBe("Transcript tail:\nretained tail");
   });
+
+  it("defers terminal child projection on disconnect AbortError while finalizing on non-disconnect RPC errors", async () => {
+    const { cards, request, events } = harness();
+    cards.tool("tool", { runId: "run", asyncDir: dir() }, true);
+    await cards.refresh();
+    const aborted = Object.assign(new Error("The operation was aborted"), {
+      name: "AbortError",
+      cause: new Error("Panel connection closed"),
+    });
+    request.mockImplementation((method: string, params?: object) => {
+      if (method === "status" && params) return Promise.reject(aborted);
+      return Promise.resolve({
+        asyncSnapshot: {
+          runs: [{ id: "run", kind: "parallel", children: [{ ...progress, state: "complete" }] }],
+        },
+      });
+    });
+    await cards.refresh();
+    expect(events.filter((e) => e.kind === "subagent_done")).toEqual([]);
+    expect(cards.tasks).toHaveLength(2);
+    request.mockImplementation((method: string, params?: object) =>
+      Promise.resolve(
+        method === "status" && params
+          ? { text: "reconciled tail" }
+          : {
+              asyncSnapshot: {
+                runs: [
+                  { id: "run", kind: "parallel", children: [{ ...progress, state: "complete" }] },
+                ],
+              },
+            },
+      ),
+    );
+    await cards.refresh();
+    expect(events.filter((e) => e.kind === "subagent_done")).toMatchObject([
+      { subagent: { status: "completed", summary: "Transcript tail:\nreconciled tail" } },
+    ]);
+
+    request.mockImplementation((method: string, params?: object) => {
+      if (method === "status" && params)
+        return Promise.reject(new Error("Subagents status failed"));
+      return Promise.resolve({
+        asyncSnapshot: {
+          runs: [
+            {
+              id: "run",
+              kind: "parallel",
+              children: [{ ...progress, id: "step:1", state: "complete" }],
+            },
+          ],
+        },
+      });
+    });
+    await cards.refresh();
+    expect(events.filter((e) => e.kind === "subagent_done")).toHaveLength(2);
+    expect(cards.tasks).toEqual([]);
+  });
 });

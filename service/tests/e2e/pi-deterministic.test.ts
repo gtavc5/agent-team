@@ -579,12 +579,22 @@ async function runDeterministicPiScenario() {
       request.mock.calls.flatMap(([, call], index) =>
         index >= since && call.kind === "subagents" && call.method === method ? [index] : [],
       );
-    const statusSince = async (since: number) => {
-      const replies = await Promise.all(
+    const isExpectedDisconnect = (reason: unknown): boolean => {
+      if (!(reason instanceof Error)) return false;
+      if (/^Panel connection (closed|unavailable)$/.test(reason.message)) return true;
+      return reason.name === "AbortError" && isExpectedDisconnect(reason.cause);
+    };
+    const statusSince = async (since: number, allowDisconnect = false) => {
+      const settled = await Promise.allSettled(
         requestsSince(since, "status").map(
           (index) => request.mock.results[index].value as Promise<unknown>,
         ),
       );
+      const replies: unknown[] = [];
+      for (const entry of settled) {
+        if (entry.status === "fulfilled") replies.push(entry.value);
+        else if (!allowDisconnect || !isExpectedDisconnect(entry.reason)) throw entry.reason;
+      }
       expect(replies).toContainEqual(
         expect.objectContaining({
           asyncSnapshot: expect.objectContaining({
@@ -902,7 +912,7 @@ async function runDeterministicPiScenario() {
               },
               { timeout: 15000, interval: 150 },
             );
-            await statusSince(calls);
+            await statusSince(calls, true);
           } finally {
             muteJobsChanged = false;
           }

@@ -71,15 +71,32 @@ function onlyEntry(dir: string) {
   return files[0];
 }
 
-function privateTree(root: string) {
-  const entries = fs.readdirSync(root, { recursive: true, withFileTypes: true });
-  for (const file of [root, ...entries.map(({ parentPath, name }) => join(parentPath, name))]) {
-    const info = fs.lstatSync(file);
-    expect(info.isDirectory() || info.isFile() || info.isSocket(), file).toBe(true);
-    if (!windows) {
-      expect(info.uid, file).toBe(process.getuid?.());
-      expect(info.mode & 0o777, file).toBe(info.isDirectory() ? 0o700 : 0o600);
+function assertPrivateEntry(file: string, info: fs.Stats) {
+  expect(info.isDirectory() || info.isFile() || info.isSocket(), file).toBe(true);
+  if (!windows) {
+    expect(info.uid, file).toBe(process.getuid?.());
+    expect(info.mode & 0o777, file).toBe(info.isDirectory() ? 0o700 : 0o600);
+  }
+}
+
+function privateTree(
+  root: string,
+  stat: (file: string) => fs.Stats = (file) => fs.lstatSync(file),
+) {
+  assertPrivateEntry(root, stat(root));
+  for (const { parentPath, name } of fs.readdirSync(root, {
+    recursive: true,
+    withFileTypes: true,
+  })) {
+    const file = join(parentPath, name);
+    let info: fs.Stats;
+    try {
+      info = stat(file);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
     }
+    assertPrivateEntry(file, info);
   }
 }
 
@@ -307,4 +324,30 @@ it("keeps the command cache and both SQLite lock fallbacks in the instance", () 
     expect(fs.lstatSync(join(state, file)).isFile()).toBe(true);
   privateTree(base);
   expect(inventory(repo, "outside-instance")).toEqual(before);
+});
+
+it("tolerates transient ENOENT entries in privateTree without masking bad modes or missing root", () => {
+  const dir = fs.mkdtempSync(join(scratch, "private-tree-"));
+  fs.chmodSync(dir, 0o700);
+  const cache = join(dir, "cache");
+  fs.mkdirSync(cache, { mode: 0o700 });
+  const db = join(cache, "history-index.db");
+  const journal = join(cache, "history-index.db-journal");
+  fs.writeFileSync(db, "", { mode: 0o600 });
+  fs.writeFileSync(journal, "", { mode: 0o600 });
+
+  let vanished = false;
+  privateTree(dir, (file) => {
+    if (!vanished && basename(file) === "history-index.db-journal") {
+      vanished = true;
+      fs.unlinkSync(file);
+    }
+    return fs.lstatSync(file);
+  });
+  expect(vanished).toBe(true);
+  expect(() => privateTree(join(dir, "missing"))).toThrow(/ENOENT/);
+  if (!windows) {
+    fs.chmodSync(db, 0o644);
+    expect(() => privateTree(dir)).toThrow();
+  }
 });

@@ -294,6 +294,7 @@ export class PiSubagents {
             isLive(status) || status === "stopped"
               ? undefined
               : (text(step?.error) ?? (await this.tail(run, index)));
+          if (output === null) continue;
           this.project(
             run,
             id,
@@ -337,10 +338,14 @@ export class PiSubagents {
       );
     });
   }
-  private async tail(id: string, index: number) {
+  private async tail(id: string, index: number): Promise<string | null | undefined> {
     const params = { id, index, view: "transcript", lines: 500 };
-    const reply = row(await this.request("status", params).catch(() => null));
-    return typeof reply.text === "string" ? `Transcript tail:\n${reply.text}` : undefined;
+    try {
+      const reply = row(await this.request("status", params));
+      return typeof reply.text === "string" ? `Transcript tail:\n${reply.text}` : undefined;
+    } catch (error) {
+      return isDisconnectError(error) ? null : undefined;
+    }
   }
   async stop(taskId: string, owner: string | null, root?: string, live = true) {
     const target = this.active.get(taskId);
@@ -377,7 +382,7 @@ export class PiSubagents {
         if (!isLive(status) && !output) {
           const file = step.savedOutputPath ?? row(step.artifactPaths).outputPath;
           output = artifact(target.asyncDir, file);
-          if (!output && connected) output = await this.tail(target.runId, index);
+          if (!output && connected) output = (await this.tail(target.runId, index)) ?? undefined;
           if (!output) continue;
         }
         this.project(
@@ -394,6 +399,11 @@ export class PiSubagents {
   }
 }
 const childOf = (t: Target) => decodeURIComponent(t.taskId.slice(key(t.runId, "").length));
+function isDisconnectError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if (/^Panel connection (closed|unavailable)$/.test(error.message)) return true;
+  return error.name === "AbortError" && isDisconnectError(error.cause);
+}
 function ownedStatus(dir: string, id: string, owner: string | null) {
   const file = path.join(dir, "status.json");
   const { bytes } = readBounded(file, 1024 * 1024, "Oversized async status");
