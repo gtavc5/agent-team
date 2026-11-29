@@ -4,7 +4,12 @@ import type {} from "@vitest/browser-playwright";
 import type { QuotaState } from "../../../shared/quota";
 import type { SessionStatsPage, StatsTurn } from "../../../shared/session-stats";
 import { initFrame } from "../fakeSocket";
-import { cleanupSocketApp, mountSocketApp } from "../helpers/appBrowserKit";
+import {
+  cleanupSocketApp,
+  expectInViewport,
+  expectNoHorizontalOverflow,
+  mountSocketApp,
+} from "../helpers/appBrowserKit";
 import { themedViewport } from "../helpers/browser";
 import { paintedContrast } from "../helpers/contrast";
 import { deferred } from "../helpers/deferred";
@@ -27,20 +32,6 @@ function boot(request: typeof fetch = () => Promise.resolve(notFound()), quota?:
 
 async function openMobileSidebar(mobile: boolean) {
   if (mobile) await page.getByRole("button", { name: /^Open workspace menu/ }).click();
-}
-
-function expectNoHorizontalOverflow(...regions: HTMLElement[]) {
-  for (const region of regions) {
-    expect(region.scrollWidth, region.className).toBeLessThanOrEqual(region.clientWidth + 1);
-  }
-}
-
-function expectInViewport(element: Element) {
-  const { left, right, top, bottom } = element.getBoundingClientRect();
-  expect(left).toBeGreaterThanOrEqual(-1);
-  expect(top).toBeGreaterThanOrEqual(-1);
-  expect(right).toBeLessThanOrEqual(innerWidth + 1);
-  expect(bottom).toBeLessThanOrEqual(innerHeight + 1);
 }
 
 async function tabTo(element: HTMLElement) {
@@ -152,9 +143,9 @@ it.each(viewports)(
     await expect.element(summary).toBeVisible();
     await expect.element(next).toBeDisabled();
     expect(body.scrollTop).toBe(scrollTop);
-    expectInViewport(frame);
-    expectInViewport(refreshButton.element());
-    expectNoHorizontalOverflow(frame, body, actions);
+    expectInViewport(frame, 1);
+    expectInViewport(refreshButton.element(), 1);
+    expectNoHorizontalOverflow(1, frame, body, actions);
 
     await refreshButton.click();
     await expect.element(status).toHaveTextContent("Updating usage…");
@@ -173,8 +164,8 @@ it.each(viewports)(
   },
 );
 
-it.each(viewports)(
-  "Session stats keeps an expanded turn readable while retrying older turns at $width",
+it.each([...viewports, { ...viewports[1], theme: "light" }])(
+  "Session stats keeps an expanded turn readable while retrying older turns at $width ($theme)",
   async ({ width, height, theme, mobile }) => {
     await themedViewport(width, height, theme);
     const longModel = `provider/${"long-model-name-".repeat(8)}`;
@@ -204,10 +195,10 @@ it.each(viewports)(
       document.querySelector(mobile ? ".header-rail" : ".side-rail")!,
     );
     const opener = rail.getByRole("button", { name: "Session stats" });
-    expectInViewport(opener.element());
+    expectInViewport(opener.element(), 1);
     await opener.click();
     const panel = page.getByRole("complementary", { name: "Session stats" });
-    expectInViewport(panel.element());
+    expectInViewport(panel.element(), 1);
     await panel.getByText(/Turn \d+ · manual · 1 step/).click();
     const step = panel.getByText("1. Model", { exact: true });
     const details = panel.getByText(longModel, { exact: true });
@@ -216,7 +207,7 @@ it.each(viewports)(
     await tabTo(step.element() as HTMLElement);
     await userEvent.keyboard("{Enter}");
     await expect.element(details).toBeVisible();
-    expectNoHorizontalOverflow(panel.element().querySelector<HTMLElement>(".side-panel-body")!);
+    expectNoHorizontalOverflow(1, panel.element().querySelector(".side-panel-body")!);
 
     const loadOlder = panel.getByRole("button", { name: "Load older turns" });
     await loadOlder.click();
@@ -297,8 +288,8 @@ it.each(viewports)(
     expect(box.left).toBeGreaterThanOrEqual(sidebar.getBoundingClientRect().left);
     expect(box.right).toBeLessThanOrEqual(sidebar.getBoundingClientRect().right + 1);
     expect(box.top).toBeGreaterThanOrEqual(acp.element().getBoundingClientRect().bottom);
-    expectInViewport(panel.element());
-    expectNoHorizontalOverflow(sidebar, panel.element() as HTMLElement);
+    expectInViewport(panel.element(), 1);
+    expectNoHorizontalOverflow(1, sidebar, panel.element());
     if (mobile) expect(acp.element().getBoundingClientRect().height).toBeGreaterThanOrEqual(32);
   },
 );

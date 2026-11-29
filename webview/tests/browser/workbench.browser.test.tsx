@@ -1,4 +1,4 @@
-import { act, fireEvent, render, waitFor } from "@testing-library/react";
+import { fireEvent, render, waitFor } from "@testing-library/react";
 import { useState, type ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { cdp, page, userEvent } from "vitest/browser";
@@ -13,15 +13,21 @@ import { CodeView } from "../../src/panels/FilesPanel";
 import type { UiDialogRequest } from "../../src/state/useServer";
 import { AddAgentDialog, CreateWorkspaceDialog } from "../../src/workspace/dialogs";
 import { UiDialogModal } from "../../src/workspace/UiDialogModal";
-import { initFrame, messagePage } from "../fakeSocket";
+import { initFrame } from "../fakeSocket";
 import { agentsActions } from "../helpers/agentsPanel";
 import {
+  bounds,
   box,
+  button,
   cleanupSocketApp,
   contentsRange,
   emulateTouch,
+  expectTouchCorners,
   get,
+  hits,
   mountSocketApp,
+  socketReceiver,
+  styleOf,
   tapCenter,
 } from "../helpers/appBrowserKit";
 import { diffFile, directory } from "../helpers/fileFixtures";
@@ -35,6 +41,8 @@ const viewports = [
   { width: 390, theme: "dark" },
 ];
 const noop = () => {};
+const focused = (locator: ReturnType<typeof button>) => expect.element(locator).toHaveFocus();
+const escape = () => userEvent.keyboard("{Escape}");
 const originalTheme = document.documentElement.getAttribute("data-theme");
 let touch = false;
 
@@ -51,11 +59,6 @@ function expectHorizontalFit(inner: DOMRect, outer: DOMRect) {
   expect(inner.height).toBeGreaterThan(0);
   expect(inner.left).toBeGreaterThanOrEqual(outer.left - 1);
   expect(inner.right).toBeLessThanOrEqual(outer.right + 1);
-}
-
-function geometryOf(element: Element) {
-  const { left, top, width, height } = box(element);
-  return { left, top, width, height };
 }
 
 const imageName = "a-wide-workbench-image-with-a-long-filename.svg";
@@ -102,19 +105,11 @@ it.each(viewports)(
       objective("core/priority", { title: "Priority clarity", dependsOn: ["core/done"] }),
       objective("core/done", { title: "Completed work", status: "done" }),
     ];
-    const { sock } = mountSocketApp(
-      "lead",
-      initFrame(
-        [
-          workspace("lead", {
-            agents: [agent("a")],
-            projectLink: { projectId: "p", role: "lead" },
-          }),
-        ],
-        { projects: [project("p", { name: "Workbench", objectives })] },
-      ),
-    );
-    act(() => sock.receive(messagePage("lead", [], { hasMore: false })));
+    const projectLink = { projectId: "p", role: "lead" } as const;
+    const lead = workspace("lead", { agents: [agent("a")], projectLink });
+    const boardProject = project("p", { name: "Workbench", objectives });
+    const { sock } = mountSocketApp(lead.id, initFrame([lead], { projects: [boardProject] }));
+    socketReceiver(sock).historyPage(lead.id, [], { hasMore: false });
 
     const filesRail = page.getByRole("button", { name: "Files", exact: true });
     await filesRail.click();
@@ -136,10 +131,15 @@ it.each(viewports)(
     bitmap.close();
     const raw = files.getByRole("link", { name: "Raw" });
     await expect.element(raw).toHaveAttribute("rel", "noopener noreferrer");
-    await userEvent.keyboard("{Escape}");
+    await escape();
     await expect.element(files).not.toBeInTheDocument();
 
-    const boardRail = page.getByRole("button", { name: "Objectives of Workbench" });
+    const rail = get(width === 390 ? ".header-rail" : ".side-rail");
+    const boardRail = button("Objectives of Workbench", page.elementLocator(rail));
+    // BoardPage restores its opener. Establish keyboard focus before opening
+    // it so this checks restoration, regardless of the browser's pointer focus.
+    (boardRail.element() as HTMLElement).focus();
+    await focused(boardRail);
     await boardRail.click();
     const board = page.getByRole("dialog", { name: "Workbench objectives" });
     await expect.element(board.getByPlaceholder("Search objectives…")).toBeVisible();
@@ -160,16 +160,10 @@ it.each(viewports)(
     const dependency = board.getByRole("button", { name: "Completed work" });
     (dependency.element() as HTMLElement).focus();
     await userEvent.keyboard("{Enter}");
-    await expect
-      .element(board.getByRole("complementary", { name: "Completed work" }))
-      .toHaveFocus();
+    await focused(board.getByRole("complementary", { name: "Completed work" }));
     await userEvent.tab();
-    await expect
-      .element(
-        board.getByRole("button", { name: width === 390 ? "Back" : "Ask the lead", exact: true }),
-      )
-      .toHaveFocus();
-    await userEvent.keyboard("{Escape}");
+    await focused(button(width === 390 ? "Back" : "Ask the lead", board));
+    await escape();
 
     await board.getByRole("button", { name: "Notes" }).click();
     const notes = page.getByRole("dialog", { name: "Workbench notes" });
@@ -184,7 +178,7 @@ it.each(viewports)(
       fetch.mock.calls.map(([url]) => url).filter((url) => url.startsWith("api/file/raw")),
     ).toEqual([expect.stringContaining("ws=lead"), expect.stringContaining("project=p")]);
 
-    await userEvent.keyboard("{Escape}");
+    await escape();
     await expect.element(note).not.toBeInTheDocument();
     await expect.element(notes.getByRole("treeitem", { name: imageName })).toBeVisible();
     await notes.getByRole("button", { name: "Objectives" }).click();
@@ -356,14 +350,12 @@ it.each([
       expectHorizontalFit(marks[0], box(preset));
       expectHorizontalFit(box(preset), box(dialog.element()));
     }
-    const choice = presets.getByText("Ayanami");
+    const ayanami = button("Ayanami", dialog);
     await userEvent.tab({ shift: true });
-    await expect.element(dialog.getByRole("button", { name: "Ayanami" })).toHaveFocus();
+    await focused(ayanami);
     await userEvent.keyboard(" ");
-    await expect.element(choice).toBeVisible();
-    await expect
-      .element(dialog.getByRole("button", { name: "Ayanami" }))
-      .toHaveAttribute("aria-pressed", "true");
+    await expect.element(presets.getByText("Ayanami")).toBeVisible();
+    await expect.element(ayanami).toHaveAttribute("aria-pressed", "true");
     expect(submit).not.toHaveBeenCalled();
     await userEvent.tab();
     await userEvent.keyboard("{Enter}");
@@ -398,25 +390,15 @@ it("keeps a background extension request reachable above the phone composer and 
   await session.send("Emulation.setSafeAreaInsetsOverride", { insets: { bottom: 34 } });
   try {
     const agents = [agent("a")];
-    const { sock } = mountSocketApp(
-      "lead",
-      initFrame([workspace("lead", { agents }), workspace("other", { agents })]),
+    const rooms = ["lead", "other"].map((id) => workspace(id, { agents }));
+    const { sock } = mountSocketApp("lead", initFrame(rooms));
+    const { historyPage, receive } = socketReceiver(sock);
+    const content = "Enough history to scroll the transcript. ".repeat(7);
+    const history = Array.from({ length: 18 }, (_, i) =>
+      message(`m${i}`, { timestamp: 1000 + i, content }),
     );
-    act(() => {
-      sock.receive(
-        messagePage(
-          "lead",
-          Array.from({ length: 18 }, (_, i) =>
-            message(`m${i}`, {
-              timestamp: 1000 + i,
-              content: "Enough history to scroll the transcript. ".repeat(7),
-            }),
-          ),
-          { hasMore: false },
-        ),
-      );
-      sock.receive({ type: "ui_dialog_request", dialog: request("other") });
-    });
+    historyPage("lead", history, { hasMore: false });
+    receive({ type: "ui_dialog_request", dialog: request("other") });
     const alert = get(".ui-dialog-alert");
     const composer = get(".input-area");
     const clearance = () => box(composer).top - box(alert).bottom;
@@ -427,8 +409,7 @@ it("keeps a background extension request reachable above the phone composer and 
     fireEvent.change(input, { target: { value: "Draft\n".repeat(12) } });
     await expect.poll(() => top - box(alert).top).toBeGreaterThan(40);
     expect(clearance()).toBeCloseTo(8, 0);
-    const { x, y, width, height } = box(input);
-    expect(document.elementFromPoint(x + width / 2, y + height / 2)).toBe(input);
+    expect(hits(input)).toBe(true);
     const transcript = get(".messages");
     transcript.scrollTop = 0;
     fireEvent.scroll(transcript);
@@ -513,15 +494,17 @@ it.each([
     const block = get(".code-block", container);
     const toggle = page.getByRole("button", { name: "Preview diagram" });
     const copy = page.getByRole("button", { name: "Copy" });
-    if (width === 390) {
-      for (const control of [toggle, copy]) {
-        expect(getComputedStyle(control.element()).opacity).toBe("1");
-        expect(box(control.element()).width).toBeGreaterThanOrEqual(32);
-        expect(box(control.element()).height).toBeGreaterThanOrEqual(32);
+    const controls = [toggle.element(), copy.element()];
+    function expectPreviewControlsHittable() {
+      for (const button of controls) {
+        expect(styleOf(button).opacity).toBe("1");
+        // Probe just inside the corners of the centered 36 × 32 px hit rectangle.
+        expectTouchCorners(button, 36, 32);
       }
     }
-    const watched = [pre, after, toggle.element(), copy.element()];
-    const geometry = () => watched.map(geometryOf);
+    if (width === 390) expectPreviewControlsHittable();
+    const watched = [pre, after, ...controls];
+    const geometry = () => watched.map(bounds);
     const before = geometry();
     const gap = box(after).top - box(pre).bottom;
     try {
@@ -540,11 +523,12 @@ it.each([
     const preview = svg.closest<HTMLElement>(".diagram-preview")!;
     expect(svg.textContent).toContain("Start");
     expect(pre.hidden).toBe(true);
-    expect(box(preview).top).toBeCloseTo(before[0].top, 0);
+    expect(box(preview).top).toBeCloseTo(before[0].y, 0);
     expect(box(after).top - box(preview).bottom).toBeCloseTo(gap, 0);
     expectHorizontalFit(box(preview), box(block));
     expect(block.scrollWidth).toBeLessThanOrEqual(block.clientWidth + 1);
     if (width === 390) {
+      expectPreviewControlsHittable();
       expect(preview.scrollWidth).toBeGreaterThan(preview.clientWidth);
       preview.scrollLeft = 100;
       expect(preview.scrollLeft).toBeGreaterThan(0);
@@ -713,10 +697,10 @@ it("keeps model, effort and agent actions reachable at a narrow panel width", as
   const actions = get(".ap-agent-actions", row);
   expectHorizontalFit(box(actions), box(container.firstElementChild!));
   expect(box(actions).top).toBeLessThan(box(meta).top);
-  const before = geometryOf(row);
+  const before = bounds(row);
   get("button", actions).focus();
   await expect.poll(() => getComputedStyle(actions).opacity).toBe("1");
-  expect(geometryOf(row)).toEqual(before);
+  expect(bounds(row)).toEqual(before);
 });
 
 it.each(viewports)(
@@ -776,18 +760,15 @@ it.each(viewports)(
         content: `${status}:\n\n${reportBody}`,
         from: { workspaceId: "worker-source", name: "modules", role: "worker" },
       });
+    const verboseWorker = {
+      ...workerAgent,
+      name: "Shorekeeper with a long worker identity ".repeat(4).trim(),
+    };
     const { container } = render(
       <div className="messages">
         <MessageItem msg={report("plain", "Finished")} agents={[]} />
         <MessageItem msg={report("enhanced", "Finished")} agents={[]} workerAgent={workerAgent} />
-        <MessageItem
-          msg={report("long", "Progress")}
-          agents={[]}
-          workerAgent={{
-            ...workerAgent,
-            name: `Shorekeeper with a long worker identity `.repeat(4).trim(),
-          }}
-        />
+        <MessageItem msg={report("long", "Progress")} agents={[]} workerAgent={verboseWorker} />
       </div>,
     );
     await document.fonts.ready;

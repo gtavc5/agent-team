@@ -380,7 +380,23 @@ export async function runDemoBrowserSuite(
     await steps.getByRole("button", { name: "Expand steps" }).and(page.locator(":focus")).waitFor();
 
     const checkDiagrams = async (touch = false) => {
-      const dimensions = touch ? [36, 32] : [27, 22];
+      const dimensions = touch ? [28, 22] : [27, 22];
+      const touchPerimeter = async (control: Locator) => {
+        const button = await control.elementHandle();
+        // A partially visible control can have a clipped perimeter even when
+        // Playwright considers its painted box to be visible.
+        await button.evaluate((el) => {
+          el.closest(".code-block")!.scrollIntoView({ block: "center", behavior: "instant" });
+        });
+        await page.waitForFunction((el) => {
+          const { x, y, width, height } = el.getBoundingClientRect();
+          return [-17.75, 17.75].every((dx) =>
+            [-15.75, 15.75].every((dy) =>
+              el.contains(document.elementFromPoint(x + width / 2 + dx, y + height / 2 + dy)),
+            ),
+          );
+        }, button);
+      };
       for (const [language, renderer, label] of [
         ["mermaid", "mermaid", "Preview"],
         ["dot", "graphviz", "SidePanel"],
@@ -400,7 +416,15 @@ export async function runDemoBrowserSuite(
         if (touch) {
           strictEqual(await opacity(toggle), "1");
           strictEqual(await opacity(copy), "1");
-          await toggle.click();
+          await touchPerimeter(copy);
+          await touchPerimeter(toggle);
+          const mark = await toggle.boundingBox();
+          assert(mark, `${language} Preview control should have a visible border box`);
+          await cdp.send("Input.dispatchTouchEvent", {
+            type: "touchStart",
+            touchPoints: [{ x: mark.x - 2, y: mark.y + mark.height / 2 }],
+          });
+          await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
         } else {
           await checkDesktopControl(block, toggle, copy, copy);
           await page.keyboard.press("Enter");
@@ -422,6 +446,10 @@ export async function runDemoBrowserSuite(
             copyBox.x + copyBox.width <= hostBox.x + hostBox.width,
           `${language} diagram actions should fit without overlap`,
         );
+        if (touch) {
+          await touchPerimeter(copy);
+          await touchPerimeter(show);
+        }
         await copyFrom(block, source.replace(/\r?\n$/, ""));
         deepStrictEqual(
           await size(block.getByRole("button", { name: "Copied", exact: true })),

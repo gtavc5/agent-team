@@ -8,14 +8,19 @@ import type { Workspace } from "../../src/state/useServer";
 import { initFrame } from "../fakeSocket";
 import {
   box,
+  centerY,
   cleanupSocketApp,
   contentsRange,
   emulateMotion,
   emulateTouch,
+  expectNoHorizontalOverflow,
   get,
+  hits as isHitTarget,
   mountSocketApp,
   socketReceiver,
   tapCenter,
+  tapPoint,
+  useTheme,
 } from "../helpers/appBrowserKit";
 import { nextPaint } from "../helpers/browser";
 import { agent, message, mobileAttention, project, workspace } from "../helpers/fixtures";
@@ -45,19 +50,45 @@ function mountTeam(active: string, sessions: Workspace[], projects = [team]) {
   return { view, sock, ...socketReceiver(sock) };
 }
 
-function expectNoHorizontalOverflow() {
+function expectDrawerFits() {
   expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(innerWidth);
-  for (const element of [document.body, get(".main-panel"), get(".sidebar")]) {
-    expect(element.scrollWidth, element.className).toBeLessThanOrEqual(element.clientWidth);
-  }
+  expectNoHorizontalOverflow(0, document.body, get(".main-panel"), get(".sidebar"));
 }
 
 const rectCoords = ({ left, top, width, height }: DOMRect) => [left, top, width, height];
 
-function isHitTarget(element: Element, rect = box(element)) {
-  return element.contains(
-    document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2),
-  );
+async function openDrawerByTouch() {
+  // The closing shield must clear before another tap can reach the menu.
+  await expect.poll(() => document.querySelector(".sidebar-overlay")).toBeNull();
+  await tapCenter(get(".mobile-menu-btn"), true);
+  await expect.poll(() => Math.round(box(".sidebar").left)).toBe(0);
+}
+
+function expectPills(row: HTMLElement, actions: HTMLElement[], count?: HTMLElement) {
+  const frame = box(row);
+  // Measure the painted marks, then probe the transparent perimeters separately.
+  for (const pill of count ? [count, ...actions] : actions) {
+    expect([box(pill).height, centerY(box(pill))]).toEqual([18, centerY(frame)]);
+    if (count)
+      expect(getComputedStyle(pill).backgroundColor).toBe(getComputedStyle(count).backgroundColor);
+  }
+  let previous: DOMRect | undefined;
+  for (const action of actions) {
+    const mark = box(action);
+    const dx = mark.width / 2 + 4;
+    expect(Math.min(mark.left - frame.left, frame.right - mark.right)).toBeGreaterThanOrEqual(4);
+    expect(Math.min(mark.top - frame.top, frame.bottom - mark.bottom)).toBeGreaterThanOrEqual(9);
+    expect(isHitTarget(action, mark, -dx, -18)).toBe(true);
+    expect(isHitTarget(action, mark, dx, 18)).toBe(true);
+    for (const y of [frame.top - 0.25, frame.bottom + 0.25]) {
+      expect(isHitTarget(action, mark, 0, y - centerY(mark))).toBe(false);
+    }
+    if (previous) {
+      const hit = document.elementFromPoint((previous.right + mark.left) / 2, centerY(mark));
+      expect(actions.some((item) => item.contains(hit))).toBe(false);
+    }
+    previous = mark;
+  }
 }
 
 let touch = false;
@@ -135,22 +166,24 @@ it("keeps the drawer badge through native mobile reading, peeking and resolving"
       expect(badge?.textContent).toBe(String(count));
       expect(badge?.classList.contains("attention-badge-your-turn")).toBe(true);
     } else expect(badge).toBeNull();
-    expectNoHorizontalOverflow();
-  };
-  const openMenu = async () => {
-    // The closing shield must clear before another native tap can reach the menu.
-    await expect.poll(() => document.querySelector(".sidebar-overlay")).toBeNull();
-    await tapCenter(menu, true);
-    await expect.poll(() => Math.round(box(".sidebar").left)).toBe(0);
+    expectDrawerFits();
   };
   const tapRow = async (name: string) => {
     await expect.poll(() => row(name)).toBeTruthy();
     await tapCenter(row(name)!, true);
   };
 
+  // An authoritative read on another device clears a background badge, too.
+  await expectBadge(2);
+  receive({ type: "workspace_seen", workspaceId: unread.id });
+  await expectBadge(1);
+  receive({ type: "workspace_updated", workspace: { ...waiting, awaitsUser: false } });
+  await expectBadge(0);
+  receive({ type: "workspace_updated", workspace: waiting });
+  receive({ type: "workspace_attention", workspaceId: unread.id, unread: unread.unread });
   // Eight unread messages still count as just one session.
   await expectBadge(2);
-  await openMenu();
+  await openDrawerByTouch();
   await expectBadge(2);
   const unfold = button("Unfold Project");
   await expect.element(unfold).toHaveAttribute("aria-expanded", "false");
@@ -171,10 +204,10 @@ it("keeps the drawer badge through native mobile reading, peeking and resolving"
   await expectBadge(1);
 
   // Selecting B excludes it from the count but cannot resolve it.
-  await openMenu();
+  await openDrawerByTouch();
   await tapRow(waiting.name);
   await expectBadge(0);
-  await openMenu();
+  await openDrawerByTouch();
   const selected = row(waiting.name)!;
   expect(selected.classList.contains("active")).toBe(true);
   const yourTurn = get(".session-attention", selected);
@@ -187,6 +220,85 @@ it("keeps the drawer badge through native mobile reading, peeking and resolving"
   await expectBadge(0);
   expect(consoleError).not.toHaveBeenCalled();
 });
+
+it.each(["light", "dark"])(
+  "separates mobile drawer row taps from compact action pills (%s)",
+  async (theme) => {
+    await page.viewport(402, 674);
+    useTheme(theme);
+    touch = true;
+    await emulateTouch(true);
+    expect(matchMedia("(hover: none) and (pointer: coarse)").matches).toBe(true);
+    const lead = teamSession("lead");
+    const first = teamSession("Perseus");
+    const second = teamSession("Shorekeeper");
+    const archived = teamSession("Archived worker", { archivedAt: Date.now() });
+    localStorage.setItem("wsGroupOverrides", JSON.stringify({ "project:team": false }));
+    const { sock, historyPage } = mountTeam(lead.id, [lead, first, second, archived]);
+    historyPage(lead.id, []);
+    await openDrawerByTouch();
+    await document.fonts.ready;
+    const header = get(".ws-group-header.active.current");
+    expect(box(header).height).toBeGreaterThanOrEqual(38);
+    const count = get(".ws-group-count", header);
+    const actions = [".ws-group-add", ".ws-group-pill", ".task-delete"].map((sel) =>
+      get(sel, header),
+    );
+    expect(count.textContent).toBe("2");
+    expectPills(header, actions, count);
+
+    const unfold = button("Unfold Project").element();
+    expect(box(unfold).right).toBeLessThan(box(get(".ws-group-label", header)).left);
+    await tapCenter(unfold, true);
+    const top = row(first.name)!;
+    const bottom = row(second.name)!;
+    for (const item of [top, bottom]) expect(box(item).height).toBeGreaterThanOrEqual(38);
+    expect(box(top).top).toBeGreaterThanOrEqual(box(header).bottom);
+    expect(box(bottom).top - box(top).bottom).toBeGreaterThanOrEqual(2);
+    expect(box(".ws-archive-toggle").height).toBeGreaterThanOrEqual(36);
+    expect(box(".ws-archive-toggle").top).toBeGreaterThanOrEqual(box(bottom).bottom);
+    await tapCenter(get(".ws-archive-toggle"), true);
+    const archivedRow = row(archived.name)!;
+    const archivedCenter = (selector: string) => centerY(box(get(selector, archivedRow)));
+    expect(
+      Math.abs(archivedCenter(".task-status") - archivedCenter(".task-name")),
+    ).toBeLessThanOrEqual(2);
+    await tapCenter(get(".ws-archive-toggle"), true);
+    actions.at(-1)!.focus();
+    await userEvent.tab();
+    const inactiveArchive = get(".task-archive", top);
+    expect(document.activeElement).toBe(inactiveArchive);
+    expectPills(top, [inactiveArchive, get(".task-delete", top)]);
+    inactiveArchive.blur();
+
+    const tapRowEdge = async (item: HTMLElement, edge: "bottom" | "top", right = false) => {
+      const rect = box(item);
+      const point = {
+        x: right ? rect.right - 19 : rect.left + 35,
+        y: rect[edge] + (edge === "top" ? 4 : -4),
+      };
+      const hit = document.elementFromPoint(point.x, point.y);
+      expect(item.contains(hit)).toBe(true);
+      expect(hit?.closest("button")).toBeNull();
+      await tapPoint(point);
+    };
+    const expectActiveSession = ({ name, project }: Workspace) =>
+      expect
+        .element(page.elementLocator(get(".panel-title")))
+        .toHaveTextContent(`${name} — ${project}`);
+    await tapRowEdge(top, "bottom", true);
+    await expectActiveSession(first);
+    historyPage(first.id, []);
+    await openDrawerByTouch();
+    expect(top.classList.contains("active")).toBe(true);
+    expectPills(top, [get(".task-archive", top), get(".task-delete", top)]);
+    await tapRowEdge(bottom, "top");
+    await expectActiveSession(second);
+    expect(sock.frames("archive_workspace", "delete_workspace")).toEqual([]);
+    expect(document.querySelector(".dialog")).toBeNull();
+    expectDrawerFits();
+  },
+);
 
 it("opens a folded session from search and uploads a snapshot only on explicit capture", async () => {
   await page.viewport(1280, 800);
@@ -272,7 +384,7 @@ it("opens a folded session from search and uploads a snapshot only on explicit c
     box(".sidebar").width,
   );
   await expect.element(page.getByText(`Snapshot saved: ${savedPath}`)).toBeVisible();
-  expectNoHorizontalOverflow();
+  expectDrawerFits();
 });
 
 type PilotMetadata = Pick<Workspace, "archivedAt" | "createdAt"> & {
@@ -323,7 +435,7 @@ it("keeps the archive label and scroll width anchored when a native drawer list 
   expect(isHitTarget(archive, renderedLabel())).toBe(true);
   expect(getComputedStyle(mark).transform).not.toBe(caretBefore);
   expect(mark.getAnimations()).toHaveLength(0);
-  expectNoHorizontalOverflow();
+  expectDrawerFits();
 
   // Send a platform wheel event, not a scripted scrollTop assignment.
   const frame = window.frameElement!.getBoundingClientRect();
@@ -345,6 +457,30 @@ it("keeps the archive label and scroll width anchored when a native drawer list 
   expect(list.scrollHeight).toBe(list.clientHeight);
   expect(list.clientWidth).toBe(widthBefore);
   expect(rectCoords(renderedLabel())).toEqual(labelBefore);
+});
+
+it("does not reserve hidden action space when a narrow desktop row's Quiet badge receives focus", async () => {
+  await page.viewport(720, 640);
+  expect(matchMedia("(hover: hover)").matches).toBe(true);
+  const now = Date.now();
+  vi.spyOn(Date, "now").mockReturnValue(now);
+  const lead = teamSession("lead");
+  const worker = teamSession("Quiet worker", {
+    agents: [{ ...teamAgent, busy: true, lastStreamAt: now - 120_000 }],
+  });
+  mountTeam(lead.id, [lead, worker]);
+  await tapCenter(get(".mobile-menu-btn"), true);
+  await expect.poll(() => box(".sidebar").left).toBe(0);
+  await page.elementLocator(get(".sidebar-header")).hover();
+  const quietRow = row(worker.name)!;
+  const quiet = get(".session-silence-quiet", quietRow);
+  const actions = get(".task-hover", quietRow);
+  const right = box(quiet).right;
+  quiet.focus();
+  expect(document.activeElement).toBe(quiet);
+  expect(getComputedStyle(actions).position).toBe("absolute");
+  expect(getComputedStyle(actions).opacity).toBe("0");
+  expect(box(quiet).right).toBe(right);
 });
 
 it("keeps Quiet and the archive action reachable on a selected row by hover and keyboard", async () => {
@@ -386,5 +522,5 @@ it("keeps Quiet and the archive action reachable on a selected row by hover and 
   await archive.click();
   expect(sock.frames()).toContainEqual({ type: "archive_workspace", workspaceId: worker.id });
   await nextPaint();
-  expectNoHorizontalOverflow();
+  expectDrawerFits();
 });

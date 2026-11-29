@@ -1,7 +1,10 @@
 import { render } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { page, userEvent, type Locator } from "vitest/browser";
 import type {} from "@vitest/browser-playwright";
+import { FileOpenContext } from "../../src/chat/fileRef";
+import { MdBlock } from "../../src/chat/markdown";
 import { BannerItem, EventItem, MessageItem, StepGroup } from "../../src/chat/messages";
 import { TranscriptChoiceScope } from "../../src/chat/transcriptChoices";
 import { AgentsPanel } from "../../src/panels/AgentsPanel";
@@ -10,22 +13,38 @@ import { Sidebar } from "../../src/sidebar/Sidebar";
 import { agentNameColor } from "../../src/workspace/agents";
 import { FakeSocket, initFrame } from "../fakeSocket";
 import {
+  bounds,
   box,
   centerY,
   cleanupSocketApp,
+  contentsRange,
   emulateMotion,
   emulateTouch,
+  expectInViewport,
+  expectNoHorizontalOverflow,
+  expectTouchCorners,
   get,
+  hits,
+  hover,
+  styleOf,
   mountSocketApp,
   socketReceiver,
   tapCenter,
+  tapPoint,
   themes,
-  useTheme,
+  useTheme as applyTheme,
 } from "../helpers/appBrowserKit";
 import { agentsActions } from "../helpers/agentsPanel";
 import { nextPaint } from "../helpers/browser";
 import { paintedContrast } from "../helpers/contrast";
-import { agent, message, workspace } from "../helpers/fixtures";
+import {
+  agent,
+  message,
+  project,
+  quotaReading,
+  systemStatusFixture,
+  workspace,
+} from "../helpers/fixtures";
 import { sidebarProps, stubHealth } from "../helpers/sidebar";
 import "../../src/fonts/sarasa-mono-sc/regular/result.css";
 import "../../src/fonts/sarasa-mono-sc/bold/result.css";
@@ -89,35 +108,24 @@ function expectVisibleFocus(element: Element) {
 
 // These are hittable CSS rectangles, not the size of the painted glyphs.
 function expectHittable(element: Element, minimum = 1) {
-  const { left, top, right, bottom, width, height } = box(element);
-  expect(width).toBeGreaterThanOrEqual(minimum);
-  expect(height).toBeGreaterThanOrEqual(minimum);
-  expect(left).toBeGreaterThanOrEqual(0);
-  expect(top).toBeGreaterThanOrEqual(0);
-  expect(right).toBeLessThanOrEqual(innerWidth);
-  expect(bottom).toBeLessThanOrEqual(innerHeight);
-  for (const x of [left + width / 4, right - width / 4]) {
-    expect(element.contains(document.elementFromPoint(x, top + height / 2))).toBe(true);
-  }
-}
-
-function bounds(el: Element) {
-  const { x, y, width, height } = box(el);
-  return { x, y, width, height };
+  const rect = box(element);
+  expectInViewport(element);
+  expect(Math.min(rect.width, rect.height)).toBeGreaterThanOrEqual(minimum);
+  for (const sign of [-1, 1]) expect(hits(element, rect, (sign * rect.width) / 4)).toBe(true);
 }
 
 function composerGeometry() {
   return {
     document: [document.documentElement.scrollWidth, document.documentElement.scrollHeight],
-    transcript: bounds(get(".messages")),
-    input: bounds(get(".chat-input")),
+    transcript: bounds(".messages"),
+    input: bounds(".chat-input"),
     stop: bounds(trigger().element()),
   };
 }
 
 function expectComposerActionsFit() {
   expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(innerWidth);
-  expect(get(".input-row").scrollWidth).toBeLessThanOrEqual(get(".input-row").clientWidth);
+  expectNoHorizontalOverflow(0, get(".input-row"));
   expectHittable(trigger().element(), 40);
   expectHittable(page.getByRole("button", { name: "Queue", exact: true }).element(), 40);
 }
@@ -319,6 +327,7 @@ async function queuedConflictGeometry() {
   const label = get(".queued-label", row);
   const time = get(".message-time", row);
   const confirmElement = get(".queued-confirm-action", row);
+  const glyph = get(".queued-confirm-glyph", confirmElement);
   const removeElement = get(".queued-cancel:not(.queued-confirm-action)", row);
   const geometry = () => ({
     badge: bounds(badge),
@@ -338,6 +347,8 @@ async function queuedConflictGeometry() {
   const rest = geometry();
   // Element boxes prove that no invisible 18px action slot remains at rest.
   expect(rest.confirmWidth).toBe(0);
+  expect(styleOf(confirmElement).pointerEvents).toBe("none");
+  expect(styleOf(glyph).opacity).toBe("0");
   expect(rest.badge.height).toBe(17);
   expect(rest.badge.width).toBeCloseTo(box(label).width + box(removeElement).width + 10);
   expect(box(removeElement).left).toBeCloseTo(box(label).right);
@@ -365,7 +376,8 @@ async function queuedConflictGeometry() {
   ).toBe(true);
   expect(label.textContent).toBe("!");
   expectExpanded(rest);
-  expect(transitionProperties).toContain("width");
+  expect(transitionProperties).toEqual(expect.arrayContaining(["width", "opacity"]));
+  await expect.poll(() => styleOf(glyph).opacity).toBe("1");
   expectVisibleFocus(confirm.element());
   expectLegible(label);
   expectLegible(confirm.element());
@@ -388,7 +400,10 @@ async function queuedConflictGeometry() {
   transitionProperties.length = 0;
   await userEvent.keyboard("{Enter}");
   await expect.element(confirm).toBeVisible();
-  expect(getComputedStyle(confirmElement).transitionDuration).toBe("0s");
+  expect([confirmElement, glyph].map((element) => styleOf(element).transitionDuration)).toEqual([
+    "0s",
+    "0s",
+  ]);
   expect(badge.getAnimations({ subtree: true })).toHaveLength(0);
   expectExpanded(rest);
   await escapeConflict(false);
@@ -614,28 +629,13 @@ async function sidebarRevealGeometry() {
       <Sidebar
         {...sidebarProps({
           systemStatus: {
+            ...systemStatusFixture,
             osName: "Test OS",
-            osArch: "arm64",
-            cpuModel: "Test CPU",
-            cpuCores: 8,
             cpuUsage: 25,
             memUsed: 2 * 1024 ** 3,
             memTotal: 8 * 1024 ** 3,
-            uptime: 1,
-            hostname: "test",
           },
-          quota: {
-            refreshing: false,
-            rows: [
-              {
-                provider: "openai-codex",
-                name: "Codex",
-                availability: "available",
-                observedAt: Date.now(),
-                windows: [{ label: "5h", usedPct: 40 }],
-              },
-            ],
-          },
+          quota: quotaReading(Date.now()),
         })}
       />
     </div>,
@@ -665,6 +665,15 @@ async function sidebarRevealGeometry() {
     );
   };
   const disclosures = [strip, resources, details];
+  const toggleBoth = async () => {
+    await debug.click();
+    await quota.click();
+  };
+  const focusSearchFromDebug = async () => {
+    debug.element().focus();
+    await userEvent.tab();
+    expect(document.activeElement).toBe(get(".search-bar input"));
+  };
   const expectDisclosure = (open: boolean, ...elements: HTMLElement[]) => {
     for (const element of elements) {
       const height = expect(box(element).height, element.className);
@@ -677,10 +686,7 @@ async function sidebarRevealGeometry() {
   expectDisclosure(false, ...disclosures);
   expect(getComputedStyle(quotaPanel).scrollbarGutter).toBe("stable");
   const quotaWidth = quotaPanel.clientWidth;
-  (debug.element() as HTMLElement).focus();
-  await userEvent.tab();
-  expect(document.activeElement).toBe(get(".search-bar input"));
-
+  await focusSearchFromDebug();
   await debug.click();
   await settle(strip, resources);
   expectDisclosure(true, strip, resources);
@@ -696,33 +702,27 @@ async function sidebarRevealGeometry() {
   expect(quotaPanel.clientWidth).toBe(quotaWidth);
   expect(transitionProperties).toContain("grid-template-rows");
 
-  await debug.click();
-  await quota.click();
+  await toggleBoth();
   await settle(...disclosures);
   expectDisclosure(false, ...disclosures);
   await expect.element(capture).not.toBeInTheDocument();
   expect(getComputedStyle(details).opacity).toBe("0");
-  (debug.element() as HTMLElement).focus();
-  await userEvent.tab();
-  expect(document.activeElement).toBe(get(".search-bar input"));
-  expect(sidebar.scrollWidth).toBeLessThanOrEqual(sidebar.clientWidth);
-  expect(quotaPanel.scrollWidth).toBeLessThanOrEqual(quotaPanel.clientWidth);
+  await focusSearchFromDebug();
+  expectNoHorizontalOverflow(0, sidebar, quotaPanel);
   expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(innerWidth);
 
   await emulateMotion("reduce");
   expect(matchMedia("(prefers-reduced-motion: reduce)").matches).toBe(true);
   transitionProperties.length = 0;
   gridTransitionTargets.clear();
-  await debug.click();
-  await quota.click();
+  await toggleBoth();
   await nextPaint();
   expectDisclosure(true, ...disclosures);
   for (const element of disclosures) {
     expect(getComputedStyle(element).transitionDuration).toBe("0s");
     expect(element.getAnimations()).toHaveLength(0);
   }
-  await debug.click();
-  await quota.click();
+  await toggleBoth();
   expectDisclosure(false, ...disclosures);
   expect(transitionProperties).toEqual([]);
   expect(gridTransitionTargets.size).toBe(0);
@@ -775,6 +775,229 @@ async function reducedMotion() {
   expect(motionStarted).not.toHaveBeenCalled();
 }
 
+const fence = (code: string, lang = "") => `\`\`\`${lang}\n${code}\n\`\`\``;
+const tool = (toolName: string, body: string) => (
+  <EventItem ev={{ kind: "tool_use", toolName, content: `**${toolName}**${body}` }} />
+);
+const summary = (name: string, path: string) => tool(name, ` \`${path}\``);
+const msg = (kind: "agent" | "system", content: string) => (
+  <MessageItem msg={message(kind, { kind, content })} agents={[]} />
+);
+const readPath = "/src/example.ts";
+const command = "printf '%s' 'a one-line command'";
+const codeLine = "One line of message code";
+const diagram = fence("digraph { a -> b }", "dot");
+const copyButton = (root: ParentNode) => get(".copy-btn", root);
+const renderCopyMessage = (children: ReactNode) =>
+  render(
+    <div className="message" style={{ display: "block" }}>
+      {children}
+    </div>,
+  ).container;
+
+function compactCopy(button: HTMLElement, surface: HTMLElement) {
+  const mark = box(button);
+  const frame = box(surface);
+  const insets = [mark.top - frame.top, frame.bottom - mark.bottom];
+  // Measure the painted border box and the real hit tree independently.
+  expect([mark.width, mark.height]).toEqual([28, 22]);
+  expect(styleOf(button)).toMatchObject({ opacity: "1", borderTopWidth: "1px" });
+  expect(Math.min(...insets)).toBeGreaterThan(0);
+  expect(Math.abs(insets[0] - insets[1])).toBeLessThanOrEqual(2);
+  expect(frame.right - mark.right).toBeGreaterThanOrEqual(5);
+  expect(mark.left).toBeGreaterThan(frame.left);
+  expectTouchCorners(button, 36, 32);
+  return mark;
+}
+
+async function touchCopy() {
+  expect(matchMedia("(hover: none) and (pointer: coarse)").matches).toBe(true);
+  const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+  const container = renderCopyMessage(
+    <>
+      {summary("Read", readPath)}
+      {tool("Bash", `\n${fence(command, "bash")}`)}
+      {msg("agent", `${fence(codeLine)}\n\n${diagram}`)}
+      {msg("system", fence("System code"))}
+    </>,
+  );
+  await document.fonts.ready;
+  const blocks = [...container.querySelectorAll<HTMLElement>(".event-summary-line, .code-block")];
+  const expected = [readPath, command, codeLine, "digraph { a -> b }", "System code"];
+  expect(blocks).toHaveLength(expected.length);
+  for (const [i, block] of blocks.entries()) {
+    const surface = get("pre", block) ?? block;
+    const text = get("code", surface);
+    const toggle = get(".diagram-toggle", block);
+    if (toggle) compactCopy(toggle, surface);
+    const mark = compactCopy(copyButton(block), surface);
+    expect(contentsRange(text).getBoundingClientRect().right).toBeLessThan(mark.left - 4);
+    const css = styleOf(surface);
+    const oneLine = (["Top", "Bottom"] as const).reduce(
+      (px, side) => px + parseFloat(css[`padding${side}`]) + parseFloat(css[`border${side}Width`]),
+      parseFloat(css.lineHeight),
+    );
+    expect(Math.abs(box(surface).height - oneLine)).toBeLessThanOrEqual(1);
+    write.mockClear();
+    await tapPoint({ x: mark.left - 2, y: centerY(mark) });
+    await expect.poll(() => write.mock.calls).toEqual([[expected[i]]]);
+  }
+  const whole = get(".message-actions .btn-copy-message", container);
+  expect(getComputedStyle(whole, "::after").content).toBe("none");
+  write.mockClear();
+  await tapCenter(whole, true);
+  await expect.poll(() => write.mock.calls[0]?.[0]).toContain(codeLine);
+}
+
+async function wrappedImageCopy() {
+  const open = vi.fn();
+  const path = `/captures/${"a".repeat(88)}.png`;
+  const container = renderCopyMessage(
+    <FileOpenContext value={open}>{summary("ViewImage", path)}</FileOpenContext>,
+  );
+  await document.fonts.ready;
+  const ref = get('.event-summary-line code[role="button"]', container);
+  const [first, ...lines] = contentsRange(ref).getClientRects();
+  const second = lines.find((rect) => rect.width > 0 && rect.top > first.top)!;
+  const point = { x: second.right - 2, y: second.top + 2 };
+  expect(point.x).toBeLessThan(box(copyButton(container)).left - 4);
+  expect(ref.contains(document.elementFromPoint(point.x, point.y))).toBe(true);
+  await tapPoint(point);
+  expect(open).toHaveBeenCalledExactlyOnceWith(path, { literalPath: true });
+}
+
+async function desktopCopy() {
+  await emulateMotion("reduce"); // Do not depend on background-tab animation scheduling.
+  expect(matchMedia("(hover: hover)").matches).toBe(true);
+  const container = renderCopyMessage(
+    <>
+      <button type="button">Before copy</button>
+      {summary("Read", readPath)}
+      <div className="message-content">
+        <MdBlock>{diagram}</MdBlock>
+      </div>
+    </>,
+  );
+  const before = get("button", container);
+  const blocks = [...container.querySelectorAll(".event-summary-line, .code-block--diagram")];
+  const controls = blocks.map((block) => ({ block, copy: copyButton(block) }));
+  expect(controls).toHaveLength(2);
+  await hover(before);
+  for (const { block, copy } of controls) {
+    expect([
+      styleOf(copy).opacity,
+      getComputedStyle(copy, "::after").content,
+      box(copy).width,
+    ]).toEqual(["0", "none", 27]);
+    await hover(get("code", block));
+    await expect.poll(() => block.matches(":hover"), { message: block.className }).toBe(true);
+    await expect.poll(() => styleOf(copy).opacity, { message: block.className }).toBe("1");
+  }
+  await hover(before);
+  before.focus();
+  for (const { copy } of controls) {
+    await userEvent.tab();
+    expectVisibleFocus(copy);
+    await expect.poll(() => styleOf(copy).opacity).toBe("1");
+  }
+}
+
+async function stickyCopy() {
+  const line = `const value = '${"long code ".repeat(20)}';`;
+  const { container } = render(
+    <div className="messages" style={{ height: 270 }}>
+      <div className="message-content">
+        <MdBlock>{fence(Array(50).fill(line).join("\n"), "ts")}</MdBlock>
+      </div>
+    </div>,
+  );
+  const scroller = get(".messages", container);
+  const pre = get("pre", container);
+  pre.scrollLeft = 140;
+  scroller.scrollTop = 300;
+  await nextPaint();
+  expect([pre.scrollLeft, scroller.scrollTop]).toEqual([140, 300]);
+  const copy = copyButton(container);
+  const mark = box(copy);
+  expect(mark.top - box(scroller).top).toBe(5 + parseFloat(styleOf(scroller).paddingTop));
+  expect(document.elementFromPoint(mark.left - 2, mark.top + 1)).toBe(copy);
+  expect(mark.right).toBeLessThan(box(pre).right);
+}
+
+function mountHeader(sealed: boolean, short = true, role: "lead" | "worker" = "worker") {
+  const branch = short ? "main" : "feat/codex-0.172-models";
+  const pr = { number: 123, url: "https://example.test/pull/123", title: "Long PR title" };
+  const room = workspace("mobile", {
+    git: { branch, dirty: short ? 0 : 11, ahead: short ? 0 : 2, behind: short ? 0 : 4 },
+    pr: short ? undefined : { ...pr, state: "open", draft: false, checks: "success" },
+    projectLink: { projectId: "p", role },
+  });
+  stubHealth();
+  const p = project("p", { status: sealed ? "sealed" : "active" });
+  mountSocketApp(room.id, initFrame([room], { projects: [p] }));
+  return get(".panel-header");
+}
+
+function checkRail(header: HTMLElement, short: boolean) {
+  const rail = get(".header-rail", header);
+  const branch = get(".ws-info-branch", header);
+  const buttons = [...rail.querySelectorAll(".rail-btn")];
+  expect(buttons).toHaveLength(5);
+  expect(buttons[4]).toHaveAccessibleName("Session stats");
+  let right = box(branch).right;
+  for (const button of buttons) {
+    const mark = box(button);
+    expect(mark.top).toBe(box(rail).top);
+    expect(mark.left).toBeGreaterThanOrEqual(right);
+    expect(mark.width).toBeGreaterThanOrEqual(36);
+    expect(mark.height).toBeGreaterThanOrEqual(40);
+    expectInViewport(button);
+    expect(hits(button, mark)).toBe(true);
+    right = mark.right;
+  }
+  if (short) return;
+  const name = get(".ws-branch-name", branch);
+  expect(styleOf(name).textOverflow).toBe("ellipsis");
+  expect(name.scrollWidth).toBeGreaterThan(name.clientWidth);
+  expect(name.clientWidth).toBeGreaterThan(0);
+  const badges = [...branch.querySelectorAll(".git-badge")];
+  expect(badges.map((badge) => badge.textContent)).toEqual(["●11", "↑2", "↓4"]);
+  for (const badge of badges) expect(box(badge).right).toBeLessThanOrEqual(box(branch).right);
+  const pr = get(".pr-card", header);
+  expect(get(".pr-number", pr).textContent).toBe("#123");
+  expect(box(get(".pr-checks-success", pr)).width).toBeGreaterThan(0);
+  expect(box(pr).left).toBeGreaterThanOrEqual(box(branch).right);
+  expect(box(pr).right).toBeLessThanOrEqual(box(rail).left);
+}
+
+async function mobileRail(theme: Theme) {
+  for (const sealed of [false, true]) {
+    const heights = [];
+    for (const short of [true, false]) {
+      applyTheme(theme);
+      const header = mountHeader(sealed, short, short !== sealed ? "lead" : "worker");
+      await document.fonts.ready;
+      checkRail(header, short);
+      if (sealed) {
+        const banner = get(".sealed-banner", header);
+        expect(styleOf(get(".sealed-badge", header)).display).toBe("none");
+        expect(banner.textContent).toContain("read-only");
+        expect(box(banner).top).toBeGreaterThanOrEqual(box(get(".header-rail", header)).bottom);
+      }
+      heights.push(box(header).height);
+      cleanupSocketApp();
+    }
+    expect(heights[0]).toBe(heights[1]);
+  }
+}
+
+function desktopRail() {
+  mountHeader(true);
+  expect(box(".panel-header .sealed-badge").height).toBeGreaterThan(0);
+  expect(styleOf(get(".header-rail")).display).toBe("none");
+  expect(box(".side-rail").width).toBeGreaterThan(0);
+}
+
 type Theme = (typeof themes)[number];
 type Viewport = { width: number; height?: number; touch?: boolean };
 const desktop = { width: 1280 };
@@ -782,15 +1005,23 @@ const phone = { width: 390, height: 844, touch: true };
 const compact = { ...phone, height: 800 };
 
 // Keep the viewport/theme witness explicit for each production surface.
-function specimen(surface: string, run: () => Promise<void>, theme: Theme, viewport: Viewport) {
+type Probe = () => void | Promise<void>;
+function specimen(surface: string, run: Probe, theme: Theme, viewport: Viewport) {
   return { surface, run, theme, ...viewport };
 }
-function bothWidths(surface: string, run: () => Promise<void>, theme: Theme) {
+function bothWidths(surface: string, run: Probe, theme: Theme) {
   return [desktop, phone].map((viewport) => specimen(surface, run, theme, viewport));
 }
 
+const copyPhone = { ...phone, width: 402, height: 674 };
+
 const specimens = [
   ...themes.flatMap((theme) => [
+    specimen("single-line touch copy", touchCopy, theme, copyPhone),
+    specimen("desktop copy hover and focus", desktopCopy, theme, desktop),
+    ...[360, 402].map((width) =>
+      specimen("single-row header rail", () => mobileRail(theme), theme, { ...copyPhone, width }),
+    ),
     specimen("composer quote text and focus", () => quoteAlignment(theme), theme, {
       width: 1200,
       height: 640,
@@ -808,6 +1039,10 @@ const specimens = [
     ...bothWidths("sidebar disclosure motion and access", sidebarRevealGeometry, theme),
     specimen("companion Pin enabled and disabled", disabledPin, theme, { width: 1000 }),
   ]),
+  specimen("tablet touch copy", touchCopy, "light", { ...copyPhone, width: 1024, height: 768 }),
+  specimen("wrapped image path", wrappedImageCopy, "dark", { ...copyPhone, width: 360 }),
+  specimen("sticky touch copy", stickyCopy, "dark", { ...copyPhone, width: 360 }),
+  specimen("desktop sealed header", desktopRail, "dark", desktop),
   specimen("transcript status and disclosure in reduced motion", reducedMotion, "dark", compact),
   ...[390, 320].map((width) =>
     specimen("composer Stop with touch and keyboard", narrowStop, "light", { ...phone, width }),
@@ -820,7 +1055,7 @@ it.each(specimens)(
   "$surface at $width px in $theme",
   async ({ width, height = 800, theme, touch, run }) => {
     await page.viewport(width, height);
-    useTheme(theme);
+    applyTheme(theme);
     if (touch) await emulateTouch(true);
     await run();
   },

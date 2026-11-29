@@ -8,12 +8,6 @@
   );
 }
 
-@media (hover: none) {
-  .code-block--diagram {
-    --diagram-action-width: 36px;
-  }
-}
-
 .code-block--diagram > pre[hidden] {
   display: none;
 }
@@ -35,6 +29,22 @@
   flex: none;
   width: var(--diagram-action-width);
   margin: 0;
+}
+
+@media (hover: none) {
+  .code-block.code-block--diagram {
+    --diagram-action-width: 28px;
+    /* Leave room for both enlarged touch targets. */
+    --diagram-action-gap: 10px;
+    --code-copy-end: calc(var(--diagram-status-end) + 1px);
+  }
+  .code-block .code-block-actions {
+    top: 5px;
+    margin-top: var(--code-copy-inset);
+  }
+  .code-block .code-block-actions .copy-btn {
+    position: relative;
+  }
 }
 
 .diagram-preview {
