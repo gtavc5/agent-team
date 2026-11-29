@@ -295,8 +295,8 @@ export const BoardPage = memo(function BoardPage({
     if (filter.archive && archivedCount === 0) setFilter((f) => ({ ...f, archive: false }));
   }, [filter.archive, archivedCount]);
 
-  // Focus moves into the page and goes back where it was on close.
-  useEffect(() => {
+  // Pick up the opener restored by the loading dialog before the page is interactive.
+  useLayoutEffect(() => {
     const opener = document.activeElement as HTMLElement | null;
     pageRef.current?.focus();
     return () => opener?.focus?.();

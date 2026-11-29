@@ -1,12 +1,14 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
-import { useState, type ComponentType } from "react";
+import { useLayoutEffect, useState, type ComponentType } from "react";
 import { expect, it, vi } from "vitest";
 import { BoardFallback } from "../src/App";
+import { BoardPage } from "../src/project/BoardPage";
+import { boardProject, boardProps } from "./helpers/board";
 import { UsageFallback } from "../src/sidebar/Sidebar";
 import { LazyOverlay } from "../src/workspace/LazyOverlay";
 import { deferred } from "./helpers/deferred";
 
-type Loaded = { default: ComponentType<Record<string, never>> };
+type Loaded = { default: ComponentType<{ close: () => void }> };
 const recovered: Loaded = { default: () => <p>Recovered overlay</p> };
 const draft = () => screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Draft" });
 
@@ -26,7 +28,7 @@ function Host({ kind, loader }: { kind: "board" | "usage"; loader: () => Promise
       {open && (
         <LazyOverlay
           loader={loader}
-          properties={{}}
+          properties={{ close }}
           loading={fallback(false)}
           error={(retry) => fallback(true, retry)}
         />
@@ -57,6 +59,31 @@ it.each([
     expect(view.queryByText("Recovered overlay")).toBeNull();
   },
 );
+
+it("returns to the board opener even when its search takes focus before passive effects", async () => {
+  function LoadedBoard({ close }: { close: () => void }) {
+    useLayoutEffect(() => {
+      const board = screen.getByRole("dialog", { name: "clice objectives" });
+      expect(board.getAttribute("aria-modal")).toBe("true");
+      expect(document.activeElement).toBe(board);
+      screen.getByPlaceholderText("Search objectives…").focus();
+    }, []);
+    return <BoardPage project={boardProject([])} {...boardProps({ onClose: close })} />;
+  }
+  const load = deferred<Loaded>();
+  render(<Host kind="board" loader={() => load.promise} />);
+  const opener = screen.getByRole("button", { name: "Open" });
+  opener.focus();
+  fireEvent.click(opener);
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "Close" }));
+  load.resolve({ default: LoadedBoard });
+  await act(() => load.promise);
+  const search = screen.getByPlaceholderText("Search objectives…");
+  expect(document.activeElement).toBe(search);
+  fireEvent.keyDown(search, { key: "Escape" });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(document.activeElement).toBe(opener);
+});
 
 it("contains a failed chunk, preserves the app, and retries with a fresh loader", async () => {
   const first = deferred<Loaded>(),

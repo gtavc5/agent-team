@@ -75,19 +75,6 @@ describe("focus", () => {
     expect(document.activeElement).toBe(last);
     background.remove();
   });
-
-  it("moves into the dialog on open and back to the opener on close", () => {
-    const opener = document.createElement("button");
-    document.body.appendChild(opener);
-    opener.focus();
-    const { container, unmount } = page(project([o("a/x")]));
-    const dialog = container.querySelector("[role=dialog]")!;
-    expect(dialog.getAttribute("aria-modal")).toBe("true");
-    expect(dialog.contains(document.activeElement)).toBe(true);
-    unmount();
-    expect(document.activeElement).toBe(opener);
-    opener.remove();
-  });
 });
 
 describe("broken files", () => {
