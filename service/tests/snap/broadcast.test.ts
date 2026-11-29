@@ -233,6 +233,29 @@ describe("broadcast parity", () => {
     },
   );
 
+  it("keeps detached child status off the still-running launch turn's clock", async () => {
+    const name = "pi-subagents-async";
+    const tape = readRecording(recordingPath("pi", name));
+    const status = tape.entries.find((e) => "panel" in e && e.panel.kind === "status")!;
+    const entries = tape.entries.filter((e) => e !== status);
+    const launch = entries.findIndex(
+      (e) => "frame" in e && (e.frame as { type: string }).type === "tool_execution_end",
+    );
+    // The status response may arrive before the model resumes after the launch.
+    const t = entries[launch].t + 2;
+    entries.splice(launch + 1, 0, { ...status, t });
+    const { frames } = await captureBroadcast(
+      "pi",
+      { ...tape, entries },
+      await loadFixture("pi", name),
+    );
+    const base = Date.parse(tape.header.recordedAt) - entries.at(-1)!.t;
+    const updates = frames.filter((f) => f.type === "agent_updated" && f.t === base + t);
+    expect(updates.length).toBeGreaterThan(0);
+    for (const update of updates)
+      expect(update.agent).toMatchObject({ busy: true, lastStreamAt: base + entries[launch].t });
+  });
+
   it("places a subagent followUp between replies in both the live stream and the reopened page", async () => {
     const name = "pi-subagents-async";
     const tape = readRecording(recordingPath("pi", name));

@@ -821,7 +821,10 @@ export class Workspace {
       agent?.currentMsg === msg &&
       msg.status === "streaming" &&
       event.kind !== "thinking_tokens" &&
-      event.kind !== "subagent_enrichment"
+      event.kind !== "subagent_enrichment" &&
+      // Pi's root tool frames own its clock. A card can change after the tool detached,
+      // even while its original message is still streaming.
+      !(event.subagent && agent.session.getState().config.backend === "pi")
         ? (agent.lastStreamAt = Date.now())
         : undefined;
     let retryLabel: string | null | undefined;

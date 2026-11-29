@@ -69,6 +69,32 @@ function makeWorkspace(callbacks: Partial<WorkspaceCallbacks> = {}, pi?: PiSessi
   return { ws, session, agent, registry, agentMsgs };
 }
 
+it("refreshes the root clock when only foreground child activity time changes", async () => {
+  const h = piHarness(files);
+  const onAgentUpdated = vi.fn<NonNullable<WorkspaceCallbacks["onAgentUpdated"]>>();
+  const { ws } = makeWorkspace({ onAgentUpdated }, h.session);
+  await ws.sendMessage("run");
+  h.emit(piFrame("agent_start"));
+  const frames = piFrames("crash-and-restore").filter((f) => f.toolName === "subagent");
+  const update = frames.find((f) => f.type === "tool_execution_update")!;
+  h.emit(frames.find((f) => f.type === "tool_execution_start")!);
+  h.emit(update);
+  const previous = ws.getInfo(false).agents[0].lastStreamAt!;
+  const at = previous + 120_001;
+  vi.spyOn(Date, "now").mockReturnValue(at);
+  const result = update.partialResult as {
+    details: { workflowChildren: { children: { activity: { lastActivityAt: number } }[] } };
+  };
+  result.details.workflowChildren.children[0].activity.lastActivityAt += at - previous;
+  onAgentUpdated.mockClear();
+  ws.takeChanged();
+  h.emit(update);
+  const fresh = ws.getInfo(false).agents[0];
+  expect(fresh.lastStreamAt).toBe(at);
+  expect(onAgentUpdated.mock.calls).toEqual([[ws.id, fresh, true]]);
+  expect(ws.hasChanges()).toBe(false);
+});
+
 function report(ws: Workspace, agentId: string, text = "report body") {
   const envelope = { inputId: "input", text, reportId: "r1" };
   const worker = { workspaceId: "worker", name: "Worker", role: "worker" } as const;

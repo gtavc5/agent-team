@@ -651,7 +651,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       return;
     }
     if (name === "subagent") this.children.tool(id, result.details, done);
-    else if (f.type === "tool_execution_update" && turn.tools.has(id)) this.emit("stream_progress");
+    if (f.type === "tool_execution_update" && turn.tools.has(id)) this.emit("stream_progress");
     if (done) {
       const call = turn.tools.get(id);
       turn.tools.delete(id);
