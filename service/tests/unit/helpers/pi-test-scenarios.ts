@@ -4,15 +4,11 @@ import * as path from "node:path";
 import { afterEach, vi } from "vitest";
 import { HostRegistry, type Host } from "../../../src/session/host";
 import type { PiRpcSpawnOptions } from "../../../src/session/pi-rpc";
-import type { SessionConfig, StreamEvent, UsageStats } from "../../../src/session/types";
+import type { SessionConfig, UsageStats } from "../../../src/session/types";
 import { piFrame } from "../../snap/pi-wire";
 import { createPiWireTransport, piIdleState, piRpcResponse } from "./pi-wire-harness";
 
 export type PiTestRequest = { id: string; type: string; [key: string]: unknown };
-
-export function delay(ms: number) {
-  return new Promise<void>((resolve) => setTimeout(resolve, ms));
-}
 
 export function piSessionTestFiles(prefix: string) {
   const cleanup: Array<() => Promise<void> | void> = [];
@@ -94,46 +90,6 @@ export function stubLocalRegistry(
     ...sessions,
   });
   return registry;
-}
-
-export function collectPiEvents(session: {
-  on(event: "event", listener: (event: StreamEvent) => void): unknown;
-}) {
-  const events: StreamEvent[] = [];
-  session.on("event", (event) => events.push(event));
-  return events;
-}
-
-export function subagentCards(events: StreamEvent[], kind: StreamEvent["kind"]) {
-  return events.filter((event) => event.kind === kind).map((event) => event.subagent);
-}
-
-export function toolStarted(toolCallId: string, toolName: string, args: object) {
-  return { type: "tool_execution_start", toolCallId, toolName, args };
-}
-
-export function toolFinished(toolCallId: string, toolName: string, result: object) {
-  return { type: "tool_execution_end", toolCallId, toolName, result };
-}
-
-export function subagentNotice(details: object) {
-  return { role: "custom", customType: "subagent-notify", details };
-}
-
-export function thinkingLevelEntry(id: string, parentId: string | null, thinkingLevel: string) {
-  return { type: "thinking_level_change", id, parentId, thinkingLevel };
-}
-
-export function modelEntry(id: string, parentId: string, provider: string, modelId: string) {
-  return { type: "model_change", id, parentId, provider, modelId };
-}
-
-export function toolResultMessage(
-  toolCallId: string,
-  toolName: string,
-  content: object[] | string,
-) {
-  return { role: "toolResult", toolCallId, toolName, content };
 }
 
 export const emptyPiUsage = {

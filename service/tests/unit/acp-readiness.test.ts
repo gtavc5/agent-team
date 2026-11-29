@@ -1,16 +1,15 @@
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { beforeEach, expect, it } from "vitest";
+import { testDirectory } from "./helpers/temp-directory";
 import { inspectAcpRuntime } from "../../src/session/acp/auth";
 
 let root: string;
 let env: NodeJS.ProcessEnv;
 beforeEach(() => {
-  root = fs.mkdtempSync(path.join(os.tmpdir(), "acp-readiness-"));
+  root = testDirectory("acp-readiness-");
   env = { HOME: root, USERPROFILE: root, PATH: path.join(root, "path-bin") };
 });
-afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
 
 function runtime(relative: string) {
   const file = path.join(root, relative);
@@ -20,17 +19,17 @@ function runtime(relative: string) {
 }
 
 it("uses the provider's exact names and precedence and rereads a changing installation", () => {
-  runtime("path-bin/agy_acp_server.exe"); // Not a PATH candidate.
-  runtime(".local/bin/agy_acp_server.exe"); // Not a user-bin candidate.
+  for (const dir of ["path-bin", ".local/bin"]) runtime(`${dir}/agy_acp_server.exe`);
   expect(inspectAcpRuntime(env)).toEqual({ ready: false, value: "", source: "missing" });
-  const fromPath = runtime("path-bin/agy_acp_server.par");
-  expect(inspectAcpRuntime(env)).toEqual({ ready: true, value: fromPath, source: "path" });
-  const userBin = runtime(".local/bin/agy_acp_server.par");
-  expect(inspectAcpRuntime(env)).toEqual({ ready: true, value: userBin, source: "user-bin" });
-  const exe = runtime(".local/opt/agy-acp/current/agy_acp_server.exe");
-  expect(inspectAcpRuntime(env)).toEqual({ ready: true, value: exe, source: "managed" });
-  const par = runtime(".local/opt/agy-acp/current/agy_acp_server.par");
-  expect(inspectAcpRuntime(env)).toEqual({ ready: true, value: par, source: "managed" });
+  for (const [relative, source] of [
+    ["path-bin/agy_acp_server.par", "path"],
+    [".local/bin/agy_acp_server.par", "user-bin"],
+    [".local/opt/agy-acp/current/agy_acp_server.exe", "managed"],
+    [".local/opt/agy-acp/current/agy_acp_server.par", "managed"],
+  ]) {
+    const value = runtime(relative);
+    expect(inspectAcpRuntime(env)).toEqual({ ready: true, value, source });
+  }
 });
 
 it("expands an explicit home path and never falls back when the override is not a file", () => {

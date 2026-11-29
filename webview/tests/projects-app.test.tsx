@@ -1,5 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { act, fireEvent } from "@testing-library/react";
+import { fireEvent } from "@testing-library/react";
+import { flushEffects } from "./helpers/appTestKit";
+import { textFile, jsonReply } from "./helpers/fileFixtures";
 import type { Message, Project, Workspace } from "../src/state/useServer";
 import { message, newMessageFrame } from "./helpers/fixtures";
 import {
@@ -22,6 +24,12 @@ const fromMsg = (from: Message["from"], content = "do it") =>
   message("m1", { kind: "user", agentId: null, content, timestamp: NOW - 1000, from });
 
 const title = () => document.querySelector(".panel-title")!.textContent;
+const open = (name: string) =>
+  fireEvent.click(
+    [...document.querySelectorAll(".task-item .task-name-text")].find(
+      (e) => e.textContent === name,
+    )!,
+  );
 
 beforeEach(setupProjectApp);
 afterEach(resetProjectApp);
@@ -58,7 +66,7 @@ describe("purging archived workspaces", () => {
     );
     const click = (selector: string) => fireEvent.click(document.querySelector(selector)!);
     const clear = '[title="Delete the archived sessions of clice"]';
-    const requests = () => sock.frames().filter((f) => f.type === "purge_archived");
+    const requests = () => sock.frames("purge_archived");
     click(".ws-archive-toggle");
     click(clear);
     expect(document.querySelector(".dialog-body")!.textContent).toContain(
@@ -76,11 +84,7 @@ describe("archiving from the chat header", () => {
   it("is offered for a session, not for a lead, which goes with its project", () => {
     const { sock } = boot([lead, worker], [project()], "lead");
     expect(document.querySelector(".ws-archive-btn")).toBeNull();
-    fireEvent.click(
-      [...document.querySelectorAll(".task-item .task-name-text")].find(
-        (e) => e.textContent === "modules",
-      )!,
-    );
+    open("modules");
     fireEvent.click(document.querySelector(".ws-archive-btn")!);
     expect(sock.frames().at(-1)).toMatchObject({
       type: "archive_workspace",
@@ -90,17 +94,10 @@ describe("archiving from the chat header", () => {
 });
 
 describe("reporting to the lead from the chat header", () => {
-  const open = (name: string) =>
-    fireEvent.click(
-      [...document.querySelectorAll(".task-item .task-name-text")].find(
-        (e) => e.textContent === name,
-      )!,
-    );
-
   it("dispatches only for the selected worker and loses the switch when its link is revoked", () => {
     const { sock, recv } = boot([lead, worker], [project()], "lead");
     const toggle = () => document.querySelector<HTMLButtonElement>(".ws-report-btn");
-    const requests = () => sock.frames().filter((f) => f.type === "set_reporting");
+    const requests = () => sock.frames("set_reporting");
     expect(toggle()).toBeNull();
     open("modules");
     expect(toggle()?.textContent).toBe("Reports to lead");
@@ -129,7 +126,7 @@ describe("the open workspace archived while in view", () => {
     const { sock, recv, history } = boot([plain], [], "plain");
     history("plain", []);
     frame();
-    const loads = () => sock.frames().filter((f) => f.type === "load_messages").length;
+    const loads = () => sock.frames("load_messages").length;
     const before = loads();
     recv({ type: "workspace_archived", workspaceId: "plain", archivedAt: NOW });
     frame();
@@ -158,12 +155,12 @@ describe("a lead whose project the server could not read", () => {
     const { sock } = boot([orphan], [], "lead");
     const remove = document.querySelector('.task-item [title="Delete session"]')!;
     fireEvent.click(remove);
-    expect(sock.frames().filter((f) => f.type === "delete_workspace")).toEqual([]);
+    expect(sock.frames("delete_workspace")).toEqual([]);
     fireEvent.click(document.querySelector(".dialog-confirm .btn-secondary")!);
-    expect(sock.frames().filter((f) => f.type === "delete_workspace")).toEqual([]);
+    expect(sock.frames("delete_workspace")).toEqual([]);
     fireEvent.click(remove);
     fireEvent.click(document.querySelector(".dialog-confirm .btn-danger")!);
-    expect(sock.frames().filter((f) => f.type === "delete_workspace")).toEqual([
+    expect(sock.frames("delete_workspace")).toEqual([
       { type: "delete_workspace", workspaceId: "lead" },
     ]);
   });
@@ -172,19 +169,10 @@ describe("a lead whose project the server could not read", () => {
 describe("files named in a delivered message", () => {
   const fetchMock = vi.fn((url: string) => {
     const q = new URLSearchParams(url.split("?")[1]);
-    return Promise.resolve({
-      ok: true,
-      status: 200,
-      json: () =>
-        Promise.resolve({
-          kind: "text",
-          path: `${q.get("ws") === lead.id ? lead.cwd : `/${q.get("ws")}`}/${q.get("path")}`,
-          size: 2,
-          content: "x\n",
-          truncated: false,
-        }),
-    });
+    const cwd = q.get("ws") === lead.id ? lead.cwd : `/${q.get("ws")}`;
+    return jsonReply(textFile(`${cwd}/${q.get("path")}`));
   });
+  const followRef = () => flushEffects(() => fireEvent.click(document.querySelector(".file-ref")!));
   beforeEach(() => {
     fetchMock.mockClear();
     vi.stubGlobal("fetch", fetchMock);
@@ -200,44 +188,37 @@ describe("files named in a delivered message", () => {
     );
     history("lead", [message("reply", { content: "See `src/a.ts:12`.", timestamp: NOW })]);
     frame();
-    fireEvent.click(document.querySelector(".file-ref")!);
-    await act(async () => {});
+    await followRef();
     const roots = [...document.querySelectorAll('aside[aria-label="Files"] .fp-roots option')];
     expect(roots.map((o) => o.textContent)).toEqual(["clice", "clice-modules"]);
   });
 
   const delivered = (from: Message["from"]) => fromMsg(from, "Fixed in `src/a.ts:12`.");
 
-  it("open in the sender's folder, which may be another checkout", async () => {
-    const { history } = boot([lead, worker], [project()], "lead");
-    history("lead", [delivered({ workspaceId: "w1", name: "modules", role: "worker" })], {
-      hasMore: false,
-    });
-    frame();
-    fireEvent.click(document.querySelector(".file-ref")!);
-    await act(async () => {});
-    expect(fetchMock.mock.calls.at(-1)![0]).toBe("api/file?ws=w1&path=src%2Fa.ts");
-  });
-
-  it("stay open when the sender is another project's lead", async () => {
-    const other = ws("olead", {
-      name: "other · lead",
-      projectLink: { projectId: "p2", role: "lead" },
-    });
-    const { history } = boot(
-      [lead, worker, other],
-      [project(), project({ id: "p2", name: "other", leadWorkspaceId: "olead" })],
-      "lead",
-    );
-    history("lead", [delivered({ workspaceId: "olead", name: "other · lead", role: "peer" })], {
-      hasMore: false,
-    });
-    frame();
-    fireEvent.click(document.querySelector(".file-ref")!);
-    await act(async () => {});
-    expect(fetchMock.mock.calls.at(-1)![0]).toBe("api/file?ws=olead&path=src%2Fa.ts");
-    expect(document.querySelector('aside[aria-label="Files"] .fp-path')!.textContent).toBe(
-      "/olead/src/a.ts",
-    );
-  });
+  it.each(["worker", "peer"] as const)(
+    "opens file links in the sender's checkout (%s)",
+    async (role) => {
+      const peer = role === "peer";
+      const other = ws("olead", {
+        name: "other · lead",
+        projectLink: { projectId: "p2", role: "lead" },
+      });
+      const sender = peer ? other : worker;
+      const projects = [project()];
+      if (peer) projects.push(project({ id: "p2", name: "other", leadWorkspaceId: other.id }));
+      const { history } = boot(peer ? [lead, worker, other] : [lead, worker], projects, "lead");
+      history("lead", [delivered({ workspaceId: sender.id, name: sender.name, role })], {
+        hasMore: false,
+      });
+      frame();
+      await followRef();
+      expect(fetchMock.mock.calls.at(-1)![0]).toBe(
+        peer ? "api/file?ws=olead&path=src%2Fa.ts" : "api/file?ws=w1&path=src%2Fa.ts",
+      );
+      if (peer)
+        expect(document.querySelector('aside[aria-label="Files"] .fp-path')!.textContent).toBe(
+          "/olead/src/a.ts",
+        );
+    },
+  );
 });

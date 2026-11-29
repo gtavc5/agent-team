@@ -2,8 +2,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { fireEvent, screen, within, waitFor } from "@testing-library/react";
 import type { IssueModules } from "../src/state/useServer";
 import { flushEffects } from "./helpers/appTestKit";
-import { boardProject, renderBoard } from "./helpers/board";
+import { boardProject, issue, issueModule, renderBoard } from "./helpers/board";
 import { objective as o } from "./helpers/fixtures";
+import { directory, textFile } from "./helpers/fileFixtures";
 
 const project = boardProject([
   o("release/docs", {
@@ -15,23 +16,11 @@ const project = boardProject([
   o("release/other", { title: "Other, see notes/ideas.md" }),
 ]);
 
-const noteDir = (path: string, folders: string[], files: string[]) => ({
-  kind: "dir",
-  path: `/data/${path}`,
-  truncated: false,
-  entries: [
+const noteDir = (path: string, folders: string[], files: string[]) =>
+  directory(`/data/${path}`, [
     ...folders.map((name) => ({ name, dir: true, size: 0 })),
     ...files.map((name) => ({ name, dir: false, size: 10 })),
-  ],
-});
-const textFile = (path: string, content: string, ref?: string) => ({
-  kind: "text",
-  path,
-  size: content.length,
-  content,
-  ref,
-  truncated: false,
-});
+  ]);
 const ideas = textFile("/data/notes/ideas.md", "# Ideas\n");
 const cliFile = "/data/notes/rules/cli.md";
 const FILES = {
@@ -44,7 +33,7 @@ const FILES = {
   ),
   "notes/ideas.md": ideas,
   "notes/rules/cli.md": textFile(cliFile, "# CLI rules\n\nSee [the engine](./engine.md).\n"),
-  "rules/cli.md": textFile(cliFile, "# CLI rules\n", "notes/rules/cli.md"),
+  "rules/cli.md": textFile(cliFile, "# CLI rules\n", { ref: "notes/rules/cli.md" }),
   "src/server/a.cpp": textFile("/repo/clice/src/server/a.cpp", "int a;\nint b;\n"),
 };
 let files: Record<string, { kind: string }>;
@@ -128,15 +117,8 @@ const setIdeas = (line: string) =>
 const VSCODE_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Code/1.140.0 Chrome/138.0.7204.251 Electron/37.6.0 Safari/537.36";
 
-const featureIssues = (text: string): IssueModules => [
-  {
-    id: "features",
-    title: "Features",
-    objectives: [],
-    groups: [],
-    updatedAt: 0,
-    issues: [{ id: "10-01#1", state: "open", tags: [], text, objectives: [] }],
-  },
+const featureIssues = (text: string) => [
+  issueModule("features", { title: "Features", issues: [issue("10-01#1", { text })] }),
 ];
 
 describe("the notes view", () => {
@@ -186,7 +168,7 @@ describe("the notes view", () => {
   it("tells a failed listing of the notes from no notes", async () => {
     notesDenied = true;
     board();
-    fireEvent.click(screen.getByRole("button", { name: "Notes" }));
+    fireEvent.click(button("Notes"));
     await screen.findByText("Permission denied");
   });
 
@@ -199,10 +181,10 @@ describe("the notes view", () => {
     // A link in the note keeps the way back.
     fireEvent.click(await screen.findByText("the ideas"));
     await screen.findByRole("heading", { name: "Ideas" });
-    fireEvent.keyDown(document.body, { key: "Escape" });
+    escape();
     expect(container.querySelector(".bn-preview")).toBeNull();
     expect(screen.getByRole("complementary", { name: "Docs truth" }).scrollTop).toBe(500);
-    fireEvent.keyDown(document.body, { key: "Escape" });
+    escape();
     expect(screen.queryByRole("complementary", { name: "Docs truth" })).toBeNull();
     expect(container.querySelector(".board-page")).not.toBeNull();
   });

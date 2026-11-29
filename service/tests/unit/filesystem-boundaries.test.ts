@@ -15,18 +15,14 @@ it("keeps instance path construction and host tool roots at the storage boundary
     const relative = file.replaceAll("\\", "/");
     if (["storage/layout.ts", "storage/host-paths.ts"].includes(relative)) continue;
     const code = fs.readFileSync(join(root, file), "utf8");
-    // Check joined instance paths, including multiline calls. Paths within an
-    // already-resolved project, upload or host directory are the owner's concern.
     const rules = [
       /\b(?:join|resolve)\(\s*(?:(?:this|options|target|this\.target)\.)?(?:baseDir|dataDir|yaatDir)!?\s*,/g,
       /["'`](?:\.yaat|\.agent-team|\.vscode-server|\.pi|\.codex|\.gemini)(?:["'`]|\/)/g,
       /\b(?:chmodSync|chmod)\(|\b0o(?:600|700)\b/g,
     ];
-    for (const rule of rules) {
-      for (const hit of code.matchAll(rule)) {
+    for (const rule of rules)
+      for (const hit of code.matchAll(rule))
         violations.push(`${relative}:${code.slice(0, hit.index).split("\n").length}: ${hit[0]}`);
-      }
-    }
   }
   expect(violations).toEqual([]);
 });
@@ -58,46 +54,24 @@ it("only stages allowlisted source roots; ignores instance data and misplaced ar
   git(["init", "--quiet", "--template="]);
   fs.cpSync(resolve(__dirname, "../../../.gitignore"), join(repo, ".gitignore"));
   const routes = [...databases, ...legacyFiles];
-  const runtime = [
-    ...routes.map(([, dest]) => dest),
-    "config.toml",
-    "projects/project/project.json",
-    "cache/workspaces/workspace.json",
-    "state/telemetry.db-wal",
-    "state/telemetry.db-shm",
-    "logs/pi-sessions/workspace/session.jsonl",
-    "run/deploy.sock",
-    "releases/current/server.js",
-  ];
-  const legacy = [
-    ...routes.map(([old]) => old),
-    ".agent-team/releases/current/server.js",
-    ".yaat-runtime-paths",
-    ".cache/history.db",
-    ".logs/stream.jsonl",
-    "usage-pricing.json",
-    "telemetry.db-wal",
-    "telemetry.db-shm",
-    "pi-sessions/session.jsonl",
-    "deploy-control/control.sock",
-  ];
-  const allowed = [
-    "README.md",
-    "config.example.toml",
-    "scripts/new-script.mjs",
-    "service/src/new-source.ts",
-    "webview/src/new-source.ts",
-  ];
-  const denied = [
-    ...runtime,
-    ...legacy,
-    ...runtime.map((name) => `.yaat/${name}`),
+  const current = `config.toml projects/project/project.json cache/workspaces/workspace.json
+    state/telemetry.db-wal state/telemetry.db-shm logs/pi-sessions/ws/session.jsonl
+    run/deploy.sock releases/current/server.js`.split(/\s+/);
+  const stale = `.agent-team/releases/current/server.js .yaat-runtime-paths .cache/history.db
+    .logs/stream.jsonl usage-pricing.json telemetry.db-wal telemetry.db-shm
+    pi-sessions/session.jsonl deploy-control/control.sock`.split(/\s+/);
+  const allowed = `README.md config.example.toml scripts/new-script.mjs service/src/new-source.ts
+    webview/src/new-source.ts`.split(/\s+/);
+  const runtime = [...routes.map(([, dest]) => dest), ...current];
+  const misplaced = [
     "unknown-secret.txt",
     "new-root/generated.log",
     "service/.yaat/config.toml",
     "webview/public/replay.jsonl",
   ];
-  for (const file of [...allowed, ...denied]) seedFile(join(repo, file), "layout sentinel\n");
+  const denied = [...runtime, ...runtime.map((name) => `.yaat/${name}`), ...stale, ...misplaced];
+  for (const file of [...allowed, ...denied, ...routes.map(([old]) => old)])
+    seedFile(join(repo, file), "layout sentinel\n");
   git(["add", "--all"]);
   const staged = git(["ls-files", "-z"]).split("\0").filter(Boolean);
   expect(staged.sort()).toEqual([".gitignore", ...allowed].sort());

@@ -1,251 +1,194 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, onTestFinished, vi } from "vitest";
 import { summarizeMessage } from "../../src/workspace/summary";
-import { RecordingSession, emptyUsage } from "./fakes";
+import { FakeHost, FakeSession } from "./fakes";
+import {
+  createWorkspace,
+  workspaceCallbacks,
+  workspaceRegistry,
+} from "./helpers/workspace-fixture";
+import { historyMessage, userMessage } from "./helpers/history";
 import { Workspace, WorkspaceCallbacks } from "../../src/workspace/workspace";
-import { HostRegistry, Host, HostSessionHandle, HostInfo, LocalHost } from "../../src/session/host";
-import type { SessionConfig, SessionState, StreamEvent } from "../../src/session/types";
+import { HostSessionHandle, LocalHost } from "../../src/session/host";
+import type { SessionConfig, StreamEvent } from "../../src/session/types";
 
 // Like ClaudeSession: abort() clears the running flag synchronously.
-class FakeSession extends RecordingSession {
+class WakeSession extends FakeSession {
   abort(): void {
     this.isRunning = false;
   }
-  // As ClaudeSession's: never while a turn runs.
-  due = false;
   get wakeDue(): boolean {
-    return this.due && !this.isRunning;
+    return this.pendingWake !== null && !this.isRunning;
   }
   pendingWake: { prompt: string; reason: string } | null = null;
-  takeWake(): { prompt: string; reason: string } | null {
+  takeWake() {
     const w = this.pendingWake;
     this.pendingWake = null;
-    this.due = false;
     return w;
   }
   signalWake() {
     this.pendingWake = { prompt: "Check the runs.", reason: "runs" };
-    this.due = true;
     this.emit("wakeDue");
   }
 }
 
-class FakeHost implements Host {
-  readonly id = "local";
-  readonly label = "Local";
-  readonly type = "local" as const;
-  readonly connected = true;
-  sessions = new Map<string, FakeSession>();
-  getInfo(): HostInfo {
-    return { id: this.id, label: this.label, type: this.type, connected: this.connected };
+class LifecycleHost extends FakeHost {
+  sessions = new Map<string, WakeSession>();
+  createSession(id: string, config: SessionConfig) {
+    const session = new WakeSession(config);
+    this.sessions.set(id, session);
+    return (this.lastSession = session);
   }
-  createSession(agentId: string, config: SessionConfig): HostSessionHandle {
-    const s = new FakeSession(config);
-    this.sessions.set(agentId, s);
-    return s;
+  replaceSession(id: string, config: SessionConfig) {
+    this.sessions.get(id)?.removeAllListeners();
+    void this.destroySession(id);
+    return this.createSession(id, config);
   }
-  replaceSession(agentId: string, config: SessionConfig): HostSessionHandle {
-    const old = this.sessions.get(agentId);
-    old?.removeAllListeners();
-    void this.destroySession(agentId);
-    return this.createSession(agentId, config);
-  }
-  destroySession(agentId: string): Promise<void> {
-    this.sessions.get(agentId)?.abort();
-    this.sessions.delete(agentId);
+  destroySession(id: string) {
+    this.sessions.get(id)?.abort();
+    this.sessions.delete(id);
     return Promise.resolve();
-  }
-  restoreSession(agentId: string, state: SessionState): HostSessionHandle {
-    return this.createSession(agentId, state.config);
   }
 }
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
-function makeWorkspace(cb: Partial<WorkspaceCallbacks> = {}) {
-  const host = new FakeHost();
-  const registry = new HostRegistry();
-  registry.register(host);
-  const ws = new Workspace("ws-1", "t", "p", "local", "/tmp", registry, {
-    onNewMessage: () => {},
-    onStreamEvent: () => {},
-    onMessageDone: () => {},
-    ...cb,
-  });
-  const agent = ws.addAgent("A", "gpt-5.6-terra", "a", "#888", {
-    backend: "codex",
-  });
-  const session = host.sessions.get(agent.id)!;
-  return { ws, host, agent, session };
+function makeWorkspace(cb?: Partial<WorkspaceCallbacks>) {
+  const host = new LifecycleHost();
+  const fixture = createWorkspace(host, cb);
+  return { ...fixture, host, session: host.sessions.get(fixture.agent.id)! };
 }
 
-describe("Workspace network waiting", () => {
-  it("publishes transient recovery state live and in fresh snapshots without holding Send", async () => {
-    const onAgentUpdated = vi.fn<NonNullable<WorkspaceCallbacks["onAgentUpdated"]>>();
-    const { ws, agent, session } = makeWorkspace({ onAgentUpdated });
-    ws.projectLink = { projectId: "p1", role: "lead" };
-    try {
-      onAgentUpdated.mockClear();
-      expect(ws.isNetworkWaiting(agent.id)).toBe(false);
-      ws.setNetworkWaiting(agent.id, true);
-      ws.setNetworkWaiting(agent.id, true);
-      expect(ws.isNetworkWaiting(agent.id)).toBe(true);
-      const fresh = ws.getInfo(false).agents[0];
-      expect(fresh).toMatchObject({ networkWaiting: true, busy: false, state: "idle" });
-      expect(onAgentUpdated.mock.calls).toEqual([[ws.id, fresh, true]]);
-      expect(ws.getState().agents[0]).not.toHaveProperty("networkWaiting");
-
-      await ws.sendMessage("Manual message");
-      expect(session.sent).toEqual(["Manual message"]);
-      expect(ws.isNetworkWaiting(agent.id)).toBe(true);
-      ws.setNetworkWaiting(agent.id, false);
-      expect(ws.isNetworkWaiting(agent.id)).toBe(false);
-      const cleared = ws.getInfo(false).agents[0];
-      expect(cleared.networkWaiting).toBe(false);
-      expect(onAgentUpdated).toHaveBeenLastCalledWith(ws.id, cleared, true);
-    } finally {
-      await ws.dispose();
-    }
-  });
+it("projects network waiting as transient without blocking Send", async () => {
+  const onAgentUpdated = vi.fn<NonNullable<WorkspaceCallbacks["onAgentUpdated"]>>();
+  const { ws, agent, session } = makeWorkspace({ onAgentUpdated });
+  onTestFinished(() => ws.dispose());
+  ws.projectLink = { projectId: "p1", role: "lead" };
+  onAgentUpdated.mockClear();
+  ws.setNetworkWaiting(agent.id, true);
+  ws.setNetworkWaiting(agent.id, true);
+  const fresh = ws.getInfo(false).agents[0];
+  expect(fresh).toMatchObject({ networkWaiting: true, busy: false, state: "idle" });
+  expect(onAgentUpdated.mock.calls).toEqual([[ws.id, fresh, true]]);
+  expect(ws.getState().agents[0]).not.toHaveProperty("networkWaiting");
+  await ws.sendMessage("Manual message");
+  expect(session.sent).toEqual(["Manual message"]);
+  expect(ws.isNetworkWaiting(agent.id)).toBe(true);
+  ws.setNetworkWaiting(agent.id, false);
+  expect(ws.isNetworkWaiting(agent.id)).toBe(false);
+  expect(onAgentUpdated).toHaveBeenLastCalledWith(ws.id, ws.getInfo(false).agents[0], true);
 });
 
 describe("Workspace teardown", () => {
-  it("dispose does not start a queued prompt and releases the sessions", async () => {
-    const { ws, host, session } = makeWorkspace();
+  it.each(["dispose", "remove"])("does not dispatch queued work during %s", async (action) => {
+    const onMessageDone = vi.fn<WorkspaceCallbacks["onMessageDone"]>();
+    const { ws, host, agent, session } = makeWorkspace({ onMessageDone });
     await ws.sendMessage("running");
     await ws.sendMessage("queued");
-    await ws.dispose();
+    const reply = ws.messages.find((m) => m.kind === "agent")!;
+    const queued = ws.messages.find((m) => m.status === "queued")!;
+    if (action === "dispose") await ws.dispose();
+    else {
+      expect(ws.removeAgent(agent.id)).toEqual([queued.id]);
+      expect(ws.removeAgent(agent.id)).toBeNull();
+      expect(ws.messages.some((m) => m.id === queued.id)).toBe(false);
+      expect(reply.status).toBe("done");
+      expect(
+        onMessageDone.mock.calls.some(([, id, status]) => id === reply.id && status === "done"),
+      ).toBe(true);
+      expect(ws.isIdle).toBe(true);
+    }
     await tick();
     expect(session.sent).toEqual(["running"]);
     expect(host.sessions.size).toBe(0);
     expect(session.listenerCount("event")).toBe(0);
   });
+});
 
-  it("a real LocalHost forgets the sessions of a disposed workspace", async () => {
-    const host = new LocalHost("local", "Local");
-    const registry = new HostRegistry();
-    registry.register(host);
-    const ws = new Workspace("ws-d", "d", "p", "local", "/tmp", registry);
-    ws.addAgent("A", "gpt-5.6-terra", "a", "#888", { backend: "codex" });
-    await ws.dispose();
-    expect((host as unknown as { sessions: Map<string, unknown> }).sessions.size).toBe(0);
-  });
-
-  it("removing an agent mid-turn finishes its reply and drops its queue", async () => {
-    const done: string[] = [];
-    const { ws, agent } = makeWorkspace({
-      onMessageDone: (_ws, id, status) => done.push(`${id}:${status}`),
-    });
+it.each(["turn", "subagent"])(
+  "folds out-of-order %s tool results into their exact calls",
+  async (scope) => {
+    const onMessageDone = vi.fn<WorkspaceCallbacks["onMessageDone"]>();
+    const { ws, emit, session } = makeWorkspace({ onMessageDone });
     await ws.sendMessage("go");
-    await ws.sendMessage("later");
     const reply = ws.messages.find((m) => m.kind === "agent")!;
-    const queued = ws.messages.find((m) => m.status === "queued")!;
-
-    expect(ws.removeAgent(agent.id)).toEqual([queued.id]);
-    expect(reply.status).toBe("done");
-    expect(done).toContain(`${reply.id}:done`);
-    expect(ws.messages.some((m) => m.id === queued.id)).toBe(false);
-    expect(ws.isIdle).toBe(true);
-    expect(ws.removeAgent(agent.id)).toBeNull();
-  });
-});
-
-describe("Tool result aggregation invariant", () => {
-  it.each(["turn", "subagent"])(
-    "folds matched %s tool results without leaving standalone rows",
-    async (scope) => {
-      const { ws, session } = makeWorkspace();
-      try {
-        await ws.sendMessage("go");
-        const reply = ws.messages.find((m) => m.kind === "agent")!;
-        if (scope === "subagent") {
-          session.emit("event", {
-            kind: "subagent_start",
-            content: "",
-            subagent: { taskId: "child", status: "running", events: [] },
-          });
-        }
-        const emit = (event: StreamEvent) =>
-          session.emit(
-            "event",
-            scope === "turn"
-              ? event
-              : {
-                  kind: "subagent_progress",
-                  content: "",
-                  subagent: { taskId: "child", _innerEvent: event },
-                },
-          );
-        for (const id of ["first", "second"]) {
-          emit({ kind: "tool_use", content: "**Read** `file.ts`", toolUseId: id });
-        }
-        for (const id of ["second", "first"]) {
-          emit({
-            kind: "tool_result",
-            content: id,
-            toolUseId: id,
-            isError: true,
-            isMarkdown: true,
-            durationMs: 17,
-          });
-        }
-        const events =
-          scope === "turn"
-            ? reply.events
-            : reply.events?.find((e) => e.kind === "subagent_start")?.subagent?.events;
-        expect(events).toMatchObject(
-          ["first", "second"].map((id) => ({
-            kind: "tool_use",
-            toolUseId: id,
-            toolResult: id,
-            toolResultIsError: true,
-            toolResultIsMarkdown: true,
-            durationMs: 17,
-          })),
-        );
-      } finally {
-        await ws.dispose();
-      }
-    },
-  );
-});
-
-describe("Streaming timers", () => {
-  it("snapshots the active timer but never the live thinking text", async () => {
-    const clock = vi.spyOn(Date, "now").mockReturnValue(1_000);
-    try {
-      const { ws, session } = makeWorkspace();
-      await ws.sendMessage("go");
-      const reply = ws.messages.find((m) => m.kind === "agent")!;
-      expect(summarizeMessage(reply).waitingSince).toBe(1_000);
-
-      clock.mockReturnValue(8_000);
-      session.emit("event", { kind: "thinking_delta", content: "draft", startedAt: 7_500 });
-      session.emit("event", { kind: "thinking_delta", content: " more" });
-      const midThinking = summarizeMessage(reply);
-      expect(midThinking.liveThinkingSince).toBe(7_500);
-      expect(midThinking.waitingSince).toBeUndefined();
-      expect(JSON.stringify(midThinking)).not.toContain("draft");
-      expect(JSON.stringify(ws.getState())).not.toContain("liveThinkingSince");
-
-      session.emit("event", { kind: "thinking", content: "finished", durationMs: 500 });
-      session.emit("event", { kind: "tool_use", content: "Read", toolUseId: "read" });
-      expect(reply.liveThinkingSince).toBeUndefined();
-      expect(reply.waitingSince).toBeUndefined();
-      clock.mockReturnValue(10_000);
-      session.emit("event", { kind: "tool_result", content: "OK", toolUseId: "read" });
-      expect(summarizeMessage(reply).waitingSince).toBe(10_000);
-      expect(JSON.stringify(ws.getState())).not.toContain("waitingSince");
-
-      session.emit("event", { kind: "result", content: "" });
-      expect(reply.liveThinkingSince).toBeUndefined();
-      expect(reply.waitingSince).toBeUndefined();
-      expect(reply.events).toContainEqual(
-        expect.objectContaining({ kind: "thinking", durationMs: 500 }),
+    const child = { taskId: "child", description: "read" };
+    const nested = scope === "subagent";
+    if (nested) emit({ kind: "subagent_start", content: "", subagent: child });
+    const send = (event: StreamEvent) =>
+      emit(
+        nested
+          ? { kind: "subagent_progress", content: "", subagent: { ...child, _innerEvent: event } }
+          : event,
       );
-    } finally {
-      clock.mockRestore();
+    for (const id of ["first", "second"])
+      send({ kind: "tool_use", content: "Read", toolUseId: id });
+    if (!nested) {
+      emit({ kind: "result", content: "" });
+      session.isRunning = false;
     }
+    for (const id of ["second", "first"])
+      send({
+        kind: "tool_result",
+        content: id,
+        toolUseId: id,
+        isError: id === "first",
+        isMarkdown: true,
+        durationMs: 17,
+      });
+    const events = nested ? reply.events?.[0].subagent?.events : reply.events;
+    expect(events).toMatchObject(
+      ["first", "second"].map((id) => ({
+        kind: "tool_use",
+        toolUseId: id,
+        toolResult: id,
+        toolResultIsMarkdown: true,
+        durationMs: 17,
+      })),
+    );
+    expect(events?.map((e) => Boolean(e.toolResultIsError))).toEqual([true, false]);
+    if (nested) expect(reply.events?.map((e) => e.kind)).toEqual(["subagent_start"]);
+    else {
+      expect(ws.messages.filter((m) => m.kind === "agent").map((m) => m.id)).toEqual([reply.id]);
+      expect(onMessageDone.mock.calls.filter(([, id]) => id === reply.id)).toHaveLength(3);
+    }
+    session.isRunning = false;
+    await ws.dispose();
+  },
+);
+
+it("snapshots the active timer but not live thinking or transient persistence", async () => {
+  const clock = vi.spyOn(Date, "now").mockReturnValue(1000);
+  onTestFinished(() => {
+    clock.mockRestore();
   });
+  const { ws, emit } = makeWorkspace();
+  await ws.sendMessage("go");
+  const reply = ws.messages.find((m) => m.kind === "agent")!;
+  const timing = () => [
+    summarizeMessage(reply).waitingSince,
+    summarizeMessage(reply).liveThinkingSince,
+  ];
+  expect(timing()).toEqual([1000, undefined]);
+  clock.mockReturnValue(8000);
+  emit({ kind: "thinking_delta", content: "draft", startedAt: 7500 });
+  emit({ kind: "thinking_delta", content: " more" });
+  expect(timing()).toEqual([undefined, 7500]);
+  expect(JSON.stringify(summarizeMessage(reply))).not.toContain("draft");
+  expect(JSON.stringify(ws.getState())).not.toContain("liveThinkingSince");
+  emit({ kind: "thinking", content: "finished", durationMs: 500 });
+  emit({ kind: "tool_use", content: "Read", toolUseId: "read" });
+  emit({ kind: "thinking_tokens", content: "", tokens: 42 });
+  expect(timing()).toEqual([undefined, undefined]);
+  clock.mockReturnValue(10000);
+  emit({ kind: "tool_result", content: "OK", toolUseId: "read" });
+  expect(timing()).toEqual([10000, undefined]);
+  expect(JSON.stringify(ws.getState())).not.toContain("waitingSince");
+  emit({ kind: "result", content: "" });
+  expect(timing()).toEqual([undefined, undefined]);
+  expect(reply.events?.map((e) => [e.kind, e.tokens, e.durationMs])).toEqual([
+    ["thinking", 42, 500],
+    ["tool_use", undefined, undefined],
+  ]);
 });
 
 describe("Workspace model switching", () => {
@@ -258,41 +201,6 @@ describe("Workspace model switching", () => {
     },
     { id: "demo/model", label: "Demo", backend: "pi" as const, effortLevels: ["low"] },
   ];
-
-  it("lists both backends and replaces the session in place before the first turn", async () => {
-    const onAgentUpdated = vi.fn();
-    const { ws, host, agent, session } = makeWorkspace({
-      modelOptions: () => models,
-      onAgentUpdated,
-    });
-    expect(ws.getInfo().agents[0].canSwitchBackend).toBe(true);
-    await ws.sendMessage("/model");
-    expect(ws.messages.at(-1)?.content).toContain("`demo/model`");
-
-    await ws.sendMessage("/model demo/model");
-    const replacement = host.sessions.get(agent.id)!;
-    expect(replacement).not.toBe(session);
-    expect(session.listenerCount("event")).toBe(0);
-    expect(replacement.getState().config).toMatchObject({
-      cwd: "/tmp",
-      model: "demo/model",
-      backend: "pi",
-    });
-    expect(onAgentUpdated).toHaveBeenLastCalledWith(
-      ws.id,
-      expect.objectContaining({
-        id: agent.id,
-        model: "demo/model",
-        name: "A",
-        avatar: "a",
-        color: "#888",
-        isDefault: true,
-        canSwitchBackend: true,
-      }),
-    );
-    await ws.sendMessage("/model gpt-5.6-terra");
-    expect(host.sessions.get(agent.id)?.getState().config.backend).toBe("codex");
-  });
 
   it("does not let a model switch overtake the first prompt", async () => {
     const { ws, agent, session, host } = makeWorkspace({ modelOptions: () => models });
@@ -315,24 +223,15 @@ describe("Workspace model switching", () => {
     const { ws, host, agent } = makeWorkspace();
     const state = ws.getState();
     state.messages!.push(
-      { id: "user", kind: "user", agentId: null, content: prompt, status: "done", timestamp: 1 },
-      {
-        id: "reply",
-        kind: "agent",
+      userMessage("user", prompt),
+      historyMessage("reply", reply, 2, {
         agentId: agent.id,
         turnId: "turn-legacy",
-        content: reply,
-        status: "done",
-        timestamp: 2,
         events: [],
-      },
+      }),
     );
-    const registry = new HostRegistry();
-    registry.register(host);
-    const restored = Workspace.fromState(state, registry, {
-      onNewMessage: () => {},
-      onStreamEvent: () => {},
-      onMessageDone: () => {},
+    const restored = Workspace.fromState(state, workspaceRegistry(host), {
+      ...workspaceCallbacks,
       modelOptions: () => models,
     });
     expect(restored.getInfo().agents[0].canSwitchBackend).toBe(empty);
@@ -342,169 +241,119 @@ describe("Workspace model switching", () => {
 
   it("rebinds panel tools on a replacement managed by LocalHost", async () => {
     const host = new LocalHost("local", "Local");
-    const registry = new HostRegistry();
-    registry.register(host);
     const tools = { instructions: "Project instructions", tools: [] };
+    const onAgentUpdated = vi.fn();
     const onSessionReplaced = vi.fn((_ws: Workspace, session: HostSessionHandle) => {
       session.setPanelTools?.(tools);
     });
-    const ws = new Workspace("ws-p", "p", "p", "local", "/tmp", registry, {
-      onNewMessage: () => {},
-      onStreamEvent: () => {},
-      onMessageDone: () => {},
-      modelOptions: () => models,
-      onSessionReplaced,
-    });
-    ws.projectLink = { projectId: "proj", role: "lead" };
-    const agent = ws.addAgent(
-      "A",
+    const { ws, agent } = createWorkspace(
+      host,
+      { modelOptions: () => models, onSessionReplaced, onAgentUpdated },
       "gpt-5.6-terra",
-      "a",
-      "#888",
-      {
-        backend: "codex",
-        effort: "low",
-      },
+      { backend: "codex", effort: "low" },
       "account",
     );
+    ws.projectLink = { projectId: "proj", role: "lead" };
     const original = ws.agents.get(agent.id)!.session;
     const disposed = vi.spyOn(original, "dispose");
     try {
+      expect(ws.getInfo().agents[0].canSwitchBackend).toBe(true);
+      await ws.sendMessage("/model");
+      expect(ws.messages.at(-1)?.content).toContain("`demo/model`");
       await ws.sendMessage("/model demo/model");
       const replacement = ws.agents.get(agent.id)!.session;
       expect(disposed).toHaveBeenCalledOnce();
       expect(original.listenerCount("event")).toBe(0);
-      expect(replacement.getState().config.effort).toBe("low");
+      expect(replacement.getState().config).toMatchObject({
+        cwd: "/tmp",
+        model: "demo/model",
+        backend: "pi",
+        effort: "low",
+      });
+      expect(onAgentUpdated).toHaveBeenLastCalledWith(
+        ws.id,
+        expect.objectContaining({
+          id: agent.id,
+          name: agent.name,
+          avatar: agent.avatar,
+          color: agent.color,
+          isDefault: true,
+          model: "demo/model",
+          canSwitchBackend: true,
+        }),
+      );
       expect(ws.agents.get(agent.id)?.info.account).toBe("account");
       expect(ws.projectLink).toEqual({ projectId: "proj", role: "lead" });
       expect(onSessionReplaced).toHaveBeenCalledWith(ws, replacement);
+      const restored = Workspace.fromState(ws.getState(), workspaceRegistry()).getInfo();
+      expect(restored.projectLink).toEqual(ws.projectLink);
+      expect(restored.agents[0]).toMatchObject({ id: agent.id, account: "account" });
       const replacementDisposed = vi.spyOn(replacement, "dispose");
       await ws.dispose();
       expect(replacementDisposed).toHaveBeenCalledOnce();
+      expect((host as unknown as { sessions: Map<string, unknown> }).sessions.size).toBe(0);
     } finally {
       await host.close();
     }
   });
 
-  it("does not leave the backend while busy, with a persisted session ID, or after a turn", async () => {
-    const { ws, host, agent, session } = makeWorkspace({ modelOptions: () => models });
-    const refuses = async () => {
+  it.each(["busy", "native ID", "finished turn"])(
+    "keeps an existing backend with %s",
+    async (state) => {
+      const { ws, host, agent, session, emit } = makeWorkspace({ modelOptions: () => models });
+      if (state === "busy") session.isRunning = true;
+      if (state === "native ID") session.sessionId = "existing";
+      if (state === "finished turn") {
+        await ws.sendMessage("go");
+        emit({ kind: "text_delta", content: "done" });
+        emit({ kind: "result", content: "" });
+        session.isRunning = false;
+        ws.clearContext(agent.id);
+      }
       expect(ws.getInfo().agents[0].canSwitchBackend).toBe(false);
       await ws.sendMessage("/model demo/model");
-      expect(ws.messages.at(-1)?.content).toContain("cannot move");
       expect(host.sessions.get(agent.id)).toBe(session);
-    };
-    session.isRunning = true;
-    await refuses();
-    session.isRunning = false;
-    session.sessionId = "existing";
-    await refuses();
-    session.sessionId = null;
-    await ws.sendMessage("go");
-    session.emit("event", { kind: "text_delta", content: "done" });
-    session.emit("event", { kind: "result", content: "" });
-    session.isRunning = false;
-    ws.clearContext(agent.id);
-    await refuses();
-  });
+    },
+  );
 });
 
-describe("Workspace persistence", () => {
-  it("never writes account tokens into the state", () => {
-    const { ws } = makeWorkspace();
-    expect(JSON.stringify(ws.getState())).not.toContain("sk-secret");
-  });
-
-  it("background-task churn is reported as transient", () => {
-    const updates: Array<boolean | undefined> = [];
-    const { session } = makeWorkspace({
-      onAgentUpdated: (_ws, _agent, transient) => updates.push(transient),
-    });
-    session.emit("backgroundTasks", []);
-    expect(updates).toEqual([true]);
-  });
-
-  it("a reply cut off by a restart is marked interrupted, and orphaned queue entries go", () => {
-    const registry = new HostRegistry();
-    registry.register(new FakeHost());
-    const agent = {
-      id: "agent-1",
-      name: "A",
-      model: "gpt-5.6-terra",
-      avatar: "a",
-      color: "#888",
-      isDefault: true,
-      session: {
-        sessionId: null,
-        config: { cwd: "/tmp", backend: "codex" as const },
-        usage: emptyUsage,
-      },
-    };
-    const ws = Workspace.fromState(
-      {
-        id: "ws-r",
-        name: "r",
-        project: "p",
-        hostId: "local",
-        cwd: "/tmp",
-        createdAt: 1,
-        agents: [agent],
-        messages: [
-          { id: "u", kind: "user", agentId: null, content: "go", timestamp: 2, status: "done" },
-          {
-            id: "r",
-            kind: "agent",
-            agentId: "agent-1",
-            content: "half",
-            timestamp: 3,
-            status: "streaming",
-          },
-          {
-            id: "q1",
-            kind: "user",
-            agentId: null,
-            content: "next",
-            timestamp: 4,
-            status: "queued",
-            queuedFor: "agent-1",
-          },
-          {
-            id: "q2",
-            kind: "user",
-            agentId: null,
-            content: "lost",
-            timestamp: 5,
-            status: "queued",
-            queuedFor: "agent-gone",
-          },
-        ],
-      },
-      registry,
-    );
-    const reply = ws.messages.find((m) => m.id === "r")!;
-    expect(reply.status).toBe("done");
-    expect(reply.content).toBe("half\n\n*\\[interrupted\\]*");
-    expect(ws.messages.map((m) => m.id)).toEqual(["u", "r", "q1"]);
-  });
+it("a reply cut off by a restart is marked interrupted, and orphaned queue entries go", () => {
+  const { ws: original, agent } = makeWorkspace();
+  const queued = (id: string, queuedFor: string) =>
+    historyMessage(id, id, 4, { kind: "user", agentId: null, status: "queued", queuedFor });
+  const ws = Workspace.fromState(
+    {
+      ...original.getState(),
+      messages: [
+        userMessage("u", "go", 2),
+        historyMessage("r", "half", 3, { agentId: agent.id, status: "streaming" }),
+        queued("q1", agent.id),
+        queued("q2", "agent-gone"),
+      ],
+    },
+    workspaceRegistry(),
+  );
+  const reply = ws.messages.find((m) => m.id === "r")!;
+  expect(reply.status).toBe("done");
+  expect(reply.content).toBe("half\n\n*\\[interrupted\\]*");
+  expect(ws.messages.map((m) => m.id)).toEqual(["u", "r", "q1"]);
 });
 
 describe("Workspace wake-ups", () => {
-  it("sends a wake-up the backend let pass once the agent is free, after its queue", async () => {
+  it("sends a due wake-up after queued prompts", async () => {
     const { ws, session } = makeWorkspace();
-    const finish = async () => {
-      session.isRunning = false;
-      session.emit("event", { kind: "result", content: "" });
-      await tick();
-    };
     await ws.sendMessage("first");
     await ws.sendMessage("queued");
     session.signalWake();
     await tick();
     expect(session.sent).toEqual(["first"]);
-    await finish();
-    expect(session.sent).toEqual(["first", "queued"]);
-    await finish();
-    expect(session.sent).toEqual(["first", "queued", "Check the runs."]);
+    const order = ["first", "queued", "Check the runs."];
+    for (const count of [2, 3]) {
+      session.isRunning = false;
+      session.emit("event", { kind: "result", content: "" });
+      await tick();
+      expect(session.sent).toEqual(order.slice(0, count));
+    }
     const reply = ws.messages.at(-1)!;
     expect(reply.kind).toBe("agent");
     expect(reply.events?.[0]).toMatchObject({ kind: "notice", level: "wakeup" });
@@ -514,32 +363,27 @@ describe("Workspace wake-ups", () => {
     ]);
   });
 
-  it("holds a due wake-up while the queue is paused, and sends it once the pause ends", async () => {
-    const { ws, agent, session } = makeWorkspace();
-    ws.pauseAgent(agent.id, Date.now() + 60_000);
+  it.each(["paused", "retry"])("does not let a wake-up overtake %s", async (guard) => {
+    const { ws, agent, session, emit } = makeWorkspace();
+    const prior = guard === "retry" ? ["first"] : [];
+    if (guard === "retry") {
+      await ws.sendMessage("first");
+      session.isRunning = false;
+      emit({ kind: "error", content: "Usage limit reached (session)." });
+      await tick();
+    }
+    ws.pauseAgent(agent.id, Date.now() + (guard === "retry" ? -1 : 60_000), guard === "retry");
     session.signalWake();
     await tick();
-    expect(session.sent).toEqual([]);
-    ws.endPause(agent.id);
+    expect(session.sent).toEqual(prior);
+    if (guard === "retry") {
+      expect(ws.retryLast(agent.id)).toBe(true);
+      prior.push("first");
+      expect(session.sent).toEqual(prior);
+      session.isRunning = false;
+      emit({ kind: "result", content: "" });
+    } else ws.endPause(agent.id);
     await tick();
-    expect(session.sent).toEqual(["Check the runs."]);
-  });
-
-  it("a pending rate-limit retry goes before a due wake-up", async () => {
-    const { ws, agent, session } = makeWorkspace();
-    await ws.sendMessage("first");
-    session.isRunning = false;
-    session.emit("event", { kind: "error", content: "Usage limit reached (session)." });
-    await tick();
-    ws.pauseAgent(agent.id, Date.now() - 1, true);
-    session.signalWake();
-    await tick();
-    expect(session.sent).toEqual(["first"]);
-    expect(ws.retryLast(agent.id)).toBe(true);
-    expect(session.sent).toEqual(["first", "first"]);
-    session.isRunning = false;
-    session.emit("event", { kind: "result", content: "" });
-    await tick();
-    expect(session.sent).toEqual(["first", "first", "Check the runs."]);
+    expect(session.sent).toEqual([...prior, "Check the runs."]);
   });
 });

@@ -2,7 +2,7 @@ import { render } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { vi } from "vitest";
 import { BoardPage } from "../../src/project/BoardPage";
-import type { Project } from "../../src/state/useServer";
+import type { Issue, IssueModule, Project } from "../../src/state/useServer";
 import { project } from "./fixtures";
 
 type BoardFields = Omit<ComponentProps<typeof BoardPage>, "project">;
@@ -27,5 +27,16 @@ export function boardProps(
 
 export function renderBoard(project: Project, fields?: Partial<BoardFields>) {
   const props = boardProps(fields);
-  return { ...render(<BoardPage project={project} {...props} />), ...props };
+  const view = render(<BoardPage project={project} {...props} />);
+  const update = (next = project, fields?: Partial<BoardFields>) =>
+    view.rerender(<BoardPage project={next} {...props} {...fields} />);
+  return { ...view, ...props, update };
+}
+
+export function issue(id: string, fields: Partial<Issue> = {}): Issue {
+  return { id, state: "open", tags: [], text: `text of ${id}`, objectives: [], ...fields };
+}
+
+export function issueModule(id: string, fields: Partial<IssueModule> = {}): IssueModule {
+  return { id, title: id, objectives: [], issues: [], groups: [], updatedAt: 0, ...fields };
 }

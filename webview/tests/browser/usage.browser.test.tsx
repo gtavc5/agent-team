@@ -1,11 +1,11 @@
-import { act, cleanup } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import type {} from "@vitest/browser-playwright";
 import type { QuotaState } from "../../../shared/quota";
 import type { SessionStatsPage, StatsTurn } from "../../../shared/session-stats";
-import { FakeSocket, initFrame } from "../fakeSocket";
-import { mountFixedApp, themedViewport } from "../helpers/browser";
+import { initFrame } from "../fakeSocket";
+import { cleanupSocketApp, mountSocketApp } from "../helpers/appBrowserKit";
+import { themedViewport } from "../helpers/browser";
 import { paintedContrast } from "../helpers/contrast";
 import { deferred } from "../helpers/deferred";
 import { workspace } from "../helpers/fixtures";
@@ -21,15 +21,8 @@ const notFound = () => new Response(null, { status: 404 });
 const unavailable = () => new Response(null, { status: 503 });
 
 function boot(request: typeof fetch = () => Promise.resolve(notFound()), quota?: QuotaState) {
-  vi.stubGlobal("WebSocket", FakeSocket);
   vi.stubGlobal("fetch", request);
-  const app = mountFixedApp();
-  const socket = FakeSocket.instances.at(-1)!;
-  act(() => {
-    socket.open();
-    socket.receive(initFrame([session], { quota }));
-  });
-  return app.container;
+  return mountSocketApp(undefined, initFrame([session], { quota })).view.container;
 }
 
 async function openMobileSidebar(mobile: boolean) {
@@ -64,14 +57,7 @@ async function wheelDown(scroller: HTMLElement) {
   await expect.poll(() => scroller.scrollTop).toBeGreaterThan(before);
 }
 
-afterEach(() => {
-  cleanup();
-  document.getElementById("root")?.remove();
-  delete document.documentElement.dataset.theme;
-  localStorage.clear();
-  FakeSocket.instances = [];
-  vi.unstubAllGlobals();
-});
+afterEach(cleanupSocketApp);
 
 it.each(viewports)(
   "Usage retains readable Records, scroll and focus from a filter failure through Refresh at $width",

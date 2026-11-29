@@ -19,6 +19,5 @@ export function newMessageFrames(frames: Frame[]) {
 }
 
 export function expectNoContext(agent: { context?: unknown }) {
-  expect(agent.context).toBeUndefined();
   expect(agent).not.toHaveProperty("context");
 }

@@ -1,4 +1,4 @@
-import { act, fireEvent } from "@testing-library/react";
+import { act, cleanup, fireEvent } from "@testing-library/react";
 import { expect, vi } from "vitest";
 import { cdp, page } from "vitest/browser";
 import type { Message } from "../../src/state/useServer";
@@ -17,6 +17,17 @@ export function mountSocketApp(activeWorkspace?: string, snapshot?: unknown) {
       sock.receive(snapshot);
     });
   return { view, sock };
+}
+
+export function cleanupSocketApp() {
+  cleanup();
+  document.getElementById("root")?.remove();
+  delete document.documentElement.dataset.theme;
+  localStorage.clear();
+  sessionStorage.clear();
+  FakeSocket.instances = [];
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 }
 
 export function socketReceiver(sock: FakeSocket, defaultWorkspace?: string) {

@@ -1,11 +1,12 @@
 import { describe, it, expect } from "vitest";
 import { fireEvent, within } from "@testing-library/react";
-import { BoardPage } from "../src/project/BoardPage";
-import { boardProject as project, boardProps, renderBoard as page } from "./helpers/board";
+import { boardProject as project, renderBoard as page } from "./helpers/board";
 import { objective as o } from "./helpers/fixtures";
 
 const card = (c: HTMLElement, id: string) =>
-  [...c.querySelectorAll(".bp-card")].find((x) => x.querySelector(".bp-id")!.textContent === id)!;
+  c.querySelector<HTMLElement>(`.bp-card[data-objective="${id}"]`)!;
+const cardIds = (c: HTMLElement) =>
+  [...c.querySelectorAll(".bp-card .bp-id")].map((e) => e.textContent);
 
 describe("selection", () => {
   const objs = [
@@ -15,12 +16,11 @@ describe("selection", () => {
   ];
 
   it("forgets an objective that disappears", () => {
-    const { container, rerender, onClose } = page(project(objs));
+    const { container, update, onClose } = page(project(objs));
     fireEvent.click(card(container, "cli/refactor"));
-    const props = boardProps({ onClose });
-    rerender(<BoardPage project={project(objs.slice(0, 2))} {...props} />);
+    update(project(objs.slice(0, 2)));
     expect(container.querySelector(".bp-detail")).toBeNull();
-    rerender(<BoardPage project={project(objs)} {...props} />);
+    update();
     expect(container.querySelector(".bp-detail")).toBeNull();
     fireEvent.keyDown(document, { key: "Escape" });
     expect(onClose).toHaveBeenCalled();
@@ -113,7 +113,7 @@ describe("what is left of dropped and done work", () => {
     fireEvent.click(within(container).getByRole("button", { name: /^Dropped/ }));
     const c = card(container, "build/cmake");
     expect(c.querySelector(".bp-card-goal")).toBeNull();
-    expect(within(c as HTMLElement).getByText("Bazel builds clice")).toBeTruthy();
+    expect(within(c).getByText("Bazel builds clice")).toBeTruthy();
     fireEvent.click(c);
     const titles = [...container.querySelectorAll(".bp-detail .bp-section-title")].map(
       (e) => e.textContent,
@@ -134,38 +134,22 @@ describe("the archive", () => {
 
   it("keeps archived objectives off the board but lists them on their own", () => {
     const { container, getByRole } = page(project(objs));
-    expect([...container.querySelectorAll(".bp-card .bp-id")].map((e) => e.textContent)).toEqual([
-      "index/format",
-    ]);
-    expect(within(card(container, "index/format") as HTMLElement).getByText("ready")).toBeTruthy();
+    expect(cardIds(container)).toEqual(["index/format"]);
+    expect(within(card(container, "index/format")).getByText("ready")).toBeTruthy();
     fireEvent.click(getByRole("button", { name: /^Archive/ }));
-    expect([...container.querySelectorAll(".bp-card .bp-id")].map((e) => e.textContent)).toEqual([
-      "foundation/paths",
-      "infra/mingw",
-    ]);
+    expect(cardIds(container)).toEqual(["foundation/paths", "infra/mingw"]);
     expect(getByRole("button", { name: /^Active/ })).toHaveProperty("disabled", true);
-    expect(
-      within(card(container, "infra/mingw") as HTMLElement).getByText("MSVC only"),
-    ).toBeTruthy();
+    expect(within(card(container, "infra/mingw")).getByText("MSVC only")).toBeTruthy();
     fireEvent.click(card(container, "infra/mingw"));
     expect(container.querySelector(".bp-detail")!.textContent).toContain("Archived");
   });
 
   it("goes back to the board once the last archived objective is deleted", () => {
-    const { container, getByRole, queryByRole, rerender, onClose, onOpenSession, onAskLead } = page(
-      project(objs),
-    );
+    const { container, getByRole, queryByRole, update } = page(project(objs));
     fireEvent.click(getByRole("button", { name: /^Archive/ }));
-    rerender(
-      <BoardPage
-        project={project([objs[2]])}
-        {...boardProps({ onClose, onOpenSession, onAskLead })}
-      />,
-    );
+    update(project([objs[2]]));
     expect(queryByRole("button", { name: /^Archive/ })).toBeNull();
     expect(getByRole("button", { name: /^Active/ })).toHaveProperty("disabled", false);
-    expect([...container.querySelectorAll(".bp-card .bp-id")].map((e) => e.textContent)).toEqual([
-      "index/format",
-    ]);
+    expect(cardIds(container)).toEqual(["index/format"]);
   });
 });

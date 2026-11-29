@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { fireEvent, screen } from "@testing-library/react";
 import type { Project } from "../src/state/useServer";
+import { issue, issueModule } from "./helpers/board";
 import { agent, message, newMessageFrame, objective } from "./helpers/fixtures";
 import {
   bootProjectApp as boot,
@@ -58,7 +59,7 @@ describe("Ask the lead", () => {
     ask();
     expect(document.querySelector(".panel-title")!.textContent).toMatch(/^clice · lead/);
     expect(textarea().value).toBe("Half-written question\nAbout core/modules: ");
-    expect(sock.frames().filter((f) => f.type === "send_message")).toEqual([]);
+    expect(sock.frames("send_message")).toEqual([]);
     expect(document.activeElement).toBe(textarea());
   });
 
@@ -71,14 +72,8 @@ describe("Ask the lead", () => {
 });
 
 describe("Issues from the server", () => {
-  const module = (id: string, issueId: string, text: string) => ({
-    id,
-    title: id,
-    objectives: [],
-    issues: [{ id: issueId, state: "open", tags: [], text, objectives: [] }],
-    groups: [],
-    updatedAt: NOW,
-  });
+  const module = (id: string, issueId: string, text: string) =>
+    issueModule(id, { updatedAt: NOW, issues: [issue(issueId, { text })] });
   const rows = () => [...document.querySelectorAll(".bi-row .bp-id")].map((e) => e.textContent);
 
   it("renders only the open project's issue frames and closes the board on deletion", () => {
@@ -111,7 +106,7 @@ describe("Issues from the server", () => {
 it("requires confirmation to seal a project and then hides its write actions", () => {
   const { sock, recv } = boot([lead, worker], [project()], "w1");
   openBoard();
-  const seal = () => sock.frames().filter((f) => f.type === "seal_project");
+  const seal = () => sock.frames("seal_project");
   fireEvent.click(screen.getByRole("button", { name: "Seal project" }));
   expect(seal()).toEqual([]);
   fireEvent.click(document.querySelector(".dialog-confirm .btn-secondary")!);
@@ -131,7 +126,7 @@ describe("the board over a session", () => {
   it("leaves the session's new messages unread while it covers it", () => {
     vi.spyOn(document, "hasFocus").mockReturnValue(true);
     const { sock, recv } = boot([lead, worker], [project()], "lead");
-    const marks = () => sock.frames().filter((f) => f.type === "mark_seen");
+    const marks = () => sock.frames("mark_seen");
     openBoard();
     sock.sent = [];
     recv(

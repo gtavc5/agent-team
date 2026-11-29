@@ -3,6 +3,7 @@ import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import { FilesPanel } from "../src/panels/FilesPanel";
 import { parseDiff, pickRows } from "../src/panels/ChangesView";
 import { pickLines } from "../src/panels/selection";
+import { changesAt, diffFile, filesAndChanges, textFile, jsonReply } from "./helpers/fileFixtures";
 
 it("quotes touched file lines, not zero-width selections or a line touched only at its start", () => {
   const source = "one\ntwo\nthree\n";
@@ -36,26 +37,12 @@ afterEach(() => {
 
 it("hands off the selected diff with its resolved file identity and drops it on leaving the diff", async () => {
   const path = "src/lex.cpp";
-  const file = { kind: "text", path: `/w/${path}`, size: 21, content: "int a;\nint b;\nint c;\n" };
-  const change = { path, status: "modified", added: 1, removed: 1 };
-  const changes = {
-    top: "/w",
-    branch: "feature",
-    base: "origin/main",
-    against: "a".repeat(40),
-    files: [change],
-  };
-  const diff = { path, diff: "@@ -1,3 +1,3 @@\n int a;\n-int b;\n+int b2;\n int c;\n" };
+  const file = textFile(`/w/${path}`, "int a;\nint b;\nint c;\n");
+  const changes = changesAt("/w", [{ path, status: "modified", added: 1, removed: 1 }]);
+  const diff = diffFile(path, "@@ -1,3 +1,3 @@\n int a;\n-int b;\n+int b2;\n int c;\n");
   vi.stubGlobal(
     "fetch",
-    vi.fn((url: string) => {
-      const body = url.startsWith("api/diff/file")
-        ? diff
-        : url.startsWith("api/diff")
-          ? changes
-          : file;
-      return Promise.resolve(Response.json(body));
-    }),
+    vi.fn((url: string) => jsonReply(filesAndChanges(url, file, changes, diff))),
   );
   const onAsk = vi.fn();
   const { container, getByTitle, queryByTitle } = render(

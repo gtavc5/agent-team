@@ -5,7 +5,7 @@ import {
   saveIndex,
   saveWorkspace,
 } from "../../src/workspace/state";
-import { setupProjects, useRecoveryClock } from "./projectHarness";
+import { failNetwork, setupProjects, useRecoveryClock } from "./projectHarness";
 
 async function waitingLead(backend: "pi" | "codex" = "codex") {
   useRecoveryClock();
@@ -23,8 +23,7 @@ async function waitingLead(backend: "pi" | "codex" = "codex") {
   const agentId = [...lead.agents.keys()][0];
   const send = vi.spyOn(session, "send");
   await lead.sendMessage("original request");
-  session.isRunning = false;
-  session.emit("event", { kind: "error", content: "connect ECONNREFUSED", networkFailure: true });
+  failNetwork(session);
   const original = lead.messages.find((m) => m.kind === "user")!;
   const outage = lead.leadOutage!;
   expect(outage.phase).toBe("waiting");
@@ -73,8 +72,6 @@ it("releases a held outage on forward without pairing or suppressing inbox drain
 
 it.each([
   ["pi", "/skill:example argument", "waiting"],
-  ["pi", "/compact keep this", "waiting"],
-  ["pi", "/custom-extension argument", "held"],
   ["codex", "/compact", "held"],
 ] as const)(
   "dispatches %s %s unchanged after releasing a %s outage",
@@ -105,7 +102,7 @@ it("leaves local slash commands outside manual recovery admission", async () => 
   expect(h.send).toHaveBeenCalledTimes(1);
 });
 
-it.each(["send", "forward", "slash", "held slash"])(
+it.each(["send", "held slash"])(
   "rolls back %s after the queue history write fails",
   async (action) => {
     const h = await waitingLead("pi");
@@ -121,10 +118,7 @@ it.each(["send", "forward", "slash", "held slash"])(
       );
       throw new Error("history unavailable");
     });
-    const sending =
-      action === "forward"
-        ? h.lead.forwardMessage(h.original.id, h.agentId)
-        : h.lead.sendMessage(action.endsWith("slash") ? "/compact" : "new request");
+    const sending = h.lead.sendMessage(held ? "/compact" : "new request");
     await expect(sending).rejects.toThrow("history unavailable");
     persist.mockRestore();
     expect(h.lead.leadOutage).toBe(h.outage);

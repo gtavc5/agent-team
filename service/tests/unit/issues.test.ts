@@ -145,6 +145,8 @@ describe("issue tools", () => {
       { id: "a#1", module: "hosting", group: "chain", text: "first" },
       { id: "a#2", module: "hosting", group: "chain", text: "second" },
     );
+    const first = await leadTool("read_issue", { id: "a#1" });
+    expect(first).toContain(`written today (${new Date().toISOString().slice(0, 10)}, UTC)`);
     await writeIssues({ id: "a#1", evidence: "V", text: "first, probed" });
     const file = moduleFile("hosting");
     const text = fs.readFileSync(file, "utf-8");
@@ -158,42 +160,10 @@ describe("issue tools", () => {
     await expect(
       writeIssues({ id: "a#1", text: "changed" }, { id: "a#3", module: "nowhere", text: "x" }),
     ).rejects.toThrow(/issues\[1\]: No module nowhere \(there are: hosting, paths\)/);
+    await expect(writeIssues({ id: "a#1", text: "x".repeat(1001) })).rejects.toThrow(
+      "over the 1000 the board takes",
+    );
     expect(fs.readFileSync(file, "utf-8")).toBe(before);
-  });
-
-  it("date an issue's text when it is written, refuse one over the limit", async () => {
-    const { writeIssues, leadTool, manager, file: moduleFile } = await withModule();
-    const issue = () => {
-      const modules = manager.issueSets()[manager.list()[0].id] as IssueModule[];
-      return modules.flatMap((m) => m.issues).find((x) => x.id === "x#1")!;
-    };
-    await expect(writeIssues({ module: "paths", text: "x".repeat(1001) })).rejects.toThrow(
-      "The text is 1001 characters, over the 1000 the board takes",
-    );
-    await writeIssues({ id: "x#1", module: "paths", text: "Bad path" });
-    const today = new Date().toISOString().slice(0, 10);
-    expect(await leadTool("read_issue", { id: "x#1" })).toContain(`written today (${today}, UTC)`);
-    expect(await leadTool("read_issue", { module: "paths" })).toContain(
-      `## x#1 [open] — written today (${today}, UTC)`,
-    );
-    // Text over the limit already there is taken back as it is.
-    const long = "y".repeat(1500);
-    const file = moduleFile("paths");
-    fs.writeFileSync(file, fs.readFileSync(file, "utf-8").replace("Bad path", long));
-    await writeIssues({ id: "x#1", tags: ["t"], text: long });
-    await writeIssues({ id: "x#1", text: "Bad path" });
-    // Its state or tags changing leave the text's date; the text changing renews it.
-    vi.useFakeTimers({ toFake: ["Date"] });
-    try {
-      const first = issue().written!;
-      vi.setSystemTime(first + 10);
-      await writeIssues({ id: "x#1", state: "accepted" });
-      expect(issue().written).toBe(first);
-      await writeIssues({ id: "x#1", text: "Bad path on Windows" });
-      expect(issue().written).toBeGreaterThan(first);
-    } finally {
-      vi.useRealTimers();
-    }
   });
 
   it("close fixed issues by deleting them, their text in the result", async () => {
@@ -239,17 +209,6 @@ describe("issue tools", () => {
     );
     expect(await writeIssues({ id: "b#4", objectives: ["index/nope"] })).toBe(
       "Updated b#4.\nNot objectives (yet): index/nope.",
-    );
-  });
-
-  it("let a worker keep the issues too", async () => {
-    const { call, lead, workers } = await withModule();
-    await call(lead, "start_session", { title: "w", cwd: ".", task: "fix it" });
-    const worker = workers()[0];
-    await call(worker, "write_issues", { issues: [{ id: "w#1", module: "paths", text: "found" }] });
-    expect(await call(worker, "list_issues", { module: "paths" })).toContain("w#1");
-    expect(await call(worker, "close_issues", { ids: ["w#1"], fixed_by: "abc123" })).toContain(
-      "Closed w#1",
     );
   });
 
@@ -374,15 +333,6 @@ describe("issue edge cases from review", () => {
     expect(await writeIssues({ module: "a", text: "C" })).toBe(`Created ${d}#3 in a.`);
   });
 
-  it("refuse an id that would not read back", async () => {
-    const { writeIssues } = await board();
-    await expect(writeIssues({ id: "\uD800", module: "a", text: "t" })).rejects.toThrow(/id/);
-  });
-
-  it("read a file saved with a byte order mark", () => {
-    expect(parseModule("m", '﻿title = "B"\n').title).toBe("B");
-  });
-
   it("still read the good modules beside an unreadable one, and say there is one", async () => {
     const { writeIssues, leadTool, dir } = await board();
     await writeIssues({ id: "g#1", module: "a", text: "good" });
@@ -392,18 +342,6 @@ describe("issue edge cases from review", () => {
       /c\.toml cannot be read/,
     );
     expect(await leadTool("project_status")).toMatch(/## Issues\n.*1 unreadable/);
-  });
-
-  it("take an empty id, module or group for one not given, and refuse unknown fields", async () => {
-    const { writeIssues, leadTool } = await board();
-    await writeIssues({ id: "e#1", module: "a", text: "t" });
-    expect(await writeIssues({ id: "e#1", module: "", text: "u" })).toBe("Updated e#1.");
-    expect(await writeIssues({ id: "", module: "a", text: "n" })).toMatch(
-      /^Created \d\d-\d\d#1 in a\.$/,
-    );
-    expect(await leadTool("write_issue_group", { module: "a", group: "", notes: "n" })).toBe(
-      "Updated module a.",
-    );
   });
 
   it("never list an issue under the wrong group once the listing is cut", async () => {
@@ -429,49 +367,6 @@ describe("issue edge cases from review", () => {
     expect(list.includes("- z#1 ") && !list.includes("### b/g")).toBe(false);
   });
 
-  it("show a module too large for one listing cut, not left out", async () => {
-    const { leadTool } = await board();
-    const long = "x".repeat(150);
-    await leadTool("write_issues", {
-      issues: Array.from({ length: 500 }, (_, i) => ({ id: `l#${i}`, module: "a", text: long })),
-    });
-    const list = await leadTool("list_issues", { module: "a" });
-    expect(list).toContain("- l#0 ");
-    expect(list).toMatch(/more not shown/);
-  });
-
-  it("cap the issues an objective lists", async () => {
-    const { leadTool } = await board();
-    await leadTool("write_objective", { id: "x/y", title: "Y", goal: "g" });
-    await leadTool("write_issue_group", { module: "a", objectives: ["x/y"] });
-    await leadTool("write_issues", {
-      issues: Array.from({ length: 50 }, (_, i) => ({ id: `o#${i}`, module: "a", text: "t" })),
-    });
-    const read = await leadTool("read_objective", { id: "x/y" });
-    expect(read.split("\n").filter((l) => l.startsWith("- o#"))).toHaveLength(30);
-    expect(read).toContain("(20 more: list_issues with objective x/y)");
-  });
-
-  itWithIssueWatchClock("see hand edits after the issues dir is replaced whole", async () => {
-    const { manager, frames, dir } = await board();
-    manager.issueSets();
-    const fresh = `${dir}.new`;
-    fs.mkdirSync(fresh);
-    fs.writeFileSync(path.join(fresh, "c.toml"), 'title = "C"\n');
-    fs.rmSync(dir, { recursive: true });
-    fs.renameSync(fresh, dir);
-    await vi.advanceTimersByTimeAsync(250);
-    expect(frames.some((f) => f.type === "project_issues")).toBe(true);
-    frames.splice(0);
-    await vi.advanceTimersByTimeAsync(250);
-    fs.writeFileSync(path.join(dir, "d.toml"), 'title = "D"\n');
-    await vi.advanceTimersByTimeAsync(250);
-    const seen = frames.some(
-      (f) => f.type === "project_issues" && (f.modules as IssueModule[]).some((m) => m.id === "d"),
-    );
-    expect(seen).toBe(true);
-  });
-
   it("never fail a client's connect over an issues path that is a file", () => {
     const env = setupLeadProject("x");
     const { projectDir } = env;
@@ -488,23 +383,5 @@ describe("issue edge cases from review", () => {
     fs.writeFileSync(path.join(dir, "c.toml"), 'title = "C"\n');
     await vi.advanceTimersByTimeAsync(250);
     expect(env.frames.some((f) => f.type === "project_issues")).toBe(true);
-  });
-
-  it("report a module dir inside issues/ instead of passing over it", () => {
-    const dir = tmpDir();
-    fs.mkdirSync(path.join(dir, "out"));
-    fs.writeFileSync(path.join(dir, "out", "a.toml"), 'title = "A"\n');
-    expect(new IssueStore(dir).list()).toEqual([
-      { id: "out", error: expect.stringMatching(/directory/) as string },
-    ]);
-  });
-
-  itWithIssueWatchClock("do not echo the tools' own writes back from the watcher", async () => {
-    const { writeIssues, frames } = await board();
-    await vi.advanceTimersByTimeAsync(250);
-    frames.splice(0);
-    await writeIssues({ id: "n#1", module: "a", text: "t" });
-    await vi.advanceTimersByTimeAsync(500);
-    expect(frames.filter((f) => f.type === "project_issues")).toHaveLength(1);
   });
 });

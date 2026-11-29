@@ -24,7 +24,7 @@ export class PiRpcPlayer {
   private route?: { url: string; token: string };
   private stdout?: PassThrough;
   private exit?: (code: number) => void;
-  private readonly entries: Array<Record<string, unknown>> = [];
+  private promptCount = 0;
   private input?: PiFrame;
   private snapshot?: unknown;
   private streamError?: unknown;
@@ -77,21 +77,14 @@ export class PiRpcPlayer {
       signal: this.life.signal,
     }).then(async (res) => {
       expect(res.status).toBe(200);
-      const reader = res.body!.getReader();
-      const input = Readable.from(
-        (async function* () {
-          for (;;) {
-            const chunk = await reader.read();
-            if (chunk.done) return;
-            yield chunk.value;
-          }
-        })(),
-      );
-      const lines = createInterface({ input })[Symbol.asyncIterator]();
-      const initial = await lines.next();
+      const lines = createInterface({
+        input: Readable.fromWeb(res.body! as Parameters<typeof Readable.fromWeb>[0]),
+      });
+      const iterator = lines[Symbol.asyncIterator]();
+      const initial = await iterator.next();
       const { tools } = JSON.parse(String(initial.value).slice(6)) as { tools: { name: string }[] };
       void (async () => {
-        for await (const line of lines) {
+        for await (const line of iterator) {
           if (!line.startsWith("data: ")) continue;
           const op = JSON.parse(line.slice(6)) as { kind: string; method?: string; id: string };
           if (op.kind === "subagents" && op.method === "status")
@@ -150,14 +143,13 @@ export class PiRpcPlayer {
   };
 
   private persistPrompt(command: PiFrame): void {
-    const id = `entry-${this.entries.length + 1}`;
+    const parentId = this.promptCount ? `entry-${this.promptCount}` : null;
     const entry = {
       type: "message",
-      id,
-      parentId: (this.entries.at(-1)?.id as string | undefined) ?? null,
+      id: `entry-${++this.promptCount}`,
+      parentId,
       message: { role: "user", content: String(command.message) },
     };
-    this.entries.push(entry);
     fs.appendFileSync(this.sessionFile, JSON.stringify(entry) + "\n");
   }
 

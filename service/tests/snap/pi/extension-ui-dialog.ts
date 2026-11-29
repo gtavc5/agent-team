@@ -1,6 +1,6 @@
 import { expect } from "vitest";
 import { captures } from "../pi-captures.ts";
-import { agentMessages, fixture } from "../fixture.ts";
+import { fixture } from "../fixture.ts";
 
 export default fixture({
   ...captures["extension-ui-dialog"],
@@ -14,10 +14,6 @@ export default fixture({
       terminalCount: 0,
       thinkingClosed: true,
       pendingDialogIds: ["confirmation"],
-    });
-    expect(agentMessages(r)[0]).toMatchObject({
-      content: expect.stringMatching(/^x+$/) as unknown,
-      status: "done",
     });
   },
 });

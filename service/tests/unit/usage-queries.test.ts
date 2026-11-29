@@ -131,11 +131,11 @@ it("aggregates exactly one unit, disjoint counts, eligible inference shares, and
     eligible: 0,
     at96: 0,
   });
+  const availableUnits: UsageJourney["availableUnits"] = ["inference", "turn", "session"];
   expect(journey(dir, { ...q, unit: "session" })).toEqual(
-    lastPage([{ ...obs, id: "session", unit: "session" }], {
-      availableUnits: ["inference", "turn", "session"],
-    }),
+    lastPage([{ ...obs, id: "session", unit: "session" }], { availableUnits }),
   );
+  expect(journey(dir, { ...q, source: "codex" })).toEqual(lastPage([], { availableUnits }));
 });
 
 it("returns only the top six models without dropping other models from token and cost totals", () => {
@@ -151,7 +151,7 @@ it("returns only the top six models without dropping other models from token and
           : i === 2
             ? { kind: "channel-estimate", usd: 2 }
             : i === 3
-              ? { kind: "api-equivalent", usd: 3 }
+              ? { kind: "api-equivalent", usd: 0.125 }
               : obs.price,
     });
   const r = overview(dir, q);
@@ -162,27 +162,7 @@ it("returns only the top six models without dropping other models from token and
     count: 20,
     input: 210,
     unpriced: 17,
-    costs: { reported: 1, "channel-estimate": 2, "api-equivalent": 3 },
-  });
-});
-
-it("reports ledger units even when a window or filter excludes every fact", () => {
-  expect(overview(dir, q).availableUnits).toEqual([]);
-  recordUsage(dir, { ...obs, timestamp: q.until });
-  expect(overview(dir, { ...q, unit: "session", model: "absent" }).availableUnits).toEqual([
-    "inference",
-  ]);
-  recordUsage(dir, { ...obs, id: "turn-outside-window", unit: "turn", timestamp: since - 1 });
-  expect(journey(dir, { ...q, source: "codex" }).availableUnits).toEqual(["inference", "turn"]);
-});
-
-it("counts partial API-equivalent prices without estimating unpriced records", () => {
-  recordUsage(dir, { ...obs, price: { kind: "api-equivalent", usd: 0.125 } });
-  recordUsage(dir, { ...obs, id: "unknown", source: "acp", model: "uncatalogued" });
-  expect(overview(dir, q)).toMatchObject({
-    count: 2,
-    unpriced: 1,
-    costs: { reported: null, "channel-estimate": null, "api-equivalent": 0.125 },
+    costs: { reported: 1, "channel-estimate": 2, "api-equivalent": 0.125 },
   });
 });
 
@@ -217,6 +197,14 @@ it("reconciles each ranked panel session with exact Records under the same filte
     recordUsage(dir, fact);
   for (const workspaceId of ["panel", "panel-other"])
     recordJourney(dir, { ...event, source: "codex", sessionId: "session-ambiguous", workspaceId });
+  const panelEvent = {
+    ...event,
+    source: "codex",
+    workspaceId: panel.id,
+    turnId: "tool-turn",
+  } as const;
+  recordJourney(dir, panelEvent);
+  recordJourney(dir, { ...panelEvent, id: "no-turn", turnId: undefined });
   const scope = {
     ...q,
     source: base.source,
@@ -256,35 +244,17 @@ it("reconciles each ranked panel session with exact Records under the same filte
   }
   expect(journey(dir, { ...scope, workspaceId: "PANEL" }).total).toBe(0);
   expect(journey(dir, { ...scope, workspace: "unrelated", workspaceId: "panel" }).total).toBe(0);
-});
-
-it("applies combined filters and verified many-to-many workspace linkage without imputing event models", () => {
-  recordUsage(dir, obs);
-  recordUsage(dir, { ...obs, workspaceId: "a" });
-  recordUsage(dir, { ...obs, workspaceId: "b" });
-  recordUsage(dir, { ...obs, id: "other-model", model: "other" });
-  recordUsage(dir, { ...obs, id: "other-channel", channel: "other" });
-  recordUsage(dir, { ...obs, source: "codex" });
-  recordUsage(dir, { ...obs, id: "different-turn", turnId: "next" });
-  recordUsage(dir, { ...obs, sessionId: "other" });
-  recordJourney(dir, event);
-  recordJourney(dir, { ...event, id: "unknown-turn", turnId: undefined });
-  const scope = {
+  const turn = {
     ...q,
-    source: obs.source,
-    session: obs.sessionId,
-    turn: obs.turnId,
-    workspace: "a",
-  };
-  expect(journey(dir, { ...scope, unit: "turn" }).rows).toEqual([event]);
-  expect(journey(dir, { ...scope, unit: "turn", model: obs.model! }).rows).toEqual([]);
-  expect(journey(dir, { ...scope, model: obs.model!, channel: obs.channel }).rows).toEqual([obs]);
-  expect(
-    overview(dir, { ...scope, workspace: "b", model: obs.model!, channel: obs.channel }).count,
-  ).toBe(1);
-  expect(journey(dir, { ...q, channel: obs.channel }).rows).not.toContainEqual(event);
-  expect(journey(dir, { ...q, workspace: "a", source: "codex" }).rows).toEqual([]);
-  expect(overview(dir, { ...q, workspace: "session" }).count).toBe(0);
+    unit: "turn",
+    workspace: "Matching archive",
+    turn: panelEvent.turnId,
+  } as const;
+  expect(journey(dir, turn).rows.filter((row) => "kind" in row)).toEqual([
+    { ...panelEvent, workspaceName: panel.name },
+  ]);
+  expect(journey(dir, { ...turn, model: "example" }).rows).toEqual([]);
+  expect(journey(dir, { ...turn, channel: obs.channel }).rows).toEqual([]);
 });
 
 it("orders the complete identity DESC and pages across an event and observation with the same key", () => {

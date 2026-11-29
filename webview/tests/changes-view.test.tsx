@@ -1,39 +1,21 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, fireEvent, waitFor } from "@testing-library/react";
 import { FilesPanel } from "../src/panels/FilesPanel";
-import { parseDiff, type Changes } from "../src/panels/ChangesView";
-const listing = { kind: "dir", path: "/w", truncated: false, entries: [] };
-const changes: Changes = {
-  top: "/w",
-  branch: "feature",
-  base: "origin/main",
-  against: "a".repeat(40),
-  truncated: false,
-  files: [
-    { path: "src/lexer.cpp", status: "modified", added: 3, removed: 1 },
-    { path: "docs/new.md", status: "untracked", added: 2, removed: 0 },
-    { path: "old.png", status: "deleted", added: null, removed: null },
-  ],
-};
-const diff = {
-  path: "src/lexer.cpp",
-  binary: false,
-  truncated: false,
-  diff: "@@ -1 +1 @@\n-old\n+new\n",
-};
+import { parseDiff } from "../src/panels/ChangesView";
+import { changesAt, diffFile, directory, filesAndChanges, jsonReply } from "./helpers/fileFixtures";
+const listing = directory("/w");
+const changes = changesAt("/w", [
+  { path: "src/lexer.cpp", status: "modified", added: 3, removed: 1 },
+  { path: "docs/new.md", status: "untracked", added: 2, removed: 0 },
+  { path: "old.png", status: "deleted", added: null, removed: null },
+]);
+const diff = diffFile("src/lexer.cpp", "@@ -1 +1 @@\n-old\n+new\n");
 
 describe("changed files", () => {
   beforeEach(() => {
     vi.stubGlobal(
       "fetch",
-      vi.fn((url: string) => {
-        const body = url.startsWith("api/diff/file")
-          ? diff
-          : url.startsWith("api/diff")
-            ? changes
-            : listing;
-        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
-      }),
+      vi.fn((url: string) => jsonReply(filesAndChanges(url, listing, changes, diff))),
     );
   });
   afterEach(() => vi.unstubAllGlobals());

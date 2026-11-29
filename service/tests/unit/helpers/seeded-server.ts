@@ -1,3 +1,6 @@
+import { onTestFinished, vi } from "vitest";
+import { Server } from "../../../src/server/server";
+import { frameOfType, type Frame } from "./workspace-test-frames";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -37,14 +40,54 @@ export function savedAgent(id: string, name: string, cwd: string): AgentState {
 }
 
 export async function watchClient(
-  ws: WebSocket,
-  until: (ready: () => boolean, what: string) => Promise<void>,
+  socket: WebSocket,
+  until?: (ready: () => boolean, what: string) => Promise<void>,
 ) {
-  const frames: Array<Record<string, unknown>> = [];
-  ws.on("message", (raw: Buffer) =>
-    frames.push(JSON.parse(raw.toString()) as Record<string, unknown>),
-  );
-  await once(ws, "open");
-  await until(() => frames.some((frame) => frame.type === "init"), "init");
-  return { frames, send: (message: Record<string, unknown>) => ws.send(JSON.stringify(message)) };
+  const frames: Frame[] = [];
+  socket.on("message", (raw: Buffer) => frames.push(JSON.parse(raw.toString()) as Frame));
+  await once(socket, "open");
+  if (until) await until(() => frames.some(frameOfType("init")), "init");
+  const send = (message: object) => socket.send(JSON.stringify(message));
+  return { frames, send };
+}
+
+export async function connectClient(port: number, cookie?: string) {
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/`, {
+    headers: cookie ? { Cookie: cookie } : {},
+  });
+  onTestFinished(() => socket.terminate());
+  const { frames, send } = await watchClient(socket);
+  const all = (type: string) => frames.filter(frameOfType(type));
+  const consumed = new Map<string, number>();
+  const next = async (type: string, timeout = 3000) => {
+    const index = consumed.get(type) ?? 0;
+    const frame = await vi.waitFor(
+      () => {
+        const match = all(type)[index];
+        if (!match) throw new Error(`No ${type} frame at index ${index}`);
+        return match;
+      },
+      { timeout },
+    );
+    consumed.set(type, index + 1);
+    return frame;
+  };
+  const init = await next("init");
+  return { socket, frames, send, all, next, init };
+}
+
+export async function startSeededServer(base: string, web = base) {
+  const server = new Server(0, base, web);
+  try {
+    const port = await server.listening;
+    const client = await connectClient(port);
+    const stop = async () => {
+      client.socket.terminate();
+      await server.close();
+    };
+    return { server, port, stop, [Symbol.asyncDispose]: stop, ...client };
+  } catch (error) {
+    await server.close();
+    throw error;
+  }
 }

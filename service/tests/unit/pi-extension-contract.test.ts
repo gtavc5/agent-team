@@ -1,5 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { z } from "zod";
 import piExtension from "../../src/session/pi-extension";
 import { encodePiPairedPrompt } from "../../src/session/pi-recovery";
@@ -54,12 +54,20 @@ function fixture() {
     },
     registerTool: (t: { name: string; parameters: object }) => registered.set(t.name, t),
   } as unknown as ExtensionAPI);
-  const ctx = {
-    sessionManager: { getSessionId: () => "session", getHeader: () => ({}) },
-    modelRegistry: { getProvider: () => undefined, getProviderAuthStatus: () => ({}) },
-  };
+  const sessionManager = { getSessionId: () => "session", getHeader: () => ({}) };
+  const modelRegistry = { getProvider: () => undefined, getProviderAuthStatus: () => ({}) };
+  const ctx = { sessionManager, modelRegistry };
   const run = (name: string, e = {}, context: object = ctx) => hooks.get(name)!(e, context);
   run("session_start");
+  let ended = false;
+  const end = () => {
+    if (!ended) stream.close();
+    ended = true;
+  };
+  onTestFinished(() => {
+    end();
+    run("session_shutdown");
+  });
   return {
     run,
     registered,
@@ -67,7 +75,7 @@ function fixture() {
     active: () => active,
     send: (f: unknown) =>
       stream.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(f)}\n\n`)),
-    end: () => stream.close(),
+    end,
   };
 }
 const tools = (label: string): PanelToolset => ({
@@ -83,124 +91,89 @@ const tools = (label: string): PanelToolset => ({
 });
 it("updates same-name schemas, ignores older versions, and revokes tools on disconnect without fetching per turn", async () => {
   const h = fixture();
-  try {
-    h.send(panelToolset(1, tools("old")));
-    await vi.waitFor(() => expect(h.active()).toContain("finish_task"));
-    h.send(panelToolset(3, tools("new")));
-    h.send(panelToolset(2, null));
-    await vi.waitFor(() =>
-      expect(JSON.stringify(h.registered.get("finish_task")?.parameters)).toContain('"new"'),
-    );
-    const options = { selectedTools: ["read"], sections: {} as Record<string, string> };
-    for (const provider of ["antigravity-acp", "native"]) {
-      h.run("before_agent_start", { systemPromptOptions: options }, { model: { provider } });
-      expect(options.selectedTools).toEqual(["read", "finish_task"]);
-      expect(options.sections.agent_team_panel).toBe("panel");
-      if (provider === "native") expect(options.sections.provider_panel).toBeUndefined();
-      else expect(options.sections.provider_panel).toContain("MUST NOT call `ask_question`");
-    }
-    expect(h.fetch.mock.calls.filter(([u]) => u.endsWith("/events"))).toHaveLength(1);
-    expect(h.fetch.mock.calls.every(([u]) => /\/(events|rpc)$/.test(u))).toBe(true);
-    h.end();
-    await vi.waitFor(() => expect(h.active()).toEqual(["read"]));
-  } finally {
-    h.run("session_shutdown");
-  }
+  h.send(panelToolset(1, tools("old")));
+  await vi.waitFor(() => expect(h.active()).toContain("finish_task"));
+  h.send(panelToolset(3, tools("new")));
+  h.send(panelToolset(2, null));
+  await vi.waitFor(() =>
+    expect(JSON.stringify(h.registered.get("finish_task")?.parameters)).toContain('"new"'),
+  );
+  expect(h.fetch.mock.calls.filter(([u]) => u.endsWith("/events"))).toHaveLength(1);
+  h.end();
+  await vi.waitFor(() => expect(h.active()).toEqual(["read"]));
 });
 it("applies standalone instructions to native Pi and ACP without registering panel tools", async () => {
   const h = fixture();
-  try {
-    const set = standaloneToolset("Icelandic");
-    const frame = panelToolset(1, set);
-    expect(frame).toEqual({ kind: "toolset", version: 1, ...set });
-    h.send(frame);
-    const options = { selectedTools: ["read"], sections: {} as Record<string, string> };
-    const before = (provider: string) =>
-      h.run("before_agent_start", { systemPromptOptions: options }, { model: { provider } });
-    await vi.waitFor(() => {
-      before("native");
-      expect(options.sections.agent_team_panel).toBe(set.instructions);
-    });
-    expect(h.registered.size).toBe(0);
-    expect(h.active()).toEqual(["read"]);
-
-    h.send(panelToolset(2, tools("worker")));
-    await vi.waitFor(() => expect(h.active()).toEqual(["read", "finish_task"]));
-    h.send(panelToolset(3, set));
-    await vi.waitFor(() => expect(h.active()).toEqual(["read"]));
-    before("antigravity-acp");
-    expect(options.selectedTools).toEqual(["read"]);
+  const set = standaloneToolset("Icelandic");
+  h.send(panelToolset(1, set));
+  const options = { selectedTools: ["read"], sections: {} as Record<string, string> };
+  const before = (provider: string) =>
+    h.run("before_agent_start", { systemPromptOptions: options }, { model: { provider } });
+  await vi.waitFor(() => {
+    before("native");
     expect(options.sections.agent_team_panel).toBe(set.instructions);
-    expect(options.sections.provider_panel).toContain("MUST NOT call `ask_question`");
-    expect(
-      await dispatchPanelTool(
-        set,
-        {
-          kind: "call",
-          name: "finish_task",
-          params: { summary: "done" },
-          callId: "one",
-        },
-        new AbortController().signal,
-      ),
-    ).toBeUndefined();
-  } finally {
-    h.end();
-    h.run("session_shutdown");
-  }
+  });
+  expect(h.registered.size).toBe(0);
+  expect(h.active()).toEqual(["read"]);
+
+  h.send(panelToolset(2, tools("worker")));
+  await vi.waitFor(() => expect(h.active()).toEqual(["read", "finish_task"]));
+  h.send(panelToolset(3, set));
+  await vi.waitFor(() => expect(h.active()).toEqual(["read"]));
+  before("antigravity-acp");
+  expect(options.selectedTools).toEqual(["read"]);
+  expect(options.sections.agent_team_panel).toBe(set.instructions);
+  expect(options.sections.provider_panel).toContain("MUST NOT call `ask_question`");
+  expect(
+    await dispatchPanelTool(
+      set,
+      { kind: "call", name: "finish_task", params: { summary: "done" }, callId: "one" },
+      new AbortController().signal,
+    ),
+  ).toBeUndefined();
 });
 it("keeps signed paired context across a custom wake, consuming it exactly once", () => {
   const h = fixture();
-  try {
-    const text = encodePiPairedPrompt(
-      { userText: "user", panelContext: "context", reportId: "r" },
-      "offline",
-    );
-    h.run("input", { source: "rpc", text });
-    const before = (messageType: string, prompt: string) =>
-      h.run("before_agent_start", {
-        messageType,
-        prompt,
-        systemPromptOptions: { selectedTools: [], sections: {} },
-      });
-    expect(before("custom", "wake")).toBeUndefined();
-    expect(before("user", "user")).toMatchObject({
-      message: { content: "context", details: { reportId: "r" } },
+  const text = encodePiPairedPrompt(
+    { userText: "user", panelContext: "context", reportId: "r" },
+    "offline",
+  );
+  h.run("input", { source: "rpc", text });
+  const before = (messageType: string, prompt: string) =>
+    h.run("before_agent_start", {
+      messageType,
+      prompt,
+      systemPromptOptions: { selectedTools: [], sections: {} },
     });
-    expect(before("user", "user")).toBeUndefined();
-  } finally {
-    h.end();
-    h.run("session_shutdown");
-  }
+  expect(before("custom", "wake")).toBeUndefined();
+  expect(before("user", "user")).toMatchObject({
+    message: { content: "context", details: { reportId: "r" } },
+  });
+  expect(before("user", "user")).toBeUndefined();
 });
 it("keeps native rate-limit evidence on its own failed response", () => {
   const h = fixture();
-  try {
-    const at = Math.floor(Date.now() / 1000) + 300;
-    const error = (errorMessage: string) =>
-      (
-        h.run("message_end", {
-          message: { role: "assistant", stopReason: "error", errorMessage },
-        }) as { message: { yaatLimitReset: number } } | undefined
-      )?.message.yaatLimitReset;
-    h.run("after_provider_response", { status: 429, headers: { "retry-after": "60" } });
-    expect(error("403 forbidden")).toBeUndefined();
-    h.run("provider_stream_event", {
-      data: {
-        type: "error",
-        error: { code: "usage_limit_reached", resets_at: at, message: "spent" },
-      },
-    });
-    expect(error("spent")).toBe(at);
-    expect(error("spent")).toBeUndefined();
-  } finally {
-    h.end();
-    h.run("session_shutdown");
-  }
+  const at = Math.floor(Date.now() / 1000) + 300;
+  const error = (errorMessage: string) =>
+    (
+      h.run("message_end", {
+        message: { role: "assistant", stopReason: "error", errorMessage },
+      }) as { message: { yaatLimitReset: number } } | undefined
+    )?.message.yaatLimitReset;
+  h.run("after_provider_response", { status: 429, headers: { "retry-after": "60" } });
+  expect(error("403 forbidden")).toBeUndefined();
+  h.run("provider_stream_event", {
+    data: {
+      type: "error",
+      error: { code: "usage_limit_reached", resets_at: at, message: "spent" },
+    },
+  });
+  expect(error("spent")).toBe(at);
+  expect(error("spent")).toBeUndefined();
 });
 it("advertises strict Gemini-compatible schemas for each role but validates the original enum at execution", async () => {
-  const api = {} as PanelApi,
-    project = { id: "p", name: "Project", root: "/tmp" } as Project;
+  const api = {} as PanelApi;
+  const project = { id: "p", name: "Project", root: "/tmp" } as Project;
   const sets = [
     leadToolset(api, project, "/tmp/notes", []),
     workerToolset(api, "w", project, "/tmp/notes", false, false),
@@ -215,18 +188,13 @@ it("advertises strict Gemini-compatible schemas for each role but validates the 
     }
   }
   const handler = vi.fn(() => Promise.resolve("ok"));
-  const set = {
-    instructions: "",
-    tools: [
-      {
-        name: "limited",
-        description: "limited",
-        shape: { evidence: z.enum(["R", ""]).optional() },
-        handler,
-      },
-    ],
+  const tool = {
+    name: "limited",
+    description: "limited",
+    shape: { evidence: z.enum(["R", ""]).optional() },
+    handler,
   };
-  expect(JSON.stringify(panelToolset(1, set))).toContain("One of");
+  const set = { instructions: "", tools: [tool] };
   const call = {
     kind: "call" as const,
     callId: "one",

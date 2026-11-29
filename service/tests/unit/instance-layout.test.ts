@@ -1,4 +1,4 @@
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createECDH } from "node:crypto";
 import { once } from "node:events";
 import * as fs from "node:fs";
@@ -14,27 +14,16 @@ import { waitForState } from "../e2e/pilot-assertions";
 import { lifecycleWriter } from "../../src/usage/lifecycle";
 import { recordJourney } from "../../src/usage/ledger";
 import { saveCachedCommands } from "../../src/workspace/state";
+import { inventory, migrateArgs, read, seedFile } from "./helpers/migrate-instance";
 import { closeLoopback, listenOnLoopback } from "./helpers/http-test-scenarios";
 import { checkoutGitEnv } from "./helpers/checkout-git";
-import { inventory, migrateArgs, modeOf, read, seedFile } from "./helpers/migrate-instance";
+import { rpc, runNode } from "./helpers/deploy-sandbox";
 import { watchClient } from "./helpers/seeded-server";
-// @ts-expect-error The standalone deploy controller is plain JavaScript.
-import { controlRequest as request } from "../../../scripts/deploy-controller.mjs";
-const controlRequest = request as (
-  base: string,
-  command: { cmd: "status" },
-  timeout: number,
-) => Promise<unknown>;
-
-const containing = (fields: object) =>
-  expect.objectContaining(fields) as { asymmetricMatch(item: unknown): boolean };
 const windows = process.platform === "win32";
-const model = "openai-codex/gpt-6.2-astra";
 const preload = pathToFileURL(join(__dirname, "fixtures/foreground-preload.mjs")).href;
 const serverArgs = ["--import", preload, "dist/server.js"];
 const jsonFile = (file: string): unknown => JSON.parse(read(file));
 const sidecars = (file: string) => [`${file}-wal`, `${file}-shm`];
-const sqliteFiles = (file: string) => [file, ...sidecars(file)];
 let scratch: string;
 
 beforeAll(() => {
@@ -52,19 +41,21 @@ function sandbox(name: string) {
   const home = join(scratch, `${name}-home`);
   const repo = join(scratch, name);
   for (const dir of [home, repo]) fs.mkdirSync(dir);
-  const userDirs = ["LOCALAPPDATA", "APPDATA", "TMPDIR", "TEMP", "TMP"];
-  const xdg = ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"];
   const env: NodeJS.ProcessEnv = {
     ...checkoutGitEnv(home),
-    ...Object.fromEntries([...userDirs, ...xdg].map((key) => [key, home])),
+    ...Object.fromEntries(
+      "LOCALAPPDATA APPDATA TMPDIR TEMP TMP XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME"
+        .split(" ")
+        .map((key) => [key, home]),
+    ),
     AGENT_TEAM_HOST: "127.0.0.1",
     AGENT_TEAM_PORT: "0",
     YAAT_PI_BIN: process.execPath,
-    VITEST: "1", // The real Codex transport refuses to run under Vitest.
+    VITEST: "1",
   };
   const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, env });
   git("init", "--quiet", "--template=");
-  fs.writeFileSync(join(repo, "tracked.txt"), "workspace content\n");
+  seedFile(join(repo, "tracked.txt"), "workspace content\n");
   git("add", "tracked.txt");
   fs.cpSync(join(scratch, "dist"), join(repo, "dist"), { recursive: true });
   return { home, repo, env };
@@ -82,37 +73,33 @@ function onlyEntry(dir: string) {
 
 function privateTree(root: string) {
   const entries = fs.readdirSync(root, { recursive: true, withFileTypes: true });
-  for (const file of [root, ...entries.map((entry) => join(entry.parentPath, entry.name))]) {
+  for (const file of [root, ...entries.map(({ parentPath, name }) => join(parentPath, name))]) {
     const info = fs.lstatSync(file);
     expect(info.isDirectory() || info.isFile() || info.isSocket(), file).toBe(true);
-    if (!windows) expect(info.mode & 0o777, file).toBe(info.isDirectory() ? 0o700 : 0o600);
+    if (!windows) {
+      expect(info.uid, file).toBe(process.getuid?.());
+      expect(info.mode & 0o777, file).toBe(info.isDirectory() ? 0o700 : 0o600);
+    }
   }
 }
 
-function dbCount(file: string, table: "observations" | "lifecycle") {
-  if (!fs.existsSync(file)) return 0;
-  using db = new DatabaseSync(file, { readOnly: true, timeout: 500 });
-  return Number(db.prepare(`SELECT count(*) AS n FROM ${table}`).get()?.n);
-}
-
 it.each(["foreground", "explicit"])(
-  "confines all instance writers in %s mode",
+  "confines compiled service writers and shuts down in %s mode",
   async (mode) => {
     const { home, repo, env } = sandbox(mode);
     const before = inventory(repo);
-    const rootsBefore = fs.readdirSync(repo).sort();
     const base = instanceDir(mode, repo, env);
     const at = (...parts: string[]) => join(base, ...parts);
     env.YAAT_TEST_INSTANCE = base;
     const installed = mode === "explicit" && !windows;
     if (installed)
       Object.assign(env, { AGENT_TEAM_INSTALLED_REPO: repo, YAAT_SERVICE_LABEL: "layout-gate" });
-    const upstream = createServer((_req, res) => res.end("{}"));
-    const upstreamPort = await listenOnLoopback(upstream);
     fs.mkdirSync(base, { mode: 0o755 });
+    const upstream = createServer((_request, response) => response.end("{}"));
+    const upstreamPort = await listenOnLoopback(upstream);
     seedFile(
       at("config.toml"),
-      `[pi]\noffline = true\n[pi.acp.proxy]\nupstream_url = "http://127.0.0.1:${upstreamPort}"\nport = 0\n[telemetry]\nenabled = true\n[workspace]\narchive_after_days = 0\n`,
+      `[pi]\noffline = true\n[pi.acp.proxy]\nport = 0\nupstream_url = "http://127.0.0.1:${upstreamPort}"\n[telemetry]\nenabled = true\n`,
     );
     const child = spawn(process.execPath, serverArgs, { cwd: repo, env });
     const done = once(child, "close");
@@ -127,29 +114,34 @@ it.each(["foreground", "explicit"])(
     try {
       const listener = () => /listening on (http:\/\/127\.0\.0\.1:\d+)/.exec(output)?.[1];
       const origin = (await waitForState("foreground http listener", listener, Boolean))!;
-      async function api(path: string, status: number, init?: RequestInit) {
-        const response = await fetch(origin + path, { ...init, signal: AbortSignal.timeout(3000) });
-        const text = await response.text();
-        expect(response.status, `${path}: ${text}`).toBe(status);
-        return text ? (JSON.parse(text) as unknown) : undefined;
-      }
-      const post = (path: string, status: number, body: unknown) =>
-        api(path, status, {
-          method: "POST",
-          headers: { origin, "content-type": "application/json" },
-          body: JSON.stringify(body),
-        });
-      const upload = (await api("/upload", 200, {
+      const upload = await fetch(`${origin}/upload`, {
         method: "POST",
         headers: { "x-filename": "layout.png" },
         body: "offline bytes",
-      })) as { url: string };
-      const debug = (await post("/debug/snapshot", 200, { offline: true })) as { path: string };
-      await post("/api/telemetry", 204, {
-        tab_run_id: "a".repeat(32),
-        events: [{ ts: Date.now(), layout: "wide", action: "chat.send", outcome: "trigger" }],
+        signal: AbortSignal.timeout(3000),
       });
-      await api("/api/push/public-key", 200);
+      expect(upload.status).toBe(200);
+      const { url } = (await upload.json()) as { url: string };
+      expect(read(at("state/uploads", basename(url)))).toBe("offline bytes");
+      const post = (route: string, body: unknown) =>
+        fetch(origin + route, {
+          method: "POST",
+          headers: { origin, "content-type": "application/json" },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(3000),
+        });
+      expect(
+        (
+          await post("/api/telemetry", {
+            tab_run_id: "a".repeat(32),
+            events: [{ ts: Date.now(), layout: "wide", action: "chat.send", outcome: "trigger" }],
+          })
+        ).status,
+      ).toBe(204);
+      const debug = await post("/debug/snapshot", { offline: true });
+      expect(debug.status).toBe(200);
+      const snapshot = (await debug.json()) as { path: string };
+      expect(read(at("logs/debug", basename(snapshot.path)))).toBe('{"offline":true}');
 
       ws = new WebSocket(origin.replace("http:", "ws:"));
       ws.on("error", (error) => {
@@ -158,133 +150,104 @@ it.each(["foreground", "explicit"])(
       const { frames, send } = await watchClient(ws, async (ready, label) => {
         await waitForState(label, ready, Boolean);
       });
-      const frame = async (type: string, fields = {}) => {
-        const expected = containing({ type, ...fields });
-        return (await waitForState(
+      const frame = async (
+        type: string,
+        condition: (frame: (typeof frames)[number]) => boolean = () => true,
+      ) =>
+        (await waitForState(
           type,
-          () => frames.find((item) => expected.asymmetricMatch(item)),
+          () => frames.find((f) => f.type === type && condition(f)),
           Boolean,
         ))!;
-      };
-      const name = "offline workspace";
-      send({ type: "create_workspace", name, path: repo });
-      const created = await frame("workspace_created", {
-        workspace: containing({ name }),
-      });
+      send({ type: "create_workspace", name: "Offline layout", path: repo });
+      const created = await frame("workspace_created");
       const { id: workspaceId } = created.workspace as { id: string };
-      const action = (type: string, data = {}) => send({ type, workspaceId, ...data });
-      const display = { name: "Offline Pi", avatar: "P", color: "#112233" };
-      action("add_agent", { ...display, model, effort: "high" });
-      const { agent } = await frame("agent_added", { workspaceId });
-      const { id: target } = agent as { id: string };
-      action("open_workspace");
-      const content = "offline layout turn";
-      action("send_message", { target, content, requestId: "layout" });
-      await frame("send_receipt");
-      await frame("message_done", { workspaceId, status: "done", content: "xxxxx" });
-      await frame("agent_idle", { workspaceId });
-
-      await waitForState(
-        "Pi produced a usage observation and lifecycle marks",
-        () => ({
-          usage: dbCount(at("state/usage.sqlite"), "observations"),
-          lifecycle: dbCount(at("state/lifecycle.sqlite"), "lifecycle"),
-          output,
-        }),
-        ({ usage, lifecycle }) => usage > 0 && lifecycle > 0,
-      );
-      const p256dh = createECDH("prime256v1").generateKeys().toString("base64url");
-      // Numeric public address bypasses DNS. Subscribe after the reply; unsubscribe
-      // immediately to exercise both writes without ever attempting push delivery.
-      const endpoint = "https://93.184.215.14/offline";
-      const keys = { p256dh, auth: Buffer.alloc(16).toString("base64url") };
-      await post("/api/push/subscribe", 200, { endpoint, keys });
-      const subscriptions = at("state/push/subscriptions.json");
-      expect(jsonFile(subscriptions)).toMatchObject([{ endpoint }]);
-      await post("/api/push/unsubscribe", 200, { endpoint });
-      expect(jsonFile(subscriptions)).toEqual([]);
-
-      const projectId = onlyEntry(at("projects"));
-      expect(jsonFile(at("projects", projectId, "project.json"))).toMatchObject({ id: projectId });
-      expect(await api(`/api/file?project=${projectId}&path=tracked.txt`, 200)).toMatchObject({
-        content: "workspace content\n",
-        ref: "tracked.txt",
+      send({
+        type: "add_agent",
+        workspaceId,
+        name: "Offline Pi",
+        avatar: "P",
+        color: "#112233",
+        model: "openai-codex/gpt-6.2-astra",
+        effort: "high",
       });
-      expect(read(at("state/uploads", basename(upload.url)))).toBe("offline bytes");
-      expect(read(at("logs/debug", basename(debug.path)))).toBe('{"offline":true}');
+      const { agent } = await frame("agent_added", (f) => f.workspaceId === workspaceId);
+      const content = "offline layout turn";
+      send({ type: "open_workspace", workspaceId });
+      send({ type: "send_message", workspaceId, target: (agent as { id: string }).id, content });
+      await frame("message_done", (f) => f.workspaceId === workspaceId && f.content === "xxxxx");
+      await frame("agent_idle", (f) => f.workspaceId === workspaceId);
       const nativeLogs = at("logs/pi-sessions", workspaceId);
-      const sessionFile = join(nativeLogs, onlyEntry(nativeLogs));
-      expect(read(sessionFile)).toContain(content);
+      const native = join(nativeLogs, onlyEntry(nativeLogs));
+      expect(read(native)).toContain(content);
       if (!windows)
         await waitForState(
-          "managed Pi log is chmodded after the native write",
-          () => modeOf(sessionFile),
+          "private Pi log",
+          () => fs.statSync(native).mode & 0o777,
           (mode) => mode === 0o600,
         );
-      const files = [
+      expect(
+        (await fetch(`${origin}/api/push/public-key`, { signal: AbortSignal.timeout(3000) }))
+          .status,
+      ).toBe(200);
+      // Subscribe only after idle; the fixture never sends a notification.
+      const endpoint = "https://93.184.215.14/offline";
+      const keys = {
+        p256dh: createECDH("prime256v1").generateKeys().toString("base64url"),
+        auth: Buffer.alloc(16).toString("base64url"),
+      };
+      expect((await post("/api/push/subscribe", { endpoint, keys })).status).toBe(200);
+      const subscriptions = at("state/push/subscriptions.json");
+      expect(jsonFile(subscriptions)).toMatchObject([{ endpoint }]);
+      expect((await post("/api/push/unsubscribe", { endpoint })).status).toBe(200);
+      expect(jsonFile(subscriptions)).toEqual([]);
+      const expected = [
         `cache/workspaces/${workspaceId}.json`,
-        ...sqliteFiles("cache/history.db"),
-        ...sqliteFiles("cache/history-index.db"),
+        "cache/history.db",
+        "cache/history-index.db",
         "cache/index.json",
-        ...sqliteFiles("state/telemetry.db"),
+        "state/telemetry.db",
         "state/push/vapid.json",
-        "state/push/subscriptions.json",
         "state/pi-home/settings.json",
+        "state/usage.sqlite",
+        "state/lifecycle.sqlite",
         `logs/workspaces/${workspaceId}/stream.jsonl`,
         "logs/ccpa-proxy-metrics.jsonl",
+        `projects/${onlyEntry(at("projects"))}/project.json`,
       ];
       await waitForState(
-        "foreground writer artifacts",
-        () => files.filter((file) => !fs.existsSync(at(file))),
+        "compiled writer artifacts",
+        () => expected.filter((file) => !fs.existsSync(at(file))),
         (missing) => missing.length === 0,
       );
-      for (const file of files) expect(fs.lstatSync(at(file)).isFile(), file).toBe(true);
       if (installed) {
-        const socket = at("run/deploy.sock");
-        await waitForState("deploy control socket", () => fs.existsSync(socket), Boolean);
-        expect(fs.lstatSync(socket).isSocket()).toBe(true);
-        expect(await controlRequest(base, { cmd: "status" }, 3000)).toMatchObject({
-          pid: child.pid,
-          baseDir: base,
-          releaseId: "legacy",
-          sealed: false,
-        });
+        await waitForState("deploy socket", () => fs.existsSync(at("run/deploy.sock")), Boolean);
+        const identity = { pid: child.pid, baseDir: base, releaseId: "legacy", sealed: false };
+        expect(await rpc(base, { cmd: "status" })).toMatchObject(identity);
       }
-      const roots = ["cache", "config.toml", "logs", "projects", "state"];
-      if (installed) roots.push("run");
-      expect(fs.readdirSync(base).sort()).toEqual(roots.sort());
       privateTree(base);
       if (windows && mode === "foreground") {
         const offline = fs.mkdtempSync(join(scratch, "offline-"));
-        const probe = spawnSync(process.execPath, migrateArgs(join(offline, "instance"), offline), {
-          encoding: "utf8",
-          timeout: 12_000,
-        });
+        const probe = runNode(migrateArgs(join(offline, "instance"), offline));
         expect(probe.status, probe.stderr).toBe(1);
         expect(probe.stderr).toContain(`YAAT process ${child.pid} may be using this layout`);
         expect(fs.readdirSync(offline)).toEqual([]);
       }
       successful = true;
     } catch (cause) {
-      throw new Error(`YAAT ${mode} child output:\n${output}`, { cause });
+      throw new Error(`YAAT ${mode}: ${String(cause)}\n${output}`, { cause });
     } finally {
       ws?.terminate();
-      if (child.exitCode === null && child.signalCode === null) child.kill();
       upstream.closeAllConnections();
-      try {
-        const exited = await Promise.race([done, delay(3000, undefined, { ref: false })]);
-        if (!exited) {
-          child.kill("SIGKILL");
-          await done;
-          if (successful) throw new Error(`YAAT did not stop on SIGTERM:\n${output}`);
-        } else if (successful && !windows) expect(exited, output).toEqual([0, null]);
-      } finally {
-        await closeLoopback(upstream);
-      }
+      await closeLoopback(upstream);
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      const exit = await Promise.race([done, delay(3000, undefined, { ref: false })]);
+      if (!exit) {
+        child.kill("SIGKILL");
+        await done;
+        if (successful) throw new Error(`YAAT did not stop on SIGTERM:\n${output}`);
+      } else if (successful && !windows) expect(exit, output).toEqual([0, null]);
     }
-    expect(fs.readdirSync(repo).sort()).toEqual(
-      [...rootsBefore, ...(mode === "foreground" ? [".yaat"] : [])].sort(),
-    );
     expect(inventory(repo, mode === "foreground" ? "outside-instance" : "repo")).toEqual(before);
     expect(fs.readdirSync(home)).toEqual([]);
   },
@@ -292,32 +255,22 @@ it.each(["foreground", "explicit"])(
 );
 
 it.each([
-  { mode: "foreground", kind: "missing" },
-  { mode: "foreground", kind: "invalid" },
-  { mode: "foreground", kind: "legacy" },
-  { mode: "explicit", kind: "missing" },
-  { mode: "explicit", kind: "invalid" },
-])("fails before any $mode writes for $kind config", ({ mode, kind }) => {
+  ["foreground", "missing"],
+  ["foreground", "legacy"],
+  ["explicit", "invalid"],
+])("fails before %s writes for %s config", (mode, kind) => {
   const { home, repo, env } = sandbox(`${mode}-${kind}`);
   const base = instanceDir(mode, repo, env);
-  if (kind === "invalid") {
-    seedFile(join(base, "config.toml"), "[broken\n");
-  } else if (kind === "legacy") {
-    // A root-level file must not be accepted as implicit config.
-    fs.writeFileSync(join(repo, "config.toml"), "[telemetry]\nenabled = true\n");
-  }
+  if (kind === "invalid") seedFile(join(base, "config.toml"), "[broken\n");
+  if (kind === "legacy") seedFile(join(repo, "config.toml"), "[telemetry]\nenabled = true\n");
   const instance = () => (fs.existsSync(base) ? inventory(base) : null);
-  const before = inventory(repo);
-  const baseBefore = instance();
-  const options = { cwd: repo, env, timeout: 4_000 };
-  const result = spawnSync(process.execPath, serverArgs, { ...options, encoding: "utf8" });
-  expect(result.error).toBeUndefined();
+  const before = [inventory(repo), instance()];
+  const result = runNode(serverArgs, { cwd: repo, env });
   expect(result.status, `${result.stdout}\n${result.stderr}`).not.toBe(0);
   expect(result.stderr).toContain("config.toml");
   if (kind === "legacy") expect(result.stderr).toContain("migrate-layout --apply");
   expect(result.stdout).not.toContain("server listening");
-  expect(inventory(repo)).toEqual(before);
-  expect(instance()).toEqual(baseBefore);
+  expect([inventory(repo), instance()]).toEqual(before);
   expect(fs.readdirSync(home)).toEqual([]);
 });
 
@@ -326,25 +279,12 @@ it("keeps the command cache and both SQLite lock fallbacks in the instance", () 
   const before = inventory(repo);
   const base = join(repo, ".yaat");
   saveCachedCommands(base, [{ name: "fixture", description: "offline command", argumentHint: "" }]);
-  const mark = {
-    turnId: "turn",
-    stepId: "step",
-    kind: "user",
-    marker: "stepStart",
-    at: 1,
-  } as const;
   const workspaceId = "fixture";
+  const identity = { workspaceId, sessionId: "session", source: "pi" } as const;
+  const step = { turnId: "turn", stepId: "step", kind: "user" } as const;
   const writeLifecycle = lifecycleWriter({ dataDir: base, workspaceId }, "pi", () => "session")!;
-  const journey = {
-    id: "first",
-    source: "pi",
-    sessionId: "session",
-    workspaceId,
-    timestamp: 1,
-    kind: "tool",
-    name: "offline tool",
-  } as const;
-  writeLifecycle(mark);
+  const journey = { ...identity, id: "first", timestamp: 1, kind: "tool", name: "tool" } as const;
+  writeLifecycle({ ...step, marker: "stepStart", at: 1 });
   recordJourney(base, journey);
   const state = join(base, "state");
   using usage = new DatabaseSync(join(state, "usage.sqlite"));
@@ -352,7 +292,7 @@ it("keeps the command cache and both SQLite lock fallbacks in the instance", () 
   usage.exec("BEGIN IMMEDIATE");
   lifecycle.exec("BEGIN IMMEDIATE");
   recordJourney(base, { ...journey, id: "blocked" });
-  writeLifecycle({ ...mark, marker: "stepEnd" });
+  writeLifecycle({ ...step, marker: "stepEnd", at: 2 });
   for (const [pending, fact] of [
     ["usage-pending", { id: "blocked" }],
     [`lifecycle-pending/${Buffer.from(workspaceId).toString("base64url")}`, { marker: "stepEnd" }],

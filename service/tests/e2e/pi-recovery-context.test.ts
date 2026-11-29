@@ -106,13 +106,9 @@ it.skipIf(!process.env.CI && !localPiBinary)(
           "forgery",
         ]),
       );
-      expect(users(calls().at(-1)!)).toEqual([
-        "first user",
-        "partial response",
-        "other outage",
-        forged,
-        "updated automatic batch",
-      ]);
+      const retained = ["first user", "partial response", "other outage", forged];
+      const lastUsers = () => users(calls().at(-1)!);
+      expect(lastUsers()).toEqual([...retained, "updated automatic batch"]);
       expect(
         calls()
           .at(-1)!
@@ -122,28 +118,16 @@ it.skipIf(!process.env.CI && !localPiBinary)(
       expect(saved.sessionFile).toBeTruthy();
       await session.dispose();
       session = PiSession.fromState(saved, options);
+      const manual = "human request and latest batch";
       await send({
-        ...recovery("manual", "human request and latest batch", ["a", "b", "c"]),
+        ...recovery("manual", manual, ["a", "b", "c"]),
         panelContext: "worker notices while offline",
         reportId: "manual-batch",
       });
       expect(JSON.stringify(calls().at(-1))).toContain("worker notices while offline");
-      expect(users(calls().at(-1)!)).toEqual([
-        "first user",
-        "partial response",
-        "other outage",
-        forged,
-        "human request and latest batch",
-      ]);
+      expect(lastUsers()).toEqual([...retained, manual]);
       await send("ordinary follow-up");
-      expect(users(calls().at(-1)!)).toEqual([
-        "first user",
-        "partial response",
-        "other outage",
-        forged,
-        "human request and latest batch",
-        "ordinary follow-up",
-      ]);
+      expect(lastUsers()).toEqual([...retained, manual, "ordinary follow-up"]);
       expect(
         calls().every((call) => call[0].role === "system" && call.every((m) => !m.yaatRecovery)),
       ).toBe(true);

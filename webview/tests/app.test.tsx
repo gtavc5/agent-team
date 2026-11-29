@@ -1,22 +1,27 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { render, renderHook, act, fireEvent, screen } from "@testing-library/react";
-import { App, uploadImage } from "../src/App";
+import { act, fireEvent, screen } from "@testing-library/react";
+import { uploadImage } from "../src/App";
 import * as format from "../src/format";
 import * as telemetry from "../src/telemetry";
-import {
-  AUTO_RELOAD,
-  useServer,
-  type AgentInfo,
-  type Message,
-  type Workspace,
-} from "../src/state/useServer";
+import { AUTO_RELOAD, type AgentInfo, type Message, type Workspace } from "../src/state/useServer";
 
 import { FakeSocket, initFrame, messagePage } from "./fakeSocket";
 import { advanceTime, event, flushEffects, selectCode } from "./helpers/appTestKit";
 import { agent, message, newMessageFrame, workspace } from "./helpers/fixtures";
 import {
+  changesAt,
+  diffFile,
+  directory,
+  filesAndChanges,
+  textFile,
+  jsonReply,
+} from "./helpers/fileFixtures";
+import {
   latestSocket as currentSocket,
+  mountStateApp,
   setVisibility as changeVisibility,
+  openSocket as openStateSocket,
+  mountServerHook,
 } from "./helpers/stateTestKit";
 
 // Observe App's own client cache: most loaded rows are intentionally not mounted.
@@ -64,11 +69,6 @@ const session = (id: string, fields: Partial<Workspace> = {}) =>
     ...fields,
   });
 
-function connectSocket(sock: FakeSocket, init: ReturnType<typeof initFrame>) {
-  act(() => sock.open());
-  sock.receive(init);
-}
-
 type SocketOptions = {
   agents?: AgentInfo[];
   others?: string[];
@@ -76,31 +76,47 @@ type SocketOptions = {
   projectLink?: Workspace["projectLink"];
 };
 
-function openSocket(
-  sock: FakeSocket,
-  { agents = [AGENT], others = [], sendReceipt = false, projectLink }: SocketOptions = {},
-) {
-  const workspaces = ["w1", ...others].map((id) => session(id, { agents, projectLink }));
-  connectSocket(sock, initFrame(workspaces, { sendReceipt }));
+function snapshot({
+  agents = [AGENT],
+  others = [],
+  sendReceipt = false,
+  projectLink,
+}: SocketOptions = {}) {
+  return initFrame(
+    ["w1", ...others].map((id) => session(id, { agents, projectLink })),
+    { sendReceipt },
+  );
 }
 
-function mountApp(options?: SocketOptions) {
-  render(<App />);
-  const sock = currentSocket();
-  openSocket(sock, options);
-  return sock;
-}
+const openSocket = (sock: FakeSocket, options?: SocketOptions) =>
+  act(() => openStateSocket(sock, snapshot(options)));
+const mountApp = (options?: SocketOptions) => mountStateApp(snapshot(options)).sock;
 
 function reconnect(sock: FakeSocket) {
   sock.drop();
   advanceTime(2_000);
   return currentSocket();
 }
-const outgoing = (sock: FakeSocket, ...types: string[]) =>
-  sock.frames().filter((frame) => types.includes(frame.type as string));
 const olderRequests = (sock: FakeSocket) =>
-  outgoing(sock, "load_messages").filter((frame) => frame.before != null);
-const newestSend = (sock: FakeSocket) => outgoing(sock, "send_message").at(-1)!;
+  sock.frames("load_messages").filter((frame) => frame.before != null);
+const newestSend = (sock: FakeSocket) => sock.frames("send_message").at(-1)!;
+async function acknowledge(sock: FakeSocket) {
+  sock.receive({ type: "send_receipt", requestId: newestSend(sock).requestId });
+  await flushEffects();
+}
+
+function answerPending(
+  sock: FakeSocket,
+  requests: () => Record<string, unknown>[],
+  respond: (request: Record<string, unknown>) => unknown,
+) {
+  let answered = 0;
+  for (let asks = requests(); answered < asks.length; asks = requests()) {
+    if (answered >= 50) throw new Error("the app never stops paging");
+    sock.receive(respond(asks[answered++]));
+    frame();
+  }
+}
 
 // App connected to workspace w1 with `messages` as its newest page.
 function boot(
@@ -219,9 +235,7 @@ describe("UI telemetry middleware", { tags: ["app-detail"] }, () => {
 
   it("records older-page requests and user dispatch once, without logging hydration", () => {
     const record = vi.spyOn(telemetry, "recordTelemetry");
-    const { result } = renderHook(useServer);
-    const sock = currentSocket();
-    openSocket(sock);
+    const { result, sock } = mountServerHook(snapshot());
     act(() => {
       result.current.refreshQuota(false, ["provider"]);
       result.current.loadMessages("w1");
@@ -236,7 +250,7 @@ describe("UI telemetry middleware", { tags: ["app-detail"] }, () => {
       result.current.unarchiveWorkspace("w1");
       result.current.interrupt("w1", ["private-1", "private-2"]);
     });
-    expect(outgoing(sock, "interrupt")).toHaveLength(2);
+    expect(sock.frames("interrupt")).toHaveLength(2);
     expect(record.mock.calls.flat()).toEqual([
       "chat.history_page",
       "quota.refresh",
@@ -277,14 +291,14 @@ describe("composer", () => {
     openAgents();
     const panelStop = () => screen.queryByRole("button", { name: "Stop" });
     fireEvent.click(panelStop()!);
-    expect(outgoing(sock, "interrupt")).toEqual([
+    expect(sock.frames("interrupt")).toEqual([
       { type: "interrupt", workspaceId: "w1", agentId: agent.id },
       { type: "interrupt", workspaceId: "w1" },
     ]);
     typeDraft("Manual message");
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await flushEffects();
-    expect(outgoing(sock, "send_message")).toMatchObject([
+    expect(sock.frames("send_message")).toMatchObject([
       { workspaceId: "w1", content: "Manual message" },
     ]);
     update(agent);
@@ -303,18 +317,16 @@ describe("composer", () => {
     typeDraft("first");
     pressEnter();
     pressEnter(); // duplicate while waiting for admission
-    expect(outgoing(sock, "send_message")).toMatchObject([{ content: "first" }]);
-    sock.receive({ type: "send_receipt", requestId: newestSend(sock).requestId });
-    await flushEffects();
+    expect(sock.frames("send_message")).toMatchObject([{ content: "first" }]);
+    await acknowledge(sock);
     typeDraft("second");
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    sock.receive({ type: "send_receipt", requestId: newestSend(sock).requestId });
-    await flushEffects();
+    await acknowledge(sock);
     openAgents();
     fireEvent.change(screen.getByRole("combobox", { name: "Alice's reasoning effort" }), {
       target: { value: "high" },
     });
-    expect(outgoing(sock, "send_message")).toMatchObject([
+    expect(sock.frames("send_message")).toMatchObject([
       { content: "first" },
       { content: "second" },
       { content: "/effort high" },
@@ -328,7 +340,7 @@ describe("composer", () => {
     await enterDraft("a long prompt");
     expect(composer().value).toBe("a long prompt");
     expect(document.querySelector(".error-toast")!.textContent).toMatch(/not connected/i);
-    expect(outgoing(sock, "send_message")).toEqual([]);
+    expect(sock.frames("send_message")).toEqual([]);
   });
 
   it("keeps a draft on a retryable seal response and clears it only after a receipt", async () => {
@@ -355,8 +367,7 @@ describe("composer", () => {
     expect(sendBtn().getAttribute("aria-busy")).toBeNull();
     pressEnter();
     expectPending();
-    sock.receive({ type: "send_receipt", requestId: newestSend(sock).requestId });
-    await flushEffects();
+    await acknowledge(sock);
     expect(composer().value).toBe("");
     expect(sendBtn().getAttribute("aria-busy")).toBeNull();
   });
@@ -377,9 +388,7 @@ describe("composer", () => {
       typeDraft("next draft");
       sock.receive({ type: "pong" });
       await flushEffects();
-      expect(outgoing(sock, "send_message")).toMatchObject([
-        { workspaceId: "w1", content: "hello" },
-      ]);
+      expect(sock.frames("send_message")).toMatchObject([{ workspaceId: "w1", content: "hello" }]);
       expect(composer().value).toBe("next draft");
       if (name === "w2") {
         selectWorkspace("w");
@@ -391,7 +400,7 @@ describe("composer", () => {
   it("sends and clears a draft on deliberate Enter, not on IME confirmation", async () => {
     const sock = boot([settled(1)]);
     const input = composer();
-    const sends = () => outgoing(sock, "send_message");
+    const sends = () => sock.frames("send_message");
     fireEvent.compositionStart(input);
     fireEvent.change(input, { target: { value: "继续" } });
     fireEvent.keyDown(input, { key: "Enter", isComposing: true });
@@ -438,15 +447,14 @@ describe("search jumps", () => {
   it("gives up after a bounded number of pages", () => {
     const sock = boot(page([10_000]), { hasMore: true });
     searchAndOpen(sock, { messageId: "ancient", timestamp: 1 });
-    let asks = 0;
-    for (;;) {
-      const next = olderRequests(sock)[asks++];
-      if (!next) break;
-      const before = next.before as number;
-      sock.receive(messagePage("w1", page([before - 2, before - 1]), { before, hasMore: true }));
-      frame();
-      if (asks > 50) throw new Error("never gives up");
-    }
+    answerPending(
+      sock,
+      () => olderRequests(sock),
+      (request) => {
+        const before = request.before as number;
+        return messagePage("w1", page([before - 2, before - 1]), { before, hasMore: true });
+      },
+    );
     expect(olderRequests(sock)).toHaveLength(10);
     expect(document.querySelector(".info-toast")!.textContent).toMatch(/no longer/);
   });
@@ -468,22 +476,16 @@ describe("search jumps against the server's paging", () => {
     });
   }
 
-  // Answers, in order, every load_messages sent on `sock` and not answered
-  // yet, including the ones sent in reaction, until the app stops asking.
-  function answerAll(sock: FakeSocket, all: () => Message[]) {
-    let answered = 0;
-    for (let rounds = 0; ; rounds++) {
-      const asks = outgoing(sock, "load_messages");
-      if (answered === asks.length) return;
-      if (rounds > 50) throw new Error("the app never stops paging");
-      sock.receive(serve(all(), asks[answered++]));
-      frame();
-    }
-  }
+  const answerAll = (sock: FakeSocket, all: Message[]) =>
+    answerPending(
+      sock,
+      () => sock.frames("load_messages"),
+      (request) => serve(all, request),
+    );
 
   function startHistory(all: Message[]) {
     const sock = mountApp();
-    answerAll(sock, () => all);
+    answerAll(sock, all);
     return sock;
   }
 
@@ -503,7 +505,7 @@ describe("search jumps against the server's paging", () => {
       );
       const sock = startHistory(all);
       searchAndOpen(sock, { messageId: all[5].id, timestamp: all[5].timestamp });
-      answerAll(sock, () => all);
+      answerAll(sock, all);
       expectHistory(all, all[5]);
       expect(FakeSocket.instances).toEqual([sock]);
     },
@@ -530,8 +532,8 @@ describe("search jumps against the server's paging", () => {
     openSocket(next);
     frame();
     // The newest page, then the jump's now stale older page.
-    expect(outgoing(next, "load_messages").map((f) => f.before ?? null)).toEqual([null, 1100]);
-    answerAll(next, () => all);
+    expect(next.frames("load_messages").map((f) => f.before ?? null)).toEqual([null, 1100]);
+    answerAll(next, all);
     expectHistory(all, all[10]);
     expect(FakeSocket.instances).toEqual([first, next]);
 
@@ -637,28 +639,18 @@ it("reopens a session evicted by its late detail reply", () => {
   expect(FakeSocket.instances).toEqual([sock]);
 });
 
-const jsonReply = (body: unknown, status = 200) => Promise.resolve(Response.json(body, { status }));
-
 const diagnostics = { issues: [] };
 
-async function clickToLoad(target: Element) {
-  fireEvent.click(target);
-  await flushEffects();
-}
+const clickToLoad = (target: Element) => flushEffects(() => fireEvent.click(target));
 
 describe("files panel", { tags: ["app-detail"] }, () => {
   const fetchMock = vi.fn((url: string) => {
     const path = new URLSearchParams(url.split("?")[1]).get("path")!;
-    const view =
+    return jsonReply(
       path === "."
-        ? {
-            kind: "dir",
-            path: "/tmp",
-            truncated: false,
-            entries: [{ name: "b.ts", dir: false, size: 3 }],
-          }
-        : { kind: "text", path: `/tmp/${path}`, size: 3, content: "hi\n", truncated: false };
-    return jsonReply(view, 200);
+        ? directory("/tmp", [{ name: "b.ts", dir: false, size: 3 }])
+        : textFile(`/tmp/${path}`, "hi\n"),
+    );
   });
   beforeEach(() => vi.stubGlobal("fetch", fetchMock));
 
@@ -718,24 +710,15 @@ describe("files panel", { tags: ["app-detail"] }, () => {
 
 describe("changes panel", { tags: ["app-detail"] }, () => {
   const urls: string[] = [];
+  const file = textFile("/tmp/src/a.ts", "b\n");
+  const changes = changesAt("/tmp", [
+    { path: "src/a.ts", status: "modified", added: 1, removed: 1 },
+  ]);
+  const diff = diffFile("src/a.ts", "@@ -1 +1 @@\n-a\n+b\n");
   const fetchMock = vi.fn((url: string) => {
-    if (url === "api/diagnostics") {
-      return jsonReply(diagnostics, 200);
-    }
+    if (url === "api/diagnostics") return jsonReply(diagnostics);
     urls.push(url);
-    const body = url.startsWith("api/diff/file")
-      ? { path: "src/a.ts", binary: false, truncated: false, diff: "@@ -1 +1 @@\n-a\n+b\n" }
-      : url.startsWith("api/diff")
-        ? {
-            top: "/tmp",
-            branch: "feature",
-            base: "origin/main",
-            against: "a".repeat(40),
-            truncated: false,
-            files: [{ path: "src/a.ts", status: "modified", added: 1, removed: 1 }],
-          }
-        : { kind: "text", path: "/tmp/src/a.ts", size: 2, content: "b\n", truncated: false };
-    return jsonReply(body, 200);
+    return jsonReply(filesAndChanges(url, file, changes, diff));
   });
   beforeEach(() => {
     urls.length = 0;
@@ -768,7 +751,7 @@ describe("read state shared by every device", () => {
   const bootPair = () => boot([settled(1)], { others: ["w2"] });
   const seenElsewhere = (sock: FakeSocket) =>
     sock.receive({ type: "workspace_seen", workspaceId: "w2" });
-  const marks = (sock: FakeSocket) => outgoing(sock, "mark_seen").map((frame) => frame.workspaceId);
+  const marks = (sock: FakeSocket) => sock.frames("mark_seen").map((frame) => frame.workspaceId);
   it.each(["hidden", "blurred", "idle"] as const)(
     "suppresses automatic reads until the reader returns (%s)",
     (state) => {
@@ -808,7 +791,7 @@ describe("read state shared by every device", () => {
     sock.close();
     setVisibility("visible");
     const next = reconnect(sock);
-    connectSocket(next, initFrame([session("w1", { unread: 1 })]));
+    act(() => openStateSocket(next, initFrame([session("w1", { unread: 1 })])));
     expect(marks(next)).toContain("w1");
   });
 

@@ -1,10 +1,10 @@
 import { describe, it, expect, vi } from "vitest";
-import { render, fireEvent, within } from "@testing-library/react";
-import { BoardPage, type SessionInfo } from "../src/project/BoardPage";
+import { fireEvent, within } from "@testing-library/react";
+import type { SessionInfo } from "../src/project/BoardPage";
 import { layout } from "../src/project/board";
 import type { Objective } from "../src/state/useServer";
-import { boardProject, boardProps, renderBoard } from "./helpers/board";
-import { objective as o } from "./helpers/fixtures";
+import { boardProject, renderBoard } from "./helpers/board";
+import { objective as o, project as makeProject } from "./helpers/fixtures";
 
 // A slice of a real board: prerequisites across areas, work in progress,
 // things put off and dropped, open and settled decisions.
@@ -159,19 +159,11 @@ describe("BoardPage header", () => {
 describe("archiving the project from its board", () => {
   it("files it away, or brings an archived one back", () => {
     const onArchive = vi.fn();
-    const p = {
-      id: "p1",
-      name: "clice",
-      root: "/r",
-      leadWorkspaceId: null,
-      createdAt: 0,
-      objectives: [],
-    };
-    const props = boardProps({ onAskLead: null, onArchive });
-    const { getByText, rerender } = render(<BoardPage project={p} {...props} />);
+    const p = makeProject("p1", { name: "clice", root: "/r", leadWorkspaceId: null, createdAt: 0 });
+    const { getByText, update } = renderBoard(p, { onAskLead: null, onArchive });
     fireEvent.click(getByText("Archive project"));
     expect(onArchive).toHaveBeenCalledWith(true);
-    rerender(<BoardPage project={{ ...p, archivedAt: 1 }} {...props} />);
+    update({ ...p, archivedAt: 1 });
     fireEvent.click(getByText("Restore project"));
     expect(onArchive).toHaveBeenLastCalledWith(false);
   });

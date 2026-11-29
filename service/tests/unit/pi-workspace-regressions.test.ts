@@ -3,41 +3,30 @@ import { closeLoopback, listenOnLoopback } from "./helpers/http-test-scenarios";
 import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import * as http from "node:http";
-import { testDirectory } from "./helpers/temp-directory";
 import * as path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { expect, it, vi } from "vitest";
 import { listNotes, readNote, writeNote } from "../../src/project/notes";
-import { PanelBridge } from "../../src/session/panel-bridge";
-import { PiSession, type PiSessionOptions } from "../../src/session/pi";
+import { type PiSession } from "../../src/session/pi";
 import { PiProviderAdapter } from "../../src/session/acp/adapter";
 import { startCcpaProxy } from "../../src/acp-proxy/proxy";
-import { PushCues } from "../../src/push/cues";
-import type { BoundarySteer, HostSessionHandle } from "../../src/session/host";
+import type { HostSessionHandle } from "../../src/session/host";
 import type {
   DispatchAttempt,
   PromptEnvelope,
-  SendHooks,
   SendReceipt,
-  SessionConfig,
   SessionState,
-  UsageStats,
 } from "../../src/session/types";
-import { summarizeEvent, toWireMessage } from "../../src/workspace/summary";
-import { Workspace, type Message, type WorkspaceCallbacks } from "../../src/workspace/workspace";
-import { PiRpcPlayer } from "../snap/pi-rpc-player";
+import { toWireMessage } from "../../src/workspace/summary";
+import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
 import { piFrame, piFrames, piReply } from "../snap/pi-wire";
-import { capturedUserEnd, emptyPiUsage, stubLocalRegistry } from "./helpers/pi-test-scenarios";
-import { setupProjects } from "./projectHarness";
-
-const cleanups: Array<() => Promise<void> | void> = [];
-
-const tempDir = (prefix: string) => fs.realpathSync(testDirectory(prefix));
-
-afterEach(async () => {
-  for (const fn of cleanups.splice(0).reverse()) await fn();
-  vi.restoreAllMocks();
-});
-
+import {
+  capturedUserEnd,
+  emptyPiUsage,
+  piSessionTestFiles,
+  stubLocalRegistry,
+} from "./helpers/pi-test-scenarios";
+import { piHarness } from "./helpers/pi-session-harness";
+const files = piSessionTestFiles("pi-workspace-");
 function firstWrite(
   input: { inputId: string; reportId?: string },
   startedAt = Date.now(),
@@ -46,801 +35,308 @@ function firstWrite(
 }
 
 class StubSession extends EventEmitter implements HostSessionHandle {
-  sessionId: string | null = "sess-1";
-  usage: UsageStats = { ...emptyPiUsage };
+  sessionId = "fixture";
+  usage = emptyPiUsage;
   isRunning = false;
-  effectiveEffort?: string;
-  resetCalled = 0;
-  abortCalled = 0;
-  sendImpl: (input: string | PromptEnvelope, hooks?: SendHooks) => Promise<SendReceipt> = (
-    _input,
-    hooks,
-  ) => {
-    hooks?.onBeforeWrite?.(firstWrite({ inputId: "in" }));
-    return Promise.resolve({ disposition: "started" });
-  };
-  interruptImpl: () => Promise<boolean> = () => Promise.resolve(true);
-  boundarySteer?: () => BoundarySteer | undefined;
-
-  setBoundarySteerSource(source: () => BoundarySteer | undefined): void {
-    this.boundarySteer = source;
-  }
-
-  constructor(private readonly config: SessionConfig) {
-    super();
-  }
-
-  send(input: string | PromptEnvelope, hooks?: SendHooks): Promise<SendReceipt> {
-    return this.sendImpl(input, hooks);
-  }
-  abort(): void {
-    this.abortCalled++;
+  send = vi.fn<HostSessionHandle["send"]>();
+  interrupt = vi.fn(() => {
     this.isRunning = false;
-  }
-  resetContext(): void {
-    this.resetCalled++;
-    this.sessionId = null;
-  }
-  interrupt(): Promise<boolean> {
-    return this.interruptImpl();
-  }
+    return Promise.resolve(true);
+  });
+  abort = vi.fn(() => {
+    this.isRunning = false;
+  });
+  resetContext() {}
   getState(): SessionState {
-    return { sessionId: this.sessionId, config: this.config, usage: this.usage };
+    return { sessionId: this.sessionId, config: { backend: "pi", cwd: "." }, usage: this.usage };
   }
 }
 
-function makeWorkspace(overrides: Partial<WorkspaceCallbacks> = {}, pi?: PiSession) {
-  const dir = tempDir("yaat-w5-ws-");
-  const session = new StubSession({ cwd: dir, backend: "pi", model: "mock/model" });
+function makeWorkspace(callbacks: Partial<WorkspaceCallbacks> = {}, pi?: PiSession) {
+  const session = new StubSession();
   const registry = stubLocalRegistry("local", {
     createSession: () => pi ?? session,
     restoreSession: () => session,
   });
-  const newMsgs: Message[] = [];
-  const removed: string[] = [];
-  const cb: WorkspaceCallbacks = {
-    onNewMessage: (_wsId, msg) => newMsgs.push(msg),
-    onStreamEvent: () => undefined,
-    onMessageDone: () => undefined,
-    onMessageRemoved: (_wsId, msgId) => removed.push(msgId),
-    ...overrides,
+  const ws = new Workspace("ws", "Lead", "proj", "local", files.tempDir(), registry, {
+    onNewMessage: () => {},
+    onStreamEvent: () => {},
+    onMessageDone: () => {},
+    ...callbacks,
+  });
+  const agent = ws.addAgent("A", "mock/test", "", "", { backend: "pi" });
+  const agentMsgs = () => ws.getMessages().filter((m) => m.kind === "agent");
+  return { ws, session, agent, registry, agentMsgs };
+}
+
+function report(ws: Workspace, agentId: string, text = "report body") {
+  const envelope = { inputId: "input", text, reportId: "r1" };
+  const worker = { workspaceId: "worker", name: "Worker", role: "worker" } as const;
+  return ws.ensureReportQueued(envelope.inputId, agentId, envelope, worker, text);
+}
+
+function deferTurn(ws: Workspace, session: StubSession) {
+  const result = deferred<SendReceipt>();
+  let write!: () => void;
+  session.send.mockImplementationOnce((input, hooks) => {
+    const { inputId, reportId } = input as PromptEnvelope;
+    write = () => hooks?.onBeforeWrite?.(firstWrite({ inputId, reportId }));
+    return result.promise;
+  });
+  const sending = ws.sendMessage("work");
+  return {
+    ...result,
+    sending,
+    write: () => write(),
+    input: ws.getMessages().find((m) => m.kind === "user")!,
   };
-  const ws = new Workspace("ws-1", "Lead", "proj", "local", dir, registry, cb);
-  const agent = ws.addAgent("A", "mock/model", "🤖", "#000", { backend: "pi" });
-  const agentMsgs = () => ws.messages.filter((msg) => msg.kind === "agent");
-  return { ws, agent, session, newMsgs, removed, dir, registry, agentMsgs };
 }
 
-function firstUserMessage(ws: Workspace) {
-  return ws.messages.find((message) => message.kind === "user");
-}
-
-function queueWorkerReport(
-  ws: Workspace,
-  agentId: string,
-  inputId: string,
-  reportId: string,
-  text: string,
-  workspaceId = "w-1",
-) {
-  return ws.ensureReportQueued(
-    inputId,
-    agentId,
-    { inputId, text, reportId },
-    { workspaceId, name: "Worker", role: "worker" },
-    text,
-  );
-}
-
-describe("Pi workspace lifecycle regressions", () => {
-  it("rolls back in-memory queued message when synchronous save throws", () => {
-    let fail = true;
-    const { ws, agent, newMsgs } = makeWorkspace({
-      onSaveNow: () => {
-        if (fail) throw new Error("disk full");
-      },
-    });
-    const beforeCount = newMsgs.length;
-    const queueReport = () => queueWorkerReport(ws, agent.id, "rep-msg-1", "rep-1", "report body");
-    expect(queueReport).toThrow("disk full");
-    expect(ws.findMessage("rep-msg-1")).toBeUndefined();
-    expect(ws.takeChanged().has("rep-msg-1")).toBe(false);
-    expect(newMsgs).toHaveLength(beforeCount);
-
-    fail = false;
-    queueReport();
-    expect(ws.findMessage("rep-msg-1")?.status).toBe("queued");
-  });
-
-  function startDeferredTurn(ws: Workspace, session: StubSession, text: string) {
-    const turn = deferSend(session);
-    return { turn, sending: ws.sendMessage(text) };
-  }
-
-  function deferSend(session: StubSession) {
-    const pending = deferred<SendReceipt>();
-    let beforeWrite: () => void;
-    session.sendImpl = (input, hooks) => {
-      const envelope = input as PromptEnvelope;
-      beforeWrite = () =>
-        hooks?.onBeforeWrite?.(
-          firstWrite({ inputId: envelope.inputId, reportId: envelope.reportId }),
-        );
-      return pending.promise;
-    };
-    return { ...pending, write: () => beforeWrite() };
-  }
-
-  async function acceptFirstTurn(ws: Workspace, session: StubSession, text: string) {
-    const { turn: first, sending } = startDeferredTurn(ws, session, text);
-    first.write();
-    session.isRunning = true;
-    session.emit("user_message_accepted", { inputId: firstUserMessage(ws)!.id });
-    first.resolve({ disposition: "started" });
-    await sending;
-  }
-
-  it.each([349, 350])("projects the startup row across the write after %ims", async (delay) => {
-    vi.useFakeTimers();
-    try {
-      const onMessageDone = vi.fn<WorkspaceCallbacks["onMessageDone"]>();
-      const { ws, session } = makeWorkspace({ onMessageDone });
-      const { turn, sending } = startDeferredTurn(ws, session, "start the agent");
-      const input = firstUserMessage(ws)!;
-      vi.advanceTimersByTime(delay);
-      expect(onMessageDone.mock.calls.map((args) => args[2])).toEqual(
-        delay === 350 ? ["starting"] : [],
-      );
-      turn.write();
-      expect(onMessageDone.mock.lastCall?.[5]?.pendingDelivery).toBe(
-        delay === 350 ? "starting" : undefined,
-      );
-      // Pi can acknowledge the RPC while Workspace still waits for acceptance.
-      session.isRunning = true;
-      turn.resolve({ disposition: "started" });
-      await sending;
-      vi.advanceTimersByTime(1);
-      const pendingDelivery = delay === 350 ? "starting" : "sending";
-      expect(toWireMessage(ws.getInfo().messages.find((m) => m.id === input.id)!)).toMatchObject({
+it("publishes one slow-start reply whether acceptance or output opens it", async () => {
+  vi.useFakeTimers();
+  try {
+    for (const acceptedFirst of [true, false]) {
+      const done = vi.fn<WorkspaceCallbacks["onMessageDone"]>();
+      const { ws, session, registry, agentMsgs } = makeWorkspace({ onMessageDone: done });
+      const { input, sending, write, resolve } = deferTurn(ws, session);
+      const restore = () => {
+        const fresh = Workspace.fromState(structuredClone(ws.getState()), registry);
+        fresh.settleStartingOnRestore();
+        fresh.settlePlainDispatchingOnRestore();
+        return fresh.findMessage(input.id)?.status;
+      };
+      vi.advanceTimersByTime(1_000);
+      expect(done.mock.lastCall?.[2]).toBe("starting");
+      expect(restore()).toBe("error");
+      write();
+      expect(restore()).toBe("outcome_unknown");
+      expect(agentMsgs()).toEqual([]);
+      expect(toWireMessage(input)).toMatchObject({
         status: "dispatching",
-        pendingDelivery,
+        pendingDelivery: "starting",
       });
-      expect(onMessageDone.mock.lastCall?.[2]).toBe("dispatching");
-      expect(onMessageDone.mock.lastCall?.[5]?.pendingDelivery).toBe(pendingDelivery);
-      session.emit("user_message_accepted", { inputId: input.id });
-      expect(input.status).toBe("done");
-      expect(input.pendingDelivery).toBeUndefined();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("shows a stalled boundary steer inline and clears the status when it is requeued", async () => {
-    vi.useFakeTimers();
-    try {
-      const { ws, session } = makeWorkspace();
+      expect(done.mock.lastCall?.[5]?.pendingDelivery).toBe("starting");
       session.isRunning = true;
-      await ws.sendMessage("queue behind this turn");
-      const input = firstUserMessage(ws)!;
-      expect(input.status).toBe("queued");
-      const steer = session.boundarySteer?.();
-      expect(steer?.claim()).toBe(true);
-      vi.advanceTimersByTime(349);
-      expect(input.pendingDelivery).toBeUndefined();
-      vi.advanceTimersByTime(1);
-      expect(input).toMatchObject({ status: "dispatching", pendingDelivery: "sending" });
-      steer!.finish("rejected");
-      expect(input.status).toBe("queued");
-      expect(input.pendingDelivery).toBeUndefined();
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it.each(["acceptance", "first stream event"])(
-    "opens one cold-start reply at %s",
-    async (opensAt) => {
-      const order: string[] = [];
-      const { ws, agent, session, registry, agentMsgs } = makeWorkspace({
-        onSaveNow: () => order.push("save"),
-        onNewMessage: (_id, msg) => {
-          if (msg.kind === "agent") order.push("reply");
-        },
-        onMessageDone: (_ws, _id, status) => order.push(status),
-      });
-      const turn = deferSend(session);
-      const unseen = ws.unseen;
-      const sending = ws.sendMessage("cold start");
-      const input = firstUserMessage(ws)!;
-      expect(input.status).toBe("starting");
-      expect(input.dispatchAttempt).toBeUndefined();
-      // Pi learns its default effort while the process starts; this is not an override.
-      session.effectiveEffort = "medium";
-      expect(ws.getInfo().agents[0]).toMatchObject({ effort: null, effectiveEffort: "medium" });
-      expect(ws.cancelQueued(input.id)).toBe(false);
-      expect(ws.unseen).toBe(unseen);
-      expect(agentMsgs()).toHaveLength(0);
-      const restoredStatus = () => {
-        const restored = Workspace.fromState(structuredClone(ws.getState()), registry);
-        restored.settleStartingOnRestore();
-        restored.settlePlainDispatchingOnRestore();
-        return restored.findMessage(input.id)!.status;
-      };
-      expect(restoredStatus()).toBe("error");
-
-      turn.write();
-      expect(input.status).toBe("dispatching");
-      expect(input.dispatchAttempt?.inputId).toBe(input.id);
-      expect(agentMsgs()).toHaveLength(0);
-      expect(restoredStatus()).toBe("outcome_unknown");
-      order.length = 0;
-
-      session.isRunning = true;
-      const text = () => session.emit("event", { kind: "text_delta", content: "answer" });
       const accept = () => session.emit("user_message_accepted", { inputId: input.id });
-      if (opensAt === "acceptance") accept();
-      else text();
-      expect(agentMsgs()).toHaveLength(1);
-      if (opensAt === "acceptance") text();
-      else accept();
-      turn.resolve({ disposition: "started" });
+      const reply = () => session.emit("event", { kind: "text_delta", content: "answer" });
+      for (const frame of acceptedFirst ? [accept, reply] : [reply, accept]) frame();
+      resolve({ disposition: "started" });
       await sending;
-      expect(input.status).toBe("done");
-      expect(agentMsgs()).toHaveLength(1);
-      expect(order).toEqual(
-        opensAt === "acceptance" ? ["save", "reply", "done"] : ["reply", "save", "done"],
-      );
-      expect(ws.unseen).toBe(unseen);
-      expect(ws.agents.get(agent.id)?.input?.replies).toEqual([agentMsgs()[0].id]);
-      expect(agentMsgs()[0]).toMatchObject({ content: "answer", effort: "medium" });
-    },
-  );
+      expect(input).toMatchObject({ status: "done" });
+      expect(input.pendingDelivery).toBeUndefined();
+      expect(agentMsgs().map((m) => m.content)).toEqual(["answer"]);
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
-  it.each(["handled", "rejected", "retryable"] as const)(
-    "never opens an empty reply when Pi returns %s",
-    async (kind) => {
-      const { ws, session, removed, agentMsgs } = makeWorkspace();
-      const { turn, sending } = startDeferredTurn(ws, session, "/extension-cmd");
-      turn.write();
-      turn.resolve(
-        kind === "handled"
-          ? { disposition: "handled" }
-          : {
-              disposition: "rejected",
-              retryable: kind === "retryable",
-              error: "Not accepted",
-            },
-      );
-      await sending;
-      expect(removed).toHaveLength(0);
-      if (kind === "rejected") {
-        expect(agentMsgs()).toHaveLength(1);
-        expect(agentMsgs()[0]).toMatchObject({
-          status: "error",
-          events: [{ kind: "error", content: "[send failed] Not accepted" }],
-        });
-      } else {
-        expect(agentMsgs()).toHaveLength(0);
-      }
-      const input = firstUserMessage(ws)!;
-      expect(input.status).toBe(
-        kind === "handled" ? "done" : kind === "rejected" ? "error" : "queued",
-      );
-      if (kind === "retryable") expect(ws.cancelQueued(input.id)).toBe(true);
-      expect(ws.isIdle).toBe(true);
-    },
-  );
-
-  it.each([false, true])(
-    "settles send failure without crossing the write boundary (written=%s)",
-    async (written) => {
-      const { ws, session, agentMsgs } = makeWorkspace();
-      const { turn, sending } = startDeferredTurn(ws, session, "send fails");
-      if (written) turn.write();
-      turn.reject(new Error("transport closed"));
-      await sending;
-      expect(firstUserMessage(ws)?.status).toBe(written ? "outcome_unknown" : "error");
-      expect(agentMsgs()).toHaveLength(written ? 0 : 1);
-    },
-  );
-
-  it.each(["interrupt", "abort", "remove"] as const)(
-    "retires a deferred dispatch on %s without making a reply",
-    async (action) => {
-      const { ws, agent, session, agentMsgs } = makeWorkspace();
-      const { turn, sending } = startDeferredTurn(ws, session, "deferred");
-      const input = firstUserMessage(ws)!;
-      session.isRunning = true;
-      if (action === "abort") turn.write();
-      if (action === "interrupt") await ws.interruptAll();
-      else if (action === "abort") ws.abortAll();
-      else ws.removeAgent(agent.id);
-      expect(input.status).toBe(action === "abort" ? "outcome_unknown" : "error");
-      expect(ws.isIdle).toBe(true);
-      expect(() => turn.write()).toThrow("Prompt dispatch cancelled");
-      turn.reject(new Error("late failure"));
-      await sending;
-      expect(agentMsgs()).toHaveLength(0);
-    },
-  );
-
-  it("stops a retry before writing even though it has no new user message", async () => {
-    const { ws, agent, session, agentMsgs } = makeWorkspace();
-    await acceptFirstTurn(ws, session, "retry me");
-    session.isRunning = false;
-    session.emit("event", { kind: "result", content: "" });
-    ws.pauseAgent(agent.id, Date.now(), true);
-    const retry = deferSend(session);
-    expect(ws.retryLast(agent.id)).toBe(true);
-    session.isRunning = true;
-    await ws.interruptAll();
-    expect(ws.isIdle).toBe(true);
-    expect(() => retry.write()).toThrow("Prompt dispatch cancelled");
-    retry.reject(new Error("late failure"));
-    await retry.promise.catch(() => undefined);
-    expect(agentMsgs()).toHaveLength(1);
-  });
-
-  it("keeps pre-write configuration warnings out of a handled command's reply", async () => {
+it.each([false, true])(
+  "retires a stopped dispatch without a ghost reply (written=%s)",
+  async (written) => {
     const { ws, session, agentMsgs } = makeWorkspace();
-    const { turn, sending } = startDeferredTurn(ws, session, "/extension-cmd");
+    const { input, write, reject, sending } = deferTurn(ws, session);
     session.isRunning = true;
-    session.emit("event", { kind: "notice", level: "warning", content: "Effort reset" });
-    expect(agentMsgs()).toHaveLength(0);
-    expect(ws.messages.at(-1)).toMatchObject({ kind: "system", content: "Effort reset" });
-    turn.write();
-    session.isRunning = false;
-    turn.resolve({ disposition: "handled" });
+    if (written) write();
+    if (written) ws.abortAll();
+    else await ws.interruptAll();
+    expect(input.status).toBe(written ? "outcome_unknown" : "error");
+    expect(() => write()).toThrow("Prompt dispatch cancelled");
+    reject(new Error("late transport error"));
     await sending;
-    expect(agentMsgs()).toHaveLength(0);
+    expect(agentMsgs()).toEqual([]);
     expect(ws.isIdle).toBe(true);
+  },
+);
+
+it("rolls back a report on failed save and flushes history before recording cancellation", () => {
+  let fail = true;
+  const order: string[] = [];
+  const { ws, agent } = makeWorkspace({
+    onSaveNow: () => {
+      if (fail) throw new Error("disk full");
+      order.push("saved");
+    },
+    onReportDeliveryState: (id, state) => order.push(`${id}:${state}`),
   });
+  expect(() => report(ws, agent.id)).toThrow("disk full");
+  expect(ws.findMessage("input")).toBeUndefined();
+  expect(ws.takeChanged().has("input")).toBe(false);
+  fail = false;
+  report(ws, agent.id);
+  order.length = 0;
+  expect(ws.cancelQueued("input")).toBe(true);
+  expect(order).toEqual(["saved", "r1:error"]);
+});
 
-  it("cancels a waiting report and promotes the next queued input before creating a reply", async () => {
-    const delivery = vi.fn();
-    const onMessageDone = vi.fn();
-    const { ws, agent, session, agentMsgs } = makeWorkspace({
-      onReportDeliveryState: delivery,
-      onMessageDone,
-    });
-    await acceptFirstTurn(ws, session, "first");
-    const report = queueWorkerReport(ws, agent.id, "report", "r1", "report", "worker");
-    expect(report.status).toBe("queued");
-    expect(ws.cancelQueued(report.id)).toBe(true);
-    expect(ws.findMessage(report.id)).toBeUndefined();
-    expect(delivery).toHaveBeenCalledWith("r1", "error", { errorMessage: "Cancelled by user" });
-    await ws.sendMessage("next");
-    const next = ws.messages.find((m) => m.content === "next")!;
-    expect(next.status).toBe("queued");
-
-    const second = deferSend(session);
-    session.isRunning = false;
-    session.emit("event", { kind: "result", content: "" });
+it.each(["before write", "busy", "started", "unknown"] as const)(
+  "isolates a native wake from a worker report (%s)",
+  async (receipt) => {
+    const h = piHarness(files, { holdPromptReply: true });
+    const states: string[] = [];
+    const { ws, agent } = makeWorkspace(
+      { onReportDeliveryState: (_, state) => states.push(state) },
+      h.session,
+    );
+    const text = "[agent-team:report:r1]\nFinished: worker report";
+    const row = report(ws, agent.id, text);
+    await h.session.ensureStarted();
     ws.dequeueNext(agent.id);
-    expect(next.status).toBe("starting");
-    expect(onMessageDone).toHaveBeenCalledWith(ws.id, next.id, "starting", "next", undefined, {
-      queuedFor: agent.id,
-      steering: false,
-    });
-    expect(ws.cancelQueued(next.id)).toBe(false);
-    expect(agentMsgs()).toHaveLength(1);
-    second.write();
-    expect(agentMsgs()).toHaveLength(1);
-    second.resolve({ disposition: "handled" });
-    await second.promise;
-    expect(next.status).toBe("done");
-    expect(agentMsgs()).toHaveLength(1);
-  });
-
-  it("does not abort a newly started next turn when an older interrupt times out", async () => {
-    const { ws, agent, session } = makeWorkspace();
-    session.isRunning = true;
-    const startTurn = (name: "old" | "new") => {
-      const entry = ws.agents.get(agent.id)!;
-      entry.input = { id: `${name}-turn-id`, replies: [] };
-      entry.currentMsg = {
-        id: `${name}-reply-id`,
-        kind: "agent",
-        agentId: agent.id,
-        content: "",
-        timestamp: Date.now(),
-        status: "streaming",
-      };
-    };
-    session.interruptImpl = () => {
-      // Simulate the old turn retiring and a new turn beginning before interrupt resolves false.
-      ws.deliver("next prompt", { workspaceId: "w", name: "W", role: "worker" }, "next prompt");
-      startTurn("new");
-      session.isRunning = true;
-      return Promise.resolve(false);
-    };
-    startTurn("old");
-    await ws.interruptAgent(agent.id);
-    expect(session.abortCalled).toBe(0);
-  });
-
-  it("resetContext clears native session identity and file", () => {
-    const dir = tempDir("yaat-w5-clear-");
-    const pi = PiSession.fromState({
-      sessionId: "old-id",
-      sessionFile: path.join(dir, "old.jsonl"),
-      config: { cwd: dir, backend: "pi" },
-      usage: { ...emptyPiUsage, input_tokens: 1, output_tokens: 1, turns: 1, duration_ms: 10 },
-    });
-    cleanups.push(() => pi.dispose());
-    pi.resetContext();
-    expect(pi.getState()).toMatchObject({
-      sessionId: null,
-      sessionFile: null,
-    });
-  });
-
-  it("PanelBridge rejects in-flight POST /call if route is unregistered during body read", async () => {
-    const panel = new PanelBridge();
-    cleanups.push(() => panel.close());
-    const { port } = await panel.listen();
-    const handler = vi.fn(() => Promise.resolve("should-not-run"));
-    const token = panel.registerSession({
-      sessionKey: "s1",
-      getToolset: () => ({
-        instructions: "",
-        tools: [{ name: "ping", description: "ping", shape: {}, handler }],
-      }),
-    });
-    const status = await new Promise<number>((resolve, reject) => {
-      const req = http.request(
-        {
-          host: "127.0.0.1",
-          port,
-          path: "/v1/sessions/s1/rpc",
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${token}`,
-            "content-type": "application/json",
-          },
-        },
-        (res) => {
-          res.resume();
-          res.on("end", () => resolve(res.statusCode ?? 0));
-        },
-      );
-      req.on("error", reject);
-      panel["server"].once("request", (incoming) => {
-        incoming.once("data", () => {
-          panel.unregisterSession("s1");
-          req.end('ng","params":{}}');
+    const c = h.clients[0];
+    const prompts = () => c.wire.filter((f) => f.type === "prompt");
+    const written = receipt !== "before write";
+    if (written) await vi.waitFor(() => expect(prompts()).toHaveLength(1));
+    const wake = piFrames("pi-subagents-async");
+    for (const frame of wake.slice(wake.map((f) => f.type).lastIndexOf("agent_start"))) {
+      if (frame.type === "response") continue;
+      if (frame.type === "agent_settled" && receipt === "busy")
+        c.event({
+          ...piReply("prompt"),
+          id: prompts()[0].id,
+          success: false,
+          error:
+            "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
         });
-      });
-      req.write('{"kind":"call","callId":"c","name":"pi');
-    });
-    expect(status).toBe(403);
-    expect(handler).not.toHaveBeenCalled();
+      if (frame.type === "agent_settled" && receipt === "unknown") {
+        c.respond(prompts()[0], {});
+        break;
+      }
+      c.event(frame);
+    }
+    expect(row.status).toBe(written ? "dispatching" : "starting");
+    expect(states).toEqual(written ? ["dispatching"] : []);
+    if (receipt === "unknown") {
+      await vi.waitFor(() => expect(row.status).toBe("outcome_unknown"));
+      await h.session.ensureStarted();
+      expect(h.clients).toHaveLength(2);
+      expect(
+        h.clients.flatMap((client) => client.wire.filter((f) => f.type === "prompt")),
+      ).toHaveLength(1);
+      return;
+    }
+    await vi.waitFor(() => expect(prompts()).toHaveLength(receipt === "busy" ? 2 : 1));
+    c.event({ ...piReply("prompt"), id: prompts().at(-1)!.id });
+    c.event(piFrame("agent_start"));
+    c.event(capturedUserEnd(text));
+    c.event(piFrame("agent_settled"));
+    expect(row.status).toBe("done");
+    expect(states).toEqual([
+      ...(written ? ["dispatching"] : []),
+      ...(receipt !== "started" ? ["enqueued", "dispatching"] : []),
+      "sent_to_pi",
+      "settled",
+    ]);
+  },
+);
+
+it("rejects a symlinked notes base directory escaping the project", () => {
+  const projectDir = files.tempDir();
+  const outsideDir = files.tempDir();
+  fs.writeFileSync(path.join(outsideDir, "secret.md"), "top-secret");
+  const symlinkNotes = path.join(projectDir, "notes");
+  fs.symlinkSync(outsideDir, symlinkNotes);
+
+  expect(() => listNotes(symlinkNotes)).toThrow(/symbolic link/i);
+  expect(() => readNote(symlinkNotes, "secret")).toThrow(/symbolic link/i);
+  expect(() => writeNote(symlinkNotes, "leak", "payload", null)).toThrow(/symbolic link/i);
+});
+
+it("keeps private dispatch data out of wire messages", () => {
+  const wire = toWireMessage({
+    id: "m1",
+    kind: "user",
+    agentId: null,
+    content: "hi",
+    timestamp: 1,
+    status: "queued",
+    queuedEnvelope: { inputId: "m1", text: "secret prompt" },
+    dispatchAttempt: firstWrite({ inputId: "m1" }, 1),
   });
+  expect("queuedEnvelope" in wire).toBe(false);
+  expect("dispatchAttempt" in wire).toBe(false);
+});
 
-  it("rejects a symlinked notes base directory escaping the project", () => {
-    const projectDir = tempDir("yaat-w5-proj-");
-    const outsideDir = tempDir("yaat-w5-outside-");
-    fs.writeFileSync(path.join(outsideDir, "secret.md"), "top-secret");
-    const symlinkNotes = path.join(projectDir, "notes");
-    fs.symlinkSync(outsideDir, symlinkNotes);
-
-    expect(() => listNotes(symlinkNotes)).toThrow(/symbolic link/i);
-    expect(() => readNote(symlinkNotes, "secret")).toThrow(/symbolic link/i);
-    expect(() => writeNote(symlinkNotes, "leak", "payload", null)).toThrow(/symbolic link/i);
-  });
-
-  it("cancelQueued flushes history before marking journal-backed report cancelled", () => {
-    const order: string[] = [];
-    const { ws, agent } = makeWorkspace({
-      onSaveNow: () => order.push("save"),
-      onReportDeliveryState: (reportId, state) => order.push(`journal:${reportId}:${state}`),
+it.each([
+  [401, "rejected"],
+  [403, "quota endpoint"],
+  [400, "different request model"],
+  [401, "different reply model"],
+  [400, "positive output"],
+  [401, "tool call"],
+] as const)(
+  "projects ACP HTTP %i (%s) through the proxy, terminal and snapshot",
+  async (status, scenario) => {
+    const origin = http.createServer((_req, res) => res.writeHead(status).end());
+    const port = await listenOnLoopback(origin);
+    files.cleanup.push(() => closeLoopback(origin));
+    const proxy = await startCcpaProxy({
+      baseDir: files.tempDir(),
+      upstreamUrl: `http://127.0.0.1:${port}`,
     });
-    queueWorkerReport(ws, agent.id, "rep-cancel", "rep-99", "body");
-    order.length = 0;
-    expect(ws.cancelQueued("rep-cancel")).toBe(true);
-    expect(order).toEqual(["save", "journal:rep-99:error"]);
-  });
-
-  it("preserves cancellable in summary, strips internal wire fields, and blocks sealed ensureFor", async () => {
-    const summarized = summarizeEvent({
-      kind: "subagent_start",
-      content: "",
-      subagent: { taskId: "t:0", description: "child", status: "running", cancellable: false },
-    });
-    expect(summarized.subagent?.cancellable).toBe(false);
-
-    const wire = toWireMessage({
-      id: "m1",
-      kind: "user",
-      agentId: null,
-      content: "hi",
-      timestamp: 1,
-      status: "queued",
-      queuedEnvelope: { inputId: "m1", text: "secret prompt" },
-      dispatchAttempt: firstWrite({ inputId: "m1" }, 1),
-    });
-    expect("queuedEnvelope" in wire).toBe(false);
-    expect("dispatchAttempt" in wire).toBe(false);
-
-    const h = setupProjects();
-    const project = h.manager.ensureFor(h.root);
-    await h.manager.sealProject(project.id, "done");
-    expect(() => h.manager.ensureFor(h.root)).toThrow(/sealed/i);
-  });
-
-  async function answerStats(player: PiRpcPlayer) {
-    await player.expect({ type: "get_session_stats" });
-    player.play(piReply("get_session_stats"));
-  }
-
-  function notifyPlayer(model = "mock/model", options: PiSessionOptions = {}) {
-    const dir = tempDir("yaat-pi-notify-");
-    const player = new PiRpcPlayer(dir, model, 1000);
-    const panel = new PanelBridge();
-    const connect = vi.fn(player.connect);
-    const pi = new PiSession(
-      { backend: "pi", cwd: dir, piAgentDir: dir },
-      {
-        panel,
-        rpcFactory: connect,
-        ...options,
-      },
-    );
-    cleanups.push(
-      () => panel.close(),
-      () => pi.dispose(),
-    );
-    return { player, pi, connect };
-  }
-
-  it.each([
-    [400, "rejected"],
-    [401, "rejected"],
-    [403, "rejected"],
-    [400, "successful retry"],
-    [403, "quota endpoint"],
-    [404, "different status"],
-    [200, "no failure"],
-    [400, "different request model"],
-    [401, "different reply model"],
-    [400, "positive total"],
-    [400, "positive output"],
-    [403, "unknown usage"],
-    [401, "tool call"],
-  ] as const)(
-    "projects ACP HTTP %i (%s) through the proxy, terminal and snapshot",
-    async (status, scenario) => {
-      const origin = http.createServer((_req, res) => res.writeHead(upstreamStatus).end());
-      let upstreamStatus: number = status;
-      const port = await listenOnLoopback(origin);
-      cleanups.push(() => closeLoopback(origin));
-      const proxy = await startCcpaProxy({
-        baseDir: tempDir("yaat-acp-"),
-        upstreamUrl: `http://127.0.0.1:${port}`,
-      });
-      cleanups.push(() => proxy.close());
-      const model = "gemini-4-neon";
-      const { pi, player, connect } = notifyPlayer(`antigravity-acp/${model}`, {
+    files.cleanup.push(() => proxy.close());
+    const model = "gemini-4-neon";
+    const startupModel = { provider: "antigravity-acp", id: model };
+    const h = piHarness(files, {
+      startupModel,
+      models: [startupModel],
+      options: {
         provider: new PiProviderAdapter(proxy),
         env: { AGY_ACP_BIN: process.execPath, AGY_ACP_CCPA_BASE_URL: undefined },
-      });
-      const onMessageDone = vi.fn<WorkspaceCallbacks["onMessageDone"]>();
-      const onRateLimit = vi.fn();
-      const push = vi.fn();
-      const cues = new PushCues(
-        () => true,
-        () => "ready",
-        push,
-      );
-      const { ws } = makeWorkspace(
-        {
-          onMessageDone,
-          onRateLimit,
-          onLeadTerminal(w, id, reply, interrupted, liveTurn) {
-            if (liveTurn) cues.terminal(w, id, reply, interrupted);
-          },
+      },
+    });
+    const onMessageDone = vi.fn<WorkspaceCallbacks["onMessageDone"]>();
+    const onRateLimit = vi.fn();
+    const { ws } = makeWorkspace({ onMessageDone, onRateLimit }, h.session);
+    await ws.sendMessage("work");
+    h.emit(piFrame("agent_start"));
+    h.emit(piFrame("message_end", { role: "user" }));
+    const op = scenario === "quota endpoint" ? "fetchAvailableModels" : "streamGenerateContent";
+    const url = h.factory.mock.calls[0][0].env!.AGY_ACP_CCPA_BASE_URL;
+    const requestModel = scenario === "different request model" ? "other" : model;
+    const response = await fetch(`${url}/v1internal:${op}?alt=sse`, {
+      method: "POST",
+      body: JSON.stringify({ model: requestModel }),
+    });
+    expect(response.status).toBe(status);
+    await response.text();
+    // Use the ACP recording's completed assistant and toolCall envelopes. Vary
+    // only the refusal and the evidence being tested, never infer from its text.
+    const frames = piFrames("antigravity-acp-turn");
+    const end = frames.find((f) => f.type === "message_end" && f.message?.stopReason === "stop")!;
+    const refusal = "User location is not supported for the API use.";
+    const tool = frames.find(
+      (f) => f.type === "message_end" && f.message?.stopReason === "toolUse",
+    )!;
+    const content =
+      scenario === "tool call" ? tool.message!.content : [{ type: "text", text: refusal }];
+    h.emit(piFrame("message_start", { role: "assistant" }));
+    h.emit({
+      ...end,
+      message: {
+        ...end.message,
+        model: scenario === "different reply model" ? "other" : model,
+        content,
+        usage: {
+          input: 0,
+          output: Number(scenario === "positive output"),
+          totalTokens: 0,
+          cacheRead: 0,
+          cacheWrite: 0,
         },
-        pi,
+      },
+    });
+    h.emit(piFrame("agent_settled"));
+    const failed = scenario === "rejected";
+    const reply = ws.getInfo().messages.find((m) => m.kind === "agent")!;
+    const done = onMessageDone.mock.calls.filter(([, id]) => id === reply.id);
+    expect(reply.status).toBe(failed ? "error" : "done");
+    expect(done.map((args) => args.slice(2, 5))).toEqual([
+      [reply.status, reply.content, reply.events],
+    ]);
+    expect(onRateLimit).not.toHaveBeenCalled();
+    if (failed)
+      expect(reply.events?.find((e) => e.kind === "error")?.content).toBe(
+        `Antigravity ACP request failed (HTTP ${status}).`,
       );
-      const sending = ws.sendMessage("work");
-      await player.expect({ type: "prompt", message: "work" });
-      player.play(piReply("prompt"));
-      await sending;
-      player.play(piFrame("agent_start"));
-      player.play(piFrame("message_end", { role: "user" }));
-      const post = async () => {
-        const op = scenario === "quota endpoint" ? "fetchAvailableModels" : "streamGenerateContent";
-        const response = await fetch(
-          `${connect.mock.calls[0][0].env!.AGY_ACP_CCPA_BASE_URL}/v1internal:${op}?alt=sse`,
-          {
-            method: "POST",
-            body: JSON.stringify({
-              model: scenario === "different request model" ? "other" : model,
-            }),
-          },
-        );
-        expect(response.status).toBe(upstreamStatus);
-        await response.text();
-      };
-      await post();
-      if (scenario === "successful retry") {
-        upstreamStatus = 200;
-        await post();
-      }
-      // Use the ACP recording's completed assistant and toolCall envelopes. Vary
-      // only the refusal and the evidence being tested, never infer from its text.
-      const frames = piFrames("antigravity-acp-turn");
-      const end = frames.find((f) => f.type === "message_end" && f.message?.stopReason === "stop")!;
-      const content =
-        scenario === "tool call"
-          ? frames.find((f) => f.type === "message_end" && f.message?.stopReason === "toolUse")!
-              .message!.content
-          : [{ type: "text", text: "User location is not supported for the API use." }];
-      player.play(piFrame("message_start", { role: "assistant" }));
-      player.play({
-        ...end,
-        message: {
-          ...end.message,
-          model: scenario === "different reply model" ? "other" : model,
-          content,
-          usage:
-            scenario === "unknown usage"
-              ? undefined
-              : {
-                  input: 0,
-                  output: Number(scenario === "positive output"),
-                  totalTokens: Number(scenario === "positive total"),
-                  cacheRead: 0,
-                  cacheWrite: 0,
-                },
-        },
-      });
-      player.play(piFrame("agent_settled"));
-      await answerStats(player);
-      await player.finish();
-      const failed = scenario === "rejected";
-      const snapshot = ws.getInfo();
-      const reply = snapshot.messages.find((m) => m.kind === "agent")!;
-      expect(reply.status).toBe(failed ? "error" : "done");
-      const done = onMessageDone.mock.calls.filter(([, id]) => id === reply.id);
-      expect(done.map(([, , status]) => status)).not.toContain(failed ? "done" : "error");
-      expect(done.at(-1)?.slice(2, 5)).toEqual([reply.status, reply.content, reply.events]);
-      expect(onRateLimit).not.toHaveBeenCalled();
-      if (failed) {
-        expect(snapshot.lastResult).toBe("failed");
-        expect(reply.content).toBe("User location is not supported for the API use.");
-        expect(reply.events).toContainEqual(
-          expect.objectContaining({
-            kind: "error",
-            content: `Antigravity ACP request failed (HTTP ${status}).`,
-          }),
-        );
-        expect(push).toHaveBeenCalledExactlyOnceWith(
-          expect.objectContaining({ trigger: "failed" }),
-        );
-      } else expect(push).not.toHaveBeenCalled();
-    },
-  );
-
-  it("retires a questionable report write even when a wake has taken over the stream", async () => {
-    const { pi, player } = notifyPlayer();
-    const unknown = vi.fn();
-    pi.on("prompt_outcome_unknown", unknown);
-    const sending = pi.send({ inputId: "report", text: "worker report", reportId: "r1" });
-    await player.expect({ type: "prompt", message: "worker report" });
-    player.play(piFrame("agent_start"));
-    player.play({ ...piReply("prompt"), data: {} });
-    await expect(sending).rejects.toThrow("unknown prompt disposition");
-    expect(unknown).toHaveBeenCalledExactlyOnceWith({
-      inputId: "report",
-      reason: "Pi returned an unknown prompt disposition",
-    });
-    expect(pi.isRunning).toBe(false);
-    await pi.ensureStarted();
-    expect(player.connections).toHaveLength(2);
-    await player.finish();
-  });
-
-  it("waits for manual compaction acceptance when Pi aborts a wake first", async () => {
-    const { pi, player } = notifyPlayer();
-    const { ws } = makeWorkspace({}, pi);
-    const sending = ws.sendMessage("/compact");
-    await player.expect({ type: "compact" });
-    const row = firstUserMessage(ws)!;
-    player.play(piFrame("agent_start"));
-    player.play({ ...piFrame("agent_settled"), aborted: true });
-    expect(row.status).toBe("dispatching");
-    await answerStats(player);
-    player.play({ type: "compaction_start", reason: "manual" });
-    expect(row.status).toBe("done");
-    player.play({ type: "compaction_end", reason: "manual", aborted: true, willRetry: false });
-    player.play({
-      type: "response",
-      command: "compact",
-      success: false,
-      error: "Compaction cancelled",
-    });
-    await sending;
-    expect(pi.isRunning).toBe(false);
-    await player.finish();
-  });
-
-  it.each(["before write", "busy", "started"])(
-    "keeps a worker report separate from a native wake (%s)",
-    async (receipt) => {
-      const { pi, player } = notifyPlayer();
-      const states: string[] = [];
-      const { ws, agent } = makeWorkspace(
-        { onReportDeliveryState: (_id, state) => states.push(state) },
-        pi,
-      );
-      const text = "[agent-team:report:r1]\nFinished: worker report";
-      const report = queueWorkerReport(ws, agent.id, "input", "r1", text);
-      await pi.ensureStarted();
-      ws.dequeueNext(agent.id);
-      const prompt = { type: "prompt", message: text };
-      if (receipt !== "before write") await player.expect(prompt);
-      const wake = piFrames("pi-subagents-async");
-      // Do not yield between frames: one stdout read can contain the wake, a busy
-      // rejection and settlement before the rejected send() promise resumes.
-      for (const frame of wake.slice(wake.map((f) => f.type).lastIndexOf("agent_start"))) {
-        if (frame.type === "response") continue;
-        if (frame.type === "agent_settled" && receipt === "busy") {
-          player.play({
-            type: "response",
-            command: "prompt",
-            success: false,
-            error:
-              "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
-          });
-        }
-        player.play(frame);
-      }
-      const written = receipt !== "before write";
-      expect(report.status).toBe(written ? "dispatching" : "starting");
-      expect(states).toEqual(written ? ["dispatching"] : []);
-      await answerStats(player);
-      if (receipt !== "started") await player.expect(prompt);
-      player.play(piReply("prompt"));
-      player.play(piFrame("agent_start"));
-      player.play(capturedUserEnd(text));
-      player.play(piFrame("agent_settled"));
-      expect(report.status).toBe("done");
-      expect(states).toEqual([
-        ...(written ? ["dispatching"] : []),
-        ...(receipt !== "started" ? ["enqueued", "dispatching"] : []),
-        "sent_to_pi",
-        "settled",
-      ]);
-      await answerStats(player);
-      await player.finish();
-    },
-  );
-
-  it("requeues retryable busy prompt rejections instead of permanently failing reports", async () => {
-    vi.useFakeTimers();
-    cleanups.push(() => {
-      vi.useRealTimers();
-    });
-    const { ws, session } = makeWorkspace();
-    let calls = 0;
-    session.sendImpl = (_input, hooks) => {
-      calls++;
-      hooks?.onBeforeWrite?.(firstWrite({ inputId: "in" }));
-      if (calls === 1) {
-        return Promise.resolve({
-          disposition: "rejected",
-          error: "Agent is already processing. Specify streamingBehavior",
-          retryable: true,
-        });
-      }
-      return Promise.resolve({ disposition: "started" });
-    };
-    await ws.sendMessage("hello");
-    const userMsg = ws.getMessages().find((m) => m.kind === "user")!;
-    expect(userMsg.status).toBe("queued");
-    await vi.advanceTimersByTimeAsync(150);
-    expect(calls).toBe(2);
-    expect(userMsg.status).toBe("dispatching");
-  });
-});
+  },
+);

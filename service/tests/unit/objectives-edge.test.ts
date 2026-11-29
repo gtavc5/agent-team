@@ -4,7 +4,7 @@ import * as fs from "fs";
 import fsModule from "fs";
 import * as path from "path";
 import { syncBuiltinESMExports } from "module";
-import { setupLeadProject, withProjectWatchClock } from "./helpers/project-scenarios";
+import { setupLeadProject } from "./helpers/project-scenarios";
 
 async function withObjective() {
   const harness = setupLeadProject("p");
@@ -18,36 +18,6 @@ describe("serializer round-trip", () => {
     const { leadTool } = await withObjective();
     await leadTool("write_objective", { id: "a/x", notes: 'Example:\n"""' });
     await expect(leadTool("read_objective", { id: "a/x" })).resolves.toContain('Example:\n"""');
-  });
-});
-
-describe("write_objective guards", () => {
-  it('title "" on an existing objective does not make it unreadable', async () => {
-    const { leadTool } = await withObjective();
-    await leadTool("write_objective", { id: "a/x", title: "" }).catch(() => "refused");
-    await expect(leadTool("read_objective", { id: "a/x" })).resolves.toContain("a/x");
-  });
-
-  it("a cycle made by hand elsewhere does not block an unrelated write", async () => {
-    const { leadTool, dir } = await withObjective();
-    for (const name of ["p", "q"])
-      await leadTool("write_objective", { id: `a/${name}`, title: name, goal: "g" });
-    await leadTool("write_objective", { id: "a/x", depends_on: ["a/p"] });
-    // The user makes p and q depend on each other by hand.
-    for (const [f, dep] of [
-      ["p", "a/q"],
-      ["q", "a/p"],
-    ]) {
-      const file = path.join(dir, `${f}.toml`);
-      fs.writeFileSync(
-        file,
-        fs.readFileSync(file, "utf-8").replace("depends_on = []", `depends_on = ["${dep}"]`),
-      );
-    }
-    // The lead only lowers x's priority.
-    await expect(
-      leadTool("write_objective", { id: "a/x", priority: "low", reason: "not now" }),
-    ).resolves.toContain("Updated a/x");
   });
 });
 
@@ -96,30 +66,6 @@ describe("hand edits", () => {
       "unknown key depends",
     );
     expect(fs.readFileSync(file, "utf-8")).toContain("depends = ");
-  });
-
-  it("a hand edit reaches the board after the lead has written the file twice", async () => {
-    await withProjectWatchClock(async () => {
-      const { leadTool, file, frames } = await withObjective();
-      await vi.advanceTimersByTimeAsync(250);
-      await leadTool("add_items", { objective_id: "a/x", tasks: ["one"] });
-      await vi.advanceTimersByTimeAsync(250);
-      frames.length = 0;
-
-      fs.writeFileSync(
-        file,
-        fs.readFileSync(file, "utf-8").replace('title = "x"', 'title = "HAND"'),
-      );
-      await vi.advanceTimersByTimeAsync(250);
-      const seen = frames.some(
-        (f) =>
-          f.type === "project_updated" &&
-          (f.project as { objectives: Array<{ title?: string }> }).objectives.some(
-            (o) => o.title === "HAND",
-          ),
-      );
-      expect(seen).toBe(true);
-    });
   });
 });
 

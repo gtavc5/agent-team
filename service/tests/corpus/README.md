@@ -38,14 +38,12 @@ The JSON report records cold-open time, three light-to-heavy switch times, and C
 
 ### Demo and journey coverage
 
-`demo-browser.test.ts` runs `scripts/bench-demo.ts` against the built bundle in Slow and Linux + Windows CI. The Demo owns these shared success checks:
+`demo-browser.test.ts` runs `scripts/bench-demo.ts` against the built bundle in Slow and Linux + Windows CI. Demo, `reader.browser.test.tsx`, and `workbench.browser.test.tsx` cover ordinary file and board navigation, clipboard, keyboard interactions, and diagrams. The full-stack journeys keep the boundaries that component tests cannot observe:
 
-- `journey-chat-streaming`: the mobile worker's exact table cell, code and multiline Bash-result clipboard text, result hide, and keyboard trace collapse with focus restored. Replay checks Cancel, the stopped badge and styling, hidden Cancel, the settled layout reply, and the quote-target highlight. The journey still checks live streaming, thinking, and completed subagent traces.
-- `journey-board-projects`: Active includes the Files objective and hides the phones objective; its drawer lists the seeded task and decision. Opening the archived parser hit switches transcripts and clears search. The journey still checks drawer navigation via the dependency link, explicit search clearing, and Restore.
-- `journey-panels-agents`: the seeded untracked `NOTES.md` diff shows its addition; a file added on disk while Files is open appears in Changes and has the correct diff. The journey still checks diff counts, the Files toolbar return, and exact line quotes.
-- `workbench.browser.test.tsx`: seeded Mermaid and `dot` previews are inline, hide and restore source, preserve clipboard text, and keep their controls inside the block. Demo checks desktop hover, Tab focus, Enter, labels, and pressed state, plus touch sizing. Browser Mode retains the `graphviz` alias, contrast, wide scrolling, cache eviction and safety cases.
-
-The narrower journeys own fault and stateful paths: `journey-panels-agents` checks the real missing-file 404 and recovery and blocks the bundle to check both persisted theme choices before startup; `journey-board-projects` reopens a note changed on disk. The Demo keeps ordinary theme switching and opening both notes. The three journeys share loopback server and Chromium setup, browser-error reporting, and Windows-safe fixture teardown.
+- `journey-history.test.ts` checks the ordered persisted transcript across a tied cursor, reconnects at the reader's anchor, and reopens history evicted under the UTF-8 byte budget.
+- `journey-board-projects.test.ts` reopens a note changed on disk and exercises archive actions against the service.
+- `journey-panels-agents.test.ts` checks a real missing-file 404 and recovery, and blocks the bundle to verify both persisted themes before startup.
+- `journey-markdown-images.test.ts` checks sandboxed image delivery through repository and project notes routes; `telemetry-browser.test.ts` inspects the actual outbound payload and the stored summary.
 
 Fast and Slow print elapsed time without budget alerts. Target Fast at 5 s typical / 10 s p99, Slow at 180 s / 270 s p99. The two CI jobs use a hard 10-minute ceiling including setup.
 

@@ -34,6 +34,11 @@ const busy = ws("indexer", [
   agent("alice"),
 ]);
 const quiet = ws("docs", [agent("bob")]);
+const localAgentTask = (id: string, description: string, status: "queued" | "paused") =>
+  ({ id, type: "local_agent", description, status, since: NOW - 1000 }) as const;
+const shellTask = { id: "b1", type: "local_bash", description: "sleep", since: NOW } as const;
+const composer = () => within(document.querySelector<HTMLElement>(".input-row")!);
+const stopMenu = () => composer().getByRole("button", { name: "Stop running agents (2)" });
 
 const panel = (sessions: Workspace[], a = actions(), overview = false) =>
   renderAgents(sessions, { actions: a, overview }).container;
@@ -74,20 +79,8 @@ describe("a session's background work, in its card", () => {
     const card = ws("work", [
       agent("a", {
         backgroundTasks: [
-          {
-            id: "q",
-            type: "local_agent",
-            description: "Queued child",
-            status: "queued",
-            since: NOW - 1000,
-          },
-          {
-            id: "p",
-            type: "local_agent",
-            description: "Paused child",
-            status: "paused",
-            since: NOW - 1000,
-          },
+          localAgentTask("q", "Queued child", "queued"),
+          localAgentTask("p", "Paused child", "paused"),
         ],
       }),
     ]);
@@ -145,7 +138,7 @@ describe("Stop in the app", () => {
     "offers Stop as soon as a prompt opens from %s",
     (state) => {
       const sock = boot([ws("w", [agent("a", { state, busy: false })])]);
-      const row = within(document.querySelector<HTMLElement>(".input-row")!);
+      const row = composer();
       expect(row.queryByRole("button", { name: "Stop a" })).toBeNull();
       act(() =>
         sock.receive({ type: "agent_busy", workspaceId: "w", agentId: "a", streamAt: Date.now() }),
@@ -164,8 +157,8 @@ describe("Stop in the app", () => {
         agent("sleeping", { state: "sleeping", busy: true }),
       ]),
     ]);
-    const row = within(document.querySelector<HTMLElement>(".input-row")!);
-    const toggle = row.getByRole("button", { name: "Stop running agents (2)" });
+    const row = composer();
+    const toggle = stopMenu();
     expect(row.queryByRole("button", { name: "Queue" })).toBeNull();
     fireEvent.change(row.getByRole("textbox"), { target: { value: "next turn" } });
     expect(row.getByRole<HTMLButtonElement>("button", { name: "Queue" }).disabled).toBe(false);
@@ -190,8 +183,8 @@ describe("Stop in the app", () => {
 
   it("supports keyboard navigation and restores trigger focus on Escape", () => {
     const sock = boot([ws("w", [agent("a", { busy: true }), agent("b", { busy: true })])]);
-    const row = within(document.querySelector<HTMLElement>(".input-row")!);
-    const toggle = row.getByRole("button", { name: "Stop running agents (2)" });
+    const row = composer();
+    const toggle = stopMenu();
     fireEvent.click(toggle);
     toggle.focus();
     fireEvent.keyDown(toggle, { key: "ArrowDown" });
@@ -216,7 +209,7 @@ describe("Stop in the app", () => {
   it("leaves an agent that only waits on background work to its card's own stops", () => {
     const waiting = agent("a", {
       state: "waiting",
-      backgroundTasks: [{ id: "b1", type: "local_bash", description: "sleep", since: NOW }],
+      backgroundTasks: [shellTask],
     });
     const sock = boot([ws("w", [waiting])]);
     expect(document.querySelector(".btn-abort")).toBeNull();
@@ -252,14 +245,8 @@ describe("cancelling a wake-up", () => {
   it("is offered only when closing the process takes nothing else with it", () => {
     expect(cancels(agent("a", { state: "sleeping", wake }))).toBe(true);
     expect(cancels(agent("a", { state: "working", busy: true, wake }))).toBe(false);
-    expect(
-      cancels(
-        agent("a", {
-          state: "waiting",
-          wake,
-          backgroundTasks: [{ id: "b1", type: "local_bash", description: "sleep", since: NOW }],
-        }),
-      ),
-    ).toBe(false);
+    expect(cancels(agent("a", { state: "waiting", wake, backgroundTasks: [shellTask] }))).toBe(
+      false,
+    );
   });
 });

@@ -7,6 +7,7 @@ import { FileOpenContext, linkFileRef, parseFileRef } from "../src/chat/fileRef"
 import { MdBlock } from "../src/chat/markdown";
 import type { Workspace } from "../src/state/useServer";
 import { deferred } from "./helpers/deferred";
+import { directory as dir, textFile as text } from "./helpers/fileFixtures";
 import { flushEffects, selectCode } from "./helpers/appTestKit";
 
 function stubFileViews(
@@ -22,23 +23,6 @@ function stubFileViews(
     }),
   );
 }
-
-type TextFile = Extract<FileView, { kind: "text" }>;
-type Directory = Extract<FileView, { kind: "dir" }>;
-const text = (path: string, content = "x\n", fields: Partial<TextFile> = {}): FileView => ({
-  kind: "text",
-  path,
-  size: content.length,
-  content,
-  truncated: false,
-  ...fields,
-});
-const dir = (path: string, entries: Directory["entries"] = []): FileView => ({
-  kind: "dir",
-  path,
-  entries,
-  truncated: false,
-});
 
 it("reads line ranges but rejects methods and unsafe schemes as file references", () => {
   expect(parseFileRef("src/a.ts:12-20")).toEqual({ path: "src/a.ts", line: 12, endLine: 20 });
@@ -321,6 +305,34 @@ describe("FilesPanel", () => {
       expect(getByTitle("Copy path").textContent).toBe(label);
     },
   );
+
+  it("navigates and labels Windows drive paths cleanly", async () => {
+    const winRoot = "C:\\Users\\me\\yaat";
+    const file = "C:\\Users\\me\\yaat\\src\\app.ts";
+    const srcDir = "C:\\Users\\me\\yaat\\src";
+    views = {
+      [file]: text(file),
+      [srcDir]: dir(srcDir, [{ name: "app.ts", dir: false, size: 2 }]),
+    };
+    const roots = fileRoots([
+      { cwd: winRoot, git: { branch: "main" } } as unknown as Workspace,
+      { cwd: "C:\\Users\\me\\other" } as unknown as Workspace,
+    ]);
+    expect(roots[0]).toEqual({ label: "yaat · main", path: winRoot });
+
+    const { container, getByLabelText } = open(file, undefined, undefined, roots);
+    await waitFor(() => expect(container.querySelector(".code-view")).not.toBeNull());
+    expect((getByLabelText("Folder") as HTMLSelectElement).value).toBe(winRoot);
+    expect(container.querySelector(".fp-path")!.textContent).toBe("src/app.ts");
+
+    fireEvent.click(container.querySelector(".fp-up")!);
+    await waitFor(() => expect(container.querySelector(".dir-view")).not.toBeNull());
+    expect(container.querySelector(".fp-path")!.textContent).toBe("src");
+
+    fireEvent.click(container.querySelector(".dir-entry")!);
+    await waitFor(() => expect(container.querySelector(".code-view")).not.toBeNull());
+    expect(container.querySelector(".fp-path")!.textContent).toBe("src/app.ts");
+  });
 });
 
 describe("fileRoots", () => {
@@ -375,41 +387,5 @@ describe("file references in replies", () => {
   it("stays plain text where there is no workspace to open it in", () => {
     const { container } = md("Fixed in `service/src/index.ts:1182`.");
     expect(container.querySelector(".file-ref")).toBeNull();
-  });
-});
-
-describe("the Files panel's bar and listing", () => {
-  let views: Record<string, FileView>;
-  beforeEach(() => stubFileViews((path) => views[path]));
-  afterEach(() => vi.unstubAllGlobals());
-
-  const open = (path: string, roots: FileRoot[]) =>
-    render(<FilesPanel wsId="w1" target={{ path }} roots={roots} />);
-  it("navigates and labels Windows drive paths cleanly", async () => {
-    const winRoot = "C:\\Users\\me\\yaat";
-    const file = "C:\\Users\\me\\yaat\\src\\app.ts";
-    const srcDir = "C:\\Users\\me\\yaat\\src";
-    views = {
-      [file]: text(file),
-      [srcDir]: dir(srcDir, [{ name: "app.ts", dir: false, size: 2 }]),
-    };
-    const roots = fileRoots([
-      { cwd: winRoot, git: { branch: "main" } } as unknown as Workspace,
-      { cwd: "C:\\Users\\me\\other" } as unknown as Workspace,
-    ]);
-    expect(roots[0]).toEqual({ label: "yaat · main", path: winRoot });
-
-    const { container, getByLabelText } = open(file, roots);
-    await waitFor(() => expect(container.querySelector(".code-view")).not.toBeNull());
-    expect((getByLabelText("Folder") as HTMLSelectElement).value).toBe(winRoot);
-    expect(container.querySelector(".fp-path")!.textContent).toBe("src/app.ts");
-
-    fireEvent.click(container.querySelector(".fp-up")!);
-    await waitFor(() => expect(container.querySelector(".dir-view")).not.toBeNull());
-    expect(container.querySelector(".fp-path")!.textContent).toBe("src");
-
-    fireEvent.click(container.querySelector(".dir-entry")!);
-    await waitFor(() => expect(container.querySelector(".code-view")).not.toBeNull());
-    expect(container.querySelector(".fp-path")!.textContent).toBe("src/app.ts");
   });
 });

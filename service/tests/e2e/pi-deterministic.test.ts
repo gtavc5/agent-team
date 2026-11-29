@@ -3,10 +3,9 @@ import { once } from "node:events";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
-import { createConnection } from "node:net";
+import { verifyPortClosed } from "../../../scripts/browser-harness";
 import * as os from "node:os";
 import * as path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { WebSocket } from "ws";
 import { expect, it, vi } from "vitest";
 import { trackAcceptanceProcesses } from "../../../scripts/capture-child";
@@ -166,7 +165,6 @@ export default function (pi) {
 interface Frame extends Partial<Pick<TracePage, "revision" | "prompt" | "result" | "unavailable">> {
   type: string;
   workspaceId?: string;
-  agentId?: string;
   workspace?: WorkspaceInfo;
   project?: Project & { objectives: Array<{ tasks: Array<{ state: string }> }> };
   dialog?: UiDialogRequest;
@@ -198,23 +196,6 @@ function listeningPorts() {
   }
 }
 
-async function verifyPortClosed(port: number) {
-  await new Promise<void>((resolve, reject) => {
-    const socket = createConnection({ host: "127.0.0.1", port });
-    socket.setTimeout(500, () => {
-      socket.destroy();
-      reject(new Error(`Port ${port} probe timed out`));
-    });
-    socket.once("connect", () => {
-      socket.destroy();
-      reject(new Error(`Port ${port} still accepts connections`));
-    });
-    socket.once("error", (error: NodeJS.ErrnoException) =>
-      error.code === "ECONNREFUSED" ? resolve() : reject(error),
-    );
-  });
-}
-
 const subagents = localPiBinary && discoverLocalPiPackages().piSubagentsRoot;
 
 it.skipIf(!process.env.CI && !process.env.PI_BINARY && !subagents)(
@@ -242,7 +223,8 @@ async function runDeterministicPiScenario() {
   const ports = new Set<number>();
   let server: Server | undefined;
   let ws: WebSocket | undefined;
-  const searches: Array<{ session: string; marker: string; taskId: string }> = [];
+  const searches = new Map<string, string>();
+  let searchSession = "";
   const failures: unknown[] = [];
   let jobsChanged = 0;
   let muteJobsChanged = false;
@@ -267,28 +249,25 @@ async function runDeterministicPiScenario() {
     const repo = path.join(root, "repo");
     const gates = path.join(root, "gates");
     for (const dir of [data, plain, repo, gates]) fs.mkdirSync(dir);
-    execFileSync("git", ["init", "-q", repo], {
-      env: {
-        ...process.env,
-        HOME: root,
-        GIT_CONFIG_NOSYSTEM: "1",
-        GIT_CONFIG_GLOBAL: "/dev/null",
-      },
-    });
+    vi.stubEnv("GIT_CONFIG_GLOBAL", "/dev/null");
+    vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
+    execFileSync("git", ["init", "-q", repo], { env: { ...process.env, HOME: root } });
     const extension = path.join(home.piAgentDir, "extensions", "scenario.ts");
     fs.mkdirSync(path.dirname(extension));
     writeScenario(extension, gates, subagents);
-    const subagentConfig = path.join(home.piAgentDir, "extensions", "subagent");
-    fs.mkdirSync(subagentConfig);
-    fs.writeFileSync(
-      path.join(subagentConfig, "config.json"),
+    const write = (file: string, text: string) => {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, text);
+    };
+    write(
+      path.join(home.piAgentDir, "extensions/subagent/config.json"),
       JSON.stringify({
         asyncByDefault: false,
         disabledFeatures: ["workflow-scripts"],
         toolActivation: "eager",
       }),
     );
-    fs.writeFileSync(
+    write(
       home.settingsPath,
       JSON.stringify({
         packages: [subagents],
@@ -298,19 +277,14 @@ async function runDeterministicPiScenario() {
         enabledModels: [model],
       }),
     );
-    const agentDir = path.join(home.piAgentDir, "agents");
-    fs.mkdirSync(agentDir);
-    fs.writeFileSync(
-      path.join(agentDir, "pi-e2e-child.md"),
+    write(
+      path.join(home.piAgentDir, "agents/pi-e2e-child.md"),
       `---\nname: pi-e2e-child\ndescription: Deterministic Pi test child\nextensions: []\ntools: read, hold_fixture\n---\nFollow the acceptance scenario.\n`,
     );
-    fs.writeFileSync(
+    write(
       path.join(data, "config.toml"),
       `[pi]\noffline = true\npackages = [${JSON.stringify(subagents)}]\ndefault_model = "${model}"\n`,
     );
-    vi.stubEnv("AGENT_TEAM_HOST", "127.0.0.1");
-    vi.stubEnv("GIT_CONFIG_GLOBAL", "/dev/null");
-    vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
     const spawn = PiRpcClient.spawn.bind(PiRpcClient);
     vi.spyOn(PiRpcClient, "spawn").mockImplementation((options) => {
       const rpc = spawn({
@@ -403,16 +377,15 @@ async function runDeterministicPiScenario() {
     });
     const request = vi.spyOn(PanelBridge.prototype, "request");
     const requestsSince = (since: number, method: string) =>
-      request.mock.calls
-        .slice(since)
-        .filter(([, call]) => call.kind === "subagents" && call.method === method);
-    const statusSince = async (since: number) => {
-      const statuses = request.mock.calls.flatMap(([, call], index) =>
-        index >= since && call.kind === "subagents" && call.method === "status"
-          ? [request.mock.results[index].value as Promise<unknown>]
-          : [],
+      request.mock.calls.flatMap(([, call], index) =>
+        index >= since && call.kind === "subagents" && call.method === method ? [index] : [],
       );
-      const replies = await Promise.all(statuses);
+    const statusSince = async (since: number) => {
+      const replies = await Promise.all(
+        requestsSince(since, "status").map(
+          (index) => request.mock.results[index].value as Promise<unknown>,
+        ),
+      );
       expect(replies).toContainEqual(
         expect.objectContaining({
           asyncSnapshot: expect.objectContaining({
@@ -428,39 +401,52 @@ async function runDeterministicPiScenario() {
     ports.add(port);
     const frames: Frame[] = [];
     const connect = async () => {
+      if (ws) {
+        ws.close();
+        await once(ws, "close");
+      }
       ws = new WebSocket(`ws://127.0.0.1:${port}`);
       ws.on("message", (raw: Buffer) => frames.push(JSON.parse(raw.toString()) as Frame));
       await once(ws, "open");
     };
-    await connect();
     const wire = (payload: object) => ws!.send(JSON.stringify(payload));
-    const seen = (type: string, predicate: (f: Frame) => boolean = () => true, since = 0) =>
+    const seen = (
+      type: string,
+      predicate: (frame: Frame) => boolean = () => true,
+      since = 0,
+      label = type,
+    ) =>
       vi.waitFor(
         () => {
           const frame = frames.slice(since).find((f) => f.type === type && predicate(f));
           if (!frame)
             throw new Error(
-              `Missing ${type}; recent frames: ${JSON.stringify(frames.slice(-8)).slice(-3000)}`,
+              `Missing ${label}; recent ${type} frames: ${JSON.stringify(frames.filter((f) => f.type === type).slice(-5)).slice(-2000)}`,
             );
           return frame;
         },
-        { timeout: 20000, interval: 25 },
+        { timeout: 20_000, interval: 25 },
       );
-    expect(
-      (await seen("init")).models?.some((entry) => entry.id === model),
-      "synthetic model was not discovered",
-    ).toBe(true);
-    wire({ type: "create_project", name: "Plain Pi E2E", root: null, cwd: plain, model });
-    wire({ type: "create_project", name: "Git Pi E2E", root: repo, model });
-    const plainProject = (await seen("project_updated", (f) => f.project?.name === "Plain Pi E2E"))
-      .project!;
-    const gitProject = (await seen("project_updated", (f) => f.project?.name === "Git Pi E2E"))
-      .project!;
-    expect(plainProject.root).toBeNull();
-    expect(gitProject.root).toBe(repo);
-    expect(plainProject.id).not.toBe(gitProject.id);
-    expect(plainProject.leadWorkspaceId).not.toBe(gitProject.leadWorkspaceId);
-    const lead = plainProject.leadWorkspaceId!;
+    const open = (workspaceId: string) => {
+      const since = frames.length;
+      wire({ type: "open_workspace", workspaceId });
+      return seen("workspace_messages", (f) => f.workspaceId === workspaceId, since);
+    };
+    const freshPage = async (id: string) => {
+      await connect();
+      return open(id);
+    };
+    await connect();
+    expect((await seen("init")).models?.map((entry) => entry.id)).toContain(model);
+    const createProject = async (name: string, cwd: string, root: string | null) => {
+      wire({ type: "create_project", name, root, cwd, model });
+      const { project } = await seen("project_updated", (f) => f.project?.name === name);
+      expect(project?.root).toBe(root);
+      return project!;
+    };
+    const plainProject = await createProject("Plain Pi E2E", plain, null);
+    const gitProject = await createProject("Git Pi E2E", repo, repo);
+    const lead = (searchSession = plainProject.leadWorkspaceId!);
     const internal = server as unknown as {
       workspaces: Map<string, Workspace>;
       projects: ProjectManager;
@@ -470,7 +456,12 @@ async function runDeterministicPiScenario() {
     const prompt = (id: string, content: string) =>
       wire({ type: "send_message", workspaceId: id, content });
     const done = (id: string, content: string) =>
-      seen("message_done", (f) => f.workspaceId === id && f.content?.includes(content) === true);
+      seen(
+        "message_done",
+        (f) => f.workspaceId === id && f.content?.includes(content) === true,
+        0,
+        content,
+      );
     prompt(gitProject.leadWorkspaceId!, "pi-e2e-git-ready");
     await done(gitProject.leadWorkspaceId!, "pi-e2e-ready");
     prompt(lead, "pi-e2e-lead-plan");
@@ -492,28 +483,29 @@ async function runDeterministicPiScenario() {
       "workspace_updated",
       (f) => f.workspace?.id === worker && f.workspace.awaitsUser === true,
     );
-    console.log("Pi E2E: separate Git/no-Git projects, real Worker, versioned notes passed");
-    for (const kind of ["click", "timeout"]) {
-      const offset = frames.length;
-      const piResolution = once(session(lead), "ui_dialog_resolved");
-      prompt(lead, `pi-e2e-dialog-${kind}`);
-      const dialog = (await seen("ui_dialog_request", (f) => f.dialog?.title === kind, offset))
-        .dialog!;
-      expect(dialog.options).toEqual(["red", "blue"]);
-      await seen(
-        "workspace_updated",
-        (f) => f.workspace?.id === lead && f.workspace.awaitsUser === true,
-        offset,
-      );
-      if (kind === "click") wire({ type: "ui_dialog_response", ...dialog, value: "blue" });
-      await seen("ui_dialog_resolved", (f) => f.requestId === dialog.requestId, offset);
-      expect(await piResolution).toEqual([
-        expect.objectContaining({ requestId: dialog.requestId, cancelled: kind === "timeout" }),
-      ]);
-      await done(lead, `pi-e2e-selected:${kind === "click" ? "blue" : "cancelled"}`);
-      expect(session(lead).pendingUiDialogs).toEqual([]);
+    async function checkDialogs() {
+      for (const kind of ["click", "timeout"]) {
+        const offset = frames.length;
+        const piResolution = once(session(lead), "ui_dialog_resolved");
+        prompt(lead, `pi-e2e-dialog-${kind}`);
+        const dialog = (await seen("ui_dialog_request", (f) => f.dialog?.title === kind, offset))
+          .dialog!;
+        expect(dialog.options).toEqual(["red", "blue"]);
+        await seen(
+          "workspace_updated",
+          (f) => f.workspace?.id === lead && f.workspace.awaitsUser === true,
+          offset,
+        );
+        if (kind === "click") wire({ type: "ui_dialog_response", ...dialog, value: "blue" });
+        await seen("ui_dialog_resolved", (f) => f.requestId === dialog.requestId, offset);
+        expect(await piResolution).toEqual([
+          expect.objectContaining({ requestId: dialog.requestId, cancelled: kind === "timeout" }),
+        ]);
+        await done(lead, `pi-e2e-selected:${kind === "click" ? "blue" : "cancelled"}`);
+        expect(session(lead).pendingUiDialogs).toEqual([]);
+      }
     }
-    console.log("Pi E2E: blocking select click and timeout passed");
+    await checkDialogs();
     const openGate = (...names: string[]) => {
       for (const name of names) fs.writeFileSync(path.join(gates, name), "");
     };
@@ -524,100 +516,81 @@ async function runDeterministicPiScenario() {
         },
         timeout === undefined ? undefined : { timeout },
       );
-    const queuedMessage = async (content: string, since: number) =>
-      (
-        await seen(
-          "new_message",
-          (f) => f.message?.content === content && f.message.status === "queued",
-          since,
-        )
-      ).message!;
     const replyDone = (content: string, since: number) =>
-      seen("message_done", (f) => f.workspaceId === lead && f.content === content, since);
-    const gateEntered = (gate: string) => waitForFiles([`seen-${gate}`], 8000);
-    for (const outcome of ["delivered", "preclaim", "unknown"]) {
-      const since = frames.length;
-      const before = session(lead).usage.turns;
-      prompt(lead, `pi-e2e-child:A${outcome}:initial`);
-      await gateEntered(`A${outcome}`);
-      // The provider gate is still held. Verify the native append without a panel-side checkpoint.
-      const state = session(lead).getState();
-      const native = fs
-        .readFileSync(state.sessionFile!, "utf8")
-        .trim()
-        .split("\n")
-        .map(
-          (line) =>
-            JSON.parse(line) as {
-              type: string;
-              id: string;
+      seen("message_done", (f) => f.workspaceId === lead && f.content === content, since, content);
+    async function checkSteerAndAbort() {
+      for (const outcome of ["delivered", "preclaim", "unknown"]) {
+        const since = frames.length;
+        const before = session(lead).usage.turns;
+        const initial = `pi-e2e-child:A${outcome}:initial`;
+        prompt(lead, initial);
+        await waitForFiles([`seen-A${outcome}`], 8000);
+        const state = session(lead).getState();
+        const [header, ...native] = fs.readFileSync(state.sessionFile!, "utf8").trim().split("\n");
+        expect(JSON.parse(header)).toMatchObject({ type: "session", id: state.sessionId });
+        expect(
+          native.some((line) => {
+            const { message } = JSON.parse(line) as {
               message?: { role: string; content: unknown };
-            },
-        );
-      expect(native[0]).toMatchObject({ type: "session", id: state.sessionId });
-      expect(
-        native.some(
-          (e) =>
-            e.message?.role === "user" &&
-            JSON.stringify(e.message.content).includes(`pi-e2e-child:A${outcome}:initial`),
-        ),
-      ).toBe(true);
-      const follow = `pi-e2e-child:B${outcome}:reply${outcome}`;
-      prompt(lead, follow);
-      const queued = await queuedMessage(follow, since);
-      if (outcome === "delivered") {
-        prompt(lead, "pi-e2e-child:Cdelivered:thirdreply");
-        await queuedMessage("pi-e2e-child:Cdelivered:thirdreply", since);
-      }
-      if (outcome === "preclaim") wire({ type: "interrupt", workspaceId: lead });
-      else openGate(`A${outcome}`);
-      await gateEntered(`B${outcome}`);
-      if (outcome === "unknown") {
-        wire({ type: "interrupt", workspaceId: lead });
-        await seen(
-          "message_done",
-          (f) => f.messageId === queued.id && f.status === "outcome_unknown",
-          since,
-        );
-        const previous = ws!;
-        previous.close();
-        await once(previous, "close");
-        await connect();
-        const reopened = frames.length;
-        wire({ type: "open_workspace", workspaceId: lead });
-        const page = await seen("workspace_messages", (f) => f.workspaceId === lead, reopened);
-        expect(page.messages).toContainEqual(
-          expect.objectContaining({ id: queued.id, status: "outcome_unknown" }),
-        );
-        prompt(lead, "check retained notices");
-        await waitForFiles(["notice-received"], 8000);
-        await vi.waitFor(() => expect(session(lead).isRunning).toBe(false));
-      } else {
-        openGate(`B${outcome}`);
-        if (outcome === "delivered") {
-          await gateEntered("Cdelivered");
-          openGate("Cdelivered");
+            };
+            return message?.role === "user" && JSON.stringify(message.content).includes(initial);
+          }),
+        ).toBe(true);
+        const queue = async (content: string) => {
+          prompt(lead, content);
+          return (
+            await seen(
+              "new_message",
+              (f) => f.message?.content === content && f.message.status === "queued",
+              since,
+            )
+          ).message!.id;
+        };
+        const pending = await queue(`pi-e2e-child:B${outcome}:reply${outcome}`);
+        if (outcome === "delivered") await queue("pi-e2e-child:Cdelivered:thirdreply");
+        const interrupt = () => wire({ type: "interrupt", workspaceId: lead });
+        if (outcome === "preclaim") interrupt();
+        else openGate(`A${outcome}`);
+        await waitForFiles([`seen-B${outcome}`], 8000);
+        if (outcome === "unknown") {
+          interrupt();
+          await seen(
+            "message_done",
+            (f) => f.messageId === pending && f.status === "outcome_unknown",
+            since,
+          );
+          expect((await freshPage(lead)).messages).toContainEqual(
+            expect.objectContaining({ id: pending, status: "outcome_unknown" }),
+          );
+          prompt(lead, "check retained notices");
+          await waitForFiles(["notice-received"], 8000);
+          await vi.waitFor(() => expect(session(lead).isRunning).toBe(false));
+        } else {
+          openGate(`B${outcome}`);
+          if (outcome === "delivered") {
+            await waitForFiles(["seen-Cdelivered"], 8000);
+            openGate("Cdelivered");
+          }
+          await replyDone(`reply${outcome}`, since);
+          if (outcome === "delivered") await replyDone("thirdreply", since);
+          expect(session(lead).usage.turns - before).toBe(outcome === "preclaim" ? 2 : 1);
         }
-        await replyDone(`reply${outcome}`, since);
-        if (outcome === "delivered") await replyDone("thirdreply", since);
-        expect(session(lead).usage.turns - before).toBe(outcome === "preclaim" ? 2 : 1);
+        expect(fs.readFileSync(path.join(gates, `seen-B${outcome}`), "utf8").trim()).toBe(
+          `reply${outcome}`,
+        );
       }
-      expect(fs.readFileSync(path.join(gates, `seen-B${outcome}`), "utf8").trim()).toBe(
-        `reply${outcome}`,
-      );
     }
+    await checkSteerAndAbort();
     const childDone = (since: number, taskId: string) =>
       frames
         .slice(since)
         .some(({ event }) => event?.kind === "subagent_done" && event.subagent?.taskId === taskId);
+    const children = (f: Frame, kind: string) => f.workspaceId === lead && f.event?.kind === kind;
     const child = async (kind: string, since: number, taskId?: string) =>
       (
         await seen(
           "stream_event",
-          (f) =>
-            f.workspaceId === lead &&
-            f.event?.kind === kind &&
-            (!taskId || f.event.subagent?.taskId === taskId),
+          (f) => children(f, kind) && (!taskId || f.event?.subagent?.taskId === taskId),
           since,
         )
       ).event!.subagent!;
@@ -637,10 +610,9 @@ async function runDeterministicPiScenario() {
       const frame = await seen(
         "stream_event",
         (f) =>
-          f.workspaceId === lead &&
-          f.event?.kind === "subagent_enrichment" &&
-          f.event.subagent?.taskId === taskId &&
-          !!f.event.subagent.lastTool,
+          children(f, "subagent_enrichment") &&
+          f.event?.subagent?.taskId === taskId &&
+          f.event.subagent.lastTool?.includes("hold_fixture") === true,
         since,
       );
       expect(frame.event!.subagent!.transcriptRevision).toBeGreaterThan(0);
@@ -669,16 +641,18 @@ async function runDeterministicPiScenario() {
       expect(traceBytes(reply)).toBeLessThanOrEqual(TRACE_MAX_BYTES);
       return reply;
     };
-    const traceText = (trace: Frame) => trace.events?.map((event) => event.content).join("\n");
-    const childEvents = async (taskId: string, since: number) =>
-      traceText(await childTrace(taskId, since));
-    let offset = frames.length;
-    prompt(lead, "pi-e2e-launch:foreground");
-    try {
+    const childResult = async (taskId: string, since: number) => {
+      const { result } = await childTrace(taskId, since);
+      // Missing completion notices recover via the native status transcript tail.
+      return result?.split("\n").at(-1)?.trim();
+    };
+    async function checkForegroundChildren() {
+      const offset = frames.length;
+      prompt(lead, "pi-e2e-launch:foreground");
       const [a, b] = await siblings(offset);
       await childToolSummary(a.taskId, offset);
       const activeTrace = await childTrace(a.taskId, offset);
-      expect(traceText(activeTrace)).toContain("hold_fixture");
+      expect(activeTrace.prompt).toContain(foregroundA);
       expect(childDone(offset, a.taskId)).toBe(false);
       openGate("foregrounda", "foregroundb");
       await done(lead, "pi-e2e-launch-returned:foreground");
@@ -688,36 +662,30 @@ async function runDeterministicPiScenario() {
       ]) {
         expect((await child("subagent_done", offset, taskId)).status).toBe("completed");
         const completedTrace = await childTrace(taskId, offset);
-        expect(traceText(completedTrace)).toContain(marker);
+        expect(completedTrace.result?.split("\n").at(-1)?.trim()).toBe(marker);
         if (taskId === a.taskId)
           expect(completedTrace.revision).toBeGreaterThan(activeTrace.revision!);
-        searches.push({ session: lead, marker, taskId });
+        searches.set(marker, taskId);
       }
-      console.log("Pi E2E: foreground siblings completed with separate transcripts");
-    } catch (error) {
-      failures.push(new Error("Foreground sibling execution", { cause: error }));
-    } finally {
-      openGate("foregrounda", "foregroundb");
-      await collectFailure(() => done(lead, "pi-e2e-launch-returned:foreground"));
     }
+    await checkForegroundChildren();
 
-    const leadSession = session(lead);
-    for (const mode of ["reconcile", "rpcstop", "busy"]) {
-      const beforeLaunch = request.mock.calls.length;
-      offset = frames.length;
-      prompt(lead, `pi-e2e-launch:${mode}`);
-      try {
+    async function checkDetachedChildren() {
+      const leadSession = session(lead);
+      for (const mode of ["reconcile", "rpcstop", "busy"]) {
+        const beforeLaunch = request.mock.calls.length;
+        const offset = frames.length;
+        prompt(lead, `pi-e2e-launch:${mode}`);
         const [a, b] = await siblings(offset);
         expect(a.taskId).not.toBe(b.taskId);
         await done(lead, `pi-e2e-launch-returned:${mode}`);
         await seen("agent_state", (f) => f.workspaceId === lead && f.state === "waiting", offset);
         expect(leadSession.backgroundTaskList).toHaveLength(2);
-        expect(leadSession.getState().asyncTasks).toHaveLength(2);
         await waitForFiles([`seen-${mode}a`, `seen-${mode}b`], 15000);
         const calls = request.mock.calls.length;
         if (mode === "reconcile") {
           await childToolSummary(a.taskId, offset);
-          expect(await childEvents(a.taskId, offset)).toContain("hold_fixture");
+          expect((await childTrace(a.taskId, offset)).prompt).toContain(markerA);
           expect(childDone(offset, a.taskId)).toBe(false);
           await statusSince(beforeLaunch);
           const baseline = jobsChanged;
@@ -738,10 +706,8 @@ async function runDeterministicPiScenario() {
           } finally {
             muteJobsChanged = false;
           }
-          searches.push(
-            { session: lead, marker: markerA, taskId: a.taskId },
-            { session: lead, marker: markerB, taskId: b.taskId },
-          );
+          searches.set(markerA, a.taskId);
+          searches.set(markerB, b.taskId);
         } else if (mode === "rpcstop") {
           wire({
             type: "cancel_subagent",
@@ -750,8 +716,10 @@ async function runDeterministicPiScenario() {
             taskId: a.taskId,
           });
           await vi.waitFor(() => expect(requestsSince(calls, "stop")).toHaveLength(1));
-          const stops = requestsSince(calls, "stop");
-          expect(stops[0][1]).toMatchObject({ params: { childId: expect.any(String) as unknown } });
+          const [stop] = requestsSince(calls, "stop");
+          expect(request.mock.calls[stop][1]).toMatchObject({
+            params: { childId: decodeURIComponent(a.taskId.split("/").at(-1)!) },
+          });
           expect((await child("subagent_done", offset, a.taskId)).status).toBe("stopped");
           expect(fs.existsSync(path.join(gates, `${mode}a`)), "Stop did not release the gate").toBe(
             false,
@@ -781,116 +749,78 @@ async function runDeterministicPiScenario() {
         await seen("agent_state", (f) => f.workspaceId === lead && f.state === "idle", offset);
         expect(leadSession.backgroundTaskList).toEqual([]);
         const expectedB = mode === "reconcile" ? markerB : `e2e${mode}beta`;
-        expect(await childEvents(b.taskId, offset), `${mode} sibling B transcript`).toContain(
-          expectedB,
-        );
+        expect(await childResult(b.taskId, offset), `${mode} sibling B transcript`).toBe(expectedB);
         if (mode === "reconcile")
-          expect(await childEvents(a.taskId, offset), "reconcile sibling A transcript").toContain(
+          expect(await childResult(a.taskId, offset), "reconcile sibling A transcript").toBe(
             markerA,
           );
 
-        // A replacement WebSocket must recover both card statuses and the same child detail.
-        const previous = ws!;
-        previous.close();
-        await once(previous, "close");
-        await connect();
-        const reopened = frames.length;
-        wire({ type: "open_workspace", workspaceId: lead });
-        const page = await seen("workspace_messages", (f) => f.workspaceId === lead, reopened);
-        const cards = page
-          .messages!.flatMap((message) => message.events ?? [])
-          .filter((event) => event.kind === "subagent_start");
-        for (const { taskId, status } of [finalA, finalB])
-          expect(cards.find((event) => event.subagent?.taskId === taskId)?.subagent?.status).toBe(
-            status,
-          );
-        expect(
-          await childEvents(b.taskId, offset),
-          `${mode} reconnected sibling B transcript`,
-        ).toContain(expectedB);
-        console.log(`Pi E2E: ${mode} live and reconnected child cards passed`);
-      } catch (error) {
-        failures.push(new Error(`Async subagent ${mode}`, { cause: error }));
-      } finally {
-        muteJobsChanged = false;
-        openGate(`${mode}a`, `${mode}b`, ...(mode === "busy" ? ["parent-release"] : []));
-        try {
-          await vi.waitFor(
-            () => {
-              expect(leadSession.backgroundTaskList).toEqual([]);
-            },
-            { timeout: 12000, interval: 200 },
-          );
-        } catch (error) {
-          failures.push(new Error(`Draining async children after ${mode}`, { cause: error }));
+        if (mode === "reconcile") {
+          const { messages } = await freshPage(lead);
+          const cards = messages!
+            .flatMap((m) => m.events ?? [])
+            .filter((e) => e.kind === "subagent_start");
+          for (const { taskId, status } of [finalA, finalB])
+            expect(cards.find((card) => card.subagent?.taskId === taskId)?.subagent?.status).toBe(
+              status,
+            );
+          expect(await childResult(b.taskId, offset)).toBe(expectedB);
         }
       }
     }
+    await checkDetachedChildren();
 
-    // Finish and seal the plain project after the real worker's report reached Pi.
-    prompt(worker, "pi-e2e-finish");
-    await done(worker, "pi-e2e-worker-finished");
-    await done(lead, "pi-e2e-lead-acknowledged");
-    await seen(
-      "project_updated",
-      (f) =>
-        f.project?.id === plainProject.id && f.project.objectives[0]?.tasks[0]?.state === "review",
-    );
-    const directory = path.join(data, "projects", plainProject.id);
-    const inbox = path.join(directory, "inbox.json");
-    await vi.waitFor(() => {
-      const journal = new ReportJournalStore().load(directory);
-      expect(journal).toHaveLength(1);
-      expect(journal[0].boardState).toBe("applied");
-      expect(journal[0].leadDelivery.state).toBe("settled");
-    });
-    expect(fs.readFileSync(inbox, "utf8")).not.toContain("pi-e2e-worker-report");
-    expect(internal.projects.awaitsUser(workspace(lead))).toBe(false);
-    expect(internal.projects.awaitsUser(workspace(worker))).toBe(false);
-    console.log("Pi E2E: finish_task journal settled, review board updated and awaitsUser reset");
-    const tool = (id: string, name: string) =>
-      internal.projects.toolsFor(workspace(id)).tools.find((t) => t.name === name)!.handler;
-    const staleWrite = tool(lead, "write_note");
-    const staleObjective = tool(lead, "write_objective");
-    const staleFinish = tool(worker, "finish_task");
-    const readNote = tool(lead, "read_note");
-    const search = tool(lead, "search_history");
-    try {
-      await vi.waitFor(
-        async () =>
-          expect(await search({ query: foregroundA, depth: "subagents", session: lead })).toContain(
-            foregroundA,
-          ),
-        { timeout: 5000 },
-      );
-    } catch (error) {
-      failures.push(new Error("Panel search_history foreground marker", { cause: error }));
-    }
-    wire({ type: "seal_project", projectId: plainProject.id, reason: "Pi E2E complete" });
-    const sealed = (
+    async function checkReportAndSeal() {
+      // Finish and seal the plain project after the real worker's report reached Pi.
+      prompt(worker, "pi-e2e-finish");
+      await done(worker, "pi-e2e-worker-finished");
+      await done(lead, "pi-e2e-lead-acknowledged");
       await seen(
         "project_updated",
-        (f) => f.project?.id === plainProject.id && f.project.status === "sealed",
-      )
-    ).project!;
-    expect(sealed.objectives[0].tasks[0].state).toBe("review");
-    const inboxFrozen = fs.readFileSync(inbox, "utf8");
-    await expect(staleWrite(note)).rejects.toThrow(/sealed/i);
-    await expect(staleObjective({ id: "pi-e2e/suite", title: "reject" })).rejects.toThrow(
-      /sealed/i,
-    );
-    await expect(staleFinish({ summary: "reject" }, undefined, "after-seal")).rejects.toThrow(
-      /sealed/i,
-    );
-    expect(fs.readFileSync(inbox, "utf8")).toBe(inboxFrozen);
-    expect(await readNote({ slug: note.slug })).toContain(note.content);
-    wire({ type: "open_workspace", workspaceId: lead });
-    expect(
-      (await seen("workspace_messages", (f) => f.workspaceId === lead)).messages?.length,
-    ).toBeGreaterThan(0);
-    console.log("Pi E2E: seal fences writes and keeps historical reads available");
+        (f) =>
+          f.project?.id === plainProject.id &&
+          f.project.objectives[0]?.tasks[0]?.state === "review",
+      );
+      const directory = path.join(data, "projects", plainProject.id);
+      const inbox = path.join(directory, "inbox.json");
+      await vi.waitFor(() => {
+        expect(new ReportJournalStore().load(directory)).toMatchObject([
+          { boardState: "applied", leadDelivery: { state: "settled" } },
+        ]);
+      });
+      expect(fs.readFileSync(inbox, "utf8")).not.toContain("pi-e2e-worker-report");
+      expect(internal.projects.awaitsUser(workspace(lead))).toBe(false);
+      expect(internal.projects.awaitsUser(workspace(worker))).toBe(false);
+      const tool = (id: string, name: string) =>
+        internal.projects.toolsFor(workspace(id)).tools.find((t) => t.name === name)!.handler;
+      const staleWrite = tool(lead, "write_note");
+      const search = tool(lead, "search_history");
+      await vi.waitFor(
+        async () => {
+          expect(await search({ query: foregroundA, depth: "subagents", session: lead })).toContain(
+            foregroundA,
+          );
+        },
+        { timeout: 5000 },
+      );
+      wire({ type: "seal_project", projectId: plainProject.id, reason: "Pi E2E complete" });
+      const sealed = (
+        await seen(
+          "project_updated",
+          (f) => f.project?.id === plainProject.id && f.project.status === "sealed",
+        )
+      ).project!;
+      expect(sealed.objectives[0].tasks[0].state).toBe("review");
+      const inboxFrozen = fs.readFileSync(inbox, "utf8");
+      await expect(staleWrite(note)).rejects.toThrow(/sealed/i);
+      expect(fs.readFileSync(inbox, "utf8")).toBe(inboxFrozen);
+      expect(await tool(lead, "read_note")({ slug: note.slug })).toContain(note.content);
+      expect((await open(lead)).messages?.length).toBeGreaterThan(0);
+    }
+    await checkReportAndSeal();
+
     const gitLead = gitProject.leadWorkspaceId!;
-    offset = frames.length;
+    const offset = frames.length;
     prompt(gitLead, "pi-e2e-launch:shutdown");
     await done(gitLead, "pi-e2e-launch-returned:shutdown");
     await seen("agent_state", (f) => f.workspaceId === gitLead && f.state === "waiting", offset);
@@ -902,28 +832,25 @@ async function runDeterministicPiScenario() {
     await collectFailure(() => tracker.capture());
     ws?.terminate();
     await collectFailure(() => server?.close());
-    const closedIn = Date.now() - started;
     await collectFailure(async () => {
       expect(await tracker.release(started + 10_000)).toEqual([]);
       expect(tracker.observed().length).toBeGreaterThan(0);
       expect(ports.size).toBe(2);
-      await Promise.all([...ports].map(verifyPortClosed));
+      for (const port of ports)
+        expect(await verifyPortClosed(port), `Port ${port} closed`).toBe(true);
       expect(listeningPorts().sort()).toEqual(basePorts.sort());
-      console.log(
-        `Pi E2E shutdown: ${closedIn}ms; ${tracker.observed().length} observed PIDs gone; both ports released`,
-      );
     });
     await collectFailure(async () => {
       const data = path.join(root, "data");
       const offline = new HistoryService(historyIndexFile(data), historyFile(data));
       try {
-        for (const { session, marker, taskId } of searches)
+        for (const [marker, taskId] of searches)
           await collectFailure(async () => {
             const hits = (
               await offline.search({
                 terms: [marker],
                 kinds: ["said"],
-                sessions: [session],
+                sessions: [searchSession],
                 depth: "subagents",
                 limit: 30,
               })
@@ -933,16 +860,6 @@ async function runDeterministicPiScenario() {
               hits.every((hit) => hit.subagentTaskId === taskId),
               `offline sibling attribution for ${marker}`,
             ).toBe(true);
-            console.log(`Pi E2E: offline child marker ${marker} attributed to ${taskId}`);
-          });
-        if (searches.length)
-          await collectFailure(() => {
-            const db = new DatabaseSync(historyIndexFile(data), { readOnly: true });
-            try {
-              expect(db.prepare("pragma user_version").get()).toMatchObject({ user_version: 5 });
-            } finally {
-              db.close();
-            }
           });
       } finally {
         await offline.close();

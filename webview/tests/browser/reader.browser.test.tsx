@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import type {} from "@vitest/browser-playwright";
 import { afterEach, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
@@ -13,6 +13,7 @@ import { WINDOW_OVERSCAN } from "../../src/viewport/transcriptWindow";
 import { FakeSocket, initFrame } from "../fakeSocket";
 import {
   box,
+  cleanupSocketApp,
   contentsRange,
   emulateMotion,
   emulateTouch,
@@ -54,17 +55,23 @@ const bottom = (scroll: HTMLElement) => expect.poll(() => scrollGap(scroll)).toB
 const fakeTimeouts = () => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 const advance = (ms: number) => void act(() => vi.advanceTimersByTime(ms));
 
-function connect(sock: FakeSocket, workspaces: Workspace[]) {
+function reconnect(sock: FakeSocket, workspaces: Workspace[]) {
+  fakeTimeouts();
+  act(() => sock.drop());
+  advance(2000);
+  vi.useRealTimers();
+  const fresh = FakeSocket.instances.at(-1)!;
+  expect(fresh).not.toBe(sock);
   act(() => {
-    sock.open();
-    sock.receive(initFrame(workspaces));
+    fresh.open();
+    fresh.receive(initFrame(workspaces));
   });
+  return fresh;
 }
 
 async function boot(width: number, theme: string, workspaces = [chat]) {
   await themedViewport(width, 844, theme);
-  const { sock, view } = mountSocketApp();
-  connect(sock, workspaces);
+  const { sock, view } = mountSocketApp(undefined, initFrame(workspaces));
   await document.fonts.ready;
   return { scroll: get(".messages"), sock, view, ...socketReceiver(sock, chat.id) };
 }
@@ -82,21 +89,18 @@ function expectVisibleRow(scroll: HTMLElement, id: string) {
 }
 
 afterEach(async () => {
-  cleanup();
+  cleanupSocketApp();
   document.getSelection()?.removeAllRanges();
-  delete document.documentElement.dataset.theme;
-  localStorage.clear();
-  FakeSocket.instances = [];
   vi.useRealTimers();
-  vi.restoreAllMocks();
-  vi.unstubAllGlobals();
   await emulateMotion();
 });
 
-it.each([
+const readerViewports = [
   { width: 1280, theme: "light" },
   { width: 390, theme: "dark" },
-])(
+];
+
+it.each(readerViewports)(
   "keeps the same reader through paging, detail, eviction and reconnect ($width)",
   async ({ width, theme }) => {
     const { scroll, sock, receive, historyPage } = await boot(width, theme, [chat, other]);
@@ -190,7 +194,7 @@ it.each([
     const anchored = y(anchor);
     const steps = () => get<HTMLButtonElement>("#msg-m160 .step-header button");
     fireEvent.click(steps());
-    expect(sock.frames().filter(({ type }) => type === "load_message_details")).toEqual([
+    expect(sock.frames("load_message_details")).toEqual([
       expect.objectContaining({ messageId: "m160", workspaceId: chat.id }),
     ]);
     const content = "**Bash**\n```bash\n" + "echo sample\n".repeat(50) + "```";
@@ -255,13 +259,7 @@ it.each([
     fireEvent.change(input, { target: { value: "half a thought" } });
     input.setSelectionRange(4, 4);
 
-    fakeTimeouts();
-    act(() => sock.drop());
-    advance(2000);
-    vi.useRealTimers();
-    const fresh = FakeSocket.instances.at(-1)!;
-    expect(fresh).not.toBe(sock);
-    connect(fresh, [chat, other]);
+    const fresh = reconnect(sock, [chat, other]);
     await serve(fresh);
     expect(row(anchor).textContent).toContain("Reply 162");
     hold(anchor, anchored);
@@ -283,10 +281,7 @@ it.each([
   },
 );
 
-it.each([
-  { width: 1280, theme: "light" },
-  { width: 390, theme: "dark" },
-])(
+it.each(readerViewports)(
   "scrolls past both ends of a windowed tall reply without a jump ($width)",
   async ({ width, theme }) => {
     const { scroll, sock, historyPage } = await boot(width, theme, [chat, other]);
@@ -406,13 +401,7 @@ it("retries the cursor for a missing reader anchor after reconnect without follo
   show(sock);
   expect(row("m10")).toBeNull();
   expect(requests(sock)).toHaveLength(1);
-  fakeTimeouts();
-  act(() => sock.drop());
-  advance(2000);
-  vi.useRealTimers();
-  const next = FakeSocket.instances.at(-1)!;
-  expect(next).not.toBe(sock);
-  connect(next, [chat]);
+  const next = reconnect(sock, [chat]);
   await expect.poll(() => requests(next).length).toBe(1);
   show(next);
   expect(requests(next)).toHaveLength(1);

@@ -30,20 +30,16 @@ export function inventory(root: string, scope: "repo" | "outside-instance" | "pr
   const strict = scope === "preflight";
   const entries = fs.readdirSync(root, { recursive: true, withFileTypes: true });
   const paths = entries.map(({ parentPath, name }) => join(parentPath, name)).sort();
-  const result = [];
-  for (const path of [root, ...paths]) {
-    const name = relative(root, path);
-    if (scope === "outside-instance" && name.split(sep)[0] === ".yaat") continue;
-    const stat = fs.lstatSync(path, { bigint: true });
+  return [root, ...paths].flatMap((file) => {
+    const name = relative(root, file);
+    if (scope === "outside-instance" && name.split(sep)[0] === ".yaat") return [];
+    const stat = fs.lstatSync(file, { bigint: true });
     const { mode, ino, uid, mtimeNs, ctimeNs } = stat;
-    let data: string | Buffer | null = null;
-    if (stat.isFile()) {
-      const bytes = fs.readFileSync(path);
-      data = strict ? bytes : createHash("sha256").update(bytes).digest("hex");
-    } else if (stat.isSymbolicLink()) data = fs.readlinkSync(path);
-    result.push(strict ? [name, mode, data, ino, uid, mtimeNs, ctimeNs] : [name, mode, data]);
-  }
-  return result;
+    const bytes = stat.isFile() ? fs.readFileSync(file) : null;
+    const data = bytes && !strict ? createHash("sha256").update(bytes).digest("hex") : bytes;
+    const value = stat.isSymbolicLink() ? fs.readlinkSync(file) : data;
+    return [strict ? [name, mode, value, ino, uid, mtimeNs, ctimeNs] : [name, mode, value]];
+  });
 }
 
 export const modeOf = (path: string) => fs.lstatSync(path).mode & 0o777;

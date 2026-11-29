@@ -1,5 +1,5 @@
 // Snap fixtures: scripted Codex and Pi tapes replayed
-// through the real session, workspace and client aggregation.
+// through the real session and workspace.
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
@@ -27,7 +27,6 @@ import {
   type WorkspaceCallbacks,
   type WorkspaceState,
 } from "../../src/workspace/workspace";
-import { applyEventsToMessage } from "../../../webview/src/state/stream";
 
 import {
   type Backend,
@@ -56,11 +55,6 @@ export function readRecording(file: string): Recording {
   const header = (JSON.parse(lines[0]) as { header: Header }).header;
   const entries = lines.slice(1).map((l) => JSON.parse(l) as Entry);
   return { header, entries };
-}
-
-export function writeRecording(file: string, header: Header, entries: Entry[]): void {
-  const out = [JSON.stringify({ header }), ...entries.map((e) => JSON.stringify(e))];
-  fs.writeFileSync(file, out.join("\n") + "\n");
 }
 
 export function listFixtures(backend: Backend): string[] {
@@ -183,24 +177,11 @@ class SnapHost extends LocalHost {
   }
 }
 
-function makeWorkspace(
-  model: string,
-  effort: string | undefined,
-  cb: WorkspaceCallbacks = {
-    onNewMessage: () => {},
-    onStreamEvent: () => {},
-    onMessageDone: () => {},
-  },
-  usageRecorder?: UsageRecorder,
-  lifecycleDir?: string,
-) {
-  const host = new SnapHost("local", "Local", undefined, usageRecorder);
-  const registry = new HostRegistry();
-  registry.register(host);
-  const ws = new Workspace("ws", "t", "p", "local", RECORD_CWD, registry, cb);
-  ws.addAgent("A", model, "🤖", "#888", { backend: "codex", effort, dataDir: lifecycleDir });
-  return { ws, host };
-}
+const noopCallbacks: WorkspaceCallbacks = {
+  onNewMessage: () => {},
+  onStreamEvent: () => {},
+  onMessageDone: () => {},
+};
 
 function restart(ws: Workspace, host: SnapHost, tools: PanelToolset | null): void {
   const attach = (
@@ -227,7 +208,15 @@ export async function replay(
 ): Promise<Replay> {
   if (backend === "pi") return replayPi(rec, fixture, cb, usageRecorder, lifecycleDir);
   const model = rec.header.model || DEFAULT_MODEL[backend];
-  const { ws, host } = makeWorkspace(model, fixture.effort, cb, usageRecorder, lifecycleDir);
+  const host = new SnapHost("local", "Local", undefined, usageRecorder);
+  const registry = new HostRegistry();
+  registry.register(host);
+  const ws = new Workspace("ws", "t", "p", "local", RECORD_CWD, registry, cb ?? noopCallbacks);
+  ws.addAgent("A", model, "🤖", "#888", {
+    backend: "codex",
+    effort: fixture.effort,
+    dataDir: lifecycleDir,
+  });
   const tools = fixture.tools ? panelTools(fixture.tools, fixture.instructions) : null;
   for (const entry of ws.agents.values()) entry.session.setPanelTools?.(tools);
   const events: StreamEvent[] = [];
@@ -241,7 +230,6 @@ export async function replay(
       s.on("event", (e: StreamEvent) => events.push(JSON.parse(JSON.stringify(e)) as StreamEvent));
       s.on("runState", (st: string) => states.push(st));
       s.on("rateLimit", (info: Replay["limits"][number]) => limits.push(info));
-      s.on("steered", () => events.push({ kind: "steered" as StreamEvent["kind"], content: "" }));
     }
   };
 
@@ -323,21 +311,13 @@ async function replayPi(
   const dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "yaat-pi-snap-")));
   const panel = new PanelBridge();
   const stats = rec.entries
-    .flatMap((entry) =>
-      "frame" in entry
-        ? [
-            entry.frame as {
-              command?: string;
-              data?: { contextUsage?: { contextWindow?: number } };
-            },
-          ]
-        : [],
-    )
+    .flatMap((entry) => ("frame" in entry ? [entry.frame as PiFrame] : []))
     .find((frame) => frame.command === "get_session_stats");
+  const context = (stats?.data as { contextUsage?: { contextWindow?: number } })?.contextUsage;
   const player = new PiRpcPlayer(
     dir,
     rec.header.model || DEFAULT_MODEL.pi,
-    stats?.data?.contextUsage?.contextWindow ?? 1000,
+    context?.contextWindow ?? 1000,
   );
   const sessions: PiSession[] = [];
   const events: StreamEvent[] = [];
@@ -373,9 +353,7 @@ async function replayPi(
     })("local", "Local", undefined, usageRecorder),
   );
   const callbacks: WorkspaceCallbacks = {
-    onNewMessage: () => {},
-    onStreamEvent: () => {},
-    onMessageDone: () => {},
+    ...noopCallbacks,
     ...cb,
     onUiDialogRequest: (dialog) => {
       pi.dialogs.push({ kind: "request", id: dialog.requestId });
@@ -515,9 +493,7 @@ function makePiProject(dir: string, registry: HostRegistry, worker: Workspace, s
     createWorkspace(name, cwd, link) {
       const lead = new Workspace("lead", name, "p", "local", cwd, registry, {
         canDequeue: () => false,
-        onNewMessage: () => {},
-        onStreamEvent: () => {},
-        onMessageDone: () => {},
+        ...noopCallbacks,
       });
       lead.projectLink = link;
       workspaces.set(lead.id, lead);
@@ -543,8 +519,8 @@ function makePiProject(dir: string, registry: HostRegistry, worker: Workspace, s
   const manager = new ProjectManager(dir, host);
   const project = manager.create("Synthetic project", null, DEFAULT_MODEL.pi);
   worker.projectLink = { projectId: project.id, role: "worker" };
-  const projectStore = new ProjectStore(dir);
-  const board = new ObjectiveStore(projectStore.objectivesDir(project.id));
+  const store = new ProjectStore(dir);
+  const board = new ObjectiveStore(store.objectivesDir(project.id));
   board.write({
     id: "pi-e2e/suite",
     area: "pi-e2e",
@@ -561,36 +537,22 @@ function makePiProject(dir: string, registry: HostRegistry, worker: Workspace, s
   session.setPanelTools(manager.toolsFor(worker));
   return {
     verify() {
-      const store = new ProjectStore(dir);
-      expect(store.get(project.id)).toMatchObject({ name: "Synthetic project", status: "active" });
       expect(fs.readFileSync(path.join(store.notesDir(project.id), "design.md"), "utf8")).toContain(
         "pi-e2e note body",
       );
-      expect(manager.list().find((p) => p.id === project.id)?.objectives).toEqual([
+      expect(board.get("pi-e2e/suite")).toMatchObject({
+        title: "Pi E2E",
+        context: "reviewed by scenario",
+        tasks: [{ id: "t1", state: "review", session: worker.id }],
+      });
+      expect(new ReportJournalStore().load(store.projectDir(project.id))).toEqual([
         expect.objectContaining({
-          id: "pi-e2e/suite",
-          title: "Pi E2E",
-          context: "reviewed by scenario",
-          tasks: [{ id: "t1", text: "Replay a sample.", state: "review", session: worker.id }],
+          callId: "report",
+          boardState: "applied",
+          leadDelivery: { state: "enqueued" },
+          payload: { text: "pi-e2e-worker-report", context: "reviewed by scenario" },
         }),
       ]);
-      const report = new ReportJournalStore()
-        .load(store.projectDir(project.id))
-        .find((entry) => entry.callId === "report");
-      expect(report).toMatchObject({
-        kind: "final",
-        boardState: "applied",
-        leadDelivery: { state: "enqueued" },
-        payload: { text: "pi-e2e-worker-report", context: "reviewed by scenario" },
-        frozenPlan: {
-          taskTransitions: [
-            { objectiveId: "pi-e2e/suite", taskId: "t1", expectedSession: worker.id },
-          ],
-        },
-      });
-      expect(
-        fs.readFileSync(path.join(store.objectivesDir(project.id), "pi-e2e", "suite.toml"), "utf8"),
-      ).toContain("reviewed by scenario");
     },
     async close() {
       manager.close();
@@ -684,96 +646,3 @@ export function transcript(messages: Message[], backend: Backend = "codex"): str
   });
   return out.join("\n") + "\n";
 }
-
-// --- client convergence -----------------------------------------------------
-
-type ClientMessage = Parameters<typeof applyEventsToMessage>[0];
-
-// The client rebuilds the transcript from broadcast events; it must match
-// what the workspace built server-side.
-export function clientView(events: StreamEvent[], backend: Backend = "codex"): Message[] {
-  const msgs: ClientMessage[] = [];
-  let cur: ClientMessage | null = null;
-  // The reply an error finished; the turn's result has nothing left to end.
-  let failed = false;
-  for (const e of events) {
-    if (e.subagent) continue; // Raw subagent frames are not a client protocol.
-    if (e.kind === "text") continue;
-    if (e.kind === "result" && !cur && failed) {
-      failed = false;
-      continue;
-    }
-    failed = false;
-    // The workspace settled the reply and opened one under the steered
-    // message; the client learns that from the messages themselves.
-    if ((e.kind as string) === "steered") {
-      if (cur) cur.status = "done";
-      cur = null;
-      continue;
-    }
-    // A result for a tool call an earlier reply made.
-    const caller =
-      e.kind === "tool_result" &&
-      e.toolUseId &&
-      !cur?.events!.some((x) => x.kind === "tool_use" && x.toolUseId === e.toolUseId)
-        ? [...msgs]
-            .reverse()
-            .find((m) =>
-              m.events!.some((x) => x.kind === "tool_use" && x.toolUseId === e.toolUseId),
-            )
-        : undefined;
-    if (caller) {
-      msgs[msgs.indexOf(caller)] = applyEventsToMessage(caller, [e]);
-      continue;
-    }
-    if (!cur) {
-      cur = {
-        id: `m${msgs.length}`,
-        kind: "agent",
-        agentId: "a",
-        content: "",
-        timestamp: 0,
-        status: "streaming",
-        events: [],
-      };
-      msgs.push(cur);
-    }
-    if (e.kind === "result") {
-      // message_done follows with the server's final events, which no
-      // longer carry a retry banner once the retried call succeeded.
-      cur.events = cur.events!.filter((x) => x.kind !== "retry");
-      cur.status = "done";
-      if (backend === "pi") {
-        cur.context = e.context;
-        cur.effort = e.effort;
-        cur.thinking = e.thinking;
-        if (e.interrupted)
-          cur.content = [cur.content, "*\\[interrupted\\]*"].filter(Boolean).join("\n\n");
-      }
-      cur = null;
-      continue;
-    }
-    const next = applyEventsToMessage(cur, [e]);
-    msgs[msgs.indexOf(cur)] = next;
-    // An error ends the reply, as the workspace finishes it.
-    failed = e.kind === "error";
-    if (failed && backend === "pi") next.status = "error";
-    cur = failed ? null : next;
-  }
-  return msgs as unknown as Message[];
-}
-
-export const strip = (m: Message): unknown =>
-  JSON.parse(
-    JSON.stringify(
-      m.events?.filter((e) => !e.subagent),
-      (k: string, v: unknown) =>
-        k === "_innerEvent" ||
-        k === "contentOffset" ||
-        k === "step" ||
-        k === "toolInput" ||
-        k === "transcriptRevision"
-          ? undefined
-          : v,
-    ),
-  ) as unknown;

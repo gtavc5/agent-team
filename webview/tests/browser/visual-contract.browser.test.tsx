@@ -1,4 +1,4 @@
-import { cleanup, render } from "@testing-library/react";
+import { render } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { page, userEvent, type Locator } from "vitest/browser";
 import type {} from "@vitest/browser-playwright";
@@ -12,6 +12,7 @@ import { FakeSocket, initFrame } from "../fakeSocket";
 import {
   box,
   centerY,
+  cleanupSocketApp,
   emulateMotion,
   emulateTouch,
   get,
@@ -38,19 +39,24 @@ const trigger = () => page.getByRole("button", { name: "Stop running agents (2)"
 const stopMenu = () => page.getByRole("group", { name: "Stop running turns" });
 const no = () => {};
 
-function bootComposer() {
+function bootComposer(room = session, row = reply) {
   stubHealth();
-  const { sock } = mountSocketApp(session.id, initFrame([session]));
-  socketReceiver(sock).historyPage(session.id, [reply]);
+  const { sock } = mountSocketApp(room.id, initFrame([room]));
+  socketReceiver(sock).historyPage(room.id, [row]);
   return sock;
 }
 
+const queuedDraft = (id: string) =>
+  message(id, {
+    kind: "user",
+    agentId: null,
+    content: "Restore this draft",
+    status: "queued",
+    queuedFor: alpha.id,
+  });
+
 afterEach(async () => {
-  cleanup();
-  vi.unstubAllGlobals();
-  FakeSocket.instances = [];
-  localStorage.clear();
-  delete document.documentElement.dataset.theme;
+  cleanupSocketApp();
   await emulateTouch(false);
   await emulateMotion();
 });
@@ -95,11 +101,12 @@ function expectHittable(element: Element, minimum = 1) {
   }
 }
 
+function bounds(el: Element) {
+  const { x, y, width, height } = box(el);
+  return { x, y, width, height };
+}
+
 function composerGeometry() {
-  const bounds = (el: Element) => {
-    const { x, y, width, height } = box(el);
-    return { x, y, width, height };
-  };
   return {
     document: [document.documentElement.scrollWidth, document.documentElement.scrollHeight],
     transcript: bounds(get(".messages")),
@@ -122,7 +129,7 @@ async function expectMenuReachable() {
 }
 
 function interruptions(sock: FakeSocket) {
-  return sock.frames().filter(({ type }) => type === "interrupt");
+  return sock.frames("interrupt");
 }
 
 async function narrowStop() {
@@ -297,21 +304,15 @@ async function quoteAlignment(theme: (typeof themes)[number]) {
 }
 
 async function queuedConflictGeometry() {
-  stubHealth();
-  const queued = message("queued-visual", {
-    kind: "user",
-    agentId: null,
-    content: "Restore this draft",
-    status: "queued",
-    queuedFor: alpha.id,
-  });
+  await emulateMotion("no-preference");
+  const queued = queuedDraft("queued-visual");
   const queuedSession = workspace("queued-visual-session", {
     name: "Queued restore",
     agents: [alpha],
   });
-  const { sock } = mountSocketApp(queuedSession.id, initFrame([queuedSession]));
-  socketReceiver(sock).historyPage(queuedSession.id, [queued]);
-  await page.elementLocator(get(".chat-input")).fill("Current composer draft");
+  const sock = bootComposer(queuedSession, queued);
+  const input = page.elementLocator(get(".chat-input"));
+  await input.fill("Current composer draft");
   const row = get(`#msg-${queued.id}`);
   const badge = get(".queued-badge", row);
   const header = get(".message-header", row);
@@ -319,27 +320,20 @@ async function queuedConflictGeometry() {
   const time = get(".message-time", row);
   const confirmElement = get(".queued-confirm-action", row);
   const removeElement = get(".queued-cancel:not(.queued-confirm-action)", row);
-  const rect = (element: Element) => {
-    const { x, y, width, height } = box(element);
-    return { x, y, width, height };
-  };
   const geometry = () => ({
-    badge: rect(badge),
-    header: rect(header),
-    time: rect(time),
+    badge: bounds(badge),
+    header: bounds(header),
+    time: bounds(time),
     confirmWidth: box(confirmElement).width,
   });
   const expectExpanded = (rest: ReturnType<typeof geometry>) => {
-    const expanded = geometry();
-    expect(expanded.confirmWidth).toBe(18);
-    expect(expanded.badge.width).toBeCloseTo(rest.badge.width + 18);
-    expect(expanded.badge.x).toBe(rest.badge.x);
-    expect(expanded.badge.y).toBe(rest.badge.y);
-    expect(expanded.badge.height).toBe(rest.badge.height);
-    expect(expanded.header).toEqual(rest.header);
-    expect(expanded.time.x).toBeCloseTo(rest.time.x + 18);
-    expect(expanded.time.y).toBe(rest.time.y);
-    expect(expanded.time.height).toBe(rest.time.height);
+    const { badge, header, time, confirmWidth } = geometry();
+    expect(confirmWidth).toBe(18);
+    expect(badge.width).toBeCloseTo(rest.badge.width + 18);
+    expect({ ...badge, width: rest.badge.width }).toEqual(rest.badge);
+    expect(header).toEqual(rest.header);
+    expect(time.x).toBeCloseTo(rest.time.x + 18);
+    expect([time.y, time.height]).toEqual([rest.time.y, rest.time.height]);
   };
   const rest = geometry();
   // Element boxes prove that no invisible 18px action slot remains at rest.
@@ -375,20 +369,19 @@ async function queuedConflictGeometry() {
   expectVisibleFocus(confirm.element());
   expectLegible(label);
   expectLegible(confirm.element());
-  await userEvent.keyboard("{Escape}");
-  await expect.element(remove).toBeVisible();
-  await expect.poll(() => box(confirmElement).width).toBe(0);
-  expect(geometry()).toEqual(rest);
-  expectVisibleFocus(remove.element());
+  const escapeConflict = async (animated = true) => {
+    await userEvent.keyboard("{Escape}");
+    await expect.element(remove).toBeVisible();
+    if (animated) await expect.poll(() => box(confirmElement).width).toBe(0);
+    expect(geometry()).toEqual(rest);
+    expectVisibleFocus(remove.element());
+  };
+  await escapeConflict();
   await userEvent.keyboard("{Enter}");
   await expect.element(confirm).toBeVisible();
   await expect.poll(() => box(confirmElement).width).toBe(18);
-  await page.elementLocator(get(".chat-input")).click();
-  await userEvent.keyboard("{Escape}");
-  await expect.element(remove).toBeVisible();
-  await expect.poll(() => box(confirmElement).width).toBe(0);
-  expect(geometry()).toEqual(rest);
-  expectVisibleFocus(remove.element());
+  await input.click();
+  await escapeConflict();
 
   await emulateMotion("reduce");
   expect(matchMedia("(prefers-reduced-motion: reduce)").matches).toBe(true);
@@ -398,34 +391,24 @@ async function queuedConflictGeometry() {
   expect(getComputedStyle(confirmElement).transitionDuration).toBe("0s");
   expect(badge.getAnimations({ subtree: true })).toHaveLength(0);
   expectExpanded(rest);
-  await userEvent.keyboard("{Escape}");
-  await expect.element(remove).toBeVisible();
-  expect(geometry()).toEqual(rest);
-  expectVisibleFocus(remove.element());
+  await escapeConflict(false);
   expect(transitionProperties).toEqual([]);
-  expect(sock.frames().filter(({ type }) => type === "cancel_queued")).toEqual([]);
+  expect(sock.frames("cancel_queued")).toEqual([]);
 }
 
 async function queuedNarrowConflictGeometry() {
-  const queued = message("queued-narrow-visual", {
-    kind: "user",
-    agentId: null,
-    content: "Restore this draft",
-    status: "queued",
-    queuedFor: alpha.id,
-  });
-  const view = (name: string) => (
+  const queued = queuedDraft("queued-narrow-visual");
+  render(
     <div className="messages" style={{ width: 280 }}>
       <MessageItem
         msg={queued}
         agents={[alpha]}
-        user={{ name, avatar: "" }}
+        user={{ name: "WWWWWWWW", avatar: "" }}
         composerHasDraft={() => true}
         onCancelQueued={() => {}}
       />
-    </div>
+    </div>,
   );
-  const mounted = render(view("W"));
   await document.fonts.ready;
   const row = get(`#msg-${queued.id}`);
   const header = get(".message-header", row);
@@ -440,26 +423,12 @@ async function queuedNarrowConflictGeometry() {
     timeX: box(time).x,
     timeY: box(time).y,
   });
-  const singleLineHeaderHeight = box(header).height;
-  const style = getComputedStyle(author);
-  const canvas = document.createElement("canvas").getContext("2d")!;
-  canvas.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
-  const gaps = 2 * parseFloat(getComputedStyle(header).columnGap);
-  const available = box(header).width - box(badge).width - box(time).width - gaps;
-  const glyphWidth = canvas.measureText("W").width;
-  let count = Math.max(1, Math.floor((available - 8) / glyphWidth));
-  let rest = rect();
-  let spare = 0;
-  for (let attempt = 0; attempt < 12; attempt++) {
-    mounted.rerender(view("W".repeat(count)));
-    rest = rect();
-    spare = box(header).width - box(author).width - box(badge).width - box(time).width - gaps;
-    if (rest.header === singleLineHeaderHeight && spare >= 1 && spare <= 17) break;
-    count = Math.max(1, count + (rest.header !== singleLineHeaderHeight || spare < 1 ? -1 : 1));
-  }
-  expect(spare).toBeGreaterThanOrEqual(1);
-  expect(spare).toBeLessThanOrEqual(17);
-  expect(rest.header).toBe(singleLineHeaderHeight);
+  // An asymmetric split makes the two deltas distinct on every platform's fonts.
+  const spare = 5;
+  header.style.width = "max-content";
+  header.style.width = `${box(header).width + spare}px`;
+  const rest = rect();
+  expect(author.scrollWidth).toBe(author.clientWidth);
 
   (remove.element() as HTMLElement).focus();
   await userEvent.keyboard("{Enter}");
@@ -471,11 +440,10 @@ async function queuedNarrowConflictGeometry() {
   const expanded = rect();
   expect(expanded.header).toBe(rest.header);
   expect(expanded.timeY).toBe(rest.timeY);
-  // The 18px slot first consumes the deliberate 1–17px spare width; the
-  // author truncates for the remainder instead of wrapping the timestamp.
+  // The timestamp takes the spare width; the author gives up the rest of the slot.
   expect(expanded.timeX).toBeCloseTo(rest.timeX + spare);
-  expect(expanded.badgeX).toBeCloseTo(rest.badgeX - spare);
-  expect(expanded.authorWidth).toBeCloseTo(rest.authorWidth - spare);
+  expect(expanded.badgeX).toBeCloseTo(rest.badgeX - (18 - spare));
+  expect(expanded.authorWidth).toBeCloseTo(rest.authorWidth - (18 - spare));
   expect(author.scrollWidth).toBeGreaterThan(author.clientWidth);
 }
 
@@ -639,6 +607,7 @@ async function disabledPin() {
 }
 
 async function sidebarRevealGeometry() {
+  await emulateMotion("no-preference");
   stubHealth();
   render(
     <div className="sidebar sidebar-open" style={{ width: 280, height: "100dvh" }}>
@@ -695,19 +664,17 @@ async function sidebarRevealGeometry() {
       ),
     );
   };
-  const expectClosed = (element: HTMLElement) => {
-    expect(box(element).height, element.className).toBe(0);
-    expect(element.getAttribute("aria-hidden")).toBe("true");
-    expect(element.hasAttribute("inert")).toBe(true);
+  const disclosures = [strip, resources, details];
+  const expectDisclosure = (open: boolean, ...elements: HTMLElement[]) => {
+    for (const element of elements) {
+      const height = expect(box(element).height, element.className);
+      if (open) height.toBeGreaterThan(0);
+      else height.toBe(0);
+      expect(element.getAttribute("aria-hidden")).toBe(String(!open));
+      expect(element.hasAttribute("inert")).toBe(!open);
+    }
   };
-  const expectOpen = (element: HTMLElement) => {
-    expect(box(element).height).toBeGreaterThan(0);
-    expect(element.getAttribute("aria-hidden")).toBe("false");
-    expect(element.hasAttribute("inert")).toBe(false);
-  };
-  expectClosed(strip);
-  expectClosed(resources);
-  expectClosed(details);
+  expectDisclosure(false, ...disclosures);
   expect(getComputedStyle(quotaPanel).scrollbarGutter).toBe("stable");
   const quotaWidth = quotaPanel.clientWidth;
   (debug.element() as HTMLElement).focus();
@@ -716,14 +683,13 @@ async function sidebarRevealGeometry() {
 
   await debug.click();
   await settle(strip, resources);
-  expectOpen(strip);
-  expectOpen(resources);
+  expectDisclosure(true, strip, resources);
   await expect.element(capture).toBeVisible();
   expect(gridTransitionTargets).toContain(strip);
   expect(gridTransitionTargets).toContain(resources);
   await quota.click();
   await settle(details);
-  expectOpen(details);
+  expectDisclosure(true, details);
   await expect.element(detailText).toBeVisible();
   expect(gridTransitionTargets).toContain(details);
   expectLegible(get(".quota-details-content"));
@@ -732,10 +698,8 @@ async function sidebarRevealGeometry() {
 
   await debug.click();
   await quota.click();
-  await settle(strip, resources, details);
-  expectClosed(strip);
-  expectClosed(resources);
-  expectClosed(details);
+  await settle(...disclosures);
+  expectDisclosure(false, ...disclosures);
   await expect.element(capture).not.toBeInTheDocument();
   expect(getComputedStyle(details).opacity).toBe("0");
   (debug.element() as HTMLElement).focus();
@@ -752,18 +716,14 @@ async function sidebarRevealGeometry() {
   await debug.click();
   await quota.click();
   await nextPaint();
-  expectOpen(strip);
-  expectOpen(resources);
-  expectOpen(details);
-  for (const element of [strip, resources, details]) {
+  expectDisclosure(true, ...disclosures);
+  for (const element of disclosures) {
     expect(getComputedStyle(element).transitionDuration).toBe("0s");
     expect(element.getAnimations()).toHaveLength(0);
   }
   await debug.click();
   await quota.click();
-  expectClosed(strip);
-  expectClosed(resources);
-  expectClosed(details);
+  expectDisclosure(false, ...disclosures);
   expect(transitionProperties).toEqual([]);
   expect(gridTransitionTargets.size).toBe(0);
 }
@@ -792,7 +752,7 @@ async function reducedMotion() {
       .getAnimations({ subtree: true })
       .some((animation) => animation.effect?.getTiming().iterations === Infinity),
   ).toBe(true);
-  const resting = box(disclosure.element());
+  const resting = bounds(disclosure.element());
   await emulateMotion("reduce");
   expect(matchMedia("(prefers-reduced-motion: reduce)").matches).toBe(true);
   await expect.element(status).toBeVisible();
@@ -806,12 +766,7 @@ async function reducedMotion() {
   const expanded = page.getByRole("button", { expanded: true });
   await expect.element(page.getByText(thought)).toBeVisible();
   expectHittable(expanded.element());
-  expect(box(expanded.element())).toMatchObject({
-    x: resting.x,
-    y: resting.y,
-    width: resting.width,
-    height: resting.height,
-  });
+  expect(bounds(expanded.element())).toEqual(resting);
   expect(container.getAnimations({ subtree: true })).toHaveLength(0);
   await userEvent.keyboard("{Enter}");
   await expect.element(page.getByText(thought)).not.toBeInTheDocument();
@@ -820,103 +775,45 @@ async function reducedMotion() {
   expect(motionStarted).not.toHaveBeenCalled();
 }
 
-type Specimen = {
-  surface: string;
-  width: number;
-  height?: number;
-  theme: (typeof themes)[number];
-  touch?: boolean;
-  run: () => Promise<void>;
-};
+type Theme = (typeof themes)[number];
+type Viewport = { width: number; height?: number; touch?: boolean };
+const desktop = { width: 1280 };
+const phone = { width: 390, height: 844, touch: true };
+const compact = { ...phone, height: 800 };
 
-// One matrix for production surfaces: reading sections for legibility/alignment,
-// native control rectangles for hit testing and keyboard/pointer reachability.
-const specimens: Specimen[] = [
+// Keep the viewport/theme witness explicit for each production surface.
+function specimen(surface: string, run: () => Promise<void>, theme: Theme, viewport: Viewport) {
+  return { surface, run, theme, ...viewport };
+}
+function bothWidths(surface: string, run: () => Promise<void>, theme: Theme) {
+  return [desktop, phone].map((viewport) => specimen(surface, run, theme, viewport));
+}
+
+const specimens = [
   ...themes.flatMap((theme) => [
-    {
-      surface: "composer quote text and focus",
+    specimen("composer quote text and focus", () => quoteAlignment(theme), theme, {
       width: 1200,
       height: 640,
+    }),
+    ...bothWidths("queued draft conflict geometry and focus", queuedConflictGeometry, theme),
+    specimen(
+      "queued narrow draft conflict without header reflow",
+      queuedNarrowConflictGeometry,
       theme,
-      run: () => quoteAlignment(theme),
-    },
-    {
-      surface: "queued draft conflict geometry and focus",
-      width: 1280,
-      theme,
-      run: queuedConflictGeometry,
-    },
-    {
-      surface: "queued draft conflict geometry and focus",
-      width: 390,
-      height: 844,
-      theme,
-      touch: true,
-      run: queuedConflictGeometry,
-    },
-    {
-      surface: "queued narrow draft conflict without header reflow",
-      width: 390,
-      height: 844,
-      theme,
-      touch: true,
-      run: queuedNarrowConflictGeometry,
-    },
-    {
-      surface: "Bash timeout inline metadata",
-      width: 1280,
-      theme,
-      run: bashTimeoutMetadata,
-    },
-    {
-      surface: "Bash timeout inline metadata",
-      width: 390,
-      height: 844,
-      theme,
-      touch: true,
-      run: bashTimeoutMetadata,
-    },
-    { surface: "transcript name and text palette", width: 1280, theme, run: transcriptPalette },
-    { surface: "active sidebar cue and action", width: 1280, theme, run: activeSidebar },
-    {
-      surface: "sidebar disclosure motion and access",
-      width: 1280,
-      theme,
-      run: sidebarRevealGeometry,
-    },
-    {
-      surface: "sidebar disclosure motion and access",
-      width: 390,
-      height: 844,
-      theme,
-      touch: true,
-      run: sidebarRevealGeometry,
-    },
-    { surface: "companion Pin enabled and disabled", width: 1000, theme, run: disabledPin },
+      phone,
+    ),
+    ...bothWidths("Bash timeout inline metadata", bashTimeoutMetadata, theme),
+    specimen("transcript name and text palette", transcriptPalette, theme, desktop),
+    specimen("active sidebar cue and action", activeSidebar, theme, desktop),
+    ...bothWidths("sidebar disclosure motion and access", sidebarRevealGeometry, theme),
+    specimen("companion Pin enabled and disabled", disabledPin, theme, { width: 1000 }),
   ]),
-  {
-    surface: "transcript status and disclosure in reduced motion",
-    width: 390,
-    theme: "dark",
-    touch: true,
-    run: reducedMotion,
-  },
-  ...[390, 320].map((width): Specimen => ({
-    surface: "composer Stop with touch and keyboard",
-    width,
-    height: 844,
-    theme: "light",
-    touch: true,
-    run: narrowStop,
-  })),
-  {
-    surface: "collapsed Agents card Stop after scrolling",
-    width: 390,
-    theme: "dark",
-    touch: true,
-    run: compactCardStop,
-  },
-  { surface: "composer Stop hover and keyboard", width: 1280, theme: "dark", run: desktopStop },
+  specimen("transcript status and disclosure in reduced motion", reducedMotion, "dark", compact),
+  ...[390, 320].map((width) =>
+    specimen("composer Stop with touch and keyboard", narrowStop, "light", { ...phone, width }),
+  ),
+  specimen("collapsed Agents card Stop after scrolling", compactCardStop, "dark", compact),
+  specimen("composer Stop hover and keyboard", desktopStop, "dark", desktop),
 ];
 
 it.each(specimens)(

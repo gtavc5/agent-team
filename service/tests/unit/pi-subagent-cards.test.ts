@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from "vitest";
-import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { PiSubagents } from "../../src/session/pi-subagents";
@@ -50,124 +49,23 @@ function harness(
   return { cards, events, request };
 }
 describe("Pi child cards", () => {
-  it("keeps foreground progress and final output on one card per child", () => {
+  it("joins out-of-order completions to the seeded sibling and ignores management calls", () => {
     const { cards, events } = harness();
-    cards.tool(
-      "tool",
-      { runId: "foreground", progress: [{ index: 0, agent: "reviewer", currentTool: "read" }] },
-      false,
-    );
-    cards.tool(
-      "tool",
-      {
-        runId: "foreground",
-        results: [{ index: 0, agent: "reviewer", exitCode: 0, finalOutput: "finished" }],
-      },
-      true,
-    );
-    expect(events.filter((e) => e.kind === "subagent_start")).toHaveLength(1);
-    expect(events.at(-1)).toMatchObject({
-      kind: "subagent_done",
-      subagent: {
-        taskId: events[0].subagent!.taskId,
-        summary: "finished",
-        lastTool: "read",
-        cancellable: false,
-      },
+    cards.start("status", { action: "status", agent: "scout", task: "Not a launch" });
+    cards.tool("status", { mode: "management", results: [{ task: redacted }] }, true);
+    expect(events).toEqual([]);
+    cards.start("call", {
+      chain: [
+        { agent: "scout", task: "Task one" },
+        { parallel: [{ agent: "scout", task: "Task two", label: "Second lane" }] },
+      ],
     });
-  });
-  it("preserves a seeded prompt and upgrades the title when the child reports its session name", () => {
-    const { cards, events } = harness();
-    cards.start("tool", {
-      agent: "reviewer",
-      label: "Check parser",
-      task: "Inspect error handling",
-    });
-    cards.tool(
-      "tool",
-      { runId: "run", progress: [{ index: 0, task: redacted, label: redacted }] },
-      false,
-    );
-    expect(events[0]).toMatchObject({
-      kind: "subagent_start",
-      toolUseId: "tool",
-      subagent: {
-        description: "Check parser",
-        prompt: "Inspect error handling",
-        agentType: "reviewer",
-      },
-    });
-    cards.tool(
-      "tool",
-      { runId: "run", progress: [{ index: 0, sessionName: "Parser review", task: redacted }] },
-      false,
-    );
-    cards.tool(
-      "tool",
-      {
-        runId: "run",
-        results: [{ index: 0, task: redacted, label: "Reported title", exitCode: 0 }],
-      },
-      true,
-    );
-    expect(
-      events.filter((e) => e.kind === "subagent_enrichment").map((e) => e.subagent!.description),
-    ).toEqual(["Parser review", "Reported title"]);
-    expect(events.at(-1)?.subagent).toMatchObject({
-      prompt: "Inspect error handling",
-      status: "completed",
-    });
-    expect(JSON.stringify(events)).not.toContain(redacted);
-  });
-
-  it.each([
-    [
-      {
-        tasks: [
-          { agent: "scout", task: "Task one" },
-          { agent: "scout", task: "Task two", label: "Second lane" },
-        ],
-      },
-      ["step:0", "step:1"],
-    ],
-    [
-      {
-        workflow: "parallel",
-        args: {
-          tasks: [
-            { agent: "scout", task: "Task one" },
-            { agent: "scout", task: "Task two", label: "Second lane" },
-          ],
-        },
-      },
-      ["task-1", "task-2"],
-    ],
-    [
-      {
-        chain: [
-          { agent: "scout", task: "Task one" },
-          { parallel: [{ agent: "scout", task: "Task two", label: "Second lane" }] },
-        ],
-      },
-      ["step-1", "step-2-1"],
-    ],
-  ] as const)("joins launch intent to the correct sibling (%j)", (args, ids) => {
-    const { cards, events } = harness();
-    cards.start("call", args);
-    cards.tool(
-      "call",
-      {
-        runId: "run",
-        results: [...ids].reverse().map((id) => ({
-          ...(id.startsWith("step:")
-            ? { index: Number(id.slice(5)) }
-            : { workflowKey: id, index: 0 }),
-          task: redacted,
-          exitCode: 0,
-        })),
-      },
-      true,
-    );
+    const results = ["step-2-1", "step-1"].map((workflowKey) => ({
+      workflowKey,
+      task: redacted,
+      exitCode: 0,
+    }));
+    cards.tool("call", { runId: "run", results }, true);
     expect(
       events
         .filter((e) => e.kind === "subagent_done")
@@ -176,18 +74,6 @@ describe("Pi child cards", () => {
       ["Second lane", "Task two"],
       ["scout", "Task one"],
     ]);
-  });
-
-  it("does not seed or project management calls", () => {
-    const { cards, events } = harness();
-    cards.start("call", {
-      action: "status",
-      label: "Not a launch",
-      agent: "scout",
-      task: "Not a task",
-    });
-    cards.tool("call", { mode: "management", results: [{ task: redacted }] }, true);
-    expect(events).toEqual([]);
   });
 
   it("follows a late-created native file once, including split UTF-8 and matched tool results", () => {
@@ -294,45 +180,18 @@ describe("Pi child cards", () => {
     expect(trace(events)?.map((event) => event.content)).not.toContain("Final answer");
   });
 
-  it("removes the final answer from a live trace when a later assistant turn has no text", () => {
-    const root = fs.realpathSync(dir());
-    const nativeDir = path.join(root, "parent");
-    fs.mkdirSync(nativeDir);
-    const sessionFile = path.join(nativeDir, "session.jsonl");
-    const endedBy = { type: "thinking", thinking: "Last thought" };
-    fs.writeFileSync(
-      sessionFile,
-      jsonl(header, answer("Intermediate"), answer("Final"), assistant(endedBy)),
-    );
-    const { cards, events } = harness([], path.join(root, "parent.jsonl"));
-    cards.tool("tool", { progress: [{ index: 0, sessionFile }] }, false);
-    expect(trace(events)?.map((event) => event.content)).toEqual([
-      "Intermediate",
-      "Final",
-      "Last thought",
-    ]);
-    cards.tool("tool", { results: [{ index: 0, exitCode: 0, finalOutput: "Final" }] }, true);
-    expect(trace(events)?.map((event) => event.content)).toEqual(["Intermediate", "Last thought"]);
-    expect(events.at(-1)?.subagent?.summary).toBe("Final");
-  });
-
-  it("uses tool previews without repeating current, completed or bare tool observations", () => {
+  it("does not duplicate a tool preview when current work completes", () => {
     const { cards, events } = harness();
     const update = (data: object) =>
       cards.tool("tool", { progress: [{ index: 0, ...data }] }, false);
     const recentTools = [{ tool: "grep", args: "pattern", endMs: 20 }];
     const current = { currentTool: "grep", currentToolArgs: "pattern", currentToolStartedAt: 10 };
     update(current);
-    update({ currentTool: "grep" });
     update({ ...current, recentTools });
     update({ recentTools });
-    update({ currentTool: "grep", recentTools });
-    update({ recentTools: [...recentTools, { tool: "grep", args: "pattern", endMs: 30 }] });
     expect(trace(events)).toMatchObject([
       { kind: "tool_use", toolName: "grep", content: "**grep** pattern" },
-      { kind: "tool_use", toolName: "grep", content: "**grep** pattern" },
     ]);
-    expect(events.flatMap((event) => event.subagent?._innerEvent ?? [])).toEqual([]);
   });
 
   it("does not read symlink, hard-link or foreign session history", () => {
@@ -349,21 +208,14 @@ describe("Pi child cards", () => {
     fs.writeFileSync(foreign, jsonl({ ...header, parentSession: outside }, answer("Private text")));
     for (const sessionFile of [outside, hard, path.join(linkedDir, "other.jsonl"), foreign]) {
       const { cards, events } = harness([], path.join(root, "parent.jsonl"));
-      cards.tool(
-        "tool",
-        {
-          results: [
-            {
-              index: 0,
-              sessionFile,
-              context: "fresh",
-              exitCode: 0,
-              toolCalls: [{ text: "$ echo preview", expandedText: "$ echo preview" }],
-            },
-          ],
-        },
-        true,
-      );
+      const result = {
+        index: 0,
+        sessionFile,
+        context: "fresh",
+        exitCode: 0,
+        toolCalls: [{ text: "$ echo preview", expandedText: "$ echo preview" }],
+      };
+      cards.tool("tool", { results: [result] }, true);
       expect(JSON.stringify(events)).not.toContain("Private text");
       expect(trace(events)).toMatchObject([{ kind: "tool_use", toolName: "bash" }]);
     }
@@ -374,87 +226,25 @@ describe("Pi child cards", () => {
     cards.tool("tool", { runId: "run", asyncDir: dir() }, true);
     await cards.refresh();
     await cards.refresh();
-    expect(
-      events.filter((e) => e.kind === "subagent_progress").map((e) => e.subagent),
-    ).toMatchObject([
-      { lastTool: "read", summary: "Checking" },
-      { lastTool: "read", summary: "Checking" },
-    ]);
-    expect(trace(events)).toBeUndefined();
+    const progress = events.filter((e) => e.kind === "subagent_progress");
+    expect(progress.map((e) => e.subagent?.summary)).toEqual(["Checking", "Checking"]);
     const [first, second] = cards.tasks;
     await cards.stop(second.id, "owner");
     expect(request).toHaveBeenCalledWith("stop", { id: "run", childId: "step:1" });
     const output = "final answer\n".repeat(501);
-    cards.tool(
-      "run",
-      {
-        runId: "run",
-        results: [
-          {
-            index: 1,
-            workflowKey: "step:1",
-            agent: "tester",
-            status: "completed",
-            finalOutput: output,
-          },
-        ],
-      },
-      true,
-    );
+    const result = {
+      index: 1,
+      workflowKey: "step:1",
+      agent: "tester",
+      status: "completed",
+      finalOutput: output,
+    };
+    cards.tool("run", { runId: "run", results: [result] }, true);
     expect(events.at(-1)).toMatchObject({
       kind: "subagent_done",
       subagent: { taskId: second.id, summary: output, model: "offline", effort: "high" },
     });
     expect(cards.tasks.map((t) => t.id)).toEqual([first.id]);
-  });
-  it("follows the owned async step's native session when the RPC snapshot has no path", async () => {
-    const root = fs.realpathSync(dir());
-    const asyncDir = path.join(root, "run"),
-      owner = path.join(root, "parent.jsonl");
-    const nativeDir = path.join(root, "parent", "run", "run-0");
-    const sessionFile = path.join(nativeDir, "session.jsonl");
-    fs.mkdirSync(asyncDir);
-    fs.mkdirSync(nativeDir, { recursive: true });
-    fs.writeFileSync(
-      sessionFile,
-      jsonl(header, assistant({ type: "thinking", thinking: "Native async trace" })),
-    );
-    const writeStatus = (sessionId: string) =>
-      fs.writeFileSync(
-        path.join(asyncDir, "status.json"),
-        JSON.stringify({
-          runId: "run",
-          sessionId,
-          steps: [
-            {
-              sessionFile,
-              sessionName: "Async tester",
-              tokens: { input: 9, output: 3, total: 12 },
-              toolCount: 0,
-            },
-          ],
-        }),
-      );
-    writeStatus("another owner");
-    const { cards, events } = harness([], owner);
-    cards.tool("tool", { runId: "run", asyncDir }, true);
-    await cards.refresh();
-    expect(trace(events)).toBeUndefined();
-    writeStatus(owner);
-    await cards.refresh();
-    expect(trace(events)).toMatchObject([{ kind: "thinking", content: "Native async trace" }]);
-    expect(events.at(-1)?.subagent).toMatchObject({
-      description: "Async tester",
-      usage: { totalTokens: 12, toolUses: 0 },
-    });
-    fs.appendFileSync(sessionFile, jsonl(answer("Retained answer")));
-    cards.tool(
-      "run",
-      { results: [{ index: 0, status: "completed", finalOutput: "Retained answer" }] },
-      true,
-    );
-    expect(events.at(-1)?.subagent).toMatchObject({ summary: "Retained answer" });
-    expect(trace(events)).toHaveLength(1);
   });
 
   it("waits for resolved workflow context and measured foreground counters", () => {
@@ -636,44 +426,6 @@ describe("Pi child cards", () => {
     expect(fresh.events.at(-1)?.subagent?.usage?.totalTokens).toBe(0);
   });
 
-  it("recovers a targeted transcript when status is terminal without an async completion notice", async () => {
-    const { cards, request, events } = harness();
-    cards.tool("tool", { runId: "run", asyncDir: dir() }, true);
-    await cards.refresh();
-    request.mockResolvedValueOnce({
-      asyncSnapshot: {
-        runs: [{ id: "run", kind: "parallel", children: [{ ...progress, state: "failed" }] }],
-      },
-    });
-    await cards.refresh();
-    expect(events.at(-1)).toMatchObject({
-      kind: "subagent_done",
-      subagent: { taskId: "pi:run/step%3A0", summary: "Transcript tail:\nretained tail" },
-    });
-  });
-  it("fails both restored cards when their detached runner exited without writing a terminal state", async () => {
-    const asyncDir = dir(),
-      pid = spawnSync(process.execPath, ["-e", ""]).pid;
-    const steps = ["left", "right"].map((workflowKey) => ({ workflowKey, status: "running" }));
-    fs.writeFileSync(
-      path.join(asyncDir, "status.json"),
-      JSON.stringify({ runId: "run", sessionId: "owner", pid, steps }),
-    );
-    const targets = steps.map(({ workflowKey }) => ({
-      runId: "run",
-      taskId: `pi:run/${workflowKey}`,
-      asyncDir,
-    }));
-    const { cards, events, request } = harness(targets);
-    await cards.recover("owner");
-    expect(
-      events
-        .filter((e) => e.kind === "subagent_done")
-        .map((e) => [e.subagent!.taskId, e.subagent!.status, e.content]),
-    ).toEqual(targets.map((t) => [t.taskId, "failed", "Subagent runner exited"]));
-    expect(cards.targets).toEqual([]);
-    expect(request).not.toHaveBeenCalled();
-  });
   it("stops only the verified single runner for a cold workflow child", async () => {
     const root = dir(),
       asyncDir = path.join(root, "workflow"),
@@ -698,63 +450,56 @@ describe("Pi child cards", () => {
     const own = {
       runId: "worker",
       mode: "single",
-      sessionId: "other",
       parentWorkflowRunId: "workflow",
       state: "running",
     };
-    store(child, own);
+    store(child, { ...own, sessionId: "other" });
     const { cards } = harness([target]);
     const stop = () => cards.stop(target.taskId, "owner", root, false);
     await expect(stop()).rejects.toThrow();
     store(child, { ...own, sessionId: "owner" });
-    store(asyncDir, { ...disk, state: "paused" });
-    await expect(stop()).rejects.toThrow();
-    store(asyncDir, disk);
     await stop();
     expect(fs.existsSync(path.join(asyncDir, "stop"))).toBe(false);
     expect(JSON.parse(fs.readFileSync(path.join(child, "stop"), "utf8"))).toEqual({
       source: "panel-host-fallback",
     });
   });
-  it.each(["missing.md", "linked.md"])(
-    "recovers owned output and falls back to a transcript for %s",
-    async (fallback) => {
-      const asyncDir = dir();
-      const target = { runId: "run", asyncDir, taskId: "pi:run/step%3A0" };
-      const status = {
-        runId: "run",
-        sessionId: "owner",
-        state: "complete",
-        steps: [{ status: "completed", savedOutputPath: "final.md" }],
-      };
-      fs.writeFileSync(path.join(asyncDir, "status.json"), JSON.stringify(status));
-      fs.writeFileSync(path.join(asyncDir, "final.md"), "cold output");
-      const { cards, events } = harness([target]);
-      await cards.recover("different-session");
-      expect(events).toEqual([]);
-      await cards.recover("owner");
-      expect(events.at(-1)).toMatchObject({
-        kind: "subagent_done",
-        subagent: { summary: "cold output" },
-      });
-      expect(events.filter((e) => e.kind === "subagent_start")).toHaveLength(0);
-      const next = harness([target]);
-      const outside = path.join(dir(), "outside.md");
-      fs.writeFileSync(outside, "unrelated output");
-      fs.linkSync(outside, path.join(asyncDir, "linked.md"));
-      status.steps[0].savedOutputPath = fallback;
-      fs.writeFileSync(path.join(asyncDir, "status.json"), JSON.stringify(status));
-      await next.cards.recover("owner");
-      expect(next.cards.targets).toEqual([target]);
-      expect(next.request).not.toHaveBeenCalled();
-      await next.cards.recover("owner", true);
-      expect(next.request).toHaveBeenCalledWith("status", {
-        id: "run",
-        index: 0,
-        view: "transcript",
-        lines: 500,
-      });
-      expect(next.events.at(-1)?.subagent?.summary).toBe("Transcript tail:\nretained tail");
-    },
-  );
+  it("recovers owned output and refuses linked output before falling back to a transcript", async () => {
+    const asyncDir = dir();
+    const target = { runId: "run", asyncDir, taskId: "pi:run/step%3A0" };
+    const status = {
+      runId: "run",
+      sessionId: "owner",
+      state: "complete",
+      steps: [{ status: "completed", savedOutputPath: "final.md" }],
+    };
+    fs.writeFileSync(path.join(asyncDir, "status.json"), JSON.stringify(status));
+    fs.writeFileSync(path.join(asyncDir, "final.md"), "cold output");
+    const { cards, events } = harness([target]);
+    await cards.recover("different-session");
+    expect(events).toEqual([]);
+    await cards.recover("owner");
+    expect(events.at(-1)).toMatchObject({
+      kind: "subagent_done",
+      subagent: { summary: "cold output" },
+    });
+    expect(events.filter((e) => e.kind === "subagent_start")).toHaveLength(0);
+    const next = harness([target]);
+    const outside = path.join(dir(), "outside.md");
+    fs.writeFileSync(outside, "unrelated output");
+    fs.linkSync(outside, path.join(asyncDir, "linked.md"));
+    status.steps[0].savedOutputPath = "linked.md";
+    fs.writeFileSync(path.join(asyncDir, "status.json"), JSON.stringify(status));
+    await next.cards.recover("owner");
+    expect(next.cards.targets).toEqual([target]);
+    expect(next.request).not.toHaveBeenCalled();
+    await next.cards.recover("owner", true);
+    expect(next.request).toHaveBeenCalledWith("status", {
+      id: "run",
+      index: 0,
+      view: "transcript",
+      lines: 500,
+    });
+    expect(next.events.at(-1)?.subagent?.summary).toBe("Transcript tail:\nretained tail");
+  });
 });

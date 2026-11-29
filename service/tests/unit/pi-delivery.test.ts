@@ -1,95 +1,52 @@
-import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { expect, it, vi } from "vitest";
-import { PiSession } from "../../src/session/pi";
-import { PanelBridge } from "../../src/session/panel-bridge";
-import type { PiRpcClient } from "../../src/session/pi-rpc";
 import { formatReportMarker, type DispatchAttempt } from "../../src/session/types";
 import { testDirectory } from "./helpers/temp-directory";
 import { verifiesPiSession } from "../../src/usage/workspace-bindings";
 import { entries, hasPersistedPiReport } from "../../src/session/pi-storage";
 
+import { piHarness } from "./helpers/pi-session-harness";
+import { piSessionTestFiles } from "./helpers/pi-test-scenarios";
+
+const files = piSessionTestFiles("pi-delivery-");
 it.each(["before write", "after write", "persisted"] as const)(
-  "distinguishes %s at a real native session-file boundary",
+  "distinguishes %s at the native session-file boundary",
   async (mode) => {
-    const root = testDirectory("pi-delivery-"),
-      file = path.join(root, "native.jsonl"),
-      panel = new PanelBridge();
-    vi.spyOn(panel, "waitForReady").mockResolvedValue({
-      ownerToolNames: [],
-      quotaProviders: [],
-      subagentsSessionId: null,
-      requiredExtensionsRegistered: false,
-    });
-    const write = vi.fn(),
-      accepted = vi.fn(),
+    const h = piHarness(files, { holdPromptReply: true });
+    const accepted = vi.fn(),
       unknown = vi.fn();
-    const pi = new PiSession(
+    h.session.on("user_message_accepted", accepted).on("prompt_outcome_unknown", unknown);
+    const sending = h.session.send(
+      { inputId: "one", text: "hello" },
       {
-        backend: "pi",
-        cwd: root,
-        piAgentDir: root,
-        piSessionDir: root,
-        piBridgeExtensionPath: "fixture",
-      },
-      {
-        panel,
-        rpcFactory: (opts) => {
-          const sessionId = opts.args![opts.args!.indexOf("--session-id") + 1];
-          fs.writeFileSync(
-            file,
-            JSON.stringify({ type: "session", cwd: root, id: sessionId }) + "\n",
-          );
-          const boot = {
-            get_state: { sessionId, sessionFile: file },
-            get_commands: { commands: [] },
-            get_available_models: { models: [] },
-            get_available_thinking_levels: { levels: [] },
-          };
-          const rpc = Object.assign(new EventEmitter(), {
-            call: (command: keyof typeof boot) => Promise.resolve(boot[command]),
-            shutdown: () => Promise.resolve(),
-            input: (
-              _command: "prompt",
-              message: string,
-              { onBeforeWrite }: { onBeforeWrite: () => void },
-            ) => {
-              if (mode === "before write") return Promise.reject(new Error("transport closed"));
-              onBeforeWrite();
-              write();
-              if (mode === "persisted")
-                fs.appendFileSync(
-                  file,
-                  JSON.stringify({ type: "message", message: { role: "user", content: message } }) +
-                    "\n",
-                );
-              return Promise.reject(new Error("transport closed"));
-            },
-          });
-          return rpc as unknown as PiRpcClient;
+        onBeforeWrite: () => {
+          if (mode === "before write") throw new Error("save failed");
         },
       },
     );
-    pi.on("user_message_accepted", accepted);
-    pi.on("prompt_outcome_unknown", unknown);
-    try {
-      const result = pi.send({ inputId: "one", text: "hello" });
-      if (mode === "before write")
-        await expect(result).resolves.toEqual({
-          disposition: "rejected",
-          error: "transport closed",
-        });
-      else await expect(result).rejects.toThrow("transport closed");
-      expect(write).toHaveBeenCalledTimes(mode === "before write" ? 0 : 1);
-      expect(unknown).toHaveBeenCalledTimes(mode === "after write" ? 1 : 0);
-      expect(accepted).toHaveBeenCalledTimes(mode === "persisted" ? 1 : 0);
-    } finally {
-      await pi.dispose();
-      await panel.close();
+    if (mode === "before write") {
+      await expect(sending).resolves.toEqual({ disposition: "rejected", error: "save failed" });
+      expect(h.clients[0].wire.some((f) => f.type === "prompt")).toBe(false);
+    } else {
+      const result = expect(sending).rejects.toThrow("transport closed");
+      await vi.waitFor(() =>
+        expect(h.clients[0]?.wire.filter((f) => f.type === "prompt")).toHaveLength(1),
+      );
+      const c = h.clients[0];
+      if (mode === "persisted")
+        fs.appendFileSync(
+          c.sessionFile,
+          JSON.stringify({ type: "message", message: { role: "user", content: "hello" } }) + "\n",
+        );
+      c.disconnect();
+      await result;
     }
+    expect(unknown).toHaveBeenCalledTimes(mode === "after write" ? 1 : 0);
+    expect(accepted).toHaveBeenCalledTimes(mode === "persisted" ? 1 : 0);
   },
 );
+
 it("requires an exact owner, cwd, append boundary and structured or user report marker", () => {
   const cwd = testDirectory("pi-proof-"),
     file = path.join(cwd, "report.jsonl"),

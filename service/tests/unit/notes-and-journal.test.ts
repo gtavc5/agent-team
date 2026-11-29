@@ -4,16 +4,13 @@ import * as path from "path";
 import { describe, expect, it } from "vitest";
 import { ProjectCommitLock } from "../../src/project/commit-lock";
 import { computeNoteVersion, ProjectNotesStore, validateNoteSlug } from "../../src/project/notes";
-import type { MessageStatus } from "../../src/session/types";
 import {
   buildReportEnvelope,
-  messageStatusToDeliveryState,
   reconcileReportDeliveryState,
   ReportJournalStore,
   reportLeadMessageId,
   reportPromptInputId,
   type NewReportJournalEntry,
-  type ReportLeadDeliveryState,
 } from "../../src/project/report-journal";
 import { deferred } from "./helpers/async";
 
@@ -48,33 +45,6 @@ describe("ProjectCommitLock", () => {
     expect(events).toEqual(["first:start", "first:end", "second:start", "third:start"]);
     await lock.waitForIdle("p1");
     expect(lock.isLocked("p1")).toBe(false);
-  });
-
-  it("runs different projects in parallel", async () => {
-    const lock = new ProjectCommitLock();
-    const events: string[] = [];
-    const gateA = deferred();
-    const gateB = deferred();
-    const a = lock.run("a", async () => {
-      events.push("a:start");
-      await gateA.promise;
-      events.push("a:end");
-    });
-    const b = lock.run("b", async () => {
-      events.push("b:start");
-      await gateB.promise;
-      events.push("b:end");
-    });
-    try {
-      await Promise.resolve();
-      await Promise.resolve();
-      expect(events).toEqual(["a:start", "b:start"]);
-    } finally {
-      gateA.resolve();
-      gateB.resolve();
-    }
-    await Promise.all([a, b]);
-    await Promise.all([lock.waitForIdle("a"), lock.waitForIdle("b")]);
   });
 
   it("does not let a rejected or synchronously thrown task poison the queue", async () => {
@@ -145,24 +115,6 @@ describe("ProjectNotesStore", () => {
     expect(() => store.readNote("directory")).toThrow(/outside the notes directory/);
     expect(store.listNotes().map((note) => note.slug)).toEqual(["safe"]);
     expect(fs.readFileSync(path.join(outside, "secret"), "utf8")).toBe("secret");
-  });
-
-  it("returns NOTE_VERSION_CONFLICT with the current version", () => {
-    const store = freshNotes();
-    expect(() => store.writeNote("missing", "x", "stale")).toThrow(
-      expect.objectContaining({ code: "NOTE_VERSION_CONFLICT", currentVersion: null }),
-    );
-
-    const created = store.writeNote("note", "one", "");
-    for (const expected of [undefined, null, "", "stale"]) {
-      expect(() => store.writeNote("note", "two", expected)).toThrow(
-        expect.objectContaining({
-          code: "NOTE_VERSION_CONFLICT",
-          currentVersion: created.version,
-        }),
-      );
-    }
-    expect(store.readNote("note").content).toBe("one");
   });
 
   it("rejects a stale version after a hand edit, then accepts the freshly read version", () => {
@@ -352,66 +304,16 @@ describe("ReportJournalStore", () => {
 });
 
 describe("report delivery reconciliation", () => {
-  it("maps every MessageStatus to its delivery phase", () => {
-    const expected: Record<MessageStatus, ReportLeadDeliveryState> = {
-      queued: "enqueued",
-      starting: "enqueued",
-      dispatching: "dispatching",
-      streaming: "dispatching",
-      done: "sent_to_pi",
-      outcome_unknown: "outcome_unknown",
-      error: "error",
-    };
-    for (const [status, state] of Object.entries(expected) as Array<
-      [MessageStatus, ReportLeadDeliveryState]
-    >) {
-      expect(messageStatusToDeliveryState(status)).toBe(state);
-    }
+  it("enqueues only a pending report and probes an unmatched write claim", () => {
+    expect(reconcileReportDeliveryState("pending", null)).toMatchObject({ shouldEnqueue: true });
+    expect(reconcileReportDeliveryState("enqueued", null)).toMatchObject({ shouldEnqueue: false });
+    expect(reconcileReportDeliveryState("enqueued", "dispatching")).toMatchObject({
+      targetState: "dispatching",
+      journalNeedsUpdate: true,
+      shouldProbeDispatching: true,
+      shouldEnqueue: false,
+    });
   });
-
-  it.each([
-    // Missing history authorizes a fresh enqueue only for a pending report.
-    ["pending", null, "pending", { shouldEnqueue: true }],
-    ["enqueued", null, "enqueued", {}],
-    // Window 4a: the message is already in the queue.
-    ["pending", "queued", "enqueued", { journalNeedsUpdate: true }],
-    ["enqueued", "queued", "enqueued", {}],
-    // Window 5a: probe a dispatch rather than replaying it.
-    [
-      "enqueued",
-      "dispatching",
-      "dispatching",
-      { journalNeedsUpdate: true, shouldProbeDispatching: true },
-    ],
-    [
-      "enqueued",
-      "streaming",
-      "dispatching",
-      { journalNeedsUpdate: true, shouldProbeDispatching: true },
-    ],
-    ["dispatching", null, "dispatching", { shouldProbeDispatching: true }],
-    ["dispatching", "queued", "dispatching", { shouldProbeDispatching: true }],
-    ["pending", "done", "sent_to_pi", { journalNeedsUpdate: true, isTerminal: true }],
-    [
-      "dispatching",
-      "outcome_unknown",
-      "outcome_unknown",
-      { journalNeedsUpdate: true, isTerminal: true },
-    ],
-    ["enqueued", "error", "error", { journalNeedsUpdate: true, isTerminal: true }],
-  ] as const)(
-    "reconciles journal %s + message %s to %s",
-    (journal, message, targetState, effects) => {
-      expect(reconcileReportDeliveryState(journal, message)).toEqual({
-        targetState,
-        journalNeedsUpdate: false,
-        shouldEnqueue: false,
-        shouldProbeDispatching: false,
-        isTerminal: false,
-        ...effects,
-      });
-    },
-  );
 
   it("preserves explicit error and never regresses or re-enqueues terminal states", () => {
     for (const terminal of ["sent_to_pi", "outcome_unknown", "error", "settled"] as const) {

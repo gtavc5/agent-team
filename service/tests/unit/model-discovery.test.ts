@@ -1,21 +1,19 @@
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
-import { once } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import WebSocket from "ws";
 import { loadConfig } from "../../src/config/config";
 import type { RuntimeReport } from "../../src/config/diagnostics";
 import { describeModelDiscovery, probeModelDiscovery } from "../../src/server/model-discovery";
-import { Server } from "../../src/server/server";
 import * as codex from "../../src/session/codex";
 import { LocalHost } from "../../src/session/host";
+import { startSeededServer } from "./helpers/seeded-server";
+import { testDirectory } from "./helpers/temp-directory";
 
 const secret = "test-credential-never-returned-by-model-discovery";
 let base: string;
 
 beforeEach(() => {
-  base = fs.mkdtempSync(path.join(os.tmpdir(), "yaat-model-discovery-test-"));
+  base = testDirectory("yaat-model-discovery-test-");
   fs.writeFileSync(path.join(base, "config.toml"), "[pi]\n");
   vi.stubEnv("HOME", base);
   vi.stubEnv("USERPROFILE", base);
@@ -33,7 +31,6 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
-  fs.rmSync(base, { recursive: true, force: true });
 });
 
 const piModel = { id: "demo/model", provider: "demo", modelId: "model" };
@@ -207,49 +204,24 @@ describe("Server model discovery", () => {
       status: "unauthenticated",
       checkedAt: 1,
     } as const;
-    const server = new Server(0, base, base);
-    let socket: WebSocket | undefined;
-    try {
-      const port = await server.listening;
-      const url = `http://127.0.0.1:${port}/api/diagnostics`;
-      const text = await (await fetch(`${url}?format=text`)).text();
-      expect(text).toContain("[info] [model-discovery/codex_unauthenticated]");
-      expect(text).toContain("Next: Run npx codex login");
-      const issues = async () => ((await (await fetch(url)).json()) as RuntimeReport).issues;
-      expect(await issues()).toContainEqual(
-        expect.objectContaining({ code: "codex_unauthenticated", severity: "info" }),
-      );
-
-      socket = new WebSocket(`ws://127.0.0.1:${port}`);
-      const recheck = () => {
-        const update = new Promise<boolean>((resolve) => {
-          const onMessage = (raw: Buffer) => {
-            const frame = JSON.parse(raw.toString()) as {
-              type: string;
-              codexAuth?: codex.CodexAuthState;
-            };
-            if (frame.type !== "codex_auth_update" || !frame.codexAuth) return;
-            socket?.off("message", onMessage);
-            resolve(frame.codexAuth.authenticated);
-          };
-          socket?.on("message", onMessage);
-        });
-        socket?.send(JSON.stringify({ type: "recheck_codex_auth" }));
-        return update;
-      };
-      await once(socket, "open");
-      auth.mockResolvedValue({ ...signedOut, authenticated: true, status: "authenticated" });
-      expect(await recheck()).toBe(true);
-      auth.mockResolvedValue(signedOut);
-      expect(await recheck()).toBe(false);
-      expect(await recheck()).toBe(false);
-      expect(await issues()).toContainEqual(
-        expect.objectContaining({ code: "codex_unauthenticated", severity: "warning" }),
-      );
-    } finally {
-      socket?.terminate();
-      await server.close();
+    await using server = await startSeededServer(base);
+    const url = `http://127.0.0.1:${server.port}/api/diagnostics`;
+    const text = await (await fetch(`${url}?format=text`)).text();
+    expect(text).toContain("[info] [model-discovery/codex_unauthenticated]");
+    expect(text).toContain("Next: Run npx codex login");
+    const issues = async () => ((await (await fetch(url)).json()) as RuntimeReport).issues;
+    const unauthenticated = (severity: string) =>
+      expect.objectContaining({ code: "codex_unauthenticated", severity }) as unknown;
+    expect(await issues()).toContainEqual(unauthenticated("info"));
+    for (const status of ["authenticated", "unauthenticated"] as const) {
+      const authenticated = status === "authenticated";
+      auth.mockResolvedValue({ ...signedOut, status, authenticated });
+      server.send({ type: "recheck_codex_auth" });
+      expect(await server.next("codex_auth_update")).toMatchObject({
+        codexAuth: { authenticated },
+      });
     }
+    expect(await issues()).toContainEqual(unauthenticated("warning"));
   });
 
   it.each([
@@ -267,36 +239,20 @@ describe("Server model discovery", () => {
       checkedAt: 1,
     });
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
-    const server = new Server(0, base, base);
-    let socket: WebSocket | undefined;
-    try {
-      const port = await server.listening;
-      const snapshot = server.modelDiscoverySnapshot();
-      expect(snapshot.models).toEqual([]);
-      expect(snapshot.defaultModel).toBeNull();
-      expect(snapshot.issues.map((issue) => issue.code)).toEqual([code, "codex_auth_failed"]);
-      expect(JSON.stringify(log.mock.calls)).not.toContain(secret);
-
-      socket = new WebSocket(`ws://127.0.0.1:${port}`);
-      type Frame = { type: string; issue?: { code: string } };
-      const frames: Frame[] = [];
-      socket.on("message", (raw: Buffer) => frames.push(JSON.parse(raw.toString()) as Frame));
-      await once(socket, "open");
-      socket.send(
-        JSON.stringify({ type: "create_project", root: null, cwd: base, name: "default" }),
-      );
-      socket.send(JSON.stringify({ type: "create_project", root: null, cwd: base, model: secret }));
-      await vi.waitFor(() =>
-        expect(
-          frames.filter((frame) => frame.type === "error").map((frame) => frame.issue?.code),
-        ).toEqual([code, "invalid_explicit_model"]),
-      );
-      expect(frames.some((frame) => frame.type === "workspace_created")).toBe(false);
-      expect(JSON.stringify(frames)).not.toContain(secret);
-      expect(JSON.stringify(frames)).not.toContain("gpt-6-astra");
-    } finally {
-      socket?.terminate();
-      await server.close();
+    await using client = await startSeededServer(base);
+    const snapshot = client.server.modelDiscoverySnapshot();
+    expect(snapshot).toMatchObject({ models: [], defaultModel: null });
+    expect(snapshot.issues.map((issue) => issue.code)).toEqual([code, "codex_auth_failed"]);
+    expect(JSON.stringify(log.mock.calls)).not.toContain(secret);
+    for (const [model, expected] of [
+      [undefined, code],
+      [secret, "invalid_explicit_model"],
+    ]) {
+      client.send({ type: "create_project", root: null, cwd: base, name: "default", model });
+      expect(await client.next("error")).toMatchObject({ issue: { code: expected } });
     }
+    expect(client.all("workspace_created")).toEqual([]);
+    expect(JSON.stringify(client.frames)).not.toContain(secret);
+    expect(JSON.stringify(client.frames)).not.toContain("gpt-6-astra");
   });
 });

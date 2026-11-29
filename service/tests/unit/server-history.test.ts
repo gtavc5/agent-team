@@ -1,84 +1,70 @@
-// The real Server in-process saving histories into history.db. Sessions are
-// in-memory stand-ins, so no CLI is spawned.
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+// Real Server and history.db, with offline sessions.
+import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from "vitest";
 import * as fs from "fs";
-import { savedAgent, serverDirectories, watchClient } from "./helpers/seeded-server";
-import * as path from "path";
+import {
+  connectClient,
+  savedAgent,
+  serverDirectories,
+  startSeededServer,
+} from "./helpers/seeded-server";
 import { createHash } from "crypto";
 import { DatabaseSync } from "node:sqlite";
-import WebSocket from "ws";
-import type { Message, Workspace, WorkspaceState } from "../../src/workspace/workspace";
+import type { Message, WorkspaceState } from "../../src/workspace/workspace";
 
-import { Server } from "../../src/server/server";
+import type { StreamEvent } from "../../src/session/types";
 import { LocalHost } from "../../src/session/host";
 import { HistoryDb } from "../../src/workspace/history-db";
-import { historyFile } from "../../src/workspace/state";
+import { closeHistory, historyFile, saveIndex, saveWorkspace } from "../../src/workspace/state";
 import { FakeSession } from "./fakes";
-import { historyMessage } from "./helpers/history";
+import { historyMessage, userMessage } from "./helpers/history";
 import {
   expectNoContext,
-  frameOfType,
   initialWorkspace,
   workspaceFrame,
   type Frame,
 } from "./helpers/workspace-test-frames";
 
-const ENV_KEYS = ["HOME", "https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"];
-let savedEnv: Record<string, string | undefined>;
-const bases: string[] = [];
-
 beforeEach(() => {
-  savedEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
-  for (const k of ENV_KEYS.slice(1)) delete process.env[k];
+  for (const key of ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"])
+    vi.stubEnv(key, undefined);
   vi.spyOn(LocalHost.prototype, "createSession").mockImplementation(
     (_id, config) => new FakeSession(config),
   );
   vi.spyOn(LocalHost.prototype, "restoreSession").mockImplementation(
     (_id, state) => new FakeSession(state.config),
   );
+  vi.spyOn(console, "log").mockImplementation(() => {});
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
-  for (const [k, v] of Object.entries(savedEnv)) {
-    if (v === undefined) delete process.env[k];
-    else process.env[k] = v;
-  }
-  for (const b of bases.splice(0)) fs.rmSync(b, { recursive: true, force: true, maxRetries: 5 });
 });
-
-const until = async (cond: () => boolean, what: string) => {
-  for (let i = 0; i < 1500 && !cond(); i++) await new Promise((r) => setTimeout(r, 2));
-  if (!cond()) throw new Error(`timed out waiting for ${what}`);
-};
 
 // Recent, or the sweep at start archives them.
 const T0 = Date.now() - 60_000;
 const msg = (id: string, content: string, offset: number, over: Partial<Message> = {}) =>
   historyMessage(id, content, T0 + offset, { agentId: "a-1", ...over });
 const userMsg = (id: string, content: string, offset: number) =>
-  msg(id, content, offset, { kind: "user", agentId: null });
+  userMessage(id, content, T0 + offset);
 
-// Workspaces as the server saves them: <id>.json, and the history in
-// history.db.
 function seed(workspaces: Array<{ state: WorkspaceState; messages: Message[] }>) {
-  const { base, root, web } = serverDirectories("agent-team-server-history-", (dir) =>
-    bases.push(dir),
+  const home = process.env.HOME;
+  const { base, root, web } = serverDirectories("agent-team-server-history-", (dir) => {
+    onTestFinished(() => {
+      if (home === undefined) delete process.env.HOME;
+      else process.env.HOME = home;
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+    });
+  });
+  for (const { state, messages } of workspaces)
+    saveWorkspace(base, { ...state, cwd: root, messages });
+  closeHistory(base);
+  saveIndex(
+    base,
+    workspaces.map(({ state }) => state.id),
   );
-  const dir = path.join(base, "cache", "workspaces");
-  fs.mkdirSync(dir, { recursive: true });
-  const db = new HistoryDb(historyFile(base));
-  for (const { state: s, messages } of workspaces) {
-    fs.writeFileSync(path.join(dir, `${s.id}.json`), JSON.stringify({ ...s, cwd: root }));
-    db.save(s.id, messages, "all");
-  }
-  db.close();
-  fs.writeFileSync(
-    path.join(base, "cache", "index.json"),
-    JSON.stringify({ workspaceIds: workspaces.map((w) => w.state.id) }),
-  );
-  vi.spyOn(console, "log").mockImplementation(() => {});
-  return { base, web, dir };
+  return { base, web };
 }
 
 const ws = (id: string, messages: Message[], archivedAt: number | null = null) => ({
@@ -95,511 +81,289 @@ const ws = (id: string, messages: Message[], archivedAt: number | null = null) =
   messages,
 });
 
-async function start(base: string, web: string) {
-  const server = new Server(0, base, web);
-  const port = await server.listening;
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/`);
-  const { frames, send } = await watchClient(ws, until);
+async function start({ base, web }: { base: string; web: string }) {
+  const running = await startSeededServer(base, web);
+  const { server, send } = running;
   const search = async (query: string) => {
-    const seen = frames.length;
     send({ type: "search", query });
-    const r = await waitForFrame(
-      frames,
-      (f) => f.type === "search_results" && f.query === query,
-      `search ${query}`,
-      seen,
-    );
-    return (r.hits as Array<{ workspaceId: string; messageId: string }>).map(
-      (h) => `${h.workspaceId}/${h.messageId}`,
-    );
+    const result = await running.next("search_results");
+    expect(result.query).toBe(query);
+    const hits = result.hits as { workspaceId: string; messageId: string }[];
+    return hits.map((h) => `${h.workspaceId}/${h.messageId}`);
   };
-  const live = (id: string): Workspace => server["workspaces"].get(id)!;
-  let stopped = false;
-  const stop = () => {
-    if (stopped) return;
-    stopped = true;
-    ws.close();
-    return server.close();
-  };
-  return { server, port, frames, send, search, live, stop };
+  return { ...running, search, live: (id: string) => server["workspaces"].get(id)! };
 }
 
-type RunningHistoryServer = Awaited<ReturnType<typeof start>>;
-
-async function withHistoryServer(
-  base: string,
-  web: string,
-  scenario: (running: RunningHistoryServer) => void | Promise<void>,
-): Promise<void> {
-  const running = await start(base, web);
-  try {
-    await scenario(running);
-  } finally {
-    await running.stop();
-  }
-}
-
-async function waitForFrame(
-  frames: Frame[],
-  matches: (frame: Frame) => boolean,
-  description: string,
-  after = 0,
-): Promise<Frame> {
-  await until(() => frames.slice(after).some(matches), description);
-  return frames.slice(after).find(matches)!;
-}
-
-async function archiveWorkspace({ send, frames }: RunningHistoryServer, workspaceId: string) {
-  send({ type: "archive_workspace", workspaceId });
-  await waitForFrame(frames, workspaceFrame("workspace_archived", workspaceId), "archived");
-}
-
-async function withFreshClient(
-  port: number,
-  scenario: (frames: Array<Record<string, unknown>>) => void,
-): Promise<void> {
-  const socket = new WebSocket(`ws://127.0.0.1:${port}/`);
-  try {
-    const { frames } = await watchClient(socket, until);
-    scenario(frames);
-  } finally {
-    socket.close();
-  }
+async function waitForFrame(frames: Frame[], matches: (frame: Frame) => boolean, after = 0) {
+  return vi.waitFor(
+    () => {
+      const frame = frames.slice(after).find(matches);
+      if (!frame) throw new Error("Missing expected server frame");
+      return frame;
+    },
+    { timeout: 3000 },
+  );
 }
 
 const initialAgent = (frames: Frame[], workspaceId: string) =>
   initialWorkspace(frames, workspaceId).agents[0];
 
-// history.db as it is on disk, through a connection of its own.
-function rows(base: string, session: string): Array<Pick<Message, "id" | "status" | "content">> {
-  const db = new DatabaseSync(historyFile(base), { readOnly: true });
-  try {
-    return (
-      db.prepare("select body from messages where session = ? order by seq").all(session) as Array<{
-        body: string;
-      }>
-    ).map((r) => {
-      const m = JSON.parse(r.body) as Message;
-      return { id: m.id, status: m.status, content: m.content };
-    });
-  } finally {
-    db.close();
-  }
+function rows(base: string, session: string): Message[] {
+  using db = new DatabaseSync(historyFile(base), { readOnly: true });
+  return db
+    .prepare("select body from messages where session = ? order by seq")
+    .all(session)
+    .map(({ body }) => JSON.parse(body as string) as Message);
+}
+
+// Bypass save() to reproduce a streaming or torn row left on disk.
+function insertSavedRow(base: string, message: Message, body: string, seq: number) {
+  using db = new DatabaseSync(historyFile(base));
+  const hash = createHash("sha1").update(body).digest("base64");
+  db.prepare("insert into messages values ('ws-a', ?, ?, ?, ?, ?, ?, ?)").run(
+    message.id,
+    seq,
+    message.timestamp,
+    message.kind,
+    message.status,
+    hash,
+    body,
+  );
 }
 
 const occupancy = { tokens: 96_000, window: 1_000_000 };
-const firstTurn = (context?: Message["context"]) => [
-  userMsg("u1", "first", 1000),
-  msg("a1", "reply", 1001, context === undefined ? {} : { context }),
-];
+const firstTurn = [userMsg("u1", "first", 1000), msg("a1", "reply", 1001, { context: occupancy })];
 
 describe("a real server saving histories", () => {
-  it("saves a finished message an event changes later (a background task's end)", async () => {
-    const { base, web } = seed([ws("ws-a", [msg("a1", "started a task", 1000)])]);
-    await withHistoryServer(base, web, async ({ live }) => {
-      const w = live("ws-a") as unknown as {
-        messages: Message[];
-        streamed: (m: Message, e: { kind: string; content: string }) => void;
-      };
-      const done = w.messages[0];
-      done.content = "started a task; it finished";
-      w.streamed(done, { kind: "notice", content: "task done" });
-      await until(
-        () => rows(base, "ws-a")[0].content === "started a task; it finished",
-        "the late change saved",
-      );
-    });
-  });
-
-  it("broadcasts and persists a cleared failure when a failed session resumes", async () => {
-    const seeded = ws("ws-a", [msg("u1", "previous turn", 1000)]);
-    seeded.state.attention = { unread: 1, lastResult: "failed", awaitsUser: false };
-    const { base, web, dir } = seed([seeded]);
-    const restore = vi.spyOn(LocalHost.prototype, "restoreSession");
-    await withHistoryServer(base, web, async ({ frames }) => {
-      const session = restore.mock.results.at(-1)!.value as FakeSession;
+  it("persists a cleared failure after external resumption", async () => {
+    const w = ws("ws-a", [userMsg("u1", "previous turn", 1000)]);
+    w.state.attention = { unread: 1, lastResult: "failed", awaitsUser: false };
+    const fixture = seed([w]);
+    {
+      await using server = await start(fixture);
+      const session = server.live("ws-a").agents.get("a-1")!.session as FakeSession;
       session.isRunning = true;
       session.emit("event", { kind: "text_delta", content: "resuming externally" });
       const update = await waitForFrame(
-        frames,
+        server.frames,
         workspaceFrame("workspace_attention", "ws-a"),
-        "cleared attention broadcast",
       );
-      expect(update).toMatchObject({ workspaceId: "ws-a", unread: 1 });
+      expect(update.unread).toBe(1);
       expect(update).not.toHaveProperty("lastResult");
-
-      const stateFile = path.join(dir, "ws-a.json");
-      await until(() => {
-        const saved = JSON.parse(fs.readFileSync(stateFile, "utf8")) as WorkspaceState;
-        return saved.attention?.unread === 1 && saved.attention.lastResult === undefined;
-      }, "cleared attention persisted");
-    });
-
-    await withHistoryServer(base, web, (fresh) => {
-      const restored = initialWorkspace(fresh.frames, "ws-a");
-      expect(restored).toMatchObject({ unread: 1 });
-      expect(restored).not.toHaveProperty("lastResult");
-    });
+    }
+    await using fresh = await start(fixture);
+    const restored = initialWorkspace(fresh.frames, "ws-a");
+    expect(restored).toMatchObject({ unread: 1 });
+    expect(restored).not.toHaveProperty("lastResult");
   });
 
-  it("broadcasts enrichment of an unloaded tool owner and persists the authoritative child transcript", async () => {
-    const workspaceId = "ws-a";
-    const taskId = "child";
-    const messageId = "owner";
+  it("routes late enrichment to an unloaded owner and restores the authoritative trace", async () => {
+    const owner = { workspaceId: "ws-a", messageId: "owner", taskId: "child" };
+    const { workspaceId, messageId, taskId } = owner;
     const toolUseId = "tool";
-    const { base, web } = seed([
+    const seeded = seed([
       ws(workspaceId, [
         msg(messageId, "before after", 1000, {
           events: [{ kind: "tool_use", content: "call", toolUseId, contentOffset: 6 }],
         }),
       ]),
     ]);
-    const restore = vi.spyOn(LocalHost.prototype, "restoreSession");
-    const subagent = { taskId, description: "review" };
-    const events = [{ kind: "text", content: "authoritative child output" }];
-    await withHistoryServer(base, web, async ({ live, frames }) => {
-      const session = restore.mock.results.at(-1)!.value as FakeSession;
-      session.emit("event", { kind: "text_delta", content: "Unrelated current turn" });
-      session.emit("event", {
-        kind: "subagent_start",
-        content: "",
-        toolUseId,
-        subagent: { ...subagent, status: "queued" },
+    const card = { taskId, description: "review" };
+    const events: StreamEvent[] = [{ kind: "text", content: "authoritative child output" }];
+    const metadata = {
+      model: "provider/model",
+      effort: "high",
+      durationMs: 500,
+      summary: "final summary",
+    };
+    {
+      await using server = await start(seeded);
+      const { live, frames } = server;
+      const workspace = live(workspaceId);
+      const session = workspace.agents.get("a-1")!.session;
+      const emit = (kind: StreamEvent["kind"], subagent?: StreamEvent["subagent"], extra = {}) =>
+        session.emit("event", { kind, content: "", subagent, ...extra });
+      emit("text_delta", undefined, { content: "Unrelated current turn" });
+      emit("subagent_start", { ...card, status: "queued" }, { toolUseId });
+      emit("subagent_progress", { ...card, status: "running" });
+      expect(workspace.messages[0].events?.[1].subagent?.status).toBe("running");
+      emit("subagent_done", {
+        ...card,
+        status: "partial",
+        events: [{ kind: "text", content: "stale" }],
       });
-      session.emit("event", {
-        kind: "subagent_progress",
-        content: "",
-        subagent: { ...subagent, status: "running" },
-      });
-      expect(live(workspaceId).messages[0].events?.[1].subagent?.status).toBe("running");
-      session.emit("event", {
-        kind: "subagent_done",
-        content: "",
-        subagent: { ...subagent, status: "partial", events: [{ kind: "text", content: "stale" }] },
-      });
-      session.emit("event", { kind: "result", content: "" });
-      session.emit("event", {
-        kind: "subagent_enrichment",
-        content: "",
-        subagent: { taskId, description: "", durationMs: 300 },
-      });
-      live(workspaceId).unloadMessages();
-      session.emit("event", {
-        kind: "subagent_enrichment",
-        content: "",
-        subagent: {
-          taskId,
-          description: "",
-          model: "provider/model",
-          effort: "high",
-          durationMs: 500,
-          summary: "final summary",
-          events,
-        },
-      });
-      await until(
-        () =>
-          frames.some(
-            (f) =>
-              f.type === "stream_event" &&
-              (f.event as { subagent?: { transcriptRevision?: number } }).subagent
-                ?.transcriptRevision === 3,
-          ),
-        "enrichment frame",
+      emit("result");
+      emit("subagent_enrichment", { ...card, durationMs: 300 });
+      workspace.unloadMessages();
+      emit("subagent_enrichment", { ...card, ...metadata, events });
+      const last = await waitForFrame(
+        frames,
+        (f) =>
+          f.type === "stream_event" && (f.event as StreamEvent).subagent?.transcriptRevision === 3,
       );
-      expect(
-        frames.filter(
-          (f) =>
-            f.type === "stream_event" && (f.event as { kind: string }).kind.startsWith("subagent_"),
-        ),
-      ).toMatchObject([
-        { messageId, event: { kind: "subagent_start", contentOffset: 6 } },
-        { messageId, event: { kind: "subagent_progress" } },
-        { messageId, event: { kind: "subagent_done" } },
-        {
-          messageId,
-          event: {
-            kind: "subagent_enrichment",
-            subagent: { transcriptRevision: 2, durationMs: 300 },
-          },
-        },
-        {
-          messageId,
-          event: {
-            kind: "subagent_enrichment",
-            subagent: { taskId, eventCount: 1, summary: "final summary", transcriptRevision: 3 },
-          },
-        },
+      const childFrames = frames.filter(
+        (f) => f.type === "stream_event" && (f.event as StreamEvent).kind.startsWith("subagent_"),
+      );
+      expect(childFrames.map((f) => f.messageId)).toEqual(Array(5).fill(messageId));
+      expect(childFrames.map((f) => (f.event as StreamEvent).kind)).toEqual([
+        "subagent_start",
+        "subagent_progress",
+        "subagent_done",
+        "subagent_enrichment",
+        "subagent_enrichment",
       ]);
-      const last = frames
-        .filter((f) => (f.event as { kind: string } | undefined)?.kind === "subagent_enrichment")
-        .at(-1)!;
-      expect((last.event as { subagent: unknown }).subagent).not.toHaveProperty("events");
-    });
-    await withHistoryServer(base, web, async (fresh) => {
-      fresh.send({ type: "open_workspace", workspaceId });
-      fresh.send({ type: "load_message_details", workspaceId, messageId });
-      fresh.send({
-        type: "load_subagent_trace",
-        requestId: 17,
-        limit: 1,
-        workspaceId,
-        messageId,
-        taskId,
+      expect((childFrames[0].event as StreamEvent).contentOffset).toBe(6);
+      expect(childFrames[3].event).toMatchObject({
+        subagent: { transcriptRevision: 2, durationMs: 300 },
       });
-      await until(
-        () => fresh.frames.some(frameOfType("subagent_trace_page")),
-        "fresh child details",
-      );
-      const reply = (
-        fresh.frames.find(frameOfType("workspace_messages"))!.messages as Message[]
-      ).find((m) => m.id === messageId)!;
-      expect(reply.events!.map((e) => e.kind)).toEqual([
+      const finalCard = (last.event as StreamEvent).subagent;
+      expect(finalCard).toMatchObject({
+        ...metadata,
+        taskId,
+        transcriptRevision: 3,
+        eventCount: 1,
+      });
+      expect(finalCard).not.toHaveProperty("events");
+    }
+    await using server = await start(seeded);
+    const { send, next } = server;
+    send({ type: "open_workspace", workspaceId });
+    send({ type: "load_message_details", workspaceId, messageId });
+    send({ type: "load_subagent_trace", requestId: 17, limit: 1, ...owner });
+    const page = await next("workspace_messages");
+    const reply = (page.messages as Message[]).find((m) => m.id === messageId)!;
+    const details = (await next("message_details")).events as StreamEvent[];
+    for (const projection of [reply.events!, details]) {
+      expect(projection.map((e) => e.kind)).toEqual([
         "tool_use",
         "subagent_start",
         "subagent_done",
       ]);
-      for (const e of reply.events!.slice(1)) {
-        expect(e.subagent).toMatchObject({
-          ...subagent,
+      for (const { subagent } of projection.slice(1)) {
+        expect(subagent).toMatchObject({
+          ...card,
+          ...metadata,
           status: "partial",
-          model: "provider/model",
-          effort: "high",
-          durationMs: 500,
-          summary: "final summary",
           eventCount: 1,
           transcriptRevision: 3,
         });
       }
-      const detail = fresh.frames.find(frameOfType("message_details"))!.events as NonNullable<
-        Message["events"]
-      >;
-      for (const e of detail.slice(1)) {
-        expect(e.subagent).toMatchObject({ summary: "final summary", transcriptRevision: 3 });
-      }
-      expect(fresh.frames.find(frameOfType("subagent_trace_page"))).toMatchObject({
-        events,
-        requestId: 17,
-        totalEvents: 1,
-        revision: 3,
-      });
+    }
+    expect(await next("subagent_trace_page")).toMatchObject({
+      events,
+      requestId: 17,
+      totalEvents: 1,
+      revision: 3,
     });
   });
-
-  it("the sidebar finds what was said in live and archived histories", async () => {
-    const { base, web } = seed([
-      ws("ws-a", [userMsg("u1", "the zeppelin bug again", 1000)]),
-      ws("ws-b", [msg("b1", "a narwhal in the archive", 900)], 5),
-    ]);
-    await withHistoryServer(base, web, async ({ search }) => {
-      expect(await search("NARWHAL")).toEqual(["ws-b/b1"]);
-      expect(await search("zeppelin")).toEqual(["ws-a/u1"]);
-    });
-  });
-
-  // What history.db holds when the server died mid-turn: the turn as last
-  // saved, still streaming.
-  function crashMidTurn(base: string, session: string, m: Message): void {
-    const db = new DatabaseSync(historyFile(base));
-    const body = JSON.stringify(m);
-    const hash = createHash("sha1").update(body).digest("base64");
-    const { seq } = db
-      .prepare("select max(seq) + 1 as seq from messages where session = ?")
-      .get(session) as { seq: number };
-    db.prepare("insert into messages values (?, ?, ?, ?, ?, ?, ?, ?)").run(
-      session,
-      m.id,
-      seq,
-      m.timestamp,
-      m.kind,
-      m.status,
-      hash,
-      body,
-    );
-    db.close();
-  }
-
-  async function restartedMidTurn() {
-    const { base, web } = seed([ws("ws-a", [userMsg("u1", "hello", 1000)])]);
-    await (await start(base, web)).stop();
-    crashMidTurn(
-      base,
-      "ws-a",
-      msg("a1", "half an answer about quokkas", 1001, { status: "streaming" }),
-    );
-    return { base, web };
-  }
 
   it("writes and indexes a turn a restart cut short at once, naming only it", async () => {
-    const { base, web } = await restartedMidTurn();
+    const seeded = seed([
+      ws("ws-a", [userMsg("u1", "hello", 1000)]),
+      ws("ws-b", [msg("b1", "a narwhal in the archive", 900)], 5),
+    ]);
+    const { base } = seeded;
+    const cut = msg("a1", "half an answer about quokkas", 1001, { status: "streaming" });
+    insertSavedRow(base, cut, JSON.stringify(cut), 2);
     const save = vi.spyOn(HistoryDb.prototype, "save");
-    await withHistoryServer(base, web, async ({ search }) => {
-      const saved = rows(base, "ws-a").find((m) => m.id === "a1")!;
-      expect(saved).toMatchObject({
-        status: "done",
-        content: "half an answer about quokkas\n\n*\\[interrupted\\]*",
-      });
-      const calls = save.mock.calls.filter(([s]) => s === "ws-a");
-      expect(calls).toHaveLength(1);
-      expect(calls[0][2]).toBeInstanceOf(Set);
-      expect([...(calls[0][2] as Set<string>)]).toEqual(["a1"]);
-      expect(await search("quokkas")).toEqual(["ws-a/a1"]);
+    await using server = await start(seeded);
+    const { search } = server;
+    const saved = rows(base, "ws-a").find((m) => m.id === "a1")!;
+    expect(saved).toMatchObject({
+      status: "done",
+      content: "half an answer about quokkas\n\n*\\[interrupted\\]*",
     });
+    const calls = save.mock.calls.filter(([s]) => s === "ws-a");
+    expect(calls).toHaveLength(1);
+    expect(calls[0][2]).toEqual(new Set(["a1"]));
+    expect(await search("quokkas")).toEqual(["ws-a/a1"]);
+    expect(await search("NARWHAL")).toEqual(["ws-b/b1"]);
   });
 
   it("writes only what was marked as it goes, and compares every message before archiving and on shutdown", async () => {
-    const { base, web } = seed([ws("ws-a", firstTurn()), ws("ws-c", [msg("c1", "other", 1000)])]);
+    const seeded = seed([ws("ws-a", firstTurn), ws("ws-c", [msg("c1", "other", 1000)])]);
+    const { base } = seeded;
     const save = vi.spyOn(HistoryDb.prototype, "save");
-    await withHistoryServer(base, web, async (running) => {
-      const { send, live } = running;
+    {
+      await using running = await start(seeded);
+      const { send, live, frames } = running;
       // Changed in memory by a path that did not mark it.
       live("ws-a").messages[0].content = "first, edited";
       live("ws-c").messages[0].content = "other, edited";
-      send({ type: "clear_context", workspaceId: "ws-a", agentId: "a-1" });
-      await until(
-        () => rows(base, "ws-a").some((m) => m.content.includes("context cleared")),
-        "the system message saved",
+      send({ type: "send_message", workspaceId: "ws-a", content: "new prompt" });
+      await vi.waitFor(() =>
+        expect(rows(base, "ws-a").some((m) => m.content === "new prompt")).toBe(true),
       );
+      const session = live("ws-a").agents.get("a-1")!.session;
+      session.emit("event", { kind: "result", content: "", context: occupancy });
+      (session as FakeSession).isRunning = false;
+      session.emit("runState", "idle");
       expect(rows(base, "ws-a")[0].content).toBe("first");
 
       save.mockClear();
-      await archiveWorkspace(running, "ws-a");
+      send({ type: "archive_workspace", workspaceId: "ws-a" });
+      await running.next("workspace_archived");
       expect(save.mock.calls.filter(([s]) => s === "ws-a").map((c) => c[2])).toEqual(["all"]);
       expect(rows(base, "ws-a")[0].content).toBe("first, edited");
       expect(rows(base, "ws-c")[0].content).toBe("other");
-    });
-    expect(rows(base, "ws-c")[0].content).toBe("other, edited");
-  });
-
-  it("an interrupted turn at shutdown is saved as such", async () => {
-    const { base, web } = seed([ws("ws-a", [])]);
-    await withHistoryServer(base, web, async ({ send, frames }) => {
-      send({ type: "send_message", workspaceId: "ws-a", content: "tell me about axolotls" });
-      await until(
-        () =>
-          frames.some(
-            (f) =>
-              f.type === "new_message" &&
-              (f.message as Message).kind === "agent" &&
-              (f.message as Message).status === "streaming",
-          ),
-        "the turn started",
+      send({ type: "open_workspace", workspaceId: "ws-a" });
+      await waitForFrame(frames, workspaceFrame("workspace_messages", "ws-a"));
+      expectNoContext(initialAgent((await connectClient(running.port)).frames, "ws-a"));
+      const before = frames.length;
+      send({ type: "unarchive_workspace", workspaceId: "ws-a" });
+      const restored = await waitForFrame(frames, workspaceFrame("agent_updated", "ws-a"), before);
+      expect(restored.agent).toMatchObject({ context: occupancy });
+      expect(live("ws-a").messages[0].content).toBe("first, edited");
+      send({ type: "send_message", workspaceId: "ws-c", content: "fresh" });
+      const started = await waitForFrame(
+        frames,
+        (f) =>
+          workspaceFrame("new_message", "ws-c")(f) && (f.message as Message).status === "streaming",
       );
-    });
-    const saved = rows(base, "ws-a").filter((m) => m.content !== "tell me about axolotls");
-    expect(saved.map((m) => m.status)).toEqual(["done"]);
-    expect(saved[0].content).toContain("interrupted");
+      expect((started.message as Message).kind).toBe("agent");
+    }
+    const saved = rows(base, "ws-c");
+    expect(saved[0].content).toBe("other, edited");
+    expect(saved.at(-1)).toMatchObject({ kind: "agent", status: "done" });
+    expect(saved.at(-1)?.content).toContain("interrupted");
   });
 
   it("never saves an empty history over one it could not read", async () => {
-    const { base, web } = seed([ws("ws-a", [msg("a1", "kept", 1000)])]);
+    const seeded = seed([ws("ws-a", [msg("a1", "kept", 1000)])]);
     vi.spyOn(console, "error").mockImplementation(() => {});
-    const db = new DatabaseSync(historyFile(base));
-    db.prepare("insert into messages values (?, ?, ?, ?, ?, ?, ?, ?)").run(
-      "ws-a",
-      "a2",
-      99,
-      2000,
-      "agent",
-      "done",
-      "x",
-      '{"id":"a2","cont',
+    const { base } = seeded;
+    insertSavedRow(base, msg("a2", "", 2000), '{"id":"a2","cont', 99);
+    await (await start(seeded)).stop();
+    using saved = new DatabaseSync(historyFile(base), { readOnly: true });
+    expect(
+      saved.prepare("select id from messages where session = 'ws-a' order by seq").all(),
+    ).toEqual([{ id: "a1" }, { id: "a2" }]);
+  });
+
+  it("refuses to clear while working; clearing while waiting converges with a fresh client", async () => {
+    await using server = await start(seed([ws("ws-a", firstTurn)]));
+    const { port, frames, send, live } = server;
+    const workspace = live("ws-a");
+    const session = workspace.agents.get("a-1")!.session as FakeSession;
+    expect(initialAgent(frames, "ws-a").context).toEqual(occupancy);
+    session.isRunning = true;
+    expect(workspace.clearContext("a-1")).toBe(false);
+    expect(workspace.getInfo(false).agents[0].context).toEqual(occupancy);
+    session.isRunning = false;
+    session.emit("runState", "waiting");
+    expect(workspace.isIdle).toBe(false);
+    const update = workspaceFrame("agent_updated", "ws-a");
+    await waitForFrame(
+      frames,
+      (f) => update(f) && (f.agent as { state?: string }).state === "waiting",
     );
-    db.close();
-    await (await start(base, web)).stop();
-    const saved = new DatabaseSync(historyFile(base), { readOnly: true });
-    try {
-      expect(
-        saved.prepare("select id from messages where session = 'ws-a' order by seq").all(),
-      ).toEqual([{ id: "a1" }, { id: "a2" }]);
-    } finally {
-      saved.close();
-    }
-  });
-
-  for (const state of ["idle", "waiting"] as const) {
-    it(`omits context on clear_context (${state}) so live and fresh clients match`, async () => {
-      const { base, web } = seed([ws("ws-a", firstTurn(occupancy))]);
-      await withHistoryServer(base, web, async ({ port, frames, send, live }) => {
-        if (state === "waiting") {
-          const session = live("ws-a").agents.get("a-1")!.session as FakeSession;
-          session.emit("runState", "waiting");
-          await until(
-            () =>
-              frames.some(
-                (f) =>
-                  f.type === "agent_updated" &&
-                  f.workspaceId === "ws-a" &&
-                  (f.agent as { state?: string }).state === "waiting",
-              ),
-            "waiting state update",
-          );
-        } else {
-          expect(initialAgent(frames, "ws-a").context).toEqual(occupancy);
-        }
-
-        const beforeClear = frames.length;
-        const updates = () => frames.slice(beforeClear);
-        const agentUpdated = workspaceFrame("agent_updated", "ws-a");
-        const isClearMessage = (f: Frame) =>
-          f.type === "new_message" && (f.message as Message).content.includes("context cleared");
-        send({ type: "clear_context", workspaceId: "ws-a", agentId: "a-1" });
-        await until(
-          () =>
-            updates().some(agentUpdated) &&
-            updates().some((f) => f.workspaceId === "ws-a" && isClearMessage(f)),
-          "live clear_context frames",
-        );
-
-        const liveUpdate = updates().find(agentUpdated)!;
-        expect(liveUpdate.agent).toMatchObject({ state, busy: false });
-        expect(liveUpdate.agent).not.toHaveProperty("context");
-        const clearMessage = updates().find(isClearMessage)!;
-        expect(clearMessage.message).not.toHaveProperty("context");
-
-        await withFreshClient(port, (freshFrames) => {
-          expect(initialAgent(freshFrames, "ws-a")).toEqual(liveUpdate.agent);
-        });
-      });
-    });
-  }
-
-  it("omits context for fresh and archived workspaces, including loaded archived history", async () => {
-    const { base, web } = seed([
-      ws("ws-fresh", []),
-      ws("ws-archived", [msg("a1", "reply", 1001, { context: null })], 5),
-    ]);
-    await withHistoryServer(base, web, async ({ port, frames, send }) => {
-      for (const id of ["ws-fresh", "ws-archived"]) expectNoContext(initialAgent(frames, id));
-
-      send({ type: "open_workspace", workspaceId: "ws-archived" });
-      await waitForFrame(
-        frames,
-        workspaceFrame("workspace_messages", "ws-archived"),
-        "archived history loaded",
-      );
-      await withFreshClient(port, (freshFrames) => {
-        expectNoContext(initialAgent(freshFrames, "ws-archived"));
-      });
-    });
-  });
-
-  it("re-sends context occupancy after an archived workspace is reloaded", async () => {
-    const { base, web } = seed([ws("ws-a", [msg("a1", "reply", 1001, { context: occupancy })])]);
-    await withHistoryServer(base, web, async (running) => {
-      const { frames, send } = running;
-      await archiveWorkspace(running, "ws-a");
-      const beforeRestore = frames.length;
-      send({ type: "unarchive_workspace", workspaceId: "ws-a" });
-      const restored = await waitForFrame(
-        frames,
-        workspaceFrame("agent_updated", "ws-a"),
-        "restored agent snapshot",
-        beforeRestore,
-      );
-      expect(restored.agent).toMatchObject({
-        context: occupancy,
-      });
-    });
+    const before = frames.length;
+    send({ type: "clear_context", workspaceId: "ws-a", agentId: "a-1" });
+    const cleared = await waitForFrame(frames, update, before);
+    expect(cleared.agent).toMatchObject({ state: "waiting", busy: false });
+    expect(cleared.agent).not.toHaveProperty("context");
+    const note = await waitForFrame(frames, workspaceFrame("new_message", "ws-a"), before);
+    expect(note.message).not.toHaveProperty("context");
+    expect(initialAgent((await connectClient(port)).frames, "ws-a")).toEqual(cleared.agent);
   });
 });

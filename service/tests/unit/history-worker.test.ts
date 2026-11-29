@@ -1,31 +1,28 @@
-// The search index in its worker thread, as the server bundle runs it: the
-// worker is built from history-worker.ts with the bundle's options, beside
-// nothing else, and a HistoryService pointed at it.
+// Exercise the bundled index worker and the SQL subprocess it calls.
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from "vitest";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { Worker } from "worker_threads";
 import { buildSync } from "esbuild";
-import { historyMessage as msg, setupHistoryIndexes } from "./helpers/history";
+import { historyMessage as msg, setupHistory } from "./helpers/history";
+import type { SearchQuery } from "../../src/workspace/history-index";
 import type { Message } from "../../src/workspace/workspace";
 
 let out: string;
 let workerFile: string;
 beforeAll(() => {
   out = fs.mkdtempSync(path.join(os.tmpdir(), "agent-team-worker-build-"));
+  workerFile = path.join(out, "history-worker.js");
   buildSync({
     bundle: true,
     format: "cjs",
     platform: "node",
     target: "node26",
-    entryPoints: {
-      "history-worker": path.resolve(__dirname, "../../src/workspace/history-worker.ts"),
-    },
-    outdir: out,
+    entryPoints: [path.resolve(__dirname, "../../src/workspace/history-worker.ts")],
+    outfile: workerFile,
     logLevel: "silent",
   });
-  workerFile = path.join(out, "history-worker.js");
 });
 afterAll(() => fs.rmSync(out, { recursive: true, force: true }));
 
@@ -37,13 +34,8 @@ afterEach(() => {
 type Internals = { workerFile: string; worker: Worker | null };
 
 function setup() {
-  const {
-    indexes: { threaded, local },
-    save,
-  } = setupHistoryIndexes("agent-team-worker-", {
-    threaded: "index-worker.db",
-    local: "index-local.db",
-  });
+  const { history: threaded, save, openIndex } = setupHistory();
+  const local = openIndex("index-local.db");
   const internals = threaded as unknown as Internals;
   internals.workerFile = workerFile;
   save("w1", history);
@@ -85,12 +77,12 @@ const history: Message[] = [
 describe("the history index in its worker thread", () => {
   it("answers every kind of question as it does in-process, errors included", async () => {
     const { threaded, local, worker } = setup();
-    const search = { terms: ["zebra"], kinds: ["said", "tool_output"] as const, limit: 10 };
-    const hits = await threaded.search({ ...search, kinds: [...search.kinds] });
+    const search: SearchQuery = { terms: ["zebra"], kinds: ["said", "tool_output"], limit: 10 };
+    const hits = await threaded.search(search);
     expect(worker()).not.toBeNull();
-    expect(hits).toEqual(await local.search({ ...search, kinds: [...search.kinds] }));
+    expect(hits).toEqual(await local.search(search));
     expect(hits.hits.map((h) => `${h.message} ${h.kind}`)).toEqual(["m2 tool_output", "m1 said"]);
-    const entry = hits.hits[0].entry;
+    const [{ entry }] = hits.hits;
     expect(await threaded.read(entry, 2, 1)).toEqual(await local.read(entry, 2, 1));
     expect(await threaded.read(999, 1, 1)).toBeNull();
     expect(await threaded.entries("w1", ["m2"])).toEqual(await local.entries("w1", ["m2"]));
@@ -121,13 +113,9 @@ describe("the history index in its worker thread", () => {
     expect(post.mock.calls.filter(([m]) => (m as { changed?: true }).changed)).toHaveLength(1);
     const found = await threaded.search({ terms: ["giraffe"], limit: 10 });
     expect(found.hits.map((h) => h.message)).toEqual(["n4"]);
-  });
-
-  it("finds what was just saved, or says it is not searchable yet", async () => {
-    const { threaded, save } = await withStartedWorker();
-    save("w1", [...history, msg("m3", "a new okapi", 3)]);
-    const r = await threaded.search({ terms: ["okapi"], limit: 10 });
-    expect(r.hits.length > 0 || r.pending > 0).toBe(true);
+    save("w1", [msg("fresh", "okapi")]);
+    const latest = await threaded.search({ terms: ["okapi"], limit: 1 });
+    expect(latest.hits[0]?.message === "fresh" || latest.pending > 0).toBe(true);
   });
 
   it("kills an SQL query that runs too long, and answers the next", async () => {

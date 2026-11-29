@@ -21,13 +21,42 @@ type PageOptions = BrowserContextOptions & {
   ignoreConsoleError?: (message: ConsoleMessage, origin: string) => boolean;
 };
 
-export async function startDemoJourney(prefix: string, prepare?: Prepare) {
+export async function runDemoJourney(
+  prefix: string,
+  { timeout, ignoreConsoleError, ...options }: PageOptions,
+  run: (
+    page: Page,
+    fixture: { dir: string; seed: SeedDemoResult; server: Server; origin: string },
+  ) => Promise<void>,
+  prepare?: Prepare,
+) {
   ensureWebviewBuilt();
   const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
   const previousHost = process.env.AGENT_TEAM_HOST;
   let server: Server | undefined;
   let browser: Browser | undefined;
-  const close = async () => {
+  try {
+    const seed = seedDemo(dir, { quiet: true, writeConfig: true });
+    prepare?.(dir, seed);
+    closeHistory(dir);
+    process.env.AGENT_TEAM_HOST = "127.0.0.1";
+    server = new Server(0, dir, join(__dirname, "../../../dist/webview"));
+    const origin = `http://127.0.0.1:${await server.listening}`;
+    browser = await chromium.launch();
+    const context = await browser.newContext(options);
+    const errors: string[] = [];
+    context.on("page", (page) => {
+      page.on("console", (message) => {
+        if (message.type() === "error" && !ignoreConsoleError?.(message, origin))
+          errors.push(message.text());
+      });
+      page.on("pageerror", (error) => errors.push(error.message));
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(timeout);
+    await run(page, { dir, seed, server, origin });
+    expect(errors, "Chromium errors").toEqual([]);
+  } finally {
     try {
       await browser?.close();
     } finally {
@@ -41,53 +70,5 @@ export async function startDemoJourney(prefix: string, prepare?: Prepare) {
         await rm(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
       }
     }
-  };
-  try {
-    const seed = seedDemo(dir, { quiet: true, writeConfig: true });
-    prepare?.(dir, seed);
-    closeHistory(dir);
-    process.env.AGENT_TEAM_HOST = "127.0.0.1";
-    server = new Server(0, dir, join(__dirname, "../../../dist/webview"));
-    const origin = `http://127.0.0.1:${await server.listening}`;
-    const chromiumBrowser = (browser = await chromium.launch());
-    const openPage = async ({ timeout, ignoreConsoleError, ...options }: PageOptions) => {
-      const context = await chromiumBrowser.newContext(options);
-      const consoleErrors: string[] = [];
-      const pageErrors: string[] = [];
-      context.on("page", (page) => {
-        page.on("console", (message) => {
-          if (message.type() === "error" && !ignoreConsoleError?.(message, origin))
-            consoleErrors.push(message.text());
-        });
-        page.on("pageerror", (error) => pageErrors.push(error.stack ?? error.message));
-      });
-      const page = await context.newPage();
-      page.setDefaultTimeout(timeout);
-      const assertClean = () => {
-        expect(consoleErrors, "Chromium console errors").toEqual([]);
-        expect(pageErrors, "Uncaught Chromium errors").toEqual([]);
-      };
-      return { page, assertClean };
-    };
-    return { dir, seed, server, origin, openPage, close };
-  } catch (error) {
-    await close();
-    throw error;
-  }
-}
-
-export async function runDemoJourney(
-  prefix: string,
-  options: PageOptions,
-  run: (page: Page, fixture: Awaited<ReturnType<typeof startDemoJourney>>) => Promise<void>,
-  prepare?: Prepare,
-) {
-  const fixture = await startDemoJourney(prefix, prepare);
-  try {
-    const { page, assertClean } = await fixture.openPage(options);
-    await run(page, fixture);
-    assertClean();
-  } finally {
-    await fixture.close();
   }
 }

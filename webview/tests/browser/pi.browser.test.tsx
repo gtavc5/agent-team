@@ -1,4 +1,4 @@
-import { act, cleanup, render } from "@testing-library/react";
+import { act, render } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import { readTracePage } from "../../../shared/subagent-trace";
@@ -11,7 +11,7 @@ import type { SubagentStatus } from "../../../shared/subagent-status";
 import { emptyUi, receiveUi } from "../../src/state/extensionUi";
 import { ExtensionUi } from "../../src/workspace/ExtensionUi";
 import { FakeSocket, initFrame, messagePage } from "../fakeSocket";
-import { mountSocketApp } from "../helpers/appBrowserKit";
+import { cleanupSocketApp, mountSocketApp } from "../helpers/appBrowserKit";
 import { nextPaint } from "../helpers/browser";
 import { agent, message, newMessageFrame, subagentEvent, workspace } from "../helpers/fixtures";
 import { get, rect } from "../helpers/transcriptBrowserKit";
@@ -103,7 +103,7 @@ function mountHistory(messages: Message[]) {
 }
 
 const requestTrace = async (sock: FakeSocket, owner: Message, child: Child, count = 1) => {
-  const requests = () => sock.frames().filter(({ type }) => type === "load_subagent_trace");
+  const requests = () => sock.frames("load_subagent_trace");
   await expect.poll(() => requests().length).toBe(count);
   const request = requests().at(-1)!;
   expect(request).toMatchObject({ workspaceId: ws.id, messageId: owner.id, taskId: child.taskId });
@@ -135,13 +135,7 @@ function historyEvent({
   return { ...event, subagent: summary };
 }
 
-afterEach(() => {
-  cleanup();
-  document.getElementById("root")?.remove();
-  vi.unstubAllGlobals();
-  FakeSocket.instances = [];
-  localStorage.clear();
-});
+afterEach(cleanupSocketApp);
 
 it("opens the recorded foreground siblings by keyboard without changing child or transcript widths", async () => {
   await page.viewport(1280, 800);

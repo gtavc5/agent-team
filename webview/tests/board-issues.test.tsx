@@ -2,10 +2,9 @@
 // the links between issues and objectives both ways.
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, fireEvent, within, screen } from "@testing-library/react";
-import { BoardPage } from "../src/project/BoardPage";
 import { MdBlock } from "../src/chat/markdown";
-import type { Issue, IssueModule, IssueModules } from "../src/state/useServer";
-import { boardProject, boardProps, renderBoard } from "./helpers/board";
+import type { IssueModules } from "../src/state/useServer";
+import { boardProject, issue, issueModule as mod, renderBoard } from "./helpers/board";
 import { objective as o } from "./helpers/fixtures";
 
 const project = boardProject([
@@ -17,23 +16,6 @@ const project = boardProject([
   o("index/hosts", { title: "Hosts" }),
 ]);
 
-const mod = (id: string, over: Partial<IssueModule> = {}): IssueModule => ({
-  id,
-  title: id,
-  objectives: [],
-  issues: [],
-  groups: [],
-  updatedAt: 0,
-  ...over,
-});
-const issue = (id: string, over: Partial<Issue> = {}): Issue => ({
-  id,
-  state: "open",
-  tags: [],
-  text: `text of ${id}`,
-  objectives: [],
-  ...over,
-});
 const issues: IssueModules = [
   mod("02-hosting", {
     title: "宿主选择与依赖图（hosting.cpp、dependency_graph.cpp）",
@@ -166,19 +148,11 @@ describe("issues on the objectives' side", () => {
 describe("issue filter and link boundaries", () => {
   it("keeps a picked tag on show, to be cleared, once no issue has it", () => {
     const one = [mod("m", { issues: [issue("a", { tags: ["崩溃"] }), issue("b")] })];
-    const props = boardProps();
-    const { rerender } = render(<BoardPage project={project} issues={one} {...props} />);
+    const { update } = page(project, one);
     fireEvent.click(screen.getByRole("button", { name: /^Issues/ }));
     fireEvent.click(nav().getByRole("button", { name: /^崩溃/ }));
     expect(rows()).toEqual(["a"]);
-    rerender(
-      <BoardPage
-        project={project}
-        issues={[mod("m", { issues: [issue("b")] })]}
-        {...props}
-        sessions={new Map()}
-      />,
-    );
+    update(project, { issues: [mod("m", { issues: [issue("b")] })], sessions: new Map() });
     const chip = nav().getByRole("button", { name: /^崩溃/ });
     expect(chip.getAttribute("aria-pressed")).toBe("true");
     fireEvent.click(chip);

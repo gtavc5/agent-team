@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { availableParallelism } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { formatTestLocFailure, measureTestLoc } from "./test-loc-ratio.mjs";
 import { entryHint, rerunCommand, useNativeReporter } from "./test-reporter.mjs";
 
 const [workspace, tier, ...args] = process.argv.slice(2);
@@ -30,7 +31,11 @@ async function runRoot() {
   const parallel = async (...runs) => (await Promise.all(runs)).find(Boolean) ?? 0;
   const workers = Math.max(1, Math.min(4, Math.ceil(availableParallelism() / 3)));
   const workerFlag = `--maxWorkers=${workers}`;
-  const tooling = () => runAsync(["--test", "scripts/capture-tooling.test.ts"], repo);
+  const tooling = () =>
+    runAsync(
+      ["--test", "scripts/capture-tooling.test.ts", "scripts/test-loc-ratio.test.mjs"],
+      repo,
+    );
   const browser = () => workspaceRun("webview", "browser", ["--from-suite", workerFlag]);
   const browserE2e = (files) =>
     workspaceRun("service", "e2e", [
@@ -47,6 +52,11 @@ async function runRoot() {
         (args.length ? 0 : tooling())
       );
     case "fast": {
+      const failure = formatTestLocFailure(measureTestLoc(repo));
+      if (failure) {
+        console.error(failure);
+        return 1;
+      }
       // Preserve CLI behavior (including native reporter stdout) for explicit arguments.
       if (args.length)
         return (await workspaceRun("service", tier, args)) || workspaceRun("webview", tier, args);

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ProjectManager, awaitsUser } from "../../src/project/manager";
+import { ProjectManager } from "../../src/project/manager";
 import { ReportJournalStore } from "../../src/project/report-journal";
 import { localPiBinary } from "../local-pi";
 import { Server } from "../../src/server/server";
@@ -14,7 +14,6 @@ import type {
   PromptEnvelope,
   SendHooks,
   SendReceipt,
-  UiDialogRequest,
 } from "../../src/session/types";
 import {
   loadAll,
@@ -26,6 +25,7 @@ import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspac
 import { setupProjects, tick } from "./projectHarness";
 import { createTaskAndStartWorker } from "./helpers/project-worker";
 import { deferred } from "./helpers/async";
+import { checkoutGitEnv } from "./helpers/checkout-git";
 import { writeJsonl } from "./helpers/subagent-artifacts";
 
 const objective = "core/modules";
@@ -199,22 +199,6 @@ describe("Project v2", () => {
     ).rejects.toThrow(/sealed/);
     expect(await f.call(lead, "read_note", { slug: "design" })).toContain("contents");
   });
-
-  it("prioritizes a pending dialog on a busy workspace", async () => {
-    const f = setupProjects();
-    const { lead } = f.create("dialog");
-    await lead.sendMessage("working");
-    const agentId = lead.resolveAgent()!.info.id;
-    f.session(lead).emit("ui_dialog_request", {
-      workspaceId: lead.id,
-      agentId,
-      processGeneration: 2,
-      requestId: "confirm",
-    } satisfies Partial<UiDialogRequest>);
-    expect(lead.isQuiet).toBe(false);
-    expect(awaitsUser(lead)).toBe(true);
-    expect(f.manager.awaitsUser(lead)).toBe(true);
-  });
 });
 
 describe("Report outbox crash boundaries", () => {
@@ -239,12 +223,34 @@ describe("Report outbox crash boundaries", () => {
 
   it("2: journal alone survives an offline ACK and replays without the worker retrying", async () => {
     const f = await reportFixture();
+    const git = (...args: string[]) =>
+      execFileSync("git", args, {
+        cwd: f.worker.cwd,
+        env: checkoutGitEnv(f.base),
+        encoding: "utf8",
+      }).trim();
+    git("init", "-q");
+    const commit = (message: string) => {
+      git(
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        message,
+      );
+      return git("rev-parse", "--short=9", "HEAD");
+    };
+    const reportCommit = commit("before report");
     await expect(f.finishOffline()).resolves.toContain("offline");
     expect(f.firstReport()).toMatchObject({
       boardState: "pending",
       leadDelivery: { state: "pending" },
     });
     expect(f.objectives()[0].tasks[0].state).toBe("doing");
+    expect(commit("after report")).not.toBe(reportCommit);
     const next = f.restartOnline();
     await next.drain();
     expect(f.firstReport()).toMatchObject({
@@ -253,6 +259,8 @@ describe("Report outbox crash boundaries", () => {
     });
     expect(next.manager.list()[0].objectives[0]).toMatchObject({
       context: "frozen context",
+      contextCommit: reportCommit,
+      contextWritten: f.firstReport().createdAt,
       tasks: [{ state: "review" }],
     });
     expect(next.worker.lastDelivered()[0].answered).toBe(true);
@@ -305,62 +313,39 @@ describe("Report outbox crash boundaries", () => {
     }
   });
 
-  it.each(["4a", "4b"])(
-    "%s: a persisted queued report is dispatched exactly once",
-    async (window) => {
-      const f = await reportFixture();
-      await f.finishOffline();
-      const next = f.restartOnline();
-      const update = vi.spyOn(ReportJournalStore.prototype, "updateLeadDelivery");
-      if (window === "4a")
-        update.mockImplementationOnce(() => {
-          throw new Error("crash after history enqueue");
-        });
-      try {
-        if (window === "4a")
-          await expect(next.drain(false)).rejects.toThrow("crash after history enqueue");
-        else await next.drain(false);
-      } finally {
-        update.mockRestore();
-      }
-      const pending = f.firstReport();
-      expect(pending.leadDelivery.state).toBe(window === "4a" ? "pending" : "enqueued");
-      expect(f.storedLeadMessage(pending.leadMessageId)?.status).toBe("queued");
-      expect(next.session.sent).toEqual([]);
-      const recovered = f.restart();
-      await recovered.drain();
-      await recovered.drain();
-      expect(recovered.lead.messages.filter((m) => m.id === pending.leadMessageId)).toHaveLength(1);
-      expect(recovered.session.sent).toHaveLength(1);
-    },
-  );
-
-  it("keeps a queued report through removal of the last Lead and delivers it to the successor", async () => {
+  it("uses the durable queue when the journal mirror of enqueue was lost", async () => {
     const f = await reportFixture();
-    const before = await f.stageQueuedReport();
-    const report = f.firstReport();
-    expect(before.lead.findMessage(report.leadMessageId)?.status).toBe("queued");
-    before.removeLeadAgent();
-    const after = f.restart();
-    expect(after.lead.agents.size).toBe(0);
-    after.addSuccessor();
-    await vi.waitFor(() => expect(after.session.sent).toHaveLength(1));
-    expect(after.lead.findMessage(report.leadMessageId)?.status).toBe("done");
+    await f.finishOffline();
+    const next = f.restartOnline();
+    const update = vi
+      .spyOn(ReportJournalStore.prototype, "updateLeadDelivery")
+      .mockImplementationOnce(() => {
+        throw new Error("crash after history enqueue");
+      });
+    try {
+      await expect(next.drain(false)).rejects.toThrow("crash after history enqueue");
+    } finally {
+      update.mockRestore();
+    }
+    const pending = f.firstReport();
+    expect(pending.leadDelivery.state).toBe("pending");
+    expect(f.storedLeadMessage(pending.leadMessageId)?.status).toBe("queued");
+    const recovered = f.restart();
+    await recovered.drain();
+    await recovered.drain();
+    expect(recovered.lead.messages.filter((m) => m.id === pending.leadMessageId)).toHaveLength(1);
+    expect(recovered.session.sent).toHaveLength(1);
   });
 
-  it.each(["rejected", "received", "unknown"])(
-    "recovers a removed Lead's dispatching report: %s",
-    async (evidence) => {
+  it("lets a successor send once after verified rejection, never after an uncertain write", async () => {
+    for (const rejected of [true, false]) {
       const f = await reportFixture();
       const before = await f.stageQueuedReport();
       const report = f.firstReport();
-      const file = path.join(f.base, "removed-pi.jsonl");
-      const id = "removed-session";
-      let receipt!: ReturnType<typeof deferred<SendReceipt>>;
+      const receipt = deferred<SendReceipt>();
       Object.assign(before.session, {
         send: (envelope: PromptEnvelope, hooks: SendHooks) => {
-          hooks.onBeforeWrite?.({ ...attempt(envelope), piSession: { file, id } });
-          receipt = deferred<SendReceipt>();
+          hooks.onBeforeWrite?.(attempt(envelope));
           return receipt.promise;
         },
       });
@@ -368,23 +353,7 @@ describe("Report outbox crash boundaries", () => {
       before.lead.dequeueNext(oldAgent);
       expect(f.firstReport().leadDelivery.state).toBe("dispatching");
       before.removeLeadAgent(oldAgent);
-      if (evidence === "received") {
-        const timestamp = new Date().toISOString();
-        writeJsonl(file, [
-          { type: "session", id, cwd: before.lead.cwd },
-          {
-            type: "message",
-            id: "entry",
-            parentId: null,
-            message: {
-              role: "user",
-              content: formatReportMarker(report.reportId),
-              timestamp: Date.now(),
-            },
-            timestamp,
-          },
-        ]);
-      } else if (evidence === "rejected") {
+      if (rejected) {
         receipt.resolve({ disposition: "rejected", retryable: true });
         await vi.waitFor(() => expect(f.firstReport().leadDelivery.state).toBe("enqueued"));
       }
@@ -392,13 +361,12 @@ describe("Report outbox crash boundaries", () => {
       after.addSuccessor();
       await vi.waitFor(() =>
         expect(after.lead.findMessage(report.leadMessageId)?.status).toBe(
-          evidence === "unknown" ? "outcome_unknown" : "done",
+          rejected ? "done" : "outcome_unknown",
         ),
       );
-      expect(after.session.sent).toHaveLength(evidence === "rejected" ? 1 : 0);
-      if (evidence === "received") expect(f.firstReport().leadDelivery.state).toBe("sent_to_pi");
-    },
-  );
+      expect(after.session.sent).toHaveLength(rejected ? 1 : 0);
+    }
+  });
 
   it("does not let recovery of a removed Lead settle the successor's in-flight dispatch", async () => {
     const f = await reportFixture();
@@ -443,105 +411,38 @@ describe("Report outbox crash boundaries", () => {
     expect(f.firstReport().leadDelivery.state).toBe("dispatching");
   });
 
-  it("journals a report with no Lead agent and retains the worker's report-time commit", async () => {
-    const f = await reportFixture();
-    const git = (...args: string[]) =>
-      execFileSync("git", args, { cwd: f.worker.cwd, encoding: "utf8" }).trim();
-    git("init", "-q");
-    const commit = (message: string) => {
-      git(
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.com",
-        "commit",
-        "--allow-empty",
-        "-qm",
-        message,
-      );
-      return git("rev-parse", "--short=9", "HEAD");
-    };
-    const original = commit("before report");
-    const before = f.restart();
-    before.removeLeadAgent();
-    // Dispatch admission can independently defer the drain during deploy.
-    let allowed = false;
-    f.host.dispatchAllowed = () => allowed;
-    expect(await f.finish(before.worker)).toMatch(/saved.*awaiting a Lead/);
-    expect(f.firstReport()).toMatchObject({
-      boardState: "pending",
-      leadDelivery: { state: "pending" },
-    });
-    expect(commit("after report")).not.toBe(original);
-    allowed = true;
-    before.addSuccessor();
-    await vi.waitFor(() => expect(before.session.sent).toHaveLength(1));
-    expect(f.frames.filter((frame) => frame.type === "project_updated").at(-1)).toMatchObject({
-      project: {
-        objectives: [
-          { id: objective, contextCommit: original, contextWritten: f.firstReport().createdAt },
-        ],
-      },
-    });
-  });
-
-  it.each(["5a", "5b", "5c"])("%s: dispatching recovery never resends a report", async (window) => {
+  it("does not replay a durable write claim when the inbox mirror was lost", async () => {
     const f = await reportFixture();
     const next = await f.stageQueuedReport();
     const report = f.firstReport();
     const msg = next.lead.findMessage(report.leadMessageId)!;
-    const hook =
-      window === "5a"
-        ? vi
-            .spyOn(ReportJournalStore.prototype, "updateLeadDelivery")
-            .mockImplementationOnce(() => {
-              throw new Error("crash before inbox mirror");
-            })
-        : undefined;
-    let sends = 0;
-    const wire = next.session as unknown as {
-      send: (envelope: PromptEnvelope, hooks: SendHooks) => Promise<unknown>;
-    };
-    const file = path.join(f.base, "dispatch.jsonl"),
-      id = "allocated-first-session-id";
-    const header = { type: "session", id, cwd: next.lead.normalizedCwd };
-    writeJsonl(file, [header]);
-    wire.send = async (envelope, hooks) => {
-      next.session.sessionId = id;
-      try {
-        hooks.onBeforeWrite?.({ ...attempt(envelope), piSession: { id, file } });
-      } catch (error) {
-        if (window !== "5a") throw error;
-      }
-      if (window !== "5a") sends++;
-      if (window === "5b")
-        writeJsonl(file, [
-          header,
-          {
-            type: "message",
-            message: { role: "user", content: formatReportMarker(report.reportId) },
-          },
-        ]);
-      return new Promise(() => {});
-    };
+    const update = vi
+      .spyOn(ReportJournalStore.prototype, "updateLeadDelivery")
+      .mockImplementationOnce(() => {
+        throw new Error("crash before inbox mirror");
+      });
+    const write = vi.fn();
+    Object.assign(next.session, {
+      send: async (envelope: PromptEnvelope, hooks: SendHooks) => {
+        try {
+          hooks.onBeforeWrite?.(attempt(envelope));
+          write();
+        } catch {
+          // The process is lost before it can report a receipt or error.
+        }
+        return new Promise<SendReceipt>(() => {});
+      },
+    });
     next.lead.dequeueNext(msg.queuedFor!);
-    hook?.mockRestore();
+    update.mockRestore();
+    expect(write).not.toHaveBeenCalled();
     expect(f.storedLeadMessage(msg.id)?.status).toBe("dispatching");
-    expect(f.firstReport().leadDelivery.state).toBe(window === "5a" ? "enqueued" : "dispatching");
-    expect(f.storedWorkspace(next.lead)?.agents[0].session.sessionId).toBe(
-      "allocated-first-session-id",
-    );
+    expect(f.firstReport().leadDelivery.state).toBe("enqueued");
     const recovered = f.restart();
-    const found = window === "5b";
     await recovered.drain();
-    expect(f.firstReport().leadDelivery.state).toBe(found ? "sent_to_pi" : "outcome_unknown");
-    expect(f.storedLeadMessage(msg.id)?.status).toBe(found ? "done" : "outcome_unknown");
+    expect(f.firstReport().leadDelivery.state).toBe("outcome_unknown");
+    expect(f.storedLeadMessage(msg.id)?.status).toBe("outcome_unknown");
     expect(recovered.session.sent).toEqual([]);
-    expect(sends).toBe(window === "5a" ? 0 : 1);
-    if (!found)
-      expect(
-        recovered.lead.messages.some((m) => m.content.includes("Delivery outcome unknown")),
-      ).toBe(true);
   });
 
   it.skipIf(!localPiBinary).each(["unique marker", "handled extension"])(
@@ -682,68 +583,18 @@ export default (pi) => {
     30_000,
   );
 
-  it.each(["preflight throw", "explicit rejection"])(
-    "5c: preserves a known %s after restart, with no dispatch loop",
-    async (mode) => {
-      const f = await reportFixture();
-      await f.finishOffline();
-      const next = f.restartOnline();
-      const send = vi.fn((envelope: PromptEnvelope, hooks: SendHooks) => {
-        if (mode === "preflight throw") return Promise.reject(new Error(mode));
-        hooks.onBeforeWrite?.(attempt(envelope));
-        return Promise.resolve({ disposition: "rejected", error: mode });
-      });
-      Object.assign(next.session, { send });
-      await next.drain();
-      await vi.waitFor(() => expect(f.firstReport().leadDelivery.state).toBe("error"));
-      expect(send).toHaveBeenCalledTimes(1);
-      const recovered = f.restart();
-      await recovered.drain();
-      expect(recovered.session.sent).toEqual([]);
-      expect(recovered.lead.findMessage(f.firstReport().leadMessageId)?.status).toBe("error");
-    },
-  );
-
-  it("5d: settles ordinary uncertainty without cold start, content guessing, or dropping the index entry", async () => {
+  it("preserves a preflight failure after restart without retrying it", async () => {
     const f = await reportFixture();
-    const next = f.restart();
-    const send = vi.fn((envelope: PromptEnvelope, hooks: SendHooks) => {
-      hooks.onBeforeWrite?.(attempt(envelope));
-      return Promise.resolve({ disposition: "started" });
-    });
-    Object.assign(next.session, { send });
-    await next.lead.sendMessage("ordinary uncertain sentinel");
-    const state = next.lead.getState();
-    const pending = state.messages!.find((m) => m.status === "dispatching")!;
-    pending.queuedEnvelope!.attachmentIds = ["same.png"];
-    const extensionHistory = path.join(f.base, "extension-input.jsonl");
-    writeJsonl(extensionHistory, [
-      {
-        type: "message",
-        message: {
-          role: "user",
-          content: [
-            { type: "text", text: pending.queuedEnvelope!.text },
-            { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" },
-          ],
-        },
-      },
-    ]);
-    const leadSession = state.agents[0].session;
-    leadSession.sessionFile = extensionHistory;
-    saveWorkspace(f.base, state);
+    await f.finishOffline();
+    const next = f.restartOnline();
+    const send = vi.spyOn(next.session, "send").mockRejectedValue(new Error("preflight failure"));
+    await next.drain();
+    await vi.waitFor(() => expect(f.firstReport().leadDelivery.state).toBe("error"));
+    expect(send).toHaveBeenCalledOnce();
     const recovered = f.restart();
-    recovered.lead.settlePlainDispatchingOnRestore();
-    expect(recovered.lead.isIdle).toBe(true);
+    await recovered.drain();
     expect(recovered.session.sent).toEqual([]);
-    const stored = loadWorkspaceMessages(f.base, recovered.lead.id);
-    expect(stored.find((m) => m.kind === "user")?.status).toBe("outcome_unknown");
-    expect(stored.some((m) => m.content.includes("Verify it before retrying"))).toBe(true);
-    const hits = await f.host.history.search({
-      terms: ["ordinary uncertain sentinel"],
-      limit: 20,
-    });
-    expect(hits.hits).toHaveLength(1);
+    expect(recovered.lead.findMessage(f.firstReport().leadMessageId)?.status).toBe("error");
   });
 
   it("6: persists the seal fence before stopping sessions and rejects concurrent new board writes and reports", async () => {

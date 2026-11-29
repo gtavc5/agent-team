@@ -1,19 +1,17 @@
-import { execFile, spawn } from "node:child_process";
-import { once } from "node:events";
+import { execFile } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import { expect, it, vi } from "vitest";
 import { z } from "zod";
 import { PanelBridge } from "../../src/session/panel-bridge";
 import { encodePiPairedPrompt } from "../../src/session/pi-recovery";
+import { PiRpcClient } from "../../src/session/pi-rpc";
 import { localPiBinary } from "../local-pi";
 
 const run = promisify(execFile);
 const repo = path.resolve(__dirname, "../../..");
-const deadline = { timeout: 5000 };
 
 it.skipIf(!process.env.CI && !localPiBinary)(
   "loads the staged extension with offline Pi and proves append before provider execution",
@@ -27,10 +25,17 @@ it.skipIf(!process.env.CI && !localPiBinary)(
         cwd: path.join(repo, "service"),
         env: { ...process.env, YAAT_BUILD_OUT_DIR: built },
       });
-      for (const file of ["server.js", "pi-extension.mjs"])
-        expect(fs.readFileSync(path.join(built, file), "utf8")).not.toContain(
-          "@earendil-works/pi-coding-agent",
+      for (const file of ["server.js", "pi-extension.mjs"]) {
+        const sourceMap = JSON.parse(fs.readFileSync(path.join(built, `${file}.map`), "utf8")) as {
+          sources: string[];
+        };
+        expect(sourceMap.sources.some((source) => source.includes("/pi-coding-agent/"))).toBe(
+          false,
         );
+        expect(fs.readFileSync(path.join(built, file), "utf8")).not.toMatch(
+          /(?:require\(|import\(|from\s+)["']@earendil-works\/pi-coding-agent/,
+        );
+      }
       const bundle = path.join(dir, "pi-extension.mjs");
       fs.renameSync(path.join(built, "pi-extension.mjs"), bundle);
       const fixture = path.join(dir, "provider.ts");
@@ -105,9 +110,11 @@ it.skipIf(!process.env.CI && !localPiBinary)(
           if (event.kind === "jobs_changed" && event.completion) completion(event.completion);
         },
       });
-      const child = spawn(
-        localPiBinary,
-        [
+      const rpc = PiRpcClient.spawn({
+        binary: localPiBinary,
+        cwd: dir,
+        requestTimeoutMs: 5000,
+        args: [
           "--mode",
           "rpc",
           "--offline",
@@ -123,33 +130,24 @@ it.skipIf(!process.env.CI && !localPiBinary)(
           "-e",
           fixture,
         ],
-        {
-          cwd: dir,
-          env: {
-            PATH: process.env.PATH,
-            SystemRoot: process.env.SystemRoot,
-            HOME: dir,
-            USERPROFILE: dir,
-            XDG_CONFIG_HOME: dir,
-            PI_CODING_AGENT_DIR: dir,
-            PI_OFFLINE: "1",
-            YAAT_PANEL_URL: baseUrl,
-            YAAT_PANEL_KEY: "staged",
-            YAAT_PANEL_TOKEN: token,
-            YAAT_PI_SUBAGENTS_ROOT: dir,
-            YAAT_PI_ANTIGRAVITY_ENTRY: fixture,
-          },
+        env: {
+          PATH: process.env.PATH,
+          SystemRoot: process.env.SystemRoot,
+          HOME: dir,
+          USERPROFILE: dir,
+          XDG_CONFIG_HOME: dir,
+          PI_CODING_AGENT_DIR: dir,
+          PI_OFFLINE: "1",
+          YAAT_PANEL_URL: baseUrl,
+          YAAT_PANEL_KEY: "staged",
+          YAAT_PANEL_TOKEN: token,
+          YAAT_PI_SUBAGENTS_ROOT: dir,
+          YAAT_PI_ANTIGRAVITY_ENTRY: fixture,
         },
-      );
-      const exited = once(child, "close");
-      let stderr = "";
-      child.stderr.setEncoding("utf8").on("data", (data: string) => {
-        stderr += data;
       });
-      const frames: Array<{ type?: string; id?: string; success?: boolean; data?: unknown }> = [];
-      const lines = createInterface({ input: child.stdout });
-      lines.on("line", (line) => {
-        frames.push(JSON.parse(line) as (typeof frames)[number]);
+      const settled = vi.fn();
+      rpc.on("event", (event: { type: string }) => {
+        if (event.type === "agent_settled") settled();
       });
       try {
         const ready = await bridge.waitForReady("staged", 6000);
@@ -160,25 +158,15 @@ it.skipIf(!process.env.CI && !localPiBinary)(
         expect(await bridge.request("staged", { kind: "subagents", method: "status" })).toBe(
           "bus-ok",
         );
-        child.stdin.write(`${JSON.stringify({ id: "commands", type: "get_commands" })}\n`);
-        await vi.waitFor(
-          () =>
-            expect(frames.find((f) => f.id === "commands")?.data).toMatchObject({
-              commands: expect.arrayContaining([
-                expect.objectContaining({ name: "quota" }),
-              ]) as unknown,
-            }),
-          deadline,
+        expect((await rpc.call("get_commands")).commands.map(({ name }) => name)).toContain(
+          "quota",
         );
         const prompt = encodePiPairedPrompt(
           { userText: "human request", panelContext: "worker context", reportId: "report-1" },
           token,
         );
-        child.stdin.write(`${JSON.stringify({ type: "prompt", message: prompt })}\n`);
-        await vi.waitFor(
-          () => expect(frames.find((f) => f.type === "agent_settled")).toBeDefined(),
-          deadline,
-        );
+        await rpc.input("prompt", prompt);
+        await vi.waitFor(() => expect(settled).toHaveBeenCalledOnce(), { timeout: 5000 });
         const stored = fs.readFileSync(begun, "utf8");
         expect(stored).toContain("human request");
         expect(stored).not.toContain("[yaat-paired-prompt]");
@@ -199,13 +187,8 @@ it.skipIf(!process.env.CI && !localPiBinary)(
             },
           ],
         });
-      } catch (error) {
-        throw new Error(`Offline Pi bootstrap or turn failed: ${stderr}`, { cause: error });
       } finally {
-        child.stdin.end();
-        child.kill();
-        await exited;
-        lines.close();
+        await rpc.shutdown();
       }
     } finally {
       await bridge.close();

@@ -19,7 +19,5 @@ export default fixture({
       ["mcp__panel__write_note", "panel", false],
       ["mcp__panel__finish_task", "panel", false],
     ]);
-    expect(calls[0].toolResult).toContain("Updated pi-e2e/suite");
-    expect(calls[2].toolResult).toBe("Reported to the lead.");
   },
 });

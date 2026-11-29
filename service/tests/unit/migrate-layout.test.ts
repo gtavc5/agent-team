@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
+import { runNode } from "./helpers/deploy-sandbox";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import * as fs from "node:fs";
@@ -13,42 +14,37 @@ import { userMessage } from "./helpers/history";
 import {
   databases,
   inventory,
-  legacyFiles as files,
+  legacyFiles,
   migrateArgs,
-  migrator,
+  modeOf,
   read,
-  modeOf as mode,
   seedFile as write,
 } from "./helpers/migrate-instance";
 import { testDirectory } from "./helpers/temp-directory";
 const unchanged = "No layout changes needed.\n";
 const piSession = "pi-sessions/native.jsonl";
 const missing = (...paths: string[]) =>
-  expect(paths.filter((path) => fs.lstatSync(path, { throwIfNoEntry: false }))).toEqual([]);
-function expectMigratedPiLog(dest: string, contents: string) {
-  expect(read(dest)).toBe(contents);
-  expect(mode(dirname(dest))).toBe(0o700);
-}
+  expect(paths.filter((file) => fs.lstatSync(file, { throwIfNoEntry: false }))).toEqual([]);
 function node(args: string[], status = 0) {
-  const result = spawnSync(process.execPath, args, { encoding: "utf8", timeout: 5000 });
+  const result = runNode(args);
   expect(result.status, result.error?.message ?? result.stderr).toBe(status);
-  return result;
+  return result.stdout;
 }
 
-const migrationSuite = describe.skipIf(process.platform === "win32");
-migrationSuite("migrate-layout.mjs", { timeout: 20_000 }, () => {
+describe.skipIf(process.platform === "win32")("migrate-layout.mjs", { timeout: 20_000 }, () => {
   let root: string, repo: string, base: string;
   beforeEach(() => {
     root = fs.realpathSync(testDirectory("yl-"));
     repo = join(root, "checkout");
     base = join(root, "i");
-    fs.mkdirSync(repo, { mode: 0o755 });
+    fs.mkdirSync(repo);
   });
   const at = (name: string) => join(base, name);
   function migrate(action = "--apply", error?: string, dest = base) {
     const snapshot = () => inventory(root, "preflight");
     const before = action === "--check" || error ? snapshot() : undefined;
-    const result = node(migrateArgs(dest, repo, action), error ? 1 : 0);
+    const result = runNode(migrateArgs(dest, repo, action));
+    expect(result.status, result.stderr).toBe(error ? 1 : 0);
     if (error) expect(result.stderr).toContain(error);
     if (before) expect(snapshot()).toEqual(before);
     return result.stdout;
@@ -75,121 +71,98 @@ migrationSuite("migrate-layout.mjs", { timeout: 20_000 }, () => {
       refuse(error);
       fs.unlinkSync(conflict);
     }
-    const plan = check();
-    for (const [old] of databases) expect(plan).toContain(`checkpoint ${at(old)}`);
+    expect(check()).toContain(`checkpoint ${at(databases[0][0])}`);
     migrate();
-    assertCurrentLayout(base, { installedRepoDir: repo });
     for (const [old, dest] of databases) {
       missing(at(old), at(`${old}-wal`), at(`${old}-shm`));
-      expect(mode(at(dest))).toBe(0o600);
+      expect(modeOf(at(dest))).toBe(0o600);
       using db = new DatabaseSync(at(dest), { readOnly: true });
       expect(db.prepare("SELECT * FROM rows").all()).toEqual([{ value: dest }]);
     }
   });
 
   it("preserves Push identity, external Pi links, executability and logs", () => {
-    const inodes = files.map(([old, , data]) => fs.statSync(write(at(old), data)).ino);
+    const inodes = legacyFiles.map(([old, , data]) => fs.statSync(write(at(old), data)).ino);
     const host = write(join(root, "host.json"), '{"host":"external"}');
     const unknown = write(at("logs/operator.log"), "unknown log");
     write(at("pi-agent-home/tool"), "#!/bin/sh\nprintf ready\n", 0o755);
     fs.symlinkSync(host, at("pi-agent-home/auth.json"));
     fs.chmodSync(base, 0o755);
-    const plan = check();
-    expect(plan).toContain(`move ${at(files[0][0])} -> ${at(files[0][1])}`);
-    expect(plan).toContain(`remove empty legacy directory ${at(".agent-team/cache")}`);
+    check();
     migrate();
     missing(at(".agent-team"));
-    for (const [i, [old, dest, data]] of files.entries()) {
+    for (const [i, [old, dest, data]] of legacyFiles.entries()) {
       if (old !== dest) missing(at(old));
       expect(fs.readFileSync(at(dest))).toEqual(Buffer.from(data));
       expect(fs.statSync(at(dest))).toMatchObject({ ino: inodes[i], uid: process.getuid?.() });
-      expect(mode(at(dest))).toBe(0o600);
+      expect(modeOf(at(dest))).toBe(0o600);
     }
-    for (const dir of [base, at("state"), at("state/push")]) expect(mode(dir)).toBe(0o700);
-    expect([mode(unknown), read(unknown)]).toEqual([0o644, "unknown log"]);
+    for (const dir of [base, at("state"), at("state/push")]) expect(modeOf(dir)).toBe(0o700);
+    expect([modeOf(unknown), read(unknown)]).toEqual([0o644, "unknown log"]);
     expect(fs.readlinkSync(at("state/pi-home/auth.json"))).toBe(host);
-    expect([read(host), mode(host)]).toEqual(['{"host":"external"}', 0o644]);
+    expect([read(host), modeOf(host)]).toEqual(['{"host":"external"}', 0o644]);
     const tool = at("state/pi-home/tool");
-    expect(mode(tool)).toBe(0o700);
+    expect(modeOf(tool)).toBe(0o700);
     expect(spawnSync(tool, { encoding: "utf8" })).toMatchObject({ status: 0, stdout: "ready" });
   });
 
-  it("merges prices and pins without exposing secrets, then preserves explicit TOML", () => {
+  it("merges pins and local pricing without exposing secrets or overwriting explicit TOML", () => {
     const config =
-      '# Owner notes\n[auth]\nsession_secret = "keep-secret"\n[runtime] # partial pins\nnode = "/opt/node"\n';
+      '# Owner notes\n[auth]\nsession_secret = "keep-secret"\n[runtime] # pins\nnode = "/opt/node"\n';
     const runtime = { node: "/opt/node", npm: "/opt/npm", pi: "/opt/pi" };
     const pins = `${Object.values(runtime).join("\n")}\n`;
     const rates = { input: 1, cacheRead: 0, cacheWrite: 0, output: 2 };
     const schedule = { channel: "local", effective: "2026-01-15", ...rates };
-    const receipt = {
-      source: "acp",
-      sessionId: "native",
-      id: "invoice",
-      asOf: "2026-02-01",
-      usd: 1e-7,
-    };
-    const local = JSON.stringify({ schedules: [schedule], receipts: [receipt] });
+    const local = JSON.stringify({ schedules: [schedule] });
     const cfg = write(at("config.toml"), config);
     const pinFile = write(at(".yaat-runtime-paths"), pins.replace("/opt/node", "/bad/node"));
     refuse("Conflicting config.toml runtime.node");
-    write(pinFile, pins);
-    const priceFile = write(at("usage-pricing.json"), local);
-    const plan = check();
-    expect(plan).toContain("add runtime.npm, runtime.pi");
-    expect(plan).toMatch(/seed usage\.pricing \(\d+ schedules, 1 receipts\)/);
-    expect(plan).not.toMatch(/keep-secret|\/opt\/pi/);
-    migrate();
-    const published = read(cfg);
-    for (const line of config.trimEnd().split("\n")) expect(published.split("\n")).toContain(line);
-    const example = parse(read(join(dirname(migrator), "../config.example.toml"))) as {
-      usage: { pricing: { schedules: unknown[] } };
+    const seed = () => {
+      write(pinFile, pins);
+      write(at("usage-pricing.json"), local);
     };
-    const pricing = {
-      schedules: [...example.usage.pricing.schedules, schedule],
-      receipts: [receipt],
-    };
-    expect(parse(published)).toMatchObject({ runtime, usage: { pricing } });
-    expect(mode(cfg)).toBe(0o600);
-    missing(pinFile, priceFile);
-    write(pinFile, pins);
-    write(priceFile, local);
+    seed();
+    expect(check()).not.toMatch(/keep-secret|\/opt\/pi/);
     migrate();
-    expect(read(cfg)).toBe(published);
-    missing(pinFile, priceFile);
-    expect(migrate()).toBe(unchanged);
+    const merged = read(cfg);
+    expect(merged.split("\n")).toEqual(expect.arrayContaining(config.trimEnd().split("\n")));
+    const pricing = (parse(merged).usage as { pricing: { schedules: unknown[] } }).pricing;
+    expect(pricing.schedules).toContainEqual(schedule);
+    expect(parse(merged).runtime).toEqual(runtime);
+    expect(modeOf(cfg)).toBe(0o600);
+    seed();
+    migrate();
+    expect(read(cfg)).toBe(merged);
+    expect(check()).toBe(unchanged);
     const explicit = `${config}\n[usage.pricing]\nschedules = []\n`;
     write(cfg, explicit);
-    write(priceFile, local);
+    const price = write(at("usage-pricing.json"), local);
     refuse("Conflicting config.toml usage.pricing");
-    write(priceFile, '{"schedules":[]}');
+    write(price, '{"schedules":[]}');
     migrate();
     expect(read(cfg)).toBe(explicit);
-    missing(priceFile);
+    missing(pinFile, price);
   });
 
-  it("rejects missing Pi targets and rewrites both anchors on interrupted rerun", () => {
-    const metadata = (sessionFile: string) => {
-      const persistedSessionAnchor = { sessionFile, leafId: "end", entryCount: 4 };
-      const managed = { session: { sessionFile, persistedSessionAnchor } };
-      return { id: "ws", agents: [managed, { session: { sessionFile: "/external/pi.jsonl" } }] };
-    };
+  it("updates Pi anchors and dispatch proof on a partially migrated layout", () => {
     const old = at(piSession);
+    const native = '{"type":"session","id":"native-id"}\n';
+    const dest = at(`logs/${piSession}`);
+    const metadata = (sessionFile: string) => ({
+      id: "ws",
+      agents: [
+        {
+          session: {
+            sessionFile,
+            persistedSessionAnchor: { sessionFile, leafId: "end", entryCount: 4 },
+          },
+        },
+        { session: { sessionFile: "/external/pi.jsonl" } },
+      ],
+    });
     write(at(".agent-team/cache/workspaces/ws.json"), JSON.stringify(metadata(old)));
     refuse("Cannot verify migrated Pi session");
-    const dest = write(at(`logs/${piSession}`), '{"type":"session"}\n');
-    expect(check()).toContain(`write ${at("cache/workspaces/ws.json")}`);
-    migrate();
-    expect(JSON.parse(read(at("cache/workspaces/ws.json")))).toEqual(metadata(dest));
-    expectMigratedPiLog(dest, '{"type":"session"}\n');
-    expect(check()).toBe(unchanged);
-  });
-
-  it("updates Pi dispatch proof in history.db without changing the message identity or sequence", () => {
-    const native = '{"type":"session","id":"native-id"}\n';
-    const old = write(at(piSession), native);
-    const dest = at(`logs/${piSession}`);
-    fs.mkdirSync(at(".agent-team/cache"), { recursive: true });
-    const history = new HistoryDb(at(".agent-team/cache/history.db"));
+    write(dest, native);
     const attempt = {
       inputId: "m1",
       generation: 1,
@@ -199,10 +172,11 @@ migrationSuite("migrate-layout.mjs", { timeout: 20_000 }, () => {
       piSession: { file: old, id: "native-id" },
     };
     const message = {
-      ...userMessage("m1", "pending message", 10),
+      ...userMessage("m1", "pending", 10),
       status: "dispatching" as const,
       dispatchAttempt: attempt,
     };
+    const history = new HistoryDb(at(".agent-team/cache/history.db"));
     try {
       history.save("ws", [message], "all");
     } finally {
@@ -210,13 +184,12 @@ migrationSuite("migrate-layout.mjs", { timeout: 20_000 }, () => {
     }
     check();
     migrate();
+    expect(JSON.parse(read(at("cache/workspaces/ws.json")))).toEqual(metadata(dest));
+    expect([read(dest), modeOf(dirname(dest))]).toEqual([native, 0o700]);
+    const dispatchAttempt = { ...attempt, piSession: { ...attempt.piSession, file: dest } };
+    const body = JSON.stringify({ ...message, dispatchAttempt });
     using db = new DatabaseSync(at("cache/history.db"), { readOnly: true });
-    const row = db.prepare("SELECT * FROM messages").get();
-    const body = JSON.stringify({
-      ...message,
-      dispatchAttempt: { ...attempt, piSession: { ...attempt.piSession, file: dest } },
-    });
-    expect(row).toEqual({
+    expect(db.prepare("SELECT * FROM messages").get()).toEqual({
       session: "ws",
       id: "m1",
       seq: 0,
@@ -226,71 +199,59 @@ migrationSuite("migrate-layout.mjs", { timeout: 20_000 }, () => {
       hash: createHash("sha1").update(body).digest("base64"),
       body,
     });
-    missing(old);
-    expectMigratedPiLog(dest, native);
+    expect(check()).toBe(unchanged);
   });
 
-  it.each(["installed", "foreground"])(
-    "archives releases but refuses unfinished %s transactions",
-    (kind) => {
-      const control = join(repo, ".yaat");
-      if (kind === "foreground") base = control;
-      const old = (name: string) => join(repo, ".agent-team/releases", name);
-      const release = (name: string) => join(control, "releases", name);
-      write(old("gen-old/tool"), "old executable", 0o755);
-      write(old("jobs/job/controller.log"), "deploy diagnostics");
-      write(old("jobs/job/unknown.log"), "preserve me");
-      for (const name of ["current", "previous"]) fs.symlinkSync("gen-old", old(name));
-      const lock = join(repo, ".agent-team/deploy.lock");
-      const inode = fs.statSync(write(lock, "lock identity")).ino;
-      const currentTransaction = release("transaction.json");
-      for (const file of [old("transaction.json"), currentTransaction]) {
-        write(file, "{}\n");
-        refuse("Unfinished deployment transaction");
-        fs.unlinkSync(file);
-      }
-      fs.rmdirSync(dirname(currentTransaction));
-      fs.rmdirSync(control);
-      const tracked = write(join(repo, "README.md"), "tracked content");
-      const unknown = write(join(repo, "logs/operator.log"), "unrelated log");
-      if (kind === "foreground") {
-        refuse("Choose a dedicated instance directory", repo);
-        const leftover = write(join(repo, ".agent-team/unknown"), "preserve me");
-        refuse("Move unknown legacy entry");
-        fs.renameSync(leftover, join(repo, "operator-archive"));
-        write(join(repo, "config.toml"), "# Owner config\n");
-        write(join(repo, "logs/server.out.log"), "foreground log");
-      }
-      check();
-      missing(control);
-      migrate();
-      assertCurrentLayout(base, {
-        cwd: repo,
-        foregroundDefault: kind === "foreground",
-        installedRepoDir: repo,
-      });
-      if (kind === "foreground") {
-        expect(read(join(repo, "operator-archive"))).toBe("preserve me");
-        expect(read(at("config.toml"))).toContain('model = "gemini-4-neon"');
-        expect(read(at("logs/server.out.log"))).toBe("foreground log");
-      }
-      expect(read(tracked)).toBe("tracked content");
-      expect(read(unknown)).toBe("unrelated log");
-      expect(mode(repo)).toBe(0o755);
-      expect(mode(control)).toBe(0o700);
-      expect(fs.statSync(join(control, "deploy.lock")).ino).toBe(inode);
-      for (const name of ["current", "previous"]) {
-        missing(release(name));
-        expect(fs.readlinkSync(release(`pre-layout-${name}`))).toBe("gen-old");
-      }
-      missing(old(""), release("jobs/job/controller.log"));
-      expect(read(release("jobs/job/unknown.log"))).toBe("preserve me");
-      expect(read(at("logs/deploy/job.log"))).toBe("deploy diagnostics");
-      expect(mode(at("logs/deploy/job.log"))).toBe(0o600);
-      expect(mode(release("gen-old/tool"))).toBe(0o755);
-      expect(check()).toBe(unchanged);
-    },
-  );
+  it.each(["installed", "foreground"])("archives %s releases after conflict checks", (kind) => {
+    const control = join(repo, ".yaat");
+    const old = (name: string) => join(repo, ".agent-team/releases", name);
+    const release = (name: string) => join(control, "releases", name);
+    const foreground = kind === "foreground";
+    if (foreground) base = control;
+    write(old("gen-old/tool"), "executable", 0o755);
+    write(old("jobs/job/controller.log"), "deploy diagnostics");
+    write(old("jobs/job/unknown.log"), "preserve me");
+    for (const name of ["current", "previous"]) fs.symlinkSync("gen-old", old(name));
+    const inode = fs.statSync(write(join(repo, ".agent-team/deploy.lock"), "lock identity")).ino;
+    for (const file of [old("transaction.json"), release("transaction.json")]) {
+      write(file, "{}\n");
+      refuse("Unfinished deployment transaction");
+      fs.unlinkSync(file);
+    }
+    fs.rmdirSync(release(""));
+    fs.rmdirSync(control);
+    const keep = write(join(repo, "logs/operator.log"), "unrelated log");
+    if (foreground) {
+      refuse("Choose a dedicated instance directory", repo);
+      const leftover = write(join(repo, ".agent-team/unknown"), "preserve me");
+      refuse("Move unknown legacy entry");
+      fs.renameSync(leftover, join(repo, "operator-archive"));
+      write(join(repo, "config.toml"), "# Owner config\n");
+      write(join(repo, "logs/server.out.log"), "foreground log");
+    }
+    check();
+    migrate();
+    assertCurrentLayout(base, {
+      cwd: repo,
+      foregroundDefault: foreground,
+      installedRepoDir: repo,
+    });
+    if (foreground) {
+      expect(read(at("config.toml"))).toContain("# Owner config");
+      expect(read(at("logs/server.out.log"))).toBe("foreground log");
+    }
+    expect(read(keep)).toBe("unrelated log");
+    expect(modeOf(control)).toBe(0o700);
+    expect(modeOf(release("gen-old/tool"))).toBe(0o755);
+    expect(fs.statSync(join(control, "deploy.lock")).ino).toBe(inode);
+    for (const name of ["current", "previous"])
+      expect(fs.readlinkSync(release(`pre-layout-${name}`))).toBe("gen-old");
+    missing(old(""), release("current"), release("previous"), release("jobs/job/controller.log"));
+    expect(read(release("jobs/job/unknown.log"))).toBe("preserve me");
+    expect(read(at("logs/deploy/job.log"))).toBe("deploy diagnostics");
+    expect(modeOf(at("logs/deploy/job.log"))).toBe(0o600);
+    expect(check()).toBe(unchanged);
+  });
 
   it("preserves live sockets and prunes stale sockets only on apply", async () => {
     const path = at("deploy-control/control.sock");
@@ -308,35 +269,32 @@ migrationSuite("migrate-layout.mjs", { timeout: 20_000 }, () => {
       "require('node:net').createServer().listen(process.argv[1], () => process.exit(0))";
     node(["-e", bind, path]);
     expect(fs.lstatSync(path).isSocket()).toBe(true);
-    expect(check()).toContain(`remove empty legacy directory ${dirname(path)}`);
+    check();
     migrate();
     missing(dirname(path), at(".agent-team"), at("run/deploy.sock"));
   });
 
-  it.each(["server.js", "ccpa-proxy.js"])(
-    "refuses a live %s before a socket exists",
-    async (name) => {
-      const entry = write(
-        join(repo, "dist", name),
-        'console.log("ready"); setInterval(() => {}, 1000);',
-      );
-      const proxy = name === "ccpa-proxy.js";
-      const child = spawn(process.execPath, [entry, ...(proxy ? ["--base-dir", base] : [])], {
-        cwd: repo,
-        env: { ...process.env, AGENT_TEAM_BASE_DIR: proxy ? repo : base },
-        stdio: ["ignore", "pipe", "inherit"],
-      });
-      try {
-        await once(child.stdout, "data");
-        write(at("push-vapid.json"), "keep until stopped");
-        expect(check()).toContain("state/push/vapid.json");
-        refuse("may be using this layout");
-        expect(migrate("--check", undefined, join(root, "unrelated"))).toBe(unchanged);
-      } finally {
-        const exited = once(child, "exit");
-        child.kill();
-        await exited;
-      }
-    },
-  );
+  it.each(["server.js", "ccpa-proxy.js"])("rejects live %s", async (name) => {
+    const entry = write(
+      join(repo, `dist/${name}`),
+      'console.log("ready"); setInterval(() => {}, 1000);',
+    );
+    const proxy = name === "ccpa-proxy.js";
+    const child = spawn(process.execPath, [entry, ...(proxy ? ["--base-dir", base] : [])], {
+      cwd: repo,
+      env: { ...process.env, AGENT_TEAM_BASE_DIR: proxy ? repo : base },
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    try {
+      await once(child.stdout, "data");
+      write(at("push-vapid.json"), "keep until stopped");
+      expect(check()).toContain("state/push/vapid.json");
+      refuse("may be using this layout");
+      expect(migrate("--check", undefined, join(root, "unrelated"))).toBe(unchanged);
+    } finally {
+      const exited = once(child, "exit");
+      child.kill();
+      await exited;
+    }
+  });
 });

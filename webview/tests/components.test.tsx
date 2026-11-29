@@ -255,15 +255,6 @@ describe("CreateWorkspaceDialog", () => {
     return view;
   }
 
-  const withDirectoryTimers = (test: () => void) => () => {
-    vi.useFakeTimers();
-    try {
-      test();
-    } finally {
-      vi.useRealTimers();
-    }
-  };
-
   it("shows suggestions matching the current input and completes on click", () => {
     const { pathInput, getByText } = withSuggestions();
     fireEvent.mouseDown(getByText("/home/example/"));
@@ -290,31 +281,26 @@ describe("CreateWorkspaceDialog", () => {
     expect(onCreate).toHaveBeenCalledWith("clice2", "/repo/clice2", "local", "Clice Two");
   });
 
-  it(
-    "closes the suggestion list when the path input loses focus (mobile has no Esc)",
-    withDirectoryTimers(() => {
-      const { pathInput, baseElement } = withSuggestions();
-      expect(baseElement.querySelector(".dir-suggest")).not.toBeNull();
-
-      fireEvent.blur(pathInput);
-      advanceTime(200);
-      expect(baseElement.querySelector(".dir-suggest")).toBeNull();
-
-      // Refocusing brings it back before the user types anything.
-      fireEvent.focus(pathInput);
-      expect(baseElement.querySelector(".dir-suggest")).not.toBeNull();
-    }),
-  );
-
-  it(
-    "keeps the list open across a quick blur/focus (tapping a suggestion)",
-    withDirectoryTimers(() => {
-      const { pathInput, baseElement } = withSuggestions();
-      fireEvent.blur(pathInput);
-      fireEvent.focus(pathInput); // cancels the pending close
-      advanceTime(300);
-      expect(baseElement.querySelector(".dir-suggest")).not.toBeNull();
-    }),
+  it.each([false, true])(
+    "closes suggestions only if focus stays away (quick refocus: %s)",
+    (quick) => {
+      vi.useFakeTimers();
+      try {
+        const { pathInput, baseElement } = withSuggestions();
+        const suggestions = () => baseElement.querySelector(".dir-suggest");
+        expect(suggestions()).not.toBeNull();
+        fireEvent.blur(pathInput);
+        if (quick) fireEvent.focus(pathInput); // Tapping a suggestion cancels the pending close.
+        advanceTime(quick ? 300 : 200);
+        if (!quick) {
+          expect(suggestions()).toBeNull();
+          fireEvent.focus(pathInput);
+        }
+        expect(suggestions()).not.toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
   );
 });
 describe("MessageItem delivery state", () => {
@@ -337,29 +323,29 @@ describe("MessageItem delivery state", () => {
     hasReply = false,
   ) => viewMessage({ ...queuedMsg, status, queuedFor, pendingDelivery }, { hasReply });
 
-  it("keeps the revealed cold-start row through dispatch until a reply", () => {
-    const { container, getByRole, queryByRole, rerender } = render(view("starting"));
-    expect(queryByRole("status")).toBeNull();
-    rerender(view("starting", "a1", "starting"));
-    const row = getByRole("status").closest(".message-starting");
-    expect(row?.textContent).toContain("Alice");
-    rerender(view("dispatching", "a1", "starting"));
-    expect(getByRole("status").closest(".message-starting")).toBe(row);
-    expect(container.querySelector(".queued-cancel")).toBeNull();
-    rerender(view("dispatching", "a1", "starting", true));
-    expect(queryByRole("status")).toBeNull();
-  });
-
-  it("shows the revealed warm status inline and hides it when the reply appears", () => {
-    const { getByRole, queryByRole, rerender } = render(view("dispatching"));
-    expect(queryByRole("status")).toBeNull();
-    rerender(view("dispatching", "a1", "sending"));
-    const inline = getByRole("status");
-    expect(inline.closest(".message-user .message-header")).not.toBeNull();
-    expect(inline.textContent?.trim()).toBe("Sending…");
-    rerender(view("dispatching", "a1", "sending", true));
-    expect(queryByRole("status")).toBeNull();
-  });
+  it.each(["starting", "sending"] as const)(
+    "shows delivery status only between reveal and reply (%s)",
+    (pending) => {
+      const cold = pending === "starting";
+      const status = cold ? "starting" : "dispatching";
+      const { container, getByRole, queryByRole, rerender } = render(view(status));
+      expect(queryByRole("status")).toBeNull();
+      rerender(view(status, "a1", pending));
+      const indicator = getByRole("status");
+      if (cold) {
+        const row = indicator.closest(".message-starting");
+        expect(row?.textContent).toContain("Alice");
+        rerender(view("dispatching", "a1", pending));
+        expect(getByRole("status").closest(".message-starting")).toBe(row);
+        expect(container.querySelector(".queued-cancel")).toBeNull();
+      } else {
+        expect(indicator.closest(".message-user .message-header")).not.toBeNull();
+        expect(indicator.textContent?.trim()).toBe("Sending…");
+      }
+      rerender(view("dispatching", "a1", pending, true));
+      expect(queryByRole("status")).toBeNull();
+    },
+  );
 
   it("shows the outcome-unknown alert immediately instead of a pending indicator", () => {
     const { getByRole, queryByRole, rerender } = render(view("dispatching"));
@@ -386,14 +372,16 @@ describe("MessageItem delivery state", () => {
       viewMessage(queuedMsg, { onCancelQueued, composerHasDraft: () => true }),
     );
     const open = () => fireEvent.click(getByRole("button", { name: "Remove from queue" }));
-    open();
-    fireEvent.click(getByRole("button", { name: "Keep queued message and composer draft" }));
-    expect(onCancelQueued).not.toHaveBeenCalled();
-    expect(queryByRole("button", { name: /replace composer draft/ })).toBeNull();
-    open();
-    fireEvent.keyDown(document.querySelector(".queued-badge")!, { key: "Escape" });
-    expect(onCancelQueued).not.toHaveBeenCalled();
-    expect(queryByRole("button", { name: /replace composer draft/ })).toBeNull();
+    for (const abort of [
+      () =>
+        fireEvent.click(getByRole("button", { name: "Keep queued message and composer draft" })),
+      () => fireEvent.keyDown(document.querySelector(".queued-badge")!, { key: "Escape" }),
+    ]) {
+      open();
+      abort();
+      expect(onCancelQueued).not.toHaveBeenCalled();
+      expect(queryByRole("button", { name: /replace composer draft/ })).toBeNull();
+    }
   });
 
   it("confirms a draft conflict, and dismisses it if the message starts steering", () => {

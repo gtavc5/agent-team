@@ -1,4 +1,3 @@
-import { cleanup } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cdp, page, userEvent } from "vitest/browser";
 import type {} from "@vitest/browser-playwright";
@@ -6,9 +5,10 @@ import pilotJson from "../../../service/tests/corpus/anon-pilot.jsonl?raw";
 import type { DebugSnapshot } from "../../src/dev/debugSnapshot";
 import { FOLDED_IDLE_STORAGE_KEY } from "../../src/sidebar/Sidebar";
 import type { Workspace } from "../../src/state/useServer";
-import { FakeSocket, initFrame } from "../fakeSocket";
+import { initFrame } from "../fakeSocket";
 import {
   box,
+  cleanupSocketApp,
   contentsRange,
   emulateMotion,
   emulateTouch,
@@ -66,13 +66,7 @@ beforeEach(() => {
   stubHealth();
 });
 afterEach(async () => {
-  cleanup();
-  document.getElementById("root")?.remove();
-  vi.restoreAllMocks();
-  vi.unstubAllGlobals();
-  FakeSocket.instances = [];
-  localStorage.clear();
-  sessionStorage.clear();
+  cleanupSocketApp();
   if (touch) await emulateTouch(false);
   if (reducedMotion) await emulateMotion();
   touch = reducedMotion = false;

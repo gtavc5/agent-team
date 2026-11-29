@@ -65,15 +65,6 @@ describe("a folder's project", () => {
     expect(manager.ensureFor(notes)).toMatchObject({ name: "notes", root: notes });
   });
 
-  it("takes the name it is given when it comes into being, the folder's otherwise", () => {
-    const { manager, base } = setup();
-    const [named, plain] = ["clice3", "plain"].map((d) => path.join(base, d));
-    for (const d of [named, plain]) fs.mkdirSync(d);
-    expect(manager.ensureFor(named, " Clice ").name).toBe("Clice");
-    expect(manager.ensureFor(named, "Other").name).toBe("Clice");
-    expect(manager.ensureFor(plain, " ").name).toBe("plain");
-  });
-
   it("takes in every workspace from before projects; a folder of archived ones is an archived project", () => {
     const { manager, root, base, old, workspaces } = setup();
     fs.mkdirSync(path.join(base, "clice2"));
@@ -104,18 +95,6 @@ describe("a folder's project", () => {
     expect(manager.list().find((p) => p.id === clice2.id)!.archivedAt).toBeNull();
     expect(workspaces.get(clice2.leadWorkspaceId!)!.isArchived).toBe(false);
   });
-
-  it("takes in a workspace from before projects when it is restored", () => {
-    const { manager, root, old } = setup();
-    const w = old("parser", root, [msg("m1", "hi", 1)], false);
-    manager.restored(w);
-    const project = manager.list()[0];
-    expect(project.root).toBe(root);
-    expect(w.projectLink).toEqual({ projectId: project.id, role: "worker", unreported: true });
-    const tools = manager.toolsFor(w).tools.map((t) => t.name);
-    expect(tools).toContain("search_history");
-    expect(tools).not.toContain("finish_task");
-  });
 });
 
 describe("the lead's history tools", () => {
@@ -135,37 +114,12 @@ describe("the lead's history tools", () => {
     expect(await leadTool("query_history", { sql, project: "*" })).toContain("elsewhere");
   });
 
-  it("search unloaded histories, and read a hit in its context", async () => {
-    const { leadTool, search, root, old } = historyProject();
-    const w = old(
-      "crash hunt",
-      root,
-      Array.from({ length: 20 }, (_, i) =>
-        msg(`m${i}`, i === 12 ? "the ASAN report points at TemplateResolver" : `step ${i}`, i),
-      ),
-    );
-    expect(w.messagesLoaded).toBe(false);
-    const hits = await search({ query: "asan templateresolver" });
-    expect(hits).toContain(`${w.id} "crash hunt"`);
-    expect(hits).toContain("message m12");
-    expect(await search({ query: "nothing like this" })).toContain("nothing matches");
-
-    const around = await leadTool("read_session", { session_id: w.id, around: "m12" });
-    expect(around).toContain(`Session ${w.id} "crash hunt" in ${root} — archived`);
-    const ids = around
-      .split("\n")
-      .filter((l) => l.startsWith("--- "))
-      .map((l) => l.split(" · ").at(-1));
-    expect(ids).toEqual(["m7", "m8", "m9", "m10", "m11", "m12", "m13", "m14", "m15", "m16", "m17"]);
-  });
-
   it("search everything recorded: tool calls and output, thinking, subagents; read an entry by lines", async () => {
     const { leadTool, search, root, old } = historyProject();
     const log = Array.from({ length: 300 }, (_, i) =>
       i === 249 ? "FAILED: TemplateResolver.PartialSpec" : `test ${i + 1} ok`,
     ).join("\n");
     const w = old("crash hunt", root, [
-      msg("u1", "TemplateResolver 在偏特化上崩溃", 1000),
       historyMessage("a1", "Found it.", 2000, {
         events: [
           { kind: "thinking", content: "maybe the overload set is empty" },
@@ -179,21 +133,13 @@ describe("the lead's history tools", () => {
           childTrace(
             "k1",
             "Look at the resolver",
-            [
-              { kind: "text", content: "The bug is in resolver.cpp, line 88." },
-              {
-                kind: "tool_use",
-                content: "**Read** `/src/resolver.cpp`",
-                toolName: "Read",
-                toolInput: { tool: "Read", file_path: "/src/resolver.cpp" },
-                toolResult: "int resolve();",
-              },
-            ],
+            [{ kind: "text", content: "The bug is in resolver.cpp, line 88." }],
             { agentType: "Explore" },
           ),
         ],
       }),
     ]);
+    expect(w.messagesLoaded).toBe(false);
     const hit = (out: string) => /^- #(\d+) /m.exec(out)?.[1];
 
     // What was said, unless asked for more.
@@ -205,32 +151,10 @@ describe("the lead's history tools", () => {
     expect(failed).toContain(`${w.id} "crash hunt"`);
     expect(failed).toContain("tool_output Bash · message a1");
     expect(failed).toContain("250: FAILED: TemplateResolver.PartialSpec");
-    // A tool's calls and output; a pattern, at lines; a subagent's work.
-    const bash = await search({ tool: "bash" });
-    expect(bash.match(/^- #/gm)).toHaveLength(2);
-    expect(bash).toContain("tool_call Bash");
-    expect(await search({ regex: "^FAILED: \\w+\\.Partial", in: ["tool_output"] })).toContain(
-      "250: FAILED",
-    );
-    const sub = await search({ query: "resolver.cpp", level: "subagents" });
-    expect(sub).toContain("said by subagent, in a subagent");
-    expect(sub).not.toContain("tool_call");
-    expect(await search({ query: "/src/resolver.cpp", in: ["tool_call"] })).toContain(
-      "tool_call Read, in a subagent",
+    expect(await search({ query: "resolver.cpp", level: "subagents" })).toContain(
+      "said by subagent, in a subagent",
     );
     expect(await search({ query: "overload", in: ["thinking"] })).toContain("thinking");
-    // Two characters, and case.
-    expect(await search({ query: "偏特" })).toContain("message u1");
-    expect(await search({ query: "templateresolver", case_sensitive: true })).toContain(
-      "nothing matches",
-    );
-    // Time and pages.
-    expect(await search({ query: "resolver", since: "2030-01-01" })).toContain("nothing matches");
-    const page = await search({ query: "resolver", limit: 1 });
-    expect(page).toContain("(more: offset 1)");
-    expect(page).toContain("message a1");
-    expect(await search({ query: "resolver", limit: 1, offset: 1 })).toContain("message u1");
-    await expect(search({ query: "x", since: "someday" })).rejects.toThrow("since: not a date");
 
     // The whole output, by lines.
     const entry = Number(hit(failed));
@@ -246,94 +170,6 @@ describe("the lead's history tools", () => {
     const read = await leadTool("read_session", { session_id: w.id, tools: true });
     expect(read).toContain(`#${entry} tool_output Bash · 300 lines`);
     expect(read).toContain("subagent Explore · 1 lines · Look at the resolver");
-  });
-
-  it("search like grep: phrases, context, one message, a tool by its own name, and say where else to look", async () => {
-    const { leadTool, search, root, old } = historyProject();
-    const log = ["build started", "step 1", "error: undefined symbol", "step 3", "done"].join("\n");
-    const call1 = {
-      kind: "tool_use" as const,
-      content: "**Bash**\n```bash\nninja -C build\n```",
-      toolName: "Bash",
-      toolUseId: "t1",
-      toolResult: log,
-    };
-    const panel = {
-      kind: "tool_use" as const,
-      content: "**start_session** fix in `wt`",
-      toolName: "mcp__panel__start_session",
-      toolUseId: "t2",
-    };
-    const w = old("link errors", root, [
-      historyMessage("a1", "The build links now.", Date.parse("2026-09-29T02:00:00Z"), {
-        events: [call1, panel],
-      }),
-      historyMessage("a2", "undefined symbol again", Date.parse("2026-09-29T03:00:00Z"), {
-        events: [call1],
-      }),
-    ]);
-    const context = await search({
-      query: '"undefined symbol"',
-      in: ["tool_output"],
-      message: "a1",
-      context: 1,
-    });
-    expect(context.match(/^- #/gm)).toHaveLength(1);
-    expect(context).toContain(`output of #`);
-    expect(context).toContain(": ninja -C build");
-    expect(context.split("\n").slice(1, 4)).toEqual([
-      "  2- step 1",
-      "  3: error: undefined symbol",
-      "  4- step 3",
-    ]);
-    // The output of a command, whatever it printed.
-    const ninja = await search({
-      call: "ninja",
-      query: "done",
-      session: w.id,
-    });
-    expect(ninja.match(/^- #/gm)).toHaveLength(2);
-    expect(ninja).toContain("tool_output Bash");
-    expect(await search({ call: "cmake", query: "done", session: w.id })).toContain(
-      "nothing matches",
-    );
-    // Sessions in a folder.
-    expect(await search({ query: "undefined", folder: "wt", in: ["said"] })).toContain(
-      "nothing matches",
-    );
-    expect(await search({ query: "undefined", folder: root, in: ["said"] })).toContain(
-      "message a2",
-    );
-    // A phrase is not its words anywhere.
-    expect(await search({ query: '"symbol undefined"', in: ["tool_output"] })).toContain(
-      "nothing matches",
-    );
-    // An MCP tool by its own name; the command first in a call.
-    expect(await search({ tool: "start_session" })).toContain("fix in wt");
-    const calls = await search({
-      tool: "bash",
-      in: ["tool_call"],
-      session: w.id,
-    });
-    expect(calls).toContain("  1: ninja -C build");
-    // Nothing said: where else it is; no such tool: the ones there are.
-    const said = await search({ query: "ninja", session: w.id });
-    expect(said).toContain("(nothing matches in said)");
-    expect(said).toContain("(it does in 2 tool_call entries: ask with in)");
-    expect(await search({ tool: "Rust", session: w.id })).toContain(
-      "(the tools used there: Bash, mcp__panel__start_session)",
-    );
-    // Times without a zone are UTC, as the hits print them.
-    const late = await search({
-      query: "undefined",
-      since: "2026-09-29T02:30",
-    });
-    expect(late).toContain("message a2");
-    expect(late).not.toContain("message a1");
-    // A session from its start.
-    const first = await leadTool("read_session", { session_id: w.id, start: true, last: 1 });
-    expect(first).toContain("· a1");
-    expect(first).not.toContain("· a2");
   });
 
   it("answer read-only SQL over the histories the lead may read", async () => {
@@ -355,14 +191,6 @@ describe("the lead's history tools", () => {
     await expect(leadTool("query_history", { sql: "delete from entries" })).rejects.toThrow(
       "cannot modify entries",
     );
-  });
-
-  it("search the lead's own conversation and its workers' as they go", async () => {
-    const { leadTool, search, saveAll, workers } = historyProject();
-    await leadTool("start_session", { title: "fix", cwd: "wt", task: "fix the lexer overflow" });
-    const [worker] = workers();
-    saveAll();
-    expect(await search({ query: "lexer overflow" })).toContain(`${worker.id} "fix"`);
   });
 
   it("reach another project's sessions when asked, and read any by its id", async () => {

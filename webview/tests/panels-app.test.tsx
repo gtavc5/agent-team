@@ -3,19 +3,16 @@ import { fireEvent } from "@testing-library/react";
 import { message } from "./helpers/fixtures";
 import { bootProjectApp, cliceProject, cliceSessions, stubAppSocket } from "./helpers/projectApp";
 import { deferred } from "./helpers/deferred";
+import { directory, textFile, jsonReply } from "./helpers/fileFixtures";
 import { flushEffects } from "./helpers/appTestKit";
 
 const now = Date.now();
 const { lead, worker } = cliceSessions(now);
-const fileResponse = (body: object) => Response.json(body);
-
 beforeEach(() => {
   stubAppSocket();
   vi.stubGlobal(
     "fetch",
-    vi.fn(() =>
-      Promise.resolve(fileResponse({ kind: "dir", path: lead.cwd, truncated: false, entries: [] })),
-    ),
+    vi.fn(() => jsonReply(directory(lead.cwd))),
   );
 });
 afterEach(() => vi.unstubAllGlobals());
@@ -69,16 +66,9 @@ it("clamps the saved panel width to leave room for chat and resets it on double-
 });
 
 it("routes a repeated file link to the selected session and ignores its retired panel response", async () => {
-  const late = deferred<ReturnType<typeof fileResponse>>();
+  const late = deferred<Response>();
   const url = "api/file?ws=lead&path=src%2Fa.ts";
-  const contents = (content: string) =>
-    fileResponse({
-      kind: "text",
-      path: `${lead.cwd}/src/a.ts`,
-      size: content.length,
-      content,
-      truncated: false,
-    });
+  const contents = (content: string) => Response.json(textFile(`${lead.cwd}/src/a.ts`, content));
   const reads = vi
     .fn<() => Promise<Response>>()
     .mockReturnValueOnce(late.promise)

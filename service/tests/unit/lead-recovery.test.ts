@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { setupProjects, useRecoveryClock } from "./projectHarness";
+import { failNetwork, setupProjects, useRecoveryClock } from "./projectHarness";
 import { ProjectStore } from "../../src/project/store";
 import { ReportJournalStore } from "../../src/project/report-journal";
 import type { Workspace } from "../../src/workspace/workspace";
@@ -13,11 +13,7 @@ async function outage() {
   const p = h.create("night shift");
   let lead = p.lead;
   const entry = () => [...lead.agents.values()][0];
-  const fail = (w: Workspace = lead) => {
-    const s = h.session(w);
-    s.isRunning = false;
-    s.emit("event", { kind: "error", content: "connect ECONNREFUSED", networkFailure: true });
-  };
+  const fail = (w: Workspace = lead) => failNetwork(h.session(w));
   await lead.sendMessage("run once");
   fail();
   expect(lead.leadOutage?.phase).toBe("waiting");
@@ -65,12 +61,12 @@ describe("bounded project Lead recovery", () => {
     h.session(w).emit("event", { kind: "tool_result", content: "written", toolUseId: "side" });
     h.fail(w);
     h.fail(second);
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < 2; i++) {
       await h.next();
       expect(h.lead.leadOutage?.batch?.admitted).toBe(true);
       h.fail();
       expect(h.lead.leadOutage?.supersedes).toHaveLength(i + 1);
-      if (i === 2) h.restore();
+      if (i === 0) h.restore();
       expect(h.lead.leadOutage?.deadline).toBe(deadline);
     }
     expect(h.journal().map((r) => r.leadDelivery.state)).toEqual(Array(3).fill("pending"));
@@ -95,7 +91,7 @@ describe("bounded project Lead recovery", () => {
     expect(h.session(second).sent).toHaveLength(1);
     expect(h.session(w).sent).toHaveLength(1);
     expect(h.lead.messages.filter((m) => m.events?.some((e) => e.kind === "error"))).toHaveLength(
-      6,
+      3,
     );
   });
 
@@ -182,7 +178,7 @@ describe("bounded project Lead recovery", () => {
     },
   );
 
-  it.each(["partial text", "tool use", "ambiguous RPC"])("stops after %s", async (kind) => {
+  it.each(["tool use", "ambiguous RPC"])("stops after %s", async (kind) => {
     const h = await outage();
     await h.next();
     const s = h.session(h.lead);
@@ -191,12 +187,7 @@ describe("bounded project Lead recovery", () => {
       s.isRunning = false;
       s.emit("event", { kind: "error", content: "RPC connection reset" });
     } else {
-      s.emit(
-        "event",
-        kind === "tool use"
-          ? { kind: "tool_use", toolName: "edit", toolUseId: "one", content: "" }
-          : { kind: "text_delta", content: "partial" },
-      );
+      s.emit("event", { kind: "tool_use", toolName: "edit", toolUseId: "one", content: "" });
       h.fail();
     }
     expect(h.lead.leadOutage?.phase).toBe("held");

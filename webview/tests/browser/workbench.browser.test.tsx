@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, waitFor } from "@testing-library/react";
 import { useState, type ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { cdp, page, userEvent } from "vitest/browser";
@@ -15,7 +15,16 @@ import { AddAgentDialog, CreateWorkspaceDialog } from "../../src/workspace/dialo
 import { UiDialogModal } from "../../src/workspace/UiDialogModal";
 import { initFrame, messagePage } from "../fakeSocket";
 import { agentsActions } from "../helpers/agentsPanel";
-import { box, contentsRange, get, mountSocketApp, tapCenter } from "../helpers/appBrowserKit";
+import {
+  box,
+  cleanupSocketApp,
+  contentsRange,
+  emulateTouch,
+  get,
+  mountSocketApp,
+  tapCenter,
+} from "../helpers/appBrowserKit";
+import { diffFile, directory } from "../helpers/fileFixtures";
 import { nextPaint, themedViewport } from "../helpers/browser";
 import { paintedContrast } from "../helpers/contrast";
 import { agent, message, objective, project, workspace } from "../helpers/fixtures";
@@ -30,15 +39,10 @@ const originalTheme = document.documentElement.getAttribute("data-theme");
 let touch = false;
 
 afterEach(async () => {
-  cleanup();
-  document.querySelector("#root")?.remove();
+  cleanupSocketApp();
   document.querySelector("style[data-workbench-report-fonts]")?.remove();
-  localStorage.clear();
-  vi.restoreAllMocks();
-  vi.unstubAllGlobals();
-  if (originalTheme === null) document.documentElement.removeAttribute("data-theme");
-  else document.documentElement.setAttribute("data-theme", originalTheme);
-  if (touch) await cdp().send("Emulation.setTouchEmulationEnabled", { enabled: false });
+  if (originalTheme !== null) document.documentElement.setAttribute("data-theme", originalTheme);
+  if (touch) await emulateTouch(false);
   touch = false;
 });
 
@@ -71,12 +75,11 @@ function stubWorkbenchFiles() {
     }
     if (url.pathname === "/api/file") {
       if (path === "." || path === "notes") {
-        return Response.json({
-          kind: "dir",
-          path: path === "." ? "/repo" : "notes",
-          entries: [{ name: imageName, dir: false, size: imageBytes.length }],
-          truncated: false,
-        });
+        return Response.json(
+          directory(path === "." ? "/repo" : "notes", [
+            { name: imageName, dir: false, size: imageBytes.length },
+          ]),
+        );
       }
       if (path?.endsWith(`/${imageName}`)) {
         return Response.json({ kind: "image", path, size: imageBytes.length });
@@ -455,6 +458,16 @@ const fence = (language: string, source: string) => `\`\`\`${language}\n${source
 const contrast = (fg: string, bg: string) =>
   paintedContrast(fg, [bg], { opaque: true, validateColors: true, resetCanvas: true });
 
+const renderedDiagram = (container: HTMLElement) =>
+  waitFor(
+    () => {
+      const node = container.querySelector(".diagram-preview svg");
+      expect(node).not.toBeNull();
+      return node!;
+    },
+    { timeout: 15_000 },
+  );
+
 it.each([
   {
     language: "graphviz",
@@ -521,14 +534,7 @@ it.each([
     } finally {
       release();
     }
-    const svg = await waitFor(
-      () => {
-        const node = container.querySelector(".diagram-preview svg");
-        expect(node).not.toBeNull();
-        return node!;
-      },
-      { timeout: 15_000 },
-    );
+    const svg = await renderedDiagram(container);
     const preview = svg.closest<HTMLElement>(".diagram-preview")!;
     expect(svg.textContent).toContain("Start");
     expect(pre.hidden).toBe(true);
@@ -596,14 +602,7 @@ it(
       await toggles.last().click();
       await toggles.first().click();
       await expect.element(page.getByText(/Image nodes are disabled/)).toBeVisible();
-      const svg = await waitFor(
-        () => {
-          const node = container.querySelector(".diagram-preview svg");
-          expect(node).not.toBeNull();
-          return node!;
-        },
-        { timeout: 15_000 },
-      );
+      const svg = await renderedDiagram(container);
       expect(svg.textContent).toContain("Safe");
       expect(svg.querySelector("script, foreignObject, image, use, a")).toBeNull();
       expect(get(".code-block:last-child pre", container).hidden).toBe(false);
@@ -723,12 +722,7 @@ it.each(viewports)(
         <CodeView content={`${code}\n`} lang="typescript" target={{ path: "a.ts" }} />
         <DiffView
           lang="typescript"
-          diff={{
-            path: "a.ts",
-            diff: `@@ -98 +99 @@\n-const n = 1;\n+${code}\n`,
-            binary: false,
-            truncated: false,
-          }}
+          diff={diffFile("a.ts", `@@ -98 +99 @@\n-const n = 1;\n+${code}\n`)}
         />
       </div>,
     );

@@ -55,48 +55,40 @@ describe("EventItem", () => {
     ).toContain(body);
   });
 
-  it("renders Bash timeout beside elapsed duration without a standalone summary", () => {
-    const event = { ...tool("bash", { command: "npm test", timeout: 10 }), durationMs: 1200 };
-    const { container } = render(viewEvent(event));
-    expect(container.querySelector(".event-time")?.textContent).toBe("1.2s");
-    expect(container.querySelector(".event-timeout")?.textContent).toBe(" / 10s");
-    expect(container.querySelector(".event-timeout")?.getAttribute("title")).toBe("Timeout: 10s");
-    expect(container.querySelector(".event-row")?.textContent).toContain("1.2s / 10s");
-    expect(container.querySelector(".event-summary-line")).toBeNull();
-    expect(container.querySelector(".event-summary-line .copy-btn")).toBeNull();
-  });
+  it.each([undefined, 1200])(
+    "renders a structured Bash timeout inline (duration %s)",
+    (durationMs) => {
+      const { container } = render(
+        viewEvent({ ...tool("bash", { command: "npm test", timeout: 10 }), durationMs }),
+      );
+      expect(container.querySelector(".event-time")?.textContent).toBe(
+        durationMs ? "1.2s" : undefined,
+      );
+      expect(container.querySelector(".event-timeout")?.textContent).toBe(
+        durationMs ? " / 10s" : "max 10s",
+      );
+      expect(container.querySelector(".event-timeout")?.getAttribute("title")).toBe("Timeout: 10s");
+      if (durationMs)
+        expect(container.querySelector(".event-row")?.textContent).toContain("1.2s / 10s");
+      expect(container.querySelector(".event-summary-line")).toBeNull();
+    },
+  );
 
-  it("uses max Bash timeout before an elapsed duration is available", () => {
-    const { container } = render(viewEvent(tool("bash", { command: "npm test", timeout: 10 })));
-    expect(container.querySelector(".event-time")).toBeNull();
-    expect(container.querySelector(".event-timeout")?.textContent).toBe("max 10s");
-    expect(container.querySelector(".event-timeout")?.getAttribute("title")).toBe("Timeout: 10s");
-    expect(container.querySelector(".event-summary-line")).toBeNull();
-  });
-
-  it("moves a legacy persisted Bash timeout inline without the structured field", () => {
-    const event = ev("tool_use", {
-      toolName: "bash",
-      content: "**Bash** timeout 10s\n```bash\nnpm test\n```",
-      durationMs: 1200,
-    });
-    const { container } = render(viewEvent(event));
-    expect(container.querySelector(".event-row")?.textContent).toContain("1.2s / 10s");
-    expect(container.querySelector(".event-summary-line")).toBeNull();
-    expect(container.querySelector(".event-content")?.textContent).toBe("npm test\n");
-    expect(container.querySelector(".event-content")?.textContent).not.toContain("timeout");
-  });
-
-  it("recognizes exponent notation in a legacy Bash timeout without duplicating its heading", () => {
-    const event = ev("tool_use", {
-      toolName: "bash",
-      content: "**Bash** timeout 1e+21s\n```bash\nnpm test\n```",
-      durationMs: 1200,
-    });
-    const { container } = render(viewEvent(event));
-    expect(container.querySelector(".event-row")?.textContent).toContain("1.2s / 1e+21s");
-    expect(container.querySelector(".event-content")?.textContent).toBe("npm test\n");
-  });
+  it.each(["10s", "1e+21s"])(
+    "moves legacy Bash timeout %s inline without duplicating its heading",
+    (timeout) => {
+      const { container } = render(
+        viewTool({
+          toolName: "bash",
+          content: `**Bash** timeout ${timeout}\n\`\`\`bash\nnpm test\n\`\`\``,
+          durationMs: 1200,
+        }),
+      );
+      expect(container.querySelector(".event-row")?.textContent).toContain(`1.2s / ${timeout}`);
+      expect(container.querySelector(".event-summary-line")).toBeNull();
+      expect(container.querySelector(".event-content")?.textContent).toBe("npm test\n");
+    },
+  );
 
   it("renders a path-only Pi Edit without an empty diff or a separate heading", () => {
     const event = tool("edit", { path: "a.ts", edits: [] });
@@ -192,6 +184,17 @@ describe("streaming turn footer", () => {
 });
 
 const SIDEBAR_NOW = 1_800_000_000_000;
+const systemStatus = {
+  osName: "macOS",
+  osArch: "arm64",
+  cpuModel: "Test CPU",
+  cpuCores: 8,
+  cpuUsage: 10,
+  memUsed: 1,
+  memTotal: 4,
+  uptime: 1,
+  hostname: "test",
+} satisfies SystemStatus;
 const sidebarWorkspace = (id: string, fields: Partial<Workspace> = {}) =>
   workspace(id, {
     git: null,
@@ -470,17 +473,7 @@ describe("Sidebar disclosure accessibility", () => {
   it("keeps collapsed debug, resource and quota content inert until its own trigger opens it", async () => {
     stubHealth();
     const props = sidebarFixture({
-      systemStatus: {
-        osName: "macOS",
-        osArch: "arm64",
-        cpuModel: "Test CPU",
-        cpuCores: 8,
-        cpuUsage: 10,
-        memUsed: 1,
-        memTotal: 4,
-        uptime: 1,
-        hostname: "test",
-      },
+      systemStatus,
       quota: {
         refreshing: false,
         rows: [
@@ -499,44 +492,29 @@ describe("Sidebar disclosure accessibility", () => {
     const debug = container.querySelector<HTMLElement>(".sidebar-debug-strip")!;
     const resources = container.querySelector<HTMLElement>(".system-resources")!;
     const details = container.querySelector<HTMLElement>(".quota-details")!;
-    const expectOpen = (element: HTMLElement, open: boolean) => {
-      expect(element.getAttribute("aria-hidden")).toBe(String(!open));
-      expect(element.hasAttribute("inert")).toBe(!open);
-      expect(element.classList.contains("open")).toBe(open);
+    const check = (open: boolean, ...elements: HTMLElement[]) => {
+      for (const element of elements) {
+        expect(element.getAttribute("aria-hidden")).toBe(String(!open));
+        expect(element.hasAttribute("inert")).toBe(!open);
+        expect(element.classList.contains("open")).toBe(open);
+      }
     };
-    expectOpen(debug, false);
-    expectOpen(resources, false);
-    expectOpen(details, false);
-
-    fireEvent.click(getByRole("button", { name: "Debug tools" }));
-    expectOpen(debug, true);
-    expectOpen(resources, true);
-    expectOpen(details, false);
-    fireEvent.click(getByRole("button", { name: /^Codex/ }));
-    expectOpen(details, true);
-
-    fireEvent.click(getByRole("button", { name: "Debug tools" }));
-    fireEvent.click(getByRole("button", { name: /^Codex/ }));
-    expectOpen(debug, false);
-    expectOpen(resources, false);
-    expectOpen(details, false);
+    const toggle = (name: string | RegExp) => fireEvent.click(getByRole("button", { name }));
+    check(false, debug, resources, details);
+    toggle("Debug tools");
+    check(true, debug, resources);
+    check(false, details);
+    toggle(/^Codex/);
+    check(true, details);
+    toggle("Debug tools");
+    toggle(/^Codex/);
+    check(false, debug, resources, details);
   });
 });
 
 describe("SystemStatusPanel", () => {
   it("shows CPU and memory without account or quota controls", () => {
-    const status = {
-      osName: "macOS",
-      osArch: "arm64",
-      cpuModel: "Test CPU",
-      cpuCores: 8,
-      cpuUsage: 10,
-      memUsed: 1,
-      memTotal: 4,
-      uptime: 1,
-      hostname: "test",
-    } satisfies SystemStatus;
-    const { container } = render(<SystemStatusPanel status={status} />);
+    const { container } = render(<SystemStatusPanel status={systemStatus} />);
     expect([...container.querySelectorAll(".status-label")].map((e) => e.textContent)).toEqual([
       "CPU",
       "Mem",

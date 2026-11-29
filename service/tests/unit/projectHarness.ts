@@ -178,3 +178,8 @@ export async function withTask(
   await call(lead, "write_objective", { id: "core/modules", title: "Modules", goal: "C++20" });
   await call(lead, "add_items", { objective_id: "core/modules", tasks: ["implement"] });
 }
+
+export function failNetwork(session: FakeSession) {
+  session.isRunning = false;
+  session.emit("event", { kind: "error", content: "connect ECONNREFUSED", networkFailure: true });
+}
