@@ -18,6 +18,8 @@ import { readTracePage } from "../../../shared/subagent-trace";
 import { splitEvents } from "../../../webview/src/chat/events";
 import {
   type Backend,
+  type Fixture,
+  type Recording,
   readRecording,
   recordingPath,
   replay as replaySnap,
@@ -35,7 +37,10 @@ const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
 
 async function replayBroadcast(backend: Backend, name: string) {
   const rec = readRecording(recordingPath(backend, name));
-  const fixture = await loadFixture(backend, name);
+  return captureBroadcast(backend, rec, await loadFixture(backend, name));
+}
+
+async function captureBroadcast(backend: Backend, rec: Recording, fixture: Fixture) {
   const frames: Frame[] = [];
   const liveAgents = new Map<string, AgentRuntimeInfo>();
   const at = () => Date.now();
@@ -203,6 +208,43 @@ describe("broadcast parity", () => {
       }
     },
   );
+
+  it("places a subagent followUp between replies in both the live stream and the reopened page", async () => {
+    const name = "pi-subagents-async";
+    const tape = readRecording(recordingPath("pi", name));
+    const fixture = await loadFixture("pi", name);
+    // Deliver the recorded completion as a followUp: same two assistant messages,
+    // without the intervening settlement, stats request and idle agent_start.
+    const types = tape.entries.map((e) => "frame" in e && (e.frame as { type: string }).type);
+    const entries = [
+      ...tape.entries.slice(0, types.indexOf("agent_settled")),
+      ...tape.entries.slice(types.lastIndexOf("agent_start") + 1),
+    ].filter((e) => !("step" in e && e.step.op === "check"));
+    const { frames, messages } = await captureBroadcast(
+      "pi",
+      { ...tape, entries },
+      {
+        ...fixture,
+        steps: fixture.steps.filter((s) => s.op !== "check"),
+      },
+    );
+    const replies = summarizeMessages(messages.filter((m) => m.kind === "agent"));
+    expect(replies).toHaveLength(1);
+    const [snapshot] = replies;
+    const beforeDone = frames.findIndex(
+      (f) => f.type === "message_done" && f.messageId === snapshot.id,
+    );
+    expect(beforeDone).toBeGreaterThan(0);
+    const live = clientFold(frames.slice(0, beforeDone), "each").msgs.find(
+      (m) => m.id === snapshot.id,
+    )!;
+    for (const reply of [live, snapshot]) {
+      expect(reply.content).toBe("x".repeat(44));
+      expect(reply.events?.filter((e) => e.kind === "notice")).toMatchObject([
+        { level: "wakeup", content: "Pi carried on", contentOffset: 32 },
+      ]);
+    }
+  });
 
   for (const [backend, name] of FIXTURES) {
     for (const mode of ["each", "hidden"] as const) {

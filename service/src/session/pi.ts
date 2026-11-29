@@ -53,6 +53,7 @@ class Turn {
   refusal = "";
   attempt?: host.DispatchAttempt;
   modelStep = "";
+  wakeAnnounced = false;
   nextTrigger = "";
   compactionFloor?: number;
   firstDelta = false;
@@ -499,15 +500,22 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       this.finishSteer(turn, "read");
     }
   }
+  private announceWake(turn: Turn) {
+    // An idle agent_start and the custom messages consumed before its first
+    // model step are one wake. A later followUp in the same turn is another.
+    if (turn.wakeAnnounced) return;
+    turn.wakeAnnounced = true;
+    this.event({ kind: "notice", level: "wakeup", content: "Pi carried on" });
+  }
   private frame(f: Row) {
     if (f.type === "extension_ui_request") return this.ui(f as unknown as RpcExtensionUIRequest);
     const engine = this.engine!;
     if (f.type === "agent_start" && (!this.turn || this.turn === this.opening)) {
       const opening = this.opening;
       if (!opening?.attempt) this.opening = undefined;
-      this.set({ phase: "running", engine, turn: new Turn() });
-      if (!opening?.attempt)
-        this.event({ kind: "notice", level: "wakeup", content: "Pi carried on" });
+      const turn = new Turn();
+      this.set({ phase: "running", engine, turn });
+      if (!opening?.attempt) this.announceWake(turn);
     }
     let turn = this.turn;
     const history = () => compactionEntries(this.native, this.config.cwd);
@@ -545,6 +553,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     const msg = obj(f.message);
     if (!turn) return;
     if (f.type === "message_start" && msg.role === "assistant") {
+      turn.wakeAnnounced = false;
       turn.reply.nextMessage();
       turn.error = "";
       turn.reset = 0;
@@ -570,6 +579,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         if (turn.steer && input === turn.steer.wire) turn.steer.observed = true;
         if (this.opening !== turn && input) this.acknowledge(turn, input);
       }
+      if (msg.role === "custom" && msg.customType === "subagent-notify") this.announceWake(turn);
       if (msg.role === "assistant") this.assistant(turn, msg);
       this.acknowledge(turn);
     } else if (f.type === "turn_start" || f.type === "turn_end") this.acknowledge(turn);

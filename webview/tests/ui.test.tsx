@@ -129,8 +129,9 @@ describe("BannerItem folding", () => {
     expect(view.getByText("Check the report.")).toBeTruthy();
     fireEvent.click(view.getByText("less"));
     expect(view.queryByText("Check the report.")).toBeNull();
-    view.rerender(viewBanner("notice", "Scheduled wake-up: check CI", "wakeup"));
-    expect(view.getByText("Woke up")).toBeTruthy();
+    const events = [ev("notice", { content: "Pi carried on", level: "wakeup", contentOffset: 6 })];
+    view.rerender(viewMessage(turn("m1", { content: "BeforeAfter", events })));
+    expect(view.container.textContent).toMatch(/Before.*Woke up.*Pi carried on.*After/s);
     expect(view.queryByText("more")).toBeNull();
   });
 });

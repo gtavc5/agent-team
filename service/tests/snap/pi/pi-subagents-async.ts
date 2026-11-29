@@ -30,6 +30,8 @@ export default fixture({
       ["pi:id-2/id-5", "completed"],
       ["pi:id-2/id-7", "completed"],
     ]);
-    expect(r.events).toContainEqual(expect.objectContaining({ kind: "notice", level: "wakeup" }));
+    expect(r.messages.at(-1)?.events).toMatchObject([
+      { kind: "notice", level: "wakeup", contentOffset: 0 },
+    ]);
   },
 });
