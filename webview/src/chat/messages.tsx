@@ -1345,7 +1345,7 @@ function workInFlight(events: StreamEvent[]): boolean {
   return events.some(isRunningTool) || hasOutstandingSubagents(events);
 }
 
-const WAIT_SHOWN_AFTER_S = 15;
+const WAIT_SHOWN_AFTER_S = 60;
 
 function TurnFooter({
   msg,

@@ -45,7 +45,10 @@ async function captureBroadcast(backend: Backend, rec: Recording, fixture: Fixtu
   const liveAgents = new Map<string, AgentRuntimeInfo>();
   const at = () => Date.now();
   const cb: WorkspaceCallbacks = {
-    onAgentUpdated: (_ws, agent) => void liveAgents.set(agent.id, clone(agent)),
+    onAgentUpdated: (_ws, agent) => {
+      liveAgents.set(agent.id, clone(agent));
+      frames.push({ type: "agent_updated", t: at(), agent: clone(agent) });
+    },
     onNewMessage: (_ws, message) =>
       frames.push({ type: "new_message", t: at(), message: clone(toWireMessage(message)) }),
     onStreamEvent: (_ws, msg, event) =>
@@ -160,6 +163,27 @@ describe("broadcast parity", () => {
   });
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it.each([
+    ["codex", "commands", "item/commandExecution/outputDelta"],
+    ["pi", "tools-bash-edit", "tool_execution_update"],
+  ] as const)("%s publishes tool output as agent progress only", async (backend, name, method) => {
+    const tape = readRecording(recordingPath(backend, name));
+    const output = tape.entries.find(
+      (e) =>
+        "frame" in e &&
+        (e.frame as Record<string, unknown>)[backend === "codex" ? "method" : "type"] === method,
+    )!;
+    const base = Date.parse(tape.header.recordedAt) - tape.entries.at(-1)!.t;
+    const at = base + output.t;
+    const { frames } = await captureBroadcast(backend, tape, await loadFixture(backend, name));
+    const updates = frames.filter((f) => f.t === at);
+    expect(updates).toHaveLength(1);
+    expect(updates[0]).toMatchObject({
+      type: "agent_updated",
+      agent: { busy: true, lastStreamAt: at },
+    });
   });
 
   it.each([

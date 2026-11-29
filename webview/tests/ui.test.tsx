@@ -163,7 +163,7 @@ describe("streaming turn footer", () => {
   it("keeps the older qualifying parallel call visible until the new one qualifies", () => {
     const first = { ...readAtStart, toolUseId: "read", startedAt: Date.now() - 4000 };
     const second = ev("tool_use", { toolName: "Bash", toolUseId: "bash", startedAt: Date.now() });
-    const waitingSince = Date.now() - 45_000;
+    const waitingSince = Date.now() - 90_000;
     const { container, rerender } = render(view({ events: [second], waitingSince }));
     expect(footer(container)).toBeNull();
     rerender(view({ events: [first, second], waitingSince }));
@@ -180,10 +180,10 @@ describe("streaming turn footer", () => {
     try {
       const { container } = render(view({ waitingSince: 10_000 }));
       clock.mockImplementation(() => new Date().getTime() - 1_000);
-      advanceTime(15_000);
+      advanceTime(60_000);
       expect(footer(container)).toBeNull();
       advanceTime(1_000);
-      expect(footer(container)?.textContent).toBe("No new events for 15s");
+      expect(footer(container)?.textContent).toBe("No new events for 60s");
     } finally {
       clock.mockRestore();
     }

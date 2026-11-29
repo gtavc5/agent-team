@@ -1494,6 +1494,26 @@ export class Workspace {
       const entry = this.agents.get(agentId);
       if (entry) this.cb?.onAgentUpdated?.(this.id, this.agentInfo(entry), transient);
     };
+    // Publish the first and last clock in a burst; a reconnect always sees the latest.
+    let lastProgressSent = -Infinity;
+    let pendingProgress: ReturnType<typeof setTimeout> | undefined;
+    const publishProgress = () => {
+      pendingProgress = undefined;
+      const entry = this.agents.get(agentId);
+      if (entry?.session !== session || !session.isRunning || entry.lastStreamAt == null) return;
+      lastProgressSent = Date.now();
+      updateAgent(true);
+    };
+    session.on("stream_progress", () => {
+      const entry = this.agents.get(agentId);
+      if (entry?.session !== session || !session.isRunning) return;
+      entry.lastStreamAt = Date.now();
+      const delay = 5_000 - (entry.lastStreamAt - lastProgressSent);
+      if (delay <= 0) {
+        clearTimeout(pendingProgress);
+        publishProgress();
+      } else pendingProgress ??= setTimeout(publishProgress, Math.min(delay, 5_000)).unref();
+    });
     session.on("thinking_levels", () => updateAgent(true));
     session.on("effort_preset_cleared", () => updateAgent(false));
     session.on("session_checkpoint", () => {

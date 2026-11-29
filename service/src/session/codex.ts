@@ -967,6 +967,13 @@ export class CodexSession extends EventEmitter {
         return this.itemStarted(item as ThreadItem, params.turnId);
       case "item/completed":
         return this.itemCompleted(item as ThreadItem, params.turnId);
+      case "item/commandExecution/outputDelta":
+      case "item/fileChange/outputDelta":
+      case "item/fileChange/patchUpdated":
+      case "item/mcpToolCall/progress":
+      case "item/reasoning/textDelta":
+        if (root && this.matchesTurn(params.turnId)) this.emit("stream_progress");
+        return;
       case "item/agentMessage/delta":
         return this.text(params.itemId as string, params.delta as string);
       case "item/reasoning/summaryTextDelta":

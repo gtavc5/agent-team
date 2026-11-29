@@ -78,6 +78,26 @@ it("projects network waiting as transient without blocking Send", async () => {
   expect(onAgentUpdated).toHaveBeenLastCalledWith(ws.id, ws.getInfo(false).agents[0], true);
 });
 
+it("coalesces tool progress while snapshots track each frame", async () => {
+  vi.useFakeTimers();
+  onTestFinished(() => void vi.useRealTimers());
+  const onAgentUpdated = vi.fn();
+  const { ws, session } = makeWorkspace({ onAgentUpdated });
+  await ws.sendMessage("run");
+  ws.takeChanged();
+  onAgentUpdated.mockClear();
+  const progress = () => session.emit("stream_progress");
+  progress();
+  vi.advanceTimersByTime(4_999);
+  progress();
+  const fresh = ws.getInfo(false).agents[0];
+  expect(fresh.lastStreamAt).toBe(Date.now());
+  expect(onAgentUpdated).toHaveBeenCalledTimes(1);
+  vi.advanceTimersByTime(1);
+  expect(onAgentUpdated).toHaveBeenLastCalledWith(ws.id, fresh, true);
+  expect(ws.hasChanges()).toBe(false);
+});
+
 describe("Workspace teardown", () => {
   it.each(["dispose", "remove"])("does not dispatch queued work during %s", async (action) => {
     const onMessageDone = vi.fn<WorkspaceCallbacks["onMessageDone"]>();
