@@ -207,7 +207,7 @@ describe("broadcast parity", () => {
   for (const [backend, name] of FIXTURES) {
     for (const mode of ["each", "hidden"] as const) {
       it(`${backend}/${name} (${mode} flush): client converges on the whole message, live view closed`, async () => {
-        const { frames, messages } = await replayBroadcast(backend, name);
+        const { frames, messages, workspaceState } = await replayBroadcast(backend, name);
         // Thinking deltas are relayed, never persisted.
         const deltas = frames.filter(
           (f) => f.type === "stream_event" && (f.event as StreamEvent).kind === "thinking_delta",
@@ -256,20 +256,27 @@ describe("broadcast parity", () => {
             (f) => f.type === "stream_event" && (f.event as StreamEvent).kind === "subagent_done",
           );
           expect(done).toHaveLength(2);
+          const registry = new HostRegistry();
+          registry.register(new LocalHost("local", "Local"));
+          const reopened = Workspace.fromState(clone(workspaceState), registry).getInfo();
           for (const frame of done) {
             const subagent = (frame.event as StreamEvent).subagent!;
-            expect(subagent.eventCount).toBe(1);
+            expect(subagent.eventCount ?? 0).toBe(0);
             expect(subagent.events).toBeUndefined();
             const index = messages.findIndex((m) => m.id === frame.messageId);
             const taskId = subagent.taskId;
-            const serverEvents = messages[index].events!;
-            const page = readTracePage(1, serverEvents, taskId, { limit: 1 });
+            const page = readTracePage(1, messages[index].events, taskId, { limit: 1 });
             expect(page).toMatchObject({
-              events: [{ kind: "text", content: expect.stringMatching(/^x+$/) as unknown }],
-              totalEvents: 1,
+              events: [],
+              result: subagent.summary,
+              totalEvents: 0,
               revision: subagent.transcriptRevision,
               hasMore: false,
+              truncated: false,
             });
+            expect(page.result).toMatch(/^x+$/);
+            const restored = reopened.messages.find((m) => m.id === frame.messageId);
+            expect(readTracePage(1, restored?.events, taskId, { limit: 1 })).toEqual(page);
             const cards = (events: ClientMessage["events"]) =>
               splitEvents(events ?? []).subagents.map((e) => e.subagent);
             expect(clone(cards(msgs[index].events))).toEqual(

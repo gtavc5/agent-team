@@ -996,7 +996,8 @@ function SubagentDetails({ scope, onCollapse }: { scope: TraceScope; onCollapse:
           )}
           {usage && (
             <div className="subagent-usage">
-              {formatTokens(usage.totalTokens)} tokens · {usage.toolUses} tools
+              {usage.totalTokens != null && `${formatTokens(usage.totalTokens)} tokens · `}
+              {usage.toolUses} tools
             </div>
           )}
         </div>

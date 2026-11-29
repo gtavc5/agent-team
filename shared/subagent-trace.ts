@@ -55,7 +55,7 @@ export interface TracePage {
   usage?: TraceUsage;
 }
 
-type TraceUsage = { totalTokens: number; toolUses: number; durationMs: number };
+export type TraceUsage = { totalTokens?: number; toolUses: number; durationMs: number };
 
 interface TraceRun {
   taskId: string;

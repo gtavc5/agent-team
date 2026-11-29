@@ -117,6 +117,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         return this.bridge.request(engine.key, { kind: "subagents", method, params });
       },
       restored?.asyncTasks,
+      () => this.file ?? this.sessionId,
     );
     this.lastRunState = this.runState;
     if (restored?.asyncTasks?.length)
@@ -629,14 +630,18 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     if (!id || !name) return;
     const done = f.type === "tool_execution_end",
       result = obj(done ? f.result : f.partialResult);
-    if (name === "subagent") this.children.tool(id, result.details, done);
     if (f.type === "tool_execution_start") {
       const startedAt = Date.now();
-      const use = formatPiToolUse(name, obj(f.args), this.ownerTools);
+      const args = obj(f.args);
+      if (name === "subagent") this.children.start(id, args);
+      const use = formatPiToolUse(name, args, this.ownerTools);
       turn.tools.set(id, { name: use.toolName, start: startedAt });
       this.mark(turn, "tool", "toolStart", id, { toolCallId: id });
       this.event({ kind: "tool_use", ...use, toolUseId: id, startedAt });
-    } else if (done) {
+      return;
+    }
+    if (name === "subagent") this.children.tool(id, result.details, done);
+    if (done) {
       const call = turn.tools.get(id);
       turn.tools.delete(id);
       this.mark(turn, "tool", "toolResult", id, { toolCallId: id });

@@ -1,4 +1,4 @@
-import { act, fireEvent, render, within } from "@testing-library/react";
+import { act, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { readTracePage } from "../../shared/subagent-trace";
 import { MessageItem } from "../src/chat/messages";
@@ -99,6 +99,107 @@ it("routes out-of-order Pi trace pages to the exact sibling and owner across rec
   expect(view.queryByText("Stale trace")).toBeNull();
   receive(next, answer(reloaded));
   expect(card("Alpha").getByText("Alpha trace")).toBeTruthy();
+});
+
+it("renders one Pi child result beside structured steps before and after reconnect", async () => {
+  const taskId = "pi:call/step%3A0";
+  const started = subagentEvent("subagent_start", taskId, {
+    description: "Check parser",
+    status: "running",
+  });
+  const running = message("owner", { agentId: alice.id, events: [started] });
+  const { view, sock } = mountStateApp(init());
+  receive(sock, messagePage("w1", [running], { hasMore: false }));
+  fireEvent.click(view.getByRole("button", { name: "Expand subagent: Check parser" }));
+  const final = subagentEvent("subagent_done", taskId, {
+    description: "Parser review",
+    status: "completed",
+    transcriptRevision: 2,
+    eventCount: 1,
+  });
+  const enriched = subagentEvent("subagent_enrichment", taskId, {
+    description: "Parser review",
+    transcriptRevision: 1,
+    eventCount: 1,
+  });
+  const stored = {
+    ...final,
+    subagent: {
+      ...final.subagent!,
+      prompt: "Inspect parser errors",
+      summary: "All parser checks passed.",
+      usage: { totalTokens: 42, toolUses: 1, durationMs: 20 },
+      events: [
+        { kind: "tool_use", toolName: "grep", content: "**Grep** `parser`", toolResult: "match" },
+      ],
+    },
+  };
+  const initial = sock.frames().find((frame) => frame.type === "load_subagent_trace")!;
+  receive(
+    sock,
+    readTracePage(
+      initial.requestId as number,
+      [
+        {
+          ...started,
+          subagent: {
+            ...started.subagent!,
+            usage: { toolUses: 1, durationMs: 10 },
+            events: stored.subagent.events,
+          },
+        },
+      ],
+      taskId,
+      {},
+    ),
+  );
+  const live = view.container.querySelector<HTMLElement>(
+    '.subagent-running [data-trace-entries="1"]',
+  )!;
+  expect(live.querySelector(".subagent-usage")?.textContent).toBe("1 tools");
+  fireEvent.click(within(live).getByRole("button", { name: /Result ·/ }));
+  expect(within(live).getByText("match")).toBeTruthy();
+  receive(
+    sock,
+    ...[enriched, final].map((event) => ({
+      type: "stream_event",
+      workspaceId: "w1",
+      messageId: "owner",
+      event,
+    })),
+    { type: "agent_updated", workspaceId: "w1", agent: alice },
+  );
+  const answerLatest = (socket: typeof sock) => {
+    const request = socket
+      .frames()
+      .filter((frame) => frame.type === "load_subagent_trace")
+      .at(-1)!;
+    receive(socket, readTracePage(request.requestId as number, [stored], taskId, {}));
+    const button = view.getByRole("button", { name: "Collapse subagent: Parser review" });
+    const card = button.closest<HTMLElement>(".subagent-item")!;
+    expect(within(card).getAllByText("All parser checks passed.")).toHaveLength(1);
+    expect(card.querySelector(".subagent-summary")?.textContent).toBe("All parser checks passed.");
+    expect(card.querySelector(".subagent-events .chip-tool")?.textContent).toMatch(/grep/i);
+    expect(card.querySelector(".subagent-prompt")?.textContent).toBe("Inspect parser errors");
+    expect(card.querySelector(".subagent-usage")?.textContent).toBe("42 tokens · 1 tools");
+  };
+  await waitFor(() =>
+    expect(sock.frames().filter((f) => f.type === "load_subagent_trace")).toHaveLength(2),
+  );
+  answerLatest(sock);
+  act(() => {
+    sock.drop();
+    window.dispatchEvent(new Event("online"));
+  });
+  const next = latestSocket();
+  act(() => openSocket(next, init()));
+  receive(
+    next,
+    messagePage("w1", [{ ...running, events: [{ ...started, subagent: final.subagent }, final] }], {
+      hasMore: false,
+    }),
+  );
+  answerLatest(next);
 });
 
 it("applies Pi commands and models to their owner and falls back when that owner is removed", () => {

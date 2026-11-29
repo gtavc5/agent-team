@@ -9,7 +9,7 @@
 ## 5 agent error
   tool subagent "**subagent** ```json { \"async\": false, \"tasks\": [ { \"agent\": \"sample\", \"task\": \"sample\", \"model\": \"s…" → error "Pi process exited (1)"
   tool subagent_launch "**subagent_launch** ```json { \"workflowRunId\": \"id-1\", \"key\": \"sample\", \"agent\": \"sample\", \"task\": \"…" → error "Pi process exited (1)"
-  card pi-e2e-child stopped "pi-e2e-child"
+  card pi-e2e-child stopped "sample"
   card  stopped "Subagent"
   error "Pi process exited (1)"
 ## 6 system done

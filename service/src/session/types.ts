@@ -1,3 +1,4 @@
+import type { TraceUsage } from "../../../shared/subagent-trace";
 import type { SubagentStatus } from "../../../shared/subagent-status";
 import type { ContextUsage } from "../../../shared/context-usage";
 export type { ContextUsage } from "../../../shared/context-usage";
@@ -135,7 +136,7 @@ export interface SubAgentInfo {
   agentType?: string;
   status?: SubagentStatus;
   lastTool?: string;
-  usage?: { totalTokens: number; toolUses: number; durationMs: number };
+  usage?: TraceUsage;
   // From the task's start to its end, by our clock: every kind of task.
   durationMs?: number;
   summary?: string;

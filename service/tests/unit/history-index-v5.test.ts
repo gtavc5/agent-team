@@ -133,6 +133,27 @@ describe("history index version 5", () => {
     ]);
   });
 
+  it("indexes a child's summary as said text without duplicating a legacy trace answer", () => {
+    const summary = "The final answer";
+    for (const events of [[], [{ kind: "text", content: summary }]] as StreamEvent[][]) {
+      const card = childTrace("child", "Child", events);
+      card.subagent!.summary = summary;
+      const answers = entriesOf(msg("m", "", 1, { events: [card] })).filter(
+        (entry) => entry.kind === "said",
+      );
+      expect(answers).toEqual([
+        {
+          kind: "said",
+          role: "subagent",
+          tool: null,
+          depth: 1,
+          subagentTaskId: "child",
+          text: summary,
+        },
+      ]);
+    }
+  });
+
   it("distinguishes sibling A from B for deep parameter and output markers", async () => {
     const { history, save } = setup();
     const paramToken = "history-param-marker-q7v9";

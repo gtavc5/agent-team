@@ -141,7 +141,23 @@ function walk(
           null,
           childTaskId,
         );
-        walk(sa.events ?? [], depth + 1, out, childTaskId);
+        const trace = sa.events ?? [];
+        walk(trace, depth + 1, out, childTaskId);
+        // New Pi traces store the final answer only as a summary. Older traces
+        // (and some other backends) already index the same answer as a text step.
+        const summary = sa.summary;
+        if (
+          summary?.trim() &&
+          !trace.some((step) => step.kind === "text" && step.content === summary)
+        )
+          out.push({
+            kind: "said",
+            role: "subagent",
+            tool: null,
+            depth: depth + 1,
+            subagentTaskId: childTaskId,
+            text: summary,
+          });
         break;
       }
     }

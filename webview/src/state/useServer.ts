@@ -3,6 +3,7 @@ import {
   TRACE_MAX_EVENTS,
   traceBytes,
   type TracePage,
+  type TraceUsage,
   type TraceTarget,
   type TraceWindow,
 } from "../../../shared/subagent-trace";
@@ -63,7 +64,7 @@ export interface SubAgentInfo {
   taskType?: string;
   status?: SubagentStatus;
   lastTool?: string;
-  usage?: { totalTokens: number; toolUses: number; durationMs: number };
+  usage?: TraceUsage;
   // From the task's start to its end: every kind of task.
   durationMs?: number;
   summary?: string;

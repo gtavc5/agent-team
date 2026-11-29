@@ -128,6 +128,7 @@ describe("a message cut into entries", () => {
       ["said", "subagent", null, 1, "found it"],
       ["tool_call", null, "Grep", 1, "x in /src"],
       ["tool_output", null, "Grep", 1, "hit"],
+      ["said", "subagent", null, 1, "done"],
     ]);
     expect(entriesOf(msg("s", "joined", 1, { kind: "system" }))).toEqual([]);
   });

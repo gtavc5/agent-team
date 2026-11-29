@@ -483,6 +483,10 @@ function enrichSubagent(events: StreamEvent[], patch: SubAgentInfo): number | un
     const sa = e.subagent!;
     sa.transcriptRevision = revision;
     copySubagentExecution(sa, patch);
+    if (patch.description) sa.description = patch.description;
+    if (patch.agentType != null) sa.agentType = patch.agentType;
+    if (patch.prompt != null) sa.prompt = patch.prompt;
+    if (patch.usage != null) sa.usage = patch.usage;
     if (patch.summary != null) sa.summary = patch.summary;
     if (patch.durationMs != null) sa.durationMs = patch.durationMs;
     if (patch.events != null) sa.events = e === owner ? patch.events : undefined;

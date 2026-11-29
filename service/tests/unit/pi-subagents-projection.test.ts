@@ -87,6 +87,11 @@ it("loads archived history on cold completion and indexes retained output under 
       expect(
         saved?.events
           ?.filter((e) => e.kind === "subagent_start")
+          .every((e) => !e.subagent?.events?.length),
+      ).toBe(true);
+      expect(
+        saved?.events
+          ?.filter((e) => e.kind === "subagent_start")
           .map((e) => [e.subagent?.taskId, e.subagent?.status, e.subagent?.summary]),
       ).toEqual(
         steps.map((step, i) => [asyncTasks[i].taskId, "completed", step.agent + " final answer"]),
@@ -102,10 +107,11 @@ it("loads archived history on cold completion and indexes retained output under 
     for (const [i, step] of steps.entries()) {
       const { hits } = index.search({
         terms: [step.agent + " final answer"],
+        kinds: ["said"],
         depth: "subagents",
         limit: 10,
       });
-      expect(hits.map((h) => h.subagentTaskId)).toContain(asyncTasks[i].taskId);
+      expect(hits.map((h) => h.subagentTaskId)).toEqual([asyncTasks[i].taskId]);
     }
   } finally {
     index.close();

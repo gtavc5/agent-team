@@ -54,6 +54,45 @@ export function entries(
     throw new Error("Pi session header does not match this workspace");
   return data.map((line) => JSON.parse(line) as SessionEntry);
 }
+// pi-subagents stores default child sessions below the parent's filename stem.
+// A reported path does not grant access to other Pi sessions or custom roots.
+export function readChildSession(
+  parent: string | null,
+  file: string,
+  read: (fd: number, size: number, stat: fs.BigIntStats) => void,
+) {
+  if (!parent || !path.isAbsolute(parent) || !path.isAbsolute(file) || !file.endsWith(".jsonl"))
+    return;
+  return optional(() => {
+    const parentDir = path.dirname(parent);
+    const stem = path.basename(parent, ".jsonl");
+    if (!stem || stem === "." || stem === "..") return;
+    const relative = path.relative(path.join(parentDir, stem), file);
+    if (
+      !relative ||
+      // Pi stores branched copies here, even before resolved context reaches the panel.
+      relative.split(path.sep, 1)[0].toLowerCase() === "forks" ||
+      relative === ".." ||
+      relative.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(relative)
+    )
+      return;
+    const expected = path.join(fs.realpathSync(parentDir), stem, relative);
+    if (fs.realpathSync(expected) !== expected) return;
+    const before = fs.lstatSync(expected, { bigint: true });
+    if (!before.isFile() || before.nlink !== 1n) return;
+    readRegular(expected, (fd, size) => {
+      const stat = fs.fstatSync(fd, { bigint: true });
+      if (
+        stat.ino === before.ino &&
+        stat.dev === before.dev &&
+        fs.realpathSync(expected) === expected
+      )
+        read(fd, size, stat);
+    });
+  });
+}
+
 export function dispatchAttempt(
   input: PromptEnvelope,
   generation: number,

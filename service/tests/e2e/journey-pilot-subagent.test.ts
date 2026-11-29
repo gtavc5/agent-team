@@ -29,9 +29,8 @@ it("keeps the reading anchor, width and child transcript stable across toggles, 
   // that result through real persisted history and the production detail fetch.
   const reply = projected.messages.find((m) => m.events?.some((e) => e.kind === "subagent_start"))!;
   const child = reply.events!.find((e) => e.kind === "subagent_start")!.subagent!;
-  expect(child.events?.map(({ kind, content }) => [kind, content])).toEqual([
-    ["text", "x".repeat(18)],
-  ]);
+  expect(child.summary).toBe("x".repeat(18));
+  expect(child.events ?? []).toEqual([]);
   const cached = corpus.workspaces.at(-1)!.messages[0] as unknown as Message;
   expect(cached.events).toHaveLength(35);
   expect(
@@ -105,7 +104,9 @@ it("keeps the reading anchor, width and child transcript stable across toggles, 
       const openTrace = card.getByRole("button", { name: /^Expand subagent:/ });
       const details = card.locator(":scope > .subagent-details");
       const closeTrace = details.getByRole("button", { name: "Collapse subagent", exact: true });
-      const transcript = details.locator(".event-text").getByText("x".repeat(18), { exact: true });
+      const result = details
+        .locator(".subagent-summary")
+        .getByText(child.summary!, { exact: true });
       await openTrace.waitFor();
       await page.evaluate("document.fonts.ready.then(() => undefined)");
       const collapsed = await transcriptState(page);
@@ -147,10 +148,10 @@ it("keeps the reading anchor, width and child transcript stable across toggles, 
       for (const _ of switches.slice(0, 4)) {
         expect(await geometry()).toEqual(baseline);
         await openTrace.click();
-        await transcript.waitFor();
-        expect(await transcript.count()).toBe(1);
+        await result.waitFor();
+        expect(await details.getByText(child.summary!, { exact: true }).count()).toBe(1);
         expect(await geometry()).toEqual(baseline);
-        expect(await details.locator(".subagent-events .event").count()).toBe(child.events!.length);
+        expect(await details.locator(".subagent-events .event").count()).toBe(0);
         detailText ??= await details.innerText();
         expect(await details.innerText()).toBe(detailText);
         await assertBounds();
@@ -173,7 +174,7 @@ it("keeps the reading anchor, width and child transcript stable across toggles, 
       }
 
       await openTrace.click();
-      await transcript.waitFor();
+      await result.waitFor();
       const reconnect = page.waitForEvent("websocket");
       for (const socket of server["wss"].clients) socket.close(1000, "Pilot reconnect");
       const socket = await reconnect;
@@ -185,7 +186,8 @@ it("keeps the reading anchor, width and child transcript stable across toggles, 
         timeout: 6_000,
       });
       await expectEquivalent(page, collapsed);
-      await transcript.waitFor();
+      await result.waitFor();
+      expect(await details.getByText(child.summary!, { exact: true }).count()).toBe(1);
       expect(await geometry()).toEqual(baseline);
       await assertBounds();
       await refreshSession(page, () => openTrace.waitFor());

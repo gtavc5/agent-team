@@ -146,7 +146,16 @@ afterEach(() => {
 it("opens the recorded foreground siblings by keyboard without changing child or transcript widths", async () => {
   await page.viewport(1280, 800);
   const { owner, children } = turnFromTape(foregroundTape, false);
-  const trace = children.map((child) => traceEvent(child, true));
+  const trace = children.map((child, i) => {
+    const event = traceEvent(child, true);
+    return {
+      ...event,
+      subagent: {
+        ...event.subagent,
+        usage: { toolUses: 2, durationMs: 0, totalTokens: i === 0 ? undefined : 0 },
+      },
+    };
+  });
   const { container, sock } = mountHistory([{ ...owner, events: trace.map(historyEvent) }]);
   const cards = cardsOf(container, owner);
   expect(statusesOf(cards)).toEqual(["completed", "completed"]);
@@ -169,6 +178,13 @@ it("opens the recorded foreground siblings by keyboard without changing child or
     replyTrace(sock, await requestTrace(sock, owner, children[i], i + 1), trace);
     expect(traceTexts(card)).toEqual(["x".repeat(i === 0 ? 18 : 17)]);
     expect(traceTexts(cards[1 - i])).toEqual([]);
+    await expect
+      .element(
+        page
+          .elementLocator(card)
+          .getByText(i === 0 ? "2 tools" : "0 tokens · 2 tools", { exact: true }),
+      )
+      .toBeVisible();
     await nextPaint();
     expect(widths()).toEqual(collapsed);
 
