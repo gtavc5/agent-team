@@ -201,7 +201,7 @@ unixSuite("deployment scripts", shellTest, () => {
   });
 
   it.skipIf(process.platform !== "darwin")("records worker failure before bootout", () => {
-    executable(bin, "launchctl", traceArgs);
+    executable(bin, "launchctl", `printf '%s\\n' "$@" >> ${shellQuote(trace)}`);
     ok("yaat-service", deployArgs("10"), darwin);
     const { id, job } = scheduledJob();
     const plist = join(job, "controller.plist");

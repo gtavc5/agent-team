@@ -48,7 +48,7 @@ else
 fi
 [ ! -L "$LOG" ] && { [ ! -e "$LOG" ] || [ -f "$LOG" ]; } || { echo "Expected a regular file at $LOG" >&2; exit 1; }
 touch -- "$LOG"
-chmod 600 -- "$LOG"
+chmod -- 600 "$LOG"
 
 OS_NAME="${YAAT_SERVICE_OS:-$(uname -s)}"
 UID_VAL="${YAAT_UID:-$(id -u)}"

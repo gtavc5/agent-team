@@ -453,13 +453,25 @@ class Migration {
   leftovers = [];
   sessions = new Map();
 
-  constructor(base, repo) {
+  constructor(base, repo, baseArg, repoArg) {
     this.base = base;
     this.repo = repo;
     this.layout = yaatLayout(base);
     this.control = yaatLayout(resolveInstanceDir(undefined, repo));
     this.foreground = same(base, this.control.root);
     this.roots = this.foreground ? [base, repo] : [base];
+    // Metadata can contain the supplied root's spelling (e.g. /var vs /private/var).
+    // Only translate these verified roots; never resolve an external session's symlinks.
+    this.sessionRoots = new Map([
+      [base, base],
+      [baseArg, base],
+    ]);
+    if (this.foreground) {
+      for (const checkout of [repo, repoArg, dirname(baseArg)]) {
+        this.sessionRoots.set(checkout, repo);
+        this.sessionRoots.set(resolveInstanceDir(undefined, checkout), base);
+      }
+    }
     this.oldRelease = join(repo, ".agent-team/releases");
     this.lockPaths = [join(repo, ".agent-team/deploy.lock"), this.control.deployLockFile];
   }
@@ -586,8 +598,8 @@ class Migration {
     if (typeof path !== "string" || !isAbsolute(path)) return path;
     const { piSessionsDir } = this.layout;
     const normalized = windows ? path.replaceAll("/", "\\").toLowerCase() : path;
-    for (const root of this.roots) {
-      const old = join(root, "pi-sessions");
+    for (const [spelling, root] of this.sessionRoots) {
+      const old = join(spelling, "pi-sessions");
       const prefix = (windows ? old.toLowerCase() : old) + sep;
       if (normalized.startsWith(prefix) && normalized.split(sep).includes(".."))
         fail(`Cannot verify migrated Pi session for ${origin}`);
@@ -600,7 +612,7 @@ class Migration {
       if (
         !entry?.isFile() ||
         !same(real(filePath), filePath) ||
-        (source !== piSessionsDir && source !== old)
+        (source !== piSessionsDir && source !== join(root, "pi-sessions"))
       )
         fail(`Cannot verify migrated Pi session for ${origin}: ${dest}`);
       this.sessions.set(dest, entry);
@@ -835,7 +847,8 @@ async function main() {
   }
   if (Boolean(check) === Boolean(apply) || baseDir === "" || repoDir === "") fail(usage);
   loadCheckout();
-  const repo = real(resolve(repoDir ?? toolRepo));
+  const repoArg = resolve(repoDir ?? toolRepo);
+  const repo = real(repoArg);
   if (!dir(repo)) fail(`Missing installed checkout: ${repo}`);
   const baseArg = resolve(baseDir ?? (process.env.AGENT_TEAM_BASE_DIR || join(homedir(), ".yaat")));
   dir(baseArg);
@@ -852,7 +865,7 @@ async function main() {
   if (!windows) process.umask(0o077);
   directoryChain(join(repo, ".agent-team"));
   directoryChain(join(repo, ".yaat"));
-  const plan = new Migration(base, repo);
+  const plan = new Migration(base, repo, baseArg, repoArg);
   const release = apply ? await locks(repo, plan.lockPaths) : undefined;
   try {
     plan.plan();

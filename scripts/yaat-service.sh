@@ -450,7 +450,7 @@ cmd_init_config() {
     printf 'Keeping existing %s (pass --force to overwrite).\n' "$cfg"
     if [ "$DRY_RUN" -eq 0 ]; then
       runtime_private_dir "$BASE_DIR"
-      chmod 600 -- "$cfg"
+      chmod -- 600 "$cfg"
     fi
     return 0
   fi
@@ -640,7 +640,7 @@ EOF
     for log in "$OUT_LOG" "$ERR_LOG"; do
       [ ! -L "$log" ] && { [ ! -e "$log" ] || [ -f "$log" ]; } || die "expected a regular file at $log"
       touch -- "$log"
-      chmod 600 -- "$log"
+      chmod -- 600 "$log"
     done
   )
   mkdir -p "$PLIST_DIR"

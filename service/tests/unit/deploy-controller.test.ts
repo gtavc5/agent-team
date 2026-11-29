@@ -5,7 +5,7 @@ import { once } from "node:events";
 import { buildSync } from "esbuild";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RuntimeReport } from "../../src/config/diagnostics";
-import { executable, shellQuote, traceArgs } from "./helpers/deploy-sandbox";
+import { executable, shellQuote } from "./helpers/deploy-sandbox";
 import { inventory, read, seedFile as write } from "./helpers/migrate-instance";
 import { testDirectory } from "./helpers/temp-directory";
 // @ts-expect-error The operational controller is plain JavaScript.
@@ -557,7 +557,6 @@ describe("cutover safety", () => {
       YAAT_SERVICE_OS: "Darwin",
       YAAT_PLIST_DIR: dir,
       YAAT_UID: "17",
-      TRACE: path.join(dir, "calls"),
       YAAT_LAUNCHCTL_BIN: executable(dir, "launchctl", body),
     });
   }
@@ -593,7 +592,7 @@ describe("cutover safety", () => {
   it.skipIf(process.platform !== "darwin")("validates unloaded launchd plist", async () => {
     const manager =
       launchd(`if [[ $1 == print ]]; then echo 'Could not find service "test"' >&2; exit 113; fi
-${traceArgs}`);
+printf '%s\\n' "$@" >> ${shellQuote(path.join(dir, "calls"))}`);
     const plist = path.join(dir, "test.plist");
     const register = (launcher: string) =>
       write(plist, JSON.stringify({ Label: "test", ProgramArguments: ["/bin/bash", launcher] }));

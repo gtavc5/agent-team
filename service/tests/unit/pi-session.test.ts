@@ -123,7 +123,7 @@ migrationTest("resumes the exact migrated Pi leaf without sending a new prompt",
   });
   await h.session.ensureStarted();
   expect(h.factory.mock.calls[0][0].args).toContain(
-    path.join(h.dir, "instance/logs/pi-sessions/ws/native.jsonl"),
+    path.join(fs.realpathSync(h.dir), "instance/logs/pi-sessions/ws/native.jsonl"),
   );
   expect(promptTexts(h.clients[0].wire)).toEqual([]);
 });

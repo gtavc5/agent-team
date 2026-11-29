@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname, join, relative, resolve, sep } from "node:path";
+import { pathToFileURL } from "node:url";
 import { it } from "vitest";
 
 export const migrator = resolve(__dirname, "../../../../scripts/migrate-layout.mjs");
@@ -13,8 +14,12 @@ export function migrationTest(name: string, run: () => Promise<void>) {
     run,
   );
 }
-export function migrateArgs(base: string, repo: string, action = "--apply") {
-  return [migrator, action, "--base-dir", base, "--repo-dir", repo];
+export function migrateArgs(base: string, repo: string, action = "--apply", livePid?: number) {
+  const args = [migrator, action, "--base-dir", base, "--repo-dir", repo];
+  if (process.platform !== "darwin") return args;
+  const preload = pathToFileURL(resolve(__dirname, "../fixtures/migration-ps.mjs"));
+  if (livePid !== undefined) preload.searchParams.set("pid", String(livePid));
+  return ["--import", preload.href, ...args];
 }
 
 export function migrateInstance(base: string, repo: string) {

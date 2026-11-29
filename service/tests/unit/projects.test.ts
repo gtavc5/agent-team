@@ -95,8 +95,10 @@ describe("project role toolsets", () => {
       );
       for (const t of set.tools) expect(t.description.length, t.name).toBeLessThan(MCP_TEXT_LIMIT);
     }
-    expect(leadTools.instructions.length).toBeLessThan(5900);
-    expect(workerTools.instructions.length).toBeLessThan(4500);
+    // Measure the prompt, not the host's TMPDIR prefix. Keep project/notes paths in the budget.
+    const size = (text: string) => text.replaceAll(h.base, `/tmp/${path.basename(h.base)}`).length;
+    expect(size(leadTools.instructions)).toBeLessThan(5900);
+    expect(size(workerTools.instructions)).toBeLessThan(4500);
   });
 
   it("lets a reporting worker read its project but not dispatch or delete board state", async () => {

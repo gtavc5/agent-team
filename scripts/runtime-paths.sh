@@ -210,5 +210,5 @@ runtime_require_migrated() {
 
 runtime_private_dir() (
   umask 077
-  [[ ! -L $1 ]] && mkdir -p -- "$1" && chmod 700 -- "$1"
+  [[ ! -L $1 ]] && mkdir -p -- "$1" && chmod -- 700 "$1"
 )

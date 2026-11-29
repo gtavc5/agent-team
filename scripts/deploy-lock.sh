@@ -13,7 +13,7 @@ deploy_lock() {
     Linux) flock -n 9 ;;
     *) return 1 ;;
   esac || return 1
-  chmod 700 -- "$control" && chmod 600 -- "$lock"
+  chmod -- 700 "$control" && chmod -- 600 "$lock"
 }
 
 # Inspect even a dangling journal link; never treat unreadable recovery state

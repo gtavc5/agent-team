@@ -40,10 +40,10 @@ describe.skipIf(process.platform === "win32")("migrate-layout.mjs", { timeout: 2
     fs.mkdirSync(repo);
   });
   const at = (name: string) => join(base, name);
-  function migrate(action = "--apply", error?: string, dest = base) {
+  function migrate(action = "--apply", error?: string, dest = base, livePid?: number) {
     const snapshot = () => inventory(root, "preflight");
     const before = action === "--check" || error ? snapshot() : undefined;
-    const result = runNode(migrateArgs(dest, repo, action));
+    const result = runNode(migrateArgs(dest, repo, action, livePid));
     expect(result.status, result.stderr).toBe(error ? 1 : 0);
     if (error) expect(result.stderr).toContain(error);
     if (before) expect(snapshot()).toEqual(before);
@@ -202,6 +202,43 @@ describe.skipIf(process.platform === "win32")("migrate-layout.mjs", { timeout: 2
     expect(check()).toBe(unchanged);
   });
 
+  it("rewrites Pi references under the supplied instance spelling but leaves external aliases alone", () => {
+    const alias = join(root, "parent-alias");
+    fs.symlinkSync(root, alias);
+    const instance = join(alias, "i");
+    const foreign = join(root, "external.jsonl");
+    fs.symlinkSync(write(at(piSession), "session\n"), foreign);
+    const agents = (sessionFile: string) =>
+      [sessionFile, foreign].map((s) => ({ session: { sessionFile: s } }));
+    write(
+      at(".agent-team/cache/workspaces/ws.json"),
+      JSON.stringify({ agents: agents(join(instance, piSession)) }),
+    );
+    migrate("--apply", undefined, instance);
+    expect(JSON.parse(read(at("cache/workspaces/ws.json")))).toEqual({
+      agents: agents(at(`logs/${piSession}`)),
+    });
+  });
+
+  it.each(["base", "repo"])(
+    "rewrites foreground Pi paths when only the %s argument uses an alias",
+    (arg) => {
+      const alias = join(root, "checkout-alias");
+      fs.symlinkSync(repo, alias);
+      const canonicalBase = join(repo, ".yaat");
+      const source = arg === "base" ? repo : canonicalBase;
+      const saved = join(arg === "base" ? alias : join(alias, ".yaat"), piSession);
+      write(join(source, piSession), "native");
+      const metadata = (sessionFile: string) => ({ agents: [{ session: { sessionFile } }] });
+      write(join(source, ".agent-team/cache/workspaces/ws.json"), JSON.stringify(metadata(saved)));
+      if (arg === "repo") repo = alias;
+      migrate("--apply", undefined, arg === "base" ? join(alias, ".yaat") : canonicalBase);
+      expect(JSON.parse(read(join(canonicalBase, "cache/workspaces/ws.json")))).toEqual(
+        metadata(join(canonicalBase, "logs", piSession)),
+      );
+    },
+  );
+
   it.each(["installed", "foreground"])("archives %s releases after conflict checks", (kind) => {
     const control = join(repo, ".yaat");
     const old = (name: string) => join(repo, ".agent-team/releases", name);
@@ -289,7 +326,7 @@ describe.skipIf(process.platform === "win32")("migrate-layout.mjs", { timeout: 2
       await once(child.stdout, "data");
       write(at("push-vapid.json"), "keep until stopped");
       expect(check()).toContain("state/push/vapid.json");
-      refuse("may be using this layout");
+      migrate("--apply", `YAAT process ${child.pid} may be using this layout`, base, child.pid);
       expect(migrate("--check", undefined, join(root, "unrelated"))).toBe(unchanged);
     } finally {
       const exited = once(child, "exit");
