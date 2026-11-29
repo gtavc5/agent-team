@@ -433,7 +433,7 @@ describe("interrupting a workspace", () => {
 
 describe("/model", () => {
   it.each([
-    ["gpt-6-astra", "gpt-5.6-terra", "xhigh", true],
+    ["gpt-6-astra", "gpt-6.1-terra[1m]", "xhigh", true],
     ["provider/model", "other/model", undefined, undefined],
   ] as const)(
     "switches %s to %s with only supported settings",

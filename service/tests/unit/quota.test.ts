@@ -244,6 +244,7 @@ it("closes the Codex quota app-server on shutdown without waiting for RPC or tim
     "initialized",
     "account/rateLimits/read",
   ]);
+  expect(write.mock.lastCall?.[0].params).toEqual({ excludeResetCreditDetails: true });
   expect(vi.getTimerCount()).toBe(0);
 });
 

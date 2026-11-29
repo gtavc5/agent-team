@@ -88,7 +88,7 @@ const TASK_ISSUES_SHOWN = 10;
 const AGES_COUNTED = 40;
 
 // Model for seeded demo sessions, not a runtime fallback.
-export const LEAD_MODEL = "gpt-6-astra";
+export const LEAD_MODEL = "gpt-6.2-sol[1m]";
 
 // A lead asked to start everything at once must not spawn a burst of CLI
 // sessions on the user's account: worker tasks go out this far apart.

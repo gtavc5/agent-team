@@ -269,7 +269,8 @@ export interface RateLimitSnapshot {
 export type CodexAccount =
   | { type: "apiKey" }
   | { type: "chatgpt"; email: string | null; planType: string }
-  | { type: "amazonBedrock"; usesCodexManagedCredentials: boolean };
+  | { type: "amazonBedrock"; usesCodexManagedCredentials: boolean }
+  | { type: "gcp" };
 
 export interface GetAccountResponse {
   account: CodexAccount | null;

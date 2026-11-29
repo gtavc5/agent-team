@@ -187,7 +187,7 @@ type = "local"
 language = "简体中文"          # user-facing panel replies, questions and summaries only
 
 [projects]                   # what new leads (and workers started without a model) run on
-model = "gpt-6-astra"         # any model in the picker
+model = "gpt-6.2-astra[1m]"   # any model in the picker
 effort = "high"
 
 [pi]                         # keeping [pi] present populates the Pi model picker at startup

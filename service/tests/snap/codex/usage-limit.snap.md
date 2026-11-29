@@ -3,8 +3,8 @@
 ## 2 user done
   text "Reply with the single word one."
 ## 3 agent error
-  error "Usage limit reached (five-hour). Resets at 11/2/2026, 12:50:00 PM."
+  error "Usage limit reached (five-hour). Resets at 11/29/2026, 1:00:00 PM."
 ## 4 user done
   text "Reply with the single word two."
 ## 5 agent error
-  error "Usage limit reached (five-hour). Resets at 11/2/2026, 12:50:00 PM."
+  error "Usage limit reached (five-hour). Resets at 11/29/2026, 1:00:00 PM."

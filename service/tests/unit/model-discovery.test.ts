@@ -253,6 +253,6 @@ describe("Server model discovery", () => {
     }
     expect(client.all("workspace_created")).toEqual([]);
     expect(JSON.stringify(client.frames)).not.toContain(secret);
-    expect(JSON.stringify(client.frames)).not.toContain("gpt-6-astra");
+    expect(JSON.stringify(client.frames)).not.toContain("gpt-6.2-sol[1m]");
   });
 });

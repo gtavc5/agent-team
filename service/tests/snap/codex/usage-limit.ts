@@ -15,8 +15,8 @@ export default fixture({
     const messages = agentMessages(r);
     expect(messages.map((m) => m.status)).toEqual(["error", "error"]);
     expect(r.limits).toEqual([
-      { rateLimitType: "five_hour", resetsAt: 1793623800 },
-      { rateLimitType: "five_hour", resetsAt: 1793623800 },
+      { rateLimitType: "five_hour", resetsAt: 1795957200 },
+      { rateLimitType: "five_hour", resetsAt: 1795957200 },
     ]);
     expect(messages[0].events!.at(-1)?.content).toMatch(/^Usage limit reached \(five-hour\)\./);
   },

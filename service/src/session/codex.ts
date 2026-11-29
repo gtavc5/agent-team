@@ -1710,7 +1710,7 @@ export async function readCodexRateLimits(
     15_000,
     {
       method: "account/rateLimits/read",
-      params: null,
+      params: { excludeResetCreditDetails: true },
       project: (res) => res.rateLimits,
       onError: () => null,
     },

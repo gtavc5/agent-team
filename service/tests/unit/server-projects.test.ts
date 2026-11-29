@@ -683,7 +683,7 @@ describe("server project boundaries", () => {
       type: "add_agent",
       workspaceId: "ws-live",
       name: "Standalone",
-      model: "gpt-6-astra",
+      model: "gpt-6.2-astra[1m]",
       avatar: "S",
       color: "blue",
     });

@@ -323,7 +323,7 @@ describe("server websocket", () => {
     const { next, addAgent } = await connect();
     addAgent("gpt-5.5", "max");
     expect((await next("error")).message).toBe("gpt-5.5 has no effort max");
-    addAgent("gpt-5.6-sol", "high");
+    addAgent("gpt-6.2-sol[1m]", "high");
     expect((await next("agent_added")).agent).toMatchObject({
       name: "G",
       effort: "high",
@@ -338,7 +338,10 @@ describe("server websocket", () => {
     fs.mkdirSync(folder, { recursive: true });
     send({ type: "create_workspace", name: "first", path: folder });
     const lead = (await next("workspace_created")).workspace as Record<string, unknown>;
-    expect((await next("agent_added")).agent).toMatchObject({ name: "Lead", model: "gpt-6-astra" });
+    expect((await next("agent_added")).agent).toMatchObject({
+      name: "Lead",
+      model: "gpt-6.2-sol[1m]",
+    });
     const project = (await next("project_updated")).project as Record<string, unknown>;
     const first = (await next("workspace_created")).workspace as Record<string, unknown>;
     expect(lead).toMatchObject({ name: "fresh · lead", projectLink: { role: "lead" } });
