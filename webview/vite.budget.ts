@@ -1,9 +1,9 @@
 import { parse, type DefaultTreeAdapterTypes } from "parse5";
-import type { Plugin, Rollup } from "vite";
+import type { Plugin, Rolldown } from "vite";
 
 type BudgetFile =
-  | Pick<Rollup.OutputChunk, "type" | "name" | "fileName" | "code" | "imports">
-  | Pick<Rollup.OutputAsset, "type" | "source">;
+  | Pick<Rolldown.OutputChunk, "type" | "name" | "fileName" | "code" | "imports">
+  | Pick<Rolldown.OutputAsset, "type" | "source">;
 
 export function checkBundleBudget(bundle: Record<string, BudgetFile>) {
   const html = bundle["index.html"];

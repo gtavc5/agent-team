@@ -1,5 +1,5 @@
 import { availableParallelism } from "node:os";
-import unit from "./vitest.config.ts";
+import unit from "./vitest.config.mjs";
 
 // Cover core journeys and keep their operator/contributor entry points usable.
 // Keep recorded abort and single crash here; repeated shutdown stress stays in Slow.

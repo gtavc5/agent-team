@@ -2,9 +2,9 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
-import { TELEMETRY_ACTIONS, TELEMETRY_LAYOUTS, TELEMETRY_OUTCOMES } from "../shared/telemetry";
-import { assertCurrentLayout, yaatLayout } from "../service/src/storage/layout";
-import { jsonLine } from "./capture-io";
+import { TELEMETRY_ACTIONS, TELEMETRY_LAYOUTS, TELEMETRY_OUTCOMES } from "../shared/telemetry.ts";
+import { assertCurrentLayout, yaatLayout } from "../service/src/storage/layout.ts";
+import { jsonLine } from "./capture-io.ts";
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type Row = { [key: string]: Json };
@@ -312,7 +312,7 @@ function run(args: string[]): void {
     rows.some((row) => !/^\d+:\d+$/.test(row))
   ) {
     throw new Error(
-      "Usage: tsx scripts/export-anon-corpus.ts [--journey] BASE NEW_OUTPUT WORKSPACE_ORDINAL[,ORDINAL...] [ORDINAL:MESSAGE_SEQ ...]",
+      "Usage: node scripts/export-anon-corpus.ts [--journey] BASE NEW_OUTPUT WORKSPACE_ORDINAL[,ORDINAL...] [ORDINAL:MESSAGE_SEQ ...]",
     );
   }
   const corpus = exportCorpus(

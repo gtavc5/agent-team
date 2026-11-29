@@ -43,6 +43,7 @@ config.toml
 .cache/
 .logs/
 .tmp/
+.vitest/
 .vitest-attachments/
 coverage/
 playwright-report/

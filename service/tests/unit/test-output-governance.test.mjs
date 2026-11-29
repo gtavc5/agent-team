@@ -1,13 +1,14 @@
 import { runNode } from "./helpers/deploy-sandbox";
 import { readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, relative, resolve } from "node:path";
+import { basename, dirname, relative, resolve } from "node:path";
+import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
 import { formatFailure, rerunCommand, testPattern } from "../../../scripts/test-reporter.mjs";
 
 const file = "tests/unit/test-output-governance.test.mjs";
 const leaf = `fails for 'quotes' "$x" [literal]`;
-const name = `nested suite ${leaf}`;
+const name = `nested suite > ${leaf}`;
 const marker = "YAAT_TEST_REPORTER_FIXTURE";
 const pass = "PASS CONSOLE SENTINEL";
 const fail = "FAILED CONSOLE SENTINEL";
@@ -41,6 +42,21 @@ if (process.env[marker]) {
   }
 
   const timeout = { timeout: 25_000 };
+  it.runIf(process.platform === "win32")("isolates the Windows foreground project", () => {
+    const cli = resolve(
+      dirname(createRequire(import.meta.url).resolve("vitest/package.json")),
+      "vitest.mjs",
+    );
+    const { stdout, stderr, status } = runNode(
+      [cli, "list", "--project=foreground", "--filesOnly", "--json"],
+      { cwd: workspace },
+    );
+    expect(status, stderr).toBe(0);
+    expect(JSON.parse(stdout).map(({ file }) => basename(file))).toEqual([
+      "instance-layout.test.ts",
+    ]);
+  });
+
   it("prints compact output unless a native reporter is selected", timeout, () => {
     const filter = ["-t", "passes quietly"];
     const { status, stdout, stderr } = run(filter);
@@ -81,8 +97,11 @@ if (process.env[marker]) {
     expect(fullLog(failure)).toContain("FULL DIFF TAIL");
   });
 
-  it("lets the native CLI print help once and reject unknown options", { timeout: 25_000 }, () => {
+  it("lets the native CLI print help or version and reject unknown options", timeout, () => {
     expect(run(["--help"]).stdout.match(/^vitest\//gm)).toHaveLength(1);
+    const version = run(["--version"]);
+    expect([version.status, version.stderr]).toEqual([0, ""]);
+    expect(version.stdout.trim()).toMatch(/^vitest\/\S+ \S+ node-\S+$/);
     const invalid = run(["--reporters=verbose"]);
     expect(invalid.status).toBe(1);
     expect(invalid.stderr).toContain("Unknown option `--reporters`");

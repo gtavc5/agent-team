@@ -42,6 +42,8 @@ Install from the root [package.json](../package.json). Only `service/` and `webv
 | `scripts/` — protocol evidence  | `scripts/capture-sdk.ts` and Pi capture/scenario helpers record real protocol; `scripts/summarize-capture.ts` inspects it. `scripts/smoke-codex.ts` and `scripts/e2e-pi-acp.ts` exercise installed backends. |
 | `scripts/` — assets             | `scripts/sarasa-font.ts` and `scripts/vscode-icons.ts` import fonts and icons.                                                                                                                               |
 
+Run TypeScript tools with Node when their imports use explicit extensions and their types can be stripped. The benchmark, Demo seeder, capture and backend smoke tools still use `tsx`: they import service modules with extensionless paths or TypeScript parameter properties.
+
 ## A turn, live and after reconnect
 
 1. `service/src/session/pi.ts` or `service/src/session/codex.ts` maps backend frames to session events. `service/src/workspace/workspace.ts` applies them to the agent, message list and queue. A panel send receipt means admission, not proof the model read it.

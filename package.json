@@ -26,10 +26,10 @@
     "fmt:check": "prettier --check .",
     "check": "npm run typecheck && npm run lint && npm run fmt:check",
     "capture": "tsx scripts/capture-sdk.ts",
-    "summarize": "tsx scripts/summarize-capture.ts",
+    "summarize": "node scripts/summarize-capture.ts",
     "demo": "tsx scripts/seed-demo.ts",
-    "vscode-icons": "tsx scripts/vscode-icons.ts",
-    "sarasa-font": "tsx scripts/sarasa-font.ts",
+    "vscode-icons": "node scripts/vscode-icons.ts",
+    "sarasa-font": "node scripts/sarasa-font.ts",
     "smoke:codex": "tsx scripts/smoke-codex.ts"
   },
   "devDependencies": {

@@ -1,7 +1,9 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
 import {
   type AnonCorpus,
@@ -137,6 +139,12 @@ it("reads cache and SQLite rows without rewriting them and validates the committ
       history: [["agent"]],
     });
     assertJourneyCorpus(JSON.parse(JSON.stringify(journey)));
+    const cli = fileURLToPath(new URL("../../../scripts/export-anon-corpus.ts", import.meta.url));
+    const outputFile = join(base, "journey.jsonl");
+    execFileSync(process.execPath, [cli, "--journey", base, outputFile, "0", "0:0"], {
+      stdio: "pipe",
+    });
+    expect(readFileSync(outputFile, "utf8")).toBe(`${JSON.stringify(journey)}\n`);
     expect(readFileSync(metadataFile, "utf8")).toBe(metadata);
     expect(() => exportCorpus(base, [0], [[0, 9]])).toThrow("Selected message missing");
   } finally {

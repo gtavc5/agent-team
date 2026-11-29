@@ -2,9 +2,9 @@ import * as fs from "fs";
 import * as path from "path";
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
-import { bundleBudget } from "./vite.budget";
-import { elkWorkerAlias } from "./vite.elk";
-import { graphvizWasmAsset } from "./vite.graphviz";
+import { bundleBudget } from "./vite.budget.ts";
+import { elkWorkerAlias } from "./vite.elk.ts";
+import { graphvizWasmAsset } from "./vite.graphviz.ts";
 
 const outDir = "../dist/webview";
 
@@ -43,65 +43,29 @@ export default defineConfig({
     // Inlined, the font's small slices would load with the stylesheet
     // whether a page shows their characters or not.
     assetsInlineLimit: (file) => (file.endsWith(".woff2") ? false : undefined),
-    rollupOptions: {
+    rolldownOptions: {
       output: {
-        onlyExplicitManualChunks: true,
-        manualChunks(id, { getModuleInfo }) {
-          const name = /node_modules\/((?:@[^/]+\/)?[^/]+)\//.exec(id)?.[1];
-          if (!name) return;
-          // Group Mermaid's static core dependencies by their importer, not
-          // upstream's generated filenames. Diagram-specific imports stay lazy.
-          if (
-            name === "mermaid" &&
-            getModuleInfo(id)?.importers.some((parent) => parent.endsWith("/mermaid.core.mjs"))
-          ) {
-            return "mermaid-core-shared";
-          }
-          if (name === "react" || name === "react-dom" || name === "scheduler") {
-            return "react-vendor";
-          }
-          if (name === "highlight.js" || name === "lowlight") return "syntax-highlight";
-          if (name === "marked" || name === "roughjs") return "mermaid-extras";
-          if (name === "@mermaid-js/parser") return "mermaid-parser";
-          if (
-            name === "react-markdown" ||
-            name === "remark-parse" ||
-            name === "remark-rehype" ||
-            name === "remark-gfm" ||
-            name === "remark-cjk-friendly" ||
-            (name.startsWith("mdast-util-") && name !== "mdast-util-math") ||
-            (name.startsWith("micromark") && name !== "micromark-extension-math") ||
-            name.startsWith("unist-util-") ||
-            [
-              "bail",
-              "ccount",
-              "comma-separated-tokens",
-              "decode-named-character-reference",
-              "devlop",
-              "escape-string-regexp",
-              "estree-util-is-identifier-name",
-              "extend",
-              "get-east-asian-width",
-              "hast-util-to-jsx-runtime",
-              "hast-util-whitespace",
-              "html-url-attributes",
-              "inline-style-parser",
-              "is-plain-obj",
-              "longest-streak",
-              "markdown-table",
-              "property-information",
-              "space-separated-tokens",
-              "style-to-js",
-              "style-to-object",
-              "trim-lines",
-              "trough",
-              "unified",
-              "vfile",
-              "vfile-message",
-            ].includes(name)
-          ) {
-            return "markdown-vendor";
-          }
+        codeSplitting: {
+          includeDependenciesRecursively: false,
+          groups: [
+            {
+              name: "react-vendor",
+              test: /[\\/]node_modules[\\/](?:react|react-dom|scheduler)[\\/]/,
+              priority: 1,
+            },
+            {
+              name: "markdown-vendor",
+              test: /[\\/]node_modules[\\/](?:react-markdown|remark-(?:parse|rehype|gfm|cjk-friendly))[\\/]/,
+              includeDependenciesRecursively: true,
+            },
+            {
+              name: "syntax-highlight",
+              test: /[\\/]node_modules[\\/](?:highlight\.js|lowlight)[\\/]/,
+            },
+            { name: "mermaid-extras", test: /[\\/]node_modules[\\/](?:marked|roughjs)[\\/]/ },
+            // Leave shared Mermaid rendering modules to Rolldown's automatic splitting.
+            { name: "mermaid-parser", test: /[\\/]node_modules[\\/]@mermaid-js[\\/]parser[\\/]/ },
+          ],
         },
       },
     },

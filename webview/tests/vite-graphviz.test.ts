@@ -1,39 +1,41 @@
 // @vitest-environment node
 import { readFileSync } from "node:fs";
-import { expect, it, vi } from "vitest";
-import { externalizeGraphvizWasm, graphvizWasmAsset } from "../vite.graphviz";
+import { assert, expect, it, vi } from "vitest";
+import config from "../vite.config";
+import { graphvizWasmAsset } from "../vite.graphviz";
 
-it("emits Viz's real WASM as a same-origin asset instead of inline JavaScript", () => {
-  const url = new URL("../../node_modules/@viz-js/viz/dist/viz.js", import.meta.url);
-  const source = readFileSync(url, "utf8");
-  const emit = vi.fn((_bytes: Uint8Array) => "test-reference");
-  const transformed = externalizeGraphvizWasm(source, emit);
-
-  expect(transformed).not.toBeNull();
-  expect(emit).toHaveBeenCalledOnce();
-  const bytes = emit.mock.calls[0][0];
-  expect(bytes.byteLength).toBeGreaterThan(1_000_000);
-  expect([...bytes.slice(0, 4)]).toEqual([0, 97, 115, 109]);
-  expect(WebAssembly.validate(bytes as Uint8Array<ArrayBuffer>)).toBe(true);
-  expect(transformed).toContain("import.meta.ROLLUP_FILE_URL_test-reference");
-  expect(transformed).toContain('credentials:"same-origin"');
-  expect(transformed).not.toContain("findWasmBinary(){return binaryDecode(");
+const paths = (file: string) => [`/repo/${file}`, `C:/repo/${file}`.replaceAll("/", "\\")];
+const viz = "node_modules/@viz-js/viz/dist/viz.js";
+it.each(paths(viz))("externalizes real Viz WASM for %s", (id) => {
+  const source = readFileSync(new URL(`../../${viz}`, import.meta.url), "utf8");
+  const emitFile = vi.fn(
+    (_asset: { name: string; source: Uint8Array<ArrayBuffer> }) => "asset-ref",
+  );
+  const transform = graphvizWasmAsset().transform as (code: string, id: string) => { code: string };
+  const { code } = transform.call({ emitFile }, source, id);
+  expect(emitFile).toHaveBeenCalledOnce();
+  const [asset] = emitFile.mock.calls[0];
+  expect(asset).toMatchObject({ type: "asset", name: "graphviz.wasm" });
+  expect(asset.source.byteLength).toBeGreaterThan(1_000_000);
+  expect(WebAssembly.validate(asset.source)).toBe(true);
+  expect(code).toContain("import.meta.ROLLUP_FILE_URL_asset-ref");
+  expect(code).toContain('credentials:"same-origin"');
+  expect(code).not.toContain("findWasmBinary(){return binaryDecode(");
 });
 
-it("uses Rollup's content-hashed asset name for the WASM URL", () => {
-  const plugin = graphvizWasmAsset();
-  const emitFile = vi.fn((_asset: { name: string; source: Uint8Array }) => "hashed-reference");
-  const transform = plugin.transform as unknown as (
-    this: { emitFile: typeof emitFile },
-    code: string,
-    id: string,
-  ) => { code: string };
-  const binary = String.fromCharCode(0, 97, 115, 109, 1, 0, 0, 0);
-  const context = { emitFile, transform };
-  const code = `function findWasmBinary(){return binaryDecode('${binary}')}`;
-  const output = context.transform(code, "/repo/node_modules/@viz-js/viz/dist/viz.js");
-  const asset = emitFile.mock.calls[0][0];
-  expect(asset).toMatchObject({ type: "asset", name: "graphviz.wasm" });
-  expect(asset.source).toBeInstanceOf(Uint8Array);
-  expect(output.code).toContain("import.meta.ROLLUP_FILE_URL_hashed-reference");
+it("matches each vendor group on Windows and POSIX", () => {
+  const output = config.build?.rolldownOptions?.output;
+  assert(output && !Array.isArray(output) && typeof output.codeSplitting === "object");
+  const examples = {
+    "react-vendor": "react",
+    "markdown-vendor": "react-markdown",
+    "syntax-highlight": "highlight.js",
+    "mermaid-extras": "roughjs",
+    "mermaid-parser": "@mermaid-js/parser",
+  };
+  for (const [name, pkg] of Object.entries(examples)) {
+    const test = output.codeSplitting.groups?.find((group) => group.name === name)?.test;
+    assert(test instanceof RegExp, `Missing matcher for ${name}`);
+    for (const path of paths(`node_modules/${pkg}/index.js`)) expect(path).toMatch(test);
+  }
 });

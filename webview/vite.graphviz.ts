@@ -3,7 +3,7 @@ import type { Plugin } from "vite";
 
 const EMBEDDED_WASM = /function findWasmBinary\(\)\{return binaryDecode\(('(?:\\.|[^'\\])*')\)\}/s;
 
-/** Replace Viz's inline byte string with a Rollup-emitted, same-origin asset. */
+/** Replace Viz's inline byte string with a bundled, same-origin asset. */
 export function externalizeGraphvizWasm(
   code: string,
   emit: (bytes: Uint8Array) => string,
@@ -29,7 +29,10 @@ export function graphvizWasmAsset(): Plugin {
     name: "graphviz-wasm-asset",
     apply: "build",
     transform(code, id) {
-      if (!/\/node_modules\/@viz-js\/viz\/(?:dist\/viz|lib\/backend)\.js$/.test(id)) return;
+      if (
+        !/[\\/]node_modules[\\/]@viz-js[\\/]viz[\\/](?:dist[\\/]viz|lib[\\/]backend)\.js$/.test(id)
+      )
+        return;
       const transformed = externalizeGraphvizWasm(code, (bytes) => {
         reference ||= this.emitFile({
           type: "asset",

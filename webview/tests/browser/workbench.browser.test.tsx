@@ -120,7 +120,8 @@ it.each(viewports)(
     await filesRail.click();
     const files = page.getByRole("complementary", { name: "Files", exact: true });
     await expect.element(files).toHaveFocus();
-    await files.getByRole("button", { name: imageName }).click();
+    // The button name includes the file size as well as its name.
+    await files.getByRole("button", { name: imageName, exact: false }).click();
     await checkImage(files.element(), ".fp-bar", 0);
     const pathCopy = files.getByRole("button", { name: "Copy path" });
     (pathCopy.element() as HTMLElement).focus();

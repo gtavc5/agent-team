@@ -132,6 +132,9 @@ async function runRoot() {
         const browserReliability = async () =>
           (await chromiumReady) ||
           (await browser()) ||
+          // On a warm Windows runner Chromium is ready before the units finish.
+          // Let those release their workers before the full-stack browser journeys.
+          (windows && (await units)) ||
           (await browserE2e(["demo-browser.test.ts", "journey-", "telemetry-browser.test.ts"]));
         const common = await parallel(units, browserReliability(), tooling());
         if (common) return common;
@@ -169,9 +172,13 @@ async function runWorkspace(workspace, tier, input, cwd = process.cwd()) {
   const fromSuite = args[0] === "--from-suite";
   if (fromSuite) args.shift();
   const flags = [...(config ? ["--config", config] : []), ...args];
-  if (flags.some((arg) => ["-h", "--help", "-v", "--version"].includes(arg))) {
+  const delimiter = flags.indexOf("--");
+  const cliFlags = flags.slice(0, delimiter < 0 ? undefined : delimiter);
+  if (cliFlags.some((arg) => arg === "-h" || arg === "--help"))
     return runAsync([cli, "run", ...flags], cwd);
-  }
+  // Vitest 5 handles --version only on the root command, not `vitest run`.
+  if (cliFlags.some((arg) => arg === "-v" || arg === "--version"))
+    return runAsync([cli, "--version"], cwd);
   const { filter, options } = args.length
     ? (await import(pathToFileURL(require.resolve("vitest/node")).href)).parseCLI([
         "vitest",
@@ -182,7 +189,6 @@ async function runWorkspace(workspace, tier, input, cwd = process.cwd()) {
   const hint = entryHint(tier, filter, options, process.env, fromSuite);
   // Keep machine-readable native stdout intact.
   if (hint) (options.reporter ? console.error : console.log)(hint);
-  const delimiter = flags.indexOf("--");
   const insert = (extra) => flags.splice(delimiter < 0 ? flags.length : delimiter, 0, ...extra);
   if (
     useNativeReporter(options, process.env) ||

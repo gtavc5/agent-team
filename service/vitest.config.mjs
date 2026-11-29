@@ -25,9 +25,13 @@ function windowsProjects() {
   const cli = parseCLI(["vitest", ...process.argv.slice(2)]).options;
   const exclude = [...unit.exclude, ...(cli.exclude ?? [])];
   const config = { ...unit, exclude };
+  // Vitest 5 otherwise merges the root include glob into both projects.
   return [
-    { test: { ...config, name: "unit", exclude: [...exclude, foreground] } },
-    { test: { ...config, name: "foreground", include: [foreground], sequence: { groupOrder: 1 } } },
+    { extends: false, test: { ...config, name: "unit", exclude: [...exclude, foreground] } },
+    {
+      extends: false,
+      test: { ...config, name: "foreground", include: [foreground], sequence: { groupOrder: 1 } },
+    },
   ];
 }
 export default defineConfig({

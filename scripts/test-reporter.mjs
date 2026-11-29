@@ -147,15 +147,11 @@ export default class CompactReporter {
         tests.push(result.state);
         if (result.state !== "failed") continue;
         reportedFailure = true;
-        // Vitest displays `fullName` with > separators, but -t matches names joined with spaces.
-        const names = [test.name];
-        for (let suite = test.parent; suite.type === "suite"; suite = suite.parent)
-          names.unshift(suite.name);
         this.failure(
           `${file}:${test.location?.line ?? 1}`,
           test.fullName,
           result.errors ?? [],
-          [file, "-t", testPattern(names.join(" "))],
+          [file, "-t", testPattern(test.fullName)],
           test.task.logs,
         );
       }

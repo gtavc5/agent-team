@@ -120,8 +120,11 @@ it("rebuilds the standalone Pi extension when a dependency changes", async () =>
   const child = spawn(process.execPath, [path.join(repo, "service/esbuild.mjs"), "--watch"], {
     cwd: service,
     env: { ...process.env, YAAT_BUILD_OUT_DIR: out },
-    stdio: "ignore",
+    // The native esbuild service inherits stderr and the fixture cwd. Keep
+    // its pipe open so `close` also waits for that service on Windows.
+    stdio: ["ignore", "ignore", "pipe"],
   });
+  child.stderr.resume();
   const closed = once(child, "close");
   try {
     const bundle = path.join(out, "pi-extension.mjs");

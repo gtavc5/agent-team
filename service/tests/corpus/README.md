@@ -5,7 +5,7 @@
 To export a different slice, pass zero-based positions in `cache/index.json` under the instance directory and optionally `workspace-ordinal:message-seq` selectors for history rows:
 
 ```sh
-npm exec -- tsx scripts/export-anon-corpus.ts "$YAAT_BASE" new-slice.jsonl 0,2,3 3:5
+node scripts/export-anon-corpus.ts "$YAAT_BASE" new-slice.jsonl 0,2,3 3:5
 ```
 
 The base directory contains `cache/` and `state/telemetry.db`. The exporter opens SQLite read-only and refuses to overwrite output. It keeps field presence, nesting, array order, approved enums and structural numbers (including original timestamps), and UTF-16 string lengths. It assigns ordinal aliases to identities and unknown keys, masks freeform strings, and zeroes opaque numbers. Both the exporter and tests verify the serialized shape against an allowlist. The result is a structural fixture, not a session backup. Review the exact timing and other retained structure before sharing a new export; redaction does not erase activity patterns.
@@ -15,7 +15,7 @@ The base directory contains `cache/` and `state/telemetry.db`. The exporter open
 `anon-journey.jsonl` retains 31 approved actions in order (26 switches and 5 sends) and 11 row kinds from three locally cached session histories. It contains only public enum strings in two arrays. The strict schema accepts no timestamps, identifiers (including aliases), paths, free text, or other metadata. The exporter validates both the structural redaction and the narrower projection; `export-anon-corpus.test.ts` validates the committed output and injects disallowed keys, values and types. Export to a new file:
 
 ```sh
-npm exec -- tsx scripts/export-anon-corpus.ts --journey "$YAAT_BASE" new-journey.jsonl 0,1,2 0:1 0:2 0:3 0:4 0:5 1:1 1:2 1:3 2:1 2:2 2:3
+node scripts/export-anon-corpus.ts --journey "$YAAT_BASE" new-journey.jsonl 0,1,2 0:1 0:2 0:3 0:4 0:5 1:1 1:2 1:3 2:1 2:2 2:3
 ```
 
 The test assigns sandbox destinations to the leading switch burst and seeds generated message text from row kinds. There is no join between telemetry and sessions. The Pi tape supplies recorded stream and Stop frames, not the activity export; no native session file is opened by the exporter.

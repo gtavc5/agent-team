@@ -12,7 +12,7 @@ export function elkWorkerAlias(): Plugin {
         },
       },
       // Keep the bridge's ?url import in Vite's asset pipeline, even when
-      // esbuild prebundles Mermaid in dev or Vitest browser mode.
+      // Rolldown prebundles Mermaid in dev or Vitest browser mode.
       optimizeDeps: { exclude: [bundled], include: ["elkjs/lib/elk-api.js"] },
     }),
   };
