@@ -30,6 +30,7 @@ import { RoleTag } from "../workspace/RoleTag";
 import { NameInput } from "../project/NameInput";
 import { ConfirmDialog } from "../workspace/dialogs";
 import { QuotaPanel } from "./QuotaPanel";
+import { SidebarDisclosure } from "./SidebarDisclosure";
 import { formatShortDateTime, quotaTone } from "./quota";
 import { attentionBreakdown, sessionAttention, summarizeAttention } from "./attention";
 import { usePush } from "./usePush";
@@ -903,80 +904,79 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           </button>
         </span>
       </div>
-      {debugOpen && (
-        <div
-          ref={debugStrip}
-          id={debugId}
-          className="sidebar-debug-strip"
-          role="group"
-          aria-label="Debug tools"
+      <SidebarDisclosure
+        ref={debugStrip}
+        id={debugId}
+        className="sidebar-debug-strip"
+        open={debugOpen}
+        role="group"
+        aria-label="Debug tools"
+      >
+        {(snapshotStatusHidden || !snapshotStatusText) && push.status && (
+          <span
+            className={`sidebar-debug-status${push.status.tone ? ` sidebar-debug-status-${push.status.tone}` : ""}`}
+            role="status"
+            title={push.status.text}
+          >
+            {push.status.text}
+          </span>
+        )}
+        {!snapshotStatusHidden && snapshotStatusText && (
+          <span
+            className={`sidebar-debug-status sidebar-debug-status-${snapshotStatus}`}
+            role="status"
+            aria-live="polite"
+          >
+            {snapshotStatusText}
+          </span>
+        )}
+        <button
+          type="button"
+          className="sidebar-debug-action"
+          aria-label="Send test push"
+          title="Send test push"
+          disabled={!p.connected || push.testing}
+          onClick={() => {
+            dismissSnapshotStatus();
+            void push.testPush();
+          }}
         >
-          {(snapshotStatusHidden || !snapshotStatusText) && push.status && (
-            <span
-              className={`sidebar-debug-status${push.status.tone ? ` sidebar-debug-status-${push.status.tone}` : ""}`}
-              role="status"
-              title={push.status.text}
-            >
-              {push.status.text}
-            </span>
-          )}
-          {!snapshotStatusHidden && snapshotStatusText && (
-            <span
-              className={`sidebar-debug-status sidebar-debug-status-${snapshotStatus}`}
-              role="status"
-              aria-live="polite"
-            >
-              {snapshotStatusText}
-            </span>
-          )}
-          <button
-            type="button"
-            className="sidebar-debug-action"
-            aria-label="Send test push"
-            title="Send test push"
-            disabled={!p.connected || push.testing}
-            onClick={() => {
-              dismissSnapshotStatus();
-              void push.testPush();
-            }}
-          >
-            <Icon name="testPush" />
-          </button>
-          <a
-            className="sidebar-debug-action"
-            href="api/diagnostics?format=text"
-            target="_blank"
-            rel="noopener noreferrer"
-            aria-label={diagnosticsLabel}
-            title={diagnosticsLabel}
-          >
-            <Icon name="diagnostics" />
-            {diagnosticsState !== null && <span className="sidebar-debug-dot" aria-hidden="true" />}
-          </a>
-          <button
-            type="button"
-            className="sidebar-debug-action"
-            aria-label="Replay demo"
-            title="Replay demo"
-            onClick={p.onReplayDemo}
-          >
-            <Icon name="play" />
-          </button>
-          <button
-            type="button"
-            className="sidebar-debug-action"
-            aria-label="Capture debug snapshot"
-            aria-busy={snapshotBusy}
-            title={snapshotBusy ? "Saving debug snapshot…" : "Capture debug snapshot (Alt+Shift+S)"}
-            aria-keyshortcuts="Alt+Shift+S"
-            disabled={snapshotBusy}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={saveSnapshot}
-          >
-            <Icon name="camera" />
-          </button>
-        </div>
-      )}
+          <Icon name="testPush" />
+        </button>
+        <a
+          className="sidebar-debug-action"
+          href="api/diagnostics?format=text"
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label={diagnosticsLabel}
+          title={diagnosticsLabel}
+        >
+          <Icon name="diagnostics" />
+          {diagnosticsState !== null && <span className="sidebar-debug-dot" aria-hidden="true" />}
+        </a>
+        <button
+          type="button"
+          className="sidebar-debug-action"
+          aria-label="Replay demo"
+          title="Replay demo"
+          onClick={p.onReplayDemo}
+        >
+          <Icon name="play" />
+        </button>
+        <button
+          type="button"
+          className="sidebar-debug-action"
+          aria-label="Capture debug snapshot"
+          aria-busy={snapshotBusy}
+          title={snapshotBusy ? "Saving debug snapshot…" : "Capture debug snapshot (Alt+Shift+S)"}
+          aria-keyshortcuts="Alt+Shift+S"
+          disabled={snapshotBusy}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={saveSnapshot}
+        >
+          <Icon name="camera" />
+        </button>
+      </SidebarDisclosure>
       <div className="search-bar">
         <input
           type="text"
@@ -1054,7 +1054,11 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
       {p.quota && (
         <QuotaPanel quota={p.quota} refresh={p.onRefreshQuota} now={now} connected={p.connected} />
       )}
-      {debugOpen && p.systemStatus && <SystemStatusPanel status={p.systemStatus} />}
+      {p.systemStatus && (
+        <SidebarDisclosure open={debugOpen} className="system-resources">
+          <SystemStatusPanel status={p.systemStatus} />
+        </SidebarDisclosure>
+      )}
       {showUsage && (
         <UsageDashboard workspaces={p.workspaces} onClose={() => setShowUsage(false)} />
       )}

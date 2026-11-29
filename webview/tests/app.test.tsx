@@ -854,7 +854,8 @@ describe("debug strip", { tags: ["app-detail"] }, () => {
     fireEvent.keyDown(document, shortcut);
     fireEvent.keyDown(document, { ...shortcut, repeat: true });
     expect(fetchMock.mock.calls.filter(([url]) => url === "debug/snapshot")).toHaveLength(1);
-    expect(document.querySelector(".sidebar-debug-strip")).toBeNull();
+    expect(screen.queryByRole("group", { name: "Debug tools" })).toBeNull();
+    expect(document.querySelector(".sidebar-debug-strip")?.hasAttribute("inert")).toBe(true);
     expect(document.activeElement).toBe(composer());
     await flushEffects();
     expect(document.querySelector(".info-toast")!.textContent).toContain("Snapshot saved:");

@@ -63,8 +63,9 @@ export const newMessageFrame = (
   fields: { queued?: boolean } = {},
 ) => ({ type: "new_message", workspaceId, message, ...fields });
 
-type MessageDoneFields = Omit<Partial<Message>, "queuedFor"> & {
+type MessageDoneFields = Omit<Partial<Message>, "queuedFor" | "quote"> & {
   queuedFor?: string | null;
+  quote?: Message["quote"] | null;
   queued?: boolean;
 };
 

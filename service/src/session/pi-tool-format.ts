@@ -2,7 +2,13 @@ import { definedFields, fenced, formatPanelTool, type ToolInput, type ToolSource
 
 import { contentText, parseJson, row, type Row as Args } from "./pi-values";
 type Edit = { oldText: string; newText: string };
-type Use = { toolName: string; toolSource: ToolSource; content: string; toolInput?: ToolInput };
+type Use = {
+  toolName: string;
+  toolSource: ToolSource;
+  content: string;
+  toolInput?: ToolInput;
+  timeoutSeconds?: number;
+};
 const LEGACY_EDIT = ["oldText", "old_string", "newText", "new_string"];
 const isString = (value: unknown): value is string => typeof value === "string";
 const EDIT_KEYS = ["edits", ...LEGACY_EDIT];
@@ -85,7 +91,13 @@ export function formatPiToolUse(toolName: string, input?: Args, owned?: Readonly
     }
   }
   if (["Find", "Grep", "Read", "Ls"].includes(title)) summary.push(number("limit"));
-  if (title === "Bash") summary.push(number("timeout", "s"));
+  let timeoutSeconds: number | undefined;
+  if (title === "Bash") {
+    const timeout = args.timeout;
+    if (typeof timeout === "number" && Number.isFinite(timeout)) timeoutSeconds = timeout;
+    // Consume valid/null timeout without repeating it in the summary line.
+    number("timeout", "s");
+  }
   let body = "";
   let toolInput: ToolInput | undefined;
   if (title === "Read" || title === "Write" || title === "Edit")
@@ -110,7 +122,13 @@ export function formatPiToolUse(toolName: string, input?: Args, owned?: Readonly
   }
   const suffix = summary.filter(Boolean).join(" · ");
   const content = `**${title}**${suffix ? ` ${suffix}` : ""}${body}${json(rest)}`;
-  return { toolName, toolSource: "builtin", content, ...(toolInput && { toolInput }) };
+  return {
+    toolName,
+    toolSource: "builtin",
+    content,
+    ...(toolInput && { toolInput }),
+    ...(timeoutSeconds !== undefined && { timeoutSeconds }),
+  };
 }
 
 export const extractPiToolResultText = (content: unknown) => contentText(content, true);

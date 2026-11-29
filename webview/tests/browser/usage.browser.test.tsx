@@ -290,7 +290,13 @@ it.each(viewports)(
     await expect.element(codex).toHaveFocus();
     await userEvent.keyboard(" ");
     await expect.element(codex).toHaveAttribute("aria-expanded", "false");
-    await expect.element(windowDetail).not.toBeInTheDocument();
+    // The grid track stays mounted to animate closed; inert and clipping make
+    // its details inaccessible and invisible immediately.
+    const closedDetails = document.getElementById(codex.element().getAttribute("aria-controls")!)!;
+    await expect.poll(() => closedDetails.getBoundingClientRect().height).toBe(0);
+    expect(getComputedStyle(closedDetails).opacity).toBe("0");
+    expect(closedDetails.getAttribute("aria-hidden")).toBe("true");
+    expect(closedDetails.hasAttribute("inert")).toBe(true);
 
     const acp = panel.getByRole("button", { name: /waiting for setup/ });
     await tabTo(acp.element() as HTMLElement);

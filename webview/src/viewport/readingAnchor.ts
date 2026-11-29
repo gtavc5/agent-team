@@ -38,10 +38,12 @@ export function restoreReadingPosition(el: HTMLElement, position: ReadingPositio
     return;
   }
   const item = readingAnchorElement(el, position.id);
-  el.scrollTop = item
-    ? el.scrollTop +
-      item.getBoundingClientRect().top -
-      el.getBoundingClientRect().top -
-      position.offset
-    : position.top;
+  if (!item) {
+    el.scrollTop = position.top;
+    return;
+  }
+  const row = item.getBoundingClientRect();
+  // Reflow can shorten the row past its old in-row offset. Stop at its
+  // end rather than skipping unread messages or landing in a spacer.
+  el.scrollTop += row.top - el.getBoundingClientRect().top - Math.max(position.offset, -row.height);
 }

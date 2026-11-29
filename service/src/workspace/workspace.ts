@@ -51,6 +51,14 @@ export interface ForwardRef {
   preview: string;
 }
 
+export interface MessageQuote {
+  messageId: string;
+  agentId: string | null;
+  content: string;
+  workspaceId?: string;
+  from?: MessageOrigin;
+}
+
 export interface Message {
   id: string;
   kind: MessageKind;
@@ -63,6 +71,9 @@ export interface Message {
   localCommand?: true;
   images?: MessageImage[];
   forwardRef?: ForwardRef;
+  // The complete composer quote, unlike the truncated display forwardRef.
+  // Kept so cancelling a queued input can restore the original draft.
+  quote?: MessageQuote;
   // Sent by another session rather than typed by the user.
   from?: MessageOrigin;
   // Queued-message bookkeeping: which agent will run it and the fully built
@@ -105,6 +116,12 @@ function makeForwardRef(
     fromAvatar: author.avatar,
     preview: content.slice(0, 120) + (content.length > 120 ? "..." : ""),
   };
+}
+
+export function isRestorableQueuedMessage(msg: Message): boolean {
+  return (
+    !msg.from && (!msg.forwardRef || !!msg.quote) && !!(msg.content.trim() || msg.images?.length)
+  );
 }
 
 function makeUserMessage(
@@ -356,6 +373,7 @@ export interface WorkspaceCallbacks {
     events?: StreamEvent[],
     patch?: Partial<Pick<Message, "context" | "effort" | "thinking">> & {
       queuedFor?: string | null;
+      quote?: MessageQuote | null;
       steering?: boolean;
       pendingDelivery?: Message["pendingDelivery"];
     },
@@ -863,7 +881,9 @@ export class Workspace {
     status = message.status,
     content = message.content,
     events?: StreamEvent[],
-    patch?: Partial<Pick<Message, "context" | "effort" | "thinking">>,
+    patch?: Partial<Pick<Message, "context" | "effort" | "thinking">> & {
+      quote?: MessageQuote | null;
+    },
   ): void {
     const { id } = message;
     this.changed.add(id);
@@ -1919,7 +1939,7 @@ export class Workspace {
     content: string,
     target?: string,
     images?: Array<{ name: string; url: string; path: string }>,
-    quote?: { messageId: string; agentId: string | null; content: string },
+    quote?: MessageQuote,
     onAccepted?: () => void,
   ): Promise<void> {
     this.assertWritable();
@@ -1961,7 +1981,10 @@ export class Workspace {
     let forwardRef: ForwardRef | undefined;
     if (quote) {
       const author = this.authorOf(
-        this.messages.find((m) => m.id === quote.messageId) ?? { agentId: quote.agentId },
+        this.messages.find((m) => m.id === quote.messageId) ?? {
+          agentId: quote.agentId,
+          from: quote.from,
+        },
       );
       forwardRef = makeForwardRef(quote.messageId, author, quote.content);
       prompt = `[Quoted from ${forwardRef.fromAgent}]:\n${quote.content}\n\n${prompt}`;
@@ -1992,6 +2015,7 @@ export class Workspace {
     const userMsg = makeUserMessage(content, busy ? "queued" : "starting", {
       images: msgImages?.length ? msgImages : undefined,
       forwardRef,
+      ...(busy && { quote }),
       queuedFor: agent.info.id,
       ...(steering && { steering: true }),
     });
@@ -2115,12 +2139,14 @@ export class Workspace {
     const entry = this.agents.get(agentId);
     const msg = this.messages.find((m) => m.id === inputId);
     if (!entry || !msg) return;
+    const quote = msg.quote ? { quote: null } : undefined;
     delete msg.steering;
     delete msg.queuedFor;
     delete msg.queuedEnvelope;
+    delete msg.quote;
     delete msg.pendingDelivery;
     msg.status = "done";
-    this.finished(msg, "done");
+    this.finished(msg, "done", msg.content, msg.events, quote);
     const current = entry.currentMsg;
     if (current && !current.content.trim() && !current.events?.length) {
       // Read with the prompt, before any output: the empty reply goes.
@@ -2406,11 +2432,13 @@ export class Workspace {
     beforeBroadcast?: () => void,
   ): void {
     const reportId = msg.dispatchAttempt?.reportId ?? msg.queuedEnvelope?.reportId;
+    const quote = msg.quote ? { quote: null } : undefined;
     this.touch([msg.id]);
     msg.status = status;
     delete msg.pendingDelivery;
     delete msg.queuedEnvelope;
     delete msg.queuedFor;
+    delete msg.quote;
     delete msg.steering;
     this.cb?.onSaveNow?.();
     if (reportId)
@@ -2420,7 +2448,7 @@ export class Workspace {
         status === "done" ? { acceptedByPiAt: Date.now() } : { errorMessage },
       );
     beforeBroadcast?.();
-    this.finished(msg, status);
+    this.finished(msg, status, msg.content, msg.events, quote);
     if (status === "outcome_unknown") {
       this.postSystemMessage(
         `⚠ Delivery outcome unknown for message ${msg.id}. Verify it before retrying; it will not be resent automatically.`,

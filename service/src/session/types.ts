@@ -101,6 +101,8 @@ export interface StreamEvent {
   contentOffset?: number;
   toolUseId?: string;
   isMarkdown?: boolean;
+  // Pi Bash's configured limit, kept separate from elapsed durationMs.
+  timeoutSeconds?: number;
   // A tool_result the tool reported as failed.
   isError?: boolean;
   toolResult?: string;

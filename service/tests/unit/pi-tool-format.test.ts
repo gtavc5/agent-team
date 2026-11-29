@@ -112,22 +112,28 @@ describe("Pi tool Markdown normalization", () => {
     expect(result.content).toContain('"replaceAll": true');
   });
 
-  it.each([
-    [{}, ""],
-    [{ timeout: 30 }, " timeout 30s"],
-  ])("formats Bash arguments %j without a JSON block", (options, suffix) => {
-    expect(formatPiToolUse("bash", { command: "npm test", ...options }).content).toBe(
-      `**Bash**${suffix}\n\`\`\`bash\nnpm test\n\`\`\``,
-    );
-  });
+  it.each([{}, { timeout: 30 }, { timeout: null }])(
+    "formats Bash arguments %j without a summary or JSON block",
+    (options) => {
+      const result = formatPiToolUse("bash", { command: "npm test", ...options });
+      expect(result.content).toBe("**Bash**\n```bash\nnpm test\n```");
+      expect(result.timeoutSeconds).toBe(
+        typeof options === "object" && "timeout" in options && options.timeout !== null
+          ? options.timeout
+          : undefined,
+      );
+    },
+  );
 
   it("shows malformed ls paths and bash timeouts without claiming defaults", () => {
     expect(formatPiToolUse("ls", { path: 123, limit: null }).content).toBe(
       '**Ls**\n```json\n{\n  "path": 123\n}\n```',
     );
-    expect(formatPiToolUse("bash", { command: "pwd", timeout: "4" }).content).toBe(
+    const malformed = formatPiToolUse("bash", { command: "pwd", timeout: "4" });
+    expect(malformed.content).toBe(
       '**Bash**\n```bash\npwd\n```\n```json\n{\n  "timeout": "4"\n}\n```',
     );
+    expect(malformed.timeoutSeconds).toBeUndefined();
   });
 
   it("formats Grep with all filters and its path on one line", () => {

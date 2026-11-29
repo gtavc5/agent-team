@@ -161,6 +161,7 @@ it("keeps nested targets requestable through the depth limit and retains tool pr
       toolResult: "**Failed**",
       toolResultIsMarkdown: true,
       toolResultIsError: true,
+      timeoutSeconds: 10,
     };
     branch = {
       ...branch,
@@ -177,6 +178,7 @@ it("keeps nested targets requestable through the depth limit and retains tool pr
     toolName: "Read",
     toolResultIsMarkdown: true,
     failed: true,
+    timeoutSeconds: 10,
   });
   expect(readTracePage(3, [branch], "0", { path: [...path, "deep"] }).unavailable).toBe(true);
 });

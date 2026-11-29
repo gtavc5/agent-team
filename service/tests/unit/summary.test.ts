@@ -21,6 +21,7 @@ describe("summarizeEvent", () => {
       contentOffset: 12,
       toolResultIsMarkdown: true,
       durationMs: 1234,
+      timeoutSeconds: 10,
     });
     expect(s).toEqual({
       kind: "tool_use",
@@ -30,6 +31,7 @@ describe("summarizeEvent", () => {
       contentOffset: 12,
       toolResultIsMarkdown: true,
       durationMs: 1234,
+      timeoutSeconds: 10,
       bodyLength: 29,
       resultLength: 5000,
     });

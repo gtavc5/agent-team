@@ -370,6 +370,49 @@ describe("MessageItem delivery state", () => {
     expect(queryByRole("status")).toBeNull();
   });
 
+  it("cancels directly when the composer is empty", () => {
+    const onCancelQueued = vi.fn();
+    const { getByRole, queryByRole } = render(
+      viewMessage(queuedMsg, { onCancelQueued, composerHasDraft: () => false }),
+    );
+    fireEvent.click(getByRole("button", { name: "Remove from queue" }));
+    expect(onCancelQueued).toHaveBeenCalledExactlyOnceWith(queuedMsg);
+    expect(queryByRole("button", { name: /replace composer draft/ })).toBeNull();
+  });
+
+  it("aborts a draft conflict by button or Escape without cancelling", () => {
+    const onCancelQueued = vi.fn();
+    const { getByRole, queryByRole } = render(
+      viewMessage(queuedMsg, { onCancelQueued, composerHasDraft: () => true }),
+    );
+    const open = () => fireEvent.click(getByRole("button", { name: "Remove from queue" }));
+    open();
+    fireEvent.click(getByRole("button", { name: "Keep queued message and composer draft" }));
+    expect(onCancelQueued).not.toHaveBeenCalled();
+    expect(queryByRole("button", { name: /replace composer draft/ })).toBeNull();
+    open();
+    fireEvent.keyDown(document.querySelector(".queued-badge")!, { key: "Escape" });
+    expect(onCancelQueued).not.toHaveBeenCalled();
+    expect(queryByRole("button", { name: /replace composer draft/ })).toBeNull();
+  });
+
+  it("confirms a draft conflict, and dismisses it if the message starts steering", () => {
+    const onCancelQueued = vi.fn();
+    const props = { onCancelQueued, composerHasDraft: () => true };
+    const { getByRole, queryByRole, rerender } = render(viewMessage(queuedMsg, props));
+    fireEvent.click(getByRole("button", { name: "Remove from queue" }));
+    fireEvent.click(getByRole("button", { name: /replace composer draft/ }));
+    expect(onCancelQueued).toHaveBeenCalledExactlyOnceWith(queuedMsg);
+
+    onCancelQueued.mockClear();
+    rerender(viewMessage(queuedMsg, props));
+    fireEvent.click(getByRole("button", { name: "Remove from queue" }));
+    rerender(viewMessage({ ...queuedMsg, steering: true }, props));
+    expect(queryByRole("button", { name: /replace composer draft/ })).toBeNull();
+    expect(queryByRole("button", { name: "Remove from queue" })).toBeNull();
+    expect(onCancelQueued).not.toHaveBeenCalled();
+  });
+
   it("offers no cancel for a message handed to the running turn", () => {
     const { container, queryByTitle } = render(
       viewMessage({ ...queuedMsg, steering: true }, { onCancelQueued: vi.fn() }),

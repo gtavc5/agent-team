@@ -34,6 +34,7 @@ export interface TraceRow {
   toolResultIsMarkdown?: boolean;
   failed?: boolean;
   durationMs?: number;
+  timeoutSeconds?: number;
   child?: { taskId: string; description: string; status?: SubagentStatus; taskType?: string };
   truncated?: boolean;
 }
@@ -79,6 +80,7 @@ interface TraceEvent {
   toolResultIsError?: boolean;
   isError?: boolean;
   durationMs?: number;
+  timeoutSeconds?: number;
   subagent?: TraceRun;
 }
 
@@ -143,6 +145,7 @@ function rowOf(event: TraceEvent, chars: number, includeChild: boolean): TraceRo
     ...(event.toolResultIsMarkdown && { toolResultIsMarkdown: true }),
     ...((event.toolResultIsError || event.isError) && { failed: true }),
     durationMs: event.durationMs,
+    timeoutSeconds: event.timeoutSeconds,
     ...(showChild && {
       child: {
         taskId: childId,

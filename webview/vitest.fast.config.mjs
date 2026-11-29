@@ -8,7 +8,7 @@ export default {
     ...unit.test,
     maxWorkers: Math.max(1, Math.min(5, Math.floor(availableParallelism() / 2))),
     include: [
-      "tests/{app,docs-contract,events,liveness,markdown-images,queue-journey,stream}.test.{ts,tsx}",
+      "tests/{app,docs-contract,events,liveness,markdown-images,queue-cancel-restore,queue-journey,stream,ui}.test.{ts,tsx}",
     ],
     tagsFilter: ["!history-stress && !app-detail"],
   },

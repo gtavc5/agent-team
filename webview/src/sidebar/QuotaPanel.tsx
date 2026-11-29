@@ -2,6 +2,7 @@ import { useEffect, useId, useState } from "react";
 import type { QuotaState } from "../../../shared/quota";
 import { formatRelative } from "../format";
 import { Icon } from "../panels/Icon";
+import { SidebarDisclosure } from "./SidebarDisclosure";
 import {
   detailWindowLabel,
   formatShortDateTime,
@@ -132,8 +133,8 @@ export function QuotaPanel({
                     })}
                   </span>
                 </button>
-                {open && (
-                  <div id={detailsId} className="quota-details">
+                <SidebarDisclosure id={detailsId} className="quota-details" open={open}>
+                  <div className="quota-details-content">
                     {isUnavailable && (
                       <div className={isError ? "quota-detail-status" : "quota-detail-meta"}>
                         {statusText}
@@ -170,7 +171,7 @@ export function QuotaPanel({
                         : "Not yet observed"}
                     </div>
                   </div>
-                )}
+                </SidebarDisclosure>
               </div>
             );
           })}

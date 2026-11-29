@@ -409,18 +409,39 @@ button {
   color: var(--text-primary);
   background: var(--bg-active);
 }
-.sidebar-debug-strip {
-  box-sizing: border-box;
-  width: 100%;
+.sidebar-disclosure {
+  display: grid;
+  grid-template-rows: 0fr;
+  min-width: 0;
+  min-height: 0;
   flex-shrink: 0;
+  opacity: 0;
+  transition:
+    grid-template-rows var(--motion-quick) ease-out,
+    opacity var(--motion-quick) ease-out;
+}
+.sidebar-disclosure.open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+.sidebar-disclosure-body {
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.sidebar-disclosure-content {
+  min-width: 0;
+}
+.sidebar-debug-strip {
+  width: 100%;
+  color: var(--text-secondary);
+}
+.sidebar-debug-strip .sidebar-disclosure-content {
   display: flex;
   align-items: center;
   justify-content: flex-end;
   gap: 2px;
   padding: 0 12px 8px 16px;
-  overflow: hidden;
-  color: var(--text-secondary);
-  animation: chrome-reveal var(--motion-quick) ease-out;
 }
 .sidebar-debug-action {
   position: relative;
@@ -1676,11 +1697,11 @@ button {
   align-self: center;
 }
 /* Keep delivery on one row and reserve room before the label appears. */
-.message-user:not(.message-queued) .message-header,
+.message-user .message-header,
 .message-agent .message-header {
   flex-wrap: nowrap;
 }
-.message-user:not(.message-queued) .user-author,
+.message-user .user-author,
 .message-agent .message-author {
   min-width: 0;
   overflow: hidden;
@@ -2327,12 +2348,16 @@ span.katex-display {
 }
 /* How long a call or task ran: always shown, like a thinking block's. */
 .event-time,
+.event-timeout,
 .subagent-time {
   flex-shrink: 0;
   color: var(--text-muted);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+.event-time + .event-timeout {
+  margin-left: -6px;
 }
 /* At the header's end even with no description to push it there. */
 .subagent-time {
@@ -3541,7 +3566,15 @@ button.forward-ref:active {
 }
 
 /* Queued messages */
-.message-queued {
+.message-queued
+  :is(
+    .message-gutter,
+    .message-author,
+    .message-time,
+    .forward-ref,
+    .msg-images,
+    .message-content
+  ) {
   opacity: 0.55;
 }
 .queued-badge {
@@ -3555,15 +3588,71 @@ button.forward-ref:active {
   color: var(--warning);
   line-height: 15px;
 }
+/* Only the confirmation action opens a slot. The label keeps the width of
+   "queued" so the guard adds exactly that slot, never a second text reflow. */
+.queued-badge-actions {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 0;
+  height: 17px;
+  padding: 0 2px 0 6px;
+}
+.queued-label {
+  min-width: 0;
+  white-space: nowrap;
+}
+.queued-badge-actions .queued-label {
+  width: 6ch;
+  text-align: center;
+}
 .queued-cancel {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 17px;
+  padding: 0;
   background: none;
   border: none;
   color: var(--warning);
   cursor: pointer;
   font-size: 10px;
-  /* A bigger target than the glyph, in the badge's room. */
-  padding: 6px;
-  margin: -6px -6px -6px -2px;
+  line-height: 15px;
+}
+.queued-cancel::before {
+  content: "";
+  position: absolute;
+  inset: -5px -2px;
+}
+.queued-cancel:focus-visible {
+  outline: 1px solid var(--focus-ring);
+  outline-offset: -1px;
+}
+.queued-confirm-action {
+  flex: none;
+  width: 0;
+  pointer-events: none;
+  transition: width var(--motion-quick) ease-out;
+}
+.queued-confirm-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--motion-quick) ease-out;
+}
+.queued-badge-confirm .queued-confirm-action {
+  width: 18px;
+  pointer-events: auto;
+}
+.queued-badge-confirm .queued-confirm-glyph {
+  opacity: 1;
 }
 .queued-cancel:hover {
   color: var(--error);
@@ -4345,16 +4434,18 @@ button.forward-ref:active {
   font-size: var(--fs-tag);
 }
 .quota-details {
-  margin: 2px 0 4px 15px;
-  padding: 4px 6px 4px 8px;
-  border-left: 2px solid var(--border);
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+  margin-left: 15px;
   font-size: var(--fs-tag);
   color: var(--text-secondary);
   overflow-wrap: anywhere;
-  animation: chrome-reveal var(--motion-quick) ease-out;
+}
+.quota-details-content {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 2px 0 4px;
+  padding: 4px 6px 4px 8px;
+  border-left: 2px solid var(--border);
 }
 .quota-detail-window {
   font-variant-numeric: tabular-nums;
@@ -4365,7 +4456,7 @@ button.forward-ref:active {
 .quota-detail-meta {
   color: var(--text-muted);
 }
-.quota-group:last-child .quota-details {
+.quota-group:last-child .quota-details-content {
   margin-bottom: 0;
 }
 @media (hover: hover) and (pointer: fine) {
@@ -4390,6 +4481,8 @@ button.forward-ref:active {
   }
   .quota-details {
     font-size: var(--fs-meta);
+  }
+  .quota-details-content {
     gap: 3px;
   }
 }
@@ -7505,10 +7598,8 @@ button.from-author {
   .history-cold-reveal .spinner,
   .ap-dot.ss-working,
   .ap-dot.ss-waiting,
-  .sidebar-debug-strip,
   .sidebar.sidebar-open,
   .stop-actions,
-  .quota-details,
   .dialog,
   .message-highlight::before {
     animation: none;
@@ -7529,7 +7620,10 @@ button.from-author {
   .ws-idle-toggle .events-toggle,
   .quota-caret,
   .trace-caret,
-  .bn-caret {
+  .bn-caret,
+  .sidebar-disclosure,
+  .queued-confirm-action,
+  .queued-confirm-glyph {
     transition: none;
   }
 }

@@ -7,6 +7,7 @@ import {
   AUTO_RELOAD,
   useServer,
   type Message,
+  type MessageImage,
   type AgentInfo,
   type IssueModules,
   type MessageOrigin,
@@ -34,6 +35,7 @@ import { formatRelative, shortModel } from "./format";
 import {
   MessageItem,
   MessageBoundary,
+  canRestoreQueuedDraft,
   originLabel,
   SessionLinkContext,
   workerReportPrefix,
@@ -132,6 +134,40 @@ function compressToBlob(file: File, maxDim = 1600, quality = 0.85): Promise<Blob
     };
     img.src = src;
   });
+}
+
+type PendingImage = {
+  file: File | null;
+  preview: string;
+  uploaded: MessageImage | null;
+};
+
+type QuotedComposerMessage = {
+  id: string;
+  wsId: string;
+  agentId: string | null;
+  content: string;
+  from?: MessageOrigin;
+};
+
+type ComposerDraft = {
+  text: string;
+  quote: QuotedComposerMessage | null;
+  images: PendingImage[];
+  target: string | null;
+};
+type VersionedDraft = ComposerDraft & { revision: number };
+
+const EMPTY_DRAFT: ComposerDraft = { text: "", quote: null, images: [], target: null };
+
+function sameDraft(a: ComposerDraft, b: ComposerDraft): boolean {
+  return (
+    a.text === b.text &&
+    a.target === b.target &&
+    a.quote === b.quote &&
+    a.images.length === b.images.length &&
+    a.images.every((image, index) => image === b.images[index])
+  );
 }
 
 export async function uploadImage(file: File): Promise<{ name: string; url: string }> {
@@ -438,7 +474,10 @@ export function App() {
     }
   });
   const [hasInput, setHasInput] = useState(false);
-  const inputMapRef = useRef(new Map<string, string>());
+  const [targetOverride, setTargetOverride] = useState<string | null>(null);
+  const draftsRef = useRef(new Map<string, VersionedDraft>());
+  const recoveredDraftsRef = useRef(new Map<string, ComposerDraft>());
+  const draftRevisionRef = useRef(0);
   // Set when switching to a workspace whose draft should be typed on at once.
   const focusComposerRef = useRef(false);
   const prevWsIdRef = useRef<string | null>(null);
@@ -528,9 +567,13 @@ export function App() {
     const t = setTimeout(() => setSidebarShield(false), 400);
     return () => clearTimeout(t);
   }, [sidebarOpen]);
-  const [pendingImages, setPendingImages] = useState<Array<{ file: File; preview: string }>>([]);
+  const [pendingImages, setPendingImages] = useState<PendingImage[]>([]);
   const appendImages = useCallback((files: File[]) => {
-    const previews = files.map((file) => ({ file, preview: URL.createObjectURL(file) }));
+    const previews = files.map((file) => ({
+      file,
+      preview: URL.createObjectURL(file),
+      uploaded: null,
+    }));
     setPendingImages((prev) => [...prev, ...previews]);
   }, []);
   const [uploading, setUploading] = useState(false);
@@ -540,13 +583,7 @@ export function App() {
 
   const activeWsIdRef = useRef(activeWsId);
   activeWsIdRef.current = activeWsId;
-  const [quotedMsg, setQuotedMsg] = useState<{
-    id: string;
-    wsId: string;
-    agentId: string | null;
-    content: string;
-    from?: MessageOrigin;
-  } | null>(null);
+  const [quotedMsg, setQuotedMsg] = useState<QuotedComposerMessage | null>(null);
 
   const handleQuote = useCallback((msg: Message) => {
     const wsId = activeWsIdRef.current;
@@ -569,6 +606,54 @@ export function App() {
   const readingSession = useRef<string | null>(null);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const quotedMsgRef = useRef(quotedMsg);
+  quotedMsgRef.current = quotedMsg;
+  const pendingImagesRef = useRef(pendingImages);
+  pendingImagesRef.current = pendingImages;
+  const targetOverrideRef = useRef(targetOverride);
+  targetOverrideRef.current = targetOverride;
+
+  const currentDraft = useCallback((): ComposerDraft => {
+    return {
+      text: textareaRef.current?.value ?? "",
+      quote: quotedMsgRef.current,
+      images: pendingImagesRef.current,
+      target: targetOverrideRef.current,
+    };
+  }, []);
+  const storeDraft = useCallback((wsId: string, draft: ComposerDraft): VersionedDraft => {
+    const previous = draftsRef.current.get(wsId);
+    if (previous && sameDraft(previous, draft)) return previous;
+    const stored = { ...draft, revision: ++draftRevisionRef.current };
+    draftsRef.current.set(wsId, stored);
+    return stored;
+  }, []);
+  const saveCurrentDraft = useCallback(
+    (wsId: string) => storeDraft(wsId, currentDraft()),
+    [currentDraft, storeDraft],
+  );
+  const applyDraft = useCallback((wsId: string, draft: VersionedDraft, focus = false) => {
+    if (activeWsIdRef.current !== wsId) return;
+    quotedMsgRef.current = draft.quote;
+    pendingImagesRef.current = draft.images;
+    targetOverrideRef.current = draft.target;
+    setQuotedMsg(draft.quote);
+    setPendingImages(draft.images);
+    setTargetOverride(draft.target);
+    setMentionQuery(null);
+    setCmdQuery(null);
+    const input = textareaRef.current;
+    if (input) {
+      input.value = draft.text;
+      fitComposer(input);
+      if (focus) {
+        input.focus();
+        input.selectionStart = input.selectionEnd = draft.text.length;
+      }
+    }
+    setHasInput(draft.text.trim().length > 0);
+    setMentionTarget(draft.text.match(/(?:^|\s)@(\S+)/)?.[1] ?? null);
+  }, []);
 
   useEffect(() => installMacCtrlClipboard(() => textareaRef.current, appendImages), [appendImages]);
   useEffect(() => installMacTextKeys(), []);
@@ -747,13 +832,6 @@ export function App() {
       if (ws) cancelSubagent(ws.id, agentId, taskId);
     },
     [cancelSubagent],
-  );
-  const onCancelQueued = useCallback(
-    (messageId: string) => {
-      const ws = activeWsRef.current;
-      if (ws) cancelQueued(ws.id, messageId);
-    },
-    [cancelQueued],
   );
   const onLoadDetails = useCallback(
     (messageId: string) => {
@@ -1004,7 +1082,7 @@ export function App() {
     previousPage.wsId === activeWs?.id &&
     previousPage.firstId !== transcriptMessages[0]?.id &&
     previousPage.position.following === false
-      ? previousPage.position.id
+      ? previousPage.position
       : undefined;
   const repliedInputIds = useMemo(
     () => new Set(transcriptMessages.map((msg) => msg.replyTo)),
@@ -1023,7 +1101,7 @@ export function App() {
     jumpId: pendingJump && pendingJump.wsId === activeWsId ? `msg-${pendingJump.msgId}` : undefined,
     scroller: messagesContainerRef,
   });
-  const { setTarget: setTranscriptTarget, preserve: preserveTranscriptAnchor } = transcript;
+  const { moveTo: setTranscriptPosition } = transcript;
   const jumpHighlightTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const clearJumpHighlight = useCallback(() => {
     clearTimeout(jumpHighlightTimerRef.current);
@@ -1079,23 +1157,20 @@ export function App() {
 
   useEffect(() => {
     if (prevWsIdRef.current && prevWsIdRef.current !== activeWsId) {
-      inputMapRef.current.set(prevWsIdRef.current, textareaRef.current?.value ?? "");
+      saveCurrentDraft(prevWsIdRef.current);
     }
     prevWsIdRef.current = activeWsId;
-    const restored = activeWsId ? (inputMapRef.current.get(activeWsId) ?? "") : "";
-    const el = textareaRef.current;
-    if (el) {
-      el.value = restored;
-      fitComposer(el);
-      if (focusComposerRef.current) {
-        focusComposerRef.current = false;
-        el.focus();
-        el.selectionStart = el.selectionEnd = restored.length;
-      }
-    }
-    setHasInput(restored.trim().length > 0);
-    setMentionTarget(restored.match(/(?:^|\s)@(\S+)/)?.[1] ?? null);
-  }, [activeWsId]);
+    if (!activeWsId) return;
+    const restored = draftsRef.current.get(activeWsId) ?? storeDraft(activeWsId, EMPTY_DRAFT);
+    applyDraft(activeWsId, restored, focusComposerRef.current);
+    focusComposerRef.current = false;
+  }, [activeWsId, applyDraft, saveCurrentDraft, storeDraft]);
+
+  // Text saves eagerly in handleTextareaChange; the other complete-draft
+  // fields arrive through React state and are committed here.
+  useEffect(() => {
+    if (activeWsId && prevWsIdRef.current === activeWsId) saveCurrentDraft(activeWsId);
+  }, [activeWsId, pendingImages, quotedMsg, targetOverride, saveCurrentDraft]);
 
   useLayoutEffect(() => setActiveTranscript(activeWsId), [activeWsId, setActiveTranscript]);
   const [coldPage, setColdPage] = useState<{ id: string; epoch: number; pending: boolean } | null>(
@@ -1345,7 +1420,7 @@ export function App() {
         restoreReadingPosition(el, position);
         // Replacing estimated spacers with newly measured rows can change
         // the range again. Carry the same measured anchor into that commit.
-        preserveTranscriptAnchor(el, position);
+        setTranscriptPosition(el, position);
       } else {
         el.scrollTop = anchor.top + (el.scrollHeight - anchor.height);
       }
@@ -1363,7 +1438,7 @@ export function App() {
     followTail,
     loadMessages,
     onMessagesScroll,
-    preserveTranscriptAnchor,
+    setTranscriptPosition,
     saveReadingPosition,
     snapshotReady,
     syncLatestVisible,
@@ -1404,7 +1479,7 @@ export function App() {
     jumpScrollTopRef.current = null;
     anchorRef.current = null;
     stuckToBottomRef.current = true;
-    setTranscriptTarget(el, undefined);
+    setTranscriptPosition(el, { following: true });
     el.scrollTop = el.scrollHeight;
     lastScrollTopRef.current = el.scrollTop;
     if (activeWsId) readingPositions.current.set(activeWsId, { following: true });
@@ -1426,7 +1501,6 @@ export function App() {
       const scroller = messagesContainerRef.current;
       if (!target || !scroller?.contains(target)) return;
       setPendingJump(null);
-      setTranscriptTarget(scroller, target.id);
       setHighlightMsgId(jump.msgId);
       stuckToBottomRef.current = false;
       setFollowing(false);
@@ -1435,6 +1509,14 @@ export function App() {
       target.scrollIntoView({ behavior: "instant", block: "center" });
       const after = scroller.scrollTop;
       lastScrollTopRef.current = after;
+      // Keep the target and its measured alignment when the next window
+      // replaces the jump/prepend window. A tall target can be centered deep inside.
+      setTranscriptPosition(scroller, {
+        following: false,
+        id: target.id,
+        offset: target.getBoundingClientRect().top - scroller.getBoundingClientRect().top,
+        top: after,
+      });
       saveReadingPosition();
       if (after !== before) jumpScrollTopRef.current = after;
       syncLatestVisible();
@@ -1461,7 +1543,7 @@ export function App() {
     loadMessages,
     rememberHistoryAnchor,
     saveReadingPosition,
-    setTranscriptTarget,
+    setTranscriptPosition,
     syncLatestVisible,
     transcript.geometry,
   ]);
@@ -1474,12 +1556,16 @@ export function App() {
   const [mentionTarget, setMentionTarget] = useState<string | null>(null);
   const targetAgent = useMemo(() => {
     if (!activeWs || activeWs.agents.length === 0) return null;
+    if (targetOverride) {
+      const hit = activeWs.agents.find((a) => a.id === targetOverride || a.name === targetOverride);
+      if (hit) return hit;
+    }
     if (mentionTarget) {
       const hit = activeWs.agents.find((a) => a.name === mentionTarget);
       if (hit) return hit;
     }
     return activeWs.agents.find((a) => a.isDefault) ?? activeWs.agents[0];
-  }, [activeWs, mentionTarget]);
+  }, [activeWs, mentionTarget, targetOverride]);
   const targetBusy = !!targetAgent && agentQueues(targetAgent);
   const stoppableAgents = connected
     ? (activeWs?.agents.filter(
@@ -1538,18 +1624,68 @@ export function App() {
   });
 
   const setDivText = useCallback(
-    (text: string) => {
-      if (activeWsId) inputMapRef.current.set(activeWsId, text);
-      const el = textareaRef.current;
-      if (el) {
-        el.value = text;
-        el.focus();
-        el.selectionStart = el.selectionEnd = text.length;
-        fitComposer(el);
-      }
-      setHasInput(text.trim().length > 0);
+    (text: string, target: string | null = null) => {
+      const wsId = activeWsIdRef.current;
+      if (!wsId) return;
+      const stored = storeDraft(wsId, { ...currentDraft(), text, target });
+      applyDraft(wsId, stored, true);
     },
-    [activeWsId],
+    [applyDraft, currentDraft, storeDraft],
+  );
+
+  const onCancelQueued = useCallback(
+    (message: Message) => {
+      const ws = activeWsRef.current;
+      if (!ws) return;
+      const authorized = saveCurrentDraft(ws.id);
+      void cancelQueued(ws.id, message.id).then((outcome) => {
+        let cancelled: Message | undefined;
+        if (outcome.kind === "cancelled") cancelled = outcome.message;
+        else if (outcome.kind === "unknown") {
+          if (outcome.removed) cancelled = message;
+          else {
+            showError(
+              "Queue cancellation is unconfirmed. Check the queue before retrying; your draft is unchanged.",
+            );
+            return;
+          }
+        } else return;
+        if (!cancelled || !canRestoreQueuedDraft(cancelled)) return;
+
+        const recovered: ComposerDraft = {
+          text: cancelled.content,
+          quote: cancelled.quote
+            ? {
+                id: cancelled.quote.messageId,
+                wsId: cancelled.quote.workspaceId ?? ws.id,
+                agentId: cancelled.quote.agentId,
+                content: cancelled.quote.content,
+                from: cancelled.quote.from,
+              }
+            : null,
+          images: (cancelled.images ?? []).map((uploaded) => ({
+            file: null,
+            preview: uploaded.url,
+            uploaded,
+          })),
+          target: cancelled.queuedFor ?? null,
+        };
+        // A newer draft was never approved for replacement. Keep the
+        // recovered draft for the next successful send of that newer one.
+        if (draftsRef.current.get(ws.id)?.revision !== authorized.revision) {
+          recoveredDraftsRef.current.set(ws.id, recovered);
+          setNotice("Newer draft kept; the cancelled draft will return after this draft is sent.");
+          return;
+        }
+        recoveredDraftsRef.current.delete(ws.id);
+        const stored = storeDraft(ws.id, recovered);
+        applyDraft(ws.id, stored, true);
+        for (const image of authorized.images) {
+          if (image.file && !recovered.images.includes(image)) URL.revokeObjectURL(image.preview);
+        }
+      });
+    },
+    [applyDraft, cancelQueued, saveCurrentDraft, showError, storeDraft],
   );
 
   // Lines picked in the Files panel, quoted into the composer under their
@@ -1585,7 +1721,7 @@ export function App() {
       const onLead = activeWsIdRef.current === leadId;
       const draft = onLead
         ? (textareaRef.current?.value ?? "")
-        : (inputMapRef.current.get(leadId) ?? "");
+        : (draftsRef.current.get(leadId)?.text ?? "");
       const text = draft.trim()
         ? `${draft.trimEnd()}\nAbout ${objectiveId}: `
         : `About ${objectiveId}: `;
@@ -1594,11 +1730,12 @@ export function App() {
         setDivText(text);
         return;
       }
-      inputMapRef.current.set(leadId, text);
+      const current = draftsRef.current.get(leadId) ?? EMPTY_DRAFT;
+      storeDraft(leadId, { ...current, text });
       focusComposerRef.current = true;
       openWorkspace(leadId);
     },
-    [boardProjectId, setDivText, openWorkspace],
+    [boardProjectId, setDivText, openWorkspace, storeDraft],
   );
   const openSessionFromBoard = useCallback(
     (id: string) => {
@@ -1637,7 +1774,7 @@ export function App() {
 
   const removePendingImage = useCallback((index: number) => {
     setPendingImages((prev) => {
-      URL.revokeObjectURL(prev[index].preview);
+      if (prev[index].file) URL.revokeObjectURL(prev[index].preview);
       return prev.filter((_, i) => i !== index);
     });
   }, []);
@@ -1645,30 +1782,40 @@ export function App() {
   // Set while a send is in flight (uploading, or waiting on a liveness probe)
   // so a second tap cannot send the same draft twice.
   const [sending, setSending] = useState(false);
-  const hasDraft = hasInput || pendingImages.length > 0;
-  const showPrimary = !targetBusy || hasDraft || sending || uploading;
+  const composerHasDraft = useCallback(() => {
+    const draft = currentDraft();
+    return !!(draft.text.trim() || draft.quote || draft.images.length);
+  }, [currentDraft]);
+  const canSend = hasInput || pendingImages.length > 0;
+  const showPrimary = !targetBusy || canSend || sending || uploading;
   const primaryLabel = uploading ? "Uploading..." : targetBusy ? "Queue" : "Send";
   const sendingRef = useRef(false);
   const handleSend = useCallback(async () => {
-    const text = (textareaRef.current?.value ?? "").trim();
     const ws = activeWsRef.current;
+    const draft = currentDraft();
+    const text = draft.text.trim();
     if (
-      (!text && pendingImages.length === 0) ||
+      (!text && draft.images.length === 0) ||
       !ws ||
       activeProjectRef.current?.status === "sealed" ||
       sendingRef.current
     ) {
       return;
     }
+    const submitted = saveCurrentDraft(ws.id);
     sendingRef.current = true;
     setSending(true);
     let outcome: Awaited<ReturnType<typeof sendMessage>>;
     try {
       let images: Array<{ name: string; url: string }> | undefined;
-      if (pendingImages.length > 0) {
+      if (submitted.images.length > 0) {
         setUploading(true);
         try {
-          images = await Promise.all(pendingImages.map(({ file }) => uploadImage(file)));
+          images = await Promise.all(
+            submitted.images.map((image) =>
+              image.uploaded ? Promise.resolve(image.uploaded) : uploadImage(image.file!),
+            ),
+          );
         } catch (e) {
           console.error("Image upload failed:", e);
           showError(`Image upload failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -1680,10 +1827,16 @@ export function App() {
       outcome = await sendMessage(
         ws.id,
         text,
-        undefined,
+        submitted.target ?? undefined,
         images,
-        quotedMsg
-          ? { messageId: quotedMsg.id, agentId: quotedMsg.agentId, content: quotedMsg.content }
+        submitted.quote
+          ? {
+              messageId: submitted.quote.id,
+              agentId: submitted.quote.agentId,
+              content: submitted.quote.content,
+              workspaceId: submitted.quote.wsId,
+              from: submitted.quote.from,
+            }
           : undefined,
         "composer",
       );
@@ -1694,28 +1847,17 @@ export function App() {
     // Retain only a definitively unsent draft. An unknown delivery may
     // already be in the conversation; don't leave it ready for a double-send.
     if (outcome === "not_sent" || outcome === "rejected") return;
-    if (pendingImages.length > 0) {
-      pendingImages.forEach((img) => URL.revokeObjectURL(img.preview));
-      setPendingImages([]);
+    const current = draftsRef.current.get(ws.id);
+    for (const image of submitted.images) {
+      if (image.file && !current?.images.includes(image)) URL.revokeObjectURL(image.preview);
     }
-    setQuotedMsg(null);
-    inputMapRef.current.set(ws.id, "");
-    // A send held by a liveness probe can complete after the reader moved to
-    // another workspace or kept typing: that draft is not the one sent.
-    const el = textareaRef.current;
-    if (activeWsRef.current?.id !== ws.id) return;
-    if (el && el.value.trim() !== text) {
-      inputMapRef.current.set(ws.id, el.value);
-      return;
-    }
-    setMentionQuery(null);
-    setCmdQuery(null);
-    if (el) {
-      el.value = "";
-      el.style.height = "36px";
-    }
-    setHasInput(false);
-  }, [sendMessage, showError, pendingImages, quotedMsg]);
+    // A slow send must not clear a newer or concurrently recovered draft.
+    if (current?.revision !== submitted.revision) return;
+    const recovered = recoveredDraftsRef.current.get(ws.id);
+    recoveredDraftsRef.current.delete(ws.id);
+    const next = storeDraft(ws.id, recovered ?? EMPTY_DRAFT);
+    applyDraft(ws.id, next);
+  }, [applyDraft, currentDraft, saveCurrentDraft, sendMessage, showError, storeDraft]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (isImeKeyEvent(e, composingRef.current, compositionEndTsRef.current)) return;
@@ -1743,8 +1885,10 @@ export function App() {
     const val = el.value;
     const has = val.trim().length > 0;
     if (has !== hasInput) setHasInput(has);
-    if (activeWsId) inputMapRef.current.set(activeWsId, val);
+    targetOverrideRef.current = null;
+    setTargetOverride(null);
     setMentionTarget(val.match(/(?:^|\s)@(\S+)/)?.[1] ?? null);
+    if (activeWsId) saveCurrentDraft(activeWsId);
 
     fitComposer(el);
 
@@ -2064,6 +2208,7 @@ export function App() {
                                       onJumpToMessage={jumpToMessageInActiveWs}
                                       onCancelSubagent={onCancelSubagent}
                                       onCancelQueued={onCancelQueued}
+                                      composerHasDraft={composerHasDraft}
                                       onLoadDetails={onLoadDetails}
                                       onOpenWorkspace={openWorkspace}
                                     />
@@ -2215,7 +2360,7 @@ export function App() {
                   <div className="image-preview-strip">
                     {pendingImages.map((img, i) => (
                       <div key={i} className="image-preview-item">
-                        <img src={img.preview} alt={img.file.name} />
+                        <img src={img.preview} alt={img.uploaded?.name ?? img.file?.name ?? ""} />
                         <button
                           className="image-preview-remove"
                           onClick={() => removePendingImage(i)}
@@ -2300,7 +2445,7 @@ export function App() {
                       onClick={() => {
                         void handleSend();
                       }}
-                      disabled={!hasDraft || !hasAgents || sending || uploading || projectSealed}
+                      disabled={!canSend || !hasAgents || sending || uploading || projectSealed}
                       aria-busy={sending || uploading || undefined}
                       aria-label={primaryLabel}
                       title={

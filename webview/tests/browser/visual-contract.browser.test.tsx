@@ -2,7 +2,7 @@ import { cleanup, render } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { page, userEvent, type Locator } from "vitest/browser";
 import type {} from "@vitest/browser-playwright";
-import { BannerItem, StepGroup } from "../../src/chat/messages";
+import { BannerItem, EventItem, MessageItem, StepGroup } from "../../src/chat/messages";
 import { TranscriptChoiceScope } from "../../src/chat/transcriptChoices";
 import { AgentsPanel } from "../../src/panels/AgentsPanel";
 import { SidePanel } from "../../src/panels/SidePanel";
@@ -296,6 +296,227 @@ async function quoteAlignment(theme: (typeof themes)[number]) {
   expectVisibleFocus(remove.element());
 }
 
+async function queuedConflictGeometry() {
+  stubHealth();
+  const queued = message("queued-visual", {
+    kind: "user",
+    agentId: null,
+    content: "Restore this draft",
+    status: "queued",
+    queuedFor: alpha.id,
+  });
+  const queuedSession = workspace("queued-visual-session", {
+    name: "Queued restore",
+    agents: [alpha],
+  });
+  const { sock } = mountSocketApp(queuedSession.id, initFrame([queuedSession]));
+  socketReceiver(sock).historyPage(queuedSession.id, [queued]);
+  await page.elementLocator(get(".chat-input")).fill("Current composer draft");
+  const row = get(`#msg-${queued.id}`);
+  const badge = get(".queued-badge", row);
+  const header = get(".message-header", row);
+  const label = get(".queued-label", row);
+  const time = get(".message-time", row);
+  const confirmElement = get(".queued-confirm-action", row);
+  const removeElement = get(".queued-cancel:not(.queued-confirm-action)", row);
+  const rect = (element: Element) => {
+    const { x, y, width, height } = box(element);
+    return { x, y, width, height };
+  };
+  const geometry = () => ({
+    badge: rect(badge),
+    header: rect(header),
+    time: rect(time),
+    confirmWidth: box(confirmElement).width,
+  });
+  const expectExpanded = (rest: ReturnType<typeof geometry>) => {
+    const expanded = geometry();
+    expect(expanded.confirmWidth).toBe(18);
+    expect(expanded.badge.width).toBeCloseTo(rest.badge.width + 18);
+    expect(expanded.badge.x).toBe(rest.badge.x);
+    expect(expanded.badge.y).toBe(rest.badge.y);
+    expect(expanded.badge.height).toBe(rest.badge.height);
+    expect(expanded.header).toEqual(rest.header);
+    expect(expanded.time.x).toBeCloseTo(rest.time.x + 18);
+    expect(expanded.time.y).toBe(rest.time.y);
+    expect(expanded.time.height).toBe(rest.time.height);
+  };
+  const rest = geometry();
+  // Element boxes prove that no invisible 18px action slot remains at rest.
+  expect(rest.confirmWidth).toBe(0);
+  expect(rest.badge.height).toBe(17);
+  expect(rest.badge.width).toBeCloseTo(box(label).width + box(removeElement).width + 10);
+  expect(box(removeElement).left).toBeCloseTo(box(label).right);
+  expect(getComputedStyle(get(".message-queued")).opacity).toBe("1");
+  const transitionProperties: string[] = [];
+  badge.addEventListener("transitionrun", (transition) =>
+    transitionProperties.push(transition.propertyName),
+  );
+  const remove = page.getByRole("button", { name: "Remove from queue" });
+  remove.element().focus();
+  await userEvent.keyboard("{Enter}");
+  const confirm = page.getByRole("button", {
+    name: "Cancel queued message and replace composer draft",
+  });
+  await expect.element(confirm).toBeVisible();
+  // Focus moves immediately; the button's outline must not fade with its glyph.
+  expectVisibleFocus(confirm.element());
+  expect(getComputedStyle(confirmElement).opacity).toBe("1");
+  await expect.poll(() => box(confirmElement).width).toBe(18);
+  const expandedHit = box(confirmElement);
+  expect(
+    confirmElement.contains(
+      document.elementFromPoint(expandedHit.left + expandedHit.width / 2, expandedHit.top - 2),
+    ),
+  ).toBe(true);
+  expect(label.textContent).toBe("!");
+  expectExpanded(rest);
+  expect(transitionProperties).toContain("width");
+  expectVisibleFocus(confirm.element());
+  expectLegible(label);
+  expectLegible(confirm.element());
+  await userEvent.keyboard("{Escape}");
+  await expect.element(remove).toBeVisible();
+  await expect.poll(() => box(confirmElement).width).toBe(0);
+  expect(geometry()).toEqual(rest);
+  expectVisibleFocus(remove.element());
+  await userEvent.keyboard("{Enter}");
+  await expect.element(confirm).toBeVisible();
+  await expect.poll(() => box(confirmElement).width).toBe(18);
+  await page.elementLocator(get(".chat-input")).click();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(remove).toBeVisible();
+  await expect.poll(() => box(confirmElement).width).toBe(0);
+  expect(geometry()).toEqual(rest);
+  expectVisibleFocus(remove.element());
+
+  await emulateMotion("reduce");
+  expect(matchMedia("(prefers-reduced-motion: reduce)").matches).toBe(true);
+  transitionProperties.length = 0;
+  await userEvent.keyboard("{Enter}");
+  await expect.element(confirm).toBeVisible();
+  expect(getComputedStyle(confirmElement).transitionDuration).toBe("0s");
+  expect(badge.getAnimations({ subtree: true })).toHaveLength(0);
+  expectExpanded(rest);
+  await userEvent.keyboard("{Escape}");
+  await expect.element(remove).toBeVisible();
+  expect(geometry()).toEqual(rest);
+  expectVisibleFocus(remove.element());
+  expect(transitionProperties).toEqual([]);
+  expect(sock.frames().filter(({ type }) => type === "cancel_queued")).toEqual([]);
+}
+
+async function queuedNarrowConflictGeometry() {
+  const queued = message("queued-narrow-visual", {
+    kind: "user",
+    agentId: null,
+    content: "Restore this draft",
+    status: "queued",
+    queuedFor: alpha.id,
+  });
+  const view = (name: string) => (
+    <div className="messages" style={{ width: 280 }}>
+      <MessageItem
+        msg={queued}
+        agents={[alpha]}
+        user={{ name, avatar: "" }}
+        composerHasDraft={() => true}
+        onCancelQueued={() => {}}
+      />
+    </div>
+  );
+  const mounted = render(view("W"));
+  await document.fonts.ready;
+  const row = get(`#msg-${queued.id}`);
+  const header = get(".message-header", row);
+  const author = get(".user-author", row);
+  const badge = get(".queued-badge", row);
+  const time = get(".message-time", row);
+  const remove = page.getByRole("button", { name: "Remove from queue" });
+  const rect = () => ({
+    header: box(header).height,
+    authorWidth: box(author).width,
+    badgeX: box(badge).x,
+    timeX: box(time).x,
+    timeY: box(time).y,
+  });
+  const singleLineHeaderHeight = box(header).height;
+  const style = getComputedStyle(author);
+  const canvas = document.createElement("canvas").getContext("2d")!;
+  canvas.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+  const gaps = 2 * parseFloat(getComputedStyle(header).columnGap);
+  const available = box(header).width - box(badge).width - box(time).width - gaps;
+  const glyphWidth = canvas.measureText("W").width;
+  let count = Math.max(1, Math.floor((available - 8) / glyphWidth));
+  let rest = rect();
+  let spare = 0;
+  for (let attempt = 0; attempt < 12; attempt++) {
+    mounted.rerender(view("W".repeat(count)));
+    rest = rect();
+    spare = box(header).width - box(author).width - box(badge).width - box(time).width - gaps;
+    if (rest.header === singleLineHeaderHeight && spare >= 1 && spare <= 17) break;
+    count = Math.max(1, count + (rest.header !== singleLineHeaderHeight || spare < 1 ? -1 : 1));
+  }
+  expect(spare).toBeGreaterThanOrEqual(1);
+  expect(spare).toBeLessThanOrEqual(17);
+  expect(rest.header).toBe(singleLineHeaderHeight);
+
+  (remove.element() as HTMLElement).focus();
+  await userEvent.keyboard("{Enter}");
+  const confirm = page.getByRole("button", {
+    name: "Cancel queued message and replace composer draft",
+  });
+  await expect.element(confirm).toBeVisible();
+  await expect.poll(() => box(confirm.element()).width).toBe(18);
+  const expanded = rect();
+  expect(expanded.header).toBe(rest.header);
+  expect(expanded.timeY).toBe(rest.timeY);
+  // The 18px slot first consumes the deliberate 1–17px spare width; the
+  // author truncates for the remainder instead of wrapping the timestamp.
+  expect(expanded.timeX).toBeCloseTo(rest.timeX + spare);
+  expect(expanded.badgeX).toBeCloseTo(rest.badgeX - spare);
+  expect(expanded.authorWidth).toBeCloseTo(rest.authorWidth - spare);
+  expect(author.scrollWidth).toBeGreaterThan(author.clientWidth);
+}
+
+async function bashTimeoutMetadata() {
+  const view = (durationMs?: number) => (
+    <TranscriptChoiceScope id="bash-timeout">
+      <EventItem
+        ev={{
+          kind: "tool_use",
+          toolName: "bash",
+          content: "**Bash**\n```bash\nnpm test\n```",
+          timeoutSeconds: 10,
+          durationMs,
+        }}
+      />
+    </TranscriptChoiceScope>
+  );
+  const dom = render(view(1200));
+  await document.fonts.ready;
+  const time = get(".event-time", dom.container);
+  const timeout = get(".event-timeout", dom.container);
+  expect(time.textContent).toBe("1.2s");
+  expect(timeout.textContent).toBe(" / 10s");
+  expect(timeout.getAttribute("title")).toBe("Timeout: 10s");
+  expect(box(timeout).left).toBeGreaterThanOrEqual(box(time).right);
+  expect(centerY(box(timeout))).toBe(centerY(box(time)));
+  expect(getComputedStyle(timeout).fontVariantNumeric).toBe("tabular-nums");
+  expectLegible(time);
+  expectLegible(timeout);
+  expect(dom.container.querySelector(".event-summary-line")).toBeNull();
+  expect(dom.container.querySelector(".event-content pre code")?.textContent?.trim()).toBe(
+    "npm test",
+  );
+
+  dom.rerender(view());
+  expect(dom.container.querySelector(".event-time")).toBeNull();
+  expect(get(".event-timeout", dom.container).textContent).toBe("max 10s");
+  expect(dom.container.querySelector(".event-summary-line")).toBeNull();
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(innerWidth);
+}
+
 function transcriptPalette(): Promise<void> {
   const { container } = render(
     <div className="message-content">
@@ -417,6 +638,136 @@ async function disabledPin() {
   expect(pin).toHaveBeenCalledOnce();
 }
 
+async function sidebarRevealGeometry() {
+  stubHealth();
+  render(
+    <div className="sidebar sidebar-open" style={{ width: 280, height: "100dvh" }}>
+      <Sidebar
+        {...sidebarProps({
+          systemStatus: {
+            osName: "Test OS",
+            osArch: "arm64",
+            cpuModel: "Test CPU",
+            cpuCores: 8,
+            cpuUsage: 25,
+            memUsed: 2 * 1024 ** 3,
+            memTotal: 8 * 1024 ** 3,
+            uptime: 1,
+            hostname: "test",
+          },
+          quota: {
+            refreshing: false,
+            rows: [
+              {
+                provider: "openai-codex",
+                name: "Codex",
+                availability: "available",
+                observedAt: Date.now(),
+                windows: [{ label: "5h", usedPct: 40 }],
+              },
+            ],
+          },
+        })}
+      />
+    </div>,
+  );
+  const sidebar = get(".sidebar");
+  const strip = get(".sidebar-debug-strip");
+  const resources = get(".system-resources");
+  const details = get(".quota-details");
+  const quotaPanel = get(".quota-panel");
+  const debug = page.getByRole("button", { name: "Debug tools", exact: true });
+  const quota = page.getByRole("button", { name: /^Codex/ });
+  const capture = page.getByRole("button", { name: "Capture debug snapshot" });
+  const detailText = page.getByText("40% used", { exact: true });
+  const transitionProperties: string[] = [];
+  const gridTransitionTargets = new Set<Element>();
+  sidebar.addEventListener("transitionrun", (transition) => {
+    transitionProperties.push(transition.propertyName);
+    if (transition.propertyName === "grid-template-rows" && transition.target instanceof Element)
+      gridTransitionTargets.add(transition.target);
+  });
+  const settle = async (...elements: Element[]) => {
+    await nextPaint();
+    await Promise.all(
+      elements.flatMap((element) =>
+        element.getAnimations().map((animation) => animation.finished.catch(() => undefined)),
+      ),
+    );
+  };
+  const expectClosed = (element: HTMLElement) => {
+    expect(box(element).height, element.className).toBe(0);
+    expect(element.getAttribute("aria-hidden")).toBe("true");
+    expect(element.hasAttribute("inert")).toBe(true);
+  };
+  const expectOpen = (element: HTMLElement) => {
+    expect(box(element).height).toBeGreaterThan(0);
+    expect(element.getAttribute("aria-hidden")).toBe("false");
+    expect(element.hasAttribute("inert")).toBe(false);
+  };
+  expectClosed(strip);
+  expectClosed(resources);
+  expectClosed(details);
+  expect(getComputedStyle(quotaPanel).scrollbarGutter).toBe("stable");
+  const quotaWidth = quotaPanel.clientWidth;
+  (debug.element() as HTMLElement).focus();
+  await userEvent.tab();
+  expect(document.activeElement).toBe(get(".search-bar input"));
+
+  await debug.click();
+  await settle(strip, resources);
+  expectOpen(strip);
+  expectOpen(resources);
+  await expect.element(capture).toBeVisible();
+  expect(gridTransitionTargets).toContain(strip);
+  expect(gridTransitionTargets).toContain(resources);
+  await quota.click();
+  await settle(details);
+  expectOpen(details);
+  await expect.element(detailText).toBeVisible();
+  expect(gridTransitionTargets).toContain(details);
+  expectLegible(get(".quota-details-content"));
+  expect(quotaPanel.clientWidth).toBe(quotaWidth);
+  expect(transitionProperties).toContain("grid-template-rows");
+
+  await debug.click();
+  await quota.click();
+  await settle(strip, resources, details);
+  expectClosed(strip);
+  expectClosed(resources);
+  expectClosed(details);
+  await expect.element(capture).not.toBeInTheDocument();
+  expect(getComputedStyle(details).opacity).toBe("0");
+  (debug.element() as HTMLElement).focus();
+  await userEvent.tab();
+  expect(document.activeElement).toBe(get(".search-bar input"));
+  expect(sidebar.scrollWidth).toBeLessThanOrEqual(sidebar.clientWidth);
+  expect(quotaPanel.scrollWidth).toBeLessThanOrEqual(quotaPanel.clientWidth);
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(innerWidth);
+
+  await emulateMotion("reduce");
+  expect(matchMedia("(prefers-reduced-motion: reduce)").matches).toBe(true);
+  transitionProperties.length = 0;
+  gridTransitionTargets.clear();
+  await debug.click();
+  await quota.click();
+  await nextPaint();
+  expectOpen(strip);
+  expectOpen(resources);
+  expectOpen(details);
+  for (const element of [strip, resources, details]) {
+    expect(getComputedStyle(element).transitionDuration).toBe("0s");
+    expect(element.getAnimations()).toHaveLength(0);
+  }
+  await debug.click();
+  await quota.click();
+  expectClosed(strip);
+  expectClosed(resources);
+  expectClosed(details);
+  expect(transitionProperties).toEqual([]);
+  expect(gridTransitionTargets.size).toBe(0);
+}
+
 async function reducedMotion() {
   const retry = "Rate limit reached. Retrying shortly.";
   const thought = "Checked the release notes.";
@@ -489,8 +840,58 @@ const specimens: Specimen[] = [
       theme,
       run: () => quoteAlignment(theme),
     },
+    {
+      surface: "queued draft conflict geometry and focus",
+      width: 1280,
+      theme,
+      run: queuedConflictGeometry,
+    },
+    {
+      surface: "queued draft conflict geometry and focus",
+      width: 390,
+      height: 844,
+      theme,
+      touch: true,
+      run: queuedConflictGeometry,
+    },
+    {
+      surface: "queued narrow draft conflict without header reflow",
+      width: 390,
+      height: 844,
+      theme,
+      touch: true,
+      run: queuedNarrowConflictGeometry,
+    },
+    {
+      surface: "Bash timeout inline metadata",
+      width: 1280,
+      theme,
+      run: bashTimeoutMetadata,
+    },
+    {
+      surface: "Bash timeout inline metadata",
+      width: 390,
+      height: 844,
+      theme,
+      touch: true,
+      run: bashTimeoutMetadata,
+    },
     { surface: "transcript name and text palette", width: 1280, theme, run: transcriptPalette },
     { surface: "active sidebar cue and action", width: 1280, theme, run: activeSidebar },
+    {
+      surface: "sidebar disclosure motion and access",
+      width: 1280,
+      theme,
+      run: sidebarRevealGeometry,
+    },
+    {
+      surface: "sidebar disclosure motion and access",
+      width: 390,
+      height: 844,
+      theme,
+      touch: true,
+      run: sidebarRevealGeometry,
+    },
     { surface: "companion Pin enabled and disabled", width: 1000, theme, run: disabledPin },
   ]),
   {

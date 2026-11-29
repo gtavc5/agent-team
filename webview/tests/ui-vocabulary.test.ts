@@ -79,6 +79,52 @@ it("uses semantic size tokens for Usage text except the responsive KPI figure", 
   }
 });
 
+it("uses zero-size closed reveal tracks and removes their motion on request", () => {
+  const rule = (selector: string, scope = componentRules) =>
+    scope.find((candidate) =>
+      candidate.selectorText
+        .split(",")
+        .map((part) => part.trim())
+        .includes(selector),
+    )?.style;
+  const actions = rule(".queued-badge-actions");
+  expect(actions?.display).toBe("inline-flex");
+  expect(actions?.height).toBe("17px");
+  expect(actions?.width).toBe("");
+  const confirm = rule(".queued-confirm-action");
+  expect(confirm?.width).toBe("0px");
+  expect(confirm?.pointerEvents).toBe("none");
+  expect(confirm?.visibility).toBe("");
+  expect(confirm?.opacity).toBe("");
+  expect(confirm?.overflow).toBe("");
+  expect(confirm?.transition).toContain("width");
+  expect(rule(".queued-badge-confirm .queued-confirm-action")?.width).toBe("18px");
+  expect(rule(".queued-confirm-glyph")?.opacity).toBe("0");
+  expect(rule(".queued-confirm-glyph")?.transition).toContain("opacity");
+
+  expect(rule(".sidebar-disclosure")?.gridTemplateRows).toBe("0fr");
+  expect(rule(".sidebar-disclosure.open")?.gridTemplateRows).toBe("1fr");
+  const body = rule(".sidebar-disclosure-body");
+  expect(body?.minHeight).toBe("0px");
+  expect(body?.overflow).toBe("hidden");
+  expect(
+    componentRules.some(
+      ({ selectorText, style }) =>
+        selectorText.split(",").some((part) => part.trim() === ".quota-panel") &&
+        style.scrollbarGutter === "stable",
+    ),
+  ).toBe(true);
+
+  const reduced = rules.find(
+    (candidate): candidate is CSSMediaRule =>
+      candidate instanceof CSSMediaRule &&
+      candidate.conditionText === "(prefers-reduced-motion: reduce)",
+  );
+  const reducedRules = [...styleRules(reduced!.cssRules)];
+  for (const selector of [".sidebar-disclosure", ".queued-confirm-action", ".queued-confirm-glyph"])
+    expect(rule(selector, reducedRules)?.transition).toBe("none");
+});
+
 it("removes the inner tint only inside already-tinted subagent containers", () => {
   const background = (selector: string) =>
     componentRules

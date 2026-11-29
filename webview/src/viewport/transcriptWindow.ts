@@ -59,6 +59,7 @@ export function transcriptRange(
   offsets: number[],
   height: number,
   anchor?: number,
+  offset = 0,
 ): TranscriptRange {
   const count = offsets.length - 1;
   if (count <= WINDOW_ROWS) return { start: 0, end: count };
@@ -66,8 +67,10 @@ export function transcriptRange(
     const top = offsets[count] - height - 2 * WINDOW_OVERSCAN;
     return { start: Math.max(rowAt(offsets, top), count - WINDOW_ROWS), end: count };
   }
-  const top = offsets[anchor];
-  const start = Math.max(rowAt(offsets, top - 2 * WINDOW_OVERSCAN), anchor - 15);
+  // Reading offsets are row top minus viewport top. An estimate or a resize
+  // can put that point outside the row; keep the anchor mounted either way.
+  const top = Math.min(offsets[anchor + 1], Math.max(offsets[anchor], offsets[anchor] - offset));
+  const start = Math.min(anchor, Math.max(rowAt(offsets, top - 2 * WINDOW_OVERSCAN), anchor - 15));
   return {
     start,
     end: Math.min(start + WINDOW_ROWS, rowAt(offsets, top + height + 2 * WINDOW_OVERSCAN) + 1),

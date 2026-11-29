@@ -431,6 +431,22 @@ function ViewImagePath({
   );
 }
 
+function bashTimeoutSeconds(ev: StreamEvent): number | undefined {
+  if (toolNameOf(ev)?.toLowerCase() !== "bash") return;
+  if (ev.timeoutSeconds !== undefined) {
+    return Number.isFinite(ev.timeoutSeconds) ? ev.timeoutSeconds : undefined;
+  }
+  // Messages persisted before timeoutSeconds carried the limit only in the
+  // old standalone summary. Recognise that exact shape, not arbitrary prose.
+  const firstLine = (ev.content ?? "").split("\n", 1)[0] ?? "";
+  const legacy = /^\*\*Bash\*\* timeout (-?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?)s[ \t]*$/i.exec(
+    firstLine,
+  );
+  if (!legacy) return;
+  const seconds = Number(legacy[1]);
+  return Number.isFinite(seconds) ? seconds : undefined;
+}
+
 export const EventItem = memo(function EventItem({
   ev,
   onLoadDetails,
@@ -458,11 +474,15 @@ export const EventItem = memo(function EventItem({
   const isToolUse = ev.kind === "tool_use";
   const isThinking = ev.kind === "thinking";
   const toolName = isToolUse ? toolNameOf(ev) : null;
-  const summary = isToolUse
+  const timeoutSeconds = isToolUse ? bashTimeoutSeconds(ev) : undefined;
+  const summaryText = isToolUse
     ? toolName === "ViewImage"
       ? viewImagePathOf(ev)
       : toolSummary(ev)
     : "";
+  const legacyTimeoutSummary =
+    timeoutSeconds !== undefined && summaryText === `timeout ${timeoutSeconds}s`;
+  const summary = legacyTimeoutSummary ? "" : summaryText;
   const label = toolName
     ? chipLabelFor(toolName)
     : isThinking
@@ -471,8 +491,9 @@ export const EventItem = memo(function EventItem({
   const chipClass = chipClassFor(toolName, ev.kind);
   const [firstLine, nextLine] = isToolUse && !summary ? ev.content.split("\n", 2) : [];
   const duplicateHeading =
-    firstLine?.trimEnd().toLowerCase() === `**${label.toLowerCase()}**` &&
-    /^(?:| {0,3}(?:`{3,}[^`]*|~{3,}.*))$/.test(nextLine?.trimEnd() ?? "");
+    legacyTimeoutSummary ||
+    (firstLine?.trimEnd().toLowerCase() === `**${label.toLowerCase()}**` &&
+      /^(?:| {0,3}(?:`{3,}[^`]*|~{3,}.*))$/.test(nextLine?.trimEnd() ?? ""));
   const body =
     summary || duplicateHeading
       ? afterFirstLine(ev.content, duplicateHeading ? "" : ev.content)
@@ -529,6 +550,13 @@ export const EventItem = memo(function EventItem({
           {running && ev.startedAt != null && (
             <span className="event-time event-time-live" title="Running for">
               {formatDuration(runningSecs * 1000)}
+            </span>
+          )}
+          {isToolUse && timeoutSeconds !== undefined && (
+            <span className="event-timeout" title={`Timeout: ${timeoutSeconds}s`}>
+              {ev.durationMs != null || (running && ev.startedAt != null)
+                ? ` / ${timeoutSeconds}s`
+                : `max ${timeoutSeconds}s`}
             </span>
           )}
           {hasHiddenBody && (
@@ -831,6 +859,7 @@ function eventFromTraceRow(row: TraceRow): StreamEvent {
     toolResultIsMarkdown: row.toolResultIsMarkdown,
     ...(row.failed && (row.kind === "tool_use" ? { toolResultIsError: true } : { isError: true })),
     durationMs: row.durationMs,
+    timeoutSeconds: row.timeoutSeconds,
     subagent: row.child,
   };
 }
@@ -1384,6 +1413,96 @@ function PendingDeliveryStatus({ label }: { label: string }) {
   );
 }
 
+const noComposerDraft = () => false;
+
+export function canRestoreQueuedDraft(msg: Message): boolean {
+  return (
+    !msg.from && (!msg.forwardRef || !!msg.quote) && !!(msg.content.trim() || msg.images?.length)
+  );
+}
+
+function QueuedBadge({
+  msg,
+  hasDraft,
+  onCancel,
+}: {
+  msg: Message;
+  hasDraft: () => boolean;
+  onCancel?: (message: Message) => void;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  const confirmAction = useRef<HTMLButtonElement>(null);
+  const cancelAction = useRef<HTMLButtonElement>(null);
+  const wasConfirming = useRef(false);
+
+  useEffect(() => {
+    if (msg.steering) setConfirming(false);
+  }, [msg.steering]);
+  useEffect(() => {
+    if (confirming) confirmAction.current?.focus({ preventScroll: true });
+    else if (wasConfirming.current) cancelAction.current?.focus({ preventScroll: true });
+    wasConfirming.current = confirming;
+    if (!confirming) return;
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      setConfirming(false);
+    };
+    document.addEventListener("keydown", escape, true);
+    return () => document.removeEventListener("keydown", escape, true);
+  }, [confirming]);
+
+  const cancellable = onCancel && !msg.steering;
+  const abort = () => setConfirming(false);
+  const request = () => {
+    if (!onCancel) return;
+    if (hasDraft() && canRestoreQueuedDraft(msg)) setConfirming(true);
+    else onCancel(msg);
+  };
+  return (
+    <span
+      className={`queued-badge${cancellable ? " queued-badge-actions" : ""}${confirming ? " queued-badge-confirm" : ""}`}
+      title={msg.steering ? "Sent into the running turn" : undefined}
+    >
+      <span
+        className="queued-label"
+        title={confirming ? "Composer already has a draft" : undefined}
+      >
+        {confirming ? "!" : "queued"}
+      </span>
+      {cancellable && (
+        <>
+          <button
+            ref={confirmAction}
+            className="queued-cancel queued-confirm-action"
+            title="Cancel queued message and replace composer draft"
+            aria-label="Cancel queued message and replace composer draft"
+            aria-hidden={!confirming}
+            tabIndex={confirming ? 0 : -1}
+            onClick={() => {
+              setConfirming(false);
+              onCancel(msg);
+            }}
+          >
+            <span className="queued-confirm-glyph" aria-hidden="true">
+              ✓
+            </span>
+          </button>
+          <button
+            ref={cancelAction}
+            className="queued-cancel"
+            title={confirming ? "Keep queued message and composer draft" : "Remove from queue"}
+            aria-label={confirming ? "Keep queued message and composer draft" : "Remove from queue"}
+            onClick={confirming ? abort : request}
+          >
+            ✕
+          </button>
+        </>
+      )}
+    </span>
+  );
+}
+
 function ReplyAvatar({ agent }: { agent?: AgentInfo }) {
   return agent ? <AgentAvatar agent={agent} size={32} /> : <div className="avatar-user">?</div>;
 }
@@ -1445,6 +1564,7 @@ export const MessageItem = memo(function MessageItem({
   onJumpToMessage,
   onCancelSubagent,
   onCancelQueued,
+  composerHasDraft = noComposerDraft,
   onLoadDetails,
   onOpenWorkspace,
 }: {
@@ -1460,7 +1580,8 @@ export const MessageItem = memo(function MessageItem({
   onQuote?: (msg: Message) => void;
   onJumpToMessage?: (messageId: string) => void;
   onCancelSubagent?: (agentId: string, taskId: string) => void;
-  onCancelQueued?: (messageId: string) => void;
+  onCancelQueued?: (message: Message) => void;
+  composerHasDraft?: () => boolean;
   onLoadDetails?: (messageId: string) => void;
 }) {
   // Only wired while the message is a summary; once details arrive the
@@ -1672,21 +1793,11 @@ export const MessageItem = memo(function MessageItem({
                       </span>
                     )}
                     {msg.status === "queued" && (
-                      <span
-                        className="queued-badge"
-                        title={msg.steering ? "Sent into the running turn" : undefined}
-                      >
-                        queued
-                        {onCancelQueued && !msg.steering && (
-                          <button
-                            className="queued-cancel"
-                            title="Remove from queue"
-                            onClick={() => onCancelQueued(msg.id)}
-                          >
-                            ✕
-                          </button>
-                        )}
-                      </span>
+                      <QueuedBadge
+                        msg={msg}
+                        hasDraft={composerHasDraft}
+                        onCancel={onCancelQueued}
+                      />
                     )}
                     <span className="message-time" title={timeTitle}>
                       {time}

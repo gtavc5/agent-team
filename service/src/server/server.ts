@@ -9,7 +9,10 @@ import { WebSocketServer, WebSocket } from "ws";
 import {
   Workspace,
   WorkspaceCallbacks,
+  isRestorableQueuedMessage,
   type AgentRuntimeInfo,
+  type Message,
+  type MessageQuote,
   type ProjectLink,
   type WorkspaceInfo,
 } from "../workspace/workspace";
@@ -809,8 +812,7 @@ export class Server {
       }
 
       case "send_message": {
-        const quote = msg.quote as
-          { messageId: string; agentId: string | null; content: string } | undefined;
+        const quote = msg.quote as MessageQuote | undefined;
         // send_receipt marks admission (persisted and broadcast into the transcript);
         // any later failure during dispatchPrompt is a delivery error, not a draft rejection.
         let receiptSent = false;
@@ -956,13 +958,31 @@ export class Server {
         );
 
       case "cancel_queued": {
-        if (!workspace || !this.ensureLoaded(workspace)) return;
-        if (workspace.cancelQueued(msg.messageId as string)) {
+        const messageId = msg.messageId as string;
+        const reply = (cancelled: boolean, queued?: Message) => {
+          if (typeof msg.requestId !== "string") return;
+          this.sendJson(ws, {
+            type: "cancel_queued_result",
+            requestId: msg.requestId,
+            workspaceId: msg.workspaceId,
+            messageId,
+            cancelled,
+            ...(cancelled && queued && { message: toWireMessage(queued) }),
+          });
+        };
+        if (!workspace) return reply(false);
+        if (!this.ensureLoaded(workspace)) return reply(false);
+        const queued = workspace.findMessage(messageId);
+        const cancelled = workspace.cancelQueued(messageId);
+        if (cancelled) {
           this.persistWorkspaceNow(workspace.id);
-          this.broadcastMessageRemoved(workspace.id, msg.messageId, workspace.hasQueuedInput);
+          this.broadcastMessageRemoved(workspace.id, messageId, workspace.hasQueuedInput);
           this.flushPendingLeadTools(workspace);
         }
-        return;
+        return reply(
+          cancelled,
+          cancelled && queued && isRestorableQueuedMessage(queued) ? queued : undefined,
+        );
       }
 
       case "debug_rate_limit": {
@@ -1220,7 +1240,7 @@ export class Server {
     content: string,
     target?: string,
     images?: Array<{ name: string; url: string; path: string }>,
-    quote?: { messageId: string; agentId: string | null; content: string },
+    quote?: MessageQuote,
     onAccepted?: () => void,
   ): Promise<void> {
     const workspace = this.workspaces.get(workspaceId);

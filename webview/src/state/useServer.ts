@@ -108,6 +108,8 @@ export interface StreamEvent {
   contentOffset?: number;
   toolUseId?: string;
   isMarkdown?: boolean;
+  // Pi Bash's configured limit, kept separate from elapsed durationMs.
+  timeoutSeconds?: number;
   // A tool_result the tool reported as failed.
   isError?: boolean;
   toolResult?: string;
@@ -156,6 +158,14 @@ export interface MessageOrigin {
   name: string;
   role: "lead" | "worker" | "peer" | "panel";
   projectId?: string;
+}
+
+export interface MessageQuote {
+  messageId: string;
+  agentId: string | null;
+  content: string;
+  workspaceId?: string;
+  from?: MessageOrigin;
 }
 
 // A project's objectives (server: project/objectives.ts).
@@ -276,6 +286,7 @@ export interface Message {
   turnId?: string;
   images?: MessageImage[];
   forwardRef?: ForwardRef;
+  quote?: MessageQuote;
   queuedFor?: string;
   // The delivery status already revealed by the workspace.
   pendingDelivery?: "starting" | "sending";
@@ -484,6 +495,18 @@ function resolveWsUrl(): string {
 
 export type SendOutcome = "not_sent" | "rejected" | "accepted" | "unknown";
 
+export type CancelQueuedOutcome =
+  | { kind: "cancelled"; message?: Message }
+  | { kind: "refused" }
+  | { kind: "unknown"; removed: boolean };
+
+type CancelQueuedWaiter = {
+  workspaceId: string;
+  messageId: string;
+  removed: boolean;
+  finish: (outcome: CancelQueuedOutcome) => void;
+};
+
 function wsTelemetryAction(data: { type: string; force?: unknown }): TelemetryAction | undefined {
   switch (data.type) {
     case "send_message":
@@ -591,9 +614,16 @@ export function useServer() {
   const buildIdRef = useRef<string | null>(null);
   const sendReceiptRef = useRef(false);
   const nextSendRef = useRef(0);
+  const nextCancelRef = useRef(0);
   const sendWaitersRef = useRef(new Map<string, (outcome: SendOutcome) => void>());
+  const cancelWaitersRef = useRef(new Map<string, CancelQueuedWaiter>());
   const failPendingSends = useCallback(() => {
     for (const finish of sendWaitersRef.current.values()) finish("unknown");
+  }, []);
+  const failPendingCancels = useCallback(() => {
+    for (const waiter of cancelWaitersRef.current.values()) {
+      waiter.finish({ kind: "unknown", removed: waiter.removed });
+    }
   }, []);
   const reconnectRef = useRef<ReturnType<typeof setTimeout>>(undefined);
   // Pending liveness probe; cleared by any frame from the server.
@@ -1041,6 +1071,9 @@ export function useServer() {
                       queuedFor: (msg.queuedFor as string | null) ?? undefined,
                     }),
                     ...("steering" in msg && { steering: msg.steering === true || undefined }),
+                    ...("quote" in msg && {
+                      quote: (msg.quote as MessageQuote | null) ?? undefined,
+                    }),
                     ...(m.kind === "user" && { pendingDelivery }),
                     ...(events && { events }),
                     ...(context !== undefined && { context }),
@@ -1132,14 +1165,30 @@ export function useServer() {
           patchAgent(msg.agentId as string, { state: msg.state as RunState });
           break;
 
-        case "message_removed":
+        case "message_removed": {
           flushStreamEvents();
+          for (const waiter of cancelWaitersRef.current.values()) {
+            if (waiter.workspaceId === workspaceId && waiter.messageId === msg.messageId) {
+              waiter.removed = true;
+            }
+          }
           update((w) => ({
             ...w,
             queued: (msg.queued as boolean | undefined) ?? w.queued,
             messages: w.messages.filter((m) => m.id !== msg.messageId),
           }));
           break;
+        }
+
+        case "cancel_queued_result": {
+          const waiter = cancelWaitersRef.current.get(String(msg.requestId));
+          if (!waiter) break;
+          if (msg.cancelled === true) {
+            waiter.finish({ kind: "cancelled", message: msg.message as Message | undefined });
+          } else if (msg.cancelled === false) waiter.finish({ kind: "refused" });
+          else waiter.finish({ kind: "unknown", removed: waiter.removed });
+          break;
+        }
 
         case "search_results":
           setSearchResults({ query: msg.query as string, hits: msg.hits as SearchHit[] });
@@ -1176,8 +1225,10 @@ export function useServer() {
           break;
 
         case "error":
-          if (typeof msg.requestId === "string")
+          if (typeof msg.requestId === "string") {
             sendWaitersRef.current.get(msg.requestId)?.("rejected");
+            cancelWaitersRef.current.get(msg.requestId)?.finish({ kind: "refused" });
+          }
           console.error("[server]", msg.message);
           setLastError(String(msg.message));
           break;
@@ -1221,6 +1272,7 @@ export function useServer() {
     setSnapshotReady(false);
     const ws = new WebSocket(resolveWsUrl());
     failPendingSends();
+    failPendingCancels();
     wsRef.current = ws;
     ws.onopen = () => {
       setConnected(true);
@@ -1233,6 +1285,7 @@ export function useServer() {
       if (wsRef.current !== ws) return;
       configureTelemetry(false);
       failPendingSends();
+      failPendingCancels();
       setConnected(false);
       setRecheckingCodexAuth(false);
       wsRef.current = null;
@@ -1246,7 +1299,7 @@ export function useServer() {
       handleServerMessage(JSON.parse(e.data as string) as Record<string, unknown>);
     };
     return ws;
-  }, [failPendingSends, handleServerMessage, refreshQuota, settleProbe]);
+  }, [failPendingSends, failPendingCancels, handleServerMessage, refreshQuota, settleProbe]);
 
   // Gives `ws` PROBE_TIMEOUT_MS to show it is alive: any frame, or for an
   // attempt still connecting, opening. Otherwise it is replaced by a new
@@ -1381,8 +1434,29 @@ export function useServer() {
         send({ type: "unarchive_workspace", workspaceId }, true),
       setReporting: (workspaceId: string, reports: boolean) =>
         send({ type: "set_reporting", workspaceId, reports }),
-      cancelQueued: (workspaceId: string, messageId: string) =>
-        send({ type: "cancel_queued", workspaceId, messageId }, true),
+      cancelQueued: (workspaceId: string, messageId: string): Promise<CancelQueuedOutcome> => {
+        const requestId = `cancel:${++nextCancelRef.current}`;
+        return new Promise<CancelQueuedOutcome>((resolve) => {
+          const waiter: CancelQueuedWaiter = {
+            workspaceId,
+            messageId,
+            removed: false,
+            finish: (outcome) => {
+              clearTimeout(timer);
+              cancelWaitersRef.current.delete(requestId);
+              resolve(outcome);
+            },
+          };
+          const timer = setTimeout(
+            () => waiter.finish({ kind: "unknown", removed: waiter.removed }),
+            10_000,
+          );
+          cancelWaitersRef.current.set(requestId, waiter);
+          if (!send({ type: "cancel_queued", workspaceId, messageId, requestId }, true)) {
+            waiter.finish({ kind: "unknown", removed: false });
+          }
+        });
+      },
       loadMessageDetails: (workspaceId: string, messageId: string) =>
         send({ type: "load_message_details", workspaceId, messageId }, true),
       abort: (workspaceId: string, agentId?: string) =>
@@ -1525,7 +1599,7 @@ export function useServer() {
         content: string,
         target?: string,
         images?: Array<{ name: string; url: string }>,
-        quote?: { messageId: string; agentId: string | null; content: string },
+        quote?: MessageQuote,
         source?: "composer",
       ): Promise<SendOutcome> => {
         if (probeRef.current) await new Promise<void>((r) => probeWaitersRef.current.push(r));

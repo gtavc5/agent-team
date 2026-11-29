@@ -9,6 +9,7 @@ import { FileOpenContext } from "../../src/chat/fileRef";
 import { buildFrames, DEMO_WS_ID, frameDelay, LAYOUT_TURN_ID } from "../../src/dev/replayFixture";
 import { applyEventsToMessage, withoutLiveTiming } from "../../src/state/stream";
 import type { Message, StreamEvent, Workspace } from "../../src/state/useServer";
+import { WINDOW_OVERSCAN } from "../../src/viewport/transcriptWindow";
 import { FakeSocket, initFrame } from "../fakeSocket";
 import {
   box,
@@ -282,6 +283,101 @@ it.each([
   },
 );
 
+it.each([
+  { width: 1280, theme: "light" },
+  { width: 390, theme: "dark" },
+])(
+  "scrolls past both ends of a windowed tall reply without a jump ($width)",
+  async ({ width, theme }) => {
+    const { scroll, sock, historyPage } = await boot(width, theme, [chat, other]);
+    scroll.style.overflowAnchor = "none";
+    const tall = prompt(45, { content: "Tall reply text. ".repeat(1800) });
+    const messages = Array.from({ length: 90 }, (_, i) =>
+      i === 45 ? tall : i === 89 ? quote(i, tall.id) : prompt(i),
+    );
+    historyPage(chat.id, messages, { hasMore: true });
+    await bottom(scroll);
+    scrollTo(scroll, 0);
+    expect(sock.frames()).toContainEqual(
+      expect.objectContaining({ type: "load_messages", before: messages[0].timestamp }),
+    );
+    scrollTo(scroll, scroll.scrollHeight);
+    await bottom(scroll);
+    expect(row(tall.id)).toBeNull();
+    fireEvent.click(get("#msg-m89 .forward-ref"));
+    await nextPaint();
+    const reply = () => row(tall.id);
+    const bottomOffset = () => box(reply()).bottom - box(scroll).top;
+    expect(reply()).not.toBeNull();
+    expect(box(reply()).height).toBeGreaterThan(scroll.clientHeight + 2 * WINDOW_OVERSCAN);
+    expect(rowOffset(scroll, reply())).toBeLessThan(0);
+    expect(bottomOffset()).toBeGreaterThan(scroll.clientHeight);
+    expect(row("m46")).toBeNull();
+
+    // Leave a sliver of the tall row visible, so the viewport top is not in the spacer.
+    scrollTo(scroll, scroll.scrollTop + bottomOffset() - 60);
+    await nextPaint();
+    expect(
+      row("m46"),
+      "the row below the tall reply must replace the bottom spacer",
+    ).not.toBeNull();
+    expectVisibleRow(scroll, "m46");
+    expect(bottomOffset()).toBeCloseTo(60, 0);
+    expect(row("m44")).toBeNull();
+
+    const older = Array.from({ length: 50 }, (_, i) => prompt(i - 50));
+    historyPage(chat.id, older, { before: messages[0].timestamp, hasMore: false });
+    await nextPaint();
+    expect(Number(get(".messages-content").dataset.loadedMessages)).toBe(140);
+    expect(bottomOffset()).toBeCloseTo(60, 0);
+    expectVisibleRow(scroll, "m46");
+
+    await chooseWorkspace(other.name);
+    historyPage(other.id, [prompt(99)], { hasMore: false });
+    await chooseWorkspace(chat.name);
+    historyPage(chat.id, messages, { hasMore: true });
+    await page.viewport(width, 960);
+    await nextPaint();
+    expect(bottomOffset()).toBeCloseTo(60, 0);
+    expectVisibleRow(scroll, "m46");
+    if (width === 390) {
+      await page.viewport(1280, 960);
+      await nextPaint();
+      expect(
+        bottomOffset(),
+        "a narrower row's saved offset must not skip past its end",
+      ).toBeCloseTo(0, 0);
+      expectVisibleRow(scroll, "m46");
+    }
+
+    scrollTo(scroll, scroll.scrollTop + rowOffset(scroll, reply()) - 100);
+    await nextPaint();
+    expect(row("m44"), "the row above the tall reply must replace the top spacer").not.toBeNull();
+    expect(box(row("m44")).bottom).toBeGreaterThan(box(scroll).top);
+    expect(rowOffset(scroll, reply())).toBeCloseTo(100, 0);
+
+    // A scrollbar drag can also land with the whole viewport inside the spacer.
+    const landing = scroll.scrollHeight - scroll.clientHeight - 500;
+    expect(landing - scroll.scrollTop).toBeGreaterThan(
+      box("[data-window-last]").bottom - box(scroll).top,
+    );
+    const expectCovered = () => {
+      expect(box("[data-window-first]").top).toBeLessThanOrEqual(box(scroll).top);
+      expect(box("[data-window-last]").bottom).toBeGreaterThanOrEqual(box(scroll).bottom);
+      expect(scroll.querySelectorAll("[data-transcript-row]").length).toBeLessThanOrEqual(45);
+    };
+    scrollTo(scroll, landing);
+    await nextPaint();
+    expectCovered();
+    expect(500 - scroll.scrollTop).toBeLessThanOrEqual(
+      box("[data-window-first]").top - box(scroll).bottom,
+    );
+    scrollTo(scroll, 500);
+    await nextPaint();
+    expectCovered();
+  },
+);
+
 it("retries the cursor for a missing reader anchor after reconnect without following the new tail", async () => {
   const { scroll, sock, historyPage } = await boot(1280, "light");
   scroll.style.overflowAnchor = "none";
@@ -420,7 +516,7 @@ it("anchors the first visible row when an older page crosses the window threshol
 });
 
 it("keeps an expansion and a quoted reference scoped to the owning workspace", async () => {
-  const { sock, historyPage } = await boot(1280, "light", [chat, other]);
+  const { historyPage } = await boot(1280, "light", [chat, other]);
   const trace = (content: string): StreamEvent[] => [{ kind: "thinking", content }];
   historyPage(chat.id, [prompt(1, { events: trace("Reasoning in the reader room") })]);
   fireEvent.click(get("#msg-m1 .trace-header-toggle"));
@@ -433,13 +529,12 @@ it("keeps an expansion and a quoted reference scoped to the owning workspace", a
   const toggle = get("#msg-m1 .trace-header-toggle");
   expect(toggle.getAttribute("aria-expanded")).toBe("false");
   expect(row("m1").textContent).not.toContain("Reasoning in the reader room");
-  const preview = get("div.quote-bar-content");
-  expect(preview.textContent).toContain("Reply 1");
-  const sent = sock.frames().length;
-  fireEvent.click(preview);
-  expect(sock.frames()).toHaveLength(sent);
+  expect(document.querySelector(".quote-bar-content")).toBeNull();
   await page.elementLocator(toggle).click();
   expect(row("m1").textContent).toContain("Other room reasoning");
+
+  await chooseWorkspace(chat.name);
+  expect(get("button.quote-bar-content")).not.toBeNull();
 });
 
 it("lets the reader cancel a pending quote seek and focus the actual search result instead", async () => {

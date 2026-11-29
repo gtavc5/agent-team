@@ -19,7 +19,7 @@ import {
 
 const EMPTY_MESSAGES: Message[] = [];
 
-type Request = { workspaceId: string; id?: string; held?: string[] };
+type Request = { workspaceId: string; id?: string; offset?: number; held: string[] };
 export interface WindowRestore {
   workspaceId: string;
   position: ReadingPosition;
@@ -62,7 +62,7 @@ export function useTranscriptWindow({
   workspaceId: string | undefined;
   messages: Message[] | undefined;
   getReadingPosition: (workspaceId: string) => ReadingPosition | undefined;
-  prependAnchor: string | undefined;
+  prependAnchor: Extract<ReadingPosition, { following: false }> | undefined;
   jumpId: string | undefined;
   scroller: RefObject<HTMLDivElement | null>;
 }) {
@@ -84,18 +84,21 @@ export function useTranscriptWindow({
     [messages, box.width, request],
   );
   const current = request?.workspaceId === workspaceId ? request : null;
-  const id =
-    current && (current.id === undefined || geometry.indexById.has(current.id))
-      ? current.id
-      : saved?.following === false
-        ? saved.id
-        : undefined;
+  const anchor =
+    jumpId && geometry.indexById.has(jumpId)
+      ? { id: jumpId, offset: 0 }
+      : prependAnchor?.id && geometry.indexById.has(prependAnchor.id)
+        ? prependAnchor
+        : current && (current.id === undefined || geometry.indexById.has(current.id))
+          ? current
+          : saved?.following === false
+            ? saved
+            : undefined;
   const range = transcriptRange(
     geometry.offsets,
     box.height,
-    geometry.indexById.get(jumpId ?? "") ??
-      geometry.indexById.get(prependAnchor ?? "") ??
-      geometry.indexById.get(id ?? ""),
+    geometry.indexById.get(anchor?.id ?? ""),
+    anchor?.offset,
   );
   const held = current?.held;
   const indices = useMemo(() => {
@@ -115,10 +118,14 @@ export function useTranscriptWindow({
   }, [geometry.ids, indices, messages]);
 
   const moveTo = useCallback(
-    (el: HTMLElement, id: string | undefined, position: ReadingPosition, backfill: boolean) => {
+    (el: HTMLElement, position: ReadingPosition, backfill = false) => {
       if (!workspaceId) return;
       pendingRestore.current = { workspaceId, position, backfill };
-      setRequest({ workspaceId, id, held: heldRows(el) });
+      setRequest({
+        workspaceId,
+        held: heldRows(el),
+        ...(!position.following && { id: position.id, offset: position.offset }),
+      });
     },
     [workspaceId],
   );
@@ -133,12 +140,10 @@ export function useTranscriptWindow({
       const previous = observedBox.current;
       if (width > 0 && height > 0 && (previous.width !== width || previous.height !== height)) {
         observedBox.current = { width, height };
-        if (previous.width !== width && workspaceId && messages.length > WINDOW_ROWS) {
-          // Row reflow and spacer re-estimation are separate layout changes.
-          // Carry the latest scroll anchor (which need not have caused a render)
-          // into the window and spacer commit at the new width.
-          const position = getReadingPosition(workspaceId) ?? { following: true };
-          moveTo(host, position.following ? undefined : position.id, position, false);
+        if (workspaceId && messages.length > WINDOW_ROWS) {
+          // A size change can reflow rows or move either end of the window.
+          // Carry the latest reading position into the spacer commit.
+          moveTo(host, getReadingPosition(workspaceId) ?? { following: true });
         }
         setBox({ width, height });
       }
@@ -168,17 +173,19 @@ export function useTranscriptWindow({
     const nearEnd = end < messages.length && view.bottom > lastBottom - WINDOW_OVERSCAN / 2;
     if (!nearStart && !nearEnd) return false;
     if (following) {
-      moveTo(el, undefined, { following: true }, false);
+      moveTo(el, { following: true });
       return true;
     }
     let position = rememberReadingPosition(el, false);
-    // A scrollbar drag or a large wheel delta can land inside a spacer.
-    // Turn the virtual offset back into an actual row anchor on the commit.
-    if ((view.top < firstTop && start > 0) || (view.top >= lastBottom && end < messages.length)) {
-      const virtualTop =
-        view.top < firstTop
-          ? geometry.offsets[start] + view.top - firstTop
-          : geometry.offsets[end] + view.top - lastBottom;
+    // Keep a visible row when scrolling up across the leading edge. If
+    // there's no window row in view, resolve the landing against the spacer
+    // that was actually on screen, before the next commit re-estimates it.
+    const aboveWindow = start > 0 && view.bottom <= firstTop;
+    const belowWindow = end < messages.length && view.top >= lastBottom;
+    if (aboveWindow || belowWindow) {
+      const virtualTop = aboveWindow
+        ? geometry.offsets[start] + view.top - firstTop
+        : geometry.offsets[end] + view.top - lastBottom;
       const index = rowAt(geometry.offsets, virtualTop);
       position = {
         following: false,
@@ -190,9 +197,12 @@ export function useTranscriptWindow({
     if (position.following || !position.id) return false;
     const anchor = geometry.indexById.get(position.id);
     if (anchor === undefined) return false;
-    const next = transcriptRange(geometry.offsets, box.height, anchor);
+    // A mounted row can resize without a render. Compare against the same
+    // measurements the next commit will use, not its old estimated height.
+    const { offsets } = transcriptGeometry(messages, box.width, measured.current);
+    const next = transcriptRange(offsets, box.height, anchor, position.offset);
     if (start === next.start && end === next.end) return false;
-    moveTo(el, position.id, position, true);
+    moveTo(el, position, true);
     return true;
   }
 
@@ -258,35 +268,14 @@ export function useTranscriptWindow({
     document.getElementById(move.id)?.focus();
   }, [geometry, range.start, range.end, workspaceId]);
 
-  const preserve = useCallback(
-    (el: HTMLElement, position: ReadingPosition) => {
-      if (!position.following && position.id) moveTo(el, position.id, position, false);
-    },
-    [moveTo],
-  );
-
-  const setTarget = useCallback(
-    (el: HTMLElement, id: string | undefined) => {
-      if (id === undefined) moveTo(el, undefined, { following: true }, false);
-      else if (workspaceId) {
-        // A quote can arrive in the same prepend that queued restoration of
-        // the old reading anchor. The requested destination takes precedence.
-        pendingRestore.current = null;
-        setRequest({ workspaceId, id, held: heldRows(el) });
-      }
-    },
-    [moveTo, workspaceId],
-  );
-
   return {
     content,
     geometry,
     indices,
     range,
     pendingRestore,
-    preserve,
+    moveTo,
     track,
-    setTarget,
     tabAcrossWindow,
   };
 }

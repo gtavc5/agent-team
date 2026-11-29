@@ -1,7 +1,12 @@
 // @vitest-environment node
 import { expect, it } from "vitest";
 import type { Message } from "../src/state/useServer";
-import { rowAt, transcriptGeometry } from "../src/viewport/transcriptWindow";
+import {
+  rowAt,
+  transcriptGeometry,
+  transcriptRange,
+  WINDOW_ROWS,
+} from "../src/viewport/transcriptWindow";
 
 it("chooses the next row at its exact boundary and clamps outside the transcript", () => {
   const offsets = [0, 40, 110, 160];
@@ -9,6 +14,16 @@ it("chooses the next row at its exact boundary and clamps outside the transcript
     0, 0, 0, 1, 1, 2, 2, 2,
   ]);
   expect(rowAt([0], 100)).toBe(0);
+});
+
+it("changes both ends of the range with the viewport's position inside a tall anchor", () => {
+  const offsets = Array.from({ length: 101 }, (_, i) => i * 20 + (i > 50 ? 2000 : 0));
+  expect(transcriptRange(offsets, 500, 50, -40)).toEqual({ start: 35, end: 51 });
+  expect(transcriptRange(offsets, 500, 50, -1990)).toEqual({ start: 50, end: 50 + WINDOW_ROWS });
+  expect(transcriptRange(offsets, 500, 50, -4000)).toEqual(
+    transcriptRange(offsets, 500, 50, -2020),
+  );
+  expect(transcriptRange(offsets, 500, 50, 500)).toEqual(transcriptRange(offsets, 500, 50));
 });
 
 it("uses measured height only for the same row revision at the same width", () => {
