@@ -94,12 +94,20 @@ function DiagramCodeBlock({
   const slot = useContext(DiagramSlot);
   const view = useDiagramPreview(language, diagramSource(children), slot, offset);
   return (
-    <div className="code-block code-block--diagram">
-      <DiagramPreview {...view} copy={<CopyButton text={() => copyCode(pre.current)} />} />
-      <pre {...rest} ref={pre} hidden={!!(view.display || view.box)}>
-        {children}
-      </pre>
-    </div>
+    <>
+      <div className="code-block code-block--diagram">
+        <DiagramPreview {...view} copy={<CopyButton text={() => copyCode(pre.current)} />} />
+        <pre {...rest} ref={pre} hidden={!!(view.display || view.box)}>
+          {children}
+        </pre>
+      </div>
+      {/* Keep the error outside the frame that bounds the sticky actions. */}
+      {view.error && (
+        <p className="diagram-preview-error" role="alert">
+          Diagram preview failed: {view.error}
+        </p>
+      )}
+    </>
   );
 }
 

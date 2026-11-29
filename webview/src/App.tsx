@@ -1992,6 +1992,21 @@ export function App() {
     onWidth: setFilesWidth,
   };
 
+  const toasts = (notice || lastError) && (
+    <div className="toasts">
+      {notice && (
+        <div className="info-toast" role="status" onClick={() => setNotice(null)} title="Dismiss">
+          {notice}
+        </div>
+      )}
+      {lastError && (
+        <div className="error-toast" onClick={clearError} title="Dismiss">
+          ⚠ {lastError}
+        </div>
+      )}
+    </div>
+  );
+
   return (
     <SessionLinkContext.Provider value={sessionLinks}>
       <div
@@ -2000,16 +2015,7 @@ export function App() {
         onClickCapture={recordTelemetryEvent}
         onFocusCapture={recordTelemetryEvent}
       >
-        {notice && (
-          <div className="info-toast" role="status" onClick={() => setNotice(null)} title="Dismiss">
-            {notice}
-          </div>
-        )}
-        {lastError && (
-          <div className="error-toast" onClick={clearError} title="Dismiss">
-            ⚠ {lastError}
-          </div>
-        )}
+        {!activeWs && toasts}
         {otherDialog && (
           <div className="ui-dialog-alert" role="alert">
             <span>
@@ -2313,21 +2319,24 @@ export function App() {
               </div>
 
               <div className="input-area">
-                {shouldShowJumpToLatest({
-                  following,
-                  messagesLoaded: activeWs.messagesLoaded,
-                  messageCount: activeWs.messages.length,
-                  latestVisible,
-                }) && (
-                  <button
-                    type="button"
-                    className="jump-latest"
-                    {...telemetryTarget("chat.jump_latest")}
-                    onClick={jumpToLatest}
-                  >
-                    Jump to latest ↓
-                  </button>
-                )}
+                <div className="composer-overlays">
+                  {toasts}
+                  {shouldShowJumpToLatest({
+                    following,
+                    messagesLoaded: activeWs.messagesLoaded,
+                    messageCount: activeWs.messages.length,
+                    latestVisible,
+                  }) && (
+                    <button
+                      type="button"
+                      className="jump-latest"
+                      {...telemetryTarget("chat.jump_latest")}
+                      onClick={jumpToLatest}
+                    >
+                      Jump to latest ↓
+                    </button>
+                  )}
+                </div>
                 {quotedMsg &&
                   (() => {
                     const canJump = quotedMsg.wsId === activeWs.id;

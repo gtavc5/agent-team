@@ -65,9 +65,9 @@ it("dispatches DOT to Graphviz and leaves malformed source readable on failure",
   const bad = "digraph { a -> }";
   const view = render(fence(bad, "DOT"));
   click(view, "Preview diagram");
-  expect((await view.findByRole("alert")).textContent).toBe(
-    "Diagram preview failed: Syntax error on line 2",
-  );
+  const alert = await view.findByRole("alert");
+  expect(alert.previousElementSibling).toBe(pre(view).closest(".code-block"));
+  expect(alert.textContent).toBe("Diagram preview failed: Syntax error on line 2");
   expect(renderDiagram).toHaveBeenCalledExactlyOnceWith(bad, "graphviz", "light");
   expect(pre(view).hidden).toBe(false);
   expect(pre(view).textContent).toBe(`${bad}\n`);

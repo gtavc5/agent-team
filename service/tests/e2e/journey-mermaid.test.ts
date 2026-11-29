@@ -78,7 +78,10 @@ it("keeps diagrams off the initial chat path and renders ELK and parser diagrams
         { times: 1 },
       );
       await blocks.first().getByRole("button", { name: "Preview diagram" }).click();
-      await blocks.first().getByRole("alert").filter({ hasText: "ELK worker error" }).waitFor();
+      await page
+        .locator("#msg-examples .code-block + [role=alert]")
+        .filter({ hasText: "ELK worker error" })
+        .waitFor();
       await blocks.first().getByRole("button", { name: "Show code" }).click();
       const count = () => page.evaluate(() => performance.getEntriesByName("elk-layout").length);
       for (const [i, [, label]] of diagrams.entries()) {

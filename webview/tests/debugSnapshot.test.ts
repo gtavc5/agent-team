@@ -27,6 +27,12 @@ it("retains the active turn past trailing messages and bounds the captured histo
   expect(snapshot.html).toContain('id="live"');
   expect(snapshot.html).toContain("Latest queue entry");
   expect(snapshot.html).not.toMatch(/OLD_TRANSCRIPT|OLDER_QUEUE_ENTRY/);
+  const old = document.querySelector("#old")!;
+  vi.spyOn(old.parentElement!, "getBoundingClientRect").mockReturnValue(
+    new DOMRect(0, 100, 400, 300),
+  );
+  vi.spyOn(old, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 80, 400, 40));
+  expect(collectSnapshot().html).toMatch(/OLD_TRANSCRIPT[\s\S]*id="live"[\s\S]*Latest queue entry/);
   expect(document.querySelector("#old")).not.toBeNull();
 });
 

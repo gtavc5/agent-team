@@ -165,11 +165,6 @@ export function DiagramPreview({
           }
         />
       )}
-      {error && (
-        <p className="diagram-preview-error" role="alert">
-          Diagram preview failed: {error}
-        </p>
-      )}
       {display && (
         <div
           className={`diagram-preview diagram-preview--${language}`}

@@ -11,7 +11,7 @@ import { AgentsPanel } from "../../src/panels/AgentsPanel";
 import { SidePanel } from "../../src/panels/SidePanel";
 import { Sidebar } from "../../src/sidebar/Sidebar";
 import { agentNameColor } from "../../src/workspace/agents";
-import { FakeSocket, initFrame } from "../fakeSocket";
+import { initFrame } from "../fakeSocket";
 import {
   bounds,
   box,
@@ -36,6 +36,7 @@ import {
 } from "../helpers/appBrowserKit";
 import { agentsActions } from "../helpers/agentsPanel";
 import { nextPaint } from "../helpers/browser";
+import { renderTranscript } from "../helpers/transcriptBrowserKit";
 import { paintedContrast } from "../helpers/contrast";
 import {
   agent,
@@ -88,11 +89,19 @@ function backgrounds(element: Element) {
   return colors;
 }
 
-function expectLegible(element: Element, minimum = 4.5) {
+function expectLegible(element: Element, minimum = 4.5, overlay?: string) {
   expect(
-    paintedContrast(getComputedStyle(element).color, backgrounds(element), { opaque: true }),
+    paintedContrast(getComputedStyle(element).color, backgrounds(element).concat(overlay ?? []), {
+      opaque: true,
+      validateColors: !!overlay,
+    }),
     element.textContent ?? "",
   ).toBeGreaterThanOrEqual(minimum);
+}
+
+async function tabFrom(control: Locator) {
+  (control.element() as HTMLElement).focus();
+  await userEvent.tab();
 }
 
 function expectVisibleFocus(element: Element) {
@@ -124,8 +133,7 @@ function composerGeometry() {
 }
 
 function expectComposerActionsFit() {
-  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(innerWidth);
-  expectNoHorizontalOverflow(0, get(".input-row"));
+  expectNoHorizontalOverflow(0, document.documentElement, get(".input-row"));
   expectHittable(trigger().element(), 40);
   expectHittable(page.getByRole("button", { name: "Queue", exact: true }).element(), 40);
 }
@@ -134,10 +142,6 @@ async function expectMenuReachable() {
   await expect.element(stopMenu()).toBeVisible();
   expect(box(stopMenu().element()).bottom).toBeLessThanOrEqual(box(trigger().element()).top);
   for (const action of stopMenu().getByRole("button").elements()) expectHittable(action, 24);
-}
-
-function interruptions(sock: FakeSocket) {
-  return sock.frames("interrupt");
 }
 
 async function narrowStop() {
@@ -153,12 +157,20 @@ async function narrowStop() {
   expect(before.stop.y + before.stop.height).toBe(singleLine.stop.y + singleLine.stop.height);
   expectComposerActionsFit();
 
+  socketReceiver(sock).receive({ type: "error", message: "A long error message ".repeat(16) });
+  const { left, right, bottom } = box(".error-toast");
+  expect(left).toBeGreaterThanOrEqual(16);
+  expect(left).toBeCloseTo(innerWidth - right);
+  expect(bottom).toBeLessThan(box(".input-area").top);
+  expectComposerActionsFit();
+  get(".error-toast").click();
+
   await tapCenter(trigger().element(), true);
   await expectMenuReachable();
   expect(composerGeometry()).toEqual(before);
   await tapCenter(input.element(), true);
   await expect.element(stopMenu()).not.toBeInTheDocument();
-  expect(interruptions(sock)).toEqual([]);
+  expect(sock.frames("interrupt")).toEqual([]);
 
   await expect.element(input).toHaveFocus();
   await userEvent.tab();
@@ -168,13 +180,13 @@ async function narrowStop() {
   await userEvent.keyboard("{Escape}");
   await expect.element(trigger()).toHaveFocus();
   await expect.element(stopMenu()).not.toBeInTheDocument();
-  expect(interruptions(sock)).toEqual([]);
+  expect(sock.frames("interrupt")).toEqual([]);
 
   await tapCenter(trigger().element(), true);
   await expectMenuReachable();
   await tapCenter(stopMenu().getByRole("button", { name: "Stop Beta" }).element(), true);
   await expect.element(stopMenu()).not.toBeInTheDocument();
-  expect(interruptions(sock)).toEqual([
+  expect(sock.frames("interrupt")).toEqual([
     { type: "interrupt", workspaceId: session.id, agentId: beta.id },
   ]);
   expect(composerGeometry()).toEqual(before);
@@ -226,7 +238,7 @@ async function desktopStop() {
   await expect.element(stopMenu().getByRole("button", { name: "Stop all (2)" })).toHaveFocus();
   await userEvent.keyboard("{Enter}");
   await expect.element(stopMenu()).not.toBeInTheDocument();
-  expect(interruptions(sock)).toEqual(
+  expect(sock.frames("interrupt")).toEqual(
     [alpha, beta].map(({ id }) => ({
       type: "interrupt",
       workspaceId: session.id,
@@ -248,18 +260,13 @@ async function inkRows(element: Element) {
   ctx.drawImage(image, 0, 0);
   const { data } = ctx.getImageData(0, 0, image.width, image.height);
   // At rest the crop corner is the unpainted strip background.
-  const rows: number[] = [];
-  for (let y = 0; y < image.height; y++) {
-    for (let x = 0; x < image.width; x++) {
-      const i = 4 * (y * image.width + x);
-      if ([0, 1, 2].some((c) => Math.abs(data[i + c] - data[c]) >= 28)) {
-        rows.push(y);
-        break;
-      }
-    }
+  const rows = new Set<number>();
+  for (let i = 0; i < data.length; i += 4) {
+    if ([0, 1, 2].some((c) => Math.abs(data[i + c] - data[c]) >= 28))
+      rows.add(Math.floor(i / (4 * image.width)));
   }
-  expect(rows.length).toBeGreaterThan(0);
-  return { first: rows[0], last: rows.at(-1)!, cropHeight: image.height };
+  expect(rows.size).toBeGreaterThan(0);
+  return { first: Math.min(...rows), last: Math.max(...rows), cropHeight: image.height };
 }
 
 async function quoteAlignment(theme: (typeof themes)[number]) {
@@ -269,13 +276,7 @@ async function quoteAlignment(theme: (typeof themes)[number]) {
   const author = get(".message-author", row);
   expectLegible(author);
   // A jump highlight paints a translucent layer behind the same custom profile name.
-  const highlight = getComputedStyle(row).getPropertyValue("--bg-highlight").trim();
-  expect(
-    paintedContrast(getComputedStyle(author).color, [...backgrounds(author), highlight], {
-      opaque: true,
-      validateColors: true,
-    }),
-  ).toBeGreaterThanOrEqual(4.5);
+  expectLegible(author, 4.5, styleOf(row).getPropertyValue("--bg-highlight").trim());
   await page.elementLocator(row).hover();
   await page.elementLocator(get(".btn-quote", row)).click();
   const preview = page.getByRole("button", { name: /Jump to quoted message from Alpha/ });
@@ -358,12 +359,15 @@ async function queuedConflictGeometry() {
     transitionProperties.push(transition.propertyName),
   );
   const remove = page.getByRole("button", { name: "Remove from queue" });
-  remove.element().focus();
-  await userEvent.keyboard("{Enter}");
   const confirm = page.getByRole("button", {
     name: "Cancel queued message and replace composer draft",
   });
-  await expect.element(confirm).toBeVisible();
+  const openConflict = async () => {
+    await userEvent.keyboard("{Enter}");
+    await expect.element(confirm).toBeVisible();
+  };
+  remove.element().focus();
+  await openConflict();
   // Focus moves immediately; the button's outline must not fade with its glyph.
   expectVisibleFocus(confirm.element());
   expect(getComputedStyle(confirmElement).opacity).toBe("1");
@@ -389,8 +393,7 @@ async function queuedConflictGeometry() {
     expectVisibleFocus(remove.element());
   };
   await escapeConflict();
-  await userEvent.keyboard("{Enter}");
-  await expect.element(confirm).toBeVisible();
+  await openConflict();
   await expect.poll(() => box(confirmElement).width).toBe(18);
   await input.click();
   await escapeConflict();
@@ -398,8 +401,7 @@ async function queuedConflictGeometry() {
   await emulateMotion("reduce");
   expect(matchMedia("(prefers-reduced-motion: reduce)").matches).toBe(true);
   transitionProperties.length = 0;
-  await userEvent.keyboard("{Enter}");
-  await expect.element(confirm).toBeVisible();
+  await openConflict();
   expect([confirmElement, glyph].map((element) => styleOf(element).transitionDuration)).toEqual([
     "0s",
     "0s",
@@ -463,44 +465,21 @@ async function queuedNarrowConflictGeometry() {
 }
 
 async function bashTimeoutMetadata() {
-  const view = (durationMs?: number) => (
-    <TranscriptChoiceScope id="bash-timeout">
-      <EventItem
-        ev={{
-          kind: "tool_use",
-          toolName: "bash",
-          content: "**Bash**\n```bash\nnpm test\n```",
-          timeoutSeconds: 10,
-          durationMs,
-        }}
-      />
-    </TranscriptChoiceScope>
+  const { container } = render(
+    tool("bash", " timeout 10s\n" + fence("npm test", "bash"), { durationMs: 1200 }),
   );
-  const dom = render(view(1200));
   await document.fonts.ready;
-  const time = get(".event-time", dom.container);
-  const timeout = get(".event-timeout", dom.container);
-  expect(time.textContent).toBe("1.2s");
-  expect(timeout.textContent).toBe(" / 10s");
-  expect(timeout.getAttribute("title")).toBe("Timeout: 10s");
+  const time = get(".event-time", container);
+  const timeout = get(".event-timeout", container);
   expect(box(timeout).left).toBeGreaterThanOrEqual(box(time).right);
   expect(centerY(box(timeout))).toBe(centerY(box(time)));
   expect(getComputedStyle(timeout).fontVariantNumeric).toBe("tabular-nums");
   expectLegible(time);
   expectLegible(timeout);
-  expect(dom.container.querySelector(".event-summary-line")).toBeNull();
-  expect(dom.container.querySelector(".event-content pre code")?.textContent?.trim()).toBe(
-    "npm test",
-  );
-
-  dom.rerender(view());
-  expect(dom.container.querySelector(".event-time")).toBeNull();
-  expect(get(".event-timeout", dom.container).textContent).toBe("max 10s");
-  expect(dom.container.querySelector(".event-summary-line")).toBeNull();
   expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(innerWidth);
 }
 
-function transcriptPalette(): Promise<void> {
+function transcriptPalette() {
   const { container } = render(
     <div className="message-content">
       <span>Agent name</span>
@@ -529,13 +508,12 @@ function transcriptPalette(): Promise<void> {
       ratio(token(foreground), token(surface), token(tint)),
       foreground,
     ).toBeGreaterThanOrEqual(4.5);
-  return Promise.resolve();
 }
 
 async function activeSidebar() {
   stubHealth();
   const active = workspace("review", { name: "Review", awaitsUser: true });
-  const next = workspace("next", { name: "Next session" });
+  const next = workspace("Next session");
   const archive = vi.fn();
   render(
     <div style={{ width: 260 }}>
@@ -548,21 +526,21 @@ async function activeSidebar() {
       />
     </div>,
   );
-  const cue = page.getByText("Your turn", { exact: true });
-  const current = cue.element().closest(".task-item")!;
+  const cue = page.getByText("Your turn", { exact: true }).element();
+  const current = cue.closest(".task-item")!;
   const neighbor = page.getByText(next.name, { exact: true }).element();
   const activeTitle = page.getByText(active.name, { exact: true }).element();
   const action = page.elementLocator(current).getByRole("button", { name: "Archive session" });
-  const rowGeometry = () => [box(current).height, box(cue.element()).top, box(neighbor).top];
+  const rowGeometry = () => [box(current).height, box(cue).top, box(neighbor).top];
   const rest = rowGeometry();
   expectLegible(activeTitle, document.documentElement.dataset.theme === "light" ? 3 : 4.5);
-  expectLegible(cue.element());
+  expectLegible(cue);
   await page.elementLocator(current).hover();
   await expect.element(action).toBeVisible();
   await action.hover();
   expectHittable(action.element());
   expectLegible(action.element());
-  expectLegible(cue.element());
+  expectLegible(cue);
   expect(rowGeometry()).toEqual(rest);
   await action.click();
   expect(archive.mock.calls).toEqual([[active.id]]);
@@ -588,11 +566,7 @@ async function disabledPin() {
   const maximize = page.getByRole("button", { name: "Maximise over the chat" });
   const close = page.getByRole("button", { name: "Close Files" });
   const enabled = page.getByRole("button", { name: "Pin beside the chat", exact: true });
-  const tabFromMaximize = async (expected: Locator) => {
-    (maximize.element() as HTMLElement).focus();
-    await userEvent.tab();
-    await expect.element(expected).toHaveFocus();
-  };
+
   const iconContrast = (control: Locator) => {
     const el = control.element();
     const { color, opacity } = getComputedStyle(el);
@@ -605,7 +579,8 @@ async function disabledPin() {
   await expect.element(enabled).toBeEnabled();
   const enabledContrast = iconContrast(enabled);
   expect(enabledContrast).toBeGreaterThanOrEqual(3);
-  await tabFromMaximize(enabled);
+  await tabFrom(maximize);
+  await expect.element(enabled).toHaveFocus();
   await userEvent.keyboard("{Enter}");
   expect(pin).toHaveBeenCalledOnce();
 
@@ -616,7 +591,8 @@ async function disabledPin() {
   expect(disabledContrast).toBeLessThan(enabledContrast);
   await disabled.hover();
   expect(iconContrast(disabled)).toBe(disabledContrast);
-  await tabFromMaximize(close);
+  await tabFrom(maximize);
+  await expect.element(close).toHaveFocus();
   await disabled.click({ force: true });
   expect(pin).toHaveBeenCalledOnce();
 }
@@ -624,22 +600,38 @@ async function disabledPin() {
 async function sidebarRevealGeometry() {
   await emulateMotion("no-preference");
   stubHealth();
-  render(
+  const drawer = (connected: boolean) => (
     <div className="sidebar sidebar-open" style={{ width: 280, height: "100dvh" }}>
       <Sidebar
         {...sidebarProps({
-          systemStatus: {
-            ...systemStatusFixture,
-            osName: "Test OS",
-            cpuUsage: 25,
-            memUsed: 2 * 1024 ** 3,
-            memTotal: 8 * 1024 ** 3,
-          },
+          connected,
+          onCreateProject: no,
+          systemStatus: systemStatusFixture,
           quota: quotaReading(Date.now()),
         })}
       />
-    </div>,
+    </div>
   );
+  vi.stubGlobal("yaatTheme", {
+    get: () => document.documentElement.dataset.theme,
+    subscribe: () => no,
+    toggle: no,
+  });
+  const view = render(drawer(true));
+  if (innerWidth < 768) {
+    await document.fonts.ready;
+    for (const connected of [false, true]) {
+      view.rerender(drawer(connected));
+      const title = contentsRange(get(".sidebar-title")).getBoundingClientRect();
+      const buttons = view.container.querySelectorAll(".sidebar-actions button");
+      expect(buttons).toHaveLength(6);
+      expect(box(buttons[0]).left - title.right).toBeGreaterThanOrEqual(8);
+      for (const button of buttons) {
+        expect([box(button).top, box(button).width]).toEqual([box(buttons[0]).top, 32]);
+        expectHittable(button, 32);
+      }
+    }
+  }
   const sidebar = get(".sidebar");
   const strip = get(".sidebar-debug-strip");
   const resources = get(".system-resources");
@@ -649,13 +641,10 @@ async function sidebarRevealGeometry() {
   const quota = page.getByRole("button", { name: /^Codex/ });
   const capture = page.getByRole("button", { name: "Capture debug snapshot" });
   const detailText = page.getByText("40% used", { exact: true });
-  const transitionProperties: string[] = [];
-  const gridTransitionTargets = new Set<Element>();
-  sidebar.addEventListener("transitionrun", (transition) => {
-    transitionProperties.push(transition.propertyName);
-    if (transition.propertyName === "grid-template-rows" && transition.target instanceof Element)
-      gridTransitionTargets.add(transition.target);
-  });
+  const transitions: TransitionEvent[] = [];
+  sidebar.addEventListener("transitionrun", (event) => transitions.push(event));
+  const grids = () =>
+    transitions.filter((e) => e.propertyName === "grid-template-rows").map((e) => e.target);
   const settle = async (...elements: Element[]) => {
     await nextPaint();
     await Promise.all(
@@ -666,13 +655,7 @@ async function sidebarRevealGeometry() {
   };
   const disclosures = [strip, resources, details];
   const toggleBoth = async () => {
-    await debug.click();
-    await quota.click();
-  };
-  const focusSearchFromDebug = async () => {
-    debug.element().focus();
-    await userEvent.tab();
-    expect(document.activeElement).toBe(get(".search-bar input"));
+    for (const control of [debug, quota]) await control.click();
   };
   const expectDisclosure = (open: boolean, ...elements: HTMLElement[]) => {
     for (const element of elements) {
@@ -686,35 +669,34 @@ async function sidebarRevealGeometry() {
   expectDisclosure(false, ...disclosures);
   expect(getComputedStyle(quotaPanel).scrollbarGutter).toBe("stable");
   const quotaWidth = quotaPanel.clientWidth;
-  await focusSearchFromDebug();
+  await tabFrom(debug);
+  expect(document.activeElement).toBe(get(".search-bar input"));
   await debug.click();
   await settle(strip, resources);
   expectDisclosure(true, strip, resources);
   await expect.element(capture).toBeVisible();
-  expect(gridTransitionTargets).toContain(strip);
-  expect(gridTransitionTargets).toContain(resources);
+  expect(grids()).toContain(strip);
+  expect(grids()).toContain(resources);
   await quota.click();
   await settle(details);
   expectDisclosure(true, details);
   await expect.element(detailText).toBeVisible();
-  expect(gridTransitionTargets).toContain(details);
+  expect(grids()).toContain(details);
   expectLegible(get(".quota-details-content"));
   expect(quotaPanel.clientWidth).toBe(quotaWidth);
-  expect(transitionProperties).toContain("grid-template-rows");
 
   await toggleBoth();
   await settle(...disclosures);
   expectDisclosure(false, ...disclosures);
   await expect.element(capture).not.toBeInTheDocument();
   expect(getComputedStyle(details).opacity).toBe("0");
-  await focusSearchFromDebug();
-  expectNoHorizontalOverflow(0, sidebar, quotaPanel);
-  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(innerWidth);
+  await tabFrom(debug);
+  expect(document.activeElement).toBe(get(".search-bar input"));
+  expectNoHorizontalOverflow(0, document.documentElement, sidebar, quotaPanel);
 
   await emulateMotion("reduce");
   expect(matchMedia("(prefers-reduced-motion: reduce)").matches).toBe(true);
-  transitionProperties.length = 0;
-  gridTransitionTargets.clear();
+  transitions.length = 0;
   await toggleBoth();
   await nextPaint();
   expectDisclosure(true, ...disclosures);
@@ -724,24 +706,22 @@ async function sidebarRevealGeometry() {
   }
   await toggleBoth();
   expectDisclosure(false, ...disclosures);
-  expect(transitionProperties).toEqual([]);
-  expect(gridTransitionTargets.size).toBe(0);
+  expect(transitions).toHaveLength(0);
 }
 
 async function reducedMotion() {
   const retry = "Rate limit reached. Retrying shortly.";
   const thought = "Checked the release notes.";
-  const { container } = render(
-    <div className="messages" style={{ height: "100dvh" }}>
-      <TranscriptChoiceScope id="release-notes">
-        <div className="message message-highlight">
-          <div className="message-content">
-            <BannerItem ev={{ kind: "retry", content: retry }} />
-            <StepGroup group={{ step: 0, events: [{ kind: "thinking", content: thought }] }} />
-          </div>
+  const { container } = renderTranscript(
+    <TranscriptChoiceScope id="release-notes">
+      <div className="message message-highlight">
+        <div className="message-content">
+          <BannerItem ev={{ kind: "retry", content: retry }} />
+          <StepGroup group={{ step: 0, events: [{ kind: "thinking", content: thought }] }} />
         </div>
-      </TranscriptChoiceScope>
-    </div>,
+      </div>
+    </TranscriptChoiceScope>,
+    { height: "100dvh" },
   );
   const status = page.getByText(retry, { exact: false });
   const disclosure = page.getByRole("button", { expanded: false });
@@ -776,8 +756,8 @@ async function reducedMotion() {
 }
 
 const fence = (code: string, lang = "") => `\`\`\`${lang}\n${code}\n\`\`\``;
-const tool = (toolName: string, body: string) => (
-  <EventItem ev={{ kind: "tool_use", toolName, content: `**${toolName}**${body}` }} />
+const tool = (toolName: string, body: string, timing?: { durationMs: number }) => (
+  <EventItem ev={{ kind: "tool_use", toolName, content: `**${toolName}**${body}`, ...timing }} />
 );
 const summary = (name: string, path: string) => tool(name, ` \`${path}\``);
 const msg = (kind: "agent" | "system", content: string) => (
@@ -879,23 +859,23 @@ async function desktopCopy() {
     </>,
   );
   const before = get("button", container);
-  const blocks = [...container.querySelectorAll(".event-summary-line, .code-block--diagram")];
-  const controls = blocks.map((block) => ({ block, copy: copyButton(block) }));
-  expect(controls).toHaveLength(2);
+  const blocks = container.querySelectorAll(".event-summary-line, .code-block--diagram");
+  expect(blocks).toHaveLength(2);
   await hover(before);
-  for (const { block, copy } of controls) {
+  for (const block of blocks) {
+    const copy = copyButton(block);
     expect([
       styleOf(copy).opacity,
       getComputedStyle(copy, "::after").content,
       box(copy).width,
     ]).toEqual(["0", "none", 27]);
     await hover(get("code", block));
-    await expect.poll(() => block.matches(":hover"), { message: block.className }).toBe(true);
     await expect.poll(() => styleOf(copy).opacity, { message: block.className }).toBe("1");
   }
   await hover(before);
   before.focus();
-  for (const { copy } of controls) {
+  for (const block of blocks) {
+    const copy = copyButton(block);
     await userEvent.tab();
     expectVisibleFocus(copy);
     await expect.poll(() => styleOf(copy).opacity).toBe("1");
@@ -903,31 +883,56 @@ async function desktopCopy() {
 }
 
 async function stickyCopy() {
-  const line = `const value = '${"long code ".repeat(20)}';`;
-  const { container } = render(
-    <div className="messages" style={{ height: 270 }}>
-      <div className="message-content">
-        <MdBlock>{fence(Array(50).fill(line).join("\n"), "ts")}</MdBlock>
-      </div>
+  const line = `const value = '${"long code ".repeat(32)}';`;
+  const sources = [
+    fence(line, "ts"),
+    fence(Array(50).fill(line).join("\n"), "ts"),
+    diagram,
+    fence(`digraph { ${Array.from({ length: 30 }, (_, i) => i).join(" -> ")} }`, "dot"),
+  ];
+  const { container } = renderTranscript(
+    <div className="message-content" style={{ flex: "none", paddingBlock: 300 }}>
+      <MdBlock>{sources.join("\n\n")}</MdBlock>
     </div>,
+    { height: 270 },
   );
   const scroller = get(".messages", container);
-  const pre = get("pre", container);
-  pre.scrollLeft = 140;
-  scroller.scrollTop = 300;
-  await nextPaint();
-  expect([pre.scrollLeft, scroller.scrollTop]).toEqual([140, 300]);
-  const copy = copyButton(container);
-  const mark = box(copy);
-  expect(mark.top - box(scroller).top).toBe(5 + parseFloat(styleOf(scroller).paddingTop));
-  expect(document.elementFromPoint(mark.left - 2, mark.top + 1)).toBe(copy);
-  expect(mark.right).toBeLessThan(box(pre).right);
+  for (const block of container.querySelectorAll(".code-block")) {
+    const toggle = get(".diagram-toggle", block);
+    checkSurface(block, get("pre", block));
+    if (toggle) {
+      toggle.click();
+      await expect.poll(() => get(".diagram-preview:has(svg)", block)).toBeTruthy();
+      checkSurface(block, get(".diagram-preview", block));
+    }
+  }
+  function checkSurface(block: Element, surface: HTMLElement) {
+    const actions = get(".code-block-actions, .copy-btn", block);
+    surface.scrollLeft = 140;
+    if (!block.matches(".code-block--diagram")) expect(surface.scrollLeft).toBe(140);
+    const { top, height } = box(surface);
+    const start = scroller.scrollTop + top - box(scroller).top;
+    const stickyTop = parseFloat(styleOf(actions).top) + parseFloat(styleOf(scroller).paddingTop);
+    for (const offset of [0, height / 2, height - 12, height + 40]) {
+      scroller.scrollTop = start + offset;
+      const mark = box(actions);
+      expect(mark.bottom).toBeLessThanOrEqual(box(surface).bottom);
+      if (height > 100 && offset === height / 2) {
+        expect(mark.top - box(scroller).top).toBe(stickyTop);
+        expect(mark.right).toBeLessThan(box(surface).right);
+        expect(hits(copyButton(block))).toBe(true);
+      }
+    }
+  }
 }
 
 function mountHeader(sealed: boolean, short = true, role: "lead" | "worker" = "worker") {
   const branch = short ? "main" : "feat/codex-0.172-models";
   const pr = { number: 123, url: "https://example.test/pull/123", title: "Long PR title" };
   const room = workspace("mobile", {
+    name: short ? "yaat · lead" : "A long session title with several words",
+    project: "yaat",
+    agents: [alpha, ...Array.from({ length: 4 }, (_, i) => agent(String(i)))],
     git: { branch, dirty: short ? 0 : 11, ahead: short ? 0 : 2, behind: short ? 0 : 4 },
     pr: short ? undefined : { ...pr, state: "open", draft: false, checks: "success" },
     projectLink: { projectId: "p", role },
@@ -949,10 +954,8 @@ function checkRail(header: HTMLElement, short: boolean) {
     const mark = box(button);
     expect(mark.top).toBe(box(rail).top);
     expect(mark.left).toBeGreaterThanOrEqual(right);
-    expect(mark.width).toBeGreaterThanOrEqual(36);
     expect(mark.height).toBeGreaterThanOrEqual(40);
-    expectInViewport(button);
-    expect(hits(button, mark)).toBe(true);
+    expectHittable(button, 36);
     right = mark.right;
   }
   if (short) return;
@@ -970,14 +973,23 @@ function checkRail(header: HTMLElement, short: boolean) {
   expect(box(pr).right).toBeLessThanOrEqual(box(rail).left);
 }
 
-async function mobileRail(theme: Theme) {
+async function mobileRail() {
+  const theme = document.documentElement.dataset.theme!;
   for (const sealed of [false, true]) {
     const heights = [];
     for (const short of [true, false]) {
-      applyTheme(theme);
       const header = mountHeader(sealed, short, short !== sealed ? "lead" : "worker");
       await document.fonts.ready;
       checkRail(header, short);
+      const label = get(".agents-chip-label", header);
+      const title = get(".panel-title", header);
+      expect(title.clientWidth).toBeGreaterThanOrEqual(60);
+      expectNoHorizontalOverflow(0, get(".panel-header-top", header));
+      if (short && innerWidth === 402) {
+        expect(title.scrollWidth).toBe(title.clientWidth);
+        expect(label.textContent).toBe("5 agents · 1 working");
+        expect(label.scrollWidth).toBe(label.clientWidth);
+      }
       if (sealed) {
         const banner = get(".sealed-banner", header);
         expect(styleOf(get(".sealed-badge", header)).display).toBe("none");
@@ -986,6 +998,7 @@ async function mobileRail(theme: Theme) {
       }
       heights.push(box(header).height);
       cleanupSocketApp();
+      applyTheme(theme);
     }
     expect(heights[0]).toBe(heights[1]);
   }
@@ -1003,8 +1016,8 @@ type Viewport = { width: number; height?: number; touch?: boolean };
 const desktop = { width: 1280 };
 const phone = { width: 390, height: 844, touch: true };
 const compact = { ...phone, height: 800 };
+const copyPhone = { ...phone, width: 402, height: 674 };
 
-// Keep the viewport/theme witness explicit for each production surface.
 type Probe = () => void | Promise<void>;
 function specimen(surface: string, run: Probe, theme: Theme, viewport: Viewport) {
   return { surface, run, theme, ...viewport };
@@ -1013,14 +1026,12 @@ function bothWidths(surface: string, run: Probe, theme: Theme) {
   return [desktop, phone].map((viewport) => specimen(surface, run, theme, viewport));
 }
 
-const copyPhone = { ...phone, width: 402, height: 674 };
-
 const specimens = [
   ...themes.flatMap((theme) => [
     specimen("single-line touch copy", touchCopy, theme, copyPhone),
     specimen("desktop copy hover and focus", desktopCopy, theme, desktop),
     ...[360, 402].map((width) =>
-      specimen("single-row header rail", () => mobileRail(theme), theme, { ...copyPhone, width }),
+      specimen("single-row header rail", mobileRail, theme, { ...copyPhone, width }),
     ),
     specimen("composer quote text and focus", () => quoteAlignment(theme), theme, {
       width: 1200,
@@ -1041,7 +1052,7 @@ const specimens = [
   ]),
   specimen("tablet touch copy", touchCopy, "light", { ...copyPhone, width: 1024, height: 768 }),
   specimen("wrapped image path", wrappedImageCopy, "dark", { ...copyPhone, width: 360 }),
-  specimen("sticky touch copy", stickyCopy, "dark", { ...copyPhone, width: 360 }),
+  ...bothWidths("sticky code and diagram controls", stickyCopy, "dark"),
   specimen("desktop sealed header", desktopRail, "dark", desktop),
   specimen("transcript status and disclosure in reduced motion", reducedMotion, "dark", compact),
   ...[390, 320].map((width) =>

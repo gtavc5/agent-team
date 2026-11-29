@@ -416,6 +416,9 @@ it("keeps a background extension request reachable above the phone composer and 
     const jump = page.getByRole("button", { name: /Jump to latest/ });
     await expect.element(jump).toBeVisible();
     expect(box(jump.element()).top - box(alert).bottom).toBeCloseTo(8, 0);
+    receive({ type: "error", message: "A long server error ".repeat(16) });
+    expect(box(".error-toast").bottom).toBeLessThan(box(jump.element()).top);
+    expect(hits(jump.element())).toBe(true);
     const open = page.getByRole("button", { name: "Open session" });
     (open.element() as HTMLElement).focus();
     await userEvent.keyboard("{Enter}");
@@ -591,7 +594,7 @@ it(
       const svg = await renderedDiagram(container);
       expect(svg.textContent).toContain("Safe");
       expect(svg.querySelector("script, foreignObject, image, use, a")).toBeNull();
-      expect(get(".code-block:last-child pre", container).hidden).toBe(false);
+      expect(get(".code-block:has(+ .diagram-preview-error) pre", container).hidden).toBe(false);
       await nextPaint();
       expect(consoleError).not.toHaveBeenCalledWith(marker);
       expect(requests).toEqual([]);

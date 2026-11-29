@@ -13,18 +13,12 @@
 }
 
 .code-block .code-block-actions {
-  float: right;
-  position: sticky;
-  top: 0;
-  z-index: 1;
   display: flex;
   align-items: center;
   gap: var(--diagram-action-gap);
-  margin: var(--diagram-action-inset) var(--diagram-action-inset) -100% -100%;
 }
 
 .code-block .code-block-actions .copy-btn {
-  float: none;
   position: static;
   flex: none;
   width: var(--diagram-action-width);
@@ -38,10 +32,6 @@
     --diagram-action-gap: 10px;
     --code-copy-end: calc(var(--diagram-status-end) + 1px);
   }
-  .code-block .code-block-actions {
-    top: 5px;
-    margin-top: var(--code-copy-inset);
-  }
   .code-block .code-block-actions .copy-btn {
     position: relative;
   }
@@ -49,7 +39,6 @@
 
 .diagram-preview {
   max-width: 100%;
-  margin: 8px 0;
   padding: 10px 12px;
   overflow: auto;
   border: 1px solid var(--border);
@@ -114,7 +103,6 @@
 }
 
 .diagram-preview-error {
-  clear: both;
   margin: 4px 0;
   font-size: var(--fs-meta);
   color: var(--error);

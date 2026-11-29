@@ -336,7 +336,7 @@ button {
   align-items: center;
   justify-content: space-between;
 }
-@container sidebar-header (max-width: 265px) {
+@container sidebar-header (max-width: 268px) {
   .sidebar-title {
     text-transform: none;
     letter-spacing: normal;
@@ -1865,7 +1865,7 @@ button {
   font-size: 12px;
   line-height: 1.5;
 }
-.message-content :is(pre, .diagram-preview) {
+.message-content :is(pre, .code-block) {
   margin: 8px 0;
 }
 /* A link or another component may already supply the code chip. */
@@ -1878,10 +1878,23 @@ code code,
   padding: 0;
   font-size: inherit;
 }
-/* Over the code's top right corner, taking no room from it: the negative
-   margins leave the float nothing to wrap the text around, and sticky keeps
-   it above the text and in view as a tall block scrolls. Beside the <pre>,
-   not in it, so a wide block scrolls sideways under it. */
+/* Overlay the controls without putting them inside the horizontally scrolling
+   surface. The shared grid area bounds sticky positioning to its border. */
+.code-block {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.code-block > :is(pre, .diagram-preview, .copy-btn, .code-block-actions) {
+  grid-area: 1 / 1;
+}
+.code-block > :is(.copy-btn, .code-block-actions) {
+  align-self: start;
+  justify-self: end;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  margin: var(--code-copy-inset, 6px) 6px 5px 0;
+}
 :is(.code-block, .event-summary-line) .copy-btn {
   display: inline-flex;
   align-items: center;
@@ -1889,16 +1902,11 @@ code code,
   width: 27px;
   height: 22px;
   padding: 1px 4px;
-  float: right;
-  position: sticky;
-  top: 0;
-  z-index: 1;
   background: var(--bg-elevated);
   border: 1px solid var(--border);
   color: var(--text-muted);
   cursor: pointer;
   border-radius: 4px;
-  margin: 6px 6px -100% -100%;
   opacity: 0;
   transition: opacity 0.15s;
   user-select: none;
@@ -1911,7 +1919,7 @@ code code,
 /* A path wraps, it does not scroll: its first line makes room for the
    button, which stays there instead of running over the lines below. */
 .event-summary-line .copy-btn {
-  position: static;
+  float: right;
   margin: -4px -6px 0 8px;
 }
 :is(.code-block, .event-summary-line):hover .copy-btn,
@@ -1928,9 +1936,8 @@ code code,
   :is(.event-content, .system-message) .code-block {
     --code-copy-inset: 7px;
   }
-  .code-block > .copy-btn {
+  .code-block > :is(.copy-btn, .code-block-actions) {
     top: 5px;
-    margin-top: var(--code-copy-inset);
   }
   :is(.code-block, .event-summary-line) .copy-btn {
     opacity: 1;
@@ -2437,7 +2444,7 @@ span.katex-display {
   max-height: 420px;
   overflow-y: auto;
 }
-.event-content :is(pre, .diagram-preview) {
+.event-content :is(pre, .code-block) {
   margin: 3px 0;
 }
 .event-content code {
@@ -2505,12 +2512,10 @@ span.katex-display {
 /* The banner's own padding is the first and last inset for every Markdown
    block, not just paragraphs. */
 .banner-text > :first-child,
-.banner-text > .code-block:first-child > :is(pre, .diagram-preview),
 .banner-text > :is(ul, ol):first-child > li:first-child {
   margin-top: 0;
 }
 .banner-text > :last-child,
-.banner-text > .code-block:last-child > :is(pre, .diagram-preview),
 .banner-text > :is(ul, ol):last-child > li:last-child {
   margin-bottom: 0;
 }
@@ -2670,7 +2675,7 @@ button.action-target:hover {
 }
 /* Unfolded prompts read as documents: block paragraphs, indented lists. */
 .banner-text p + p,
-.banner-text :is(pre, .diagram-preview),
+.banner-text :is(pre, :where(.code-block)),
 .banner-text blockquote {
   margin-top: 6px;
 }
@@ -2871,9 +2876,6 @@ button.action-target:hover {
 :is(.subagent-prompt, .subagent-summary) > .code-block {
   margin: 4px 0;
 }
-:is(.subagent-prompt, .subagent-summary) > .code-block > :is(pre, .diagram-preview) {
-  margin: 0;
-}
 /* The accent block owns its vertical inset, regardless of markdown shape. */
 :is(.subagent-prompt, .subagent-summary) > :first-child,
 :is(.subagent-prompt, .subagent-summary) > :is(ul, ol):first-child > li:first-child {
@@ -2928,8 +2930,11 @@ button.action-target:hover {
   font-size: 12px;
   line-height: 1.5;
 }
-.system-message :is(pre, .diagram-preview) {
+.system-message :is(pre, .code-block) {
   margin: 6px 0;
+}
+.code-block > :is(pre, .diagram-preview) {
+  margin: 0;
 }
 .system-message pre code {
   background: none;
@@ -3323,6 +3328,10 @@ button.quote-bar-content:focus-visible,
   color: var(--text-primary) !important;
 }
 
+.composer-overlays,
+.toasts {
+  display: contents;
+}
 .info-toast,
 .error-toast {
   position: fixed;
@@ -4645,7 +4654,8 @@ button.forward-ref:active {
   }
   /* Six header actions share the fixed 280px drawer with the workspace title. */
   .sidebar-header {
-    padding-left: 8px;
+    padding-inline: 8px 4px;
+    gap: 8px;
   }
   .sidebar-title {
     text-transform: none;
@@ -4794,13 +4804,15 @@ button.forward-ref:active {
     gap: 8px;
   }
   .agents-chip {
-    max-width: 38vw;
+    flex-shrink: 1;
+    max-width: none;
   }
   .message-header {
     flex-wrap: wrap;
     row-gap: 0;
   }
   .panel-title {
+    min-width: min(100%, 10ch);
     font-size: var(--fs-text);
   }
   /* The banner just below the rail already says the project is sealed. */
@@ -4927,6 +4939,35 @@ button.forward-ref:active {
   .event-row {
     flex-wrap: wrap;
     row-gap: 2px;
+  }
+
+  .composer-overlays,
+  .app > .toasts {
+    position: absolute;
+    inset-inline: 16px;
+    z-index: 1000;
+    display: grid;
+    justify-items: center;
+    gap: 8px;
+    pointer-events: none;
+  }
+  .app > .toasts {
+    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  }
+  /* The composer already includes the bottom safe area and can grow. */
+  .composer-overlays {
+    bottom: calc(100% + 8px);
+  }
+  .composer-overlays > .jump-latest {
+    position: static;
+    justify-self: end;
+    pointer-events: auto;
+  }
+  .toasts > :is(.info-toast, .error-toast) {
+    position: static;
+    max-width: min(100%, 420px);
+    overflow-wrap: anywhere;
+    pointer-events: auto;
   }
 
   /* Composer: one rounded pill, icon-only round buttons (Discord-style). */
