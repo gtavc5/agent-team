@@ -6,6 +6,7 @@ import { encodePiPairedPrompt } from "../../src/session/pi-recovery";
 import { panelToolset, dispatchPanelTool } from "../../src/session/panel-dispatch";
 import {
   leadToolset,
+  standaloneToolset,
   workerToolset,
   type PanelApi,
   type PanelToolset,
@@ -103,6 +104,48 @@ it("updates same-name schemas, ignores older versions, and revokes tools on disc
     h.end();
     await vi.waitFor(() => expect(h.active()).toEqual(["read"]));
   } finally {
+    h.run("session_shutdown");
+  }
+});
+it("applies standalone instructions to native Pi and ACP without registering panel tools", async () => {
+  const h = fixture();
+  try {
+    const set = standaloneToolset("Icelandic");
+    const frame = panelToolset(1, set);
+    expect(frame).toEqual({ kind: "toolset", version: 1, ...set });
+    h.send(frame);
+    const options = { selectedTools: ["read"], sections: {} as Record<string, string> };
+    const before = (provider: string) =>
+      h.run("before_agent_start", { systemPromptOptions: options }, { model: { provider } });
+    await vi.waitFor(() => {
+      before("native");
+      expect(options.sections.agent_team_panel).toBe(set.instructions);
+    });
+    expect(h.registered.size).toBe(0);
+    expect(h.active()).toEqual(["read"]);
+
+    h.send(panelToolset(2, tools("worker")));
+    await vi.waitFor(() => expect(h.active()).toEqual(["read", "finish_task"]));
+    h.send(panelToolset(3, set));
+    await vi.waitFor(() => expect(h.active()).toEqual(["read"]));
+    before("antigravity-acp");
+    expect(options.selectedTools).toEqual(["read"]);
+    expect(options.sections.agent_team_panel).toBe(set.instructions);
+    expect(options.sections.provider_panel).toContain("MUST NOT call `ask_question`");
+    expect(
+      await dispatchPanelTool(
+        set,
+        {
+          kind: "call",
+          name: "finish_task",
+          params: { summary: "done" },
+          callId: "one",
+        },
+        new AbortController().signal,
+      ),
+    ).toBeUndefined();
+  } finally {
+    h.end();
     h.run("session_shutdown");
   }
 });

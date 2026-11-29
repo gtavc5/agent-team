@@ -253,7 +253,7 @@ export class CodexSession extends EventEmitter {
     this.config.goal = goal ?? undefined;
   }
 
-  // Codex retains tool declarations in the thread. Refresh project
+  // Codex retains tool declarations in the thread. Refresh panel
   // instructions on start/resume, without mutating an active turn.
   setPanelTools(tools: PanelToolset | null): void {
     this.panelTools = tools;
@@ -336,7 +336,7 @@ export class CodexSession extends EventEmitter {
       approvalPolicy: "never",
       serviceTier: this.serviceTier(),
       ...(window && { config: { model_context_window: window } }),
-      ...(this.panelTools && { developerInstructions: this.panelTools.instructions }),
+      ...(this.panelTools?.instructions && { developerInstructions: this.panelTools.instructions }),
     };
   }
 
@@ -371,7 +371,7 @@ export class CodexSession extends EventEmitter {
     if (requireExistingThread) throw new Error("Missing Codex thread for recovery");
     const res = await client.request<OpenThreadResponse>("thread/start", {
       ...this.threadParams(),
-      ...(this.panelTools && {
+      ...(this.panelTools?.tools.length && {
         dynamicTools: [this.panelNamespace(this.panelTools)],
       }),
     });

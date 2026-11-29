@@ -68,8 +68,8 @@ Use TLS and keep authentication enabled when exposing the panel beyond localhost
   uncertain delivery, Stop, archive, or expiry ends automatic recovery.
   Writing during the wait sends the pending context alongside your message
   in one turn. Authentication, quota and unknown errors use their usual paths.
-- By default (`init-config` / `config.example.toml`), `[user].language` tells leads
-  and workers to address you in Simplified Chinese. Repository artifacts,
+- By default (`init-config` / `config.example.toml`), `[user].language` tells all
+  panel sessions to address you in Simplified Chinese. Repository artifacts,
   project-board entries, and agent-to-agent instructions and reports default to
   English unless you explicitly request another language for that content.
 
@@ -184,7 +184,7 @@ label = "Local"
 type = "local"
 
 [user]
-language = "简体中文"          # user-facing project replies, questions and summaries only
+language = "简体中文"          # user-facing panel replies, questions and summaries only
 
 [projects]                   # what new leads (and workers started without a model) run on
 model = "gpt-6-astra"         # any model in the picker
@@ -206,7 +206,7 @@ choose how to reply to you). With or without this setting, agents write reposito
 artifacts, project-board entries, and agent-to-agent instructions and reports in
 English unless you explicitly request another language for that content. For
 example, asking for Chinese code comments leaves unrelated reports in English.
-A change to `[user].language` is reflected in Pi's project instructions on the next turn and in
+A change to `[user].language` is reflected in Pi's panel instructions on the next turn and in
 Codex on thread start or resume in a new app-server process.
 
 If upgrading from a config with `[providers.*]`, migrate custom Pi providers to

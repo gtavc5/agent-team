@@ -849,7 +849,7 @@ async function runDeterministicPiScenario() {
     expect(internal.projects.awaitsUser(workspace(worker))).toBe(false);
     console.log("Pi E2E: finish_task journal settled, review board updated and awaitsUser reset");
     const tool = (id: string, name: string) =>
-      internal.projects.toolsFor(workspace(id))!.tools.find((t) => t.name === name)!.handler;
+      internal.projects.toolsFor(workspace(id)).tools.find((t) => t.name === name)!.handler;
     const staleWrite = tool(lead, "write_note");
     const staleObjective = tool(lead, "write_objective");
     const staleFinish = tool(worker, "finish_task");

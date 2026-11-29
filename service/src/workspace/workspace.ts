@@ -339,11 +339,6 @@ export interface TurnInput {
   waiting?: boolean;
 }
 
-function ownershipBlocker({ input, delivered }: AgentEntry): "taken_over" | "user_stopped" | null {
-  if (delivered && input !== delivered && !input?.finished) return "taken_over";
-  return delivered?.stopped === "user" || input?.stopped === "user" ? "user_stopped" : null;
-}
-
 export interface ManualInputAdmission {
   panelContext?: {
     reportId: string;
@@ -680,7 +675,6 @@ export class Workspace {
     replies: Message[];
     stopped?: "user" | "restart" | "lead";
     answered: boolean;
-    finished: boolean;
     since: boolean;
   }> {
     const out = [];
@@ -695,8 +689,7 @@ export class Workspace {
         replies,
         stopped: d.stopped,
         answered: !!d.answered,
-        finished: !!d.finished,
-        since: a.input !== d && !a.input?.finished,
+        since: a.input !== d,
       });
     }
     return out;
@@ -786,8 +779,7 @@ export class Workspace {
     }
   }
 
-  // Active turn input IDs across agents, captured when finish_task runs so
-  // replaying an offline report never hands back a newer user-owned turn.
+  // Capture the turns covered by finish_task, not newer turns seen on replay.
   currentInputIds(): string[] {
     const ids = new Set<string>();
     for (const a of this.agents.values()) {
@@ -797,30 +789,12 @@ export class Workspace {
     return [...ids];
   }
 
-  // A successful finish_task handed the reporting turn back to the lead.
+  // A successful finish_task clears the attention cue for the turns it covers.
   markFinished(inputIds: readonly string[]): void {
     for (const a of this.agents.values()) {
       const turn = a.input ?? a.delivered;
-      // Replay may see the same input after the user stopped it. A report
-      // already applied to that input cannot release it again.
-      if (!turn || turn.finished || !inputIds.includes(turn.id)) continue;
-      turn.finished = true;
-      if (turn.stopped === "user") delete turn.stopped;
-      if (a.delivered) {
-        a.delivered.finished = true;
-        if (a.delivered.stopped === "user") delete a.delivered.stopped;
-      }
+      if (turn && inputIds.includes(turn.id)) turn.finished = true;
     }
-  }
-
-  // Ownership blockers readable from persisted agent state even when an
-  // archived workspace's messages are not loaded in memory.
-  persistedOwnershipBlocker(): "taken_over" | "user_stopped" | null {
-    for (const a of this.agents.values()) {
-      const blocked = ownershipBlocker(a);
-      if (blocked) return blocked;
-    }
-    return null;
   }
 
   takeChanged(): Set<string> {
@@ -2172,17 +2146,12 @@ export class Workspace {
   }
 
   // Steered messages a turn ended without reading: the queue's again, and
-  // it runs them next; the lead's, once the session no longer reports to
-  // it or is taken over / stopped by the user, are dropped.
+  // it runs them next, except Lead messages for a session that no longer reports.
   private unread(ids: string[]): void {
     const back = this.messages.filter((m) => m.steering && ids.includes(m.id));
     for (const m of back) {
       delete m.steering;
-      const entry = m.queuedFor ? this.agents.get(m.queuedFor) : undefined;
-      if (
-        isLeadInput(m.from) &&
-        (this.projectLink?.unreported || (entry && this.leadBlockedOnAgent(entry)))
-      ) {
+      if (isLeadInput(m.from) && this.projectLink?.unreported) {
         this.messages.splice(this.messages.indexOf(m), 1);
         this.cb?.onMessageRemoved?.(this.id, m.id);
       } else {
@@ -2742,15 +2711,6 @@ export class Workspace {
     this.dequeueNext(agentId);
   }
 
-  // Whether the lead has lost dispatch rights on this worker agent (unreported,
-  // taken over by a direct user turn/queue, or stopped by the user).
-  private leadBlockedOnAgent(entry: AgentEntry): boolean {
-    if (this.projectLink?.role !== "worker") return false;
-    if (this.projectLink.unreported) return true;
-    if (ownershipBlocker(entry)) return true;
-    return this.messages.some((m) => m.status === "queued" && m.kind === "user" && !m.from);
-  }
-
   private dropQueuedLeadFor(agentId: string): void {
     if (this.projectLink?.role !== "worker") return;
     const queued = this.messages.filter(
@@ -2780,7 +2740,7 @@ export class Workspace {
     while (true) {
       const msg = paired ?? this.messages.find(pending);
       if (!msg) break;
-      if (!isLeadInput(msg.from) || !this.leadBlockedOnAgent(entry)) {
+      if (!isLeadInput(msg.from) || !this.projectLink?.unreported) {
         void this.dispatchPrompt(
           entry,
           msg.queuedEnvelope ?? { inputId: msg.id, text: msg.content },
@@ -3178,11 +3138,7 @@ export class Workspace {
           ...a.info,
           session: a.session.getState(),
           ...(a.delivered && {
-            delivered: {
-              ...a.delivered,
-              ...(a.input?.finished && a.input.stopped === "user" && { stopped: "user" }),
-              ...(a.input !== a.delivered && !a.input?.finished && { since: true }),
-            },
+            delivered: { ...a.delivered, ...(a.input !== a.delivered && { since: true }) },
           }),
           ...(a.pendingTurnFailures?.length && { pendingTurnFailures: a.pendingTurnFailures }),
           ...(a.retryPending && { pausedUntil: a.pausedUntil, lastEnvelope: a.lastEnvelope }),

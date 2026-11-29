@@ -9,6 +9,7 @@ import { ReportJournalStore } from "../../src/project/report-journal";
 import {
   languageInstructions,
   leadToolset,
+  standaloneToolset,
   workerToolset,
   type PanelApi,
 } from "../../src/project/tools";
@@ -283,9 +284,36 @@ describe("panel tool arguments", () => {
           expect(text).not.toContain("Write chat messages addressed to the user");
         }
       }
+      expect(standaloneToolset(language).instructions.split("\n\n")[0]).toBe(expectedDirect[0]);
       expect(byName(set).start_session.description).toContain("a worktree, reused");
     },
   );
+
+  it("layers lead and reporting worker guidance over judgment shared by every session", () => {
+    const standalone = standaloneToolset();
+    expect(standalone.tools).toEqual([]);
+    const baseline = standalone.instructions.split("\n\n")[1];
+    expect(baseline).toMatch(/code and facts.*small, reversible improvements/);
+    expect(baseline).toMatch(/why it falls short.*verified fallback.*trade-off.*exact blocker/);
+
+    const lead = leadToolset(api, project, "/notes", []);
+    const worker = workerToolset(api, "ws-w", project, "/notes");
+    const isolated = workerToolset(api, "ws-w", project, "/notes", true);
+    const own = workerToolset(api, "ws-w", project, "/notes", false, true);
+    const leadGuidance =
+      /share your preference and the trade-offs.*progress report.*verify the facts.*revise the plan/;
+    const workerGuidance =
+      /weaken tests or snapshots.*stop and use report_progress.*ask the user—not the lead—here/;
+    for (const set of [standalone, lead, worker, isolated, own]) {
+      expect(
+        set.instructions.split("\n\n").filter((paragraph) => paragraph === baseline),
+      ).toHaveLength(1);
+      expect(set.instructions.match(leadGuidance) !== null).toBe(set === lead);
+      expect(set.instructions.match(workerGuidance) !== null).toBe(
+        set === worker || set === isolated,
+      );
+    }
+  });
 
   it("gives the lead actionable dispatch boundaries, without numeric cutoffs", () => {
     const { instructions } = leadToolset(api, project, "/notes", ["m"]);
@@ -297,48 +325,64 @@ describe("panel tool arguments", () => {
     for (const rule of [
       /discussion alone does not authorize work/i,
       /act or dispatch only when the user explicitly requests execution or rework/i,
-      /quick edit grows[^\n]*stop and hand it off to a worker unless the user explicitly asked to keep it inline/i,
+      /hand off an inline edit if it grows into that/i,
       /"you" in requests to open a branch or make changes addresses the project you lead, not this session/i,
-      /keep substantial work inline only when the user explicitly asks[^\n]*this session or work without a worker/i,
+      /delegate substantial work[^\n]*unless the user asks to keep it here/i,
       /preset defaults and dispatch hints[^\n]*task fit/i,
       /best fit[^\n]*reuse a preset for similar tasks/i,
       /capacity is constrained[^\n]*another suitable provider/i,
       /override model or effort/i,
-      /prefer message_session[^\n]*idle, lead-dispatchable[^\n]*otherwise use start_session/i,
+      /prefer message_session[^\n]*idle reporting worker[^\n]*otherwise use start_session/i,
       /self-contained task[^\n]*which session owns it/i,
       /message_session only[^\n]*authorized work[^\n]*outside requests[^\n]*recover/i,
       /never message[^\n]*just to ask for a report/i,
-      /before reusing or removing[^\n]*worktree[^\n]*archive_session/i,
+      /keep finished idle sessions visible so the user can inspect or continue them/i,
+      /use archive_session[^\n]*active list when reusing or removing its worktree or when the user asks/i,
     ])
       expect(instructions).toMatch(rule);
-    const direct = paragraph("Handle ");
+    const direct = paragraph("Stay lightweight ");
     for (const scope of [
+      "keep your main checkout clean",
       "read-only checks",
-      "board or notes updates",
-      "trivial, immediately verifiable edits",
+      "board/notes updates",
+      "quick, immediately verifiable edits inline",
+      "trivial tweak does not need a worker",
     ])
       expect(direct).toContain(scope);
-    const delegated = paragraph("Delegate ");
+    const delegated = paragraph("Delegate substantial work");
     for (const scope of [
-      "multi-file",
       "isolated worktrees",
-      "full test suites",
-      "slow verification",
+      "branch/PR development",
+      "multi-file",
+      "full or slow verification",
       "visual checks",
-      "review rework",
-      "a worker owns the task through verification",
+      "non-trivial rework",
     ])
       expect(delegated).toContain(scope);
-    expect(delegated).toMatch(
-      /^delegate branch or merge request work to workers in isolated worktrees to keep your main checkout clean/i,
+    expect(paragraph("Sessions the user made")).toMatch(
+      /switched off[^\n]*do not report[^\n]*not yours to message, stop or archive/i,
     );
-    const userOwned = paragraph("User-owned sessions:");
-    for (const state of ["created", "switched off", "took over", "stopped"])
-      expect(userOwned).toContain(state);
-    expect(userOwned).toMatch(/no notices[^\n]*never message, stop, or archive/i);
+    const steppedIn = paragraph("No panel notice");
+    expect(steppedIn).toMatch(
+      /reporting worker after your message or stops its turn[^\n]*leave it alone/i,
+    );
+    expect(steppedIn).toMatch(
+      /explicitly asks you to continue or rework[^\n]*use message_session/i,
+    );
+    expect(steppedIn).toMatch(
+      /surface ownership or worktree blockers instead of silently starting/i,
+    );
     expect(instructions).toContain("badge alone does not block dispatch; check project_status");
     expect(instructions).toContain("Do not message a worker with a pending dialog");
     expect(instructions).toMatch(/which session is waiting[^\n]*do not answer for the user/i);
+    const finished = paragraph("[From session …]");
+    expect(finished).not.toMatch(/archive|worktree/i);
+    expect(paragraph("Keep finished idle sessions visible")).toMatch(
+      /archive_session[^\n]*reusing or removing its worktree or when the user asks/i,
+    );
+    expect(byName(leadToolset(api, project, "/notes", ["m"])).archive_session.description).toMatch(
+      /clear an idle worker from the active list[^\n]*history stays available[^\n]*new message restores/i,
+    );
     const notice = paragraph("[From the panel,");
     expect(notice).toMatch(/retry a failed turn at most once[^\n]*fails again, tell the user/i);
     expect(notice).toMatch(
@@ -407,7 +451,8 @@ describe("panel tool arguments", () => {
       expect(text).not.toContain("as you go");
     }
     expect(worker).toContain("When your work replaces something");
-    expect(worker).toContain("objectives (name those in finish_task: the lead deletes them)");
+    expect(worker).toContain("Name obsolete objectives in finish_task so the lead can delete them");
+    expect(worker.split("Use list_notes")).toHaveLength(2);
     expect(worker).toContain("your own tasks stay");
     const w = byName(workerToolset(api, "ws-w", project, "/notes"));
     expect(w.finish_task.description).toContain("once per task");
@@ -422,12 +467,10 @@ describe("panel tool arguments", () => {
     ] as z.ZodType[]) {
       expect(field.description).toBe("The whole list");
     }
-    expect(lead).toMatch(
-      /\[From session …\][^\n]*tasks to review[^\n]*tasks done[^\n]*dropped[^\n]*delete the objective/,
-    );
-    expect(lead.length).toBeLessThan(5200);
-    // Allow the 70 characters of the explicit language exemption.
-    expect(worker.length).toBeLessThan(3870);
+    expect(lead).toMatch(/\[From session …\][^\n]*tasks to review[^\n]*tasks done[^\n]*dropped/);
+    // Allow 900 Lead and 700 Worker characters for shared and role-specific judgment guidance.
+    expect(lead.length).toBeLessThan(5900);
+    expect(worker.length).toBeLessThan(4500);
     // Nothing the CLI would cut.
     const tools = [
       ...leadToolset(api, project, "/notes", ["m"]).tools,
@@ -473,11 +516,11 @@ describe("ProjectManager", () => {
     const hint = "Use Scout for repository reconnaissance";
     host.agentPresets = () => [{ name: "Scout", avatar: "S", color: "blue", when_to_use: hint }];
     const { lead } = create("dispatch hints");
-    const leadStart = manager.toolsFor(lead)!.tools.find((tool) => tool.name === "start_session")!;
+    const leadStart = manager.toolsFor(lead).tools.find((tool) => tool.name === "start_session")!;
     expect(leadStart.description).toContain(`Dispatch hints: "Scout": ${hint}.`);
 
     await call(lead, "start_session", { title: "worker", cwd: "wt", task: "work" });
-    const worker = manager.toolsFor(workers()[0])!;
+    const worker = manager.toolsFor(workers()[0]);
     expect(worker.instructions).not.toContain(hint);
     for (const tool of worker.tools) {
       expect(tool.description).not.toContain(hint);
@@ -729,7 +772,7 @@ describe("ProjectManager", () => {
     const { lead, host, manager, root, call, session, workspaces } =
       setupLeadProject("existing lead");
     host.modelOptions = () => [];
-    const tool = manager.toolsFor(lead)!.tools.find((tool) => tool.name === "start_session")!;
+    const tool = manager.toolsFor(lead).tools.find((tool) => tool.name === "start_session")!;
     expect(tool.description).toContain("Models: none available.");
     expect(tool.description).not.toContain("gpt-6-astra");
     expect((tool.shape.model as z.ZodString).description).toBe(
@@ -1000,8 +1043,8 @@ describe("ProjectManager", () => {
     expect(modules.tasks[1].session).toBeUndefined();
   });
 
-  it("shows which worktrees a session works in and which are free to reuse", async () => {
-    const { create, call, workers, root, manager } = setup();
+  it("shows worktree occupancy and retry waits in both the Worktrees and Sessions lists", async () => {
+    const { create, call, workers, root, manager, endTurn } = setup();
     const git = (...args: string[]) =>
       execFileSync("git", ["-C", root, ...args], { stdio: "ignore" });
     git("init", "-q", "-b", "main");
@@ -1020,8 +1063,29 @@ describe("ProjectManager", () => {
     expect(line(used)).toMatch(new RegExp(`; in use by ${workers()[0].id} \\(`));
     expect(line(free)).toMatch(/; free$/);
     expect(line(root)).toContain(`in use by ${lead.id}`);
+    const [worker] = workers();
+    endTurn(worker);
+    const states = async () => {
+      const lines = (await call(lead, "project_status")).split("\n");
+      return [
+        lines.find((l) => l.startsWith(`- ${fs.realpathSync(used)} `)),
+        lines.find((l) => l.startsWith(`- ${worker.id} `)),
+      ];
+    };
+    const agentId = worker.resolveAgent()!.info.id;
+    const retryAt = new Date(Date.now() + 60_000);
+    worker.pauseAgent(agentId, retryAt.getTime());
+    expect(await states()).toEqual([
+      expect.stringContaining(`${worker.id} (idle)`),
+      expect.stringContaining(" — idle — last reply:"),
+    ]);
+    worker.pauseAgent(agentId, retryAt.getTime(), true);
+    expect(await states()).toEqual([
+      expect.stringContaining(`${worker.id} (waiting to retry at ${retryAt.toISOString()})`),
+      expect.stringContaining(` — waiting to retry at ${retryAt.toISOString()} — last reply:`),
+    ]);
     // The user's own session there: the lead is told the worktree is not its to reuse.
-    manager.setReporting(workers()[0].id, false);
+    manager.setReporting(worker.id, false);
     expect(
       (await call(lead, "project_status"))
         .split("\n")
@@ -1226,7 +1290,7 @@ describe("ProjectManager", () => {
     manager.delete(project.id);
     expect(workspaces.has(lead.id)).toBe(false);
     expect(worker.projectLink).toBeUndefined();
-    expect(session(worker).panelTools).toBeNull();
+    expect(session(worker).panelTools).toEqual(standaloneToolset());
     expect(manager.list()).toEqual([]);
     expect(frames).toContainEqual({ type: "project_deleted", projectId: project.id });
   });
@@ -1249,7 +1313,7 @@ describe("project messages that must not be lost or looped", () => {
     );
     expect(objectives()[0].tasks[0].state).toBe("review");
     worker.removeAgent([...worker.agents.keys()][0]);
-    const tools = manager.toolsFor(lead)!.tools;
+    const tools = manager.toolsFor(lead).tools;
     await expect(
       tools
         .find((t) => t.name === "message_session")!
@@ -1319,7 +1383,7 @@ describe("project edge cases", () => {
     const claudeLead = [...lead.agents.keys()][0];
     lead.addAgent("Cx", "gpt-6-astra", "c", "c", { backend: "codex" });
     lead.removeAgent(claudeLead);
-    const start = manager.toolsFor(lead)!.tools.find((t) => t.name === "start_session")!;
+    const start = manager.toolsFor(lead).tools.find((t) => t.name === "start_session")!;
     expect(await start.handler({ title: "w", cwd: "wt", task: "t" })).toContain("on gpt-6-astra");
     expect([...workers()[0].agents.values()][0].info.model).toBe("gpt-6-astra");
   });
@@ -1328,7 +1392,7 @@ describe("project edge cases", () => {
     const { lead, workers, manager } = setupLeadProject("a");
     const [agent] = lead.agents.values();
     agent.info.model = "gpt-5.6-terra";
-    const start = manager.toolsFor(lead)!.tools.find((t) => t.name === "start_session")!;
+    const start = manager.toolsFor(lead).tools.find((t) => t.name === "start_session")!;
     expect((start.shape.model as z.ZodString).description).toContain("Default gpt-6-astra");
     expect(await start.handler({ title: "w", cwd: "wt", task: "t" })).toContain("on gpt-6-astra");
     await start.handler({ title: "f", cwd: "wt", task: "t", model: "gpt-5.6-terra" });
@@ -1340,7 +1404,7 @@ describe("project edge cases", () => {
 
   it("refuse board updates for a deleted project instead of recreating its folder", async () => {
     const { lead, project, base, manager } = setupLeadProject("a");
-    const tools = manager.toolsFor(lead)!.tools;
+    const tools = manager.toolsFor(lead).tools;
     manager.delete(project.id);
     await expect(
       tools
@@ -1534,255 +1598,59 @@ describe("message_session and read_session", () => {
     expect(last1.split("\n").filter((l) => l.startsWith("--- "))).toHaveLength(1);
   });
 
-  recoveryTest(
-    "shows linked tasks and lead-dispatchability in project_status across worker states",
-    async () => {
-      const { worker, lead, call, endTurn, session, manager } = await setupTaskWorkerProject({
-        title: "modules",
-        task: "implement modules",
-      });
-      const { message, finish } = workerCommands(call, lead, worker);
-      const lineOf = async (id: string) =>
-        (await call(lead, "project_status")).split("\n").find((l) => l.startsWith(`- ${id} `))!;
+  it("shows linked tasks and concise session states without loading archived history", async () => {
+    const { worker, lead, call, endTurn, store } = await setupTaskWorkerProject({
+      title: "modules",
+      task: "implement modules",
+    });
+    const { archive, finish } = workerCommands(call, lead, worker);
+    const line = async () =>
+      (await call(lead, "project_status")).split("\n").find((l) => l.startsWith(`- ${worker.id} `));
 
-      // Working on linked task: lead-dispatchable, shows objective and task state.
-      expect(await lineOf(worker.id)).toContain("working; lead-dispatchable");
-      expect(await lineOf(worker.id)).toContain("tasks: core/modules (t1 [doing])");
-
-      // The badge on an unfinished opening turn does not change dispatchability.
-      session(worker).emit("event", { kind: "text_delta", content: "Which std?" });
-      endTurn(worker);
-      expect(await lineOf(worker.id)).toContain("idle; lead-dispatchable");
-
-      // User writes directly: user took over.
-      await worker.sendMessage("Use C++20.");
-      expect(await lineOf(worker.id)).toContain("not lead-dispatchable (user took over)");
-
-      // Worker calls finish_task and ends turn: handed back to lead, task in review.
-      await finish("done");
-      endTurn(worker);
-      expect(await lineOf(worker.id)).toContain("idle; lead-dispatchable");
-      expect(await lineOf(worker.id)).toContain("tasks: core/modules (t1 [review])");
-
-      // Rework dispatched and then stopped by user: not dispatchable.
-      await vi.advanceTimersByTimeAsync(START_SPACING_MS);
-      await message("redo part 2");
-      worker.abortAll();
-      expect(await lineOf(worker.id)).toContain("not lead-dispatchable (stopped by user)");
-
-      // Reporting switched off: user's own.
-      manager.setReporting(worker.id, false);
-      const ownLine = await lineOf(worker.id);
-      expect(ownLine).toContain("(the user's own: does not report to you)");
-      expect(ownLine).toContain("not lead-dispatchable (user's own)");
-    },
-  );
-
-  recoveryTest(
-    "enforces ownership and dispatchability server-side on message_session and stop_session",
-    async () => {
-      const {
-        worker: startedWorker,
-        lead,
-        call,
-        endTurn,
-        session,
-        restart,
-        host,
-        base,
-        manager,
-      } = await setupWorkerProject(firstPass);
-      let worker = startedWorker;
-      const message = (text: string) => messageWorker(call, lead, worker)(text);
-      const stop = () => workerCommands(call, lead, worker).stop();
-
-      session(worker).emit("event", { kind: "text_delta", content: "Which option?" });
-      endTurn(worker);
-
-      // User replies directly without finish_task: user took over, both message and stop refused.
-      await worker.sendMessage("option A");
-      await expect(message("also do B")).rejects.toThrow("taken over by the user");
-      await expect(stop()).rejects.toThrow("taken over by the user");
-      const dialog = {
-        workspaceId: worker.id,
-        agentId: worker.resolveAgent()!.info.id,
-        processGeneration: 1,
-        requestId: "confirm-1",
-      };
-      session(worker).emit("ui_dialog_request", dialog);
-      expect(worker.hasPendingDialogs).toBe(true);
-      await expect(stop()).rejects.toThrow("taken over by the user");
-      session(worker).emit("ui_dialog_resolved", dialog);
-      endTurn(worker);
-      // Takeover still blocks across a restart.
-      worker = restart(worker);
-      session(worker).setPanelTools(manager.toolsFor(worker));
-      await expect(message("also do B")).rejects.toThrow("taken over by the user");
-      // Archived while taken over (messages unloaded from memory): refused without unarchiving.
-      historyOf(base).save(
-        worker.id,
-        worker.getMessages(),
-        new Set(worker.getMessages().map((m) => m.id)),
-      );
-      expect(host.archiveWorkspace(worker)).toBe(true);
-      worker.setMessages([]);
-      worker.messagesLoaded = false;
-      const archivedLine = (await call(lead, "project_status"))
-        .split("\n")
-        .find((line) => line.startsWith(`- ${worker.id} `));
-      expect(archivedLine).toContain("not lead-dispatchable (user took over)");
-      expect(worker.messagesLoaded).toBe(false);
-      await expect(message("rework")).rejects.toThrow("taken over by the user");
-      expect(worker.isArchived).toBe(true);
-      expect(host.restoreWorkspace(worker)).toBe(true);
-
-      // User asks worker to finish and it calls finish_task: handed back to lead across restart.
-      await worker.sendMessage("wrap up");
-      await call(worker, "finish_task", { summary: "finished" });
-      endTurn(worker);
-      worker = restart(worker);
-      session(worker).setPanelTools(manager.toolsFor(worker));
-      await vi.advanceTimersByTimeAsync(START_SPACING_MS);
-      expect(await message("rework per review")).toBe('Sent to "w".');
-
-      // A backend may finish the input inside abort(), before stop_session returns.
-      const backend = session(worker);
-      vi.spyOn(backend, "abort").mockImplementationOnce(() => {
-        backend.isRunning = false;
-        backend.emit("event", { kind: "result", interrupted: true, content: "" });
-        expect(worker.getState().agents[0].delivered?.stopped).toBe("lead");
-      });
-      await stop();
-      await vi.advanceTimersByTimeAsync(START_SPACING_MS);
-      expect(await message("revised rework")).toBe('Sent to "w".');
-
-      // User stops the turn: lead is barred from messaging it.
-      worker.abortAll();
-      session(worker).isRunning = false;
-      await expect(message("keep going")).rejects.toThrow("stopped by the user");
-    },
-  );
-  it("marks an archived worker without loaded history or a persisted blocker as unknown", async () => {
-    const { worker, lead, call, endTurn, host, store } = await setupWorkerProject(firstPass);
+    expect(await line()).toMatch(/ — working — tasks: core\/modules \(t1 \[doing\]\)/);
+    await finish("done");
     endTurn(worker);
-    expect(host.archiveWorkspace(worker)).toBe(true);
+    expect(await line()).toMatch(/ — idle — tasks: core\/modules \(t1 \[review\]\)/);
+    await archive();
     store(worker, worker.getMessages());
-    expect(worker.messagesLoaded).toBe(false);
-
-    const line = (await call(lead, "project_status"))
-      .split("\n")
-      .find((row) => row.startsWith(`- ${worker.id} `));
-    expect(line).toContain("dispatchability unknown (archived; checked on load)");
-    expect(line).not.toContain("lead-dispatchable");
+    expect(await line()).toMatch(/ — archived — tasks: core\/modules \(t1 \[review\]\)$/);
     expect(worker.messagesLoaded).toBe(false);
   });
 
-  it("does not hand back a new user turn when draining an older offline finish report", async () => {
+  recoveryTest(
+    "preserves the Lead stop during a synchronous abort and accepts a follow-up",
+    async () => {
+      const { worker, lead, call, session } = await setupWorkerProject(firstPass);
+      const { message, stop } = workerCommands(call, lead, worker);
+      const backend = session(worker);
+      vi.spyOn(backend, "abort").mockImplementationOnce(() => {
+        endSessionTurn(backend, { interrupted: true });
+        expect(worker.lastDelivered()[0].stopped).toBe("lead");
+      });
+      expect(await stop()).toBe('Stopped "w".');
+      expect(await message("revised rework")).toContain('Sent to "w"');
+      await vi.advanceTimersByTimeAsync(START_SPACING_MS);
+      expect(backend.sent.at(-1)).toBe("[From the project lead]\n\nrevised rework");
+    },
+  );
+
+  it("an offline finish replay does not mark a newer user turn finished", async () => {
     const { worker, lead, project, call, endTurn, host, manager, session } =
       await setupWorkerProject(firstPass);
-    const { message, finish } = workerCommands(call, lead, worker);
     host.isLeadOnline = () => false;
-    expect(await finish("first pass done")).toBe("Report saved for the offline lead.");
-    expect(lead.getMessages().some((m) => m.from?.workspaceId === worker.id)).toBe(false);
+    await call(worker, "finish_task", { summary: "first pass done" });
     endTurn(worker);
     await worker.sendMessage("Look at this with me.");
-    expect(session(worker).sent.at(-1)).toBe("Look at this with me.");
+    session(worker).emit("event", { kind: "text_delta", content: "Which part?" });
+    endTurn(worker);
 
     host.isLeadOnline = () => true;
     await manager.drainInbox(project.id);
     expect(lead.getMessages()).toContainEqual(
       expect.objectContaining({ content: "Finished:\n\nfirst pass done" }),
     );
-    await expect(message("rework")).rejects.toThrow("taken over by the user");
-  });
-
-  it("preserves a user stop after an offline finish on the same turn, including unloaded status", async () => {
-    const {
-      worker: startedWorker,
-      lead,
-      project,
-      call,
-      host,
-      manager,
-      session,
-      store,
-      restart,
-    } = await setupWorkerProject(firstPass);
-    let worker = startedWorker;
-    host.isLeadOnline = () => false;
-    await call(worker, "finish_task", { summary: "first pass done" });
-    vi.spyOn(session(worker), "abort").mockImplementation(() => {
-      session(worker).isRunning = false;
-    });
-    worker.abortAll();
-
-    host.isLeadOnline = () => true;
-    await manager.drainInbox(project.id);
-    await expect(
-      call(lead, "message_session", { session_id: worker.id, message: "rework" }),
-    ).rejects.toThrow("stopped by the user");
-    expect(host.archiveWorkspace(worker)).toBe(true);
-    store(worker, worker.getMessages());
-    worker = restart(worker);
-    expect(worker.messagesLoaded).toBe(false);
-    expect(await call(lead, "project_status")).toContain(
-      "archived; not lead-dispatchable (stopped by user)",
-    );
-  });
-
-  it("keeps the user stop after handing back a user turn and restarting with history", async () => {
-    const { worker, lead, call, session, endTurn, restart } = await setupWorkerProject(firstPass);
-    session(worker).emit("event", { kind: "text_delta", content: "Which option?" });
-    endTurn(worker);
-    await worker.sendMessage("Use option A.");
-    const s = session(worker);
-    emitFinishTask(s, "ft-user");
-    await call(worker, "finish_task", { summary: "done" });
-    worker.abortAll();
-    const assertStopped = (w: Workspace) =>
-      expect(
-        call(lead, "message_session", { session_id: w.id, message: "rework" }),
-      ).rejects.toThrow("stopped by the user");
-    await assertStopped(worker);
-    const restored = restart(worker);
-    expect(restored.messagesLoaded).toBe(true);
-    await assertStopped(restored);
-  });
-
-  it("counts a slash prompt sent to the backend, but not a local command, as a takeover", async () => {
-    const { worker, lead, call, session, endTurn } = await setupWorkerProject(firstPass);
-    const { stop, finish } = workerCommands(call, lead, worker);
-    endTurn(worker);
-    await worker.sendMessage("Wrap up the first pass.");
-    const s = session(worker);
-    emitFinishTask(s, "ft-first");
-    await finish("done");
-    endTurn(worker);
-    await worker.sendMessage("/usage");
-    expect(s.sent.at(-1)).toBe("Wrap up the first pass.");
-    expect(await call(lead, "project_status")).toContain("idle; lead-dispatchable");
-
-    await worker.sendMessage("/backend-prompt");
-    expect(s.sent.at(-1)).toBe("/backend-prompt");
-    await expect(stop()).rejects.toThrow("taken over by the user");
-  });
-
-  it("protects a queued user turn even if another agent reports after it was queued", async () => {
-    const { worker, lead, call, host, session } = await setupWorkerProject(firstPass);
-    const { message, stop } = workerCommands(call, lead, worker);
-    host.addAgent(worker, "Allen", "gpt-6-astra", "b", "c");
-    const [, allen] = worker.agents.values();
-    await worker.sendMessage("Stop after the first pass.");
-    expect(worker.getMessages().at(-1)?.status).toBe("queued");
-    await worker.sendMessage("@Allen recap the work");
-    const second = allen.session as FakeSession;
-    emitFinishTask(second, "ft-allen");
-    await second
-      .panelTools!.tools.find((t) => t.name === "finish_task")!
-      .handler({ summary: "done" });
-    expect(session(worker).sent).toHaveLength(1);
-    await expect(stop()).rejects.toThrow("taken over by the user");
-    await expect(message("rework")).rejects.toThrow("taken over by the user");
+    expect(worker.lastDelivered()[0].since).toBe(true);
+    expect(awaitsUser(worker)).toBe(true);
   });
 });
 

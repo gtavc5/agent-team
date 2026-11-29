@@ -61,6 +61,7 @@ import { IssueBoard, issueLine, issuesOf, type GroupPatch } from "./issue-board"
 import {
   selectablePresetNames,
   leadToolset,
+  standaloneToolset,
   workerToolset,
   type FinishPatch,
   type ItemPatch,
@@ -463,7 +464,7 @@ export class ProjectManager {
         continue;
       }
       w.projectLink = undefined;
-      for (const a of w.agents.values()) a.session.setPanelTools?.(null);
+      this.refreshPanelTools(w);
       this.dropQueuedFromLead(w);
       this.host.saveWorkspaceNow(w);
       this.host.workspaceChanged(w);
@@ -644,11 +645,11 @@ export class ProjectManager {
     return first ? [first, ...models.filter((m) => m !== first)] : models;
   }
 
-  // The tools a project workspace's agents get: the lead's or a worker's.
-  toolsFor(workspace: Workspace): PanelToolset | null {
+  toolsFor(workspace: Workspace): PanelToolset {
     const link = workspace.projectLink;
     const project = link && this.store.get(link.projectId);
-    if (!link || !project) return null;
+    const language = this.host.userLanguage?.();
+    if (!link || !project) return standaloneToolset(language);
     return link.role === "lead"
       ? leadToolset(
           this.api,
@@ -656,7 +657,7 @@ export class ProjectManager {
           this.store.notesDir(project.id),
           this.workerModels(),
           this.agentPresets(),
-          this.host.userLanguage?.(),
+          language,
         )
       : workerToolset(
           this.api,
@@ -665,7 +666,7 @@ export class ProjectManager {
           this.store.notesDir(project.id),
           link.isolated === true,
           link.unreported === true,
-          this.host.userLanguage?.(),
+          language,
         );
   }
 
@@ -815,14 +816,19 @@ export class ProjectManager {
         )
           return false;
         const messages = w.getMessages();
-        const userOwned = this.isUserTakenOver(w);
+        const superseded = new Set(
+          w
+            .lastDelivered()
+            .filter(({ since, stopped }) => since || stopped === "user")
+            .map(({ input }) => input.id),
+        );
         let committed = false;
         for (const { inputId, replyId } of w.pendingTurnFailures()) {
           const got = w.findMessage(inputId);
           const reply = w.findMessage(replyId);
           const input = got && (got.from?.role === "panel" ? asked(messages, got) : got);
           if (
-            !userOwned &&
+            !superseded.has(inputId) &&
             input?.from?.role === "lead" &&
             input.from.workspaceId === project.leadWorkspaceId &&
             reply?.status === "error"
@@ -1105,71 +1111,6 @@ export class ProjectManager {
     return w;
   }
 
-  // Whether the lead is barred from messaging this worker right now. Enforced
-  // server-side on message_session and shown in project_status so routing does
-  // not rely on prompt discipline alone.
-  private isUserTakenOver(w: Workspace): boolean {
-    if (!w.messagesLoaded) return w.persistedOwnershipBlocker() === "taken_over";
-    const messages = w.getMessages();
-    const lastFinish = lastFinishIndex(messages);
-    // Local commands bypass the queue. A queued user turn is still pending,
-    // even if another agent reported after the user queued it.
-    const hasQueuedUser = messages.some(
-      (m) => m.kind === "user" && !m.from && m.status === "queued",
-    );
-    return (
-      hasQueuedUser ||
-      w.lastDelivered().some((d) => {
-        if (!d.since) return false;
-        const lastUser = lastDirectUserIndex(messages);
-        return lastUser < 0 || lastUser > lastFinish;
-      })
-    );
-  }
-
-  private leadDispatchBlocker(w: Workspace): { short: string; error: string } | null {
-    if (w.projectLink?.unreported) return { short: "user's own", error: unreportedError(w) };
-    if (this.isUserTakenOver(w)) {
-      return {
-        short: "user took over",
-        error: `"${w.name}" was taken over by the user: do not message it until the user finishes with it`,
-      };
-    }
-    let stopped = !w.messagesLoaded && w.persistedOwnershipBlocker() === "user_stopped";
-    if (w.messagesLoaded) {
-      const messages = w.getMessages();
-      const lastFinish = lastFinishIndex(messages);
-      const turnStoppedByUser = (t: {
-        input: Message;
-        replies: Message[];
-        stopped?: "user" | "restart" | "lead";
-        finished?: boolean;
-      }) => {
-        if (t.stopped !== "user") return false;
-        // Handoff clears earlier stops. On restore a later stop can be stored
-        // on the delivered Lead input even if the user stopped a different turn.
-        if (t.finished) return true;
-        const end = t.replies[t.replies.length - 1] ?? t.input;
-        const idx = messages.indexOf(end);
-        return idx < 0 || idx >= lastFinish;
-      };
-      stopped = w.lastDelivered().some(turnStoppedByUser) || w.lastTurns().some(turnStoppedByUser);
-    }
-    if (stopped) {
-      return {
-        short: "stopped by user",
-        error: `"${w.name}" was stopped by the user: leave it to the user`,
-      };
-    }
-    // The inferred “Your turn” badge calls for attention, not exclusive user ownership.
-    return w.hasPendingDialogs
-      ? {
-          short: "waiting for user",
-          error: `"${w.name}" is waiting for the user in its own session: do not message it for them`,
-        }
-      : null;
-  }
-
   private sessionWork(projectId: string): Map<string, string[]> {
     const bySession = new Map<string, string[]>();
     for (const o of this.objectives(projectId)) {
@@ -1253,18 +1194,13 @@ export class ProjectManager {
         ? [...w.getMessages()].reverse().find((m) => m.kind === "agent")
         : undefined;
       const cut = last && (last.status === "error" || last.content.endsWith(INTERRUPTED));
-      const blocker = this.leadDispatchBlocker(w);
-      const dispatch = blocker
-        ? `not lead-dispatchable (${blocker.short})`
-        : w.isArchived && !w.messagesLoaded
-          ? "dispatchability unknown (archived; checked on load)"
-          : "lead-dispatchable";
-      const state = `${sessionState(w)}${cut ? ", its last turn did not finish" : ""}; ${dispatch}`;
+      const state = `${sessionState(w)}${cut ? ", its last turn did not finish" : ""}`;
+      const dialog = w.hasPendingDialogs ? "; pending dialog waiting for the user" : "";
       const tasks = workBySession.get(w.id);
       const linked = tasks?.length ? ` — tasks: ${tasks.join(", ")}` : "";
       const excerpt = last ? ` — last reply: ${oneLine(last.content, 160)}` : "";
       const own = w.projectLink?.unreported ? " (the user's own: does not report to you)" : "";
-      out.push(`- ${w.id} "${w.name}"${own} in ${w.cwd} — ${state}${linked}${excerpt}`);
+      out.push(`- ${w.id} "${w.name}"${own} in ${w.cwd} — ${state}${dialog}${linked}${excerpt}`);
     }
     out.push("", "## Active objectives", this.listObjectives(projectId, { status: "active" }));
     out.push("", "## Issues", this.issueBoard(projectId).summary());
@@ -2301,11 +2237,8 @@ export class ProjectManager {
     messageSession: (pid, sid, text) => {
       this.assertDispatchAllowed();
       const w = this.managed(pid, sid);
-      if (!w.messagesLoaded && !this.host.loadWorkspace(w)) {
-        throw new Error(`"${w.name}" cannot be loaded`);
-      }
-      const blocked = this.leadDispatchBlocker(w);
-      if (blocked) throw new Error(blocked.error);
+      // A real dialog blocks new messages; the inferred “Your turn” badge does not.
+      if (w.hasPendingDialogs) throw new Error(`"${w.name}" is waiting for the user in a dialog`);
       const delay = this.spaceStart(w);
       const outcome = this.deliver(w, text, ...this.fromLead(pid, text));
       // A queued follow-up clears “Your turn” before the agent starts its next turn.
@@ -2323,12 +2256,6 @@ export class ProjectManager {
     },
     stopSession: (pid, sid) => {
       const w = this.managed(pid, sid);
-      if (!w.messagesLoaded) this.host.loadWorkspace(w);
-      if (this.isUserTakenOver(w)) {
-        throw new Error(
-          `"${w.name}" was taken over by the user: do not stop it until the user finishes with it`,
-        );
-      }
       this.dropQueuedFromLead(w);
       this.markAnswered(w);
       w.abortAll("lead");
@@ -2490,16 +2417,6 @@ function lastFinishIndex(messages: Message[]): number {
   return -1;
 }
 
-function lastDirectUserIndex(messages: Message[]): number {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
-    if (m.kind === "user" && !m.from && m.status !== "queued" && !messages[i + 1]?.localCommand) {
-      return i;
-    }
-  }
-  return -1;
-}
-
 // A refused finish_task (a context too long, say) reported nothing.
 function finishedTask(m: Message): boolean {
   return (
@@ -2521,8 +2438,8 @@ function taskOf(messages: Message[]): Message | undefined {
 // What a message to a worker answers to. The panel's word to carry on stands
 // for the message whose turn it carries on (the last one from another
 // session: what the user typed meanwhile was a command the panel answered,
-// or for another agent); the lead's word right after a turn that failed or
-// was cut off (a retry), for the message that turn was on.
+// or for another agent); the lead's word right after a failed turn (a retry)
+// stands for that turn's input. A new Lead message after Stop starts fresh.
 function asked(messages: Message[], input: Message): Message {
   let m = input;
   let i = messages.indexOf(input);
@@ -2536,8 +2453,7 @@ function asked(messages: Message[], input: Message): Message {
         .slice(j + 1, i)
         .filter((x) => x.kind === "agent")
         .pop();
-      const cut = last?.status === "error" || !!last?.content.endsWith(INTERRUPTED);
-      if (!cut || !messages[j]?.from) break;
+      if (last?.status !== "error" || !messages[j]?.from) break;
     } else {
       break;
     }
@@ -2633,9 +2549,17 @@ function sameRoot(a: string | null, b: string): boolean {
   return a !== null && canonicalPath(a) === canonicalPath(b);
 }
 
-function sessionState(w: Workspace): "archived" | "working" | "waiting to start" | "idle" {
+function sessionState(w: Workspace): string {
   if (w.isArchived) return "archived";
-  if ([...w.agents.values()].some((a) => a.session.isRunning)) return "working";
+  const agents = [...w.agents.values()];
+  const working = agents.some((a) => a.session.isRunning);
+  const retries = w.projectLink?.role === "worker" ? agents.filter((a) => a.retryPending) : [];
+  if (retries.length) {
+    const next = Math.min(...retries.map((a) => a.pausedUntil ?? Infinity));
+    const at = Number.isFinite(next) ? ` at ${new Date(next).toISOString()}` : "";
+    return `${working ? "working; " : ""}waiting to retry${at}`;
+  }
+  if (working) return "working";
   return w.messages.some(
     (m) => m.status === "queued" || m.status === "starting" || m.status === "dispatching",
   )

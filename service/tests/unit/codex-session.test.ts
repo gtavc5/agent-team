@@ -12,7 +12,7 @@ import type { StreamEvent } from "../../src/session/types";
 import { HostRegistry, LocalHost } from "../../src/session/host";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
 import { summarizeMessage, toWireMessage } from "../../src/workspace/summary";
-import type { PanelToolset } from "../../src/project/tools";
+import { standaloneToolset, type PanelToolset } from "../../src/project/tools";
 
 // An in-memory `codex app-server`: answers the session's requests from
 // per-method handlers (a throw is a JSON-RPC error), and lets the test send
@@ -655,6 +655,20 @@ describe("codex app-server session", () => {
     expect(second).toMatchObject({ effort: "high", serviceTier: "priority" });
     expect(server.connections).toBe(1);
   });
+
+  it.each(["thread/start", "thread/resume"])(
+    "sends standalone instructions without advertising dynamic tools on %s",
+    async (method) => {
+      const { session } = makeSession();
+      if (method === "thread/resume") session.sessionId = "thr_1";
+      const set = standaloneToolset("Icelandic");
+      session.setPanelTools(set);
+      await session.send("hi");
+      const [params] = server.sent(method);
+      expect(params).toHaveProperty("developerInstructions", set.instructions);
+      expect(params).not.toHaveProperty("dynamicTools");
+    },
+  );
 
   it("refreshes project instructions on a resumed thread without re-registering its tools", async () => {
     const { session } = makeSession();

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { SETTLE_MS, START_SPACING_MS } from "../../src/project/manager";
+import { endSessionTurn, failSessionTurn, messageWorker } from "./helpers/project-scenarios";
 import { setupWorkerProject } from "./helpers/project-worker";
 import { useRecoveryClock } from "./projectHarness";
 
@@ -22,7 +23,7 @@ it("blocks a pending dialog but accepts a Lead message while the unfinished task
   };
   s.emit("ui_dialog_request", dialog);
   expect(manager.awaitsUser(worker)).toBe(true);
-  expect(await call(lead, "project_status")).toContain("not lead-dispatchable (waiting for user)");
+  expect(await call(lead, "project_status")).toContain("pending dialog waiting for the user");
   await expect(send()).rejects.toThrow("waiting for the user");
   s.emit("ui_dialog_resolved", dialog);
 
@@ -36,7 +37,7 @@ it("blocks a pending dialog but accepts a Lead message while the unfinished task
   const unread = worker.unseen;
   expect(worker.hasPendingDialogs).toBe(false);
   expect(manager.awaitsUser(worker)).toBe(true);
-  expect(await call(lead, "project_status")).toContain("idle; lead-dispatchable");
+  expect(await call(lead, "project_status")).toContain(" — idle — last reply: Parser checked.");
   await expect(send()).resolves.toContain("starts are spaced out");
   expect(worker.hasQueuedInput).toBe(true);
   expect(manager.awaitsUser(worker)).toBe(false);
@@ -59,20 +60,109 @@ it("blocks a pending dialog but accepts a Lead message while the unfinished task
   expect(waiting).toHaveBeenCalledTimes(1);
 });
 
-it.each([
-  ["taken_over", "user took over", "taken over by the user"],
-  ["user_stopped", "stopped by user", "stopped by the user"],
-  ["unreported", "user's own", "the user's own session"],
-])("reports and enforces the %s ownership blocker", async (state, status, error) => {
-  const { worker, lead, call, manager, endTurn } = await setupWorkerProject(task);
-  if (state === "taken_over") {
-    endTurn(worker);
-    await worker.sendMessage("Work with me here");
-  } else if (state === "user_stopped") worker.abortAll();
-  else manager.setReporting(worker.id, false);
+it.each(["direct message", "backend slash command", "Stop"])(
+  "suppresses old panel notices after user %s, but accepts Lead operations and resumes notices",
+  async (action) => {
+    const { worker, lead, call, endTurn, session, restart, manager } =
+      await setupWorkerProject(task);
+    const backend = session(worker);
+    if (action !== "Stop") {
+      failSessionTurn(backend, "Connection lost");
+      expect(worker.pendingTurnFailures()).toHaveLength(1);
+      const input =
+        action === "direct message" ? "Review the first pass with me." : "/backend-prompt";
+      await worker.sendMessage(input);
+      expect(backend.sent.at(-1)).toBe(input);
+      endTurn(worker);
+    } else {
+      backend.emit("event", { kind: "text_delta", content: "First pass in progress." });
+      vi.spyOn(backend, "abort").mockImplementationOnce(() =>
+        endSessionTurn(backend, { interrupted: true }),
+      );
+      worker.abortAll();
+    }
 
-  expect(await call(lead, "project_status")).toContain(`not lead-dispatchable (${status})`);
-  await expect(
-    call(lead, "message_session", { session_id: worker.id, message: "Check tests too" }),
-  ).rejects.toThrow(error);
+    const restored = restart(worker);
+    manager.recheckWorkers();
+    await vi.advanceTimersByTimeAsync(SETTLE_MS);
+    const notices = () =>
+      lead.messages.filter((m) => m.from?.role === "panel").map((m) => m.content);
+    expect(notices()).toEqual([]);
+    expect(restored.lastDelivered()[0]).toMatchObject(
+      action === "Stop" ? { stopped: "user", answered: true } : { since: true, answered: true },
+    );
+    expect(restored.pendingTurnFailures()).toEqual([]);
+
+    const args = { session_id: worker.id };
+    expect(await call(lead, "stop_session", args)).toBe('Stopped "worker".');
+    expect(await call(lead, "archive_session", args)).toBe('Archived "worker".');
+    expect(restored.isArchived).toBe(true);
+
+    const message = messageWorker(call, lead, restored);
+    expect(await message("Check tests too")).toBe('Sent to "worker".');
+    expect(restored.isArchived).toBe(false);
+    expect(session(restored).sent.at(-1)).toBe("[From the project lead]\n\nCheck tests too");
+    expect(restored.lastDelivered()[0]).toMatchObject({ since: false, stopped: undefined });
+    session(restored).emit("event", { kind: "text_delta", content: "Tests passed." });
+    endTurn(restored);
+    await vi.advanceTimersByTimeAsync(SETTLE_MS);
+    expect(notices()).toEqual([
+      expect.stringContaining('No report on your message "Check tests too"'),
+    ]);
+
+    await message("Run the integration tests");
+    failSessionTurn(session(restored), "Provider unavailable");
+    await vi.advanceTimersByTimeAsync(SETTLE_MS);
+    expect(notices().slice(1)).toEqual([
+      expect.stringContaining('Worker turn failed on your message "Run the integration tests"'),
+    ]);
+  },
+);
+
+it("runs a Lead follow-up queued behind a reporting worker's user turn", async () => {
+  const { worker, lead, call, session, endTurn } = await setupWorkerProject(task);
+  await worker.sendMessage("Review this with me.");
+  const message = messageWorker(call, lead, worker);
+  expect(await message("Apply the review findings")).toContain("queued");
+  endTurn(worker);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(session(worker).sent.at(-1)).toBe("Review this with me.");
+  endTurn(worker);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(session(worker).sent.at(-1)).toBe("[From the project lead]\n\nApply the review findings");
+  expect(worker.lastDelivered()[0].since).toBe(false);
+  session(worker).emit("event", { kind: "text_delta", content: "Applied the findings." });
+  endTurn(worker);
+  await vi.advanceTimersByTimeAsync(SETTLE_MS);
+  expect(lead.messages.filter((m) => m.from?.role === "panel").map((m) => m.content)).toEqual([
+    'No report on your message "Apply the review findings" (its turn ended).\n\nIts last reply:\n\nApplied the findings.',
+  ]);
 });
+
+it.each(["user-created", "reporting switched off"])(
+  "marks and protects an unreported worker (%s)",
+  async (state) => {
+    const { worker, lead, call, manager, host, project, endTurn } = await setupWorkerProject(task);
+    endTurn(worker);
+    const own =
+      state === "user-created"
+        ? host.createWorkspace("mine", worker.cwd, {
+            projectId: project.id,
+            role: "worker",
+            unreported: true,
+          })
+        : worker;
+    if (own === worker) manager.setReporting(worker.id, false);
+    else host.addAgent(own, "A", "gpt-6-astra", "a", "c");
+
+    expect(await call(lead, "project_status")).toContain(
+      `- ${own.id} "${own.name}" (the user's own: does not report to you)`,
+    );
+    for (const tool of ["message_session", "stop_session", "archive_session"]) {
+      await expect(
+        call(lead, tool, { session_id: own.id, message: "Check tests too" }),
+      ).rejects.toThrow("the user's own session");
+    }
+    expect(own.isArchived).toBe(false);
+  },
+);

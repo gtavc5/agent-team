@@ -112,7 +112,7 @@ describe("a folder's project", () => {
     const project = manager.list()[0];
     expect(project.root).toBe(root);
     expect(w.projectLink).toEqual({ projectId: project.id, role: "worker", unreported: true });
-    const tools = manager.toolsFor(w)!.tools.map((t) => t.name);
+    const tools = manager.toolsFor(w).tools.map((t) => t.name);
     expect(tools).toContain("search_history");
     expect(tools).not.toContain("finish_task");
   });

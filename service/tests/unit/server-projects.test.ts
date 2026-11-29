@@ -17,6 +17,7 @@ import { workerBoardToolNames } from "./helpers/project-scenarios";
 import { PushStore } from "../../src/push/store";
 import { Server } from "../../src/server/server";
 import { ProjectManager, SETTLE_MS } from "../../src/project/manager";
+import { standaloneToolset } from "../../src/project/tools";
 import {
   closeHistory,
   historyOf,
@@ -1121,6 +1122,62 @@ describe("server restart with projects", () => {
     expect(startSessionDescription()).toContain('Dispatch hints: "Two": Second dispatch hint.');
     expect(startSessionDescription()).not.toContain('"One"');
     expect(startSessionDescription()).not.toContain("First dispatch hint");
+  });
+
+  it("installs and refreshes standalone instructions on restore, detach, add and replace", async () => {
+    vi.spyOn(LocalHost.prototype, "discoverPiModels").mockResolvedValue([
+      { id: "demo/model", provider: "demo", modelId: "model" },
+    ]);
+    const { writeConfig, start } = seed();
+    const source = '[user]\nlanguage="Icelandic"\n[pi]\n';
+    writeConfig(source);
+    const { frames, send, waitForFrame } = await start();
+    const restored = sessionsByAgent.get("a-o")!;
+    expect(restored.panelTools).toEqual(standaloneToolset("Icelandic"));
+
+    const original = sessionsByAgent.get("a-live")!;
+    expect(original.panelTools?.tools.map((t) => t.name)).toContain("finish_task");
+    send({ type: "delete_project", projectId: "proj-1" });
+    await waitForFrame("project_deleted", "project deletion");
+    expect(original.panelTools).toEqual(standaloneToolset("Icelandic"));
+
+    send({
+      type: "add_agent",
+      workspaceId: "ws-live",
+      name: "Standalone",
+      model: "gpt-6-astra",
+      avatar: "S",
+      color: "blue",
+    });
+    await waitForFrame("agent_added", "standalone agent", (f) => f.workspaceId === "ws-live");
+    const addedId = (frames.find(frameOfType("agent_added"))!.agent as { id: string }).id;
+    const added = sessionsByAgent.get(addedId)!;
+    expect(added.panelTools).toEqual(standaloneToolset("Icelandic"));
+
+    send({
+      type: "send_message",
+      workspaceId: "ws-live",
+      target: "a-live",
+      content: "/model demo/model",
+    });
+    await waitForFrame(
+      "agent_updated",
+      "standalone replacement",
+      (f) => f.workspaceId === "ws-live" && (f.agent as AgentState).model === "demo/model",
+    );
+    const replaced = sessionsByAgent.get("a-live")!;
+    expect(replaced).not.toBe(original);
+    expect(replaced.panelTools).toEqual(standaloneToolset("Icelandic"));
+
+    writeConfig(source.replace("Icelandic", "简体中文"));
+    await waitForFrame(
+      "identities_update",
+      "standalone language reload",
+      (f) => (f.user as { language?: string }).language === "简体中文",
+    );
+    for (const session of [restored, added, replaced]) {
+      expect(session.panelTools).toEqual(standaloneToolset("简体中文"));
+    }
   });
 
   it("refreshes existing lead tools when only a preset dispatch hint changes or is removed", async () => {

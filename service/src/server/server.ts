@@ -1130,11 +1130,10 @@ export class Server {
       permissionMode,
       ...(backend === "pi" && this.piConfig()),
     });
-    const tools = this.projects.toolsFor(workspace);
-    if (tools) workspace.agents.get(agent.id)?.session.setPanelTools?.(tools);
+    const entry = workspace.agents.get(agent.id);
+    entry?.session.setPanelTools?.(this.projects.toolsFor(workspace));
     this.persistWorkspaceNow(workspace.id);
     // With its runtime state (effort, the levels it takes), as agent_updated sends it.
-    const entry = workspace.agents.get(agent.id);
     this.agentCommands(workspace.id, agent.id, []);
     this.broadcastUI({
       type: "agent_added",
@@ -1167,7 +1166,8 @@ export class Server {
         );
       }
       const presets = this.config.presets;
-      if (
+      const languageChanged = this.config.user.language !== previousLanguage;
+      const presetsChanged =
         presets.length !== previousPresets.length ||
         presets.some(
           (preset, i) =>
@@ -1175,18 +1175,11 @@ export class Server {
             preset.model !== previousPresets[i].model ||
             preset.effort !== previousPresets[i].effort ||
             preset.when_to_use !== previousPresets[i].when_to_use,
-        )
-      ) {
+        );
+      if (presetsChanged || languageChanged) {
         for (const workspace of this.workspaces.values()) {
           if (workspace.projectLink?.role === "lead") this.refreshLeadTools(workspace);
-        }
-      }
-      if (this.config.user.language !== previousLanguage) {
-        for (const workspace of this.workspaces.values()) {
-          if (workspace.projectLink?.role === "lead") this.refreshLeadTools(workspace);
-          else if (workspace.projectLink) {
-            this.applyPanelTools(workspace, true);
-          }
+          else if (languageChanged) this.applyPanelTools(workspace);
         }
       }
       this.broadcastUI({ type: "identities_update", user: this.config.user, presets });
@@ -1694,10 +1687,9 @@ export class Server {
     this.applyPanelTools(workspace);
   }
 
-  private applyPanelTools(workspace: Workspace, clearMissing = false): void {
+  private applyPanelTools(workspace: Workspace): void {
     const tools = this.projects.toolsFor(workspace);
-    if (tools || clearMissing)
-      for (const agent of workspace.agents.values()) agent.session.setPanelTools?.(tools);
+    for (const agent of workspace.agents.values()) agent.session.setPanelTools?.(tools);
   }
 
   private workspaceTurnIdle(workspace: Workspace): void {
