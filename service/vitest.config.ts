@@ -6,6 +6,8 @@ import { parseCLI } from "vitest/node";
 const unit = {
   include: ["tests/**/*.test.{ts,mjs}"],
   tags: [
+    { name: "mixed-tier", description: "Run only explicitly tagged tests from this file in Fast" },
+    { name: "fast", description: "A Fast regression in a mixed-tier file" },
     { name: "shutdown-stress", description: "Orphan and leak stress for local Slow runs" },
     {
       name: "offline-migration",

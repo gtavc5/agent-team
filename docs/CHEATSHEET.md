@@ -29,14 +29,15 @@ For the one-time storage layout change, use the [offline migration procedure](DE
 
 To check for incoming dependency changes before pulling, run `git fetch && git diff --name-only HEAD..@{upstream} -- package-lock.json package.json service/package.json webview/package.json` and inspect any changed manifests.
 
-| Installed instance / change                                                              | Action                                                                                                                                |
-| ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| Code only; current server and launcher support deploy control                            | Use **staged update** below. Works before or after first cutover; the first job saves the running `dist/` as its rollback generation. |
-| Old server without deploy control, **no** staged release or unfinished transaction       | Schedule **unstaged maintenance** below. `deploy --verify` rebuilds in place and restarts immediately.                                |
-| Dependency manifest or `package-lock.json` changed                                       | Schedule downtime: dependencies are shared, not versioned with release files. See **dependency maintenance** below.                   |
-| Job reports `recoveryRequired` or a transaction remains after the controller has stopped | Stop updating. Inspect the journal and unit; see [recovery](DEPLOY.md#safe-deferred-deployment).                                      |
+| Installed instance / change                                               | Action                                                                                               |
+| ------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| Code only; running server and launcher support deploy control             | Use **safe deferred deployment** below.                                                              |
+| Service stopped, old control socket unavailable, or admission seal broken | Use **offline maintenance** below if the launcher and rollback release are compatible.               |
+| Dependency manifest or `package-lock.json` changed                        | Schedule downtime; see **dependency maintenance** below.                                             |
+| Data or dependencies incompatible with the prior release                  | Prepare a separate migration and restore plan; release rollback cannot restore data or dependencies. |
+| `recoveryRequired` or a journal remains after the controller exits        | Stop updating; see [cutover recovery](DEPLOY.md#cutover-recovery).                                   |
 
-**Staged update — from a clean installed checkout, with unchanged dependencies:**
+**Safe deferred deployment — clean installed checkout, unchanged dependencies.** From the panel, use only this deploy path and only with explicit authorization in the current turn:
 
 ```sh
 git pull --ff-only && ./scripts/yaat-service.sh deploy-deferred --when-idle --timeout 600
@@ -52,21 +53,21 @@ printf 'Deploy job ID: '; read -r id
 
 `succeeded` verifies the candidate. `rolled_back` verifies the prior release, **not** the update. A healthy manifest alone cannot distinguish them. `cancelled` or `timed_out` before cutover leaves the running service alone.
 
-**Unstaged maintenance — external shell, explicit downtime, sessions drained:**
+**Offline maintenance — external shell, authorized downtime, sessions drained and new work prevented:**
 
 ```sh
-git pull --ff-only && ./scripts/yaat-service.sh deploy --verify
+git pull --ff-only && ./scripts/yaat-service.sh deploy --offline --dry-run
 ```
 
-**Dependency maintenance:** Back up the instance and keep a restore plan for the previous checkout, dependencies and data. Drain sessions, prevent new work, and stop the service before replacing shared dependencies. For compatible changes, run in order and stop on any error:
+If the preview is correct, run `./scripts/yaat-service.sh deploy --offline --verify`. `--verify` is optional and runs checks before staging; `--no-build` is rejected. The controller stages and preflights a fresh release before stopping the service, then verifies the new process and assets. No old socket or seal is required. `rolled_back` is not update success. See the [offline cutover sequence](DEPLOY.md#offline-maintenance-deployment).
+
+**Dependency maintenance:** Drain sessions, prevent new work, and run `./scripts/yaat-service.sh stop`. Back up the stopped instance and keep a restore plan for the prior checkout, dependencies and data before replacing shared dependencies:
 
 ```sh
-./scripts/yaat-service.sh stop && git pull --ff-only && ./scripts/yaat-service.sh install-deps
+git pull --ff-only && ./scripts/yaat-service.sh install-deps
 ```
 
-- **Unstaged:** `./scripts/yaat-service.sh deploy --verify` builds, restarts and checks health.
-- **Already staged:** if the previous release can run with the new dependencies, `./scripts/yaat-service.sh start` to bring its control endpoint back; run `./scripts/yaat-service.sh health --wait 15`, then `./scripts/yaat-service.sh deploy-deferred --when-idle --timeout 600` and the status checks above. Keep users out until verification completes. Never use `deploy --verify` or edit `current` here.
-- **Incompatible with the previous release or its data:** use a separately prepared checkout/instance and an explicit migration and restore plan. The controller requires a running compatible server; a release rollback does not restore dependencies or migrate data back.
+If both releases are compatible with the new dependencies and existing data, run `./scripts/yaat-service.sh deploy --offline --verify` directly; do not start the old release just to get its socket back. If incompatible, use a separate migration and restore plan, not automatic release rollback.
 
 **Cancel, recover, prune:**
 
@@ -75,7 +76,7 @@ git pull --ff-only && ./scripts/yaat-service.sh deploy --verify
 ./scripts/yaat-service.sh deploy-gc             # optional cleanup after resolution, not a rollback
 ```
 
-If automatic rollback cannot be verified, inspect `.yaat/releases/transaction.json`, `current`, job status and the active unit **in the installed checkout**. Do not change pointers, prune or clear the journal as a shortcut.
+If automatic rollback cannot be verified, keep `.yaat/releases/transaction.json`. Inspect it, the pointers, job status (if available), and the target unit. Do not hand-edit the journal or pointers, prune, or redeploy while recovery is unresolved.
 
 ## Day-2 operations
 

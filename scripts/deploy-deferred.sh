@@ -35,11 +35,8 @@ sleep "$DELAY"
 
 cd "$REPO_DIR" || exit 1
 runtime_require_migrated "$BASE_DIR" "$REPO_DIR"
-deploy_lock || { echo 'Another deploy holds the release lock' >&2; exit 1; }
-if [ -L "$REPO_DIR/.yaat/releases/current" ] || [ -e "$REPO_DIR/.yaat/releases/transaction.json" ]; then
-  echo 'Use deploy-deferred --when-idle --timeout <seconds> for staged releases' >&2
-  exit 1
-fi
+deploy_lock_checked
+deploy_require_unstaged
 
 umask 077
 LOG="${YAAT_DEPLOY_LOG:-$BASE_DIR/logs/deploy.log}"

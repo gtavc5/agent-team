@@ -8,6 +8,7 @@ export default {
   test: {
     ...unit.test,
     projects: undefined,
+    tagsFilter: ["!mixed-tier or fast"],
     maxWorkers: Math.max(1, Math.min(5, Math.ceil(availableParallelism() / 2))),
     include:
       process.env.YAAT_TEST_REPORTER_FIXTURE === "1"
@@ -16,6 +17,7 @@ export default {
             "tests/snap/{snap,broadcast}.test.ts",
             "tests/unit/{instance-layout,deployment-scripts,filesystem-boundaries,migrate-layout,pi-tool-format,summary}.test.ts",
             "tests/unit/{codex-session,deterministic-process-exit,pi-workspace-regressions,project-dispatch,queue-cancel-restore}.test.ts",
+            "tests/unit/{pi-session,server-projects}.test.ts",
           ],
   },
 };

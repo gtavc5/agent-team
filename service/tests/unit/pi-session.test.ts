@@ -1,3 +1,4 @@
+// @module-tag mixed-tier
 import { deferred } from "./helpers/async";
 import { migrateInstance, migrationTest } from "./helpers/migrate-instance";
 import type { ChildProcess } from "node:child_process";
@@ -20,6 +21,7 @@ import type {
   StreamEvent,
 } from "../../src/session/types";
 
+import type { Entry } from "../snap/fixture";
 import { piFrame, piFrames, piReply } from "../snap/pi-wire";
 import { piIdleState, piPanelConnection, piReadyReport } from "./helpers/pi-wire-harness";
 
@@ -67,7 +69,7 @@ type HarnessOverrides = {
 
 function harness(override: HarnessOverrides = {}) {
   const dir = temp();
-  const cfg = { ...config(dir), ...override.config };
+  const cfg = { ...config(dir), piBridgeExtensionPath: "fixture", ...override.config };
   if (override.enabledModels)
     fs.writeFileSync(
       path.join(cfg.piAgentDir!, "settings.json"),
@@ -530,7 +532,18 @@ migrationTest("resumes the exact migrated Pi leaf without sending a new prompt",
   expect(promptTexts(h.clients[0].wire)).toEqual([]);
 });
 
-describe("Pi deployment retirement", () => {
+describe("Pi deployment retirement", { tags: ["fast"] }, () => {
+  it("leaves an unstarted session untouched", async () => {
+    const { session, factory } = harness();
+    const state = vi.fn();
+    const ui = vi.fn();
+    session.on("runState", state).on("extension_ui", ui);
+    await session.retireIdleProcess(new AbortController().signal);
+    expect(state).not.toHaveBeenCalled();
+    expect(ui).not.toHaveBeenCalled();
+    expect(factory).not.toHaveBeenCalled();
+  });
+
   it("holds a busy turn and can start a replacement after clean idle retirement", async () => {
     const active = harness({ retire: {} });
     await active.session.send("busy");
@@ -539,9 +552,34 @@ describe("Pi deployment retirement", () => {
     expect(active.clients[0].end).not.toHaveBeenCalled();
     const idle = harness({ retire: {} });
     await idle.session.ensureStarted();
+    const state = vi.fn();
+    idle.session.on("runState", state);
     await idle.session.retireIdleProcess(signal);
+    expect(idle.clients[0].end).toHaveBeenCalledOnce();
+    expect(state).not.toHaveBeenCalled();
     await idle.session.send("after unseal");
     expect(idle.clients).toHaveLength(2);
+  });
+
+  it("blocks a seal while an aborted idle process is still shutting down", async () => {
+    const { session, clients } = harness();
+    await session.ensureStarted();
+    const shutdown = clients[0].rpc.shutdown.bind(clients[0].rpc);
+    const closing = deferred();
+    vi.spyOn(clients[0].rpc, "shutdown").mockImplementation(async () => {
+      await closing.promise;
+      await shutdown();
+    });
+    session.abort();
+    try {
+      expect(session.deployBusy).toBe(true);
+      await expect(session.retireIdleProcess(new AbortController().signal)).rejects.toThrow(
+        "Pi is busy",
+      );
+    } finally {
+      closing.resolve();
+    }
+    await vi.waitFor(() => expect(session.deployBusy).toBe(false));
   });
 
   it("rejects deployment retirement when an idle process exits nonzero", async () => {
@@ -1562,9 +1600,64 @@ describe("PiSession dispatch and stream state", () => {
     h.session.setEffort("high");
     expect(h.session.optionsPending).toBe(true);
   });
-  it("locks synchronously, captures before the real stdin write, and separates receipts from settlement", async () => {
-    const h = harness({ disposition: "rejected", config: { model: "mock/test", effort: "high" } });
+  it(
+    "emits one idle transition when abort cancels an opening turn",
+    { tags: ["fast"] },
+    async () => {
+      const { session, factory } = harness();
+      const states: string[] = [];
+      session.on("runState", (state: string) => states.push(state));
+      const sending = session.send("stop during startup");
+      expect(states).toEqual(["working"]);
+      session.abort();
+      await expect(sending).resolves.toMatchObject({ disposition: "rejected" });
+      expect(states).toEqual(["working", "idle"]);
+      expect(factory).not.toHaveBeenCalled();
+    },
+  );
+
+  it(
+    "emits waiting and idle once when detached child status arrives after the turn settles",
+    { tags: ["fast"] },
+    async () => {
+      const h = harness();
+      const fixture = "pi-subagents-async";
+      const panel = fs
+        .readFileSync(path.join(__dirname, "../snap/pi", `${fixture}.jsonl`), "utf8")
+        .trim()
+        .split("\n")
+        .flatMap((line) => {
+          const entry = JSON.parse(line) as Entry;
+          return "panel" in entry ? [entry.panel] : [];
+        });
+      const capturedStatus = panel.find((p) => p.kind === "status")!;
+      const completion = panel.find((p) => p.kind === "jobs_changed")!;
+      const status = deferred<unknown>();
+      vi.spyOn(h.panel, "request").mockReturnValueOnce(status.promise).mockResolvedValue(null);
+      const states: string[] = [];
+      h.session.on("runState", (state: string) => states.push(state));
+      await h.session.send("pi-e2e-launch:reconcile");
+      for (const frame of piFrames(fixture)) {
+        if (frame.type !== "response") h.emit(frame);
+        if (frame.type === "agent_settled") break;
+      }
+      expect(states).toEqual(["working", "idle"]);
+      status.resolve(capturedStatus.result);
+      await vi.waitFor(() => expect(h.session.backgroundTaskList).toHaveLength(2));
+      expect(states).toEqual(["working", "idle", "waiting"]);
+      await h.register.mock.calls[0][0].onOp!(completion);
+      expect(states).toEqual(["working", "idle", "waiting", "idle"]);
+    },
+  );
+
+  it("separates a locked send's write, receipt and settlement", { tags: ["fast"] }, async () => {
+    const h = harness({
+      disposition: "rejected",
+      config: { model: "mock/test", effort: "high" },
+    });
     const s = h.session;
+    const states: string[] = [];
+    s.on("runState", (state: string) => states.push(state));
     const accepted = vi.fn();
     s.on("user_message_accepted", accepted);
     const commands = vi.fn();
@@ -1603,7 +1696,11 @@ describe("PiSession dispatch and stream state", () => {
     expect(accepted).not.toHaveBeenCalled();
     h.setDisposition("started");
     await expect(
-      s.send({ text: "[agent-team:report:report] started", inputId: "third", reportId: "report" }),
+      s.send({
+        text: "[agent-team:report:report] started",
+        inputId: "third",
+        reportId: "report",
+      }),
     ).resolves.toEqual({ disposition: "started" });
     const { event } = h.clients[0];
     event({ type: "agent_start" });
@@ -1624,6 +1721,7 @@ describe("PiSession dispatch and stream state", () => {
     expect(h.events.at(-1)).toMatchObject({ kind: "notice", level: "wakeup" });
     event({ type: "agent_settled" });
     expect(h.done).toHaveBeenCalledTimes(2);
+    expect(states).toEqual(Array.from({ length: 4 }, () => ["working", "idle"]).flat());
   });
 
   it("clears a finally failed retry and emits its final error once", async () => {

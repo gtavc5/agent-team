@@ -1,9 +1,11 @@
+// @module-tag mixed-tier
 // The real Server in-process over a seeded data dir, with in-memory sessions.
 import { deferred } from "./helpers/async";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import * as fs from "fs";
 import { savedAgent as agent, serverDirectories, watchClient } from "./helpers/seeded-server";
 import * as net from "node:net";
+import { ChildProcess } from "node:child_process";
 import { DeployControl } from "../../src/server/deploy-control";
 import * as path from "path";
 import WebSocket from "ws";
@@ -14,7 +16,7 @@ import { workerBoardToolNames } from "./helpers/project-scenarios";
 
 import { PushStore } from "../../src/push/store";
 import { Server } from "../../src/server/server";
-import { ProjectManager } from "../../src/project/manager";
+import { ProjectManager, SETTLE_MS } from "../../src/project/manager";
 import {
   closeHistory,
   historyOf,
@@ -27,6 +29,11 @@ import * as codex from "../../src/session/codex";
 import * as acpReadiness from "../../src/session/acp/auth";
 import { ACP } from "../../src/session/acp/auth";
 import { LocalHost } from "../../src/session/host";
+import { PanelBridge } from "../../src/session/panel-bridge";
+import { PiSession } from "../../src/session/pi";
+import { PiRpcClient } from "../../src/session/pi-rpc";
+import { piSessionWire, piSpawnArg } from "./helpers/pi-test-scenarios";
+import { piIdleState, piReadyReport } from "./helpers/pi-wire-harness";
 import { NATIVE_CODEX, QUOTA_AUTO_REFRESH_INTERVAL, type QuotaState } from "../../src/quota/schema";
 import { FakeSession } from "./fakes";
 import { historyMessage, userMessage } from "./helpers/history";
@@ -273,6 +280,7 @@ function seed(
     livePaused?: number;
     orphanPaused?: number;
     liveQueued?: boolean;
+    piWorkers?: boolean;
   } = {},
 ) {
   const { base, root, web } = serverDirectories("agent-team-server-projects-", (dir) =>
@@ -357,7 +365,21 @@ function seed(
       },
     ),
   ];
-  for (const s of states) saveWorkspace(base, s);
+  for (const s of states) {
+    if (opts.piWorkers && (s.id === "ws-w" || s.id === "ws-live")) {
+      s.archivedAt = null;
+      s.lastActivityAt = now;
+      for (const a of s.agents) {
+        a.model = "mock/test";
+        Object.assign(a.session.config, {
+          backend: "pi",
+          model: a.model,
+          piBridgeExtensionPath: "fixture",
+        });
+      }
+    }
+    saveWorkspace(base, s);
+  }
   saveIndex(
     base,
     states.map((s) => s.id),
@@ -519,6 +541,63 @@ describe("server restart with projects", () => {
     await waitForFrame("send_receipt", "admitted retry", matchesRequest("three"));
     expect(launches[0].prompts).toEqual(["schedule deploy", "keep this draft"]);
   });
+
+  it(
+    "seals without scheduling project timers when retiring started and unstarted Pi workers",
+    { tags: ["fast"] },
+    async () => {
+      vi.spyOn(LocalHost.prototype, "restoreSession").mockRestore();
+      vi.spyOn(LocalHost.prototype, "discoverPiModels").mockResolvedValue([]);
+      useRecoveryClock();
+      const dirs = seed({ piWorkers: true });
+      const exited = vi.fn();
+      const spawn = vi.spyOn(PiRpcClient, "spawn").mockImplementation((options = {}) => {
+        const id = piSpawnArg(options, "--session-id", "");
+        const { stdin, stdout } = piSessionWire({
+          state: piIdleState(id, path.join(dirs.base, "worker.jsonl")),
+          models: [{ provider: "mock", id: "test" }],
+          commands: [],
+          stats: {},
+        });
+        const child = new ChildProcess();
+        stdin.once("finish", () => {
+          Object.assign(child, { exitCode: 0 });
+          child.emit("exit", 0, null);
+          stdout.once("end", () => {
+            exited();
+            child.emit("close", 0, null);
+          });
+          stdout.end();
+        });
+        return new PiRpcClient({ stdin, stdout, child });
+      });
+      vi.spyOn(PanelBridge.prototype, "waitForReady").mockResolvedValue(piReadyReport("worker"));
+
+      const { server, rpc } = await dirs.start(true);
+      expect(server["projects"].get("proj-1")?.status).toBe("active");
+      const started = server["workspaces"].get("ws-live")?.resolveAgent()?.session;
+      const unstarted = server["workspaces"].get("ws-w")?.resolveAgent()?.session;
+      expect(started).toBeInstanceOf(PiSession);
+      expect(unstarted).toBeInstanceOf(PiSession);
+      await (started as PiSession).ensureStarted();
+      // Give setup its full settle window before measuring timers caused by the seal.
+      await vi.advanceTimersByTimeAsync(SETTLE_MS);
+      expect(unstarted?.getState().sessionId).toBeNull();
+      expect(spawn).toHaveBeenCalledOnce();
+
+      const status = await rpc({ cmd: "status" });
+      expect(
+        Object.fromEntries(Object.entries(status.blockers).filter(([, count]) => count)),
+      ).toEqual({});
+      expect(await rpc({ ...status, cmd: "seal", deployId: "job" })).toMatchObject({
+        sealed: true,
+        commitReady: true,
+        blockers: { projectTimers: 0 },
+      });
+      expect(exited).toHaveBeenCalledOnce();
+      expect(spawn).toHaveBeenCalledOnce();
+    },
+  );
 
   it("sends send_receipt on acceptance without waiting for cold-start session.send()", async () => {
     const { frames, rpc, prompt } = await startSeeded(undefined, true);
@@ -726,14 +805,20 @@ describe("server restart with projects", () => {
     );
     vi.spyOn(LocalHost.prototype, "quotaReader").mockReturnValue({ configured, read });
     const native = vi.spyOn(codex, "readCodexRateLimits").mockResolvedValue(nativeQuotaSample);
-    const { frames, send } = await start();
+    const { server, frames, send } = await start();
+    const refresh = vi.spyOn(server["quota"], "refresh");
     const latestQuota = () => quotaSnapshot(frames);
     const acpRow = (quota?: QuotaState) => quota?.rows.find((r) => r.provider === ACP);
     const initQuota = initialFrame(frames).quota as QuotaState;
     expect(initQuota.acpPrepareStep).toBe(acpReadiness.ACP_PREPARE_STEP);
     expect(acpRow(initQuota)?.reason).toBe("waiting for ACP setup");
     send({ type: "refresh_quota", force: true });
-    await until(() => latestQuota()?.refreshing === false, "manual quota refresh");
+    // The connection's automatic refresh can publish an idle snapshot before the manual request arrives.
+    await until(
+      () => refresh.mock.calls.some(([, options]) => options?.force) && !server["quota"].inFlight,
+      "manual quota refresh",
+    );
+    await until(() => latestQuota()?.refreshing === false, "completed quota snapshot");
     expect(acpRow(latestQuota())?.reason).toBe("waiting for ACP setup");
     await vi.advanceTimersByTimeAsync(3000);
     expect(read.mock.calls.map(([provider]) => [provider])).toEqual([["kimi-coding"]]);

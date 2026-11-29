@@ -73,6 +73,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
   private life: Life = { phase: "idle" };
   private generation = 0;
   private opening?: Turn;
+  private lastRunState: host.RunState;
   private disposed = false;
   private stopping?: Promise<boolean>;
   private bridge: PanelBridge;
@@ -108,7 +109,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       (event) => {
         this.event(event);
         this.emit("backgroundTasks");
-        this.emit("runState", this.runState);
+        this.syncRunState();
       },
       async (method, params) => {
         const engine = this.engine;
@@ -117,6 +118,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       },
       restored?.asyncTasks,
     );
+    this.lastRunState = this.runState;
     if (restored?.asyncTasks?.length)
       setImmediate(() => void this.children.recover(this.file ?? this.sessionId));
   }
@@ -156,7 +158,12 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     return !!this.stopping;
   }
   get deployBusy() {
-    return this.runState !== "idle" || !!this.dialogs.size || this.life.phase === "starting";
+    return (
+      this.runState !== "idle" ||
+      !!this.dialogs.size ||
+      this.life.phase === "starting" ||
+      this.life.phase === "closing"
+    );
   }
   getState(): host.SessionState {
     return {
@@ -199,9 +206,15 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     this.boundary = source;
   }
   private event = (e: host.StreamEvent) => this.emit("event", e);
+  private syncRunState() {
+    const state = this.runState;
+    if (state === this.lastRunState) return;
+    this.lastRunState = state;
+    this.emit("runState", state);
+  }
   private set(life: Life) {
     this.life = life;
-    this.emit("runState", this.runState);
+    this.syncRunState();
   }
   async ensureStarted(): Promise<void> {
     if (this.disposed) throw new Error("Pi session is disposed");
@@ -349,6 +362,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       envelope.panelContext === undefined &&
       /^\/compact(?:\s+([\s\S]+))?$/.exec(envelope.text.trim());
     try {
+      this.syncRunState();
       const images = attachments(this.config.uploadsDir, envelope.attachmentIds);
       if (compact && images?.length) throw new Error("/compact does not accept attachments");
       await this.ensureStarted();
@@ -414,7 +428,10 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       if (this.turn === turn || this.opening === turn) await this.close(reason);
       throw error;
     } finally {
-      if (this.opening === turn) this.opening = undefined;
+      if (this.opening === turn) {
+        this.opening = undefined;
+        this.syncRunState();
+      }
     }
   }
   private releasePrompt(turn: Turn) {
@@ -787,7 +804,8 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     signal.throwIfAborted();
     if (this.deployBusy) throw new Error("Pi is busy");
     const engine = this.engine;
-    if (engine) await engine.rpc.retire();
+    if (!engine) return;
+    await engine.rpc.retire();
     if (this.engine === engine) await this.close("Pi retired");
     signal.throwIfAborted();
   }

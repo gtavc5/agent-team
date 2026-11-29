@@ -1,10 +1,16 @@
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { createServer as httpServer } from "node:http";
+import { createServer as unixServer, type AddressInfo } from "node:net";
+import { promisify } from "node:util";
 import {
+  chmodSync,
   cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readlinkSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -742,6 +748,210 @@ unixSuite("yaat-service.sh install-deps", shellTest, () => {
     expect(output.replaceAll("\\ ", " ")).toContain(nvm.npm);
     expect(output).toContain("install --global=false --location=project --prefix");
     expectAbsent(trace, base, join(scratch, "units"));
+  });
+});
+
+unixSuite("staged maintenance from the external shell", shellTest, () => {
+  const legacyCommands = [
+    ["yaat-service", ["deploy"]],
+    ["yaat-service", ["deploy-deferred", "0"]],
+    ["deploy-deferred", ["0"]],
+  ] as const;
+
+  it("previews without writes and rejects conflicting options before any actions", () => {
+    expectContains(
+      ok("yaat-service", ["deploy", "--offline", "--dry-run", "--verify"]),
+      "npm test before staging",
+      "stop, switch, start",
+    );
+    for (const command of ["start", "deploy-deferred", "deploy-gc"])
+      expectFailure(run("yaat-service", ["--offline", command]), "only supported with deploy");
+    expectFailure(run("yaat-service", ["deploy", "--offline", "--no-build"]), "--no-build");
+    expectAbsent(trace, base, join(root, ".yaat"));
+  });
+
+  it("does not create a job or change pointers if another deploy holds the lock", () => {
+    const current = join(releasesDir(), "current");
+    link("gen-keep", current);
+    const result = spawnSync(
+      "/bin/bash",
+      [
+        "-c",
+        "REPO_DIR=$PWD; source scripts/deploy-lock.sh; deploy_lock && scripts/yaat-service.sh deploy --offline --verify",
+      ],
+      { cwd: root, env, encoding: "utf8" },
+    );
+    expectFailure(result, "Another deploy holds the release lock");
+    expect(readlinkSync(current)).toBe("gen-keep");
+    expectAbsent(
+      trace,
+      base,
+      join(releasesDir(), "jobs"),
+      join(releasesDir(), "previous"),
+      join(releasesDir(), "transaction.json"),
+    );
+  });
+
+  it("distinguishes a staged checkout from orphaned and corrupt transactions", () => {
+    const journal = join(releasesDir(), "transaction.json");
+    link("gen-keep", join(releasesDir(), "current"));
+    for (const [script, args] of legacyCommands)
+      expectFailure(
+        run(script, [...args]),
+        "deploy-deferred --when-idle --timeout",
+        "deploy --offline",
+      );
+    const status = seedFile(
+      join(releasesDir(), "jobs/lost/status.json"),
+      JSON.stringify({ id: "lost", phase: "restarting" }),
+    );
+    for (const record of [
+      "{",
+      JSON.stringify({
+        id: "lost",
+        candidate: "gen-lost",
+        prior: "gen-keep",
+        controllerPid: process.pid,
+      }),
+    ]) {
+      writeFileSync(journal, record);
+      for (const [script, args] of [
+        ...legacyCommands,
+        ["yaat-service", ["deploy", "--offline", "--verify"]] as const,
+      ]) {
+        const result = run(script, [...args]);
+        expectFailure(result, "manually inspect transaction.json, current, and the target unit");
+        expect(result.stderr).not.toMatch(/deploy --offline|deploy-deferred|deploy-status/);
+      }
+      expect(read(journal)).toBe(record);
+      expect(readlinkSync(join(releasesDir(), "current"))).toBe("gen-keep");
+      expect(readdirSync(join(releasesDir(), "jobs"))).toEqual(["lost"]);
+      expect(JSON.parse(read(status))).toMatchObject({ phase: "restarting" });
+      expectAbsent(trace, base, join(releasesDir(), "previous"));
+    }
+  });
+
+  it("cuts over a stopped service and routes concurrent callers to the live job", async () => {
+    // Short private socket path also works under macOS's Unix socket length limit.
+    const instance = realpathSync(mkdtempSync("/tmp/yaat-maint-"));
+    onTestFinished(() => rmSync(instance, { recursive: true, force: true }));
+    const runDir = join(instance, "run");
+    mkdirSync(runDir, { mode: 0o700 });
+    const prior = join(releasesDir(), "gen-old");
+    mkdirSync(prior, { recursive: true, mode: 0o700 });
+    link("gen-old", join(releasesDir(), "current"));
+    for (const file of [
+      "instance-layout-v1",
+      "server.js",
+      "history-worker.js",
+      "webview/index.html",
+      "webview/manifest.webmanifest",
+    ])
+      seedFile(join(prior, file), "old");
+    const manifest = '{"icons":[{"src":"/icons/test.png"}]}';
+    const doctor = JSON.stringify({
+      facts: {
+        startup: { value: "offline checks passed" },
+        acpRemoteAuth: { value: "unverified offline" },
+      },
+      issues: [],
+    });
+    executable(
+      dirname(nvm.npm),
+      "npm",
+      `echo "$*" >> "$TRACE"
+if [[ \${2:-} == build ]]; then
+  cd "$YAAT_BUILD_OUT_DIR"; mkdir -p webview/icons; touch instance-layout-v1 history-worker.js pi-extension.mjs webview/index.html
+  printf %s ${shellQuote(manifest)} > webview/manifest.webmanifest; printf icon > webview/icons/test.png
+  printf %s ${shellQuote(`console.log(${JSON.stringify(doctor)});`)} > server.js
+fi`,
+    );
+    const running = join(instance, "started");
+    executable(
+      bin,
+      "systemctl",
+      `echo "$*" >> "$TRACE"
+case "$*" in
+  *ExecStart*) echo ${shellQuote(`{ path=${root}/scripts/start-server.sh ; }`)} ;;
+  *MainPID*) if [[ -f ${shellQuote(running)} ]]; then echo ${process.pid}; else echo 0; fi ;;
+  *' stop '*)
+    # These callers see the actual lock, journal, and controller process.
+    for entry in 'yaat-service.sh deploy' 'deploy-deferred.sh 0'; do
+      if scripts/$entry >> "$TRACE" 2>&1; then exit 91; fi
+    done ;;
+  *' start '*) touch ${shellQuote(running)} ;;
+  *) exit 92 ;;
+esac`,
+    );
+    const hits: string[] = [];
+    const http = httpServer((req, res) => {
+      hits.push(req.url!);
+      res.end(req.url === "/manifest.webmanifest" ? manifest : "icon");
+    });
+    http.listen(0, "127.0.0.1");
+    await once(http, "listening");
+    const port = (http.address() as AddressInfo).port;
+    const calls: string[] = [];
+    const sock = unixServer((client) =>
+      client.once("data", (data) => {
+        calls.push((JSON.parse(data.toString()) as { cmd: string }).cmd);
+        client.end(
+          JSON.stringify(
+            existsSync(running)
+              ? {
+                  installedRepoDir: root,
+                  baseDir: instance,
+                  label: "maintenance-test",
+                  releaseId: readlinkSync(join(releasesDir(), "current")),
+                  port,
+                  pid: process.pid,
+                  bootId: "new",
+                  sealed: false,
+                  blockers: {},
+                }
+              : { error: "old endpoint unavailable" },
+          ),
+        );
+      }),
+    );
+    try {
+      const socket = join(runDir, "deploy.sock");
+      sock.listen(socket);
+      await once(sock, "listening");
+      chmodSync(socket, 0o600);
+      const { stdout } = await promisify(execFile)(
+        join(root, "scripts/yaat-service.sh"),
+        [
+          "deploy",
+          "--offline",
+          "--verify",
+          "--base-dir",
+          instance,
+          "--label",
+          "maintenance-test",
+          "--port",
+          String(port),
+        ],
+        { cwd: root, env, timeout: 12000 },
+      );
+      const { id, job } = scheduledJob();
+      expect(stdout).toContain(`Offline deploy ${id}: succeeded`);
+      expect(JSON.parse(read(join(job, "status.json")))).toMatchObject({
+        id,
+        mode: "offline",
+        phase: "succeeded",
+      });
+      expect(traceLines().filter((line) => line.includes(`deploy-status ${id}`))).toHaveLength(2);
+      expect(traces()).toMatch(/run check\ntest\nrun build -w webview/);
+      expect(readlinkSync(join(releasesDir(), "current"))).toBe(`gen-${id}`);
+      expect(readlinkSync(join(releasesDir(), "previous"))).toBe("gen-old");
+      expect(calls).toEqual(["status", "status"]);
+      expect(hits).toEqual(["/manifest.webmanifest", "/icons/test.png"]);
+      expectAbsent(join(releasesDir(), "transaction.json"));
+    } finally {
+      sock.close();
+      http.close();
+    }
   });
 });
 

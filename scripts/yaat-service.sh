@@ -58,6 +58,7 @@ USERNAME="agent"
 PASSWORD=""
 NO_AUTH=0
 NO_BUILD=0
+OFFLINE=0
 NO_START=0
 VERIFY=0
 FORCE=0
@@ -83,9 +84,10 @@ Commands:
   doctor [--json]           Inspect startup and local auth without writing or connecting
   logs                      View service logs (-n <lines>, --no-follow)
   health                    Check http://127.0.0.1:<port>/manifest.webmanifest
-  deploy                    Build, restart, and wait for health (--verify)
+  deploy                    Unstaged only: build, restart, and wait for health
+  deploy --offline          External maintenance shell: stage, stop, switch, start, verify or roll back
   deploy-deferred --when-idle --timeout <sec>  Stage and schedule a safe deploy (systemd or launchd)
-  deploy-status <id>        Show deferred deployment state
+  deploy-status <id>        Show staged deployment state (deferred or offline)
   deploy-cancel <id>        Cancel before cutover
   deploy-gc                 Prune finished staging jobs and unused generations older than one day
   deploy-deferred [delay]   Legacy disruptive deploy for an unstaged instance
@@ -103,7 +105,8 @@ Options:
   --username <name>         Auth username for init-config (default: agent)
   --password <pw>           Auth password for init-config (default: random)
   --no-auth                 Omit [auth] in init-config and bind 127.0.0.1 if --host unset
-  --no-build                Skip npm run build in install/deploy
+  --offline                 Only with deploy; always build a fresh generation (supports --dry-run, --verify)
+  --no-build                Skip npm run build in install/deploy (incompatible with --offline)
   --no-start                Write service file in install without loading/starting it
   --verify                  Run npm run check && npm test in deploy before building
   --force                   Overwrite existing config.toml in init-config
@@ -283,6 +286,10 @@ while [ "$#" -gt 0 ]; do
       NO_BUILD=1
       shift
       ;;
+    --offline)
+      OFFLINE=1
+      shift
+      ;;
     --no-start)
       NO_START=1
       shift
@@ -349,6 +356,12 @@ done
 if [ -z "$SUBCOMMAND" ]; then
   usage
   exit 1
+fi
+
+if [ "$OFFLINE" -eq 1 ]; then
+  [ "$SUBCOMMAND" = deploy ] || die '--offline is only supported with deploy'
+  [ "$NO_BUILD" -eq 0 ] || die '--offline cannot be combined with --no-build'
+  [ -z "$EXTRA_ARGS" ] && [ -z "$WAIT_SEC" ] || die 'deploy --offline takes no delay or --wait'
 fi
 
 if [ "$DOCTOR_JSON" -eq 1 ] && [ "$SUBCOMMAND" != doctor ]; then
@@ -1222,12 +1235,21 @@ prepare_deploy_runtime() {
 }
 
 cmd_deploy() {
-  if [ "$DRY_RUN" -eq 0 ]; then
-    deploy_lock || die 'Another deploy holds the release lock'
+  if [ "$DRY_RUN" -eq 0 ]; then deploy_lock_checked; else deploy_check_journal; fi
+  if [ "$OFFLINE" -eq 1 ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+      if [ "$VERIFY" -eq 1 ]; then printf '[dry-run] npm run check && npm test before staging\n'; fi
+      printf '[dry-run] stage and preflight a fresh generation; stop, switch, start, verify or roll back\n'
+      return
+    fi
+    prepare_deploy_runtime
+    export_deploy_target
+    local job flags=()
+    job="$("$YAAT_NODE_BIN" -e 'console.log(require("node:crypto").randomUUID())')"
+    if [ "$VERIFY" -eq 1 ]; then flags+=(verify); fi
+    exec "$YAAT_NODE_BIN" "$REPO_DIR/scripts/deploy-controller.mjs" offline "$REPO_DIR" "$job" ${flags[@]+"${flags[@]}"}
   fi
-  if [ -L "$REPO_DIR/.yaat/releases/current" ] || [ -e "$REPO_DIR/.yaat/releases/transaction.json" ]; then
-    die 'Use deploy-deferred --when-idle --timeout <seconds> for staged releases'
-  fi
+  deploy_require_unstaged
   local wait="${WAIT_SEC:-15}"
   prepare_deploy_runtime
   if [ "$VERIFY" -eq 1 ]; then
@@ -1294,6 +1316,12 @@ enqueue_darwin_deploy() (
   "$LAUNCHCTL_BIN" bootstrap "gui/$UID_VAL" "$plist"
 )
 
+export_deploy_target() {
+  export AGENT_TEAM_PORT="$PORT" AGENT_TEAM_BASE_DIR="$BASE_DIR" YAAT_SERVICE_LABEL="$LABEL"
+  export YAAT_SYSTEMCTL_BIN="$SYSTEMCTL_BIN" YAAT_LAUNCHCTL_BIN="$LAUNCHCTL_BIN"
+  export YAAT_UID="$UID_VAL" YAAT_SERVICE_OS="$OS_NAME" YAAT_PLIST_DIR="$PLIST_DIR"
+}
+
 cmd_deploy_safe() {
   local enqueue
   case "$OS_NAME" in
@@ -1312,9 +1340,7 @@ cmd_deploy_safe() {
   job="$("$YAAT_NODE_BIN" -e 'console.log(require("node:crypto").randomUUID())')"
   local controller="$REPO_DIR/scripts/deploy-controller.mjs"
   "$YAAT_NODE_BIN" "$controller" prepare "$REPO_DIR" "$job"
-  export AGENT_TEAM_PORT="$PORT" AGENT_TEAM_BASE_DIR="$BASE_DIR" YAAT_SERVICE_LABEL="$LABEL"
-  export YAAT_SYSTEMCTL_BIN="$SYSTEMCTL_BIN"
-  export YAAT_LAUNCHCTL_BIN="$LAUNCHCTL_BIN" YAAT_UID="$UID_VAL" YAAT_SERVICE_OS="$OS_NAME" YAAT_PLIST_DIR="$PLIST_DIR"
+  export_deploy_target
   if ! DEPLOY_JOB_ID="$job" "$enqueue" "$REPO_DIR/scripts/deploy-deferred.sh" --when-idle --timeout "$DEPLOY_TIMEOUT" --job "$job"; then
     "$YAAT_NODE_BIN" "$controller" launch-failed "$REPO_DIR" "$job"
     die "Could not schedule safe deploy $job via $enqueue; no fallback"
@@ -1342,6 +1368,9 @@ cmd_deploy_deferred() {
   if [ "$WHEN_IDLE" -eq 1 ]; then cmd_deploy_safe; return; fi
   local delay="${EXTRA_ARGS:-10}"
   is_uint "$delay" || die "delay must be a non-negative integer (got '$delay')"
+  # Give the caller the blocker now; the delayed worker rechecks under lock.
+  deploy_check_journal
+  deploy_require_unstaged
   local script="$REPO_DIR/scripts/deploy-deferred.sh"
   [ -x "$script" ] || [ -f "$script" ] || die "missing $script"
   prepare_deploy_runtime
