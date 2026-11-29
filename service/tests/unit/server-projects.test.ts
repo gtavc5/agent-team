@@ -341,6 +341,43 @@ const readState = (base: string, id: string): WorkspaceState => {
 };
 
 describe("server project boundaries", () => {
+  it("creates a project leaf but not a session leaf", { tags: ["fast"] }, async () => {
+    const { base, frames, send, waitForFrame } = await startSeeded();
+    const root = path.join(base, "new-project");
+    send({ type: "create_workspace", path: root });
+    await waitForFrame("error", "missing session directory");
+    expect(frames.find(frameOfType("error"))?.message).toBe(`Not a directory: ${root}`);
+    expect(fs.existsSync(root)).toBe(false);
+
+    send({ type: "create_project", root, name: "New project" });
+    await until(
+      () => hasFrame(frames, "project_updated") || framesOfType(frames, "error").length > 1,
+      "project creation outcome",
+    );
+    expect(frames.find(frameOfType("project_updated"))?.project).toMatchObject({
+      root,
+      name: "New project",
+    });
+    expect(fs.statSync(root).isDirectory()).toBe(true);
+  });
+
+  it("keeps cwd strict and rolls back on model failure", { tags: ["fast"] }, async () => {
+    const { base, frames, send, waitForFrame } = await startSeeded();
+    const root = path.join(base, "new-project");
+    const cwd = path.join(base, "missing-cwd");
+    send({ type: "create_project", root, cwd });
+    await waitForFrame("error", "invalid cwd");
+    expect(frames.find(frameOfType("error"))?.message).toBe(`Not a directory: ${cwd}`);
+    expect(fs.existsSync(root)).toBe(false);
+    expect(fs.existsSync(cwd)).toBe(false);
+
+    send({ type: "create_project", root, model: "unavailable-model" });
+    const isModelError = (f: Frame) =>
+      (f.issue as { code?: string } | undefined)?.code === "invalid_explicit_model";
+    await waitForFrame("error", "invalid model", isModelError);
+    expect(fs.existsSync(root)).toBe(false);
+  });
+
   it("treats the lead's own turn as busy, then gates sends and resumes after unseal", async () => {
     const { prompt, rpc, waitForFrame } = await startSeeded(undefined, true);
     prompt("ws-lead", "schedule deploy", { requestId: "one" });

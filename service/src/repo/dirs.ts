@@ -45,12 +45,56 @@ export function completeDirs(prefix: string, limit = 50): string[] {
     .map((n) => path.join(dir, n) + path.sep);
 }
 
+function normalizeDirPath(input: string): string | null {
+  let p = input.trim();
+  if (p === "~" || p.startsWith("~/")) p = path.join(os.homedir(), p.slice(1));
+  return path.isAbsolute(p) && !p.includes("\0") ? path.resolve(p) : null;
+}
+
 // Expand ~ and normalize; returns null unless the result is an existing directory.
 export function resolveWorkspacePath(input: string): string | null {
-  let p = input.trim();
-  if (!p) return null;
-  if (p === "~" || p.startsWith("~/")) p = path.join(os.homedir(), p.slice(1));
-  if (!path.isAbsolute(p)) return null;
-  p = path.resolve(p);
-  return isDirectory(p) ? p : null;
+  const target = normalizeDirPath(input);
+  return target && isDirectory(target) ? target : null;
+}
+
+export function ensureProjectDir(
+  input: string,
+): { path: string; created: boolean } | { error: string } {
+  const target = normalizeDirPath(input);
+  if (!target) return { error: `Not a directory: ${input}` };
+  const notDirectory = { error: `Not a directory: ${target}` };
+  const existing = () => (isDirectory(target) ? { path: target, created: false } : notDirectory);
+  try {
+    // A dangling symlink still occupies the target and must not be replaced.
+    fs.lstatSync(target);
+    return existing();
+  } catch (error) {
+    const { code, message } = error as NodeJS.ErrnoException;
+    // A file used as a parent can surface here as ENOTDIR, not ENOENT.
+    if (code !== "ENOENT" && code !== "ENOTDIR")
+      return { error: `Cannot inspect project directory: ${message}` };
+  }
+
+  const parent = path.dirname(target);
+  if (parent === target) return notDirectory;
+  const notParentDirectory = { error: `Parent is not a directory: ${parent}` };
+  try {
+    const entry = fs.lstatSync(parent);
+    if (!entry.isDirectory() && !(entry.isSymbolicLink() && isDirectory(parent)))
+      return notParentDirectory;
+  } catch (error) {
+    const { code, message } = error as NodeJS.ErrnoException;
+    if (code === "ENOENT") return { error: `Parent directory does not exist: ${parent}` };
+    if (code === "ENOTDIR") return notParentDirectory;
+    return { error: `Cannot inspect parent directory: ${message}` };
+  }
+
+  try {
+    fs.mkdirSync(target);
+    return { path: target, created: true };
+  } catch (error) {
+    const { code, message } = error as NodeJS.ErrnoException;
+    if (code === "EEXIST") return existing();
+    return { error: `Cannot create project directory: ${message}` };
+  }
 }

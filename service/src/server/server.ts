@@ -44,7 +44,7 @@ import {
 import { CommandInfo, type Backend, type PiAvailableModel } from "../session/types";
 import { HostRegistry, LocalHost } from "../session/host";
 import { codexProcessEnv, probeCodexAuth, type CodexAuthState } from "../session/codex";
-import { completeDirs, resolveWorkspacePath } from "../repo/dirs";
+import { completeDirs, ensureProjectDir, resolveWorkspacePath } from "../repo/dirs";
 import { GitScanner } from "../repo/scanner";
 import { HistoryService, sidebarHits } from "../workspace/history-service";
 import {
@@ -703,20 +703,37 @@ export class Server {
 
       case "create_project": {
         const { name } = msg;
-        const pathInput = (msg.root === undefined ? msg.path : msg.root) as string | null;
+        const pathInput = msg.root === undefined ? msg.path : msg.root;
         const { model, cwd: cwdInput } = msg;
-        const root = pathInput === null ? null : resolveWorkspacePath(pathInput ?? "");
-        const cwd = cwdInput === undefined ? undefined : resolveWorkspacePath(cwdInput as string);
-        if ((pathInput !== null && !root) || (cwdInput !== undefined && !cwd))
-          return this.sendError(ws, `Not a directory: ${pathInput}`);
-        return this.projectAction(ws, () =>
-          this.projects.create(
-            (name as string)?.trim() || (root ? path.basename(root) : "Untitled project"),
-            root ?? null,
-            model as string | undefined,
-            cwd ?? undefined,
-          ),
-        );
+        if (cwdInput !== undefined && typeof cwdInput !== "string")
+          return this.sendError(ws, "Invalid cwd: expected a directory path");
+        const cwd = cwdInput === undefined ? undefined : resolveWorkspacePath(cwdInput);
+        if (cwdInput !== undefined && !cwd)
+          return this.sendError(ws, `Not a directory: ${cwdInput}`);
+        if (pathInput !== null && typeof pathInput !== "string")
+          return this.sendError(ws, "Invalid project root: expected a directory path");
+        const dir = pathInput === null ? null : ensureProjectDir(pathInput);
+        if (dir && "error" in dir) return this.sendError(ws, dir.error);
+        const root = dir?.path ?? null;
+        return this.projectAction(ws, () => {
+          try {
+            this.projects.create(
+              (name as string)?.trim() || (root ? path.basename(root) : "Untitled project"),
+              root,
+              model as string | undefined,
+              cwd ?? undefined,
+            );
+          } catch (error) {
+            if (dir?.created) {
+              try {
+                fs.rmdirSync(dir.path);
+              } catch {
+                // Keep non-empty directories and preserve the original error.
+              }
+            }
+            throw error;
+          }
+        });
       }
 
       case "seal_project":

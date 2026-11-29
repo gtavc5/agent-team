@@ -132,8 +132,10 @@ describe("the lead's objective tools", () => {
     const { objectives, readObjective, addItems, updateItem } = await withObjective();
     await addItems({ tasks: ["one", "two"], decisions: ["q?"] });
     await addItems({ tasks: ["three"] });
-    await updateItem("t2", { state: "done" });
-    await updateItem("d1", { outcome: "yes" });
+    expect(await updateItem("t2", { state: "done" })).toBe(
+      "Updated a/x t2. Remaining todo: t1, t3.",
+    );
+    expect(await updateItem("d1", { outcome: "yes" })).toBe("Updated a/x d1.");
     await expect(updateItem("d1", { state: "done" })).rejects.toThrow("settle it with an outcome");
     await expect(updateItem("t9", { state: "done" })).rejects.toThrow("No item t9 in a/x");
     const [o] = objectives();
@@ -144,6 +146,8 @@ describe("the lead's objective tools", () => {
     expect(await readObjective()).toContain(
       "tasks:\n- t1 [todo] one\n- t2 [done] two\n- t3 [todo] three\n\ndecisions:\n- d1 open: q?",
     );
+    expect(await updateItem("t1", { state: "done" })).toBe("Updated a/x t1. Remaining todo: t3.");
+    expect(await updateItem("t3", { state: "done" })).toBe("Updated a/x t3.");
   });
 
   it("keeps a dropped objective as its title and reason, without accepting a done state", async () => {

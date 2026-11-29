@@ -354,7 +354,7 @@ export function leadToolset(
         "A “Your turn” badge alone does not block dispatch; check project_status. Do not message a worker with a pending dialog. If a worker asks the user a question, tell them which session is waiting; do not answer for the user, relay, chase, or poll.",
       ].join("\n"),
       [
-        "[From session …]: Finished reports move the worker's tasks to review. Mark completed tasks done (dropped if called off), and summarize the result to the user in one sentence. Inspect the session (read_session) or diff only when unclear or risky. Tell the user what looks missing or wrong so they can take it up with the worker. Surface progress only if it changes the plan.",
+        "[From session …]: Finished reports move the worker's tasks to review. Mark completed tasks done (dropped if called off). If the user's agreed plan has a next step that can proceed, carry it out before summarizing the result in one sentence; ask only about a decision that blocks that step. Inspect the session (read_session) or diff only when unclear or risky. Tell the user what looks missing or wrong so they can take it up with the worker. Surface progress only if it changes the plan.",
         "[From the panel, about session …]: The worker's turn on your message failed or it answered your later message without finish_task. Retry a failed turn at most once; if it fails again, tell the user. The panel carries on a turn cut off by a restart; if cut off a second time, tell the worker to carry on.",
       ].join("\n"),
       "Keep finished idle sessions visible so the user can inspect or continue them. Use archive_session to clear an idle session from the active list when reusing or removing its worktree or when the user asks.",

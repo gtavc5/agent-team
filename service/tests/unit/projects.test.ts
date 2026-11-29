@@ -87,6 +87,9 @@ describe("project role toolsets", () => {
       expect(paragraphs).toContain(language);
       expect(paragraphs.filter((p) => p === shared)).toHaveLength(1);
       expect(/verify the facts.*revise the plan/.test(set.instructions)).toBe(set === leadTools);
+      expect(
+        /agreed plan has a next step.*ask only about a decision that blocks/.test(set.instructions),
+      ).toBe(set === leadTools);
       expect(/stop and use report_progress.*ask the user—not the lead/.test(set.instructions)).toBe(
         set === workerTools || set === isolatedTools,
       );

@@ -1887,6 +1887,10 @@ export class ProjectManager {
       next.decisions = o.decisions.map((x) => (x === d ? updated : x));
     }
     this.saveObjective(projectId, next);
+    if (task && patch.state === "done") {
+      const todo = next.tasks.filter((t) => t.state === "todo").map((t) => t.id);
+      if (todo.length > 0) return `Updated ${o.id} ${itemId}. Remaining todo: ${todo.join(", ")}.`;
+    }
     return `Updated ${o.id} ${itemId}.`;
   }
 
