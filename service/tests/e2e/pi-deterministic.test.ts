@@ -1,13 +1,15 @@
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
+import { json } from "node:stream/consumers";
 import { pathToFileURL } from "node:url";
 import { verifyPortClosed } from "../../../scripts/browser-harness";
 import * as os from "node:os";
 import * as path from "node:path";
 import { WebSocket } from "ws";
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { trackAcceptanceProcesses } from "../../../scripts/capture-child";
 import {
   TRACE_MAX_BYTES,
@@ -24,7 +26,11 @@ import { LocalHost } from "../../src/session/host";
 import { PanelBridge } from "../../src/session/panel-bridge";
 import { PiRpcClient } from "../../src/session/pi-rpc";
 import { PiSession } from "../../src/session/pi";
-import { discoverLocalPiPackages } from "../../src/session/pi-agent-home";
+import {
+  discoverLocalPiPackages,
+  prepareControlledPiAgentHome as prepareManagedPiHome,
+} from "../../src/session/pi-agent-home";
+import { encodePiPairedPrompt } from "../../src/session/pi-recovery";
 import { prepareControlledPiAgentHome } from "../../../scripts/fixtures/pi-test-home";
 import type { StreamEvent, UiDialogRequest } from "../../src/session/types";
 import { HistoryService } from "../../src/workspace/history-service";
@@ -202,6 +208,198 @@ it.skipIf(!process.env.CI && !process.env.PI_BINARY && !subagents)(
   "runs a deterministic scenario against real WebSocket, Pi RPC and pi-subagents",
   runDeterministicPiScenario,
   180_000,
+);
+
+it.skipIf(!process.env.CI && !process.env.PI_BINARY && !subagents)(
+  "refreshes auth in the running managed Pi and keeps excluded package resources out",
+  async () => {
+    if (!localPiBinary || !subagents)
+      throw new Error("This offline regression requires Pi and pi-subagents");
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "yaat-pi-auth-refresh-")));
+    const processes: PiRpcClient[] = [];
+    const bridge = new PanelBridge();
+    const childRequests: string[] = [];
+    const pairedRequests: string[] = [];
+    const respond = async (req: IncomingMessage, res: ServerResponse) => {
+      const body = (await json(req)) as { model: string; messages: { role: string }[] };
+      if (req.url !== "/v1/chat/completions" || !["parent", "grok-4.7"].includes(body.model)) {
+        res.writeHead(400).end("Unexpected fixture request");
+        return;
+      }
+      const child = body.model === "grok-4.7";
+      if (child) childRequests.push(req.headers.authorization ?? "missing");
+      else pairedRequests.push(JSON.stringify(body.messages));
+      const launch = !child && body.messages.at(-1)?.role !== "tool";
+      const delta = launch
+        ? {
+            tool_calls: [
+              {
+                index: 0,
+                id: crypto.randomUUID(),
+                type: "function",
+                function: {
+                  name: "subagent",
+                  arguments: JSON.stringify({
+                    agent: "fixture-child",
+                    task: "Reply once",
+                    async: false,
+                  }),
+                },
+              },
+            ],
+          }
+        : { content: child ? "local child completed" : "parent finished" };
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(
+        `data: ${JSON.stringify({
+          id: "fixture",
+          object: "chat.completion.chunk",
+          model: body.model,
+          choices: [{ index: 0, delta, finish_reason: launch ? "tool_calls" : "stop" }],
+        })}\n\ndata: [DONE]\n\n`,
+      );
+    };
+    const api = createServer((req, res) => {
+      void respond(req, res).catch(() => res.destroy());
+    });
+    onTestFinished(async () => {
+      try {
+        await Promise.all(processes.map((rpc) => rpc.shutdown()));
+      } finally {
+        await bridge.close();
+        api.closeAllConnections();
+        await new Promise<void>((resolve) => api.close(() => resolve()));
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    });
+    await once(api.listen(0, "127.0.0.1"), "listening");
+    const address = api.address();
+    if (!address || typeof address === "string") throw new Error("No loopback address");
+    const host = path.join(root, "host");
+    const excluded = path.join(root, "fixture-excluded");
+    const write = (file: string, value: string | object) => {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, typeof value === "string" ? value : JSON.stringify(value), {
+        mode: 0o600,
+      });
+    };
+    write(path.join(excluded, "package.json"), { name: "fixture-excluded", version: "1.0.0" });
+    write(
+      path.join(excluded, "extensions/leaked.ts"),
+      `export default pi => pi.registerCommand("leaked-extension", { handler() {} });`,
+    );
+    write(
+      path.join(excluded, "skills/leaked-skill/SKILL.md"),
+      "---\nname: leaked-skill\ndescription: Test skill\n---\nSkill body\n",
+    );
+    write(path.join(excluded, "prompts/leaked-prompt.md"), "Prompt body\n");
+    write(path.join(host, "settings.json"), {
+      packages: [subagents, excluded],
+      retry: { enabled: false },
+      defaultProvider: "fixture",
+      defaultModel: "parent",
+    });
+    write(
+      path.join(host, "agents/fixture-child.md"),
+      "---\nname: fixture-child\ndescription: Offline child\nmodel: xai/grok-4.7\n---\nReply once.\n",
+    );
+    write(path.join(host, "auth.json"), {});
+    write(path.join(host, "models-store.json"), {});
+    const endpoint = { baseUrl: `http://127.0.0.1:${address.port}/v1`, api: "openai-completions" };
+    write(path.join(host, "models.json"), {
+      providers: {
+        fixture: { ...endpoint, apiKey: "fixture-parent", models: [{ id: "parent" }] },
+        xai: { ...endpoint, models: [{ id: "grok-4.7" }] },
+      },
+    });
+    const spawn = (agentDir: string, args: string[] = [], env: NodeJS.ProcessEnv = {}) => {
+      const rpc = PiRpcClient.spawn({
+        binary: localPiBinary,
+        cwd: root,
+        args: ["--mode", "rpc", "--no-session", "--no-context-files", "--no-mcp", ...args],
+        requestTimeoutMs: 10_000,
+        env: {
+          PATH: process.env.PATH,
+          HOME: root,
+          XDG_CONFIG_HOME: root,
+          TMPDIR: root,
+          PI_SUBAGENTS_TEMP_ROOT: root,
+          PI_CODING_AGENT_DIR: agentDir,
+          PI_OFFLINE: "1",
+          ...env,
+        },
+      });
+      processes.push(rpc);
+      return rpc;
+    };
+    const commandNames = async (rpc: PiRpcClient) =>
+      (await rpc.call("get_commands")).commands.map(({ name }) => name);
+    const excludedCommands = ["leaked-extension", "skill:leaked-skill", "leaked-prompt"];
+    // Positive control: Pi loads all three resources when given the host settings.
+    const control = spawn(host);
+    expect(await commandNames(control)).toEqual(expect.arrayContaining(excludedCommands));
+    await control.shutdown();
+    processes.pop();
+
+    const home = prepareManagedPiHome(
+      { piExcludePackages: ["fixture-excluded"] },
+      path.join(root, "instance"),
+      host,
+    );
+    for (const name of ["auth.json", "models.json"])
+      expect(fs.readlinkSync(path.join(home.piAgentDir, name))).toBe(path.join(host, name));
+    expect(fs.lstatSync(home.settingsPath).isFile()).toBe(true);
+    const store = path.join(home.piAgentDir, "models-store.json");
+    expect(fs.lstatSync(store).isFile()).toBe(true);
+    const { port } = await bridge.listen();
+    const key = "refresh";
+    const token = bridge.registerSession({ sessionKey: key, getToolset: () => null });
+    const bundle = path.resolve(__dirname, "../../../dist/pi-extension.mjs");
+    const rpc = spawn(home.piAgentDir, ["-e", bundle], {
+      ...home.env,
+      YAAT_PANEL_PORT: String(port),
+      YAAT_PANEL_KEY: key,
+      YAAT_PANEL_TOKEN: token,
+    });
+    await bridge.waitForReady(key, 8000);
+    const commands = await commandNames(rpc);
+    for (const name of excludedCommands) expect(commands).not.toContain(name);
+    let settled = 0;
+    rpc.on("event", (event: { type: string }) => {
+      if (event.type === "agent_settled") settled++;
+    });
+    const send = async (prompt: string) => {
+      const next = settled + 1;
+      await rpc.input("prompt", prompt);
+      await vi.waitFor(() => expect(settled).toBe(next), { timeout: 15_000 });
+      return (await rpc.call("get_messages")).messages
+        .filter((m) => m.role === "toolResult")
+        .at(-1);
+    };
+    const before = await send("Launch before login");
+    expect(before).toMatchObject({ isError: true });
+    expect(JSON.stringify(before?.content)).toContain("Unknown subagent model 'xai/grok-4.7'");
+    expect(childRequests).toEqual([]);
+    write(path.join(host, "auth.json"), { xai: { type: "api_key", key: "fixture-xai" } });
+    const after = await send(
+      encodePiPairedPrompt(
+        {
+          userText: "Launch after login",
+          panelContext: "paired offline context",
+          reportId: "refresh",
+        },
+        token,
+      ),
+    );
+    expect(after).toMatchObject({ isError: false });
+    expect(JSON.stringify(after?.content)).toContain("local child completed");
+    expect(childRequests).toEqual(["Bearer fixture-xai"]);
+    expect(pairedRequests.some((messages) => messages.includes("paired offline context"))).toBe(
+      true,
+    );
+    expect(fs.readFileSync(store, "utf8")).toBe("{}");
+  },
+  45_000,
 );
 
 async function runDeterministicPiScenario() {

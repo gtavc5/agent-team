@@ -1,5 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { once } from "node:events";
+import { statSync } from "node:fs";
+import { join } from "node:path";
 import { PanelSocket, type ToPi } from "./panel-socket";
 import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
@@ -19,6 +21,20 @@ type Tool = Parameters<ExtensionAPI["registerTool"]>[0];
 const bus = "subagents:rpc:v1";
 const resetLabel = ({ resetsAt }: QuotaWindow) =>
   resetsAt ? ` (resets ${new Date(resetsAt).toISOString()})` : "";
+
+function registryFingerprint(agentDir: string | undefined) {
+  if (!agentDir) return;
+  try {
+    return ["auth.json", "models.json"]
+      .map((name) => {
+        const stat = statSync(join(agentDir, name), { throwIfNoEntry: false });
+        return stat ? `${stat.mtimeMs}:${stat.size}` : "missing";
+      })
+      .join("/");
+  } catch {
+    // An inaccessible path isn't evidence of a change.
+  }
+}
 
 export default function piExtension(pi: ExtensionAPI) {
   const registry = new QuotaAdapterRegistry<QuotaContext>([
@@ -177,8 +193,13 @@ export default function piExtension(pi: ExtensionAPI) {
       await delay(250, undefined, { signal }).catch(() => undefined);
     }
   }
+  let fingerprint: string | undefined;
+  let retry: { fingerprint: string; at: number } | undefined;
   // Pi serializes session_start handlers; the bus responder may be registered after us.
-  pi.on("session_start", (_e, ctx) => void start(ctx).catch(() => life.abort()));
+  pi.on("session_start", (_e, ctx) => {
+    fingerprint = registryFingerprint(env.PI_CODING_AGENT_DIR);
+    void start(ctx).catch(() => life.abort());
+  });
   for (const event of [
     "subagent:jobs-changed",
     "subagent:child-status",
@@ -197,17 +218,37 @@ export default function piExtension(pi: ExtensionAPI) {
     paired = started && source === "rpc" ? recovery.decodePiPairedPrompt(text, token) : undefined;
     if (paired) return { action: "transform", text: paired.userText };
   });
-  pi.on("before_agent_start", (event, ctx) => {
+  pi.on("before_agent_start", async (event, ctx) => {
     if (!started) return;
+    // Claim the pair before yielding; queued input can arrive during the refresh.
+    const pair =
+      event.messageType === "user" && event.prompt === paired?.userText ? paired : undefined;
+    if (pair) paired = undefined;
+    const current = registryFingerprint(env.PI_CODING_AGENT_DIR);
+    if (
+      current !== undefined &&
+      current !== fingerprint &&
+      !(retry?.fingerprint === current && Date.now() < retry.at) &&
+      typeof ctx.modelRegistry?.refresh === "function"
+    ) {
+      try {
+        await ctx.modelRegistry.refresh({ allowNetwork: false });
+        // Pi reports invalid models.json separately and uses its fallback catalog.
+        // A corrected file gets a new fingerprint; don't reprocess the same invalid file.
+        fingerprint = current;
+        retry = undefined;
+      } catch {
+        retry = { fingerprint: current, at: Date.now() + 1000 };
+      }
+    }
     const options = event.systemPromptOptions;
     options.selectedTools = select(options.selectedTools, connected);
     options.sections.agent_team_panel = connected ? (toolset?.instructions ?? "") : "";
     const instructions = provider.providerInstructions(ctx.model?.provider);
     if (instructions) options.sections.provider_panel = instructions;
     else delete options.sections.provider_panel;
-    if (!paired || event.messageType !== "user" || event.prompt !== paired.userText) return;
-    const { panelContext: content, reportId } = paired;
-    paired = undefined;
+    if (!pair) return;
+    const { panelContext: content, reportId } = pair;
     const customType = recovery.PI_PANEL_CONTEXT_TYPE;
     return { message: { customType, content, display: true, details: { reportId } } };
   });
