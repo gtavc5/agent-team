@@ -1,16 +1,17 @@
 import { useEffect, useState } from "react";
 import type { SessionStatsPage, StatsStep, StatsTurn } from "../../../shared/session-stats";
 import { formatFullDateTime, formatRunTime } from "../format";
+import { usePanelT, type PanelMessageKey } from "../i18n/panels";
 import type { Workspace } from "../state/useServer";
 import { telemetryTarget } from "../telemetryEvents";
 
 const PAGE_SIZE = 20;
 const turnKey = (turn: StatsTurn) => turn.key ?? turn.turnId;
-const stepLabels: Record<StatsStep["kind"], string> = {
-  model: "Model",
-  user: "User",
-  tool: "Tool",
-  compaction: "Compaction",
+const stepLabelKey: Record<StatsStep["kind"], PanelMessageKey> = {
+  model: "statsStepModel",
+  user: "statsStepUser",
+  tool: "statsStepTool",
+  compaction: "statsStepCompaction",
 };
 
 function duration(start?: number, end?: number): string | undefined {
@@ -29,24 +30,28 @@ function StatField({ label, value }: { label: string; value?: string }) {
 }
 
 function SessionStatsStepInspector({ step, ordinal }: { step: StatsStep; ordinal: number }) {
+  const tr = usePanelT();
   const { kind, promptDelta } = step;
   return (
     <details className="session-stats-step">
       <summary {...telemetryTarget("stats.step_toggle")}>
-        {ordinal}. {stepLabels[kind]}
+        {ordinal}. {tr(stepLabelKey[kind])}
       </summary>
       <dl className="session-stats-fields">
-        <StatField label="Step ID" value={step.stepId} />
+        <StatField label={tr("statsStepId")} value={step.stepId} />
         {(kind === "user" || step.trigger !== undefined) && (
-          <StatField label="Trigger" value={step.trigger} />
+          <StatField label={tr("statsTrigger")} value={step.trigger} />
         )}
         {kind === "model" && (
           <>
-            <StatField label="Model" value={step.model} />
-            <StatField label="Inference ID" value={step.inferenceId} />
-            <StatField label="Prompt tokens" value={step.promptTokens?.toLocaleString()} />
+            <StatField label={tr("statsStepModel")} value={step.model} />
+            <StatField label={tr("statsInferenceId")} value={step.inferenceId} />
             <StatField
-              label="Prompt delta"
+              label={tr("statsPromptTokens")}
+              value={step.promptTokens?.toLocaleString()}
+            />
+            <StatField
+              label={tr("statsPromptDelta")}
               value={
                 promptDelta === undefined
                   ? undefined
@@ -54,24 +59,30 @@ function SessionStatsStepInspector({ step, ordinal }: { step: StatsStep; ordinal
               }
             />
             <StatField
-              label="Time to first delta"
+              label={tr("statsTimeToFirstDelta")}
               value={duration(step.stepStart, step.firstDelta)}
             />
-            <StatField label="Step duration" value={duration(step.stepStart, step.stepEnd)} />
+            <StatField
+              label={tr("statsStepDuration")}
+              value={duration(step.stepStart, step.stepEnd)}
+            />
           </>
         )}
         {(kind === "model" || step.boundary !== undefined) && (
-          <StatField label="Boundary" value={step.boundary} />
+          <StatField label={tr("statsBoundary")} value={step.boundary} />
         )}
         {kind === "tool" && (
           <>
-            <StatField label="Tool call ID" value={step.toolCallId} />
-            <StatField label="Tool duration" value={duration(step.toolStart, step.toolResult)} />
+            <StatField label={tr("statsToolCallId")} value={step.toolCallId} />
+            <StatField
+              label={tr("statsToolDuration")}
+              value={duration(step.toolStart, step.toolResult)}
+            />
           </>
         )}
         {(kind === "compaction" || step.compaction !== undefined) && (
           <StatField
-            label="Compacted at (native or observed)"
+            label={tr("statsCompactedAt")}
             value={step.compaction === undefined ? undefined : formatFullDateTime(step.compaction)}
           />
         )}
@@ -102,6 +113,7 @@ export function SessionStats({
 }
 
 function SessionStatsPages({ workspaceId }: { workspaceId: string }) {
+  const tr = usePanelT();
   const [request, setRequest] = useState({ offset: 0 });
   const [result, setResult] = useState<{
     turns: StatsTurn[];
@@ -152,25 +164,24 @@ function SessionStatsPages({ workspaceId }: { workspaceId: string }) {
   return (
     <div className="session-stats">
       <p>
-        <strong>Observed timing:</strong> Durations are based on server-observed lifecycle events,
-        not provider billing latency.
+        <strong>{tr("statsObservedTimingTitle")}</strong> {tr("statsObservedTimingBody")}
       </p>
       {turns.length > 0 && (
         <>
-          <p role="status">
-            {turns.length} of {total} turns · Newest first
-          </p>
+          <p role="status">{tr("statsTurnsOf", { shown: turns.length, total })}</p>
           {turns.map((turn, index) => (
             <details key={turnKey(turn)} className="session-stats-turn">
               <summary {...telemetryTarget("stats.turn_toggle")}>
-                Turn {total - index} · {turn.trigger} · {turn.steps.length}{" "}
-                {turn.steps.length === 1 ? "step" : "steps"}
+                {tr("statsTurn", { n: total - index })} · {turn.trigger} · {turn.steps.length}{" "}
+                {turn.steps.length === 1 ? tr("statsStep") : tr("statsSteps")}
               </summary>
               <dl className="session-stats-fields session-stats-turn-id">
-                <StatField label="Turn ID" value={turn.turnId} />
-                {turn.source !== undefined && <StatField label="Source" value={turn.source} />}
+                <StatField label={tr("statsTurnId")} value={turn.turnId} />
+                {turn.source !== undefined && (
+                  <StatField label={tr("statsSource")} value={turn.source} />
+                )}
                 {turn.sessionId !== undefined && (
-                  <StatField label="Session ID" value={turn.sessionId} />
+                  <StatField label={tr("statsSessionId")} value={turn.sessionId} />
                 )}
               </dl>
               {turn.steps.length ? (
@@ -182,22 +193,22 @@ function SessionStatsPages({ workspaceId }: { workspaceId: string }) {
                   ))}
                 </ol>
               ) : (
-                <p>No steps recorded.</p>
+                <p>{tr("statsNoSteps")}</p>
               )}
             </details>
           ))}
         </>
       )}
-      {status === "loading" && <p role="status">Loading session stats…</p>}
+      {status === "loading" && <p role="status">{tr("statsLoading")}</p>}
       {status === "error" && (
         <>
-          <p role="alert">Could not load session stats.</p>
+          <p role="alert">{tr("statsLoadFailed")}</p>
           <button className="panel-btn" onClick={() => load(request.offset)}>
-            Retry
+            {tr("retry")}
           </button>
         </>
       )}
-      {status === "ready" && turns.length === 0 && <p>No session stats recorded.</p>}
+      {status === "ready" && turns.length === 0 && <p>{tr("statsNoRecords")}</p>}
       {status !== "error" && nextOffset < total && (
         <button
           className="panel-btn"
@@ -205,7 +216,7 @@ function SessionStatsPages({ workspaceId }: { workspaceId: string }) {
           {...telemetryTarget("stats.load_more")}
           onClick={() => load(nextOffset)}
         >
-          Load older turns
+          {tr("statsLoadOlder")}
         </button>
       )}
     </div>

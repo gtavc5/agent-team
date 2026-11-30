@@ -26,6 +26,9 @@ import {
 import { Icon } from "../panels/Icon";
 import { DEFAULT_BRANCH } from "../panels/scope";
 import { formatBytes, formatRelative } from "../format";
+import { t } from "../i18n/chat";
+import { useUsageT } from "../i18n/usage";
+import { tWorkspace, useWorkspaceT } from "../i18n/workspace";
 import { RoleTag } from "../workspace/RoleTag";
 import { NameInput } from "../project/NameInput";
 import { ConfirmDialog } from "../workspace/dialogs";
@@ -49,21 +52,22 @@ export function UsageFallback({
   failed?: boolean;
   retry?: () => void;
 }) {
+  const tr = useUsageT();
   return (
-    <DialogFrame title="Usage dashboard" className="usage-dialog" onClose={onClose}>
+    <DialogFrame title={tr("dashboard")} className="usage-dialog" onClose={onClose}>
       <div className="dialog-body usage-body" aria-busy={!failed}>
         <p className="usage-notice" role={failed ? "alert" : "status"}>
-          {failed ? "Could not load usage. Check your connection and try again." : "Loading usage…"}
+          {failed ? tr("usageLoadFailed") : tr("loading")}
         </p>
       </div>
       <div className="dialog-actions usage-actions">
         {failed && (
           <button type="button" className="btn-secondary" onClick={retry}>
-            Retry
+            {tr("retry")}
           </button>
         )}
         <button type="button" className="btn-secondary" onClick={onClose}>
-          Close
+          {tr("close")}
         </button>
       </div>
     </DialogFrame>
@@ -84,13 +88,14 @@ declare global {
 }
 
 function ThemeToggle({ controller }: { controller: ThemeController }) {
+  const tr = useWorkspaceT();
   const dark = useSyncExternalStore(controller.subscribe, controller.get) === "dark";
   return (
     <button
       type="button"
-      aria-label="Dark theme"
+      aria-label={tr("darkTheme")}
       aria-pressed={dark}
-      title="Dark theme"
+      title={tr("darkTheme")}
       onClick={controller.toggle}
     >
       <Icon name={dark ? "moon" : "sun"} />
@@ -100,19 +105,25 @@ function ThemeToggle({ controller }: { controller: ThemeController }) {
 
 function gitTitle(git: { dirty: number; ahead: number; behind: number }): string {
   const parts: string[] = [];
-  if (git.dirty) parts.push(`${git.dirty} changed file${git.dirty === 1 ? "" : "s"}`);
-  if (git.ahead) parts.push(`${git.ahead} ahead`);
-  if (git.behind) parts.push(`${git.behind} behind`);
-  return parts.length ? parts.join(", ") : "clean";
+  if (git.dirty)
+    parts.push(
+      tWorkspace(git.dirty === 1 ? "gitDirtyFile" : "gitDirtyFiles", { count: git.dirty }),
+    );
+  if (git.ahead) parts.push(tWorkspace("gitAhead", { count: git.ahead }));
+  if (git.behind) parts.push(tWorkspace("gitBehind", { count: git.behind }));
+  return parts.length ? parts.join(tWorkspace("gitListSep")) : tWorkspace("gitClean");
 }
 
 function SessionWait({ workspace }: { workspace: Workspace }) {
+  const tr = useWorkspaceT();
   const retry = workspace.agents.find((a) => a.retryLabel)?.retryLabel;
   if (retry) {
     const attempt = retry.match(/\bRetrying (?:in \d+s )?\((\d+)\b/)?.[1];
     return (
       <span className="session-silence" title={retry}>
-        <span className="clip">{attempt ? `Retrying (attempt ${attempt})` : "Retrying"}</span>
+        <span className="clip">
+          {attempt ? tr("retryingSessionAttempt", { attempt }) : tr("retryingSession")}
+        </span>
       </span>
     );
   }
@@ -175,14 +186,15 @@ function StatusBar({ label, pct, extra }: { label: string; pct: number; extra?: 
 }
 
 export function SystemStatusPanel({ status }: { status: SystemStatus }) {
+  const tr = useWorkspaceT();
   const memPct = Math.round((status.memUsed / status.memTotal) * 100);
 
   return (
     <div className="system-status-panel">
       <div className="system-status-grid">
-        <StatusBar label="CPU" pct={status.cpuUsage} />
+        <StatusBar label={tr("cpuLabel")} pct={status.cpuUsage} />
         <StatusBar
-          label="Mem"
+          label={tr("memLabel")}
           pct={memPct}
           extra={`${formatBytes(status.memUsed)} / ${formatBytes(status.memTotal)}`}
         />
@@ -263,6 +275,7 @@ export interface SidebarProps {
 }
 
 export const Sidebar = memo(function Sidebar(p: SidebarProps) {
+  const tr = useWorkspaceT();
   const push = usePush(p.connected);
   const now = p.now ?? Date.now();
   const snapshotReady = p.snapshotReady ?? p.workspaces.length > 0;
@@ -398,19 +411,19 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
   const diagnosticsState = !p.connected ? "offline" : health === "unhealthy" ? "unhealthy" : null;
   const triggerAbnormal = diagnosticsState !== null && !debugOpen;
   const triggerLabel = triggerAbnormal
-    ? `Debug tools (service diagnostics ${diagnosticsState})`
-    : "Debug tools";
+    ? tr("debugToolsStatus", { state: tr(diagnosticsState) })
+    : tr("debugTools");
   const diagnosticsLabel = diagnosticsState
-    ? `Service diagnostics (${diagnosticsState})`
-    : "Service diagnostics";
+    ? tr("diagnosticsStatus", { state: tr(diagnosticsState) })
+    : tr("serviceDiagnostics");
   const snapshotBusy = snapshotStatus === "saving";
   const snapshotStatusText =
     snapshotStatus === "saving"
-      ? "Saving snapshot…"
+      ? tr("savingSnapshot")
       : snapshotStatus === "saved"
-        ? "Snapshot saved"
+        ? tr("savedSnapshot")
         : snapshotStatus === "error"
-          ? "Snapshot failed"
+          ? tr("failedSnapshot")
           : null;
   // A lead takes its project with it; one whose project is unknown (its
   // project.json unreadable) is just a workspace.
@@ -423,7 +436,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
       <button
         type="button"
         className="task-delete"
-        title={project ? "Delete project" : "Delete session"}
+        title={project ? tr("deleteProject") : tr("deleteSession")}
         onClick={(e) => {
           e.stopPropagation();
           if (project && p.onDeleteProject) p.onDeleteProject(project);
@@ -435,8 +448,8 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
     );
   };
   const groups = useMemo(
-    () => groupWorkspaces(p.workspaces, p.projects),
-    [p.workspaces, p.projects],
+    () => groupWorkspaces(p.workspaces, p.projects, tr("noPath")),
+    [p.workspaces, p.projects, tr],
   );
   const manualFolded = useRef<ReadonlySet<string> | null>(null);
   if (manualFolded.current === null) manualFolded.current = readFoldedWorkerIds();
@@ -555,9 +568,20 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
             ) : cue ? (
               <span
                 className={`session-attention attention-${cue}${cue === "yourTurn" ? " awaits-tag" : ""}`}
+                title={
+                  cue === "yourTurn" && ws.awaitsUserPrompt?.trim()
+                    ? tr("yourTurnWithPrompt", { prompt: ws.awaitsUserPrompt.trim() })
+                    : undefined
+                }
               >
                 <span className="clip">
-                  {cue === "yourTurn" ? "Your turn" : cue === "failed" ? "Failed" : "Unread result"}
+                  {tr(
+                    cue === "yourTurn"
+                      ? "yourTurnStatus"
+                      : cue === "failed"
+                        ? "failedSession"
+                        : "unreadResult",
+                  )}
                 </span>
               </span>
             ) : p.connected ? (
@@ -572,8 +596,8 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
             <button
               type="button"
               className="task-archive"
-              title="Archive session"
-              aria-label="Archive session"
+              title={tr("archiveSession")}
+              aria-label={tr("archiveSession")}
               onClick={(e) => {
                 e.stopPropagation();
                 p.onArchiveWorkspace!(ws.id);
@@ -596,7 +620,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
         p.onPurgeArchived(projectId);
       }}
     >
-      Clear
+      {tr("clear")}
     </button>
   );
 
@@ -615,12 +639,12 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           <span className="events-toggle" aria-hidden="true">
             ▸
           </span>
-          <span>Archived</span>
+          <span>{tr("archived")}</span>
           {open && <span className="ws-group-count">{list.length}</span>}
           {open &&
             g.project &&
             g.project.status !== "sealed" &&
-            clearArchived(g.project.id, `Delete the archived sessions of ${g.label}`)}
+            clearArchived(g.project.id, tr("deleteArchivedProjectSessions", { name: g.label }))}
         </div>
         {open && list.map((w) => sessionRow(w, archivedFolderLabel(w, g.project)))}
       </>
@@ -677,6 +701,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
     const hasContent = items.length > 0 || past.length > 0;
     // A project of archived sessions only (its lead archived too) has no live one.
     const git = (g.workspaces[0] ?? g.archived[0])?.git;
+    const groupTitlePath = g.key === "(no path)" ? tr("noPath") : g.key;
     const isRenaming = Boolean(g.project && renaming === g.project.id);
     const canAdd = !g.project || Boolean(g.project.root && g.project.status !== "sealed");
     const canArchiveProject =
@@ -694,10 +719,10 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           aria-expanded={lead ? undefined : expanded}
           title={
             lead
-              ? `Open the lead of ${g.label}`
+              ? tr("openProjectLead", { name: g.label })
               : g.project
-                ? (g.project.root ?? "No repository")
-                : g.key
+                ? (g.project.root ?? tr("noRepository"))
+                : groupTitlePath
           }
           onClick={() => (lead ? p.onSelect(lead.id) : toggle())}
         >
@@ -708,7 +733,9 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
             <button
               type="button"
               className="events-toggle ws-group-toggle"
-              aria-label={expanded ? `Fold ${g.label}` : `Unfold ${g.label}`}
+              aria-label={
+                expanded ? tr("foldGroup", { name: g.label }) : tr("unfoldGroup", { name: g.label })
+              }
               aria-expanded={expanded}
               onClick={(e) => {
                 e.stopPropagation();
@@ -727,7 +754,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           {isRenaming ? (
             <NameInput
               name={g.label}
-              label="Project name"
+              label={tr("projectNameLabel")}
               className="ws-group-rename"
               onDone={(name) => {
                 setRenaming(null);
@@ -740,7 +767,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
               {...(g.project &&
                 g.project.status !== "sealed" &&
                 p.onRenameProject && {
-                  title: "Double-click to rename",
+                  title: tr("doubleClickRename"),
                   onDoubleClick: (e: React.MouseEvent) => {
                     e.stopPropagation();
                     setRenaming(g.project!.id);
@@ -752,7 +779,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           )}
           {g.project?.status === "sealed" && (
             <span className="ws-group-sealed" title={g.project.sealedReason ?? undefined}>
-              Sealed
+              {tr("sealed")}
             </span>
           )}
           {git?.branch && !DEFAULT_BRANCH.test(git.branch) && (
@@ -789,7 +816,9 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
                   type="button"
                   className="ws-group-add"
                   title={
-                    g.project ? `New session in ${g.project.name}` : `New workspace in ${g.key}`
+                    g.project
+                      ? tr("newSessionIn", { name: g.project.name })
+                      : tr("newWorkspaceIn", { path: groupTitlePath })
                   }
                   onClick={(e) => {
                     e.stopPropagation();
@@ -803,26 +832,26 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
                 <button
                   type="button"
                   className="ws-group-pill ws-group-archive"
-                  title={`Archive ${g.label} with its sessions`}
+                  title={tr("archiveProjectWithSessions", { name: g.label })}
                   onClick={(e) => {
                     e.stopPropagation();
                     p.onArchiveProject!(g.project!.id);
                   }}
                 >
-                  Archive
+                  {tr("archive")}
                 </button>
               )}
               {canRestoreProject && (
                 <button
                   type="button"
                   className="ws-group-pill"
-                  title={`Bring ${g.label} back among the projects`}
+                  title={tr("restoreProjectTooltip", { name: g.label })}
                   onClick={(e) => {
                     e.stopPropagation();
                     p.onRestoreProject!(g.project!.id);
                   }}
                 >
-                  Restore
+                  {tr("restore")}
                 </button>
               )}
               {leadDelete}
@@ -839,26 +868,46 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
                     type="button"
                     className="ws-idle-toggle"
                     aria-expanded={idleOpen}
-                    aria-label={`${idleOpen ? "Hide" : "Show"} ${idle.length} folded session${idle.length === 1 ? "" : "s"}`}
-                    title={`${idleOpen ? "Hide" : "Show"} ${idle.length} folded session${idle.length === 1 ? "" : "s"}`}
+                    aria-label={
+                      idleOpen
+                        ? tr(idle.length === 1 ? "hideFoldedSession" : "hideFoldedSessions", {
+                            count: idle.length,
+                          })
+                        : tr(idle.length === 1 ? "showFoldedSession" : "showFoldedSessions", {
+                            count: idle.length,
+                          })
+                    }
+                    title={
+                      idleOpen
+                        ? tr(idle.length === 1 ? "hideFoldedSession" : "hideFoldedSessions", {
+                            count: idle.length,
+                          })
+                        : tr(idle.length === 1 ? "showFoldedSession" : "showFoldedSessions", {
+                            count: idle.length,
+                          })
+                    }
                     onClick={toggleIdle}
                   >
                     <span className="events-toggle" aria-hidden="true">
                       ▸
                     </span>
-                    <span className="ws-idle-label">... ({idle.length})</span>
+                    <span className="ws-idle-label">
+                      {tr("idleSessions", { count: idle.length })}
+                    </span>
                   </button>
                   {foldable.length > 0 && (
                     <button
                       type="button"
                       className="ws-idle-fold"
-                      title={`Fold ${foldable.length} idle session${foldable.length === 1 ? "" : "s"}`}
+                      title={tr(foldable.length === 1 ? "foldIdleTitle" : "foldIdlePluralTitle", {
+                        count: foldable.length,
+                      })}
                       onClick={(e) => {
                         e.stopPropagation();
                         foldIdle();
                       }}
                     >
-                      Fold (+{foldable.length})
+                      {tr("foldMoreIdle", { count: foldable.length })}
                     </button>
                   )}
                 </div>
@@ -867,7 +916,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
             ) : foldable.length > 0 ? (
               <div className="ws-idle-row">
                 <button type="button" className="ws-idle-toggle" onClick={foldIdle}>
-                  Fold ({foldable.length})
+                  {tr("foldIdle", { count: foldable.length })}
                 </button>
               </div>
             ) : null}
@@ -882,13 +931,14 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
     <>
       <div className="sidebar-header">
         <span className="sidebar-title">
-          <span>Workspaces</span> {!p.connected && <span className="disconnected">offline</span>}
+          <span>{tr("workspaces")}</span>{" "}
+          {!p.connected && <span className="disconnected">{tr("offline")}</span>}
         </span>
         <span className="sidebar-actions">
           <button
             type="button"
             className="sidebar-push"
-            aria-label="Notifications"
+            aria-label={tr("notifications")}
             aria-pressed={push.subscribed}
             aria-disabled={push.unavailable || push.busy}
             title={push.hint}
@@ -903,18 +953,18 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
             <Icon name="bell" />
           </button>
           {window.yaatTheme && <ThemeToggle controller={window.yaatTheme} />}
-          <button title="New session" onClick={p.onCreate}>
+          <button title={tr("newSession")} onClick={p.onCreate}>
             <Icon name="plus" />
           </button>
           {p.onCreateProject && (
-            <button title="New project" onClick={p.onCreateProject}>
+            <button title={tr("newProject")} onClick={p.onCreateProject}>
               <Icon name="newProject" />
             </button>
           )}
           <button
             type="button"
-            title="Usage"
-            aria-label="Usage"
+            title={tr("openUsage")}
+            aria-label={tr("openUsage")}
             aria-haspopup="dialog"
             onClick={() => setShowUsage(true)}
           >
@@ -943,7 +993,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
         className="sidebar-debug-strip"
         open={debugOpen}
         role="group"
-        aria-label="Debug tools"
+        aria-label={tr("debugTools")}
       >
         {(snapshotStatusHidden || !snapshotStatusText) && push.status && (
           <span
@@ -966,8 +1016,8 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
         <button
           type="button"
           className="sidebar-debug-action"
-          aria-label="Send test push"
-          title="Send test push"
+          aria-label={tr("sendTestPush")}
+          title={tr("sendTestPush")}
           disabled={!p.connected || push.testing}
           onClick={() => {
             dismissSnapshotStatus();
@@ -990,8 +1040,8 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
         <button
           type="button"
           className="sidebar-debug-action"
-          aria-label="Replay demo"
-          title="Replay demo"
+          aria-label={tr("replayDemoTitle")}
+          title={tr("replayDemoTitle")}
           onClick={p.onReplayDemo}
         >
           <Icon name="play" />
@@ -999,9 +1049,11 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
         <button
           type="button"
           className="sidebar-debug-action"
-          aria-label="Capture debug snapshot"
+          aria-label={tr("saveDebugSnapshotTitle")}
           aria-busy={snapshotBusy}
-          title={snapshotBusy ? "Saving debug snapshot…" : "Capture debug snapshot (Alt+Shift+S)"}
+          title={
+            snapshotBusy ? t("snapshotSaving") : `${tr("saveDebugSnapshotTitle")} (Alt+Shift+S)`
+          }
           aria-keyshortcuts="Alt+Shift+S"
           disabled={snapshotBusy}
           onMouseDown={(e) => e.preventDefault()}
@@ -1016,7 +1068,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           value={p.searchQuery}
           {...telemetryTarget("sidebar.search")}
           onChange={(e) => p.onSearchChange(e.target.value)}
-          placeholder="Search messages…"
+          placeholder={tr("searchMessagesPlaceholder")}
           autoComplete="off"
         />
         {p.searchQuery && (
@@ -1028,9 +1080,9 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
       {p.searchQuery.trim() ? (
         <div className="search-results">
           {p.searchHits === null ? (
-            <div className="search-empty">Searching…</div>
+            <div className="search-empty">{tr("searching")}</div>
           ) : p.searchHits.length === 0 ? (
-            <div className="search-empty">No results</div>
+            <div className="search-empty">{tr("noResults")}</div>
           ) : (
             p.searchHits.map((r, i) => (
               <div
@@ -1048,17 +1100,17 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
       ) : (
         <div className="task-list">
           {groups.length === 0 && archived.length === 0 && (
-            <div className="sidebar-empty">No workspaces yet</div>
+            <div className="sidebar-empty">{tr("noWorkspacesYet")}</div>
           )}
           {live.map((g) => renderGroup(g))}
           {shelved.length > 0 && (
             <div className="ws-group ws-shelf">
               <ArchiveHeader
-                label="Archived projects"
+                label={tr("archivedProjects")}
                 open={showShelf}
                 count={shelved.length}
                 onToggle={() => setShelfOpen((v) => !v)}
-                title="Projects filed away. Their leads and history are still there."
+                title={tr("archivedProjectsTitle")}
               />
               {showShelf && shelved.map((g) => renderGroup(g, true))}
             </div>
@@ -1066,14 +1118,13 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           {archived.length > 0 && (
             <div className="ws-group ws-archived">
               <ArchiveHeader
-                label="Archived"
+                label={tr("archived")}
                 open={showArchived}
                 count={showArchived ? archived.length : undefined}
                 onToggle={() => setArchivedOpen((v) => !v)}
-                title="Idle workspaces. History stays on disk; sending a message restores one."
+                title={tr("archivedWorkspacesTitle")}
               >
-                {showArchived &&
-                  clearArchived(null, "Delete the archived workspaces that belong to no project")}
+                {showArchived && clearArchived(null, tr("deleteLooseArchivedTitle"))}
               </ArchiveHeader>
               {showArchived && (
                 <div className="ws-group-items">
@@ -1105,9 +1156,9 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
       {deleting && (
         <ConfirmDialog
           telemetryAction="confirm.delete_session"
-          title={`Delete ${deleting.name}?`}
-          body="This session and its message history will be deleted."
-          confirmLabel="Delete session"
+          title={tr("deleteSessionTitle", { name: deleting.name })}
+          body={tr("deleteSessionBody")}
+          confirmLabel={tr("deleteSession")}
           danger
           onConfirm={() => p.onDelete(deleting.id)}
           onClose={() => setDeleteId(null)}
