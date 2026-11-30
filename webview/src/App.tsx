@@ -18,6 +18,12 @@ import { groupWorkspaces } from "./sidebar/groups";
 import { inactiveTranscriptBytes } from "./state/transcriptRetention";
 import { agentQueues, agentState, isAgentActive, pillLabel } from "./workspace/agents";
 import { StopControl } from "./composer/StopControl";
+import { TargetAgentSelect } from "./composer/TargetAgentSelect";
+import {
+  clearConflictingMention,
+  getDefaultAgent,
+  resolveTargetState,
+} from "./composer/targetRouting";
 import { Icon } from "./panels/Icon";
 import { SidePanel } from "./panels/SidePanel";
 import { Rail, type RailItem } from "./panels/Rail";
@@ -78,6 +84,8 @@ import {
   settleScroller,
 } from "./viewport/viewportHeal";
 import { collectSnapshot, uploadSnapshot } from "./dev/debugSnapshot";
+import { t, useT } from "./i18n/chat";
+import type { DiscussionRounds } from "../../shared/room-targets";
 import {
   readingAnchorElement,
   rememberReadingPosition,
@@ -114,6 +122,7 @@ export function BoardFallback({
   failed?: boolean;
   retry?: () => void;
 }) {
+  const tr = useT();
   const page = useRef<HTMLDivElement>(null);
   useDialogKeys(page, { onEscape: onClose });
   return (
@@ -123,7 +132,7 @@ export function BoardFallback({
         className="board-page"
         role="dialog"
         aria-modal="true"
-        aria-label={`${projectName} objectives`}
+        aria-label={tr("objectivesAria", { name: projectName })}
         tabIndex={-1}
         onClick={(event) => event.stopPropagation()}
       >
@@ -132,7 +141,7 @@ export function BoardFallback({
           <button
             type="button"
             className="side-panel-btn bp-close"
-            aria-label="Close"
+            aria-label={tr("close")}
             data-dialog-focus
             onClick={onClose}
           >
@@ -141,13 +150,11 @@ export function BoardFallback({
         </header>
         <div className="bp-empty">
           <p role={failed ? "alert" : "status"}>
-            {failed
-              ? "Could not load objectives. Check your connection and try again."
-              : "Loading objectives…"}
+            {failed ? tr("objectivesLoadFailed") : tr("loadingObjectives")}
           </p>
           {failed && (
             <button type="button" className="btn-secondary" onClick={retry}>
-              Retry
+              {tr("retry")}
             </button>
           )}
         </div>
@@ -311,6 +318,7 @@ function createFileOpeners(
 }
 
 export function App() {
+  const tr = useT();
   const {
     workspaces,
     projects,
@@ -387,14 +395,14 @@ export function App() {
   }, [notice]);
   const takeSnapshot = useCallback(() => {
     const snapshot = collectSnapshot();
-    setNotice("Saving debug snapshot…");
+    setNotice(t("snapshotSaving"));
     return uploadSnapshot(snapshot).then(
       (p) => {
-        setNotice(`Snapshot saved: ${p}`);
+        setNotice(t("snapshotSaved", { path: p }));
         return p;
       },
       (e) => {
-        setNotice(`Snapshot failed: ${e instanceof Error ? e.message : e}`);
+        setNotice(t("snapshotFailed", { error: e instanceof Error ? e.message : String(e) }));
         throw e;
       },
     );
@@ -710,7 +718,8 @@ export function App() {
       }
     }
     setHasInput(draft.text.trim().length > 0);
-    setMentionTarget(draft.text.match(/(?:^|\s)@(\S+)/)?.[1] ?? null);
+    setDraftRouting(draft.text);
+    setDiscussionRounds(0);
   }, []);
 
   useEffect(() => installMacCtrlClipboard(() => textareaRef.current, appendImages), [appendImages]);
@@ -804,7 +813,7 @@ export function App() {
       ? [
           {
             id: "board",
-            label: `Objectives of ${activeProject.name}`,
+            label: tr("objectivesOf", { name: activeProject.name }),
             icon: "board" as const,
             page: true,
             active: boardProjectId === activeProject.id,
@@ -813,14 +822,14 @@ export function App() {
           },
         ]
       : []),
-    panelItem("agents", "Agents and sessions", {
+    panelItem("agents", tr("agentsAndSessions"), {
       badge:
         panelSessions.filter((w) => sessionState(w) === "working").length +
         workCount(panelSessions),
     }),
-    panelItem("files", "Files"),
-    panelItem("changes", "Changes", { quiet: true }),
-    panelItem("stats", "Session stats"),
+    panelItem("files", tr("files")),
+    panelItem("changes", tr("changes"), { quiet: true }),
+    panelItem("stats", tr("sessionStats")),
   ];
   const fileScope = activeWsId ?? "";
   const files =
@@ -966,7 +975,7 @@ export function App() {
   const openWorkspace = useCallback(
     (id: string) => {
       if (workspacesRef.current.some((w) => w.id === id)) onSelectWorkspace(id);
-      else setNotice("That session no longer exists.");
+      else setNotice(t("sessionGone"));
     },
     [onSelectWorkspace],
   );
@@ -1609,22 +1618,26 @@ export function App() {
   const isAnyRunning = activeWs?.agents.some(isAgentActive) ?? false;
   const hasAgents = (activeWs?.agents.length ?? 0) > 0;
 
-  // The agent a Send would go to: first @mention in the draft, else the
-  // default agent. Recovery can be stopped without making Send queue.
-  const [mentionTarget, setMentionTarget] = useState<string | null>(null);
-  const targetAgent = useMemo(() => {
-    if (!activeWs || activeWs.agents.length === 0) return null;
-    if (targetOverride) {
-      const hit = activeWs.agents.find((a) => a.id === targetOverride || a.name === targetOverride);
-      if (hit) return hit;
-    }
-    if (mentionTarget) {
-      const hit = activeWs.agents.find((a) => a.name === mentionTarget);
-      if (hit) return hit;
-    }
-    return activeWs.agents.find((a) => a.isDefault) ?? activeWs.agents[0];
-  }, [activeWs, mentionTarget, targetOverride]);
-  const targetBusy = !!targetAgent && agentQueues(targetAgent);
+  // Per-workspace locked target (frontend-only; never alters backend isDefault).
+  const [lockedTargets, setLockedTargets] = useState<Record<string, string>>({});
+  const lockedTargetsRef = useRef(lockedTargets);
+  lockedTargetsRef.current = lockedTargets;
+  const [draftRouting, setDraftRouting] = useState("");
+  const [discussionRounds, setDiscussionRounds] = useState<DiscussionRounds>(0);
+  const lockedAgentId = activeWs ? (lockedTargets[activeWs.id] ?? targetOverride) : null;
+  const targetState = useMemo(
+    () => resolveTargetState(activeWs?.agents ?? [], lockedAgentId, draftRouting),
+    [activeWs?.agents, lockedAgentId, draftRouting],
+  );
+  const { effectiveAgent: targetAgent, targetAgents } = targetState;
+  const multiTarget = targetAgents.length > 1;
+  const targetBusy = targetAgents.length > 0 && targetAgents.every(agentQueues);
+  const roomSendLabel = multiTarget
+    ? tr("sendTo", { name: targetAgents.map((agent) => agent.name).join(tr("roomNameSeparator")) })
+    : undefined;
+  useEffect(() => {
+    if (!multiTarget) setDiscussionRounds(0);
+  }, [multiTarget]);
   const stoppableAgents = connected
     ? (activeWs?.agents.filter(
         (a) =>
@@ -1691,6 +1704,45 @@ export function App() {
     [applyDraft, currentDraft, storeDraft],
   );
 
+  const handleSelectTarget = useCallback(
+    (agentId: string | null) => {
+      if (activeProjectRef.current?.status === "sealed") return;
+      const ws = activeWsRef.current;
+      if (!ws) return;
+      setLockedTargets((prev) => {
+        if (agentId === null) {
+          if (!(ws.id in prev)) return prev;
+          const next = { ...prev };
+          delete next[ws.id];
+          return next;
+        }
+        if (prev[ws.id] === agentId) return prev;
+        return { ...prev, [ws.id]: agentId };
+      });
+      const chosen = agentId
+        ? (ws.agents.find((a) => a.id === agentId) ?? null)
+        : getDefaultAgent(ws.agents);
+      const draft = textareaRef.current?.value ?? "";
+      if (chosen && draft) {
+        const cleaned = clearConflictingMention(draft, chosen, ws.agents);
+        if (cleaned !== draft) setDivText(cleaned);
+      }
+      textareaRef.current?.focus();
+    },
+    [setDivText],
+  );
+
+  const handleMentionAgent = useCallback(
+    (agent: AgentInfo) => {
+      const ws = activeWsRef.current;
+      const live = ws?.agents.find((a) => a.id === agent.id);
+      if (!ws || !live) return;
+      const defaultAgent = getDefaultAgent(ws.agents);
+      handleSelectTarget(defaultAgent?.id === live.id ? null : live.id);
+    },
+    [handleSelectTarget],
+  );
+
   const onCancelQueued = useCallback(
     (message: Message) => {
       const ws = activeWsRef.current;
@@ -1702,9 +1754,7 @@ export function App() {
         else if (outcome.kind === "unknown") {
           if (outcome.removed) cancelled = message;
           else {
-            showError(
-              "Queue cancellation is unconfirmed. Check the queue before retrying; your draft is unchanged.",
-            );
+            showError(t("queueCancelUnconfirmed"));
             return;
           }
         } else return;
@@ -1732,7 +1782,7 @@ export function App() {
         // recovered draft for the next successful send of that newer one.
         if (draftsRef.current.get(ws.id)?.revision !== authorized.revision) {
           recoveredDraftsRef.current.set(ws.id, recovered);
-          setNotice("Newer draft kept; the cancelled draft will return after this draft is sent.");
+          setNotice(t("newerDraftKept"));
           return;
         }
         recoveredDraftsRef.current.delete(ws.id);
@@ -1780,9 +1830,8 @@ export function App() {
       const draft = onLead
         ? (textareaRef.current?.value ?? "")
         : (draftsRef.current.get(leadId)?.text ?? "");
-      const text = draft.trim()
-        ? `${draft.trimEnd()}\nAbout ${objectiveId}: `
-        : `About ${objectiveId}: `;
+      const prefix = t("aboutObjective", { id: objectiveId });
+      const text = draft.trim() ? `${draft.trimEnd()}\n${prefix}` : prefix;
       setBoardProjectId(null);
       if (onLead) {
         setDivText(text);
@@ -1846,7 +1895,7 @@ export function App() {
   }, [currentDraft]);
   const canSend = hasInput || pendingImages.length > 0;
   const showPrimary = !targetBusy || canSend || sending || uploading;
-  const primaryLabel = uploading ? "Uploading..." : targetBusy ? "Queue" : "Send";
+  const primaryLabel = uploading ? tr("uploading") : targetBusy ? tr("queue") : tr("send");
   const sendingRef = useRef(false);
   const handleSend = useCallback(async () => {
     const ws = activeWsRef.current;
@@ -1876,16 +1925,21 @@ export function App() {
           );
         } catch (e) {
           console.error("Image upload failed:", e);
-          showError(`Image upload failed: ${e instanceof Error ? e.message : String(e)}`);
+          showError(t("imageUploadFailed", { error: e instanceof Error ? e.message : String(e) }));
           return;
         } finally {
           setUploading(false);
         }
       }
+      const { sendTarget, targetAgents } = resolveTargetState(
+        ws.agents,
+        lockedTargetsRef.current[ws.id] ?? submitted.target ?? null,
+        text,
+      );
       outcome = await sendMessage(
         ws.id,
         text,
-        submitted.target ?? undefined,
+        sendTarget,
         images,
         submitted.quote
           ? {
@@ -1897,6 +1951,7 @@ export function App() {
             }
           : undefined,
         "composer",
+        targetAgents.length > 1 ? discussionRounds : undefined,
       );
     } finally {
       sendingRef.current = false;
@@ -1915,7 +1970,15 @@ export function App() {
     recoveredDraftsRef.current.delete(ws.id);
     const next = storeDraft(ws.id, recovered ?? EMPTY_DRAFT);
     applyDraft(ws.id, next);
-  }, [applyDraft, currentDraft, saveCurrentDraft, sendMessage, showError, storeDraft]);
+  }, [
+    applyDraft,
+    currentDraft,
+    discussionRounds,
+    saveCurrentDraft,
+    sendMessage,
+    showError,
+    storeDraft,
+  ]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (isImeKeyEvent(e, composingRef.current, compositionEndTsRef.current)) return;
@@ -1943,9 +2006,7 @@ export function App() {
     const val = el.value;
     const has = val.trim().length > 0;
     if (has !== hasInput) setHasInput(has);
-    targetOverrideRef.current = null;
-    setTargetOverride(null);
-    setMentionTarget(val.match(/(?:^|\s)@(\S+)/)?.[1] ?? null);
+    setDraftRouting(val);
     if (activeWsId) saveCurrentDraft(activeWsId);
 
     fitComposer(el);
@@ -1995,12 +2056,17 @@ export function App() {
   const toasts = (notice || lastError) && (
     <div className="toasts">
       {notice && (
-        <div className="info-toast" role="status" onClick={() => setNotice(null)} title="Dismiss">
+        <div
+          className="info-toast"
+          role="status"
+          onClick={() => setNotice(null)}
+          title={tr("dismiss")}
+        >
           {notice}
         </div>
       )}
       {lastError && (
-        <div className="error-toast" onClick={clearError} title="Dismiss">
+        <div className="error-toast" onClick={clearError} title={tr("dismiss")}>
           ⚠ {lastError}
         </div>
       )}
@@ -2019,11 +2085,13 @@ export function App() {
         {otherDialog && (
           <div className="ui-dialog-alert" role="alert">
             <span>
-              {otherDialogCount} other session{otherDialogCount === 1 ? "" : "s"} waiting for your
-              response
+              {tr("otherSessionsWaiting", {
+                count: otherDialogCount,
+                plural: otherDialogCount === 1 ? "" : "s",
+              })}
             </span>
             <button type="button" onClick={() => onSelectWorkspace(otherDialog.workspaceId)}>
-              Open session
+              {tr("openSession")}
             </button>
           </div>
         )}
@@ -2086,7 +2154,7 @@ export function App() {
                   <button
                     className="agents-chip"
                     aria-pressed={openPanel === "agents"}
-                    title="Agents and sessions"
+                    title={tr("agentsAndSessions")}
                     {...telemetryTarget(openPanel === "agents" ? "panel.close" : "panel.agents")}
                     onClick={() => togglePanel("agents")}
                   >
@@ -2098,7 +2166,7 @@ export function App() {
                     <span
                       className={`agent-status-dot agent-status-${chipDot(activeWs, connected)}`}
                     />
-                    <span className="agents-chip-label">{chipLabel(activeWs, connected)}</span>
+                    <span className="agents-chip-label">{chipLabel(activeWs, connected, tr)}</span>
                   </button>
                 </div>
                 <div className="workspace-info-bar">
@@ -2111,7 +2179,7 @@ export function App() {
                   <GitBar git={activeWs.git ?? null} pr={activeWs.pr ?? null} />
                   {projectSealed && (
                     <span className="sealed-badge" title={activeProject?.sealedReason ?? undefined}>
-                      Sealed · read-only
+                      {tr("sealedReadOnly")}
                     </span>
                   )}
                   <span className="ws-info-spacer" />
@@ -2129,33 +2197,38 @@ export function App() {
                   activeWs.projectLink?.role !== "lead" ? (
                     <button
                       className="btn-ghost ws-archive-btn"
-                      title="Archive: unload history from memory and stop idle sessions"
+                      title={tr("archiveTitle")}
                       disabled={isAnyRunning}
                       onClick={() => archiveWorkspace(activeWs.id)}
                     >
-                      Archive
+                      {tr("archive")}
                     </button>
                   ) : null}
                 </div>
                 {projectSealed && (
                   <div className="sealed-banner" role="status">
-                    This project is sealed. History, objectives, issues and notes are read-only.
-                    {activeProject?.sealedReason ? ` Reason: ${activeProject.sealedReason}` : ""}
+                    {tr("sealedBanner")}
+                    {activeProject?.sealedReason
+                      ? tr("reason", { reason: activeProject.sealedReason })
+                      : ""}
                   </div>
                 )}
                 {activeWs.archivedAt != null && (
                   <div className="archived-banner">
                     <span>
-                      Archived {formatRelative(activeWs.archivedAt)}
-                      {archiveAfterDays > 0 ? ` · idle for over ${archiveAfterDays} days` : ""}.
-                      Sending a message restores it.
+                      {archiveAfterDays > 0
+                        ? tr("archivedNoticeIdle", {
+                            time: formatRelative(activeWs.archivedAt),
+                            days: archiveAfterDays,
+                          })
+                        : tr("archivedNotice", { time: formatRelative(activeWs.archivedAt) })}
                     </span>
                     {!projectSealed && (
                       <button
                         className="btn-inline"
                         onClick={() => unarchiveWorkspace(activeWs.id)}
                       >
-                        Restore
+                        {tr("restore")}
                       </button>
                     )}
                   </div>
@@ -2208,8 +2281,8 @@ export function App() {
                             return (
                               <div className="empty-state">
                                 {activeWs.agents.length === 0
-                                  ? "Add an agent to get started."
-                                  : "Send a message to start working."}
+                                  ? tr("addAgentStart")
+                                  : tr("sendMessageStart")}
                               </div>
                             );
                           }
@@ -2247,6 +2320,14 @@ export function App() {
                                     prev.kind === "agent" &&
                                     !!msg.turnId &&
                                     msg.turnId === prev.turnId;
+                                  const nextMsg = msgs[i + 1];
+                                  const isTurnTail = !(
+                                    nextMsg &&
+                                    msg.kind === "agent" &&
+                                    nextMsg.kind === "agent" &&
+                                    msg.turnId &&
+                                    nextMsg.turnId === msg.turnId
+                                  );
                                   const item = (
                                     <MessageItem
                                       user={user}
@@ -2275,6 +2356,10 @@ export function App() {
                                       composerHasDraft={composerHasDraft}
                                       onLoadDetails={onLoadDetails}
                                       onOpenWorkspace={openWorkspace}
+                                      onMentionAgent={
+                                        projectSealed ? undefined : handleMentionAgent
+                                      }
+                                      isTurnTail={isTurnTail}
                                     />
                                   );
                                   const from = msg.from?.workspaceId;
@@ -2333,7 +2418,7 @@ export function App() {
                       {...telemetryTarget("chat.jump_latest")}
                       onClick={jumpToLatest}
                     >
-                      Jump to latest ↓
+                      {tr("jumpToLatest")}
                     </button>
                   )}
                 </div>
@@ -2345,7 +2430,8 @@ export function App() {
                       .find((ws) => ws.id === quotedMsg.wsId)
                       ?.agents.find((a) => a.id === quotedMsg.agentId);
                     const author =
-                      qa?.name ?? (quotedMsg.from ? originLabel(quotedMsg.from) : "User");
+                      qa?.name ??
+                      (quotedMsg.from ? originLabel(quotedMsg.from) : tr("userFallback"));
                     const preview =
                       quotedMsg.content.slice(0, 100) +
                       (quotedMsg.content.length > 100 ? "..." : "");
@@ -2355,9 +2441,9 @@ export function App() {
                           className="quote-bar-content"
                           {...(canJump && {
                             type: "button" as const,
-                            title: "Jump to quoted message",
+                            title: tr("jumpQuoted"),
                             ...telemetryTarget("chat.quote_jump"),
-                            "aria-label": `Jump to quoted message from ${author}: ${preview}`,
+                            "aria-label": tr("jumpQuotedFrom", { author, preview }),
                             onClick: () => jumpToMessageInActiveWs(quotedMsg.id),
                           })}
                         >
@@ -2376,7 +2462,7 @@ export function App() {
                         <button
                           type="button"
                           className="quote-bar-close"
-                          title="Remove quote"
+                          title={tr("removeQuote")}
                           onClick={() => setQuotedMsg(null)}
                         >
                           ✕
@@ -2444,6 +2530,29 @@ export function App() {
                   placement="aboveEditor"
                   dismiss={dismissNotice}
                 />
+                {roomSendLabel && (
+                  <div className="room-composer-meta">
+                    <span title={roomSendLabel}>{roomSendLabel}</span>
+                    <button
+                      type="button"
+                      className="btn-inline"
+                      disabled={projectSealed}
+                      onClick={() =>
+                        setDiscussionRounds(
+                          discussionRounds === 0 ? 1 : discussionRounds === 1 ? 2 : 0,
+                        )
+                      }
+                    >
+                      {tr(
+                        discussionRounds === 0
+                          ? "noCrossReview"
+                          : discussionRounds === 1
+                            ? "crossReviewOne"
+                            : "crossReviewTwo",
+                      )}
+                    </button>
+                  </div>
+                )}
                 <div className="input-row">
                   <input
                     ref={fileInputRef}
@@ -2457,11 +2566,20 @@ export function App() {
                     className="btn-attach"
                     onClick={() => fileInputRef.current?.click()}
                     disabled={!hasAgents || projectSealed}
-                    title="Attach image"
-                    aria-label="Attach image"
+                    title={tr("attachImage")}
+                    aria-label={tr("attachImage")}
                   >
                     <Icon name="attach" />
                   </button>
+                  <TargetAgentSelect
+                    key={`target-${activeWs.id}`}
+                    agents={activeWs.agents}
+                    effectiveAgent={targetState.effectiveAgent}
+                    lockedAgent={targetState.lockedAgent}
+                    isMentionOverride={targetState.isMentionOverride}
+                    disabled={!hasAgents || projectSealed}
+                    onSelectTarget={handleSelectTarget}
+                  />
                   <textarea
                     ref={textareaRef}
                     className="chat-input"
@@ -2488,14 +2606,14 @@ export function App() {
                     disabled={!hasAgents || projectSealed}
                     placeholder={
                       projectSealed
-                        ? "Project sealed · read-only"
+                        ? tr("projectSealed")
                         : window.matchMedia?.(PHONE).matches
                           ? activeWs.agents.length > 1
-                            ? "Message, or @ an agent"
-                            : "Message, or / for commands"
+                            ? tr("messageOrMention")
+                            : tr("messageOrCommands")
                           : activeWs.agents.length > 1
-                            ? "Type / for commands, @ to mention an agent..."
-                            : "Type / for commands, or send a message..."
+                            ? tr("typeCommandsMention")
+                            : tr("typeCommandsSend")
                     }
                     rows={1}
                   />
@@ -2516,11 +2634,12 @@ export function App() {
                       aria-busy={sending || uploading || undefined}
                       aria-label={primaryLabel}
                       title={
-                        targetBusy
-                          ? `${targetAgent.name} is busy — message will run next`
+                        roomSendLabel ??
+                        (targetBusy && targetAgent
+                          ? tr("busyNext", { name: targetAgent.name })
                           : targetAgent && activeWs.agents.length > 1
-                            ? `Send to ${targetAgent.name}`
-                            : "Send"
+                            ? tr("sendTo", { name: targetAgent.name })
+                            : tr("send"))
                       }
                     >
                       <span className="btn-text">{primaryLabel}</span>
@@ -2548,9 +2667,7 @@ export function App() {
                 <span>Agent Team</span>
               </div>
               <div className="empty-state">
-                {workspaces.length === 0
-                  ? "No workspaces yet. Click + to create one."
-                  : "Select a workspace."}
+                {workspaces.length === 0 ? tr("noWorkspaces") : tr("selectWorkspace")}
               </div>
             </>
           )}
@@ -2558,7 +2675,7 @@ export function App() {
 
         {activeWs && openPanel === "agents" && (
           <SidePanel
-            title="Agents"
+            title={tr("agents")}
             subtitle={scopeSummary(panelSessions, overview ? activeProject : undefined)}
             {...listChrome}
           >
@@ -2577,7 +2694,7 @@ export function App() {
         )}
         {files && openPanel === "files" && (
           <SidePanel
-            title="Files"
+            title={tr("files")}
             subtitle={activeProject?.name ?? activeWs?.name}
             {...filesChrome}
           >
@@ -2592,7 +2709,7 @@ export function App() {
           </SidePanel>
         )}
         {activeWs && openPanel === "changes" && (
-          <SidePanel title="Changes" subtitle={activeWs.name} {...filesChrome}>
+          <SidePanel title={tr("changes")} subtitle={activeWs.name} {...filesChrome}>
             <FilesPanel
               key={activeWs.id}
               wsId={activeWs.id}
@@ -2610,7 +2727,7 @@ export function App() {
         {activeWs && openPanel === "stats" && (
           <SidePanel
             key={activeWs.id}
-            title="Session stats"
+            title={tr("sessionStats")}
             subtitle={activeWs.name}
             {...listChrome}
           >
@@ -2647,9 +2764,9 @@ export function App() {
 
         {purgeScope && (
           <ConfirmDialog
-            title="Delete archived sessions"
-            body={purgeBody(workspaces, projects, purgeScope.projectId)}
-            confirmLabel="Delete all"
+            title={tr("deleteArchived")}
+            body={purgeBody(workspaces, projects, purgeScope.projectId, tr)}
+            confirmLabel={tr("deleteAll")}
             danger
             onConfirm={() => purgeArchived(purgeScope.projectId)}
             onClose={closePurge}
@@ -2692,9 +2809,9 @@ export function App() {
 
         {sealingProjectId && (
           <ConfirmDialog
-            title="Seal project"
-            body="Sealing stops its sessions and makes its history, board and notes permanently read-only."
-            confirmLabel="Seal project"
+            title={tr("sealProject")}
+            body={tr("sealBody")}
+            confirmLabel={tr("sealProject")}
             danger
             onConfirm={() => sealProject(sealingProjectId)}
             onClose={() => setSealingProjectId(null)}
@@ -2712,13 +2829,13 @@ export function App() {
               sessions === 0
                 ? ""
                 : sessions === 1
-                  ? " The session it started stays as a plain workspace."
-                  : ` The ${sessions} sessions it started stay as plain workspaces.`;
+                  ? tr("keptOne")
+                  : tr("keptMany", { count: sessions });
             return (
               <ConfirmDialog
-                title={`Delete project ${project.name}`}
-                body={`Deletes its lead session, objectives and notes.${kept}`}
-                confirmLabel="Delete project"
+                title={tr("deleteProjectTitle", { name: project.name })}
+                body={tr("deleteProjectBody", { kept })}
+                confirmLabel={tr("deleteProject")}
                 danger
                 onConfirm={() => deleteProject(project.id)}
                 onClose={closeDeleteProject}
@@ -2770,7 +2887,12 @@ function headerTitle(ws: Workspace): string {
     : `${ws.name} — ${ws.project}`;
 }
 
-function purgeBody(workspaces: Workspace[], projects: Project[], projectId: string | null): string {
+function purgeBody(
+  workspaces: Workspace[],
+  projects: Project[],
+  projectId: string | null,
+  tr: ReturnType<typeof useT>,
+): string {
   const known = new Set(projects.map((p) => p.id));
   const project = projects.find((p) => p.id === projectId);
   // A project's lead is never purged: the project goes with it.
@@ -2779,8 +2901,9 @@ function purgeBody(workspaces: Workspace[], projects: Project[], projectId: stri
     if (w.archivedAt == null || link?.role === "lead") return false;
     return projectId === null ? !link : link?.projectId === projectId;
   });
-  const whose = project ? ` of ${project.name}` : " that belong to no project";
-  return `Permanently delete the ${doomed.length} archived session(s)${whose}, with their message history and logs.`;
+  return project
+    ? tr("purgeBodyProject", { count: doomed.length, name: project.name })
+    : tr("purgeBodyNoProject", { count: doomed.length });
 }
 
 type PanelId = "agents" | "files" | "changes" | "stats";
@@ -2869,17 +2992,17 @@ function useSavedWidth(key: string): [number | null, (width: number | null) => v
 
 // The header chip for the open workspace's agents: one agent's own state, or
 // the counts for several.
-function chipLabel(ws: Workspace, connected: boolean): string {
-  if (ws.agents.length === 0) return "No agents";
+function chipLabel(ws: Workspace, connected: boolean, tr: ReturnType<typeof useT>): string {
+  if (ws.agents.length === 0) return tr("noAgents");
   if (ws.agents.length === 1) return pillLabel(ws.agents[0], connected);
-  if (!connected) return `${ws.agents.length} agents · offline`;
+  if (!connected) return tr("agentsOffline", { count: ws.agents.length });
   const busy = stateSummary(
     ws.agents.map((a) => {
       const s = agentState(a);
       return s === "working" || s === "waiting" || s === "sleeping" ? s : "idle";
     }),
   );
-  return `${ws.agents.length} agents · ${busy}`;
+  return tr("agentsBusy", { count: ws.agents.length, busy });
 }
 
 function chipDot(ws: Workspace, connected: boolean): string {

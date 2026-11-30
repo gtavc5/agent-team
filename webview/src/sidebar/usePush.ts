@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
+import { tWorkspace } from "../i18n/workspace";
 
 export function pushGuidance() {
-  if (!window.isSecureContext) return "Use HTTPS to enable notifications";
+  if (!window.isSecureContext) return tWorkspace("pushHttps");
   const ios =
     /iPad|iPhone|iPod/.test(navigator.userAgent) ||
     (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
@@ -10,10 +11,10 @@ export function pushGuidance() {
     !(navigator as Navigator & { standalone?: boolean }).standalone &&
     !window.matchMedia?.("(display-mode: standalone)").matches
   )
-    return "Add YAAT to your Home Screen to enable notifications";
+    return tWorkspace("pushHomeScreen");
   if (!("Notification" in window) || !("PushManager" in window) || !navigator.serviceWorker)
-    return "Notifications are not supported in this browser";
-  if (Notification.permission === "denied") return "Notifications are blocked in browser settings";
+    return tWorkspace("pushUnsupported");
+  if (Notification.permission === "denied") return tWorkspace("pushBlocked");
   return "";
 }
 function applicationKey(key: string) {
@@ -52,13 +53,13 @@ async function api<T = unknown>(action: string, body?: unknown) {
         },
   );
   if (!r.ok) {
-    if (r.status === 401) throw new PushApiError("Sign in to manage notifications");
+    if (r.status === 401) throw new PushApiError(tWorkspace("pushSignIn"));
     const data: unknown = await r.json().catch(() => null);
     if (data && typeof data === "object" && "error" in data) {
       const { error } = data;
       if (typeof error === "string" && pushDiagnostics.has(error)) throw new PushApiError(error);
     }
-    throw new Error("Push service unavailable");
+    throw new Error(tWorkspace("pushServiceUnavailable"));
   }
   return r.json() as Promise<T>;
 }
@@ -106,11 +107,7 @@ export function usePush(connected: boolean) {
         setKey(publicKey);
         setSub(mismatch ? null : existing);
         if (latestAction.current === id) {
-          setStatus(
-            mismatch
-              ? { text: "Notification key changed. Enable notifications again." }
-              : undefined,
-          );
+          setStatus(mismatch ? { text: tWorkspace("pushKeyChanged") } : undefined);
         }
       }
     };
@@ -119,7 +116,7 @@ export function usePush(connected: boolean) {
         setRegistration(undefined);
         if (latestAction.current === id) {
           setStatus({
-            text: failure(error, "Notifications unavailable. Click to retry."),
+            text: failure(error, tWorkspace("pushUnavailableRetry")),
             tone: "error",
           });
         }
@@ -133,28 +130,28 @@ export function usePush(connected: boolean) {
     if (busy) return;
     const report = startAction();
     if (guidance || !connected) {
-      report(guidance || "Push service offline", "error");
+      report(guidance || tWorkspace("pushOffline"), "error");
       return true;
     }
     if (!registration || !key) {
-      report("Preparing notifications…");
+      report(tWorkspace("pushPreparing"));
       setAttempt((n) => n + 1);
       return true;
     }
     setBusy(true);
-    report(sub ? "Turning notifications off…" : "Turning notifications on…");
+    report(sub ? tWorkspace("pushTurningOff") : tWorkspace("pushTurningOn"));
     try {
       if (sub) {
         await api("unsubscribe", { endpoint: sub.endpoint });
         await sub.unsubscribe();
         setSub(null);
-        report("Notifications off", "saved");
+        report(tWorkspace("pushOff"), "saved");
       } else {
         if (
           Notification.permission !== "granted" &&
           (await Notification.requestPermission()) !== "granted"
         ) {
-          report(pushGuidance() || "Permission not granted", "error");
+          report(pushGuidance() || tWorkspace("pushPermissionNotGranted"), "error");
           return true;
         }
         if (stale.current) {
@@ -174,10 +171,10 @@ export function usePush(connected: boolean) {
           throw error;
         }
         setSub(next);
-        report("Notifications on", "saved");
+        report(tWorkspace("pushOn"), "saved");
       }
     } catch (error) {
-      report(failure(error, "Notification update failed. Try again."), "error");
+      report(failure(error, tWorkspace("pushUpdateFailed")), "error");
       return true;
     } finally {
       setBusy(false);
@@ -187,7 +184,7 @@ export function usePush(connected: boolean) {
     if (testing || !connected) return;
     const report = startAction();
     setTesting(true);
-    report("Sending test push…");
+    report(tWorkspace("pushSendingTest"));
     try {
       const { accepted, expired, failed } = await api<{
         accepted: number;
@@ -196,14 +193,14 @@ export function usePush(connected: boolean) {
       }>("test", {});
       // Put problems first so they stay visible when a narrow strip truncates the status.
       const counts = [
-        failed && `${failed} failed`,
-        expired && `${expired} expired`,
-        accepted && `${accepted} accepted`,
+        failed && tWorkspace("pushCountFailed", { count: failed }),
+        expired && tWorkspace("pushCountExpired", { count: expired }),
+        accepted && tWorkspace("pushCountAccepted", { count: accepted }),
       ].filter(Boolean);
       if (counts.length) report(counts.join(" · "), failed || expired ? "error" : "saved");
-      else report(sub || guidance ? "No subscribed devices" : "Enable notifications first");
+      else report(sub || guidance ? tWorkspace("pushNoDevices") : tWorkspace("pushEnableFirst"));
     } catch (error) {
-      report(failure(error, "Test push failed"), "error");
+      report(failure(error, tWorkspace("pushTestFailed")), "error");
     } finally {
       setTesting(false);
     }
@@ -211,12 +208,12 @@ export function usePush(connected: boolean) {
   const hint =
     guidance ||
     (!connected
-      ? "Push service offline"
+      ? tWorkspace("pushOffline")
       : !registration
-        ? status?.text || "Preparing notifications…"
+        ? status?.text || tWorkspace("pushPreparing")
         : sub
-          ? "Turn notifications off"
-          : "Turn notifications on");
+          ? tWorkspace("pushTurnOff")
+          : tWorkspace("pushTurnOn"));
   return {
     subscribed: !!sub && !guidance,
     hint,

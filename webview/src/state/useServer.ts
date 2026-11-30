@@ -9,6 +9,7 @@ import {
 } from "../../../shared/subagent-trace";
 import type { SubagentStatus } from "../../../shared/subagent-status";
 import type { ContextUsage } from "../../../shared/context-usage";
+import { setServerLanguage } from "../i18n";
 import { configureTelemetry, recordTelemetry } from "../telemetry";
 import type { TelemetryAction } from "../../../shared/telemetry";
 import { emptyUi, receiveUi, withoutOwner, type LiveNotice } from "./extensionUi";
@@ -18,6 +19,7 @@ import {
   type ExtensionUiSnapshot,
 } from "../../../shared/extension-ui";
 import type { QuotaState } from "../../../shared/quota";
+import type { DiscussionLabel, DiscussionRounds } from "../../../shared/room-targets";
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import {
   MOCK_WORKSPACES,
@@ -292,6 +294,7 @@ export interface Message {
   // The delivery status already revealed by the workspace.
   pendingDelivery?: "starting" | "sending";
   replyTo?: string;
+  discussion?: DiscussionLabel;
   // Handed to the agent's running turn (Codex steer): no taking it back.
   steering?: boolean;
   // Sent by another session, not the user: the project's lead, one of its
@@ -380,6 +383,7 @@ export interface Workspace {
   projectLink?: ProjectLink;
   // A worker stopped on the user's reply (its task asked them something).
   awaitsUser?: boolean;
+  awaitsUserPrompt?: string;
   // Actionable results since any client last read the session (server-owned).
   unread?: number;
   lastResult?: "done" | "failed";
@@ -402,7 +406,13 @@ export interface SystemStatus {
   hostname: string;
 }
 
-export const DEFAULT_USER = { name: "You", avatar: "avatars/header.jpg" };
+export interface UserIdentity {
+  name: string;
+  avatar: string;
+  language?: string;
+}
+
+export const DEFAULT_USER: UserIdentity = { name: "You", avatar: "avatars/header.jpg" };
 
 export interface AgentPreset {
   model?: string;
@@ -773,7 +783,7 @@ export function useServer() {
           });
           const config = msg.config as {
             presets?: AgentPreset[];
-            user?: typeof DEFAULT_USER;
+            user?: UserIdentity;
             models: ModelOption[];
             codexAuth?: CodexAuthState;
             commands?: CommandInfo[];
@@ -781,7 +791,9 @@ export function useServer() {
             archiveAfterDays?: number;
           };
           configureTelemetry(config.telemetryEnabled === true);
-          setUser(config.user ?? DEFAULT_USER);
+          const nextUser = config.user ?? DEFAULT_USER;
+          setUser(nextUser);
+          setServerLanguage(nextUser.language);
           setPresets(config.presets ?? []);
           setModels(config.models);
           setCodexAuth((msg.codexAuth as CodexAuthState | undefined) ?? config.codexAuth ?? null);
@@ -872,10 +884,13 @@ export function useServer() {
         case "telemetry_config":
           configureTelemetry(msg.telemetryEnabled === true);
           break;
-        case "identities_update":
-          setUser(msg.user as typeof DEFAULT_USER);
+        case "identities_update": {
+          const nextUser = msg.user as UserIdentity;
+          setUser(nextUser);
+          setServerLanguage(nextUser?.language);
           setPresets(msg.presets as AgentPreset[]);
           break;
+        }
 
         case "models_update":
           setModels(msg.models as ModelOption[]);
@@ -1080,6 +1095,7 @@ export function useServer() {
                     ...(context !== undefined && { context }),
                     ...(effort && { effort }),
                     ...(thinking && { thinking }),
+                    ...(msg.discussion ? { discussion: msg.discussion as DiscussionLabel } : {}),
                   },
             ),
           }));
@@ -1602,9 +1618,18 @@ export function useServer() {
         images?: Array<{ name: string; url: string }>,
         quote?: MessageQuote,
         source?: "composer",
+        discussionRounds?: DiscussionRounds,
       ): Promise<SendOutcome> => {
         if (probeRef.current) await new Promise<void>((r) => probeWaitersRef.current.push(r));
-        const data = { type: "send_message", workspaceId: wsId, content, target, images, quote };
+        const data = {
+          type: "send_message",
+          workspaceId: wsId,
+          content,
+          target,
+          images,
+          quote,
+          discussionRounds,
+        };
         const outcome = !sendReceiptRef.current
           ? send(data, source === "composer")
             ? "unknown"

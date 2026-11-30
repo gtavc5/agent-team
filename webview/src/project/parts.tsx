@@ -2,6 +2,7 @@ import { useEffect, useRef, type ReactNode } from "react";
 import { InlineMd, MdBlock, NoLinks } from "../chat/markdown";
 import type { Objective } from "../state/useServer";
 import { Icon } from "../panels/Icon";
+import { tProject, useProjectT } from "../i18n/project";
 
 // Pieces the board's two views share.
 
@@ -35,7 +36,7 @@ export function objectiveRef(
 ) {
   if (!objective)
     return (
-      <span key={id} className="bp-ref missing" title="Not an objective">
+      <span key={id} className="bp-ref missing" title={tProject("notAnObjective")}>
         <span className="clip">{id}</span>
       </span>
     );
@@ -73,16 +74,17 @@ export function DetailHead({
   close: () => void;
   children?: ReactNode;
 }) {
+  const tr = useProjectT();
   return (
     <div className="bp-detail-head">
-      <button className="bp-back" aria-label="Back" onClick={close}>
+      <button className="bp-back" aria-label={tr("backLabel")} onClick={close}>
         ‹
       </button>
       <span className="bp-id">{id}</span>
       {children}
       <button
         className="side-panel-btn bp-close bp-detail-close"
-        aria-label="Close details"
+        aria-label={tr("closeDetailsLabel")}
         onClick={close}
       >
         <Icon name="close" />

@@ -21,6 +21,7 @@ import {
 } from "./events";
 import { SubagentTraceContext, useTracePage } from "./subagentTrace";
 import { traceBytes, type TraceRow, type TraceWindow } from "../../../shared/subagent-trace";
+import { MAX_PEER_RELAY_HOPS } from "../../../shared/room-targets";
 import { isOutstandingSubagentStatus, type SubagentStatus } from "../../../shared/subagent-status";
 import { toolNameOf, toolSummary } from "../state/stream";
 import { copySelectionAsMarkdown } from "./clipboard";
@@ -42,6 +43,7 @@ import {
   formatFullDateTime,
 } from "../format";
 import { shortModel } from "../workspace/models";
+import { t, useT, type ChatKey } from "../i18n/chat";
 import { agentNameColor } from "../workspace/agents";
 
 export function workerReportPrefix(content: string): string | undefined {
@@ -88,20 +90,20 @@ const ORIGIN_GLYPH: Record<MessageOrigin["role"], string> = {
 };
 
 export function originLabel(from: MessageOrigin): string {
-  if (from.role === "lead") return "Lead";
-  if (from.role === "panel") return `Panel · ${from.name}`;
-  return from.role === "peer" ? `${from.name} · lead` : from.name;
+  if (from.role === "lead") return t("originLead");
+  if (from.role === "panel") return t("originPanel", { name: from.name });
+  return from.role === "peer" ? t("originPeer", { name: from.name }) : from.name;
 }
 
 // Banners that carry a whole prompt (a wake-up's text, a scheduled
 // wake-up's instructions, a skill's body) start folded to their first line.
 const FOLDING_LEVELS = new Set(["wakeup", "schedule", "skill"]);
 const FOLD_OVER_CHARS = 160;
-const BANNER_LABEL: Record<string, string> = {
-  wakeup: "Woke up",
-  schedule: "Scheduled",
-  skill: "Skill",
-  error: "Error",
+const BANNER_LABEL_KEY: Record<string, ChatKey> = {
+  wakeup: "wokeUp",
+  schedule: "scheduled",
+  skill: "skill",
+  error: "error",
 };
 
 export function bannerFirstLine(content: string): string {
@@ -126,6 +128,7 @@ export const BannerItem = memo(function BannerItem({
   // Summary pages cap banner bodies; opening one fetches the full message.
   onLoadDetails?: () => void;
 }) {
+  const tr = useT();
   const [open, setOpen] = useTranscriptChoice<boolean>("banner", false);
   const level =
     ev.kind === "compact"
@@ -149,7 +152,8 @@ export const BannerItem = memo(function BannerItem({
               ? "!"
               : "i";
   const folds = bannerFolds(level, ev.content);
-  const label = BANNER_LABEL[level];
+  const labelKey = BANNER_LABEL_KEY[level];
+  const label = labelKey ? tr(labelKey) : undefined;
   return (
     <div
       className={`banner banner-${level}${folds && !open ? " banner-folded" : ""}`}
@@ -174,7 +178,7 @@ export const BannerItem = memo(function BannerItem({
             setOpen((v) => !v);
           }}
         >
-          {open ? "less" : "more"}
+          {open ? tr("less") : tr("more")}
         </button>
       )}
     </div>
@@ -193,14 +197,14 @@ export const SessionLinkContext = createContext<SessionLinks>({});
 // stopped one (a restart) is not counted up for ever.
 const TurnRunningContext = createContext(false);
 
-const ACTION_LABEL: Record<string, string> = {
-  start_session: "New session",
-  message_session: "Message",
-  message_project: "Message to project",
-  stop_session: "Stopped",
-  archive_session: "Archived",
-  report_progress: "Progress to lead",
-  finish_task: "Task finished",
+const ACTION_LABEL_KEY: Record<string, ChatKey> = {
+  start_session: "newSession",
+  message_session: "message",
+  message_project: "messageProject",
+  stop_session: "stopped",
+  archive_session: "archivedLabel",
+  report_progress: "progressLead",
+  finish_task: "taskFinished",
 };
 
 // A panel call as the panel renders it (claude.ts formatPanelTool): the
@@ -231,6 +235,7 @@ export const PanelActionItem = memo(function PanelActionItem({
   action: string;
   onLoadDetails?: () => void;
 }) {
+  const tr = useT();
   const [open, setOpen] = useTranscriptChoice<boolean>("action", false);
   const links = useContext(SessionLinkContext);
   const { head, quote } = actionParts(ev.content);
@@ -250,6 +255,7 @@ export const PanelActionItem = memo(function PanelActionItem({
     ((!failed && /"([^"]+)"/.exec(result)?.[1]) ||
       (action === "start_session" && cut > 0 ? head.slice(0, cut) : head));
   const preview = bannerFirstLine(quote);
+  const actionKey = ACTION_LABEL_KEY[action];
   return (
     <div
       className={`banner banner-action${open ? "" : " banner-folded"}${failed ? " banner-failed" : ""}${pending ? " banner-pending" : ""}`}
@@ -257,12 +263,12 @@ export const PanelActionItem = memo(function PanelActionItem({
     >
       <span className="banner-icon">{failed ? "!" : "◆"}</span>
       <div className="banner-text">
-        <span className="banner-label">{ACTION_LABEL[action] ?? action}</span>
+        <span className="banner-label">{actionKey ? tr(actionKey) : action}</span>
         {target &&
           (session && links.open ? (
             <button
               className="action-target"
-              title="Open that session"
+              title={tr("openThatSession")}
               onClick={() => links.open!(session)}
             >
               {target}
@@ -290,7 +296,7 @@ export const PanelActionItem = memo(function PanelActionItem({
             setOpen((v) => !v);
           }}
         >
-          {open ? "less" : "more"}
+          {open ? tr("less") : tr("more")}
         </button>
       )}
     </div>
@@ -310,7 +316,7 @@ function chipClassFor(toolName: string | null, kind: string): string {
 // MCP tools arrive as mcp__<server>__<tool>; the panel's own read as plain
 // names.
 export function chipLabelFor(toolName: string): string {
-  if (toolName === "ScheduleWakeup") return "⏰ Wake-up";
+  if (toolName === "ScheduleWakeup") return t("wakeupChip");
   const mcp = toolName.match(/^mcp__(.+?)__(.+)$/);
   if (mcp) return mcp[1] === "panel" ? mcp[2] : `${mcp[1]} · ${mcp[2]}`;
   return toolName;
@@ -319,54 +325,81 @@ export function chipLabelFor(toolName: string): string {
 // Effort, fast mode and context occupancy line under an agent message
 // header. Thinking time and tokens show on the blocks in the steps.
 export function MessageStatus({
-  msg: { effort, fast, context: ctx },
+  msg: { effort, fast, context: ctx, discussion },
 }: {
-  msg: Pick<AgentInfo, "effort" | "fast" | "context">;
+  msg: Pick<Message, "effort" | "fast" | "context" | "discussion">;
 }) {
-  if (!effort && !fast && ctx === undefined) return null;
+  const tr = useT();
+  if (!effort && !fast && ctx === undefined && !discussion) return null;
   const pct =
     ctx && ctx.window > 0 ? Math.min(100, Math.round((ctx.tokens / ctx.window) * 100)) : null;
   const tone = pct == null ? "" : pct >= 90 ? " ctx-high" : pct >= 70 ? " ctx-warn" : "";
   return (
     <div className="message-status">
+      {discussion && (
+        <span className="status-chip">
+          {discussion.kind === "review"
+            ? tr("crossReviewLabel", { round: discussion.round, rounds: discussion.rounds })
+            : discussion.kind === "synthesis"
+              ? tr("finalSynthesis")
+              : tr("peerRelay", {
+                  name: discussion.from,
+                  hop: discussion.hop,
+                  max: MAX_PEER_RELAY_HOPS,
+                })}
+        </span>
+      )}
+      {discussion?.kind === "relay" && discussion.limitReached && (
+        <span className="status-chip">{tr("peerRelayLimit")}</span>
+      )}
       {effort && (
-        <span className="status-chip" title="Reasoning effort">
-          effort {effort}
+        <span className="status-chip" title={tr("reasoningEffort")}>
+          {tr("effortChip", { effort })}
         </span>
       )}
       {fast && (
-        <span className="status-chip fast-chip" title="Fast mode">
-          ⚡ fast
+        <span className="status-chip fast-chip" title={tr("fastMode")}>
+          {tr("fastChip")}
         </span>
       )}
-      {ctx === null && <span className="status-chip ctx-chip">ctx unknown</span>}
+      {ctx === null && <span className="status-chip ctx-chip">{tr("contextUnknown")}</span>}
       {ctx && pct != null && (
         <span
           className={`status-chip ctx-chip${tone}`}
-          title={`Context${ctx.estimated ? " estimate" : ""}: ${ctx.tokens.toLocaleString()} / ${ctx.window.toLocaleString()} tokens`}
+          title={tr(ctx.estimated ? "contextEstimate" : "context", {
+            tokens: ctx.tokens.toLocaleString(),
+            window: ctx.window.toLocaleString(),
+          })}
         >
           <span className="ctx-bar">
             <span className="ctx-bar-fill" style={{ width: `${pct}%` }} />
           </span>
-          ctx {formatTokens(ctx.tokens)} / {formatTokens(ctx.window)} · {pct}%
+          {tr("contextChip", {
+            tokens: `${formatTokens(ctx.tokens)}`,
+            window: formatTokens(ctx.window),
+            pct,
+          })}
         </span>
       )}
     </div>
   );
 }
 
-function thinkingLabel(ev: StreamEvent): string {
-  const head = ev.durationMs != null ? `Thought for ${formatDuration(ev.durationMs)}` : "Thinking";
+function thinkingLabel(ev: StreamEvent, tr: ReturnType<typeof useT>): string {
+  const head =
+    ev.durationMs != null
+      ? tr("thoughtFor", { duration: formatDuration(ev.durationMs) })
+      : tr("thinking");
   if (!ev.tokens) return head;
   const tokens = ev.tokens < 1000 ? String(ev.tokens) : `${(ev.tokens / 1000).toFixed(1)}k`;
-  return `${head} · ${tokens} tokens`;
+  return tr("thinkingTokens", { head, tokens });
 }
 
-const KIND_LABEL: Record<string, string> = {
-  thinking: "Thinking",
-  tool_result: "Result",
-  text: "Text",
-  error: "Error",
+const KIND_LABEL_KEY: Record<string, ChatKey> = {
+  thinking: "thinking",
+  tool_result: "result",
+  text: "text",
+  error: "error",
 };
 
 // A tool body under its row: the row already shows the first line.
@@ -375,12 +408,14 @@ function afterFirstLine(content: string, singleLine = content): string {
   return nl < 0 ? singleLine : content.slice(nl + 1);
 }
 
-function resultLabel(len: number): string {
-  return len > 1000 ? `${Math.round(len / 1000)}k chars` : `${len} chars`;
+function resultLabel(len: number, tr: ReturnType<typeof useT>): string {
+  return tr("chars", { count: len > 1000 ? `${Math.round(len / 1000)}k` : len });
 }
 
-function formatSize(len: number): string {
-  return len > 1000 ? `${(len / 1000).toFixed(len < 10000 ? 1 : 0)}k chars` : `${len} chars`;
+function formatSize(len: number, tr: ReturnType<typeof useT>): string {
+  return tr("chars", {
+    count: len > 1000 ? `${(len / 1000).toFixed(len < 10000 ? 1 : 0)}k` : len,
+  });
 }
 
 // Strip Codex's outer Markdown delimiters only. toolSummary also removes
@@ -401,6 +436,7 @@ function ViewImagePath({
   truncated: boolean;
   onLoadDetails?: () => void;
 }) {
+  const tr = useT();
   const openFile = useContext(FileOpenContext);
   const pending = useRef(false);
   const open = useCallback(
@@ -425,7 +461,7 @@ function ViewImagePath({
 
   if (!openFile || !path) return <code>{path}</code>;
   return (
-    <FileRefCode target={path} title="Open image in Files" onOpen={open}>
+    <FileRefCode target={path} title={tr("openImageFiles")} onOpen={open}>
       {path}
     </FileRefCode>
   );
@@ -493,6 +529,7 @@ export const EventItem = memo(function EventItem({
   // bodies get fetched.
   onLoadDetails?: () => void;
 }) {
+  const tr = useT();
   const [resultOpen, setResultOpen] = useTranscriptChoice<boolean>("tool-result", false);
   const [bodyOpen, setBodyOpen] = useTranscriptChoice<boolean>("tool-body", false);
   const resultFold = useBottomCollapse(resultOpen, () => setResultOpen(false));
@@ -521,8 +558,8 @@ export const EventItem = memo(function EventItem({
   const label = toolName
     ? chipLabelFor(toolName)
     : isThinking
-      ? thinkingLabel(ev)
-      : (KIND_LABEL[ev.kind] ?? ev.kind);
+      ? thinkingLabel(ev, tr)
+      : (KIND_LABEL_KEY[ev.kind] ?? ev.kind);
   const chipClass = chipClassFor(toolName, ev.kind);
   const [firstLine, nextLine] = isToolUse && !summary ? ev.content.split("\n", 2) : [];
   const duplicateHeading =
@@ -578,20 +615,20 @@ export const EventItem = memo(function EventItem({
         <div className="event-row">
           <span className={`event-chip ${chipClass}`}>{label}</span>
           {isToolUse && ev.durationMs != null && (
-            <span className="event-time" title="From the call to its result">
+            <span className="event-time" title={tr("fromCallResult")}>
               {formatRunTime(ev.durationMs)}
             </span>
           )}
           {running && ev.startedAt != null && (
-            <span className="event-time event-time-live" title="Running for">
+            <span className="event-time event-time-live" title={tr("runningFor")}>
               {formatDuration(runningSecs * 1000)}
             </span>
           )}
           {isToolUse && timeoutSeconds !== undefined && (
-            <span className="event-timeout" title={`Timeout: ${timeoutSeconds}s`}>
+            <span className="event-timeout" title={tr("bashTimeout", { seconds: timeoutSeconds })}>
               {ev.durationMs != null || (running && ev.startedAt != null)
-                ? ` / ${timeoutSeconds}s`
-                : `max ${timeoutSeconds}s`}
+                ? tr("bashTimeoutSlash", { seconds: timeoutSeconds })
+                : tr("bashTimeoutMax", { seconds: timeoutSeconds })}
             </span>
           )}
           {hasHiddenBody && (
@@ -602,7 +639,7 @@ export const EventItem = memo(function EventItem({
               aria-expanded={bodyOpen}
               onClick={toggleBody}
             >
-              {bodyOpen ? "Hide" : "Details"}
+              {bodyOpen ? tr("hide") : tr("details")}
             </button>
           )}
           {(isResult || hasResult) && (
@@ -613,9 +650,16 @@ export const EventItem = memo(function EventItem({
               {...telemetryTarget("trace.tool_toggle")}
               onClick={toggleResult}
             >
-              {isResult ? (resultOpen ? "Hide" : "Show") : resultOpen ? "Hide result" : "Result"} ·{" "}
-              {resultLabel(resultLen)}
-              {failed ? " · failed" : ""}
+              {isResult
+                ? resultOpen
+                  ? tr("hide")
+                  : tr("show")
+                : resultOpen
+                  ? tr("hideResult")
+                  : tr("result")}{" "}
+              {"· "}
+              {resultLabel(resultLen, tr)}
+              {failed ? ` · ${tr("subagentStatusFailed")}` : ""}
             </button>
           )}
         </div>
@@ -637,7 +681,9 @@ export const EventItem = memo(function EventItem({
           {...telemetryTarget("trace.tool_toggle")}
           onClick={isResult ? toggleResult : toggleBody}
         >
-          Load details · {formatSize(bodyMissing ? (ev.contentLength ?? 0) : bodyLen)}
+          {tr("tapToLoad", {
+            size: formatSize(bodyMissing ? (ev.contentLength ?? 0) : bodyLen, tr),
+          })}
         </button>
       )}
       {isResult ? (
@@ -669,7 +715,7 @@ export const EventItem = memo(function EventItem({
           {hasHiddenBody && bodyOpen && (
             <BottomCollapse
               onClick={bodyFold.collapse}
-              label="Hide details"
+              label={tr("hideDetails")}
               action="trace.tool_toggle"
             />
           )}
@@ -687,7 +733,7 @@ export const EventItem = memo(function EventItem({
       {resultOpen && (isResult ? ev.content : ev.toolResult) && (
         <BottomCollapse
           onClick={resultFold.collapse}
-          label="Hide result"
+          label={tr("hideResult")}
           action="trace.tool_toggle"
         />
       )}
@@ -793,6 +839,7 @@ export const SubAgentItem = memo(function SubAgentItem({
   traceParent?: TraceScope;
   onCancel?: (taskId: string) => void;
 }) {
+  const tr = useT();
   const [open, setOpen] = useTranscriptChoice<boolean>("subagent", false);
   const reset = useResetTranscriptChoices();
   const close = () => {
@@ -816,8 +863,22 @@ export const SubAgentItem = memo(function SubAgentItem({
   };
   const status = sa.status ?? (ev.kind === "subagent_done" ? "failed" : "stopped");
   const outstanding = isOutstandingSubagentStatus(status);
+  const statusTitle = tr(
+    (
+      {
+        queued: "subagentStatusQueued",
+        running: "subagentStatusRunning",
+        completed: "subagentStatusCompleted",
+        stopped: "subagentStatusStopped",
+        failed: "subagentStatusFailed",
+        partial: "subagentStatusPartial",
+        paused: "subagentStatusPaused",
+        rejected: "subagentStatusRejected",
+      } as const
+    )[status],
+  );
   const ran = sa.durationMs ?? (outstanding ? undefined : sa.usage?.durationMs);
-  const role = sa.description || "Subagent";
+  const role = sa.description || tr("subagent");
   return (
     <div className={`subagent-item subagent-${status}`}>
       <div
@@ -832,13 +893,13 @@ export const SubAgentItem = memo(function SubAgentItem({
           ref={bottom.toggle}
           aria-expanded={open}
           {...telemetryTarget("trace.subagent_toggle")}
-          aria-label={`${open ? "Collapse" : "Expand"} subagent: ${role}`}
+          aria-label={open ? tr("collapseSubagent", { role }) : tr("expandSubagent", { role })}
         >
           <span className="trace-caret" aria-hidden="true">
             ▸
           </span>
         </button>
-        <span className={`subagent-status-icon subagent-icon-${status}`} title={status}>
+        <span className={`subagent-status-icon subagent-icon-${status}`} title={statusTitle}>
           {SUBAGENT_STATUS_ICONS[status]}
         </span>
         <span className="subagent-desc" title={role}>
@@ -850,12 +911,12 @@ export const SubAgentItem = memo(function SubAgentItem({
           </span>
         )}
         {sa.effort && (
-          <span className="subagent-effort" title={`Effort: ${sa.effort}`}>
+          <span className="subagent-effort" title={tr("effortTitle", { effort: sa.effort })}>
             {sa.effort}
           </span>
         )}
         {ran != null && (
-          <span className="subagent-time" title="How long it ran">
+          <span className="subagent-time" title={tr("howLongRan")}>
             {formatRunTime(ran)}
           </span>
         )}
@@ -863,13 +924,13 @@ export const SubAgentItem = memo(function SubAgentItem({
         {outstanding && sa.cancellable !== false && onCancel && (
           <button
             className="btn-cancel-subagent"
-            title="Cancel this subagent"
+            title={tr("cancelSubagent")}
             onClick={(e) => {
               e.stopPropagation();
               onCancel(sa.taskId);
             }}
           >
-            Cancel
+            {tr("cancel")}
           </button>
         )}
       </div>
@@ -882,7 +943,7 @@ function eventFromTraceRow(row: TraceRow): StreamEvent {
   const hiddenChild = !row.child && SUBAGENT_KINDS.has(row.kind);
   return {
     kind: row.kind === "omitted" || hiddenChild ? "notice" : row.kind,
-    content: row.kind === "omitted" ? "Step shortened to fit this page." : row.content,
+    content: row.kind === "omitted" ? t("traceStepShortened") : row.content,
     toolName: row.toolName,
     toolUseId: row.toolUseId,
     toolResult: row.toolResult,
@@ -896,6 +957,7 @@ function eventFromTraceRow(row: TraceRow): StreamEvent {
 }
 
 function SubagentDetails({ scope, onCollapse }: { scope: TraceScope; onCollapse: () => void }) {
+  const tr = useT();
   const connection = useContext(SubagentTraceContext);
   const workspaceId = connection?.workspaceId;
   const { messageId, rootTaskId, path, revision } = scope;
@@ -914,17 +976,17 @@ function SubagentDetails({ scope, onCollapse }: { scope: TraceScope; onCollapse:
     return { blocks: timelineBlocks(events), indexes: new Map(events.map((ev, i) => [ev, i])) };
   }, [page]);
   const loading = !target
-    ? "Trace is unavailable."
+    ? tr("traceUnavailable")
     : connection?.epoch == null
-      ? "Offline. Waiting to reconnect…"
+      ? tr("offlineWaitingReconnect")
       : timedOut
-        ? "Trace request timed out."
+        ? tr("traceTimedOut")
         : !page || (isNavigating && page.unavailable)
-          ? "Loading trace…"
+          ? tr("loadingTrace")
           : isNavigating
-            ? "Loading page…"
+            ? tr("loadingPage")
             : page.unavailable
-              ? "Trace is unavailable."
+              ? tr("traceUnavailable")
               : null;
   const usage = page?.usage;
   const reset = () => setCursor(LATEST_TRACE_PAGE);
@@ -940,7 +1002,7 @@ function SubagentDetails({ scope, onCollapse }: { scope: TraceScope; onCollapse:
               {...telemetryTarget("trace.subagent_page")}
               onClick={() => setCursor({ ...cursor })}
             >
-              Retry
+              {tr("retry")}
             </button>
           )}
         </div>
@@ -957,10 +1019,15 @@ function SubagentDetails({ scope, onCollapse }: { scope: TraceScope; onCollapse:
             </div>
           )}
           {page.totalEvents > page.events.length && (
-            <nav className="subagent-pagination" aria-label="Trace pages">
+            <nav className="subagent-pagination" aria-label={tr("tracePages")}>
               <span>
-                {page.events.length ? `${page.start + 1}–${page.end} of ` : ""}
-                {page.totalEvents} steps
+                {page.events.length
+                  ? tr("tracePageSteps", {
+                      start: page.start + 1,
+                      end: page.end,
+                      total: page.totalEvents,
+                    })
+                  : tr("traceSteps", { total: page.totalEvents })}
               </span>
               <button
                 type="button"
@@ -969,7 +1036,7 @@ function SubagentDetails({ scope, onCollapse }: { scope: TraceScope; onCollapse:
                 disabled={!page.start || isNavigating || connection?.epoch == null}
                 onClick={() => setCursor({ direction: "before", cursor: page.start })}
               >
-                Earlier
+                {tr("earlier")}
               </button>
               <button
                 type="button"
@@ -978,7 +1045,7 @@ function SubagentDetails({ scope, onCollapse }: { scope: TraceScope; onCollapse:
                 disabled={page.end >= page.totalEvents || isNavigating || connection?.epoch == null}
                 onClick={() => setCursor({ direction: "after", cursor: page.end })}
               >
-                Newer
+                {tr("newer")}
               </button>
               <button
                 type="button"
@@ -987,15 +1054,13 @@ function SubagentDetails({ scope, onCollapse }: { scope: TraceScope; onCollapse:
                 disabled={cursor.cursor == null || connection?.epoch == null}
                 onClick={reset}
               >
-                Latest
+                {tr("latest")}
               </button>
             </nav>
           )}
-          {page.truncated && (
-            <div className="subagent-loading">Some detail was shortened to fit this page.</div>
-          )}
+          {page.truncated && <div className="subagent-loading">{tr("traceShortened")}</div>}
           {!page.totalEvents && !page.prompt && !page.result && (
-            <div className="subagent-loading">No trace steps recorded.</div>
+            <div className="subagent-loading">{tr("traceNoSteps")}</div>
           )}
           {projection.blocks.length > 0 && (
             <div className="subagent-events">
@@ -1027,35 +1092,49 @@ function SubagentDetails({ scope, onCollapse }: { scope: TraceScope; onCollapse:
           )}
           {usage && (
             <div className="subagent-usage">
-              {usage.totalTokens != null && `${formatTokens(usage.totalTokens)} tokens · `}
-              {usage.toolUses} tools
+              {usage.totalTokens != null
+                ? tr("subagentUsage", {
+                    tokens: formatTokens(usage.totalTokens),
+                    tools: usage.toolUses,
+                  })
+                : tr("subagentUsageTools", { tools: usage.toolUses })}
             </div>
           )}
         </div>
       )}
       <BottomCollapse
         onClick={onCollapse}
-        label="Collapse subagent"
+        label={tr("collapseSubagentLabel")}
         action="trace.subagent_toggle"
       />
     </div>
   );
 }
 
-function stepSummary(regular: StreamEvent[]): string {
+function stepSummary(regular: StreamEvent[], tr: ReturnType<typeof useT>): string {
   const count = (kind: string) => regular.filter((e) => e.kind === kind).length;
   const thinkingCount = count("thinking");
   const toolCount = count("tool_use");
   const errorCount = count("error");
   const resultCount = count("tool_result");
   const parts: string[] = [];
-  if (thinkingCount > 0) parts.push(`${thinkingCount} thinking`);
-  if (toolCount > 0) parts.push(`${toolCount} tool call${toolCount === 1 ? "" : "s"}`);
-  if (resultCount > 0) parts.push(`${resultCount} result${resultCount === 1 ? "" : "s"}`);
-  if (errorCount > 0) parts.push(`${errorCount} error${errorCount === 1 ? "" : "s"}`);
+  if (thinkingCount > 0) parts.push(tr("thinkingCount", { count: thinkingCount }));
+  if (toolCount > 0) {
+    parts.push(tr("toolCallCount", { count: toolCount, plural: toolCount === 1 ? "" : "s" }));
+  }
+  if (resultCount > 0) {
+    parts.push(tr("resultCount", { count: resultCount, plural: resultCount === 1 ? "" : "s" }));
+  }
+  if (errorCount > 0) {
+    parts.push(tr("errorCount", { count: errorCount, plural: errorCount === 1 ? "" : "s" }));
+  }
   const other = regular.length - thinkingCount - toolCount - resultCount - errorCount;
-  if (other > 0) parts.push(`${other} other`);
-  if (parts.length === 0) parts.push(`${regular.length} event${regular.length === 1 ? "" : "s"}`);
+  if (other > 0) parts.push(tr("otherCount", { count: other }));
+  if (parts.length === 0) {
+    parts.push(
+      tr("eventCount", { count: regular.length, plural: regular.length === 1 ? "" : "s" }),
+    );
+  }
   return parts.join(" · ");
 }
 
@@ -1150,6 +1229,7 @@ function StepBox({
   onLoadDetails?: () => void;
   defaultOpen?: boolean;
 }) {
+  const tr = useT();
   const [toggled, setToggled] = useTranscriptChoice<boolean | null>("steps", null);
   const reset = useResetTranscriptChoices();
   const hasBody = !!live?.trim() || events.some(hasVisibleEventBody);
@@ -1198,7 +1278,7 @@ function StepBox({
             ref={bottom.toggle}
             aria-expanded={open}
             {...telemetryTarget("trace.step_toggle")}
-            aria-label={open ? "Collapse steps" : "Expand steps"}
+            aria-label={open ? tr("collapseSteps") : tr("expandSteps")}
           >
             <span className="trace-caret" aria-hidden="true">
               ▸
@@ -1207,7 +1287,7 @@ function StepBox({
         ) : (
           <span className="trace-header-placeholder" aria-hidden="true" />
         )}
-        {events.length > 0 && <span className="step-summary">{stepSummary(events)}</span>}
+        {events.length > 0 && <span className="step-summary">{stepSummary(events, tr)}</span>}
         {liveSince != null && <StepThinkingStatus since={liveSince} />}
         {!open && tools.length > 0 && <StepTools tools={tools} />}
       </div>
@@ -1216,7 +1296,7 @@ function StepBox({
           {items}
           <BottomCollapse
             onClick={bottom.collapse}
-            label="Collapse steps"
+            label={tr("collapseStepsLabel")}
             action="trace.step_toggle"
           />
         </div>
@@ -1322,11 +1402,12 @@ function TimelineBlockItem({
 }
 
 function StepThinkingStatus({ since }: { since: number }) {
+  const tr = useT();
   const secs = useElapsed(since);
   return (
     <span className="event-chip chip-thinking chip-live">
       <span className="streaming-dot" />
-      Thinking · {secs}s
+      {tr("thinkingTime", { seconds: secs })}
     </span>
   );
 }
@@ -1356,6 +1437,7 @@ function TurnFooter({
   activity?: string | null;
   detailEvents: StreamEvent[];
 }) {
+  const tr = useT();
   const now = Date.now();
   const thinkingLive = msg.liveThinkingSince != null;
   let call: StreamEvent | undefined;
@@ -1393,14 +1475,27 @@ function TurnFooter({
   const label =
     activity ||
     (call
-      ? `${chipLabelFor(toolNameOf(call) ?? "tool")} · ${formatDuration(elapsedSeconds(now, call.startedAt!) * 1000)}`
+      ? `${chipLabelFor(toolNameOf(call) ?? tr("toolFallback"))} · ${formatDuration(elapsedSeconds(now, call.startedAt!) * 1000)}`
       : null);
 
   if (!label && waitElapsed == null) return null;
 
   return (
     <div className="turn-footer">
-      {label ? <span className="turn-activity">{label}</span> : `No new events for ${waitElapsed}s`}
+      {label ? (
+        <span className="turn-activity">{label}</span>
+      ) : waitElapsed != null ? (
+        tr("quietEvents", { seconds: waitElapsed })
+      ) : null}
+    </div>
+  );
+}
+
+function MessageRenderError({ id }: { id: string }) {
+  const tr = useT();
+  return (
+    <div id={id} className="message-render-error" tabIndex={-1}>
+      {tr("renderError")}
     </div>
   );
 }
@@ -1420,11 +1515,7 @@ export class MessageBoundary extends Component<
   }
   render(): ReactNode {
     if (this.state.failed) {
-      return (
-        <div id={`msg-${this.props.messageId}`} className="message-render-error" tabIndex={-1}>
-          This message could not be rendered.
-        </div>
-      );
+      return <MessageRenderError id={`msg-${this.props.messageId}`} />;
     }
     return this.props.children;
   }
@@ -1462,6 +1553,7 @@ function QueuedBadge({
   hasDraft: () => boolean;
   onCancel?: (message: Message) => void;
 }) {
+  const tr = useT();
   const [confirming, setConfirming] = useState(false);
   const confirmAction = useRef<HTMLButtonElement>(null);
   const cancelAction = useRef<HTMLButtonElement>(null);
@@ -1494,21 +1586,18 @@ function QueuedBadge({
   return (
     <span
       className={`queued-badge${cancellable ? " queued-badge-actions" : ""}${confirming ? " queued-badge-confirm" : ""}`}
-      title={msg.steering ? "Sent into the running turn" : undefined}
+      title={msg.steering ? tr("sentRunning") : undefined}
     >
-      <span
-        className="queued-label"
-        title={confirming ? "Composer already has a draft" : undefined}
-      >
-        {confirming ? "!" : "queued"}
+      <span className="queued-label" title={confirming ? tr("composerHasDraft") : undefined}>
+        {confirming ? "!" : tr("queuedBadge")}
       </span>
       {cancellable && (
         <>
           <button
             ref={confirmAction}
             className="queued-cancel queued-confirm-action"
-            title="Cancel queued message and replace composer draft"
-            aria-label="Cancel queued message and replace composer draft"
+            title={tr("cancelQueuedReplace")}
+            aria-label={tr("cancelQueuedReplace")}
             aria-hidden={!confirming}
             tabIndex={confirming ? 0 : -1}
             onClick={() => {
@@ -1523,8 +1612,8 @@ function QueuedBadge({
           <button
             ref={cancelAction}
             className="queued-cancel"
-            title={confirming ? "Keep queued message and composer draft" : "Remove from queue"}
-            aria-label={confirming ? "Keep queued message and composer draft" : "Remove from queue"}
+            title={confirming ? tr("keepQueued") : tr("removeQueue")}
+            aria-label={confirming ? tr("keepQueued") : tr("removeQueue")}
             onClick={confirming ? abort : request}
           >
             ✕
@@ -1554,6 +1643,7 @@ function AgentHeading({
   streaming?: boolean;
   starting?: boolean;
 }) {
+  const tr = useT();
   const modelLabel = agent && shortModel(model ?? agent.model);
   return (
     <>
@@ -1563,7 +1653,7 @@ function AgentHeading({
           title={agent?.name}
           style={agent ? { color: agentNameColor(agent.color) } : undefined}
         >
-          {agent?.name ?? "Agent"}
+          {agent?.name ?? tr("startingAgentFallback")}
         </span>
       )}
       {modelLabel !== undefined && (
@@ -1576,7 +1666,7 @@ function AgentHeading({
         title={timeTitle}
         role={starting ? "status" : undefined}
       >
-        {starting ? "Starting…" : time}
+        {starting ? tr("starting") : time}
       </span>
       {(starting || streaming) && <span className="streaming-dot" aria-hidden="true" />}
     </>
@@ -1599,6 +1689,8 @@ export const MessageItem = memo(function MessageItem({
   composerHasDraft = noComposerDraft,
   onLoadDetails,
   onOpenWorkspace,
+  onMentionAgent,
+  isTurnTail = true,
 }: {
   msg: Message;
   agents: AgentInfo[];
@@ -1615,7 +1707,10 @@ export const MessageItem = memo(function MessageItem({
   onCancelQueued?: (message: Message) => void;
   composerHasDraft?: () => boolean;
   onLoadDetails?: (messageId: string) => void;
+  onMentionAgent?: (agent: AgentInfo) => void;
+  isTurnTail?: boolean;
 }) {
+  const tr = useT();
   // Only wired while the message is a summary; once details arrive the
   // prop becomes undefined and the items render their bodies directly.
   const summarized = msg.detail === "summary";
@@ -1661,6 +1756,8 @@ export const MessageItem = memo(function MessageItem({
   const from = isUser ? msg.from : undefined;
   const agent = !isUser ? agents.find((a) => a.id === msg.agentId) : undefined;
   const streaming = msg.status === "streaming";
+  const showMentionAction =
+    !isUser && !streaming && !!agent && agents.length > 1 && isTurnTail && !!onMentionAgent;
   const deliveryClass =
     msg.status === "queued"
       ? " message-queued"
@@ -1746,8 +1843,8 @@ export const MessageItem = memo(function MessageItem({
       <button
         type="button"
         className="btn-quote"
-        aria-label="Quote this message"
-        title="Quote this message"
+        aria-label={tr("quoteMessage")}
+        title={tr("quoteMessage")}
         onClick={() => onQuote(msg)}
       >
         ↩
@@ -1763,7 +1860,7 @@ export const MessageItem = memo(function MessageItem({
       <div className="message-actions">
         {quoteButton}
         {copyBody && (
-          <CopyButton className="btn-copy-message" label="Copy message" text={() => body} />
+          <CopyButton className="btn-copy-message" label={tr("copyMessage")} text={() => body} />
         )}
       </div>
     ) : null;
@@ -1812,7 +1909,7 @@ export const MessageItem = memo(function MessageItem({
                     {from && onOpenWorkspace ? (
                       <button
                         className="message-author from-author"
-                        title="Open that session"
+                        title={tr("openThatSession")}
                         onClick={() => onOpenWorkspace(from.workspaceId)}
                       >
                         {originLabel(from)}
@@ -1836,7 +1933,7 @@ export const MessageItem = memo(function MessageItem({
                     </span>
                     {msg.status !== "queued" && (
                       <span className="delivery-inline-slot">
-                        {showSending && <PendingDeliveryStatus label="Sending…" />}
+                        {showSending && <PendingDeliveryStatus label={tr("sending")} />}
                       </span>
                     )}
                   </>
@@ -1865,8 +1962,7 @@ export const MessageItem = memo(function MessageItem({
 
             {msg.status === "outcome_unknown" && (
               <div className="delivery-status delivery-outcome-unknown" role="alert">
-                <strong>Delivery outcome unknown.</strong> The agent may still process this message.
-                The panel will not resend it automatically. Verify what happened before retrying.
+                <strong>{tr("deliveryUnknown")}</strong> {tr("deliveryUnknownBody")}
               </div>
             )}
 
@@ -1875,9 +1971,12 @@ export const MessageItem = memo(function MessageItem({
                 className="forward-ref"
                 {...(jump && {
                   type: "button" as const,
-                  title: "Jump to quoted message",
+                  title: tr("jumpQuoted"),
                   ...telemetryTarget("chat.quote_jump"),
-                  "aria-label": `Jump to quoted message from ${forward.fromAgent}: ${forward.preview}`,
+                  "aria-label": tr("jumpQuotedFrom", {
+                    author: forward.fromAgent,
+                    preview: forward.preview,
+                  }),
                   onClick: () => jump(forward.messageId),
                 })}
               >
@@ -1943,6 +2042,23 @@ export const MessageItem = memo(function MessageItem({
                 )}
             {!isUser && streaming && (
               <TurnFooter msg={msg} activity={agent?.activity} detailEvents={detailEvents} />
+            )}
+            {showMentionAction && (
+              <div className="message-footer-actions">
+                <button
+                  type="button"
+                  className="btn-mention-agent"
+                  data-agent-id={agent.id}
+                  title={tr("replyToAgent", { name: agent.name })}
+                  aria-label={tr("replyToAgent", { name: agent.name })}
+                  onClick={() => onMentionAgent(agent)}
+                >
+                  <span className="btn-mention-at" aria-hidden="true">
+                    @
+                  </span>
+                  <span className="btn-mention-name">{agent.name}</span>
+                </button>
+              </div>
             )}
           </div>
         </div>
