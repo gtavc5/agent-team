@@ -258,11 +258,15 @@ export async function runDemoBrowserSuite(
     await lead.click();
     await transcript("分成两件事");
     const searchInput = page.locator(".search-bar input");
-    await searchInput.fill("TemplateResolver");
+    const query = "TemplateResolver";
+    await searchInput.fill(query);
     const searchHit = page.locator(".search-result-item", { hasText: "parser crash" }).first();
     await searchHit.click({ timeout: 10_000 });
     await transcript("TemplateResolver::resolve");
-    strictEqual(await searchInput.inputValue(), "", "Opening a result should clear search");
+    strictEqual(await searchInput.inputValue(), query, "Opening a result should keep the query");
+    await visible(searchHit);
+    await searchInput.fill("");
+    await searchHit.waitFor({ state: "hidden", timeout: 5_000 });
     await lead.click();
     await transcript("分成两件事");
     // Collapse project Archived now that active workspace is no longer archived.

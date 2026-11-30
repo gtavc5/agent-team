@@ -1,6 +1,8 @@
 // The search index's edges: paging over sessions searched apart (a word
 // that is a session's name), and what a word or pattern matches.
+import { DatabaseSync } from "node:sqlite";
 import { describe, it, expect } from "vitest";
+import { historyIndexFile } from "../../src/workspace/state";
 import { historyMessage as msg, setupHistory as setup } from "./helpers/history";
 import { HistoryService } from "../../src/workspace/history-service";
 import type { SearchQuery } from "../../src/workspace/history-index";
@@ -117,5 +119,69 @@ describe("what a word or a pattern matches", () => {
     ]);
     expect(await find(history, { terms: [], regex: "^failed:", caseSensitive: true })).toEqual([]);
     expect(await find(history, { terms: ["partial"], regex: "Lexer\\.Other$" })).toEqual(["multi"]);
+  });
+
+  it("matches short sidebar terms with Unicode folding and upgrades v5 in place", async () => {
+    const { history, save, base } = setup();
+    save("w", [
+      msg("m1", "搜索速度有点卡", 1, {
+        events: [{ kind: "tool_use", content: "Bash", toolResult: "搜索 tool output" }],
+      }),
+      msg("m2", "回溯历史数据", 2),
+      msg("m3", "Ab normal text", 3),
+      msg("m4", "K İ", 4),
+    ]);
+    const sidebar = { kinds: ["said"], depth: "main" } satisfies Partial<SearchQuery>;
+    for (const [term, hits] of [
+      ["搜索", ["m1"]],
+      ["卡", ["m1"]],
+      ["饕餮", []],
+      ["ab", ["m3"]],
+      ["k", ["m4"]],
+      ["\u0307", ["m4"]],
+    ] as const) {
+      expect(await find(history, { ...sidebar, terms: [term] }), term).toEqual(hits);
+    }
+    expect(await find(history, { ...sidebar, terms: ["k"], caseSensitive: true })).toEqual([]);
+    // hints: false skips elsewhere counts; default preserves elsewhere for agent search_history.
+    const noHints = await history.search({
+      terms: ["tool"],
+      kinds: ["said"],
+      depth: "main",
+      limit: 5,
+      hints: false,
+    });
+    expect(noHints.hits).toEqual([]);
+    expect(noHints.elsewhere).toBeUndefined();
+    const withHints = await history.search({
+      terms: ["tool"],
+      kinds: ["said"],
+      depth: "main",
+      limit: 5,
+    });
+    expect(withHints.elsewhere).toEqual({ tool_output: 1 });
+
+    // Dropping the new index simulates a pre-existing v5 history-index.db; reopening adds it in place.
+    await history.close();
+    const idxFile = historyIndexFile(base);
+    using check = new DatabaseSync(idxFile);
+    // Keep the old connection open so a destructive rebuild cannot masquerade as a migration.
+    expect(check.prepare("pragma user_version").get()?.user_version).toBe(5);
+    check.exec("drop index entries_main_said_ts");
+    expect(await find(history, { ...sidebar, terms: ["回溯历史"] })).toEqual(["m2"]);
+    expect(
+      check.prepare("select name from sqlite_schema where name = ?").get("entries_main_said_ts"),
+    ).toEqual({ name: "entries_main_said_ts" });
+    check.function("fold", { deterministic: true }, (value) => String(value).toLowerCase());
+    const plan = check
+      .prepare(
+        `explain query plan select e.* from entries e
+         where e.kind = ? and e.depth = 0 and instr(fold(e.text), ?) > 0
+         order by e.ts desc, e.id desc limit ? offset ?`,
+      )
+      .all("said", "搜索", 51, 0)
+      .map((r) => String(r.detail));
+    expect(plan).toContain("SCAN e USING INDEX entries_main_said_ts");
+    expect(plan.some((line) => line.includes("TEMP B-TREE"))).toBe(false);
   });
 });

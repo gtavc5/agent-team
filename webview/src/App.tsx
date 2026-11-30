@@ -656,7 +656,6 @@ export function App() {
     }
   }, []);
 
-  const [searchQuery, setSearchQuery] = useState("");
   const [highlightMsgId, setHighlightMsgId] = useState<string | null>(null);
   const [following, setFollowing] = useState(true);
   const [latestVisible, setLatestVisible] = useState(true);
@@ -1106,17 +1105,6 @@ export function App() {
     markSeen,
   ]);
 
-  // Search runs server-side over the full message history — the client only
-  // holds lazily-loaded windows, so local filtering missed almost everything.
-  useEffect(() => {
-    const q = searchQuery.trim();
-    if (!q) return;
-    const t = setTimeout(() => searchServer(q), 200);
-    return () => clearTimeout(t);
-  }, [searchQuery, searchServer]);
-  // null = query in flight (debounce or awaiting the server echo).
-  const searchHits = searchResults.query === searchQuery.trim() ? searchResults.hits : null;
-
   // Fetch older pages until the jump target is loaded, keeping history contiguous.
   const [pendingJump, setPendingJump] = useState<{
     wsId: string;
@@ -1180,7 +1168,6 @@ export function App() {
   const jumpToMessage = useCallback(
     (wsId: string, msgId: string) => {
       selectWorkspace(wsId);
-      setSearchQuery("");
       startJump(wsId, msgId, true);
     },
     [selectWorkspace, startJump],
@@ -2051,9 +2038,9 @@ export function App() {
             connected={connected}
             snapshotReady={snapshotReady}
             sidebarOpen={sidebarOpen}
+            connectionEpoch={connectionEpoch}
             groupOverrides={groupOverrides}
-            searchQuery={searchQuery}
-            searchHits={searchHits}
+            searchResults={searchResults}
             quota={quota}
             onRefreshQuota={refreshQuota}
             systemStatus={systemStatus}
@@ -2061,9 +2048,9 @@ export function App() {
             onDelete={onDeleteWorkspace}
             onDeleteProject={askDeleteProject}
             onToggleGroup={toggleGroup}
-            onSearchChange={setSearchQuery}
+            onSearch={searchServer}
             onJump={jumpToMessage}
-            onCreate={() => onCreateWorkspace()}
+            onCreate={onCreateWorkspace}
             onCreateProject={onCreateProject}
             onCreateIn={onCreateWorkspace}
             onReplayDemo={onReplayDemo}

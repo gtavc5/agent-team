@@ -5,7 +5,7 @@ import * as format from "../src/format";
 import * as telemetry from "../src/telemetry";
 import { AUTO_RELOAD, type AgentInfo, type Message, type Workspace } from "../src/state/useServer";
 
-import { FakeSocket, initFrame, messagePage } from "./fakeSocket";
+import { FakeSocket, initFrame, messagePage, searchReply } from "./fakeSocket";
 import { advanceTime, event, flushEffects, selectCode } from "./helpers/appTestKit";
 import { agent, message, newMessageFrame, workspace } from "./helpers/fixtures";
 import {
@@ -132,6 +132,8 @@ function boot(
 const frame = () => advanceTime(20);
 
 const composer = () => document.querySelector("textarea")!;
+const searchInput = () => screen.getByPlaceholderText<HTMLInputElement>("Search messages…");
+const typeSearch = (value: string) => fireEvent.change(searchInput(), { target: { value } });
 const railButton = (label: string) => document.querySelector(`.side-rail [aria-label="${label}"]`)!;
 const openAgents = () => fireEvent.click(railButton("Agents and sessions"));
 const workspaceRow = (name: string) =>
@@ -416,13 +418,9 @@ describe("composer", () => {
   });
 });
 
-function searchAndOpen(sock: FakeSocket, hit: { messageId: string; timestamp: number }) {
-  fireEvent.change(document.querySelector(".search-bar input")!, { target: { value: "needle" } });
-  sock.receive({
-    type: "search_results",
-    query: "needle",
-    hits: [{ workspaceId: "w1", workspaceName: "w", snippet: "needle", ...hit }],
-  });
+function searchAndOpen(sock: FakeSocket, id: string, timestamp: number) {
+  typeSearch("needle");
+  sock.receive(searchReply("needle", session("w1"), { id, timestamp, content: "needle" }));
   fireEvent.click(document.querySelector(".search-result-item")!);
   frame();
 }
@@ -433,7 +431,8 @@ describe("search jumps", () => {
 
   it("is dropped when the reader leaves the workspace before it lands", () => {
     const sock = boot(page([100, 101]), { hasMore: true, others: ["w2"] });
-    searchAndOpen(sock, { messageId: "m10", timestamp: 10 });
+    searchAndOpen(sock, "m10", 10);
+    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
     selectWorkspace("w2");
     sock.receive(messagePage("w1", page([50, 51]), { before: 100, hasMore: true }));
     frame();
@@ -444,9 +443,36 @@ describe("search jumps", () => {
     expect(olderAsks()).toBe(asked);
   });
 
+  it("keeps results open across jumps, hides them when cleared, and defers search during IME", () => {
+    const rows = page([1, 2]);
+    const sock = boot(rows);
+    const input = searchInput();
+    fireEvent.compositionStart(input);
+    typeSearch("sou");
+    advanceTime(200);
+    expect(sock.frames("search")).toEqual([]);
+    typeSearch("搜索");
+    fireEvent.compositionEnd(input);
+    advanceTime(80);
+    expect(sock.frames("search")).toEqual([{ type: "search", query: "搜索" }]);
+    const reply = searchReply("搜索", session("w1"), ...rows);
+    sock.receive(reply);
+    for (const { id, content } of rows) {
+      fireEvent.click(screen.getByText(content, { selector: ".search-result-snippet" }));
+      frame();
+      expect(input.value).toBe("搜索");
+      expect(document.querySelectorAll(".search-result-item")).toHaveLength(2);
+      expect(document.querySelector(".message-highlight")?.id).toBe(`msg-${id}`);
+    }
+    typeSearch("   ");
+    sock.receive(reply); // A result already in flight cannot reopen search.
+    expect(document.querySelector(".search-results")).toBeNull();
+    expect(document.querySelector(".task-list")).not.toBeNull();
+  });
+
   it("gives up after a bounded number of pages", () => {
     const sock = boot(page([10_000]), { hasMore: true });
-    searchAndOpen(sock, { messageId: "ancient", timestamp: 1 });
+    searchAndOpen(sock, "ancient", 1);
     answerPending(
       sock,
       () => olderRequests(sock),
@@ -504,7 +530,7 @@ describe("search jumps against the server's paging", () => {
         historyMessage(i, 1000 + Math.floor(i / 3)),
       );
       const sock = startHistory(all);
-      searchAndOpen(sock, { messageId: all[5].id, timestamp: all[5].timestamp });
+      searchAndOpen(sock, all[5].id, all[5].timestamp);
       answerAll(sock, all);
       expectHistory(all, all[5]);
       expect(FakeSocket.instances).toEqual([sock]);
@@ -516,24 +542,25 @@ describe("search jumps against the server's paging", () => {
     // socket drops before the reply and 100 more messages are written.
     let all = Array.from({ length: 150 }, (_, i) => historyMessage(i, 1000 + i));
     const first = startHistory(all);
-    searchAndOpen(first, { messageId: all[10].id, timestamp: all[10].timestamp });
+    searchAndOpen(first, all[10].id, all[10].timestamp);
     expect(first.frames()).toContainEqual(
       expect.objectContaining({ type: "load_messages", before: 1100 }),
     );
-    first.drop();
+    const next = reconnect(first);
     all = [...all, ...Array.from({ length: 100 }, (_, i) => historyMessage(150 + i, 1150 + i))];
     all[249] = {
       ...all[249],
       kind: "user",
       forwardRef: { messageId: "m3", fromAgent: "Agent", fromAvatar: "A", preview: "Early reply" },
     };
-    advanceTime(2_000);
-    const next = currentSocket();
     openSocket(next);
     frame();
     // The newest page, then the jump's now stale older page.
     expect(next.frames("load_messages").map((f) => f.before ?? null)).toEqual([null, 1100]);
     answerAll(next, all);
+    advanceTime(80);
+    expect(searchInput().value).toBe("needle");
+    expect(next.frames("search")).toEqual([{ type: "search", query: "needle" }]);
     expectHistory(all, all[10]);
     expect(FakeSocket.instances).toEqual([first, next]);
 

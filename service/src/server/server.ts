@@ -141,6 +141,7 @@ export class Server {
   // sockets without a close frame (screen off, network switch); without this
   // the server keeps writing into a dead socket forever.
   private alive = new WeakSet<WebSocket>();
+  private searchSeq = new WeakMap<WebSocket, number>();
   private auth: Auth;
   private http: HttpHandler;
   private push: PushStore;
@@ -777,6 +778,8 @@ export class Server {
 
       case "search": {
         const query = (msg.query as string) ?? "";
+        const seq = (this.searchSeq.get(ws) ?? 0) + 1;
+        this.searchSeq.set(ws, seq);
         // What was said, in every history.
         const sessions = [...this.workspaces.values()].map((w) => ({ id: w.id, name: w.name }));
         return void sidebarHits(this.history, query, sessions, 50)
@@ -784,7 +787,10 @@ export class Server {
             console.error("[search]", e);
             return [];
           })
-          .then((hits) => this.sendJson(ws, { type: "search_results", query, hits }))
+          .then((hits) => {
+            if (this.searchSeq.get(ws) !== seq) return;
+            this.sendJson(ws, { type: "search_results", query, hits });
+          })
           .catch(() => {});
       }
 

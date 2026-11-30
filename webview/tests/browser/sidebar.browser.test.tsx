@@ -5,9 +5,10 @@ import pilotJson from "../../../service/tests/corpus/anon-pilot.jsonl?raw";
 import type { DebugSnapshot } from "../../src/dev/debugSnapshot";
 import { FOLDED_IDLE_STORAGE_KEY } from "../../src/sidebar/Sidebar";
 import type { Workspace } from "../../src/state/useServer";
-import { initFrame } from "../fakeSocket";
+import { initFrame, searchReply } from "../fakeSocket";
 import {
   box,
+  button,
   centerY,
   cleanupSocketApp,
   contentsRange,
@@ -20,9 +21,9 @@ import {
   socketReceiver,
   tapCenter,
   tapPoint,
-  useTheme,
 } from "../helpers/appBrowserKit";
-import { nextPaint } from "../helpers/browser";
+import { nextPaint, themedViewport } from "../helpers/browser";
+import { jsonReply } from "../helpers/fileFixtures";
 import { agent, message, mobileAttention, project, workspace } from "../helpers/fixtures";
 import { stubHealth } from "../helpers/sidebar";
 import "../../src/styles.css";
@@ -34,7 +35,6 @@ const row = (name: string) =>
   [...document.querySelectorAll<HTMLElement>(".task-item")].find(
     (item) => item.querySelector(".task-name-text .clip")?.textContent === name,
   );
-const button = (name: string | RegExp) => page.getByRole("button", { name, exact: true });
 
 function teamSession(id: string, fields: Partial<Workspace> = {}) {
   return workspace(id, {
@@ -224,8 +224,7 @@ it("keeps the drawer badge through native mobile reading, peeking and resolving"
 it.each(["light", "dark"])(
   "separates mobile drawer row taps from compact action pills (%s)",
   async (theme) => {
-    await page.viewport(402, 674);
-    useTheme(theme);
+    await themedViewport(402, 674, theme);
     touch = true;
     await emulateTouch(true);
     expect(matchMedia("(hover: none) and (pointer: coarse)").matches).toBe(true);
@@ -304,10 +303,7 @@ it("opens a folded session from search and uploads a snapshot only on explicit c
   await page.viewport(1280, 800);
   const savedPath = "fixture-snapshot.json";
   const fetch = vi.fn((url: string, _options?: RequestInit) =>
-    Promise.resolve({
-      ok: true,
-      json: () => Promise.resolve(url === "debug/snapshot" ? { path: savedPath } : { issues: [] }),
-    }),
+    jsonReply(url === "debug/snapshot" ? { path: savedPath } : { issues: [] }),
   );
   vi.stubGlobal("fetch", fetch);
   const uploads = () => fetch.mock.calls.filter(([url]) => url === "debug/snapshot");
@@ -331,32 +327,29 @@ it("opens a folded session from search and uploads a snapshot only on explicit c
     content: "The parser regression is fixed.",
     agentId: teamAgent.id,
   });
-  await search().fill(query);
-  await expect.poll(() => sock.frames()).toContainEqual({ type: "search", query });
-  receive({
-    type: "search_results",
-    query,
-    hits: [
-      {
-        workspaceName: worker.name,
-        workspaceId: worker.id,
-        messageId: target.id,
-        timestamp: target.timestamp,
-        snippet: target.content,
-      },
-    ],
-  });
+  await search().click();
+  await cdp().send("Input.imeSetComposition", { text: "par", selectionStart: 3, selectionEnd: 3 });
+  await expect.element(search()).toHaveValue("par");
+  await new Promise((resolve) => setTimeout(resolve, 120));
+  expect(sock.frames("search")).toEqual([]);
+  await cdp().send("Input.insertText", { text: query });
+  await expect.poll(() => sock.frames("search")).toEqual([{ type: "search", query }]);
+  receive(searchReply(query, worker, target));
   await page.elementLocator(get(".search-results")).getByText(target.content).click();
   await expect
     .poll(() => sock.frames())
     .toContainEqual(expect.objectContaining({ type: "load_messages", workspaceId: worker.id }));
   historyPage(worker.id, [target], { hasMore: false });
-  await expect.element(search()).toHaveValue("");
+  await expect.element(search()).toHaveValue(query);
+  await expect.element(page.elementLocator(get(".search-results"))).toBeVisible();
   await expect
     .poll(() => document.querySelector(".message-highlight")?.textContent)
     .toContain(target.content);
-  await expect.element(page.elementLocator(row(worker.name)!)).toBeVisible();
   expect(localStorage.getItem(FOLDED_IDLE_STORAGE_KEY)).toBeNull();
+  await button("Clear search").click();
+  await expect.element(search()).toHaveValue("");
+  expect(document.querySelector(".search-results")).toBeNull();
+  await expect.element(page.elementLocator(row(worker.name)!)).toBeVisible();
 
   const composer = get(".chat-input");
   await page.elementLocator(composer).click();

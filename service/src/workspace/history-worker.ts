@@ -18,7 +18,7 @@ if (parentPort) {
   let pumping = false;
   const pump = () => {
     try {
-      pumping = !index.sync(200);
+      pumping = !index.sync(50);
     } catch (e) {
       console.error("[history-index]", e);
       pumping = false;
@@ -37,7 +37,7 @@ if (parentPort) {
       return;
     }
     try {
-      port.postMessage({ id: msg.id, result: answer(index, msg.req, 100) });
+      port.postMessage({ id: msg.id, result: answer(index, msg.req, 50) });
     } catch (e) {
       port.postMessage({ id: msg.id, error: e instanceof Error ? e.message : String(e) });
     }

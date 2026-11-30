@@ -233,9 +233,9 @@ export interface SidebarProps {
   snapshotReady?: boolean;
   // Mobile keeps the drawer mounted while it is translated off screen.
   sidebarOpen?: boolean;
+  connectionEpoch?: number;
   groupOverrides: Record<string, boolean>;
-  searchQuery: string;
-  searchHits: SearchHit[] | null;
+  searchResults: { query: string; hits: SearchHit[] };
   systemStatus: SystemStatus | null;
   quota?: QuotaState | null;
   onRefreshQuota?: (force?: boolean, providers?: readonly string[]) => void;
@@ -245,7 +245,7 @@ export interface SidebarProps {
   // The × on a project's lead deletes the project (after confirming).
   onDeleteProject?: (projectId: string) => void;
   onToggleGroup: (key: string, expanded: boolean) => void;
-  onSearchChange: (q: string) => void;
+  onSearch: (q: string) => void;
   onJump: (wsId: string, msgId: string) => void;
   onCreate: () => void;
   onCreateProject?: () => void;
@@ -282,6 +282,18 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
   const previousSidebarOpen = useRef(sidebarOpen);
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [showUsage, setShowUsage] = useState(false);
+  // Keep search input state local so typing never re-renders the transcript in App.
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchComposing, setSearchComposing] = useState(false);
+  const trimmedSearch = searchQuery.trim();
+  const { connected, connectionEpoch, onSearch } = p;
+  // Defer server search until IME composition settles so preedit letters do not stall the worker.
+  useEffect(() => {
+    if (!trimmedSearch || searchComposing || !connected) return;
+    const t = setTimeout(() => onSearch(trimmedSearch), 80);
+    return () => clearTimeout(t);
+  }, [trimmedSearch, searchComposing, connected, connectionEpoch, onSearch]);
+  const searchHits = p.searchResults.query === trimmedSearch ? p.searchResults.hits : null;
   const deleting = p.workspaces.find((ws) => ws.id === deleteId);
   useEffect(() => {
     return () => {
@@ -903,7 +915,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
             <Icon name="bell" />
           </button>
           {window.yaatTheme && <ThemeToggle controller={window.yaatTheme} />}
-          <button title="New session" onClick={p.onCreate}>
+          <button title="New session" onClick={() => p.onCreate()}>
             <Icon name="plus" />
           </button>
           {p.onCreateProject && (
@@ -1013,28 +1025,40 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
       <div className="search-bar">
         <input
           type="text"
-          value={p.searchQuery}
+          value={searchQuery}
           {...telemetryTarget("sidebar.search")}
-          onChange={(e) => p.onSearchChange(e.target.value)}
+          onChange={(e) => setSearchQuery(e.target.value)}
+          onCompositionStart={() => setSearchComposing(true)}
+          onCompositionEnd={(e) => {
+            setSearchComposing(false);
+            setSearchQuery(e.currentTarget.value);
+          }}
           placeholder="Search messages…"
           autoComplete="off"
         />
-        {p.searchQuery && (
-          <button className="search-clear" onClick={() => p.onSearchChange("")}>
+        {searchQuery && (
+          <button
+            className="search-clear"
+            aria-label="Clear search"
+            onClick={() => {
+              setSearchComposing(false);
+              setSearchQuery("");
+            }}
+          >
             ×
           </button>
         )}
       </div>
-      {p.searchQuery.trim() ? (
+      {trimmedSearch ? (
         <div className="search-results">
-          {p.searchHits === null ? (
+          {searchHits === null ? (
             <div className="search-empty">Searching…</div>
-          ) : p.searchHits.length === 0 ? (
+          ) : searchHits.length === 0 ? (
             <div className="search-empty">No results</div>
           ) : (
-            p.searchHits.map((r, i) => (
+            searchHits.map((r, i) => (
               <div
-                key={i}
+                key={`${r.workspaceId}:${r.messageId}:${i}`}
                 className="search-result-item"
                 onClick={() => p.onJump(r.workspaceId, r.messageId)}
               >

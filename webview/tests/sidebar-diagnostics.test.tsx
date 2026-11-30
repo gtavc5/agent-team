@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { Sidebar } from "../src/sidebar/Sidebar";
+import { flushEffects } from "./helpers/appTestKit";
 import { deferred } from "./helpers/deferred";
 import { workspace } from "./helpers/fixtures";
 import { healthResponse, sidebarProps, stubHealth } from "./helpers/sidebar";
@@ -11,7 +12,11 @@ const status = () => screen.getByRole("status").textContent;
 const snapshot = "Capture debug snapshot";
 const debug = "Debug tools";
 const bell = () => button("Notifications");
-const flush = () => act(async () => {});
+const mountSidebar = (props?: Parameters<typeof sidebarProps>[0]) =>
+  render(<Sidebar {...sidebarProps(props)} />);
+const openSidebar = (props?: Parameters<typeof sidebarProps>[0]) =>
+  flushEffects(() => mountSidebar(props));
+const clickBell = () => flushEffects(() => click("Notifications"));
 
 function stubPush({ stale = false } = {}) {
   const endpoint = "https://push.example/subscription";
@@ -65,19 +70,11 @@ afterEach(() => {
 });
 
 it("opens diagnostics and dispatches Demo and folder actions without capturing", async () => {
-  const fetch = vi.fn((_url: string, _init?: RequestInit) =>
-    Promise.resolve(healthResponse([{ severity: "info" }])),
-  );
-  vi.stubGlobal("fetch", fetch);
+  const fetch = stubHealth([{ severity: "info" }]);
   const onDebugSnapshot = vi.fn(),
     onReplayDemo = vi.fn(),
     onCreateIn = vi.fn();
-  render(
-    <Sidebar
-      {...sidebarProps({ onDebugSnapshot, onReplayDemo, onCreateIn, workspaces: [workspace("w")] })}
-    />,
-  );
-  await flush();
+  await openSidebar({ onDebugSnapshot, onReplayDemo, onCreateIn, workspaces: [workspace("w")] });
   expect(fetch).toHaveBeenCalledTimes(1);
   const [url, init] = fetch.mock.calls[0];
   expect(url).toBe("api/diagnostics");
@@ -103,19 +100,16 @@ it("never uploads on ?debug=1 or overlapping clicks, and retries after a failed 
   stubHealth();
   const pending = deferred();
   const onDebugSnapshot = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValue(undefined);
-  render(<Sidebar {...sidebarProps({ onDebugSnapshot })} />);
-  await flush();
+  await openSidebar({ onDebugSnapshot });
   expect(button(snapshot)).toBeTruthy();
   expect(onDebugSnapshot).not.toHaveBeenCalled();
   click(snapshot);
   click(snapshot);
   expect(status()).toBe("Saving snapshot…");
   expect(onDebugSnapshot).toHaveBeenCalledTimes(1);
-  pending.reject(new Error("private filesystem path"));
-  await flush();
+  await flushEffects(() => pending.reject(new Error("private filesystem path")));
   expect(status()).toBe("Snapshot failed");
-  click(snapshot);
-  await flush();
+  await flushEffects(() => click(snapshot));
   expect(onDebugSnapshot).toHaveBeenCalledTimes(2);
   expect(status()).toBe("Snapshot saved");
 });
@@ -130,10 +124,9 @@ it("keeps an unknown health probe quiet and exposes only a generic degraded cue 
       healthResponse([{ severity: "warning", detail: "private diagnostics detail" }]),
     );
   vi.stubGlobal("fetch", fetch);
-  render(<Sidebar {...sidebarProps()} />);
+  mountSidebar();
   expect(button(debug)).toBeTruthy();
-  initial.resolve(healthResponse());
-  await flush();
+  await flushEffects(() => initial.resolve(healthResponse()));
   expect(button(debug)).toBeTruthy();
   await act(() => vi.advanceTimersByTimeAsync(60_000));
   click("Debug tools (service diagnostics unhealthy)");
@@ -145,10 +138,8 @@ it("explains blocked notifications without a prompt or subscription request", as
   const { notification, subscribe } = stubPush();
   notification.permission = "denied";
   const fetch = pushRoutes();
-  render(<Sidebar {...sidebarProps()} />);
-  await flush();
-  fireEvent.click(bell());
-  await flush();
+  await openSidebar();
+  await clickBell();
   expect(status()).toBe("Notifications are blocked in browser settings");
   expect(notification.requestPermission).not.toHaveBeenCalled();
   expect(subscribe).not.toHaveBeenCalled();
@@ -164,8 +155,7 @@ it("replaces a stale subscription, sends a test, and unsubscribes only on explic
     "api/push/test": () => Response.json({ accepted: 2, failed: 1, expired: 0 }),
     "api/push/unsubscribe": () => Response.json({}),
   });
-  render(<Sidebar {...sidebarProps()} />);
-  await flush();
+  await openSidebar();
   expect(notification.requestPermission).not.toHaveBeenCalled();
   expect(subscribe).not.toHaveBeenCalled();
   expect(removeOld).not.toHaveBeenCalled();
@@ -174,19 +164,16 @@ it("replaces a stale subscription, sends a test, and unsubscribes only on explic
       .filter(([, init]) => init?.method === "POST")
       .map(([url, init]) => [url, JSON.parse(init!.body as string) as unknown]);
   expect(actions()).toEqual([]);
-  fireEvent.click(bell());
-  await flush();
+  await clickBell();
   expect(subscribe).toHaveBeenCalledExactlyOnceWith({
     userVisibleOnly: true,
     applicationServerKey: new Uint8Array([1]),
   });
   expect(bell().getAttribute("aria-pressed")).toBe("true");
   click(debug);
-  click("Send test push");
-  await flush();
+  await flushEffects(() => click("Send test push"));
   expect(status()).toBe("1 failed · 2 accepted");
-  fireEvent.click(bell());
-  await flush();
+  await clickBell();
   expect(unsubscribe).toHaveBeenCalledTimes(1);
   expect(removeOld).toHaveBeenCalledTimes(1);
   expect(actions()).toEqual([
@@ -205,10 +192,8 @@ it.each([
   async (error, expected) => {
     const { unsubscribe } = stubPush();
     pushRoutes({ "api/push/subscribe": () => Response.json({ error }, { status: 400 }) });
-    render(<Sidebar {...sidebarProps()} />);
-    await flush();
-    fireEvent.click(bell());
-    await flush();
+    await openSidebar();
+    await clickBell();
     expect(unsubscribe).toHaveBeenCalledTimes(1);
     expect(bell().getAttribute("aria-pressed")).toBe("false");
     expect(status()).toBe(expected);
@@ -220,16 +205,13 @@ it("does not let a late snapshot completion replace newer test-push feedback", a
   pushRoutes({ "api/push/test": () => Response.json({ accepted: 0, expired: 0, failed: 0 }) });
   const upload = deferred();
   const onDebugSnapshot = vi.fn(() => upload.promise);
-  render(<Sidebar {...sidebarProps({ onDebugSnapshot })} />);
-  await flush();
+  await openSidebar({ onDebugSnapshot });
   click(debug);
   click(snapshot);
-  click("Send test push");
-  await flush();
+  await flushEffects(() => click("Send test push"));
   expect(status()).toBe("Enable notifications first");
   click(snapshot);
   expect(onDebugSnapshot).toHaveBeenCalledTimes(1);
-  upload.resolve();
-  await flush();
+  await flushEffects(upload.resolve);
   expect(status()).toBe("Enable notifications first");
 });

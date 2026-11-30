@@ -1,7 +1,8 @@
-import { act, fireEvent, within } from "@testing-library/react";
+import { fireEvent, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Message, Workspace } from "../src/state/useServer";
 import { type FakeSocket, initFrame, messagePage } from "./fakeSocket";
+import { flushEffects } from "./helpers/appTestKit";
 import { resetProjectApp, setupProjectApp } from "./helpers/projectApp";
 import { agent, message, messageDoneFrame, workspace } from "./helpers/fixtures";
 import { advanceTime, mountServerHook, mountStateApp, receive } from "./helpers/stateTestKit";
@@ -85,7 +86,7 @@ async function answerCancel(
   includeMessage = true,
 ) {
   const request = sock.frames("cancel_queued").at(-1)!;
-  await act(async () => {
+  await flushEffects(() => {
     if (cancelled) sock.receive(removeFrame(message));
     sock.receive({
       type: "cancel_queued_result",
@@ -95,23 +96,11 @@ async function answerCancel(
       cancelled,
       ...(cancelled && includeMessage && { message }),
     });
-    await Promise.resolve();
   });
 }
 
-async function pressEnter() {
-  await act(async () => {
-    fireEvent.keyDown(composer(), { key: "Enter" });
-    await Promise.resolve();
-    await Promise.resolve();
-  });
-}
-
-const waitForCancelTimeout = () =>
-  act(async () => {
-    vi.advanceTimersByTime(10_000);
-    await Promise.resolve();
-  });
+const pressEnter = () => flushEffects(() => fireEvent.keyDown(composer(), { key: "Enter" }));
+const waitForCancelTimeout = () => flushEffects(() => vi.advanceTimersByTime(10_000));
 
 beforeEach(setupProjectApp);
 afterEach(resetProjectApp);
@@ -232,8 +221,7 @@ describe("queued message draft restore", () => {
     await answerCancel(sock, true);
     expect(composer().value).toBe("@Alpha follow up");
 
-    receive(sock, { type: "send_receipt", requestId: send.requestId });
-    await act(async () => Promise.resolve());
+    await flushEffects(() => sock.receive({ type: "send_receipt", requestId: send.requestId }));
     expectDraft(queued.content, true);
   });
 
@@ -296,12 +284,8 @@ describe("queued message draft restore", () => {
       const { sock } = boot();
       remove();
       receive(sock, removeFrame(queued));
-      if (loss === "disconnect") {
-        act(() => sock.drop());
-        await act(async () => Promise.resolve());
-      } else {
-        await waitForCancelTimeout();
-      }
+      if (loss === "disconnect") await flushEffects(() => sock.drop());
+      else await waitForCancelTimeout();
       expect(composer().value).toBe("@Alpha follow up");
       expect(document.querySelector(".quote-bar-preview")?.textContent).toBe("The original answer");
     },

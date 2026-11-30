@@ -1,6 +1,7 @@
 // Real Server and history.db, with offline sessions.
 import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from "vitest";
 import * as fs from "fs";
+import { deferred } from "./helpers/async";
 import {
   connectClient,
   savedAgent,
@@ -365,5 +366,27 @@ describe("a real server saving histories", () => {
     const note = await waitForFrame(frames, workspaceFrame("new_message", "ws-a"), before);
     expect(note.message).not.toHaveProperty("context");
     expect(initialAgent((await connectClient(port)).frames, "ws-a")).toEqual(cleared.agent);
+  });
+
+  it("drops stale search replies when a newer search arrives from the same client", async () => {
+    await using running = await start(
+      seed([ws("ws-a", [msg("m1", "alpha first", 1000), msg("m2", "beta second", 2000)])]),
+    );
+    const { HistoryService } = await import("../../src/workspace/history-service");
+    const first = deferred<Awaited<ReturnType<typeof HistoryService.prototype.searchNamed>>>();
+    vi.spyOn(HistoryService.prototype, "searchNamed").mockReturnValueOnce(first.promise);
+
+    const before = running.frames.length;
+    running.send({ type: "search", query: "alpha" });
+    running.send({ type: "search", query: "beta" });
+    const latest = await waitForFrame(running.frames, (f) => f.type === "search_results", before);
+    expect(latest.query).toBe("beta");
+    expect(latest.hits).toMatchObject([{ workspaceId: "ws-a", messageId: "m2" }]);
+    first.resolve({ hits: [], more: false, pending: 0 });
+    running.send({ type: "ping" });
+    // The released promise settles before the server handles the next socket message.
+    await waitForFrame(running.frames, (f) => f.type === "pong", before);
+    const replies = running.frames.slice(before).filter((f) => f.type === "search_results");
+    expect(replies.map((f) => f.query)).toEqual(["beta"]);
   });
 });

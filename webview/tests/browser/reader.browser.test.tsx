@@ -10,7 +10,7 @@ import { buildFrames, DEMO_WS_ID, frameDelay, LAYOUT_TURN_ID } from "../../src/d
 import { applyEventsToMessage, withoutLiveTiming } from "../../src/state/stream";
 import type { Message, StreamEvent, Workspace } from "../../src/state/useServer";
 import { WINDOW_OVERSCAN } from "../../src/viewport/transcriptWindow";
-import { FakeSocket, initFrame } from "../fakeSocket";
+import { FakeSocket, initFrame, searchReply } from "../fakeSocket";
 import {
   box,
   cleanupSocketApp,
@@ -596,27 +596,20 @@ it("lets the reader cancel a pending quote seek and focus the actual search resu
   expect(document.activeElement).not.toBe(row("m-2"));
   expect(Math.abs(rowOffset(scroll, row("m3")) - prior)).toBeLessThanOrEqual(3);
 
-  const search = get<HTMLInputElement>(".search-bar input");
-  search.focus();
-  fireEvent.change(search, { target: { value: "needle" } });
-  receive({
-    type: "search_results",
-    query: "needle",
-    hits: [
-      {
-        workspaceId: chat.id,
-        workspaceName: chat.name,
-        messageId: "m7",
-        timestamp: rows[7].timestamp,
-        snippet: "needle",
-      },
-    ],
-  });
-  fireEvent.click(get(".search-result-item"));
+  await click(get(".mobile-menu-btn"));
+  const search = page.getByPlaceholder("Search messages…");
+  await search.fill("needle");
+  await expect.poll(() => sock.frames("search")).toEqual([{ type: "search", query: "needle" }]);
+  receive(searchReply("needle", chat, { ...rows[7], content: "needle" }));
+  await click(get(".search-result-item"));
   expect([...document.querySelectorAll(".message-highlight")]).toEqual([row("m7")]);
   expect(document.activeElement).not.toBe(row("m7"));
   expectVisibleRow(scroll, "m7");
-  expect(search.value).toBe("");
+  await expect.element(search).toHaveValue("needle");
+  await expect.element(page.elementLocator(get(".search-results"))).toBeVisible();
+  await search.fill("");
+  expect(get(".search-results")).toBeNull();
+  await expect.element(page.elementLocator(get(".task-list"))).toBeVisible();
 });
 
 it("keeps the mobile composer and transcript anchored without a one-pixel auto-scroll", async () => {
