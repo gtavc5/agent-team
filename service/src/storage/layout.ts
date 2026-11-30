@@ -3,6 +3,19 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { FileHandle } from "node:fs/promises";
 
+const acpProfileDir = (piAgentDir: string) => path.resolve(piAgentDir, "antigravity-acp-provider");
+
+export function acpProfileLayout(piAgentDir: string) {
+  const profile = acpProfileDir(piAgentDir);
+  const runtime = path.join(profile, "gemini", "antigravity-acp");
+  return {
+    acpSessionRegistry: path.join(profile, "sessions.json"),
+    acpConversationsDir: path.join(runtime, "conversations"),
+    acpTranscriptFile: (sessionId: string) =>
+      path.join(runtime, "brain", sessionId, ".system_generated", "logs", "transcript.jsonl"),
+  };
+}
+
 export const PRIVATE_FILE_MODE = 0o600;
 export const PRIVATE_DIR_MODE = 0o700;
 
@@ -22,7 +35,7 @@ export function yaatLayout(instanceDir: string) {
   const logsDir = path.join(root, "logs");
   const piSessionsDir = path.join(logsDir, "pi-sessions");
   const piHomeDir = path.join(stateDir, "pi-home");
-  const acpProfile = path.join(piHomeDir, "antigravity-acp-provider");
+  const { acpSessionRegistry, acpConversationsDir } = acpProfileLayout(piHomeDir);
   const workspaceLogsDir = path.join(logsDir, "workspaces");
   const runDir = path.join(root, "run");
   const releasesDir = path.join(root, "releases");
@@ -44,8 +57,8 @@ export function yaatLayout(instanceDir: string) {
     subscriptionsFile: path.join(pushDir, "subscriptions.json"),
     uploadsDir: path.join(stateDir, "uploads"),
     piHomeDir,
-    acpSessionRegistry: path.join(acpProfile, "sessions.json"),
-    acpConversationsDir: path.join(acpProfile, "gemini", "antigravity-acp", "conversations"),
+    acpSessionRegistry,
+    acpConversationsDir,
     cacheDir,
     historyFile: path.join(cacheDir, "history.db"),
     historyIndexFile: path.join(cacheDir, "history-index.db"),
@@ -203,7 +216,7 @@ function hardenTree(file: string): void {
 export function restrictPiHome(dir: string): void {
   for (const [parent, names] of [
     [dir, ["auth.json", "settings.json", "models-store.json"]],
-    [path.join(dir, "antigravity-acp-provider"), ["config.json", "sessions.json"]],
+    [acpProfileDir(dir), ["config.json", "sessions.json"]],
   ] as const) {
     if (!statOf(dir)?.isDirectory() || !statOf(parent)?.isDirectory()) continue;
     ensurePrivateDir(parent, dir);

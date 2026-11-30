@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -8,6 +9,7 @@ import { z } from "zod";
 import { PanelBridge } from "../../src/session/panel-bridge";
 import { encodePiPairedPrompt } from "../../src/session/pi-recovery";
 import { PiRpcClient } from "../../src/session/pi-rpc";
+import { acpProfileLayout } from "../../src/storage/layout";
 import { localPiBinary } from "../local-pi";
 
 const run = promisify(execFile);
@@ -40,6 +42,7 @@ it.skipIf(!process.env.CI && !localPiBinary)(
       fs.renameSync(path.join(built, "pi-extension.mjs"), bundle);
       const fixture = path.join(dir, "provider.ts");
       const begun = path.join(dir, "provider-begun");
+      const request = path.join(dir, "first-provider-request");
       fs.writeFileSync(
         fixture,
         `
@@ -54,13 +57,14 @@ it.skipIf(!process.env.CI && !localPiBinary)(
             pi.events.emit("subagents:rpc:v1:reply:" + requestId, {success:true, data});
           });
         });
-        pi.registerProvider("fixture", {
+        pi.registerProvider("antigravity-acp", {
           api: "local-panel", apiKey: "fixture", baseUrl: "http://127.0.0.1",
           models: [{id:"offline", name:"offline", reasoning:false, input:["text"],
             cost:{input:0,output:0,cacheRead:0,cacheWrite:0}, contextWindow:100000,maxTokens:4096}],
           streamSimple(model, {messages}) {
             if (!messages.some(m=>m.role==='toolResult')) {
               writeFileSync(${JSON.stringify(begun)}, readFileSync(manager.getSessionFile()));
+              writeFileSync(${JSON.stringify(request)}, JSON.stringify(messages.filter(m => m.role === "user")));
               pi.events.emit('subagent:async-complete',{runId:'demo',results:[{agent:'tester',output:'connected answer',status:'completed'}]});
             }
             const tool = messages.some(m => m.toolsAdded?.some(t => t.name === "finish_task")) &&
@@ -124,7 +128,7 @@ it.skipIf(!process.env.CI && !localPiBinary)(
           "--session-dir",
           path.join(dir, "sessions"),
           "--model",
-          "fixture/offline",
+          "antigravity-acp/offline",
           "-e",
           bundle,
           "-e",
@@ -161,6 +165,13 @@ it.skipIf(!process.env.CI && !localPiBinary)(
         expect((await rpc.call("get_commands")).commands.map(({ name }) => name)).toContain(
           "quota",
         );
+        const { sessionId: piSessionId } = await rpc.call("get_state");
+        const { acpSessionRegistry, acpTranscriptFile } = acpProfileLayout(dir);
+        const acpSessionId = randomUUID();
+        const tape = acpTranscriptFile(acpSessionId);
+        fs.mkdirSync(path.dirname(tape), { recursive: true });
+        fs.writeFileSync(acpSessionRegistry, JSON.stringify([{ piSessionId, acpSessionId }]));
+        fs.writeFileSync(tape, '{"type":"CHECKPOINT"}\n');
         const prompt = encodePiPairedPrompt(
           { userText: "human request", panelContext: "worker context", reportId: "report-1" },
           token,
@@ -170,6 +181,21 @@ it.skipIf(!process.env.CI && !localPiBinary)(
         const stored = fs.readFileSync(begun, "utf8");
         expect(stored).toContain("human request");
         expect(stored).not.toContain("[yaat-paired-prompt]");
+        const users = JSON.parse(fs.readFileSync(request, "utf8")) as {
+          content: { text: string }[];
+        }[];
+        expect(users.map((m) => m.content[0].text)).toEqual([
+          "human request",
+          expect.stringMatching(/Offline panel tools[\s\S]*worker context$/),
+        ]);
+        const { messages } = await rpc.call("get_messages");
+        expect(messages.find((m) => m.role === "user")).toMatchObject({
+          content: [{ type: "text", text: "human request" }],
+        });
+        expect(messages.find((m) => m.role === "custom")).toMatchObject({
+          content: "worker context",
+          details: { reportId: "report-1", yaatAcpReminder: { checkpoints: 1 } },
+        });
         expect(handler).toHaveBeenCalledWith(
           { text: "offline called" },
           expect.any(AbortSignal),
