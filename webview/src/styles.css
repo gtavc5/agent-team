@@ -3237,6 +3237,11 @@ button.quote-bar-content:focus-visible,
 .composer-stop {
   position: relative;
   flex: none;
+  /* Span the row so the popover anchors above the draft instead of over it:
+     a tall multi-line draft must stay tappable at its center to dismiss. */
+  align-self: stretch;
+  display: flex;
+  align-items: flex-end;
 }
 .stop-count {
   border-radius: var(--radius-sm);

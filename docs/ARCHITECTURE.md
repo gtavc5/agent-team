@@ -33,6 +33,7 @@ Install from the root [package.json](../package.json). Only `service/` and `webv
 | `webview/src/usage/`     | Usage dashboard, overview charts and records.                                              |
 | `webview/src/dev/`       | Debug snapshots, mock data and local replay tools.                                         |
 | `webview/src/fonts/`     | Bundled Sarasa Mono SC font subsets and styles.                                            |
+| `webview/src/i18n/`      | zh-CN/en user-facing strings shared by the panel, chat, workspace, project and usage views. |
 
 | Cross-package or tooling source | Owns                                                                                                                                                                                                         |
 | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
