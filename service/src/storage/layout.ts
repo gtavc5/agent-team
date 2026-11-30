@@ -21,6 +21,8 @@ export function yaatLayout(instanceDir: string) {
   const workspaceCacheDir = path.join(cacheDir, "workspaces");
   const logsDir = path.join(root, "logs");
   const piSessionsDir = path.join(logsDir, "pi-sessions");
+  const piHomeDir = path.join(stateDir, "pi-home");
+  const acpProfile = path.join(piHomeDir, "antigravity-acp-provider");
   const workspaceLogsDir = path.join(logsDir, "workspaces");
   const runDir = path.join(root, "run");
   const releasesDir = path.join(root, "releases");
@@ -41,7 +43,9 @@ export function yaatLayout(instanceDir: string) {
     vapidFile: path.join(pushDir, "vapid.json"),
     subscriptionsFile: path.join(pushDir, "subscriptions.json"),
     uploadsDir: path.join(stateDir, "uploads"),
-    piHomeDir: path.join(stateDir, "pi-home"),
+    piHomeDir,
+    acpSessionRegistry: path.join(acpProfile, "sessions.json"),
+    acpConversationsDir: path.join(acpProfile, "gemini", "antigravity-acp", "conversations"),
     cacheDir,
     historyFile: path.join(cacheDir, "history.db"),
     historyIndexFile: path.join(cacheDir, "history-index.db"),

@@ -6,35 +6,47 @@ import { readWorkspaceMetadata } from "../workspace/state";
 
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
+// Fresh pi-subagents runs have parentSession too. Only the managed run path
+// may opt in; copied branches live under forks/, not run-N/session.jsonl.
+export function piSessionHeaderId(
+  header: Record<string, unknown> | null | undefined,
+  subagent: boolean,
+): string | undefined {
+  if (
+    header?.type === "session" &&
+    header.version === 3 &&
+    typeof header.id === "string" &&
+    (subagent ? UUID.test(header.id) : !header.parentSession)
+  )
+    return header.id;
+}
+
 /** A managed path names the candidate owner; the native header must agree with its ID. */
 export function verifiesPiSession(file: string, sessionId: string): boolean {
+  return readPiSessionId(file, false) === sessionId;
+}
+
+export function readPiSessionId(file: string, subagent: boolean): string | undefined {
   try {
     return readRegular(file, (fd) => {
       const buffer = Buffer.allocUnsafe(64 * 1024);
       let length = 0;
       while (length < buffer.length) {
         const count = readSync(fd, buffer, length, Math.min(4096, buffer.length - length), length);
-        if (!count) return false;
+        if (!count) return;
         const end = buffer.subarray(length, length + count).indexOf(10);
         if (end !== -1) {
           const header = JSON.parse(buffer.toString("utf8", 0, length + end)) as Record<
             string,
             unknown
           > | null;
-          return (
-            header?.type === "session" &&
-            header.version === 3 &&
-            header.id === sessionId &&
-            !header.parentSession
-          );
+          return piSessionHeaderId(header, subagent);
         }
         length += count;
       }
-      return false;
     });
   } catch {
     // Absent, torn, or unreadable headers are not ownership evidence.
-    return false;
   }
 }
 

@@ -2,6 +2,7 @@ import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import { piUsage } from "../session/usage-observation";
 import { insertObservation } from "./ledger";
+import { piSessionHeaderId } from "./workspace-bindings";
 import type { UsagePricingConfig } from "../config/config";
 
 // Pi appends newline-terminated JSON. Commit a byte offset only after the whole line:
@@ -11,6 +12,7 @@ export function importPiFile(
   prices: UsagePricingConfig,
   file: string,
   sessionId: string,
+  subagent = false,
 ): boolean {
   const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
@@ -52,14 +54,7 @@ export function importPiFile(
           }
         }
         if (start === 0) {
-          // Fork files can include copied responses; do not count that ancestry as new work.
-          if (
-            row?.type !== "session" ||
-            row.version !== 3 ||
-            row.id !== sessionId ||
-            row.parentSession
-          )
-            return false;
+          if (piSessionHeaderId(row, subagent) !== sessionId) return false;
         } else if (!row || typeof row.id !== "string") partial = true;
         else if (row.type === "message" && row.message && typeof row.message === "object") {
           const fact = piUsage(sessionId, row.message as Record<string, unknown>, row.id);

@@ -12,6 +12,7 @@ import {
 } from "./limit-evidence";
 import { UpstreamPool } from "./pool";
 import { ProxyMetrics, type MetricRow, type ProxyHealth } from "./metrics";
+import { ccpaRequest, monitorResponse, type MonitorObserver } from "./monitor-usage";
 
 export interface CcpaProxyOptions {
   baseDir: string;
@@ -26,7 +27,10 @@ export interface CcpaProxyOptions {
 }
 export interface CcpaProxy {
   url: string;
-  registerSession(observe: ObserveRequest): { url: string; dispose(): void };
+  registerSession(
+    observe: ObserveRequest,
+    monitor?: MonitorObserver,
+  ): { url: string; dispose(): void };
   close(): Promise<void>;
   health(): ProxyHealth;
 }
@@ -98,17 +102,18 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
   const metrics = new ProxyMetrics(opts.baseDir);
   const health = () => metrics.health(pool.activeH2Sessions, pool.lastPingRttMs);
   const budget = new FailureBudget();
-  const routes = new Map<string, ObserveRequest>();
+  const routes = new Map<string, { observe: ObserveRequest; monitor?: MonitorObserver }>();
   let observationSlots = 4;
+  let monitorSlots = 4;
   let reserved = 0;
   const tasks = new Set<Promise<void>>();
   const handle = async (req: http.IncomingMessage, res: http.ServerResponse) => {
     req.socket.setNoDelay(true);
     let path = req.url ?? "/";
     const prefix = /^\/_yaat\/([a-f0-9-]+)(?=\/)/.exec(path);
-    const observer = prefix && routes.get(prefix[1]);
+    const session = prefix ? routes.get(prefix[1]) : undefined;
     if (prefix) {
-      if (!observer) return json(res, 410, { error: "session_retired" });
+      if (!session) return json(res, 410, { error: "session_retired" });
       path = path.slice(prefix[0].length);
     }
     if (req.method === "GET" && path === "/__health") return json(res, 200, health());
@@ -123,13 +128,19 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
     // Capture the owner at admission, never on response (which could arrive
     // after another turn started, or after the process was replaced).
     const observe =
-      observer &&
+      session &&
       method === "POST" &&
       ["streamGenerateContent", "fetchAvailableModels", "retrieveUserQuotaSummary"].includes(
         operation,
       )
-        ? observer(operation)
+        ? session.observe(operation)
         : undefined;
+    const monitor =
+      method === "POST" &&
+      (route === "/v1internal:streamGenerateContent" || route === "/v1internal:generateContent")
+        ? session?.monitor
+        : undefined;
+    const activeModel = monitor?.activeModel();
     const row: MetricRow = {
       ts: new Date().toISOString(),
       reqId: randomUUID(),
@@ -158,6 +169,7 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
     let observingBody = false;
     let reservation = 0;
     let upload: Readable | undefined;
+    let capture: ReturnType<typeof monitorResponse>;
     try {
       const declared = Number(
         req.headers["content-length"] ?? (req.headers["transfer-encoding"] ? cap : 0),
@@ -201,6 +213,7 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
       }
       let body: Buffer | Readable;
       let key: string | undefined;
+      let captureUsage = false;
       if (complete) {
         body = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, row.bytesIn);
         chunks = [];
@@ -211,17 +224,10 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
           .update("\0")
           .update(body)
           .digest("hex");
-        // JSON decoding multiplies peak heap usage. Fingerprint larger uploads without parsing.
-        if (body.length && body.length <= 1024 * 1024) {
-          try {
-            const payload: unknown = JSON.parse(body.toString());
-            const model =
-              payload && typeof payload === "object" && "model" in payload && payload.model;
-            if (typeof model === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$/.test(model))
-              row.model = model;
-          } catch {
-            /* Opaque request bodies are valid. */
-          }
+        const details = ccpaRequest(body);
+        if (details) {
+          row.model = details.model;
+          captureUsage = !!monitor && details.monitor && details.model !== activeModel;
         }
       } else {
         upload = Readable.from(
@@ -303,14 +309,36 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
           observingBody = true;
           sample = [];
         }
+        if (monitor && captureUsage && reply.status === 200 && monitorSlots > 0) {
+          capture = monitorResponse(reply.headers, row.isStream, (tokens, timestamp) => {
+            if (!tokens || timestamp === undefined) {
+              monitorSlots++;
+              return;
+            }
+            setImmediate(() => {
+              try {
+                monitor.record({ reqId: row.reqId, model: row.model, timestamp, ...tokens });
+              } catch {
+                // A usage recorder cannot affect the response.
+              } finally {
+                monitorSlots++;
+              }
+            });
+          });
+          if (capture) monitorSlots--;
+        }
         for await (const chunk of reply.stream as AsyncIterable<Buffer>) {
           row.bytesOut += chunk.length;
           if (sample && row.bytesOut <= observationCap) sample.push(chunk);
           else sample = undefined;
-          if (!res.write(chunk)) await once(res, "drain", { signal: control.signal });
+          const written = res.write(chunk);
+          capture?.write(chunk);
+          if (!written) await once(res, "drain", { signal: control.signal });
         }
         if (observeBody) publish(sample && Buffer.concat(sample));
         res.end();
+        capture?.end(Date.now());
+        capture = undefined;
         row.proxyRetryRecovered = row.attempts > 1 && successful;
         return;
       }
@@ -326,6 +354,7 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
         json(res, 502, { error: row.errorClass });
       } else res.destroy();
     } finally {
+      capture?.abort();
       abort();
       upload?.destroy();
       req.resume();
@@ -359,9 +388,9 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
   const url = `http://127.0.0.1:${address.port}`;
   return {
     url,
-    registerSession(observe) {
+    registerSession(observe, monitor) {
       const key = randomUUID();
-      routes.set(key, observe);
+      routes.set(key, { observe, monitor });
       return {
         url: `${url}/_yaat/${key}`,
         dispose: () => {

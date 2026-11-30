@@ -10,6 +10,7 @@ import { ACP, ACP_PREPARE_STEP, inspectAcpRuntime, login } from "./auth";
 import type { CcpaObservation } from "../../acp-proxy/limit-evidence";
 import type { CcpaProxy } from "../../acp-proxy/proxy";
 import { futureReset } from "../../quota/reset";
+import type { UsageRecorder } from "../usage-observation";
 
 const instructions = [
   "You MUST NOT call `ask_question`. The panel cannot answer ACP elicitation requests, so calling it can stall or drop the interaction. Ask the user in plain text in your reply and end your turn; their next message is the answer.",
@@ -28,7 +29,14 @@ export class PiProviderAdapter {
       : error;
   }
   constructor(private readonly proxy?: Pick<CcpaProxy, "url" | "registerSession">) {}
-  bind(env: NodeJS.ProcessEnv, cwd: string, entry?: string, error?: string, catalogOnly = false) {
+  bind(
+    env: NodeJS.ProcessEnv,
+    cwd: string,
+    entry?: string,
+    error?: string,
+    catalogOnly = false,
+    usage?: { piSessionId: string; workspaceId?: string; record: UsageRecorder["recordUsage"] },
+  ) {
     this.dispose();
     const missing = `Antigravity ACP runtime is not ready. ${ACP_PREPARE_STEP}`;
     this.readinessError = () => error ?? (inspectAcpRuntime(env, cwd).ready ? undefined : missing);
@@ -38,15 +46,32 @@ export class PiProviderAdapter {
     bypassLoopbackProxy(env);
     if (!this.proxy || env.AGY_ACP_CCPA_BASE_URL !== undefined) return;
     if (!catalogOnly)
-      this.route = this.proxy.registerSession((operation) => {
-        if (operation !== "streamGenerateContent" || !this.turn) return;
-        const active: typeof this.turn = { model: this.turn.model };
-        this.turn = active;
-        return (observation) => {
-          if (observation.kind === "quota" || observation.model !== active.model) return;
-          if (this.turn === active) active.observation = observation;
-        };
-      });
+      this.route = this.proxy.registerSession(
+        (operation) => {
+          if (operation !== "streamGenerateContent" || !this.turn) return;
+          const active: typeof this.turn = { model: this.turn.model };
+          this.turn = active;
+          return (observation) => {
+            if (observation.kind === "quota" || observation.model !== active.model) return;
+            if (this.turn === active) active.observation = observation;
+          };
+        },
+        usage && {
+          activeModel: () => this.turn?.model,
+          record: ({ reqId, ...counts }) =>
+            usage.record({
+              ...counts,
+              source: "acp",
+              channel: ACP,
+              unit: "inference",
+              sessionId: usage.piSessionId,
+              piSessionId: usage.piSessionId,
+              workspaceId: usage.workspaceId,
+              id: `monitor:${reqId}`,
+              price: { kind: "unpriced", usd: null },
+            }),
+        },
+      );
     env.AGY_ACP_CCPA_BASE_URL = this.route?.url ?? this.proxy.url;
   }
   begin(provider?: string, model?: string) {

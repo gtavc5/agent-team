@@ -561,16 +561,20 @@ describe("PiSession dispatch and stream state", () => {
   it("binds ACP transport evidence to the admitted request's turn and final provider failure", async () => {
     const model = { provider: "antigravity-acp", id: "test" };
     let observe!: import("../../src/acp-proxy/limit-evidence").ObserveRequest;
+    let monitor: import("../../src/acp-proxy/monitor-usage").MonitorObserver | undefined;
+    const recordUsage = vi.fn();
     const url = "http://127.0.0.1:12345";
     const h = harness({
       startupModel: model,
       models: [model],
       options: {
         env: { AGY_ACP_CCPA_BASE_URL: undefined, AGY_ACP_BIN: process.execPath },
+        recordUsage,
         provider: new PiProviderAdapter({
           url,
-          registerSession: (callback) => {
+          registerSession: (callback, usage) => {
             observe = callback;
+            monitor = usage;
             return { url, dispose: () => {} };
           },
         }),
@@ -600,6 +604,23 @@ describe("PiSession dispatch and stream state", () => {
     };
     const response = { kind: "response" as const, model: "test", limited: true, resetsAt };
     await begin();
+    expect(monitor?.activeModel()).toBe(model.id);
+    monitor?.record({
+      reqId: "monitor-request",
+      model: "gemini-2.5-flash-lite",
+      timestamp: Date.now(),
+      input: 1,
+      output: 1,
+      cacheRead: 0,
+      cacheWrite: 0,
+    });
+    expect(recordUsage).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        id: "monitor:monitor-request",
+        source: "acp",
+        sessionId: h.session.sessionId,
+      }),
+    );
     expect(observe("fetchAvailableModels")).toBeUndefined();
     const previous = observe("streamGenerateContent")!;
     end(); // quota alone

@@ -4,12 +4,12 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { withLedger } from "../../src/usage/ledger";
-import { syncAcp } from "../../src/usage/sync";
+import { syncAcp, syncSources } from "../../src/usage/sync";
 import { queryUsage } from "../usage-fixtures";
 import { type AcpUsageRow, discoverAcpUsageSources, readAcpUsage } from "../../src/usage/acp";
 
 const piId = "00000000-0000-0000-0000-000000000001";
-const otherPi = "00000000-0000-0000-0000-000000000002";
+const otherPi = "00000000-0000-7000-8000-000000000002";
 const acpId = "26e2c834-0000-0000-0000-000000000001";
 const otherAcp = "be7d71fc-0000-0000-0000-000000000002";
 const model = "gemini-4-neon-high";
@@ -53,9 +53,11 @@ beforeEach(() => {
   home = testDirectory("acp-usage-");
   vi.stubEnv("AGENT_TEAM_BASE_DIR", join(home, ".yaat"));
   registry = join(home, ".yaat/state/pi-home/antigravity-acp-provider/sessions.json");
-  conversations = join(home, ".gemini/antigravity-acp/conversations");
+  const hostGemini = join(home, ".pi/agent/antigravity-acp-provider/gemini");
+  conversations = join(hostGemini, "antigravity-acp/conversations");
   mkdirSync(dirname(registry), { recursive: true });
   mkdirSync(conversations, { recursive: true });
+  symlinkSync(hostGemini, join(dirname(registry), "gemini"), "junction");
   writeRegistry([
     { piSessionId: piId, acpSessionId: acpId, acpModelId: "stale-model", cwd: sensitive },
     { piSessionId: otherPi, acpSessionId: otherAcp },
@@ -69,7 +71,7 @@ function writeRegistry(entries: unknown): void {
 }
 
 function source(id = piId) {
-  const discovery = discoverAcpUsageSources({ homeDir: home, piSessionIds: [id] });
+  const discovery = discoverAcpUsageSources({ piSessionIds: [id] });
   if (discovery.status !== "ok" || discovery.sources.length !== 1)
     throw new Error("Missing source");
   return discovery.sources[0];
@@ -88,7 +90,7 @@ function createDb(id: string, rows: Array<[number, Buffer, number?]>): string {
 describe("discoverAcpUsageSources", () => {
   it("exposes only allowlisted Pi bindings, not registry content or unbound databases", () => {
     writeFileSync(join(conversations, "unbound.db"), sensitive);
-    expect(discoverAcpUsageSources({ homeDir: home, piSessionIds: [piId, "unbound"] })).toEqual({
+    expect(discoverAcpUsageSources({ piSessionIds: [piId, "unbound"] })).toEqual({
       status: "ok",
       sources: [{ piSessionId: piId, acpSessionId: acpId }],
     });
@@ -101,14 +103,14 @@ describe("discoverAcpUsageSources", () => {
       { piSessionId: otherPi, acpSessionId: otherAcp },
       { piSessionId: "00000000-0000-0000-0000-000000000003", acpSessionId: otherAcp },
     ]);
-    expect(discoverAcpUsageSources({ homeDir: home, piSessionIds: [piId, otherPi] })).toEqual({
+    expect(discoverAcpUsageSources({ piSessionIds: [piId, otherPi] })).toEqual({
       status: "ok",
       sources: [],
     });
   });
 
   it("rejects invalid or oversized registries and reports missing files", () => {
-    const discover = () => discoverAcpUsageSources({ homeDir: home, piSessionIds: [piId] });
+    const discover = () => discoverAcpUsageSources({ piSessionIds: [piId] });
     for (const invalid of [sensitive, Buffer.alloc(2 * 1024 * 1024 + 1)]) {
       writeFileSync(registry, invalid);
       expect(discover()).toEqual({ status: "invalid-registry" });
@@ -145,14 +147,32 @@ describe("readAcpUsage", () => {
   it("decodes and reopens native ACP counters once per bound session without pricing or exposing text", () => {
     const base = join(home, ".yaat");
     const sessions = join(base, "logs/pi-sessions/ws-sample");
-    mkdirSync(sessions, { recursive: true });
+    const parent = join(sessions, `sample_${piId}.jsonl`);
+    const run = join(sessions, `sample_${piId}`, "child-run", "run-0");
+    mkdirSync(run, { recursive: true });
     for (const [pi, acp, idx, input, output, cache] of [
       [piId, acpId, 1, 75065, 323, 0],
       [otherPi, otherAcp, 70, 23325, 207, 143166],
     ] as const) {
+      const child = pi === otherPi;
       writeFileSync(
-        join(sessions, `sample_${pi}.jsonl`),
-        JSON.stringify({ type: "session", version: 3, id: pi }) + "\n",
+        child ? join(run, "session.jsonl") : parent,
+        [
+          { type: "session", version: 3, id: pi, parentSession: child ? parent : undefined },
+          {
+            type: "message",
+            id: "assistant",
+            message: {
+              role: "assistant",
+              api: "antigravity-acp",
+              model,
+              timestamp: 1795578754153,
+              usage: { input, output, cacheRead: cache, cacheWrite: 0 },
+            },
+          },
+        ]
+          .map((row) => JSON.stringify(row))
+          .join("\n") + "\n",
       );
       const blob = metadata(
         1795578754,
@@ -176,16 +196,22 @@ describe("readAcpUsage", () => {
       );
       expect(readFileSync(file)).toEqual(before);
     }
-    expect(syncAcp(base, home)).toBe(0);
+    expect(syncSources(base)).toBe(0);
     const rows = queryUsage(base);
-    expect(rows).toHaveLength(2);
+    expect(rows.map((row) => row.source)).toEqual(["acp", "acp"]);
     expect(rows.map((r) => r.price)).toEqual(Array(2).fill({ kind: "unpriced", usd: null }));
     const bindings = withLedger(base, (db) =>
-      db.prepare("SELECT workspace FROM usage_workspace ORDER BY session").all(),
+      db
+        .prepare(
+          "SELECT session, workspace FROM usage_workspace WHERE source='acp' ORDER BY session",
+        )
+        .all(),
     );
-    expect(bindings).toEqual([{ workspace: "ws-sample" }, { workspace: "ws-sample" }]);
+    expect(bindings).toEqual(
+      [acpId, otherAcp].map((session) => ({ session, workspace: "ws-sample" })),
+    );
     expect(JSON.stringify(rows)).not.toContain(sensitive);
-    expect(syncAcp(base, home)).toBe(0);
+    expect(syncAcp(base)).toBe(0);
     expect(queryUsage(base)).toEqual(rows);
   });
 

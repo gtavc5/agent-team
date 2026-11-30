@@ -1,4 +1,4 @@
-import { readdirSync, type Dirent } from "node:fs";
+import { lstatSync, readdirSync, type Dirent } from "node:fs";
 import { yaatLayout } from "../storage/layout";
 import { join } from "node:path";
 import { loadUsagePricing, type UsagePricingConfig } from "../config/config";
@@ -6,6 +6,7 @@ import { discoverAcpUsageSources, readAcpUsage } from "./acp";
 import { insertObservation, maintainUsageLedger, withLedger } from "./ledger";
 import { importPiFile } from "./pi-history";
 import {
+  readPiSessionId,
   recordWorkspaceBinding,
   storedCodexWorkspaceBindings,
   verifiesPiSession,
@@ -20,31 +21,44 @@ function entries(path: string): Dirent[] {
   }
 }
 
-type ManagedPiSession = { file: string; workspaceId?: string | null };
+type ManagedPiSession = { file: string; workspaceId?: string | null; subagent?: boolean };
 
 function managedSessions(baseDir: string): Map<string, ManagedPiSession> {
   const sessions = new Map<string, ManagedPiSession>();
   const root = yaatLayout(baseDir).piSessionsDir;
+  if (!lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) return sessions;
   for (const dir of entries(root)) {
     if (!dir.isDirectory()) continue;
-    for (const file of entries(join(root, dir.name))) {
-      const match = file.isFile() && /_([0-9a-f-]{36})\.jsonl$/i.exec(file.name);
-      if (!match) continue;
-      const id = match[1];
-      const path = join(root, dir.name, file.name);
+    const workspaceId = dir.name === "local" ? null : dir.name;
+    const add = (id: string, file: string, subagent = false) => {
       const previous = sessions.get(id);
-      if (verifiesPiSession(path, id)) {
-        // An unscoped Pi session uses `local`; conflicting managed directories prove no owner.
-        const workspaceId = dir.name === "local" ? null : dir.name;
-        sessions.set(id, {
-          file: path,
-          workspaceId:
-            previous?.workspaceId === undefined || previous.workspaceId === workspaceId
-              ? workspaceId
-              : null,
-        });
-      } else if (!previous) {
-        sessions.set(id, { file: path });
+      // Conflicting managed directories prove no owner. Prefer the primary file over a copy.
+      sessions.set(id, {
+        ...(subagent && previous?.subagent === false ? previous : { file, subagent }),
+        workspaceId:
+          previous?.workspaceId === undefined || previous.workspaceId === workspaceId
+            ? workspaceId
+            : null,
+      });
+    };
+    for (const file of entries(join(root, dir.name))) {
+      const path = join(root, dir.name, file.name);
+      if (file.isFile()) {
+        const id = /_([0-9a-f-]{36})\.jsonl$/i.exec(file.name)?.[1];
+        if (!id) continue;
+        if (verifiesPiSession(path, id)) add(id, path);
+        else if (!sessions.has(id)) sessions.set(id, { file: path });
+      } else if (file.isDirectory() && /_[0-9a-f-]{36}$/i.test(file.name)) {
+        // Fresh runs use <parent>/<run-id>/run-N/session.jsonl; fork exports do not.
+        for (const runId of entries(path)) {
+          if (!runId.isDirectory() || runId.name === "forks") continue;
+          for (const run of entries(join(path, runId.name))) {
+            if (!run.isDirectory() || !/^run-\d+$/.test(run.name)) continue;
+            const child = join(path, runId.name, run.name, "session.jsonl");
+            const id = readPiSessionId(child, true);
+            if (id) add(id, child, true);
+          }
+        }
       }
     }
   }
@@ -84,9 +98,9 @@ function syncManagedPi(
   if (!sessions.size) return 0;
   return withLedger(baseDir, (db) => {
     let incomplete = 0;
-    for (const [id, { file, workspaceId }] of sessions) {
+    for (const [id, { file, workspaceId, subagent }] of sessions) {
       try {
-        if (!importPiFile(db, prices, file, id)) incomplete++;
+        if (!importPiFile(db, prices, file, id, subagent)) incomplete++;
         if (workspaceId) recordWorkspaceBinding(db, "pi", id, workspaceId);
       } catch {
         incomplete++;
@@ -96,19 +110,17 @@ function syncManagedPi(
   });
 }
 
-export function syncAcp(baseDir: string, homeDir?: string): number {
-  return syncManagedAcp(baseDir, managedSessions(baseDir), loadUsagePricing(baseDir), homeDir);
+export function syncAcp(baseDir: string): number {
+  return syncManagedAcp(baseDir, managedSessions(baseDir), loadUsagePricing(baseDir));
 }
 
 function syncManagedAcp(
   baseDir: string,
   sessions: Map<string, ManagedPiSession>,
   prices: UsagePricingConfig,
-  homeDir?: string,
 ): number {
   const discovery = discoverAcpUsageSources({
     dataDir: baseDir,
-    homeDir,
     piSessionIds: sessions.keys(),
   });
   if (discovery.status !== "ok") return discovery.status === "missing" ? 0 : 1;

@@ -1,10 +1,10 @@
 import { testDirectory } from "./helpers/temp-directory";
-import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { it, expect } from "vitest";
 import { piUsage } from "../../src/session/usage-observation";
 import { queryUsage, queryJourney } from "../usage-fixtures";
-import { recordUsage } from "../../src/usage/ledger";
+import { recordUsage, withLedger } from "../../src/usage/ledger";
 import { syncPi } from "../../src/usage/sync";
 
 it("joins live and persisted Pi evidence once, resuming after an incomplete line", () => {
@@ -48,4 +48,45 @@ it("joins live and persisted Pi evidence once, resuming after an incomplete line
       timestamp: Date.UTC(2026, 0, 1),
     },
   ]);
+});
+
+it("imports fresh subagent usage with lineage, but not copied forks or symlinked runs", () => {
+  const base = testDirectory("pi-subagent-usage-");
+  const parent = join(
+    base,
+    "logs/pi-sessions/ws-sample/native_00000000-0000-4000-9000-111111111111",
+  );
+  const run = join(parent, "child", "run-0");
+  const id = "00000000-0000-7000-8000-111111111112";
+  const write = (dir: string, sessionId: string) => {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, "session.jsonl"),
+      [
+        { type: "session", version: 3, id: sessionId, parentSession: `${parent}.jsonl` },
+        {
+          type: "message",
+          id: "assistant",
+          message: {
+            role: "assistant",
+            timestamp: 100,
+            usage: { input: 20, output: 30, cacheRead: 0, cacheWrite: 0 },
+          },
+        },
+      ]
+        .map((row) => JSON.stringify(row))
+        .join("\n") + "\n",
+    );
+  };
+  write(run, id);
+  write(join(parent, "forks", "run-0"), "00000000-0000-7000-8000-111111111113");
+  const outside = join(base, "unmanaged");
+  write(outside, "00000000-0000-7000-8000-111111111114");
+  symlinkSync(outside, join(parent, "child", "run-1"), "junction");
+  expect(syncPi(base)).toBe(0);
+  expect(syncPi(base)).toBe(0);
+  expect(queryUsage(base)).toMatchObject([{ source: "pi", sessionId: id, input: 20, output: 30 }]);
+  expect(
+    withLedger(base, (db) => db.prepare("SELECT workspace FROM usage_workspace").all()),
+  ).toEqual([{ workspace: "ws-sample" }]);
 });

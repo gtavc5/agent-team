@@ -291,7 +291,18 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       if (c.piOffline !== false || options.catalogOnly) env.PI_OFFLINE = "1";
       else delete env.PI_OFFLINE;
       const providerEntry = c.piAntigravityEntryPath ?? packages.piAntigravityEntryPath;
-      this.provider.bind(env, cwd, providerEntry, home?.providerError, options.catalogOnly);
+      this.provider.bind(
+        env,
+        cwd,
+        providerEntry,
+        home?.providerError,
+        options.catalogOnly,
+        options.recordUsage && {
+          piSessionId: id,
+          workspaceId: c.workspaceId,
+          record: options.recordUsage,
+        },
+      );
       const extension =
         c.piBridgeExtensionPath ??
         [

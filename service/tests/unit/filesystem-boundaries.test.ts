@@ -37,7 +37,6 @@ it("locates host profiles independently of the instance and honors the Codex ove
   expect(hostPaths({}, home)).toEqual({
     piAgent: join(home, ".pi", "agent"),
     gemini: join(home, ".gemini"),
-    acpConversations: join(home, ".gemini", "antigravity-acp", "conversations"),
     codex: join(home, ".codex"),
     vscodeServer: join(home, ".vscode-server"),
   });
