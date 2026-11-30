@@ -93,6 +93,21 @@ function syncLink(src: string, dir: string, name: string) {
     const backup = fs.mkdtempSync(path.join(path.dirname(destination), "agents-backup-"));
     fs.renameSync(destination, path.join(backup, "agents"));
   } else fs.rmSync(destination, { force: true });
+  // Windows file symlinks need developer mode; fall back to a copy so the
+  // managed Pi home still gets the credential/settings files it needs.
+  if (process.platform === "win32" && !agents) {
+    try {
+      fs.symlinkSync(source, destination, "file");
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EPERM" || code === "EACCES") {
+        fs.copyFileSync(source, destination);
+        return;
+      }
+      throw error;
+    }
+  }
   fs.symlinkSync(source, destination, agents ? "junction" : "file");
 }
 

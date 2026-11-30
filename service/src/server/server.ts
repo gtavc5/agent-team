@@ -54,6 +54,7 @@ import {
   toWireStreamEvent,
 } from "../workspace/summary";
 import { readTracePage } from "../../../shared/subagent-trace";
+import { discussionRounds, type DiscussionRounds } from "../../../shared/room-targets";
 import { ProjectManager, type ProjectHost } from "../project/manager";
 import { Auth } from "./auth";
 import { mergeLocalCommands } from "./commands";
@@ -217,7 +218,10 @@ export class Server {
     this.telemetry = new TelemetryStore(baseDir, this.config.telemetry);
     applyRuntimeEnvironment(this.config.server.proxy, this.config.pi?.acp?.binary);
     this.hostRegistry = this.initHosts();
-    this.auth = new Auth(() => this.config.auth);
+    this.auth = new Auth(
+      () => this.config.auth,
+      () => this.config.user.language,
+    );
     this.git = new GitScanner(
       () => [...this.workspaces.values()].filter((w) => !w.isArchived),
       (w) =>
@@ -519,18 +523,19 @@ export class Server {
     });
 
     this.projects.showAllAwaiting();
+    const userLanguage = this.config.user.language;
     const commandsByAgent = Object.fromEntries(
       [...this.workspaces.values()].map((w) => [
         w.id,
         Object.fromEntries(
           (this.isProjectSealed(w) ? [] : [...w.agents.keys()]).map((id) => [
             id,
-            this.commandsByAgent.get(w.id)?.get(id) ?? mergeLocalCommands([]),
+            this.commandsByAgent.get(w.id)?.get(id) ?? mergeLocalCommands([], userLanguage),
           ]),
         ),
       ]),
     );
-    const commands = mergeLocalCommands([]);
+    const commands = mergeLocalCommands([], userLanguage);
     this.sendJson(ws, {
       type: "init",
       sendReceipt: true,
@@ -866,6 +871,7 @@ export class Server {
               images,
               quote,
               sendReceipt,
+              discussionRounds(msg.discussionRounds),
             );
             sendReceipt();
           } catch (error) {
@@ -1199,6 +1205,23 @@ export class Server {
           else if (languageChanged) this.applyPanelTools(workspace);
         }
       }
+      if (languageChanged) {
+        const userLanguage = this.config.user.language;
+        this.broadcastUI({
+          type: "commands_update",
+          commands: mergeLocalCommands([], userLanguage),
+        });
+        for (const [wsId, byAgent] of this.commandsByAgent) {
+          for (const [agentId, existing] of byAgent) {
+            const commands = mergeLocalCommands(
+              existing.filter((c) => c.source !== "panel"),
+              userLanguage,
+            );
+            byAgent.set(agentId, commands);
+            this.broadcastAgentCommands(wsId, agentId, commands);
+          }
+        }
+      }
       this.broadcastUI({ type: "identities_update", user: this.config.user, presets });
       const telemetry = this.config.telemetry;
       if (
@@ -1252,11 +1275,12 @@ export class Server {
     images?: Array<{ name: string; url: string; path: string }>,
     quote?: MessageQuote,
     onAccepted?: () => void,
+    rounds?: DiscussionRounds,
   ): Promise<void> {
     const workspace = this.workspaces.get(workspaceId);
     if (!workspace) throw new Error("Workspace not found");
     if (!this.unarchiveWorkspace(workspace)) throw new Error("Workspace could not be loaded");
-    await workspace.sendMessage(content, target, images, quote, onAccepted);
+    await workspace.sendMessage(content, target, images, quote, onAccepted, rounds);
     this.persistWorkspace(workspaceId);
   }
 
@@ -1423,9 +1447,7 @@ export class Server {
       for (const [agentId, entry] of workspace.agents) {
         if (entry.retryPending) {
           this.scheduleRetry(workspace.id, agentId, (entry.pausedUntil ?? 0) - Date.now());
-        } else if (
-          workspace.messages.some((m) => m.status === "queued" && m.queuedFor === agentId)
-        ) {
+        } else if (workspace.hasQueuedFor(agentId)) {
           setTimeout(() => workspace.dequeueNext(agentId), this.projects.takeStartSlot(1000));
         }
       }
@@ -1459,7 +1481,13 @@ export class Server {
   // A workspace as the list shows it: no history.
   private listInfo(w: Workspace): WorkspaceInfo {
     const info = w.getInfo(false);
-    return this.projects.awaitsUser(w) ? { ...info, awaitsUser: true } : info;
+    const awaitsUser = this.projects.awaitsUser(w);
+    const awaitsUserPrompt = awaitsUser ? this.projects.awaitsUserPrompt(w) : undefined;
+    return {
+      ...info,
+      ...(awaitsUser && { awaitsUser: true }),
+      ...(awaitsUserPrompt && { awaitsUserPrompt }),
+    };
   }
 
   private projectHost(): ProjectHost {
@@ -1805,7 +1833,7 @@ export class Server {
       return;
     }
     if (!workspace) this.commandsByAgent.set(wsId, (workspace = new Map<string, CommandInfo[]>()));
-    const commands = mergeLocalCommands(list);
+    const commands = mergeLocalCommands(list, this.config.user.language);
     workspace.set(agentId, commands);
     this.broadcastAgentCommands(wsId, agentId, commands);
   }
@@ -1951,6 +1979,7 @@ export class Server {
       },
       modelOptions: () => this.models,
       piConfig: () => this.piConfig(),
+      userLanguage: () => this.config.user.language,
       onSessionReplaced: (workspace, session) => {
         session.setPanelTools?.(this.projects.toolsFor(workspace));
       },

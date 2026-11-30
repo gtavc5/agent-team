@@ -738,6 +738,29 @@ describe("a worker that goes idle without reporting", () => {
     expect(awaitsUser(w)).toBe(true);
   });
 
+  it("previews what a worker waits on and clears it on report_progress", async () => {
+    const { w, say, told, settle, session, endTurn, manager, call } = await started();
+    say("Which branch should this go on?");
+    endTurn(w);
+    await settle();
+    expect(awaitsUser(w)).toBe(true);
+    expect(manager.awaitsUserPrompt(w)).toBe("Which branch should this go on?");
+
+    say("Tests passed; starting migration.");
+    session(w).emit("event", {
+      kind: "tool_use",
+      toolName: "mcp__panel__report_progress",
+      toolUseId: "rp1",
+      content: "**report_progress**",
+    });
+    await call(w, "report_progress", { text: "Tests passed; starting migration." });
+    endTurn(w);
+    await settle();
+    expect(awaitsUser(w)).toBe(false);
+    expect(manager.awaitsUserPrompt(w)).toBeUndefined();
+    expect(told()).toContain("Progress:\n\nTests passed; starting migration.");
+  });
+
   it("tells the lead once, with the last reply, when its later message is answered without a report", async () => {
     const { w, say, told, settle, endTurn, askNext, endAndSettle } = await started();
     await askNext("which branch is it on?");
@@ -863,7 +886,9 @@ describe("a worker that goes idle without reporting", () => {
     await reportFinish("ft1", "done");
     await endAndSettle();
     expect(awaitsUser(w)).toBe(false);
-    expect(shown()).toEqual([true, false]);
+    // Allen's reply changed the waiting prompt preview, so a still-waiting
+    // snapshot was broadcast before the finish cleared it.
+    expect(shown()).toEqual([true, true, false]);
 
     // A targeted local slash command (@Allen /usage) after finish_task is not
     // mistaken for a new user turn after restart.
