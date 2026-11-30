@@ -14,6 +14,8 @@ const worker = (id: string, fields: Partial<Workspace> = {}) =>
     projectLink: { projectId: "p1", role: "worker" },
     ...fields,
   });
+const queued = (id: string) => worker(id, { queued: true });
+const blockers = [queued("Queue A"), queued("Queue B"), queued("Queue C")];
 const workerSidebar = (workspaces: Workspace[]) =>
   sidebarProps({
     connected: false,
@@ -49,8 +51,9 @@ it("keeps Queued until the quiet threshold, then shows elapsed detail without pe
   expect(screen.queryByText("Quiet")).toBeNull();
 });
 
-it("restores a manually folded worker and removes the fold when the worker becomes active", () => {
-  const props = workerSidebar([worker("Idle worker")]);
+it("restores a manual fold and clears it when the group shrinks or the worker becomes active", () => {
+  const idle = worker("Idle worker");
+  const props = workerSidebar([idle, ...blockers]);
   const first = render(<Sidebar {...props} />);
   fireEvent.click(screen.getByRole("button", { name: "Fold (1)" }));
   expect(JSON.parse(localStorage.getItem(FOLDED_IDLE_STORAGE_KEY)!)).toEqual(["Idle worker"]);
@@ -59,6 +62,16 @@ it("restores a manually folded worker and removes the fold when the worker becom
   const second = render(<Sidebar {...props} />);
   expect(screen.getByRole("button", { name: "Show 1 folded session" })).toBeTruthy();
   expect(screen.queryByText("Idle worker")).toBeNull();
+  const remaining = [idle, ...blockers.slice(1)];
+  const shrunk = [...remaining, { ...blockers[0], archivedAt: NOW }];
+  second.rerender(<Sidebar {...props} workspaces={shrunk} snapshotReady={false} />);
+  expect(localStorage.getItem(FOLDED_IDLE_STORAGE_KEY)).toBe('["Idle worker"]');
+  second.rerender(<Sidebar {...props} workspaces={shrunk} snapshotReady />);
+  expect(screen.getByText(idle.name)).toBeTruthy();
+  expect(second.container.querySelector(".ws-idle-row")).toBeNull();
+  expect(localStorage.getItem(FOLDED_IDLE_STORAGE_KEY)).toBeNull();
+  second.rerender(<Sidebar {...props} workspaces={[...remaining, queued("Replacement")]} />);
+  fireEvent.click(screen.getByRole("button", { name: "Fold (1)" }));
   second.rerender(<Sidebar {...props} activeWsId="Idle worker" />);
   expect(screen.getByText("Idle worker")).toBeTruthy();
   expect(localStorage.getItem(FOLDED_IDLE_STORAGE_KEY)).toBeNull();
@@ -92,7 +105,7 @@ it("archives just the eligible worker's ID without selecting its row", () => {
 });
 
 it("merges fold IDs when two mounted sidebars persist separate workers", () => {
-  const props = workerSidebar([worker("worker-a"), worker("worker-b")]);
+  const props = workerSidebar([worker("worker-a"), worker("worker-b"), ...blockers.slice(1)]);
   const a = render(<Sidebar {...props} activeWsId="worker-b" />);
   const b = render(<Sidebar {...props} activeWsId="worker-a" />);
   for (const view of [a, b]) {

@@ -64,17 +64,19 @@ it("suppresses redundant archive paths without hiding a different folder sharing
   expect(archivedFolderLabel(linked("w", { cwd: `${projectRoot}-next` }), p)).toBe("clice-next");
 });
 
-it("folds done and hour-old quiet workers but leaves fresh, active and attention workers visible", () => {
+it("auto-folds only with at least four live workers, keeping fresh, active and attention rows", () => {
   const hourAgo = NOW - 60 * 60 * 1000;
-  const [group] = groupWorkspaces(
-    [
-      linked("done", { lastResult: "done" }),
-      linked("boundary", { lastMessageAt: hourAgo }),
-      linked("fresh", { lastMessageAt: hourAgo + 1 }),
-      linked("active", { lastMessageAt: hourAgo }),
-      linked("attention", { lastMessageAt: hourAgo, awaitsUser: true }),
-    ],
-    [p],
-  );
-  expect(initialIdleWorkers(group, "active", NOW)).toEqual(["boundary", "done"]);
+  const folded = (...sessions: Workspace[]) =>
+    initialIdleWorkers(groupWorkspaces(sessions, [p])[0], "active", NOW);
+  const small = [
+    linked("done", { lastResult: "done" }),
+    linked("boundary", { lastMessageAt: hourAgo }),
+    linked("fresh", { lastMessageAt: hourAgo + 1 }),
+    linked("archived", { archivedAt: NOW }),
+  ];
+  expect(folded(...small)).toEqual([]);
+  const active = linked("active", { lastMessageAt: hourAgo });
+  const attention = linked("attention", { lastMessageAt: hourAgo, awaitsUser: true });
+  expect(folded(...small, active)).toEqual(["boundary", "done"]);
+  expect(folded(...small, attention)).toEqual(["boundary", "done"]);
 });

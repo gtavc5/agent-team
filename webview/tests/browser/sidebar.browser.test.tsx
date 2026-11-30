@@ -229,11 +229,11 @@ it.each(["light", "dark"])(
     await emulateTouch(true);
     expect(matchMedia("(hover: none) and (pointer: coarse)").matches).toBe(true);
     const lead = teamSession("lead");
-    const first = teamSession("Perseus");
-    const second = teamSession("Shorekeeper");
+    const workers = ["Perseus", "Shorekeeper", "Third"].map((id) => teamSession(id));
+    const [first, second, third] = workers;
     const archived = teamSession("Archived worker", { archivedAt: Date.now() });
     localStorage.setItem("wsGroupOverrides", JSON.stringify({ "project:team": false }));
-    const { sock, historyPage } = mountTeam(lead.id, [lead, first, second, archived]);
+    const { sock, historyPage } = mountTeam(lead.id, [lead, ...workers, archived]);
     historyPage(lead.id, []);
     await openDrawerByTouch();
     await document.fonts.ready;
@@ -243,7 +243,7 @@ it.each(["light", "dark"])(
     const actions = [".ws-group-add", ".ws-group-pill", ".task-delete"].map((sel) =>
       get(sel, header),
     );
-    expect(count.textContent).toBe("2");
+    expect(count.textContent).toBe("3");
     expectPills(header, actions, count);
 
     const unfold = button("Unfold Project").element();
@@ -251,7 +251,9 @@ it.each(["light", "dark"])(
     await tapCenter(unfold, true);
     const top = row(first.name)!;
     const bottom = row(second.name)!;
-    for (const item of [top, bottom]) expect(box(item).height).toBeGreaterThanOrEqual(38);
+    expect(document.querySelector(".ws-idle-row")).toBeNull();
+    for (const item of [top, bottom, row(third.name)!])
+      expect(box(item).height).toBeGreaterThanOrEqual(38);
     expect(box(top).top).toBeGreaterThanOrEqual(box(header).bottom);
     expect(box(bottom).top - box(top).bottom).toBeGreaterThanOrEqual(2);
     expect(box(".ws-archive-toggle").height).toBeGreaterThanOrEqual(36);
@@ -309,7 +311,8 @@ it("opens a folded session from search and uploads a snapshot only on explicit c
   const uploads = () => fetch.mock.calls.filter(([url]) => url === "debug/snapshot");
   const lead = teamSession("lead");
   const worker = teamSession("Parser worker");
-  const { sock, receive, historyPage } = mountTeam(lead.id, [lead, worker]);
+  const queued = ["Queue A", "Queue B", "Queue C"].map((id) => teamSession(id, { queued: true }));
+  const { sock, receive, historyPage } = mountTeam(lead.id, [lead, worker, ...queued]);
   historyPage(lead.id, [], { hasMore: false });
 
   const fold = button("Fold (1)");

@@ -17,6 +17,7 @@ import {
   isGroupExpanded,
   archivedWorkspaces,
   archivedFolderLabel,
+  canFoldIdleWorkers,
   canFoldWorker,
   initialIdleWorkers,
   workspaceStatus,
@@ -469,7 +470,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
     if (snapshotReady) {
       const eligible = new Set(
         groups
-          .filter((g) => g.project && g.project.archivedAt == null)
+          .filter(canFoldIdleWorkers)
           .flatMap((g) => g.workspaces)
           .filter((w) => canFoldWorker(w, p.activeWsId))
           .map((w) => w.id),
@@ -657,13 +658,12 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
     const past = g.archived.filter((w) => w !== lead);
     const attention = summarizeAttention(g.workspaces, null, g.project ? [g.project] : []);
     const summary = attentionBreakdown(attention);
-    const idle =
-      !shelf && g.project
-        ? items.filter((w) => foldedIdle.has(w.id) && canFoldWorker(w, p.activeWsId))
-        : [];
+    const allowIdleFold = canFoldIdleWorkers(g);
+    const idle = allowIdleFold
+      ? items.filter((w) => foldedIdle.has(w.id) && canFoldWorker(w, p.activeWsId))
+      : [];
     const visible = items.filter((w) => !idle.includes(w));
-    const foldable =
-      !shelf && g.project ? visible.filter((w) => canFoldWorker(w, p.activeWsId)) : [];
+    const foldable = allowIdleFold ? visible.filter((w) => canFoldWorker(w, p.activeWsId)) : [];
     const idleOpen = showIdle.has(g.key);
     const toggleIdle = () =>
       setShowIdle((prev) => {

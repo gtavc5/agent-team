@@ -131,10 +131,6 @@ it("keeps the reading anchor, width and child transcript stable across toggles, 
         await details.waitFor({ state: "detached" });
         expect(await geometry()).toEqual(baseline);
         expect(await nodes()).toBeLessThanOrEqual(collapsedCeiling);
-        if (
-          !(await page.locator(".sidebar").getByText("Switch target", { exact: true }).isVisible())
-        )
-          await page.locator(".ws-idle-toggle[aria-expanded=false]").click();
         await selectSession(page, "Switch target");
         await messages.getByText("Other pilot session", { exact: true }).waitFor();
         expect(await messages.locator(".subagent-item").count()).toBe(0);
