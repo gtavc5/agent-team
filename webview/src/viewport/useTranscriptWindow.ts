@@ -19,7 +19,7 @@ import {
 
 const EMPTY_MESSAGES: Message[] = [];
 
-type Request = { workspaceId: string; id?: string; offset?: number; held: string[] };
+type Request = { workspaceId: string; id?: string; offset?: number };
 export interface WindowRestore {
   workspaceId: string;
   position: ReadingPosition;
@@ -67,7 +67,6 @@ export function useTranscriptWindow({
   scroller: RefObject<HTMLDivElement | null>;
 }) {
   const messages = supplied ?? EMPTY_MESSAGES;
-  const saved = workspaceId ? getReadingPosition(workspaceId) : undefined;
   const measured = useRef(new WeakMap<Message, { width: number; height: number }>());
   const [box, setBox] = useState({ width: 800, height: 720 });
   const observedBox = useRef(box);
@@ -76,60 +75,87 @@ export function useTranscriptWindow({
   const pendingRestore = useRef<WindowRestore | null>(null);
   const keyboard = useRef<{ workspaceId: string; id: string; backwards: boolean } | null>(null);
   const content = useRef<HTMLDivElement>(null);
+  const mounted = useRef<{ workspaceId: string | undefined; byId: Map<string, Message> }>({
+    workspaceId: undefined,
+    byId: new Map(),
+  });
   const geometry = useMemo(
-    () => transcriptGeometry(messages, box.width, measured.current),
-    // A new window uses measurements since the last render, without forcing
-    // a React commit for each ResizeObserver notification during a stream.
+    () =>
+      transcriptGeometry(
+        messages,
+        box.width,
+        measured.current,
+        mounted.current.workspaceId === workspaceId ? mounted.current.byId : undefined,
+      ),
+    // Refresh geometry for a requested window without rendering on every resize.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [messages, box.width, request],
+    [messages, box.width, request, workspaceId],
   );
   const current = request?.workspaceId === workspaceId ? request : null;
-  const anchor =
-    jumpId && geometry.indexById.has(jumpId)
-      ? { id: jumpId, offset: 0 }
-      : prependAnchor?.id && geometry.indexById.has(prependAnchor.id)
-        ? prependAnchor
-        : current && (current.id === undefined || geometry.indexById.has(current.id))
-          ? current
-          : saved?.following === false
-            ? saved
-            : undefined;
-  const range = transcriptRange(
-    geometry.offsets,
-    box.height,
-    geometry.indexById.get(anchor?.id ?? ""),
-    anchor?.offset,
-  );
-  const held = current?.held;
+  const range = useMemo(() => {
+    const saved = workspaceId ? getReadingPosition(workspaceId) : undefined;
+    const restoring =
+      pendingRestore.current?.workspaceId === workspaceId ||
+      keyboard.current?.workspaceId === workspaceId;
+    const anchor =
+      jumpId && geometry.indexById.has(jumpId)
+        ? { id: jumpId, offset: 0 }
+        : prependAnchor?.id && geometry.indexById.has(prependAnchor.id)
+          ? prependAnchor
+          : restoring && current && (current.id === undefined || geometry.indexById.has(current.id))
+            ? current
+            : saved?.following === false
+              ? saved
+              : undefined;
+    return transcriptRange(
+      geometry.offsets,
+      box.height,
+      geometry.indexById.get(anchor?.id ?? ""),
+      anchor?.offset,
+    );
+  }, [geometry, box.height, workspaceId, getReadingPosition, jumpId, prependAnchor, current]);
   const indices = useMemo(() => {
     const result = new Set<number>();
     for (let i = range.start; i < range.end; i++) result.add(i);
-    for (const id of held ?? []) {
+    // A stream update can move the window without a new scroll request.
+    const host = scroller.current;
+    const held = host && mounted.current.workspaceId === workspaceId ? heldRows(host) : [];
+    for (const id of held) {
       const index = geometry.indexById.get(id);
       if (index !== undefined) result.add(index);
     }
     return [...result].sort((a, b) => a - b);
-  }, [geometry.indexById, held, range.start, range.end]);
-  const byId = useRef(new Map<string, Message>());
+  }, [geometry.indexById, range.start, range.end, scroller, workspaceId]);
+  const measureRows = useCallback(() => {
+    const list = content.current;
+    if (!list?.clientWidth) return;
+    const width = list.clientWidth;
+    for (const row of list.querySelectorAll<HTMLElement>("[data-transcript-row]")) {
+      const msg = mounted.current.byId.get(row.dataset.transcriptRow ?? "");
+      const height = row.getBoundingClientRect().height;
+      if (msg && height > 0) measured.current.set(msg, { width, height });
+    }
+  }, []);
   useLayoutEffect(() => {
-    const next = new Map<string, Message>();
-    for (const index of indices) next.set(geometry.ids[index], messages[index]);
-    byId.current = next;
-  }, [geometry.ids, indices, messages]);
+    const byId = new Map<string, Message>();
+    for (const index of indices) byId.set(geometry.ids[index], messages[index]);
+    mounted.current = { workspaceId, byId };
+    measureRows();
+  }, [geometry.ids, indices, messages, workspaceId, measureRows]);
 
   const moveTo = useCallback(
-    (el: HTMLElement, position: ReadingPosition, backfill = false) => {
+    (position: ReadingPosition, backfill = false) => {
       if (!workspaceId) return;
       pendingRestore.current = { workspaceId, position, backfill };
       setRequest({
         workspaceId,
-        held: heldRows(el),
         ...(!position.following && { id: position.id, offset: position.offset }),
       });
     },
-    [workspaceId],
+    [setRequest, workspaceId],
   );
 
+  const checkAfterResize = useRef<(el: HTMLElement) => void>(() => {});
   useLayoutEffect(() => {
     const list = content.current;
     const host = scroller.current;
@@ -143,26 +169,35 @@ export function useTranscriptWindow({
         if (workspaceId && messages.length > WINDOW_ROWS) {
           // A size change can reflow rows or move either end of the window.
           // Carry the latest reading position into the spacer commit.
-          moveTo(host, getReadingPosition(workspaceId) ?? { following: true });
+          moveTo(getReadingPosition(workspaceId) ?? { following: true });
         }
+        measureRows();
         setBox({ width, height });
+        return;
       }
       for (const entry of entries) {
         if (!(entry.target instanceof HTMLElement) || !list.contains(entry.target)) continue;
-        const msg = byId.current.get(entry.target.dataset.transcriptRow ?? "");
+        const msg = mounted.current.byId.get(entry.target.dataset.transcriptRow ?? "");
         const rowHeight = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height;
         if (msg && width > 0 && rowHeight > 0)
           measured.current.set(msg, { width, height: rowHeight });
       }
+      checkAfterResize.current(host);
     });
     observer.observe(host);
     for (const row of list.querySelectorAll("[data-transcript-row]")) observer.observe(row);
     return () => observer.disconnect();
-  }, [workspaceId, scroller, indices, messages.length, getReadingPosition, moveTo]);
+  }, [workspaceId, scroller, indices, messages.length, getReadingPosition, measureRows, moveTo]);
 
-  function track(el: HTMLElement, following: boolean): boolean {
+  function track(el: HTMLElement, following: boolean, backfill = false): boolean {
     const { start, end } = range;
-    if (start === end || (start === 0 && end === messages.length)) return false;
+    if (
+      el.clientHeight === 0 ||
+      pendingRestore.current?.workspaceId === workspaceId ||
+      start === end ||
+      (start === 0 && end === messages.length)
+    )
+      return false;
     const first = content.current?.querySelector<HTMLElement>("[data-window-first]");
     const last = content.current?.querySelector<HTMLElement>("[data-window-last]");
     if (!first || !last) return false;
@@ -172,39 +207,60 @@ export function useTranscriptWindow({
     const nearStart = start > 0 && view.top < firstTop + WINDOW_OVERSCAN / 2;
     const nearEnd = end < messages.length && view.bottom > lastBottom - WINDOW_OVERSCAN / 2;
     if (!nearStart && !nearEnd) return false;
+    // ResizeObserver may not have delivered the latest layout yet.
+    measureRows();
+    const { offsets } = transcriptGeometry(messages, box.width, measured.current);
     if (following) {
-      moveTo(el, { following: true });
+      const next = transcriptRange(offsets, box.height);
+      if (next.start >= start && next.end <= end) return false;
+      moveTo({ following: true });
       return true;
     }
-    let position = rememberReadingPosition(el, false);
-    // Keep a visible row when scrolling up across the leading edge. If
-    // there's no window row in view, resolve the landing against the spacer
-    // that was actually on screen, before the next commit re-estimates it.
-    const aboveWindow = start > 0 && view.bottom <= firstTop;
-    const belowWindow = end < messages.length && view.top >= lastBottom;
-    if (aboveWindow || belowWindow) {
-      const virtualTop = aboveWindow
-        ? geometry.offsets[start] + view.top - firstTop
-        : geometry.offsets[end] + view.top - lastBottom;
-      const index = rowAt(geometry.offsets, virtualTop);
-      position = {
+    const positionAt = (virtualTop: number, rowOffsets: number[]): ReadingPosition => {
+      const index = rowAt(rowOffsets, virtualTop);
+      return {
         following: false,
         id: geometry.ids[index],
-        offset: geometry.offsets[index] - virtualTop,
+        offset: rowOffsets[index] - virtualTop,
         top: el.scrollTop,
       };
+    };
+    let position = rememberReadingPosition(el, false);
+    // A scrollbar drag can land entirely in a spacer. Resolve it against
+    // the geometry that produced the spacer, before re-estimating it.
+    if (start > 0 && view.bottom <= firstTop) {
+      position = positionAt(geometry.offsets[start] + view.top - firstTop, geometry.offsets);
+    } else if (end < messages.length && view.top >= lastBottom) {
+      position = positionAt(geometry.offsets[end] + view.top - lastBottom, geometry.offsets);
     }
-    if (position.following || !position.id) return false;
-    const anchor = geometry.indexById.get(position.id);
-    if (anchor === undefined) return false;
-    // A mounted row can resize without a render. Compare against the same
-    // measurements the next commit will use, not its old estimated height.
-    const { offsets } = transcriptGeometry(messages, box.width, measured.current);
-    const next = transcriptRange(offsets, box.height, anchor, position.offset);
-    if (start === next.start && end === next.end) return false;
-    moveTo(el, position, true);
+    const advances = (position: ReadingPosition) => {
+      if (position.following || !position.id) return false;
+      const anchor = geometry.indexById.get(position.id);
+      if (anchor === undefined) return false;
+      const next = transcriptRange(offsets, box.height, anchor, position.offset);
+      return (nearStart && next.start < start) || (nearEnd && next.end > end);
+    };
+    if (!advances(position)) {
+      // A message's anchor can differ from its row wrapper, and held rows
+      // can sit outside the main window. Use the contiguous window's DOM
+      // boundary when a spacer is visible despite the first calculation.
+      if (
+        !(start > 0 && firstTop - view.top > 1) &&
+        !(end < messages.length && view.bottom - lastBottom > 1)
+      )
+        return false;
+      position = positionAt(offsets[start] + view.top - firstTop, offsets);
+      if (!advances(position)) return false;
+    }
+    moveTo(position, backfill);
     return true;
   }
+
+  useLayoutEffect(() => {
+    checkAfterResize.current = (el) => {
+      if (workspaceId) track(el, getReadingPosition(workspaceId)?.following ?? true);
+    };
+  });
 
   function tabAcrossWindow(event: KeyboardEvent<HTMLDivElement>) {
     if (
@@ -238,7 +294,7 @@ export function useTranscriptWindow({
         // straight from a partially mounted transcript into the composer.
         event.preventDefault();
         keyboard.current = { workspaceId, id, backwards };
-        setRequest({ workspaceId, id, held: heldRows(el) });
+        setRequest({ workspaceId, id });
         return;
       }
       const target = document.getElementById(id)?.closest<HTMLElement>("[data-transcript-row]");

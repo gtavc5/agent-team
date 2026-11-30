@@ -58,6 +58,10 @@ const history = (count: number, start = 0) =>
 const enter = () => userEvent.keyboard("{Enter}");
 const click = (element: Element) => page.elementLocator(element).click();
 const bottom = (scroll: HTMLElement) => expect.poll(() => scrollGap(scroll)).toBeLessThanOrEqual(1);
+async function scrollAndPaint(scroll: HTMLElement, top: number) {
+  scrollTo(scroll, top);
+  await nextPaint();
+}
 const fakeTimeouts = () => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 const advance = (ms: number) => void act(() => vi.advanceTimersByTime(ms));
 
@@ -195,8 +199,7 @@ it.each(readerViewports)(
     bounded();
 
     const anchor = "m162";
-    scrollTo(scroll, scroll.scrollTop + y(anchor) + 9);
-    await nextPaint();
+    await scrollAndPaint(scroll, scroll.scrollTop + y(anchor) + 9);
     const anchored = y(anchor);
     const steps = () => get<HTMLButtonElement>("#msg-m160 .step-header button");
     fireEvent.click(steps());
@@ -235,8 +238,7 @@ it.each(readerViewports)(
     await latest();
     fireEvent.click(get("#msg-m364 .forward-ref"));
     await expect.poll(() => steps()?.getAttribute("aria-expanded")).toBe("true");
-    scrollTo(scroll, scroll.scrollTop + y(anchor) - anchored);
-    await nextPaint();
+    await scrollAndPaint(scroll, scroll.scrollTop + y(anchor) - anchored);
     fireEvent.click(steps());
     await nextPaint();
     hold(anchor, anchored);
@@ -284,18 +286,39 @@ it.each(readerViewports)(
     expect(document.activeElement?.closest(".message")).toBe(row(previous));
     expect(row(previous)).not.toBeNull();
     bounded();
+
+    // Focus and selection can change after the last explicit window move.
+    await scrollAndPaint(scroll, scroll.scrollHeight / 2);
+    const leading = get("[data-window-first]");
+    const control = get(".btn-quote", leading);
+    const selected = get(".message-content p", leading.nextElementSibling!);
+    control.focus({ preventScroll: true });
+    selection.removeAllRanges();
+    selection.addRange(contentsRange(selected));
+    await scrollAndPaint(scroll, scroll.scrollTop + 320);
+    expect(get("[data-window-first]")).toBe(leading);
+    socketReceiver(fresh, chat.id).append(prompt(365));
+    expect(get("[data-window-first]")).not.toBe(leading);
+    expect(document.activeElement === control).toBe(true);
+    expect(selection.anchorNode === selected).toBe(true);
+    bounded();
   },
 );
 
 it.each(readerViewports)(
   "scrolls past both ends of a windowed tall reply without a jump ($width)",
   async ({ width, theme }) => {
-    const { scroll, sock, historyPage } = await boot(width, theme, [chat, other]);
+    const { scroll, sock, historyPage, append, receive } = await boot(width, theme, [chat, other]);
     scroll.style.overflowAnchor = "none";
     const tall = prompt(45, { content: "Tall reply text. ".repeat(1800) });
-    const messages = Array.from({ length: 90 }, (_, i) =>
-      i === 45 ? tall : i === 89 ? quote(i, tall.id) : prompt(i),
-    );
+    const resizingReply = prompt(76, { status: "streaming" });
+    const messages = history(90);
+    messages[45] = tall;
+    if (width === 1280) {
+      messages[76] = resizingReply;
+      messages[88] = quote(88, resizingReply.id);
+    }
+    messages[89] = quote(89, tall.id);
     historyPage(chat.id, messages, { hasMore: true });
     await bottom(scroll);
     scrollTo(scroll, 0);
@@ -315,23 +338,20 @@ it.each(readerViewports)(
     expect(bottomOffset()).toBeGreaterThan(scroll.clientHeight);
     expect(row("m46")).toBeNull();
 
+    const expectAfterTall = (offset = 60) => {
+      expect(bottomOffset()).toBeCloseTo(offset, 0);
+      expectVisibleRow(scroll, "m46");
+    };
     // Leave a sliver of the tall row visible, so the viewport top is not in the spacer.
-    scrollTo(scroll, scroll.scrollTop + bottomOffset() - 60);
-    await nextPaint();
-    expect(
-      row("m46"),
-      "the row below the tall reply must replace the bottom spacer",
-    ).not.toBeNull();
-    expectVisibleRow(scroll, "m46");
-    expect(bottomOffset()).toBeCloseTo(60, 0);
+    await scrollAndPaint(scroll, scroll.scrollTop + bottomOffset() - 60);
+    expectAfterTall();
     expect(row("m44")).toBeNull();
 
     const older = Array.from({ length: 50 }, (_, i) => prompt(i - 50));
     historyPage(chat.id, older, { before: messages[0].timestamp, hasMore: false });
     await nextPaint();
     expect(Number(get(".messages-content").dataset.loadedMessages)).toBe(140);
-    expect(bottomOffset()).toBeCloseTo(60, 0);
-    expectVisibleRow(scroll, "m46");
+    expectAfterTall();
 
     await chooseWorkspace(other.name);
     historyPage(other.id, [prompt(99)], { hasMore: false });
@@ -339,20 +359,14 @@ it.each(readerViewports)(
     historyPage(chat.id, messages, { hasMore: true });
     await page.viewport(width, 960);
     await nextPaint();
-    expect(bottomOffset()).toBeCloseTo(60, 0);
-    expectVisibleRow(scroll, "m46");
+    expectAfterTall();
     if (width === 390) {
       await page.viewport(1280, 960);
       await nextPaint();
-      expect(
-        bottomOffset(),
-        "a narrower row's saved offset must not skip past its end",
-      ).toBeCloseTo(0, 0);
-      expectVisibleRow(scroll, "m46");
+      expectAfterTall(0);
     }
 
-    scrollTo(scroll, scroll.scrollTop + rowOffset(scroll, reply()) - 100);
-    await nextPaint();
+    await scrollAndPaint(scroll, scroll.scrollTop + rowOffset(scroll, reply()) - 100);
     expect(row("m44"), "the row above the tall reply must replace the top spacer").not.toBeNull();
     expect(box(row("m44")).bottom).toBeGreaterThan(box(scroll).top);
     expect(rowOffset(scroll, reply())).toBeCloseTo(100, 0);
@@ -367,15 +381,48 @@ it.each(readerViewports)(
       expect(box("[data-window-last]").bottom).toBeGreaterThanOrEqual(box(scroll).bottom);
       expect(scroll.querySelectorAll("[data-transcript-row]").length).toBeLessThanOrEqual(45);
     };
-    scrollTo(scroll, landing);
-    await nextPaint();
+    await scrollAndPaint(scroll, landing);
     expectCovered();
     expect(500 - scroll.scrollTop).toBeLessThanOrEqual(
       box("[data-window-first]").top - box(scroll).bottom,
     );
-    scrollTo(scroll, 500);
-    await nextPaint();
+    await scrollAndPaint(scroll, 500);
     expectCovered();
+
+    if (width !== 1280) return;
+    scrollTo(scroll, scroll.scrollHeight);
+    await bottom(scroll);
+    const jump = () => fireEvent.click(get("#msg-m88 .forward-ref"));
+    jump();
+    await scrollAndPaint(scroll, scroll.scrollTop - 20);
+    scrollTo(scroll, scroll.scrollHeight);
+    await bottom(scroll);
+    const wrapper = row(resizingReply.id).closest<HTMLElement>("[data-transcript-row]")!;
+    wrapper.style.height = "2400px";
+    await nextPaint();
+    append(prompt(90));
+    expect(row("m90")).not.toBeNull();
+    await bottom(scroll);
+    expectVisibleRow(scroll, "m90");
+    expect(box("[data-window-first]").top).toBeLessThanOrEqual(box(scroll).top);
+
+    jump();
+    await nextPaint();
+    await scrollAndPaint(scroll, scroll.scrollTop + rowOffset(scroll, row(resizingReply.id)) + 20);
+    expect(row("m77")).toBeNull();
+    receive({
+      type: "message_done",
+      messageId: resizingReply.id,
+      status: "done",
+      content: resizingReply.content,
+    });
+    expect(row("m77")).toBeNull();
+    const top = scroll.scrollTop;
+    wrapper.style.height = "100px";
+    await nextPaint();
+    expectVisibleRow(scroll, "m77");
+    expectCovered();
+    expect(scroll.scrollTop).toBe(top);
   },
 );
 
@@ -386,8 +433,7 @@ it("retries the cursor for a missing reader anchor after reconnect without follo
   historyPage(chat.id, priorHistory, { hasMore: false });
   await bottom(scroll);
   const offset = () => rowOffset(scroll, row("m10"));
-  scrollTo(scroll, scroll.scrollTop + offset() + 17);
-  await nextPaint();
+  await scrollAndPaint(scroll, scroll.scrollTop + offset() + 17);
   const original = offset();
   expect(original).toBeCloseTo(-17, 0);
 

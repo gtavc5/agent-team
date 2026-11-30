@@ -24,6 +24,8 @@ it("changes both ends of the range with the viewport's position inside a tall an
     transcriptRange(offsets, 500, 50, -2020),
   );
   expect(transcriptRange(offsets, 500, 50, 500)).toEqual(transcriptRange(offsets, 500, 50));
+  const denseOffsets = Array.from({ length: 101 }, (_, i) => i * 20);
+  expect(transcriptRange(denseOffsets, 700, 50)).toEqual({ start: 86 - WINDOW_ROWS, end: 86 });
 });
 
 it("uses measured height only for the same row revision at the same width", () => {

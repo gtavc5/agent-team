@@ -1330,13 +1330,13 @@ export function App() {
     const wasFollowing = stuckToBottomRef.current;
     const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     if (distFromBottom <= 1) stuckToBottomRef.current = true;
-    else if (el.scrollTop < lastScrollTopRef.current || distFromBottom > 150) {
+    else if (moved && (el.scrollTop < lastScrollTopRef.current || distFromBottom > 150)) {
       stuckToBottomRef.current = false;
     }
     lastScrollTopRef.current = el.scrollTop;
     setFollowing(stuckToBottomRef.current);
     // Commit the visible window before reading an anchor from a spacer.
-    if (transcript.track(el, stuckToBottomRef.current)) return;
+    if (transcript.track(el, stuckToBottomRef.current, true)) return;
     if (moved || wasFollowing !== stuckToBottomRef.current) saveReadingPosition();
     onMessagesScroll();
   };
@@ -1478,7 +1478,7 @@ export function App() {
         restoreReadingPosition(el, position);
         // Replacing estimated spacers with newly measured rows can change
         // the range again. Carry the same measured anchor into that commit.
-        setTranscriptPosition(el, position);
+        setTranscriptPosition(position);
       } else {
         el.scrollTop = anchor.top + (el.scrollHeight - anchor.height);
       }
@@ -1537,7 +1537,7 @@ export function App() {
     jumpScrollTopRef.current = null;
     anchorRef.current = null;
     stuckToBottomRef.current = true;
-    setTranscriptPosition(el, { following: true });
+    setTranscriptPosition({ following: true });
     el.scrollTop = el.scrollHeight;
     lastScrollTopRef.current = el.scrollTop;
     if (activeWsId) readingPositions.current.set(activeWsId, { following: true });
@@ -1569,7 +1569,7 @@ export function App() {
       lastScrollTopRef.current = after;
       // Keep the target and its measured alignment when the next window
       // replaces the jump/prepend window. A tall target can be centered deep inside.
-      setTranscriptPosition(scroller, {
+      setTranscriptPosition({
         following: false,
         id: target.id,
         offset: target.getBoundingClientRect().top - scroller.getBoundingClientRect().top,
@@ -1605,6 +1605,13 @@ export function App() {
     syncLatestVisible,
     transcript.geometry,
   ]);
+
+  // Check the committed window after restoring the reader or focusing a jump.
+  useLayoutEffect(() => {
+    const el = messagesContainerRef.current;
+    if (el && activeWs?.messagesLoaded && readingSession.current === activeWs.id)
+      transcript.track(el, stuckToBottomRef.current);
+  });
 
   const isAnyRunning = activeWs?.agents.some(isAgentActive) ?? false;
   const hasAgents = (activeWs?.agents.length ?? 0) > 0;
