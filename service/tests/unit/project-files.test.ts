@@ -18,6 +18,7 @@ import { testDirectory } from "./helpers/temp-directory";
 let base: string;
 let root: string;
 let notes: string;
+const dirLink = process.platform === "win32" ? "junction" : "dir";
 
 function writeFixtureFile(directory: string, ref: string, content = "") {
   const file = path.join(directory, ref);
@@ -33,7 +34,7 @@ beforeAll(() => {
   writeFixtureFile(notes, "rules/cli.md", "# CLI\n");
   for (const d of ["a", "b"]) writeFixtureFile(notes, `rules/${d}/dup.md`);
   fs.writeFileSync(path.join(base, "secret.txt"), "no");
-  fs.symlinkSync(base, path.join(root, "out"));
+  fs.symlinkSync(base, path.join(root, "out"), dirLink);
 });
 
 afterAll(() => fs.rmSync(base, { recursive: true, force: true }));
@@ -56,13 +57,13 @@ describe("board paths", () => {
     expect(r("..foo")).toBe(path.join(root, "..foo"));
     // A root reached through a symlink, the path written as it really is.
     const link = path.join(base, "repo-link");
-    if (!fs.existsSync(link)) fs.symlinkSync(root, link);
+    if (!fs.existsSync(link)) fs.symlinkSync(root, link, dirLink);
     expect(resolveProjectPath(path.join(root, "src", "a.cpp"), link, notes)).toBe(
       path.join(root, "src", "a.cpp"),
     );
     // A link to nowhere may come to point anywhere.
     const dangling = path.join(root, "dangling");
-    if (!fs.existsSync(dangling)) fs.symlinkSync(path.join(base, "nowhere"), dangling);
+    if (!fs.existsSync(dangling)) fs.symlinkSync(path.join(base, "nowhere"), dangling, dirLink);
     expect(r("dangling/x.cpp")).toBeNull();
     // ./notes/ is the repository's own notes folder.
     expect(r("./notes/a.md")).toBe(path.join(root, "notes", "a.md"));

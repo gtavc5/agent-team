@@ -86,6 +86,7 @@ export function spawnAppServer(opts: {
   const child = spawn(codexBinary(), ["app-server", ...(opts.args ?? [])], {
     cwd: opts.cwd,
     env: opts.env ?? process.env,
+    windowsHide: true,
     stdio: ["pipe", "pipe", "pipe"],
   });
   const listeners: Array<(m: RpcMessage) => void> = [];

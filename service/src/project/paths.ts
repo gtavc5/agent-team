@@ -96,7 +96,13 @@ function repoFiles(root: string): Promise<string[]> {
       execFile(
         "git",
         ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-        { cwd: root, encoding: "utf-8", timeout: 5000, maxBuffer: 64 * 1024 * 1024 },
+        {
+          cwd: root,
+          encoding: "utf-8",
+          timeout: 5000,
+          maxBuffer: 64 * 1024 * 1024,
+          windowsHide: true,
+        },
         (err, stdout) => resolve(err ? [] : stdout.split("\0").filter(Boolean)),
       );
     } catch {

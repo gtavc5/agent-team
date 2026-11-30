@@ -1255,7 +1255,7 @@ export class Server {
           await execFileAsync(
             "curl",
             ["-sfL", "--connect-timeout", "10", "--max-time", "30", "-o", temporary, url],
-            { timeout: 35000 },
+            { timeout: 35000, windowsHide: true },
           );
           fs.renameSync(temporary, img.path);
           console.log(`[fetchRemoteImages] ${url} → ${img.path}`);
@@ -1314,7 +1314,11 @@ export class Server {
     this.persistAll();
     this.broadcastError("Server is restarting...");
     await this.close();
-    const child = spawn(command[0], command.slice(1), { detached: true, stdio: "ignore" });
+    const child = spawn(command[0], command.slice(1), {
+      detached: true,
+      windowsHide: true,
+      stdio: "ignore",
+    });
     child.unref();
     console.log("[restart] Restart command launched after server shutdown...");
     setTimeout(() => process.exit(0), 500);

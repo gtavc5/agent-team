@@ -15,6 +15,11 @@ import { LfJsonLineDecoder, MAX_FRAME_BYTES, PiRpcClient } from "../../src/sessi
 import { createPiWireTransport } from "./helpers/pi-wire-harness";
 import { testDirectory } from "./helpers/temp-directory";
 
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return { ...actual, spawn: vi.fn(actual.spawn) };
+});
+
 function recordingClient() {
   const writes: Buffer[] = [];
   const { stdin, stdout, emit } = createPiWireTransport({
@@ -149,18 +154,21 @@ describe("Pi RPC process-tree shutdown", () => {
       parent,
       `const child=require("node:child_process").fork(${JSON.stringify(worker)},[],{stdio:["ignore","ignore","ignore","ipc"]});child.on("message",port=>console.log(JSON.stringify({type:"ready",port})));process.on('SIGTERM',()=>{});process.stdin.resume();setInterval(()=>{},1000);`,
     );
-    const proc = spawn(process.execPath, [parent], {
-      detached: true,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    const client = new PiRpcClient({ child: proc, stdin: proc.stdin, stdout: proc.stdout });
+    const client = PiRpcClient.spawn({ binary: process.execPath, args: [parent] });
     try {
       const [ready] = (await once(client, "event", { signal: AbortSignal.timeout(5000) })) as [
         { port: number },
       ];
+      expect(spawn).toHaveBeenCalledWith(
+        process.execPath,
+        [parent],
+        expect.objectContaining({ detached: process.platform !== "win32", windowsHide: true }),
+      );
       expect(ready.port).toBeGreaterThan(0);
       await client.shutdown(1800);
-      expect(proc.exitCode ?? proc.signalCode).not.toBeNull();
+      expect(spawn).not.toHaveReturnedWith(
+        expect.objectContaining({ exitCode: null, signalCode: null }),
+      );
       await vi.waitFor(
         async () => {
           const probe = createServer();

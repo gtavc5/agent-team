@@ -133,7 +133,7 @@ describe("SystemMonitor memory sampling", () => {
     expect(runVmStat).toHaveBeenCalledWith(
       "/usr/bin/vm_stat",
       [],
-      { encoding: "utf8", signal, killSignal: "SIGKILL", maxBuffer: 16 * 1024 },
+      { encoding: "utf8", signal, killSignal: "SIGKILL", maxBuffer: 16 * 1024, windowsHide: true },
       expect.any(Function),
     );
     runVmStat.mock.calls[0]?.[3]?.(null, vmStat, "");
