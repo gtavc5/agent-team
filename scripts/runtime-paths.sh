@@ -1,4 +1,4 @@
-# Shared Bash executable discovery and per-instance pins. Never source a pin file.
+# Shared Bash executable discovery and per-instance pins. Never source config.toml.
 
 runtime_init_path() {
   runtime_checkout_dir=$(CDPATH= cd -P -- "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
@@ -154,27 +154,61 @@ runtime_require_pi() {
 }
 
 runtime_load_pins() {
-  local file="$1/.yaat-runtime-paths" node_bin npm_bin pi_bin extra
+  local file="$1/config.toml" values node_bin npm_bin pi_bin
   unset YAAT_RUNTIME_PINS
-  if [[ $file != /* ]]; then file="$PWD/$file"; fi
   if [[ ! -e $file && ! -L $file ]]; then return 0; fi
-  if [[ -f $file && -r $file ]] && {
-    IFS= read -r node_bin && IFS= read -r npm_bin && IFS= read -r pi_bin &&
-      ! IFS= read -r extra && [[ -z $extra ]];
-  } < "$file" &&
-    runtime_path_valid "$node_bin" && runtime_path_valid "$npm_bin" && runtime_path_valid "$pi_bin"; then
-    export YAAT_RUNTIME_PINS="$file"
-    export YAAT_NODE_BIN="$node_bin" YAAT_NPM_BIN="$npm_bin" YAAT_PI_BIN="$pi_bin"
-  else
-    printf 'error: invalid runtime pins in %s; re-run scripts/yaat-service.sh install to re-pin.\n' "$file" >&2
-    return 1
+  if [[ -f $file && -r $file ]] &&
+    values=$(LC_ALL=C awk -f "$runtime_checkout_dir/scripts/runtime-pins.awk" "$file"); then
+    if [[ -z $values ]]; then return 0; fi
+    if {
+      IFS= read -r node_bin && IFS= read -r npm_bin && IFS= read -r pi_bin
+    } <<< "$values" &&
+      runtime_path_valid "$node_bin" && runtime_path_valid "$npm_bin" && runtime_path_valid "$pi_bin"; then
+      export YAAT_RUNTIME_PINS="$file"
+      export YAAT_NODE_BIN="$node_bin" YAAT_NPM_BIN="$npm_bin" YAAT_PI_BIN="$pi_bin"
+      return 0
+    fi
   fi
+  printf 'error: invalid runtime pins in %s; use node, npm and pi absolute paths in [runtime], or re-run scripts/yaat-service.sh install to re-pin.\n' "$file" >&2
+  return 1
 }
 
 runtime_write_pins() (
-  local file="$1/.yaat-runtime-paths" tmp
-  [[ ! -d $file ]] || { printf 'error: runtime pin path is a directory: %s\n' "$file" >&2; return 1; }
+  local file="$1/config.toml" tmp
+  [[ -f $file && ! -L $file ]] || return 1
+  umask 077
   tmp=$(mktemp "$file.XXXXXX") || return 1
   trap 'rm -f -- "$tmp"' EXIT
-  printf '%s\n' "$YAAT_NODE_BIN" "$YAAT_NPM_BIN" "$YAAT_PI_BIN" > "$tmp" && mv -f -- "$tmp" "$file"
+  if ! LC_ALL=C awk -v write=1 -f "$runtime_checkout_dir/scripts/runtime-pins.awk" "$file" > "$tmp"; then
+    printf 'error: could not update [runtime] in %s; use an explicit [runtime] table with node, npm and pi keys.\n' "$file" >&2
+    return 1
+  fi
+  chmod 600 "$tmp" && mv -f -- "$tmp" "$file"
+)
+
+runtime_require_migrated() {
+  local base="${1%/}" repo="$2" root legacy
+  local roots=("$base") artifacts=(.agent-team .yaat-runtime-paths usage-pricing.json pi-agent-home pi-sessions
+    telemetry.db telemetry.db-wal telemetry.db-shm telemetry.db-journal
+    push-vapid.json push-subscriptions.json uploads deploy-control)
+  local checkout_legacy=("$repo/.agent-team/releases" "$repo/.agent-team/deploy.lock")
+  # Compare the existing parents by inode: the instance itself need not exist yet.
+  if [[ ${base##*/} = .yaat && $(dirname -- "$base") -ef $repo ]]; then
+    roots+=("$repo")
+    checkout_legacy+=("$repo/config.toml")
+  fi
+  for root in "${roots[@]}"; do
+    for legacy in "${artifacts[@]}"; do checkout_legacy+=("$root/$legacy"); done
+  done
+  for legacy in "${checkout_legacy[@]}"; do
+    if [[ -e $legacy || -L $legacy ]]; then
+      printf 'error: legacy YAAT data at %s; stop YAAT, inspect with migrate-layout --check, then run ./scripts/yaat-service.sh migrate-layout --apply --base-dir %q --repo-dir %q.\n' "$legacy" "$base" "$repo" >&2
+      return 1
+    fi
+  done
+}
+
+runtime_private_dir() (
+  umask 077
+  [[ ! -L $1 ]] && mkdir -p -- "$1" && chmod -- 700 "$1"
 )

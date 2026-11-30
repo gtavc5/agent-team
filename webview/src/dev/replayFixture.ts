@@ -65,12 +65,7 @@ Horizontal rule above. 中文渲染测试：多智能体编排面板。`;
 function textDeltas(messageId: string, text: string, chunk = 24): Frame[] {
   const frames: Frame[] = [];
   for (let i = 0; i < text.length; i += chunk) {
-    frames.push({
-      type: "stream_event",
-      workspaceId: DEMO_WS_ID,
-      messageId,
-      event: { kind: "text_delta", content: text.slice(i, i + chunk) },
-    });
+    frames.push(ev(messageId, { kind: "text_delta", content: text.slice(i, i + chunk) }));
   }
   return frames;
 }
@@ -91,530 +86,390 @@ function subagentInner(
   });
 }
 
+function newMessage(message: Record<string, unknown>): Frame {
+  return { type: "new_message", workspaceId: DEMO_WS_ID, message };
+}
+
+function userMessage(
+  id: string,
+  content: string,
+  timestamp: number,
+  extra?: Record<string, unknown>,
+): Frame {
+  return newMessage({
+    id,
+    kind: "user",
+    agentId: null,
+    content,
+    timestamp,
+    status: "done",
+    ...extra,
+  });
+}
+
+function agentMessage(id: string, timestamp: number, extra?: Record<string, unknown>): Frame {
+  return newMessage({
+    id,
+    kind: "agent",
+    agentId: AGENT.id,
+    content: "",
+    timestamp,
+    status: "streaming",
+    events: [],
+    ...extra,
+  });
+}
+
+function messageDone(
+  messageId: string,
+  content: string,
+  status = "done",
+  extra?: Record<string, unknown>,
+): Frame {
+  return { type: "message_done", workspaceId: DEMO_WS_ID, messageId, status, content, ...extra };
+}
+
+function activity(message: string | null): Frame {
+  return { type: "agent_activity", workspaceId: DEMO_WS_ID, agentId: AGENT.id, activity: message };
+}
+
+function runStart(taskId: string, description: string, agentType: string, prompt?: string) {
+  return {
+    taskId,
+    description,
+    agentType,
+    ...(prompt !== undefined && { prompt }),
+    status: "running",
+    events: [],
+  };
+}
+
+function runDone(
+  taskId: string,
+  status: SubAgentInfo["status"],
+  summary: string,
+  usage?: SubAgentInfo["usage"],
+) {
+  return {
+    kind: "subagent_done",
+    content: "",
+    subagent: { taskId, description: "", status, summary, ...(usage && { usage }) },
+  };
+}
+
 export function buildFrames(): Frame[] {
   const frames: Frame[] = [];
   const now = Date.now();
 
-  frames.push({ type: "workspace_deleted", workspaceId: DEMO_WS_ID });
-  frames.push({
-    type: "workspace_created",
-    workspace: {
-      id: DEMO_WS_ID,
-      name: "🎬 Replay Demo",
-      project: "replay-demo",
-      hostId: "local",
-      cwd: "/demo",
-      git: { branch: "demo/render-review", dirty: 0, ahead: 0, behind: 0 },
-      pr: null,
-      agents: [AGENT],
-      messages: [],
-      createdAt: now,
-      messagesLoaded: true,
-    },
+  const resetWorkspace = (id: string, name: string, extra: Record<string, unknown>) =>
+    frames.push(
+      { type: "workspace_deleted", workspaceId: id },
+      {
+        type: "workspace_created",
+        workspace: {
+          id,
+          name,
+          project: "replay-demo",
+          hostId: "local",
+          cwd: "/demo",
+          pr: null,
+          agents: [],
+          messages: [],
+          messagesLoaded: true,
+          ...extra,
+        },
+      },
+    );
+  resetWorkspace(DEMO_WS_ID, "🎬 Replay Demo", {
+    git: { branch: "demo/render-review", dirty: 0, ahead: 0, behind: 0 },
+    agents: [AGENT],
+    createdAt: now,
+  });
+  // An archived sibling exercises the sidebar's Archived section.
+  resetWorkspace(`${DEMO_WS_ID}-archived`, "old-experiment", {
+    git: null,
+    createdAt: now - 40 * 86_400_000,
+    lastMessageAt: now - 30 * 86_400_000,
+    archivedAt: now - 16 * 86_400_000,
   });
 
-  // An archived sibling so the sidebar's Archived section shows up too.
-  frames.push({ type: "workspace_deleted", workspaceId: `${DEMO_WS_ID}-archived` });
-  frames.push({
-    type: "workspace_created",
-    workspace: {
-      id: `${DEMO_WS_ID}-archived`,
-      name: "old-experiment",
-      project: "replay-demo",
-      hostId: "local",
-      cwd: "/demo",
-      git: null,
-      pr: null,
-      agents: [],
-      messages: [],
-      createdAt: now - 40 * 86_400_000,
-      lastMessageAt: now - 30 * 86_400_000,
-      archivedAt: now - 16 * 86_400_000,
-      messagesLoaded: true,
-    },
-  });
-
-  // ---- System + user messages -------------------------------------------
-  frames.push({
-    type: "new_message",
-    workspaceId: DEMO_WS_ID,
-    message: {
+  frames.push(
+    newMessage({
       id: "demo-sys-1",
       kind: "system",
       agentId: null,
       content: `🎬 **${AGENT.name}** joined the team`,
       timestamp: now,
       status: "done",
-    },
-  });
-  frames.push({
-    type: "new_message",
-    workspaceId: DEMO_WS_ID,
-    message: {
-      id: "demo-user-1",
-      kind: "user",
-      agentId: null,
-      content: "@Demo 帮我全面检查一下这个仓库，需要的话开几个 subagent 并行搜索。",
-      timestamp: now,
-      status: "done",
-    },
-  });
+    }),
+    userMessage(
+      "demo-user-1",
+      "@Demo 帮我全面检查一下这个仓库，需要的话开几个 subagent 并行搜索。",
+      now,
+    ),
+  );
 
   // ---- Message 1: interleaved text/tools/subagents ----------------------
   const M1 = "demo-msg-1";
+  const event = (kind: string, content: string, fields?: Record<string, unknown>) => ({
+    kind,
+    content,
+    ...fields,
+  });
+  const emit = (kind: string, content: string, fields?: Record<string, unknown>) =>
+    ev(M1, event(kind, content, fields));
+  const inner = (taskId: string, ...events: Record<string, unknown>[]) =>
+    events.map((item) => subagentInner(M1, taskId, item));
+  const progress = (
+    taskId: string,
+    description: string,
+    lastTool: string,
+    content = "",
+    usage?: SubAgentInfo["usage"],
+  ) =>
+    event("subagent_progress", content, {
+      subagent: { taskId, description, status: "running", lastTool, ...(usage && { usage }) },
+    });
+  const finish = (...args: Parameters<typeof runDone>) => ev(M1, runDone(...args));
   const m1p1 = "I'll inspect the repo first, then fan out subagents for the heavy searching.\n\n";
   const m1p2 =
     "\n\nThe `Edit` above fixed a typo. Now let me delegate the broad searches — watch the five subagent states below (running / completed / failed / stopped / nested).\n\n";
   const m1p3 =
     "\n\nAll subagents have reported back. Summary:\n\n- `session.ts` translates SDK messages\n- `task.ts` aggregates them per message\n- rendering is verified by this very replay\n";
 
-  frames.push({
-    type: "new_message",
-    workspaceId: DEMO_WS_ID,
-    message: {
-      id: M1,
-      kind: "agent",
-      agentId: AGENT.id,
-      content: "",
-      timestamp: now,
-      status: "streaming",
-      events: [],
-      effort: "xhigh",
-    },
-  });
-
   frames.push(
-    ev(M1, {
-      kind: "thinking",
-      content:
-        "The user wants a full review. Plan: read entry points, fix the typo I spotted, then spawn parallel subagents for search coverage.",
-      contentOffset: 0,
-    }),
+    agentMessage(M1, now, { effort: "xhigh" }),
+    emit(
+      "thinking",
+      "The user wants a full review. Plan: read entry points, fix the typo I spotted, then spawn parallel subagents for search coverage.",
+      { contentOffset: 0 },
+    ),
   );
   frames.push(...textDeltas(M1, m1p1));
 
   const off1 = m1p1.length;
+  const toolUse = (
+    toolUseId: string,
+    content: string,
+    contentOffset: number,
+    toolInput?: StreamEvent["toolInput"],
+  ) =>
+    ev(M1, {
+      kind: "tool_use",
+      content,
+      toolUseId,
+      ...(toolInput && { toolInput }),
+      contentOffset,
+    });
+  const toolResult = (toolUseId: string, content: string, isMarkdown?: true) =>
+    ev(M1, { kind: "tool_result", content, toolUseId, ...(isMarkdown && { isMarkdown }) });
   frames.push(
-    ev(M1, {
-      kind: "tool_use",
-      content: "**Read** `service/src/index.ts`",
-      toolUseId: "t-read",
-      contentOffset: off1,
+    toolUse("t-read", "**Read** `service/src/index.ts`", off1),
+    toolResult("t-read", "export class Server {\n  private workspaces = new Map()\n  ...\n}"),
+    toolUse("t-edit", "**Edit** `service/src/task.ts`", off1, {
+      tool: "Edit",
+      file_path: "service/src/task.ts",
+      old_string: "recieve",
+      new_string: "receive",
     }),
-    ev(M1, {
-      kind: "tool_result",
-      content: "export class Server {\n  private workspaces = new Map()\n  ...\n}",
-      toolUseId: "t-read",
-    }),
-    ev(M1, {
-      kind: "tool_use",
-      content: "**Edit** `service/src/task.ts`",
-      toolUseId: "t-edit",
-      toolInput: {
-        tool: "Edit",
-        file_path: "service/src/task.ts",
-        old_string: "recieve",
-        new_string: "receive",
-      },
-      contentOffset: off1,
-    }),
-    ev(M1, {
-      kind: "tool_result",
-      content: "The file has been updated successfully.",
-      toolUseId: "t-edit",
-    }),
-    ev(M1, {
-      kind: "tool_use",
-      content: "**Bash** `find src -type f | xargs ls -la` (long output)",
-      toolUseId: "t-bash",
-      contentOffset: off1,
-    }),
-    ev(M1, { kind: "tool_result", content: LONG_OUTPUT, toolUseId: "t-bash" }),
+    toolResult("t-edit", "The file has been updated successfully."),
+    toolUse("t-bash", "**Bash** `find src -type f | xargs ls -la` (long output)", off1),
+    toolResult("t-bash", LONG_OUTPUT),
   );
 
   frames.push(...textDeltas(M1, m1p2));
   const off2 = off1 + m1p2.length;
+  const beginRun = (
+    toolUseId: string,
+    taskId: string,
+    description: string,
+    agentType: string,
+    prompt?: string,
+  ) =>
+    ev(M1, {
+      kind: "subagent_start",
+      content: description,
+      toolUseId,
+      contentOffset: off2,
+      subagent: runStart(taskId, description, agentType, prompt),
+    });
 
   // Subagent #1: completes normally, with inner tool pairing + markdown summary.
   frames.push(
-    ev(M1, {
-      kind: "subagent_start",
-      content: "Search the syntax module",
-      toolUseId: "t-sa1",
-      contentOffset: off2,
-      subagent: {
-        taskId: "demo-sa-ok",
-        description: "Search the syntax module",
-        agentType: "Explore",
-        prompt:
-          "Read **src/syntax/** and report:\n1. module inventory\n2. mutation entry points\n\nCite `file:line`.",
-        status: "running",
-        events: [],
-      },
-    }),
-    subagentInner(M1, "demo-sa-ok", {
-      kind: "thinking",
-      content: "Starting with the dependency graph.",
-    }),
-    subagentInner(M1, "demo-sa-ok", {
-      kind: "tool_use",
-      content: "**Grep** `addEdge` in src/syntax/",
-      toolUseId: "sa1-t1",
-    }),
-    subagentInner(M1, "demo-sa-ok", {
-      kind: "tool_result",
-      content: "dependency_graph.cpp:88\nscanner.cpp:142",
-      toolUseId: "sa1-t1",
-    }),
-    subagentInner(M1, "demo-sa-ok", {
-      kind: "text",
-      content: "Found 2 mutation sites, verifying callers now.",
-    }),
-    ev(M1, {
-      kind: "subagent_progress",
-      content: "reading dependency_graph.cpp",
-      subagent: {
-        taskId: "demo-sa-ok",
-        description: "Search the syntax module",
-        status: "running",
-        lastTool: "Read",
-        usage: { totalTokens: 8200, toolUses: 4, durationMs: 12000 },
-      },
-    }),
-    ev(M1, {
-      kind: "subagent_done",
-      content: "",
-      subagent: {
-        taskId: "demo-sa-ok",
-        description: "",
-        status: "completed",
-        summary:
-          "### Syntax module report\n\n- `dependency_graph.cpp:88` — forward edges built here\n- reverse edges are **batch-rebuilt**, not incremental\n\n| entry point | caller |\n|---|---|\n| addEdge | scanner.cpp:142 |",
-        usage: { totalTokens: 15400, toolUses: 7, durationMs: 21000 },
-      },
-    }),
+    beginRun(
+      "t-sa1",
+      "demo-sa-ok",
+      "Search the syntax module",
+      "Explore",
+      "Read **src/syntax/** and report:\n1. module inventory\n2. mutation entry points\n\nCite `file:line`.",
+    ),
+    ...inner(
+      "demo-sa-ok",
+      event("thinking", "Starting with the dependency graph."),
+      event("tool_use", "**Grep** `addEdge` in src/syntax/", { toolUseId: "sa1-t1" }),
+      event("tool_result", "dependency_graph.cpp:88\nscanner.cpp:142", { toolUseId: "sa1-t1" }),
+      event("text", "Found 2 mutation sites, verifying callers now."),
+    ),
+    ev(
+      M1,
+      progress("demo-sa-ok", "Search the syntax module", "Read", "reading dependency_graph.cpp", {
+        totalTokens: 8200,
+        toolUses: 4,
+        durationMs: 12000,
+      }),
+    ),
+    finish(
+      "demo-sa-ok",
+      "completed",
+      "### Syntax module report\n\n- `dependency_graph.cpp:88` — forward edges built here\n- reverse edges are **batch-rebuilt**, not incremental\n\n| entry point | caller |\n|---|---|\n| addEdge | scanner.cpp:142 |",
+      { totalTokens: 15400, toolUses: 7, durationMs: 21000 },
+    ),
   );
 
   // Subagent #2: parent with a NESTED subagent inside.
   frames.push(
-    ev(M1, {
-      kind: "subagent_start",
-      content: "Deep audit with a helper agent",
-      toolUseId: "t-sa2",
-      contentOffset: off2,
-      subagent: {
-        taskId: "demo-sa-parent",
-        description: "Deep audit with a helper agent",
-        agentType: "general-purpose",
-        prompt: "Audit the index module. Spawn an Explore helper if the surface is too large.",
-        status: "running",
-        events: [],
-      },
-    }),
-    subagentInner(M1, "demo-sa-parent", {
-      kind: "tool_use",
-      content: "**Read** `src/index/merged_index.cpp`",
-      toolUseId: "sa2-t1",
-    }),
-    subagentInner(M1, "demo-sa-parent", {
-      kind: "tool_result",
-      content: "bool need_update() { return impl != nullptr; }",
-      toolUseId: "sa2-t1",
-    }),
-    subagentInner(M1, "demo-sa-parent", {
-      kind: "subagent_start",
-      content: "",
-      subagent: {
-        taskId: "demo-sa-nested",
-        description: "helper: map include_graph",
-        agentType: "Explore",
-        status: "running",
-        events: [],
-      },
-    }),
-    subagentInner(M1, "demo-sa-parent", {
-      kind: "subagent_progress",
-      content: "",
-      subagent: {
-        taskId: "demo-sa-nested",
-        description: "helper: map include_graph",
-        status: "running",
-        lastTool: "Grep",
-      },
-    }),
-    subagentInner(M1, "demo-sa-parent", {
-      kind: "subagent_done",
-      content: "",
-      subagent: {
-        taskId: "demo-sa-nested",
-        description: "",
-        status: "completed",
-        summary: "include_graph maps fid → path_id; PCH files are absent from files().",
-        usage: { totalTokens: 4100, toolUses: 3, durationMs: 8000 },
-      },
-    }),
-    subagentInner(M1, "demo-sa-parent", {
-      kind: "text",
-      content: "Helper confirmed the include_graph gap; folding into my report.",
-    }),
-    ev(M1, {
-      kind: "subagent_done",
-      content: "",
-      subagent: {
-        taskId: "demo-sa-parent",
-        description: "",
-        status: "completed",
-        summary: "Audit done. One nested helper used — its block should render *inside* this one.",
-        usage: { totalTokens: 22000, toolUses: 9, durationMs: 30000 },
-      },
-    }),
+    beginRun(
+      "t-sa2",
+      "demo-sa-parent",
+      "Deep audit with a helper agent",
+      "general-purpose",
+      "Audit the index module. Spawn an Explore helper if the surface is too large.",
+    ),
+    ...inner(
+      "demo-sa-parent",
+      event("tool_use", "**Read** `src/index/merged_index.cpp`", { toolUseId: "sa2-t1" }),
+      event("tool_result", "bool need_update() { return impl != nullptr; }", {
+        toolUseId: "sa2-t1",
+      }),
+      event("subagent_start", "", {
+        subagent: runStart("demo-sa-nested", "helper: map include_graph", "Explore"),
+      }),
+      progress("demo-sa-nested", "helper: map include_graph", "Grep"),
+      runDone(
+        "demo-sa-nested",
+        "completed",
+        "include_graph maps fid → path_id; PCH files are absent from files().",
+        { totalTokens: 4100, toolUses: 3, durationMs: 8000 },
+      ),
+      event("text", "Helper confirmed the include_graph gap; folding into my report."),
+    ),
+    finish(
+      "demo-sa-parent",
+      "completed",
+      "Audit done. One nested helper used — its block should render *inside* this one.",
+      { totalTokens: 22000, toolUses: 9, durationMs: 30000 },
+    ),
   );
 
   // Subagent #3: fails.
   frames.push(
-    ev(M1, {
-      kind: "subagent_start",
-      content: "Run the flaky benchmark",
-      toolUseId: "t-sa3",
-      contentOffset: off2,
-      subagent: {
-        taskId: "demo-sa-fail",
-        description: "Run the flaky benchmark",
-        agentType: "claude",
-        status: "running",
-        events: [],
-      },
-    }),
-    subagentInner(M1, "demo-sa-fail", {
-      kind: "tool_use",
-      content: "**Bash** `./bench --strict`",
-      toolUseId: "sa3-t1",
-    }),
-    subagentInner(M1, "demo-sa-fail", {
-      kind: "tool_result",
-      content: "Segmentation fault (core dumped)",
-      toolUseId: "sa3-t1",
-    }),
-    ev(M1, {
-      kind: "subagent_done",
-      content: "",
-      subagent: {
-        taskId: "demo-sa-fail",
-        description: "",
-        status: "failed",
-        summary: "Benchmark crashed with SIGSEGV — needs a debug build to diagnose.",
-        usage: { totalTokens: 3000, toolUses: 1, durationMs: 5000 },
-      },
-    }),
+    beginRun("t-sa3", "demo-sa-fail", "Run the flaky benchmark", "claude"),
+    ...inner(
+      "demo-sa-fail",
+      event("tool_use", "**Bash** `./bench --strict`", { toolUseId: "sa3-t1" }),
+      event("tool_result", "Segmentation fault (core dumped)", { toolUseId: "sa3-t1" }),
+    ),
+    finish(
+      "demo-sa-fail",
+      "failed",
+      "Benchmark crashed with SIGSEGV — needs a debug build to diagnose.",
+      { totalTokens: 3000, toolUses: 1, durationMs: 5000 },
+    ),
   );
 
   // Subagent #4: stopped by the user (what the Cancel button produces).
   frames.push(
-    ev(M1, {
-      kind: "subagent_start",
-      content: "Exhaustive license scan",
-      toolUseId: "t-sa4",
-      contentOffset: off2,
-      subagent: {
-        taskId: "demo-sa-stop",
-        description: "Exhaustive license scan",
-        agentType: "Explore",
-        status: "running",
-        events: [],
-      },
-    }),
-    ev(M1, {
-      kind: "subagent_done",
-      content: "",
-      subagent: {
-        taskId: "demo-sa-stop",
-        description: "",
-        status: "stopped",
-        summary: "Stopped by user before completion.",
-        usage: { totalTokens: 900, toolUses: 1, durationMs: 2000 },
-      },
+    beginRun("t-sa4", "demo-sa-stop", "Exhaustive license scan", "Explore"),
+    finish("demo-sa-stop", "stopped", "Stopped by user before completion.", {
+      totalTokens: 900,
+      toolUses: 1,
+      durationMs: 2000,
     }),
   );
 
   // Subagent #5: still running at the end (shows spinner + Cancel button).
   frames.push(
-    ev(M1, {
-      kind: "subagent_start",
-      content: "Watch CI for regressions",
-      toolUseId: "t-sa5",
-      contentOffset: off2,
-      subagent: {
-        taskId: "demo-sa-run",
-        description: "Watch CI for regressions",
-        agentType: "general-purpose",
-        prompt: "Poll CI until the pipeline settles.",
-        status: "running",
-        events: [],
-      },
-    }),
-    subagentInner(M1, "demo-sa-run", {
-      kind: "tool_use",
-      content: "**Bash** `gh run watch`",
-      toolUseId: "sa5-t1",
-    }),
-    ev(M1, {
-      kind: "subagent_progress",
-      content: "watching CI",
-      subagent: {
-        taskId: "demo-sa-run",
-        description: "Watch CI for regressions",
-        status: "running",
-        lastTool: "Bash",
-        usage: { totalTokens: 1200, toolUses: 1, durationMs: 9000 },
-      },
-    }),
+    beginRun(
+      "t-sa5",
+      "demo-sa-run",
+      "Watch CI for regressions",
+      "general-purpose",
+      "Poll CI until the pipeline settles.",
+    ),
+    ...inner("demo-sa-run", event("tool_use", "**Bash** `gh run watch`", { toolUseId: "sa5-t1" })),
+    ev(
+      M1,
+      progress("demo-sa-run", "Watch CI for regressions", "Bash", "watching CI", {
+        totalTokens: 1200,
+        toolUses: 1,
+        durationMs: 9000,
+      }),
+    ),
   );
 
   // Markdown-rendered Task tool_result + error + compact events.
   frames.push(
-    ev(M1, {
-      kind: "tool_use",
-      content: "**Agent** consolidated report",
-      toolUseId: "t-agent",
-      contentOffset: off2,
-    }),
-    ev(M1, {
-      kind: "tool_result",
-      content:
-        "## Consolidated findings\n\n1. reverse edges rebuilt in bulk\n2. `need_update()` conflates dirty & loaded\n\n**Verdict:** ship it.",
-      toolUseId: "t-agent",
-      isMarkdown: true,
-    }),
-    ev(M1, {
-      kind: "error",
-      content:
-        "[Claude error] transient 529 — retried automatically (rendering check for error events)",
-    }),
-    ev(M1, { kind: "compact", content: "Context compacted (auto): 145000 → 60000 tokens, 8.2s" }),
-    ev(M1, {
-      kind: "notice",
+    toolUse("t-agent", "**Agent** consolidated report", off2),
+    toolResult(
+      "t-agent",
+      "## Consolidated findings\n\n1. reverse edges rebuilt in bulk\n2. `need_update()` conflates dirty & loaded\n\n**Verdict:** ship it.",
+      true,
+    ),
+    emit(
+      "error",
+      "[Claude error] transient 529 — retried automatically (rendering check for error events)",
+    ),
+    emit("compact", "Context compacted (auto): 145000 → 60000 tokens, 8.2s"),
+    emit("notice", "Permission denied for Bash (rule): `rm -rf` is blocked by settings", {
       level: "warning",
-      content: "Permission denied for Bash (rule): `rm -rf` is blocked by settings",
     }),
-    ev(M1, {
-      kind: "tool_use",
-      toolName: "ScheduleWakeup",
-      toolUseId: "t-wake",
-      content: "**ScheduleWakeup** in 8m — watching CI\n\n> check the CI run and fix anything red",
-    }),
-    ev(M1, { kind: "notice", level: "wakeup", content: "check the CI run and fix anything red" }),
-    ev(M1, {
-      kind: "retry",
-      level: "warning",
-      content: "API retry 1/10 in 2s — HTTP 529 (overloaded)",
-    }),
-    ev(M1, {
-      kind: "retry",
-      level: "warning",
-      content: "API retry 2/10 in 5s — HTTP 529 (overloaded)",
-    }),
-    ev(M1, {
-      kind: "notice",
+    emit(
+      "tool_use",
+      "**ScheduleWakeup** in 8m — watching CI\n\n> check the CI run and fix anything red",
+      { toolName: "ScheduleWakeup", toolUseId: "t-wake" },
+    ),
+    emit("notice", "check the CI run and fix anything red", { level: "wakeup" }),
+    emit("retry", "API retry 1/10 in 2s — HTTP 529 (overloaded)", { level: "warning" }),
+    emit("retry", "API retry 2/10 in 5s — HTTP 529 (overloaded)", { level: "warning" }),
+    emit("notice", "**Plan**\n- [x] read entry points\n- [ ] fan out subagents\n- [ ] summarize", {
       level: "info",
-      content: "**Plan**\n- [x] read entry points\n- [ ] fan out subagents\n- [ ] summarize",
     }),
   );
-  frames.push({
-    type: "agent_activity",
-    workspaceId: DEMO_WS_ID,
-    agentId: AGENT.id,
-    activity: "Bash · 42s",
-  });
-
-  frames.push(...textDeltas(M1, m1p3));
-  frames.push({
-    type: "agent_activity",
-    workspaceId: DEMO_WS_ID,
-    agentId: AGENT.id,
-    activity: null,
-  });
-  frames.push({
-    type: "message_done",
-    workspaceId: DEMO_WS_ID,
-    messageId: M1,
-    status: "done",
-    content: m1p1 + m1p2 + m1p3,
-    context: { tokens: 152_000, window: 200_000 },
-  });
+  frames.push(
+    activity("Bash · 42s"),
+    ...textDeltas(M1, m1p3),
+    activity(null),
+    messageDone(M1, m1p1 + m1p2 + m1p3, "done", {
+      context: { tokens: 152_000, window: 200_000 },
+    }),
+  );
 
   // ---- Message 2: quoted user message + markdown torture reply ----------
-  frames.push({
-    type: "new_message",
-    workspaceId: DEMO_WS_ID,
-    message: {
-      id: "demo-user-2",
-      kind: "user",
-      agentId: null,
-      content: "整理成一份格式丰富的报告让我检查 markdown 渲染。",
-      timestamp: now + 60_000,
-      status: "done",
+  const M2 = "demo-msg-2";
+  frames.push(
+    userMessage("demo-user-2", "整理成一份格式丰富的报告让我检查 markdown 渲染。", now + 60_000, {
       forwardRef: {
         messageId: M1,
         fromAgent: "Demo",
         fromAvatar: "🎬",
         preview: "All subagents have reported back. Summary: session.ts translates SDK messages...",
       },
-    },
-  });
-
-  const M2 = "demo-msg-2";
-  frames.push({
-    type: "new_message",
-    workspaceId: DEMO_WS_ID,
-    message: {
-      id: M2,
-      kind: "agent",
-      agentId: AGENT.id,
-      content: "",
-      timestamp: now + 61_000,
-      status: "streaming",
-      events: [],
-    },
-  });
-  frames.push(...textDeltas(M2, MD_TORTURE, 48));
-  frames.push({
-    type: "message_done",
-    workspaceId: DEMO_WS_ID,
-    messageId: M2,
-    status: "done",
-    content: MD_TORTURE,
-  });
+    }),
+    agentMessage(M2, now + 61_000),
+    ...textDeltas(M2, MD_TORTURE, 48),
+    messageDone(M2, MD_TORTURE),
+  );
 
   // ---- Message 3: error-status message -----------------------------------
   const M3 = "demo-msg-3";
-  frames.push({
-    type: "new_message",
-    workspaceId: DEMO_WS_ID,
-    message: {
-      id: M3,
-      kind: "agent",
-      agentId: AGENT.id,
-      content: "",
-      timestamp: now + 120_000,
-      status: "streaming",
-      events: [],
-    },
-  });
-  frames.push(...textDeltas(M3, "Attempting one more call..."));
+  const attempt = "Attempting one more call...";
+  const error = "[Claude error] session expired — message ends in the error state";
   frames.push(
-    ev(M3, {
-      kind: "error",
-      content: "[Claude error] session expired — message ends in the error state",
-    }),
+    agentMessage(M3, now + 120_000),
+    ...textDeltas(M3, attempt),
+    ev(M3, { kind: "error", content: error }),
+    messageDone(M3, `${attempt}\n\n${error}`, "error"),
   );
-  frames.push({
-    type: "message_done",
-    workspaceId: DEMO_WS_ID,
-    messageId: M3,
-    status: "error",
-    content:
-      "Attempting one more call...\n\n[Claude error] session expired — message ends in the error state",
-  });
 
   appendLayoutTurn(frames, now);
   return frames;
@@ -631,34 +486,37 @@ function appendLayoutTurn(frames: Frame[], now: number) {
   };
   const event = (event: Record<string, unknown>, delayAfterMs?: number) =>
     push(ev(messageId, event), delayAfterMs);
+  const text = (content: string) => event({ kind: "text_delta", content, waitingSince: at });
+  const toolUse = (toolName: string, toolUseId: string, content: string, delay?: number) => {
+    const startedAt = at;
+    event(
+      {
+        kind: "tool_use",
+        toolName,
+        toolUseId,
+        content,
+        startedAt,
+        contentOffset: firstText.length,
+        waitingSince: null,
+      },
+      delay,
+    );
+    return (content: string, gap?: number) =>
+      event(
+        { kind: "tool_result", toolUseId, content, durationMs: at - startedAt, waitingSince: at },
+        gap,
+      );
+  };
 
-  push({
-    type: "new_message",
-    workspaceId: DEMO_WS_ID,
-    message: {
-      id: `${messageId}-prompt`,
-      kind: "user",
-      agentId: null,
-      content: "Cross-check the layout tests against the replay fixtures.",
-      timestamp: now + 180_000,
-      status: "done",
-    },
-  });
-  push({
-    type: "new_message",
-    workspaceId: DEMO_WS_ID,
-    message: {
-      id: messageId,
-      kind: "agent",
-      agentId: AGENT.id,
-      content: "",
-      timestamp: now + 181_000,
-      status: "streaming",
-      waitingSince: at,
-      events: [],
-    },
-  });
-  event({ kind: "text_delta", content: firstText, waitingSince: at });
+  push(
+    userMessage(
+      `${messageId}-prompt`,
+      "Cross-check the layout tests against the replay fixtures.",
+      now + 180_000,
+    ),
+  );
+  push(agentMessage(messageId, now + 181_000, { waitingSince: at }));
+  text(firstText);
 
   const tools = [
     ["Read", "Read the layout test"],
@@ -667,27 +525,11 @@ function appendLayoutTurn(frames: Frame[], now: number) {
     ["mcp__project_index__find_test_coverage_for_changed_components", "Look up test coverage"],
   ];
   for (const [i, [toolName, content]] of tools.entries()) {
-    const toolUseId = `layout-tool-${i}`;
-    const startedAt = at;
-    event({
-      kind: "tool_use",
+    toolUse(
       toolName,
-      toolUseId,
+      `layout-tool-${i}`,
       content,
-      startedAt,
-      contentOffset: firstText.length,
-      waitingSince: null,
-    });
-    event(
-      {
-        kind: "tool_result",
-        toolUseId,
-        content: "Found.",
-        durationMs: at - startedAt,
-        waitingSince: at,
-      },
-      i === tools.length - 1 ? 6_500 : undefined,
-    );
+    )("Found.", i === tools.length - 1 ? 6_500 : undefined);
   }
 
   // Wire form of Pi's thinking_start and thinking_end, including the silent interval.
@@ -708,44 +550,12 @@ function appendLayoutTurn(frames: Frame[], now: number) {
     waitingSince: at,
   });
 
-  const verifyStartedAt = at;
-  event(
-    {
-      kind: "tool_use",
-      toolName: "RunTests",
-      toolUseId: "layout-verify",
-      content: "Check the layout tests",
-      startedAt: verifyStartedAt,
-      contentOffset: firstText.length,
-      waitingSince: null,
-    },
-    3_500,
-  );
-  push(
-    {
-      type: "agent_activity",
-      workspaceId: DEMO_WS_ID,
-      agentId: AGENT.id,
-      activity: "Checking layout · 3s",
-    },
-    1_500,
-  );
-  event({
-    kind: "tool_result",
-    toolUseId: "layout-verify",
-    content: "Passed.",
-    durationMs: at - verifyStartedAt,
-    waitingSince: at,
-  });
-  push({ type: "agent_activity", workspaceId: DEMO_WS_ID, agentId: AGENT.id, activity: null });
-  event({ kind: "text_delta", content: lastText, waitingSince: at });
-  push({
-    type: "message_done",
-    workspaceId: DEMO_WS_ID,
-    messageId,
-    status: "done",
-    content: firstText + lastText,
-  });
+  const verifyResult = toolUse("RunTests", "layout-verify", "Check the layout tests", 3_500);
+  push(activity("Checking layout · 3s"), 1_500);
+  verifyResult("Passed.");
+  push(activity(null));
+  text(lastText);
+  push(messageDone(messageId, firstText + lastText));
 }
 
 export interface DemoReplayStats {
@@ -941,16 +751,14 @@ export function cancelDemoSubagent(
 ): void {
   dispatch(
     projectDemoTrace(
-      ev("demo-msg-1", {
-        kind: "subagent_done",
-        content: "",
-        subagent: {
+      ev(
+        "demo-msg-1",
+        runDone(
           taskId,
-          description: "",
-          status: "stopped",
-          summary: "Stopped by user (demo — a real run would call `Query.stopTask`).",
-        },
-      }),
+          "stopped",
+          "Stopped by user (demo — a real run would call `Query.stopTask`).",
+        ),
+      ),
     ),
   );
 }

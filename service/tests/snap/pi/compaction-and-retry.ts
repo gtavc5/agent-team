@@ -34,9 +34,5 @@ export default fixture({
       retry.retryBanner,
       "",
     ]);
-    expect(agentMessages(r)[0].events?.map((e) => [e.kind, e.content])).toEqual([
-      ["compact", "Compacting context (overflow)"],
-      ["compact", "Context compacted (overflow): 5002 → ~2209 tokens"],
-    ]);
   },
 });

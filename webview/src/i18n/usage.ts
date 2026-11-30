@@ -48,10 +48,26 @@ const messages = {
     "zh-CN": "移除{field}筛选：{value}",
   },
   loading: { en: "Loading usage…", "zh-CN": "正在加载用量…" },
+  updatingUsage: { en: "Updating usage…", "zh-CN": "正在更新用量…" },
+  updateFailed: {
+    en: "Update failed · previous results",
+    "zh-CN": "更新失败 · 显示上次结果",
+  },
+  timestampUtc: { en: "Timestamp (UTC)", "zh-CN": "时间戳（UTC）" },
+  panelSession: { en: "Panel session: {value}", "zh-CN": "面板会话：{value}" },
+  removePanelSessionFilter: {
+    en: "Remove panel session filter: {value}",
+    "zh-CN": "移除面板会话筛选：{value}",
+  },
   loadError: {
     en: "Could not load usage. Use Refresh to try again.",
     "zh-CN": "无法加载用量。请点击「刷新」重试。",
   },
+  usageLoadFailed: {
+    en: "Could not load usage. Check your connection and try again.",
+    "zh-CN": "无法加载用量。请检查连接后重试。",
+  },
+  retry: { en: "Retry", "zh-CN": "重试" },
   scanPending: { en: "Source scan pending", "zh-CN": "等待扫描数据源" },
   sourceIncomplete: {
     en: "{count} source unavailable or partially read",
@@ -65,6 +81,10 @@ const messages = {
   recordsOrder: {
     en: "Newest first · UTC and local time",
     "zh-CN": "最新记录优先 · 同时显示 UTC 和本地时间",
+  },
+  recordsOrderLocal: {
+    en: "Newest first · Local time shown; expand for UTC",
+    "zh-CN": "最新记录优先 · 显示本地时间；展开可查看 UTC",
   },
   eventsExcluded: {
     en: "Events excluded by model or channel filter",
@@ -134,6 +154,41 @@ const messages = {
     "zh-CN": "{priced} 条有费用数据 · {unpriced} 条无费用数据",
   },
   noUsageRecords: { en: "No usage records returned.", "zh-CN": "未返回用量记录。" },
+  recordsPriced: {
+    en: "{priced} of {total} records priced",
+    "zh-CN": "{total} 条记录中 {priced} 条有费用数据",
+  },
+  noPricedRecords: {
+    en: "No priced records in this window",
+    "zh-CN": "此时间范围内没有带费用数据的记录",
+  },
+  pricingBasisNote: {
+    en: "Each amount covers only records priced on that basis. API-equivalent estimates are not account charges.",
+    "zh-CN": "每项金额仅包含按该口径计价的记录。API 等效费用并非账户实际扣费。",
+  },
+  apiEquivalentEstimate: { en: "API-equivalent estimate", "zh-CN": "API 等效费用（估算）" },
+  noTokens: { en: "No tokens", "zh-CN": "无 Token" },
+  chartShareNote: {
+    en: "Cache read share uses the right axis, 0% to 100%. Gaps have no prompt tokens.",
+    "zh-CN": "缓存读取占比使用右侧坐标轴，范围 0% 到 100%。空白处无提示词 Token。",
+  },
+  topSessions: { en: "Top sessions", "zh-CN": "用量最高的会话" },
+  sessionRecordsHint: {
+    en: "Select a session to see its records",
+    "zh-CN": "选择会话查看其明细",
+  },
+  call: { en: "call", "zh-CN": "次调用" },
+  calls: { en: "calls", "zh-CN": "次调用" },
+  cacheReadShareValue: { en: "{value} cache read share", "zh-CN": "缓存读取占比 {value}" },
+  cacheShareUnavailable: {
+    en: "Cache read share unavailable",
+    "zh-CN": "缓存读取占比不可用",
+  },
+  rankedTotalsLabel: { en: "Ranked {entity} totals", "zh-CN": "{entity} 用量排行" },
+  noTotalsReturned: {
+    en: "No {entity} totals returned",
+    "zh-CN": "未返回{entity}用量汇总",
+  },
   tokenTrend: { en: "Token usage over time", "zh-CN": "Token 用量趋势" },
   chartDay: { en: "day", "zh-CN": "天" },
   chartHour: { en: "hour", "zh-CN": "小时" },

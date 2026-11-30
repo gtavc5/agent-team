@@ -1,6 +1,9 @@
 import * as fs from "fs";
-import * as path from "path";
 import TOML from "@iarna/toml";
+import { yaatLayout } from "../storage/layout";
+import { z } from "zod";
+import { usagePricingSchema, type UsagePricingConfig } from "./pricing";
+export type { UsagePricingConfig } from "./pricing";
 import { AGENT_PRESETS, type AgentPreset } from "./presets";
 
 import {
@@ -9,6 +12,7 @@ import {
   RuntimeConfigError,
   type AcpConfig,
   type ProxyConfig,
+  absoluteExecutable,
 } from "./runtime";
 
 export interface ServerConfig {
@@ -62,6 +66,36 @@ export interface ProjectsConfig {
   effort?: string;
 }
 
+const absolutePath = z.string().refine(absoluteExecutable, {
+  message: "must be an absolute executable path",
+});
+const runtimeSchema = z
+  .strictObject({
+    node: absolutePath.optional(),
+    npm: absolutePath.optional(),
+    pi: absolutePath.optional(),
+  })
+  .refine(({ node, npm, pi }) => !(node || npm || pi) || Boolean(node && npm && pi), {
+    message: "expected all three pins (node, npm and pi) or none",
+  });
+
+const usageSchema = z.strictObject({ pricing: usagePricingSchema.prefault({}) });
+
+function readSection<T>(schema: z.ZodType<T>, value: unknown, section: string): T {
+  const result = schema.safeParse(value);
+  if (result.success) return result.data;
+  const issue = result.error.issues[0];
+  // Report the field, not the raw TOML or an unknown key that may contain sensitive data.
+  const message = issue.code === "unrecognized_keys" ? "unsupported key" : issue.message;
+  throw new RuntimeConfigError(`Invalid ${[section, ...issue.path].join(".")}: ${message}`);
+}
+
+function readUsage(value: unknown) {
+  const usage = readSection(usageSchema, value ?? {}, "usage");
+  usage.pricing.schedules.sort((a, b) => b.effective.localeCompare(a.effective));
+  return usage;
+}
+
 export interface AppConfig {
   user: { name: string; avatar: string; language?: string };
   presets: AgentPreset[];
@@ -71,6 +105,8 @@ export interface AppConfig {
   auth: AuthConfig | null;
   hosts: Record<string, HostConfig>;
   projects: ProjectsConfig;
+  runtime?: z.infer<typeof runtimeSchema>;
+  usage: { pricing: UsagePricingConfig };
   pi?: PiConfig;
 }
 
@@ -78,6 +114,10 @@ function stringArray(value: unknown): string[] | undefined {
   return Array.isArray(value) && value.every((item) => typeof item === "string")
     ? value
     : undefined;
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
 }
 
 function optionalString(value: unknown): string | undefined {
@@ -88,9 +128,7 @@ function readPresets(value: unknown): AgentPreset[] {
   if (value === undefined || (Array.isArray(value) && !value.length)) return AGENT_PRESETS;
   if (!Array.isArray(value)) throw new RuntimeConfigError("Expected [[agent_presets]]");
   return value.map((row: Record<string, unknown>, i) => {
-    const name = optionalString(row?.name);
-    const avatar = optionalString(row?.avatar);
-    const color = optionalString(row?.color);
+    const [name, avatar, color] = [row?.name, row?.avatar, row?.color].map(optionalString);
     const whenToUse = optionalString(row.when_to_use)?.trim();
     if (!name || !avatar || !color)
       throw new RuntimeConfigError(`agent_presets[${i}] needs name, avatar and color`);
@@ -105,17 +143,20 @@ function readPresets(value: unknown): AgentPreset[] {
   });
 }
 
-export function loadConfig(baseDir: string): AppConfig {
-  const configPath = path.join(baseDir, "config.toml");
-  if (!fs.existsSync(configPath)) {
+function readConfigToml(baseDir: string, optional = false): Record<string, unknown> {
+  const configPath = yaatLayout(baseDir).configFile;
+  let raw: string;
+  try {
+    raw = fs.readFileSync(configPath, "utf-8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    if (optional) return {};
     throw new Error(
-      `Config file not found: ${configPath}\nCopy config.example.toml to config.toml to get started.`,
+      `Config file not found: ${configPath}\nRun ./scripts/yaat-service.sh init-config --base-dir ${JSON.stringify(baseDir)} to get started.`,
     );
   }
-  const raw = fs.readFileSync(configPath, "utf-8");
-  let parsed: Record<string, unknown>;
   try {
-    parsed = TOML.parse(raw);
+    return TOML.parse(raw);
   } catch (error) {
     // The parser message includes source lines, which can contain credentials.
     const line = (error as { line?: number }).line;
@@ -124,6 +165,19 @@ export function loadConfig(baseDir: string): AppConfig {
       { line },
     );
   }
+}
+
+export function loadUsagePricing(baseDir: string): UsagePricingConfig {
+  return readUsage(readConfigToml(baseDir, true).usage).pricing;
+}
+
+export function loadConfig(baseDir: string): AppConfig {
+  const parsed = readConfigToml(baseDir);
+  const runtime =
+    parsed.runtime === undefined
+      ? undefined
+      : readSection(runtimeSchema, parsed.runtime, "runtime");
+  const usage = readUsage(parsed.usage);
 
   const serverSection = parsed.server as Record<string, unknown> | undefined;
   const server: ServerConfig = {
@@ -158,19 +212,11 @@ export function loadConfig(baseDir: string): AppConfig {
   const hosts: Record<string, HostConfig> = {};
   const rawHosts = parsed.hosts;
   if (rawHosts && typeof rawHosts === "object") {
-    for (const [id, cfg] of Object.entries(rawHosts as Record<string, unknown>)) {
-      if (cfg && typeof cfg === "object") {
-        const c = cfg as Record<string, string>;
-        hosts[id] = {
-          label: c.label ?? id,
-          type: "local",
-        };
-      }
-    }
+    for (const [id, cfg] of Object.entries(rawHosts as Record<string, unknown>))
+      if (cfg && typeof cfg === "object")
+        hosts[id] = { label: (cfg as HostConfig).label ?? id, type: "local" };
   }
-  if (Object.keys(hosts).length === 0) {
-    hosts["local"] = { label: "Local", type: "local" };
-  }
+  if (!Object.keys(hosts).length) hosts.local = { label: "Local", type: "local" };
 
   if (parsed.providers !== undefined)
     throw new RuntimeConfigError(
@@ -193,14 +239,14 @@ export function loadConfig(baseDir: string): AppConfig {
   }
 
   const rawProjects = parsed.projects as Record<string, unknown> | undefined;
+  const model = asString(rawProjects?.model);
+  const effort = asString(rawProjects?.effort);
   const projects: ProjectsConfig = {
     lead_name: optionalString(rawProjects?.lead_name),
     lead_avatar: optionalString(rawProjects?.lead_avatar),
     lead_color: optionalString(rawProjects?.lead_color),
-    ...(typeof rawProjects?.model === "string" &&
-      rawProjects.model && { model: rawProjects.model }),
-    ...(typeof rawProjects?.effort === "string" &&
-      rawProjects.effort && { effort: rawProjects.effort }),
+    ...(model && { model }),
+    ...(effort && { effort }),
   };
 
   const rawPi = parsed.pi as Record<string, unknown> | undefined;
@@ -209,8 +255,8 @@ export function loadConfig(baseDir: string): AppConfig {
         acp: readAcp(rawPi.acp),
         packages: stringArray(rawPi.packages),
         exclude_packages: stringArray(rawPi.exclude_packages),
-        default_model: typeof rawPi.default_model === "string" ? rawPi.default_model : undefined,
-        default_effort: typeof rawPi.default_effort === "string" ? rawPi.default_effort : undefined,
+        default_model: asString(rawPi.default_model),
+        default_effort: asString(rawPi.default_effort),
         offline: typeof rawPi.offline === "boolean" ? rawPi.offline : undefined,
       }
     : undefined;
@@ -229,6 +275,8 @@ export function loadConfig(baseDir: string): AppConfig {
     auth,
     hosts,
     projects,
+    runtime,
+    usage,
     pi,
     user,
     presets: readPresets(parsed.agent_presets),

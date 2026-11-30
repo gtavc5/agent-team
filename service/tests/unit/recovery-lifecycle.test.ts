@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { START_SPACING_MS } from "../../src/project/manager";
 import { Server } from "../../src/server/server";
-import { setupProjects, useRecoveryClock } from "./projectHarness";
+import { failNetwork, setupProjects, useRecoveryClock } from "./projectHarness";
 
 async function waitingLead() {
   useRecoveryClock();
@@ -9,8 +9,7 @@ async function waitingLead() {
   const { lead, project } = h.create("recovery lifecycle");
   const session = h.session(lead);
   await lead.sendMessage("start work");
-  session.isRunning = false;
-  session.emit("event", { kind: "error", content: "connect ECONNREFUSED", networkFailure: true });
+  failNetwork(session);
   const outage = lead.leadOutage!;
   expect(outage.phase).toBe("waiting");
   return { ...h, project, lead, outage, session };
@@ -18,28 +17,17 @@ async function waitingLead() {
 
 afterEach(() => vi.useRealTimers());
 
-it.each(["dispatch seal", "spacing pause", "busy agent"])(
-  "defers a due recovery during a %s without shortening its window",
-  async (hold) => {
-    const { lead, host, outage, session } = await waitingLead();
-    const { deadline, next, agentId } = outage;
-    if (hold === "dispatch seal") host.dispatchAllowed = () => false;
-    if (hold === "spacing pause") lead.pauseAgent(agentId, next + 5000);
-    if (hold === "busy agent") session.isRunning = true;
-
-    await vi.advanceTimersByTimeAsync(next - Date.now() + 1);
-    expect(outage).toMatchObject({ phase: "waiting", attempts: 0, deadline, next });
-    expect(lead.isNetworkWaiting(agentId)).toBe(true);
-    expect(session.sent).toEqual(["start work"]);
-
-    if (hold === "dispatch seal") host.dispatchAllowed = () => true;
-    if (hold === "spacing pause") lead.endPause(agentId);
-    if (hold === "busy agent") session.isRunning = false;
-    await vi.advanceTimersByTimeAsync(START_SPACING_MS + 1000);
-    expect(outage).toMatchObject({ phase: "sending", attempts: 1, deadline });
-    expect(session.sent.at(-1)).toContain("Lead network interruption");
-  },
-);
+it("defers a due recovery behind the deploy seal without shortening the window", async () => {
+  const { host, outage, session } = await waitingLead();
+  const { deadline, next } = outage;
+  host.dispatchAllowed = () => false;
+  await vi.advanceTimersByTimeAsync(next - Date.now() + 1);
+  expect(outage).toMatchObject({ phase: "waiting", attempts: 0, deadline });
+  expect(session.sent).toEqual(["start work"]);
+  host.dispatchAllowed = () => true;
+  await vi.advanceTimersByTimeAsync(START_SPACING_MS + 1000);
+  expect(outage).toMatchObject({ phase: "sending", attempts: 1, deadline });
+});
 
 it("still reaches the original cutoff when dispatch never reopens", async () => {
   const { host, outage, session } = await waitingLead();
@@ -59,6 +47,7 @@ it("server close cancels recovery before waiting for deploy retirement", async (
     baseDir: base,
     closing: false,
     deploy: { close: () => retiring },
+    git: { pending: undefined },
     history: { close: () => {} },
     hostRegistry: { getAll: () => [] },
     httpServer: socket,

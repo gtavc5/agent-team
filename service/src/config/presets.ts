@@ -37,197 +37,37 @@ const CODEX_CONTEXT = 272_000;
 const CODEX_CONTEXT_1M = 872_000;
 const CODEX_FAST = "priority";
 
-const CODEX_MODELS: ModelOption[] = [
-  {
-    id: "gpt-6.2-astra",
-    label: "GPT-6.2 Astra",
+// 0.172.0 model/list, with the default and maximum context windows from
+// its refreshed models_cache.json. [1m] is a YAAT override, not a wire slug.
+function codexPair(
+  id: string,
+  label: string,
+  defaultEffort: string,
+  contextWindow = CODEX_CONTEXT,
+  effortLevels = CODEX_EFFORT_ULTRA,
+): [ModelOption, ModelOption] {
+  const base: ModelOption = {
+    id,
+    label,
     backend: "codex",
-    defaultEffort: "medium",
-    effortLevels: CODEX_EFFORT_ULTRA,
-    contextWindow: CODEX_CONTEXT,
+    defaultEffort,
+    effortLevels,
+    contextWindow,
     fastTier: CODEX_FAST,
-  },
-  {
-    id: "gpt-6.2-astra[1m]",
-    label: "GPT-6.2 Astra (1M)",
-    backend: "codex",
-    defaultEffort: "medium",
-    effortLevels: CODEX_EFFORT_ULTRA,
-    contextWindow: CODEX_CONTEXT_1M,
-    fastTier: CODEX_FAST,
-  },
-  {
-    id: "gpt-6.2-sol",
-    label: "GPT-6.2 Sol",
-    backend: "codex",
-    defaultEffort: "medium",
-    effortLevels: CODEX_EFFORT_ULTRA,
-    contextWindow: CODEX_CONTEXT,
-    fastTier: CODEX_FAST,
-  },
-  {
-    id: "gpt-6.2-sol[1m]",
-    label: "GPT-6.2 Sol (1M)",
-    backend: "codex",
-    defaultEffort: "medium",
-    effortLevels: CODEX_EFFORT_ULTRA,
-    contextWindow: CODEX_CONTEXT_1M,
-    fastTier: CODEX_FAST,
-  },
-  {
-    id: "gpt-6.1-sol",
-    label: "GPT-6.1 Sol",
-    backend: "codex",
-    defaultEffort: "medium",
-    effortLevels: CODEX_EFFORT_ULTRA,
-    contextWindow: CODEX_CONTEXT,
-    fastTier: CODEX_FAST,
-  },
-  {
-    id: "gpt-6.1-sol[1m]",
-    label: "GPT-6.1 Sol (1M)",
-    backend: "codex",
-    defaultEffort: "medium",
-    effortLevels: CODEX_EFFORT_ULTRA,
-    contextWindow: CODEX_CONTEXT_1M,
-    fastTier: CODEX_FAST,
-  },
-  {
-    id: "gpt-6.1-terra",
-    label: "GPT-6.1 Terra",
-    backend: "codex",
-    defaultEffort: "medium",
-    effortLevels: CODEX_EFFORT_ULTRA,
-    contextWindow: 500_000,
-    fastTier: CODEX_FAST,
-  },
-  {
-    id: "gpt-6.1-terra[1m]",
-    label: "GPT-6.1 Terra (1M)",
-    backend: "codex",
-    defaultEffort: "medium",
-    effortLevels: CODEX_EFFORT_ULTRA,
-    contextWindow: CODEX_CONTEXT_1M,
-    fastTier: CODEX_FAST,
-  },
-  {
-    id: "gpt-6-astra",
-    label: "GPT-6 Astra",
-    backend: "codex",
-    defaultEffort: "medium",
-    effortLevels: CODEX_EFFORT_ULTRA,
-    contextWindow: CODEX_CONTEXT,
-    fastTier: CODEX_FAST,
-  },
-  {
-    id: "gpt-6-astra[1m]",
-    label: "GPT-6 Astra (1M)",
-    backend: "codex",
-    defaultEffort: "medium",
-    effortLevels: CODEX_EFFORT_ULTRA,
-    contextWindow: CODEX_CONTEXT_1M,
-    fastTier: CODEX_FAST,
-  },
-  {
-    id: "gpt-6-sol",
-    label: "GPT-6 Sol",
-    backend: "codex",
-    defaultEffort: "medium",
-    effortLevels: CODEX_EFFORT_ULTRA,
-    contextWindow: CODEX_CONTEXT,
-    fastTier: CODEX_FAST,
-  },
-  {
-    id: "gpt-6-sol[1m]",
-    label: "GPT-6 Sol (1M)",
-    backend: "codex",
-    defaultEffort: "medium",
-    effortLevels: CODEX_EFFORT_ULTRA,
-    contextWindow: CODEX_CONTEXT_1M,
-    fastTier: CODEX_FAST,
-  },
-  {
-    id: "gpt-6-luna",
-    label: "GPT-6 Luna",
-    backend: "codex",
-    defaultEffort: "medium",
-    effortLevels: CODEX_EFFORT_MAX,
-    contextWindow: CODEX_CONTEXT,
-    fastTier: CODEX_FAST,
-  },
-  {
-    id: "gpt-6-luna[1m]",
-    label: "GPT-6 Luna (1M)",
-    backend: "codex",
-    defaultEffort: "medium",
-    effortLevels: CODEX_EFFORT_MAX,
-    contextWindow: CODEX_CONTEXT_1M,
-    fastTier: CODEX_FAST,
-  },
-  {
-    id: "gpt-5.6-sol",
-    label: "GPT-5.6 Sol",
-    backend: "codex",
-    defaultEffort: "low",
-    effortLevels: CODEX_EFFORT_ULTRA,
-    contextWindow: CODEX_CONTEXT,
-    fastTier: CODEX_FAST,
-  },
-  {
-    id: "gpt-5.6-sol[1m]",
-    label: "GPT-5.6 Sol (1M)",
-    backend: "codex",
-    defaultEffort: "low",
-    effortLevels: CODEX_EFFORT_ULTRA,
-    contextWindow: CODEX_CONTEXT_1M,
-    fastTier: CODEX_FAST,
-  },
-  {
-    id: "gpt-5.6-terra",
-    label: "GPT-5.6 Terra",
-    backend: "codex",
-    defaultEffort: "medium",
-    effortLevels: CODEX_EFFORT_ULTRA,
-    contextWindow: CODEX_CONTEXT,
-    fastTier: CODEX_FAST,
-  },
-  {
-    id: "gpt-5.6-terra[1m]",
-    label: "GPT-5.6 Terra (1M)",
-    backend: "codex",
-    defaultEffort: "medium",
-    effortLevels: CODEX_EFFORT_ULTRA,
-    contextWindow: CODEX_CONTEXT_1M,
-    fastTier: CODEX_FAST,
-  },
-  {
-    id: "gpt-5.6-luna",
-    label: "GPT-5.6 Luna",
-    backend: "codex",
-    defaultEffort: "medium",
-    effortLevels: CODEX_EFFORT_MAX,
-    contextWindow: CODEX_CONTEXT,
-    fastTier: CODEX_FAST,
-  },
-  {
-    id: "gpt-5.6-luna[1m]",
-    label: "GPT-5.6 Luna (1M)",
-    backend: "codex",
-    defaultEffort: "medium",
-    effortLevels: CODEX_EFFORT_MAX,
-    contextWindow: CODEX_CONTEXT_1M,
-    fastTier: CODEX_FAST,
-  },
-  {
-    id: "gpt-5.5",
-    label: "GPT-5.5",
-    backend: "codex",
-    defaultEffort: "medium",
-    effortLevels: CODEX_EFFORT,
-    contextWindow: CODEX_CONTEXT,
-    fastTier: CODEX_FAST,
-  },
+  };
+  return [
+    base,
+    { ...base, id: `${id}[1m]`, label: `${label} (1M)`, contextWindow: CODEX_CONTEXT_1M },
+  ];
+}
+
+const PICKER_FAMILIES = [
+  codexPair("gpt-6.2-sol", "GPT-6.2-Sol", "low", 500_000),
+  codexPair("gpt-6.2-astra", "GPT-6.2-Astra", "low"),
+  codexPair("gpt-6.1-terra", "GPT-6.1 Terra", "low", 500_000),
+  codexPair("gpt-6-luna", "GPT-6-Luna", "medium", CODEX_CONTEXT, CODEX_EFFORT_MAX),
 ];
+const CODEX_MODELS = PICKER_FAMILIES.map(([, longContext]) => longContext);
 
 export function isCodexCliAvailable(): boolean {
   try {
@@ -256,7 +96,24 @@ export function availableModelOptions(
   return [...codex, ...[...pi.values()].sort((a, b) => a.id.localeCompare(b.id))];
 }
 
-export const LEGACY_MODELS: ModelOption[] = [];
+export const LEGACY_MODELS: ModelOption[] = [
+  ...PICKER_FAMILIES.map(([base]) => base),
+  ...codexPair("gpt-6.1-sol", "GPT-6.1-Sol", "low", 500_000),
+  ...codexPair("gpt-6-astra", "GPT-6-Astra", "medium"),
+  ...codexPair("gpt-6-sol", "GPT-6-Sol", "medium"),
+  ...codexPair("gpt-5.6-sol", "GPT-5.6-Sol", "low"),
+  ...codexPair("gpt-5.6-terra", "GPT-5.6-Terra", "medium"),
+  ...codexPair("gpt-5.6-luna", "GPT-5.6-Luna", "medium", CODEX_CONTEXT, CODEX_EFFORT_MAX),
+  {
+    id: "gpt-5.5",
+    label: "GPT-5.5",
+    backend: "codex",
+    defaultEffort: "medium",
+    effortLevels: CODEX_EFFORT,
+    contextWindow: CODEX_CONTEXT,
+    fastTier: CODEX_FAST,
+  },
+];
 
 export function findModelOption(modelId: string): ModelOption | undefined {
   const base = modelId.replace(/\[1m\]$/, "");

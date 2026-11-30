@@ -16,23 +16,27 @@ export function Avatar({
   name,
   size = 28,
   title,
+  inline = false,
 }: {
   avatar: string;
   color: string;
   name: string;
   size?: number;
   title?: string;
+  inline?: boolean;
 }) {
   const isImg = isImageAvatar(avatar);
+  const Component = inline ? "span" : "div";
   return (
-    <div
+    <Component
       className={`agent-avatar${size <= 24 ? " agent-avatar-compact" : ""}`}
       style={
         {
           "--avatar-color": color,
           width: size,
           height: size,
-          background: isImg ? "transparent" : color,
+          background: isImg ? "transparent" : inline ? "var(--bg-tertiary)" : color,
+          color: inline && !isImg ? "var(--text-primary)" : undefined,
           fontSize: size * 0.5,
         } as CSSProperties
       }
@@ -47,11 +51,19 @@ export function Avatar({
       ) : (
         avatar
       )}
-    </div>
+    </Component>
   );
 }
 
-export function AgentAvatar({ agent, size = 28 }: { agent: AgentInfo; size?: number }) {
+export function AgentAvatar({
+  agent,
+  size = 28,
+  inline = false,
+}: {
+  agent: AgentInfo;
+  size?: number;
+  inline?: boolean;
+}) {
   return (
     <Avatar
       avatar={agent.avatar}
@@ -59,6 +71,7 @@ export function AgentAvatar({ agent, size = 28 }: { agent: AgentInfo; size?: num
       name={agent.name}
       size={size}
       title={`${agent.name} (${agent.model})`}
+      inline={inline}
     />
   );
 }

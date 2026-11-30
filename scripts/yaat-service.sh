@@ -3,6 +3,35 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd -P)"
+# Bootstrap with Node 26+ before reading pins or requiring a migrated layout.
+dispatch_migration() {
+  local before=()
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      migrate-layout)
+        shift
+        source "$REPO_DIR/scripts/runtime-paths.sh"
+        runtime_init_path
+        local node_bin
+        node_bin=$(runtime_find node runtime_node_supported) || {
+          printf 'error: migrate-layout requires Node.js >= 26. Run scripts/setup-prereqs.sh --check.\n' >&2
+          exit 1
+        }
+        NODE_OPTIONS= NODE_V8_COVERAGE= NODE_DISABLE_COMPILE_CACHE=1 \
+          exec "$node_bin" "$REPO_DIR/scripts/migrate-layout.mjs" ${before[@]+"${before[@]}"} "$@"
+        ;;
+      --base-dir|--repo-dir|--port|--host|--label|--plist-dir|--unit-dir|--model|--effort|--username|--password|--timeout|--wait|-n)
+        [ "$#" -ge 2 ] || return 0
+        before+=("$1" "$2")
+        shift 2
+        ;;
+      -*) before+=("$1"); shift ;;
+      *) return 0 ;;
+    esac
+  done
+}
+dispatch_migration "$@"
+
 source "$REPO_DIR/scripts/runtime-paths.sh"
 source "$REPO_DIR/scripts/deploy-lock.sh"
 runtime_init_path
@@ -29,6 +58,7 @@ USERNAME="agent"
 PASSWORD=""
 NO_AUTH=0
 NO_BUILD=0
+OFFLINE=0
 NO_START=0
 VERIFY=0
 FORCE=0
@@ -43,6 +73,8 @@ Usage: scripts/yaat-service.sh <command> [options]
 
 Commands:
   init-config               Create base dir and generate config.toml
+  migrate-layout --check|--apply [--base-dir <dir>] [--repo-dir <dir>]
+                            Check or migrate an offline instance and checkout
   install-deps              Run local npm install in this checkout (use instance pins if present)
   install                   Init config if needed, build, write & load OS service
   start                     Start the service
@@ -52,9 +84,10 @@ Commands:
   doctor [--json]           Inspect startup and local auth without writing or connecting
   logs                      View service logs (-n <lines>, --no-follow)
   health                    Check http://127.0.0.1:<port>/manifest.webmanifest
-  deploy                    Build, restart, and wait for health (--verify)
+  deploy                    Unstaged only: build, restart, and wait for health
+  deploy --offline          External maintenance shell: stage, stop, switch, start, verify or roll back
   deploy-deferred --when-idle --timeout <sec>  Stage and schedule a safe deploy (systemd or launchd)
-  deploy-status <id>        Show deferred deployment state
+  deploy-status <id>        Show staged deployment state (deferred or offline)
   deploy-cancel <id>        Cancel before cutover
   deploy-gc                 Prune finished staging jobs and unused generations older than one day
   deploy-deferred [delay]   Legacy disruptive deploy for an unstaged instance
@@ -72,7 +105,8 @@ Options:
   --username <name>         Auth username for init-config (default: agent)
   --password <pw>           Auth password for init-config (default: random)
   --no-auth                 Omit [auth] in init-config and bind 127.0.0.1 if --host unset
-  --no-build                Skip npm run build in install/deploy
+  --offline                 Only with deploy; always build a fresh generation (supports --dry-run, --verify)
+  --no-build                Skip npm run build in install/deploy (incompatible with --offline)
   --no-start                Write service file in install without loading/starting it
   --verify                  Run npm run check && npm test in deploy before building
   --force                   Overwrite existing config.toml in init-config
@@ -252,6 +286,10 @@ while [ "$#" -gt 0 ]; do
       NO_BUILD=1
       shift
       ;;
+    --offline)
+      OFFLINE=1
+      shift
+      ;;
     --no-start)
       NO_START=1
       shift
@@ -320,6 +358,12 @@ if [ -z "$SUBCOMMAND" ]; then
   exit 1
 fi
 
+if [ "$OFFLINE" -eq 1 ]; then
+  [ "$SUBCOMMAND" = deploy ] || die '--offline is only supported with deploy'
+  [ "$NO_BUILD" -eq 0 ] || die '--offline cannot be combined with --no-build'
+  [ -z "$EXTRA_ARGS" ] && [ -z "$WAIT_SEC" ] || die 'deploy --offline takes no delay or --wait'
+fi
+
 if [ "$DOCTOR_JSON" -eq 1 ] && [ "$SUBCOMMAND" != doctor ]; then
   die '--json is only supported with doctor'
 fi
@@ -374,6 +418,12 @@ BASE_DIR="$(to_abs_path "$BASE_DIR")"
 PLIST_DIR="$(to_abs_path "$PLIST_DIR")"
 UNIT_DIR="$(to_abs_path "$UNIT_DIR")"
 
+# Stopping an old service and inspecting its manager are needed before migration.
+case "$SUBCOMMAND" in
+  stop|status) ;;
+  *) runtime_require_migrated "$BASE_DIR" "$REPO_DIR" ;;
+esac
+
 PLIST_PATH="$PLIST_DIR/${LABEL}.plist"
 UNIT_PATH="$UNIT_DIR/${LABEL}.service"
 OUT_LOG="$BASE_DIR/logs/server.out.log"
@@ -393,10 +443,14 @@ generate_hex() {
 
 cmd_init_config() {
   local cfg="$BASE_DIR/config.toml"
+  if [ -L "$cfg" ] || { [ -e "$cfg" ] && [ ! -f "$cfg" ]; }; then
+    die "expected a regular file at $cfg"
+  fi
   if [ -f "$cfg" ] && [ "$FORCE" -eq 0 ]; then
     printf 'Keeping existing %s (pass --force to overwrite).\n' "$cfg"
     if [ "$DRY_RUN" -eq 0 ]; then
-      mkdir -p "$BASE_DIR/logs"
+      runtime_private_dir "$BASE_DIR"
+      chmod -- 600 "$cfg"
     fi
     return 0
   fi
@@ -498,19 +552,29 @@ language = \"简体中文\"
     fi
   fi
 
+  local pricing
+  pricing="$(awk '/^\[usage\.pricing\]$/ { found=1 } found { print } END { if (!found) exit 1 }' "$REPO_DIR/config.example.toml")"
+  content="${content}
+${pricing}
+"
+
   if [ "$DRY_RUN" -eq 1 ]; then
-    printf '[dry-run] mkdir -p %q && chmod 700 %q && mkdir -p %q\n' "$BASE_DIR" "$BASE_DIR" "$BASE_DIR/logs"
+    printf '[dry-run] mkdir -p %q && chmod 700 %q\n' "$BASE_DIR" "$BASE_DIR"
     printf '[dry-run] write %s (chmod 600)\n' "$cfg"
     printf '%s' "$content"
     return 0
   fi
 
-  mkdir -p "$BASE_DIR"
-  chmod 700 "$BASE_DIR"
-  mkdir -p "$BASE_DIR/logs"
-  umask 077
-  printf '%s' "$content" >"$cfg"
-  chmod 600 "$cfg"
+  runtime_private_dir "$BASE_DIR"
+  (
+    umask 077
+    local tmp
+    tmp="$(mktemp "$cfg.XXXXXX")"
+    trap 'rm -f -- "$tmp"' EXIT
+    printf '%s' "$content" >"$tmp"
+    chmod 600 "$tmp"
+    mv -f -- "$tmp" "$cfg"
+  )
 
   printf 'Wrote %s\n' "$cfg"
   if [ "$NO_AUTH" -eq 0 ] && [ "$gen_pw" -eq 1 ]; then
@@ -569,6 +633,16 @@ EOF
     printf '%s\n' "$content"
     return 0
   fi
+  runtime_private_dir "$BASE_DIR/logs"
+  (
+    umask 077
+    local log
+    for log in "$OUT_LOG" "$ERR_LOG"; do
+      [ ! -L "$log" ] && { [ ! -e "$log" ] || [ -f "$log" ]; } || die "expected a regular file at $log"
+      touch -- "$log"
+      chmod -- 600 "$log"
+    done
+  )
   mkdir -p "$PLIST_DIR"
   printf '%s\n' "$content" >"$PLIST_PATH"
   if command -v plutil >/dev/null 2>&1; then
@@ -944,7 +1018,7 @@ cmd_install() {
   else
     inspect_install_config
     if [ "$DRY_RUN" -eq 0 ]; then
-      mkdir -p "$BASE_DIR/logs"
+      runtime_private_dir "$BASE_DIR"
     fi
   fi
 
@@ -957,7 +1031,7 @@ cmd_install() {
   fi
 
   if [ "$DRY_RUN" -eq 1 ]; then
-    printf '[dry-run] pin runtime in %s/.yaat-runtime-paths:\n  node: %s\n  npm: %s\n  pi: %s\n' "$BASE_DIR" "$YAAT_NODE_BIN" "$YAAT_NPM_BIN" "$YAAT_PI_BIN"
+    printf '[dry-run] pin runtime in [runtime] in %s/config.toml:\n  node: %s\n  npm: %s\n  pi: %s\n' "$BASE_DIR" "$YAAT_NODE_BIN" "$YAAT_NPM_BIN" "$YAAT_PI_BIN"
   else
     runtime_write_pins "$BASE_DIR"
   fi
@@ -1161,12 +1235,21 @@ prepare_deploy_runtime() {
 }
 
 cmd_deploy() {
-  if [ "$DRY_RUN" -eq 0 ]; then
-    deploy_lock || die 'Another deploy holds the release lock'
+  if [ "$DRY_RUN" -eq 0 ]; then deploy_lock_checked; else deploy_check_journal; fi
+  if [ "$OFFLINE" -eq 1 ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+      if [ "$VERIFY" -eq 1 ]; then printf '[dry-run] npm run check && npm test before staging\n'; fi
+      printf '[dry-run] stage and preflight a fresh generation; stop, switch, start, verify or roll back\n'
+      return
+    fi
+    prepare_deploy_runtime
+    export_deploy_target
+    local job flags=()
+    job="$("$YAAT_NODE_BIN" -e 'console.log(require("node:crypto").randomUUID())')"
+    if [ "$VERIFY" -eq 1 ]; then flags+=(verify); fi
+    exec "$YAAT_NODE_BIN" "$REPO_DIR/scripts/deploy-controller.mjs" offline "$REPO_DIR" "$job" ${flags[@]+"${flags[@]}"}
   fi
-  if [ -L "$REPO_DIR/.agent-team/releases/current" ] || [ -e "$REPO_DIR/.agent-team/releases/transaction.json" ]; then
-    die 'Use deploy-deferred --when-idle --timeout <seconds> for staged releases'
-  fi
+  deploy_require_unstaged
   local wait="${WAIT_SEC:-15}"
   prepare_deploy_runtime
   if [ "$VERIFY" -eq 1 ]; then
@@ -1206,9 +1289,12 @@ enqueue_linux_deploy() {
 # server it has its own launchd process group throughout kickstart and rollback.
 enqueue_darwin_deploy() (
   umask 077
-  local dir="$REPO_DIR/.agent-team/releases/jobs/$DEPLOY_JOB_ID" name arg
-  local plist="$dir/controller.plist" log="$dir/controller.log" label="com.yaat.deploy.$DEPLOY_JOB_ID"
-  : >"$log" || return 1
+  local dir="$REPO_DIR/.yaat/releases/jobs/$DEPLOY_JOB_ID" name arg
+  local log_dir="$BASE_DIR/logs/deploy"
+  local plist="$dir/controller.plist" log="$log_dir/$DEPLOY_JOB_ID.log" label="com.yaat.deploy.$DEPLOY_JOB_ID"
+  runtime_private_dir "$BASE_DIR" && runtime_private_dir "$BASE_DIR/logs" &&
+    runtime_private_dir "$log_dir" || return 1
+  (set -o noclobber; : >"$log") || return 1
   {
     printf '%s\n' '<plist version="1.0"><dict>' "<key>Label</key><string>$label</string>" \
       '<key>RunAtLoad</key><true/><key>LaunchOnlyOnce</key><true/>' \
@@ -1230,6 +1316,12 @@ enqueue_darwin_deploy() (
   "$LAUNCHCTL_BIN" bootstrap "gui/$UID_VAL" "$plist"
 )
 
+export_deploy_target() {
+  export AGENT_TEAM_PORT="$PORT" AGENT_TEAM_BASE_DIR="$BASE_DIR" YAAT_SERVICE_LABEL="$LABEL"
+  export YAAT_SYSTEMCTL_BIN="$SYSTEMCTL_BIN" YAAT_LAUNCHCTL_BIN="$LAUNCHCTL_BIN"
+  export YAAT_UID="$UID_VAL" YAAT_SERVICE_OS="$OS_NAME" YAAT_PLIST_DIR="$PLIST_DIR"
+}
+
 cmd_deploy_safe() {
   local enqueue
   case "$OS_NAME" in
@@ -1248,9 +1340,7 @@ cmd_deploy_safe() {
   job="$("$YAAT_NODE_BIN" -e 'console.log(require("node:crypto").randomUUID())')"
   local controller="$REPO_DIR/scripts/deploy-controller.mjs"
   "$YAAT_NODE_BIN" "$controller" prepare "$REPO_DIR" "$job"
-  export AGENT_TEAM_PORT="$PORT" AGENT_TEAM_BASE_DIR="$BASE_DIR" YAAT_SERVICE_LABEL="$LABEL"
-  export YAAT_SYSTEMCTL_BIN="$SYSTEMCTL_BIN"
-  export YAAT_LAUNCHCTL_BIN="$LAUNCHCTL_BIN" YAAT_UID="$UID_VAL" YAAT_SERVICE_OS="$OS_NAME" YAAT_PLIST_DIR="$PLIST_DIR"
+  export_deploy_target
   if ! DEPLOY_JOB_ID="$job" "$enqueue" "$REPO_DIR/scripts/deploy-deferred.sh" --when-idle --timeout "$DEPLOY_TIMEOUT" --job "$job"; then
     "$YAAT_NODE_BIN" "$controller" launch-failed "$REPO_DIR" "$job"
     die "Could not schedule safe deploy $job via $enqueue; no fallback"
@@ -1278,6 +1368,9 @@ cmd_deploy_deferred() {
   if [ "$WHEN_IDLE" -eq 1 ]; then cmd_deploy_safe; return; fi
   local delay="${EXTRA_ARGS:-10}"
   is_uint "$delay" || die "delay must be a non-negative integer (got '$delay')"
+  # Give the caller the blocker now; the delayed worker rechecks under lock.
+  deploy_check_journal
+  deploy_require_unstaged
   local script="$REPO_DIR/scripts/deploy-deferred.sh"
   [ -x "$script" ] || [ -f "$script" ] || die "missing $script"
   prepare_deploy_runtime
@@ -1316,7 +1409,7 @@ cmd_deploy_deferred() {
     nohup "$script" "$delay" >/dev/null 2>&1 < /dev/null &
   fi
 
-  printf 'Scheduled deferred deploy in %ss (log: %s).\n' "$delay" "${YAAT_DEPLOY_LOG:-$HOME/.cache/agent-team-deploy.log}"
+  printf 'Scheduled deferred deploy in %ss (log: %s).\n' "$delay" "${YAAT_DEPLOY_LOG:-$BASE_DIR/logs/deploy.log}"
 }
 
 case "$SUBCOMMAND" in

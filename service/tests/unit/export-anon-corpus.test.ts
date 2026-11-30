@@ -1,7 +1,9 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
 import {
   type AnonCorpus,
@@ -46,6 +48,18 @@ it("masks unknown keys, opaque strings and numbers while preserving aliases, len
   expect(values).toEqual([null, true, 0, expect.any(String)]);
   expect(values[3]).toHaveLength(secret.length);
   expect(metadata.attention).toEqual({ unread: 3 });
+  const [{ metadata: current }] = redactCorpus({
+    workspaces: [
+      {
+        metadata: { session: { asyncTasks: [{ runId: "r", taskId: "t", asyncDir: "/private" }] } },
+        messages: [],
+      },
+    ],
+    telemetry: [],
+  }).workspaces;
+  expect(current.session).toMatchObject({
+    asyncTasks: [{ asyncDir: "~~~~~~~~" }],
+  });
   expect(metadata.archivedAt).toBe(1234);
   expect(messages[0]).toMatchObject({ kind: "user", status: "done" });
   expect(messages[0].content).toHaveLength(input.workspaces[0].messages[0].content.length);
@@ -81,7 +95,8 @@ it.each([
 it("reads cache and SQLite rows without rewriting them and validates the committed slice", () => {
   const base = mkdtempSync(join(tmpdir(), "yaat 语料-"));
   try {
-    const cache = join(base, ".agent-team", "cache");
+    const cache = join(base, "cache");
+    mkdirSync(join(base, "state"));
     mkdirSync(join(cache, "workspaces"), { recursive: true });
     writeFileSync(join(cache, "index.json"), '{"workspaceIds":["ws-secret"]}');
     const metadataFile = join(cache, "workspaces", "ws-secret.json");
@@ -92,11 +107,14 @@ it("reads cache and SQLite rows without rewriting them and validates the committ
     history
       .prepare("INSERT INTO messages VALUES (?, ?, ?)")
       .run("ws-secret", 0, '{"content":"private prompt","kind":"agent"}');
-    using telemetry = new DatabaseSync(join(base, "telemetry.db"));
+    using telemetry = new DatabaseSync(join(base, "state", "telemetry.db"));
     telemetry.exec(`CREATE TABLE ui_events (id, ts, tab_run_id, layout, action, outcome);
       INSERT INTO ui_events VALUES (1, 10, 'tab-secret', 'wide', 'workspace.switch', 'trigger'),
         (2, 20, 'tab-secret', 'wide', 'chat.send', 'trigger'),
-        (3, 30, 'different-secret', 'wide', 'chat.send', 'trigger');`);
+        (3, 30, 'tab-secret', 'wide', 'chat.quote_jump', 'trigger'),
+        (4, 40, 'tab-secret', 'wide', 'chat.history_page', 'trigger'),
+        (5, 50, 'tab-secret', 'wide', 'chat.diagram_preview', 'trigger'),
+        (6, 60, 'different-secret', 'wide', 'chat.send', 'trigger');`);
     const output = exportCorpus(base, [0], [[0, 0]]);
     expect(output).not.toContain("secret");
     expect(JSON.parse(output)).toMatchObject({
@@ -104,11 +122,29 @@ it("reads cache and SQLite rows without rewriting them and validates the committ
       telemetry: [
         { ts: 10, action: "workspace.switch" },
         { ts: 20, action: "chat.send" },
+        { ts: 30, action: "chat.quote_jump" },
+        { ts: 40, action: "chat.history_page" },
+        { ts: 50, action: "chat.diagram_preview" },
       ],
     });
     const journey = projectJourney(JSON.parse(output) as AnonCorpus);
-    expect(journey).toEqual({ actions: ["workspace.switch", "chat.send"], history: [["agent"]] });
+    expect(journey).toEqual({
+      actions: [
+        "workspace.switch",
+        "chat.send",
+        "chat.quote_jump",
+        "chat.history_page",
+        "chat.diagram_preview",
+      ],
+      history: [["agent"]],
+    });
     assertJourneyCorpus(JSON.parse(JSON.stringify(journey)));
+    const cli = fileURLToPath(new URL("../../../scripts/export-anon-corpus.ts", import.meta.url));
+    const outputFile = join(base, "journey.jsonl");
+    execFileSync(process.execPath, [cli, "--journey", base, outputFile, "0", "0:0"], {
+      stdio: "pipe",
+    });
+    expect(readFileSync(outputFile, "utf8")).toBe(`${JSON.stringify(journey)}\n`);
     expect(readFileSync(metadataFile, "utf8")).toBe(metadata);
     expect(() => exportCorpus(base, [0], [[0, 9]])).toThrow("Selected message missing");
   } finally {
@@ -137,5 +173,15 @@ it("allows only ordered action and row enums in the published journey", () => {
     { ...fixture, actions: [{ "chat.send": 42 }] },
   ]) {
     expect(() => assertJourneyCorpus(leak)).toThrow("Invalid journey corpus");
+  }
+});
+
+it("refuses a legacy corpus base before opening SQLite", () => {
+  const base = mkdtempSync(join(tmpdir(), "yaat-corpus-layout-"));
+  try {
+    mkdirSync(join(base, ".agent-team"));
+    expect(() => exportCorpus(base, [0])).toThrow("migrate-layout");
+  } finally {
+    rmSync(base, { recursive: true, force: true });
   }
 });

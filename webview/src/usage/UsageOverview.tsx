@@ -1,17 +1,61 @@
 import { useId } from "react";
-import type { UsageObservation, UsageOverview as OverviewData } from "../../../shared/usage";
+import type {
+  UsageObservation,
+  UsageOverview as OverviewData,
+  UsagePrice,
+} from "../../../shared/usage";
 import { tUsage, useUsageT } from "../i18n/usage";
-import { tokenParts, useUsageFormat } from "./format";
 import "./UsageOverview.css";
 
+export const count = new Intl.NumberFormat("en");
+const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
+export const usd = new Intl.NumberFormat("en", {
+  style: "currency",
+  currency: "USD",
+  maximumSignificantDigits: 10,
+});
+const percent = new Intl.NumberFormat("en", { style: "percent", maximumFractionDigits: 2 });
+export const share = (numerator: number, denominator: number) =>
+  denominator > 0 ? percent.format(numerator / denominator) : tUsage("notAvailable");
+
+export const tokenParts = [
+  ["input", "Uncached input"],
+  ["cacheRead", "Cache read"],
+  ["cacheWrite", "Cache write"],
+  ["output", "Output"],
+] as const;
 const priceBases = ["reported", "channel-estimate", "api-equivalent"] as const;
-const totalTokens = (row: Pick<OverviewData, (typeof tokenParts)[number]>) =>
+export const priceLabel: Record<UsagePrice["kind"], string> = {
+  reported: "Reported",
+  "channel-estimate": "Channel estimate",
+  "api-equivalent": "API-equivalent",
+  unpriced: "Unpriced",
+};
+const totalTokens = (row: Pick<OverviewData, (typeof tokenParts)[number][0]>) =>
   row.input + row.cacheRead + row.cacheWrite + row.output;
 
+const shortDate = new Intl.DateTimeFormat("en-GB", {
+  month: "short",
+  day: "numeric",
+  timeZone: "UTC",
+});
+const shortHour = new Intl.DateTimeFormat("en-GB", {
+  month: "short",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  timeZone: "UTC",
+});
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const MAX_HOURLY_BUCKETS = 169;
 const modelLimit = 6;
+const modelName = (model: string | null) => model || tUsage("unknownModel");
+const recordUnit = {
+  inference: "inference",
+  turn: "turn",
+  session: "session",
+} as const;
 
 type TrendRow = OverviewData["trend"][number];
 type TrendWindow = { since: number; until: number; granularity: "day" | "hour" };
@@ -24,13 +68,11 @@ function modelSeries(rows: TrendRow[], tr: ReturnType<typeof useUsageT>): Series
       if (tokens > 0) totals.set(model, (totals.get(model) ?? 0) + tokens);
     }
   }
-  // A display-language change must not reorder tied models or change their colours.
-  const sortName = (model: string | null) => model || tUsage("unknownModel", undefined, "en");
   return [
     ...Array.from(totals)
-      .sort((a, b) => b[1] - a[1] || sortName(a[0]).localeCompare(sortName(b[0])))
+      .sort((a, b) => b[1] - a[1] || modelName(a[0]).localeCompare(modelName(b[0])))
       .map<Series>(([model], index) => ({
-        label: model || tr("unknownModel"),
+        label: modelName(model),
         fill: `usage-overview-family-${index % modelLimit}`,
         tokens: (row) => row.models.find((entry) => entry.model === model)?.tokens ?? 0,
       })),
@@ -51,42 +93,69 @@ function TokenTrend({
   setMode,
 }: TrendWindow & TrendControl & { trend: TrendRow[] }) {
   const tr = useUsageT();
-  const { compact, count, shortDay, shortHour } = useUsageFormat();
   const description = useId();
   const step = granularity === "hour" ? HOUR : DAY;
   const first = Math.floor(since / step) * step;
   const bucketCount = Math.ceil((until - first) / step);
   const valid = until > since && (granularity !== "hour" || bucketCount <= MAX_HOURLY_BUCKETS);
   const rows = new Map(trend.map((row) => [Date.parse(row.day), row]));
+  const position = (time: number) => ((time - since) / (until - since)) * 100;
   const buckets = Array.from({ length: valid ? bucketCount : 0 }, (_, index) => {
     const start = first + index * step;
-    return { start, row: rows.get(start) };
+    const row = rows.get(start);
+    const left = position(Math.max(since, start));
+    const width = position(Math.min(until, start + step)) - left;
+    return { start, row, left, width, center: left + width / 2 };
   });
-  const series: Series[] =
+  const series =
     mode === "types"
-      ? tokenParts.map((key) => ({
-          label: tr(key),
-          fill: `usage-fill-${key}`,
-          tokens: (row) => row[key],
-        }))
+      ? tokenParts
+          .map(([key]) => ({
+            label: tr(key),
+            fill: `usage-fill-${key}`,
+            tokens: (row: TrendRow) => row[key],
+          }))
+          .filter(
+            ({ fill }) =>
+              fill !== "usage-fill-cacheWrite" ||
+              buckets.some(({ row }) => row && row.cacheWrite > 0),
+          )
       : modelSeries(
           buckets.flatMap(({ row }) => (row ? [row] : [])),
           tr,
         );
   const peak = Math.max(0, ...buckets.map(({ row }) => (row ? totalTokens(row) : 0)));
-  const axisFormat = granularity === "hour" ? shortHour : shortDay;
-  const granularityLabel = tr(granularity === "hour" ? "chartHour" : "chartDay");
+  const runs: string[][] = [];
+  let run: string[] | undefined;
+  for (const { row, center } of buckets) {
+    if (!row || !(row.prompt > 0)) {
+      run = undefined;
+      continue;
+    }
+    if (!run) runs.push((run = []));
+    run.push(`${center} ${100 * (1 - row.cacheRead / row.prompt)}`);
+  }
+  const sharePath = runs
+    .filter((points) => points.length > 1)
+    .map((points) => `M ${points.join(" L ")}`)
+    .join(" ");
+  // A tiny round-capped stroke stays circular in CSS pixels under the non-uniform SVG scaling.
+  const sharePoints = runs
+    .filter((points) => points.length === 1)
+    .map(([point]) => `M ${point} h .001`)
+    .join(" ");
+  const axisFormat = granularity === "hour" ? shortHour : shortDate;
   const chartLabel = tr("chartLabel", {
-    series: tr(mode === "types" ? "tokenTypes" : "topModelFamilies"),
-    granularity: granularityLabel,
+    series: mode === "types" ? tr("tokenTypes") : tr("topModelFamilies"),
+    granularity,
   });
-  const position = (time: number) => ((time - since) / (until - since)) * 100;
+  const cacheReadShare = tr("cacheReadShare");
   return (
     <figure className="usage-card usage-chart">
       <figcaption className="usage-overview-caption">
         <div>
           <h3>{tr("tokenTrend")}</h3>
-          <span>{tr("trendGranularity", { granularity: granularityLabel })}</span>
+          <span>{tr("trendGranularity", { granularity })}</span>
         </div>
         <div
           className="bp-views usage-overview-modes"
@@ -101,16 +170,18 @@ function TokenTrend({
           </button>
         </div>
       </figcaption>
-      {series.length > 0 && (
-        <ul className="usage-legend" role="list" aria-label={tr("legend", { chart: chartLabel })}>
-          {series.map(({ label, fill }, index) => (
-            <li key={index}>
-              <i className={fill} aria-hidden="true" />
-              {label}
-            </li>
-          ))}
-        </ul>
-      )}
+      <ul className="usage-legend" role="list" aria-label={`${chartLabel} legend`}>
+        {series.map(({ label, fill }, index) => (
+          <li key={index}>
+            <i className={fill} aria-hidden="true" />
+            {label}
+          </li>
+        ))}
+        <li>
+          <i className="usage-share-key" aria-hidden="true" />
+          {cacheReadShare}
+        </li>
+      </ul>
       {valid ? (
         <div className="usage-trend">
           <div className="usage-axis" aria-hidden="true">
@@ -133,26 +204,29 @@ function TokenTrend({
                 {tr("chartDescription", {
                   since: new Date(since).toISOString(),
                   until: new Date(until).toISOString(),
-                  count: count.format(bucketCount),
-                  granularity: granularityLabel,
+                  count: bucketCount,
+                  granularity,
                   detail:
                     peak > 0 ? tr("chartPeak", { count: count.format(peak) }) : tr("chartNoPeak"),
-                })}
+                })}{" "}
+                {tr("chartShareNote")}
               </desc>
               {[0, 50, 100].map((y) => (
                 <line key={y} x1="0" x2="100" y1={y} y2={y} vectorEffect="non-scaling-stroke" />
               ))}
-              {buckets.map(({ start, row }) => {
-                if (!row || !totalTokens(row)) return null;
-                const left = position(Math.max(since, start));
-                const width = position(Math.min(until, start + step)) - left;
+              {buckets.map(({ start, row, left, width, center }) => {
                 const bar = Math.min(width * 0.82, 12);
-                const x = left + (width - bar) / 2;
-                const parts = series.map((part) => ({ ...part, value: part.tokens(row) }));
+                const parts = row
+                  ? series.map((part) => ({ ...part, value: part.tokens(row) }))
+                  : [];
+                const label = row?.day ?? axisFormat.format(start);
+                const counts = parts.length
+                  ? parts.map(({ label, value }) => `${label}: ${count.format(value)}`).join(" · ")
+                  : tr("noTokens");
                 let stacked = 0;
                 return (
                   <g key={start}>
-                    <title>{`${row.day} UTC · ${parts.map(({ label, value }) => tr("labeledValue", { field: label, value: count.format(value) })).join(" · ")}`}</title>
+                    <title>{`${label} UTC · ${counts} · ${cacheReadShare}: ${share(row?.cacheRead ?? 0, row?.prompt ?? 0)}`}</title>
                     <rect
                       className="usage-overview-bucket-hit"
                       x={left}
@@ -167,7 +241,7 @@ function TokenTrend({
                         <rect
                           key={index}
                           className={fill}
-                          x={x}
+                          x={center - bar / 2}
                           y={(1 - stacked / peak) * 100}
                           width={bar}
                           height={(value / peak) * 100}
@@ -177,8 +251,29 @@ function TokenTrend({
                   </g>
                 );
               })}
+              {[false, true].map((foreground) => (
+                <g
+                  key={String(foreground)}
+                  className={foreground ? "usage-share-foreground" : "usage-share-halo"}
+                  aria-hidden="true"
+                >
+                  {sharePath && <path d={sharePath} vectorEffect="non-scaling-stroke" />}
+                  {sharePoints && (
+                    <path
+                      className="usage-share-point"
+                      d={sharePoints}
+                      vectorEffect="non-scaling-stroke"
+                    />
+                  )}
+                </g>
+              ))}
             </svg>
             {peak === 0 && <span className="usage-chart-empty">{tr("chartEmpty")}</span>}
+          </div>
+          <div className="usage-axis usage-share-axis" aria-hidden="true">
+            <span>100%</span>
+            <span>50%</span>
+            <span>0%</span>
           </div>
           <div className="usage-dates">
             <time dateTime={new Date(since).toISOString()}>{axisFormat.format(since)}</time>
@@ -194,62 +289,60 @@ function TokenTrend({
   );
 }
 
-function RankedModels({
-  ranking,
-  model,
-  onModelChange,
-}: Pick<OverviewData, "ranking"> & {
-  model: string;
-  onModelChange: (model: string) => void;
-}) {
+type Rank = Pick<OverviewData["ranking"][number], "tokens" | "calls" | "cacheRead" | "prompt"> & {
+  id: string | null;
+  name: string;
+  onSelect?: () => void;
+  selected?: boolean;
+  disabled?: boolean;
+};
+
+function Ranking({ entity, rows }: { entity: "model" | "session"; rows: Rank[] }) {
   const tr = useUsageT();
-  const { compact, count } = useUsageFormat();
-  const models = ranking.slice(0, modelLimit);
-  const peak = Math.max(1, ...models.map(({ tokens }) => tokens));
+  const isSession = entity === "session";
+  const visible = rows.slice(0, 6);
+  const peak = Math.max(1, ...visible.map(({ tokens }) => tokens));
   return (
     <figure className="usage-card usage-chart">
       <figcaption>
-        <h3>{tr("topModels")}</h3>
-        <span>{tr("rankedByTokens")}</span>
+        <h3>{isSession ? tr("topSessions") : tr("topModels")}</h3>
+        <span>{isSession ? tr("sessionRecordsHint") : tr("rankedByTokens")}</span>
       </figcaption>
-      {models.length > 0 ? (
-        <div className="usage-overview-ranks">
-          <svg
-            role="img"
-            aria-label={tr("rankedChart")}
-            viewBox={`0 0 100 ${models.length * 32}`}
-            preserveAspectRatio="none"
-          >
-            {models.map(({ model: name, tokens }, i) => (
-              <rect
-                key={JSON.stringify(name)}
-                x={0}
-                y={i * 32 + 27}
-                width={(100 * tokens) / peak}
-                height={3}
-              />
-            ))}
-          </svg>
-          <ol className="usage-overview-ranking" role="list" aria-label={tr("rankedTotals")}>
-            {models.map(({ model: name, tokens }) => {
-              const label = name || tr("unknownModel");
-              const formattedCount = count.format(tokens);
+      {visible.length > 0 ? (
+        <ol
+          className="usage-overview-ranking"
+          role="list"
+          aria-label={tr("rankedTotalsLabel", { entity })}
+        >
+          {visible.map(
+            ({ id, name, tokens, calls, cacheRead, prompt, onSelect, selected, disabled }) => {
               const contents = (
-                <span className="usage-overview-rank-label">
-                  <span title={label}>{label}</span>
-                  <strong title={tr("tokens", { count: formattedCount })}>
-                    {compact.format(tokens)}
-                  </strong>
-                </span>
+                <>
+                  <span className="usage-overview-rank-label">
+                    <span title={isSession && id !== name ? `${name} · ${id}` : name}>{name}</span>{" "}
+                    <strong>{tr("tokens", { count: count.format(tokens) })}</strong>
+                  </span>
+                  <span className="usage-overview-rank-meta">
+                    {count.format(calls)} {calls === 1 ? tr("call") : tr("calls")} ·{" "}
+                    {prompt > 0
+                      ? tr("cacheReadShareValue", { value: share(cacheRead, prompt) })
+                      : tr("cacheShareUnavailable")}
+                  </span>
+                  <span
+                    className="usage-overview-rank-bar"
+                    aria-hidden="true"
+                    style={{ width: `${(100 * tokens) / peak}%` }}
+                  />
+                </>
               );
               return (
-                <li key={JSON.stringify(name)}>
-                  {name !== null && name !== "" ? (
+                <li key={JSON.stringify(id)}>
+                  {onSelect ? (
                     <button
                       type="button"
-                      aria-label={tr("modelTokens", { model: name, count: formattedCount })}
-                      aria-pressed={model === name}
-                      onClick={() => onModelChange(model === name ? "" : name)}
+                      aria-pressed={selected}
+                      disabled={disabled}
+                      onClick={onSelect}
                     >
                       {contents}
                     </button>
@@ -258,11 +351,11 @@ function RankedModels({
                   )}
                 </li>
               );
-            })}
-          </ol>
-        </div>
+            },
+          )}
+        </ol>
       ) : (
-        <p>{tr("noModelTotals")}</p>
+        <p>{tr("noTotalsReturned", { entity })}</p>
       )}
     </figure>
   );
@@ -278,6 +371,8 @@ export function UsageOverview({
   unit,
   model,
   onModelChange,
+  onSessionSelect,
+  canOpenSession = true,
   mode,
   setMode,
 }: TrendWindow &
@@ -288,10 +383,15 @@ export function UsageOverview({
     unit: UsageObservation["unit"];
     model: string;
     onModelChange: (model: string) => void;
+    onSessionSelect: (session: OverviewData["sessionRanking"][number]) => void;
+    canOpenSession?: boolean;
   }) {
   const tr = useUsageT();
-  const { compact, count, usd, share, incomplete } = useUsageFormat();
   const prompt = data.input + data.cacheRead + data.cacheWrite;
+  const priced = priceBases.flatMap((kind) => {
+    const amount = data.costs[kind];
+    return amount === null ? [] : [{ kind, amount }];
+  });
   return (
     <section className="usage-overview" aria-label={tr("overview")}>
       {!data.count && (
@@ -326,32 +426,42 @@ export function UsageOverview({
           <h3>
             {tr("costByBasis")} <small>USD</small>
           </h3>
-          <dl>
-            {priceBases.map((kind) => (
-              <div key={kind}>
-                <dt>{tr(kind)}</dt>
-                <dd>{data.costs[kind] === null ? "—" : usd.format(data.costs[kind])}</dd>
-              </div>
-            ))}
-          </dl>
+          {priced.length ? (
+            <>
+              <dl>
+                {priced.map(({ kind, amount }) => (
+                  <div key={kind}>
+                    <dt>{kind === "api-equivalent" ? tr("apiEquivalentEstimate") : tr(kind)}</dt>
+                    <dd>{usd.format(amount)}</dd>
+                  </div>
+                ))}
+              </dl>
+              <p>
+                {tr("recordsPriced", {
+                  priced: count.format(data.count - data.unpriced),
+                  total: count.format(data.count),
+                })}
+              </p>
+            </>
+          ) : (
+            <p>{tr("noPricedRecords")}</p>
+          )}
         </div>
         <div className="usage-card">
           <h3>{tr("usageRecords")}</h3>
           <strong>{count.format(data.count)}</strong>
-          <p>{tr("recordsByUnit", { unit: tr(unit) })}</p>
-          <p>
-            {tr("pricedRecords", {
-              priced: count.format(data.count - data.unpriced),
-              unpriced: count.format(data.unpriced),
-            })}
-          </p>
+          <p>{tr("recordsByUnit", { unit: tr(recordUnit[unit]) })}</p>
           {sourcesPending && (
             <p className="usage-warning" role="status">
               {tr("scanPending")}
             </p>
           )}
           {incompleteSources > 0 && (
-            <p className="usage-warning">{incomplete(incompleteSources)}</p>
+            <p className="usage-warning">
+              {tr(incompleteSources === 1 ? "sourceIncomplete" : "sourcesIncomplete", {
+                count: count.format(incompleteSources),
+              })}
+            </p>
           )}
           {!sourcesPending && incompleteSources === 0 && <p>{tr("noSourceIssues")}</p>}
         </div>
@@ -365,17 +475,42 @@ export function UsageOverview({
           until={until}
           granularity={granularity}
         />
-        <RankedModels ranking={data.ranking} model={model} onModelChange={onModelChange} />
+        <div className="usage-rankings">
+          <Ranking
+            entity="model"
+            rows={data.ranking.map((row) => ({
+              ...row,
+              id: row.model,
+              name: modelName(row.model),
+              selected: row.model ? model === row.model : undefined,
+              onSelect: row.model
+                ? () => onModelChange(model === row.model ? "" : row.model!)
+                : undefined,
+            }))}
+          />
+          <Ranking
+            entity="session"
+            rows={data.sessionRanking.map((row) => ({
+              ...row,
+              id: row.workspaceId,
+              name: row.workspaceName || row.workspaceId,
+              disabled: !canOpenSession,
+              onSelect: () => onSessionSelect(row),
+            }))}
+          />
+        </div>
       </div>
       <details className="usage-method">
         <summary tabIndex={0}>{tr("measurement")}</summary>
         <dl>
-          {tokenParts.map((key) => (
-            <div key={key}>
-              <dt>{tr(key)}</dt>
-              <dd>{count.format(data[key])}</dd>
-            </div>
-          ))}
+          {tokenParts
+            .filter(([key]) => key !== "cacheWrite" || data.cacheWrite > 0)
+            .map(([key]) => (
+              <div key={key}>
+                <dt>{tr(key)}</dt>
+                <dd>{count.format(data[key])}</dd>
+              </div>
+            ))}
         </dl>
         <p>
           {tr("weightedShareDetail", {
@@ -392,7 +527,7 @@ export function UsageOverview({
             })}
           </p>
         )}
-        <p>{tr("pricingDetail")}</p>
+        <p>{tr("pricingBasisNote")}</p>
       </details>
     </section>
   );

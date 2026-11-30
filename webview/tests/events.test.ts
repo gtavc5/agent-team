@@ -1,268 +1,105 @@
 // @vitest-environment node
 import { describe, it, expect } from "vitest";
 import { splitEvents, timelineBlocks, hasOutstandingSubagents } from "../src/chat/events";
-import { StreamEvent } from "../src/state/useServer";
+import { streamEvent as ev, subagentEvent } from "./helpers/fixtures";
 
-const ev = (kind: string, over: Partial<StreamEvent> = {}): StreamEvent => ({
-  kind,
-  content: "",
-  ...over,
-});
+const start = (taskId: string) =>
+  subagentEvent("subagent_start", taskId, { description: taskId, status: "running" });
+const done = (taskId: string) =>
+  subagentEvent("subagent_done", taskId, { status: "completed", eventCount: 0 });
+const tool = (toolName: string, toolUseId?: string) => ev("tool_use", { toolName, toolUseId });
 
 describe("splitEvents", () => {
-  it("separates regular events from subagent events", () => {
-    const events = [
-      ev("thinking"),
-      ev("tool_use", { toolUseId: "t1" }),
-      ev("subagent_start", { subagent: { taskId: "a", description: "d" } }),
-    ];
-    const { regular, subagents } = splitEvents(events);
-    expect(regular.map((e) => e.kind)).toEqual(["thinking", "tool_use"]);
-    expect(subagents).toHaveLength(1);
-    expect(subagents[0].subagent?.taskId).toBe("a");
-  });
-
-  it("folds start/progress/done into one entry per taskId", () => {
-    const events = [
-      ev("subagent_start", {
-        subagent: { taskId: "a", description: "explore", eventCount: 1 },
-      }),
-      ev("subagent_progress", {
-        subagent: { taskId: "a", description: "", lastTool: "Grep" },
-      }),
-      ev("subagent_done", {
-        subagent: { taskId: "a", description: "", status: "completed", summary: "done!" },
-      }),
-    ];
-    const { subagents } = splitEvents(events);
-    expect(subagents).toHaveLength(1);
-    const sa = subagents[0].subagent!;
-    // Final status/summary from done, description from start, trace count kept.
-    expect(sa.status).toBe("completed");
-    expect(sa.summary).toBe("done!");
-    expect(sa.description).toBe("explore");
-    expect(sa.eventCount).toBe(1);
-  });
-
-  it("keeps distinct taskIds separate and preserves order", () => {
-    const events = [
-      ev("subagent_start", { subagent: { taskId: "a", description: "first" } }),
-      ev("subagent_start", { subagent: { taskId: "b", description: "second" } }),
-      ev("subagent_done", { subagent: { taskId: "a", description: "", status: "failed" } }),
-    ];
-    const { subagents } = splitEvents(events);
-    expect(subagents.map((s) => s.subagent!.taskId)).toEqual(["a", "b"]);
-    expect(subagents[0].subagent?.status).toBe("failed");
-    expect(subagents[1].subagent?.status).toBeUndefined();
-  });
-
-  it("does not let a progress event downgrade a done state", () => {
-    const events = [
-      ev("subagent_start", { subagent: { taskId: "a", description: "d" } }),
-      ev("subagent_done", { subagent: { taskId: "a", description: "", status: "completed" } }),
-      ev("subagent_progress", { subagent: { taskId: "a", description: "", status: "running" } }),
-    ];
-    const { subagents } = splitEvents(events);
-    expect(subagents[0].kind).toBe("subagent_done");
-    expect(subagents[0].subagent?.status).toBe("completed");
-  });
-
-  it("ignores subagent events without a taskId", () => {
-    const { regular, subagents } = splitEvents([ev("subagent_progress"), ev("text")]);
-    expect(subagents).toHaveLength(0);
-    expect(regular.map((e) => e.kind)).toEqual(["text"]);
-  });
-});
-
-describe("hasOutstandingSubagents", () => {
-  it("is true while any subagent_start is still in the running state", () => {
-    expect(
-      hasOutstandingSubagents([
-        ev("subagent_start", { subagent: { taskId: "a", description: "", status: "running" } }),
-      ]),
-    ).toBe(true);
-  });
-
-  it("is false for terminal states, plain events, or no events", () => {
-    expect(
-      hasOutstandingSubagents([
-        ev("subagent_start", { subagent: { taskId: "a", description: "", status: "completed" } }),
-        ev("subagent_start", { subagent: { taskId: "b", description: "", status: "stopped" } }),
-        ev("tool_use"),
-      ]),
-    ).toBe(false);
-    expect(hasOutstandingSubagents([])).toBe(false);
-    expect(hasOutstandingSubagents(undefined)).toBe(false);
-  });
-});
-
-describe("banner events", () => {
-  it("separates compact/notice/retry banners from regular events", () => {
-    const events = [
-      ev("thinking"),
-      ev("compact", { content: "compacted" }),
-      ev("notice", { content: "fyi", level: "notice" }),
-      ev("retry", { content: "retry" }),
-      ev("tool_use"),
-    ];
-    const { regular, banners, subagents } = splitEvents(events);
-    expect(regular.map((e) => e.kind)).toEqual(["thinking", "tool_use"]);
-    expect(banners.map((e) => e.kind)).toEqual(["compact", "notice", "retry"]);
-    expect(subagents).toEqual([]);
+  it("folds late child updates into the original task without reopening it or changing its neighbor", () => {
+    const first = start("first");
+    const second = start("second");
+    const progress = subagentEvent("subagent_progress", "first", { eventCount: 2, model: "opus" });
+    const stale = subagentEvent("subagent_progress", "first", { status: "running" });
+    const lifecycle = [first, ev("compact"), second, progress, done("first"), stale];
+    const read = tool("Read");
+    const { regular, banners, subagents } = splitEvents([
+      ...lifecycle,
+      ev("subagent_progress"),
+      read,
+    ]);
+    expect(regular).toEqual([read]);
+    expect(banners.map((e) => e.kind)).toEqual(["compact"]);
+    expect(subagents).toMatchObject([
+      {
+        kind: "subagent_done",
+        subagent: {
+          taskId: "first",
+          description: "first",
+          status: "completed",
+          eventCount: 0,
+          model: "opus",
+        },
+      },
+      { subagent: { taskId: "second", status: "running" } },
+    ]);
+    expect(hasOutstandingSubagents(subagents)).toBe(true);
+    expect(hasOutstandingSubagents(splitEvents([...subagents, done("second")]).subagents)).toBe(
+      false,
+    );
   });
 });
 
 describe("timelineBlocks", () => {
-  it("splits runs of ordinary events at every card, in timeline order", () => {
-    const events = [
-      ev("thinking"),
-      ev("tool_use", { toolName: "Read" }),
-      ev("subagent_start", { subagent: { taskId: "a", description: "review" } }),
-      ev("tool_use", { toolName: "Bash" }),
-      ev("retry", { content: "API retry 1/10" }),
-      ev("subagent_progress", { subagent: { taskId: "a", description: "", lastTool: "Grep" } }),
-      ev("tool_use", { toolName: "Edit" }),
-      ev("subagent_done", { subagent: { taskId: "a", description: "", status: "completed" } }),
-      ev("tool_use", { toolName: "Bash" }),
-    ];
-    const blocks = timelineBlocks(events);
-    expect(blocks.map((b) => b.kind)).toEqual(["steps", "subagent", "steps", "banner", "steps"]);
-    // Each step box counts only its own run.
-    expect((blocks[0] as { events: unknown[] }).events).toHaveLength(2);
-    expect((blocks[2] as { events: unknown[] }).events).toHaveLength(1);
-    expect((blocks[4] as { events: unknown[] }).events).toHaveLength(2);
-    // The card sits where the subagent started and carries its final state.
-    const card = (blocks[1] as { ev: StreamEvent }).ev;
-    expect(card.subagent?.status).toBe("completed");
-    expect(card.subagent?.description).toBe("review");
-  });
-
-  it("gives the panel's actions a line of their own; its reads stay in the steps", () => {
-    const events = [
-      ev("tool_use", { toolName: "Read" }),
-      ev("tool_use", { toolName: "mcp__panel__read_session" }),
-      ev("tool_use", { toolName: "mcp__panel__start_session" }),
-      ev("tool_use", { toolName: "Bash" }),
-      ev("tool_use", { toolName: "mcp__panel__message_session" }),
-      ev("tool_use", { toolName: "mcp__other__start_session" }),
-    ];
-    const blocks = timelineBlocks(events);
-    expect(blocks.map((b) => (b.kind === "action" ? `action:${b.action}` : b.kind))).toEqual([
-      "steps",
-      "action:start_session",
-      "steps",
-      "action:message_session",
-      "steps",
+  it("keeps the card at its start, splits step runs, and hides only the Agent tool behind a card", () => {
+    const read = tool("Read");
+    const shell = tool("Bash", "b");
+    const card = { ...start("agent"), toolUseId: "a" };
+    const shellCard = {
+      ...subagentEvent("subagent_start", "shell", { taskType: "local_bash", agentType: "shell" }),
+      toolUseId: "b",
+    };
+    const notice = ev("notice", { content: "fyi" });
+    const blocks = timelineBlocks([
+      tool("Agent", "a"),
+      card,
+      read,
+      shell,
+      shellCard,
+      notice,
+      done("agent"),
+      read,
     ]);
-    expect((blocks[0] as { events: StreamEvent[] }).events.map((e) => e.toolName)).toEqual([
-      "Read",
-      "mcp__panel__read_session",
+    expect(blocks).toMatchObject([
+      { kind: "subagent", ev: { subagent: { taskId: "agent", status: "completed" } } },
+      { kind: "steps", events: [read, shell] },
+      { kind: "subagent", ev: { subagent: { taskId: "shell" } } },
+      { kind: "banner", ev: notice },
+      { kind: "steps", events: [read] },
     ]);
-    expect(splitEvents(events).regular.map((e) => e.toolName)).not.toContain(
-      "mcp__panel__start_session",
-    );
   });
 
-  it("keeps consecutive cards as separate blocks and no empty step boxes", () => {
+  it("gives only actions in the panel namespace their own line", () => {
+    const read = tool("mcp__panel__read_session");
+    const impostor = tool("mcp__other__start_session");
     const events = [
-      ev("subagent_start", { subagent: { taskId: "a", description: "one" } }),
-      ev("subagent_start", { subagent: { taskId: "b", description: "two" } }),
-      ev("notice", { content: "n" }),
+      read,
+      tool("mcp__panel__start_session"),
+      impostor,
+      tool("mcp__panel__message_session"),
     ];
-    expect(timelineBlocks(events).map((b) => b.kind)).toEqual(["subagent", "subagent", "banner"]);
-    expect(timelineBlocks([])).toEqual([]);
-  });
-});
-
-describe("folded card identity", () => {
-  const card = (events: StreamEvent[]) =>
-    timelineBlocks(events).flatMap((b) => (b.kind === "subagent" ? [b.ev] : []))[0];
-
-  it("gives the same card object while its lifecycle events are unchanged", () => {
-    const start = ev("subagent_start", {
-      subagent: { taskId: "a", description: "d", status: "running" },
-    });
-    const done = ev("subagent_done", {
-      subagent: { taskId: "a", description: "", status: "completed" },
-    });
-    // A new events array (a stream frame elsewhere in the message) with the
-    // same card events: memo(SubAgentItem) must see the same props.
-    const first = card([ev("thinking"), start, done]);
-    expect(card([ev("thinking"), start, done, ev("tool_use")])).toBe(first);
-    expect(card([start, done])).toBe(first);
-    const stopped = ev("subagent_done", {
-      subagent: { taskId: "a", description: "", status: "stopped" },
-    });
-    const refolded = card([start, stopped]);
-    expect(refolded).not.toBe(first);
-    expect(refolded.subagent!.status).toBe("stopped");
-  });
-});
-
-describe("timelineBlocks details", () => {
-  it("uses the authoritative terminal count without losing the start's type", () => {
-    const events = [
-      ev("subagent_start", {
-        subagent: {
-          taskId: "a",
-          description: "review",
-          agentType: "Explore",
-          eventCount: 36,
-          model: "p/start",
-          effort: "low",
-        },
-      }),
-      ev("subagent_done", {
-        subagent: {
-          taskId: "a",
-          description: "",
-          status: "completed",
-          eventCount: 0,
-          effort: "high",
-        },
-      }),
-    ];
-    const card = (timelineBlocks(events)[0] as { ev: StreamEvent }).ev;
-    expect(card.subagent).toMatchObject({
-      status: "completed",
-      eventCount: 0,
-      model: "p/start",
-      effort: "high",
-      agentType: "Explore",
-      description: "review",
-    });
+    expect(timelineBlocks(events)).toMatchObject([
+      { kind: "steps", events: [read] },
+      { kind: "action", action: "start_session" },
+      { kind: "steps", events: [impostor] },
+      { kind: "action", action: "message_session" },
+    ]);
+    expect(splitEvents(events).regular).toEqual([read, impostor]);
   });
 
-  it("hides the tool_use that spawned a card; per-block step numbers are not boundaries", () => {
-    const events = [
-      ev("tool_use", { toolName: "Agent", toolUseId: "t1", step: 1 }),
-      ev("subagent_start", { toolUseId: "t1", subagent: { taskId: "a", description: "d" } }),
-      ev("tool_use", { toolName: "Read", step: 2 }),
-      ev("thinking", { step: 3 }),
-      ev("tool_use", { toolName: "Bash", step: 4 }),
-    ];
-    const blocks = timelineBlocks(events);
-    expect(blocks.map((b) => b.kind)).toEqual(["subagent", "steps"]);
-    expect((blocks[1] as { events: unknown[] }).events).toHaveLength(3);
-    expect(splitEvents(events).regular).toHaveLength(3);
-  });
-});
-
-describe("shell cards keep their tool call", () => {
-  it("hides only the tool_use behind an agent card", () => {
-    const events = [
-      ev("tool_use", { toolName: "Bash", toolUseId: "b1" }),
-      ev("subagent_start", {
-        toolUseId: "b1",
-        subagent: { taskId: "s", description: "bg", taskType: "local_bash", agentType: "shell" },
-      }),
-      ev("tool_use", { toolName: "Agent", toolUseId: "a1" }),
-      ev("subagent_start", {
-        toolUseId: "a1",
-        subagent: { taskId: "t", description: "review", taskType: "local_agent" },
-      }),
-    ];
-    expect(splitEvents(events).regular.map((e) => e.toolUseId)).toEqual(["b1"]);
-    expect(timelineBlocks(events).map((b) => b.kind)).toEqual(["steps", "subagent", "subagent"]);
+  it("reuses a folded card for unrelated rows but replaces it after settlement changes", () => {
+    const started = start("task");
+    const finished = done("task");
+    const card = (...events: Parameters<typeof timelineBlocks>[0]) =>
+      timelineBlocks([started, ...events]).find((b) => b.kind === "subagent")?.ev;
+    const completed = card(finished);
+    expect(card(finished, tool("Read"))).toBe(completed);
+    const stopped = card(subagentEvent("subagent_done", "task", { status: "stopped" }));
+    expect(stopped).not.toBe(completed);
+    expect(stopped?.subagent?.status).toBe("stopped");
   });
 });

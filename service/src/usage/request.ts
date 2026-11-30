@@ -25,6 +25,7 @@ export function parseUsageRequest(
     "channel",
     "model",
     "workspace",
+    "workspaceId",
     "session",
     "turn",
     ...(view === "journey" ? ["cursor", "page"] : []),
@@ -70,7 +71,7 @@ export function parseUsageRequest(
     unit,
     ...(source && { source }),
   };
-  for (const key of ["channel", "model", "workspace", "session", "turn"] as const) {
+  for (const key of ["channel", "model", "workspace", "workspaceId", "session", "turn"] as const) {
     const value = params.get(key);
     if (value !== null) filters[key] = value;
   }

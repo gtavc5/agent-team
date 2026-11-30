@@ -1,6 +1,4 @@
-// The fixture script: what a recorded interaction does and why it exists.
-// No test or SDK dependencies, so scripts/capture-sdk.ts can load fixtures
-// under plain node.
+// The capture scripts load this tape schema under plain Node.
 import type { Message } from "../../src/workspace/workspace";
 import type { PromptEnvelope, StreamEvent, UsageStats } from "../../src/session/types";
 import type { RpcMessage } from "../../src/session/codex-rpc";
@@ -10,22 +8,9 @@ import { z } from "zod";
 export type Backend = "codex" | "pi";
 
 export type Step =
-  // Codex: turn/start when no turn runs, turn/steer into the running one.
-  // `requeued`: the panel sends it by itself (a steered message the stopped
-  // turn never read, back from the queue); the replay only expects it.
   | { op: "send"; text: string; requeued?: true }
-  // Recording pacing only: "result" = the turn's result frame arrived,
-  // "idle" = result and no live background task, a number = milliseconds,
-  // { frame } = a frame whose JSON contains the string arrived.
   | { op: "wait"; for: "result" | "idle" | number | { frame: string } }
-  // End the backend process (a server restart); the next send resumes.
-  | { op: "end" }
-  // The user's Stop button mid-turn.
-  | { op: "abort" }
-  // Query.interrupt() / turn/interrupt: stop the running turn, keep the process.
-  | { op: "interrupt" }
-  // Codex: thread/compact/start, the user's /compact.
-  | { op: "compact" }
+  | { op: "end" | "abort" | "interrupt" | "compact" }
   | { op: "image"; text: string; seed: number }
   | { op: "uiDialogResponse"; requestId: string; confirmed: boolean }
   | { op: "panelCall"; callId: string }
@@ -98,7 +83,7 @@ export interface Fixture {
   // limit is recorded without spending the account's.
   api?: "usage-limit";
   steps: Step[];
-  // Runs real project tools over Panel HTTP at the tape's tool anchors.
+  // Runs real project tools over panel RPC at the tape's tool anchors.
   piProject?: true;
   verify?: (replay: Replay) => void;
 }
@@ -177,12 +162,14 @@ export type Entry = { t: number } & (
   | { step: Step & { i: number } }
   | { frame: unknown }
   | { artifacts: Record<string, unknown[]> }
-  // A JSON-RPC message the recorder sent to the backend.
+  | {
+      panel:
+        | { kind: "status"; result: unknown }
+        | Extract<import("../../src/session/panel-dispatch").PanelEvent, { kind: "jobs_changed" }>;
+    }
   | { sent: unknown }
   | { error: string }
-  // The backend's event stream closed (process exit).
   | { close: true }
-  // A control request the recorder made (interrupt, stop_task) and its answer;
   | { control: { op: string; taskId?: string; response?: unknown; error?: string } }
 );
 

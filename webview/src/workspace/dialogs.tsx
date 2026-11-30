@@ -71,6 +71,28 @@ export function ConfirmDialog({
   );
 }
 
+function FormActions({
+  label,
+  disabled,
+  onClose,
+}: {
+  label: string;
+  disabled: boolean;
+  onClose: () => void;
+}) {
+  const tr = useWorkspaceT();
+  return (
+    <div className="dialog-actions">
+      <button type="button" className="btn-secondary" onClick={onClose}>
+        {tr("cancel")}
+      </button>
+      <button type="submit" className="btn-primary" disabled={disabled}>
+        {label}
+      </button>
+    </div>
+  );
+}
+
 const BACKEND_GROUPS: Array<[ModelOption["backend"], string]> = [
   ["pi", "Pi"],
   ["codex", "Codex"],
@@ -269,14 +291,7 @@ export function AddAgentDialog({
         </label>
       )}
 
-      <div className="dialog-actions">
-        <button type="button" className="btn-secondary" onClick={onClose}>
-          {tr("cancel")}
-        </button>
-        <button type="submit" className="btn-primary" disabled={!model}>
-          {tr("add")}
-        </button>
-      </div>
+      <FormActions label={tr("add")} disabled={!model} onClose={onClose} />
     </DialogFrame>
   );
 }
@@ -326,17 +341,17 @@ export function CodexSetupDialog({
   };
 
   const statusNote = (() => {
-    if (rechecking) return "Checking Codex sign-in…";
+    if (rechecking) return tr("codexCheckingSignIn");
     if (codexAuth?.authenticated) return tr("codexSignedIn");
     if (codexAuth?.status === "error") {
       return codexAuth.error
         ? tr("checkFailed", { error: codexAuth.error })
-        : "Check failed. Try Re-check again.";
+        : tr("codexCheckFailedRetry");
     }
     if (codexAuth?.status === "unavailable") {
       return tr("codexCliUnavailable");
     }
-    if (!codexAuth?.checkedAt) return "Waiting for the Codex sign-in status…";
+    if (!codexAuth?.checkedAt) return tr("codexWaitingStatus");
     return checkRequested ? tr("codexStillNotSignedIn") : null;
   })();
 
@@ -451,14 +466,7 @@ export function CreateProjectDialog({
         <span>{tr("createWithoutGit")}</span>
       </label>
       <p className="dialog-help">{tr("createWithoutGitHelp")}</p>
-      <div className="dialog-actions">
-        <button type="button" className="btn-secondary" onClick={onClose}>
-          {tr("cancel")}
-        </button>
-        <button type="submit" className="btn-primary" disabled={!canSubmit}>
-          {tr("createProject")}
-        </button>
-      </div>
+      <FormActions label={tr("createProject")} disabled={!canSubmit} onClose={onClose} />
     </DialogFrame>
   );
 }
@@ -714,14 +722,7 @@ export function CreateWorkspaceDialog({
           </select>
         </label>
       )}
-      <div className="dialog-actions">
-        <button type="button" className="btn-secondary" onClick={onClose}>
-          {tr("cancel")}
-        </button>
-        <button type="submit" className="btn-primary" disabled={!canSubmit}>
-          {tr("createSession")}
-        </button>
-      </div>
+      <FormActions label={tr("createSession")} disabled={!canSubmit} onClose={onClose} />
     </DialogFrame>
   );
 }

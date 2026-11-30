@@ -155,22 +155,21 @@ export class AppServerClient {
     },
   ) {
     transport.onMessage((msg) => {
-      if (msg.method && msg.id != null) {
+      if (msg.method) {
+        const params = (msg.params ?? {}) as Record<string, unknown>;
         const id = msg.id;
-        handlers.request(msg.method, (msg.params ?? {}) as Record<string, unknown>).then(
-          (result) => transport.write({ id, result }),
-          (e: unknown) =>
-            transport.write({
-              id,
-              error: { code: -32603, message: e instanceof Error ? e.message : String(e) },
-            }),
-        );
-      } else if (msg.method) {
-        handlers.notification(
-          msg.method,
-          (msg.params ?? {}) as Record<string, unknown>,
-          msg.emittedAtMs,
-        );
+        if (id == null) {
+          handlers.notification(msg.method, params, msg.emittedAtMs);
+        } else {
+          handlers.request(msg.method, params).then(
+            (result) => transport.write({ id, result }),
+            (e: unknown) =>
+              transport.write({
+                id,
+                error: { code: -32603, message: e instanceof Error ? e.message : String(e) },
+              }),
+          );
+        }
       } else if (typeof msg.id === "number") {
         const p = this.pending.get(msg.id);
         if (!p) return;
@@ -191,7 +190,7 @@ export class AppServerClient {
     if (this.closed) return Promise.reject(new Error(this.closed));
     const id = ++this.nextId;
     return new Promise<T>((resolve, reject) => {
-      this.pending.set(id, { method, resolve: resolve, reject });
+      this.pending.set(id, { method, resolve, reject });
       this.transport.write({ id, method, params });
     });
   }
@@ -270,7 +269,8 @@ export interface RateLimitSnapshot {
 export type CodexAccount =
   | { type: "apiKey" }
   | { type: "chatgpt"; email: string | null; planType: string }
-  | { type: "amazonBedrock"; usesCodexManagedCredentials: boolean };
+  | { type: "amazonBedrock"; usesCodexManagedCredentials: boolean }
+  | { type: "gcp" };
 
 export interface GetAccountResponse {
   account: CodexAccount | null;
@@ -306,13 +306,12 @@ export interface DynamicToolCallResponse {
   success: boolean;
 }
 
-export type ThreadItem =
-  | { type: "userMessage"; id: string; clientId: string | null; content: unknown[] }
-  | { type: "agentMessage"; id: string; text: string }
-  | { type: "reasoning"; id: string; summary: string[]; content: string[] }
+export type ThreadItem = { id: string } & (
+  | { type: "userMessage"; clientId: string | null; content: unknown[] }
+  | { type: "agentMessage"; text: string }
+  | { type: "reasoning"; summary: string[]; content: string[] }
   | {
       type: "commandExecution";
-      id: string;
       command: string;
       commandActions: Array<{ type: string; command: string }>;
       status: "inProgress" | "completed" | "failed" | "declined";
@@ -322,13 +321,11 @@ export type ThreadItem =
     }
   | {
       type: "fileChange";
-      id: string;
       changes: Array<{ path: string; kind: { type: "add" | "delete" | "update" }; diff: string }>;
       status: "inProgress" | "completed" | "failed" | "declined";
     }
   | {
       type: "mcpToolCall";
-      id: string;
       server: string;
       tool: string;
       arguments: unknown;
@@ -338,7 +335,6 @@ export type ThreadItem =
     }
   | {
       type: "dynamicToolCall";
-      id: string;
       namespace: string | null;
       tool: string;
       arguments: unknown;
@@ -349,7 +345,6 @@ export type ThreadItem =
     }
   | {
       type: "collabAgentToolCall";
-      id: string;
       tool: string;
       status: string;
       receiverThreadIds: string[];
@@ -357,12 +352,12 @@ export type ThreadItem =
     }
   | {
       type: "subAgentActivity";
-      id: string;
       kind: "started" | "interacted" | "interrupted" | "completed";
       agentThreadId: string;
       agentPath: string;
     }
-  | { type: "webSearch"; id: string; query: string }
-  | { type: "imageView"; id: string; path: string }
-  | { type: "plan"; id: string; text: string }
-  | { type: "contextCompaction"; id: string };
+  | { type: "webSearch"; query: string }
+  | { type: "imageView"; path: string }
+  | { type: "plan"; text: string }
+  | { type: "contextCompaction" }
+);

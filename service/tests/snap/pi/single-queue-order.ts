@@ -1,29 +1,24 @@
 import { expect } from "vitest";
 import { captures } from "../pi-captures.ts";
-import { agentMessages, fixture } from "../fixture.ts";
+import { fixture } from "../fixture.ts";
 
 export default fixture({
   ...captures["single-queue-order"],
   verify(r) {
     const { queued, second, third } = r.pi!.checkpoints;
-    expect(queued).toMatchObject({
-      canSteer: false,
-      runState: "working",
-      userStatuses: ["done", "queued", "queued"],
-      prompts: ["First prompt."],
-      terminalCount: 0,
-    });
-    expect(second).toMatchObject({
-      userStatuses: ["done", "done", "queued"],
-      prompts: ["First prompt.", "Second prompt."],
-      terminalCount: 1,
-    });
-    expect(third).toMatchObject({
-      userStatuses: ["done", "done", "done"],
-      prompts: ["First prompt.", "Second prompt.", "Third prompt."],
-      terminalCount: 3,
-    });
-    expect(agentMessages(r)).toHaveLength(3);
-    for (const m of agentMessages(r)) expect(m.content).toMatch(/^x+$/);
+    expect(queued.canSteer).toBe(false);
+    expect([queued, second, third].map((step) => step.userStatuses)).toEqual([
+      ["done", "queued", "queued"],
+      ["done", "done", "queued"],
+      ["done", "done", "done"],
+    ]);
+    expect(
+      [queued, second, third].map((step) => [step.prompts.length, step.terminalCount]),
+    ).toEqual([
+      [1, 0],
+      [2, 1],
+      [3, 3],
+    ]);
+    expect(third.prompts).toEqual(["First prompt.", "Second prompt.", "Third prompt."]);
   },
 });

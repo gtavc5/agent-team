@@ -108,19 +108,12 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
     const prefix = /^\/_yaat\/([a-f0-9-]+)(?=\/)/.exec(path);
     const observer = prefix && routes.get(prefix[1]);
     if (prefix) {
-      if (!observer) {
-        json(res, 410, { error: "session_retired" });
-        return;
-      }
+      if (!observer) return json(res, 410, { error: "session_retired" });
       path = path.slice(prefix[0].length);
     }
-    if (req.method === "GET" && path === "/__health") {
-      json(res, 200, health());
-      return;
-    }
+    if (req.method === "GET" && path === "/__health") return json(res, 200, health());
     if (!path.startsWith("/") || path.startsWith("//")) {
-      json(res, 400, { error: "invalid_path" });
-      return;
+      return json(res, 400, { error: "invalid_path" });
     }
     const method = req.method ?? "GET";
     const start = performance.now();
@@ -255,13 +248,12 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
           row.circuitBreakerTripped = true;
           row.errorClass = "circuit_breaker";
           row.statusCode = 503;
-          json(res, 503, {
+          return json(res, 503, {
             error: row.errorClass,
             model: row.model,
             attempts: exhausted.attempts,
             elapsedWaitMs: exhausted.wait,
           });
-          return;
         }
         row.attempts++;
         const attempt = performance.now();
@@ -287,24 +279,26 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
             }
           }
           row.statusCode = 502;
-          json(res, 502, { error: row.errorClass });
-          return;
+          return json(res, 502, { error: row.errorClass });
         }
         row.ttfbMs = Math.round(performance.now() - start);
         row.statusCode = reply.status;
         row.httpProto = reply.httpProto;
         row.connReused = reply.connReused;
         row.tlsHandshakeMs = reply.tlsHandshakeMs;
-        if (reply.status >= 200 && reply.status < 300 && key) budget.clear(key);
+        const successful = reply.status >= 200 && reply.status < 300;
+        if (successful && key) budget.clear(key);
         row.errorClass = null;
+        // agy can act on an HTTP rejection before it consumes the body. Publish
+        // status-only evidence before forwarding headers; never sample its text.
+        const observeBody = row.isStream ? reply.status === 429 : reply.status === 200;
+        const publish = (bytes?: Buffer) =>
+          observe?.(ccpaObservation(operation, row.model, reply.status, reply.headers, bytes));
+        if (!observeBody) publish();
         res.writeHead(reply.status, reply.headers);
         res.flushHeaders();
         let sample: Buffer[] | undefined;
-        if (
-          observe &&
-          observationSlots > 0 &&
-          (row.isStream ? reply.status === 429 : reply.status === 200)
-        ) {
+        if (observe && observeBody && observationSlots > 0) {
           observationSlots--;
           observingBody = true;
           sample = [];
@@ -315,18 +309,9 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
           else sample = undefined;
           if (!res.write(chunk)) await once(res, "drain", { signal: control.signal });
         }
-        if (observe)
-          observe(
-            ccpaObservation(
-              operation,
-              row.model,
-              reply.status,
-              reply.headers,
-              sample && Buffer.concat(sample),
-            ),
-          );
+        if (observeBody) publish(sample && Buffer.concat(sample));
         res.end();
-        row.proxyRetryRecovered = row.attempts > 1 && reply.status >= 200 && reply.status < 300;
+        row.proxyRetryRecovered = row.attempts > 1 && successful;
         return;
       }
     } catch {

@@ -234,6 +234,9 @@ function enrichSubagent(events: StreamEvent[], patch: SubAgentInfo): void {
       subagent: {
         ...sa,
         ...(revision != null && { transcriptRevision: revision }),
+        ...(patch.description && { description: patch.description }),
+        ...(patch.agentType != null && { agentType: patch.agentType }),
+        ...(patch.usage != null && { usage: patch.usage }),
         ...(patch.model != null && { model: patch.model }),
         ...(patch.effort != null && { effort: patch.effort }),
         ...(patch.durationMs != null && { durationMs: patch.durationMs }),

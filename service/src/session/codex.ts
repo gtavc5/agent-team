@@ -15,6 +15,7 @@ import {
   SessionState,
   PromptEnvelope,
   InputTrigger,
+  type NoticeLevel,
   SendHooks,
   SendReceipt,
   fenced,
@@ -59,6 +60,7 @@ type ModelLifecycle = {
   step?: { turnId: string; id: string; itemIds: Set<string>; firstDelta: boolean };
 };
 type ChildLifecycle = ModelLifecycle & { turnId?: string };
+type SubagentCard = { description: string; startedAt: number; lastText: string; done: boolean };
 
 type UsageThreadModel = { model?: string; modelProvider?: string };
 type OpenThreadResponse = UsageThreadModel & { thread: CodexThread };
@@ -128,7 +130,6 @@ const CAPACITY_CONTINUE = [
 // tests/snap/codex.
 export class CodexSession extends EventEmitter {
   sessionId: string | null = null;
-  config: SessionConfig;
   usage: UsageStats = {
     input_tokens: 0,
     output_tokens: 0,
@@ -192,10 +193,7 @@ export class CodexSession extends EventEmitter {
   // is shown once.
   private warned = new Set<string>();
   // Subagent threads by id, as cards of the turn that spawned them.
-  private subagents = new Map<
-    string,
-    { description: string; startedAt: number; lastText: string; done: boolean }
-  >();
+  private subagents = new Map<string, SubagentCard>();
 
   private readonly lifecycle: ReturnType<typeof lifecycleWriter>;
   private inputTrigger: InputTrigger = "auto";
@@ -207,11 +205,10 @@ export class CodexSession extends EventEmitter {
   private readonly recordedUsageIds = new Set<string>();
 
   constructor(
-    config: SessionConfig,
+    public config: SessionConfig,
     private readonly usageRecorder?: UsageRecorder,
   ) {
     super();
-    this.config = config;
     this.lifecycle = lifecycleWriter(config, "codex", () => this.sessionId);
   }
 
@@ -257,7 +254,7 @@ export class CodexSession extends EventEmitter {
     this.config.goal = goal ?? undefined;
   }
 
-  // Codex retains tool declarations in the thread. Refresh project
+  // Codex retains tool declarations in the thread. Refresh panel
   // instructions on start/resume, without mutating an active turn.
   setPanelTools(tools: PanelToolset | null): void {
     this.panelTools = tools;
@@ -272,6 +269,7 @@ export class CodexSession extends EventEmitter {
   }
 
   private connect(requireExistingThread = false): Promise<AppServerClient> {
+    if (this.client && this.launched !== this.launchKey()) this.closeProcess();
     if (this.client && !this.client.closed && !this.connecting) {
       return Promise.resolve(this.client);
     }
@@ -339,6 +337,7 @@ export class CodexSession extends EventEmitter {
       approvalPolicy: "never",
       serviceTier: this.serviceTier(),
       ...(window && { config: { model_context_window: window } }),
+      ...(this.panelTools?.instructions && { developerInstructions: this.panelTools.instructions }),
     };
   }
 
@@ -352,7 +351,6 @@ export class CodexSession extends EventEmitter {
         const res = await client.request<OpenThreadResponse>("thread/resume", {
           threadId,
           ...this.threadParams(),
-          ...(this.panelTools && { developerInstructions: this.panelTools.instructions }),
           excludeTurns: true,
         });
         if (requireExistingThread && res?.thread?.id !== threadId)
@@ -365,18 +363,16 @@ export class CodexSession extends EventEmitter {
           !THREAD_GONE.test(e.message)
         )
           throw e;
-        this.emit("event", {
-          kind: "notice",
-          level: "warning",
-          content: `The Codex thread could not be resumed (${e.message}); this is a fresh thread without the earlier conversation.`,
-        });
+        this.notice(
+          "warning",
+          `The Codex thread could not be resumed (${e.message}); this is a fresh thread without the earlier conversation.`,
+        );
       }
     }
     if (requireExistingThread) throw new Error("Missing Codex thread for recovery");
     const res = await client.request<OpenThreadResponse>("thread/start", {
       ...this.threadParams(),
-      ...(this.panelTools && {
-        developerInstructions: this.panelTools.instructions,
+      ...(this.panelTools?.tools.length && {
         dynamicTools: [this.panelNamespace(this.panelTools)],
       }),
     });
@@ -414,20 +410,20 @@ export class CodexSession extends EventEmitter {
 
   async send(input: string | PromptEnvelope, hooks?: SendHooks): Promise<SendReceipt | void> {
     if (this.busy) throw new Error("Session is busy");
-    const message = typeof input === "string" ? input : input.text;
-    const panelContext = typeof input === "string" ? undefined : input.panelContext;
-    const compact = panelContext === undefined && message.trim() === "/compact";
+    const prompt: PromptEnvelope =
+      typeof input === "string" ? { text: input, inputId: "codex" } : input;
+    const { text, panelContext } = prompt;
+    const compact = panelContext === undefined && text.trim() === "/compact";
     // Paired manual input is a fresh human turn. Workspace supplies only
     // new panel context, so send both items as supplied without a proof gate.
     const recovery =
-      typeof input !== "string" &&
       panelContext === undefined &&
-      input.trigger === "system" &&
-      input.inputId === input.reportId
-        ? input.recovery
+      prompt.trigger === "system" &&
+      prompt.inputId === prompt.reportId
+        ? prompt.recovery
         : undefined;
     const previous = recovery?.supersedes.length ? this.recoveryProof : null;
-    let texts = panelContext === undefined ? [message] : [panelContext, message];
+    let texts = panelContext === undefined ? [text] : [panelContext, text];
     if (recovery?.supersedes.length) {
       if (
         !previous ||
@@ -443,8 +439,8 @@ export class CodexSession extends EventEmitter {
     } else if (recovery?.delta !== undefined) return RECOVERY_REJECTED;
     if (!previous) this.recoveryProof = null;
     this.beginTurn(!compact && texts.length > 0);
-    this.inputTrigger = typeof input === "string" ? "user" : (input.trigger ?? "user");
-    this.roomDiscussion = typeof input !== "string" && input.roomDiscussion === true;
+    this.inputTrigger = prompt.trigger ?? "user";
+    this.roomDiscussion = prompt.roomDiscussion === true;
     this.rootLifecycle.trigger = this.inputTrigger;
     this.compacting = compact;
     // A turn stopped and replaced meanwhile: what this one's requests do
@@ -452,7 +448,6 @@ export class CodexSession extends EventEmitter {
     const generation = this.generation;
     let writeClaimed = false;
     try {
-      if (this.client && this.launched !== this.launchKey()) this.closeProcess();
       const client = await this.connect(!!previous);
       if (generation !== this.generation)
         return { disposition: "rejected", error: "Codex dispatch cancelled" };
@@ -477,8 +472,8 @@ export class CodexSession extends EventEmitter {
         this.recoveryProof = null;
       }
       hooks?.onBeforeWrite?.({
-        inputId: typeof input === "string" ? "codex" : input.inputId,
-        reportId: typeof input === "string" ? undefined : input.reportId,
+        inputId: prompt.inputId,
+        reportId: prompt.reportId,
         generation,
         beforeLeafId: null,
         beforeEntryCount: 0,
@@ -489,10 +484,10 @@ export class CodexSession extends EventEmitter {
       if (compact) {
         await client.request("thread/compact/start", { threadId });
       } else {
-        if (recovery && typeof input !== "string") {
+        if (recovery) {
           this.recoveryAttempt = {
             outageId: recovery.outageId,
-            inputId: input.inputId,
+            inputId: prompt.inputId,
             textHash: texts.length ? recoveryTextHash(texts[0]) : null,
           };
         }
@@ -573,26 +568,23 @@ export class CodexSession extends EventEmitter {
       kind: "retry",
       content: `${error.message} Retrying in ${Math.ceil(delay / 1000)}s (${this.capacityRetries}/${delays.length}).`,
     });
-    this.turnId = null;
-    this.turnContext = null;
-    this.turnStarted = false;
-    this.interruptSent = false;
-    this.turnError = null;
-    this.inputTrigger = "auto";
-    this.rootLifecycle = { trigger: "auto" };
+    this.resetTurnAttempt();
     // Dropped with the failed turn, like a stopped one's: the queue runs them.
-    const unread = this.steers.splice(0);
-    if (unread.length) this.emit("unread", unread);
+    this.releaseUnreadSteers();
     const generation = this.generation;
     this.capacityRetry = setTimeout(() => void this.carryOn(generation), delay);
     return true;
+  }
+
+  private cancelCapacityRetry(): void {
+    clearTimeout(this.capacityRetry ?? undefined);
+    this.capacityRetry = null;
   }
 
   private async carryOn(generation: number): Promise<void> {
     this.capacityRetry = null;
     this.awaitingPrompt = true;
     try {
-      if (this.client && this.launched !== this.launchKey()) this.closeProcess();
       const client = await this.connect();
       // Not when codex carried on by itself meanwhile.
       if (generation === this.generation && !this.turnId) {
@@ -676,6 +668,11 @@ export class CodexSession extends EventEmitter {
     for (const release of this.turnWaiters.splice(0)) release();
   }
 
+  private releaseUnreadSteers(): void {
+    const unread = this.steers.splice(0);
+    if (unread.length) this.emit("unread", unread);
+  }
+
   // Ends the process. A turn it cuts off ends without a terminal event; the
   // workspace closes its message itself.
   abort(): void {
@@ -712,8 +709,7 @@ export class CodexSession extends EventEmitter {
     const client = this.client;
     this.client = null;
     this.connecting = null;
-    this.stopSubagents();
-    this.commandsInFlight.clear();
+    this.clearProcessActivity();
     if (client?.exited && !client.closed) {
       const exited = client.exited;
       this.retiring.add(exited);
@@ -726,21 +722,26 @@ export class CodexSession extends EventEmitter {
     if (client !== this.client) return;
     if (this.busy) this.recoveryProof = null;
     this.client = null;
-    this.stopSubagents();
-    this.commandsInFlight.clear();
+    this.clearProcessActivity();
     if (this.busy) this.failTurn(reason);
+  }
+
+  private resetTurnAttempt(): void {
+    this.turnId = null;
+    this.turnContext = null;
+    this.turnStarted = false;
+    this.interruptSent = false;
+    this.turnError = null;
+    this.inputTrigger = "auto";
+    this.rootLifecycle = { trigger: "auto" };
   }
 
   private beginTurn(withPrompt: boolean): void {
     this.generation++;
     this.busy = true;
-    this.turnId = null;
-    this.turnContext = null;
-    this.turnStarted = false;
+    this.resetTurnAttempt();
     this.turnStartedAt = Date.now();
     this.interruptRequested = false;
-    this.interruptSent = false;
-    this.turnError = null;
     this.recoveryAttempt = null;
     this.capacityRetries = 0;
     this.roomDiscussion = false;
@@ -748,8 +749,6 @@ export class CodexSession extends EventEmitter {
     this.awaitingPrompt = withPrompt;
     this.steers = [];
     this.steerTriggers.clear();
-    this.inputTrigger = "auto";
-    this.rootLifecycle = { trigger: "auto" };
     this.textEmitted = false;
     this.itemText.clear();
     this.itemStartedAt.clear();
@@ -765,15 +764,13 @@ export class CodexSession extends EventEmitter {
     if (terminal?.context !== undefined) this.context = terminal.context;
     this.busy = false;
     this.recoveryAttempt = null;
-    clearTimeout(this.capacityRetry ?? undefined);
-    this.capacityRetry = null;
+    this.cancelCapacityRetry();
     this.turnId = null;
     this.interruptRequested = false;
     this.usage.turns++;
     this.usage.duration_ms += Date.now() - this.turnStartedAt;
     this.releaseTurnWaiters();
-    const unread = this.steers.splice(0);
-    if (unread.length) this.emit("unread", unread);
+    this.releaseUnreadSteers();
     if (terminal) this.emit("event", terminal);
     this.emit("runState", "idle");
   }
@@ -793,31 +790,16 @@ export class CodexSession extends EventEmitter {
     this.openTools.clear();
   }
 
-  // The process is gone, and the subagents it ran with it.
-  private stopSubagents(): void {
+  // The process is gone, and the commands and subagents it ran with it.
+  private clearProcessActivity(): void {
     for (const [taskId, card] of this.subagents) {
-      if (card.done) continue;
-      card.done = true;
-      this.emit("event", {
-        kind: "subagent_done",
-        content: "",
-        subagent: {
-          taskId,
-          description: card.description,
-          status: "stopped",
-          durationMs: Date.now() - card.startedAt,
-        },
-      });
+      if (!card.done) this.finishSubagent(taskId, card);
     }
+    this.commandsInFlight.clear();
   }
 
   private completeTurn(turn: CodexTurn): void {
     if (!this.busy || (this.turnId && turn.id !== this.turnId)) return;
-    if (turn.status === "interrupted") {
-      this.closeTools("(interrupted)");
-      this.endTurn(this.resultEvent(true));
-      return;
-    }
     if (turn.status === "failed") {
       const error = turn.error ?? this.turnError;
       const recovery = this.recoveryAttempt;
@@ -854,17 +836,12 @@ export class CodexSession extends EventEmitter {
         return;
       }
       if (error?.codexErrorInfo === "serverOverloaded" && this.retryAfterCapacity(error)) return;
-      this.endTurn(
-        codexTerminalError(
-          `[Codex error] ${errorText(error?.message)}`,
-          error?.message,
-          error?.codexErrorInfo ?? this.turnError?.codexErrorInfo,
-        ),
-      );
+      this.endTurn(codexTerminalError(error, this.turnError));
       return;
     }
-    this.closeTools("(no result)");
-    this.endTurn(this.resultEvent(false));
+    const interrupted = turn.status === "interrupted";
+    this.closeTools(interrupted ? "(interrupted)" : "(no result)");
+    this.endTurn(this.resultEvent(interrupted));
   }
 
   private resultEvent(interrupted: boolean): StreamEvent {
@@ -900,14 +877,13 @@ export class CodexSession extends EventEmitter {
   private onRequest(method: string, params: Record<string, unknown>): Promise<unknown> {
     this.recoveryAttempt = null;
     this.recoveryProof = null;
-    if (method === "item/tool/call") {
-      this.panelCalls++;
-      this.emit("deploy_activity");
-      return this.callTool(params as unknown as DynamicToolCallParams).finally(
-        () => this.panelCalls--,
-      );
-    }
-    return Promise.reject(new Error(`agent-team does not answer ${method}`));
+    if (method !== "item/tool/call")
+      return Promise.reject(new Error(`agent-team does not answer ${method}`));
+    this.panelCalls++;
+    this.emit("deploy_activity");
+    return this.callTool(params as unknown as DynamicToolCallParams).finally(
+      () => this.panelCalls--,
+    );
   }
 
   private async callTool(call: DynamicToolCallParams): Promise<DynamicToolCallResponse> {
@@ -938,10 +914,11 @@ export class CodexSession extends EventEmitter {
     const root = threadId === this.sessionId;
     const child = threadId && !root ? this.childLifecycles.get(threadId) : undefined;
     const lifecycle = this.lifecycle ? (root ? this.rootLifecycle : child) : undefined;
-    const item = params.item as ThreadItem | undefined;
-    if (this.recoveryAttempt || this.recoveryProof) {
+    const started = method === "item/started";
+    const itemBoundary = started || method === "item/completed";
+    const item = itemBoundary ? (params.item as ThreadItem | undefined) : undefined;
+    if (this.recoveryAttempt || this.recoveryProof)
       this.observeRecovery(method, params, root, item);
-    }
     const isDelta =
       method === "item/agentMessage/delta" || method === "item/reasoning/summaryTextDelta";
     const step = lifecycle?.step;
@@ -953,47 +930,27 @@ export class CodexSession extends EventEmitter {
     if (
       lifecycle &&
       threadId &&
-      (method === "turn/started" ||
-        method === "turn/completed" ||
-        method === "item/started" ||
-        method === "item/completed")
+      (itemBoundary || method === "turn/started" || method === "turn/completed")
     ) {
       this.noteLifecycleBoundary(threadId, lifecycle, method, params, item, child);
     }
     if (item?.type === "commandExecution") {
-      if (method === "item/started") this.commandsInFlight.add(item.id);
-      if (method === "item/completed") this.commandsInFlight.delete(item.id);
+      if (started) this.commandsInFlight.add(item.id);
+      else this.commandsInFlight.delete(item.id);
     }
-    if (method === "turn/started" || method === "item/started") this.emit("deploy_activity");
-    if (threadId && (this.usageRecorder || this.lifecycle) && this.usageThreads.has(threadId)) {
-      if (
-        (method === "item/started" || method === "item/completed") &&
-        item?.type === "subAgentActivity" &&
-        typeof item.agentThreadId === "string" &&
-        item.agentThreadId &&
-        !this.usageThreads.has(item.agentThreadId)
-      ) {
-        this.usageThreads.set(item.agentThreadId, {});
-        if (this.lifecycle) this.childLifecycles.set(item.agentThreadId, { trigger: "subagent" });
-      } else if (method === "thread/settings/updated") {
+    if (method === "turn/started" || started) this.emit("deploy_activity");
+    if (threadId && this.usageThreads.has(threadId)) {
+      if (method === "thread/settings/updated") {
         const settings = params.threadSettings as UsageThreadModel | undefined;
         if (settings) this.usageThreads.set(threadId, settings);
       } else if (method === "thread/tokenUsage/updated") {
-        this.recordTokenUsage(
-          threadId,
-          params.turnId,
-          params.tokenUsage,
-          emittedAtMs,
-          lifecycleAt,
-          lifecycle,
-          child,
-        );
-      } else if (item && (method === "item/started" || method === "item/completed")) {
-        this.recordUsageItem(threadId, params, item, method, emittedAtMs);
+        this.recordTokenUsage(threadId, params, emittedAtMs, lifecycleAt, lifecycle, child);
+      } else if (item) {
+        this.recordUsageItem(threadId, params, item, started, emittedAtMs);
       }
     }
     if (threadId && !root) {
-      this.onSubagentNotification(threadId, method, params);
+      if (item) this.projectSubagentItem(threadId, item, started);
       return;
     }
     switch (method) {
@@ -1002,53 +959,37 @@ export class CodexSession extends EventEmitter {
         if (!this.busy) {
           // A turn codex started itself (a goal carrying on).
           this.beginTurn(false);
-          this.emit("event", { kind: "notice", level: "wakeup", content: "Codex carried on" });
+          this.notice("wakeup", "Codex carried on");
         }
-        clearTimeout(this.capacityRetry ?? undefined);
-        this.capacityRetry = null;
+        this.cancelCapacityRetry();
         if (this.turnId !== turn.id) this.turnContext = null;
         this.turnId = turn.id;
         this.turnStarted = true;
         this.releaseTurnWaiters();
         if (this.interruptRequested) void this.sendInterrupt();
-        break;
+        return;
       }
       case "turn/completed":
-        this.completeTurn(params.turn as CodexTurn);
-        break;
+        return this.completeTurn(params.turn as CodexTurn);
       case "item/started":
-        if (item?.type === "contextCompaction" && this.matchesTurn(params.turnId))
-          this.turnContext = null;
-        this.itemStarted(params.item as ThreadItem);
-        break;
+        return this.itemStarted(item as ThreadItem, params.turnId);
       case "item/completed":
-        if (item?.type === "contextCompaction") {
-          if (!this.matchesTurn(params.turnId)) break;
-          // The compacted-context update can arrive before item/completed (codex/resume).
-          this.context = this.turnContext;
-          this.emit("event", {
-            kind: "compact",
-            content: "Context compacted",
-            context: this.context,
-          });
-        } else this.itemCompleted(params.item as ThreadItem);
-        break;
+        return this.itemCompleted(item as ThreadItem, params.turnId);
+      case "item/commandExecution/outputDelta":
+      case "item/fileChange/outputDelta":
+      case "item/fileChange/patchUpdated":
+      case "item/mcpToolCall/progress":
+      case "item/reasoning/textDelta":
+        if (root && this.matchesTurn(params.turnId)) this.emit("stream_progress");
+        return;
       case "item/agentMessage/delta":
-        this.text(params.itemId as string, params.delta as string);
-        break;
-      case "item/reasoning/summaryTextDelta": {
-        const itemId = params.itemId as string;
-        const startedAt = this.itemStartedAt.get(itemId) ?? Date.now();
-        this.itemStartedAt.set(itemId, startedAt);
-        this.emit("event", { kind: "thinking_delta", content: params.delta as string, startedAt });
-        break;
-      }
+        return this.text(params.itemId as string, params.delta as string);
+      case "item/reasoning/summaryTextDelta":
+        return this.thinkingDelta(params.itemId as string, params.delta as string);
       case "thread/tokenUsage/updated":
-        this.noteTokens(params.tokenUsage as ThreadTokenUsage, params.turnId);
-        break;
+        return this.noteTokens(params.tokenUsage as ThreadTokenUsage, params.turnId);
       case "account/rateLimits/updated":
-        this.noteRateLimits(params.rateLimits as RateLimitSnapshot);
-        break;
+        return this.noteRateLimits(params.rateLimits as RateLimitSnapshot);
       case "error": {
         const error = params.error as TurnError;
         if (params.willRetry) this.emit("event", { kind: "retry", content: error.message });
@@ -1058,26 +999,22 @@ export class CodexSession extends EventEmitter {
       case "turn/plan/updated": {
         const plan = (params.plan as Array<{ step: string; status: string }>) ?? [];
         const lines = plan.map((p) => `- [${p.status === "completed" ? "x" : " "}] ${p.step}`);
-        if (lines.length) {
-          this.emit("event", {
-            kind: "notice",
-            level: "info",
-            content: `**Plan**\n${lines.join("\n")}`,
-          });
+        if (lines.length) this.notice("info", `**Plan**\n${lines.join("\n")}`);
+        break;
+      }
+      case "warning": {
+        const message = params.message as string;
+        if (threadId && !this.warned.has(message)) {
+          this.warned.add(message);
+          this.notice("warning", `Codex: ${message}`);
         }
         break;
       }
-      case "warning":
-        if (threadId && !this.warned.has(params.message as string)) {
-          this.warned.add(params.message as string);
-          this.emit("event", {
-            kind: "notice",
-            level: "warning",
-            content: `Codex: ${params.message as string}`,
-          });
-        }
-        break;
     }
+  }
+
+  private notice(level: NoticeLevel, content: string): void {
+    this.emit("event", { kind: "notice", level, content });
   }
 
   private observeRecovery(
@@ -1097,7 +1034,6 @@ export class CodexSession extends EventEmitter {
       attempt &&
       attempt.textHash !== null &&
       this.matchesTurn(params.turnId) &&
-      (method === "item/started" || method === "item/completed") &&
       item &&
       matchesRecoveryUserItem(item, attempt.inputId, attempt.textHash) &&
       (!attempt.userItemId || attempt.userItemId === item.id)
@@ -1157,6 +1093,9 @@ export class CodexSession extends EventEmitter {
     if (!item || typeof turnId !== "string" || !turnId) return;
     const stepId = item.id;
     const started = method === "item/started";
+    type Entry = Parameters<typeof write>[0];
+    const mark = (kind: Entry["kind"], marker: Entry["marker"], extra: Partial<Entry> = {}) =>
+      write({ turnId, stepId, kind, marker, at: Date.now(), ...extra }, threadId);
     switch (item.type) {
       case "userMessage":
         if (started && this.matchesLifecycleTurn(turnId, child)) {
@@ -1166,29 +1105,18 @@ export class CodexSession extends EventEmitter {
               ? this.inputTrigger
               : (item.clientId && this.steerTriggers.get(item.clientId)) || "system";
           lifecycle.trigger = trigger;
-          write(
-            { turnId, stepId, kind: "user", marker: "stepEnd", trigger, at: Date.now() },
-            threadId,
-          );
+          mark("user", "stepEnd", { trigger });
         }
         return;
       case "contextCompaction":
         if (!started)
-          write(
-            {
-              turnId,
-              stepId,
-              kind: "compaction",
-              marker: "compaction",
-              at: Date.now(),
-              ...(child
-                ? { trigger: "subagent" }
-                : this.compacting && this.matchesTurn(turnId)
-                  ? { trigger: this.inputTrigger }
-                  : {}),
-            },
-            threadId,
-          );
+          mark("compaction", "compaction", {
+            ...(child
+              ? { trigger: "subagent" }
+              : this.compacting && this.matchesTurn(turnId)
+                ? { trigger: this.inputTrigger }
+                : {}),
+          });
         return;
       case "commandExecution":
       case "fileChange":
@@ -1198,17 +1126,7 @@ export class CodexSession extends EventEmitter {
       case "imageView":
       case "collabAgentToolCall":
         // A command may complete after the next turn starts. Keep its native turn ID.
-        write(
-          {
-            turnId,
-            stepId,
-            toolCallId: stepId,
-            kind: "tool",
-            marker: started ? "toolStart" : "toolResult",
-            at: Date.now(),
-          },
-          threadId,
-        );
+        mark("tool", started ? "toolStart" : "toolResult", { toolCallId: stepId });
         return;
       case "agentMessage":
       case "reasoning":
@@ -1217,17 +1135,7 @@ export class CodexSession extends EventEmitter {
             lifecycle.step.itemIds.add(stepId);
           } else {
             lifecycle.step = { turnId, id: stepId, itemIds: new Set([stepId]), firstDelta: false };
-            write(
-              {
-                turnId,
-                stepId,
-                kind: "model",
-                marker: "stepStart",
-                at: Date.now(),
-                trigger: lifecycle.trigger,
-              },
-              threadId,
-            );
+            mark("model", "stepStart", { trigger: lifecycle.trigger });
           }
         }
         return;
@@ -1274,7 +1182,7 @@ export class CodexSession extends EventEmitter {
     this.openTools.add(item.id);
     const startedAt = Date.now();
     this.itemStartedAt.set(item.id, startedAt);
-    this.emit("event", { kind: "tool_use", toolName, content, toolUseId: item.id, startedAt });
+    this.emit("event", toolUseEvent(item.id, toolName, content, startedAt));
   }
 
   private toolResult(
@@ -1294,102 +1202,82 @@ export class CodexSession extends EventEmitter {
     });
   }
 
-  private itemStarted(item: ThreadItem): void {
+  private thinkingDelta(
+    itemId: string,
+    content: string,
+    startedAt = this.itemStartedAt.get(itemId) ?? Date.now(),
+  ): void {
+    this.itemStartedAt.set(itemId, startedAt);
+    this.emit("event", { kind: "thinking_delta", content, startedAt });
+  }
+
+  private itemStarted(item: ThreadItem, turnId?: unknown): void {
+    this.projectItem(item, true, turnId);
+  }
+
+  private itemCompleted(item: ThreadItem, turnId?: unknown): void {
+    this.projectItem(item, false, turnId);
+  }
+
+  private projectItem(item: ThreadItem, started: boolean, turnId: unknown): void {
     switch (item.type) {
       case "userMessage": {
+        if (!started) return;
         if (this.awaitingPrompt) {
           this.awaitingPrompt = false;
-          break;
+          return;
         }
         // Tagged with the panel's id, or untagged and taken in order sent.
         const i = item.clientId ? this.steers.indexOf(item.clientId) : 0;
         const [inputId] = i >= 0 ? this.steers.splice(i, 1) : [];
-        if (!inputId) break;
+        if (!inputId) return;
         this.steerTriggers.delete(inputId);
         // What follows answers the steered message: a reply of its own.
         this.textEmitted = false;
         this.emit("steered", inputId);
-        break;
+        return;
       }
-      case "reasoning": {
-        const startedAt = Date.now();
-        this.itemStartedAt.set(item.id, startedAt);
-        this.emit("event", { kind: "thinking_delta", content: "", startedAt });
-        break;
-      }
-      case "commandExecution":
-        this.toolUse(item, "Bash", `**Bash**\n${fenced(commandText(item), "bash")}`);
-        break;
-      case "fileChange":
-        this.toolUse(item, "Edit", `**Edit**\n${fenced(changeList(item.changes))}`);
-        break;
-      case "mcpToolCall":
-        this.toolUse(item, "MCP", `**MCP** \`${item.server}.${item.tool}\``);
-        break;
-      case "dynamicToolCall": {
-        const name = item.namespace === PANEL_NAMESPACE ? `mcp__panel__${item.tool}` : item.tool;
-        const input = (item.arguments ?? {}) as Record<string, unknown>;
-        this.toolUse(item, name, formatToolUse({ name, input }));
-        break;
-      }
-      case "webSearch":
-        this.toolUse(item, "WebSearch", `**WebSearch** ${item.query}`);
-        break;
-      case "imageView":
-        this.toolUse(item, "ViewImage", `**ViewImage** \`${item.path}\``);
-        break;
-      case "collabAgentToolCall":
-        this.toolUse(
-          item,
-          "Agent",
-          `**Agent** ${item.tool}${item.prompt ? `\n\n> ${item.prompt}` : ""}`,
-        );
-        break;
-      case "subAgentActivity":
-        this.subagentActivity(item);
-        break;
-    }
-  }
-
-  private itemCompleted(item: ThreadItem): void {
-    switch (item.type) {
       case "agentMessage": {
+        if (started) return;
         // The text deltas did not carry: the rest of the item's text.
         const rest = item.text.slice(this.itemText.get(item.id) ?? 0);
         if (rest.trim()) this.text(item.id, rest);
-        break;
+        return;
       }
       case "reasoning": {
+        if (started) return this.thinkingDelta(item.id, "", Date.now());
         const text = (item.summary.length ? item.summary : item.content).join("\n\n").trim();
-        const started = this.itemStartedAt.get(item.id);
+        const start = this.itemStartedAt.get(item.id);
         this.itemStartedAt.delete(item.id);
-        const durationMs = started == null ? undefined : Date.now() - started;
+        const durationMs = start == null ? undefined : Date.now() - start;
         if (text) this.emit("event", { kind: "thinking", content: text, durationMs });
         else if (durationMs != null)
           this.emit("event", { kind: "thinking_delta", content: "", durationMs });
-        break;
+        return;
       }
       case "commandExecution": {
+        if (started) return this.toolUse(item, "Bash", commandUseContent(item));
         const exit = item.exitCode ?? 0;
         const status = exit === 0 ? "" : ` (exit code ${exit})`;
         const output = item.aggregatedOutput ?? "";
-        this.toolResult(
+        return this.toolResult(
           item,
           `${output || (status ? "" : "(no output)")}${status}`,
           false,
           item.durationMs,
         );
-        break;
       }
       case "fileChange":
-        this.toolResult(
+        if (started)
+          return this.toolUse(item, "Edit", `**Edit**\n${fenced(changeList(item.changes))}`);
+        return this.toolResult(
           item,
           item.status === "completed" ? "applied" : item.status,
           item.status !== "completed",
         );
-        break;
       case "mcpToolCall":
-        this.toolResult(
+        if (started) return this.toolUse(item, "MCP", `**MCP** \`${item.server}.${item.tool}\``);
+        return this.toolResult(
           item,
           item.error
             ? `Error: ${item.error.message}`
@@ -1397,21 +1285,47 @@ export class CodexSession extends EventEmitter {
           !!item.error,
           item.durationMs,
         );
-        break;
       case "dynamicToolCall": {
+        if (started) {
+          const name = item.namespace === PANEL_NAMESPACE ? `mcp__panel__${item.tool}` : item.tool;
+          const input = (item.arguments ?? {}) as Record<string, unknown>;
+          return this.toolUse(item, name, formatToolUse({ name, input }));
+        }
         const text = (item.contentItems ?? []).map((c) => c.text ?? "").join("\n");
-        this.toolResult(item, text, item.success === false, item.durationMs);
-        break;
+        return this.toolResult(item, text, item.success === false, item.durationMs);
       }
+      case "webSearch":
+        if (started) return this.toolUse(item, "WebSearch", `**WebSearch** ${item.query}`);
+        return this.toolResult(item, "done");
       case "imageView":
+        if (started) return this.toolUse(item, "ViewImage", `**ViewImage** \`${item.path}\``);
         // The path on the call is the useful payload; the empty result still
         // settles its timer and pairs with the tool_use in every projection.
-        this.toolResult(item, "");
-        break;
-      case "webSearch":
+        return this.toolResult(item, "");
       case "collabAgentToolCall":
-        this.toolResult(item, "done");
-        break;
+        if (started)
+          return this.toolUse(
+            item,
+            "Agent",
+            `**Agent** ${item.tool}${item.prompt ? `\n\n> ${item.prompt}` : ""}`,
+          );
+        return this.toolResult(item, "done");
+      case "subAgentActivity":
+        if (started) this.subagentActivity(item);
+        return;
+      case "contextCompaction":
+        if (!this.matchesTurn(turnId)) return;
+        if (started) {
+          this.turnContext = null;
+          return;
+        }
+        // The compacted-context update can arrive before item/completed (codex/resume).
+        this.context = this.turnContext;
+        this.emit("event", {
+          kind: "compact",
+          content: "Context compacted",
+          context: this.context,
+        });
     }
   }
 
@@ -1437,69 +1351,79 @@ export class CodexSession extends EventEmitter {
         },
       });
     } else if ((item.kind === "completed" || item.kind === "interrupted") && known) {
-      known.done = true;
-      this.emit("event", {
-        kind: "subagent_done",
-        content: "",
-        subagent: {
-          taskId,
-          description,
-          status: item.kind === "completed" ? "completed" : "stopped",
-          durationMs: Date.now() - known.startedAt,
-          ...(known.lastText && { summary: known.lastText }),
-        },
+      this.finishSubagent(taskId, known, {
+        description,
+        status: item.kind === "completed" ? "completed" : "stopped",
       });
     }
   }
 
-  private onSubagentNotification(
-    threadId: string,
-    method: string,
-    params: Record<string, unknown>,
+  private finishSubagent(
+    taskId: string,
+    card: SubagentCard,
+    completion?: { description: string; status: "completed" | "stopped" },
   ): void {
+    card.done = true;
+    this.emit("event", {
+      kind: "subagent_done",
+      content: "",
+      subagent: {
+        taskId,
+        description: completion?.description ?? card.description,
+        status: completion?.status ?? "stopped",
+        durationMs: Date.now() - card.startedAt,
+        ...(completion && card.lastText && { summary: card.lastText }),
+      },
+    });
+  }
+
+  private projectSubagentItem(threadId: string, item: ThreadItem, started: boolean): void {
     const card = this.subagents.get(threadId);
     if (!card) return;
-    const inner = (event: StreamEvent) =>
-      this.emit("event", {
-        kind: "subagent_progress",
-        content: "",
-        subagent: { taskId: threadId, description: "", _innerEvent: event },
-      });
-    const item = params.item as ThreadItem | undefined;
-    if (method === "item/completed" && item?.type === "agentMessage" && item.text.trim()) {
-      card.lastText = item.text.trim();
-      inner({ kind: "text", content: card.lastText });
-    } else if (method === "item/started" && item?.type === "commandExecution") {
-      inner({
-        kind: "tool_use",
-        toolName: "Bash",
-        content: `**Bash**\n${fenced(commandText(item), "bash")}`,
-        toolUseId: item.id,
-        startedAt: Date.now(),
-      });
-    } else if (method === "item/completed" && item?.type === "commandExecution") {
-      inner({
-        kind: "tool_result",
-        content: item.aggregatedOutput || "(no output)",
-        toolUseId: item.id,
-      });
-    }
+    let event: StreamEvent;
+    if (item.type === "commandExecution") {
+      event = started
+        ? toolUseEvent(item.id, "Bash", commandUseContent(item), Date.now())
+        : {
+            kind: "tool_result",
+            content: item.aggregatedOutput || "(no output)",
+            toolUseId: item.id,
+          };
+    } else if (!started && item.type === "agentMessage") {
+      const text = item.text.trim();
+      if (!text) return;
+      card.lastText = text;
+      event = { kind: "text", content: text };
+    } else return;
+    this.emit("event", {
+      kind: "subagent_progress",
+      content: "",
+      subagent: { taskId: threadId, description: "", _innerEvent: event },
+    });
   }
 
   private recordUsageItem(
     sessionId: string,
     params: Record<string, unknown>,
     item: ThreadItem,
-    method: "item/started" | "item/completed",
+    started: boolean,
     emittedAtMs: number | undefined,
   ): void {
+    if (item.type === "subAgentActivity") {
+      const childId = item.agentThreadId;
+      if (typeof childId === "string" && childId && !this.usageThreads.has(childId)) {
+        this.usageThreads.set(childId, {});
+        if (this.lifecycle) this.childLifecycles.set(childId, { trigger: "subagent" });
+      }
+      return;
+    }
     const turnId = params.turnId;
     if (typeof turnId !== "string" || !turnId || typeof item.id !== "string" || !item.id) return;
     const compaction = item.type === "contextCompaction";
-    if (method !== (compaction ? "item/completed" : "item/started")) return;
+    if (started === compaction) return;
     const name = codexJourneyItemName(item);
     if (!name) return;
-    const itemTimestamp = compaction ? params.completedAtMs : params.startedAtMs;
+    const itemTimestamp = started ? params.startedAtMs : params.completedAtMs;
     this.usageRecorder?.recordJourney({
       id: JSON.stringify(["codex", sessionId, turnId, item.id]),
       source: "codex",
@@ -1513,14 +1437,13 @@ export class CodexSession extends EventEmitter {
 
   private recordTokenUsage(
     threadId: string,
-    turnId: unknown,
-    rawUsage: unknown,
+    { turnId, tokenUsage }: Record<string, unknown>,
     emittedAtMs: number | undefined,
     lifecycleAt: number | undefined,
     lifecycle: ModelLifecycle | undefined,
     child: ChildLifecycle | undefined,
   ): void {
-    const usage = rawUsage as Partial<ThreadTokenUsage> | undefined;
+    const usage = tokenUsage as Partial<ThreadTokenUsage> | undefined;
     const last = usage?.last;
     const checkpoint = usage?.total?.totalTokens;
     if (typeof turnId !== "string" || !turnId || !last || !isTokenCount(checkpoint)) return;
@@ -1595,12 +1518,10 @@ export class CodexSession extends EventEmitter {
     // Occupancy is estimated from the request input and retained output, not
     // from billing totals. A compact-only update can have no request counts.
     this.turnContext =
-      Number.isSafeInteger(inputTokens) &&
+      isTokenCount(inputTokens) &&
       inputTokens > 0 &&
-      Number.isSafeInteger(outputTokens) &&
-      outputTokens >= 0 &&
-      Number.isSafeInteger(reasoningOutputTokens) &&
-      reasoningOutputTokens >= 0 &&
+      isTokenCount(outputTokens) &&
+      isTokenCount(reasoningOutputTokens) &&
       reasoningOutputTokens <= outputTokens
         ? estimatedContext(
             inputTokens + (outputTokens - reasoningOutputTokens),
@@ -1698,13 +1619,14 @@ export function codexProcessEnv(overrides?: Record<string, string>): NodeJS.Proc
   return env;
 }
 
-function codexTerminalError(
-  content: string,
-  errorMessage?: string,
-  codexErrorInfo?: TurnError["codexErrorInfo"],
-): StreamEvent {
+function codexTerminalError(error: TurnError | null, notice: TurnError | null): StreamEvent {
+  const content = `[Codex error] ${errorText(error?.message)}`;
   const transient =
-    classifyNetworkFailure({ backend: "codex", codexErrorInfo, errorMessage }) === "transient";
+    classifyNetworkFailure({
+      backend: "codex",
+      codexErrorInfo: error?.codexErrorInfo ?? notice?.codexErrorInfo,
+      errorMessage: error?.message,
+    }) === "transient";
   return { kind: "error", content, ...(transient && { networkFailure: true }) };
 }
 
@@ -1726,6 +1648,14 @@ function windowType(w: RateLimitWindow): "five_hour" | "seven_day" {
   return (w.windowDurationMins ?? 0) <= 24 * 60 ? "five_hour" : "seven_day";
 }
 
+function toolUseEvent(toolUseId: string, toolName: string, content: string, startedAt: number) {
+  return { kind: "tool_use" as const, toolName, content, toolUseId, startedAt };
+}
+
+function commandUseContent(item: Extract<ThreadItem, { type: "commandExecution" }>): string {
+  return `**Bash**\n${fenced(commandText(item), "bash")}`;
+}
+
 // What the model ran, without the shell codex wraps it in.
 function commandText(item: Extract<ThreadItem, { type: "commandExecution" }>): string {
   const actions = item.commandActions ?? [];
@@ -1739,48 +1669,68 @@ function changeList(changes: Array<{ path: string; kind: { type: string } }>): s
   return changes.map((c) => `${mark(c.kind.type)} ${c.path}`).join("\n");
 }
 
-// The account's Codex limits without a turn: account/rateLimits/read on a
-// short-lived app-server costs no quota. Null without a ChatGPT login.
-export async function readCodexRateLimits(
-  env: NodeJS.ProcessEnv = process.env,
+// Account probes share a short-lived app-server and never open a thread.
+async function probeAccount<Response, Result>(
+  createTransport: () => Transport,
+  timeoutMs: number,
+  request: {
+    method: string;
+    params: unknown;
+    project: (response: Response) => Result;
+    onError: (error: unknown) => Result;
+  },
   signal?: AbortSignal,
-): Promise<RateLimitSnapshot | null> {
-  if (signal?.aborted) return null;
-  let client: AppServerClient | null = null;
+): Promise<Result> {
+  let transport: Transport | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let cancel!: () => void;
-  const interrupted = new Promise<null>((resolve) => {
-    cancel = () => resolve(null);
-    timer = setTimeout(cancel, 15_000).unref();
+  const interrupted = new Promise<never>((_, reject) => {
+    cancel = () => reject(new Error("Codex account probe timed out"));
+    timer = setTimeout(cancel, timeoutMs);
+    timer.unref?.();
     signal?.addEventListener("abort", cancel, { once: true });
   });
-  const read = async () => {
-    const transport = CodexSession.hooks?.transport
-      ? null
-      : spawnAppServer({ cwd: os.tmpdir(), env });
-    if (!transport) return null;
-    client = new AppServerClient(transport, {
+  const attempt = async () => {
+    transport = createTransport();
+    const client = new AppServerClient(transport, {
       notification: () => {},
       request: () => Promise.reject(new Error("not answered")),
       close: () => {},
     });
     await client.initialize();
     signal?.throwIfAborted();
-    const res = await client.request<{ rateLimits: RateLimitSnapshot }>(
-      "account/rateLimits/read",
-      null,
-    );
-    return res.rateLimits;
+    const response = await client.request<Response>(request.method, request.params);
+    return request.project(response);
   };
   try {
-    return await Promise.race([read(), interrupted]);
-  } catch {
-    return null;
+    return await Promise.race([attempt(), interrupted]);
+  } catch (error) {
+    return request.onError(error);
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", cancel);
-    (client as AppServerClient | null)?.close();
+    transport?.close();
   }
+}
+
+// The account's Codex limits without a turn: account/rateLimits/read on a
+// short-lived app-server costs no quota. Null without a ChatGPT login.
+export async function readCodexRateLimits(
+  env: NodeJS.ProcessEnv = process.env,
+  signal?: AbortSignal,
+): Promise<RateLimitSnapshot | null> {
+  if (signal?.aborted || CodexSession.hooks?.transport) return null;
+  return probeAccount<{ rateLimits: RateLimitSnapshot }, RateLimitSnapshot | null>(
+    () => spawnAppServer({ cwd: os.tmpdir(), env }),
+    15_000,
+    {
+      method: "account/rateLimits/read",
+      params: { excludeResetCreditDetails: true },
+      project: (res) => res.rateLimits,
+      onError: () => null,
+    },
+    signal,
+  );
 }
 
 export type CodexAuthStatus = "authenticated" | "unauthenticated" | "unavailable" | "error";
@@ -1803,65 +1753,39 @@ export async function probeCodexAuth(
     codexBinary?: () => string;
   },
 ): Promise<CodexAuthState> {
+  const failure = (status: "unavailable" | "error", error: unknown): CodexAuthState => ({
+    cliAvailable: status !== "unavailable",
+    authenticated: false,
+    status,
+    accountType: null,
+    error: error instanceof Error ? error.message : String(error),
+    checkedAt: Date.now(),
+  });
   if (opts?.codexBinary || !opts?.transport) {
     try {
       (opts?.codexBinary ?? codexBinary)();
-    } catch (e) {
-      return {
-        cliAvailable: false,
-        authenticated: false,
-        status: "unavailable",
-        accountType: null,
-        error: e instanceof Error ? e.message : String(e),
-        checkedAt: Date.now(),
-      };
+    } catch (error) {
+      return failure("unavailable", error);
     }
   }
 
-  let transport: Transport | null = null;
-  let client: AppServerClient | null = null;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeoutMs = opts?.timeoutMs ?? 5_000;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error("Codex account probe timed out")), timeoutMs);
-    timer.unref?.();
-  });
-
-  const read = async (): Promise<CodexAuthState> => {
-    transport = opts?.transport ? opts.transport() : spawnAppServer({ cwd: os.tmpdir(), env });
-    client = new AppServerClient(transport, {
-      notification: () => {},
-      request: () => Promise.reject(new Error("not answered")),
-      close: () => {},
-    });
-    await client.initialize();
-    const res = await client.request<GetAccountResponse>("account/read", { refreshToken: false });
-    const authenticated = res?.account != null || res?.requiresOpenaiAuth === false;
-    return {
-      cliAvailable: true,
-      authenticated,
-      status: authenticated ? "authenticated" : "unauthenticated",
-      accountType: res?.account?.type ?? null,
-      checkedAt: Date.now(),
-    };
-  };
-
-  try {
-    const attempt = read();
-    attempt.catch(() => {});
-    return await Promise.race([attempt, timeout]);
-  } catch (e) {
-    return {
-      cliAvailable: true,
-      authenticated: false,
-      status: "error",
-      accountType: null,
-      error: e instanceof Error ? e.message : String(e),
-      checkedAt: Date.now(),
-    };
-  } finally {
-    if (timer) clearTimeout(timer);
-    if (client) (client as AppServerClient).close();
-    else (transport as Transport | null)?.close();
-  }
+  return probeAccount<GetAccountResponse, CodexAuthState>(
+    () => (opts?.transport ? opts.transport() : spawnAppServer({ cwd: os.tmpdir(), env })),
+    opts?.timeoutMs ?? 5_000,
+    {
+      method: "account/read",
+      params: { refreshToken: false },
+      project: (res) => {
+        const authenticated = res?.account != null || res?.requiresOpenaiAuth === false;
+        return {
+          cliAvailable: true,
+          authenticated,
+          status: authenticated ? "authenticated" : "unauthenticated",
+          accountType: res?.account?.type ?? null,
+          checkedAt: Date.now(),
+        };
+      },
+      onError: (error) => failure("error", error),
+    },
+  );
 }

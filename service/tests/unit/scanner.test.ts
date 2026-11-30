@@ -139,9 +139,11 @@ describe("GitScanner", () => {
     let open!: () => void;
     git.statusGate = new Promise<void>((r) => (open = r));
     const first = s.scan();
-    await s.scan();
+    expect(s.scan()).toBe(first);
+    expect(s.pending).toBe(first); // Shutdown can drain this exact scan without starting a new one.
     open();
     await first;
+    expect(s.pending).toBeUndefined();
     expect(git.prCalls).toHaveLength(1);
   });
 });

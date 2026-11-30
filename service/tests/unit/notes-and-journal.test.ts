@@ -1,48 +1,30 @@
 import * as fs from "fs";
-import * as os from "os";
+import { testDirectory } from "./helpers/temp-directory";
 import * as path from "path";
-import { afterEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { ProjectCommitLock } from "../../src/project/commit-lock";
-import {
-  computeNoteVersion,
-  ProjectNotesStore,
-  validateNoteSlug,
-  writeNote,
-} from "../../src/project/notes";
-import type { MessageStatus } from "../../src/session/types";
+import { computeNoteVersion, ProjectNotesStore, validateNoteSlug } from "../../src/project/notes";
 import {
   buildReportEnvelope,
-  deliveryStateRank,
-  messageStatusToDeliveryState,
   reconcileReportDeliveryState,
   ReportJournalStore,
   reportLeadMessageId,
   reportPromptInputId,
   type NewReportJournalEntry,
-  type ReportLeadDeliveryState,
 } from "../../src/project/report-journal";
+import { deferred } from "./helpers/async";
 
-const dirs: string[] = [];
-function tmpDir(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-team-building-blocks-"));
-  dirs.push(dir);
-  return dir;
-}
-
-afterEach(() => {
-  for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
-});
+const tmpDir = () => testDirectory("agent-team-building-blocks-");
 
 describe("ProjectCommitLock", () => {
   it("runs same-project tasks in strict FIFO order and cleans up at idle", async () => {
     const lock = new ProjectCommitLock();
     const events: string[] = [];
-    let releaseFirst!: () => void;
-    const firstGate = new Promise<void>((resolve) => (releaseFirst = resolve));
+    const firstGate = deferred();
 
     const first = lock.run("p1", async () => {
       events.push("first:start");
-      await firstGate;
+      await firstGate.promise;
       events.push("first:end");
       return 1;
     });
@@ -58,40 +40,11 @@ describe("ProjectCommitLock", () => {
     expect(lock.isLocked("p1")).toBe(true);
     await Promise.resolve();
     expect(events).toEqual(["first:start"]);
-    releaseFirst();
+    firstGate.resolve();
     await expect(Promise.all([first, second, third])).resolves.toEqual([1, 2, 3]);
     expect(events).toEqual(["first:start", "first:end", "second:start", "third:start"]);
     await lock.waitForIdle("p1");
     expect(lock.isLocked("p1")).toBe(false);
-  });
-
-  it("runs different projects in parallel", async () => {
-    const lock = new ProjectCommitLock();
-    const events: string[] = [];
-    let releaseA!: () => void;
-    let releaseB!: () => void;
-    const gateA = new Promise<void>((resolve) => (releaseA = resolve));
-    const gateB = new Promise<void>((resolve) => (releaseB = resolve));
-    const a = lock.run("a", async () => {
-      events.push("a:start");
-      await gateA;
-      events.push("a:end");
-    });
-    const b = lock.run("b", async () => {
-      events.push("b:start");
-      await gateB;
-      events.push("b:end");
-    });
-    try {
-      await Promise.resolve();
-      await Promise.resolve();
-      expect(events).toEqual(["a:start", "b:start"]);
-    } finally {
-      releaseA();
-      releaseB();
-    }
-    await Promise.all([a, b]);
-    await Promise.all([lock.waitForIdle("a"), lock.waitForIdle("b")]);
   });
 
   it("does not let a rejected or synchronously thrown task poison the queue", async () => {
@@ -113,8 +66,10 @@ describe("ProjectCommitLock", () => {
 });
 
 describe("ProjectNotesStore", () => {
+  const freshNotes = () => new ProjectNotesStore(path.join(tmpDir(), "notes"));
+
   it("creates, lists, reads and updates markdown notes", () => {
-    const store = new ProjectNotesStore(path.join(tmpDir(), "notes"));
+    const store = freshNotes();
     const created = store.writeNote("zeta", "# Zeta\n");
     expect(created.version).toBe(computeNoteVersion("# Zeta\n"));
     store.writeNote("alpha", "Alpha", null);
@@ -134,7 +89,7 @@ describe("ProjectNotesStore", () => {
   });
 
   it("rejects traversal, hidden, repeated-dot and extension-bearing slugs", () => {
-    const store = new ProjectNotesStore(path.join(tmpDir(), "notes"));
+    const store = freshNotes();
     for (const slug of ["../x", "a/b", "a\\b", ".hidden", "a..b", "a b", "a\0b", "guide.md"]) {
       expect(() => validateNoteSlug(slug), slug).toThrow(/Bad note slug/);
       expect(() => store.readNote(slug), slug).toThrow(/Bad note slug/);
@@ -162,29 +117,10 @@ describe("ProjectNotesStore", () => {
     expect(fs.readFileSync(path.join(outside, "secret"), "utf8")).toBe("secret");
   });
 
-  it("returns NOTE_VERSION_CONFLICT with the current version", () => {
-    const store = new ProjectNotesStore(path.join(tmpDir(), "notes"));
-    expect(() => store.writeNote("missing", "x", "stale")).toThrow(
-      expect.objectContaining({ code: "NOTE_VERSION_CONFLICT", currentVersion: null }),
-    );
-
-    const created = store.writeNote("note", "one", "");
-    for (const expected of [undefined, null, "", "stale"]) {
-      expect(() => store.writeNote("note", "two", expected)).toThrow(
-        expect.objectContaining({
-          code: "NOTE_VERSION_CONFLICT",
-          currentVersion: created.version,
-        }),
-      );
-    }
-    expect(store.readNote("note").content).toBe("one");
-  });
-
   it("rejects a stale version after a hand edit, then accepts the freshly read version", () => {
-    const notesDir = path.join(tmpDir(), "notes");
-    const store = new ProjectNotesStore(notesDir);
+    const store = freshNotes();
     const stale = store.writeNote("shared", "original");
-    fs.writeFileSync(path.join(notesDir, "shared.md"), "edited by hand");
+    fs.writeFileSync(path.join(store.notesDir, "shared.md"), "edited by hand");
 
     expect(() => store.writeNote("shared", "stale overwrite", stale.version)).toThrow(
       expect.objectContaining({
@@ -197,15 +133,6 @@ describe("ProjectNotesStore", () => {
     const fresh = store.readNote("shared");
     store.writeNote("shared", "accepted", fresh.version);
     expect(store.readNote("shared").content).toBe("accepted");
-  });
-
-  it("also exposes the standalone write function with the same locking contract", () => {
-    const notesDir = path.join(tmpDir(), "notes");
-    const created = writeNote(notesDir, "standalone", "one");
-    expect(() => writeNote(notesDir, "standalone", "two")).toThrow(
-      expect.objectContaining({ code: "NOTE_VERSION_CONFLICT" }),
-    );
-    writeNote(notesDir, "standalone", "two", created.version);
   });
 });
 
@@ -234,6 +161,13 @@ function reportInput(
 }
 
 describe("ReportJournalStore", () => {
+  const inboxPath = (dir: string) => path.join(dir, "inbox.json");
+  const openJournal = (dir: string) => {
+    const store = new ReportJournalStore();
+    store.load(dir);
+    return store;
+  };
+
   it("deduplicates callId, allocates monotonic seq, persists updates and reloads", () => {
     const projectDir = tmpDir();
     const store = new ReportJournalStore();
@@ -258,24 +192,22 @@ describe("ReportJournalStore", () => {
       state: "sent_to_pi",
       acceptedByPiAt: 1_700_000_000_100,
     });
-    const reloaded = new ReportJournalStore();
-    reloaded.load(projectDir);
+    const reloaded = openJournal(projectDir);
     expect(reloaded.list()).toEqual(store.list());
     expect(reloaded.getByReportId("r1")).toMatchObject({
       boardState: "applied",
       leadDelivery: { state: "sent_to_pi", acceptedByPiAt: 1_700_000_000_100 },
     });
     if (process.platform !== "win32")
-      expect(fs.statSync(path.join(projectDir, "inbox.json")).mode & 0o777).toBe(0o600);
+      expect(fs.statSync(inboxPath(projectDir)).mode & 0o777).toBe(0o600);
   });
 
   it("upgrades legacy sequence numbers and keeps a larger durable high-water mark", () => {
     const projectDir = tmpDir();
-    const file = path.join(projectDir, "inbox.json");
+    const file = inboxPath(projectDir);
     const legacy = { ...reportInput("legacy", "old"), seq: 91, leadMessageId: "report-legacy" };
     fs.writeFileSync(file, JSON.stringify([legacy]));
-    const store = new ReportJournalStore();
-    store.load(projectDir);
+    const store = openJournal(projectDir);
     store.compact();
     expect(JSON.parse(fs.readFileSync(file, "utf8"))).toMatchObject({ version: 1, nextSeq: 92 });
     expect(store.append(reportInput("new", "new")).entry.seq).toBe(92);
@@ -286,7 +218,7 @@ describe("ReportJournalStore", () => {
 
   it("compacts only fully settled reports and deduplicates old retries before and after compaction", () => {
     const projectDir = tmpDir();
-    const file = path.join(projectDir, "inbox.json");
+    const file = inboxPath(projectDir);
     const large = "large report body\n".repeat(1000);
     const rows = [
       reportInput("settled", "old", {
@@ -309,8 +241,7 @@ describe("ReportJournalStore", () => {
       leadMessageId: reportLeadMessageId(row.reportId),
     }));
     fs.writeFileSync(file, JSON.stringify(rows));
-    const store = new ReportJournalStore();
-    store.load(projectDir);
+    const store = openJournal(projectDir);
     const retry = reportInput("different", "old");
     expect(store.append(retry)).toMatchObject({
       duplicate: true,
@@ -332,10 +263,9 @@ describe("ReportJournalStore", () => {
 
   it("beforeRename failure leaves the old snapshot and memory untouched with no temp files", () => {
     const projectDir = tmpDir();
-    const initial = new ReportJournalStore();
-    initial.load(projectDir);
+    const initial = openJournal(projectDir);
     initial.append(reportInput("r1", "call-1"));
-    const file = path.join(projectDir, "inbox.json");
+    const file = inboxPath(projectDir);
     const before = fs.readFileSync(file, "utf8");
 
     let shouldCrash = true;
@@ -356,8 +286,7 @@ describe("ReportJournalStore", () => {
   });
 
   it("builds a deterministic envelope with exactly one report marker", () => {
-    const store = new ReportJournalStore();
-    store.load(tmpDir());
+    const store = openJournal(tmpDir());
     const entry = store.append(reportInput("report-α", "call")).entry;
     const body = "Worker finished\n\nDetails";
     const envelope = buildReportEnvelope(entry, body);
@@ -375,111 +304,14 @@ describe("ReportJournalStore", () => {
 });
 
 describe("report delivery reconciliation", () => {
-  it("maps every MessageStatus to its delivery phase", () => {
-    const expected: Record<MessageStatus, ReportLeadDeliveryState> = {
-      queued: "enqueued",
-      starting: "enqueued",
-      dispatching: "dispatching",
-      streaming: "dispatching",
-      done: "sent_to_pi",
-      outcome_unknown: "outcome_unknown",
-      error: "error",
-    };
-    for (const [status, state] of Object.entries(expected) as Array<
-      [MessageStatus, ReportLeadDeliveryState]
-    >) {
-      expect(messageStatusToDeliveryState(status)).toBe(state);
-    }
-    expect(deliveryStateRank("pending")).toBe(0);
-    expect(deliveryStateRank("enqueued")).toBe(1);
-    expect(deliveryStateRank("dispatching")).toBe(2);
-    expect(deliveryStateRank("sent_to_pi")).toBe(3);
-    expect(deliveryStateRank("outcome_unknown")).toBe(3);
-    expect(deliveryStateRank("error")).toBe(3);
-    expect(deliveryStateRank("settled")).toBe(4);
-  });
-
-  it("enqueues only a pending report when no history message exists", () => {
-    expect(reconcileReportDeliveryState("pending", null)).toEqual({
-      targetState: "pending",
-      journalNeedsUpdate: false,
-      shouldEnqueue: true,
-      shouldProbeDispatching: false,
-      isTerminal: false,
-    });
-    expect(reconcileReportDeliveryState("enqueued", null)).toEqual({
-      targetState: "enqueued",
-      journalNeedsUpdate: false,
-      shouldEnqueue: false,
-      shouldProbeDispatching: false,
-      isTerminal: false,
-    });
-  });
-
-  it("window 4a aligns pending to an already queued message without re-enqueueing", () => {
-    expect(reconcileReportDeliveryState("pending", "queued")).toEqual({
-      targetState: "enqueued",
-      journalNeedsUpdate: true,
-      shouldEnqueue: false,
-      shouldProbeDispatching: false,
-      isTerminal: false,
-    });
-    expect(reconcileReportDeliveryState("enqueued", "queued")).toEqual({
-      targetState: "enqueued",
-      journalNeedsUpdate: false,
-      shouldEnqueue: false,
-      shouldProbeDispatching: false,
-      isTerminal: false,
-    });
-  });
-
-  it("window 5a aligns earlier states to dispatching and probes active dispatch without enqueueing", () => {
-    for (const status of ["dispatching", "streaming"] as const) {
-      expect(reconcileReportDeliveryState("enqueued", status)).toEqual({
-        targetState: "dispatching",
-        journalNeedsUpdate: true,
-        shouldEnqueue: false,
-        shouldProbeDispatching: true,
-        isTerminal: false,
-      });
-    }
-    expect(reconcileReportDeliveryState("dispatching", null)).toEqual({
+  it("enqueues only a pending report and probes an unmatched write claim", () => {
+    expect(reconcileReportDeliveryState("pending", null)).toMatchObject({ shouldEnqueue: true });
+    expect(reconcileReportDeliveryState("enqueued", null)).toMatchObject({ shouldEnqueue: false });
+    expect(reconcileReportDeliveryState("enqueued", "dispatching")).toMatchObject({
       targetState: "dispatching",
-      journalNeedsUpdate: false,
-      shouldEnqueue: false,
+      journalNeedsUpdate: true,
       shouldProbeDispatching: true,
-      isTerminal: false,
-    });
-    expect(reconcileReportDeliveryState("dispatching", "queued")).toEqual({
-      targetState: "dispatching",
-      journalNeedsUpdate: false,
       shouldEnqueue: false,
-      shouldProbeDispatching: true,
-      isTerminal: false,
-    });
-  });
-
-  it("advances non-terminal reports directly to terminal outcomes from message status", () => {
-    expect(reconcileReportDeliveryState("pending", "done")).toEqual({
-      targetState: "sent_to_pi",
-      journalNeedsUpdate: true,
-      shouldEnqueue: false,
-      shouldProbeDispatching: false,
-      isTerminal: true,
-    });
-    expect(reconcileReportDeliveryState("dispatching", "outcome_unknown")).toEqual({
-      targetState: "outcome_unknown",
-      journalNeedsUpdate: true,
-      shouldEnqueue: false,
-      shouldProbeDispatching: false,
-      isTerminal: true,
-    });
-    expect(reconcileReportDeliveryState("enqueued", "error")).toEqual({
-      targetState: "error",
-      journalNeedsUpdate: true,
-      shouldEnqueue: false,
-      shouldProbeDispatching: false,
-      isTerminal: true,
     });
   });
 

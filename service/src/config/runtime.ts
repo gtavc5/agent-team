@@ -1,7 +1,33 @@
+import * as fs from "node:fs";
 import * as http from "node:http";
 import * as path from "node:path";
 
+export function executable(file: string): boolean {
+  try {
+    fs.accessSync(file, fs.constants.X_OK);
+    return fs.statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function findExecutable(name: string, env: NodeJS.ProcessEnv): string | undefined {
+  const candidates =
+    process.platform === "win32" && !path.extname(name)
+      ? [name, `${name}.exe`, `${name}.cmd`, `${name}.bat`]
+      : [name];
+  return (env.PATH ?? "")
+    .split(path.delimiter)
+    .filter(path.isAbsolute)
+    .flatMap((dir) => candidates.map((candidate) => path.join(dir, candidate)))
+    .find(executable);
+}
+
 export class RuntimeConfigError extends Error {}
+
+export function absoluteExecutable(value: unknown): value is string {
+  return typeof value === "string" && path.isAbsolute(value) && !/[\r\n\0]/.test(value);
+}
 
 const proxyKeys = ["http_proxy", "https_proxy", "no_proxy"] as const;
 export type ProxyConfig = Partial<Record<(typeof proxyKeys)[number], string>>;
@@ -97,48 +123,53 @@ export function readAcp(input: unknown): AcpConfig | undefined {
     Object.keys(raw).some((k) => !["permissions", "runtime_updates", "binary", "proxy"].includes(k))
   )
     throw new RuntimeConfigError("Unsupported key in [pi.acp]");
-  const { permissions, runtime_updates, binary } = raw;
-  if (
-    permissions !== undefined &&
-    permissions !== "yolo" &&
-    permissions !== "default" &&
-    permissions !== "auto_edit"
-  )
-    throw new RuntimeConfigError("pi.acp.permissions must be default, auto_edit, or yolo");
-  if (
-    runtime_updates !== undefined &&
-    runtime_updates !== "manual" &&
-    runtime_updates !== "notify" &&
-    runtime_updates !== "automatic"
-  )
-    throw new RuntimeConfigError("pi.acp.runtime_updates must be manual, notify, or automatic");
-  if (
-    binary !== undefined &&
-    (typeof binary !== "string" || !path.isAbsolute(binary) || /[\r\n\0]/.test(binary))
-  )
+  const { binary } = raw;
+  const choice = <T extends string>(value: unknown, choices: readonly T[], message: string) => {
+    if (value !== undefined && !choices.includes(value as T)) throw new RuntimeConfigError(message);
+    return value as T | undefined;
+  };
+  const permissions = choice(
+    raw.permissions,
+    ["default", "auto_edit", "yolo"],
+    "pi.acp.permissions must be default, auto_edit, or yolo",
+  );
+  const runtime_updates = choice(
+    raw.runtime_updates,
+    ["manual", "notify", "automatic"],
+    "pi.acp.runtime_updates must be manual, notify, or automatic",
+  );
+  if (binary !== undefined && !absoluteExecutable(binary))
     throw new RuntimeConfigError("pi.acp.binary must be an absolute executable path");
   const proxy = readAcpProxy(raw.proxy);
   return { binary, permissions, runtime_updates, ...(proxy && { proxy }) };
 }
 
-export function hasOutboundProxy(): boolean {
-  return ["http_proxy", "https_proxy", "all_proxy"].some(
-    (key) => process.env[key] || process.env[key.toUpperCase()],
-  );
-}
-
 export function applyRuntimeEnvironment(proxy?: ProxyConfig, binary?: string) {
   if (binary) process.env.AGY_ACP_BIN = binary;
   const explicit = proxy && Object.keys(proxy).length > 0;
-  if (!explicit && !hasOutboundProxy()) return;
+  if (
+    !explicit &&
+    !["http_proxy", "https_proxy", "all_proxy"].some(
+      (k) => process.env[k] || process.env[k.toUpperCase()],
+    )
+  )
+    return;
   for (const key of proxyKeys) {
     if (proxy?.[key] !== undefined) process.env[key] = process.env[key.toUpperCase()] = proxy[key];
   }
   // The Pi bridge is on loopback, including when external traffic needs a proxy.
-  const bypass = process.env.no_proxy ?? process.env.NO_PROXY;
-  process.env.no_proxy = process.env.NO_PROXY = [
-    ...new Set([...(bypass ?? "").split(","), "localhost", "127.0.0.1", "[::1]"].filter(Boolean)),
-  ].join(",");
+  bypassLoopbackProxy(process.env);
   if (explicit) process.env.NODE_USE_ENV_PROXY = "1";
   if (explicit || process.env.NODE_USE_ENV_PROXY === "1") http.setGlobalProxyFromEnv();
+}
+
+export function bypassLoopbackProxy(env: NodeJS.ProcessEnv) {
+  const bypass = env.no_proxy ?? env.NO_PROXY;
+  for (const key of ["no_proxy", "NO_PROXY"]) {
+    const hosts = (env[key] ?? bypass ?? "")
+      .split(",")
+      .map((host) => host.trim())
+      .filter(Boolean);
+    env[key] = [...new Set([...hosts, "localhost", "127.0.0.1", "[::1]"])].join(",");
+  }
 }

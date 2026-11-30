@@ -1,5 +1,5 @@
 import type { Message } from "./workspace";
-import type { StreamEvent } from "../session/types";
+import { definedFields, type StreamEvent } from "../session/types";
 import { panelActionOf } from "../../../shared/panel-actions";
 
 // History pages carry only what the collapsed view needs: kinds, chips,
@@ -34,24 +34,25 @@ export function toWireEvent(e: StreamEvent): StreamEvent {
     toolUseId: e.toolUseId,
     contentOffset: e.contentOffset,
     waitingSince: e.waitingSince,
-    subagent: {
+    subagent: definedFields({
       taskId: sa.taskId,
       description: shortSummary(sa.description ?? ""),
-      ...(sa.summary != null && { summary: shortSummary(sa.summary) }),
-      ...(sa.lastTool != null && { lastTool: shortSummary(sa.lastTool) }),
-      ...(sa.status != null && { status: sa.status }),
-      ...(sa.agentType && { agentType: shortSummary(sa.agentType) }),
-      ...(sa.taskType && { taskType: shortSummary(sa.taskType) }),
-      ...(sa.model && { model: shortSummary(sa.model) }),
-      ...(sa.effort && { effort: shortSummary(sa.effort) }),
-      ...(sa.durationMs != null && { durationMs: sa.durationMs }),
-      ...(sa.usage && { usage: sa.usage }),
-      ...(sa.cancellable != null && { cancellable: sa.cancellable }),
-      ...(sa.transcriptRevision != null && { transcriptRevision: sa.transcriptRevision }),
-      ...(sa.events != null || sa.eventCount != null
-        ? { eventCount: sa.events?.length ?? sa.eventCount }
-        : {}),
-    },
+      summary: sa.summary != null ? shortSummary(sa.summary) : undefined,
+      lastTool: sa.lastTool != null ? shortSummary(sa.lastTool) : undefined,
+      status: sa.status ?? undefined,
+      agentType: sa.agentType ? shortSummary(sa.agentType) : undefined,
+      taskType: sa.taskType ? shortSummary(sa.taskType) : undefined,
+      model: sa.model ? shortSummary(sa.model) : undefined,
+      effort: sa.effort ? shortSummary(sa.effort) : undefined,
+      durationMs: sa.durationMs ?? undefined,
+      usage: sa.usage ?? undefined,
+      cancellable: sa.cancellable ?? undefined,
+      transcriptRevision: sa.transcriptRevision ?? undefined,
+      eventCount:
+        sa.events != null || sa.eventCount != null
+          ? (sa.events?.length ?? sa.eventCount)
+          : undefined,
+    }),
   };
 }
 
@@ -84,40 +85,32 @@ export function summarizeEvent(e: StreamEvent): StreamEvent {
   if (e.toolResultIsMarkdown) base.toolResultIsMarkdown = true;
   if (e.toolResultIsError) base.toolResultIsError = true;
   if (e.durationMs != null) base.durationMs = e.durationMs;
+  if (e.timeoutSeconds != null) base.timeoutSeconds = e.timeoutSeconds;
   if (e.startedAt != null) base.startedAt = e.startedAt;
   if (e.tokens != null) base.tokens = e.tokens;
 
   switch (e.kind) {
-    case "tool_use":
+    case "tool_use": {
+      const body = e.content ?? "";
       // The panel's calls show as lines of their own (a session started, a
       // message sent): what was sent and answered, like a banner's text.
-      if (panelActionOf(e)) {
-        base.content = capped(e.content ?? "");
-        base.bodyLength = (e.content ?? "").length;
-        if (e.toolResult != null) {
-          base.toolResult = capped(e.toolResult);
-          base.resultLength = e.toolResult.length;
-        }
-        break;
-      }
+      const panel = panelActionOf(e);
       const viewImage =
-        e.toolName === "ViewImage" ||
-        (!e.toolName && (e.content ?? "").startsWith("**ViewImage**"));
-      base.content = firstLine(e.content ?? "");
+        !panel && (e.toolName === "ViewImage" || (!e.toolName && body.startsWith("**ViewImage**")));
+      base.content = panel ? capped(body) : firstLine(body);
       // A multiline filename is cut even when its first line is short.
-      if (viewImage && (e.content ?? "").includes("\n") && !base.content.endsWith("…")) {
-        base.content += "…";
-      }
-      base.bodyLength = (e.content ?? "").length;
+      if (viewImage && body.includes("\n") && !base.content.endsWith("…")) base.content += "…";
+      base.bodyLength = body.length;
       if (e.toolResult != null) {
-        base.resultLength = e.toolResult.length;
         // A length-only summary cannot tell legacy "done" from real
         // four-character output. Keep just the placeholders the row hides.
-        if (viewImage && (e.toolResult === "" || e.toolResult === "done")) {
+        if (panel) base.toolResult = capped(e.toolResult);
+        base.resultLength = e.toolResult.length;
+        if (viewImage && (e.toolResult === "" || e.toolResult === "done"))
           base.toolResult = e.toolResult;
-        }
       }
       break;
+    }
     case "compact":
     case "notice":
     case "retry":

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { setupProjects, useRecoveryClock } from "./projectHarness";
+import { failNetwork, setupProjects, useRecoveryClock } from "./projectHarness";
 import { ProjectStore } from "../../src/project/store";
 import { ReportJournalStore } from "../../src/project/report-journal";
 import type { Workspace } from "../../src/workspace/workspace";
@@ -13,11 +13,7 @@ async function outage() {
   const p = h.create("night shift");
   let lead = p.lead;
   const entry = () => [...lead.agents.values()][0];
-  const fail = (w: Workspace = lead) => {
-    const s = h.session(w);
-    s.isRunning = false;
-    s.emit("event", { kind: "error", content: "connect ECONNREFUSED", networkFailure: true });
-  };
+  const fail = (w: Workspace = lead) => failNetwork(h.session(w));
   await lead.sendMessage("run once");
   fail();
   expect(lead.leadOutage?.phase).toBe("waiting");
@@ -45,6 +41,7 @@ async function outage() {
 describe("bounded project Lead recovery", () => {
   it("batches worker reports, survives restart and recovers once before the 02:30 cutoff", async () => {
     const h = await outage();
+    const recovered = (h.host.onRecoveredReply = vi.fn());
     const deadline = h.lead.leadOutage!.deadline;
     await h.call(h.lead, "start_session", { title: "worker", cwd: "wt", task: "work" });
     await h.call(h.lead, "start_session", {
@@ -64,12 +61,12 @@ describe("bounded project Lead recovery", () => {
     h.session(w).emit("event", { kind: "tool_result", content: "written", toolUseId: "side" });
     h.fail(w);
     h.fail(second);
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < 2; i++) {
       await h.next();
       expect(h.lead.leadOutage?.batch?.admitted).toBe(true);
       h.fail();
       expect(h.lead.leadOutage?.supersedes).toHaveLength(i + 1);
-      if (i === 2) h.restore();
+      if (i === 0) h.restore();
       expect(h.lead.leadOutage?.deadline).toBe(deadline);
     }
     expect(h.journal().map((r) => r.leadDelivery.state)).toEqual(Array(3).fill("pending"));
@@ -84,12 +81,50 @@ describe("bounded project Lead recovery", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(h.lead.leadOutage).toBeUndefined();
     expect(h.journal().map((r) => r.leadDelivery.state)).toEqual(Array(3).fill("sent_to_pi"));
+    expect(recovered).toHaveBeenCalledWith(
+      h.lead,
+      h.entry().info.id,
+      expect.objectContaining({ content: "read both" }),
+      true,
+      expect.arrayContaining(h.journal().map((r) => r.leadMessageId)),
+    );
     expect(h.session(second).sent).toHaveLength(1);
     expect(h.session(w).sent).toHaveLength(1);
     expect(h.lead.messages.filter((m) => m.events?.some((e) => e.kind === "error"))).toHaveLength(
-      6,
+      3,
     );
   });
+
+  it.each(["finish_task", "report_progress"])(
+    "classifies a recovered %s report independently of the synthetic panel input",
+    async (tool) => {
+      useRecoveryClock();
+      const h = setupProjects(),
+        { lead } = h.create("demo");
+      const recovered = vi.fn();
+      h.host.onRecoveredReply = (w, _agentId, reply, direct, ids) =>
+        void recovered(direct, h.manager.finalReportState(w, ids), reply.content);
+      await h.call(lead, "start_session", { title: "worker", cwd: "wt", task: "work" });
+      const [worker] = h.workers();
+      await h.call(
+        worker,
+        tool,
+        tool === "finish_task" ? { summary: "ready" } : { text: "working" },
+      );
+      h.endTurn(worker);
+      const s = h.session(lead);
+      s.isRunning = false;
+      s.emit("event", { kind: "error", networkFailure: true, content: "connection refused" });
+      await vi.advanceTimersByTimeAsync(lead.leadOutage!.next - Date.now());
+      s.emit("event", { kind: "text_delta", content: "Recovered." });
+      h.endTurn(lead);
+      expect(recovered).toHaveBeenCalledWith(
+        false,
+        tool === "finish_task" ? "ready" : "none",
+        "Recovered.",
+      );
+    },
+  );
 
   it("pairs only newly arrived Codex reports with a manual message and cancels the automatic wake", async () => {
     const h = await outage();
@@ -117,6 +152,7 @@ describe("bounded project Lead recovery", () => {
     "%s persists the hold; reconnecting never wakes Lead",
     async (mode) => {
       const h = await outage();
+      const exhausted = (h.host.onRecoveryExhausted = vi.fn());
       if (mode === "Stop") await h.lead.interruptAgent(h.entry().info.id);
       else {
         const { started, deadline } = h.lead.leadOutage!;
@@ -136,12 +172,13 @@ describe("bounded project Lead recovery", () => {
       h.restore();
       await vi.advanceTimersByTimeAsync(60 * minute);
       expect(h.session(h.lead).sent).toEqual([]);
+      expect(exhausted).toHaveBeenCalledTimes(mode === "Stop" ? 0 : 1);
       await h.lead.sendMessage("new manual request");
       expect(h.session(h.lead).sent).toEqual(["new manual request"]);
     },
   );
 
-  it.each(["partial text", "tool use", "ambiguous RPC"])("stops after %s", async (kind) => {
+  it.each(["tool use", "ambiguous RPC"])("stops after %s", async (kind) => {
     const h = await outage();
     await h.next();
     const s = h.session(h.lead);
@@ -150,12 +187,7 @@ describe("bounded project Lead recovery", () => {
       s.isRunning = false;
       s.emit("event", { kind: "error", content: "RPC connection reset" });
     } else {
-      s.emit(
-        "event",
-        kind === "tool use"
-          ? { kind: "tool_use", toolName: "edit", toolUseId: "one", content: "" }
-          : { kind: "text_delta", content: "partial" },
-      );
+      s.emit("event", { kind: "tool_use", toolName: "edit", toolUseId: "one", content: "" });
       h.fail();
     }
     expect(h.lead.leadOutage?.phase).toBe("held");

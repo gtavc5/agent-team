@@ -45,10 +45,10 @@ it("replays native subagent RPC widgets, busy completion and the subsequent wake
         expect(pending).toBeUndefined();
         requestIndex = trace.length;
         const { type, message } = row.sent;
-        if (type === "prompt") pending = rpc.prompt(String(message));
+        if (type === "prompt") pending = rpc.input("prompt", String(message));
         else {
           expect(type).toBe("get_session_stats");
-          pending = rpc.getSessionStats();
+          pending = rpc.call("get_session_stats");
         }
         await expect.poll(() => sent.length).toBe(1);
         const { id, ...request } = sent[0];

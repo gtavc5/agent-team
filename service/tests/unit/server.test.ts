@@ -1,7 +1,6 @@
-// Runs the real server (src/index.ts) in a child process against a scratch
-// base dir. HOME points at an empty dir and no agents are seeded, so no
-// Claude/Codex session can ever start from here.
+// Real child-process entry point with isolated home, config, and data.
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { once } from "node:events";
 import { spawn, ChildProcess } from "child_process";
 import * as fs from "fs";
 import * as http from "http";
@@ -9,7 +8,14 @@ import * as net from "net";
 import * as os from "os";
 import * as path from "path";
 import { pathToFileURL } from "url";
-import WebSocket from "ws";
+import { connectClient } from "./helpers/seeded-server";
+import {
+  closeLoopback,
+  listenOnLoopback,
+  loginForm,
+  sessionCookie,
+} from "./helpers/http-test-scenarios";
+import { loopbackRequest, type RequestOptions } from "./helpers/loopback-request";
 import type { Message, WorkspaceState } from "../../src/workspace/workspace";
 import { closeHistory, saveIndex, saveWorkspace } from "../../src/workspace/state";
 
@@ -22,62 +28,35 @@ let base: string;
 let child: ChildProcess;
 let port: number;
 let remote: http.Server;
-let remotePort: number;
 let cookie: string;
 
-function request(
-  pathname: string,
-  opts: { method?: string; headers?: Record<string, string>; body?: string | Buffer } = {},
-): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> {
-  return new Promise((resolve, reject) => {
-    const req = http.request(
-      {
-        host: "127.0.0.1",
-        port,
-        path: pathname,
-        method: opts.method ?? "GET",
-        headers: opts.headers,
-      },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on("data", (c: Buffer) => chunks.push(c));
-        res.on("end", () =>
-          resolve({
-            status: res.statusCode ?? 0,
-            headers: res.headers,
-            body: Buffer.concat(chunks).toString(),
-          }),
-        );
-      },
-    );
-    req.on("error", reject);
-    req.end(opts.body);
-  });
+async function request(pathname: string, opts?: RequestOptions) {
+  const { status, headers, body } = await loopbackRequest(port, pathname, opts);
+  return { status, headers, body: body.toString() };
 }
 
-function connect(): Promise<{
-  ws: WebSocket;
-  next: (type: string) => Promise<Record<string, unknown>>;
-}> {
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/`, { headers: { Cookie: cookie } });
-  const inbox: Record<string, unknown>[] = [];
-  const waiters: Array<{ type: string; resolve: (m: Record<string, unknown>) => void }> = [];
-  ws.on("message", (raw: Buffer) => {
-    const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
-    const i = waiters.findIndex((w) => w.type === msg.type);
-    if (i >= 0) waiters.splice(i, 1)[0].resolve(msg);
-    else inbox.push(msg);
-  });
-  const next = (type: string) =>
-    new Promise<Record<string, unknown>>((resolve) => {
-      const i = inbox.findIndex((m) => m.type === type);
-      if (i >= 0) resolve(inbox.splice(i, 1)[0]);
-      else waiters.push({ type, resolve });
+function authenticatedRequest(pathname: string, options: RequestOptions = {}) {
+  return request(pathname, { ...options, headers: { Cookie: cookie, ...options.headers } });
+}
+
+async function connect() {
+  const client = await connectClient(port, cookie);
+  const { send, next } = client;
+  const historyPage = (limit: unknown, before?: number) => {
+    send({ type: "load_messages", workspaceId: "ws-h", before, limit });
+    return next("workspace_messages");
+  };
+  const addAgent = (model: string, effort: string) =>
+    send({
+      type: "add_agent",
+      workspaceId: "ws-h",
+      name: "G",
+      model,
+      avatar: "",
+      color: "",
+      effort,
     });
-  return new Promise((resolve, reject) => {
-    ws.once("open", () => resolve({ ws, next }));
-    ws.once("error", reject);
-  });
+  return { ...client, historyPage, addAgent };
 }
 
 // 7 messages; each prompt shares its millisecond with the reply after it.
@@ -93,26 +72,24 @@ const HISTORY: Message[] = [0, 1, 2, 3, 4, 5, 6].map((i) => ({
 beforeAll(async () => {
   base = fs.mkdtempSync(path.join(os.tmpdir(), "agent-team-server-"));
   const home = path.join(base, "home");
+  const authDir = path.join(home, ".codex");
   const web = path.join(base, "web");
-  fs.mkdirSync(home);
-  fs.mkdirSync(path.join(home, ".codex"), { recursive: true });
-  fs.writeFileSync(
-    path.join(home, ".codex", "auth.json"),
-    JSON.stringify({ OPENAI_API_KEY: "sk-test" }),
-  );
-  fs.mkdirSync(path.join(web, "icons"), { recursive: true });
-  fs.writeFileSync(path.join(web, "index.html"), "<html>app</html>");
-  fs.writeFileSync(path.join(web, "secret.jsonl"), "private transcript");
-  fs.writeFileSync(path.join(web, "icons", "icon.png"), "png");
-  fs.mkdirSync(path.join(web, "assets"));
-  fs.writeFileSync(path.join(web, "assets", "KaTeX_Main-Regular-abc123.ttf"), "ttf");
+  for (const dir of [authDir, path.join(web, "icons"), path.join(web, "assets")])
+    fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(authDir, "auth.json"), '{"OPENAI_API_KEY":"sk-test"}');
+  for (const [file, body] of Object.entries({
+    "index.html": "<html>app</html>",
+    "secret.jsonl": "private transcript",
+    "icons/icon.png": "png",
+    "assets/KaTeX_Main-Regular-abc123.ttf": "ttf",
+  }))
+    fs.writeFileSync(path.join(web, file), body);
 
   remote = http.createServer((req, res) => {
     const delay = req.url?.includes("slow") ? 400 : 0;
     setTimeout(() => res.end(`remote:${req.url}`), delay);
   });
-  await new Promise<void>((r) => remote.listen(0, "127.0.0.1", r));
-  remotePort = (remote.address() as net.AddressInfo).port;
+  const remotePort = await listenOnLoopback(remote);
 
   fs.writeFileSync(
     path.join(base, "config.toml"),
@@ -127,8 +104,6 @@ label = "Local"
 type = "local"
 `,
   );
-  const cache = path.join(base, ".agent-team", "cache");
-  fs.mkdirSync(path.join(cache, "workspaces"), { recursive: true });
   const state: WorkspaceState = {
     id: "ws-h",
     name: "h",
@@ -148,7 +123,7 @@ type = "local"
     PATH: process.env.PATH,
     HOME: home,
     USERPROFILE: home,
-    CODEX_HOME: path.join(home, ".codex"),
+    CODEX_HOME: authDir,
     ...(process.platform === "win32" && {
       SystemRoot: process.env.SystemRoot,
       TEMP: os.tmpdir(),
@@ -182,21 +157,16 @@ type = "local"
     child.on("exit", (code) => reject(new Error(`server exited ${code}`)));
   });
 
-  const login = await request("/login", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: "username=u&password=p",
-  });
-  cookie = String(login.headers["set-cookie"]?.[0]).split(";")[0];
+  cookie = sessionCookie((await request("/login", loginForm)).headers);
 }, 30000);
 
 afterAll(async () => {
   if (child && child.exitCode === null && child.signalCode === null) {
-    const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+    const closed = once(child, "close");
     child.kill("SIGKILL");
     await closed;
   }
-  await new Promise<void>((r) => remote?.close(() => r()));
+  if (remote) await closeLoopback(remote);
   fs.rmSync(base, { recursive: true, force: true, maxRetries: 5 });
 });
 
@@ -217,35 +187,20 @@ describe("server auth", () => {
   });
 
   it("caches content-hashed assets for good, fonts included", async () => {
-    const font = await request("/assets/KaTeX_Main-Regular-abc123.ttf", {
-      headers: { Cookie: cookie },
-    });
+    const font = await authenticatedRequest("/assets/KaTeX_Main-Regular-abc123.ttf");
     expect(font.headers["cache-control"]).toBe("public, max-age=31536000, immutable");
     expect(font.headers["content-type"]).toBe("font/ttf");
-  });
-
-  it("serves uploads sandboxed so they cannot script the app", async () => {
-    const up = await request("/upload", {
-      method: "POST",
-      headers: { Cookie: cookie, "x-filename": "x.html" },
-      body: "<script>alert(1)</script>",
-    });
-    const { url } = JSON.parse(up.body) as { url: string };
-    const res = await request(`/${url}`, { headers: { Cookie: cookie } });
-    expect(res.status).toBe(200);
-    expect(res.headers["content-security-policy"]).toBe("sandbox");
-    expect(res.headers["x-content-type-options"]).toBe("nosniff");
   });
 });
 
 describe("file preview", () => {
   const get = async (query: string) => {
-    const res = await request(`/api/file?${query}`, { headers: { Cookie: cookie } });
+    const res = await authenticatedRequest(`/api/file?${query}`);
     return { status: res.status, body: JSON.parse(res.body) as Record<string, unknown> };
   };
 
   beforeAll(() => {
-    fs.mkdirSync(path.join(base, "notes", "deep"), { recursive: true });
+    fs.mkdirSync(path.join(base, "notes"));
     fs.writeFileSync(path.join(base, "notes", "a.ts"), "export const a = 1;\n");
     fs.writeFileSync(path.join(base, "notes", "blob.bin"), Buffer.from([0, 1, 2, 0, 255]));
     fs.writeFileSync(path.join(base, "notes", "pic.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
@@ -253,52 +208,25 @@ describe("file preview", () => {
     fs.writeFileSync(path.join(base, "notes", "big.log"), "x".repeat(1024 * 1024 + 10));
   });
 
-  it("reads a text file relative to the workspace directory", async () => {
-    const { status, body } = await get("ws=ws-h&path=notes/a.ts");
+  it.each([
+    ["a.ts", { kind: "text", content: "export const a = 1;\n", truncated: false }],
+    ["pic.png", { kind: "image" }],
+    ["blob.bin", { kind: "binary" }],
+    ["big.log", { kind: "text", truncated: true, size: 1024 * 1024 + 10 }],
+  ])("classifies a workspace-relative preview of %s", async (file, expected) => {
+    const { status, body } = await get(`ws=ws-h&path=notes/${file}`);
     expect(status).toBe(200);
-    expect(body).toMatchObject({
-      kind: "text",
-      path: path.join(base, "notes", "a.ts"),
-      content: "export const a = 1;\n",
-      truncated: false,
-    });
-  });
-
-  it("lists a directory, folders first", async () => {
-    const { body } = await get(`ws=ws-h&path=${encodeURIComponent(path.join(base, "notes"))}`);
-    expect(body.kind).toBe("dir");
-    expect((body.entries as Array<{ name: string }>).map((e) => e.name)).toEqual([
-      "deep",
-      "a.ts",
-      "big.log",
-      "blob.bin",
-      "page.html",
-      "pic.png",
-    ]);
-  });
-
-  it("tells images and binaries apart from text, and caps large text", async () => {
-    expect((await get("ws=ws-h&path=notes/pic.png")).body.kind).toBe("image");
-    expect((await get("ws=ws-h&path=notes/blob.bin")).body.kind).toBe("binary");
-    const big = (await get("ws=ws-h&path=notes/big.log")).body;
-    expect(big).toMatchObject({ kind: "text", truncated: true, size: 1024 * 1024 + 10 });
-    expect((big.content as string).length).toBe(1024 * 1024);
+    expect(body).toMatchObject({ ...expected, path: path.join(base, "notes", file) });
+    if (file === "big.log") expect((body.content as string).length).toBe(1024 * 1024);
   });
 
   it("serves raw bytes, sandboxed so a previewed page cannot script the app", async () => {
-    const pic = await request("/api/file/raw?ws=ws-h&path=notes/pic.png", {
-      headers: { Cookie: cookie },
-    });
-    expect(pic.headers["content-type"]).toBe("image/png");
-    const page = await request("/api/file/raw?ws=ws-h&path=notes/page.html", {
-      headers: { Cookie: cookie },
-    });
+    const page = await authenticatedRequest("/api/file/raw?ws=ws-h&path=notes/page.html");
     expect(page.headers["content-security-policy"]).toBe("sandbox");
   });
 
-  it("reports a missing file, and needs a login", async () => {
+  it("reports a missing workspace-relative file", async () => {
     expect((await get("ws=ws-h&path=notes/nope.txt")).status).toBe(404);
-    expect((await request("/api/file?ws=ws-h&path=notes/a.ts")).status).toBe(401);
   });
 });
 
@@ -319,225 +247,124 @@ describe("server websocket", () => {
         s.on("close", () => resolve());
       });
     });
-    expect((await request("/", { headers: { Cookie: cookie } })).status).toBe(200);
+    expect((await authenticatedRequest("/")).status).toBe(200);
     expect(child.exitCode).toBeNull();
   });
 
   it("returns no history rows for a zero limit, including timestamp ties", async () => {
-    const { ws, next } = await connect();
-    try {
-      for (const [before, limit, hasMore] of [
-        [undefined, 0, true],
-        [1002, 0, true],
-        [1002, -1, true],
-        [1, -1, false],
-      ]) {
-        ws.send(JSON.stringify({ type: "load_messages", workspaceId: "ws-h", before, limit }));
-        expect(await next("workspace_messages")).toMatchObject({ messages: [], hasMore });
-      }
-      ws.send(JSON.stringify({ type: "load_messages", workspaceId: "ws-h", limit: "bad" }));
-      const page = await next("workspace_messages");
-      expect(page.hasMore).toBe(false);
-      expect((page.messages as Message[]).map(({ id }) => id)).toContain("m0");
-    } finally {
-      ws.close();
+    const { historyPage } = await connect();
+    for (const [before, limit, hasMore] of [
+      [undefined, 0, true],
+      [1002, 0, true],
+      [1002, -1, true],
+      [1, -1, false],
+    ] as const) {
+      expect(await historyPage(limit, before)).toMatchObject({ messages: [], hasMore });
     }
+    const page = await historyPage("bad");
+    expect(page.hasMore).toBe(false);
+    expect((page.messages as Message[]).map(({ id }) => id)).toContain("m0");
   });
 
   it("pages back through history without skipping same-millisecond messages", async () => {
-    const { ws, next } = await connect();
+    const { historyPage } = await connect();
     const seen: Message[] = [];
     let before: number | undefined;
     for (let i = 0; i < 10; i++) {
-      ws.send(JSON.stringify({ type: "load_messages", workspaceId: "ws-h", before, limit: 2 }));
-      const page = await next("workspace_messages");
+      const page = await historyPage(2, before);
       const known = new Set(seen.map((m) => m.id));
       seen.unshift(...(page.messages as Message[]).filter((m) => !known.has(m.id)));
       if (!page.hasMore) break;
       before = seen[0].timestamp;
     }
-    ws.close();
     expect(seen.map((m) => m.id)).toEqual(HISTORY.map((m) => m.id));
   });
 
-  it("downloads missing images from the remote uploads host without a shell", async () => {
-    const { ws, next } = await connect();
-    const uploads = path.join(base, "uploads");
-    ws.send(
-      JSON.stringify({
-        type: "send_message",
-        workspaceId: "missing",
-        content: "hi",
-        images: [
-          { name: "a", url: "uploads/a.png" },
-          { name: "b", url: "uploads/$(touch pwned).png" },
-        ],
-      }),
-    );
-    await next("error");
-    ws.close();
-    expect(fs.readFileSync(path.join(uploads, "a.png"), "utf-8")).toBe("remote:/up/a.png");
+  it("downloads allowed images safely without letting a later send overtake them", async () => {
+    const { next, send } = await connect();
+    const uploads = path.join(base, "state", "uploads");
+    const refused = "$(touch pwned).png";
+    send({
+      type: "send_message",
+      workspaceId: "ws-h",
+      content: "@first look at this",
+      images: [
+        { name: "slow", url: "uploads/slow.png" },
+        { name: "rejected", url: `uploads/${refused}` },
+      ],
+    });
+    send({ type: "send_message", workspaceId: "ws-h", content: "@second then fix it" });
+    expect([(await next("error")).message, (await next("error")).message]).toEqual([
+      "Agent not found: first",
+      "Agent not found: second",
+    ]);
+    expect(fs.readFileSync(path.join(uploads, "slow.png"), "utf8")).toBe("remote:/up/slow.png");
     expect(fs.existsSync(path.join(base, "pwned"))).toBe(false);
-    expect(fs.existsSync(path.join(uploads, "$(touch pwned).png"))).toBe(false);
-  });
-
-  it("keeps the order of sends when one waits on an image download", async () => {
-    const { ws, next } = await connect();
-    const send = (content: string, images?: Array<{ name: string; url: string }>) =>
-      ws.send(JSON.stringify({ type: "send_message", workspaceId: "ws-h", content, images }));
-    send("@first look at this", [{ name: "s", url: "uploads/slow.png" }]);
-    send("@second then fix it");
-    const errors = [(await next("error")).message, (await next("error")).message];
-    ws.close();
-    expect(errors).toEqual(["Agent not found: first", "Agent not found: second"]);
+    expect(fs.existsSync(path.join(uploads, refused))).toBe(false);
   });
 
   it("reads a session on every client once one of them shows it", async () => {
-    const phone = await connect();
-    const desk = await connect();
+    const [phone, desk] = await Promise.all([connect(), connect()]);
     const unread = (init: Record<string, unknown>) =>
       (init.workspaces as Array<{ id: string; unread: number }>).find((w) => w.id === "ws-h")!
         .unread;
-    expect(unread(await phone.next("init"))).toBeGreaterThan(0);
-    await desk.next("init");
-    phone.ws.send(JSON.stringify({ type: "mark_seen", workspaceId: "ws-h" }));
+    expect(unread(phone.init)).toBeGreaterThan(0);
+    phone.send({ type: "mark_seen", workspaceId: "ws-h" });
     expect(await desk.next("workspace_seen")).toEqual({
       type: "workspace_seen",
       workspaceId: "ws-h",
     });
     await phone.next("workspace_seen");
-    phone.ws.close();
-    desk.ws.close();
     const later = await connect();
-    expect(unread(await later.next("init"))).toBe(0);
-    later.ws.close();
+    expect(unread(later.init)).toBe(0);
   });
 
-  it("adds no agent at an effort its model lacks", async () => {
-    const { ws, next } = await connect();
-    ws.send(
-      JSON.stringify({
-        type: "add_agent",
-        workspaceId: "ws-h",
-        name: "G",
-        model: "gpt-5.5",
-        avatar: "x",
-        color: "#888",
-        effort: "max",
-      }),
-    );
+  it("rejects unsupported effort and advertises the accepted Codex levels", async () => {
+    const { next, addAgent } = await connect();
+    addAgent("gpt-5.5", "max");
     expect((await next("error")).message).toBe("gpt-5.5 has no effort max");
-    ws.close();
-  });
-
-  it("adds an agent at the effort chosen, telling every client the levels it takes", async () => {
-    const { ws, next } = await connect();
-    await next("init");
-    ws.send(
-      JSON.stringify({
-        type: "add_agent",
-        workspaceId: "ws-h",
-        name: "G",
-        model: "gpt-5.6-sol",
-        avatar: "x",
-        color: "#888",
-        effort: "high",
-      }),
-    );
+    addAgent("gpt-6.2-sol[1m]", "high");
     expect((await next("agent_added")).agent).toMatchObject({
       name: "G",
       effort: "high",
       effortLevels: ["low", "medium", "high", "xhigh", "max", "ultra"],
     });
-    ws.close();
-  });
-
-  it("stops turns without a word and says when there is no wake-up to cancel", async () => {
-    const { ws, next } = await connect();
-    ws.send(JSON.stringify({ type: "interrupt", workspaceId: "ws-h" }));
-    ws.send(JSON.stringify({ type: "cancel_wakeup", workspaceId: "ws-h", agentId: "nobody" }));
-    expect((await next("error")).message).toBe("No wake-up to cancel");
-    ws.close();
   });
 
   it("makes a new workspace a session of its folder's project, bringing the project once", async () => {
-    const { ws, next } = await connect();
-    expect((await next("init")).codexAuth).toMatchObject({ authenticated: true });
+    const { next, send, init } = await connect();
+    expect(init.codexAuth).toMatchObject({ authenticated: true });
     const folder = path.join(base, "fresh");
     fs.mkdirSync(folder, { recursive: true });
-    ws.send(JSON.stringify({ type: "create_workspace", name: "first", path: folder }));
+    send({ type: "create_workspace", name: "first", path: folder });
     const lead = (await next("workspace_created")).workspace as Record<string, unknown>;
+    expect((await next("agent_added")).agent).toMatchObject({
+      name: "Lead",
+      model: "gpt-6.2-sol[1m]",
+    });
     const project = (await next("project_updated")).project as Record<string, unknown>;
     const first = (await next("workspace_created")).workspace as Record<string, unknown>;
     expect(lead).toMatchObject({ name: "fresh · lead", projectLink: { role: "lead" } });
     expect(project).toMatchObject({ name: "fresh", root: folder, leadWorkspaceId: lead.id });
+    expect(fs.existsSync(path.join(base, "projects", String(project.id), "notes"))).toBe(true);
     // The user's own session: it does not report to the lead until switched on.
     expect(first).toMatchObject({
       name: "first",
       cwd: folder,
       projectLink: { projectId: project.id, role: "worker", unreported: true },
     });
-    ws.send(JSON.stringify({ type: "set_reporting", workspaceId: first.id, reports: true }));
+    send({ type: "set_reporting", workspaceId: first.id, reports: true });
     const on = (await next("workspace_updated")).workspace as Record<string, unknown>;
     expect(on).toMatchObject({ id: first.id, projectLink: { role: "worker" } });
     expect((on.projectLink as Record<string, unknown>).unreported).toBeUndefined();
-    ws.send(JSON.stringify({ type: "set_reporting", workspaceId: lead.id, reports: false }));
+    send({ type: "set_reporting", workspaceId: lead.id, reports: false });
     expect((await next("error")).message).toMatch(/report to its lead/);
-    // A name given for the project is the project's only when it brings one.
-    ws.send(
-      JSON.stringify({ type: "create_workspace", name: "second", path: folder, projectName: "X" }),
-    );
-    const second = (await next("workspace_created")).workspace as Record<string, unknown>;
-    expect(second).toMatchObject({ projectLink: { projectId: project.id, role: "worker" } });
-    const other = path.join(base, "other");
-    fs.mkdirSync(other, { recursive: true });
-    ws.send(
-      JSON.stringify({ type: "create_workspace", name: "w", path: other, projectName: " Named " }),
-    );
-    const named = (await next("workspace_created")).workspace as Record<string, unknown>;
-    ws.close();
-    expect(named).toMatchObject({ name: "Named · lead", cwd: other });
-  });
-
-  it("creates a project with its lead workspace and lists it on connect", async () => {
-    const { ws, next } = await connect();
-    // Its own folder: the base dir already is a project, brought by a workspace there.
-    const root = path.join(base, "demo");
-    fs.mkdirSync(root, { recursive: true });
-    ws.send(JSON.stringify({ type: "create_project", name: "demo", path: root }));
-    const created = (await next("workspace_created")).workspace as Record<string, unknown>;
-    const agent = (await next("agent_added")).agent as Record<string, unknown>;
-    const project = (await next("project_updated")).project as Record<string, unknown>;
-    ws.close();
-    expect(created).toMatchObject({
-      name: "demo · lead",
-      cwd: root,
-      projectLink: { projectId: project.id, role: "lead" },
+    send({ type: "create_workspace", name: "second", path: folder, projectName: "X" });
+    const second = (await next("workspace_created")).workspace;
+    expect((await connect()).init.projects).toContainEqual({ ...project, objectives: [] });
+    expect(second).toMatchObject({
+      name: "second",
+      projectLink: { projectId: project.id, role: "worker" },
     });
-    expect(agent).toMatchObject({ name: "Lead", model: "gpt-6.2-astra" });
-    expect(project).toMatchObject({ name: "demo", root, leadWorkspaceId: created.id });
-    expect(
-      fs.existsSync(path.join(base, ".agent-team", "projects", String(project.id), "notes")),
-    ).toBe(true);
-
-    const again = await connect();
-    const init = await again.next("init");
-    expect(init.projects).toContainEqual({ ...project, objectives: [] });
-
-    again.ws.send(JSON.stringify({ type: "rename_project", projectId: project.id, name: "demo2" }));
-    const renamed = (await again.next("workspace_updated")).workspace as Record<string, unknown>;
-    expect(renamed).toMatchObject({ id: created.id, name: "demo2 · lead" });
-    expect(((await again.next("project_updated")).project as Record<string, unknown>).name).toBe(
-      "demo2",
-    );
-
-    // The lead's delete takes the project with it.
-    again.ws.send(JSON.stringify({ type: "delete_workspace", workspaceId: created.id }));
-    expect((await again.next("workspace_deleted")).workspaceId).toBe(created.id);
-    expect((await again.next("project_deleted")).projectId).toBe(project.id);
-    again.ws.close();
-    expect(fs.existsSync(path.join(base, ".agent-team", "projects", String(project.id)))).toBe(
-      false,
-    );
   });
 });

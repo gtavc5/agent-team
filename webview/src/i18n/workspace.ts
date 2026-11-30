@@ -175,6 +175,67 @@ export const workspaceMessages = {
   foldIdlePluralTitle: { en: "Fold {count} idle sessions", "zh-CN": "折叠 {count} 个空闲会话" },
   foldMoreIdle: { en: "Fold (+{count})", "zh-CN": "折叠（+{count}）" },
   foldIdle: { en: "Fold ({count})", "zh-CN": "折叠空闲会话（{count}）" },
+  showFoldedSession: {
+    en: "Show {count} folded session",
+    "zh-CN": "显示 {count} 个已折叠会话",
+  },
+  showFoldedSessions: {
+    en: "Show {count} folded sessions",
+    "zh-CN": "显示 {count} 个已折叠会话",
+  },
+  hideFoldedSession: {
+    en: "Hide {count} folded session",
+    "zh-CN": "隐藏 {count} 个已折叠会话",
+  },
+  hideFoldedSessions: {
+    en: "Hide {count} folded sessions",
+    "zh-CN": "隐藏 {count} 个已折叠会话",
+  },
+  notifications: { en: "Notifications", "zh-CN": "通知" },
+  sendTestPush: { en: "Send test push", "zh-CN": "发送测试推送" },
+  pushHttps: { en: "Use HTTPS to enable notifications", "zh-CN": "请使用 HTTPS 以启用通知" },
+  pushHomeScreen: {
+    en: "Add YAAT to your Home Screen to enable notifications",
+    "zh-CN": "请将 YAAT 添加到主屏幕以启用通知",
+  },
+  pushUnsupported: {
+    en: "Notifications are not supported in this browser",
+    "zh-CN": "当前浏览器不支持通知",
+  },
+  pushBlocked: {
+    en: "Notifications are blocked in browser settings",
+    "zh-CN": "通知已在浏览器设置中被阻止",
+  },
+  pushSignIn: { en: "Sign in to manage notifications", "zh-CN": "请登录以管理通知" },
+  pushServiceUnavailable: { en: "Push service unavailable", "zh-CN": "推送服务不可用" },
+  pushKeyChanged: {
+    en: "Notification key changed. Enable notifications again.",
+    "zh-CN": "通知密钥已变更，请重新启用通知。",
+  },
+  pushUnavailableRetry: {
+    en: "Notifications unavailable. Click to retry.",
+    "zh-CN": "通知不可用，点击重试。",
+  },
+  pushOffline: { en: "Push service offline", "zh-CN": "推送服务已离线" },
+  pushPreparing: { en: "Preparing notifications…", "zh-CN": "正在准备通知…" },
+  pushTurningOff: { en: "Turning notifications off…", "zh-CN": "正在关闭通知…" },
+  pushTurningOn: { en: "Turning notifications on…", "zh-CN": "正在开启通知…" },
+  pushOff: { en: "Notifications off", "zh-CN": "通知已关闭" },
+  pushOn: { en: "Notifications on", "zh-CN": "通知已开启" },
+  pushPermissionNotGranted: { en: "Permission not granted", "zh-CN": "未授予权限" },
+  pushUpdateFailed: {
+    en: "Notification update failed. Try again.",
+    "zh-CN": "通知更新失败，请重试。",
+  },
+  pushSendingTest: { en: "Sending test push…", "zh-CN": "正在发送测试推送…" },
+  pushCountFailed: { en: "{count} failed", "zh-CN": "{count} 失败" },
+  pushCountExpired: { en: "{count} expired", "zh-CN": "{count} 已过期" },
+  pushCountAccepted: { en: "{count} accepted", "zh-CN": "{count} 已接受" },
+  pushNoDevices: { en: "No subscribed devices", "zh-CN": "没有已订阅的设备" },
+  pushEnableFirst: { en: "Enable notifications first", "zh-CN": "请先启用通知" },
+  pushTestFailed: { en: "Test push failed", "zh-CN": "测试推送失败" },
+  pushTurnOff: { en: "Turn notifications off", "zh-CN": "关闭通知" },
+  pushTurnOn: { en: "Turn notifications on", "zh-CN": "开启通知" },
   queuedSession: { en: "Queued", "zh-CN": "已排队" },
   quietSession: { en: "Quiet", "zh-CN": "暂无动静" },
   quietSessionDetail: { en: "Quiet: {detail}", "zh-CN": "暂无动静：{detail}" },
@@ -511,6 +572,15 @@ export const workspaceMessages = {
   codexCliUnavailable: {
     en: "Codex CLI binary is unavailable on the server.",
     "zh-CN": "服务器上未找到 Codex CLI 可执行文件。",
+  },
+  codexCheckingSignIn: { en: "Checking Codex sign-in…", "zh-CN": "正在检查 Codex 登录状态…" },
+  codexCheckFailedRetry: {
+    en: "Check failed. Try Re-check again.",
+    "zh-CN": "检查失败，请重新点击「重新检查」。",
+  },
+  codexWaitingStatus: {
+    en: "Waiting for the Codex sign-in status…",
+    "zh-CN": "等待 Codex 登录状态…",
   },
   codexStillNotSignedIn: {
     en: "Still not signed in. Finish running the command above, then click Re-check.",

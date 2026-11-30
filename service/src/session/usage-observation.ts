@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { JourneyEvent, UsageObservation } from "../../../shared/usage";
 
-import { ACP } from "./quota-schema";
+import { ACP } from "./acp/auth";
 
 const obj = (v: unknown): Record<string, unknown> =>
   v && typeof v === "object" ? (v as Record<string, unknown>) : {};

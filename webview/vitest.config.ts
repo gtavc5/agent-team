@@ -1,8 +1,10 @@
 import { configDefaults, defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
 
+import { elkWorkerAlias } from "./vite.elk.ts";
+
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), elkWorkerAlias()],
   test: {
     environment: "jsdom",
     // Use jsdom storage, not Node's experimental global localStorage.
@@ -19,6 +21,6 @@ export default defineConfig({
     include: ["tests/**/*.test.{ts,tsx}"],
     exclude: [...configDefaults.exclude, "tests/browser/**"],
     // Otherwise every stylesheet reads as empty, even with ?raw.
-    css: { include: [/styles\.css/, /sarasa-mono-sc\/[\w-]+\/result\.css/] },
+    css: { include: [/(?:styles|UsageOverview)\.css/, /sarasa-mono-sc\/[\w-]+\/result\.css/] },
   },
 });

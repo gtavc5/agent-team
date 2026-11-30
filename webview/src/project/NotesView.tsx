@@ -1,7 +1,13 @@
 import { useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { ImagePathContext, MdBlock, ProsePathContext } from "../chat/markdown";
 import { FileOpenContext, splitFileRef, WIN_DRIVE, type FileRef } from "../chat/fileRef";
-import { CodeView, languageFor, type FileView } from "../panels/FilesPanel";
+import {
+  CodeView,
+  languageFor,
+  readFileJson,
+  type FileResponse,
+  type FileView,
+} from "../panels/FilesPanel";
 import { FileIcon, Icon } from "../panels/Icon";
 import { CopyImageButton, ImagePreview, useImagePreview } from "../panels/ImagePreview";
 import { formatSize, utf8Length } from "../format";
@@ -82,36 +88,10 @@ export function refFrom(from: string, ref: string): string {
 type Listing =
   { entries: Array<{ name: string; dir: boolean }> } | { error: string; missing: boolean } | null;
 
-// A failure says why, and for a path that is not there what it may have
-// meant.
-type Failure = { error: string; candidates?: string[] };
-
-function useJson<T>(url: string | null): { value: T } | Failure | null {
-  const [state, setState] = useState<{ url: string; result: { value: T } | Failure }>();
-  useEffect(() => {
-    if (!url) return;
-    let cancelled = false;
-    fetch(url)
-      .then(async (res) => {
-        const body = (await res.json()) as T & Partial<Failure>;
-        if (!cancelled) {
-          setState({
-            url,
-            result: res.ok
-              ? { value: body }
-              : { error: body.error ?? res.statusText, candidates: body.candidates },
-          });
-        }
-      })
-      .catch((e: unknown) => {
-        if (!cancelled)
-          setState({ url, result: { error: e instanceof Error ? e.message : String(e) } });
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [url]);
-  return url && state?.url === url ? state.result : null;
+function useFileJson(url: string): FileResponse<FileView> | null {
+  const [state, setState] = useState<{ url: string; result: FileResponse<FileView> }>();
+  useEffect(() => readFileJson<FileView>(url, (result) => setState({ url, result })), [url]);
+  return state?.url === url ? state.result : null;
 }
 
 // The notes' folders, each listed when it is first opened; the archive
@@ -250,7 +230,7 @@ export function FilePreview({
   editor: boolean;
 }) {
   const tr = useProjectT();
-  const result = useJson<FileView & { ref?: string }>(fileUrl(project, file.path));
+  const result = useFileJson(fileUrl(project, file.path));
   const view = result && "value" in result ? result.value : null;
   const raw = fileUrl(project, file.path, true);
   const image = useImagePreview(raw, view?.kind === "image" ? view.size : null);

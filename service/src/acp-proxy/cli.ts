@@ -1,4 +1,4 @@
-import { resolve } from "node:path";
+import { assertCurrentLayout, resolveInstanceDir } from "../storage/layout";
 import { parseArgs } from "node:util";
 import { startCcpaProxy } from "./proxy";
 
@@ -21,7 +21,7 @@ async function main(): Promise<void> {
 
   --port          Listen port (default: 0, choose an available port)
   --upstream-url  Override the default CCPA upstream
-  --base-dir      State directory (default: AGENT_TEAM_BASE_DIR or current directory)
+  --base-dir      State directory (default: AGENT_TEAM_BASE_DIR or .yaat in the current directory)
   -h, --help      Show this help`);
     return;
   }
@@ -30,7 +30,13 @@ async function main(): Promise<void> {
   if (!/^\d+$/.test(values.port) || !Number.isInteger(port) || port > 65535) {
     throw new Error("--port must be an integer from 0 to 65535");
   }
-  const baseDir = resolve(values["base-dir"] ?? process.env.AGENT_TEAM_BASE_DIR ?? process.cwd());
+  const explicit = values["base-dir"] ?? process.env.AGENT_TEAM_BASE_DIR;
+  const baseDir = resolveInstanceDir(explicit);
+  assertCurrentLayout(baseDir, {
+    cwd: process.cwd(),
+    installedRepoDir: process.env.AGENT_TEAM_INSTALLED_REPO,
+    foregroundDefault: explicit === undefined,
+  });
   const handle = await startCcpaProxy({ baseDir, port, upstreamUrl: values["upstream-url"] });
   let closing = false;
   const stop = () => {

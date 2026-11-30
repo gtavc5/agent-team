@@ -89,46 +89,34 @@ export function buildReportEnvelope(
   };
 }
 
+const DELIVERY_RANK = new Map<ReportLeadDeliveryState, number>([
+  ["pending", 0],
+  ["enqueued", 1],
+  ["dispatching", 2],
+  ["sent_to_pi", 3],
+  ["outcome_unknown", 3],
+  ["error", 3],
+  ["settled", 4],
+]);
+
 export function deliveryStateRank(state: ReportLeadDeliveryState): number {
-  switch (state) {
-    case "pending":
-      return 0;
-    case "enqueued":
-      return 1;
-    case "dispatching":
-      return 2;
-    case "sent_to_pi":
-    case "outcome_unknown":
-    case "error":
-      return 3;
-    case "settled":
-      return 4;
-  }
+  return DELIVERY_RANK.get(state)!;
 }
+
+const MESSAGE_DELIVERY = new Map<MessageStatus, ReportLeadDeliveryState>([
+  ["queued", "enqueued"],
+  ["starting", "enqueued"],
+  ["dispatching", "dispatching"],
+  ["streaming", "dispatching"],
+  ["done", "sent_to_pi"],
+  ["outcome_unknown", "outcome_unknown"],
+  ["error", "error"],
+]);
 
 export function messageStatusToDeliveryState(
   status: MessageStatus,
 ): ReportLeadDeliveryState | null {
-  switch (status) {
-    case "queued":
-    case "starting":
-      return "enqueued";
-    case "dispatching":
-    case "streaming":
-      return "dispatching";
-    case "done":
-      return "sent_to_pi";
-    case "outcome_unknown":
-      return "outcome_unknown";
-    case "error":
-      return "error";
-    default:
-      return null;
-  }
-}
-
-function terminalDeliveryState(state: ReportLeadDeliveryState): boolean {
-  return deliveryStateRank(state) >= deliveryStateRank("sent_to_pi");
+  return MESSAGE_DELIVERY.get(status) ?? null;
 }
 
 export function reconcileReportDeliveryState(
@@ -151,7 +139,7 @@ export function reconcileReportDeliveryState(
     journalNeedsUpdate: targetState !== journalState,
     shouldEnqueue: targetState === "pending" && messageStatus === null,
     shouldProbeDispatching: targetState === "dispatching",
-    isTerminal: terminalDeliveryState(targetState),
+    isTerminal: deliveryStateRank(targetState) >= deliveryStateRank("sent_to_pi"),
   };
 }
 

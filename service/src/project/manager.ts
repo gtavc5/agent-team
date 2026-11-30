@@ -5,6 +5,7 @@ import { ProjectNotesStore } from "./notes";
 import {
   ReportJournalStore,
   buildReportEnvelope,
+  reportLeadMessageId,
   deliveryStateRank,
   reconcileReportDeliveryState,
   type FrozenReportPlan,
@@ -56,10 +57,11 @@ import {
   type Task,
 } from "./objectives";
 import { IssueStore, locate, type IssueModule, type ModuleEntry } from "./issues";
-import { IssueBoard } from "./issue-board";
+import { IssueBoard, issueLine, issuesOf, type GroupPatch } from "./issue-board";
 import {
   selectablePresetNames,
   leadToolset,
+  standaloneToolset,
   workerToolset,
   type FinishPatch,
   type ItemPatch,
@@ -86,7 +88,7 @@ const TASK_ISSUES_SHOWN = 10;
 const AGES_COUNTED = 40;
 
 // Model for seeded demo sessions, not a runtime fallback.
-export const LEAD_MODEL = "gpt-6-astra";
+export const LEAD_MODEL = "gpt-6.2-sol[1m]";
 
 // A lead asked to start everything at once must not spawn a burst of CLI
 // sessions on the user's account: worker tasks go out this far apart.
@@ -140,8 +142,16 @@ export interface ProjectHost {
   cancelWorkspaceTimers?(workspace: Workspace): void;
   // Its name or project link changed.
   workspaceChanged(workspace: Workspace): void;
-  // Ownership blocker (userTookOver) may have changed without an awaitsUser edge.
-  ownershipChanged?(workspace: Workspace): void;
+  onWorkerWaiting?(workspace: Workspace): void;
+  onRecoveryExhausted?(workspace: Workspace): void;
+  onRecoveredReply?(
+    w: Workspace,
+    agentId: string,
+    reply: Message,
+    direct: boolean,
+    inputIds: string[],
+  ): void;
+  onWorkersSettling?(lead: Workspace): void;
   broadcast(msg: unknown): void;
 }
 
@@ -203,6 +213,17 @@ export class ProjectManager {
     },
     slot: (delay) => this.takeStartSlot(delay),
     drain: (w) => this.leadAgentsChanged(w),
+    exhausted: (w) => this.host.onRecoveryExhausted?.(w),
+    recovered: (w, agentId, reply, originId, reports) => {
+      const origin = originId && w.findMessage(originId);
+      this.host.onRecoveredReply?.(
+        w,
+        agentId,
+        reply,
+        !!origin && origin.kind === "user" && !origin.from,
+        [...(originId ? [originId] : []), ...reports.map(reportLeadMessageId)],
+      );
+    },
   });
 
   constructor(
@@ -353,7 +374,7 @@ export class ProjectManager {
       if (w.projectLink) continue;
       let root = roots.get(w.cwd);
       if (root === undefined) roots.set(w.cwd, (root = repositoryRoot(w.cwd)));
-      byRoot.set(root, [...(byRoot.get(root) ?? []), w]);
+      appendToList(byRoot, root, w);
     }
     for (const [root, list] of byRoot) {
       const existing = this.store.list().find((p) => sameRoot(p.root, root));
@@ -363,12 +384,7 @@ export class ProjectManager {
         project = this.create(path.basename(root) || root, root);
         if (list.every((w) => w.isArchived)) this.setArchived(project.id, true);
       }
-      for (const w of list) {
-        w.projectLink = { projectId: project.id, role: "worker", unreported: true };
-        const tools = this.toolsFor(w);
-        for (const a of w.agents.values()) a.session.setPanelTools?.(tools);
-        this.host.saveWorkspaceNow(w);
-      }
+      for (const w of list) this.adoptWorker(w, project.id);
       this.changed(project.id);
     }
   }
@@ -411,12 +427,14 @@ export class ProjectManager {
       if (project?.status === "active" && project.archivedAt) this.setArchived(id, false);
       return;
     }
-    const project = this.ensureFor(w.cwd);
-    w.projectLink = { projectId: project.id, role: "worker", unreported: true };
-    const tools = this.toolsFor(w);
-    for (const a of w.agents.values()) a.session.setPanelTools?.(tools);
-    this.host.saveWorkspaceNow(w);
+    this.adoptWorker(w, this.ensureFor(w.cwd).id);
     this.host.workspaceChanged(w);
+  }
+
+  private adoptWorker(w: Workspace, projectId: string): void {
+    w.projectLink = { projectId, role: "worker", unreported: true };
+    this.refreshPanelTools(w);
+    this.host.saveWorkspaceNow(w);
   }
 
   rename(id: string, name: string): void {
@@ -432,10 +450,7 @@ export class ProjectManager {
       this.host.workspaceChanged(lead);
     }
     // The tools' instructions carry the name.
-    for (const w of this.members(id)) {
-      const tools = this.toolsFor(w);
-      for (const a of w.agents.values()) a.session.setPanelTools?.(tools);
-    }
+    for (const w of this.members(id)) this.refreshPanelTools(w);
     this.changed(id);
   }
 
@@ -450,7 +465,7 @@ export class ProjectManager {
         continue;
       }
       w.projectLink = undefined;
-      for (const a of w.agents.values()) a.session.setPanelTools?.(null);
+      this.refreshPanelTools(w);
       this.dropQueuedFromLead(w);
       this.host.saveWorkspaceNow(w);
       this.host.workspaceChanged(w);
@@ -475,8 +490,7 @@ export class ProjectManager {
         if (!project || project.status !== "active" || !this.leadOnline(project)) return;
         this.rewrite(
           id,
-          (o) =>
-            o.sessions.includes(workspace.id) || o.tasks.some((t) => t.session === workspace.id),
+          (o) => namesSession(o, workspace.id),
           (o) => ({
             ...o,
             sessions: o.sessions.filter((s) => s !== workspace.id),
@@ -522,31 +536,33 @@ export class ProjectManager {
 
   // The project's objectives, watched so hand edits reach the board too.
   private board(id: string): ObjectiveStore {
-    let board = this.boards.get(id);
-    if (!board) {
-      if (this.closed) throw new Error("The server is shutting down");
-      // A tool that awaited while its project was deleted must not bring
-      // the project's folder back.
-      this.require(id);
-      board = new ObjectiveStore(this.store.objectivesDir(id));
+    return this.watchedStore(id, this.boards, () => {
+      const board = new ObjectiveStore(this.store.objectivesDir(id));
       board.watch(() => this.changed(id));
-      this.boards.set(id, board);
-    }
-    return board;
+      return board;
+    });
   }
 
   // The project's issues, watched like its objectives; they go to the
   // clients in messages of their own.
   private issues(id: string): IssueStore {
-    let issues = this.issueStores.get(id);
-    if (!issues) {
-      if (this.closed) throw new Error("The server is shutting down");
-      this.require(id);
-      issues = new IssueStore(this.store.issuesDir(id));
+    return this.watchedStore(id, this.issueStores, () => {
+      const issues = new IssueStore(this.store.issuesDir(id));
       issues.watch(() => this.issuesChanged(id));
-      this.issueStores.set(id, issues);
-    }
-    return issues;
+      return issues;
+    });
+  }
+
+  private watchedStore<T>(id: string, stores: Map<string, T>, create: () => T): T {
+    const cached = stores.get(id);
+    if (cached !== undefined) return cached;
+    if (this.closed) throw new Error("The server is shutting down");
+    // A tool that awaited while its project was deleted must not bring
+    // the project's folder back.
+    this.require(id);
+    const store = create();
+    stores.set(id, store);
+    return store;
   }
 
   private issueBoard(id: string): IssueBoard {
@@ -590,7 +606,7 @@ export class ProjectManager {
   }
 
   // The clients hear of it even when a write failed halfway.
-  private changingIssues(id: string, change: (board: IssueBoard) => string): string {
+  private changingIssues<T>(id: string, change: (board: IssueBoard) => T): T {
     const board = this.issueBoard(id);
     try {
       return change(board);
@@ -631,11 +647,11 @@ export class ProjectManager {
     return first ? [first, ...models.filter((m) => m !== first)] : models;
   }
 
-  // The tools a project workspace's agents get: the lead's or a worker's.
-  toolsFor(workspace: Workspace): PanelToolset | null {
+  toolsFor(workspace: Workspace): PanelToolset {
     const link = workspace.projectLink;
     const project = link && this.store.get(link.projectId);
-    if (!link || !project) return null;
+    const language = this.host.userLanguage?.();
+    if (!link || !project) return standaloneToolset(language);
     return link.role === "lead"
       ? leadToolset(
           this.api,
@@ -643,7 +659,7 @@ export class ProjectManager {
           this.store.notesDir(project.id),
           this.workerModels(),
           this.agentPresets(),
-          this.host.userLanguage?.(),
+          language,
         )
       : workerToolset(
           this.api,
@@ -652,8 +668,13 @@ export class ProjectManager {
           this.store.notesDir(project.id),
           link.isolated === true,
           link.unreported === true,
-          this.host.userLanguage?.(),
+          language,
         );
+  }
+
+  private refreshPanelTools(w: Workspace): void {
+    const tools = this.toolsFor(w);
+    for (const a of w.agents.values()) a.session.setPanelTools?.(tools);
   }
 
   // The user switches whether a worker session reports to the lead. One
@@ -675,32 +696,10 @@ export class ProjectManager {
       this.markAnswered(w);
       void this.forget(w);
     }
-    const tools = this.toolsFor(w);
-    for (const a of w.agents.values()) a.session.setPanelTools?.(tools);
+    this.refreshPanelTools(w);
     this.host.saveWorkspaceNow(w);
     this.host.workspaceChanged(w);
     this.changed(link.projectId);
-  }
-
-  // Explicitly hand a managed worker back to the lead, clearing prior
-  // user-takeover and user-stop ownership blockers while preserving future
-  // user takeover/stop protection after this message boundary.
-  handBackToLead(workspaceId: string): void {
-    const w = this.host.workspace(workspaceId);
-    const link = w?.projectLink;
-    if (!w || link?.role !== "worker") {
-      throw new Error("Only a project's worker sessions can be handed back to the lead");
-    }
-    this.requireActive(link.projectId);
-    this.checkReporting(w);
-    if (!w.messagesLoaded && !this.host.loadWorkspace(w)) {
-      throw new Error(`"${w.name}" cannot be loaded`);
-    }
-    w.markHandedBack();
-    const prevAwaiting = w.projectedAwaitsUser;
-    this.host.saveWorkspaceNow(w);
-    this.showAwaiting(w);
-    if (w.projectedAwaitsUser === prevAwaiting) this.host.workspaceChanged(w);
   }
 
   // A worker's turn ended or its agent went idle: the check waits until it
@@ -711,16 +710,14 @@ export class ProjectManager {
       this.store.get(w.projectLink.projectId)?.status !== "active"
     )
       return;
-    this.showAwaiting(w);
+    this.showAwaiting(w, true);
+    const lead = this.leadOf(w.projectLink.projectId);
+    if (lead) this.host.onWorkersSettling?.(lead);
     this.settleAfter(w, SETTLE_MS);
   }
 
-  awaitsUser(w: Workspace): boolean {
-    return this.waits(w);
-  }
-
   awaitsUserPrompt(w: Workspace): string | undefined {
-    if (!this.waits(w)) return undefined;
+    if (!this.awaitsUser(w)) return undefined;
     if (w.hasPendingDialogs) {
       return summarizePendingDialog(w.getPendingDialogs()[0]);
     }
@@ -728,18 +725,11 @@ export class ProjectManager {
     return reply ? extractWaitingPrompt(reply.content) : undefined;
   }
 
-  userTookOver(w: Workspace): boolean {
-    const link = w.projectLink;
-    if (link?.role !== "worker" || link.unreported || w.isArchived) return false;
-    const blocker = this.leadDispatchBlocker(w);
-    return blocker?.code === "taken_over" || blocker?.code === "user_stopped";
-  }
-
   // Only an edge into waiting counts for unseen, while a prompt preview change
   // while still waiting (e.g. pending dialog arriving or resolving) still
   // broadcasts so live clients match a fresh init snapshot.
-  showAwaiting(w: Workspace): void {
-    const waiting = this.waits(w);
+  showAwaiting(w: Workspace, live = false): void {
+    const waiting = this.awaitsUser(w);
     const prompt = waiting ? this.awaitsUserPrompt(w) : undefined;
     const waitingChanged = waiting !== w.projectedAwaitsUser;
     if (!waitingChanged) {
@@ -759,7 +749,10 @@ export class ProjectManager {
     w.projectedAwaitsUser = waiting;
     if (waiting) this.projectedAwaitsPrompt.set(w.id, prompt);
     else this.projectedAwaitsPrompt.delete(w.id);
-    if (waiting) w.unseen++;
+    if (waiting) {
+      w.unseen++;
+      if (live) this.host.onWorkerWaiting?.(w);
+    }
     this.host.persistWorkspace(w);
     this.host.workspaceChanged(w);
   }
@@ -770,7 +763,7 @@ export class ProjectManager {
     for (const w of this.host.workspaces()) this.showAwaiting(w);
   }
 
-  private waits(w: Workspace): boolean {
+  awaitsUser(w: Workspace): boolean {
     const link = w.projectLink;
     return (
       w.hasPendingDialogs ||
@@ -835,30 +828,37 @@ export class ProjectManager {
     if (!w || link?.role !== "worker" || link.unreported || w.isArchived) return;
     if (!w.messagesLoaded || !w.isQuiet) return;
     const id = link.projectId;
+    const stillQuiet = () =>
+      !this.closed &&
+      this.host.workspace(workspaceId) === w &&
+      w.projectLink === link &&
+      !w.isArchived &&
+      w.messagesLoaded &&
+      w.isQuiet;
     if (w.pendingTurnFailures().length) {
       const shouldDrain = await this.commitLock.run(id, () => {
         const project = this.store.get(id);
         if (
-          this.closed ||
-          this.host.workspace(workspaceId) !== w ||
-          w.projectLink !== link ||
-          w.isArchived ||
-          !w.messagesLoaded ||
-          !w.isQuiet ||
+          !stillQuiet() ||
           project?.status !== "active" ||
           project.archivedAt ||
           !project.leadWorkspaceId
         )
           return false;
         const messages = w.getMessages();
-        const userOwned = this.isUserTakenOver(w);
+        const superseded = new Set(
+          w
+            .lastDelivered()
+            .filter(({ since, stopped }) => since || stopped === "user")
+            .map(({ input }) => input.id),
+        );
         let committed = false;
         for (const { inputId, replyId } of w.pendingTurnFailures()) {
           const got = w.findMessage(inputId);
           const reply = w.findMessage(replyId);
           const input = got && (got.from?.role === "panel" ? asked(messages, got) : got);
           if (
-            !userOwned &&
+            !superseded.has(inputId) &&
             input?.from?.role === "lead" &&
             input.from.workspaceId === project.leadWorkspaceId &&
             reply?.status === "error"
@@ -888,12 +888,7 @@ export class ProjectManager {
 
     const lead = this.leadOf(id);
     if (
-      this.closed ||
-      this.host.workspace(workspaceId) !== w ||
-      w.projectLink !== link ||
-      w.isArchived ||
-      !w.messagesLoaded ||
-      !w.isQuiet ||
+      !stillQuiet() ||
       this.store.get(id)?.status !== "active" ||
       this.store.get(id)?.archivedAt ||
       !lead ||
@@ -1046,13 +1041,16 @@ export class ProjectManager {
     return Boolean(this.leadOf(project.id)) && this.host.isLeadOnline?.(project) !== false;
   }
 
-  private commitBoard<T>(id: string, commit: () => T | Promise<T>): Promise<T> {
-    return this.commitLock.run(id, async () => {
-      const project = this.requireActive(id);
-      if (!this.leadOnline(project))
-        throw new Error("Project lead is offline; its board and notes are read-only");
-      return await commit();
-    });
+  private boardMutation<A extends unknown[], T>(
+    mutate: (id: string, ...args: A) => T | Promise<T>,
+  ) {
+    return (id: string, ...args: A): Promise<T> =>
+      this.commitLock.run(id, async () => {
+        const project = this.requireActive(id);
+        if (!this.leadOnline(project))
+          throw new Error("Project lead is offline; its board and notes are read-only");
+        return await mutate.call(this, id, ...args);
+      });
   }
 
   async sealProject(id: string, reason?: string): Promise<void> {
@@ -1148,131 +1146,24 @@ export class ProjectManager {
   private managed(projectId: string, sessionId: string): Workspace {
     this.requireActive(projectId);
     const w = this.session(projectId, sessionId);
-    if (w.projectLink?.unreported) {
-      throw new Error(
-        `"${w.name}" does not report to the lead: it is the user's own session, not yours to message, stop or archive`,
-      );
-    }
+    if (w.projectLink?.unreported) throw new Error(unreportedError(w));
     return w;
-  }
-
-  // Whether the lead is barred from messaging this worker right now. Enforced
-  // server-side on message_session and shown in project_status so routing does
-  // not rely on prompt discipline alone.
-  private isUserTakenOver(w: Workspace): boolean {
-    if (!w.messagesLoaded) return w.persistedOwnershipBlocker() === "taken_over";
-    const messages = w.getMessages();
-    const lastRelease = lastReleaseIndex(w, messages);
-    // Local commands bypass the queue. A queued user turn is still pending,
-    // even if another agent reported after the user queued it.
-    const hasQueuedUser = messages.some(
-      (m) => m.kind === "user" && !m.from && m.status === "queued",
-    );
-    if (hasQueuedUser) return true;
-    const lastUser = lastDirectUserIndex(messages);
-    const delivered = w.lastDelivered();
-    if (delivered.length > 0) {
-      return delivered.some((d) => d.since && (lastUser < 0 || lastUser > lastRelease));
-    }
-    const lastLead = lastLeadInputIndex(messages);
-    if (lastLead >= 0 && lastUser > lastLead && lastUser > lastRelease) {
-      const userId = messages[lastUser].id;
-      return !w.lastTurns().some((t) => t.input.id === userId && t.finished);
-    }
-    return false;
-  }
-
-  private leadDispatchBlocker(w: Workspace): {
-    code: "unreported" | "taken_over" | "user_stopped" | "awaiting_user";
-    short: string;
-    error: string;
-  } | null {
-    if (w.projectLink?.unreported) {
-      return {
-        code: "unreported",
-        short: "user's own",
-        error: `"${w.name}" does not report to the lead: it is the user's own session, not yours to message, stop or archive`,
-      };
-    }
-    if (this.isUserTakenOver(w)) {
-      return {
-        code: "taken_over",
-        short: "user took over",
-        error: `"${w.name}" was taken over by the user: do not message it until the user finishes with it`,
-      };
-    }
-    if (!w.messagesLoaded) {
-      if (w.persistedOwnershipBlocker() === "user_stopped") {
-        return {
-          code: "user_stopped",
-          short: "stopped by user",
-          error: `"${w.name}" was stopped by the user: leave it to the user`,
-        };
-      }
-      if (w.hasPendingDialogs) {
-        return {
-          code: "awaiting_user",
-          short: "waiting for user",
-          error: `"${w.name}" is waiting for the user in its own session: do not message it for them`,
-        };
-      }
-      return null;
-    }
-    const messages = w.getMessages();
-    const lastFinish = lastFinishIndex(messages);
-    const handBackIdx = handBackIndex(w, messages);
-    const turnStoppedByUser = (t: {
-      input: Message;
-      replies: Message[];
-      stopped?: "user" | "restart" | "lead";
-      finished?: boolean;
-    }) => {
-      if (t.stopped !== "user") return false;
-      // Handoff clears earlier stops. On restore a later stop can be stored
-      // on the delivered Lead input even if the user stopped a different turn.
-      if (t.finished) return true;
-      const end = t.replies[t.replies.length - 1] ?? t.input;
-      const idx = messages.indexOf(end);
-      if (handBackIdx >= 0 && idx >= 0 && idx <= handBackIdx) return false;
-      return idx < 0 || idx >= lastFinish;
-    };
-    if (w.lastDelivered().some(turnStoppedByUser) || w.lastTurns().some(turnStoppedByUser)) {
-      return {
-        code: "user_stopped",
-        short: "stopped by user",
-        error: `"${w.name}" was stopped by the user: leave it to the user`,
-      };
-    }
-    if (w.hasPendingDialogs || awaitsUser(w)) {
-      return {
-        code: "awaiting_user",
-        short: "waiting for user",
-        error: `"${w.name}" is waiting for the user in its own session: do not message it for them`,
-      };
-    }
-    return null;
   }
 
   private sessionWork(projectId: string): Map<string, string[]> {
     const bySession = new Map<string, string[]>();
-    const add = (sessionId: string, item: string) => {
-      const list = bySession.get(sessionId);
-      if (list) list.push(item);
-      else bySession.set(sessionId, [item]);
-    };
     for (const o of this.objectives(projectId)) {
       if (o.archived || isTombstone(o)) continue;
       const tasksBySession = new Map<string, Task[]>();
       for (const t of o.tasks) {
         if (!t.session) continue;
-        const list = tasksBySession.get(t.session);
-        if (list) list.push(t);
-        else tasksBySession.set(t.session, [t]);
+        appendToList(tasksBySession, t.session, t);
       }
       const ids = new Set([...o.sessions, ...tasksBySession.keys()]);
       for (const sid of ids) {
         const tasks = tasksBySession.get(sid);
-        add(
+        appendToList(
+          bySession,
           sid,
           tasks?.length ? `${o.id} (${tasks.map((t) => `${t.id} [${t.state}]`).join(", ")})` : o.id,
         );
@@ -1342,18 +1233,13 @@ export class ProjectManager {
         ? [...w.getMessages()].reverse().find((m) => m.kind === "agent")
         : undefined;
       const cut = last && (last.status === "error" || last.content.endsWith(INTERRUPTED));
-      const blocker = this.leadDispatchBlocker(w);
-      const dispatch = blocker
-        ? `not lead-dispatchable (${blocker.short})`
-        : w.isArchived && !w.messagesLoaded
-          ? "dispatchability unknown (archived; checked on load)"
-          : "lead-dispatchable";
-      const state = `${sessionState(w)}${cut ? ", its last turn did not finish" : ""}; ${dispatch}`;
+      const state = `${sessionState(w)}${cut ? ", its last turn did not finish" : ""}`;
+      const dialog = w.hasPendingDialogs ? "; pending dialog waiting for the user" : "";
       const tasks = workBySession.get(w.id);
       const linked = tasks?.length ? ` — tasks: ${tasks.join(", ")}` : "";
       const excerpt = last ? ` — last reply: ${oneLine(last.content, 160)}` : "";
       const own = w.projectLink?.unreported ? " (the user's own: does not report to you)" : "";
-      out.push(`- ${w.id} "${w.name}"${own} in ${w.cwd} — ${state}${linked}${excerpt}`);
+      out.push(`- ${w.id} "${w.name}"${own} in ${w.cwd} — ${state}${dialog}${linked}${excerpt}`);
     }
     out.push("", "## Active objectives", this.listObjectives(projectId, { status: "active" }));
     out.push("", "## Issues", this.issueBoard(projectId).summary());
@@ -1539,19 +1425,11 @@ export class ProjectManager {
     const root = this.require(projectId).root;
     if (!root) return [];
     const roots = await gitWorktrees(root);
-    const inside = (cwd: string) => {
-      const canonical = canonicalPath(cwd);
-      return roots.some((r) => {
-        const root = canonicalPath(r);
-        return (
-          canonical === root ||
-          canonical.startsWith(root.endsWith(path.sep) ? root : `${root}${path.sep}`)
-        );
-      });
-    };
-    return [...this.host.workspaces()].filter(
-      (w) => w.isArchived && !w.projectLink && inside(w.cwd),
-    );
+    return [...this.host.workspaces()].filter((w) => {
+      if (!w.isArchived || w.projectLink) return false;
+      const cwd = canonicalPath(w.cwd);
+      return roots.some((r) => containsFolder(canonicalPath(r), cwd));
+    });
   }
 
   // The project a history tool reads: its own, another by name or id, or
@@ -1583,53 +1461,40 @@ export class ProjectManager {
     return sessions.sort((a, b) => b.lastActivityAt - a.lastActivityAt);
   }
 
-  private async searchHistory(projectId: string, a: HistorySearch): Promise<string> {
-    const base = this.target(projectId, a.project) ?? this.require(projectId);
-    const folder =
-      a.folder && path.resolve(base.root ?? this.leadOf(base.id)?.cwd ?? this.baseDir, a.folder);
-    const sessions = (await this.scope(projectId, a.project, a.session)).filter(
-      (w) =>
-        !folder ||
-        w.cwd === folder ||
-        w.cwd.startsWith(folder.endsWith(path.sep) ? folder : `${folder}${path.sep}`),
+  private async searchHistory(projectId: string, args: HistorySearch): Promise<string> {
+    const { project, session, folder, query, in: requestedKinds, ...search } = args;
+    const base = this.target(projectId, project) ?? this.require(projectId);
+    const within =
+      folder && path.resolve(base.root ?? this.leadOf(base.id)?.cwd ?? this.baseDir, folder);
+    const sessions = (await this.scope(projectId, project, session)).filter(
+      (w) => !within || containsFolder(within, w.cwd),
     );
     const names = new Map(sessions.map((w) => [w.id, w.name]));
     const kinds: EntryKind[] =
-      a.in ?? (a.call ? ["tool_output"] : a.tool ? ["tool_call", "tool_output"] : ["said"]);
-    const terms = queryTerms(a.query ?? "");
+      requestedKinds ??
+      (search.call ? ["tool_output"] : search.tool ? ["tool_call", "tool_output"] : ["said"]);
+    const terms = queryTerms(query ?? "");
     const result = await this.host.history.search({
+      ...search,
       terms,
-      regex: a.regex,
-      caseSensitive: a.caseSensitive,
       kinds,
-      tool: a.tool,
-      call: a.call,
       sessions: sessions.map((w) => w.id),
-      message: a.message,
-      since: a.since,
-      until: a.until,
-      depth: a.depth,
-      limit: a.limit,
-      offset: a.offset,
-      lines: a.lines,
-      context: a.context,
     });
-    const listed = terms.length === 0 && !a.regex;
+    const listed = terms.length === 0 && !search.regex;
     const out = result.hits.map((h) => {
-      const lines: string[] = [];
+      const call = h.call ? ` · output of #${h.call.entry}: ${oneLine(h.call.head, 100)}` : "";
+      const lines = [`- ${entryHeader(h, names.get(h.session))}${call}`];
       let last = -1;
       for (const l of h.lines) {
-        if (a.context && last >= 0 && l.n > last + 1) lines.push("  --");
+        if (search.context && last >= 0 && l.n > last + 1) lines.push("  --");
         lines.push(`  ${l.n}${l.match || listed ? ":" : "-"} ${l.text}`);
         last = l.n;
       }
-      const call = h.call ? ` · output of #${h.call.entry}: ${oneLine(h.call.head, 100)}` : "";
-      const more = h.moreLines
-        ? [`  (+${h.moreLines} more ${listed ? "lines" : "matching lines"})`]
-        : [];
-      return [`- ${entryHeader(h, names.get(h.session))}${call}`, ...lines, ...more].join("\n");
+      if (h.moreLines)
+        lines.push(`  (+${h.moreLines} more ${listed ? "lines" : "matching lines"})`);
+      return lines.join("\n");
     });
-    if (result.more) out.push(`(more: offset ${a.offset + a.limit})`);
+    if (result.more) out.push(`(more: offset ${search.offset + search.limit})`);
     if (out.length === 0) {
       out.push(`(nothing matches in ${kinds.join(", ")})`);
       const elsewhere = Object.entries(result.elsewhere ?? {});
@@ -1638,18 +1503,14 @@ export class ProjectManager {
           `(it does in ${elsewhere.map(([k, n]) => `${n} ${k}`).join(", ")} entries: ask with in)`,
         );
       }
-      if (result.tools) {
-        out.push(`(the tools used there: ${result.tools.join(", ") || "none"})`);
-      }
+      if (result.tools) out.push(`(the tools used there: ${result.tools.join(", ") || "none"})`);
     }
-    if (result.pending) {
+    if (result.pending)
       out.push(`(the index is catching up: ${result.pending} messages are not searchable yet)`);
-    }
     return out.join("\n");
   }
 
   private async readEntry(
-    projectId: string,
     entry: number,
     from: number,
     count: number,
@@ -1661,8 +1522,8 @@ export class ProjectManager {
     if (e.lines.length === 0) return `#${e.entry} has ${e.lineCount} lines`;
     const out: string[] = [];
     let size = 0;
-    let n = e.from;
     for (const [i, line] of e.lines.entries()) {
+      const n = e.from + i;
       const offset = i === 0 ? fromChar : 0;
       const piece =
         line.length > LINE_CAP
@@ -1671,9 +1532,8 @@ export class ProjectManager {
       if (out.length && size + piece.length > OUTPUT_CAP) break;
       out.push(`${n}: ${piece}`);
       size += piece.length;
-      n++;
     }
-    const last = n - 1;
+    const last = e.from + out.length - 1;
     return [
       `${entryHeader(e, w.name)} — lines ${e.from}–${last} of ${e.lineCount}`,
       ...out,
@@ -1682,7 +1542,6 @@ export class ProjectManager {
   }
 
   private async readSession(
-    projectId: string,
     sessionId: string,
     count: number,
     around?: string,
@@ -1709,9 +1568,7 @@ export class ProjectManager {
       w.id,
       shown.map((m) => m.id),
     )) {
-      const list = entries.get(e.message) ?? [];
-      list.push(e);
-      entries.set(e.message, list);
+      appendToList(entries, e.message, e);
     }
     for (const m of shown) {
       const who = m.from
@@ -1730,21 +1587,17 @@ export class ProjectManager {
           : m.content,
       );
       if (!tools) continue;
+      if (!list && m.events?.length) out.push("  (not indexed yet)");
       const others = list?.filter((e) => e !== said) ?? [];
-      if (!list && m.events?.length) {
-        out.push("  (not indexed yet)");
-        continue;
-      }
       for (const e of others.slice(0, ENTRIES_SHOWN)) {
         out.push(
           `  #${e.entry} ${entryLabel(e)} · ${e.lineCount} lines${e.head ? ` · ${oneLine(e.head, 120)}` : ""}`,
         );
       }
-      if (others.length > ENTRIES_SHOWN) {
+      if (others.length > ENTRIES_SHOWN)
         out.push(
           `  (+${others.length - ENTRIES_SHOWN} more: search_history with session ${w.id} and message ${m.id})`,
         );
-      }
     }
     return out.join("\n");
   }
@@ -1880,12 +1733,9 @@ export class ProjectManager {
     forTask: boolean,
   ): string {
     const o = this.objective(projectId, id);
-    if (isTombstone(o)) {
-      return [
-        `${o.id} — ${o.title}`,
-        `status: dropped${o.archived ? " (archived)" : ""} — ${o.reason ?? ""}`,
-      ].join("\n");
-    }
+    const out = [`${o.id} — ${o.title}`];
+    const archived = o.archived ? " (archived)" : "";
+    if (isTombstone(o)) return `${out[0]}\nstatus: dropped${archived} — ${o.reason ?? ""}`;
     const objectives = this.objectives(projectId);
     const byId = new Map(objectives.map((x) => [x.id, x]));
     const info = dependencies(objectives).get(o.id)!;
@@ -1904,10 +1754,9 @@ export class ProjectManager {
       return w && !w.isArchived ? [`${sid} "${w.name}" (${sessionState(w)})`] : [];
     });
     const gone = o.sessions.length - live.length;
-    const out = [
-      `${o.id} — ${o.title}`,
-      `status: ${o.status}${o.archived ? " (archived)" : ""}, priority: ${o.priority}${o.reason ? ` — ${o.reason}` : ""}`,
-    ];
+    out.push(
+      `status: ${o.status}${archived}, priority: ${o.priority}${o.reason ? ` — ${o.reason}` : ""}`,
+    );
     if (o.goal) out.push(`goal: ${o.goal}`);
     out.push(`depends on: ${o.dependsOn.map(ref).join(", ") || "nothing"}`);
     if (!forTask) {
@@ -1921,28 +1770,17 @@ export class ProjectManager {
       const written = age(o.contextWritten, o.contextCommit);
       out.push("", `context (${written ? `written ${written}` : "undated"}):`, o.context);
     }
-    out.push("", "tasks:");
-    for (const t of o.tasks) {
-      out.push(`${taskLine(t)}${t.session ? ` (session ${t.session})` : ""}`);
-    }
-    if (o.tasks.length === 0) out.push("(none)");
-    out.push("", "decisions:");
-    for (const d of o.decisions) {
-      out.push(
-        d.outcome
-          ? `- ${d.id} settled: ${d.question} → ${d.outcome}`
-          : `- ${d.id} open: ${d.question}`,
-      );
-    }
-    if (o.decisions.length === 0) out.push("(none)");
+    appendObjectiveSection(out, "tasks", o.tasks, (t) => taskLine(t, true));
+    appendObjectiveSection(out, "decisions", o.decisions, (d) =>
+      d.outcome
+        ? `- ${d.id} settled: ${d.question} → ${d.outcome}`
+        : `- ${d.id} open: ${d.question}`,
+    );
     const issues = this.issueBoard(projectId).linked().get(o.id);
     if (issues) {
       const shown = forTask ? TASK_ISSUES_SHOWN : ISSUES_SHOWN;
       out.push("", "issues:");
-      for (const { issue: x } of issues.open.slice(0, shown)) {
-        const flags = [x.state !== "open" && x.state, x.evidence].filter(Boolean).join(", ");
-        out.push(`- ${x.id}${flags ? ` [${flags}]` : ""} ${oneLine(x.text, 140)}`);
-      }
+      for (const { issue } of issues.open.slice(0, shown)) out.push(issueLine(issue, false));
       const more = issues.open.length - shown;
       if (more > 0) out.push(`(${more} more: list_issues with objective ${o.id})`);
       if (issues.accepted) out.push(`(${issues.accepted} accepted: list_issues with states)`);
@@ -1978,11 +1816,8 @@ export class ProjectManager {
       patch.context && patch.context !== before?.context
         ? await this.stamp(projectId, sessionId)
         : undefined;
-    const board = this.board(projectId);
-    const current = board.get(patch.id);
-    if (current?.archived) {
-      throw new Error(`${patch.id} is in the archive: read-only`);
-    }
+    const current = this.board(projectId).get(patch.id);
+    if (current?.archived) throw new Error(`${patch.id} is in the archive: read-only`);
     if (!current && (!patch.title || (!patch.goal && patch.status !== "dropped"))) {
       throw new Error(`${patch.id} does not exist yet: give it a title and a goal`);
     }
@@ -1990,22 +1825,7 @@ export class ProjectManager {
     const defined = Object.fromEntries(
       Object.entries(patch).filter(([, v]) => v !== undefined),
     ) as ObjectivePatch;
-    let next: Objective = {
-      ...(current ?? {
-        id: patch.id,
-        area: patch.id.split("/")[0],
-        title: "",
-        goal: "",
-        status: "active",
-        priority: "normal",
-        dependsOn: [],
-        tasks: [],
-        decisions: [],
-        sessions: sessionId ? [sessionId] : [],
-        updatedAt: 0,
-      }),
-      ...defined,
-    };
+    let next = { ...(current ?? newObjective(patch.id, sessionId)), ...defined };
     if (stamp && next.context !== current?.context) {
       next.contextWritten = stamp.at;
       if (stamp.commit) next.contextCommit = stamp.commit;
@@ -2026,20 +1846,8 @@ export class ProjectManager {
     }
     if (next.status === "dropped") {
       if (!next.reason) throw new Error(`Say why ${next.id} is dropped (reason)`);
-      next = {
-        id: next.id,
-        area: next.area,
-        title: next.title,
-        goal: "",
-        status: "dropped",
-        priority: "normal",
-        reason: next.reason,
-        dependsOn: [],
-        tasks: [],
-        decisions: [],
-        sessions: [],
-        updatedAt: next.updatedAt,
-      };
+      const { id, area, title, reason, updatedAt } = next;
+      next = { ...newObjective(id), area, title, status: "dropped", reason, updatedAt };
     } else if (!next.goal) {
       throw new Error(`${next.id} was dropped and kept only its title: give it a goal`);
     }
@@ -2084,50 +1892,45 @@ export class ProjectManager {
       });
       return `Removed ${o.id} ${itemId}.`;
     }
-    if (o.tasks.some((t) => t.id === itemId)) {
+    const next = { ...o };
+    const task = o.tasks.find((t) => t.id === itemId);
+    if (task) {
       if (patch.outcome !== undefined)
         throw new Error(`${itemId} is a task; outcome is for decisions`);
-      if (patch.text !== o.tasks.find((t) => t.id === itemId)!.text) checkTask(patch.text);
-      this.saveObjective(projectId, {
-        ...o,
-        tasks: o.tasks.map((t) =>
-          t.id === itemId
-            ? {
-                ...t,
-                ...(patch.text && { text: patch.text }),
-                ...(patch.state && { state: patch.state }),
-                ...(sessionId && patch.state === "doing" && !t.session && { session: sessionId }),
-              }
-            : t,
-        ),
-      });
-      return `Updated ${o.id} ${itemId}.`;
-    }
-    if (o.decisions.some((d) => d.id === itemId)) {
+      if (patch.text !== task.text) checkTask(patch.text);
+      const updated = {
+        ...task,
+        ...(patch.text && { text: patch.text }),
+        ...(patch.state && { state: patch.state }),
+        ...(sessionId && patch.state === "doing" && !task.session && { session: sessionId }),
+      };
+      next.tasks = o.tasks.map((t) => (t === task ? updated : t));
+    } else {
+      const d = o.decisions.find((x) => x.id === itemId);
+      if (!d) throw new Error(`No item ${itemId} in ${o.id}`);
       if (patch.state) throw new Error(`${itemId} is a decision; settle it with an outcome`);
-      const d = o.decisions.find((x) => x.id === itemId)!;
       if (patch.text !== d.question) {
         checkLength("The question", patch.text, LIMITS.decision, "the question alone");
       }
-      checkLength(
-        "The outcome",
-        patch.outcome === d.outcome ? undefined : patch.outcome,
-        LIMITS.decision,
-        "what was decided, not the discussion",
-      );
-      this.saveObjective(projectId, {
-        ...o,
-        decisions: o.decisions.map((d) => {
-          if (d.id !== itemId) return d;
-          const next = { ...d, ...(patch.text && { question: patch.text }) };
-          if (patch.outcome === "") delete next.outcome;
-          else if (patch.outcome !== undefined) next.outcome = patch.outcome;
-          return next;
-        }),
-      });
-      return `Updated ${o.id} ${itemId}.`;
+      if (patch.outcome !== d.outcome) {
+        checkLength(
+          "The outcome",
+          patch.outcome,
+          LIMITS.decision,
+          "what was decided, not the discussion",
+        );
+      }
+      const updated = { ...d, ...(patch.text && { question: patch.text }) };
+      if (patch.outcome === "") delete updated.outcome;
+      else if (patch.outcome !== undefined) updated.outcome = patch.outcome;
+      next.decisions = o.decisions.map((x) => (x === d ? updated : x));
     }
-    throw new Error(`No item ${itemId} in ${o.id}`);
+    this.saveObjective(projectId, next);
+    if (task && patch.state === "done") {
+      const todo = next.tasks.filter((t) => t.state === "todo").map((t) => t.id);
+      if (todo.length > 0) return `Updated ${o.id} ${itemId}. Remaining todo: ${todo.join(", ")}.`;
+    }
+    return `Updated ${o.id} ${itemId}.`;
   }
 
   // What a worker session is on, for when its own context no longer holds
@@ -2197,9 +2000,7 @@ export class ProjectManager {
 
   // The objectives a worker session works on.
   private objectivesOf(projectId: string, sessionId: string): Objective[] {
-    return this.objectives(projectId).filter(
-      (o) => o.sessions.includes(sessionId) || o.tasks.some((t) => t.session === sessionId),
-    );
+    return this.objectives(projectId).filter((o) => namesSession(o, sessionId));
   }
 
   private async workerReport(
@@ -2208,124 +2009,83 @@ export class ProjectManager {
     final: boolean,
     finish: FinishPatch = {},
     callId: string = randomUUID(),
-    handBack = false,
   ): Promise<string> {
     const w = this.host.workspace(workspaceId);
     const id = w?.projectLink?.role === "worker" ? w.projectLink.projectId : undefined;
     if (!w || !id) throw new Error("This session has no project lead");
     const receivedAt = Date.now();
     const stamp = final && finish.context ? await this.stamp(id, w.id) : undefined;
-    const { ack, online, handedBack, shouldRefreshAwaiting, finished } = await this.commitLock.run(
-      id,
-      () => {
-        const project = this.requireActive(id);
-        this.checkReporting(w);
-        const journal = this.journal(id);
-        const online = this.leadOnline(project);
-        const waiting = online && !this.leadOf(id)?.resolveAgent();
-        const saved = waiting
-          ? "Report saved and awaiting a Lead agent."
-          : "Report saved for the offline lead.";
-        const duplicate = journal.findByCallId(callId);
-        if (duplicate)
-          return {
-            ack:
-              duplicate.leadDelivery.state === "pending" && (!online || waiting)
-                ? saved
-                : final
-                  ? "Reported to the lead."
-                  : "Sent to the lead.",
-            online,
-            handedBack: false,
-            shouldRefreshAwaiting: false,
-            finished: false,
-          };
-        if (!final && handBack && !w.messagesLoaded && !this.host.loadWorkspace(w)) {
-          throw new Error(`"${w.name}" cannot be loaded`);
-        }
-        let frozenPlan: FrozenReportPlan | null = null;
-        let unwritten = "";
-        if (final) {
-          let contextWrite: FrozenReportPlan["contextWrite"] = null;
-          if (finish.context && !w.projectLink?.isolated) {
-            let target: Objective | undefined;
-            try {
-              target = this.contextTarget(id, w.id, finish.objectiveId);
-            } catch (error) {
-              unwritten = ` The context was not written: ${error instanceof Error ? error.message : String(error)}.`;
-            }
-            if (finish.context !== target?.context) {
-              checkLength("The context", finish.context, LIMITS.context);
-              if (target)
-                contextWrite = {
-                  objectiveId: target.id,
-                  expectedPrevUpdatedAt: target.updatedAt,
-                  context: finish.context,
-                  stamp: { at: receivedAt, commit: stamp?.commit },
-                };
-            }
+    const { ack, online } = await this.commitLock.run(id, () => {
+      const project = this.requireActive(id);
+      this.checkReporting(w);
+      const journal = this.journal(id);
+      const online = this.leadOnline(project);
+      const waiting = online && !this.leadOf(id)?.resolveAgent();
+      const saved = waiting
+        ? "Report saved and awaiting a Lead agent."
+        : "Report saved for the offline lead.";
+      const sent = final ? "Reported to the lead." : "Sent to the lead.";
+      const duplicate = journal.findByCallId(callId);
+      if (duplicate) {
+        const pending = duplicate.leadDelivery.state === "pending" && (!online || waiting);
+        return { ack: pending ? saved : sent, online };
+      }
+      let frozenPlan: FrozenReportPlan | null = null;
+      let unwritten = "";
+      if (final) {
+        let contextWrite: FrozenReportPlan["contextWrite"] = null;
+        if (finish.context && !w.projectLink?.isolated) {
+          let target: Objective | undefined;
+          try {
+            target = this.contextTarget(id, w.id, finish.objectiveId);
+          } catch (error) {
+            unwritten = ` The context was not written: ${error instanceof Error ? error.message : String(error)}.`;
           }
-          frozenPlan = {
-            answeredInputIds: w
-              .lastDelivered()
-              .filter(({ input }) => input.from?.role === "lead" || input.from?.role === "panel")
-              .map(({ input }) => input.id),
-            finishedInputIds: w.currentInputIds(),
-            contextWrite,
-            taskTransitions: this.objectives(id)
-              .filter((o) => !o.archived)
-              .flatMap((o) =>
-                o.tasks
-                  .filter((t) => t.session === w.id && t.state === "doing")
-                  .map((t) => ({ objectiveId: o.id, taskId: t.id, expectedSession: w.id })),
-              ),
-          };
+          if (finish.context !== target?.context) {
+            checkLength("The context", finish.context, LIMITS.context);
+            if (target)
+              contextWrite = {
+                objectiveId: target.id,
+                expectedPrevUpdatedAt: target.updatedAt,
+                context: finish.context,
+                stamp: { at: receivedAt, commit: stamp?.commit },
+              };
+          }
         }
-        journal.append({
-          reportId: randomUUID(),
-          callId,
-          kind: final ? "final" : "progress",
-          workerWsId: w.id,
-          workerName: w.name,
-          payload: { text, ...finish },
-          frozenPlan,
-          boardState: final ? "pending" : "not_applicable",
-          leadDelivery: { state: "pending" },
-          createdAt: receivedAt,
-        });
-        if (final) {
-          w.markFinished(frozenPlan?.finishedInputIds ?? []);
-          this.host.saveWorkspaceNow(w);
-        } else if (handBack) {
-          w.markHandedBack();
-          this.host.saveWorkspaceNow(w);
-        } else {
-          w.markReported(w.currentInputIds());
-          this.host.saveWorkspaceNow(w);
-        }
-        return {
-          ack:
-            online && !waiting
-              ? final
-                ? `Reported to the lead.${unwritten}`
-                : "Sent to the lead."
-              : `${saved}${unwritten}`,
-          online,
-          handedBack: !final && handBack,
-          shouldRefreshAwaiting: !final && !handBack,
-          finished: final,
+        frozenPlan = {
+          answeredInputIds: w
+            .lastDelivered()
+            .filter(({ input }) => input.from?.role === "lead" || input.from?.role === "panel")
+            .map(({ input }) => input.id),
+          finishedInputIds: w.currentInputIds(),
+          contextWrite,
+          taskTransitions: this.objectives(id)
+            .filter((o) => !o.archived)
+            .flatMap((o) =>
+              o.tasks
+                .filter((t) => t.session === w.id && t.state === "doing")
+                .map((t) => ({ objectiveId: o.id, taskId: t.id, expectedSession: w.id })),
+            ),
         };
-      },
-    );
-    if (handedBack) {
-      const prevAwaiting = w.projectedAwaitsUser;
-      this.showAwaiting(w);
-      if (w.projectedAwaitsUser === prevAwaiting) this.host.workspaceChanged(w);
-    } else if (shouldRefreshAwaiting) {
-      this.showAwaiting(w);
-    } else if (finished) {
-      this.host.ownershipChanged?.(w);
-    }
+      }
+      journal.append({
+        reportId: randomUUID(),
+        callId,
+        kind: final ? "final" : "progress",
+        workerWsId: w.id,
+        workerName: w.name,
+        payload: { text, ...finish },
+        frozenPlan,
+        boardState: final ? "pending" : "not_applicable",
+        leadDelivery: { state: "pending" },
+        createdAt: receivedAt,
+      });
+      if (final) {
+        w.markFinished(frozenPlan?.finishedInputIds ?? []);
+        this.host.saveWorkspaceNow(w);
+      }
+      return { ack: `${online && !waiting ? sent : saved}${unwritten}`, online };
+    });
     if (online)
       await this.drainInbox(id).catch((error) =>
         console.error(`[projects] ${id}: report saved; drain failed`, error),
@@ -2344,7 +2104,6 @@ export class ProjectManager {
       for (const inputId of plan.answeredInputIds) worker.markAnswered(inputId);
       if (plan.finishedInputIds?.length) worker.markFinished(plan.finishedInputIds);
       this.host.saveWorkspaceNow(worker);
-      if (plan.finishedInputIds?.length) this.host.ownershipChanged?.(worker);
     }
     const board = this.board(id);
     const ids = new Set(plan.taskTransitions.map((t) => t.objectiveId));
@@ -2379,6 +2138,19 @@ export class ProjectManager {
       if (tasks.some((task, i) => task !== current.tasks[i])) next = { ...next, tasks };
       if (next !== current) this.saveObjective(id, next);
     }
+  }
+
+  // A reply to a progress report or an older final in a batch is not the Lead's wrap-up.
+  finalReportState(w: Workspace, ids: string[]): "none" | "busy" | "ready" {
+    const id = w.projectLink!.projectId;
+    const latest = this.journal(id)
+      .list()
+      .reverse()
+      .find((row) => row.kind === "final");
+    if (!latest || !ids.includes(latest.leadMessageId)) return "none";
+    return this.workers(id).every((worker) => worker.isArchived || worker.isQuiet)
+      ? "ready"
+      : "busy";
   }
 
   leadAgentsChanged(workspace: Workspace): void {
@@ -2499,23 +2271,21 @@ export class ProjectManager {
 
   private api: PanelApi = {
     projectStatus: (pid) => this.status(pid),
-    startSession: (pid, a) => this.commitBoard(pid, () => this.startSession(pid, a)),
-    readSession: (pid, sid, count, around, tools, start) =>
-      this.readSession(pid, sid, count, around, tools, start),
+    startSession: this.boardMutation((pid, args: StartSessionArgs) => this.startSession(pid, args)),
+    readSession: (_pid, sid, count, around, tools, start) =>
+      this.readSession(sid, count, around, tools, start),
     searchHistory: (pid, a) => this.searchHistory(pid, a),
-    readEntry: (pid, entry, from, count, fromChar) =>
-      this.readEntry(pid, entry, from, count, fromChar),
+    readEntry: (_pid, entry, from, count, fromChar) => this.readEntry(entry, from, count, fromChar),
     queryHistory: (pid, query, project) => this.queryHistory(pid, query, project),
     messageSession: (pid, sid, text) => {
       this.assertDispatchAllowed();
       const w = this.managed(pid, sid);
-      if (!w.messagesLoaded && !this.host.loadWorkspace(w)) {
-        throw new Error(`"${w.name}" cannot be loaded`);
-      }
-      const blocked = this.leadDispatchBlocker(w);
-      if (blocked) throw new Error(blocked.error);
+      // A real dialog blocks new messages; the inferred “Your turn” badge does not.
+      if (w.hasPendingDialogs) throw new Error(`"${w.name}" is waiting for the user in a dialog`);
       const delay = this.spaceStart(w);
       const outcome = this.deliver(w, text, ...this.fromLead(pid, text));
+      // A queued follow-up clears “Your turn” before the agent starts its next turn.
+      if (outcome === "queued") this.showAwaiting(w);
       if (delay > 0) {
         return `Sent to "${w.name}"; it goes out in ${Math.ceil(delay / 1000)} s: starts are spaced out.`;
       }
@@ -2529,12 +2299,6 @@ export class ProjectManager {
     },
     stopSession: (pid, sid) => {
       const w = this.managed(pid, sid);
-      if (!w.messagesLoaded) this.host.loadWorkspace(w);
-      if (this.isUserTakenOver(w)) {
-        throw new Error(
-          `"${w.name}" was taken over by the user: do not stop it until the user finishes with it`,
-        );
-      }
       this.dropQueuedFromLead(w);
       this.markAnswered(w);
       w.abortAll("lead");
@@ -2558,104 +2322,88 @@ export class ProjectManager {
       return this.readObjective(pid, id);
     },
     currentTask: (wid, oid) => this.currentTask(wid, oid),
-    writeObjective: (pid, patch, sid) =>
-      this.commitBoard(pid, () => this.writeObjective(pid, patch, sid)),
-    addItems: (pid, oid, tasks, decisions) =>
-      this.commitBoard(pid, () => {
-        for (const t of tasks) checkTask(t);
-        for (const d of decisions)
-          checkLength("A question", d, LIMITS.decision, "the question alone");
-        const o = this.objective(pid, oid);
-        if (o.status === "dropped") throw new Error(`${o.id} is dropped: make it active first`);
-        const next = (prefix: string, ids: string[]) => {
-          const n = Math.max(0, ...ids.map((x) => Number(x.slice(1)) || 0));
-          return (i: number) => `${prefix}${n + i + 1}`;
-        };
-        const taskId = next(
-          "t",
-          o.tasks.map((t) => t.id),
-        );
-        const decisionId = next(
-          "d",
-          o.decisions.map((d) => d.id),
-        );
-        const added = {
-          tasks: tasks.map((text, i) => ({ id: taskId(i), text, state: "todo" as const })),
-          decisions: decisions.map((question, i) => ({ id: decisionId(i), question })),
-        };
-        this.saveObjective(pid, {
-          ...o,
-          tasks: [...o.tasks, ...added.tasks],
-          decisions: [...o.decisions, ...added.decisions],
-        });
-        const ids = [...added.tasks, ...added.decisions].map((x) => x.id);
-        return ids.length ? `Added ${ids.join(", ")} to ${o.id}.` : "Nothing to add.";
-      }),
-    updateItem: (pid, oid, itemId, patch, sid) =>
-      this.commitBoard(pid, () => {
-        return this.updateItem(pid, oid, itemId, patch, sid);
-      }),
+    writeObjective: this.boardMutation((pid, patch: ObjectivePatch, sid?: string) =>
+      this.writeObjective(pid, patch, sid),
+    ),
+    addItems: this.boardMutation((pid, oid: string, tasks: string[], decisions: string[]) => {
+      for (const t of tasks) checkTask(t);
+      for (const d of decisions)
+        checkLength("A question", d, LIMITS.decision, "the question alone");
+      const o = this.objective(pid, oid);
+      if (o.status === "dropped") throw new Error(`${o.id} is dropped: make it active first`);
+      const next = (prefix: string, items: Array<{ id: string }>) => {
+        const n = Math.max(0, ...items.map(({ id }) => Number(id.slice(1)) || 0));
+        return (i: number) => `${prefix}${n + i + 1}`;
+      };
+      const taskId = next("t", o.tasks);
+      const decisionId = next("d", o.decisions);
+      const addedTasks = tasks.map((text, i) => ({ id: taskId(i), text, state: "todo" as const }));
+      const addedDecisions = decisions.map((question, i) => ({ id: decisionId(i), question }));
+      this.saveObjective(pid, {
+        ...o,
+        tasks: [...o.tasks, ...addedTasks],
+        decisions: [...o.decisions, ...addedDecisions],
+      });
+      const ids = [...addedTasks, ...addedDecisions].map((x) => x.id);
+      return ids.length ? `Added ${ids.join(", ")} to ${o.id}.` : "Nothing to add.";
+    }),
+    updateItem: this.boardMutation(
+      (pid, oid: string, itemId: string, patch: ItemPatch, sid?: string) =>
+        this.updateItem(pid, oid, itemId, patch, sid),
+    ),
     // What depended on it no longer does: done or a mistake, it is not
     // waited for.
     // What it said goes back in the result, so the call keeps it findable in
     // the history.
-    deleteObjective: (pid, id) =>
-      this.commitBoard(pid, () => {
-        const o = this.objective(pid, id);
-        const said = this.describeObjective(pid, o.id, () => "", false);
-        this.board(pid).remove(o.id);
-        const dependents = this.rewrite(
-          pid,
-          (x) => x.dependsOn.includes(o.id),
-          (x) => ({ ...x, dependsOn: x.dependsOn.filter((d) => d !== o.id) }),
-        );
-        this.changed(pid);
-        let links = 0;
-        try {
-          this.changingIssues(pid, (b) => String((links = b.unlink(o.id))));
-        } catch (e) {
-          console.error(`[projects] issues still link ${o.id}`, e);
-        }
-        return (
-          [
-            `Deleted ${o.id}.`,
-            ...(dependents.length
-              ? [`Taken out of the depends_on of ${dependents.join(", ")}.`]
-              : []),
-            ...(links ? [`Taken out of ${links} issue link${links === 1 ? "" : "s"}.`] : []),
-          ].join(" ") + `\n\n${said}`
-        );
-      }),
+    deleteObjective: this.boardMutation((pid, id: string) => {
+      const o = this.objective(pid, id);
+      const said = this.describeObjective(pid, o.id, () => "", false);
+      this.board(pid).remove(o.id);
+      const dependents = this.rewrite(
+        pid,
+        (x) => x.dependsOn.includes(o.id),
+        (x) => ({ ...x, dependsOn: x.dependsOn.filter((d) => d !== o.id) }),
+      );
+      this.changed(pid);
+      let links = 0;
+      try {
+        this.changingIssues(pid, (b) => (links = b.unlink(o.id)));
+      } catch (e) {
+        console.error(`[projects] issues still link ${o.id}`, e);
+      }
+      const out = [`Deleted ${o.id}.`];
+      if (dependents.length) out.push(`Taken out of the depends_on of ${dependents.join(", ")}.`);
+      if (links) out.push(`Taken out of ${links} issue link${links === 1 ? "" : "s"}.`);
+      return `${out.join(" ")}\n\n${said}`;
+    }),
     listIssues: (pid, filter) => this.issueBoard(pid).list(filter),
     readIssue: async (pid, t) => {
       // The commits of the issues the read shows, counted first.
       const modules = this.issues(pid)
         .list()
         .filter((m): m is IssueModule => !("error" in m));
+      const module = modules.find((m) => m.id === t.module);
       const shown = t.id
         ? [locate(modules).byId.get(t.id)?.issue]
-        : modules
-            .filter((m) => m.id === t.module)
-            .flatMap((m) =>
-              t.group === undefined
-                ? [...m.issues, ...m.groups.flatMap((g) => g.issues)]
-                : (m.groups.find((g) => g.id === t.group)?.issues ?? []),
-            );
+        : module && t.group === undefined
+          ? issuesOf(module)
+          : (module?.groups.find((g) => g.id === t.group)?.issues ?? []);
       const age = await this.ages(
         pid,
         shown.map((x) => x?.commit),
       );
       return this.issueBoard(pid).read(t.id, t.module, t.group, (x) => age(x.written, x.commit));
     },
-    writeIssues: (pid, patches, sid) =>
-      this.commitBoard(pid, async () => {
-        const stamp = await this.stamp(pid, sid);
-        return this.changingIssues(pid, (b) => b.write(patches, stamp));
-      }),
-    writeIssueGroup: (pid, patch) =>
-      this.commitBoard(pid, () => this.changingIssues(pid, (b) => b.writeGroup(patch))),
-    closeIssues: (pid, ids, fixedBy) =>
-      this.commitBoard(pid, () => this.changingIssues(pid, (b) => b.close(ids, fixedBy))),
+    writeIssues: this.boardMutation(async (pid, patches, sid) => {
+      const stamp = await this.stamp(pid, sid);
+      return this.changingIssues(pid, (b) => b.write(patches, stamp));
+    }),
+    writeIssueGroup: this.boardMutation((pid, patch: GroupPatch) =>
+      this.changingIssues(pid, (board) => board.writeGroup(patch)),
+    ),
+    closeIssues: this.boardMutation((pid, ids: string[], fixedBy: string) =>
+      this.changingIssues(pid, (board) => board.close(ids, fixedBy)),
+    ),
     listProjects: (pid) => {
       this.require(pid);
       return this.listProjects(pid);
@@ -2669,12 +2417,11 @@ export class ProjectManager {
       this.require(id);
       return new ProjectNotesStore(this.store.notesDir(id)).readNote(slug);
     },
-    writeNote: (id, slug, content, expected) =>
-      this.commitBoard(id, () =>
-        new ProjectNotesStore(this.store.notesDir(id)).writeNote(slug, content, expected),
-      ),
-    workerReport: (wsId, text, final, finish, callId, handBack) =>
-      this.workerReport(wsId, text, final, finish, callId, handBack),
+    writeNote: this.boardMutation((id, slug, content, expected) =>
+      new ProjectNotesStore(this.store.notesDir(id)).writeNote(slug, content, expected),
+    ),
+    workerReport: (wsId, text, final, finish, callId) =>
+      this.workerReport(wsId, text, final, finish, callId),
     checkReporting: (wsId) => this.checkReporting(this.host.workspace(wsId)),
   };
 }
@@ -2684,7 +2431,7 @@ const INTERRUPTED = "*\\[interrupted\\]*";
 
 // A worker the lead started that stopped on the user: an agent's last turn, on
 // the task or on what the user wrote since, ended without calling finish_task
-// or report_progress and was not superseded by a later report or hand-back.
+// and was not superseded by a later successful finish_task in the workspace.
 // Not what it answered the lead later, nor a turn that failed or was cut off.
 export function awaitsUser(w: Workspace): boolean {
   if (w.hasPendingDialogs) return true;
@@ -2698,20 +2445,14 @@ function waitingReply(w: Workspace): Message | undefined {
   const messages = w.getMessages();
   const task = taskOf(messages);
   if (!task) return undefined;
-  const lastHandoff = Math.max(lastReportIndex(messages), handBackIndex(w, messages));
+  const lastHandoff = lastReportIndex(messages);
   let best: Message | undefined;
   let bestIdx = -1;
-  for (const { input, replies, stopped, finished, reported } of w.lastTurns()) {
+  for (const { input, replies, stopped, finished } of w.lastTurns()) {
     const from = asked(messages, input);
     if (from.from && from.id !== task.id) continue;
     const last = replies[replies.length - 1];
-    if (
-      stopped ||
-      finished ||
-      reported ||
-      last?.status !== "done" ||
-      last.content.endsWith(INTERRUPTED)
-    )
+    if (stopped || finished || last?.status !== "done" || last.content.endsWith(INTERRUPTED))
       continue;
     const idx = messages.indexOf(last);
     if (lastHandoff >= 0 && idx <= lastHandoff) continue;
@@ -2724,56 +2465,11 @@ function waitingReply(w: Workspace): Message | undefined {
   return best;
 }
 
-function lastFinishIndex(messages: Message[]): number {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (finishedTask(messages[i])) return i;
-  }
-  return -1;
-}
-
 function lastReportIndex(messages: Message[]): number {
   for (let i = messages.length - 1; i >= 0; i--) {
     if (finishedTask(messages[i]) || reportedProgress(messages[i])) return i;
   }
   return -1;
-}
-
-function handBackIndex(w: Workspace, messages: Message[]): number {
-  const id = w.handedBackAfterMessageId;
-  return id ? messages.findIndex((m) => m.id === id) : -1;
-}
-
-function lastReleaseIndex(w: Workspace, messages: Message[]): number {
-  return Math.max(lastFinishIndex(messages), handBackIndex(w, messages));
-}
-
-function lastDirectUserIndex(messages: Message[]): number {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
-    if (m.kind === "user" && !m.from && m.status !== "queued" && !messages[i + 1]?.localCommand) {
-      return i;
-    }
-  }
-  return -1;
-}
-
-function lastLeadInputIndex(messages: Message[]): number {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i];
-    if (m.kind === "user" && m.from?.role === "lead") return i;
-  }
-  return -1;
-}
-
-// A refused finish_task (a context too long, say) reported nothing.
-function finishedTask(m: Message): boolean {
-  return (
-    m.kind === "agent" &&
-    !!m.events?.some(
-      (e) =>
-        e.kind === "tool_use" && e.toolName === "mcp__panel__finish_task" && !e.toolResultIsError,
-    )
-  );
 }
 
 // A refused report_progress reported nothing.
@@ -2789,6 +2485,17 @@ function reportedProgress(m: Message): boolean {
   );
 }
 
+// A refused finish_task (a context too long, say) reported nothing.
+function finishedTask(m: Message): boolean {
+  return (
+    m.kind === "agent" &&
+    !!m.events?.some(
+      (e) =>
+        e.kind === "tool_use" && e.toolName === "mcp__panel__finish_task" && !e.toolResultIsError,
+    )
+  );
+}
+
 // The task a worker was started with: its first message, from the lead (a
 // session the user started has none).
 function taskOf(messages: Message[]): Message | undefined {
@@ -2799,8 +2506,8 @@ function taskOf(messages: Message[]): Message | undefined {
 // What a message to a worker answers to. The panel's word to carry on stands
 // for the message whose turn it carries on (the last one from another
 // session: what the user typed meanwhile was a command the panel answered,
-// or for another agent); the lead's word right after a turn that failed or
-// was cut off (a retry), for the message that turn was on.
+// or for another agent); the lead's word right after a failed turn (a retry)
+// stands for that turn's input. A new Lead message after Stop starts fresh.
 function asked(messages: Message[], input: Message): Message {
   let m = input;
   let i = messages.indexOf(input);
@@ -2814,8 +2521,7 @@ function asked(messages: Message[], input: Message): Message {
         .slice(j + 1, i)
         .filter((x) => x.kind === "agent")
         .pop();
-      const cut = last?.status === "error" || !!last?.content.endsWith(INTERRUPTED);
-      if (!cut || !messages[j]?.from) break;
+      if (last?.status !== "error" || !messages[j]?.from) break;
     } else {
       break;
     }
@@ -2832,25 +2538,71 @@ function fromLead(m: { from?: MessageOrigin }, lead: Workspace | undefined): boo
   return m.from?.role === "lead" && !!lead && m.from.workspaceId === lead.id;
 }
 
-// The models a project's lead and the workers it starts may run on: every
-// backend's session takes the panel's tools.
+function unreportedError(w: Workspace): string {
+  return `"${w.name}" does not report to the lead: it is the user's own session, not yours to message, stop or archive`;
+}
 
-function taskLine(t: Task): string {
-  return `- ${t.id} [${t.state}] ${t.text}`;
+function appendToList<T>(map: Map<string, T[]>, key: string, value: T): void {
+  const list = map.get(key);
+  if (list) list.push(value);
+  else map.set(key, [value]);
+}
+
+function namesSession(o: Objective, sessionId: string): boolean {
+  return o.sessions.includes(sessionId) || o.tasks.some((t) => t.session === sessionId);
+}
+
+function newObjective(id: string, sessionId?: string): Objective {
+  return {
+    id,
+    area: id.split("/")[0],
+    title: "",
+    goal: "",
+    status: "active",
+    priority: "normal",
+    dependsOn: [],
+    tasks: [],
+    decisions: [],
+    sessions: sessionId ? [sessionId] : [],
+    updatedAt: 0,
+  };
+}
+
+function appendObjectiveSection<T>(
+  out: string[],
+  title: string,
+  items: T[],
+  line: (item: T) => string,
+): void {
+  out.push("", `${title}:`);
+  for (const item of items) out.push(line(item));
+  if (!items.length) out.push("(none)");
+}
+
+function taskLine(t: Task, showSession = false): string {
+  return `- ${t.id} [${t.state}] ${t.text}${showSession && t.session ? ` (session ${t.session})` : ""}`;
 }
 
 // An objective as an isolated worker sees it: what it is for, and the
 // worker's own tasks in it.
 function ownTasks(o: Objective, sessionId: string): string {
-  const tasks = o.tasks.filter((t) => t.session === sessionId);
-  return [
-    `${o.id} — ${o.title}`,
-    ...(o.status !== "active" ? [`status: ${o.status}${o.reason ? ` — ${o.reason}` : ""}`] : []),
-    ...(o.goal ? [`goal: ${o.goal}`] : []),
-    "",
-    "your tasks:",
-    ...(tasks.length ? tasks.map(taskLine) : ["(none)"]),
-  ].join("\n");
+  const out = [`${o.id} — ${o.title}`];
+  if (o.status !== "active") out.push(`status: ${o.status}${o.reason ? ` — ${o.reason}` : ""}`);
+  if (o.goal) out.push(`goal: ${o.goal}`);
+  appendObjectiveSection(
+    out,
+    "your tasks",
+    o.tasks.filter((t) => t.session === sessionId),
+    taskLine,
+  );
+  return out.join("\n");
+}
+
+function containsFolder(parent: string, child: string): boolean {
+  return (
+    child === parent ||
+    child.startsWith(parent.endsWith(path.sep) ? parent : `${parent}${path.sep}`)
+  );
 }
 
 function canonicalPath(dir: string): string {
@@ -2865,9 +2617,17 @@ function sameRoot(a: string | null, b: string): boolean {
   return a !== null && canonicalPath(a) === canonicalPath(b);
 }
 
-function sessionState(w: Workspace): "archived" | "working" | "waiting to start" | "idle" {
+function sessionState(w: Workspace): string {
   if (w.isArchived) return "archived";
-  if ([...w.agents.values()].some((a) => a.session.isRunning)) return "working";
+  const agents = [...w.agents.values()];
+  const working = agents.some((a) => a.session.isRunning);
+  const retries = w.projectLink?.role === "worker" ? agents.filter((a) => a.retryPending) : [];
+  if (retries.length) {
+    const next = Math.min(...retries.map((a) => a.pausedUntil ?? Infinity));
+    const at = Number.isFinite(next) ? ` at ${new Date(next).toISOString()}` : "";
+    return `${working ? "working; " : ""}waiting to retry${at}`;
+  }
+  if (working) return "working";
   return w.messages.some(
     (m) => m.status === "queued" || m.status === "starting" || m.status === "dispatching",
   )

@@ -8,6 +8,7 @@ import {
   codexModelId,
   defaultEffortForModel,
   effortLevelsForModel,
+  findModelOption,
   isCodexCliAvailable,
   supportsAdaptiveThinking,
   supportsFastMode,
@@ -53,6 +54,64 @@ describe("codex model presets", () => {
     expect(codexContextWindow("gpt-6-astra[1m]")).toBe(872_000);
     expect(codexContextWindow("gpt-6-astra")).toBeNull();
     expect(codexContextWindow("provider/model[1m]")).toBeNull();
+  });
+
+  it("offers only the four curated long-context options in picker order", () => {
+    const picker = [
+      ["gpt-6.2-sol[1m]", "GPT-6.2-Sol (1M)"],
+      ["gpt-6.2-astra[1m]", "GPT-6.2-Astra (1M)"],
+      ["gpt-6.1-terra[1m]", "GPT-6.1 Terra (1M)"],
+      ["gpt-6-luna[1m]", "GPT-6-Luna (1M)"],
+    ];
+    expect(MODEL_OPTIONS.map(({ id, label }) => [id, label])).toEqual(
+      isCodexCliAvailable() ? picker : [],
+    );
+  });
+
+  it("keeps exact metadata and wire options for picker and saved session IDs", () => {
+    const catalog = [
+      ["gpt-6.2-sol", 500_000, "low"],
+      ["gpt-6.2-astra", 272_000, "low"],
+      ["gpt-6.1-terra", 500_000, "low"],
+      ["gpt-6.1-sol", 500_000, "low"],
+      ["gpt-6-astra", 272_000, "medium"],
+      ["gpt-6-sol", 272_000, "medium"],
+      ["gpt-6-luna", 272_000, "medium"],
+      ["gpt-5.6-sol", 272_000, "low"],
+      ["gpt-5.6-terra", 272_000, "medium"],
+      ["gpt-5.6-luna", 272_000, "medium"],
+    ] as const;
+    for (const [id, window, defaultEffort] of catalog) {
+      const effortLevels = ["low", "medium", "high", "xhigh", "max"];
+      if (!id.endsWith("-luna")) effortLevels.push("ultra");
+      for (const suffix of ["", "[1m]"]) {
+        const option = id + suffix;
+        expect(findModelOption(option)).toMatchObject({
+          id: option,
+          backend: "codex",
+          fastTier: "priority",
+          defaultEffort,
+          effortLevels,
+          contextWindow: suffix ? 872_000 : window,
+        });
+        expect(codexModelId(option)).toBe(id);
+        expect(codexContextWindow(option)).toBe(suffix ? 872_000 : null);
+      }
+    }
+  });
+
+  it("retains native gpt-5.5 metadata for existing sessions but not the picker", () => {
+    expect(findModelOption("gpt-5.5")).toEqual({
+      id: "gpt-5.5",
+      label: "GPT-5.5",
+      backend: "codex",
+      defaultEffort: "medium",
+      effortLevels: ["low", "medium", "high", "xhigh"],
+      contextWindow: 272_000,
+      fastTier: "priority",
+    });
+    expect(MODEL_OPTIONS.some((m) => m.id === "gpt-5.5")).toBe(false);
+    expect(backendForModel("openai-codex/gpt-6.2-astra")).toBe("pi");
   });
 
   it("knows codex fast mode and effort", () => {

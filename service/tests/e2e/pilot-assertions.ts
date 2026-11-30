@@ -110,7 +110,3 @@ export function stableGeometry(page: Page, anchor: string) {
     return { width: bounds.width, anchor: target.getBoundingClientRect().top - bounds.top };
   }, anchor);
 }
-
-export function expectBounded(count: number, ceiling: number, label: string) {
-  expect(count, label).toBeLessThanOrEqual(ceiling);
-}

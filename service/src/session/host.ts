@@ -1,11 +1,11 @@
 import type { CcpaProxy } from "../acp-proxy/proxy";
-import type { PiQuotaReader, QuotaSnapshot } from "./quota-schema";
+import type { QuotaSnapshot } from "../quota/schema";
+import { PiProviderAdapter } from "./acp/adapter";
 import type { RateLimitSnapshot } from "./codex-rpc";
 import { EventEmitter } from "events";
 import type {
   BackgroundTask,
   CommandInfo,
-  DispatchedReportProbeResult,
   PiAvailableModel,
   UiDialogRequest,
   UiDialogResponse,
@@ -20,7 +20,8 @@ import type {
 } from "./types";
 import { CodexSession } from "./codex";
 import { ReadOnlyLegacySession } from "./legacy";
-import { PanelHttpServer } from "./panel-http";
+import { PanelBridge } from "./panel-bridge";
+import type { QuotaReader } from "../server/quota";
 import { PiSession } from "./pi";
 import type { PanelToolset } from "../project/tools";
 import type { UsageRecorder } from "./usage-observation";
@@ -70,15 +71,9 @@ export interface HostSessionHandle extends EventEmitter {
   getUsageInfo?(): Promise<Record<string, unknown> | null>;
   readonly pendingUiDialogs?: UiDialogRequest[];
   respondToUiDialog?(requestId: string, response: UiDialogResponse): void;
-  probeDispatchedReport?(
-    beforeLeafId: string | null,
-    reportId: string,
-    timeoutMs?: number,
-  ): Promise<DispatchedReportProbeResult>;
   getAvailableModels?(): PiAvailableModel[];
   getAvailableThinkingLevels?(model: string): string[] | undefined;
   getCommands?(): CommandInfo[];
-  reconcileAsyncRuns?(): Promise<void>;
 }
 
 export interface HostInfo {
@@ -98,7 +93,7 @@ export interface Host {
   replaceSession?(agentId: string, config: SessionConfig): HostSessionHandle;
   destroySession(agentId: string): Promise<void>;
   restoreSession(agentId: string, state: SessionState): HostSessionHandle;
-  quotaReader?(): PiQuotaReader | undefined;
+  quotaReader?(): QuotaReader | undefined;
   readonly pendingCleanup?: number;
   discoverPiModels?(config: SessionConfig): Promise<PiAvailableModel[]>;
   close?(): Promise<void>;
@@ -110,7 +105,7 @@ export class LocalHost implements Host {
   readonly type = "local" as const;
   readonly connected = true;
   private sessions = new Map<string, HostSessionHandle>();
-  private panelHttp?: PanelHttpServer;
+  private panel?: PanelBridge;
   private closing?: Promise<void>;
   private readonly retiring = new Set<Promise<void>>();
 
@@ -138,11 +133,14 @@ export class LocalHost implements Host {
   }
 
   quotaReader() {
-    return this.panelHttp?.quotaReader();
+    return this.panel?.quotaReader();
   }
 
-  private getPanelHttp(): PanelHttpServer {
-    return (this.panelHttp ??= new PanelHttpServer(this.quota?.piReaderReady));
+  private piOptions() {
+    return {
+      panel: (this.panel ??= new PanelBridge(this.quota?.piReaderReady)),
+      provider: new PiProviderAdapter(this.ccpaProxy?.()),
+    };
   }
 
   private track(agentId: string, session: HostSessionHandle) {
@@ -166,24 +164,7 @@ export class LocalHost implements Host {
   }
 
   createSession(agentId: string, config: SessionConfig): HostSessionHandle {
-    if (this.closing) throw new Error("LocalHost is closing");
-    const recorder = this.workspaceUsageRecorder(config.workspaceId);
-    let session: HostSessionHandle;
-    if (config.backend === "codex") {
-      session = new CodexSession(config, recorder);
-    } else if (config.backend === "pi") {
-      session = new PiSession(
-        { ...config, agentId },
-        {
-          panelHttp: this.getPanelHttp(),
-          recordUsage: recorder?.recordUsage,
-          ccpaProxy: this.ccpaProxy?.(),
-        },
-      );
-    } else {
-      throw new Error(`Backend "${config.backend ?? "unknown"}" cannot create new sessions`);
-    }
-    return this.track(agentId, session);
+    return this.openSession(agentId, config);
   }
 
   replaceSession(agentId: string, config: SessionConfig): HostSessionHandle {
@@ -215,22 +196,33 @@ export class LocalHost implements Host {
   }
 
   restoreSession(agentId: string, state: SessionState): HostSessionHandle {
+    return this.openSession(agentId, state.config, state);
+  }
+
+  private openSession(
+    agentId: string,
+    config: SessionConfig,
+    restored?: SessionState,
+  ): HostSessionHandle {
     if (this.closing) throw new Error("LocalHost is closing");
-    const recorder = this.workspaceUsageRecorder(state.config.workspaceId);
+    const recorder = this.workspaceUsageRecorder(config.workspaceId);
     let session: HostSessionHandle;
-    if (state.config.backend === "codex") {
-      session = CodexSession.fromState(state, recorder);
-    } else if (state.config.backend === "pi") {
-      session = PiSession.fromState(
-        { ...state, config: { ...state.config, agentId } },
-        {
-          panelHttp: this.getPanelHttp(),
-          recordUsage: recorder?.recordUsage,
-          ccpaProxy: this.ccpaProxy?.(),
-        },
-      );
+    if (config.backend === "codex") {
+      session = restored
+        ? CodexSession.fromState(restored, recorder)
+        : new CodexSession(config, recorder);
+    } else if (config.backend === "pi") {
+      const options = {
+        ...this.piOptions(),
+        recordUsage: recorder?.recordUsage,
+      };
+      session = restored
+        ? PiSession.fromState({ ...restored, config: { ...config, agentId } }, options)
+        : new PiSession({ ...config, agentId }, options);
+    } else if (restored) {
+      session = new ReadOnlyLegacySession(restored);
     } else {
-      session = new ReadOnlyLegacySession(state);
+      throw new Error(`Backend "${config.backend ?? "unknown"}" cannot create new sessions`);
     }
     return this.track(agentId, session);
   }
@@ -240,7 +232,7 @@ export class LocalHost implements Host {
     const agentId = `model-catalog-${Math.random().toString(36).slice(2)}`;
     const session = new PiSession(
       { ...config, agentId },
-      { catalogOnly: true, panelHttp: this.getPanelHttp(), ccpaProxy: this.ccpaProxy?.() },
+      { catalogOnly: true, ...this.piOptions() },
     );
     this.sessions.set(agentId, session);
     try {
@@ -256,7 +248,7 @@ export class LocalHost implements Host {
       ...this.retiring,
       ...[...this.sessions.keys()].map((id) => this.destroySession(id)),
     ]).then(async (results) => {
-      await this.panelHttp?.close();
+      await this.panel?.close();
       const errors = results.flatMap((result) =>
         result.status === "rejected" ? [result.reason as unknown] : [],
       );

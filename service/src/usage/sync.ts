@@ -1,9 +1,10 @@
 import { readdirSync, type Dirent } from "node:fs";
+import { yaatLayout } from "../storage/layout";
 import { join } from "node:path";
+import { loadUsagePricing, type UsagePricingConfig } from "../config/config";
 import { discoverAcpUsageSources, readAcpUsage } from "./acp";
-import { insertObservation, withLedger } from "./ledger";
+import { insertObservation, maintainUsageLedger, withLedger } from "./ledger";
 import { importPiFile } from "./pi-history";
-import { readPrices } from "./pricing";
 import {
   recordWorkspaceBinding,
   storedCodexWorkspaceBindings,
@@ -23,7 +24,7 @@ type ManagedPiSession = { file: string; workspaceId?: string | null };
 
 function managedSessions(baseDir: string): Map<string, ManagedPiSession> {
   const sessions = new Map<string, ManagedPiSession>();
-  const root = join(baseDir, "pi-sessions");
+  const root = yaatLayout(baseDir).piSessionsDir;
   for (const dir of entries(root)) {
     if (!dir.isDirectory()) continue;
     for (const file of entries(join(root, dir.name))) {
@@ -64,18 +65,23 @@ function syncCodexWorkspaceBindings(baseDir: string): void {
 }
 
 export function syncSources(baseDir: string): number {
+  const prices = loadUsagePricing(baseDir);
+  maintainUsageLedger(baseDir, prices);
   syncCodexWorkspaceBindings(baseDir);
   const sessions = managedSessions(baseDir);
-  return syncManagedPi(baseDir, sessions) + syncManagedAcp(baseDir, sessions);
+  return syncManagedPi(baseDir, sessions, prices) + syncManagedAcp(baseDir, sessions, prices);
 }
 
 export function syncPi(baseDir: string): number {
-  return syncManagedPi(baseDir, managedSessions(baseDir));
+  return syncManagedPi(baseDir, managedSessions(baseDir), loadUsagePricing(baseDir));
 }
 
-function syncManagedPi(baseDir: string, sessions: Map<string, ManagedPiSession>): number {
+function syncManagedPi(
+  baseDir: string,
+  sessions: Map<string, ManagedPiSession>,
+  prices: UsagePricingConfig,
+): number {
   if (!sessions.size) return 0;
-  const prices = readPrices(baseDir);
   return withLedger(baseDir, (db) => {
     let incomplete = 0;
     for (const [id, { file, workspaceId }] of sessions) {
@@ -91,12 +97,13 @@ function syncManagedPi(baseDir: string, sessions: Map<string, ManagedPiSession>)
 }
 
 export function syncAcp(baseDir: string, homeDir?: string): number {
-  return syncManagedAcp(baseDir, managedSessions(baseDir), homeDir);
+  return syncManagedAcp(baseDir, managedSessions(baseDir), loadUsagePricing(baseDir), homeDir);
 }
 
 function syncManagedAcp(
   baseDir: string,
   sessions: Map<string, ManagedPiSession>,
+  prices: UsagePricingConfig,
   homeDir?: string,
 ): number {
   const discovery = discoverAcpUsageSources({
@@ -106,7 +113,6 @@ function syncManagedAcp(
   });
   if (discovery.status !== "ok") return discovery.status === "missing" ? 0 : 1;
   if (!discovery.sources.length) return 0;
-  const prices = readPrices(baseDir);
   return withLedger(baseDir, (db) => {
     let incomplete = 0;
     for (const source of discovery.sources) {

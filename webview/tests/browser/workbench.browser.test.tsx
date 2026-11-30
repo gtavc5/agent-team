@@ -1,0 +1,814 @@
+import { fireEvent, render, waitFor } from "@testing-library/react";
+import { useState, type ReactNode } from "react";
+import { afterEach, expect, it, vi } from "vitest";
+import { cdp, page, userEvent } from "vitest/browser";
+import type {} from "@vitest/browser-playwright";
+import { DiagramCache, DiagramCacheContext, DiagramCacheScope } from "../../src/chat/diagramCache";
+import { MdBlock } from "../../src/chat/markdown";
+import { MessageItem } from "../../src/chat/messages";
+import { TranscriptChoiceScope } from "../../src/chat/transcriptChoices";
+import { AgentsPanel } from "../../src/panels/AgentsPanel";
+import { DiffView } from "../../src/panels/ChangesView";
+import { CodeView } from "../../src/panels/FilesPanel";
+import type { UiDialogRequest } from "../../src/state/useServer";
+import { AddAgentDialog, CreateWorkspaceDialog } from "../../src/workspace/dialogs";
+import { UiDialogModal } from "../../src/workspace/UiDialogModal";
+import { initFrame } from "../fakeSocket";
+import { agentsActions } from "../helpers/agentsPanel";
+import {
+  bounds,
+  box,
+  button,
+  cleanupSocketApp,
+  contentsRange,
+  emulateTouch,
+  expectTouchCorners,
+  get,
+  hits,
+  mountSocketApp,
+  socketReceiver,
+  styleOf,
+  tapCenter,
+} from "../helpers/appBrowserKit";
+import { diffFile, directory } from "../helpers/fileFixtures";
+import { nextPaint, themedViewport } from "../helpers/browser";
+import { paintedContrast } from "../helpers/contrast";
+import { agent, message, objective, project, workspace } from "../helpers/fixtures";
+import "../../src/styles.css";
+
+const viewports = [
+  { width: 1280, theme: "light" },
+  { width: 390, theme: "dark" },
+];
+const noop = () => {};
+const focused = (locator: ReturnType<typeof button>) => expect.element(locator).toHaveFocus();
+const escape = () => userEvent.keyboard("{Escape}");
+const originalTheme = document.documentElement.getAttribute("data-theme");
+let touch = false;
+
+afterEach(async () => {
+  cleanupSocketApp();
+  document.querySelector("style[data-workbench-report-fonts]")?.remove();
+  if (originalTheme !== null) document.documentElement.setAttribute("data-theme", originalTheme);
+  if (touch) await emulateTouch(false);
+  touch = false;
+});
+
+function expectHorizontalFit(inner: DOMRect, outer: DOMRect) {
+  expect(inner.width).toBeGreaterThan(0);
+  expect(inner.height).toBeGreaterThan(0);
+  expect(inner.left).toBeGreaterThanOrEqual(outer.left - 1);
+  expect(inner.right).toBeLessThanOrEqual(outer.right + 1);
+}
+
+const imageName = "a-wide-workbench-image-with-a-long-filename.svg";
+const imageBytes = `<svg xmlns="http://www.w3.org/2000/svg" width="960" height="240">
+  <script>console.error('workbench SVG must be an inert image')</script>
+  <rect width="960" height="240" fill="red"/>
+</svg>`;
+
+function stubWorkbenchFiles() {
+  const rawReplies: Array<() => void> = [];
+  const fetch = vi.fn(async (input: string) => {
+    const url = new URL(input, "http://workbench.test/");
+    const path = url.searchParams.get("path");
+    if (url.pathname === "/api/file/raw" && path?.endsWith(`/${imageName}`)) {
+      await new Promise<void>((resolve) => rawReplies.push(resolve));
+      return new Response(imageBytes, { headers: { "Content-Type": "image/svg+xml" } });
+    }
+    if (url.pathname === "/api/file") {
+      if (path === "." || path === "notes") {
+        return Response.json(
+          directory(path === "." ? "/repo" : "notes", [
+            { name: imageName, dir: false, size: imageBytes.length },
+          ]),
+        );
+      }
+      if (path?.endsWith(`/${imageName}`)) {
+        return Response.json({ kind: "image", path, size: imageBytes.length });
+      }
+    }
+    return new Response(null, { status: 404 });
+  });
+  vi.stubGlobal("fetch", fetch);
+  return { fetch, rawReplies };
+}
+
+it.each(viewports)(
+  "opens Files and Board previews, then cancels the Board dialog at $width px",
+  async ({ width, theme }) => {
+    await themedViewport(width, 840, theme);
+    const { fetch, rawReplies } = stubWorkbenchFiles();
+    const write = vi.spyOn(navigator.clipboard, "write").mockResolvedValue();
+    const consoleError = vi.spyOn(console, "error");
+    const objectives = [
+      objective("core/priority", { title: "Priority clarity", dependsOn: ["core/done"] }),
+      objective("core/done", { title: "Completed work", status: "done" }),
+    ];
+    const projectLink = { projectId: "p", role: "lead" } as const;
+    const lead = workspace("lead", { agents: [agent("a")], projectLink });
+    const boardProject = project("p", { name: "Workbench", objectives });
+    const { sock } = mountSocketApp(lead.id, initFrame([lead], { projects: [boardProject] }));
+    socketReceiver(sock).historyPage(lead.id, [], { hasMore: false });
+
+    const filesRail = page.getByRole("button", { name: "Files", exact: true });
+    await filesRail.click();
+    const files = page.getByRole("complementary", { name: "Files", exact: true });
+    await expect.element(files).toHaveFocus();
+    // The button name includes the file size as well as its name.
+    await files.getByRole("button", { name: imageName, exact: false }).click();
+    await checkImage(files.element(), ".fp-bar", 0);
+    const pathCopy = files.getByRole("button", { name: "Copy path" });
+    (pathCopy.element() as HTMLElement).focus();
+    await userEvent.tab();
+    await expect.element(files.getByTitle("Copy image")).toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    await expect.element(files.getByRole("button", { name: "Copied", exact: true })).toBeVisible();
+    const [item] = write.mock.calls[0][0];
+    expect(item.types).toEqual(["image/png"]);
+    const bitmap = await createImageBitmap(await item.getType("image/png"));
+    expect([bitmap.width, bitmap.height]).toEqual([960, 240]);
+    bitmap.close();
+    const raw = files.getByRole("link", { name: "Raw" });
+    await expect.element(raw).toHaveAttribute("rel", "noopener noreferrer");
+    await escape();
+    await expect.element(files).not.toBeInTheDocument();
+
+    const rail = get(width === 390 ? ".header-rail" : ".side-rail");
+    const boardRail = button("Objectives of Workbench", page.elementLocator(rail));
+    // BoardPage restores its opener. Establish keyboard focus before opening
+    // it so this checks restoration, regardless of the browser's pointer focus.
+    (boardRail.element() as HTMLElement).focus();
+    await focused(boardRail);
+    await boardRail.click();
+    const board = page.getByRole("dialog", { name: "Workbench objectives" });
+    await expect.element(board.getByPlaceholder("Search objectives…")).toBeVisible();
+    const search = box(board.getByPlaceholder("Search objectives…").element());
+    const views = box(board.getByRole("group", { name: "View" }).element());
+    if (width === 390) {
+      expect(search.top).toBeCloseTo(views.top, 1);
+      expect(search.height).toBeCloseTo(views.height, 1);
+    }
+    const first = board.getByTitle("Rename");
+    const last = board.getByRole("button", { name: /Priority clarity/ });
+    (last.element() as HTMLElement).focus();
+    await userEvent.tab();
+    await expect.element(first).toHaveFocus();
+    await userEvent.tab({ shift: true });
+    await expect.element(last).toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    const dependency = board.getByRole("button", { name: "Completed work" });
+    (dependency.element() as HTMLElement).focus();
+    await userEvent.keyboard("{Enter}");
+    await focused(board.getByRole("complementary", { name: "Completed work" }));
+    await userEvent.tab();
+    await focused(button(width === 390 ? "Back" : "Ask the lead", board));
+    await escape();
+
+    await board.getByRole("button", { name: "Notes" }).click();
+    const notes = page.getByRole("dialog", { name: "Workbench notes" });
+    await notes.getByRole("treeitem", { name: imageName }).click();
+    const note = notes.getByRole("region", { name: imageName });
+    await checkImage(note.element(), ".bn-bar", 1);
+    write.mockRejectedValueOnce(new DOMException("Denied", "NotAllowedError"));
+    await note.getByTitle("Copy image").click();
+    await expect.element(note.getByRole("button", { name: "Copy failed" })).toBeVisible();
+    expect(consoleError).not.toHaveBeenCalledWith("workbench SVG must be an inert image");
+    expect(
+      fetch.mock.calls.map(([url]) => url).filter((url) => url.startsWith("api/file/raw")),
+    ).toEqual([expect.stringContaining("ws=lead"), expect.stringContaining("project=p")]);
+
+    await escape();
+    await expect.element(note).not.toBeInTheDocument();
+    await expect.element(notes.getByRole("treeitem", { name: imageName })).toBeVisible();
+    await notes.getByRole("button", { name: "Objectives" }).click();
+    const seal = board.getByRole("button", { name: "Seal project" });
+    await seal.click();
+    const confirm = page.getByRole("dialog", { name: "Seal project" });
+    await expect.element(confirm.getByRole("button", { name: "Cancel" })).toHaveFocus();
+    const confirmation = box(confirm.element());
+    expectHorizontalFit(confirmation, box(document.documentElement));
+    expect(confirmation.top).toBeGreaterThanOrEqual(0);
+    expect(confirmation.bottom).toBeLessThanOrEqual(innerHeight);
+    await userEvent.tab({ shift: true });
+    await expect.element(confirm.getByRole("button", { name: "Seal project" })).toHaveFocus();
+    await userEvent.keyboard("{Escape}");
+    await expect.element(seal).toHaveFocus();
+    expect(sock.frames().some((frame) => frame.type === "seal_project")).toBe(false);
+    await userEvent.keyboard("{Escape}");
+    await expect.element(board).not.toBeInTheDocument();
+    await expect.element(boardRail).toHaveFocus();
+    await expect.element(filesRail).toBeVisible();
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(width);
+
+    async function checkImage(host: Element, barSelector: string, rawIndex: number) {
+      const within = page.elementLocator(host);
+      const copy = within.getByTitle("Copy image");
+      await expect.element(copy).toBeDisabled();
+      await expect.poll(() => rawReplies.length).toBe(rawIndex + 1);
+      rawReplies[rawIndex]();
+      await expect.element(copy).toBeEnabled();
+      const img = within.getByRole("img").element() as HTMLImageElement;
+      await img.decode();
+      expect(img.src).toMatch(/^data:image\/svg\+xml;/);
+      expect(img.naturalWidth).toBe(960);
+      expect(box(img).width).toBeLessThan(img.naturalWidth);
+      expect(box(img).width / box(img).height).toBeCloseTo(4, 1);
+      expectHorizontalFit(box(img), box(img.parentElement!));
+      expectHorizontalFit(box(img), box(document.documentElement));
+      expect(host.querySelector(".file-image svg, .file-image script")).toBeNull();
+      const bar = get(barSelector, host);
+      for (const control of bar.querySelectorAll(".fp-btn, .bn-path, .fp-path")) {
+        expectHorizontalFit(box(control), box(bar));
+        if (control.matches(".fp-path, .bn-path"))
+          expect(box(control).width).toBeGreaterThanOrEqual(64);
+      }
+    }
+  },
+);
+
+function DialogOpener({ children }: { children: (dismiss: () => void) => ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button onClick={() => setOpen(true)}>Open dialog</button>
+      {open && children(() => setOpen(false))}
+    </>
+  );
+}
+
+const request = (workspaceId = "lead"): UiDialogRequest => ({
+  requestId: "request-1",
+  workspaceId,
+  agentId: "a",
+  processGeneration: 3,
+  method: "select",
+  title: "Permission needed",
+  message: "Choose how to continue.",
+  options: ["Allow", "Deny"],
+  timeoutMs: 60_000,
+  createdAt: Date.now(),
+  expiresAt: Date.now() + 60_000,
+});
+
+it.each([
+  { name: "New Session", width: 1280, theme: "light" },
+  { name: "Add Agent", width: 390, theme: "dark" },
+  { name: "Permission needed", width: 390, theme: "dark" },
+])("returns focus after using $name at $width px", async ({ name, width, theme }) => {
+  await themedViewport(width, 760, theme);
+  const submit = vi.fn();
+  render(
+    <DialogOpener>
+      {(dismiss) => {
+        if (name === "New Session")
+          return (
+            <CreateWorkspaceDialog
+              hosts={[]}
+              initialPath="/repo/"
+              projectFolders={["/repo"]}
+              dirSuggestions={{
+                prefix: "/repo/",
+                dirs: [
+                  "/repo/docs/",
+                  ...Array.from({ length: 16 }, (_, i) => `/repo/lib${i}/`),
+                  "/repo/src/",
+                ],
+              }}
+              onListDirs={noop}
+              onCreate={submit}
+              onClose={dismiss}
+            />
+          );
+        if (name === "Add Agent")
+          return (
+            <AddAgentDialog
+              presets={["Laffey", "Allen", "Perseus", "Shorekeeper", "Ayanami"].map((name) => ({
+                name,
+                avatar: name[0],
+                color: "#d8a0d8",
+              }))}
+              models={[{ id: "pi/model", label: "Model", backend: "pi" }]}
+              onAdd={submit}
+              onClose={dismiss}
+            />
+          );
+        return (
+          <UiDialogModal
+            dialog={request()}
+            onRespond={(_dialog, answer) => {
+              submit(answer);
+              dismiss();
+              return true;
+            }}
+          />
+        );
+      }}
+    </DialogOpener>,
+  );
+  const opener = page.getByRole("button", { name: "Open dialog" });
+  await opener.click();
+  const dialog = page.getByRole("dialog", { name });
+  expectHorizontalFit(box(dialog.element()), box(document.documentElement));
+
+  if (name === "New Session") {
+    const field = dialog.getByRole("textbox", { name: "Name" });
+    const path = dialog.getByRole("combobox", { name: "Directory path" });
+    await expect.element(field).toHaveFocus();
+    await userEvent.tab();
+    await expect.element(path).toHaveFocus();
+    await expect.element(dialog.getByRole("listbox")).toBeVisible();
+    await userEvent.tab({ shift: true });
+    await expect.element(field).toHaveFocus();
+    await userEvent.tab();
+    await userEvent.tab();
+    await expect.element(dialog.getByRole("button", { name: "Cancel" })).toHaveFocus();
+    await userEvent.tab({ shift: true });
+    await userEvent.keyboard("{ArrowUp}");
+    const active = dialog.getByRole("option", { selected: true });
+    await expect.element(active).toHaveTextContent("/repo/src/");
+    await expect
+      .poll(() => box(active.element()).bottom)
+      .toBeLessThanOrEqual(box(dialog.getByRole("listbox").element()).bottom);
+    await userEvent.keyboard("{Escape}");
+    await expect.element(dialog.getByRole("listbox")).not.toBeInTheDocument();
+    await expect.element(path).toHaveFocus();
+    await userEvent.tab({ shift: true });
+    await userEvent.tab();
+    await userEvent.keyboard("{ArrowDown}{Enter}");
+    await expect.element(path).toHaveValue("/repo/docs/");
+    expect(submit).not.toHaveBeenCalled();
+    await userEvent.keyboard("{Enter}");
+    expect(submit).toHaveBeenCalledExactlyOnceWith("docs", "/repo/docs/", "local", undefined);
+  } else if (name === "Add Agent") {
+    const field = dialog.getByRole("textbox", { name: "Name (or use preset)" });
+    await expect.element(field).toHaveFocus();
+    const presets = dialog.getByRole("group", { name: "Agent presets" }).getByRole("button");
+    for (const preset of presets.elements()) {
+      const marks = [...contentsRange(preset.lastElementChild!).getClientRects()];
+      expect(marks).toHaveLength(1);
+      expectHorizontalFit(marks[0], box(preset));
+      expectHorizontalFit(box(preset), box(dialog.element()));
+    }
+    const ayanami = button("Ayanami", dialog);
+    await userEvent.tab({ shift: true });
+    await focused(ayanami);
+    await userEvent.keyboard(" ");
+    await expect.element(presets.getByText("Ayanami")).toBeVisible();
+    await expect.element(ayanami).toHaveAttribute("aria-pressed", "true");
+    expect(submit).not.toHaveBeenCalled();
+    await userEvent.tab();
+    await userEvent.keyboard("{Enter}");
+    expect(submit).toHaveBeenCalledExactlyOnceWith(
+      "Ayanami",
+      "pi/model",
+      "A",
+      "#d8a0d8",
+      undefined,
+    );
+  } else {
+    const allow = dialog.getByRole("button", { name: "Allow" });
+    const deny = dialog.getByRole("button", { name: "Deny" });
+    const message = dialog.getByText("Choose how to continue.");
+    await expect.element(allow).toHaveFocus();
+    await userEvent.tab();
+    await expect.element(deny).toHaveFocus();
+    expect(box(allow.element()).top - box(message.element()).bottom).toBeCloseTo(12, 0);
+    touch = true;
+    await cdp().send("Emulation.setTouchEmulationEnabled", { enabled: true });
+    expect(matchMedia("(hover: none)").matches).toBe(true);
+    await tapCenter(deny.element(), true);
+    expect(submit).toHaveBeenCalledExactlyOnceWith({ value: "Deny" });
+  }
+  await expect.element(dialog).not.toBeInTheDocument();
+  await expect.element(opener).toHaveFocus();
+});
+
+it("keeps a background extension request reachable above the phone composer and safe area", async () => {
+  await themedViewport(390, 740, "dark");
+  const session = cdp();
+  await session.send("Emulation.setSafeAreaInsetsOverride", { insets: { bottom: 34 } });
+  try {
+    const agents = [agent("a")];
+    const rooms = ["lead", "other"].map((id) => workspace(id, { agents }));
+    const { sock } = mountSocketApp("lead", initFrame(rooms));
+    const { historyPage, receive } = socketReceiver(sock);
+    const content = "Enough history to scroll the transcript. ".repeat(7);
+    const history = Array.from({ length: 18 }, (_, i) =>
+      message(`m${i}`, { timestamp: 1000 + i, content }),
+    );
+    historyPage("lead", history, { hasMore: false });
+    receive({ type: "ui_dialog_request", dialog: request("other") });
+    const alert = get(".ui-dialog-alert");
+    const composer = get(".input-area");
+    const clearance = () => box(composer).top - box(alert).bottom;
+    expect(getComputedStyle(composer).paddingBottom).toBe("38px");
+    expect(clearance()).toBeCloseTo(8, 0);
+    const top = box(alert).top;
+    const input = get(".chat-input");
+    fireEvent.change(input, { target: { value: "Draft\n".repeat(12) } });
+    await expect.poll(() => top - box(alert).top).toBeGreaterThan(40);
+    expect(clearance()).toBeCloseTo(8, 0);
+    expect(hits(input)).toBe(true);
+    const transcript = get(".messages");
+    transcript.scrollTop = 0;
+    fireEvent.scroll(transcript);
+    const jump = page.getByRole("button", { name: /Jump to latest/ });
+    await expect.element(jump).toBeVisible();
+    expect(box(jump.element()).top - box(alert).bottom).toBeCloseTo(8, 0);
+    receive({ type: "error", message: "A long server error ".repeat(16) });
+    expect(box(".error-toast").bottom).toBeLessThan(box(jump.element()).top);
+    expect(hits(jump.element())).toBe(true);
+    const open = page.getByRole("button", { name: "Open session" });
+    (open.element() as HTMLElement).focus();
+    await userEvent.keyboard("{Enter}");
+    await expect.element(page.getByRole("dialog", { name: "Permission needed" })).toBeVisible();
+  } finally {
+    await session.send("Emulation.setSafeAreaInsetsOverride", { insets: {} });
+  }
+});
+
+function DiagramMessage({ children }: { children: ReactNode }) {
+  return (
+    <div className="messages">
+      <div className="message">
+        <div className="message-body">
+          <div className="message-content">{children}</div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+const fence = (language: string, source: string) => `\`\`\`${language}\n${source}\n\`\`\``;
+const contrast = (fg: string, bg: string) =>
+  paintedContrast(fg, [bg], { opaque: true, validateColors: true, resetCanvas: true });
+
+const renderedDiagram = (container: HTMLElement) =>
+  waitFor(
+    () => {
+      const node = container.querySelector(".diagram-preview svg");
+      expect(node).not.toBeNull();
+      return node!;
+    },
+    { timeout: 15_000 },
+  );
+
+it.each([
+  {
+    language: "graphviz",
+    width: 1280,
+    theme: "light",
+    source: 'digraph G { a [label="Start"]; a -> b [label="next"]; }',
+  },
+  {
+    language: "mermaid",
+    width: 390,
+    theme: "dark",
+    source: `flowchart LR\n${Array.from({ length: 9 }, (_, i) => `N${i}[${i ? `Node ${i}` : "Start"}]`).join(" --> ")}`,
+  },
+])(
+  "renders $language with readable paint and bounded geometry at $width px",
+  { timeout: 25_000 },
+  async ({ language, width, theme, source }) => {
+    await themedViewport(width, 844, theme);
+    if (width === 390) {
+      touch = true;
+      await cdp().send("Emulation.setTouchEmulationEnabled", { enabled: true });
+      expect(matchMedia("(hover: none)").matches).toBe(true);
+    }
+    const cache = new DiagramCache();
+    const request = cache.request.bind(cache);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    vi.spyOn(cache, "request").mockImplementation((key, spec, receive) =>
+      request(key, spec, (answer) => void gate.then(() => receive(answer))),
+    );
+    const { container } = render(
+      <DiagramCacheContext.Provider value={cache}>
+        <DiagramMessage>
+          <MdBlock>{`Before.\n\n${fence(language, source)}\n\nAfter.`}</MdBlock>
+        </DiagramMessage>
+      </DiagramCacheContext.Provider>,
+    );
+    await document.fonts.ready;
+    const pre = get("pre", container);
+    const after = page.getByText("After.").element();
+    const block = get(".code-block", container);
+    const toggle = page.getByRole("button", { name: "Preview diagram" });
+    const copy = page.getByRole("button", { name: "Copy" });
+    const controls = [toggle.element(), copy.element()];
+    function expectPreviewControlsHittable() {
+      for (const button of controls) {
+        expect(styleOf(button).opacity).toBe("1");
+        // Probe just inside the corners of the centered 36 × 32 px hit rectangle.
+        expectTouchCorners(button, 36, 32);
+      }
+    }
+    if (width === 390) expectPreviewControlsHittable();
+    const watched = [pre, after, ...controls];
+    const geometry = () => watched.map(bounds);
+    const before = geometry();
+    const gap = box(after).top - box(pre).bottom;
+    try {
+      await toggle.click();
+      const status = page.getByRole("status");
+      await expect.element(status).toHaveTextContent("Rendering diagram…");
+      expect(pre.hidden).toBe(false);
+      expect(geometry()).toEqual(before);
+      expect(box(status.element()).right).toBeLessThanOrEqual(box(copy.element()).left);
+      const paint = getComputedStyle(status.element());
+      expect(contrast(paint.color, paint.backgroundColor)).toBeGreaterThanOrEqual(4.5);
+    } finally {
+      release();
+    }
+    const svg = await renderedDiagram(container);
+    const preview = svg.closest<HTMLElement>(".diagram-preview")!;
+    expect(svg.textContent).toContain("Start");
+    expect(pre.hidden).toBe(true);
+    expect(box(preview).top).toBeCloseTo(before[0].y, 0);
+    expect(box(after).top - box(preview).bottom).toBeCloseTo(gap, 0);
+    expectHorizontalFit(box(preview), box(block));
+    expect(block.scrollWidth).toBeLessThanOrEqual(block.clientWidth + 1);
+    if (width === 390) {
+      expectPreviewControlsHittable();
+      expect(preview.scrollWidth).toBeGreaterThan(preview.clientWidth);
+      preview.scrollLeft = 100;
+      expect(preview.scrollLeft).toBeGreaterThan(0);
+    }
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(width);
+
+    function expectPaint() {
+      const text = preview.querySelector("svg text")!;
+      const line = preview.querySelector(".flowchart-link, .edge path")!;
+      const backdrop = getComputedStyle(preview).backgroundColor;
+      expect(contrast(getComputedStyle(text).fill, backdrop)).toBeGreaterThanOrEqual(4.5);
+      expect(contrast(getComputedStyle(line).stroke, backdrop)).toBeGreaterThanOrEqual(3);
+    }
+    expectPaint();
+    const otherTheme = theme === "dark" ? "light" : "dark";
+    document.documentElement.dataset.theme = otherTheme;
+    await expect
+      .poll(() => container.querySelector(".diagram-preview")?.getAttribute("data-theme"))
+      .toBe(otherTheme);
+    expectPaint();
+    await page.getByRole("button", { name: "Show code" }).click();
+    expect(pre.hidden).toBe(false);
+    expect(pre.textContent).toContain(source);
+  },
+);
+
+it(
+  "keeps rendered Mermaid inert and blocks image nodes before requesting their source",
+  { timeout: 25_000 },
+  async () => {
+    await themedViewport(390, 840, "light");
+    const session = cdp();
+    const requests: string[] = [];
+    const onPaused = (event: { requestId: string; request: { url: string } }) => {
+      requests.push(event.request.url);
+      void session.send("Fetch.failRequest", {
+        requestId: event.requestId,
+        errorReason: "Aborted",
+      });
+    };
+    const consoleError = vi.spyOn(console, "error");
+    await session.send("Fetch.enable", { patterns: [{ urlPattern: "*workbench-diagram.svg" }] });
+    session.on("Fetch.requestPaused", onPaused);
+    try {
+      const url = "https://example.test/workbench-diagram.svg";
+      const marker = "workbench diagram must not run script";
+      const label = `A["<script>console.error('${marker}')</script><img src='${url}'>Safe"] --> B`;
+      const { container } = render(
+        <DiagramMessage>
+          <MdBlock>{fence("mermaid", `flowchart TD\n${label}`)}</MdBlock>
+          <MdBlock>
+            {fence("mermaid", `flowchart TD\nA@{img: "${url}", label: "External"}`)}
+          </MdBlock>
+        </DiagramMessage>,
+      );
+      const toggles = page.getByRole("button", { name: "Preview diagram" });
+      await toggles.last().click();
+      await toggles.first().click();
+      await expect.element(page.getByText(/Image nodes are disabled/)).toBeVisible();
+      const svg = await renderedDiagram(container);
+      expect(svg.textContent).toContain("Safe");
+      expect(svg.querySelector("script, foreignObject, image, use, a")).toBeNull();
+      expect(get(".code-block:has(+ .diagram-preview-error) pre", container).hidden).toBe(false);
+      await nextPaint();
+      expect(consoleError).not.toHaveBeenCalledWith(marker);
+      expect(requests).toEqual([]);
+    } finally {
+      session.off("Fetch.requestPaused", onPaused);
+      await session.send("Fetch.disable");
+    }
+  },
+);
+
+it(
+  "keeps Mermaid marker IDs separate and reserves the preview height after eviction",
+  { timeout: 25_000 },
+  async () => {
+    await themedViewport(390, 844, "light");
+    const choices = new Map();
+    const source = fence(
+      "mermaid",
+      "---\nconfig:\n  layout: elk\n---\nflowchart LR\nA[Start] --> B[Finish]",
+    );
+    const posted = vi.spyOn(Worker.prototype, "postMessage");
+    const chat = (ids: string[], width = 350) => (
+      <DiagramCacheScope workspaceId="w">
+        <div style={{ width }}>
+          <DiagramMessage>
+            {ids.map((id) => (
+              <TranscriptChoiceScope key={id} id={id} choices={choices}>
+                <MdBlock>{source}</MdBlock>
+              </TranscriptChoiceScope>
+            ))}
+          </DiagramMessage>
+        </div>
+      </DiagramCacheScope>
+    );
+    const view = render(chat(["a", "b"]));
+    const previews = () => [
+      ...view.container.querySelectorAll<HTMLElement>(".diagram-preview:has(svg)"),
+    ];
+    const toggles = () => page.getByRole("button", { name: "Preview diagram" });
+    for (const button of toggles().elements()) fireEvent.click(button);
+    await expect.poll(() => previews().length).toBe(2);
+    const markerIds = (preview: HTMLElement) =>
+      [...preview.querySelectorAll("marker[id]")].map((el) => el.id);
+    expect(posted).toHaveBeenCalledWith(expect.objectContaining({ cmd: "layout" }));
+    const first = markerIds(previews()[0]);
+    expect(first.length).toBeGreaterThan(0);
+    expect(markerIds(previews()[1]).filter((id) => first.includes(id))).toEqual([]);
+    const height = previews()[0].offsetHeight;
+    for (const id of ["c", "d", "e", "f"]) {
+      view.rerender(chat([id]));
+      fireEvent.click(toggles().element());
+      await expect.poll(() => previews().length).toBe(1);
+    }
+    view.rerender(chat(["a"], 300));
+    expect(get(".diagram-reservation", view.container).offsetHeight).toBe(height);
+    expect(get<HTMLPreElement>("pre", view.container).hidden).toBe(true);
+    await expect.poll(() => previews()[0]?.offsetHeight).toBe(height);
+  },
+);
+
+const longText = "A long name that must not push other controls off the edge ".repeat(8).trim();
+
+it("keeps model, effort and agent actions reachable at a narrow panel width", async () => {
+  await themedViewport(1280, 840, "light");
+  const model = "anthropic/claude-opus-5-5";
+  const lead = agent("a", {
+    name: longText,
+    model,
+    effortLevels: ["low", "high"],
+    fast: true,
+    color: "#fff",
+  });
+  const view = (width: number) => (
+    <div style={{ width }}>
+      <AgentsPanel
+        sessions={[workspace("lead", { agents: [lead], lastMessageAt: 1, git: null, pr: null })]}
+        project={undefined}
+        activeWsId="lead"
+        connected={true}
+        models={[
+          { id: model, label: "Opus", backend: "pi" },
+          { id: "github-copilot/claude-opus-5-5", label: "Opus", backend: "pi" },
+          { id: "antigravity-acp/gemini-4-neon", label: "gemini 4 neon", backend: "pi" },
+        ]}
+        actions={agentsActions({}, () => noop)}
+      />
+    </div>
+  );
+  const { container, rerender } = render(view(680));
+  const row = get(".ap-agent-top", container);
+  const name = get(".ap-agent-name", row);
+  const meta = get(".ap-meta", row);
+  expect(box(meta).top).toBeLessThan(box(name).bottom);
+  rerender(view(336));
+  expect(box(meta).top).toBeGreaterThanOrEqual(box(name).bottom);
+  expect(name.scrollWidth).toBeGreaterThan(name.clientWidth);
+  expect(meta.scrollWidth).toBeLessThanOrEqual(meta.clientWidth);
+  const effort = get(".ap-effort", meta);
+  const modelBox = box(get(".ap-model:not(.ap-effort)", meta));
+  expectHorizontalFit(modelBox, box(row));
+  expectHorizontalFit(box(effort), box(row));
+  expect(box(effort).left).toBeGreaterThanOrEqual(modelBox.right);
+  const actions = get(".ap-agent-actions", row);
+  expectHorizontalFit(box(actions), box(container.firstElementChild!));
+  expect(box(actions).top).toBeLessThan(box(meta).top);
+  const before = bounds(row);
+  get("button", actions).focus();
+  await expect.poll(() => getComputedStyle(actions).opacity).toBe("1");
+  expect(bounds(row)).toEqual(before);
+});
+
+it.each(viewports)(
+  "scrolls code and diffs inside their panel without losing the gutter at $width px",
+  async ({ width, theme }) => {
+    await themedViewport(width, 844, theme);
+    const code = `const sentence = ${JSON.stringify(longText)};`;
+    const { container } = render(
+      <div className="side-panel-body" style={{ width: 320 }}>
+        <CodeView content={`${code}\n`} lang="typescript" target={{ path: "a.ts" }} />
+        <DiffView
+          lang="typescript"
+          diff={diffFile("a.ts", `@@ -98 +99 @@\n-const n = 1;\n+${code}\n`)}
+        />
+      </div>,
+    );
+    for (const [host, gutter, text] of [
+      [".code-view", ".code-gutter", ".code-text"],
+      [".diff-view", ".diff-add .diff-gutter", ".diff-add .diff-code"],
+    ]) {
+      const scroller = get(host, container);
+      const numbers = get(gutter, scroller);
+      const line = get(text, scroller);
+      const left = box(line).left;
+      const gutterLeft = box(numbers).left;
+      expect(scroller.scrollWidth).toBeGreaterThan(scroller.clientWidth + 200);
+      expect(getComputedStyle(line).whiteSpace).toBe("pre");
+      scroller.scrollLeft = 160;
+      expect(box(line).left).toBeLessThan(left - 100);
+      expect(box(numbers).left).toBeCloseTo(gutterLeft);
+    }
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(width);
+  },
+);
+
+it.each(viewports)(
+  "keeps worker reports readable within the transcript at $width px",
+  async ({ width, theme }) => {
+    const fonts = await Promise.all([
+      import("../../src/fonts/sarasa-mono-sc/regular/result.css?inline"),
+      import("../../src/fonts/sarasa-mono-sc/bold/result.css?inline"),
+    ]);
+    const style = document.createElement("style");
+    style.dataset.workbenchReportFonts = "";
+    style.textContent = fonts.map((font) => font.default).join("\n");
+    document.head.append(style);
+    await themedViewport(width, 820, theme);
+    const workerAgent = agent("worker", { avatar: "L", color: "#765009", name: "Laffey" });
+    const reportBody =
+      "All checks passed and the complete worker report remains readable when it wraps. "
+        .repeat(12)
+        .trim();
+    const report = (id: string, status: string) =>
+      message(id, {
+        kind: "user",
+        agentId: null,
+        content: `${status}:\n\n${reportBody}`,
+        from: { workspaceId: "worker-source", name: "modules", role: "worker" },
+      });
+    const verboseWorker = {
+      ...workerAgent,
+      name: "Shorekeeper with a long worker identity ".repeat(4).trim(),
+    };
+    const { container } = render(
+      <div className="messages">
+        <MessageItem msg={report("plain", "Finished")} agents={[]} />
+        <MessageItem msg={report("enhanced", "Finished")} agents={[]} workerAgent={workerAgent} />
+        <MessageItem msg={report("long", "Progress")} agents={[]} workerAgent={verboseWorker} />
+      </div>,
+    );
+    await document.fonts.ready;
+    expect(
+      [...document.fonts].some(
+        (font) => font.family.includes("Sarasa") && font.status === "loaded",
+      ),
+    ).toBe(true);
+    const plain = get("#msg-plain .message-content", container);
+    const enhanced = get("#msg-enhanced .message-content", container);
+    const prefix = get(".worker-report-prefix", enhanced);
+    const avatar = get(".worker-report-avatar .agent-avatar", prefix);
+    const name = get(".worker-report-agent", prefix);
+    expect(prefix.textContent).toContain("Finished:");
+    expect(name.textContent).toBe("Laffey");
+    expect(get("#msg-enhanced .from-author", container).textContent).toBe("modules");
+    expect(box(enhanced).height).toBe(box(plain).height);
+    expect(box(prefix.parentElement!).height).toBe(box(get("p", plain)).height);
+    expect(box(avatar).top).toBeGreaterThanOrEqual(box(prefix.parentElement!).top - 0.5);
+    expect(box(avatar).bottom).toBeLessThanOrEqual(box(prefix.parentElement!).bottom + 0.5);
+    expect(
+      paintedContrast(getComputedStyle(name).color, [
+        getComputedStyle(document.body).backgroundColor,
+      ]),
+    ).toBeGreaterThanOrEqual(4.5);
+    expect(
+      contrast(getComputedStyle(avatar).color, getComputedStyle(avatar).backgroundColor),
+    ).toBeGreaterThanOrEqual(4.5);
+
+    const long = get("#msg-long .message-content", container);
+    const marks = [...contentsRange(get(".worker-report-prefix", long)).getClientRects()];
+    if (width === 390) expect(new Set(marks.map((mark) => mark.top)).size).toBeGreaterThan(1);
+    for (const mark of marks) expect(mark.right).toBeLessThanOrEqual(box(long).right + 0.5);
+    for (const content of [enhanced, long]) {
+      expect(content.textContent).toContain(reportBody);
+      expect(content.scrollWidth).toBeLessThanOrEqual(content.clientWidth + 1);
+    }
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(width);
+  },
+);

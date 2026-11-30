@@ -8,9 +8,9 @@
   text "pi-e2e-launch:foreground"
 ## 5 agent error
   tool subagent "**subagent** ```json { \"async\": false, \"tasks\": [ { \"agent\": \"sample\", \"task\": \"sample\", \"model\": \"s…" → error "Pi process exited (1)"
-  card  stopped "sample"
-  card  stopped "sample"
   tool subagent_launch "**subagent_launch** ```json { \"workflowRunId\": \"id-1\", \"key\": \"sample\", \"agent\": \"sample\", \"task\": \"…" → error "Pi process exited (1)"
+  card pi-e2e-child stopped "sample"
+  card  stopped "Subagent"
   error "Pi process exited (1)"
 ## 6 system done
   text "⚠ Delivery outcome unknown for message #4. Verify it before retrying; it will not be resent automatically."

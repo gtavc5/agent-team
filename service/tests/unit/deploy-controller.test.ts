@@ -1,211 +1,152 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { tmpdir } from "node:os";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { buildSync } from "esbuild";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RuntimeReport } from "../../src/config/diagnostics";
+import { executable, shellQuote } from "./helpers/deploy-sandbox";
+import { inventory, read, seedFile as write } from "./helpers/migrate-instance";
+import { testDirectory } from "./helpers/temp-directory";
+// @ts-expect-error The operational controller is plain JavaScript.
+import * as script from "../../../scripts/deploy-controller.mjs";
 
-interface Target {
-  port: number;
-  label: string;
-  installedRepoDir: string;
-  baseDir: string;
-}
-interface Options {
-  root: string;
-  job: string;
-  id: string;
-  target: Target;
-  timeoutMs: number;
-  manager: { restart(): Promise<void>; verify(pid: number): Promise<void> };
-  stage(dir: string, signal: AbortSignal): Promise<void>;
-  preflight?(dir: string, baseDir: string, signal: AbortSignal): Promise<{ ok: boolean }>;
-  request(base: string, message: Record<string, unknown>): Promise<unknown>;
-  probe(status: unknown, dir: string): Promise<void>;
-  now(): number;
-  pause: (ms: number) => Promise<void>;
-}
-let serviceManager: (
-  label: string,
-  repo: string,
-  env: NodeJS.ProcessEnv,
-) => Options["manager"] & { verifyLauncher(): Promise<void> };
-let deploy: (options: Options) => Promise<void>;
-let gcReleases: (options: {
-  root: string;
-  now: number;
-  listProcesses: () => Promise<string>;
-}) => Promise<{ releases: string[]; jobs: string[] }>;
-beforeAll(async () => {
-  // The coordinator runs as plain JavaScript in the pinned Node runtime.
-  // @ts-expect-error The operational script has no declarations.
-  const coordinator = (await import("../../../scripts/deploy-controller.mjs")) as {
-    deploy: typeof deploy;
-    gcReleases: typeof gcReleases;
-    serviceManager: typeof serviceManager;
-  };
-  deploy = coordinator.deploy;
-  gcReleases = coordinator.gcReleases;
-  serviceManager = coordinator.serviceManager;
-});
-const files = [
+type Manager = Record<"stop" | "start" | "restart", () => Promise<unknown>> & {
+  verifyLauncher(offline?: boolean): Promise<unknown>;
+  pid(): Promise<number | undefined>;
+  verify(pid: number, release?: string): Promise<void>;
+};
+type Request = (base: string, message: Record<string, unknown>) => Promise<unknown>;
+type Probe = (status: unknown, release: string) => void;
+type Preflight = (release: string) => { ok: boolean };
+const controller = script as {
+  deploy(options: object): Promise<void>;
+  serviceManager(label: string, repo: string, env: NodeJS.ProcessEnv): Manager;
+  gcReleases(options: {
+    root: string;
+    now: number;
+    listProcesses(): Promise<string>;
+  }): Promise<unknown>;
+};
+const legacyFiles = [
   "server.js",
   "history-worker.js",
-  "pi-panel-bridge.ts",
-  "pi-rate-limit.ts",
-  "pi-quota.ts",
-  "quota-schema.ts",
-  "acp-readiness.ts",
-  "quota/antigravity.ts",
-  "quota/kimi-coding.ts",
-  "quota/oauth.ts",
-  "quota/openai-codex.ts",
-  "quota/pi-adapters.ts",
-  "quota/pi-context.ts",
-  "quota/registry.ts",
   "webview/index.html",
   "webview/manifest.webmanifest",
 ];
+const candidateFiles = [...legacyFiles, "pi-extension.mjs"];
 let dir: string;
 beforeEach(() => {
-  dir = fs.realpathSync.native(fs.mkdtempSync(path.join(tmpdir(), "yaat-job-")));
+  dir = fs.realpathSync(testDirectory("yaat-job-"));
 });
-afterEach(() => {
-  fs.rmSync(dir, { recursive: true, force: true });
-  vi.unstubAllEnvs();
-});
+afterEach(() => vi.unstubAllEnvs());
+
+const layoutMarker = "instance-layout-v1";
+const pointers = ["current", "previous"];
+const gc = (root: string, processes = "") =>
+  controller.gcReleases({
+    root,
+    now: 86_401_001,
+    listProcesses: () => Promise.resolve(processes),
+  });
+function releaseGcFixture() {
+  const root = path.join(dir, "releases");
+  fs.mkdirSync(root, { mode: 0o700 });
+  function register(id: string, phase = "succeeded", fields = {}) {
+    const release = path.join(root, `gen-${id}`);
+    fs.mkdirSync(release);
+    const status = write(
+      path.join(root, "jobs", id, "status.json"),
+      JSON.stringify({ id, phase, ...fields }),
+    );
+    fs.utimesSync(status, 1, 1);
+    return release;
+  }
+  fs.mkdirSync(path.join(root, "jobs"), { mode: 0o700 });
+  return { root, register };
+}
 
 describe.skipIf(process.platform === "win32")("release garbage collection", () => {
-  it("keeps current, rollback, live processes and unfinished jobs", async () => {
-    const root = path.join(dir, "releases");
-    const jobs = path.join(root, "jobs");
-    fs.mkdirSync(jobs, { recursive: true, mode: 0o700 });
-    const now = Date.now();
-    const register = (id: string, phase: string, prior = false) => {
-      const job = path.join(jobs, id);
-      fs.mkdirSync(job);
-      const status = path.join(job, "status.json");
-      fs.writeFileSync(status, JSON.stringify({ id, phase }));
-      fs.utimesSync(status, 1, 1);
-      fs.mkdirSync(path.join(root, `gen-${id}`));
-      if (prior) fs.mkdirSync(path.join(root, `gen-${id}-prior`));
-    };
-    register("current", "succeeded");
-    register("previous", "succeeded");
-    register("live", "succeeded");
-    register("building", "building", true);
+  it("protects archived pointers, live processes and unfinished jobs", async () => {
+    const { root, register } = releaseGcFixture();
+    for (const name of pointers) {
+      register(name);
+      fs.symlinkSync(`gen-${name}`, path.join(root, `pre-layout-${name}`));
+    }
+    const live = register("live");
+    fs.mkdirSync(`${register("building", "building")}-prior`);
     register("queued", "queued");
-    register("failed", "failed", true);
-    fs.symlinkSync("gen-current", path.join(root, "current"));
-    fs.symlinkSync("gen-previous", path.join(root, "previous"));
+    fs.mkdirSync(`${register("failed", "failed")}-prior`);
     const alias = path.join(dir, "alias");
     fs.symlinkSync(root, alias);
-    const options = {
-      root: alias,
-      now,
-      listProcesses: () =>
-        Promise.resolve(`1337 /usr/bin/node ${path.join(root, "gen-live", "server.js")}\n`),
-    };
-    expect(await gcReleases(options)).toEqual({
+    expect(await gc(alias, `1337 node ${path.join(live, "server.js")}\n`)).toEqual({
       releases: ["gen-failed", "gen-failed-prior"],
       jobs: ["failed"],
     });
-    expect(fs.readlinkSync(path.join(root, "current"))).toBe("gen-current");
-    expect(fs.readlinkSync(path.join(root, "previous"))).toBe("gen-previous");
-    for (const id of ["current", "previous", "live", "building", "queued"]) {
-      expect(fs.lstatSync(path.join(root, `gen-${id}`)).isDirectory()).toBe(true);
-      expect(fs.lstatSync(path.join(jobs, id)).isDirectory()).toBe(true);
-    }
-    expect(fs.existsSync(path.join(root, "gen-building-prior"))).toBe(true);
-    expect(
-      await gcReleases({
-        ...options,
-        listProcesses: () => Promise.resolve("7 node unrelated.js\n"),
-      }),
-    ).toEqual({ releases: ["gen-live"], jobs: ["live"] });
-    expect(fs.existsSync(path.join(root, "gen-live"))).toBe(false);
-    expect(fs.existsSync(path.join(jobs, "live"))).toBe(false);
+    expect(fs.statSync(path.join(root, "gen-building-prior")).isDirectory()).toBe(true);
+    for (const name of pointers) fs.symlinkSync(`gen-${name}`, path.join(root, name));
+    expect(await gc(alias, "7 node unrelated.js\n")).toEqual({
+      releases: ["gen-live"],
+      jobs: ["live"],
+    });
   });
 
-  it("keeps a verified fallback when rollback leaves both pointers on the same generation", async () => {
-    const root = path.join(dir, "releases");
-    const jobs = path.join(root, "jobs");
-    fs.mkdirSync(jobs, { recursive: true, mode: 0o700 });
-    for (const [id, phase, mtime] of [
-      ["healthy", "succeeded", 1],
-      ["broken", "rolled_back", 2],
-    ] as const) {
-      const release = path.join(root, `gen-${id}`);
-      fs.mkdirSync(release);
-      fs.utimesSync(release, mtime, mtime);
-      fs.mkdirSync(path.join(jobs, id));
-      const status = path.join(jobs, id, "status.json");
-      fs.writeFileSync(
-        status,
-        JSON.stringify({ id, phase, candidate: `gen-${id}`, prior: "gen-current" }),
-      );
-      fs.utimesSync(status, mtime, mtime);
+  it.each(["offline success", "rollback"])("keeps a verified fallback after %s", (scenario) => {
+    const { root, register } = releaseGcFixture();
+    register("healthy", "succeeded", { candidate: "gen-healthy" });
+    if (scenario === "offline success") {
+      register("broken", "failed");
+      register("active", "succeeded", {
+        mode: "offline",
+        prior: "gen-broken",
+        candidate: "gen-active",
+      });
+    } else {
+      register("active");
+      register("broken", "rolled_back", { candidate: "gen-broken", prior: "gen-active" });
     }
-    fs.mkdirSync(path.join(root, "gen-current"));
-    for (const pointer of ["current", "previous"])
-      fs.symlinkSync("gen-current", path.join(root, pointer));
-    expect(
-      await gcReleases({
-        root,
-        now: Date.now(),
-        listProcesses: () => Promise.resolve("100 node unrelated.js\n"),
-      }),
-    ).toEqual({ releases: ["gen-broken"], jobs: ["broken"] });
-    expect(fs.existsSync(path.join(root, "gen-healthy"))).toBe(true);
+    for (const name of pointers) fs.symlinkSync("gen-active", path.join(root, name));
+    return expect(gc(root)).resolves.toEqual({ releases: ["gen-broken"], jobs: ["broken"] });
   });
 });
 
-it("re-publishes backend extensions when watch-only source files change or disappear", async () => {
+it("rebuilds the standalone Pi extension when a dependency changes", async () => {
   const repo = path.resolve(__dirname, "../../..");
   const service = path.join(dir, "service");
   const out = path.join(dir, "dist");
-  fs.mkdirSync(service);
-  fs.cpSync(path.join(repo, "service/src"), path.join(service, "src"), { recursive: true });
-  fs.cpSync(path.join(repo, "shared"), path.join(dir, "shared"), { recursive: true });
+  for (const source of ["service/src", "shared"])
+    fs.cpSync(path.join(repo, source), path.join(dir, source), { recursive: true });
   fs.symlinkSync(path.join(repo, "node_modules"), path.join(dir, "node_modules"), "dir");
   const child = spawn(process.execPath, [path.join(repo, "service/esbuild.mjs"), "--watch"], {
     cwd: service,
     env: { ...process.env, YAAT_BUILD_OUT_DIR: out },
-    stdio: "ignore",
+    // The native esbuild service inherits stderr and the fixture cwd. Keep
+    // its pipe open so `close` also waits for that service on Windows.
+    stdio: ["ignore", "ignore", "pipe"],
   });
+  child.stderr.resume();
   const closed = once(child, "close");
   try {
-    const bridge = "pi-panel-bridge.ts";
-    const extra = "quota/watch-only.ts";
-    const src = (name: string) => path.join(service, "src/session", name);
-    const dst = (name: string) => path.join(out, name);
-    const published = (name: string, marker: string) =>
-      vi.waitFor(
-        () => {
-          expect(fs.readFileSync(dst(name), "utf8")).toContain(marker);
-        },
-        { timeout: 5_000 },
-      );
-    await published(bridge, "function piPanelBridge");
-    fs.appendFileSync(src(bridge), "\n// test edit\n");
-    await published(bridge, "// test edit");
-    fs.writeFileSync(src(extra), "export const watched = true;\n");
-    await published(extra, "watched = true");
-    fs.unlinkSync(src(extra));
-    await vi.waitFor(() => expect(fs.existsSync(dst(extra))).toBe(false), { timeout: 5_000 });
+    const bundle = path.join(out, "pi-extension.mjs");
+    const original = "yaat-paired-prompt";
+    const changed = "watch-test-new-pair-marker";
+    await vi.waitFor(() => expect(read(bundle)).toContain(original), { timeout: 5_000 });
+    const dep = path.join(service, "src/session/pi-recovery.ts");
+    write(dep, read(dep).replaceAll(original, changed));
+    await vi.waitFor(() => expect(read(bundle)).toContain(changed), { timeout: 5_000 });
+    expect(read(bundle)).not.toContain(original);
   } finally {
     child.kill();
     await closed;
   }
 }, 20_000);
 
-function fixture() {
-  const root = path.join(dir, "releases");
+function fixture(offline = false) {
+  const root = path.join(dir, ".yaat", "releases");
   const job = path.join(root, "jobs/one");
-  fs.mkdirSync(job, { recursive: true });
-  fs.mkdirSync(path.join(root, "gen-old"));
+  fs.mkdirSync(job, { recursive: true, mode: 0o700 });
+  for (const file of offline ? [...candidateFiles, layoutMarker] : [layoutMarker])
+    write(path.join(root, "gen-old", file), "prior fixture");
   fs.symlinkSync("gen-old", path.join(root, "current"));
   const target = { port: 19991, label: "test", installedRepoDir: dir, baseDir: dir };
   let time = 1;
@@ -221,21 +162,29 @@ function fixture() {
     committed: false,
     leaseRemainingMs: 20_000,
   };
+  let running = true;
+  const start = () => {
+    state.pid++;
+    state.bootId = `boot-${state.pid}`;
+    state.releaseId = fs.readlinkSync(path.join(root, "current"));
+    state.sealed = state.committed = state.commitReady = false;
+    running = true;
+  };
   const manager = {
-    verify: vi.fn(() => Promise.resolve()),
-    restart: vi.fn(() => {
-      state.pid++;
-      state.bootId = `boot-${state.pid}`;
-      state.releaseId = fs.readlinkSync(path.join(root, "current"));
-      state.sealed = state.committed = state.commitReady = false;
-      return Promise.resolve();
+    verifyLauncher: vi.fn<Manager["verifyLauncher"]>(async () => {}),
+    pid: vi.fn(() => Promise.resolve(running ? state.pid : undefined)),
+    stop: vi.fn(() => {
+      running = false;
     }),
+    start: vi.fn(start),
+    verify: vi.fn((pid: number, _release?: string) => {
+      if (!running || pid !== state.pid) throw new Error("Service manager PID does not match");
+    }),
+    restart: vi.fn(start),
   };
   const stage = vi.fn((candidate: string) => {
-    fs.mkdirSync(path.join(candidate, "webview"));
-    fs.mkdirSync(path.join(candidate, "quota"));
-    for (const file of files) fs.writeFileSync(path.join(candidate, file), "fixture");
-    return Promise.resolve();
+    for (const file of [...candidateFiles, layoutMarker])
+      write(path.join(candidate, file), "fixture");
   });
   const rpc = vi.fn((_base: string, msg: Record<string, unknown>) => {
     if (msg.cmd === "seal") {
@@ -244,355 +193,416 @@ function fixture() {
       state.deployId = String(msg.deployId);
     }
     if (msg.cmd === "unseal") state.sealed = false;
-    return Promise.resolve({ ...state, blockers: { ...state.blockers } });
+    return Promise.resolve({ ...state });
   });
-  const options: Options = {
+  const options = {
     root,
     job,
     id: "one",
     target,
     manager,
-    stage,
-    preflight: () => Promise.resolve({ ok: true }),
-    request: rpc,
-    probe: () => Promise.resolve(),
+    stage: stage as (candidate: string) => void,
+    offline,
+    preflight: (() => ({ ok: true })) as Preflight | undefined,
+    request: rpc as Request,
+    probe: vi.fn<Probe>(),
     now: () => time,
-    pause: (ms) => {
+    pause: (ms: number) => {
       time += ms;
-      return Promise.resolve();
     },
     timeoutMs: 1000,
   };
   return {
     root,
-    job,
     manager,
     stage,
+    probe: options.probe,
     state,
     rpc,
     options,
-    current: () => fs.readlinkSync(path.join(root, "current")),
+    afterStage: (change: (candidate: string) => void) => {
+      options.stage = (candidate: string) => {
+        stage(candidate);
+        change(candidate);
+      };
+    },
+    deploy: () => controller.deploy(options),
+    current: () =>
+      fs.lstatSync(path.join(root, "current"), { throwIfNoEntry: false })
+        ? fs.readlinkSync(path.join(root, "current"))
+        : null,
+    hasTransaction: () => fs.existsSync(path.join(root, "transaction.json")),
+    transaction: () => JSON.parse(read(path.join(root, "transaction.json"))) as unknown,
+    previous: () => fs.readlinkSync(path.join(root, "previous")),
+    cancel: () => fs.writeFileSync(path.join(job, "decision"), "cancel\n", { flag: "wx" }),
+    onlyStatusRequests: () => rpc.mock.calls.every(([, request]) => request.cmd === "status"),
     status: () =>
-      JSON.parse(fs.readFileSync(path.join(job, "status.json"), "utf8")) as {
+      JSON.parse(read(path.join(job, "status.json"))) as {
         phase: string;
         preflight?: { issues: RuntimeReport["issues"] };
       },
   };
 }
 
-function contents(dir: string): unknown {
-  return Object.fromEntries(
-    fs.readdirSync(dir, { withFileTypes: true }).map((entry) => {
-      const file = path.join(dir, entry.name);
-      const data = entry.isDirectory()
-        ? contents(file)
-        : entry.isSymbolicLink()
-          ? fs.readlinkSync(file)
-          : fs.readFileSync(file).toString("base64");
-      const { mode, mtimeMs } = fs.lstatSync(file);
-      return [entry.name, { data, mode, mtimeMs }];
-    }),
-  );
+function expectNoSwitch(f: ReturnType<typeof fixture>, before: string | null = "gen-old") {
+  expect(f.current()).toBe(before);
+  const actions = [f.manager.restart, f.manager.stop, f.manager.start];
+  expect(actions.flatMap((action) => action.mock.calls)).toEqual([]);
 }
 
-describe("deferred cutover", () => {
-  it.each(["conflicting ACP credentials", "incompatible startup config"])(
-    "records %s from the real candidate before cutover without writing to live or host data",
-    async (scenario) => {
-      const f = fixture();
-      const baseDir = path.join(dir, "live");
-      f.options.target.baseDir = f.state.baseDir = baseDir;
-      const home = path.join(dir, "host");
-      vi.stubEnv("HOME", home);
-      vi.stubEnv("USERPROFILE", home);
-      const sourceAgentDir = path.join(home, ".pi", "agent");
-      const extension = path.join(
-        sourceAgentDir,
-        "npm/node_modules/pi-antigravity-acp-provider/extensions/index.ts",
-      );
-      fs.mkdirSync(path.dirname(extension), { recursive: true });
-      fs.writeFileSync(extension, 'throw new Error("Must not load an extension in preflight");');
-      fs.writeFileSync(
-        path.join(sourceAgentDir, "settings.json"),
-        '{"packages":["npm:pi-antigravity-acp-provider"]}',
-      );
-      fs.writeFileSync(
-        path.join(sourceAgentDir, "auth.json"),
-        '{"other":{"type":"api_key","key":"synthetic-other-provider"}}',
-      );
-      const store = "antigravity-acp-provider/gemini/antigravity-acp";
-      for (const [agentDir, token] of [
-        [sourceAgentDir, "synthetic-host-secret"],
-        [path.join(baseDir, "pi-agent-home"), "synthetic-managed-secret"],
-      ]) {
-        const folder = path.join(agentDir, store);
-        fs.mkdirSync(folder, { recursive: true });
-        fs.writeFileSync(
-          path.join(folder, "acp_token.json"),
-          JSON.stringify({ refresh_token: token }),
-        );
-      }
-      const blocked = scenario === "incompatible startup config";
-      fs.writeFileSync(
-        path.join(baseDir, "config.toml"),
-        blocked ? "[pi.acp]\npermissions = 42" : "[pi]\n",
-      );
-      const liveBefore = contents(baseDir);
-      const hostBefore = contents(home);
-      delete f.options.preflight;
-      f.options.stage = async (candidate) => {
-        await f.stage(candidate);
-        buildSync({
-          entryPoints: [path.resolve(__dirname, "../../src/index.ts")],
-          platform: "node",
-          bundle: true,
-          outfile: path.join(candidate, "server.js"),
-        });
-      };
-      f.state.blockers.workspaces = 1;
-      const pause = f.options.pause;
-      f.options.pause = (ms) => {
-        expect(f.status().phase).toBe("waiting");
-        fs.writeFileSync(path.join(f.job, "decision"), "cancel\n", { flag: "wx" });
-        return pause(ms);
-      };
-      if (blocked) await expect(deploy(f.options)).rejects.toThrow("startup blocker");
-      else await deploy(f.options);
-      const status = f.status();
-      expect(status).toMatchObject({
-        phase: blocked ? "failed" : "cancelled",
-        preflight: {
-          ok: !blocked,
-          startup: { value: blocked ? "blocked" : "offline checks passed" },
-          acpRemoteAuth: { value: "unverified offline" },
-        },
-      });
-      const issue = status.preflight?.issues.find(
-        ({ code }) => code === (blocked ? "CONFIG_INVALID" : "acp_auth_conflict"),
-      );
-      expect(issue?.value).toContain(blocked ? "pi.acp.permissions" : "directories are separate");
-      if (!blocked) expect(issue?.nextStep).toContain("move the managed gemini directory");
-      expect(JSON.stringify(status)).not.toContain("synthetic-");
-      expect(contents(baseDir)).toEqual(liveBefore);
-      expect(contents(home)).toEqual(hostBefore);
-      expect(f.current()).toBe("gen-old");
-      expect(f.manager.restart).not.toHaveBeenCalled();
-      expect(f.rpc.mock.calls.every(([, request]) => request.cmd === "status")).toBe(true);
-    },
-  );
-  it("denies writes by the candidate process and fails closed without a preflight report", async () => {
-    const f = fixture();
-    const sentinel = path.join(dir, "live-state.json");
-    fs.writeFileSync(sentinel, "original");
-    delete f.options.preflight;
-    f.options.stage = async (candidate) => {
-      await f.stage(candidate);
-      fs.writeFileSync(
-        path.join(candidate, "server.js"),
-        `require('node:fs').writeFileSync(${JSON.stringify(sentinel)}, 'changed')`,
-      );
+function legacyDist(f: ReturnType<typeof fixture>) {
+  fs.unlinkSync(path.join(f.root, "current"));
+  f.state.releaseId = "legacy";
+  const legacy = path.join(f.options.target.installedRepoDir, "dist");
+  for (const file of legacyFiles) write(path.join(legacy, file), "legacy fixture");
+  write(path.join(legacy, layoutMarker), "");
+  return legacy;
+}
+
+const socketError = (code: string) => Object.assign(new Error(`deploy.sock: ${code}`), { code });
+
+describe.skipIf(process.platform === "win32")("offline cutover", () => {
+  it.each(["sealed", "missing", "incomplete"])("bypasses %s old admission", async (admission) => {
+    const f = fixture(true);
+    const legacy = admission === "missing";
+    const prior = legacy ? "gen-one-prior" : "gen-old";
+    if (legacy) legacyDist(f);
+    const { pid, bootId } = f.state;
+    Object.assign(f.state, { sealed: true, blockers: { workspaces: 1 } });
+    f.options.request = async (base, msg) => {
+      if (f.state.pid !== pid || admission === "sealed") return f.rpc(base, msg);
+      if (legacy) throw socketError("ENOENT");
+      return {};
     };
-    await expect(deploy(f.options)).rejects.toThrow("did not return a valid report");
-    expect(fs.readFileSync(sentinel, "utf8")).toBe("original");
-    expect(f.current()).toBe("gen-old");
+    const preflight = vi.fn(() => ({ ok: true }));
+    f.options.preflight = preflight;
+    const stop = f.manager.stop.getMockImplementation()!;
+    f.manager.stop.mockImplementation(() => {
+      const before = admission === "sealed" ? { pid, bootId } : { pid };
+      expect(f.transaction()).toMatchObject({ id: "one", candidate: "gen-one", prior, before });
+      expect(preflight).toHaveBeenCalledOnce();
+      expect(f.current()).toBe(legacy ? null : "gen-old");
+      return stop();
+    });
+    await f.deploy();
+    expect(f.status()).toMatchObject({ phase: "succeeded", candidate: "gen-one", prior });
+    expect([f.current(), f.previous()]).toEqual(["gen-one", prior]);
+    if (legacy) expect(read(path.join(f.root, prior, "server.js"))).toBe("legacy fixture");
+    expect(f.manager.stop).toHaveBeenCalledBefore(f.manager.start);
     expect(f.manager.restart).not.toHaveBeenCalled();
+    expect(f.manager.verify).toHaveBeenCalledWith(f.state.pid);
+    expect(f.probe).toHaveBeenCalledOnce();
+    expect(f.hasTransaction()).toBe(false);
+    expect(f.onlyStatusRequests()).toBe(true);
   });
 
-  it("rejects a staged build missing a nested quota artifact before sealing", async () => {
-    const f = fixture();
-    f.options.stage = async (candidate) => {
-      await f.stage(candidate);
-      fs.unlinkSync(path.join(candidate, "quota/oauth.ts"));
-    };
-    await expect(deploy(f.options)).rejects.toThrow("Missing release artifact: quota/oauth.ts");
-    expect(f.current()).toBe("gen-old");
-    expect(f.manager.restart).not.toHaveBeenCalled();
-    expect(f.rpc.mock.calls.every(([, request]) => request.cmd === "status")).toBe(true);
+  it.each([
+    ["launcher", "launcher mismatch"],
+    ["preflight", "startup blocker"],
+    ["staged", "instance layout build marker"],
+    ["legacy", "Missing release artifact: history-worker.js"],
+    ["identity", "identity mismatch"],
+    ["pid", "PID does not match"],
+  ])("does not touch the service or pointers if %s fails", async (stage, diagnostic) => {
+    const f = fixture(true);
+    if (stage === "launcher") f.manager.verifyLauncher.mockRejectedValue(new Error(diagnostic));
+    if (stage === "preflight") f.options.preflight = () => ({ ok: false });
+    if (stage === "staged") fs.unlinkSync(path.join(f.root, "gen-old", layoutMarker));
+    if (stage === "legacy") fs.unlinkSync(path.join(legacyDist(f), "history-worker.js"));
+    if (stage === "identity") f.state.label = "wrong";
+    if (stage === "pid") f.manager.pid.mockResolvedValue(1234);
+    await expect(f.deploy()).rejects.toThrow(diagnostic);
+    expect(f.status().phase).toBe("failed");
+    if (stage === "preflight") expect(f.status()).toMatchObject({ preflight: { ok: false } });
+    if (stage === "launcher") expect(f.stage).not.toHaveBeenCalled();
+    expectNoSwitch(f, stage === "legacy" ? null : "gen-old");
+    expect(fs.existsSync(path.join(f.root, "previous"))).toBe(false);
+    expect(f.hasTransaction()).toBe(false);
+    expect(f.onlyStatusRequests()).toBe(true);
   });
-  it("can stage over legacy dist without requiring new quota artifacts in its rollback snapshot", async () => {
-    const f = fixture();
-    fs.unlinkSync(path.join(f.root, "current"));
-    f.state.releaseId = "legacy";
-    const legacy = path.join(f.options.target.installedRepoDir, "dist");
-    for (const file of [
-      "server.js",
-      "history-worker.js",
-      "webview/index.html",
-      "webview/manifest.webmanifest",
-    ]) {
-      const target = path.join(legacy, file);
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.writeFileSync(target, "legacy fixture");
-    }
-    await deploy(f.options);
-    expect(f.status().phase).toBe("succeeded");
-    expect(f.current()).toBe("gen-one");
-    expect(fs.readlinkSync(path.join(f.root, "previous"))).toBe("gen-one-prior");
-    expect(fs.readFileSync(path.join(f.root, "gen-one-prior/server.js"), "utf8")).toBe(
-      "legacy fixture",
+
+  function rollbackFixture(legacy = false) {
+    const f = fixture(true);
+    if (legacy) legacyDist(f);
+    const prior = legacy ? "gen-one-prior" : "gen-old";
+    const priorDir = path.join(f.root, prior);
+    f.probe.mockImplementation((_status, release) => {
+      if (release !== priorDir) throw new Error("bad candidate assets");
+    });
+    const start = f.manager.start.getMockImplementation()!;
+    const started: Array<string | null> = [];
+    f.manager.start.mockImplementation(() => {
+      expect(f.hasTransaction()).toBe(true);
+      started.push(f.current());
+      return start();
+    });
+    return { ...f, prior, priorDir, started };
+  }
+
+  it.each(["ENOENT", "ECONNREFUSED"])("verifies socketless rollback after %s", async (code) => {
+    const f = rollbackFixture();
+    f.options.request = (base, msg) =>
+      f.started.length === 2 ? Promise.reject(socketError(code)) : f.rpc(base, msg);
+    await f.deploy();
+    expect(f.status()).toMatchObject({ phase: "rolled_back", error: "bad candidate assets" });
+    expect([f.current(), f.previous()]).toEqual([f.prior, f.prior]);
+    expect(f.started).toEqual(["gen-one", f.prior]);
+    expect(f.manager.stop).toHaveBeenCalledTimes(2);
+    expect(f.manager.restart).not.toHaveBeenCalled();
+    expect(f.manager.verify).toHaveBeenLastCalledWith(f.state.pid, f.priorDir);
+    expect(f.probe).toHaveBeenLastCalledWith(
+      expect.objectContaining({ port: f.state.port }),
+      f.priorDir,
     );
+    expect(f.hasTransaction()).toBe(false);
+    expect(f.onlyStatusRequests()).toBe(true);
   });
 
-  it.each(["timed_out", "cancelled"])(
-    "changes no live pointers or service on %s",
-    async (phase) => {
-      const f = fixture();
-      f.state.blockers.workspaces = 1; // The turn that scheduled the deploy has not ended.
-      const pause = f.options.pause;
-      if (phase === "cancelled")
-        f.options.pause = (ms) => {
-          fs.writeFileSync(path.join(f.job, "decision"), "cancel\n", { flag: "wx" });
-          return pause(ms);
-        };
-      await deploy(f.options);
-      expect(f.status().phase).toBe(phase);
-      expect(f.current()).toBe("gen-old");
-      expect(fs.existsSync(path.join(f.root, "previous"))).toBe(false);
-      expect(fs.existsSync(path.join(f.root, "transaction.json"))).toBe(false);
-      expect(f.manager.restart).not.toHaveBeenCalled();
-      expect(f.rpc.mock.calls.every(([, request]) => request.cmd === "status")).toBe(true);
-    },
-  );
+  const candidateFaults = ["pid", "bootId", "missing socket"] as const;
+  it.each(candidateFaults)("rejects the candidate's %s", async (fault) => {
+    const f = fixture(true);
+    const old = { ...f.state };
+    f.options.request = async (base, msg) => {
+      const status = await f.rpc(base, msg);
+      if (status.releaseId !== "gen-one") return status;
+      if (fault === "missing socket") throw socketError("ENOENT");
+      return { ...status, [fault]: old[fault] };
+    };
+    const error =
+      fault === "missing socket" ? "deploy.sock: ENOENT" : "Server has not changed boot";
+    await f.deploy();
+    expect(f.status()).toMatchObject({ phase: "rolled_back", error });
+    expect(f.current()).toBe("gen-old");
+    expect(f.probe).toHaveBeenCalledOnce();
+    expect(f.probe.mock.calls[0][1]).toBe(path.join(f.root, "gen-old"));
+    expect(f.hasTransaction()).toBe(false);
+  });
 
-  it.each(["label", "port", "baseDir", "installedRepoDir", "releaseId"] as const)(
-    "fails closed for a wrong %s",
-    async (key) => {
-      const f = fixture();
-      Object.assign(f.state, { [key]: "wrong" });
-      await expect(deploy(f.options)).rejects.toThrow("identity mismatch");
-      expect(f.current()).toBe("gen-old");
-      expect(f.stage).not.toHaveBeenCalled();
-      expect(f.manager.restart).not.toHaveBeenCalled();
-    },
-  );
+  const rollbackFaults = [
+    "identity mismatch",
+    "EACCES",
+    "invalid socket permissions",
+    "manager PID mismatch",
+  ];
+  it.each(rollbackFaults)("requires manual recovery after %s on rollback", async (fault) => {
+    const f = rollbackFixture();
+    const badPid = fault === "manager PID mismatch";
+    if (badPid)
+      f.manager.pid.mockImplementation(() =>
+        Promise.resolve(f.started.length === 2 ? 1234 : f.state.pid),
+      );
+    f.options.request = async (base, msg) => {
+      const status = await f.rpc(base, msg);
+      if (f.started.length !== 2) return status;
+      if (fault === "identity mismatch") return { ...status, label: "other-service" };
+      if (fault === "invalid socket permissions") throw new Error(fault);
+      throw socketError(badPid ? "ENOENT" : fault);
+    };
+    await expect(f.deploy()).rejects.toThrow(badPid ? "PID does not match" : fault);
+    expect(f.status()).toMatchObject({ phase: "failed", recoveryRequired: true });
+    expect(f.hasTransaction()).toBe(true);
+    expect(f.current()).toBe(f.prior);
+    expect(f.started).toEqual(["gen-one", f.prior]);
+    expect(f.probe.mock.calls.map(([, release]) => path.basename(release))).not.toContain(f.prior);
+    expect(f.onlyStatusRequests()).toBe(true);
+  });
 
-  it("fails closed if the server is replaced while waiting", async () => {
+  it("keeps the legacy rollback job through garbage collection", async () => {
+    const f = rollbackFixture(true);
+    await f.deploy();
+    expect(f.status().phase).toBe("rolled_back");
+    const status = path.join(f.options.job, "status.json");
+    fs.utimesSync(status, 1, 1);
+    expect(await gc(f.root)).toEqual({ releases: ["gen-one"], jobs: [] });
+    expect(read(path.join(f.priorDir, "server.js"))).toBe("legacy fixture");
+  });
+});
+
+describe("cutover safety", () => {
+  const preflights = ["ACP conflict", "bad config"];
+  it.each(preflights)("preflights %s without writes", async (fault) => {
+    const f = fixture(true);
+    const base = path.join(dir, "instance");
+    const home = path.join(dir, "home");
+    f.options.target.baseDir = f.state.baseDir = base;
+    for (const key of ["HOME", "USERPROFILE"]) vi.stubEnv(key, home);
+    const pi = path.join(home, ".pi/agent");
+    const pkg = "pi-antigravity-acp-provider";
+    write(
+      path.join(pi, `npm/node_modules/${pkg}/extensions/index.ts`),
+      'throw Error("Loaded Pi extension");',
+    );
+    write(path.join(pi, "settings.json"), JSON.stringify({ packages: [`npm:${pkg}`] }));
+    const store = "antigravity-acp-provider/gemini/antigravity-acp/acp_token.json";
+    write(path.join(pi, store), '{"refresh_token":"synthetic-host"}');
+    write(path.join(base, "state/pi-home", store), '{"refresh_token":"synthetic-managed"}');
+    const blocked = fault === "bad config";
+    write(path.join(base, "config.toml"), blocked ? "[pi.acp]\npermissions = 42" : "[pi]");
+    const snapshot = () => [base, home].map((root) => inventory(root, "preflight"));
+    const before = snapshot();
+    f.options.preflight = undefined;
+    f.afterStage((release) =>
+      buildSync({
+        entryPoints: [path.resolve(__dirname, "../../src/index.ts")],
+        platform: "node",
+        bundle: true,
+        outfile: path.join(release, "server.js"),
+      }),
+    );
+    f.options.request = () => {
+      f.cancel();
+      return Promise.resolve({});
+    };
+    if (blocked) await expect(f.deploy()).rejects.toThrow("startup blocker");
+    else await f.deploy();
+    const status = f.status();
+    expect(status.phase).toBe(blocked ? "failed" : "cancelled");
+    expect(status.preflight).toMatchObject({
+      ok: !blocked,
+      acpRemoteAuth: { value: "unverified offline" },
+    });
+    const code = blocked ? "CONFIG_INVALID" : "acp_auth_conflict";
+    expect(status.preflight?.issues.map((issue) => issue.code)).toContain(code);
+    expect(JSON.stringify(status)).not.toContain("synthetic-");
+    expect(snapshot()).toEqual(before);
+    expectNoSwitch(f);
+  });
+
+  it("fails closed if candidate preflight attempts a disk write", async () => {
+    const f = fixture();
+    const sentinel = write(path.join(dir, "live.json"), "original");
+    f.options.preflight = undefined;
+    const code = `require('node:fs').writeFileSync(${JSON.stringify(sentinel)}, 'changed')`;
+    f.afterStage((candidate) => write(path.join(candidate, "server.js"), code));
+    await expect(f.deploy()).rejects.toThrow("did not return a valid report");
+    expect(read(sentinel)).toBe("original");
+    expectNoSwitch(f);
+  });
+
+  it.each([
+    ["active", layoutMarker, "instance layout build marker"],
+    ["candidate", layoutMarker, "instance layout build marker"],
+    ["candidate", "pi-extension.mjs", "Missing release artifact"],
+  ])("rejects %s without %s before sealing", async (release, file, error) => {
+    const f = fixture();
+    if (release === "active") fs.unlinkSync(path.join(f.root, "gen-old", file));
+    else f.afterStage((candidate) => fs.unlinkSync(path.join(candidate, file)));
+    await expect(f.deploy()).rejects.toThrow(error);
+    expectNoSwitch(f);
+    expect(f.onlyStatusRequests()).toBe(true);
+  });
+  it.each(["timed_out", "cancelled"])("does not switch on %s", async (phase) => {
     const f = fixture();
     f.state.blockers.workspaces = 1;
-    f.options.pause = () => {
-      f.state.bootId = "boot-replaced";
-      return Promise.resolve();
-    };
-    await expect(deploy(f.options)).rejects.toThrow("identity mismatch");
-    expect(f.current()).toBe("gen-old");
-    expect(f.manager.restart).not.toHaveBeenCalled();
+    if (phase === "cancelled") f.options.pause = () => f.cancel();
+    await f.deploy();
+    expect(f.status().phase).toBe(phase);
+    expectNoSwitch(f);
+    expect(fs.existsSync(path.join(f.root, "previous"))).toBe(false);
+    expect(f.hasTransaction()).toBe(false);
+    expect(f.onlyStatusRequests()).toBe(true);
   });
 
-  it.each([true, false])(
-    "recovers a lost commit reply when unseal is verified (%s)",
-    async (canUnseal) => {
-      const f = fixture();
-      f.options.request = async (base, msg) => {
-        if (msg.cmd === "unseal" && !canUnseal) throw new Error("unseal timed out");
-        const reply = await f.rpc(base, msg);
-        if (msg.commit === true) throw new Error("commit reply timed out");
-        return reply;
-      };
-      await expect(deploy(f.options)).rejects.toThrow("commit reply timed out");
-      expect(f.status()).toMatchObject({ phase: "failed", recoveryRequired: !canUnseal });
-      expect(fs.existsSync(path.join(f.root, "transaction.json"))).toBe(!canUnseal);
-      expect(f.state.sealed).toBe(!canUnseal);
-      expect(f.current()).toBe("gen-old");
-      expect(f.manager.restart).not.toHaveBeenCalled();
-    },
-  );
-
-  it("reports recovery required rather than a clean timeout if commit crossed the deadline and unseal failed", async () => {
+  it.each(["label", "bootId"] as const)("fails closed on changed %s", async (key) => {
     const f = fixture();
+    if (key === "bootId") {
+      f.state.blockers.workspaces = 1;
+      f.options.pause = () => {
+        f.state.bootId = "wrong";
+      };
+    } else f.state.label = "wrong";
+    await expect(f.deploy()).rejects.toThrow("identity mismatch");
+    expectNoSwitch(f);
+    if (key === "label") expect(f.stage).not.toHaveBeenCalled();
+  });
+
+  const handoffs = ["lost reply", "lost reply and seal", "late reply and seal"];
+  it.each(handoffs)("keeps the journal only for unverified handoff (%s)", async (scenario) => {
+    const f = fixture();
+    const sealed = scenario.endsWith("seal");
+    const late = scenario.startsWith("late");
+    const error = "unseal timed out";
     f.options.request = async (base, msg) => {
-      if (msg.cmd === "unseal") throw new Error("unseal timed out");
+      if (msg.cmd === "unseal" && sealed) throw new Error(error);
       const reply = await f.rpc(base, msg);
-      if (msg.commit === true) await f.options.pause(2000);
+      if (msg.commit === true) {
+        if (!late) throw new Error("commit reply timed out");
+        f.options.pause(2000);
+      }
       return reply;
     };
-    await expect(deploy(f.options)).rejects.toThrow("unseal timed out");
-    expect(f.status()).toMatchObject({ phase: "failed", recoveryRequired: true });
-    expect(fs.existsSync(path.join(f.root, "transaction.json"))).toBe(true);
-    expect(f.manager.restart).not.toHaveBeenCalled();
+    await expect(f.deploy()).rejects.toThrow(late ? error : "commit reply timed out");
+    expect(f.status()).toMatchObject({ phase: "failed", recoveryRequired: sealed });
+    expect(f.hasTransaction()).toBe(sealed);
+    expect(f.state.sealed).toBe(sealed);
+    expectNoSwitch(f);
   });
 
-  it.skipIf(process.platform === "win32").each(["succeeded", "rolled_back"])(
-    "checks the boot and release and leaves a %s job",
-    async (outcome) => {
-      const f = fixture();
-      f.options.probe = (_status, release) => {
-        expect(fs.existsSync(path.join(f.root, "transaction.json"))).toBe(true);
-        if (outcome === "rolled_back" && path.basename(release) === "gen-one")
-          return Promise.reject(new Error("bad static assets"));
-        return Promise.resolve();
-      };
-      await deploy(f.options);
-      expect(f.status().phase).toBe(outcome);
-      expect(f.current()).toBe(outcome === "succeeded" ? "gen-one" : "gen-old");
-      expect(fs.readlinkSync(path.join(f.root, "previous"))).toBe("gen-old");
-      expect(f.manager.restart).toHaveBeenCalledTimes(outcome === "succeeded" ? 1 : 2);
-      expect(fs.existsSync(path.join(f.root, "transaction.json"))).toBe(false);
-    },
-  );
+  const unix = it.skipIf(process.platform === "win32");
+  unix("restarts the prior generation after bad assets", async () => {
+    const f = fixture();
+    f.probe.mockImplementation((_status, release) => {
+      expect(f.hasTransaction()).toBe(true);
+      if (path.basename(release) === "gen-one") throw new Error("bad static assets");
+    });
+    await f.deploy();
+    expect(f.status().phase).toBe("rolled_back");
+    expect([f.current(), f.previous()]).toEqual(["gen-old", "gen-old"]);
+    expect(f.manager.restart).toHaveBeenCalledTimes(2);
+    expect(f.hasTransaction()).toBe(false);
+  });
 
-  it.skipIf(process.platform === "win32")(
-    "checks the launchd job's exact launcher and PID before targeting a restart",
-    async () => {
-      const bin = path.join(dir, "launchctl");
-      const output = path.join(dir, "print");
-      fs.writeFileSync(
-        bin,
-        `#!/bin/bash\n[ "$*" = 'print gui/17/test' ] && exec cat '${output}'\n[ "$*" = 'kickstart -k gui/17/test' ]`,
-        { mode: 0o700 },
-      );
-      const manager = serviceManager("test", dir, {
-        YAAT_SERVICE_OS: "Darwin",
-        YAAT_LAUNCHCTL_BIN: bin,
-        YAAT_UID: "17",
-      });
-      await expect(manager.verifyLauncher()).rejects.toThrow();
-      const launcher = `${dir}/scripts/start-server.sh`;
-      const printed = (program: string, args = "") =>
-        fs.writeFileSync(output, `gui/17/test = {\n\tprogram = ${program}\n${args}\tpid = 52\n}\n`);
-      printed(launcher);
-      await manager.verify(52);
-      const args = `\targuments = {\n\t\t/bin/bash\n\t\t${launcher}\n\t}\n`;
-      printed("/bin/bash", args);
-      await manager.verify(52);
-      await expect(manager.verify(5)).rejects.toThrow("PID");
-      printed("/bin/bash", args.replace(launcher, `-c\n\t\t${launcher}`));
-      await expect(manager.verifyLauncher()).rejects.toThrow("launcher");
-      printed("/wrong/bash", args);
-      await expect(manager.verifyLauncher()).rejects.toThrow("launcher");
-      await manager.restart();
-    },
-  );
+  function launchd(body: string) {
+    return controller.serviceManager("test", dir, {
+      YAAT_SERVICE_OS: "Darwin",
+      YAAT_PLIST_DIR: dir,
+      YAAT_UID: "17",
+      YAAT_LAUNCHCTL_BIN: executable(dir, "launchctl", body),
+    });
+  }
 
-  it.skipIf(process.platform === "win32")(
-    "rejects a concurrent controller at the repository lock",
-    () => {
-      const scripts = path.resolve(__dirname, "../../../scripts");
-      const installed = path.join(dir, "scripts");
-      fs.cpSync(scripts, installed, { recursive: true });
-      const controller = path.join(installed, "deploy-controller.mjs");
-      const prepared = spawnSync(process.execPath, [controller, "prepare", dir, "two"], {
-        encoding: "utf8",
-      });
-      expect(prepared.stderr).toBe("");
-      expect(prepared.status).toBe(0);
-      const result = spawnSync(
-        "bash",
-        [
-          "-c",
-          'REPO_DIR=$1; source "$1/scripts/deploy-lock.sh"; deploy_lock || exit 9; "$1/scripts/deploy-deferred.sh" --when-idle --timeout 1 --job two; result=$?; exit "$result"',
-          "bash",
-          dir,
-        ],
-        {
-          env: { ...process.env, AGENT_TEAM_BASE_DIR: dir, YAAT_NODE_BIN: process.execPath },
-          encoding: "utf8",
-          timeout: 5000,
-        },
-      );
-      expect(result.status, result.stderr).toBe(1);
-      expect(
-        fs.readFileSync(path.join(dir, ".agent-team/releases/jobs/two/status.json"), "utf8"),
-      ).toContain("lock-failed");
-    },
-  );
+  unix("validates launchd's launcher and PID", async () => {
+    const output = path.join(dir, "print");
+    const manager = launchd(
+      `if [[ "$*" = 'print gui/17/test' ]]; then cat ${shellQuote(output)}; else [[ "$*" = 'kickstart -k gui/17/test' ]]; fi`,
+    );
+    await expect(manager.verifyLauncher()).rejects.toThrow();
+    const launcher = path.join(dir, "scripts/start-server.sh");
+    const printed = (program: string, args = "") =>
+      write(output, `gui/17/test = {\n\tprogram = ${program}\n${args}\tpid = 52\n}\n`);
+    const args = `\targuments = {\n\t\t/bin/bash\n\t\t${launcher}\n\t}\n`;
+    for (const [program, argumentsBlock] of [
+      [launcher, ""],
+      ["/bin/bash", args],
+    ]) {
+      printed(program, argumentsBlock);
+      await manager.verify(52);
+    }
+    await expect(manager.verify(5)).rejects.toThrow("PID");
+    for (const [program, argument] of [
+      ["/bin/bash", args.replace(launcher, `-c\n\t\t${launcher}`)],
+      ["/wrong/bash", args],
+    ]) {
+      printed(program, argument);
+      await expect(manager.verifyLauncher()).rejects.toThrow("launcher");
+    }
+    await manager.restart();
+  });
+
+  it.skipIf(process.platform !== "darwin")("validates unloaded launchd plist", async () => {
+    const manager =
+      launchd(`if [[ $1 == print ]]; then echo 'Could not find service "test"' >&2; exit 113; fi
+printf '%s\\n' "$@" >> ${shellQuote(path.join(dir, "calls"))}`);
+    const plist = path.join(dir, "test.plist");
+    const register = (launcher: string) =>
+      write(plist, JSON.stringify({ Label: "test", ProgramArguments: ["/bin/bash", launcher] }));
+    register("/wrong/scripts/start-server.sh");
+    await expect(manager.verifyLauncher(true)).rejects.toThrow("plist launcher");
+    register(path.join(dir, "scripts/start-server.sh"));
+    await manager.verifyLauncher(true);
+    await manager.stop();
+    expect(await manager.pid()).toBeUndefined();
+    await manager.start();
+    expect(read(path.join(dir, "calls"))).toBe(`bootstrap\ngui/17\n${plist}\n`);
+  });
 });

@@ -17,12 +17,9 @@ test(
         watch: false,
       });
       onTestFinished(() => runner.close());
-      expect(Number(runner.config.browser.api.port)).toBe(0);
-      // Vitest's watch-mode hook starts the browser listener without launching Chromium.
-      const browserRunner = runner as typeof runner & { _initBrowserServers?: () => Promise<void> };
-      assert(typeof browserRunner._initBrowserServers === "function");
-      await browserRunner._initBrowserServers();
-      const vite = runner.projects[0]?.browser?.vite;
+      expect(runner.config.api.port).toBe(0);
+      // Explicit test.api binds at startup without running the browser tests.
+      const vite = runner.projects[0]?.vite;
       assert(vite?.resolvedUrls?.local[0]);
       const url = new URL(vite.resolvedUrls.local[0]);
       expect(url.hostname).toBe("127.0.0.1");
@@ -32,7 +29,7 @@ test(
       return port;
     }
 
-    const first = await startBrowserServer();
-    expect(await startBrowserServer()).not.toBe(first);
+    const [first, second] = await Promise.all([startBrowserServer(), startBrowserServer()]);
+    expect(second).not.toBe(first);
   },
 );

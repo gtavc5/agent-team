@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import * as http from "http";
 import type { AddressInfo } from "net";
 import * as fs from "fs";
@@ -8,6 +9,10 @@ import { WebSocketServer, WebSocket } from "ws";
 import {
   Workspace,
   WorkspaceCallbacks,
+  isRestorableQueuedMessage,
+  type AgentRuntimeInfo,
+  type Message,
+  type MessageQuote,
   type ProjectLink,
   type WorkspaceInfo,
 } from "../workspace/workspace";
@@ -39,9 +44,9 @@ import {
 import { CommandInfo, type Backend, type PiAvailableModel } from "../session/types";
 import { HostRegistry, LocalHost } from "../session/host";
 import { codexProcessEnv, probeCodexAuth, type CodexAuthState } from "../session/codex";
-import { completeDirs, resolveWorkspacePath } from "../repo/dirs";
+import { completeDirs, ensureProjectDir, resolveWorkspacePath } from "../repo/dirs";
 import { GitScanner } from "../repo/scanner";
-import { HistoryService, sidebarHits, type SearchHit } from "../workspace/history-service";
+import { HistoryService, sidebarHits } from "../workspace/history-service";
 import {
   summarizeMessages,
   toWireEvent,
@@ -60,24 +65,28 @@ import {
   probePiCatalog,
   type ModelDiscoverySnapshot,
 } from "./model-discovery";
+import { PushCues } from "../push/cues";
+import { PushStore } from "../push/store";
 import { HttpHandler } from "./http";
+import {
+  assertCurrentLayout,
+  assertDeploySocketPath,
+  yaatLayout,
+  ensurePrivateDir,
+  initializePrivateStorage,
+  PRIVATE_FILE_MODE,
+} from "../storage/layout";
 import { DeployControl, DEPLOY_RETRY, type DeployTarget } from "./deploy-control";
 import { QuotaMonitor, type QuotaRefreshOptions } from "./quota";
-import { inspectAcpRuntime, ACP_PREPARE_STEP } from "../session/acp-readiness";
+import { ACP, inspectAcpRuntime, ACP_PREPARE_STEP } from "../session/acp/auth";
+import { quotaRoutes, type QuotaReader } from "./quota";
 import { CodexQuotaSource } from "./native-codex-quota";
-import { QuotaAdapterRegistry } from "../session/quota/registry";
-import { piAdapters } from "../session/quota/pi-adapters";
-import {
-  ACP,
-  NATIVE_CODEX,
-  providerId,
-  unavailable,
-  type PiQuotaReader,
-  type QuotaReadOptions,
-} from "../session/quota-schema";
+import { QuotaAdapterRegistry } from "../quota/registry";
+import { oauthAdapters } from "../quota/oauth";
+import { NATIVE_CODEX, providerId, unavailable, type QuotaReadOptions } from "../quota/schema";
 import { SystemMonitor } from "./system";
 import { serviceReport } from "../config/diagnostics";
-import { applyRuntimeEnvironment, hasOutboundProxy, RuntimeConfigError } from "../config/runtime";
+import { applyRuntimeEnvironment, RuntimeConfigError } from "../config/runtime";
 import { startCcpaProxy, type CcpaProxy } from "../acp-proxy/proxy";
 
 const execFileAsync = promisify(execFile);
@@ -86,7 +95,7 @@ const execFileAsync = promisify(execFile);
 const HEARTBEAT_INTERVAL_MS = 30_000;
 
 interface QuotaReadContext {
-  reader: PiQuotaReader | undefined;
+  reader: QuotaReader | undefined;
   acpReady: boolean;
 }
 
@@ -111,7 +120,6 @@ export class Server {
   private recheckingCodexAuth: Promise<CodexAuthState> | null = null;
   private models: ModelOption[] = availableModelOptions([], { codexAuthenticated: false });
   private staleLeadToolWorkspaces = new Set<string>();
-  private projectedUserTookOver = new Map<string, boolean>();
   private readonly restoring: Promise<void>;
   private workspaceStateLoaded = false;
   private ccpaProxy?: CcpaProxy;
@@ -136,6 +144,19 @@ export class Server {
   private alive = new WeakSet<WebSocket>();
   private auth: Auth;
   private http: HttpHandler;
+  private push: PushStore;
+  private cues = new PushCues(
+    (w) =>
+      this.restored &&
+      !this.closing &&
+      (!w.projectLink || this.projects.get(w.projectLink.projectId)?.archivedAt == null),
+    (w, ids) => this.projects.finalReportState(w, ids),
+    (notice) => {
+      void this.push
+        .broadcast(notice)
+        .catch(() => console.warn("[push] Notification delivery unavailable"));
+    },
+  );
   private codexQuota = new CodexQuotaSource(
     () => this.codexAuth.authenticated && this.codexAuth.accountType === "chatgpt",
   );
@@ -145,7 +166,7 @@ export class Server {
     new QuotaAdapterRegistry<QuotaReadContext>(
       [
         this.codexQuota,
-        ...piAdapters().ids.map((id) => ({
+        ...[ACP, ...oauthAdapters().map((a) => a.id)].map((id) => ({
           id,
           isConfigured: ({ reader, acpReady }: QuotaReadContext) =>
             (id !== ACP || acpReady) && !!reader?.configured.includes(id),
@@ -182,12 +203,17 @@ export class Server {
     deployTarget?: DeployTarget,
     bootFence?: string,
   ) {
+    const layout = yaatLayout(baseDir);
+    assertCurrentLayout(baseDir, { installedRepoDir: deployTarget?.installedRepoDir });
+    if (deployTarget) assertDeploySocketPath(yaatLayout(deployTarget.baseDir).deploySocketFile);
+    this.config = loadConfig(baseDir);
+    initializePrivateStorage(layout);
     this.baseDir = baseDir;
+    this.push = new PushStore(baseDir);
     this.bootFence = bootFence;
     this.history = new HistoryService(historyIndexFile(baseDir), historyFile(baseDir));
-    this.uploadsDir = path.join(baseDir, "uploads");
-    if (!fs.existsSync(this.uploadsDir)) fs.mkdirSync(this.uploadsDir, { recursive: true });
-    this.config = loadConfig(baseDir);
+    this.uploadsDir = layout.uploadsDir;
+    ensurePrivateDir(this.uploadsDir, layout.root);
     this.startupPiAcp = this.config.pi?.acp ? { ...this.config.pi.acp } : undefined;
     this.telemetry = new TelemetryStore(baseDir, this.config.telemetry);
     applyRuntimeEnvironment(this.config.server.proxy, this.config.pi?.acp?.binary);
@@ -255,6 +281,7 @@ export class Server {
           this.ccpaProxy?.health() ?? null,
         ),
       this.telemetry,
+      this.push,
     );
     this.httpServer = http.createServer((req, res) => this.http.handle(req, res));
     this.wss = new WebSocketServer({
@@ -314,8 +341,7 @@ export class Server {
 
   private async startRuntime(): Promise<void> {
     const proxy = this.startupPiAcp?.proxy;
-    // The CCPA pool dials upstream directly; don't silently bypass an existing forward proxy.
-    if (proxy?.enabled ?? !hasOutboundProxy()) {
+    if (proxy?.enabled !== false) {
       this.ccpaProxy = await startCcpaProxy({
         baseDir: this.baseDir,
         upstreamUrl: proxy?.upstream_url,
@@ -406,26 +432,17 @@ export class Server {
       : undefined;
   }
 
-  private piQuotaReader(): PiQuotaReader | undefined {
+  private piQuotaReader(): QuotaReader | undefined {
     const readers = this.hostRegistry
       .getAll()
       .flatMap((host) => host.quotaReader?.() ?? [])
       .sort((a, b) => b.configured.length - a.configured.length);
     if (readers.length <= 1) return readers[0];
-    const routes = new Map<string, PiQuotaReader>();
-    for (const reader of readers) {
-      for (const provider of reader.configured) {
-        if (!routes.has(provider)) routes.set(provider, reader);
-      }
-    }
-    return {
-      configured: [...routes.keys()],
-      read: (provider, options) => {
-        const reader = routes.get(provider);
-        if (!reader) return Promise.reject(new Error("Quota provider is not configured"));
-        return reader.read(provider, options);
-      },
-    };
+    return quotaRoutes(
+      readers,
+      (r) => r.configured,
+      (r, id, o) => r.read(id, o),
+    );
   }
 
   private getSystemStatus(): Record<string, unknown> {
@@ -441,11 +458,31 @@ export class Server {
     if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
   }
 
+  private sendError(
+    ws: WebSocket,
+    message: string,
+    details?: { retryable: boolean; requestId: unknown } | { issue: ModelDiscoveryIssue },
+  ): void {
+    this.sendJson(ws, { type: "error", message, ...details });
+  }
+
+  private broadcastError(message: string): void {
+    this.broadcastUI({ type: "error", message });
+  }
+
   private broadcastUI(msg: unknown): void {
     const data = JSON.stringify(msg);
     for (const ws of this.uiClients) {
       if (ws.readyState === WebSocket.OPEN) ws.send(data);
     }
+  }
+
+  private broadcastMessageRemoved(workspaceId: string, messageId: unknown, queued?: boolean): void {
+    this.broadcastUI({ type: "message_removed", workspaceId, messageId, queued });
+  }
+
+  private broadcastAgentUpdated(workspaceId: string, agent: AgentRuntimeInfo): void {
+    this.broadcastUI({ type: "agent_updated", workspaceId, agent });
   }
 
   private sweepDeadClients(): void {
@@ -477,7 +514,7 @@ export class Server {
         const msg = JSON.parse(buf.toString()) as Record<string, unknown>;
         this.handleMessage(ws, msg);
       } catch (e) {
-        this.sendJson(ws, { type: "error", message: `Invalid message: ${String(e)}` });
+        this.sendError(ws, `Invalid message: ${String(e)}`);
       }
     });
 
@@ -486,7 +523,6 @@ export class Server {
     });
 
     this.projects.showAllAwaiting();
-    this.syncAllUserTookOver();
     const userLanguage = this.config.user.language;
     const commandsByAgent = Object.fromEntries(
       [...this.workspaces.values()].map((w) => [
@@ -539,12 +575,7 @@ export class Server {
   private handleMessage(ws: WebSocket, msg: Record<string, unknown>): void {
     const workspace = this.workspaces.get(msg.workspaceId as string);
     const reject = (message: string, retryable = false) =>
-      this.sendJson(ws, {
-        type: "error",
-        message,
-        retryable,
-        requestId: msg.requestId,
-      });
+      this.sendError(ws, message, { retryable, requestId: msg.requestId });
     if (
       !this.dispatchAllowed &&
       ![
@@ -558,8 +589,7 @@ export class Server {
         "mark_seen",
       ].includes(String(msg.type))
     ) {
-      reject(DEPLOY_RETRY, true);
-      return;
+      return reject(DEPLOY_RETRY, true);
     }
     if (
       workspace &&
@@ -571,7 +601,6 @@ export class Server {
         "add_agent",
         "remove_agent",
         "set_reporting",
-        "hand_back_to_lead",
         "delete_workspace",
         "cancel_queued",
         "debug_rate_limit",
@@ -583,77 +612,64 @@ export class Server {
         "cancel_wakeup",
       ].includes(String(msg.type))
     ) {
-      reject("Project is sealed");
-      return;
+      return reject("Project is sealed");
     }
     switch (msg.type) {
       case "refresh_quota": {
         let providers: string[] | undefined;
         if (msg.providers !== undefined) {
-          if (!Array.isArray(msg.providers) || msg.providers.length > 32) {
-            this.sendJson(ws, { type: "error", message: "Invalid quota providers" });
-            return;
-          }
+          if (!Array.isArray(msg.providers) || msg.providers.length > 32)
+            return this.sendError(ws, "Invalid quota providers");
           providers = [];
           for (const value of msg.providers) {
             const parsed = providerId.safeParse(value);
-            if (!parsed.success) {
-              this.sendJson(ws, { type: "error", message: "Invalid quota providers" });
-              return;
-            }
+            if (!parsed.success) return this.sendError(ws, "Invalid quota providers");
             if (!providers.includes(parsed.data)) providers.push(parsed.data);
           }
         }
-        this.refreshQuota({ force: msg.force === true, providers });
-        return;
+        return this.refreshQuota({ force: msg.force === true, providers });
       }
       case "recheck_codex_auth":
-        void this.recheckCodexAuth(true);
-        return;
+        return void this.recheckCodexAuth(true);
       case "open_workspace":
       case "load_messages": {
-        const workspace = this.workspaces.get(msg.workspaceId as string);
-        if (workspace && this.ensureLoaded(workspace)) {
-          const before = (msg.before as number) ?? Infinity;
-          const limit =
-            typeof msg.limit === "number" && Number.isFinite(msg.limit)
-              ? Math.min(200, Math.max(0, Math.trunc(msg.limit)))
-              : 50;
-          const all = workspace.getMessages();
-          const older = before === Infinity ? all : all.filter((m) => m.timestamp < before);
-          // A prompt and its reply often share a millisecond, and the client
-          // only knows the oldest message it has, not which of its same-ms
-          // neighbours it has: send all of them on top of the page (the client
-          // drops duplicates by id).
-          const tied = before === Infinity ? [] : all.filter((m) => m.timestamp === before);
-          const page = limit === 0 ? [] : [...older.slice(-limit), ...tied];
-          this.sendJson(ws, {
-            type: "workspace_messages",
-            workspaceId: workspace.id,
-            messages: summarizeMessages(page),
-            hasMore: older.length > limit,
-            extensionUi: workspace.getExtensionUi(),
-            pendingDialogs: workspace.getPendingDialogs(),
-            // Echoed so the client can tell an older page from a resync of
-            // the newest one (the latter replaces, the former prepends).
-            before: before === Infinity ? null : before,
-          });
-        }
-        return;
+        if (!workspace || !this.ensureLoaded(workspace)) return;
+        const before = (msg.before as number) ?? Infinity;
+        const limit =
+          typeof msg.limit === "number" && Number.isFinite(msg.limit)
+            ? Math.min(200, Math.max(0, Math.trunc(msg.limit)))
+            : 50;
+        const all = workspace.getMessages();
+        const older = before === Infinity ? all : all.filter((m) => m.timestamp < before);
+        // A prompt and its reply often share a millisecond, and the client
+        // only knows the oldest message it has, not which of its same-ms
+        // neighbours it has: send all of them on top of the page (the client
+        // drops duplicates by id).
+        const tied = before === Infinity ? [] : all.filter((m) => m.timestamp === before);
+        const page = limit === 0 ? [] : [...older.slice(-limit), ...tied];
+        return this.sendJson(ws, {
+          type: "workspace_messages",
+          workspaceId: workspace.id,
+          messages: summarizeMessages(page),
+          hasMore: older.length > limit,
+          extensionUi: workspace.getExtensionUi(),
+          pendingDialogs: workspace.getPendingDialogs(),
+          // Echoed so the client can tell an older page from a resync of
+          // the newest one (the latter replaces, the former prepends).
+          before: before === Infinity ? null : before,
+        });
       }
 
       case "load_message_details": {
-        const workspace = this.workspaces.get(msg.workspaceId as string);
         if (!workspace || !this.ensureLoaded(workspace)) return;
         const message = workspace.getMessages().find((m) => m.id === msg.messageId);
         if (!message) return;
-        this.sendJson(ws, {
+        return this.sendJson(ws, {
           type: "message_details",
           workspaceId: workspace.id,
           messageId: message.id,
           events: (message.events ?? []).map(toWireEvent),
         });
-        return;
       }
 
       case "load_subagent_trace": {
@@ -662,7 +678,7 @@ export class Server {
           workspace && this.ensureLoaded(workspace) && typeof msg.messageId === "string"
             ? workspace.findMessage(msg.messageId)
             : undefined;
-        this.sendJson(
+        return this.sendJson(
           ws,
           readTracePage(
             msg.requestId,
@@ -671,37 +687,66 @@ export class Server {
             msg,
           ),
         );
-        return;
       }
 
-      case "create_workspace":
-        this.createWorkspace(
-          ws,
-          msg.name as string,
-          msg.path as string,
-          msg.hostId as string | undefined,
-          msg.projectName as string | undefined,
-        );
-        return;
+      case "create_workspace": {
+        const { name, hostId, projectName } = msg;
+        const pathInput = msg.path as string;
+        const cwd = resolveWorkspacePath(pathInput ?? "");
+        if (!cwd) return this.sendError(ws, `Not a directory: ${pathInput}`);
+        // A workspace is a session of its folder's project (made, with its lead,
+        // if the folder has none yet).
+        return this.projectAction(ws, () => {
+          const project = this.projects.ensureFor(cwd, projectName as string | undefined);
+          this.makeWorkspace(name as string, cwd, hostId as string | undefined, {
+            projectId: project.id,
+            role: "worker",
+            unreported: true,
+          });
+        });
+      }
 
-      case "create_project":
-        this.createProject(
-          ws,
-          msg.name as string,
-          (msg.root === undefined ? msg.path : msg.root) as string | null,
-          msg.model as string | undefined,
-          msg.cwd as string | undefined,
-        );
-        return;
+      case "create_project": {
+        const { name } = msg;
+        const pathInput = msg.root === undefined ? msg.path : msg.root;
+        const { model, cwd: cwdInput } = msg;
+        if (cwdInput !== undefined && typeof cwdInput !== "string")
+          return this.sendError(ws, "Invalid cwd: expected a directory path");
+        const cwd = cwdInput === undefined ? undefined : resolveWorkspacePath(cwdInput);
+        if (cwdInput !== undefined && !cwd)
+          return this.sendError(ws, `Not a directory: ${cwdInput}`);
+        if (pathInput !== null && typeof pathInput !== "string")
+          return this.sendError(ws, "Invalid project root: expected a directory path");
+        const dir = pathInput === null ? null : ensureProjectDir(pathInput);
+        if (dir && "error" in dir) return this.sendError(ws, dir.error);
+        const root = dir?.path ?? null;
+        return this.projectAction(ws, () => {
+          try {
+            this.projects.create(
+              (name as string)?.trim() || (root ? path.basename(root) : "Untitled project"),
+              root,
+              model as string | undefined,
+              cwd ?? undefined,
+            );
+          } catch (error) {
+            if (dir?.created) {
+              try {
+                fs.rmdirSync(dir.path);
+              } catch {
+                // Keep non-empty directories and preserve the original error.
+              }
+            }
+            throw error;
+          }
+        });
+      }
 
       case "seal_project":
-        this.projectAction(ws, async () => {
+        return this.projectAction(ws, async () => {
           const id = msg.projectId as string;
-          const sealing = this.projects.sealProject(id, msg.reason as string | undefined);
-          await sealing;
+          await this.projects.sealProject(id, msg.reason as string | undefined);
           this.removeProjectRuntimeCaches(id);
         });
-        return;
 
       case "ui_dialog_response": {
         const { agentId, processGeneration, requestId, value, confirmed, cancelled } = msg;
@@ -721,59 +766,75 @@ export class Server {
       }
 
       case "rename_project":
-        this.projectAction(ws, () =>
+        return this.projectAction(ws, () =>
           this.projects.rename(msg.projectId as string, msg.name as string),
         );
-        return;
 
       case "delete_project":
-        this.projectAction(ws, () => this.projects.delete(msg.projectId as string));
-        return;
+        return this.projectAction(ws, () => this.projects.delete(msg.projectId as string));
 
       case "list_dirs":
-        this.sendJson(ws, {
+        return this.sendJson(ws, {
           type: "dirs",
           prefix: msg.prefix,
           dirs: completeDirs((msg.prefix as string) ?? ""),
         });
-        return;
 
       case "search": {
         const query = (msg.query as string) ?? "";
-        this.search(query)
+        // What was said, in every history.
+        const sessions = [...this.workspaces.values()].map((w) => ({ id: w.id, name: w.name }));
+        return void sidebarHits(this.history, query, sessions, 50)
           .catch((e: unknown) => {
             console.error("[search]", e);
             return [];
           })
           .then((hits) => this.sendJson(ws, { type: "search_results", query, hits }))
           .catch(() => {});
-        return;
       }
 
       case "delete_workspace":
-        this.deleteWorkspace(msg.workspaceId as string);
-        return;
+        return this.deleteWorkspace(msg.workspaceId as string);
 
-      case "add_agent":
-        this.addAgent(
-          ws,
-          msg.workspaceId as string,
-          msg.name as string,
-          msg.model as string,
-          msg.avatar as string,
-          msg.color as string,
-          msg.permissionMode as string | undefined,
-          (msg.effort as string | undefined) || undefined,
-        );
+      case "add_agent": {
+        const { name, avatar, color, permissionMode } = msg;
+        const model = msg.model as string;
+        const effort = (msg.effort as string | undefined) || undefined;
+        if (!workspace) return this.sendError(ws, "Workspace not found");
+        try {
+          if (effort && effortLevelsForModel(model, this.models)?.includes(effort) === false)
+            return this.sendError(ws, `${model} has no effort ${effort}`);
+          this.addAgentTo(
+            workspace,
+            name as string,
+            model,
+            avatar as string,
+            color as string,
+            permissionMode as string | undefined,
+            effort,
+          );
+        } catch (e) {
+          this.sendError(ws, errorMessage(e));
+        }
         return;
+      }
 
-      case "remove_agent":
-        this.removeAgent(msg.workspaceId as string, msg.agentId as string);
+      case "remove_agent": {
+        const workspaceId = msg.workspaceId as string;
+        const agentId = msg.agentId as string;
+        if (!workspace) return;
+        const dropped = workspace.removeAgent(agentId);
+        if (!dropped) return;
+        this.persistWorkspaceNow(workspaceId);
+        for (const messageId of dropped)
+          this.broadcastMessageRemoved(workspaceId, messageId, workspace.hasQueuedInput);
+        this.broadcastUI({ type: "agent_removed", workspaceId, agentId });
+        this.projects.leadAgentsChanged(workspace);
         return;
+      }
 
       case "send_message": {
-        const quote = msg.quote as
-          { messageId: string; agentId: string | null; content: string } | undefined;
+        const quote = msg.quote as MessageQuote | undefined;
         // send_receipt marks admission (persisted and broadcast into the transcript);
         // any later failure during dispatchPrompt is a delivery error, not a draft rejection.
         let receiptSent = false;
@@ -799,8 +860,7 @@ export class Server {
             path: path.join(this.uploadsDir, path.basename(img.url)),
           }));
         } catch (error) {
-          reject(error instanceof Error ? error.message : String(error));
-          return;
+          return reject(errorMessage(error));
         }
         const send = async () => {
           try {
@@ -816,26 +876,15 @@ export class Server {
             sendReceipt();
           } catch (error) {
             settleAdmission();
-            if (receiptSent) {
-              this.sendJson(ws, {
-                type: "error",
-                message: error instanceof Error ? error.message : String(error),
-              });
-            } else {
-              reject(error instanceof Error ? error.message : String(error));
-            }
-          } finally {
-            settleAdmission();
+            if (receiptSent) this.sendError(ws, errorMessage(error));
+            else reject(errorMessage(error));
           }
         };
         // Sends keep their order even when one waits on an image download.
         const wsId = msg.workspaceId as string;
         const missing = images?.filter((img) => !fs.existsSync(img.path)) ?? [];
         const prev = this.sendOrder.get(wsId);
-        if (!prev && missing.length === 0) {
-          void this.track(send());
-          return;
-        }
+        if (!prev && missing.length === 0) return void this.track(send());
         const next = (prev ?? Promise.resolve())
           .then(() => (missing.length ? this.fetchRemoteImages(missing) : undefined))
           .then(() => {
@@ -854,55 +903,45 @@ export class Server {
       }
 
       case "abort":
-        this.abortAgent(msg.workspaceId as string, msg.agentId as string | undefined);
+        if (msg.agentId) workspace?.abortAgent(msg.agentId as string);
+        else workspace?.abortAll();
         return;
 
       // Stop the running turn only; background tasks and wake-ups go on.
       case "interrupt": {
-        const workspace = this.workspaces.get(msg.workspaceId as string);
         const agentId = msg.agentId as string | undefined;
         if (!workspace) return;
-        void this.track(
-          (agentId ? workspace.interruptAgent(agentId) : workspace.interruptAll()).finally(() =>
-            this.syncUserTookOver(workspace),
-          ),
-        ).catch((e: unknown) =>
-          this.sendJson(ws, {
-            type: "error",
-            message: `Stop failed: ${e instanceof Error ? e.message : String(e)}`,
-          }),
-        );
-        return;
+        return void this.track(
+          agentId ? workspace.interruptAgent(agentId) : workspace.interruptAll(),
+        ).catch((e: unknown) => this.sendError(ws, `Stop failed: ${errorMessage(e)}`));
       }
 
       case "cancel_wakeup": {
-        const workspace = this.workspaces.get(msg.workspaceId as string);
         const refused = workspace
           ? workspace.cancelWake(msg.agentId as string)
           : "No wake-up to cancel";
-        if (refused) this.sendJson(ws, { type: "error", message: refused });
-        else if (workspace) this.syncUserTookOver(workspace);
+        if (refused) this.sendError(ws, refused);
         return;
       }
 
       // A client showed the session: its messages are read on every device.
       case "mark_seen": {
-        const workspace = this.workspaces.get(msg.workspaceId as string);
         if (!workspace) return;
         if (workspace.unseen) {
           workspace.unseen = 0;
           this.persistWorkspace(workspace.id);
         }
-        this.broadcastUI({ type: "workspace_seen", workspaceId: workspace.id });
-        return;
+        return this.broadcastUI({ type: "workspace_seen", workspaceId: workspace.id });
       }
 
       case "archive_workspace":
-        this.archiveWorkspace(msg.workspaceId as string, false);
-        return;
+        if (!workspace || workspace.isArchived) return;
+        if (workspace.projectLink?.role === "lead")
+          return this.broadcastError("A lead goes with its project: archive the project");
+        if (!workspace.isIdle) return this.broadcastError("Workspace is still busy");
+        return this.archive(workspace);
 
       case "unarchive_workspace": {
-        const workspace = this.workspaces.get(msg.workspaceId as string);
         if (
           workspace &&
           this.unarchiveWorkspace(workspace) &&
@@ -930,46 +969,47 @@ export class Server {
       }
 
       case "archive_project":
-        this.projectAction(ws, async () => {
+        return this.projectAction(ws, async () => {
           const id = msg.projectId as string;
           this.projects.setArchived(id, msg.archived !== false);
           if (msg.archived === false) await this.projects.drainInbox(id);
         });
-        return;
 
       case "set_reporting":
-        this.projectAction(ws, () =>
+        return this.projectAction(ws, () =>
           this.projects.setReporting(msg.workspaceId as string, msg.reports === true),
         );
-        return;
-
-      case "hand_back_to_lead":
-        this.projectAction(ws, () => this.projects.handBackToLead(msg.workspaceId as string));
-        return;
 
       case "cancel_queued": {
-        const workspace = this.workspaces.get(msg.workspaceId as string);
-        if (!workspace || !this.ensureLoaded(workspace)) return;
         const messageId = msg.messageId as string;
-        if (workspace.cancelQueued(messageId)) {
+        const reply = (cancelled: boolean, queued?: Message) => {
+          if (typeof msg.requestId !== "string") return;
+          this.sendJson(ws, {
+            type: "cancel_queued_result",
+            requestId: msg.requestId,
+            workspaceId: msg.workspaceId,
+            messageId,
+            cancelled,
+            ...(cancelled && queued && { message: toWireMessage(queued) }),
+          });
+        };
+        if (!workspace) return reply(false);
+        if (!this.ensureLoaded(workspace)) return reply(false);
+        const queued = workspace.findMessage(messageId);
+        const cancelled = workspace.cancelQueued(messageId);
+        if (cancelled) {
           this.persistWorkspaceNow(workspace.id);
-          if (!workspace.findMessage(messageId)) {
-            this.broadcastUI({
-              type: "message_removed",
-              workspaceId: workspace.id,
-              messageId,
-              queued: workspace.hasQueuedInput,
-            });
-          }
-          this.syncUserTookOver(workspace);
+          this.broadcastMessageRemoved(workspace.id, messageId, workspace.hasQueuedInput);
           this.flushPendingLeadTools(workspace);
         }
-        return;
+        return reply(
+          cancelled,
+          cancelled && queued && isRestorableQueuedMessage(queued) ? queued : undefined,
+        );
       }
 
       case "debug_rate_limit": {
         if (process.env.AGENT_TEAM_DEBUG !== "1") return;
-        const workspace = this.workspaces.get(msg.workspaceId as string);
         const entry = workspace?.agents.get(msg.agentId as string);
         entry?.session.simulateRateLimit?.({
           rateLimitType: msg.rateLimitType as string | undefined,
@@ -979,86 +1019,46 @@ export class Server {
       }
 
       case "cancel_subagent": {
-        const workspace = this.workspaces.get(msg.workspaceId as string);
-        if (!workspace) {
-          this.sendJson(ws, { type: "error", message: "Workspace not found" });
-          return;
-        }
+        if (!workspace) return this.sendError(ws, "Workspace not found");
+        const failed = (e: unknown) => this.sendError(ws, errorMessage(e));
         try {
           void this.track(
             workspace.cancelSubagent(msg.agentId as string, msg.taskId as string),
-          ).catch((e) => {
-            this.sendJson(ws, {
-              type: "error",
-              message: `${e instanceof Error ? e.message : String(e)}`,
-            });
-          });
+          ).catch(failed);
         } catch (e) {
-          this.sendJson(ws, {
-            type: "error",
-            message: `${e instanceof Error ? e.message : String(e)}`,
-          });
+          failed(e);
         }
         return;
       }
 
       case "clear_context": {
-        const workspace = this.workspaces.get(msg.workspaceId as string);
         if (workspace && workspace.clearContext(msg.agentId as string)) {
           this.persistWorkspaceNow(workspace.id);
-          this.syncUserTookOver(workspace);
           this.flushPendingLeadTools(workspace);
         }
         return;
       }
 
       case "forward_message":
-        void this.track(
+        return void this.track(
           this.forwardMessage(
             msg.workspaceId as string,
             msg.messageId as string,
             msg.targetAgentId as string,
           ),
         );
-        return;
 
       case "restart_server":
-        void this.restartServer();
-        return;
+        return void this.restartServer();
 
       // Application-level liveness probe: browsers cannot see ws ping/pong
       // frames, so the client sends its own and expects a reply.
       case "ping":
-        this.sendJson(ws, { type: "pong" });
-        return;
+        return this.sendJson(ws, { type: "pong" });
 
       default:
-        this.sendJson(ws, { type: "error", message: `Unknown message type: ${String(msg.type)}` });
+        this.sendError(ws, `Unknown message type: ${String(msg.type)}`);
     }
-  }
-
-  private createWorkspace(
-    ws: WebSocket,
-    name: string,
-    pathInput: string,
-    hostId?: string,
-    projectName?: string,
-  ): void {
-    const cwd = resolveWorkspacePath(pathInput ?? "");
-    if (!cwd) {
-      this.sendJson(ws, { type: "error", message: `Not a directory: ${pathInput}` });
-      return;
-    }
-    // A workspace is a session of its folder's project (made, with its lead,
-    // if the folder has none yet).
-    this.projectAction(ws, () => {
-      const project = this.projects.ensureFor(cwd, projectName);
-      this.makeWorkspace(name, cwd, hostId, {
-        projectId: project.id,
-        role: "worker",
-        unreported: true,
-      });
-    });
   }
 
   private makeWorkspace(
@@ -1089,13 +1089,11 @@ export class Server {
     }
     workspace.projectLink = projectLink;
     this.workspaces.set(id, workspace);
-    this.projectedUserTookOver.set(id, false);
     try {
       this.persistWorkspaceNow(id);
       this.persistIndex();
     } catch (e) {
       this.workspaces.delete(id);
-      this.projectedUserTookOver.delete(id);
       void workspace.dispose();
       throw e;
     }
@@ -1130,43 +1128,12 @@ export class Server {
     this.persistTimers.delete(workspaceId);
     this.workspaces.delete(workspaceId);
     this.staleLeadToolWorkspaces.delete(workspaceId);
-    this.projectedUserTookOver.delete(workspaceId);
     this.commandsByAgent.delete(workspaceId);
     this.refreshModels();
     deleteWorkspaceState(this.baseDir, workspaceId);
     this.history.changed();
     this.persistIndex();
     this.broadcastUI({ type: "workspace_deleted", workspaceId });
-  }
-
-  private addAgent(
-    ws: WebSocket,
-    workspaceId: string,
-    name: string,
-    model: string,
-    avatar: string,
-    color: string,
-    permissionMode?: string,
-    effort?: string,
-  ): void {
-    const workspace = this.workspaces.get(workspaceId);
-    if (!workspace) {
-      this.sendJson(ws, { type: "error", message: "Workspace not found" });
-      return;
-    }
-
-    try {
-      if (effort && effortLevelsForModel(model, this.models)?.includes(effort) === false) {
-        this.sendJson(ws, { type: "error", message: `${model} has no effort ${effort}` });
-        return;
-      }
-      this.addAgentTo(workspace, name, model, avatar, color, permissionMode, effort);
-    } catch (e) {
-      this.sendJson(ws, {
-        type: "error",
-        message: `${e instanceof Error ? e.message : String(e)}`,
-      });
-    }
   }
 
   private addAgentTo(
@@ -1186,11 +1153,10 @@ export class Server {
       permissionMode,
       ...(backend === "pi" && this.piConfig()),
     });
-    const tools = this.projects.toolsFor(workspace);
-    if (tools) workspace.agents.get(agent.id)?.session.setPanelTools?.(tools);
+    const entry = workspace.agents.get(agent.id);
+    entry?.session.setPanelTools?.(this.projects.toolsFor(workspace));
     this.persistWorkspaceNow(workspace.id);
     // With its runtime state (effort, the levels it takes), as agent_updated sends it.
-    const entry = workspace.agents.get(agent.id);
     this.agentCommands(workspace.id, agent.id, []);
     this.broadcastUI({
       type: "agent_added",
@@ -1203,7 +1169,7 @@ export class Server {
   // Hot-reload user settings (the port and auth cookie secret need a
   // restart). watchFile (polling) survives atomic rename-writes editors do.
   private watchConfig(): void {
-    const configPath = path.join(this.baseDir, "config.toml");
+    const configPath = yaatLayout(this.baseDir).configFile;
     fs.watchFile(configPath, { interval: 2000 }, () => {
       const previousPresets = this.config.presets;
       const previousLanguage = this.config.user.language;
@@ -1216,17 +1182,15 @@ export class Server {
         if (next.pi) next.pi.acp = this.startupPiAcp ? { ...this.startupPiAcp } : undefined;
         this.config = next;
       } catch (error) {
-        this.broadcastUI({
-          type: "error",
-          message:
-            error instanceof RuntimeConfigError
-              ? `config.toml reload failed; previous settings are still in use. ${error.message}`
-              : "config.toml reload failed; previous settings are still in use. Run --doctor to inspect the file.",
-        });
-        return;
+        return this.broadcastError(
+          error instanceof RuntimeConfigError
+            ? `config.toml reload failed; previous settings are still in use. ${error.message}`
+            : "config.toml reload failed; previous settings are still in use. Run --doctor to inspect the file.",
+        );
       }
       const presets = this.config.presets;
-      if (
+      const languageChanged = this.config.user.language !== previousLanguage;
+      const presetsChanged =
         presets.length !== previousPresets.length ||
         presets.some(
           (preset, i) =>
@@ -1234,21 +1198,15 @@ export class Server {
             preset.model !== previousPresets[i].model ||
             preset.effort !== previousPresets[i].effort ||
             preset.when_to_use !== previousPresets[i].when_to_use,
-        )
-      ) {
+        );
+      if (presetsChanged || languageChanged) {
         for (const workspace of this.workspaces.values()) {
           if (workspace.projectLink?.role === "lead") this.refreshLeadTools(workspace);
+          else if (languageChanged) this.applyPanelTools(workspace);
         }
       }
-      if (this.config.user.language !== previousLanguage) {
+      if (languageChanged) {
         const userLanguage = this.config.user.language;
-        for (const workspace of this.workspaces.values()) {
-          if (workspace.projectLink?.role === "lead") this.refreshLeadTools(workspace);
-          else if (workspace.projectLink) {
-            const tools = this.projects.toolsFor(workspace);
-            for (const agent of workspace.agents.values()) agent.session.setPanelTools?.(tools);
-          }
-        }
         this.broadcastUI({
           type: "commands_update",
           commands: mergeLocalCommands([], userLanguage),
@@ -1260,12 +1218,7 @@ export class Server {
               userLanguage,
             );
             byAgent.set(agentId, commands);
-            this.broadcastUI({
-              type: "agent_commands_update",
-              workspaceId: wsId,
-              agentId,
-              commands,
-            });
+            this.broadcastAgentCommands(wsId, agentId, commands);
           }
         }
       }
@@ -1286,26 +1239,6 @@ export class Server {
     });
   }
 
-  private removeAgent(workspaceId: string, agentId: string): void {
-    const workspace = this.workspaces.get(workspaceId);
-    if (!workspace) return;
-
-    const dropped = workspace.removeAgent(agentId);
-    if (!dropped) return;
-    this.persistWorkspaceNow(workspaceId);
-    for (const messageId of dropped) {
-      this.broadcastUI({
-        type: "message_removed",
-        workspaceId,
-        messageId,
-        queued: workspace.hasQueuedInput,
-      });
-    }
-    this.broadcastUI({ type: "agent_removed", workspaceId, agentId });
-    this.syncUserTookOver(workspace);
-    this.projects.leadAgentsChanged(workspace);
-  }
-
   private async fetchRemoteImages(
     images: Array<{ name: string; url: string; path: string }>,
   ): Promise<void> {
@@ -1316,15 +1249,20 @@ export class Server {
         const filename = path.basename(img.url);
         if (!/^[\w.-]+$/.test(filename)) return;
         const url = `${remoteBase}/${filename}`;
+        const temporary = `${img.path}.${randomUUID()}.tmp`;
         try {
+          fs.closeSync(fs.openSync(temporary, "wx", PRIVATE_FILE_MODE));
           await execFileAsync(
             "curl",
-            ["-sfL", "--connect-timeout", "10", "--max-time", "30", "-o", img.path, url],
+            ["-sfL", "--connect-timeout", "10", "--max-time", "30", "-o", temporary, url],
             { timeout: 35000 },
           );
+          fs.renameSync(temporary, img.path);
           console.log(`[fetchRemoteImages] ${url} → ${img.path}`);
         } catch (e) {
           console.error(`[fetchRemoteImages] failed to download ${url}:`, e);
+        } finally {
+          fs.rmSync(temporary, { force: true });
         }
       }),
     );
@@ -1335,7 +1273,7 @@ export class Server {
     content: string,
     target?: string,
     images?: Array<{ name: string; url: string; path: string }>,
-    quote?: { messageId: string; agentId: string | null; content: string },
+    quote?: MessageQuote,
     onAccepted?: () => void,
     rounds?: DiscussionRounds,
   ): Promise<void> {
@@ -1343,7 +1281,6 @@ export class Server {
     if (!workspace) throw new Error("Workspace not found");
     if (!this.unarchiveWorkspace(workspace)) throw new Error("Workspace could not be loaded");
     await workspace.sendMessage(content, target, images, quote, onAccepted, rounds);
-    this.syncUserTookOver(workspace);
     this.persistWorkspace(workspaceId);
   }
 
@@ -1356,22 +1293,10 @@ export class Server {
     if (!workspace || !this.unarchiveWorkspace(workspace)) return;
     try {
       await workspace.forwardMessage(messageId, targetAgentId);
-      this.syncUserTookOver(workspace);
     } catch (e) {
-      this.broadcastUI({ type: "error", message: `${e instanceof Error ? e.message : String(e)}` });
+      this.broadcastError(errorMessage(e));
     }
     this.persistWorkspace(workspaceId);
-  }
-
-  private abortAgent(workspaceId: string, agentId?: string): void {
-    const workspace = this.workspaces.get(workspaceId);
-    if (!workspace) return;
-    if (agentId) {
-      workspace.abortAgent(agentId);
-    } else {
-      workspace.abortAll();
-    }
-    this.syncUserTookOver(workspace);
   }
 
   private async restartServer(): Promise<void> {
@@ -1380,17 +1305,14 @@ export class Server {
       (process.platform === "darwin"
         ? undefined
         : ["systemctl", "--user", "restart", "agent-team-server"]);
-    if (!command?.length) {
-      this.broadcastUI({
-        type: "error",
-        message: "Server restart is disabled: set server.restart_command in config.toml",
-      });
-      return;
-    }
+    if (!command?.length)
+      return this.broadcastError(
+        "Server restart is disabled: set server.restart_command in config.toml",
+      );
 
     console.log("[restart] Persisting all state before restart...");
     this.persistAll();
-    this.broadcastUI({ type: "error", message: "Server is restarting..." });
+    this.broadcastError("Server is restarting...");
     await this.close();
     const child = spawn(command[0], command.slice(1), { detached: true, stdio: "ignore" });
     child.unref();
@@ -1486,8 +1408,7 @@ export class Server {
       this.workspaces.set(workspace.id, workspace);
       // Turns the stop cut short are written (and searchable) right away.
       if (workspace.hasChanges()) this.persistWorkspaceNow(workspace.id);
-      const tools = this.projects.toolsFor(workspace);
-      if (tools) for (const a of workspace.agents.values()) a.session.setPanelTools?.(tools);
+      this.applyPanelTools(workspace);
     }
     this.workspaceStateLoaded = true;
     for (const workspace of this.workspaces.values()) {
@@ -1542,36 +1463,13 @@ export class Server {
 
   // ---- Projects ---------------------------------------------------------
 
-  private createProject(
-    ws: WebSocket,
-    name: string,
-    pathInput: string | null,
-    model?: string,
-    cwdInput?: string,
-  ): void {
-    const root = pathInput === null ? null : resolveWorkspacePath(pathInput ?? "");
-    const cwd = cwdInput === undefined ? undefined : resolveWorkspacePath(cwdInput);
-    if ((pathInput !== null && !root) || (cwdInput !== undefined && !cwd)) {
-      this.sendJson(ws, { type: "error", message: `Not a directory: ${pathInput}` });
-      return;
-    }
-    this.projectAction(ws, () =>
-      this.projects.create(
-        name?.trim() || (root ? path.basename(root) : "Untitled project"),
-        root ?? null,
-        model,
-        cwd ?? undefined,
-      ),
-    );
-  }
-
   private projectAction(ws: WebSocket, action: () => unknown): void {
     const sendError = (error: unknown) =>
-      this.sendJson(ws, {
-        type: "error",
-        message: error instanceof Error ? error.message : String(error),
-        ...(error instanceof ModelSelectionError && { issue: error.issue }),
-      });
+      this.sendError(
+        ws,
+        errorMessage(error),
+        error instanceof ModelSelectionError ? { issue: error.issue } : undefined,
+      );
     try {
       const result = action();
       if (result instanceof Promise) void this.track(result).catch(sendError);
@@ -1580,35 +1478,16 @@ export class Server {
     }
   }
 
-  // What was said, in every history.
-  private search(query: string): Promise<SearchHit[]> {
-    const sessions = [...this.workspaces.values()].map((w) => ({ id: w.id, name: w.name }));
-    return sidebarHits(this.history, query, sessions, 50);
-  }
-
   // A workspace as the list shows it: no history.
   private listInfo(w: Workspace): WorkspaceInfo {
     const info = w.getInfo(false);
     const awaitsUser = this.projects.awaitsUser(w);
     const awaitsUserPrompt = awaitsUser ? this.projects.awaitsUserPrompt(w) : undefined;
-    const userTookOver = this.projects.userTookOver(w);
-    this.projectedUserTookOver.set(w.id, userTookOver);
     return {
       ...info,
       ...(awaitsUser && { awaitsUser: true }),
       ...(awaitsUserPrompt && { awaitsUserPrompt }),
-      ...(userTookOver && { userTookOver: true }),
     };
-  }
-
-  private syncUserTookOver(w: Workspace): void {
-    const tookOver = this.projects.userTookOver(w);
-    if ((this.projectedUserTookOver.get(w.id) ?? false) === tookOver) return;
-    this.broadcastUI({ type: "workspace_updated", workspace: this.listInfo(w) });
-  }
-
-  private syncAllUserTookOver(): void {
-    for (const w of this.workspaces.values()) this.syncUserTookOver(w);
   }
 
   private projectHost(): ProjectHost {
@@ -1647,9 +1526,15 @@ export class Server {
       persistWorkspace: (w) => this.persistWorkspace(w.id),
       saveWorkspaceNow: (w) => this.persistWorkspaceNow(w.id),
       cancelWorkspaceTimers: (w) => this.cancelWorkspaceRetries(w),
+      onWorkerWaiting: (w) => this.cues.waiting(w),
+      onWorkersSettling: (w) => this.cues.flush(w),
+      onRecoveredReply: (w, agentId, reply, direct, ids) =>
+        this.cues.conclusion(w, agentId, reply, direct, ids),
+      onRecoveryExhausted: (w) => {
+        if (w.leadOutage) this.cues.failure(w, w.leadOutage.agentId);
+      },
       workspaceChanged: (w) =>
         this.broadcastUI({ type: "workspace_updated", workspace: this.listInfo(w) }),
-      ownershipChanged: (w) => this.syncUserTookOver(w),
       broadcast: (msg) => this.broadcastUI(msg),
     };
   }
@@ -1668,31 +1553,9 @@ export class Server {
       return true;
     } catch (e) {
       console.error(`[state] ${ws.id}: history unreadable`, e);
-      this.broadcastUI({
-        type: "error",
-        message: `History of "${ws.name}" could not be read: ${e instanceof Error ? e.message : String(e)}`,
-      });
+      this.broadcastError(`History of "${ws.name}" could not be read: ${errorMessage(e)}`);
       return false;
     }
-  }
-
-  private archiveWorkspace(workspaceId: string, auto: boolean): void {
-    const ws = this.workspaces.get(workspaceId);
-    if (!ws || ws.isArchived) return;
-    if (ws.projectLink?.role === "lead") {
-      if (!auto) {
-        this.broadcastUI({
-          type: "error",
-          message: "A lead goes with its project: archive the project",
-        });
-      }
-      return;
-    }
-    if (!ws.isIdle) {
-      if (!auto) this.broadcastUI({ type: "error", message: "Workspace is still busy" });
-      return;
-    }
-    this.archive(ws);
   }
 
   private archive(ws: Workspace): void {
@@ -1701,7 +1564,6 @@ export class Server {
     ws.archivedAt = Date.now();
     this.unload(ws);
     this.broadcastUI({ type: "workspace_archived", workspaceId: ws.id, archivedAt: ws.archivedAt });
-    this.syncUserTookOver(ws);
   }
 
   private unarchiveWorkspace(ws: Workspace): boolean {
@@ -1711,17 +1573,13 @@ export class Server {
     this.persistWorkspaceNow(ws.id);
     this.broadcastUI({ type: "workspace_unarchived", workspaceId: ws.id });
     // Loading history can change both backend switching and occupancy.
-    for (const entry of ws.agents.values()) {
-      const agent = ws.agentInfo(entry);
-      this.broadcastUI({ type: "agent_updated", workspaceId: ws.id, agent });
-    }
+    for (const entry of ws.agents.values()) this.broadcastAgentUpdated(ws.id, ws.agentInfo(entry));
     try {
       this.projects.restored(ws);
     } catch (e) {
       console.error(`[projects] ${ws.id} stays outside a project`, e);
     }
     this.projects.showAwaiting(ws);
-    this.syncUserTookOver(ws);
     return true;
   }
 
@@ -1738,7 +1596,7 @@ export class Server {
         continue;
       }
       if (ws.lastActivityAt > cutoff || ws.projectLink?.role === "lead") continue;
-      this.archiveWorkspace(ws.id, true);
+      if (ws.isIdle) this.archive(ws);
     }
   }
 
@@ -1871,10 +1729,17 @@ export class Server {
       return;
     }
     this.staleLeadToolWorkspaces.delete(workspace.id);
+    this.applyPanelTools(workspace);
+  }
+
+  private applyPanelTools(workspace: Workspace): void {
     const tools = this.projects.toolsFor(workspace);
-    if (tools) {
-      for (const agent of workspace.agents.values()) agent.session.setPanelTools?.(tools);
-    }
+    for (const agent of workspace.agents.values()) agent.session.setPanelTools?.(tools);
+  }
+
+  private workspaceTurnIdle(workspace: Workspace): void {
+    this.projects.workerIdle(workspace);
+    this.flushPendingLeadTools(workspace);
   }
 
   private flushPendingLeadTools(workspace: Workspace): void {
@@ -1933,7 +1798,7 @@ export class Server {
       [
         ...this.catalogModels,
         ...[...this.workspaces.values()].flatMap((w) =>
-          w.projectLink && this.projects.get(w.projectLink.projectId)?.status === "sealed"
+          this.isProjectSealed(w)
             ? []
             : [...w.agents.values()].flatMap((entry) => entry.session.getAvailableModels?.() ?? []),
         ),
@@ -1951,11 +1816,7 @@ export class Server {
           JSON.stringify(effortLevelsForModel(id, previous)) !==
           JSON.stringify(effortLevelsForModel(id, models))
         )
-          this.broadcastUI({
-            type: "agent_updated",
-            workspaceId: workspace.id,
-            agent: workspace.agentInfo(agent),
-          });
+          this.broadcastAgentUpdated(workspace.id, workspace.agentInfo(agent));
       }
       if (workspace.projectLink?.role === "lead") this.refreshLeadTools(workspace);
     }
@@ -1967,20 +1828,18 @@ export class Server {
     if (!current?.agents.has(agentId)) {
       workspace?.delete(agentId);
       if (workspace?.size === 0) this.commandsByAgent.delete(wsId);
-      if (current)
-        this.broadcastUI({
-          type: "agent_commands_update",
-          workspaceId: wsId,
-          agentId,
-          commands: [],
-        });
+      if (current) this.broadcastAgentCommands(wsId, agentId, []);
       this.refreshModels();
       return;
     }
     if (!workspace) this.commandsByAgent.set(wsId, (workspace = new Map<string, CommandInfo[]>()));
     const commands = mergeLocalCommands(list, this.config.user.language);
     workspace.set(agentId, commands);
-    this.broadcastUI({ type: "agent_commands_update", workspaceId: wsId, agentId, commands });
+    this.broadcastAgentCommands(wsId, agentId, commands);
+  }
+
+  private broadcastAgentCommands(workspaceId: string, agentId: string, commands: CommandInfo[]) {
+    this.broadcastUI({ type: "agent_commands_update", workspaceId, agentId, commands });
   }
 
   private cancelWorkspaceRetries(workspace: Workspace): void {
@@ -1996,12 +1855,7 @@ export class Server {
       if (workspace.projectLink?.projectId !== projectId) continue;
       this.commandsByAgent.delete(workspace.id);
       for (const agentId of workspace.agents.keys())
-        this.broadcastUI({
-          type: "agent_commands_update",
-          workspaceId: workspace.id,
-          agentId,
-          commands: [],
-        });
+        this.broadcastAgentCommands(workspace.id, agentId, []);
     }
     this.refreshModels();
   }
@@ -2055,18 +1909,16 @@ export class Server {
         this.broadcastUI({ type: "agent_busy", workspaceId: wsId, agentId, streamAt });
         const ws = this.workspaces.get(wsId);
         if (ws) this.projects.showAwaiting(ws);
-        if (ws) this.syncUserTookOver(ws);
       },
       onAgentIdle: (wsId, agentId) => {
         this.broadcastUI({ type: "agent_idle", workspaceId: wsId, agentId });
         // A finished turn is the moment a PR is likely to have appeared or
         // moved; refresh it on the next scan instead of waiting a minute.
         const ws = this.workspaces.get(wsId);
-        if (ws) this.git.requestPrRefresh(ws.cwd);
-        if (ws) this.projects.workerIdle(ws);
-        if (ws) this.syncUserTookOver(ws);
-        if (ws) this.flushPendingLeadTools(ws);
-        const agent = ws?.agents.get(agentId);
+        if (!ws) return;
+        this.git.requestPrRefresh(ws.cwd);
+        this.workspaceTurnIdle(ws);
+        const agent = ws.agents.get(agentId);
         const provider = agent && this.quotaProviderForModel(agent.info.model);
         if (provider && this.uiClients.size > 0)
           this.refreshQuota({ force: false, providers: [provider] });
@@ -2074,15 +1926,13 @@ export class Server {
       onAgentState: (wsId, agentId, state) => {
         this.broadcastUI({ type: "agent_state", workspaceId: wsId, agentId, state });
         const ws = this.workspaces.get(wsId);
-        if (ws) this.projects.showAwaiting(ws);
-        if (ws && state === "idle") {
-          this.projects.workerIdle(ws);
-          this.syncUserTookOver(ws);
-          this.flushPendingLeadTools(ws);
-        }
+        if (ws) this.projects.showAwaiting(ws, true);
+        if (ws && state === "idle") this.workspaceTurnIdle(ws);
       },
-      onLeadTerminal: (w, agentId, reply, interrupted) =>
-        this.projects.recovery.terminal(w, agentId, reply, interrupted),
+      onLeadTerminal: (w, agentId, reply, interrupted, liveTurn) => {
+        this.projects.recovery.terminal(w, agentId, reply, interrupted);
+        if (liveTurn) this.cues.terminal(w, agentId, reply, interrupted);
+      },
       onLeadStop: (w, agentId) => this.projects.recovery.stop(w, agentId),
       prepareManualInput: (w, agentId, pair) => this.projects.recovery.manual(w, agentId, pair),
       onSaveNow: () => this.persistWorkspaceNow(id),
@@ -2100,7 +1950,7 @@ export class Server {
         this.deploy?.observe(true);
         this.broadcastUI({ type: "ui_dialog_request", dialog });
         const w = this.workspaces.get(id);
-        if (w) this.projects.showAwaiting(w);
+        if (w) this.projects.showAwaiting(w, true);
       },
       onUiDialogResolved: (dialog) => {
         this.broadcastUI({ type: "ui_dialog_resolved", ...dialog });
@@ -2112,19 +1962,13 @@ export class Server {
         this.refreshModels();
         const w = this.workspaces.get(wsId);
         const agent = w?.agents.get(agentId);
-        if (w && agent)
-          this.broadcastUI({ type: "agent_updated", workspaceId: wsId, agent: w.agentInfo(agent) });
+        if (w && agent) this.broadcastAgentUpdated(wsId, w.agentInfo(agent));
       },
       onRateLimit: (wsId, agentId, info) => this.handleRateLimit(wsId, agentId, info),
       onMessageRemoved: (wsId, messageId) =>
-        this.broadcastUI({
-          type: "message_removed",
-          workspaceId: wsId,
-          messageId,
-          queued: this.workspaces.get(wsId)?.hasQueuedInput,
-        }),
+        this.broadcastMessageRemoved(wsId, messageId, this.workspaces.get(wsId)?.hasQueuedInput),
       onAgentUpdated: (wsId, agent, transient) => {
-        this.broadcastUI({ type: "agent_updated", workspaceId: wsId, agent });
+        this.broadcastAgentUpdated(wsId, agent);
         if (!transient) this.persistWorkspace(wsId);
       },
       onAgentActivity: (wsId, agentId, activity) => {
@@ -2157,10 +2001,11 @@ export class Server {
     if (!this.restored) await this.restoring.catch(() => undefined);
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
     this.projects.close();
-    fs.unwatchFile(path.join(this.baseDir, "config.toml"));
+    fs.unwatchFile(yaatLayout(this.baseDir).configFile);
     for (const t of this.retryTimers.values()) clearTimeout(t);
     if (this.statusTimer) clearInterval(this.statusTimer);
     if (this.branchTimer) clearInterval(this.branchTimer);
+    await this.git.pending; // git retains its Windows cwd until the scan process exits.
     if (this.archiveTimer) clearInterval(this.archiveTimer);
     for (const ws of this.workspaces.values()) {
       try {
@@ -2189,6 +2034,10 @@ export class Server {
       if (result.status === "rejected")
         console.error("[close] host shutdown failed", result.reason);
   }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function initialCodexAuthState(): CodexAuthState {

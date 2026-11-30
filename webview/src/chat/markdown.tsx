@@ -27,51 +27,107 @@ import {
 import { codeText, copyText } from "./clipboard";
 import { useLocale } from "../i18n";
 import { t, useT } from "../i18n/chat";
-import { DiagramPreview, diagramLanguage, diagramSource } from "./DiagramPreview";
+import { Icon } from "../panels/Icon";
+import { AgentAvatar } from "../workspace/avatar";
+import { agentNameColor } from "../workspace/agents";
+import type { AgentInfo } from "../state/useServer";
+import {
+  DiagramPreview,
+  diagramLanguage,
+  diagramSource,
+  useDiagramPreview,
+  type DiagramLanguage,
+} from "./DiagramPreview";
 
-export function CopyButton({ text }: { text: () => string }) {
+const DiagramSlot = createContext("");
+
+export function CopyButton({
+  text,
+  label,
+  className,
+}: {
+  text: () => string;
+  label?: string;
+  className?: string;
+}) {
   const tr = useT();
   const [copied, setCopied] = useState(false);
+  const button = useRef<HTMLButtonElement>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(timer.current), []);
+  const name = copied ? tr("copied") : (label ?? tr("copy"));
   return (
     <button
-      className="copy-btn"
+      ref={button}
+      type="button"
+      className={className ? `copy-btn ${className}` : "copy-btn"}
+      aria-label={name}
+      title={name}
       onClick={() => {
         void copyText(text()).then((ok) => {
-          if (!ok) return;
+          if (!ok || !button.current) return;
           setCopied(true);
-          setTimeout(() => setCopied(false), 1500);
+          clearTimeout(timer.current);
+          timer.current = setTimeout(() => setCopied(false), 1500);
         });
       }}
     >
-      {copied ? tr("copied") : tr("copy")}
+      <Icon name={copied ? "check" : "copy"} />
     </button>
   );
 }
 
-export function CodeBlock({ children, node: _node, ...rest }: ComponentProps<"pre"> & ExtraProps) {
-  const preRef = useRef<HTMLPreElement>(null);
-  const [previewing, setPreviewing] = useState(false);
+type PreProps = ComponentProps<"pre">;
+
+function copyCode(pre: HTMLPreElement | null) {
+  const code = pre?.querySelector("code");
+  return code ? codeText(code) : "";
+}
+
+function DiagramCodeBlock({
+  language,
+  offset,
+  children,
+  ...rest
+}: PreProps & {
+  language: DiagramLanguage;
+  offset?: number;
+}) {
+  const pre = useRef<HTMLPreElement>(null);
+  const slot = useContext(DiagramSlot);
+  const view = useDiagramPreview(language, diagramSource(children), slot, offset);
+  return (
+    <>
+      <div className="code-block code-block--diagram">
+        <DiagramPreview {...view} copy={<CopyButton text={() => copyCode(pre.current)} />} />
+        <pre {...rest} ref={pre} hidden={!!(view.display || view.box)}>
+          {children}
+        </pre>
+      </div>
+      {/* Keep the error outside the frame that bounds the sticky actions. */}
+      {view.error && (
+        <p className="diagram-preview-error" role="alert">
+          Diagram preview failed: {view.error}
+        </p>
+      )}
+    </>
+  );
+}
+
+export function CodeBlock({ children, node, ...rest }: PreProps & ExtraProps) {
+  const pre = useRef<HTMLPreElement>(null);
   const language = diagramLanguage(children);
-  const source = language ? diagramSource(children) : "";
-  const text = () => {
-    const code = preRef.current?.querySelector("code");
-    return code ? codeText(code) : "";
-  };
-  // The button sits outside the <pre>: inside, it scrolled away with a wide
-  // block's lines.
+  if (language)
+    return (
+      <DiagramCodeBlock {...rest} language={language} offset={node?.position?.start.offset}>
+        {children}
+      </DiagramCodeBlock>
+    );
+  // The button sits outside the <pre>: inside, it scrolled away with a wide block's lines.
   return (
     <div className="code-block">
-      {language ? (
-        <DiagramPreview
-          language={language}
-          source={source}
-          onPreviewChange={setPreviewing}
-          copy={<CopyButton text={text} />}
-        />
-      ) : (
-        <CopyButton text={text} />
-      )}
-      <pre {...rest} ref={preRef} hidden={language !== null && previewing}>
+      <CopyButton text={() => copyCode(pre.current)} />
+      <pre {...rest} ref={pre}>
         {children}
       </pre>
     </div>
@@ -465,7 +521,56 @@ function remarkDetails() {
   return walk;
 }
 
-const mdComponents = { pre: CodeBlock, table: ScrollTable, a: Link, code: InlineCode };
+type WorkerReport = { agent: AgentInfo; prefix: string };
+const WorkerReportContext = createContext<WorkerReport | null>(null);
+
+function WorkerReportIdentity() {
+  const report = useContext(WorkerReportContext);
+  if (!report) return null;
+  return (
+    <span className="worker-report-prefix">
+      <span className="worker-report-avatar">
+        <AgentAvatar agent={report.agent} size={16} inline />
+      </span>
+      <span className="worker-report-agent" style={{ color: agentNameColor(report.agent.color) }}>
+        {report.agent.name}
+      </span>{" "}
+      {report.prefix}
+    </span>
+  );
+}
+
+// Decorate the first parsed text token in place so a soft line ending, a
+// Setext underline, or any other Markdown after the prefix keeps its meaning.
+function remarkWorkerReport(prefix: string) {
+  return () => (tree: MdNode) => {
+    const walk = (node: MdNode): boolean => {
+      for (const [index, child] of (node.children ?? []).entries()) {
+        if (child.type === "text") {
+          if (child.value?.startsWith(prefix)) {
+            child.value = child.value.slice(prefix.length);
+            node.children!.splice(index, 0, {
+              type: "workerReportIdentity",
+              data: { hName: "worker-report-identity" },
+            });
+          }
+          return true;
+        }
+        if (walk(child)) return true;
+      }
+      return false;
+    };
+    walk(tree);
+  };
+}
+
+const mdComponents = {
+  pre: CodeBlock,
+  table: ScrollTable,
+  a: Link,
+  code: InlineCode,
+  "worker-report-identity": WorkerReportIdentity,
+};
 // CommonMark opens **…** only where the ** is not stuck between a letter
 // and punctuation: in Chinese prose ("状态是**“done”**。") it stayed literal.
 const mdRemarkPlugins: Options["remarkPlugins"] = [
@@ -521,8 +626,20 @@ function useMathPlugins(needed: boolean): MathPlugins | null {
 // Markdown parsing + highlighting is the hottest path during streaming.
 // Memoized so a re-render only re-parses blocks whose text actually changed
 // (inline plugin arrays would defeat react-markdown's own memoization).
-type MdBlockProps = { children: string; thinking?: boolean };
-export const MdBlock = memo(function MdBlock({ children, thinking }: MdBlockProps) {
+type MdBlockProps = {
+  children: string;
+  thinking?: boolean;
+  diagramSlot?: string;
+  workerAgent?: AgentInfo;
+  workerPrefix?: string;
+};
+export const MdBlock = memo(function MdBlock({
+  children,
+  thinking,
+  diagramSlot,
+  workerAgent,
+  workerPrefix,
+}: MdBlockProps) {
   useLocale();
   const { text, hasMath } = useMemo(() => prepareSource(children, thinking), [children, thinking]);
   const math = useMathPlugins(hasMath);
@@ -540,25 +657,30 @@ export const MdBlock = memo(function MdBlock({ children, thinking }: MdBlockProp
   const remark = math?.remark ?? mdRemarkPlugins;
   const remarkPlugins = useMemo(
     () =>
-      refs || paths
+      refs || paths || workerPrefix
         ? [
             ...(remark ?? []),
             ...(refs ? [remarkIssueRefs(refs.pattern)] : []),
             ...(paths ? [remarkProsePaths(paths)] : []),
+            ...(workerPrefix ? [remarkWorkerReport(workerPrefix)] : []),
           ]
         : remark,
-    [refs, paths, remark],
+    [refs, paths, remark, workerPrefix],
   );
-  return (
-    <Markdown
-      remarkPlugins={remarkPlugins}
-      rehypePlugins={math?.rehype ?? mdRehypePlugins}
-      components={mdComponents}
-      urlTransform={urlTransform}
-    >
-      {text}
-    </Markdown>
+  const report = workerAgent && workerPrefix ? { agent: workerAgent, prefix: workerPrefix } : null;
+  const block = (
+    <WorkerReportContext.Provider value={report}>
+      <Markdown
+        remarkPlugins={remarkPlugins}
+        rehypePlugins={math?.rehype ?? mdRehypePlugins}
+        components={mdComponents}
+        urlTransform={urlTransform}
+      >
+        {text}
+      </Markdown>
+    </WorkerReportContext.Provider>
   );
+  return diagramSlot ? <DiagramSlot value={diagramSlot}>{block}</DiagramSlot> : block;
 });
 
 // Text written as markdown (a task, an objective's title or goal) shown in
@@ -713,7 +835,9 @@ export function StreamingMdBlock({ children, thinking }: MdBlockProps) {
       {markdownBlocks(children).map((block, i) => (
         <Fragment key={i}>
           {i > 0 && "\n"}
-          <MdBlock thinking={thinking}>{block}</MdBlock>
+          <MdBlock thinking={thinking} diagramSlot={i ? `chunk:${i}` : undefined}>
+            {block}
+          </MdBlock>
         </Fragment>
       ))}
     </>

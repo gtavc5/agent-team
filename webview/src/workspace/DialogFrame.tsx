@@ -40,7 +40,7 @@ type DialogKeys = {
   priority?: number;
 };
 
-function useDialogKeys(
+export function useDialogKeys(
   ref: RefObject<HTMLElement | null>,
   { onEscape, initialFocus = "[data-dialog-focus]", suspended, priority = 0 }: DialogKeys,
 ) {

@@ -1,15 +1,15 @@
-import { Fragment, useEffect, useState } from "react";
-import type {
-  UsageGranularity,
-  UsageJourney,
-  UsageObservation,
-  UsageOverview as OverviewData,
+import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  type UsageGranularity,
+  type UsageJourney,
+  type UsageObservation,
+  type UsageOverview as OverviewData,
+  usageUnits,
 } from "../../../shared/usage";
-import { useUsageT } from "../i18n/usage";
 import { DialogFrame } from "../workspace/DialogFrame";
 import { Icon } from "../panels/Icon";
-import { formatRecordTime, tokenParts, useUsageFormat } from "./format";
-import { UsageOverview, type TrendMode } from "./UsageOverview";
+import { useUsageT } from "../i18n/usage";
+import { count, share, tokenParts, UsageOverview, type TrendMode, usd } from "./UsageOverview";
 
 const sourceLabel: Record<UsageObservation["source"], string> = {
   acp: "ACP",
@@ -18,14 +18,61 @@ const sourceLabel: Record<UsageObservation["source"], string> = {
 };
 type RecordFilter = "workspace" | "session" | "turn";
 
-function recordTitle(row: UsageJourney["rows"][number], tr: ReturnType<typeof useUsageT>) {
-  if (!("kind" in row)) return row.model ?? tr("unknownModel");
-  if (row.kind === "compaction") {
-    if (row.source === "pi" && row.name === "Context compaction") return tr("piCompaction");
-    if (row.source === "codex" && row.name === "contextCompaction") return tr("codexCompaction");
-  }
-  return row.name;
+const localTime = (timeZone?: string) =>
+  new Intl.DateTimeFormat("en-GB", {
+    year: "numeric",
+    month: "short",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+    timeZone,
+  });
+const browserTime = localTime();
+
+export function formatRecordTime(date: Date, timeZone?: string) {
+  const format = timeZone ? localTime(timeZone) : browserTime;
+  const { day, month, year, hour, minute } = Object.fromEntries(
+    format.formatToParts(date).map(({ type, value }) => [type, value]),
+  );
+  return `${day} ${month} ${year}, ${hour}:${minute}`;
 }
+
+function field(label: string, value: ReactNode) {
+  return (
+    <>
+      <dt>{label}</dt>
+      <dd>{value}</dd>
+    </>
+  );
+}
+
+function selectField<T extends string>(
+  label: string,
+  value: T,
+  change: (value: T) => void,
+  options: ReactNode,
+  disabled?: boolean,
+) {
+  return (
+    <label className="dialog-field">
+      <span>{label}</span>
+      <select
+        value={value}
+        disabled={disabled}
+        onChange={(event) => change(event.target.value as T)}
+      >
+        {options}
+      </select>
+    </label>
+  );
+}
+
+const option = (value: string, label = value) => (
+  <option key={value} value={value}>
+    {label}
+  </option>
+);
 
 function JourneyRow({
   row,
@@ -35,16 +82,15 @@ function JourneyRow({
   onFilter: (field: RecordFilter, value: string) => void;
 }) {
   const tr = useUsageT();
-  const { count, share, usd, locale } = useUsageFormat();
   const date = row.timestamp === null ? null : new Date(row.timestamp);
-  const time = date && formatRecordTime(date, undefined, locale);
+  const iso = date?.toISOString();
   const filterButton = (field: RecordFilter, value: string, label = value) => (
     <button type="button" className="usage-filter-link" onClick={() => onFilter(field, value)}>
       {label}
     </button>
   );
   const event = "kind" in row;
-  const title = recordTitle(row, tr);
+  const title = event ? row.name : (row.model ?? tr("unknownModel"));
   return (
     <details className="usage-row">
       <summary tabIndex={0}>
@@ -55,64 +101,43 @@ function JourneyRow({
           {sourceLabel[row.source]} · {tr(event ? row.kind : row.unit)}
         </span>
         <span className="usage-row-time">
-          {date && time ? (
-            <time dateTime={date.toISOString()}>
-              <span>{time.utc}</span> <span>({time.local})</span>
-            </time>
-          ) : (
-            tr("unknownTime")
-          )}
+          {date ? <time dateTime={iso}>{formatRecordTime(date)}</time> : tr("unknownTime")}
         </span>
         <span className="usage-row-total">
           {!event &&
-            tr("tokens", {
-              count: count.format(row.input + row.cacheRead + row.cacheWrite + row.output),
-            })}
+            `${count.format(row.input + row.cacheRead + row.cacheWrite + row.output)} tokens`}
         </span>
       </summary>
       <dl className="usage-details">
-        <dt>{tr("id")}</dt>
-        <dd>{row.id}</dd>
-        {(row.workspaceId || row.workspaceName) && (
-          <>
-            <dt>{tr("workspace")}</dt>
-            <dd>
+        {iso && field(tr("timestampUtc"), <time dateTime={iso}>{iso}</time>)}
+        {field(tr("id"), row.id)}
+        {(row.workspaceId || row.workspaceName) &&
+          field(
+            tr("workspace"),
+            <>
               {row.workspaceName &&
                 filterButton("workspace", row.workspaceId ?? row.workspaceName, row.workspaceName)}
               {row.workspaceId && filterButton("workspace", row.workspaceId)}
-            </dd>
-          </>
-        )}
-        <dt>{tr("sessionId")}</dt>
-        <dd>{filterButton("session", row.sessionId)}</dd>
-        {!event && row.piSessionId && (
-          <>
-            <dt>{tr("piSessionId")}</dt>
-            <dd>{filterButton("session", row.piSessionId)}</dd>
-          </>
-        )}
-        {row.turnId !== undefined && (
-          <>
-            <dt>{tr("turn")}</dt>
-            <dd>{filterButton("turn", row.turnId)}</dd>
-          </>
-        )}
+            </>,
+          )}
+        {field(tr("sessionId"), filterButton("session", row.sessionId))}
+        {!event &&
+          row.piSessionId &&
+          field(tr("piSessionId"), filterButton("session", row.piSessionId))}
+        {row.turnId !== undefined && field(tr("turn"), filterButton("turn", row.turnId))}
         {!event && (
           <>
-            <dt>{tr("channel")}</dt>
-            <dd>{row.channel || tr("unknown")}</dd>
-            {tokenParts.map((key) => (
-              <Fragment key={key}>
-                <dt>{tr(key)}</dt>
-                <dd>{count.format(row[key])}</dd>
-              </Fragment>
-            ))}
-            {row.unit === "inference" && (
-              <>
-                <dt>{tr("cacheReadShare")}</dt>
-                <dd>{share(row.cacheRead, row.input + row.cacheRead + row.cacheWrite)}</dd>
-              </>
-            )}
+            {field(tr("channel"), row.channel || tr("unknown"))}
+            {tokenParts
+              .filter(([key]) => key !== "cacheWrite" || row.cacheWrite > 0)
+              .map(([key]) => (
+                <Fragment key={key}>{field(tr(key), count.format(row[key]))}</Fragment>
+              ))}
+            {row.unit === "inference" &&
+              field(
+                tr("cacheReadShare"),
+                share(row.cacheRead, row.input + row.cacheRead + row.cacheWrite),
+              )}
             <dt>{tr("price")}</dt>
             <dd>
               {tr(row.price.kind)}
@@ -140,17 +165,37 @@ function JourneyRow({
   );
 }
 
+const textFields = {
+  model: "model",
+  channel: "channel",
+  workspace: "workspace",
+  session: "session",
+} as const;
+type TextField = keyof typeof textFields;
+const textKeys = Object.keys(textFields) as TextField[];
+const containsKey = {
+  model: "modelContains",
+  channel: "channelContains",
+  workspace: "workspaceContains",
+  session: "sessionContains",
+} as const;
+const filterLabels = { ...textFields, source: "source", turn: "turn" } as const;
+type FilterField = keyof typeof filterLabels;
+const filterKeys = Object.keys(filterLabels) as FilterField[];
 const emptyDraft = { model: "", channel: "", workspace: "", session: "" };
 const emptyFilters = { ...emptyDraft, source: "", turn: "" };
-type FilterField = keyof typeof emptyFilters;
-const textKeys = Object.keys(emptyDraft) as (keyof typeof emptyDraft)[];
-const filterKeys = Object.keys(emptyFilters) as FilterField[];
-const ranges = ["24h", "7d", "30d", "90d"] as const;
-const units = ["inference", "turn", "session"] as const;
-type Range = (typeof ranges)[number];
+const ranges = {
+  "24h": "24h",
+  "7d": "7d",
+  "30d": "30d",
+  "90d": "90d",
+};
+const units = { inference: "inference", turn: "turn", session: "session" } as const;
+const defaultUnit = "inference";
+type ReportingUnit = UsageObservation["unit"];
+type Range = keyof typeof ranges;
 type WorkspaceOption = { id: string; name: string };
-const views = ["overview", "journey"] as const;
-type View = (typeof views)[number];
+type View = "overview" | "journey";
 type UsageSourceStatus = {
   incompleteSources: number;
   sourcesPending: boolean;
@@ -166,7 +211,7 @@ type UsageLoad =
   { version: number; status: "error" } | { version: number; status: "ready"; data: UsageData };
 
 function workspaceLabel({ id, name }: WorkspaceOption) {
-  return `${name} · ${id.slice(0, 8)}`;
+  return name === id ? id : `${name} · ${id.slice(0, 8)}`;
 }
 
 export function UsageDashboard({
@@ -177,14 +222,17 @@ export function UsageDashboard({
   workspaces?: readonly WorkspaceOption[];
 }) {
   const tr = useUsageT();
-  const { count, incomplete } = useUsageFormat();
+  const body = useRef<HTMLDivElement>(null);
+  const recordsTab = useRef<HTMLButtonElement>(null);
   const [mode, setMode] = useState<TrendMode>("types");
   const [view, setView] = useState<View>("overview");
   const [range, setRange] = useState<Range>("30d");
-  const [unit, setUnit] = useState<UsageObservation["unit"]>("inference");
+  const [unit, setUnit] = useState<ReportingUnit>(defaultUnit);
+  const [availableUnits, setAvailableUnits] = useState<ReportingUnit[]>([]);
   const [granularity, setGranularity] = useState<UsageGranularity>("day");
   const [filters, setFilters] = useState(emptyFilters);
   const [draft, setDraft] = useState(emptyDraft);
+  const [drilldown, setDrilldown] = useState<WorkspaceOption | null>(null);
   const [knownModels, setKnownModels] = useState<string[]>([]);
   const [request, setRequest] = useState<{
     version: number;
@@ -206,16 +254,17 @@ export function UsageDashboard({
   };
   const changeFilter = (field: FilterField, value: string) => {
     setFilters((previous) => ({ ...previous, [field]: value }));
-    if (field in emptyDraft) setDraft((previous) => ({ ...previous, [field]: value }));
-    navigate();
+    if (field in textFields) setDraft((previous) => ({ ...previous, [field]: value }));
+    navigate(1, drilldown ? request.until : undefined);
   };
   const shortRange = range === "24h" || range === "7d";
   const params = new URLSearchParams({ range, unit, granularity });
   for (const field of filterKeys) if (filters[field]) params.set(field, filters[field]);
   if (view === "journey") {
     params.set("page", String(request.page));
-    if (request.until !== undefined) params.set("until", String(request.until));
+    if (drilldown) params.set("workspaceId", drilldown.id);
   }
+  if (request.until !== undefined) params.set("until", String(request.until));
   if (request.refresh) params.set("refresh", "1");
   const url = `api/usage/${view}?${params}`;
 
@@ -230,7 +279,7 @@ export function UsageDashboard({
         > | null;
         if (controller.signal.aborted) return;
         if (!payload) throw new Error("Usage response missing");
-        const { incompleteSources, since, until } = payload;
+        const { incompleteSources, since, until, availableUnits: foundUnits } = payload;
         if (
           incompleteSources === undefined ||
           !Number.isSafeInteger(incompleteSources) ||
@@ -242,6 +291,8 @@ export function UsageDashboard({
           since >= until
         )
           throw new Error("Usage source status or window missing");
+        if (!Array.isArray(foundUnits) || foundUnits.some((value) => !usageUnits.includes(value)))
+          throw new Error("Usage reporting units missing");
         const status = {
           incompleteSources,
           sourcesPending: payload.sourcesPending === true,
@@ -253,6 +304,7 @@ export function UsageDashboard({
           if (
             !Array.isArray(payload.trend) ||
             !Array.isArray(payload.ranking) ||
+            !Array.isArray(payload.sessionRanking) ||
             !payload.costs ||
             typeof payload.count !== "number" ||
             typeof payload.promptBearing !== "number"
@@ -279,6 +331,18 @@ export function UsageDashboard({
           data = { view, payload: payload as UsageJourney, unit, granularity, filters, ...status };
           setJump(String(page));
         }
+        setAvailableUnits(foundUnits);
+        // A ledger with only a non-default unit should open on the available records.
+        if (unit === defaultUnit && foundUnits.length === 1 && foundUnits[0] !== unit) {
+          setUnit(foundUnits[0]);
+          setRequest((previous) => ({
+            ...previous,
+            version: previous.version + 1,
+            refresh: false,
+            until,
+          }));
+          return;
+        }
         const ready = { version, status: "ready" as const, data };
         setRetained(ready);
         setLoad(ready);
@@ -296,6 +360,7 @@ export function UsageDashboard({
   const data = displayed?.data ?? null;
   const journey = data?.view === "journey" ? data.payload : null;
   const activeFilters = filterKeys.filter((field) => filters[field]);
+  const activeCount = activeFilters.length + Number(drilldown !== null);
   const lastPage = journey ? Math.max(1, Math.ceil(journey.total / journey.pageSize)) : 1;
   const canPaginate = current?.status === "ready";
   const goToPage = (page: number) => {
@@ -310,12 +375,31 @@ export function UsageDashboard({
     )
       navigate(page, request.until ?? data.until);
   };
+  const pageButton = (
+    icon: "first" | "previous" | "next" | "last",
+    label: string,
+    title: string,
+    target: number,
+    blocked: boolean,
+  ) => (
+    <button
+      type="button"
+      className="btn-secondary usage-page-button"
+      aria-label={label}
+      title={title}
+      disabled={!canPaginate || !journey || blocked}
+      onClick={() => goToPage(target)}
+    >
+      <Icon name={icon} />
+    </button>
+  );
+  const page = journey?.page ?? request.page;
   const selectedWorkspace = workspaces.find(({ id }) => id === filters.workspace);
   const loadState = data
     ? !current
-      ? "Updating usage…"
+      ? tr("updatingUsage")
       : current.status === "error"
-        ? "Update failed · previous results"
+        ? tr("updateFailed")
         : ""
     : "";
   return (
@@ -336,79 +420,75 @@ export function UsageDashboard({
     >
       <div className="usage-toolbar">
         <div className="bp-views usage-views" role="group" aria-label={tr("views")}>
-          {views.map((value) => (
+          {(
+            [
+              ["overview", tr("overview")],
+              ["journey", tr("journey")],
+            ] as const
+          ).map(([value, label]) => (
             <button
               key={value}
               type="button"
+              ref={value === "journey" ? recordsTab : undefined}
               aria-pressed={view === value}
               onClick={() => {
                 if (view !== value) {
                   setView(value);
-                  navigate();
+                  setDrilldown(null);
+                  const pinned =
+                    request.until ?? (current?.status === "ready" ? data?.until : undefined);
+                  if (drilldown && body.current) body.current.scrollTop = 0;
+                  navigate(1, drilldown ? pinned : undefined);
                 }
               }}
             >
-              {tr(value)}
+              {label}
             </button>
           ))}
         </div>
         <div className="usage-quick-filters">
-          <label className="dialog-field">
-            <span>{tr("window")}</span>
-            <select
-              value={range}
-              onChange={(event) => {
-                const next = event.target.value as Range;
-                setRange(next);
-                setGranularity(next === "24h" ? "hour" : "day");
-                navigate();
-              }}
-            >
-              {ranges.map((value) => (
-                <option key={value} value={value}>
-                  {tr(value)}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="dialog-field">
-            <span>{tr("granularity")}</span>
-            <select
-              value={granularity}
-              disabled={!shortRange}
-              onChange={(event) => {
-                setGranularity(event.target.value as UsageGranularity);
-                navigate();
-              }}
-            >
-              <option value="day">{tr("day")}</option>
-              {shortRange && <option value="hour">{tr("hour")}</option>}
-            </select>
-          </label>
-          <label className="dialog-field">
-            <span>{tr("reportingUnit")}</span>
-            <select
-              value={unit}
-              onChange={(event) => {
-                setUnit(event.target.value as UsageObservation["unit"]);
-                navigate();
-              }}
-            >
-              {units.map((value) => (
-                <option key={value} value={value}>
-                  {tr(value)}
-                </option>
-              ))}
-            </select>
-          </label>
+          {selectField(
+            tr("window"),
+            range,
+            (next) => {
+              setRange(next);
+              setGranularity(next === "24h" ? "hour" : "day");
+              navigate();
+            },
+            Object.keys(ranges).map((value) => option(value, tr(value as Range))),
+          )}
+          {selectField(
+            tr("granularity"),
+            granularity,
+            (next) => {
+              setGranularity(next);
+              navigate();
+            },
+            <>
+              {option("day", tr("day"))}
+              {shortRange && option("hour", tr("hour"))}
+            </>,
+            !shortRange,
+          )}
+          {(unit !== defaultUnit || availableUnits.length > 1) &&
+            selectField(
+              tr("reportingUnit"),
+              unit,
+              (next) => {
+                setUnit(next);
+                navigate(1, request.until);
+              },
+              usageUnits
+                .filter((value) => value === unit || availableUnits.includes(value))
+                .map((value) => option(value, tr(units[value]))),
+            )}
         </div>
       </div>
-      <div className="dialog-body usage-body" aria-busy={!current}>
+      <div ref={body} className="dialog-body usage-body" aria-busy={!current}>
         <details className="usage-filters">
           <summary tabIndex={0}>
-            {activeFilters.length > 0
-              ? tr("filtersWithCount", { count: activeFilters.length })
-              : tr("filters")}
+            {tr("filters")}
+            {activeCount > 0 && tr("filtersWithCount", { count: activeCount })}
           </summary>
           <form
             onSubmit={(event) => {
@@ -421,65 +501,48 @@ export function UsageDashboard({
               };
               setDraft(applied);
               setFilters((previous) => ({ ...previous, ...applied }));
-              navigate();
+              navigate(1, drilldown ? request.until : undefined);
             }}
           >
             <div className="usage-filter-grid">
-              <label className="dialog-field">
-                <span>{tr("source")}</span>
-                <select
-                  value={filters.source}
-                  onChange={(event) => changeFilter("source", event.target.value)}
-                >
-                  <option value="">{tr("allSources")}</option>
-                  {Object.entries(sourceLabel).map(([value, label]) => (
-                    <option key={value} value={value}>
-                      {label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="dialog-field">
-                <span>{tr("workspace")}</span>
-                <select
-                  value={filters.workspace}
-                  onChange={(event) => changeFilter("workspace", event.target.value)}
-                >
-                  <option value="">{tr("allWorkspaces")}</option>
-                  {!selectedWorkspace && filters.workspace && (
-                    <option value={filters.workspace}>
-                      {tr("textFilter", { value: filters.workspace })}
-                    </option>
-                  )}
-                  {workspaces.map((workspace) => (
-                    <option key={workspace.id} value={workspace.id}>
-                      {workspaceLabel(workspace)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="dialog-field">
-                <span>{tr("model")}</span>
-                <select
-                  value={filters.model}
-                  onChange={(event) => changeFilter("model", event.target.value)}
-                >
-                  <option value="">{tr("allModels")}</option>
-                  {filters.model && !knownModels.includes(filters.model) && (
-                    <option value={filters.model}>
-                      {tr("textFilter", { value: filters.model })}
-                    </option>
-                  )}
-                  {knownModels.map((model) => (
-                    <option key={model} value={model}>
-                      {model}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              {selectField(
+                tr("source"),
+                filters.source,
+                (value) => changeFilter("source", value),
+                <>
+                  {option("", tr("allSources"))}
+                  {Object.entries(sourceLabel).map(([value, label]) => option(value, label))}
+                </>,
+              )}
+              {selectField(
+                tr("workspace"),
+                filters.workspace,
+                (value) => changeFilter("workspace", value),
+                <>
+                  {option("", tr("allWorkspaces"))}
+                  {!selectedWorkspace &&
+                    filters.workspace &&
+                    option(filters.workspace, tr("textFilter", { value: filters.workspace }))}
+                  {workspaces.map((workspace) => option(workspace.id, workspaceLabel(workspace)))}
+                </>,
+              )}
+              {selectField(
+                tr("model"),
+                filters.model,
+                (value) => changeFilter("model", value),
+                <>
+                  {option("", tr("allModels"))}
+                  {filters.model &&
+                    !knownModels.includes(filters.model) &&
+                    option(filters.model, tr("textFilter", { value: filters.model }))}
+                  {knownModels.map((model) => option(model))}
+                </>,
+              )}
               {textKeys.map((field) => (
                 <label className="dialog-field" key={field}>
-                  <span>{tr(`${field}Contains`)}</span>
+                  <span>
+                    {field === "session" ? tr("sessionContains") : tr(containsKey[field])}
+                  </span>
                   <input
                     maxLength={256}
                     value={draft[field]}
@@ -492,11 +555,9 @@ export function UsageDashboard({
             </div>
             <div className="usage-controls">
               <button type="submit" className="btn-secondary">
-                {tr(
-                  textKeys.some((field) => draft[field] !== filters[field])
-                    ? "applyChanges"
-                    : "applyFilters",
-                )}
+                {textKeys.some((field) => draft[field] !== filters[field])
+                  ? tr("applyChanges")
+                  : tr("applyFilters")}
               </button>
               <button
                 type="button"
@@ -504,7 +565,8 @@ export function UsageDashboard({
                 onClick={() => {
                   setDraft(emptyDraft);
                   setFilters(emptyFilters);
-                  navigate();
+                  setDrilldown(null);
+                  navigate(1, drilldown ? request.until : undefined);
                 }}
               >
                 {tr("clearFilters")}
@@ -512,8 +574,25 @@ export function UsageDashboard({
             </div>
           </form>
         </details>
-        {activeFilters.length > 0 && (
+        {activeCount > 0 && (
           <ul className="bp-chips usage-chips" aria-label={tr("activeFilters")}>
+            {drilldown && (
+              <li>
+                <button
+                  type="button"
+                  className="bp-chip"
+                  aria-pressed={true}
+                  aria-label={tr("removePanelSessionFilter", { value: workspaceLabel(drilldown) })}
+                  onClick={() => {
+                    setDrilldown(null);
+                    navigate(1, request.until);
+                  }}
+                >
+                  {tr("panelSession", { value: workspaceLabel(drilldown) })}{" "}
+                  <span aria-hidden="true">×</span>
+                </button>
+              </li>
+            )}
             {activeFilters.map((field) => {
               const value =
                 field === "workspace" && selectedWorkspace
@@ -527,10 +606,13 @@ export function UsageDashboard({
                     type="button"
                     className="bp-chip"
                     aria-pressed={true}
-                    aria-label={tr("removeFilter", { field: tr(field).toLowerCase(), value })}
+                    aria-label={tr("removeFilter", {
+                      field: tr(filterLabels[field]).toLowerCase(),
+                      value,
+                    })}
                     onClick={() => changeFilter(field, "")}
                   >
-                    {tr("labeledValue", { field: tr(field), value })}{" "}
+                    {tr("labeledValue", { field: tr(filterLabels[field]), value })}{" "}
                     <span aria-hidden="true">×</span>
                   </button>
                 </li>
@@ -554,7 +636,11 @@ export function UsageDashboard({
           </p>
         )}
         {data?.view === "journey" && data.incompleteSources > 0 && (
-          <p className="usage-notice usage-warning">{incomplete(data.incompleteSources)}</p>
+          <p className="usage-notice usage-warning">
+            {tr(data.incompleteSources === 1 ? "sourceIncomplete" : "sourcesIncomplete", {
+              count: count.format(data.incompleteSources),
+            })}
+          </p>
         )}
         {data?.view === "overview" && (
           <UsageOverview
@@ -569,12 +655,20 @@ export function UsageDashboard({
             unit={data.unit}
             model={data.filters.model}
             onModelChange={(model: string) => changeFilter("model", model)}
+            canOpenSession={current?.status === "ready"}
+            onSessionSelect={({ workspaceId, workspaceName }) => {
+              if (body.current) body.current.scrollTop = 0;
+              recordsTab.current?.focus({ preventScroll: true });
+              setDrilldown({ id: workspaceId, name: workspaceName || workspaceId });
+              setView("journey");
+              navigate(1, data.until);
+            }}
           />
         )}
         {journey && data && (
           <section aria-label={tr("journey")}>
             <p className="usage-journey-note">
-              {tr("recordsOrder")}
+              {tr("recordsOrderLocal")}
               {(data.filters.model || data.filters.channel) && ` · ${tr("eventsExcluded")}`}
             </p>
             {!journey.rows.length ? (
@@ -617,26 +711,8 @@ export function UsageDashboard({
                   })
                 : tr("pageStatus", { page: request.page })}
             </span>
-            <button
-              type="button"
-              className="btn-secondary usage-page-button"
-              aria-label={tr("first")}
-              title={tr("firstPage")}
-              disabled={!canPaginate || !journey || journey.page <= 1}
-              onClick={() => goToPage(1)}
-            >
-              <Icon name="first" />
-            </button>
-            <button
-              type="button"
-              className="btn-secondary usage-page-button"
-              aria-label={tr("previous")}
-              title={tr("previousPage")}
-              disabled={!canPaginate || !journey || journey.page <= 1}
-              onClick={() => journey && goToPage(journey.page - 1)}
-            >
-              <Icon name="previous" />
-            </button>
+            {pageButton("first", tr("first"), tr("firstPage"), 1, page <= 1)}
+            {pageButton("previous", tr("previous"), tr("previousPage"), page - 1, page <= 1)}
             <input
               aria-label={tr("pageNumber")}
               type="number"
@@ -650,26 +726,8 @@ export function UsageDashboard({
             <button type="submit" className="btn-secondary" disabled={!canPaginate || !journey}>
               {tr("jump")}
             </button>
-            <button
-              type="button"
-              className="btn-secondary usage-page-button"
-              aria-label={tr("next")}
-              title={tr("nextPage")}
-              disabled={!canPaginate || !journey || journey.page >= lastPage}
-              onClick={() => journey && goToPage(journey.page + 1)}
-            >
-              <Icon name="next" />
-            </button>
-            <button
-              type="button"
-              className="btn-secondary usage-page-button"
-              aria-label={tr("last")}
-              title={tr("lastPage")}
-              disabled={!canPaginate || !journey || journey.page >= lastPage}
-              onClick={() => goToPage(lastPage)}
-            >
-              <Icon name="last" />
-            </button>
+            {pageButton("next", tr("next"), tr("nextPage"), page + 1, page >= lastPage)}
+            {pageButton("last", tr("last"), tr("lastPage"), lastPage, page >= lastPage)}
           </form>
         )}
         <button

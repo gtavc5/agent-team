@@ -175,7 +175,7 @@ describe("Sidebar and groups localization", () => {
     expect(screen.getByText("隔离")).toBeTruthy();
     expect(screen.getByText("轮到你")).toBeTruthy();
     expect(screen.getByTitle("1 个等待你回复")).toBeTruthy();
-    expect(screen.queryByText("CPU")).toBeNull();
+    expect(container.querySelector(".system-resources")!.getAttribute("aria-hidden")).toBe("true");
     fireEvent.click(screen.getByRole("button", { name: "调试工具（服务诊断：离线）" }));
     expect(screen.getByText("CPU")).toBeTruthy();
     expect(screen.getByText("内存")).toBeTruthy();

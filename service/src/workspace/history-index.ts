@@ -1,11 +1,6 @@
+import { openPrivateDatabase } from "../storage/layout";
 import * as fs from "fs";
-import * as path from "path";
-import {
-  DatabaseSync,
-  type SQLInputValue,
-  type SQLOutputValue,
-  type StatementSync,
-} from "node:sqlite";
+import type { DatabaseSync, SQLInputValue, SQLOutputValue, StatementSync } from "node:sqlite";
 import type { StreamEvent } from "../session/types";
 import type { Message } from "./workspace";
 
@@ -94,12 +89,13 @@ function walk(
     tool: string | null = null,
     call = -1,
     durationMs?: number,
+    role: string | null = null,
     ownerTaskId = subagentTaskId,
   ) => {
     if (!text?.trim()) return -1;
     out.push({
       kind,
-      role: null,
+      role,
       tool,
       depth,
       subagentTaskId: ownerTaskId,
@@ -113,19 +109,11 @@ function walk(
     switch (e.kind) {
       case "text":
         // In the conversation itself this is the message's own text.
-        if (depth > 0 && e.content.trim()) {
-          out.push({
-            kind: "said",
-            role: "subagent",
-            tool: null,
-            depth,
-            subagentTaskId,
-            text: e.content,
-          });
-        }
+        if (depth > 0) add("said", e.content, null, -1, undefined, "subagent");
         break;
       case "thinking":
-        add("thinking", e.content);
+      case "error":
+        add(e.kind, e.content);
         break;
       case "tool_use": {
         const tool = toolOf(e);
@@ -140,9 +128,6 @@ function walk(
         add("tool_output", e.content.replace(ANSI, ""), of?.tool ?? null, of?.call ?? -1);
         break;
       }
-      case "error":
-        add("error", e.content);
-        break;
       case "subagent_start": {
         const sa = e.subagent;
         if (!sa) break;
@@ -153,9 +138,26 @@ function walk(
           sa.agentType ?? null,
           -1,
           sa.durationMs,
+          null,
           childTaskId,
         );
-        walk(sa.events ?? [], depth + 1, out, childTaskId);
+        const trace = sa.events ?? [];
+        walk(trace, depth + 1, out, childTaskId);
+        // New Pi traces store the final answer only as a summary. Older traces
+        // (and some other backends) already index the same answer as a text step.
+        const summary = sa.summary;
+        if (
+          summary?.trim() &&
+          !trace.some((step) => step.kind === "text" && step.content === summary)
+        )
+          out.push({
+            kind: "said",
+            role: "subagent",
+            tool: null,
+            depth: depth + 1,
+            subagentTaskId: childTaskId,
+            text: summary,
+          });
         break;
       }
     }
@@ -269,10 +271,7 @@ function regexpFunctions(db: DatabaseSync): void {
   const compile = (pattern: string, flags: string) => {
     const key = `${flags}/${pattern}`;
     let re = cache.get(key);
-    if (!re) {
-      re = new RegExp(pattern, flags);
-      cache.set(key, re);
-    }
+    if (!re) cache.set(key, (re = new RegExp(pattern, flags)));
     return re;
   };
   const str = (v: SQLOutputValue) =>
@@ -321,30 +320,28 @@ function matchingLines(text: string, q: SearchQuery, re: RegExp | null) {
   const terms = q.caseSensitive ? q.terms : q.terms.map((t) => t.toLowerCase());
   // Where the pattern or a word is in the line; -1 for neither.
   const at = (line: string): number => {
-    const found: number[] = [];
-    const m = re?.exec(line);
-    if (m) found.push(m.index);
+    let first = re?.exec(line)?.index ?? Infinity;
     const hay = q.caseSensitive ? line : line.toLowerCase();
-    for (const t of terms) {
-      const i = hay.indexOf(t);
-      if (i >= 0) found.push(i);
+    for (const term of terms) {
+      const index = hay.indexOf(term);
+      if (index >= 0) first = Math.min(first, index);
     }
-    return found.length ? Math.min(...found) : -1;
+    return Number.isFinite(first) ? first : -1;
   };
-  const matches: Array<{ i: number; pos: number }> = [];
+  const matches: Array<[number, number]> = [];
   all.forEach((line, i) => {
     const pos = at(line);
-    if (pos >= 0) matches.push({ i, pos });
+    if (pos >= 0) matches.push([i, pos]);
   });
   const shown = matches.slice(0, max);
   const context = q.context ?? 0;
   const keep = new Map<number, number>();
-  for (const m of shown) {
-    for (let j = Math.max(0, m.i - context); j <= Math.min(all.length - 1, m.i + context); j++) {
+  for (const [i] of shown) {
+    for (let j = Math.max(0, i - context); j <= Math.min(all.length - 1, i + context); j++) {
       if (!keep.has(j)) keep.set(j, -1);
     }
   }
-  for (const m of shown) keep.set(m.i, m.pos);
+  for (const [i, pos] of shown) keep.set(i, pos);
   const lines = [...keep.entries()]
     .sort((a, b) => a[0] - b[0])
     .map(([i, pos]) => ({ n: i + 1, text: clip(all[i], Math.max(pos, 0)), match: pos >= 0 }));
@@ -359,66 +356,52 @@ const escapeLike = (s: string) => s.replace(/[\\%_]/g, (c) => `\\${c}`);
 function conditions(q: SearchQuery, withKinds = true) {
   const where: string[] = [];
   const params: SQLInputValue[] = [];
+  const add = (sql: string, ...values: SQLInputValue[]) => {
+    where.push(sql);
+    params.push(...values);
+  };
   const quote = (t: string) => `"${t.replace(/"/g, '""')}"`;
   // Trigrams: a word of fewer than three characters has none to look up.
   const indexed = q.terms.filter((t) => [...t].length >= 3);
-  if (indexed.length) {
-    where.push("e.id in (select rowid from entries_fts where entries_fts match ?)");
-    params.push(indexed.map(quote).join(" "));
-  }
-  for (const t of q.terms) {
-    if (q.caseSensitive) {
-      where.push("instr(e.text, ?) > 0");
-      params.push(t);
-    } else if ([...t].length < 3) {
-      where.push("instr(fold(e.text), ?) > 0");
-      params.push(t.toLowerCase());
-    }
-  }
-  if (q.regex) {
-    where.push(q.caseSensitive ? "regexp(?, e.text)" : "iregexp(?, e.text)");
-    params.push(q.regex);
-  }
-  if (withKinds && q.kinds?.length) {
-    where.push("e.kind in (select value from json_each(?))");
-    params.push(JSON.stringify(q.kinds));
-  }
-  if (q.tool) {
-    where.push("(lower(e.tool) = lower(?) or lower(e.tool) like ? escape '\\')");
-    params.push(q.tool, `%\\_\\_${escapeLike(q.tool.toLowerCase())}`);
-  }
-  if (q.call) {
-    where.push(
-      "exists (select 1 from entries c where c.id = e.call and instr(fold(c.text), ?) > 0)",
+  if (indexed.length)
+    add(
+      "e.id in (select rowid from entries_fts where entries_fts match ?)",
+      indexed.map(quote).join(" "),
     );
-    params.push(q.call.toLowerCase());
+  for (const t of q.terms) {
+    if (q.caseSensitive) add("instr(e.text, ?) > 0", t);
+    else if ([...t].length < 3) add("instr(fold(e.text), ?) > 0", t.toLowerCase());
   }
+  if (q.regex) add(q.caseSensitive ? "regexp(?, e.text)" : "iregexp(?, e.text)", q.regex);
+  if (withKinds && q.kinds?.length)
+    add("e.kind in (select value from json_each(?))", JSON.stringify(q.kinds));
+  if (q.tool)
+    add(
+      "(lower(e.tool) = lower(?) or lower(e.tool) like ? escape '\\')",
+      q.tool,
+      `%\\_\\_${escapeLike(q.tool.toLowerCase())}`,
+    );
+  if (q.call)
+    add(
+      "exists (select 1 from entries c where c.id = e.call and instr(fold(c.text), ?) > 0)",
+      q.call.toLowerCase(),
+    );
   if (q.sessions) {
     // Over many sessions their index would fetch every entry of them all to
     // sort it (1.6 s for a one-letter word over the whole history): walking
     // entries_ts newest first stops at the limit instead. Over a few, the
     // index is the short way.
     const many = q.sessions.length > MANY_SESSIONS;
-    where.push(`${many ? "+" : ""}e.session in (select value from json_each(?))`);
-    params.push(JSON.stringify(q.sessions));
+    add(
+      `${many ? "+" : ""}e.session in (select value from json_each(?))`,
+      JSON.stringify(q.sessions),
+    );
   }
-  if (q.message) {
-    where.push("e.message = ?");
-    params.push(q.message);
-  }
-  if (q.since != null) {
-    where.push("e.ts >= ?");
-    params.push(q.since);
-  }
-  if (q.until != null) {
-    where.push("e.ts < ?");
-    params.push(q.until);
-  }
-  if (q.depth) where.push(q.depth === "main" ? "e.depth = 0" : "e.depth > 0");
-  if (q.subagentTaskId != null) {
-    where.push("e.subagent_task_id = ?");
-    params.push(q.subagentTaskId);
-  }
+  if (q.message) add("e.message = ?", q.message);
+  if (q.since != null) add("e.ts >= ?", q.since);
+  if (q.until != null) add("e.ts < ?", q.until);
+  if (q.depth) add(q.depth === "main" ? "e.depth = 0" : "e.depth > 0");
+  if (q.subagentTaskId != null) add("e.subagent_task_id = ?", q.subagentTaskId);
   return { where: where.length ? `where ${where.join(" and ")}` : "", params };
 }
 
@@ -433,7 +416,6 @@ export class HistoryIndex {
     readonly file: string,
     readonly historyFile: string,
   ) {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
     try {
       this.db = this.open();
     } catch (e) {
@@ -450,9 +432,7 @@ export class HistoryIndex {
   }
 
   private open(): DatabaseSync {
-    let db = new DatabaseSync(this.file);
-    // Before WAL mode: SQLite gives its side files the file's permissions.
-    fs.chmodSync(this.file, 0o600);
+    let db = openPrivateDatabase(this.file);
     try {
       const { user_version } = db.prepare("pragma user_version").get() as {
         user_version: number;
@@ -462,8 +442,7 @@ export class HistoryIndex {
       } else {
         db.close();
         this.remove();
-        db = new DatabaseSync(this.file);
-        fs.chmodSync(this.file, 0o600);
+        db = openPrivateDatabase(this.file);
         db.exec(`
           pragma journal_mode = wal;
           create table docs (
@@ -558,14 +537,7 @@ export class HistoryIndex {
       .all() as Array<{ session: string; id: string; hash: string; status: string }>) {
       const k = key(r.session, r.id);
       present.add(k);
-      if (
-        r.status === "streaming" ||
-        r.status === "queued" ||
-        r.status === "starting" ||
-        r.status === "dispatching"
-      ) {
-        continue;
-      }
+      if (["streaming", "queued", "starting", "dispatching"].includes(r.status)) continue;
       if (indexed.get(k) !== r.hash) out.push({ session: r.session, message: r.id });
     }
     for (const k of indexed.keys()) {
@@ -578,7 +550,7 @@ export class HistoryIndex {
 
   private openSource(): DatabaseSync | null {
     if (!this.source && fs.existsSync(this.historyFile)) {
-      this.source = new DatabaseSync(this.historyFile, { readOnly: true, timeout: 5000 });
+      this.source = openPrivateDatabase(this.historyFile, { readOnly: true, timeout: 5000 });
     }
     return this.source;
   }
@@ -729,48 +701,32 @@ export function querySql(
   sessions: SessionRow[],
   maxRows: number,
 ): SqlResult {
-  const db = new DatabaseSync(file, { readOnly: true });
-  try {
-    db.exec(`attach database '${historyFile.replace(/'/g, "''")}' as history`);
-    regexpFunctions(db);
-    db.exec(`create temp table sessions (
+  using db = openPrivateDatabase(file, { readOnly: true });
+  db.exec(`attach database '${historyFile.replace(/'/g, "''")}' as history`);
+  regexpFunctions(db);
+  db.exec(`create temp table sessions (
       id text primary key, name text, cwd text, project text, role text,
       created_at integer, last_active integer, archived_at integer)`);
-    const insert = db.prepare("insert into temp.sessions values (?, ?, ?, ?, ?, ?, ?, ?)");
-    for (const s of sessions) {
-      insert.run(
-        s.id,
-        s.name,
-        s.cwd,
-        s.project,
-        s.role,
-        s.created_at,
-        s.last_active,
-        s.archived_at,
-      );
-    }
-    db.exec(`
+  const insert = db.prepare("insert into temp.sessions values (?, ?, ?, ?, ?, ?, ?, ?)");
+  for (const s of sessions) {
+    insert.run(s.id, s.name, s.cwd, s.project, s.role, s.created_at, s.last_active, s.archived_at);
+  }
+  db.exec(`
       create temp view entries as
         select * from main.entries where session in (select id from temp.sessions);
       create temp view messages as
         select * from history.messages where session in (select id from temp.sessions);
     `);
-    const statement = db.prepare(query);
-    const plain = (v: SQLOutputValue): SqlValue =>
-      v instanceof Uint8Array ? `<${v.length} bytes>` : typeof v === "bigint" ? Number(v) : v;
-    const rows: Array<Record<string, SqlValue>> = [];
-    let truncated = false;
-    for (const row of statement.iterate()) {
-      if (rows.length === maxRows) {
-        truncated = true;
-        break;
-      }
-      rows.push(Object.fromEntries(Object.entries(row).map(([k, v]) => [k, plain(v)])));
-    }
-    return { columns: statement.columns().map((c) => c.name), rows, truncated };
-  } finally {
-    db.close();
+  const statement = db.prepare(query);
+  const plain = (v: SQLOutputValue): SqlValue =>
+    v instanceof Uint8Array ? `<${v.length} bytes>` : typeof v === "bigint" ? Number(v) : v;
+  const rows: Array<Record<string, SqlValue>> = [];
+  for (const row of statement.iterate()) {
+    if (rows.length === maxRows)
+      return { columns: statement.columns().map((c) => c.name), rows, truncated: true };
+    rows.push(Object.fromEntries(Object.entries(row).map(([k, v]) => [k, plain(v)])));
   }
+  return { columns: statement.columns().map((c) => c.name), rows, truncated: false };
 }
 
 export interface SqlRequest {

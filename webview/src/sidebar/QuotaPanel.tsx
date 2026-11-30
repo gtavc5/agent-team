@@ -3,6 +3,7 @@ import type { QuotaState } from "../../../shared/quota";
 import { formatRelative } from "../format";
 import { Icon } from "../panels/Icon";
 import { useWorkspaceT } from "../i18n/workspace";
+import { SidebarDisclosure } from "./SidebarDisclosure";
 import {
   detailWindowLabel,
   formatShortDateTime,
@@ -102,7 +103,7 @@ export function QuotaPanel({
                   title={isUnavailable ? `${rowLabel} — ${statusText}` : rowLabel}
                 >
                   <span className="quota-caret" aria-hidden="true">
-                    {open ? "▾" : "▸"}
+                    ▸
                   </span>{" "}
                   <span className="quota-name">{rowLabel}</span>{" "}
                   <span className="quota-summary">
@@ -140,8 +141,8 @@ export function QuotaPanel({
                     })}
                   </span>
                 </button>
-                {open && (
-                  <div id={detailsId} className="quota-details">
+                <SidebarDisclosure id={detailsId} className="quota-details" open={open}>
+                  <div className="quota-details-content">
                     {isUnavailable && (
                       <div className={isError ? "quota-detail-status" : "quota-detail-meta"}>
                         {statusText}
@@ -178,7 +179,7 @@ export function QuotaPanel({
                         : tr("quotaNotYetObserved")}
                     </div>
                   </div>
-                )}
+                </SidebarDisclosure>
               </div>
             );
           })}

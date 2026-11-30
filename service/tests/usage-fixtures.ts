@@ -1,9 +1,51 @@
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import TOML from "@iarna/toml";
 import type { UsageObservation, JourneyEvent } from "../../shared/usage";
+import { yaatLayout } from "../src/storage/layout";
 import { maintainUsageLedger, observationFromRow, withUsageSnapshot } from "../src/usage/ledger";
+
+export const usageObservation: UsageObservation = {
+  source: "pi",
+  sessionId: "example",
+  unit: "inference",
+  id: "response-1",
+  model: null,
+  timestamp: Date.UTC(2026, 3, 10),
+  channel: "gateway",
+  input: 1000,
+  cacheRead: 8000,
+  cacheWrite: 0,
+  output: 25,
+  price: { kind: "unpriced", usd: null },
+};
+
+export function withCompetingWriter(baseDir: string, write: () => void) {
+  using lock = new DatabaseSync(join(baseDir, "state", "usage.sqlite"));
+  lock.exec("BEGIN IMMEDIATE");
+  write();
+}
+
+export type TomlTable = Parameters<typeof TOML.stringify>[0];
+
+export function writeConfig(baseDir: string, config: TomlTable | string) {
+  const toml = typeof config === "string" ? config : TOML.stringify(config);
+  writeFileSync(yaatLayout(baseDir).configFile, toml);
+  return baseDir;
+}
+
+export function writePricing(baseDir: string, pricing: TomlTable) {
+  return writeConfig(baseDir, { usage: { pricing } });
+}
 
 // Fixture assertions inspect an entire scratch ledger, including undated facts.
 export function queryUsage(baseDir: string): UsageObservation[] {
   maintainUsageLedger(baseDir);
+  return readUsage(baseDir);
+}
+
+export function readUsage(baseDir: string): UsageObservation[] {
   return withUsageSnapshot(baseDir, (db) =>
     db
       .prepare(

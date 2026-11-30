@@ -92,19 +92,17 @@ export async function readFileView(abs: string): Promise<FileView> {
     };
   }
   if (!stat.isFile()) throw new NotRegularFile();
-  if (IMAGE_EXTS.has(path.extname(abs).trim().toLowerCase())) {
-    return { kind: "image", path: abs, size: stat.size };
-  }
+  const fileInfo = { path: abs, size: stat.size };
+  if (IMAGE_EXTS.has(path.extname(abs).trim().toLowerCase())) return { kind: "image", ...fileInfo };
   const file = await fs.promises.open(abs, "r");
   try {
     const buf = Buffer.alloc(Math.min(stat.size, TEXT_LIMIT));
     const { bytesRead } = await file.read(buf, 0, buf.length, 0);
     const bytes = buf.subarray(0, bytesRead);
-    if (looksBinary(bytes.subarray(0, 8192))) return { kind: "binary", path: abs, size: stat.size };
+    if (looksBinary(bytes.subarray(0, 8192))) return { kind: "binary", ...fileInfo };
     return {
       kind: "text",
-      path: abs,
-      size: stat.size,
+      ...fileInfo,
       content: bytes.toString("utf-8"),
       truncated: stat.size > bytesRead,
     };

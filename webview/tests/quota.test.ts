@@ -1,4 +1,5 @@
-import { expect, expectTypeOf, it } from "vitest";
+import { act, fireEvent } from "@testing-library/react";
+import { afterEach, expect, expectTypeOf, it, vi } from "vitest";
 import {
   QUOTA_STALE_AFTER,
   type QuotaRow,
@@ -8,13 +9,19 @@ import {
 import type {
   QuotaSnapshot as ServiceQuotaSnapshot,
   QuotaState as ServiceQuotaState,
-} from "../../service/src/session/quota-schema";
+} from "../../service/src/quota/schema";
 import {
   isQuotaStale,
   quotaRowLabels,
   quotaTone,
   selectSummaryWindows,
 } from "../src/sidebar/quota";
+
+import { initFrame } from "./fakeSocket";
+import { stubAppSocket } from "./helpers/projectApp";
+import { latestSocket, mountStateApp, openSocket, receive } from "./helpers/stateTestKit";
+
+afterEach(() => vi.unstubAllGlobals());
 
 it("matches the standalone service wire types without a browser runtime dependency", () => {
   expectTypeOf<QuotaSnapshot>().toEqualTypeOf<ServiceQuotaSnapshot>();
@@ -53,4 +60,51 @@ it("takes the two highest-usage windows without reordering equal windows or muta
   const windows = [20, 80, 80, 50].map((usedPct, i) => ({ usedPct, label: String(i) }));
   expect(selectSummaryWindows(windows)).toEqual([windows[1], windows[2]]);
   expect(windows.map((w) => w.usedPct)).toEqual([20, 80, 80, 50]);
+});
+
+it("refreshes quota independently by provider and replaces the snapshot after reconnect", () => {
+  stubAppSocket();
+  const rows: QuotaRow[] = [
+    {
+      provider: "antigravity-acp",
+      name: "Gemini",
+      observedAt: Date.now(),
+      windows: [{ label: "weekly", usedPct: 34 }],
+      availability: "available",
+    },
+    {
+      provider: "native-codex",
+      name: "",
+      observedAt: 0,
+      windows: [],
+      availability: "unavailable",
+      reason: "usage unavailable",
+    },
+  ];
+  const snapshot = (rows: QuotaRow[]) => initFrame([], { quota: { refreshing: false, rows } });
+  const { view, sock } = mountStateApp(snapshot(rows));
+  const refreshes = () => sock.frames().filter((f) => f.type === "refresh_quota");
+  fireEvent.click(view.getByRole("button", { name: /Agy · Gemini/ }));
+  expect(view.getByText(/34% used/)).toBeTruthy();
+  fireEvent.click(view.getByRole("button", { name: /Codex/ }));
+  expect(view.getByText("unavailable · usage unavailable")).toBeTruthy();
+  fireEvent.click(view.getByRole("button", { name: "Refresh" }));
+  expect(refreshes()).toEqual([
+    { type: "refresh_quota", force: false },
+    { type: "refresh_quota", force: false, providers: ["antigravity-acp"] },
+    { type: "refresh_quota", force: false, providers: ["native-codex"] },
+    { type: "refresh_quota", force: true },
+  ]);
+  receive(sock, { type: "quota_snapshot", quota: { rows, refreshing: true } });
+  expect(view.getByRole("button", { name: "Refreshing…" }).hasAttribute("disabled")).toBe(true);
+  act(() => {
+    sock.drop();
+    window.dispatchEvent(new Event("online"));
+  });
+  const next = latestSocket();
+  expect(next).not.toBe(sock);
+  act(() => openSocket(next, snapshot(rows.slice(0, 1))));
+  expect(next.frames()).toContainEqual({ type: "refresh_quota", force: false });
+  expect(view.queryByRole("button", { name: /Codex/ })).toBeNull();
+  expect(view.getByRole("button", { name: /Agy · Gemini/ })).toBeTruthy();
 });

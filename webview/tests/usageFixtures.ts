@@ -5,45 +5,9 @@ import type {
   UsageOverview,
 } from "../../shared/usage";
 
-export const overview: UsageOverview = {
-  count: 2,
-  input: 4,
-  cacheRead: 96,
-  cacheWrite: 4,
-  output: 6,
-  promptBearing: 2,
-  eligible: 2,
-  at96: 1,
-  unpriced: 1,
-  costs: { reported: 0, "api-equivalent": 0.125, "channel-estimate": null },
-  trend: [
-    {
-      day: "2026-06-01",
-      input: 4,
-      cacheRead: 30,
-      cacheWrite: 0,
-      output: 2,
-      models: [
-        { model: "example-model", tokens: 30 },
-        { model: null, tokens: 6 },
-      ],
-      other: 0,
-    },
-    {
-      day: "2026-06-03",
-      input: 0,
-      cacheRead: 66,
-      cacheWrite: 4,
-      output: 4,
-      models: [{ model: "example-model", tokens: 74 }],
-      other: 0,
-    },
-  ],
-  ranking: [
-    { model: "example-model", tokens: 104 },
-    { model: null, tokens: 6 },
-  ],
-};
+import overviewData from "./fixtures/usage-overview.json";
+
+export const overview: UsageOverview = { ...overviewData, availableUnits: ["inference", "turn"] };
 export const observation = {
   id: "inference-receipt",
   source: "pi",
@@ -53,7 +17,7 @@ export const observation = {
   piSessionId: "native-pi-session",
   workspaceId: "ws-123456789",
   workspaceName: "Design workspace",
-  timestamp: Date.UTC(2026, 5, 1),
+  timestamp: Date.UTC(2026, 5, 3),
   model: "example-model",
   input: 0,
   cacheRead: 96,
@@ -82,7 +46,15 @@ export const journeyResponse = (
   rows: UsageJourney["rows"],
   fields: Partial<Omit<UsageJourney, "rows"> & typeof responseStatus> = {},
 ) =>
-  Response.json({ ...responseStatus, rows, page: 1, pageSize: 30, total: rows.length, ...fields });
+  Response.json({
+    ...responseStatus,
+    availableUnits: overview.availableUnits,
+    rows,
+    page: 1,
+    pageSize: 30,
+    total: rows.length,
+    ...fields,
+  });
 
 export function usageUrl(url: Parameters<typeof fetch>[0]) {
   if (typeof url !== "string") throw new Error("Expected a usage URL");

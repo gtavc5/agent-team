@@ -1,5 +1,5 @@
 import { fireEvent, render, waitFor } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { expect, it, vi } from "vitest";
 import { EventItem } from "../src/chat/messages";
 import { FileOpenContext } from "../src/chat/fileRef";
 import type { StreamEvent } from "../../service/src/session/types";
@@ -10,120 +10,78 @@ const image = (path = "/tmp/one.png", over: Partial<StreamEvent> = {}): StreamEv
   toolName: "ViewImage",
   toolUseId: "image-1",
   content: `**ViewImage** \`${path}\``,
+  toolResult: "",
   ...over,
 });
 
-describe("ViewImage paths", () => {
-  it.each(["/tmp/one.png", "C:\\captures\\one image.png"])(
-    "opens the displayed path through FileOpenContext: %s",
-    (path) => {
-      const open = vi.fn();
-      const { getByRole, queryByRole } = render(
-        <FileOpenContext.Provider value={open}>
-          <EventItem ev={image(path, { toolResult: "" })} />
-        </FileOpenContext.Provider>,
-      );
-      const ref = getByRole("button", { name: path });
-      expect(ref.tagName).toBe("CODE");
-      fireEvent.click(ref);
-      expect(open).toHaveBeenCalledExactlyOnceWith(path, { literalPath: true });
-      expect(queryByRole("button", { name: /open file/i })).toBeNull();
-    },
+it("hands the exact Windows filename to Files rather than parsing its anchor as a line", () => {
+  const path = "C:\\captures\\one `image`#L3.png";
+  const open = vi.fn();
+  const { getByRole, queryByRole } = render(
+    <FileOpenContext.Provider value={open}>
+      <EventItem ev={image(path)} />
+    </FileOpenContext.Provider>,
   );
-
-  it("retries loading a truncated summary, then opens the full path once", async () => {
-    const path = `artifacts/${"nested/".repeat(30)}one.png`;
-    const full = image(path, { toolResult: "" });
-    const summary = summarizeEvent(full);
-    expect(summary.content.endsWith("…")).toBe(true);
-    const open = vi.fn();
-    const load = vi.fn();
-    const { container, rerender } = render(
-      <FileOpenContext.Provider value={open}>
-        <EventItem ev={summary} onLoadDetails={load} />
-      </FileOpenContext.Provider>,
-    );
-    const truncated = container.querySelector(".event-summary-line code")!.textContent;
-    fireEvent.click(container.querySelector(".event-summary-line code")!);
-    expect(load).toHaveBeenCalledOnce();
-    expect(open).not.toHaveBeenCalled();
-    // A disconnected send is dropped; another activation must retry it.
-    fireEvent.click(container.querySelector(".event-summary-line code")!);
-    expect(load).toHaveBeenCalledTimes(2);
-    expect(open).not.toHaveBeenCalled();
-
-    rerender(
-      <FileOpenContext.Provider value={open}>
-        <EventItem ev={full} />
-      </FileOpenContext.Provider>,
-    );
-    await waitFor(() => expect(open).toHaveBeenCalledExactlyOnceWith(path, { literalPath: true }));
-    expect(open).not.toHaveBeenCalledWith(truncated, { literalPath: true });
-  });
-
-  it("loads every line of a multiline filename before opening", async () => {
-    const path = "artifacts/one.png\nfinal.png";
-    const full = image(path, { toolResult: "" });
-    const summary = summarizeEvent(full);
-    expect(summary.content.endsWith("…")).toBe(true);
-    const open = vi.fn();
-    const load = vi.fn();
-    const { container, queryByRole, rerender } = render(
-      <FileOpenContext.Provider value={open}>
-        <EventItem ev={summary} onLoadDetails={load} />
-      </FileOpenContext.Provider>,
-    );
-    expect(queryByRole("button", { name: "Details" })).toBeNull();
-    fireEvent.click(container.querySelector(".event-summary-line code")!);
-    expect(load).toHaveBeenCalledOnce();
-    expect(open).not.toHaveBeenCalled();
-
-    rerender(
-      <FileOpenContext.Provider value={open}>
-        <EventItem ev={full} />
-      </FileOpenContext.Provider>,
-    );
-    await waitFor(() => expect(open).toHaveBeenCalledExactlyOnceWith(path, { literalPath: true }));
-    expect(container.querySelector(".event-content")).toBeNull();
-  });
+  fireEvent.click(getByRole("button", { name: path }));
+  expect(open).toHaveBeenCalledExactlyOnceWith(path, { literalPath: true });
+  expect(queryByRole("button", { name: /open file/i })).toBeNull();
 });
 
-describe.each(["live", "summary"] as const)("ViewImage %s results", (mode) => {
-  const project = (event: StreamEvent) => (mode === "summary" ? summarizeEvent(event) : event);
-  const load = () => (mode === "summary" ? vi.fn() : undefined);
+it.each([
+  { path: `artifacts/${"nested/".repeat(30)}one.png`, retries: 2 },
+  { path: "artifacts/one.png\nfinal.png", retries: 1 },
+])("opens the whole filename only after details arrive: $path", async ({ path, retries }) => {
+  const full = image(path);
+  const summary = summarizeEvent(full);
+  expect(summary.content).toMatch(/…$/);
+  const open = vi.fn();
+  const load = vi.fn();
+  const row = (ev: StreamEvent, onLoadDetails?: () => void) => (
+    <FileOpenContext.Provider value={open}>
+      <EventItem ev={ev} onLoadDetails={onLoadDetails} />
+    </FileOpenContext.Provider>
+  );
+  const view = render(row(summary, load));
+  const truncated = view.container.querySelector(".event-summary-line code")!;
+  // A disconnected send may be dropped before the details arrive.
+  for (let i = 0; i < retries; i++) fireEvent.click(truncated);
+  expect(load).toHaveBeenCalledTimes(retries);
+  expect(open).not.toHaveBeenCalled();
+  view.rerender(row(full));
+  await waitFor(() => expect(open).toHaveBeenCalledExactlyOnceWith(path, { literalPath: true }));
+  expect(view.container.querySelector(".event-content")).toBeNull();
+});
 
-  it.each(["", "done"])("hides the %j placeholder without hiding the path", (toolResult) => {
-    const { container, queryByRole } = render(
-      <EventItem ev={project(image(undefined, { toolResult }))} onLoadDetails={load()} />,
+it.each([false, true])(
+  "hides successful placeholders but retains real and failed results (summary: %s)",
+  (summary) => {
+    const load = summary ? vi.fn() : undefined;
+    const row = (ev: StreamEvent) => (
+      <EventItem ev={summary ? summarizeEvent(ev) : ev} onLoadDetails={load} />
     );
-    expect(queryByRole("button", { name: /^Result/ })).toBeNull();
-    expect(container.querySelector(".event-result")).toBeNull();
-    expect(container.querySelector(".event-summary-line code")?.textContent).toBe("/tmp/one.png");
-  });
-
-  it.each(["", "done"])("preserves an error even when its body is %j", (toolResult) => {
-    const onLoadDetails = load();
-    const { container, getByRole } = render(
-      <EventItem
-        ev={project(image(undefined, { toolResult, toolResultIsError: true }))}
-        onLoadDetails={onLoadDetails}
-      />,
-    );
-    fireEvent.click(getByRole("button", { name: /^Result/ }));
-    if (mode === "live") expect(container.querySelector(".event-result")).not.toBeNull();
-    else expect(onLoadDetails).toHaveBeenCalledOnce();
-  });
-
-  it.each(["real", "image rendered"])("preserves the real result %j", (toolResult) => {
-    const onLoadDetails = load();
-    const { container, getByRole } = render(
-      <EventItem ev={project(image(undefined, { toolResult }))} onLoadDetails={onLoadDetails} />,
-    );
-    fireEvent.click(getByRole("button", { name: /^Result/ }));
-    if (mode === "live") {
-      expect(container.querySelector(".event-result")?.textContent).toContain(toolResult);
-    } else {
-      expect(onLoadDetails).toHaveBeenCalledOnce();
+    const view = render(row(image()));
+    for (const toolResult of ["", "done"]) {
+      view.rerender(row(image(undefined, { toolResult })));
+      expect(view.queryByRole("button", { name: /^Result/ })).toBeNull();
+      expect(view.container.querySelector(".event-summary-line code")?.textContent).toBe(
+        "/tmp/one.png",
+      );
     }
-  });
-});
+    view.unmount();
+    for (const fields of [
+      { toolResult: "image rendered" },
+      { toolResult: "done", toolResultIsError: true },
+      { toolResult: "", toolResultIsError: true },
+    ]) {
+      load?.mockClear();
+      const result = render(row(image(undefined, fields)));
+      fireEvent.click(result.getByRole("button", { name: /^Result/ }));
+      if (load) expect(load).toHaveBeenCalledOnce();
+      else
+        expect(result.container.querySelector(".event-result")?.textContent).toContain(
+          fields.toolResult,
+        );
+      result.unmount();
+    }
+  },
+);

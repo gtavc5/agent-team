@@ -1,49 +1,37 @@
 import * as fs from "fs";
 import * as path from "path";
+import {
+  yaatLayout,
+  ensurePrivateDir,
+  restrictPrivateFile,
+  PRIVATE_FILE_MODE,
+} from "../storage/layout";
 import { HistoryDb } from "./history-db";
+import { readJson as readStoredJson } from "../storage/atomic-write";
 import { Message, WorkspaceState } from "./workspace";
 import type { CommandInfo, StreamEvent } from "../session/types";
-
-const DATA_DIR = ".agent-team";
-const CACHE_DIR = "cache";
-const LOGS_DIR = "logs";
-const INDEX_FILE = "index.json";
-const WS_DIR = "workspaces";
 
 interface StateIndex {
   workspaceIds: string[];
 }
 
-function ensureDir(dir: string): void {
-  fs.mkdirSync(dir, { recursive: true });
-}
-
-function dataRoot(baseDir: string): string {
-  return path.join(baseDir, DATA_DIR);
-}
-
-function wsDir(baseDir: string): string {
-  return path.join(dataRoot(baseDir), CACHE_DIR, WS_DIR);
-}
-
 function indexPath(baseDir: string): string {
-  return path.join(dataRoot(baseDir), CACHE_DIR, INDEX_FILE);
+  return yaatLayout(baseDir).workspaceIndexFile;
 }
 
 let tmpCounter = 0;
 
-function writeJson(file: string, data: unknown): void {
+function writeJson(file: string, data: unknown, root: string): void {
   const dir = path.dirname(file);
-  ensureDir(dir);
+  ensurePrivateDir(dir, root);
   const tmp = `${file}.${process.pid}-${++tmpCounter}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data), { mode: 0o600 });
+  fs.writeFileSync(tmp, JSON.stringify(data), { mode: PRIVATE_FILE_MODE, flag: "wx" });
   fs.renameSync(tmp, file);
 }
 
 function readJson<T>(file: string): T | null {
-  if (!fs.existsSync(file)) return null;
   try {
-    return JSON.parse(fs.readFileSync(file, "utf-8")) as T;
+    return readStoredJson<T>(file) ?? null;
   } catch {
     return null;
   }
@@ -52,28 +40,24 @@ function readJson<T>(file: string): T | null {
 // A workspace is <id>.json, what it is (name, folder, agents), and its
 // messages in history.db (history-db.ts), which every workspace shares.
 function metaPath(baseDir: string, id: string): string {
-  return path.join(wsDir(baseDir), `${id}.json`);
+  return yaatLayout(baseDir).workspaceMetadataFile(id);
 }
 
 export function historyFile(baseDir: string): string {
-  return path.join(dataRoot(baseDir), CACHE_DIR, "history.db");
+  return yaatLayout(baseDir).historyFile;
 }
 
 // Derived from history.db (history-index.ts); safe to delete.
 export function historyIndexFile(baseDir: string): string {
-  return path.join(dataRoot(baseDir), CACHE_DIR, "history-index.db");
+  return yaatLayout(baseDir).historyIndexFile;
 }
 
 const histories = new Map<string, HistoryDb>();
 
 export function historyOf(baseDir: string): HistoryDb {
   const file = path.resolve(historyFile(baseDir));
-  let db = histories.get(file);
-  if (!db) {
-    db = new HistoryDb(file);
-    histories.set(file, db);
-  }
-  return db;
+  if (!histories.has(file)) histories.set(file, new HistoryDb(file));
+  return histories.get(file)!;
 }
 
 export function closeHistory(baseDir: string): void {
@@ -93,7 +77,7 @@ export function saveWorkspace(
 ): boolean {
   const { messages, ...meta } = ws;
   // The first dispatch boundary must not become durable before its allocated session ID.
-  writeJson(metaPath(baseDir, ws.id), meta);
+  writeJson(metaPath(baseDir, ws.id), meta, baseDir);
   return messages ? historyOf(baseDir).save(ws.id, messages, changed) : false;
 }
 
@@ -108,13 +92,13 @@ export function loadWorkspaceMessages(baseDir: string, workspaceId: string): Mes
 export function deleteWorkspaceState(baseDir: string, workspaceId: string): void {
   historyOf(baseDir).delete(workspaceId);
   fs.rmSync(metaPath(baseDir, workspaceId), { force: true });
-  const logs = path.join(dataRoot(baseDir), LOGS_DIR, workspaceId);
+  const logs = path.dirname(yaatLayout(baseDir).workspaceLogFile(workspaceId));
   fs.rmSync(logs, { recursive: true, force: true });
   ensuredLogDirs.delete(logs);
 }
 
 export function saveIndex(baseDir: string, workspaceIds: string[]): void {
-  writeJson(indexPath(baseDir), { workspaceIds });
+  writeJson(indexPath(baseDir), { workspaceIds }, baseDir);
 }
 
 /** Read indexed metadata without opening histories or migrating workspace files. */
@@ -142,8 +126,8 @@ export function loadAll(baseDir: string): WorkspaceState[] {
     if (ws.messages) {
       throw new Error(`${file} still holds its messages, from before history.db`);
     }
-    if (stripProviderEnv(ws)) writeJson(file, ws);
-    else if ((fs.statSync(file).mode & 0o077) !== 0) fs.chmodSync(file, 0o600);
+    if (stripProviderEnv(ws)) writeJson(file, ws, baseDir);
+    else restrictPrivateFile(file, baseDir);
     // Archived histories stay on disk until opened.
     if (!ws.archivedAt) {
       try {
@@ -179,30 +163,30 @@ export function isLoggedEvent(event: StreamEvent): boolean {
 
 // appendLog runs on every stream event; only stat the directory once per workspace.
 const ensuredLogDirs = new Set<string>();
+const { O_APPEND, O_CREAT, O_WRONLY, O_NOFOLLOW, O_NONBLOCK } = fs.constants;
+const LOG_FLAGS = O_APPEND | O_CREAT | O_WRONLY | O_NOFOLLOW | O_NONBLOCK;
 
 export function appendLog(baseDir: string, workspaceId: string, entry: unknown): void {
-  const dir = path.join(dataRoot(baseDir), LOGS_DIR, workspaceId);
+  const layout = yaatLayout(baseDir);
+  const file = layout.workspaceLogFile(workspaceId);
+  const dir = path.dirname(file);
   if (!ensuredLogDirs.has(dir)) {
-    ensureDir(dir);
+    ensurePrivateDir(dir, layout.root);
+    restrictPrivateFile(file, layout.root);
     ensuredLogDirs.add(dir);
   }
-  const file = path.join(dir, "stream.jsonl");
-  fs.appendFileSync(file, JSON.stringify(entry) + "\n");
+  const fd = fs.openSync(file, LOG_FLAGS, PRIVATE_FILE_MODE);
+  try {
+    fs.appendFileSync(fd, JSON.stringify(entry) + "\n");
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
-// Small runtime settings persisted outside config.toml (which stays user-owned).
-export interface RuntimeSettings {
-  commands?: CommandInfo[];
+export function loadCachedCommands(baseDir: string): CommandInfo[] {
+  return readJson<{ commands: CommandInfo[] }>(yaatLayout(baseDir).commandsFile)?.commands ?? [];
 }
 
-function settingsPath(baseDir: string): string {
-  return path.join(dataRoot(baseDir), CACHE_DIR, "settings.json");
-}
-
-export function loadSettings(baseDir: string): RuntimeSettings {
-  return readJson<RuntimeSettings>(settingsPath(baseDir)) ?? {};
-}
-
-export function saveSettings(baseDir: string, settings: RuntimeSettings): void {
-  writeJson(settingsPath(baseDir), settings);
+export function saveCachedCommands(baseDir: string, commands: CommandInfo[]): void {
+  writeJson(yaatLayout(baseDir).commandsFile, { commands }, baseDir);
 }

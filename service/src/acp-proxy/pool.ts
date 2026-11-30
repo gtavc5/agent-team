@@ -12,6 +12,15 @@ interface UpstreamPoolOptions {
   ca?: string | Buffer;
 }
 
+interface ForwardedRequest {
+  method: string;
+  path: string;
+  headers: http.IncomingHttpHeaders;
+  body: Buffer | Readable;
+  signal: AbortSignal;
+  cleanup: () => void;
+}
+
 interface UpstreamResponse {
   status: number;
   headers: http.IncomingHttpHeaders;
@@ -87,6 +96,13 @@ function configureSocket<T extends Socket>(socket: T): T {
   socket.setNoDelay(true);
   socket.setKeepAlive(true, keepAliveMs);
   return socket;
+}
+
+function tlsHandshakeTimeout(socket: tls.TLSSocket): NodeJS.Timeout {
+  return setTimeout(
+    () => socket.destroy(upstreamError("ETIMEDOUT", "Upstream TLS handshake timed out")),
+    setupTimeoutMs,
+  ).unref();
 }
 
 function untilAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -168,23 +184,21 @@ export class UpstreamPool {
       upload?.removeListener("error", abortUpload);
     };
     try {
-      const forwarded = cleanHeaders(headers, true);
+      const forwarded = {
+        method,
+        path,
+        headers: cleanHeaders(headers, true),
+        body,
+        signal: combined,
+        cleanup,
+      };
       for (;;) {
         combined.throwIfAborted();
-        if (this.h1Agent)
-          return await this.requestH1(method, path, forwarded, body, combined, cleanup);
+        if (this.h1Agent) return await this.requestH1(forwarded);
         for (const connection of this.h2Connections) {
           const { session, goaway, limit, active } = connection;
           if (!goaway && !session.closed && !session.destroyed && active < limit) {
-            return await this.requestH2(
-              connection,
-              method,
-              path,
-              forwarded,
-              body,
-              combined,
-              cleanup,
-            );
+            return await this.requestH2(connection, forwarded);
           }
         }
         this.opening ??= this.openTls().finally(() => {
@@ -216,10 +230,7 @@ export class UpstreamPool {
     // The negotiated H1 socket can be idle before the first request takes ownership.
     socket.on("error", () => {});
     await new Promise<void>((resolve, reject) => {
-      const timeout = setTimeout(
-        () => socket.destroy(upstreamError("ETIMEDOUT", "Upstream TLS handshake timed out")),
-        setupTimeoutMs,
-      ).unref();
+      const timeout = tlsHandshakeTimeout(socket);
       const cleanup = () => {
         clearTimeout(timeout);
         socket.off("secureConnect", connected);
@@ -306,10 +317,7 @@ export class UpstreamPool {
       const started = performance.now();
       const next = dial(options, callback);
       if (next instanceof tls.TLSSocket) {
-        const timeout = setTimeout(
-          () => next.destroy(upstreamError("ETIMEDOUT", "Upstream TLS handshake timed out")),
-          setupTimeoutMs,
-        ).unref();
+        const timeout = tlsHandshakeTimeout(next);
         next.once("close", () => clearTimeout(timeout));
         next.once("secureConnect", () => {
           clearTimeout(timeout);
@@ -343,12 +351,7 @@ export class UpstreamPool {
 
   private requestH2(
     connection: H2Connection,
-    method: string,
-    path: string,
-    headers: http.IncomingHttpHeaders,
-    body: Buffer | Readable,
-    signal: AbortSignal,
-    cleanup: () => void,
+    { method, path, headers, body, signal, cleanup }: ForwardedRequest,
   ): Promise<UpstreamResponse> {
     return new Promise((resolve, reject) => {
       const stream = connection.session.request(
@@ -429,15 +432,9 @@ export class UpstreamPool {
     });
   }
 
-  private requestH1(
-    method: string,
-    path: string,
-    headers: http.IncomingHttpHeaders,
-    body: Buffer | Readable,
-    signal: AbortSignal,
-    cleanup: () => void,
-  ): Promise<UpstreamResponse> {
+  private requestH1(forwarded: ForwardedRequest): Promise<UpstreamResponse> {
     return new Promise((resolve, reject) => {
+      const { method, path, headers, body, signal, cleanup } = forwarded;
       if (headers["content-length"] === undefined) {
         if (!Buffer.isBuffer(body)) headers["transfer-encoding"] = "chunked";
         else if (body.length > 0) headers["content-length"] = String(body.length);

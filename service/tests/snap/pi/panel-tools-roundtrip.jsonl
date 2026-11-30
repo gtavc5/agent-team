@@ -1,4 +1,4 @@
-{"header":{"backend":"pi","fixture":"panel-tools-roundtrip","description":"Recorded Panel calls persist Notes, Board and Journal effects through HTTP.","source":"three pi-deterministic E2E turn excerpts; real Panel HTTP handlers at tool anchors","model":"pi-e2e/scenario","recordedAt":"2026-11-24T00:21:47.803Z"}}
+{"header":{"backend":"pi","fixture":"panel-tools-roundtrip","description":"Recorded Panel calls persist Notes, Board and Journal effects through panel RPC.","source":"three pi-deterministic E2E turn excerpts; real Panel handlers at tool anchors","model":"pi-e2e/scenario","recordedAt":"2026-11-24T00:21:47.803Z"}}
 {"t":0,"step":{"i":0,"op":"send","text":"pi-e2e-lead-plan"}}
 {"t":0,"sent":{"type":"prompt","message":"pi-e2e-lead-plan"}}
 {"t":4,"frame":{"type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}}

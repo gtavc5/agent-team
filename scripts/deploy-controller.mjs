@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as net from "node:net";
+import { homedir } from "node:os";
 import * as path from "node:path";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
@@ -10,27 +11,14 @@ const exec = promisify(execFile);
 const keys = ["pid", "bootId", "installedRepoDir", "label", "port", "baseDir", "releaseId"];
 const generation = /^gen-[a-zA-Z0-9-]+$/;
 const jobId = /^[a-zA-Z0-9-]{1,80}$/;
+const layoutMarker = "instance-layout-v1";
 const baselineArtifacts = [
   "server.js",
   "history-worker.js",
   "webview/index.html",
   "webview/manifest.webmanifest",
 ];
-const artifacts = [
-  ...baselineArtifacts,
-  "pi-panel-bridge.ts",
-  "pi-rate-limit.ts",
-  "pi-quota.ts",
-  "quota-schema.ts",
-  "acp-readiness.ts",
-  "quota/antigravity.ts",
-  "quota/kimi-coding.ts",
-  "quota/oauth.ts",
-  "quota/openai-codex.ts",
-  "quota/pi-adapters.ts",
-  "quota/pi-context.ts",
-  "quota/registry.ts",
-];
+const artifacts = [...baselineArtifacts, "pi-extension.mjs"];
 
 function atomicJson(file, value) {
   const temporary = `${file}.${process.pid}.tmp`;
@@ -51,7 +39,7 @@ function ownerOnly(dir) {
 
 export function controlRequest(baseDir, msg, timeout = 1000) {
   return new Promise((resolve, reject) => {
-    const socket = path.join(baseDir, "deploy-control/control.sock");
+    const socket = path.join(baseDir, "run/deploy.sock");
     const parent = fs.lstatSync(path.dirname(socket));
     const stat = fs.lstatSync(socket);
     if (
@@ -122,6 +110,65 @@ function readPointer(root, name) {
   return release;
 }
 
+const recoveryMessage =
+  "Unresolved cutover: manually inspect transaction.json, current, and the target unit before recovery";
+
+function assertNoTransaction(root) {
+  if (fs.lstatSync(path.join(root, "transaction.json"), { throwIfNoEntry: false }))
+    throw new Error(recoveryMessage);
+}
+
+// A stale nonterminal status survives a controller crash. Only route to a
+// live job when the OS also reports that checkout's controller for this ID.
+async function explainTransaction(repo, root) {
+  let liveId;
+  try {
+    const file = path.join(root, "transaction.json");
+    if (!fs.lstatSync(file).isFile()) throw new Error();
+    const { id, candidate, prior, controllerPid } = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (
+      typeof id !== "string" ||
+      !jobId.test(id) ||
+      candidate !== `gen-${id}` ||
+      !generation.test(prior)
+    )
+      throw new Error();
+    const statusFile = path.join(root, "jobs", id, "status.json");
+    if (!fs.lstatSync(statusFile).isFile()) throw new Error();
+    const status = JSON.parse(fs.readFileSync(statusFile, "utf8"));
+    if (
+      status.id !== id ||
+      status.recoveryRequired ||
+      !["waiting", "preflight", "restarting", "verifying", "rolling_back"].includes(status.phase)
+    )
+      throw new Error();
+    const select =
+      Number.isSafeInteger(controllerPid) && controllerPid > 1
+        ? ["-p", String(controllerPid)]
+        : ["-ax"];
+    const { stdout } = await exec("/bin/ps", ["-ww", ...select, "-o", "command="], {
+      timeout: 1500,
+      maxBuffer: 32 * 1024 * 1024,
+    });
+    const script = ` ${path.join(repo, "scripts/deploy-controller.mjs")} `;
+    if (
+      stdout
+        .trimEnd()
+        .split("\n")
+        .some(
+          (line) =>
+            line.endsWith(`${script}offline ${repo} ${id}`) ||
+            line.endsWith(`${script}offline ${repo} ${id} verify`) ||
+            line.replace(/ [1-9][0-9]*$/, "").endsWith(`${script}run ${repo} ${id}`),
+        )
+    )
+      liveId = id;
+  } catch {
+    /* Missing evidence is not proof of an active controller. */
+  }
+  throw new Error(liveId ? `Cutover in progress: check deploy-status ${liveId}` : recoveryMessage);
+}
+
 function current(root) {
   return readPointer(root, "current") ?? "legacy";
 }
@@ -147,6 +194,8 @@ export async function gcReleases({
   const currentRelease = readPointer(root, "current");
   const previous = readPointer(root, "previous");
   const protectedReleases = new Set([currentRelease, previous]);
+  for (const name of ["pre-layout-current", "pre-layout-previous"])
+    protectedReleases.add(readPointer(root, name));
   const verified = new Map();
   const jobs = path.join(root, "jobs");
   ownerOnly(jobs);
@@ -161,12 +210,13 @@ export async function gcReleases({
       if (!info.isFile()) throw new Error("invalid job status");
       const status = JSON.parse(fs.readFileSync(file, "utf8"));
       if (status.id !== name || status.recoveryRequired) throw new Error("job not proven finished");
-      const healthy =
-        status.phase === "succeeded"
-          ? [status.candidate, status.prior]
-          : status.phase === "rolled_back"
-            ? [status.prior]
-            : [];
+      const healthy = status.phase === "succeeded" ? [status.candidate] : [];
+      // Offline staging need not have observed a healthy prior service.
+      if (
+        status.phase === "rolled_back" ||
+        (status.phase === "succeeded" && status.mode !== "offline")
+      )
+        healthy.push(status.prior);
       for (const release of healthy) {
         if (
           typeof release === "string" &&
@@ -224,6 +274,13 @@ export async function gcReleases({
   return removed;
 }
 
+function requireLayoutBuild(dir) {
+  if (!fs.lstatSync(path.join(dir, layoutMarker), { throwIfNoEntry: false })?.isFile())
+    throw new Error(
+      `Release ${dir} lacks the instance layout build marker. Build a compatible release before deploying (npm run build for dist/).`,
+    );
+}
+
 function validateArtifacts(dir, manifest = artifacts) {
   for (const file of manifest)
     if (!fs.lstatSync(path.join(dir, file), { throwIfNoEntry: false })?.isFile())
@@ -261,17 +318,44 @@ export function serviceManager(label, repo, env = process.env) {
         repo,
         env.YAAT_LAUNCHCTL_BIN || "launchctl",
         env.YAAT_UID || process.getuid(),
+        path.join(
+          env.YAAT_PLIST_DIR || path.join(homedir(), "Library/LaunchAgents"),
+          `${label}.plist`,
+        ),
       );
     default:
       throw new Error("Unsupported service manager");
   }
 }
 
-function darwinManager(label, repo, bin, uid) {
+// Without a rollback socket, bind the reported manager PID to the physical
+// generation start-server.sh execs; static bytes may match another release.
+async function verifyProcessRelease(pid, directory) {
+  const { stdout } = await exec("/bin/ps", ["-ww", "-p", String(pid), "-o", "command="], {
+    timeout: 1500,
+  });
+  if (!stdout.trimEnd().endsWith(` ${path.join(directory, "server.js")}`))
+    throw new Error("Service manager process does not run the rollback release");
+}
+
+function darwinManager(label, repo, bin, uid, plist) {
   const target = `gui/${uid}/${label}`;
   const launcher = path.join(repo, "scripts/start-server.sh");
-  const inspect = async () => {
-    const { stdout } = await exec(bin, ["print", target], { timeout: 1500 });
+  const inspect = async (allowUnloaded = false) => {
+    let stdout;
+    try {
+      ({ stdout } = await exec(bin, ["print", target], { timeout: 1500 }));
+    } catch (error) {
+      // bootout unregisters a KeepAlive job. Other launchctl errors (including
+      // a missing GUI domain) are not proof that it is safe to bootstrap.
+      if (
+        allowUnloaded &&
+        error.code === 113 &&
+        error.stderr?.includes(`Could not find service "${label}"`)
+      )
+        return null;
+      throw error;
+    }
     // launchctl indents nested dictionaries with additional tabs. Only trust
     // top-level fields, never a matching substring inside the environment.
     const fields = (key) =>
@@ -290,12 +374,40 @@ function darwinManager(label, repo, bin, uid) {
       throw new Error("Service manager launcher does not match the installed checkout");
     return fields("pid");
   };
+  const verifyPlist = async () => {
+    const { stdout } = await exec("/usr/bin/plutil", ["-convert", "json", "-o", "-", plist], {
+      timeout: 1500,
+    });
+    const { Label, Program, ProgramArguments: args } = JSON.parse(stdout);
+    if (
+      Label !== label ||
+      !Array.isArray(args) ||
+      (Program !== undefined && Program !== args[0]) ||
+      !(
+        (args.length === 1 && args[0] === launcher) ||
+        (args.length === 2 && args[0] === "/bin/bash" && args[1] === launcher)
+      )
+    )
+      throw new Error("Service plist launcher does not match the installed checkout");
+  };
   return {
-    verifyLauncher: inspect,
-    async verify(pid) {
+    async verifyLauncher(offline = false) {
+      if (offline) await verifyPlist(); // Validate the registration we will reload before taking it down.
+      await inspect(offline);
+    },
+    pid: async () => Number((await inspect(true))?.[0]) || undefined,
+    async stop() {
+      if (await inspect(true)) await exec(bin, ["bootout", target], { timeout: 30_000 });
+    },
+    async start() {
+      await verifyPlist();
+      await exec(bin, ["bootstrap", `gui/${uid}`, plist], { timeout: 30_000 });
+    },
+    async verify(pid, directory) {
       const pids = await inspect();
       if (pids.length !== 1 || !/^[1-9][0-9]*$/.test(pids[0]) || pids[0] !== String(pid))
         throw new Error("Service manager PID does not match the running server");
+      if (directory) await verifyProcessRelease(pid, directory);
     },
     restart: () => exec(bin, ["kickstart", "-k", target], { timeout: 30_000 }),
   };
@@ -314,35 +426,40 @@ function linuxManager(label, repo, bin) {
   };
   return {
     verifyLauncher,
-    async verify(pid) {
+    pid: async () => Number(await show("MainPID")) || undefined,
+    stop: () => exec(bin, ["--user", "stop", unit], { timeout: 30_000 }),
+    start: () => exec(bin, ["--user", "start", unit], { timeout: 30_000 }),
+    async verify(pid, directory) {
       await verifyLauncher();
       if ((await show("MainPID")) !== String(pid))
         throw new Error("Service manager PID does not match the running server");
+      if (directory) await verifyProcessRelease(pid, directory);
     },
     restart: () => exec(bin, ["--user", "restart", unit], { timeout: 30_000 }),
   };
 }
 
-function build(repo, dir, npm, abort) {
-  const run = (workspace, extra) =>
-    new Promise((resolve, reject) => {
-      const child = spawn(npm, ["run", "build", "-w", workspace, ...extra], {
-        cwd: repo,
-        env: { ...process.env, YAAT_BUILD_OUT_DIR: dir },
-        stdio: "inherit",
-        signal: abort,
-      });
-      child.once("error", reject);
-      child.once("close", (code) =>
-        code === 0 ? resolve() : reject(new Error(`Build failed: ${workspace}`)),
-      );
-    });
-  return run("webview", ["--", "--outDir", path.join(dir, "webview")]).then(() =>
-    run("service", []),
-  );
+function runNpm(repo, npm, args, signal, env = process.env) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(npm, args, { cwd: repo, env, stdio: "inherit", signal });
+    child.once("error", reject);
+    child.once("close", (code) =>
+      code === 0 ? resolve() : reject(new Error(`npm ${args.join(" ")} failed`)),
+    );
+  });
 }
 
-async function candidatePreflight(directory, baseDir, signal) {
+async function build(repo, dir, npm, signal) {
+  const run = (workspace, extra = []) =>
+    runNpm(repo, npm, ["run", "build", "-w", workspace, ...extra], signal, {
+      ...process.env,
+      YAAT_BUILD_OUT_DIR: dir,
+    });
+  await run("webview", ["--", "--outDir", path.join(dir, "webview")]);
+  await run("service");
+}
+
+async function candidatePreflight(directory, baseDir, signal, installedRepoDir) {
   let stdout;
   let exit = 0;
   try {
@@ -356,9 +473,11 @@ async function candidatePreflight(directory, baseDir, signal) {
         "--json",
       ],
       {
+        cwd: installedRepoDir,
         env: {
           ...process.env,
           AGENT_TEAM_BASE_DIR: baseDir,
+          AGENT_TEAM_INSTALLED_REPO: installedRepoDir,
           NODE_OPTIONS: "",
           NODE_V8_COVERAGE: "",
           NODE_DISABLE_COMPILE_CACHE: "1",
@@ -399,6 +518,8 @@ export async function deploy({
   id,
   target,
   timeoutMs,
+  offline = false,
+  check,
   manager,
   stage,
   preflight = candidatePreflight,
@@ -407,12 +528,18 @@ export async function deploy({
   now = () => performance.now(),
   pause = sleep,
 }) {
-  const deadline = now() + timeoutMs;
+  const deadline = offline ? Infinity : now() + timeoutMs;
   const journal = path.join(root, "transaction.json");
   const decision = path.join(job, "decision");
   let preflightReport;
   const write = (phase, fields = {}) =>
-    atomicJson(path.join(job, "status.json"), { id, phase, preflight: preflightReport, ...fields });
+    atomicJson(path.join(job, "status.json"), {
+      id,
+      phase,
+      mode: offline ? "offline" : undefined,
+      preflight: preflightReport,
+      ...fields,
+    });
   const stopping = () => {
     try {
       if (fs.readFileSync(decision, "utf8") === "cancel\n") return "cancelled";
@@ -429,6 +556,19 @@ export async function deploy({
     committed = false,
     handoff = false,
     released = false;
+  const claim = () => {
+    try {
+      fs.writeFileSync(decision, "commit\n", { flag: "wx", mode: 0o600 });
+      return true;
+    } catch (error) {
+      if (error.code === "EEXIST") return false;
+      throw error;
+    }
+  };
+  const recordTransaction = (before) => {
+    atomicJson(journal, { id, candidate, prior, before, controllerPid: process.pid });
+    journalWritten = true;
+  };
   const stopped = () => (now() >= deadline ? "timed_out" : null);
   const rpc = (message, timeout) => request(target.baseDir, message, timeout);
   async function releaseBeforeHandoff() {
@@ -442,12 +582,23 @@ export async function deploy({
     }
   }
   try {
-    if (fs.existsSync(journal))
-      throw new Error("Unresolved cutover: inspect transaction.json before deploying");
+    assertNoTransaction(root);
+    if (offline) {
+      await manager.verifyLauncher(true);
+      target = { ...target, baseDir: fs.realpathSync(target.baseDir) };
+    }
     const before = current(root);
-    old = await rpc({ cmd: "status" });
-    verifyIdentity(old, { ...target, releaseId: before });
-    await manager.verify(old.pid);
+    const activeDirectory =
+      before === "legacy" ? path.join(target.installedRepoDir, "dist") : path.join(root, before);
+    requireLayoutBuild(activeDirectory);
+    if (offline) {
+      readPointer(root, "previous"); // Reject a damaged rollback pointer before taking down the service.
+      if (before !== "legacy") validateArtifacts(activeDirectory, baselineArtifacts);
+    } else {
+      old = await rpc({ cmd: "status" });
+      verifyIdentity(old, { ...target, releaseId: before });
+      await manager.verify(old.pid);
+    }
     if (stopping()) return write(stopping());
     candidate = `gen-${id}`;
     prior = before === "legacy" ? `gen-${id}-prior` : before;
@@ -457,19 +608,26 @@ export async function deploy({
       if (stopping()) abort.abort();
     }, 100);
     try {
+      if (check) await check(abort.signal);
       const directory = path.join(root, candidate);
       fs.mkdirSync(directory, { mode: 0o700 });
       await stage(directory, abort.signal);
+      requireLayoutBuild(directory);
       validateArtifacts(directory);
       if (stopping()) return write(stopping(), { candidate });
       write("preflight", { candidate });
-      preflightReport = await preflight(directory, target.baseDir, abort.signal);
+      preflightReport = await preflight(
+        directory,
+        target.baseDir,
+        abort.signal,
+        target.installedRepoDir,
+      );
       if (!preflightReport.ok)
         throw new Error("Candidate offline preflight found a startup blocker");
       if (before === "legacy" && !stopping()) {
-        const source = path.join(target.installedRepoDir, "dist");
-        validateArtifacts(source, baselineArtifacts);
-        fs.cpSync(source, path.join(root, prior), {
+        requireLayoutBuild(activeDirectory);
+        validateArtifacts(activeDirectory, baselineArtifacts);
+        fs.cpSync(activeDirectory, path.join(root, prior), {
           recursive: true,
           errorOnExist: true,
           force: false,
@@ -479,7 +637,30 @@ export async function deploy({
       clearInterval(poll);
     }
 
-    while (!stopping()) {
+    if (offline && !stopping()) {
+      // A broken or absent old endpoint does not gate a maintenance cutover.
+      // A responding server with another identity is positive evidence of a wrong target.
+      const status = await rpc({ cmd: "status" }).catch(() => null);
+      const expected = { ...target, releaseId: before };
+      old = { ...expected, pid: await manager.pid().catch(() => undefined) };
+      if (status && keys.every((key) => status[key] != null)) {
+        if (Object.entries(expected).some(([key, value]) => status[key] !== value))
+          throw new Error("Deploy target identity mismatch");
+        if (Number.isSafeInteger(status.pid) && status.pid > 1) {
+          if (old.pid && status.pid !== old.pid)
+            throw new Error("Service manager PID does not match the running server");
+          old.pid = status.pid;
+          if (typeof status.bootId === "string") old.bootId = status.bootId;
+        }
+      }
+      await manager.verifyLauncher(true);
+      if (current(root) !== before) throw new Error("Current release changed before cutover");
+      if (claim()) {
+        recordTransaction(old);
+        committed = true;
+      }
+    }
+    while (!offline && !stopping()) {
       const status = await rpc({ cmd: "status" });
       verifyIdentity(status, identity(old));
       write("waiting", { candidate, blockers: status.blockers });
@@ -503,14 +684,8 @@ export async function deploy({
           ) {
             // Claim the decision before asking the server to consume the lease.
             // No live pointer changes until it confirms the handoff.
-            try {
-              fs.writeFileSync(decision, "commit\n", { flag: "wx", mode: 0o600 });
-            } catch (error) {
-              if (error.code === "EEXIST") break;
-              throw error;
-            }
-            atomicJson(journal, { id, candidate, prior, before: identity(old) });
-            journalWritten = true;
+            if (!claim()) break;
+            recordTransaction(identity(old));
             if (stopped()) {
               await releaseBeforeHandoff();
               return write("timed_out");
@@ -538,6 +713,7 @@ export async function deploy({
     if (!committed) return write(stopping() ?? "cancelled", { candidate });
 
     write("restarting", { candidate, prior });
+    if (offline) await manager.stop();
     pointer(root, "previous", prior);
     pointer(root, "current", candidate);
     handoff = true;
@@ -548,19 +724,35 @@ export async function deploy({
       let last;
       do {
         try {
-          const status = await rpc({ cmd: "status" });
-          verifyIdentity(status, { ...target, releaseId: release });
+          let status,
+            socketless = false;
+          try {
+            status = await rpc({ cmd: "status" });
+          } catch (error) {
+            // Only an absent listener on rollback may use the supervised PID
+            // instead. A reachable but wrong server must never pass this check.
+            if (!offline || release !== prior || !["ENOENT", "ECONNREFUSED"].includes(error.code))
+              throw error;
+            const pid = await manager.pid();
+            if (!Number.isSafeInteger(pid) || pid <= 1)
+              throw new Error("No running rollback service");
+            status = { ...target, releaseId: prior, pid };
+            socketless = true;
+          }
+          if (!socketless) verifyIdentity(status, { ...target, releaseId: release });
           if (
             status.pid === old.pid ||
-            status.bootId === old.bootId ||
+            (status.bootId !== undefined && status.bootId === old.bootId) ||
             (release === prior &&
               (status.pid === candidateIdentity?.pid ||
-                status.bootId === candidateIdentity?.bootId))
+                (status.bootId !== undefined && status.bootId === candidateIdentity?.bootId)))
           )
             throw new Error("Server has not changed boot");
-          await manager.verify(status.pid);
+          const directory = path.join(root, release);
+          if (socketless) await manager.verify(status.pid, directory);
+          else await manager.verify(status.pid);
           if (release === candidate) candidateIdentity = identity(status);
-          await probe(status, path.join(root, release));
+          await probe(status, directory);
           return;
         } catch (error) {
           last = error;
@@ -572,17 +764,21 @@ export async function deploy({
 
     let failure;
     try {
-      await manager.restart();
+      if (offline) await manager.start();
+      else await manager.restart();
       write("verifying", { candidate, prior });
       await verify(candidate);
     } catch (error) {
       failure = error;
       write("rolling_back", { candidate, prior, error: error.message });
-      await manager.verifyLauncher?.();
+      await manager.verifyLauncher(offline);
       if (current(root) !== candidate)
         throw new Error("Current release changed during cutover; manual recovery required");
       pointer(root, "current", prior);
-      await manager.restart();
+      if (offline) {
+        await manager.stop();
+        await manager.start();
+      } else await manager.restart();
       await verify(prior);
     }
     fs.unlinkSync(journal);
@@ -590,7 +786,7 @@ export async function deploy({
     write(failure ? "rolled_back" : "succeeded", { candidate, prior, error: failure?.message });
   } catch (error) {
     let recoveryError;
-    if (journalWritten && !handoff) {
+    if (!offline && journalWritten && !handoff) {
       try {
         await releaseBeforeHandoff();
       } catch (failure) {
@@ -615,12 +811,21 @@ export async function deploy({
 
 async function main() {
   const [cmd, repoArg, id, seconds] = process.argv.slice(2);
-  if (cmd !== "gc" && !jobId.test(id ?? "")) throw new Error("Invalid deploy ID");
   const repo = fs.realpathSync(repoArg);
-  const control = path.join(repo, ".agent-team");
-  fs.mkdirSync(control, { recursive: true, mode: 0o700 });
-  if (!fs.lstatSync(control).isDirectory()) throw new Error("Invalid release parent");
+  const control = path.join(repo, ".yaat");
   const root = path.join(control, "releases");
+  if (cmd === "transaction") return explainTransaction(repo, root);
+  if (cmd !== "gc" && !jobId.test(id ?? "")) throw new Error("Invalid deploy ID");
+  const offline = cmd === "offline";
+  if (offline) assertNoTransaction(root); // Before even creating the job tree.
+  for (const name of ["releases", "deploy.lock"]) {
+    const legacy = path.join(repo, ".agent-team", name);
+    if (fs.lstatSync(legacy, { throwIfNoEntry: false }))
+      throw new Error(
+        `Legacy YAAT data at ${legacy}; run scripts/yaat-service.sh migrate-layout --check before continuing.`,
+      );
+  }
+  ownerOnly(control);
   ownerOnly(root);
   const jobs = path.join(root, "jobs");
   ownerOnly(jobs);
@@ -631,7 +836,7 @@ async function main() {
     atomicJson(path.join(job, "status.json"), { id, phase: "queued" });
     return;
   }
-  if (!fs.lstatSync(job).isDirectory()) throw new Error("Invalid deployment job");
+  if (!offline && !fs.lstatSync(job).isDirectory()) throw new Error("Invalid deployment job");
   if (cmd === "status")
     return console.log(fs.readFileSync(path.join(job, "status.json"), "utf8").trim());
   if (cmd === "cancel") {
@@ -641,16 +846,21 @@ async function main() {
     fs.writeFileSync(path.join(job, "decision"), "cancel\n", { flag: "wx", mode: 0o600 });
     return console.log(`Cancellation requested: ${id}`);
   }
-  // The launchd wrapper also catches failures before deploy() starts. Never
-  // overwrite a controller's diagnostics or its post-cutover recovery state.
-  if (
-    cmd === "controller-failed" &&
-    JSON.parse(fs.readFileSync(path.join(job, "status.json"))).phase !== "queued"
-  )
-    return;
-  if (cmd === "lock-failed" || cmd === "launch-failed" || cmd === "controller-failed")
+  if (["lock-failed", "launch-failed", "controller-failed"].includes(cmd)) {
+    // The launchd wrapper also catches failures before deploy() starts. Never
+    // overwrite a controller's diagnostics or its post-cutover recovery state.
+    if (
+      cmd === "controller-failed" &&
+      JSON.parse(fs.readFileSync(path.join(job, "status.json"))).phase !== "queued"
+    )
+      return;
     return atomicJson(path.join(job, "status.json"), { id, phase: "failed", error: cmd });
-  if (cmd !== "run" || !/^[1-9][0-9]*$/.test(seconds) || Number(seconds) > 86400)
+  }
+  if (
+    offline
+      ? seconds !== undefined && seconds !== "verify"
+      : cmd !== "run" || !/^[1-9][0-9]*$/.test(seconds) || Number(seconds) > 86400
+  )
     throw new Error("Invalid deploy command or timeout");
   const {
     AGENT_TEAM_BASE_DIR: base,
@@ -667,9 +877,13 @@ async function main() {
     Number(port) > 65535
   )
     throw new Error("Missing deployment target or pinned build tools");
+  if (offline) {
+    fs.mkdirSync(job, { mode: 0o700 });
+    console.log(`Offline deploy job: ${id}. Check with deploy-status ${id}.`);
+  }
   const target = {
     installedRepoDir: repo,
-    baseDir: fs.realpathSync(base),
+    baseDir: offline ? base : fs.realpathSync(base),
     port: Number(port),
     label,
   };
@@ -679,9 +893,22 @@ async function main() {
     id,
     target,
     timeoutMs: Number(seconds) * 1000,
+    offline,
+    check:
+      offline && seconds === "verify"
+        ? async (signal) => {
+            await runNpm(repo, npm, ["run", "check"], signal);
+            await runNpm(repo, npm, ["test"], signal);
+          }
+        : undefined,
     manager: serviceManager(label, repo),
     stage: (dir, signal) => build(repo, dir, npm, signal),
   });
+  if (offline) {
+    const { phase } = JSON.parse(fs.readFileSync(path.join(job, "status.json")));
+    if (phase !== "succeeded") throw new Error(`Offline deploy ${id}: ${phase}`);
+    console.log(`Offline deploy ${id}: succeeded`);
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)

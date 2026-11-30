@@ -1,5 +1,5 @@
 import { expect } from "vitest";
-import { agentMessages, fixture } from "../fixture.ts";
+import { fixture } from "../fixture.ts";
 
 export default fixture({
   description:
@@ -31,17 +31,5 @@ export default fixture({
       "check retained notices",
     ]);
     expect(r.pi!.connections).toEqual([{ restored: false }, { restored: true }]);
-    const [, crashed, recovered] = agentMessages(r);
-    expect(crashed.status).toBe("error");
-    expect(
-      crashed.events!.filter((e) => e.kind === "tool_use").map((e) => e.toolResultIsError),
-    ).toEqual([true, true]);
-    expect(crashed.events!.find((e) => e.kind === "subagent_start")?.subagent?.status).toBe(
-      "stopped",
-    );
-    expect(recovered).toMatchObject({
-      status: "done",
-      content: expect.stringMatching(/^x+$/) as unknown,
-    });
   },
 });

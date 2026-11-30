@@ -1,8 +1,10 @@
 import { readFileSync, writeFileSync } from "node:fs";
-import { resolve, join } from "node:path";
+import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
-import { TELEMETRY_ACTIONS, TELEMETRY_LAYOUTS, TELEMETRY_OUTCOMES } from "../shared/telemetry";
+import { TELEMETRY_ACTIONS, TELEMETRY_LAYOUTS, TELEMETRY_OUTCOMES } from "../shared/telemetry.ts";
+import { assertCurrentLayout, yaatLayout } from "../service/src/storage/layout.ts";
+import { jsonLine } from "./capture-io.ts";
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type Row = { [key: string]: Json };
@@ -71,13 +73,13 @@ const keys = new Set([
   ...identities,
   ...`workspaces metadata messages telemetry agents session config usage sessionFile expectedLeafAnchorId
     persistedSessionAnchor hasUnanchoredInput hasConfirmedTurns desiredModel desiredEffort effort delivered
-    activeAsyncRuns settledAsyncRuns piExcludePackages dataDir uploadsDir model avatar color isDefault
+    asyncTasks asyncDir activeAsyncRuns settledAsyncRuns piExcludePackages dataDir uploadsDir model avatar color isDefault
     projectLink attention awaitsUser content events subagent transcript summary toolName toolResult
     thinking text title label description type level error images mimeType data`.split(/\s+/),
 ]);
 const containers = new Set(
   `workspaces metadata messages telemetry agents session config usage attention projectLink delivered
-   persistedSessionAnchor activeAsyncRuns settledAsyncRuns events subagent transcript images`.split(
+   asyncTasks persistedSessionAnchor activeAsyncRuns settledAsyncRuns events subagent transcript images`.split(
     /\s+/,
   ),
 );
@@ -94,14 +96,13 @@ function tokenMap(start: number) {
     if (existing !== undefined) return existing;
     // Ordinal aliases avoid storing a reversible hash of low-entropy names. Assign
     // ordinals separately by UTF-16 length so even one-character keys keep shape.
-    let n = counts.get(source.length) ?? 0;
+    const n = counts.get(source.length) ?? 0;
     counts.set(source.length, n + 1);
-    let out = "";
-    for (let i = 0; i < source.length; i++) {
-      out += String.fromCharCode(start + (n % 256));
-      n = Math.floor(n / 256);
-    }
-    if (n !== 0) throw new Error("Corpus alias capacity exceeded; select a smaller slice");
+    const out = Array.from({ length: source.length }, (_, i) =>
+      String.fromCharCode(start + (Math.floor(n / 256 ** i) % 256)),
+    ).join("");
+    if (n >= 256 ** source.length)
+      throw new Error("Corpus alias capacity exceeded; select a smaller slice");
     assigned.set(source, out);
     return out;
   };
@@ -197,8 +198,9 @@ export function exportCorpus(
   ) {
     throw new Error("Select 1–20 distinct workspace ordinals and at most 20 message rows");
   }
-  const cache = join(base, ".agent-team", "cache");
-  const { workspaceIds } = object(readJson(join(cache, "index.json")));
+  assertCurrentLayout(base);
+  const layout = yaatLayout(base);
+  const { workspaceIds } = object(readJson(layout.workspaceIndexFile));
   if (!Array.isArray(workspaceIds)) throw new Error("Invalid cache index");
   const ids = new Map<number, string>();
   const workspaces = indices.map((index) => {
@@ -207,37 +209,32 @@ export function exportCorpus(
       throw new Error("Invalid workspace ordinal or cache identifier");
     }
     ids.set(index, id);
-    const metadata = object(readJson(join(cache, "workspaces", `${id}.json`)));
+    const metadata = object(readJson(layout.workspaceMetadataFile(id)));
     if (metadata.id !== id || !Array.isArray(metadata.agents))
       throw new Error("Invalid workspace cache row");
     return { metadata, messages: [] as Row[] };
   });
   if (messages.length) {
-    const db = new DatabaseSync(join(cache, "history.db"), { readOnly: true });
-    try {
-      const select = db.prepare(
-        "SELECT body FROM messages WHERE session = ? AND seq = ? AND length(body) <= 262144",
-      );
-      const sorted = [...messages].sort(([x, a], [y, b]) => x - y || a - b);
-      for (const [index, seq] of sorted) {
-        const id = ids.get(index);
-        if (!id || !Number.isSafeInteger(seq) || seq < 0)
-          throw new Error("Invalid message selection");
-        const row = select.get(id, seq);
-        if (typeof row?.body !== "string")
-          throw new Error("Selected message missing or larger than 256 Ki characters");
-        workspaces[indices.indexOf(index)].messages.push(object(JSON.parse(row.body)));
-      }
-    } finally {
-      db.close();
+    using db = new DatabaseSync(layout.historyFile, { readOnly: true });
+    const select = db.prepare(
+      "SELECT body FROM messages WHERE session = ? AND seq = ? AND length(body) <= 262144",
+    );
+    const sorted = [...messages].sort(([x, a], [y, b]) => x - y || a - b);
+    for (const [index, seq] of sorted) {
+      const id = ids.get(index);
+      if (!id || !Number.isSafeInteger(seq) || seq < 0)
+        throw new Error("Invalid message selection");
+      const row = select.get(id, seq);
+      if (typeof row?.body !== "string")
+        throw new Error("Selected message missing or larger than 256 Ki characters");
+      workspaces[indices.indexOf(index)].messages.push(object(JSON.parse(row.body)));
     }
   }
-  const db = new DatabaseSync(join(base, "telemetry.db"), { readOnly: true });
-  let telemetry: Row[];
-  try {
+  const telemetry = ((): Row[] => {
+    using db = new DatabaseSync(layout.telemetryFile, { readOnly: true });
     // Keep a contiguous recent action sequence from the most active tab which
     // performed both actions. No joins on workspace or prompt content exist.
-    telemetry = db
+    return db
       .prepare(
         `
       SELECT ts, tab_run_id, layout, action, outcome FROM ui_events
@@ -252,14 +249,12 @@ export function exportCorpus(
       .all()
       .reverse()
       .map(object);
-  } finally {
-    db.close();
-  }
-  const serialized = JSON.stringify(redactCorpus({ workspaces, telemetry }));
-  if (Buffer.byteLength(serialized) > 1024 * 1024)
+  })();
+  const serialized = jsonLine(redactCorpus({ workspaces, telemetry }));
+  if (Buffer.byteLength(serialized) - 1 > 1024 * 1024)
     throw new Error("Corpus exceeds 1 MiB; select a smaller slice");
   assertRedactedCorpus(JSON.parse(serialized));
-  return serialized + "\n";
+  return serialized;
 }
 
 const journeyActions = new Set([
@@ -267,6 +262,9 @@ const journeyActions = new Set([
   "chat.send",
   "chat.stop",
   "chat.cancel_queued",
+  "chat.quote_jump",
+  "chat.history_page",
+  "chat.diagram_preview",
 ]);
 const journeyKinds = ["user", "agent", "system"] as const;
 type JourneyKind = (typeof journeyKinds)[number];
@@ -314,7 +312,7 @@ function run(args: string[]): void {
     rows.some((row) => !/^\d+:\d+$/.test(row))
   ) {
     throw new Error(
-      "Usage: tsx scripts/export-anon-corpus.ts [--journey] BASE NEW_OUTPUT WORKSPACE_ORDINAL[,ORDINAL...] [ORDINAL:MESSAGE_SEQ ...]",
+      "Usage: node scripts/export-anon-corpus.ts [--journey] BASE NEW_OUTPUT WORKSPACE_ORDINAL[,ORDINAL...] [ORDINAL:MESSAGE_SEQ ...]",
     );
   }
   const corpus = exportCorpus(
@@ -324,7 +322,7 @@ function run(args: string[]): void {
   );
   const projected = journey ? projectJourney(JSON.parse(corpus) as AnonCorpus) : undefined;
   if (projected) assertJourneyCorpus(projected);
-  writeFileSync(output, projected ? JSON.stringify(projected) + "\n" : corpus, {
+  writeFileSync(output, projected ? jsonLine(projected) : corpus, {
     flag: "wx",
     mode: 0o600,
   });

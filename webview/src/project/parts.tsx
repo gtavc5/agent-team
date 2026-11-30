@@ -1,6 +1,60 @@
-import type { ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
+import { InlineMd, MdBlock, NoLinks } from "../chat/markdown";
+import type { Objective } from "../state/useServer";
+import { Icon } from "../panels/Icon";
+import { tProject, useProjectT } from "../i18n/project";
 
 // Pieces the board's two views share.
+
+export function DetailPane({
+  id,
+  label,
+  children,
+}: {
+  id?: string;
+  label: string;
+  children: ReactNode;
+}) {
+  const self = useRef<HTMLElement>(null);
+  // If opening a link replaced the focused button, continue from the new detail.
+  useEffect(() => {
+    if (document.activeElement === document.body) self.current?.focus({ preventScroll: true });
+  }, []);
+  return (
+    <aside id={id} ref={self} tabIndex={-1} className="bp-detail" aria-label={label}>
+      {children}
+    </aside>
+  );
+}
+
+export function objectiveRef(
+  id: string,
+  objective: Objective | undefined,
+  onSelect: (id: string) => void,
+  title?: string,
+  blocking = false,
+) {
+  if (!objective)
+    return (
+      <span key={id} className="bp-ref missing" title={tProject("notAnObjective")}>
+        <span className="clip">{id}</span>
+      </span>
+    );
+  return (
+    <button
+      key={id}
+      className={`bp-ref st-${objective.status}${blocking ? " blocking" : ""}`}
+      title={title}
+      onClick={() => onSelect(id)}
+    >
+      <NoLinks>
+        <span className="clip">
+          <InlineMd>{objective.title}</InlineMd>
+        </span>
+      </NoLinks>
+    </button>
+  );
+}
 
 export function DetailSection({ title, children }: { title: string; children: ReactNode }) {
   return (
@@ -8,6 +62,42 @@ export function DetailSection({ title, children }: { title: string; children: Re
       <h4 className="bp-section-title">{title}</h4>
       {children}
     </section>
+  );
+}
+
+export function DetailHead({
+  id,
+  close,
+  children,
+}: {
+  id: string;
+  close: () => void;
+  children?: ReactNode;
+}) {
+  const tr = useProjectT();
+  return (
+    <div className="bp-detail-head">
+      <button className="bp-back" aria-label={tr("backLabel")} onClick={close}>
+        ‹
+      </button>
+      <span className="bp-id">{id}</span>
+      {children}
+      <button
+        className="side-panel-btn bp-close bp-detail-close"
+        aria-label={tr("closeDetailsLabel")}
+        onClick={close}
+      >
+        <Icon name="close" />
+      </button>
+    </div>
+  );
+}
+
+export function detailMarkdown(text: string) {
+  return (
+    <div className="message-content bp-md">
+      <MdBlock>{text}</MdBlock>
+    </div>
   );
 }
 

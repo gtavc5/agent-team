@@ -283,6 +283,74 @@ export const chatCatalog = {
   commandTest: { en: "Run the project's test suite", "zh-CN": "运行项目的测试套件" },
   commandTestPlaceholder: { en: "optional test filter", "zh-CN": "可选的测试筛选条件" },
   commandFormat: { en: "Run code formatter", "zh-CN": "运行代码格式化工具" },
+
+  // Board fallback, session stats panel, queue recovery, jump-to-latest
+  close: { en: "Close", "zh-CN": "关闭" },
+  retry: { en: "Retry", "zh-CN": "重试" },
+  sessionStats: { en: "Session stats", "zh-CN": "会话统计" },
+  loadingObjectives: { en: "Loading objectives…", "zh-CN": "正在加载目标…" },
+  objectivesLoadFailed: {
+    en: "Could not load objectives. Check your connection and try again.",
+    "zh-CN": "无法加载目标。请检查连接后重试。",
+  },
+  objectivesAria: { en: "{name} objectives", "zh-CN": "{name} 的目标" },
+  queueCancelUnconfirmed: {
+    en: "Queue cancellation is unconfirmed. Check the queue before retrying; your draft is unchanged.",
+    "zh-CN": "队列取消结果未知。请先检查队列再重试；你的草稿保持不变。",
+  },
+  newerDraftKept: {
+    en: "Newer draft kept; the cancelled draft will return after this draft is sent.",
+    "zh-CN": "保留了较新的草稿；本条草稿发送后，被取消的草稿会恢复。",
+  },
+  jumpToLatest: { en: "Jump to latest ↓", "zh-CN": "跳到最新 ↓" },
+  showCode: { en: "Show code", "zh-CN": "显示代码" },
+  previewDiagram: { en: "Preview diagram", "zh-CN": "预览图表" },
+  renderingDiagram: { en: "Rendering diagram…", "zh-CN": "正在渲染图表…" },
+
+  // Tool bodies, Bash timeouts, subagent traces, queued-message recovery
+  hideDetails: { en: "Hide details", "zh-CN": "隐藏详情" },
+  bashTimeout: { en: "Timeout: {seconds}s", "zh-CN": "超时：{seconds}秒" },
+  bashTimeoutSlash: { en: " / {seconds}s", "zh-CN": " / {seconds}秒" },
+  bashTimeoutMax: { en: "max {seconds}s", "zh-CN": "最长 {seconds}秒" },
+  collapseSubagentLabel: { en: "Collapse subagent", "zh-CN": "收起子代理" },
+  collapseStepsLabel: { en: "Collapse steps", "zh-CN": "收起步骤" },
+  traceUnavailable: { en: "Trace is unavailable.", "zh-CN": "轨迹不可用。" },
+  offlineWaitingReconnect: {
+    en: "Offline. Waiting to reconnect…",
+    "zh-CN": "已离线，等待重新连接…",
+  },
+  traceTimedOut: { en: "Trace request timed out.", "zh-CN": "轨迹请求超时。" },
+  loadingTrace: { en: "Loading trace…", "zh-CN": "正在加载轨迹…" },
+  loadingPage: { en: "Loading page…", "zh-CN": "正在加载页面…" },
+  tracePages: { en: "Trace pages", "zh-CN": "轨迹分页" },
+  tracePageSteps: {
+    en: "{start}–{end} of {total} steps",
+    "zh-CN": "第 {start}–{end} 步 / 共 {total} 步",
+  },
+  traceSteps: { en: "{total} steps", "zh-CN": "共 {total} 步" },
+  earlier: { en: "Earlier", "zh-CN": "更早" },
+  newer: { en: "Newer", "zh-CN": "更新" },
+  latest: { en: "Latest", "zh-CN": "最新" },
+  traceShortened: {
+    en: "Some detail was shortened to fit this page.",
+    "zh-CN": "部分细节已缩短以适应当前页面。",
+  },
+  traceNoSteps: { en: "No trace steps recorded.", "zh-CN": "未记录任何轨迹步骤。" },
+  traceStepShortened: {
+    en: "Step shortened to fit this page.",
+    "zh-CN": "步骤已缩短以适应当前页面。",
+  },
+  subagentUsageTools: { en: "{tools} tools", "zh-CN": "{tools} 次工具调用" },
+  copyMessage: { en: "Copy message", "zh-CN": "复制消息" },
+  composerHasDraft: { en: "Composer already has a draft", "zh-CN": "输入框已有草稿" },
+  cancelQueuedReplace: {
+    en: "Cancel queued message and replace composer draft",
+    "zh-CN": "取消排队消息并替换输入框草稿",
+  },
+  keepQueued: {
+    en: "Keep queued message and composer draft",
+    "zh-CN": "保留排队消息和输入框草稿",
+  },
 } as const satisfies MessageCatalog;
 
 export const { t, useT } = createTranslator(chatCatalog);

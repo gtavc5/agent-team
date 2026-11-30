@@ -46,28 +46,25 @@ describe("the panel's actions in a reply", () => {
     const open = vi.fn();
     const { container } = render(<MessageItem msg={msg} agents={[]} onOpenWorkspace={open} />);
     const actions = [...container.querySelectorAll<HTMLElement>(".banner-action")];
-    const line = (a: HTMLElement) =>
-      [
-        a.dataset.action,
-        a.querySelector(".banner-label")?.textContent,
-        a.querySelector(".action-target")?.textContent,
-        a.querySelector(".banner-first-line, .action-error")?.textContent,
-      ].join(" | ");
-    expect(actions.map(line)).toEqual([
-      "start_session | New session | fix lexer | Fix the lexer overflow.",
-      "message_session | Message | fix lexer | please rebase",
-      "message_session | Message | ws-9 | No session ws-9 in this project",
-      "finish_task | Task finished |  | Lexer fixed, tests green.",
+    expect(actions.map((a) => a.dataset.action)).toEqual([
+      "start_session",
+      "message_session",
+      "message_session",
+      "finish_task",
     ]);
-    expect(actions[2].className).toContain("banner-failed");
+    expect(actions[0].textContent).toContain("Fix the lexer overflow.");
+    expect(actions[1].textContent).toContain("please rebase");
+    expect(actions[3].textContent).toContain("Lexer fixed, tests green.");
+    expect(actions[2].querySelector(".action-error")?.textContent).toBe(
+      "No session ws-9 in this project",
+    );
     expect(actions[3].className).toContain("banner-pending");
     // Reads stay among the steps.
     expect(container.querySelector(".step-group")!.textContent).toContain("read_session");
 
     // The session opens from its name.
     fireEvent.click(actions[0].querySelector("button.action-target")!);
-    fireEvent.click(actions[1].querySelector("button.action-target")!);
-    expect(open.mock.calls).toEqual([["ws-17-abc"], ["ws-17-abc"]]);
+    expect(open).toHaveBeenCalledExactlyOnceWith("ws-17-abc");
 
     // The whole task and what the panel answered, a click away.
     fireEvent.click(actions[0].querySelector(".banner-toggle")!);

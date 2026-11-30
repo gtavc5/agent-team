@@ -71,7 +71,7 @@ it("sends, cancels only the chosen queued turn, and receives the survivor across
         expect(
           player!.sent.filter(({ type }) => type === "prompt").map(({ message }) => message),
         ).toEqual([prompt(0), survivor]);
-        await player!.finish();
+        player!.finish();
         const settled = await transcriptState(page);
         expect(settled.rows.filter(({ canRemove }) => canRemove)).toHaveLength(0);
         await refreshSession(page, () => row(survivor).waitFor());

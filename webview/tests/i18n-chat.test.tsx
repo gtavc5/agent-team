@@ -1,7 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../src/App";
-import { COMMANDS } from "../src/chat/commands";
 import { FileOpenContext } from "../src/chat/fileRef";
 import { HistoryHint } from "../src/chat/HistoryHint";
 import { IssueRefContext, MdBlock } from "../src/chat/markdown";
@@ -172,22 +171,6 @@ describe("StopControl localization", () => {
   });
 });
 
-describe("commands.ts localization", () => {
-  it("keeps slash command names untranslated and dynamically localizes descriptions and placeholders", () => {
-    const pr = COMMANDS.find((c) => c.name === "pr")!;
-    const format = COMMANDS.find((c) => c.name === "format")!;
-    expect(pr.description).toBe("Format, commit, push, and open a PR");
-    expect(pr.placeholder).toBe("optional PR title or target repo");
-    expect(format.description).toBe("Run code formatter");
-
-    setServerLanguage("简体中文");
-    expect(pr.name).toBe("pr");
-    expect(pr.description).toBe("格式化、提交、推送并创建 PR");
-    expect(pr.placeholder).toBe("可选的 PR 标题或目标仓库");
-    expect(format.description).toBe("运行代码格式化工具");
-  });
-});
-
 describe("markdown.tsx localization", () => {
   it("localizes copy button, issue link tooltip, and untitled details summary", async () => {
     const writeText = vi.fn(() => Promise.resolve());
@@ -209,19 +192,19 @@ describe("markdown.tsx localization", () => {
     expect(summary.textContent).toBe("详情");
 
     const copyBtn = container.querySelector(".copy-btn")!;
-    expect(copyBtn.textContent).toBe("复制");
+    expect(copyBtn.getAttribute("title")).toBe("复制");
     await act(async () => {
       fireEvent.click(copyBtn);
       await Promise.resolve();
     });
-    expect(copyBtn.textContent).toBe("已复制");
+    expect(copyBtn.getAttribute("title")).toBe("已复制");
 
     act(() => {
       setLocaleOverride("en");
     });
     expect(container.querySelector(".issue-ref")!.getAttribute("title")).toBe("Issue #42");
     expect(container.querySelector("details > summary")!.textContent).toBe("Details");
-    expect(container.querySelector(".copy-btn")!.textContent).toBe("Copied");
+    expect(container.querySelector(".copy-btn")!.getAttribute("title")).toBe("Copied");
   });
 });
 
@@ -355,7 +338,7 @@ describe("messages.tsx localization", () => {
     fireEvent.click(subToggle);
     expect(within(subBox).getByRole("button", { name: "收起子代理：子代理" })).toBeTruthy();
     expect(subBox.querySelector(".subagent-usage")!.textContent).toBe("4k tokens · 3 次工具调用");
-    expect(within(subBox).getByRole("button", { name: "收起子代理轨迹" }).textContent).toContain(
+    expect(within(subBox).getByRole("button", { name: "收起子代理" }).textContent).toContain(
       "收起",
     );
 
@@ -372,8 +355,10 @@ describe("messages.tsx localization", () => {
     );
     expect(stepBox.querySelector(".step-summary")!.textContent).toBe("1 次思考 · 1 次工具调用");
     fireEvent.click(within(stepBox).getByRole("button", { name: "展开步骤" }));
-    expect(within(stepBox).getByRole("button", { name: "收起步骤" })).toBeTruthy();
-    expect(within(stepBox).getByRole("button", { name: "收起步骤轨迹" })).toBeTruthy();
+    expect(stepBox.querySelector(".trace-header-toggle")!.getAttribute("aria-label")).toBe(
+      "收起步骤",
+    );
+    expect(stepBox.querySelector(".trace-collapse-footer button")!.textContent).toContain("收起");
 
     const agentMsg: Message = {
       id: "m1",
@@ -422,7 +407,9 @@ describe("messages.tsx localization", () => {
     expect(msgBox.textContent).toContain("上下文 84k / 200k · 42%");
     expect(msgBox.querySelector(".btn-quote")!.getAttribute("title")).toBe("引用此消息");
     expect(msgBox.querySelector(".queued-badge")!.textContent).toContain("排队中");
-    expect(msgBox.querySelector(".queued-cancel")!.getAttribute("title")).toBe("从队列中移除");
+    expect([...msgBox.querySelectorAll(".queued-cancel")].at(-1)!.getAttribute("title")).toBe(
+      "从队列中移除",
+    );
     expect(msgBox.querySelector(".forward-ref")!.getAttribute("aria-label")).toBe(
       "跳转到来自 Alice 的引用消息：Done",
     );

@@ -1,26 +1,25 @@
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { z } from "zod";
-import type {
-  JourneyEvent,
-  UsageFilters,
-  UsageJourney,
-  UsageOverview,
+import {
+  type JourneyEvent,
+  type UsageFilters,
+  type UsageJourney,
+  type UsageOverview,
+  usageUnits,
 } from "../../../shared/usage";
 import { readWorkspaceMetadata } from "../workspace/state";
 import { observationFromRow, withUsageSnapshot } from "./ledger";
+import { modelFamily } from "./pricing";
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const PAGE_SIZE = 30;
 
 function validateWindow({ since, until }: UsageFilters) {
-  if (
-    ![since, until].every(
-      (value) => Number.isFinite(value) && Number.isFinite(new Date(value).getTime()),
-    ) ||
-    since >= until ||
-    until - since > 90 * DAY
-  )
+  const valid = [since, until].every(
+    (value) => Number.isFinite(value) && Number.isFinite(new Date(value).getTime()),
+  );
+  if (!valid || since >= until || until - since > 90 * DAY)
     throw new RangeError("Usage window must be positive and at most 90 days");
 }
 
@@ -58,6 +57,7 @@ function filter(q: UsageFilters, event = false, after?: z.infer<typeof cursorKey
     "usage_contains(json_extract(u.fact,'$.piSessionId'), ?)",
   );
   match("json_extract(u.fact,'$.turnId')", q.turn);
+  match(resolvedWorkspace, q.workspaceId);
   contains(
     q.workspace,
     `usage_workspace_matches(${factWorkspace}, ?)`,
@@ -74,6 +74,14 @@ const events = "journey AS u";
 const receipts = "LEFT JOIN receipts AS r USING(source,session,id)";
 const factWorkspace = "json_extract(u.fact,'$.workspaceId')";
 const workspaceBinding = "w.source=u.source AND w.session=u.session";
+// Explicit ownership wins. Only a unique native binding can attribute an otherwise unlinked fact.
+const resolvedWorkspace = `coalesce(${factWorkspace}, (SELECT min(w.workspace) FROM usage_workspace w
+  WHERE ${workspaceBinding} HAVING count(*) = 1))`;
+
+function availableUnits(db: DatabaseSync) {
+  const hasUnit = db.prepare("SELECT 1 FROM observations WHERE unit = ? LIMIT 1");
+  return usageUnits.filter((unit) => hasUnit.get(unit) !== undefined);
+}
 
 function registerFilters(db: DatabaseSync, workspaceNames: ReadonlyMap<string, string>) {
   const contains = (value: SQLOutputValue, needle: SQLOutputValue) =>
@@ -105,18 +113,26 @@ const prompt = `(${input} + ${cacheRead} + ${cacheWrite})`;
 const sums = `total(${input}) AS input, total(${cacheRead}) AS cacheRead,
   total(${cacheWrite}) AS cacheWrite, total(${output}) AS output`;
 
+const rankSums = `total(${prompt} + ${output}) AS tokens, count(*) AS calls,
+  total(${cacheRead}) AS cacheRead, total(${prompt}) AS prompt`;
+const tokenKeys = ["input", "cacheRead", "cacheWrite", "output"] as const;
+const rankTotals = (row: Record<string, SQLOutputValue>) => ({
+  tokens: Number(row.tokens),
+  calls: Number(row.calls),
+  cacheRead: Number(row.cacheRead),
+  prompt: Number(row.prompt),
+});
+
 export function overview(baseDir: string, q: UsageFilters): UsageOverview {
   validateWindow(q);
   const { where, args } = filter(q);
-  const workspaceNames = q.workspace === undefined ? new Map() : readWorkspaceNames(baseDir);
+  const workspaceNames = readWorkspaceNames(baseDir);
   return withUsageSnapshot(baseDir, (db) => {
     registerFilters(db, workspaceNames);
     db.function("usage_model_family", { deterministic: true }, (value) =>
-      typeof value === "string"
-        ? value.replace(/-(minimal|low|medium|high|xhigh|max)$/i, "")
-        : null,
+      typeof value === "string" ? modelFamily(value) : null,
     );
-    const modelFamily = "usage_model_family(json_extract(u.fact,'$.model'))";
+    const modelFamilySql = "usage_model_family(json_extract(u.fact,'$.model'))";
     const bucketMs = q.granularity === "hour" ? HOUR : DAY;
     const selection = `WHERE ${where.join(" AND ")}`;
     const totals = db
@@ -141,19 +157,30 @@ export function overview(baseDir: string, q: UsageFilters): UsageOverview {
     const ranking = db
       .prepare(
         `
-      SELECT ${modelFamily} AS model, total(${prompt} + ${output}) AS tokens
+      SELECT ${modelFamilySql} AS model, ${rankSums}
       FROM ${observations} ${selection} GROUP BY model ORDER BY tokens DESC, model LIMIT 6
     `,
       )
       .all(...args)
-      .map((row) => ({
-        model: row.model === null ? null : String(row.model),
-        tokens: Number(row.tokens),
-      }));
+      .map((row) => ({ model: row.model === null ? null : String(row.model), ...rankTotals(row) }));
+    const sessionRanking = db
+      .prepare(
+        `
+        SELECT ${resolvedWorkspace} AS workspaceId, ${rankSums}
+        FROM ${observations} ${selection} GROUP BY workspaceId HAVING workspaceId IS NOT NULL
+        ORDER BY tokens DESC, workspaceId LIMIT 6
+      `,
+      )
+      .all(...args)
+      .map((row) => {
+        const workspaceId = String(row.workspaceId);
+        const workspaceName = workspaceNames.get(workspaceId);
+        return { workspaceId, workspaceName, ...rankTotals(row) };
+      });
     const families = new Set(ranking.map(({ model }) => model));
     const buckets = new Map<number, UsageOverview["trend"][number]>();
     const grouped = db.prepare(`
-      SELECT floor(u.timestamp / ${bucketMs}) * ${bucketMs} AS bucket, ${modelFamily} AS model, ${sums}
+      SELECT floor(u.timestamp / ${bucketMs}) * ${bucketMs} AS bucket, ${modelFamilySql} AS model, ${sums}
       FROM ${observations} ${selection} GROUP BY bucket,model ORDER BY bucket,model
     `);
     for (const row of grouped.iterate(...args)) {
@@ -163,10 +190,11 @@ export function overview(baseDir: string, q: UsageFilters): UsageOverview {
         const iso = new Date(start).toISOString();
         bucket = {
           day: q.granularity === "hour" ? iso.replace(".000Z", "Z") : iso.split("T")[0],
-          input: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-          output: 0,
+          ...(Object.fromEntries(tokenKeys.map((key) => [key, 0])) as Pick<
+            UsageOverview["trend"][number],
+            (typeof tokenKeys)[number]
+          >),
+          prompt: 0,
           models: [],
           other: 0,
         };
@@ -174,7 +202,7 @@ export function overview(baseDir: string, q: UsageFilters): UsageOverview {
       }
       const model = row.model === null ? null : String(row.model);
       let tokens = 0;
-      for (const key of ["input", "cacheRead", "cacheWrite", "output"] as const) {
+      for (const key of tokenKeys) {
         const n = Number(row[key]);
         bucket[key] += n;
         tokens += n;
@@ -183,6 +211,7 @@ export function overview(baseDir: string, q: UsageFilters): UsageOverview {
       else bucket.other += tokens;
     }
     const trend = [...buckets.values()];
+    for (const bucket of trend) bucket.prompt = bucket.input + bucket.cacheRead + bucket.cacheWrite;
     const amount = (key: string) => (totals[key] === null ? null : Number(totals[key]));
     return {
       count: Number(totals.count),
@@ -201,6 +230,8 @@ export function overview(baseDir: string, q: UsageFilters): UsageOverview {
       },
       trend,
       ranking,
+      sessionRanking,
+      availableUnits: availableUnits(db),
     };
   });
 }
@@ -239,30 +270,20 @@ export function journey(
     registerFilters(db, workspaceNames);
     // Events have no unit, model, or channel. Never infer a model/channel from nearby observations.
     const branches: (0 | 1)[] = q.model === undefined && q.channel === undefined ? [0, 1] : [0];
-    const count = (key?: z.infer<typeof cursorKey>) =>
-      branches.reduce<number>((n, isEvent) => {
+    const count = (key?: z.infer<typeof cursorKey>) => {
+      let total = 0;
+      for (const isEvent of branches) {
         const { where, args } = filter(q, Boolean(isEvent), key);
-        return (
-          n +
-          Number(
-            db
-              .prepare(
-                `SELECT count(*) AS count
-        FROM ${isEvent ? events : observations} WHERE ${where.join(" AND ")}`,
-              )
-              .get(...args)!.count,
-          )
-        );
-      }, 0);
+        const sql = `SELECT count(*) AS count FROM ${isEvent ? events : observations}
+          WHERE ${where.join(" AND ")}`;
+        total += Number(db.prepare(sql).get(...args)!.count);
+      }
+      return total;
+    };
     const total = count();
     const ahead = after ? total - count(after) : 0;
-    const page = Math.max(
-      1,
-      Math.min(
-        Math.ceil(total / PAGE_SIZE),
-        after ? Math.floor(ahead / PAGE_SIZE) + 1 : requestedPage,
-      ),
-    );
+    const requested = after ? Math.floor(ahead / PAGE_SIZE) + 1 : requestedPage;
+    const page = Math.max(1, Math.min(Math.ceil(total / PAGE_SIZE), requested));
     const offset = after ? 0 : (page - 1) * PAGE_SIZE;
     const args: (number | string)[] = [];
     const scans = branches.map((isEvent) => {
@@ -278,8 +299,7 @@ export function journey(
     const rows = db
       .prepare(
         `
-      SELECT u.*, coalesce(${factWorkspace}, (SELECT min(w.workspace) FROM usage_workspace w
-        WHERE ${workspaceBinding} HAVING count(*) = 1)) AS workspaceId
+      SELECT u.*, ${resolvedWorkspace} AS workspaceId
       FROM (${scans.join(" UNION ALL ")}
         ORDER BY ${journeyOrder} LIMIT ${PAGE_SIZE + 1} OFFSET ${offset}) AS u
       ORDER BY ${journeyOrder}
@@ -288,10 +308,12 @@ export function journey(
       .all(...args);
     const visible = rows.slice(0, PAGE_SIZE);
     const last = visible.at(-1);
+    const cursor = last && [...journeyColumns.map((column) => last[column]), last.isEvent];
     return {
       total,
       page,
       pageSize: PAGE_SIZE,
+      availableUnits: availableUnits(db),
       rows: visible.map(({ isEvent, fact, dated, usd, workspaceId }) => {
         const row = isEvent
           ? (JSON.parse(String(fact)) as JourneyEvent)
@@ -301,10 +323,8 @@ export function journey(
         return { ...row, workspaceId, ...(workspaceName === undefined ? {} : { workspaceName }) };
       }),
       nextCursor:
-        last && rows.length > PAGE_SIZE
-          ? Buffer.from(
-              JSON.stringify([last.timestamp, last.source, last.session, last.id, last.isEvent]),
-            ).toString("base64url")
+        cursor && rows.length > PAGE_SIZE
+          ? Buffer.from(JSON.stringify(cursor)).toString("base64url")
           : null,
     };
   });

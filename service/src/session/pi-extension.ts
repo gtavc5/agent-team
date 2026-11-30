@@ -1,0 +1,299 @@
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { once } from "node:events";
+import { statSync } from "node:fs";
+import { join } from "node:path";
+import { PanelSocket, type ToPi } from "./panel-socket";
+import { setTimeout as delay } from "node:timers/promises";
+import { randomUUID } from "node:crypto";
+import { oauthAdapters, type OAuthQuotaContext } from "../quota/oauth";
+import { QuotaAdapterRegistry } from "../quota/registry";
+import type { QuotaWindow } from "../quota/schema";
+import * as provider from "./acp/adapter";
+import type * as Wire from "./panel-dispatch";
+import { row as object } from "./pi-values";
+import { childCompletion } from "./panel-dispatch";
+import { futureReset, headerReset, notRecoverable } from "../quota/reset";
+import * as recovery from "./pi-recovery";
+
+type QuotaContext = OAuthQuotaContext &
+  Parameters<typeof provider.antigravityAdapter.isConfigured>[0];
+type Tool = Parameters<ExtensionAPI["registerTool"]>[0];
+const bus = "subagents:rpc:v1";
+const resetLabel = ({ resetsAt }: QuotaWindow) =>
+  resetsAt ? ` (resets ${new Date(resetsAt).toISOString()})` : "";
+
+function registryFingerprint(agentDir: string | undefined) {
+  if (!agentDir) return;
+  try {
+    return ["auth.json", "models.json"]
+      .map((name) => {
+        const stat = statSync(join(agentDir, name), { throwIfNoEntry: false });
+        return stat ? `${stat.mtimeMs}:${stat.size}` : "missing";
+      })
+      .join("/");
+  } catch {
+    // An inaccessible path isn't evidence of a change.
+  }
+}
+
+export default function piExtension(pi: ExtensionAPI) {
+  const registry = new QuotaAdapterRegistry<QuotaContext>([
+    provider.antigravityAdapter,
+    ...oauthAdapters(),
+  ]);
+  const quota = ({ modelRegistry }: ExtensionContext): QuotaContext => ({
+    modelRegistry,
+    events: pi.events,
+    hasOAuth: (id) =>
+      modelRegistry.getProviderAuthStatus(id).source === "stored" &&
+      modelRegistry.getAll().some((m) => m.provider === id && modelRegistry.isUsingOAuth(m)),
+    token: async (id) => {
+      const result = await modelRegistry.getProviderAuth(id);
+      if (result?.source !== "OAuth") return;
+      const bearer = result.auth.headers?.Authorization;
+      const token = typeof bearer === "string" ? /^Bearer (.+)$/.exec(bearer)?.[1] : undefined;
+      return result.auth.apiKey ?? token;
+    },
+  });
+  const env = process.env;
+  const token = env.YAAT_PANEL_TOKEN;
+  const port = Number(env.YAAT_PANEL_PORT),
+    key = env.YAAT_PANEL_KEY;
+  let peer: PanelSocket | undefined;
+  const life = new AbortController();
+  const signal = life.signal;
+  let started = false;
+  signal.addEventListener("abort", () => peer?.close(), { once: true });
+  const note = (op: Wire.PanelEvent) => {
+    if (peer && !peer.signal.aborted) peer.send(op);
+  };
+  pi.registerCommand("quota", {
+    description: "Show account quota across configured providers",
+    handler: async (_args, ctx) => {
+      const samples = await Promise.all(
+        registry.ids.map((id) => registry.read(id, quota(ctx), ctx.signal)),
+      );
+      if (started) for (const snapshot of samples) void note({ kind: "quota", snapshot });
+      const lines = samples.flatMap((s) => [
+        s.reason ? `${s.provider}: ${s.reason}` : s.provider,
+        ...s.groups.flatMap((g) =>
+          g.windows.map((w) => `${w.label}: ${w.usedPct}%${resetLabel(w)}`),
+        ),
+      ]);
+      ctx.ui.notify(lines.join("\n"));
+    },
+  });
+  if (!port || !key || !token || env.PI_SUBAGENT_CHILD) return;
+  let toolset: Wire.PanelToolsetFrame | undefined;
+  let connected = false;
+  const owned = new Map<string, string>();
+  const names = () => toolset?.tools.map((t) => t.name).filter((name) => owned.has(name)) ?? [];
+  const select = (active: string[], enabled = true) => [
+    ...active.filter((name) => !owned.has(name)),
+    ...(enabled ? names() : []),
+  ];
+  function apply(next: Wire.PanelToolsetFrame) {
+    if (next.version <= (toolset?.version ?? -1) || signal.aborted) return;
+    const existing = new Set(pi.getAllTools().map(({ name }) => name));
+    for (const { name, description, schema } of next.tools) {
+      const signature = JSON.stringify({ description, schema });
+      if (owned.get(name) === signature || (!owned.has(name) && existing.has(name))) continue;
+      const execute: Tool["execute"] = async (callId, params: unknown, cancel = signal) => {
+        const op = { kind: "call" as const, name, params, callId };
+        if (!connected || !peer) throw new Error("Panel connection unavailable");
+        const { text, isError } = (await peer.request(op, cancel)) as {
+          text: string;
+          isError: boolean;
+        };
+        if (isError) throw new Error(text);
+        return { content: [{ type: "text", text }], details: {} };
+      };
+      const parameters = schema as Tool["parameters"];
+      pi.registerTool({ name, label: name, description, parameters, execute });
+      owned.set(name, signature);
+    }
+    toolset = next;
+  }
+  async function subagents<T = unknown>(method: string, params?: unknown, ms = 3000) {
+    const requestId = randomUUID();
+    type Reply = { success: boolean; data: T; error?: { message?: string } };
+    let off = () => {};
+    const promise = new Promise<Reply>((resolve) => {
+      off = pi.events.on(`${bus}:reply:${requestId}`, (value) => resolve(value as Reply));
+    });
+    try {
+      pi.events.emit(`${bus}:request`, { version: 1, requestId, method, params });
+      const reply = await Promise.race([promise, delay(ms, null, { signal })]);
+      if (!reply?.success) throw new Error(reply?.error?.message ?? `Subagents ${method} failed`);
+      return reply.data;
+    } finally {
+      off();
+    }
+  }
+  async function answer(
+    socket: PanelSocket,
+    f: Wire.PanelRequest & { id: string },
+    ctx: ExtensionContext,
+  ) {
+    const reply = { kind: "reply" as const, id: f.id };
+    try {
+      const result =
+        f.kind === "quota"
+          ? await registry.read(f.provider, quota(ctx), socket.signal, f)
+          : await subagents(f.method, f.params);
+      if (!socket.signal.aborted) socket.send({ ...reply, result });
+    } catch (error) {
+      if (!socket.signal.aborted) socket.send({ ...reply, error: String(error).slice(0, 1024) });
+    }
+  }
+  async function start(ctx: ExtensionContext) {
+    const m = ctx.sessionManager;
+    if (started || m.getHeader()?.parentSession) return;
+    started = true;
+    const root = env.YAAT_PI_SUBAGENTS_ROOT;
+    const required = await provider.registerAcpChildExtension(root, m.getSessionId());
+    if (signal.aborted) return required?.dispose();
+    signal.addEventListener("abort", () => required?.dispose(), { once: true });
+    let subagentsSessionId: string | null = null;
+    type Ping = { session: { sessionId: string } };
+    for (let i = 0; root && i < 12 && !subagentsSessionId && !signal.aborted; i++) {
+      const ping = await subagents<Ping>("ping", undefined, 250).catch(() => null);
+      subagentsSessionId = ping?.session.sessionId ?? null;
+    }
+    const report: Wire.PanelReadyReport = {
+      quotaProviders: registry.ids.filter((id) => registry.configured(id, quota(ctx))),
+      subagentsSessionId,
+      ownerToolNames: [],
+      requiredExtensionsRegistered: !!required,
+    };
+    while (!signal.aborted) {
+      try {
+        const socket = (peer = PanelSocket.connect(port, key!, token!));
+        socket.read<ToPi>((frame) => {
+          if (frame.kind === "auth_error") return life.abort();
+          if (!connected && frame.kind !== "toolset") return socket.close();
+          if (frame.kind === "toolset") {
+            apply(frame);
+            pi.setActiveTools(select(pi.getActiveTools()));
+            connected = true;
+            report.ownerToolNames = names();
+            socket.send({ kind: "ready", report });
+          } else if (frame.kind === "call_reply") socket.resolve(frame);
+          else if (frame.kind === "quota" || frame.kind === "subagents")
+            void answer(socket, frame, ctx);
+        });
+        await once(socket.socket, "close");
+      } catch {
+        /* Reconnect and receive a fresh snapshot. */
+      }
+      peer?.close();
+      peer = undefined;
+      connected = false;
+      pi.setActiveTools(select(pi.getActiveTools(), false));
+      await delay(250, undefined, { signal }).catch(() => undefined);
+    }
+  }
+  let fingerprint: string | undefined;
+  let retry: { fingerprint: string; at: number } | undefined;
+  // Pi serializes session_start handlers; the bus responder may be registered after us.
+  pi.on("session_start", (_e, ctx) => {
+    fingerprint = registryFingerprint(env.PI_CODING_AGENT_DIR);
+    void start(ctx).catch(() => life.abort());
+  });
+  for (const event of [
+    "subagent:jobs-changed",
+    "subagent:child-status",
+    "subagent:async-complete",
+    "subagent:process-terminal",
+  ]) {
+    const off = pi.events.on(event, (value) => {
+      const completion = event === "subagent:async-complete" ? childCompletion(value) : undefined;
+      void note({ kind: "jobs_changed", completion });
+    });
+    signal.addEventListener("abort", off, { once: true });
+  }
+  pi.on("session_shutdown", () => life.abort());
+  let paired: ReturnType<typeof recovery.decodePiPairedPrompt>;
+  pi.on("input", ({ source, text }) => {
+    paired = started && source === "rpc" ? recovery.decodePiPairedPrompt(text, token) : undefined;
+    if (paired) return { action: "transform", text: paired.userText };
+  });
+  pi.on("before_agent_start", async (event, ctx) => {
+    if (!started) return;
+    // Claim the pair before yielding; queued input can arrive during the refresh.
+    const pair =
+      event.messageType === "user" && event.prompt === paired?.userText ? paired : undefined;
+    if (pair) paired = undefined;
+    const current = registryFingerprint(env.PI_CODING_AGENT_DIR);
+    if (
+      current !== undefined &&
+      current !== fingerprint &&
+      !(retry?.fingerprint === current && Date.now() < retry.at) &&
+      typeof ctx.modelRegistry?.refresh === "function"
+    ) {
+      try {
+        await ctx.modelRegistry.refresh({ allowNetwork: false });
+        // Pi reports invalid models.json separately and uses its fallback catalog.
+        // A corrected file gets a new fingerprint; don't reprocess the same invalid file.
+        fingerprint = current;
+        retry = undefined;
+      } catch {
+        retry = { fingerprint: current, at: Date.now() + 1000 };
+      }
+    }
+    const options = event.systemPromptOptions;
+    options.selectedTools = select(options.selectedTools, connected);
+    options.sections.agent_team_panel = connected ? (toolset?.instructions ?? "") : "";
+    const instructions = provider.providerInstructions(ctx.model?.provider);
+    if (instructions) options.sections.provider_panel = instructions;
+    else delete options.sections.provider_panel;
+    if (!pair) return;
+    const { panelContext: content, reportId } = pair;
+    const customType = recovery.PI_PANEL_CONTEXT_TYPE;
+    return { message: { customType, content, display: true, details: { reportId } } };
+  });
+  let reset: number | undefined, detail: string | undefined;
+  pi.on("turn_start", () => {
+    reset = detail = undefined;
+  });
+  pi.on("after_provider_response", ({ status, headers }) => {
+    detail = undefined;
+    reset = status === 429 ? headerReset(headers) : undefined;
+  });
+  pi.on("provider_stream_event", ({ data }) => {
+    const f = object(data);
+    const failed = f.type === "response.failed" ? object(f.response).error : undefined;
+    const error = object(failed ?? (f.type === "error" ? (f.error ?? f) : undefined));
+    const code = String(error.code ?? error.type);
+    if (["usage_limit_reached", "rate_limit_exceeded", "rate_limit_error"].includes(code)) {
+      detail = typeof error.message === "string" ? error.message : code;
+      reset = futureReset(error.resets_at) ?? reset;
+    } else reset = detail = undefined;
+  });
+  pi.on("message_end", ({ message }) => {
+    if (!started) return;
+    if (message.role === "assistant") {
+      const error = message.errorMessage ?? "";
+      const limited =
+        (detail && error.includes(detail)) ||
+        /\b(?:429|rate[ _-]limit(?:ed|_exceeded)?|usage limit|too many requests)\b/i.test(error);
+      const retry = limited && !notRecoverable(error) && futureReset(reset);
+      reset = detail = undefined;
+      if (retry && message.stopReason === "error" && provider.allowsBoundarySteer(message.provider))
+        return { message: { ...message, yaatLimitReset: retry } };
+    }
+    const authenticated = recovery.authenticatePiRecoveryMessage(message, token);
+    if (authenticated) return { message: authenticated as typeof message };
+  });
+  pi.on("context", ({ messages }) => {
+    const projected = recovery.projectPiRecoveryContext(messages) as typeof messages | undefined;
+    return projected && { messages: projected };
+  });
+  pi.on("turn_end", async (event, ctx) => {
+    if (!started || !ctx.model || ctx.signal?.aborted || event.outcome !== "completed") return;
+    if (event.context.pendingMessages.length || !provider.allowsBoundarySteer(ctx.model.provider))
+      return;
+    // Pi must stay at the turn boundary until the host finishes claiming the input.
+    await peer?.request({ kind: "steer", until: Date.now() + 2000 }).catch(() => undefined);
+  });
+}

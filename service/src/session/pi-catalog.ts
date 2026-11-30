@@ -1,0 +1,80 @@
+import * as path from "node:path";
+import { readJson } from "../storage/atomic-write";
+import type { PiRpcClient, Payload } from "./pi-rpc";
+import type { CommandInfo, PiAvailableModel, SessionConfig } from "./types";
+
+export class PiModelsFilteredError extends Error {}
+type Model = Payload<"get_available_models">["models"][number];
+type Commands = Payload<"get_commands">["commands"];
+const compact: CommandInfo = {
+  name: "compact",
+  source: "pi",
+  description: "Compact conversation context",
+  argumentHint: "[instructions]",
+};
+const levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+function metadata(model: Model): PiAvailableModel {
+  const { id: modelId, provider, name, contextWindow, reasoning, thinkingLevelMap: map } = model;
+  const id = `${provider}/${modelId}`;
+  const effortLevels = reasoning
+    ? levels.filter(
+        (l) => map?.[l] !== null && ((l !== "xhigh" && l !== "max") || map?.[l] !== undefined),
+      )
+    : ["off"];
+  return { id, modelId, provider, name, contextWindow, reasoning, effortLevels };
+}
+export class PiCatalog {
+  models: PiAvailableModel[] = [];
+  applied?: string;
+  effort?: string;
+  levels?: string[];
+  commands: CommandInfo[] = [];
+  load(models: Model[], commands: Commands, agentDir: string, catalogOnly?: boolean) {
+    const native = commands.map((c) => {
+      const { name, source, description = "" } = c;
+      return { name, source, description, argumentHint: "" };
+    });
+    this.commands = [compact, ...native];
+    const { enabledModels: filters } =
+      readJson<{ enabledModels?: unknown }>(agentDir, "settings.json") ?? {};
+    this.models = models.map(metadata);
+    if (Array.isArray(filters) && filters.length) {
+      const flat = (id: string) => id.replaceAll("/", ":");
+      const match = (id: string) =>
+        filters.some((p) => typeof p === "string" && path.matchesGlob(flat(id), flat(p)));
+      this.models = this.models.filter((m) => match(m.id) || match(m.modelId));
+    }
+    if (catalogOnly && models.length && !this.models.length)
+      throw new PiModelsFilteredError("No Pi models matched enabledModels");
+  }
+  find(id = this.applied) {
+    return this.models.find((m) => m.id === id || m.modelId === id);
+  }
+  constructor(
+    private config: SessionConfig,
+    private clear: (warning: string) => void,
+  ) {}
+  validate() {
+    const config = this.config;
+    const { effort } = config;
+    if (effort && this.levels?.length && !this.levels.includes(effort)) {
+      delete config.effort;
+      this.clear(`${this.applied} has no effort ${effort}; using ${this.effort}.`);
+    }
+  }
+  async apply(rpc: PiRpcClient) {
+    const config = this.config;
+    if (config.model && config.model !== this.applied) {
+      const m = this.find(config.model);
+      if (!m) throw Error(`Pi model not available: ${config.model}`);
+      await rpc.call("set_model", { provider: m.provider, modelId: m.modelId });
+      this.applied = m.id;
+      this.levels = (await rpc.call("get_available_thinking_levels"))?.levels;
+    }
+    this.validate();
+    if (config.effort && config.effort !== this.effort) {
+      await rpc.call("set_thinking_level", { level: config.effort });
+      this.effort = config.effort;
+    }
+  }
+}

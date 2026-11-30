@@ -1,3 +1,19 @@
+import type { Message, Workspace } from "../src/state/useServer";
+
+export const initFrame = (workspaces: Workspace[], fields: Record<string, unknown> = {}) => ({
+  type: "init",
+  workspaces,
+  config: { presets: [], models: [], commands: [], hosts: {} },
+  hosts: [],
+  ...fields,
+});
+
+export const messagePage = (
+  workspaceId: string,
+  messages: Message[],
+  paging: { before?: number | null; hasMore?: boolean } = {},
+) => ({ type: "workspace_messages", workspaceId, messages, ...paging });
+
 // Minimal WebSocket stand-in: the test opens it, feeds frames, and watches
 // what the hook sends. Never closes on its own, like a socket whose peer
 // vanished without a FIN.
@@ -34,7 +50,10 @@ export class FakeSocket {
     this.readyState = FakeSocket.CLOSED;
     this.onclose?.();
   }
-  frames(): Array<Record<string, unknown>> {
-    return this.sent.map((s) => JSON.parse(s) as Record<string, unknown>);
+  frames(...types: string[]): Array<Record<string, unknown>> {
+    const frames = this.sent.map((s) => JSON.parse(s) as Record<string, unknown>);
+    return types.length
+      ? frames.filter(({ type }) => typeof type === "string" && types.includes(type))
+      : frames;
   }
 }

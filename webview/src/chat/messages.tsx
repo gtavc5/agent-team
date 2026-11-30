@@ -28,6 +28,11 @@ import { copySelectionAsMarkdown } from "./clipboard";
 import { CodeBlock, CopyButton, FileRefCode, MdBlock, StreamingMdBlock } from "./markdown";
 import { FileOpenContext } from "./fileRef";
 import { LocalDayContext, parseLocalDayKey } from "./localDay";
+import {
+  TranscriptChoiceScope,
+  useResetTranscriptChoices,
+  useTranscriptChoice,
+} from "./transcriptChoices";
 import { DEFAULT_USER } from "../state/useServer";
 import { AgentAvatar, Avatar, isImageAvatar } from "../workspace/avatar";
 import {
@@ -41,10 +46,19 @@ import { shortModel } from "../workspace/models";
 import { t, useT, type ChatKey } from "../i18n/chat";
 import { agentNameColor } from "../workspace/agents";
 
-function renderMentionContent(content: string, agents: AgentInfo[]) {
+export function workerReportPrefix(content: string): string | undefined {
+  return /^(Finished|Progress):(?=\r?\n|$)/.exec(content)?.[0];
+}
+
+function renderMentionContent(content: string, agents: AgentInfo[], workerAgent?: AgentInfo) {
   const match = content.match(/^@(\S+)(\s+|$)/);
   if (!match) {
-    return <MdBlock>{content}</MdBlock>;
+    const workerPrefix = workerAgent && workerReportPrefix(content);
+    return (
+      <MdBlock workerAgent={workerPrefix ? workerAgent : undefined} workerPrefix={workerPrefix}>
+        {content}
+      </MdBlock>
+    );
   }
   const mentionName = match[1];
   const rest = content.slice(match[0].length);
@@ -115,7 +129,7 @@ export const BannerItem = memo(function BannerItem({
   onLoadDetails?: () => void;
 }) {
   const tr = useT();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useTranscriptChoice<boolean>("banner", false);
   const level =
     ev.kind === "compact"
       ? "compact"
@@ -222,7 +236,7 @@ export const PanelActionItem = memo(function PanelActionItem({
   onLoadDetails?: () => void;
 }) {
   const tr = useT();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useTranscriptChoice<boolean>("action", false);
   const links = useContext(SessionLinkContext);
   const { head, quote } = actionParts(ev.content);
   const failed = !!ev.toolResultIsError;
@@ -453,6 +467,57 @@ function ViewImagePath({
   );
 }
 
+function bashTimeoutSeconds(ev: StreamEvent): number | undefined {
+  if (toolNameOf(ev)?.toLowerCase() !== "bash") return;
+  if (ev.timeoutSeconds !== undefined) {
+    return Number.isFinite(ev.timeoutSeconds) ? ev.timeoutSeconds : undefined;
+  }
+  // Messages persisted before timeoutSeconds carried the limit only in the
+  // old standalone summary. Recognise that exact shape, not arbitrary prose.
+  const firstLine = (ev.content ?? "").split("\n", 1)[0] ?? "";
+  const legacy = /^\*\*Bash\*\* timeout (-?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?)s[ \t]*$/i.exec(
+    firstLine,
+  );
+  if (!legacy) return;
+  const seconds = Number(legacy[1]);
+  return Number.isFinite(seconds) ? seconds : undefined;
+}
+
+// Keep the whole result selectable and copyable without laying out every line
+// on the frame that opens it. Only split at hard line breaks so wrapping is native.
+function PlainToolResult({ text }: { text: string }) {
+  let body: ReactNode = text;
+  if (text.length > 32_768) {
+    const chunks: ReactNode[] = [];
+    for (let start = 0; start < text.length;) {
+      const newline = text.indexOf("\n", start + 4096);
+      if (start === 0 && newline === -1) break;
+      const end = newline === -1 ? text.length : newline + 1;
+      const chunk = text.slice(start, end);
+      const lines = chunk.split("\n").length - Number(chunk.endsWith("\n"));
+      chunks.push(
+        <span
+          key={start}
+          style={{
+            display: "block",
+            contentVisibility: "auto",
+            containIntrinsicBlockSize: `auto ${lines}lh`,
+          }}
+        >
+          {chunk}
+        </span>,
+      );
+      start = end;
+    }
+    if (chunks.length) body = chunks;
+  }
+  return (
+    <CodeBlock>
+      <code>{body}</code>
+    </CodeBlock>
+  );
+}
+
 export const EventItem = memo(function EventItem({
   ev,
   onLoadDetails,
@@ -465,8 +530,8 @@ export const EventItem = memo(function EventItem({
   onLoadDetails?: () => void;
 }) {
   const tr = useT();
-  const [resultOpen, setResultOpen] = useState(false);
-  const [bodyOpen, setBodyOpen] = useState(false);
+  const [resultOpen, setResultOpen] = useTranscriptChoice<boolean>("tool-result", false);
+  const [bodyOpen, setBodyOpen] = useTranscriptChoice<boolean>("tool-body", false);
   const resultFold = useBottomCollapse(resultOpen, () => setResultOpen(false));
   const bodyFold = useBottomCollapse(bodyOpen, () => setBodyOpen(false));
   const summarized = !!onLoadDetails;
@@ -481,24 +546,26 @@ export const EventItem = memo(function EventItem({
   const isToolUse = ev.kind === "tool_use";
   const isThinking = ev.kind === "thinking";
   const toolName = isToolUse ? toolNameOf(ev) : null;
-  const summary = isToolUse
+  const timeoutSeconds = isToolUse ? bashTimeoutSeconds(ev) : undefined;
+  const summaryText = isToolUse
     ? toolName === "ViewImage"
       ? viewImagePathOf(ev)
       : toolSummary(ev)
     : "";
-  const kindKey = KIND_LABEL_KEY[ev.kind];
+  const legacyTimeoutSummary =
+    timeoutSeconds !== undefined && summaryText === `timeout ${timeoutSeconds}s`;
+  const summary = legacyTimeoutSummary ? "" : summaryText;
   const label = toolName
     ? chipLabelFor(toolName)
     : isThinking
       ? thinkingLabel(ev, tr)
-      : kindKey
-        ? tr(kindKey)
-        : ev.kind;
+      : (KIND_LABEL_KEY[ev.kind] ?? ev.kind);
   const chipClass = chipClassFor(toolName, ev.kind);
   const [firstLine, nextLine] = isToolUse && !summary ? ev.content.split("\n", 2) : [];
   const duplicateHeading =
-    firstLine?.trimEnd().toLowerCase() === `**${label.toLowerCase()}**` &&
-    /^(?:| {0,3}(?:`{3,}[^`]*|~{3,}.*))$/.test(nextLine?.trimEnd() ?? "");
+    legacyTimeoutSummary ||
+    (firstLine?.trimEnd().toLowerCase() === `**${label.toLowerCase()}**` &&
+      /^(?:| {0,3}(?:`{3,}[^`]*|~{3,}.*))$/.test(nextLine?.trimEnd() ?? ""));
   const body =
     summary || duplicateHeading
       ? afterFirstLine(ev.content, duplicateHeading ? "" : ev.content)
@@ -555,6 +622,13 @@ export const EventItem = memo(function EventItem({
           {running && ev.startedAt != null && (
             <span className="event-time event-time-live" title={tr("runningFor")}>
               {formatDuration(runningSecs * 1000)}
+            </span>
+          )}
+          {isToolUse && timeoutSeconds !== undefined && (
+            <span className="event-timeout" title={tr("bashTimeout", { seconds: timeoutSeconds })}>
+              {ev.durationMs != null || (running && ev.startedAt != null)
+                ? tr("bashTimeoutSlash", { seconds: timeoutSeconds })
+                : tr("bashTimeoutMax", { seconds: timeoutSeconds })}
             </span>
           )}
           {hasHiddenBody && (
@@ -619,9 +693,7 @@ export const EventItem = memo(function EventItem({
             {ev.isMarkdown ? (
               <MdBlock>{ev.content}</MdBlock>
             ) : (
-              <CodeBlock>
-                <code>{ev.content}</code>
-              </CodeBlock>
+              <PlainToolResult text={ev.content} />
             )}
           </div>
         )
@@ -643,18 +715,16 @@ export const EventItem = memo(function EventItem({
           {hasHiddenBody && bodyOpen && (
             <BottomCollapse
               onClick={bodyFold.collapse}
-              label="Collapse tool details"
+              label={tr("hideDetails")}
               action="trace.tool_toggle"
             />
           )}
           {hasResult && resultOpen && ev.toolResult != null && (
             <div className="event-content event-result">
               {ev.toolResultIsMarkdown ? (
-                <MdBlock>{ev.toolResult}</MdBlock>
+                <MdBlock diagramSlot="result">{ev.toolResult}</MdBlock>
               ) : (
-                <CodeBlock>
-                  <code>{ev.toolResult}</code>
-                </CodeBlock>
+                <PlainToolResult text={ev.toolResult} />
               )}
             </div>
           )}
@@ -663,7 +733,7 @@ export const EventItem = memo(function EventItem({
       {resultOpen && (isResult ? ev.content : ev.toolResult) && (
         <BottomCollapse
           onClick={resultFold.collapse}
-          label="Collapse tool result"
+          label={tr("hideResult")}
           action="trace.tool_toggle"
         />
       )}
@@ -720,20 +790,18 @@ function BottomCollapse({
   label: string;
   action: "trace.step_toggle" | "trace.subagent_toggle" | "trace.tool_toggle";
 }) {
-  const tr = useT();
-  return (
-    <div className="trace-collapse-footer">
-      <button
-        type="button"
-        className="trace-collapse"
-        {...telemetryTarget(action)}
-        onClick={onClick}
-        aria-label={label}
-      >
-        <span aria-hidden="true">▴</span> {tr("collapse")}
-      </button>
-    </div>
+  const tool = action === "trace.tool_toggle";
+  const button = (
+    <button
+      type="button"
+      className={tool ? "btn-inline tool-collapse" : "trace-collapse"}
+      {...telemetryTarget(action)}
+      onClick={onClick}
+    >
+      <span aria-hidden="true">▴</span> {label}
+    </button>
   );
+  return tool ? button : <div className="trace-collapse-footer">{button}</div>;
 }
 
 function hasVisibleEventBody(ev: StreamEvent): boolean {
@@ -758,6 +826,7 @@ type TraceScope = {
   revision: number;
 };
 const ROOT_TRACE_PATH: readonly string[] = [];
+const LATEST_TRACE_PAGE: Pick<TraceWindow, "cursor" | "direction"> = {};
 
 export const SubAgentItem = memo(function SubAgentItem({
   ev,
@@ -771,8 +840,13 @@ export const SubAgentItem = memo(function SubAgentItem({
   onCancel?: (taskId: string) => void;
 }) {
   const tr = useT();
-  const [open, setOpen] = useState(false);
-  const bottom = useBottomCollapse(open, () => setOpen(false));
+  const [open, setOpen] = useTranscriptChoice<boolean>("subagent", false);
+  const reset = useResetTranscriptChoices();
+  const close = () => {
+    reset("trace");
+    setOpen(false);
+  };
+  const bottom = useBottomCollapse(open, close);
   const sa = ev.subagent;
   const parentPath = traceParent?.path;
   const taskId = sa?.taskId;
@@ -803,7 +877,6 @@ export const SubAgentItem = memo(function SubAgentItem({
       } as const
     )[status],
   );
-
   const ran = sa.durationMs ?? (outstanding ? undefined : sa.usage?.durationMs);
   const role = sa.description || tr("subagent");
   return (
@@ -812,7 +885,7 @@ export const SubAgentItem = memo(function SubAgentItem({
         className="subagent-header"
         ref={bottom.header}
         {...telemetryTarget("trace.subagent_toggle")}
-        onClick={() => setOpen((value) => !value)}
+        onClick={open ? close : () => setOpen(true)}
       >
         <button
           type="button"
@@ -822,7 +895,9 @@ export const SubAgentItem = memo(function SubAgentItem({
           {...telemetryTarget("trace.subagent_toggle")}
           aria-label={open ? tr("collapseSubagent", { role }) : tr("expandSubagent", { role })}
         >
-          {open ? "▾" : "▸"}
+          <span className="trace-caret" aria-hidden="true">
+            ▸
+          </span>
         </button>
         <span className={`subagent-status-icon subagent-icon-${status}`} title={statusTitle}>
           {SUBAGENT_STATUS_ICONS[status]}
@@ -868,7 +943,7 @@ function eventFromTraceRow(row: TraceRow): StreamEvent {
   const hiddenChild = !row.child && SUBAGENT_KINDS.has(row.kind);
   return {
     kind: row.kind === "omitted" || hiddenChild ? "notice" : row.kind,
-    content: row.kind === "omitted" ? "Step shortened to fit this page." : row.content,
+    content: row.kind === "omitted" ? t("traceStepShortened") : row.content,
     toolName: row.toolName,
     toolUseId: row.toolUseId,
     toolResult: row.toolResult,
@@ -876,6 +951,7 @@ function eventFromTraceRow(row: TraceRow): StreamEvent {
     toolResultIsMarkdown: row.toolResultIsMarkdown,
     ...(row.failed && (row.kind === "tool_use" ? { toolResultIsError: true } : { isError: true })),
     durationMs: row.durationMs,
+    timeoutSeconds: row.timeoutSeconds,
     subagent: row.child,
   };
 }
@@ -889,7 +965,10 @@ function SubagentDetails({ scope, onCollapse }: { scope: TraceScope; onCollapse:
     () => (workspaceId && messageId ? { workspaceId, messageId, taskId: rootTaskId } : null),
     [workspaceId, messageId, rootTaskId],
   );
-  const [cursor, setCursor] = useState<Pick<TraceWindow, "cursor" | "direction">>({});
+  const [cursor, setCursor] = useTranscriptChoice<Pick<TraceWindow, "cursor" | "direction">>(
+    "trace-page",
+    LATEST_TRACE_PAGE,
+  );
   const window = useMemo(() => ({ ...cursor, ...(path.length ? { path } : {}) }), [cursor, path]);
   const { page, isNavigating, timedOut } = useTracePage(connection, target, window, revision);
   const projection = useMemo(() => {
@@ -897,20 +976,20 @@ function SubagentDetails({ scope, onCollapse }: { scope: TraceScope; onCollapse:
     return { blocks: timelineBlocks(events), indexes: new Map(events.map((ev, i) => [ev, i])) };
   }, [page]);
   const loading = !target
-    ? "Trace is unavailable."
+    ? tr("traceUnavailable")
     : connection?.epoch == null
-      ? "Offline. Waiting to reconnect…"
+      ? tr("offlineWaitingReconnect")
       : timedOut
-        ? "Trace request timed out."
+        ? tr("traceTimedOut")
         : !page || (isNavigating && page.unavailable)
-          ? "Loading trace…"
+          ? tr("loadingTrace")
           : isNavigating
-            ? "Loading page…"
+            ? tr("loadingPage")
             : page.unavailable
-              ? "Trace is unavailable."
+              ? tr("traceUnavailable")
               : null;
   const usage = page?.usage;
-  const reset = () => setCursor({});
+  const reset = () => setCursor(LATEST_TRACE_PAGE);
   return (
     <div className="subagent-details subagent-body">
       {loading && (
@@ -923,7 +1002,7 @@ function SubagentDetails({ scope, onCollapse }: { scope: TraceScope; onCollapse:
               {...telemetryTarget("trace.subagent_page")}
               onClick={() => setCursor({ ...cursor })}
             >
-              Retry
+              {tr("retry")}
             </button>
           )}
         </div>
@@ -940,10 +1019,15 @@ function SubagentDetails({ scope, onCollapse }: { scope: TraceScope; onCollapse:
             </div>
           )}
           {page.totalEvents > page.events.length && (
-            <nav className="subagent-pagination" aria-label="Trace pages">
+            <nav className="subagent-pagination" aria-label={tr("tracePages")}>
               <span>
-                {page.events.length ? `${page.start + 1}–${page.end} of ` : ""}
-                {page.totalEvents} steps
+                {page.events.length
+                  ? tr("tracePageSteps", {
+                      start: page.start + 1,
+                      end: page.end,
+                      total: page.totalEvents,
+                    })
+                  : tr("traceSteps", { total: page.totalEvents })}
               </span>
               <button
                 type="button"
@@ -952,7 +1036,7 @@ function SubagentDetails({ scope, onCollapse }: { scope: TraceScope; onCollapse:
                 disabled={!page.start || isNavigating || connection?.epoch == null}
                 onClick={() => setCursor({ direction: "before", cursor: page.start })}
               >
-                Earlier
+                {tr("earlier")}
               </button>
               <button
                 type="button"
@@ -961,7 +1045,7 @@ function SubagentDetails({ scope, onCollapse }: { scope: TraceScope; onCollapse:
                 disabled={page.end >= page.totalEvents || isNavigating || connection?.epoch == null}
                 onClick={() => setCursor({ direction: "after", cursor: page.end })}
               >
-                Newer
+                {tr("newer")}
               </button>
               <button
                 type="button"
@@ -970,51 +1054,57 @@ function SubagentDetails({ scope, onCollapse }: { scope: TraceScope; onCollapse:
                 disabled={cursor.cursor == null || connection?.epoch == null}
                 onClick={reset}
               >
-                Latest
+                {tr("latest")}
               </button>
             </nav>
           )}
-          {page.truncated && (
-            <div className="subagent-loading">Some detail was shortened to fit this page.</div>
-          )}
+          {page.truncated && <div className="subagent-loading">{tr("traceShortened")}</div>}
           {!page.totalEvents && !page.prompt && !page.result && (
-            <div className="subagent-loading">No trace steps recorded.</div>
+            <div className="subagent-loading">{tr("traceNoSteps")}</div>
           )}
           {projection.blocks.length > 0 && (
             <div className="subagent-events">
               {projection.blocks.flatMap((block, i) =>
                 block.kind === "steps"
-                  ? block.events.map((ev) => (
-                      <EventItem key={`step:${page.start + projection.indexes.get(ev)!}`} ev={ev} />
-                    ))
+                  ? block.events.map((ev) => {
+                      const key = `trace:${page.start + projection.indexes.get(ev)!}`;
+                      return (
+                        <TranscriptChoiceScope key={key} id={key}>
+                          <EventItem ev={ev} />
+                        </TranscriptChoiceScope>
+                      );
+                    })
                   : [
-                      <TimelineBlockItem
-                        key={timelineBlockKey(block, i)}
-                        block={block}
-                        traceParent={scope}
-                      />,
+                      <TranscriptChoiceScope
+                        key={`trace:${page.start}:${timelineBlockKey(block, i)}`}
+                        id={`trace:${page.start}:${timelineBlockKey(block, i)}`}
+                      >
+                        <TimelineBlockItem block={block} traceParent={scope} />
+                      </TranscriptChoiceScope>,
                     ],
               )}
             </div>
           )}
           {page.result && (
             <div className="subagent-summary">
-              <MdBlock>{page.result}</MdBlock>
+              <MdBlock diagramSlot="result">{page.result}</MdBlock>
             </div>
           )}
           {usage && (
             <div className="subagent-usage">
-              {tr("subagentUsage", {
-                tokens: formatTokens(usage.totalTokens),
-                tools: usage.toolUses,
-              })}
+              {usage.totalTokens != null
+                ? tr("subagentUsage", {
+                    tokens: formatTokens(usage.totalTokens),
+                    tools: usage.toolUses,
+                  })
+                : tr("subagentUsageTools", { tools: usage.toolUses })}
             </div>
           )}
         </div>
       )}
       <BottomCollapse
         onClick={onCollapse}
-        label={tr("collapseTrace")}
+        label={tr("collapseSubagentLabel")}
         action="trace.subagent_toggle"
       />
     </div>
@@ -1140,23 +1230,37 @@ function StepBox({
   defaultOpen?: boolean;
 }) {
   const tr = useT();
-  const [toggled, setToggled] = useState<boolean | null>(null);
+  const [toggled, setToggled] = useTranscriptChoice<boolean | null>("steps", null);
+  const reset = useResetTranscriptChoices();
   const hasBody = !!live?.trim() || events.some(hasVisibleEventBody);
   const open = hasBody && (toggled ?? defaultOpen);
-  const bottom = useBottomCollapse(open, () => setToggled(false));
+  const close = () => {
+    reset("step:");
+    setToggled(false);
+  };
+  const bottom = useBottomCollapse(open, close);
   if (events.length === 0 && live == null && liveSince == null) return null;
   const toggle = () => {
-    if (!open) onLoadDetails?.();
-    setToggled(!open);
+    if (open) close();
+    else {
+      onLoadDetails?.();
+      setToggled(true);
+    }
   };
   const tools = stepTools(events);
   const items = open
-    ? events.map((ev, i) => <EventItem key={i} ev={ev} onLoadDetails={onLoadDetails} />)
+    ? events.map((ev, i) => (
+        <TranscriptChoiceScope key={i} id={`step:${i}`}>
+          <EventItem ev={ev} onLoadDetails={onLoadDetails} />
+        </TranscriptChoiceScope>
+      ))
     : [];
   // The persisted event takes the same slot, preserving state inside its Markdown body.
   if (open && live != null) {
     items.push(
-      <EventItem key={events.length} ev={{ kind: "thinking", content: live }} liveThinking />,
+      <TranscriptChoiceScope key={events.length} id={`step:${events.length}`}>
+        <EventItem ev={{ kind: "thinking", content: live }} liveThinking />
+      </TranscriptChoiceScope>,
     );
   }
   return (
@@ -1176,7 +1280,9 @@ function StepBox({
             {...telemetryTarget("trace.step_toggle")}
             aria-label={open ? tr("collapseSteps") : tr("expandSteps")}
           >
-            {open ? "▾" : "▸"}
+            <span className="trace-caret" aria-hidden="true">
+              ▸
+            </span>
           </button>
         ) : (
           <span className="trace-header-placeholder" aria-hidden="true" />
@@ -1190,7 +1296,7 @@ function StepBox({
           {items}
           <BottomCollapse
             onClick={bottom.collapse}
-            label={tr("collapseStepTrace")}
+            label={tr("collapseStepsLabel")}
             action="trace.step_toggle"
           />
         </div>
@@ -1237,24 +1343,26 @@ function StepTimeline({
       {blocks.map((block, i) => {
         if (block.kind === "steps") {
           return (
-            <StepBox
-              key={`s${i}`}
-              events={block.events}
-              live={i === blocks.length - 1 ? live : undefined}
-              liveSince={i === blocks.length - 1 ? liveSince : undefined}
-              onLoadDetails={onLoadDetails}
-              defaultOpen={defaultOpen}
-            />
+            <TranscriptChoiceScope key={`s${i}`} id={`steps:${i}`}>
+              <StepBox
+                events={block.events}
+                live={i === blocks.length - 1 ? live : undefined}
+                liveSince={i === blocks.length - 1 ? liveSince : undefined}
+                onLoadDetails={onLoadDetails}
+                defaultOpen={defaultOpen}
+              />
+            </TranscriptChoiceScope>
           );
         }
         return (
-          <TimelineBlockItem
-            key={timelineBlockKey(block, i)}
-            block={block}
-            messageId={messageId}
-            onCancelSubagent={onCancelSubagent}
-            onLoadDetails={onLoadDetails}
-          />
+          <TranscriptChoiceScope key={timelineBlockKey(block, i)} id={timelineBlockKey(block, i)}>
+            <TimelineBlockItem
+              block={block}
+              messageId={messageId}
+              onCancelSubagent={onCancelSubagent}
+              onLoadDetails={onLoadDetails}
+            />
+          </TranscriptChoiceScope>
         );
       })}
     </>
@@ -1318,7 +1426,7 @@ function workInFlight(events: StreamEvent[]): boolean {
   return events.some(isRunningTool) || hasOutstandingSubagents(events);
 }
 
-const WAIT_SHOWN_AFTER_S = 15;
+const WAIT_SHOWN_AFTER_S = 60;
 
 function TurnFooter({
   msg,
@@ -1383,9 +1491,13 @@ function TurnFooter({
   );
 }
 
-function MessageRenderError() {
+function MessageRenderError({ id }: { id: string }) {
   const tr = useT();
-  return <div className="message-render-error">{tr("renderError")}</div>;
+  return (
+    <div id={id} className="message-render-error" tabIndex={-1}>
+      {tr("renderError")}
+    </div>
+  );
 }
 
 // One broken message (an old persisted event missing a field, an unexpected
@@ -1403,7 +1515,7 @@ export class MessageBoundary extends Component<
   }
   render(): ReactNode {
     if (this.state.failed) {
-      return <MessageRenderError />;
+      return <MessageRenderError id={`msg-${this.props.messageId}`} />;
     }
     return this.props.children;
   }
@@ -1420,6 +1532,94 @@ function PendingDeliveryStatus({ label }: { label: string }) {
   return (
     <span className="delivery-inline" role="status">
       <span className="streaming-dot" aria-hidden="true" /> {label}
+    </span>
+  );
+}
+
+const noComposerDraft = () => false;
+
+export function canRestoreQueuedDraft(msg: Message): boolean {
+  return (
+    !msg.from && (!msg.forwardRef || !!msg.quote) && !!(msg.content.trim() || msg.images?.length)
+  );
+}
+
+function QueuedBadge({
+  msg,
+  hasDraft,
+  onCancel,
+}: {
+  msg: Message;
+  hasDraft: () => boolean;
+  onCancel?: (message: Message) => void;
+}) {
+  const tr = useT();
+  const [confirming, setConfirming] = useState(false);
+  const confirmAction = useRef<HTMLButtonElement>(null);
+  const cancelAction = useRef<HTMLButtonElement>(null);
+  const wasConfirming = useRef(false);
+
+  useEffect(() => {
+    if (msg.steering) setConfirming(false);
+  }, [msg.steering]);
+  useEffect(() => {
+    if (confirming) confirmAction.current?.focus({ preventScroll: true });
+    else if (wasConfirming.current) cancelAction.current?.focus({ preventScroll: true });
+    wasConfirming.current = confirming;
+    if (!confirming) return;
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      setConfirming(false);
+    };
+    document.addEventListener("keydown", escape, true);
+    return () => document.removeEventListener("keydown", escape, true);
+  }, [confirming]);
+
+  const cancellable = onCancel && !msg.steering;
+  const abort = () => setConfirming(false);
+  const request = () => {
+    if (!onCancel) return;
+    if (hasDraft() && canRestoreQueuedDraft(msg)) setConfirming(true);
+    else onCancel(msg);
+  };
+  return (
+    <span
+      className={`queued-badge${cancellable ? " queued-badge-actions" : ""}${confirming ? " queued-badge-confirm" : ""}`}
+      title={msg.steering ? tr("sentRunning") : undefined}
+    >
+      <span className="queued-label" title={confirming ? tr("composerHasDraft") : undefined}>
+        {confirming ? "!" : tr("queuedBadge")}
+      </span>
+      {cancellable && (
+        <>
+          <button
+            ref={confirmAction}
+            className="queued-cancel queued-confirm-action"
+            title={tr("cancelQueuedReplace")}
+            aria-label={tr("cancelQueuedReplace")}
+            aria-hidden={!confirming}
+            tabIndex={confirming ? 0 : -1}
+            onClick={() => {
+              setConfirming(false);
+              onCancel(msg);
+            }}
+          >
+            <span className="queued-confirm-glyph" aria-hidden="true">
+              ✓
+            </span>
+          </button>
+          <button
+            ref={cancelAction}
+            className="queued-cancel"
+            title={confirming ? tr("keepQueued") : tr("removeQueue")}
+            aria-label={confirming ? tr("keepQueued") : tr("removeQueue")}
+            onClick={confirming ? abort : request}
+          >
+            ✕
+          </button>
+        </>
+      )}
     </span>
   );
 }
@@ -1477,6 +1677,7 @@ export const MessageItem = memo(function MessageItem({
   user = DEFAULT_USER,
   msg,
   agents,
+  workerAgent,
   compact,
   highlight,
   hasReply,
@@ -1485,6 +1686,7 @@ export const MessageItem = memo(function MessageItem({
   onJumpToMessage,
   onCancelSubagent,
   onCancelQueued,
+  composerHasDraft = noComposerDraft,
   onLoadDetails,
   onOpenWorkspace,
   onMentionAgent,
@@ -1492,6 +1694,7 @@ export const MessageItem = memo(function MessageItem({
 }: {
   msg: Message;
   agents: AgentInfo[];
+  workerAgent?: AgentInfo;
   user?: typeof DEFAULT_USER;
   compact?: boolean;
   highlight?: boolean;
@@ -1501,7 +1704,8 @@ export const MessageItem = memo(function MessageItem({
   onQuote?: (msg: Message) => void;
   onJumpToMessage?: (messageId: string) => void;
   onCancelSubagent?: (agentId: string, taskId: string) => void;
-  onCancelQueued?: (messageId: string) => void;
+  onCancelQueued?: (message: Message) => void;
+  composerHasDraft?: () => boolean;
   onLoadDetails?: (messageId: string) => void;
   onMentionAgent?: (agent: AgentInfo) => void;
   isTurnTail?: boolean;
@@ -1540,7 +1744,7 @@ export const MessageItem = memo(function MessageItem({
   if (msg.kind === "system") {
     const [avatar, text] = systemAvatar(msg.content);
     return (
-      <div className="system-message">
+      <div id={`msg-${msg.id}`} className="system-message" tabIndex={-1}>
         {avatar && <img className="system-avatar" src={avatar} alt="" />}
         <div className="system-message-body">
           <MdBlock>{text}</MdBlock>
@@ -1604,20 +1808,18 @@ export const MessageItem = memo(function MessageItem({
     const offsetOf = (e: StreamEvent): number => resolved.get(e) ?? 0;
     const uniqueOffsets = [...new Set(detailEvents.map(offsetOf))].sort((a, b) => a - b);
 
-    if (uniqueOffsets.length > 0) {
-      let prevOff = 0;
-      for (const off of uniqueOffsets) {
-        const text = body.substring(prevOff, off).trim();
-        const evtsAtOff = detailEvents.filter((e) => offsetOf(e) === off);
-        segments.push({ text, events: evtsAtOff });
-        prevOff = off;
-      }
-      const trailing = body.substring(prevOff).trim();
-      if (trailing || streaming) {
-        segments.push({ text: trailing, events: [] });
-      }
-      joinsLastEvents = body.length === prevOff;
+    let prevOff = 0;
+    for (const off of uniqueOffsets) {
+      const text = body.substring(prevOff, off).trim();
+      const evtsAtOff = detailEvents.filter((e) => offsetOf(e) === off);
+      segments.push({ text, events: evtsAtOff });
+      prevOff = off;
     }
+    const trailing = body.substring(prevOff).trim();
+    if (trailing || streaming) {
+      segments.push({ text: trailing, events: [] });
+    }
+    joinsLastEvents = body.length === prevOff;
   }
 
   let tailAt = -1;
@@ -1639,6 +1841,7 @@ export const MessageItem = memo(function MessageItem({
   const quoteButton =
     !isUser && onQuote && segments.length > 0 ? (
       <button
+        type="button"
         className="btn-quote"
         aria-label={tr("quoteMessage")}
         title={tr("quoteMessage")}
@@ -1646,6 +1849,20 @@ export const MessageItem = memo(function MessageItem({
       >
         ↩
       </button>
+    ) : null;
+  const copyBody =
+    (msg.status === "done" || msg.status === "error" || msg.status === "outcome_unknown") &&
+    body.trim();
+  // Keep the timestamp and the delivery label in place until the copy action mounts.
+  const reserveCopy = (starting || sending) && body.trim();
+  const actions =
+    !streaming && (quoteButton || copyBody || reserveCopy) ? (
+      <div className="message-actions">
+        {quoteButton}
+        {copyBody && (
+          <CopyButton className="btn-copy-message" label={tr("copyMessage")} text={() => body} />
+        )}
+      </div>
     ) : null;
 
   const forward = msg.forwardRef;
@@ -1693,7 +1910,7 @@ export const MessageItem = memo(function MessageItem({
                       <button
                         className="message-author from-author"
                         title={tr("openThatSession")}
-                        onClick={() => onOpenWorkspace?.(from.workspaceId)}
+                        onClick={() => onOpenWorkspace(from.workspaceId)}
                       >
                         {originLabel(from)}
                       </button>
@@ -1705,21 +1922,11 @@ export const MessageItem = memo(function MessageItem({
                       </span>
                     )}
                     {msg.status === "queued" && (
-                      <span
-                        className="queued-badge"
-                        title={msg.steering ? tr("sentRunning") : undefined}
-                      >
-                        {tr("queuedBadge")}
-                        {onCancelQueued && !msg.steering && (
-                          <button
-                            className="queued-cancel"
-                            title={tr("removeQueue")}
-                            onClick={() => onCancelQueued(msg.id)}
-                          >
-                            ✕
-                          </button>
-                        )}
-                      </span>
+                      <QueuedBadge
+                        msg={msg}
+                        hasDraft={composerHasDraft}
+                        onCancel={onCancelQueued}
+                      />
                     )}
                     <span className="message-time" title={timeTitle}>
                       {time}
@@ -1739,7 +1946,7 @@ export const MessageItem = memo(function MessageItem({
                     streaming={streaming}
                   />
                 )}
-                {!streaming && quoteButton}
+                {actions}
               </div>
             )}
             {compact && (
@@ -1748,7 +1955,7 @@ export const MessageItem = memo(function MessageItem({
                   {time}
                 </span>
                 {streaming && <span className="streaming-dot" />}
-                {!streaming && quoteButton}
+                {actions}
               </div>
             )}
             {!isUser && <MessageStatus msg={msg} />}
@@ -1765,6 +1972,7 @@ export const MessageItem = memo(function MessageItem({
                 {...(jump && {
                   type: "button" as const,
                   title: tr("jumpQuoted"),
+                  ...telemetryTarget("chat.quote_jump"),
                   "aria-label": tr("jumpQuotedFrom", {
                     author: forward.fromAgent,
                     preview: forward.preview,
@@ -1799,29 +2007,35 @@ export const MessageItem = memo(function MessageItem({
             {isUser
               ? msg.content && (
                   <div className="message-content" onCopy={copySelectionAsMarkdown}>
-                    {renderMentionContent(msg.content, agents)}
+                    {renderMentionContent(
+                      msg.content,
+                      agents,
+                      from?.role === "worker" ? workerAgent : undefined,
+                    )}
                   </div>
                 )
               : segments.length > 0 && (
                   <div className="message-content" onCopy={copySelectionAsMarkdown}>
                     {segments.map((seg, si) => (
                       <div key={si}>
-                        {seg.text &&
-                          (streaming ? (
-                            <StreamingMdBlock>{seg.text}</StreamingMdBlock>
-                          ) : (
-                            <MdBlock>{seg.text}</MdBlock>
-                          ))}
-                        {(seg.events.length > 0 || si === tailAt) && (
-                          <StepTimeline
-                            blocks={si === tailAt ? tailBlocks : timelineBlocks(seg.events)}
-                            messageId={msg.id}
-                            onCancelSubagent={handleCancelSubagent}
-                            onLoadDetails={handleLoadDetails}
-                            live={si === tailAt ? liveBlock : undefined}
-                            liveSince={si === tailAt ? headerLiveSince : undefined}
-                          />
-                        )}
+                        <TranscriptChoiceScope id={`segment:${si}`}>
+                          {seg.text &&
+                            (streaming ? (
+                              <StreamingMdBlock>{seg.text}</StreamingMdBlock>
+                            ) : (
+                              <MdBlock>{seg.text}</MdBlock>
+                            ))}
+                          {(seg.events.length > 0 || si === tailAt) && (
+                            <StepTimeline
+                              blocks={si === tailAt ? tailBlocks : timelineBlocks(seg.events)}
+                              messageId={msg.id}
+                              onCancelSubagent={handleCancelSubagent}
+                              onLoadDetails={handleLoadDetails}
+                              live={si === tailAt ? liveBlock : undefined}
+                              liveSince={si === tailAt ? headerLiveSince : undefined}
+                            />
+                          )}
+                        </TranscriptChoiceScope>
                       </div>
                     ))}
                   </div>

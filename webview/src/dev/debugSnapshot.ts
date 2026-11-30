@@ -108,6 +108,7 @@ export const SNAPSHOT_SELECTORS = [
   ".messages > :last-child",
 ];
 
+const MAX_VISIBLE_ITEMS_IN_HTML = 16;
 const MAX_ACTIVE_TURNS_IN_HTML = 2;
 const MAX_TOOL_CHIPS = 12;
 const MAX_HTML_EVENTS = 12;
@@ -234,7 +235,13 @@ function collectToolChips(chipElements: Element[]): {
 
 function transcriptItems(scroller: Element): Element[] {
   const contents = directChild(scroller, "messages-content") ?? scroller;
-  return [...contents.children].filter((c) => !c.classList.contains("history-hint"));
+  return [...contents.children].flatMap((c) =>
+    c.hasAttribute("data-transcript-row")
+      ? [...c.children]
+      : c.classList.contains("history-hint") || c.getAttribute("aria-hidden") === "true"
+        ? []
+        : [c],
+  );
 }
 
 export function collectActiveTurn(root: ParentNode = document): ActiveTurnDiagnostics | undefined {
@@ -368,9 +375,24 @@ const TOOL_PAYLOAD_SELECTOR = [
 // system items follow it.
 export function trimmedHtml(maxMessages = 3): string {
   const clone = document.documentElement.cloneNode(true) as HTMLElement;
-  for (const list of clone.querySelectorAll(".messages")) {
+  const liveLists = document.querySelectorAll(".messages");
+  for (const [index, list] of [...clone.querySelectorAll(".messages")].entries()) {
     const items = transcriptItems(list);
+    const live = liveLists[index];
+    const viewport = live.getBoundingClientRect();
     const keep = new Set<Element>(items.slice(Math.max(0, items.length - maxMessages)));
+    // Use the live scrollport before removing any rows from the cloned tree.
+    if (viewport.height > 0) {
+      let visible = 0;
+      for (const [i, row] of transcriptItems(live).entries()) {
+        const rect = row.getBoundingClientRect();
+        if (rect.bottom > viewport.top && rect.top < viewport.bottom) {
+          // Both item arrays flatten the same transcript wrappers in DOM order.
+          keep.add(items[i]);
+          if (++visible === MAX_VISIBLE_ITEMS_IN_HTML) break;
+        }
+      }
+    }
     const activeItems = items.filter(isActiveTurnElement);
     for (const active of activeItems.slice(
       Math.max(0, activeItems.length - MAX_ACTIVE_TURNS_IN_HTML),

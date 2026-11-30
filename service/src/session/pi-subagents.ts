@@ -1,1028 +1,486 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import { extractPiToolResultText, formatPiToolUse } from "./pi-tool-format";
-import type { ActiveAsyncChildRecord, ActiveAsyncRunRecord, StreamEvent } from "./types";
+import * as states from "../../../shared/subagent-status";
+const isLive = states.isOutstandingSubagentStatus;
+type Status = states.SubagentStatus;
+import type { SessionState, StreamEvent, SubAgentInfo } from "./types";
+import { readBounded } from "../storage/regular";
+import { childContext, PiChildTrace } from "./pi-subagent-trace";
 
-export const SUBAGENT_MODES = ["single", "parallel", "chain", "workflow"] as const;
-
-export type TrackableSubagentMode = (typeof SUBAGENT_MODES)[number];
-
-export function isTrackableSubagentMode(mode: unknown): mode is TrackableSubagentMode {
-  return typeof mode === "string" && (SUBAGENT_MODES as readonly string[]).includes(mode);
-}
-
-export function makeSyntheticSubagentTaskId(toolCallId: string, childIndex: number): string {
-  return `${toolCallId}:${childIndex}`;
-}
-
-export interface SubagentStepIdentity {
-  childId?: unknown;
-  workflowKey?: unknown;
-  runId?: unknown;
-}
-
-export function resolveCanonicalChildId(step: SubagentStepIdentity, childIndex: number): string {
-  return [step.childId, step.workflowKey, step.runId, "step:" + childIndex].find(
-    (value) => typeof value === "string" && value.length > 0,
-  )! as string;
-}
-
-export interface SubagentNotifyChild extends SubagentStepIdentity {
-  transcriptPath?: string;
-  sessionFile?: string;
-  outputTruncated?: boolean;
-  transcriptError?: string;
-  summary?: string;
-  usage?: Record<string, unknown>;
-  canonicalChildId: string;
-  stepIndex: number;
-  status?: string;
-}
-
-export interface SubagentNotifyRun {
-  runId: string;
-  mode?: string;
-  status?: string;
-  asyncDir?: string;
-  children: SubagentNotifyChild[];
-}
-
-function objectValue(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
-
-function stringValue(value: unknown): string | undefined {
-  return typeof value === "string" ? value : undefined;
-}
-
-function decodeNotifyChild(value: unknown, index: number): SubagentNotifyChild | undefined {
-  const child = objectValue(value);
-  if (!child) return;
-  const stepIndex =
-    typeof child.stepIndex === "number" && Number.isInteger(child.stepIndex)
-      ? child.stepIndex
-      : typeof child.index === "number" && Number.isInteger(child.index)
-        ? child.index
-        : index;
-  const usage = objectValue(child.usage);
-  return {
-    ...child,
-    ...(stringValue(child.transcriptPath)
-      ? { transcriptPath: child.transcriptPath as string }
-      : {}),
-    ...(stringValue(child.sessionFile ?? child.sessionPath)
-      ? { sessionFile: stringValue(child.sessionFile ?? child.sessionPath) }
-      : {}),
-    ...(child.outputTruncated === true || child.outputPartial === true
-      ? { outputTruncated: true }
-      : {}),
-    ...(stringValue(child.transcriptError)
-      ? { transcriptError: child.transcriptError as string }
-      : {}),
-    ...(stringValue(child.summary ?? child.output ?? child.preview)
-      ? { summary: stringValue(child.summary ?? child.output ?? child.preview) }
-      : {}),
-    ...(usage ? { usage } : {}),
-    canonicalChildId: resolveCanonicalChildId(child, stepIndex),
-    stepIndex,
-    ...(stringValue(child.status ?? child.state)
-      ? { status: stringValue(child.status ?? child.state) }
-      : {}),
-  };
-}
-
-function decodeNotifyRun(value: unknown): SubagentNotifyRun | undefined {
-  const run = objectValue(value);
-  const runId = stringValue(run?.runId ?? run?.id ?? run?.asyncId);
-  if (!run || !runId) return;
-  const rawChildren = Array.isArray(run.children)
-    ? run.children
-    : Array.isArray(run.results)
-      ? run.results
-      : Array.isArray(run.childRuns)
-        ? run.childRuns
-        : Array.isArray(run.childOutputs)
-          ? run.childOutputs
-          : [];
-  // Workflow notices may separate execution identity from output metadata; the
-  // output array is not necessarily in roster order. Only join explicit keys.
-  const outputs =
-    Array.isArray(run.childOutputs) && rawChildren !== run.childOutputs
-      ? run.childOutputs.map(objectValue)
-      : [];
-  const children = rawChildren.flatMap((child, index) => {
-    const row = objectValue(child);
-    const matches = outputs.filter(
-      (output) =>
-        row &&
-        output &&
-        (typeof row.runId === "string" && typeof output.runId === "string"
-          ? row.runId === output.runId
-          : typeof row.workflowKey === "string" && row.workflowKey === output.workflowKey),
-    );
-    const decoded = decodeNotifyChild(
-      matches.length === 1 ? { ...matches[0], ...row } : child,
-      index,
-    );
-    if (
-      decoded &&
-      !decoded.sessionFile &&
-      rawChildren.length === 1 &&
-      run.sessionLabel === "Session file" &&
-      stringValue(run.sessionValue)
-    ) {
-      decoded.sessionFile = stringValue(run.sessionValue);
-    }
-    return decoded ? [decoded] : [];
-  });
-  return {
-    runId,
-    ...(stringValue(run.mode) ? { mode: run.mode as string } : {}),
-    ...(stringValue(run.status ?? run.state)
-      ? { status: stringValue(run.status ?? run.state) }
-      : {}),
-    ...(stringValue(run.asyncDir) ? { asyncDir: run.asyncDir as string } : {}),
-    children,
-  };
-}
-
-/** Decode only subagent-notify wire messages, never Session or transcript records. */
-export function decodeSubagentNotifyWire(message: unknown): SubagentNotifyRun[] {
-  const wire = objectValue(message);
-  if (wire?.role !== "custom" || wire.customType !== "subagent-notify") return [];
-  const details = objectValue(wire.details);
-  if (!details) return [];
-  const rawRuns = Array.isArray(details.runs) ? details.runs : [details];
-  return rawRuns.flatMap((run) => {
-    const decoded = decodeNotifyRun(run);
-    return decoded ? [decoded] : [];
-  });
-}
-
-interface SubagentExecution {
-  model?: string;
-  effort?: string;
-}
-
-/** Project only execution fields, never request overrides or plugin state. */
-export function projectSubagentExecution(
-  ...sources: (Record<string, unknown> | undefined)[]
-): SubagentExecution {
-  const model = sources.map((source) => stringValue(source?.model)?.trim()).find(Boolean);
-  const effort = sources.map((source) => stringValue(source?.thinking)?.trim()).find(Boolean);
-  return { ...(model && { model }), ...(effort && { effort }) };
-}
-
-interface ChildExecution extends SubagentExecution {
-  events: StreamEvent[];
-}
-
-export type DecodePiSessionResult =
-  ({ ok: true } & ChildExecution) | { ok: false; reason: "not_session_v3"; events: [] };
-
-export function observedStatusExecution(
-  step: Record<string, unknown> | undefined,
-): SubagentExecution {
-  const state = step?.status ?? step?.state;
-  if (state === "pending" || state === "queued") return {};
-  const resolved = objectValue(step?.resolvedModel);
-  const model = sessionModel(resolved?.provider, resolved?.model);
-  return model ? { ...projectSubagentExecution(step), model } : {};
-}
-
-export function assistantExecution(message: Record<string, unknown>): SubagentExecution {
-  const model = sessionModel(message.provider, message.model);
-  const effort = stringValue(message.thinkingLevel)?.trim();
-  return { ...(model && { model }), ...(effort && { effort }) };
-}
-
-function sessionModel(provider: unknown, id: unknown): string | undefined {
-  const model = stringValue(id)?.trim();
-  const prefix = stringValue(provider)?.trim();
-  if (!model) return;
-  return prefix && !model.startsWith(`${prefix}/`) ? `${prefix}/${model}` : model;
-}
-
-function projectAssistantMessage(
-  message: Record<string, unknown>,
-  bridgeOwnedTools: ReadonlySet<string> | undefined,
-  includeToolCalls: boolean,
-): StreamEvent[] {
-  const content = message.content;
-  if (typeof content === "string") return content ? [{ kind: "text", content }] : [];
-  if (!Array.isArray(content)) return [];
-  const events: StreamEvent[] = [];
-  for (const rawBlock of content) {
-    const block = objectValue(rawBlock);
-    if (!block) continue;
-    if (block.type === "thinking" && typeof block.thinking === "string" && block.thinking) {
-      events.push({ kind: "thinking", content: block.thinking });
-    } else if (block.type === "text" && typeof block.text === "string" && block.text) {
-      events.push({ kind: "text", content: block.text });
-    } else if (includeToolCalls && block.type === "toolCall" && typeof block.name === "string") {
-      const formatted = formatPiToolUse(block.name, objectValue(block.arguments), bridgeOwnedTools);
-      events.push({
-        kind: "tool_use",
-        ...formatted,
-        ...(typeof block.id === "string" ? { toolUseId: block.id } : {}),
-      });
-    }
-  }
-  return events;
-}
-
-function projectToolResult(
-  message: Record<string, unknown>,
-  contentOverride?: unknown,
-): StreamEvent {
-  return {
-    kind: "tool_result",
-    content: extractPiToolResultText(
-      contentOverride === undefined ? message.content : contentOverride,
-    ),
-    ...(typeof message.toolCallId === "string" ? { toolUseId: message.toolCallId } : {}),
-    ...(typeof message.toolName === "string" ? { toolName: message.toolName } : {}),
-    ...(message.isError === true ? { isError: true } : {}),
-    ...(message.isMarkdown === true ? { isMarkdown: true } : {}),
-    ...(typeof message.durationMs === "number" ? { durationMs: message.durationMs } : {}),
-  };
-}
-
-function foldChildToolResults(events: StreamEvent[]): StreamEvent[] {
-  const calls = new Map<string, StreamEvent>();
-  // Only earlier calls can own a result, as in the live transcript.
-  return events.filter((event) => {
-    const id = event.toolUseId;
-    if (!id) return true;
-    if (event.kind === "tool_use" && !calls.has(id)) calls.set(id, event);
-    if (event.kind !== "tool_result") return true;
-    const call = calls.get(id);
-    if (!call) return true;
-    call.toolResult = event.content;
-    // Artifacts can report failure in tool_end but omit it in toolResult.
-    if (event.isError || call.isError) call.toolResultIsError = true;
-    if (event.isMarkdown) call.toolResultIsMarkdown = true;
-    if (event.durationMs != null) call.durationMs = event.durationMs;
-    return false;
-  });
-}
-
-/** Decode the active branch of a native Pi Session v3 JSONL tree. */
-export function decodePiSessionV3Tree(
-  sessionFilePath: string,
-  bridgeOwnedTools?: ReadonlySet<string>,
-): DecodePiSessionResult {
-  let lines: string[];
-  try {
-    lines = fs.readFileSync(sessionFilePath, "utf8").split(/\r?\n/);
-  } catch {
-    return { ok: false, reason: "not_session_v3", events: [] };
-  }
-  try {
-    const header = objectValue(JSON.parse(lines[0] ?? ""));
-    if (header?.type !== "session") return { ok: false, reason: "not_session_v3", events: [] };
-  } catch {
-    return { ok: false, reason: "not_session_v3", events: [] };
-  }
-
-  const entries: Record<string, unknown>[] = [];
-  for (const line of lines.slice(1)) {
-    if (!line.trim()) continue;
-    try {
-      const entry = objectValue(JSON.parse(line));
-      if (entry) entries.push(entry);
-    } catch {
-      // A malformed entry cannot contribute to the active branch, but valid
-      // preceding entries remain useful artifact data.
-    }
-  }
-  const byId = new Map<string, Record<string, unknown>>();
-  for (const entry of entries) {
-    if (typeof entry.id === "string") byId.set(entry.id, entry);
-  }
-  const leaf = [...entries].reverse().find((entry) => typeof entry.id === "string");
-  const branch: Record<string, unknown>[] = [];
-  const visited = new Set<string>();
-  let current = leaf;
-  while (current && typeof current.id === "string" && !visited.has(current.id)) {
-    visited.add(current.id);
-    branch.push(current);
-    current = typeof current.parentId === "string" ? byId.get(current.parentId) : undefined;
-  }
-  branch.reverse();
-
-  const events: StreamEvent[] = [];
-  let settings: SubagentExecution = {};
-  let execution: SubagentExecution | undefined;
-  for (const entry of branch) {
-    if (entry.type === "model_change")
-      settings.model = sessionModel(entry.provider, entry.modelId) ?? settings.model;
-    if (entry.type === "thinking_level_change")
-      settings.effort = stringValue(entry.thinkingLevel)?.trim() || settings.effort;
-    if (entry.type !== "message") continue;
-    const message = objectValue(entry.message);
-    if (!message) continue;
-    if (message.role === "assistant") {
-      // Snapshot settings at the reply, not a change made after it ran.
-      settings = { ...settings, ...assistantExecution(message) };
-      execution = { ...settings };
-      events.push(...projectAssistantMessage(message, bridgeOwnedTools, true));
-    } else if (message.role === "toolResult" || message.role === "tool_result") {
-      events.push(projectToolResult(message));
-    }
-  }
-  const { model, effort } = execution ?? {};
-  return {
-    ok: true,
-    events: foldChildToolResults(events),
-    ...(model && { model }),
-    ...(effort && { effort }),
-  };
-}
-
-export interface ChildTranscriptMeta {
-  outputTruncated?: boolean;
-  transcriptError?: string;
-}
-
-export interface SubagentChildRef extends ChildTranscriptMeta, SubagentStepIdentity {
-  sessionFile?: string;
-  transcriptPath?: string;
-}
-
-function transcriptWarning(content: string): StreamEvent {
-  return { kind: "notice", level: "warning", content };
-}
-
-function parseToolArguments(record: Record<string, unknown>): Record<string, unknown> | undefined {
-  if (typeof record.argsPayload !== "string") return objectValue(record.args);
-  try {
-    return objectValue(JSON.parse(record.argsPayload));
-  } catch {
-    return undefined;
-  }
-}
-
-/** Decode the bounded child-transcript artifact protocol, including gap notices. */
-export function decodeChildTranscriptArtifact(
-  transcriptPath: string,
-  bridgeOwnedTools?: ReadonlySet<string>,
-  meta?: ChildTranscriptMeta,
-): ChildExecution {
-  let source: string;
-  try {
-    source = fs.readFileSync(transcriptPath, "utf8");
-  } catch (error) {
-    return {
-      events: [
-        transcriptWarning(
-          `Child transcript unavailable at ${transcriptPath}: ${error instanceof Error ? error.message : String(error)}`,
-        ),
-      ],
-    };
-  }
-
-  const events: StreamEvent[] = [];
-  const warnings: StreamEvent[] = [];
-  let execution: SubagentExecution = {};
-  const toolCalls = new Map<string, StreamEvent>();
-  if (meta?.outputTruncated) {
-    warnings.push(
-      transcriptWarning("Child output was truncated; the transcript may be incomplete."),
-    );
-  }
-  if (meta?.transcriptError) {
-    warnings.push(transcriptWarning(`Child transcript error: ${meta.transcriptError}`));
-  }
-
-  for (const line of source.split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    let record: Record<string, unknown> | undefined;
-    try {
-      record = objectValue(JSON.parse(line));
-    } catch {
-      continue;
-    }
-    if (!record) continue;
-    if (record.recordType === "truncated") {
-      warnings.push(
-        transcriptWarning(
-          stringValue(record.message) ??
-            "Child transcript was truncated; later records are missing.",
-        ),
-      );
-      continue;
-    }
-    if (record.recordType === "tool_start" && typeof record.toolName === "string") {
-      const formatted = formatPiToolUse(
-        record.toolName,
-        parseToolArguments(record),
-        bridgeOwnedTools,
-      );
-      const event: StreamEvent = {
-        kind: "tool_use",
-        ...formatted,
-        ...(typeof record.toolCallId === "string" ? { toolUseId: record.toolCallId } : {}),
-      };
-      events.push(event);
-      if (typeof record.toolCallId === "string") toolCalls.set(record.toolCallId, event);
-      continue;
-    }
-    if (record.recordType === "tool_end") {
-      const call =
-        typeof record.toolCallId === "string" ? toolCalls.get(record.toolCallId) : undefined;
-      if (call && record.isError === true) call.isError = true;
-      continue;
-    }
-    if (record.recordType !== "message") continue;
-    const message = objectValue(record.message);
-    if (!message) continue;
-    const role = record.role ?? message.role;
-    if (role === "assistant") {
-      // Tool calls are projected from tool_start records; projecting the copy
-      // embedded in message_end as well would duplicate every call.
-      execution = { ...execution, ...assistantExecution(message) };
-      events.push(...projectAssistantMessage(message, bridgeOwnedTools, false));
-    } else if (role === "toolResult" || role === "tool_result") {
-      events.push(projectToolResult(message, record.text));
-      if (record.outputTruncated === true) {
-        warnings.push(
-          transcriptWarning("A child tool result was truncated; its output is incomplete."),
-        );
-      }
-    }
-  }
-  events.push(...warnings);
-  return { events: foldChildToolResults(events), ...execution };
-}
-
-export function reconstructSubagentChild(
-  childRef: SubagentChildRef,
-  bridgeOwnedTools?: ReadonlySet<string>,
-): ChildExecution {
-  if (childRef.sessionFile) {
-    const decoded = decodePiSessionV3Tree(childRef.sessionFile, bridgeOwnedTools);
-    if (decoded.ok) {
-      const { events, model, effort } = decoded;
-      const fallback =
-        childRef.transcriptPath && (!model || !effort)
-          ? decodeChildTranscriptArtifact(childRef.transcriptPath, bridgeOwnedTools, childRef)
-          : undefined;
-      return { events, model: model ?? fallback?.model, effort: effort ?? fallback?.effort };
-    }
-  }
-  if (childRef.transcriptPath) {
-    return decodeChildTranscriptArtifact(childRef.transcriptPath, bridgeOwnedTools, childRef);
-  }
-  return {
-    events: [
-      transcriptWarning(
-        `No valid session file or child transcript is available for ${childRef.sessionFile ?? "this subagent child"}.`,
-      ),
-    ],
-  };
-}
-
-export interface IncrementalJsonlCursor {
-  filePath: string;
-  offset: number;
-  carry: Buffer;
-}
-
-export function createIncrementalJsonlCursor(
-  filePath: string,
-  initialOffset = 0,
-): IncrementalJsonlCursor {
-  return {
-    filePath,
-    offset: Number.isFinite(initialOffset) && initialOffset > 0 ? Math.floor(initialOffset) : 0,
-    carry: Buffer.alloc(0),
-  };
-}
-
-/** Byte offset up to the last newline-delimited record consumed from the cursor. */
-export function consumedJsonlOffset(cursor: IncrementalJsonlCursor): number {
-  return Math.max(0, cursor.offset - cursor.carry.length);
-}
-
-/** Read newly appended complete JSONL object records without failing on partial trailing lines. */
-export function readIncrementalJsonlRecords(
-  cursor: IncrementalJsonlCursor,
-): Record<string, unknown>[] {
-  let stat: fs.Stats;
-  try {
-    stat = fs.statSync(cursor.filePath);
-  } catch {
-    return [];
-  }
-  if (!stat.isFile()) return [];
-  if (stat.size < cursor.offset) {
-    cursor.offset = 0;
-    cursor.carry = Buffer.alloc(0);
-  }
-  const delta = stat.size - cursor.offset;
-  if (delta <= 0) return [];
-
-  let fd: number | undefined;
-  let bytesRead = 0;
-  const buf = Buffer.allocUnsafe(delta);
-  try {
-    fd = fs.openSync(cursor.filePath, "r");
-    while (bytesRead < delta) {
-      const n = fs.readSync(fd, buf, bytesRead, delta - bytesRead, cursor.offset + bytesRead);
-      if (n <= 0) break;
-      bytesRead += n;
-    }
-  } catch {
-    return [];
-  } finally {
-    if (fd !== undefined) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        /* ignore close errors */
-      }
-    }
-  }
-  if (bytesRead <= 0) return [];
-  cursor.offset += bytesRead;
-  const chunk = bytesRead < delta ? buf.subarray(0, bytesRead) : buf;
-  const combined = cursor.carry.length ? Buffer.concat([cursor.carry, chunk]) : chunk;
-  const lastNewline = combined.lastIndexOf(0x0a);
-  if (lastNewline < 0) {
-    cursor.carry = Buffer.from(combined);
-    return [];
-  }
-  const complete = combined.subarray(0, lastNewline);
-  cursor.carry = Buffer.from(combined.subarray(lastNewline + 1));
-
-  const records: Record<string, unknown>[] = [];
-  for (const line of complete.toString("utf8").split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    try {
-      const parsed = objectValue(JSON.parse(line));
-      if (parsed) records.push(parsed);
-    } catch {
-      // Malformed line cannot yield an event; skip cleanly and continue.
-    }
-  }
-  return records;
-}
-
-export interface SubagentProjectionState {
-  seenToolUses: Set<string>;
-  seenToolResults: Set<string>;
-  execution: SubagentExecution;
-}
-
-export interface ProjectedRecordBatch {
-  events: StreamEvent[];
-  executionChanged: boolean;
-}
-
-export function createSubagentProjectionState(
-  initialExecution?: SubagentExecution,
-): SubagentProjectionState {
-  return {
-    seenToolUses: new Set<string>(),
-    seenToolResults: new Set<string>(),
-    execution: { ...initialExecution },
-  };
-}
-
-function mergeProjectionExecution(
-  state: SubagentProjectionState,
-  next: SubagentExecution,
-): boolean {
-  const merged: SubagentExecution = {
-    ...((next.model ?? state.execution.model)
-      ? { model: next.model ?? state.execution.model }
-      : {}),
-    ...((next.effort ?? state.execution.effort)
-      ? { effort: next.effort ?? state.execution.effort }
-      : {}),
-  };
-  const changed =
-    merged.model !== state.execution.model || merged.effort !== state.execution.effort;
-  state.execution = merged;
-  return changed;
-}
-
-function projectAssistantBlocksIncremental(
-  message: Record<string, unknown>,
-  state: SubagentProjectionState,
-  bridgeOwnedTools: ReadonlySet<string> | undefined,
-  includeToolCalls: boolean,
-): StreamEvent[] {
-  if (!includeToolCalls) return projectAssistantMessage(message, bridgeOwnedTools, false);
-  const content = message.content;
-  if (typeof content === "string") return content ? [{ kind: "text", content }] : [];
-  if (!Array.isArray(content)) return [];
-  const events: StreamEvent[] = [];
-  for (const rawBlock of content) {
-    const block = objectValue(rawBlock);
-    if (!block) continue;
-    if (block.type === "thinking" && typeof block.thinking === "string" && block.thinking) {
-      events.push({ kind: "thinking", content: block.thinking });
-    } else if (block.type === "text" && typeof block.text === "string" && block.text) {
-      events.push({ kind: "text", content: block.text });
-    } else if (block.type === "toolCall" && typeof block.name === "string") {
-      const toolUseId = typeof block.id === "string" && block.id ? block.id : undefined;
-      if (toolUseId && state.seenToolUses.has(toolUseId)) continue;
-      if (toolUseId) state.seenToolUses.add(toolUseId);
-      const formatted = formatPiToolUse(block.name, objectValue(block.arguments), bridgeOwnedTools);
-      events.push({
-        kind: "tool_use",
-        ...formatted,
-        ...(toolUseId ? { toolUseId } : {}),
-      });
-    }
-  }
-  return events;
-}
-
-/** Project one line from an async runner `events.jsonl` incrementally without duplicates. */
-export function projectAsyncEventRecord(
-  record: Record<string, unknown>,
-  state: SubagentProjectionState,
-  bridgeOwnedTools?: ReadonlySet<string>,
-): ProjectedRecordBatch {
-  const type = stringValue(record.type);
-  if (type === "message_end") {
-    const message = objectValue(record.message);
-    if (!message) return { events: [], executionChanged: false };
-    const role = stringValue(message.role);
-    if (role === "assistant") {
-      const executionChanged = mergeProjectionExecution(state, assistantExecution(message));
-      const events = projectAssistantBlocksIncremental(message, state, bridgeOwnedTools, true);
-      return { events, executionChanged };
-    }
-    if (role === "toolResult" || role === "tool_result") {
-      const toolUseId = stringValue(message.toolCallId);
-      if (toolUseId && state.seenToolResults.has(toolUseId)) {
-        return { events: [], executionChanged: false };
-      }
-      if (toolUseId) state.seenToolResults.add(toolUseId);
-      return { events: [projectToolResult(message)], executionChanged: false };
-    }
-    return { events: [], executionChanged: false };
-  }
-  if (type === "tool_execution_start") {
-    const toolName = stringValue(record.toolName);
-    if (!toolName) return { events: [], executionChanged: false };
-    const toolUseId = stringValue(record.toolCallId);
-    if (toolUseId && state.seenToolUses.has(toolUseId)) {
-      return { events: [], executionChanged: false };
-    }
-    if (toolUseId) state.seenToolUses.add(toolUseId);
-    const formatted = formatPiToolUse(toolName, objectValue(record.args), bridgeOwnedTools);
-    return {
-      events: [
-        {
-          kind: "tool_use",
-          ...formatted,
-          ...(toolUseId ? { toolUseId } : {}),
-        },
-      ],
-      executionChanged: false,
-    };
-  }
-  if (type === "tool_execution_end") {
-    const toolUseId = stringValue(record.toolCallId);
-    if (toolUseId && state.seenToolResults.has(toolUseId)) {
-      return { events: [], executionChanged: false };
-    }
-    const resultObj = objectValue(record.result);
-    const rawContent = resultObj?.content ?? record.result;
-    if (rawContent === undefined && record.isError !== true) {
-      return { events: [], executionChanged: false };
-    }
-    if (toolUseId) state.seenToolResults.add(toolUseId);
-    const toolName = stringValue(record.toolName);
-    return {
-      events: [
-        {
-          kind: "tool_result",
-          content: extractPiToolResultText(rawContent),
-          ...(toolUseId ? { toolUseId } : {}),
-          ...(toolName ? { toolName } : {}),
-          ...(record.isError === true ? { isError: true } : {}),
-          ...(typeof record.durationMs === "number" ? { durationMs: record.durationMs } : {}),
-        },
-      ],
-      executionChanged: false,
-    };
-  }
-  return { events: [], executionChanged: false };
-}
-
-/** Project one line from a foreground `transcriptPath` JSONL incrementally. */
-export function projectTranscriptArtifactRecord(
-  record: Record<string, unknown>,
-  state: SubagentProjectionState,
-  bridgeOwnedTools?: ReadonlySet<string>,
-): ProjectedRecordBatch {
-  if (record.recordType === "truncated") {
-    return {
-      events: [
-        transcriptWarning(
-          stringValue(record.message) ??
-            "Child transcript was truncated; later records are missing.",
-        ),
-      ],
-      executionChanged: false,
-    };
-  }
-  if (record.recordType === "tool_start" && typeof record.toolName === "string") {
-    const toolUseId = stringValue(record.toolCallId);
-    if (toolUseId && state.seenToolUses.has(toolUseId)) {
-      return { events: [], executionChanged: false };
-    }
-    if (toolUseId) state.seenToolUses.add(toolUseId);
-    const formatted = formatPiToolUse(
-      record.toolName,
-      parseToolArguments(record),
-      bridgeOwnedTools,
-    );
-    return {
-      events: [
-        {
-          kind: "tool_use",
-          ...formatted,
-          ...(toolUseId ? { toolUseId } : {}),
-        },
-      ],
-      executionChanged: false,
-    };
-  }
-  if (record.recordType !== "message") return { events: [], executionChanged: false };
-  const message = objectValue(record.message);
-  if (!message) return { events: [], executionChanged: false };
-  const role = record.role ?? message.role;
-  if (role === "assistant") {
-    const executionChanged = mergeProjectionExecution(state, assistantExecution(message));
-    const events = projectAssistantBlocksIncremental(message, state, bridgeOwnedTools, false);
-    return { events, executionChanged };
-  }
-  if (role === "toolResult" || role === "tool_result") {
-    const events: StreamEvent[] = [];
-    const toolUseId = stringValue(message.toolCallId);
-    if (!(toolUseId && state.seenToolResults.has(toolUseId))) {
-      if (toolUseId) state.seenToolResults.add(toolUseId);
-      events.push(projectToolResult(message, record.text));
-    }
-    if (record.outputTruncated === true) {
-      events.push(
-        transcriptWarning("A child tool result was truncated; its output is incomplete."),
-      );
-    }
-    return { events, executionChanged: false };
-  }
-  return { events: [], executionChanged: false };
-}
-
-/** Project one entry from a native Pi Session v3 JSONL incrementally. */
-export function projectSessionV3Record(
-  record: Record<string, unknown>,
-  state: SubagentProjectionState,
-  bridgeOwnedTools?: ReadonlySet<string>,
-): ProjectedRecordBatch {
-  if (record.type === "model_change") {
-    const model = sessionModel(record.provider, record.modelId);
-    return {
-      events: [],
-      executionChanged: model ? mergeProjectionExecution(state, { model }) : false,
-    };
-  }
-  if (record.type === "thinking_level_change") {
-    const effort = stringValue(record.thinkingLevel)?.trim();
-    return {
-      events: [],
-      executionChanged: effort ? mergeProjectionExecution(state, { effort }) : false,
-    };
-  }
-  if (record.type !== "message") return { events: [], executionChanged: false };
-  const message = objectValue(record.message);
-  if (!message) return { events: [], executionChanged: false };
-  if (message.role === "assistant") {
-    const executionChanged = mergeProjectionExecution(state, assistantExecution(message));
-    const events = projectAssistantBlocksIncremental(message, state, bridgeOwnedTools, true);
-    return { events, executionChanged };
-  }
-  if (message.role === "toolResult" || message.role === "tool_result") {
-    const toolUseId = stringValue(message.toolCallId);
-    if (toolUseId && state.seenToolResults.has(toolUseId)) {
-      return { events: [], executionChanged: false };
-    }
-    if (toolUseId) state.seenToolResults.add(toolUseId);
-    return { events: [projectToolResult(message)], executionChanged: false };
-  }
-  return { events: [], executionChanged: false };
-}
-
-export function resolveWorkflowStepIndex(
-  row: Record<string, unknown>,
-  childCount: number,
-  fallbackIndex?: number,
-): number | undefined {
-  if (
-    typeof row.stepIndex === "number" &&
-    Number.isInteger(row.stepIndex) &&
-    row.stepIndex >= 0 &&
-    row.stepIndex < childCount
-  ) {
-    return row.stepIndex;
-  }
-  const key = stringValue(row.childId) ?? stringValue(row.workflowKey);
-  if (key) {
-    const m = /^(?:task|step)-(\d+)$/.exec(key);
-    if (m) {
-      const idx = Number(m[1]) - 1;
-      if (Number.isInteger(idx) && idx >= 0 && idx < childCount) return idx;
-    }
-  }
-  if (
-    fallbackIndex !== undefined &&
-    Number.isInteger(fallbackIndex) &&
-    fallbackIndex >= 0 &&
-    fallbackIndex < childCount
-  ) {
-    return fallbackIndex;
-  }
-  return undefined;
-}
-
-export function isSafeChildRunId(value: string): boolean {
-  return isSafeSingleSegment(value);
-}
-
-export type StopTarget =
-  | { scope: "run"; run: ActiveAsyncRunRecord }
-  | { scope: "child"; run: ActiveAsyncRunRecord; child: ActiveAsyncChildRecord };
-
-export function resolveStopTarget(
-  activeRuns: readonly ActiveAsyncRunRecord[],
-  requestedId: string,
-): StopTarget | undefined {
-  const runMatches = activeRuns.filter((run) => run.runId === requestedId);
-  if (runMatches.length === 1) return { scope: "run", run: runMatches[0] };
-  if (runMatches.length > 1) return;
-
-  const childMatches = activeRuns.flatMap((run) =>
-    run.children.flatMap((child) =>
-      child.taskId === requestedId || child.canonicalChildId === requestedId
-        ? [{ run, child }]
-        : [],
-    ),
-  );
-  if (childMatches.length !== 1) return;
-  const [{ run, child }] = childMatches;
-  return run.mode === "single" ? { scope: "run", run } : { scope: "child", run, child };
-}
-
-export interface FallbackAsyncStopOptions {
-  piSubagentsRoot: string;
-  ownsSession: (sessionId: string | undefined) => boolean;
-  requestAsyncStopImpl?: (
-    asyncDir: string,
-    payload: { source: string; targetIndex?: number; childId?: string },
-  ) => string | Promise<string>;
-}
-
-export type FallbackAsyncStopResult =
-  { ok: true; requestPath: string } | { ok: false; error: string };
-
-function stopInboxClosed(asyncDir: string): boolean {
-  return fs.existsSync(path.join(asyncDir, "control", "stop-inbox-closed.json"));
-}
-
-function childIdentityCandidates(step: SubagentStepIdentity, index: number): string[] {
-  return [...new Set([step.childId, step.workflowKey, step.runId, `step:${index}`])].filter(
-    (value): value is string => typeof value === "string" && value.length > 0,
-  );
-}
-
-function isSafeSingleSegment(value: string): boolean {
-  return value.length > 0 && value !== "." && value !== ".." && !/[/\\]/.test(value);
-}
-
-/** Validate on-disk ownership and exact target scope before writing a stop request. */
-export async function executeFallbackAsyncStop(
-  target: StopTarget,
-  opts: FallbackAsyncStopOptions,
-): Promise<FallbackAsyncStopResult> {
-  const unavailable =
-    target.scope === "child"
-      ? "child_stop_unavailable_bridge_disconnected"
-      : "run_stop_unavailable_bridge_disconnected";
-  let status: Record<string, unknown>;
-  try {
-    const parsed = objectValue(
-      JSON.parse(fs.readFileSync(path.join(target.run.asyncDir, "status.json"), "utf8")),
-    );
-    if (!parsed) return { ok: false, error: unavailable };
-    status = parsed;
-  } catch {
-    return { ok: false, error: unavailable };
-  }
-
-  const workflow = status.mode === "workflow";
-  if (
-    status.runId !== target.run.runId ||
-    !opts.ownsSession(stringValue(status.sessionId)) ||
-    status.state === "paused" ||
-    (status.state !== "running" && status.state !== "queued") ||
-    (workflow && target.scope !== "child")
-  ) {
-    return { ok: false, error: unavailable };
-  }
-  if (!workflow && stopInboxClosed(target.run.asyncDir)) {
-    return { ok: false, error: unavailable };
-  }
-
-  let stopDir = target.run.asyncDir;
-  let payload: { source: string; targetIndex?: number; childId?: string } = {
-    source: "panel-host-fallback",
-  };
-  if (target.scope === "child") {
-    const targetIndex = target.child.stepIndex;
-    if (!Number.isInteger(targetIndex) || targetIndex < 0) return { ok: false, error: unavailable };
-    const steps = Array.isArray(status.steps) ? status.steps : [];
-    const matches = steps.flatMap((rawStep, index) => {
-      const step = objectValue(rawStep);
-      return step && childIdentityCandidates(step, index).includes(target.child.canonicalChildId)
-        ? [{ step, index }]
-        : [];
+type Target = NonNullable<SessionState["asyncTasks"]>[number];
+type Request = (method: string, params?: object) => Promise<unknown>;
+import { childKey, childTokens, count, optional, row, rows, string, type Row } from "./pi-values";
+const text = (v: unknown) => string(v) || undefined;
+const human = (v: unknown) => {
+  const value = text(v)?.trim();
+  return value && value !== "[prompt redacted]" ? value : undefined;
+};
+type Seed = {
+  label?: string;
+  agent?: string;
+  task?: string;
+  context?: ReturnType<typeof childContext>;
+};
+function launchSeeds(args: Row): Map<string, Seed> {
+  const seeds = new Map<string, Seed>();
+  const context = childContext(args.context);
+  if (context) seeds.set("", { context }); // Custom workflow keys are unknown at launch.
+  const set = (id: string, data: Row) =>
+    seeds.set(id, {
+      label: human(data.label),
+      agent: human(data.agent),
+      task: human(data.task),
+      context: childContext(context, data.context),
     });
-    if (
-      matches.length !== 1 ||
-      matches[0].index !== targetIndex ||
-      (matches[0].step.status !== "pending" && matches[0].step.status !== "running")
-    ) {
-      return { ok: false, error: unavailable };
+  const tasks = rows(args.workflow === "parallel" ? row(args.args).tasks : args.tasks);
+  const chain = rows(args.chain);
+  let index = 0;
+  const child = (key: string, data: Row) => {
+    set(key, data);
+    set(`step:${index++}`, data);
+  };
+  if (tasks.length) tasks.forEach((task, i) => child(`task-${i + 1}`, task));
+  else if (chain.length)
+    chain.forEach((step, i) => {
+      const parallel = rows(step.parallel);
+      if (parallel.length) parallel.forEach((task, j) => child(`step-${i + 1}-${j + 1}`, task));
+      else child(`step-${i + 1}`, step);
+    });
+  else if (!args.workflow && human(args.agent)) set("step:0", args);
+  return seeds;
+}
+const key = (run: string, child: string) =>
+  `pi:${encodeURIComponent(run)}/${encodeURIComponent(child)}`;
+function statusOf(value: unknown) {
+  if (value === "pending") return "queued";
+  if (value === "complete") return "completed";
+  return states.isSubagentStatus(value) ? value : undefined;
+}
+type Card = {
+  info: SubAgentInfo;
+  since: number;
+  trace?: PiChildTrace;
+  label?: string;
+  sessionName?: string;
+  provisional?: boolean;
+};
+type Run = { asyncDir: string; callId?: string; seeds?: Map<string, Seed> };
+
+export class PiSubagents {
+  private cards = new Map<string, Card>();
+  private runs = new Map<string, Run>();
+  private seeds = new Map<string, Map<string, Seed>>();
+  private active: Map<string, Target>;
+  private dirty = false;
+  private refreshing?: Promise<void>;
+  closed = false;
+  constructor(
+    private emit: (event: StreamEvent) => void,
+    private request: Request,
+    targets: Target[] = [],
+    private owner: () => string | null = () => null,
+  ) {
+    this.active = new Map(targets.map((t) => [t.taskId, t]));
+    for (const { runId, asyncDir } of targets) this.runs.set(runId, { asyncDir });
+  }
+  start(callId: string, args: Row) {
+    if (args.action != null) return;
+    const seeds = launchSeeds(args);
+    if (seeds.size) this.seeds.set(callId, seeds);
+  }
+  endForeground() {
+    this.seeds.clear();
+    for (const card of this.cards.values()) {
+      const { info } = card;
+      if (isLive(info.status) && !info.cancellable) {
+        card.info = { ...info, status: "stopped" };
+        card.trace = undefined;
+        this.show("subagent_done", card.info);
+      }
     }
-    if (workflow) {
-      // Async workflow controllers live in-process in Pi, while each async child
-      // step runs in its own sibling detached runner directory with a control inbox.
-      const childRunId = stringValue(matches[0].step.runId);
-      if (!childRunId || !isSafeSingleSegment(childRunId)) return { ok: false, error: unavailable };
-      const childAsyncDir = path.join(path.dirname(target.run.asyncDir), childRunId);
-      let childStatus: Record<string, unknown> | undefined;
+  }
+  get targets(): Target[] {
+    return [...this.active.values()];
+  }
+  get tasks() {
+    return [...this.cards.values()]
+      .filter((c) => isLive(c.info.status))
+      .map(({ info, since }) => {
+        const { taskId: id, description, status, cancellable } = info;
+        return { id, description, status, cancellable, since, type: "local_agent" };
+      });
+  }
+  private show(kind: StreamEvent["kind"], subagent: SubAgentInfo, toolUseId?: string) {
+    this.emit({ kind, subagent, toolUseId, content: subagent.summary ?? subagent.description });
+  }
+  private project(
+    run: string,
+    child: string,
+    data: Row,
+    status: Status,
+    output?: string,
+    callId?: string,
+    seed?: Seed,
+  ) {
+    if (this.closed) return;
+    const taskId = key(run, child);
+    const card = this.cards.get(taskId);
+    const previous = card?.info;
+    if (previous && !isLive(previous.status) && !(output && card?.provisional)) return;
+    const background = this.runs.get(run);
+    seed ??= background?.seeds?.get(child) ?? background?.seeds?.get("");
+    const label = (data.label !== child ? human(data.label) : undefined) ?? card?.label;
+    const sessionName = human(data.sessionName) ?? card?.sessionName;
+    const agentType = human(data.agent) ?? previous?.agentType ?? seed?.agent;
+    const live = isLive(status);
+    const trace =
+      card?.trace ?? (!previous || isLive(previous.status) ? new PiChildTrace() : undefined);
+    const updatedTrace = trace?.update(
+      this.owner(),
+      data,
+      !live,
+      childContext(seed?.context, data.context, data.resolvedContext),
+    );
+    const activity = row(data.activity),
+      usage = row(data.usage);
+    // Status and JSONL can be published in either order. Both counters are cumulative.
+    const complete = (progress: Row) =>
+      count(progress.inputTokens) != null && count(progress.outputTokens) != null;
+    // Foreground progress starts at zero and can stay there without provider usage.
+    // Unlike the disk step counter, that zero needs a measured input/output pair.
+    const observed = (value: unknown, allowZero: boolean) =>
+      value === 0 && !allowZero ? undefined : count(value);
+    const counts = [
+      observed(childTokens(usage), usage.turns == null || complete(data) || complete(activity)),
+      observed(data.tokens, !!background || complete(data)),
+      count(row(data.tokens).total),
+      observed(activity.tokens, complete(activity)),
+      trace?.tokens,
+    ].filter((n): n is number => n != null);
+    const reported = counts.length
+      ? Math.max(...counts)
+      : count(usage.totalTokens ?? data.totalTokens);
+    const prior = previous?.usage?.totalTokens;
+    const tokens = reported == null ? prior : Math.max(prior ?? 0, reported);
+    const toolUses = count(usage.toolUses ?? data.toolUses ?? data.toolCount ?? activity.toolCount);
+    const duration = count(data.durationMs ?? activity.durationMs);
+    const since = card?.since ?? (count(data.startedAt) || Date.now());
+    const elapsed = duration ?? previous?.usage?.durationMs;
+    const provisional = !output || output.startsWith("Transcript tail:\n");
+    const info: SubAgentInfo = {
+      ...previous,
+      taskId,
+      agentType,
+      description:
+        label ?? sessionName ?? seed?.label ?? agentType ?? previous?.description ?? "Subagent",
+      prompt: seed?.task ?? human(data.task) ?? previous?.prompt,
+      model: text(data.model) ?? previous?.model,
+      effort: text(data.thinking) ?? previous?.effort,
+      lastTool:
+        trace?.lastTool ?? text(activity.currentTool ?? data.currentTool) ?? previous?.lastTool,
+      summary: live
+        ? (text(data.progressText) ?? text(data.summary) ?? previous?.summary)
+        : ((provisional ? trace?.finalText : output) ??
+          output ??
+          text(data.summary) ??
+          previous?.summary),
+      usage:
+        tokens == null && toolUses == null && !previous?.usage
+          ? undefined
+          : {
+              totalTokens: tokens,
+              toolUses: toolUses ?? previous?.usage?.toolUses ?? 0,
+              durationMs: elapsed ?? previous?.usage?.durationMs ?? 0,
+            },
+      durationMs: live ? undefined : (duration ?? previous?.durationMs),
+      status,
+      cancellable: !!background && live,
+    };
+    const events = live ? updatedTrace : trace?.withoutFinalAnswer(info.summary, updatedTrace);
+    const restored = this.active.has(taskId);
+    if (background && live)
+      this.active.set(taskId, { taskId, asyncDir: background.asyncDir, runId: run });
+    else this.active.delete(taskId);
+    this.cards.set(taskId, {
+      info,
+      since,
+      label,
+      sessionName,
+      provisional,
+      trace: live || provisional ? trace : undefined,
+    });
+    if (!previous && !restored)
+      this.show("subagent_start", { ...info, status: "running" }, background?.callId ?? callId);
+    const changed = JSON.stringify(previous) !== JSON.stringify(info);
+    if (events || ((previous || restored) && changed))
+      this.show("subagent_enrichment", {
+        ...info,
+        description: agentType || label || sessionName || seed?.label ? info.description : "",
+        events,
+      });
+    if (changed) this.show(live ? "subagent_progress" : "subagent_done", info);
+  }
+  tool(callId: string, value: unknown, done: boolean) {
+    const details = row(value);
+    const run = text(details.runId) ?? callId;
+    const seeds = this.seeds.get(callId);
+    if (done) this.seeds.delete(callId);
+    if (details.mode === "management") return;
+    const asyncDir = text(details.asyncDir);
+    if (asyncDir) {
+      this.runs.set(run, { asyncDir, callId, seeds });
+      return void this.refresh();
+    }
+    const progress = rows(details.progress);
+    const workflow = rows(row(details.workflowChildren).children);
+    const results = rows(details.results);
+    const disk = results.length && this.runs.has(run) ? this.diskSteps(run) : undefined;
+    const children = new Map<string, Row>();
+    const merge = (item: Row, i: number) => {
+      const index = count(item.index) ?? i;
+      const id = childKey(item, index);
+      const earlier = children.get(id);
+      const stored = disk?.get(id);
+      children.set(id, {
+        ...earlier,
+        ...stored,
+        ...row(item.progressSummary),
+        ...row(item.progress),
+        ...item,
+        context: childContext(
+          earlier?.context,
+          stored?.context,
+          row(item.progress).context,
+          item.context,
+          item.resolvedContext,
+          details.context,
+        ),
+      });
+    };
+    if (workflow.length) workflow.forEach(merge);
+    else progress.forEach(merge);
+    results.forEach(merge);
+    for (const [child, data] of children) {
+      const exit = data.stopped ? "stopped" : data.exitCode === 0 ? "completed" : "failed";
+      const state = statusOf(data.state ?? data.status);
+      const terminal = [statusOf(data.status), state].find((s) => s && !isLive(s));
+      const status = done ? (terminal ?? exit) : state === "queued" ? "queued" : "running";
+      const output = done ? text(data.finalOutput ?? data.error) : undefined;
+      this.project(run, child, data, status, output, callId, seeds?.get(child) ?? seeds?.get(""));
+    }
+  }
+  refresh(): Promise<void> {
+    this.dirty = true;
+    return (this.refreshing ??= this.refreshLoop().finally(() => {
+      this.refreshing = undefined;
+    }));
+  }
+  private async refreshLoop() {
+    while (!this.closed && this.dirty) {
+      this.dirty = false;
+      const reply = await this.request("status").catch(() => null);
+      for (const root of rows(row(row(reply).asyncSnapshot).runs)) {
+        const run = text(root.id);
+        if (!run || !this.runs.has(run)) continue;
+        const disk = this.diskSteps(run);
+        for (const [index, node] of rows(root.children).entries()) {
+          const id = text(node.id),
+            status = statusOf(node.state);
+          if (node.kind !== "step" || !id || !status) continue;
+          if (!isLive(status) && this.cards.get(key(run, id))?.info.status === status) continue;
+          const step = disk?.get(id);
+          const output =
+            isLive(status) || status === "stopped"
+              ? undefined
+              : (text(step?.error) ?? (await this.tail(run, index)));
+          if (output === null) continue;
+          this.project(
+            run,
+            id,
+            {
+              ...node,
+              ...step,
+              label: step?.label ?? node.label,
+              context: childContext(node.context, step?.context),
+            },
+            status,
+            output,
+          );
+        }
+      }
+    }
+  }
+  private diskSteps(run: string) {
+    const dir = this.runs.get(run)?.asyncDir;
+    const owner = this.owner();
+    if (!dir || !owner || !path.isAbsolute(dir) || path.basename(dir) !== run) return;
+    return optional(() => {
+      if (!fs.lstatSync(dir).isDirectory()) return;
+      const disk = ownedStatus(dir, run, owner);
+      const summary = new Map(
+        rows(row(disk.workflowChildren).children).map((child, i) => [childKey(child, i), child]),
+      );
+      return new Map(
+        rows(disk.steps).map((step, i) => {
+          const id = childKey(step, i);
+          const meta = summary.get(id);
+          return [
+            id,
+            liveStep(
+              dir,
+              disk,
+              { ...meta, ...step, context: childContext(meta?.context, step.context) },
+              owner,
+            ),
+          ];
+        }),
+      );
+    });
+  }
+  private async tail(id: string, index: number): Promise<string | null | undefined> {
+    const params = { id, index, view: "transcript", lines: 500 };
+    try {
+      const reply = row(await this.request("status", params));
+      return typeof reply.text === "string" ? `Transcript tail:\n${reply.text}` : undefined;
+    } catch (error) {
+      return isDisconnectError(error) ? null : undefined;
+    }
+  }
+  async stop(taskId: string, owner: string | null, root?: string, live = true) {
+    const target = this.active.get(taskId);
+    if (!target) throw new Error("Subagent is not cancellable");
+    if (live) return this.request("stop", { id: target.runId, childId: childOf(target) });
+    if (!root) throw new Error("Child stop unavailable");
+    const { index, step, child, disk } = ownedStep(target, owner);
+    if (![disk.state, step?.status].every((v) => isLive(statusOf(v))))
+      throw Error("Child is not running");
+    let dir = target.asyncDir,
+      scope: { targetIndex?: number; childId?: string } = {};
+    if (disk.mode === "workflow") {
+      const child = ownedWorkflowChild(dir, target.runId, step.runId, owner);
+      if (!isLive(statusOf(child.disk.state))) throw Error("Invalid workflow child");
+      dir = child.dir;
+    } else scope = { targetIndex: index, childId: child };
+    const channel = pathToFileURL(path.join(root, "bundle/control-channel.js"));
+    const payload = { ...scope, source: "panel-host-fallback" };
+    type Stop = (dir: string, request: typeof payload) => string;
+    const { requestAsyncStop } = (await import(channel.href)) as { requestAsyncStop: Stop };
+    requestAsyncStop(dir, payload);
+  }
+  async recover(owner: string | null, connected = false) {
+    for (const target of this.targets) {
       try {
-        childStatus = objectValue(
-          JSON.parse(fs.readFileSync(path.join(childAsyncDir, "status.json"), "utf8")),
+        const { disk, child, index, step } = ownedStep(target, owner);
+        let status = statusOf(step.status) ?? statusOf(disk.state);
+        if (!status) continue;
+        let output = text(step.error);
+        if (isLive(status) && runnerExited(disk.pid ?? disk.runnerPid)) {
+          status = "failed";
+          output ??= "Subagent runner exited";
+        }
+        if (!isLive(status) && !output) {
+          const file = step.savedOutputPath ?? row(step.artifactPaths).outputPath;
+          output = artifact(target.asyncDir, file);
+          if (!output && connected) output = (await this.tail(target.runId, index)) ?? undefined;
+          if (!output) continue;
+        }
+        this.project(
+          target.runId,
+          child,
+          liveStep(target.asyncDir, disk, step, owner),
+          status,
+          output,
         );
       } catch {
-        return { ok: false, error: unavailable };
+        /* Unreadable or foreign status does not prove termination. */
       }
-      if (
-        !childStatus ||
-        childStatus.runId !== childRunId ||
-        (childStatus.parentWorkflowRunId !== undefined &&
-          childStatus.parentWorkflowRunId !== status.runId) ||
-        !opts.ownsSession(stringValue(childStatus.sessionId)) ||
-        childStatus.mode === "workflow" ||
-        childStatus.state === "paused" ||
-        (childStatus.state !== "running" && childStatus.state !== "queued") ||
-        stopInboxClosed(childAsyncDir)
-      ) {
-        return { ok: false, error: unavailable };
-      }
-      stopDir = childAsyncDir;
-      payload = { source: "panel-host-fallback" };
-    } else {
-      payload = {
-        targetIndex,
-        childId: target.child.canonicalChildId,
-        source: "panel-host-fallback",
-      };
     }
   }
-
-  try {
-    const requestAsyncStop =
-      opts.requestAsyncStopImpl ??
-      (
-        (await import(
-          pathToFileURL(path.join(opts.piSubagentsRoot, "bundle/control-channel.js")).href
-        )) as {
-          requestAsyncStop: NonNullable<FallbackAsyncStopOptions["requestAsyncStopImpl"]>;
-        }
-      ).requestAsyncStop;
-    const requestPath = await requestAsyncStop(stopDir, payload);
-    return { ok: true, requestPath };
-  } catch (error) {
-    return {
-      ok: false,
-      error:
-        target.scope === "child"
-          ? unavailable
-          : error instanceof Error
-            ? error.message
-            : String(error),
-    };
+}
+const childOf = (t: Target) => decodeURIComponent(t.taskId.slice(key(t.runId, "").length));
+function isDisconnectError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if (/^Panel connection (closed|unavailable)$/.test(error.message)) return true;
+  return error.name === "AbortError" && isDisconnectError(error.cause);
+}
+function ownedStatus(dir: string, id: string, owner: string | null) {
+  const file = path.join(dir, "status.json");
+  const { bytes } = readBounded(file, 1024 * 1024, "Oversized async status");
+  const status = row(JSON.parse(bytes.toString()));
+  if (!owner || status.sessionId !== owner || status.runId !== id)
+    throw new Error("Async run owner mismatch");
+  return status;
+}
+function ownedWorkflowChild(
+  workflowDir: string,
+  run: string,
+  childId: unknown,
+  owner: string | null,
+) {
+  const id = text(childId);
+  if (!id || !/^[\w-]+$/.test(id)) throw Error("Invalid workflow child");
+  const dir = path.join(path.dirname(workflowDir), id);
+  if (!fs.lstatSync(dir).isDirectory()) throw Error("Invalid workflow child directory");
+  const disk = ownedStatus(dir, id, owner);
+  if (disk.mode !== "single" || disk.parentWorkflowRunId !== run)
+    throw Error("Invalid workflow child");
+  return { dir, disk };
+}
+function liveStep(dir: string, disk: Row, step: Row, owner: string | null): Row {
+  if (disk.mode !== "workflow" || !step.runId) return step;
+  const child = optional(() =>
+    ownedWorkflowChild(dir, String(disk.runId), step.runId, owner),
+  )?.disk;
+  if (!child) return step;
+  const steps = rows(child.steps);
+  if (steps.length !== 1) return step;
+  const live = steps[0];
+  // Keep identity, lifecycle and artifact paths on the workflow step.
+  const merged = { ...step };
+  for (const field of [
+    "tokens",
+    "recentTools",
+    "toolCount",
+    "currentTool",
+    "currentToolArgs",
+    "currentToolStartedAt",
+    "progressText",
+    "model",
+    "thinking",
+    "durationMs",
+  ]) {
+    if (live[field] != null) merged[field] = live[field];
   }
+  merged.context = childContext(step.context, child.context, live.context);
+  merged.sessionFile ??= live.sessionFile;
+  return merged;
+}
+function ownedStep(target: Target, owner: string | null) {
+  const disk = ownedStatus(target.asyncDir, target.runId, owner);
+  const steps = rows(disk.steps),
+    ids = steps.map(childKey);
+  const child = childOf(target),
+    index = ids.indexOf(child);
+  if (index < 0 || ids.lastIndexOf(child) !== index) throw Error("Missing or ambiguous child");
+  return { disk, child, index, step: steps[index] };
+}
+function runnerExited(pid: unknown) {
+  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid < 2) return false;
+  return (
+    optional(
+      () => process.kill(pid, 0),
+      (e) => e.code,
+    ) === "ESRCH"
+  );
+}
+function artifact(dir: string, name: unknown): string | undefined {
+  if (typeof name !== "string") return;
+  return optional(() => {
+    const root = fs.realpathSync(dir);
+    const file = fs.realpathSync(path.resolve(root, name));
+    if (!file.startsWith(root + path.sep)) return;
+    const { bytes, truncated } = readBounded(file, 120 * 1024);
+    return bytes.toString() + (truncated ? "\n[output truncated]" : "");
+  });
 }

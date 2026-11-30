@@ -1,4 +1,7 @@
-import { constants, closeSync, fstatSync, lstatSync, openSync, readSync } from "node:fs";
+import { resolveInstanceDir, yaatLayout } from "../storage/layout";
+import { lstatSync } from "node:fs";
+import { InvalidRegularFile, readBounded } from "../storage/regular";
+import { hostPaths } from "../storage/host-paths";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -44,28 +47,12 @@ function isMissing(error: unknown): boolean {
 
 function readRegistry(path: string): AcpUsageDiscovery | unknown[] {
   try {
-    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try {
-      const stat = fstatSync(fd);
-      if (!stat.isFile() || stat.size > MAX_REGISTRY_BYTES) return { status: "invalid-registry" };
-      const bytes = Buffer.alloc(stat.size + 1);
-      let length = 0;
-      while (length < bytes.length) {
-        const count = readSync(fd, bytes, length, bytes.length - length, null);
-        if (!count) break;
-        length += count;
-      }
-      if (length !== stat.size) return { status: "invalid-registry" };
-      try {
-        const registry: unknown = JSON.parse(bytes.toString("utf8", 0, length));
-        return Array.isArray(registry) ? registry : { status: "invalid-registry" };
-      } catch {
-        return { status: "invalid-registry" };
-      }
-    } finally {
-      closeSync(fd);
-    }
+    const { bytes } = readBounded(path, MAX_REGISTRY_BYTES, "Oversized registry");
+    const registry: unknown = JSON.parse(bytes.toString());
+    return Array.isArray(registry) ? registry : { status: "invalid-registry" };
   } catch (error) {
+    if (error instanceof SyntaxError || error instanceof InvalidRegularFile)
+      return { status: "invalid-registry" };
     return { status: isMissing(error) ? "missing" : "unavailable" };
   }
 }
@@ -79,9 +66,9 @@ export function discoverAcpUsageSources(options: {
   const allowed = new Set(options.piSessionIds);
   if (!allowed.size) return { status: "ok", sources: [] };
   const home = options.homeDir ?? homedir();
-  const dataDir = options.dataDir ?? process.env.AGENT_TEAM_BASE_DIR ?? join(home, ".yaat");
+  const dataDir = resolveInstanceDir(options.dataDir ?? process.env.AGENT_TEAM_BASE_DIR);
   const registry = readRegistry(
-    join(dataDir, "pi-agent-home/antigravity-acp-provider/sessions.json"),
+    join(yaatLayout(dataDir).piHomeDir, "antigravity-acp-provider/sessions.json"),
   );
   if (!Array.isArray(registry)) return registry;
 
@@ -89,18 +76,18 @@ export function discoverAcpUsageSources(options: {
   const ambiguousPi = new Set<string>();
   const acpOwners = new Map<string, string>();
   const ambiguousAcp = new Set<string>();
+  const bind = (map: Map<string, string>, ambiguous: Set<string>, key: string, value: string) => {
+    const previous = map.get(key);
+    if (previous && previous !== value) ambiguous.add(key);
+    map.set(key, value);
+  };
   for (const entry of registry) {
     if (!entry || typeof entry !== "object") continue;
     const { piSessionId, acpSessionId } = entry as Record<string, unknown>;
     if (typeof piSessionId !== "string" || !UUID.test(piSessionId)) continue;
     if (typeof acpSessionId !== "string" || !UUID.test(acpSessionId)) continue;
-    const previous = bindings.get(piSessionId);
-    if (previous && previous !== acpSessionId) ambiguousPi.add(piSessionId);
-    bindings.set(piSessionId, acpSessionId);
-    const canonicalAcp = acpSessionId.toLowerCase();
-    const owner = acpOwners.get(canonicalAcp);
-    if (owner && owner !== piSessionId) ambiguousAcp.add(canonicalAcp);
-    acpOwners.set(canonicalAcp, piSessionId);
+    bind(bindings, ambiguousPi, piSessionId, acpSessionId);
+    bind(acpOwners, ambiguousAcp, acpSessionId.toLowerCase(), piSessionId);
   }
 
   const sources: AcpUsageSource[] = [];
@@ -116,7 +103,7 @@ export function discoverAcpUsageSources(options: {
     const source = Object.freeze({ piSessionId, acpSessionId });
     sourcePaths.set(
       source,
-      resolve(home, ".gemini/antigravity-acp/conversations", `${acpSessionId}.db`),
+      resolve(hostPaths(process.env, home).acpConversations, `${acpSessionId}.db`),
     );
     sources.push(source);
   }
@@ -180,9 +167,9 @@ function counter(field: Field | undefined): number {
   return Number(field);
 }
 
-// The embedded ACP descriptor identifies the storage and envelope fields.
-// Sanitized Neon gen_metadata fixtures confirm the numeric projection:
-// usage fields 9/10 subdivide field 3, not extra tokens.
+// Provenance: ws-1795577437371-4836k1 (#14555 embedded agy descriptor; #14561/#14772
+// storage and envelope paths). Neon gen_metadata samples 26e2c834:1 and be7d71fc:70
+// confirm the numeric projection. Usage fields 9/10 subdivide field 3, not extra tokens.
 function decodeRow(idx: number, data: Uint8Array): AcpUsageRow {
   const chat = fields(bytes(fields(data, [1]).get(1)), [4, 9, 21]);
   const usage = fields(bytes(chat.get(4)), [2, 3, 4, 5]);

@@ -7,9 +7,7 @@ export interface GitTarget {
   pr: PrInfo | null;
 }
 
-interface FolderState {
-  git: GitInfo | null;
-  pr: PrInfo | null;
+interface FolderState extends Pick<GitTarget, "git" | "pr"> {
   prBranch: string | null;
   prFetchedAt: number;
 }
@@ -20,7 +18,7 @@ interface FolderState {
 // turn ends, or once a minute. A pass still in flight skips the next tick
 // instead of piling up.
 export class GitScanner<T extends GitTarget> {
-  private scanning = false;
+  pending?: Promise<void>;
   private cache = new Map<string, FolderState>();
 
   constructor(
@@ -38,37 +36,32 @@ export class GitScanner<T extends GitTarget> {
     if (entry) entry.prFetchedAt = 0;
   }
 
-  async scan(): Promise<void> {
-    if (this.scanning) return;
-    this.scanning = true;
-    try {
-      const live = this.targets();
-      const cwds = [...new Set(live.map((t) => t.cwd))];
-      for (const cwd of this.cache.keys()) {
-        if (!cwds.includes(cwd)) this.cache.delete(cwd);
-      }
-      await Promise.all(
-        cwds.map((cwd) =>
-          this.scanFolder(
-            cwd,
-            live.filter((t) => t.cwd === cwd),
-          ),
-        ),
-      );
-    } finally {
-      this.scanning = false;
+  scan(): Promise<void> {
+    return (this.pending ??= this.scanFolders().finally(() => {
+      this.pending = undefined;
+    }));
+  }
+  private async scanFolders() {
+    const folders = new Map<string, T[]>();
+    for (const target of this.targets()) {
+      const group = folders.get(target.cwd);
+      if (group) group.push(target);
+      else folders.set(target.cwd, [target]);
     }
+    for (const cwd of this.cache.keys()) {
+      if (!folders.has(cwd)) this.cache.delete(cwd);
+    }
+    await Promise.all([...folders].map(([cwd, targets]) => this.scanFolder(cwd, targets)));
   }
 
   private async scanFolder(cwd: string, targets: T[]): Promise<void> {
-    const first = !this.cache.has(cwd);
     const entry = this.cache.get(cwd) ?? { git: null, pr: null, prBranch: null, prFetchedAt: 0 };
     this.cache.set(cwd, entry);
 
     // Keep the cached objects when nothing changed so targets can be
     // compared by identity below.
     const git = await gitStatus(cwd);
-    if (first || !sameGit(entry.git, git)) entry.git = git;
+    if (!sameFields(entry.git, git, "branch", "dirty", "ahead", "behind")) entry.git = git;
     const branch = entry.git?.branch ?? null;
 
     const branchChanged = branch !== entry.prBranch;
@@ -79,7 +72,7 @@ export class GitScanner<T extends GitTarget> {
       // A failed lookup keeps the previous PR unless the branch moved, so a
       // flaky gh call does not make the link flicker.
       const next = pr ?? (branchChanged ? null : entry.pr);
-      if (!samePr(entry.pr, next)) entry.pr = next;
+      if (!sameFields(entry.pr, next, "url", "title", "state", "draft", "checks")) entry.pr = next;
     }
 
     // Push to every target that is out of date: the folder changed, or the
@@ -93,20 +86,6 @@ export class GitScanner<T extends GitTarget> {
   }
 }
 
-function sameGit(a: GitInfo | null, b: GitInfo | null): boolean {
-  if (!a || !b) return a === b;
-  return (
-    a.branch === b.branch && a.dirty === b.dirty && a.ahead === b.ahead && a.behind === b.behind
-  );
-}
-
-function samePr(a: PrInfo | null, b: PrInfo | null): boolean {
-  if (!a || !b) return a === b;
-  return (
-    a.url === b.url &&
-    a.title === b.title &&
-    a.state === b.state &&
-    a.draft === b.draft &&
-    a.checks === b.checks
-  );
+function sameFields<T extends object>(a: T | null, b: T | null, ...fields: (keyof T)[]): boolean {
+  return !a || !b ? a === b : fields.every((field) => a[field] === b[field]);
 }

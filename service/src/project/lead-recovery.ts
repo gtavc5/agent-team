@@ -18,6 +18,7 @@ export interface LeadOutage {
   attempts: number;
   supersedes: string[];
   retainedReports: string[];
+  originInputId?: string;
   reason: string;
   phase: "waiting" | "sending" | "held";
   batch?: {
@@ -28,6 +29,7 @@ export interface LeadOutage {
     progress?: boolean;
     admitted?: boolean;
     completed?: boolean;
+    replyId?: string;
     terminalFailure?: "retryable" | "hold";
   };
 }
@@ -38,6 +40,14 @@ interface Host {
   availability(w: Workspace): "gone" | "unavailable" | "blocked" | "ready";
   slot(delay: number): number;
   drain(w: Workspace): void;
+  exhausted?(w: Workspace): void;
+  recovered?(
+    w: Workspace,
+    agentId: string,
+    reply: Message,
+    originId: string | undefined,
+    reports: string[],
+  ): void;
 }
 
 export class LeadRecovery {
@@ -56,14 +66,15 @@ export class LeadRecovery {
     this.timers.delete(w.id);
   }
 
-  private save(w: Workspace): void {
-    this.host.save(w);
-  }
-
   stop(w: Workspace, agentId?: string): void {
     const o = w.leadOutage;
     if (!o || (agentId && o.agentId !== agentId) || this.host.availability(w) === "gone") return;
     this.hold(w, false);
+  }
+
+  private exhausted(w: Workspace): void {
+    this.stop(w);
+    if (w.leadOutage?.phase === "held") this.host.exhausted?.(w);
   }
 
   private hold(w: Workspace, restoring: boolean): void {
@@ -78,7 +89,7 @@ export class LeadRecovery {
       else this.record(w, "outcome_unknown");
       if (row) w.settleRecoveryOnHold(row, restoring);
     }
-    this.save(w);
+    this.host.save(w);
   }
 
   private fail(w: Workspace, unwritten: boolean): void {
@@ -88,14 +99,14 @@ export class LeadRecovery {
     if (release) {
       if (o.batch) this.record(w, "outcome_unknown");
       this.release(w);
-    } else this.stop(w);
+    } else this.exhausted(w);
   }
 
   private release(w: Workspace): void {
     w.setNetworkWaiting(w.leadOutage!.agentId, false);
     this.cancel(w);
     delete w.leadOutage;
-    this.save(w);
+    this.host.save(w);
     queueMicrotask(() => this.host.drain(w));
   }
 
@@ -109,6 +120,7 @@ export class LeadRecovery {
       if (o.phase === "sending" && o.batch && w.agents.get(agentId)?.input?.recovery) {
         const providerFailure = reply.events?.some((e) => e.kind === "error" && e.networkFailure);
         o.batch.completed = true;
+        o.batch.replyId = reply.id;
         if (reply.status === "error" || interrupted) {
           o.batch.terminalFailure =
             !interrupted &&
@@ -148,6 +160,7 @@ export class LeadRecovery {
       attempts: 0,
       supersedes: [],
       retainedReports: [],
+      originInputId: agent?.input?.id,
       reason: reason.slice(0, 500),
       phase: "waiting",
     };
@@ -158,48 +171,45 @@ export class LeadRecovery {
     if (this.host.availability(w) === "gone") return;
     const o = w.leadOutage!;
     const now = Date.now();
-    if (now >= o.deadline && !this.closed) return this.stop(w);
+    if (now >= o.deadline && !this.closed) return this.exhausted(w);
     const delay = restore
       ? Math.max(0, o.next - now)
       : DELAYS[Math.min(o.attempts, DELAYS.length - 1)];
     w.setNetworkWaiting(o.agentId, true);
     o.next = Math.min(o.deadline, now + this.host.slot(delay));
-    this.save(w);
+    this.host.save(w);
     this.cancel(w);
     if (!this.closed) this.arm(w, o, o.next);
   }
 
+  private wakeAt(w: Workspace, at: number, wake: () => void): void {
+    this.timers.set(w.id, setTimeout(wake, Math.max(0, at - Date.now())));
+  }
+
   private arm(w: Workspace, o: LeadOutage, at: number, deferred = false): void {
-    this.timers.set(
-      w.id,
-      setTimeout(
-        () => {
-          this.timers.delete(w.id);
-          try {
-            if (this.closed || o !== w.leadOutage || o.phase !== "waiting") return;
-            const host = this.host.availability(w);
-            if (host === "gone") return;
-            const agent = w.recoveryAvailability(o.agentId);
-            const now = Date.now();
-            if (now >= o.deadline || host === "unavailable" || agent === "unavailable")
-              return this.stop(w);
-            if (host === "blocked" || agent === "blocked") {
-              // Keep the saved wake and cutoff intact during a temporary dispatch hold.
-              this.arm(w, o, Math.min(o.deadline, now + DISPATCH_RECHECK_MS), true);
-              return;
-            }
-            // The reserved start slot passed while blocked. Space the new start too.
-            if (deferred) return this.schedule(w, true);
-            const batch = this.take(w, false);
-            w.startRecovery(o.agentId, batch.reportId, batch.text, batch.recovery);
-          } catch (error) {
-            console.error("[projects] lead recovery failed", error);
-            this.stop(w);
-          }
-        },
-        Math.max(0, at - Date.now()),
-      ),
-    );
+    this.wakeAt(w, at, () => {
+      this.timers.delete(w.id);
+      try {
+        if (this.closed || o !== w.leadOutage || o.phase !== "waiting") return;
+        const host = this.host.availability(w);
+        if (host === "gone") return;
+        const agent = w.recoveryAvailability(o.agentId);
+        const now = Date.now();
+        if (now >= o.deadline || host === "unavailable" || agent === "unavailable")
+          return this.exhausted(w);
+        if (host === "blocked" || agent === "blocked") {
+          // Keep the saved wake and cutoff intact during a temporary dispatch hold.
+          return this.arm(w, o, Math.min(o.deadline, now + DISPATCH_RECHECK_MS), true);
+        }
+        // The reserved start slot passed while blocked. Space the new start too.
+        if (deferred) return this.schedule(w, true);
+        const batch = this.takeAutomatic(w);
+        w.startRecovery(o.agentId, batch.reportId, batch.text, batch.recovery);
+      } catch (error) {
+        console.error("[projects] lead recovery failed", error);
+        this.exhausted(w);
+      }
+    });
   }
 
   restore(w: Workspace): void {
@@ -212,17 +222,13 @@ export class LeadRecovery {
     this.schedule(w, true);
   }
 
-  private take(w: Workspace, manual: boolean) {
+  private takeAutomatic(w: Workspace) {
     const o = w.leadOutage!;
     this.cancel(w);
-    const batch = this.prepareBatch(w, o, manual);
+    const batch = this.prepareBatch(w, o, false);
     w.setNetworkWaiting(o.agentId, false);
-    this.save(w); // A crash from here until positive receipt is ambiguous.
-    if (!manual)
-      this.timers.set(
-        w.id,
-        setTimeout(() => this.stop(w), Math.max(0, o.deadline - Date.now())),
-      );
+    this.host.save(w); // A crash from here until positive receipt is ambiguous.
+    this.wakeAt(w, o.deadline, () => this.exhausted(w));
     return batch;
   }
 
@@ -291,7 +297,7 @@ export class LeadRecovery {
           // The timer closes over the original object. Metadata may already
           // have been written before the queue history write failed.
           w.leadOutage = o;
-          this.save(w);
+          this.host.save(w);
         },
         committed: () => {
           this.cancel(w);
@@ -300,7 +306,7 @@ export class LeadRecovery {
         },
       };
     }
-    if (o.phase === "sending" && o.batch) {
+    if (o.batch) {
       // Keep settling the original batch, but neither retry it nor hold the
       // manual queue if it fails.
       const batch = o.batch;
@@ -311,7 +317,7 @@ export class LeadRecovery {
         },
         rollback: () => {
           batch.manualFollowUp = prior;
-          this.save(w);
+          this.host.save(w);
         },
         committed: () => this.cancel(w),
       };
@@ -343,18 +349,23 @@ export class LeadRecovery {
         // The backend hides superseded zero-output recovery turns from model input.
         o.supersedes.push(batch.id);
         o.retainedReports = batch.reports;
-        delete o.batch;
-        o.phase = "waiting";
-        this.schedule(w);
-        return;
+        return this.retry(w, o);
       }
       if (batch.terminalFailure) return this.fail(w, false);
       this.record(w, "sent_to_pi");
       delete w.leadOutage;
       this.cancel(w);
+      const reply = !batch.manual && batch.replyId && w.findMessage(batch.replyId);
+      if (reply) this.host.recovered?.(w, o.agentId, reply, o.originInputId, batch.reports);
       this.host.drain(w);
     }
-    this.save(w);
+    this.host.save(w);
+  }
+
+  private retry(w: Workspace, o: LeadOutage): void {
+    delete o.batch;
+    o.phase = "waiting";
+    this.schedule(w);
   }
 
   receipt(w: Workspace, id: string, state: ReportLeadDelivery["state"], reason?: string): boolean {
@@ -374,9 +385,7 @@ export class LeadRecovery {
       // Workspace reports `error` for a rejected/unwritten input. A questionable
       // write reports `outcome_unknown`; a provider error AFTER admission is not
       // evidence the backend conversation lacks the context.
-      delete o.batch;
-      o.phase = "waiting";
-      this.schedule(w);
+      this.retry(w, o);
     } else if (state === "error" || state === "outcome_unknown") {
       this.fail(w, state === "error" && !o.batch.admitted);
     }

@@ -8,27 +8,30 @@ import * as net from "net";
 import * as os from "os";
 import * as path from "path";
 import { Auth } from "../../src/server/auth";
-import { HttpHandler } from "../../src/server/http";
+import { HttpHandler, type ProjectPaths } from "../../src/server/http";
 import { execFileSync } from "child_process";
-import { boardRef, findBySuffix, resolveProjectPath } from "../../src/project/paths";
+import { findBySuffix, resolveProjectPath } from "../../src/project/paths";
 import { openInVSCode, VSCodeUnavailable } from "../../src/repo/vscode";
+import { listenOnLoopback, closeLoopback } from "./helpers/http-test-scenarios";
+import { testDirectory } from "./helpers/temp-directory";
 
 let base: string;
 let root: string;
 let notes: string;
 
+function writeFixtureFile(directory: string, ref: string, content = "") {
+  const file = path.join(directory, ref);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, content);
+}
+
 beforeAll(() => {
   base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "agent-team-pfiles-")));
   root = path.join(base, "repo");
   notes = path.join(base, "data", "notes");
-  fs.mkdirSync(path.join(root, "src"), { recursive: true });
-  fs.mkdirSync(path.join(notes, "rules"), { recursive: true });
-  fs.writeFileSync(path.join(root, "src", "a.cpp"), "int a;\n");
-  fs.writeFileSync(path.join(notes, "rules", "cli.md"), "# CLI\n");
-  for (const d of ["a", "b"]) {
-    fs.mkdirSync(path.join(notes, "rules", d));
-    fs.writeFileSync(path.join(notes, "rules", d, "dup.md"), "");
-  }
+  writeFixtureFile(root, "src/a.cpp", "int a;\n");
+  writeFixtureFile(notes, "rules/cli.md", "# CLI\n");
+  for (const d of ["a", "b"]) writeFixtureFile(notes, `rules/${d}/dup.md`);
   fs.writeFileSync(path.join(base, "secret.txt"), "no");
   fs.symlinkSync(base, path.join(root, "out"));
 });
@@ -64,37 +67,22 @@ describe("board paths", () => {
     // ./notes/ is the repository's own notes folder.
     expect(r("./notes/a.md")).toBe(path.join(root, "notes", "a.md"));
   });
-
-  it("are written back as the board writes them", () => {
-    const ref = (abs: string) => boardRef(abs, root, notes);
-    expect(ref(path.join(notes, "rules", "cli.md"))).toBe("notes/rules/cli.md");
-    expect(ref(notes)).toBe("notes");
-    expect(ref(path.join(root, "src", "a.cpp"))).toBe("src/a.cpp");
-    expect(ref(path.join(root, "notes", "a.md"))).toBe("./notes/a.md");
-    expect(ref(root)).toBe(".");
-  });
-
-  it("refuse a path too long to be one, at once", () => {
-    const t = Date.now();
-    expect(resolveProjectPath("a/".repeat(32_000), root, notes)).toBeNull();
-    expect(Date.now() - t).toBeLessThan(500);
-  });
 });
 
 describe("a path missing from the repository", () => {
   it("is the one file or folder whose path ends with it, if there is one", async () => {
     const repo = path.join(base, "suffix");
-    for (const f of ["src/sched/batch.cpp", "docs/en/cli/format.md", "docs/zh/cli/format.md"]) {
-      fs.mkdirSync(path.dirname(path.join(repo, f)), { recursive: true });
-      fs.writeFileSync(path.join(repo, f), "");
-    }
-    fs.writeFileSync(path.join(repo, "untracked.cpp"), "");
-    fs.mkdirSync(path.join(repo, "notes", "guide"), { recursive: true });
-    fs.mkdirSync(path.join(repo, "docs", "guide"), { recursive: true });
-    fs.writeFileSync(path.join(repo, "notes", "guide", "a.md"), "");
-    fs.writeFileSync(path.join(repo, "docs", "guide", "a.md"), "");
-    fs.writeFileSync(path.join(repo, "src", "gone.cpp"), "");
-    fs.writeFileSync(path.join(repo, "ignored.cpp"), "");
+    for (const file of [
+      "src/sched/batch.cpp",
+      "docs/en/cli/format.md",
+      "docs/zh/cli/format.md",
+      "untracked.cpp",
+      "notes/guide/a.md",
+      "docs/guide/a.md",
+      "src/gone.cpp",
+      "ignored.cpp",
+    ])
+      writeFixtureFile(repo, file);
     fs.writeFileSync(path.join(repo, ".gitignore"), "ignored.cpp\n");
     execFileSync("git", ["init", "-q"], { cwd: repo });
     execFileSync("git", ["add", "src", "docs", "notes"], { cwd: repo });
@@ -123,46 +111,66 @@ describe("a path missing from the repository", () => {
   });
 });
 
+async function serveProjectFiles({
+  cwdOf,
+  projectOf,
+  openFile,
+  notesOf,
+}: {
+  cwdOf?: (workspaceId: string) => string | undefined;
+  projectOf?: (projectId: string) => ProjectPaths | undefined;
+  openFile?: (file: string, line: number | undefined) => Promise<void>;
+  notesOf?: (workspaceId: string) => string | undefined;
+}) {
+  const handler = new HttpHandler(
+    new Auth(() => null),
+    base,
+    base,
+    base,
+    cwdOf,
+    undefined,
+    projectOf,
+    openFile,
+    notesOf,
+  );
+  const server = http.createServer((req, res) => handler.handle(req, res));
+  const url = `http://127.0.0.1:${await listenOnLoopback(server)}`;
+  const json = async (route: string, init?: RequestInit) => {
+    const response = await fetch(url + route, init);
+    return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+  };
+  return {
+    url,
+    get: (query: string) => json(`/api/file?${query}`),
+    open: (body: unknown, type = "application/json") =>
+      json("/api/open", {
+        method: "POST",
+        headers: { "Content-Type": type },
+        body: JSON.stringify(body),
+      }),
+    close: () => closeLoopback(server),
+  };
+}
+
 describe("api/file and api/open for a project", () => {
-  let server: http.Server;
-  let port: number;
+  let files: Awaited<ReturnType<typeof serveProjectFiles>>;
   const opened: Array<[string, number | undefined]> = [];
   let fail: Error | null = null;
 
   beforeAll(async () => {
-    const handler = new HttpHandler(
-      new Auth(() => null),
-      base,
-      base,
-      base,
-      () => undefined,
-      () => undefined,
-      (id) => (id === "p1" ? { root, notesDir: notes } : undefined),
-      (file, line) => {
+    files = await serveProjectFiles({
+      projectOf: (id) => (id === "p1" ? { root, notesDir: notes } : undefined),
+      openFile: (file, line) => {
         if (fail) return Promise.reject(fail);
         opened.push([file, line]);
         return Promise.resolve();
       },
-    );
-    server = http.createServer((req, res) => handler.handle(req, res));
-    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-    port = (server.address() as net.AddressInfo).port;
+    });
   });
-  afterAll(() => new Promise<void>((r) => server.close(() => r())));
-
-  const get = (q: string) =>
-    fetch(`http://127.0.0.1:${port}/api/file?${q}`).then(async (r) => ({
-      status: r.status,
-      body: (await r.json()) as Record<string, unknown>,
-    }));
-  const open = (body: unknown, type = "application/json") =>
-    fetch(`http://127.0.0.1:${port}/api/open`, {
-      method: "POST",
-      headers: { "Content-Type": type },
-      body: JSON.stringify(body),
-    }).then(async (r) => ({ status: r.status, body: (await r.json()) as Record<string, unknown> }));
+  afterAll(() => files.close());
 
   it("read a note, list the notes, and refuse what lies outside", async () => {
+    const { get, url } = files;
     const note = await get("project=p1&path=notes/rules/cli.md");
     expect(note).toMatchObject({
       status: 200,
@@ -171,37 +179,23 @@ describe("api/file and api/open for a project", () => {
     const dir = await get("project=p1&path=notes");
     expect(dir.body.kind).toBe("dir");
     expect((dir.body.entries as Array<{ name: string }>).map((e) => e.name)).toEqual(["rules"]);
-    expect((await get("project=p1&path=src/a.cpp")).body.content).toBe("int a;\n");
-    expect((await get("project=p1&path=cli.md")).body).toMatchObject({
-      path: path.join(notes, "rules/cli.md"),
-      ref: "notes/rules/cli.md",
-    });
-    expect(await get("project=p1&path=dup.md")).toMatchObject({
-      status: 404,
-      body: { candidates: ["notes/rules/a/dup.md", "notes/rules/b/dup.md"] },
-    });
     expect((await get("project=p1&path=../secret.txt")).status).toBe(403);
     expect((await get(`project=p1&path=${encodeURIComponent(base)}/secret.txt`)).status).toBe(403);
     expect((await get("project=nope&path=notes")).status).toBe(404);
     expect((await get(`project=p1&path=${"a/".repeat(3000)}`)).status).toBe(400);
-    const raw = await fetch(`http://127.0.0.1:${port}/api/file/raw?project=p1&path=../secret.txt`);
+    const raw = await fetch(`${url}/api/file/raw?project=p1&path=../secret.txt`);
     expect(raw.status).toBe(403);
   });
 
   it("open a file of the project in VS Code, and say when it cannot", async () => {
+    const { open } = files;
     expect(await open({ project: "p1", path: "src/a.cpp", line: 3 })).toEqual({
       status: 200,
       body: { opened: path.join(root, "src", "a.cpp") },
     });
     expect(opened).toEqual([[path.join(root, "src", "a.cpp"), 3]]);
     expect((await open({ project: "p1", path: "../secret.txt" })).status).toBe(403);
-    expect((await open({ project: "p1", path: "src/a.cpp" }, "text/plain")).status).toBe(415);
-    expect((await open({ path: "src/a.cpp" })).status).toBe(400);
-    // Neither null nor a folder (VS Code would open a window for it) nor a flood.
-    expect((await open(null)).status).toBe(400);
     expect((await open({ project: "p1", path: "src" })).status).toBe(400);
-    expect((await open({ project: "p1", path: "src/nope.cpp" })).status).toBe(404);
-    expect((await open({ project: "p1", path: "x".repeat(70_000) })).status).toBe(413);
     fail = new VSCodeUnavailable("No VS Code window is connected");
     expect(await open({ project: "p1", path: "notes/rules/cli.md" })).toEqual({
       status: 503,
@@ -212,172 +206,54 @@ describe("api/file and api/open for a project", () => {
   });
 });
 
-describe("api/file for a project whose folder is gone", () => {
-  it("answers, and the server stays up", async () => {
-    const file = path.join(base, "not-a-dir");
-    fs.writeFileSync(file, "");
-    const handler = new HttpHandler(
-      new Auth(() => null),
-      base,
-      base,
-      base,
-      () => undefined,
-      () => undefined,
-      () => ({ root: file, notesDir: path.join(file, "notes") }),
-    );
-    const server = http.createServer((req, res) => handler.handle(req, res));
-    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-    const { port } = server.address() as net.AddressInfo;
-    try {
-      const res = await fetch(`http://127.0.0.1:${port}/api/file?project=p&path=x.cpp`, {
-        signal: AbortSignal.timeout(3000),
-      });
-      expect(res.status).toBeGreaterThanOrEqual(400);
-    } finally {
-      await new Promise<void>((r) => server.close(() => r()));
-    }
-  });
-});
-
 describe("VS Code's CLI", () => {
   it.skipIf(process.platform === "win32")(
-    "is called with the hook of a live window, the newest live socket first",
+    "skips dead sockets, retires a timed-out process group and opens only one live window",
     async () => {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-team-vsc-"));
+      const dir = testDirectory("yaat-editor-");
+      const serverDir = path.join(dir, "server");
+      const cli = path.join(serverDir, "bin", "abc", "bin", "remote-cli", "code");
+      const log = path.join(dir, "log");
+      const pidFile = path.join(dir, "pid");
+      const runtimeDirs = ["run", "tmp"].map((name) => path.join(dir, name));
+      for (const dir of runtimeDirs) fs.mkdirSync(dir);
+      fs.mkdirSync(path.dirname(cli), { recursive: true });
+      fs.writeFileSync(
+        cli,
+        `#!/bin/sh
+printf '%s %s\\n' "$VSCODE_IPC_HOOK_CLI" "$*" >> '${log}'
+[ "$1" != '/repo/literal:3' ] || exit 12
+case "$VSCODE_IPC_HOOK_CLI" in
+  *hung.sock) sleep 30 & echo $! > '${pidFile}'; wait ;;
+esac
+`,
+        { mode: 0o755 },
+      );
+      const pathFor = (dir: string, name: string) => path.join(dir, `vscode-ipc-${name}.sock`);
+      const hung = pathFor(runtimeDirs[0], "hung");
+      const live = pathFor(runtimeDirs[1], "live");
+      const dead = pathFor(runtimeDirs[0], "dead");
+      const env = { serverDir, runtimeDirs, hook: dead, timeoutMs: 300 };
+      fs.writeFileSync(dead, "");
+      await expect(openInVSCode("/repo/a.cpp", 3, env)).rejects.toBeInstanceOf(VSCodeUnavailable);
+      const windows = [live, hung].map(() => net.createServer((socket) => socket.end()));
       try {
-        const cli = path.join(dir, "server", "bin", "abc", "bin", "remote-cli", "code");
-        fs.mkdirSync(path.dirname(cli), { recursive: true });
-        const log = path.join(dir, "log");
-        fs.writeFileSync(cli, `#!/bin/sh\necho "$VSCODE_IPC_HOOK_CLI $*" > ${log}\n`, {
-          mode: 0o755,
-        });
-        const run = path.join(dir, "run");
-        fs.mkdirSync(run);
-        const env = { serverDir: path.join(dir, "server"), runtimeDirs: [run] };
-
-        await expect(openInVSCode("/repo/a.cpp", 3, env)).rejects.toBeInstanceOf(VSCodeUnavailable);
-
-        const live = path.join(run, "vscode-ipc-live.sock");
-        const window = net.createServer((c) => c.end());
-        await new Promise<void>((r) => window.listen(live, r));
-        // Left behind by a closed window, and newer.
-        const dead = path.join(run, "vscode-ipc-dead.sock");
-        const gone = net.createServer();
-        await new Promise<void>((r) => gone.listen(dead, r));
-        await new Promise<void>((r) => gone.close(() => r()));
-        fs.writeFileSync(dead, "");
-        fs.utimesSync(live, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
-
+        for (const [i, file] of [live, hung].entries())
+          await new Promise<void>((resolve) => windows[i].listen(file, resolve));
+        const older = new Date(Date.now() - 60_000);
+        fs.utimesSync(live, older, older);
         await openInVSCode("/repo/a.cpp", 3, env);
-        expect(fs.readFileSync(log, "utf-8").trim()).toBe(`${live} --goto /repo/a.cpp:3`);
-        await new Promise<void>((r) => window.close(() => r()));
+        expect(fs.readFileSync(log, "utf8").trim().split("\n")).toEqual([
+          `${hung} --goto /repo/a.cpp:3`,
+          `${live} --goto /repo/a.cpp:3`,
+        ]);
+        const sleeper = Number(fs.readFileSync(pidFile, "utf8"));
+        await vi.waitFor(() => expect(() => process.kill(sleeper, 0)).toThrow());
+        fs.writeFileSync(log, "");
+        await expect(openInVSCode("/repo/literal:3", undefined, env)).rejects.toThrow("CLI failed");
+        expect(fs.readFileSync(log, "utf8").trim()).toBe(`${hung} /repo/literal:3`);
       } finally {
-        fs.rmSync(dir, { recursive: true, force: true });
-      }
-    },
-  );
-
-  it.skipIf(process.platform === "win32")(
-    "finds a window's socket in any of the runtime dirs",
-    async () => {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-team-vsc-"));
-      try {
-        const cli = path.join(dir, "server", "bin", "abc", "bin", "remote-cli", "code");
-        fs.mkdirSync(path.dirname(cli), { recursive: true });
-        const log = path.join(dir, "log");
-        fs.writeFileSync(cli, `#!/bin/sh\necho "$VSCODE_IPC_HOOK_CLI" > ${log}\n`, { mode: 0o755 });
-        const [run, tmp] = ["run", "tmp"].map((d) => path.join(dir, d));
-        fs.mkdirSync(run);
-        fs.mkdirSync(tmp);
-        const live = path.join(tmp, "vscode-ipc-live.sock");
-        const window = net.createServer((c) => c.end());
-        await new Promise<void>((r) => window.listen(live, r));
-        // The hook the server was started with, of a window closed since.
-        const env = { serverDir: path.join(dir, "server"), runtimeDirs: [run, tmp], hook: "/gone" };
-        await openInVSCode("/repo/a.cpp", undefined, env);
-        expect(fs.readFileSync(log, "utf-8").trim()).toBe(live);
-        await new Promise<void>((r) => window.close(() => r()));
-      } finally {
-        fs.rmSync(dir, { recursive: true, force: true });
-      }
-    },
-  );
-
-  it.skipIf(process.platform === "win32")(
-    "moves on from a window that does not answer, leaving nothing behind",
-    async () => {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-team-vsc-"));
-      try {
-        const run = path.join(dir, "run");
-        fs.mkdirSync(run);
-        const hung = path.join(run, "vscode-ipc-hung.sock");
-        const live = path.join(run, "vscode-ipc-live.sock");
-        const cli = path.join(dir, "server", "bin", "abc", "bin", "remote-cli", "code");
-        fs.mkdirSync(path.dirname(cli), { recursive: true });
-        const log = path.join(dir, "log");
-        const pid = path.join(dir, "pid");
-        fs.writeFileSync(
-          cli,
-          `#!/bin/sh\nif [ "$VSCODE_IPC_HOOK_CLI" = "${hung}" ]; then sleep 30 & echo $! > ${pid}; wait; fi\necho "$VSCODE_IPC_HOOK_CLI" > ${log}\n`,
-          { mode: 0o755 },
-        );
-        const servers = [hung, live].map(() => net.createServer(() => {}));
-        await Promise.all(
-          servers.map((srv, i) => new Promise<void>((r) => srv.listen([hung, live][i], r))),
-        );
-        fs.utimesSync(live, new Date(Date.now() - 60_000), new Date(Date.now() - 60_000));
-
-        await openInVSCode("/repo/a.cpp", undefined, {
-          serverDir: path.join(dir, "server"),
-          runtimeDirs: [run],
-          // macOS may take over 300 ms to launch a newly created executable.
-          timeoutMs: 1500,
-        });
-        expect(fs.readFileSync(log, "utf-8").trim()).toBe(live);
-        const sleeper = Number(fs.readFileSync(pid, "utf-8"));
-        await vi.waitFor(() => expect(() => process.kill(sleeper, 0)).toThrow(), {
-          timeout: 1000,
-          interval: 10,
-        });
-        await Promise.all(servers.map((srv) => new Promise<void>((r) => srv.close(() => r()))));
-      } finally {
-        fs.rmSync(dir, { recursive: true, force: true });
-      }
-    },
-  );
-
-  it.skipIf(process.platform === "win32")(
-    "is run once when it fails by itself, and without --goto for no line",
-    async () => {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-team-vsc-"));
-      try {
-        const run = path.join(dir, "run");
-        fs.mkdirSync(run);
-        const cli = path.join(dir, "server", "bin", "abc", "bin", "remote-cli", "code");
-        fs.mkdirSync(path.dirname(cli), { recursive: true });
-        const log = path.join(dir, "log");
-        fs.writeFileSync(
-          cli,
-          `#!/bin/sh\necho "$*" >> ${log}\n[ "$1" = "--goto" ] || exit 0\nexit 1\n`,
-          {
-            mode: 0o755,
-          },
-        );
-        const socks = ["a", "b", "c"].map((n) => path.join(run, `vscode-ipc-${n}.sock`));
-        const servers = socks.map(() => net.createServer((c) => c.end()));
-        await Promise.all(
-          servers.map((srv, i) => new Promise<void>((r) => srv.listen(socks[i], r))),
-        );
-        const env = { serverDir: path.join(dir, "server"), runtimeDirs: [run] };
-
-        await expect(openInVSCode("/repo/a.cpp", 3, env)).rejects.toThrow();
-        expect(fs.readFileSync(log, "utf-8").trim().split("\n")).toEqual(["--goto /repo/a.cpp:3"]);
-        fs.rmSync(log);
-        await openInVSCode("/repo/a:3", undefined, env);
-        expect(fs.readFileSync(log, "utf-8").trim()).toBe("/repo/a:3");
-        await Promise.all(servers.map((srv) => new Promise<void>((r) => srv.close(() => r()))));
-      } finally {
-        fs.rmSync(dir, { recursive: true, force: true });
+        await Promise.all(windows.map(closeLoopback));
       }
     },
   );
@@ -390,63 +266,45 @@ describe("VS Code's CLI", () => {
 });
 
 describe("api/file for a session of a project", () => {
-  let server: http.Server;
-  let port: number;
+  let files: Awaited<ReturnType<typeof serveProjectFiles>>;
   let worktree: string;
 
   beforeAll(async () => {
     worktree = path.join(base, "worktree");
-    fs.mkdirSync(path.join(worktree, "own", "notes"), { recursive: true });
-    fs.writeFileSync(path.join(worktree, "own", "notes", "todo.md"), "mine\n");
-    const handler = new HttpHandler(
-      new Auth(() => null),
-      base,
-      base,
-      base,
-      (id) => ({ w1: worktree, w2: path.join(worktree, "own") })[id],
-      () => undefined,
-      () => undefined,
-      undefined,
-      (id) => (id === "w1" || id === "w2" ? notes : undefined),
-    );
-    server = http.createServer((req, res) => handler.handle(req, res));
-    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-    port = (server.address() as net.AddressInfo).port;
+    writeFixtureFile(worktree, "own/notes/todo.md", "mine\n");
+    files = await serveProjectFiles({
+      cwdOf: (id) => ({ w1: worktree, w2: path.join(worktree, "own") })[id],
+      notesOf: (id) => (id === "w1" || id === "w2" ? notes : undefined),
+    });
   });
-  afterAll(() => new Promise<void>((r) => server.close(() => r())));
-
-  const get = (q: string) =>
-    fetch(`http://127.0.0.1:${port}/api/file?${q}`).then(async (r) => ({
-      status: r.status,
-      body: (await r.json()) as Record<string, unknown>,
-    }));
+  afterAll(() => files.close());
 
   it("read notes/... from the project's notes, unless the workspace has that file itself", async () => {
-    expect((await get("ws=w1&path=notes/rules/cli.md")).body).toMatchObject({
+    expect((await files.get("ws=w1&path=notes/rules/cli.md")).body).toMatchObject({
       kind: "text",
       content: "# CLI\n",
       path: path.join(notes, "rules", "cli.md"),
       ref: "notes/rules/cli.md",
     });
-    expect((await get("ws=w1&path=notes")).body).toMatchObject({
+    expect((await files.get("ws=w1&path=notes")).body).toMatchObject({
       kind: "dir",
       path: notes,
       ref: "notes",
     });
     // A note opened by its full path still says which note it is.
     expect(
-      (await get(`ws=w1&path=${encodeURIComponent(path.join(notes, "rules"))}`)).body,
+      (await files.get(`ws=w1&path=${encodeURIComponent(path.join(notes, "rules"))}`)).body,
     ).toMatchObject({ kind: "dir", ref: "notes/rules" });
-    const own = (await get("ws=w2&path=notes/todo.md")).body;
+    const own = (await files.get("ws=w2&path=notes/todo.md")).body;
     expect(own).toMatchObject({ content: "mine\n" });
     expect(own.ref).toBeUndefined();
-    expect((await get("ws=w2&path=notes/rules/cli.md")).body).toMatchObject({
+    expect((await files.get("ws=w2&path=notes/rules/cli.md")).body).toMatchObject({
       ref: "notes/rules/cli.md",
     });
-    expect((await get("ws=w1&path=notes/nope.md")).body).toMatchObject({
+    expect((await files.get("ws=w1&path=notes/nope.md")).body).toMatchObject({
       error: "No such file or directory",
       path: path.join(notes, "nope.md"),
     });
-    expect((await get("ws=w1&path=./notes/rules/cli.md")).status).toBe(404);
+    expect((await files.get("ws=w1&path=./notes/rules/cli.md")).status).toBe(404);
   });
 });

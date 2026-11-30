@@ -1,0 +1,92 @@
+# YAAT architecture
+
+YAAT runs a project lead and its workers as separate conversations. A browser may disconnect at any point; the server, not the browser or a backend's raw log, owns the panel transcript.
+
+## Boundaries and owners
+
+Install from the root [package.json](../package.json). Only `service/` and `webview/` are npm workspaces. Vite builds `webview/index.html` and `webview/src/main.tsx` into the browser bundle first. Then `service/esbuild.mjs` builds the **CommonJS** server (`<checkout>/dist/server.js`), history and usage workers, and standalone CCPA proxy, and copies the Pi extensions that load outside the server process. Keep the root package CommonJS-compatible. `service/src/index.ts` selects offline doctor or server startup and the static asset root.
+
+| Service source           | Owns                                                                                                                                                                              |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `service/src/session/`   | Backend processes, Pi RPC and native Codex app-server adapters, queue/receipt signals, panel tool transports, and Pi provider integrations. Older backend sessions are read-only. |
+| `service/src/quota/`     | Provider-independent quota schemas, reader registry and reset validation.                                                                                                         |
+| `service/src/workspace/` | Agent lifecycle, transcript aggregation, snapshots, archive/restore, message database and derived search index.                                                                   |
+| `service/src/server/`    | HTTP, auth, WebSocket dispatch/projection, model discovery, quota, process diagnostics and deployment admission.                                                                  |
+| `service/src/project/`   | Lead/worker dispatch, roles, worktrees, objectives, notes, issues, report delivery and lead recovery.                                                                             |
+| `service/src/config/`    | TOML loading, runtime resolution, doctor/diagnostics, agent presets and native model routing.                                                                                     |
+| `service/src/repo/`      | Files, git status/diff, scanning, directory completion and editor integration.                                                                                                    |
+| `service/src/push/`      | Attention cues, Web Push keys/subscriptions and encrypted delivery.                                                                                                               |
+| `service/src/storage/`   | Private instance and checkout layout and permissions, host tool roots, atomic persistence and opt-in local UI telemetry.                                                          |
+| `service/src/usage/`     | Usage ingestion, native session bindings, ledger, pricing, overview/records queries and per-session stats.                                                                        |
+| `service/src/acp-proxy/` | Loopback CCPA proxy for Antigravity ACP: upstream connection pool, rate-limit evidence, metrics and standalone CLI.                                                               |
+
+| Webview source           | Owns                                                                                       |
+| ------------------------ | ------------------------------------------------------------------------------------------ |
+| `webview/src/state/`     | WebSocket client, stream reducers, snapshots, dialog state and transcript retention.       |
+| `webview/src/chat/`      | Message rows, Markdown, file references, diagrams, tool events and inline subagent traces. |
+| `webview/src/viewport/`  | Reading anchors, windowing, scroll and mobile viewport recovery.                           |
+| `webview/src/composer/`  | Stop control; the surrounding composer and submission flow are in `webview/src/App.tsx`.   |
+| `webview/src/sidebar/`   | Workspace groups, attention cues, quota panel and push preferences.                        |
+| `webview/src/panels/`    | Companion rail, agents, tasks, files/diffs, previews and session stats.                    |
+| `webview/src/project/`   | Objectives board, dependency graph, issues and notes.                                      |
+| `webview/src/workspace/` | Agent identities, model/effort selection, git bar, workspace and extension dialogs.        |
+| `webview/src/usage/`     | Usage dashboard, overview charts and records.                                              |
+| `webview/src/dev/`       | Debug snapshots, mock data and local replay tools.                                         |
+| `webview/src/fonts/`     | Bundled Sarasa Mono SC font subsets and styles.                                            |
+| `webview/src/i18n/`      | zh-CN/en user-facing strings shared by the panel, chat, workspace, project and usage views. |
+
+| Cross-package or tooling source | Owns                                                                                                                                                                                                         |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `shared/`                       | Flat TypeScript contracts for context, quota, usage/session stats, panel actions, extension UI, subagent status/traces and telemetry. No server startup or DOM.                                              |
+| `scripts/` — host               | Prerequisite setup, runtime pinning, service registration, startup and staged deployment.                                                                                                                    |
+| `scripts/` — verification       | `scripts/run-tests.mjs` and `scripts/test-reporter.mjs` route tiers and rerun hints; browser harness, demo/corpus seeds, export and benchmarks support offline journeys.                                     |
+| `scripts/` — protocol evidence  | `scripts/capture-sdk.ts` and Pi capture/scenario helpers record real protocol; `scripts/summarize-capture.ts` inspects it. `scripts/smoke-codex.ts` and `scripts/e2e-pi-acp.ts` exercise installed backends. |
+| `scripts/` — assets             | `scripts/sarasa-font.ts` and `scripts/vscode-icons.ts` import fonts and icons.                                                                                                                               |
+
+Run TypeScript tools with Node when their imports use explicit extensions and their types can be stripped. The benchmark, Demo seeder, capture and backend smoke tools still use `tsx`: they import service modules with extensionless paths or TypeScript parameter properties.
+
+## A turn, live and after reconnect
+
+1. `service/src/session/pi.ts` or `service/src/session/codex.ts` maps backend frames to session events. `service/src/workspace/workspace.ts` applies them to the agent, message list and queue. A panel send receipt means admission, not proof the model read it.
+2. `service/src/server/server.ts` projects workspace changes to WebSocket clients. `webview/src/state/useServer.ts` and `webview/src/state/stream.ts` apply live updates. `webview/src/App.tsx` composes the rows in `webview/src/chat/messages.tsx` and the reading window in `webview/src/viewport/useTranscriptWindow.ts`.
+3. A replacement socket gets `init` (workspace summaries, not all history). The client requests `open_workspace`; `workspace_messages` returns the authoritative page. The selected transcript and queue actions must converge with an uninterrupted client. Preserve draft and reading position; do not resend an uncertain input. A socket reconnect is not a backend process restart.
+
+## Project orchestration
+
+`service/src/project/tools.ts` defines the role-scoped panel tools (the panel's MCP-style interface); `service/src/project/manager.ts` implements dispatch and report delivery. Native Codex calls dynamic tools on app-server RPC. In Pi, `service/src/session/pi-extension.ts` builds as a standalone child extension. It authenticates once to `service/src/session/panel-bridge.ts` on an ephemeral IPv4 loopback TCP port. One LF-delimited JSON connection carries versioned toolsets, tool calls, notifications and host requests in both directions. The host checks permissions at each call. Foreground child cards follow native tool events; background lifecycle events trigger status refreshes, and connected completions carry bounded child output. Both reach the same project operations; this is not a public MCP listener.
+
+A lead starts a worker in a repo or reusable worktree. An isolated worker sees only its own task/report tools. `service/src/project/store.ts` owns project records; objective/issue TOML and Markdown notes are editable on disk. `service/src/project/report-journal.ts` persists worker reports and their delivery states. `service/src/project/lead-recovery.ts` coordinates lead network-outage recovery with that inbox; uncertain delivery does not authorize rerunning a worker's task.
+
+## Runtime layout: distinguish the two roots
+
+There are three filesystem boundaries. `service/src/storage/layout.ts` names YAAT-owned instance data and installed-checkout release control and enforces private permissions. `service/src/storage/host-paths.ts` locates external tools' host profiles; a managed Pi profile links selected resources, not the whole host profile. `service/src/repo/` and `service/src/project/paths.ts` handle user repository files and board references; a workspace repository is not an instance directory.
+
+`<yaat-dir>` is `<cwd>/.yaat` for a direct Node launch, `~/.yaat` for the installed service, or exactly `AGENT_TEAM_BASE_DIR` when set. On Unix, directories are `0700` and private files `0600`. Back up private data before an upgrade. In particular, the transcript database in the cache and the native session logs are **not disposable**.
+
+| Location                      | Contents                                                                                                                                                                                                                              |
+| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `<yaat-dir>/config.toml`      | Sole YAAT configuration: login, server, projects, Pi, telemetry, executable pins and usage pricing.                                                                                                                                   |
+| `<yaat-dir>/projects/<id>/`   | Project record, report inbox, objectives, issues and notes.                                                                                                                                                                           |
+| `<yaat-dir>/state/`           | Usage and lifecycle ledgers and pending queues; opt-in telemetry database; Web Push signing key and subscriptions; uploaded chat images; managed Pi home.                                                                             |
+| `<yaat-dir>/cache/`           | Workspace index, slash-command cache, workspace metadata, transcript database and derived search index.                                                                                                                               |
+| `<yaat-dir>/logs/`            | Pi native session JSONL in `<yaat-dir>/logs/pi-sessions/<id>/`, diagnostic streams in `<yaat-dir>/logs/workspaces/<id>/`, proxy metrics and debug snapshots. launchd writes server stdout/stderr here; systemd uses the user journal. |
+| `<yaat-dir>/run/deploy.sock`  | Ephemeral, owner-only Unix socket for installed-service cutover.                                                                                                                                                                      |
+| `<installed-checkout>/.yaat/` | Immutable release generations, current/previous links, jobs and transaction journal under `<installed-checkout>/.yaat/releases/`, plus the checkout deploy lock. Independent of the instance directory.                               |
+
+### Staged deployment control loop
+
+`scripts/yaat-service.sh` schedules `scripts/deploy-deferred.sh` under the OS service manager. Holding the checkout lock, `scripts/deploy-controller.mjs` verifies the target, stages and preflights the candidate, then talks to `service/src/server/deploy-control.ts` through `<yaat-dir>/run/deploy.sock`. Once idle, the server seals admission and confirms handoff. The controller journals the transaction and switches `<installed-checkout>/.yaat/releases/current`; `scripts/start-server.sh` resolves that generation once at startup. The controller verifies the new process and assets or restores and verifies the prior generation. See [cutover and recovery](DEPLOY.md#safe-deferred-deployment).
+
+## Where to look first
+
+| Task                                                | Entry files                                                                                               | Guide or evidence                                                                                                                                                                         |
+| --------------------------------------------------- | --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Missing/duplicate message, queue or reconnect drift | `service/src/workspace/workspace.ts`, `webview/src/state/useServer.ts`                                    | [Stream debugging](../.agents/skills/stream-debug/SKILL.md), [capture and replay](../.agents/skills/capture-sdk/SKILL.md), [Pi recording provenance](../service/tests/snap/PI-CAPTURE.md) |
+| Worker routing or missing report                    | `service/src/project/tools.ts`, `service/src/project/manager.ts`, `service/src/project/report-journal.ts` | [Project behavior](../README.md#how-the-team-works)                                                                                                                                       |
+| Missing model / failing startup                     | `service/src/config/presets.ts`, `service/src/config/doctor.ts`                                           | [Add or diagnose a model](../.agents/skills/add-model/SKILL.md), [deployment diagnostics](DEPLOY.md#diagnose-a-new-installation)                                                          |
+| Usage, trace detail or notifications                | `service/src/usage/service.ts`, `shared/subagent-trace.ts`, `service/src/push/store.ts`                   | [Usage API](../service/src/usage/README.md), [subagent trace contract](SUBAGENT_TRACE.md), [native notifications](NOTIFICATIONS.md)                                                       |
+| Layout or reading continuity                        | `webview/src/styles.css`, `webview/src/viewport/readingAnchor.ts`                                         | [UI Zen](UI_ZEN.md), [pilot corpus and journey ownership](../service/tests/corpus/README.md)                                                                                              |
+| Install, update, recover or verify                  | `scripts/yaat-service.sh`, `scripts/deploy-controller.mjs`, `scripts/run-tests.mjs`                       | [Operator cheatsheet](CHEATSHEET.md), [deployment manual](DEPLOY.md), [agent deployment rules](../.agents/skills/deploy/SKILL.md)                                                         |
+| Start a contribution or review                      | [README](../README.md), [AGENTS.md](../AGENTS.md) (also imported by [Claude](../.claude/CLAUDE.md))       | [Independent review](../.agents/skills/review/SKILL.md), [CI workflow](../.github/workflows/ci.yml)                                                                                       |
+
+The guides and skills above are the documentation index. Markdown under `service/tests/snap/codex/`, `service/tests/snap/pi/` and `webview/tests/fixtures/` is replay evidence or renderer input, not operating instructions.

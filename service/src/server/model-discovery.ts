@@ -1,12 +1,13 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { hostPaths } from "../storage/host-paths";
 import type { AppConfig } from "../config/config";
 import { selectDefaultModel, type ModelDiscoveryIssue } from "../config/model-diagnostics";
 import { availableModelOptions, backendForModel, type ModelOption } from "../config/presets";
 import { codexProcessEnv, probeCodexAuth, type CodexAuthState } from "../session/codex";
 import { LocalHost, type Host } from "../session/host";
-import { PiModelsFilteredError } from "../session/pi";
+import { PiModelsFilteredError } from "../session/pi-catalog";
 import type { Backend, PiAvailableModel, SessionConfig } from "../session/types";
 
 export type { ModelDiscoveryIssue } from "../config/model-diagnostics";
@@ -151,7 +152,7 @@ export function codexModelIssue(status: CodexAuthState["status"]): ModelDiscover
 
 function hasCodexCredentials(env: NodeJS.ProcessEnv): boolean {
   if (env.OPENAI_API_KEY !== undefined || env.CODEX_API_KEY !== undefined) return true;
-  const codexHome = env.CODEX_HOME || path.join(os.homedir(), ".codex");
+  const codexHome = hostPaths(env).codex;
   try {
     fs.lstatSync(path.join(codexHome, "auth.json"));
     return true;
@@ -173,11 +174,10 @@ export function describeModelDiscovery(
   } = {},
 ): ModelDiscoverySnapshot {
   const configured = config.projects.model || config.pi?.default_model;
-  const defaultModel =
-    selectDefaultModel(
-      models.map((model) => model.id),
-      configured,
-    ) ?? null;
+  const defaultModel = selectDefaultModel(
+    models.map((model) => model.id),
+    configured,
+  );
   const referenced = new Set(context.liveBackends);
   for (const id of [
     config.projects.model,
@@ -217,7 +217,7 @@ export function describeModelDiscovery(
       nextStep: "Select an available default model in config.toml or check the provider setup.",
     });
   }
-  return { models: models.slice(), defaultModel, issues };
+  return { models: models.slice(), defaultModel: defaultModel ?? null, issues };
 }
 
 // Use a scratch dataDir so the probe does not rewrite the running service's Pi home.

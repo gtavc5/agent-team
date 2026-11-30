@@ -1,5 +1,56 @@
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { formatBenchmarkTable, runDemoBrowserSuite } from "../../../scripts/bench-demo";
+import { WEB_DIR } from "../../../scripts/browser-harness";
+import { seedDemo } from "../../../scripts/seed-demo";
+
+function checkSeed({ baseDir: base, projectId, workspaces }: ReturnType<typeof seedDemo>) {
+  const config = join(base, "config.toml");
+  const project = join(base, "projects", projectId, "project.json");
+  const index = join(base, "cache", "index.json");
+  const projectsBefore = readFileSync(project, "utf8");
+  const { workspaceIds } = JSON.parse(readFileSync(index, "utf8")) as { workspaceIds: string[] };
+  expect(workspaceIds).toContain(workspaces.lead);
+  expect(existsSync(join(base, ".agent-team"))).toBe(false);
+  expect(existsSync(join(base, ".yaat"))).toBe(false);
+  if (process.platform !== "win32") {
+    expect(statSync(config).mode & 0o777).toBe(0o600);
+    expect(statSync(join(base, "projects")).mode & 0o777).toBe(0o700);
+    expect(statSync(join(base, "cache")).mode & 0o777).toBe(0o700);
+  }
+  expect(() => seedDemo(base, { quiet: true })).toThrow("seed an empty instance dir");
+  expect(readFileSync(project, "utf8")).toBe(projectsBefore);
+}
+
+function checkBuildBoundaries() {
+  const html = readFileSync(join(WEB_DIR, "index.html"), "utf8");
+  const initial = [...html.matchAll(/(?:src|href)="\.\/assets\/([^"/]+\.js)"/g)].map((m) => m[1]);
+  const assets = join(WEB_DIR, "assets");
+  const entry = initial.find((name) => name.startsWith("index-"));
+  expect(entry).toBeDefined();
+  expect(statSync(join(assets, entry!)).size).toBeLessThan(400_000);
+  expect(initial).toEqual(expect.arrayContaining([expect.stringMatching(/^markdown-vendor-/)]));
+  const emitted = readdirSync(assets);
+  for (const prefix of [
+    "BoardPage",
+    "UsageDashboard",
+    "mermaidRenderer",
+    "graphvizRenderer",
+    "mermaid-parser",
+    "elk-worker.min",
+  ]) {
+    expect(emitted.some((name) => name.startsWith(`${prefix}-`) && name.endsWith(".js"))).toBe(
+      true,
+    );
+    expect(initial.some((name) => name.startsWith(`${prefix}-`))).toBe(false);
+  }
+  const wasm = emitted.find((name) => /^graphviz-[\w-]+\.wasm$/.test(name));
+  expect(wasm).toBeDefined();
+  const renderer = emitted.find((name) => name.startsWith("graphvizRenderer-"))!;
+  expect(readFileSync(join(assets, renderer), "utf8")).toContain(wasm);
+  expect(WebAssembly.validate(readFileSync(join(assets, wasm!)))).toBe(true);
+}
 
 // Full-stack Chromium Demo E2E + Performance Regression Gate.
 // Runs against the real seeded demo (scripts/seed-demo.ts), real Server +
@@ -22,7 +73,8 @@ const CEILINGS = {
 
 describe("full-stack Demo Browser E2E + Performance Benchmark", () => {
   it("drives all seeded Demo and Replay Demo journeys in Chromium within performance ceilings", async () => {
-    const result = await runDemoBrowserSuite();
+    const result = await runDemoBrowserSuite({ afterSeed: checkSeed });
+    checkBuildBoundaries();
     console.log(`\n${formatBenchmarkTable(result)}\n`);
 
     expect(result.journeysVerified).toEqual([

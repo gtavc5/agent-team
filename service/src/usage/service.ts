@@ -2,7 +2,6 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
 import type { UsageJourney, UsageOverview } from "../../../shared/usage";
-import { maintainUsageLedger } from "./ledger";
 import { syncSources } from "./sync";
 import { journey, overview } from "./queries";
 import type { UsageRequest } from "./request";
@@ -14,10 +13,7 @@ type Data = UsageOverview | UsageJourney | SessionStatsPage;
 export type UsageJob = { baseDir: string; request?: UsageRequest; stats?: StatsRequest };
 export function runUsageJob(job: UsageJob): Data | number {
   if (job.stats) return sessionStats(job.baseDir, job.stats);
-  if (!job.request) {
-    maintainUsageLedger(job.baseDir);
-    return syncSources(job.baseDir);
-  }
+  if (!job.request) return syncSources(job.baseDir);
   const { view, filters, cursor } = job.request;
   return view === "overview"
     ? overview(job.baseDir, filters)
@@ -67,8 +63,8 @@ async function queuedRead(job: UsageJob) {
   const scan = job.request?.refresh ? refreshUsage(job.baseDir) : undefined;
   const read = Promise.all([tail, scan]).then(() => run(job));
   tail = read.then(
-    () => {},
-    () => {},
+    () => undefined,
+    () => undefined,
   );
   try {
     const data = await read;

@@ -3,6 +3,7 @@ import {
   TRACE_MAX_EVENTS,
   traceBytes,
   type TracePage,
+  type TraceUsage,
   type TraceTarget,
   type TraceWindow,
 } from "../../../shared/subagent-trace";
@@ -19,7 +20,7 @@ import {
 } from "../../../shared/extension-ui";
 import type { QuotaState } from "../../../shared/quota";
 import type { DiscussionLabel, DiscussionRounds } from "../../../shared/room-targets";
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import {
   MOCK_WORKSPACES,
   MOCK_PROJECTS,
@@ -35,6 +36,7 @@ import {
   PendingEvent,
   withoutLiveTiming,
 } from "./stream";
+import { retainInactiveTranscripts } from "./transcriptRetention";
 
 // Liveness probing. Mobile browsers freeze the page when the screen turns off
 // or the app goes to the background and the socket often dies underneath it
@@ -64,7 +66,7 @@ export interface SubAgentInfo {
   taskType?: string;
   status?: SubagentStatus;
   lastTool?: string;
-  usage?: { totalTokens: number; toolUses: number; durationMs: number };
+  usage?: TraceUsage;
   // From the task's start to its end: every kind of task.
   durationMs?: number;
   summary?: string;
@@ -109,6 +111,8 @@ export interface StreamEvent {
   contentOffset?: number;
   toolUseId?: string;
   isMarkdown?: boolean;
+  // Pi Bash's configured limit, kept separate from elapsed durationMs.
+  timeoutSeconds?: number;
   // A tool_result the tool reported as failed.
   isError?: boolean;
   toolResult?: string;
@@ -157,6 +161,14 @@ export interface MessageOrigin {
   name: string;
   role: "lead" | "worker" | "peer" | "panel";
   projectId?: string;
+}
+
+export interface MessageQuote {
+  messageId: string;
+  agentId: string | null;
+  content: string;
+  workspaceId?: string;
+  from?: MessageOrigin;
 }
 
 // A project's objectives (server: project/objectives.ts).
@@ -277,6 +289,7 @@ export interface Message {
   turnId?: string;
   images?: MessageImage[];
   forwardRef?: ForwardRef;
+  quote?: MessageQuote;
   queuedFor?: string;
   // The delivery status already revealed by the workspace.
   pendingDelivery?: "starting" | "sending";
@@ -350,11 +363,6 @@ export interface HostInfo {
   connected: boolean;
 }
 
-export interface HostConfig {
-  label: string;
-  type: "local" | "remote";
-}
-
 // Set before the page reloads itself for a new build: nobody asked for that
 // load, so it is no sign that someone is at the screen.
 export const AUTO_RELOAD = "agentTeamAutoReload";
@@ -376,8 +384,6 @@ export interface Workspace {
   // A worker stopped on the user's reply (its task asked them something).
   awaitsUser?: boolean;
   awaitsUserPrompt?: string;
-  // Set when the user took over or stopped a managed worker so control can be handed back.
-  userTookOver?: boolean;
   // Actionable results since any client last read the session (server-owned).
   unread?: number;
   lastResult?: "done" | "failed";
@@ -500,6 +506,18 @@ function resolveWsUrl(): string {
 
 export type SendOutcome = "not_sent" | "rejected" | "accepted" | "unknown";
 
+export type CancelQueuedOutcome =
+  | { kind: "cancelled"; message?: Message }
+  | { kind: "refused" }
+  | { kind: "unknown"; removed: boolean };
+
+type CancelQueuedWaiter = {
+  workspaceId: string;
+  messageId: string;
+  removed: boolean;
+  finish: (outcome: CancelQueuedOutcome) => void;
+};
+
 function wsTelemetryAction(data: { type: string; force?: unknown }): TelemetryAction | undefined {
   switch (data.type) {
     case "send_message":
@@ -524,7 +542,34 @@ function wsTelemetryAction(data: { type: string; force?: unknown }): TelemetryAc
 }
 
 export function useServer() {
-  const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
+  const useMock = import.meta.env.DEV && new URLSearchParams(window.location.search).has("mock");
+  const useReplay =
+    import.meta.env.DEV && new URLSearchParams(window.location.search).has("replay");
+  const [transcripts, setTranscripts] = useState<{
+    workspaces: Workspace[];
+    activeId: string | null;
+    lastUsed: string[];
+  }>({ workspaces: [], activeId: null, lastUsed: [] });
+  const { workspaces } = transcripts;
+  const setWorkspaces = useCallback(
+    (update: Workspace[] | ((prev: Workspace[]) => Workspace[])) => {
+      setTranscripts((prev) => {
+        const next = typeof update === "function" ? update(prev.workspaces) : update;
+        // Stand-alone dev fixtures have no server from which to reload a page.
+        const workspaces =
+          useMock || useReplay
+            ? next
+            : retainInactiveTranscripts(next, prev.activeId, prev.lastUsed);
+        return workspaces === prev.workspaces ? prev : { ...prev, workspaces };
+      });
+    },
+    [useMock, useReplay],
+  );
+  const updateWorkspace = useCallback(
+    (id: string, apply: (workspace: Workspace) => Workspace) =>
+      setWorkspaces((prev) => prev.map((w) => (w.id === id ? apply(w) : w))),
+    [setWorkspaces],
+  );
   const [projects, setProjects] = useState<Project[]>([]);
   // By project; a project with no issues has no entry.
   const [issues, setIssues] = useState<Record<string, IssueModules>>({});
@@ -564,7 +609,6 @@ export function useServer() {
     setExtensionUi((prev) => ({ ...prev, notices: prev.notices.filter((n) => n !== notice) }));
   const [pendingDialogs, setPendingDialogs] = useState<UiDialogRequest[]>([]);
   const [hosts, setHosts] = useState<HostInfo[]>([]);
-  const [hostConfigs, setHostConfigs] = useState<Record<string, HostConfig>>({});
   const [quota, setQuota] = useState<QuotaState | null>(null);
   const [systemStatus, setSystemStatus] = useState<SystemStatus | null>(null);
   const [archiveAfterDays, setArchiveAfterDays] = useState<number>(0);
@@ -581,9 +625,16 @@ export function useServer() {
   const buildIdRef = useRef<string | null>(null);
   const sendReceiptRef = useRef(false);
   const nextSendRef = useRef(0);
+  const nextCancelRef = useRef(0);
   const sendWaitersRef = useRef(new Map<string, (outcome: SendOutcome) => void>());
+  const cancelWaitersRef = useRef(new Map<string, CancelQueuedWaiter>());
   const failPendingSends = useCallback(() => {
     for (const finish of sendWaitersRef.current.values()) finish("unknown");
+  }, []);
+  const failPendingCancels = useCallback(() => {
+    for (const waiter of cancelWaitersRef.current.values()) {
+      waiter.finish({ kind: "unknown", removed: waiter.removed });
+    }
   }, []);
   const reconnectRef = useRef<ReturnType<typeof setTimeout>>(undefined);
   // Pending liveness probe; cleared by any frame from the server.
@@ -595,12 +646,18 @@ export function useServer() {
   // effect after the commit, once each even under StrictMode's double run.
   const detailRefetchRef = useRef<Set<string>>(new Set());
 
-  const flushDetailRefetches = useCallback(() => {
+  const flushDetailRefetches = useCallback((workspaces: Workspace[]) => {
     const ws = wsRef.current;
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     for (const key of detailRefetchRef.current) {
       const [workspaceId, messageId] = key.split("/");
-      ws.send(JSON.stringify({ type: "load_message_details", workspaceId, messageId }));
+      if (
+        workspaces
+          .find((w) => w.id === workspaceId)
+          ?.messages.some((m) => m.id === messageId && m.detail === "summary")
+      ) {
+        ws.send(JSON.stringify({ type: "load_message_details", workspaceId, messageId }));
+      }
     }
     detailRefetchRef.current.clear();
   }, []);
@@ -649,7 +706,24 @@ export function useServer() {
         };
       }),
     );
-  }, []);
+  }, [setWorkspaces]);
+
+  const setActiveTranscript = useCallback(
+    (workspaceId: string | null) => {
+      // Exempt the new reader before applying a queued stream batch, then
+      // account for the workspace the reader just left.
+      setTranscripts((prev) => {
+        if (prev.activeId === workspaceId) return prev;
+        const ids = new Set(prev.workspaces.map((w) => w.id));
+        const lastUsed = prev.lastUsed.filter((id) => id !== workspaceId && ids.has(id));
+        if (workspaceId !== null) lastUsed.push(workspaceId);
+        return { ...prev, activeId: workspaceId, lastUsed };
+      });
+      flushStreamEvents();
+      setWorkspaces((prev) => prev);
+    },
+    [flushStreamEvents, setWorkspaces],
+  );
 
   const scheduleFlush = useCallback(() => {
     const hidden = document.visibilityState === "hidden";
@@ -667,6 +741,13 @@ export function useServer() {
 
   const handleServerMessage = useCallback(
     (msg: Record<string, unknown>) => {
+      const workspaceId = msg.workspaceId as string;
+      const update = (apply: (workspace: Workspace) => Workspace) =>
+        updateWorkspace(workspaceId, apply);
+      const updateAgents = (apply: (agent: AgentInfo) => AgentInfo) =>
+        update((w) => ({ ...w, agents: w.agents.map(apply) }));
+      const patchAgent = (agentId: string, patch: Partial<AgentInfo>) =>
+        updateAgents((a) => (a.id === agentId ? { ...a, ...patch } : a));
       switch (msg.type) {
         case "init": {
           sendReceiptRef.current = msg.sendReceipt === true;
@@ -702,12 +783,12 @@ export function useServer() {
           });
           const config = msg.config as {
             presets?: AgentPreset[];
-            user?: typeof DEFAULT_USER;
+            user?: UserIdentity;
             models: ModelOption[];
             codexAuth?: CodexAuthState;
             commands?: CommandInfo[];
             telemetryEnabled?: boolean;
-            hosts: Record<string, HostConfig>;
+            archiveAfterDays?: number;
           };
           configureTelemetry(config.telemetryEnabled === true);
           const nextUser = config.user ?? DEFAULT_USER;
@@ -717,8 +798,7 @@ export function useServer() {
           setModels(config.models);
           setCodexAuth((msg.codexAuth as CodexAuthState | undefined) ?? config.codexAuth ?? null);
           setRecheckingCodexAuth(false);
-          const cfgExtra = config as unknown as { archiveAfterDays?: number };
-          setArchiveAfterDays(cfgExtra.archiveAfterDays ?? 0);
+          setArchiveAfterDays(config.archiveAfterDays ?? 0);
           setGlobalCommands((msg.commands as CommandInfo[] | undefined) ?? config.commands ?? []);
           setCommandsByAgent((msg.commandsByAgent as CommandsByAgent | undefined) ?? {});
           setExtensionUi({
@@ -726,7 +806,6 @@ export function useServer() {
             notices: [],
           });
           setPendingDialogs((msg.pendingDialogs as UiDialogRequest[] | undefined) ?? []);
-          if (config.hosts) setHostConfigs(config.hosts);
           if (msg.hosts) setHosts(msg.hosts as HostInfo[]);
           setProjects((msg.projects as Project[] | undefined) ?? []);
           setIssues((msg.issues as Record<string, IssueModules> | undefined) ?? {});
@@ -737,37 +816,26 @@ export function useServer() {
         case "workspace_updated": {
           flushStreamEvents();
           const info = msg.workspace as Workspace;
-          setWorkspaces((prev) =>
-            prev.map((w) =>
-              w.id === info.id
-                ? {
-                    ...info,
-                    messages: w.messages,
-                    messagesLoaded: w.messagesLoaded,
-                    hasMore: w.hasMore,
-                    loadingOlder: w.loadingOlder,
-                  }
-                : w,
-            ),
-          );
+          updateWorkspace(info.id, (w) => ({
+            ...info,
+            messages: w.messages,
+            messagesLoaded: w.messagesLoaded,
+            hasMore: w.hasMore,
+            loadingOlder: w.loadingOlder,
+          }));
           break;
         }
 
         case "workspace_attention": {
           const unread = msg.unread as number;
           const lastResult = msg.lastResult as Workspace["lastResult"];
-          setWorkspaces((prev) =>
-            prev.map((w) => (w.id === msg.workspaceId ? { ...w, unread, lastResult } : w)),
-          );
+          update((w) => ({ ...w, unread, lastResult }));
           break;
         }
 
-        case "workspace_seen": {
-          setWorkspaces((prev) =>
-            prev.map((w) => (w.id === msg.workspaceId ? { ...w, unread: 0 } : w)),
-          );
+        case "workspace_seen":
+          update((w) => ({ ...w, unread: 0 }));
           break;
-        }
 
         case "project_deleted":
           setProjects((prev) => prev.filter((p) => p.id !== msg.projectId));
@@ -882,55 +950,35 @@ export function useServer() {
           // Set on older-page replies; null/absent on a fetch of the newest page.
           const before = (msg.before as number | null | undefined) ?? null;
           flushStreamEvents();
-          setWorkspaces((prev) =>
-            prev.map((w) => {
-              if (w.id !== wsId) return w;
-              if (!w.messagesLoaded) {
-                // An older page for a history that was dropped since (archived)
-                // is not a first page.
-                if (before != null) return w;
-                return {
-                  ...w,
-                  messages: incoming,
-                  hasMore,
-                  messagesLoaded: true,
-                  loadingOlder: false,
-                };
-              }
-              if (before != null) {
-                // Asked for before a resync replaced the list: prepending it
-                // now would put it in the wrong place.
-                if (before !== w.messages[0]?.timestamp) return w;
-                const existingIds = new Set(w.messages.map((m) => m.id));
-                const newMsgs = incoming.filter((m) => !existingIds.has(m.id));
-                return {
-                  ...w,
-                  messages: [...newMsgs, ...w.messages],
-                  hasMore,
-                  loadingOlder: false,
-                };
-              }
-              // Newest page again (reconnect resync): reconcile in place so
-              // turns that finished while we were away stop showing as live.
-              const messages = mergeLatestPage(w.messages, incoming);
-              for (const id of downgradedMessageIds(w.messages, messages)) {
-                detailRefetchRef.current.add(`${wsId}/${id}`);
-              }
-              const keptOlder = messages.length > incoming.length;
-              return {
-                ...w,
-                messages,
-                hasMore: keptOlder ? w.hasMore : hasMore,
-                // A newest-page reply cannot complete an older-page request
-                // that still targets the same cursor.
-                loadingOlder: w.loadingOlder && messages[0]?.timestamp === w.messages[0]?.timestamp,
-              };
-            }),
-          );
+          update((w) => {
+            if (before != null) {
+              // An older page cannot prepend to a dropped cache or a different cursor.
+              if (!w.messagesLoaded || before !== w.messages[0]?.timestamp) return w;
+              const existingIds = new Set(w.messages.map((m) => m.id));
+              const newMsgs = incoming.filter((m) => !existingIds.has(m.id));
+              return { ...w, messages: [...newMsgs, ...w.messages], hasMore, loadingOlder: false };
+            }
+            // The newest page wins where it overlaps even a contiguous live tail.
+            const merged = mergeLatestPage(w.messages, incoming);
+            // A complete snapshot can prove an older cached row was removed.
+            const messages =
+              !hasMore && merged.length > incoming.length ? merged.slice(-incoming.length) : merged;
+            for (const id of downgradedMessageIds(w.messages, messages))
+              detailRefetchRef.current.add(`${wsId}/${id}`);
+            return {
+              ...w,
+              messages,
+              messagesLoaded: true,
+              hasMore: messages.length > incoming.length ? !w.messagesLoaded || w.hasMore : hasMore,
+              // A newest-page reply cannot complete a request still targeting the same cursor.
+              loadingOlder: !!w.loadingOlder && messages[0]?.timestamp === w.messages[0]?.timestamp,
+            };
+          });
           break;
         }
 
         case "workspace_created":
+          flushStreamEvents();
           setWorkspaces((prev) => [...prev, msg.workspace as Workspace]);
           break;
 
@@ -948,38 +996,23 @@ export function useServer() {
           break;
         }
 
-        case "agent_added": {
-          const wsId = msg.workspaceId as string;
-          const agent = msg.agent as AgentInfo;
-          setWorkspaces((prev) =>
-            prev.map((w) => (w.id === wsId ? { ...w, agents: [...w.agents, agent] } : w)),
-          );
+        case "agent_added":
+          update((w) => ({ ...w, agents: [...w.agents, msg.agent as AgentInfo] }));
           break;
-        }
 
         case "agent_updated": {
           flushStreamEvents();
-          const wsId = msg.workspaceId as string;
           const agent = msg.agent as AgentInfo;
-          setWorkspaces((prev) =>
-            prev.map((w) =>
-              w.id === wsId
-                ? {
-                    ...w,
-                    agents: w.agents.map((a) =>
-                      a.id === agent.id
-                        ? {
-                            ...a,
-                            ...agent,
-                            context: agent.context,
-                            lastStreamAt: agent.lastStreamAt,
-                            retryLabel: agent.retryLabel,
-                          }
-                        : a,
-                    ),
-                  }
-                : w,
-            ),
+          updateAgents((a) =>
+            a.id === agent.id
+              ? {
+                  ...a,
+                  ...agent,
+                  context: agent.context,
+                  lastStreamAt: agent.lastStreamAt,
+                  retryLabel: agent.retryLabel,
+                }
+              : a,
           );
           break;
         }
@@ -987,11 +1020,7 @@ export function useServer() {
         case "agent_removed": {
           const wsId = msg.workspaceId as string;
           const agentId = msg.agentId as string;
-          setWorkspaces((prev) =>
-            prev.map((w) =>
-              w.id === wsId ? { ...w, agents: w.agents.filter((a) => a.id !== agentId) } : w,
-            ),
-          );
+          update((w) => ({ ...w, agents: w.agents.filter((a) => a.id !== agentId) }));
           setCommandsByAgent((prev) => {
             if (!prev[wsId]?.[agentId]) return prev;
             const agents = { ...prev[wsId] };
@@ -1009,20 +1038,14 @@ export function useServer() {
         }
 
         case "new_message": {
-          const wsId = msg.workspaceId as string;
           const message = msg.message as Message;
-          setWorkspaces((prev) =>
-            prev.map((w) =>
-              w.id === wsId
-                ? {
-                    ...w,
-                    messages: [...w.messages, message],
-                    lastMessageAt: Math.max(w.lastMessageAt ?? w.createdAt, message.timestamp),
-                    queued: (msg.queued as boolean | undefined) ?? w.queued,
-                  }
-                : w,
-            ),
-          );
+          flushStreamEvents();
+          update((w) => ({
+            ...w,
+            messages: [...w.messages, message],
+            lastMessageAt: Math.max(w.lastMessageAt ?? w.createdAt, message.timestamp),
+            queued: (msg.queued as boolean | undefined) ?? w.queued,
+          }));
           break;
         }
 
@@ -1041,160 +1064,95 @@ export function useServer() {
         }
 
         case "message_done": {
-          const wsId = msg.workspaceId as string;
-          const messageId = msg.messageId as string;
-          const status = msg.status as Message["status"];
-          const content = msg.content as string;
-          const events = msg.events as StreamEvent[] | undefined;
-          const context = msg.context as ContextUsage | null | undefined;
-          const effort = msg.effort as string | undefined;
-          const thinking = msg.thinking as ThinkingStats | undefined;
+          const { messageId, status, content, events, context, effort, thinking } = msg as Pick<
+            Message,
+            "status" | "content" | "events" | "context" | "effort" | "thinking"
+          > & { messageId: string };
+          const pendingDelivery =
+            status === "starting" || status === "dispatching"
+              ? (msg.pendingDelivery as Message["pendingDelivery"])
+              : undefined;
           flushStreamEvents();
-          setWorkspaces((prev) =>
-            prev.map((w) => {
-              if (w.id !== wsId) return w;
-              return {
-                ...w,
-                queued: (msg.queued as boolean | undefined) ?? w.queued,
-                messages: w.messages.map((m) => {
-                  if (m.id !== messageId) return m;
-                  return {
+          update((w) => ({
+            ...w,
+            queued: (msg.queued as boolean | undefined) ?? w.queued,
+            messages: w.messages.map((m) =>
+              m.id !== messageId
+                ? m
+                : {
                     ...withoutLiveTiming(m),
                     status,
                     content,
-                    ...("queuedFor" in msg
-                      ? { queuedFor: (msg.queuedFor as string | null) ?? undefined }
-                      : {}),
-                    ...("steering" in msg ? { steering: msg.steering === true || undefined } : {}),
-                    ...(m.kind === "user" && {
-                      pendingDelivery:
-                        status === "starting" || status === "dispatching"
-                          ? (msg.pendingDelivery as Message["pendingDelivery"])
-                          : undefined,
+                    ...("queuedFor" in msg && {
+                      queuedFor: (msg.queuedFor as string | null) ?? undefined,
                     }),
-                    ...(events ? { events } : {}),
-                    ...(context !== undefined ? { context } : {}),
-                    ...(effort ? { effort } : {}),
-                    ...(thinking ? { thinking } : {}),
+                    ...("steering" in msg && { steering: msg.steering === true || undefined }),
+                    ...("quote" in msg && {
+                      quote: (msg.quote as MessageQuote | null) ?? undefined,
+                    }),
+                    ...(m.kind === "user" && { pendingDelivery }),
+                    ...(events && { events }),
+                    ...(context !== undefined && { context }),
+                    ...(effort && { effort }),
+                    ...(thinking && { thinking }),
                     ...(msg.discussion ? { discussion: msg.discussion as DiscussionLabel } : {}),
-                  };
-                }),
-              };
-            }),
-          );
+                  },
+            ),
+          }));
           break;
         }
 
-        case "agent_busy": {
+        case "agent_busy":
           flushStreamEvents();
-          const wsId = msg.workspaceId as string;
-          const agentId = msg.agentId as string;
-          setWorkspaces((prev) =>
-            prev.map((w) =>
-              w.id === wsId
-                ? {
-                    ...w,
-                    agents: w.agents.map((a) =>
-                      a.id === agentId
-                        ? {
-                            ...a,
-                            busy: true,
-                            canSwitchBackend: false,
-                            lastStreamAt: msg.streamAt as number | undefined,
-                            retryLabel: undefined,
-                          }
-                        : a,
-                    ),
-                  }
-                : w,
-            ),
-          );
+          patchAgent(msg.agentId as string, {
+            busy: true,
+            canSwitchBackend: false,
+            lastStreamAt: msg.streamAt as number | undefined,
+            retryLabel: undefined,
+          });
           break;
-        }
 
-        case "agent_idle": {
+        case "agent_idle":
           flushStreamEvents();
-          const wsId = msg.workspaceId as string;
-          const agentId = msg.agentId as string;
-          setWorkspaces((prev) =>
-            prev.map((w) =>
-              w.id === wsId
-                ? {
-                    ...w,
-                    agents: w.agents.map((a) =>
-                      a.id === agentId
-                        ? { ...a, busy: false, lastStreamAt: undefined, retryLabel: undefined }
-                        : a,
-                    ),
-                  }
-                : w,
-            ),
-          );
+          patchAgent(msg.agentId as string, {
+            busy: false,
+            lastStreamAt: undefined,
+            retryLabel: undefined,
+          });
           break;
-        }
 
-        case "agent_activity": {
-          const wsId = msg.workspaceId as string;
-          const agentId = msg.agentId as string;
-          const activity = (msg.activity as string | null) ?? null;
-          setWorkspaces((prev) =>
-            prev.map((w) =>
-              w.id === wsId
-                ? {
-                    ...w,
-                    agents: w.agents.map((a) => (a.id === agentId ? { ...a, activity } : a)),
-                  }
-                : w,
-            ),
-          );
+        case "agent_activity":
+          patchAgent(msg.agentId as string, { activity: (msg.activity as string | null) ?? null });
           break;
-        }
 
-        case "workspace_archived": {
-          const wsId = msg.workspaceId as string;
-          const archivedAt = msg.archivedAt as number;
+        case "workspace_archived":
           // The server dropped the history; forget ours so reopening reloads.
-          setWorkspaces((prev) =>
-            prev.map((w) =>
-              w.id === wsId
-                ? {
-                    ...w,
-                    archivedAt,
-                    agents: w.agents.map((a) => ({ ...a, context: undefined })),
-                    messages: [],
-                    messagesLoaded: false,
-                    hasMore: false,
-                  }
-                : w,
-            ),
-          );
+          update((w) => ({
+            ...w,
+            archivedAt: msg.archivedAt as number,
+            agents: w.agents.map((a) => ({ ...a, context: undefined })),
+            messages: [],
+            messagesLoaded: false,
+            hasMore: false,
+            loadingOlder: false,
+          }));
           break;
-        }
 
-        case "workspace_unarchived": {
-          const wsId = msg.workspaceId as string;
-          setWorkspaces((prev) =>
-            prev.map((w) => (w.id === wsId ? { ...w, archivedAt: null } : w)),
-          );
+        case "workspace_unarchived":
+          update((w) => ({ ...w, archivedAt: null }));
           break;
-        }
 
         case "message_details": {
-          const wsId = msg.workspaceId as string;
           const messageId = msg.messageId as string;
           const events = msg.events as StreamEvent[];
           flushStreamEvents();
-          setWorkspaces((prev) =>
-            prev.map((w) => {
-              if (w.id !== wsId) return w;
-              return {
-                ...w,
-                messages: w.messages.map((m) =>
-                  m.id === messageId ? { ...m, events, detail: undefined } : m,
-                ),
-              };
-            }),
-          );
+          update((w) => {
+            const index = w.messages.findIndex((m) => m.id === messageId);
+            if (index < 0) return w;
+            const messages = w.messages.slice();
+            messages[index] = { ...messages[index], events, detail: undefined };
+            return { ...w, messages };
+          });
           break;
         }
 
@@ -1214,41 +1172,38 @@ export function useServer() {
         }
 
         case "workspace_git_update": {
-          const wsId = msg.workspaceId as string;
           const git = (msg.git as GitInfo | null) ?? null;
           const pr = (msg.pr as PrInfo | null) ?? null;
-          setWorkspaces((prev) => prev.map((w) => (w.id === wsId ? { ...w, git, pr } : w)));
+          update((w) => ({ ...w, git, pr }));
           break;
         }
 
-        case "agent_state": {
-          const wsId = msg.workspaceId as string;
-          const agentId = msg.agentId as string;
-          const state = msg.state as RunState;
-          setWorkspaces((prev) =>
-            prev.map((w) =>
-              w.id === wsId
-                ? { ...w, agents: w.agents.map((a) => (a.id === agentId ? { ...a, state } : a)) }
-                : w,
-            ),
-          );
+        case "agent_state":
+          patchAgent(msg.agentId as string, { state: msg.state as RunState });
           break;
-        }
 
         case "message_removed": {
-          const wsId = msg.workspaceId as string;
-          const messageId = msg.messageId as string;
-          setWorkspaces((prev) =>
-            prev.map((w) =>
-              w.id === wsId
-                ? {
-                    ...w,
-                    queued: (msg.queued as boolean | undefined) ?? w.queued,
-                    messages: w.messages.filter((m) => m.id !== messageId),
-                  }
-                : w,
-            ),
-          );
+          flushStreamEvents();
+          for (const waiter of cancelWaitersRef.current.values()) {
+            if (waiter.workspaceId === workspaceId && waiter.messageId === msg.messageId) {
+              waiter.removed = true;
+            }
+          }
+          update((w) => ({
+            ...w,
+            queued: (msg.queued as boolean | undefined) ?? w.queued,
+            messages: w.messages.filter((m) => m.id !== msg.messageId),
+          }));
+          break;
+        }
+
+        case "cancel_queued_result": {
+          const waiter = cancelWaitersRef.current.get(String(msg.requestId));
+          if (!waiter) break;
+          if (msg.cancelled === true) {
+            waiter.finish({ kind: "cancelled", message: msg.message as Message | undefined });
+          } else if (msg.cancelled === false) waiter.finish({ kind: "refused" });
+          else waiter.finish({ kind: "unknown", removed: waiter.removed });
           break;
         }
 
@@ -1287,18 +1242,20 @@ export function useServer() {
           break;
 
         case "error":
-          if (typeof msg.requestId === "string")
+          if (typeof msg.requestId === "string") {
             sendWaitersRef.current.get(msg.requestId)?.("rejected");
+            cancelWaitersRef.current.get(msg.requestId)?.finish({ kind: "refused" });
+          }
           console.error("[server]", msg.message);
           setLastError(String(msg.message));
           break;
       }
     },
-    [flushStreamEvents, scheduleFlush],
+    [flushStreamEvents, scheduleFlush, setWorkspaces, updateWorkspace],
   );
 
   useEffect(() => {
-    if (detailRefetchRef.current.size > 0) flushDetailRefetches();
+    if (detailRefetchRef.current.size > 0) flushDetailRefetches(workspaces);
   }, [workspaces, flushDetailRefetches]);
 
   const send = useCallback(
@@ -1332,6 +1289,7 @@ export function useServer() {
     setSnapshotReady(false);
     const ws = new WebSocket(resolveWsUrl());
     failPendingSends();
+    failPendingCancels();
     wsRef.current = ws;
     ws.onopen = () => {
       setConnected(true);
@@ -1344,6 +1302,7 @@ export function useServer() {
       if (wsRef.current !== ws) return;
       configureTelemetry(false);
       failPendingSends();
+      failPendingCancels();
       setConnected(false);
       setRecheckingCodexAuth(false);
       wsRef.current = null;
@@ -1357,7 +1316,7 @@ export function useServer() {
       handleServerMessage(JSON.parse(e.data as string) as Record<string, unknown>);
     };
     return ws;
-  }, [failPendingSends, handleServerMessage, refreshQuota, settleProbe]);
+  }, [failPendingSends, failPendingCancels, handleServerMessage, refreshQuota, settleProbe]);
 
   // Gives `ws` PROBE_TIMEOUT_MS to show it is alive: any frame, or for an
   // attempt still connecting, opening. Otherwise it is replaced by a new
@@ -1400,10 +1359,6 @@ export function useServer() {
     watchSocket(ws, connecting);
   }, [connect, watchSocket]);
 
-  const useMock = import.meta.env.DEV && new URLSearchParams(window.location.search).has("mock");
-  const useReplay =
-    import.meta.env.DEV && new URLSearchParams(window.location.search).has("replay");
-
   useEffect(() => {
     if (useMock) {
       setWorkspaces([...MOCK_WORKSPACES, ...MOCK_PROJECT_WORKSPACES]);
@@ -1439,7 +1394,7 @@ export function useServer() {
       wsRef.current = null;
       ws?.close();
     };
-  }, [connect, useMock, useReplay, handleServerMessage]);
+  }, [connect, useMock, useReplay, handleServerMessage, setWorkspaces]);
 
   useEffect(() => {
     if (useMock || useReplay) return;
@@ -1473,13 +1428,100 @@ export function useServer() {
     ? (commandsByAgent[commandTarget.workspaceId]?.[commandTarget.agentId] ?? globalCommands)
     : globalCommands;
 
+  const actions = useMemo(
+    () => ({
+      createWorkspace: (name: string, path: string, hostId?: string, projectName?: string) =>
+        send({ type: "create_workspace", name, path, hostId, projectName }),
+      createProject: (name: string, root: string | null) =>
+        send({ type: "create_project", name, root }),
+      renameProject: (projectId: string, name: string) =>
+        send({ type: "rename_project", projectId, name }),
+      sealProject: (projectId: string, reason?: string) =>
+        send({ type: "seal_project", projectId, reason }),
+      deleteProject: (projectId: string) => send({ type: "delete_project", projectId }),
+      archiveProject: (projectId: string, archived: boolean) =>
+        send({ type: "archive_project", projectId, archived }),
+      // One project's archived sessions, or (null) those in no project.
+      purgeArchived: (projectId: string | null) => send({ type: "purge_archived", projectId }),
+      deleteWorkspace: (workspaceId: string) => send({ type: "delete_workspace", workspaceId }),
+      markSeen: (workspaceId: string) => send({ type: "mark_seen", workspaceId }),
+      archiveWorkspace: (workspaceId: string) =>
+        send({ type: "archive_workspace", workspaceId }, true),
+      unarchiveWorkspace: (workspaceId: string) =>
+        send({ type: "unarchive_workspace", workspaceId }, true),
+      setReporting: (workspaceId: string, reports: boolean) =>
+        send({ type: "set_reporting", workspaceId, reports }),
+      cancelQueued: (workspaceId: string, messageId: string): Promise<CancelQueuedOutcome> => {
+        const requestId = `cancel:${++nextCancelRef.current}`;
+        return new Promise<CancelQueuedOutcome>((resolve) => {
+          const waiter: CancelQueuedWaiter = {
+            workspaceId,
+            messageId,
+            removed: false,
+            finish: (outcome) => {
+              clearTimeout(timer);
+              cancelWaitersRef.current.delete(requestId);
+              resolve(outcome);
+            },
+          };
+          const timer = setTimeout(
+            () => waiter.finish({ kind: "unknown", removed: waiter.removed }),
+            10_000,
+          );
+          cancelWaitersRef.current.set(requestId, waiter);
+          if (!send({ type: "cancel_queued", workspaceId, messageId, requestId }, true)) {
+            waiter.finish({ kind: "unknown", removed: false });
+          }
+        });
+      },
+      loadMessageDetails: (workspaceId: string, messageId: string) =>
+        send({ type: "load_message_details", workspaceId, messageId }, true),
+      abort: (workspaceId: string, agentId?: string) =>
+        send({ type: "abort", workspaceId, agentId }, true),
+      // A stop intent may fan out to several running turns; tasks and wake-ups go on.
+      interrupt: (workspaceId: string, agentIds?: string[]) => {
+        for (const [i, agentId] of (agentIds ?? [undefined]).entries()) {
+          send({ type: "interrupt", workspaceId, agentId }, i === 0);
+        }
+      },
+      addAgent: (
+        workspaceId: string,
+        name: string,
+        model: string,
+        avatar: string,
+        color: string,
+        effort?: string,
+      ) => send({ type: "add_agent", workspaceId, name, model, avatar, color, effort }),
+      removeAgent: (workspaceId: string, agentId: string) =>
+        send({ type: "remove_agent", workspaceId, agentId }),
+      cancelWakeup: (workspaceId: string, agentId: string) =>
+        send({ type: "cancel_wakeup", workspaceId, agentId }, true),
+      clearContext: (workspaceId: string, agentId: string) =>
+        send({ type: "clear_context", workspaceId, agentId }),
+      searchServer: (query: string) => send({ type: "search", query }),
+      listDirs: (prefix: string) => send({ type: "list_dirs", prefix }),
+      respondUiDialog: (dialog: UiDialogRequest, answer: UiDialogAnswer) =>
+        send({
+          type: "ui_dialog_response",
+          workspaceId: dialog.workspaceId,
+          agentId: dialog.agentId,
+          processGeneration: dialog.processGeneration,
+          requestId: dialog.requestId,
+          ...answer,
+        }),
+    }),
+    [send],
+  );
+
   return {
+    ...actions,
     workspaces,
     projects,
     issues,
     connected,
     snapshotReady,
     connectionEpoch,
+    setActiveTranscript,
     user,
     presets,
     models,
@@ -1496,7 +1538,6 @@ export function useServer() {
       setCommandTarget(workspaceId && agentId ? { workspaceId, agentId } : null);
     }, []),
     hosts,
-    hostConfigs,
     systemStatus,
     quota,
     refreshQuota,
@@ -1507,21 +1548,21 @@ export function useServer() {
     loadMessages: useCallback(
       (wsId: string, before?: number, pageSize?: number) => {
         // Small screens get smaller first pages; scrolling back fetches more.
-        const limit = pageSize ?? (before ? 50 : window.innerWidth < 768 ? 25 : 50);
-        if (before) {
-          setWorkspaces((prev) =>
-            prev.map((w) => (w.id === wsId ? { ...w, loadingOlder: true } : w)),
+        const limit = pageSize ?? (before != null ? 50 : window.innerWidth < 768 ? 25 : 50);
+        const requested = send({ type: "load_messages", workspaceId: wsId, before, limit });
+        if (requested && before != null) {
+          recordTelemetry("chat.history_page");
+          updateWorkspace(wsId, (w) =>
+            w.messagesLoaded && w.messages[0]?.timestamp === before
+              ? { ...w, loadingOlder: true }
+              : w,
           );
         }
-        send({ type: "load_messages", workspaceId: wsId, before, limit });
+        return requested;
       },
-      [send],
+      [send, updateWorkspace],
     ),
-    loadMessageDetails: useCallback(
-      (wsId: string, messageId: string) =>
-        send({ type: "load_message_details", workspaceId: wsId, messageId }, true),
-      [send],
-    ),
+
     // An open trace can refetch as new events arrive. Its toggle is tracked
     // at the UI, not here at the effect-driven request.
     requestSubagentTrace: useCallback(
@@ -1542,18 +1583,6 @@ export function useServer() {
       [send, handleServerMessage],
     ),
 
-    respondUiDialog: useCallback(
-      (dialog: UiDialogRequest, answer: UiDialogAnswer) =>
-        send({
-          type: "ui_dialog_response",
-          workspaceId: dialog.workspaceId,
-          agentId: dialog.agentId,
-          processGeneration: dialog.processGeneration,
-          requestId: dialog.requestId,
-          ...answer,
-        }),
-      [send],
-    ),
     cancelSubagent: useCallback(
       (wsId: string, agentId: string, taskId: string) => {
         if (wsId === "replay-demo") {
@@ -1576,49 +1605,8 @@ export function useServer() {
       );
       return "replay-demo";
     }, [handleServerMessage]),
-    createWorkspace: useCallback(
-      (name: string, path: string, hostId?: string, projectName?: string) =>
-        send({ type: "create_workspace", name, path, hostId, projectName }),
-      [send],
-    ),
-    createProject: useCallback(
-      (name: string, root: string | null) => send({ type: "create_project", name, root }),
-      [send],
-    ),
-    renameProject: useCallback(
-      (projectId: string, name: string) => send({ type: "rename_project", projectId, name }),
-      [send],
-    ),
-    sealProject: useCallback(
-      (projectId: string, reason?: string) => send({ type: "seal_project", projectId, reason }),
-      [send],
-    ),
-    deleteProject: useCallback(
-      (projectId: string) => send({ type: "delete_project", projectId }),
-      [send],
-    ),
-    cancelQueued: useCallback(
-      (wsId: string, messageId: string) =>
-        send({ type: "cancel_queued", workspaceId: wsId, messageId }, true),
-      [send],
-    ),
-    searchServer: useCallback((query: string) => send({ type: "search", query }), [send]),
     searchResults,
-    listDirs: useCallback((prefix: string) => send({ type: "list_dirs", prefix }), [send]),
     dirSuggestions,
-    deleteWorkspace: useCallback(
-      (id: string) => send({ type: "delete_workspace", workspaceId: id }),
-      [send],
-    ),
-    addAgent: useCallback(
-      (wsId: string, name: string, model: string, avatar: string, color: string, effort?: string) =>
-        send({ type: "add_agent", workspaceId: wsId, name, model, avatar, color, effort }),
-      [send],
-    ),
-    removeAgent: useCallback(
-      (wsId: string, agentId: string) => send({ type: "remove_agent", workspaceId: wsId, agentId }),
-      [send],
-    ),
     // Resolves to whether the message went out; the caller keeps the draft
     // otherwise. A socket under probe may be dead (the phone just woke up),
     // so a send waits for the verdict rather than writing into it.
@@ -1628,7 +1616,7 @@ export function useServer() {
         content: string,
         target?: string,
         images?: Array<{ name: string; url: string }>,
-        quote?: { messageId: string; agentId: string | null; content: string },
+        quote?: MessageQuote,
         source?: "composer",
         discussionRounds?: DiscussionRounds,
       ): Promise<SendOutcome> => {
@@ -1663,63 +1651,6 @@ export function useServer() {
           setLastError("Not connected: the message was not sent. You can retry.");
         return outcome;
       },
-      [send],
-    ),
-    forwardMessage: useCallback(
-      (wsId: string, messageId: string, targetAgentId: string) =>
-        send({ type: "forward_message", workspaceId: wsId, messageId, targetAgentId }),
-      [send],
-    ),
-    abort: useCallback(
-      (wsId: string, agentId?: string) => send({ type: "abort", workspaceId: wsId, agentId }, true),
-      [send],
-    ),
-    // One stop intent may fan out to several running turns; tasks and wake-ups go on.
-    interrupt: useCallback(
-      (wsId: string, agentIds?: string[]) => {
-        for (const [i, agentId] of (agentIds ?? [undefined]).entries()) {
-          send({ type: "interrupt", workspaceId: wsId, agentId }, i === 0);
-        }
-      },
-      [send],
-    ),
-    markSeen: useCallback((wsId: string) => send({ type: "mark_seen", workspaceId: wsId }), [send]),
-    cancelWakeup: useCallback(
-      (wsId: string, agentId: string) =>
-        send({ type: "cancel_wakeup", workspaceId: wsId, agentId }, true),
-      [send],
-    ),
-    clearContext: useCallback(
-      (wsId: string, agentId: string) =>
-        send({ type: "clear_context", workspaceId: wsId, agentId }),
-      [send],
-    ),
-    restartServer: useCallback(() => send({ type: "restart_server" }), [send]),
-    archiveWorkspace: useCallback(
-      (wsId: string) => send({ type: "archive_workspace", workspaceId: wsId }, true),
-      [send],
-    ),
-    unarchiveWorkspace: useCallback(
-      (wsId: string) => send({ type: "unarchive_workspace", workspaceId: wsId }, true),
-      [send],
-    ),
-    setReporting: useCallback(
-      (wsId: string, reports: boolean) =>
-        send({ type: "set_reporting", workspaceId: wsId, reports }),
-      [send],
-    ),
-    handBackToLead: useCallback(
-      (wsId: string) => send({ type: "hand_back_to_lead", workspaceId: wsId }),
-      [send],
-    ),
-    // One project's archived sessions, or (null) those in no project.
-    purgeArchived: useCallback(
-      (projectId: string | null) => send({ type: "purge_archived", projectId }),
-      [send],
-    ),
-    archiveProject: useCallback(
-      (projectId: string, archived: boolean) =>
-        send({ type: "archive_project", projectId, archived }),
       [send],
     ),
   };

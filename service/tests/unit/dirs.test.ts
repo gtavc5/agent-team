@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { completeDirs, resolveWorkspacePath } from "../../src/repo/dirs";
+import { completeDirs, ensureProjectDir, resolveWorkspacePath } from "../../src/repo/dirs";
 
 let root: string;
 
@@ -72,5 +72,37 @@ describe("resolveWorkspacePath", () => {
 
   it("expands ~", () => {
     expect(resolveWorkspacePath("~")).toBe(os.homedir());
+  });
+});
+
+describe("ensureProjectDir", () => {
+  it("uses an existing directory without recreating it", () => {
+    const dir = path.join(root, "alpha");
+    expect(ensureProjectDir(`  ${dir}${path.sep}  `)).toEqual({ path: dir, created: false });
+  });
+
+  it("creates no parents and leaves files in place", () => {
+    const missing = path.join(root, "srcc");
+    const file = path.join(root, "alpine.txt");
+    expect(ensureProjectDir(path.join(missing, "x"))).toEqual({
+      error: `Parent directory does not exist: ${missing}`,
+    });
+    expect(ensureProjectDir(path.join(file, "x"))).toEqual({
+      error: `Parent is not a directory: ${file}`,
+    });
+    expect(ensureProjectDir(file)).toEqual({ error: `Not a directory: ${file}` });
+    expect(fs.existsSync(missing)).toBe(false);
+    expect(fs.readFileSync(file, "utf8")).toBe("not a dir");
+  });
+
+  it("follows a directory symlink but preserves a dangling one", () => {
+    const target = fs.mkdtempSync(path.join(root, "link-target-"));
+    const link = path.join(root, "dir-link");
+    fs.symlinkSync(target, link, process.platform === "win32" ? "junction" : "dir");
+    expect(ensureProjectDir(link)).toEqual({ path: link, created: false });
+    fs.rmdirSync(target);
+    expect(ensureProjectDir(link)).toEqual({ error: `Not a directory: ${link}` });
+    expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(fs.existsSync(target)).toBe(false);
   });
 });

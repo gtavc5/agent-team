@@ -9,6 +9,7 @@ import {
   useId,
   useRef,
   useSyncExternalStore,
+  type ReactNode,
 } from "react";
 import type { Workspace, Project, SystemStatus, SearchHit } from "../state/useServer";
 import {
@@ -26,14 +27,52 @@ import { Icon } from "../panels/Icon";
 import { DEFAULT_BRANCH } from "../panels/scope";
 import { formatBytes, formatRelative } from "../format";
 import { t } from "../i18n/chat";
+import { useUsageT } from "../i18n/usage";
 import { tWorkspace, useWorkspaceT } from "../i18n/workspace";
 import { RoleTag } from "../workspace/RoleTag";
 import { NameInput } from "../project/NameInput";
 import { ConfirmDialog } from "../workspace/dialogs";
+import { DialogFrame } from "../workspace/DialogFrame";
+import { LazyOverlay } from "../workspace/LazyOverlay";
 import { QuotaPanel } from "./QuotaPanel";
+import { SidebarDisclosure } from "./SidebarDisclosure";
 import { formatShortDateTime, quotaTone } from "./quota";
 import { attentionBreakdown, sessionAttention, summarizeAttention } from "./attention";
+import { usePush } from "./usePush";
 import { StreamSilence } from "./StreamSilence";
+const loadUsageDashboard = () =>
+  import("../usage/UsageDashboard").then((module) => ({ default: module.UsageDashboard }));
+
+export function UsageFallback({
+  onClose,
+  failed = false,
+  retry,
+}: {
+  onClose: () => void;
+  failed?: boolean;
+  retry?: () => void;
+}) {
+  const tr = useUsageT();
+  return (
+    <DialogFrame title={tr("dashboard")} className="usage-dialog" onClose={onClose}>
+      <div className="dialog-body usage-body" aria-busy={!failed}>
+        <p className="usage-notice" role={failed ? "alert" : "status"}>
+          {failed ? tr("usageLoadFailed") : tr("loading")}
+        </p>
+      </div>
+      <div className="dialog-actions usage-actions">
+        {failed && (
+          <button type="button" className="btn-secondary" onClick={retry}>
+            {tr("retry")}
+          </button>
+        )}
+        <button type="button" className="btn-secondary" onClick={onClose}>
+          {tr("close")}
+        </button>
+      </div>
+    </DialogFrame>
+  );
+}
 
 interface ThemeController {
   get: () => "light" | "dark";
@@ -82,7 +121,9 @@ function SessionWait({ workspace }: { workspace: Workspace }) {
     const attempt = retry.match(/\bRetrying (?:in \d+s )?\((\d+)\b/)?.[1];
     return (
       <span className="session-silence" title={retry}>
-        {attempt ? tr("retryingSessionAttempt", { attempt }) : tr("retryingSession")}
+        <span className="clip">
+          {attempt ? tr("retryingSessionAttempt", { attempt }) : tr("retryingSession")}
+        </span>
       </span>
     );
   }
@@ -162,6 +203,39 @@ export function SystemStatusPanel({ status }: { status: SystemStatus }) {
   );
 }
 
+function ArchiveHeader({
+  label,
+  title,
+  open,
+  count,
+  onToggle,
+  children,
+}: {
+  label: string;
+  title: string;
+  open: boolean;
+  count?: number;
+  onToggle: () => void;
+  children?: ReactNode;
+}) {
+  return (
+    <div
+      className="ws-group-header ws-archived-header"
+      {...telemetryTarget("sidebar.archive_toggle")}
+      aria-expanded={open}
+      onClick={onToggle}
+      title={title}
+    >
+      <span className="events-toggle" aria-hidden="true">
+        ▸
+      </span>
+      <span className="ws-group-label">{label}</span>
+      {count !== undefined && <span className="ws-group-count">{count}</span>}
+      {children}
+    </div>
+  );
+}
+
 export interface SidebarProps {
   workspaces: Workspace[];
   projects?: Project[];
@@ -190,7 +264,6 @@ export interface SidebarProps {
   // Create a workspace in a group's folder (the "+" on the group header).
   onCreateIn: (cwd: string) => void;
   onReplayDemo: () => void;
-  onOpenUsage?: () => void;
   // Capture synchronously, then save a layout snapshot on the server.
   onDebugSnapshot: () => void | Promise<unknown>;
   // One project's archived sessions, or (null) those in no project.
@@ -203,6 +276,7 @@ export interface SidebarProps {
 
 export const Sidebar = memo(function Sidebar(p: SidebarProps) {
   const tr = useWorkspaceT();
+  const push = usePush(p.connected);
   const now = p.now ?? Date.now();
   const snapshotReady = p.snapshotReady ?? p.workspaces.length > 0;
   const debug = new URLSearchParams(window.location.search).get("debug") === "1";
@@ -211,7 +285,8 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
   const [snapshotStatus, setSnapshotStatus] = useState<"idle" | "saving" | "saved" | "error">(
     "idle",
   );
-  const snapshotUpload = useRef<Promise<unknown> | null>(null);
+  const [snapshotStatusHidden, setSnapshotStatusHidden] = useState(false);
+  const snapshotUpload = useRef<{ showResult: boolean } | null>(null);
   const snapshotStatusTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const debugId = useId();
   const debugTrigger = useRef<HTMLButtonElement>(null);
@@ -219,6 +294,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
   const sidebarOpen = p.sidebarOpen ?? true;
   const previousSidebarOpen = useRef(sidebarOpen);
   const [deleteId, setDeleteId] = useState<string | null>(null);
+  const [showUsage, setShowUsage] = useState(false);
   const deleting = p.workspaces.find((ws) => ws.id === deleteId);
   useEffect(() => {
     return () => {
@@ -282,23 +358,40 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
     };
   }, [debugOpen]);
 
-  const saveSnapshot = () => {
-    if (snapshotUpload.current) return;
+  const clearSnapshotTimer = () => {
     if (snapshotStatusTimer.current) {
       clearTimeout(snapshotStatusTimer.current);
       snapshotStatusTimer.current = null;
     }
+  };
+  const dismissSnapshotStatus = () => {
+    clearSnapshotTimer();
+    if (snapshotUpload.current) {
+      // A push action takes over the status, not the in-flight upload guard.
+      snapshotUpload.current.showResult = false;
+      setSnapshotStatusHidden(true);
+    } else setSnapshotStatus("idle");
+  };
+  const saveSnapshot = () => {
+    if (snapshotUpload.current) return;
+    clearSnapshotTimer();
+    push.clearStatus();
     let pending: Promise<unknown>;
     try {
       pending = Promise.resolve(p.onDebugSnapshot());
     } catch (err) {
       pending = Promise.reject(err instanceof Error ? err : new Error(String(err)));
     }
-    snapshotUpload.current = pending;
+    const upload = (snapshotUpload.current = { showResult: true });
+    setSnapshotStatusHidden(false);
     setSnapshotStatus("saving");
     const settle = (status: "saved" | "error") => {
-      if (snapshotUpload.current !== pending) return;
+      if (snapshotUpload.current !== upload) return;
       snapshotUpload.current = null;
+      if (!upload.showResult) {
+        setSnapshotStatus("idle");
+        return;
+      }
       setSnapshotStatus(status);
       snapshotStatusTimer.current = setTimeout(
         () => {
@@ -332,14 +425,13 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
         : snapshotStatus === "error"
           ? tr("failedSnapshot")
           : null;
-  const known = new Set((p.projects ?? []).map((pr) => pr.id));
   // A lead takes its project with it; one whose project is unknown (its
   // project.json unreadable) is just a workspace.
   const deleteButton = (ws: Workspace) => {
     const link = ws.projectLink;
     const owner = link && p.projects?.find((project) => project.id === link.projectId);
     if (owner?.status === "sealed") return null;
-    const project = link?.role === "lead" && known.has(link.projectId) ? link.projectId : null;
+    const project = link?.role === "lead" ? owner?.id : undefined;
     return (
       <button
         type="button"
@@ -436,28 +528,100 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
     });
   };
 
-  const archivedItem = (ws: Workspace, folder: string | null) => (
-    <div
-      key={ws.id}
-      className={`task-item task-item-archived ${ws.id === p.activeWsId ? "active" : ""}`}
-      onClick={() => p.onSelect(ws.id)}
-      title={ws.cwd}
-    >
-      <div className="task-status idle" />
-      <div className="task-info">
-        <div className="task-name">
-          <span className="task-name-text">
-            <span className="clip">{ws.name}</span>
-          </span>
-          <span className="task-time">{formatRelative(ws.lastMessageAt ?? ws.createdAt, now)}</span>
+  const sessionRow = (ws: Workspace, folder?: string | null) => {
+    const archived = folder !== undefined;
+    const state = archived ? "idle" : workspaceStatus(ws);
+    const busy = state === "working" || state === "waiting";
+    const cue = !archived && sessionAttention(ws);
+    const owner = p.projects?.find((project) => project.id === ws.projectLink?.projectId);
+    const canArchive =
+      !archived &&
+      p.onArchiveWorkspace &&
+      ws.archivedAt == null &&
+      ws.projectLink?.role !== "lead" &&
+      owner?.status !== "sealed" &&
+      !busy &&
+      !ws.queued;
+    const active = ws.id === p.activeWsId ? "active" : "";
+    const time = formatRelative(ws.lastMessageAt ?? ws.createdAt, now);
+    return (
+      <div
+        key={ws.id}
+        className={`task-item ${archived ? "task-item-archived " : ""}${active}${busy ? " task-item-active" : ""}`}
+        onClick={() => p.onSelect(ws.id)}
+        title={archived ? ws.cwd : undefined}
+      >
+        <div
+          className={`task-status ${statusDotClass(state)}`}
+          aria-hidden={archived ? undefined : true}
+        />
+        <div className="task-info">
+          <div className="task-name">
+            <span className="task-name-text">
+              {!archived && <RoleTag link={ws.projectLink} />}
+              <span className="clip" title={archived ? undefined : ws.name}>
+                {ws.name}
+              </span>
+            </span>
+            {archived ? (
+              <span className="task-time">{time}</span>
+            ) : cue ? (
+              <span
+                className={`session-attention attention-${cue}${cue === "yourTurn" ? " awaits-tag" : ""}`}
+                title={
+                  cue === "yourTurn" && ws.awaitsUserPrompt?.trim()
+                    ? tr("yourTurnWithPrompt", { prompt: ws.awaitsUserPrompt.trim() })
+                    : undefined
+                }
+              >
+                <span className="clip">
+                  {tr(
+                    cue === "yourTurn"
+                      ? "yourTurnStatus"
+                      : cue === "failed"
+                        ? "failedSession"
+                        : "unreadResult",
+                  )}
+                </span>
+              </span>
+            ) : p.connected ? (
+              <SessionWait workspace={ws} />
+            ) : null}
+          </div>
+          {folder && <div className="task-meta">{folder}</div>}
         </div>
-        {folder && <div className="task-meta">{folder}</div>}
+        <span className="task-hover">
+          <span className="task-time">{time}</span>
+          {canArchive && (
+            <button
+              type="button"
+              className="task-archive"
+              title={tr("archiveSession")}
+              aria-label={tr("archiveSession")}
+              onClick={(e) => {
+                e.stopPropagation();
+                p.onArchiveWorkspace!(ws.id);
+              }}
+            >
+              <Icon name="archive" />
+            </button>
+          )}
+          {deleteButton(ws)}
+        </span>
       </div>
-      <span className="task-hover">
-        <span className="task-time">{formatRelative(ws.lastMessageAt ?? ws.createdAt, now)}</span>
-        {deleteButton(ws)}
-      </span>
-    </div>
+    );
+  };
+  const clearArchived = (projectId: string | null, title: string) => (
+    <button
+      className="ws-archived-purge"
+      title={title}
+      onClick={(e) => {
+        e.stopPropagation();
+        p.onPurgeArchived(projectId);
+      }}
+    >
+      {tr("clear")}
+    </button>
   );
 
   // A group's archived sessions, folded until asked for (or one is open).
@@ -472,23 +636,17 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           {...telemetryTarget("sidebar.archive_toggle")}
           onClick={() => toggleArchive(g.key)}
         >
-          <span className="events-toggle">{open ? "▾" : "▸"}</span>
+          <span className="events-toggle" aria-hidden="true">
+            ▸
+          </span>
           <span>{tr("archived")}</span>
           {open && <span className="ws-group-count">{list.length}</span>}
-          {open && g.project && g.project.status !== "sealed" && (
-            <button
-              className="ws-archived-purge"
-              title={tr("deleteArchivedProjectSessions", { name: g.label })}
-              onClick={(e) => {
-                e.stopPropagation();
-                p.onPurgeArchived(g.project!.id);
-              }}
-            >
-              {tr("clear")}
-            </button>
-          )}
+          {open &&
+            g.project &&
+            g.project.status !== "sealed" &&
+            clearArchived(g.project.id, tr("deleteArchivedProjectSessions", { name: g.label }))}
         </div>
-        {open && list.map((w) => archivedItem(w, archivedFolderLabel(w, g.project)))}
+        {open && list.map((w) => sessionRow(w, archivedFolderLabel(w, g.project)))}
       </>
     );
   };
@@ -553,84 +711,12 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
     const leadDelete = lead ? deleteButton(lead) : null;
     const hasActions =
       !isRenaming && (canAdd || canArchiveProject || canRestoreProject || Boolean(leadDelete));
-    const renderWorkerItem = (ws: Workspace) => {
-      const state = workspaceStatus(ws);
-      const busy = state === "working" || state === "waiting";
-      const cue = sessionAttention(ws);
-      const owner = ws.projectLink
-        ? p.projects?.find((project) => project.id === ws.projectLink!.projectId)
-        : undefined;
-      const canArchive =
-        Boolean(p.onArchiveWorkspace) &&
-        ws.archivedAt == null &&
-        ws.projectLink?.role !== "lead" &&
-        owner?.status !== "sealed" &&
-        !busy &&
-        !ws.queued;
-      return (
-        <div
-          key={ws.id}
-          className={`task-item ${ws.id === p.activeWsId ? "active" : ""}${busy ? " task-item-active" : ""}`}
-          onClick={() => p.onSelect(ws.id)}
-        >
-          <div className={`task-status ${statusDotClass(state)}`} aria-hidden="true" />
-          <div className="task-info">
-            <div className="task-name">
-              <span className="task-name-text">
-                <RoleTag link={ws.projectLink} />
-                <span className="clip" title={ws.name}>
-                  {ws.name}
-                </span>
-              </span>
-              {cue ? (
-                <span
-                  className={`session-attention attention-${cue}${cue === "yourTurn" ? " awaits-tag" : ""}`}
-                  title={
-                    cue === "yourTurn" && ws.awaitsUserPrompt?.trim()
-                      ? tr("yourTurnWithPrompt", { prompt: ws.awaitsUserPrompt.trim() })
-                      : undefined
-                  }
-                >
-                  {tr(
-                    cue === "yourTurn"
-                      ? "yourTurnStatus"
-                      : cue === "failed"
-                        ? "failedSession"
-                        : "unreadResult",
-                  )}
-                </span>
-              ) : p.connected ? (
-                <SessionWait workspace={ws} />
-              ) : null}
-            </div>
-          </div>
-          <span className="task-hover">
-            <span className="task-time">
-              {formatRelative(ws.lastMessageAt ?? ws.createdAt, now)}
-            </span>
-            {canArchive && (
-              <button
-                type="button"
-                className="task-archive"
-                title={tr("archiveSession")}
-                aria-label={tr("archiveSession")}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  p.onArchiveWorkspace!(ws.id);
-                }}
-              >
-                <Icon name="archive" />
-              </button>
-            )}
-            {deleteButton(ws)}
-          </span>
-        </div>
-      );
-    };
+
     return (
       <div key={g.key} className="ws-group">
         <div
           className={`ws-group-header${g.project ? " ws-group-project" : ""}${lead && lead.id === p.activeWsId ? " active" : ""}${current ? " current" : ""}`}
+          aria-expanded={lead ? undefined : expanded}
           title={
             lead
               ? tr("openProjectLead", { name: g.label })
@@ -656,10 +742,14 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
                 toggle();
               }}
             >
-              {expanded ? "▾" : "▸"}
+              <span className="events-toggle" aria-hidden="true">
+                ▸
+              </span>
             </button>
           ) : (
-            <span className="events-toggle">{expanded ? "▾" : "▸"}</span>
+            <span className="events-toggle" aria-hidden="true">
+              ▸
+            </span>
           )}
           {isRenaming ? (
             <NameInput
@@ -709,7 +799,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
                   aria-label={`${g.label}: ${summary}`}
                   title={summary}
                 >
-                  {summary}
+                  <span className="clip">{summary}</span>
                 </span>
               ) : lead && p.connected ? (
                 <SessionWait workspace={lead} />
@@ -770,7 +860,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
         </div>
         {expanded && hasContent && (
           <div className="ws-group-items">
-            {visible.map(renderWorkerItem)}
+            {visible.map((ws) => sessionRow(ws))}
             {idle.length > 0 ? (
               <>
                 <div className="ws-idle-row">
@@ -778,12 +868,28 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
                     type="button"
                     className="ws-idle-toggle"
                     aria-expanded={idleOpen}
-                    aria-label={`${idleOpen ? "Hide" : "Show"} ${idle.length} folded session${idle.length === 1 ? "" : "s"}`}
-                    title={`${idleOpen ? "Hide" : "Show"} ${idle.length} folded session${idle.length === 1 ? "" : "s"}`}
+                    aria-label={
+                      idleOpen
+                        ? tr(idle.length === 1 ? "hideFoldedSession" : "hideFoldedSessions", {
+                            count: idle.length,
+                          })
+                        : tr(idle.length === 1 ? "showFoldedSession" : "showFoldedSessions", {
+                            count: idle.length,
+                          })
+                    }
+                    title={
+                      idleOpen
+                        ? tr(idle.length === 1 ? "hideFoldedSession" : "hideFoldedSessions", {
+                            count: idle.length,
+                          })
+                        : tr(idle.length === 1 ? "showFoldedSession" : "showFoldedSessions", {
+                            count: idle.length,
+                          })
+                    }
                     onClick={toggleIdle}
                   >
                     <span className="events-toggle" aria-hidden="true">
-                      {idleOpen ? "▾" : "▸"}
+                      ▸
                     </span>
                     <span className="ws-idle-label">
                       {tr("idleSessions", { count: idle.length })}
@@ -805,7 +911,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
                     </button>
                   )}
                 </div>
-                {idleOpen && idle.map(renderWorkerItem)}
+                {idleOpen && idle.map((ws) => sessionRow(ws))}
               </>
             ) : foldable.length > 0 ? (
               <div className="ws-idle-row">
@@ -825,16 +931,34 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
     <>
       <div className="sidebar-header">
         <span className="sidebar-title">
-          {tr("workspaces")} {!p.connected && <span className="disconnected">{tr("offline")}</span>}
+          <span>{tr("workspaces")}</span>{" "}
+          {!p.connected && <span className="disconnected">{tr("offline")}</span>}
         </span>
         <span className="sidebar-actions">
+          <button
+            type="button"
+            className="sidebar-push"
+            aria-label={tr("notifications")}
+            aria-pressed={push.subscribed}
+            aria-disabled={push.unavailable || push.busy}
+            title={push.hint}
+            onClick={() => {
+              if (push.busy) return;
+              dismissSnapshotStatus();
+              void push.toggle().then((explain) => {
+                if (explain) setDebugOpen(true);
+              });
+            }}
+          >
+            <Icon name="bell" />
+          </button>
           {window.yaatTheme && <ThemeToggle controller={window.yaatTheme} />}
           <button title={tr("newSession")} onClick={p.onCreate}>
             <Icon name="plus" />
           </button>
           {p.onCreateProject && (
             <button title={tr("newProject")} onClick={p.onCreateProject}>
-              <Icon name="board" />
+              <Icon name="newProject" />
             </button>
           )}
           <button
@@ -842,7 +966,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
             title={tr("openUsage")}
             aria-label={tr("openUsage")}
             aria-haspopup="dialog"
-            onClick={p.onOpenUsage}
+            onClick={() => setShowUsage(true)}
           >
             <Icon name="usage" />
           </button>
@@ -863,60 +987,81 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           </button>
         </span>
       </div>
-      {debugOpen && (
-        <div
-          ref={debugStrip}
-          id={debugId}
-          className="sidebar-debug-strip"
-          role="group"
-          aria-label={tr("debugTools")}
+      <SidebarDisclosure
+        ref={debugStrip}
+        id={debugId}
+        className="sidebar-debug-strip"
+        open={debugOpen}
+        role="group"
+        aria-label={tr("debugTools")}
+      >
+        {(snapshotStatusHidden || !snapshotStatusText) && push.status && (
+          <span
+            className={`sidebar-debug-status${push.status.tone ? ` sidebar-debug-status-${push.status.tone}` : ""}`}
+            role="status"
+            title={push.status.text}
+          >
+            {push.status.text}
+          </span>
+        )}
+        {!snapshotStatusHidden && snapshotStatusText && (
+          <span
+            className={`sidebar-debug-status sidebar-debug-status-${snapshotStatus}`}
+            role="status"
+            aria-live="polite"
+          >
+            {snapshotStatusText}
+          </span>
+        )}
+        <button
+          type="button"
+          className="sidebar-debug-action"
+          aria-label={tr("sendTestPush")}
+          title={tr("sendTestPush")}
+          disabled={!p.connected || push.testing}
+          onClick={() => {
+            dismissSnapshotStatus();
+            void push.testPush();
+          }}
         >
-          {snapshotStatusText && (
-            <span
-              className={`sidebar-debug-status sidebar-debug-status-${snapshotStatus}`}
-              role="status"
-              aria-live="polite"
-            >
-              {snapshotStatusText}
-            </span>
-          )}
-          <a
-            className="sidebar-debug-action"
-            href="api/diagnostics?format=text"
-            target="_blank"
-            rel="noopener noreferrer"
-            aria-label={diagnosticsLabel}
-            title={diagnosticsLabel}
-          >
-            <Icon name="diagnostics" />
-            {diagnosticsState !== null && <span className="sidebar-debug-dot" aria-hidden="true" />}
-          </a>
-          <button
-            type="button"
-            className="sidebar-debug-action"
-            aria-label={tr("replayDemoTitle")}
-            title={tr("replayDemoTitle")}
-            onClick={p.onReplayDemo}
-          >
-            <Icon name="play" />
-          </button>
-          <button
-            type="button"
-            className="sidebar-debug-action"
-            aria-label={tr("saveDebugSnapshotTitle")}
-            aria-busy={snapshotBusy}
-            title={
-              snapshotBusy ? t("snapshotSaving") : `${tr("saveDebugSnapshotTitle")} (Alt+Shift+S)`
-            }
-            aria-keyshortcuts="Alt+Shift+S"
-            disabled={snapshotBusy}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={saveSnapshot}
-          >
-            <Icon name="camera" />
-          </button>
-        </div>
-      )}
+          <Icon name="testPush" />
+        </button>
+        <a
+          className="sidebar-debug-action"
+          href="api/diagnostics?format=text"
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-label={diagnosticsLabel}
+          title={diagnosticsLabel}
+        >
+          <Icon name="diagnostics" />
+          {diagnosticsState !== null && <span className="sidebar-debug-dot" aria-hidden="true" />}
+        </a>
+        <button
+          type="button"
+          className="sidebar-debug-action"
+          aria-label={tr("replayDemoTitle")}
+          title={tr("replayDemoTitle")}
+          onClick={p.onReplayDemo}
+        >
+          <Icon name="play" />
+        </button>
+        <button
+          type="button"
+          className="sidebar-debug-action"
+          aria-label={tr("saveDebugSnapshotTitle")}
+          aria-busy={snapshotBusy}
+          title={
+            snapshotBusy ? t("snapshotSaving") : `${tr("saveDebugSnapshotTitle")} (Alt+Shift+S)`
+          }
+          aria-keyshortcuts="Alt+Shift+S"
+          disabled={snapshotBusy}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={saveSnapshot}
+        >
+          <Icon name="camera" />
+        </button>
+      </SidebarDisclosure>
       <div className="search-bar">
         <input
           type="text"
@@ -960,46 +1105,30 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           {live.map((g) => renderGroup(g))}
           {shelved.length > 0 && (
             <div className="ws-group ws-shelf">
-              <div
-                className="ws-group-header ws-archived-header"
-                {...telemetryTarget("sidebar.archive_toggle")}
-                onClick={() => setShelfOpen((v) => !v)}
+              <ArchiveHeader
+                label={tr("archivedProjects")}
+                open={showShelf}
+                count={shelved.length}
+                onToggle={() => setShelfOpen((v) => !v)}
                 title={tr("archivedProjectsTitle")}
-              >
-                <span className="events-toggle">{showShelf ? "▾" : "▸"}</span>
-                <span className="ws-group-label">{tr("archivedProjects")}</span>
-                <span className="ws-group-count">{shelved.length}</span>
-              </div>
+              />
               {showShelf && shelved.map((g) => renderGroup(g, true))}
             </div>
           )}
           {archived.length > 0 && (
             <div className="ws-group ws-archived">
-              <div
-                className="ws-group-header ws-archived-header"
-                {...telemetryTarget("sidebar.archive_toggle")}
-                onClick={() => setArchivedOpen((v) => !v)}
+              <ArchiveHeader
+                label={tr("archived")}
+                open={showArchived}
+                count={showArchived ? archived.length : undefined}
+                onToggle={() => setArchivedOpen((v) => !v)}
                 title={tr("archivedWorkspacesTitle")}
               >
-                <span className="events-toggle">{showArchived ? "▾" : "▸"}</span>
-                <span className="ws-group-label">{tr("archived")}</span>
-                {showArchived && <span className="ws-group-count">{archived.length}</span>}
-                {showArchived && (
-                  <button
-                    className="ws-archived-purge"
-                    title={tr("deleteLooseArchivedTitle")}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      p.onPurgeArchived(null);
-                    }}
-                  >
-                    {tr("clear")}
-                  </button>
-                )}
-              </div>
+                {showArchived && clearArchived(null, tr("deleteLooseArchivedTitle"))}
+              </ArchiveHeader>
               {showArchived && (
                 <div className="ws-group-items">
-                  {archived.map((ws) => archivedItem(ws, ws.project))}
+                  {archived.map((ws) => sessionRow(ws, ws.project))}
                 </div>
               )}
             </div>
@@ -1009,7 +1138,21 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
       {p.quota && (
         <QuotaPanel quota={p.quota} refresh={p.onRefreshQuota} now={now} connected={p.connected} />
       )}
-      {debugOpen && p.systemStatus && <SystemStatusPanel status={p.systemStatus} />}
+      {p.systemStatus && (
+        <SidebarDisclosure open={debugOpen} className="system-resources">
+          <SystemStatusPanel status={p.systemStatus} />
+        </SidebarDisclosure>
+      )}
+      {showUsage && (
+        <LazyOverlay
+          loader={loadUsageDashboard}
+          loading={<UsageFallback onClose={() => setShowUsage(false)} />}
+          error={(retry) => (
+            <UsageFallback onClose={() => setShowUsage(false)} failed retry={retry} />
+          )}
+          properties={{ workspaces: p.workspaces, onClose: () => setShowUsage(false) }}
+        />
+      )}
       {deleting && (
         <ConfirmDialog
           telemetryAction="confirm.delete_session"

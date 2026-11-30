@@ -13,14 +13,9 @@ function expired(read: MemoryRead): boolean {
 // Host CPU and memory for the sidebar status panel. CPU usage is measured
 // between two consecutive snapshots.
 export class SystemMonitor {
-  private prevIdle = 0;
-  private prevTotal = 0;
+  private previousCpu = cpuTimes();
   private memorySample: { memTotal: number; memUsed: number } | null = null;
   private samplingMemory: MemoryRead | null = null;
-
-  constructor() {
-    [this.prevIdle, this.prevTotal] = cpuTimes();
-  }
 
   snapshot(): {
     osName: string;
@@ -34,12 +29,13 @@ export class SystemMonitor {
     hostname: string;
   } {
     const cpus = os.cpus();
-    const [idle, total] = cpuTimes();
-    const idleDelta = idle - this.prevIdle;
-    const totalDelta = total - this.prevTotal;
+    const times = cpuTimes();
+    const [idle, total] = times;
+    const [prevIdle, prevTotal] = this.previousCpu;
+    const idleDelta = idle - prevIdle;
+    const totalDelta = total - prevTotal;
     const cpuUsage = totalDelta > 0 ? Math.round((1 - idleDelta / totalDelta) * 100) : 0;
-    this.prevIdle = idle;
-    this.prevTotal = total;
+    this.previousCpu = times;
 
     const memTotal = os.totalmem();
     const sample = this.samplingMemory && expired(this.samplingMemory) ? null : this.memorySample;
@@ -97,20 +93,14 @@ export function parseVmStat(text: string, memTotal: number): number | null {
   const pageSize = parseCount(
     text.match(/^Mach Virtual Memory Statistics: \(page size of (\d+) bytes\)\r?$/m)?.[1],
   );
-  const anonymous = vmStatCounter(text, "Anonymous pages");
-  const purgeable = vmStatCounter(text, "Pages purgeable");
-  const wired = vmStatCounter(text, "Pages wired down");
-  const compressed = vmStatCounter(text, "Pages occupied by compressor");
-  if (
-    pageSize === null ||
-    pageSize === 0 ||
-    anonymous === null ||
-    purgeable === null ||
-    wired === null ||
-    compressed === null
-  ) {
-    return null;
-  }
+  const pages = [
+    "Anonymous pages",
+    "Pages purgeable",
+    "Pages wired down",
+    "Pages occupied by compressor",
+  ].map((name) => vmStatCounter(text, name));
+  if (!pageSize || !pages.every((count) => count !== null)) return null;
+  const [anonymous, purgeable, wired, compressed] = pages;
   return clampMemory((anonymous - purgeable + wired + compressed) * pageSize, memTotal);
 }
 

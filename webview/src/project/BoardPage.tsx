@@ -13,14 +13,13 @@ import type {
 import {
   InlineMd,
   IssueRefContext,
-  MdBlock,
   NoLinks,
   ProsePathContext,
   type IssueRefs,
 } from "../chat/markdown";
 import { FileOpenContext, splitFileRef } from "../chat/fileRef";
 import { formatRelative } from "../format";
-import { useProjectT, type ProjectMessageKey } from "../i18n/project";
+import { tProject, useProjectT, type ProjectMessageKey } from "../i18n/project";
 import { Icon } from "../panels/Icon";
 import {
   areaCounts,
@@ -51,7 +50,14 @@ import {
   type IssueFilter,
 } from "./issues";
 import { IssueDetail, IssueList, IssueNav } from "./IssuesView";
-import { DetailSection, FilterChip } from "./parts";
+import {
+  DetailHead,
+  detailMarkdown,
+  DetailPane,
+  DetailSection,
+  FilterChip,
+  objectiveRef,
+} from "./parts";
 import { NotesView, openInEditor, reachable, type BoardFile } from "./NotesView";
 import { NameInput } from "./NameInput";
 import { inVSCode } from "../vscode";
@@ -104,6 +110,14 @@ function reveal(root: HTMLElement | null, id: string | null): void {
     (e) => e.dataset.objective === id,
   );
   el?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+}
+
+function brokenFile({ id, error }: { id: string; error: string }) {
+  return (
+    <div key={id} className="bp-broken">
+      <strong>{id}.toml</strong> {tProject("brokenFileSuffix", { error })}
+    </div>
+  );
 }
 
 const NO_ISSUES: IssueEntry[] = [];
@@ -303,8 +317,8 @@ export const BoardPage = memo(function BoardPage({
     if (filter.archive && archivedCount === 0) setFilter((f) => ({ ...f, archive: false }));
   }, [filter.archive, archivedCount]);
 
-  // Focus moves into the page and goes back where it was on close.
-  useEffect(() => {
+  // Pick up the opener restored by the loading dialog before the page is interactive.
+  useLayoutEffect(() => {
     const opener = document.activeElement as HTMLElement | null;
     pageRef.current?.focus();
     return () => opener?.focus?.();
@@ -513,11 +527,7 @@ export const BoardPage = memo(function BoardPage({
               onFilter={setIssueFilter}
             />
             <main className="bp-main" ref={mainRef}>
-              {brokenModules.map((b) => (
-                <div key={b.id} className="bp-broken">
-                  <strong>{b.id}.toml</strong> {tr("brokenFileSuffix", { error: b.error })}
-                </div>
-              ))}
+              {brokenModules.map(brokenFile)}
               {duplicates.map((d) => (
                 <div key={d.id} className="bp-broken">
                   <strong>{d.id}</strong>{" "}
@@ -620,12 +630,7 @@ export const BoardPage = memo(function BoardPage({
             </nav>
 
             <main className="bp-main" ref={mainRef}>
-              {!filter.archive &&
-                broken.map((b) => (
-                  <div key={b.id} className="bp-broken">
-                    <strong>{b.id}.toml</strong> {tr("brokenFileSuffix", { error: b.error })}
-                  </div>
-                ))}
+              {!filter.archive && broken.map(brokenFile)}
               {objectives.length === 0 ? (
                 broken.length === 0 && <div className="bp-empty">{tr("emptyObjectives")}</div>
               ) : shown.length === 0 ? (
@@ -989,12 +994,6 @@ function ObjectiveDetail({
   onAskLead: ((objectiveId: string) => void) | null;
 }) {
   const tr = useProjectT();
-  const self = useRef<HTMLElement>(null);
-  // Opened from one of its own links, the details replace the button that
-  // had focus: the keyboard goes on from the new details, not the page.
-  useEffect(() => {
-    if (document.activeElement === document.body) self.current?.focus({ preventScroll: true });
-  }, []);
   const byId = new Map(all.map((x) => [x.id, x]));
   const { done, total } = progress(o);
   const open = o.decisions.filter((d) => !d.outcome);
@@ -1004,33 +1003,14 @@ function ObjectiveDetail({
     o.status === "dropped" && !o.goal && o.tasks.length === 0 && o.dependsOn.length === 0;
   const ref = (id: string) => {
     const target = byId.get(id);
-    if (!target) {
-      return (
-        <span key={id} className="bp-ref missing" title={tr("notAnObjective")}>
-          <span className="clip">{id}</span>
-        </span>
-      );
-    }
-    const note = target.archived ? tr("archivedParen") : "";
-    return (
-      <button
-        key={id}
-        className={`bp-ref st-${target.status}${rel.blockedBy.includes(id) ? " blocking" : ""}`}
-        onClick={() => onSelect(id)}
-        title={tr("objectiveRefTitle", {
-          status: tr(STATUS_KEY[target.status]),
-          note,
-          detail: target.goal || target.reason || "",
-        })}
-      >
-        {/* A button holds no links of its own. */}
-        <NoLinks>
-          <span className="clip">
-            <InlineMd>{target.title}</InlineMd>
-          </span>
-        </NoLinks>
-      </button>
-    );
+    const title =
+      target &&
+      tr("objectiveRefTitle", {
+        status: tr(STATUS_KEY[target.status]),
+        note: target.archived ? tr("archivedParen") : "",
+        detail: target.goal || target.reason || "",
+      });
+    return objectiveRef(id, target, onSelect, title, rel.blockedBy.includes(id));
   };
   const openIssues = issues.filter(isOpen);
   const accepted = issues.length - openIssues.length;
@@ -1051,31 +1031,14 @@ function ObjectiveDetail({
   };
 
   return (
-    <aside
-      id="bp-objective-detail"
-      ref={self}
-      tabIndex={-1}
-      className="bp-detail"
-      aria-label={o.title}
-    >
-      <div className="bp-detail-head">
-        <button className="bp-back" aria-label={tr("backLabel")} onClick={onClose}>
-          ‹
-        </button>
-        <span className="bp-id">{o.id}</span>
+    <DetailPane id="bp-objective-detail" label={o.title}>
+      <DetailHead id={o.id} close={onClose}>
         {onAskLead && (
           <button className="bp-ask" onClick={() => onAskLead(o.id)}>
             {tr("askLead")}
           </button>
         )}
-        <button
-          className="side-panel-btn bp-close bp-detail-close"
-          aria-label={tr("closeDetailsLabel")}
-          onClick={onClose}
-        >
-          <Icon name="close" />
-        </button>
-      </div>
+      </DetailHead>
       <h2 className="bp-detail-title">
         <InlineMd>{o.title}</InlineMd>
       </h2>
@@ -1120,9 +1083,7 @@ function ObjectiveDetail({
 
       {o.context && (
         <DetailSection title={tr("sectionWhereItStands")}>
-          <div className="message-content bp-md">
-            <MdBlock>{o.context}</MdBlock>
-          </div>
+          {detailMarkdown(o.context)}
           {o.contextWritten !== undefined && (
             <p className="bp-updated bp-written">
               {o.contextCommit
@@ -1221,13 +1182,9 @@ function ObjectiveDetail({
         </DetailSection>
       )}
       {o.notes && (
-        <DetailSection title={tr("sectionNotes")}>
-          <div className="message-content bp-md">
-            <MdBlock>{o.notes}</MdBlock>
-          </div>
-        </DetailSection>
+        <DetailSection title={tr("sectionNotes")}>{detailMarkdown(o.notes)}</DetailSection>
       )}
-    </aside>
+    </DetailPane>
   );
 }
 

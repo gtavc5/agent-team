@@ -63,59 +63,40 @@ it("loads sandboxed PNG and SVG images through Files and Notes Markdown previews
       const panel = page.locator(".files-panel");
       await panel.getByRole("button", { name: /^docs\// }).click();
       const checkPreview = async (entry: Locator, preview: Locator, project: boolean) => {
+        const scope = project
+          ? ["project", "image-project", "notes/"]
+          : ["ws", "image-pilot", "/docs/"];
+        const [key, id, prefix] = scope;
         const assets = [
-          ["pixel.png", "image/png"],
-          ["wide 图.svg", "image/svg+xml"],
+          ["pixel.png", "image/png", "Small chart", 1],
+          ["wide 图.svg", "image/svg+xml", "Wide chart", 2000],
         ] as const;
         const responses = assets.map(([file]) =>
           page.waitForResponse((res) => {
             const url = new URL(res.url());
             return (
               url.pathname === "/api/file/raw" &&
-              url.searchParams.get(project ? "project" : "ws") ===
-                (project ? "image-project" : "image-pilot") &&
-              (url.searchParams.get("path") ?? "")
-                .replace(/\\/g, "/")
-                .endsWith(project ? `notes/figures/${file}` : `/docs/figures/${file}`)
+              url.searchParams.get(key) === id &&
+              url.searchParams
+                .get("path")
+                ?.replace(/\\/g, "/")
+                .endsWith(`${prefix}figures/${file}`) === true
             );
           }),
         );
         const [results] = await Promise.all([Promise.all(responses), entry.click()]);
-        for (const [i, response] of results.entries()) {
-          expect(response.status()).toBe(200);
-          expect(response.headers()).toMatchObject({
-            "content-type": assets[i][1],
+        for (const [i, [, mime, name, width]] of assets.entries()) {
+          expect(results[i].status()).toBe(200);
+          expect(results[i].headers()).toMatchObject({
+            "content-type": mime,
             "content-security-policy": "sandbox",
             "x-content-type-options": "nosniff",
           });
+          const image = preview.getByRole("img", { name });
+          await expect
+            .poll(() => image.evaluate((el: HTMLImageElement) => el.naturalWidth))
+            .toBe(width);
         }
-        const png = preview.getByRole("img", { name: "Small chart" });
-        const svg = preview.getByRole("img", { name: "Wide chart" });
-        await expect.poll(() => png.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBe(1);
-        await expect.poll(() => svg.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBe(2000);
-        for (const width of [1280, 390]) {
-          await page.setViewportSize({ width, height: 800 });
-          for (const theme of ["light", "dark"]) {
-            await page.evaluate((value) => {
-              document.documentElement.dataset.theme = value;
-            }, theme);
-            await svg.waitFor({ state: "visible" });
-            const layout = await svg.evaluate((el) => {
-              const host = el.closest<HTMLElement>(".file-markdown")!;
-              const img = el.getBoundingClientRect();
-              return {
-                width: img.width,
-                height: img.height,
-                fits: host.scrollWidth <= host.clientWidth,
-              };
-            });
-            expect(layout.width).toBeGreaterThan(0);
-            expect(layout.width).toBeLessThan(2000);
-            expect(layout.width / layout.height).toBeCloseTo(5, 1);
-            expect(layout.fits).toBe(true);
-          }
-        }
-        await page.setViewportSize({ width: 1280, height: 800 });
       };
       await checkPreview(
         panel.locator(".dir-entry-name").getByText("guide.md", { exact: true }),

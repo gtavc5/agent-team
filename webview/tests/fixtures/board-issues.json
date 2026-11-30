@@ -1,0 +1,66 @@
+[
+  {
+    "id": "02-hosting",
+    "title": "宿主选择与依赖图（hosting.cpp、dependency_graph.cpp）",
+    "objectives": [],
+    "issues": [
+      {
+        "id": "10-07#5",
+        "state": "accepted",
+        "tags": [],
+        "text": "One include tree per host.",
+        "objectives": ["index/hosts"]
+      }
+    ],
+    "groups": [
+      {
+        "id": "chain",
+        "title": "Host chains",
+        "notes": "Startup scan mixes configurations.\n\nRe-run on a75797dc.",
+        "objectives": ["index/hosts"],
+        "issues": [
+          {
+            "id": "09-23#12",
+            "state": "open",
+            "tags": ["部分"],
+            "text": "Header picks a.cpp as its host.\n\nwhere: `dependency_graph.cpp:175`",
+            "objectives": [],
+            "evidence": "R",
+            "written": -2,
+            "commit": "a75797dc1"
+          },
+          {
+            "id": "h3r2#1",
+            "state": "decision",
+            "tags": [],
+            "text": "Edges lost when b.cpp comes first.",
+            "objectives": [],
+            "evidence": "H"
+          }
+        ]
+      }
+    ],
+    "updatedAt": 0
+  },
+  {
+    "id": "14-features",
+    "title": "Features (src/feature)",
+    "objectives": ["service/release-fixes"],
+    "issues": [
+      {
+        "id": "10-06#1",
+        "state": "open",
+        "tags": ["崩溃"],
+        "text": "CUDA from the Ubuntu packages: every .cu is wrong.",
+        "objectives": [],
+        "evidence": "V"
+      }
+    ],
+    "groups": [],
+    "updatedAt": 0
+  },
+  {
+    "id": "03-paths",
+    "error": "Unexpected character at row 2"
+  }
+]

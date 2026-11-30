@@ -22,10 +22,15 @@ describe("PWA metadata", () => {
     const manifest = JSON.parse(manifestRaw) as {
       display: string;
       start_url: string;
-      icons: Array<{ src: string }>;
+      scope: string;
+      icons: Array<{ src: string; sizes: string }>;
     };
     expect(manifest.display).toBe("standalone");
     expect(manifest.start_url).toBe("./");
+    expect(manifest.scope).toBe("./");
+    expect(new Set(manifest.icons.map((icon) => icon.sizes))).toEqual(
+      new Set(["192x192", "512x512"]),
+    );
     const shipped = Object.keys(icons).map((k) => k.replace("../public/", ""));
     for (const icon of manifest.icons) expect(shipped).toContain(icon.src);
     expect(shipped).toContain("icons/apple-touch-icon.png");

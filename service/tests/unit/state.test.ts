@@ -1,8 +1,9 @@
-import { describe, it, expect, afterEach } from "vitest";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import * as fs from "fs";
-import * as os from "os";
-import * as path from "path";
+import { afterEach, beforeEach, expect, it } from "vitest";
+import { HostRegistry, LocalHost } from "../../src/session/host";
+import { initializePrivateStorage, yaatLayout } from "../../src/storage/layout";
 import {
   appendLog,
   closeHistory,
@@ -15,252 +16,272 @@ import {
   saveIndex,
   saveWorkspace,
 } from "../../src/workspace/state";
-import { Message, WorkspaceState } from "../../src/workspace/workspace";
+import { type Message, Workspace, type WorkspaceState } from "../../src/workspace/workspace";
+import { emptyUsage } from "./fakes";
+import { historyMessage, userMessage } from "./helpers/history";
+import { testDirectory } from "./helpers/temp-directory";
 
-const bases: string[] = [];
-function tmpBase(): string {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "agent-team-state-"));
-  bases.push(base);
-  return base;
-}
-afterEach(() => {
-  for (const base of bases.splice(0)) {
-    closeHistory(base);
-    fs.rmSync(base, { recursive: true, force: true });
-  }
+const id = "ws-1";
+const agent = { id: "a", name: "A", model: "model", avatar: "", color: "", isDefault: true };
+let base: string;
+beforeEach(() => {
+  base = testDirectory("yaat-state-");
 });
+afterEach(() => closeHistory(base));
 
-// A row of history.db changed behind the server's back.
-function setBody(base: string, id: string, body: string): void {
-  const db = new DatabaseSync(historyFile(base));
-  db.prepare("update messages set body = ? where session = ? and id = ?").run(body, "ws-1", id);
-  db.close();
-}
-
-function wsWithRaw(): WorkspaceState {
+function workspace(
+  messages: Message[] = [userMessage("m1", 'line one\nline "two"\n\n中文')],
+): WorkspaceState {
   return {
-    id: "ws-1",
-    name: "t",
-    project: "p",
+    id,
+    name: "Session",
+    project: "project",
     hostId: "local",
-    cwd: "/tmp",
+    cwd: base,
     agents: [],
     createdAt: 1,
-    messages: [
-      {
-        id: "m1",
-        kind: "agent",
-        agentId: "a",
-        content: "x",
-        timestamp: 1,
-        status: "done",
+    messages,
+  };
+}
+
+function writeLegacyMetadata(value: unknown) {
+  const file = yaatLayout(base).workspaceMetadataFile(id);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(value));
+  saveIndex(base, [id]);
+  return file;
+}
+
+function stored() {
+  closeHistory(base);
+  return loadWorkspaceMessages(base, id);
+}
+
+const malformedBody = '{"id":"m1","cont';
+function corruptHistory() {
+  using db = new DatabaseSync(historyFile(base));
+  db.prepare("update messages set body = ? where session = ? and id = ?").run(
+    malformedBody,
+    id,
+    "m1",
+  );
+}
+
+it("refuses unmigrated inline history without rewriting the file", () => {
+  const legacy = workspace();
+  const file = writeLegacyMetadata(legacy);
+  expect(() => loadAll(base)).toThrow("still holds its messages, from before history.db");
+  expect(fs.readFileSync(file, "utf8")).toBe(JSON.stringify(legacy));
+});
+
+it.each(["explicit", "anchor-only", "invalid anchor"] as const)(
+  "restores and resaves legacy Pi identity and child transcript (%s)",
+  async (mode) => {
+    const sessionId = "11111111-2222-4333-8444-555555555555";
+    const sessionFile = path.join(base, "legacy-session.jsonl");
+    const anchor = {
+      explicit: { sessionId: "stale-id", sessionFile: path.join(base, "stale.jsonl") },
+      "anchor-only": { sessionId, sessionFile },
+      "invalid anchor": { sessionId: "", sessionFile: "" },
+    }[mode];
+    const oldRun = {
+      mode: "single",
+      asyncDir: path.join(base, "old-run"),
+      startedAt: 1,
+      ownerMessageId: "r",
+      toolCallId: "old-tool",
+      children: [],
+    };
+    const session = {
+      config: { cwd: base, backend: "pi" as const },
+      usage: emptyUsage,
+      sessionId: mode === "explicit" ? sessionId : null,
+      ...(mode === "explicit" && { sessionFile }),
+      persistedSessionAnchor: { ...anchor, leafId: "end", entryCount: 4 },
+      expectedLeafAnchorId: "end",
+      minEntryCount: 4,
+      activeAsyncRuns: [{ ...oldRun, runId: "old-active" }],
+      settledAsyncRuns: [{ ...oldRun, runId: "old-settled" }],
+    };
+    const messages = [
+      userMessage("u", "Previous question"),
+      historyMessage("r", "Previous reply", 2, {
         events: [
-          { kind: "thinking", content: "t", raw: { huge: "payload" } },
           {
             kind: "subagent_start",
             content: "",
-            raw: { more: 1 },
             subagent: {
-              taskId: "task",
-              description: "",
-              events: [{ kind: "tool_use", content: "Read", raw: { nested: true } }],
+              taskId: 'pi-subagent-tree:["run-1",[["subagent","child-1"]]]',
+              description: "Legacy child",
+              status: "completed",
+              cancellable: false,
+              events: [{ kind: "thinking", content: "Earlier child work" }],
             },
           },
-        ] as unknown as Message["events"],
-      },
-    ],
-  };
-}
-
-describe("loading", () => {
-  it("refuses a workspace file that still holds its messages, and leaves it as it is", () => {
-    const base = tmpBase();
-    const dir = path.join(base, ".agent-team", "cache", "workspaces");
-    fs.mkdirSync(dir, { recursive: true });
-    const file = path.join(dir, "ws-1.json");
-    const text = JSON.stringify(wsWithRaw());
-    fs.writeFileSync(file, text);
-    saveIndex(base, ["ws-1"]);
-    expect(() => loadAll(base)).toThrow("still holds its messages, from before history.db");
-    expect(fs.readFileSync(file, "utf-8")).toBe(text);
-  });
-
-  it("keeps any text as it was", () => {
-    const base = tmpBase();
-    const ws = wsWithRaw();
-    ws.messages![0].content = 'line one\nline "two"\n\n中文';
-    saveWorkspace(base, ws);
-    closeHistory(base);
-    expect(loadWorkspaceMessages(base, "ws-1")[0].content).toBe('line one\nline "two"\n\n中文');
-  });
-});
-
-describe("saving a history", () => {
-  const msg = (id: string, content: string): Message => ({
-    id,
-    kind: "user",
-    agentId: null,
-    content,
-    timestamp: 1,
-    status: "done",
-  });
-  const stored = (base: string) => {
-    closeHistory(base);
-    return historyOf(base)
-      .load("ws-1")
-      .map((m) => `${m.id}:${m.content}`);
-  };
-
-  it("writes what a failed save left out the next time", () => {
-    const base = tmpBase();
-    const messages = [msg("a", "one"), msg("b", "two")];
-    const ws = { ...wsWithRaw(), messages };
-    saveWorkspace(base, ws);
-    // A full disk: SQLite rolls the transaction back by itself.
-    const db = new DatabaseSync(historyFile(base));
-    const pages = (db.prepare("pragma page_count").get() as { page_count: number }).page_count;
-    db.close();
-    const history = historyOf(base) as unknown as { db: DatabaseSync };
-    history.db.exec(`pragma max_page_count = ${pages}`);
-    messages[0].content = "one, edited";
-    messages.push(msg("c", "x".repeat(200_000)));
-    expect(() => saveWorkspace(base, ws, new Set(["a"]))).toThrow(/full/);
-    history.db.exec("pragma max_page_count = 1073741823");
-    // Named again, as the server does after a failed save.
-    saveWorkspace(base, ws, new Set(["a"]));
-    expect(stored(base)).toEqual(["a:one, edited", "b:two", `c:${"x".repeat(200_000)}`]);
-  });
-
-  it("leaves the whole history in history.db itself when closed", () => {
-    const base = tmpBase();
-    saveWorkspace(base, { ...wsWithRaw(), messages: [msg("a", "one")] });
-    closeHistory(base);
-    const wal = `${historyFile(base)}-wal`;
-    expect(fs.existsSync(wal) ? fs.statSync(wal).size : 0).toBe(0);
-  });
-
-  it("writes the messages named as changed, the new ones, and drops the removed", () => {
-    const base = tmpBase();
-    const messages = [msg("a", "one"), msg("b", "two")];
-    const ws = { ...wsWithRaw(), messages };
-    expect(saveWorkspace(base, ws)).toBe(true);
-    messages[0].content = "one, edited";
-    messages[1].content = "two, edited";
-    messages.push(msg("c", "three"));
-    expect(saveWorkspace(base, ws, new Set(["b"]))).toBe(true);
-    expect(stored(base)).toEqual(["a:one", "b:two, edited", "c:three"]);
-    // Nothing named, nothing new: nothing written.
-    expect(saveWorkspace(base, ws, new Set())).toBe(false);
-    // Compared one by one, what was missed is written too.
-    expect(saveWorkspace(base, ws, "all")).toBe(true);
-    expect(saveWorkspace(base, ws, "all")).toBe(false);
-    messages.splice(1, 1);
-    messages.push(msg("d", "four"));
-    expect(saveWorkspace(base, ws, new Set())).toBe(true);
-    expect(stored(base)).toEqual(["a:one, edited", "c:three", "d:four"]);
-  });
-});
-
-describe("unloaded workspaces", () => {
-  it("keeps the on-disk history when a state without messages is saved", () => {
-    const base = tmpBase();
-    const ws = wsWithRaw();
-    saveWorkspace(base, ws);
-    saveIndex(base, ["ws-1"]);
-
-    saveWorkspace(base, { ...ws, messages: undefined, archivedAt: 42 });
-    const loaded = loadAll(base);
-    expect(loaded[0].archivedAt).toBe(42);
-    expect(loaded[0].messages).toBeUndefined();
-    expect(loadWorkspaceMessages(base, "ws-1")).toHaveLength(1);
-  });
-
-  it("deleting a workspace removes its files and log directory", () => {
-    const base = tmpBase();
-    saveWorkspace(base, wsWithRaw());
-    appendLog(base, "ws-1", { hello: 1 });
-    const logDir = path.join(base, ".agent-team", "logs", "ws-1");
-    expect(fs.existsSync(logDir)).toBe(true);
-    deleteWorkspaceState(base, "ws-1");
-    expect(fs.existsSync(logDir)).toBe(false);
-    expect(loadWorkspaceMessages(base, "ws-1")).toEqual([]);
-    expect(fs.readdirSync(path.join(base, ".agent-team", "cache", "workspaces"))).toEqual([]);
-    closeHistory(base);
-    expect(loadWorkspaceMessages(base, "ws-1")).toEqual([]);
-  });
-
-  it("saving an unloaded workspace never touches its history, even one it could not read", () => {
-    const base = tmpBase();
-    saveWorkspace(base, wsWithRaw());
-    setBody(base, "m1", '{"id":"m1","cont');
-    saveWorkspace(base, { ...wsWithRaw(), messages: undefined, archivedAt: 1 });
-    const db = new DatabaseSync(historyFile(base));
-    expect(db.prepare("select body from messages").get()).toEqual({ body: '{"id":"m1","cont' });
-    db.close();
-  });
-
-  it.skipIf(process.platform === "win32")("state files are private to the user", () => {
-    const base = tmpBase();
-    saveWorkspace(base, wsWithRaw());
-    const file = path.join(base, ".agent-team", "cache", "workspaces", "ws-1.json");
-    expect(fs.statSync(file).mode & 0o077).toBe(0);
-    for (const f of [historyFile(base), `${historyFile(base)}-wal`]) {
-      expect(fs.statSync(f).mode & 0o077).toBe(0);
-    }
-  });
-
-  it("an unreadable history is an error, not an empty one", () => {
-    const base = tmpBase();
-    saveWorkspace(base, wsWithRaw());
-    setBody(base, "m1", '{"id":"m1","cont');
-    expect(() => loadWorkspaceMessages(base, "ws-1")).toThrow();
-    expect(loadWorkspaceMessages(base, "ws-2")).toEqual([]);
-  });
-
-  it("loading scrubs account tokens older builds saved, and makes the file private", () => {
-    const base = tmpBase();
-    const dir = path.join(base, ".agent-team", "cache", "workspaces");
-    fs.mkdirSync(dir, { recursive: true });
-    const file = path.join(dir, "ws-1.json");
-    const ws = wsWithRaw();
-    ws.agents = [
-      {
-        id: "a",
-        name: "A",
-        model: "m",
-        avatar: "",
-        color: "",
-        isDefault: true,
-        session: {
-          sessionId: null,
-          config: { cwd: "/tmp" },
-          usage: {
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
-            turns: 0,
-            duration_ms: 0,
-          },
-        },
-      },
+        ],
+      }),
     ];
-    delete ws.messages;
-    Object.assign(ws.agents[0].session.config, { providerEnv: { ANTHROPIC_AUTH_TOKEN: "sk-old" } });
-    fs.writeFileSync(file, JSON.stringify(ws), { mode: 0o664 });
-    fs.chmodSync(file, 0o664);
-    saveIndex(base, ["ws-1"]);
-    loadAll(base);
-    expect(fs.readFileSync(file, "utf-8")).not.toContain("sk-old");
-    if (process.platform !== "win32") expect(fs.statSync(file).mode & 0o077).toBe(0);
-  });
+    saveWorkspace(base, { ...workspace(messages), agents: [{ ...agent, session }] });
+    saveIndex(base, [id]);
+    closeHistory(base);
+    const registry = new HostRegistry();
+    const host = new LocalHost("local", "Local");
+    registry.register(host);
+    const restored = Workspace.fromState(loadAll(base)[0], registry);
+    try {
+      const state = restored.getState();
+      const { config, ...identity } = state.agents[0].session;
+      expect(config.backend).toBe("pi");
+      expect(identity).toEqual({
+        usage: emptyUsage,
+        sessionId: mode === "invalid anchor" ? null : sessionId,
+        sessionFile: mode === "invalid anchor" ? null : sessionFile,
+        asyncTasks: [],
+      });
+      expect(state.messages).toEqual(messages);
+      saveWorkspace(base, state);
+      const [reloaded] = loadAll(base);
+      expect(reloaded.agents[0].session).toEqual(state.agents[0].session);
+      expect(reloaded.messages).toEqual(messages);
+    } finally {
+      await restored.dispose();
+      await host.close();
+    }
+  },
+);
+
+it("rolls back disk-full history writes and retries them on the next save", () => {
+  const messages = [userMessage("a", "one"), userMessage("b", "two")];
+  const state = workspace(messages);
+  saveWorkspace(base, state);
+  // Cap the real SQLite database rather than throwing from a mocked writer.
+  const { db } = historyOf(base) as unknown as { db: DatabaseSync };
+  const { page_count } = db.prepare("pragma page_count").get() as { page_count: number };
+  db.exec(`pragma max_page_count = ${page_count}`);
+  messages[0] = { ...messages[0], content: "one, edited" };
+  messages.push(userMessage("c", "x".repeat(200_000)));
+  expect(() => saveWorkspace(base, state, new Set(["a"]))).toThrow(/full/);
+  expect(loadWorkspaceMessages(base, id).map((m) => m.content)).toEqual(["one", "two"]);
+  db.exec("pragma max_page_count = 1073741823");
+  saveWorkspace(base, state, new Set(["a"]));
+  expect(stored()).toEqual(messages);
 });
 
-describe("stream log", () => {
-  it("keeps a thinking block's start and end markers, not its fragments", () => {
-    expect(isLoggedEvent({ kind: "thinking_delta", content: "" })).toBe(true);
-    expect(isLoggedEvent({ kind: "thinking_delta", content: "", durationMs: 900 })).toBe(true);
-    expect(isLoggedEvent({ kind: "thinking_delta", content: "Hm" })).toBe(false);
-    expect(isLoggedEvent({ kind: "thinking", content: "Hm" })).toBe(true);
-  });
+it("writes only named edits, always discovers new and removed rows, and skips unchanged saves", () => {
+  const a = userMessage("a", "one");
+  const b = userMessage("b", "two");
+  const c = userMessage("c", "three");
+  const messages = [a, b];
+  const state = workspace(messages);
+  expect(saveWorkspace(base, state)).toBe(true);
+  messages.splice(0, 2, { ...a, content: "edited a" }, { ...b, content: "edited b" }, c);
+  expect(saveWorkspace(base, state, new Set(["b"]))).toBe(true);
+  expect(stored()).toEqual([a, messages[1], c]);
+  expect(saveWorkspace(base, state, new Set())).toBe(false);
+  expect(saveWorkspace(base, state, "all")).toBe(true);
+  expect(saveWorkspace(base, state, "all")).toBe(false);
+  messages.splice(1, 1);
+  expect(saveWorkspace(base, state, new Set())).toBe(true);
+  expect(stored()).toEqual(messages);
 });
+
+it.each([false, true])(
+  "resaving an unloaded archive preserves history (corrupt: %s)",
+  (corrupt) => {
+    const state = workspace();
+    saveWorkspace(base, state);
+    saveIndex(base, [id]);
+    if (corrupt) corruptHistory();
+
+    saveWorkspace(base, { ...state, messages: undefined, archivedAt: 42 });
+    expect(loadAll(base)[0]).toMatchObject({ archivedAt: 42 });
+    expect(loadAll(base)[0].messages).toBeUndefined();
+    if (!corrupt) {
+      expect(stored()).toEqual(state.messages);
+    } else {
+      using db = new DatabaseSync(historyFile(base));
+      expect(db.prepare("select body from messages").get()).toEqual({ body: malformedBody });
+      expect(() => loadWorkspaceMessages(base, id)).toThrow();
+      expect(loadWorkspaceMessages(base, "missing")).toEqual([]);
+    }
+  },
+);
+
+it("checkpoints closed history, then deletes both durable rows and workspace files", () => {
+  const layout = yaatLayout(base);
+  const state = workspace();
+  saveWorkspace(base, state);
+  appendLog(base, id, { event: "sample" });
+  closeHistory(base);
+  const wal = `${historyFile(base)}-wal`;
+  expect(fs.existsSync(wal) ? fs.statSync(wal).size : 0).toBe(0);
+  expect(loadWorkspaceMessages(base, id)).toEqual(state.messages);
+  deleteWorkspaceState(base, id);
+  expect(fs.existsSync(layout.workspaceMetadataFile(id))).toBe(false);
+  expect(fs.existsSync(path.dirname(layout.workspaceLogFile(id)))).toBe(false);
+  expect(stored()).toEqual([]);
+});
+
+it.skipIf(process.platform === "win32")(
+  "keeps workspace state, log and SQLite files private",
+  () => {
+    const layout = yaatLayout(base);
+    saveWorkspace(base, workspace());
+    saveIndex(base, [id]);
+    appendLog(base, id, { event: "sample" });
+    const metadata = layout.workspaceMetadataFile(id);
+    const log = layout.workspaceLogFile(id);
+    for (const dir of [path.dirname(metadata), path.dirname(log)])
+      expect(fs.statSync(dir).mode & 0o777).toBe(0o700);
+    const history = historyFile(base);
+    for (const file of [
+      metadata,
+      layout.workspaceIndexFile,
+      log,
+      history,
+      `${history}-wal`,
+      `${history}-shm`,
+    ])
+      expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+  },
+);
+
+it.skipIf(process.platform === "win32")("never chmods an outside hard link on startup", () => {
+  const layout = yaatLayout(base);
+  const external = path.join(testDirectory("yaat-outside-"), "operator-note");
+  fs.writeFileSync(external, "keep", { mode: 0o644 });
+  fs.mkdirSync(layout.projectsDir);
+  fs.linkSync(external, path.join(layout.projectsDir, "note"));
+  const mode = fs.statSync(external).mode;
+  expect(() => initializePrivateStorage(layout)).toThrow("hard-linked");
+  expect(fs.statSync(external).mode).toBe(mode);
+});
+
+it("scrubs provider credentials persisted by older builds and tightens file permissions", () => {
+  const session = {
+    sessionId: null,
+    config: { cwd: base, providerEnv: { ANTHROPIC_AUTH_TOKEN: "sk-old" } },
+    usage: emptyUsage,
+  };
+  const file = writeLegacyMetadata({
+    ...workspace(),
+    agents: [{ ...agent, session }],
+    messages: undefined,
+  });
+  fs.chmodSync(file, 0o664);
+  expect(loadAll(base)[0].agents[0].session.config).not.toHaveProperty("providerEnv");
+  expect(fs.readFileSync(file, "utf8")).not.toContain("sk-old");
+  if (process.platform !== "win32") expect(fs.statSync(file).mode & 0o077).toBe(0);
+});
+
+it.each([
+  [{ kind: "thinking_delta", content: "" }, true],
+  [{ kind: "thinking_delta", content: "", durationMs: 900 }, true],
+  [{ kind: "thinking_delta", content: "fragment" }, false],
+  [{ kind: "thinking", content: "finished" }, true],
+] as const)(
+  "logs thinking boundaries and completed blocks, not fragments (%j)",
+  (event, logged) => {
+    expect(isLoggedEvent(event)).toBe(logged);
+  },
+);

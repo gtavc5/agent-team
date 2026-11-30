@@ -1,7 +1,13 @@
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as net from "node:net";
-import * as path from "node:path";
+import {
+  assertDeploySocketPath,
+  restrictSocket,
+  resolveInstanceDir,
+  yaatLayout,
+  ensurePrivateDir,
+} from "../storage/layout";
 import { performance } from "node:perf_hooks";
 
 export const DEPLOY_RETRY = "Deployment is sealing this server. Retry shortly.";
@@ -39,10 +45,9 @@ export class DeployControl {
     private readonly retire: (signal: AbortSignal) => Promise<void>,
     private readonly resumed: () => void,
     private readonly leaseMs = 20_000,
-    private readonly transaction = path.join(
-      target.installedRepoDir,
-      ".agent-team/releases/transaction.json",
-    ),
+    private readonly transaction = yaatLayout(
+      resolveInstanceDir(undefined, target.installedRepoDir),
+    ).releaseTransactionFile,
   ) {}
 
   get sealed(): boolean {
@@ -154,20 +159,14 @@ export class DeployControl {
 
   async listen(): Promise<void> {
     if (this.closed) return;
-    const dir = path.join(this.target.baseDir, "deploy-control");
-    try {
-      fs.mkdirSync(dir, { mode: 0o700 });
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-    }
-    const st = fs.lstatSync(dir);
-    if (!st.isDirectory() || st.uid !== process.getuid?.() || (st.mode & 0o777) !== 0o700)
-      throw new Error("Deploy control directory must be owner-only");
-    const socketFile = path.join(dir, "control.sock");
+    const { root, runDir: dir, deploySocketFile: socketFile } = yaatLayout(this.target.baseDir);
+    assertDeploySocketPath(socketFile);
+    ensurePrivateDir(dir, root);
     // A forced exit may leave the socket name; never unlink a live listener.
     const old = fs.lstatSync(socketFile, { throwIfNoEntry: false });
     if (old) {
-      if (!old.isSocket() || old.uid !== st.uid) throw new Error("Invalid deploy control socket");
+      if (!old.isSocket() || old.uid !== process.getuid?.())
+        throw new Error("Invalid deploy control socket");
       await new Promise<void>((resolve, reject) => {
         const probe = net.createConnection(socketFile);
         probe.setTimeout(1000, () => probe.destroy(new Error("Socket probe timed out")));
@@ -194,6 +193,7 @@ export class DeployControl {
         if (line.length > 8192) return client.destroy();
         if (!line.includes("\n")) return;
         client.pause();
+        const respond = (value: unknown) => client.end(JSON.stringify(value) + "\n");
         void Promise.resolve()
           .then(() => {
             const message: unknown = JSON.parse(line);
@@ -201,13 +201,8 @@ export class DeployControl {
               throw new Error("Invalid request");
             return this.request(message as Record<string, unknown>);
           })
-          .then(
-            (value) => client.end(JSON.stringify(value) + "\n"),
-            (err: unknown) =>
-              client.end(
-                JSON.stringify({ error: err instanceof Error ? err.message : "Invalid request" }) +
-                  "\n",
-              ),
+          .then(respond, (err: unknown) =>
+            respond({ error: err instanceof Error ? err.message : "Invalid request" }),
           );
       });
     });
@@ -217,7 +212,7 @@ export class DeployControl {
       server.listen(socketFile, () => {
         this.socketFile = socketFile;
         try {
-          fs.chmodSync(socketFile, 0o600);
+          restrictSocket(socketFile);
         } catch (error) {
           server.close();
           reject(error instanceof Error ? error : new Error(String(error)));

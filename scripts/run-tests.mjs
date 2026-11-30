@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { availableParallelism } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { formatTestLocFailure, measureTestLoc } from "./test-loc-ratio.mjs";
 import { entryHint, rerunCommand, useNativeReporter } from "./test-reporter.mjs";
 
 const [workspace, tier, ...args] = process.argv.slice(2);
@@ -30,6 +31,11 @@ async function runRoot() {
   const parallel = async (...runs) => (await Promise.all(runs)).find(Boolean) ?? 0;
   const workers = Math.max(1, Math.min(4, Math.ceil(availableParallelism() / 3)));
   const workerFlag = `--maxWorkers=${workers}`;
+  const tooling = () =>
+    runAsync(
+      ["--test", "scripts/capture-tooling.test.ts", "scripts/test-loc-ratio.test.mjs"],
+      repo,
+    );
   const browser = () => workspaceRun("webview", "browser", ["--from-suite", workerFlag]);
   const browserE2e = (files) =>
     workspaceRun("service", "e2e", [
@@ -40,8 +46,17 @@ async function runRoot() {
     ]);
   switch (tier) {
     case "unit":
-      return (await workspaceRun("service", tier, args)) || workspaceRun("webview", tier, args);
+      return (
+        (await workspaceRun("service", tier, args)) ||
+        (await workspaceRun("webview", tier, args)) ||
+        (args.length ? 0 : tooling())
+      );
     case "fast": {
+      const failure = formatTestLocFailure(measureTestLoc(repo));
+      if (failure) {
+        console.error(failure);
+        return 1;
+      }
       // Preserve CLI behavior (including native reporter stdout) for explicit arguments.
       if (args.length)
         return (await workspaceRun("service", tier, args)) || workspaceRun("webview", tier, args);
@@ -65,6 +80,7 @@ async function runRoot() {
         browserE2e([
           "demo-browser.test.ts",
           "journey-markdown-images.test.ts",
+          "journey-mermaid.test.ts",
           "journey-pilot-subagent.test.ts",
         ]);
       return timed("slow", () =>
@@ -82,6 +98,7 @@ async function runRoot() {
           ]),
           browser(),
           stabilityE2e(),
+          tooling(),
         ),
       );
     }
@@ -89,17 +106,47 @@ async function runRoot() {
       const npm = process.env.npm_execpath;
       if (!npm || args.length) throw new Error("Use npm run test:ci without filters.");
       return timed("ci", async () => {
+        // Overlap Playwright's slow Windows Server Media Foundation install with
+        // build and unit suites that do not launch Chromium.
+        const chromiumReady =
+          process.env.YAAT_CI_INSTALL_CHROMIUM === "1"
+            ? (() => {
+                const require = createRequire(join(repo, "package.json"));
+                const cli = join(dirname(require.resolve("playwright/package.json")), "cli.js");
+                return timed("playwright-install", () =>
+                  runAsync([cli, "install", "--with-deps", "chromium"], repo),
+                );
+              })()
+            : Promise.resolve(0);
         const build = await runAsync([npm, "run", "build"], repo);
-        if (build) return build;
+        if (build) {
+          await chromiumReady;
+          return build;
+        }
+        const windows = process.platform === "win32";
+        const tags = windows ? "!shutdown-stress and !offline-migration" : "!shutdown-stress";
         const units = parallel(
-          workspaceRun("service", "unit", [workerFlag, "--tagsFilter=!shutdown-stress"]),
+          workspaceRun("service", "unit", [workerFlag, `--tagsFilter=${tags}`]),
           workspaceRun("webview", "unit", [workerFlag]),
         );
         const browserReliability = async () =>
+          (await chromiumReady) ||
           (await browser()) ||
+          // On a warm Windows runner Chromium is ready before the units finish.
+          // Let those release their workers before the full-stack browser journeys.
+          (windows && (await units)) ||
           (await browserE2e(["demo-browser.test.ts", "journey-", "telemetry-browser.test.ts"]));
-        const common = await parallel(units, browserReliability());
-        if (common || process.platform !== "linux") return common;
+        const common = await parallel(units, browserReliability(), tooling());
+        if (common) return common;
+        // The Windows migrator must refuse ANY running YAAT process; the host is now idle.
+        if (windows)
+          return workspaceRun("service", "unit", [
+            "--maxWorkers=1",
+            "--tagsFilter=offline-migration",
+            "pi-session.test.ts",
+            "web-push.test.ts",
+          ]);
+        if (process.platform !== "linux") return 0;
         // Pi takes a host-level port baseline. Run it after all other test listeners close.
         return workspaceRun("service", "e2e", [
           "--from-suite",
@@ -125,9 +172,13 @@ async function runWorkspace(workspace, tier, input, cwd = process.cwd()) {
   const fromSuite = args[0] === "--from-suite";
   if (fromSuite) args.shift();
   const flags = [...(config ? ["--config", config] : []), ...args];
-  if (flags.some((arg) => ["-h", "--help", "-v", "--version"].includes(arg))) {
+  const delimiter = flags.indexOf("--");
+  const cliFlags = flags.slice(0, delimiter < 0 ? undefined : delimiter);
+  if (cliFlags.some((arg) => arg === "-h" || arg === "--help"))
     return runAsync([cli, "run", ...flags], cwd);
-  }
+  // Vitest 5 handles --version only on the root command, not `vitest run`.
+  if (cliFlags.some((arg) => arg === "-v" || arg === "--version"))
+    return runAsync([cli, "--version"], cwd);
   const { filter, options } = args.length
     ? (await import(pathToFileURL(require.resolve("vitest/node")).href)).parseCLI([
         "vitest",
@@ -138,13 +189,10 @@ async function runWorkspace(workspace, tier, input, cwd = process.cwd()) {
   const hint = entryHint(tier, filter, options, process.env, fromSuite);
   // Keep machine-readable native stdout intact.
   if (hint) (options.reporter ? console.error : console.log)(hint);
-  const delimiter = flags.indexOf("--");
   const insert = (extra) => flags.splice(delimiter < 0 ? flags.length : delimiter, 0, ...extra);
   if (
     useNativeReporter(options, process.env) ||
-    options.watch ||
-    options.ui ||
-    options.standalone
+    ["watch", "ui", "standalone"].some((option) => options[option])
   ) {
     if (!options.reporter && process.env.VERBOSE === "1") insert(["--reporter=verbose"]);
     return runAsync([cli, "run", ...flags], cwd);

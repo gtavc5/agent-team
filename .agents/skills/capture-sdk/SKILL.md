@@ -27,7 +27,7 @@ One fixture = three files in `service/tests/snap/<backend>/`:
 
 ```bash
 npm run capture -- codex commands                              # writes service/tests/snap/codex/commands.jsonl
-npm run summarize -- service/tests/snap/codex/commands.jsonl   # one line per entry
+npm run summarize -- service/tests/snap/codex/commands.jsonl   # folds consecutive Codex deltas
 ```
 
 - Steps: `send`, `wait`, `end`, `abort`, `interrupt`, `compact` (`thread/compact/start`), and `requeued` (a steered message the stopped turn never read). A `send` while a turn runs is `turn/steer`; `end` stops the app-server and the next step resumes the thread in a new one. `tools` declares client-defined tools (`dynamicTools`) answered with each one's `reply`.
@@ -36,7 +36,7 @@ npm run summarize -- service/tests/snap/codex/commands.jsonl   # one line per en
 
 ## Record & Extract: Pi
 
-See `service/tests/snap/PI-CAPTURE.md` for full details and anonymization rules.
+See [Pi recordings](../../../service/tests/snap/PI-CAPTURE.md) for provenance and anonymization rules.
 
 ```bash
 # Live account-backed Pi RPC capture (spends quota; per-user lock + cooldown):
@@ -46,16 +46,18 @@ npm run capture -- pi tools-bash-edit
 
 # Offline deterministic E2E RPC tap (no online account quota):
 npm run capture -- pi scenario
+npm run capture -- pi scenario-widgets
 
 # Offline retry/compaction fault recordings under real Pi CLI:
 npm run capture -- pi compaction-and-retry
 npm run capture -- pi retry-failed
 
 # Passive anonymized get_messages excerpt from an existing Pi v3 session transcript:
-npm run --silent capture -- pi extract ~/.yaat/pi-sessions/<ws>/<file>.jsonl <1-based-line>
+npm run --silent capture -- pi extract ~/.yaat/logs/pi-sessions/<ws>/<file>.jsonl <1-based-line>
+npm run summarize -- service/tests/snap/pi/basic-turn.jsonl   # Pi RPC commands and events
 ```
 
-- **Do not reconstruct RPC deltas** from `~/.yaat/.agent-team/logs/*/stream.jsonl` (Workspace projections) or Pi v3 transcripts (final messages only). Use live `pi --mode rpc`, offline `pi scenario`, or `pi extract` (which restores the redacted entry inside a credential-free offline Pi to serialize its true `get_messages` RPC shape).
+- **Do not reconstruct RPC deltas** from `~/.yaat/logs/workspaces/*/stream.jsonl` (Workspace projections) or Pi v3 transcripts (final messages only). Use live `pi --mode rpc`, offline `pi scenario`, or `pi extract` (which restores the redacted entry inside a credential-free offline Pi to serialize its true `get_messages` RPC shape).
 - Inspect every changed `.jsonl` (including object keys) before committing; run `snap.test.ts`, `broadcast.test.ts`, and `sentinel.test.ts`.
 
 ## Workflow for a stream bug

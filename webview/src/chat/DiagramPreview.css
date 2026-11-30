@@ -1,44 +1,44 @@
-.code-block > pre[hidden] {
+.code-block--diagram {
+  position: relative;
+  --diagram-action-width: 27px;
+  --diagram-action-gap: 4px;
+  --diagram-action-inset: 6px;
+  --diagram-status-end: calc(
+    2 * var(--diagram-action-width) + 2 * var(--diagram-action-gap) + var(--diagram-action-inset)
+  );
+}
+
+.code-block--diagram > pre[hidden] {
   display: none;
 }
 
 .code-block .code-block-actions {
-  float: right;
-  position: sticky;
-  top: 0;
-  z-index: 1;
   display: flex;
   align-items: center;
-  gap: 4px;
-  margin: 6px 6px -100% -100%;
+  gap: var(--diagram-action-gap);
 }
 
 .code-block .code-block-actions .copy-btn {
-  float: none;
   position: static;
   flex: none;
+  width: var(--diagram-action-width);
   margin: 0;
 }
 
-.code-block .code-block-actions .diagram-toggle {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 27px;
-  height: 22px;
-  padding: 1px 4px;
-  vertical-align: top;
-}
-
-.diagram-toggle .icon {
-  display: block;
-  width: 14px;
-  height: 14px;
+@media (hover: none) {
+  .code-block.code-block--diagram {
+    --diagram-action-width: 28px;
+    /* Leave room for both enlarged touch targets. */
+    --diagram-action-gap: 10px;
+    --code-copy-end: calc(var(--diagram-status-end) + 1px);
+  }
+  .code-block .code-block-actions .copy-btn {
+    position: relative;
+  }
 }
 
 .diagram-preview {
   max-width: 100%;
-  margin: 8px 0;
   padding: 10px 12px;
   overflow: auto;
   border: 1px solid var(--border);
@@ -53,6 +53,13 @@
   max-width: none;
   height: auto;
   margin: 0 auto;
+}
+
+.diagram-reservation::before {
+  content: "";
+  display: block;
+  inline-size: var(--diagram-width);
+  block-size: var(--diagram-height);
 }
 
 .diagram-preview--mermaid text {
@@ -73,32 +80,31 @@
   fill: transparent;
 }
 
-.diagram-preview-status,
+.diagram-preview-status {
+  /* Neither source nor the sticky actions should move while rendering. */
+  position: absolute;
+  top: var(--diagram-action-inset);
+  right: var(--diagram-status-end);
+  z-index: 1;
+  max-width: calc(100% - var(--diagram-status-end) - var(--diagram-action-inset));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+  color: var(--text-muted);
+  font-size: var(--fs-meta);
+  line-height: 16px;
+}
+
+.diagram-preview-status:not(:empty) {
+  padding: 3px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+}
+
 .diagram-preview-error {
-  display: block;
-  clear: both;
   margin: 4px 0;
   font-size: var(--fs-meta);
-}
-
-.diagram-preview-status {
-  color: var(--text-muted);
-}
-
-.diagram-preview-error {
   color: var(--error);
   overflow-wrap: anywhere;
-}
-
-@media (hover: none) {
-  .code-block .code-block-actions .diagram-toggle {
-    width: 36px;
-    height: 32px;
-    padding: 4px;
-  }
-
-  .diagram-toggle .icon {
-    width: 16px;
-    height: 16px;
-  }
 }

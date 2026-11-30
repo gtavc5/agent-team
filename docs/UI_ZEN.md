@@ -29,5 +29,5 @@
 ## Engineering Loop
 
 - **Task scoping (only when visible UI/interaction changes):** state the host surface (where it is triggered, where it is read, and which existing primitive it reuses). Skip for pure backend/protocol tasks.
-- **Static & geometry guards:** protect vocabulary tokens, primitives, contrast, and spacing symmetry without brittle blanket regexes, and state explicitly whether a geometry test measures element boxes or visible marks/sections (`webview/tests/ui-vocabulary.test.ts`, `webview/tests/browser/theme-contrast.browser.test.ts`, `webview/tests/browser/border-symmetry.browser.test.tsx`).
+- **Static & geometry guards:** protect vocabulary tokens, primitives, contrast, and spacing symmetry without brittle blanket regexes, and state explicitly whether a geometry test measures element boxes or visible marks/sections (`webview/tests/ui-vocabulary.test.ts`, `webview/tests/browser/visual-contract.browser.test.tsx`).
 - **Review & visual check:** review `webview/` UI diffs against `docs/UI_ZEN.md` and verify rendered light/dark desktop/mobile output. Litmus test: _"paginating subagent output bounds data fetching; it never relocates where the user reads."_

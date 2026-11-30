@@ -86,25 +86,24 @@ async function baseOf(top: string, prBase?: string | null): Promise<string | nul
 }
 
 // `git diff --name-status -z`: a status, then one path, two for a rename.
-function parseNameStatus(out: string): ChangedFile[] {
+function parseNameStatus(out: string, stats: ReturnType<typeof parseNumstat>): ChangedFile[] {
   const parts = out.split("\0");
   const files: ChangedFile[] = [];
   for (let i = 0; i < parts.length - 1;) {
     const code = parts[i++];
-    if (code.startsWith("R") || code.startsWith("C")) {
-      const oldPath = parts[i++];
-      const p = parts[i++];
-      files.push({
-        path: p,
-        ...(code.startsWith("R") && { oldPath }),
-        status: code.startsWith("R") ? "renamed" : "added",
-        added: 0,
-        removed: 0,
-      });
-    } else {
-      const status: ChangeStatus = code === "A" ? "added" : code === "D" ? "deleted" : "modified";
-      files.push({ path: parts[i++], status, added: 0, removed: 0 });
-    }
+    let status: ChangeStatus = "modified";
+    let oldPath: string | undefined;
+    if (code.startsWith("R")) {
+      status = "renamed";
+      oldPath = parts[i++];
+    } else if (code.startsWith("C")) {
+      status = "added";
+      i++;
+    } else if (code === "A") status = "added";
+    else if (code === "D") status = "deleted";
+    const p = parts[i++];
+    const counts = stats.get(p) ?? { added: null, removed: null };
+    files.push({ path: p, ...(status === "renamed" && { oldPath }), status, ...counts });
   }
   return files;
 }
@@ -152,11 +151,7 @@ export async function changes(dir: string, prBase?: string | null): Promise<Chan
     git(top, ["diff", "--numstat", "-z", "-M", against]),
     git(top, ["ls-files", "--others", "--exclude-standard", "-z"]),
   ]);
-  const stats = parseNumstat(nums ?? "");
-  const files = parseNameStatus(names ?? "").map((f) => ({
-    ...f,
-    ...(stats.get(f.path) ?? { added: null, removed: null }),
-  }));
+  const files = parseNameStatus(names ?? "", parseNumstat(nums ?? ""));
   for (const p of (others ?? "").split("\0").filter(Boolean)) {
     files.push({ path: p, status: "untracked", added: lineCount(path.join(top, p)), removed: 0 });
   }
@@ -207,7 +202,7 @@ export async function fileDiff(
   const diff = at < 0 ? "" : out.slice(at);
   return {
     path: p,
-    diff: diff.length > MAX_DIFF ? diff.slice(0, MAX_DIFF) : diff,
+    diff: diff.slice(0, MAX_DIFF),
     binary,
     truncated: diff.length > MAX_DIFF,
   };

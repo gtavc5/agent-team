@@ -1,22 +1,15 @@
-// Fills a dev instance's base dir (its AGENT_TEAM_BASE_DIR) with a demo to
-// try the UI on: a clone of this repository with worktrees, a project with
-// its lead and worker sessions (history with tools, cards, delivered messages
-// and file references), an objectives board with dependencies, and an
-// archived workspace from before projects (the lead's history). No session
-// is started: the
-// agents are idle until someone writes to them, and then they work in the
-// clone, which has no remote.
-//
-//   npm run demo -- .agent-team/dev-9801
-import { execFileSync } from "child_process";
-import * as fs from "fs";
-import * as path from "path";
-import { seedFileLinks } from "./demo-file-links";
+// Seed a dev instance with a remote-free Git clone, worktrees, transcripts and a board.
+// No sessions start. Usage: npm run demo -- .yaat/dev-9801
+import { randomUUID } from "node:crypto";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import { ProjectStore } from "../service/src/project/store";
 import { ObjectiveStore, type Objective } from "../service/src/project/objectives";
-import { IssueStore } from "../service/src/project/issues";
+import { IssueStore, type Issue, type IssueModule } from "../service/src/project/issues";
 import { writeNote } from "../service/src/project/notes";
-import { closeHistory, saveIndex, saveWorkspace } from "../service/src/workspace/state";
+import { assertCurrentLayout, yaatLayout, ensurePrivateDir } from "../service/src/storage/layout";
+import { saveIndex } from "../service/src/workspace/state";
 import { LEAD_MODEL } from "../service/src/project/manager";
 import { backendForModel, defaultEffortForModel } from "../service/src/config/presets";
 import type {
@@ -27,24 +20,27 @@ import type {
 } from "../service/src/workspace/workspace";
 import type { StreamEvent } from "../service/src/session/types";
 
-function findRepoRoot(): string {
-  const start = typeof __dirname === "string" ? __dirname : process.cwd();
-  let dir = path.resolve(start);
-  for (;;) {
-    if (
-      fs.existsSync(path.join(dir, "package.json")) &&
-      fs.existsSync(path.join(dir, "service")) &&
-      fs.existsSync(path.join(dir, "webview"))
-    ) {
-      return dir;
-    }
-    const parent = path.dirname(dir);
-    if (parent === dir) return path.resolve(process.cwd());
-    dir = parent;
-  }
-}
+import { isScriptMain, REPO_ROOT as ROOT } from "./script-paths.mjs";
+import { seedCommit, seedGit as git, seedWorkspaces } from "./seed-corpus";
 
-const ROOT = findRepoRoot();
+// Use actual scratch paths for both Markdown cases: a native absolute path
+// with a line suffix, and a file URL with a line range.
+function seedFileLinks(demo: string) {
+  const root = path.join(demo, "_reports");
+  fs.mkdirSync(root);
+  const links = [
+    { label: "Parser trace", file: path.join(root, "解析 trace.txt"), line: 42, end: 42 },
+    { label: "Resolver report", file: path.join(root, "解析 report.txt"), line: 12, end: 20 },
+  ];
+  for (const { file, line } of links) {
+    const lines = Array.from({ length: 90 }, (_, i) => `frame ${i + 1}`);
+    lines[line - 1] = randomUUID();
+    fs.writeFileSync(file, lines.join("\n"));
+  }
+  const drivePath = links[0].file.replaceAll("\\", "\\\\");
+  const markdown = `[${links[0].label}](<${drivePath}:42>) · [${links[1].label}](${pathToFileURL(links[1].file).href}#L12-L20)`;
+  return { markdown, links };
+}
 
 export interface SeedDemoOptions {
   quiet?: boolean;
@@ -75,84 +71,86 @@ export interface SeedDemoResult {
 }
 
 export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDemoResult {
-  const base = path.resolve(baseDir);
-  const inRepo = path.relative(ROOT, base);
+  const {
+    root: base,
+    configFile,
+    projectsDir,
+    cacheDir,
+    stateDir,
+    logsDir,
+    runDir,
+  } = yaatLayout(baseDir);
   if (path.basename(base) === ".agent-team") {
-    throw new Error(`${base} is a data dir; pass the dir that holds it (AGENT_TEAM_BASE_DIR)`);
+    throw new Error(`${base} is a legacy data directory; seed a new instance instead`);
   }
-  // The production data lives in the repository root; a clone elsewhere in
-  // the working tree would show up as untracked files.
+  const inRepo = path.relative(ROOT, base);
   if (
-    !inRepo.startsWith("..") &&
+    inRepo !== ".." &&
+    !inRepo.startsWith(`..${path.sep}`) &&
     !path.isAbsolute(inRepo) &&
-    !inRepo.startsWith(`.agent-team${path.sep}`)
+    !inRepo.startsWith(`.yaat${path.sep}`)
   ) {
-    throw new Error(`${base} is in the repository; use a dir under .agent-team/ or outside it`);
+    throw new Error(`${base} is in the repository; use a dir under .yaat/ or outside it`);
   }
-  for (const taken of [".agent-team", "demo"]) {
-    if (fs.existsSync(path.join(base, taken))) {
-      throw new Error(`${base} already has ${taken}/; seed an empty dir`);
+  assertCurrentLayout(base);
+  const config = fs.lstatSync(configFile, { throwIfNoEntry: false });
+  if (config && !config.isFile()) throw new Error(`${configFile} must be a regular file`);
+  const demo = path.join(base, "demo");
+  const seedDirs = [demo, projectsDir, cacheDir];
+  for (const taken of [...seedDirs, stateDir, logsDir, runDir]) {
+    if (fs.lstatSync(taken, { throwIfNoEntry: false })) {
+      throw new Error(`${taken} already exists; seed an empty instance dir`);
     }
   }
 
-  const demo = path.join(base, "demo");
   const repo = path.join(demo, "agent-team");
   const tree = (name: string) => path.join(demo, "agent-team-wt", name);
-  const git = (...args: string[]) => execFileSync("git", args, { stdio: "pipe" });
   const commit = (dir: string, file: string, text: string, message: string) => {
     fs.writeFileSync(path.join(dir, file), text);
-    git("-C", dir, "add", file);
-    git(
-      "-C",
-      dir,
-      "-c",
-      "user.name=demo",
-      "-c",
-      "user.email=demo@localhost",
-      "commit",
-      "-qm",
-      message,
-    );
+    seedCommit(dir, "demo", "demo@localhost", file, message);
   };
 
   let result: SeedDemoResult;
   try {
     result = populate();
   } catch (e) {
-    // Both were checked to be new: a failed run leaves nothing behind.
-    fs.rmSync(demo, { recursive: true, force: true });
-    fs.rmSync(path.join(base, ".agent-team"), { recursive: true, force: true });
+    // These were checked to be new: leave no partial seed behind.
+    for (const dir of seedDirs) fs.rmSync(dir, { recursive: true, force: true });
     throw e;
   }
 
-  const configPath = path.join(base, "config.toml");
-  if (options.writeConfig && !fs.existsSync(configPath)) {
+  if (options.writeConfig && !config) {
     fs.writeFileSync(
-      configPath,
-      [
-        "[user]",
-        'name = "Demo"',
-        'avatar = "D"',
-        "",
-        "[workspace]",
-        "archive_after_days = 14",
-        "",
-        "[hosts.local]",
-        'label = "Local"',
-        'type = "local"',
-        "",
-      ].join("\n"),
+      configFile,
+      `[user]
+name = "Demo"
+avatar = "D"
+
+[workspace]
+archive_after_days = 14
+
+[hosts.local]
+label = "Local"
+type = "local"
+`,
+      { mode: 0o600, flag: "wx" },
     );
-  } else if (!options.quiet && !fs.existsSync(configPath)) {
-    console.log(`note: the server needs ${configPath} (see config.example.toml)`);
+  } else if (!options.quiet && !config) {
+    console.log(`note: the server needs ${configFile} (see config.example.toml)`);
   }
   return result;
 
   function populate(): SeedDemoResult {
-    fs.mkdirSync(demo, { recursive: true });
+    ensurePrivateDir(demo, base);
     git("clone", "--quiet", "--no-hardlinks", ROOT, repo);
     // Agents here must not push to the real repository.
     git("-C", repo, "remote", "remove", "origin");
+    // Only the remote-free Demo clone has these four intentional root fixtures.
+    fs.appendFileSync(
+      path.join(repo, ".gitignore"),
+      "\n!/WAKE-TIME.md\n!/FILE-ROUTES.md\n!/NOTES.md\n!/fresh.txt\n",
+    );
+    seedCommit(repo, "demo", "demo@localhost", ".gitignore", "Allow Demo journey fixtures");
     let baseBranch = git("-C", repo, "rev-parse", "--abbrev-ref", "HEAD").toString("utf-8").trim();
     if (!baseBranch || baseBranch === "HEAD") {
       baseBranch = "demo-base";
@@ -222,13 +220,14 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
       },
     });
 
+    const message = (
+      kind: Message["kind"],
+      min: number,
+      content: string,
+      agentId: string | null = null,
+    ): Message => ({ id: id("msg"), kind, agentId, content, timestamp: ago(min), status: "done" });
     const user = (min: number, content: string, from?: MessageOrigin): Message => ({
-      id: id("msg"),
-      kind: "user",
-      agentId: null,
-      content,
-      timestamp: ago(min),
-      status: "done",
+      ...message("user", min, content),
       ...(from && { from }),
     });
     const reply = (
@@ -238,74 +237,59 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
       events: StreamEvent[],
       tokens: number,
     ): Message => ({
-      id: id("msg"),
-      kind: "agent",
-      agentId: a.id,
-      content,
-      timestamp: ago(min),
-      status: "done",
+      ...message("agent", min, content, a.id),
       events,
       ...(effort && { effort }),
       context: { tokens, window: 1_000_000 },
     });
-    const joined = (min: number, a: AgentState): Message => ({
-      id: id("msg"),
-      kind: "system",
-      agentId: null,
-      content: `${a.avatar} **${a.name}** joined the team`,
-      timestamp: ago(min),
-      status: "done",
-    });
-    // A panel tool with no summary of its own shows its input.
-    const report = (name: "report_progress" | "finish_task", text: string, step: number) => ({
-      ...panelTool(name, {}, "Delivered to the lead.", step),
-      content: `**${name}**\n\n> ${text}`,
-    });
-    const panelTool = (name: string, input: object, result: string, step: number): StreamEvent => ({
-      kind: "tool_use",
-      content: `**${name}**\n\`\`\`json\n${JSON.stringify(input, null, 2)}\n\`\`\``,
-      toolName: `mcp__panel__${name}`,
-      toolUseId: `toolu_demo${++tool}`,
-      toolResult: result,
-      step,
-      contentOffset: 0,
-    });
-
+    const joined = (min: number, a: AgentState) =>
+      message("system", min, `${a.avatar} **${a.name}** joined the team`);
     let tool = 0;
-    const read = (file: string, result: string, step: number, at = 0): StreamEvent => ({
+    const toolCall = (
+      toolName: string,
+      content: string,
+      toolResult: string,
+      step: number,
+      contentOffset = 0,
+    ): StreamEvent => ({
       kind: "tool_use",
-      content: `**Read** \`${file}\``,
-      toolName: "Read",
+      content,
+      toolName,
       toolUseId: `toolu_demo${++tool}`,
-      toolResult: result,
+      toolResult,
       step,
-      contentOffset: at,
+      contentOffset,
     });
-    const bash = (command: string, result: string, step: number, at = 0): StreamEvent => ({
-      kind: "tool_use",
-      content: `**Bash**\n\`\`\`bash\n${command}\n\`\`\``,
-      toolName: "Bash",
-      toolUseId: `toolu_demo${++tool}`,
-      toolResult: result,
-      step,
-      contentOffset: at,
-    });
-    const edit = (file: string, from: string, to: string, step: number, at = 0): StreamEvent => ({
-      kind: "tool_use",
-      content: `**Edit** \`${file}\`\n\`\`\`diff\n${from
-        .split("\n")
-        .map((l) => `- ${l}`)
-        .join("\n")}\n${to
-        .split("\n")
-        .map((l) => `+ ${l}`)
-        .join("\n")}\n\`\`\``,
-      toolName: "Edit",
-      toolInput: { tool: "Edit", file_path: file, old_string: from, new_string: to },
-      toolUseId: `toolu_demo${++tool}`,
-      toolResult: `The file ${file} has been updated.`,
-      step,
-      contentOffset: at,
-    });
+    const panelTool = (name: string, input: object, result: string, step: number) =>
+      toolCall(
+        `mcp__panel__${name}`,
+        `**${name}**\n\`\`\`json\n${JSON.stringify(input, null, 2)}\n\`\`\``,
+        result,
+        step,
+      );
+    const report = (name: "report_progress" | "finish_task", text: string, step: number) =>
+      toolCall(`mcp__panel__${name}`, `**${name}**\n\n> ${text}`, "Delivered to the lead.", step);
+    const read = (file: string, result: string, step: number) =>
+      toolCall("Read", `**Read** \`${file}\``, result, step);
+    const bash = (command: string, result: string, step: number) =>
+      toolCall("Bash", `**Bash**\n\`\`\`bash\n${command}\n\`\`\``, result, step);
+    const edit = (file: string, from: string, to: string, step: number, at = 0): StreamEvent => {
+      const lines = (src: string, sign: string) =>
+        src
+          .split("\n")
+          .map((line) => `${sign} ${line}`)
+          .join("\n");
+      return {
+        ...toolCall(
+          "Edit",
+          `**Edit** \`${file}\`\n\`\`\`diff\n${lines(from, "-")}\n${lines(to, "+")}\n\`\`\``,
+          `The file ${file} has been updated.`,
+          step,
+          at,
+        ),
+        toolInput: { tool: "Edit", file_path: file, old_string: from, new_string: to },
+      };
+    };
     const thinking = (content: string, step: number, at = 0): StreamEvent => ({
       kind: "thinking",
       content,
@@ -376,23 +360,45 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
       ...(role && { projectLink: { projectId: project.id, role } }),
     });
 
+    const worker = (
+      name: string,
+      worktree: string,
+      who: string,
+      color: string,
+      created: number,
+    ) => {
+      const cwd = tree(worktree);
+      const identity = agent(who, `avatars/${who}.jpg`, color, cwd);
+      return [session(name, cwd, identity, "worker", created), identity] as const;
+    };
     const leadAgent = agent("Lead", "avatars/Laffey.jpg", "#D8A0D8", repo);
     const lead = session("agent-team · lead", repo, leadAgent, "lead", 300);
-    const mobileAgent = agent("Perseus", "avatars/Perseus.jpg", "#C0C0C0", tree("mobile-panels"));
-    const mobile = session("mobile panels", tree("mobile-panels"), mobileAgent, "worker", 90);
-    const wakeAgent = agent("Allen", "avatars/Allen.jpg", "#8AB4F8", tree("wake-time"));
-    const wake = session("wake-up time", tree("wake-time"), wakeAgent, "worker", 70);
-    const routesAgent = agent(
-      "Shorekeeper",
-      "avatars/Shorekeeper.jpg",
-      "#7DD3FC",
-      tree("file-routes"),
+    const [mobile, mobileAgent] = worker(
+      "mobile panels",
+      "mobile-panels",
+      "Perseus",
+      "#C0C0C0",
+      90,
     );
-    const routes = session("file routes", tree("file-routes"), routesAgent, "worker", 200);
+    const [wake, wakeAgent] = worker("wake-up time", "wake-time", "Allen", "#8AB4F8", 70);
+    const [routes, routesAgent] = worker(
+      "file routes",
+      "file-routes",
+      "Shorekeeper",
+      "#7DD3FC",
+      200,
+    );
     routes.archivedAt = ago(120);
     project.lead = { hostId: lead.hostId, workspaceId: lead.id };
     store.save(project);
 
+    const startSession = (ws: WorkspaceState, prompt: string, step: number) =>
+      toolCall(
+        "mcp__panel__start_session",
+        `**start_session** ${ws.name} in \`${ws.cwd}\`\n\n> ${prompt}`,
+        `Started session ${ws.id} ("${ws.name}") in ${ws.cwd} on ${model}.`,
+        step,
+      );
     lead.messages = [
       joined(300, leadAgent),
       user(
@@ -419,24 +425,8 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
             "Find where the wake-up time is computed",
             "service/src/session/codex.ts noteSchedule: at = now + delaySeconds; the CLI's result says the real delay.",
           ),
-          {
-            kind: "tool_use",
-            content: `**start_session** mobile panels in \`${tree("mobile-panels")}\`\n\n> Sheet header and Files toolbar: 44px touch targets.`,
-            toolName: "mcp__panel__start_session",
-            toolUseId: `toolu_demo${++tool}`,
-            toolResult: `Started session ${mobile.id} ("mobile panels") in ${tree("mobile-panels")} on ${model}.`,
-            step: 4,
-            contentOffset: 0,
-          },
-          {
-            kind: "tool_use",
-            content: `**start_session** wake-up time in \`${tree("wake-time")}\`\n\n> Take the wake-up time from the CLI's result.`,
-            toolName: "mcp__panel__start_session",
-            toolUseId: `toolu_demo${++tool}`,
-            toolResult: `Started session ${wake.id} ("wake-up time") in ${tree("wake-time")} on ${model}.`,
-            step: 5,
-            contentOffset: 0,
-          },
+          startSession(mobile, "Sheet header and Files toolbar: 44px touch targets.", 4),
+          startSession(wake, "Take the wake-up time from the CLI's result.", 5),
         ],
         48_300,
       ),
@@ -504,6 +494,22 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
           "",
           "```bash",
           "npx vitest run tests/agents-panel.test.tsx tests/files-panel.test.tsx",
+          "```",
+          "",
+          "手机上从文件列表进入预览，再用 **Ask Lines** 把选中的行带回聊天：",
+          "",
+          "```mermaid",
+          "flowchart TD",
+          "  Files --> Preview --> Chat",
+          "```",
+          "",
+          "两个面板共用同一套 sheet 外壳：",
+          "",
+          "```dot",
+          "digraph panels {",
+          "  node [shape=box];",
+          "  SidePanel -> { Files Agents };",
+          "}",
           "```",
         ].join("\n"),
         [
@@ -587,8 +593,7 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
     ];
 
     // A session the user opened in the project (a worktree of its repository).
-    const soloAgent = agent("Laffey", "avatars/Laffey.jpg", "#D8A0D8", tree("readme"));
-    const solo = session("readme", tree("readme"), soloAgent, "worker", 20);
+    const [solo, soloAgent] = worker("readme", "readme", "Laffey", "#D8A0D8", 20);
     solo.messages = [
       joined(20, soloAgent),
       user(18, "README 里的部署一节还准确吗？"),
@@ -629,15 +634,10 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
       ),
     ];
 
-    const all = [lead, mobile, wake, routes, solo, past];
-    try {
-      for (const w of all) {
-        w.lastActivityAt = Math.max(...w.messages!.map((m) => m.timestamp));
-        saveWorkspace(base, w);
-      }
-    } finally {
-      closeHistory(base);
-    }
+    const all = { lead, mobile, wake, routes, solo, past };
+    const workspaces = Object.values(all);
+    for (const w of workspaces) w.lastActivityAt = Math.max(...w.messages!.map((m) => m.timestamp));
+    seedWorkspaces(base, workspaces);
 
     // The board.
     const objectives = new ObjectiveStore(store.objectivesDir(project.id));
@@ -654,6 +654,12 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
       updatedAt: now,
       ...o,
     });
+    const task = (
+      id: string,
+      text: string,
+      state: Objective["tasks"][number]["state"] = "todo",
+      session?: string,
+    ): Objective["tasks"][number] => ({ id, text, state, ...(session && { session }) });
     for (const o of [
       objective({
         id: "ui/mobile-panels",
@@ -663,19 +669,9 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
         context: "Sheet header done (44px); the Files toolbar is next.",
         contextWritten: ago(12),
         tasks: [
-          {
-            id: "header",
-            text: "44px touch targets in the sheet header",
-            state: "done",
-            session: mobile.id,
-          },
-          {
-            id: "toolbar",
-            text: "Files toolbar buttons and folder rows",
-            state: "doing",
-            session: mobile.id,
-          },
-          { id: "landscape", text: "Phones held sideways", state: "todo" },
+          task("header", "44px touch targets in the sheet header", "done", mobile.id),
+          task("toolbar", "Files toolbar buttons and folder rows", "doing", mobile.id),
+          task("landscape", "Phones held sideways"),
         ],
         sessions: [mobile.id],
         decisions: [{ id: "swipe", question: "Swipe down to close the sheet?" }],
@@ -686,8 +682,8 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
         goal: "On a wide or full-screen window a panel can take most of the room, e.g. to read code.",
         priority: "high",
         tasks: [
-          { id: "default", text: "Default width grows with the window", state: "todo" },
-          { id: "max", text: "Maximise a panel over the chat", state: "todo" },
+          task("default", "Default width grows with the window"),
+          task("max", "Maximise a panel over the chat"),
         ],
       }),
       objective({
@@ -718,23 +714,29 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
 
     // Known defects on the board (issues/<module>.toml).
     const issues = new IssueStore(store.issuesDir(project.id));
+    const issueModule = (
+      module: Omit<IssueModule, "updatedAt" | "objectives" | "groups"> &
+        Pick<Partial<IssueModule>, "objectives" | "groups">,
+    ): IssueModule => ({ objectives: [], groups: [], updatedAt: now, ...module });
+    const mobileIssue = (issue: Omit<Issue, "objectives">): Issue => ({
+      ...issue,
+      objectives: ["ui/mobile-panels"],
+    });
     issues.writeAll([
-      {
+      issueModule({
         id: "ui",
         title: "Mobile & Panel UI",
         notes: "Touch-target and responsive layout issues tracked alongside the UI objectives.",
         objectives: ["ui/mobile-panels", "ui/panel-size"],
-        updatedAt: now,
         issues: [
-          {
+          mobileIssue({
             id: "04-12#1",
             state: "open",
             evidence: "R",
             tags: ["mobile", "touch"],
             text: "Files toolbar buttons stay 24px wide on phones (`webview/src/panels/FilesPanel.tsx`).",
             written: ago(30),
-            objectives: ["ui/mobile-panels"],
-          },
+          }),
         ],
         groups: [
           {
@@ -743,25 +745,22 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
             notes: "Shared by `SidePanel.tsx` and mobile sheet styles.",
             objectives: ["ui/mobile-panels"],
             issues: [
-              {
+              mobileIssue({
                 id: "04-12#2",
                 state: "decision",
                 evidence: "V",
                 tags: ["mobile", "gesture"],
                 text: "Swipe-down to dismiss conflicts with vertical scrolling inside the Files diff view.",
                 written: ago(18),
-                objectives: ["ui/mobile-panels"],
-              },
+              }),
             ],
           },
         ],
-      },
-      {
+      }),
+      issueModule({
         id: "session",
         title: "Session Runtime",
         notes: "CLI process lifecycle and streaming invariants.",
-        objectives: [],
-        updatedAt: now,
         issues: [
           {
             id: "04-11#1",
@@ -773,50 +772,42 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
             objectives: [],
           },
         ],
-        groups: [],
-      },
+      }),
     ]);
     issues.reserve(["04-12#1", "04-12#2", "04-11#1"]);
 
     // Project notes (notes/*.md).
     const notesDir = store.notesDir(project.id);
-    writeNote(
-      notesDir,
+    const note = (slug: string, title: string, intro: string, ...items: string[]) =>
+      writeNote(
+        notesDir,
+        slug,
+        [`# ${title}`, "", intro, "", ...items.map((item) => `- ${item}`), ""].join("\n"),
+        null,
+      );
+    note(
       "architecture",
-      [
-        "# Architecture Notes",
-        "",
-        "Live server + webview overview for the demo project:",
-        "",
-        "- Side panels live in `webview/src/panels/SidePanel.tsx`.",
-        "- Server HTTP & WebSocket routing lives in `service/src/server/server.ts`.",
-        "- Board data is stored as TOML under `.agent-team/projects/<id>/`.",
-        "",
-      ].join("\n"),
-      null,
+      "Architecture Notes",
+      "Live server + webview overview for the demo project:",
+      "Side panels live in `webview/src/panels/SidePanel.tsx`.",
+      "Server HTTP & WebSocket routing lives in `service/src/server/server.ts`.",
+      "Board data is stored as TOML under `projects/<id>/`.",
     );
-    writeNote(
-      notesDir,
+    note(
       "mobile-spec",
-      [
-        "# Mobile Panels Spec",
-        "",
-        "Touch targets on viewports `<= 600px` must be at least **44px**.",
-        "",
-        "- Sheet header close & pin controls: `44px`",
-        "- Directory entries in `webview/src/panels/FilesPanel.tsx`: `44px` row height",
-        "",
-      ].join("\n"),
-      null,
+      "Mobile Panels Spec",
+      "Touch targets on viewports `<= 600px` must be at least **44px**.",
+      "Sheet header close & pin controls: `44px`",
+      "Directory entries in `webview/src/panels/FilesPanel.tsx`: `44px` row height",
     );
 
     // Last: the index is what makes the server load the workspaces.
     saveIndex(
       base,
-      all.map((w) => w.id),
+      workspaces.map((w) => w.id),
     );
     if (!options.quiet) {
-      console.log(`demo in ${base}: ${all.length} workspaces, project ${project.id}`);
+      console.log(`demo in ${base}: ${workspaces.length} workspaces, project ${project.id}`);
     }
     return {
       baseDir: base,
@@ -830,30 +821,14 @@ export function seedDemo(baseDir: string, options: SeedDemoOptions = {}): SeedDe
         fileRoutes: tree("file-routes"),
         readme: tree("readme"),
       },
-      workspaces: {
-        lead: lead.id,
-        mobile: mobile.id,
-        wake: wake.id,
-        routes: routes.id,
-        solo: solo.id,
-        past: past.id,
-      },
+      workspaces: Object.fromEntries(
+        Object.entries(all).map(([key, workspace]) => [key, workspace.id]),
+      ) as SeedDemoResult["workspaces"],
     };
   }
 }
 
-function isMainModule(): boolean {
-  const entry = process.argv[1];
-  if (!entry) return false;
-  const self = path.join(ROOT, "scripts", "seed-demo.ts");
-  try {
-    return fs.realpathSync(entry) === fs.realpathSync(self);
-  } catch {
-    return path.resolve(entry) === path.resolve(self);
-  }
-}
-
-if (isMainModule()) {
+if (isScriptMain("seed-demo.ts")) {
   if (!process.argv[2]) throw new Error("usage: npm run demo -- <base dir of a dev instance>");
   // npm runs scripts from the package root; a relative path is the caller's.
   const target = path.resolve(process.env.INIT_CWD ?? process.cwd(), process.argv[2]);

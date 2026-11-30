@@ -1,17 +1,19 @@
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
+import { yaatLayout } from "../storage/layout";
+import { findExecutable } from "./runtime";
+export { executable, findExecutable } from "./runtime";
+import { hostPaths } from "../storage/host-paths";
 
 import type { AppConfig } from "./config";
 import type { ProxyHealth } from "../acp-proxy/metrics";
+import { discoverLocalPiPackages, packageName } from "../session/pi-agent-home";
+import type { ModelDiscoverySnapshot } from "../server/model-discovery";
 import {
   inspectPiAcpProfile,
-  inspectRuntimePiPackages,
-  packageName,
-} from "../session/pi-agent-home";
-import { inspectPiAcpLocalAuth, PI_ACP_PACKAGE } from "../session/pi-acp-auth";
-import type { ModelDiscoverySnapshot } from "../server/model-discovery";
-import { inspectAcpRuntime, ACP_PREPARE_STEP } from "../session/acp-readiness";
+  inspectPiAcpLocalAuth,
+  PI_ACP_PACKAGE,
+  inspectAcpRuntime,
+  ACP_PREPARE_STEP,
+} from "../session/acp/auth";
 
 export interface DiagnosticIssue {
   severity?: "info" | "warning";
@@ -29,51 +31,29 @@ export interface RuntimeReport {
   ccpaProxy: ProxyHealth | null;
 }
 
-export function executable(file: string): boolean {
-  try {
-    fs.accessSync(file, fs.constants.X_OK);
-    return fs.statSync(file).isFile();
-  } catch {
-    return false;
-  }
-}
-
-export function findExecutable(name: string, env: NodeJS.ProcessEnv): string | undefined {
-  const candidates =
-    process.platform === "win32" && !path.extname(name)
-      ? [name, `${name}.exe`, `${name}.cmd`, `${name}.bat`]
-      : [name];
-  return (env.PATH ?? "")
-    .split(path.delimiter)
-    .filter(path.isAbsolute)
-    .flatMap((dir) => candidates.map((candidate) => path.join(dir, candidate)))
-    .find(executable);
-}
+const fact = (value: string, source: string) => ({ value, source });
 
 export function runtimeReport(
   baseDir: string,
   env: NodeJS.ProcessEnv = process.env,
 ): RuntimeReport {
-  const config = path.resolve(baseDir, "config.toml");
+  const config = yaatLayout(baseDir).configFile;
   const pi = env.YAAT_PI_BIN ?? findExecutable("pi", env);
   const report: RuntimeReport = {
     facts: {
-      config: {
-        value: config,
-        source: env.AGENT_TEAM_BASE_DIR ? "AGENT_TEAM_BASE_DIR" : "base directory",
-      },
-      node: {
-        value: `${process.execPath} (${process.version})`,
-        source: env.YAAT_RUNTIME_PINS ?? "running process",
-      },
-      pi: {
-        value: pi ?? "not found",
-        source: env.YAAT_RUNTIME_PINS ?? (env.YAAT_PI_BIN ? "YAAT_PI_BIN" : "PATH"),
-      },
-      acpRemoteAuth: {
-        value: "unverified offline",
-        source: "no ACP request or token refresh performed by diagnostics",
-      },
+      config: fact(config, env.AGENT_TEAM_BASE_DIR ? "AGENT_TEAM_BASE_DIR" : "base directory"),
+      node: fact(
+        `${process.execPath} (${process.version})`,
+        env.YAAT_RUNTIME_PINS ?? "running process",
+      ),
+      pi: fact(
+        pi ?? "not found",
+        env.YAAT_RUNTIME_PINS ?? (env.YAAT_PI_BIN ? "YAAT_PI_BIN" : "PATH"),
+      ),
+      acpRemoteAuth: fact(
+        "unverified offline",
+        "no ACP request or token refresh performed by diagnostics",
+      ),
     },
     issues: [],
     ccpaProxy: null,
@@ -135,7 +115,7 @@ export function serviceReport(
             ? "config.toml: pi.default_model"
             : "available model catalog",
     };
-  const managedHome = path.resolve(baseDir, "pi-agent-home");
+  const managedHome = yaatLayout(baseDir).piHomeDir;
   const profile = inspectPiAcpProfile(managedHome, settings);
   report.facts.acpProfile = { value: profile.status, source: profile.path };
   if (profile.status === "invalid" && !acpExcluded) {
@@ -143,20 +123,16 @@ export function serviceReport(
       stage: "acp",
       code: "acp_profile_invalid",
       source: profile.path,
-      value: profile.reason,
+      value: profile.reason ?? null,
       impact: "ACP cannot use the managed profile. Other configured providers can still be used.",
       nextStep: "Repair the profile JSON, then restart the affected Pi session.",
     });
   }
-  const hostHome = path.resolve(
-    (process.platform === "win32" ? env.USERPROFILE : env.HOME) || os.homedir(),
-    ".pi",
-    "agent",
-  );
+  const hostHome = hostPaths(env).piAgent;
   let acpEnabled = false;
   try {
     acpEnabled = Boolean(
-      inspectRuntimePiPackages(hostHome, config.pi?.packages, config.pi?.exclude_packages)
+      discoverLocalPiPackages(hostHome, config.pi?.packages, config.pi?.exclude_packages)
         .piAntigravityEntryPath,
     );
   } catch {

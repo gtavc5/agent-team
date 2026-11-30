@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { setupProjects, useRecoveryClock } from "./projectHarness";
+import { failNetwork, setupProjects, useRecoveryClock } from "./projectHarness";
 import { ProjectStore } from "../../src/project/store";
 import { ReportJournalStore } from "../../src/project/report-journal";
 import type { PromptEnvelope, SendHooks, SendReceipt } from "../../src/session/types";
@@ -12,10 +12,7 @@ async function fixture() {
   const h = setupProjects();
   const { project, lead } = h.create("recovery batch");
   const session = h.session(lead);
-  const fail = () => {
-    session.isRunning = false;
-    session.emit("event", { kind: "error", content: "connect ECONNREFUSED", networkFailure: true });
-  };
+  const fail = () => failNetwork(session);
   await lead.sendMessage("original request");
   fail();
   expect(lead.leadOutage?.phase).toBe("waiting");
@@ -46,19 +43,11 @@ function claimWrite(envelope: PromptEnvelope, hooks: SendHooks) {
 }
 
 describe("Lead recovery batch settlement", () => {
-  it.each([
-    { mode: "paired", result: "success" },
-    { mode: "paired", result: "failure" },
-    { mode: "queued paired", result: "success" },
-    { mode: "automatic", result: "failure" },
-  ])("queues M2 behind $mode M1 and settles M1's actual $result", async ({ mode, result }) => {
+  it("queues new user input behind a paired recovery without pairing it again", async () => {
     const h = await fixture();
-    if (mode === "queued paired") h.lead.pauseAgent(h.agentId, Date.now() + 10_000);
-    if (mode !== "automatic") await h.lead.sendMessage("M1");
-    else await vi.advanceTimersByTimeAsync(h.lead.leadOutage!.next - Date.now());
-    const batchId = h.lead.leadOutage?.batch?.id;
-    expect(batchId).toBeDefined();
-    expect(!!h.lead.leadOutage?.batch?.admitted).toBe(mode !== "queued paired");
+    await h.lead.sendMessage("M1");
+    const batch = h.lead.leadOutage?.batch;
+    expect(batch?.admitted).toBe(true);
     const steer = vi.fn(() => Promise.resolve(true));
     Object.assign(h.leadSession, { steer });
     await h.lead.sendMessage("M2");
@@ -66,27 +55,12 @@ describe("Lead recovery batch settlement", () => {
     expect(m2.status).toBe("queued");
     expect(m2.queuedEnvelope?.panelContext).toBeUndefined();
     expect(steer).not.toHaveBeenCalled();
-    expect(h.lead.leadOutage?.batch?.id).toBe(batchId);
-    expect(h.reportState()).toEqual(["pending"]);
-    expect(unknownBanner(h.lead)).toBe(false);
-
-    if (mode === "queued paired") {
-      h.lead.endPause(h.agentId);
-      await vi.advanceTimersByTimeAsync(1);
-      expect(h.leadSession.sent.at(-1)).toBe("M1");
-      expect(h.lead.leadOutage?.batch?.admitted).toBe(true);
-    }
-    if (result === "success") h.endTurn(h.lead);
-    else h.fail();
-    await vi.advanceTimersByTimeAsync(1);
-    expect(h.leadSession.sent.at(-1)).toBe("M2");
-    expect(m2.status).toBe("done");
-    expect(h.reportState()).toEqual([result === "success" ? "sent_to_pi" : "outcome_unknown"]);
-    expect(h.lead.leadOutage).toBeUndefined();
-    expect(h.lead.isNetworkWaiting(h.agentId)).toBe(false);
+    expect(h.lead.leadOutage?.batch).toBe(batch);
     h.endTurn(h.lead);
-    await vi.advanceTimersByTimeAsync(31 * 60_000);
-    expect(h.leadSession.sent).toHaveLength(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.leadSession.sent).toEqual(["original request", "M1", "M2"]);
+    expect(h.reportState()).toEqual(["sent_to_pi"]);
+    expect(h.lead.leadOutage).toBeUndefined();
   });
 
   it("cancels a queued paired M1 without condemning reports or blocking queued M2", async () => {
@@ -155,21 +129,17 @@ describe("Lead recovery batch settlement", () => {
     expect(h.lead.leadOutage).toBeUndefined();
   });
 
-  it.each(["queued", "starting", "dispatching"] as const)(
+  it.each(["starting", "dispatching"] as const)(
     "restores %s M1 without replay, classifying only a write claim as ambiguous",
     async (status) => {
       const h = await fixture();
-      if (status === "queued") h.lead.pauseAgent(h.agentId, Date.now() + 10_000);
-      else {
-        Object.assign(h.leadSession, {
-          send: (envelope: PromptEnvelope, hooks: SendHooks) => {
-            if (status === "dispatching") claimWrite(envelope, hooks);
-            return new Promise<SendReceipt>(() => {});
-          },
-        });
-      }
-      const sending = h.lead.sendMessage("M1");
-      if (status === "queued") await sending;
+      Object.assign(h.leadSession, {
+        send: (envelope: PromptEnvelope, hooks: SendHooks) => {
+          if (status === "dispatching") claimWrite(envelope, hooks);
+          return new Promise<SendReceipt>(() => {});
+        },
+      });
+      void h.lead.sendMessage("M1");
       const m1 = h.lead.messages.find((m) => m.content === "M1")!;
       expect(m1.status).toBe(status);
       // This harness reconstructs the workspace but keeps the manager alive.

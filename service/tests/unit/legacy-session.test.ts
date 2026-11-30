@@ -133,17 +133,16 @@ describe("Legacy backend compatibility", () => {
   });
 
   it("disables macOS restart without restart_command and closes asynchronously", async () => {
-    vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
     const { base, web } = serverDirs();
     const server = new Server(0, base, web);
     await server.listening;
     const close = vi.spyOn(server, "close");
-    await (
-      server as unknown as {
-        restartServer(): Promise<void>;
-        httpServer: { listening: boolean };
-      }
-    ).restartServer();
+    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+    try {
+      await (server as unknown as { restartServer(): Promise<void> }).restartServer();
+    } finally {
+      platform.mockRestore();
+    }
     expect(close).not.toHaveBeenCalled();
     expect((server as unknown as { httpServer: { listening: boolean } }).httpServer.listening).toBe(
       true,

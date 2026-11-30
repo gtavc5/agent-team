@@ -10,7 +10,7 @@ import type {
 } from "../../src/session/types";
 import type { PanelToolset } from "../../src/project/tools";
 
-const emptyUsage: UsageStats = {
+export const emptyUsage: UsageStats = {
   input_tokens: 0,
   output_tokens: 0,
   cache_read_tokens: 0,
@@ -19,12 +19,11 @@ const emptyUsage: UsageStats = {
   duration_ms: 0,
 };
 
-export class FakeSession extends EventEmitter implements HostSessionHandle {
+export class RecordingSession extends EventEmitter implements HostSessionHandle {
   sessionId: string | null = null;
   usage: UsageStats = { ...emptyUsage };
   isRunning = false;
-  stoppedTasks: string[] = [];
-  constructor(private config: SessionConfig) {
+  constructor(protected config: SessionConfig) {
     super();
   }
   sent: string[] = [];
@@ -34,6 +33,13 @@ export class FakeSession extends EventEmitter implements HostSessionHandle {
     return Promise.resolve();
   }
   abort(): void {}
+  getState(): SessionState {
+    return { sessionId: this.sessionId, config: this.config, usage: this.usage };
+  }
+}
+
+export class FakeSession extends RecordingSession {
+  stoppedTasks: string[] = [];
   stopTask(taskId: string): Promise<void> {
     this.stoppedTasks.push(taskId);
     return Promise.resolve();
@@ -52,9 +58,6 @@ export class FakeSession extends EventEmitter implements HostSessionHandle {
   panelTools: PanelToolset | null = null;
   setPanelTools(tools: PanelToolset | null): void {
     this.panelTools = tools;
-  }
-  getState(): SessionState {
-    return { sessionId: this.sessionId, config: this.config, usage: this.usage };
   }
 }
 

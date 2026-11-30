@@ -132,14 +132,6 @@ export const panelMessages = {
     en: "your turn",
     "zh-CN": "待回复",
   },
-  handBackToLead: {
-    en: "Hand back to lead",
-    "zh-CN": "交回 Lead",
-  },
-  handBackToLeadTitle: {
-    en: "Return control of this worker session to the project lead",
-    "zh-CN": "将此工作会话的控制权交回项目 Lead",
-  },
   gitDirtyCount: {
     en: "{count} changed",
     "zh-CN": "{count} 处更改",
@@ -480,6 +472,47 @@ export const panelMessages = {
     en: "open raw",
     "zh-CN": "查看原始文件",
   },
+
+  // Session stats inspector
+  statsStepModel: { en: "Model", "zh-CN": "模型" },
+  statsStepUser: { en: "User", "zh-CN": "用户" },
+  statsStepTool: { en: "Tool", "zh-CN": "工具" },
+  statsStepCompaction: { en: "Compaction", "zh-CN": "压缩" },
+  statsStepId: { en: "Step ID", "zh-CN": "步骤 ID" },
+  statsTrigger: { en: "Trigger", "zh-CN": "触发" },
+  statsInferenceId: { en: "Inference ID", "zh-CN": "推理 ID" },
+  statsPromptTokens: { en: "Prompt tokens", "zh-CN": "提示 tokens" },
+  statsPromptDelta: { en: "Prompt delta", "zh-CN": "提示增量" },
+  statsTimeToFirstDelta: { en: "Time to first delta", "zh-CN": "首个增量耗时" },
+  statsStepDuration: { en: "Step duration", "zh-CN": "步骤耗时" },
+  statsBoundary: { en: "Boundary", "zh-CN": "边界" },
+  statsToolCallId: { en: "Tool call ID", "zh-CN": "工具调用 ID" },
+  statsToolDuration: { en: "Tool duration", "zh-CN": "工具耗时" },
+  statsCompactedAt: {
+    en: "Compacted at (native or observed)",
+    "zh-CN": "压缩时间（原生或观测）",
+  },
+  statsTurnId: { en: "Turn ID", "zh-CN": "轮次 ID" },
+  statsSource: { en: "Source", "zh-CN": "来源" },
+  statsSessionId: { en: "Session ID", "zh-CN": "会话 ID" },
+  statsObservedTimingTitle: { en: "Observed timing:", "zh-CN": "观测到的耗时：" },
+  statsObservedTimingBody: {
+    en: "Durations are based on server-observed lifecycle events, not provider billing latency.",
+    "zh-CN": "耗时基于服务端观测到的生命周期事件，而非服务商计费延迟。",
+  },
+  statsTurnsOf: {
+    en: "{shown} of {total} turns · Newest first",
+    "zh-CN": "共 {total} 轮，已显示 {shown} · 新的在前",
+  },
+  statsTurn: { en: "Turn {n}", "zh-CN": "第 {n} 轮" },
+  statsStep: { en: "step", "zh-CN": "步" },
+  statsSteps: { en: "steps", "zh-CN": "步" },
+  statsNoSteps: { en: "No steps recorded.", "zh-CN": "未记录任何步骤。" },
+  statsLoading: { en: "Loading session stats…", "zh-CN": "正在加载会话统计…" },
+  statsLoadFailed: { en: "Could not load session stats.", "zh-CN": "无法加载会话统计。" },
+  statsNoRecords: { en: "No session stats recorded.", "zh-CN": "未记录会话统计。" },
+  statsLoadOlder: { en: "Load older turns", "zh-CN": "加载更早的轮次" },
+  retry: { en: "Retry", "zh-CN": "重试" },
 } as const satisfies MessageCatalog;
 
 export type PanelMessageKey = keyof typeof panelMessages;

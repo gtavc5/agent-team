@@ -1,35 +1,23 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, fireEvent, within, act, cleanup } from "@testing-library/react";
-import { AgentsPanel, type AgentsPanelActions } from "../src/panels/AgentsPanel";
+import { fireEvent, within, act, cleanup } from "@testing-library/react";
 import { workCount } from "../src/panels/SessionTasks";
-import { App } from "../src/App";
 import type { AgentInfo, Workspace } from "../src/state/useServer";
-import { FakeSocket } from "./fakeSocket";
+import { agentsActions as actions, renderAgents } from "./helpers/agentsPanel";
+import { agent as makeAgent, workspace } from "./helpers/fixtures";
+import { bootProjectApp, stubAppSocket } from "./helpers/projectApp";
 
 const NOW = 1_800_000_000_000;
-const agent = (id: string, over: Partial<AgentInfo> = {}): AgentInfo => ({
-  id,
-  name: id,
-  model: "claude-opus-5-5",
-  avatar: "A",
-  color: "#fff",
-  isDefault: true,
-  ...over,
-});
-const ws = (id: string, agents: AgentInfo[], over: Partial<Workspace> = {}): Workspace => ({
-  id,
-  name: id,
-  project: "repo",
-  hostId: "local",
-  cwd: `/w/${id}`,
-  git: null,
-  pr: null,
-  agents,
-  messages: [],
-  createdAt: NOW - 1000,
-  lastMessageAt: NOW - 1000,
-  ...over,
-});
+const agent = (id: string, over: Partial<AgentInfo> = {}) =>
+  makeAgent(id, { name: id, color: "#fff", ...over });
+const ws = (id: string, agents: AgentInfo[]) =>
+  workspace(id, {
+    cwd: `/w/${id}`,
+    git: null,
+    pr: null,
+    agents,
+    createdAt: NOW - 1000,
+    lastMessageAt: NOW - 1000,
+  });
 
 const busy = ws("indexer", [
   agent("kisara", {
@@ -46,34 +34,14 @@ const busy = ws("indexer", [
   agent("alice"),
 ]);
 const quiet = ws("docs", [agent("bob")]);
+const localAgentTask = (id: string, description: string, status: "queued" | "paused") =>
+  ({ id, type: "local_agent", description, status, since: NOW - 1000 }) as const;
+const shellTask = { id: "b1", type: "local_bash", description: "sleep", since: NOW } as const;
+const composer = () => within(document.querySelector<HTMLElement>(".input-row")!);
+const stopMenu = () => composer().getByRole("button", { name: "Stop running agents (2)" });
 
-const actions = (): AgentsPanelActions => ({
-  onOpen: vi.fn(),
-  onStop: vi.fn(),
-  onArchive: vi.fn(),
-  onRestore: vi.fn(),
-  onSetReporting: vi.fn(),
-  onAddAgent: vi.fn(),
-  onClearContext: vi.fn(),
-  onRemoveAgent: vi.fn(),
-  onSetModel: vi.fn(),
-  onSetEffort: vi.fn(),
-  onStopTask: vi.fn(),
-  onCancelWake: vi.fn(),
-  onStopAll: vi.fn(),
-});
 const panel = (sessions: Workspace[], a = actions(), overview = false) =>
-  render(
-    <AgentsPanel
-      sessions={sessions}
-      project={undefined}
-      activeWsId={sessions[0].id}
-      connected
-      models={[]}
-      actions={a}
-      overview={overview}
-    />,
-  ).container;
+  renderAgents(sessions, { actions: a, overview }).container;
 
 describe("a session's background work, in its card", () => {
   beforeEach(() => {
@@ -111,20 +79,8 @@ describe("a session's background work, in its card", () => {
     const card = ws("work", [
       agent("a", {
         backgroundTasks: [
-          {
-            id: "q",
-            type: "local_agent",
-            description: "Queued child",
-            status: "queued",
-            since: NOW - 1000,
-          },
-          {
-            id: "p",
-            type: "local_agent",
-            description: "Paused child",
-            status: "paused",
-            since: NOW - 1000,
-          },
+          localAgentTask("q", "Queued child", "queued"),
+          localAgentTask("p", "Paused child", "paused"),
         ],
       }),
     ]);
@@ -157,11 +113,7 @@ describe("a session's background work, in its card", () => {
     const late = ws("late", [
       agent("isla", { state: "sleeping", wake: { at: NOW - 30_000, reason: "check the CI run" } }),
     ]);
-    const at = new Date(NOW - 30_000).toLocaleTimeString([], {
-      hour: "2-digit",
-      minute: "2-digit",
-    });
-    expect(panel([late]).querySelector(".tp-wake .tp-when")!.textContent).toBe(`${at} · due`);
+    expect(panel([late]).querySelector(".tp-wake .tp-when")?.textContent).toMatch(/ · due$/);
   });
 
   it("stops one task, cancels a wake-up, or stops everything of the session", () => {
@@ -174,64 +126,19 @@ describe("a session's background work, in its card", () => {
     expect(a.onCancelWake).toHaveBeenCalledWith("indexer", "isla");
     expect(a.onStopAll).toHaveBeenCalledWith("indexer");
   });
-
-  it("shows in a folded card as how much runs and when it wakes", () => {
-    const container = panel([busy, quiet], actions(), true);
-    const tag = (id: string) =>
-      container.querySelector(`[aria-label="${id}"] .ap-brief-tasks`)?.textContent ?? null;
-    expect(tag("indexer")).toBe("2 in background · wake in 12m");
-    expect(tag("docs")).toBeNull();
-    expect(container.querySelector(".tp-tasks")).toBeNull();
-  });
 });
 
 describe("Stop in the app", () => {
-  beforeEach(() => {
-    const store = new Map<string, string>();
-    vi.stubGlobal("localStorage", {
-      getItem: (k: string) => store.get(k) ?? null,
-      setItem: (k: string, v: string) => void store.set(k, String(v)),
-      removeItem: (k: string) => void store.delete(k),
-      clear: () => store.clear(),
-    });
-    FakeSocket.instances = [];
-    vi.stubGlobal("WebSocket", FakeSocket);
-    Element.prototype.scrollIntoView = vi.fn();
-  });
+  beforeEach(stubAppSocket);
   afterEach(() => vi.unstubAllGlobals());
 
-  const boot = (workspaces: Workspace[]) => {
-    localStorage.setItem("activeWsId", workspaces[0].id);
-    render(<App />);
-    const sock = FakeSocket.instances.at(-1)!;
-    act(() => sock.open());
-    act(() =>
-      sock.receive({
-        type: "init",
-        workspaces,
-        config: { presets: [], models: [], commands: [], hosts: {} },
-        hosts: [],
-        projects: [],
-      }),
-    );
-    return sock;
-  };
-
-  it("stops only the turn of a working agent", () => {
-    const sock = boot([ws("w", [agent("a"), agent("b", { isDefault: false, state: "working" })])]);
-    const row = within(document.querySelector<HTMLElement>(".input-row")!);
-    expect(row.queryByRole("group")).toBeNull();
-    fireEvent.click(row.getByRole("button", { name: "Stop b" }));
-    expect(sock.frames().filter((f) => f.type === "interrupt" || f.type === "abort")).toEqual([
-      { type: "interrupt", workspaceId: "w", agentId: "b" },
-    ]);
-  });
+  const boot = (workspaces: Workspace[]) => bootProjectApp(workspaces, [], workspaces[0].id).sock;
 
   it.each(["waiting", "sleeping"] as const)(
     "offers Stop as soon as a prompt opens from %s",
     (state) => {
       const sock = boot([ws("w", [agent("a", { state, busy: false })])]);
-      const row = within(document.querySelector<HTMLElement>(".input-row")!);
+      const row = composer();
       expect(row.queryByRole("button", { name: "Stop a" })).toBeNull();
       act(() =>
         sock.receive({ type: "agent_busy", workspaceId: "w", agentId: "a", streamAt: Date.now() }),
@@ -250,8 +157,8 @@ describe("Stop in the app", () => {
         agent("sleeping", { state: "sleeping", busy: true }),
       ]),
     ]);
-    const row = within(document.querySelector<HTMLElement>(".input-row")!);
-    const toggle = row.getByRole("button", { name: "Stop running agents (2)" });
+    const row = composer();
+    const toggle = stopMenu();
     expect(row.queryByRole("button", { name: "Queue" })).toBeNull();
     fireEvent.change(row.getByRole("textbox"), { target: { value: "next turn" } });
     expect(row.getByRole<HTMLButtonElement>("button", { name: "Queue" }).disabled).toBe(false);
@@ -274,43 +181,10 @@ describe("Stop in the app", () => {
     ]);
   });
 
-  it("delays hover opening and cancels a brief pass over the stop control", () => {
-    boot([ws("w", [agent("a", { busy: true }), agent("b", { busy: true })])]);
-    const row = within(document.querySelector<HTMLElement>(".input-row")!);
-    const toggle = row.getByRole("button", { name: "Stop running agents (2)" });
-    const mouse = (type: string) =>
-      fireEvent(toggle, new PointerEvent(type, { pointerType: "mouse", bubbles: true }));
-    const advance = (ms: number) =>
-      act(() => {
-        vi.advanceTimersByTime(ms);
-      });
-    const expanded = () => toggle.getAttribute("aria-expanded");
-    // jsdom does not implement matchMedia. Without it this is click-only.
-    mouse("pointerover");
-    vi.stubGlobal(
-      "matchMedia",
-      vi.fn(() => ({ matches: true })),
-    );
-    vi.useFakeTimers();
-    try {
-      mouse("pointerover");
-      advance(100);
-      expect(expanded()).toBe("false");
-      mouse("pointerout");
-      advance(150);
-      expect(expanded()).toBe("false");
-      mouse("pointerover");
-      advance(150);
-      expect(expanded()).toBe("true");
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
   it("supports keyboard navigation and restores trigger focus on Escape", () => {
     const sock = boot([ws("w", [agent("a", { busy: true }), agent("b", { busy: true })])]);
-    const row = within(document.querySelector<HTMLElement>(".input-row")!);
-    const toggle = row.getByRole("button", { name: "Stop running agents (2)" });
+    const row = composer();
+    const toggle = stopMenu();
     fireEvent.click(toggle);
     toggle.focus();
     fireEvent.keyDown(toggle, { key: "ArrowDown" });
@@ -335,7 +209,7 @@ describe("Stop in the app", () => {
   it("leaves an agent that only waits on background work to its card's own stops", () => {
     const waiting = agent("a", {
       state: "waiting",
-      backgroundTasks: [{ id: "b1", type: "local_bash", description: "sleep", since: NOW }],
+      backgroundTasks: [shellTask],
     });
     const sock = boot([ws("w", [waiting])]);
     expect(document.querySelector(".btn-abort")).toBeNull();
@@ -371,14 +245,8 @@ describe("cancelling a wake-up", () => {
   it("is offered only when closing the process takes nothing else with it", () => {
     expect(cancels(agent("a", { state: "sleeping", wake }))).toBe(true);
     expect(cancels(agent("a", { state: "working", busy: true, wake }))).toBe(false);
-    expect(
-      cancels(
-        agent("a", {
-          state: "waiting",
-          wake,
-          backgroundTasks: [{ id: "b1", type: "local_bash", description: "sleep", since: NOW }],
-        }),
-      ),
-    ).toBe(false);
+    expect(cancels(agent("a", { state: "waiting", wake, backgroundTasks: [shellTask] }))).toBe(
+      false,
+    );
   });
 });

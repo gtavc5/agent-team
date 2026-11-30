@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
-import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { yaatLayout, type YaatLayout, openPrivateDatabase } from "./layout";
+import type { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
 import {
   TELEMETRY_ACTIONS,
@@ -32,13 +32,13 @@ export const telemetryBatchSchema = z.strictObject({
 });
 
 export class TelemetryStore {
-  private file: string;
+  private layout: YaatLayout;
   private db?: DatabaseSync;
   private timer?: ReturnType<typeof setInterval>;
   private config: TelemetryConfig = { enabled: false, retention_days: 30 };
 
   constructor(dataDir: string, config: TelemetryConfig) {
-    this.file = join(dataDir, "telemetry.db");
+    this.layout = yaatLayout(dataDir);
     this.configure(config);
   }
 
@@ -57,8 +57,9 @@ export class TelemetryStore {
   private open(create: boolean): DatabaseSync | undefined {
     if (!this.enabled) return;
     if (this.db) return this.db;
-    if (!create && !existsSync(this.file)) return;
-    const db = new DatabaseSync(this.file);
+    const { root, telemetryFile } = this.layout;
+    if (!create && !existsSync(telemetryFile)) return;
+    const db = openPrivateDatabase(telemetryFile, undefined, root);
     try {
       db.exec(`
         PRAGMA journal_mode = WAL;
@@ -116,17 +117,12 @@ export class TelemetryStore {
     const cutoff = now - Math.min(days, this.config.retention_days) * DAY;
     const db = this.open(false);
     if (!db) return { enabled: this.enabled, days, counts: [], transitions: [], recentChains: [] };
-    const counts = db
-      .prepare(
-        `
+    const query = (sql: string) => db.prepare(sql).all(cutoff);
+    const counts = query(`
       SELECT layout, action, outcome, count(*) AS count FROM ui_events
       WHERE ts >= ? GROUP BY layout, action, outcome ORDER BY layout, action, outcome
-    `,
-      )
-      .all(cutoff);
-    const transitions = db
-      .prepare(
-        `
+    `);
+    const transitions = query(`
       WITH steps AS (
         SELECT layout, action, outcome,
           lag(layout) OVER visit AS from_layout, lag(action) OVER visit AS from_action,
@@ -139,19 +135,13 @@ export class TelemetryStore {
         count(*) AS count
       FROM steps WHERE gap BETWEEN 0 AND ${MAX_ACTION_GAP}
       GROUP BY 1, 2, 3, 4, 5, 6, 7 ORDER BY count DESC, 1, 2, 3, 4, 5, 6, 7 LIMIT 30
-    `,
-      )
-      .all(cutoff);
+    `);
     // Recent action segments, not full visits: split on the same gap as transitions.
     // Use a bounded sample, ordered by latest segment end, without exposing tab tokens.
-    const recent = db
-      .prepare(
-        `
+    const recent = query(`
       SELECT tab_run_id, ts, layout, action, outcome FROM ui_events
       WHERE ts >= ? ORDER BY ts DESC, id DESC LIMIT 100
-    `,
-      )
-      .all(cutoff);
+    `);
     type Segment = Omit<(typeof recent)[number], "tab_run_id">[];
     const segments: Segment[] = [];
     const currentByTab = new Map<unknown, Segment>();

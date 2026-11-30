@@ -18,6 +18,8 @@ import { readTracePage } from "../../../shared/subagent-trace";
 import { splitEvents } from "../../../webview/src/chat/events";
 import {
   type Backend,
+  type Fixture,
+  type Recording,
   readRecording,
   recordingPath,
   replay as replaySnap,
@@ -35,12 +37,18 @@ const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
 
 async function replayBroadcast(backend: Backend, name: string) {
   const rec = readRecording(recordingPath(backend, name));
-  const fixture = await loadFixture(backend, name);
+  return captureBroadcast(backend, rec, await loadFixture(backend, name));
+}
+
+async function captureBroadcast(backend: Backend, rec: Recording, fixture: Fixture) {
   const frames: Frame[] = [];
   const liveAgents = new Map<string, AgentRuntimeInfo>();
   const at = () => Date.now();
   const cb: WorkspaceCallbacks = {
-    onAgentUpdated: (_ws, agent) => void liveAgents.set(agent.id, clone(agent)),
+    onAgentUpdated: (_ws, agent) => {
+      liveAgents.set(agent.id, clone(agent));
+      frames.push({ type: "agent_updated", t: at(), agent: clone(agent) });
+    },
     onNewMessage: (_ws, message) =>
       frames.push({ type: "new_message", t: at(), message: clone(toWireMessage(message)) }),
     onStreamEvent: (_ws, msg, event) =>
@@ -158,6 +166,27 @@ describe("broadcast parity", () => {
   });
 
   it.each([
+    ["codex", "commands", "item/commandExecution/outputDelta"],
+    ["pi", "tools-bash-edit", "tool_execution_update"],
+  ] as const)("%s publishes tool output as agent progress only", async (backend, name, method) => {
+    const tape = readRecording(recordingPath(backend, name));
+    const output = tape.entries.find(
+      (e) =>
+        "frame" in e &&
+        (e.frame as Record<string, unknown>)[backend === "codex" ? "method" : "type"] === method,
+    )!;
+    const base = Date.parse(tape.header.recordedAt) - tape.entries.at(-1)!.t;
+    const at = base + output.t;
+    const { frames } = await captureBroadcast(backend, tape, await loadFixture(backend, name));
+    const updates = frames.filter((f) => f.t === at);
+    expect(updates).toHaveLength(1);
+    expect(updates[0]).toMatchObject({
+      type: "agent_updated",
+      agent: { busy: true, lastStreamAt: at },
+    });
+  });
+
+  it.each([
     ["pi", "basic-turn"],
     ["codex", "commands"],
   ] as const)("%s/%s announces the reply before clearing dispatch", async (backend, name) => {
@@ -204,10 +233,70 @@ describe("broadcast parity", () => {
     },
   );
 
+  it("keeps detached child status off the still-running launch turn's clock", async () => {
+    const name = "pi-subagents-async";
+    const tape = readRecording(recordingPath("pi", name));
+    const status = tape.entries.find((e) => "panel" in e && e.panel.kind === "status")!;
+    const entries = tape.entries.filter((e) => e !== status);
+    const launch = entries.findIndex(
+      (e) => "frame" in e && (e.frame as { type: string }).type === "tool_execution_end",
+    );
+    // The status response may arrive before the model resumes after the launch.
+    const t = entries[launch].t + 2;
+    entries.splice(launch + 1, 0, { ...status, t });
+    const { frames } = await captureBroadcast(
+      "pi",
+      { ...tape, entries },
+      await loadFixture("pi", name),
+    );
+    const base = Date.parse(tape.header.recordedAt) - entries.at(-1)!.t;
+    const updates = frames.filter((f) => f.type === "agent_updated" && f.t === base + t);
+    expect(updates.length).toBeGreaterThan(0);
+    for (const update of updates)
+      expect(update.agent).toMatchObject({ busy: true, lastStreamAt: base + entries[launch].t });
+  });
+
+  it("places a subagent followUp between replies in both the live stream and the reopened page", async () => {
+    const name = "pi-subagents-async";
+    const tape = readRecording(recordingPath("pi", name));
+    const fixture = await loadFixture("pi", name);
+    // Deliver the recorded completion as a followUp: same two assistant messages,
+    // without the intervening settlement, stats request and idle agent_start.
+    const types = tape.entries.map((e) => "frame" in e && (e.frame as { type: string }).type);
+    const entries = [
+      ...tape.entries.slice(0, types.indexOf("agent_settled")),
+      ...tape.entries.slice(types.lastIndexOf("agent_start") + 1),
+    ].filter((e) => !("step" in e && e.step.op === "check"));
+    const { frames, messages } = await captureBroadcast(
+      "pi",
+      { ...tape, entries },
+      {
+        ...fixture,
+        steps: fixture.steps.filter((s) => s.op !== "check"),
+      },
+    );
+    const replies = summarizeMessages(messages.filter((m) => m.kind === "agent"));
+    expect(replies).toHaveLength(1);
+    const [snapshot] = replies;
+    const beforeDone = frames.findIndex(
+      (f) => f.type === "message_done" && f.messageId === snapshot.id,
+    );
+    expect(beforeDone).toBeGreaterThan(0);
+    const live = clientFold(frames.slice(0, beforeDone), "each").msgs.find(
+      (m) => m.id === snapshot.id,
+    )!;
+    for (const reply of [live, snapshot]) {
+      expect(reply.content).toBe("x".repeat(44));
+      expect(reply.events?.filter((e) => e.kind === "notice")).toMatchObject([
+        { level: "wakeup", content: "Pi carried on", contentOffset: 32 },
+      ]);
+    }
+  });
+
   for (const [backend, name] of FIXTURES) {
     for (const mode of ["each", "hidden"] as const) {
       it(`${backend}/${name} (${mode} flush): client converges on the whole message, live view closed`, async () => {
-        const { frames, messages } = await replayBroadcast(backend, name);
+        const { frames, messages, workspaceState } = await replayBroadcast(backend, name);
         // Thinking deltas are relayed, never persisted.
         const deltas = frames.filter(
           (f) => f.type === "stream_event" && (f.event as StreamEvent).kind === "thinking_delta",
@@ -256,20 +345,27 @@ describe("broadcast parity", () => {
             (f) => f.type === "stream_event" && (f.event as StreamEvent).kind === "subagent_done",
           );
           expect(done).toHaveLength(2);
+          const registry = new HostRegistry();
+          registry.register(new LocalHost("local", "Local"));
+          const reopened = Workspace.fromState(clone(workspaceState), registry).getInfo();
           for (const frame of done) {
             const subagent = (frame.event as StreamEvent).subagent!;
-            expect(subagent.eventCount).toBe(1);
+            expect(subagent.eventCount ?? 0).toBe(0);
             expect(subagent.events).toBeUndefined();
             const index = messages.findIndex((m) => m.id === frame.messageId);
             const taskId = subagent.taskId;
-            const serverEvents = messages[index].events!;
-            const page = readTracePage(1, serverEvents, taskId, { limit: 1 });
+            const page = readTracePage(1, messages[index].events, taskId, { limit: 1 });
             expect(page).toMatchObject({
-              events: [{ kind: "text", content: expect.stringMatching(/^x+$/) as unknown }],
-              totalEvents: 1,
+              events: [],
+              result: subagent.summary,
+              totalEvents: 0,
               revision: subagent.transcriptRevision,
               hasMore: false,
+              truncated: false,
             });
+            expect(page.result).toMatch(/^x+$/);
+            const restored = reopened.messages.find((m) => m.id === frame.messageId);
+            expect(readTracePage(1, restored?.events, taskId, { limit: 1 })).toEqual(page);
             const cards = (events: ClientMessage["events"]) =>
               splitEvents(events ?? []).subagents.map((e) => e.subagent);
             expect(clone(cards(msgs[index].events))).toEqual(

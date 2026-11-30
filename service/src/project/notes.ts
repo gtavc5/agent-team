@@ -1,6 +1,7 @@
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
+import { ensurePrivateDir } from "../storage/layout";
 import { writeAtomicText } from "../storage/atomic-write";
 
 export const NOTE_SLUG_PATTERN =
@@ -49,18 +50,20 @@ export function computeNoteVersion(content: string): string {
   return crypto.createHash("sha256").update(content, "utf8").digest("hex").slice(0, 16);
 }
 
-function missingPath(error: unknown): boolean {
-  return (error as NodeJS.ErrnoException).code === "ENOENT";
+function summary(slug: string, content: string, stat: fs.Stats): NoteSummary {
+  return {
+    slug,
+    version: computeNoteVersion(content),
+    sizeBytes: stat.size,
+    updatedAt: stat.mtimeMs,
+  };
 }
 
 function resolveNotesDir(notesDir: string, create: boolean): string | null {
-  let linkStat: fs.Stats | null = null;
-  try {
-    linkStat = fs.lstatSync(notesDir);
-  } catch (error) {
-    if (!missingPath(error)) throw error;
+  let linkStat = fs.lstatSync(notesDir, { throwIfNoEntry: false });
+  if (!linkStat) {
     if (!create) return null;
-    fs.mkdirSync(notesDir, { recursive: true });
+    ensurePrivateDir(notesDir);
     linkStat = fs.lstatSync(notesDir);
   }
   if (linkStat.isSymbolicLink()) {
@@ -102,13 +105,7 @@ interface InspectedNote {
 
 function inspectNote(realDir: string, slug: string): InspectedNote | null {
   const file = path.join(realDir, `${slug}.md`);
-  let linkStat: fs.Stats;
-  try {
-    linkStat = fs.lstatSync(file);
-  } catch (error) {
-    if (missingPath(error)) return null;
-    throw error;
-  }
+  if (!fs.lstatSync(file, { throwIfNoEntry: false })) return null;
 
   // realpath checks regular files too, and resolves a symlink before the
   // containment check. lstat ensures a dangling link is never treated as an
@@ -117,7 +114,6 @@ function inspectNote(realDir: string, slug: string): InspectedNote | null {
   assertInside(realDir, realTarget, slug);
   const stat = fs.statSync(realTarget);
   if (!stat.isFile()) throw new Error(`Note "${slug}" is not a regular file`);
-  if (linkStat.isSymbolicLink()) assertInside(realDir, realTarget, slug);
   return { file, stat };
 }
 
@@ -152,15 +148,8 @@ export function listNotes(notesDir: string): NoteSummary[] {
     const slug = entry.name.slice(0, -3);
     try {
       validateNoteSlug(slug);
-      const note = inspectNote(realDir, slug);
-      if (!note) continue;
-      const content = fs.readFileSync(note.file, "utf8");
-      notes.push({
-        slug,
-        version: computeNoteVersion(content),
-        sizeBytes: note.stat.size,
-        updatedAt: note.stat.mtimeMs,
-      });
+      const existing = existingContent(realDir, slug);
+      if (existing) notes.push(summary(slug, existing.content, existing.stat));
     } catch {
       // Invalid names, directories and unsafe or dangling symlinks are not
       // project notes. A valid neighboring note must remain listable.
@@ -175,13 +164,10 @@ export function readNote(notesDir: string, slugInput: string): Note {
   const existing = realDir ? existingContent(realDir, slug) : null;
   if (!existing)
     throw new Error(`Note "${slug}" does not exist; call list_notes to see available notes`);
-  return {
-    slug,
-    content: existing.content,
-    version: computeNoteVersion(existing.content),
-    sizeBytes: existing.stat.size,
-    updatedAt: existing.stat.mtimeMs,
-  };
+  return Object.assign(
+    { slug, content: existing.content },
+    summary(slug, existing.content, existing.stat),
+  );
 }
 
 export function writeNote(
@@ -192,24 +178,19 @@ export function writeNote(
 ): NoteSummary {
   const slug = validateNoteSlug(slugInput);
   const realDir = resolveNotesDir(notesDir, true)!;
-  const before = existingContent(realDir, slug);
-  conflictIfNeeded(slug, before?.content ?? null, expectedVersion);
-
-  const file = path.join(realDir, `${slug}.md`);
-  writeAtomicText(file, content, () => {
-    // Recheck containment and version immediately before replacing the target.
+  const checkVersion = () => {
     const current = existingContent(realDir, slug);
     conflictIfNeeded(slug, current?.content ?? null, expectedVersion);
-  });
+  };
+  checkVersion();
+
+  const file = path.join(realDir, `${slug}.md`);
+  // Recheck containment and version immediately before replacing the target.
+  writeAtomicText(file, content, checkVersion);
 
   const written = inspectNote(realDir, slug);
   if (!written) throw new Error(`Note "${slug}" disappeared after it was written`);
-  return {
-    slug,
-    version: computeNoteVersion(content),
-    sizeBytes: written.stat.size,
-    updatedAt: written.stat.mtimeMs,
-  };
+  return summary(slug, content, written.stat);
 }
 
 export class ProjectNotesStore {

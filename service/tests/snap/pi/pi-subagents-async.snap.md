@@ -5,10 +5,10 @@
 ## 3 agent done ctx 8364/100000
   text "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
   tool subagent "**subagent** ```json { \"async\": true, \"tasks\": [ { \"agent\": \"sample\", \"task\": \"sample\", \"model\": \"sa…" → "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx…" 46ms
-  card  completed 0ms "sample"
-    text "xxxxxxxxxxxxxx"
-  card  completed 0ms "sample"
-    text "xxxxxxxxxxxxx"
+  card pi-e2e-child completed "pi-e2e-child"
+    summary "xxxxxxxxxxxxxx"
+  card pi-e2e-child completed "pi-e2e-child"
+    summary "xxxxxxxxxxxxx"
 ## 4 agent done ctx 9028/100000
   text "xxxxxxxxxxxx"
   notice:wakeup "Pi carried on"

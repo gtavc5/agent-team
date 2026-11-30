@@ -7,6 +7,7 @@ import {
   AUTO_RELOAD,
   useServer,
   type Message,
+  type MessageImage,
   type AgentInfo,
   type IssueModules,
   type MessageOrigin,
@@ -14,6 +15,7 @@ import {
   type Workspace,
 } from "./state/useServer";
 import { groupWorkspaces } from "./sidebar/groups";
+import { inactiveTranscriptBytes } from "./state/transcriptRetention";
 import { agentQueues, agentState, isAgentActive, pillLabel } from "./workspace/agents";
 import { StopControl } from "./composer/StopControl";
 import { TargetAgentSelect } from "./composer/TargetAgentSelect";
@@ -36,7 +38,14 @@ import { installMacTextKeys } from "./chat/textKeys";
 import { isImeKeyEvent } from "./chat/ime";
 import { AgentAvatar } from "./workspace/avatar";
 import { formatRelative, shortModel } from "./format";
-import { MessageItem, MessageBoundary, originLabel, SessionLinkContext } from "./chat/messages";
+import {
+  MessageItem,
+  MessageBoundary,
+  canRestoreQueuedDraft,
+  originLabel,
+  SessionLinkContext,
+  workerReportPrefix,
+} from "./chat/messages";
 import { LocalDayProvider } from "./chat/localDay";
 import {
   AddAgentDialog,
@@ -47,15 +56,17 @@ import {
 } from "./workspace/dialogs";
 import { ExtensionUi } from "./workspace/ExtensionUi";
 import { UiDialogModal } from "./workspace/UiDialogModal";
+import { useDialogKeys } from "./workspace/DialogFrame";
+import { LazyOverlay } from "./workspace/LazyOverlay";
 import { selectUiDialogs, uiDialogKey } from "./state/uiDialogs";
 import { Sidebar } from "./sidebar/Sidebar";
-import { UsageDashboard } from "./usage/UsageDashboard";
 import { summarizeAttention } from "./sidebar/attention";
 import { MobileMenuButton } from "./sidebar/MobileMenuButton";
 import { GitBar } from "./workspace/GitBar";
 import { ReportSwitch } from "./workspace/ReportSwitch";
-import { BoardPage, type SessionInfo } from "./project/BoardPage";
-import { HistoryHint } from "./chat/HistoryHint";
+import type { SessionInfo } from "./project/BoardPage";
+import { ColdHistoryHint, HistoryHint } from "./chat/HistoryHint";
+import { DiagramCacheScope } from "./chat/diagramCache";
 import { isLatestMessageVisible, shouldShowJumpToLatest } from "./chat/jumpLatest";
 import {
   viewportVars,
@@ -81,6 +92,8 @@ import {
   restoreReadingPosition,
   type ReadingPosition,
 } from "./viewport/readingAnchor";
+import { useTranscriptWindow } from "./viewport/useTranscriptWindow";
+import { TranscriptChoiceScope, type TranscriptChoices } from "./chat/transcriptChoices";
 
 // Re-exported for tests and for anyone importing the old single-file layout.
 export { GitBar } from "./workspace/GitBar";
@@ -94,6 +107,61 @@ export {
 } from "./workspace/dialogs";
 export { UiDialogModal } from "./workspace/UiDialogModal";
 export { Sidebar } from "./sidebar/Sidebar";
+
+const loadBoardPage = () =>
+  import("./project/BoardPage").then((module) => ({ default: module.BoardPage }));
+
+export function BoardFallback({
+  projectName,
+  onClose,
+  failed = false,
+  retry,
+}: {
+  projectName: string;
+  onClose: () => void;
+  failed?: boolean;
+  retry?: () => void;
+}) {
+  const tr = useT();
+  const page = useRef<HTMLDivElement>(null);
+  useDialogKeys(page, { onEscape: onClose });
+  return (
+    <div className="board-overlay" onClick={onClose}>
+      <div
+        ref={page}
+        className="board-page"
+        role="dialog"
+        aria-modal="true"
+        aria-label={tr("objectivesAria", { name: projectName })}
+        tabIndex={-1}
+        onClick={(event) => event.stopPropagation()}
+      >
+        <header className="bp-head no-search">
+          <span className="bp-name">{projectName}</span>
+          <button
+            type="button"
+            className="side-panel-btn bp-close"
+            aria-label={tr("close")}
+            data-dialog-focus
+            onClick={onClose}
+          >
+            <Icon name="close" />
+          </button>
+        </header>
+        <div className="bp-empty">
+          <p role={failed ? "alert" : "status"}>
+            {failed ? tr("objectivesLoadFailed") : tr("loadingObjectives")}
+          </p>
+          {failed && (
+            <button type="button" className="btn-secondary" onClick={retry}>
+              {tr("retry")}
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 function compressToBlob(file: File, maxDim = 1600, quality = 0.85): Promise<Blob> {
   return new Promise((resolve, reject) => {
@@ -133,6 +201,40 @@ function compressToBlob(file: File, maxDim = 1600, quality = 0.85): Promise<Blob
   });
 }
 
+type PendingImage = {
+  file: File | null;
+  preview: string;
+  uploaded: MessageImage | null;
+};
+
+type QuotedComposerMessage = {
+  id: string;
+  wsId: string;
+  agentId: string | null;
+  content: string;
+  from?: MessageOrigin;
+};
+
+type ComposerDraft = {
+  text: string;
+  quote: QuotedComposerMessage | null;
+  images: PendingImage[];
+  target: string | null;
+};
+type VersionedDraft = ComposerDraft & { revision: number };
+
+const EMPTY_DRAFT: ComposerDraft = { text: "", quote: null, images: [], target: null };
+
+function sameDraft(a: ComposerDraft, b: ComposerDraft): boolean {
+  return (
+    a.text === b.text &&
+    a.target === b.target &&
+    a.quote === b.quote &&
+    a.images.length === b.images.length &&
+    a.images.every((image, index) => image === b.images[index])
+  );
+}
+
 export async function uploadImage(file: File): Promise<{ name: string; url: string }> {
   let blob: Blob;
   try {
@@ -164,7 +266,56 @@ export async function uploadImage(file: File): Promise<{ name: string; url: stri
 // to go before giving up.
 const JUMP_PAGE = 200;
 const NO_ISSUES: IssueModules = [];
+const NO_MESSAGES: Message[] = [];
 const JUMP_MAX_PAGES = 10;
+
+function fitComposer(input: HTMLTextAreaElement) {
+  input.style.height = "36px";
+  input.style.height = Math.min(input.scrollHeight, 120) + "px";
+}
+
+function chooseSuggestion(
+  event: React.KeyboardEvent,
+  options: readonly { name: string }[],
+  index: number,
+  setIndex: (update: (index: number) => number) => void,
+  select: (name: string) => void,
+  dismiss: () => void,
+): boolean {
+  if (!options.length) return false;
+  const { key } = event;
+  if (!["ArrowDown", "ArrowUp", "Enter", "Tab", "Escape"].includes(key)) return false;
+  event.preventDefault();
+  if (key === "Escape") dismiss();
+  else if (key === "Tab" || key === "Enter") select(options[index].name);
+  else {
+    const direction = key === "ArrowDown" ? 1 : -1;
+    setIndex((i) => (i + direction + options.length) % options.length);
+  }
+  return true;
+}
+
+function createFileOpeners(
+  show: (workspace: string, ref: FileRef, scope: string) => void,
+  active: { current: string | null },
+) {
+  const openers = new Map<string, (ref: string, options?: FileOpenOptions) => void>();
+  return (workspace: string) => {
+    let open = openers.get(workspace);
+    if (!open) {
+      open = (ref, options) => {
+        recordTelemetry("chat.file_link");
+        show(
+          workspace,
+          options?.literalPath ? { path: ref, literalPath: true } : splitFileRef(ref),
+          active.current ?? workspace,
+        );
+      };
+      openers.set(workspace, open);
+    }
+    return open;
+  };
+}
 
 export function App() {
   const tr = useT();
@@ -175,6 +326,7 @@ export function App() {
     connected,
     snapshotReady,
     connectionEpoch,
+    setActiveTranscript,
     user,
     presets,
     models,
@@ -221,7 +373,6 @@ export function App() {
     archiveWorkspace,
     unarchiveWorkspace,
     setReporting,
-    handBackToLead,
     purgeArchived,
     archiveProject,
     archiveAfterDays,
@@ -327,6 +478,8 @@ export function App() {
     document.addEventListener("focusout", onFocusOut);
     const onWindowResize = () => {
       safeTop = readSafeTop();
+      const input = textareaRef.current;
+      if (input) fitComposer(input);
       tracker.observe(window.innerHeight);
       scheduleHeal();
     };
@@ -381,13 +534,16 @@ export function App() {
 
   const [activeWsId, setActiveWsId] = useState<string | null>(() => {
     try {
-      return localStorage.getItem("activeWsId");
+      return new URL(location.href).searchParams.get("ws") || localStorage.getItem("activeWsId");
     } catch {
       return null;
     }
   });
   const [hasInput, setHasInput] = useState(false);
-  const inputMapRef = useRef(new Map<string, string>());
+  const [targetOverride, setTargetOverride] = useState<string | null>(null);
+  const draftsRef = useRef(new Map<string, VersionedDraft>());
+  const recoveredDraftsRef = useRef(new Map<string, ComposerDraft>());
+  const draftRevisionRef = useRef(0);
   // Set when switching to a workspace whose draft should be typed on at once.
   const focusComposerRef = useRef(false);
   const prevWsIdRef = useRef<string | null>(null);
@@ -447,7 +603,6 @@ export function App() {
   }, [panelPinned]);
   // The project whose board page is open, whichever workspace is.
   const [boardProjectId, setBoardProjectId] = useState<string | null>(null);
-  const [showUsage, setShowUsage] = useState(false);
   const closeBoard = useCallback(() => {
     recordTelemetry("panel.close");
     setBoardProjectId(null);
@@ -478,7 +633,15 @@ export function App() {
     const t = setTimeout(() => setSidebarShield(false), 400);
     return () => clearTimeout(t);
   }, [sidebarOpen]);
-  const [pendingImages, setPendingImages] = useState<Array<{ file: File; preview: string }>>([]);
+  const [pendingImages, setPendingImages] = useState<PendingImage[]>([]);
+  const appendImages = useCallback((files: File[]) => {
+    const previews = files.map((file) => ({
+      file,
+      preview: URL.createObjectURL(file),
+      uploaded: null,
+    }));
+    setPendingImages((prev) => [...prev, ...previews]);
+  }, []);
   const [uploading, setUploading] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const composingRef = useRef(false);
@@ -486,13 +649,7 @@ export function App() {
 
   const activeWsIdRef = useRef(activeWsId);
   activeWsIdRef.current = activeWsId;
-  const [quotedMsg, setQuotedMsg] = useState<{
-    id: string;
-    wsId: string;
-    agentId: string | null;
-    content: string;
-    from?: MessageOrigin;
-  } | null>(null);
+  const [quotedMsg, setQuotedMsg] = useState<QuotedComposerMessage | null>(null);
 
   const handleQuote = useCallback((msg: Message) => {
     const wsId = activeWsIdRef.current;
@@ -515,19 +672,57 @@ export function App() {
   const readingSession = useRef<string | null>(null);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const quotedMsgRef = useRef(quotedMsg);
+  quotedMsgRef.current = quotedMsg;
+  const pendingImagesRef = useRef(pendingImages);
+  pendingImagesRef.current = pendingImages;
+  const targetOverrideRef = useRef(targetOverride);
+  targetOverrideRef.current = targetOverride;
 
-  useEffect(
-    () =>
-      installMacCtrlClipboard(
-        () => textareaRef.current,
-        (files) =>
-          setPendingImages((prev) => [
-            ...prev,
-            ...files.map((file) => ({ file, preview: URL.createObjectURL(file) })),
-          ]),
-      ),
-    [],
+  const currentDraft = useCallback((): ComposerDraft => {
+    return {
+      text: textareaRef.current?.value ?? "",
+      quote: quotedMsgRef.current,
+      images: pendingImagesRef.current,
+      target: targetOverrideRef.current,
+    };
+  }, []);
+  const storeDraft = useCallback((wsId: string, draft: ComposerDraft): VersionedDraft => {
+    const previous = draftsRef.current.get(wsId);
+    if (previous && sameDraft(previous, draft)) return previous;
+    const stored = { ...draft, revision: ++draftRevisionRef.current };
+    draftsRef.current.set(wsId, stored);
+    return stored;
+  }, []);
+  const saveCurrentDraft = useCallback(
+    (wsId: string) => storeDraft(wsId, currentDraft()),
+    [currentDraft, storeDraft],
   );
+  const applyDraft = useCallback((wsId: string, draft: VersionedDraft, focus = false) => {
+    if (activeWsIdRef.current !== wsId) return;
+    quotedMsgRef.current = draft.quote;
+    pendingImagesRef.current = draft.images;
+    targetOverrideRef.current = draft.target;
+    setQuotedMsg(draft.quote);
+    setPendingImages(draft.images);
+    setTargetOverride(draft.target);
+    setMentionQuery(null);
+    setCmdQuery(null);
+    const input = textareaRef.current;
+    if (input) {
+      input.value = draft.text;
+      fitComposer(input);
+      if (focus) {
+        input.focus();
+        input.selectionStart = input.selectionEnd = draft.text.length;
+      }
+    }
+    setHasInput(draft.text.trim().length > 0);
+    setDraftRouting(draft.text);
+    setDiscussionRounds(0);
+  }, []);
+
+  useEffect(() => installMacCtrlClipboard(() => textareaRef.current, appendImages), [appendImages]);
   useEffect(() => installMacTextKeys(), []);
   const projectFolders = useMemo(
     () => [
@@ -598,6 +793,21 @@ export function App() {
     () => (overview ? scope : activeWs ? [activeWs] : []),
     [overview, scope, activeWs],
   );
+  function panelItem(
+    id: PanelId,
+    label: string,
+    extra?: Pick<RailItem, "badge" | "quiet">,
+  ): RailItem {
+    return {
+      id,
+      label,
+      icon: id,
+      active: openPanel === id,
+      telemetry: openPanel === id ? "panel.close" : id === "changes" ? "panel.diff" : `panel.${id}`,
+      onClick: () => togglePanel(id),
+      ...extra,
+    };
+  }
   const railItems: RailItem[] = [
     ...(activeProject
       ? [
@@ -612,42 +822,14 @@ export function App() {
           },
         ]
       : []),
-    {
-      id: "agents",
-      label: tr("agentsAndSessions"),
-      icon: "agents" as const,
-      active: openPanel === "agents",
+    panelItem("agents", tr("agentsAndSessions"), {
       badge:
         panelSessions.filter((w) => sessionState(w) === "working").length +
         workCount(panelSessions),
-      telemetry: openPanel === "agents" ? "panel.close" : "panel.agents",
-      onClick: () => togglePanel("agents"),
-    },
-    {
-      id: "files",
-      label: tr("files"),
-      icon: "files" as const,
-      active: openPanel === "files",
-      telemetry: openPanel === "files" ? "panel.close" : "panel.files",
-      onClick: () => togglePanel("files"),
-    },
-    {
-      id: "changes",
-      label: tr("changes"),
-      quiet: true,
-      icon: "changes" as const,
-      active: openPanel === "changes",
-      telemetry: openPanel === "changes" ? "panel.close" : "panel.diff",
-      onClick: () => togglePanel("changes"),
-    },
-    {
-      id: "stats",
-      label: "Session stats",
-      icon: "usage",
-      active: openPanel === "stats",
-      telemetry: openPanel === "stats" ? "panel.close" : "panel.stats",
-      onClick: () => togglePanel("stats"),
-    },
+    }),
+    panelItem("files", tr("files")),
+    panelItem("changes", tr("changes"), { quiet: true }),
+    panelItem("stats", tr("sessionStats")),
   ];
   const fileScope = activeWsId ?? "";
   const files =
@@ -659,24 +841,7 @@ export function App() {
   const roots = useMemo(() => fileRoots(scope), [scope]);
   // Opens a file named in the chat, relative to a workspace's folder: a
   // message delivered from another session names paths in that session's.
-  const fileOpener = useMemo(() => {
-    const byWs = new Map<string, (ref: string, options?: FileOpenOptions) => void>();
-    return (wsId: string) => {
-      let open = byWs.get(wsId);
-      if (!open) {
-        open = (ref, options) => {
-          recordTelemetry("chat.file_link");
-          showFile(
-            wsId,
-            options?.literalPath ? { path: ref, literalPath: true } : splitFileRef(ref),
-            fileScope,
-          );
-        };
-        byWs.set(wsId, open);
-      }
-      return open;
-    };
-  }, [showFile, fileScope]);
+  const fileOpener = useMemo(() => createFileOpeners(showFile, activeWsIdRef), [showFile]);
   const workspaceIds = useMemo(() => new Set(workspaces.map((w) => w.id)), [workspaces]);
   // Sidebar folder groups; explicit expand/collapse choices persist.
   const wsGroups = useMemo(() => groupWorkspaces(workspaces, projects), [workspaces, projects]);
@@ -690,12 +855,11 @@ export function App() {
       return {};
     }
   });
-  const toggleGroup = useCallback((key: string, expanded: boolean) => {
+  const toggleGroup = useCallback((key: string, expanded: boolean, onlyCollapsed = false) => {
     setGroupOverrides((prev) => {
+      if (onlyCollapsed && prev[key] !== false) return prev;
       const next = { ...prev, [key]: expanded };
-      try {
-        localStorage.setItem("wsGroupOverrides", JSON.stringify(next));
-      } catch {}
+      writeSetting("wsGroupOverrides", JSON.stringify(next));
       return next;
     });
   }, []);
@@ -706,15 +870,7 @@ export function App() {
   useEffect(() => {
     if (!activeWsId) return;
     const g = wsGroups.find((grp) => grp.workspaces.some((w) => w.id === activeWsId));
-    if (!g) return;
-    setGroupOverrides((prev) => {
-      if (prev[g.key] !== false) return prev;
-      const next = { ...prev, [g.key]: true };
-      try {
-        localStorage.setItem("wsGroupOverrides", JSON.stringify(next));
-      } catch {}
-      return next;
-    });
+    if (g) toggleGroup(g.key, true, true);
     // Deliberately keyed on the active workspace only: re-running on every
     // wsGroups identity change would instantly undo a manual collapse.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -737,25 +893,12 @@ export function App() {
   // workspace at call time; settled messages get an agents list that only
   // changes when an agent's name, look or model does, not with its
   // activity, which ticks every second while a tool runs.
-  const stopTask = useCallback(
-    (wsId: string, agentId: string, taskId: string) => {
-      cancelSubagent(wsId, agentId, taskId);
-    },
-    [cancelSubagent],
-  );
   const onCancelSubagent = useCallback(
     (agentId: string, taskId: string) => {
       const ws = activeWsRef.current;
-      if (ws) stopTask(ws.id, agentId, taskId);
+      if (ws) cancelSubagent(ws.id, agentId, taskId);
     },
-    [stopTask],
-  );
-  const onCancelQueued = useCallback(
-    (messageId: string) => {
-      const ws = activeWsRef.current;
-      if (ws) cancelQueued(ws.id, messageId);
-    },
-    [cancelQueued],
+    [cancelSubagent],
   );
   const onLoadDetails = useCallback(
     (messageId: string) => {
@@ -772,6 +915,31 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on how the agents look; see above
     [agentsLook],
   );
+  const workerAgentCache = useRef(new Map<string, { look: string; agent: AgentInfo }>());
+  const nextWorkerAgentCache = new Map<string, { look: string; agent: AgentInfo }>();
+  const workerAgents = new Map<string, AgentInfo>();
+  for (const w of workspaces) {
+    const source = w.agents.find((a) => a.isDefault) ?? w.agents[0];
+    if (!source) continue;
+    const look = [source.id, source.name, source.model, source.avatar, source.color].join("\u0000");
+    const cached = workerAgentCache.current.get(w.id);
+    // Keep the display-only identity still through runtime updates here and
+    // unrelated workspace changes; only visible sender fields reach the row.
+    const agent: AgentInfo =
+      cached?.look === look
+        ? cached.agent
+        : {
+            id: source.id,
+            name: source.name,
+            model: source.model,
+            avatar: source.avatar,
+            color: source.color,
+            isDefault: source.isDefault,
+          };
+    nextWorkerAgentCache.set(w.id, { look, agent });
+    workerAgents.set(w.id, agent);
+  }
+  workerAgentCache.current = nextWorkerAgentCache;
 
   const saveReadingPosition = useCallback(() => {
     const ws = activeWsRef.current;
@@ -812,6 +980,30 @@ export function App() {
     [onSelectWorkspace],
   );
 
+  useEffect(() => {
+    const sw = navigator.serviceWorker;
+    if (!sw) return;
+    const open = (event: MessageEvent) => {
+      const { type, wsId } = (event.data ?? {}) as { type?: unknown; wsId?: unknown };
+      if (type !== "yaat.open-workspace" || typeof wsId !== "string" || !wsId) return;
+      const url = new URL(location.href);
+      url.searchParams.set("ws", wsId);
+      history.replaceState(history.state, "", url);
+      setBoardProjectId(null);
+      setOpenPanel(null);
+      onSelectWorkspace(wsId);
+      // Keep an existing draft on a network outage; only login requires a navigation.
+      if (!connected)
+        void fetch("api/push/public-key")
+          .then((r) => {
+            if (r.status === 401) location.assign(url);
+          })
+          .catch(() => {});
+    };
+    sw.addEventListener("message", open);
+    return () => sw.removeEventListener("message", open);
+  }, [onSelectWorkspace, connected]);
+
   const agentActions = useMemo<AgentsPanelActions>(
     () => ({
       onOpen: (id) => {
@@ -820,22 +1012,21 @@ export function App() {
         openWorkspace(id);
       },
       onStop: interrupt,
-      onArchive: (id) => archiveWorkspace(id),
-      onRestore: (id) => unarchiveWorkspace(id),
-      onSetReporting: (id, reports) => setReporting(id, reports),
-      onHandBackToLead: (id) => handBackToLead(id),
+      onArchive: archiveWorkspace,
+      onRestore: unarchiveWorkspace,
+      onSetReporting: setReporting,
       onAddAgent: (id) => {
         recordTelemetry("dialog.add_agent", "open");
         setAddAgentFor(id);
       },
-      onClearContext: (id, agentId) => clearContext(id, agentId),
-      onRemoveAgent: (id, agentId) => removeAgent(id, agentId),
+      onClearContext: clearContext,
+      onRemoveAgent: removeAgent,
       // Through the chat, so the switch shows where it happened.
       onSetModel: (id, agentId, model) => void sendMessage(id, `/model ${model}`, agentId),
       onSetEffort: (id, agentId, effort) => void sendMessage(id, `/effort ${effort}`, agentId),
-      onStopTask: stopTask,
-      onCancelWake: (id, agentId) => cancelWakeup(id, agentId),
-      onStopAll: (id) => abort(id),
+      onStopTask: cancelSubagent,
+      onCancelWake: cancelWakeup,
+      onStopAll: abort,
     }),
     [
       openWorkspace,
@@ -843,11 +1034,10 @@ export function App() {
       archiveWorkspace,
       unarchiveWorkspace,
       setReporting,
-      handBackToLead,
       clearContext,
       removeAgent,
       sendMessage,
-      stopTask,
+      cancelSubagent,
       cancelWakeup,
       abort,
     ],
@@ -901,7 +1091,7 @@ export function App() {
   // Merely having the session open does not read a result below the reader.
   const attended = usePageAttended();
   const activeUnread = activeWs?.unread ?? 0;
-  const activeLoaded = activeWs?.messagesLoaded ?? true;
+  const activeLoaded = activeWs ? !!activeWs.messagesLoaded : true;
   useEffect(() => {
     if (
       activeWsId &&
@@ -910,7 +1100,6 @@ export function App() {
       attended &&
       connected &&
       !boardProjectId &&
-      !showUsage &&
       stuckToBottomRef.current
     ) {
       markSeen(activeWsId);
@@ -922,7 +1111,6 @@ export function App() {
     attended,
     connected,
     boardProjectId,
-    showUsage,
     following,
     markSeen,
   ]);
@@ -945,6 +1133,42 @@ export function App() {
     pages: number;
     fromSearch: boolean;
   } | null>(null);
+  // Prepending shifts existing rows. Keep the measured, visible anchor
+  // through the window selection on the same commit (including on Safari).
+  const anchorRef = useRef<{
+    wsId: string;
+    firstId: string;
+    height: number;
+    top: number;
+    position: ReadingPosition;
+  } | null>(null);
+  const transcriptMessages = activeWs?.messages ?? NO_MESSAGES;
+  const previousPage = anchorRef.current;
+  const prependAnchor =
+    previousPage &&
+    previousPage.wsId === activeWs?.id &&
+    previousPage.firstId !== transcriptMessages[0]?.id &&
+    previousPage.position.following === false
+      ? previousPage.position
+      : undefined;
+  const repliedInputIds = useMemo(
+    () => new Set(transcriptMessages.map((msg) => msg.replyTo)),
+    [transcriptMessages],
+  );
+  const choiceWorkspaceId = activeWs?.id;
+  // A workspace switch used to remount and reset every fold.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const transcriptChoices = useMemo((): TranscriptChoices => new Map(), [choiceWorkspaceId]);
+  const getReadingPosition = useCallback((id: string) => readingPositions.current.get(id), []);
+  const transcript = useTranscriptWindow({
+    workspaceId: activeWs?.id,
+    messages: activeWs?.messagesLoaded ? transcriptMessages : undefined,
+    getReadingPosition,
+    prependAnchor,
+    jumpId: pendingJump && pendingJump.wsId === activeWsId ? `msg-${pendingJump.msgId}` : undefined,
+    scroller: messagesContainerRef,
+  });
+  const { moveTo: setTranscriptPosition } = transcript;
   const jumpHighlightTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const clearJumpHighlight = useCallback(() => {
     clearTimeout(jumpHighlightTimerRef.current);
@@ -981,6 +1205,11 @@ export function App() {
   useEffect(() => {
     if (activeWsId) {
       try {
+        const url = new URL(location.href);
+        if (url.searchParams.has("ws") && url.searchParams.get("ws") !== activeWsId) {
+          url.searchParams.set("ws", activeWsId);
+          history.replaceState(history.state, "", url);
+        }
         localStorage.setItem("activeWsId", activeWsId);
       } catch {}
     }
@@ -995,88 +1224,81 @@ export function App() {
 
   useEffect(() => {
     if (prevWsIdRef.current && prevWsIdRef.current !== activeWsId) {
-      inputMapRef.current.set(prevWsIdRef.current, textareaRef.current?.value ?? "");
+      saveCurrentDraft(prevWsIdRef.current);
     }
     prevWsIdRef.current = activeWsId;
-    const restored = activeWsId ? (inputMapRef.current.get(activeWsId) ?? "") : "";
-    const el = textareaRef.current;
-    if (el) {
-      el.value = restored;
-      el.style.height = "36px";
-      el.style.height = Math.min(el.scrollHeight, 120) + "px";
-      if (focusComposerRef.current) {
-        focusComposerRef.current = false;
-        el.focus();
-        el.selectionStart = el.selectionEnd = restored.length;
-      }
-    }
-    setHasInput(restored.trim().length > 0);
-    setDraftRouting(restored);
-    setDiscussionRounds(0);
-  }, [activeWsId]);
+    if (!activeWsId) return;
+    const restored = draftsRef.current.get(activeWsId) ?? storeDraft(activeWsId, EMPTY_DRAFT);
+    applyDraft(activeWsId, restored, focusComposerRef.current);
+    focusComposerRef.current = false;
+  }, [activeWsId, applyDraft, saveCurrentDraft, storeDraft]);
 
+  // Text saves eagerly in handleTextareaChange; the other complete-draft
+  // fields arrive through React state and are committed here.
+  useEffect(() => {
+    if (activeWsId && prevWsIdRef.current === activeWsId) saveCurrentDraft(activeWsId);
+  }, [activeWsId, pendingImages, quotedMsg, targetOverride, saveCurrentDraft]);
+
+  useLayoutEffect(() => setActiveTranscript(activeWsId), [activeWsId, setActiveTranscript]);
+  const [coldPage, setColdPage] = useState<{ id: string; epoch: number; pending: boolean } | null>(
+    null,
+  );
+  const requestNewest = useCallback(
+    (id: string) => {
+      const ws = activeWsRef.current;
+      const sent = loadMessages(id);
+      if (ws?.id === id && !ws.messagesLoaded && !ws.messages.length) {
+        setColdPage({ id, epoch: connectionEpoch, pending: sent });
+      }
+    },
+    [connectionEpoch, loadMessages],
+  );
   // Also on every reconnect: the newest page resyncs in place, without
   // touching the draft or the reader's scroll position.
-  useEffect(() => {
-    if (activeWsId && connected) loadMessages(activeWsId);
-  }, [activeWsId, connected, loadMessages]);
+  useLayoutEffect(() => {
+    if (activeWsId && connected && snapshotReady) requestNewest(activeWsId);
+  }, [activeWsId, connected, snapshotReady, requestNewest]);
+  useLayoutEffect(() => {
+    if (!coldPage) return;
+    if (activeLoaded || transcriptMessages.length || !connected) setColdPage(null);
+    else if (lastError && coldPage.pending) setColdPage({ ...coldPage, pending: false });
+  }, [activeLoaded, transcriptMessages.length, connected, lastError, coldPage]);
 
   // The open workspace dropped its history (archived while in view, e.g. by
   // a project's lead): fetch it again rather than spin until a switch.
   const loadedRef = useRef({ id: activeWsId, loaded: activeLoaded });
-  useEffect(() => {
+  useLayoutEffect(() => {
     const prev = loadedRef.current;
     loadedRef.current = { id: activeWsId, loaded: activeLoaded };
     if (connected && activeWsId && prev.id === activeWsId && prev.loaded && !activeLoaded) {
-      loadMessages(activeWsId);
+      requestNewest(activeWsId);
     }
-  }, [activeWsId, activeLoaded, connected, loadMessages]);
+  }, [activeWsId, activeLoaded, connected, requestNewest]);
 
-  // Prepending a page shifts existing messages down; Safari has no
-  // overflow-anchor, so remember the previous first message's exact offset
-  // relative to the scroller (scrollHeight is integer-rounded and also grows
-  // from bottom streaming, which causes sub-pixel drift or jumps).
-  const anchorRef = useRef<{
-    wsId: string;
-    firstId: string;
-    height: number;
-    top: number;
-    firstOffset: number | null;
-  } | null>(null);
-  const measureAnchorOffset = useCallback((el: HTMLElement, firstId: string): number | null => {
-    const firstEl = document.getElementById(`msg-${firstId}`);
-    if (!firstEl || !el.contains(firstEl)) return null;
-    const rect = firstEl.getBoundingClientRect();
-    // jsdom has zero-sized layout rects; fall back to scrollHeight there.
-    if (rect.height === 0 && rect.width === 0) return null;
-    return rect.top - el.getBoundingClientRect().top;
+  const rememberHistoryAnchor = useCallback((wsId: string, firstId: string) => {
+    const el = messagesContainerRef.current;
+    if (el) {
+      anchorRef.current = {
+        wsId,
+        firstId,
+        height: el.scrollHeight,
+        top: el.scrollTop,
+        position: rememberReadingPosition(el, false),
+      };
+    }
   }, []);
-  const rememberHistoryAnchor = useCallback(
-    (wsId: string, firstId: string) => {
-      const el = messagesContainerRef.current;
-      if (el) {
-        anchorRef.current = {
-          wsId,
-          firstId,
-          height: el.scrollHeight,
-          top: el.scrollTop,
-          firstOffset: measureAnchorOffset(el, firstId),
-        };
-      }
-    },
-    [measureAnchorOffset],
-  );
   const onMessagesScroll = useCallback(() => {
     const el = messagesContainerRef.current;
-    if (!el || !activeWs || readingSession.current !== activeWs.id || activeWs.loadingOlder) return;
-    if (el.scrollTop < 80 && activeWs.hasMore) {
-      const oldest = activeWs.messages[0];
+    const ws = activeWsRef.current;
+    if (!el || !ws || readingSession.current !== ws.id || ws.loadingOlder) return;
+    if (el.scrollTop < 80 && ws.hasMore) {
+      const oldest = ws.messages[0];
       if (oldest) {
-        rememberHistoryAnchor(activeWs.id, oldest.id);
-        loadMessages(activeWs.id, oldest.timestamp);
+        rememberHistoryAnchor(ws.id, oldest.id);
+        loadMessages(ws.id, oldest.timestamp);
       }
     }
-  }, [activeWs, loadMessages, rememberHistoryAnchor]);
+  }, [loadMessages, rememberHistoryAnchor]);
 
   const prevMsgCountRef = useRef(0);
   // Whether a growing reply keeps the view pinned to its end. Any upward
@@ -1098,7 +1320,7 @@ export function App() {
     setLatestVisible(isLatestMessageVisible(el, latestId));
   }, []);
 
-  const onMessagesScrollTrack = useCallback(() => {
+  const onMessagesScrollTrack = () => {
     const el = messagesContainerRef.current;
     if (!el) return;
     const anchor = anchorRef.current;
@@ -1106,7 +1328,7 @@ export function App() {
       // Keep the reader's latest position if they scroll while a page is in flight.
       anchor.height = el.scrollHeight;
       anchor.top = el.scrollTop;
-      anchor.firstOffset = measureAnchorOffset(el, anchor.firstId);
+      anchor.position = rememberReadingPosition(el, false);
     }
     syncLatestVisible();
     // A jump is not a request to reattach to the bottom or load another page.
@@ -1122,9 +1344,11 @@ export function App() {
     }
     lastScrollTopRef.current = el.scrollTop;
     setFollowing(stuckToBottomRef.current);
+    // Commit the visible window before reading an anchor from a spacer.
+    if (transcript.track(el, stuckToBottomRef.current)) return;
     if (moved || wasFollowing !== stuckToBottomRef.current) saveReadingPosition();
     onMessagesScroll();
-  }, [measureAnchorOffset, onMessagesScroll, saveReadingPosition, syncLatestVisible]);
+  };
 
   // The composer growing (a long draft, the command list) takes the
   // transcript's room from below: a reader at the end stays there. Keyed on
@@ -1154,6 +1378,18 @@ export function App() {
           gap > 1
         ) {
           el.scrollTop = el.scrollHeight;
+        } else if (
+          !stuckToBottomRef.current &&
+          Math.abs(el.scrollTop - lastScrollTopRef.current) < 1
+        ) {
+          // Safari may not anchor a row when a deferred detail, font, or
+          // spacer above it changes height. Don't undo an actual native
+          // scroll (including the bottom collapse control's focus jump).
+          const saved = readingPositions.current.get(readingSession.current ?? "");
+          if (saved?.following === false && readingAnchorElement(el, saved.id)) {
+            restoreReadingPosition(el, saved);
+            lastScrollTopRef.current = el.scrollTop;
+          }
         }
       }
       syncLatestVisible();
@@ -1187,7 +1423,7 @@ export function App() {
   // while something streams (or just finished): a reply growing because the
   // reader opened a box must stay where they tapped.
   useLayoutEffect(() => {
-    const msgs = activeWs?.messages ?? [];
+    const msgs = transcriptMessages;
     const el = messagesContainerRef.current;
     if (!el || !activeWs || !activeWs.messagesLoaded) {
       readingSession.current = null;
@@ -1203,13 +1439,13 @@ export function App() {
       activeWs.hasMore &&
       oldest &&
       oldest.timestamp >= saved.timestamp &&
-      !readingAnchorElement(el, saved.id)
+      !transcript.geometry.indexById.has(saved.id ?? "")
     ) {
       readingSession.current = null;
       stuckToBottomRef.current = false;
       setFollowing(false);
       syncLatestVisible();
-      if (connected && !activeWs.loadingOlder)
+      if (connected && snapshotReady && !activeWs.loadingOlder)
         loadMessages(activeWs.id, oldest.timestamp, JUMP_PAGE);
       return;
     }
@@ -1218,6 +1454,7 @@ export function App() {
       setFollowing(saved.following);
       readingSession.current = activeWs.id;
       anchorRef.current = null;
+      transcript.pendingRestore.current = null;
       prevMsgCountRef.current = msgs.length;
       wasStreamingRef.current = msgs.some((m) => m.status === "streaming");
       restoreReadingPosition(el, saved);
@@ -1225,6 +1462,16 @@ export function App() {
       lastScrollTopRef.current = el.scrollTop;
       syncLatestVisible();
       return;
+    }
+    const pending = transcript.pendingRestore.current;
+    if (pending?.workspaceId === activeWs.id) {
+      transcript.pendingRestore.current = null;
+      restoreReadingPosition(el, pending.position);
+      jumpScrollTopRef.current = el.scrollTop;
+      lastScrollTopRef.current = el.scrollTop;
+      saveReadingPosition();
+      syncLatestVisible();
+      if (pending.backfill) onMessagesScroll();
     }
     const prevCount = prevMsgCountRef.current;
     prevMsgCountRef.current = msgs.length;
@@ -1234,18 +1481,38 @@ export function App() {
     const anchor = anchorRef.current;
     if (anchor && el && anchor.wsId === activeWs?.id && msgs[0]?.id !== anchor.firstId) {
       anchorRef.current = null;
-      const nowOffset = measureAnchorOffset(el, anchor.firstId);
-      // Viewport-relative measurements already include native scroll anchoring.
-      el.scrollTop =
-        anchor.firstOffset !== null && nowOffset !== null
-          ? el.scrollTop + (nowOffset - anchor.firstOffset)
-          : anchor.top + (el.scrollHeight - anchor.height);
+      const position = anchor.position;
+      // Relative coordinates include any compensation performed by the browser.
+      if (!position.following && position.id && readingAnchorElement(el, position.id)) {
+        restoreReadingPosition(el, position);
+        // Replacing estimated spacers with newly measured rows can change
+        // the range again. Carry the same measured anchor into that commit.
+        setTranscriptPosition(el, position);
+      } else {
+        el.scrollTop = anchor.top + (el.scrollHeight - anchor.height);
+      }
+      jumpScrollTopRef.current = el.scrollTop;
+      lastScrollTopRef.current = el.scrollTop;
+      saveReadingPosition();
       syncLatestVisible();
       return;
     }
     if (msgs.length > prevCount || streaming || wasStreaming) followTail(el);
     syncLatestVisible();
-  }, [activeWs, connected, followTail, loadMessages, measureAnchorOffset, syncLatestVisible]);
+  }, [
+    activeWs,
+    connected,
+    followTail,
+    loadMessages,
+    onMessagesScroll,
+    setTranscriptPosition,
+    saveReadingPosition,
+    snapshotReady,
+    syncLatestVisible,
+    transcript.geometry,
+    transcript.pendingRestore,
+    transcriptMessages,
+  ]);
 
   // A starting row can grow the tail without adding a message.
   const onStartingRow = useCallback(
@@ -1278,8 +1545,9 @@ export function App() {
     setHighlightMsgId(null);
     jumpScrollTopRef.current = null;
     anchorRef.current = null;
-    el.scrollTop = el.scrollHeight;
     stuckToBottomRef.current = true;
+    setTranscriptPosition(el, { following: true });
+    el.scrollTop = el.scrollHeight;
     lastScrollTopRef.current = el.scrollTop;
     if (activeWsId) readingPositions.current.set(activeWsId, { following: true });
     setFollowing(true);
@@ -1295,11 +1563,11 @@ export function App() {
       return;
     }
     if (!activeWs || !activeWs.messagesLoaded) return;
-    if (activeWs.messages.some((m) => m.id === jump.msgId)) {
-      setPendingJump(null);
+    if (transcript.geometry.indexById.has(`msg-${jump.msgId}`)) {
       const target = document.getElementById(`msg-${jump.msgId}`);
       const scroller = messagesContainerRef.current;
       if (!target || !scroller?.contains(target)) return;
+      setPendingJump(null);
       setHighlightMsgId(jump.msgId);
       stuckToBottomRef.current = false;
       setFollowing(false);
@@ -1308,13 +1576,21 @@ export function App() {
       target.scrollIntoView({ behavior: "instant", block: "center" });
       const after = scroller.scrollTop;
       lastScrollTopRef.current = after;
+      // Keep the target and its measured alignment when the next window
+      // replaces the jump/prepend window. A tall target can be centered deep inside.
+      setTranscriptPosition(scroller, {
+        following: false,
+        id: target.id,
+        offset: target.getBoundingClientRect().top - scroller.getBoundingClientRect().top,
+        top: after,
+      });
       saveReadingPosition();
       if (after !== before) jumpScrollTopRef.current = after;
       syncLatestVisible();
       jumpHighlightTimerRef.current = setTimeout(() => setHighlightMsgId(null), 2000);
       return;
     }
-    if (activeWs.loadingOlder) return;
+    if (!connected || !snapshotReady || activeWs.loadingOlder) return;
     const oldest = activeWs.messages[0];
     if (activeWs.hasMore && oldest && jump.pages < JUMP_MAX_PAGES) {
       // Keep the viewport anchored in case the target never turns up.
@@ -1323,16 +1599,20 @@ export function App() {
       setPendingJump({ ...jump, pages: jump.pages + 1 });
     } else {
       setPendingJump(null);
-      if (jump.fromSearch) setNotice(t("messageGone"));
+      if (jump.fromSearch) setNotice("That message is no longer in the history.");
     }
   }, [
     pendingJump,
     activeWsId,
     activeWs,
+    connected,
+    snapshotReady,
     loadMessages,
     rememberHistoryAnchor,
     saveReadingPosition,
+    setTranscriptPosition,
     syncLatestVisible,
+    transcript.geometry,
   ]);
 
   const isAnyRunning = activeWs?.agents.some(isAgentActive) ?? false;
@@ -1342,10 +1622,9 @@ export function App() {
   const [lockedTargets, setLockedTargets] = useState<Record<string, string>>({});
   const lockedTargetsRef = useRef(lockedTargets);
   lockedTargetsRef.current = lockedTargets;
-
   const [draftRouting, setDraftRouting] = useState("");
   const [discussionRounds, setDiscussionRounds] = useState<DiscussionRounds>(0);
-  const lockedAgentId = activeWs ? (lockedTargets[activeWs.id] ?? null) : null;
+  const lockedAgentId = activeWs ? (lockedTargets[activeWs.id] ?? targetOverride) : null;
   const targetState = useMemo(
     () => resolveTargetState(activeWs?.agents ?? [], lockedAgentId, draftRouting),
     [activeWs?.agents, lockedAgentId, draftRouting],
@@ -1416,20 +1695,13 @@ export function App() {
   });
 
   const setDivText = useCallback(
-    (text: string) => {
-      if (activeWsId) inputMapRef.current.set(activeWsId, text);
-      const el = textareaRef.current;
-      if (el) {
-        el.value = text;
-        el.focus();
-        el.selectionStart = el.selectionEnd = text.length;
-        el.style.height = "36px";
-        el.style.height = Math.min(el.scrollHeight, 120) + "px";
-      }
-      setHasInput(text.trim().length > 0);
-      setDraftRouting(text);
+    (text: string, target: string | null = null) => {
+      const wsId = activeWsIdRef.current;
+      if (!wsId) return;
+      const stored = storeDraft(wsId, { ...currentDraft(), text, target });
+      applyDraft(wsId, stored, true);
     },
-    [activeWsId, setDraftRouting],
+    [applyDraft, currentDraft, storeDraft],
   );
 
   const handleSelectTarget = useCallback(
@@ -1471,6 +1743,59 @@ export function App() {
     [handleSelectTarget],
   );
 
+  const onCancelQueued = useCallback(
+    (message: Message) => {
+      const ws = activeWsRef.current;
+      if (!ws) return;
+      const authorized = saveCurrentDraft(ws.id);
+      void cancelQueued(ws.id, message.id).then((outcome) => {
+        let cancelled: Message | undefined;
+        if (outcome.kind === "cancelled") cancelled = outcome.message;
+        else if (outcome.kind === "unknown") {
+          if (outcome.removed) cancelled = message;
+          else {
+            showError(t("queueCancelUnconfirmed"));
+            return;
+          }
+        } else return;
+        if (!cancelled || !canRestoreQueuedDraft(cancelled)) return;
+
+        const recovered: ComposerDraft = {
+          text: cancelled.content,
+          quote: cancelled.quote
+            ? {
+                id: cancelled.quote.messageId,
+                wsId: cancelled.quote.workspaceId ?? ws.id,
+                agentId: cancelled.quote.agentId,
+                content: cancelled.quote.content,
+                from: cancelled.quote.from,
+              }
+            : null,
+          images: (cancelled.images ?? []).map((uploaded) => ({
+            file: null,
+            preview: uploaded.url,
+            uploaded,
+          })),
+          target: cancelled.queuedFor ?? null,
+        };
+        // A newer draft was never approved for replacement. Keep the
+        // recovered draft for the next successful send of that newer one.
+        if (draftsRef.current.get(ws.id)?.revision !== authorized.revision) {
+          recoveredDraftsRef.current.set(ws.id, recovered);
+          setNotice(t("newerDraftKept"));
+          return;
+        }
+        recoveredDraftsRef.current.delete(ws.id);
+        const stored = storeDraft(ws.id, recovered);
+        applyDraft(ws.id, stored, true);
+        for (const image of authorized.images) {
+          if (image.file && !recovered.images.includes(image)) URL.revokeObjectURL(image.preview);
+        }
+      });
+    },
+    [applyDraft, cancelQueued, saveCurrentDraft, showError, storeDraft],
+  );
+
   // Lines picked in the Files panel, quoted into the composer under their
   // path (relative to the session's folder when inside it; in backticks, so
   // an absolute one does not open the message as a slash command), ready for
@@ -1504,7 +1829,7 @@ export function App() {
       const onLead = activeWsIdRef.current === leadId;
       const draft = onLead
         ? (textareaRef.current?.value ?? "")
-        : (inputMapRef.current.get(leadId) ?? "");
+        : (draftsRef.current.get(leadId)?.text ?? "");
       const prefix = t("aboutObjective", { id: objectiveId });
       const text = draft.trim() ? `${draft.trimEnd()}\n${prefix}` : prefix;
       setBoardProjectId(null);
@@ -1512,11 +1837,12 @@ export function App() {
         setDivText(text);
         return;
       }
-      inputMapRef.current.set(leadId, text);
+      const current = draftsRef.current.get(leadId) ?? EMPTY_DRAFT;
+      storeDraft(leadId, { ...current, text });
       focusComposerRef.current = true;
       openWorkspace(leadId);
     },
-    [boardProjectId, setDivText, openWorkspace],
+    [boardProjectId, setDivText, openWorkspace, storeDraft],
   );
   const openSessionFromBoard = useCallback(
     (id: string) => {
@@ -1548,18 +1874,14 @@ export function App() {
     [setDivText],
   );
 
-  const handleFileSelect = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files || []);
-    const newImages = files
-      .filter((f) => f.type.startsWith("image/"))
-      .map((file) => ({ file, preview: URL.createObjectURL(file) }));
-    setPendingImages((prev) => [...prev, ...newImages]);
+  const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    appendImages(Array.from(e.target.files ?? []).filter((f) => f.type.startsWith("image/")));
     e.target.value = "";
-  }, []);
+  };
 
   const removePendingImage = useCallback((index: number) => {
     setPendingImages((prev) => {
-      URL.revokeObjectURL(prev[index].preview);
+      if (prev[index].file) URL.revokeObjectURL(prev[index].preview);
       return prev.filter((_, i) => i !== index);
     });
   }, []);
@@ -1567,29 +1889,40 @@ export function App() {
   // Set while a send is in flight (uploading, or waiting on a liveness probe)
   // so a second tap cannot send the same draft twice.
   const [sending, setSending] = useState(false);
-  const hasDraft = hasInput || pendingImages.length > 0;
-  const showPrimary = !targetBusy || hasDraft || sending || uploading;
+  const composerHasDraft = useCallback(() => {
+    const draft = currentDraft();
+    return !!(draft.text.trim() || draft.quote || draft.images.length);
+  }, [currentDraft]);
+  const canSend = hasInput || pendingImages.length > 0;
+  const showPrimary = !targetBusy || canSend || sending || uploading;
+  const primaryLabel = uploading ? tr("uploading") : targetBusy ? tr("queue") : tr("send");
   const sendingRef = useRef(false);
   const handleSend = useCallback(async () => {
-    const text = (textareaRef.current?.value ?? "").trim();
     const ws = activeWsRef.current;
+    const draft = currentDraft();
+    const text = draft.text.trim();
     if (
-      (!text && pendingImages.length === 0) ||
+      (!text && draft.images.length === 0) ||
       !ws ||
       activeProjectRef.current?.status === "sealed" ||
       sendingRef.current
     ) {
       return;
     }
+    const submitted = saveCurrentDraft(ws.id);
     sendingRef.current = true;
     setSending(true);
     let outcome: Awaited<ReturnType<typeof sendMessage>>;
     try {
       let images: Array<{ name: string; url: string }> | undefined;
-      if (pendingImages.length > 0) {
+      if (submitted.images.length > 0) {
         setUploading(true);
         try {
-          images = await Promise.all(pendingImages.map(({ file }) => uploadImage(file)));
+          images = await Promise.all(
+            submitted.images.map((image) =>
+              image.uploaded ? Promise.resolve(image.uploaded) : uploadImage(image.file!),
+            ),
+          );
         } catch (e) {
           console.error("Image upload failed:", e);
           showError(t("imageUploadFailed", { error: e instanceof Error ? e.message : String(e) }));
@@ -1600,7 +1933,7 @@ export function App() {
       }
       const { sendTarget, targetAgents } = resolveTargetState(
         ws.agents,
-        lockedTargetsRef.current[ws.id],
+        lockedTargetsRef.current[ws.id] ?? submitted.target ?? null,
         text,
       );
       outcome = await sendMessage(
@@ -1608,8 +1941,14 @@ export function App() {
         text,
         sendTarget,
         images,
-        quotedMsg
-          ? { messageId: quotedMsg.id, agentId: quotedMsg.agentId, content: quotedMsg.content }
+        submitted.quote
+          ? {
+              messageId: submitted.quote.id,
+              agentId: submitted.quote.agentId,
+              content: submitted.quote.content,
+              workspaceId: submitted.quote.wsId,
+              from: submitted.quote.from,
+            }
           : undefined,
         "composer",
         targetAgents.length > 1 ? discussionRounds : undefined,
@@ -1621,78 +1960,36 @@ export function App() {
     // Retain only a definitively unsent draft. An unknown delivery may
     // already be in the conversation; don't leave it ready for a double-send.
     if (outcome === "not_sent" || outcome === "rejected") return;
-    if (pendingImages.length > 0) {
-      pendingImages.forEach((img) => URL.revokeObjectURL(img.preview));
-      setPendingImages([]);
+    const current = draftsRef.current.get(ws.id);
+    for (const image of submitted.images) {
+      if (image.file && !current?.images.includes(image)) URL.revokeObjectURL(image.preview);
     }
-    setQuotedMsg(null);
-    inputMapRef.current.set(ws.id, "");
-    // A send held by a liveness probe can complete after the reader moved to
-    // another workspace or kept typing: that draft is not the one sent.
-    const el = textareaRef.current;
-    if (activeWsRef.current?.id !== ws.id) return;
-    if (el && el.value.trim() !== text) {
-      inputMapRef.current.set(ws.id, el.value);
-      setDraftRouting(el.value);
-      return;
-    }
-    setDraftRouting("");
-    setDiscussionRounds(0);
-    setMentionQuery(null);
-    setCmdQuery(null);
-    if (el) {
-      el.value = "";
-      el.style.height = "36px";
-    }
-    setHasInput(false);
-  }, [sendMessage, showError, pendingImages, quotedMsg, discussionRounds]);
+    // A slow send must not clear a newer or concurrently recovered draft.
+    if (current?.revision !== submitted.revision) return;
+    const recovered = recoveredDraftsRef.current.get(ws.id);
+    recoveredDraftsRef.current.delete(ws.id);
+    const next = storeDraft(ws.id, recovered ?? EMPTY_DRAFT);
+    applyDraft(ws.id, next);
+  }, [
+    applyDraft,
+    currentDraft,
+    discussionRounds,
+    saveCurrentDraft,
+    sendMessage,
+    showError,
+    storeDraft,
+  ]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (isImeKeyEvent(e, composingRef.current, compositionEndTsRef.current)) return;
-    if (cmdQuery !== null && filteredCmds.length > 0) {
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        setCmdIdx((i) => (i + 1) % filteredCmds.length);
-        return;
-      }
-      if (e.key === "ArrowUp") {
-        e.preventDefault();
-        setCmdIdx((i) => (i - 1 + filteredCmds.length) % filteredCmds.length);
-        return;
-      }
-      if (e.key === "Enter" || e.key === "Tab") {
-        e.preventDefault();
-        applyCommand(filteredCmds[cmdIdx].name);
-        return;
-      }
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setCmdQuery(null);
-        return;
-      }
-    }
-    if (mentionQuery !== null && mentionAgents.length > 0) {
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        setMentionIdx((i) => (i + 1) % mentionAgents.length);
-        return;
-      }
-      if (e.key === "ArrowUp") {
-        e.preventDefault();
-        setMentionIdx((i) => (i - 1 + mentionAgents.length) % mentionAgents.length);
-        return;
-      }
-      if (e.key === "Enter" || e.key === "Tab") {
-        e.preventDefault();
-        applyMention(mentionAgents[mentionIdx].name);
-        return;
-      }
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setMentionQuery(null);
-        return;
-      }
-    }
+    if (chooseSuggestion(e, filteredCmds, cmdIdx, setCmdIdx, applyCommand, () => setCmdQuery(null)))
+      return;
+    if (
+      chooseSuggestion(e, mentionAgents, mentionIdx, setMentionIdx, applyMention, () =>
+        setMentionQuery(null),
+      )
+    )
+      return;
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       void handleSend();
@@ -1709,11 +2006,10 @@ export function App() {
     const val = el.value;
     const has = val.trim().length > 0;
     if (has !== hasInput) setHasInput(has);
-    if (activeWsId) inputMapRef.current.set(activeWsId, val);
     setDraftRouting(val);
+    if (activeWsId) saveCurrentDraft(activeWsId);
 
-    el.style.height = "36px";
-    el.style.height = Math.min(el.scrollHeight, 120) + "px";
+    fitComposer(el);
 
     const before = val.slice(0, el.selectionStart);
 
@@ -1735,6 +2031,47 @@ export function App() {
   };
 
   const backgroundAttention = summarizeAttention(workspaces, activeWsId, projects);
+  const inactiveBytes = useMemo(
+    () => inactiveTranscriptBytes(workspaces, activeWsId),
+    [workspaces, activeWsId],
+  );
+
+  const panelChrome = {
+    pinned: panelPinned,
+    maximized: panelMax,
+    inset: sidebarWidth,
+    onPin: togglePin,
+    onMaximize: toggleMax,
+    onClose: closePanel,
+  };
+  const listChrome = { ...panelChrome, width: listWidth, onWidth: setListWidth };
+  const filesChrome = {
+    ...panelChrome,
+    kind: "wide" as const,
+    flush: true,
+    width: filesWidth,
+    onWidth: setFilesWidth,
+  };
+
+  const toasts = (notice || lastError) && (
+    <div className="toasts">
+      {notice && (
+        <div
+          className="info-toast"
+          role="status"
+          onClick={() => setNotice(null)}
+          title={tr("dismiss")}
+        >
+          {notice}
+        </div>
+      )}
+      {lastError && (
+        <div className="error-toast" onClick={clearError} title={tr("dismiss")}>
+          ⚠ {lastError}
+        </div>
+      )}
+    </div>
+  );
 
   return (
     <SessionLinkContext.Provider value={sessionLinks}>
@@ -1744,21 +2081,7 @@ export function App() {
         onClickCapture={recordTelemetryEvent}
         onFocusCapture={recordTelemetryEvent}
       >
-        {notice && (
-          <div
-            className="info-toast"
-            role="status"
-            onClick={() => setNotice(null)}
-            title={tr("dismiss")}
-          >
-            {notice}
-          </div>
-        )}
-        {lastError && (
-          <div className="error-toast" onClick={clearError} title={tr("dismiss")}>
-            ⚠ {lastError}
-          </div>
-        )}
+        {!activeWs && toasts}
         {otherDialog && (
           <div className="ui-dialog-alert" role="alert">
             <span>
@@ -1811,7 +2134,6 @@ export function App() {
             onRenameProject={renameProject}
             onRestoreProject={onRestoreProject}
             onDebugSnapshot={takeSnapshot}
-            onOpenUsage={() => setShowUsage(true)}
           />
         </div>
 
@@ -1914,12 +2236,19 @@ export function App() {
               </div>
 
               <div
-                key={activeWs.id}
                 className="messages"
                 ref={messagesContainerRef}
                 onScroll={onMessagesScrollTrack}
+                onKeyDown={transcript.tabAcrossWindow}
               >
-                <div className="messages-content">
+                <div
+                  className="messages-content"
+                  ref={transcript.content}
+                  data-inactive-transcript-bytes={inactiveBytes}
+                  data-loaded-messages={
+                    activeWs.messagesLoaded ? transcriptMessages.length : undefined
+                  }
+                >
                   <SubagentTraceContext.Provider value={traceConnection}>
                     <FileOpenContext.Provider value={fileOpener(activeWs.id)}>
                       <LocalDayProvider>
@@ -1927,6 +2256,18 @@ export function App() {
                           const msgs = activeWs.messages;
                           const total = msgs.length;
                           if (!activeWs.messagesLoaded) {
+                            if (total === 0 && connected && snapshotReady && !lastError) {
+                              // Do not mount an eager hint before the request's layout effect.
+                              if (
+                                coldPage?.id !== activeWs.id ||
+                                coldPage.epoch !== connectionEpoch
+                              )
+                                return null;
+                              if (coldPage.pending)
+                                return (
+                                  <ColdHistoryHint key={`${activeWs.id}:${connectionEpoch}`} />
+                                );
+                            }
                             return (
                               <HistoryHint
                                 hasMore={false}
@@ -1945,7 +2286,20 @@ export function App() {
                               </div>
                             );
                           }
-                          const repliedInputIds = new Set(msgs.map((msg) => msg.replyTo));
+                          let next = 0;
+                          const spacer = (before: number, after: number) =>
+                            before < after ? (
+                              <div
+                                key={`space-${before}`}
+                                aria-hidden="true"
+                                style={{
+                                  height:
+                                    transcript.geometry.offsets[after] -
+                                    transcript.geometry.offsets[before],
+                                  overflowAnchor: "none",
+                                }}
+                              />
+                            ) : null;
                           return (
                             <>
                               <HistoryHint
@@ -1954,59 +2308,91 @@ export function App() {
                                 loaded
                                 count={total}
                               />
-                              {msgs.map((msg, i) => {
-                                const prev = i > 0 ? msgs[i - 1] : null;
-                                const compact =
-                                  !!prev &&
-                                  msg.kind === "agent" &&
-                                  prev.kind === "agent" &&
-                                  !!msg.turnId &&
-                                  msg.turnId === prev.turnId;
-                                const next = msgs[i + 1];
-                                const isTurnTail = !(
-                                  next &&
-                                  msg.kind === "agent" &&
-                                  next.kind === "agent" &&
-                                  msg.turnId &&
-                                  next.turnId === msg.turnId
-                                );
-                                const item = (
-                                  <MessageItem
-                                    user={user}
-                                    msg={msg}
-                                    agents={
-                                      msg.status === "streaming" ||
-                                      msg.pendingDelivery === "starting"
-                                        ? activeWs.agents
-                                        : settledAgents
-                                    }
-                                    compact={compact}
-                                    highlight={msg.id === highlightMsgId}
-                                    hasReply={repliedInputIds.has(msg.id)}
-                                    onStartingRow={onStartingRow}
-                                    onQuote={handleQuote}
-                                    onJumpToMessage={jumpToMessageInActiveWs}
-                                    onCancelSubagent={onCancelSubagent}
-                                    onCancelQueued={onCancelQueued}
-                                    onLoadDetails={onLoadDetails}
-                                    onOpenWorkspace={openWorkspace}
-                                    onMentionAgent={projectSealed ? undefined : handleMentionAgent}
-                                    isTurnTail={isTurnTail}
-                                  />
-                                );
-                                const from = msg.from?.workspaceId;
-                                return (
-                                  <MessageBoundary key={msg.id} messageId={msg.id}>
-                                    {from && from !== activeWs.id && workspaceIds.has(from) ? (
-                                      <FileOpenContext.Provider value={fileOpener(from)}>
-                                        {item}
-                                      </FileOpenContext.Provider>
-                                    ) : (
-                                      item
-                                    )}
-                                  </MessageBoundary>
-                                );
-                              })}
+                              <DiagramCacheScope workspaceId={activeWs.id}>
+                                {transcript.indices.flatMap((i) => {
+                                  const gap = spacer(next, i);
+                                  next = i + 1;
+                                  const msg = msgs[i];
+                                  const prev = i > 0 ? msgs[i - 1] : null;
+                                  const compact =
+                                    !!prev &&
+                                    msg.kind === "agent" &&
+                                    prev.kind === "agent" &&
+                                    !!msg.turnId &&
+                                    msg.turnId === prev.turnId;
+                                  const nextMsg = msgs[i + 1];
+                                  const isTurnTail = !(
+                                    nextMsg &&
+                                    msg.kind === "agent" &&
+                                    nextMsg.kind === "agent" &&
+                                    msg.turnId &&
+                                    nextMsg.turnId === msg.turnId
+                                  );
+                                  const item = (
+                                    <MessageItem
+                                      user={user}
+                                      msg={msg}
+                                      agents={
+                                        msg.status === "streaming" ||
+                                        msg.pendingDelivery === "starting"
+                                          ? activeWs.agents
+                                          : settledAgents
+                                      }
+                                      workerAgent={
+                                        msg.kind === "user" &&
+                                        msg.from?.role === "worker" &&
+                                        workerReportPrefix(msg.content)
+                                          ? workerAgents.get(msg.from.workspaceId)
+                                          : undefined
+                                      }
+                                      compact={compact}
+                                      highlight={msg.id === highlightMsgId}
+                                      hasReply={repliedInputIds.has(msg.id)}
+                                      onStartingRow={onStartingRow}
+                                      onQuote={handleQuote}
+                                      onJumpToMessage={jumpToMessageInActiveWs}
+                                      onCancelSubagent={onCancelSubagent}
+                                      onCancelQueued={onCancelQueued}
+                                      composerHasDraft={composerHasDraft}
+                                      onLoadDetails={onLoadDetails}
+                                      onOpenWorkspace={openWorkspace}
+                                      onMentionAgent={
+                                        projectSealed ? undefined : handleMentionAgent
+                                      }
+                                      isTurnTail={isTurnTail}
+                                    />
+                                  );
+                                  const from = msg.from?.workspaceId;
+                                  return [
+                                    gap,
+                                    <div
+                                      key={`${activeWs.id}/${msg.id}`}
+                                      data-transcript-row={`msg-${msg.id}`}
+                                      data-window-first={i === transcript.range.start || undefined}
+                                      data-window-last={i === transcript.range.end - 1 || undefined}
+                                      style={{ display: "flow-root" }}
+                                    >
+                                      <TranscriptChoiceScope
+                                        id={msg.id}
+                                        choices={transcriptChoices}
+                                      >
+                                        <MessageBoundary messageId={msg.id}>
+                                          {from &&
+                                          from !== activeWs.id &&
+                                          workspaceIds.has(from) ? (
+                                            <FileOpenContext.Provider value={fileOpener(from)}>
+                                              {item}
+                                            </FileOpenContext.Provider>
+                                          ) : (
+                                            item
+                                          )}
+                                        </MessageBoundary>
+                                      </TranscriptChoiceScope>
+                                    </div>,
+                                  ];
+                                })}
+                                {spacer(next, total)}
+                              </DiagramCacheScope>
                             </>
                           );
                         })()}
@@ -2018,21 +2404,24 @@ export function App() {
               </div>
 
               <div className="input-area">
-                {shouldShowJumpToLatest({
-                  following,
-                  messagesLoaded: activeWs.messagesLoaded,
-                  messageCount: activeWs.messages.length,
-                  latestVisible,
-                }) && (
-                  <button
-                    type="button"
-                    className="jump-latest"
-                    {...telemetryTarget("chat.jump_latest")}
-                    onClick={jumpToLatest}
-                  >
-                    Jump to latest ↓
-                  </button>
-                )}
+                <div className="composer-overlays">
+                  {toasts}
+                  {shouldShowJumpToLatest({
+                    following,
+                    messagesLoaded: activeWs.messagesLoaded,
+                    messageCount: activeWs.messages.length,
+                    latestVisible,
+                  }) && (
+                    <button
+                      type="button"
+                      className="jump-latest"
+                      {...telemetryTarget("chat.jump_latest")}
+                      onClick={jumpToLatest}
+                    >
+                      {tr("jumpToLatest")}
+                    </button>
+                  )}
+                </div>
                 {quotedMsg &&
                   (() => {
                     const canJump = quotedMsg.wsId === activeWs.id;
@@ -2053,6 +2442,7 @@ export function App() {
                           {...(canJump && {
                             type: "button" as const,
                             title: tr("jumpQuoted"),
+                            ...telemetryTarget("chat.quote_jump"),
                             "aria-label": tr("jumpQuotedFrom", { author, preview }),
                             onClick: () => jumpToMessageInActiveWs(quotedMsg.id),
                           })}
@@ -2123,7 +2513,7 @@ export function App() {
                   <div className="image-preview-strip">
                     {pendingImages.map((img, i) => (
                       <div key={i} className="image-preview-item">
-                        <img src={img.preview} alt={img.file.name} />
+                        <img src={img.preview} alt={img.uploaded?.name ?? img.file?.name ?? ""} />
                         <button
                           className="image-preview-remove"
                           onClick={() => removePendingImage(i)}
@@ -2179,7 +2569,7 @@ export function App() {
                     title={tr("attachImage")}
                     aria-label={tr("attachImage")}
                   >
-                    <Icon name="plus" />
+                    <Icon name="attach" />
                   </button>
                   <TargetAgentSelect
                     key={`target-${activeWs.id}`}
@@ -2211,10 +2601,7 @@ export function App() {
                       const imgs = extractImageFiles(e.clipboardData);
                       if (imgs.length === 0) return;
                       e.preventDefault();
-                      setPendingImages((prev) => [
-                        ...prev,
-                        ...imgs.map((file) => ({ file, preview: URL.createObjectURL(file) })),
-                      ]);
+                      appendImages(imgs);
                     }}
                     disabled={!hasAgents || projectSealed}
                     placeholder={
@@ -2243,11 +2630,9 @@ export function App() {
                       onClick={() => {
                         void handleSend();
                       }}
-                      disabled={!hasDraft || !hasAgents || sending || uploading || projectSealed}
+                      disabled={!canSend || !hasAgents || sending || uploading || projectSealed}
                       aria-busy={sending || uploading || undefined}
-                      aria-label={
-                        uploading ? tr("uploading") : targetBusy ? tr("queue") : tr("send")
-                      }
+                      aria-label={primaryLabel}
                       title={
                         roomSendLabel ??
                         (targetBusy && targetAgent
@@ -2257,9 +2642,7 @@ export function App() {
                             : tr("send"))
                       }
                     >
-                      <span className="btn-text">
-                        {uploading ? tr("uploading") : targetBusy ? tr("queue") : tr("send")}
-                      </span>
+                      <span className="btn-text">{primaryLabel}</span>
                       <span className="btn-icon" aria-hidden="true">
                         <Icon name={uploading ? "pending" : targetBusy ? "queue" : "up"} />
                       </span>
@@ -2294,14 +2677,7 @@ export function App() {
           <SidePanel
             title={tr("agents")}
             subtitle={scopeSummary(panelSessions, overview ? activeProject : undefined)}
-            pinned={panelPinned}
-            maximized={panelMax}
-            inset={sidebarWidth}
-            width={listWidth}
-            onPin={togglePin}
-            onMaximize={toggleMax}
-            onClose={closePanel}
-            onWidth={setListWidth}
+            {...listChrome}
           >
             <AgentsPanel
               sessions={panelSessions}
@@ -2320,16 +2696,7 @@ export function App() {
           <SidePanel
             title={tr("files")}
             subtitle={activeProject?.name ?? activeWs?.name}
-            kind="wide"
-            pinned={panelPinned}
-            maximized={panelMax}
-            inset={sidebarWidth}
-            width={filesWidth}
-            onPin={togglePin}
-            onMaximize={toggleMax}
-            onClose={closePanel}
-            onWidth={setFilesWidth}
-            flush
+            {...filesChrome}
           >
             <FilesPanel
               key={`${files.wsId}:${files.seq}`}
@@ -2342,20 +2709,7 @@ export function App() {
           </SidePanel>
         )}
         {activeWs && openPanel === "changes" && (
-          <SidePanel
-            title={tr("changes")}
-            subtitle={activeWs.name}
-            kind="wide"
-            pinned={panelPinned}
-            maximized={panelMax}
-            inset={sidebarWidth}
-            width={filesWidth}
-            onPin={togglePin}
-            onMaximize={toggleMax}
-            onClose={closePanel}
-            onWidth={setFilesWidth}
-            flush
-          >
+          <SidePanel title={tr("changes")} subtitle={activeWs.name} {...filesChrome}>
             <FilesPanel
               key={activeWs.id}
               wsId={activeWs.id}
@@ -2373,16 +2727,9 @@ export function App() {
         {activeWs && openPanel === "stats" && (
           <SidePanel
             key={activeWs.id}
-            title="Session stats"
+            title={tr("sessionStats")}
             subtitle={activeWs.name}
-            pinned={panelPinned}
-            maximized={panelMax}
-            inset={sidebarWidth}
-            width={listWidth}
-            onPin={togglePin}
-            onMaximize={toggleMax}
-            onClose={closePanel}
-            onWidth={setListWidth}
+            {...listChrome}
           >
             <SessionStats
               workspaceId={activeWs.id}
@@ -2426,30 +2773,37 @@ export function App() {
           />
         )}
 
-        {showUsage && (
-          <UsageDashboard workspaces={workspaces} onClose={() => setShowUsage(false)} />
-        )}
-
         {boardProject && (
-          <BoardPage
-            project={boardProject}
-            issues={issues[boardProject.id] ?? NO_ISSUES}
-            sessions={boardSessions}
-            onClose={closeBoard}
-            onOpenSession={openSessionFromBoard}
-            onAskLead={
-              boardProject.status !== "sealed" &&
-              (boardProject.leadWorkspaceId ?? boardProject.lead?.workspaceId) &&
-              workspaces.some(
-                (w) => w.id === (boardProject.leadWorkspaceId ?? boardProject.lead?.workspaceId),
-              )
-                ? askLead
-                : null
-            }
-            onRename={onRenameProject}
-            onArchive={boardProject.status === "sealed" ? undefined : onArchiveBoardProject}
-            onSeal={boardProject.status === "sealed" ? undefined : onSealBoardProject}
-            onDelete={onDeleteBoardProject}
+          <LazyOverlay
+            loader={loadBoardPage}
+            loading={<BoardFallback projectName={boardProject.name} onClose={closeBoard} />}
+            error={(retry) => (
+              <BoardFallback
+                projectName={boardProject.name}
+                onClose={closeBoard}
+                failed
+                retry={retry}
+              />
+            )}
+            properties={{
+              project: boardProject,
+              issues: issues[boardProject.id] ?? NO_ISSUES,
+              sessions: boardSessions,
+              onClose: closeBoard,
+              onOpenSession: openSessionFromBoard,
+              onAskLead:
+                boardProject.status !== "sealed" &&
+                (boardProject.leadWorkspaceId ?? boardProject.lead?.workspaceId) &&
+                workspaces.some(
+                  (w) => w.id === (boardProject.leadWorkspaceId ?? boardProject.lead?.workspaceId),
+                )
+                  ? askLead
+                  : null,
+              onRename: onRenameProject,
+              onArchive: boardProject.status === "sealed" ? undefined : onArchiveBoardProject,
+              onSeal: boardProject.status === "sealed" ? undefined : onSealBoardProject,
+              onDelete: onDeleteBoardProject,
+            }}
           />
         )}
 

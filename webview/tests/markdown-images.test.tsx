@@ -92,68 +92,59 @@ function loadMarkdown(path: string, urls: string[], ref?: string) {
 it.each([
   {
     path: "/w/docs/guide.md",
-    urls: [
-      "figures/a.png#hash",
-      "./figures/b.png?x",
-      "../img/%E5%9B%BE%20a.png",
-      "C:/a.png",
-      "file:///abs/a.png",
-      "../../../a.png",
-    ],
-    paths: [
-      "/w/docs/figures/a.png",
-      "/w/docs/figures/b.png",
-      "/w/img/图 a.png",
-      "C:/a.png",
-      "/abs/a.png",
-      "/a.png",
+    routes: [
+      ["figures/a.png#hash", "/w/docs/figures/a.png"],
+      ["./figures/b.png?x", "/w/docs/figures/b.png"],
+      ["../img/%E5%9B%BE%20a.png", "/w/img/图 a.png"],
+      ["C:/a.png", "C:/a.png"],
+      ["file:///abs/a.png", "/abs/a.png"],
+      ["../../../a.png", "/a.png"],
     ],
   },
   {
     path: "/p/notes/nested/guide.md",
     ref: "notes/nested/guide.md",
-    urls: ["notes/figures/a.png", "./figures/b.png", "../img/c.png", "figures/d.png"],
-    paths: [
-      "/p/notes/figures/a.png",
-      "/p/notes/nested/figures/b.png",
-      "/p/notes/img/c.png",
-      "figures/d.png",
+    routes: [
+      ["notes/figures/a.png", "/p/notes/figures/a.png"],
+      ["./figures/b.png", "/p/notes/nested/figures/b.png"],
+      ["../img/c.png", "/p/notes/img/c.png"],
+      ["figures/d.png", "figures/d.png"],
     ],
   },
   {
     path: "/w/link/guide.md",
     literalPath: true,
-    urls: ["../img/a.png"],
-    paths: ["/w/link/../img/a.png"],
+    routes: [["../img/a.png", "/w/link/../img/a.png"]],
   },
-])("routes Files Markdown images from $path", async ({ path, ref, literalPath, urls, paths }) => {
-  loadMarkdown(path, urls, ref);
+])("routes Files Markdown images from $path", async ({ path, ref, literalPath, routes }) => {
+  loadMarkdown(
+    path,
+    routes.map(([url]) => url),
+    ref,
+  );
   const { container, findAllByRole } = render(
     <FilesPanel wsId="w 1" target={{ path, literalPath }} roots={[]} />,
   );
   await findAllByRole("img");
   expect(sources(container)).toEqual(
-    paths.map(
-      (p) =>
+    routes.map(
+      ([, p]) =>
         `api/file/raw?ws=w%201&path=${encodeURIComponent(p)}${literalPath ? "&literal=1" : ""}`,
     ),
   );
 });
 
 it("routes Board and Notes Markdown images using the resolved note reference", async () => {
-  loadMarkdown(
-    "/p/notes/nested/guide.md",
-    [
-      "../img/my%20%E5%9B%BE.png?x=1#hash",
-      "./figures/b.png",
-      "notes/figures/c.png",
-      "figures/d.png",
-      "file:///C:/p/a.png",
-      "/p/project/a.png",
-      "uploads/a.png",
-    ],
-    "notes/nested/guide.md",
-  );
+  const path = "notes/nested/guide.md";
+  const routes = [
+    ["../img/my%20%E5%9B%BE.png?x=1#hash", "notes/img/my 图.png"],
+    ["./figures/b.png", "notes/nested/figures/b.png"],
+    ["notes/figures/c.png", "notes/figures/c.png"],
+    ["figures/d.png", "figures/d.png"],
+    ["file:///C:/p/a.png", "C:/p/a.png"],
+    ["/p/project/a.png", "/p/project/a.png"],
+  ];
+  loadMarkdown(`/p/${path}`, [...routes.map(([url]) => url), "uploads/a.png"], path);
   const { container, findAllByRole } = render(
     <FilePreview
       project="p 1"
@@ -166,14 +157,7 @@ it("routes Board and Notes Markdown images using the resolved note reference", a
   );
   await findAllByRole("img");
   expect(sources(container)).toEqual([
-    ...[
-      "notes/img/my 图.png",
-      "notes/nested/figures/b.png",
-      "notes/figures/c.png",
-      "figures/d.png",
-      "C:/p/a.png",
-      "/p/project/a.png",
-    ].map((p) => `api/file/raw?project=p%201&path=${encodeURIComponent(p)}`),
+    ...routes.map(([, path]) => `api/file/raw?project=p%201&path=${encodeURIComponent(path)}`),
     "uploads/a.png",
   ]);
 });

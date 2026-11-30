@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { definedFields as defined } from "../session/types";
 import type { AgentPreset } from "../config/presets";
 import { ENTRY_KINDS, type EntryKind } from "../workspace/history-index";
 import { NOTE_SLUG_PATTERN, type Note, type NoteSummary } from "./notes";
@@ -12,14 +13,11 @@ import {
   type Priority,
   type TaskState,
 } from "./objectives";
-import { EVIDENCE, ISSUE_STATES, ISSUE_TEXT_LIMIT, type Evidence, type IssueState } from "./issues";
+import { EVIDENCE, ISSUE_STATES, ISSUE_TEXT_LIMIT } from "./issues";
 import type { GroupPatch, IssueFilter, IssuePatch } from "./issue-board";
 
-// Tools the panel gives its agents, served in-process by each backend's
-// session (setPanelTools: an MCP server for Claude, dynamic tools for Codex,
-// custom tools for Cursor). A project's lead
-// runs sessions, keeps the objectives and talks to other projects' leads; a
-// worker session it started reports back to it.
+// Instructions and role-scoped tools delivered through Pi's panel bridge or
+// Codex app-server. Standalone sessions receive instructions only.
 
 export interface PanelTool {
   name: string;
@@ -38,22 +36,6 @@ export interface PanelTool {
 export interface PanelToolset {
   instructions: string;
   tools: PanelTool[];
-}
-
-// Gemini rejects a tool schema whose enum contains an empty string. Keep the
-// allowed values in the description instead; calls still use the original schema.
-export function forGemini(v: unknown): unknown {
-  if (Array.isArray(v)) return v.map(forGemini);
-  if (!v || typeof v !== "object") return v;
-  const o: Record<string, unknown> = Object.fromEntries(
-    Object.entries(v).map(([k, x]) => [k, forGemini(x)]),
-  );
-  if (Array.isArray(o.enum) && o.enum.includes("")) {
-    const values = o.enum.map((e) => JSON.stringify(e)).join(", ");
-    delete o.enum;
-    o.description = [o.description, `One of ${values}`].filter(Boolean).join(". ");
-  }
-  return o;
 }
 
 export interface StartSessionArgs {
@@ -185,7 +167,6 @@ export interface PanelApi {
     final: boolean,
     finish?: FinishPatch,
     callId?: string,
-    handBack?: boolean,
   ): Promise<string>;
   currentTask(workspaceId: string, objectiveId?: string): Promise<string>;
   // Throws when the session no longer reports to the lead: its write tools
@@ -194,6 +175,88 @@ export interface PanelApi {
 }
 
 const run = (fn: () => string | Promise<string>) => new Promise<string>((ok) => ok(fn()));
+
+function optional<T extends z.ZodType>(schema: T, description?: string): z.ZodOptional<T> {
+  const field = schema.optional();
+  return description === undefined ? field : field.describe(description);
+}
+
+const textField = (description?: string) => optional(z.string(), description);
+const boolField = (description?: string) => optional(z.boolean(), description);
+
+function tool(
+  name: string,
+  description: string,
+  shape: z.ZodRawShape,
+  invoke: (
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+    callId?: string,
+  ) => string | Promise<string>,
+  subagentRefusal?: string,
+): PanelTool {
+  return {
+    name,
+    description,
+    shape,
+    handler: (args, signal, callId) => run(() => invoke(args, signal, callId)),
+    ...(subagentRefusal && { subagentRefusal }),
+  };
+}
+const text = (value: unknown) => (typeof value === "string" ? value : undefined);
+const list = (value: unknown) => (Array.isArray(value) ? value.map(String) : undefined);
+const yes = (value: unknown) => (value === true ? true : undefined);
+const numeric = (value: unknown) => (typeof value === "number" ? value : undefined);
+const timestamp = (name: string, value: unknown) =>
+  typeof value === "string" ? time(name, value) : undefined;
+const nonemptyText = (value: unknown) => text(value) || undefined;
+
+type RawArgs = Record<string, unknown>;
+type Argument = { schema: z.ZodType; read: (args: RawArgs, name: string) => unknown; key?: string };
+type ArgumentFields = Record<string, Argument>;
+type Decoded<Fields extends ArgumentFields> = {
+  [K in keyof Fields as Fields[K] extends { key: infer Key extends string } ? Key : K]: ReturnType<
+    Fields[K]["read"]
+  >;
+};
+
+const arg = <T>(schema: z.ZodType, coerce: (value: unknown) => T) => ({
+  schema,
+  read: (args: RawArgs, name: string) => coerce(args[name]),
+});
+const textArg = (description?: string) => arg(textField(description), text);
+const stringArg = (description?: string) =>
+  arg(description === undefined ? z.string() : z.string().describe(description), String);
+const listArg = (description?: string) => arg(optional(z.array(z.string()), description), list);
+const trueArg = (description?: string) => arg(boolField(description), yes);
+const enumArg = <T extends string>(schema: z.ZodType<T>, description?: string) =>
+  arg(optional(schema, description), (value) => text(value) as T | undefined);
+const enumListArg = <T extends string>(schema: z.ZodType<T>) =>
+  arg(optional(z.array(schema)), (value) => (Array.isArray(value) ? (value as T[]) : undefined));
+
+function argumentObject<Fields extends ArgumentFields>(fields: Fields) {
+  const entries = Object.entries(fields);
+  return {
+    shape: Object.fromEntries(entries.map(([name, field]) => [name, field.schema])),
+    // Transports validate first; decoding still preserves the handlers' raw coercions.
+    read: (args: Record<string, unknown>) =>
+      defined(
+        Object.fromEntries(
+          entries.map(([name, field]) => [field.key ?? name, field.read(args, name)]),
+        ),
+      ) as Decoded<Fields>,
+  };
+}
+
+function objectTool<Fields extends ArgumentFields>(
+  name: string,
+  description: string,
+  fields: Fields,
+  invoke: (args: Decoded<Fields>) => string | Promise<string>,
+): PanelTool {
+  const { shape, read } = argumentObject(fields);
+  return tool(name, description, shape, (args) => invoke(read(args)));
+}
 
 // UTC unless the time says otherwise, as the history prints them.
 function time(name: string, value: string): number {
@@ -208,7 +271,7 @@ const HISTORY =
 
 // What the board and the notes hold, the lead's and its workers' alike.
 const LIVE =
-  "The board and the notes hold only what is live: what is being worked on, what is left, what is undecided; the history keeps everything said and done, git what changed. Write state, not events: a context says in a few lines where things stand and is rewritten, never extended with dates, PR chronicles or what came before. Copy nothing the code, git or CI can tell; a settled decision that shapes the code goes in the repository too. Delete what is obsolete, keeping nothing as legacy or history; done work goes with its objective, which the lead deletes; a dropped objective keeps its title and reason only. Contexts and issues say when and at which commit they were written: check them against the code before acting on them.";
+  "The board and the notes hold only what is live: what is being worked on, what is left, what is undecided. Rewrite context in a few lines of current state; history keeps what was said and done, git what changed. Copy nothing the code, git or CI can tell; a settled decision that shapes the code goes in the repository too. Delete what is obsolete; done work goes with its objective, which the lead deletes. A dropped objective keeps its title and reason only. Contexts and issues say when and at which commit they were written: check them against the code before acting on them.";
 
 const ISSUES =
   "Known defects are the project's issues; write_issues says how they are kept and fixed.";
@@ -224,6 +287,17 @@ export function languageInstructions(language?: string): string[] {
       ? `Write chat messages addressed to the user, including questions and summaries, in ${userLanguage}. ${INTERNAL_ENGLISH_RULE}`
       : INTERNAL_ENGLISH_RULE,
   ];
+}
+
+const ENGINEERING_JUDGMENT =
+  "Check the code and facts before advising or acting, and aim for the cleanest result the codebase warrants. Handle small, reversible improvements yourself; if an approach costs more than it is worth, leaks internal mechanics, weakens existing behavior, or changes a core design or public contract, say plainly why it falls short and what you recommend instead—and still answer what to do now, with a verified fallback and its trade-off or the exact blocker.";
+
+function panelInstructions(language?: string): string[] {
+  return [...languageInstructions(language), ENGINEERING_JUDGMENT];
+}
+
+export function standaloneToolset(language?: string): PanelToolset {
+  return { instructions: panelInstructions(language).join("\n\n"), tools: [] };
 }
 
 function uniquePresetNames(names: string[]): string[] {
@@ -264,27 +338,29 @@ export function leadToolset(
   return {
     instructions: [
       `You are the lead agent of the project "${project.name}" (${project.root ? `repository ${project.root}` : "no Git repository"}).`,
-      ...languageInstructions(language),
+      ...panelInstructions(language),
+      "Judge proposals—from the user or another agent—by long-term fit, near-term feasibility, priority, and whether the direction is right; bring those up when they change your recommendation, not as boilerplate. When two sound designs compete, share your preference and the trade-offs; when a worker's progress report flags a broken premise or forced hack, verify the facts that matter and revise the plan or put the choice to the user.",
       [
         'Discussion alone does not authorize work. Act or dispatch only when the user explicitly requests execution or rework; you choose who executes. "You" in requests to open a branch or make changes addresses the project you lead, not this session.',
-        "Handle read-only checks, board or notes updates, and trivial, immediately verifiable edits. Keep substantial work inline only when the user explicitly asks you to keep it in this session or work without a worker.",
-        "Delegate branch or merge request work to workers in isolated worktrees to keep your main checkout clean; also delegate other isolated worktree tasks, multi-file edits or fixes, full test suites, slow verification, visual checks, and review rework so a worker owns the task through verification. If a quick edit grows into that work, stop and hand it off to a worker unless the user explicitly asked to keep it inline.",
-        "Check project_status. Prefer message_session to an idle, lead-dispatchable worker whose context fits; otherwise use start_session. Give the worker a self-contained task and tell the user which session owns it.",
+        "Stay lightweight and keep your main checkout clean: handle read-only checks, board/notes updates, and quick, immediately verifiable edits inline (a tiny fix or trivial tweak does not need a worker).",
+        "Delegate substantial work to workers in isolated worktrees — such as branch/PR development, multi-file changes, full or slow verification, visual checks, and non-trivial rework — unless the user asks to keep it here; hand off an inline edit if it grows into that.",
+        "Check project_status. Prefer message_session to an idle reporting worker whose context fits; otherwise use start_session. Give the worker a self-contained task and tell the user which session owns it.",
         "Use message_session only to route authorized work (including user-confirmed rework scope or acceptance criteria), pass on outside requests, or recover an eligible worker's turn as described below. Never message just to ask for a report.",
         "Use preset defaults and dispatch hints to judge task fit. Choose the best fit for each task. Reuse a preset for similar tasks; when capacity is constrained, choose another suitable provider. Override model or effort when needed.",
       ].join("\n"),
       [
-        "User-owned sessions: Step back completely from sessions the user created, switched off, took over, or stopped. You receive no notices for them; never message, stop, or archive them.",
-        "Worker awaiting user input: Tell the user in one sentence which session is waiting for them. Workers ask the user directly; do not dispatch to that worker, answer for the user, relay, chase, or poll.",
+        "Sessions the user made or switched off do not report (project_status marks them): not yours to message, stop or archive.",
+        "No panel notice if the user writes to a reporting worker after your message or stops its turn. Leave it alone unless the user explicitly asks you to continue or rework there: use message_session, not a duplicate. Surface ownership or worktree blockers instead of silently starting another worker.",
+        "A “Your turn” badge alone does not block dispatch; check project_status. Do not message a worker with a pending dialog. If a worker asks the user a question, tell them which session is waiting; do not answer for the user, relay, chase, or poll.",
       ].join("\n"),
       [
-        "[From session …]: Finished reports move the worker's tasks to review. Mark completed tasks done (dropped if called off), delete the objective when all its work is done, and summarize the result to the user in one sentence. Inspect the session (read_session) or diff only when unclear or risky. Tell the user what looks missing or wrong so they can take it up with the worker. Surface progress only if it changes the plan.",
+        "[From session …]: Finished reports move the worker's tasks to review. Mark completed tasks done (dropped if called off). If the user's agreed plan has a next step that can proceed, carry it out before summarizing the result in one sentence; ask only about a decision that blocks that step. Inspect the session (read_session) or diff only when unclear or risky. Tell the user what looks missing or wrong so they can take it up with the worker. Surface progress only if it changes the plan.",
         "[From the panel, about session …]: The worker's turn on your message failed or it answered your later message without finish_task. Retry a failed turn at most once; if it fails again, tell the user. The panel carries on a turn cut off by a restart; if cut off a second time, tell the worker to carry on.",
-        "Before reusing or removing a worker's worktree, archive its session with archive_session.",
       ].join("\n"),
+      "Keep finished idle sessions visible so the user can inspect or continue them. Use archive_session to clear an idle session from the active list when reusing or removing its worktree or when the user asks.",
       [
-        "The objectives are the project's board, one per piece of work (id area/name): goal, context (where it stands), depends_on (the user sees the board as a dependency view), tasks and open decisions. Workers write what changes the plan as it happens and the context when they finish: read the board or the session rather than asking them, and do not mirror their progress onto it.",
-        "You record what the user decides with you, in passing too: new objectives, later for what is put off, dropped with the reason for what will not be done, priority. Tasks move todo → doing → review → done, one line each; a decision is settled by its outcome. Tasks and decisions that no longer matter are removed (update_item).",
+        "The board holds one objective per piece of work. Workers record what changes the plan and the context when they finish: read the board or the session for progress.",
+        "Record what the user decides with you, in passing too. Move tasks through todo → doing → review → done, record decision outcomes, and use update_item to remove obsolete tasks or decisions.",
       ].join(" "),
       LIVE,
       ISSUES,
@@ -295,236 +371,170 @@ export function leadToolset(
     tools: [
       projectStatusTool(api, id),
       ...notesTools(api, id),
-      {
-        name: "start_session",
-        description: `Start a worker: a session in cwd whose first message is task. ${project.root ? "cwd is the repository or a worktree, reused: one whose sessions are idle or archived (project_status), clean, its branch merged or pushed; archive its idle session, then git -C <worktree> switch -c <branch> origin/main. A new worktree only when all are taken, at most four unless the user wants more." : "Use an existing directory; this project has no Git worktrees."} Models: ${models.join(", ") || "none available"}.${presets ? ` Presets: ${presets}.` : ""}${dispatchHints ? ` Dispatch hints: ${dispatchHints}.` : ""}`,
-        shape: {
-          title: z.string(),
-          cwd: z.string(),
-          task: z.string(),
-          preset: z
-            .string()
-            .optional()
-            .describe("Exact preset name; pins identity and supplies model and effort defaults"),
-          model: z
-            .string()
-            .optional()
-            .describe(
-              models.length
-                ? `Model override. Default ${models[0]} unless set by the preset`
-                : "Model override. No models are available.",
-            ),
-          effort: z
-            .string()
-            .optional()
-            .describe("Reasoning effort override, one the model supports"),
-          objective_id: z.string().optional(),
-          task_id: z.string().optional().describe("Doing now, review when it finishes"),
-          isolated: z
-            .boolean()
-            .optional()
-            .describe(
-              "For one self-contained task: the worker gets only report_progress, finish_task and current_task, sees its own tasks and nothing else of the project, and writes no context: you keep its objective's",
-            ),
-        },
-        handler: (a) =>
-          run(() =>
-            api.startSession(id, {
-              title: String(a.title),
-              cwd: String(a.cwd),
-              task: String(a.task),
-              ...(typeof a.preset === "string" && { preset: a.preset }),
-              ...(typeof a.model === "string" && { model: a.model }),
-              ...(typeof a.effort === "string" && a.effort && { effort: a.effort }),
-              ...(typeof a.objective_id === "string" && { objectiveId: a.objective_id }),
-              ...(typeof a.task_id === "string" && { taskId: a.task_id }),
-              ...(a.isolated === true && { isolated: true }),
-            }),
+      objectTool(
+        "start_session",
+        `Start a worker: a session in cwd whose first message is task. ${project.root ? "cwd is the repository or a worktree, reused: one whose sessions are idle or archived (project_status), clean, its branch merged or pushed; archive its idle session, then git -C <worktree> switch -c <branch> origin/main. A new worktree only when all are taken, at most four unless the user wants more." : "Use an existing directory; this project has no Git worktrees."} Models: ${models.join(", ") || "none available"}.${presets ? ` Presets: ${presets}.` : ""}${dispatchHints ? ` Dispatch hints: ${dispatchHints}.` : ""}`,
+        {
+          title: stringArg(),
+          cwd: stringArg(),
+          task: stringArg(),
+          preset: textArg(
+            "Exact preset name; pins identity and supplies model and effort defaults",
           ),
-      },
+          model: textArg(
+            models.length
+              ? `Model override. Default ${models[0]} unless set by the preset`
+              : "Model override. No models are available.",
+          ),
+          effort: arg(textField("Reasoning effort override, one the model supports"), nonemptyText),
+          objective_id: { ...textArg(), key: "objectiveId" },
+          task_id: { ...textArg("Doing now, review when it finishes"), key: "taskId" },
+          isolated: trueArg(
+            "For one self-contained task: the worker gets only report_progress, finish_task and current_task, sees its own tasks and nothing else of the project, and writes no context: you keep its objective's",
+          ),
+        },
+        (args) => api.startSession(id, args),
+      ),
       ...historyTools(api, id),
-      {
-        name: "message_session",
-        description:
-          "Message a worker (queued if busy), in the cases your instructions name; its answer comes back as a report or a notice from the panel.",
-        shape: { session_id: z.string(), message: z.string() },
-        handler: (a) => run(() => api.messageSession(id, String(a.session_id), String(a.message))),
-      },
-      {
-        name: "stop_session",
-        description: "Stop a worker's turn and drop your messages queued for it.",
-        shape: { session_id: z.string() },
-        handler: (a) => run(() => api.stopSession(id, String(a.session_id))),
-      },
-      {
-        name: "archive_session",
-        description: "Archive an idle worker; a new message restores it.",
-        shape: { session_id: z.string() },
-        handler: (a) => run(() => api.archiveSession(id, String(a.session_id))),
-      },
+      tool(
+        "message_session",
+        "Message a worker (queued if busy), in the cases your instructions name; its answer comes back as a report or a notice from the panel.",
+        { session_id: z.string(), message: z.string() },
+        (a) => api.messageSession(id, String(a.session_id), String(a.message)),
+      ),
+      tool(
+        "stop_session",
+        "Stop a worker's turn and drop your messages queued for it.",
+        { session_id: z.string() },
+        (a) => api.stopSession(id, String(a.session_id)),
+      ),
+      tool(
+        "archive_session",
+        "Clear an idle worker from the active list. Its history stays available; a new message restores the session.",
+        { session_id: z.string() },
+        (a) => api.archiveSession(id, String(a.session_id)),
+      ),
       ...boardTools(api, id),
       ...issueTools(api, id),
-      {
-        name: "delete_objective",
-        description:
-          "Delete an objective that is done, a duplicate or a mistake; depends_on and issue links lose it, its text comes back in the result. Work that will not be done is dropped instead.",
-        shape: { id: z.string() },
-        handler: (a) => run(() => api.deleteObjective(id, String(a.id))),
-      },
-      {
-        name: "list_projects",
-        description: "The other projects and whether their lead is busy.",
-        shape: {},
-        handler: () => run(() => api.listProjects(id)),
-      },
-      {
-        name: "message_project",
-        description: "Message another project's lead; an answer comes later as a message.",
-        shape: { project_id: z.string(), message: z.string() },
-        handler: (a) => run(() => api.messageProject(id, String(a.project_id), String(a.message))),
-      },
+      tool(
+        "delete_objective",
+        "Delete an objective that is done, a duplicate or a mistake; depends_on and issue links lose it, its text comes back in the result. Work that will not be done is dropped instead.",
+        { id: z.string() },
+        (a) => api.deleteObjective(id, String(a.id)),
+      ),
+      tool("list_projects", "The other projects and whether their lead is busy.", {}, () =>
+        api.listProjects(id),
+      ),
+      tool(
+        "message_project",
+        "Message another project's lead; an answer comes later as a message.",
+        { project_id: z.string(), message: z.string() },
+        (a) => api.messageProject(id, String(a.project_id), String(a.message)),
+      ),
     ],
   };
 }
 
 function projectStatusTool(api: PanelApi, id: string): PanelTool {
-  return {
-    name: "project_status",
-    description:
-      "Worktrees, worker sessions, active objectives, issues, and the size of the board and notes.",
-    shape: {},
-    handler: () => run(() => api.projectStatus(id)),
-  };
+  return tool(
+    "project_status",
+    "Worktrees, worker sessions, active objectives, issues, and the size of the board and notes.",
+    {},
+    () => api.projectStatus(id),
+  );
 }
 
-const PROJECT_SCOPE = z
-  .string()
-  .optional()
-  .describe('Another project\'s sessions, by name or id; "*" every session there is');
+const PROJECT_SCOPE = textArg(
+  'Another project\'s sessions, by name or id; "*" every session there is',
+);
+const HISTORY_DEPTHS = ["main", "subagents"] as const;
+const historyDepth = (value: unknown) => HISTORY_DEPTHS.find((depth) => depth === value);
+const numberArg = (schema: z.ZodType<number>, fallback: number, description?: string) =>
+  arg(optional(schema, description), (value) => Number(value ?? fallback));
 
 // Reading the project's sessions and history, the lead's and its workers'
 // alike: nothing here acts on another session.
 function historyTools(api: PanelApi, id: string): PanelTool[] {
   return [
-    {
-      name: "read_session",
-      description:
-        "A session's messages, any project's, live or archived: the last ones, the first (start) or those around a message id; with tools, their tool calls by entry.",
-      shape: {
+    tool(
+      "read_session",
+      "A session's messages, any project's, live or archived: the last ones, the first (start) or those around a message id; with tools, their tool calls by entry.",
+      {
         session_id: z.string(),
-        last: z.number().int().min(1).max(50).optional().describe("How many (6)"),
-        start: z.boolean().optional(),
-        around: z.string().optional(),
-        tools: z.boolean().optional(),
+        last: optional(z.number().int().min(1).max(50), "How many (6)"),
+        start: boolField(),
+        around: textField(),
+        tools: boolField(),
       },
-      handler: (a) =>
-        run(() =>
-          api.readSession(
-            id,
-            String(a.session_id),
-            Number(a.last ?? 6),
-            typeof a.around === "string" ? a.around : undefined,
-            a.tools === true,
-            a.start === true,
-          ),
+      (a) =>
+        api.readSession(
+          id,
+          String(a.session_id),
+          Number(a.last ?? 6),
+          text(a.around),
+          a.tools === true,
+          a.start === true,
         ),
-    },
-    {
-      name: "search_history",
-      description:
-        "Grep the project's recorded sessions, newest first: a hit is an entry with its matching lines and the ids for read_entry and read_session. Without words or a pattern it lists entries.",
-      shape: {
-        query: z
-          .string()
-          .optional()
-          .describe('Words all in the entry, any case; "a phrase" keeps its spaces'),
-        regex: z
-          .string()
-          .optional()
-          .describe("JavaScript, any case unless case_sensitive; ^ and $ at lines"),
-        in: z
-          .array(z.enum(ENTRY_KINDS as [EntryKind, ...EntryKind[]]))
-          .optional()
-          .describe("Default said; with tool, tool_call and tool_output; with call, tool_output"),
-        tool: z.string().optional().describe("Bash, Edit, …, or an MCP tool's own name"),
-        call: z.string().optional().describe("Outputs of calls holding this text"),
-        folder: z.string().optional(),
-        session: z.string().optional(),
-        message: z.string().optional().describe("A message id in that session"),
-        since: z.string().optional().describe("ISO, UTC unless it says"),
-        until: z.string().optional(),
-        depth: z.enum(["main", "subagents"]).optional(),
-        level: z.enum(["main", "subagents"]).optional().describe("Deprecated alias for depth"),
-        lines: z.number().int().min(1).max(50).optional().describe("Per hit (3)"),
-        context: z.number().int().min(0).max(20).optional().describe("Around each line (0)"),
-        case_sensitive: z.boolean().optional(),
+    ),
+    objectTool(
+      "search_history",
+      "Grep the project's recorded sessions, newest first: a hit is an entry with its matching lines and the ids for read_entry and read_session. Without words or a pattern it lists entries.",
+      {
+        query: textArg('Words all in the entry, any case; "a phrase" keeps its spaces'),
+        regex: textArg("JavaScript, any case unless case_sensitive; ^ and $ at lines"),
+        in: arg(
+          optional(
+            z.array(z.enum(ENTRY_KINDS as [EntryKind, ...EntryKind[]])),
+            "Default said; with tool, tool_call and tool_output; with call, tool_output",
+          ),
+          (value) => (Array.isArray(value) && value.length ? (value as EntryKind[]) : undefined),
+        ),
+        tool: textArg("Bash, Edit, …, or an MCP tool's own name"),
+        call: textArg("Outputs of calls holding this text"),
+        folder: textArg(),
+        session: textArg(),
+        message: textArg("A message id in that session"),
+        since: arg(textField("ISO, UTC unless it says"), (value) => timestamp("since", value)),
+        until: arg(textField(), (value) => timestamp("until", value)),
+        depth: {
+          schema: optional(z.enum(HISTORY_DEPTHS)),
+          read: (args: RawArgs) => historyDepth(args.depth) ?? historyDepth(args.level),
+        },
+        level: {
+          schema: optional(z.enum(HISTORY_DEPTHS), "Deprecated alias for depth"),
+          read: () => undefined,
+        },
+        lines: arg(optional(z.number().int().min(1).max(50), "Per hit (3)"), numeric),
+        context: arg(optional(z.number().int().min(0).max(20), "Around each line (0)"), numeric),
+        case_sensitive: { ...arg(boolField(), (value) => value === true), key: "caseSensitive" },
         project: PROJECT_SCOPE,
-        limit: z.number().int().min(1).max(100).optional().describe("(20)"),
-        offset: z.number().int().min(0).optional(),
+        limit: numberArg(z.number().int().min(1).max(100), 20, "(20)"),
+        offset: numberArg(z.number().int().min(0), 0),
       },
-      handler: (a) =>
-        run(() =>
-          api.searchHistory(id, {
-            ...(typeof a.query === "string" && { query: a.query }),
-            ...(typeof a.regex === "string" && { regex: a.regex }),
-            ...(Array.isArray(a.in) && a.in.length > 0 && { in: a.in as EntryKind[] }),
-            ...(typeof a.tool === "string" && { tool: a.tool }),
-            ...(typeof a.call === "string" && { call: a.call }),
-            ...(typeof a.folder === "string" && { folder: a.folder }),
-            ...(typeof a.session === "string" && { session: a.session }),
-            ...(typeof a.message === "string" && { message: a.message }),
-            ...(typeof a.since === "string" && { since: time("since", a.since) }),
-            ...(typeof a.until === "string" && { until: time("until", a.until) }),
-            ...(a.depth === "main" || a.depth === "subagents"
-              ? { depth: a.depth }
-              : (a.level === "main" || a.level === "subagents") && { depth: a.level }),
-            ...(typeof a.lines === "number" && { lines: a.lines }),
-            ...(typeof a.context === "number" && { context: a.context }),
-            caseSensitive: a.case_sensitive === true,
-            ...(typeof a.project === "string" && { project: a.project }),
-            limit: Number(a.limit ?? 20),
-            offset: Number(a.offset ?? 0),
-          }),
-        ),
-    },
-    {
-      name: "read_entry",
-      description:
-        "An entry in full, or some of its lines; from_char reads on in a line that was cut.",
-      shape: {
-        entry: z.number().int(),
-        from_line: z.number().int().min(1).optional(),
-        lines: z.number().int().min(1).max(2000).optional().describe("(200)"),
-        from_char: z.number().int().min(0).optional(),
+      (search) => api.searchHistory(id, search),
+    ),
+    objectTool(
+      "read_entry",
+      "An entry in full, or some of its lines; from_char reads on in a line that was cut.",
+      {
+        entry: arg(z.number().int(), Number),
+        from_line: numberArg(z.number().int().min(1), 1),
+        lines: numberArg(z.number().int().min(1).max(2000), 200, "(200)"),
+        from_char: numberArg(z.number().int().min(0), 0),
       },
-      handler: (a) =>
-        run(() =>
-          api.readEntry(
-            id,
-            Number(a.entry),
-            Number(a.from_line ?? 1),
-            Number(a.lines ?? 200),
-            Number(a.from_char ?? 0),
-          ),
-        ),
-    },
-    {
-      name: "query_history",
-      description: [
+      ({ entry, from_line, lines, from_char }) =>
+        api.readEntry(id, entry, from_line, lines, from_char),
+    ),
+    objectTool(
+      "query_history",
+      [
         "One read-only SQLite statement over the sessions search_history reaches, at most 200 rows: for counts, grouping, listing sessions.",
         "Tables: sessions(id, name, cwd, project, role, created_at, last_active, archived_at); entries(id, session, message, ts, kind, role, tool, depth, lines, call, duration_ms, text), call being a tool_output's tool_call id; messages(session, id, seq, ts, kind, status, hash, body JSON).",
         "entries_fts: trigram index of entries.text, rowid = entries.id, for words of 3+ characters (shorter: instr). regexp(pattern, text) and iregexp take JavaScript patterns. Times: ms since the epoch.",
       ].join(" "),
-      shape: { sql: z.string(), project: PROJECT_SCOPE },
-      handler: (a) =>
-        run(() =>
-          api.queryHistory(
-            id,
-            String(a.sql),
-            typeof a.project === "string" ? a.project : undefined,
-          ),
-        ),
-    },
+      { sql: stringArg(), project: PROJECT_SCOPE },
+      ({ sql, project }) => api.queryHistory(id, sql, project),
+    ),
   ];
 }
 
@@ -532,244 +542,129 @@ function historyTools(api: PanelApi, id: string): PanelTool[] {
 // session: an objective it creates names it, a task it takes up is its.
 function boardTools(api: PanelApi, id: string, sessionId?: string): PanelTool[] {
   return [
-    {
-      name: "list_objectives",
-      description:
-        "The board by area: status, priority, progress, open decisions, blockers; archived lists the old archive, read-only (delete_objective clears it).",
-      shape: {
-        area: z.string().optional(),
-        status: z.enum(OBJECTIVE_STATUSES).optional(),
-        archived: z.boolean().optional(),
+    objectTool(
+      "list_objectives",
+      "The board by area: status, priority, progress, open decisions, blockers; archived lists the old archive, read-only (delete_objective clears it).",
+      { area: textArg(), status: enumArg(z.enum(OBJECTIVE_STATUSES)), archived: trueArg() },
+      (filter) => api.listObjectives(id, filter),
+    ),
+    tool("read_objective", "One objective in full.", { id: z.string() }, (a) =>
+      api.readObjective(id, String(a.id)),
+    ),
+    objectTool(
+      "write_objective",
+      'Create an objective (title, goal) or change one: only the fields given change, "" clears. Dropped, with its reason, keeps only its title and the reason.',
+      {
+        id: stringArg("area/name"),
+        title: textArg(),
+        goal: textArg("A sentence or two"),
+        status: enumArg(z.enum(OBJECTIVE_STATUSES), "Done work is deleted instead"),
+        priority: enumArg(z.enum(PRIORITIES)),
+        reason: textArg("For the status or priority; a new one without it clears it"),
+        context: textArg(`Where it stands now (≤${LIMITS.context})`),
+        depends_on: { ...listArg("The whole list"), key: "dependsOn" },
+        notes: textArg(`Links to design docs (≤${LIMITS.notes})`),
       },
-      handler: (a) =>
-        run(() =>
-          api.listObjectives(id, {
-            ...(typeof a.area === "string" && { area: a.area }),
-            ...(typeof a.status === "string" && { status: a.status }),
-            ...(a.archived === true && { archived: true }),
-          }),
-        ),
-    },
-    {
-      name: "read_objective",
-      description: "One objective in full.",
-      shape: { id: z.string() },
-      handler: (a) => run(() => api.readObjective(id, String(a.id))),
-    },
-    {
-      name: "write_objective",
-      description:
-        'Create an objective (title, goal) or change one: only the fields given change, "" clears. Dropped, with its reason, keeps only its title and the reason.',
-      shape: {
-        id: z.string().describe("area/name"),
-        title: z.string().optional(),
-        goal: z.string().optional().describe("A sentence or two"),
-        status: z.enum(OBJECTIVE_STATUSES).optional().describe("Done work is deleted instead"),
-        priority: z.enum(PRIORITIES).optional(),
-        reason: z
-          .string()
-          .optional()
-          .describe("For the status or priority; a new one without it clears it"),
-        context: z.string().optional().describe(`Where it stands now (≤${LIMITS.context})`),
-        depends_on: z.array(z.string()).optional().describe("The whole list"),
-        notes: z.string().optional().describe(`Links to design docs (≤${LIMITS.notes})`),
-      },
-      handler: (a) =>
-        run(() =>
-          api.writeObjective(
-            id,
-            {
-              id: String(a.id),
-              ...(typeof a.title === "string" && { title: a.title }),
-              ...(typeof a.goal === "string" && { goal: a.goal }),
-              ...(typeof a.status === "string" && { status: a.status as ObjectiveStatus }),
-              ...(typeof a.priority === "string" && { priority: a.priority as Priority }),
-              ...(typeof a.reason === "string" && { reason: a.reason }),
-              ...(typeof a.context === "string" && { context: a.context }),
-              ...(Array.isArray(a.depends_on) && { dependsOn: a.depends_on.map(String) }),
-              ...(typeof a.notes === "string" && { notes: a.notes }),
-            },
-            sessionId,
-          ),
-        ),
-    },
-    {
-      name: "add_items",
-      description: "Add tasks and decisions (questions) to an objective.",
-      shape: {
+      (patch) => api.writeObjective(id, patch, sessionId),
+    ),
+    tool(
+      "add_items",
+      "Add tasks and decisions (questions) to an objective.",
+      {
         objective_id: z.string(),
-        tasks: z.array(z.string()).optional().describe(`One line each (≤${LIMITS.task})`),
-        decisions: z.array(z.string()).optional().describe(`≤${LIMITS.decision}`),
+        tasks: optional(z.array(z.string()), `One line each (≤${LIMITS.task})`),
+        decisions: optional(z.array(z.string()), `≤${LIMITS.decision}`),
       },
-      handler: (a) =>
-        run(() =>
-          api.addItems(
-            id,
-            String(a.objective_id),
-            Array.isArray(a.tasks) ? a.tasks.map(String) : [],
-            Array.isArray(a.decisions) ? a.decisions.map(String) : [],
-          ),
-        ),
-    },
-    {
-      name: "update_item",
-      description:
-        'Change a task (text, state) or a decision (text, outcome; "" reopens), or remove one that no longer matters.',
-      shape: {
-        objective_id: z.string(),
-        item_id: z.string().describe("t1… or d1…"),
-        text: z.string().optional(),
-        state: z.enum(TASK_STATES).optional(),
-        outcome: z.string().optional().describe(`≤${LIMITS.decision}`),
-        remove: z.boolean().optional(),
+      (a) => api.addItems(id, String(a.objective_id), list(a.tasks) ?? [], list(a.decisions) ?? []),
+    ),
+    objectTool(
+      "update_item",
+      'Change a task (text, state) or a decision (text, outcome; "" reopens), or remove one that no longer matters.',
+      {
+        objective_id: stringArg(),
+        item_id: stringArg("t1… or d1…"),
+        text: textArg(),
+        state: enumArg(z.enum(TASK_STATES)),
+        outcome: textArg(`≤${LIMITS.decision}`),
+        remove: trueArg(),
       },
-      handler: (a) =>
-        run(() =>
-          api.updateItem(
-            id,
-            String(a.objective_id),
-            String(a.item_id),
-            {
-              ...(typeof a.text === "string" && { text: a.text }),
-              ...(typeof a.state === "string" && { state: a.state as TaskState }),
-              ...(typeof a.outcome === "string" && { outcome: a.outcome }),
-              ...(a.remove === true && { remove: true }),
-            },
-            sessionId,
-          ),
-        ),
-    },
+      ({ objective_id, item_id, ...patch }) =>
+        api.updateItem(id, objective_id, item_id, patch, sessionId),
+    ),
   ];
 }
 
-const ISSUE_FIELDS = {
-  id: z.string().optional().describe("Left out, a new one gets the next MM-DD#N"),
-  module: z.string().optional().describe("Required for a new one; another moves it"),
-  group: z.string().optional().describe('"" ungroups'),
-  state: z.enum(ISSUE_STATES).optional(),
-  evidence: z
-    .enum([...EVIDENCE, ""])
-    .optional()
-    .describe('"" clears'),
-  tags: z.array(z.string()).optional().describe("The whole list"),
-  text: z
-    .string()
-    .optional()
-    .describe(`What goes wrong, how common, where, how to fix (≤${ISSUE_TEXT_LIMIT})`),
-  objectives: z.array(z.string()).optional().describe("The whole list"),
-};
+const issuePatch = argumentObject({
+  // An empty id or module is one not given.
+  id: arg(textField("Left out, a new one gets the next MM-DD#N"), nonemptyText),
+  module: arg(textField("Required for a new one; another moves it"), nonemptyText),
+  group: textArg('"" ungroups'),
+  state: enumArg(z.enum(ISSUE_STATES)),
+  evidence: enumArg(z.enum([...EVIDENCE, ""]), '"" clears'),
+  tags: listArg("The whole list"),
+  text: textArg(`What goes wrong, how common, where, how to fix (≤${ISSUE_TEXT_LIMIT})`),
+  objectives: listArg("The whole list"),
+});
 
 // The issues' tools, the lead's and its workers' alike; a worker passes its
 // session, whose folder's commit dates what it writes.
 function issueTools(api: PanelApi, id: string, sessionId?: string): PanelTool[] {
   return [
-    {
-      name: "list_issues",
-      description: "Open and to-decide issues (unless states) by module and group, one line each.",
-      shape: {
-        module: z.string().optional(),
-        states: z.array(z.enum(ISSUE_STATES)).optional(),
-        evidence: z.array(z.enum(EVIDENCE)).optional(),
-        tag: z.string().optional(),
-        objective: z.string().optional(),
-        query: z.string().optional().describe("Words in the id or text"),
+    objectTool(
+      "list_issues",
+      "Open and to-decide issues (unless states) by module and group, one line each.",
+      {
+        module: textArg(),
+        states: enumListArg(z.enum(ISSUE_STATES)),
+        evidence: enumListArg(z.enum(EVIDENCE)),
+        tag: textArg(),
+        objective: textArg(),
+        query: textArg("Words in the id or text"),
       },
-      handler: (a) =>
-        run(() =>
-          api.listIssues(id, {
-            ...(typeof a.module === "string" && { module: a.module }),
-            ...(Array.isArray(a.states) && { states: a.states as IssueState[] }),
-            ...(Array.isArray(a.evidence) && { evidence: a.evidence as Evidence[] }),
-            ...(typeof a.tag === "string" && { tag: a.tag }),
-            ...(typeof a.objective === "string" && { objective: a.objective }),
-            ...(typeof a.query === "string" && { query: a.query }),
-          }),
-        ),
-    },
-    {
-      name: "read_issue",
-      description: "An issue in full, or a module or group with its issues.",
-      shape: {
-        id: z.string().optional(),
-        module: z.string().optional(),
-        group: z.string().optional(),
-      },
-      handler: (a) =>
-        run(() =>
-          api.readIssue(id, {
-            ...(typeof a.id === "string" && { id: a.id }),
-            ...(typeof a.module === "string" && { module: a.module }),
-            ...(typeof a.group === "string" && { group: a.group }),
-          }),
-        ),
-    },
-    {
-      name: "write_issues",
-      description: [
+      (filter) => api.listIssues(id, filter),
+    ),
+    objectTool(
+      "read_issue",
+      "An issue in full, or a module or group with its issues.",
+      { id: textArg(), module: textArg(), group: textArg() },
+      (target) => api.readIssue(id, target),
+    ),
+    tool(
+      "write_issues",
+      [
         "Create or change issues, all or none: only the fields given change. Issues are known defects, one file per module, grouped by what one fix settles.",
         "State: open, decision (whether it is a defect is the user's call), accepted (not fixed until a real user hits it). Evidence: R script repro, V probe, H code reading, S still there on an earlier re-test, C another agent's, unchecked. Confirm H or C and raise its evidence before fixing; a fix brings a regression test.",
       ].join(" "),
-      shape: { issues: z.array(z.object(ISSUE_FIELDS).strict()) },
-      handler: (a) =>
-        run(() =>
-          api.writeIssues(
-            id,
-            (Array.isArray(a.issues) ? a.issues : []).map((x: Record<string, unknown>) => ({
-              // An empty id or module is one not given.
-              ...(typeof x.id === "string" && x.id && { id: x.id }),
-              ...(typeof x.module === "string" && x.module && { module: x.module }),
-              ...(typeof x.group === "string" && { group: x.group }),
-              ...(typeof x.state === "string" && { state: x.state as IssueState }),
-              ...(typeof x.evidence === "string" && { evidence: x.evidence as Evidence | "" }),
-              ...(Array.isArray(x.tags) && { tags: x.tags.map(String) }),
-              ...(typeof x.text === "string" && { text: x.text }),
-              ...(Array.isArray(x.objectives) && { objectives: x.objectives.map(String) }),
-            })),
-            sessionId,
-          ),
+      { issues: z.array(z.object(issuePatch.shape).strict()) },
+      (a) =>
+        api.writeIssues(
+          id,
+          (Array.isArray(a.issues) ? a.issues : []).map(issuePatch.read),
+          sessionId,
         ),
-    },
-    {
-      name: "write_issue_group",
-      description:
-        "Create or change a module (no group) or a group: title (a new one needs it), notes on what its issues share, objectives for all of them; remove drops an empty one.",
-      shape: {
-        module: z.string(),
-        group: z.string().optional(),
-        title: z.string().optional(),
-        notes: z.string().optional(),
-        objectives: z.array(z.string()).optional().describe("The whole list"),
-        remove: z.boolean().optional(),
+    ),
+    objectTool(
+      "write_issue_group",
+      "Create or change a module (no group) or a group: title (a new one needs it), notes on what its issues share, objectives for all of them; remove drops an empty one.",
+      {
+        module: stringArg(),
+        group: arg(textField(), nonemptyText),
+        title: textArg(),
+        notes: textArg(),
+        objectives: listArg("The whole list"),
+        remove: trueArg(),
       },
-      handler: (a) =>
-        run(() =>
-          api.writeIssueGroup(id, {
-            module: String(a.module),
-            ...(typeof a.group === "string" && a.group && { group: a.group }),
-            ...(typeof a.title === "string" && { title: a.title }),
-            ...(typeof a.notes === "string" && { notes: a.notes }),
-            ...(Array.isArray(a.objectives) && { objectives: a.objectives.map(String) }),
-            ...(a.remove === true && { remove: true }),
-          }),
-        ),
-    },
-    {
-      name: "close_issues",
-      description:
-        "Delete issues whose fix is merged, or that no longer hold; their text comes back in the result.",
-      shape: {
+      (patch) => api.writeIssueGroup(id, patch),
+    ),
+    tool(
+      "close_issues",
+      "Delete issues whose fix is merged, or that no longer hold; their text comes back in the result.",
+      {
         ids: z.array(z.string()),
         fixed_by: z.string().describe("The PR or commit, or why they no longer hold"),
       },
-      handler: (a) =>
-        run(() =>
-          api.closeIssues(
-            id,
-            Array.isArray(a.ids) ? a.ids.map(String) : [],
-            typeof a.fixed_by === "string" ? a.fixed_by : "",
-          ),
-        ),
-    },
+      (a) => api.closeIssues(id, list(a.ids) ?? [], text(a.fixed_by) ?? ""),
+    ),
   ];
 }
 
@@ -781,17 +676,17 @@ const REPORT_REFUSAL =
 function projectView(notesDir: string): string[] {
   return [
     "A board task the lead started you on is doing already; one you take up, set to doing (it becomes yours). finish_task writes the context you pass it and moves your doing tasks to review; before it, delete what your work made obsolete (your own tasks stay). In between, write only when the plan changes: a task found or no longer needed, a decision the user settles with you, new work the user decides on with you, what your work showed elsewhere on the board.",
-    "When your work replaces something (a build system, a module, a test suite, an API, a workflow), it is done only when the old one is gone wherever it is described: docs, CLAUDE.md, skills, scripts, comments, tasks, issues, notes, and objectives (name those in finish_task: the lead deletes them). Search by its names; delete what applied only to the old one and keep what still holds. That is part of the task, not scope creep.",
+    "When your work replaces something, remove its obsolete traces across the repository and board. Search by name and keep what still holds. Name obsolete objectives in finish_task so the lead can delete them.",
     LIVE,
     ISSUES,
-    `Use list_notes and read_note for markdown notes under ${notesDir}. When unsure what exactly the task is or what was decided (a long task, a compacted context), call current_task. When your work touches what another session did, read it (project_status, read_session) rather than asking the user.`,
+    `Use list_notes, read_note and write_note for markdown notes under ${notesDir}. When unsure what exactly the task is or what was decided (a long task, a compacted context), call current_task. When your work touches what another session did, read it (project_status, read_session) rather than asking the user.`,
     HISTORY,
   ];
 }
 
 // What an isolated worker is told instead.
 const OWN_TASK =
-  "You work on this one task alone, from what the task, the repository and the messages here say. The project's board, notes, issues, history and other sessions are not yours to look at, through tools or through the files behind them. When unsure what exactly the task is (a long task, a compacted context), call current_task. finish_task moves your tasks on the board to review. When your work replaces something (a module, an API, a workflow), it is done only when its traces are gone from the repository (docs, CLAUDE.md, skills, scripts, comments); name in finish_task what it replaced.";
+  "You work on this one task alone, from what the task, the repository and the messages here say. The project's board, notes, issues, history and other sessions are not yours to look at, through tools or through the files behind them. When unsure what exactly the task is (a long task, a compacted context), call current_task. finish_task moves your tasks on the board to review. When your work replaces something, remove its obsolete traces from the repository and name what it replaced in finish_task.";
 
 // A worker's tools; an isolated one, kept to its own task, gets only those
 // that report to the lead and recall the task. One that does not report
@@ -809,16 +704,11 @@ export function workerToolset(
   return {
     instructions: [
       `You are a session of the project "${project.name}" (${project.root ? `repository ${project.root}` : "no Git repository"}). Its lead agent coordinates the work there and may have started you with a task; the user may also talk to you directly.`,
-      ...languageInstructions(language),
-      "The task is yours: decide what you can yourself. What is the user's to decide, ask the user, not the lead, here in your reply, and stop: they come to this session to talk it over with you. A task to discuss something with the user is that discussion: start work only when they ask for it.",
+      ...panelInstructions(language),
+      "The task is yours: handle what is within scope yourself, and never ship a hack, drop existing behavior, or weaken tests or snapshots just to finish. If facts invalidate the assigned approach, stop and use report_progress so the lead can revise the plan; for product, taste, or other choices that belong to the user, ask the user—not the lead—here in your reply and stop: they come to this session to talk it over with you. A task to discuss something with the user is that discussion: start work only when they ask for it.",
       "When the task is done, or the user calls it off, call finish_task once with a concise summary for the lead: what changed, where (branch, commits, PR), what is left, and what your work replaced and where its traces were removed. Use report_progress only for what changes the lead's plans before you finish (the scope changed, the plan proved wrong, a finding that affects other work), not for milestones.",
       "The lead's messages reach you prefixed [From the project lead], the panel's [From the panel]; the rest is the user's. When the lead asks you something after the task, just answer: your reply reaches it once you stop, or at once with report_progress while background work or a scheduled wake-up keeps you going. When the user changes the lead's task, say so in your finish_task summary. Work the lead sends after you finished ends with finish_task too; what the user asks after that needs one only if what you reported no longer holds.",
-      ...(isolated
-        ? [OWN_TASK]
-        : [
-            ...projectView(notesDir),
-            "Use list_notes, read_note and write_note for project notes.",
-          ]),
+      ...(isolated ? [OWN_TASK] : projectView(notesDir)),
     ].join("\n\n"),
     tools: [
       ...reportTools(api, workspaceId, isolated),
@@ -842,43 +732,31 @@ export function workerToolset(
 function notesTools(api: PanelApi, id: string): PanelTool[] {
   const slug = z.string().regex(NOTE_SLUG_PATTERN);
   return [
-    {
-      name: "list_notes",
-      description: "List project notes and their versions.",
-      shape: {},
-      handler: () => run(() => JSON.stringify(api.listNotes(id))),
-    },
-    {
-      name: "read_note",
-      description: "Read a note and its current version.",
-      shape: { slug },
-      handler: (a) => run(() => JSON.stringify(api.readNote(id, String(a.slug)))),
-    },
-    {
-      name: "write_note",
-      description:
-        "Write a project note. Pass its current expected_version, or null to require a new note.",
-      shape: {
-        slug,
-        content: z.string(),
-        expected_version: z
-          .string()
-          .regex(/^[a-f0-9]{16}$/)
-          .nullable()
-          .optional(),
-      },
-      handler: (a) =>
-        run(async () =>
-          JSON.stringify(
-            await api.writeNote(
-              id,
-              String(a.slug),
-              String(a.content),
-              a.expected_version as string | null | undefined,
-            ),
+    tool("list_notes", "List project notes and their versions.", {}, () =>
+      JSON.stringify(api.listNotes(id)),
+    ),
+    tool("read_note", "Read a note and its current version.", { slug }, (a) =>
+      JSON.stringify(api.readNote(id, String(a.slug))),
+    ),
+    objectTool(
+      "write_note",
+      "Write a project note. Pass its current expected_version, or null to require a new note.",
+      {
+        slug: arg(slug, String),
+        content: stringArg(),
+        expected_version: arg(
+          optional(
+            z
+              .string()
+              .regex(/^[a-f0-9]{16}$/)
+              .nullable(),
           ),
+          (value) => value as string | null | undefined,
         ),
-    },
+      },
+      async ({ slug, content, expected_version }) =>
+        JSON.stringify(await api.writeNote(id, slug, content, expected_version)),
+    ),
   ];
 }
 
@@ -902,8 +780,7 @@ function whileReporting(api: PanelApi, workspaceId: string, t: PanelTool): Panel
   };
 }
 
-// The user's own session (an isolated one the user took over too): it reads
-// the project.
+// A session that does not report to the lead only reads the project.
 function ownSessionToolset(
   api: PanelApi,
   project: Project,
@@ -914,7 +791,7 @@ function ownSessionToolset(
   return {
     instructions: [
       `You are a session of the project "${project.name}" (${project.root ? `repository ${project.root}` : "no Git repository"}). The user works with you here directly: you do not report to the project's lead and take no work from it.`,
-      ...languageInstructions(language),
+      ...panelInstructions(language),
       `You may read the project: its board (list_objectives, read_objective), its issues (list_issues, read_issue), its sessions (project_status) and their history; you do not write to the board or the issues. ${showNotes ? `Use list_notes and read_note for markdown notes under ${notesDir}. ` : ""}Contexts and issues say when and at which commit they were written: check them against the code before acting on them.`,
       HISTORY,
     ].join("\n\n"),
@@ -934,73 +811,41 @@ function ownSessionToolset(
 // one names no objective and writes no context: it sees neither.
 function reportTools(api: PanelApi, workspaceId: string, isolated: boolean): PanelTool[] {
   return [
-    {
-      name: "report_progress",
-      description: "Tell the lead, briefly, what changes its plans; not milestones.",
-      shape: {
-        text: z.string(),
-        hand_back: z
-          .boolean()
-          .optional()
-          .describe(
-            "Set true when the user explicitly asked you to hand control back to the lead.",
-          ),
-      },
-      handler: (a, _signal, callId) =>
-        run(() =>
-          api.workerReport(
-            workspaceId,
-            String(a.text),
-            false,
-            undefined,
-            callId,
-            a.hand_back === true,
-          ),
-        ),
-      subagentRefusal: REPORT_REFUSAL,
-    },
-    {
-      name: "finish_task",
-      description:
-        "Report the task done, or called off, to the lead, once per task; moves your doing tasks to review.",
-      shape: {
+    tool(
+      "report_progress",
+      "Tell the lead, briefly, what changes its plans; not milestones.",
+      { text: z.string() },
+      (a, _signal, callId) =>
+        api.workerReport(workspaceId, String(a.text), false, undefined, callId),
+      REPORT_REFUSAL,
+    ),
+    tool(
+      "finish_task",
+      "Report the task done, or called off, to the lead, once per task; moves your doing tasks to review.",
+      {
         summary: z.string(),
         ...(!isolated && {
-          context: z
-            .string()
-            .optional()
-            .describe(`Your objective's new context (≤${LIMITS.context})`),
-          objective_id: z.string().optional().describe("When you work on more than one"),
+          context: textField(`Your objective's new context (≤${LIMITS.context})`),
+          objective_id: textField("When you work on more than one"),
         }),
       },
-      handler: (a, _signal, callId) =>
-        run(() =>
-          api.workerReport(
-            workspaceId,
-            String(a.summary),
-            true,
-            {
-              ...(typeof a.context === "string" && { context: a.context }),
-              ...(typeof a.objective_id === "string" && { objectiveId: a.objective_id }),
-            },
-            callId,
-          ),
+      (a, _signal, callId) =>
+        api.workerReport(
+          workspaceId,
+          String(a.summary),
+          true,
+          defined({ context: text(a.context), objectiveId: text(a.objective_id) }),
+          callId,
         ),
-      subagentRefusal: REPORT_REFUSAL,
-    },
-    {
-      name: "current_task",
-      description: isolated
+      REPORT_REFUSAL,
+    ),
+    tool(
+      "current_task",
+      isolated
         ? "Your task, the lead's later messages and your tasks on the board as they stand."
         : "Your task, the lead's later messages and your objectives as they stand; objective_id reads another objective in full.",
-      shape: isolated ? {} : { objective_id: z.string().optional() },
-      handler: (a) =>
-        run(() =>
-          api.currentTask(
-            workspaceId,
-            typeof a.objective_id === "string" ? a.objective_id : undefined,
-          ),
-        ),
-    },
+      isolated ? {} : { objective_id: textField() },
+      (a) => api.currentTask(workspaceId, text(a.objective_id)),
+    ),
   ];
 }

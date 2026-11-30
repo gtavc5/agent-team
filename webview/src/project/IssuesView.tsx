@@ -1,7 +1,6 @@
 import { useEffect, useRef } from "react";
 import type { Evidence, IssueModule, IssueState, Objective } from "../state/useServer";
-import { InlineMd, MdBlock, NoLinks } from "../chat/markdown";
-import { Icon } from "../panels/Icon";
+import { InlineMd, NoLinks } from "../chat/markdown";
 import { formatRelative } from "../format";
 import { tProject, useProjectT, type ProjectMessageKey } from "../i18n/project";
 import {
@@ -13,7 +12,14 @@ import {
   type IssueEntry,
   type IssueFilter,
 } from "./issues";
-import { DetailSection, FilterChip } from "./parts";
+import {
+  DetailHead,
+  detailMarkdown,
+  DetailPane,
+  DetailSection,
+  FilterChip,
+  objectiveRef,
+} from "./parts";
 
 // The project's issues on the board page: modules and filters on the left,
 // the issues by module and group in the middle, the selected one in full on
@@ -253,33 +259,12 @@ export function IssueDetail({
   onClose: () => void;
 }) {
   const tr = useProjectT();
-  const self = useRef<HTMLElement>(null);
-  useEffect(() => {
-    if (document.activeElement === document.body) self.current?.focus({ preventScroll: true });
-  }, []);
   const x = e.issue;
   const byId = new Map(objectives.map((o) => [o.id, o]));
   const linked = linkedObjectives(e);
   return (
-    <aside
-      ref={self}
-      tabIndex={-1}
-      className="bp-detail"
-      aria-label={tr("issueDetailLabel", { id: x.id })}
-    >
-      <div className="bp-detail-head">
-        <button className="bp-back" aria-label={tr("backLabel")} onClick={onClose}>
-          ‹
-        </button>
-        <span className="bp-id">{x.id}</span>
-        <button
-          className="side-panel-btn bp-close bp-detail-close"
-          aria-label={tr("closeDetailsLabel")}
-          onClick={onClose}
-        >
-          <Icon name="close" />
-        </button>
-      </div>
+    <DetailPane label={tr("issueDetailLabel", { id: x.id })}>
+      <DetailHead id={x.id} close={onClose} />
       <div className="bp-meta bi-meta">
         <span className={`bp-pill is-${x.state}`}>{tr(ISSUE_STATE_KEY[x.state])}</span>
         {x.evidence && (
@@ -304,21 +289,15 @@ export function IssueDetail({
         {e.module.title}
         {e.group && <> › {e.group.title}</>}
       </p>
-      <div className="message-content bp-md">
-        <MdBlock>{x.text}</MdBlock>
-      </div>
+      {detailMarkdown(x.text)}
       {e.group?.notes && (
         <DetailSection title={tr("sectionIssueGroupNotes")}>
-          <div className="message-content bp-md">
-            <MdBlock>{e.group.notes}</MdBlock>
-          </div>
+          {detailMarkdown(e.group.notes)}
         </DetailSection>
       )}
       {e.module.notes && (
         <DetailSection title={tr("sectionIssueModuleNotes")}>
-          <div className="message-content bp-md">
-            <MdBlock>{e.module.notes}</MdBlock>
-          </div>
+          {detailMarkdown(e.module.notes)}
         </DetailSection>
       )}
       <DetailSection title={tr("sectionObjectives")}>
@@ -326,31 +305,13 @@ export function IssueDetail({
           <div className="bp-refs">
             {linked.map((id) => {
               const o = byId.get(id);
-              return o ? (
-                <button
-                  key={id}
-                  className={`bp-ref st-${o.status}`}
-                  title={o.goal || o.reason}
-                  onClick={() => onSelectObjective(id)}
-                >
-                  {/* A button holds no links of its own. */}
-                  <NoLinks>
-                    <span className="clip">
-                      <InlineMd>{o.title}</InlineMd>
-                    </span>
-                  </NoLinks>
-                </button>
-              ) : (
-                <span key={id} className="bp-ref missing" title={tr("notAnObjective")}>
-                  <span className="clip">{id}</span>
-                </span>
-              );
+              return objectiveRef(id, o, onSelectObjective, o?.goal || o?.reason);
             })}
           </div>
         ) : (
           <p className="bp-none">{tr("noLinkedObjectives")}</p>
         )}
       </DetailSection>
-    </aside>
+    </DetailPane>
   );
 }

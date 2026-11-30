@@ -1,5 +1,6 @@
 import * as fs from "fs";
 import * as path from "path";
+import { yaatLayout, type YaatLayout, ensurePrivateDir } from "../storage/layout";
 import { writeAtomicJson } from "../storage/atomic-write";
 
 // A project: one repository (with any worktrees, on any disk) that a lead
@@ -7,10 +8,10 @@ import { writeAtomicJson } from "../storage/atomic-write";
 // directory, not in the repository: structured objectives (objectives.ts)
 // and free-form notes the lead (or its subagents) keep as markdown files.
 //
-//   .agent-team/projects/<id>/project.json
-//   .agent-team/projects/<id>/objectives/<area>/<name>.toml
-//   .agent-team/projects/<id>/issues/<module>.toml
-//   .agent-team/projects/<id>/notes/*.md
+//   projects/<id>/project.json
+//   projects/<id>/objectives/<area>/<name>.toml
+//   projects/<id>/issues/<module>.toml
+//   projects/<id>/notes/*.md
 
 export interface Project {
   schemaVersion: 2;
@@ -35,15 +36,48 @@ export interface ProjectLead {
   workspaceId: string;
 }
 
+// Shared listing machinery; each store supplies its own malformed-file entries and parser.
+export function listCachedProjectFiles<T extends { id: string }>(
+  cache: Map<string, { key: string; value: T }>,
+  files: Array<{ file: string; before?: T; invalid?: T; read: () => T }>,
+): T[] {
+  const out: T[] = [];
+  const present = new Set<string>();
+  for (const { file, before, invalid, read } of files) {
+    if (before !== undefined) {
+      out.push(before);
+      continue;
+    }
+    let key: string;
+    try {
+      const stat = fs.statSync(file);
+      if (!stat.isFile()) continue;
+      key = `${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+    } catch {
+      continue;
+    }
+    present.add(file);
+    const cached = cache.get(file);
+    const value = invalid ?? (cached?.key === key ? cached.value : read());
+    if (invalid === undefined && cached?.key !== key) cache.set(file, { key, value });
+    out.push(value);
+  }
+  for (const file of cache.keys()) if (!present.has(file)) cache.delete(file);
+  return out.sort((a, b) => a.id.localeCompare(b.id));
+}
+
 export class ProjectStore {
-  private dir: string;
+  private readonly layout: YaatLayout;
   private projects = new Map<string, Project>();
 
   constructor(baseDir: string) {
-    this.dir = path.join(baseDir, ".agent-team", "projects");
-    if (!fs.existsSync(this.dir)) return;
-    for (const id of fs.readdirSync(this.dir)) {
-      const file = path.join(this.dir, id, "project.json");
+    this.layout = yaatLayout(baseDir);
+    const { projectsDir, root } = this.layout;
+    if (!fs.existsSync(projectsDir)) return;
+    ensurePrivateDir(projectsDir, root);
+    for (const entry of fs.readdirSync(projectsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const file = path.join(this.projectDir(entry.name), "project.json");
       if (!fs.existsSync(file)) continue;
       try {
         const p = JSON.parse(fs.readFileSync(file, "utf-8")) as Omit<Project, "schemaVersion"> & {
@@ -80,19 +114,19 @@ export class ProjectStore {
   }
 
   notesDir(id: string): string {
-    return path.join(this.dir, id, "notes");
+    return path.join(this.projectDir(id), "notes");
   }
 
   objectivesDir(id: string): string {
-    return path.join(this.dir, id, "objectives");
+    return path.join(this.projectDir(id), "objectives");
   }
 
   issuesDir(id: string): string {
-    return path.join(this.dir, id, "issues");
+    return path.join(this.projectDir(id), "issues");
   }
 
   projectDir(id: string): string {
-    return path.join(this.dir, id);
+    return this.layout.projectDir(id);
   }
 
   create(name: string, root: string | null): Project {
@@ -108,8 +142,8 @@ export class ProjectStore {
       createdAt: Date.now(),
     };
     try {
-      fs.mkdirSync(this.notesDir(id), { recursive: true });
-      fs.mkdirSync(this.objectivesDir(id), { recursive: true });
+      for (const dir of [this.notesDir(id), this.objectivesDir(id)])
+        ensurePrivateDir(dir, this.layout.root);
       this.save(project);
     } catch (e) {
       this.remove(id);
@@ -120,6 +154,7 @@ export class ProjectStore {
 
   save(project: Project): void {
     project.leadWorkspaceId = project.lead?.workspaceId ?? null;
+    ensurePrivateDir(this.projectDir(project.id), this.layout.root);
     writeAtomicJson(path.join(this.projectDir(project.id), "project.json"), project);
     this.projects.set(project.id, project);
   }
@@ -127,6 +162,6 @@ export class ProjectStore {
   // Drops the project with its objectives and notes.
   remove(id: string): void {
     this.projects.delete(id);
-    fs.rmSync(path.join(this.dir, id), { recursive: true, force: true });
+    fs.rmSync(this.layout.projectDir(id), { recursive: true, force: true });
   }
 }

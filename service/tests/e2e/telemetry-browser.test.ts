@@ -1,192 +1,138 @@
-import { appendFileSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { appendFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { chromium } from "playwright";
 import { expect, it } from "vitest";
-import { ensureWebviewBuilt } from "../../../scripts/bench-demo";
-import { seedDemo } from "../../../scripts/seed-demo";
-import { Server } from "../../src/server/server";
+import type { TelemetryBatch } from "../../../shared/telemetry";
 import type { TelemetryStore } from "../../src/storage/telemetry";
-import { closeHistory } from "../../src/workspace/state";
+import { runDemoJourney } from "./demo-journey-harness";
 
-async function dispose(
-  dir: string,
-  browser: Awaited<ReturnType<typeof chromium.launch>> | undefined,
-  server: Server | undefined,
-) {
-  try {
-    await browser?.close();
-  } finally {
-    try {
-      await server?.close();
-    } finally {
-      closeHistory(dir);
-      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-    }
-  }
-}
-
-const webDir = join(__dirname, "../../../dist/webview");
-const action = "confirm.clear_context";
-
-async function summary(origin: string): Promise<ReturnType<TelemetryStore["summary"]>> {
-  return (await (await fetch(`${origin}/api/telemetry/summary`)).json()) as ReturnType<
+const options = { viewport: { width: 1280, height: 800 }, timeout: 10_000 };
+const configure = (enabled: boolean) => (dir: string) =>
+  appendFileSync(join(dir, "config.toml"), `\n[telemetry]\nenabled = ${enabled}\n`);
+const summary = async (origin: string) =>
+  (await (await fetch(`${origin}/api/telemetry/summary`)).json()) as ReturnType<
     TelemetryStore["summary"]
   >;
-}
 
 it.each([true, false])(
-  "real Chromium UI interaction telemetry (enabled=%s)",
+  "reports only explicit confirmation outcomes (enabled=%s)",
   async (enabled) => {
-    ensureWebviewBuilt();
-    const dir = mkdtempSync(join(tmpdir(), "yaat-telemetry-browser-"));
-    let server: Server | undefined;
-    let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
-    try {
-      seedDemo(dir, { quiet: true, writeConfig: true });
-      appendFileSync(join(dir, "config.toml"), `\n[telemetry]\nenabled = ${enabled}\n`);
-      server = new Server(0, dir, webDir);
-      const origin = `http://127.0.0.1:${await server.listening}`;
-      browser = await chromium.launch({ headless: true });
-      const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
-      page.setDefaultTimeout(10_000);
-      let posts = 0;
-      page.context().on("request", (req) => {
-        if (req.method() === "POST" && req.url() === `${origin}/api/telemetry`) posts++;
-      });
-      await page.goto(origin);
-      const rail = page.locator("nav.side-rail");
-      const files = rail.getByRole("button", { name: "Files", exact: true });
-      const agents = rail.getByRole("button", { name: "Agents and sessions" });
-      const opener = page.getByRole("button", { name: /Clear .*'s context/ }).first();
-      const dialog = page.getByRole("dialog", { name: /Clear .*'s context\?/ });
-      const openAgents = async () => {
+    await runDemoJourney(
+      "yaat-telemetry-",
+      options,
+      async (page, { origin, dir }) => {
+        const endpoint = `${origin}/api/telemetry`;
+        let posts = 0;
+        page.on("request", (request) => {
+          if (request.url() === endpoint) posts++;
+        });
+        await page.goto(origin);
+        const action = "confirm.clear_context";
+        const agents = page.getByRole("button", { name: "Agents and sessions" });
+        const open = page.getByRole("button", { name: /Clear .*'s context/ }).first();
+        const dialog = page.getByRole("dialog", { name: /Clear .*'s context\?/ });
+        const flushed = enabled
+          ? page.waitForResponse(
+              (response) => response.url() === endpoint && response.status() === 204,
+            )
+          : undefined;
         await agents.click();
         const unfold = page.locator('.ap-session.active .ap-toggle[aria-expanded="false"]');
         if (await unfold.isVisible()) await unfold.click();
-      };
-
-      const firstFlush = enabled
-        ? page.waitForResponse(
-            (res) => res.url() === `${origin}/api/telemetry` && res.status() === 204,
+        await open.click();
+        await dialog.waitFor();
+        await page.keyboard.press("Escape");
+        await open.click();
+        await dialog.getByRole("button", { name: "Clear context", exact: true }).press("Enter");
+        await open.click();
+        await dialog.waitFor();
+        if (flushed) await flushed;
+        else
+          await expect(page.waitForRequest(endpoint, { timeout: 5500 })).rejects.toThrow("Timeout");
+        await page.goto("about:blank");
+        if (!enabled) {
+          expect(posts).toBe(0);
+          expect(await summary(origin)).toMatchObject({ enabled: false, recentChains: [] });
+          expect(
+            readdirSync(join(dir, "state")).filter((name) => name.startsWith("telemetry.db")),
+          ).toEqual([]);
+          return;
+        }
+        await expect
+          .poll(async () =>
+            (await summary(origin)).recentChains[0]?.map((row) => [row.action, row.outcome]),
           )
-        : undefined;
-      await page.locator(".ws-archive-toggle").click();
-      await files.click();
-      await openAgents();
-      await opener.click();
-      await dialog.waitFor();
-      await page.keyboard.press("Escape");
-      await dialog.waitFor({ state: "hidden" });
-      await opener.click();
-      // Destructive dialogs default to Cancel. Confirm via the focused button.
-      await dialog.getByRole("button", { name: "Clear context", exact: true }).press("Enter");
-      await dialog.waitFor({ state: "hidden" });
-      await files.click();
-      if (firstFlush) await firstFlush;
-      else {
-        // Give a wrongly scheduled periodic flush time to send before leaving.
-        await expect(
-          page.waitForRequest(`${origin}/api/telemetry`, { timeout: 5500 }),
-        ).rejects.toThrow("Timeout");
-      }
-
-      await openAgents();
-      await opener.click();
-      await dialog.waitFor();
-      // Abandoning an open dialog does not count as an explicit cancel.
-      await page.goto("about:blank");
-      if (enabled) {
-        await expect.poll(async () => (await summary(origin)).recentChains?.[0]?.length).toBe(10);
-        const report = await summary(origin);
-        expect(report.counts.filter((row) => row.action === action)).toEqual([
-          { action, layout: "wide", outcome: "cancel", count: 1 },
-          { action, layout: "wide", outcome: "confirm", count: 1 },
-          { action, layout: "wide", outcome: "open", count: 3 },
-        ]);
-        expect(
-          report.recentChains.map((chain) => chain.map((row) => [row.action, row.outcome])),
-        ).toEqual([
-          [
-            ["sidebar.archive_toggle", "trigger"],
-            ["panel.files", "trigger"],
+          .toEqual([
             ["panel.agents", "trigger"],
             [action, "open"],
             [action, "cancel"],
             [action, "open"],
             [action, "confirm"],
-            ["panel.files", "trigger"],
-            ["panel.agents", "trigger"],
             [action, "open"],
-          ],
-        ]);
+          ]);
+        const report = await summary(origin);
+        expect(report.counts.filter((row) => row.action === action)).toEqual(
+          [
+            ["cancel", 1],
+            ["confirm", 1],
+            ["open", 3],
+          ].map(([outcome, count]) => ({ action, layout: "wide", outcome, count })),
+        );
         expect(report.transitions).toContainEqual(
           expect.objectContaining({
-            from_action: "panel.files",
-            to_action: "panel.agents",
+            from_action: "panel.agents",
+            to_action: action,
             from_layout: "wide",
             to_layout: "wide",
           }),
         );
-      } else {
-        expect(posts).toBe(0);
-        expect(await summary(origin)).toMatchObject({ enabled: false, recentChains: [] });
-        expect(readdirSync(dir).filter((name) => name.startsWith("telemetry.db"))).toEqual([]);
-      }
-    } finally {
-      await dispose(dir, browser, server);
-    }
+      },
+      configure(enabled),
+    );
   },
   60_000,
 );
 
-it("counts a real workspace switch, chat file preview and explicit Files opening separately", async () => {
-  ensureWebviewBuilt();
-  const dir = mkdtempSync(join(tmpdir(), "yaat-telemetry-browser-"));
-  let server: Server | undefined;
-  let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
-  try {
-    const seeded = seedDemo(dir, { quiet: true, writeConfig: true });
-    appendFileSync(join(dir, "config.toml"), "\n[telemetry]\nenabled = true\n");
-    server = new Server(0, dir, webDir);
-    const origin = `http://127.0.0.1:${await server.listening}`;
-    browser = await chromium.launch({ headless: true });
-    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
-    page.setDefaultTimeout(10_000);
-    await page.goto(origin);
+it("posts semantic file-link and workspace actions without sending destinations", async () => {
+  await runDemoJourney(
+    "yaat-telemetry-",
+    options,
+    async (page, { origin, seed }) => {
+      const batches: TelemetryBatch[] = [];
+      page.on("request", (request) => {
+        if (request.url() === `${origin}/api/telemetry` && request.method() === "POST")
+          batches.push(request.postDataJSON() as TelemetryBatch);
+      });
+      await page.goto(origin);
+      await page.locator(".messages", { hasText: "分成两件事" }).waitFor();
+      await page.locator(".ws-archive-toggle").click();
+      await page.locator(".task-item-archived", { hasText: "parser crash" }).click();
+      await page.locator(".messages .file-ref", { hasText: seed.fileLinks[0].label }).click();
+      await page.locator(".files-panel .code-view").waitFor();
+      await page.getByRole("button", { name: "Close Files", exact: true }).click();
 
-    await page.locator(".messages", { hasText: "分成两件事" }).waitFor();
-    await page.locator(".ws-group-project.active .ws-group-label").click();
-    await page.locator(".ws-archive-toggle").click();
-    await page.locator(".task-item-archived", { hasText: "parser crash" }).click();
-    const { label } = seeded.fileLinks[0];
-    await page.locator(".messages .file-ref", { hasText: label }).click();
-    const preview = page.locator(".files-panel .code-view");
-    await preview.waitFor();
-    await page.getByRole("button", { name: "Close Files", exact: true }).click();
-    await preview.waitFor({ state: "hidden" });
-    await page.locator("nav.side-rail").getByRole("button", { name: "Files", exact: true }).click();
-    await preview.waitFor();
-    await page.goto("about:blank");
-
-    const actions = [
-      "sidebar.archive_toggle",
-      "workspace.switch",
-      "chat.file_link",
-      "panel.close",
-      "panel.files",
-    ];
-    await expect
-      .poll(async () => (await summary(origin)).counts)
-      .toEqual(
-        [...actions]
-          .sort()
-          .map((action) => ({ action, layout: "wide", outcome: "trigger", count: 1 })),
-      );
-    expect(
-      (await summary(origin)).recentChains.map((chain) => chain.map((row) => row.action)),
-    ).toEqual([actions]);
-  } finally {
-    await dispose(dir, browser, server);
-  }
+      const actions = [
+        "sidebar.archive_toggle",
+        "workspace.switch",
+        "chat.file_link",
+        "panel.close",
+      ];
+      await expect
+        .poll(async () => (await summary(origin)).counts, { timeout: 10_000 })
+        .toEqual(
+          [...actions]
+            .sort()
+            .map((action) => ({ action, layout: "wide", outcome: "trigger", count: 1 })),
+        );
+      expect(
+        (await summary(origin)).recentChains.map((chain) => chain.map((row) => row.action)),
+      ).toEqual([actions]);
+      expect(batches.flatMap(({ events }) => events.map(({ action }) => action))).toEqual(actions);
+      for (const batch of batches) {
+        expect(Object.keys(batch).sort()).toEqual(["events", "tab_run_id"]);
+        for (const event of batch.events)
+          expect(Object.keys(event).sort()).toEqual(["action", "layout", "outcome", "ts"]);
+      }
+    },
+    configure(true),
+  );
 }, 60_000);
