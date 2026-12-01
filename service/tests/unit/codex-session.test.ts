@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { z } from "zod";
 import { readFileSync } from "node:fs";
+import { deferred } from "./helpers/async";
 import { testDirectory } from "./helpers/temp-directory";
 import { join } from "node:path";
 import { readLifecycle } from "../../src/usage/lifecycle";
@@ -397,6 +398,25 @@ describe("CodexSession automatic recovery continuation", () => {
     expect(server.turns()).toBe(1);
     expect(onBeforeWrite).not.toHaveBeenCalled();
     expect(restored.getState()).not.toHaveProperty("codexRecoveryProof");
+  });
+
+  it("rejects a matching history reply if live thread activity invalidated its proof", async () => {
+    const { session } = makeSession();
+    await startFailedBatch(session);
+    server.completeTurn("failed", networkFailure);
+    expect(session.getState()).toHaveProperty("codexRecoveryProof");
+    const history = deferred<typeof firstPage>();
+    server.handlers["thread/turns/list"] = () => history.promise;
+    const onBeforeWrite = vi.fn();
+    const sending = session.send(next(), { onBeforeWrite });
+    await vi.waitFor(() => expect(server.sent("thread/turns/list")).toHaveLength(1));
+    server.notify("thread/status/changed", { threadId: "thr_1" });
+    expect(session.getState()).not.toHaveProperty("codexRecoveryProof");
+    history.resolve(firstPage);
+    await expect(sending).resolves.toMatchObject({ disposition: "rejected" });
+    expect(onBeforeWrite).not.toHaveBeenCalled();
+    expect(server.turns()).toBe(1);
+    expect(session.isRunning).toBe(false);
   });
 
   it("does not preserve recovery proof across a lost turn/start response", async () => {

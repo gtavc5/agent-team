@@ -1,12 +1,9 @@
-import { lifecycleWriter } from "../usage/lifecycle";
 import { estimatedContext } from "../../../shared/context-usage";
-import { createHash } from "node:crypto";
 import { EventEmitter } from "events";
 import * as os from "os";
 import { z } from "zod";
 import { isTokenCount, type UsageRecorder } from "./usage-observation";
 import {
-  type CodexRecoveryProof,
   ContextUsage,
   RunState,
   StreamEvent,
@@ -37,8 +34,9 @@ import {
   type ThreadTokenUsage,
   type Transport,
   type TurnError,
-  type UserInput,
 } from "./codex-rpc";
+import { CodexObservation, type UsageThreadModel } from "./codex-observation";
+import { CodexRecovery, RECOVERY_REJECTED, type RecoveryTurnStart } from "./codex-recovery";
 import { applyNonInteractiveGitEnv } from "./git-env";
 import type { PanelToolset } from "../project/tools";
 import { classifyNetworkFailure } from "../project/network-failure";
@@ -55,56 +53,9 @@ import {
 // get them (codex/tools), so nothing needs refusing to subagents.
 const PANEL_NAMESPACE = "panel";
 
-type ModelLifecycle = {
-  trigger: InputTrigger | "continuation" | "subagent";
-  step?: { turnId: string; id: string; itemIds: Set<string>; firstDelta: boolean };
-};
-type ChildLifecycle = ModelLifecycle & { turnId?: string };
 type SubagentCard = { description: string; startedAt: number; lastText: string; done: boolean };
 
-type UsageThreadModel = { model?: string; modelProvider?: string };
 type OpenThreadResponse = UsageThreadModel & { thread: CodexThread };
-
-type RecoveryAttempt = {
-  outageId: string;
-  inputId: string;
-  textHash: string | null;
-  userItemId?: string;
-  acknowledgedTurnId?: string;
-};
-
-const codexRecoveryProof = z.strictObject({
-  outageId: z.string().min(1),
-  inputId: z.string().min(1),
-  threadId: z.string().min(1),
-  turnId: z.string().min(1),
-  userItem: z.strictObject({ id: z.string().min(1), textHash: z.hash("sha256") }).nullable(),
-});
-
-const RECOVERY_REJECTED: SendReceipt = {
-  disposition: "rejected",
-  error: "Codex recovery was not sent: cannot safely continue the exact previous failed batch.",
-};
-
-function recoveryTextHash(text: string): string {
-  return createHash("sha256").update(text).digest("hex");
-}
-
-function matchesRecoveryUserItem(item: ThreadItem, inputId: string, textHash: string): boolean {
-  if (
-    item.type !== "userMessage" ||
-    item.clientId !== inputId ||
-    !Array.isArray(item.content) ||
-    item.content.length !== 1
-  )
-    return false;
-  const text = item.content[0] as UserInput | null;
-  return (
-    text?.type === "text" &&
-    typeof text.text === "string" &&
-    recoveryTextHash(text.text) === textHash
-  );
-}
 
 // "no rollout found for thread id …" (codex 0.153): the thread is gone from
 // ~/.codex/sessions.
@@ -174,9 +125,7 @@ export class CodexSession extends EventEmitter {
   private capacityRetry: NodeJS.Timeout | null = null;
   private capacityRetries = 0;
   private compacting = false;
-  private recoveryAttempt: RecoveryAttempt | null = null;
-  // Only settled proof survives process replacement, and reuse still requires a history read.
-  private recoveryProof: CodexRecoveryProof | null = null;
+  private readonly recovery = new CodexRecovery();
   // The turn was started with a prompt: its first userMessage item is that
   // prompt, any later one a message steered in.
   private awaitingPrompt = false;
@@ -194,21 +143,16 @@ export class CodexSession extends EventEmitter {
   // Subagent threads by id, as cards of the turn that spawned them.
   private subagents = new Map<string, SubagentCard>();
 
-  private readonly lifecycle: ReturnType<typeof lifecycleWriter>;
-  private inputTrigger: InputTrigger = "auto";
-  private rootLifecycle: ModelLifecycle = { trigger: "auto" };
-  private readonly childLifecycles = new Map<string, ChildLifecycle>();
-  private readonly steerTriggers = new Map<string, InputTrigger>();
-
-  private readonly usageThreads = new Map<string, UsageThreadModel>();
-  private readonly recordedUsageIds = new Set<string>();
+  private readonly observation: CodexObservation;
 
   constructor(
     public config: SessionConfig,
-    private readonly usageRecorder?: UsageRecorder,
+    usageRecorder?: UsageRecorder,
   ) {
     super();
-    this.lifecycle = lifecycleWriter(config, "codex", () => this.sessionId);
+    this.observation = new CodexObservation(config, usageRecorder, (turnId) =>
+      this.matchesTurn(turnId),
+    );
   }
 
   get isRunning(): boolean {
@@ -306,16 +250,7 @@ export class CodexSession extends EventEmitter {
       const opened = await this.openThread(client, requireExistingThread);
       const { threadId } = opened;
       if (client !== this.client) throw new Error("The app-server was replaced while starting.");
-      if (this.usageRecorder || this.lifecycle) {
-        if (this.sessionId !== threadId) {
-          this.usageThreads.clear();
-          this.childLifecycles.clear();
-        }
-        this.usageThreads.set(threadId, {
-          model: opened.model,
-          modelProvider: opened.modelProvider,
-        });
-      }
+      this.observation.openThread(opened, this.sessionId);
       this.sessionId = threadId;
     } catch (e) {
       if (this.client === client) this.client = null;
@@ -413,33 +348,11 @@ export class CodexSession extends EventEmitter {
       typeof input === "string" ? { text: input, inputId: "codex" } : input;
     const { text, panelContext } = prompt;
     const compact = panelContext === undefined && text.trim() === "/compact";
-    // Paired manual input is a fresh human turn. Workspace supplies only
-    // new panel context, so send both items as supplied without a proof gate.
-    const recovery =
-      panelContext === undefined &&
-      prompt.trigger === "system" &&
-      prompt.inputId === prompt.reportId
-        ? prompt.recovery
-        : undefined;
-    const previous = recovery?.supersedes.length ? this.recoveryProof : null;
-    let texts = panelContext === undefined ? [text] : [panelContext, text];
-    if (recovery?.supersedes.length) {
-      if (
-        !previous ||
-        previous.threadId !== this.sessionId ||
-        previous.outageId !== recovery.outageId ||
-        recovery.supersedes.at(-1) !== previous.inputId ||
-        typeof recovery.delta !== "string" ||
-        compact
-      ) {
-        return RECOVERY_REJECTED;
-      }
-      texts = recovery.delta ? [recovery.delta] : [];
-    } else if (recovery?.delta !== undefined) return RECOVERY_REJECTED;
-    if (!previous) this.recoveryProof = null;
+    const prepared = this.recovery.prepare(prompt, compact, this.sessionId);
+    if (!prepared) return RECOVERY_REJECTED;
+    const { recovery, previous, texts } = prepared;
     this.beginTurn(!compact && texts.length > 0);
-    this.inputTrigger = prompt.trigger ?? "user";
-    this.rootLifecycle.trigger = this.inputTrigger;
+    this.observation.setTrigger(prompt.trigger ?? "user");
     this.compacting = compact;
     // A turn stopped and replaced meanwhile: what this one's requests do
     // later is not the new turn's.
@@ -450,10 +363,10 @@ export class CodexSession extends EventEmitter {
       if (generation !== this.generation)
         return { disposition: "rejected", error: "Codex dispatch cancelled" };
       if (previous) {
-        const safe = await this.isLastFailedRecovery(client, previous).catch(() => false);
+        const safe = await this.recovery.isLastFailed(client, previous).catch(() => false);
         if (
           !safe ||
-          this.recoveryProof !== previous ||
+          !this.recovery.hasProof(previous) ||
           client !== this.client ||
           client.closed ||
           this.sessionId !== previous.threadId ||
@@ -462,12 +375,12 @@ export class CodexSession extends EventEmitter {
           this.turnId ||
           this.interruptRequested
         ) {
-          if (this.recoveryProof === previous) this.recoveryProof = null;
+          this.recovery.discardProof(previous);
           if (generation === this.generation && this.busy && !this.turnId) this.endTurn();
           return RECOVERY_REJECTED;
         }
         // Workspace persists this consumed proof before it allows the write.
-        this.recoveryProof = null;
+        this.recovery.discardProof();
       }
       hooks?.onBeforeWrite?.({
         inputId: prompt.inputId,
@@ -482,17 +395,12 @@ export class CodexSession extends EventEmitter {
       if (compact) {
         await client.request("thread/compact/start", { threadId });
       } else {
-        if (recovery) {
-          this.recoveryAttempt = {
-            outageId: recovery.outageId,
-            inputId: prompt.inputId,
-            textHash: texts.length ? recoveryTextHash(texts[0]) : null,
-          };
-        }
-        await this.startTurn(client, texts, generation, this.recoveryAttempt);
+        const evidence =
+          recovery && this.recovery.beginAttempt(recovery.outageId, prompt.inputId, texts[0]);
+        await this.startTurn(client, texts, generation, evidence);
       }
     } catch (e) {
-      if (previous && this.recoveryProof === previous) this.recoveryProof = null;
+      if (previous) this.recovery.discardProof(previous);
       if (generation === this.generation && this.busy) {
         this.failTurn(e instanceof Error ? e.message : String(e));
       }
@@ -506,45 +414,19 @@ export class CodexSession extends EventEmitter {
     }
   }
 
-  private async isLastFailedRecovery(
-    client: AppServerClient,
-    proof: CodexRecoveryProof,
-  ): Promise<boolean> {
-    const page = await client.request<{
-      data: Array<CodexTurn & { items: ThreadItem[]; itemsView: string }>;
-    }>("thread/turns/list", { threadId: proof.threadId, limit: 1, itemsView: "full" });
-    if (!Array.isArray(page?.data) || page.data.length !== 1) return false;
-    const [last] = page.data;
-    if (
-      last?.id !== proof.turnId ||
-      last.status !== "failed" ||
-      last.itemsView !== "full" ||
-      !Array.isArray(last.items)
-    )
-      return false;
-    if (!proof.userItem) return last.items.length === 0;
-    const [item] = last.items;
-    return (
-      last.items.length === 1 &&
-      item?.id === proof.userItem.id &&
-      matchesRecoveryUserItem(item, proof.inputId, proof.userItem.textHash)
-    );
-  }
-
   private async startTurn(
     client: AppServerClient,
     texts: string[],
     generation: number,
-    recovery: RecoveryAttempt | null = null,
+    evidence?: RecoveryTurnStart,
   ) {
     const res = await client.request<{ turn: CodexTurn }>("turn/start", {
       threadId: this.sessionId,
-      ...(recovery?.textHash && { clientUserMessageId: recovery.inputId }),
+      ...evidence?.params,
       input: texts.map((text) => ({ type: "text", text, text_elements: [] })),
       ...this.turnParams(),
     });
-    if (recovery && recovery === this.recoveryAttempt && res.turn.status === "inProgress")
-      recovery.acknowledgedTurnId = res.turn.id;
+    evidence?.acknowledge(res);
     if (generation === this.generation && !this.turnId && res.turn.status === "inProgress") {
       this.turnId = res.turn.id;
       this.releaseTurnWaiters();
@@ -581,8 +463,7 @@ export class CodexSession extends EventEmitter {
       const client = await this.connect();
       // Not when codex carried on by itself meanwhile.
       if (generation === this.generation && !this.turnId) {
-        this.inputTrigger = "retry";
-        this.rootLifecycle.trigger = "retry";
+        this.observation.setTrigger("retry");
         await this.startTurn(client, [CAPACITY_CONTINUE], generation);
       }
     } catch (e) {
@@ -609,9 +490,9 @@ export class CodexSession extends EventEmitter {
       return false;
     }
     // Before the request: its userMessage item can come before the answer.
-    this.recoveryAttempt = null;
+    this.recovery.discardAttempt();
     this.steers.push(inputId);
-    this.steerTriggers.set(inputId, trigger);
+    this.observation.queueSteer(inputId, trigger);
     try {
       await client.request("turn/steer", {
         threadId: this.sessionId,
@@ -622,7 +503,7 @@ export class CodexSession extends EventEmitter {
     } catch {
       const i = this.steers.indexOf(inputId);
       if (i >= 0) this.steers.splice(i, 1);
-      this.steerTriggers.delete(inputId);
+      this.observation.removeSteer(inputId);
       return false;
     }
     return true;
@@ -670,7 +551,7 @@ export class CodexSession extends EventEmitter {
   // workspace closes its message itself.
   abort(): void {
     this.generation++;
-    if (this.busy) this.recoveryProof = null;
+    if (this.busy) this.recovery.discardProof();
     this.closeProcess();
     if (this.busy) this.endTurn();
   }
@@ -713,7 +594,7 @@ export class CodexSession extends EventEmitter {
 
   private onClose(client: AppServerClient, reason: string): void {
     if (client !== this.client) return;
-    if (this.busy) this.recoveryProof = null;
+    if (this.busy) this.recovery.discardProof();
     this.client = null;
     this.clearProcessActivity();
     if (this.busy) this.failTurn(reason);
@@ -725,8 +606,7 @@ export class CodexSession extends EventEmitter {
     this.turnStarted = false;
     this.interruptSent = false;
     this.turnError = null;
-    this.inputTrigger = "auto";
-    this.rootLifecycle = { trigger: "auto" };
+    this.observation.resetTurnAttempt();
   }
 
   private beginTurn(withPrompt: boolean): void {
@@ -735,12 +615,12 @@ export class CodexSession extends EventEmitter {
     this.resetTurnAttempt();
     this.turnStartedAt = Date.now();
     this.interruptRequested = false;
-    this.recoveryAttempt = null;
+    this.recovery.discardAttempt();
     this.capacityRetries = 0;
     this.compacting = false;
     this.awaitingPrompt = withPrompt;
     this.steers = [];
-    this.steerTriggers.clear();
+    this.observation.clearSteers();
     this.textEmitted = false;
     this.itemText.clear();
     this.itemStartedAt.clear();
@@ -755,7 +635,7 @@ export class CodexSession extends EventEmitter {
       terminal.context = this.turnContext;
     if (terminal?.context !== undefined) this.context = terminal.context;
     this.busy = false;
-    this.recoveryAttempt = null;
+    this.recovery.discardAttempt();
     this.cancelCapacityRetry();
     this.turnId = null;
     this.interruptRequested = false;
@@ -794,34 +674,11 @@ export class CodexSession extends EventEmitter {
     if (!this.busy || (this.turnId && turn.id !== this.turnId)) return;
     if (turn.status === "failed") {
       const error = turn.error ?? this.turnError;
-      const recovery = this.recoveryAttempt;
-      this.recoveryAttempt = null;
-      if (
-        recovery &&
-        this.client &&
-        this.sessionId &&
-        this.turnStarted &&
-        turn.id === recovery.acknowledgedTurnId &&
-        (recovery.textHash === null || recovery.userItemId) &&
-        !this.interruptRequested &&
-        turn.error &&
-        classifyNetworkFailure({
-          backend: "codex",
-          codexErrorInfo: turn.error.codexErrorInfo,
-          errorMessage: turn.error.message,
-        }) === "transient"
-      ) {
-        this.recoveryProof = {
-          outageId: recovery.outageId,
-          inputId: recovery.inputId,
-          threadId: this.sessionId,
-          turnId: turn.id,
-          userItem:
-            recovery.textHash && recovery.userItemId
-              ? { id: recovery.userItemId, textHash: recovery.textHash }
-              : null,
-        };
-      }
+      this.recovery.settleFailedTurn(
+        turn,
+        this.client && this.sessionId,
+        this.turnStarted && !this.interruptRequested,
+      );
       this.closeTools("(stopped)");
       if (error?.codexErrorInfo === "usageLimitExceeded") {
         this.endTurn(this.refused(error));
@@ -867,8 +724,8 @@ export class CodexSession extends EventEmitter {
   }
 
   private onRequest(method: string, params: Record<string, unknown>): Promise<unknown> {
-    this.recoveryAttempt = null;
-    this.recoveryProof = null;
+    this.recovery.discardAttempt();
+    this.recovery.discardProof();
     if (method !== "item/tool/call")
       return Promise.reject(new Error(`agent-team does not answer ${method}`));
     this.panelCalls++;
@@ -904,43 +761,41 @@ export class CodexSession extends EventEmitter {
   ): void {
     const threadId = params.threadId as string | undefined;
     const root = threadId === this.sessionId;
-    const child = threadId && !root ? this.childLifecycles.get(threadId) : undefined;
-    const lifecycle = this.lifecycle ? (root ? this.rootLifecycle : child) : undefined;
     const started = method === "item/started";
     const itemBoundary = started || method === "item/completed";
     const item = itemBoundary ? (params.item as ThreadItem | undefined) : undefined;
-    if (this.recoveryAttempt || this.recoveryProof)
-      this.observeRecovery(method, params, root, item);
-    const isDelta =
-      method === "item/agentMessage/delta" || method === "item/reasoning/summaryTextDelta";
-    const step = lifecycle?.step;
-    if (isDelta && step && !step.firstDelta && threadId) {
-      this.noteLifecycleDelta(threadId, step, params);
-    }
-    const lifecycleAt =
-      lifecycle && method === "thread/tokenUsage/updated" ? Date.now() : undefined;
-    if (
-      lifecycle &&
-      threadId &&
-      (itemBoundary || method === "turn/started" || method === "turn/completed")
-    ) {
-      this.noteLifecycleBoundary(threadId, lifecycle, method, params, item, child);
-    }
+    this.recovery.observe(
+      method,
+      params,
+      root,
+      item,
+      this.turnStarted,
+      this.busy ? this.turnId : null,
+    );
+    // Lifecycle reads the current turn and prompt state before this frame can change them.
+    const lifecycleSample = this.observation.observeLifecycle(
+      method,
+      params,
+      threadId,
+      root,
+      item,
+      this.awaitingPrompt,
+      this.compacting,
+    );
     if (item?.type === "commandExecution") {
       if (started) this.commandsInFlight.add(item.id);
       else this.commandsInFlight.delete(item.id);
     }
     if (method === "turn/started" || started) this.emit("deploy_activity");
-    if (threadId && this.usageThreads.has(threadId)) {
-      if (method === "thread/settings/updated") {
-        const settings = params.threadSettings as UsageThreadModel | undefined;
-        if (settings) this.usageThreads.set(threadId, settings);
-      } else if (method === "thread/tokenUsage/updated") {
-        this.recordTokenUsage(threadId, params, emittedAtMs, lifecycleAt, lifecycle, child);
-      } else if (item) {
-        this.recordUsageItem(threadId, params, item, started, emittedAtMs);
-      }
-    }
+    this.observation.observeUsage(
+      method,
+      params,
+      threadId,
+      item,
+      started,
+      emittedAtMs,
+      lifecycleSample,
+    );
     if (threadId && !root) {
       if (item) this.projectSubagentItem(threadId, item, started);
       return;
@@ -1009,157 +864,6 @@ export class CodexSession extends EventEmitter {
     this.emit("event", { kind: "notice", level, content });
   }
 
-  private observeRecovery(
-    method: string,
-    params: Record<string, unknown>,
-    root: boolean,
-    item: ThreadItem | undefined,
-  ): void {
-    const attempt = this.recoveryAttempt;
-    if (method === "turn/started") {
-      this.recoveryProof = null;
-      if (!root || this.turnStarted) this.recoveryAttempt = null;
-      return;
-    }
-    if (
-      root &&
-      attempt &&
-      attempt.textHash !== null &&
-      this.matchesTurn(params.turnId) &&
-      item &&
-      matchesRecoveryUserItem(item, attempt.inputId, attempt.textHash) &&
-      (!attempt.userItemId || attempt.userItemId === item.id)
-    ) {
-      attempt.userItemId = item.id;
-      return;
-    }
-    const status = params.status as { type?: unknown } | undefined;
-    if (method === "thread/status/changed" && root && status?.type === "active") {
-      this.recoveryProof = null;
-    }
-    const usage = params.tokenUsage as ThreadTokenUsage | undefined;
-    if (
-      method.startsWith("item/") ||
-      method.startsWith("rawResponseItem/") ||
-      method === "turn/plan/updated" ||
-      method === "turn/diff/updated" ||
-      (method === "thread/tokenUsage/updated" &&
-        (usage?.last?.outputTokens !== 0 || usage?.last?.reasoningOutputTokens !== 0))
-    ) {
-      this.recoveryAttempt = null;
-      this.recoveryProof = null;
-    }
-  }
-
-  private noteLifecycleBoundary(
-    threadId: string,
-    lifecycle: ModelLifecycle,
-    method: string,
-    params: Record<string, unknown>,
-    item: ThreadItem | undefined,
-    child: ChildLifecycle | undefined,
-  ): void {
-    const write = this.lifecycle!;
-    if (method === "turn/started") {
-      const turnId = (params.turn as CodexTurn).id;
-      if (lifecycle.step?.turnId !== turnId) lifecycle.step = undefined;
-      if (child && child.turnId !== turnId) {
-        child.turnId = turnId;
-        child.trigger = "subagent";
-      }
-      return;
-    }
-    if (method === "turn/completed") {
-      const turnId = (params.turn as CodexTurn).id;
-      if (lifecycle.step?.turnId === turnId) {
-        write(
-          { turnId, stepId: lifecycle.step.id, kind: "model", marker: "stepEnd", at: Date.now() },
-          threadId,
-        );
-        lifecycle.step = undefined;
-      }
-      if (child?.turnId === turnId) child.turnId = undefined;
-      return;
-    }
-    const turnId = params.turnId;
-    if (!item || typeof turnId !== "string" || !turnId) return;
-    const stepId = item.id;
-    const started = method === "item/started";
-    type Entry = Parameters<typeof write>[0];
-    const mark = (kind: Entry["kind"], marker: Entry["marker"], extra: Partial<Entry> = {}) =>
-      write({ turnId, stepId, kind, marker, at: Date.now(), ...extra }, threadId);
-    switch (item.type) {
-      case "userMessage":
-        if (started && this.matchesLifecycleTurn(turnId, child)) {
-          const trigger = child
-            ? "subagent"
-            : this.awaitingPrompt
-              ? this.inputTrigger
-              : (item.clientId && this.steerTriggers.get(item.clientId)) || "system";
-          lifecycle.trigger = trigger;
-          mark("user", "stepEnd", { trigger });
-        }
-        return;
-      case "contextCompaction":
-        if (!started)
-          mark("compaction", "compaction", {
-            ...(child
-              ? { trigger: "subagent" }
-              : this.compacting && this.matchesTurn(turnId)
-                ? { trigger: this.inputTrigger }
-                : {}),
-          });
-        return;
-      case "commandExecution":
-      case "fileChange":
-      case "mcpToolCall":
-      case "dynamicToolCall":
-      case "webSearch":
-      case "imageView":
-      case "collabAgentToolCall":
-        // A command may complete after the next turn starts. Keep its native turn ID.
-        mark("tool", started ? "toolStart" : "toolResult", { toolCallId: stepId });
-        return;
-      case "agentMessage":
-      case "reasoning":
-        if (started && this.matchesLifecycleTurn(turnId, child)) {
-          if (lifecycle.step?.turnId === turnId) {
-            lifecycle.step.itemIds.add(stepId);
-          } else {
-            lifecycle.step = { turnId, id: stepId, itemIds: new Set([stepId]), firstDelta: false };
-            mark("model", "stepStart", { trigger: lifecycle.trigger });
-          }
-        }
-        return;
-    }
-  }
-
-  private matchesLifecycleTurn(turnId: string, child: ChildLifecycle | undefined): boolean {
-    return child ? child.turnId === turnId : this.matchesTurn(turnId);
-  }
-
-  private noteLifecycleDelta(
-    threadId: string,
-    step: NonNullable<ModelLifecycle["step"]>,
-    params: Record<string, unknown>,
-  ): void {
-    const { turnId, itemId, delta } = params;
-    // A delta for an old output item cannot open a step or start its timer.
-    if (
-      turnId !== step.turnId ||
-      typeof itemId !== "string" ||
-      !step.itemIds.has(itemId) ||
-      typeof delta !== "string" ||
-      !delta
-    )
-      return;
-    step.firstDelta = true;
-    this.lifecycle?.(
-      { turnId, stepId: step.id, kind: "model", marker: "firstDelta", at: Date.now() },
-      threadId,
-    );
-  }
-
   // Several agent messages in a turn are paragraphs of one reply.
   private text(itemId: string, delta: string): void {
     if (!delta) return;
@@ -1223,7 +927,7 @@ export class CodexSession extends EventEmitter {
         const i = item.clientId ? this.steers.indexOf(item.clientId) : 0;
         const [inputId] = i >= 0 ? this.steers.splice(i, 1) : [];
         if (!inputId) return;
-        this.steerTriggers.delete(inputId);
+        this.observation.removeSteer(inputId);
         // What follows answers the steered message: a reply of its own.
         this.textEmitted = false;
         this.emit("steered", inputId);
@@ -1394,107 +1098,6 @@ export class CodexSession extends EventEmitter {
     });
   }
 
-  private recordUsageItem(
-    sessionId: string,
-    params: Record<string, unknown>,
-    item: ThreadItem,
-    started: boolean,
-    emittedAtMs: number | undefined,
-  ): void {
-    if (item.type === "subAgentActivity") {
-      const childId = item.agentThreadId;
-      if (typeof childId === "string" && childId && !this.usageThreads.has(childId)) {
-        this.usageThreads.set(childId, {});
-        if (this.lifecycle) this.childLifecycles.set(childId, { trigger: "subagent" });
-      }
-      return;
-    }
-    const turnId = params.turnId;
-    if (typeof turnId !== "string" || !turnId || typeof item.id !== "string" || !item.id) return;
-    const compaction = item.type === "contextCompaction";
-    if (started === compaction) return;
-    const name = codexJourneyItemName(item);
-    if (!name) return;
-    const itemTimestamp = started ? params.startedAtMs : params.completedAtMs;
-    this.usageRecorder?.recordJourney({
-      id: JSON.stringify(["codex", sessionId, turnId, item.id]),
-      source: "codex",
-      sessionId,
-      turnId,
-      timestamp: nativeTimestamp(itemTimestamp) ?? nativeTimestamp(emittedAtMs),
-      kind: compaction ? "compaction" : "tool",
-      name,
-    });
-  }
-
-  private recordTokenUsage(
-    threadId: string,
-    { turnId, tokenUsage }: Record<string, unknown>,
-    emittedAtMs: number | undefined,
-    lifecycleAt: number | undefined,
-    lifecycle: ModelLifecycle | undefined,
-    child: ChildLifecycle | undefined,
-  ): void {
-    const usage = tokenUsage as Partial<ThreadTokenUsage> | undefined;
-    const last = usage?.last;
-    const checkpoint = usage?.total?.totalTokens;
-    if (typeof turnId !== "string" || !turnId || !last || !isTokenCount(checkpoint)) return;
-    const { inputTokens, cachedInputTokens, cacheWriteInputTokens, outputTokens } = last;
-    if (
-      !isTokenCount(inputTokens) ||
-      !isTokenCount(cachedInputTokens) ||
-      !isTokenCount(cacheWriteInputTokens) ||
-      !isTokenCount(outputTokens) ||
-      cachedInputTokens + cacheWriteInputTokens > inputTokens ||
-      inputTokens + outputTokens === 0 ||
-      checkpoint === 0
-    )
-      return;
-
-    // In the tools recording each thread's cumulative count advances by its own last
-    // sample. Use that checkpoint only as identity, not as additive usage.
-    const id = JSON.stringify(["codex", threadId, turnId, checkpoint]);
-    if (this.recordedUsageIds.has(id)) return;
-    const { model, modelProvider } = this.usageThreads.get(threadId) ?? {};
-    this.usageRecorder?.recordUsage({
-      id,
-      source: "codex",
-      sessionId: threadId,
-      turnId,
-      unit: "inference",
-      timestamp: nativeTimestamp(emittedAtMs),
-      model: typeof model === "string" ? model : null,
-      ...(typeof modelProvider === "string" && modelProvider && { channel: modelProvider }),
-      input: inputTokens - cachedInputTokens - cacheWriteInputTokens,
-      cacheRead: cachedInputTokens,
-      cacheWrite: cacheWriteInputTokens,
-      output: outputTokens,
-      price: { kind: "unpriced", usd: null },
-    });
-    this.recordedUsageIds.add(id);
-    if (this.lifecycle && lifecycle && lifecycleAt !== undefined) {
-      const active = this.matchesLifecycleTurn(turnId, child);
-      const step = lifecycle.step?.turnId === turnId ? lifecycle.step : undefined;
-      // A sample can close an inference that has no observable model output item.
-      this.lifecycle(
-        {
-          turnId,
-          stepId: step?.id ?? id,
-          kind: "model",
-          marker: "stepEnd",
-          at: lifecycleAt,
-          inferenceId: id,
-          ...(!step && { trigger: active ? lifecycle.trigger : child && "subagent" }),
-          promptTokens: inputTokens,
-          ...(typeof model === "string" && { model }),
-        },
-        threadId,
-      );
-      if (step) lifecycle.step = undefined;
-      if (active) lifecycle.trigger = "continuation";
-    }
-  }
-
   private matchesTurn(turnId: unknown): boolean {
     return this.busy && this.turnId !== null && turnId === this.turnId;
   }
@@ -1561,11 +1164,12 @@ export class CodexSession extends EventEmitter {
   }
 
   getState(): SessionState {
+    const proof = this.recovery.snapshot();
     return {
       sessionId: this.sessionId,
       config: { ...this.config },
       usage: { ...this.usage },
-      ...(this.recoveryProof && { codexRecoveryProof: structuredClone(this.recoveryProof) }),
+      ...(proof && { codexRecoveryProof: proof }),
     };
   }
 
@@ -1573,35 +1177,8 @@ export class CodexSession extends EventEmitter {
     const session = new CodexSession(state.config, usageRecorder);
     session.sessionId = state.sessionId;
     session.usage = { ...state.usage };
-    const proof = codexRecoveryProof.safeParse(state.codexRecoveryProof);
-    if (proof.success && proof.data.threadId === state.sessionId)
-      session.recoveryProof = proof.data;
+    session.recovery.restore(state.codexRecoveryProof, state.sessionId);
     return session;
-  }
-}
-
-function nativeTimestamp(value: unknown): number | null {
-  return typeof value === "number" && Number.isFinite(value) ? value : null;
-}
-
-function codexJourneyItemName(item: ThreadItem): string | undefined {
-  switch (item.type) {
-    case "contextCompaction":
-      return "contextCompaction";
-    case "commandExecution":
-      return "Bash";
-    case "fileChange":
-      return "Edit";
-    case "mcpToolCall":
-      return `${item.server}.${item.tool}`;
-    case "dynamicToolCall":
-      return item.namespace ? `${item.namespace}.${item.tool}` : item.tool;
-    case "webSearch":
-      return "WebSearch";
-    case "imageView":
-      return "ViewImage";
-    case "collabAgentToolCall":
-      return item.tool;
   }
 }
 

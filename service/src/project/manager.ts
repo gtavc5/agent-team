@@ -6,8 +6,6 @@ import {
   ReportJournalStore,
   buildReportEnvelope,
   reportLeadMessageId,
-  deliveryStateRank,
-  reconcileReportDeliveryState,
   type FrozenReportPlan,
   type ReportLeadDelivery,
 } from "./report-journal";
@@ -31,7 +29,8 @@ import {
 } from "../config/presets";
 import { resolveWorkspacePath } from "../repo/dirs";
 import { gitCommitsSince, gitHead, gitStatus, gitWorktrees, repositoryRoot } from "../repo/git";
-import type { EntryInfo, EntryKind, SessionRow, SqlValue } from "../workspace/history-index";
+import type { EntryInfo, EntryKind, SessionRow } from "../workspace/history-index";
+import { entryHeader, entryLabel, formatEntryPage, queryHistoryTable } from "./history-queries";
 import type { HistoryService } from "../workspace/history-service";
 import {
   originLabel,
@@ -72,13 +71,7 @@ import {
   type StartSessionArgs,
 } from "./tools";
 
-// Of the history tools' output: characters per line and in all of
-// read_entry, per cell of query_history; rows of query_history; entries per
-// message of read_session.
-const LINE_CAP = 4000;
-const OUTPUT_CAP = 60_000;
-const CELL_CAP = 1000;
-const SQL_ROWS = 200;
+// Entries per message in read_session.
 const ENTRIES_SHOWN = 60;
 // Open issues read_objective lists, and current_task.
 const ISSUES_SHOWN = 30;
@@ -1062,16 +1055,9 @@ export class ProjectManager {
     const id = workspace.projectLink?.projectId;
     if (!id) return;
     if (this.recovery.receipt(workspace, reportId, state, meta?.errorMessage)) return;
-    const journal = this.journal(id);
-    const current = journal.getByReportId(reportId)?.leadDelivery.state;
-    if (
-      !current ||
-      (deliveryStateRank(state) <= deliveryStateRank(current) &&
-        !(current === "dispatching" && state === "enqueued")) ||
-      (state === "settled" && current !== "sent_to_pi")
-    )
-      return;
-    journal.updateLeadDelivery(reportId, { ...meta, state });
+    const row =
+      state === "enqueued" ? workspace.findMessage(reportLeadMessageId(reportId)) : undefined;
+    this.journal(id).updateLeadDelivery(reportId, { ...meta, state }, row);
   }
 
   private members(id: string): Workspace[] {
@@ -1479,27 +1465,7 @@ export class ProjectManager {
   ): Promise<string> {
     const e = await this.host.history.read(entry, from, count, fromChar);
     if (!e) throw new Error(`No entry #${entry}`);
-    const w = this.readable(e.session);
-    if (e.lines.length === 0) return `#${e.entry} has ${e.lineCount} lines`;
-    const out: string[] = [];
-    let size = 0;
-    for (const [i, line] of e.lines.entries()) {
-      const n = e.from + i;
-      const offset = i === 0 ? fromChar : 0;
-      const piece =
-        line.length > LINE_CAP
-          ? `${line.slice(0, LINE_CAP)}…(the line goes on: from_line ${n} from_char ${offset + LINE_CAP})`
-          : line;
-      if (out.length && size + piece.length > OUTPUT_CAP) break;
-      out.push(`${n}: ${piece}`);
-      size += piece.length;
-    }
-    const last = e.from + out.length - 1;
-    return [
-      `${entryHeader(e, w.name)} — lines ${e.from}–${last} of ${e.lineCount}`,
-      ...out,
-      ...(last < e.lineCount ? [`(more: from_line ${last + 1})`] : []),
-    ].join("\n");
+    return formatEntryPage(e, this.readable(e.session).name, fromChar);
   }
 
   private async readSession(
@@ -1575,18 +1541,7 @@ export class ProjectManager {
       last_active: w.lastActivityAt,
       archived_at: w.archivedAt,
     }));
-    const r = await this.host.history.sql(query, sessions, SQL_ROWS);
-    if (r.rows.length === 0) return "(no rows)";
-    const cell = (v: SqlValue): string => {
-      if (v == null) return "NULL";
-      const t = String(v).replace(/\t/g, "  ").replace(/\n/g, "\\n");
-      return t.length > CELL_CAP ? `${t.slice(0, CELL_CAP)}…(${t.length - CELL_CAP} more)` : t;
-    };
-    return [
-      r.columns.join("\t"),
-      ...r.rows.map((row) => r.columns.map((c) => cell(row[c])).join("\t")),
-      `(${r.rows.length} rows${r.truncated ? `, stopped at ${SQL_ROWS}: narrow it or page with limit/offset` : ""})`,
-    ].join("\n");
+    return queryHistoryTable(this.host.history, query, sessions);
   }
 
   private listProjects(projectId: string): string {
@@ -2159,24 +2114,11 @@ export class ProjectManager {
       const target = lead;
       // Flush any dirty Lead history before reconciling in-memory rows against inbox.json.
       this.host.saveWorkspaceNow(target);
-      const outcomes = entries.map((report) => {
-        const msg = target.findMessage(report.leadMessageId);
-        // The row is flushed first on explicit rejection, so this also
-        // covers a crash before the journal has recorded that rollback.
-        const unsent = msg?.status === "queued" && !msg.dispatchAttempt;
-        const state = report.leadDelivery.state;
-        if (unsent && state === "dispatching")
-          journal.updateLeadDelivery(report.reportId, { state: "enqueued" });
-        const reconciliation = reconcileReportDeliveryState(
-          unsent && state === "dispatching" ? "enqueued" : state,
-          msg?.status ?? null,
-        );
-        if (reconciliation.journalNeedsUpdate)
-          journal.updateLeadDelivery(report.reportId, { state: reconciliation.targetState });
-        return { report, msg, reconciliation };
-      });
-      for (const { report, msg, reconciliation } of outcomes) {
-        if (reconciliation.shouldProbeDispatching && msg?.status === "dispatching") {
+      const deliveries = journal.planDeliveries((id) => target.findMessage(id));
+      for (const { report, row: msg, action } of deliveries) {
+        if (typeof action === "object" && msg) {
+          target.resolveQueuedReport(msg, action.finish, report.leadDelivery.errorMessage);
+        } else if (action === "probe" && msg) {
           // A probe holds the agent queue, not the project lock. Its result re-enters the lock.
           recoveries.push(
             target.recoverDispatchingReport(
@@ -2185,12 +2127,7 @@ export class ProjectManager {
               active && online,
             ),
           );
-        } else if (
-          active &&
-          online &&
-          (reconciliation.shouldEnqueue ||
-            (!reconciliation.isTerminal && msg?.status === "queued" && !msg.queuedFor))
-        ) {
+        } else if (active && online && action === "enqueue") {
           const agent = target.resolveAgent();
           if (!agent || (target.isArchived && !this.host.restoreWorkspace(target))) continue;
           const failure = report.kind === "failure";
@@ -2649,15 +2586,4 @@ function oneLine(s: string, max: number): string {
 // Words, and "quoted phrases" kept whole.
 function queryTerms(query: string): string[] {
   return [...query.matchAll(/"([^"]+)"|(\S+)/g)].map((m) => m[1] ?? m[2]);
-}
-
-// What an entry of the history is, on one line.
-function entryLabel(e: Pick<EntryInfo, "kind" | "role" | "tool" | "depth">): string {
-  const what =
-    e.kind === "said" ? `said by ${e.role ?? "?"}` : e.tool ? `${e.kind} ${e.tool}` : e.kind;
-  return e.depth > 0 ? `${what}, in a subagent` : what;
-}
-
-function entryHeader(e: EntryInfo, name: string | undefined): string {
-  return `#${e.entry} · ${e.session} "${name ?? "?"}" · ${new Date(e.ts).toISOString()} · ${entryLabel(e)} · message ${e.message}`;
 }

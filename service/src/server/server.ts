@@ -9,61 +9,34 @@ import { WebSocketServer, WebSocket } from "ws";
 import {
   Workspace,
   WorkspaceCallbacks,
-  isRestorableQueuedMessage,
   type AgentRuntimeInfo,
   type Message,
   type MessageQuote,
   type ProjectLink,
   type WorkspaceInfo,
 } from "../workspace/workspace";
-import {
-  saveWorkspace,
-  deleteWorkspaceState,
-  saveIndex,
-  loadAll,
-  loadWorkspaceMessages,
-  historyOf,
-  historyFile,
-  historyIndexFile,
-  closeHistory,
-  appendLog,
-  isLoggedEvent,
-} from "../workspace/state";
 import { loadConfig, AppConfig } from "../config/config";
 import { TelemetryStore } from "../storage/telemetry";
 import { recordJourney, recordUsage } from "../usage/ledger";
 import { ModelSelectionError, type ModelDiscoveryIssue } from "../config/model-diagnostics";
 import {
   MODEL_OPTIONS,
-  availableModelOptions,
   backendForModel,
   effortLevelsForModel,
-  isCodexCliAvailable,
   type ModelOption,
 } from "../config/presets";
-import { CommandInfo, type Backend, type PiAvailableModel } from "../session/types";
+import { CommandInfo, type Backend } from "../session/types";
 import { HostRegistry, LocalHost } from "../session/host";
-import { codexProcessEnv, probeCodexAuth, type CodexAuthState } from "../session/codex";
 import { completeDirs, ensureProjectDir, resolveWorkspacePath } from "../repo/dirs";
 import { GitScanner } from "../repo/scanner";
-import { HistoryService, sidebarHits } from "../workspace/history-service";
-import {
-  summarizeMessages,
-  toWireEvent,
-  toWireMessage,
-  toWireStreamEvent,
-} from "../workspace/summary";
-import { readTracePage } from "../../../shared/subagent-trace";
+import { HistoryResidency } from "../workspace/history-residency";
+import { toWireMessage } from "../workspace/summary";
+import { TranscriptWire } from "./transcript-wire";
+import { canRestoreQueuedDraft } from "../../../shared/queued-draft";
 import { ProjectManager, type ProjectHost } from "../project/manager";
 import { Auth } from "./auth";
 import { mergeLocalCommands } from "./commands";
-import {
-  codexModelIssue,
-  describeModelDiscovery,
-  piSessionConfig,
-  probePiCatalog,
-  type ModelDiscoverySnapshot,
-} from "./model-discovery";
+import { ModelCatalog, piSessionConfig, type ModelDiscoverySnapshot } from "./model-discovery";
 import { PushCues } from "../push/cues";
 import { PushStore } from "../push/store";
 import { HttpHandler } from "./http";
@@ -111,13 +84,17 @@ export class Server {
   private statusTimer: ReturnType<typeof setInterval> | null = null;
   private branchTimer: ReturnType<typeof setInterval> | null = null;
   private readonly commandsByAgent = new Map<string, Map<string, CommandInfo[]>>();
-  private catalogModels: PiAvailableModel[] = [];
-  private piCatalogIssue?: ModelDiscoveryIssue;
-  private catalogRevision = 0;
-  private codexAuth: CodexAuthState = initialCodexAuthState();
-  private codexPreviouslyAuthenticated = false;
-  private recheckingCodexAuth: Promise<CodexAuthState> | null = null;
-  private models: ModelOption[] = availableModelOptions([], { codexAuthenticated: false });
+  private readonly catalog = new ModelCatalog({
+    sessionModels: () =>
+      [...this.workspaces.values()].flatMap((w) =>
+        this.isProjectSealed(w)
+          ? []
+          : [...w.agents.values()].flatMap(({ session }) => session.getAvailableModels?.() ?? []),
+      ),
+    modelsChanged: (previous, current) => this.modelsChanged(previous, current),
+    codexQuotaChanged: (wasConfigured, notify) => this.codexQuotaChanged(wasConfigured, notify),
+    authChanged: (codexAuth) => this.broadcastUI({ type: "codex_auth_update", codexAuth }),
+  });
   private staleLeadToolWorkspaces = new Set<string>();
   private readonly restoring: Promise<void>;
   private workspaceStateLoaded = false;
@@ -130,7 +107,6 @@ export class Server {
   private bootFence?: string;
   private restored = false;
   private recoveryReady = false;
-  private persistTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private sendOrder = new Map<string, Promise<void>>();
   private uploadsDir: string;
   private hostRegistry: HostRegistry;
@@ -141,7 +117,6 @@ export class Server {
   // sockets without a close frame (screen off, network switch); without this
   // the server keeps writing into a dead socket forever.
   private alive = new WeakSet<WebSocket>();
-  private searchSeq = new WeakMap<WebSocket, number>();
   private auth: Auth;
   private http: HttpHandler;
   private push: PushStore;
@@ -157,9 +132,7 @@ export class Server {
         .catch(() => console.warn("[push] Notification delivery unavailable"));
     },
   );
-  private codexQuota = new CodexQuotaSource(
-    () => this.codexAuth.authenticated && this.codexAuth.accountType === "chatgpt",
-  );
+  private codexQuota = new CodexQuotaSource(() => this.catalog.hasCodexQuota);
   private acpQuotaReady?: boolean;
   private quota = new QuotaMonitor(
     (quota) => this.broadcastUI({ type: "quota_snapshot", quota: this.quotaState(quota) }),
@@ -193,7 +166,8 @@ export class Server {
   private system = new SystemMonitor();
   private git: GitScanner<Workspace>;
   private projects: ProjectManager;
-  private history: HistoryService;
+  private readonly residency: HistoryResidency;
+  private readonly transcript: TranscriptWire;
   private readonly startupPiAcp: NonNullable<AppConfig["pi"]>["acp"];
 
   constructor(
@@ -211,7 +185,10 @@ export class Server {
     this.baseDir = baseDir;
     this.push = new PushStore(baseDir);
     this.bootFence = bootFence;
-    this.history = new HistoryService(historyIndexFile(baseDir), historyFile(baseDir));
+    this.residency = new HistoryResidency(baseDir, this.workspaces, (message) =>
+      this.broadcastError(message),
+    );
+    this.transcript = new TranscriptWire(baseDir, this.workspaces, this.residency);
     this.uploadsDir = layout.uploadsDir;
     ensurePrivateDir(this.uploadsDir, layout.root);
     this.startupPiAcp = this.config.pi?.acp ? { ...this.config.pi.acp } : undefined;
@@ -236,7 +213,7 @@ export class Server {
           backendCleanup: this.hostRegistry
             .getAll()
             .reduce((n, host) => n + (host.pendingCleanup ?? 0), 0),
-          probes: (this.recheckingCodexAuth ? 1 : 0) + (this.quota.inFlight ? 1 : 0),
+          probes: (this.catalog.checkingAuth ? 1 : 0) + (this.quota.inFlight ? 1 : 0),
           bootFence: this.bootFence ? 1 : 0,
           retries: this.retryTimers.size,
           shutdown: this.closing ? 1 : 0,
@@ -296,7 +273,7 @@ export class Server {
       this.restored = true;
     });
     // The search index catches up with the history in the background.
-    this.history.changed();
+    this.residency.searchIndex.changed();
     this.statusTimer = setInterval(() => {
       this.checkAcpQuotaReadiness();
       this.broadcastSystemStatus();
@@ -540,8 +517,8 @@ export class Server {
       // different id reloads itself (home-screen apps never reload on their own).
       buildId: this.http.buildId(),
       workspaces: [...this.workspaces.values()].map((w) => this.listInfo(w)),
-      models: this.models,
-      codexAuth: this.codexAuth,
+      models: this.catalog.models,
+      codexAuth: this.catalog.auth,
       commands,
       commandsByAgent,
       extensionUi: [...this.workspaces.values()].flatMap((w) => w.getExtensionUi()),
@@ -549,8 +526,8 @@ export class Server {
       config: {
         presets: this.config.presets,
         user: this.config.user,
-        models: this.models,
-        codexAuth: this.codexAuth,
+        models: this.catalog.models,
+        codexAuth: this.catalog.auth,
         commands,
         hosts: this.config.hosts,
         archiveAfterDays: this.config.workspace.archive_after_days,
@@ -626,63 +603,13 @@ export class Server {
         return this.refreshQuota({ force: msg.force === true, providers });
       }
       case "recheck_codex_auth":
-        return void this.recheckCodexAuth(true);
+        return void this.catalog.recheckAuth(true);
       case "open_workspace":
-      case "load_messages": {
-        if (!workspace || !this.ensureLoaded(workspace)) return;
-        const before = (msg.before as number) ?? Infinity;
-        const limit =
-          typeof msg.limit === "number" && Number.isFinite(msg.limit)
-            ? Math.min(200, Math.max(0, Math.trunc(msg.limit)))
-            : 50;
-        const all = workspace.getMessages();
-        const older = before === Infinity ? all : all.filter((m) => m.timestamp < before);
-        // A prompt and its reply often share a millisecond, and the client
-        // only knows the oldest message it has, not which of its same-ms
-        // neighbours it has: send all of them on top of the page (the client
-        // drops duplicates by id).
-        const tied = before === Infinity ? [] : all.filter((m) => m.timestamp === before);
-        const page = limit === 0 ? [] : [...older.slice(-limit), ...tied];
-        return this.sendJson(ws, {
-          type: "workspace_messages",
-          workspaceId: workspace.id,
-          messages: summarizeMessages(page),
-          hasMore: older.length > limit,
-          extensionUi: workspace.getExtensionUi(),
-          pendingDialogs: workspace.getPendingDialogs(),
-          // Echoed so the client can tell an older page from a resync of
-          // the newest one (the latter replaces, the former prepends).
-          before: before === Infinity ? null : before,
-        });
-      }
-
-      case "load_message_details": {
-        if (!workspace || !this.ensureLoaded(workspace)) return;
-        const message = workspace.getMessages().find((m) => m.id === msg.messageId);
-        if (!message) return;
-        return this.sendJson(ws, {
-          type: "message_details",
-          workspaceId: workspace.id,
-          messageId: message.id,
-          events: (message.events ?? []).map(toWireEvent),
-        });
-      }
-
+      case "load_messages":
+      case "load_message_details":
       case "load_subagent_trace": {
-        if (typeof msg.requestId !== "number" || !Number.isSafeInteger(msg.requestId)) return;
-        const message =
-          workspace && this.ensureLoaded(workspace) && typeof msg.messageId === "string"
-            ? workspace.findMessage(msg.messageId)
-            : undefined;
-        return this.sendJson(
-          ws,
-          readTracePage(
-            msg.requestId,
-            message?.events,
-            typeof msg.taskId === "string" ? msg.taskId : "",
-            msg,
-          ),
-        );
+        const reply = this.transcript.reply(msg, workspace);
+        return reply ? this.sendJson(ws, reply) : undefined;
       }
 
       case "create_workspace": {
@@ -776,23 +703,10 @@ export class Server {
           dirs: completeDirs((msg.prefix as string) ?? ""),
         });
 
-      case "search": {
-        const query = (msg.query as string) ?? "";
-        const seq = (this.searchSeq.get(ws) ?? 0) + 1;
-        this.searchSeq.set(ws, seq);
-        // What was said, in every history.
-        const sessions = [...this.workspaces.values()].map((w) => ({ id: w.id, name: w.name }));
-        return void sidebarHits(this.history, query, sessions, 50)
-          .catch((e: unknown) => {
-            console.error("[search]", e);
-            return [];
-          })
-          .then((hits) => {
-            if (this.searchSeq.get(ws) !== seq) return;
-            this.sendJson(ws, { type: "search_results", query, hits });
-          })
-          .catch(() => {});
-      }
+      case "search":
+        return this.transcript.search(ws, (msg.query as string) ?? "", (reply) =>
+          this.sendJson(ws, reply),
+        );
 
       case "delete_workspace":
         return this.deleteWorkspace(msg.workspaceId as string);
@@ -803,7 +717,10 @@ export class Server {
         const effort = (msg.effort as string | undefined) || undefined;
         if (!workspace) return this.sendError(ws, "Workspace not found");
         try {
-          if (effort && effortLevelsForModel(model, this.models)?.includes(effort) === false)
+          if (
+            effort &&
+            effortLevelsForModel(model, this.catalog.models)?.includes(effort) === false
+          )
             return this.sendError(ws, `${model} has no effort ${effort}`);
           this.addAgentTo(
             workspace,
@@ -826,7 +743,7 @@ export class Server {
         if (!workspace) return;
         const dropped = workspace.removeAgent(agentId);
         if (!dropped) return;
-        this.persistWorkspaceNow(workspaceId);
+        this.residency.flush(workspaceId);
         for (const messageId of dropped)
           this.broadcastMessageRemoved(workspaceId, messageId, workspace.hasQueuedInput);
         this.broadcastUI({ type: "agent_removed", workspaceId, agentId });
@@ -929,7 +846,7 @@ export class Server {
         if (!workspace) return;
         if (workspace.unseen) {
           workspace.unseen = 0;
-          this.persistWorkspace(workspace.id);
+          this.residency.schedule(workspace.id);
         }
         return this.broadcastUI({ type: "workspace_seen", workspaceId: workspace.id });
       }
@@ -994,17 +911,17 @@ export class Server {
           });
         };
         if (!workspace) return reply(false);
-        if (!this.ensureLoaded(workspace)) return reply(false);
+        if (!this.residency.load(workspace)) return reply(false);
         const queued = workspace.findMessage(messageId);
         const cancelled = workspace.cancelQueued(messageId);
         if (cancelled) {
-          this.persistWorkspaceNow(workspace.id);
+          this.residency.flush(workspace.id);
           this.broadcastMessageRemoved(workspace.id, messageId, workspace.hasQueuedInput);
           this.flushPendingLeadTools(workspace);
         }
         return reply(
           cancelled,
-          cancelled && queued && isRestorableQueuedMessage(queued) ? queued : undefined,
+          cancelled && queued && canRestoreQueuedDraft(queued) ? queued : undefined,
         );
       }
 
@@ -1033,7 +950,7 @@ export class Server {
 
       case "clear_context": {
         if (workspace && workspace.clearContext(msg.agentId as string)) {
-          this.persistWorkspaceNow(workspace.id);
+          this.residency.flush(workspace.id);
           this.flushPendingLeadTools(workspace);
         }
         return;
@@ -1090,8 +1007,8 @@ export class Server {
     workspace.projectLink = projectLink;
     this.workspaces.set(id, workspace);
     try {
-      this.persistWorkspaceNow(id);
-      this.persistIndex();
+      this.residency.flush(id);
+      this.residency.saveIndex();
     } catch (e) {
       this.workspaces.delete(id);
       void workspace.dispose();
@@ -1123,16 +1040,12 @@ export class Server {
     this.projects.recovery.cancel(ws);
     this.cancelWorkspaceRetries(ws);
     void ws.dispose();
-    const timer = this.persistTimers.get(workspaceId);
-    if (timer) clearTimeout(timer);
-    this.persistTimers.delete(workspaceId);
+    this.residency.cancel(workspaceId);
     this.workspaces.delete(workspaceId);
     this.staleLeadToolWorkspaces.delete(workspaceId);
     this.commandsByAgent.delete(workspaceId);
-    this.refreshModels();
-    deleteWorkspaceState(this.baseDir, workspaceId);
-    this.history.changed();
-    this.persistIndex();
+    this.catalog.refresh();
+    this.residency.remove(workspaceId);
     this.broadcastUI({ type: "workspace_deleted", workspaceId });
   }
 
@@ -1155,7 +1068,7 @@ export class Server {
     });
     const entry = workspace.agents.get(agent.id);
     entry?.session.setPanelTools?.(this.projects.toolsFor(workspace));
-    this.persistWorkspaceNow(workspace.id);
+    this.residency.flush(workspace.id);
     // With its runtime state (effort, the levels it takes), as agent_updated sends it.
     this.agentCommands(workspace.id, agent.id, []);
     this.broadcastUI({
@@ -1263,7 +1176,7 @@ export class Server {
     if (!workspace) throw new Error("Workspace not found");
     if (!this.unarchiveWorkspace(workspace)) throw new Error("Workspace could not be loaded");
     await workspace.sendMessage(content, target, images, quote, onAccepted);
-    this.persistWorkspace(workspaceId);
+    this.residency.schedule(workspaceId);
   }
 
   private async forwardMessage(
@@ -1278,7 +1191,7 @@ export class Server {
     } catch (e) {
       this.broadcastError(errorMessage(e));
     }
-    this.persistWorkspace(workspaceId);
+    this.residency.schedule(workspaceId);
   }
 
   private async restartServer(): Promise<void> {
@@ -1293,7 +1206,7 @@ export class Server {
       );
 
     console.log("[restart] Persisting all state before restart...");
-    this.persistAll();
+    this.residency.flushAll();
     this.broadcastError("Server is restarting...");
     await this.close();
     const child = spawn(command[0], command.slice(1), { detached: true, stdio: "ignore" });
@@ -1302,83 +1215,11 @@ export class Server {
     setTimeout(() => process.exit(0), 500);
   }
 
-  private persistWorkspace(workspaceId: string): void {
-    if (this.persistTimers.has(workspaceId)) return;
-    this.persistTimers.set(
-      workspaceId,
-      setTimeout(() => {
-        this.persistTimers.delete(workspaceId);
-        const ws = this.workspaces.get(workspaceId);
-        if (!ws) return;
-        try {
-          this.save(ws);
-        } catch (e) {
-          // A full disk, another process holding the database: the changes
-          // stay marked for the next try.
-          console.error(`[state] ${workspaceId}: not saved, trying again`, e);
-          setTimeout(() => this.persistWorkspace(workspaceId), 5000);
-        }
-      }, 500),
-    );
-  }
-
-  private persistWorkspaceNow(workspaceId: string, all = false): void {
-    const timer = this.persistTimers.get(workspaceId);
-    if (timer) {
-      clearTimeout(timer);
-      this.persistTimers.delete(workspaceId);
-    }
-    const ws = this.workspaces.get(workspaceId);
-    if (ws) this.save(ws, all);
-  }
-
-  // Writes the messages that changed; with `all`, compares every one, which
-  // is done before a history leaves memory.
-  private save(ws: Workspace, all = false): void {
-    const changed = ws.takeChanged();
-    try {
-      if (saveWorkspace(this.baseDir, ws.getState(), all ? "all" : changed)) {
-        this.history.changed();
-      }
-    } catch (e) {
-      ws.touch(changed);
-      throw e;
-    }
-  }
-
-  private unload(ws: Workspace): void {
-    this.persistWorkspaceNow(ws.id, true);
-    ws.unloadMessages();
-  }
-
-  private persistIndex(): void {
-    saveIndex(this.baseDir, [...this.workspaces.keys()]);
-  }
-
-  private persistAll(): void {
-    for (const timer of this.persistTimers.values()) clearTimeout(timer);
-    this.persistTimers.clear();
-    for (const ws of this.workspaces.values()) {
-      // An unloaded workspace is persisted whenever it changes (archive,
-      // unarchive); rewriting it here re-read and re-wrote hundreds of MB.
-      if (!ws.messagesLoaded) continue;
-      try {
-        this.save(ws, true);
-      } catch (e) {
-        console.error(`[state] ${ws.id}: not saved`, e);
-      }
-    }
-    this.persistIndex();
-  }
-
   private async restoreState(): Promise<void> {
-    const states = loadAll(this.baseDir);
-
-    for (const wsState of states) {
+    for (const wsState of this.residency.readStates()) {
       for (const agent of wsState.agents) {
-        if (agent.session.config.backend === "pi") {
+        if (agent.session.config.backend === "pi")
           Object.assign(agent.session.config, this.piConfig());
-        }
       }
       const workspace = Workspace.fromState(
         wsState,
@@ -1386,23 +1227,17 @@ export class Server {
         this.makeCallbacks(wsState.id),
         { dataDir: this.baseDir, uploadsDir: this.uploadsDir },
       );
-      if (workspace.isArchived) workspace.unloadMessages();
       this.workspaces.set(workspace.id, workspace);
       // Turns the stop cut short are written (and searchable) right away.
-      if (workspace.hasChanges()) this.persistWorkspaceNow(workspace.id);
+      if (workspace.hasChanges()) this.residency.flush(workspace.id);
       this.applyPanelTools(workspace);
     }
     this.workspaceStateLoaded = true;
-    for (const workspace of this.workspaces.values()) {
-      if (!workspace.messagesLoaded && !historyOf(this.baseDir).hasUnfinishedDispatch(workspace.id))
-        continue;
-      if (this.ensureLoaded(workspace)) {
-        workspace.settleStartingOnRestore();
-        workspace.settlePlainDispatchingOnRestore();
-      }
-      if (workspace.isArchived) workspace.unloadMessages();
-    }
-    await Promise.all([this.refreshPiCatalog(), this.recheckCodexAuth(false)]);
+    this.residency.settleOnRestore((workspace) => {
+      workspace.settleStartingOnRestore();
+      workspace.settlePlainDispatchingOnRestore();
+    });
+    await Promise.all([this.refreshPiCatalog(), this.catalog.recheckAuth(false)]);
     if (!this.bootFence) await this.resumeRestoredWork();
   }
 
@@ -1486,10 +1321,8 @@ export class Server {
           effort: this.config.pi?.default_effort,
         }),
       }),
-      modelOptions: () => this.models,
-      modelDiscoveryIssue: () =>
-        (this.config.pi ? this.piCatalogIssue : undefined) ??
-        codexModelIssue(this.codexAuth.status),
+      modelOptions: () => this.catalog.models,
+      modelDiscoveryIssue: () => this.catalog.issue(this.config),
       isLeadOnline: (project) =>
         Boolean(project.lead && this.hostRegistry.get(project.lead.hostId)?.connected),
       removeWorkspace: (id) => this.removeWorkspace(id),
@@ -1499,10 +1332,10 @@ export class Server {
         return true;
       },
       restoreWorkspace: (w) => this.unarchiveWorkspace(w),
-      loadWorkspace: (w) => this.ensureLoaded(w),
-      history: this.history,
-      persistWorkspace: (w) => this.persistWorkspace(w.id),
-      saveWorkspaceNow: (w) => this.persistWorkspaceNow(w.id),
+      loadWorkspace: (w) => this.residency.load(w),
+      history: this.residency.searchIndex,
+      persistWorkspace: (w) => this.residency.schedule(w.id),
+      saveWorkspaceNow: (w) => this.residency.flush(w.id),
       cancelWorkspaceTimers: (w) => this.cancelWorkspaceRetries(w),
       onWorkerWaiting: (w) => this.cues.waiting(w),
       onWorkersSettling: (w) => this.cues.flush(w),
@@ -1522,33 +1355,15 @@ export class Server {
   // is on disk only, its idle CLI child processes are gone, and the branch
   // scanner skips it. Any interaction that needs the history restores it.
 
-  // False when the history on disk cannot be read; the workspace then stays
-  // unloaded so nothing saves an empty history over it.
-  private ensureLoaded(ws: Workspace): boolean {
-    if (ws.messagesLoaded) return true;
-    try {
-      ws.setMessages(loadWorkspaceMessages(this.baseDir, ws.id));
-      return true;
-    } catch (e) {
-      console.error(`[state] ${ws.id}: history unreadable`, e);
-      this.broadcastError(`History of "${ws.name}" could not be read: ${errorMessage(e)}`);
-      return false;
-    }
-  }
-
   private archive(ws: Workspace): void {
-    ws.abortAll();
-    ws.settleForArchive();
-    ws.archivedAt = Date.now();
-    this.unload(ws);
-    this.broadcastUI({ type: "workspace_archived", workspaceId: ws.id, archivedAt: ws.archivedAt });
+    const archivedAt = this.residency.archive(ws);
+    this.broadcastUI({ type: "workspace_archived", workspaceId: ws.id, archivedAt });
   }
 
   private unarchiveWorkspace(ws: Workspace): boolean {
-    if (!this.ensureLoaded(ws)) return false;
+    if (!this.residency.load(ws)) return false;
     if (!ws.isArchived) return true;
-    ws.archivedAt = null;
-    this.persistWorkspaceNow(ws.id);
+    this.residency.unarchive(ws);
     this.broadcastUI({ type: "workspace_unarchived", workspaceId: ws.id });
     // Loading history can change both backend switching and occupancy.
     for (const entry of ws.agents.values()) this.broadcastAgentUpdated(ws.id, ws.agentInfo(entry));
@@ -1563,19 +1378,9 @@ export class Server {
 
   private sweepArchives(): void {
     if (!this.dispatchAllowed) return;
-    const days = this.config.workspace.archive_after_days;
-    if (!days) return;
-    const cutoff = Date.now() - days * 86400_000;
-    for (const ws of this.workspaces.values()) {
-      if (ws.isArchived) {
-        // Browsing an archived workspace loads its history; let it go again
-        // once nothing is happening there.
-        if (ws.messagesLoaded && ws.isIdle) this.unload(ws);
-        continue;
-      }
-      if (ws.lastActivityAt > cutoff || ws.projectLink?.role === "lead") continue;
-      if (ws.isIdle) this.archive(ws);
-    }
+    this.residency.sweepArchives(this.config.workspace.archive_after_days, (ws) =>
+      this.archive(ws),
+    );
   }
 
   // Rate-limit recovery policy:
@@ -1600,12 +1405,12 @@ export class Server {
             return;
           }
           // A turn whose output could not be saved does not run; try later.
-          if (!this.ensureLoaded(w)) {
+          if (!this.residency.load(w)) {
             this.scheduleRetry(wsId, agentId, 60_000);
             return;
           }
           if (!w.retryLast(agentId)) w.dequeueNext(agentId);
-          this.persistWorkspace(wsId);
+          this.residency.schedule(wsId);
           this.projects.workerIdle(w);
         },
         Math.min(this.projects.takeStartSlot(Math.max(delay, 1000)), 2_147_483_647),
@@ -1649,7 +1454,7 @@ export class Server {
         ? `⏳ **${agentName}** hit the ${limit} limit — auto-retrying at ${at}.`
         : `⏳ **${agentName}** hit the ${limit} limit — it will be told to carry on at ${at}.`,
     );
-    this.persistWorkspace(wsId);
+    this.residency.schedule(wsId);
     this.scheduleRetry(wsId, agentId, delay);
   }
 
@@ -1670,30 +1475,11 @@ export class Server {
         if (backend === "pi" || backend === "codex") liveBackends.add(backend);
       }
     }
-    return describeModelDiscovery(
-      this.config,
-      this.models,
-      this.piCatalogIssue,
-      this.codexAuth.status,
-      { liveBackends, codexPreviouslyAuthenticated: this.codexPreviouslyAuthenticated },
-    );
+    return this.catalog.snapshot(this.config, liveBackends);
   }
 
-  private async refreshPiCatalog(): Promise<void> {
-    const revision = ++this.catalogRevision;
-    if (this.closing) return;
-    const { models, issue } = await probePiCatalog(
-      this.config,
-      this.baseDir,
-      this.hostRegistry.getDefault(),
-    );
-    if (this.closing || revision !== this.catalogRevision) return;
-    this.catalogModels = models;
-    this.piCatalogIssue = issue;
-    if (issue?.code === "pi_catalog_failed" || issue?.code === "pi_cli_missing") {
-      console.error(`[models] ${issue.impact} ${issue.nextStep}`);
-    }
-    this.refreshModels();
+  private refreshPiCatalog(): Promise<void> {
+    return this.catalog.refreshPi(this.config, this.baseDir, this.hostRegistry.getDefault());
   }
 
   private refreshLeadTools(workspace: Workspace): void {
@@ -1725,30 +1511,7 @@ export class Server {
     this.refreshLeadTools(workspace);
   }
 
-  private notifyCodexRecheck = false;
-
-  private recheckCodexAuth(notify = true): Promise<CodexAuthState> {
-    if (notify) this.notifyCodexRecheck = true;
-    if (!this.recheckingCodexAuth) {
-      const pending = this.probeCodexAuthState().finally(() => {
-        if (this.recheckingCodexAuth === pending) this.recheckingCodexAuth = null;
-      });
-      this.recheckingCodexAuth = pending;
-    }
-    return this.recheckingCodexAuth;
-  }
-
-  private async probeCodexAuthState(): Promise<CodexAuthState> {
-    const wasQuotaConfigured = this.codexQuota.isConfigured();
-    const prev = this.codexAuth;
-    const state = await probeCodexAuth(codexProcessEnv());
-    // The legacy Codex auth frame should not relay arbitrary account RPC errors either.
-    const next = state.error ? { ...state, error: codexModelIssue(state.status)?.impact } : state;
-    const notify = this.notifyCodexRecheck;
-    this.notifyCodexRecheck = false;
-    if (this.closing) return this.codexAuth;
-    this.codexAuth = next;
-    if (next.status === "authenticated") this.codexPreviouslyAuthenticated = true;
+  private codexQuotaChanged(wasQuotaConfigured: boolean, notify: boolean): void {
     if (!this.codexQuota.isConfigured()) {
       const at = wasQuotaConfigured ? Date.now() : 0;
       this.quota.accept({ ...unavailable(NATIVE_CODEX, at), reason: "not configured" });
@@ -1758,34 +1521,9 @@ export class Server {
         newlyReadable: wasQuotaConfigured ? [] : [NATIVE_CODEX],
       });
     }
-    this.refreshModels();
-    const changed =
-      prev.cliAvailable !== next.cliAvailable ||
-      prev.authenticated !== next.authenticated ||
-      prev.status !== next.status ||
-      prev.accountType !== next.accountType ||
-      prev.error !== next.error;
-    if (notify || changed) {
-      this.broadcastUI({ type: "codex_auth_update", codexAuth: this.codexAuth });
-    }
-    return this.codexAuth;
   }
 
-  private refreshModels(): void {
-    const models = availableModelOptions(
-      [
-        ...this.catalogModels,
-        ...[...this.workspaces.values()].flatMap((w) =>
-          this.isProjectSealed(w)
-            ? []
-            : [...w.agents.values()].flatMap((entry) => entry.session.getAvailableModels?.() ?? []),
-        ),
-      ],
-      { codexAuthenticated: this.codexAuth.authenticated },
-    );
-    if (JSON.stringify(models) === JSON.stringify(this.models)) return;
-    const previous = this.models;
-    this.models = models;
+  private modelsChanged(previous: ModelOption[], models: ModelOption[]): void {
     this.broadcastUI({ type: "models_update", models });
     for (const workspace of this.workspaces.values()) {
       for (const agent of workspace.agents.values()) {
@@ -1807,7 +1545,7 @@ export class Server {
       workspace?.delete(agentId);
       if (workspace?.size === 0) this.commandsByAgent.delete(wsId);
       if (current) this.broadcastAgentCommands(wsId, agentId, []);
-      this.refreshModels();
+      this.catalog.refresh();
       return;
     }
     if (!workspace) this.commandsByAgent.set(wsId, (workspace = new Map<string, CommandInfo[]>()));
@@ -1835,54 +1573,13 @@ export class Server {
       for (const agentId of workspace.agents.keys())
         this.broadcastAgentCommands(workspace.id, agentId, []);
     }
-    this.refreshModels();
+    this.catalog.refresh();
   }
 
   private makeCallbacks(id: string): WorkspaceCallbacks {
     return {
-      onNewMessage: (wsId, msg) => {
-        this.broadcastUI({
-          type: "new_message",
-          workspaceId: wsId,
-          message: toWireMessage(msg),
-          ...(msg.status === "queued" && { queued: true }),
-        });
-      },
-      onAttention: (wsId, unread, lastResult) => {
-        this.broadcastUI({ type: "workspace_attention", workspaceId: wsId, unread, lastResult });
-        if (lastResult === undefined) this.persistWorkspace(wsId);
-      },
-      onStreamEvent: (wsId, agentMsg, event, streamAt, retryLabel) => {
-        if (isLoggedEvent(event)) {
-          appendLog(this.baseDir, wsId, { timestamp: Date.now(), messageId: agentMsg.id, event });
-        }
-        this.broadcastUI({
-          type: "stream_event",
-          workspaceId: wsId,
-          messageId: agentMsg.id,
-          event: toWireStreamEvent(event, agentMsg),
-          ...(streamAt != null && { streamAt }),
-          ...(retryLabel !== undefined && { retryLabel }),
-          ...((streamAt != null || retryLabel !== undefined) && { agentId: agentMsg.agentId }),
-        });
-        // A finished message changed later (a background task's end): its
-        // turn will not save it.
-        if (agentMsg.status !== "streaming") this.persistWorkspace(wsId);
-      },
-      onMessageDone: (wsId, msgId, status, content, events, patch) => {
-        this.broadcastUI({
-          type: "message_done",
-          workspaceId: wsId,
-          messageId: msgId,
-          status,
-          content,
-          events: events?.map(toWireEvent),
-          ...patch,
-          ...(patch &&
-            "queuedFor" in patch && { queued: this.workspaces.get(wsId)?.hasQueuedInput }),
-        });
-        this.persistWorkspace(wsId);
-      },
+      ...this.transcript.callbacks((frame) => this.broadcastUI(frame)),
+
       onAgentBusy: (wsId, agentId, streamAt) => {
         this.broadcastUI({ type: "agent_busy", workspaceId: wsId, agentId, streamAt });
         const ws = this.workspaces.get(wsId);
@@ -1913,12 +1610,12 @@ export class Server {
       },
       onLeadStop: (w, agentId) => this.projects.recovery.stop(w, agentId),
       prepareManualInput: (w, agentId, pair) => this.projects.recovery.manual(w, agentId, pair),
-      onSaveNow: () => this.persistWorkspaceNow(id),
+      onSaveNow: () => this.residency.flush(id),
       canDequeue: () => this.restored,
       canDispatch: (w) => this.dispatchAllowed && !this.isProjectSealed(w),
       onDeployActivity: () => this.deploy?.observe(true),
       trackCleanup: (work) => this.track(work),
-      ensureLoaded: (w) => this.ensureLoaded(w),
+      ensureLoaded: (w) => this.residency.load(w),
       onReportDeliveryState: (reportId, state, meta) => {
         const w = this.workspaces.get(id);
         if (w) this.projects.mirrorReportDelivery(w, reportId, state, meta);
@@ -1937,7 +1634,7 @@ export class Server {
       },
       onCommandsUpdate: (agentId, commands) => this.agentCommands(id, agentId, commands),
       onSessionCapabilities: (wsId, agentId) => {
-        this.refreshModels();
+        this.catalog.refresh();
         const w = this.workspaces.get(wsId);
         const agent = w?.agents.get(agentId);
         if (w && agent) this.broadcastAgentUpdated(wsId, w.agentInfo(agent));
@@ -1947,15 +1644,12 @@ export class Server {
         this.broadcastMessageRemoved(wsId, messageId, this.workspaces.get(wsId)?.hasQueuedInput),
       onAgentUpdated: (wsId, agent, transient) => {
         this.broadcastAgentUpdated(wsId, agent);
-        if (!transient) this.persistWorkspace(wsId);
+        if (!transient) this.residency.schedule(wsId);
       },
       onAgentActivity: (wsId, agentId, activity) => {
         this.broadcastUI({ type: "agent_activity", workspaceId: wsId, agentId, activity });
       },
-      onUnhandled: (wsId, agentId, msg) => {
-        appendLog(this.baseDir, wsId, { timestamp: Date.now(), agentId, unhandled: msg });
-      },
-      modelOptions: () => this.models,
+      modelOptions: () => this.catalog.models,
       piConfig: () => this.piConfig(),
       onSessionReplaced: (workspace, session) => {
         session.setPanelTools?.(this.projects.toolsFor(workspace));
@@ -1969,6 +1663,7 @@ export class Server {
 
   private async closeOnce(): Promise<void> {
     this.closing = true;
+    this.catalog.close();
     this.projects.recovery.close();
     this.telemetry.close();
     if (this.bootFence) fs.unwatchFile(this.bootFence);
@@ -1992,7 +1687,7 @@ export class Server {
       }
     }
     // A failed startup must not replace the on-disk index with an empty one.
-    if (this.workspaceStateLoaded) this.persistAll();
+    if (this.workspaceStateLoaded) this.residency.flushAll();
     await Promise.allSettled([...this.workspaces.values()].map((ws) => ws.dispose()));
     const hosts = await Promise.allSettled(
       this.hostRegistry.getAll().map((host) => Promise.resolve(host.close?.())),
@@ -2000,8 +1695,7 @@ export class Server {
     await this.ccpaProxy
       ?.close()
       .catch((error: unknown) => console.error("[close] ACP proxy shutdown failed", error));
-    await this.history.close();
-    closeHistory(this.baseDir);
+    await this.residency.close();
     for (const ws of this.uiClients) ws.terminate();
     await Promise.all([
       new Promise<void>((resolve) => this.wss.close(() => resolve())),
@@ -2015,17 +1709,6 @@ export class Server {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function initialCodexAuthState(): CodexAuthState {
-  const cliAvailable = isCodexCliAvailable();
-  return {
-    cliAvailable,
-    authenticated: false,
-    status: cliAvailable ? "unauthenticated" : "unavailable",
-    accountType: null,
-    checkedAt: 0,
-  };
 }
 
 function genId(prefix: string): string {

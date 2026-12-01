@@ -6,7 +6,7 @@ import { ProjectCommitLock } from "../../src/project/commit-lock";
 import { computeNoteVersion, ProjectNotesStore, validateNoteSlug } from "../../src/project/notes";
 import {
   buildReportEnvelope,
-  reconcileReportDeliveryState,
+  decideReportDelivery,
   ReportJournalStore,
   reportLeadMessageId,
   reportPromptInputId,
@@ -202,6 +202,14 @@ describe("ReportJournalStore", () => {
       expect(fs.statSync(inboxPath(projectDir)).mode & 0o777).toBe(0o600);
   });
 
+  it("never reopens an uncertain write on a late enqueue receipt", () => {
+    const dir = tmpDir();
+    const store = openJournal(dir);
+    store.append(reportInput("r", "call", { leadDelivery: { state: "outcome_unknown" } }));
+    store.updateLeadDelivery("r", { state: "enqueued" });
+    expect(openJournal(dir).getByReportId("r")?.leadDelivery.state).toBe("outcome_unknown");
+  });
+
   it("upgrades legacy sequence numbers and keeps a larger durable high-water mark", () => {
     const projectDir = tmpDir();
     const file = inboxPath(projectDir);
@@ -305,28 +313,39 @@ describe("ReportJournalStore", () => {
 
 describe("report delivery reconciliation", () => {
   it("enqueues only a pending report and probes an unmatched write claim", () => {
-    expect(reconcileReportDeliveryState("pending", null)).toMatchObject({ shouldEnqueue: true });
-    expect(reconcileReportDeliveryState("enqueued", null)).toMatchObject({ shouldEnqueue: false });
-    expect(reconcileReportDeliveryState("enqueued", "dispatching")).toMatchObject({
-      targetState: "dispatching",
-      journalNeedsUpdate: true,
-      shouldProbeDispatching: true,
-      shouldEnqueue: false,
+    expect(decideReportDelivery("pending")).toEqual({
+      state: "pending",
+      action: "enqueue",
+      batchable: true,
     });
+    expect(decideReportDelivery("enqueued").action).toBe("none");
+    const row = {
+      status: "queued",
+      queuedEnvelope: { inputId: "input", reportId: "report", text: "" },
+    } as const;
+    expect(decideReportDelivery("dispatching", row)).toEqual({
+      state: "enqueued",
+      action: "enqueue",
+      batchable: true,
+    });
+    for (const state of ["pending", "enqueued", "dispatching"] as const)
+      expect(decideReportDelivery(state, { status: "dispatching" })).toEqual({
+        state: "dispatching",
+        action: "probe",
+        batchable: false,
+      });
   });
 
   it("preserves explicit error and never regresses or re-enqueues terminal states", () => {
     for (const terminal of ["sent_to_pi", "outcome_unknown", "error", "settled"] as const) {
       for (const status of [null, "queued", "dispatching", "done", "error"] as const) {
-        expect(reconcileReportDeliveryState(terminal, status)).toEqual({
-          targetState: terminal,
-          journalNeedsUpdate: false,
-          shouldEnqueue: false,
-          shouldProbeDispatching: false,
-          isTerminal: true,
+        expect(decideReportDelivery(terminal, status ? { status } : undefined)).toEqual({
+          state: terminal,
+          action: "none",
+          batchable: false,
         });
       }
     }
-    expect(reconcileReportDeliveryState("error", "outcome_unknown").targetState).toBe("error");
+    expect(decideReportDelivery("error", { status: "outcome_unknown" }).state).toBe("error");
   });
 });

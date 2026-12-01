@@ -43,6 +43,27 @@ function claimWrite(envelope: PromptEnvelope, hooks: SendHooks) {
 }
 
 describe("Lead recovery batch settlement", () => {
+  it("settles a held batch whose report rejection was saved before its journal mirror", async () => {
+    const h = await fixture();
+    const [entry] = new ReportJournalStore().load(
+      new ProjectStore(h.base).projectDir(h.lead.projectLink!.projectId),
+    );
+    h.manager.mirrorReportDelivery(h.lead, entry.reportId, "dispatching");
+    const row = h.lead.ensureReportQueued(
+      entry.leadMessageId,
+      h.agentId,
+      { reportId: entry.reportId, inputId: entry.leadMessageId, text: "worker result" },
+      { role: "worker", workspaceId: entry.workerWsId, name: entry.workerName },
+      "worker result",
+    );
+    expect(h.reportState()).toEqual(["dispatching"]);
+    await vi.advanceTimersByTimeAsync(h.lead.leadOutage!.next - Date.now());
+    expect(h.lead.leadOutage?.batch?.reports).toEqual([entry.reportId]);
+    h.manager.recovery.stop(h.lead);
+    expect(row.status).toBe("outcome_unknown");
+    expect(h.reportState()).toEqual(["outcome_unknown"]);
+  });
+
   it("queues new user input behind a paired recovery without pairing it again", async () => {
     const h = await fixture();
     await h.lead.sendMessage("M1");

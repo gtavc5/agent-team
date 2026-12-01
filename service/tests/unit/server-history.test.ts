@@ -329,6 +329,36 @@ describe("a real server saving histories", () => {
     expect(saved.at(-1)?.content).toContain("interrupted");
   });
 
+  it("keeps a history resident if archive eviction cannot save, then sweeps and reopens it", async () => {
+    const workspaceId = "ws-a";
+    const seeded = seed([ws(workspaceId, firstTurn)]);
+    await using running = await start(seeded);
+    const { send, next, live, server } = running;
+    const workspace = live(workspaceId);
+    workspace.messages[0].content = "an edit kept in memory";
+    workspace.touch([workspace.messages[0].id]);
+    vi.spyOn(HistoryDb.prototype, "save").mockImplementationOnce(() => {
+      throw new Error("simulated archive write failure");
+    });
+    send({ type: "archive_workspace", workspaceId });
+    expect((await next("error")).message).toContain("archive write failure");
+    expect(workspace.messagesLoaded).toBe(true);
+    expect(workspace.hasChanges()).toBe(true);
+    expect(rows(seeded.base, workspaceId)[0].content).toBe("first");
+    expect(running.all("workspace_archived")).toEqual([]);
+
+    server["sweepArchives"]();
+    expect(workspace.messagesLoaded).toBe(false);
+    expect(rows(seeded.base, workspaceId)[0].content).toBe("an edit kept in memory");
+    send({ type: "open_workspace", workspaceId });
+    const page = await next("workspace_messages");
+    expect((page.messages as Message[]).map((message) => message.content)).toEqual([
+      "an edit kept in memory",
+      "reply",
+    ]);
+    expect(workspace.isArchived).toBe(true);
+  });
+
   it("never saves an empty history over one it could not read", async () => {
     const seeded = seed([ws("ws-a", [msg("a1", "kept", 1000)])]);
     vi.spyOn(console, "error").mockImplementation(() => {});

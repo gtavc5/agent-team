@@ -268,6 +268,15 @@ describe("server websocket", () => {
 
   it("pages back through history without skipping same-millisecond messages", async () => {
     const { historyPage } = await connect();
+    // Ties do not consume the strict older-row budget or make hasMore true.
+    for (const [cursor, ids, hasMore] of [
+      [1002, ["m3", "m4", "m5"], true],
+      [1000, ["m0", "m1"], false],
+    ] as const) {
+      const page = await historyPage(1, cursor);
+      expect(page).toMatchObject({ before: cursor, hasMore });
+      expect((page.messages as Message[]).map((m) => m.id)).toEqual(ids);
+    }
     const seen: Message[] = [];
     let before: number | undefined;
     for (let i = 0; i < 10; i++) {

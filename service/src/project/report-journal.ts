@@ -1,6 +1,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import { formatReportMarker, type MessageStatus, type PromptEnvelope } from "../session/types";
+import type { Message } from "../workspace/workspace";
 import { writeAtomicJson } from "../storage/atomic-write";
 
 export type ReportKind = "final" | "progress" | "failure";
@@ -99,10 +100,6 @@ const DELIVERY_RANK = new Map<ReportLeadDeliveryState, number>([
   ["settled", 4],
 ]);
 
-export function deliveryStateRank(state: ReportLeadDeliveryState): number {
-  return DELIVERY_RANK.get(state)!;
-}
-
 const MESSAGE_DELIVERY = new Map<MessageStatus, ReportLeadDeliveryState>([
   ["queued", "enqueued"],
   ["starting", "enqueued"],
@@ -113,34 +110,45 @@ const MESSAGE_DELIVERY = new Map<MessageStatus, ReportLeadDeliveryState>([
   ["error", "error"],
 ]);
 
-export function messageStatusToDeliveryState(
-  status: MessageStatus,
-): ReportLeadDeliveryState | null {
-  return MESSAGE_DELIVERY.get(status) ?? null;
+type DeliveryRow = Pick<
+  Message,
+  "status" | "dispatchAttempt" | "queuedFor" | "steering" | "queuedEnvelope"
+>;
+
+interface DeliveryDecision {
+  state: ReportLeadDeliveryState;
+  action: "enqueue" | "probe" | "none" | { finish: "done" | "error" | "outcome_unknown" };
+  batchable: boolean;
 }
 
-export function reconcileReportDeliveryState(
-  journalState: ReportLeadDeliveryState,
-  messageStatus: MessageStatus | null,
-): {
-  targetState: ReportLeadDeliveryState;
-  journalNeedsUpdate: boolean;
-  shouldEnqueue: boolean;
-  shouldProbeDispatching: boolean;
-  isTerminal: boolean;
-} {
-  const messageState = messageStatus === null ? null : messageStatusToDeliveryState(messageStatus);
-  const targetState =
-    messageState !== null && deliveryStateRank(messageState) > deliveryStateRank(journalState)
-      ? messageState
-      : journalState;
-  return {
-    targetState,
-    journalNeedsUpdate: targetState !== journalState,
-    shouldEnqueue: targetState === "pending" && messageStatus === null,
-    shouldProbeDispatching: targetState === "dispatching",
-    isTerminal: deliveryStateRank(targetState) >= deliveryStateRank("sent_to_pi"),
-  };
+export function decideReportDelivery(
+  current: ReportLeadDeliveryState,
+  row?: DeliveryRow,
+  receipt?: ReportLeadDeliveryState,
+): DeliveryDecision {
+  const observed = receipt ?? (row && MESSAGE_DELIVERY.get(row.status));
+  // Rejection clears the claim and flushes the queued row before the journal mirror.
+  // A lower-ranked receipt alone is not evidence that the prior write was rejected.
+  const unwritten = row?.status === "queued" && !row.dispatchAttempt && !row.steering;
+  let state = current;
+  if (observed && DELIVERY_RANK.get(observed)! > DELIVERY_RANK.get(current)!) {
+    if (observed !== "settled" || current === "sent_to_pi") state = observed;
+  } else if (current === "dispatching" && observed === "enqueued" && unwritten) {
+    state = "enqueued";
+  }
+  const absentPending = state === "pending" && !row;
+  const queued = state === "enqueued" && unwritten;
+  const inbox = !!row?.queuedEnvelope?.reportId && row.queuedEnvelope.panelContext === undefined;
+  let action: DeliveryDecision["action"] = "none";
+  if (state === "dispatching" && row?.status === "dispatching") action = "probe";
+  else if (absentPending || (queued && !row.queuedFor)) action = "enqueue";
+  else if (row?.status === "queued" && inbox) {
+    // An assigned row will drain even without a new enqueue. Retire a stale copy
+    // before releasing the queue, or a terminal journal receipt offers no protection.
+    if (state === "outcome_unknown" || state === "error") action = { finish: state };
+    else if (state === "sent_to_pi" || state === "settled") action = { finish: "done" };
+  }
+  return { state, action, batchable: absentPending || (queued && inbox) };
 }
 
 function compactEntry(entry: ReportJournalEntry): ReportJournalEntry {
@@ -233,11 +241,32 @@ export class ReportJournalStore {
     return this.update(reportId, (entry) => ({ ...entry, boardState }));
   }
 
-  updateLeadDelivery(reportId: string, patch: Partial<ReportLeadDelivery>): ReportJournalEntry {
-    return this.update(reportId, (entry) => ({
-      ...entry,
-      leadDelivery: { ...entry.leadDelivery, ...patch },
-    }));
+  updateLeadDelivery(reportId: string, receipt: ReportLeadDelivery, row?: DeliveryRow): void {
+    const entry = this.getByReportId(reportId);
+    if (!entry) return;
+    this.reconcileDelivery(entry, row, receipt);
+  }
+
+  planDeliveries<Row extends DeliveryRow>(findRow: (id: string) => Row | undefined) {
+    return this.entries.map((report) => {
+      const row = findRow(report.leadMessageId);
+      return { report, row, ...this.reconcileDelivery(report, row) };
+    });
+  }
+
+  private reconcileDelivery(
+    entry: ReportJournalEntry,
+    row?: DeliveryRow,
+    receipt?: ReportLeadDelivery,
+  ): DeliveryDecision {
+    const decision = decideReportDelivery(entry.leadDelivery.state, row, receipt?.state);
+    if (decision.state !== entry.leadDelivery.state) {
+      this.update(entry.reportId, (e) => ({
+        ...e,
+        leadDelivery: { ...e.leadDelivery, ...receipt, state: decision.state },
+      }));
+    }
+    return decision;
   }
 
   private update(

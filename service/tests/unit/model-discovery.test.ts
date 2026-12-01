@@ -3,7 +3,12 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../../src/config/config";
 import type { RuntimeReport } from "../../src/config/diagnostics";
-import { describeModelDiscovery, probeModelDiscovery } from "../../src/server/model-discovery";
+import {
+  ModelCatalog,
+  describeModelDiscovery,
+  probeModelDiscovery,
+} from "../../src/server/model-discovery";
+import { deferred } from "./helpers/async";
 import * as codex from "../../src/session/codex";
 import { LocalHost } from "../../src/session/host";
 import { startSeededServer } from "./helpers/seeded-server";
@@ -195,6 +200,38 @@ describe("probeModelDiscovery", () => {
 });
 
 describe("Server model discovery", () => {
+  it("publishes only the newest Pi probe and coalesces overlapping Codex rechecks", async () => {
+    const events = {
+      sessionModels: () => [],
+      modelsChanged: vi.fn(),
+      codexQuotaChanged: vi.fn(),
+      authChanged: vi.fn(),
+    };
+    const catalog = new ModelCatalog(events);
+    const config = loadConfig(base);
+    const prior = deferred<(typeof piModel)[]>();
+    const host = new LocalHost("test", "catalog");
+    vi.spyOn(host, "discoverPiModels")
+      .mockReturnValueOnce(prior.promise)
+      .mockResolvedValueOnce([piModel]);
+    try {
+      const stale = catalog.refreshPi(config, base, host);
+      await catalog.refreshPi(config, base, host);
+      prior.resolve([]);
+      await stale;
+      expect(catalog.models.map((m) => m.id)).toEqual([piModel.id]);
+      expect(events.modelsChanged).toHaveBeenCalledOnce();
+      const first = catalog.recheckAuth(false);
+      expect(catalog.recheckAuth(true)).toBe(first);
+      await first;
+      expect(codex.probeCodexAuth).toHaveBeenCalledOnce();
+      expect(events.codexQuotaChanged).toHaveBeenCalledWith(false, true);
+      expect(events.authChanged).toHaveBeenCalledOnce();
+    } finally {
+      await host.close();
+    }
+  });
+
   it("retains a warning after observing Codex authentication and then losing it", async () => {
     mockPiModels();
     const auth = vi.mocked(codex.probeCodexAuth);

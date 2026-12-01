@@ -129,7 +129,7 @@ export function loadAll(baseDir: string): WorkspaceState[] {
     if (stripProviderEnv(ws)) writeJson(file, ws, baseDir);
     else restrictPrivateFile(file, baseDir);
     // Archived histories stay on disk until opened.
-    if (!ws.archivedAt) {
+    if (ws.archivedAt == null) {
       try {
         ws.messages = loadWorkspaceMessages(baseDir, id);
       } catch (e) {

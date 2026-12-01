@@ -76,6 +76,7 @@ export async function loadFixture(backend: Backend, name: string): Promise<Fixtu
 }
 
 export interface Replay extends BaseReplay {
+  workspace: Workspace;
   sessions: HostSessionHandle[];
   workspaceState: WorkspaceState;
 }
@@ -206,8 +207,9 @@ export async function replay(
   cb?: WorkspaceCallbacks,
   usageRecorder?: UsageRecorder,
   lifecycleDir?: string,
+  observe?: (workspace: Workspace) => void,
 ): Promise<Replay> {
-  if (backend === "pi") return replayPi(rec, fixture, cb, usageRecorder, lifecycleDir);
+  if (backend === "pi") return replayPi(rec, fixture, cb, usageRecorder, lifecycleDir, observe);
   const model = rec.header.model || DEFAULT_MODEL[backend];
   const host = new SnapHost("local", "Local", undefined, usageRecorder);
   const registry = new HostRegistry();
@@ -250,6 +252,7 @@ export async function replay(
 
   const running: Promise<unknown>[] = [];
   try {
+    observe?.(ws);
     for (const [i, e] of rec.entries.entries()) {
       at(e.t);
       if ("step" in e) {
@@ -269,6 +272,7 @@ export async function replay(
         player.close();
         await flush();
       }
+      observe?.(ws);
     }
     await Promise.all(running);
     await flush();
@@ -278,6 +282,7 @@ export async function replay(
   }
 
   return {
+    workspace: ws,
     messages: ws.messages,
     workspaceState: ws.getState(),
     events,
@@ -306,6 +311,7 @@ async function replayPi(
   cb?: WorkspaceCallbacks,
   usageRecorder?: UsageRecorder,
   lifecycleDir?: string,
+  observe?: (workspace: Workspace) => void,
 ): Promise<Replay> {
   const base = Date.parse(rec.header.recordedAt) - (rec.entries.at(-1)?.t ?? 0);
   if (vi.isFakeTimers()) vi.setSystemTime(base);
@@ -380,6 +386,8 @@ async function replayPi(
   const ws = new Workspace("ws", "t", "p", "local", dir, registry, callbacks);
   const agent = ws.addAgent("A", rec.header.model || DEFAULT_MODEL.pi, "🤖", "#888", {
     backend: "pi",
+    // The tape's RPC transport never launches Pi or loads the bridge bundle.
+    piBridgeExtensionPath: "fixture",
     workspaceId: ws.id,
     dataDir: lifecycleDir,
   });
@@ -388,6 +396,7 @@ async function replayPi(
   let project: ReturnType<typeof makePiProject> | undefined;
   try {
     if (fixture.piProject) project = makePiProject(dir, registry, ws, session);
+    observe?.(ws);
     const steps = rec.entries.flatMap((e) => ("step" in e ? [e.step] : []));
     expect(steps).toEqual(fixture.steps.map((step, i) => ({ ...step, i })));
     for (const entry of rec.entries) {
@@ -473,11 +482,13 @@ async function replayPi(
       } else if ("close" in entry) player.crash();
       else throw new Error("Unsupported Pi tape entry");
       await flush();
+      observe?.(ws);
     }
     player.finish();
     await Promise.all(running);
     project?.verify();
     return {
+      workspace: ws,
       messages: ws.messages,
       workspaceState: ws.getState(),
       events,

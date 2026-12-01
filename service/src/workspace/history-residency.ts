@@ -1,0 +1,159 @@
+import { HistoryService } from "./history-service";
+import {
+  closeHistory,
+  deleteWorkspaceState,
+  historyFile,
+  historyIndexFile,
+  historyOf,
+  loadAll,
+  loadWorkspaceMessages,
+  saveIndex,
+  saveWorkspace,
+} from "./state";
+import type { Workspace } from "./workspace";
+
+/** Owns the pending save and the save-before-drop boundary for resident histories. */
+export class HistoryResidency {
+  private readonly timers = new Map<
+    string,
+    { handle: ReturnType<typeof setTimeout>; retry: boolean }
+  >();
+
+  readonly searchIndex: HistoryService;
+
+  constructor(
+    private readonly baseDir: string,
+    private readonly workspaces: ReadonlyMap<string, Workspace>,
+    private readonly reportError: (message: string) => void,
+  ) {
+    this.searchIndex = new HistoryService(historyIndexFile(baseDir), historyFile(baseDir));
+  }
+
+  readStates() {
+    return loadAll(this.baseDir);
+  }
+
+  settleOnRestore(settle: (workspace: Workspace) => void): void {
+    for (const ws of this.workspaces.values()) {
+      if (!ws.messagesLoaded && !historyOf(this.baseDir).hasUnfinishedDispatch(ws.id)) continue;
+      if (this.load(ws)) settle(ws);
+      if (ws.isArchived && ws.messagesLoaded) this.evictArchive(ws);
+    }
+  }
+
+  remove(id: string): void {
+    deleteWorkspaceState(this.baseDir, id);
+    this.searchIndex.changed();
+    this.saveIndex();
+  }
+
+  async close(): Promise<void> {
+    await this.searchIndex.close();
+    closeHistory(this.baseDir);
+  }
+
+  load(ws: Workspace): boolean {
+    if (ws.messagesLoaded) return true;
+    try {
+      ws.setMessages(loadWorkspaceMessages(this.baseDir, ws.id));
+      return true;
+    } catch (error) {
+      // Leave it unloaded; saving an empty array would destroy the unreadable history.
+      console.error(`[state] ${ws.id}: history unreadable`, error);
+      const reason = error instanceof Error ? error.message : String(error);
+      this.reportError(`History of "${ws.name}" could not be read: ${reason}`);
+      return false;
+    }
+  }
+
+  schedule(id: string): void {
+    const pending = this.timers.get(id);
+    if (pending && !pending.retry) return;
+    this.cancel(id);
+    this.armSave(id, false);
+  }
+
+  private armSave(id: string, retry: boolean): void {
+    const handle = setTimeout(
+      () => {
+        try {
+          this.flush(id);
+        } catch (error) {
+          console.error(`[state] ${id}: not saved, trying again`, error);
+          this.armSave(id, true);
+        }
+      },
+      retry ? 5500 : 500,
+    );
+    this.timers.set(id, { handle, retry });
+  }
+
+  cancel(id: string): void {
+    clearTimeout(this.timers.get(id)?.handle);
+    this.timers.delete(id);
+  }
+
+  flush(id: string, all = false): void {
+    this.cancel(id);
+    const ws = this.workspaces.get(id);
+    if (!ws) return;
+    const changed = ws.takeChanged();
+    try {
+      if (saveWorkspace(this.baseDir, ws.getState(), all ? "all" : changed))
+        this.searchIndex.changed();
+    } catch (error) {
+      ws.touch(changed);
+      throw error;
+    }
+  }
+
+  private evictArchive(ws: Workspace): void {
+    // Archive metadata still needs a save if the history is already unloaded.
+    this.flush(ws.id, true);
+    ws.unloadMessages();
+  }
+
+  archive(ws: Workspace): number {
+    ws.abortAll();
+    ws.settleForArchive();
+    ws.archivedAt = Date.now();
+    this.evictArchive(ws);
+    return ws.archivedAt;
+  }
+
+  unarchive(ws: Workspace): void {
+    ws.archivedAt = null;
+    this.flush(ws.id);
+  }
+
+  sweepArchives(days: number, archive: (ws: Workspace) => void): void {
+    if (!days) return;
+    const cutoff = Date.now() - days * 86400_000;
+    for (const ws of this.workspaces.values()) {
+      if (ws.isArchived) {
+        // Browsing an archive reloads it; let that history go again when idle.
+        if (ws.messagesLoaded && ws.isIdle) this.evictArchive(ws);
+        continue;
+      }
+      if (ws.lastActivityAt > cutoff || ws.projectLink?.role === "lead") continue;
+      if (ws.isIdle) archive(ws);
+    }
+  }
+
+  saveIndex(): void {
+    saveIndex(this.baseDir, [...this.workspaces.keys()]);
+  }
+
+  flushAll(): void {
+    for (const id of this.timers.keys()) this.cancel(id);
+    for (const ws of this.workspaces.values()) {
+      if (!ws.messagesLoaded) continue;
+      try {
+        this.flush(ws.id, true);
+      } catch (error) {
+        console.error(`[state] ${ws.id}: not saved`, error);
+      }
+    }
+    this.saveIndex();
+  }
+}

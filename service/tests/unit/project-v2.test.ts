@@ -338,7 +338,8 @@ describe("Report outbox crash boundaries", () => {
   });
 
   it("lets a successor send once after verified rejection, never after an uncertain write", async () => {
-    for (const rejected of [true, false]) {
+    for (const outcome of ["rejected", "lost rejection mirror", "uncertain"]) {
+      const rejected = outcome !== "uncertain";
       const f = await reportFixture();
       const before = await f.stageQueuedReport();
       const report = f.firstReport();
@@ -354,8 +355,15 @@ describe("Report outbox crash boundaries", () => {
       expect(f.firstReport().leadDelivery.state).toBe("dispatching");
       before.removeLeadAgent(oldAgent);
       if (rejected) {
+        // Lose just the next journal mirror; the queue still flushes the rejection to SQLite.
+        const lostMirror = outcome === "lost rejection mirror";
+        if (lostMirror)
+          vi.spyOn(before.manager, "mirrorReportDelivery").mockImplementationOnce(() => {});
         receipt.resolve({ disposition: "rejected", retryable: true });
-        await vi.waitFor(() => expect(f.firstReport().leadDelivery.state).toBe("enqueued"));
+        await vi.waitFor(() =>
+          expect(f.storedLeadMessage(report.leadMessageId)?.status).toBe("queued"),
+        );
+        expect(f.firstReport().leadDelivery.state).toBe(lostMirror ? "dispatching" : "enqueued");
       }
       const after = f.restart();
       after.addSuccessor();
@@ -366,6 +374,19 @@ describe("Report outbox crash boundaries", () => {
       );
       expect(after.session.sent).toHaveLength(rejected ? 1 : 0);
     }
+  });
+
+  it("does not drain a stale queue row when the durable journal already records an uncertain outcome", async () => {
+    const f = await reportFixture();
+    await f.stageQueuedReport();
+    const report = f.firstReport();
+    const journal = new ReportJournalStore();
+    journal.load(path.dirname(f.inboxFile));
+    journal.updateLeadDelivery(report.reportId, { state: "outcome_unknown" });
+    const after = f.restart();
+    await after.drain();
+    expect(after.session.sent).toHaveLength(0);
+    expect(after.lead.findMessage(report.leadMessageId)?.status).toBe("outcome_unknown");
   });
 
   it("does not let recovery of a removed Lead settle the successor's in-flight dispatch", async () => {

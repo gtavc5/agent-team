@@ -4,7 +4,12 @@ import * as path from "node:path";
 import { hostPaths } from "../storage/host-paths";
 import type { AppConfig } from "../config/config";
 import { selectDefaultModel, type ModelDiscoveryIssue } from "../config/model-diagnostics";
-import { availableModelOptions, backendForModel, type ModelOption } from "../config/presets";
+import {
+  availableModelOptions,
+  backendForModel,
+  isCodexCliAvailable,
+  type ModelOption,
+} from "../config/presets";
 import { codexProcessEnv, probeCodexAuth, type CodexAuthState } from "../session/codex";
 import { LocalHost, type Host } from "../session/host";
 import { PiModelsFilteredError } from "../session/pi-catalog";
@@ -218,6 +223,121 @@ export function describeModelDiscovery(
     });
   }
   return { models: models.slice(), defaultModel: defaultModel ?? null, issues };
+}
+
+interface CatalogEvents {
+  sessionModels(): PiAvailableModel[];
+  modelsChanged(previous: ModelOption[], current: ModelOption[]): void;
+  codexQuotaChanged(wasConfigured: boolean, notify: boolean): void;
+  authChanged(auth: CodexAuthState): void;
+}
+
+// Startup, config reload and session discovery all publish through the same catalog.
+// An older Pi probe cannot displace a newer one; Codex rechecks share the same read.
+export class ModelCatalog {
+  private pi: PiCatalog = { models: [] };
+  private revision = 0;
+  private closed = false;
+  private previouslyAuthenticated = false;
+  private pending?: Promise<void>;
+  private notifyRequested = false;
+  private options = availableModelOptions([], { codexAuthenticated: false });
+  private account: CodexAuthState;
+
+  constructor(private readonly events: CatalogEvents) {
+    const cliAvailable = isCodexCliAvailable();
+    this.account = {
+      cliAvailable,
+      authenticated: false,
+      status: cliAvailable ? "unauthenticated" : "unavailable",
+      accountType: null,
+      checkedAt: 0,
+    };
+  }
+
+  get models() {
+    return this.options;
+  }
+  get auth() {
+    return this.account;
+  }
+  get checkingAuth() {
+    return !!this.pending;
+  }
+  get hasCodexQuota() {
+    return this.account.authenticated && this.account.accountType === "chatgpt";
+  }
+
+  issue(config: AppConfig) {
+    return (config.pi ? this.pi.issue : undefined) ?? codexModelIssue(this.account.status);
+  }
+
+  snapshot(config: AppConfig, liveBackends: Iterable<Backend>): ModelDiscoverySnapshot {
+    return describeModelDiscovery(config, this.options, this.pi.issue, this.account.status, {
+      liveBackends,
+      codexPreviouslyAuthenticated: this.previouslyAuthenticated,
+    });
+  }
+
+  close(): void {
+    this.closed = true;
+  }
+
+  async refreshPi(config: AppConfig, baseDir: string, host?: Host): Promise<void> {
+    if (this.closed) return;
+    const revision = ++this.revision;
+    const pi = await probePiCatalog(config, baseDir, host);
+    if (this.closed || revision !== this.revision) return;
+    this.pi = pi;
+    if (pi.issue?.code === "pi_catalog_failed" || pi.issue?.code === "pi_cli_missing") {
+      console.error(`[models] ${pi.issue.impact} ${pi.issue.nextStep}`);
+    }
+    this.refresh();
+  }
+
+  recheckAuth(notify: boolean): Promise<void> {
+    this.notifyRequested ||= notify;
+    this.pending ??= this.readAuth().finally(() => {
+      this.pending = undefined;
+    });
+    return this.pending;
+  }
+
+  private async readAuth(): Promise<void> {
+    const previous = this.account;
+    const wasConfigured = this.hasCodexQuota;
+    const result = await probeCodexAuth(codexProcessEnv());
+    if (this.closed) return;
+    const notify = this.notifyRequested;
+    this.notifyRequested = false;
+    // The legacy auth frame must not relay arbitrary account RPC errors.
+    this.account = result.error
+      ? { ...result, error: codexModelIssue(result.status)?.impact }
+      : result;
+    const next = this.account;
+    if (next.status === "authenticated") this.previouslyAuthenticated = true;
+    this.events.codexQuotaChanged(wasConfigured, notify);
+    this.refresh();
+    if (
+      notify ||
+      previous.cliAvailable !== next.cliAvailable ||
+      previous.authenticated !== next.authenticated ||
+      previous.status !== next.status ||
+      previous.accountType !== next.accountType ||
+      previous.error !== next.error
+    )
+      this.events.authChanged(next);
+  }
+
+  refresh(): void {
+    const previous = this.options;
+    const current = availableModelOptions([...this.pi.models, ...this.events.sessionModels()], {
+      codexAuthenticated: this.account.authenticated,
+    });
+    if (JSON.stringify(current) === JSON.stringify(previous)) return;
+    this.options = current;
+    this.events.modelsChanged(previous, current);
+  }
 }
 
 // Use a scratch dataDir so the probe does not rewrite the running service's Pi home.
