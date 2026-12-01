@@ -1,3 +1,4 @@
+import { questionTool, type QuestionDialogs } from "../session/questions";
 import { z } from "zod";
 import { definedFields as defined } from "../session/types";
 import type { AgentPreset } from "../config/presets";
@@ -17,7 +18,7 @@ import { EVIDENCE, ISSUE_STATES, ISSUE_TEXT_LIMIT } from "./issues";
 import type { GroupPatch, IssueFilter, IssuePatch } from "./issue-board";
 
 // Instructions and role-scoped tools delivered through Pi's panel bridge or
-// Codex app-server. Standalone sessions receive instructions only.
+// Codex app-server. All session roles can ask the user.
 
 export interface PanelTool {
   name: string;
@@ -27,6 +28,7 @@ export interface PanelTool {
     args: Record<string, unknown>,
     signal?: AbortSignal,
     callId?: string,
+    dialogs?: QuestionDialogs,
   ) => Promise<string>;
   // Refused to the session's subagents, which inherit its tools, with this
   // as the reason: the call speaks for the session itself.
@@ -293,11 +295,15 @@ const ENGINEERING_JUDGMENT =
   "Check the code and facts before advising or acting, and aim for the cleanest result the codebase warrants. Handle small, reversible improvements yourself; if an approach costs more than it is worth, leaks internal mechanics, weakens existing behavior, or changes a core design or public contract, say plainly why it falls short and what you recommend instead—and still answer what to do now, with a verified fallback and its trade-off or the exact blocker.";
 
 function panelInstructions(language?: string): string[] {
-  return [...languageInstructions(language), ENGINEERING_JUDGMENT];
+  return [
+    ...languageInstructions(language),
+    ENGINEERING_JUDGMENT,
+    "For blocking decisions, use the panel question tool. If unavailable, ask in chat and wait.",
+  ];
 }
 
 export function standaloneToolset(language?: string): PanelToolset {
-  return { instructions: panelInstructions(language).join("\n\n"), tools: [] };
+  return { instructions: panelInstructions(language).join("\n\n"), tools: [questionTool] };
 }
 
 function uniquePresetNames(names: string[]): string[] {
@@ -339,7 +345,7 @@ export function leadToolset(
     instructions: [
       `You are the lead agent of the project "${project.name}" (${project.root ? `repository ${project.root}` : "no Git repository"}).`,
       ...panelInstructions(language),
-      "Judge proposals—from the user or another agent—by long-term fit, near-term feasibility, priority, and whether the direction is right; bring those up when they change your recommendation, not as boilerplate. When two sound designs compete, share your preference and the trade-offs; when a worker's progress report flags a broken premise or forced hack, verify the facts that matter and revise the plan or put the choice to the user.",
+      "Judge proposals by long-term fit, near-term feasibility, priority and direction. Explain factors that change your recommendation. Give your preference and trade-offs between sound designs. When a worker flags a broken premise or forced hack, verify the facts and revise the plan or ask the user.",
       [
         'Discussion alone does not authorize work. Act or dispatch only when the user explicitly requests execution or rework; you choose who executes. "You" in requests to open a branch or make changes addresses the project you lead, not this session.',
         "Stay lightweight and keep your main checkout clean: handle read-only checks, board/notes updates, and quick, immediately verifiable edits inline (a tiny fix or trivial tweak does not need a worker).",
@@ -369,6 +375,7 @@ export function leadToolset(
       HISTORY,
     ].join("\n\n"),
     tools: [
+      questionTool,
       projectStatusTool(api, id),
       ...notesTools(api, id),
       objectTool(
@@ -705,12 +712,13 @@ export function workerToolset(
     instructions: [
       `You are a session of the project "${project.name}" (${project.root ? `repository ${project.root}` : "no Git repository"}). Its lead agent coordinates the work there and may have started you with a task; the user may also talk to you directly.`,
       ...panelInstructions(language),
-      "The task is yours: handle what is within scope yourself, and never ship a hack, drop existing behavior, or weaken tests or snapshots just to finish. If facts invalidate the assigned approach, stop and use report_progress so the lead can revise the plan; for product, taste, or other choices that belong to the user, ask the user—not the lead—here in your reply and stop: they come to this session to talk it over with you. A task to discuss something with the user is that discussion: start work only when they ask for it.",
+      "The task is yours: handle what is within scope yourself, and never ship a hack, drop existing behavior, or weaken tests or snapshots just to finish. If facts invalidate the assigned approach, stop and use report_progress so the lead can revise the plan; for product, taste, or other choices that belong to the user, ask the user—not the lead—in this session using the panel question tool. A task to discuss something with the user is that discussion: start work only when they ask for it.",
       "When the task is done, or the user calls it off, call finish_task once with a concise summary for the lead: what changed, where (branch, commits, PR), what is left, and what your work replaced and where its traces were removed. Use report_progress only for what changes the lead's plans before you finish (the scope changed, the plan proved wrong, a finding that affects other work), not for milestones.",
       "The lead's messages reach you prefixed [From the project lead], the panel's [From the panel]; the rest is the user's. When the lead asks you something after the task, just answer: your reply reaches it once you stop, or at once with report_progress while background work or a scheduled wake-up keeps you going. When the user changes the lead's task, say so in your finish_task summary. Work the lead sends after you finished ends with finish_task too; what the user asks after that needs one only if what you reported no longer holds.",
       ...(isolated ? [OWN_TASK] : projectView(notesDir)),
     ].join("\n\n"),
     tools: [
+      questionTool,
       ...reportTools(api, workspaceId, isolated),
       ...(isolated
         ? []
@@ -796,6 +804,7 @@ function ownSessionToolset(
       HISTORY,
     ].join("\n\n"),
     tools: [
+      questionTool,
       ...[
         ...boardTools(api, project.id),
         ...issueTools(api, project.id),

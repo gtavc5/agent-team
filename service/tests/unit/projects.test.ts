@@ -78,11 +78,14 @@ describe("project role toolsets", () => {
     h.manager.setReporting(worker.id, false);
     const ownTools = h.manager.toolsFor(worker);
     const standalone = standaloneToolset("Icelandic");
-    expect(standalone.tools).toEqual([]);
+    expect(standalone.tools.map((t) => t.name)).toEqual(["ask_questions"]);
     const [language, shared] = standalone.instructions.split("\n\n");
     expect(language).toMatch(/user.*Icelandic.*English unless the user explicitly asks/);
     expect(shared).toMatch(/code and facts.*small, reversible improvements/);
     for (const set of [standalone, leadTools, workerTools, isolatedTools, ownTools]) {
+      expect(set.tools.filter((t) => t.name === "ask_questions")).toHaveLength(1);
+      expect(set.instructions).toContain("use the panel question tool");
+      expect(set.instructions).not.toContain("here in your reply and stop");
       const paragraphs = set.instructions.split("\n\n");
       expect(paragraphs).toContain(language);
       expect(paragraphs.filter((p) => p === shared)).toHaveLength(1);
@@ -252,6 +255,7 @@ describe("ProjectManager", () => {
     });
     expect(worker.projectLink).toEqual({ projectId: project.id, role: "worker", isolated: true });
     expect(session(worker).panelTools!.tools.map((t) => t.name)).toEqual([
+      "ask_questions",
       "report_progress",
       "finish_task",
       "current_task",

@@ -1,3 +1,4 @@
+import type { QuestionDialogs } from "./questions";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { createServer, type AddressInfo, type Socket } from "node:net";
@@ -12,6 +13,7 @@ export type { PanelReadyReport } from "./panel-dispatch";
 
 export interface PanelSessionRegistration {
   sessionKey: string;
+  dialogs?: QuestionDialogs;
   getToolset: () => PanelToolset | null;
   onTools?: (tools: string[]) => void;
   onReconnect?: () => Promise<void>;
@@ -190,7 +192,7 @@ export class PanelBridge {
       if (open()) await route.onOp?.({ kind: "steer", open });
       return;
     }
-    const result = await dispatchPanelTool(route.getToolset(), op, signal);
+    const result = await dispatchPanelTool(route.getToolset(), op, signal, route.dialogs);
     if (!result) throw new Error("Panel tool unavailable");
     return result;
   }

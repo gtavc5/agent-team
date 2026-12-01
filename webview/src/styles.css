@@ -6447,3 +6447,30 @@ button.from-author {
     margin-bottom: 8px;
   }
 }
+
+.question-fields,
+.question-field {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+.question-fields,
+.question-field {
+  display: grid;
+  gap: 8px;
+}
+.question-fields {
+  gap: 16px;
+}
+.question-field legend {
+  margin-bottom: 6px;
+  font-weight: 600;
+}
+.question-field small {
+  display: block;
+  color: var(--text-muted);
+}
+.question-stop {
+  margin-right: auto;
+}

@@ -1,3 +1,5 @@
+import { QuestionDialogs, questionTool } from "./questions";
+import type { UiDialogResponse } from "./types";
 import { estimatedContext } from "../../../shared/context-usage";
 import { EventEmitter } from "events";
 import * as os from "os";
@@ -51,6 +53,9 @@ import {
 // declared when the thread starts (the thread keeps them across resumes;
 // snap fixture codex/resume) and answered here. A subagent's thread does not
 // get them (codex/tools), so nothing needs refusing to subagents.
+const questionGuidance =
+  "In YAAT, use panel.ask_questions when the next step needs a user decision or authorization. Do not use request_user_input_async: YAAT renders it as plain chat text which subsequent tool steps can bury. If functions.exec yields, wait on the same cell until the answer arrives. Do not repeat the question or take dependent actions without an answer. If the tool is unavailable, ask clearly in plain text and end the turn. Optional clarifications may stay in plain text.";
+
 const PANEL_NAMESPACE = "panel";
 
 type SubagentCard = { description: string; startedAt: number; lastText: string; done: boolean };
@@ -108,8 +113,28 @@ export class CodexSession extends EventEmitter {
   private readonly commandsInFlight = new Set<string>();
   private panelCalls = 0;
   private readonly retiring = new Set<Promise<void>>();
-  // Every turn and every abort: what an older one's requests answer later
-  // is no business of the current one.
+  private questionInterrupt?: Promise<void>;
+  private toolAbort = new AbortController();
+  private readonly questions = new QuestionDialogs(
+    () => ({
+      workspaceId: this.config.workspaceId ?? "",
+      agentId: this.config.agentId ?? "",
+      processGeneration: this.generation,
+    }),
+    (e, r) => this.emit(e, r),
+  );
+  get pendingUiDialogs() {
+    return this.questions.requests;
+  }
+  respondToUiDialog(id: string, response: UiDialogResponse) {
+    // A reply racing Stop waits for the interrupt decision. A failed interrupt
+    // leaves the original request open, while an accepted one invalidates it.
+    if (this.questionInterrupt)
+      void this.questionInterrupt.then(() => this.questions.respond(id, response));
+    else this.questions.respond(id, response);
+  }
+
+  // A late reply from an earlier turn cannot change the current one.
   private generation = 0;
   private turnId: string | null = null;
   // Codex announced the turn (turn/started): it can be interrupted.
@@ -271,7 +296,11 @@ export class CodexSession extends EventEmitter {
       approvalPolicy: "never",
       serviceTier: this.serviceTier(),
       ...(window && { config: { model_context_window: window } }),
-      ...(this.panelTools?.instructions && { developerInstructions: this.panelTools.instructions }),
+      ...(this.panelTools?.instructions && {
+        developerInstructions: this.panelTools.tools.some((t) => t.name === questionTool.name)
+          ? this.panelTools.instructions + "\n\n" + questionGuidance
+          : this.panelTools.instructions,
+      }),
     };
   }
 
@@ -529,12 +558,23 @@ export class CodexSession extends EventEmitter {
     if (!client || !this.turnStarted || !this.turnId || this.interruptSent) return;
     this.interruptSent = true;
     const generation = this.generation;
+    const tools = this.toolAbort;
+    const interrupt = client
+      .request("turn/interrupt", { threadId: this.sessionId, turnId: this.turnId })
+      .then(
+        () => tools.abort(),
+        () => {
+          if (generation === this.generation) {
+            this.interruptSent = false;
+            this.interruptRequested = false;
+          }
+        },
+      );
+    this.questionInterrupt = interrupt;
     try {
-      await client.request("turn/interrupt", { threadId: this.sessionId, turnId: this.turnId });
-    } catch {
-      if (generation !== this.generation) return;
-      this.interruptSent = false;
-      this.interruptRequested = false;
+      await interrupt;
+    } finally {
+      if (this.questionInterrupt === interrupt) this.questionInterrupt = undefined;
     }
   }
 
@@ -612,6 +652,8 @@ export class CodexSession extends EventEmitter {
   private beginTurn(withPrompt: boolean): void {
     this.generation++;
     this.busy = true;
+    this.toolAbort = new AbortController();
+    this.questionInterrupt = undefined;
     this.resetTurnAttempt();
     this.turnStartedAt = Date.now();
     this.interruptRequested = false;
@@ -634,6 +676,7 @@ export class CodexSession extends EventEmitter {
     if (terminal?.kind === "error" && this.turnStarted && !this.compacting)
       terminal.context = this.turnContext;
     if (terminal?.context !== undefined) this.context = terminal.context;
+    this.toolAbort.abort();
     this.busy = false;
     this.recovery.discardAttempt();
     this.cancelCapacityRetry();
@@ -748,7 +791,12 @@ export class CodexSession extends EventEmitter {
     const args = z.object(tool.shape).safeParse(call.arguments ?? {});
     if (!args.success) return reply(z.prettifyError(args.error), false);
     try {
-      return reply(await tool.handler(args.data, undefined, call.callId), true);
+      if (!this.busy || this.interruptRequested || (this.turnId && call.turnId !== this.turnId))
+        return reply("Turn ended", false);
+      return reply(
+        await tool.handler(args.data, this.toolAbort.signal, call.callId, this.questions),
+        true,
+      );
     } catch (e) {
       return reply(e instanceof Error ? e.message : String(e), false);
     }

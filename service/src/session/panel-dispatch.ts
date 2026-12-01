@@ -1,3 +1,4 @@
+import type { QuestionDialogs } from "./questions";
 import { z } from "zod";
 import { row, string, childKey } from "./pi-values";
 import type { PanelToolset } from "../project/tools";
@@ -85,13 +86,14 @@ export async function dispatchPanelTool(
   tools: PanelToolset | null,
   input: Call,
   signal: AbortSignal,
+  dialogs?: QuestionDialogs,
 ) {
   const tool = tools?.tools.find(({ name }) => name === input.name);
   if (!tool || typeof input.callId !== "string" || !input.callId) return;
   const parsed = z.object(tool.shape).safeParse(input.params ?? {});
   if (!parsed.success) return { text: z.prettifyError(parsed.error), isError: true };
   try {
-    const text = await tool.handler(parsed.data, signal, input.callId);
+    const text = await tool.handler(parsed.data, signal, input.callId, dialogs);
     return { text, isError: false };
   } catch (error) {
     return { text: error instanceof Error ? error.message : String(error), isError: true };

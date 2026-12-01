@@ -1,0 +1,18 @@
+{
+  "provider": "antigravity-acp",
+  "stopReason": "toolUse",
+  "name": "ask_questions",
+  "arguments": {
+    "questions": [
+      {
+        "id": "q",
+        "question": "Choose",
+        "options": [
+          {
+            "label": "A"
+          }
+        ]
+      }
+    ]
+  }
+}

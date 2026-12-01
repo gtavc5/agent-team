@@ -157,7 +157,7 @@ it("sends cancel for a running Pi tool and rejects pending calls on disconnect",
   h.end();
   await lost;
 });
-it("applies standalone instructions to native Pi and ACP without registering panel tools", async () => {
+it("applies standalone instructions to native Pi and ACP with the session question tool", async () => {
   const h = await fixture();
   const set = standaloneToolset("Icelandic");
   h.send(panelToolset(1, set));
@@ -168,17 +168,18 @@ it("applies standalone instructions to native Pi and ACP without registering pan
     await before("native");
     expect(options.sections.agent_team_panel).toBe(set.instructions);
   });
-  expect(h.registered.size).toBe(0);
-  expect(h.active()).toEqual(["read"]);
+  expect(h.registered.has("ask_questions")).toBe(true);
+  expect(h.active()).toEqual(["read", "ask_questions"]);
 
   h.send(panelToolset(2, tools("worker")));
   await vi.waitFor(() => expect(h.active()).toEqual(["read", "finish_task"]));
   h.send(panelToolset(3, set));
-  await vi.waitFor(() => expect(h.active()).toEqual(["read"]));
+  await vi.waitFor(() => expect(h.active()).toEqual(["read", "ask_questions"]));
   await before("antigravity-acp");
-  expect(options.selectedTools).toEqual(["read"]);
+  expect(options.selectedTools).toEqual(["read", "ask_questions"]);
   expect(options.sections.agent_team_panel).toBe(set.instructions);
   expect(options.sections.provider_panel).toContain("MUST NOT call `ask_question`");
+  expect(options.sections.provider_panel).toContain("pi_ask_questions on the pi-bridge MCP server");
   expect(
     await dispatchPanelTool(
       set,

@@ -682,6 +682,7 @@ export class Server {
           return;
         workspace?.respondToUiDialog(agentId, processGeneration, requestId, {
           requestId,
+          answers: Array.isArray(msg.answers) ? msg.answers : undefined,
           value: typeof value === "string" ? value : undefined,
           confirmed: typeof confirmed === "boolean" ? confirmed : undefined,
           cancelled: cancelled === true,
@@ -829,6 +830,19 @@ export class Server {
       case "interrupt": {
         const agentId = msg.agentId as string | undefined;
         if (!workspace) return;
+        if (
+          msg.requestId !== undefined &&
+          !workspace
+            .getPendingDialogs()
+            .some(
+              (d) =>
+                d.agentId === agentId &&
+                d.requestId === msg.requestId &&
+                d.processGeneration === msg.processGeneration &&
+                d.method === "questions",
+            )
+        )
+          return;
         return void this.track(
           agentId ? workspace.interruptAgent(agentId) : workspace.interruptAll(),
         ).catch((e: unknown) => this.sendError(ws, `Stop failed: ${errorMessage(e)}`));

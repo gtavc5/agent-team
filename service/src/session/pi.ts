@@ -1,3 +1,4 @@
+import { QuestionDialogs } from "./questions";
 import { randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import * as fs from "node:fs";
@@ -100,6 +101,10 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
   private context: ContextUsage | null = null;
   private stats?: Row;
   private boundary?: () => BoundarySteer | undefined;
+  private readonly questions = new QuestionDialogs(
+    () => (this.turn && !this.stopping ? this.identity() : undefined),
+    (e, r) => this.emit(e, r),
+  );
   private dialogs = new Map<string, { request: host.UiDialogRequest; timer: NodeJS.Timeout }>();
   private log: ReturnType<typeof lifecycleWriter>;
 
@@ -305,6 +310,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     };
     const token = this.bridge.registerSession({
       sessionKey: key,
+      dialogs: this.questions,
       getToolset: () => this.tools,
       onTools: (names) => {
         this.ownerTools = new Set(names);
@@ -814,7 +820,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
   }
 
   get pendingUiDialogs() {
-    return [...this.dialogs.values()].map((d) => d.request);
+    return [...this.questions.requests, ...[...this.dialogs.values()].map((d) => d.request)];
   }
 
   private identity() {
@@ -874,6 +880,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
   }
 
   respondToUiDialog(id: string, r: host.UiDialogResponse) {
+    if (this.questions.respond(id, r)) return;
     const pending = this.dialogs.get(id);
     if (!pending || r.requestId !== id) return;
     const { request, timer } = pending,
@@ -896,6 +903,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
   }
 
   private cancelDialogs() {
+    this.questions.stop();
     for (const id of this.dialogs.keys()) this.cancelDialog(id);
   }
 
@@ -921,7 +929,9 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         this.stopping = undefined;
       }
     };
-    return (this.stopping = interrupt());
+    this.stopping = interrupt();
+    this.questions.stop();
+    return this.stopping;
   }
 
   abort() {

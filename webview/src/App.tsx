@@ -1693,6 +1693,9 @@ export function App() {
             key={uiDialogKey(currentDialog)}
             dialog={currentDialog}
             onRespond={respondUiDialog}
+            onStop={() =>
+              interrupt(currentDialog.workspaceId, [currentDialog.agentId], currentDialog)
+            }
           />
         )}
 
