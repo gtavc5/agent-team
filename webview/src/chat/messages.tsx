@@ -1200,7 +1200,9 @@ export const MessageItem = memo(function MessageItem({
   hasReply,
   onStartingRow,
   onQuote,
+  workspaceId,
   onJumpToMessage,
+  onJumpToWorkspaceMessage,
   onCancelSubagent,
   onCancelQueued,
   composerHasDraft = noComposerDraft,
@@ -1217,7 +1219,9 @@ export const MessageItem = memo(function MessageItem({
   onStartingRow?: (row: HTMLDivElement | null) => void;
   onOpenWorkspace?: (workspaceId: string) => void;
   onQuote?: (msg: Message) => void;
+  workspaceId?: string;
   onJumpToMessage?: (messageId: string) => void;
+  onJumpToWorkspaceMessage?: (workspaceId: string, messageId: string) => void;
   onCancelSubagent?: (agentId: string, taskId: string) => void;
   onCancelQueued?: (message: Message) => void;
   composerHasDraft?: () => boolean;
@@ -1377,7 +1381,9 @@ export const MessageItem = memo(function MessageItem({
     ) : null;
 
   const forward = msg.forwardRef;
-  const jump = forward?.messageId && onJumpToMessage;
+  const sourceId = forward?.workspaceId;
+  const crossSession = sourceId && sourceId !== workspaceId;
+  const jump = forward?.messageId && (crossSession ? onJumpToWorkspaceMessage : onJumpToMessage);
   const ForwardRef = jump ? "button" : "div";
 
   return (
@@ -1486,14 +1492,20 @@ export const MessageItem = memo(function MessageItem({
                   title: "Jump to quoted message",
                   ...telemetryTarget("chat.quote_jump"),
                   "aria-label": `Jump to quoted message from ${forward.fromAgent}: ${forward.preview}`,
-                  onClick: () => jump(forward.messageId),
+                  onClick: () =>
+                    crossSession
+                      ? onJumpToWorkspaceMessage?.(sourceId, forward.messageId)
+                      : onJumpToMessage?.(forward.messageId),
                 })}
               >
                 <span className="forward-ref-icon">↩</span>
                 <span className="forward-ref-agent">
                   <Avatar
                     avatar={forward.fromAvatar}
-                    color={agents.find((a) => a.name === forward.fromAgent)?.color ?? "transparent"}
+                    color={
+                      (!crossSession && agents.find((a) => a.name === forward.fromAgent)?.color) ||
+                      "transparent"
+                    }
                     name={forward.fromAgent}
                     size={16}
                   />

@@ -753,13 +753,21 @@ export function App() {
   // A workspace switch used to remount and reset every fold.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const transcriptChoices = useMemo((): TranscriptChoices => new Map(), [choiceWorkspaceId]);
-  const jumpToMessage = useCallback(
+  const jumpToWorkspaceMessage = useCallback(
     (wsId: string, msgId: string) => {
       const changed = selectWorkspace(wsId, null);
-      recordTelemetry("search.jump", changed ? "switched" : "stayed");
+      // Both cross-workspace paths keep the notice if the target is gone.
       startJump(wsId, msgId, true);
+      return changed;
     },
     [selectWorkspace, startJump],
+  );
+  const jumpFromSearch = useCallback(
+    (wsId: string, msgId: string) => {
+      const changed = jumpToWorkspaceMessage(wsId, msgId);
+      recordTelemetry("search.jump", changed ? "switched" : "stayed");
+    },
+    [jumpToWorkspaceMessage],
   );
   useEffect(() => {
     if (activeWsId) {
@@ -1002,7 +1010,7 @@ export function App() {
             onDeleteProject={askDeleteProject}
             onToggleGroup={toggleGroup}
             onSearch={searchServer}
-            onJump={jumpToMessage}
+            onJump={jumpFromSearch}
             onCreate={onCreateWorkspace}
             onCreateProject={onCreateProject}
             onCreateIn={onCreateWorkspace}
@@ -1216,7 +1224,13 @@ export function App() {
                                       hasReply={repliedInputIds.has(msg.id)}
                                       onStartingRow={onStartingRow}
                                       onQuote={handleQuote}
+                                      workspaceId={activeWs.id}
                                       onJumpToMessage={jumpToMessageInActiveWs}
+                                      onJumpToWorkspaceMessage={
+                                        workspaceIds.has(msg.forwardRef?.workspaceId ?? "")
+                                          ? jumpToWorkspaceMessage
+                                          : undefined
+                                      }
                                       onCancelSubagent={onCancelSubagent}
                                       onCancelQueued={onCancelQueued}
                                       composerHasDraft={composerHasDraft}

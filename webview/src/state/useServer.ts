@@ -140,6 +140,7 @@ export interface MessageImage {
 
 export interface ForwardRef {
   messageId: string;
+  workspaceId?: string;
   fromAgent: string;
   fromAvatar: string;
   preview: string;

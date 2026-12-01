@@ -610,6 +610,28 @@ describe("search jumps against the server's paging", () => {
   });
 });
 
+it.each(["live", "snapshot", "missing", "gone"])("jumps from a sent quote (%s)", async (mode) => {
+  const ref = { workspaceId: "w2", messageId: "m", fromAgent: "B", fromAvatar: "B", preview: "x" };
+  const sent = message("s", { kind: "user", agentId: null, timestamp: 2, forwardRef: ref });
+  const row = message("m", { content: "x" });
+  const known = mode !== "missing";
+  const found = known && mode !== "gone";
+  const sock = boot(mode === "live" ? [row] : [row, sent], { others: known ? ["w2"] : [] });
+  if (mode === "live") sock.receive(newMessageFrame("w1", sent));
+  const card = document.querySelector("#msg-s .forward-ref")!;
+  expect(card.tagName).toBe(known ? "BUTTON" : "DIV");
+  using record = vi.spyOn(telemetry, "recordTelemetry");
+  fireEvent.click(card);
+  expect(sock.frames("load_messages").at(-1)?.workspaceId).toBe(known ? "w2" : "w1");
+  await flushEffects(() => {
+    if (known) sock.receive(messagePage("w2", found ? [row] : []));
+  });
+  expect(record.mock.calls).toEqual(known ? [["chat.quote_jump"]] : []);
+  expect(!!document.querySelector("#msg-m.message-highlight")).toBe(found);
+  if (mode === "gone")
+    expect(screen.getByText("That message is no longer in the history.")).toBeTruthy();
+});
+
 const attention = (workspaceId: string, unread = 1, lastResult = "done") => ({
   type: "workspace_attention",
   workspaceId,

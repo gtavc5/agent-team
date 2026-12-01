@@ -12,6 +12,7 @@ import {
   type AgentRuntimeInfo,
   type Message,
   type MessageQuote,
+  type QuoteSource,
   type ProjectLink,
   type WorkspaceInfo,
 } from "../workspace/workspace";
@@ -1175,8 +1176,21 @@ export class Server {
     const workspace = this.workspaces.get(workspaceId);
     if (!workspace) throw new Error("Workspace not found");
     if (!this.unarchiveWorkspace(workspace)) throw new Error("Workspace could not be loaded");
-    await workspace.sendMessage(content, target, images, quote, onAccepted);
+    const quoteSource =
+      quote?.workspaceId && quote.workspaceId !== workspaceId ? this.quoteSource(quote) : undefined;
+    await workspace.sendMessage(content, target, images, quote, onAccepted, quoteSource);
     this.residency.schedule(workspaceId);
+  }
+
+  private quoteSource(quote: MessageQuote): QuoteSource | undefined {
+    const source = quote.workspaceId && this.workspaces.get(quote.workspaceId);
+    if (!source) return;
+    return {
+      sessionName: source.name,
+      projectName: source.projectLink && this.projects.get(source.projectLink.projectId)?.name,
+      cwd: source.cwd,
+      agent: quote.agentId ? source.agents.get(quote.agentId)?.info : undefined,
+    };
   }
 
   private async forwardMessage(

@@ -64,6 +64,7 @@ export interface MessageImage {
 
 export interface ForwardRef {
   messageId: string;
+  workspaceId?: string;
   fromAgent: string;
   fromAvatar: string;
   preview: string;
@@ -75,6 +76,13 @@ export interface MessageQuote {
   content: string;
   workspaceId?: string;
   from?: MessageOrigin;
+}
+
+export interface QuoteSource {
+  sessionName: string;
+  projectName?: string;
+  cwd: string;
+  agent?: Pick<AgentInfo, "name" | "avatar">;
 }
 
 export interface Message {
@@ -134,6 +142,17 @@ function makeForwardRef(
     fromAvatar: author.avatar,
     preview: content.slice(0, 120) + (content.length > 120 ? "..." : ""),
   };
+}
+
+// Metadata belongs on one prompt line; the quoted content is kept verbatim.
+function quoteLabel(label: string): string {
+  return label.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ");
+}
+
+function quoteProvenance(workspaceId: string, source?: QuoteSource): string {
+  if (!source) return `another session (${quoteLabel(workspaceId)})`;
+  const project = source.projectName ? `project: ${quoteLabel(source.projectName)}, ` : "";
+  return `another session ${JSON.stringify(quoteLabel(source.sessionName))} (${project}cwd: ${quoteLabel(source.cwd)})`;
 }
 
 export interface AgentInfo {
@@ -1595,6 +1614,7 @@ export class Workspace {
     images?: Array<{ name: string; url: string; path: string }>,
     quote?: MessageQuote,
     onAccepted?: () => void,
+    quoteSource?: QuoteSource,
   ): Promise<void> {
     this.dispatcher.assertWritable();
     let resolvedTarget = target;
@@ -1634,14 +1654,23 @@ export class Workspace {
     let prompt = cleanContent;
     let forwardRef: ForwardRef | undefined;
     if (quote) {
-      const author = this.authorOf(
-        this.messages.find((m) => m.id === quote.messageId) ?? {
-          agentId: quote.agentId,
-          from: quote.from,
-        },
-      );
-      forwardRef = makeForwardRef(quote.messageId, author, quote.content);
-      prompt = `[Quoted from ${forwardRef.fromAgent}]:\n${quote.content}\n\n${prompt}`;
+      const sourceId = quote.workspaceId;
+      let provenance: string;
+      if (sourceId && sourceId !== this.id) {
+        const author =
+          quoteSource?.agent ??
+          this.quoteAuthorFallback(quote, quoteSource?.sessionName || "Another session");
+        forwardRef = {
+          ...makeForwardRef(quote.messageId, author, quote.content),
+          workspaceId: sourceId,
+        };
+        provenance = quoteProvenance(sourceId, quoteSource);
+      } else {
+        const author = this.authorOf(this.findMessage(quote.messageId) ?? quote);
+        forwardRef = makeForwardRef(quote.messageId, author, quote.content);
+        provenance = author.name;
+      }
+      prompt = `[Quoted from ${provenance}]:\n${quote.content}\n\n${prompt}`;
     }
     const pi = agent.session.getState().config.backend === "pi";
     const attachmentIds = pi ? images?.map((img) => path.basename(img.url)) : undefined;
@@ -1695,8 +1724,15 @@ export class Workspace {
   // Who wrote a message, for quotes and forwards.
   private authorOf(msg: Pick<Message, "agentId" | "from">): { name: string; avatar: string } {
     const agent = msg.agentId ? this.agents.get(msg.agentId) : undefined;
-    if (agent) return { name: agent.info.name, avatar: agent.info.avatar };
+    return agent?.info ?? this.quoteAuthorFallback(msg);
+  }
+
+  private quoteAuthorFallback(
+    msg: Pick<Message, "agentId" | "from">,
+    sourceSession?: string,
+  ): { name: string; avatar: string } {
     if (msg.from) return { name: originLabel(msg.from), avatar: "◆" };
+    if (sourceSession && msg.agentId !== null) return { name: sourceSession, avatar: "◆" };
     return { name: "User", avatar: "👤" };
   }
 
