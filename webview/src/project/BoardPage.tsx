@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { telemetryTarget } from "../telemetryEvents";
+import { recordTelemetry } from "../telemetry";
 import type {
   IssueModule,
   IssueModules,
@@ -137,7 +137,15 @@ export const BoardPage = memo(function BoardPage({
   // Where the open file was opened from: closing it goes back there.
   const [fileFrom, setFileFrom] = useState<"objectives" | "issues" | null>(null);
   const modeRef = useRef(mode);
-  modeRef.current = mode;
+  const activate = useCallback((next: typeof mode) => {
+    if (modeRef.current === next) return;
+    modeRef.current = next;
+    recordTelemetry(
+      next === "objectives" ? "panel.board" : next === "issues" ? "panel.issues" : "panel.notes",
+      "activate",
+    );
+    setMode(next);
+  }, []);
   // Bumped by every file opened and every step elsewhere: an answer from
   // VS Code that comes after the user moved on is dropped.
   const opening = useRef(0);
@@ -200,7 +208,7 @@ export const BoardPage = memo(function BoardPage({
           pattern,
           open: (id) => {
             const e = entries.find((x) => x.issue.id === id);
-            setMode("issues");
+            activate("issues");
             setSelectedIssue(id);
             // One the filter hides is shown with the defaults and its state.
             if (e && !issueMatches(e, issueFilterRef.current)) {
@@ -212,10 +220,10 @@ export const BoardPage = memo(function BoardPage({
           },
         }
       : null;
-  }, [entries]);
+  }, [entries, activate]);
   const openObjective = (id: string) => {
     const o = objectives.find((x) => x.id === id);
-    setMode("objectives");
+    activate("objectives");
     setSelected(id);
     // One the filter hides is shown: its archive or its status, all areas.
     if (o && !matches(o, filter)) {
@@ -232,21 +240,24 @@ export const BoardPage = memo(function BoardPage({
   // A file the board names: in VS Code when the panel is open in VS Code's
   // own browser, else (or when VS Code is not there) in the notes view.
   const editor = useMemo(() => inVSCode(), []);
-  const showFile = useCallback((ref: string, notice?: string) => {
-    const from = modeRef.current;
-    if (from !== "notes") {
-      setFileFrom(from);
-      returnScroll.current = pageRef.current?.querySelector(".bp-detail")?.scrollTop ?? null;
-    }
-    setMode("notes");
-    setNoteFile({ ...splitFileRef(ref), ...(notice && { notice }) });
-  }, []);
+  const showFile = useCallback(
+    (ref: string, notice?: string) => {
+      const from = modeRef.current;
+      if (from !== "notes") {
+        setFileFrom(from);
+        returnScroll.current = pageRef.current?.querySelector(".bp-detail")?.scrollTop ?? null;
+      }
+      activate("notes");
+      setNoteFile({ ...splitFileRef(ref), ...(notice && { notice }) });
+    },
+    [activate],
+  );
   const openRef = useCallback(
     (ref: string) => {
       const n = ++opening.current;
       if (!editor) return showFile(ref);
       void openInEditor(project.id, splitFileRef(ref)).then((why) => {
-        if (why === null || n !== opening.current) return;
+        if (why === null || !pageRef.current || n !== opening.current) return;
         showFile(ref, why && `${why}: the file is shown here instead.`);
       });
     },
@@ -254,7 +265,7 @@ export const BoardPage = memo(function BoardPage({
   );
   const closeFile = () => {
     setNoteFile(null);
-    if (fileFrom) setMode(fileFrom);
+    if (fileFrom) activate(fileFrom);
     else returnScroll.current = null;
     setFileFrom(null);
   };
@@ -267,7 +278,7 @@ export const BoardPage = memo(function BoardPage({
   const choose = (m: typeof mode) => {
     setFileFrom(null);
     returnScroll.current = null;
-    setMode(m);
+    activate(m);
   };
   const resolveFile = useCallback((path: string) => setNoteFile((f) => f && { ...f, path }), []);
   const sealed = project.status === "sealed";
@@ -404,17 +415,12 @@ export const BoardPage = memo(function BoardPage({
             </span>
           )}
           <div className="bp-views bp-modes" role="group" aria-label="Show">
-            <button
-              aria-pressed={mode === "objectives"}
-              {...telemetryTarget(mode !== "objectives" ? "panel.board" : undefined)}
-              onClick={() => choose("objectives")}
-            >
+            <button aria-pressed={mode === "objectives"} onClick={() => choose("objectives")}>
               Objectives
             </button>
             <button
               className="bp-mode-secondary"
               aria-pressed={showIssues}
-              {...telemetryTarget(!showIssues ? "panel.issues" : undefined)}
               onClick={() => choose("issues")}
             >
               Issues{openIssues > 0 && <span className="bp-count">{openIssues}</span>}
@@ -422,7 +428,6 @@ export const BoardPage = memo(function BoardPage({
             <button
               className="bp-mode-secondary"
               aria-pressed={showNotes}
-              {...telemetryTarget(!showNotes ? "panel.notes" : undefined)}
               onClick={() => choose("notes")}
             >
               Notes

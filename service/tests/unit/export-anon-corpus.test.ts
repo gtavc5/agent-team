@@ -150,6 +150,37 @@ it("reads cache and SQLite rows without rewriting them and validates the committ
     expect(readFileSync(outputFile, "utf8")).toBe(`${JSON.stringify(journey)}\n`);
     expect(readFileSync(metadataFile, "utf8")).toBe(metadata);
     expect(() => exportCorpus(base, [0], [[0, 9]])).toThrow("Selected message missing");
+
+    const insert = telemetry.prepare("INSERT INTO ui_events VALUES (?, ?, ?, 'wide', ?, ?)");
+    const put = (id: number, ts: number, tab: string, action: string, outcome = "trigger") =>
+      insert.run(id, ts, tab, action, outcome);
+    put(10, 100_000, "motif-secret", "workspace.sidebar_switch");
+    put(11, 100_000, "motif-secret", "panel.board", "open");
+    put(12, 100_000, "motif-secret", "panel.board", "activate");
+    put(13, 160_000, "motif-secret", "chat.send_quote_cross");
+    put(14, 160_027, "same-end-secret", "workspace.switch");
+    put(15, 160_027, "same-end-secret", "chat.send");
+    // An equally recent end in the motif tab wins by id. The next 32 raw
+    // rows age both anchors out despite being largely unprojectable.
+    for (let n = 0; n < 60; n++) {
+      put(16 + n, 160_000 + n, "motif-secret", n === 0 ? "panel.board" : "stats.turn_toggle");
+    }
+    put(100, 1_000_000, "motif-secret", "chat.send");
+    const slice = JSON.parse(exportCorpus(base, [0])) as AnonCorpus;
+    expect(slice.telemetry).toHaveLength(32);
+    expect(JSON.stringify(slice)).not.toContain("secret");
+    expect(projectJourney(slice)).toEqual({
+      actions: ["workspace.switch", "panel.board", "chat.send_quote_cross"],
+      history: [[]],
+    });
+    telemetry.exec(
+      "DELETE FROM ui_events WHERE action IN ('chat.send_quote_cross', 'chat.send') AND id != 100",
+    );
+    expect(() => exportCorpus(base, [0])).toThrow("No contiguous telemetry window");
+    const unavailable = join(base, "unavailable.jsonl");
+    expect(() =>
+      execFileSync(process.execPath, [cli, "--journey", base, unavailable, "0"], { stdio: "pipe" }),
+    ).toThrow(/No contiguous telemetry window/);
   } finally {
     rmSync(base, { recursive: true, force: true });
   }

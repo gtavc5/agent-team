@@ -7,9 +7,6 @@ const clickActions = [
   "panel.diff",
   "panel.agents",
   "panel.stats",
-  "panel.board",
-  "panel.notes",
-  "panel.issues",
   "panel.close",
   "chat.jump_latest",
   "chat.quote",
@@ -24,8 +21,7 @@ const clickActions = [
   "stats.step_toggle",
   "stats.load_more",
 ] as const satisfies readonly TelemetryAction[];
-const focusActions = ["sidebar.search"] as const satisfies readonly TelemetryAction[];
-type DelegatedAction = (typeof clickActions)[number] | (typeof focusActions)[number];
+type DelegatedAction = (typeof clickActions)[number];
 
 export function telemetryTarget(action: DelegatedAction | undefined) {
   return { "data-telemetry": action };
@@ -35,10 +31,9 @@ export function telemetryTarget(action: DelegatedAction | undefined) {
 // header, for example, is not a click on the header's toggle.
 export function recordTelemetryEvent(event: SyntheticEvent<HTMLElement>): void {
   const { target, currentTarget, type } = event;
-  const actions = type === "click" ? clickActions : type === "focus" ? focusActions : null;
-  if (!actions || !(target instanceof Element)) return;
+  if (type !== "click" || !(target instanceof Element)) return;
   const control = target.closest("[data-telemetry], button, a, input, select, textarea");
   if (!control || !currentTarget.contains(control) || control.matches(":disabled")) return;
-  const action = actions.find((value) => value === control.getAttribute("data-telemetry"));
+  const action = clickActions.find((value) => value === control.getAttribute("data-telemetry"));
   if (action) recordTelemetry(action);
 }

@@ -29,7 +29,7 @@ export function sidebarProps(
     onSelect: action(),
     onDelete: action(),
     onToggleGroup: action(),
-    onSearch: action(),
+    onSearch: () => true,
     onJump: action(),
     onCreate: action(),
     onCreateIn: action(),

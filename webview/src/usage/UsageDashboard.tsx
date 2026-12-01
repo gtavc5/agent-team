@@ -7,6 +7,7 @@ import {
   usageUnits,
 } from "../../../shared/usage";
 import { DialogFrame } from "../workspace/DialogFrame";
+import { recordTelemetry } from "../telemetry";
 import { Icon } from "../panels/Icon";
 import {
   count,
@@ -233,6 +234,11 @@ export function UsageDashboard({
   const recordsTab = useRef<HTMLButtonElement>(null);
   const [mode, setMode] = useState<TrendMode>("types");
   const [view, setView] = useState<View>("overview");
+  const chooseView = (next: View) => {
+    if (view === next) return;
+    if (next === "journey") recordTelemetry("usage.records");
+    setView(next);
+  };
   const [range, setRange] = useState<Range>("30d");
   const [unit, setUnit] = useState<ReportingUnit>(defaultUnit);
   const [availableUnits, setAvailableUnits] = useState<ReportingUnit[]>([]);
@@ -450,7 +456,7 @@ export function UsageDashboard({
               aria-pressed={view === value}
               onClick={() => {
                 if (view !== value) {
-                  setView(value);
+                  chooseView(value);
                   setDrilldown(null);
                   const pinned =
                     request.until ?? (current?.status === "ready" ? data?.until : undefined);
@@ -670,7 +676,7 @@ export function UsageDashboard({
               if (body.current) body.current.scrollTop = 0;
               recordsTab.current?.focus({ preventScroll: true });
               setDrilldown({ id: workspaceId, name: workspaceName || workspaceId });
-              setView("journey");
+              chooseView("journey");
               navigate(1, data.until);
             }}
           />

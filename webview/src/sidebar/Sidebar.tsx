@@ -1,4 +1,5 @@
 import { telemetryTarget } from "../telemetryEvents";
+import { recordTelemetry } from "../telemetry";
 import type { QuotaState } from "../../../shared/quota";
 import { memo, useState, useEffect, useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
 import type { Workspace, Project, SystemStatus, SearchHit } from "../state/useServer";
@@ -141,7 +142,7 @@ export interface SidebarProps {
   // The × on a project's lead deletes the project (after confirming).
   onDeleteProject?: (projectId: string) => void;
   onToggleGroup: (key: string, expanded: boolean) => void;
-  onSearch: (q: string) => void;
+  onSearch: (q: string) => boolean;
   onJump: (wsId: string, msgId: string) => void;
   onCreate: () => void;
   onCreateProject?: () => void;
@@ -167,11 +168,19 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
   const [searchQuery, setSearchQuery] = useState("");
   const [searchComposing, setSearchComposing] = useState(false);
   const trimmedSearch = searchQuery.trim();
+  const searchStarted = useRef(false);
   const { connected, connectionEpoch, onSearch } = p;
   // Defer server search until IME composition settles so preedit letters do not stall the worker.
   useEffect(() => {
-    if (!trimmedSearch || searchComposing || !connected) return;
-    const t = setTimeout(() => onSearch(trimmedSearch), 80);
+    if (searchComposing) return;
+    if (!trimmedSearch) searchStarted.current = false;
+    if (!trimmedSearch || !connected) return;
+    const t = setTimeout(() => {
+      if (onSearch(trimmedSearch) && !searchStarted.current) {
+        searchStarted.current = true;
+        recordTelemetry("search.start");
+      }
+    }, 80);
     return () => clearTimeout(t);
   }, [trimmedSearch, searchComposing, connected, connectionEpoch, onSearch]);
   const searchHits = p.searchResults.query === trimmedSearch ? p.searchResults.hits : null;
@@ -549,7 +558,11 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
         systemStatus={p.systemStatus}
         onCreate={p.onCreate}
         onCreateProject={p.onCreateProject}
-        onUsage={() => setShowUsage(true)}
+        onUsage={() => {
+          if (showUsage) return;
+          recordTelemetry("usage.open", "open");
+          setShowUsage(true);
+        }}
         onReplayDemo={p.onReplayDemo}
         onDebugSnapshot={p.onDebugSnapshot}
       >
@@ -557,7 +570,6 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           <input
             type="text"
             value={searchQuery}
-            {...telemetryTarget("sidebar.search")}
             onChange={(e) => setSearchQuery(e.target.value)}
             onCompositionStart={() => setSearchComposing(true)}
             onCompositionEnd={(e) => {

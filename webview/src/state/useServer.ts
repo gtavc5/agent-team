@@ -510,8 +510,6 @@ type CancelQueuedWaiter = {
 
 function wsTelemetryAction(data: { type: string; force?: unknown }): TelemetryAction | undefined {
   switch (data.type) {
-    case "send_message":
-      return "chat.send";
     case "interrupt":
     case "abort":
     case "cancel_subagent":
@@ -1605,8 +1603,18 @@ export function useServer() {
       ): Promise<SendOutcome> => {
         if (probeRef.current) await new Promise<void>((r) => probeWaitersRef.current.push(r));
         const data = { type: "send_message", workspaceId: wsId, content, target, images, quote };
+        if (source === "composer") {
+          const origin = quote?.workspaceId;
+          recordTelemetry(
+            !origin
+              ? "chat.send"
+              : origin === wsId
+                ? "chat.send_quote_same"
+                : "chat.send_quote_cross",
+          );
+        }
         const outcome = !sendReceiptRef.current
-          ? send(data, source === "composer")
+          ? send(data)
             ? "unknown"
             : "not_sent"
           : await new Promise<SendOutcome>((resolve) => {
@@ -1618,7 +1626,7 @@ export function useServer() {
                 resolve(result);
               };
               sendWaitersRef.current.set(requestId, finish);
-              if (!send({ ...data, requestId }, source === "composer")) finish("not_sent");
+              if (!send({ ...data, requestId })) finish("not_sent");
             });
         if (outcome === "unknown")
           setLastError("Delivery is unconfirmed. Check the conversation before sending again.");

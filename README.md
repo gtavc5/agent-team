@@ -238,19 +238,22 @@ to YAAT maintainers or third parties; v1 has no external upload or sharing featu
 Events contain a timestamp, an ephemeral random token per page load, a narrow or
 wide layout flag, and a fixed action and outcome. They never contain chat text,
 prompts, search terms, file paths, or user, project, workspace or session IDs.
-Actions cover panel navigation, workspace switches and archive/restore, sidebar
-search focus and archive toggles, manual quota refresh, add dialogs, and explicit
-open/confirm/cancel for clearing context, removing an agent, or deleting a session.
-Chat actions include Jump to latest, trace toggles, and file preview, send, and
-stop requests. A trace toggle and an explicit detail request are distinct actions;
+Actions cover panel and usage navigation, workspace switches and archive/restore,
+search starts and result picks, draft handoffs from files and the Board, and manual
+quota refresh. Add dialogs and confirmations record open, confirm, and cancel.
+Current clients do not record search focus; the server still accepts the legacy
+`sidebar.search` action. Chat actions include quote picks, composer send attempts
+(with same- or cross-session quote scope when known), Jump to latest, file previews,
+and stop requests. A trace toggle and an explicit detail request are distinct actions;
 automatic synchronization and trace refreshes are excluded. Request events do not
 imply successful reads, delivery, or stops.
 
 Inspect the local JSON at `/api/telemetry/summary?days=30` (uses the panel's
-existing login). It includes counts by layout, action and outcome, common
-consecutive transitions with gap buckets, and up to 10 recent action segments
-(`recentChains`), split when consecutive actions in a tab are more than 60 seconds
-apart. Turning telemetry off stops collection and closes the database, but does not erase
+existing login). It includes counts by layout, action and outcome, up to 30
+consecutive transitions with gap buckets, up to 15 contiguous action/outcome
+triples pooled across layouts, and up to 10 recent action segments (`recentChains`).
+Sequences stay within a tab and break when consecutive actions are more than 60
+seconds apart. Turning telemetry off stops collection and closes the database, but does not erase
 existing files. Retention pruning runs while telemetry is enabled.
 
 ### Environment

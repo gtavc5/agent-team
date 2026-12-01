@@ -155,7 +155,6 @@ export function useWorkspacePanels({
             icon: "board" as const,
             page: true,
             active: boardProjectId === activeProject.id,
-            telemetry: "panel.board" as const,
             onClick: () => openBoard(activeProject.id),
           },
         ]

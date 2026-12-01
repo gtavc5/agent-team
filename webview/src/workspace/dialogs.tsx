@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect, useMemo, useId } from "react";
-import type { TelemetryConfirmation } from "../../../shared/telemetry";
+import type { TelemetryAction, TelemetryConfirmation } from "../../../shared/telemetry";
 import { recordTelemetry } from "../telemetry";
 import { EffortSelect, effortOf } from "./EffortSelect";
 import type { AgentPreset, CodexAuthState, ModelOption, HostInfo } from "../state/useServer";
@@ -66,6 +66,16 @@ export function ConfirmDialog({
       </div>
     </DialogFrame>
   );
+}
+
+function cancelAddDialog(
+  action: Extract<TelemetryAction, `dialog.add_${string}`>,
+  close: () => void,
+) {
+  return () => {
+    recordTelemetry(action, "cancel");
+    close();
+  };
 }
 
 function FormActions({
@@ -160,15 +170,17 @@ export function AddAgentDialog({
 
   const preset = presets[selectedPreset];
   const finalName = customName || preset?.name || "Agent";
+  const cancel = cancelAddDialog("dialog.add_agent", onClose);
 
   return (
     <DialogFrame
       title="Add Agent"
-      onClose={onClose}
+      onClose={cancel}
       suspended={suspended}
       onSubmit={(event) => {
         event.preventDefault();
         if (!model) return;
+        recordTelemetry("dialog.add_agent", "confirm");
         onAdd(
           finalName,
           model,
@@ -286,7 +298,7 @@ export function AddAgentDialog({
         </label>
       )}
 
-      <FormActions label="Add" disabled={!model} onClose={onClose} />
+      <FormActions label="Add" disabled={!model} onClose={cancel} />
     </DialogFrame>
   );
 }
@@ -425,18 +437,20 @@ export function CreateProjectDialog({
     label: "Repository path",
     placeholder: withoutGit ? "No repository" : "/path/to/repository",
   });
+  const cancel = cancelAddDialog("dialog.add_project", onClose);
   const onEscape = () => {
-    if (!dismiss()) onClose();
+    if (!dismiss()) cancel();
   };
   const canSubmit = name.trim().length > 0 && (withoutGit || root.trim().length > 0);
   return (
     <DialogFrame
       title="New Project"
-      onClose={onClose}
+      onClose={cancel}
       onEscape={onEscape}
       onSubmit={(e) => {
         e.preventDefault();
         if (!canSubmit) return;
+        recordTelemetry("dialog.add_project", "confirm");
         onCreate(name.trim(), withoutGit ? null : root.trim());
         onClose();
       }}
@@ -462,7 +476,7 @@ export function CreateProjectDialog({
       <p className="dialog-help">
         A project without Git still has objectives, issues, notes and a lead session.
       </p>
-      <FormActions label="Create project" disabled={!canSubmit} onClose={onClose} />
+      <FormActions label="Create project" disabled={!canSubmit} onClose={cancel} />
     </DialogFrame>
   );
 }
@@ -657,8 +671,9 @@ export function CreateWorkspaceDialog({
     label: "Directory path",
     placeholder: "~/workspace/...",
   });
+  const cancel = cancelAddDialog("dialog.add_session", onClose);
   const onEscape = () => {
-    if (!dismiss()) onClose();
+    if (!dismiss()) cancel();
   };
 
   const canSubmit = dirPath.trim().length > 0;
@@ -674,12 +689,13 @@ export function CreateWorkspaceDialog({
     if (!canSubmit) return;
     const finalName = (name.trim() || defaultName || "session").trim();
     const project = newProject ? projectName.trim() : "";
+    recordTelemetry("dialog.add_session", "confirm");
     onCreate(finalName, dirPath.trim(), hostId || undefined, project || undefined);
     onClose();
   };
 
   return (
-    <DialogFrame title="New Session" onClose={onClose} onEscape={onEscape} onSubmit={handleSubmit}>
+    <DialogFrame title="New Session" onClose={cancel} onEscape={onEscape} onSubmit={handleSubmit}>
       <label className="dialog-field">
         <span>Name</span>
         <input
@@ -712,7 +728,7 @@ export function CreateWorkspaceDialog({
           </select>
         </label>
       )}
-      <FormActions label="Create session" disabled={!canSubmit} onClose={onClose} />
+      <FormActions label="Create session" disabled={!canSubmit} onClose={cancel} />
     </DialogFrame>
   );
 }

@@ -15,15 +15,17 @@ const other = workspace("w2", { name: "Other", agents: [beta] });
 const original = message("original", { agentId: alpha.id, content: "The original answer" });
 const alternate = message("alternate", { agentId: alpha.id, content: "A different answer" });
 const otherReply = message("other-reply", { agentId: beta.id, content: "Answer from Beta" });
-const quote = (reply: Message, agent: typeof alpha, workspaceId: string) => ({
-  forwardRef: {
-    messageId: reply.id,
-    fromAgent: agent.name,
-    fromAvatar: agent.avatar,
-    preview: reply.content,
+const legacyQuote = { messageId: original.id, agentId: alpha.id, content: original.content };
+const quotePayloads = {
+  same: { ...legacyQuote, workspaceId: session.id },
+  unknown: legacyQuote,
+  cross: {
+    messageId: otherReply.id,
+    agentId: beta.id,
+    content: otherReply.content,
+    workspaceId: other.id,
   },
-  quote: { messageId: reply.id, agentId: agent.id, content: reply.content, workspaceId },
-});
+};
 const queued = message("queued", {
   kind: "user",
   agentId: null,
@@ -32,7 +34,13 @@ const queued = message("queued", {
   queuedFor: "a1",
   timestamp: 2,
   images: [{ name: "diagram.png", url: "uploads/diagram.png" }],
-  ...quote(original, alpha, session.id),
+  quote: quotePayloads.same,
+  forwardRef: {
+    messageId: original.id,
+    fromAgent: alpha.name,
+    fromAvatar: alpha.avatar,
+    preview: original.content,
+  },
 });
 
 const composer = () => document.querySelector<HTMLTextAreaElement>("textarea.chat-input")!;
@@ -64,15 +72,9 @@ function expectDraft(value: string, restored = false, preview?: string) {
   expect(quotePreview()).toBe(preview ?? (restored ? original.content : undefined));
 }
 
-const dispatchQueued = (sock: FakeSocket) =>
-  receive(
-    sock,
-    messageDoneFrame(session.id, queued.id, {
-      status: "dispatching",
-      content: queued.content,
-      queuedFor: null,
-    }),
-  );
+const queuedUpdate = (patch: Parameters<typeof messageDoneFrame>[2]) =>
+  messageDoneFrame(session.id, queued.id, { content: queued.content, queuedFor: null, ...patch });
+const dispatchQueued = (sock: FakeSocket) => receive(sock, queuedUpdate({ status: "dispatching" }));
 
 function boot(
   messages: Message[] = [original, queued],
@@ -132,7 +134,11 @@ describe("picked quote", () => {
       typeDraft("Destination draft");
       if (outcome === "not_sent") sock.close();
       await pressEnter();
-      expect(record.mock.calls).toEqual([["chat.quote"], ["workspace.switch"], ["chat.send"]]);
+      expect(record.mock.calls.flat()).toEqual([
+        "chat.quote",
+        "workspace.sidebar_switch",
+        "chat.send_quote_cross",
+      ]);
       if (outcome === "not_sent") expect(sock.frames("send_message")).toEqual([]);
       else {
         expect(lastSend(sock)).toMatchObject({
@@ -166,9 +172,11 @@ describe("picked quote", () => {
     ["other quote", otherReply, ""],
   ] as const)("preserves a %s edit on a late receipt", async (edit, selected, remaining) => {
     const { sock } = boot([original, alternate], across);
+    using record = vi.spyOn(telemetry, "recordTelemetry");
     pickQuote(original);
     typeDraft("Sent text");
     await pressEnter();
+    expect(record.mock.calls).toEqual([["chat.quote"], ["chat.send_quote_same"]]);
     if (edit === "other quote") {
       open(other);
       receive(sock, messagePage(other.id, [otherReply]));
@@ -182,27 +190,44 @@ describe("picked quote", () => {
 });
 
 describe("queued message draft restore", () => {
-  it("restores text, mention, quote and uploaded images only after removal is confirmed", async () => {
-    const { sock } = boot();
-    remove();
-    expectCancels(sock, 1);
-    expectDraft("");
-
-    await answerCancel(sock, true);
-    expectDraft(queued.content, true);
-    expect(document.activeElement).toBe(composer());
-    const image = document.querySelector<HTMLImageElement>(".image-preview-item img")!;
-    expect(image.getAttribute("src")).toBe("uploads/diagram.png");
-    expect(image.alt).toBe("diagram.png");
-
-    await pressEnter();
-    expect(lastSend(sock)).toMatchObject({
-      workspaceId: session.id,
-      content: queued.content,
-      images: queued.images,
-      quote: queued.quote,
-    });
-  });
+  it.each(["same", "cross", "unknown"] as const)(
+    "restores a queued quote with %s origin",
+    async (scope) => {
+      const target = agent("target", { isDefault: false });
+      const payload = quotePayloads[scope];
+      const restored = { ...queued, quote: payload, content: "follow up", queuedFor: target.id };
+      const workspaces = [{ ...session, agents: [alpha, target] }, other];
+      const { sock } = boot([original, restored], { workspaces });
+      using record = vi.spyOn(telemetry, "recordTelemetry");
+      remove();
+      expectCancels(sock, 1);
+      expectDraft("");
+      await answerCancel(sock, true, restored);
+      expectDraft(restored.content, true, payload.content);
+      expect(document.activeElement).toBe(composer());
+      const image = document.querySelector<HTMLImageElement>(".image-preview-item img")!;
+      expect(image.getAttribute("src")).toBe("uploads/diagram.png");
+      expect(image.alt).toBe("diagram.png");
+      expect(document.querySelector(".quote-bar-content")?.tagName).toBe(
+        scope === "cross" ? "DIV" : "BUTTON",
+      );
+      expect(document.querySelector(".quote-bar-agent")?.textContent).toContain(
+        scope === "cross" ? beta.name : alpha.name,
+      );
+      await pressEnter();
+      expect(lastSend(sock)).toMatchObject({
+        workspaceId: session.id,
+        content: restored.content,
+        images: restored.images,
+        target: target.id,
+        quote: payload,
+      });
+      expect(record.mock.calls.flat()).toEqual([
+        "chat.cancel_queued",
+        scope === "unknown" ? "chat.send" : `chat.send_quote_${scope}`,
+      ]);
+    },
+  );
 
   it.each(["Keep button", "Escape from badge", "Escape from document"])(
     "closes the conflict without losing the queue, draft or focus (%s)",
@@ -270,9 +295,7 @@ describe("queued message draft restore", () => {
         else typeDraft("New draft");
         receiveCancel(sock, true);
       });
-      expect(composer().value).toBe(pick ? "" : "New draft");
-      expect(quotePreview()).toBe(pick ? alternate.content : undefined);
-      expect(document.querySelector(".image-preview-item")).toBeNull();
+      expectDraft(pick ? "" : "New draft", false, pick ? alternate.content : undefined);
       expect(document.querySelector(".info-toast")?.textContent).toContain("Newer draft kept");
       if (pick) typeDraft("New draft");
       await pressEnter();
@@ -352,53 +375,24 @@ describe("queued message draft restore", () => {
     }
   });
 
-  it("restores an explicit target and the quote's source workspace", async () => {
-    const target = agent("target", { isDefault: false });
-    const targeted = {
-      ...queued,
-      ...quote(otherReply, beta, other.id),
-      content: "follow up",
-      queuedFor: target.id,
-    };
-    const { sock } = boot([targeted], {
-      workspaces: [{ ...session, agents: [alpha, target] }, other],
-    });
-    remove();
-    await answerCancel(sock, true, targeted);
-
-    expect(document.querySelector(".quote-bar-agent")?.textContent).toContain(beta.name);
-    expect(document.querySelector(".quote-bar-content")?.tagName).toBe("DIV");
-    await pressEnter();
-    expect(lastSend(sock)).toMatchObject({
-      content: "follow up",
-      target: target.id,
-      quote: targeted.quote,
-    });
-  });
-
-  it.each(["timeout", "disconnect"] as const)(
-    "restores after authoritative removal even if the reply is lost by %s",
+  it.each(["timeout", "disconnect", "unconfirmed"])(
+    "keeps the correct draft after %s",
     async (loss) => {
       const { sock } = boot();
+      const removed = loss !== "unconfirmed";
+      if (!removed) typeDraft();
       remove();
-      receive(sock, removeFrame(queued));
+      if (removed) receive(sock, removeFrame(queued));
+      else confirm();
       if (loss === "disconnect") await flushEffects(() => sock.drop());
       else await waitForCancelTimeout();
-      expectDraft(queued.content, true);
+      expectDraft(removed ? queued.content : "current draft", removed);
+      if (!removed)
+        expect(document.querySelector(".error-toast")?.textContent).toContain(
+          "Queue cancellation is unconfirmed",
+        );
     },
   );
-
-  it("reports an unconfirmed cancellation without a removal and keeps the draft", async () => {
-    boot();
-    typeDraft();
-    remove();
-    confirm();
-    await waitForCancelTimeout();
-    expect(composer().value).toBe("current draft");
-    expect(document.querySelector(".error-toast")?.textContent).toContain(
-      "Queue cancellation is unconfirmed",
-    );
-  });
 
   it.each(["delivery", "forward"])(
     "cancels a project %s without restoring it as a draft",
@@ -421,15 +415,7 @@ describe("queued message draft restore", () => {
   it("clears a queued quote when the terminal patch arrives", () => {
     const { result, sock } = mountServerHook(initFrame([session]));
     receive(sock, messagePage(session.id, [queued]));
-    receive(
-      sock,
-      messageDoneFrame(session.id, queued.id, {
-        status: "done",
-        content: queued.content,
-        queuedFor: null,
-        quote: null,
-      }),
-    );
+    receive(sock, queuedUpdate({ status: "done", quote: null }));
     expect(result.current.workspaces[0].messages[0].quote).toBeUndefined();
   });
 });

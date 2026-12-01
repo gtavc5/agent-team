@@ -92,6 +92,80 @@ it.each([true, false])(
   60_000,
 );
 
+it("records portal form decisions and ignores passive dismissal on page exit", async () => {
+  await runDemoJourney(
+    "yaat-telemetry-add-",
+    options,
+    async (page, { origin }) => {
+      const writes: string[] = [];
+      await page.routeWebSocket(`ws://${new URL(origin).host}/`, (socket) => {
+        const server = socket.connectToServer();
+        socket.onMessage((raw) => {
+          const { type } = JSON.parse(String(raw)) as { type: string };
+          if (["create_workspace", "create_project", "add_agent"].includes(type)) writes.push(type);
+          else server.send(raw);
+        });
+        server.onMessage((raw) => {
+          const msg = JSON.parse(String(raw)) as { type: string; config: { models: unknown } };
+          if (msg.type === "init")
+            msg.config.models = [{ id: "test/model", label: "Test", backend: "pi" }];
+          socket.send(msg.type === "init" ? JSON.stringify(msg) : raw);
+        });
+      });
+      await page.goto(origin);
+      await page.getByRole("button", { name: "Agents and sessions" }).first().click();
+      const unfold = page.locator('.ap-session.active .ap-toggle[aria-expanded="false"]');
+      if (await unfold.isVisible()) await unfold.click();
+      const kinds = ["session", "project", "agent"];
+      for (const kind of kinds) {
+        const opener =
+          kind === "agent"
+            ? page.getByRole("button", { name: "+ Agent" }).first()
+            : page.getByTitle(`New ${kind}`, { exact: true });
+        await opener.click();
+        const dialog = page.getByRole("dialog", { name: new RegExp(`${kind}$`, "i") });
+        await dialog.waitFor();
+        expect(await dialog.evaluate((node) => node.closest(".app") === null)).toBe(true);
+        const confirm = dialog.locator('button[type="submit"]');
+        if (kind === "project") {
+          expect(await confirm.isDisabled()).toBe(true);
+          await dialog.getByPlaceholder("Project name…").fill("private");
+          await dialog.getByRole("checkbox").check();
+        }
+        await confirm.click();
+        await opener.click();
+        if (kind === "session") await dialog.getByRole("button", { name: "Cancel" }).click();
+        else if (kind === "project") await page.keyboard.press("Escape");
+        else await page.locator(".dialog-overlay").click({ position: { x: 1, y: 1 } });
+        await dialog.waitFor({ state: "detached" });
+      }
+      expect(writes).toEqual(["create_workspace", "create_project", "add_agent"]);
+      await page.getByTitle("New session", { exact: true }).click();
+      await page.getByRole("dialog", { name: "New Session" }).waitFor();
+      await page.goto("about:blank");
+      await expect
+        .poll(async () =>
+          (await summary(origin)).recentChains
+            .flat()
+            .flatMap(({ action, outcome }) =>
+              typeof action === "string" &&
+              typeof outcome === "string" &&
+              action.startsWith("dialog.add_")
+                ? [`${action}/${outcome}`]
+                : [],
+            ),
+        )
+        .toEqual([
+          ...kinds.flatMap((kind) =>
+            ["open", "confirm", "open", "cancel"].map((outcome) => `dialog.add_${kind}/${outcome}`),
+          ),
+          "dialog.add_session/open",
+        ]);
+    },
+    configure(true),
+  );
+}, 60_000);
+
 it("posts semantic file-link and workspace actions without sending destinations", async () => {
   await runDemoJourney(
     "yaat-telemetry-",
@@ -112,7 +186,7 @@ it("posts semantic file-link and workspace actions without sending destinations"
 
       const actions = [
         "sidebar.archive_toggle",
-        "workspace.switch",
+        "workspace.sidebar_switch",
         "chat.file_link",
         "panel.close",
       ];

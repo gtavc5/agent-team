@@ -137,6 +137,7 @@ export function BoardFallback({
 export { uploadImage } from "./composer/uploadImage";
 
 const NO_ISSUES: IssueModules = [];
+type SwitchAction = "workspace.switch" | "workspace.sidebar_switch" | null;
 
 function chooseSuggestion(
   event: React.KeyboardEvent,
@@ -527,30 +528,36 @@ export function App() {
   workerAgentCache.current = nextWorkerAgentCache;
 
   const selectWorkspace = useCallback(
-    (id: string) => {
-      if (id !== activeWsRef.current?.id) {
-        recordTelemetry("workspace.switch");
-        saveReadingPosition();
-      }
+    (id: string, action: SwitchAction = "workspace.switch") => {
+      if (id === selectedWsId.current) return false;
+      if (action) recordTelemetry(action);
+      saveReadingPosition();
       setActiveWsId(id);
+      return true;
     },
     [saveReadingPosition, setActiveWsId],
   );
   const onSelectWorkspace = useCallback(
-    (id: string) => {
-      selectWorkspace(id);
-      setSidebarOpen(false);
+    (id: string, action?: SwitchAction) => {
+      const changed = selectWorkspace(id, action);
+      if (changed || action !== null) setSidebarOpen(false);
+      return changed;
     },
     [selectWorkspace],
+  );
+  const onSelectSidebar = useCallback(
+    (id: string) => onSelectWorkspace(id, "workspace.sidebar_switch"),
+    [onSelectWorkspace],
   );
   // Links to other sessions (message senders, the board, the lead) can
   // outlive the session they point at.
   const workspacesRef = useRef(workspaces);
   workspacesRef.current = workspaces;
   const openWorkspace = useCallback(
-    (id: string) => {
-      if (workspacesRef.current.some((w) => w.id === id)) onSelectWorkspace(id);
-      else setNotice("That session no longer exists.");
+    (id: string, action?: SwitchAction) => {
+      if (workspacesRef.current.some((w) => w.id === id)) return onSelectWorkspace(id, action);
+      setNotice("That session no longer exists.");
+      return false;
     },
     [onSelectWorkspace],
   );
@@ -748,7 +755,8 @@ export function App() {
   const transcriptChoices = useMemo((): TranscriptChoices => new Map(), [choiceWorkspaceId]);
   const jumpToMessage = useCallback(
     (wsId: string, msgId: string) => {
-      selectWorkspace(wsId);
+      const changed = selectWorkspace(wsId, null);
+      recordTelemetry("search.jump", changed ? "switched" : "stayed");
       startJump(wsId, msgId, true);
     },
     [selectWorkspace, startJump],
@@ -858,6 +866,7 @@ export function App() {
       const quote = `${where}\n${fence}${q.lang ?? ""}\n${q.text}\n${fence}\n`;
       const draft = textareaRef.current?.value ?? "";
       replaceComposerText(draft.trim() ? `${draft.trimEnd()}\n\n${quote}` : quote);
+      recordTelemetry("files.ask");
       revealComposer();
     },
     [replaceComposerText, revealComposer, textareaRef],
@@ -952,12 +961,7 @@ export function App() {
 
   return (
     <SessionLinkContext.Provider value={sessionLinks}>
-      <div
-        className="app"
-        ref={appRef}
-        onClickCapture={recordTelemetryEvent}
-        onFocusCapture={recordTelemetryEvent}
-      >
+      <div className="app" ref={appRef} onClickCapture={recordTelemetryEvent}>
         {!activeWs && toasts}
         {otherDialog && (
           <div className="ui-dialog-alert" role="alert">
@@ -993,7 +997,7 @@ export function App() {
             quota={quota}
             onRefreshQuota={refreshQuota}
             systemStatus={systemStatus}
-            onSelect={onSelectWorkspace}
+            onSelect={onSelectSidebar}
             onDelete={onDeleteWorkspace}
             onDeleteProject={askDeleteProject}
             onToggleGroup={toggleGroup}
@@ -1282,10 +1286,11 @@ export function App() {
                 </div>
                 {quotedMsg &&
                   (() => {
-                    const canJump = quotedMsg.wsId === activeWs.id;
+                    const quoteWsId = quotedMsg.wsId ?? activeWs.id;
+                    const canJump = quoteWsId === activeWs.id;
                     const QuotePreview = canJump ? "button" : "div";
                     const qa = workspaces
-                      .find((ws) => ws.id === quotedMsg.wsId)
+                      .find((ws) => ws.id === quoteWsId)
                       ?.agents.find((a) => a.id === quotedMsg.agentId);
                     const author =
                       qa?.name ?? (quotedMsg.from ? originLabel(quotedMsg.from) : "User");

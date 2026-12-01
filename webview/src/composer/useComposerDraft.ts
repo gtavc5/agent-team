@@ -11,7 +11,7 @@ type PendingImage = {
 
 type QuotedComposerMessage = {
   id: string;
-  wsId: string;
+  wsId?: string;
   agentId: string | null;
   content: string;
   from?: MessageOrigin;
@@ -245,7 +245,7 @@ export function useComposerDraft({
           quote: cancelled.quote
             ? {
                 id: cancelled.quote.messageId,
-                wsId: cancelled.quote.workspaceId ?? wsId,
+                wsId: cancelled.quote.workspaceId,
                 agentId: cancelled.quote.agentId,
                 content: cancelled.quote.content,
                 from: cancelled.quote.from,

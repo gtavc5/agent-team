@@ -21,11 +21,19 @@ export function useWorkspaceDialogs({
   activeWsId: string | null;
   projects: Project[];
   workspaces: Workspace[];
-  openWorkspace: (id: string) => void;
+  openWorkspace: (id: string, action?: null) => boolean;
   appendTextForWorkspace: (id: string, append: (text: string) => string) => void;
 }) {
   // The project whose board page is open, whichever workspace is.
   const [boardProjectId, setBoardProjectId] = useState<string | null>(null);
+  const openBoard = useCallback(
+    (id: string) => {
+      if (boardProjectId === id) return;
+      recordTelemetry("panel.board", "open");
+      setBoardProjectId(id);
+    },
+    [boardProjectId],
+  );
   const closeBoard = useCallback(() => {
     recordTelemetry("panel.close");
     setBoardProjectId(null);
@@ -36,6 +44,8 @@ export function useWorkspaceDialogs({
   const boardProject = projects.find((p) => p.id === boardProjectId);
   const projectsRef = useRef(projects);
   projectsRef.current = projects;
+  const workspacesRef = useRef(workspaces);
+  workspacesRef.current = workspaces;
   // A lead whose project has not arrived yet has nothing to delete.
   const askDeleteProject = useCallback((id: string) => {
     if (projectsRef.current.some((p) => p.id === id)) setDeletingProjectId(id);
@@ -66,15 +76,16 @@ export function useWorkspaceDialogs({
       const project = projectsRef.current.find((p) => p.id === boardProjectId);
       if (project?.status === "sealed") return;
       const leadId = project?.leadWorkspaceId ?? project?.lead?.workspaceId;
-      if (!leadId) return;
+      if (!leadId || !workspacesRef.current.some((w) => w.id === leadId)) return;
       // Added to whatever was being written to the lead, not in its place.
       setBoardProjectId(null);
       appendTextForWorkspace(leadId, (draft) =>
         draft.trim() ? `${draft.trimEnd()}\nAbout ${objectiveId}: ` : `About ${objectiveId}: `,
       );
-      if (activeWsId !== leadId) openWorkspace(leadId);
+      const changed = openWorkspace(leadId, null);
+      recordTelemetry("board.ask_lead", changed ? "switched" : "stayed");
     },
-    [boardProjectId, appendTextForWorkspace, activeWsId, openWorkspace],
+    [boardProjectId, appendTextForWorkspace, openWorkspace],
   );
   const leaveBoard = useCallback(() => setBoardProjectId(null), []);
   const openSessionFromBoard = useCallback(
@@ -129,7 +140,7 @@ export function useWorkspaceDialogs({
   return {
     boardProject,
     boardProjectId,
-    openBoard: setBoardProjectId,
+    openBoard,
     leaveBoard,
     closeBoard,
     onRenameProject,
