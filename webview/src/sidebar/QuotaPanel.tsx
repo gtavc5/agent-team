@@ -84,7 +84,7 @@ export function QuotaPanel({
               ? "Waiting for explicit ACP setup"
               : waitingHint
                 ? (row.reason ?? waitingHint)
-                : [row.availability, row.reason].filter(Boolean).join(" · ");
+                : [row.availability, row.reason].filter(Boolean).join(": ");
             const rowLabel = labels[index];
 
             return (
@@ -118,15 +118,10 @@ export function QuotaPanel({
                         {!row.windows.length && (row.reason ?? row.availability)}
                       </span>
                     )}
-                    {summaryWindows.map((w, wi) => {
+                    {summaryWindows.map((w) => {
                       const pct = Math.round(w.usedPct);
                       return (
                         <span className="quota-metric" key={w.label}>
-                          {wi > 0 && (
-                            <span className="quota-sep" aria-hidden="true">
-                              ·
-                            </span>
-                          )}
                           <span className="quota-win-label">{shortWindowLabel(w.label)}</span>{" "}
                           <span
                             className={`quota-pct quota-pct-${quotaConstraintTone(w.usedPct, !isUnavailable)}`}
@@ -155,24 +150,30 @@ export function QuotaPanel({
                       const pct = Math.round(w.usedPct);
                       return (
                         <div className="quota-detail-window" key={w.label}>
-                          <span className="quota-detail-label">{detailWindowLabel(w.label)}:</span>{" "}
-                          <span
-                            className={`quota-pct quota-pct-${quotaConstraintTone(w.usedPct, !isUnavailable)}`}
-                          >
-                            {pct}% used
+                          <span className="quota-detail-main">
+                            <span className="quota-detail-label">
+                              {detailWindowLabel(w.label)}:
+                            </span>{" "}
+                            <span
+                              className={`quota-pct quota-pct-${quotaConstraintTone(w.usedPct, !isUnavailable)}`}
+                            >
+                              {pct}% used
+                            </span>
                           </span>
                           {w.resetsAt && (
-                            <span className="quota-detail-reset">
+                            <>
                               {" "}
-                              · Resets {formatShortDateTime(w.resetsAt)}
-                            </span>
+                              <span className="quota-detail-reset">
+                                Resets {formatShortDateTime(w.resetsAt)}
+                              </span>
+                            </>
                           )}
                         </div>
                       );
                     })}
                     <div className="quota-detail-meta">
                       {row.windows.length > 0 && row.observedAt > 0
-                        ? `${isStale ? "stale · " : ""}Updated ${formatRelative(row.observedAt, displayTime)}`
+                        ? `${isStale ? "Stale, updated" : "Updated"} ${formatRelative(row.observedAt, displayTime)}`
                         : "Not yet observed"}
                     </div>
                   </div>

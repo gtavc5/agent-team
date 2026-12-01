@@ -30,7 +30,7 @@ it("plots UTC day buckets against the requested half-open window, including inte
   const titles = [...chart.querySelectorAll("title")].map((title) => title.textContent);
   expect(titles).toHaveLength(3);
   expect(titles[0]).toContain("Cache read share: 0%");
-  expect(titles[1]).toContain("No tokens · Cache read share: Not available");
+  expect(titles[1]).toContain("No tokens; Cache read share: Not available");
   expect(titles[2]).toContain("Cache read share: 96%");
   const slots = [...chart.querySelectorAll("g")].flatMap((group) => {
     const [hit, bar] = group.querySelectorAll("rect");

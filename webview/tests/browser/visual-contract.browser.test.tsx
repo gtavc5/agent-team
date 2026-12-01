@@ -987,7 +987,7 @@ async function mobileRail() {
       expectNoHorizontalOverflow(0, get(".panel-header-top", header));
       if (short && innerWidth === 402) {
         expect(title.scrollWidth).toBe(title.clientWidth);
-        expect(label.textContent).toBe("5 agents · 1 working");
+        expect(label.textContent).toBe("5 agents 1 working");
         expect(label.scrollWidth).toBe(label.clientWidth);
       }
       if (sealed) {

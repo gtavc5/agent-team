@@ -745,24 +745,24 @@ it.each([
     }
 
     replay(); // thinking starts, even before a body arrives
-    expect(query(".chip-live").textContent).toBe("Thinking · 0s");
+    expect(query(".chip-live").textContent).toBe("Thinking 0s");
     expect(height()).toBe(initialHeight);
     replay(); // first reasoning text, still folded
-    expect(query(".chip-live").textContent).toBe("Thinking · 6s");
+    expect(query(".chip-live").textContent).toBe("Thinking 6s");
     expect(box(query(".chip-live")).right).toBeLessThanOrEqual(
       box(query(".step-header")).right + 0.5,
     );
     expect(query(".events-list")).toBeNull();
     replay(); // thinking end
     replay(); // persisted thinking
-    expect(query(".step-summary").textContent).toBe("1 thinking · 4 tool calls");
+    expect(query(".step-summary").textContent).toBe("1 thinking, 4 tool calls");
     expect(query(".chip-live")).toBeNull();
     const beforeTool = replayAt;
     replay();
     advance(beforeTool + 3000 - Date.now());
-    expect(query(".turn-footer").textContent).toBe("RunTests · 3s");
+    expect(query(".turn-footer").textContent).toBe("RunTests 3s");
     replay(); // agent activity takes precedence
-    expect(query(".turn-footer").textContent).toBe("Checking layout · 3s");
+    expect(query(".turn-footer").textContent).toBe("Checking layout 3s");
     expect(height()).toBe(initialHeight);
     const strip = query(".step-tools");
     await nextPaint();

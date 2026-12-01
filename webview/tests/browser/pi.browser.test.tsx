@@ -176,7 +176,7 @@ it("opens the recorded foreground siblings by keyboard without changing child or
       .element(
         page
           .elementLocator(card)
-          .getByText(i === 0 ? "2 tools" : "0 tokens · 2 tools", { exact: true }),
+          .getByText(i === 0 ? "2 tools" : "0 tokens, 2 tools", { exact: true }),
       )
       .toBeVisible();
     await nextPaint();

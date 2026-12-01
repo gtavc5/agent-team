@@ -260,7 +260,7 @@ export function IssueDetail({
         <span className={`bp-pill is-${x.state}`}>{ISSUE_STATE_LABEL[x.state]}</span>
         {x.evidence && (
           <span className={`bi-evidence ev-${x.evidence}`}>
-            {x.evidence} · {EVIDENCE_LABEL[x.evidence]}
+            {x.evidence}: {EVIDENCE_LABEL[x.evidence]}
           </span>
         )}
         {x.tags.map((t) => (

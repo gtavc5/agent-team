@@ -56,7 +56,7 @@ describe("the issues view", () => {
     const { container } = issuePage();
     fireEvent.click(container.querySelector('[data-issue="09-23#12"]')!);
     const detail = within(screen.getByRole("complementary", { name: "Issue 09-23#12" }));
-    expect(detail.getByText("R · Reproduced by a script")).toBeTruthy();
+    expect(detail.getByText("R: Reproduced by a script")).toBeTruthy();
     expect(detail.getByText("written 2d ago at a75797dc1")).toBeTruthy();
     expect(container.querySelector(".bi-where")!.textContent).toBe(
       "宿主选择与依赖图（hosting.cpp、dependency_graph.cpp） › Host chains",
@@ -106,7 +106,7 @@ describe("issues on the objectives' side", () => {
     fireEvent.click(screen.getByRole("button", { name: "Objectives" }));
     fireEvent.click(container.querySelector('[data-objective="index/hosts"]')!);
     const detail = within(screen.getByRole("complementary", { name: "Hosts" }));
-    expect(detail.getByText("Issues · 2 open")).toBeTruthy();
+    expect(detail.getByRole("heading", { name: "Issues 2 open" })).toBeTruthy();
     expect(detail.getByText("1 accepted, not to be fixed.")).toBeTruthy();
     fireEvent.click(detail.getByRole("button", { name: /^h3r2#1/ }));
     expect(container.querySelector('[data-issue="h3r2#1"]')!.classList).toContain("selected");

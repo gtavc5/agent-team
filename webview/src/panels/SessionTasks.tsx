@@ -59,7 +59,7 @@ export function AgentTasks({
             {a.wake.reason || "scheduled wake-up"}
           </span>
           <span className="tp-when">
-            {clock(a.wake.at)} · {a.wake.at > now ? `in ${soon(a.wake.at - now)}` : "due"}
+            {clock(a.wake.at)} ({a.wake.at > now ? `in ${soon(a.wake.at - now)}` : "due"})
           </span>
           {canCancelWake(a) && (
             <button

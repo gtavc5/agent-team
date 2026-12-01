@@ -113,7 +113,8 @@ function JourneyRow({
           {title}
         </span>
         <span className="usage-row-type">
-          {sourceLabel[row.source]} · {rowLabel[event ? row.kind : row.unit]}
+          <span>{sourceLabel[row.source]}</span>{" "}
+          <span className="usage-row-kind">{rowLabel[event ? row.kind : row.unit]}</span>
         </span>
         <span className="usage-row-time">
           {date ? <time dateTime={iso}>{formatRecordTime(date)}</time> : "Timestamp unknown"}
@@ -156,8 +157,8 @@ function JourneyRow({
             <dt>Price</dt>
             <dd>
               {priceLabel[row.price.kind]}
-              {row.price.usd !== null && ` · ${usd.format(row.price.usd)} USD`}
-              {row.price.asOf && ` · as of ${row.price.asOf}`}
+              {row.price.usd !== null && `: ${usd.format(row.price.usd)} USD`}
+              {row.price.asOf && ` (as of ${row.price.asOf})`}
             </dd>
             {!!row.toolCalls?.length && (
               <>
@@ -220,7 +221,7 @@ type UsageLoad =
   { version: number; status: "error" } | { version: number; status: "ready"; data: UsageData };
 
 function workspaceLabel({ id, name }: WorkspaceOption) {
-  return name === id ? id : `${name} · ${id.slice(0, 8)}`;
+  return name === id ? id : `${name} (${id.slice(0, 8)})`;
 }
 
 export function UsageDashboard({
@@ -421,7 +422,7 @@ export function UsageDashboard({
     ? !current
       ? "Updating usage…"
       : current.status === "error"
-        ? "Update failed · previous results"
+        ? "Update failed; showing previous results"
         : ""
     : "";
 
@@ -509,7 +510,7 @@ export function UsageDashboard({
       </div>
       <div ref={body} className="dialog-body usage-body" aria-busy={!current}>
         <details className="usage-filters">
-          <summary tabIndex={0}>Filters{activeCount > 0 && ` · ${activeCount} active`}</summary>
+          <summary tabIndex={0}>Filters{activeCount > 0 && ` (${activeCount} active)`}</summary>
           <form
             onSubmit={(event) => {
               event.preventDefault();
@@ -684,9 +685,9 @@ export function UsageDashboard({
         {journey && data && (
           <section aria-label="Records">
             <p className="usage-journey-note">
-              Newest first · Local time shown; expand for UTC
+              Newest first. Local time shown; expand for UTC.
               {(data.filters.model || data.filters.channel) &&
-                " · Events excluded by model or channel filter"}
+                " Events excluded by model or channel filter."}
             </p>
             {!journey.rows.length ? (
               <p className="usage-notice" role="status">
@@ -721,7 +722,7 @@ export function UsageDashboard({
           >
             <span aria-live="polite">
               {journey
-                ? `Page ${journey.page} of ${lastPage} · ${count.format(journey.total)} records`
+                ? `Page ${journey.page} of ${lastPage} (${count.format(journey.total)} records)`
                 : `Page ${request.page}`}
             </span>
             {pageButton("first", "First", 1, page <= 1)}

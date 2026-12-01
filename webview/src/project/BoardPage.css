@@ -519,12 +519,20 @@
   margin-top: 26px;
 }
 .bp-section-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
   margin: 0 0 10px;
   font-size: var(--fs-tag);
   font-weight: 600;
   letter-spacing: 0.05em;
   text-transform: uppercase;
   color: var(--text-secondary);
+}
+.bp-section-meta {
+  font-weight: 500;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
 }
 .bp-goal {
   margin: 0;

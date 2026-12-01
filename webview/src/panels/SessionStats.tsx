@@ -160,13 +160,13 @@ function SessionStatsPages({ workspaceId }: { workspaceId: string }) {
       {turns.length > 0 && (
         <>
           <p role="status">
-            {turns.length} of {total} turns · Newest first
+            {turns.length} of {total} turns (newest first)
           </p>
           {turns.map((turn, index) => (
             <details key={turnKey(turn)} className="session-stats-turn">
               <summary {...telemetryTarget("stats.turn_toggle")}>
-                Turn {total - index} · {turn.trigger} · {turn.steps.length}{" "}
-                {turn.steps.length === 1 ? "step" : "steps"}
+                Turn {total - index}: {turn.trigger} ({turn.steps.length}{" "}
+                {turn.steps.length === 1 ? "step" : "steps"})
               </summary>
               <dl className="session-stats-fields session-stats-turn-id">
                 <StatField label="Turn ID" value={turn.turnId} />

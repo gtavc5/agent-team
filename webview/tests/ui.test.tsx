@@ -40,7 +40,7 @@ describe("EventItem", () => {
     const load = vi.fn();
     const call = { toolName: "Read", content: "**Read** `a.ts`" };
     const view = render(viewTool({ ...call, resultLength: 12000 }, load));
-    fireEvent.click(view.getByText(/^Result · 12k chars/));
+    fireEvent.click(view.getByText(/^Result \(12k chars\)/));
     expect(load).toHaveBeenCalledOnce();
     expect(view.container.querySelector(".event-result")).toBeNull();
     view.rerender(viewTool({ ...call, toolResult: "file body" }, load));
@@ -270,7 +270,7 @@ describe("message status row", () => {
     );
     const chip = container.querySelector(".ctx-chip")!;
     expect(chip.getAttribute("title")).toBe("Context estimate: 449 / 272,000 tokens");
-    expect(chip.textContent).toBe("ctx 449 / 272k · 0%");
+    expect(chip.textContent).toBe("ctx 449 / 272k (0%)");
     expect(chip.textContent).not.toContain("~");
     rerender(view({ context: null }));
     expect(container.querySelector(".ctx-chip")?.textContent).toBe("ctx unknown");
@@ -403,7 +403,7 @@ describe("live thinking", () => {
     const before = items();
     expect(before.map((e) => e.tagName)).toEqual(["DIV", "P", "DIV"]);
     expect(before[1].textContent).toBe("Found it.");
-    expect(before[2].textContent).toMatch(/^▸Thinking · \d+s$/);
+    expect(before[2].textContent).toMatch(/^▸Thinking \d+s$/);
     expect(container.querySelector(".turn-footer")).toBeNull();
     rerender(
       viewLive({
@@ -433,7 +433,7 @@ describe("live thinking", () => {
     const a = render(viewMessage(streamed));
     const b = render(viewMessage(snapshot));
     const header = (root: HTMLElement) => root.querySelector(".step-header")?.textContent;
-    expect(header(a.container)).toContain("Thinking · 4s");
+    expect(header(a.container)).toContain("Thinking 4s");
     expect(header(b.container)).toBe(header(a.container));
     expect(b.container.querySelector(".turn-footer")).toBeNull();
     b.rerender(viewMessage(applyEventsToMessage(snapshot, [thought("Next check.", 26_000)])));

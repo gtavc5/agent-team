@@ -51,8 +51,8 @@ it("marks only observed, available rows stale at the exact boundary", () => {
   expect(isQuotaStale({ ...row, availability: "unavailable" }, now)).toBe(false);
   expect(isQuotaStale({ ...row, observedAt: 0 }, now)).toBe(false);
   expect(quotaRowLabels([row, { ...row, provider: "openai-codex" }])).toEqual([
-    "Codex · native",
-    "Codex · Pi",
+    "Codex (native)",
+    "Codex (Pi)",
   ]);
 });
 
@@ -84,10 +84,10 @@ it("refreshes quota independently by provider and replaces the snapshot after re
   const snapshot = (rows: QuotaRow[]) => initFrame([], { quota: { refreshing: false, rows } });
   const { view, sock } = mountStateApp(snapshot(rows));
   const refreshes = () => sock.frames().filter((f) => f.type === "refresh_quota");
-  fireEvent.click(view.getByRole("button", { name: /Agy · Gemini/ }));
+  fireEvent.click(view.getByRole("button", { name: /Agy: Gemini/ }));
   expect(view.getByText(/34% used/)).toBeTruthy();
   fireEvent.click(view.getByRole("button", { name: /Codex/ }));
-  expect(view.getByText("unavailable · usage unavailable")).toBeTruthy();
+  expect(view.getByText("unavailable: usage unavailable")).toBeTruthy();
   fireEvent.click(view.getByRole("button", { name: "Refresh" }));
   expect(refreshes()).toEqual([
     { type: "refresh_quota", force: false },
@@ -106,5 +106,5 @@ it("refreshes quota independently by provider and replaces the snapshot after re
   act(() => openSocket(next, snapshot(rows.slice(0, 1))));
   expect(next.frames()).toContainEqual({ type: "refresh_quota", force: false });
   expect(view.queryByRole("button", { name: /Codex/ })).toBeNull();
-  expect(view.getByRole("button", { name: /Agy · Gemini/ })).toBeTruthy();
+  expect(view.getByRole("button", { name: /Agy: Gemini/ })).toBeTruthy();
 });

@@ -372,10 +372,10 @@ export async function runDemoBrowserSuite(
     });
     await steps.getByRole("button", { name: "Expand steps" }).click();
     const bash = steps.locator(".event-tool_use", { hasText: command });
-    await bash.getByRole("button", { name: /^Result ·/ }).click();
+    await bash.getByRole("button", { name: /^Result \(/ }).click();
     const output = bash.locator(".event-result", { hasText: "31 passed (31)" });
     await copyFrom(output, " Test Files  2 passed (2)\n      Tests  31 passed (31)");
-    await bash.getByRole("button", { name: /^Hide result ·/ }).click();
+    await bash.getByRole("button", { name: /^Hide result \(/ }).click();
     await bash.locator(".event-result").waitFor({ state: "hidden" });
     await steps
       .locator(".trace-collapse-footer")

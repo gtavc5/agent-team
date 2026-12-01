@@ -210,12 +210,12 @@ function TokenTrend({
                   : [];
                 const label = row?.day ?? axisFormat.format(start);
                 const counts = parts.length
-                  ? parts.map(({ label, value }) => `${label}: ${count.format(value)}`).join(" · ")
+                  ? parts.map(({ label, value }) => `${label}: ${count.format(value)}`).join(", ")
                   : "No tokens";
                 let stacked = 0;
                 return (
                   <g key={start}>
-                    <title>{`${label} UTC · ${counts} · ${cacheReadShare}: ${share(row?.cacheRead ?? 0, row?.prompt ?? 0)}`}</title>
+                    <title>{`${label} UTC — ${counts}; ${cacheReadShare}: ${share(row?.cacheRead ?? 0, row?.prompt ?? 0)}`}</title>
                     <rect
                       className="usage-overview-bucket-hit"
                       x={left}
@@ -303,14 +303,14 @@ function Ranking({ entity, rows }: { entity: "model" | "session"; rows: Rank[] }
               const contents = (
                 <>
                   <span className="usage-overview-rank-label">
-                    <span title={isSession && id !== name ? `${name} · ${id}` : name}>{name}</span>{" "}
+                    <span title={isSession && id !== name ? `${name} (${id})` : name}>{name}</span>{" "}
                     <strong>{count.format(tokens)} tokens</strong>
                   </span>
                   <span className="usage-overview-rank-meta">
-                    {count.format(calls)} {calls === 1 ? "call" : "calls"} ·{" "}
+                    {count.format(calls)} {calls === 1 ? "call" : "calls"},{" "}
                     {prompt > 0
                       ? `${share(cacheRead, prompt)} cache read share`
-                      : "Cache read share unavailable"}
+                      : "cache read share unavailable"}
                   </span>
                   <span
                     className="usage-overview-rank-bar"
@@ -389,7 +389,7 @@ export function UsageOverview({
             {compact.format(totalTokens(data))}
           </strong>
           <p>
-            {compact.format(prompt)} prompt · {compact.format(data.output)} output
+            {compact.format(prompt)} prompt, {compact.format(data.output)} output
           </p>
         </div>
         <div className="usage-card">
@@ -496,8 +496,8 @@ export function UsageOverview({
         </p>
         {unit === "inference" && (
           <p>
-            Inferences with ≥96% cache reads: {share(data.at96, data.eligible)} ·{" "}
-            {count.format(data.at96)} of {count.format(data.eligible)} eligible. Only inferences
+            Inferences with ≥96% cache reads: {share(data.at96, data.eligible)} (
+            {count.format(data.at96)} of {count.format(data.eligible)} eligible). Only inferences
             with prompt tokens are eligible. The 99% benchmark is for reference only.
           </p>
         )}

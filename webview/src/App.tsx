@@ -1035,9 +1035,24 @@ export function App() {
                     attention={backgroundAttention}
                     onClick={() => setSidebarOpen(true)}
                   />
-                  <span className="panel-title" title={headerTitle(activeWs)}>
-                    {headerTitle(activeWs)}
-                  </span>
+                  {(() => {
+                    const isLead = activeWs.projectLink?.role === "lead" && !!activeProject;
+                    const titleText = isLead ? activeProject.name : headerTitle(activeWs);
+                    return (
+                      <span
+                        className="panel-title"
+                        title={isLead ? `${activeProject.name} (lead)` : titleText}
+                      >
+                        <span className="clip">{titleText}</span>
+                        {isLead && (
+                          <>
+                            {" "}
+                            <span className="task-role-tag">lead</span>
+                          </>
+                        )}
+                      </span>
+                    );
+                  })()}
                   <button
                     className="agents-chip"
                     aria-pressed={openPanel === "agents"}
@@ -1053,7 +1068,18 @@ export function App() {
                     <span
                       className={`agent-status-dot agent-status-${chipDot(activeWs, connected)}`}
                     />
-                    <span className="agents-chip-label">{chipLabel(activeWs, connected)}</span>
+                    <span className="agents-chip-label">
+                      {activeWs.agents.length > 1 ? (
+                        <>
+                          <span>{activeWs.agents.length} agents</span>{" "}
+                          <span className="agents-chip-status">
+                            {chipStatus(activeWs, connected)}
+                          </span>
+                        </>
+                      ) : (
+                        chipLabel(activeWs, connected)
+                      )}
+                    </span>
                   </button>
                 </div>
                 <div className="workspace-info-bar">
@@ -1066,7 +1092,7 @@ export function App() {
                   <GitBar git={activeWs.git ?? null} pr={activeWs.pr ?? null} />
                   {projectSealed && (
                     <span className="sealed-badge" title={activeProject?.sealedReason ?? undefined}>
-                      Sealed · read-only
+                      Sealed (read-only)
                     </span>
                   )}
                   <span className="ws-info-spacer" />
@@ -1102,7 +1128,7 @@ export function App() {
                   <div className="archived-banner">
                     <span>
                       Archived {formatRelative(activeWs.archivedAt)}
-                      {archiveAfterDays > 0 ? ` · idle for over ${archiveAfterDays} days` : ""}.
+                      {archiveAfterDays > 0 ? `, idle for over ${archiveAfterDays} days` : ""}.
                       Sending a message restores it.
                     </span>
                     {!projectSealed && (
@@ -1450,7 +1476,7 @@ export function App() {
                     disabled={!hasAgents || projectSealed}
                     placeholder={
                       projectSealed
-                        ? "Project sealed · read-only"
+                        ? "Project sealed (read-only)"
                         : window.matchMedia?.(PHONE).matches
                           ? activeWs.agents.length > 1
                             ? "Message, or @ an agent"
@@ -1799,19 +1825,19 @@ function usePageAttended(): boolean {
   return present && active;
 }
 
-// The header chip for the open workspace's agents: one agent's own state, or
-// the counts for several.
 function chipLabel(ws: Workspace, connected: boolean): string {
   if (ws.agents.length === 0) return "No agents";
-  if (ws.agents.length === 1) return pillLabel(ws.agents[0], connected);
-  if (!connected) return `${ws.agents.length} agents · offline`;
-  const busy = stateSummary(
+  return pillLabel(ws.agents[0], connected);
+}
+
+function chipStatus(ws: Workspace, connected: boolean): string {
+  if (!connected) return "offline";
+  return stateSummary(
     ws.agents.map((a) => {
       const s = agentState(a);
       return s === "working" || s === "waiting" || s === "sleeping" ? s : "idle";
     }),
   );
-  return `${ws.agents.length} agents · ${busy}`;
 }
 
 function chipDot(ws: Workspace, connected: boolean): string {

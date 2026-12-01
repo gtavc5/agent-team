@@ -80,7 +80,7 @@ it("hands off the selected diff with its resolved file identity and drops it on 
     text: " int a;",
   });
   select(context, 0, next, next.childNodes.length);
-  expect(getByTitle(ask).textContent).toBe("Ask · L1–3");
+  expect(getByTitle(ask).textContent).toBe("Ask about L1–3");
   fireEvent.click(getByTitle("All changes"));
   await enterDiff();
   expect(queryByTitle(ask)).toBeNull();

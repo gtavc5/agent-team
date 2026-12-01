@@ -266,6 +266,15 @@
 .usage-row :is(.usage-row-type, .usage-row-time, .usage-row-total) {
   font-size: var(--fs-meta);
 }
+.usage-row-type {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 6px;
+}
+.usage-row-kind {
+  color: var(--text-secondary);
+}
 .usage-row-time time {
   display: grid;
   font-variant-numeric: tabular-nums;

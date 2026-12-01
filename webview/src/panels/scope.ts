@@ -47,7 +47,7 @@ export function sessionWork(
   return out;
 }
 
-// "2 working · 1 waiting", or "idle": the counts of sessions (or agents, for
+// "2 working, 1 waiting", or "idle": the counts of sessions (or agents, for
 // a single workspace) by state, busiest first.
 export function stateSummary(states: SessionState[]): string {
   const order: SessionState[] = ["working", "waiting", "sleeping"];
@@ -55,7 +55,7 @@ export function stateSummary(states: SessionState[]): string {
     .map((s) => [s, states.filter((x) => x === s).length] as const)
     .filter(([, n]) => n > 0)
     .map(([s, n]) => `${n} ${s}`);
-  return parts.length ? parts.join(" · ") : "idle";
+  return parts.length ? parts.join(", ") : "idle";
 }
 
 // Under a panel's title: whose sessions, how many, and what they do; for a
@@ -64,13 +64,13 @@ export function scopeSummary(sessions: Workspace[], project: Project | undefined
   if (!project) {
     const w = sessions[0];
     if (!w) return "";
-    if (w.archivedAt != null) return `${w.name} · archived`;
+    if (w.archivedAt != null) return `${w.name} (archived)`;
     const n = w.agents.length;
-    return `${w.name} · ${n} agent${n === 1 ? "" : "s"} · ${stateSummary(w.agents.map(agentState))}`;
+    return `${w.name} — ${n} agent${n === 1 ? "" : "s"}, ${stateSummary(w.agents.map(agentState))}`;
   }
   const live = sessions.filter((w) => w.archivedAt == null);
   const count = `${live.length} session${live.length === 1 ? "" : "s"}`;
-  return `${project.name} · ${count} · ${stateSummary(live.map(sessionState))}`;
+  return `${project.name} — ${count}, ${stateSummary(live.map(sessionState))}`;
 }
 
 // The branch a project usually sits on: not worth a word on every row.
@@ -94,7 +94,7 @@ export function fileRoots(sessions: Workspace[]): FileRoot[] {
     if (w.archivedAt != null || seen.has(w.cwd)) continue;
     seen.add(w.cwd);
     const name = w.cwd.split(/[\\/]/).filter(Boolean).pop() ?? w.cwd;
-    out.push({ label: w.git?.branch ? `${name} · ${w.git.branch}` : name, path: w.cwd });
+    out.push({ label: w.git?.branch ? `${name} (${w.git.branch})` : name, path: w.cwd });
   }
   return out;
 }

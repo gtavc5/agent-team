@@ -1374,13 +1374,19 @@ button {
   width: 100%;
 }
 .panel-title {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
   flex: 1 1 auto;
   font-size: 13px;
   font-weight: 600;
   min-width: 0;
   overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
+}
+.panel-title .task-role-tag {
+  font-size: var(--fs-meta);
+  font-weight: 500;
 }
 /* The open workspace's agents at a glance; opens the Agents panel. */
 .agents-chip {
@@ -1398,6 +1404,10 @@ button {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   cursor: pointer;
+}
+.agents-chip-status {
+  color: var(--text-muted);
+  margin-inline-start: 3px;
 }
 .agents-chip:is(:hover, [aria-pressed="true"]) {
   color: var(--text-primary);
@@ -1815,6 +1825,9 @@ button {
   font-size: 12px;
 }
 .turn-activity {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
   color: var(--accent-text);
 }
 .live-thinking:empty {
@@ -1828,6 +1841,10 @@ button {
   align-items: center;
   gap: 5px;
   vertical-align: middle;
+}
+.chip-live-time,
+.turn-activity-time {
+  font-variant-numeric: tabular-nums;
 }
 .message-error .message-content {
   color: var(--error);
@@ -4029,7 +4046,7 @@ button.forward-ref:active {
 .quota-summary {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 7px;
   flex-shrink: 0;
   max-width: 65%;
   overflow: hidden;
@@ -4041,10 +4058,6 @@ button.forward-ref:active {
   align-items: center;
   gap: 3px;
   min-width: 0;
-}
-.quota-sep {
-  color: var(--text-muted);
-  margin-inline-end: 1px;
 }
 .quota-win-label {
   color: var(--text-muted);
@@ -4117,8 +4130,15 @@ button.forward-ref:active {
   border-left: 2px solid var(--border);
 }
 .quota-detail-window {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 8px;
   font-variant-numeric: tabular-nums;
   line-height: 1.4;
+}
+.quota-detail-main {
+  white-space: nowrap;
 }
 .quota-detail-label,
 .quota-detail-reset,
@@ -5376,12 +5396,20 @@ button.from-author {
 
 /* A branch's changes against its base: the files, then a file's diff. */
 .changes-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
   padding: 4px 16px 8px;
   font-size: var(--fs-meta);
   color: var(--text-muted);
 }
 .changes-base {
   color: var(--text-secondary);
+}
+.changes-count {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
 }
 .change-status {
   flex-shrink: 0;
@@ -5809,11 +5837,14 @@ button.from-author {
   font-size: var(--fs-meta);
   color: var(--text-muted);
 }
-.ap-meta.has-controls {
+.ap-meta {
   display: flex;
   align-items: baseline;
-  flex: 1 1 auto;
+  gap: 6px;
   text-overflow: clip;
+}
+.ap-meta.has-controls {
+  flex: 1 1 auto;
 }
 .ap-meta-model {
   flex: 0 1 auto;
@@ -5822,9 +5853,8 @@ button.from-author {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-:is(.ap-meta-sep, .ap-meta-effort, .ap-meta-fast) {
+:is(.ap-meta-effort, .ap-meta-fast) {
   flex-shrink: 0;
-  white-space: pre;
 }
 .ap-context {
   display: flex;

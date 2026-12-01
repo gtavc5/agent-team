@@ -411,7 +411,7 @@ export const BoardPage = memo(function BoardPage({
           <ProjectName name={project.name} onRename={onRename} readOnly={sealed} />
           {sealed && (
             <span className="bp-sealed" title={project.sealedReason ?? undefined}>
-              Sealed · read-only
+              Sealed (read-only)
             </span>
           )}
           <div className="bp-views bp-modes" role="group" aria-label="Show">
@@ -436,8 +436,8 @@ export const BoardPage = memo(function BoardPage({
           {!showNotes && (
             <span className="bp-summary">
               {showIssues
-                ? `${entries.filter((e) => e.issue.state === "open").length} open · ${entries.filter((e) => e.issue.state === "decision").length} to decide · ${entries.filter((e) => e.issue.state === "accepted").length} accepted`
-                : `${counts.active} active · ${counts.later} later · ${counts.done} done`}
+                ? `${entries.filter((e) => e.issue.state === "open").length} open, ${entries.filter((e) => e.issue.state === "decision").length} to decide, ${entries.filter((e) => e.issue.state === "accepted").length} accepted`
+                : `${counts.active} active, ${counts.later} later, ${counts.done} done`}
             </span>
           )}
           {!showNotes && (
@@ -1048,7 +1048,7 @@ function ObjectiveDetail({
       )}
 
       {!kept && (
-        <DetailSection title={total ? `Tasks · ${done}/${total}` : "Tasks"}>
+        <DetailSection title="Tasks" meta={total ? `${done}/${total}` : undefined}>
           {o.tasks.length ? (
             <ul className="bp-tasks">
               {o.tasks.map((t) => (
@@ -1070,7 +1070,7 @@ function ObjectiveDetail({
       )}
 
       {open.length > 0 && (
-        <DetailSection title={`To decide · ${open.length}`}>
+        <DetailSection title="To decide" meta={open.length}>
           <ul className="bp-decisions open">
             {open.map((d) => (
               <li key={d.id}>
@@ -1098,7 +1098,7 @@ function ObjectiveDetail({
       )}
 
       {issues.length > 0 && (
-        <DetailSection title={`Issues · ${openIssues.length} open`}>
+        <DetailSection title="Issues" meta={`${openIssues.length} open`}>
           {openIssues.length > 0 && (
             <ul className="bi-linked">
               {openIssues.map((e) => (

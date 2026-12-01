@@ -66,7 +66,8 @@ describe("Ask the lead", () => {
     boardOpener().focus();
     await openBoard();
     ask();
-    expect(document.querySelector(".panel-title")!.textContent).toMatch(/^clice · lead/);
+    expect(document.querySelector(".panel-title")!.textContent).toBe("clice lead");
+    expect(document.querySelector(".panel-title .task-role-tag")!.textContent).toBe("lead");
     expect(textarea().value).toBe("Half-written question\nAbout core/modules: ");
     expect(document.activeElement).toBe(textarea());
     expect(textarea().selectionStart).toBe(textarea().value.length);

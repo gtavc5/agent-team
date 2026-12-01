@@ -94,8 +94,8 @@ const ORIGIN_GLYPH: Record<MessageOrigin["role"], string> = {
 
 export function originLabel(from: MessageOrigin): string {
   if (from.role === "lead") return "Lead";
-  if (from.role === "panel") return `Panel · ${from.name}`;
-  return from.role === "peer" ? `${from.name} · lead` : from.name;
+  if (from.role === "panel") return `Panel: ${from.name}`;
+  return from.role === "peer" ? `${from.name} (lead)` : from.name;
 }
 
 // The message's turn is still running: a call left without a result by a
@@ -117,7 +117,7 @@ function chipClassFor(toolName: string | null, kind: string): string {
 export function chipLabelFor(toolName: string): string {
   if (toolName === "ScheduleWakeup") return "⏰ Wake-up";
   const mcp = toolName.match(/^mcp__(.+?)__(.+)$/);
-  if (mcp) return mcp[1] === "panel" ? mcp[2] : `${mcp[1]} · ${mcp[2]}`;
+  if (mcp) return mcp[1] === "panel" ? mcp[2] : `${mcp[1]}/${mcp[2]}`;
   return toolName;
 }
 
@@ -125,7 +125,7 @@ function thinkingLabel(ev: StreamEvent): string {
   const head = ev.durationMs != null ? `Thought for ${formatDuration(ev.durationMs)}` : "Thinking";
   if (!ev.tokens) return head;
   const tokens = ev.tokens < 1000 ? String(ev.tokens) : `${(ev.tokens / 1000).toFixed(1)}k`;
-  return `${head} · ${tokens} tokens`;
+  return `${head} (${tokens} tokens)`;
 }
 
 const KIND_LABEL: Record<string, string> = {
@@ -379,9 +379,9 @@ export const EventItem = memo(function EventItem({
               {...telemetryTarget("trace.tool_toggle")}
               onClick={toggleResult}
             >
-              {isResult ? (resultOpen ? "Hide" : "Show") : resultOpen ? "Hide result" : "Result"} ·{" "}
+              {isResult ? (resultOpen ? "Hide" : "Show") : resultOpen ? "Hide result" : "Result"} (
               {resultLabel(resultLen)}
-              {failed ? " · failed" : ""}
+              {failed ? ", failed" : ""})
             </button>
           )}
         </div>
@@ -403,7 +403,7 @@ export const EventItem = memo(function EventItem({
           {...telemetryTarget("trace.tool_toggle")}
           onClick={isResult ? toggleResult : toggleBody}
         >
-          Load details · {formatSize(bodyMissing ? (ev.contentLength ?? 0) : bodyLen)}
+          Load details ({formatSize(bodyMissing ? (ev.contentLength ?? 0) : bodyLen)})
         </button>
       )}
       {isResult ? (
@@ -814,7 +814,7 @@ function SubagentDetails({
           )}
           {usage && (
             <div className="subagent-usage">
-              {usage.totalTokens != null && `${formatTokens(usage.totalTokens)} tokens · `}
+              {usage.totalTokens != null && `${formatTokens(usage.totalTokens)} tokens, `}
               {usage.toolUses} tools
             </div>
           )}
@@ -843,7 +843,7 @@ function stepSummary(regular: StreamEvent[]): string {
   const other = regular.length - thinkingCount - toolCount - resultCount - errorCount;
   if (other > 0) parts.push(`${other} other`);
   if (parts.length === 0) parts.push(`${regular.length} event${regular.length === 1 ? "" : "s"}`);
-  return parts.join(" · ");
+  return parts.join(", ");
 }
 
 // Tool names in order of first use, for the collapsed step header.
@@ -1117,7 +1117,7 @@ function StepThinkingStatus({ since }: { since: number }) {
   return (
     <span className="event-chip chip-thinking chip-live">
       <span className="streaming-dot" />
-      Thinking · {secs}s
+      <span>Thinking</span> <span className="chip-live-time">{secs}s</span>
     </span>
   );
 }
@@ -1181,17 +1181,22 @@ function TurnFooter({
   }
   useRenderAt(tickAt);
 
-  const label =
-    activity ||
-    (call
-      ? `${chipLabelFor(toolNameOf(call) ?? "tool")} · ${formatDuration(elapsedSeconds(now, call.startedAt!) * 1000)}`
-      : null);
-
-  if (!label && waitElapsed == null) return null;
+  if (!activity && !call && waitElapsed == null) return null;
 
   return (
     <div className="turn-footer">
-      {label ? <span className="turn-activity">{label}</span> : `No new events for ${waitElapsed}s`}
+      {activity ? (
+        <span className="turn-activity">{activity}</span>
+      ) : call ? (
+        <span className="turn-activity">
+          <span>{chipLabelFor(toolNameOf(call) ?? "tool")}</span>{" "}
+          <span className="turn-activity-time">
+            {formatDuration(elapsedSeconds(now, call.startedAt!) * 1000)}
+          </span>
+        </span>
+      ) : (
+        `No new events for ${waitElapsed}s`
+      )}
     </div>
   );
 }

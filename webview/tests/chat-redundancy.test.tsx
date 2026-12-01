@@ -23,9 +23,9 @@ it.each([false, true])("opens and recloses one result action (summary: %s)", (su
   const ev = summary ? { ...read, toolResult: undefined, resultLength: 4 } : read;
   const { container, getByRole } = render(<EventItem ev={ev} onLoadDetails={load} />);
   expect(container.querySelector(".event-content")?.textContent?.trim()).toBe("Lines 1–20");
-  const toggle = getByRole("button", { name: "Result · 4 chars" });
+  const toggle = getByRole("button", { name: "Result (4 chars)" });
   fireEvent.click(toggle);
-  expect(getByRole("button", { name: "Hide result · 4 chars" })).toBe(toggle);
+  expect(getByRole("button", { name: "Hide result (4 chars)" })).toBe(toggle);
   expect(container.querySelectorAll(".event-result")).toHaveLength(summary ? 0 : 1);
   if (load) expect(load).toHaveBeenCalledOnce();
   fireEvent.click(toggle);
@@ -85,8 +85,8 @@ it("uses the resumed subagent run's duration rather than the cumulative duration
 it("diagnoses historic duplicates in legacy HTML, without scanning message prose", () => {
   const html = `<div class="message message-agent" id="msg-capture"><div class="message-body">
     <div class="message-content">
-      <p>Result Result · 511 chars. Thinking Thinking. Read Read.</p>
-      <div class="event-tool_result"><div class="event-row"><span class="event-chip">Result</span><button class="btn-diff">Result · 511 chars</button></div></div>
+      <p>Result Result (511 chars). Thinking Thinking. Read Read.</p>
+      <div class="event-tool_result"><div class="event-row"><span class="event-chip">Result</span><button class="btn-diff">Result (511 chars)</button></div></div>
       <div class="event-tool_use"><div class="event-row"><span class="event-chip">Bash</span></div><div class="event-content"><p><strong>Bash</strong></p><div class="code-block"><pre>echo ok</pre></div></div></div>
       <div class="subagent-item"><div class="subagent-header"><span class="subagent-time">4s</span></div><div class="subagent-header"><span class="subagent-time">18s</span></div></div>
     </div>

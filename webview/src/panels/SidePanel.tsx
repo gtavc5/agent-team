@@ -89,7 +89,7 @@ export function SidePanel({
       {!maximized && (
         <div
           className="side-panel-resize"
-          title="Drag to resize · double-click for the automatic width"
+          title="Drag to resize; double-click for automatic width"
           onDoubleClick={() => onWidth(null)}
           onPointerDown={(e) => {
             e.currentTarget.setPointerCapture?.(e.pointerId);

@@ -99,7 +99,7 @@ it("keeps records newest-first with exact filter identity and does not price an 
   expect(within(rows[2]).queryByText("Price")).toBeNull();
   rows[0].querySelector("details")!.open = true;
   rows[1].querySelector("details")!.open = true;
-  expect(within(rows[1]).getByText("API-equivalent · $0.125 USD · as of 2026-06-01")).toBeTruthy();
+  expect(within(rows[1]).getByText("API-equivalent: $0.125 USD (as of 2026-06-01)")).toBeTruthy();
   fireEvent.click(within(rows[0]).getByRole("button", { name: "different-session" }));
   expect(lastQuery(request)).toEqual({ ...baseQuery, page: "1", session: "different-session" });
   click("Remove session filter: different-session");

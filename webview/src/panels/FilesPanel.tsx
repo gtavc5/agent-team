@@ -346,7 +346,7 @@ export function FilesPanel({
           document.getSelection()?.removeAllRanges();
         }}
       >
-        Ask · L{picked.from}
+        Ask about L{picked.from}
         {picked.to > picked.from && `–${picked.to}`}
       </button>
     );
@@ -568,9 +568,9 @@ export function FilesPanel({
         {view?.kind === "image" && <ImagePreview preview={image} alt={path} />}
         {view?.kind === "binary" && (
           <div className="file-note">
-            Binary file · {formatSize(view.size)} ·{" "}
+            Binary file ({formatSize(view.size)}).{" "}
             <a href={raw} target="_blank" rel="noopener noreferrer">
-              open raw
+              Open raw
             </a>
           </div>
         )}

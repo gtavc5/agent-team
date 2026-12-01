@@ -209,7 +209,7 @@ export function usePush(connected: boolean) {
         expired && `${expired} expired`,
         accepted && `${accepted} accepted`,
       ].filter(Boolean);
-      if (counts.length) report(counts.join(" · "), failed || expired ? "error" : "saved");
+      if (counts.length) report(counts.join(", "), failed || expired ? "error" : "saved");
       else report(sub || guidance ? "No subscribed devices" : "Enable notifications first");
     } catch (error) {
       report(failure(error, "Test push failed"), "error");

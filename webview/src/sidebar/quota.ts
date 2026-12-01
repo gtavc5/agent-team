@@ -24,22 +24,22 @@ function baseQuotaRowName(row: Pick<QuotaRow, "provider" | "name">): string {
   if (!name) return shortProvider;
   if (provider === "antigravity-acp") {
     const clean = name.replace(/^antigravity(?:[\s·:/-]+)?/i, "").trim();
-    return clean ? `Agy · ${clean}` : "Agy";
+    return clean ? `Agy: ${clean}` : "Agy";
   }
   if (provider === "openai-codex" || provider === "native-codex") {
     if (/^codex$/i.test(name)) return "Codex";
     const sub = name.match(/^codex[\s·:/-]+(.+)$/i);
-    return sub ? `Codex · ${sub[1].trim()}` : `Codex · ${name}`;
+    return sub ? `Codex: ${sub[1].trim()}` : `Codex: ${name}`;
   }
   if (provider === "kimi-coding") {
     if (/^kimi(?:\s+(?:code|coding))?$/i.test(name)) return "Kimi";
     const sub = name.match(/^kimi(?:\s+(?:code|coding))?[\s·:/-]+(.+)$/i);
-    return sub ? `Kimi · ${sub[1].trim()}` : `Kimi · ${name}`;
+    return sub ? `Kimi: ${sub[1].trim()}` : `Kimi: ${name}`;
   }
   const lowerName = name.toLowerCase();
   const lowerProvider = provider.toLowerCase();
   if (lowerName === lowerProvider || lowerName.startsWith(`${lowerProvider} `)) return name;
-  return `${provider} · ${name}`;
+  return `${provider}: ${name}`;
 }
 
 // Disambiguate colliding base labels (e.g. native-codex vs Pi openai-codex on the same account).
@@ -57,9 +57,9 @@ export function quotaRowLabels(rows: QuotaRow[]): string[] {
   return rows.map((row, i) => {
     const base = bases[i];
     if ((providersByBase.get(base)?.size ?? 0) <= 1) return base;
-    if (row.provider === "native-codex") return `${base} · native`;
-    if (row.provider === "openai-codex") return `${base} · Pi`;
-    return `${base} · ${row.provider}`;
+    if (row.provider === "native-codex") return `${base} (native)`;
+    if (row.provider === "openai-codex") return `${base} (Pi)`;
+    return `${base} (${row.provider})`;
   });
 }
 

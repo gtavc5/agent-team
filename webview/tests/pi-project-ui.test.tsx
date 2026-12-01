@@ -157,7 +157,7 @@ it("renders one Pi child result beside structured steps before and after reconne
     '.subagent-running [data-trace-entries="1"]',
   )!;
   expect(live.querySelector(".subagent-usage")?.textContent).toBe("1 tools");
-  fireEvent.click(within(live).getByRole("button", { name: /Result ·/ }));
+  fireEvent.click(within(live).getByRole("button", { name: /Result \(/ }));
   expect(within(live).getByText("match")).toBeTruthy();
   receive(
     sock,
@@ -181,7 +181,7 @@ it("renders one Pi child result beside structured steps before and after reconne
     expect(card.querySelector(".subagent-summary")?.textContent).toBe("All parser checks passed.");
     expect(card.querySelector(".subagent-events .chip-tool")?.textContent).toMatch(/grep/i);
     expect(card.querySelector(".subagent-prompt")?.textContent).toBe("Inspect parser errors");
-    expect(card.querySelector(".subagent-usage")?.textContent).toBe("42 tokens · 1 tools");
+    expect(card.querySelector(".subagent-usage")?.textContent).toBe("42 tokens, 1 tools");
   };
   await waitFor(() =>
     expect(sock.frames().filter((f) => f.type === "load_subagent_trace")).toHaveLength(2),

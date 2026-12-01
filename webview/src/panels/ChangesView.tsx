@@ -199,15 +199,18 @@ export function ChangesList({
   return (
     <div className="dir-view changes">
       <div className="changes-head">
-        {changes.base ? (
-          <>
-            against <span className="changes-base">{changes.base}</span>
-          </>
-        ) : (
-          "not committed"
-        )}
-        {" · "}
-        {n} {n === 1 ? "file" : "files"}
+        <span>
+          {changes.base ? (
+            <>
+              against <span className="changes-base">{changes.base}</span>
+            </>
+          ) : (
+            "not committed"
+          )}
+        </span>{" "}
+        <span className="changes-count">
+          {n} {n === 1 ? "file" : "files"}
+        </span>
       </div>
       {rows}
       {n === 0 && <div className="file-note">No changes</div>}

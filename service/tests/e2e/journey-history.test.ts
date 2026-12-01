@@ -191,7 +191,7 @@ it("reads every history window, preserves the reconnect anchor and restores evic
         await pressure.getByRole("button", { name: "Expand steps" }).click();
         await pressure.getByText("Full pressure command details", { exact: true }).waitFor();
         expect(await output.count()).toBe(0);
-        await pressure.getByRole("button", { name: /^Result ·/ }).click();
+        await pressure.getByRole("button", { name: /^Result \(/ }).click();
         await expect
           .poll(() => output.evaluate((el, expected) => el.textContent === expected, pressureBody))
           .toBe(true);

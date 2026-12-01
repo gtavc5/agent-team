@@ -436,7 +436,7 @@ export function buildFrames(): Frame[] {
     }),
   );
   frames.push(
-    activity("Bash · 42s"),
+    activity("Bash 42s"),
     ...textDeltas(M1, m1p3),
     activity(null),
     messageDone(M1, m1p1 + m1p2 + m1p3, "done", {
@@ -551,7 +551,7 @@ function appendLayoutTurn(frames: Frame[], now: number) {
   });
 
   const verifyResult = toolUse("RunTests", "layout-verify", "Check the layout tests", 3_500);
-  push(activity("Checking layout · 3s"), 1_500);
+  push(activity("Checking layout 3s"), 1_500);
   verifyResult("Passed.");
   push(activity(null));
   text(lastText);

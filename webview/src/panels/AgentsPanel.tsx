@@ -104,7 +104,7 @@ export const AgentsPanel = memo(function AgentsPanel({
       {live.map(card)}
       {archived.length > 0 && (
         <details className="ap-archived">
-          <summary>Archived · {archived.length}</summary>
+          <summary>Archived ({archived.length})</summary>
           {archived.map(card)}
         </details>
       )}
@@ -253,7 +253,7 @@ function SessionCard({
           </div>
           <footer className="ap-session-foot">
             {readOnly ? (
-              <span className="ap-readonly">Sealed · read-only</span>
+              <span className="ap-readonly">Sealed (read-only)</span>
             ) : (
               <>
                 {state !== "archived" && (
@@ -313,7 +313,7 @@ function tasksTag(w: Workspace): string {
   const parts: string[] = [];
   if (running > 0) parts.push(`${running} in background`);
   if (wakes.length > 0) parts.push(`wake in ${soon(Math.min(...wakes) - Date.now())}`);
-  return parts.join(" · ");
+  return parts.join(", ");
 }
 
 function AgentRow({
@@ -398,34 +398,34 @@ function AgentRow({
                     </option>
                   )}
                 </select>
-              ) : hasControls ? (
-                <span className="ap-meta-model">{shortModel(a.model)}</span>
               ) : (
-                shortModel(a.model)
+                <span className="ap-meta-model">{shortModel(a.model)}</span>
               )}
               {effortLevels ? (
-                <>
-                  <span className="ap-meta-sep" aria-hidden="true">
-                    {" · "}
-                  </span>
-                  <EffortSelect
-                    className="ap-model ap-effort"
-                    levels={effortLevels}
-                    fallback={effortOf(models, a.model).fallback}
-                    value={a.effort ?? ""}
-                    onChange={(level) => level && onEffort(level)}
-                    label={`${a.name}'s reasoning effort`}
-                  />
-                </>
+                <EffortSelect
+                  className="ap-model ap-effort"
+                  levels={effortLevels}
+                  fallback={effortOf(models, a.model).fallback}
+                  value={a.effort ?? ""}
+                  onChange={(level) => level && onEffort(level)}
+                  label={`${a.name}'s reasoning effort`}
+                />
               ) : (
-                a.effort &&
-                (hasControls ? (
-                  <span className="ap-meta-effort">{` · ${a.effort}`}</span>
-                ) : (
-                  ` · ${a.effort}`
-                ))
+                a.effort && (
+                  <>
+                    {" "}
+                    <span className="ap-meta-effort">{a.effort}</span>
+                  </>
+                )
               )}
-              {a.fast && (hasControls ? <span className="ap-meta-fast">{" · ⚡"}</span> : " · ⚡")}
+              {a.fast && (
+                <>
+                  {" "}
+                  <span className="ap-meta-fast" title="Fast mode">
+                    ⚡
+                  </span>
+                </>
+              )}
             </span>
             {!archived && !readOnly && (
               <div className="ap-agent-actions">
@@ -449,7 +449,7 @@ function AgentRow({
           {(archived || state !== "idle" || !connected || bg.length > 0) && (
             <div className="ap-agent-state">
               {archived ? "archived" : stateLabel(a, connected)}
-              {bg.length > 0 && state !== "waiting" && ` · ${bg.length} in background`}
+              {bg.length > 0 && state !== "waiting" && `, ${bg.length} in background`}
             </div>
           )}
           {ctx === null && <div className="ap-context">ctx unknown</div>}
