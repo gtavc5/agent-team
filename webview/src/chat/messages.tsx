@@ -21,6 +21,7 @@ import {
 import { SubagentTraceContext, useTracePage } from "./subagentTrace";
 import { traceBytes, type TraceRow, type TraceWindow } from "../../../shared/subagent-trace";
 import { isOutstandingSubagentStatus, type SubagentStatus } from "../../../shared/subagent-status";
+import { useStepFold } from "./useStepFold";
 import { toolNameOf, toolSummary } from "../state/stream";
 import { copySelectionAsMarkdown } from "./clipboard";
 import { CodeBlock, CopyButton, FileRefCode, MdBlock, StreamingMdBlock } from "./markdown";
@@ -923,9 +924,10 @@ function StepBox({
     reset("step:");
     setToggled(false);
   };
-  const bottom = useBottomCollapse(open, close);
+  const fold = useStepFold(open);
   if (events.length === 0 && live == null && liveSince == null) return null;
   const toggle = () => {
+    fold.prepare("top");
     if (open) close();
     else {
       onLoadDetails?.();
@@ -933,7 +935,7 @@ function StepBox({
     }
   };
   const tools = stepTools(events);
-  const items = open
+  const items = fold.mounted
     ? events.map((ev, i) => (
         <TranscriptChoiceScope key={i} id={`step:${i}`}>
           <EventItem ev={ev} onLoadDetails={onLoadDetails} />
@@ -941,7 +943,7 @@ function StepBox({
       ))
     : [];
   // The persisted event takes the same slot, preserving state inside its Markdown body.
-  if (open && live != null) {
+  if (fold.mounted && live != null) {
     items.push(
       <TranscriptChoiceScope key={events.length} id={`step:${events.length}`}>
         <EventItem ev={{ kind: "thinking", content: live }} liveThinking />
@@ -952,7 +954,7 @@ function StepBox({
     <div className={`step-group${open ? " open" : ""}`}>
       <div
         className={`step-header${hasBody ? "" : " step-header-static"}`}
-        ref={bottom.header}
+        ref={fold.header}
         {...telemetryTarget(hasBody ? "trace.step_toggle" : undefined)}
         onClick={hasBody ? toggle : undefined}
       >
@@ -960,7 +962,7 @@ function StepBox({
           <button
             type="button"
             className="events-toggle trace-header-toggle"
-            ref={bottom.toggle}
+            ref={fold.toggle}
             aria-expanded={open}
             {...telemetryTarget("trace.step_toggle")}
             aria-label={open ? "Collapse steps" : "Expand steps"}
@@ -976,14 +978,21 @@ function StepBox({
         {liveSince != null && <StepThinkingStatus since={liveSince} />}
         {!open && tools.length > 0 && <StepTools tools={tools} />}
       </div>
-      {open && (
-        <div className="events-list">
-          {items}
-          <BottomCollapse
-            onClick={bottom.collapse}
-            label="Collapse steps"
-            action="trace.step_toggle"
-          />
+      {fold.mounted && (
+        <div className="step-fold-body" ref={fold.body} inert={!open}>
+          <div className="step-fold-slice">
+            <div className="events-list">
+              {items}
+              <BottomCollapse
+                onClick={() => {
+                  fold.prepare("bottom");
+                  close();
+                }}
+                label="Collapse steps"
+                action="trace.step_toggle"
+              />
+            </div>
+          </div>
         </div>
       )}
     </div>

@@ -590,16 +590,20 @@ it("anchors the first visible row when an older page crosses the window threshol
 });
 
 it("keeps an expansion and a quoted reference scoped to the owning workspace", async () => {
+  await emulateMotion("no-preference");
   const { historyPage } = await boot(1280, "light", [chat, other]);
   const trace = (content: string): StreamEvent[] => [{ kind: "thinking", content }];
   historyPage(chat.id, [prompt(1, { events: trace("Reasoning in the reader room") })]);
   fireEvent.click(get("#msg-m1 .trace-header-toggle"));
   expect(row("m1").textContent).toContain("Reasoning in the reader room");
+  const [entering] = get(".step-fold-body").getAnimations();
+  entering.pause();
   fireEvent.click(get("#msg-m1 .btn-quote"));
   expect(get("button.quote-bar-content")).not.toBeNull();
 
   await chooseWorkspace(other.name);
   historyPage(other.id, [prompt(1, { events: trace("Other room reasoning") })], { hasMore: true });
+  expect(entering.playState).toBe("idle");
   const toggle = get("#msg-m1 .trace-header-toggle");
   expect(toggle.getAttribute("aria-expanded")).toBe("false");
   expect(row("m1").textContent).not.toContain("Reasoning in the reader room");
@@ -772,34 +776,140 @@ it.each([
   },
 );
 
+const traceRows = (length: number) =>
+  Array.from({ length }, (_, i) => ({ kind: "thinking", content: `Trace row ${i}.` }));
+
 it("focuses the correct trace scope after collapsing an offscreen detail", async () => {
   await themedViewport(390, 720, "dark");
-  const events: StreamEvent[] = Array.from({ length: 24 }, () => ({
-    kind: "thinking",
-    content: "A long trace paragraph.",
-  }));
   const { container, getByRole } = renderTranscript(
     <>
       <div style={{ flex: "none", height: 500 }} />
-      <StepGroup group={{ step: 0, events }} />
+      <StepGroup group={{ step: 0, events: traceRows(24) }} />
     </>,
     { height: 340 },
   );
   const scroller = get(".messages", container);
   const toggle = getByRole("button", { name: "Expand steps" });
   await click(toggle);
+  await expect.poll(() => container.querySelector("[data-folding]")).toBeNull();
   const footer = get(".trace-collapse", container);
   footer.focus();
   expect(box(footer).height).toBeGreaterThanOrEqual(44);
   expect(box(toggle).bottom).toBeLessThan(box(scroller).top);
   await enter();
-  expect(footer.isConnected).toBe(false);
+  await expect.poll(() => footer.isConnected).toBe(false);
   expect(document.activeElement).toBe(toggle);
   expect(toggle.matches(":focus-visible")).toBe(true);
   expect(toggle.getAttribute("aria-expanded")).toBe("false");
   expect(box(toggle).top).toBeGreaterThanOrEqual(box(scroller).top - 1);
   expect(box(toggle).bottom).toBeLessThanOrEqual(box(scroller).bottom + 1);
 });
+
+it.each([
+  { count: 2, width: 390, theme: "dark", clamp: false, reduce: false },
+  { count: 80, width: 1280, theme: "light", clamp: false, reduce: false },
+  { count: 80, width: 390, theme: "dark", clamp: true, reduce: false },
+  { count: 80, width: 390, theme: "dark", clamp: false, reduce: true },
+])(
+  "anchors the clicked step edge ($count steps, clamp=$clamp, reduce=$reduce)",
+  async ({ count, width, theme, clamp, reduce }) => {
+    await emulateMotion(reduce ? "reduce" : "no-preference");
+    expect(matchMedia("(prefers-reduced-motion: reduce)").matches).toBe(reduce);
+    const { scroll, historyPage, append } = await boot(width, theme);
+    const events = [{ kind: "tool_use", content: "**Read** path.ts" }, ...traceRows(count - 1)];
+    const before = clamp ? [] : history(80, -68);
+    historyPage(chat.id, [...before, prompt(12, { events }), ...history(45, 13), quote(58, "m12")]);
+    fireEvent.click(get("#msg-m58 .forward-ref"));
+    await nextPaint();
+    const group = get("#msg-m12 .step-group");
+    const head = get(".step-header", group),
+      toggle = get("button", head),
+      prose = get("#msg-m12 .message-content > div > p");
+    const y = (el: Element) => box(el).top;
+    const hold = (el: Element, before: number) =>
+      expect(Math.abs(y(el) - before)).toBeLessThanOrEqual(1);
+    const body = () => get(".events-list", group);
+    // Seek Chromium's real animations so the midpoint is sampled even on a busy CI worker.
+    async function sample(ms: number, target: Element, expected: number) {
+      const motion = group.getAnimations({ subtree: true });
+      expect(motion.length === 0).toBe(reduce);
+      for (const anim of motion) {
+        if (ms === 280) anim.finish();
+        else {
+          anim.pause();
+          anim.currentTime = ms;
+        }
+      }
+      await nextPaint();
+      if (clamp && target === prose && !scroll.scrollTop)
+        expect(y(prose)).toBeLessThanOrEqual(expected + 1);
+      else hold(target, expected);
+      if (width === 390) hold(get(".step-summary", head), y(head) + 2);
+    }
+    const place = (el: HTMLElement, y: number) =>
+      scrollAndPaint(scroll, scroll.scrollTop + rowOffset(scroll, el) - y);
+    await place(head, 56);
+    const top = y(head),
+      folded = y(prose);
+    for (const edge of ["top", "bottom"]) {
+      fireEvent.click(toggle);
+      await sample(0, head, top);
+      await sample(110, head, top);
+      const middle = y(prose);
+      if (!reduce) expect(middle - folded).toBeGreaterThan(1);
+      await sample(279, head, top);
+      const first = get(".event", group),
+        almost = y(first);
+      await sample(280, head, top);
+      hold(first, almost);
+      if (count === 80) expect(box(body()).height).toBeGreaterThan(3000);
+      if (!reduce)
+        expect(middle - folded).toBeLessThan(Math.min(box(body()).height, scroll.clientHeight));
+      const footer = get(".trace-collapse", group),
+        tail = body().querySelectorAll<HTMLElement>(".event")[count - 1];
+      if (edge === "bottom") await place(footer, scroll.clientHeight / 2);
+      if (edge === "bottom" && count === 80 && !clamp) {
+        append(prompt(59));
+        await nextPaint();
+        expect(group.closest("[data-window-first]")).not.toBeNull();
+      }
+      const anchor = edge === "bottom" ? prose : head,
+        start = y(anchor),
+        last = y(tail);
+      const wrapper = group.closest("[data-transcript-row]")!;
+      const measured = vi.spyOn(wrapper.nextElementSibling!, "getBoundingClientRect");
+      if (edge === "bottom" && reduce) {
+        footer.focus();
+        await enter();
+        expect(toggle.matches(":focus-visible")).toBe(true);
+      } else fireEvent.click(edge === "bottom" ? footer : toggle);
+      await sample(0, anchor, start);
+      if (edge === "bottom" && !reduce) {
+        hold(tail, last);
+        await expect.element(tail).toBeInViewport({ ratio: 0.99 });
+      }
+      await sample(110, anchor, start);
+      if (!reduce && edge === "bottom") expect(y(tail)).toBeGreaterThan(last + 1);
+      if (!reduce && edge === "top") {
+        const closing = y(prose);
+        expect(closing - folded).toBeLessThan(middle - folded);
+        fireEvent.click(toggle);
+        hold(prose, closing);
+        fireEvent.click(toggle);
+      }
+      await sample(220, anchor, start);
+      await sample(280, anchor, start);
+      expect(measured.mock.calls.length).toBeLessThanOrEqual(2);
+      measured.mockRestore();
+      expect(body()).toBeNull();
+      if (edge === "bottom") {
+        expect(document.activeElement).toBe(toggle);
+        expect(toggle.getAttribute("aria-expanded")).toBe("false");
+        if (clamp) expect(scroll.scrollTop).toBe(0);
+      }
+    }
+  },
+);
 
 it("keeps Result open when keyboard activation collapses Details", async () => {
   await themedViewport(1280, 720, "light");
