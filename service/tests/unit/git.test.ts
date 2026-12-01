@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { execSync } from "child_process";
+import { execFileSync, execSync } from "child_process";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -28,6 +28,18 @@ describe("gitStatus", () => {
     expect(await gitStatus(repo)).toEqual({ branch: "test-branch", dirty: 0, ahead: 0, behind: 0 });
     fs.writeFileSync(path.join(repo, "new.txt"), "x");
     expect((await gitStatus(repo))!.dirty).toBe(1);
+  });
+
+  it("reports a stale index entry without refreshing the index on disk", async () => {
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" });
+    fs.writeFileSync(path.join(repo, "staged.txt"), "staged\n");
+    const oid = git("hash-object", "-w", "--", "staged.txt").trim();
+    // Cacheinfo creates an entry without cached working-tree stat data.
+    git("update-index", "--add", "--cacheinfo", `100644,${oid},staged.txt`);
+    const index = path.join(repo, ".git", "index");
+    const before = fs.readFileSync(index);
+    expect(await gitStatus(repo)).toMatchObject({ branch: "test-branch" });
+    expect(fs.readFileSync(index).equals(before)).toBe(true);
   });
 
   it("returns null outside a repo and for missing directories", async () => {
