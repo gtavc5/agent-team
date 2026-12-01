@@ -16,6 +16,7 @@ import {
   inventory,
   legacyFiles,
   migrateArgs,
+  migrator,
   modeOf,
   read,
   seedFile as write,
@@ -30,6 +31,40 @@ function node(args: string[], status = 0) {
   expect(result.status, result.error?.message ?? result.stderr).toBe(status);
   return result.stdout;
 }
+
+it("preserves direct migration CLI help and argument errors", () => {
+  const typed = migrator.replace(/\.mjs$/, ".ts");
+  expect(node([typed, "--help"])).toBe(node([migrator, "--help"]));
+  for (const entry of [typed, migrator]) {
+    const invalid = runNode([entry, "--check", "--apply"]);
+    expect(invalid.status).toBe(1);
+    expect(invalid.stderr).toContain("--check|--apply");
+  }
+});
+
+it.skipIf(process.platform !== "win32")(
+  "refuses apply while the Windows migration pipe is held",
+  async () => {
+    const root = fs.realpathSync.native(testDirectory("yl-"));
+    const repo = join(root, "checkout");
+    fs.mkdirSync(repo);
+    const key = createHash("sha256").update(repo.toLowerCase()).digest("hex");
+    const pipe = `\\\\.\\pipe\\yaat-layout-${key}`;
+    const owner = createServer().listen({ path: pipe, exclusive: true });
+    await once(owner, "listening");
+    try {
+      const base = join(root, "i");
+      write(join(base, "push-vapid.json"), "legacy identity");
+      const before = inventory(root, "preflight");
+      const result = runNode(migrateArgs(base, repo));
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain("Layout migration already in progress");
+      expect(inventory(root, "preflight")).toEqual(before);
+    } finally {
+      await new Promise<void>((done) => owner.close(() => done()));
+    }
+  },
+);
 
 describe.skipIf(process.platform === "win32")("migrate-layout.mjs", { timeout: 20_000 }, () => {
   let root: string, repo: string, base: string;
@@ -290,6 +325,35 @@ describe.skipIf(process.platform === "win32")("migrate-layout.mjs", { timeout: 2
     expect(check()).toBe(unchanged);
   });
 
+  it.each([".", ".agent-team/deploy.lock", ".yaat/deploy.lock"])(
+    "refuses apply on a held Unix lock: %s",
+    (path) => {
+      if (path !== ".") write(join(repo, path), "lock inode");
+      write(at("push-vapid.json"), "legacy identity");
+      const lock =
+        process.platform === "darwin"
+          ? `/usr/bin/perl -MFcntl=:flock -e 'open(my $fd, "<&=9") or die $!; flock($fd, LOCK_EX | LOCK_NB) or exit 1'`
+          : "flock -n 9";
+      const before = inventory(root, "preflight");
+      const result = spawnSync(
+        "/bin/bash",
+        [
+          "-c",
+          `exec 9<"$1"; shift; ${lock} || exit 9; "$@"; exit $?`,
+          "bash",
+          join(repo, path),
+          process.execPath,
+          ...migrateArgs(base, repo),
+        ],
+        { encoding: "utf8", timeout: 12_000 },
+      );
+      expect(result.status, result.stderr).toBe(1);
+      expect(result.stderr).toContain("Layout migration or deployment already in progress");
+      expect(inventory(root, "preflight")).toEqual(before);
+      expect(check()).toContain("state/push/vapid.json");
+    },
+  );
+
   it("preserves live sockets and prunes stale sockets only on apply", async () => {
     const path = at("deploy-control/control.sock");
     fs.mkdirSync(dirname(path), { recursive: true });
@@ -334,4 +398,27 @@ describe.skipIf(process.platform === "win32")("migrate-layout.mjs", { timeout: 2
       await exited;
     }
   });
+  it.each(["__worker", "__launchd-worker", "--base-dir ignored deploy --offline"])(
+    "rejects a live typed deployment process: %s",
+    async (args) => {
+      const entry = write(
+        join(repo, "scripts/yaat-service.ts"),
+        'console.log("ready"); setInterval(() => {}, 1000);',
+      );
+      const child = spawn(process.execPath, [entry, ...args.split(" ")], {
+        cwd: repo,
+        env: { ...process.env, AGENT_TEAM_BASE_DIR: join(root, "different") },
+        stdio: ["ignore", "pipe", "inherit"],
+      });
+      try {
+        await once(child.stdout, "data");
+        write(at("push-vapid.json"), "keep until stopped");
+        migrate("--apply", `YAAT process ${child.pid} may be using this layout`, base, child.pid);
+      } finally {
+        const exited = once(child, "exit");
+        child.kill();
+        await exited;
+      }
+    },
+  );
 });

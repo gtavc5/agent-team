@@ -95,11 +95,12 @@ describe("documentation entry points", () => {
 
   it("checks npm scripts and service commands against their dispatchers", () => {
     const scripts = Object.keys(manifest.scripts);
-    const cli = read("scripts/yaat-service.sh");
-    // Bootstrap-only commands must be usable before the normal runtime dispatcher.
-    const dispatch = cli.split('case "$SUBCOMMAND" in').at(-1)!;
-    const commands = [...dispatch.matchAll(/^\s*([\w-]+)\)\s*$/gm)].map((m) => m[1]);
-    if (/exec [^\n]*migrate-layout\.mjs/.test(cli)) commands.push("migrate-layout");
+    const bootstrap = read("scripts/yaat-service.sh");
+    expect(bootstrap).toMatch(/exec [^\n]*yaat-service\.ts/);
+    const dispatch = read("scripts/yaat-service.ts");
+    const commands = [...dispatch.matchAll(/^\s*case "([\w-]+)":/gm)].map((m) => m[1]);
+    // Migration must be usable before the normal runtime dispatcher.
+    if (/exec [^\n]*migrate-layout\.ts/.test(bootstrap)) commands.push("migrate-layout");
     // Document CLI examples command-first so an option value cannot look like a subcommand.
     for (const file of guides) {
       const source = read(file);

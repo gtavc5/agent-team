@@ -37,6 +37,4 @@ export async function deploySocket(base: string, reply: (command: string) => unk
   return calls;
 }
 
-// @ts-expect-error The operational client is plain JavaScript.
-import { controlRequest } from "../../../../scripts/deploy-controller.mjs";
-export const rpc = controlRequest as (base: string, command: unknown) => Promise<unknown>;
+export { controlRequest as rpc } from "../../../../scripts/deploy-controller.ts";

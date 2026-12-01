@@ -1,110 +1,11 @@
 #!/usr/bin/env bash
-# Detached worker for yaat-service.sh deploy-deferred --when-idle --timeout <sec>.
-# The fixed-delay branch is disruptive and only supports unstaged installations.
+# Runtime locator for the detached worker, including direct legacy invocation.
 set -euo pipefail
-
-REPO_DIR="$(cd "$(dirname "$0")/.." && pwd -P)"
-source "$REPO_DIR/scripts/runtime-paths.sh"
-source "$REPO_DIR/scripts/deploy-lock.sh"
+repo="$(cd "$(dirname "$0")/.." && pwd -P)"
+source "$repo/scripts/runtime-paths.sh"
 runtime_init_path
-
-if [ "${1:-}" = --when-idle ]; then
-  [ "$#" -eq 5 ] && [ "$2" = --timeout ] && [ "$4" = --job ] || exit 2
-  BASE_DIR="${AGENT_TEAM_BASE_DIR:?Missing deploy target base dir}"
-  runtime_require_migrated "$BASE_DIR" "$REPO_DIR"
-  runtime_load_pins "$BASE_DIR"
-  runtime_require_node
-  runtime_require_npm
-  runtime_select_pi || true
-  runtime_use_paths
-  CONTROLLER="$REPO_DIR/scripts/deploy-controller.mjs"
-  umask 077
-  if ! deploy_lock; then
-    "$YAAT_NODE_BIN" "$CONTROLLER" lock-failed "$REPO_DIR" "$5"
-    exit 1
-  fi
-  exec "$YAAT_NODE_BIN" "$CONTROLLER" run "$REPO_DIR" "$5" "$3"
-fi
-
-DELAY="${1:-10}"
-[[ "$DELAY" =~ ^[0-9]+$ ]] && [ "$#" -le 1 ] || exit 2
-BASE_DIR="${AGENT_TEAM_BASE_DIR:-$HOME/.yaat}"
-case "$BASE_DIR" in /*) ;; *) BASE_DIR="$PWD/$BASE_DIR" ;; esac
-runtime_require_migrated "$BASE_DIR" "$REPO_DIR"
-sleep "$DELAY"
-
-cd "$REPO_DIR" || exit 1
-runtime_require_migrated "$BASE_DIR" "$REPO_DIR"
-deploy_lock_checked
-deploy_require_unstaged
-
-umask 077
-LOG="${YAAT_DEPLOY_LOG:-$BASE_DIR/logs/deploy.log}"
-if [ -z "${YAAT_DEPLOY_LOG:-}" ]; then
-  runtime_private_dir "$BASE_DIR"
-  runtime_private_dir "$BASE_DIR/logs"
-else
-  mkdir -p -- "$(dirname "$LOG")"
-fi
-[ ! -L "$LOG" ] && { [ ! -e "$LOG" ] || [ -f "$LOG" ]; } || { echo "Expected a regular file at $LOG" >&2; exit 1; }
-touch -- "$LOG"
-chmod -- 600 "$LOG"
-
-OS_NAME="${YAAT_SERVICE_OS:-$(uname -s)}"
-UID_VAL="${YAAT_UID:-$(id -u)}"
-PORT="${AGENT_TEAM_PORT:-9800}"
-LAUNCHCTL_BIN="${YAAT_LAUNCHCTL_BIN:-launchctl}"
-SYSTEMCTL_BIN="${YAAT_SYSTEMCTL_BIN:-systemctl}"
-if [ -n "${YAAT_SERVICE_LABEL:-}" ]; then
-  LABEL="$YAAT_SERVICE_LABEL"
-elif [ "$OS_NAME" = "Darwin" ]; then
-  LABEL="com.yaat.server"
-else
-  LABEL="agent-team-server"
-fi
-if [ "$OS_NAME" = "Darwin" ]; then
-  LABEL="${LABEL%.plist}"
-else
-  LABEL="${LABEL%.service}"
-fi
-PLIST_DIR="${YAAT_PLIST_DIR:-$HOME/Library/LaunchAgents}"
-PLIST_PATH="${PLIST_DIR}/${LABEL}.plist"
-UNIT_DIR="${YAAT_UNIT_DIR:-$HOME/.config/systemd/user}"
-
-{
-  printf '=== %s build %s\n' "$(date)" "$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
-  runtime_load_pins "$BASE_DIR"
-  runtime_require_node
-  runtime_select_pi || true
-  if [ -n "${YAAT_DEPLOY_SKIP_BUILD:-}" ] && [ "${YAAT_DEPLOY_SKIP_BUILD:-}" != "0" ]; then
-    runtime_use_paths
-    printf '=== build skipped (YAAT_DEPLOY_SKIP_BUILD=%s)\n' "$YAAT_DEPLOY_SKIP_BUILD"
-  else
-    runtime_require_npm
-    runtime_use_paths
-    "$YAAT_NPM_BIN" run build || exit 1
-    printf '=== build ok, restarting\n'
-  fi
-
-  if [ -n "${YAAT_DEPLOY_RESTART_CMD:-}" ]; then
-    bash -c "$YAAT_DEPLOY_RESTART_CMD" || exit 1
-  elif [ "$OS_NAME" = "Linux" ] && command -v "$SYSTEMCTL_BIN" >/dev/null 2>&1 && \
-    [ "$("$SYSTEMCTL_BIN" --user show -p LoadState --value "$LABEL" 2>/dev/null || true)" = "loaded" ]; then
-    "$REPO_DIR/scripts/yaat-service.sh" --label "$LABEL" --unit-dir "$UNIT_DIR" restart || exit 1
-  elif [ "$OS_NAME" = "Darwin" ] && command -v "$LAUNCHCTL_BIN" >/dev/null 2>&1 && \
-    { "$LAUNCHCTL_BIN" print "gui/${UID_VAL}/${LABEL}" >/dev/null 2>&1 || [ -f "$PLIST_PATH" ]; }; then
-    "$REPO_DIR/scripts/yaat-service.sh" --label "$LABEL" --plist-dir "$PLIST_DIR" restart || exit 1
-  elif [ -x "$HOME/.local/bin/agent-team-service" ]; then
-    "$HOME/.local/bin/agent-team-service" restart || exit 1
-  else
-    printf '=== no supported service manager found; server was not restarted\n'
-    exit 1
-  fi
-
-  printf '=== restarted\n'
-  if "$REPO_DIR/scripts/yaat-service.sh" --port "$PORT" health --wait 15; then
-    printf '=== health check ok\n'
-  else
-    printf '=== health check timed out (best-effort probe)\n'
-  fi
-} >>"$LOG" 2>&1
+base=${AGENT_TEAM_BASE_DIR:-$HOME/.yaat}
+runtime_load_pins "$base"
+runtime_require_node
+NODE_OPTIONS= NODE_V8_COVERAGE= NODE_DISABLE_COMPILE_CACHE=1 \
+  exec "$YAAT_NODE_BIN" "$repo/scripts/yaat-service.ts" __worker "$@"
