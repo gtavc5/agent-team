@@ -87,7 +87,9 @@ it("keeps the reading anchor, width and child transcript stable across toggles, 
       const cards = replyRow.locator(".subagent-item");
       const card = cards.first();
       const openTrace = card.getByRole("button", { name: /^Expand subagent:/ });
-      const details = card.locator(":scope > .subagent-details");
+      const details = card.locator(
+        ":scope > .chat-fold-body > .chat-fold-slice > .subagent-details",
+      );
       const closeTrace = details.getByRole("button", { name: "Collapse subagent", exact: true });
       const result = details
         .locator(".subagent-summary")

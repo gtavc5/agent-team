@@ -21,7 +21,7 @@ import {
 import { SubagentTraceContext, useTracePage } from "./subagentTrace";
 import { traceBytes, type TraceRow, type TraceWindow } from "../../../shared/subagent-trace";
 import { isOutstandingSubagentStatus, type SubagentStatus } from "../../../shared/subagent-status";
-import { useStepFold } from "./useStepFold";
+import { ChatFoldBody, useChatFold } from "./useChatFold";
 import { toolNameOf, toolSummary } from "../state/stream";
 import { copySelectionAsMarkdown } from "./clipboard";
 import { CodeBlock, CopyButton, FileRefCode, MdBlock, StreamingMdBlock } from "./markdown";
@@ -462,14 +462,13 @@ export const EventItem = memo(function EventItem({
 });
 
 function useBottomCollapse(open: boolean, close: () => void) {
-  const header = useRef<HTMLDivElement>(null);
   const toggle = useRef<HTMLButtonElement>(null);
   const pending = useRef<{ scroller: HTMLElement | null; clipped: boolean } | null>(null);
   const topOfViewport = (scroller: HTMLElement | null) =>
     scroller ? scroller.getBoundingClientRect().top + scroller.clientTop : 0;
 
   useLayoutEffect(() => {
-    const el = header.current ?? toggle.current;
+    const el = toggle.current;
     if (open || !pending.current || !el) return;
     const { scroller, clipped } = pending.current;
     pending.current = null;
@@ -482,10 +481,9 @@ function useBottomCollapse(open: boolean, close: () => void) {
   }, [open]);
 
   return {
-    header,
     toggle,
     collapse: () => {
-      const el = header.current ?? toggle.current;
+      const el = toggle.current;
       if (el) {
         let scroller = el.parentElement;
         while (scroller && !/^(auto|scroll|overlay)$/.test(getComputedStyle(scroller).overflowY)) {
@@ -561,11 +559,12 @@ export const SubAgentItem = memo(function SubAgentItem({
 }) {
   const [open, setOpen] = useTranscriptChoice<boolean>("subagent", false);
   const reset = useResetTranscriptChoices();
-  const close = () => {
-    reset("trace");
-    setOpen(false);
+  const fold = useChatFold(open);
+  const activate = (edge: "top" | "bottom") => {
+    fold.prepare(edge);
+    if (open) reset("trace");
+    setOpen(!open);
   };
-  const bottom = useBottomCollapse(open, close);
   const sa = ev.subagent;
   const parentPath = traceParent?.path;
   const taskId = sa?.taskId;
@@ -588,14 +587,14 @@ export const SubAgentItem = memo(function SubAgentItem({
     <div className={`subagent-item subagent-${status}`}>
       <div
         className="subagent-header"
-        ref={bottom.header}
+        ref={fold.header}
         {...telemetryTarget("trace.subagent_toggle")}
-        onClick={open ? close : () => setOpen(true)}
+        onClick={() => activate("top")}
       >
         <button
           type="button"
           className="events-toggle trace-header-toggle"
-          ref={bottom.toggle}
+          ref={fold.toggle}
           aria-expanded={open}
           {...telemetryTarget("trace.subagent_toggle")}
           aria-label={`${open ? "Collapse" : "Expand"} subagent: ${role}`}
@@ -639,7 +638,16 @@ export const SubAgentItem = memo(function SubAgentItem({
           </button>
         )}
       </div>
-      {open && <SubagentDetails scope={scope} onCollapse={bottom.collapse} />}
+      {fold.mounted && (
+        <ChatFoldBody
+          body={fold.body}
+          inner={fold.inner}
+          open={open}
+          className="subagent-details subagent-body"
+        >
+          <SubagentDetails scope={scope} active={open} onCollapse={() => activate("bottom")} />
+        </ChatFoldBody>
+      )}
     </div>
   );
 });
@@ -661,7 +669,15 @@ function eventFromTraceRow(row: TraceRow): StreamEvent {
   };
 }
 
-function SubagentDetails({ scope, onCollapse }: { scope: TraceScope; onCollapse: () => void }) {
+function SubagentDetails({
+  scope,
+  active,
+  onCollapse,
+}: {
+  scope: TraceScope;
+  active: boolean;
+  onCollapse: () => void;
+}) {
   const connection = useContext(SubagentTraceContext);
   const workspaceId = connection?.workspaceId;
   const { messageId, rootTaskId, path, revision } = scope;
@@ -674,7 +690,12 @@ function SubagentDetails({ scope, onCollapse }: { scope: TraceScope; onCollapse:
     LATEST_TRACE_PAGE,
   );
   const window = useMemo(() => ({ ...cursor, ...(path.length ? { path } : {}) }), [cursor, path]);
-  const { page, isNavigating, timedOut } = useTracePage(connection, target, window, revision);
+  const { page, isNavigating, timedOut } = useTracePage(
+    active ? connection : null,
+    target,
+    window,
+    revision,
+  );
   const projection = useMemo(() => {
     const events = page?.events.map(eventFromTraceRow) ?? [];
     return { blocks: timelineBlocks(events), indexes: new Map(events.map((ev, i) => [ev, i])) };
@@ -695,7 +716,7 @@ function SubagentDetails({ scope, onCollapse }: { scope: TraceScope; onCollapse:
   const usage = page?.usage;
   const reset = () => setCursor(LATEST_TRACE_PAGE);
   return (
-    <div className="subagent-details subagent-body">
+    <>
       {loading && (
         <div className="subagent-loading" role="status">
           {loading}
@@ -804,7 +825,7 @@ function SubagentDetails({ scope, onCollapse }: { scope: TraceScope; onCollapse:
         label="Collapse subagent"
         action="trace.subagent_toggle"
       />
-    </div>
+    </>
   );
 }
 
@@ -924,7 +945,7 @@ function StepBox({
     reset("step:");
     setToggled(false);
   };
-  const fold = useStepFold(open);
+  const fold = useChatFold(open);
   if (events.length === 0 && live == null && liveSince == null) return null;
   const toggle = () => {
     fold.prepare("top");
@@ -979,21 +1000,17 @@ function StepBox({
         {!open && tools.length > 0 && <StepTools tools={tools} />}
       </div>
       {fold.mounted && (
-        <div className="step-fold-body" ref={fold.body} inert={!open}>
-          <div className="step-fold-slice">
-            <div className="events-list">
-              {items}
-              <BottomCollapse
-                onClick={() => {
-                  fold.prepare("bottom");
-                  close();
-                }}
-                label="Collapse steps"
-                action="trace.step_toggle"
-              />
-            </div>
-          </div>
-        </div>
+        <ChatFoldBody body={fold.body} inner={fold.inner} open={open} className="events-list">
+          {items}
+          <BottomCollapse
+            onClick={() => {
+              fold.prepare("bottom");
+              close();
+            }}
+            label="Collapse steps"
+            action="trace.step_toggle"
+          />
+        </ChatFoldBody>
       )}
     </div>
   );

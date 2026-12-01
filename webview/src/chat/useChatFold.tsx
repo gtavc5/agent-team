@@ -1,5 +1,6 @@
-import { useLayoutEffect, useRef, useState } from "react";
-import "./stepFold.css";
+import { useLayoutEffect, useRef, useState, type RefObject, type ReactNode } from "react";
+import { beginTopFold, trackFoldMotion } from "../viewport/transcriptTailSlack";
+import "./chatFold.css";
 
 type Edge = "top" | "bottom";
 const rect = (el: Element) => el.getBoundingClientRect();
@@ -14,14 +15,42 @@ type Gesture = {
   offset: number;
   animate: boolean;
   visible: boolean;
+  release?: () => void;
 };
 
-// Only reader gestures animate. Restored choices, streaming steps and virtual
-// window remounts always start at their intrinsic, settled height.
-export function useStepFold(open: boolean) {
+type BodyRef = RefObject<HTMLDivElement | null>;
+
+export function ChatFoldBody({
+  body,
+  inner,
+  open,
+  className,
+  children,
+}: {
+  body: BodyRef;
+  inner: BodyRef;
+  open: boolean;
+  className: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className="chat-fold-body" ref={body} inert={!open}>
+      <div className="chat-fold-slice">
+        <div ref={inner} className={className}>
+          {children}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// A gesture, not a change in intrinsic height, starts the motion. Restored
+// choices, trace pages and virtual window remounts use their settled layout.
+export function useChatFold(open: boolean) {
   const header = useRef<HTMLDivElement>(null);
   const toggle = useRef<HTMLButtonElement>(null);
   const body = useRef<HTMLDivElement>(null);
+  const inner = useRef<HTMLDivElement>(null);
   const [exiting, setExiting] = useState(false);
   const gesture = useRef<Gesture | null>(null);
 
@@ -36,7 +65,8 @@ export function useStepFold(open: boolean) {
       (edge === "bottom" || visible) &&
       !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     const clip = body.current;
-    const list = clip?.querySelector(".events-list");
+    const content = inner.current;
+    const height = clip ? rect(clip).height : 0;
     gesture.current = {
       edge,
       host,
@@ -44,8 +74,10 @@ export function useStepFold(open: boolean) {
       visible,
       anchor: edge === "bottom" ? rect(head.parentElement!).bottom : bounds.top,
       headerHeight: bounds.height,
-      height: clip ? rect(clip).height : 0,
-      offset: clip && list ? rect(list).top - rect(clip).top : 0,
+      height,
+      release:
+        visible && host && edge === "top" ? beginTopFold(host, open ? height : 0) : undefined,
+      offset: clip && content ? rect(content).top - rect(clip).top : 0,
     };
     setExiting(open && animate);
   }
@@ -55,7 +87,7 @@ export function useStepFold(open: boolean) {
     gesture.current = null;
     const head = header.current;
     if (!action || !head) return;
-    const { edge, host, anchor, animate } = action;
+    const { edge, host, anchor, animate, release } = action;
     const group = head.parentElement!;
     const bottom = edge === "bottom";
     const pin = () => {
@@ -67,14 +99,15 @@ export function useStepFold(open: boolean) {
     // finish that could steal it back from the composer or another control.
     if (bottom) toggle.current?.focus({ preventScroll: true });
     const clip = body.current;
-    if (!animate || !clip) {
+    const content = inner.current;
+    if (!animate || !clip || !content) {
       if (bottom || action.visible) pin();
+      release?.();
       return;
     }
     clip.style.removeProperty("height");
-    const list = clip.querySelector<HTMLElement>(".events-list")!;
-    const gap = parseFloat(getComputedStyle(list).marginTop) || 0;
-    const full = rect(list).height + gap;
+    const gap = parseFloat(getComputedStyle(content).marginTop) || 0;
+    const full = rect(content).height + gap;
     const limit = host?.clientHeight || window.innerHeight;
     const cap = Math.min(full, limit);
     const start = Math.min(action.height, cap);
@@ -84,14 +117,14 @@ export function useStepFold(open: boolean) {
     const from = bottom ? offset - (action.height - start) : action.height ? offset : -cap;
     const to = bottom ? from : open ? 0 : -start;
     group.dataset.folding = "";
-    clip.style.setProperty("--step-viewport", `${limit}px`);
+    clip.style.setProperty("--fold-viewport", `${limit}px`);
     // Fractional tracks follow the intrinsic size if summary details arrive
     // during the reveal. At 1fr the visible viewport is already fully laid out.
     const size = clip.animate(
       { gridTemplateRows: [`${cap ? start / cap : 0}fr`, open ? "1fr" : "0fr"] },
       timing,
     );
-    const slide = list.animate(
+    const slide = content.animate(
       [from, to].map((y) => ({ transform: `translateY(${y}px)` })),
       timing,
     );
@@ -118,16 +151,9 @@ export function useStepFold(open: boolean) {
       },
       { signal: input.signal },
     );
-    let anchored = true;
-    const release = () => {
-      anchored = false;
-      cancelAnimationFrame(frame);
-    };
-    if (bottom && host) {
-      for (const event of ["wheel", "pointerdown", "keydown"])
-        host.addEventListener(event, release, { passive: true, signal: input.signal });
-    }
+    const untrack = host && trackFoldMotion(host, settle);
     function cancel() {
+      untrack?.();
       input.abort();
       cancelAnimationFrame(frame);
       size.onfinish = null;
@@ -135,17 +161,26 @@ export function useStepFold(open: boolean) {
       slide.cancel();
       chips?.cancel();
       delete group.dataset.folding;
-      clip!.style.removeProperty("--step-viewport");
+      clip!.style.removeProperty("--fold-viewport");
     }
-    size.onfinish = () => {
+    function settle() {
       // Keep zero height until React removes the exiting subtree.
-      if (!open) clip.style.height = "0px";
+      if (!open) clip!.style.height = "0px";
       cancel();
-      if (bottom && anchored) pin();
+      pin();
+      release?.();
       setExiting(false);
+    }
+    size.onfinish = settle;
+    // Settle before native input moves the viewport. In particular, no later
+    // trace response or finish handler may take scrolling back from the reader.
+    for (const event of ["wheel", "touchstart", "pointerdown", "keydown"])
+      host?.addEventListener(event, settle, { capture: true, passive: true, signal: input.signal });
+    return () => {
+      cancel();
+      release?.();
     };
-    return cancel;
   }, [open]);
 
-  return { header, toggle, body, mounted: open || exiting, prepare };
+  return { header, toggle, body, inner, mounted: open || exiting, prepare };
 }

@@ -3,6 +3,7 @@ import type {} from "@vitest/browser-playwright";
 import { afterEach, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import journey from "../../../service/tests/corpus/anon-journey.jsonl?raw";
+import { readTracePage } from "../../../shared/subagent-trace";
 import { loadMath, MdBlock } from "../../src/chat/markdown";
 import { EventItem, MessageItem, StepGroup } from "../../src/chat/messages";
 import { FileOpenContext } from "../../src/chat/fileRef";
@@ -27,8 +28,8 @@ import {
 } from "../helpers/appBrowserKit";
 import { nextPaint, rowOffset, scrollGap, scrollTo, themedViewport } from "../helpers/browser";
 import { paintedContrast } from "../helpers/contrast";
-import { agent as makeAgent, message, workspace } from "../helpers/fixtures";
-import { renderTranscript, Transcript } from "../helpers/transcriptBrowserKit";
+import { agent as makeAgent, message, subagentEvent, workspace } from "../helpers/fixtures";
+import { Transcript } from "../helpers/transcriptBrowserKit";
 import "../../src/fonts/sarasa-mono-sc/regular/result.css";
 import "../../src/fonts/sarasa-mono-sc/bold/result.css";
 import "../../src/styles.css";
@@ -599,7 +600,7 @@ it.each(readerViewports)(
     historyPage(chat.id, [{ ...source, events: trace("Reasoning in the reader room") }]);
     fireEvent.click(get("#msg-m1 .trace-header-toggle"));
     expect(row("m1").textContent).toContain("Reasoning in the reader room");
-    const [entering] = get(".step-fold-body").getAnimations();
+    const [entering] = get(".chat-fold-body").getAnimations();
     entering.pause();
     fireEvent.click(get("#msg-m1 .btn-quote"));
     expect(get("button.quote-bar-content")).not.toBeNull();
@@ -788,31 +789,31 @@ it.each([
 const traceRows = (length: number) =>
   Array.from({ length }, (_, i) => ({ kind: "thinking", content: `Trace row ${i}.` }));
 
-it("focuses the correct trace scope after collapsing an offscreen detail", async () => {
-  await themedViewport(390, 720, "dark");
-  const { container, getByRole } = renderTranscript(
-    <>
-      <div style={{ flex: "none", height: 500 }} />
-      <StepGroup group={{ step: 0, events: traceRows(24) }} />
-    </>,
-    { height: 340 },
-  );
-  const scroller = get(".messages", container);
-  const toggle = getByRole("button", { name: "Expand steps" });
-  await click(toggle);
-  await expect.poll(() => container.querySelector("[data-folding]")).toBeNull();
-  const footer = get(".trace-collapse", container);
-  footer.focus();
-  expect(box(footer).height).toBeGreaterThanOrEqual(44);
-  expect(box(toggle).bottom).toBeLessThan(box(scroller).top);
-  await enter();
-  await expect.poll(() => footer.isConnected).toBe(false);
-  expect(document.activeElement).toBe(toggle);
-  expect(toggle.matches(":focus-visible")).toBe(true);
-  expect(toggle.getAttribute("aria-expanded")).toBe("false");
-  expect(box(toggle).top).toBeGreaterThanOrEqual(box(scroller).top - 1);
-  expect(box(toggle).bottom).toBeLessThanOrEqual(box(scroller).bottom + 1);
+const traceTask = (taskId: string, events: StreamEvent[]) => ({
+  kind: "subagent_start",
+  content: "",
+  subagent: { taskId, description: taskId, events },
 });
+const y = (el: Element) => box(el).top;
+const maxTop = (el: HTMLElement) => el.scrollHeight - el.clientHeight;
+const placeIn = (scroll: HTMLElement) => (el: HTMLElement, offset: number) =>
+  scrollAndPaint(scroll, scroll.scrollTop + rowOffset(scroll, el) - offset);
+const hold = (el: Element, before: number) =>
+  expect(Math.abs(y(el) - before)).toBeLessThanOrEqual(1);
+// Seek real Chromium animations, independent of the runner's frame rate.
+async function seekFold(group: HTMLElement, ms: number, reduce = false) {
+  const motion = group.getAnimations({ subtree: true });
+  expect(group.hasAttribute("data-folding")).toBe(!reduce);
+  expect(motion.length === 0).toBe(reduce);
+  for (const anim of motion) {
+    if (ms === 280) anim.finish();
+    else {
+      anim.pause();
+      anim.currentTime = ms;
+    }
+  }
+  await nextPaint();
+}
 
 it.each([
   { count: 2, width: 390, theme: "dark", clamp: false, reduce: false },
@@ -834,29 +835,15 @@ it.each([
     const head = get(".step-header", group),
       toggle = get("button", head),
       prose = get("#msg-m12 .message-content > div > p");
-    const y = (el: Element) => box(el).top;
-    const hold = (el: Element, before: number) =>
-      expect(Math.abs(y(el) - before)).toBeLessThanOrEqual(1);
     const body = () => get(".events-list", group);
-    // Seek Chromium's real animations so the midpoint is sampled even on a busy CI worker.
     async function sample(ms: number, target: Element, expected: number) {
-      const motion = group.getAnimations({ subtree: true });
-      expect(motion.length === 0).toBe(reduce);
-      for (const anim of motion) {
-        if (ms === 280) anim.finish();
-        else {
-          anim.pause();
-          anim.currentTime = ms;
-        }
-      }
-      await nextPaint();
+      await seekFold(group, ms, reduce);
       if (clamp && target === prose && !scroll.scrollTop)
         expect(y(prose)).toBeLessThanOrEqual(expected + 1);
       else hold(target, expected);
       if (width === 390) hold(get(".step-summary", head), y(head) + 2);
     }
-    const place = (el: HTMLElement, y: number) =>
-      scrollAndPaint(scroll, scroll.scrollTop + rowOffset(scroll, el) - y);
+    const place = placeIn(scroll);
     await place(head, 56);
     const top = y(head),
       folded = y(prose);
@@ -876,7 +863,11 @@ it.each([
         expect(middle - folded).toBeLessThan(Math.min(box(body()).height, scroll.clientHeight));
       const footer = get(".trace-collapse", group),
         tail = body().querySelectorAll<HTMLElement>(".event")[count - 1];
-      if (edge === "bottom") await place(footer, scroll.clientHeight / 2);
+      if (edge === "bottom") {
+        await place(footer, scroll.clientHeight / 2);
+        if (width === 390) expect(box(footer).height).toBeGreaterThanOrEqual(44);
+        if (count === 80) expect(box(toggle).bottom).toBeLessThan(box(scroll).top);
+      }
       if (edge === "bottom" && count === 80 && !clamp) {
         append(prompt(59));
         await nextPaint();
@@ -914,9 +905,211 @@ it.each([
       if (edge === "bottom") {
         expect(document.activeElement).toBe(toggle);
         expect(toggle.getAttribute("aria-expanded")).toBe("false");
-        if (clamp) expect(scroll.scrollTop).toBe(0);
+        if (clamp) {
+          expect(scroll.scrollTop).toBe(0);
+          expect(box(toggle).top).toBeGreaterThanOrEqual(box(scroll).top - 1);
+          expect(box(toggle).bottom).toBeLessThanOrEqual(box(scroll).bottom + 1);
+        }
       }
     }
+    if (width === 1280) {
+      fireEvent.click(toggle);
+      await seekFold(group, 280);
+      const footer = get(".trace-collapse", group);
+      await place(footer, scroll.clientHeight / 2);
+      fireEvent.click(footer);
+      await seekFold(group, 110);
+      fireEvent.click(get(".jump-latest"));
+      await nextPaint();
+      expect(scrollGap(scroll)).toBeLessThanOrEqual(1);
+    }
+  },
+);
+
+it.each([false, true])("pins StepBox at the tail with exact slack (reduce=%s)", async (reduce) => {
+  await emulateMotion(reduce ? "reduce" : "no-preference");
+  const { scroll, historyPage, streamText } = await boot(1280, "light");
+  historyPage(chat.id, [
+    ...history(12),
+    prompt(12, { events: traceRows(80) }),
+    prompt(13, { status: "streaming" }),
+  ]);
+  await bottom(scroll);
+  const group = get("#msg-m12 .step-group"),
+    head = get(".step-header", group);
+  const toggle = get("button", head),
+    tail = row("m13");
+  const natural = maxTop(scroll);
+  fireEvent.click(toggle);
+  await seekFold(group, 280, reduce);
+  const pinned = natural + 160;
+  await scrollAndPaint(scroll, pinned);
+  const top = y(head);
+  expect(top).toBeGreaterThan(box(scroll).top);
+  fireEvent.click(toggle);
+  for (const t of reduce ? [280] : [0, 110, 279, 280]) {
+    await seekFold(group, t, reduce);
+    hold(head, top);
+  }
+  expect(maxTop(scroll)).toBeCloseTo(pinned, 0);
+  expect(get(".chat-fold-body", group)).toBeNull();
+  await scrollAndPaint(scroll, pinned - 40);
+  hold(head, top + 40);
+  expect(maxTop(scroll)).toBeCloseTo(pinned - 40, 0);
+  const text = get(".message-content p", tail),
+    textTop = y(text);
+  const tailHeight = box(tail).height;
+  streamText("m13", "\n\nA real new line of text.");
+  await nextPaint();
+  const growth = box(tail).height - tailHeight;
+  expect(growth).toBeGreaterThan(1);
+  expect(growth).toBeLessThan(120);
+  hold(text, textTop);
+  expect(maxTop(scroll)).toBeCloseTo(pinned - 40, 0);
+  if (reduce) {
+    fireEvent.wheel(scroll, { deltaY: 50 }); // Already at the padded maximum: no scroll event.
+    expect(maxTop(scroll)).toBeCloseTo(natural + growth, 0);
+    await scrollAndPaint(scroll, 0);
+  } else {
+    fireEvent.click(toggle);
+    await seekFold(group, 280);
+    hold(head, top + 40);
+    fireEvent.click(toggle);
+    await seekFold(group, 0);
+  }
+  fireEvent.click(get(".jump-latest"));
+  expect(group.hasAttribute("data-folding")).toBe(false);
+  await bottom(scroll);
+  expect(box(tail).bottom).toBeLessThanOrEqual(box(scroll).bottom);
+  expect(maxTop(scroll)).toBeCloseTo(natural + box(tail).height - tailHeight, 0);
+});
+
+it.each([false, true])(
+  "anchors SubAgentItem through fold and paging (reduce=%s)",
+  async (reduce) => {
+    await emulateMotion(reduce ? "reduce" : "no-preference");
+    const { scroll, sock, receive, historyPage, view } = await boot(390, "dark");
+    const parent = subagentEvent("subagent_start", "parent");
+    const child = traceTask("child", traceRows(2));
+    const trace = [traceTask("parent", [...traceRows(23), child, ...traceRows(24)])];
+    historyPage(chat.id, [...history(12), prompt(12, { events: [parent] }), prompt(13)]);
+    await bottom(scroll);
+    const group = get("#msg-m12 .subagent-item");
+    const toggle = get(".trace-header-toggle", group),
+      caret = get(".trace-caret", toggle);
+    const prose = get("#msg-m12 .message-content > div > p");
+    const body = () => get(":scope > .chat-fold-body", group);
+    const place = placeIn(scroll);
+    const supply = (count: number) => {
+      const requests = sock.frames("load_subagent_trace");
+      expect(requests).toHaveLength(count);
+      const req = requests[count - 1];
+      receive(readTracePage(req.requestId as number, trace, "parent", req));
+    };
+    const natural = maxTop(scroll);
+    const top = y(toggle);
+    fireEvent.click(toggle);
+    await seekFold(group, 110, reduce);
+    expect(get(".subagent-loading", group).textContent).toContain("Loading trace");
+    const reveal = body()?.getAnimations()[0];
+    supply(1);
+    expect(body()?.getAnimations()[0]).toBe(reveal);
+    expect(get(".subagent-loading", group)).toBeNull();
+    hold(toggle, top);
+    await seekFold(group, 280, reduce);
+    expect(box(get(".subagent-details", group)).height).toBeGreaterThan(scroll.clientHeight);
+
+    await place(toggle, 70);
+    const reading = y(toggle);
+    fireEvent.click(view.getByRole("button", { name: "Earlier" }));
+    expect(get(".subagent-loading", group).textContent).toContain("Loading page");
+    await nextPaint();
+    supply(2);
+    await nextPaint();
+    hold(toggle, reading);
+    expect(group.getAnimations({ subtree: true })).toEqual([]);
+    expect(group.hasAttribute("data-folding")).toBe(false);
+    const nested = get(".subagent-item", group);
+    await place(nested, scroll.clientHeight / 2);
+    fireEvent.click(get(".trace-header-toggle", nested));
+    await seekFold(nested, 110, reduce);
+    expect(group.hasAttribute("data-folding")).toBe(false);
+    supply(3);
+    await seekFold(nested, 280, reduce);
+    expect(nested.textContent).toContain("Trace row 1.");
+
+    // Production trace pages flatten tool rows. Mount an open StepBox here to
+    // exercise both shared-body types under a folding parent, without changing that UI.
+    const island = render(<StepGroup defaultOpen group={{ step: 0, events: traceRows(2) }} />, {
+      baseElement: get(".subagent-trace-page", group),
+    });
+    const nestedBody = get(".chat-fold-body", island.container);
+    const footer = get(":scope > .trace-collapse-footer button", get(".subagent-details", group));
+    await scrollAndPaint(scroll, maxTop(scroll) - 40);
+    expect(box(footer).top).toBeGreaterThan(box(scroll).top);
+    const anchor = y(prose),
+      transform = styleOf(caret).transform;
+    footer.focus({ preventScroll: true });
+    fireEvent.click(footer);
+    expect(document.activeElement).toBe(toggle);
+    await seekFold(group, 110, reduce);
+    hold(prose, anchor);
+    if (!reduce) {
+      expect(styleOf(nestedBody).display).toBe("flow-root");
+      expect(nested.hasAttribute("data-folding")).toBe(false);
+      expect(styleOf(caret).transform).not.toBe(transform);
+      expect(styleOf(caret).transform).not.toBe("none");
+      expect(box(body()).height).toBeGreaterThan(0);
+      expect(box(body()).height).toBeLessThan(scroll.clientHeight);
+    }
+    await seekFold(group, 280, reduce);
+    hold(prose, anchor);
+    expect(get(".subagent-details", group)).toBeNull();
+    expect(maxTop(scroll)).toBeCloseTo(natural, 0);
+    const header = y(toggle);
+    fireEvent.click(toggle);
+    supply(4);
+    await seekFold(group, 280, reduce);
+    hold(toggle, header);
+    await scrollAndPaint(scroll, natural + 40);
+    const pinned = y(toggle);
+    fireEvent.click(toggle);
+    await seekFold(group, 110, reduce);
+    hold(toggle, pinned);
+    await seekFold(group, 280, reduce);
+    hold(toggle, pinned);
+    expect(maxTop(scroll)).toBeCloseTo(natural + 40, 0);
+  },
+);
+
+it.each([false, true])(
+  "keeps a late first trace page at the reader's offset (takeover=%s)",
+  async (takeover) => {
+    await emulateMotion("no-preference");
+    const { scroll, sock, historyPage, receive, streamText } = await boot(1280, "light");
+    const parent = subagentEvent("subagent_start", "task", { description: "Trace" });
+    historyPage(chat.id, [...history(10), prompt(10, { events: [parent], status: "streaming" })]);
+    await bottom(scroll);
+    const group = get("#msg-m10 .subagent-item"),
+      toggle = get(".trace-header-toggle", group);
+    fireEvent.click(toggle);
+    await seekFold(group, takeover ? 110 : 280);
+    if (takeover) {
+      fireEvent.wheel(scroll, { deltaY: -60 });
+      await scrollAndPaint(scroll, scroll.scrollTop - 60);
+    }
+    expect(group.hasAttribute("data-folding")).toBe(false);
+    const top = y(toggle),
+      req = sock.frames("load_subagent_trace")[0];
+    const trace = [traceTask("task", traceRows(24))];
+    receive(readTracePage(req.requestId as number, trace, "task", req));
+    streamText("m10", "\n\nLater streaming text.");
+    await nextPaint();
+    expect(
+      group.getAnimations({ subtree: true }).filter((a) => !(a instanceof CSSTransition)),
+    ).toEqual([]);
+    expect(group.textContent).toContain("Trace row 23.");
+    hold(toggle, top);
   },
 );
 

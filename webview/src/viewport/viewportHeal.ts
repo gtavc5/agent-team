@@ -1,3 +1,5 @@
+import { hasTranscriptTailSlack } from "./transcriptTailSlack";
+
 // iOS standalone (home-screen) web apps have a WebKit bug: the first time the
 // software keyboard opens, the layout viewport shrinks by roughly the height
 // of Safari's toolbar (~59px) and never grows back for the rest of the
@@ -40,7 +42,7 @@ export function isTextInput(el: Element | null): boolean {
 }
 
 export function isAtBottom(el: HTMLElement, slack = 4): boolean {
-  return el.scrollHeight - el.clientHeight - el.scrollTop <= slack;
+  return !hasTranscriptTailSlack(el) && el.scrollHeight - el.clientHeight - el.scrollTop <= slack;
 }
 
 // When a scroller's box changes size (keyboard in/out, the viewport heal),
@@ -55,6 +57,11 @@ export function settleScroller(el: HTMLElement | null, stickToBottom: boolean): 
   if (!el || el.clientHeight === 0) return;
   const max = Math.max(0, el.scrollHeight - el.clientHeight);
   const target = stickToBottom ? max : Math.min(Math.max(0, el.scrollTop), max);
+  // A compositor nudge at a held tail would look like upward reader input.
+  if (hasTranscriptTailSlack(el)) {
+    el.scrollTop = target;
+    return;
+  }
   el.scrollTop = target === max ? Math.max(0, target - 1) : target + 1;
   requestAnimationFrame(() => {
     el.scrollTop = target;

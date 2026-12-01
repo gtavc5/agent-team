@@ -1275,8 +1275,8 @@ export function App() {
                       </LocalDayProvider>
                     </FileOpenContext.Provider>
                   </SubagentTraceContext.Provider>
+                  <div aria-hidden="true" style={{ overflowAnchor: "none" }} />
                 </div>
-                <div aria-hidden="true" />
               </div>
 
               <div className="input-area">

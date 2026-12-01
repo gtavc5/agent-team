@@ -58,6 +58,7 @@ export function useTranscriptWindow({
   prependAnchor,
   jumpId,
   scroller,
+  onRowsResize,
 }: {
   workspaceId: string | undefined;
   messages: Message[] | undefined;
@@ -65,6 +66,7 @@ export function useTranscriptWindow({
   prependAnchor: Extract<ReadingPosition, { following: false }> | undefined;
   jumpId: string | undefined;
   scroller: RefObject<HTMLDivElement | null>;
+  onRowsResize: () => void;
 }) {
   const messages = supplied ?? EMPTY_MESSAGES;
   const measured = useRef(new WeakMap<Message, { width: number; height: number }>());
@@ -161,6 +163,7 @@ export function useTranscriptWindow({
     const host = scroller.current;
     if (!list || !host || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver((entries) => {
+      onRowsResize();
       const width = list.clientWidth;
       const height = host.clientHeight;
       const previous = observedBox.current;
@@ -187,7 +190,16 @@ export function useTranscriptWindow({
     observer.observe(host);
     for (const row of list.querySelectorAll("[data-transcript-row]")) observer.observe(row);
     return () => observer.disconnect();
-  }, [workspaceId, scroller, indices, messages.length, getReadingPosition, measureRows, moveTo]);
+  }, [
+    workspaceId,
+    scroller,
+    indices,
+    messages.length,
+    getReadingPosition,
+    measureRows,
+    moveTo,
+    onRowsResize,
+  ]);
 
   function track(el: HTMLElement, following: boolean, backfill = false): boolean {
     const { start, end } = range;

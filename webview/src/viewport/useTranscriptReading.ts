@@ -7,6 +7,7 @@ import {
   restoreReadingPosition,
   type ReadingPosition,
 } from "./readingAnchor";
+import { attachTranscriptTailSlack, watchForwardTranscriptScroll } from "./transcriptTailSlack";
 import { useTranscriptWindow } from "./useTranscriptWindow";
 import { healViewport, isAtBottom, settleScroller } from "./viewportHeal";
 import { useVisualViewport } from "./useVisualViewport";
@@ -59,6 +60,8 @@ export function useTranscriptReading({
   const readingPositions = useRef(new Map<string, ReadingPosition>());
   const readingSession = useRef<string | null>(null);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
+  const tailSlack = useRef<ReturnType<typeof attachTranscriptTailSlack> | null>(null);
+  const reconcileTailSlack = useCallback(() => tailSlack.current?.reconcile(), []);
 
   const saveReadingPosition = useCallback(() => {
     const ws = activeWsRef.current;
@@ -104,6 +107,7 @@ export function useTranscriptReading({
     prependAnchor,
     jumpId: pendingJump && pendingJump.wsId === activeWsId ? `msg-${pendingJump.msgId}` : undefined,
     scroller: messagesContainerRef,
+    onRowsResize: reconcileTailSlack,
   });
   const { moveTo: setTranscriptPosition } = transcript;
   const jumpHighlightTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -117,11 +121,18 @@ export function useTranscriptReading({
 
   const startJump = useCallback(
     (wsId: string, msgId: string, fromSearch: boolean) => {
+      const el = messagesContainerRef.current;
+      tailSlack.current?.finishMotions();
+      if (el && wsId === readingSession.current && tailSlack.current?.active) {
+        tailSlack.current.clear();
+        jumpScrollTopRef.current = lastScrollTopRef.current = el.scrollTop;
+        saveReadingPosition();
+      }
       clearJumpHighlight();
       setHighlightMsgId(null);
       setPendingJump({ wsId, msgId, pages: 0, fromSearch });
     },
-    [clearJumpHighlight],
+    [clearJumpHighlight, saveReadingPosition],
   );
   const jumpToMessageInActiveWs = useCallback(
     (msgId: string) => {
@@ -227,6 +238,41 @@ export function useTranscriptReading({
     setLatestVisible(isLatestMessageVisible(el, latestId));
   }, []);
 
+  useLayoutEffect(() => {
+    const host = messagesContainerRef.current;
+    const content = transcript.content.current;
+    if (!host || !content) return;
+    const reader = attachTranscriptTailSlack(host, content, () => {
+      if (readingSession.current !== activeWsIdRef.current) return;
+      stuckToBottomRef.current = false;
+      lastScrollTopRef.current = host.scrollTop;
+      setFollowing(false);
+      saveReadingPosition();
+      syncLatestVisible();
+    });
+    tailSlack.current = reader;
+    const unwatch = watchForwardTranscriptScroll(
+      host,
+      () =>
+        readingSession.current === activeWsIdRef.current &&
+        (reader.active || (!stuckToBottomRef.current && isAtBottom(host, 1))),
+      () => {
+        reader.clear();
+        const following = isAtBottom(host, 1);
+        stuckToBottomRef.current = following;
+        lastScrollTopRef.current = host.scrollTop;
+        setFollowing(following);
+        saveReadingPosition();
+        syncLatestVisible();
+      },
+    );
+    return () => {
+      unwatch();
+      reader.dispose();
+      tailSlack.current = null;
+    };
+  }, [activeWs?.id, saveReadingPosition, syncLatestVisible, transcript.content]);
+
   const onMessagesScrollTrack = () => {
     const el = messagesContainerRef.current;
     if (!el) return;
@@ -243,10 +289,13 @@ export function useTranscriptReading({
     jumpScrollTopRef.current = null;
     if (jumpTop === el.scrollTop || readingSession.current !== activeWsIdRef.current) return;
     const moved = el.scrollTop !== lastScrollTopRef.current;
+    const upward = el.scrollTop < lastScrollTopRef.current;
+    const hadSlack = tailSlack.current?.active;
     const wasFollowing = stuckToBottomRef.current;
+    if (upward) tailSlack.current?.trim(el.scrollTop);
     const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (distFromBottom <= 1) stuckToBottomRef.current = true;
-    else if (moved && (el.scrollTop < lastScrollTopRef.current || distFromBottom > 150)) {
+    if (!(hadSlack && upward) && isAtBottom(el, 1)) stuckToBottomRef.current = true;
+    else if (moved && (upward || distFromBottom > 150)) {
       stuckToBottomRef.current = false;
     }
     lastScrollTopRef.current = el.scrollTop;
@@ -267,13 +316,15 @@ export function useTranscriptReading({
     let height = el.clientHeight;
     let range = el.scrollHeight - height;
     const ro = new ResizeObserver(() => {
+      const hadSlack = tailSlack.current?.active;
+      reconcileTailSlack();
       const nextHeight = el.clientHeight;
       const nextRange = el.scrollHeight - nextHeight;
       const gap = nextRange - el.scrollTop;
       if (readingSession.current === activeWsIdRef.current) {
         // A collapse or taller viewport can reach the end without a scroll
         // event. Never reattach a historical reader because content grew.
-        if (!stuckToBottomRef.current && nextRange < range && gap <= 8) {
+        if (!hadSlack && !stuckToBottomRef.current && nextRange < range && gap <= 8) {
           stuckToBottomRef.current = true;
           lastScrollTopRef.current = el.scrollTop;
           setFollowing(true);
@@ -287,6 +338,7 @@ export function useTranscriptReading({
           el.scrollTop = el.scrollHeight;
         } else if (
           !stuckToBottomRef.current &&
+          !tailSlack.current?.pending &&
           Math.abs(el.scrollTop - lastScrollTopRef.current) < 1
         ) {
           // Safari may not anchor a row when a deferred detail, font, or
@@ -306,7 +358,7 @@ export function useTranscriptReading({
     ro.observe(el);
     if (el.firstElementChild) ro.observe(el.firstElementChild);
     return () => ro.disconnect();
-  }, [activeWs?.id, saveReadingPosition, syncLatestVisible]);
+  }, [activeWs?.id, reconcileTailSlack, saveReadingPosition, syncLatestVisible]);
 
   const followTail = useCallback(
     (el: HTMLElement) => {
@@ -331,6 +383,7 @@ export function useTranscriptReading({
   // while something streams (or just finished): a reply growing because the
   // reader opened a box must stay where they tapped.
   useLayoutEffect(() => {
+    reconcileTailSlack();
     const geometryChanged = committedGeometry.current !== transcript.geometry;
     committedGeometry.current = transcript.geometry;
     const msgs = transcriptMessages;
@@ -411,6 +464,7 @@ export function useTranscriptReading({
       geometryChanged &&
       !pending &&
       !stuckToBottomRef.current &&
+      !tailSlack.current?.pending &&
       !saved.following &&
       Math.abs(el.scrollTop - lastScrollTopRef.current) < 1 &&
       readingAnchorElement(el, saved.id)
@@ -430,6 +484,7 @@ export function useTranscriptReading({
     followTail,
     loadMessages,
     onMessagesScroll,
+    reconcileTailSlack,
     setTranscriptPosition,
     saveReadingPosition,
     snapshotReady,
@@ -465,11 +520,13 @@ export function useTranscriptReading({
   const jumpToLatest = () => {
     const el = messagesContainerRef.current;
     if (!el) return;
+    tailSlack.current?.finishMotions();
     setPendingJump(null);
     clearJumpHighlight();
     setHighlightMsgId(null);
     jumpScrollTopRef.current = null;
     anchorRef.current = null;
+    tailSlack.current?.clear();
     stuckToBottomRef.current = true;
     setTranscriptPosition({ following: true });
     el.scrollTop = el.scrollHeight;
@@ -492,6 +549,8 @@ export function useTranscriptReading({
       const target = document.getElementById(`msg-${jump.msgId}`);
       const scroller = messagesContainerRef.current;
       if (!target || !scroller?.contains(target)) return;
+      tailSlack.current?.finishMotions();
+      tailSlack.current?.clear();
       setPendingJump(null);
       setHighlightMsgId(jump.msgId);
       stuckToBottomRef.current = false;

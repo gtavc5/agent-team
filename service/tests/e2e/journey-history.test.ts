@@ -223,7 +223,7 @@ it("reads every history window, preserves the reconnect anchor and restores evic
         .getByRole("button", { name: "Collapse steps" })
         .click();
       // The closing motion pins the clicked edge until the fold body unmounts.
-      await pressure.locator(".step-fold-body").waitFor({ state: "detached" });
+      await pressure.locator(".chat-fold-body").waitFor({ state: "detached" });
       await clipAnchor(pressure);
       await settle();
       const anchor = (await visible())[0];
