@@ -16,12 +16,15 @@ export const login =
 type Policy = SessionConfig["piAcp"];
 const profile = "antigravity-acp-provider";
 const moveStore = "Back up and move the managed gemini directory aside.";
+
+// Probe runtime binary candidates in the exact precedence order used by pi-antigravity-acp-provider.
 export function inspectAcpRuntime(env = process.env, cwd = process.cwd()) {
   const home = path.dirname(hostPaths(env).gemini);
   const override = expandHome(env.AGY_ACP_BIN?.trim() ?? "", home);
   const binary = "agy_acp_server.par";
   if (override)
     return { ready: executable(path.resolve(cwd, override)), value: override, source: "env" };
+
   const managed = path.join(home, ".local/opt/agy-acp/current");
   const local = path.join(home, ".local/bin", binary);
   for (const name of [binary, "agy_acp_server.exe"]) {
@@ -29,9 +32,11 @@ export function inspectAcpRuntime(env = process.env, cwd = process.cwd()) {
     if (executable(value)) return { ready: true, value, source: "managed" };
   }
   if (executable(local)) return { ready: true, value: local, source: "user-bin" };
+
   const value = findExecutable(binary, env);
   return { ready: !!value, value: value ?? "", source: value ? "path" : "missing" };
 }
+
 function record(file: string) {
   const value = readJson<unknown>(file);
   if (value === undefined) return;
@@ -39,6 +44,7 @@ function record(file: string) {
     throw Error("expected a JSON object");
   return value as Record<string, unknown>;
 }
+
 function mapping(source: string, managed: string, write = false) {
   const host = path.resolve(source, profile, "gemini"),
     local = path.resolve(managed, profile, "gemini");
@@ -60,6 +66,7 @@ function mapping(source: string, managed: string, write = false) {
   }
   return host;
 }
+
 export function inspectPiAcpLocalAuth(host: string, managed: string, env: NodeJS.ProcessEnv) {
   const result = (status: string, source: string, reason: string, nextStep = login) => ({
     status,
@@ -67,12 +74,14 @@ export function inspectPiAcpLocalAuth(host: string, managed: string, env: NodeJS
     reason,
     nextStep: status === "present" ? undefined : nextStep,
   });
+
   let store: string;
   try {
     store = path.join(mapping(host, managed), ACP);
   } catch (e) {
     return result("conflict", path.join(managed, profile), String(e), moveStore);
   }
+
   let file = path.join(host, "auth.json");
   try {
     const auth = record(file) ?? record((file = path.join(managed, "auth.json")));
@@ -81,6 +90,7 @@ export function inspectPiAcpLocalAuth(host: string, managed: string, env: NodeJS
       return result("present", file, "Local Pi API key");
     if (entry === undefined && env.GEMINI_API_KEY?.trim())
       return result("present", "GEMINI_API_KEY", "Environment API key");
+
     record(path.join(store, "settings.json"));
     const token = record(path.join(store, "acp_token.json"));
     const marker = z.object({
@@ -93,6 +103,7 @@ export function inspectPiAcpLocalAuth(host: string, managed: string, env: NodeJS
     if (validLogin && marker.safeParse(entry).success)
       return result("present", store, "Pi and ACP logins are present");
     if (!entry && !token) return result("missing", store, "No local ACP login");
+
     const reason = token
       ? "Not the known file-backed ACP login marker"
       : "the Pi OAuth entry exists but the file-backed ACP login is missing";
@@ -101,6 +112,8 @@ export function inspectPiAcpLocalAuth(host: string, managed: string, env: NodeJS
     return result("mismatch", file, "Unreadable local credentials");
   }
 }
+
+// Omit `source` for read-only doctor checks; passing `source` provisions the junction and config.json.
 export function inspectPiAcpProfile(agentDir: string, config?: Policy, source?: string) {
   const dir = path.join(agentDir, profile),
     file = path.join(dir, "config.json");
@@ -131,4 +144,5 @@ export function inspectPiAcpProfile(agentDir: string, config?: Policy, source?: 
     return { path: file, status: "invalid", reason };
   }
 }
+
 export const providerProfile = { name: PI_ACP_PACKAGE, prepare: inspectPiAcpProfile };

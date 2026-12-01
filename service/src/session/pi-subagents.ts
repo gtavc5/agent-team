@@ -12,16 +12,19 @@ type Target = NonNullable<SessionState["asyncTasks"]>[number];
 type Request = (method: string, params?: object) => Promise<unknown>;
 import { childKey, childTokens, count, optional, row, rows, string, type Row } from "./pi-values";
 const text = (v: unknown) => string(v) || undefined;
+
 const human = (v: unknown) => {
   const value = text(v)?.trim();
   return value && value !== "[prompt redacted]" ? value : undefined;
 };
+
 type Seed = {
   label?: string;
   agent?: string;
   task?: string;
   context?: ReturnType<typeof childContext>;
 };
+
 function launchSeeds(args: Row): Map<string, Seed> {
   const seeds = new Map<string, Seed>();
   const context = childContext(args.context);
@@ -50,21 +53,26 @@ function launchSeeds(args: Row): Map<string, Seed> {
   else if (!args.workflow && human(args.agent)) set("step:0", args);
   return seeds;
 }
+
 const key = (run: string, child: string) =>
   `pi:${encodeURIComponent(run)}/${encodeURIComponent(child)}`;
+
 function statusOf(value: unknown) {
   if (value === "pending") return "queued";
   if (value === "complete") return "completed";
   return states.isSubagentStatus(value) ? value : undefined;
 }
+
 type Card = {
   info: SubAgentInfo;
   since: number;
   trace?: PiChildTrace;
   label?: string;
   sessionName?: string;
+  // True until an authoritative final output arrives (tail snapshots can still be replaced).
   provisional?: boolean;
 };
+
 type Run = { asyncDir: string; callId?: string; seeds?: Map<string, Seed> };
 
 export class PiSubagents {
@@ -75,6 +83,7 @@ export class PiSubagents {
   private dirty = false;
   private refreshing?: Promise<void>;
   closed = false;
+
   constructor(
     private emit: (event: StreamEvent) => void,
     private request: Request,
@@ -84,11 +93,14 @@ export class PiSubagents {
     this.active = new Map(targets.map((t) => [t.taskId, t]));
     for (const { runId, asyncDir } of targets) this.runs.set(runId, { asyncDir });
   }
+
   start(callId: string, args: Row) {
     if (args.action != null) return;
     const seeds = launchSeeds(args);
     if (seeds.size) this.seeds.set(callId, seeds);
   }
+
+  // Non-cancellable cards belong to synchronous foreground tool calls and die with the parent process.
   endForeground() {
     this.seeds.clear();
     for (const card of this.cards.values()) {
@@ -100,9 +112,11 @@ export class PiSubagents {
       }
     }
   }
+
   get targets(): Target[] {
     return [...this.active.values()];
   }
+
   get tasks() {
     return [...this.cards.values()]
       .filter((c) => isLive(c.info.status))
@@ -111,9 +125,11 @@ export class PiSubagents {
         return { id, description, status, cancellable, since, type: "local_agent" };
       });
   }
+
   private show(kind: StreamEvent["kind"], subagent: SubAgentInfo, toolUseId?: string) {
     this.emit({ kind, subagent, toolUseId, content: subagent.summary ?? subagent.description });
   }
+
   private project(
     run: string,
     child: string,
@@ -128,6 +144,7 @@ export class PiSubagents {
     const card = this.cards.get(taskId);
     const previous = card?.info;
     if (previous && !isLive(previous.status) && !(output && card?.provisional)) return;
+
     const background = this.runs.get(run);
     seed ??= background?.seeds?.get(child) ?? background?.seeds?.get("");
     const label = (data.label !== child ? human(data.label) : undefined) ?? card?.label;
@@ -142,6 +159,7 @@ export class PiSubagents {
       !live,
       childContext(seed?.context, data.context, data.resolvedContext),
     );
+
     const activity = row(data.activity),
       usage = row(data.usage);
     // Status and JSONL can be published in either order. Both counters are cumulative.
@@ -168,6 +186,7 @@ export class PiSubagents {
     const since = card?.since ?? (count(data.startedAt) || Date.now());
     const elapsed = duration ?? previous?.usage?.durationMs;
     const provisional = !output || output.startsWith("Transcript tail:\n");
+
     const info: SubAgentInfo = {
       ...previous,
       taskId,
@@ -197,11 +216,13 @@ export class PiSubagents {
       status,
       cancellable: !!background && live,
     };
+
     const events = live ? updatedTrace : trace?.withoutFinalAnswer(info.summary, updatedTrace);
     const restored = this.active.has(taskId);
     if (background && live)
       this.active.set(taskId, { taskId, asyncDir: background.asyncDir, runId: run });
     else this.active.delete(taskId);
+
     this.cards.set(taskId, {
       info,
       since,
@@ -210,6 +231,7 @@ export class PiSubagents {
       provisional,
       trace: live || provisional ? trace : undefined,
     });
+
     if (!previous && !restored)
       this.show("subagent_start", { ...info, status: "running" }, background?.callId ?? callId);
     const changed = JSON.stringify(previous) !== JSON.stringify(info);
@@ -221,17 +243,20 @@ export class PiSubagents {
       });
     if (changed) this.show(live ? "subagent_progress" : "subagent_done", info);
   }
+
   tool(callId: string, value: unknown, done: boolean) {
     const details = row(value);
     const run = text(details.runId) ?? callId;
     const seeds = this.seeds.get(callId);
     if (done) this.seeds.delete(callId);
     if (details.mode === "management") return;
+
     const asyncDir = text(details.asyncDir);
     if (asyncDir) {
       this.runs.set(run, { asyncDir, callId, seeds });
       return void this.refresh();
     }
+
     const progress = rows(details.progress);
     const workflow = rows(row(details.workflowChildren).children);
     const results = rows(details.results);
@@ -258,9 +283,11 @@ export class PiSubagents {
         ),
       });
     };
+
     if (workflow.length) workflow.forEach(merge);
     else progress.forEach(merge);
     results.forEach(merge);
+
     for (const [child, data] of children) {
       const exit = data.stopped ? "stopped" : data.exitCode === 0 ? "completed" : "failed";
       const state = statusOf(data.state ?? data.status);
@@ -270,12 +297,14 @@ export class PiSubagents {
       this.project(run, child, data, status, output, callId, seeds?.get(child) ?? seeds?.get(""));
     }
   }
+
   refresh(): Promise<void> {
     this.dirty = true;
     return (this.refreshing ??= this.refreshLoop().finally(() => {
       this.refreshing = undefined;
     }));
   }
+
   private async refreshLoop() {
     while (!this.closed && this.dirty) {
       this.dirty = false;
@@ -294,6 +323,7 @@ export class PiSubagents {
             isLive(status) || status === "stopped"
               ? undefined
               : (text(step?.error) ?? (await this.tail(run, index)));
+          // Bridge disconnected mid-tail: skip rather than sealing terminal state with missing output.
           if (output === null) continue;
           this.project(
             run,
@@ -311,6 +341,7 @@ export class PiSubagents {
       }
     }
   }
+
   private diskSteps(run: string) {
     const dir = this.runs.get(run)?.asyncDir;
     const owner = this.owner();
@@ -338,6 +369,7 @@ export class PiSubagents {
       );
     });
   }
+
   private async tail(id: string, index: number): Promise<string | null | undefined> {
     const params = { id, index, view: "transcript", lines: 500 };
     try {
@@ -347,6 +379,7 @@ export class PiSubagents {
       return isDisconnectError(error) ? null : undefined;
     }
   }
+
   async stop(taskId: string, owner: string | null, root?: string, live = true) {
     const target = this.active.get(taskId);
     if (!target) throw new Error("Subagent is not cancellable");
@@ -368,6 +401,7 @@ export class PiSubagents {
     const { requestAsyncStop } = (await import(channel.href)) as { requestAsyncStop: Stop };
     requestAsyncStop(dir, payload);
   }
+
   async recover(owner: string | null, connected = false) {
     for (const target of this.targets) {
       try {
@@ -398,12 +432,15 @@ export class PiSubagents {
     }
   }
 }
+
 const childOf = (t: Target) => decodeURIComponent(t.taskId.slice(key(t.runId, "").length));
+
 function isDisconnectError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   if (/^Panel connection (closed|unavailable)$/.test(error.message)) return true;
   return error.name === "AbortError" && isDisconnectError(error.cause);
 }
+
 function ownedStatus(dir: string, id: string, owner: string | null) {
   const file = path.join(dir, "status.json");
   const { bytes } = readBounded(file, 1024 * 1024, "Oversized async status");
@@ -412,6 +449,7 @@ function ownedStatus(dir: string, id: string, owner: string | null) {
     throw new Error("Async run owner mismatch");
   return status;
 }
+
 function ownedWorkflowChild(
   workflowDir: string,
   run: string,
@@ -427,6 +465,7 @@ function ownedWorkflowChild(
     throw Error("Invalid workflow child");
   return { dir, disk };
 }
+
 function liveStep(dir: string, disk: Row, step: Row, owner: string | null): Row {
   if (disk.mode !== "workflow" || !step.runId) return step;
   const child = optional(() =>
@@ -456,6 +495,7 @@ function liveStep(dir: string, disk: Row, step: Row, owner: string | null): Row 
   merged.sessionFile ??= live.sessionFile;
   return merged;
 }
+
 function ownedStep(target: Target, owner: string | null) {
   const disk = ownedStatus(target.asyncDir, target.runId, owner);
   const steps = rows(disk.steps),
@@ -465,6 +505,8 @@ function ownedStep(target: Target, owner: string | null) {
   if (index < 0 || ids.lastIndexOf(child) !== index) throw Error("Missing or ambiguous child");
   return { disk, child, index, step: steps[index] };
 }
+
+// `kill(pid, 0)` returning EPERM means a live process exists; only ESRCH proves absence.
 function runnerExited(pid: unknown) {
   if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid < 2) return false;
   return (
@@ -474,6 +516,7 @@ function runnerExited(pid: unknown) {
     ) === "ESRCH"
   );
 }
+
 function artifact(dir: string, name: unknown): string | undefined {
   if (typeof name !== "string") return;
   return optional(() => {

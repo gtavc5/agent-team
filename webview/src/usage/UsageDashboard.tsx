@@ -237,6 +237,7 @@ export function UsageDashboard({
   const [availableUnits, setAvailableUnits] = useState<ReportingUnit[]>([]);
   const [granularity, setGranularity] = useState<UsageGranularity>("day");
   const [filters, setFilters] = useState(emptyFilters);
+  // Stage free-text substring inputs separately so typing does not fire a ledger query per keystroke.
   const [draft, setDraft] = useState(emptyDraft);
   const [drilldown, setDrilldown] = useState<WorkspaceOption | null>(null);
   const [knownModels, setKnownModels] = useState<string[]>([]);
@@ -254,15 +255,19 @@ export function UsageDashboard({
   const [load, setLoad] = useState<UsageLoad>();
   const [retained, setRetained] = useState<Extract<UsageLoad, { status: "ready" }>>();
   const { version } = request;
+
+  // Pin `until` when paging or drilling into a session so live incoming turns do not shift page offsets.
   const navigate = (page = 1, until?: number, refresh = false) => {
     setRequest((previous) => ({ version: previous.version + 1, refresh, page, until }));
     setJump(String(page));
   };
+
   const changeFilter = (field: FilterField, value: string) => {
     setFilters((previous) => ({ ...previous, [field]: value }));
     if (field in textFields) setDraft((previous) => ({ ...previous, [field]: value }));
     navigate(1, drilldown ? request.until : undefined);
   };
+
   const shortRange = range === "24h" || range === "7d";
   const params = new URLSearchParams({ range, unit, granularity });
   for (const field of filterKeys) if (filters[field]) params.set(field, filters[field]);
@@ -365,10 +370,13 @@ export function UsageDashboard({
   const displayed = current?.status === "ready" ? current : previous;
   const data = displayed?.data ?? null;
   const journey = data?.view === "journey" ? data.payload : null;
+
   const activeFilters = filterKeys.filter((field) => filters[field]);
   const activeCount = activeFilters.length + Number(drilldown !== null);
   const lastPage = journey ? Math.max(1, Math.ceil(journey.total / journey.pageSize)) : 1;
+  // Block page jumps while a filter change is in flight so `lastPage` cannot be evaluated against stale totals.
   const canPaginate = current?.status === "ready";
+
   const goToPage = (page: number) => {
     if (
       canPaginate &&
@@ -381,6 +389,7 @@ export function UsageDashboard({
     )
       navigate(page, request.until ?? data.until);
   };
+
   const pageButton = (
     icon: "first" | "previous" | "next" | "last",
     label: string,
@@ -398,6 +407,7 @@ export function UsageDashboard({
       <Icon name={icon} />
     </button>
   );
+
   const page = journey?.page ?? request.page;
   const selectedWorkspace = workspaces.find(({ id }) => id === filters.workspace);
   const loadState = data
@@ -407,6 +417,7 @@ export function UsageDashboard({
         ? "Update failed · previous results"
         : ""
     : "";
+
   return (
     <DialogFrame
       title="Usage dashboard"

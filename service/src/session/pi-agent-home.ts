@@ -15,6 +15,8 @@ export type HomeConfig = Pick<SessionConfig, "piExcludePackages" | "piOffline" |
   piPackages?: readonly PiPackageEntry[];
 };
 export const modelSettings = ["enabledModels", "defaultProvider", "defaultModel"];
+// Only forward vetted host settings into YAAT's controlled Pi home so unmanaged global hooks
+// or trust overrides cannot leak into panel sessions.
 const managedSettings = new Set([
   ...modelSettings,
   "subagents",
@@ -27,14 +29,17 @@ const managedSettings = new Set([
 
 export const packageSource = (entry: PiPackageEntry) =>
   typeof entry === "string" ? entry : entry.source;
+
 export function packageName(entry: PiPackageEntry): string {
   const source = packageSource(entry).replace(/^npm:|[\\/]$/g, "");
   const name = path.isAbsolute(source) && optional(() => manifest(source).name);
   return typeof name === "string" ? name : path.basename(source);
 }
+
 // Only identify a concrete bootstrap. Pi itself loads the preserved settings.
 const bootstrapEntry = (entry: PiPackageEntry) => optional(() => packageEntry(entry));
 const settingsFrom = (dir: string) => readJson<Record<string, unknown>>(dir, "settings.json") ?? {};
+
 export function discoverLocalPiPackages(
   dir = hostPaths().piAgent,
   configured?: readonly PiPackageEntry[],
@@ -57,9 +62,13 @@ export function discoverLocalPiPackages(
     const source = fs.realpathSync.native(file);
     const resolved = typeof entry === "string" ? source : { ...entry, source };
     if (excluded.has(packageName(resolved))) continue;
+    // Prefer an object entry with extension filters over a bare path string for the same package.
     if (unique.has(source) && typeof unique.get(source) !== "string") continue;
     unique.set(source, resolved);
   }
+
+  // Keep pi-subagents and the ACP provider last in a deterministic order so YAAT's host
+  // extension can coordinate child-extension registration with them.
   const packages: PiPackageEntry[] = [],
     bootstrap = new Map<string, PiPackageEntry>();
   for (const entry of unique.values()) {
@@ -132,6 +141,7 @@ export function writeHomeSettings(
   if (config.piOffline !== false) env.PI_OFFLINE = "1";
   return { piAgentDir, settingsPath, env, resolvedPackages, providerError };
 }
+
 export function prepareControlledPiAgentHome(
   config: HomeConfig,
   instanceDir: string,
@@ -144,6 +154,9 @@ export function prepareControlledPiAgentHome(
   const home = writeHomeSettings(dir, source, config, settingsFrom(source));
   for (const name of ["auth.json", "AGENTS.md", "AGENTS.local.md", "agents", "models.json"])
     syncLink(source, dir, name);
+
+  // Seed models-store.json as an independent regular file rather than a symlink so concurrent
+  // Pi processes never mutate the user's standalone host cache.
   const file = path.join(source, "models-store.json"),
     store = path.join(dir, "models-store.json");
   const stat = fs.lstatSync(store, { throwIfNoEntry: false });

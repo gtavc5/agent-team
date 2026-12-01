@@ -109,6 +109,7 @@ function SessionStatsPages({ workspaceId }: { workspaceId: string }) {
     nextOffset: number;
     status: "loading" | "ready" | "error";
   }>({ turns: [], total: 0, nextOffset: 0, status: "loading" });
+
   useEffect(() => {
     const controller = new AbortController();
     fetch(
@@ -122,6 +123,7 @@ function SessionStatsPages({ workspaceId }: { workspaceId: string }) {
         const page = (await response.json()) as SessionStatsPage;
         if (controller.signal.aborted) return;
         setResult((previous) => {
+          // Deduplicate by turn key in case a concurrent turn pushed an already-loaded item into `offset`.
           const seen = new Set(previous.turns.map(turnKey));
           const older = page.turns.filter((turn) => {
             const key = turnKey(turn);

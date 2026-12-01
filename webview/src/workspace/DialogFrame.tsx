@@ -11,6 +11,7 @@ import { createPortal } from "react-dom";
 const FOCUSABLE =
   'button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), a[href], [tabindex="0"]';
 const stack: { frame: HTMLElement; priority: number; focus: () => void }[] = [];
+// Use `>=` so the most recently mounted dialog wins ties at the same priority level.
 const top = () =>
   stack.reduce<(typeof stack)[number] | undefined>(
     (best, dialog) => (!best || dialog.priority >= best.priority ? dialog : best),
@@ -46,6 +47,7 @@ export function useDialogKeys(
 ) {
   const escape = useRef(onEscape);
   escape.current = onEscape;
+
   useLayoutEffect(() => {
     if (suspended) return;
     const frame = ref.current!;
@@ -65,6 +67,8 @@ export function useDialogKeys(
     stack.push(entry);
     syncStack();
     if (top() === entry) entry.focus();
+
+    // Listen in capture phase so Escape/Tab trap before workspace-wide shortcuts can observe them.
     const keydown = (event: KeyboardEvent) => {
       if (event.isComposing || event.defaultPrevented || top() !== entry) return;
       if (event.key === "Escape") {
@@ -81,6 +85,7 @@ export function useDialogKeys(
       }
     };
     document.addEventListener("keydown", keydown, true);
+
     return () => {
       document.removeEventListener("keydown", keydown, true);
       const wasTop = top() === entry;

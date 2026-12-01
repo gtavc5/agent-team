@@ -63,10 +63,12 @@ export function ccpaObservation(
     }
     return { kind: "quota", exhausted };
   }
+
   if (model !== "unknown" && (status === 400 || status === 401 || status === 403))
     return { kind: "rejected", model, status };
   const response = { kind: "response" as const, model, limited: false };
   if (status !== 429 || model === "unknown") return response;
+
   const error = record(body.error);
   const details = Array.isArray(error.details) ? error.details.map(record) : [];
   if (

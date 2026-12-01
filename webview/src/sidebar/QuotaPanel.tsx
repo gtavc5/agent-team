@@ -28,13 +28,17 @@ export function QuotaPanel({
   const panelId = useId();
   const [clock, setClock] = useState(now);
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
+
   useEffect(() => {
     if (expanded.size === 0) return;
     const timer = setInterval(() => setClock(Date.now()), 30_000);
     return () => clearInterval(timer);
   }, [expanded.size]);
+
+  // Clamp against `now` so a fresh prop snapshot never appears older than a lagging local tick.
   const displayTime = Math.max(now, clock);
   const labels = quotaRowLabels(quota.rows);
+
   const toggleRow = (key: string, provider: string) => {
     const opening = !expanded.has(key);
     setExpanded((prev) => {
@@ -82,6 +86,7 @@ export function QuotaPanel({
                 ? (row.reason ?? waitingHint)
                 : [row.availability, row.reason].filter(Boolean).join(" · ");
             const rowLabel = labels[index];
+
             return (
               <div
                 className={`quota-group${open ? " open" : ""}${isError ? " quota-group-error" : ""}`}

@@ -1,6 +1,7 @@
 import { definedFields, fenced, formatPanelTool, type ToolInput, type ToolSource } from "./types";
 
 import { contentText, parseJson, row, type Row as Args } from "./pi-values";
+
 type Edit = { oldText: string; newText: string };
 type Use = {
   toolName: string;
@@ -9,10 +10,12 @@ type Use = {
   toolInput?: ToolInput;
   timeoutSeconds?: number;
 };
+
 const LEGACY_EDIT = ["oldText", "old_string", "newText", "new_string"];
 const isString = (value: unknown): value is string => typeof value === "string";
 const EDIT_KEYS = ["edits", ...LEGACY_EDIT];
 const builtinTitles = new Set(["Read", "Write", "Edit", "Bash", "Grep", "Find", "Ls"]);
+
 const block = (text: string, lang?: string) => `\n${fenced(text, lang)}`;
 const json = (args: Args) =>
   Object.keys(args).length ? block(JSON.stringify(args, null, 2), "json") : "";
@@ -26,8 +29,10 @@ const replacement = (value: unknown): value is Edit => {
   const { oldText, newText } = row(value);
   return isString(oldText) && isString(newText);
 };
+
 function editsOf(args: Args) {
   let { edits } = args;
+  // Models occasionally serialize `edits` as a JSON string instead of an array.
   if (isString(edits)) edits = parseJson(edits) ?? null;
   const entries = Array.isArray(edits) ? edits : edits === undefined ? [] : [edits];
   const valid = entries.filter(replacement);
@@ -49,12 +54,16 @@ export function formatPiToolUse(toolName: string, input?: Args, owned?: Readonly
     const content = formatPanelTool(toolName, args, rest) + json(rest);
     return { toolName: `mcp__panel__${toolName}`, toolSource: "panel", content };
   }
+
+  // Native Pi builtins use lowercase names (`read`, `bash`, ...); capitalized or unrecognized
+  // names belong to MCP servers or extensions.
   const title = toolName.charAt(0).toUpperCase() + toolName.slice(1);
   if (title === toolName || !builtinTitles.has(title)) {
     const toolSource: ToolSource = toolName.startsWith("mcp__") ? "mcp" : "extension";
     const body = input ? block(JSON.stringify(args, null, 2), "json") : "";
     return { toolName, toolSource, content: `**${toolName}**${body}` };
   }
+
   const take = (key: string, display: (value: unknown) => string, optional = false) => {
     const text = display(args[key]);
     if (text || (optional && args[key] === null)) delete rest[key];
@@ -71,6 +80,7 @@ export function formatPiToolUse(toolName: string, input?: Args, owned?: Readonly
     delete rest[key];
     return args[key] ? label : "";
   };
+
   if (["Find", "Grep", "Ls"].includes(title))
     for (const key of ["path", "file_path"]) if (args[key] === null) delete rest[key];
   const path = args.path ?? args.file_path;
@@ -91,6 +101,7 @@ export function formatPiToolUse(toolName: string, input?: Args, owned?: Readonly
     }
   }
   if (["Find", "Grep", "Read", "Ls"].includes(title)) summary.push(number("limit"));
+
   let timeoutSeconds: number | undefined;
   if (title === "Bash") {
     const timeout = args.timeout;
@@ -98,6 +109,7 @@ export function formatPiToolUse(toolName: string, input?: Args, owned?: Readonly
     // Consume valid/null timeout without repeating it in the summary line.
     number("timeout", "s");
   }
+
   let body = "";
   let toolInput: ToolInput | undefined;
   if (title === "Read" || title === "Write" || title === "Edit")
@@ -110,6 +122,7 @@ export function formatPiToolUse(toolName: string, input?: Args, owned?: Readonly
     const { valid, invalid } = editsOf(args);
     if (invalid) summary.push(`${invalid} invalid replacement${invalid === 1 ? "" : "s"}`);
     for (const key of EDIT_KEYS) delete rest[key];
+    // Populate single-hunk structured diff fields for webview inline diff rendering when unambiguous.
     if (valid.length === 1)
       Object.assign(toolInput, { old_string: valid[0].oldText, new_string: valid[0].newText });
     const diff = valid
@@ -120,6 +133,7 @@ export function formatPiToolUse(toolName: string, input?: Args, owned?: Readonly
       .join("\n\n");
     if (diff) body = block(diff, "diff");
   }
+
   const suffix = summary.filter(Boolean).join(" · ");
   const content = `**${title}**${suffix ? ` ${suffix}` : ""}${body}${json(rest)}`;
   return {

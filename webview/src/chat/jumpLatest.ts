@@ -24,6 +24,8 @@ export function findLatestMessageElement(
     if (byId && scroller.contains(byId)) return byId;
   }
   const content = scroller.firstElementChild;
+  // In windowed transcripts (`data-loaded-messages`), an absent `#msg-<id>` means the tail is unmounted offscreen;
+  // never mistake the last mounted historical row for the true latest message.
   if (!content || content.hasAttribute("data-loaded-messages")) return null;
   for (let child = content.lastElementChild; child; child = child.previousElementSibling) {
     if (

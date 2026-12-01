@@ -26,6 +26,8 @@ import { PiSession } from "./pi";
 import type { PanelToolset } from "../project/tools";
 import type { UsageRecorder } from "./usage-observation";
 
+// Claim/finish contract for turn-boundary steering: explicit rejection requeues the item, while
+// an unconfirmed write after a crash surfaces `outcome_unknown` without automatic replay.
 export interface BoundarySteer {
   envelope: PromptEnvelope;
   claim(): boolean;
@@ -171,6 +173,8 @@ export class LocalHost implements Host {
     const old = this.sessions.get(agentId);
     const session = this.createSession(agentId, config);
     if (old) {
+      // Detach events immediately so the retired process cannot emit stale frames into the
+      // replacement session, while tracking disposal so host shutdown still awaits child exit.
       old.removeAllListeners();
       const retirement = this.disposeSession(old);
       this.retiring.add(retirement);

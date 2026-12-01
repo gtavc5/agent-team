@@ -18,17 +18,23 @@ const instructions = [
 ].join("\n\n");
 
 export const providerInstructions = (id?: string) => (id === ACP ? instructions : undefined);
+// ACP manages its own multi-step agent loop behind a single Pi request, so Pi-level boundary
+// steering cannot safely interleave user messages mid-turn.
 export const allowsBoundarySteer = (id?: string) => id !== ACP;
+
 export class PiProviderAdapter {
   private route?: ReturnType<CcpaProxy["registerSession"]>;
   private turn?: { model: string; observation?: CcpaObservation };
   private readinessError: () => string | undefined = () => undefined;
+
   explain(error: string) {
     return this.turn && /authentication required|no saved google login/i.test(error)
       ? `Antigravity ACP authentication failed. ${login}`
       : error;
   }
+
   constructor(private readonly proxy?: Pick<CcpaProxy, "url" | "registerSession">) {}
+
   bind(
     env: NodeJS.ProcessEnv,
     cwd: string,
@@ -40,10 +46,12 @@ export class PiProviderAdapter {
     this.dispose();
     const missing = `Antigravity ACP runtime is not ready. ${ACP_PREPARE_STEP}`;
     this.readinessError = () => error ?? (inspectAcpRuntime(env, cwd).ready ? undefined : missing);
+    // Keep Pi offline during bootstrap when ACP is broken so startup does not hang probing it.
     if (entry && this.readinessError()) env.PI_OFFLINE = "1";
     if (entry) env.YAAT_PI_ANTIGRAVITY_ENTRY = entry;
     else delete env.YAAT_PI_ANTIGRAVITY_ENTRY;
     bypassLoopbackProxy(env);
+
     if (!this.proxy || env.AGY_ACP_CCPA_BASE_URL !== undefined) return;
     if (!catalogOnly)
       this.route = this.proxy.registerSession(
@@ -74,9 +82,11 @@ export class PiProviderAdapter {
       );
     env.AGY_ACP_CCPA_BASE_URL = this.route?.url ?? this.proxy.url;
   }
+
   begin(provider?: string, model?: string) {
     this.turn = provider === ACP && model ? { model } : undefined;
   }
+
   preflight(input: string, model?: string) {
     const [command, arg, value] = input.split(/\s+/);
     if ([`/${ACP}`, "/gemini-acp"].includes(command)) {
@@ -87,11 +97,15 @@ export class PiProviderAdapter {
     }
     if (command !== "/quota" && model?.startsWith(`${ACP}/`)) return this.readinessError();
   }
+
   classify(message: AssistantMessage) {
     const observation = this.turn?.observation;
     if (!observation || message.provider !== ACP || message.model !== this.turn?.model) return;
     if (observation.kind === "response" && observation.limited && message.stopReason === "error")
       return { resetsAt: futureReset(observation.resetsAt) };
+
+    // ACP can swallow upstream HTTP 400/401/403 rejections into a normal "stop" message; recover
+    // the HTTP failure when `observation.kind === "rejected"` with zero usage and no tool calls.
     if (observation.kind !== "rejected" || message.stopReason !== "stop" || !message.usage) return;
     const { input, output, totalTokens, cacheRead, cacheWrite, reasoning = 0 } = message.usage;
     if (![input, output, totalTokens, cacheRead, cacheWrite, reasoning].every((n) => n === 0))
@@ -99,6 +113,7 @@ export class PiProviderAdapter {
     if (Array.isArray(message.content) && !message.content.some((b) => b.type === "toolCall"))
       return { error: `Antigravity ACP request failed (HTTP ${observation.status}).` };
   }
+
   dispose() {
     this.turn = undefined;
     this.route?.dispose();
@@ -126,7 +141,9 @@ const reply = z.object({
   ok: z.literal(true),
   quota: z.object({ at: observedAt, groups: z.array(group).min(1).max(32) }),
 });
+
 type AcpQuotaContext = Pick<ExtensionContext, "modelRegistry"> & Pick<ExtensionAPI, "events">;
+
 export const antigravityAdapter = {
   id: ACP,
   isConfigured: (ctx: AcpQuotaContext) => Boolean(ctx.modelRegistry.getProvider(ACP)),

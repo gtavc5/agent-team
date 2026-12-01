@@ -30,6 +30,7 @@ export function parseUsageRequest(
     "turn",
     ...(view === "journey" ? ["cursor", "page"] : []),
   ]);
+  // Delete each allowed key as it is seen so duplicate query parameters fail closed.
   for (const [key, value] of params) {
     if (
       !allowed.delete(key) ||
@@ -39,6 +40,7 @@ export function parseUsageRequest(
     )
       throw new RangeError("Invalid usage filter");
   }
+
   const range = params.get("range") ?? "30d";
   const unit = params.get("unit") ?? "inference";
   const source = params.get("source");
@@ -49,6 +51,7 @@ export function parseUsageRequest(
     throw new RangeError("Hourly range too long");
   if (params.has("refresh") && params.get("refresh") !== "1")
     throw new RangeError("Invalid refresh");
+
   const page = params.get("page");
   if (
     page !== null &&
@@ -59,11 +62,15 @@ export function parseUsageRequest(
     throw new RangeError("Invalid reporting unit");
   if (source !== null && source !== "pi" && source !== "acp" && source !== "codex")
     throw new RangeError("Invalid backend source");
+
+  // Snap unpinned queries up to the next UTC hour/day boundary so the current partial bucket
+  // is included inside `[since, until)`.
   const end = params.get("until");
   const boundary = granularity === "hour" || range === "24h" ? DAY / 24 : DAY;
   const until = end === null ? (Math.floor(now / boundary) + 1) * boundary : Number(end);
   if (end !== null && (!/^\d{1,13}$/.test(end) || until <= 0))
     throw new RangeError("Expected an exclusive Unix millisecond end");
+
   const filters: UsageFilters = {
     since: until - (range === "24h" ? DAY : parseInt(range, 10) * DAY),
     granularity,
@@ -75,6 +82,7 @@ export function parseUsageRequest(
     const value = params.get(key);
     if (value !== null) filters[key] = value;
   }
+
   return {
     view,
     filters,

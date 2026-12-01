@@ -20,6 +20,7 @@ export function importPiFile(
     if (!stat.isFile()) return false;
     const identity = `${stat.dev}:${stat.ino}`;
     const fileSize = Number(stat.size);
+
     const cursor = db
       .prepare("SELECT inode,offset,partial FROM pi_cursor WHERE session=?")
       .get(sessionId);
@@ -27,6 +28,7 @@ export function importPiFile(
     let offset = same ? Number(cursor.offset) : 0;
     let partial = same && Boolean(cursor.partial);
     if (offset === fileSize) return !partial;
+
     const buffer = Buffer.allocUnsafe(65536);
     let chunks: Buffer[] = [],
       size = 0,
@@ -43,6 +45,7 @@ export function importPiFile(
         size += end - pos;
         if (size <= 8 * 1024 * 1024) chunks.push(Buffer.from(chunk.subarray(pos, end)));
         if (lf === -1) break;
+
         let row: Record<string, unknown> | undefined;
         if (size <= 8 * 1024 * 1024) {
           try {
@@ -53,6 +56,9 @@ export function importPiFile(
             /* malformed record */
           }
         }
+
+        // Verify the JSONL session header at byte 0; latch `partial` if any subsequent newline-
+        // terminated record is corrupted or oversized so callers report incomplete coverage.
         if (start === 0) {
           if (piSessionHeaderId(row, subagent) !== sessionId) return false;
         } else if (!row || typeof row.id !== "string") partial = true;
@@ -81,6 +87,7 @@ export function importPiFile(
             JSON.stringify(event),
           );
         }
+
         consumed = offset + lf + 1;
         start = consumed;
         chunks = [];
@@ -89,6 +96,7 @@ export function importPiFile(
       }
       offset += n;
     }
+
     db.prepare("INSERT OR REPLACE INTO pi_cursor VALUES(?,?,?,?)").run(
       sessionId,
       identity,

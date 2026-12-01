@@ -201,6 +201,7 @@ export class UpstreamPool {
             return await this.requestH2(connection, forwarded);
           }
         }
+        // Coalesce concurrent cold starts onto one TLS dial until SETTINGS reveals stream capacity.
         this.opening ??= this.openTls().finally(() => {
           this.opening = undefined;
         });
@@ -300,6 +301,7 @@ export class UpstreamPool {
     });
   }
 
+  // Hand the already-negotiated TLS socket to the first HTTP/1.1 request instead of redialing TLS.
   private useHttps(socket: tls.TLSSocket, elapsed: number): void {
     this.handshakeTimes.set(socket, elapsed);
     const agent = new https.Agent({
@@ -383,6 +385,7 @@ export class UpstreamPool {
       };
       const fail = (cause: Error) => {
         const { goaway } = connection;
+        // Graceful NO_ERROR GOAWAY still lets streams <= lastStreamId complete; only > lastStreamId was refused.
         const error = signal.aborted
           ? classify(signal.reason)
           : goaway &&

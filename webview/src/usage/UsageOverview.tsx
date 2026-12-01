@@ -47,6 +47,7 @@ const shortHour = new Intl.DateTimeFormat("en-GB", {
 });
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
+// Seven days of hourly buckets straddling a non-hour-aligned `since`/`until` spans at most 169 UTC hours.
 const MAX_HOURLY_BUCKETS = 169;
 const modelLimit = 6;
 const modelName = (model: string | null) => model || "Unknown model";
@@ -91,6 +92,7 @@ function modelSeries(rows: TrendRow[]): Series[] {
 
 export type TrendMode = "types" | "models";
 type TrendControl = { mode: TrendMode; setMode: (mode: TrendMode) => void };
+
 function TokenTrend({
   trend,
   since,
@@ -106,6 +108,7 @@ function TokenTrend({
   const valid = until > since && (granularity !== "hour" || bucketCount <= MAX_HOURLY_BUCKETS);
   const rows = new Map(trend.map((row) => [Date.parse(row.day), row]));
   const position = (time: number) => ((time - since) / (until - since)) * 100;
+
   const buckets = Array.from({ length: valid ? bucketCount : 0 }, (_, index) => {
     const start = first + index * step;
     const row = rows.get(start);
@@ -113,6 +116,7 @@ function TokenTrend({
     const width = position(Math.min(until, start + step)) - left;
     return { start, row, left, width, center: left + width / 2 };
   });
+
   const series =
     mode === "types"
       ? tokenSeries.filter(
@@ -122,6 +126,8 @@ function TokenTrend({
         )
       : modelSeries(buckets.flatMap(({ row }) => (row ? [row] : [])));
   const peak = Math.max(0, ...buckets.map(({ row }) => (row ? totalTokens(row) : 0)));
+
+  // Break the cache-share overlay across buckets with zero prompt tokens instead of interpolating across idle gaps.
   const runs: string[][] = [];
   let run: string[] | undefined;
   for (const { row, center } of buckets) {
@@ -141,8 +147,10 @@ function TokenTrend({
     .filter((points) => points.length === 1)
     .map(([point]) => `M ${point} h .001`)
     .join(" ");
+
   const axisFormat = granularity === "hour" ? shortHour : shortDate;
   const chartLabel = `${mode === "types" ? "Token types" : "Top model families"} by UTC ${granularity}`;
+
   return (
     <figure className="usage-card usage-chart">
       <figcaption className="usage-overview-caption">

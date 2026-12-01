@@ -16,6 +16,8 @@ export function replyPreview(text: string) {
     .map((s) => s.segment)
     .join("")
     .trim();
+  // English sentence segmentation cannot reliably bound CJK punctuation or code-only snippets;
+  // fall back to a generic cue rather than pushing mangled or oversized payload text.
   if (
     !/\p{L}/u.test(sentences) ||
     /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(sentences)
@@ -33,18 +35,22 @@ export class PushCues {
     { agentId: string; turn: TurnInput; ids: string[]; body: string }
   >();
   private failedOutages = new WeakSet<NonNullable<Workspace["leadOutage"]>>();
+
   constructor(
     private eligible: (w: Workspace) => boolean,
     private finalState: (w: Workspace, ids: string[]) => "none" | "busy" | "ready",
     private emit: (notice: PushNotice) => void,
   ) {}
+
   private active(w: Workspace): boolean {
     return this.eligible(w) && !w.isArchived;
   }
+
   waiting(w: Workspace) {
     if (this.active(w) && w.projectLink?.role === "worker")
       this.emit({ wsId: w.id, trigger: "yourTurn", body: "Waiting for your reply" });
   }
+
   failure(w: Workspace, agentId: string) {
     if (!this.active(w) || w.agents.get(agentId)?.retryPending) return;
     this.pending.delete(w);
@@ -55,6 +61,7 @@ export class PushCues {
     }
     this.emit({ wsId: w.id, trigger: "failed", body: "Run failed — needs attention" });
   }
+
   terminal(w: Workspace, agentId: string, reply: Message, interrupted: boolean) {
     const agent = w.agents.get(agentId);
     if (
@@ -90,6 +97,8 @@ export class PushCues {
   conclusion(w: Workspace, agentId: string, reply: Message, direct: boolean, ids: string[]) {
     const turn = w.agents.get(agentId)?.input;
     if (!turn || turn.stopped || !this.active(w) || this.notified.has(turn)) return;
+    // Slice past the last tool/subagent offset so intermediate preamble before a dispatch tool call
+    // is not mistaken for a final user-facing conclusion.
     const tools =
       reply.events?.filter((e) => ["tool_use", "tool_result", "subagent_start"].includes(e.kind)) ??
       [];
@@ -108,6 +117,7 @@ export class PushCues {
     this.notified.add(turn);
     this.emit({ wsId: w.id, trigger: "reply", body });
   }
+
   flush(w: Workspace) {
     const pending = this.pending.get(w);
     if (!pending) return;

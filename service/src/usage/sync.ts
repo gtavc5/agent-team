@@ -65,6 +65,8 @@ function managedSessions(baseDir: string): Map<string, ManagedPiSession> {
   return sessions;
 }
 
+// Only bind Codex sessions that already emitted at least one ledger fact so unused workspace
+// placeholders do not pollute `usage_workspace` cardinality checks.
 function syncCodexWorkspaceBindings(baseDir: string): void {
   const bindings = storedCodexWorkspaceBindings(baseDir);
   if (!bindings.size) return;
@@ -134,6 +136,8 @@ function syncManagedAcp(
       const cursor = db.prepare("SELECT idx, partial FROM acp_cursor WHERE session=?").get(session);
       let partial = Boolean(cursor?.partial);
       let afterIdx = Number(cursor?.idx ?? -1);
+      // Commit in 16-row pages so large ACP backfills yield the SQLite write lock between pages
+      // and advance `acp_cursor` atomically with inserted observations.
       while (true) {
         const page = readAcpUsage(source, { afterIdx, limit: 16 });
         if (page.status !== "ok") {

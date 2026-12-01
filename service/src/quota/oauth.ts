@@ -27,6 +27,8 @@ function oauthAdapter(
       const observedAt = Date.now();
       const token = await ctx.token(id);
       signal.throwIfAborted();
+      // Key both cache validity and in-flight coalescing by a digest of the bearer token so
+      // credential rotation invalidates stale samples without retaining raw secrets in memory keys.
       const identity = token && createHash("sha256").update(token).digest("hex");
       if (login !== identity) {
         login = identity;
@@ -35,7 +37,9 @@ function oauthAdapter(
       if (!token || !identity) throw new Error("Missing OAuth token");
       if (cached && !options?.force && Date.now() < cached.observedAt + TTL) return cached;
       cached = undefined;
+
       return pending.join(identity, signal, async (transport) => {
+        // Refuse redirects so bearer tokens can never be forwarded off the configured origin.
         const response = await fetch(url, {
           headers: {
             Accept: "application/json",
@@ -94,6 +98,8 @@ const kimiRatioLabels = {
   limit_month_code: "monthly code",
 } as const;
 
+// Kimi's endpoint can return legacy `usage`/`limits[]` counters, normalized `usages` ratios, or
+// both; apply `usages` last so explicit ratios win on colliding window labels (such as "5h").
 function kimiWindows(raw: unknown): QuotaWindow[] {
   const { usage, usages, limits } = kimiUsage.parse(raw);
   const windows = new Map<string, QuotaWindow>();
@@ -142,6 +148,7 @@ const rateLimit = z.object({
 });
 const authClaim = "https://api.openai.com/auth";
 const account = z.object({ chatgpt_account_id: z.string().min(1).max(128) });
+
 function openaiWindows(raw: unknown): QuotaWindow[] {
   const { primary_window, secondary_window } = z
     .object({ rate_limit: rateLimit })

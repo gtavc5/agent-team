@@ -61,6 +61,7 @@ export default function piExtension(pi: ExtensionAPI) {
       return result.auth.apiKey ?? token;
     },
   });
+
   const env = process.env;
   const token = env.YAAT_PANEL_TOKEN;
   const port = Number(env.YAAT_PANEL_PORT),
@@ -69,10 +70,12 @@ export default function piExtension(pi: ExtensionAPI) {
   const life = new AbortController();
   const signal = life.signal;
   let started = false;
+
   signal.addEventListener("abort", () => peer?.close(), { once: true });
   const note = (op: Wire.PanelEvent) => {
     if (peer && !peer.signal.aborted) peer.send(op);
   };
+
   pi.registerCommand("quota", {
     description: "Show account quota across configured providers",
     handler: async (_args, ctx) => {
@@ -89,7 +92,11 @@ export default function piExtension(pi: ExtensionAPI) {
       ctx.ui.notify(lines.join("\n"));
     },
   });
+
+  // Child subagents inherit `-e pi-extension.mjs` via home/package config; never bind
+  // panel tools or open a second PanelBridge route from inside a child subagent.
   if (!port || !key || !token || env.PI_SUBAGENT_CHILD) return;
+
   let toolset: Wire.PanelToolsetFrame | undefined;
   let connected = false;
   const owned = new Map<string, string>();
@@ -98,6 +105,7 @@ export default function piExtension(pi: ExtensionAPI) {
     ...active.filter((name) => !owned.has(name)),
     ...(enabled ? names() : []),
   ];
+
   function apply(next: Wire.PanelToolsetFrame) {
     if (next.version <= (toolset?.version ?? -1) || signal.aborted) return;
     const existing = new Set(pi.getAllTools().map(({ name }) => name));
@@ -120,6 +128,7 @@ export default function piExtension(pi: ExtensionAPI) {
     }
     toolset = next;
   }
+
   async function subagents<T = unknown>(method: string, params?: unknown, ms = 3000) {
     const requestId = randomUUID();
     type Reply = { success: boolean; data: T; error?: { message?: string } };
@@ -136,6 +145,7 @@ export default function piExtension(pi: ExtensionAPI) {
       off();
     }
   }
+
   async function answer(
     socket: PanelSocket,
     f: Wire.PanelRequest & { id: string },
@@ -152,26 +162,31 @@ export default function piExtension(pi: ExtensionAPI) {
       if (!socket.signal.aborted) socket.send({ ...reply, error: String(error).slice(0, 1024) });
     }
   }
+
   async function start(ctx: ExtensionContext) {
     const m = ctx.sessionManager;
     if (started || m.getHeader()?.parentSession) return;
     started = true;
+
     const root = env.YAAT_PI_SUBAGENTS_ROOT;
     const required = await provider.registerAcpChildExtension(root, m.getSessionId());
     if (signal.aborted) return required?.dispose();
     signal.addEventListener("abort", () => required?.dispose(), { once: true });
+
     let subagentsSessionId: string | null = null;
     type Ping = { session: { sessionId: string } };
     for (let i = 0; root && i < 12 && !subagentsSessionId && !signal.aborted; i++) {
       const ping = await subagents<Ping>("ping", undefined, 250).catch(() => null);
       subagentsSessionId = ping?.session.sessionId ?? null;
     }
+
     const report: Wire.PanelReadyReport = {
       quotaProviders: registry.ids.filter((id) => registry.configured(id, quota(ctx))),
       subagentsSessionId,
       ownerToolNames: [],
       requiredExtensionsRegistered: !!required,
     };
+
     while (!signal.aborted) {
       try {
         const socket = (peer = PanelSocket.connect(port, key!, token!));
@@ -199,13 +214,16 @@ export default function piExtension(pi: ExtensionAPI) {
       await delay(250, undefined, { signal }).catch(() => undefined);
     }
   }
+
   let fingerprint: string | undefined;
   let retry: { fingerprint: string; at: number } | undefined;
+
   // Pi serializes session_start handlers; the bus responder may be registered after us.
   pi.on("session_start", (_e, ctx) => {
     fingerprint = registryFingerprint(env.PI_CODING_AGENT_DIR);
     void start(ctx).catch(() => life.abort());
   });
+
   for (const event of [
     "subagent:jobs-changed",
     "subagent:child-status",
@@ -218,17 +236,21 @@ export default function piExtension(pi: ExtensionAPI) {
     });
     signal.addEventListener("abort", off, { once: true });
   }
+
   pi.on("session_shutdown", () => life.abort());
+
   const checkpointReminder = acpCheckpointDetector(env.PI_CODING_AGENT_DIR);
   let pendingReminder: AcpReminder | undefined;
   pi.on("agent_settled", () => {
     pendingReminder = undefined;
   });
+
   let paired: ReturnType<typeof recovery.decodePiPairedPrompt>;
   pi.on("input", ({ source, text }) => {
     paired = started && source === "rpc" ? recovery.decodePiPairedPrompt(text, token) : undefined;
     if (paired) return { action: "transform", text: paired.userText };
   });
+
   pi.on("before_agent_start", async (event, ctx) => {
     pendingReminder = undefined;
     if (!started) return;
@@ -236,6 +258,7 @@ export default function piExtension(pi: ExtensionAPI) {
     const pair =
       event.messageType === "user" && event.prompt === paired?.userText ? paired : undefined;
     if (pair) paired = undefined;
+
     const current = registryFingerprint(env.PI_CODING_AGENT_DIR);
     if (
       current !== undefined &&
@@ -253,12 +276,14 @@ export default function piExtension(pi: ExtensionAPI) {
         retry = { fingerprint: current, at: Date.now() + 1000 };
       }
     }
+
     const options = event.systemPromptOptions;
     options.selectedTools = select(options.selectedTools, connected);
     options.sections.agent_team_panel = connected ? (toolset?.instructions ?? "") : "";
     const instructions = provider.providerInstructions(ctx.model?.provider);
     if (instructions) options.sections.provider_panel = instructions;
     else delete options.sections.provider_panel;
+
     let reminder: AcpReminder | undefined;
     if (event.messageType === "user" && ctx.model?.provider === ACP) {
       const next = recovery.authenticatePiRecoveryMessage(
@@ -271,6 +296,7 @@ export default function piExtension(pi: ExtensionAPI) {
         next,
       );
     }
+
     if (!pair) {
       pendingReminder = reminder;
       return;
@@ -281,14 +307,18 @@ export default function piExtension(pi: ExtensionAPI) {
     const details = { reportId, ...(reminder && { yaatAcpReminder: reminder }) };
     return { message: { customType, content, display: true, details } };
   });
+
+  // Carry 429/SSE reset hints across transport hooks until `message_end` sees the assistant error.
   let reset: number | undefined, detail: string | undefined;
   pi.on("turn_start", () => {
     reset = detail = undefined;
   });
+
   pi.on("after_provider_response", ({ status, headers }) => {
     detail = undefined;
     reset = status === 429 ? headerReset(headers) : undefined;
   });
+
   pi.on("provider_stream_event", ({ data }) => {
     const f = object(data);
     const failed = f.type === "response.failed" ? object(f.response).error : undefined;
@@ -299,6 +329,7 @@ export default function piExtension(pi: ExtensionAPI) {
       reset = futureReset(error.resets_at) ?? reset;
     } else reset = detail = undefined;
   });
+
   pi.on("message_end", ({ message }) => {
     if (!started) return;
     if (message.role === "assistant") {
@@ -319,12 +350,14 @@ export default function piExtension(pi: ExtensionAPI) {
     }
     if (authenticated) return { message: authenticated as typeof message };
   });
+
   pi.on("context", ({ messages }, ctx) => {
     pendingReminder = undefined;
     const projected = recovery.projectPiRecoveryContext(messages) as typeof messages | undefined;
     projectAcpReminders(projected ?? messages, ctx.model?.provider === ACP);
     return projected && { messages: projected };
   });
+
   pi.on("turn_end", async (event, ctx) => {
     if (!started || !ctx.model || ctx.signal?.aborted || event.outcome !== "completed") return;
     if (event.context.pendingMessages.length || !provider.allowsBoundarySteer(ctx.model.provider))

@@ -42,6 +42,7 @@ function baseQuotaRowName(row: Pick<QuotaRow, "provider" | "name">): string {
   return `${provider} · ${name}`;
 }
 
+// Disambiguate colliding base labels (e.g. native-codex vs Pi openai-codex on the same account).
 export function quotaRowLabels(rows: QuotaRow[]): string[] {
   const bases = rows.map(baseQuotaRowName);
   const providersByBase = new Map<string, Set<string>>();
@@ -92,6 +93,7 @@ export function selectSummaryWindows(windows: QuotaWindow[]): QuotaWindow[] {
 
 export { formatShortDateTime } from "../format";
 
+// Map expected cold-start / unconfigured reasons to non-alarm hints so they don't look like fetch errors.
 export function quotaWaitingHint(row: QuotaRow): string | undefined {
   switch (row.reason) {
     case "not configured":

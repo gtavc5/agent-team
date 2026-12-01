@@ -36,13 +36,16 @@ export interface CcpaProxy {
 }
 
 const cap = 32 * 1024 * 1024;
+
 class FailureBudget {
   private entries = new Map<string, { attempts: number; wait: number; until: number }>();
+
   exhausted(key: string) {
     const item = this.entries.get(key);
     if (item && item.until > performance.now() && (item.attempts >= 2 || item.wait >= 240_000))
       return item;
   }
+
   fail(key: string, attemptStarted: number, elapsed: number) {
     const now = performance.now();
     const prior = this.entries.get(key);
@@ -55,6 +58,7 @@ class FailureBudget {
     if (this.entries.size >= 512) this.entries.delete(this.entries.keys().next().value!);
     this.entries.set(key, item);
   }
+
   clear(key: string) {
     this.entries.delete(key);
   }
@@ -107,6 +111,7 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
   let monitorSlots = 4;
   let reserved = 0;
   const tasks = new Set<Promise<void>>();
+
   const handle = async (req: http.IncomingMessage, res: http.ServerResponse) => {
     req.socket.setNoDelay(true);
     let path = req.url ?? "/";
@@ -120,6 +125,7 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
     if (!path.startsWith("/") || path.startsWith("//")) {
       return json(res, 400, { error: "invalid_path" });
     }
+
     const method = req.method ?? "GET";
     const start = performance.now();
     // Never persist arbitrary paths or query values; only the CCPA operation is diagnostic.
@@ -141,6 +147,7 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
         ? session?.monitor
         : undefined;
     const activeModel = monitor?.activeModel();
+
     const row: MetricRow = {
       ts: new Date().toISOString(),
       reqId: randomUUID(),
@@ -162,6 +169,7 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
       errorElapsedMs: null,
       pingRttMs: null,
     };
+
     const control = new AbortController();
     const abort = () => control.abort();
     res.once("close", abort);
@@ -170,6 +178,7 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
     let reservation = 0;
     let upload: Readable | undefined;
     let capture: ReturnType<typeof monitorResponse>;
+
     try {
       const declared = Number(
         req.headers["content-length"] ?? (req.headers["transfer-encoding"] ? cap : 0),
@@ -181,6 +190,7 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
         reservation = declared;
         reserved += reservation;
       }
+
       const it = req.iterator({ destroyOnReturn: false });
       let chunks: Buffer[] = [];
       let complete = false;
@@ -211,6 +221,7 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
         }
         if (slab && offset < slab.length) chunks[chunks.length - 1] = slab.subarray(0, offset);
       }
+
       let body: Buffer | Readable;
       let key: string | undefined;
       let captureUsage = false;
@@ -227,6 +238,8 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
         const details = ccpaRequest(body);
         if (details) {
           row.model = details.model;
+          // Only record sidecar classifier/summarizer calls here; the primary turn model's usage
+          // is already persisted by Pi's native message_end log.
           captureUsage = !!monitor && details.monitor && details.model !== activeModel;
         }
       } else {
@@ -246,6 +259,7 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
         );
         body = upload;
       }
+
       const retryBudget = opts.retryBudgetMs ?? 200_000;
       for (;;) {
         control.signal.throwIfAborted();
@@ -261,6 +275,7 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
             elapsedWaitMs: exhausted.wait,
           });
         }
+
         row.attempts++;
         const attempt = performance.now();
         let reply;
@@ -287,6 +302,7 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
           row.statusCode = 502;
           return json(res, 502, { error: row.errorClass });
         }
+
         row.ttfbMs = Math.round(performance.now() - start);
         row.statusCode = reply.status;
         row.httpProto = reply.httpProto;
@@ -295,6 +311,7 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
         const successful = reply.status >= 200 && reply.status < 300;
         if (successful && key) budget.clear(key);
         row.errorClass = null;
+
         // agy can act on an HTTP rejection before it consumes the body. Publish
         // status-only evidence before forwarding headers; never sample its text.
         const observeBody = row.isStream ? reply.status === 429 : reply.status === 200;
@@ -303,6 +320,7 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
         if (!observeBody) publish();
         res.writeHead(reply.status, reply.headers);
         res.flushHeaders();
+
         let sample: Buffer[] | undefined;
         if (observe && observeBody && observationSlots > 0) {
           observationSlots--;
@@ -327,6 +345,7 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
           });
           if (capture) monitorSlots--;
         }
+
         for await (const chunk of reply.stream as AsyncIterable<Buffer>) {
           row.bytesOut += chunk.length;
           if (sample && row.bytesOut <= observationCap) sample.push(chunk);
@@ -367,6 +386,7 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
       metrics.record(row);
     }
   };
+
   const server = http.createServer((req, res) => {
     const task = handle(req, res);
     tasks.add(task);
@@ -378,6 +398,8 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
       },
     );
   });
+  // Disable Node's inbound header/request receipt timeouts for large prompt uploads and clear the
+  // socket inactivity timeout (`timeout`) so long-thinking upstream SSE responses do not drop.
   server.requestTimeout = 0;
   server.headersTimeout = 0;
   server.timeout = 0;
@@ -386,6 +408,7 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("Expected a loopback TCP listener");
   const url = `http://127.0.0.1:${address.port}`;
+
   return {
     url,
     registerSession(observe, monitor) {

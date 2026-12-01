@@ -28,10 +28,13 @@ export function codexQuota(limits: RateLimitSnapshot | null, at = Date.now()): Q
 
 export class CodexQuotaSource implements QuotaProviderAdapter<unknown> {
   readonly id = NATIVE_CODEX;
+
   constructor(private readonly configured: () => boolean = () => true) {}
+
   isConfigured() {
     return this.configured();
   }
+
   async fetchQuota(_ctx: unknown, signal: AbortSignal): Promise<QuotaSnapshot> {
     const notConfigured = (): QuotaSnapshot => ({
       ...unavailable(NATIVE_CODEX),
@@ -41,13 +44,18 @@ export class CodexQuotaSource implements QuotaProviderAdapter<unknown> {
     const at = Date.now();
     const limits = await readCodexRateLimits(codexProcessEnv(), signal);
     signal.throwIfAborted();
+    // Re-check auth state after the async app-server probe in case Codex signed out mid-flight.
     if (!this.isConfigured()) return notConfigured();
     const snapshot = this.snapshot(limits, at);
     return snapshot.availability === "available"
       ? snapshot
       : { ...snapshot, reason: "usage unavailable" };
   }
+
   private groups = new Map<string, { at: number; limits: RateLimitSnapshot }>();
+
+  // Streaming turn notifications can report only one rate-limit slot (`sparse = true`); backfill
+  // missing primary/secondary windows from the latest monotonic observation for the same `limitId`.
   snapshot(limits: RateLimitSnapshot | null, at = Date.now(), sparse = false): QuotaSnapshot {
     if (!limits) return unavailable(NATIVE_CODEX, at);
     const key = limits.limitId ?? "Codex";

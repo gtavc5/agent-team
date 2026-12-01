@@ -154,6 +154,7 @@ export function overview(baseDir: string, q: UsageFilters): UsageOverview {
     `,
       )
       .get(...args)!;
+
     const ranking = db
       .prepare(
         `
@@ -163,6 +164,7 @@ export function overview(baseDir: string, q: UsageFilters): UsageOverview {
       )
       .all(...args)
       .map((row) => ({ model: row.model === null ? null : String(row.model), ...rankTotals(row) }));
+
     const sessionRanking = db
       .prepare(
         `
@@ -177,6 +179,7 @@ export function overview(baseDir: string, q: UsageFilters): UsageOverview {
         const workspaceName = workspaceNames.get(workspaceId);
         return { workspaceId, workspaceName, ...rankTotals(row) };
       });
+
     const families = new Set(ranking.map(({ model }) => model));
     const buckets = new Map<number, UsageOverview["trend"][number]>();
     const grouped = db.prepare(`
@@ -210,6 +213,7 @@ export function overview(baseDir: string, q: UsageFilters): UsageOverview {
       if (families.has(model)) bucket.models.push({ model, tokens });
       else bucket.other += tokens;
     }
+
     const trend = [...buckets.values()];
     for (const bucket of trend) bucket.prompt = bucket.input + bucket.cacheRead + bucket.cacheWrite;
     const amount = (key: string) => (totals[key] === null ? null : Number(totals[key]));
@@ -247,6 +251,7 @@ const cursorKey = z.tuple([
   z.union([z.literal(0), z.literal(1)]), // event sorts before an observation of the same identity
 ]);
 
+// Reject non-canonical base64url strings so equivalent cursors cannot bypass input validation.
 function decodeCursor(cursor: string) {
   try {
     const buf = Buffer.from(cursor, "base64url");
@@ -280,11 +285,13 @@ export function journey(
       }
       return total;
     };
+
     const total = count();
     const ahead = after ? total - count(after) : 0;
     const requested = after ? Math.floor(ahead / PAGE_SIZE) + 1 : requestedPage;
     const page = Math.max(1, Math.min(Math.ceil(total / PAGE_SIZE), requested));
     const offset = after ? 0 : (page - 1) * PAGE_SIZE;
+
     const args: (number | string)[] = [];
     const scans = branches.map((isEvent) => {
       const scope = filter(q, Boolean(isEvent), after);
