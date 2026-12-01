@@ -286,13 +286,19 @@ export function App() {
     return () => observer.disconnect();
   }, []);
 
-  const [activeWsId, setActiveWsId] = useState<string | null>(() => {
+  const [activeWsId, setRenderedWsId] = useState<string | null>(() => {
     try {
       return new URL(location.href).searchParams.get("ws") || localStorage.getItem("activeWsId");
     } catch {
       return null;
     }
   });
+  // A receipt can settle after a switch is requested but before React shows it.
+  const selectedWsId = useRef(activeWsId);
+  const setActiveWsId = useCallback((id: string | null) => {
+    selectedWsId.current = id;
+    setRenderedWsId(id);
+  }, []);
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionIdx, setMentionIdx] = useState(0);
   const [cmdQuery, setCmdQuery] = useState<string | null>(null);
@@ -355,6 +361,7 @@ export function App() {
     hasInput,
   } = useComposerDraft({
     workspaceId: activeWsId,
+    selectedWsId,
     hasComposer: !!activeWs,
     sealed: projectSealed,
     sendMessage,
@@ -527,7 +534,7 @@ export function App() {
       }
       setActiveWsId(id);
     },
-    [saveReadingPosition],
+    [saveReadingPosition, setActiveWsId],
   );
   const onSelectWorkspace = useCallback(
     (id: string) => {
@@ -687,9 +694,9 @@ export function App() {
     (id: string) => {
       forgetReadingPosition(id);
       deleteWorkspace(id);
-      setActiveWsId((cur) => (cur === id ? null : cur));
+      if (selectedWsId.current === id) setActiveWsId(null);
     },
-    [deleteWorkspace, forgetReadingPosition],
+    [deleteWorkspace, forgetReadingPosition, setActiveWsId],
   );
   const onReplayDemo = useCallback(() => {
     const wsId = startReplayDemo();
@@ -760,11 +767,12 @@ export function App() {
   }, [activeWsId]);
 
   useEffect(() => {
+    if (selectedWsId.current !== activeWsId) return;
     if (!activeWsId && sortedWorkspaces.length > 0) setActiveWsId(sortedWorkspaces[0].id);
     if (activeWsId && workspaces.length > 0 && !workspaces.find((w) => w.id === activeWsId)) {
       setActiveWsId(sortedWorkspaces[0]?.id ?? null);
     }
-  }, [sortedWorkspaces, activeWsId, workspaces]);
+  }, [sortedWorkspaces, activeWsId, workspaces, setActiveWsId]);
 
   const isAnyRunning = activeWs?.agents.some(isAgentActive) ?? false;
   const hasAgents = (activeWs?.agents.length ?? 0) > 0;

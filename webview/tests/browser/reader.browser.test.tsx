@@ -589,31 +589,40 @@ it("anchors the first visible row when an older page crosses the window threshol
   expect(scroll.querySelectorAll("[data-transcript-row]").length).toBeLessThanOrEqual(45);
 });
 
-it("keeps an expansion and a quoted reference scoped to the owning workspace", async () => {
-  await emulateMotion("no-preference");
-  const { historyPage } = await boot(1280, "light", [chat, other]);
-  const trace = (content: string): StreamEvent[] => [{ kind: "thinking", content }];
-  historyPage(chat.id, [prompt(1, { events: trace("Reasoning in the reader room") })]);
-  fireEvent.click(get("#msg-m1 .trace-header-toggle"));
-  expect(row("m1").textContent).toContain("Reasoning in the reader room");
-  const [entering] = get(".step-fold-body").getAnimations();
-  entering.pause();
-  fireEvent.click(get("#msg-m1 .btn-quote"));
-  expect(get("button.quote-bar-content")).not.toBeNull();
+it.each(readerViewports)(
+  "scopes reading expansions to their workspace and carries the picked quote ($width)",
+  async ({ width, theme }) => {
+    await emulateMotion("no-preference");
+    const { historyPage } = await boot(width, theme, [chat, other]);
+    const trace = (content: string): StreamEvent[] => [{ kind: "thinking", content }];
+    const source = prompt(1, { agentId: agent.id, content: "Reader reply" });
+    historyPage(chat.id, [{ ...source, events: trace("Reasoning in the reader room") }]);
+    fireEvent.click(get("#msg-m1 .trace-header-toggle"));
+    expect(row("m1").textContent).toContain("Reasoning in the reader room");
+    const [entering] = get(".step-fold-body").getAnimations();
+    entering.pause();
+    fireEvent.click(get("#msg-m1 .btn-quote"));
+    expect(get("button.quote-bar-content")).not.toBeNull();
 
-  await chooseWorkspace(other.name);
-  historyPage(other.id, [prompt(1, { events: trace("Other room reasoning") })], { hasMore: true });
-  expect(entering.playState).toBe("idle");
-  const toggle = get("#msg-m1 .trace-header-toggle");
-  expect(toggle.getAttribute("aria-expanded")).toBe("false");
-  expect(row("m1").textContent).not.toContain("Reasoning in the reader room");
-  expect(document.querySelector(".quote-bar-content")).toBeNull();
-  await page.elementLocator(toggle).click();
-  expect(row("m1").textContent).toContain("Other room reasoning");
+    await chooseWorkspace(other.name);
+    historyPage(other.id, [prompt(1, { events: trace("Other room reasoning") })], {
+      hasMore: true,
+    });
+    expect(entering.playState).toBe("idle");
+    const toggle = get("#msg-m1 .trace-header-toggle");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(row("m1").textContent).not.toContain("Reasoning in the reader room");
+    const crossSession = get("div.quote-bar-content");
+    expect(get(".quote-bar-agent", crossSession).textContent).toContain(agent.name);
+    expect(get(".quote-bar-preview", crossSession).textContent).toBe("Reader reply");
+    await expect.element(crossSession).toBeVisible();
+    await page.elementLocator(toggle).click();
+    expect(row("m1").textContent).toContain("Other room reasoning");
 
-  await chooseWorkspace(chat.name);
-  expect(get("button.quote-bar-content")).not.toBeNull();
-});
+    await chooseWorkspace(chat.name);
+    expect(get("button.quote-bar-content").textContent).toContain("Reader reply");
+  },
+);
 
 it("lets the reader cancel a pending quote seek and focus the actual search result instead", async () => {
   await emulateMotion("reduce");

@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { canRestoreQueuedDraft } from "../../../shared/queued-draft";
 import type { Message, MessageImage, MessageOrigin, useServer } from "../state/useServer";
 import { uploadImage } from "./uploadImage";
@@ -49,6 +49,7 @@ type DraftConnection = Pick<
 
 export function useComposerDraft({
   workspaceId,
+  selectedWsId,
   hasComposer,
   sealed,
   sendMessage,
@@ -58,6 +59,7 @@ export function useComposerDraft({
   dismissSuggestions,
 }: DraftConnection & {
   workspaceId: string | null;
+  selectedWsId: RefObject<string | null>;
   hasComposer: boolean;
   sealed: boolean;
   setNotice: (notice: string) => void;
@@ -70,6 +72,8 @@ export function useComposerDraft({
   sealedRef.current = sealed;
   const draftsRef = useRef(new Map<string, VersionedDraft>());
   const recoveredDraftsRef = useRef(new Map<string, ComposerDraft>());
+  const activeQuoteRef = useRef<QuotedComposerMessage | null>(null);
+  const [activeQuote, setActiveQuote] = useState<QuotedComposerMessage | null>(null);
   const revisionRef = useRef(0);
   const focusOnOpen = useRef<string | null>(null);
   const [visibleDraft, setVisibleDraft] = useState(EMPTY_DRAFT);
@@ -79,14 +83,17 @@ export function useComposerDraft({
 
   // Commit in the input action, not a React effect: an ack may arrive in the
   // same batch as a field edit or a workspace switch.
-  const storeDraft = useCallback((wsId: string, draft: ComposerDraft): VersionedDraft => {
-    const previous = draftsRef.current.get(wsId);
-    if (previous && sameDraft(previous, draft)) return previous;
-    const stored = { ...draft, revision: ++revisionRef.current };
-    draftsRef.current.set(wsId, stored);
-    if (activeRef.current === wsId) setVisibleDraft(stored);
-    return stored;
-  }, []);
+  const storeDraft = useCallback(
+    (wsId: string, draft: ComposerDraft, activeQuoteEdited = false): VersionedDraft => {
+      const previous = draftsRef.current.get(wsId);
+      if (!activeQuoteEdited && previous && sameDraft(previous, draft)) return previous;
+      const stored = { ...draft, revision: ++revisionRef.current };
+      draftsRef.current.set(wsId, stored);
+      if (activeRef.current === wsId && selectedWsId.current === wsId) setVisibleDraft(stored);
+      return stored;
+    },
+    [selectedWsId],
+  );
   const captureDraft = useCallback(
     (wsId: string) => draftsRef.current.get(wsId) ?? storeDraft(wsId, EMPTY_DRAFT),
     [storeDraft],
@@ -109,9 +116,11 @@ export function useComposerDraft({
   const applyDraft = useCallback(
     (wsId: string, draft: ComposerDraft, focus = false) => {
       const stored = storeDraft(wsId, draft);
+      if (selectedWsId.current !== wsId) return;
       if (activeRef.current === wsId) presentDraft(stored, focus);
+      else if (focus) focusOnOpen.current = wsId;
     },
-    [presentDraft, storeDraft],
+    [presentDraft, selectedWsId, storeDraft],
   );
 
   useLayoutEffect(() => {
@@ -150,19 +159,30 @@ export function useComposerDraft({
     [captureDraft, replaceComposerText, storeDraft],
   );
 
+  const updateActiveQuote = useCallback((quote: QuotedComposerMessage | null) => {
+    activeQuoteRef.current = quote;
+    setActiveQuote(quote);
+  }, []);
   const handleQuote = useCallback(
     (msg: Message) => {
       const wsId = activeRef.current;
       if (!wsId) return;
       const { id, agentId, content, from } = msg;
-      storeDraft(wsId, { ...captureDraft(wsId), quote: { id, wsId, agentId, content, from } });
+      updateActiveQuote({ id, wsId, agentId, content, from });
+      // The quote travels, but editing it is a newer edit in this workspace.
+      storeDraft(wsId, captureDraft(wsId), true);
     },
-    [captureDraft, storeDraft],
+    [captureDraft, storeDraft, updateActiveQuote],
   );
   const removeQuote = useCallback(() => {
     const wsId = activeRef.current;
-    if (wsId) storeDraft(wsId, { ...captureDraft(wsId), quote: null });
-  }, [captureDraft, storeDraft]);
+    if (!wsId) return;
+    const draft = captureDraft(wsId);
+    if (activeQuoteRef.current) {
+      updateActiveQuote(null);
+      storeDraft(wsId, draft, true);
+    } else storeDraft(wsId, { ...draft, quote: null });
+  }, [captureDraft, storeDraft, updateActiveQuote]);
 
   const appendImages = useCallback(
     (files: File[]) => {
@@ -194,7 +214,10 @@ export function useComposerDraft({
   const composerHasDraft = useCallback(() => {
     const wsId = activeRef.current;
     const draft = wsId ? draftsRef.current.get(wsId) : undefined;
-    return !!draft && !!(draft.text.trim() || draft.quote || draft.images.length);
+    return (
+      !!wsId &&
+      !!(activeQuoteRef.current || draft?.text.trim() || draft?.quote || draft?.images.length)
+    );
   }, []);
 
   const onCancelQueued = useCallback(
@@ -202,6 +225,7 @@ export function useComposerDraft({
       const wsId = activeRef.current;
       if (!wsId) return;
       const authorized = captureDraft(wsId);
+      const authorizedQuote = activeQuoteRef.current;
       void cancelQueued(wsId, message.id).then((outcome) => {
         let cancelled: Message | undefined;
         if (outcome.kind === "cancelled") cancelled = outcome.message;
@@ -242,13 +266,16 @@ export function useComposerDraft({
           return;
         }
         recoveredDraftsRef.current.delete(wsId);
+        // A background recovery must not dismiss the quote in another composer.
+        if (selectedWsId.current === wsId && activeQuoteRef.current === authorizedQuote)
+          updateActiveQuote(null);
         applyDraft(wsId, recovered, true);
         for (const image of authorized.images) {
           if (image.file && !recovered.images.includes(image)) URL.revokeObjectURL(image.preview);
         }
       });
     },
-    [applyDraft, cancelQueued, captureDraft, setNotice, showError],
+    [applyDraft, cancelQueued, captureDraft, selectedWsId, setNotice, showError, updateActiveQuote],
   );
 
   const handleSend = useCallback(async () => {
@@ -257,6 +284,8 @@ export function useComposerDraft({
     const submitted = captureDraft(wsId);
     const text = submitted.text.trim();
     if (!text && !submitted.images.length) return;
+    const pickedQuote = activeQuoteRef.current;
+    const quote = pickedQuote ?? submitted.quote;
     sendingRef.current = true;
     setSending(true);
     let outcome: Awaited<ReturnType<typeof sendMessage>>;
@@ -283,13 +312,13 @@ export function useComposerDraft({
         text,
         submitted.target ?? undefined,
         images,
-        submitted.quote
+        quote
           ? {
-              messageId: submitted.quote.id,
-              agentId: submitted.quote.agentId,
-              content: submitted.quote.content,
-              workspaceId: submitted.quote.wsId,
-              from: submitted.quote.from,
+              messageId: quote.id,
+              agentId: quote.agentId,
+              content: quote.content,
+              workspaceId: quote.wsId,
+              from: quote.from,
             }
           : undefined,
         "composer",
@@ -304,13 +333,15 @@ export function useComposerDraft({
     const current = draftsRef.current.get(wsId);
     // A slow send must not clear a newer or concurrently recovered draft.
     if (current?.revision !== submitted.revision) return;
+    if (pickedQuote && activeQuoteRef.current === pickedQuote) updateActiveQuote(null);
     const recovered = recoveredDraftsRef.current.get(wsId);
     recoveredDraftsRef.current.delete(wsId);
-    applyDraft(wsId, recovered ?? EMPTY_DRAFT);
+    // A picked quote shadows the recovered quote; it does not send it.
+    applyDraft(wsId, recovered ?? { ...EMPTY_DRAFT, quote: pickedQuote ? submitted.quote : null });
     for (const image of submitted.images) {
       if (image.file && !recovered?.images.includes(image)) URL.revokeObjectURL(image.preview);
     }
-  }, [applyDraft, captureDraft, sendMessage, showError]);
+  }, [applyDraft, captureDraft, sendMessage, showError, updateActiveQuote]);
 
   return {
     textareaRef,
@@ -326,7 +357,7 @@ export function useComposerDraft({
     handleSend,
     sending,
     uploading,
-    quotedMsg: visibleDraft.quote,
+    quotedMsg: activeQuote ?? visibleDraft.quote,
     pendingImages: visibleDraft.images,
     targetOverride: visibleDraft.target,
     mentionTarget: visibleDraft.text.match(/(?:^|\s)@(\S+)/)?.[1] ?? null,

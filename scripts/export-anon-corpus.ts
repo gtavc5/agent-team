@@ -262,6 +262,7 @@ const journeyActions = new Set([
   "chat.send",
   "chat.stop",
   "chat.cancel_queued",
+  "chat.quote",
   "chat.quote_jump",
   "chat.history_page",
   "chat.diagram_preview",

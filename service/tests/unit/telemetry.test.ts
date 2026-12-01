@@ -92,7 +92,7 @@ describe("server telemetry", () => {
       { ...body, events: Array(51).fill(step) },
       ...[
         { path: "/file" },
-        { action: "chat.quote_jump", messageId: "private-message" },
+        { action: "chat.quote", messageId: "private-message" },
         { ts: "123" },
         { action: "unknown" },
         { layout: "mobile" },
@@ -107,6 +107,8 @@ describe("server telemetry", () => {
     const api = await start(true);
     const actions = [
       "chat.file_link",
+      "chat.quote",
+      "workspace.switch",
       "chat.send",
       "chat.stop",
       "chat.jump_latest",

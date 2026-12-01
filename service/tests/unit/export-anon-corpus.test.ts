@@ -109,7 +109,8 @@ it("reads cache and SQLite rows without rewriting them and validates the committ
       .run("ws-secret", 0, '{"content":"private prompt","kind":"agent"}');
     using telemetry = new DatabaseSync(join(base, "state", "telemetry.db"));
     telemetry.exec(`CREATE TABLE ui_events (id, ts, tab_run_id, layout, action, outcome);
-      INSERT INTO ui_events VALUES (1, 10, 'tab-secret', 'wide', 'workspace.switch', 'trigger'),
+      INSERT INTO ui_events VALUES (0, 5, 'tab-secret', 'wide', 'chat.quote', 'trigger'),
+        (1, 10, 'tab-secret', 'wide', 'workspace.switch', 'trigger'),
         (2, 20, 'tab-secret', 'wide', 'chat.send', 'trigger'),
         (3, 30, 'tab-secret', 'wide', 'chat.quote_jump', 'trigger'),
         (4, 40, 'tab-secret', 'wide', 'chat.history_page', 'trigger'),
@@ -120,6 +121,7 @@ it("reads cache and SQLite rows without rewriting them and validates the committ
     expect(JSON.parse(output)).toMatchObject({
       workspaces: [{ metadata: { attention: {}, createdAt: 5 }, messages: [{ kind: "agent" }] }],
       telemetry: [
+        { ts: 5, action: "chat.quote" },
         { ts: 10, action: "workspace.switch" },
         { ts: 20, action: "chat.send" },
         { ts: 30, action: "chat.quote_jump" },
@@ -130,6 +132,7 @@ it("reads cache and SQLite rows without rewriting them and validates the committ
     const journey = projectJourney(JSON.parse(output) as AnonCorpus);
     expect(journey).toEqual({
       actions: [
+        "chat.quote",
         "workspace.switch",
         "chat.send",
         "chat.quote_jump",

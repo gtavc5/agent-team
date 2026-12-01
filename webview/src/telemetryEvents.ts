@@ -12,6 +12,7 @@ const clickActions = [
   "panel.issues",
   "panel.close",
   "chat.jump_latest",
+  "chat.quote",
   "chat.quote_jump",
   "chat.diagram_preview",
   "sidebar.archive_toggle",

@@ -20,6 +20,7 @@ export const TELEMETRY_ACTIONS = [
   "chat.send",
   "chat.stop",
   "chat.jump_latest",
+  "chat.quote",
   "chat.quote_jump",
   "chat.history_page",
   "chat.diagram_preview",
