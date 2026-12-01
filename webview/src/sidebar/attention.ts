@@ -49,7 +49,23 @@ export function attentionBreakdown(summary: AttentionSummary): string {
     summary.unread && `${summary.unread} unread`,
   ]
     .filter(Boolean)
-    .join(" · ");
+    .join(", ");
+}
+
+export function collapsedAttention(workspaces: readonly Workspace[]) {
+  const counts = summarizeAttention(workspaces, null);
+  if (!counts.count) return;
+  const summary = attentionBreakdown(counts);
+  const { yourTurn, failed, unread } = counts;
+  if (yourTurn)
+    return {
+      category: "yourTurn",
+      label: yourTurn === 1 ? "Your turn" : `${yourTurn} need you`,
+      summary,
+    };
+  if (failed)
+    return { category: "failed", label: failed === 1 ? "Failed" : `${failed} failed`, summary };
+  return { category: "unread", label: `${unread} unread`, summary };
 }
 
 export function describeAttention(summary: AttentionSummary, singularNoun = "session"): string {

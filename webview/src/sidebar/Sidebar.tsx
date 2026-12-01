@@ -22,7 +22,7 @@ import { DialogFrame } from "../workspace/DialogFrame";
 import { LazyOverlay } from "../workspace/LazyOverlay";
 import { QuotaPanel } from "./QuotaPanel";
 import { formatShortDateTime } from "./quota";
-import { attentionBreakdown, sessionAttention, summarizeAttention } from "./attention";
+import { collapsedAttention, sessionAttention } from "./attention";
 import { StreamSilence } from "./StreamSilence";
 import { SidebarDebug } from "./SidebarDebug";
 import { useWorkerFolding, WorkerFoldRows } from "./WorkerFoldRows";
@@ -79,6 +79,20 @@ function SessionWait({ workspace }: { workspace: Workspace }) {
     );
   }
   return <StreamSilence workspace={workspace} />;
+}
+
+function SessionCue({ workspace, connected }: { workspace: Workspace; connected: boolean }) {
+  const cue = sessionAttention(workspace);
+  if (!cue) return connected ? <SessionWait workspace={workspace} /> : null;
+  return (
+    <span
+      className={`session-attention attention-${cue}${cue === "yourTurn" ? " awaits-tag" : ""}`}
+    >
+      <span className="clip">
+        {cue === "yourTurn" ? "Your turn" : cue === "failed" ? "Failed" : "Unread result"}
+      </span>
+    </span>
+  );
 }
 
 function statusDotClass(state: GroupStatus): string {
@@ -254,7 +268,6 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
     const archived = folder !== undefined;
     const state = archived ? "idle" : workspaceStatus(ws);
     const busy = state === "working" || state === "waiting";
-    const cue = !archived && sessionAttention(ws);
     const owner = p.projects?.find((project) => project.id === ws.projectLink?.projectId);
     const canArchive =
       !archived &&
@@ -287,17 +300,9 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
             </span>
             {archived ? (
               <span className="task-time">{time}</span>
-            ) : cue ? (
-              <span
-                className={`session-attention attention-${cue}${cue === "yourTurn" ? " awaits-tag" : ""}`}
-              >
-                <span className="clip">
-                  {cue === "yourTurn" ? "Your turn" : cue === "failed" ? "Failed" : "Unread result"}
-                </span>
-              </span>
-            ) : p.connected ? (
-              <SessionWait workspace={ws} />
-            ) : null}
+            ) : (
+              <SessionCue workspace={ws} connected={p.connected} />
+            )}
           </div>
           {folder && <div className="task-meta">{folder}</div>}
         </div>
@@ -378,9 +383,9 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
       : undefined;
     const items = g.workspaces.filter((w) => w !== lead);
     const past = g.archived.filter((w) => w !== lead);
-    const attention = summarizeAttention(g.workspaces, null, g.project ? [g.project] : []);
-    const summary = attentionBreakdown(attention);
-    const priority = attention.yourTurn ? "yourTurn" : attention.failed ? "failed" : "unread";
+    const attention = !expanded && !shelf ? collapsedAttention(g.workspaces) : undefined;
+    const liveLead = !shelf && lead?.archivedAt == null ? lead : undefined;
+    const status = expanded ? (liveLead ? workspaceStatus(liveLead) : "idle") : g.status;
     const hasContent = items.length > 0 || past.length > 0;
     // A project of archived sessions only (its lead archived too) has no live one.
     const git = (g.workspaces[0] ?? g.archived[0])?.git;
@@ -398,7 +403,6 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
       <div key={g.key} className="ws-group">
         <div
           className={`ws-group-header${g.project ? " ws-group-project" : ""}${lead && lead.id === p.activeWsId ? " active" : ""}${current ? " current" : ""}`}
-          aria-expanded={lead ? undefined : expanded}
           title={
             lead
               ? `Open the lead of ${g.label}`
@@ -411,7 +415,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           {lead && !hasContent ? (
             // Nothing to fold: an empty slot keeps the name in line.
             <span className="events-toggle" />
-          ) : lead ? (
+          ) : (
             <button
               type="button"
               className="events-toggle ws-group-toggle"
@@ -426,10 +430,6 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
                 ▸
               </span>
             </button>
-          ) : (
-            <span className="events-toggle" aria-hidden="true">
-              ▸
-            </span>
           )}
           {isRenaming ? (
             <NameInput
@@ -469,25 +469,22 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           )}
           {!isRenaming && (
             <span className="ws-group-status">
-              {g.status !== "idle" && (
-                <span className={`task-status ${statusDotClass(g.status)}`} aria-hidden="true" />
+              {status !== "idle" && (
+                <span className={`task-status ${statusDotClass(status)}`} aria-hidden="true" />
               )}
-              {g.project && summary ? (
+              {attention ? (
                 <span
-                  className={`ws-group-attention attention-${priority}`}
+                  className={`ws-group-attention attention-${attention.category}`}
                   role="status"
-                  aria-label={`${g.label}: ${summary}`}
-                  title={summary}
+                  aria-label={`${g.label}: ${attention.summary}`}
+                  title={attention.summary}
                 >
-                  <span aria-hidden="true">
-                    {{ yourTurn: "?", failed: "!", unread: "•" }[priority]}
-                  </span>
-                  {attention.count}
+                  {attention.label}
                 </span>
-              ) : lead && p.connected ? (
-                <SessionWait workspace={lead} />
+              ) : liveLead ? (
+                <SessionCue workspace={liveLead} connected={p.connected} />
               ) : null}
-              {!expanded && !summary && items.length > 0 && (
+              {!expanded && !attention && items.length > 0 && (
                 <span className="ws-group-count">{items.length}</span>
               )}
             </span>

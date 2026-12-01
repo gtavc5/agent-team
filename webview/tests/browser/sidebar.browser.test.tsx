@@ -111,16 +111,11 @@ it("converges the live failure and unread badges with a fresh sidebar after resu
   const failed = teamSession("Resumed", { lastResult: "failed", unread: 0 });
   const unread = teamSession("Unread", { unread: 1, lastResult: "done" });
   const live = mountTeam(lead.id, [lead, failed, unread]);
-  const expectRollup = (label: string) =>
-    expect
-      .element(page.getByRole("status", { name: `Project: ${label}`, exact: true }))
-      .toBeVisible();
   const badge = (name: string) => row(name)?.querySelector(".session-attention")?.textContent;
   const running = () => row(failed.name)?.querySelector(".task-status.running");
 
   expect(badge(failed.name)).toBe("Failed");
-  await expectRollup("1 failed · 1 unread");
-  expect(get(".ws-group-attention").textContent).toBe("!2");
+  expect(get(".ws-group-attention")).toBeNull();
   live.receive({
     type: "agent_busy",
     workspaceId: failed.id,
@@ -132,67 +127,126 @@ it("converges the live failure and unread badges with a fresh sidebar after resu
   live.receive({ type: "workspace_attention", workspaceId: failed.id, unread: 0 });
   live.receive({ type: "agent_idle", workspaceId: failed.id, agentId: teamAgent.id });
 
-  const expectOnlyUnread = async () => {
+  const expectOnlyUnread = () => {
     expect(row(failed.name)).toBeTruthy();
     expect(running()).toBeNull();
     expect(badge(failed.name)).toBeUndefined();
     expect(badge(unread.name)).toBe("Unread result");
-    await expectRollup("1 unread");
+    expect(get(".ws-group-attention")).toBeNull();
   };
-  await expectOnlyUnread();
+  expectOnlyUnread();
   live.view.unmount();
   document.getElementById("root")?.remove();
   mountTeam(lead.id, [lead, { ...failed, lastResult: undefined }, unread]);
-  await expectOnlyUnread();
+  expectOnlyUnread();
 });
 
 it.each(["light", "dark"])("fits project cues and actions in 190px (%s)", async (theme) => {
   await themedViewport(1280, 800, theme);
   const name = "batch-img-process";
   const retryLabel = "Retrying in 3s (1/3)";
-  const lead = teamSession("lead", { agents: [{ ...teamAgent, busy: true, retryLabel }] });
-  const workers = Array.from({ length: 10 }, (_, i) => teamSession(String(i)));
-  const { receive } = mountTeam(lead.id, [lead, ...workers], [{ ...team, name }]);
+  const lead = teamSession("lead", {
+    agents: [{ ...teamAgent, busy: true, retryLabel }],
+    git: { branch: "fix/sidebar-attention-clarity", dirty: 1, ahead: 0, behind: 0 },
+  });
+  const workers = [teamSession("first"), teamSession("second")];
+  const folder = workspace("Loose session", { cwd: "/src/image-processing-tools", unread: 3 });
+  const { receive } = mountTeam(lead.id, [lead, ...workers, folder], [{ ...team, name }]);
   get(".sidebar").style.width = "190px";
   const header = get(".ws-group-header.active");
   const controls = get(".ws-group-actions", header);
-  const archive = button(`Archive ${name} with its sessions`).element();
+  const archive = get<HTMLButtonElement>(".ws-group-archive", header);
+  await expect
+    .element(page.elementLocator(archive))
+    .toHaveAccessibleName(`Archive ${name} with its sessions`);
   await button(`Fold ${name}`).click();
-  expect(get(".ws-group-count", header).textContent).toBe("10");
+  expect(get(".ws-group-count", header).textContent).toBe("2");
   expect(get(".session-silence", header).textContent).toBe("Retrying (attempt 1)");
   expect(box(controls).right).toBeLessThanOrEqual(box(header).right);
   await hover(get(".sidebar-header"));
+  const folderHeader = get(".ws-group-header:not(.ws-group-project)");
+  const folderCue = () => get(".ws-group-attention", folderHeader);
   for (const state of ["rest", "hover", "focus", "touch"]) {
-    if (state === "rest" || state === "hover") {
-      for (const { id } of state === "rest" ? workers.slice(0, 1) : workers)
-        receive({ type: "workspace_attention", workspaceId: id, unread: 2 });
-    }
-    if (state === "hover") await hover(header);
-    if (state === "focus") {
-      await button(`Unfold ${name}`).click();
-      await hover(get(".sidebar-header"));
-      await userEvent.tab();
-      expect(controls.contains(document.activeElement)).toBe(true);
-    }
     if (state === "touch") {
       (document.activeElement as HTMLElement).blur();
       touch = true;
       await emulateTouch(true);
       expectTouchCorners(archive, 24, 24);
     }
-    const count = state === "rest" ? 1 : 10;
-    const badge = page.getByRole("status", { name: `${name}: ${count} unread` }).element();
-    expect(badge.textContent).toBe(`•${count}`);
-    const ink = contentsRange(badge).getBoundingClientRect();
-    expect(ink.width).toBeGreaterThan(5);
-    expect(ink.right).toBeLessThanOrEqual(box(badge).right + 1);
-    expect(isHitTarget(badge, ink)).toBe(true);
+    if (state === "hover") await hover(folderHeader);
+    if (state === "focus") {
+      await hover(get(".sidebar-header"));
+      get(".ws-group-add", folderHeader).focus();
+    }
+    expect(folderCue().textContent).toBe("1 unread");
+    expect(isHitTarget(folderCue(), contentsRange(folderCue()).getBoundingClientRect())).toBe(true);
+    expect(box(get(".ws-group-label", folderHeader)).width).toBeGreaterThan(40);
+    if (state === "hover") await hover(header);
+    if (state === "focus") {
+      get(".ws-group-toggle", header).focus();
+      await userEvent.tab();
+      expect(controls.contains(document.activeElement)).toBe(true);
+    }
+    const update = (ws: Workspace) => receive({ type: "workspace_updated", workspace: ws });
+    update({ ...workers[1], unread: 1 });
+    for (const [label, summary, fields] of [
+      ["Failed", "1 failed, 1 unread", { lastResult: "failed" }],
+      ["Your turn", "1 need you, 1 unread", { awaitsUser: true }],
+      ["2 need you", "2 need you", { awaitsUser: true }],
+    ] as const) {
+      update({ ...workers[0], ...fields });
+      if (label === "2 need you") update({ ...workers[1], awaitsUser: true });
+      const badge = page.getByRole("status", { name: `${name}: ${summary}` }).element();
+      expect([badge.textContent, badge.getAttribute("title")]).toEqual([label, summary]);
+      const ink = contentsRange(badge).getBoundingClientRect();
+      expect(ink.width).toBeGreaterThan(5);
+      expect(ink.left).toBeGreaterThanOrEqual(box(badge).left - 1);
+      expect(ink.right).toBeLessThanOrEqual(box(badge).right + 1);
+      expect(isHitTarget(badge, ink)).toBe(true);
+      expect(box(get(".ws-group-label", header)).width).toBeGreaterThan(40);
+    }
     if (state !== "rest") {
       expect(getComputedStyle(archive).opacity).toBe("1");
       expect(isHitTarget(archive)).toBe(true);
       const label = get(".ws-group-label", header);
       expect(label.clientWidth).toBeLessThan(label.scrollWidth);
       expect(box(controls).right).toBeLessThanOrEqual(box(header).right);
+    }
+  }
+  const toggle = button("Unfold image-processing-tools").element();
+  get(".task-delete", header).focus();
+  await userEvent.tab();
+  expect(document.activeElement).toBe(toggle);
+  await userEvent.keyboard("{Enter}");
+  expect(folderCue()).toBeNull();
+  expect(get(".session-attention", row(folder.name)).textContent).toBe("Unread result");
+  await userEvent.keyboard(" ");
+  expect(folderCue().textContent).toBe("1 unread");
+});
+
+it("shows the expanded lead's full cue beside visible workers", async () => {
+  await page.viewport(1280, 800);
+  const lead = teamSession("lead");
+  const worker = teamSession("worker", { awaitsUser: true });
+  const { receive } = mountTeam(worker.id, [lead, worker]);
+  const header = get(".ws-group-project");
+  for (const selected of [false, true]) {
+    if (selected) await page.elementLocator(get(".ws-group-label", header)).click();
+    expect(header.classList.contains("active")).toBe(selected);
+    for (const [label, fields] of [
+      ["Unread result", { unread: 1 }],
+      ["Failed", { lastResult: "failed" }],
+      ["Your turn", { awaitsUser: true }],
+    ] as const) {
+      receive({ type: "workspace_updated", workspace: { ...lead, ...fields } });
+      const cue = get(".session-attention", header);
+      const clip = get(".clip", cue);
+      expect(clip.textContent).toBe(label);
+      const ink = contentsRange(clip).getBoundingClientRect();
+      expect(ink.left).toBeGreaterThanOrEqual(box(cue).left - 1);
+      expect(ink.right).toBeLessThanOrEqual(box(cue).right + 1);
+      expect(get(".session-attention", row(worker.name)).textContent).toBe("Your turn");
+      expect(get(".ws-group-attention", header)).toBeNull();
     }
   }
 });
@@ -243,7 +297,7 @@ it("keeps the drawer badge through native mobile reading, peeking and resolving"
   await expect.element(unfold).toHaveAttribute("aria-expanded", "false");
   expect(row(unread.name)).toBeUndefined();
   await expect
-    .element(page.getByRole("status", { name: "Project: 1 need you · 1 unread" }))
+    .element(page.getByRole("status", { name: "Project: 1 need you, 1 unread" }))
     .toBeVisible();
   await tapCenter(unfold.element(), true);
   await tapRow(unread.name);

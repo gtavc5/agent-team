@@ -602,6 +602,7 @@ button {
 /* Folder groups: bold header, items indented behind a guide line. Every
    flex text cell has min-width:0 so narrow widths truncate, not overflow. */
 .ws-group {
+  container: workspace-group / inline-size;
   margin-bottom: 4px;
 }
 .ws-group-header {
@@ -651,8 +652,7 @@ button {
 .ws-group-header .events-toggle {
   color: var(--text-muted);
 }
-:is(.ws-group-header, .ws-group-toggle, .ws-archive-toggle, .ws-idle-toggle)[aria-expanded="true"]
-  > .events-toggle,
+:is(.ws-group-toggle, .ws-archive-toggle, .ws-idle-toggle)[aria-expanded="true"] > .events-toggle,
 .quota-row-toggle[aria-expanded="true"] > .quota-caret {
   transform: rotate(90deg);
 }
@@ -696,7 +696,7 @@ button {
   min-width: 0;
   flex: 0 0 auto;
 }
-/* Retry text may yield space beside the actions; attention counts and Quiet stay intact. */
+/* Retry text may yield space beside the actions; attention labels and Quiet stay intact. */
 .ws-group-status:has(.session-silence:not(.session-silence-quiet)) {
   flex-shrink: 1;
   max-width: 52%;
@@ -706,6 +706,9 @@ button {
 }
 .ws-group-status .ws-group-count {
   margin-left: 0;
+}
+.ws-group-status .session-attention {
+  max-width: none;
 }
 .ws-group-header .session-silence {
   flex: 0 1 auto;
@@ -770,13 +773,28 @@ button {
   background: var(--bg-hover-strong);
 }
 .ws-group-attention {
-  display: inline-flex;
-  align-items: center;
-  gap: 1px;
   flex: none;
   white-space: nowrap;
   font-size: var(--fs-tag);
   font-weight: 600;
+}
+/* On narrow rows the cue sits below the name, leaving room for the inline actions. */
+@container workspace-group (max-width: 210px) {
+  .ws-group-header:has(.ws-group-attention, .session-attention) {
+    flex-wrap: wrap;
+    row-gap: 2px;
+  }
+  .ws-group-header:has(.ws-group-attention, .session-attention) .ws-group-label {
+    flex: 3 1 0;
+  }
+  .ws-group-header:has(.ws-group-attention, .session-attention) .ws-group-branch {
+    flex: 1 1 0;
+  }
+  .ws-group-status:has(.ws-group-attention, .session-attention) {
+    order: 1;
+    flex-basis: 100%;
+    justify-content: flex-start;
+  }
 }
 .ws-idle-row {
   display: flex;

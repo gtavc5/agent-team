@@ -42,13 +42,15 @@ describe("project groups", () => {
     expect(props.onSelect).not.toHaveBeenCalled();
   });
 
-  it("shows an authoritative user wait even when the session is open or a dialog holds an active turn", () => {
-    const working = { ...worker, awaitsUser: true, agents: [agent("a", { state: "working" })] };
-    const props = sidebarProps({ activeWsId: worker.id });
+  it.each([lead, worker])("shows the active $id's own attention exactly once", (selected) => {
+    const working = { ...selected, awaitsUser: true, agents: [agent("a", { state: "working" })] };
+    const props = sidebarProps({ activeWsId: selected.id });
+    const sessions = props.workspaces.map((ws) => (ws.id === selected.id ? working : ws));
     const { getByText, queryByText, rerender } = render(
-      <Sidebar {...props} workspaces={[lead, working]} />,
+      <Sidebar {...props} workspaces={sessions} />,
     );
-    expect(getByText("Your turn")).toBeTruthy();
+    const owner = selected === lead ? ".ws-group-header.active" : ".task-item.active";
+    expect(getByText("Your turn").closest(owner)).toBeTruthy();
     rerender(<Sidebar {...props} />);
     expect(queryByText("Your turn")).toBeNull();
   });
@@ -67,9 +69,9 @@ describe("project groups", () => {
     });
     const { container, getByRole } = render(<Sidebar {...props} />);
     const header = container.querySelector(".ws-group-project")!;
-    const summary = getByRole("status", { name: "clice: 2 need you · 2 unread" });
-    expect(summary.textContent).toBe("?4");
-    expect(summary.title).toBe("2 need you · 2 unread");
+    const summary = getByRole("status", { name: "clice: 2 need you, 2 unread" });
+    expect(summary.textContent).toBe("2 need you");
+    expect(summary.title).toBe("2 need you, 2 unread");
     expect(header.querySelector(".ws-group-count")).toBeNull();
     expect(container.querySelector(".ws-group-items")).toBeNull();
     expect(props.onToggleGroup).not.toHaveBeenCalled();
