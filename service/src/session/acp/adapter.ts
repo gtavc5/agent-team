@@ -1,4 +1,4 @@
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, TextContent } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { bypassLoopbackProxy } from "../../config/runtime";
 import * as fs from "node:fs";
@@ -15,6 +15,13 @@ const instructions = [
   "You MUST NOT call `ask_question`. The panel cannot answer ACP elicitation requests, so calling it can stall or drop the interaction. Ask the user in plain text in your reply and end your turn; their next message is the answer.",
   "You MUST NOT use `schedule` (one-shot timers or `IsDaemon=false` cron polling), or wait or poll in the background to keep the current ACP turn open for external results such as CI, builds, deployments, or long commands. While an ACP turn stays open, the panel locks the session's message queue, blocking user follow-ups and worker reports, and does not surface native timer state. Report the current status and end your turn to return control. If you are the project lead and ongoing waiting or follow-up is authorized, hand it off to a worker via `start_session` or `message_session` and end your turn; the panel delivers the worker's result asynchronously.",
 ].join("\n\n");
+
+// agy_acp_server reports a wedged loopback bridge as ordinary assistant text
+// with stopReason "stop" (ccpa-proxy's last observation is then HTTP 200).
+// Anchor on the harness error prefix and require a transport/request signature
+// so ordinary assistant prose quoting "Agent execution error" never matches.
+const acpTransportError =
+  /^Agent execution error:\s+(?:doRequest:\s+error sending request:|.*\b(?:dial tcp\b|connectex:|wsarecv:|wsasend:|error sending request:))/;
 
 export const providerInstructions = (id?: string) => (id === ACP ? instructions : undefined);
 export const allowsBoundarySteer = (id?: string) => id !== ACP;
@@ -62,17 +69,42 @@ export class PiProviderAdapter {
     }
     if (command !== "/quota" && model?.startsWith(`${ACP}/`)) return this.readinessError();
   }
-  classify(message: AssistantMessage) {
+  classify(
+    message: AssistantMessage,
+  ): { resetsAt?: number; error?: string; recycle?: boolean } | undefined {
     const observation = this.turn?.observation;
-    if (!observation || message.provider !== ACP || message.model !== this.turn?.model) return;
-    if (observation.kind === "response" && observation.limited && message.stopReason === "error")
-      return { resetsAt: futureReset(observation.resetsAt) };
-    if (observation.kind !== "rejected" || message.stopReason !== "stop" || !message.usage) return;
-    const { input, output, totalTokens, cacheRead, cacheWrite, reasoning = 0 } = message.usage;
-    if (![input, output, totalTokens, cacheRead, cacheWrite, reasoning].every((n) => n === 0))
+    if (observation) {
+      if (message.provider !== ACP || message.model !== this.turn?.model) return;
+      if (observation.kind === "response" && observation.limited && message.stopReason === "error")
+        return { resetsAt: futureReset(observation.resetsAt) };
+      if (observation.kind === "rejected") {
+        if (message.stopReason !== "stop" || !message.usage) return;
+        const { input, output, totalTokens, cacheRead, cacheWrite, reasoning = 0 } = message.usage;
+        if (![input, output, totalTokens, cacheRead, cacheWrite, reasoning].every((n) => n === 0))
+          return;
+        if (Array.isArray(message.content) && !message.content.some((b) => b.type === "toolCall"))
+          return { error: `Antigravity ACP request failed (HTTP ${observation.status}).` };
+        return;
+      }
+    }
+    // A transport failure can arrive after a normal HTTP 200 observation (or
+    // with no observation at all) because agy_acp_server never lets ccpa-proxy
+    // see the failed request. Match only a terminal harness error with no tool
+    // calls; PiSession then recycles the process and resumes from its file.
+    if (
+      message.provider !== ACP ||
+      (this.turn && message.model !== this.turn.model) ||
+      message.stopReason !== "stop" ||
+      !Array.isArray(message.content) ||
+      message.content.some((b) => b.type === "toolCall")
+    )
       return;
-    if (Array.isArray(message.content) && !message.content.some((b) => b.type === "toolCall"))
-      return { error: `Antigravity ACP request failed (HTTP ${observation.status}).` };
+    const text = message.content
+      .filter((b): b is TextContent => b.type === "text")
+      .map((b) => b.text)
+      .join("")
+      .trim();
+    if (acpTransportError.test(text)) return { error: text, recycle: true };
   }
   dispose() {
     this.turn = undefined;

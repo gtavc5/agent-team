@@ -50,6 +50,7 @@ class Turn {
   accepted = false;
   error = "";
   reset = 0;
+  recycle = false;
   refusal = "";
   attempt?: host.DispatchAttempt;
   modelStep = "";
@@ -557,6 +558,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       turn.reply.nextMessage();
       turn.error = "";
       turn.reset = 0;
+      turn.recycle = false;
       turn.modelStep = randomUUID();
       turn.firstDelta = false;
       const trigger = turn.steer?.observed
@@ -620,6 +622,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         : "");
     turn.refusal = turn.error ? userText(msg.content) : "";
     turn.reset = classified?.resetsAt ?? futureReset(msg.yaatLimitReset) ?? 0;
+    turn.recycle = Boolean(classified?.recycle);
     const usage = this.sessionId && piAssistantUsage(this.sessionId, msg);
     if (usage) {
       if (usage.id) this.options.recordUsage?.({ ...usage, id: usage.id });
@@ -688,6 +691,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
           }
         : { kind: "result", content: turn.reply.text, effort: this.catalog.effort, interrupted };
     const compact = this.life.phase === "compacting";
+    const recycle = turn.recycle && !interrupted;
     const ready: Life = { phase: "ready", engine };
     this.set(ready);
     const readContext = async () => {
@@ -702,10 +706,16 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       }
       return context;
     };
-    const contextPending = compact ? undefined : readContext().catch(() => null);
+    // Skip getSessionStats when we are about to recycle the Pi process so the
+    // RPC read cannot race the shutdown below.
+    const contextPending = compact || recycle ? undefined : readContext().catch(() => null);
     terminal.context = compact ? this.context : null;
     this.emit("event", terminal, contextPending, limit);
     this.emit("done", terminal);
+    if (recycle && this.life === ready)
+      void this.close("Recycling Antigravity ACP process after transport error").catch(
+        () => undefined,
+      );
   }
   get pendingUiDialogs() {
     return [...this.dialogs.values()].map((d) => d.request);

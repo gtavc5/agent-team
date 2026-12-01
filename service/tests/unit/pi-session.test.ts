@@ -4,6 +4,7 @@ import { migrateInstance, migrationTest } from "./helpers/migrate-instance";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { ACP_PREPARE_STEP } from "../../src/session/acp/auth";
 import { PiProviderAdapter } from "../../src/session/acp/adapter";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
@@ -99,6 +100,77 @@ function readRecordedPrompt(event: EmitFrame) {
   event(piFrame("agent_start"));
   event(piFrame("message_end", { role: "user" }));
 }
+
+function acpMessage(
+  provider: string,
+  model: string,
+  content: AssistantMessage["content"],
+  stopReason: AssistantMessage["stopReason"] = "stop",
+): AssistantMessage {
+  return {
+    role: "assistant",
+    api: "antigravity-acp",
+    provider,
+    model,
+    content,
+    stopReason,
+    usage: {
+      input: 412,
+      output: 37,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 449,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    timestamp: 0,
+  };
+}
+
+describe("PiProviderAdapter ACP transport error classification", () => {
+  const error =
+    'Agent execution error: doRequest: error sending request: Post "http://127.0.0.1:54667/v1beta/models/gemini-4-neon-high:streamGenerateContent?alt=sse": dial tcp 127.0.0.1:54667: connectex: A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond.';
+
+  it("classifies a loopback transport error as recyclable even without an observation", () => {
+    const adapter = new PiProviderAdapter();
+    adapter.begin("antigravity-acp", "test");
+    expect(
+      adapter.classify(acpMessage("antigravity-acp", "test", [{ type: "text", text: error }])),
+    ).toEqual({ error, recycle: true });
+  });
+
+  it("does not classify normal ACP prose quoting the error mid-sentence", () => {
+    const adapter = new PiProviderAdapter();
+    adapter.begin("antigravity-acp", "test");
+    expect(
+      adapter.classify(
+        acpMessage("antigravity-acp", "test", [
+          { type: "text", text: `I saw ${error} in the logs earlier` },
+        ]),
+      ),
+    ).toBeUndefined();
+  });
+
+  it("does not classify a non-ACP provider message with the same text", () => {
+    const adapter = new PiProviderAdapter();
+    expect(
+      adapter.classify(acpMessage("openai-codex", "test", [{ type: "text", text: error }])),
+    ).toBeUndefined();
+  });
+
+  it("does not classify an ACP message that also carries a tool call", () => {
+    const adapter = new PiProviderAdapter();
+    adapter.begin("antigravity-acp", "test");
+    expect(
+      adapter.classify(
+        acpMessage("antigravity-acp", "test", [
+          { type: "text", text: error },
+          { type: "toolCall", id: "id-1", name: "read", arguments: { path: "fixture.ts" } },
+        ]),
+      ),
+    ).toBeUndefined();
+  });
+});
+
 migrationTest("resumes the exact migrated Pi leaf without sending a new prompt", async () => {
   const h = harness({
     state(cfg) {
@@ -620,6 +692,52 @@ describe("PiSession dispatch and stream state", () => {
     observe("streamGenerateContent")!(response);
     end();
     expect(limits).toEqual([{ resetsAt, refusalText }]);
+  });
+
+  it("recycles the ACP process after a loopback transport error without a second error", async () => {
+    const model = { provider: "antigravity-acp", id: "test" };
+    let observe!: import("../../src/acp-proxy/limit-evidence").ObserveRequest;
+    const url = "http://127.0.0.1:12345";
+    const h = harness({
+      startupModel: model,
+      models: [model],
+      options: {
+        env: { AGY_ACP_CCPA_BASE_URL: undefined, AGY_ACP_BIN: process.execPath },
+        provider: new PiProviderAdapter({
+          url,
+          registerSession: (callback) => {
+            observe = callback;
+            return { url, dispose: () => {} };
+          },
+        }),
+      },
+    });
+    const events: StreamEvent[] = [];
+    h.session.on("event", (event: StreamEvent) => events.push(event));
+    await h.session.send("work");
+    const sessionId = h.session.sessionId;
+    readRecordedPrompt(h.clients[0].event);
+    // ccpa-proxy observed the request succeed (HTTP 200) before the harness
+    // surfaced the wedged loopback bridge as ordinary assistant text.
+    observe("streamGenerateContent")!({ kind: "response", model: model.id, limited: false });
+    h.clients[0].event(assistantStart());
+    const error =
+      'Agent execution error: doRequest: error sending request: Post "http://127.0.0.1:54667/v1beta/models/gemini-4-neon-high:streamGenerateContent?alt=sse": dial tcp 127.0.0.1:54667: connectex: A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond.';
+    h.clients[0].event(
+      assistantEnd([{ type: "text", text: error }], "stop", {
+        provider: model.provider,
+        model: model.id,
+      }),
+    );
+    h.clients[0].event(piFrame("agent_settled"));
+
+    expect(events.filter((event) => event.kind === "error" || event.kind === "result")).toEqual([
+      expect.objectContaining({ kind: "error", content: error, networkFailure: true }),
+    ]);
+    expect(h.done).toHaveBeenCalledOnce();
+    expect(h.done.mock.calls[0][0]).toMatchObject({ kind: "error", networkFailure: true });
+    await vi.waitFor(() => expect(h.clients[0].end).toHaveBeenCalledOnce());
+    expect(h.session.sessionId).toBe(sessionId);
   });
 
   it.each(["final", "retry-success", "unknown-delivery", "bare"])(
