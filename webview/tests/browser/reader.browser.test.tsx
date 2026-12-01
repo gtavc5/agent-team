@@ -105,6 +105,40 @@ afterEach(async () => {
   await emulateMotion();
 });
 
+it("keeps the reader's anchor through keyboard resize and an older page", async () => {
+  const { scroll, historyPage } = await boot(390, "dark");
+  // The browser runner owns body; apply its production viewport height to our fixed host.
+  scroll.closest<HTMLElement>("#root")!.style.height = "var(--app-height, 100dvh)";
+  const vv = window.visualViewport!;
+  const height = vi.spyOn(vv, "height", "get");
+  const resize = async (h: number) => {
+    height.mockReturnValue(h);
+    vv.dispatchEvent(new Event("resize"));
+    await nextPaint();
+  };
+  try {
+    historyPage(chat.id, history(20, 20), { hasMore: true });
+    await bottom(scroll);
+    const fullHeight = scroll.clientHeight;
+    await resize(innerHeight - 260);
+    expect(scroll.clientHeight).toBeLessThan(fullHeight);
+    await bottom(scroll);
+    await resize(innerHeight);
+    await scrollAndPaint(scroll, 0);
+    const offset = rowOffset(scroll, row("m20"));
+    get("textarea").focus({ preventScroll: true });
+    await resize(innerHeight - 260);
+    historyPage(chat.id, history(20), { before: 1020, hasMore: false });
+    await nextPaint();
+    expect(row("m19")).not.toBeNull();
+    expect(Math.abs(rowOffset(scroll, row("m20")) - offset)).toBeLessThanOrEqual(2);
+  } finally {
+    height.mockRestore();
+    vv.dispatchEvent(new Event("resize"));
+    await nextPaint();
+  }
+});
+
 const readerViewports = [
   { width: 1280, theme: "light" },
   { width: 390, theme: "dark" },

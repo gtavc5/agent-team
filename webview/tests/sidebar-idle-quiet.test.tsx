@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { FOLDED_IDLE_STORAGE_KEY, Sidebar } from "../src/sidebar/Sidebar";
+import { Sidebar } from "../src/sidebar/Sidebar";
+import { FOLDED_IDLE_STORAGE_KEY } from "../src/sidebar/WorkerFoldRows";
 import { StreamSilence } from "../src/sidebar/StreamSilence";
 import type { Workspace } from "../src/state/useServer";
 import { advanceTime } from "./helpers/appTestKit";

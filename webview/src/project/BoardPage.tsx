@@ -58,6 +58,7 @@ import {
 import { NotesView, openInEditor, reachable, type BoardFile } from "./NotesView";
 import { NameInput } from "./NameInput";
 import { inVSCode } from "../vscode";
+import "./BoardPage.css";
 
 // A worker session as the board shows it.
 export interface SessionInfo {

@@ -82,6 +82,10 @@ it.each(viewports)(
     await opener.click();
     const dialog = page.getByRole("dialog", { name: "Usage dashboard" });
     await expect.element(dialog.getByRole("img", { name: "Token types by UTC day" })).toBeVisible();
+    const views = dialog.getByRole("group", { name: "Usage views" }).element();
+    // The lazy Usage override keeps Board's responsive view order out of this dialog.
+    expect(getComputedStyle(views).order).toBe("0");
+    expect(getComputedStyle(dialog.element()).paddingTop).toBe(mobile ? "14px" : "22px");
     const recordsTab = dialog.getByRole("button", { name: "Records" });
     await recordsTab.click();
     const list = dialog.getByRole("list", { name: "Recorded observations and events" });

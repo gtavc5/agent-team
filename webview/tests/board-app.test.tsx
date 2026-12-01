@@ -66,6 +66,18 @@ describe("Ask the lead", () => {
     expect(document.activeElement).toBe(textarea());
   });
 
+  it("hands focus from the board to the composer when the lead is already open", async () => {
+    const { sock } = boot([lead, worker], [project()], "lead");
+    type("Already writing");
+    document.querySelector<HTMLButtonElement>('.side-rail [aria-label^="Objectives of"]')!.focus();
+    await openBoard();
+    ask();
+    expect(textarea().value).toBe("Already writing\nAbout core/modules: ");
+    expect(document.activeElement).toBe(textarea());
+    expect(textarea().selectionStart).toBe(textarea().value.length);
+    expect(sock.frames("send_message")).toEqual([]);
+  });
+
   it("is not offered when the project has no lead", async () => {
     boot([worker], [project({ leadWorkspaceId: null })], "w1");
     await openBoard();

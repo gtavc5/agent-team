@@ -17,6 +17,7 @@ import {
   type TrendMode,
   usd,
 } from "./UsageOverview";
+import "./UsageDashboard.css";
 
 const sourceLabel: Record<UsageObservation["source"], string> = {
   acp: "ACP",

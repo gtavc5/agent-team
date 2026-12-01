@@ -198,6 +198,11 @@ it.each(viewports)(
     await userEvent.keyboard("{Escape}");
     await expect.element(board).not.toBeInTheDocument();
     await expect.element(boardRail).toHaveFocus();
+    await boardRail.click();
+    await board.getByRole("button", { name: /Priority clarity/ }).click();
+    await button("Ask the lead", board).click();
+    await expect.element(board).not.toBeInTheDocument();
+    await expect.element(page.elementLocator(get("textarea"))).toHaveFocus();
     await expect.element(filesRail).toBeVisible();
     expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(width);
 

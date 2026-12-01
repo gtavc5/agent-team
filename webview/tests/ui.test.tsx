@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { act, render, fireEvent } from "@testing-library/react";
 import { EventItem, BannerItem } from "../src/chat/messages";
-import { Sidebar, SidebarProps, SystemStatusPanel } from "../src/sidebar/Sidebar";
+import { Sidebar, SidebarProps } from "../src/sidebar/Sidebar";
+import { SystemStatusPanel } from "../src/sidebar/SidebarDebug";
 import { ConfirmDialog } from "../src/workspace/dialogs";
 import type { Message, StreamEvent, Workspace } from "../src/state/useServer";
 import { formatPiToolUse } from "../../service/src/session/pi-tool-format";

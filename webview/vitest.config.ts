@@ -21,6 +21,11 @@ export default defineConfig({
     include: ["tests/**/*.test.{ts,tsx}"],
     exclude: [...configDefaults.exclude, "tests/browser/**"],
     // Otherwise every stylesheet reads as empty, even with ?raw.
-    css: { include: [/(?:styles|UsageOverview)\.css/, /sarasa-mono-sc\/[\w-]+\/result\.css/] },
+    css: {
+      include: [
+        /(?:styles|BoardPage|UsageDashboard|UsageOverview)\.css/,
+        /sarasa-mono-sc\/[\w-]+\/result\.css/,
+      ],
+    },
   },
 });

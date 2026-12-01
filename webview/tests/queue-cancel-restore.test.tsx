@@ -209,6 +209,28 @@ describe("queued message draft restore", () => {
     expectDraft(queued.content, true);
   });
 
+  it("keeps a quote selected in the same batch as a cancellation receipt", async () => {
+    const { sock } = boot();
+    remove();
+    const request = sock.frames("cancel_queued").at(-1)!;
+    await flushEffects(() => {
+      fireEvent.click(document.querySelector('[aria-label="Quote this message"]')!);
+      sock.receive(removeFrame(queued));
+      sock.receive({
+        type: "cancel_queued_result",
+        requestId: request.requestId,
+        workspaceId: session.id,
+        messageId: queued.id,
+        cancelled: true,
+        message: queued,
+      });
+    });
+    expect(composer().value).toBe("");
+    expect(document.querySelector(".quote-bar-preview")?.textContent).toBe(original.content);
+    expect(document.querySelector(".image-preview-item")).toBeNull();
+    expect(document.querySelector(".info-toast")?.textContent).toContain("Newer draft kept");
+  });
+
   it("does not let an older send receipt clear a concurrently restored draft", async () => {
     const { sock } = boot([original, queued], { sendReceipt: true });
     typeDraft("first draft");

@@ -20,19 +20,19 @@ Install from the root [package.json](../package.json). Only `service/` and `webv
 | `service/src/usage/`     | Usage ingestion, native session bindings, ledger, pricing, overview/records queries and per-session stats.                                                                        |
 | `service/src/acp-proxy/` | Loopback CCPA proxy for Antigravity ACP: upstream connection pool, rate-limit evidence, metrics and standalone CLI.                                                               |
 
-| Webview source           | Owns                                                                                       |
-| ------------------------ | ------------------------------------------------------------------------------------------ |
-| `webview/src/state/`     | WebSocket client, stream reducers, snapshots, dialog state and transcript retention.       |
-| `webview/src/chat/`      | Message rows, Markdown, file references, diagrams, tool events and inline subagent traces. |
-| `webview/src/viewport/`  | Reading anchors, windowing, scroll and mobile viewport recovery.                           |
-| `webview/src/composer/`  | Stop control; the surrounding composer and submission flow are in `webview/src/App.tsx`.   |
-| `webview/src/sidebar/`   | Workspace groups, attention cues, quota panel and push preferences.                        |
-| `webview/src/panels/`    | Companion rail, agents, tasks, files/diffs, previews and session stats.                    |
-| `webview/src/project/`   | Objectives board, dependency graph, issues and notes.                                      |
-| `webview/src/workspace/` | Agent identities, model/effort selection, git bar, workspace and extension dialogs.        |
-| `webview/src/usage/`     | Usage dashboard, overview charts and records.                                              |
-| `webview/src/dev/`       | Debug snapshots, mock data and local replay tools.                                         |
-| `webview/src/fonts/`     | Bundled Sarasa Mono SC font subsets and styles.                                            |
+| Webview source           | Owns                                                                                                                                      |
+| ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `webview/src/state/`     | WebSocket client, stream reducers, snapshots, dialog state and transcript retention.                                                      |
+| `webview/src/chat/`      | Message rows, Markdown, file references, diagrams, tool events and inline subagent traces.                                                |
+| `webview/src/viewport/`  | `useTranscriptReading` arbitrates reading anchors, jumps and tail-following. `useTranscriptWindow` owns mounted rows and spacer geometry. |
+| `webview/src/composer/`  | `useComposerDraft` owns per-workspace draft revisions and receipt recovery, alongside image uploads and the Stop control.                 |
+| `webview/src/sidebar/`   | Workspace groups, worker folding, attention cues, quota, push preferences and debug feedback.                                             |
+| `webview/src/panels/`    | Companion rail, agents, tasks, files/diffs, previews and session stats.                                                                   |
+| `webview/src/project/`   | Objectives board, dependency graph, issues and notes.                                                                                     |
+| `webview/src/workspace/` | Agent identities, model/effort selection, git bar, workspace and extension dialogs.                                                       |
+| `webview/src/usage/`     | Usage dashboard, overview charts and records.                                                                                             |
+| `webview/src/dev/`       | Debug snapshots, mock data and local replay tools.                                                                                        |
+| `webview/src/fonts/`     | Bundled Sarasa Mono SC font subsets and styles.                                                                                           |
 
 | Cross-package or tooling source | Owns                                                                                                                                                                                                         |
 | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -46,15 +46,17 @@ Run TypeScript tools with Node when their imports use explicit extensions and th
 
 ## A turn, live and after reconnect
 
-1. `service/src/session/pi.ts` or `service/src/session/codex.ts` maps backend frames to session events. `service/src/workspace/workspace.ts` applies them to the agent, message list and queue. A panel send receipt means admission, not proof the model read it.
-2. `service/src/server/server.ts` projects workspace changes to WebSocket clients. `webview/src/state/useServer.ts` and `webview/src/state/stream.ts` apply live updates. `webview/src/App.tsx` composes the rows in `webview/src/chat/messages.tsx` and the reading window in `webview/src/viewport/useTranscriptWindow.ts`.
+1. `service/src/session/pi.ts` or `service/src/session/codex.ts` maps backend frames to session events. `Workspace` coordinates the agent lifecycle. `WorkspaceDispatcher` owns input claims, the durable write fence and terminal cleanup for both idle sends and turn-boundary steers. A panel send receipt means admission, not proof the model read it.
+2. `service/src/workspace/stream-projection.ts` applies live transcript events. `TranscriptWire` sends live frames and history pages; `HistoryResidency` flushes pending writes before evicting an archive. `webview/src/state/useServer.ts` and `webview/src/state/stream.ts` apply live updates. `webview/src/App.tsx` composes transcript rows with `useTranscriptReading`; it does not decide whether an incoming page restores a reading anchor or follows the tail.
 3. A replacement socket gets `init` (workspace summaries, not all history). The client requests `open_workspace`; `workspace_messages` returns the authoritative page. The selected transcript and queue actions must converge with an uninterrupted client. Preserve draft and reading position; do not resend an uncertain input. A socket reconnect is not a backend process restart.
+
+`service/src/server/model-discovery.ts` owns the catalog shown to clients. A later Pi probe supersedes an earlier one; simultaneous Codex account rechecks share one result. The server projects changes into model choices, quota availability and Lead tools without changing a busy Lead’s prompt mid-turn.
 
 ## Project orchestration
 
 `service/src/project/tools.ts` defines the role-scoped panel tools (the panel's MCP-style interface); `service/src/project/manager.ts` implements dispatch and report delivery. Native Codex calls dynamic tools on app-server RPC. In Pi, `service/src/session/pi-extension.ts` builds as a standalone child extension. It authenticates once to `service/src/session/panel-bridge.ts` on an ephemeral IPv4 loopback TCP port. One LF-delimited JSON connection carries versioned toolsets, tool calls, notifications and host requests in both directions. The host checks permissions at each call. Foreground child cards follow native tool events; background lifecycle events trigger status refreshes, and connected completions carry bounded child output. Both reach the same project operations; this is not a public MCP listener.
 
-A lead starts a worker in a repo or reusable worktree. An isolated worker sees only its own task/report tools. `service/src/project/store.ts` owns project records; objective/issue TOML and Markdown notes are editable on disk. `service/src/project/report-journal.ts` persists worker reports and their delivery states. `service/src/project/lead-recovery.ts` coordinates lead network-outage recovery with that inbox; uncertain delivery does not authorize rerunning a worker's task.
+A lead starts a worker in a repo or reusable worktree. An isolated worker sees only its own task/report tools. `service/src/project/store.ts` owns project records; objective/issue TOML and Markdown notes are editable on disk. `service/src/project/report-journal.ts` decides whether to enqueue a worker report, probe its native session, or leave it alone. An explicit rejection clears the write claim in the workspace row before the journal is updated: after a crash that row is evidence for requeue, while a missing native receipt alone is not. `service/src/project/lead-recovery.ts` uses the same evidence when selecting an outage batch; uncertain delivery does not authorize rerunning a worker's task.
 
 ## Runtime layout: distinguish the two roots
 
