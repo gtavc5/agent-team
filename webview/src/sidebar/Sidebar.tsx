@@ -380,6 +380,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
     const past = g.archived.filter((w) => w !== lead);
     const attention = summarizeAttention(g.workspaces, null, g.project ? [g.project] : []);
     const summary = attentionBreakdown(attention);
+    const priority = attention.yourTurn ? "yourTurn" : attention.failed ? "failed" : "unread";
     const hasContent = items.length > 0 || past.length > 0;
     // A project of archived sessions only (its lead archived too) has no live one.
     const git = (g.workspaces[0] ?? g.archived[0])?.git;
@@ -473,12 +474,15 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
               )}
               {g.project && summary ? (
                 <span
-                  className={`ws-group-attention attention-${attention.yourTurn ? "yourTurn" : attention.failed ? "failed" : "unread"}`}
+                  className={`ws-group-attention attention-${priority}`}
                   role="status"
                   aria-label={`${g.label}: ${summary}`}
                   title={summary}
                 >
-                  <span className="clip">{summary}</span>
+                  <span aria-hidden="true">
+                    {{ yourTurn: "?", failed: "!", unread: "•" }[priority]}
+                  </span>
+                  {attention.count}
                 </span>
               ) : lead && p.connected ? (
                 <SessionWait workspace={lead} />
@@ -508,14 +512,15 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
               {canArchiveProject && (
                 <button
                   type="button"
-                  className="ws-group-pill ws-group-archive"
+                  className="task-archive ws-group-archive"
+                  aria-label={`Archive ${g.label} with its sessions`}
                   title={`Archive ${g.label} with its sessions`}
                   onClick={(e) => {
                     e.stopPropagation();
                     p.onArchiveProject!(g.project!.id);
                   }}
                 >
-                  Archive
+                  <Icon name="archive" />
                 </button>
               )}
               {canRestoreProject && (

@@ -15,6 +15,8 @@ import {
   emulateMotion,
   emulateTouch,
   expectNoHorizontalOverflow,
+  expectTouchCorners,
+  hover,
   get,
   hits as isHitTarget,
   mountSocketApp,
@@ -118,6 +120,7 @@ it("converges the live failure and unread badges with a fresh sidebar after resu
 
   expect(badge(failed.name)).toBe("Failed");
   await expectRollup("1 failed · 1 unread");
+  expect(get(".ws-group-attention").textContent).toBe("!2");
   live.receive({
     type: "agent_busy",
     workspaceId: failed.id,
@@ -141,6 +144,57 @@ it("converges the live failure and unread badges with a fresh sidebar after resu
   document.getElementById("root")?.remove();
   mountTeam(lead.id, [lead, { ...failed, lastResult: undefined }, unread]);
   await expectOnlyUnread();
+});
+
+it.each(["light", "dark"])("fits project cues and actions in 190px (%s)", async (theme) => {
+  await themedViewport(1280, 800, theme);
+  const name = "batch-img-process";
+  const retryLabel = "Retrying in 3s (1/3)";
+  const lead = teamSession("lead", { agents: [{ ...teamAgent, busy: true, retryLabel }] });
+  const workers = Array.from({ length: 10 }, (_, i) => teamSession(String(i)));
+  const { receive } = mountTeam(lead.id, [lead, ...workers], [{ ...team, name }]);
+  get(".sidebar").style.width = "190px";
+  const header = get(".ws-group-header.active");
+  const controls = get(".ws-group-actions", header);
+  const archive = button(`Archive ${name} with its sessions`).element();
+  await button(`Fold ${name}`).click();
+  expect(get(".ws-group-count", header).textContent).toBe("10");
+  expect(get(".session-silence", header).textContent).toBe("Retrying (attempt 1)");
+  expect(box(controls).right).toBeLessThanOrEqual(box(header).right);
+  await hover(get(".sidebar-header"));
+  for (const state of ["rest", "hover", "focus", "touch"]) {
+    if (state === "rest" || state === "hover") {
+      for (const { id } of state === "rest" ? workers.slice(0, 1) : workers)
+        receive({ type: "workspace_attention", workspaceId: id, unread: 2 });
+    }
+    if (state === "hover") await hover(header);
+    if (state === "focus") {
+      await button(`Unfold ${name}`).click();
+      await hover(get(".sidebar-header"));
+      await userEvent.tab();
+      expect(controls.contains(document.activeElement)).toBe(true);
+    }
+    if (state === "touch") {
+      (document.activeElement as HTMLElement).blur();
+      touch = true;
+      await emulateTouch(true);
+      expectTouchCorners(archive, 24, 24);
+    }
+    const count = state === "rest" ? 1 : 10;
+    const badge = page.getByRole("status", { name: `${name}: ${count} unread` }).element();
+    expect(badge.textContent).toBe(`•${count}`);
+    const ink = contentsRange(badge).getBoundingClientRect();
+    expect(ink.width).toBeGreaterThan(5);
+    expect(ink.right).toBeLessThanOrEqual(box(badge).right + 1);
+    expect(isHitTarget(badge, ink)).toBe(true);
+    if (state !== "rest") {
+      expect(getComputedStyle(archive).opacity).toBe("1");
+      expect(isHitTarget(archive)).toBe(true);
+      const label = get(".ws-group-label", header);
+      expect(label.clientWidth).toBeLessThan(label.scrollWidth);
+      expect(box(controls).right).toBeLessThanOrEqual(box(header).right);
+    }
+  }
 });
 
 it("keeps the drawer badge through native mobile reading, peeking and resolving", async () => {
@@ -194,12 +248,8 @@ it("keeps the drawer badge through native mobile reading, peeking and resolving"
   await tapCenter(unfold.element(), true);
   await tapRow(unread.name);
   historyPage(unread.id, [], { hasMore: false });
-  await expect
-    .poll(() => sock.frames())
-    .toContainEqual({
-      type: "mark_seen",
-      workspaceId: unread.id,
-    });
+  const seen = { type: "mark_seen", workspaceId: unread.id };
+  await expect.poll(() => sock.frames()).toContainEqual(seen);
   receive({ type: "workspace_seen", workspaceId: unread.id });
   await expectBadge(1);
 
@@ -240,7 +290,7 @@ it.each(["light", "dark"])(
     const header = get(".ws-group-header.active.current");
     expect(box(header).height).toBeGreaterThanOrEqual(38);
     const count = get(".ws-group-count", header);
-    const actions = [".ws-group-add", ".ws-group-pill", ".task-delete"].map((sel) =>
+    const actions = [".ws-group-add", ".ws-group-archive", ".task-delete"].map((sel) =>
       get(sel, header),
     );
     expect(count.textContent).toBe("3");
@@ -467,7 +517,7 @@ it("does not reserve hidden action space when a narrow desktop row's Quiet badge
   mountTeam(lead.id, [lead, worker]);
   await tapCenter(get(".mobile-menu-btn"), true);
   await expect.poll(() => box(".sidebar").left).toBe(0);
-  await page.elementLocator(get(".sidebar-header")).hover();
+  await hover(get(".sidebar-header"));
   const quietRow = row(worker.name)!;
   const quiet = get(".session-silence-quiet", quietRow);
   const actions = get(".task-hover", quietRow);
@@ -489,18 +539,21 @@ it("keeps Quiet and the archive action reachable on a selected row by hover and 
   });
   const worker = teamSession("Very long worker name beside its actions");
   const { sock } = mountTeam(lead.id, [lead, worker], [namedTeam]);
+  const sidebar = get(".sidebar");
+  const width = sidebar.style.width;
+  sidebar.style.width = "190px";
   const header = get(".ws-group-project");
   const quiet = get(".session-silence-quiet", header);
   const controls = get(".ws-group-actions", header);
   const headerHeight = box(header).height;
-  await page.elementLocator(header).hover();
+  await hover(header);
   await expect.poll(() => getComputedStyle(controls).opacity).toBe("1");
   const quietText = contentsRange(quiet).getBoundingClientRect();
   expect(quietText.right).toBeLessThanOrEqual(box(controls).left + 1);
   expect(isHitTarget(quiet, quietText)).toBe(true);
   expect(box(header).height).toBe(headerHeight);
 
-  await page.elementLocator(get(".sidebar-header")).hover();
+  await hover(get(".sidebar-header"));
   get(".ws-group-toggle", header).focus();
   await userEvent.tab();
   expect(document.activeElement).toBe(quiet);
@@ -510,6 +563,7 @@ it("keeps Quiet and the archive action reachable on a selected row by hover and 
   await userEvent.keyboard("{Escape}");
   await expect.element(tooltip).not.toBeInTheDocument();
 
+  sidebar.style.width = width;
   await page.elementLocator(row(worker.name)!).click();
   const selected = row(worker.name)!;
   expect(selected.classList.contains("active")).toBe(true);

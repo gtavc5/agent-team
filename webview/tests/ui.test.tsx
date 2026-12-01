@@ -4,7 +4,7 @@ import { EventItem, BannerItem } from "../src/chat/messages";
 import { Sidebar, SidebarProps } from "../src/sidebar/Sidebar";
 import { SystemStatusPanel } from "../src/sidebar/SidebarDebug";
 import { ConfirmDialog } from "../src/workspace/dialogs";
-import type { Message, StreamEvent, Workspace } from "../src/state/useServer";
+import type { Message, StreamEvent } from "../src/state/useServer";
 import { formatPiToolUse } from "../../service/src/session/pi-tool-format";
 import { applyEventsToMessage } from "../src/state/stream";
 import {
@@ -192,23 +192,12 @@ describe("streaming turn footer", () => {
 });
 
 const SIDEBAR_NOW = 1_800_000_000_000;
-const sidebarWorkspace = (id: string, fields: Partial<Workspace> = {}) =>
-  workspace(id, {
-    git: null,
-    pr: null,
-    createdAt: SIDEBAR_NOW - 1000,
-    lastMessageAt: SIDEBAR_NOW - 1000,
-    ...fields,
-  });
 const sidebarFixture = (fields: Partial<SidebarProps>) =>
   sidebarProps({ now: SIDEBAR_NOW, ...fields }, () => vi.fn());
 
 describe("Sidebar archived section", () => {
   const props = sidebarFixture({
-    workspaces: [
-      sidebarWorkspace("live"),
-      sidebarWorkspace("dusty", { archivedAt: SIDEBAR_NOW - 1 }),
-    ],
+    workspaces: [workspace("live"), workspace("dusty", { archivedAt: SIDEBAR_NOW - 1 })],
     activeWsId: "live",
   });
 
@@ -261,7 +250,7 @@ describe("ConfirmDialog", () => {
 describe("Sidebar group quick-create", () => {
   it("offers a + on each folder group that creates in that folder without toggling it", () => {
     const props = sidebarFixture({
-      workspaces: [sidebarWorkspace("w", { cwd: "/home/me/repo" })],
+      workspaces: [workspace("w", { cwd: "/home/me/repo" })],
       activeWsId: "w",
     });
     const { getByTitle } = render(<Sidebar {...props} />);

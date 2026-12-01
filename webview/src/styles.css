@@ -695,10 +695,11 @@ button {
   gap: 6px;
   min-width: 0;
   flex: 0 0 auto;
-  max-width: 52%;
 }
-.ws-group-status:has(.session-silence-quiet) {
-  max-width: none;
+/* Retry text may yield space beside the actions; attention counts and Quiet stay intact. */
+.ws-group-status:has(.session-silence:not(.session-silence-quiet)) {
+  flex-shrink: 1;
+  max-width: 52%;
 }
 .ws-group-status:empty {
   display: none;
@@ -764,21 +765,15 @@ button {
 .ws-group-status:not(:empty) + .ws-group-actions:focus-within {
   margin-left: 0;
 }
-.ws-group-header:hover .ws-group-status:not(:has(.session-silence-quiet)),
-.ws-group-header:has(.ws-group-actions:focus-within)
-  .ws-group-status:not(:has(.session-silence-quiet)) {
-  flex: 0 1 auto;
-}
 .ws-group-add:hover {
   color: var(--text-primary);
   background: var(--bg-hover-strong);
 }
 .ws-group-attention {
-  min-width: 0;
-  flex: 0 1 auto;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  flex: none;
   white-space: nowrap;
   font-size: var(--fs-tag);
   font-weight: 600;
@@ -936,17 +931,20 @@ button {
   color: var(--on-solid);
   line-height: 1;
 }
+.ws-group-header.active .ws-group-attention {
+  padding-inline: 3px;
+}
 :is(.task-item, .ws-group-header).active .session-silence-quiet:focus-visible {
   outline-color: var(--on-solid);
 }
 .task-item.active :is(.task-archive, .task-delete),
-.ws-group-header.active :is(.ws-group-add, .ws-group-pill, .task-delete) {
+.ws-group-header.active .ws-group-actions button {
   color: var(--on-solid);
   border-color: transparent;
   background: var(--active-row-pill);
 }
 .task-item.active :is(.task-archive, .task-delete):hover,
-.ws-group-header.active :is(.ws-group-add, .ws-group-pill, .task-delete):hover {
+.ws-group-header.active .ws-group-actions button:hover {
   color: var(--on-solid);
   border-color: transparent;
   background: var(--active-row-pill-hover);
@@ -1257,15 +1255,24 @@ button {
   cursor: pointer;
   opacity: 0;
 }
-.ws-group-header:hover :is(.ws-group-pill, .ws-group-add, .task-delete),
-.ws-group-actions:focus-within :is(.ws-group-pill, .ws-group-add, .task-delete),
-:is(.ws-group-pill, .ws-group-add):focus-visible {
+.ws-group-header:hover .ws-group-actions button,
+.ws-group-actions:focus-within button {
   opacity: 1;
 }
 .ws-group-pill:hover {
   color: var(--accent-action-text);
   border-color: var(--accent);
   background: var(--bg-hover-strong);
+}
+@media (pointer: coarse) {
+  .ws-group-archive {
+    position: relative;
+  }
+  .ws-group-archive::after {
+    content: "";
+    position: absolute;
+    inset: -3px;
+  }
 }
 /* Touch has no hover: the group's actions show, the open project's × too;
    a new session, or archiving, is offered only in the open session's
@@ -1281,12 +1288,9 @@ button {
   .ws-group-status:not(:empty) + .ws-group-actions {
     margin-left: 0;
   }
-  .ws-group-header.current .ws-group-status:not(:has(.session-silence-quiet)) {
-    flex: 0 1 auto;
-  }
   .ws-group-pill,
   .ws-idle-toggle .events-toggle,
-  .ws-group-header.current .ws-group-add,
+  .ws-group-header.current :is(.ws-group-add, .ws-group-archive),
   .ws-archived-purge,
   .ws-idle-fold,
   .ws-group-header.active .task-delete {

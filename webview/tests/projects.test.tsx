@@ -3,41 +3,36 @@ import { render, fireEvent } from "@testing-library/react";
 import { groupWorkspaces } from "../src/sidebar/groups";
 import { Sidebar, type SidebarProps } from "../src/sidebar/Sidebar";
 import { MessageItem } from "../src/chat/messages";
-import type { Message, Workspace } from "../src/state/useServer";
+import type { Message } from "../src/state/useServer";
 import { initFrame, messagePage } from "./fakeSocket";
 import { renderCreateDialog } from "./helpers/appTestKit";
 import { agent, message, workspace } from "./helpers/fixtures";
 import { cliceProject, cliceSessions, stubAppSocket } from "./helpers/projectApp";
-import { mountServerHook, receive } from "./helpers/stateTestKit";
+import { mountServerHook, mountStateApp, receive } from "./helpers/stateTestKit";
 import { sidebarProps as makeSidebarProps } from "./helpers/sidebar";
 
 const NOW = 1_800_000_000_000;
 
-const ws = (id: string, over: Partial<Workspace> = {}) =>
-  workspace(id, { git: null, pr: null, createdAt: NOW - 5000, lastMessageAt: NOW - 5000, ...over });
 const project = cliceProject(NOW);
 const { lead, worker: workerSession } = cliceSessions(NOW);
 const worker = { ...workerSession, lastMessageAt: NOW - 1000 };
 
+const sidebarProps = (fields: Partial<SidebarProps> = {}) =>
+  makeSidebarProps(
+    { workspaces: [lead, worker], projects: [project], activeWsId: lead.id, now: NOW, ...fields },
+    vi.fn,
+  );
+
 describe("project groups", () => {
   it("fold a project's sessions under it wherever they work, lead first, projects on top", () => {
-    const groups = groupWorkspaces([ws("other", { lastMessageAt: NOW }), worker, lead], [project]);
+    const groups = groupWorkspaces(
+      [workspace("other", { lastMessageAt: NOW }), worker, lead],
+      [project],
+    );
     expect(groups.map((g) => g.label)).toEqual(["clice", "repo"]);
     expect(groups[0].project).toBe(project);
     expect(groups[0].workspaces.map((w) => w.id)).toEqual(["lead", "w1"]);
   });
-
-  const sidebarProps = () =>
-    makeSidebarProps(
-      {
-        workspaces: [lead, worker],
-        projects: [project],
-        activeWsId: "lead",
-        now: NOW,
-        onDeleteProject: vi.fn(),
-      },
-      () => vi.fn(),
-    );
 
   it("starts a new session in the project root without opening the lead", () => {
     const props = sidebarProps();
@@ -49,7 +44,7 @@ describe("project groups", () => {
 
   it("shows an authoritative user wait even when the session is open or a dialog holds an active turn", () => {
     const working = { ...worker, awaitsUser: true, agents: [agent("a", { state: "working" })] };
-    const props = { ...sidebarProps(), activeWsId: worker.id };
+    const props = sidebarProps({ activeWsId: worker.id });
     const { getByText, queryByText, rerender } = render(
       <Sidebar {...props} workspaces={[lead, working]} />,
     );
@@ -59,32 +54,29 @@ describe("project groups", () => {
   });
 
   it("summarizes lead and worker attention on a collapsed row without expanding it", () => {
-    const active = ws("w3", {
-      projectLink: { projectId: "p1", role: "worker" },
-      awaitsUser: true,
-    });
-    const props = {
-      ...sidebarProps(),
+    const active = { ...worker, id: "w3", awaitsUser: true };
+    const props = sidebarProps({
       activeWsId: active.id,
       groupOverrides: { "project:p1": false },
       workspaces: [
         { ...lead, unread: 2 },
         { ...worker, awaitsUser: true, unread: 8 },
-        ws("w2", { projectLink: { projectId: "p1", role: "worker" }, unread: 3 }),
+        { ...worker, id: "w2", unread: 3 },
         active,
       ],
-    };
+    });
     const { container, getByRole } = render(<Sidebar {...props} />);
     const header = container.querySelector(".ws-group-project")!;
     const summary = getByRole("status", { name: "clice: 2 need you · 2 unread" });
-    expect(summary.textContent).toBe("2 need you · 2 unread");
+    expect(summary.textContent).toBe("?4");
+    expect(summary.title).toBe("2 need you · 2 unread");
     expect(header.querySelector(".ws-group-count")).toBeNull();
     expect(container.querySelector(".ws-group-items")).toBeNull();
     expect(props.onToggleGroup).not.toHaveBeenCalled();
   });
 
   it("fold from anywhere on the row when the lead is gone", () => {
-    const props = { ...sidebarProps(), workspaces: [worker], activeWsId: "w1" };
+    const props = sidebarProps({ workspaces: [worker], activeWsId: worker.id });
     const { container } = render(<Sidebar {...props} />);
     fireEvent.click(container.querySelector(".ws-group-project")!);
     expect(props.onToggleGroup).toHaveBeenCalledWith("project:p1", false);
@@ -115,6 +107,12 @@ describe("project frames", () => {
   beforeEach(stubAppSocket);
   afterEach(() => vi.unstubAllGlobals());
 
+  it("shows zero background attention in the empty workspace header", () => {
+    const { view } = mountStateApp(initFrame([]));
+    const name = "Open workspace menu: no background sessions need attention";
+    expect(view.getByRole("button", { name }).querySelector(".attention-badge")).toBeNull();
+  });
+
   it("unlink sessions and drop a deleted project, keeping loaded history", () => {
     const { result, sock } = mountServerHook(initFrame([lead, worker], { projects: [project] }));
     const history = message("m", { kind: "user", agentId: null, content: "hi", timestamp: NOW });
@@ -131,15 +129,13 @@ describe("project frames", () => {
 
 describe("CreateWorkspaceDialog", () => {
   it("makes a workspace: every folder is a project, so there is no project option", () => {
-    const { getByPlaceholderText, getByText, queryByRole, onCreate } = renderCreateDialog({
-      hosts: [],
-    });
-    fireEvent.change(getByPlaceholderText("~/workspace/..."), {
+    const view = renderCreateDialog({ hosts: [] });
+    fireEvent.change(view.getByPlaceholderText("~/workspace/..."), {
       target: { value: "/repo/clice" },
     });
-    expect(queryByRole("checkbox")).toBeNull();
-    fireEvent.click(getByText("Create session"));
-    expect(onCreate).toHaveBeenCalledWith("clice", "/repo/clice", "local", undefined);
+    expect(view.queryByRole("checkbox")).toBeNull();
+    fireEvent.click(view.getByText("Create session"));
+    expect(view.onCreate).toHaveBeenCalledWith("clice", "/repo/clice", "local", undefined);
   });
 
   it("closes on Escape, the path's suggestions first", () => {
@@ -160,30 +156,16 @@ describe("CreateWorkspaceDialog", () => {
 });
 
 describe("archives in the sidebar", () => {
-  const archived = (id: string, over: Partial<Workspace> = {}) =>
-    ws(id, {
-      name: id,
-      cwd: "/repo/clice",
-      projectLink: { projectId: "p1", role: "worker" },
-      archivedAt: NOW - 1000,
-      lastMessageAt: NOW - 2000,
+  const archived = { ...worker, id: "old-a", name: "old-a", archivedAt: NOW - 1000 };
+  const props = (over: Partial<SidebarProps> = {}) =>
+    sidebarProps({
+      workspaces: [lead, worker, { ...archived, cwd: "/wt/clice-x" }],
+      onRestoreProject: vi.fn(),
+      onDeleteProject: vi.fn(),
       ...over,
     });
-  const props = (over: Partial<SidebarProps> = {}) =>
-    makeSidebarProps(
-      {
-        workspaces: [lead, worker, archived("old-a", { cwd: "/wt/clice-x" })],
-        projects: [project],
-        activeWsId: "lead",
-        now: NOW,
-        onRestoreProject: vi.fn(),
-        onDeleteProject: vi.fn(),
-        ...over,
-      },
-      () => vi.fn(),
-    );
-  const names = (c: HTMLElement) =>
-    [...c.querySelectorAll(".task-item .task-name-text")].map((e) => e.textContent);
+  const names = (c: HTMLElement, row = ".task-item") =>
+    [...c.querySelectorAll(`${row} .task-name-text`)].map((e) => e.textContent);
 
   it("reveals archived project sessions only when the archive is expanded", () => {
     const { container } = render(<Sidebar {...props()} />);
@@ -195,7 +177,10 @@ describe("archives in the sidebar", () => {
   it("open an archived project's lead from its row, and list it nowhere else", () => {
     const shelved = { ...project, archivedAt: NOW - 10 };
     const p = props({
-      workspaces: [{ ...lead, archivedAt: NOW - 10 }, archived("old-a")],
+      workspaces: [
+        { ...lead, archivedAt: NOW - 10 },
+        { ...archived, cwd: lead.cwd },
+      ],
       projects: [shelved],
     });
     const { container } = render(<Sidebar {...p} />);
@@ -205,11 +190,7 @@ describe("archives in the sidebar", () => {
     fireEvent.click(row);
     expect(p.onSelect).toHaveBeenCalledWith("lead");
     fireEvent.click(container.querySelector(".ws-archive-toggle")!);
-    expect(
-      [...container.querySelectorAll(".task-item-archived .task-name-text")].map(
-        (e) => e.textContent,
-      ),
-    ).toEqual(["old-a"]);
+    expect(names(container, ".task-item-archived")).toEqual(["old-a"]);
   });
 
   it("rename a project from its row on a double click", () => {
