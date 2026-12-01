@@ -706,16 +706,16 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       }
       return context;
     };
-    // Skip getSessionStats when we are about to recycle the Pi process so the
-    // RPC read cannot race the shutdown below.
-    const contextPending = compact || recycle ? undefined : readContext().catch(() => null);
-    terminal.context = compact ? this.context : null;
-    this.emit("event", terminal, contextPending, limit);
-    this.emit("done", terminal);
     if (recycle && this.life === ready)
       void this.close("Recycling Antigravity ACP process after transport error").catch(
         () => undefined,
       );
+    // Skip getSessionStats when we are about to recycle the Pi process so the
+    // RPC read cannot race the shutdown above.
+    const contextPending = compact || recycle ? undefined : readContext().catch(() => null);
+    terminal.context = compact ? this.context : null;
+    this.emit("event", terminal, contextPending, limit);
+    this.emit("done", terminal);
   }
   get pendingUiDialogs() {
     return [...this.dialogs.values()].map((d) => d.request);

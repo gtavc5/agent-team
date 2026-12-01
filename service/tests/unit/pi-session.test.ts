@@ -713,7 +713,11 @@ describe("PiSession dispatch and stream state", () => {
       },
     });
     const events: StreamEvent[] = [];
-    h.session.on("event", (event: StreamEvent) => events.push(event));
+    let followup: Promise<unknown> | undefined;
+    h.session.on("event", (event: StreamEvent) => {
+      events.push(event);
+      if (event.kind === "error" && !followup) followup = h.session.send("retry work");
+    });
     await h.session.send("work");
     const sessionId = h.session.sessionId;
     readRecordedPrompt(h.clients[0].event);
@@ -736,7 +740,9 @@ describe("PiSession dispatch and stream state", () => {
     ]);
     expect(h.done).toHaveBeenCalledOnce();
     expect(h.done.mock.calls[0][0]).toMatchObject({ kind: "error", networkFailure: true });
-    await vi.waitFor(() => expect(h.clients[0].end).toHaveBeenCalledOnce());
+    expect(await followup).toEqual({ disposition: "started" });
+    expect(h.clients[0].end).toHaveBeenCalledOnce();
+    expect(h.clients).toHaveLength(2);
     expect(h.session.sessionId).toBe(sessionId);
   });
 
