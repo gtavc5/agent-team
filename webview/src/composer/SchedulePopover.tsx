@@ -1,0 +1,120 @@
+import { useEffect, useId, useRef, useState } from "react";
+import type { ScheduledMessage } from "../../../shared/schedule";
+import type { AgentInfo, ScheduleAction } from "../state/useServer";
+
+export function SchedulePopover({
+  schedules,
+  agents,
+  disabled,
+  onAction,
+}: {
+  schedules: ScheduledMessage[];
+  agents: AgentInfo[];
+  disabled: boolean;
+  onAction: (type: ScheduleAction, id: string) => void;
+}) {
+  const id = useId();
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const missed = schedules.some((schedule) => schedule.status === "missed");
+
+  useEffect(() => {
+    if (!open) return;
+    const outside = (event: PointerEvent) => {
+      if (!root.current?.contains(event.target as Node)) setOpen(false);
+    };
+    document.addEventListener("pointerdown", outside);
+    return () => document.removeEventListener("pointerdown", outside);
+  }, [open]);
+
+  const act = (type: ScheduleAction, scheduleId: string) => {
+    trigger.current?.focus();
+    onAction(type, scheduleId);
+  };
+
+  return (
+    <div
+      ref={root}
+      className="composer-schedule"
+      onBlur={(event) => {
+        if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget))
+          setOpen(false);
+      }}
+      onKeyDown={(event) => {
+        if (!open || event.key !== "Escape" || event.defaultPrevented) return;
+        event.preventDefault();
+        trigger.current?.focus();
+        setOpen(false);
+      }}
+    >
+      <button
+        ref={trigger}
+        type="button"
+        className={`composer-schedule-trigger${missed ? " has-missed" : ""}`}
+        title="Scheduled messages"
+        aria-expanded={open}
+        aria-controls={open ? id : undefined}
+        onClick={() => setOpen(!open)}
+      >
+        {missed ? `${schedules.length} unsent` : `Scheduled ${schedules.length}`}
+      </button>
+      {open && (
+        <div id={id} className="schedule-popover" role="group" aria-label="Scheduled messages">
+          <ul className="schedule-list">
+            {schedules.map((schedule) => {
+              const { id, status, trigger, text, agentId } = schedule;
+              const date = new Date(trigger.runAt);
+              const agent = agents.find((agent) => agent.id === agentId);
+              return (
+                <li key={id}>
+                  <div className="schedule-text">{text}</div>
+                  <div className="schedule-meta">
+                    <time dateTime={date.toISOString()}>{date.toLocaleString()}</time>
+                    {agent && <span>{agent.name}</span>}
+                    {status === "scheduled" && <span>Scheduled</span>}
+                    {status === "due_waiting" && <span>Waiting to send</span>}
+                    {status === "missed" && (
+                      <span className="attention-missed">Missed, not sent</span>
+                    )}
+                  </div>
+                  <div className="schedule-actions">
+                    {status === "missed" ? (
+                      <>
+                        <button
+                          type="button"
+                          className="btn-inline"
+                          disabled={disabled}
+                          onClick={() => act("schedule_send_now", id)}
+                        >
+                          Send now
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-inline"
+                          disabled={disabled}
+                          onClick={() => act("schedule_dismiss", id)}
+                        >
+                          Dismiss
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn-inline"
+                        disabled={disabled}
+                        onClick={() => act("schedule_cancel", id)}
+                      >
+                        Cancel
+                      </button>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}

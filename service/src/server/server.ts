@@ -32,6 +32,9 @@ import { completeDirs, ensureProjectDir, resolveWorkspacePath } from "../repo/di
 import { GitScanner } from "../repo/scanner";
 import { HistoryResidency } from "../workspace/history-residency";
 import { toWireMessage } from "../workspace/summary";
+import { ScheduleStore } from "../workspace/schedule-store";
+import { mirrorScheduleRow } from "../workspace/schedule-handoff";
+import { scheduleAction } from "./schedule-actions";
 import { TranscriptWire } from "./transcript-wire";
 import { canRestoreQueuedDraft } from "../../../shared/queued-draft";
 import { ProjectManager, type ProjectHost } from "../project/manager";
@@ -169,6 +172,7 @@ export class Server {
   private projects: ProjectManager;
   private readonly residency: HistoryResidency;
   private readonly transcript: TranscriptWire;
+  private readonly schedules: ScheduleStore;
   private readonly startupPiAcp: NonNullable<AppConfig["pi"]>["acp"];
 
   constructor(
@@ -185,6 +189,15 @@ export class Server {
     initializePrivateStorage(layout);
     this.baseDir = baseDir;
     this.push = new PushStore(baseDir);
+    this.schedules = new ScheduleStore(baseDir, {
+      onWake: (id) => {
+        const workspace = this.workspaces.get(id);
+        if (!workspace || this.closing) return;
+        this.broadcastUI({ type: "workspace_updated", workspace: this.listInfo(workspace) });
+        // Publish the committed state first; never reenter a claim or dispatch synchronously.
+        if (this.restored) queueMicrotask(() => this.wakeDueSchedules(workspace));
+      },
+    });
     this.bootFence = bootFence;
     this.residency = new HistoryResidency(baseDir, this.workspaces, (message) =>
       this.broadcastError(message),
@@ -273,6 +286,12 @@ export class Server {
     this.restoring = this.startRuntime().finally(() => {
       this.restored = true;
     });
+    void this.restoring.then(
+      () => {
+        for (const w of this.workspaces.values()) this.wakeDueSchedules(w);
+      },
+      () => {},
+    );
     // The search index catches up with the history in the background.
     this.residency.searchIndex.changed();
     this.statusTimer = setInterval(() => {
@@ -546,6 +565,33 @@ export class Server {
     return !!w.projectLink && this.projects.get(w.projectLink.projectId)?.status === "sealed";
   }
 
+  private wakeDueSchedules(w: Workspace): void {
+    if (
+      !this.dispatchAllowed ||
+      this.workspaces.get(w.id) !== w ||
+      w.isArchived ||
+      this.isProjectSealed(w)
+    )
+      return;
+    const due = this.schedules.list(w.id).filter((s) => s.status === "due_waiting");
+    if (!due.length || !this.residency.load(w)) return;
+    for (const id of new Set(due.map((s) => s.agentId ?? w.resolveAgent()?.info.id))) {
+      if (id) w.dequeueNext(id);
+    }
+  }
+
+  private manageSchedule(
+    w: Workspace | undefined,
+    action: string,
+    args: Parameters<typeof scheduleAction>[3],
+    by: "user" | "agent",
+  ) {
+    if (!w || this.workspaces.get(w.id) !== w) throw new Error("Workspace not found");
+    if (!this.dispatchAllowed) throw new Error(DEPLOY_RETRY);
+    if (this.isProjectSealed(w)) throw new Error("Project is sealed");
+    return scheduleAction(this.schedules, w, action, args, by);
+  }
+
   private handleMessage(ws: WebSocket, msg: Record<string, unknown>): void {
     const workspace = this.workspaces.get(msg.workspaceId as string);
     const steerResult = (error?: string) =>
@@ -624,6 +670,31 @@ export class Server {
       case "load_subagent_trace": {
         const reply = this.transcript.reply(msg, workspace);
         return reply ? this.sendJson(ws, reply) : undefined;
+      }
+
+      case "schedule_create":
+      case "schedule_cancel":
+      case "schedule_send_now":
+      case "schedule_dismiss": {
+        try {
+          const result = this.manageSchedule(
+            workspace,
+            msg.type.slice("schedule_".length),
+            msg,
+            "user",
+          );
+          if (msg.type === "schedule_create" && result !== true && !Array.isArray(result))
+            this.sendJson(ws, {
+              type: "schedule_created",
+              workspaceId: workspace!.id,
+              requestId: msg.requestId,
+              id: result.id,
+              runAt: result.trigger.runAt,
+            });
+        } catch (error) {
+          reject(errorMessage(error));
+        }
+        return;
       }
 
       case "create_workspace": {
@@ -756,6 +827,8 @@ export class Server {
         const workspaceId = msg.workspaceId as string;
         const agentId = msg.agentId as string;
         if (!workspace) return;
+        if (workspace.agents.has(agentId))
+          this.schedules.invalidate(workspaceId, workspace.agents.size === 1 ? undefined : agentId);
         const dropped = workspace.removeAgent(agentId);
         if (!dropped) return;
         this.residency.flush(workspaceId);
@@ -763,6 +836,7 @@ export class Server {
           this.broadcastMessageRemoved(workspaceId, messageId, workspace.hasQueuedInput);
         this.broadcastUI({ type: "agent_removed", workspaceId, agentId });
         this.projects.leadAgentsChanged(workspace);
+        this.wakeDueSchedules(workspace);
         return;
       }
 
@@ -1079,6 +1153,7 @@ export class Server {
   private removeWorkspace(workspaceId: string): void {
     const ws = this.workspaces.get(workspaceId);
     if (!ws) return;
+    this.schedules.invalidate(workspaceId);
     this.projects.recovery.cancel(ws);
     this.cancelWorkspaceRetries(ws);
     void ws.dispose();
@@ -1128,6 +1203,7 @@ export class Server {
     fs.watchFile(configPath, { interval: 2000 }, () => {
       const previousPresets = this.config.presets;
       const previousLanguage = this.config.user.language;
+      const previousScheduleAccess = this.config.workspace.agent_schedule;
       const previousTelemetry = this.config.telemetry;
       if (this.closing) return;
       try {
@@ -1154,10 +1230,11 @@ export class Server {
             preset.effort !== previousPresets[i].effort ||
             preset.when_to_use !== previousPresets[i].when_to_use,
         );
-      if (presetsChanged || languageChanged) {
+      const scheduleAccessChanged = this.config.workspace.agent_schedule !== previousScheduleAccess;
+      if (presetsChanged || languageChanged || scheduleAccessChanged) {
         for (const workspace of this.workspaces.values()) {
           if (workspace.projectLink?.role === "lead") this.refreshLeadTools(workspace);
-          else if (languageChanged) this.applyPanelTools(workspace);
+          else if (languageChanged || scheduleAccessChanged) this.applyPanelTools(workspace);
         }
       }
       this.broadcastUI({ type: "identities_update", user: this.config.user, presets });
@@ -1288,9 +1365,13 @@ export class Server {
       this.applyPanelTools(workspace);
     }
     this.workspaceStateLoaded = true;
+    for (const w of this.workspaces.values()) if (w.isArchived) this.schedules.invalidate(w.id);
     this.residency.settleOnRestore((workspace) => {
       workspace.settleStartingOnRestore();
       workspace.settlePlainDispatchingOnRestore();
+      for (const row of workspace.messages) {
+        if (row.triggerId) mirrorScheduleRow(this.schedules, workspace.id, row);
+      }
     });
     await Promise.all([this.refreshPiCatalog(), this.catalog.recheckAuth(false)]);
     if (!this.bootFence) await this.resumeRestoredWork();
@@ -1330,7 +1411,10 @@ export class Server {
     this.projects.archiveShelved();
     this.projects.recheckWorkers();
     this.recoveryReady = true;
-    for (const w of this.workspaces.values()) this.projects.recovery.restore(w);
+    for (const w of this.workspaces.values()) {
+      this.projects.recovery.restore(w);
+      if (this.restored) this.wakeDueSchedules(w); // A verified candidate just released its boot fence.
+    }
     const archived = [...this.workspaces.values()].filter((w) => w.isArchived).length;
     console.log(`Restored ${this.workspaces.size} workspace(s), ${archived} archived`);
   }
@@ -1355,12 +1439,16 @@ export class Server {
   // A workspace as the list shows it: no history.
   private listInfo(w: Workspace): WorkspaceInfo {
     const info = w.getInfo(false);
+    info.schedules = this.schedules.list(w.id);
     return this.projects.awaitsUser(w) ? { ...info, awaitsUser: true } : info;
   }
 
   private projectHost(): ProjectHost {
     return {
       dispatchAllowed: () => this.dispatchAllowed,
+      agentScheduleEnabled: () => this.config.workspace.agent_schedule,
+      scheduleAction: (w, action, args) =>
+        JSON.stringify(this.manageSchedule(w, action, args, "agent")),
       recoveryReady: () => this.recoveryReady,
       workspaces: () => this.workspaces.values(),
       workspace: (id) => this.workspaces.get(id),
@@ -1411,6 +1499,7 @@ export class Server {
   // scanner skips it. Any interaction that needs the history restores it.
 
   private archive(ws: Workspace): void {
+    this.schedules.invalidate(ws.id);
     const archivedAt = this.residency.archive(ws);
     this.broadcastUI({ type: "workspace_archived", workspaceId: ws.id, archivedAt });
   }
@@ -1624,6 +1713,7 @@ export class Server {
   private removeProjectRuntimeCaches(projectId: string): void {
     for (const workspace of this.workspaces.values()) {
       if (workspace.projectLink?.projectId !== projectId) continue;
+      this.schedules.invalidate(workspace.id);
       this.commandsByAgent.delete(workspace.id);
       for (const agentId of workspace.agents.keys())
         this.broadcastAgentCommands(workspace.id, agentId, []);
@@ -1634,6 +1724,7 @@ export class Server {
   private makeCallbacks(id: string): WorkspaceCallbacks {
     return {
       ...this.transcript.callbacks((frame) => this.broadcastUI(frame)),
+      schedules: this.schedules,
 
       onAgentBusy: (wsId, agentId, streamAt) => {
         this.broadcastUI({ type: "agent_busy", workspaceId: wsId, agentId, streamAt });
@@ -1718,6 +1809,7 @@ export class Server {
 
   private async closeOnce(): Promise<void> {
     this.closing = true;
+    this.schedules.close();
     this.catalog.close();
     this.projects.recovery.close();
     this.telemetry.close();

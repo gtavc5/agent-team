@@ -24,6 +24,7 @@ export interface PanelTool {
   name: string;
   description: string;
   shape: z.ZodRawShape;
+  strictArgs?: boolean;
   handler: (
     args: Record<string, unknown>,
     signal?: AbortSignal,

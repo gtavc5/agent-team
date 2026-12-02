@@ -52,6 +52,7 @@ export function yaatLayout(instanceDir: string) {
     lifecycleRecoveryDir: (id: string) =>
       path.join(lifecyclePendingDir, Buffer.from(id).toString("base64url")),
     telemetryFile: path.join(stateDir, "telemetry.db"),
+    schedulesFile: path.join(stateDir, "schedules.json"),
     pushDir,
     vapidFile: path.join(pushDir, "vapid.json"),
     subscriptionsFile: path.join(pushDir, "subscriptions.json"),
@@ -245,6 +246,7 @@ export function initializePrivateStorage(layout: YaatLayout): void {
   for (const file of [
     layout.workspaceIndexFile,
     layout.commandsFile,
+    layout.schedulesFile,
     layout.proxyMetricsFile,
     layout.proxyMetricsRotatedFile,
     path.join(logsDir, "server.out.log"),

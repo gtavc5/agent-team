@@ -236,7 +236,15 @@ it("round-trips the slash-command cache", () => {
 
 it.each([0, 30])("overrides archive_after_days with %d (0 disables)", (archive_after_days) => {
   const workspace = { archive_after_days };
-  expect(config({ workspace }).workspace).toEqual(workspace);
+  expect(config({ workspace }).workspace).toEqual({ ...workspace, agent_schedule: false });
+});
+
+it("exposes the agent schedule tool only on explicit boolean opt-in", () => {
+  expect(config().workspace.agent_schedule).toBe(false);
+  expect(config({ workspace: { agent_schedule: true } }).workspace.agent_schedule).toBe(true);
+  expect(() => config({ workspace: { agent_schedule: "true" } })).toThrow(
+    "workspace.agent_schedule",
+  );
 });
 
 describe("auth config", () => {

@@ -1041,6 +1041,47 @@ function desktopRail() {
   expect(box(".side-rail").width).toBeGreaterThan(0);
 }
 
+async function scheduleGeometry() {
+  const date = Date.now() - 60_000;
+  bootComposer({
+    ...session,
+    schedules: [
+      {
+        id: "missed",
+        workspaceId: session.id,
+        text: "Follow up on the release notes.",
+        trigger: { kind: "once", runAt: date },
+        createdAt: date - 60_000,
+        createdBy: "user",
+        status: "missed",
+        triggerId: "release-follow-up",
+      },
+    ],
+  });
+  const edge = page.getByRole("button", { name: "1 unsent" });
+  await edge.click();
+  const panel = page.getByRole("group", { name: "Scheduled messages" }).element();
+  // Measure rendered boxes: the list fits above the editor without covering it.
+  expectInViewport(panel);
+  expect(box(panel).bottom).toBeLessThanOrEqual(box(".input-row").top);
+  expectNoHorizontalOverflow(1, panel);
+  expectLegible(get(".attention-missed", panel));
+  expectHittable(
+    page.getByRole("button", { name: "Send now" }).element(),
+    innerWidth <= 768 ? 40 : 32,
+  );
+  await userEvent.keyboard("{Escape}");
+  expect(document.activeElement).toBe(edge.element());
+  await page.elementLocator(get(".chat-input")).fill("/schedule");
+  await userEvent.keyboard("{Enter}");
+  await page.getByLabelText("Message", { exact: true }).fill("Follow up");
+  await page.getByLabelText("Date and time (local)").fill("2000-01-01T10:00");
+  await page.getByRole("button", { name: "Schedule message" }).click();
+  const alert = page.getByRole("alert").element();
+  expectLegible(alert);
+  expect(getComputedStyle(alert).marginBottom).toBe("0px");
+}
+
 type Theme = (typeof themes)[number];
 type Viewport = { width: number; height?: number; touch?: boolean };
 const desktop = { width: 1280 };
@@ -1069,6 +1110,7 @@ const specimens = [
     }),
     ...bothWidths("queued draft conflict geometry and focus", queuedConflictGeometry, theme),
     ...bothWidths("queued Steer geometry and contrast", queuedSteerGeometry, theme),
+    ...bothWidths("scheduled messages popover", scheduleGeometry, theme),
     specimen(
       "queued narrow draft conflict without header reflow",
       queuedNarrowConflictGeometry,

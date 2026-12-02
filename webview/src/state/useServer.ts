@@ -11,6 +11,7 @@ import {
 } from "../../../shared/subagent-trace";
 import type { SubagentStatus } from "../../../shared/subagent-status";
 import type { ContextUsage } from "../../../shared/context-usage";
+import type { ScheduledMessage } from "../../../shared/schedule";
 import { configureTelemetry, recordTelemetry } from "../telemetry";
 import type { TelemetryAction } from "../../../shared/telemetry";
 import { emptyUi, receiveUi, withoutOwner, type LiveNotice } from "./extensionUi";
@@ -288,6 +289,7 @@ export interface Message {
     "streaming" | "done" | "error" | "queued" | "starting" | "dispatching" | "outcome_unknown";
   events?: StreamEvent[];
   turnId?: string;
+  triggerId?: string;
   images?: MessageImage[];
   forwardRef?: ForwardRef;
   quote?: MessageQuote;
@@ -382,6 +384,7 @@ export interface Workspace {
   createdAt: number;
   lastMessageAt?: number;
   archivedAt?: number | null;
+  schedules?: ScheduledMessage[];
   projectLink?: ProjectLink;
   // A worker stopped on the user's reply (its task asked them something).
   awaitsUser?: boolean;
@@ -394,6 +397,11 @@ export interface Workspace {
   // An older page has been requested and not yet arrived.
   loadingOlder?: boolean;
 }
+
+export type ScheduleAction = "schedule_cancel" | "schedule_send_now" | "schedule_dismiss";
+
+export type ScheduleCreateResult =
+  { kind: "created"; runAt: number } | { kind: "rejected"; message: string } | { kind: "unknown" };
 
 export interface SystemStatus {
   osName: string;
@@ -613,6 +621,11 @@ export function useServer() {
   const [pendingSteers, setPendingSteers] = useState<ReadonlySet<string>>(() => new Set());
   const failPendingSteers = useCallback((error?: string) => {
     for (const waiter of steerWaitersRef.current.values()) waiter.finish(error);
+  }, []);
+  const nextScheduleRef = useRef(0);
+  const scheduleWaitersRef = useRef(new Map<string, (result: ScheduleCreateResult) => void>());
+  const failPendingSchedules = useCallback(() => {
+    for (const finish of scheduleWaitersRef.current.values()) finish({ kind: "unknown" });
   }, []);
   const sendWaitersRef = useRef(new Map<string, (outcome: SendOutcome) => void>());
   const cancelWaitersRef = useRef(new Map<string, CancelQueuedWaiter>());
@@ -1245,8 +1258,19 @@ export function useServer() {
           sendWaitersRef.current.get(String(msg.requestId))?.("accepted");
           break;
 
+        case "schedule_created":
+          scheduleWaitersRef.current.get(String(msg.requestId))?.({
+            kind: "created",
+            runAt: msg.runAt as number,
+          });
+          break;
+
         case "error":
           if (typeof msg.requestId === "string") {
+            scheduleWaitersRef.current.get(msg.requestId)?.({
+              kind: "rejected",
+              message: String(msg.message),
+            });
             sendWaitersRef.current.get(msg.requestId)?.("rejected");
             cancelWaitersRef.current.get(msg.requestId)?.finish({ kind: "refused" });
             for (const waiter of steerWaitersRef.current.values()) {
@@ -1298,6 +1322,7 @@ export function useServer() {
     failPendingSends();
     failPendingCancels();
     failPendingSteers(unknownSteer);
+    failPendingSchedules();
     wsRef.current = ws;
     ws.onopen = () => {
       setConnected(true);
@@ -1312,6 +1337,7 @@ export function useServer() {
       failPendingSends();
       failPendingCancels();
       failPendingSteers(unknownSteer);
+      failPendingSchedules();
       setConnected(false);
       setRecheckingCodexAuth(false);
       wsRef.current = null;
@@ -1329,6 +1355,7 @@ export function useServer() {
     failPendingSends,
     failPendingCancels,
     failPendingSteers,
+    failPendingSchedules,
     handleServerMessage,
     refreshQuota,
     settleProbe,
@@ -1410,8 +1437,17 @@ export function useServer() {
       const ws = wsRef.current;
       wsRef.current = null;
       ws?.close();
+      failPendingSchedules();
     };
-  }, [connect, useMock, useReplay, failPendingSteers, handleServerMessage, setWorkspaces]);
+  }, [
+    connect,
+    useMock,
+    useReplay,
+    failPendingSteers,
+    failPendingSchedules,
+    handleServerMessage,
+    setWorkspaces,
+  ]);
 
   useEffect(() => {
     if (useMock || useReplay) return;
@@ -1511,6 +1547,23 @@ export function useServer() {
           finish("Not connected. The steer request was not sent.");
         }
       },
+      createSchedule: (workspaceId: string, text: string, runAt: number, agentId?: string) => {
+        const requestId = `schedule:${++nextScheduleRef.current}`;
+        return new Promise<ScheduleCreateResult>((resolve) => {
+          const finish = (result: ScheduleCreateResult) => {
+            clearTimeout(timer);
+            scheduleWaitersRef.current.delete(requestId);
+            resolve(result);
+          };
+          const timer = setTimeout(() => finish({ kind: "unknown" }), 10_000);
+          scheduleWaitersRef.current.set(requestId, finish);
+          if (!send({ type: "schedule_create", workspaceId, text, runAt, agentId, requestId })) {
+            finish({ kind: "rejected", message: "Not connected. Reconnect and try again." });
+          }
+        });
+      },
+      actOnSchedule: (type: ScheduleAction, workspaceId: string, id: string) =>
+        send({ type, workspaceId, id }),
       loadMessageDetails: (workspaceId: string, messageId: string) =>
         send({ type: "load_message_details", workspaceId, messageId }, true),
       abort: (workspaceId: string, agentId?: string) =>

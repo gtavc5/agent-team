@@ -1485,6 +1485,9 @@ export const MessageItem = memo(function MessageItem({
                     <span className="message-time" title={timeTitle}>
                       {time}
                     </span>
+                    {msg.triggerId && (
+                      <span className="message-time message-scheduled">Scheduled</span>
+                    )}
                     {!queued && !msg.steering && (
                       <span className="delivery-inline-slot">
                         {showSending && <PendingDeliveryStatus label="Sending…" />}

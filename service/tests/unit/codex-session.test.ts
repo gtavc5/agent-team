@@ -14,6 +14,7 @@ import { HostRegistry, LocalHost } from "../../src/session/host";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
 import { summarizeMessage, toWireMessage } from "../../src/workspace/summary";
 import { standaloneToolset, type PanelToolset } from "../../src/project/tools";
+import { scheduleMessageTool } from "../../src/project/schedule-tool";
 
 // An in-memory `codex app-server`: answers the session's requests from
 // per-method handlers (a throw is a JSON-RPC error), and lets the test send
@@ -678,6 +679,35 @@ describe("codex app-server session", () => {
     expect(first).not.toHaveProperty("effort");
     expect(second).toMatchObject({ effort: "high", serviceTier: "priority" });
     expect(server.connections).toBe(1);
+  });
+
+  it("registers the opt-in schedule tool and rejects extra scope in Codex calls", async () => {
+    const { session } = makeSession();
+    const invoke = vi.fn(() => "No scheduled messages.");
+    const set = standaloneToolset();
+    set.tools.push(scheduleMessageTool(invoke));
+    session.setPanelTools(set);
+    await sendAndStart(session, "list schedules");
+    expect(server.sent("thread/start")[0].dynamicTools).toMatchObject([
+      { name: "panel", tools: [{ name: "ask_questions" }, { name: "schedule_message" }] },
+    ]);
+    const call = (args: object) =>
+      server.request("item/tool/call", {
+        ...codexFields("item/tool/call"),
+        threadId: "thr_1",
+        turnId: "turn_1",
+        tool: "schedule_message",
+        arguments: args,
+      });
+    expect(await call({ action: "cancel", id: "one", workspaceId: "elsewhere" })).toMatchObject({
+      success: false,
+    });
+    expect(invoke).not.toHaveBeenCalled();
+    expect(await call({ action: "list" })).toEqual({
+      contentItems: [{ type: "inputText", text: "No scheduled messages." }],
+      success: true,
+    });
+    expect(invoke).toHaveBeenCalledWith("list", {});
   });
 
   it.each(["thread/start", "thread/resume"])(

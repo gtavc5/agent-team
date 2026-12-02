@@ -89,7 +89,14 @@ function SessionCue({ workspace, connected }: { workspace: Workspace; connected:
       className={`session-attention attention-${cue}${cue === "yourTurn" ? " awaits-tag" : ""}`}
     >
       <span className="clip">
-        {cue === "yourTurn" ? "Your turn" : cue === "failed" ? "Failed" : "Unread result"}
+        {
+          {
+            yourTurn: "Your turn",
+            missed: "Missed schedule",
+            failed: "Failed",
+            unread: "Unread result",
+          }[cue]
+        }
       </span>
     </span>
   );

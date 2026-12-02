@@ -22,6 +22,8 @@ import {
   emptyUsage,
   definedFields,
 } from "../session/types";
+import type { ScheduledMessage } from "../../../shared/schedule";
+import type { ScheduleStore } from "./schedule-store";
 import type { GitInfo, PrInfo } from "../repo/git";
 import { HostSessionHandle, HostRegistry } from "../session/host";
 import {
@@ -88,6 +90,8 @@ export interface QuoteSource {
 
 export interface Message {
   id: string;
+  // Present only on the input materialized when a one-off schedule starts a turn.
+  triggerId?: string;
   kind: MessageKind;
   agentId: string | null;
   content: string;
@@ -261,6 +265,7 @@ export interface WorkspaceInfo {
   unread: number;
   lastResult?: "done" | "failed";
   queued?: boolean;
+  schedules?: ScheduledMessage[];
 }
 
 export interface WorkspaceState {
@@ -347,6 +352,7 @@ export interface ManualInputAdmission {
 }
 
 export interface WorkspaceCallbacks {
+  schedules?: ScheduleStore;
   onNewMessage: (wsId: string, msg: Message) => void;
   onStreamEvent: (
     wsId: string,

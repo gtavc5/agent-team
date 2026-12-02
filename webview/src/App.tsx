@@ -7,6 +7,7 @@ import {
   AUTO_RELOAD,
   useServer,
   type AgentInfo,
+  type CommandInfo,
   type IssueModules,
   type Project,
   type Workspace,
@@ -16,6 +17,8 @@ import { inactiveTranscriptBytes } from "./state/transcriptRetention";
 import { agentQueues, agentState, isAgentActive, pillLabel } from "./workspace/agents";
 import { fitComposer, useComposerDraft } from "./composer/useComposerDraft";
 import { StopControl } from "./composer/StopControl";
+import { ScheduleDialog } from "./composer/ScheduleDialog";
+import { SchedulePopover } from "./composer/SchedulePopover";
 import { Icon } from "./panels/Icon";
 import { SidePanel } from "./panels/SidePanel";
 import { Rail } from "./panels/Rail";
@@ -138,6 +141,12 @@ export { uploadImage } from "./composer/uploadImage";
 
 const NO_ISSUES: IssueModules = [];
 type SwitchAction = "workspace.switch" | "workspace.sidebar_switch" | null;
+const SCHEDULE_COMMAND: CommandInfo = {
+  name: "schedule",
+  description: "Schedule a message for later",
+  argumentHint: "",
+  source: "panel",
+};
 
 function chooseSuggestion(
   event: React.KeyboardEvent,
@@ -152,7 +161,7 @@ function chooseSuggestion(
   if (!["ArrowDown", "ArrowUp", "Enter", "Tab", "Escape"].includes(key)) return false;
   event.preventDefault();
   if (key === "Escape") dismiss();
-  else if (key === "Tab" || key === "Enter") select(options[index].name);
+  else if (key === "Tab" || key === "Enter") select((options[index] ?? options[0]).name);
   else {
     const direction = key === "ArrowDown" ? 1 : -1;
     setIndex((i) => (i + direction + options.length) % options.length);
@@ -206,6 +215,8 @@ export function App() {
     cancelQueued,
     steerQueued,
     isSteerPending,
+    createSchedule,
+    actOnSchedule,
     startReplayDemo,
     lastError,
     showError,
@@ -298,7 +309,12 @@ export function App() {
   });
   // A receipt can settle after a switch is requested but before React shows it.
   const selectedWsId = useRef(activeWsId);
+  const [scheduleDialog, setScheduleDialog] = useState<{
+    workspaceId: string;
+    agentId: string;
+  } | null>(null);
   const setActiveWsId = useCallback((id: string | null) => {
+    if (selectedWsId.current !== id) setScheduleDialog(null);
     selectedWsId.current = id;
     setRenderedWsId(id);
   }, []);
@@ -855,7 +871,15 @@ export function App() {
       return a.name.toLowerCase().startsWith(mentionQuery.toLowerCase());
     }) ?? [];
 
-  const filteredCmds = commands.filter((c) => {
+  const scheduleAvailable =
+    !!activeWs && activeWs.archivedAt == null && !!targetAgent && !projectSealed;
+  const visibleSchedules = activeWs?.schedules?.filter(
+    ({ status }) => status === "scheduled" || status === "due_waiting" || status === "missed",
+  );
+  const composerCommands = scheduleAvailable
+    ? [...commands.filter((command) => command.name !== SCHEDULE_COMMAND.name), SCHEDULE_COMMAND]
+    : commands;
+  const filteredCmds = composerCommands.filter((c) => {
     if (cmdQuery === null) return false;
     if (cmdQuery === "") return true;
     return c.name.toLowerCase().startsWith(cmdQuery.toLowerCase());
@@ -882,7 +906,23 @@ export function App() {
     [replaceComposerText, revealComposer, textareaRef],
   );
 
-  const applyCommand = (cmdName: string) => replaceComposerText(`/${cmdName} `);
+  const openSchedule = () => {
+    if (!scheduleAvailable || !activeWs || !targetAgent) return false;
+    replaceComposerText("");
+    dismissSuggestions();
+    setScheduleDialog({ workspaceId: activeWs.id, agentId: targetAgent.id });
+    return true;
+  };
+
+  const applyCommand = (cmdName: string) => {
+    if (cmdName === SCHEDULE_COMMAND.name && openSchedule()) return;
+    replaceComposerText(`/${cmdName} `);
+  };
+
+  const sendFromComposer = () => {
+    if (textareaRef.current?.value.trim() === `/${SCHEDULE_COMMAND.name}` && openSchedule()) return;
+    void handleSend();
+  };
 
   const applyMention = useCallback(
     (agentName: string) => {
@@ -918,7 +958,7 @@ export function App() {
       return;
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      void handleSend();
+      sendFromComposer();
     }
   };
 
@@ -1499,6 +1539,19 @@ export function App() {
                     }
                     rows={1}
                   />
+                  {!!visibleSchedules?.length && (
+                    <SchedulePopover
+                      key={`schedules:${activeWs.id}`}
+                      schedules={visibleSchedules}
+                      agents={activeWs.agents}
+                      disabled={!connected || projectSealed}
+                      onAction={(type, id) => {
+                        if (!actOnSchedule(type, activeWs.id, id)) {
+                          showError("Not connected. Reconnect and try again.");
+                        }
+                      }}
+                    />
+                  )}
                   {!projectSealed && (
                     <StopControl
                       key={activeWs.id}
@@ -1509,9 +1562,7 @@ export function App() {
                   {showPrimary && (
                     <button
                       className="btn-primary-slot"
-                      onClick={() => {
-                        void handleSend();
-                      }}
+                      onClick={sendFromComposer}
                       disabled={!canSend || !hasAgents || sending || uploading || projectSealed}
                       aria-busy={sending || uploading || undefined}
                       aria-label={primaryLabel}
@@ -1622,6 +1673,24 @@ export function App() {
           </SidePanel>
         )}
         {activeWs && <Rail className="side-rail" items={railItems} />}
+
+        {scheduleDialog && activeWs?.id === scheduleDialog.workspaceId && scheduleAvailable && (
+          <ScheduleDialog
+            agents={activeWs.agents}
+            defaultAgentId={scheduleDialog.agentId}
+            connected={connected}
+            onClose={() =>
+              setScheduleDialog((current) => (current === scheduleDialog ? null : current))
+            }
+            onCreate={async (text, runAt, agentId) => {
+              const result = await createSchedule(activeWs.id, text, runAt, agentId);
+              if (result.kind === "created") {
+                setNotice(`Message scheduled for ${new Date(result.runAt).toLocaleString()}.`);
+              }
+              return result;
+            }}
+          />
+        )}
 
         {showCreateProject && (
           <CreateProjectDialog

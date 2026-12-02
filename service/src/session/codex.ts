@@ -41,6 +41,7 @@ import { CodexObservation, type UsageThreadModel } from "./codex-observation";
 import { CodexRecovery, RECOVERY_REJECTED, type RecoveryTurnStart } from "./codex-recovery";
 import { applyNonInteractiveGitEnv } from "./git-env";
 import type { PanelToolset } from "../project/tools";
+import { parsePanelToolArgs } from "./panel-dispatch";
 import { classifyNetworkFailure } from "../project/network-failure";
 import {
   codexContextWindow,
@@ -863,7 +864,7 @@ export class CodexSession extends EventEmitter {
         ? this.panelTools?.tools.find((t) => t.name === call.tool)
         : undefined;
     if (!tool) return reply(`${call.tool} is not available to this session.`, false);
-    const args = z.object(tool.shape).safeParse(call.arguments ?? {});
+    const args = parsePanelToolArgs(tool, call.arguments);
     if (!args.success) return reply(z.prettifyError(args.error), false);
     try {
       if (!this.busy || this.interruptRequested || (this.turnId && call.turnId !== this.turnId))

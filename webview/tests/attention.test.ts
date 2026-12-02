@@ -25,5 +25,5 @@ it("counts each live background session once and excludes active, archived and a
   ];
   expect(
     summarizeAttention(sessions, "active", [project("p1"), project("p2", { archivedAt: 2 })]),
-  ).toEqual({ count: 3, unread: 1, yourTurn: 1, failed: 1 });
+  ).toEqual({ count: 3, unread: 1, yourTurn: 1, missed: 0, failed: 1 });
 });

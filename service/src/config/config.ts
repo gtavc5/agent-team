@@ -31,6 +31,7 @@ export interface WorkspaceConfig {
   // leave memory, idle CLI processes are shut down and the sidebar folds them
   // into an "Archived" section. 0 disables the sweep.
   archive_after_days: number;
+  agent_schedule: boolean;
 }
 
 export const DEFAULT_ARCHIVE_AFTER_DAYS = 14;
@@ -193,6 +194,11 @@ export function loadConfig(baseDir: string): AppConfig {
       typeof archiveDays === "number" && archiveDays >= 0
         ? archiveDays
         : DEFAULT_ARCHIVE_AFTER_DAYS,
+    agent_schedule: readSection(
+      z.boolean().default(false),
+      wsSection?.agent_schedule,
+      "workspace.agent_schedule",
+    ),
   };
 
   const section = parsed.telemetry;

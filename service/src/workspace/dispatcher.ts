@@ -1,4 +1,6 @@
 import type { BoundarySteer, HostSessionHandle } from "../session/host";
+import { ReadOnlyLegacySession } from "../session/legacy";
+import { mirrorScheduleRow, ScheduledTurns } from "./schedule-handoff";
 import { hasPersistedPiReport } from "../session/pi-storage";
 import type {
   DispatchAttempt,
@@ -34,6 +36,8 @@ type ManualInput = Pick<Message, "images" | "forwardRef" | "quote"> & {
 type DispatchWorkspace = Pick<
   Workspace,
   | "id"
+  | "isArchived"
+  | "messagesLoaded"
   | "name"
   | "normalizedCwd"
   | "agents"
@@ -70,6 +74,7 @@ interface DispatchPort {
 type DispatchCallbacks = Pick<
   WorkspaceCallbacks,
   | "canDequeue"
+  | "schedules"
   | "onSaveNow"
   | "onReportDeliveryState"
   | "onNewMessage"
@@ -143,6 +148,7 @@ export function genId(prefix: string): string {
 // Queue rows are the durable source of truth, in transcript order. Fences here
 // only describe the currently attached sessions; they never survive restore.
 export class WorkspaceDispatcher {
+  private readonly scheduledTurns = new ScheduledTurns();
   private readonly openings = new WeakMap<AgentEntry, OpeningPrompt>();
   private readonly recoveryProbes = new WeakSet<AgentEntry>();
   private readonly promotedTurns = new Map<Message, string>();
@@ -184,6 +190,7 @@ export class WorkspaceDispatcher {
   }
 
   finishReply(entry: AgentEntry): void {
+    this.scheduledTurns.observe(this.cb?.schedules, this.workspace.id, entry, true);
     // A terminal event can arrive before send() has resolved. Leave the
     // input fenced until its receipt arrives, then notify idle after settlement.
     if (this.opening(entry)?.input) return;
@@ -553,8 +560,9 @@ export class WorkspaceDispatcher {
       typeof prompt === "string" ? { inputId: genId("input"), text: prompt } : prompt;
     const outage = envelope.recovery ? this.workspace.leadOutage : undefined;
     const opening = { envelope, input, writeClaimed: false, replied: false };
+    this.scheduledTurns.begin(agent, input);
     this.openings.set(agent, opening);
-    agent.lastEnvelope = envelope.reportId ? undefined : envelope;
+    agent.lastEnvelope = envelope.reportId || input?.triggerId ? undefined : envelope;
     if (input) {
       input.queuedEnvelope ??= envelope;
       if (!input.from) agent.pendingTurnFailures = undefined;
@@ -618,6 +626,7 @@ export class WorkspaceDispatcher {
         if (
           receipt.retryable &&
           input &&
+          !input.triggerId &&
           !(envelope.reportId && envelope.reportId === this.workspace.leadOutage?.batch?.id)
         ) {
           this.requeueUnsent(input);
@@ -757,6 +766,8 @@ export class WorkspaceDispatcher {
     this.workspace.touch([msg.id]);
     const quote = this.setTerminalInput(msg, status);
     this.cb?.onSaveNow?.();
+    if (msg.triggerId && this.cb?.schedules)
+      mirrorScheduleRow(this.cb.schedules, this.workspace.id, msg);
     if (reportId)
       this.cb?.onReportDeliveryState?.(
         reportId,
@@ -784,6 +795,7 @@ export class WorkspaceDispatcher {
       else this.activeReports.delete(entry);
       // Commit the receipt first, then announce the replacement before clearing the pending row.
       this.completeDispatch(opening.input, "done", undefined, openReply);
+      this.scheduledTurns.observe(this.cb?.schedules, this.workspace.id, entry, false);
     } else {
       openReply();
     }
@@ -909,7 +921,11 @@ export class WorkspaceDispatcher {
       // Recovery restore settles the batch and its unwritten input together.
       const batch = this.workspace.leadOutage?.batch;
       if (msg.status === "starting" && !(batch && msg.queuedEnvelope?.reportId === batch.id))
-        this.completeDispatch(msg, "error", "Server restarted before sending the message");
+        this.completeDispatch(
+          msg,
+          msg.triggerId ? "outcome_unknown" : "error",
+          "Server restarted before sending the message",
+        );
     }
   }
 
@@ -1062,7 +1078,54 @@ export class WorkspaceDispatcher {
         },
         "auto",
       );
+      return;
     }
+    try {
+      this.dispatchScheduled(entry);
+    } catch (error) {
+      // A failed durable claim must not take down other workspaces or send the input.
+      console.error(`[schedule] Could not hand off in ${this.workspace.id}`, error);
+    }
+  }
+
+  private dispatchScheduled(entry: AgentEntry): void {
+    const agentId = entry.info.id;
+    const store = this.cb?.schedules;
+    const ws = this.workspace;
+    if (
+      !store ||
+      ws.isArchived ||
+      !ws.messagesLoaded ||
+      entry.currentMsg ||
+      (entry.runState ?? entry.session.runState ?? "idle") !== "idle" ||
+      this.hasQueued(entry)
+    )
+      return;
+    const due = store.claim(ws.id, agentId, ws.resolveAgent()?.info.id);
+    if (!due) return;
+    if (entry.session instanceof ReadOnlyLegacySession) {
+      store.markCancelled(ws.id, due.triggerId);
+      return;
+    }
+    const existing = ws.findMessage(due.triggerId);
+    if (existing) {
+      store.markOutcomeUnknown(ws.id, due.triggerId);
+      mirrorScheduleRow(store, ws.id, existing);
+      return;
+    }
+    const row = makeUserMessage(due.text, "starting", {
+      id: due.triggerId,
+      triggerId: due.triggerId,
+      queuedFor: agentId,
+    });
+    const envelope = { inputId: row.id, text: `[Scheduled follow-up]\n${row.content}` };
+    try {
+      this.enqueue(row, envelope);
+    } catch (error) {
+      store.markCancelled(ws.id, due.triggerId);
+      throw error;
+    }
+    void this.dispatchPrompt(entry, envelope, row, undefined, "auto");
   }
 
   // Hold an agent's queue until `until`; with `retry`, a rate-limit backoff

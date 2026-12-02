@@ -1134,7 +1134,8 @@ button {
 .attention-yourTurn {
   color: var(--warning);
 }
-.attention-failed {
+.attention-failed,
+.attention-missed {
   color: var(--error);
 }
 .attention-unread {
@@ -1727,6 +1728,9 @@ button {
   animation: pulse 1s infinite;
   flex-shrink: 0;
   align-self: center;
+}
+.message-scheduled {
+  color: var(--text-secondary);
 }
 /* Keep delivery on one row and reserve room before the label appears. */
 .message-user .message-header,
@@ -3336,6 +3340,75 @@ button.quote-bar-content:focus-visible,
   background: var(--border);
   pointer-events: none;
 }
+.input-row:has(.composer-schedule) {
+  position: relative;
+}
+.input-row .composer-schedule-trigger {
+  padding: 0 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--fs-meta);
+}
+.input-row .composer-schedule-trigger:is(:hover, [aria-expanded="true"]) {
+  background: var(--bg-hover);
+}
+.input-row .composer-schedule-trigger.has-missed {
+  color: var(--error);
+}
+.schedule-popover {
+  position: absolute;
+  z-index: 5;
+  inset-inline-end: 0;
+  bottom: calc(100% + 6px);
+  width: min(100%, 320px);
+  max-height: min(300px, 40dvh);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-overlay);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-elevated);
+}
+.schedule-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.schedule-list li {
+  padding: 8px 0;
+}
+.schedule-list li + li {
+  border-top: 1px solid var(--border);
+}
+.schedule-text {
+  font-size: var(--fs-text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.schedule-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  color: var(--text-secondary);
+  font-size: var(--fs-meta);
+}
+.schedule-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 4px;
+}
+.input-row .schedule-actions .btn-inline {
+  height: 32px;
+  padding: 0 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--fs-meta);
+}
+.input-row .schedule-actions .btn-inline:is(:hover, :focus-visible):not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
 /* Fixed-width primary slot so Send ↔ Queue morphing causes no layout shift. */
 .btn-primary-slot {
   min-width: 78px;
@@ -3839,7 +3912,7 @@ button.forward-ref:active {
   font-size: 12px;
   color: var(--text-secondary);
 }
-.dialog-field :is(input, select) {
+.dialog-field :is(input, select, textarea) {
   background: var(--bg-tertiary);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
@@ -3849,12 +3922,20 @@ button.forward-ref:active {
   font-size: 13px;
   outline: none;
 }
-.dialog-field :is(input, select):focus {
+.dialog-field :is(input, select, textarea):focus {
   border-color: var(--focus-ring);
 }
-.dialog-field :is(input, select):disabled {
+.dialog-field :is(input, select, textarea):disabled {
   color: var(--text-muted);
   cursor: not-allowed;
+}
+.schedule-dialog textarea {
+  resize: vertical;
+}
+.schedule-dialog [role="alert"] {
+  margin: 4px 0 0;
+  font-size: var(--fs-meta);
+  color: var(--error);
 }
 .dialog-actions {
   display: flex;
@@ -4662,6 +4743,13 @@ button.forward-ref:active {
     align-items: center;
     justify-content: center;
     line-height: 1;
+  }
+  .input-row .composer-schedule-trigger,
+  .input-row .schedule-actions .btn-inline {
+    min-height: 40px;
+  }
+  .schedule-dialog .dialog-field :is(input, select, textarea) {
+    font-size: 16px;
   }
   .input-row .btn-icon {
     display: flex;
