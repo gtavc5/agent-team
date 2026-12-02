@@ -1,3 +1,4 @@
+import { useT } from "../i18n/chat";
 import { useEffect, useRef, useState } from "react";
 import type { Message } from "../state/useServer";
 import { canRestoreQueuedDraft } from "../../../shared/queued-draft";
@@ -19,6 +20,7 @@ export function QueuedBadge({
   hasDraft: () => boolean;
   onCancel?: (message: Message) => void;
 }) {
+  const tr = useT();
   const [confirming, setConfirming] = useState(false);
   const confirmAction = useRef<HTMLButtonElement>(null);
   const cancelAction = useRef<HTMLButtonElement>(null);
@@ -51,21 +53,18 @@ export function QueuedBadge({
   return (
     <span
       className={`queued-badge${cancellable ? " queued-badge-actions" : ""}${confirming ? " queued-badge-confirm" : ""}`}
-      title={msg.steering ? "Sent into the running turn" : undefined}
+      title={msg.steering ? tr("sentRunning") : undefined}
     >
-      <span
-        className="queued-label"
-        title={confirming ? "Composer already has a draft" : undefined}
-      >
-        {confirming ? "!" : "queued"}
+      <span className="queued-label" title={confirming ? tr("composerHasDraft") : undefined}>
+        {confirming ? "!" : tr("queuedBadge")}
       </span>
       {cancellable && (
         <>
           <button
             ref={confirmAction}
             className="queued-cancel queued-confirm-action"
-            title="Cancel queued message and replace composer draft"
-            aria-label="Cancel queued message and replace composer draft"
+            title={tr("cancelQueuedReplace")}
+            aria-label={tr("cancelQueuedReplace")}
             aria-hidden={!confirming}
             tabIndex={confirming ? 0 : -1}
             onClick={() => {
@@ -80,8 +79,8 @@ export function QueuedBadge({
           <button
             ref={cancelAction}
             className="queued-cancel"
-            title={confirming ? "Keep queued message and composer draft" : "Remove from queue"}
-            aria-label={confirming ? "Keep queued message and composer draft" : "Remove from queue"}
+            title={confirming ? tr("keepQueued") : tr("removeQueue")}
+            aria-label={confirming ? tr("keepQueued") : tr("removeQueue")}
             onClick={confirming ? abort : request}
           >
             ✕

@@ -1,4 +1,5 @@
 import type { Placement } from "../../../shared/extension-ui";
+import { useWorkspaceT } from "../i18n/workspace";
 import type { LiveUi, LiveNotice } from "../state/extensionUi";
 import type { Workspace } from "../state/useServer";
 
@@ -15,6 +16,7 @@ export function ExtensionUi({
   placement: Placement;
   dismiss: (n: LiveNotice) => void;
 }) {
+  const tr = useWorkspaceT();
   const above = placement === "aboveEditor";
   const nodes = workspace.agents.flatMap((agent) => {
     const state = ui.agents.find((a) => a.workspaceId === workspace.id && a.agentId === agent.id);
@@ -32,7 +34,10 @@ export function ExtensionUi({
     const hasContent = Boolean(notices.length || statuses.length || widgets.length);
     if (!above && !hasContent) return [];
     return (
-      <section key={agent.id} aria-label={hasContent ? `${agent.name} extension UI` : undefined}>
+      <section
+        key={agent.id}
+        aria-label={hasContent ? tr("agentExtensionUi", { name: agent.name }) : undefined}
+      >
         {hasContent && workspace.agents.length > 1 && <strong>{agent.name}</strong>}
         {above && (
           // Notices are non-blocking at every level. Keep the polite region
@@ -44,7 +49,7 @@ export function ExtensionUi({
                 <button
                   type="button"
                   className="btn-inline"
-                  aria-label="Dismiss notification"
+                  aria-label={tr("dismissNotification")}
                   onClick={() => dismiss(n)}
                 >
                   ×

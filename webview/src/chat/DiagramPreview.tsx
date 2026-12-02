@@ -12,6 +12,7 @@ import {
 } from "react";
 import { Icon } from "../panels/Icon";
 import { telemetryTarget } from "../telemetryEvents";
+import { useT } from "../i18n/chat";
 import { DiagramCache, DiagramCacheContext, type DiagramAnswer } from "./diagramCache";
 import { useTranscriptChoice, useTranscriptChoiceOwner } from "./transcriptChoices";
 import "./DiagramPreview.css";
@@ -132,7 +133,8 @@ export function DiagramPreview({
   language,
   copy,
 }: ReturnType<typeof useDiagramPreview> & { copy: ReactNode }) {
-  const label = open ? "Show code" : "Preview diagram";
+  const tr = useT();
+  const label = open ? tr("showCode") : tr("previewDiagram");
   const loading = open && !display && !error;
   return (
     <>
@@ -152,7 +154,7 @@ export function DiagramPreview({
       </div>
       {/* Keep the live region mounted so assistive technology can announce its update. */}
       <span className="diagram-preview-status" role="status">
-        {loading ? "Rendering diagram…" : null}
+        {loading ? tr("renderingDiagram") : null}
       </span>
       {box && (
         <div
@@ -169,7 +171,7 @@ export function DiagramPreview({
         <div
           className={`diagram-preview diagram-preview--${language}`}
           data-theme={display.theme}
-          aria-label="Diagram preview"
+          aria-label={tr("diagramPreview")}
           dangerouslySetInnerHTML={{ __html: display.svg }}
         />
       )}

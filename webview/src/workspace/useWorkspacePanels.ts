@@ -1,3 +1,4 @@
+import { useT } from "../i18n/chat";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { splitFileRef, type FileOpenOptions, type FileRef } from "../chat/fileRef";
 import type { RailItem } from "../panels/Rail";
@@ -63,6 +64,7 @@ export function useWorkspacePanels({
   boardProjectId: string | null;
   openBoard: (id: string) => void;
 }) {
+  const tr = useT();
   const activeWsIdRef = useRef(activeWsId);
   activeWsIdRef.current = activeWsId;
   // The side panel open beside the chat: pinned (the chat makes room),
@@ -151,7 +153,7 @@ export function useWorkspacePanels({
       ? [
           {
             id: "board",
-            label: `Objectives of ${activeProject.name}`,
+            label: tr("objectivesOf", { name: activeProject.name }),
             icon: "board" as const,
             page: true,
             active: boardProjectId === activeProject.id,
@@ -159,14 +161,14 @@ export function useWorkspacePanels({
           },
         ]
       : []),
-    panelItem("agents", "Agents and sessions", {
+    panelItem("agents", tr("agentsAndSessions"), {
       badge:
         panelSessions.filter((w) => sessionState(w) === "working").length +
         workCount(panelSessions),
     }),
-    panelItem("files", "Files"),
-    panelItem("changes", "Changes", { quiet: true }),
-    panelItem("stats", "Session stats"),
+    panelItem("files", tr("files")),
+    panelItem("changes", tr("changes"), { quiet: true }),
+    panelItem("stats", tr("sessionStats")),
   ];
   const fileScope = activeWsId ?? "";
   const files =

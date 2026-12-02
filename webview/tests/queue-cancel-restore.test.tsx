@@ -229,6 +229,27 @@ describe("queued message draft restore", () => {
     },
   );
 
+  it("preserves the recovered recipient for one send despite a different workspace lock", async () => {
+    const lock = agent("beta", { name: "Beta", isDefault: false });
+    const restored = { ...queued, content: "follow up" };
+    const { sock } = boot([original, restored], {
+      workspaces: [{ ...session, agents: [alpha, lock] }],
+    });
+    fireEvent.click(document.querySelector(".target-select-btn")!);
+    fireEvent.click(within(document.querySelector(".target-select-popover")!).getByText("Beta"));
+    remove();
+    await answerCancel(sock, true, restored);
+    await pressEnter();
+    expect(lastSend(sock)).toMatchObject({
+      content: restored.content,
+      target: alpha.id,
+      quote: restored.quote,
+      images: restored.images,
+    });
+    typeDraft("ordinary");
+    await pressEnter();
+    expect(lastSend(sock)).toMatchObject({ content: "ordinary", target: lock.id });
+  });
   it.each(["Keep button", "Escape from badge", "Escape from document"])(
     "closes the conflict without losing the queue, draft or focus (%s)",
     (action) => {

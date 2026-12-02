@@ -32,6 +32,7 @@ Install from the root [package.json](../package.json). Only `service/` and `webv
 | `webview/src/workspace/` | Agent identities, model/effort selection, git bar, workspace and extension dialogs.                                                       |
 | `webview/src/usage/`     | Usage dashboard, overview charts and records.                                                                                             |
 | `webview/src/dev/`       | Debug snapshots, mock data and local replay tools.                                                                                        |
+| `webview/src/i18n/`      | English and simplified Chinese UI catalogs, locale resolution and reactive translations.                                                  |
 | `webview/src/fonts/`     | Bundled Sarasa Mono SC font subsets and styles.                                                                                           |
 
 | Cross-package or tooling source | Owns                                                                                                                                                                                                         |

@@ -1,3 +1,5 @@
+import { tWorkspace, useWorkspaceT } from "../i18n/workspace";
+import { t } from "../i18n/chat";
 import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import type { SystemStatus } from "../state/useServer";
 import { formatBytes } from "../format";
@@ -20,13 +22,14 @@ declare global {
 }
 
 function ThemeToggle({ controller }: { controller: ThemeController }) {
+  const tr = useWorkspaceT();
   const dark = useSyncExternalStore(controller.subscribe, controller.get) === "dark";
   return (
     <button
       type="button"
-      aria-label="Dark theme"
+      aria-label={tr("darkTheme")}
       aria-pressed={dark}
-      title="Dark theme"
+      title={tr("darkTheme")}
       onClick={controller.toggle}
     >
       <Icon name={dark ? "moon" : "sun"} />
@@ -61,14 +64,15 @@ function StatusBar({ label, pct, extra }: { label: string; pct: number; extra?: 
 }
 
 export function SystemStatusPanel({ status }: { status: SystemStatus }) {
+  const tr = useWorkspaceT();
   const memPct = Math.round((status.memUsed / status.memTotal) * 100);
 
   return (
     <div className="system-status-panel">
       <div className="system-status-grid">
-        <StatusBar label="CPU" pct={status.cpuUsage} />
+        <StatusBar label={tr("cpuLabel")} pct={status.cpuUsage} />
         <StatusBar
-          label="Mem"
+          label={tr("memLabel")}
           pct={memPct}
           extra={`${formatBytes(status.memUsed)} / ${formatBytes(status.memTotal)}`}
         />
@@ -78,17 +82,17 @@ export function SystemStatusPanel({ status }: { status: SystemStatus }) {
 }
 
 const SNAPSHOT_FEEDBACK = {
-  saving: "Saving snapshot…",
-  saved: "Snapshot saved",
-  error: "Snapshot failed",
-};
+  saving: "savingSnapshot",
+  saved: "savedSnapshot",
+  error: "failedSnapshot",
+} as const;
 
 type SnapshotState = { phase: "idle" | "saving-dismissed" | keyof typeof SNAPSHOT_FEEDBACK };
 
 function visibleDebugStatus(snapshot: SnapshotState, push: ReturnType<typeof usePush>["status"]) {
   const { phase } = snapshot;
   if (phase !== "idle" && phase !== "saving-dismissed") {
-    return { source: "snapshot", text: SNAPSHOT_FEEDBACK[phase], tone: phase } as const;
+    return { source: "snapshot", text: tWorkspace(SNAPSHOT_FEEDBACK[phase]), tone: phase } as const;
   }
   return push && ({ source: "push", ...push } as const);
 }
@@ -114,6 +118,7 @@ export function SidebarDebug({
   onDebugSnapshot: () => void | Promise<unknown>;
   children: ReactNode;
 }) {
+  const tr = useWorkspaceT();
   const push = usePush(connected);
   const debug = new URLSearchParams(window.location.search).get("debug") === "1";
   const [debugOpen, setDebugOpen] = useState(debug);
@@ -228,24 +233,25 @@ export function SidebarDebug({
   const diagnosticsState = !connected ? "offline" : health === "unhealthy" ? "unhealthy" : null;
   const triggerAbnormal = diagnosticsState !== null && !debugOpen;
   const triggerLabel = triggerAbnormal
-    ? `Debug tools (service diagnostics ${diagnosticsState})`
-    : "Debug tools";
+    ? tr("debugToolsStatus", { state: tr(diagnosticsState) })
+    : tr("debugTools");
   const diagnosticsLabel = diagnosticsState
-    ? `Service diagnostics (${diagnosticsState})`
-    : "Service diagnostics";
+    ? tr("diagnosticsStatus", { state: tr(diagnosticsState) })
+    : tr("serviceDiagnostics");
   const snapshotBusy = snapshot.phase === "saving" || snapshot.phase === "saving-dismissed";
   const status = visibleDebugStatus(snapshot, push.status);
   return (
     <>
       <div className="sidebar-header">
         <span className="sidebar-title">
-          <span>Workspaces</span> {!connected && <span className="disconnected">offline</span>}
+          <span>{tr("workspaces")}</span>{" "}
+          {!connected && <span className="disconnected">{tr("offline")}</span>}
         </span>
         <span className="sidebar-actions">
           <button
             type="button"
             className="sidebar-push"
-            aria-label="Notifications"
+            aria-label={tr("notifications")}
             aria-pressed={push.subscribed}
             aria-disabled={push.unavailable || push.busy}
             title={push.hint}
@@ -260,18 +266,18 @@ export function SidebarDebug({
             <Icon name="bell" />
           </button>
           {window.yaatTheme && <ThemeToggle controller={window.yaatTheme} />}
-          <button title="New session" onClick={() => onCreate()}>
+          <button title={tr("newSession")} onClick={() => onCreate()}>
             <Icon name="plus" />
           </button>
           {onCreateProject && (
-            <button title="New project" onClick={onCreateProject}>
+            <button title={tr("newProject")} onClick={onCreateProject}>
               <Icon name="newProject" />
             </button>
           )}
           <button
             type="button"
-            title="Usage"
-            aria-label="Usage"
+            title={tr("openUsage")}
+            aria-label={tr("openUsage")}
             aria-haspopup="dialog"
             onClick={onUsage}
           >
@@ -300,7 +306,7 @@ export function SidebarDebug({
         className="sidebar-debug-strip"
         open={debugOpen}
         role="group"
-        aria-label="Debug tools"
+        aria-label={tr("debugTools")}
       >
         {status && (
           <span
@@ -316,8 +322,8 @@ export function SidebarDebug({
         <button
           type="button"
           className="sidebar-debug-action"
-          aria-label="Send test push"
-          title="Send test push"
+          aria-label={tr("sendTestPush")}
+          title={tr("sendTestPush")}
           disabled={!connected || push.testing}
           onClick={() => {
             dismissSnapshotStatus();
@@ -340,8 +346,8 @@ export function SidebarDebug({
         <button
           type="button"
           className="sidebar-debug-action"
-          aria-label="Replay demo"
-          title="Replay demo"
+          aria-label={tr("replayDemoTitle")}
+          title={tr("replayDemoTitle")}
           onClick={onReplayDemo}
         >
           <Icon name="play" />
@@ -349,9 +355,11 @@ export function SidebarDebug({
         <button
           type="button"
           className="sidebar-debug-action"
-          aria-label="Capture debug snapshot"
+          aria-label={tr("saveDebugSnapshotTitle")}
           aria-busy={snapshotBusy}
-          title={snapshotBusy ? "Saving debug snapshot…" : "Capture debug snapshot (Alt+Shift+S)"}
+          title={
+            snapshotBusy ? t("snapshotSaving") : `${tr("saveDebugSnapshotTitle")} (Alt+Shift+S)`
+          }
           aria-keyshortcuts="Alt+Shift+S"
           disabled={snapshotBusy}
           onMouseDown={(e) => e.preventDefault()}
