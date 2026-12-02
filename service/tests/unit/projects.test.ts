@@ -93,11 +93,21 @@ describe("project role toolsets", () => {
       expect(
         /agreed plan has a next step.*ask only about a decision that blocks/.test(set.instructions),
       ).toBe(set === leadTools);
+      expect(
+        /settled by existing evidence.*without creating a worktree/.test(set.instructions),
+      ).toBe(set === leadTools);
+      expect(
+        /investigations needing reproduction, capture, or multi-clue tracing/.test(
+          set.instructions,
+        ),
+      ).toBe(set === leadTools);
       expect(/stop and use report_progress.*ask the user—not the lead/.test(set.instructions)).toBe(
         set === workerTools || set === isolatedTools,
       );
       for (const t of set.tools) expect(t.description.length, t.name).toBeLessThan(MCP_TEXT_LIMIT);
     }
+    const startDesc = leadTools.tools.find((t) => t.name === "start_session")!.description;
+    expect(startDesc).toMatch(/root cause is the deliverable.*needs no feature branch/);
     // Measure the prompt, not the host's TMPDIR prefix. Keep project/notes paths in the budget.
     const size = (text: string) => text.replaceAll(h.base, `/tmp/${path.basename(h.base)}`).length;
     expect(size(leadTools.instructions)).toBeLessThan(5900);

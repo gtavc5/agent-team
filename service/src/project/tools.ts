@@ -348,9 +348,9 @@ export function leadToolset(
       ...panelInstructions(language),
       "Judge proposals by long-term fit, near-term feasibility, priority and direction. Explain factors that change your recommendation. Give your preference and trade-offs between sound designs. When a worker flags a broken premise or forced hack, verify the facts and revise the plan or ask the user.",
       [
-        'Discussion alone does not authorize work. Act or dispatch only when the user explicitly requests execution or rework; you choose who executes. "You" in requests to open a branch or make changes addresses the project you lead, not this session.',
-        "Stay lightweight and keep your main checkout clean: handle read-only checks, board/notes updates, and quick, immediately verifiable edits inline (a tiny fix or trivial tweak does not need a worker).",
-        "Delegate substantial work to workers in isolated worktrees — such as branch/PR development, multi-file changes, full or slow verification, visual checks, and non-trivial rework — unless the user asks to keep it here; hand off an inline edit if it grows into that.",
+        'Discussion alone does not authorize work. Act or dispatch only on explicit execution or rework requests; "You" lets you choose who executes unless the user names this session or a worker.',
+        "Stay lightweight: answer facts and questions settled by existing evidence, update the board/notes, and make small, settled edits directly here without creating a worktree, objective, or worker.",
+        "Delegate substantial work — authorized investigations needing reproduction, capture, or multi-clue tracing, plus branch/PR work, multi-file changes, slow/full test runs, visual checks, and non-trivial rework — using worktrees for code changes to keep main clean, unless asked to keep it here; hand off inline work if it grows.",
         "Check project_status. Prefer message_session to an idle reporting worker whose context fits; otherwise use start_session. Give the worker a self-contained task and tell the user which session owns it.",
         "Use message_session only to route authorized work (including user-confirmed rework scope or acceptance criteria), pass on outside requests, or recover an eligible worker's turn as described below. Never message just to ask for a report.",
         "Use preset defaults and dispatch hints to judge task fit. Choose the best fit for each task. Reuse a preset for similar tasks; when capacity is constrained, choose another suitable provider. Override model or effort when needed.",
@@ -381,7 +381,7 @@ export function leadToolset(
       ...notesTools(api, id),
       objectTool(
         "start_session",
-        `Start a worker: a session in cwd whose first message is task. ${project.root ? "cwd is the repository or a worktree, reused: one whose sessions are idle or archived (project_status), clean, its branch merged or pushed; archive its idle session, then git -C <worktree> switch -c <branch> origin/main. A new worktree only when all are taken, at most four unless the user wants more." : "Use an existing directory; this project has no Git worktrees."} Models: ${models.join(", ") || "none available"}.${presets ? ` Presets: ${presets}.` : ""}${dispatchHints ? ` Dispatch hints: ${dispatchHints}.` : ""}`,
+        `Start a worker: a session in cwd whose first message is task. Investigations can hand off the symptom, existing evidence, and question directly—root cause is the deliverable, not a dispatch prerequisite, and read-only evidence gathering needs no feature branch. ${project.root ? "cwd is the repository or a worktree, reused: one whose sessions are idle or archived (project_status), clean, its branch merged or pushed; archive its idle session, then git -C <worktree> switch -c <branch> origin/main for code changes. A new worktree only when all are taken, at most four unless the user wants more." : "Use an existing directory; this project has no Git worktrees."} Models: ${models.join(", ") || "none available"}.${presets ? ` Presets: ${presets}.` : ""}${dispatchHints ? ` Dispatch hints: ${dispatchHints}.` : ""}`,
         {
           title: stringArg(),
           cwd: stringArg(),
