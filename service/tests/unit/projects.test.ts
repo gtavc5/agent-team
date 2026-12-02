@@ -85,6 +85,9 @@ describe("project role toolsets", () => {
     for (const set of [standalone, leadTools, workerTools, isolatedTools, ownTools]) {
       expect(set.tools.filter((t) => t.name === "ask_questions")).toHaveLength(1);
       expect(set.instructions).toContain("use the panel question tool");
+      expect(set.instructions).toMatch(
+        /only the panel tools granted to this session.*another interface or identity/,
+      );
       expect(set.instructions).not.toContain("here in your reply and stop");
       const paragraphs = set.instructions.split("\n\n");
       expect(paragraphs).toContain(language);
@@ -110,8 +113,18 @@ describe("project role toolsets", () => {
     expect(startDesc).toMatch(/root cause is the deliverable.*needs no feature branch/);
     // Measure the prompt, not the host's TMPDIR prefix. Keep project/notes paths in the budget.
     const size = (text: string) => text.replaceAll(h.base, `/tmp/${path.basename(h.base)}`).length;
-    expect(size(leadTools.instructions)).toBeLessThan(5900);
-    expect(size(workerTools.instructions)).toBeLessThan(4500);
+    const assertPromptBudget = (role: "lead" | "worker", length: number, cap: number) => {
+      expect(
+        length,
+        [
+          `Prompt length budget guard failed for ${role}: ${length} chars (cap < ${cap}).`,
+          "This cap is an intentional engineering design constraint to prevent prompt bloat. Do not silently raise it.",
+          "Tighten existing wording, consolidate redundant guidance, or reconsider whether the rule belongs in the prompt instead.",
+        ].join("\n"),
+      ).toBeLessThan(cap);
+    };
+    assertPromptBudget("lead", size(leadTools.instructions), 5500);
+    assertPromptBudget("worker", size(workerTools.instructions), 4000);
   });
 
   it("lets a reporting worker read its project but not dispatch or delete board state", async () => {
