@@ -235,6 +235,8 @@ export type { ExtensionUiEvent, ExtensionUiSnapshot, UiChange } from "../../../s
 export type { UiDialogMethod, UiDialogRequest, UiDialogResponse } from "../../../shared/ui-dialog";
 
 export interface PiAvailableModel {
+  /** Exact CCPA server models advertised by the ACP thinking-level map. */
+  variants?: string[];
   id: string;
   provider: string;
   modelId: string;

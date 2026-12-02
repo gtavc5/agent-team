@@ -85,6 +85,69 @@ it("retries exactly one pre-header reset, forwards the original request, and rec
   });
 }, 10000);
 
+it.each([
+  ["fetchAvailableModels", 15_000],
+  ["retrieveUserQuotaSummary", 15_000],
+  ["streamGenerateContent", 180_000],
+] as const)(
+  "shares the %s cooldown across routes and reports the remaining wait",
+  async (operation, ttl) => {
+    let time = 0,
+      calls = 0;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => time);
+    try {
+      const { proxy } = await setup((req, res) => {
+        if (++calls <= 2) req.socket.destroy();
+        else res.end("{}");
+      });
+      const first = vi.fn(),
+        second = vi.fn();
+      const send = (url: string) =>
+        fetch(`${url}/v1internal:${operation}`, { method: "POST", body: '{"model":"sample"}' });
+      const one = proxy.registerSession(() => first),
+        two = proxy.registerSession(() => second);
+      const failure = await send(one.url);
+      expect(failure.status).toBe(502);
+      expect(await failure.json()).toEqual({ error: "pre_header_eof" });
+      expect(first).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          kind: "proxy_error",
+          operation,
+          status: 502,
+          errorClass: "pre_header_eof",
+          attempts: 2,
+        }),
+      );
+      time = ttl - 1001;
+      const paused = await send(two.url);
+      expect(paused.status).toBe(503);
+      expect(paused.headers.get("retry-after")).toBe("2");
+      expect(await paused.json()).toMatchObject({
+        error: "circuit_breaker",
+        attempts: 2,
+        retryAfterMs: 1001,
+      });
+      expect(second).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          kind: "proxy_error",
+          operation,
+          status: 503,
+          errorClass: "circuit_breaker",
+          attempts: 2,
+          retryAfterMs: 1001,
+        }),
+      );
+      expect(calls).toBe(2);
+      time = ttl;
+      await expectPostStatuses(() => send(two.url), [200]);
+      expect(calls).toBe(3);
+    } finally {
+      clock.mockRestore();
+    }
+  },
+  10000,
+);
+
 it("isolates session routes, observes only model-specific exhaustion, and forwards the original URL and bytes", async () => {
   let body: unknown,
     status = 200;

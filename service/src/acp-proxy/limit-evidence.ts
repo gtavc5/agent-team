@@ -4,9 +4,16 @@ import { futureReset, headerReset, notRecoverable } from "../quota/reset";
 
 export type CcpaOperation =
   "streamGenerateContent" | "fetchAvailableModels" | "retrieveUserQuotaSummary";
-export type AcpRejectionStatus = 400 | 401 | 403;
+export type ProxyFailure = {
+  kind: "proxy_error";
+  operation: CcpaOperation;
+  model: string;
+  errorClass: string;
+  attempts: number;
+} & ({ status: 502 } | { status: 503; retryAfterMs: number });
 export type CcpaObservation =
-  | { kind: "rejected"; model: string; status: AcpRejectionStatus }
+  | ProxyFailure
+  | { kind: "rejected"; model: string; status: number }
   | { kind: "quota"; exhausted: Map<string, number> }
   | { kind: "response"; model: string; limited: boolean; resetsAt?: number };
 export type ObserveRequest = (
@@ -64,7 +71,7 @@ export function ccpaObservation(
     return { kind: "quota", exhausted };
   }
 
-  if (model !== "unknown" && (status === 400 || status === 401 || status === 403))
+  if (model !== "unknown" && status >= 400 && status < 600 && status !== 429)
     return { kind: "rejected", model, status };
   const response = { kind: "response" as const, model, limited: false };
   if (status !== 429 || model === "unknown") return response;

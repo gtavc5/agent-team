@@ -1,3 +1,4 @@
+import { ACP } from "./acp/auth";
 import * as path from "node:path";
 import { readJson } from "../storage/atomic-write";
 import type { PiRpcClient, Payload } from "./pi-rpc";
@@ -28,7 +29,20 @@ function metadata(model: Model): PiAvailableModel {
         (l) => map?.[l] !== null && ((l !== "xhigh" && l !== "max") || map?.[l] !== undefined),
       )
     : ["off"];
-  return { id, modelId, provider, name, contextWindow, reasoning, effortLevels };
+  const variants =
+    provider === ACP && map
+      ? Object.values(map).filter((v): v is string => typeof v === "string" && v.length > 0)
+      : [];
+  return {
+    id,
+    modelId,
+    provider,
+    name,
+    contextWindow,
+    reasoning,
+    effortLevels,
+    ...(variants.length > 0 && { variants }),
+  };
 }
 
 export class PiCatalog {

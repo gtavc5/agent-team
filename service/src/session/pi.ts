@@ -494,7 +494,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         hooks?.onBeforeWrite?.(attempt);
         turn.attempt = attempt;
         const model = this.catalog.find();
-        this.provider.begin(model?.provider, model?.modelId);
+        this.provider.begin(model?.provider, model?.modelId, model?.variants);
       };
 
       if (compact) {
