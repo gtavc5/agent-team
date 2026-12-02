@@ -1659,7 +1659,7 @@ export class Server {
     if (!this.codexQuota.isConfigured()) {
       const at = wasQuotaConfigured ? Date.now() : 0;
       this.quota.accept({ ...unavailable(NATIVE_CODEX, at), reason: "not configured" });
-    } else if (notify) {
+    } else if (notify || (!wasQuotaConfigured && this.uiClients.size > 0)) {
       this.refreshQuota({
         providers: [NATIVE_CODEX],
         newlyReadable: wasQuotaConfigured ? [] : [NATIVE_CODEX],

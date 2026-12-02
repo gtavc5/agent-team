@@ -1199,6 +1199,49 @@ describe("server project boundaries", () => {
     expect(readState(base, "ws-lead").archivedAt).toBeGreaterThan(0);
   });
 
+  const hasNativeCodex = (f: Frame) =>
+    (f.models as Array<{ backend: string }>).some((m) => m.backend === "codex");
+  const nativeCodexQuota = (f: Frame) =>
+    (f.quota as QuotaState).rows.find((row) => row.provider === NATIVE_CODEX);
+  const mockCodexLimits = () =>
+    vi.spyOn(codex, "readCodexRateLimits").mockResolvedValue({
+      limitId: "codex",
+      planType: "plus",
+      primary: { usedPercent: 12, windowDurationMins: 300, resetsAt: null },
+      secondary: null,
+    });
+
+  it("refreshes native Codex models and quota for a connected UI after auth retry", async () => {
+    useRecoveryClock();
+    const { start } = seed();
+    vi.mocked(codex.probeCodexAuth)
+      .mockResolvedValueOnce({
+        ...authenticatedCodex("chatgpt"),
+        authenticated: false,
+        status: "error",
+        accountType: null,
+      })
+      .mockResolvedValue(authenticatedCodex("chatgpt"));
+    const readLimits = mockCodexLimits();
+    const { init, waitForFrame } = await start();
+    expect(init.codexAuth).toMatchObject({ status: "error" });
+    expect(hasNativeCodex(init)).toBe(false);
+    expect(nativeCodexQuota(init)).toMatchObject({
+      availability: "unavailable",
+      reason: "not configured",
+    });
+    expect(readLimits).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(readLimits).toHaveBeenCalledOnce();
+    await waitForFrame("models_update", "native catalog after auth retry", hasNativeCodex);
+    await waitForFrame(
+      "quota_snapshot",
+      "native quota after auth retry",
+      (f) => nativeCodexQuota(f)?.availability === "available",
+    );
+  });
+
   it("gates native Codex on auth while retaining the Pi catalog", async () => {
     const { start, writeConfig } = seed();
     writeConfig("[pi]\n");
@@ -1211,15 +1254,9 @@ describe("server project boundaries", () => {
       accountType: null,
     };
     const auth = vi.mocked(codex.probeCodexAuth).mockResolvedValue(signedOut);
-    const readLimits = vi.spyOn(codex, "readCodexRateLimits").mockResolvedValue({
-      limitId: "codex",
-      planType: "plus",
-      primary: { usedPercent: 12, windowDurationMins: 300, resetsAt: null },
-      secondary: null,
-    });
+    const readLimits = mockCodexLimits();
     const { frames, init, send, waitForFrame } = await start();
-    const hasNative = (f: Frame) =>
-      (f.models as Array<{ backend: string }>).some((m) => m.backend === "codex");
+    const hasNative = hasNativeCodex;
     const pi = expect.objectContaining({ id: piModel.id, backend: "pi" }) as unknown;
     expect(init.codexAuth).toMatchObject({ authenticated: false });
     expect(hasNative(init)).toBe(false);
