@@ -19,6 +19,7 @@ import { fitComposer, useComposerDraft } from "./composer/useComposerDraft";
 import { StopControl } from "./composer/StopControl";
 import { ScheduleDialog } from "./composer/ScheduleDialog";
 import { SchedulePopover } from "./composer/SchedulePopover";
+import { formatScheduleTime } from "./composer/scheduleTime";
 import { Icon } from "./panels/Icon";
 import { SidePanel } from "./panels/SidePanel";
 import { Rail } from "./panels/Rail";
@@ -1685,7 +1686,7 @@ export function App() {
             onCreate={async (text, runAt, agentId) => {
               const result = await createSchedule(activeWs.id, text, runAt, agentId);
               if (result.kind === "created") {
-                setNotice(`Message scheduled for ${new Date(result.runAt).toLocaleString()}.`);
+                setNotice(`Message scheduled for ${formatScheduleTime(result.runAt)}.`);
               }
               return result;
             }}

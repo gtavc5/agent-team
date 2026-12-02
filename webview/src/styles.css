@@ -3944,6 +3944,23 @@ button.forward-ref:active {
   color: var(--text-muted);
   cursor: not-allowed;
 }
+.schedule-time-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+}
+.schedule-time-options :is(.btn-inline, label) {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 32px;
+  color: var(--text-secondary);
+  font-size: var(--fs-meta);
+}
+.schedule-time-options input:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
 .schedule-dialog textarea {
   resize: vertical;
 }
@@ -4761,6 +4778,9 @@ button.forward-ref:active {
   }
   .input-row .composer-schedule-trigger,
   .input-row .schedule-actions .btn-inline {
+    min-height: 40px;
+  }
+  .schedule-time-options :is(.btn-inline, label) {
     min-height: 40px;
   }
   .schedule-dialog .dialog-field :is(input, select, textarea) {

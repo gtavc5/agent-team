@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import type { ScheduledMessage } from "../../../shared/schedule";
+import { formatScheduleTime } from "./scheduleTime";
 import type { AgentInfo, ScheduleAction } from "../state/useServer";
 
 export function SchedulePopover({
@@ -70,7 +71,7 @@ export function SchedulePopover({
                 <li key={id}>
                   <div className="schedule-text">{text}</div>
                   <div className="schedule-meta">
-                    <time dateTime={date.toISOString()}>{date.toLocaleString()}</time>
+                    <time dateTime={date.toISOString()}>{formatScheduleTime(trigger.runAt)}</time>
                     {agent && <span>{agent.name}</span>}
                     {status === "scheduled" && <span>Scheduled</span>}
                     {status === "due_waiting" && <span>Waiting to send</span>}

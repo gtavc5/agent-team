@@ -1,7 +1,7 @@
 import { render } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
-import { page, userEvent, type Locator } from "vitest/browser";
+import { cdp, page, userEvent, type Locator } from "vitest/browser";
 import type {} from "@vitest/browser-playwright";
 import { FileOpenContext } from "../../src/chat/fileRef";
 import { MdBlock } from "../../src/chat/markdown";
@@ -1107,11 +1107,33 @@ async function scheduleGeometry() {
   await page.elementLocator(get(".chat-input")).fill("/schedule");
   await userEvent.keyboard("{Enter}");
   await page.getByLabelText("Message", { exact: true }).fill("Follow up");
-  await page.getByLabelText("Date and time (local)").fill("2000-01-01T10:00");
+  // Measure settled hit boxes, not the dialog's animated entrance scale.
+  await Promise.all(
+    page
+      .getByRole("dialog")
+      .element()
+      .getAnimations()
+      .map((a) => a.finished),
+  );
+  const quickPick = page.getByRole("button", { name: "In 1 hour" }).element();
+  expectLegible(quickPick);
+  expectHittable(quickPick, innerWidth <= 768 ? 40 : 32);
+  expectInViewport(page.getByRole("button", { name: "Tomorrow at 9" }).element());
+  await page.getByLabelText(/^Local time/).fill("2000-01-01T10:00");
   await page.getByRole("button", { name: "Schedule message" }).click();
   const alert = page.getByRole("alert").element();
   expectLegible(alert);
   expect(getComputedStyle(alert).marginBottom).toBe("0px");
+  await cdp().send("Emulation.setTimezoneOverride", { timezoneId: "America/New_York" });
+  try {
+    await page.getByLabelText(/^Local time/).fill("2030-11-03T01:30");
+    const second = page.getByRole("radio", { name: "Second (UTC−5)" });
+    await second.click();
+    expectInViewport(second.element());
+    expectLegible(second.element().closest("label")!);
+  } finally {
+    await cdp().send("Emulation.setTimezoneOverride", { timezoneId: "" });
+  }
 }
 
 type Theme = (typeof themes)[number];
