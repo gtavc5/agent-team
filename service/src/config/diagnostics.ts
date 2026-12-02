@@ -119,7 +119,26 @@ export function serviceReport(
     };
 
   const managedHome = yaatLayout(baseDir).piHomeDir;
-  const profile = inspectPiAcpProfile(managedHome, settings);
+  const hostHome = hostPaths(env).piAgent;
+  let packages: ReturnType<typeof discoverLocalPiPackages> | undefined;
+  try {
+    packages = discoverLocalPiPackages(hostHome, config.pi?.packages, config.pi?.exclude_packages);
+  } catch {
+    report.issues.push({
+      stage: "pi-local",
+      code: "pi_package_resolution_failed",
+      value: "unable to read Pi settings or resolve configured local packages",
+      source: hostHome,
+      impact:
+        "Pi may not start with these packages. This does not prevent the panel from starting.",
+      nextStep: "Check host Pi settings and the package paths in config.toml.",
+    });
+  }
+  const profile = inspectPiAcpProfile(
+    managedHome,
+    settings,
+    packages?.acpProfile?.disableRunCommand,
+  );
   report.facts.acpProfile = { value: profile.status, source: profile.path };
   if (profile.status === "invalid" && !acpExcluded) {
     report.issues.push({
@@ -132,25 +151,7 @@ export function serviceReport(
     });
   }
 
-  const hostHome = hostPaths(env).piAgent;
-  let acpEnabled = false;
-  try {
-    acpEnabled = Boolean(
-      discoverLocalPiPackages(hostHome, config.pi?.packages, config.pi?.exclude_packages)
-        .piAntigravityEntryPath,
-    );
-  } catch {
-    report.issues.push({
-      stage: "pi-local",
-      code: "pi_package_resolution_failed",
-      value: "unable to read Pi settings or resolve configured local packages",
-      source: hostHome,
-      impact:
-        "Pi may not start with these packages. This does not prevent the panel from starting.",
-      nextStep: "Check host Pi settings and the package paths in config.toml.",
-    });
-  }
-
+  const acpEnabled = !!packages?.piAntigravityEntryPath;
   if (acpEnabled) {
     const auth = inspectPiAcpLocalAuth(hostHome, managedHome, env);
     report.facts.acpLocalAuth = {

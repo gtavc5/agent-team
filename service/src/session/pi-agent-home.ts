@@ -80,6 +80,14 @@ export function discoverLocalPiPackages(
     provider = bootstrap.get(providerProfile.name);
   return {
     packages: packages.concat(subagents ?? [], provider ?? []),
+    acpProfile: provider
+      ? {
+          entry: provider,
+          disableRunCommand: providerProfile.supportsDisabledTools(
+            optional(() => manifest(packageSource(provider)).version),
+          ),
+        }
+      : undefined,
     piSubagentsRoot: subagents && bootstrapEntry(subagents) ? packageSource(subagents) : undefined,
     piAntigravityEntryPath: provider && bootstrapEntry(provider),
   };
@@ -119,23 +127,21 @@ export function writeHomeSettings(
     config.piExcludePackages,
     settings,
   );
-  const isProvider = (e: PiPackageEntry) => packageName(e) === providerProfile.name;
-  const provider = discovered.packages.some(isProvider)
-    ? providerProfile.prepare(piAgentDir, config.piAcp, loginSource)
-    : undefined;
+  const { acpProfile, packages, ...resolvedPackages } = discovered;
+  const provider =
+    acpProfile &&
+    providerProfile.prepare(piAgentDir, config.piAcp, acpProfile.disableRunCommand, loginSource);
   let providerError: string | undefined;
   if (provider?.status === "invalid") {
-    discovered.packages = discovered.packages.filter((e) => !isProvider(e));
-    discovered.piAntigravityEntryPath = undefined;
+    resolvedPackages.piAntigravityEntryPath = undefined;
     providerError = `Repair the managed provider profile at ${provider.path}: ${provider.reason}`;
   }
-  const { packages, ...resolvedPackages } = discovered;
   const settingsPath = path.join(piAgentDir, "settings.json");
   const values = Object.entries(settings).filter(([key]) => managedSettings.has(key));
   writeAtomicJson(settingsPath, {
     ...Object.fromEntries(values),
     defaultProjectTrust: "always",
-    packages,
+    packages: providerError ? packages.filter((entry) => entry !== acpProfile?.entry) : packages,
   });
   const env: Record<string, string> = { PI_CODING_AGENT_DIR: piAgentDir };
   if (config.piOffline !== false) env.PI_OFFLINE = "1";
