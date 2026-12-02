@@ -129,7 +129,8 @@ afterEach(resetProjectApp);
 it("steers only with live queue eligibility and the target turn, without changing the draft", () => {
   const { sock } = boot([queued]);
   using record = vi.spyOn(telemetry, "recordTelemetry");
-  const steer = () => screen.queryByRole<HTMLButtonElement>("button", { name: "Steer" });
+  const steer = () =>
+    screen.queryByRole<HTMLButtonElement>("button", { name: "Send into current turn" });
   const runtime = (steerTurnId: string | null) => ({
     type: "agent_updated",
     workspaceId: session.id,
@@ -174,8 +175,10 @@ it("steers only with live queue eligibility and the target turn, without changin
   expectDraft("current draft");
   expect(record.mock.calls.flat()).toEqual(["chat.steer_queued"]);
 
+  steer()!.focus();
   receive(sock, runtime(null));
   expect(steer()).toBeNull();
+  expect(document.activeElement?.getAttribute("aria-hidden")).not.toBe("true");
   receive(sock, runtime("turn-2"));
   const accepted = attempt();
   expect(accepted.expectedTurnId).toBe("turn-2");

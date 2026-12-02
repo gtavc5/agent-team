@@ -3770,11 +3770,26 @@ button.forward-ref:active {
 .queued-cancel::before {
   content: "";
   position: absolute;
-  inset: -5px -2px;
+  inset: -5px 0;
 }
-.queued-cancel.queued-steer {
-  width: auto;
-  padding-inline: 4px;
+/* The arrow and draft-confirm check share one slot before the remove action. */
+.queued-badge-steerable .queued-cancel {
+  width: var(--queued-action-width, 18px);
+}
+.queued-badge-steerable .queued-cancel + .queued-cancel {
+  margin-inline-start: 3px;
+}
+.queued-badge-steerable .queued-confirm-action {
+  transition: none;
+}
+.queued-steer .icon {
+  width: 14px;
+  height: 14px;
+}
+@media (pointer: coarse) {
+  .queued-badge-steerable {
+    --queued-action-width: 24px;
+  }
 }
 .queued-cancel:focus-visible {
   outline: 1px solid var(--focus-ring);
@@ -3798,7 +3813,7 @@ button.forward-ref:active {
   transition: opacity var(--motion-quick) ease-out;
 }
 .queued-badge-confirm .queued-confirm-action {
-  width: 18px;
+  width: var(--queued-action-width, 18px);
   pointer-events: auto;
 }
 .queued-badge-confirm .queued-confirm-glyph {
@@ -3808,7 +3823,7 @@ button.forward-ref:active {
   color: var(--error);
 }
 .queued-steer:hover:not(:disabled) {
-  text-decoration: underline;
+  color: var(--accent-text);
 }
 .queued-cancel:disabled {
   opacity: 0.45;

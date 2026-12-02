@@ -248,7 +248,7 @@ async function desktopStop() {
 }
 
 // DOM ranges describe text layout, not where the glyphs are painted.
-async function inkRows(element: Element) {
+async function inkRows(element: Element, insetRows = 0) {
   const base64 = await page.elementLocator(element).screenshot({ save: false, scale: "css" });
   const image = new Image();
   image.src = `data:image/png;base64,${base64}`;
@@ -259,10 +259,11 @@ async function inkRows(element: Element) {
   const ctx = canvas.getContext("2d")!;
   ctx.drawImage(image, 0, 0);
   const { data } = ctx.getImageData(0, 0, image.width, image.height);
-  // At rest the crop corner is the unpainted strip background.
+  // Compare against the unpainted left edge; omit the badge border when present.
+  const edge = insetRows * image.width * 4;
   const rows = new Set<number>();
-  for (let i = 0; i < data.length; i += 4) {
-    if ([0, 1, 2].some((c) => Math.abs(data[i + c] - data[c]) >= 28))
+  for (let i = edge; i < data.length - edge; i += 4) {
+    if ([0, 1, 2].some((c) => Math.abs(data[i + c] - data[edge + c]) >= 28))
       rows.add(Math.floor(i / (4 * image.width)));
   }
   expect(rows.size).toBeGreaterThan(0);
@@ -420,24 +421,55 @@ async function queuedSteerGeometry() {
   await document.fonts.ready;
   const badge = get(".queued-badge");
   const row = get(`#msg-${queued.id}`);
-  const steer = page.getByRole("button", { name: "Steer" });
+  const steer = page.getByRole("button", { name: "Send into current turn" });
   const remove = page.getByRole("button", { name: "Remove from queue" });
   expect(box(badge).height).toBe(17);
-  expect(box(steer.element()).right).toBeLessThanOrEqual(box(remove.element()).left);
+  const arrow = steer.element();
+  const cross = remove.element();
+  const slot = bounds(arrow);
+  const crossAtRest = bounds(cross);
+  const gap = (box(arrow).right + box(cross).left) / 2;
+  expect(arrow.getAttribute("title")).toBe("Send into current turn");
+  const inkCenter = async (button: Element) => {
+    const { first, last } = await inkRows(button, 2);
+    return (first + last) / 2;
+  };
+  expect(Math.abs((await inkCenter(arrow)) - (await inkCenter(cross)))).toBeLessThanOrEqual(1);
+  expect(box(arrow).right).toBeLessThan(box(cross).left);
+  for (const y of [box(arrow).top - 2, centerY(box(arrow))]) {
+    expect(document.elementFromPoint(gap, y)?.closest("button")).toBeFalsy();
+  }
   expectNoHorizontalOverflow(0, row, get(".message-header", row));
   for (const part of [get(".queued-label"), steer.element(), remove.element()]) expectLegible(part);
-  expectHittable(steer.element());
-  expectHittable(remove.element());
+  for (const button of [arrow, cross]) {
+    expectHittable(button);
+    const rect = box(button);
+    expect(rect.width).toBeGreaterThanOrEqual(matchMedia("(pointer: coarse)").matches ? 24 : 18);
+    // Probe a 24px tall target without reaching into the message text below the header.
+    for (const x of [rect.left + 0.25, rect.right - 0.25])
+      for (const y of [rect.top - 4.75, rect.bottom + 1.75])
+        expect(button.contains(document.elementFromPoint(x, y))).toBe(true);
+  }
   remove.element().focus();
   await userEvent.tab({ shift: true });
   expectVisibleFocus(steer.element());
   if (!matchMedia("(hover: none)").matches) {
+    const restColor = styleOf(arrow).color;
     await steer.hover();
-    expectLegible(steer.element());
+    const steerHover = styleOf(arrow).color;
+    expect(steerHover).not.toBe(restColor);
+    expectLegible(arrow);
+    await remove.hover();
+    expect(styleOf(cross).color).not.toBe(restColor);
+    expect(styleOf(cross).color).not.toBe(steerHover);
   }
   await page.elementLocator(get(".chat-input")).fill("Current draft");
   await remove.click();
   await expect.element(steer).not.toBeInTheDocument();
+  const check = get(".queued-confirm-action", badge);
+  expect(document.activeElement).toBe(check);
+  expect(bounds(check)).toEqual(slot);
+  expect(bounds(cross)).toEqual(crossAtRest);
   await userEvent.keyboard("{Escape}");
   await expect.element(steer).toBeVisible();
   expect(sock.frames("steer_queued", "cancel_queued")).toEqual([]);

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { Icon } from "../panels/Icon";
 import type { Message } from "../state/useServer";
 import { canRestoreQueuedDraft } from "../../../shared/queued-draft";
 
@@ -46,7 +47,7 @@ export function QueuedBadge({
   }, [confirming]);
 
   const cancellable = onCancel && !msg.steering;
-  const canSteer = onSteer && !msg.steering && !confirming;
+  const canSteer = onSteer && !msg.steering;
   const hasActions = cancellable || canSteer;
   const abort = () => setConfirming(false);
   const request = () => {
@@ -56,7 +57,7 @@ export function QueuedBadge({
   };
   return (
     <span
-      className={`queued-badge${hasActions ? " queued-badge-actions" : ""}${confirming && cancellable ? " queued-badge-confirm" : ""}`}
+      className={`queued-badge${hasActions ? " queued-badge-actions" : ""}${canSteer ? " queued-badge-steerable" : ""}${confirming && cancellable ? " queued-badge-confirm" : ""}`}
       title={
         msg.steering
           ? "Being sent into the current turn. The agent may not have read it yet."
@@ -70,46 +71,48 @@ export function QueuedBadge({
       >
         {msg.steering ? "steering" : confirming && cancellable ? "!" : "queued"}
       </span>
-      {canSteer && (
+      {canSteer && !(confirming && cancellable) ? (
         <button
+          key="steer"
           className="queued-cancel queued-steer"
-          title="Send into the current turn. The agent may not read it immediately."
+          title="Send into current turn"
+          aria-label="Send into current turn"
           disabled={steerPending}
           onClick={onSteer}
         >
-          Steer
+          <Icon name="up" />
         </button>
-      )}
+      ) : cancellable ? (
+        <button
+          key="confirm"
+          ref={confirmAction}
+          className="queued-cancel queued-confirm-action"
+          title="Cancel queued message and replace composer draft"
+          aria-label="Cancel queued message and replace composer draft"
+          aria-hidden={!confirming}
+          tabIndex={confirming ? 0 : -1}
+          disabled={steerPending}
+          onClick={() => {
+            setConfirming(false);
+            onCancel(msg);
+          }}
+        >
+          <span className="queued-confirm-glyph" aria-hidden="true">
+            ✓
+          </span>
+        </button>
+      ) : null}
       {cancellable && (
-        <>
-          <button
-            ref={confirmAction}
-            className="queued-cancel queued-confirm-action"
-            title="Cancel queued message and replace composer draft"
-            aria-label="Cancel queued message and replace composer draft"
-            aria-hidden={!confirming}
-            tabIndex={confirming ? 0 : -1}
-            disabled={steerPending}
-            onClick={() => {
-              setConfirming(false);
-              onCancel(msg);
-            }}
-          >
-            <span className="queued-confirm-glyph" aria-hidden="true">
-              ✓
-            </span>
-          </button>
-          <button
-            ref={cancelAction}
-            className="queued-cancel"
-            title={confirming ? "Keep queued message and composer draft" : "Remove from queue"}
-            aria-label={confirming ? "Keep queued message and composer draft" : "Remove from queue"}
-            disabled={steerPending}
-            onClick={confirming ? abort : request}
-          >
-            ✕
-          </button>
-        </>
+        <button
+          ref={cancelAction}
+          className="queued-cancel"
+          title={confirming ? "Keep queued message and composer draft" : "Remove from queue"}
+          aria-label={confirming ? "Keep queued message and composer draft" : "Remove from queue"}
+          disabled={steerPending}
+          onClick={confirming ? abort : request}
+        >
+          ✕
+        </button>
       )}
     </span>
   );

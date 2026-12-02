@@ -101,8 +101,8 @@ Use TLS and keep authentication enabled when exposing the panel beyond localhost
   sleeping until a scheduled wake-up. The context figure is the size of the
   turn's last request against the model's window, not a running total.
 - **Messages sent while busy** wait in order for a later turn. Use ✕ on a
-  queued message to withdraw it, or **Steer**, when available, to send just
-  that message into the current turn. A **steering** message can no longer
+  queued message to withdraw it. When available, ↑ (**Send into current turn**)
+  sends just that message into the active turn. A **steering** message can no longer
   be withdrawn; the badge does not mean the model has read it. Stop ends the
   turn, not the queue. If the message was explicitly unread, it returns to
   its original place. If delivery is uncertain, the panel shows **delivery
