@@ -407,3 +407,171 @@ describe("Workspace wake-ups", () => {
     expect(session.sent).toEqual([...prior, "Check the runs."]);
   });
 });
+
+describe("Same-room peer discussion", () => {
+  const finish = (session: WakeSession, text: string, interrupted = false) => {
+    if (text) session.emit("event", { kind: "text_delta", content: text });
+    session.isRunning = false;
+    session.emit("event", { kind: "result", content: "", interrupted });
+  };
+
+  const addPeer = (ws: Workspace, host: LifecycleHost, name = "B") => {
+    const info = ws.addAgent(name, "gpt-5.6-terra", "b", "#888", { backend: "codex" });
+    return { info, session: host.sessions.get(info.id)! };
+  };
+
+  it("sends one group prompt to each peer and queues the busy one", async () => {
+    const { ws, host, session: a } = makeWorkspace();
+    const { info: bob, session: b } = addPeer(ws, host);
+    onTestFinished(() => ws.dispose());
+    await ws.sendMessage("busy", bob.id);
+    await ws.sendMessage("@A @B shared");
+    expect(
+      ws
+        .getMessages()
+        .filter((m) => m.kind === "user")
+        .map((m) => m.content),
+    ).toEqual(["busy", "@A @B shared"]);
+    expect(a.sent).toHaveLength(1);
+    expect(a.sent[0]).toContain("shared");
+    expect(a.sent[0]).toContain("User: busy");
+    expect(b.sent).toEqual(["busy"]);
+    finish(b, "busy reply");
+    await tick();
+    expect(b.sent).toEqual(["busy", "shared"]);
+    expect(ws.hasQueuedInput).toBe(false);
+  });
+
+  it("runs one cross-review round and synthesizes on the first explicit target", async () => {
+    const { ws, host, session: a } = makeWorkspace();
+    const { session: b } = addPeer(ws, host);
+    onTestFinished(() => ws.dispose());
+    await ws.sendMessage(
+      "@B @A proposal",
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      1,
+    );
+    expect(a.sent).toEqual(["proposal"]);
+    expect(b.sent).toEqual(["proposal"]);
+    finish(a, "draft A");
+    await tick();
+    finish(b, "draft B");
+    await tick();
+    expect(a.sent.at(-1)).toContain("Cross-review 1/1");
+    expect(b.sent.at(-1)).toContain("Cross-review 1/1");
+    expect(b.sent.at(-1)).toContain("Do not modify files");
+    finish(a, "review A");
+    finish(b, "review B");
+    await tick();
+    expect(b.sent.at(-1)).toContain("Consensus / Remaining trade-offs / Recommended plan");
+    expect(ws.getMessages().filter((m) => m.kind === "user")).toHaveLength(1);
+    expect(ws.getMessages().at(-1)?.discussion).toEqual({ kind: "synthesis" });
+  });
+
+  it("relays a peer mention at most twice and projects the last hop's limit", async () => {
+    const onMessageDone = vi.fn<WorkspaceCallbacks["onMessageDone"]>();
+    const { ws, host, session: a } = makeWorkspace({ onMessageDone });
+    const { session: b } = addPeer(ws, host);
+    onTestFinished(() => ws.dispose());
+    await ws.sendMessage("@A proposal");
+    finish(a, "@B Please verify this.");
+    await tick();
+    expect(b.sent.at(-1)).toContain("A requested your input");
+    finish(b, "@A Please check the assumptions.");
+    await tick();
+    expect(a.sent.at(-1)).toContain("B requested your input");
+    finish(a, "@B Any other objections?");
+    await tick();
+    expect(a.sent).toHaveLength(2);
+    expect(b.sent).toHaveLength(1);
+    const label = { kind: "relay", from: "B", hop: 2, limitReached: true };
+    expect(ws.getMessages().at(-1)?.discussion).toEqual(label);
+    expect(onMessageDone.mock.lastCall?.[5]).toMatchObject({ discussion: label });
+  });
+
+  it("interrupts active automatic turns without aborting their sessions", async () => {
+    const { ws, host, agent, session: a } = makeWorkspace();
+    const { session: b } = addPeer(ws, host);
+    onTestFinished(() => ws.dispose());
+    await ws.sendMessage("@all proposal", undefined, undefined, undefined, undefined, undefined, 2);
+    finish(a, "draft A");
+    finish(b, "draft B");
+    await tick();
+    expect(a.sent.at(-1)).toContain("Cross-review 1/2");
+    const graceful = [a, b].map((peer) => {
+      const abort = vi.spyOn(peer, "abort");
+      const interrupt = vi.fn(() => {
+        finish(peer, "", true);
+        return Promise.resolve(true);
+      });
+      Object.assign(peer, { interrupt });
+      return { abort, interrupt };
+    });
+    await ws.interruptAgent(agent.id);
+    await tick();
+    for (const { interrupt, abort } of graceful) {
+      expect(interrupt).toHaveBeenCalledOnce();
+      expect(abort).not.toHaveBeenCalled();
+    }
+    expect(a.sent).toHaveLength(2);
+    expect(b.sent).toHaveLength(2);
+  });
+
+  it("leaves an active discussion alone when an attachment is rejected", async () => {
+    const { ws, host, session: a } = makeWorkspace();
+    const { session: b } = addPeer(ws, host);
+    const pi = ws.addAgent("Pi", "fixture", "p", "#888", { backend: "pi" });
+    onTestFinished(() => ws.dispose());
+    await ws.sendMessage(
+      "@A @B proposal",
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      1,
+    );
+    finish(a, "draft A");
+    finish(b, "draft B");
+    await tick();
+    expect(a.sent.at(-1)).toContain("Cross-review 1/1");
+    await expect(
+      ws.sendMessage("invalid image", pi.id, [
+        { name: "missing.png", url: "/uploads/missing.png", path: "/missing.png" },
+      ]),
+    ).rejects.toThrow(/upload/i);
+    expect(a.isRunning).toBe(true);
+    expect(b.isRunning).toBe(true);
+    finish(a, "review A");
+    finish(b, "review B");
+    await tick();
+    expect(a.sent.at(-1)).toContain("Consensus / Remaining trade-offs / Recommended plan");
+  });
+
+  it("cancels running automatic turns when a new manual message arrives", async () => {
+    const { ws, host, session: a } = makeWorkspace();
+    const { session: b } = addPeer(ws, host);
+    onTestFinished(() => ws.dispose());
+    await ws.sendMessage(
+      "@全体 proposal",
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      2,
+    );
+    finish(a, "draft A");
+    await tick();
+    finish(b, "draft B");
+    await tick();
+    expect(a.sent.at(-1)).toContain("Cross-review 1/2");
+    await ws.sendMessage("@A new manual request");
+    expect(a.sent.at(-1)).toContain("new manual request");
+    expect(a.sent.join("\n")).not.toContain("Cross-review 2/2");
+  });
+});

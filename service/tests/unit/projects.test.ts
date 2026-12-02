@@ -742,6 +742,63 @@ describe("a worker that goes idle without reporting", () => {
     expect(awaitsUser(w)).toBe(true);
   });
 
+  it("previews what a worker waits on and clears it on report_progress", async () => {
+    const { w, say, told, settle, session, endTurn, manager, call } = await started();
+    say("Which branch should this go on?");
+    endTurn(w);
+    await settle();
+    expect(awaitsUser(w)).toBe(true);
+    expect(manager.awaitsUserPrompt(w)).toBe("Which branch should this go on?");
+    const notice = `Session "${w.name}" is waiting for the user: Which branch should this go on?`;
+    expect(told()).toEqual([notice]);
+    manager.recheckWorkers();
+    await settle();
+    expect(told()).toEqual([notice]);
+
+    say("Tests passed; starting migration.");
+    session(w).emit("event", {
+      kind: "tool_use",
+      toolName: "mcp__panel__report_progress",
+      toolUseId: "rp1",
+      content: "**report_progress**",
+    });
+    await call(w, "report_progress", { text: "Tests passed; starting migration." });
+    session(w).emit("event", { kind: "tool_result", toolUseId: "rp1", content: "reported" });
+    endTurn(w);
+    await settle();
+    expect(awaitsUser(w)).toBe(false);
+    expect(manager.awaitsUserPrompt(w)).toBeUndefined();
+    expect(told()).toContain("Progress:\n\nTests passed; starting migration.");
+  });
+
+  it("does not repeat a waiting notice when the lead saved it before the worker saved its answer marker", async () => {
+    const { w, lead, say, told, endAndSettle, restart, recheckAndSettle } = await started();
+    say("Which branch?");
+    await endAndSettle();
+    expect(told()).toHaveLength(1);
+    const delivered = [...w.agents.values()][0].delivered!;
+    expect(delivered.answered).toBe(true);
+    // Simulate a crash after the Lead's enqueue but before the worker's marker reached disk.
+    delete delivered.answered;
+    restart(w);
+    const restoredLead = restart(lead);
+    await recheckAndSettle();
+    expect(restoredLead.getMessages().filter((m) => m.from?.workspaceId === w.id)).toHaveLength(1);
+  });
+
+  it("ignores a report_progress tool call without a result", async () => {
+    const { w, say, session, endAndSettle, manager } = await started();
+    session(w).emit("event", {
+      kind: "tool_use",
+      toolName: "mcp__panel__report_progress",
+      toolUseId: "unfinished",
+      content: "**report_progress**",
+    });
+    say("Which branch?");
+    await endAndSettle();
+    expect(manager.awaitsUserPrompt(w)).toBe("Which branch?");
+  });
+
   it("tells the lead once, with the last reply, when its later message is answered without a report", async () => {
     const { w, say, told, settle, endTurn, askNext, endAndSettle } = await started();
     await askNext("which branch is it on?");
@@ -867,7 +924,9 @@ describe("a worker that goes idle without reporting", () => {
     await reportFinish("ft1", "done");
     await endAndSettle();
     expect(awaitsUser(w)).toBe(false);
-    expect(shown()).toEqual([true, false]);
+    // Allen's reply changed the waiting prompt preview, so a still-waiting
+    // snapshot was broadcast before the finish cleared it.
+    expect(shown()).toEqual([true, true, false]);
 
     // A targeted local slash command (@Allen /usage) after finish_task is not
     // mistaken for a new user turn after restart.

@@ -4,6 +4,7 @@ import { execFileSync } from "child_process";
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as http from "http";
+import * as net from "net";
 import * as os from "os";
 import * as path from "path";
 import * as zlib from "zlib";
@@ -22,7 +23,7 @@ import { loopbackRequest, type RequestOptions } from "./helpers/loopback-request
 
 vi.mock("fs", async (original) => {
   const fs = await original<typeof import("fs")>();
-  return { ...fs, lstatSync: vi.fn(fs.lstatSync) };
+  return { ...fs, lstatSync: vi.fn(fs.lstatSync), createReadStream: vi.fn(fs.createReadStream) };
 });
 
 let base: string;
@@ -142,7 +143,7 @@ describe("session cookies", () => {
     const wrong = await request("/login", { ...loginForm, body: "username=u&password=nope" });
     expect(wrong.status).toBe(200);
     expect(wrong.headers["set-cookie"]).toBeUndefined();
-    expect(text(wrong)).toContain("用户名或密码错误");
+    expect(text(wrong)).toContain("Incorrect username or password");
     expect(text(await request("/login"))).toContain('<form method="POST"');
     expect((await request("/login", { method: "PUT" })).status).toBe(405);
     const big = await request("/login", { ...loginForm, body: "x".repeat(20_000) }).catch(() => ({
@@ -451,6 +452,26 @@ describe("file previews", () => {
     `/api/${route}?path=${encodeURIComponent(p)}${literal ? "&literal=1" : ""}`;
   const get = (route: string, p: string, literal = false) =>
     authenticated(previewPath(route, p, literal));
+
+  it("closes the raw file if its response disappears before open", async () => {
+    const req = new http.IncomingMessage(new net.Socket());
+    req.method = "GET";
+    req.url = `/api/file/raw?path=${encodeURIComponent(path.join(web, "logo.png"))}`;
+    req.headers.cookie = sharedCookie;
+    const res = new http.ServerResponse(req);
+    const realFs = await vi.importActual<typeof import("fs")>("fs");
+    const closed = new Promise<void>((resolve) => {
+      vi.mocked(fs.createReadStream).mockImplementationOnce((...args) => {
+        const stream = realFs.createReadStream(...args);
+        stream.once("close", resolve);
+        res.destroy();
+        return stream;
+      });
+    });
+    handler.handle(req, res);
+    await closed;
+    expect(res.getHeader("Content-Disposition")).toBeUndefined();
+  });
 
   it.skipIf(process.platform === "win32").each(["unreadable", "pipe"])(
     "rejects a %s raw preview without blocking",

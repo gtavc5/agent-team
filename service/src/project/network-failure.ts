@@ -52,6 +52,17 @@ export function isTransientTransportFailure(text: string): boolean {
     ) ||
     /\b(?:TLS handshake (?:failed|failure|timed out|timeout|error)|socket (?:hang up|disconnected|closed unexpectedly|timed out)|(?:response )?stream (?:disconnected|closed prematurely|ended unexpectedly|reset)|connection (?:reset|refused|timed out|closed unexpectedly))\b/i.test(
       text,
+    ) ||
+    // Go net/http surfaced Windows Winsock dial failures verbatim through
+    // localharness_external.exe / agy_acp_server.exe.
+    /\bconnectex:\s*(?:A connection attempt failed because the connected party did not properly respond after a period of time|No connection could be made because the target machine actively refused it)\b/i.test(
+      text,
+    ) ||
+    /\b(?:wsarecv|wsasend):\s+(?:An existing connection was forcibly closed by the remote host|An established connection was aborted)\b/i.test(
+      text,
+    ) ||
+    /\bdial tcp\b.*:\s+(?:i\/o timeout|connect:\s+connection\s+(?:refused|reset|timed\s+out))\b/i.test(
+      text,
     )
   );
 }

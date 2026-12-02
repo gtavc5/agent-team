@@ -56,7 +56,7 @@ function git(cwd: string, args: string[], ok: number[] = []): Promise<string | n
     execFile(
       "git",
       args,
-      { cwd, encoding: "utf-8", timeout: 15_000, maxBuffer: 64 * 1024 * 1024 },
+      { cwd, encoding: "utf-8", timeout: 15_000, maxBuffer: 64 * 1024 * 1024, windowsHide: true },
       (err, stdout) => {
         if (!err) resolve(stdout);
         else resolve(typeof err.code === "number" && ok.includes(err.code) ? stdout : null);

@@ -149,6 +149,7 @@ export class CodexSession extends EventEmitter {
   // The panel's turn runs on in a new one of codex's once this fires.
   private capacityRetry: NodeJS.Timeout | null = null;
   private capacityRetries = 0;
+  private roomDiscussion = false;
   private compacting = false;
   private readonly recovery = new CodexRecovery();
   // The turn was started with a prompt: its first userMessage item is that
@@ -382,6 +383,7 @@ export class CodexSession extends EventEmitter {
     const { recovery, previous, texts } = prepared;
     this.beginTurn(!compact && texts.length > 0);
     this.observation.setTrigger(prompt.trigger ?? "user");
+    this.roomDiscussion = prompt.roomDiscussion === true;
     this.compacting = compact;
     // A turn stopped and replaced meanwhile: what this one's requests do
     // later is not the new turn's.
@@ -464,7 +466,12 @@ export class CodexSession extends EventEmitter {
 
   private retryAfterCapacity(error: TurnError): boolean {
     const delays = CodexSession.hooks?.capacityRetryDelaysMs ?? CAPACITY_RETRY_DELAYS_MS;
-    if (this.compacting || this.interruptRequested || this.capacityRetries >= delays.length) {
+    if (
+      this.roomDiscussion ||
+      this.compacting ||
+      this.interruptRequested ||
+      this.capacityRetries >= delays.length
+    ) {
       return false;
     }
     const delay = delays[this.capacityRetries++];
@@ -659,6 +666,7 @@ export class CodexSession extends EventEmitter {
     this.interruptRequested = false;
     this.recovery.discardAttempt();
     this.capacityRetries = 0;
+    this.roomDiscussion = false;
     this.compacting = false;
     this.awaitingPrompt = withPrompt;
     this.steers = [];

@@ -98,10 +98,27 @@ function syncLink(src: string, dir: string, name: string) {
     return;
   }
   if (stat?.isSymbolicLink() && fs.readlinkSync(destination) === source) return;
+  // Without file symlinks, Pi refreshes credentials in this managed copy.
+  if (process.platform === "win32" && name === "auth.json" && stat?.isFile()) return;
   if (stat && !stat.isSymbolicLink() && agents) {
     const backup = fs.mkdtempSync(path.join(path.dirname(destination), "agents-backup-"));
     fs.renameSync(destination, path.join(backup, "agents"));
   } else fs.rmSync(destination, { force: true });
+  // Windows file symlinks need developer mode; seed the managed profile instead.
+  if (process.platform === "win32" && !agents) {
+    try {
+      fs.symlinkSync(source, destination, "file");
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "EPERM" || code === "EACCES") {
+        fs.copyFileSync(source, destination, fs.constants.COPYFILE_EXCL);
+        storage.restrictPrivateFile(destination);
+        return;
+      }
+      throw error;
+    }
+  }
   fs.symlinkSync(source, destination, agents ? "junction" : "file");
 }
 

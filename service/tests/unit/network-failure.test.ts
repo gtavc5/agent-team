@@ -37,6 +37,30 @@ describe("classifyNetworkFailure", () => {
   });
 
   it.each([
+    "dial tcp 127.0.0.1:54667: connectex: A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond.",
+    "dial tcp 127.0.0.1:8080: connectex: No connection could be made because the target machine actively refused it.",
+    "read tcp 127.0.0.1:54667->127.0.0.1:49152: wsarecv: An existing connection was forcibly closed by the remote host.",
+    "write tcp 127.0.0.1:54667->127.0.0.1:49152: wsasend: An established connection was aborted.",
+    "dial tcp 10.0.0.1:443: i/o timeout",
+    "dial tcp 10.0.0.1:443: connect: connection refused",
+    "dial tcp 10.0.0.1:443: connect: connection reset by peer",
+    "dial tcp 10.0.0.1:443: connect: connection timed out",
+  ])("accepts Go/Windows Winsock transport evidence: %s", (errorMessage) => {
+    expect(isTransientTransportFailure(errorMessage)).toBe(true);
+    expect(classifyNetworkFailure({ backend: "pi", errorMessage })).toBe("transient");
+  });
+
+  it.each([
+    "dial tcp 127.0.0.1:54667: connectex: A connection attempt failed because the connected party did not properly respond after a period of time: 429 Too Many Requests",
+    "wsarecv: An existing connection was forcibly closed by the remote host: insufficient_quota",
+    "dial tcp 10.0.0.1:443: i/o timeout: 401 Unauthorized",
+    "connectex: No connection could be made because the target machine actively refused it: billing account disabled",
+  ])("fails closed for Winsock evidence combined with auth or quota: %s", (errorMessage) => {
+    expect(isTransientTransportFailure(errorMessage)).toBe(false);
+    expect(classifyNetworkFailure({ backend: "pi", errorMessage })).toBe("not-transient");
+  });
+
+  it.each([
     undefined,
     "fetch failed",
     "HTTP/2 502 Bad Gateway",

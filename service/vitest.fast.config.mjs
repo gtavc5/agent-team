@@ -16,7 +16,7 @@ export default {
         : [
             "tests/snap/{snap,broadcast}.test.ts",
             "tests/unit/{instance-layout,deployment-scripts,filesystem-boundaries,migrate-layout,pi-tool-format,summary}.test.ts",
-            "tests/unit/{codex-session,deterministic-process-exit,pi-workspace-regressions,project-dispatch,queue-cancel-restore}.test.ts",
+            "tests/unit/{codex-session,deterministic-process-exit,pi-workspace-regressions,project-dispatch,queue-cancel-restore,workspace-lifecycle}.test.ts",
             "tests/unit/{pi-session,pi-subagent-cards,server-projects}.test.ts",
           ],
   },

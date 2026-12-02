@@ -191,6 +191,7 @@ export class ProjectManager {
   private issueStores = new Map<string, IssueStore>();
   private settling = new Map<string, ReturnType<typeof setTimeout>>();
   private carrying = new Set<string>();
+  private projectedAwaitsPrompt = new Map<string, string | undefined>();
   private closed = false;
   readonly recovery = new LeadRecovery({
     journal: (w) => this.journal(w.projectLink!.projectId),
@@ -473,6 +474,7 @@ export class ProjectManager {
   // A worker session is being deleted: the objectives stop pointing at it,
   // and what it was doing goes back to todo. Never fails the delete itself.
   async forget(workspace: Workspace): Promise<void> {
+    this.projectedAwaitsPrompt.delete(workspace.id);
     const id = workspace.projectLink?.projectId;
     if (!id || this.store.get(id)?.status !== "active") return;
     await this.commitLock
@@ -707,11 +709,41 @@ export class ProjectManager {
     this.settleAfter(w, SETTLE_MS);
   }
 
-  // Only an edge into waiting counts, not each snapshot or later idle check.
+  awaitsUserPrompt(w: Workspace): string | undefined {
+    if (!this.awaitsUser(w)) return undefined;
+    if (w.hasPendingDialogs) {
+      const dialog = w.getPendingDialogs()[0];
+      const question = dialog?.questions?.[0]?.question;
+      return question ? clipPrompt(question) : summarizePendingDialog(dialog);
+    }
+    const reply = waitingReply(w);
+    return reply ? extractWaitingPrompt(reply.content) : undefined;
+  }
+
+  // Only an edge into waiting counts for unseen, while a prompt preview change
+  // while still waiting (e.g. pending dialog arriving or resolving) still
+  // broadcasts so live clients match a fresh init snapshot.
   showAwaiting(w: Workspace, live = false): void {
     const waiting = this.awaitsUser(w);
-    if (waiting === w.projectedAwaitsUser) return;
+    const prompt = waiting ? this.awaitsUserPrompt(w) : undefined;
+    const waitingChanged = waiting !== w.projectedAwaitsUser;
+    if (!waitingChanged) {
+      if (!waiting) {
+        this.projectedAwaitsPrompt.delete(w.id);
+        return;
+      }
+      if (!this.projectedAwaitsPrompt.has(w.id)) {
+        this.projectedAwaitsPrompt.set(w.id, prompt);
+        return;
+      }
+      if (this.projectedAwaitsPrompt.get(w.id) === prompt) return;
+      this.projectedAwaitsPrompt.set(w.id, prompt);
+      this.host.workspaceChanged(w);
+      return;
+    }
     w.projectedAwaitsUser = waiting;
+    if (waiting) this.projectedAwaitsPrompt.set(w.id, prompt);
+    else this.projectedAwaitsPrompt.delete(w.id);
     if (waiting) {
       w.unseen++;
       if (live) this.host.onWorkerWaiting?.(w);
@@ -863,14 +895,24 @@ export class ProjectManager {
     for (const { input: got, replies, stopped, answered, since } of w.lastDelivered()) {
       const input = asked(messages, got);
       if (!fromLead(input, lead) || answered) continue;
-      if (
-        since ||
-        stopped === "user" ||
-        (input.id === task?.id && !stopped) ||
-        (replies.at(-1)?.status === "error" && !stopped)
-      ) {
+      if (since || stopped === "user" || (replies.at(-1)?.status === "error" && !stopped)) {
         w.markAnswered(got.id);
         this.host.persistWorkspace(w);
+        continue;
+      }
+      if (input.id === task?.id && !stopped) {
+        if (this.awaitsUser(w)) {
+          const body = awaitingUserNotice(w.name, this.awaitsUserPrompt(w));
+          this.deliver(
+            lead,
+            body,
+            { workspaceId: w.id, name: w.name, role: "panel" },
+            `${silentNoticeHeader(w.name, w.id)}\n\n${body}`,
+            `waiting:${w.id}:${got.id}`,
+          );
+        }
+        w.markAnswered(got.id);
+        this.host.saveWorkspaceNow(w);
         continue;
       }
       // Carried on once already: someone has to look at what keeps cutting it.
@@ -1126,11 +1168,16 @@ export class ProjectManager {
     text: string,
     from: MessageOrigin,
     prompt: string,
+    deliveryId?: string,
   ): "sent" | "queued" | "steered" {
     this.assertDispatchAllowed();
     if (target.agents.size === 0) throw new Error(`"${target.name}" has no agent`);
     if (!this.host.restoreWorkspace(target)) throw new Error(`"${target.name}" cannot be loaded`);
-    const outcome = target.deliver(text, from, prompt);
+    // A waiting notice may be saved in the lead before the worker's answer marker.
+    const existing = deliveryId ? target.findMessage(deliveryId) : undefined;
+    if (existing)
+      return existing.status === "queued" ? (existing.steering ? "steered" : "queued") : "sent";
+    const outcome = target.deliver(text, from, prompt, deliveryId);
     this.host.persistWorkspace(target);
     return outcome;
   }
@@ -2333,29 +2380,61 @@ const INTERRUPTED = "*\\[interrupted\\]*";
 // Not what it answered the lead later, nor a turn that failed or was cut off.
 export function awaitsUser(w: Workspace): boolean {
   if (w.hasPendingDialogs) return true;
-  const link = w.projectLink;
-  if (link?.role !== "worker" || link.unreported) return false;
-  if (w.isArchived || !w.messagesLoaded || !w.isQuiet) return false;
-  const messages = w.getMessages();
-  const task = taskOf(messages);
-  if (!task) return false;
-  const lastFinish = lastFinishIndex(messages);
-  return w.lastTurns().some(({ input, replies, stopped, finished }) => {
-    const from = asked(messages, input);
-    if (from.from && from.id !== task.id) return false;
-    const last = replies[replies.length - 1];
-    if (stopped || finished || last?.status !== "done" || last.content.endsWith(INTERRUPTED))
-      return false;
-    if (lastFinish >= 0 && messages.indexOf(last) <= lastFinish) return false;
-    return !replies.some(finishedTask);
-  });
+  return waitingReply(w) !== undefined;
 }
 
-function lastFinishIndex(messages: Message[]): number {
+function waitingReply(w: Workspace): Message | undefined {
+  const link = w.projectLink;
+  if (link?.role !== "worker" || link.unreported) return undefined;
+  if (w.isArchived || !w.messagesLoaded || !w.isQuiet) return undefined;
+  const messages = w.getMessages();
+  const task = taskOf(messages);
+  if (!task) return undefined;
+  const lastHandoff = lastReportIndex(messages);
+  let best: Message | undefined;
+  let bestIdx = -1;
+  for (const { input, replies, stopped, finished } of w.lastTurns()) {
+    const from = asked(messages, input);
+    if (from.from && from.id !== task.id) continue;
+    const last = replies[replies.length - 1];
+    if (
+      stopped ||
+      finished ||
+      last?.status !== "done" ||
+      last.discussion ||
+      last.content.endsWith(INTERRUPTED)
+    )
+      continue;
+    const idx = messages.indexOf(last);
+    if (lastHandoff >= 0 && idx <= lastHandoff) continue;
+    if (replies.some(finishedTask) || reportedProgress(last)) continue;
+    if (idx >= bestIdx) {
+      best = last;
+      bestIdx = idx;
+    }
+  }
+  return best;
+}
+
+function lastReportIndex(messages: Message[]): number {
   for (let i = messages.length - 1; i >= 0; i--) {
-    if (finishedTask(messages[i])) return i;
+    if (finishedTask(messages[i]) || reportedProgress(messages[i])) return i;
   }
   return -1;
+}
+
+// A refused report_progress reported nothing.
+function reportedProgress(m: Message): boolean {
+  return (
+    m.kind === "agent" &&
+    !!m.events?.some(
+      (e) =>
+        e.kind === "tool_use" &&
+        e.toolName === "mcp__panel__report_progress" &&
+        e.toolResult !== undefined &&
+        !e.toolResultIsError,
+    )
+  );
 }
 
 // A refused finish_task (a context too long, say) reported nothing.
@@ -2556,6 +2635,86 @@ function silentTurnNotice(input: Message, how: string, text?: string): string {
   ]
     .filter(Boolean)
     .join("\n\n");
+}
+
+function awaitingUserNotice(name: string, prompt?: string): string {
+  return prompt
+    ? `Session "${name}" is waiting for the user: ${prompt}`
+    : `Session "${name}" is waiting for the user.`;
+}
+
+const AWAITS_USER_PROMPT_MAX = 180;
+const QUESTION_ENDING = /[?？]["'”’)\]}】》）]*$/;
+
+function clipPrompt(s: string, max = AWAITS_USER_PROMPT_MAX): string {
+  const t = s.replace(/\s+/g, " ").trim();
+  return t.length > max ? `${t.slice(0, max - 1).trimEnd()}…` : t;
+}
+
+function summarizePendingDialog(dialog?: { title?: string; message?: string }): string | undefined {
+  const title = typeof dialog?.title === "string" ? dialog.title.replace(/\s+/g, " ").trim() : "";
+  const message =
+    typeof dialog?.message === "string" ? dialog.message.replace(/\s+/g, " ").trim() : "";
+  if (title && message) return clipPrompt(title === message ? title : `${title} — ${message}`);
+  const text = title || message;
+  return text ? clipPrompt(text) : undefined;
+}
+
+function cleanMarkdownLine(raw: string): string {
+  let line = raw.trim();
+  if (!line) return "";
+  if (/^([-*_]\s*){3,}$/.test(line)) return "";
+  if (/^\|?(\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?$/.test(line)) return "";
+  line = line
+    .replace(/^(?:>\s*)+/, "")
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/^(?:[-*+]|\d+[.)])\s+/, "")
+    .replace(/^\[[ xX]\]\s+/, "")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/~~([^~]+)~~/g, "$1")
+    .replace(/(^|\s)\*([^*\s][^*]*?)\*(?=\s|$|[.,!?;:，。！？；：])/g, "$1$2")
+    .replace(/\s+/g, " ")
+    .trim();
+  return line;
+}
+
+function extractQuestionSentence(line: string): string | undefined {
+  const parts = line
+    .split(/(?<=[.!?]["'”’)\]}】》）]*)\s+|(?<=[。！？]["'”’)\]}】》）]*)\s*/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  for (let i = parts.length - 1; i >= 0; i--) {
+    if (QUESTION_ENDING.test(parts[i])) return parts[i];
+  }
+  return QUESTION_ENDING.test(line) ? line : undefined;
+}
+
+function extractWaitingPrompt(content: string): string | undefined {
+  const text = (
+    content.endsWith(INTERRUPTED) ? content.slice(0, -INTERRUPTED.length) : content
+  ).trim();
+  if (!text) return undefined;
+  const meaningful: string[] = [];
+  let inFence = false;
+  for (const rawLine of text.split(/\r?\n/)) {
+    if (/^\s*(?:```|~~~)/.test(rawLine)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const cleaned = cleanMarkdownLine(rawLine);
+    if (cleaned) meaningful.push(cleaned);
+  }
+  if (!meaningful.length) return undefined;
+  for (let i = meaningful.length - 1; i >= 0; i--) {
+    const question = extractQuestionSentence(meaningful[i]);
+    if (question) return clipPrompt(question);
+  }
+  return clipPrompt(meaningful[meaningful.length - 1]);
 }
 
 function failedTurnNotice(input: Message, reply: Message): string {
