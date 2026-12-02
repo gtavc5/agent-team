@@ -181,6 +181,7 @@ interface Frame extends Partial<Pick<TracePage, "revision" | "prompt" | "result"
   dialog?: UiDialogRequest;
   requestId?: string | number;
   messageId?: string;
+  steering?: boolean;
   taskId?: string;
   events?: StreamEvent[];
   event?: StreamEvent;
@@ -783,19 +784,58 @@ async function runDeterministicPiScenario() {
         ).toBe(true);
         const queue = async (content: string) => {
           prompt(lead, content);
-          return (
-            await seen(
-              "new_message",
-              (f) => f.message?.content === content && f.message.status === "queued",
-              since,
-            )
-          ).message!.id;
+          const { message } = await seen(
+            "new_message",
+            (f) => f.message?.content === content && f.message.status === "queued",
+            since,
+          );
+          expect(message).toMatchObject({ canPromote: true });
+          return message!.id;
         };
+        const earlier =
+          outcome === "unknown" ? undefined : await queue(`pi-e2e-child:C${outcome}:thirdreply`);
         const pending = await queue(`pi-e2e-child:B${outcome}:reply${outcome}`);
-        if (outcome === "delivered") await queue("pi-e2e-child:Cdelivered:thirdreply");
+        const turnId = session(lead).steerTurnId;
+        if (!turnId) throw new Error("Pi turn did not advertise promotion");
+        expect((await freshPage(lead)).messages).toContainEqual(
+          expect.objectContaining({ id: pending, status: "queued", canPromote: true }),
+        );
+        const ws = workspace(lead);
+        expect(ws.getState().messages?.find((m) => m.id === pending)).not.toHaveProperty(
+          "canPromote",
+        );
+        const promotion = {
+          workspaceId: lead,
+          messageId: pending,
+          expectedTurnId: turnId,
+          requestId: outcome,
+        };
+        wire({ type: "steer_queued", ...promotion });
+        expect(
+          await seen("steer_queued_result", (f) => f.requestId === outcome, since),
+        ).toMatchObject({ ...promotion, ok: true });
+        expect(ws.findMessage(pending)?.steering).toBe(true);
         const interrupt = () => wire({ type: "interrupt", workspaceId: lead });
-        if (outcome === "preclaim") interrupt();
-        else openGate(`A${outcome}`);
+        if (outcome === "preclaim") {
+          interrupt();
+          await waitForFiles(["seen-Cpreclaim"], 8000);
+          const returned = await seen(
+            "message_done",
+            (f) => f.messageId === pending && f.status === "queued" && f.steering === false,
+            since,
+          );
+          expect(returned).toMatchObject({ canPromote: true });
+          expect((await freshPage(lead)).messages?.find((m) => m.id === pending)).toMatchObject({
+            status: "queued",
+            canPromote: true,
+          });
+          wire({ type: "steer_queued", ...promotion, requestId: "stale" });
+          expect(
+            await seen("steer_queued_result", (f) => f.requestId === "stale", since),
+          ).toMatchObject({ ok: false });
+          expect(fs.existsSync(path.join(gates, "seen-Bpreclaim"))).toBe(false);
+          openGate("Cpreclaim");
+        } else openGate(`A${outcome}`);
         await waitForFiles([`seen-B${outcome}`], 8000);
         if (outcome === "unknown") {
           interrupt();
@@ -811,14 +851,15 @@ async function runDeterministicPiScenario() {
           await waitForFiles(["notice-received"], 8000);
           await vi.waitFor(() => expect(session(lead).isRunning).toBe(false));
         } else {
+          if (outcome === "delivered") expect(ws.findMessage(earlier!)?.status).toBe("queued");
           openGate(`B${outcome}`);
           if (outcome === "delivered") {
             await waitForFiles(["seen-Cdelivered"], 8000);
             openGate("Cdelivered");
           }
           await replyDone(`reply${outcome}`, since);
-          if (outcome === "delivered") await replyDone("thirdreply", since);
-          expect(session(lead).usage.turns - before).toBe(outcome === "preclaim" ? 2 : 1);
+          await replyDone("thirdreply", since);
+          expect(session(lead).usage.turns - before).toBe(outcome === "preclaim" ? 3 : 2);
         }
         expect(fs.readFileSync(path.join(gates, `seen-B${outcome}`), "utf8").trim()).toBe(
           `reply${outcome}`,
@@ -1017,9 +1058,16 @@ async function runDeterministicPiScenario() {
     await checkDetachedChildren();
 
     async function checkReportAndSeal() {
-      // Finish and seal the plain project after the real worker's report reached Pi.
-      prompt(worker, "pi-e2e-finish");
+      const tool = (id: string, name: string) =>
+        internal.projects.toolsFor(workspace(id)).tools.find((t) => t.name === name)!.handler;
+      // A Lead follow-up still enters the busy Pi worker at its boundary, without a manual click.
+      const turns = session(worker).usage.turns;
+      prompt(worker, "pi-e2e-child:workerfinish:ready");
+      await waitForFiles(["seen-workerfinish"], 8000);
+      await tool(lead, "message_session")({ session_id: worker, message: "pi-e2e-finish" });
+      openGate("workerfinish");
       await done(worker, "pi-e2e-worker-finished");
+      expect(session(worker).usage.turns).toBe(turns + 1);
       await done(lead, "pi-e2e-lead-acknowledged");
       await seen(
         "project_updated",
@@ -1037,8 +1085,6 @@ async function runDeterministicPiScenario() {
       expect(fs.readFileSync(inbox, "utf8")).not.toContain("pi-e2e-worker-report");
       expect(internal.projects.awaitsUser(workspace(lead))).toBe(false);
       expect(internal.projects.awaitsUser(workspace(worker))).toBe(false);
-      const tool = (id: string, name: string) =>
-        internal.projects.toolsFor(workspace(id)).tools.find((t) => t.name === name)!.handler;
       const staleWrite = tool(lead, "write_note");
       const search = tool(lead, "search_history");
       await vi.waitFor(

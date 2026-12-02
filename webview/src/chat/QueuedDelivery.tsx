@@ -14,10 +14,14 @@ export function QueuedBadge({
   msg,
   hasDraft,
   onCancel,
+  onSteer,
+  steerPending,
 }: {
   msg: Message;
   hasDraft: () => boolean;
   onCancel?: (message: Message) => void;
+  onSteer?: () => void;
+  steerPending?: boolean;
 }) {
   const [confirming, setConfirming] = useState(false);
   const confirmAction = useRef<HTMLButtonElement>(null);
@@ -42,6 +46,8 @@ export function QueuedBadge({
   }, [confirming]);
 
   const cancellable = onCancel && !msg.steering;
+  const canSteer = onSteer && !msg.steering && !confirming;
+  const hasActions = cancellable || canSteer;
   const abort = () => setConfirming(false);
   const request = () => {
     if (!onCancel) return;
@@ -50,15 +56,30 @@ export function QueuedBadge({
   };
   return (
     <span
-      className={`queued-badge${cancellable ? " queued-badge-actions" : ""}${confirming ? " queued-badge-confirm" : ""}`}
-      title={msg.steering ? "Sent into the running turn" : undefined}
+      className={`queued-badge${hasActions ? " queued-badge-actions" : ""}${confirming && cancellable ? " queued-badge-confirm" : ""}`}
+      title={
+        msg.steering
+          ? "Being sent into the current turn. The agent may not have read it yet."
+          : undefined
+      }
+      aria-busy={steerPending && !msg.steering ? true : undefined}
     >
       <span
         className="queued-label"
-        title={confirming ? "Composer already has a draft" : undefined}
+        title={confirming && cancellable ? "Composer already has a draft" : undefined}
       >
-        {confirming ? "!" : "queued"}
+        {msg.steering ? "steering" : confirming && cancellable ? "!" : "queued"}
       </span>
+      {canSteer && (
+        <button
+          className="queued-cancel queued-steer"
+          title="Send into the current turn. The agent may not read it immediately."
+          disabled={steerPending}
+          onClick={onSteer}
+        >
+          Steer
+        </button>
+      )}
       {cancellable && (
         <>
           <button
@@ -68,6 +89,7 @@ export function QueuedBadge({
             aria-label="Cancel queued message and replace composer draft"
             aria-hidden={!confirming}
             tabIndex={confirming ? 0 : -1}
+            disabled={steerPending}
             onClick={() => {
               setConfirming(false);
               onCancel(msg);
@@ -82,6 +104,7 @@ export function QueuedBadge({
             className="queued-cancel"
             title={confirming ? "Keep queued message and composer draft" : "Remove from queue"}
             aria-label={confirming ? "Keep queued message and composer draft" : "Remove from queue"}
+            disabled={steerPending}
             onClick={confirming ? abort : request}
           >
             ✕

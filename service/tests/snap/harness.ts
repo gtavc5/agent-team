@@ -264,7 +264,21 @@ export async function replay(
         await flush();
         attach();
       } else if ("sent" in e) {
-        await player.expect(e.sent as RpcMessage, `entry ${i + 1}`);
+        const sent = e.sent as RpcMessage;
+        if (sent.method === "turn/steer") {
+          // Legacy tapes have a plain send marker; the recorded native write anchors promotion.
+          const { input, expectedTurnId } = sent.params as {
+            input: Array<{ text: string }>;
+            expectedTurnId: string;
+          };
+          const row = ws.messages.find((m) => m.kind === "user" && m.content === input[0].text);
+          expect(row).toMatchObject({ status: "queued" });
+          expect(row?.steering).toBeFalsy();
+          expect(ws.resolveAgent()!.session.steerTurnId).toBe(expectedTurnId);
+          expect(ws.promoteQueuedToCurrentTurn(row!.id, expectedTurnId)).toBe(true);
+          expect(row!.steering).toBe(true);
+        }
+        await player.expect(sent, `entry ${i + 1}`);
       } else if ("frame" in e) {
         player.play(e.frame as RpcMessage);
         await flush();
@@ -432,7 +446,7 @@ async function replayPi(
             break;
           case "check": {
             const checkpoint: PiCheckpoint = {
-              canSteer: session.canSteer,
+              steerTurnId: session.steerTurnId,
               runState: session.runState,
               userStatuses: ws.messages.filter((m) => m.kind === "user").map((m) => m.status),
               prompts: player.sent.filter((m) => m.type === "prompt").map((m) => String(m.message)),

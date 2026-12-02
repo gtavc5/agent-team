@@ -548,8 +548,20 @@ export class Server {
 
   private handleMessage(ws: WebSocket, msg: Record<string, unknown>): void {
     const workspace = this.workspaces.get(msg.workspaceId as string);
+    const steerResult = (error?: string) =>
+      this.sendJson(ws, {
+        type: "steer_queued_result",
+        workspaceId: msg.workspaceId,
+        messageId: msg.messageId,
+        expectedTurnId: msg.expectedTurnId,
+        requestId: msg.requestId,
+        ok: !error,
+        ...(error && { error }),
+      });
     const reject = (message: string, retryable = false) =>
-      this.sendError(ws, message, { retryable, requestId: msg.requestId });
+      msg.type === "steer_queued"
+        ? steerResult(message)
+        : this.sendError(ws, message, { retryable, requestId: msg.requestId });
     if (
       !this.dispatchAllowed &&
       ![
@@ -577,6 +589,7 @@ export class Server {
         "set_reporting",
         "delete_workspace",
         "cancel_queued",
+        "steer_queued",
         "debug_rate_limit",
         "archive_workspace",
         "unarchive_workspace",
@@ -911,6 +924,20 @@ export class Server {
         return this.projectAction(ws, () =>
           this.projects.setReporting(msg.workspaceId as string, msg.reports === true),
         );
+
+      case "steer_queued": {
+        const { messageId, expectedTurnId } = msg;
+        try {
+          const ok =
+            workspace &&
+            typeof messageId === "string" &&
+            typeof expectedTurnId === "string" &&
+            workspace.promoteQueuedToCurrentTurn(messageId, expectedTurnId);
+          return steerResult(ok ? undefined : "This message can no longer steer that turn.");
+        } catch (e) {
+          return steerResult(errorMessage(e));
+        }
+      }
 
       case "cancel_queued": {
         const messageId = msg.messageId as string;

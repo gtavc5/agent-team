@@ -99,13 +99,15 @@ Use TLS and keep authentication enabled when exposing the panel beyond localhost
   - _Objectives_ — the project's board.
 - **Run state per agent** — idle, working, waiting on background work, or
   sleeping until a scheduled wake-up. The context figure is the size of the
-  turn's last request against the model's window, not a running total. A
-  message to a working Codex agent goes into its running turn. Native Pi
-  sessions take the next queued input between model requests, after the current
-  tools finish. Until handoff it stays cancellable; a Stop leaves it queued.
-  If Pi may have taken it but delivery cannot be confirmed, the panel shows
-  **delivery outcome unknown** and never resends it automatically. Pi's shared
-  queue is not cleared. Antigravity ACP keeps panel FIFO delivery.
+  turn's last request against the model's window, not a running total.
+- **Messages sent while busy** wait in order for a later turn. Use ✕ on a
+  queued message to withdraw it, or **Steer**, when available, to send just
+  that message into the current turn. A **steering** message can no longer
+  be withdrawn; the badge does not mean the model has read it. Stop ends the
+  turn, not the queue. If the message was explicitly unread, it returns to
+  its original place. If delivery is uncertain, the panel shows **delivery
+  outcome unknown** and never resends it automatically. Native Pi steers at
+  a tool boundary; Antigravity ACP remains queue-only.
 - **Slash commands** handled by the panel itself: `/effort <level>`,
   `/model <id>`, `/fast [on|off]` (Codex's priority tier), `/context` and
   `/usage`. `/goal` is disabled.
@@ -244,7 +246,7 @@ quota refresh. Add dialogs and confirmations record open, confirm, and cancel.
 Current clients do not record search focus; the server still accepts the legacy
 `sidebar.search` action. Chat actions include quote picks, composer send attempts
 (with same- or cross-session quote scope when known), Jump to latest, file previews,
-and stop requests. A trace toggle and an explicit detail request are distinct actions;
+and requests to stop, withdraw or steer a message. A trace toggle and an explicit detail request are distinct actions;
 automatic synchronization and trace refreshes are excluded. Request events do not
 imply successful reads, delivery, or stops.
 

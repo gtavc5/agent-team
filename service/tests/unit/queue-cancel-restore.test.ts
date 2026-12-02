@@ -182,6 +182,7 @@ describe("queued message draft restoration data", () => {
 });
 
 class BoundarySession extends FakeSession {
+  steerTurnId: string | null = null;
   nextBoundarySteer?: () => BoundarySteer | undefined;
   setBoundarySteerSource(source: () => BoundarySteer | undefined) {
     this.nextBoundarySteer = source;
@@ -203,6 +204,8 @@ async function boundaryQueue() {
   onTestFinished(() => ws.dispose());
   const session = ws.agents.get(agent.id)!.session as BoundarySession;
   session.isRunning = true;
+  session.steerTurnId = "turn-1";
+  session.emit("steer_turn_changed");
   const receipts: string[] = [];
   for (const text of ["first queued", "second queued"])
     await ws.sendMessage(text, undefined, undefined, undefined, () => receipts.push(text));
@@ -212,11 +215,17 @@ async function boundaryQueue() {
       snapshot.messages!.filter((m) => m.status === "queued").map((m) => m.content),
     ),
   ).toEqual([["first queued"], ["first queued", "second queued"]]);
-  const steer = session.nextBoundarySteer?.();
-  expect(steer?.envelope).toMatchObject({ text: "first queued", trigger: "user" });
-  const row = ws.findMessage(steer!.envelope.inputId)!;
-  expect(row.status).toBe("queued");
-  return { ws, agent, registry, session, host, steer: steer!, row, saved, onMessageDone };
+  const [first, row] = ws.messages.filter((m) => m.kind === "user");
+  expect(session.nextBoundarySteer?.()).toBeUndefined();
+  expect([first.steering, row.steering]).toEqual([undefined, undefined]);
+  const promote = () => {
+    expect(ws.promoteQueuedToCurrentTurn(row.id, "turn-1")).toBe(true);
+    expect(row).toMatchObject({ status: "queued", steering: true });
+    const steer = session.nextBoundarySteer?.();
+    expect(steer?.envelope).toMatchObject({ inputId: row.id, text: row.content, trigger: "user" });
+    return steer!;
+  };
+  return { ws, agent, registry, session, host, promote, first, row, saved, onMessageDone };
 }
 
 function endBoundaryTurn(ws: Workspace, agentId: string, session: FakeSession) {
@@ -225,32 +234,50 @@ function endBoundaryTurn(ws: Workspace, agentId: string, session: FakeSession) {
 }
 
 describe("WorkspaceDispatcher boundary steers", () => {
-  it("does not claim a candidate cancelled before the write", async () => {
-    const { ws, session, agent, steer, row } = await boundaryQueue();
-    expect(ws.cancelQueued(row.id)).toBe(true);
-    expect(steer.claim()).toBe(false);
+  it("rejects a stale promotion on the next turn and a cancelled row on the current turn", async () => {
+    const { ws, session, agent, row, first } = await boundaryQueue();
+    session.steerTurnId = "turn-2";
+    session.emit("steer_turn_changed");
+    expect(ws.getInfo().agents[0].steerTurnId).toBe("turn-2");
+    expect(ws.getState().agents[0]).not.toHaveProperty("steerTurnId");
+    expect(ws.promoteQueuedToCurrentTurn(row.id, "turn-1")).toBe(false);
+    expect(ws.cancelQueued(first.id)).toBe(true);
+    expect(ws.promoteQueuedToCurrentTurn(first.id, "turn-2")).toBe(false);
+    expect(session.nextBoundarySteer?.()).toBeUndefined();
     endBoundaryTurn(ws, agent.id, session);
     expect(session.sent).toEqual(["second queued"]);
   });
 
-  it("restores FIFO after a durable claim expires before the write", async () => {
-    const { ws, session, agent, steer, row, saved } = await boundaryQueue();
-    expect(steer.claim()).toBe(true);
-    expect(saved.at(-1)?.messages?.find((m) => m.id === row.id)?.status).toBe("dispatching");
+  it("releases an unwritten promotion and ignores its late denial after normal dispatch starts", async () => {
+    const { ws, session, agent, first, row, promote } = await boundaryQueue();
+    const steer = promote();
     expect(ws.cancelQueued(row.id)).toBe(false);
-    // Pi confirms rejection when its boundary closes after the claim but before writing.
     steer.finish("rejected");
-    expect(row.status).toBe("queued");
-    expect(session.sent).toEqual([]);
+    expect(toWireMessage(row)).toMatchObject({ status: "queued", canPromote: true });
+    expect(ws.cancelQueued(first.id)).toBe(true);
+    endBoundaryTurn(ws, agent.id, session);
+    steer.finish("rejected");
+    await vi.waitFor(() => expect(row.status).toBe("done"));
+    expect(session.sent).toEqual([row.content]);
+  });
+
+  it("reads only the explicitly promoted row and leaves the earlier row queued", async () => {
+    const { ws, session, agent, first, row, promote } = await boundaryQueue();
+    const steer = promote();
+    expect(steer.claim()).toBe(true);
+    expect(ws.cancelQueued(row.id)).toBe(false);
+    steer.finish("read");
+    expect(row.status).toBe("done");
+    expect(first.status).toBe("queued");
+    expect(session.nextBoundarySteer?.()).toBeUndefined();
     endBoundaryTurn(ws, agent.id, session);
     expect(session.sent).toEqual(["first queued"]);
-    await vi.waitFor(() => expect(row.status).toBe("done"));
-    endBoundaryTurn(ws, agent.id, session);
-    expect(session.sent).toEqual(["first queued", "second queued"]);
   });
 
   it("restores a rejected boundary claim in FIFO order exactly once after an immediate crash", async () => {
-    const { ws, registry, agent, host, steer, row, saved, onMessageDone } = await boundaryQueue();
+    const { ws, registry, agent, host, promote, first, row, saved, onMessageDone } =
+      await boundaryQueue();
+    const steer = promote();
     expect(steer.claim()).toBe(true);
     expect(saved.at(-1)?.messages?.find((m) => m.id === row.id)).toMatchObject({
       status: "dispatching",
@@ -262,10 +289,15 @@ describe("WorkspaceDispatcher boundary steers", () => {
       atBroadcast = saved.at(-1);
     });
     steer.finish("rejected");
+    expect(atBroadcast?.messages?.filter((m) => m.kind === "user").map((m) => m.id)).toEqual([
+      first.id,
+      row.id,
+    ]);
     expect(atBroadcast?.messages?.find((m) => m.id === row.id)).toMatchObject({
       status: "queued",
       queuedFor: agent.id,
     });
+    expect(row.steering).toBeFalsy();
     await ws.dispose();
 
     const restored = Workspace.fromState(atBroadcast!, registry);
@@ -275,7 +307,7 @@ describe("WorkspaceDispatcher boundary steers", () => {
     restored.settlePlainDispatchingOnRestore();
     restored.dequeueNext(agent.id);
     expect(session.sent).toEqual(["first queued"]);
-    await vi.waitFor(() => expect(restored.findMessage(row.id)?.status).toBe("done"));
+    await vi.waitFor(() => expect(restored.findMessage(first.id)?.status).toBe("done"));
     endBoundaryTurn(restored, agent.id, session);
     await vi.waitFor(() =>
       expect(restored.messages.filter((m) => m.kind === "user").map((m) => m.status)).toEqual([
@@ -288,8 +320,9 @@ describe("WorkspaceDispatcher boundary steers", () => {
   });
 
   it("never replays a written steer without a receipt, live or after restore", async () => {
-    const { ws, registry, session, agent, host, steer, row, saved, onMessageDone } =
+    const { ws, registry, session, agent, host, promote, row, saved, onMessageDone } =
       await boundaryQueue();
+    const steer = promote();
     expect(steer.claim()).toBe(true);
     const claimed = saved.at(-1)!;
     expect(claimed.messages?.find((m) => m.id === row.id)?.status).toBe("dispatching");
@@ -308,13 +341,13 @@ describe("WorkspaceDispatcher boundary steers", () => {
       },
     );
     endBoundaryTurn(ws, agent.id, session);
-    expect(session.sent).toEqual(["second queued"]);
+    expect(session.sent).toEqual(["first queued"]);
 
     const restored = Workspace.fromState(claimed, registry);
     onTestFinished(() => restored.dispose());
     restored.settlePlainDispatchingOnRestore();
     expect(restored.findMessage(row.id)?.status).toBe("outcome_unknown");
     restored.dequeueNext(agent.id);
-    expect(host.lastSession!.sent).toEqual(["second queued"]);
+    expect(host.lastSession!.sent).toEqual(["first queued"]);
   });
 });

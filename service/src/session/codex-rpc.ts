@@ -142,7 +142,12 @@ export class AppServerClient {
   private nextId = 0;
   private pending = new Map<
     number,
-    { method: string; resolve(v: unknown): void; reject(e: Error): void }
+    {
+      method: string;
+      resolve(v: unknown): void;
+      reject(e: Error): void;
+      onResponse?: (response: RpcMessage) => void;
+    }
   >();
   closed: string | null = null;
 
@@ -174,6 +179,8 @@ export class AppServerClient {
         const p = this.pending.get(msg.id);
         if (!p) return;
         this.pending.delete(msg.id);
+        // The caller may need to record explicit denial before a later notification.
+        p.onResponse?.(msg);
         if (msg.error) p.reject(new RpcRequestError(p.method, msg.error));
         else p.resolve(msg.result);
       }
@@ -186,12 +193,21 @@ export class AppServerClient {
     });
   }
 
-  request<T>(method: string, params: unknown): Promise<T> {
+  request<T>(
+    method: string,
+    params: unknown,
+    onResponse?: (response: RpcMessage) => void,
+  ): Promise<T> {
     if (this.closed) return Promise.reject(new Error(this.closed));
     const id = ++this.nextId;
     return new Promise<T>((resolve, reject) => {
-      this.pending.set(id, { method, resolve, reject });
-      this.transport.write({ id, method, params });
+      this.pending.set(id, { method, resolve, reject, onResponse });
+      try {
+        this.transport.write({ id, method, params });
+      } catch (error) {
+        this.pending.delete(id);
+        throw error;
+      }
     });
   }
 

@@ -204,6 +204,8 @@ export function App() {
     requestSubagentTrace,
     cancelSubagent,
     cancelQueued,
+    steerQueued,
+    isSteerPending,
     startReplayDemo,
     lastError,
     showError,
@@ -1234,7 +1236,8 @@ export function App() {
                                       msg={msg}
                                       agents={
                                         msg.status === "streaming" ||
-                                        msg.pendingDelivery === "starting"
+                                        msg.pendingDelivery === "starting" ||
+                                        (msg.status === "queued" && msg.canPromote === true)
                                           ? activeWs.agents
                                           : settledAgents
                                       }
@@ -1259,6 +1262,15 @@ export function App() {
                                       }
                                       onCancelSubagent={onCancelSubagent}
                                       onCancelQueued={onCancelQueued}
+                                      onSteerQueued={
+                                        msg.status === "queued" && connected && snapshotReady
+                                          ? steerQueued
+                                          : undefined
+                                      }
+                                      steerPending={
+                                        msg.status === "queued" &&
+                                        isSteerPending(activeWs.id, msg.id)
+                                      }
                                       composerHasDraft={composerHasDraft}
                                       onLoadDetails={onLoadDetails}
                                       onOpenWorkspace={openWorkspace}
@@ -1505,7 +1517,7 @@ export function App() {
                       aria-label={primaryLabel}
                       title={
                         targetBusy
-                          ? `${targetAgent.name} is busy — message will run next`
+                          ? `Queue message for ${targetAgent.name}`
                           : targetAgent && activeWs.agents.length > 1
                             ? `Send to ${targetAgent.name}`
                             : "Send"

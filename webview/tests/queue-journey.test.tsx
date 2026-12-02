@@ -164,7 +164,7 @@ it("sends, streams, cancels, switches sessions, resyncs and stops through the Hu
           await send(prompt(1));
           await send(prompt(2));
           expect(row(prompt(2)).classList.contains("message-queued")).toBe(true);
-          expect(row(prompt(2)).querySelector(".queued-badge")?.textContent).toMatch(/^queued\b/);
+          expect(row(prompt(2)).querySelector(".queued-label")?.textContent).toBe("queued");
           fireEvent.click(remove(prompt(2)));
           await expect.poll(() => messages().queryByText(prompt(2)), { interval: 10 }).toBeNull();
           expect(remove(prompt(1))).toBeTruthy();

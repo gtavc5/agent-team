@@ -295,8 +295,9 @@ export interface Message {
   // The delivery status already revealed by the workspace.
   pendingDelivery?: "starting" | "sending";
   replyTo?: string;
-  // Handed to the agent's running turn (Codex steer): no taking it back.
+  // Being sent into the running turn; not yet proof the agent read it.
   steering?: boolean;
+  canPromote?: boolean;
   // Sent by another session, not the user: the project's lead, one of its
   // sessions, or another project's lead (peer, named by its project).
   from?: MessageOrigin;
@@ -324,6 +325,7 @@ export interface AgentInfo {
   color: string;
   isDefault: boolean;
   canSwitchBackend?: boolean;
+  steerTurnId?: string | null;
   busy?: boolean;
   networkWaiting?: boolean;
   retryPending?: boolean;
@@ -489,6 +491,15 @@ type CancelQueuedWaiter = {
   finish: (outcome: CancelQueuedOutcome) => void;
 };
 
+type PendingSteer = {
+  expectedTurnId: string;
+  requestId: string;
+  finish: (error?: string) => void;
+};
+
+const steerKey = (workspaceId: string, messageId: string) => `${workspaceId}/${messageId}`;
+const unknownSteer = "Could not confirm steering. Check the message status before trying again.";
+
 function wsTelemetryAction(data: { type: string; force?: unknown }): TelemetryAction | undefined {
   switch (data.type) {
     case "interrupt":
@@ -497,6 +508,8 @@ function wsTelemetryAction(data: { type: string; force?: unknown }): TelemetryAc
       return "chat.stop";
     case "cancel_queued":
       return "chat.cancel_queued";
+    case "steer_queued":
+      return "chat.steer_queued";
     case "cancel_wakeup":
       return "chat.cancel_wakeup";
     case "load_message_details":
@@ -595,6 +608,12 @@ export function useServer() {
   const sendReceiptRef = useRef(false);
   const nextSendRef = useRef(0);
   const nextCancelRef = useRef(0);
+  const nextSteerRef = useRef(0);
+  const steerWaitersRef = useRef(new Map<string, PendingSteer>());
+  const [pendingSteers, setPendingSteers] = useState<ReadonlySet<string>>(() => new Set());
+  const failPendingSteers = useCallback((error?: string) => {
+    for (const waiter of steerWaitersRef.current.values()) waiter.finish(error);
+  }, []);
   const sendWaitersRef = useRef(new Map<string, (outcome: SendOutcome) => void>());
   const cancelWaitersRef = useRef(new Map<string, CancelQueuedWaiter>());
   const failPendingSends = useCallback(() => {
@@ -975,6 +994,7 @@ export function useServer() {
                   ...a,
                   ...agent,
                   context: agent.context,
+                  steerTurnId: agent.steerTurnId,
                   lastStreamAt: agent.lastStreamAt,
                   retryLabel: agent.retryLabel,
                 }
@@ -1051,6 +1071,7 @@ export function useServer() {
                     content,
                     ...("queuedFor" in msg && {
                       queuedFor: (msg.queuedFor as string | null) ?? undefined,
+                      canPromote: msg.canPromote === true || undefined,
                     }),
                     ...("steering" in msg && { steering: msg.steering === true || undefined }),
                     ...("quote" in msg && {
@@ -1172,6 +1193,24 @@ export function useServer() {
           break;
         }
 
+        case "steer_queued_result": {
+          const waiter = steerWaitersRef.current.get(
+            steerKey(workspaceId, msg.messageId as string),
+          );
+          if (
+            !waiter ||
+            waiter.requestId !== msg.requestId ||
+            waiter.expectedTurnId !== msg.expectedTurnId
+          )
+            break;
+          if (msg.ok === true) waiter.finish();
+          else if (msg.ok === false)
+            waiter.finish(
+              typeof msg.error === "string" ? msg.error : "Could not steer the queued message.",
+            );
+          break;
+        }
+
         case "search_results":
           setSearchResults({ query: msg.query as string, hits: msg.hits as SearchHit[] });
           break;
@@ -1210,6 +1249,9 @@ export function useServer() {
           if (typeof msg.requestId === "string") {
             sendWaitersRef.current.get(msg.requestId)?.("rejected");
             cancelWaitersRef.current.get(msg.requestId)?.finish({ kind: "refused" });
+            for (const waiter of steerWaitersRef.current.values()) {
+              if (waiter.requestId === msg.requestId) waiter.finish();
+            }
           }
           console.error("[server]", msg.message);
           setLastError(String(msg.message));
@@ -1255,6 +1297,7 @@ export function useServer() {
     const ws = new WebSocket(resolveWsUrl());
     failPendingSends();
     failPendingCancels();
+    failPendingSteers(unknownSteer);
     wsRef.current = ws;
     ws.onopen = () => {
       setConnected(true);
@@ -1268,6 +1311,7 @@ export function useServer() {
       configureTelemetry(false);
       failPendingSends();
       failPendingCancels();
+      failPendingSteers(unknownSteer);
       setConnected(false);
       setRecheckingCodexAuth(false);
       wsRef.current = null;
@@ -1281,7 +1325,14 @@ export function useServer() {
       handleServerMessage(JSON.parse(e.data as string) as Record<string, unknown>);
     };
     return ws;
-  }, [failPendingSends, failPendingCancels, handleServerMessage, refreshQuota, settleProbe]);
+  }, [
+    failPendingSends,
+    failPendingCancels,
+    failPendingSteers,
+    handleServerMessage,
+    refreshQuota,
+    settleProbe,
+  ]);
 
   // Gives `ws` PROBE_TIMEOUT_MS to show it is alive: any frame, or for an
   // attempt still connecting, opening. Otherwise it is replaced by a new
@@ -1354,12 +1405,13 @@ export function useServer() {
       configureTelemetry(false);
       clearTimeout(reconnectRef.current);
       clearTimeout(probeRef.current);
+      failPendingSteers();
       // Detached first, or its onclose would schedule a reconnect.
       const ws = wsRef.current;
       wsRef.current = null;
       ws?.close();
     };
-  }, [connect, useMock, useReplay, handleServerMessage, setWorkspaces]);
+  }, [connect, useMock, useReplay, failPendingSteers, handleServerMessage, setWorkspaces]);
 
   useEffect(() => {
     if (useMock || useReplay) return;
@@ -1438,6 +1490,26 @@ export function useServer() {
             waiter.finish({ kind: "unknown", removed: false });
           }
         });
+      },
+      steerQueued: (workspaceId: string, messageId: string, expectedTurnId: string) => {
+        const key = steerKey(workspaceId, messageId);
+        const waiters = steerWaitersRef.current;
+        if (waiters.has(key)) return;
+        const requestId = `steer:${++nextSteerRef.current}`;
+        const finish = (error?: string) => {
+          clearTimeout(timer);
+          waiters.delete(key);
+          setPendingSteers(new Set(waiters.keys()));
+          if (error) setLastError(error);
+        };
+        const timer = setTimeout(() => finish(unknownSteer), 10_000);
+        waiters.set(key, { requestId, expectedTurnId, finish });
+        setPendingSteers(new Set(waiters.keys()));
+        if (
+          !send({ type: "steer_queued", workspaceId, messageId, expectedTurnId, requestId }, true)
+        ) {
+          finish("Not connected. The steer request was not sent.");
+        }
       },
       loadMessageDetails: (workspaceId: string, messageId: string) =>
         send({ type: "load_message_details", workspaceId, messageId }, true),
@@ -1520,6 +1592,8 @@ export function useServer() {
     archiveAfterDays,
     lastError,
     showError: setLastError,
+    isSteerPending: (workspaceId: string, messageId: string) =>
+      pendingSteers.has(steerKey(workspaceId, messageId)),
     clearError: useCallback(() => setLastError(null), []),
     loadMessages: useCallback(
       (wsId: string, before?: number, pageSize?: number) => {

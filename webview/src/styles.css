@@ -3662,8 +3662,7 @@ button.forward-ref:active {
   color: var(--warning);
   line-height: 15px;
 }
-/* Only the confirmation action opens a slot. The label keeps the width of
-   "queued" so the guard adds exactly that slot, never a second text reflow. */
+/* Keep the label the same width during draft confirmation. */
 .queued-badge-actions {
   display: inline-flex;
   flex: none;
@@ -3700,6 +3699,10 @@ button.forward-ref:active {
   position: absolute;
   inset: -5px -2px;
 }
+.queued-cancel.queued-steer {
+  width: auto;
+  padding-inline: 4px;
+}
 .queued-cancel:focus-visible {
   outline: 1px solid var(--focus-ring);
   outline-offset: -1px;
@@ -3728,8 +3731,15 @@ button.forward-ref:active {
 .queued-badge-confirm .queued-confirm-glyph {
   opacity: 1;
 }
-.queued-cancel:hover {
+.queued-cancel:not(.queued-steer):hover:not(:disabled) {
   color: var(--error);
+}
+.queued-steer:hover:not(:disabled) {
+  text-decoration: underline;
+}
+.queued-cancel:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 /* ---- Dialogs ------------------------------------------------------------ */

@@ -1,4 +1,5 @@
 import type { Message } from "./workspace";
+import { canPromoteQueued } from "./dispatcher";
 import { definedFields, type StreamEvent } from "../session/types";
 import { panelActionOf } from "../../../shared/panel-actions";
 
@@ -137,16 +138,17 @@ export function summarizeEvent(e: StreamEvent): StreamEvent {
 export function toWireMessage(m: Message): Message {
   const hasSubagent = m.events?.some((e) => e.subagent) ?? false;
   if (!hasSubagent && m.queuedEnvelope === undefined && m.dispatchAttempt === undefined) return m;
-  const copy = { ...m, ...(hasSubagent && { events: m.events?.map(toWireEvent) }) };
-  delete copy.queuedEnvelope;
-  delete copy.dispatchAttempt;
-  return copy;
+  return { ...wireFields(m), ...(hasSubagent && { events: m.events?.map(toWireEvent) }) };
+}
+
+function wireFields(m: Message): Message {
+  const { queuedEnvelope: _queued, dispatchAttempt: _attempt, ...wire } = m;
+  return canPromoteQueued(m) ? { ...wire, canPromote: true } : wire;
 }
 
 export function summarizeMessage(m: Message): Message {
   if (!m.events?.length) return toWireMessage(m);
-  const { queuedEnvelope: _queued, dispatchAttempt: _attempt, ...wire } = m;
-  return { ...wire, events: m.events.map(summarizeEvent), detail: "summary" };
+  return { ...wireFields(m), events: m.events.map(summarizeEvent), detail: "summary" };
 }
 
 export function summarizeMessages(messages: Message[]): Message[] {

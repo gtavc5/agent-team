@@ -284,11 +284,16 @@ describe("ProjectManager", () => {
       await setupTaskWorkerProject(moduleTask);
 
     // The lead is busy: the report waits in its queue.
-    session(lead).isRunning = true;
+    const leadSession = session(lead);
+    leadSession.isRunning = true;
+    const steer = vi.fn(() => Promise.resolve(true));
+    Object.assign(leadSession, { steer, steerTurnId: "lead-turn" });
     await call(worker, "finish_task", { summary: "done on branch modules" });
     await tick();
-    expect(session(lead).sent).toEqual([]);
+    expect(leadSession.sent).toEqual([]);
     const report = lead.messages.find((m) => m.from?.role === "worker")!;
+    expect(lead.promoteQueuedToCurrentTurn(report.id, "lead-turn")).toBe(false);
+    expect(steer).not.toHaveBeenCalled();
     expect(report).toMatchObject({
       status: "queued",
       content: "Finished:\n\ndone on branch modules",
@@ -477,10 +482,19 @@ describe("message_session and read_session", () => {
     const { worker, session, registry, base, sendFollowUp } = await workerOnFirstTask();
     const agentId = worker.resolveAgent()!.info.id;
     const s = session(worker);
-    Object.assign(s, { steer: () => Promise.resolve(true) });
-    await sendFollowUp();
+    const steer = vi.fn(() => Promise.resolve(true));
+    Object.assign(s, { steer, steerTurnId: "worker-turn" });
+    expect(await sendFollowUp()).toBe(
+      'Sent to "w" (it is working: the message goes into its running turn).',
+    );
     await vi.advanceTimersByTimeAsync(0);
     const followUp = worker.messages.find((m) => m.content === "tests too")!;
+    expect(steer).toHaveBeenCalledExactlyOnceWith(
+      "[From the project lead]\n\ntests too",
+      followUp.id,
+      "lead",
+      undefined,
+    );
     expect(followUp).toMatchObject({ status: "queued", steering: true });
     saveWorkspace(base, worker.getState(), "all");
     saveIndex(base, [worker.id]);

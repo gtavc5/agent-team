@@ -379,11 +379,11 @@ describe("MessageItem delivery state", () => {
     preserved();
   });
 
-  it("offers no cancel for a message handed to the running turn", () => {
+  it("shows read-only steering before the agent has read a queued message", () => {
     const { container, queryByTitle } = render(
       viewMessage({ ...queuedMsg, steering: true }, { onCancelQueued: vi.fn() }),
     );
-    expect(container.querySelector(".queued-badge")!.textContent).toBe("queued");
+    expect(container.querySelector(".queued-badge")!.textContent).toBe("steering");
     expect(queryByTitle("Remove from queue")).toBeNull();
   });
 });

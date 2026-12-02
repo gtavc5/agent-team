@@ -1,4 +1,4 @@
-import { fireEvent, within } from "@testing-library/react";
+import { act, fireEvent, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Message, Workspace } from "../src/state/useServer";
 import * as telemetry from "../src/telemetry";
@@ -6,7 +6,14 @@ import { type FakeSocket, initFrame, messagePage } from "./fakeSocket";
 import { flushEffects } from "./helpers/appTestKit";
 import { resetProjectApp, setupProjectApp } from "./helpers/projectApp";
 import { agent, message, messageDoneFrame, workspace } from "./helpers/fixtures";
-import { advanceTime, mountServerHook, mountStateApp, receive } from "./helpers/stateTestKit";
+import {
+  advanceTime,
+  latestSocket,
+  mountServerHook,
+  mountStateApp,
+  openSocket,
+  receive,
+} from "./helpers/stateTestKit";
 
 const alpha = agent("a1", { name: "Alpha", avatar: "A" });
 const session = workspace("w1", { name: "Queue restore", agents: [alpha] });
@@ -53,7 +60,9 @@ const pickQuote = (msg: Message) =>
 const dismissQuote = () => fireEvent.click(document.querySelector(".quote-bar-close")!);
 const quotePreview = () => document.querySelector(".quote-bar-preview")?.textContent;
 const removeButton = () =>
-  document.querySelector<HTMLButtonElement>(".queued-cancel:not(.queued-confirm-action)")!;
+  screen.queryByRole<HTMLButtonElement>("button", {
+    name: /^(Remove from queue|Keep queued message)/,
+  })!;
 const expectCancels = (sock: FakeSocket, count: number) =>
   expect(sock.frames("cancel_queued")).toHaveLength(count);
 const lastSend = (sock: FakeSocket) => sock.frames("send_message").at(-1)!;
@@ -116,6 +125,103 @@ const waitForCancelTimeout = () => flushEffects(() => vi.advanceTimersByTime(10_
 
 beforeEach(setupProjectApp);
 afterEach(resetProjectApp);
+
+it("steers only with live queue eligibility and the target turn, without changing the draft", () => {
+  const { sock } = boot([queued]);
+  using record = vi.spyOn(telemetry, "recordTelemetry");
+  const steer = () => screen.queryByRole<HTMLButtonElement>("button", { name: "Steer" });
+  const runtime = (steerTurnId: string | null) => ({
+    type: "agent_updated",
+    workspaceId: session.id,
+    agent: { ...alpha, steerTurnId },
+  });
+  const patch = (fields: Parameters<typeof queuedUpdate>[0]) =>
+    queuedUpdate({ status: "queued", queuedFor: alpha.id, ...fields });
+  receive(sock, runtime("turn-1"));
+  expect(steer()).toBeNull();
+  receive(sock, patch({ canPromote: true }));
+  typeDraft();
+  remove();
+  expect(steer()).toBeNull();
+  fireEvent.keyDown(document, { key: "Escape" });
+  const attempt = () => {
+    fireEvent.click(steer()!);
+    expect(steer()?.disabled).toBe(true);
+    expect(removeButton().disabled).toBe(true);
+    fireEvent.click(steer()!);
+    return sock.frames("steer_queued").at(-1)!;
+  };
+  const request = attempt();
+  expect(sock.frames("steer_queued")).toHaveLength(1);
+  expect(request).toEqual({
+    requestId: expect.any(String) as string,
+    type: "steer_queued",
+    workspaceId: session.id,
+    messageId: queued.id,
+    expectedTurnId: "turn-1",
+  });
+  const rejection = {
+    ...request,
+    type: "steer_queued_result",
+    ok: false,
+    error: "Turn already ended",
+  };
+  receive(sock, { ...rejection, expectedTurnId: "wrong" });
+  expect(steer()?.disabled).toBe(true);
+  receive(sock, rejection);
+  expect(steer()?.disabled).toBe(false);
+  expect(document.querySelector(".error-toast")?.textContent).toContain("Turn already ended");
+  expectDraft("current draft");
+  expect(record.mock.calls.flat()).toEqual(["chat.steer_queued"]);
+
+  receive(sock, runtime(null));
+  expect(steer()).toBeNull();
+  receive(sock, runtime("turn-2"));
+  const accepted = attempt();
+  expect(accepted.expectedTurnId).toBe("turn-2");
+  receive(sock, { ...accepted, type: "steer_queued_result", ok: true });
+  expect(document.querySelector(".queued-label")?.textContent).toBe("queued");
+  const dispatching = {
+    ...queued,
+    status: "dispatching",
+    steering: true,
+    pendingDelivery: "sending",
+  } as const;
+  receive(sock, patch(dispatching));
+  const steering = () => document.querySelector(".queued-badge")?.textContent;
+  expect(steering()).toBe("steering");
+  expect(removeButton()).toBeNull();
+  expect(steer()).toBeNull();
+  expect(screen.queryByText("Sending…")).toBeNull();
+
+  act(() => sock.drop());
+  const reconnect = (room: Workspace, row: Message) => {
+    advanceTime(2_000);
+    const socket = latestSocket();
+    act(() => openSocket(socket, initFrame([room])));
+    receive(socket, messagePage(room.id, [row]));
+    return socket;
+  };
+  const replacement = reconnect(session, dispatching);
+  expect(steering()).toBe("steering");
+  expect(replacement.frames("steer_queued")).toEqual([]);
+  receive(replacement, runtime("turn-3"), patch({ steering: false }));
+  expect(steer()).toBeNull();
+  expect(steering()).toContain("queued");
+  receive(replacement, patch({ canPromote: true }));
+  fireEvent.click(steer()!);
+  act(() => replacement.drop());
+  expect(steer()).toBeNull();
+  expect(document.querySelector(".error-toast")?.textContent).toContain(
+    "Could not confirm steering",
+  );
+  const reconnected = reconnect(
+    { ...session, agents: [runtime("turn-4").agent] },
+    { ...queued, canPromote: true },
+  );
+  expect(steer()?.disabled).toBe(false);
+  expect(reconnected.frames("steer_queued")).toEqual([]);
+});
 
 describe("picked quote", () => {
   it.each(["accepted", "not_sent", "rejected"])(

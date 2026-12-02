@@ -16,6 +16,7 @@ type PromptOptions = {
   images?: PiRpcImage[];
   onBeforeWrite?: () => void;
   onStarted?: () => void;
+  onResponse?: (data: unknown, rejected: boolean) => void;
 };
 
 export type PiTransport = {
@@ -42,7 +43,11 @@ type Success = Extract<RpcResponse, { success: true }>;
 export type Command = Success["command"];
 export type Payload<C extends Command> =
   Extract<Success, { command: C }> extends { data: infer T } ? T : void;
-type Pending = { command: string; finish: (error?: Error, data?: unknown) => void };
+type Pending = {
+  command: string;
+  finish: (error?: Error, data?: unknown) => void;
+  onResponse?: PromptOptions["onResponse"];
+};
 
 const asError = (error: unknown) => (error instanceof Error ? error : new Error(String(error)));
 
@@ -143,7 +148,7 @@ export class PiRpcClient extends EventEmitter {
         if ((data as Fields | undefined)?.disposition === "started") options.onStarted?.();
         resolve(data as Payload<C>);
       };
-      this.pending.set(id, { command, finish });
+      this.pending.set(id, { command, finish, onResponse: options.onResponse });
       void this.write({ id, type: command, ...fields }, () => {
         if (!this.pending.has(id)) throw new Error("Pi request expired before write");
         options.onBeforeWrite?.();
@@ -176,8 +181,12 @@ export class PiRpcClient extends EventEmitter {
     const rejected = success === false && typeof error === "string";
     if (command !== pending.command || (success !== true && !rejected))
       pending.finish(new Error(`Malformed Pi ${pending.command} response`));
-    else if (success === true) pending.finish(undefined, data);
-    else pending.finish(new PiRpcResponseError(String(error)));
+    else {
+      // Apply native receipts before processing any later agent_settled frame.
+      pending.onResponse?.(data, rejected);
+      if (success === true) pending.finish(undefined, data);
+      else pending.finish(new PiRpcResponseError(String(error)));
+    }
   }
 
   private fail(error: Error): void {

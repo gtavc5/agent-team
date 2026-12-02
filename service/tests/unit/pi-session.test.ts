@@ -186,8 +186,8 @@ describe("Pi deployment retirement", { tags: ["fast"] }, () => {
 });
 
 describe("Pi boundary steering", () => {
-  async function setup() {
-    const h = harness();
+  async function setup(override?: PiHarnessOverrides) {
+    const h = harness(override);
     const claim = vi.fn(() => true);
     const finish = vi.fn();
     h.session.setBoundarySteerSource(() => ({
@@ -219,6 +219,100 @@ describe("Pi boundary steering", () => {
     await h.boundary(() => open);
     expect(h.finish.mock.calls).toEqual([["rejected"]]);
     expect(requests(h.client.wire, "steer")).toHaveLength(0);
+  });
+
+  it("releases the steer cycle during compaction and replaces it after a retry", async () => {
+    const h = await setup();
+    const changed = vi.fn();
+    h.session.on("steer_turn_changed", changed);
+    const before = h.session.steerTurnId;
+    expect(before).toEqual(expect.any(String));
+    h.client.event(piFrame("agent_end"));
+    expect(h.session.steerTurnId).toBeNull();
+    h.client.event(piFrame("compaction_start"));
+    await h.boundary();
+    expect(h.claim).not.toHaveBeenCalled();
+    h.client.event(piFrame("compaction_end"));
+    expect(h.session.steerTurnId).toBeNull();
+    h.client.event(piFrame("agent_start"));
+    const retry = h.session.steerTurnId;
+    expect(retry).toEqual(expect.any(String));
+    expect(retry).not.toBe(before);
+    h.client.event(piFrame("agent_end"));
+    h.client.event(piFrame("agent_settled"));
+    expect(changed.mock.calls).toEqual([[null], [retry], [null]]);
+  });
+
+  it("withholds the steer cycle during an in-run compaction", async () => {
+    const h = await setup();
+    const changed = vi.fn();
+    h.session.on("steer_turn_changed", changed);
+    const cycle = h.session.steerTurnId;
+    expect(cycle).toEqual(expect.any(String));
+    h.client.event(piFrame("compaction_start"));
+    expect(h.session.steerTurnId).toBeNull();
+    await h.boundary();
+    expect(h.claim).not.toHaveBeenCalled();
+    h.client.event(piFrame("compaction_end"));
+    expect(h.session.steerTurnId).toBe(cycle);
+    expect(changed.mock.calls).toEqual([[null], [cycle]]);
+  });
+
+  it("never exposes a steer cycle while an active Pi provider is ACP", async () => {
+    const model = { provider: "antigravity-acp", id: "test" };
+    const h = await setup({
+      startupModel: model,
+      models: [model],
+      options: { env: { AGY_ACP_BIN: process.execPath } },
+    });
+    expect(h.session.isRunning).toBe(true);
+    expect(h.session.steerTurnId).toBeNull();
+    await h.boundary();
+    expect(h.claim).not.toHaveBeenCalled();
+    expect(requests(h.client.wire, "steer")).toHaveLength(0);
+  });
+
+  it("invalidates the cycle on Stop before agent_settled", async () => {
+    const h = await setup();
+    const changed = vi.fn();
+    h.session.on("steer_turn_changed", changed);
+    const stopping = h.session.interrupt();
+    expect(h.session.steerTurnId).toBeNull();
+    await h.boundary();
+    h.client.event(piFrame("agent_settled"));
+    expect(await stopping).toBe(true);
+    expect(h.claim).not.toHaveBeenCalled();
+    expect(changed.mock.calls).toEqual([[null]]);
+  });
+
+  it("keeps a denial definitive when it arrives just before settlement", async () => {
+    const h = await setup();
+    const handoff = h.boundary();
+    const frame = await h.write();
+    h.client.respond(frame, undefined, false);
+    h.client.event(piFrame("agent_settled"));
+    await handoff;
+    expect(h.finish.mock.calls).toEqual([["rejected"]]);
+  });
+
+  it("reports a written steer as unknown when Pi exits before confirming it", async () => {
+    const h = await setup();
+    const handoff = h.boundary();
+    await h.write();
+    h.client.disconnect();
+    await handoff;
+    expect(h.session.steerTurnId).toBeNull();
+    expect(h.finish.mock.calls).toEqual([["outcome_unknown"]]);
+  });
+
+  it("does not infer unread from settlement after Pi admitted the native steer", async () => {
+    const h = await setup();
+    const handoff = h.boundary();
+    const frame = await h.write();
+    h.client.event({ ...piReply("steer"), id: frame.id });
+    await handoff;
+    h.client.event(piFrame("agent_settled"));
+    expect(h.finish.mock.calls).toEqual([["outcome_unknown"]]);
   });
 
   it("treats a malformed reply after write as unknown, never a rejection", async () => {

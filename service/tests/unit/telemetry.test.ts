@@ -125,6 +125,7 @@ describe("server telemetry", () => {
       "chat.history_page",
       "chat.diagram_preview",
       "chat.cancel_queued",
+      "chat.steer_queued",
       "chat.cancel_wakeup",
       "trace.step_toggle",
       "trace.subagent_toggle",

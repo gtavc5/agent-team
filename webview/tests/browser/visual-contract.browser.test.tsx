@@ -413,6 +413,36 @@ async function queuedConflictGeometry() {
   expect(sock.frames("cancel_queued")).toEqual([]);
 }
 
+async function queuedSteerGeometry() {
+  const queued = { ...queuedDraft("queued-steer-visual"), canPromote: true };
+  const room = { ...session, agents: [{ ...alpha, steerTurnId: "turn" }] };
+  const sock = bootComposer(room, queued);
+  await document.fonts.ready;
+  const badge = get(".queued-badge");
+  const row = get(`#msg-${queued.id}`);
+  const steer = page.getByRole("button", { name: "Steer" });
+  const remove = page.getByRole("button", { name: "Remove from queue" });
+  expect(box(badge).height).toBe(17);
+  expect(box(steer.element()).right).toBeLessThanOrEqual(box(remove.element()).left);
+  expectNoHorizontalOverflow(0, row, get(".message-header", row));
+  for (const part of [get(".queued-label"), steer.element(), remove.element()]) expectLegible(part);
+  expectHittable(steer.element());
+  expectHittable(remove.element());
+  remove.element().focus();
+  await userEvent.tab({ shift: true });
+  expectVisibleFocus(steer.element());
+  if (!matchMedia("(hover: none)").matches) {
+    await steer.hover();
+    expectLegible(steer.element());
+  }
+  await page.elementLocator(get(".chat-input")).fill("Current draft");
+  await remove.click();
+  await expect.element(steer).not.toBeInTheDocument();
+  await userEvent.keyboard("{Escape}");
+  await expect.element(steer).toBeVisible();
+  expect(sock.frames("steer_queued", "cancel_queued")).toEqual([]);
+}
+
 async function queuedNarrowConflictGeometry() {
   const queued = queuedDraft("queued-narrow-visual");
   render(
@@ -1038,6 +1068,7 @@ const specimens = [
       height: 640,
     }),
     ...bothWidths("queued draft conflict geometry and focus", queuedConflictGeometry, theme),
+    ...bothWidths("queued Steer geometry and contrast", queuedSteerGeometry, theme),
     specimen(
       "queued narrow draft conflict without header reflow",
       queuedNarrowConflictGeometry,

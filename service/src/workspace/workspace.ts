@@ -27,6 +27,7 @@ import { HostSessionHandle, HostRegistry } from "../session/host";
 import {
   WorkspaceDispatcher,
   type OpeningPrompt,
+  canPromoteQueued,
   genId,
   isLeadInput,
   makeUserMessage,
@@ -111,10 +112,10 @@ export interface Message {
   pendingDelivery?: "starting" | "sending";
   // First agent reply opened for a pending input, independent of delivery receipt.
   replyTo?: string;
-  // Handed to the running turn (Codex steer) and not yet read by the model:
-  // the queue leaves it alone and it cannot be cancelled. A turn that ends
-  // without reading it, or a restart, gives it back to the queue.
+  // Reserved for a running turn. Only explicit non-delivery makes it cancellable again.
   steering?: boolean;
+  // Wire only: row eligibility, to be combined with the target agent's steerTurnId.
+  canPromote?: boolean;
   // Agent replies: reasoning effort the turn ran with, whether it ran in
   // fast mode, and the context occupancy reported when it finished.
   effort?: string;
@@ -168,6 +169,8 @@ export interface AgentInfo {
 
 // Wire form of an agent: info plus transient runtime state.
 export interface AgentRuntimeInfo extends AgentInfo {
+  // Both capability and identity: null unless this specific turn can accept manual steering.
+  steerTurnId: string | null;
   canSwitchBackend: boolean;
   busy: boolean;
   networkWaiting: boolean;
@@ -363,6 +366,7 @@ export interface WorkspaceCallbacks {
       queuedFor?: string | null;
       quote?: MessageQuote | null;
       steering?: boolean;
+      canPromote?: boolean;
       pendingDelivery?: Message["pendingDelivery"];
     },
   ) => void;
@@ -744,6 +748,7 @@ export class Workspace {
         ? {
             queuedFor: msg.queuedFor ?? null,
             steering: msg.steering ?? false,
+            ...(canPromoteQueued(msg) && { canPromote: true }),
             ...(msg.pendingDelivery && { pendingDelivery: msg.pendingDelivery }),
           }
         : undefined;
@@ -1878,6 +1883,10 @@ export class Workspace {
     this.pushSystemMessage(content);
   }
 
+  promoteQueuedToCurrentTurn(messageId: string, expectedTurnId: string): boolean {
+    return this.dispatcher.promoteQueuedToCurrentTurn(messageId, expectedTurnId);
+  }
+
   cancelQueued(messageId: string, evenSteered = false): boolean {
     return this.dispatcher.cancelQueued(messageId, evenSteered);
   }
@@ -2064,6 +2073,7 @@ export class Workspace {
     const effectiveEffort = a.session.effectiveEffort;
     return {
       ...a.info,
+      steerTurnId: this.dispatcher.steerTurnId(a),
       ...definedFields({
         canSwitchBackend: this.canSwitchBackend(a, state),
         busy: a.session.isRunning || !!a.openingPrompt,
@@ -2210,8 +2220,19 @@ export class Workspace {
         kind: m.kind ?? (m.agentId === null ? "user" : "agent"),
         status: m.status === "streaming" ? ("done" as MessageStatus) : m.status,
       };
-      // The turn it was steered into went with the process.
-      delete msg.steering;
+      // A Pi reservation before its boundary is safe to release. Once either
+      // backend crossed the durable write fence, restore settles it as unknown.
+      if (msg.steering) {
+        // Older Codex caches persisted manual turn/steer as queued rather than dispatching.
+        if (
+          !msg.from &&
+          msg.status === "queued" &&
+          state.agents.find((a) => a.id === msg.queuedFor)?.session.config.backend === "codex"
+        )
+          msg.status = "dispatching";
+        delete msg.steering;
+        ws.changed.add(m.id);
+      }
       // Cut off by a server restart or crash mid-turn.
       if (m.status === "streaming") {
         msg.content = withInterrupted(m.content);
