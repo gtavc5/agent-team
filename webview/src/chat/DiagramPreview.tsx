@@ -171,7 +171,7 @@ export function DiagramPreview({
         <div
           className={`diagram-preview diagram-preview--${language}`}
           data-theme={display.theme}
-          aria-label="Diagram preview"
+          aria-label={tr("diagramPreview")}
           dangerouslySetInnerHTML={{ __html: display.svg }}
         />
       )}

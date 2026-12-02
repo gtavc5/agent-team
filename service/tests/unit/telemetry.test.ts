@@ -70,6 +70,7 @@ describe("server telemetry", () => {
       days: 30,
       counts: [],
       transitions: [],
+      triples: [],
       recentChains: [],
     });
     expect(files()).toEqual([]);
@@ -80,7 +81,11 @@ describe("server telemetry", () => {
     const step = event(Date.now());
     const body = { tab_run_id: run, events: [step] };
     expect((await api.summary("?days=366")).status).toBe(400);
-    expect(await (await api.summary()).json()).toMatchObject({ enabled: true, counts: [] });
+    expect(await (await api.summary()).json()).toMatchObject({
+      enabled: true,
+      counts: [],
+      triples: [],
+    });
     expect((await api.post(body, { origin: "https://other.example" })).status).toBe(403);
     expect((await api.post(body, { "sec-fetch-site": "same-site" })).status).toBe(403);
     expect((await api.post(body, { "Content-Type": "text/plain" })).status).toBe(415);
@@ -92,11 +97,15 @@ describe("server telemetry", () => {
       { ...body, events: Array(51).fill(step) },
       ...[
         { path: "/file" },
-        { action: "chat.quote_jump", messageId: "private-message" },
+        { action: "chat.quote", messageId: "private-message" },
         { ts: "123" },
         { action: "unknown" },
         { layout: "mobile" },
         { outcome: "close" },
+        { action: "trace.step_toggle", outcome: "activate" },
+        { action: "search.jump", outcome: "trigger" },
+        { action: "usage.open", outcome: "confirm" },
+        { action: "search.start", query: "private query" },
       ].map((bad) => ({ ...body, events: [{ ...step, ...bad }] })),
     ])
       expect((await api.post(data)).status).toBe(400);
@@ -107,6 +116,8 @@ describe("server telemetry", () => {
     const api = await start(true);
     const actions = [
       "chat.file_link",
+      "chat.quote",
+      "workspace.switch",
       "chat.send",
       "chat.stop",
       "chat.jump_latest",
@@ -122,8 +133,28 @@ describe("server telemetry", () => {
       "trace.load_details",
       "workspace.archive",
       "workspace.restore",
+      "sidebar.search",
+      "workspace.sidebar_switch",
+      "chat.send_quote_same",
+      "chat.send_quote_cross",
+      "search.start",
+      "files.ask",
+      "usage.records",
     ] as const satisfies readonly TelemetryEvent["action"][];
-    const events = actions.map((action) => ({ ...event(Date.now(), "trigger"), action }));
+    const events: TelemetryEvent[] = actions.map((action) => ({
+      ...event(Date.now(), "trigger"),
+      action,
+    }));
+    for (const [action, outcome] of [
+      ["search.jump", "stayed"],
+      ["board.ask_lead", "switched"],
+      ["panel.issues", "activate"],
+      ["panel.board", "open"],
+      ["usage.open", "open"],
+      ["dialog.add_agent", "confirm"],
+      ["dialog.add_session", "cancel"],
+    ] as const)
+      events.push({ ...event(Date.now(), outcome), action });
     expect((await api.post({ tab_run_id: run, events })).status).toBe(204);
     const invalid = { ...events[0], action: "chat.unknown" };
     expect((await api.post({ tab_run_id: run, events: [invalid] })).status).toBe(400);
@@ -211,9 +242,21 @@ it("keeps exactly-60-second ties together and retains only the latest ten action
       .reverse()
       .map((step) => [step]),
   ]);
-  expect(store.summary(30, now).transitions).toEqual([
+  const { transitions, triples } = store.summary(30, now);
+  expect(transitions).toEqual([
     expect.objectContaining({ from_outcome: "open", to_outcome: "confirm", gap_bucket: "<2s" }),
     expect.objectContaining({ from_outcome: "open", to_outcome: "open", gap_bucket: "10-60s" }),
+  ]);
+  expect(triples).toEqual([
+    {
+      a1: steps[10].action,
+      o1: "open",
+      a2: steps[10].action,
+      o2: "open",
+      a3: pair[1].action,
+      o3: "confirm",
+      count: 1,
+    },
   ]);
 });
 
@@ -237,6 +280,10 @@ it("prunes stored rows and summarizes consecutive events within each tab run", (
   expect(db.prepare("SELECT count(*) AS n FROM ui_events").get()).toEqual({ n: 6 });
   const summary = store.summary(30, now);
   expect(summary.recentChains).toEqual([[steps[4]], steps.slice(0, 4), [event(now - 65000)]]);
+  expect(summary.triples.map(({ o1, o2, o3, count }) => [o1, o2, o3, count])).toEqual([
+    ["cancel", "open", "confirm", 1],
+    ["open", "cancel", "open", 1],
+  ]);
   expect(summary.counts).toEqual(
     ["cancel", "confirm", "open"].map((outcome, i) => ({
       layout: "wide",

@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { fireEvent, screen, within, waitFor } from "@testing-library/react";
 import type { IssueModules } from "../src/state/useServer";
+import * as telemetry from "../src/telemetry";
 import { flushEffects } from "./helpers/appTestKit";
 import { boardProject, issue, issueModule, renderBoard } from "./helpers/board";
 import { objective as o } from "./helpers/fixtures";
@@ -139,6 +140,7 @@ describe("the notes view", () => {
   });
 
   it("opens it in VS Code from VS Code's browser, and on the board when VS Code is not there", async () => {
+    using record = vi.spyOn(telemetry, "recordTelemetry");
     const { container } = board(VSCODE_UA);
     const detail = objective(container);
     fireEvent.click(within(detail).getByText("src/server/a.cpp:12"));
@@ -146,6 +148,7 @@ describe("the notes view", () => {
       expect(opens).toEqual([{ project: "p1", path: "src/server/a.cpp", line: 12 }]),
     );
     expect(pressed("Objectives")).toBe("true");
+    expect(record).not.toHaveBeenCalled();
 
     editorAvailable = false;
     fireEvent.click(within(detail).getByText("notes/release/docs-truth.md"));
@@ -153,6 +156,11 @@ describe("the notes view", () => {
     expect(
       within(shown).getByText("No VS Code window is connected: the file is shown here instead."),
     ).toBeTruthy();
+    escape();
+    expect(record.mock.calls).toEqual([
+      ["panel.notes", "activate"],
+      ["panel.board", "activate"],
+    ]);
   });
 
   it("offers what a path not there may have meant", async () => {

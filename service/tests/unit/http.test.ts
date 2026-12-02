@@ -143,7 +143,7 @@ describe("session cookies", () => {
     const wrong = await request("/login", { ...loginForm, body: "username=u&password=nope" });
     expect(wrong.status).toBe(200);
     expect(wrong.headers["set-cookie"]).toBeUndefined();
-    expect(text(wrong)).toContain("用户名或密码错误");
+    expect(text(wrong)).toContain("Incorrect username or password");
     expect(text(await request("/login"))).toContain('<form method="POST"');
     expect((await request("/login", { method: "PUT" })).status).toBe(405);
     const big = await request("/login", { ...loginForm, body: "x".repeat(20_000) }).catch(() => ({

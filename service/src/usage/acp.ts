@@ -1,9 +1,7 @@
 import { resolveInstanceDir, yaatLayout } from "../storage/layout";
 import { lstatSync } from "node:fs";
 import { InvalidRegularFile, readBounded } from "../storage/regular";
-import { hostPaths } from "../storage/host-paths";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 const MAX_REGISTRY_BYTES = 2 * 1024 * 1024;
@@ -61,15 +59,12 @@ function readRegistry(path: string): AcpUsageDiscovery | unknown[] {
 export function discoverAcpUsageSources(options: {
   piSessionIds: Iterable<string>;
   dataDir?: string;
-  homeDir?: string;
 }): AcpUsageDiscovery {
   const allowed = new Set(options.piSessionIds);
   if (!allowed.size) return { status: "ok", sources: [] };
-  const home = options.homeDir ?? homedir();
   const dataDir = resolveInstanceDir(options.dataDir ?? process.env.AGENT_TEAM_BASE_DIR);
-  const registry = readRegistry(
-    join(yaatLayout(dataDir).piHomeDir, "antigravity-acp-provider/sessions.json"),
-  );
+  const { acpSessionRegistry, acpConversationsDir } = yaatLayout(dataDir);
+  const registry = readRegistry(acpSessionRegistry);
   if (!Array.isArray(registry)) return registry;
 
   const bindings = new Map<string, string>();
@@ -101,10 +96,7 @@ export function discoverAcpUsageSources(options: {
       continue;
     }
     const source = Object.freeze({ piSessionId, acpSessionId });
-    sourcePaths.set(
-      source,
-      resolve(hostPaths(process.env, home).acpConversations, `${acpSessionId}.db`),
-    );
+    sourcePaths.set(source, join(acpConversationsDir, `${acpSessionId}.db`));
     sources.push(source);
   }
   return { status: "ok", sources };
@@ -213,6 +205,7 @@ export function readAcpUsage(
   }
 
   try {
+    // The managed gemini directory may link to the host login. The DB itself must not be a link.
     if (!lstatSync(path).isFile()) return { status: "unavailable" };
     using db = new DatabaseSync(path, { readOnly: true });
     const query = db.prepare(`

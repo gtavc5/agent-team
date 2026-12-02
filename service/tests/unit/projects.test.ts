@@ -78,11 +78,14 @@ describe("project role toolsets", () => {
     h.manager.setReporting(worker.id, false);
     const ownTools = h.manager.toolsFor(worker);
     const standalone = standaloneToolset("Icelandic");
-    expect(standalone.tools).toEqual([]);
+    expect(standalone.tools.map((t) => t.name)).toEqual(["ask_questions"]);
     const [language, shared] = standalone.instructions.split("\n\n");
     expect(language).toMatch(/user.*Icelandic.*English unless the user explicitly asks/);
     expect(shared).toMatch(/code and facts.*small, reversible improvements/);
     for (const set of [standalone, leadTools, workerTools, isolatedTools, ownTools]) {
+      expect(set.tools.filter((t) => t.name === "ask_questions")).toHaveLength(1);
+      expect(set.instructions).toContain("use the panel question tool");
+      expect(set.instructions).not.toContain("here in your reply and stop");
       const paragraphs = set.instructions.split("\n\n");
       expect(paragraphs).toContain(language);
       expect(paragraphs.filter((p) => p === shared)).toHaveLength(1);
@@ -252,6 +255,7 @@ describe("ProjectManager", () => {
     });
     expect(worker.projectLink).toEqual({ projectId: project.id, role: "worker", isolated: true });
     expect(session(worker).panelTools!.tools.map((t) => t.name)).toEqual([
+      "ask_questions",
       "report_progress",
       "finish_task",
       "current_task",
@@ -745,6 +749,11 @@ describe("a worker that goes idle without reporting", () => {
     await settle();
     expect(awaitsUser(w)).toBe(true);
     expect(manager.awaitsUserPrompt(w)).toBe("Which branch should this go on?");
+    const notice = `Session "${w.name}" is waiting for the user: Which branch should this go on?`;
+    expect(told()).toEqual([notice]);
+    manager.recheckWorkers();
+    await settle();
+    expect(told()).toEqual([notice]);
 
     say("Tests passed; starting migration.");
     session(w).emit("event", {
@@ -754,11 +763,40 @@ describe("a worker that goes idle without reporting", () => {
       content: "**report_progress**",
     });
     await call(w, "report_progress", { text: "Tests passed; starting migration." });
+    session(w).emit("event", { kind: "tool_result", toolUseId: "rp1", content: "reported" });
     endTurn(w);
     await settle();
     expect(awaitsUser(w)).toBe(false);
     expect(manager.awaitsUserPrompt(w)).toBeUndefined();
     expect(told()).toContain("Progress:\n\nTests passed; starting migration.");
+  });
+
+  it("does not repeat a waiting notice when the lead saved it before the worker saved its answer marker", async () => {
+    const { w, lead, say, told, endAndSettle, restart, recheckAndSettle } = await started();
+    say("Which branch?");
+    await endAndSettle();
+    expect(told()).toHaveLength(1);
+    const delivered = [...w.agents.values()][0].delivered!;
+    expect(delivered.answered).toBe(true);
+    // Simulate a crash after the Lead's enqueue but before the worker's marker reached disk.
+    delete delivered.answered;
+    restart(w);
+    const restoredLead = restart(lead);
+    await recheckAndSettle();
+    expect(restoredLead.getMessages().filter((m) => m.from?.workspaceId === w.id)).toHaveLength(1);
+  });
+
+  it("ignores a report_progress tool call without a result", async () => {
+    const { w, say, session, endAndSettle, manager } = await started();
+    session(w).emit("event", {
+      kind: "tool_use",
+      toolName: "mcp__panel__report_progress",
+      toolUseId: "unfinished",
+      content: "**report_progress**",
+    });
+    say("Which branch?");
+    await endAndSettle();
+    expect(manager.awaitsUserPrompt(w)).toBe("Which branch?");
   });
 
   it("tells the lead once, with the last reply, when its later message is answered without a report", async () => {

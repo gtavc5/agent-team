@@ -75,3 +75,43 @@ it("does not focus or dismiss a suspended frame until it resumes", () => {
   fireEvent.click(screen.getByRole("dialog", { name: "Setup" }).parentElement!);
   expect(close).toHaveBeenCalledTimes(1);
 });
+
+it("restores a multi-question draft on remount, submits structured answers and distinguishes Stop from Cancel", () => {
+  const dialog: UiDialogRequest = {
+    ...makeDialog("form"),
+    method: "questions",
+    questions: [
+      { id: "one", question: "Choose one", options: [{ label: "Alpha" }, { label: "Beta" }] },
+      {
+        id: "two",
+        question: "Choose several",
+        multiSelect: true,
+        isOther: true,
+        options: [{ label: "Gamma" }, { label: "Delta" }],
+      },
+    ],
+  };
+  const respond = vi.fn(() => false),
+    stop = vi.fn();
+  const modal = <UiDialogModal dialog={dialog} onRespond={respond} onStop={stop} />;
+  const first = render(modal);
+  fireEvent.click(screen.getByLabelText("Beta"));
+  fireEvent.click(screen.getByLabelText("Gamma"));
+  fireEvent.click(screen.getByLabelText("Delta"));
+  fireEvent.click(screen.getByLabelText("Other"));
+  fireEvent.change(screen.getByLabelText("Other response"), { target: { value: "Another" } });
+  first.unmount();
+  render(modal);
+  fireEvent.click(screen.getByText("Stop turn"));
+  expect(stop).toHaveBeenCalledOnce();
+  expect(respond).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText("Cancel"));
+  expect(respond).toHaveBeenLastCalledWith(dialog, { cancelled: true });
+  fireEvent.click(screen.getByText("Submit"));
+  expect(respond).toHaveBeenLastCalledWith(dialog, {
+    answers: [
+      { id: "one", selected: ["Beta"] },
+      { id: "two", selected: ["Gamma", "Delta"], other: "Another" },
+    ],
+  });
+});

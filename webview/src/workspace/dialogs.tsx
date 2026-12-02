@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect, useMemo, useId } from "react";
-import type { TelemetryConfirmation } from "../../../shared/telemetry";
+import type { TelemetryAction, TelemetryConfirmation } from "../../../shared/telemetry";
 import { recordTelemetry } from "../telemetry";
 import { useWorkspaceT } from "../i18n/workspace";
 import { EffortSelect, effortOf } from "./EffortSelect";
@@ -69,6 +69,16 @@ export function ConfirmDialog({
       </div>
     </DialogFrame>
   );
+}
+
+function cancelAddDialog(
+  action: Extract<TelemetryAction, `dialog.add_${string}`>,
+  close: () => void,
+) {
+  return () => {
+    recordTelemetry(action, "cancel");
+    close();
+  };
 }
 
 function FormActions({
@@ -165,15 +175,17 @@ export function AddAgentDialog({
 
   const preset = presets[selectedPreset];
   const finalName = customName || preset?.name || "Agent";
+  const cancel = cancelAddDialog("dialog.add_agent", onClose);
 
   return (
     <DialogFrame
       title={tr("addAgentTitle")}
-      onClose={onClose}
+      onClose={cancel}
       suspended={suspended}
       onSubmit={(event) => {
         event.preventDefault();
         if (!model) return;
+        recordTelemetry("dialog.add_agent", "confirm");
         onAdd(
           finalName,
           model,
@@ -184,7 +196,7 @@ export function AddAgentDialog({
         onClose();
       }}
     >
-      <div className="preset-grid" role="group" aria-label="Agent presets">
+      <div className="preset-grid" role="group" aria-label={tr("agentPresets")}>
         {presets.map((p, i) => (
           <button
             key={p.name}
@@ -291,7 +303,7 @@ export function AddAgentDialog({
         </label>
       )}
 
-      <FormActions label={tr("add")} disabled={!model} onClose={onClose} />
+      <FormActions label={tr("add")} disabled={!model} onClose={cancel} />
     </DialogFrame>
   );
 }
@@ -431,18 +443,20 @@ export function CreateProjectDialog({
     label: tr("repositoryPath"),
     placeholder: withoutGit ? tr("noRepository") : "/path/to/repository",
   });
+  const cancel = cancelAddDialog("dialog.add_project", onClose);
   const onEscape = () => {
-    if (!dismiss()) onClose();
+    if (!dismiss()) cancel();
   };
   const canSubmit = name.trim().length > 0 && (withoutGit || root.trim().length > 0);
   return (
     <DialogFrame
       title={tr("newProjectTitle")}
-      onClose={onClose}
+      onClose={cancel}
       onEscape={onEscape}
       onSubmit={(e) => {
         e.preventDefault();
         if (!canSubmit) return;
+        recordTelemetry("dialog.add_project", "confirm");
         onCreate(name.trim(), withoutGit ? null : root.trim());
         onClose();
       }}
@@ -466,7 +480,7 @@ export function CreateProjectDialog({
         <span>{tr("createWithoutGit")}</span>
       </label>
       <p className="dialog-help">{tr("createWithoutGitHelp")}</p>
-      <FormActions label={tr("createProject")} disabled={!canSubmit} onClose={onClose} />
+      <FormActions label={tr("createProject")} disabled={!canSubmit} onClose={cancel} />
     </DialogFrame>
   );
 }
@@ -662,8 +676,9 @@ export function CreateWorkspaceDialog({
     label: tr("directoryPath"),
     placeholder: "~/workspace/...",
   });
+  const cancel = cancelAddDialog("dialog.add_session", onClose);
   const onEscape = () => {
-    if (!dismiss()) onClose();
+    if (!dismiss()) cancel();
   };
 
   const canSubmit = dirPath.trim().length > 0;
@@ -679,6 +694,7 @@ export function CreateWorkspaceDialog({
     if (!canSubmit) return;
     const finalName = (name.trim() || defaultName || "session").trim();
     const project = newProject ? projectName.trim() : "";
+    recordTelemetry("dialog.add_session", "confirm");
     onCreate(finalName, dirPath.trim(), hostId || undefined, project || undefined);
     onClose();
   };
@@ -686,7 +702,7 @@ export function CreateWorkspaceDialog({
   return (
     <DialogFrame
       title={tr("newSessionTitle")}
-      onClose={onClose}
+      onClose={cancel}
       onEscape={onEscape}
       onSubmit={handleSubmit}
     >
@@ -722,7 +738,7 @@ export function CreateWorkspaceDialog({
           </select>
         </label>
       )}
-      <FormActions label={tr("createSession")} disabled={!canSubmit} onClose={onClose} />
+      <FormActions label={tr("createSession")} disabled={!canSubmit} onClose={cancel} />
     </DialogFrame>
   );
 }

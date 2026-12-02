@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type { Workspace, Message, ManualInputAdmission } from "../workspace/workspace";
-import type { ReportJournalStore, ReportLeadDelivery } from "./report-journal";
+import {
+  decideReportDelivery,
+  type ReportJournalStore,
+  type ReportLeadDelivery,
+} from "./report-journal";
 import { isTransientTransportFailure } from "./network-failure";
 
 const WINDOW = 30 * 60_000;
@@ -237,9 +241,7 @@ export class LeadRecovery {
       .journal(w)
       .list()
       .filter(
-        (e) =>
-          e.leadDelivery.state === "pending" ||
-          (e.leadDelivery.state === "enqueued" && w.unsentInboxRow(e.leadMessageId)),
+        (e) => decideReportDelivery(e.leadDelivery.state, w.findMessage(e.leadMessageId)).batchable,
       );
     const reportId = `outage-${o.id}-${++o.attempts}`;
     o.phase = "sending";
@@ -332,11 +334,10 @@ export class LeadRecovery {
       const entry = journal.getByReportId(id);
       if (!entry) continue;
       w.finishBatchedRow(entry.leadMessageId, state === "sent_to_pi" ? "done" : state);
-      if (["pending", "enqueued"].includes(entry.leadDelivery.state))
-        journal.updateLeadDelivery(id, {
-          state,
-          ...(state === "sent_to_pi" && { acceptedByPiAt: Date.now() }),
-        });
+      journal.updateLeadDelivery(id, {
+        state,
+        ...(state === "sent_to_pi" && { acceptedByPiAt: Date.now() }),
+      });
     }
     delete w.leadOutage!.batch;
   }

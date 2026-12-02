@@ -1,0 +1,117 @@
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
+import type { PanelTool } from "../project/tools";
+import { validQuestionAnswers, type QuestionItem } from "../../../shared/questions";
+import type { UiDialogRequest, UiDialogResponse } from "./types";
+import type { UiOwner } from "../../../shared/extension-ui";
+
+const label = z.string().trim().min(1).max(256);
+const shape = {
+  questions: z
+    .array(
+      z.object({
+        id: label,
+        question: z.string().trim().min(1).max(2048),
+        options: z.array(z.object({ label, description: z.string().max(512).optional() })).max(32),
+        multiSelect: z.boolean().optional(),
+        isOther: z.boolean().optional(),
+        isSecret: z.boolean().optional(),
+      }),
+    )
+    .min(1)
+    .max(16),
+};
+
+export const questionTool: PanelTool = {
+  name: "ask_questions",
+  description:
+    "Ask the user for decisions or authorization and wait for answers. Use unique question IDs and option labels. Empty options allow a typed answer. Cancel or timeout gives no authorization.",
+  shape,
+  subagentRefusal: "Only the owning session may ask the user.",
+  handler: (args, signal, _callId, dialogs) => {
+    if (!dialogs || !signal) throw Error("Questions unavailable");
+    return dialogs.ask(args.questions as QuestionItem[], signal);
+  },
+};
+
+export class QuestionDialogs {
+  private readonly pending = new Map<
+    string,
+    { request: UiDialogRequest; finish: (result: object) => void }
+  >();
+
+  constructor(
+    private readonly owner: () => UiOwner | undefined,
+    private readonly emit: (
+      event: "ui_dialog_request" | "ui_dialog_resolved",
+      dialog: UiDialogRequest,
+    ) => void,
+  ) {}
+
+  get requests() {
+    return [...this.pending.values()].map((p) => p.request);
+  }
+
+  async ask(questions: QuestionItem[], signal: AbortSignal): Promise<string> {
+    signal.throwIfAborted();
+    if (
+      new Set(questions.map((q) => q.id)).size !== questions.length ||
+      questions.some((q) => new Set(q.options.map((o) => o.label)).size !== q.options.length)
+    )
+      throw Error("Question IDs and option labels must be unique");
+    const owner = this.owner();
+    if (!owner) throw Error("No active turn for this question");
+    const createdAt = Date.now(),
+      timeoutMs = 110_000,
+      requestId = randomUUID();
+    const request: UiDialogRequest = {
+      ...owner,
+      requestId,
+      method: "questions",
+      title: "Questions",
+      questions,
+      timeoutMs,
+      createdAt,
+      expiresAt: createdAt + timeoutMs,
+    };
+    return new Promise((resolve) => {
+      const finish = (result: object) => {
+        if (!this.pending.delete(requestId)) return;
+        clearTimeout(timer);
+        signal.removeEventListener("abort", stop);
+        this.emit("ui_dialog_resolved", request);
+        resolve(JSON.stringify(result));
+      };
+      const stop = () => finish({ status: "stopped", message: "No answer obtained." });
+      const timer = setTimeout(
+        () => finish({ status: "timed_out", message: "No answer obtained." }),
+        timeoutMs,
+      ).unref();
+      this.pending.set(requestId, { request, finish });
+      signal.addEventListener("abort", stop, { once: true });
+      this.emit("ui_dialog_request", request);
+    });
+  }
+
+  respond(id: string, answer: UiDialogResponse) {
+    const p = this.pending.get(id);
+    if (!p) return false;
+    if (Date.now() >= p.request.expiresAt)
+      p.finish({ status: "timed_out", message: "No answer obtained." });
+    else if (answer.cancelled) p.finish({ status: "cancelled", message: "No answer obtained." });
+    else if (
+      Array.isArray(answer.answers) &&
+      validQuestionAnswers(p.request.questions!, answer.answers)
+    )
+      p.finish({
+        status: "answered",
+        answers: answer.answers.map(({ id, selected, other }) => ({ id, selected, other })),
+      });
+    return true;
+  }
+
+  stop() {
+    for (const p of this.pending.values())
+      p.finish({ status: "stopped", message: "No answer obtained." });
+  }
+}

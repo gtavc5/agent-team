@@ -14,7 +14,6 @@ export function hostPaths(
   return {
     piAgent: join(home, ".pi", "agent"),
     gemini,
-    acpConversations: join(gemini, "antigravity-acp", "conversations"),
     codex: env.CODEX_HOME || join(home, ".codex"),
     vscodeServer: join(home, ".vscode-server"),
   };

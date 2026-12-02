@@ -258,11 +258,15 @@ export async function runDemoBrowserSuite(
     await lead.click();
     await transcript("分成两件事");
     const searchInput = page.locator(".search-bar input");
-    await searchInput.fill("TemplateResolver");
+    const query = "TemplateResolver";
+    await searchInput.fill(query);
     const searchHit = page.locator(".search-result-item", { hasText: "parser crash" }).first();
     await searchHit.click({ timeout: 10_000 });
     await transcript("TemplateResolver::resolve");
-    strictEqual(await searchInput.inputValue(), "", "Opening a result should clear search");
+    strictEqual(await searchInput.inputValue(), query, "Opening a result should keep the query");
+    await visible(searchHit);
+    await searchInput.fill("");
+    await searchHit.waitFor({ state: "hidden", timeout: 5_000 });
     await lead.click();
     await transcript("分成两件事");
     // Collapse project Archived now that active workspace is no longer archived.
@@ -368,10 +372,10 @@ export async function runDemoBrowserSuite(
     });
     await steps.getByRole("button", { name: "Expand steps" }).click();
     const bash = steps.locator(".event-tool_use", { hasText: command });
-    await bash.getByRole("button", { name: /^Result ·/ }).click();
+    await bash.getByRole("button", { name: /^Result \(/ }).click();
     const output = bash.locator(".event-result", { hasText: "31 passed (31)" });
     await copyFrom(output, " Test Files  2 passed (2)\n      Tests  31 passed (31)");
-    await bash.getByRole("button", { name: /^Hide result ·/ }).click();
+    await bash.getByRole("button", { name: /^Hide result \(/ }).click();
     await bash.locator(".event-result").waitFor({ state: "hidden" });
     await steps
       .locator(".trace-collapse-footer")

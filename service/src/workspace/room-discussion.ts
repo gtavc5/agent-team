@@ -6,6 +6,7 @@ import {
   type RoomAgent,
 } from "../../../shared/room-targets";
 import type { Message } from "./workspace";
+import { conclusionOf } from "./stream-projection";
 
 const GUARDRAIL =
   "Peer discussion turn: discuss, verify, and critique the proposal only. Do not modify files, run mutating commands, or dispatch/start workers until the user confirms.";
@@ -14,16 +15,6 @@ const MAX_EXCERPT = 2_000;
 
 export function roomExcerpt(text: string): string {
   return text.length <= MAX_EXCERPT ? text : `${text.slice(0, MAX_EXCERPT)}… [truncated]`;
-}
-
-export function conclusionOf(message: Message): string {
-  let after = 0;
-  for (const event of message.events ?? []) {
-    if (["tool_use", "tool_result", "subagent_start"].includes(event.kind)) {
-      after = Math.max(after, event.contentOffset ?? 0);
-    }
-  }
-  return message.content.slice(after).trim();
 }
 
 export function roomUpdates(

@@ -3,12 +3,17 @@ import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import { gzipSync } from "node:zlib";
 import { afterEach, expect, it, vi } from "vitest";
 import { startCcpaProxy, type CcpaProxyOptions } from "../../src/acp-proxy/proxy";
+import type { MetricRow } from "../../src/acp-proxy/metrics";
 
 import { deferred } from "./helpers/async";
 import { testDirectory } from "./helpers/temp-directory";
 import { closeLoopback, listenOnLoopback } from "./helpers/http-test-scenarios";
+import { PiProviderAdapter } from "../../src/session/acp/adapter";
+import { recordUsage } from "../../src/usage/ledger";
+import { readUsage, writePricing } from "../usage-fixtures";
 
 const clean: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
@@ -38,7 +43,7 @@ async function setup(
       headers: { authorization: "Bearer secret-auth", cookie: "secret-cookie" },
       body,
     });
-  return { proxy, post, close, log: path.join(baseDir, "logs/ccpa-proxy-metrics.jsonl") };
+  return { baseDir, proxy, post, close, log: path.join(baseDir, "logs/ccpa-proxy-metrics.jsonl") };
 }
 
 async function readBody(message: http.IncomingMessage) {
@@ -150,6 +155,117 @@ it("isolates session routes, observes only model-specific exhaustion, and forwar
   one.dispose();
   two.dispose();
   expect((await fetch(`${one.url}/v1internal:fetchAvailableModels`)).status).toBe(410);
+});
+
+it("records only monitor usage on the owning route, from bounded SSE or a JSON response", async () => {
+  const usageMetadata = {
+    promptTokenCount: 30,
+    cachedContentTokenCount: 20,
+    candidatesTokenCount: 3,
+    thoughtsTokenCount: 6,
+  };
+  const json = JSON.stringify({ usageMetadata });
+  const sse =
+    `data: {"usageMetadata":{"promptTokenCount":1}}\n\ndata: ${"x".repeat(1100000)}\n\n` +
+    `data: ${JSON.stringify({ response: { usageMetadata } })}\r\n\r\ndata: [DONE]\n\n`;
+  let status = 200;
+  const { proxy, baseDir, close, log } = await setup((req, res) => {
+    req.resume();
+    if (req.url!.includes("streamGenerateContent")) {
+      res.writeHead(status, { "content-type": "text/event-stream", "content-encoding": "gzip" });
+      const bytes = gzipSync(sse);
+      res.write(bytes.subarray(0, 7));
+      res.end(bytes.subarray(7));
+    } else {
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(json);
+    }
+  });
+  writePricing(baseDir, {
+    schedules: [
+      {
+        channel: "antigravity-acp",
+        effective: "2026-01-01",
+        input: 1,
+        output: 1,
+        cacheRead: 1,
+        cacheWrite: 1,
+      },
+    ],
+  });
+  const flash = "gemini-2.5-flash-lite",
+    sonar = "gemini-4-hydrogen-sonar";
+  const adapter = new PiProviderAdapter(proxy);
+  const env: NodeJS.ProcessEnv = {};
+  const record = vi.fn((fact: Parameters<typeof recordUsage>[1]) => recordUsage(baseDir, fact));
+  adapter.bind(env, process.cwd(), undefined, undefined, false, {
+    piSessionId: "owner",
+    workspaceId: "workspace",
+    record,
+  });
+  const post = async (
+    model: string,
+    request: object = {},
+    stream = false,
+    url = env.AGY_ACP_CCPA_BASE_URL,
+  ) => {
+    const op = stream ? "streamGenerateContent?alt=sse" : "generateContent";
+    const response = await fetch(`${url}/v1internal:${op}`, {
+      method: "POST",
+      body: JSON.stringify({ project: "test", model, request }),
+    });
+    expect(response.status).toBe(status);
+    expect(await response.text()).toBe(stream ? sse : json);
+  };
+  adapter.begin("antigravity-acp", flash);
+  await post(flash); // A selected main model is not a monitor.
+  adapter.begin("antigravity-acp", "gemini-4-hydrogen");
+  await post("gemini-4-neon"); // A child with its own main model may share this route.
+  await post(flash, { tools: [{ name: "read" }] });
+  await post(flash, {}, false, proxy.url); // Standalone traffic has no owner.
+  status = 429;
+  await post(flash);
+  status = 200;
+  expect(record).not.toHaveBeenCalled();
+  const started = Date.now();
+  await post(flash);
+  await post(sonar, { contents: [{ parts: [{ text: "x".repeat(2 ** 20) }] }] }, true);
+  await vi.waitFor(() => expect(record).toHaveBeenCalledTimes(2));
+  const observations = readUsage(baseDir);
+  expect(observations.map((row) => row.model)).toEqual([flash, sonar]);
+  for (const row of observations) {
+    expect(row).toMatchObject({
+      source: "acp",
+      channel: "antigravity-acp",
+      unit: "inference",
+      sessionId: "owner",
+      piSessionId: "owner",
+      workspaceId: "workspace",
+      input: 10,
+      output: 9,
+      cacheRead: 20,
+      cacheWrite: 0,
+      price: { kind: "channel-estimate", usd: 39 / 1000000 },
+    });
+    expect(row.timestamp).toBeGreaterThanOrEqual(started);
+  }
+  const failed = vi.fn(() => {
+    throw new Error("recorder unavailable");
+  });
+  const route = proxy.registerSession(() => undefined, {
+    activeModel: () => undefined,
+    record: failed,
+  });
+  await post(flash, {}, false, route.url);
+  await vi.waitFor(() => expect(failed).toHaveBeenCalledOnce());
+  await close();
+  const metrics = (await readFile(log, "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as MetricRow);
+  const large = metrics.find((row) => row.bytesIn > 2 ** 20);
+  expect(large).toMatchObject({ model: sonar });
+  expect(observations[1].id).toBe(`monitor:${large?.reqId}`);
 });
 
 it("never retries after response headers or bytes", async () => {

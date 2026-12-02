@@ -22,7 +22,7 @@ const messages = {
   piCompaction: { en: "Context compaction", "zh-CN": "上下文压缩" },
   codexCompaction: { en: "contextCompaction", "zh-CN": "上下文压缩" },
   filters: { en: "Filters", "zh-CN": "筛选" },
-  filtersWithCount: { en: "Filters · {count} active", "zh-CN": "筛选 · 已启用 {count} 项" },
+  filtersWithCount: { en: "Filters ({count} active)", "zh-CN": "筛选（已启用 {count} 项）" },
   source: { en: "Source", "zh-CN": "来源" },
   allSources: { en: "All sources", "zh-CN": "所有来源" },
   workspace: { en: "Workspace", "zh-CN": "工作区" },
@@ -50,8 +50,8 @@ const messages = {
   loading: { en: "Loading usage…", "zh-CN": "正在加载用量…" },
   updatingUsage: { en: "Updating usage…", "zh-CN": "正在更新用量…" },
   updateFailed: {
-    en: "Update failed · previous results",
-    "zh-CN": "更新失败 · 显示上次结果",
+    en: "Update failed; showing previous results",
+    "zh-CN": "更新失败，仍显示上次结果",
   },
   timestampUtc: { en: "Timestamp (UTC)", "zh-CN": "时间戳（UTC）" },
   panelSession: { en: "Panel session: {value}", "zh-CN": "面板会话：{value}" },
@@ -79,16 +79,16 @@ const messages = {
   },
   noSourceIssues: { en: "No source issues reported", "zh-CN": "未报告数据源问题" },
   recordsOrder: {
-    en: "Newest first · UTC and local time",
-    "zh-CN": "最新记录优先 · 同时显示 UTC 和本地时间",
+    en: "Newest first. UTC and local time.",
+    "zh-CN": "最新记录优先，同时显示 UTC 和本地时间",
   },
   recordsOrderLocal: {
-    en: "Newest first · Local time shown; expand for UTC",
-    "zh-CN": "最新记录优先 · 显示本地时间；展开可查看 UTC",
+    en: "Newest first. Local time shown; expand for UTC.",
+    "zh-CN": "最新记录在前。默认显示本地时间，展开可查看 UTC。",
   },
   eventsExcluded: {
-    en: "Events excluded by model or channel filter",
-    "zh-CN": "按模型或渠道筛选时不显示事件",
+    en: "Events excluded by model or channel filter.",
+    "zh-CN": "按模型或渠道筛选时不显示事件。",
   },
   noMatchingRecords: {
     en: "No records match these filters.",
@@ -98,8 +98,8 @@ const messages = {
   recordPages: { en: "Record pages", "zh-CN": "明细分页" },
   pageStatus: { en: "Page {page}", "zh-CN": "第 {page} 页" },
   pageSummary: {
-    en: "Page {page} of {pages} · {count} records",
-    "zh-CN": "第 {page} 页，共 {pages} 页 · {count} 条记录",
+    en: "Page {page} of {pages} ({count} records)",
+    "zh-CN": "第 {page} 页，共 {pages} 页（{count} 条记录）",
   },
   first: { en: "First", "zh-CN": "首页" },
   previous: { en: "Previous", "zh-CN": "上一页" },
@@ -138,8 +138,8 @@ const messages = {
   notAvailable: { en: "Not available", "zh-CN": "不可用" },
   totalTokens: { en: "Total tokens", "zh-CN": "Token 总数" },
   promptOutput: {
-    en: "{prompt} prompt · {output} output",
-    "zh-CN": "提示词 {prompt} · 输出 {output}",
+    en: "{prompt} prompt, {output} output",
+    "zh-CN": "提示词 {prompt}，输出 {output}",
   },
   weightedShare: { en: "Weighted cache read share", "zh-CN": "加权缓存读取占比" },
   promptRecords: {
@@ -150,8 +150,8 @@ const messages = {
   usageRecords: { en: "Usage records", "zh-CN": "用量记录" },
   recordsByUnit: { en: "{unit} records", "zh-CN": "{unit}记录" },
   pricedRecords: {
-    en: "{priced} priced · {unpriced} unpriced",
-    "zh-CN": "{priced} 条有费用数据 · {unpriced} 条无费用数据",
+    en: "{priced} priced, {unpriced} unpriced",
+    "zh-CN": "{priced} 条有费用数据，{unpriced} 条无费用数据",
   },
   noUsageRecords: { en: "No usage records returned.", "zh-CN": "未返回用量记录。" },
   recordsPriced: {
@@ -180,10 +180,9 @@ const messages = {
   call: { en: "call", "zh-CN": "次调用" },
   calls: { en: "calls", "zh-CN": "次调用" },
   cacheReadShareValue: { en: "{value} cache read share", "zh-CN": "缓存读取占比 {value}" },
-  cacheShareUnavailable: {
-    en: "Cache read share unavailable",
-    "zh-CN": "缓存读取占比不可用",
-  },
+  cacheShareUnavailable: { en: "cache read share unavailable", "zh-CN": "缓存读取占比不可用" },
+  modelEntity: { en: "model", "zh-CN": "模型" },
+  sessionEntity: { en: "session", "zh-CN": "会话" },
   rankedTotalsLabel: { en: "Ranked {entity} totals", "zh-CN": "{entity} 用量排行" },
   noTotalsReturned: {
     en: "No {entity} totals returned",
@@ -233,9 +232,9 @@ const messages = {
       "加权缓存读取占比：{read} 个缓存读取 Token ÷ {prompt} 个提示词 Token（未缓存输入、缓存读取和缓存写入之和）。98% 基准仅供参考。",
   },
   inferenceDetail: {
-    en: "Inferences with ≥96% cache reads: {share} · {at96} of {eligible} eligible. Only inferences with prompt tokens are eligible. The 99% benchmark is for reference only.",
+    en: "Inferences with ≥96% cache reads: {share} ({at96} of {eligible} eligible). Only inferences with prompt tokens are eligible. The 99% benchmark is for reference only.",
     "zh-CN":
-      "缓存读取占比 ≥96% 的推理：{share} · {eligible} 次纳入统计的推理中有 {at96} 次达到该比例。仅统计含提示词 Token 的推理。99% 基准仅供参考。",
+      "缓存读取占比 ≥96% 的推理：{share}，{eligible} 次纳入统计的推理中有 {at96} 次达到该比例。仅统计含提示词 Token 的推理。99% 基准仅供参考。",
   },
   pricingDetail: {
     en: "Price bases are not added together. API-equivalent costs are not account charges. A dash means no priced records for that basis.",

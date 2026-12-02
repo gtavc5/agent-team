@@ -7,6 +7,7 @@ import { PI_PANEL_CONTEXT_TYPE } from "./pi-recovery";
 import { formatReportMarker, type DispatchAttempt, type PromptEnvelope } from "./types";
 
 import { readRegular, readBounded } from "../storage/regular";
+
 export function attachments(dir: string | undefined, ids: string[] = [], encode = true) {
   if (!ids.length) return;
   const oversized = "Pi prompt images exceed the 12 MiB raw-byte budget";
@@ -27,10 +28,13 @@ export function attachments(dir: string | undefined, ids: string[] = [], encode 
     return { type: "image" as const, mimeType: `image/${kind}`, data };
   });
 }
+
 export function validatePiAttachments(dir: string | undefined, ids: string[]) {
   attachments(dir, ids, false);
 }
+
 export type NativeSession = { file: string; id: string };
+
 export function entries(
   session: NativeSession | undefined,
   cwd: string,
@@ -54,6 +58,7 @@ export function entries(
     throw new Error("Pi session header does not match this workspace");
   return data.map((line) => JSON.parse(line) as SessionEntry);
 }
+
 // pi-subagents stores default child sessions below the parent's filename stem.
 // A reported path does not grant access to other Pi sessions or custom roots.
 export function readChildSession(
@@ -81,6 +86,7 @@ export function readChildSession(
     if (fs.realpathSync(expected) !== expected) return;
     const before = fs.lstatSync(expected, { bigint: true });
     if (!before.isFile() || before.nlink !== 1n) return;
+    // Re-verify dev/ino and realpath on the open fd to close symlink/hardlink swap races.
     readRegular(expected, (fd, size) => {
       const stat = fs.fstatSync(fd, { bigint: true });
       if (
@@ -111,6 +117,9 @@ export function dispatchAttempt(
     piSession,
   };
 }
+
+// Inspect entries appended after `beforeEntryCount` to determine whether an interrupted turn
+// already durably persisted its user message or panel report context in Pi's JSONL log.
 export function persistedInput(attempt: DispatchAttempt, cwd: string, expected?: string): boolean {
   const { piSession, reportId, beforeEntryCount } = attempt;
   if (!piSession || !Number.isSafeInteger(beforeEntryCount) || beforeEntryCount < 0) return false;
@@ -123,5 +132,6 @@ export function persistedInput(attempt: DispatchAttempt, cwd: string, expected?:
     return reportId ? text.startsWith(formatReportMarker(reportId)) : text === expected;
   });
 }
+
 export const hasPersistedPiReport = (attempt: DispatchAttempt, cwd: string) =>
   !!attempt.reportId && persistedInput(attempt, cwd);

@@ -2,6 +2,7 @@ import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import { piUsage } from "../session/usage-observation";
 import { insertObservation } from "./ledger";
+import { piSessionHeaderId } from "./workspace-bindings";
 import type { UsagePricingConfig } from "../config/config";
 
 // Pi appends newline-terminated JSON. Commit a byte offset only after the whole line:
@@ -11,6 +12,7 @@ export function importPiFile(
   prices: UsagePricingConfig,
   file: string,
   sessionId: string,
+  subagent = false,
 ): boolean {
   const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
@@ -18,6 +20,7 @@ export function importPiFile(
     if (!stat.isFile()) return false;
     const identity = `${stat.dev}:${stat.ino}`;
     const fileSize = Number(stat.size);
+
     const cursor = db
       .prepare("SELECT inode,offset,partial FROM pi_cursor WHERE session=?")
       .get(sessionId);
@@ -25,6 +28,7 @@ export function importPiFile(
     let offset = same ? Number(cursor.offset) : 0;
     let partial = same && Boolean(cursor.partial);
     if (offset === fileSize) return !partial;
+
     const buffer = Buffer.allocUnsafe(65536);
     let chunks: Buffer[] = [],
       size = 0,
@@ -41,6 +45,7 @@ export function importPiFile(
         size += end - pos;
         if (size <= 8 * 1024 * 1024) chunks.push(Buffer.from(chunk.subarray(pos, end)));
         if (lf === -1) break;
+
         let row: Record<string, unknown> | undefined;
         if (size <= 8 * 1024 * 1024) {
           try {
@@ -51,15 +56,11 @@ export function importPiFile(
             /* malformed record */
           }
         }
+
+        // Verify the JSONL session header at byte 0; latch `partial` if any subsequent newline-
+        // terminated record is corrupted or oversized so callers report incomplete coverage.
         if (start === 0) {
-          // Fork files can include copied responses; do not count that ancestry as new work.
-          if (
-            row?.type !== "session" ||
-            row.version !== 3 ||
-            row.id !== sessionId ||
-            row.parentSession
-          )
-            return false;
+          if (piSessionHeaderId(row, subagent) !== sessionId) return false;
         } else if (!row || typeof row.id !== "string") partial = true;
         else if (row.type === "message" && row.message && typeof row.message === "object") {
           const fact = piUsage(sessionId, row.message as Record<string, unknown>, row.id);
@@ -86,6 +87,7 @@ export function importPiFile(
             JSON.stringify(event),
           );
         }
+
         consumed = offset + lf + 1;
         start = consumed;
         chunks = [];
@@ -94,6 +96,7 @@ export function importPiFile(
       }
       offset += n;
     }
+
     db.prepare("INSERT OR REPLACE INTO pi_cursor VALUES(?,?,?,?)").run(
       sessionId,
       identity,

@@ -2,7 +2,12 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
-import { TELEMETRY_ACTIONS, TELEMETRY_LAYOUTS, TELEMETRY_OUTCOMES } from "../shared/telemetry.ts";
+import {
+  TELEMETRY_ACTIONS,
+  TELEMETRY_LAYOUTS,
+  TELEMETRY_MAX_ACTION_GAP,
+  TELEMETRY_OUTCOMES,
+} from "../shared/telemetry.ts";
 import { assertCurrentLayout, yaatLayout } from "../service/src/storage/layout.ts";
 import { jsonLine } from "./capture-io.ts";
 
@@ -185,6 +190,42 @@ function object(value: unknown): Row {
   return value as Row;
 }
 
+const MAX_JOURNEY_ROWS = 32;
+
+class NoJourneyWindow extends Error {
+  constructor() {
+    super("No contiguous telemetry window contains both a workspace switch and a composer send.");
+  }
+}
+
+function readJourneyWindow(db: DatabaseSync): Row[] {
+  // Rank the raw rows, including actions the tiny journey won't project. At each
+  // candidate end, both anchors must be inside its contiguous, bounded suffix.
+  const rows = db
+    .prepare(
+      `
+    WITH ranked AS (
+      SELECT *, row_number() OVER tab AS n, ts - lag(ts) OVER tab AS gap
+      FROM ui_events WINDOW tab AS (PARTITION BY tab_run_id ORDER BY ts, id)
+    ), candidates AS (
+      SELECT id, ts, tab_run_id, n,
+        max(n - ${MAX_JOURNEY_ROWS - 1}, max(n) FILTER (WHERE gap IS NULL OR gap > ${TELEMETRY_MAX_ACTION_GAP}) OVER tab) AS first,
+        max(n) FILTER (WHERE action IN ('workspace.switch', 'workspace.sidebar_switch')) OVER tab AS last_switch,
+        max(n) FILTER (WHERE action IN ('chat.send', 'chat.send_quote_same', 'chat.send_quote_cross')) OVER tab AS last_send
+      FROM ranked WINDOW tab AS (PARTITION BY tab_run_id ORDER BY n ROWS UNBOUNDED PRECEDING)
+    ), chosen AS (
+      SELECT tab_run_id, n, first FROM candidates
+      WHERE last_switch >= first AND last_send >= first ORDER BY ts DESC, id DESC LIMIT 1
+    )
+    SELECT r.ts, r.tab_run_id, r.layout, r.action, r.outcome FROM chosen c JOIN ranked r
+      ON r.tab_run_id = c.tab_run_id AND r.n BETWEEN c.first AND c.n ORDER BY r.n
+  `,
+    )
+    .all();
+  if (!rows.length) throw new NoJourneyWindow();
+  return rows.map(object);
+}
+
 export function exportCorpus(
   base: string,
   indices: number[],
@@ -232,23 +273,7 @@ export function exportCorpus(
   }
   const telemetry = ((): Row[] => {
     using db = new DatabaseSync(layout.telemetryFile, { readOnly: true });
-    // Keep a contiguous recent action sequence from the most active tab which
-    // performed both actions. No joins on workspace or prompt content exist.
-    return db
-      .prepare(
-        `
-      SELECT ts, tab_run_id, layout, action, outcome FROM ui_events
-      WHERE tab_run_id = (
-        SELECT tab_run_id FROM ui_events GROUP BY tab_run_id
-        HAVING count(CASE WHEN action = 'workspace.switch' THEN 1 END) > 0
-           AND count(CASE WHEN action = 'chat.send' THEN 1 END) > 0
-        ORDER BY count(*) DESC, max(id) DESC LIMIT 1
-      ) ORDER BY ts DESC, id DESC LIMIT 32
-    `,
-      )
-      .all()
-      .reverse()
-      .map(object);
+    return readJourneyWindow(db);
   })();
   const serialized = jsonLine(redactCorpus({ workspaces, telemetry }));
   if (Buffer.byteLength(serialized) - 1 > 1024 * 1024)
@@ -262,9 +287,21 @@ const journeyActions = new Set([
   "chat.send",
   "chat.stop",
   "chat.cancel_queued",
+  "chat.quote",
   "chat.quote_jump",
   "chat.history_page",
   "chat.diagram_preview",
+  "trace.step_toggle",
+  "panel.diff",
+  "panel.close",
+  "chat.file_link",
+  "files.ask",
+  "panel.board",
+  "board.ask_lead",
+  "search.start",
+  "search.jump",
+  "chat.send_quote_same",
+  "chat.send_quote_cross",
 ]);
 const journeyKinds = ["user", "agent", "system"] as const;
 type JourneyKind = (typeof journeyKinds)[number];
@@ -276,9 +313,12 @@ const isJourneyKind = (value: unknown): value is JourneyKind =>
 // identifiers (even aliases), or any other metadata from the structural export.
 export function projectJourney(corpus: AnonCorpus): JourneyCorpus {
   return {
-    actions: corpus.telemetry.flatMap(({ action }) =>
-      typeof action === "string" && journeyActions.has(action) ? [action] : [],
-    ),
+    actions: corpus.telemetry.flatMap(({ action, outcome }) => {
+      if (action === "workspace.sidebar_switch") return ["workspace.switch"];
+      // Legacy trigger rows do not distinguish page openings from subview changes.
+      if (action === "panel.board" && outcome !== "open") return [];
+      return typeof action === "string" && journeyActions.has(action) ? [action] : [];
+    }),
     history: corpus.workspaces.map(({ messages }) =>
       messages.flatMap(({ kind }) => (isJourneyKind(kind) ? [kind] : [])),
     ),
@@ -290,7 +330,7 @@ export function assertJourneyCorpus(value: unknown): asserts value is JourneyCor
   if (
     Object.keys(row).sort().join(",") !== "actions,history" ||
     !Array.isArray(row.actions) ||
-    row.actions.length > 32 ||
+    row.actions.length > MAX_JOURNEY_ROWS ||
     !row.actions.every((v) => typeof v === "string" && journeyActions.has(v)) ||
     !Array.isArray(row.history) ||
     row.history.length < 1 ||
@@ -331,10 +371,12 @@ function run(args: string[]): void {
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   try {
     run(process.argv.slice(2));
-  } catch {
+  } catch (error) {
     // Never print raw SQLite, JSON parse exceptions or operator paths.
     console.error(
-      "Corpus export rejected. Check source databases, ordinal/sequence selections, size limit and that the output path does not exist.",
+      error instanceof NoJourneyWindow
+        ? error.message
+        : "Corpus export rejected. Check source databases, ordinal/sequence selections, size limit and that the output path does not exist.",
     );
     process.exitCode = 1;
   }

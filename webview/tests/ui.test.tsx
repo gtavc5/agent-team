@@ -1,9 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { act, render, fireEvent } from "@testing-library/react";
 import { EventItem, BannerItem } from "../src/chat/messages";
-import { Sidebar, SidebarProps, SystemStatusPanel } from "../src/sidebar/Sidebar";
+import { Sidebar, SidebarProps } from "../src/sidebar/Sidebar";
+import { SystemStatusPanel } from "../src/sidebar/SidebarDebug";
 import { ConfirmDialog } from "../src/workspace/dialogs";
-import type { Message, StreamEvent, Workspace } from "../src/state/useServer";
+import type { Message, StreamEvent } from "../src/state/useServer";
 import { formatPiToolUse } from "../../service/src/session/pi-tool-format";
 import { applyEventsToMessage } from "../src/state/stream";
 import {
@@ -39,7 +40,7 @@ describe("EventItem", () => {
     const load = vi.fn();
     const call = { toolName: "Read", content: "**Read** `a.ts`" };
     const view = render(viewTool({ ...call, resultLength: 12000 }, load));
-    fireEvent.click(view.getByText(/^Result · 12k chars/));
+    fireEvent.click(view.getByText(/^Result \(12k chars\)/));
     expect(load).toHaveBeenCalledOnce();
     expect(view.container.querySelector(".event-result")).toBeNull();
     view.rerender(viewTool({ ...call, toolResult: "file body" }, load));
@@ -191,23 +192,12 @@ describe("streaming turn footer", () => {
 });
 
 const SIDEBAR_NOW = 1_800_000_000_000;
-const sidebarWorkspace = (id: string, fields: Partial<Workspace> = {}) =>
-  workspace(id, {
-    git: null,
-    pr: null,
-    createdAt: SIDEBAR_NOW - 1000,
-    lastMessageAt: SIDEBAR_NOW - 1000,
-    ...fields,
-  });
 const sidebarFixture = (fields: Partial<SidebarProps>) =>
   sidebarProps({ now: SIDEBAR_NOW, ...fields }, () => vi.fn());
 
 describe("Sidebar archived section", () => {
   const props = sidebarFixture({
-    workspaces: [
-      sidebarWorkspace("live"),
-      sidebarWorkspace("dusty", { archivedAt: SIDEBAR_NOW - 1 }),
-    ],
+    workspaces: [workspace("live"), workspace("dusty", { archivedAt: SIDEBAR_NOW - 1 })],
     activeWsId: "live",
   });
 
@@ -260,7 +250,7 @@ describe("ConfirmDialog", () => {
 describe("Sidebar group quick-create", () => {
   it("offers a + on each folder group that creates in that folder without toggling it", () => {
     const props = sidebarFixture({
-      workspaces: [sidebarWorkspace("w", { cwd: "/home/me/repo" })],
+      workspaces: [workspace("w", { cwd: "/home/me/repo" })],
       activeWsId: "w",
     });
     const { getByTitle } = render(<Sidebar {...props} />);
@@ -280,7 +270,7 @@ describe("message status row", () => {
     );
     const chip = container.querySelector(".ctx-chip")!;
     expect(chip.getAttribute("title")).toBe("Context estimate: 449 / 272,000 tokens");
-    expect(chip.textContent).toBe("ctx 449 / 272k · 0%");
+    expect(chip.textContent).toBe("ctx 449 / 272k (0%)");
     expect(chip.textContent).not.toContain("~");
     rerender(view({ context: null }));
     expect(container.querySelector(".ctx-chip")?.textContent).toBe("ctx unknown");
@@ -413,7 +403,7 @@ describe("live thinking", () => {
     const before = items();
     expect(before.map((e) => e.tagName)).toEqual(["DIV", "P", "DIV"]);
     expect(before[1].textContent).toBe("Found it.");
-    expect(before[2].textContent).toMatch(/^▸Thinking · \d+s$/);
+    expect(before[2].textContent).toMatch(/^▸Thinking \d+s$/);
     expect(container.querySelector(".turn-footer")).toBeNull();
     rerender(
       viewLive({
@@ -443,7 +433,7 @@ describe("live thinking", () => {
     const a = render(viewMessage(streamed));
     const b = render(viewMessage(snapshot));
     const header = (root: HTMLElement) => root.querySelector(".step-header")?.textContent;
-    expect(header(a.container)).toContain("Thinking · 4s");
+    expect(header(a.container)).toContain("Thinking 4s");
     expect(header(b.container)).toBe(header(a.container));
     expect(b.container.querySelector(".turn-footer")).toBeNull();
     b.rerender(viewMessage(applyEventsToMessage(snapshot, [thought("Next check.", 26_000)])));

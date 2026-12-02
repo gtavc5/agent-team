@@ -1,3 +1,4 @@
+import { tPanel } from "../i18n/panels";
 import type { AgentInfo, RunState } from "../state/useServer";
 
 type Rgb = readonly [number, number, number];
@@ -114,17 +115,17 @@ export function agentQueues(a: AgentInfo): boolean {
 // the transcript, not squeezed into the pill.
 export function pillLabel(a: AgentInfo, connected: boolean): string {
   const s = agentState(a);
-  if (s === "working") return a.activity ?? "working";
-  if (s === "waiting") return "waiting";
-  if (s === "sleeping") return "sleeping";
-  return connected ? "online" : "offline";
+  if (s === "working") return a.activity ?? tPanel("stateWorking");
+  if (s === "waiting") return tPanel("stateWaiting");
+  if (s === "sleeping") return tPanel("stateSleeping");
+  return tPanel(connected ? "stateOnline" : "stateOffline");
 }
 
 // Full label for the message header: includes the activity text.
 export function stateLabel(a: AgentInfo, connected: boolean): string {
   const s = agentState(a);
-  if (s === "working") return a.activity ?? "working";
-  if (s === "waiting") return a.activity ?? "waiting on background work";
-  if (s === "sleeping") return a.activity ?? "sleeping";
-  return connected ? "online" : "offline";
+  if (s === "working") return a.activity ?? tPanel("stateWorking");
+  if (s === "waiting") return a.activity ?? tPanel("stateWaitingFull");
+  if (s === "sleeping") return a.activity ?? tPanel("stateSleeping");
+  return tPanel(connected ? "stateOnline" : "stateOffline");
 }

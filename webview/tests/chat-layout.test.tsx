@@ -19,13 +19,13 @@ it("keeps live tool time in sync and clears it when a turn stops with the tool o
     const { container, rerender, unmount } = render(<MessageItem msg={msg} agents={[author]} />);
     const elapsed = () =>
       [".turn-footer", ".event-time"].map((s) => container.querySelector(s)?.textContent);
-    expect(elapsed()).toEqual(["Cursor · 37s", undefined]);
+    expect(elapsed()).toEqual(["Cursor 37s", undefined]);
     fireEvent.click(container.querySelector(".step-header")!);
-    expect(elapsed()).toEqual(["Cursor · 37s", "37s"]);
+    expect(elapsed()).toEqual(["Cursor 37s", "37s"]);
     advanceTime(25_000);
-    expect(elapsed()).toEqual(["Cursor · 1m 2s", "1m 2s"]);
-    rerender(<MessageItem msg={msg} agents={[{ ...author, activity: "Bash · 40s" }]} />);
-    expect(elapsed()).toEqual(["Bash · 40s", "1m 2s"]);
+    expect(elapsed()).toEqual(["Cursor 1m 2s", "1m 2s"]);
+    rerender(<MessageItem msg={msg} agents={[{ ...author, activity: "Bash 40s" }]} />);
+    expect(elapsed()).toEqual(["Bash 40s", "1m 2s"]);
     const ended = { ...call, toolResult: "done", durationMs: 63_000 };
     rerender(<MessageItem msg={{ ...msg, events: [ended] }} agents={[author]} />);
     expect(elapsed()).toEqual([undefined, "1m 3s"]);

@@ -8,20 +8,25 @@ import { retireOnEof } from "./retire";
 import { windowsPiEntry } from "./pi-package-entry";
 import { optional } from "./pi-values";
 export { LfJsonLineDecoder, MAX_FRAME_BYTES, PiRpcFrameError } from "./lf-json";
+
 export type PiRpcImage = { type: "image"; data: string; mimeType: string };
+
 type PromptOptions = {
   timeoutMs?: number;
   images?: PiRpcImage[];
   onBeforeWrite?: () => void;
   onStarted?: () => void;
 };
+
 export type PiTransport = {
   stdin: Writable;
   stdout: Readable;
   stderr?: Readable;
   child?: ChildProcess;
 };
+
 type ClientOptions = { requestTimeoutMs?: number; maxFrameBytes?: number };
+
 export type PiRpcSpawnOptions = ClientOptions & {
   binary?: string;
   args?: string[];
@@ -29,13 +34,16 @@ export type PiRpcSpawnOptions = ClientOptions & {
   env?: NodeJS.ProcessEnv;
   detached?: boolean;
 };
+
 export class PiRpcResponseError extends Error {}
+
 type Fields = Record<string, unknown>;
 type Success = Extract<RpcResponse, { success: true }>;
 export type Command = Success["command"];
 export type Payload<C extends Command> =
   Extract<Success, { command: C }> extends { data: infer T } ? T : void;
 type Pending = { command: string; finish: (error?: Error, data?: unknown) => void };
+
 const asError = (error: unknown) => (error instanceof Error ? error : new Error(String(error)));
 
 export class PiRpcClient extends EventEmitter {
@@ -44,10 +52,12 @@ export class PiRpcClient extends EventEmitter {
   private writes = Promise.resolve();
   private nextId = 0;
   private stderrTail = "";
+
   retire() {
     const { child, stdin } = this.transport;
     return child ? retireOnEof(child, stdin) : this.shutdown();
   }
+
   constructor(
     private readonly transport: PiTransport,
     private readonly options: ClientOptions = {},
@@ -64,18 +74,22 @@ export class PiRpcClient extends EventEmitter {
       }
       for (const frame of frames) this.dispatch(frame);
     };
+
     stdout.on("data", (chunk: Buffer | string) => read(() => decoder.push(chunk)));
     stdout.on("end", () => {
       read(() => decoder.end());
       const exit = child?.exitCode ?? child?.signalCode;
       this.fail(new Error(exit != null ? `Pi process exited (${exit})` : "Pi RPC stdout ended"));
     });
+
     for (const [name, stream] of Object.entries({ stdin, stdout })) {
       stream.on("error", (error: unknown) => this.fail(asError(error)));
       stream.on("close", () => {
+        // Closing stdin intentionally during shutdown (`writableEnded`) is not a transport failure.
         if (name !== "stdin" || !stdin.writableEnded) this.fail(new Error(`Pi RPC ${name} closed`));
       });
     }
+
     stderr?.on("data", (chunk: Buffer | string) => {
       this.stderrTail = (this.stderrTail + chunk.toString()).slice(-2048);
       this.emit("stderr", chunk.toString());
@@ -87,6 +101,9 @@ export class PiRpcClient extends EventEmitter {
       this.fail(new Error(`Pi process exited (${code ?? signal ?? "unknown"})`)),
     );
   }
+
+  // Make Pi its own POSIX process-group leader so shutdown's `kill(-pid)` reaps foreground
+  // tool descendants without signaling YAAT or separately-detached `pi-subagents` runners.
   static spawn(options: PiRpcSpawnOptions = {}): PiRpcClient {
     const { binary = "pi", args = ["--mode", "rpc"], cwd, env, detached = true } = options;
     const entry = windowsPiEntry(binary, env);
@@ -104,11 +121,15 @@ export class PiRpcClient extends EventEmitter {
     const { stdin, stdout, stderr } = child;
     return new PiRpcClient({ stdin, stdout, stderr, child }, options);
   }
+
   input<C extends "prompt" | "steer">(command: C, message: string, options: PromptOptions = {}) {
     return this.call(command, { message, images: options.images }, options);
   }
+
   getSessionStats = async (): Promise<Fields> => ({ ...(await this.call("get_session_stats")) });
+
   sendExtensionUIResponse = (response: RpcExtensionUIResponse) => this.write(response);
+
   call<C extends Command>(
     command: C,
     fields?: Fields,
@@ -136,6 +157,7 @@ export class PiRpcClient extends EventEmitter {
       }).catch((error) => finish(asError(error)));
     });
   }
+
   private write(message: Fields, beforeWrite?: () => void): Promise<void> {
     const signal = this.closed.signal;
     const write = this.writes.then(async () => {
@@ -147,6 +169,7 @@ export class PiRpcClient extends EventEmitter {
     this.writes = write.catch(() => undefined);
     return write;
   }
+
   private dispatch(frame: unknown): void {
     const response = frame as Fields | null;
     if (response?.type !== "response") {
@@ -163,6 +186,7 @@ export class PiRpcClient extends EventEmitter {
     else if (success === true) pending.finish(undefined, data);
     else pending.finish(new PiRpcResponseError(String(error)));
   }
+
   private fail(error: Error): void {
     if (this.closed.signal.aborted) return;
     const reason = this.stderrTail
@@ -172,6 +196,7 @@ export class PiRpcClient extends EventEmitter {
     for (const pending of this.pending.values()) pending.finish(reason);
     this.emit("closed", reason);
   }
+
   async shutdown(totalTimeoutMs = 10_000): Promise<void> {
     const { child, stdin } = this.transport;
     const alive = () => child?.exitCode === null && child.signalCode === null;

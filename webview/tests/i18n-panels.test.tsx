@@ -1,8 +1,10 @@
-import { act, fireEvent, render, waitFor, within } from "@testing-library/react";
+import { agent, workspace } from "./helpers/fixtures";
+import { agentsActions as makeActions } from "./helpers/agentsPanel";
+import { cleanup, act, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { resetLocaleForTests, setLocaleOverride, setServerLanguage } from "../src/i18n";
 import { panelMessages, tPanel } from "../src/i18n/panels";
-import { AgentsPanel, type AgentsPanelActions } from "../src/panels/AgentsPanel";
+import { AgentsPanel } from "../src/panels/AgentsPanel";
 import { ChangeCount, ChangesList, DiffView, type Changes } from "../src/panels/ChangesView";
 import { FilesPanel, type FileView } from "../src/panels/FilesPanel";
 import { Rail } from "../src/panels/Rail";
@@ -13,48 +15,17 @@ import type { AgentInfo, ModelOption, Project, Workspace } from "../src/state/us
 
 const NOW = 1_800_000_000_000;
 
-const makeAgent = (id: string, over: Partial<AgentInfo> = {}): AgentInfo => ({
-  id,
-  name: id,
-  model: "claude-opus-5-5",
-  avatar: "A",
-  color: "#fff",
-  isDefault: true,
-  ...over,
-});
-
-const makeWorkspace = (id: string, over: Partial<Workspace> = {}): Workspace => ({
-  id,
-  name: id,
-  project: "repo",
-  hostId: "local",
-  cwd: `/home/me/work/${id}`,
-  git: null,
-  pr: null,
-  agents: [makeAgent(`${id}-a`)],
-  messages: [],
-  createdAt: NOW - 60_000,
-  lastMessageAt: NOW - 60_000,
-  ...over,
-});
-
-const makeActions = (): AgentsPanelActions => ({
-  onOpen: vi.fn(),
-  onStop: vi.fn(),
-  onArchive: vi.fn(),
-  onRestore: vi.fn(),
-  onSetReporting: vi.fn(),
-  onAddAgent: vi.fn(),
-  onClearContext: vi.fn(),
-  onRemoveAgent: vi.fn(),
-  onSetModel: vi.fn(),
-  onSetEffort: vi.fn(),
-  onStopTask: vi.fn(),
-  onCancelWake: vi.fn(),
-  onStopAll: vi.fn(),
-});
-
+const makeAgent = (id: string, over: Partial<AgentInfo> = {}) => agent(id, { name: id, ...over });
+const makeWorkspace = (id: string, over: Partial<Workspace> = {}) =>
+  workspace(id, {
+    cwd: `/home/me/work/${id}`,
+    agents: [makeAgent(`${id}-a`)],
+    createdAt: NOW - 60_000,
+    lastMessageAt: NOW - 60_000,
+    ...over,
+  });
 afterEach(() => {
+  cleanup();
   resetLocaleForTests();
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -93,11 +64,11 @@ describe("Rail and SidePanel localization", () => {
   it("localizes SidePanel controls and tooltips in zh-CN and falls back to en", () => {
     vi.stubGlobal("innerWidth", 1440);
     setLocaleOverride("zh-CN");
-    const { container, rerender } = render(
+    const panel = (title: string, maximized = false) => (
       <SidePanel
-        title="文件"
+        title={title}
+        maximized={maximized}
         pinned={false}
-        maximized={false}
         inset={260}
         width={null}
         onPin={vi.fn()}
@@ -106,10 +77,11 @@ describe("Rail and SidePanel localization", () => {
         onWidth={vi.fn()}
       >
         <div>body</div>
-      </SidePanel>,
+      </SidePanel>
     );
+    const { container, rerender } = render(panel("文件"));
     expect(container.querySelector(".side-panel-resize")!.getAttribute("title")).toBe(
-      "拖动调整宽度 · 双击恢复自动宽度",
+      "拖动调整宽度，双击恢复自动宽度",
     );
     expect(container.querySelector(".side-panel-max")!.getAttribute("title")).toBe(
       "在聊天区域最大化",
@@ -121,21 +93,7 @@ describe("Rail and SidePanel localization", () => {
       "关闭 文件",
     );
 
-    rerender(
-      <SidePanel
-        title="文件"
-        pinned={false}
-        maximized
-        inset={260}
-        width={null}
-        onPin={vi.fn()}
-        onMaximize={vi.fn()}
-        onClose={vi.fn()}
-        onWidth={vi.fn()}
-      >
-        <div>body</div>
-      </SidePanel>,
-    );
+    rerender(panel("文件", true));
     expect(container.querySelector(".side-panel-max")!.getAttribute("title")).toBe(
       "还原到聊天侧边",
     );
@@ -144,21 +102,7 @@ describe("Rail and SidePanel localization", () => {
     act(() => {
       window.dispatchEvent(new Event("resize"));
     });
-    rerender(
-      <SidePanel
-        title="Files"
-        pinned={false}
-        maximized={false}
-        inset={260}
-        width={null}
-        onPin={vi.fn()}
-        onMaximize={vi.fn()}
-        onClose={vi.fn()}
-        onWidth={vi.fn()}
-      >
-        <div>body</div>
-      </SidePanel>,
-    );
+    rerender(panel("Files"));
     expect(container.querySelector(".side-panel-pin")!.getAttribute("title")).toBe(
       "窗口过窄，无法固定在聊天侧边",
     );
@@ -197,19 +141,19 @@ describe("scope localization", () => {
     const archived = makeWorkspace("old", { archivedAt: NOW - 10 });
 
     expect(stateSummary(["working", "waiting", "sleeping"])).toBe(
-      "1 working · 1 waiting · 1 sleeping",
+      "1 working, 1 waiting, 1 sleeping",
     );
     expect(stateSummary(["idle"])).toBe("idle");
-    expect(scopeSummary([lead, worker], project)).toBe("yaat · 2 sessions · 1 working · 1 waiting");
-    expect(scopeSummary([solo], undefined)).toBe("solo · 1 agent · idle");
-    expect(scopeSummary([archived], undefined)).toBe("old · archived");
+    expect(scopeSummary([lead, worker], project)).toBe("yaat — 2 sessions, 1 working, 1 waiting");
+    expect(scopeSummary([solo], undefined)).toBe("solo — 1 agent, idle");
+    expect(scopeSummary([archived], undefined)).toBe("old (archived)");
 
     setServerLanguage("zh-CN");
-    expect(stateSummary(["working", "waiting", "sleeping"])).toBe("1 工作中 · 1 等待中 · 1 休眠中");
+    expect(stateSummary(["working", "waiting", "sleeping"])).toBe("1 工作中，1 等待中，1 休眠中");
     expect(stateSummary(["idle"])).toBe("空闲");
-    expect(scopeSummary([lead, worker], project)).toBe("yaat · 2 个会话 · 1 工作中 · 1 等待中");
-    expect(scopeSummary([solo], undefined)).toBe("solo · 1 个代理 · 空闲");
-    expect(scopeSummary([archived], undefined)).toBe("old · 已归档");
+    expect(scopeSummary([lead, worker], project)).toBe("yaat：2 个会话，1 工作中，1 等待中");
+    expect(scopeSummary([solo], undefined)).toBe("solo：1 个代理，空闲");
+    expect(scopeSummary([archived], undefined)).toBe("old（已归档）");
   });
 });
 
@@ -286,7 +230,7 @@ describe("AgentsPanel and SessionTasks localization", () => {
       />,
     );
 
-    expect(container.querySelector(".ap-archived summary")!.textContent).toBe("已归档 · 1");
+    expect(container.querySelector(".ap-archived summary")!.textContent).toBe("已归档（1）");
     const activeCard = within(container.querySelector('[aria-label="modules"]') as HTMLElement);
     expect(activeCard.getByLabelText("折叠 modules")).toBeTruthy();
     expect(activeCard.getByTitle("打开此会话")).toBeTruthy();
@@ -298,7 +242,7 @@ describe("AgentsPanel and SessionTasks localization", () => {
     expect(activeCard.getByText("Codex（未登录）")).toBeTruthy();
     expect(activeCard.getByLabelText("清空 kisara 的上下文")).toBeTruthy();
     expect(activeCard.getByLabelText("移除 kisara")).toBeTruthy();
-    expect(activeCard.getByText("工作中 · 2 个后台任务")).toBeTruthy();
+    expect(activeCard.getByText("工作中，2 个后台任务")).toBeTruthy();
     expect(activeCard.getByText("终端")).toBeTruthy();
     expect(activeCard.getByText("监控")).toBeTruthy();
     expect(activeCard.getByLabelText("停止 npm test")).toBeTruthy();
@@ -330,7 +274,7 @@ describe("AgentsPanel and SessionTasks localization", () => {
         actions={makeActions()}
       />,
     );
-    expect(sealed.getByText("已封存 · 只读")).toBeTruthy();
+    expect(sealed.getByText("已封存（只读）")).toBeTruthy();
 
     // Overview folded tags + soon() in zh-CN vs en
     const overview = render(
@@ -345,7 +289,7 @@ describe("AgentsPanel and SessionTasks localization", () => {
       />,
     );
     expect(overview.container.querySelector(".ap-brief-tasks")!.textContent).toBe(
-      "2 个后台任务 · 12分钟后唤醒",
+      "2 个后台任务，12分钟后唤醒",
     );
     expect(soon(30_000)).toBe("30秒");
     expect(soon(75 * 60_000)).toBe("1小时15分钟");
@@ -374,7 +318,7 @@ describe("ChangesView and FilesPanel localization", () => {
       <ChangesList changes={changes} open={vi.fn()} closed={new Set()} toggle={vi.fn()} />,
     );
     expect(list.container.querySelector(".changes-head")!.textContent).toBe(
-      "对比 origin/main · 1 个文件",
+      "对比 origin/main 1 个文件",
     );
     expect(list.container.querySelector(".change-status")!.getAttribute("title")).toBe("已修改");
     expect(list.getByText("仅列出前一部分文件。")).toBeTruthy();
@@ -387,7 +331,7 @@ describe("ChangesView and FilesPanel localization", () => {
         toggle={vi.fn()}
       />,
     );
-    expect(empty.container.querySelector(".changes-head")!.textContent).toBe("未提交 · 0 个文件");
+    expect(empty.container.querySelector(".changes-head")!.textContent).toBe("未提交 0 个文件");
     expect(empty.getByText("无更改")).toBeTruthy();
 
     const binDiff = render(
@@ -460,6 +404,6 @@ describe("ChangesView and FilesPanel localization", () => {
 
     const bin = render(<FilesPanel wsId="w1" target={{ path: "/w/a.bin" }} roots={roots} />);
     await waitFor(() => expect(bin.getByText("查看原始文件")).toBeTruthy());
-    expect(bin.container.textContent).toContain("二进制文件 · 2.0 KB · 查看原始文件");
+    expect(bin.container.textContent).toContain("二进制文件（2.0 KB）。查看原始文件");
   });
 });

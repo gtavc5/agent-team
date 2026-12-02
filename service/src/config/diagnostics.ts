@@ -82,6 +82,7 @@ export function serviceReport(
     (entry) => packageName(entry) === PI_ACP_PACKAGE,
   );
   const acp = inspectAcpRuntime(settings?.binary ? { ...env, AGY_ACP_BIN: settings.binary } : env);
+
   report.facts.models = discovery
     ? {
         value: String(discovery.models.length),
@@ -92,6 +93,7 @@ export function serviceReport(
     value: acp.ready ? "executable found" : "not ready",
     source: "local executable check (no download)",
   };
+  // Redact invalid `AGY_ACP_BIN` overrides so typoed shell strings never leak into HTTP diagnostics.
   report.facts.acpRuntime = {
     value:
       acp.source === "env" && !acp.ready ? "invalid override (redacted)" : acp.value || "not found",
@@ -115,6 +117,7 @@ export function serviceReport(
             ? "config.toml: pi.default_model"
             : "available model catalog",
     };
+
   const managedHome = yaatLayout(baseDir).piHomeDir;
   const profile = inspectPiAcpProfile(managedHome, settings);
   report.facts.acpProfile = { value: profile.status, source: profile.path };
@@ -128,6 +131,7 @@ export function serviceReport(
       nextStep: "Repair the profile JSON, then restart the affected Pi session.",
     });
   }
+
   const hostHome = hostPaths(env).piAgent;
   let acpEnabled = false;
   try {
@@ -146,6 +150,7 @@ export function serviceReport(
       nextStep: "Check host Pi settings and the package paths in config.toml.",
     });
   }
+
   if (acpEnabled) {
     const auth = inspectPiAcpLocalAuth(hostHome, managedHome, env);
     report.facts.acpLocalAuth = {
@@ -172,12 +177,14 @@ export function serviceReport(
         "Check that the service user's Pi has pi-antigravity-acp-provider installed and enabled.",
     });
   }
+
   for (const [key, value] of Object.entries(config.server.proxy ?? {}))
     report.facts[key.toUpperCase()] = {
       value: value ? "set (redacted)" : "unset",
       source: `config.toml: server.proxy.${key}`,
     };
   report.issues.push(...(discovery?.issues ?? []));
+
   if (
     !acpExcluded &&
     !acp.ready &&

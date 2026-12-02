@@ -187,6 +187,8 @@ export interface SearchQuery {
   // Matching lines shown per hit, and lines of context around each.
   lines?: number;
   context?: number;
+  // False skips fallback elsewhere/tools count queries when hits is empty.
+  hints?: boolean;
 }
 
 export interface EntryInfo {
@@ -349,10 +351,20 @@ function matchingLines(text: string, q: SearchQuery, re: RegExp | null) {
 }
 
 const MANY_SESSIONS = 20;
+const MAIN_SAID_INDEX =
+  "create index if not exists entries_main_said_ts on entries (ts) where kind = 'said' and depth = 0";
 
 const escapeLike = (s: string) => s.replace(/[\\%_]/g, (c) => `\\${c}`);
 
+function containsExpr(column: string, term: string, caseSensitive?: boolean): [string, string] {
+  return caseSensitive
+    ? [`instr(${column}, ?) > 0`, term]
+    : [`instr(fold(${column}), ?) > 0`, term.toLowerCase()];
+}
+
 // The conditions of a query on `entries e`, all but the kinds when asked.
+// Put indexed/scalar predicates before text-scanning predicates so SQLite
+// rejects non-matching rows before decoding text or calling JS UDFs.
 function conditions(q: SearchQuery, withKinds = true) {
   const where: string[] = [];
   const params: SQLInputValue[] = [];
@@ -360,6 +372,35 @@ function conditions(q: SearchQuery, withKinds = true) {
     where.push(sql);
     params.push(...values);
   };
+  if (withKinds && q.kinds?.length) {
+    if (q.kinds.length === 1) add("e.kind = ?", q.kinds[0]);
+    else add("e.kind in (select value from json_each(?))", JSON.stringify(q.kinds));
+  }
+  if (q.depth) add(q.depth === "main" ? "e.depth = 0" : "e.depth > 0");
+  if (q.subagentTaskId != null) add("e.subagent_task_id = ?", q.subagentTaskId);
+  if (q.message) add("e.message = ?", q.message);
+  if (q.since != null) add("e.ts >= ?", q.since);
+  if (q.until != null) add("e.ts < ?", q.until);
+  if (q.sessions) {
+    // Over many sessions their index would fetch every entry of them all to
+    // sort it (1.6 s for a one-letter word over the whole history): walking
+    // entries_ts / entries_main_said_ts newest first stops at the limit
+    // instead. Over a few, the index is the short way.
+    if (q.sessions.length === 1) add("e.session = ?", q.sessions[0]);
+    else {
+      const many = q.sessions.length > MANY_SESSIONS;
+      add(
+        `${many ? "+" : ""}e.session in (select value from json_each(?))`,
+        JSON.stringify(q.sessions),
+      );
+    }
+  }
+  if (q.tool)
+    add(
+      "(lower(e.tool) = lower(?) or lower(e.tool) like ? escape '\\')",
+      q.tool,
+      `%\\_\\_${escapeLike(q.tool.toLowerCase())}`,
+    );
   const quote = (t: string) => `"${t.replace(/"/g, '""')}"`;
   // Trigrams: a word of fewer than three characters has none to look up.
   const indexed = q.terms.filter((t) => [...t].length >= 3);
@@ -369,39 +410,13 @@ function conditions(q: SearchQuery, withKinds = true) {
       indexed.map(quote).join(" "),
     );
   for (const t of q.terms) {
-    if (q.caseSensitive) add("instr(e.text, ?) > 0", t);
-    else if ([...t].length < 3) add("instr(fold(e.text), ?) > 0", t.toLowerCase());
+    if (q.caseSensitive || [...t].length < 3) add(...containsExpr("e.text", t, q.caseSensitive));
   }
   if (q.regex) add(q.caseSensitive ? "regexp(?, e.text)" : "iregexp(?, e.text)", q.regex);
-  if (withKinds && q.kinds?.length)
-    add("e.kind in (select value from json_each(?))", JSON.stringify(q.kinds));
-  if (q.tool)
-    add(
-      "(lower(e.tool) = lower(?) or lower(e.tool) like ? escape '\\')",
-      q.tool,
-      `%\\_\\_${escapeLike(q.tool.toLowerCase())}`,
-    );
-  if (q.call)
-    add(
-      "exists (select 1 from entries c where c.id = e.call and instr(fold(c.text), ?) > 0)",
-      q.call.toLowerCase(),
-    );
-  if (q.sessions) {
-    // Over many sessions their index would fetch every entry of them all to
-    // sort it (1.6 s for a one-letter word over the whole history): walking
-    // entries_ts newest first stops at the limit instead. Over a few, the
-    // index is the short way.
-    const many = q.sessions.length > MANY_SESSIONS;
-    add(
-      `${many ? "+" : ""}e.session in (select value from json_each(?))`,
-      JSON.stringify(q.sessions),
-    );
+  if (q.call) {
+    const [expr, value] = containsExpr("c.text", q.call);
+    add(`exists (select 1 from entries c where c.id = e.call and ${expr})`, value);
   }
-  if (q.message) add("e.message = ?", q.message);
-  if (q.since != null) add("e.ts >= ?", q.since);
-  if (q.until != null) add("e.ts < ?", q.until);
-  if (q.depth) add(q.depth === "main" ? "e.depth = 0" : "e.depth > 0");
-  if (q.subagentTaskId != null) add("e.subagent_task_id = ?", q.subagentTaskId);
   return { where: where.length ? `where ${where.join(" and ")}` : "", params };
 }
 
@@ -476,6 +491,8 @@ export class HistoryIndex {
         `);
       }
       db.exec("pragma busy_timeout = 5000");
+      // Add the index to existing v5 databases without rebuilding their FTS5 data.
+      db.exec(MAIN_SAID_INDEX);
       regexpFunctions(db);
       return db;
     } catch (e) {
@@ -632,7 +649,7 @@ export class HistoryIndex {
       return hit;
     });
     const result: SearchResult = { hits, more: rows.length > q.limit, pending: this.pending };
-    if (hits.length === 0 && !q.offset) {
+    if (hits.length === 0 && !q.offset && q.hints !== false) {
       if (q.kinds?.length && q.kinds.length < ENTRY_KINDS.length) {
         const all = conditions(q, false);
         const counts = this.db
@@ -737,6 +754,7 @@ export interface SqlRequest {
 
 export type IndexRequest =
   | { type: "search"; query: SearchQuery }
+  | { type: "search_batch"; queries: SearchQuery[] }
   | { type: "read"; entry: number; from: number; count: number; fromChar?: number }
   | { type: "entries"; session: string; messages: string[] }
   | ({ type: "sql" } & SqlRequest);
@@ -747,6 +765,8 @@ export function answer(index: HistoryIndex, req: IndexRequest, budgetMs: number)
   switch (req.type) {
     case "search":
       return index.search(req.query);
+    case "search_batch":
+      return req.queries.map((query) => index.search(query));
     case "read":
       return index.read(req.entry, req.from, req.count, req.fromChar);
     case "entries":

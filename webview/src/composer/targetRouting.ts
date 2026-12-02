@@ -89,7 +89,9 @@ export function clearConflictingMention(
   const match = text.match(/^\s*@(\S+)/);
   if (!match) return text;
   const name = match[1];
-  const conflicting = agents.find((a) => a.name === name && a.id !== targetAgent.id);
+  const conflicting = agents.find(
+    (a) => (a.name === name || a.id === name) && a.id !== targetAgent.id,
+  );
   if (!conflicting) return text;
   // Strip the leading mention token and the spaces that followed it.
   return text.slice(match[0].length).replace(/^\s+/, "");

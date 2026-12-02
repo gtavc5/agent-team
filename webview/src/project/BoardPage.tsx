@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { telemetryTarget } from "../telemetryEvents";
+import { recordTelemetry } from "../telemetry";
 import type {
   IssueModule,
   IssueModules,
@@ -61,6 +61,7 @@ import {
 import { NotesView, openInEditor, reachable, type BoardFile } from "./NotesView";
 import { NameInput } from "./NameInput";
 import { inVSCode } from "../vscode";
+import "./BoardPage.css";
 
 // A worker session as the board shows it.
 export interface SessionInfo {
@@ -158,7 +159,15 @@ export const BoardPage = memo(function BoardPage({
   // Where the open file was opened from: closing it goes back there.
   const [fileFrom, setFileFrom] = useState<"objectives" | "issues" | null>(null);
   const modeRef = useRef(mode);
-  modeRef.current = mode;
+  const activate = useCallback((next: typeof mode) => {
+    if (modeRef.current === next) return;
+    modeRef.current = next;
+    recordTelemetry(
+      next === "objectives" ? "panel.board" : next === "issues" ? "panel.issues" : "panel.notes",
+      "activate",
+    );
+    setMode(next);
+  }, []);
   // Bumped by every file opened and every step elsewhere: an answer from
   // VS Code that comes after the user moved on is dropped.
   const opening = useRef(0);
@@ -221,7 +230,7 @@ export const BoardPage = memo(function BoardPage({
           pattern,
           open: (id) => {
             const e = entries.find((x) => x.issue.id === id);
-            setMode("issues");
+            activate("issues");
             setSelectedIssue(id);
             // One the filter hides is shown with the defaults and its state.
             if (e && !issueMatches(e, issueFilterRef.current)) {
@@ -233,10 +242,10 @@ export const BoardPage = memo(function BoardPage({
           },
         }
       : null;
-  }, [entries]);
+  }, [entries, activate]);
   const openObjective = (id: string) => {
     const o = objectives.find((x) => x.id === id);
-    setMode("objectives");
+    activate("objectives");
     setSelected(id);
     // One the filter hides is shown: its archive or its status, all areas.
     if (o && !matches(o, filter)) {
@@ -253,21 +262,24 @@ export const BoardPage = memo(function BoardPage({
   // A file the board names: in VS Code when the panel is open in VS Code's
   // own browser, else (or when VS Code is not there) in the notes view.
   const editor = useMemo(() => inVSCode(), []);
-  const showFile = useCallback((ref: string, notice?: string) => {
-    const from = modeRef.current;
-    if (from !== "notes") {
-      setFileFrom(from);
-      returnScroll.current = pageRef.current?.querySelector(".bp-detail")?.scrollTop ?? null;
-    }
-    setMode("notes");
-    setNoteFile({ ...splitFileRef(ref), ...(notice && { notice }) });
-  }, []);
+  const showFile = useCallback(
+    (ref: string, notice?: string) => {
+      const from = modeRef.current;
+      if (from !== "notes") {
+        setFileFrom(from);
+        returnScroll.current = pageRef.current?.querySelector(".bp-detail")?.scrollTop ?? null;
+      }
+      activate("notes");
+      setNoteFile({ ...splitFileRef(ref), ...(notice && { notice }) });
+    },
+    [activate],
+  );
   const openRef = useCallback(
     (ref: string) => {
       const n = ++opening.current;
       if (!editor) return showFile(ref);
       void openInEditor(project.id, splitFileRef(ref)).then((why) => {
-        if (why === null || n !== opening.current) return;
+        if (why === null || !pageRef.current || n !== opening.current) return;
         showFile(ref, why && tr("openFallbackNotice", { why }));
       });
     },
@@ -275,7 +287,7 @@ export const BoardPage = memo(function BoardPage({
   );
   const closeFile = () => {
     setNoteFile(null);
-    if (fileFrom) setMode(fileFrom);
+    if (fileFrom) activate(fileFrom);
     else returnScroll.current = null;
     setFileFrom(null);
   };
@@ -288,7 +300,7 @@ export const BoardPage = memo(function BoardPage({
   const choose = (m: typeof mode) => {
     setFileFrom(null);
     returnScroll.current = null;
-    setMode(m);
+    activate(m);
   };
   const resolveFile = useCallback((path: string) => setNoteFile((f) => f && { ...f, path }), []);
   const sealed = project.status === "sealed";
@@ -430,7 +442,7 @@ export const BoardPage = memo(function BoardPage({
           <div className="bp-views bp-modes" role="group" aria-label={tr("showGroupLabel")}>
             <button
               aria-pressed={mode === "objectives"}
-              {...telemetryTarget(mode !== "objectives" ? "panel.board" : undefined)}
+
               onClick={() => choose("objectives")}
             >
               {tr("tabObjectives")}
@@ -438,7 +450,6 @@ export const BoardPage = memo(function BoardPage({
             <button
               className="bp-mode-secondary"
               aria-pressed={showIssues}
-              {...telemetryTarget(!showIssues ? "panel.issues" : undefined)}
               onClick={() => choose("issues")}
             >
               {tr("tabIssues")}
@@ -447,7 +458,6 @@ export const BoardPage = memo(function BoardPage({
             <button
               className="bp-mode-secondary"
               aria-pressed={showNotes}
-              {...telemetryTarget(!showNotes ? "panel.notes" : undefined)}
               onClick={() => choose("notes")}
             >
               {tr("tabNotes")}
@@ -1098,9 +1108,7 @@ function ObjectiveDetail({
       )}
 
       {!kept && (
-        <DetailSection
-          title={total ? tr("sectionTasksProgress", { done, total }) : tr("sectionTasks")}
-        >
+        <DetailSection title={tr("sectionTasks")} meta={total ? `${done}/${total}` : undefined}>
           {o.tasks.length ? (
             <ul className="bp-tasks">
               {o.tasks.map((t) => (
@@ -1122,7 +1130,7 @@ function ObjectiveDetail({
       )}
 
       {open.length > 0 && (
-        <DetailSection title={tr("sectionToDecide", { count: open.length })}>
+        <DetailSection title={tr("issueStateDecision")} meta={open.length}>
           <ul className="bp-decisions open">
             {open.map((d) => (
               <li key={d.id}>
@@ -1150,7 +1158,7 @@ function ObjectiveDetail({
       )}
 
       {issues.length > 0 && (
-        <DetailSection title={tr("sectionIssuesOpen", { count: openIssues.length })}>
+        <DetailSection title={tr("tabIssues")} meta={tr("openCount", { count: openIssues.length })}>
           {openIssues.length > 0 && (
             <ul className="bi-linked">
               {openIssues.map((e) => (

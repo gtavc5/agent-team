@@ -61,7 +61,13 @@ export function parseGitStatus(text: string): GitInfo {
 }
 
 export async function gitStatus(cwd: string): Promise<GitInfo | null> {
-  const out = await run("git", ["status", "--porcelain=v2", "--branch"], cwd, 4000);
+  // Polling must not refresh the index or contend with the user's Git commands.
+  const out = await run(
+    "git",
+    ["--no-optional-locks", "status", "--porcelain=v2", "--branch"],
+    cwd,
+    4000,
+  );
   return out === null ? null : parseGitStatus(out);
 }
 

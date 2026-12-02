@@ -10,9 +10,10 @@ import { ACP, ACP_PREPARE_STEP, inspectAcpRuntime, login } from "./auth";
 import type { CcpaObservation } from "../../acp-proxy/limit-evidence";
 import type { CcpaProxy } from "../../acp-proxy/proxy";
 import { futureReset } from "../../quota/reset";
+import type { UsageRecorder } from "../usage-observation";
 
 const instructions = [
-  "You MUST NOT call `ask_question`. The panel cannot answer ACP elicitation requests, so calling it can stall or drop the interaction. Ask the user in plain text in your reply and end your turn; their next message is the answer.",
+  "You MUST NOT call `ask_question`. The panel cannot answer ACP elicitation requests, so calling it can stall or drop the interaction. Use pi_ask_questions on the pi-bridge MCP server for blocking decisions and authorization. If unavailable, ask clearly in plain text and end your turn. Wait for an explicit answer before dependent actions.",
   "You MUST NOT use `schedule` (one-shot timers or `IsDaemon=false` cron polling), or wait or poll in the background to keep the current ACP turn open for external results such as CI, builds, deployments, or long commands. While an ACP turn stays open, the panel locks the session's message queue, blocking user follow-ups and worker reports, and does not surface native timer state. Report the current status and end your turn to return control. If you are the project lead and ongoing waiting or follow-up is authorized, hand it off to a worker via `start_session` or `message_session` and end your turn; the panel delivers the worker's result asynchronously.",
 ].join("\n\n");
 
@@ -24,41 +25,75 @@ const acpTransportError =
   /^Agent execution error:\s+(?:doRequest:\s+error sending request:|.*\b(?:dial tcp\b|connectex:|wsarecv:|wsasend:|error sending request:))/;
 
 export const providerInstructions = (id?: string) => (id === ACP ? instructions : undefined);
+// ACP manages its own multi-step agent loop behind a single Pi request, so Pi-level boundary
+// steering cannot safely interleave user messages mid-turn.
 export const allowsBoundarySteer = (id?: string) => id !== ACP;
+
 export class PiProviderAdapter {
   private route?: ReturnType<CcpaProxy["registerSession"]>;
   private turn?: { model: string; observation?: CcpaObservation };
   private readinessError: () => string | undefined = () => undefined;
+
   explain(error: string) {
     return this.turn && /authentication required|no saved google login/i.test(error)
       ? `Antigravity ACP authentication failed. ${login}`
       : error;
   }
+
   constructor(private readonly proxy?: Pick<CcpaProxy, "url" | "registerSession">) {}
-  bind(env: NodeJS.ProcessEnv, cwd: string, entry?: string, error?: string, catalogOnly = false) {
+
+  bind(
+    env: NodeJS.ProcessEnv,
+    cwd: string,
+    entry?: string,
+    error?: string,
+    catalogOnly = false,
+    usage?: { piSessionId: string; workspaceId?: string; record: UsageRecorder["recordUsage"] },
+  ) {
     this.dispose();
     const missing = `Antigravity ACP runtime is not ready. ${ACP_PREPARE_STEP}`;
     this.readinessError = () => error ?? (inspectAcpRuntime(env, cwd).ready ? undefined : missing);
+    // Keep Pi offline during bootstrap when ACP is broken so startup does not hang probing it.
     if (entry && this.readinessError()) env.PI_OFFLINE = "1";
     if (entry) env.YAAT_PI_ANTIGRAVITY_ENTRY = entry;
     else delete env.YAAT_PI_ANTIGRAVITY_ENTRY;
     bypassLoopbackProxy(env);
+
     if (!this.proxy || env.AGY_ACP_CCPA_BASE_URL !== undefined) return;
     if (!catalogOnly)
-      this.route = this.proxy.registerSession((operation) => {
-        if (operation !== "streamGenerateContent" || !this.turn) return;
-        const active: typeof this.turn = { model: this.turn.model };
-        this.turn = active;
-        return (observation) => {
-          if (observation.kind === "quota" || observation.model !== active.model) return;
-          if (this.turn === active) active.observation = observation;
-        };
-      });
+      this.route = this.proxy.registerSession(
+        (operation) => {
+          if (operation !== "streamGenerateContent" || !this.turn) return;
+          const active: typeof this.turn = { model: this.turn.model };
+          this.turn = active;
+          return (observation) => {
+            if (observation.kind === "quota" || observation.model !== active.model) return;
+            if (this.turn === active) active.observation = observation;
+          };
+        },
+        usage && {
+          activeModel: () => this.turn?.model,
+          record: ({ reqId, ...counts }) =>
+            usage.record({
+              ...counts,
+              source: "acp",
+              channel: ACP,
+              unit: "inference",
+              sessionId: usage.piSessionId,
+              piSessionId: usage.piSessionId,
+              workspaceId: usage.workspaceId,
+              id: `monitor:${reqId}`,
+              price: { kind: "unpriced", usd: null },
+            }),
+        },
+      );
     env.AGY_ACP_CCPA_BASE_URL = this.route?.url ?? this.proxy.url;
   }
+
   begin(provider?: string, model?: string) {
     this.turn = provider === ACP && model ? { model } : undefined;
   }
+
   preflight(input: string, model?: string) {
     const [command, arg, value] = input.split(/\s+/);
     if ([`/${ACP}`, "/gemini-acp"].includes(command)) {
@@ -69,6 +104,7 @@ export class PiProviderAdapter {
     }
     if (command !== "/quota" && model?.startsWith(`${ACP}/`)) return this.readinessError();
   }
+
   classify(
     message: AssistantMessage,
   ): { resetsAt?: number; error?: string; recycle?: boolean } | undefined {
@@ -77,6 +113,7 @@ export class PiProviderAdapter {
       if (message.provider !== ACP || message.model !== this.turn?.model) return;
       if (observation.kind === "response" && observation.limited && message.stopReason === "error")
         return { resetsAt: futureReset(observation.resetsAt) };
+      // ACP can swallow upstream HTTP rejections into a normal "stop" message.
       if (observation.kind === "rejected") {
         if (message.stopReason !== "stop" || !message.usage) return;
         const { input, output, totalTokens, cacheRead, cacheWrite, reasoning = 0 } = message.usage;
@@ -106,6 +143,7 @@ export class PiProviderAdapter {
       .trim();
     if (acpTransportError.test(text)) return { error: text, recycle: true };
   }
+
   dispose() {
     this.turn = undefined;
     this.route?.dispose();
@@ -133,7 +171,9 @@ const reply = z.object({
   ok: z.literal(true),
   quota: z.object({ at: observedAt, groups: z.array(group).min(1).max(32) }),
 });
+
 type AcpQuotaContext = Pick<ExtensionContext, "modelRegistry"> & Pick<ExtensionAPI, "events">;
+
 export const antigravityAdapter = {
   id: ACP,
   isConfigured: (ctx: AcpQuotaContext) => Boolean(ctx.modelRegistry.getProvider(ACP)),

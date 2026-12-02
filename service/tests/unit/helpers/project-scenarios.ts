@@ -45,6 +45,7 @@ export async function withProjectWatchClock(run: () => Promise<void>) {
 
 // Ordered panel contract shared by direct toolset tests and restored server sessions.
 export const workerBoardToolNames = [
+  "ask_questions",
   "report_progress",
   "finish_task",
   "current_task",

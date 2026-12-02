@@ -61,7 +61,7 @@ describe("BoardPage", () => {
       ["cli/edits", false],
     ]);
     fireEvent.click(detail().getByText("Declaration identity"));
-    expect(detail().getByText("Tasks · 1/2")).toBeTruthy();
+    expect(detail().getByRole("heading", { name: "Tasks 1/2" })).toBeTruthy();
     expect(detail().getByText("Needed by")).toBeTruthy();
     expect(detail().getByText("hash width?")).toBeTruthy();
     expect(detail().getByText("64 bits")).toBeTruthy();

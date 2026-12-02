@@ -56,10 +56,26 @@ export function objectiveRef(
   );
 }
 
-export function DetailSection({ title, children }: { title: string; children: ReactNode }) {
+export function DetailSection({
+  title,
+  meta,
+  children,
+}: {
+  title: string;
+  meta?: ReactNode;
+  children: ReactNode;
+}) {
   return (
     <section className="bp-section">
-      <h4 className="bp-section-title">{title}</h4>
+      <h4 className="bp-section-title">
+        <span>{title}</span>
+        {meta !== undefined && meta !== null && (
+          <>
+            {" "}
+            <span className="bp-section-meta">{meta}</span>
+          </>
+        )}
+      </h4>
       {children}
     </section>
   );

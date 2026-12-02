@@ -1,26 +1,12 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { objective as makeObjective } from "./helpers/fixtures";
+import { cleanup, act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resetLocaleForTests, setLocaleOverride, setServerLanguage } from "../src/i18n";
 import { projectMessages, tProject } from "../src/i18n/project";
 import { BoardPage, type SessionInfo } from "../src/project/BoardPage";
-import type { IssueModules, Objective, Project } from "../src/state/useServer";
+import type { IssueModules, Project } from "../src/state/useServer";
 
 const NOW = Date.now();
-
-const makeObjective = (id: string, over: Partial<Objective> = {}): Objective => ({
-  id,
-  area: id.split("/")[0],
-  title: id,
-  goal: `goal of ${id}`,
-  status: "active",
-  priority: "normal",
-  dependsOn: [],
-  tasks: [],
-  decisions: [],
-  sessions: [],
-  updatedAt: NOW - 120_000,
-  ...over,
-});
 
 const sampleProject: Project = {
   id: "p1",
@@ -135,6 +121,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  cleanup();
   resetLocaleForTests();
   vi.unstubAllGlobals();
 });
@@ -159,9 +146,7 @@ describe("BoardPage localization", () => {
     expect(screen.getByRole("button", { name: "目标" })).toBeTruthy();
     expect(screen.getByRole("button", { name: /^问题/ }).textContent).toBe("问题2");
     expect(screen.getByRole("button", { name: "笔记" })).toBeTruthy();
-    expect(container.querySelector(".bp-summary")!.textContent).toBe(
-      "2 进行中 · 1 稍后 · 0 已完成",
-    );
+    expect(container.querySelector(".bp-summary")!.textContent).toBe("2 进行中，1 稍后，0 已完成");
     expect(screen.getByPlaceholderText("搜索目标…")).toBeTruthy();
 
     const nav = within(screen.getByRole("navigation", { name: "筛选" }));
@@ -209,11 +194,11 @@ describe("BoardPage localization", () => {
     expect(detail.getByText("无前置依赖，可随时开始。")).toBeTruthy();
     expect(detail.getByText("下游依赖")).toBeTruthy();
     expect(detail.getByText("当前进展")).toBeTruthy();
-    expect(detail.getByText(/写于 .* · abc1234/)).toBeTruthy();
-    expect(detail.getByText("任务 · 1/2")).toBeTruthy();
-    expect(detail.getByText("待决策 · 1")).toBeTruthy();
+    expect(detail.getByText(/写于 .*，abc1234/)).toBeTruthy();
+    expect(detail.getByRole("heading", { name: "任务 1/2" })).toBeTruthy();
+    expect(detail.getByRole("heading", { name: "待决策 1" })).toBeTruthy();
     expect(detail.getByText("已决策")).toBeTruthy();
-    expect(detail.getByText("问题 · 1 个待处理")).toBeTruthy();
+    expect(detail.getByRole("heading", { name: "问题 1 个待处理" })).toBeTruthy();
     expect(detail.getByText("1 个已接受，暂不修复。")).toBeTruthy();
     expect(detail.getByText("关联会话")).toBeTruthy();
     expect(detail.getByText("笔记")).toBeTruthy();
@@ -226,7 +211,7 @@ describe("BoardPage localization", () => {
       status: "sealed",
       objectives: [],
     });
-    expect(screen.getByText("已封存 · 只读")).toBeTruthy();
+    expect(screen.getByText("已封存（只读）")).toBeTruthy();
     expect(screen.getByText(/暂无目标。告诉 Lead/)).toBeTruthy();
 
     rerender(
@@ -253,7 +238,7 @@ describe("BoardPage localization", () => {
     });
     expect(screen.getByRole("dialog", { name: "clice objectives" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Restore project" })).toBeTruthy();
-    expect(container.querySelector(".bp-summary")!.textContent).toBe("2 active · 1 later · 0 done");
+    expect(container.querySelector(".bp-summary")!.textContent).toBe("2 active, 1 later, 0 done");
   });
 });
 
@@ -275,7 +260,7 @@ describe("IssuesView localization", () => {
     fireEvent.click(screen.getByRole("button", { name: /^问题/ }));
     expect(screen.getByPlaceholderText("搜索问题…")).toBeTruthy();
     expect(container.querySelector(".bp-summary")!.textContent).toBe(
-      "1 待处理 · 1 待决策 · 1 已接受",
+      "1 待处理，1 待决策，1 已接受",
     );
 
     const nav = within(screen.getByRole("navigation", { name: "问题筛选" }));
@@ -292,8 +277,8 @@ describe("IssuesView localization", () => {
 
     fireEvent.click(container.querySelector('[data-issue="10-01#1"]')!);
     const detail = within(screen.getByRole("complementary", { name: "问题 10-01#1" }));
-    expect(detail.getByText("R · 已通过脚本复现")).toBeTruthy();
-    expect(detail.getByText(/写于 .* · deadbeef/)).toBeTruthy();
+    expect(detail.getByText("R: 已通过脚本复现")).toBeTruthy();
+    expect(detail.getByText(/写于 .*，deadbeef/)).toBeTruthy();
     expect(detail.getByText("模块说明")).toBeTruthy();
     expect(detail.getByText("关联目标")).toBeTruthy();
     expect(detail.getByTitle("目标不存在")).toBeTruthy();
@@ -370,7 +355,7 @@ describe("NotesView localization", () => {
     fireEvent.click(await tree.findByRole("treeitem", { name: /bin\.dat/ }));
     const preview = await screen.findByRole("region", { name: "bin.dat" });
     await within(preview).findByText("二进制文件，无法预览。");
-    expect(within(preview).getByRole("button", { name: "返回" })).toBeTruthy();
+    expect(within(preview).getByLabelText("返回")).toBeTruthy();
     expect(within(preview).getByRole("button", { name: "关闭文件" })).toBeTruthy();
     expect(within(preview).getByTitle("在 VS Code 中打开")).toBeTruthy();
 

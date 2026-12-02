@@ -82,6 +82,10 @@ it.each(viewports)(
     await opener.click();
     const dialog = page.getByRole("dialog", { name: "Usage dashboard" });
     await expect.element(dialog.getByRole("img", { name: "Token types by UTC day" })).toBeVisible();
+    const views = dialog.getByRole("group", { name: "Usage views" }).element();
+    // The lazy Usage override keeps Board's responsive view order out of this dialog.
+    expect(getComputedStyle(views).order).toBe("0");
+    expect(getComputedStyle(dialog.element()).paddingTop).toBe(mobile ? "14px" : "22px");
     const recordsTab = dialog.getByRole("button", { name: "Records" });
     await recordsTab.click();
     const list = dialog.getByRole("list", { name: "Recorded observations and events" });
@@ -137,7 +141,7 @@ it.each(viewports)(
     expect(body.scrollTop).toBe(scrollTop);
 
     failure.resolve(unavailable());
-    await expect.element(status).toHaveTextContent("Update failed · previous results");
+    await expect.element(status).toHaveTextContent("Update failed; showing previous results");
     expect(body).toHaveAttribute("aria-busy", "false");
     await expect.element(channel).toHaveFocus();
     await expect.element(summary).toBeVisible();
@@ -199,7 +203,7 @@ it.each([...viewports, { ...viewports[1], theme: "light" }])(
     await opener.click();
     const panel = page.getByRole("complementary", { name: "Session stats" });
     expectInViewport(panel.element(), 1);
-    await panel.getByText(/Turn \d+ · manual · 1 step/).click();
+    await panel.getByText(/Turn \d+: manual \(1 step\)/).click();
     const step = panel.getByText("1. Model", { exact: true });
     const details = panel.getByText(longModel, { exact: true });
     await expect.element(details).not.toBeVisible();
@@ -221,7 +225,7 @@ it.each([...viewports, { ...viewports[1], theme: "light" }])(
     await expect.element(panel.getByRole("alert")).not.toBeInTheDocument();
     await expect.element(loadOlder).not.toBeInTheDocument();
     await expect.element(details).toBeVisible();
-    await panel.getByText("Turn 1 · wake · 0 steps", { exact: true }).click();
+    await panel.getByText("Turn 1: wake (0 steps)", { exact: true }).click();
     await expect.element(panel.getByText("earliest-turn", { exact: true })).toBeVisible();
     await panel.getByRole("button", { name: "Close Session stats" }).click();
     await expect.element(panel).not.toBeInTheDocument();

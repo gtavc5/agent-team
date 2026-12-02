@@ -68,6 +68,7 @@ export class HistoryService {
     query: Omit<SearchQuery, "sessions">,
     sessions: NamedSession[],
   ): Promise<SearchResult> {
+    if (sessions.length === 0) return { hits: [], more: false, pending: 0 };
     const limit = (query.offset ?? 0) + query.limit;
     const groups = new Map<string, { terms: string[]; sessions: string[] }>();
     for (const s of sessions) {
@@ -79,9 +80,17 @@ export class HistoryService {
       if (!g) groups.set(key, (g = { terms, sessions: [] }));
       g.sessions.push(s.id);
     }
-    const results = await Promise.all(
-      [...groups.values()].map((g) => this.search({ ...query, ...g, limit, offset: 0 })),
-    );
+    const queries: SearchQuery[] = [...groups.values()].map((g) => ({
+      ...query,
+      ...g,
+      limit,
+      offset: 0,
+      hints: false,
+    }));
+    const results = (await this.request({
+      type: "search_batch",
+      queries,
+    })) as SearchResult[];
     const hits: Hit[] = results
       .flatMap((r) => r.hits)
       .sort((a, b) => b.ts - a.ts || b.entry - a.entry);

@@ -1,17 +1,20 @@
+import { QuestionForm } from "./QuestionForm";
 import { useEffect, useState } from "react";
 import { useWorkspaceT } from "../i18n/workspace";
 import type { UiDialogAnswer, UiDialogRequest } from "../state/useServer";
 
 import { DialogFrame } from "./DialogFrame";
 
-// A Pi extension is blocked until this answer reaches it. The server owns
+// The server owns
 // resolution: after one answer the controls stay disabled until its
 // ui_dialog_resolved broadcast closes the dialog on every client.
 export function UiDialogModal({
   dialog,
   onRespond,
+  onStop,
 }: {
   dialog: UiDialogRequest;
+  onStop?: () => void;
   onRespond: (dialog: UiDialogRequest, answer: UiDialogAnswer) => boolean;
 }) {
   const tr = useWorkspaceT();
@@ -42,7 +45,11 @@ export function UiDialogModal({
 
   return (
     <DialogFrame
-      title={dialog.title}
+      title={
+        dialog.method === "questions" && dialog.title === "Questions"
+          ? tr("questions")
+          : dialog.title
+      }
       titleAside={
         <span
           className={`ui-dialog-countdown${remainingMs === 0 ? " expired" : ""}`}
@@ -59,6 +66,16 @@ export function UiDialogModal({
       initialFocus="input, textarea, [data-dialog-primary]"
     >
       {dialog.message && <p className="dialog-body ui-dialog-message">{dialog.message}</p>}
+
+      {dialog.method === "questions" && onStop && (
+        <QuestionForm
+          dialog={dialog}
+          disabled={answered}
+          cancel={cancel}
+          stop={onStop}
+          submit={(answers) => respond({ answers })}
+        />
+      )}
 
       {dialog.method === "select" && (
         <div className="ui-dialog-options" role="group" aria-label={tr("choicesLabel")}>

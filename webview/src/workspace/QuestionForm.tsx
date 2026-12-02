@@ -1,0 +1,137 @@
+import { useWorkspaceT } from "../i18n/workspace";
+import { useState, type ReactNode } from "react";
+import {
+  validQuestionAnswers,
+  type QuestionAnswer,
+  type QuestionItem,
+} from "../../../shared/questions";
+import type { UiDialogRequest } from "../../../shared/ui-dialog";
+import { loadQuestionDraft, saveQuestionDraft } from "../state/questionDrafts";
+
+function QuestionField({
+  question: q,
+  answer,
+  change,
+}: {
+  question: QuestionItem;
+  answer: QuestionAnswer;
+  change: (a: QuestionAnswer) => void;
+}) {
+  const tr = useWorkspaceT();
+  const choice = q.multiSelect ? "checkbox" : "radio";
+  return (
+    <fieldset className="question-field">
+      <legend>{q.question}</legend>
+      {q.options.map((o) => (
+        <label key={o.label} className="dialog-checkbox">
+          <input
+            type={choice}
+            name={q.id}
+            checked={answer.selected.includes(o.label)}
+            onChange={(e) => {
+              if (!q.multiSelect) change({ id: q.id, selected: [o.label] });
+              else
+                change({
+                  ...answer,
+                  selected: e.target.checked
+                    ? [...answer.selected, o.label]
+                    : answer.selected.filter((s) => s !== o.label),
+                });
+            }}
+          />
+          <span>
+            {o.label}
+            {o.description && <small>{o.description}</small>}
+          </span>
+        </label>
+      ))}
+      {q.isOther && q.options.length > 0 && (
+        <label className="dialog-checkbox">
+          <input
+            type={choice}
+            name={q.id}
+            checked={answer.other !== undefined}
+            onChange={(e) =>
+              change({
+                ...answer,
+                selected: q.multiSelect ? answer.selected : [],
+                other: e.target.checked ? "" : undefined,
+              })
+            }
+          />
+          {tr("otherChoice")}
+        </label>
+      )}
+      {(!q.options.length || answer.other !== undefined) && (
+        <label className="dialog-field">
+          <span>{tr(q.options.length ? "otherResponse" : "responseLabel")}</span>
+          <input
+            type={q.isSecret ? "password" : "text"}
+            maxLength={4096}
+            value={answer.other ?? ""}
+            onChange={(e) => change({ ...answer, other: e.target.value })}
+          />
+        </label>
+      )}
+    </fieldset>
+  );
+}
+
+export function QuestionForm({
+  dialog,
+  disabled,
+  cancel,
+  stop,
+  submit,
+}: {
+  dialog: UiDialogRequest;
+  disabled: boolean;
+  cancel: ReactNode;
+  stop: () => void;
+  submit: (answers: QuestionAnswer[]) => void;
+}) {
+  const tr = useWorkspaceT();
+  const [answers, setAnswers] = useState(() => loadQuestionDraft(dialog));
+  const questions = dialog.questions ?? [];
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (validQuestionAnswers(questions, answers)) submit(answers);
+      }}
+    >
+      <fieldset disabled={disabled} className="question-fields">
+        {questions.map((q, i) => (
+          <QuestionField
+            key={q.id}
+            question={q}
+            answer={answers[i]}
+            change={(a) => {
+              const next = answers.map((v, j) => (i === j ? a : v));
+              saveQuestionDraft(dialog, next);
+              setAnswers(next);
+            }}
+          />
+        ))}
+      </fieldset>
+      <div className="dialog-actions">
+        <button
+          type="button"
+          className="btn-secondary question-stop"
+          disabled={disabled}
+          onClick={stop}
+        >
+          {tr("stopTurn")}
+        </button>
+        {cancel}
+        <button
+          type="submit"
+          className="btn-primary"
+          disabled={disabled || !validQuestionAnswers(questions, answers)}
+        >
+          {tr("submit")}
+        </button>
+      </div>
+    </form>
+  );
+}

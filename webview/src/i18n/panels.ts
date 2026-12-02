@@ -1,6 +1,9 @@
 import { createTranslator, type MessageCatalog } from "./core";
 
 export const panelMessages = {
+  scopeSummary: { en: "{name} — {count}, {state}", "zh-CN": "{name}：{count}，{state}" },
+  listSeparator: { en: ", ", "zh-CN": "，" },
+  fastModeTitle: { en: "Fast mode", "zh-CN": "快速模式" },
   // Rail
   panelsNavLabel: {
     en: "Panels",
@@ -9,8 +12,8 @@ export const panelMessages = {
 
   // SidePanel
   panelResizeTitle: {
-    en: "Drag to resize · double-click for the automatic width",
-    "zh-CN": "拖动调整宽度 · 双击恢复自动宽度",
+    en: "Drag to resize; double-click for the automatic width",
+    "zh-CN": "拖动调整宽度，双击恢复自动宽度",
   },
   panelRestoreTitle: {
     en: "Back beside the chat",
@@ -78,10 +81,7 @@ export const panelMessages = {
     en: "{count} sleeping",
     "zh-CN": "{count} 休眠中",
   },
-  scopeWorkspaceArchived: {
-    en: "{name} · archived",
-    "zh-CN": "{name} · 已归档",
-  },
+  scopeWorkspaceArchived: { en: "{name} (archived)", "zh-CN": "{name}（已归档）" },
   scopeAgentCountOne: {
     en: "{count} agent",
     "zh-CN": "{count} 个代理",
@@ -100,10 +100,7 @@ export const panelMessages = {
   },
 
   // AgentsPanel
-  archivedCount: {
-    en: "Archived · {count}",
-    "zh-CN": "已归档 · {count}",
-  },
+  archivedCount: { en: "Archived ({count})", "zh-CN": "已归档（{count}）" },
   stop: {
     en: "Stop",
     "zh-CN": "停止",
@@ -140,10 +137,7 @@ export const panelMessages = {
     en: "No agents.",
     "zh-CN": "暂无代理。",
   },
-  sealedReadOnly: {
-    en: "Sealed · read-only",
-    "zh-CN": "已封存 · 只读",
-  },
+  sealedReadOnly: { en: "Sealed (read-only)", "zh-CN": "已封存（只读）" },
   addAgent: {
     en: "+ Agent",
     "zh-CN": "+ 代理",
@@ -365,12 +359,12 @@ export const panelMessages = {
     "zh-CN": "在聊天中询问这些代码行",
   },
   askLinesSingle: {
-    en: "Ask · L{from}",
-    "zh-CN": "询问 · L{from}",
+    en: "Ask about L{from}",
+    "zh-CN": "询问 L{from}",
   },
   askLinesRange: {
-    en: "Ask · L{from}–{to}",
-    "zh-CN": "询问 · L{from}–{to}",
+    en: "Ask about L{from}–{to}",
+    "zh-CN": "询问 L{from}–{to}",
   },
   allChangesTitle: {
     en: "All changes",
@@ -464,10 +458,7 @@ export const panelMessages = {
     en: "Showing the first {shown} of {total}.",
     "zh-CN": "仅显示前 {shown}（共 {total}）。",
   },
-  binaryFilePrefix: {
-    en: "Binary file · {size} · ",
-    "zh-CN": "二进制文件 · {size} · ",
-  },
+  binaryFilePrefix: { en: "Binary file ({size}). ", "zh-CN": "二进制文件（{size}）。" },
   openRawLink: {
     en: "open raw",
     "zh-CN": "查看原始文件",
@@ -501,8 +492,8 @@ export const panelMessages = {
     "zh-CN": "耗时基于服务端观测到的生命周期事件，而非服务商计费延迟。",
   },
   statsTurnsOf: {
-    en: "{shown} of {total} turns · Newest first",
-    "zh-CN": "共 {total} 轮，已显示 {shown} · 新的在前",
+    en: "{shown} of {total} turns (newest first)",
+    "zh-CN": "共 {total} 轮，已显示 {shown} 轮（最新在前）",
   },
   statsTurn: { en: "Turn {n}", "zh-CN": "第 {n} 轮" },
   statsStep: { en: "step", "zh-CN": "步" },

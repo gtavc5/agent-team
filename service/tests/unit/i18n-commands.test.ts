@@ -202,7 +202,7 @@ describe("service i18n helpers and commands", () => {
     expect(lastReply(messages)).toBe("当前没有活跃会话——请先发送一条消息以启动会话。");
   });
 
-  it("renders login page in English by default and Simplified Chinese when configured", () => {
+  it("localizes the login page and bad-password message in English and Simplified Chinese", () => {
     const state: { lang?: string } = {};
     const auth = new Auth(
       () => ({
@@ -214,10 +214,8 @@ describe("service i18n helpers and commands", () => {
       () => state.lang,
     );
 
-    const request = (method: string): http.IncomingMessage =>
-      Object.assign(new EventEmitter(), { method, headers: {} }) as unknown as http.IncomingMessage;
-
-    const runGet = () => {
+    const runLogin = (method: "GET" | "POST") => {
+      const request = Object.assign(new EventEmitter(), { method, headers: {} });
       let body = "";
       const res = {
         setHeader: () => {},
@@ -225,13 +223,19 @@ describe("service i18n helpers and commands", () => {
           body += chunk ?? "";
         },
       } as unknown as http.ServerResponse;
-      auth.handleLogin(request("GET"), res);
+      auth.handleLogin(request as unknown as http.IncomingMessage, res);
+      if (method === "POST") {
+        request.emit("data", Buffer.from("username=agent&password=wrong"));
+        request.emit("end");
+      }
       return body;
     };
 
-    expect(runGet()).toContain("<title>Login — Agent Team</title>");
+    expect(runLogin("GET")).toContain("<title>Login — Agent Team</title>");
+    expect(runLogin("POST")).toContain("Incorrect username or password");
     state.lang = "简体中文";
-    const zhHtml = runGet();
+    const zhHtml = runLogin("GET");
+    expect(runLogin("POST")).toContain("用户名或密码错误");
     expect(zhHtml).toContain('<html lang="zh-CN">');
     expect(zhHtml).toContain("<title>登录 — Agent Team</title>");
     expect(zhHtml).toContain("<label>用户名</label>");

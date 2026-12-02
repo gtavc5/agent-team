@@ -210,16 +210,19 @@ export function ChangesList({
   return (
     <div className="dir-view changes">
       <div className="changes-head">
-        {changes.base ? (
-          <>
-            {t("changesAgainstPrefix")}
-            <span className="changes-base">{changes.base}</span>
-          </>
-        ) : (
-          t("changesNotCommitted")
-        )}
-        {" · "}
-        {t(n === 1 ? "fileCountOne" : "fileCountMany", { count: n })}
+        <span>
+          {changes.base ? (
+            <>
+              {t("changesAgainstPrefix")}
+              <span className="changes-base">{changes.base}</span>
+            </>
+          ) : (
+            t("changesNotCommitted")
+          )}
+        </span>{" "}
+        <span className="changes-count">
+          {t(n === 1 ? "fileCountOne" : "fileCountMany", { count: n })}
+        </span>
       </div>
       {rows}
       {n === 0 && <div className="file-note">{t("noChanges")}</div>}

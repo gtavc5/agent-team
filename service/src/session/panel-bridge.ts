@@ -1,3 +1,4 @@
+import type { QuestionDialogs } from "./questions";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { createServer, type AddressInfo, type Socket } from "node:net";
@@ -9,13 +10,16 @@ import type { PanelEvent, PanelOp, PanelReadyReport, PanelRequest } from "./pane
 import { PanelSocket, type ToHost } from "./panel-socket";
 
 export type { PanelReadyReport } from "./panel-dispatch";
+
 export interface PanelSessionRegistration {
   sessionKey: string;
+  dialogs?: QuestionDialogs;
   getToolset: () => PanelToolset | null;
   onTools?: (tools: string[]) => void;
   onReconnect?: () => Promise<void>;
   onOp?: (event: PanelEvent | { kind: "steer"; open: () => boolean }) => void | Promise<void>;
 }
+
 type Route = PanelSessionRegistration & {
   token: Buffer;
   version: number;
@@ -24,6 +28,8 @@ type Route = PanelSessionRegistration & {
   peer?: PanelSocket;
   ready?: PanelReadyReport;
 };
+
+// Native Codex quota uses its own app-server RPC; reject `native-*` snapshots over the Pi bridge.
 const quota = snapshotSchema.refine((s) => !s.provider.startsWith("native-"));
 
 export class PanelBridge {
@@ -32,6 +38,7 @@ export class PanelBridge {
   private server = createServer((socket) => this.accept(socket));
   private address?: Promise<{ port: number }>;
   private closed = false;
+
   constructor(private readonly onQuotaReaderReady?: (providers: string[]) => void) {}
 
   listen() {
@@ -40,6 +47,7 @@ export class PanelBridge {
       port: (this.server.address() as AddressInfo).port,
     })));
   }
+
   registerSession(options: PanelSessionRegistration): string {
     if (this.closed || this.routes.has(options.sessionKey))
       throw new Error("Cannot register panel generation");
@@ -53,12 +61,14 @@ export class PanelBridge {
     });
     return token.toString("hex");
   }
+
   unregisterSession(key: string): void {
     const route = this.routes.get(key);
     this.routes.delete(key);
     route?.abort.abort(new Error("Panel generation revoked"));
     route?.peer?.close(true);
   }
+
   async close(): Promise<void> {
     this.closed = true;
     for (const key of this.routes.keys()) this.unregisterSession(key);
@@ -68,26 +78,31 @@ export class PanelBridge {
     for (const peer of this.sockets) peer.close(true);
     await done;
   }
+
   private require(key: string): Route {
     const route = this.routes.get(key);
     if (!route) throw new Error(`Unknown panel session: ${key}`);
     return route;
   }
+
   notifyToolsetChanged(key: string): void {
     const route = this.require(key);
     route.version++;
     route.peer?.send(panelToolset(route.version, route.getToolset()));
   }
+
   async waitForReady(key: string, ms: number): Promise<PanelReadyReport> {
     const route = this.require(key);
     const signal = AbortSignal.any([route.abort.signal, AbortSignal.timeout(ms)]);
     return route.ready ?? ((await once(route.bus, "ready", { signal }))[0] as PanelReadyReport);
   }
+
   async request(key: string, control: PanelRequest, ms = 3000): Promise<unknown> {
     const { peer } = this.require(key);
     if (!peer) throw new Error("Panel connection unavailable");
     return peer.request(control, AbortSignal.timeout(ms));
   }
+
   quotaReader() {
     const routes = [...this.routes.values()].reverse().filter((r) => r.peer && r.ready);
     return quotaRoutes(
@@ -102,6 +117,7 @@ export class PanelBridge {
       },
     );
   }
+
   private accept(socket: Socket) {
     const peer = new PanelSocket(socket);
     const calls = new Map<string, AbortController>();
@@ -109,6 +125,7 @@ export class PanelBridge {
     const deny = () => peer.close(true);
     const deadline = setTimeout(deny, 5000).unref();
     this.sockets.add(peer);
+
     peer.signal.addEventListener(
       "abort",
       () => {
@@ -120,6 +137,7 @@ export class PanelBridge {
       },
       { once: true },
     );
+
     peer.read<ToHost>(
       (op) => {
         if (!route) {
@@ -163,6 +181,7 @@ export class PanelBridge {
       () => peer.close(!route),
     );
   }
+
   private async invoke(
     route: Route,
     op: Extract<PanelOp, { kind: "call" | "steer" }>,
@@ -173,10 +192,11 @@ export class PanelBridge {
       if (open()) await route.onOp?.({ kind: "steer", open });
       return;
     }
-    const result = await dispatchPanelTool(route.getToolset(), op, signal);
+    const result = await dispatchPanelTool(route.getToolset(), op, signal, route.dialogs);
     if (!result) throw new Error("Panel tool unavailable");
     return result;
   }
+
   private async notify(
     route: Route,
     op: Extract<PanelOp, { kind: "ready" | "quota" | "jobs_changed" }>,

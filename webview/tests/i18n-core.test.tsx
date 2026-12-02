@@ -1,4 +1,4 @@
-import { act, render, screen } from "@testing-library/react";
+import { cleanup, act, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   createTranslator,
@@ -10,6 +10,7 @@ import {
 } from "../src/i18n";
 
 afterEach(() => {
+  cleanup();
   resetLocaleForTests();
 });
 

@@ -2,6 +2,37 @@ import { createTranslator, type MessageCatalog } from "./core";
 
 /** Strings owned by the chat shell, transcript, composer, markdown UI, and slash commands. */
 export const chatCatalog = {
+  sendTarget: {
+    en: "Send target: {name} (click to switch)",
+    "zh-CN": "发送目标：{name}（点击切换）",
+  },
+  mentionOverride: {
+    en: "Sending to @{name} via mention (click to change locked target)",
+    "zh-CN": "本次将通过 @ 提及发送给 {name}（点击更改锁定目标）",
+  },
+  sendTargetOptions: { en: "Send messages to", "zh-CN": "发送消息给" },
+  defaultBadge: { en: "default", "zh-CN": "默认" },
+  overrideHint: {
+    en: "@{name} in input overrides this message",
+    "zh-CN": "输入框中的 @{name} 将临时覆盖本条消息",
+  },
+  listSeparator: { en: ", ", "zh-CN": "，" },
+  leadTag: { en: "lead", "zh-CN": "主代理" },
+  headerLead: { en: "{name} (lead)", "zh-CN": "{name}（主代理）" },
+  offline: { en: "offline", "zh-CN": "离线" },
+  deliveryUnconfirmed: {
+    en: "Delivery is unconfirmed. Check the conversation before sending again.",
+    "zh-CN": "尚未确认送达。请先查看会话，再决定是否重发。",
+  },
+  deliveryNotSent: {
+    en: "Not connected: the message was not sent. You can retry.",
+    "zh-CN": "尚未连接，消息未发送。你可以重试。",
+  },
+  diagramPreview: { en: "Diagram preview", "zh-CN": "图表预览" },
+  stopButton: { en: "Stop", "zh-CN": "停止" },
+  toggleResult: { en: "{action} ({size})", "zh-CN": "{action}（{size}）" },
+  toggleFailedResult: { en: "{action} ({size}, failed)", "zh-CN": "{action}（{size}，已失败）" },
+  agentCount: { en: "{count} agents", "zh-CN": "{count} 个代理" },
   // App shell, toasts, banners, and confirmation dialogs
   dismiss: { en: "Dismiss", "zh-CN": "关闭" },
   snapshotSaving: { en: "Saving debug snapshot…", "zh-CN": "正在保存调试快照…" },
@@ -23,7 +54,7 @@ export const chatCatalog = {
   files: { en: "Files", "zh-CN": "文件" },
   changes: { en: "Changes", "zh-CN": "更改" },
   objectivesOf: { en: "Objectives of {name}", "zh-CN": "{name} 的目标" },
-  sealedReadOnly: { en: "Sealed · read-only", "zh-CN": "已封存 · 只读" },
+  sealedReadOnly: { en: "Sealed (read-only)", "zh-CN": "已封存（只读）" },
   archiveTitle: {
     en: "Archive: unload history from memory and stop idle sessions",
     "zh-CN": "归档：从内存卸载历史记录并停止空闲会话",
@@ -39,8 +70,8 @@ export const chatCatalog = {
     "zh-CN": "已归档（{time}）。发送消息即可恢复。",
   },
   archivedNoticeIdle: {
-    en: "Archived {time} · idle for over {days} days. Sending a message restores it.",
-    "zh-CN": "已归档（{time} · 已空闲超过 {days} 天）。发送消息即可恢复。",
+    en: "Archived {time}, idle for over {days} days. Sending a message restores it.",
+    "zh-CN": "已于{time}归档，空闲已超过 {days} 天。发送消息即可恢复。",
   },
   restore: { en: "Restore", "zh-CN": "恢复" },
   addAgentStart: { en: "Add an agent to get started.", "zh-CN": "添加一个代理以开始。" },
@@ -53,7 +84,7 @@ export const chatCatalog = {
   },
   removeQuote: { en: "Remove quote", "zh-CN": "移除引用" },
   attachImage: { en: "Attach image", "zh-CN": "附加图片" },
-  projectSealed: { en: "Project sealed · read-only", "zh-CN": "项目已封存 · 只读" },
+  projectSealed: { en: "Project sealed (read-only)", "zh-CN": "项目已封存（只读）" },
   messageOrMention: { en: "Message, or @ an agent", "zh-CN": "发送消息，或 @ 某个代理" },
   messageOrCommands: { en: "Message, or / for commands", "zh-CN": "发送消息，或输入 / 使用命令" },
   typeCommandsMention: {
@@ -108,8 +139,6 @@ export const chatCatalog = {
     "zh-CN": "永久删除不属于任何项目的 {count} 个已归档会话，包括其消息历史和日志。",
   },
   noAgents: { en: "No agents", "zh-CN": "无代理" },
-  agentsOffline: { en: "{count} agents · offline", "zh-CN": "{count} 个代理 · 离线" },
-  agentsBusy: { en: "{count} agents · {busy}", "zh-CN": "{count} 个代理 · {busy}" },
 
   // Paginated history hints
   loadingConversation: { en: "Loading conversation…", "zh-CN": "正在加载会话…" },
@@ -150,8 +179,8 @@ export const chatCatalog = {
 
   // Messages, banners, events, subagents, and step traces
   originLead: { en: "Lead", "zh-CN": "主代理" },
-  originPanel: { en: "Panel · {name}", "zh-CN": "面板 · {name}" },
-  originPeer: { en: "{name} · lead", "zh-CN": "{name} · 主代理" },
+  originPanel: { en: "Panel: {name}", "zh-CN": "面板：{name}" },
+  originPeer: { en: "{name} (lead)", "zh-CN": "{name}（主代理）" },
   openImageFiles: { en: "Open image in Files", "zh-CN": "在文件中打开图片" },
   less: { en: "less", "zh-CN": "收起" },
   more: { en: "more", "zh-CN": "更多" },
@@ -183,11 +212,11 @@ export const chatCatalog = {
     "zh-CN": "上下文估算：{tokens} / {window} tokens",
   },
   contextChip: {
-    en: "ctx {tokens} / {window} · {pct}%",
-    "zh-CN": "上下文 {tokens} / {window} · {pct}%",
+    en: "ctx {tokens} / {window} ({pct}%)",
+    "zh-CN": "上下文 {tokens} / {window}（{pct}%）",
   },
   thoughtFor: { en: "Thought for {duration}", "zh-CN": "思考了 {duration}" },
-  thinkingTokens: { en: "{head} · {tokens} tokens", "zh-CN": "{head} · {tokens} tokens" },
+  thinkingTokens: { en: "{head} ({tokens} tokens)", "zh-CN": "{head}（{tokens} tokens）" },
   thinking: { en: "Thinking", "zh-CN": "思考" },
   result: { en: "Result", "zh-CN": "结果" },
   text: { en: "Text", "zh-CN": "文本" },
@@ -198,12 +227,12 @@ export const chatCatalog = {
   show: { en: "Show", "zh-CN": "显示" },
   details: { en: "Details", "zh-CN": "详情" },
   hideResult: { en: "Hide result", "zh-CN": "隐藏结果" },
-  tapToLoad: { en: "Load details · {size}", "zh-CN": "{size} · 点击加载" },
+  tapToLoad: { en: "Load details ({size})", "zh-CN": "加载详情（{size}）" },
   collapse: { en: "Collapse", "zh-CN": "收起" },
   subagent: { en: "Subagent", "zh-CN": "子代理" },
   subagentUsage: {
-    en: "{tokens} tokens · {tools} tools",
-    "zh-CN": "{tokens} tokens · {tools} 次工具调用",
+    en: "{tokens} tokens, {tools} tools",
+    "zh-CN": "{tokens} tokens，{tools} 次工具调用",
   },
   subagentStatusRunning: { en: "running", "zh-CN": "运行中" },
   subagentStatusQueued: { en: "queued", "zh-CN": "已排队" },
@@ -229,7 +258,6 @@ export const chatCatalog = {
   eventCount: { en: "{count} event{plural}", "zh-CN": "{count} 个事件" },
   collapseSteps: { en: "Collapse steps", "zh-CN": "收起步骤" },
   expandSteps: { en: "Expand steps", "zh-CN": "展开步骤" },
-  thinkingTime: { en: "Thinking · {seconds}s", "zh-CN": "思考中 · {seconds}秒" },
   quietEvents: { en: "No new events for {seconds}s", "zh-CN": "已 {seconds} 秒没有新事件" },
   toolFallback: { en: "tool", "zh-CN": "工具" },
   renderError: { en: "This message could not be rendered.", "zh-CN": "无法渲染此消息。" },

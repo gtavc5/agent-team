@@ -188,7 +188,7 @@ function waitForLaunch(count: number, what: string) {
 function workspaceUpdates(frames: Frame[], workspaceId: string) {
   return frames
     .filter((f) => f.type === "workspace_updated")
-    .map((f) => f.workspace as { id: string; awaitsUser?: boolean })
+    .map((f) => f.workspace as { id: string; awaitsUser?: boolean; awaitsUserPrompt?: string })
     .filter((w) => w.id === workspaceId);
 }
 
@@ -669,7 +669,7 @@ describe("server project boundaries", () => {
     const { writeConfig, start } = seed();
     const source = '[user]\nlanguage="Icelandic"\n[pi]\n';
     writeConfig(source);
-    const { frames, send, waitForFrame } = await start();
+    const { frames, send, waitForFrame, port } = await start();
     const restored = sessionsByAgent.get("a-o")!;
     expect(restored.panelTools).toEqual(standaloneToolset("Icelandic"));
 
@@ -715,6 +715,22 @@ describe("server project boundaries", () => {
     );
     for (const session of [restored, added, replaced]) {
       expect(session.panelTools).toEqual(standaloneToolset("简体中文"));
+    }
+    const live = framesOfType(frames, "agent_commands_update")
+      .filter((f) => f.workspaceId === "ws-orphan" && f.agentId === "a-o")
+      .at(-1);
+    const other = new WebSocket(`ws://127.0.0.1:${port}/`);
+    const reconnect: Frame[] = [];
+    other.on("message", (raw: Buffer) => reconnect.push(JSON.parse(raw.toString()) as Frame));
+    try {
+      await until(() => hasFrame(reconnect, "init"), "localized reconnect");
+      const commands = reconnect.find(frameOfType("init"))?.commandsByAgent as Record<
+        string,
+        Record<string, unknown>
+      >;
+      expect(live?.commands).toEqual(commands["ws-orphan"]["a-o"]);
+    } finally {
+      other.close();
     }
   });
 
@@ -854,7 +870,10 @@ describe("server project boundaries", () => {
     historyOf(base).save("ws-w", waiting("a-w"), "all");
     closeHistory(base);
     const { frames, send, port, prompt } = await start();
-    expect(initialWorkspace(frames, "ws-live").awaitsUser).toBe(true);
+    expect(initialWorkspace(frames, "ws-live")).toMatchObject({
+      awaitsUser: true,
+      awaitsUserPrompt: "Which branch?",
+    });
     expect(initialWorkspace(frames, "ws-w").awaitsUser).toBeUndefined();
     expect(initialWorkspace(frames, "ws-lead").awaitsUser).toBeUndefined();
 
@@ -870,14 +889,15 @@ describe("server project boundaries", () => {
     expect(initialWorkspace(got, "ws-live").awaitsUser).toBeUndefined();
     const told = () => {
       const updates = workspaceUpdates(frames, "ws-live");
-      return updates.length > 0 && updates[updates.length - 1].awaitsUser === undefined;
+      const latest = updates.at(-1);
+      return !!latest && latest.awaitsUser === undefined && latest.awaitsUserPrompt === undefined;
     };
     await until(told, "the first client told it no longer waits");
 
     send({ type: "unarchive_workspace", workspaceId: "ws-w" });
     const updated = () => workspaceUpdates(frames, "ws-w");
     await until(() => updated().length > 0, "the restored worker's update");
-    expect(updated()[0].awaitsUser).toBe(true);
+    expect(updated()[0]).toMatchObject({ awaitsUser: true, awaitsUserPrompt: "Which branch?" });
     expect(push).not.toHaveBeenCalled(); // History load, restore, and both init snapshots.
     launches[0].emitTurn({ kind: "text_delta", content: "Which revision?" });
     expect(push).not.toHaveBeenCalled();
@@ -902,11 +922,18 @@ describe("server project boundaries", () => {
       agentId: "a-lead",
       processGeneration: 1,
       requestId: "new-dialog",
+      method: "questions",
+      title: "Questions",
+      questions: [{ id: "branch", question: "Which branch?", options: [] }],
     });
     const update = () =>
       workspaceUpdates(frames, "ws-lead").find((workspace) => workspace.awaitsUser);
     await until(() => Boolean(update()), "live lead wait");
-    expect(update()).toMatchObject({ unread: 1, awaitsUser: true });
+    expect(update()).toMatchObject({
+      unread: 1,
+      awaitsUser: true,
+      awaitsUserPrompt: "Which branch?",
+    });
   });
 
   it("projects the remaining queue when a client cancels or removes an agent", async () => {
@@ -939,6 +966,54 @@ describe("server project boundaries", () => {
       await until(() => Boolean(removed()), `removed ${content}`);
       expect(removed()).toMatchObject({ queued: false });
     }
+  });
+
+  it("keeps the room input on live and reopened transcripts when only its queued delivery is cancelled", async () => {
+    const { base, start } = seed();
+    const workspaceId = "ws-live";
+    const state = readState(base, workspaceId);
+    saveWorkspace(base, {
+      ...state,
+      agents: [
+        ...state.agents,
+        { ...state.agents[0], id: "a-peer", name: "Peer", isDefault: false },
+      ],
+    });
+    closeHistory(base);
+    const { frames, send, prompt } = await start();
+    prompt(workspaceId, "Busy");
+    await waitForLaunch(1, "busy agent started");
+    const content = "@all shared proposal";
+    send({ type: "send_message", workspaceId, content });
+    await waitForLaunch(2, "idle peer started");
+    const roomInput = () => newMessageFrames(frames).find((m) => m?.content === content);
+    await until(() => !!roomInput(), "room input broadcast");
+    const parent = roomInput()!;
+    expect(parent).toMatchObject({ status: "queued", queuedFor: "a-live" });
+    expect(parent).not.toHaveProperty("roomInputs");
+    const messageId = parent.id;
+    const requestId = "partial-cancel";
+    send({ type: "cancel_queued", workspaceId, messageId, requestId });
+    await until(
+      () => hasFrame(frames, "cancel_queued_result", matchesRequest(requestId)),
+      "cancel receipt",
+    );
+    const receipt = frames.find(matchesRequest(requestId));
+    expect(receipt).toMatchObject({ cancelled: true });
+    expect(receipt).not.toHaveProperty("message");
+    expect(hasFrame(frames, "message_removed", (f) => f.messageId === messageId)).toBe(false);
+    const update = framesOfType(frames, "message_done")
+      .filter((f) => f.messageId === messageId)
+      .at(-1);
+    expect(update).toMatchObject({ status: "done", queuedFor: null, queued: false });
+    send({ type: "open_workspace", workspaceId });
+    await until(
+      () => hasFrame(frames, "workspace_messages", (f) => f.workspaceId === workspaceId),
+      "opened transcript",
+    );
+    const page = framesOfType(frames, "workspace_messages").at(-1)?.messages as Message[];
+    expect(page.find((m) => m.id === messageId)).toMatchObject({ content, status: "done" });
+    expect(page.find((m) => m.id === messageId)).not.toHaveProperty("queuedFor");
   });
 
   it("saves a worker's turn a shutdown cut off as cut by the restart, and what drove it", async () => {

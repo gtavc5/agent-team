@@ -1,6 +1,13 @@
 import { createTranslator, type MessageCatalog } from "./core";
 
 export const workspaceMessages = {
+  agentPresets: { en: "Agent presets", "zh-CN": "代理预设" },
+  clearSearch: { en: "Clear search", "zh-CN": "清除搜索" },
+  otherResponse: { en: "Other response", "zh-CN": "其他回答" },
+  otherChoice: { en: "Other", "zh-CN": "其他" },
+  questions: { en: "Questions", "zh-CN": "待答问题" },
+  stopTurn: { en: "Stop turn", "zh-CN": "停止本轮" },
+  quotaStaleUpdatedAt: { en: "Stale, updated {time}", "zh-CN": "已过期，更新于{time}" },
   // Common actions & buttons
   cancel: {
     en: "Cancel",
@@ -375,10 +382,7 @@ export const workspaceMessages = {
     en: "Refresh quota",
     "zh-CN": "刷新配额",
   },
-  quotaNativeLabel: {
-    en: "{base} · native",
-    "zh-CN": "{base} · 原生",
-  },
+  quotaNativeLabel: { en: "{base} (native)", "zh-CN": "{base}（原生）" },
   quotaShortWeekly: {
     en: "wk",
     "zh-CN": "周",

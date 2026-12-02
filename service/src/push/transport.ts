@@ -47,12 +47,15 @@ for (const cidr of [
 const fakeIp = new BlockList();
 fakeIp.addSubnet("198.18.0.0", 15, "ipv4");
 
+// Restrict IPv6 (`^[23]`) to global unicast (2000::/3) so loopback, link-local, ULA, and v4-mapped v6 fail closed.
 function routable(ip: string) {
   return isIP(ip) === 4
     ? !blocked.check(ip, "ipv4")
     : isIP(ip) === 6 && /^[23]/.test(ip) && !blocked.check(ip, "ipv6");
 }
+
 export class InvalidSubscription extends Error {}
+
 export function endpointUrl(endpoint: unknown): URL {
   if (typeof endpoint !== "string" || endpoint.length > 4096) throw new InvalidSubscription();
   const url = URL.parse(endpoint);
@@ -70,6 +73,7 @@ export function endpointUrl(endpoint: unknown): URL {
     throw new InvalidSubscription();
   return url;
 }
+
 export async function destination(
   url: URL,
   resolve: (
@@ -93,6 +97,7 @@ export async function destination(
     throw new InvalidSubscription();
   return addresses[0];
 }
+
 // Pin this connection to the checked address; TLS still authenticates the URL host.
 // A separate DNS preflight followed by fetch would permit rebinding. Do not follow redirects.
 export async function sendPush(endpoint: string, { headers, body }: Delivery): Promise<number> {
@@ -121,6 +126,7 @@ export async function sendPush(endpoint: string, { headers, body }: Delivery): P
     req.end(body);
   });
 }
+
 export function rawKey(key: webcrypto.JsonWebKey): Buffer {
   return Buffer.concat([
     Buffer.from([4]),
@@ -128,9 +134,12 @@ export function rawKey(key: webcrypto.JsonWebKey): Buffer {
     Buffer.from(key.y!, "base64url"),
   ]);
 }
+
 function derive(secret: Buffer, salt: Buffer, info: string | Buffer, n: number) {
   return Buffer.from(hkdfSync("sha256", secret, salt, info, n));
 }
+
+// 3993 plaintext bytes + 86-byte RFC 8291 header + 0x02 delimiter + 16-byte GCM tag <= 4096-byte record.
 export function encodePush(sub: Subscription, key: webcrypto.JsonWebKey, text: string): Delivery {
   const plain = Buffer.from(text);
   if (plain.length > 3993) throw new RangeError("Push message too large");

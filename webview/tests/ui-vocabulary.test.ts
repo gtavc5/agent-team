@@ -1,7 +1,9 @@
 import { expect, it } from "vitest";
 import uiZen from "../../docs/UI_ZEN.md?raw";
 import css from "../src/styles.css?raw";
-import usageCss from "../src/usage/UsageOverview.css?raw";
+import boardCss from "../src/project/BoardPage.css?raw";
+import usageCss from "../src/usage/UsageDashboard.css?raw";
+import usageOverviewCss from "../src/usage/UsageOverview.css?raw";
 
 function parseSheet(source: string) {
   const sheet = new CSSStyleSheet();
@@ -18,6 +20,11 @@ function* styleRules(rules: Iterable<CSSRule>): Iterable<CSSStyleRule> {
 
 const rules = parseSheet(css);
 const componentRules = [...styleRules(rules)].filter((r) => !r.selectorText.startsWith(":root"));
+const boardRules = [...styleRules(parseSheet(boardCss))];
+const usageRules = [
+  ...styleRules(parseSheet(usageCss)),
+  ...styleRules(parseSheet(usageOverviewCss)),
+];
 
 it("defines an ordered type scale that components consume and phones enlarge", () => {
   const root = (rules: Iterable<CSSRule>) =>
@@ -57,14 +64,50 @@ it("keeps documented control and surface selectors present in the stylesheet", (
     expect.arrayContaining([".btn-inline", ".side-panel", ".dialog", ".bp-chip"]),
   );
   const classes = new Set(
-    componentRules.flatMap(({ selectorText }) => selectorText.match(/\.[\w-]+/g) ?? []),
+    [...componentRules, ...boardRules, ...usageRules].flatMap(
+      ({ selectorText }) => selectorText.match(/\.[\w-]+/g) ?? [],
+    ),
   );
   for (const name of new Set(documented)) expect(classes.has(name), name).toBe(true);
 });
 
+it("keeps Board and Usage fallback shells and their shared controls eager", () => {
+  const selectors = (rules: CSSStyleRule[]) =>
+    new Set(rules.flatMap(({ selectorText }) => selectorText.split(/,\s*/)));
+  const eager = selectors(componentRules);
+  const board = selectors(boardRules);
+  const usage = selectors(usageRules);
+  for (const selector of [
+    ".board-overlay",
+    ".board-page",
+    ".bp-head",
+    ".bp-name",
+    ".bp-empty",
+    ".usage-dialog",
+    ".usage-dialog .usage-body",
+    ".usage-notice",
+    ".usage-dialog .usage-actions",
+    ".bp-views",
+    ".bp-chip",
+    ".issue-ref",
+    ".bn-caret",
+  ]) {
+    expect(eager.has(selector), selector).toBe(true);
+    expect(board.has(selector) || usage.has(selector), selector).toBe(false);
+  }
+  for (const selector of [".bp-cards", ".bp-graph", ".bp-detail", ".bn-tree"]) {
+    expect(board.has(selector), selector).toBe(true);
+    expect(eager.has(selector), selector).toBe(false);
+  }
+  for (const selector of [".usage-toolbar", ".usage-charts", ".usage-row", ".usage-pages"]) {
+    expect(usage.has(selector), selector).toBe(true);
+    expect(eager.has(selector), selector).toBe(false);
+  }
+});
+
 it("uses semantic size tokens for Usage text except the responsive KPI figure", () => {
-  const usage = [...componentRules, ...styleRules(parseSheet(usageCss))].filter(
-    ({ selectorText }) => selectorText.includes(".usage-"),
+  const usage = [...componentRules, ...usageRules].filter(({ selectorText }) =>
+    selectorText.includes(".usage-"),
   );
   const hero = ".usage-kpis .usage-card > strong";
   expect(usage.some(({ selectorText }) => selectorText === hero)).toBe(true);

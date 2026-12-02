@@ -8,26 +8,14 @@ import type { RuntimeReport } from "../../src/config/diagnostics";
 import { executable, shellQuote } from "./helpers/deploy-sandbox";
 import { inventory, read, seedFile as write } from "./helpers/migrate-instance";
 import { testDirectory } from "./helpers/temp-directory";
-// @ts-expect-error The operational controller is plain JavaScript.
-import * as script from "../../../scripts/deploy-controller.mjs";
+import { deferred } from "./helpers/async";
+import * as controller from "../../../scripts/deploy-controller.ts";
+import * as locking from "../../../scripts/ops/lock.ts";
+import type { Manager } from "../../../scripts/deploy-controller.ts";
 
-type Manager = Record<"stop" | "start" | "restart", () => Promise<unknown>> & {
-  verifyLauncher(offline?: boolean): Promise<unknown>;
-  pid(): Promise<number | undefined>;
-  verify(pid: number, release?: string): Promise<void>;
-};
 type Request = (base: string, message: Record<string, unknown>) => Promise<unknown>;
 type Probe = (status: unknown, release: string) => void;
 type Preflight = (release: string) => { ok: boolean };
-const controller = script as {
-  deploy(options: object): Promise<void>;
-  serviceManager(label: string, repo: string, env: NodeJS.ProcessEnv): Manager;
-  gcReleases(options: {
-    root: string;
-    now: number;
-    listProcesses(): Promise<string>;
-  }): Promise<unknown>;
-};
 const legacyFiles = [
   "server.js",
   "history-worker.js",
@@ -50,8 +38,8 @@ const gc = (root: string, processes = "") =>
     listProcesses: () => Promise.resolve(processes),
   });
 function releaseGcFixture() {
-  const root = path.join(dir, "releases");
-  fs.mkdirSync(root, { mode: 0o700 });
+  const root = path.join(dir, ".yaat", "releases");
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   function register(id: string, phase = "succeeded", fields = {}) {
     const release = path.join(root, `gen-${id}`);
     fs.mkdirSync(release);
@@ -262,6 +250,29 @@ function legacyDist(f: ReturnType<typeof fixture>) {
 const socketError = (code: string) => Object.assign(new Error(`deploy.sock: ${code}`), { code });
 
 describe.skipIf(process.platform === "win32")("offline cutover", () => {
+  it("refuses direct deploy and prune calls while another imported deploy is staging", async () => {
+    const f = fixture(true);
+    const staged = deferred();
+    const release = deferred();
+    const first = controller.deploy({
+      ...f.options,
+      stage: async (candidate) => {
+        staged.resolve();
+        await release.promise;
+        f.stage(candidate);
+      },
+    });
+    try {
+      await staged.promise;
+      await expect(gc(f.root)).rejects.toThrow("release lock");
+      await expect(f.deploy()).rejects.toThrow("release lock");
+      expectNoSwitch(f);
+    } finally {
+      release.resolve();
+      await first;
+    }
+  });
+
   it.each(["sealed", "missing", "incomplete"])("bypasses %s old admission", async (admission) => {
     const f = fixture(true);
     const legacy = admission === "missing";
@@ -419,6 +430,16 @@ describe.skipIf(process.platform === "win32")("offline cutover", () => {
 });
 
 describe("cutover safety", () => {
+  // Windows CI has no installed-service lock or manager. Exercise the same cutover
+  // policy with its platform primitives replaced, as we already do for the manager.
+  beforeEach(() => {
+    if (process.platform === "win32")
+      vi.spyOn(locking, "withDeployLock").mockImplementation((_repo, operation) =>
+        Promise.resolve().then(operation),
+      );
+  });
+  afterEach(() => vi.restoreAllMocks());
+
   const preflights = ["ACP conflict", "bad config"];
   it.each(preflights)("preflights %s without writes", async (fault) => {
     const f = fixture(true);

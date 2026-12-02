@@ -238,7 +238,7 @@ describe("FilesPanel", () => {
   it("describes binary files without trying to render them as text or images", async () => {
     views = { "b.bin": { kind: "binary", path: "/w/b.bin", size: 3000 } };
     const { container, findByText, getByRole } = open("b.bin");
-    expect(await findByText(/^Binary file · 2\.9 KB/)).toBeTruthy();
+    expect(await findByText(/^Binary file \(2\.9 KB\)/)).toBeTruthy();
     expect(container.querySelector(".code-view, .file-image")).toBeNull();
     expect(getByRole("link", { name: "Raw" })).toBeTruthy();
   });
@@ -250,8 +250,8 @@ describe("FilesPanel", () => {
       "/tmp/x.log": text("/tmp/x.log"),
     };
     const roots = [
-      { label: "repo · main", path: "/repo" },
-      { label: "fix · fix/crash", path: "/repo/.worktrees/fix" },
+      { label: "repo (main)", path: "/repo" },
+      { label: "fix (fix/crash)", path: "/repo/.worktrees/fix" },
     ];
     const { container, getByLabelText } = open("/repo", undefined, undefined, roots);
     const select = getByLabelText("Folder") as HTMLSelectElement;
@@ -318,7 +318,7 @@ describe("FilesPanel", () => {
       { cwd: winRoot, git: { branch: "main" } } as unknown as Workspace,
       { cwd: "C:\\Users\\me\\other" } as unknown as Workspace,
     ]);
-    expect(roots[0]).toEqual({ label: "yaat · main", path: winRoot });
+    expect(roots[0]).toEqual({ label: "yaat (main)", path: winRoot });
 
     const { container, getByLabelText } = open(file, undefined, undefined, roots);
     await waitFor(() => expect(container.querySelector(".code-view")).not.toBeNull());
@@ -348,8 +348,8 @@ describe("fileRoots", () => {
         ws("old", "/repo/.worktrees/old", { archivedAt: 1 }),
       ]),
     ).toEqual([
-      { label: "repo · main", path: "/repo" },
-      { label: "fix · fix/crash", path: "/repo/.worktrees/fix" },
+      { label: "repo (main)", path: "/repo" },
+      { label: "fix (fix/crash)", path: "/repo/.worktrees/fix" },
     ]);
   });
 });

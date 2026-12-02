@@ -19,16 +19,19 @@ export class PanelSocket {
   private readonly life = new AbortController();
   readonly signal = this.life.signal;
   private readonly replies = new EventEmitter().setMaxListeners(0);
+
   constructor(readonly socket: Socket) {
     socket.setNoDelay(true).setKeepAlive(true, 30_000);
     socket.on("error", () => socket.destroy());
     socket.once("close", () => this.life.abort(new Error("Panel connection closed")));
   }
+
   static connect(port: number, key: string, token: string) {
     const peer = new PanelSocket(createConnection({ host: "127.0.0.1", port }));
     peer.send({ kind: "auth", key, token });
     return peer;
   }
+
   read<T extends ToPi | ToHost>(frame: (value: T) => void, invalid = () => this.close()) {
     const decoder = new LfJsonLineDecoder(limit);
     this.socket.on("data", (chunk: Buffer) => {
@@ -42,6 +45,7 @@ export class PanelSocket {
       }
     });
   }
+
   close(unauthorized = false) {
     if (this.signal.aborted) return;
     if (unauthorized && this.socket.writable) {
@@ -53,12 +57,14 @@ export class PanelSocket {
     } else this.socket.destroy();
     this.life.abort(new Error("Panel connection closed"));
   }
+
   send(frame: object) {
     this.signal.throwIfAborted();
     const line = JSON.stringify(frame);
     if (Buffer.byteLength(line) > limit) throw new Error("Panel frame exceeds 1 MiB");
     this.socket.write(line + "\n");
   }
+
   async request<T extends { kind: string }>(frame: T, cancel?: AbortSignal) {
     const id = randomUUID();
     const signal = cancel ? AbortSignal.any([this.signal, cancel]) : this.signal;
@@ -76,6 +82,7 @@ export class PanelSocket {
       cancel?.removeEventListener("abort", cancelled);
     }
   }
+
   resolve(reply: Reply) {
     this.replies.emit(`reply:${reply.id}`, reply);
   }

@@ -234,30 +234,7 @@ export interface SendHooks {
 
 export type { ExtensionUiEvent, ExtensionUiSnapshot, UiChange } from "../../../shared/extension-ui";
 
-export type UiDialogMethod = "select" | "confirm" | "input" | "editor";
-
-export interface UiDialogRequest {
-  requestId: string;
-  workspaceId: string;
-  agentId: string;
-  processGeneration: number;
-  method: UiDialogMethod;
-  title: string;
-  message?: string;
-  options?: string[];
-  placeholder?: string;
-  prefill?: string;
-  timeoutMs: number;
-  createdAt: number;
-  expiresAt: number;
-}
-
-export interface UiDialogResponse {
-  requestId: string;
-  value?: string;
-  confirmed?: boolean;
-  cancelled?: boolean;
-}
+export type { UiDialogMethod, UiDialogRequest, UiDialogResponse } from "../../../shared/ui-dialog";
 
 export interface PiAvailableModel {
   id: string;

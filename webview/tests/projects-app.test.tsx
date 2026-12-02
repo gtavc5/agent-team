@@ -153,6 +153,7 @@ describe("a lead whose project the server could not read", () => {
 
   it("is deleted like any workspace", () => {
     const { sock } = boot([orphan], [], "lead");
+    expect(document.querySelector(".panel-title .task-role-tag")).toBeNull();
     const remove = document.querySelector('.task-item [title="Delete session"]')!;
     fireEvent.click(remove);
     expect(sock.frames("delete_workspace")).toEqual([]);
@@ -163,6 +164,14 @@ describe("a lead whose project the server could not read", () => {
     expect(sock.frames("delete_workspace")).toEqual([
       { type: "delete_workspace", workspaceId: "lead" },
     ]);
+  });
+
+  it("keeps workspace names containing middle dots intact in the panel header", () => {
+    boot([ws("custom", { name: "Shorekeeper · deploy-and-quota" })], [], "custom");
+    expect(document.querySelector(".panel-title")!.textContent).toBe(
+      "Shorekeeper · deploy-and-quota — repo",
+    );
+    expect(document.querySelector(".panel-title .task-role-tag")).toBeNull();
   });
 });
 

@@ -198,6 +198,11 @@ it.each(viewports)(
     await userEvent.keyboard("{Escape}");
     await expect.element(board).not.toBeInTheDocument();
     await expect.element(boardRail).toHaveFocus();
+    await boardRail.click();
+    await board.getByRole("button", { name: /Priority clarity/ }).click();
+    await button("Ask the lead", board).click();
+    await expect.element(board).not.toBeInTheDocument();
+    await expect.element(page.elementLocator(get("textarea"))).toHaveFocus();
     await expect.element(filesRail).toBeVisible();
     expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(width);
 
@@ -810,5 +815,33 @@ it.each(viewports)(
       expect(content.scrollWidth).toBeLessThanOrEqual(content.clientWidth + 1);
     }
     expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(width);
+  },
+);
+
+it.each(viewports)(
+  "opens a background question form without stealing focus at $width px and closes it on remote resolution",
+  async ({ width, theme }) => {
+    await themedViewport(width, 740, theme);
+    const rooms = ["lead", "other"].map((id) => workspace(id, { agents: [agent("a")] }));
+    const { sock } = mountSocketApp("lead", initFrame(rooms));
+    const { receive } = socketReceiver(sock);
+    const dialog: UiDialogRequest = {
+      ...request("other"),
+      method: "questions",
+      title: "Choose next step",
+      questions: [{ id: "step", question: "Continue?", options: [{ label: "Continue" }] }],
+    };
+    const composer = get(".chat-input");
+    composer.focus();
+    receive({ type: "ui_dialog_request", dialog });
+    expect(document.activeElement).toBe(composer);
+    await page.getByRole("button", { name: "Open session" }).click();
+    const form = page.getByRole("dialog", { name: dialog.title });
+    await expect.element(form).toBeVisible();
+    expectHorizontalFit(box(form.element()), box(document.documentElement));
+    await form.getByRole("radio", { name: "Continue" }).click();
+    await expect.element(form.getByRole("button", { name: "Stop turn" })).toBeVisible();
+    receive({ type: "ui_dialog_resolved", ...dialog });
+    await expect.element(form).not.toBeInTheDocument();
   },
 );

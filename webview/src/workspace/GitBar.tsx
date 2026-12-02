@@ -15,7 +15,7 @@ export function GitBar({ git, pr }: { git: GitInfo | null; pr: PrInfo | null }) 
         git.behind ? tr("gitBehindUpstream", { count: git.behind }) : "",
       ]
         .filter(Boolean)
-        .join(" · ")
+        .join(tr("gitListSep"))
     : "";
   const prState = pr
     ? pr.state === "merged"

@@ -121,6 +121,7 @@ function SessionStatsPages({ workspaceId }: { workspaceId: string }) {
     nextOffset: number;
     status: "loading" | "ready" | "error";
   }>({ turns: [], total: 0, nextOffset: 0, status: "loading" });
+
   useEffect(() => {
     const controller = new AbortController();
     fetch(
@@ -134,6 +135,7 @@ function SessionStatsPages({ workspaceId }: { workspaceId: string }) {
         const page = (await response.json()) as SessionStatsPage;
         if (controller.signal.aborted) return;
         setResult((previous) => {
+          // Deduplicate by turn key in case a concurrent turn pushed an already-loaded item into `offset`.
           const seen = new Set(previous.turns.map(turnKey));
           const older = page.turns.filter((turn) => {
             const key = turnKey(turn);
@@ -172,8 +174,8 @@ function SessionStatsPages({ workspaceId }: { workspaceId: string }) {
           {turns.map((turn, index) => (
             <details key={turnKey(turn)} className="session-stats-turn">
               <summary {...telemetryTarget("stats.turn_toggle")}>
-                {tr("statsTurn", { n: total - index })} · {turn.trigger} · {turn.steps.length}{" "}
-                {turn.steps.length === 1 ? tr("statsStep") : tr("statsSteps")}
+                {tr("statsTurn", { n: total - index })}: {turn.trigger} ({turn.steps.length}{" "}
+                {turn.steps.length === 1 ? tr("statsStep") : tr("statsSteps")})
               </summary>
               <dl className="session-stats-fields session-stats-turn-id">
                 <StatField label={tr("statsTurnId")} value={turn.turnId} />

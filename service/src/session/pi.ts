@@ -1,3 +1,4 @@
+import { QuestionDialogs } from "./questions";
 import { randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import * as fs from "node:fs";
@@ -41,7 +42,9 @@ export interface PiSessionOptions extends Pick<host.SessionConfig, "piBinary" | 
 }
 const rejected = (error: string, retryable?: boolean): host.SendReceipt =>
   host.definedFields({ disposition: "rejected", error, retryable });
+
 type Engine = { rpc: PiRpcClient; key: string; token: string };
+
 class Turn {
   readonly id = randomUUID();
   readonly startedAt = Date.now();
@@ -59,25 +62,36 @@ class Turn {
   compactionFloor?: number;
   firstDelta = false;
   steer?: { wire: string; input: BoundarySteer; claimed: boolean; observed: boolean };
+
   constructor(readonly envelope?: host.PromptEnvelope) {}
 }
+
 type Life =
   | { phase: "idle" }
   | { phase: "starting"; boot: Promise<void> }
   | { phase: "ready"; engine: Engine }
   | { phase: "running" | "compacting"; engine: Engine; turn: Turn }
   | { phase: "closing"; closed: Promise<void> };
+
+// Owns one `pi --mode rpc` process paired with an authenticated PanelBridge TCP
+// route. `generation` advances on every close() so late RPC or bridge callbacks
+// from a retired process cannot mutate a replacement engine.
 export class PiSession extends EventEmitter implements HostSessionHandle {
   readonly canSteer = false; // Only the explicit Pi turn boundary can claim a queued input.
   sessionId: string | null = null;
   private file: string | null = null;
   usage = host.emptyUsage();
+
   private life: Life = { phase: "idle" };
   private generation = 0;
+  // Set by send() to block concurrent sends across async startup, and retained
+  // alongside `life.turn` until the startup receipt or send() cleanup clears it;
+  // both fields can temporarily point to the same Turn.
   private opening?: Turn;
   private lastRunState: host.RunState;
   private disposed = false;
   private stopping?: Promise<boolean>;
+
   private bridge: PanelBridge;
   private provider: PiProviderAdapter;
   private tools: PanelToolset | null = null;
@@ -88,8 +102,13 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
   private context: ContextUsage | null = null;
   private stats?: Row;
   private boundary?: () => BoundarySteer | undefined;
+  private readonly questions = new QuestionDialogs(
+    () => (this.turn && !this.stopping ? this.identity() : undefined),
+    (e, r) => this.emit(e, r),
+  );
   private dialogs = new Map<string, { request: host.UiDialogRequest; timer: NodeJS.Timeout }>();
   private log: ReturnType<typeof lifecycleWriter>;
+
   constructor(
     private config: host.SessionConfig,
     private options: PiSessionOptions = {},
@@ -102,11 +121,13 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       this.event({ kind: "notice", level: "warning", content });
       this.emit("effort_preset_cleared");
     });
+
     const anchor = obj(obj(restored).persistedSessionAnchor);
     this.sessionId = restored?.sessionId ?? (str(anchor.sessionId) || null);
     this.file = restored?.sessionFile ?? (str(anchor.sessionFile) || null);
     if (restored) this.usage = { ...restored.usage };
     this.log = lifecycleWriter(config, "pi", () => this.sessionId);
+
     this.children = new PiSubagents(
       (event) => {
         this.event(event);
@@ -121,35 +142,45 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       restored?.asyncTasks,
       () => this.file ?? this.sessionId,
     );
+
     this.lastRunState = this.runState;
     if (restored?.asyncTasks?.length)
       setImmediate(() => void this.children.recover(this.file ?? this.sessionId));
   }
+
   static fromState(s: host.SessionState, o?: PiSessionOptions) {
     return new PiSession(s.config, o, s);
   }
+
   private get engine() {
     return "engine" in this.life ? this.life.engine : undefined;
   }
+
   private get native() {
     return this.file && this.sessionId ? { file: this.file, id: this.sessionId } : undefined;
   }
+
   private get turn() {
     return "turn" in this.life ? this.life.turn : undefined;
   }
+
   get backgroundTaskList() {
     return this.children.tasks;
   }
+
   get runState(): host.RunState {
     if (this.isRunning) return "working";
     return this.children.targets.length ? "waiting" : "idle";
   }
+
   get isRunning() {
     return !!(this.turn || this.opening);
   }
+
   get effectiveEffort() {
     return this.catalog.effort ?? null;
   }
+
   get optionsPending() {
     const { model, effort } = this.config;
     return (
@@ -157,9 +188,11 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       ((!!model && model !== this.catalog.applied) || (!!effort && effort !== this.catalog.effort))
     );
   }
+
   get interruptPending() {
     return !!this.stopping;
   }
+
   get deployBusy() {
     return (
       this.runState !== "idle" ||
@@ -168,6 +201,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       this.life.phase === "closing"
     );
   }
+
   getState(): host.SessionState {
     return {
       sessionId: this.sessionId,
@@ -177,12 +211,16 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       asyncTasks: this.children.targets,
     };
   }
+
   getAvailableModels = () => this.catalog.models;
+
   getAvailableThinkingLevels(id = this.catalog.applied) {
     if (id === this.catalog.applied || this.catalog.find(id)?.id === this.catalog.applied)
       return this.catalog.levels;
   }
+
   getCommands = () => this.catalog.commands;
+
   getContextUsage() {
     if (!this.context) return Promise.resolve(null);
     const { tokens: totalTokens, window: maxTokens, estimated } = this.context;
@@ -190,35 +228,45 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       model = this.catalog.applied;
     return Promise.resolve({ totalTokens, maxTokens, estimated, percentage, model });
   }
+
   getUsageInfo = () => Promise.resolve(this.stats ?? null);
+
   setPanelTools(tools: PanelToolset | null) {
     this.tools = tools;
     if (this.engine) this.bridge.notifyToolsetChanged(this.engine.key);
   }
+
   setPiConfig = (config: Partial<host.SessionConfig>) => Object.assign(this.config, config);
+
   setModel(model: string, effort?: string) {
     this.config.model = this.catalog.find(model)?.id ?? model;
     this.config.effort = effort;
     if (this.life.phase === "ready")
       void this.catalog.apply(this.life.engine.rpc).catch(() => undefined);
   }
+
   setEffort(level: string) {
     this.setModel(this.config.model ?? this.catalog.applied ?? "", level);
   }
+
   setBoundarySteerSource(source: () => BoundarySteer | undefined) {
     this.boundary = source;
   }
+
   private event = (e: host.StreamEvent) => this.emit("event", e);
+
   private syncRunState() {
     const state = this.runState;
     if (state === this.lastRunState) return;
     this.lastRunState = state;
     this.emit("runState", state);
   }
+
   private set(life: Life) {
     this.life = life;
     this.syncRunState();
   }
+
   async ensureStarted(): Promise<void> {
     if (this.disposed) throw new Error("Pi session is disposed");
     if (this.engine) return;
@@ -235,6 +283,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     this.set({ phase: "starting", boot });
     return boot;
   }
+
   private async start(generation: number) {
     const c = this.config,
       options = this.options,
@@ -244,6 +293,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     storage.ensurePrivateDir(dir, c.piSessionDir ?? layout.root);
     const id = (this.sessionId ??= randomUUID());
     if (this.native) entries(this.native, cwd);
+
     const args = this.file ? ["--session", this.file] : ["--session-dir", dir, "--session-id", id];
     const home = c.piAgentDir ? undefined : prepareControlledPiAgentHome(c, layout.root);
     const agentDir = c.piAgentDir ?? home!.piAgentDir;
@@ -251,6 +301,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       home?.resolvedPackages ??
       discoverLocalPiPackages(agentDir, c.piPackages, c.piExcludePackages);
     this.childRoot = c.piSubagentsRoot ?? packages.piSubagentsRoot;
+
     const { port } = await this.bridge.listen();
     if (generation !== this.generation) throw new Error("Pi startup cancelled");
     const key = randomUUID();
@@ -260,6 +311,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     };
     const token = this.bridge.registerSession({
       sessionKey: key,
+      dialogs: this.questions,
       getToolset: () => this.tools,
       onTools: (names) => {
         this.ownerTools = new Set(names);
@@ -275,6 +327,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         }
       },
     });
+
     let rpc: PiRpcClient | undefined;
     try {
       const env = applyNonInteractiveGitEnv({
@@ -286,13 +339,27 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         YAAT_PANEL_PORT: String(port),
         YAAT_PI_SUBAGENTS_ROOT: this.childRoot,
       });
+      // Strip parent-session markers when YAAT itself runs inside a host Pi or subagent.
       for (const name of Object.keys(env))
         if (/^PI_(?:SUBAGENT_(?:CHILD|PARENT_SESSION|RUNNER_PID)|SESSION_(?:ID|FILE))$/.test(name))
           delete env[name];
       if (c.piOffline !== false || options.catalogOnly) env.PI_OFFLINE = "1";
       else delete env.PI_OFFLINE;
+
       const providerEntry = c.piAntigravityEntryPath ?? packages.piAntigravityEntryPath;
-      this.provider.bind(env, cwd, providerEntry, home?.providerError, options.catalogOnly);
+      this.provider.bind(
+        env,
+        cwd,
+        providerEntry,
+        home?.providerError,
+        options.catalogOnly,
+        options.recordUsage && {
+          piSessionId: id,
+          workspaceId: c.workspaceId,
+          record: options.recordUsage,
+        },
+      );
+
       const extension =
         c.piBridgeExtensionPath ??
         [
@@ -300,11 +367,14 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
           path.resolve(__dirname, "../../../dist/pi-extension.mjs"),
         ].find(fs.existsSync);
       if (!extension) throw new Error("Standalone Pi extension not found");
+
       const binary = options.piBinary ?? c.piBinary ?? env.YAAT_PI_BIN;
       args.unshift("--mode", "rpc");
       args.push("-e", extension, ...(options.piArgs ?? c.piArgs ?? []));
       rpc = (options.rpcFactory ?? PiRpcClient.spawn)({ binary, cwd, env, args });
       const engine = { rpc, key, token };
+
+      // Pi creates the session JSONL file lazily on the first persisted message; harden it once it appears.
       let hardened = !!c.piSessionDir;
       rpc.on("event", (frame) => {
         if (this.engine !== engine) return;
@@ -318,6 +388,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         if (this.engine === engine) void this.close(error.message);
         else this.bridge.unregisterSession(key);
       });
+
       const timeoutMs = options.readyTimeoutMs ?? 15_000;
       const query = <C extends Command>(command: C) => rpc!.call(command, undefined, { timeoutMs });
       const [state, ready, { models }, { commands }, levels] = await Promise.all([
@@ -327,6 +398,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         query("get_commands"),
         query("get_available_thinking_levels").catch(() => undefined),
       ]);
+
       if (generation !== this.generation || state.sessionId !== id)
         throw new Error("Pi startup identity mismatch");
       if (this.file && this.file !== state.sessionFile)
@@ -336,12 +408,14 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         (!ready.subagentsSessionId || (providerEntry && !ready.requiredExtensionsRegistered))
       )
         throw new Error("Pi subagent RPC unavailable");
+
       this.file = state.sessionFile ?? null;
       this.catalog.effort = state.thinkingLevel;
       this.catalog.levels = levels?.levels;
       this.catalog.applied = state.model && `${state.model.provider}/${state.model.id}`;
       this.catalog.load(models, commands, agentDir, options.catalogOnly);
       if (!c.model || this.catalog.applied === c.model) this.catalog.validate();
+
       this.set({ phase: "ready", engine });
       this.emit("commands", this.catalog.commands);
       this.emit("thinking_levels");
@@ -353,6 +427,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       throw e;
     }
   }
+
   async send(
     input: string | host.PromptEnvelope,
     hooks?: host.SendHooks,
@@ -364,11 +439,13 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     const compact =
       envelope.panelContext === undefined &&
       /^\/compact(?:\s+([\s\S]+))?$/.exec(envelope.text.trim());
+
     try {
       this.syncRunState();
       const images = attachments(this.config.uploadsDir, envelope.attachmentIds);
       if (compact && images?.length) throw new Error("/compact does not accept attachments");
       await this.ensureStarted();
+
       const engine = this.engine!;
       const model =
         this.catalog.find(this.config.model)?.id ?? this.config.model ?? this.catalog.applied;
@@ -377,6 +454,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       await this.catalog.apply(engine.rpc);
       if (this.opening !== turn || this.life.phase !== "ready")
         throw new Error("Pi is already processing a turn");
+
       const wire = encodePrompt(envelope, engine.token);
       this.set({ phase: compact ? "compacting" : "running", engine, turn });
       const onBeforeWrite = () => {
@@ -387,6 +465,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         const model = this.catalog.find();
         this.provider.begin(model?.provider, model?.modelId);
       };
+
       if (compact) {
         try {
           await engine.rpc.call(
@@ -403,6 +482,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         }
         return { disposition: "handled" };
       }
+
       const receipt = await engine.rpc.input("prompt", wire, {
         images,
         onBeforeWrite,
@@ -413,6 +493,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         },
         timeoutMs: envelope.text.startsWith("/quota") ? 50_000 : undefined,
       });
+
       const disposition = receipt?.disposition;
       if (disposition === "started") return { disposition };
       if (disposition !== "handled") throw new Error("Pi returned an unknown prompt disposition");
@@ -422,6 +503,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         : { disposition };
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
+      // Pre-write errors and explicit RPC rejections leave the process clean; post-write transport errors do not.
       if (!turn.attempt || error instanceof PiRpcResponseError) {
         this.releasePrompt(turn);
         const message =
@@ -437,9 +519,12 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       }
     }
   }
+
   private releasePrompt(turn: Turn) {
     if (this.turn === turn) this.set({ phase: "ready", engine: this.engine! });
   }
+  // Confirm acceptance only once the prompt entry is durable in Pi's JSONL log,
+  // not merely written to stdin, so crash recovery never drops or double-sends.
   private acknowledge(turn: Turn, expected = turn.envelope?.text) {
     const attempt = turn.attempt;
     if (turn.accepted || !attempt || !persistedInput(attempt, this.config.cwd, expected)) return;
@@ -448,6 +533,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     this.emit("user_message_accepted", { inputId, reportId, generation });
     this.mark(turn, "user", "stepEnd", attempt.inputId);
   }
+
   private mark(
     turn: Turn,
     kind: LifecycleRecord["kind"],
@@ -458,12 +544,16 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     const trigger = turn.envelope?.trigger ?? "auto";
     this.log?.({ turnId: turn.id, stepId, kind, marker, at: Date.now(), trigger, ...detail });
   }
+
   private uncertain(turn: Turn, reason: string) {
     this.acknowledge(turn);
     this.finishSteer(turn, "outcome_unknown");
     if (turn.attempt && !turn.accepted)
       this.emit("prompt_outcome_unknown", { inputId: turn.attempt.inputId, reason });
   }
+
+  // Claim a queued steer only inside onBeforeWrite while the extension's turn_end
+  // window is still open; finish as "read" only after Pi echoes it and starts work.
   private async steerBoundary(open: () => boolean) {
     const engine = this.engine,
       turn = this.turn,
@@ -490,17 +580,20 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       this.finishSteer(turn, e instanceof PiRpcResponseError ? "rejected" : "outcome_unknown");
     }
   }
+
   private finishSteer(turn: Turn, outcome: Parameters<BoundarySteer["finish"]>[0]) {
     const steer = turn.steer;
     turn.steer = undefined;
     if (steer?.claimed) steer.input.finish(outcome);
   }
+
   private confirmSteer(turn: Turn) {
     if (turn.steer?.observed && !this.interruptPending) {
       turn.reply.split();
       this.finishSteer(turn, "read");
     }
   }
+
   private announceWake(turn: Turn) {
     // An idle agent_start and the custom messages consumed before its first
     // model step are one wake. A later followUp in the same turn is another.
@@ -508,9 +601,13 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     turn.wakeAnnounced = true;
     this.event({ kind: "notice", level: "wakeup", content: "Pi carried on" });
   }
+
   private frame(f: Row) {
     if (f.type === "extension_ui_request") return this.ui(f as unknown as RpcExtensionUIRequest);
     const engine = this.engine!;
+
+    // Autonomous wakes arrive with no turn (or before send() reaches onBeforeWrite);
+    // if send() already wrote stdin, keep `opening` so onStarted restores its Turn.
     if (f.type === "agent_start" && (!this.turn || this.turn === this.opening)) {
       const opening = this.opening;
       if (!opening?.attempt) this.opening = undefined;
@@ -518,8 +615,10 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       this.set({ phase: "running", engine, turn });
       if (!opening?.attempt) this.announceWake(turn);
     }
+
     let turn = this.turn;
     const history = () => compactionEntries(this.native, this.config.cwd);
+
     if (f.type === "compaction_start") {
       if (
         f.reason === "manual" &&
@@ -537,6 +636,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       this.event({ kind: "compact", content: `Compacting context (${String(f.reason)})` });
       return;
     }
+
     if (f.type === "compaction_end") {
       const window = this.catalog.find()?.contextWindow;
       const { event, marker } = completedCompaction(f, window, history, turn?.compactionFloor);
@@ -551,8 +651,10 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       }
       return;
     }
+
     const msg = obj(f.message);
     if (!turn) return;
+
     if (f.type === "message_start" && msg.role === "assistant") {
       turn.wakeAnnounced = false;
       turn.reply.nextMessage();
@@ -598,6 +700,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       this.event({ kind: "retry", content: "" });
     } else if (String(f.type).startsWith("tool_execution_")) this.tool(turn, f);
   }
+
   private tokens(tokens: Row, add = false) {
     const { input, output, cacheRead = 0, cacheWrite = 0 } = tokens;
     if (typeof input !== "number" || typeof output !== "number") return;
@@ -608,6 +711,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     update("cache_read_tokens", Number(cacheRead));
     update("cache_creation_tokens", Number(cacheWrite));
   }
+
   private assistant(turn: Turn, msg: Row) {
     if (["stop", "toolUse", "length"].includes(String(msg.stopReason))) this.confirmSteer(turn);
     rows(msg.content).forEach((b, i) => {
@@ -623,6 +727,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     turn.refusal = turn.error ? userText(msg.content) : "";
     turn.reset = classified?.resetsAt ?? futureReset(msg.yaatLimitReset) ?? 0;
     turn.recycle = Boolean(classified?.recycle);
+
     const usage = this.sessionId && piAssistantUsage(this.sessionId, msg);
     if (usage) {
       if (usage.id) this.options.recordUsage?.({ ...usage, id: usage.id });
@@ -637,12 +742,14 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       }),
     });
   }
+
   private tool(turn: Turn, f: Row) {
     const id = str(f.toolCallId),
       name = str(f.toolName);
     if (!id || !name) return;
     const done = f.type === "tool_execution_end",
       result = obj(done ? f.result : f.partialResult);
+
     if (f.type === "tool_execution_start") {
       const startedAt = Date.now();
       const args = obj(f.args);
@@ -653,6 +760,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       this.event({ kind: "tool_use", ...use, toolUseId: id, startedAt });
       return;
     }
+
     if (name === "subagent") this.children.tool(id, result.details, done);
     if (f.type === "tool_execution_update" && turn.tools.has(id)) this.emit("stream_progress");
     if (done) {
@@ -669,6 +777,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       });
     }
   }
+
   private settle(turn: Turn, interrupted: boolean) {
     if (this.turn !== turn) return;
     const engine = this.engine!;
@@ -676,6 +785,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     this.cancelDialogs();
     if (!turn.envelope || turn.accepted)
       this.emit("agent_settled", { inputId: turn.envelope?.inputId });
+
     this.usage.turns++;
     this.usage.duration_ms += Date.now() - turn.startedAt;
     const limit =
@@ -690,6 +800,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
             ...(isTransientTransportFailure(turn.error) && { networkFailure: true }),
           }
         : { kind: "result", content: turn.reply.text, effort: this.catalog.effort, interrupted };
+
     const compact = this.life.phase === "compacting";
     const recycle = turn.recycle && !interrupted;
     const ready: Life = { phase: "ready", engine };
@@ -717,14 +828,18 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     this.emit("event", terminal, contextPending, limit);
     this.emit("done", terminal);
   }
+
   get pendingUiDialogs() {
-    return [...this.dialogs.values()].map((d) => d.request);
+    return [...this.questions.requests, ...[...this.dialogs.values()].map((d) => d.request)];
   }
+
   private identity() {
     const { workspaceId = "", agentId = "" } = this.config;
     return { workspaceId, agentId, processGeneration: this.generation };
   }
+
   private ui(f: RpcExtensionUIRequest) {
+    // `.slice(0, n)` operates on UTF-16 code units; strip any trailing split lead surrogate.
     const clean = (s: string, n: number) =>
       stripVTControlCharacters(s.slice(0, n * 8))
         .replace(/[\x00-\x1f\x7f-\x9f]/g, " ")
@@ -735,6 +850,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     const key = (s: unknown) => typeof s === "string" && s.length > 0 && s.length <= 128;
     const show = (change: host.UiChange) =>
       this.emit("extension_ui", { ...this.identity(), change });
+
     if (!key(id)) return invalid();
     const createdAt = Date.now();
     if (method === "notify" && typeof f.message === "string")
@@ -745,6 +861,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       show({ kind: "status", key: f.statusKey, text: raw && clean(raw, 256) });
     } else if (method === "setWidget" && key(f.widgetKey)) {
       const { widgetKey: key, widgetLines: raw, widgetPlacement: placement = "aboveEditor" } = f;
+      // PiSubagents already projects structured child cards; suppress duplicate TUI widget lines.
       if (key === "subagent-async") return;
       if (raw !== undefined && !Array.isArray(raw)) return invalid();
       const valid = raw?.filter((l) => typeof l === "string");
@@ -771,7 +888,9 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       this.emit("ui_dialog_request", request);
     } else invalid();
   }
+
   respondToUiDialog(id: string, r: host.UiDialogResponse) {
+    if (this.questions.respond(id, r)) return;
     const pending = this.dialogs.get(id);
     if (!pending || r.requestId !== id) return;
     const { request, timer } = pending,
@@ -788,16 +907,21 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       .catch(() => undefined);
     this.emit("ui_dialog_resolved", { ...request, cancelled: !!cancelled });
   }
+
   private cancelDialog(id: string) {
     this.respondToUiDialog(id, { requestId: id, cancelled: true });
   }
+
   private cancelDialogs() {
+    this.questions.stop();
     for (const id of this.dialogs.keys()) this.cancelDialog(id);
   }
+
   async stopTask(id: string) {
     const root = this.childRoot ?? this.config.piSubagentsRoot;
     await this.children.stop(id, this.file ?? this.sessionId, root, !!this.engine);
   }
+
   interrupt(): Promise<boolean> {
     const engine = this.engine;
     if (!engine || !this.turn) return Promise.resolve(false);
@@ -815,17 +939,22 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         this.stopping = undefined;
       }
     };
-    return (this.stopping = interrupt());
+    this.stopping = interrupt();
+    this.questions.stop();
+    return this.stopping;
   }
+
   abort() {
     if (this.turn) this.settle(this.turn, true);
     void this.close("Pi stopped");
   }
+
   resetContext() {
     this.abort();
     this.file = this.sessionId = null;
     this.context = null;
   }
+
   async retireIdleProcess(signal: AbortSignal) {
     signal.throwIfAborted();
     if (this.deployBusy) throw new Error("Pi is busy");
@@ -835,6 +964,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     if (this.engine === engine) await this.close("Pi retired");
     signal.throwIfAborted();
   }
+
   private async close(reason: string) {
     if (this.life.phase === "closing") return this.life.closed;
     const engine = this.engine,
@@ -865,6 +995,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     this.set({ phase: "closing", closed });
     await closed.finally(() => this.set({ phase: "idle" }));
   }
+
   async dispose() {
     this.disposed = true;
     this.children.closed = true;

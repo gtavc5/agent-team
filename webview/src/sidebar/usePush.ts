@@ -17,11 +17,13 @@ export function pushGuidance() {
   if (Notification.permission === "denied") return tWorkspace("pushBlocked");
   return "";
 }
+
 function applicationKey(key: string) {
   return Uint8Array.from(atob(key.replaceAll("-", "+").replaceAll("_", "/")), (c) =>
     c.charCodeAt(0),
   );
 }
+
 class PushApiError extends Error {}
 
 // Only display fixed diagnostics from the push API, never proxy or transport details.
@@ -63,6 +65,7 @@ async function api<T = unknown>(action: string, body?: unknown) {
   }
   return r.json() as Promise<T>;
 }
+
 export function usePush(connected: boolean) {
   const [registration, setRegistration] = useState<ServiceWorkerRegistration>();
   const stale = useRef<PushSubscription | null>(null);
@@ -70,16 +73,20 @@ export function usePush(connected: boolean) {
   const [sub, setSub] = useState<PushSubscription | null>(null);
   const [status, setStatus] = useState<PushStatus>();
   const latestAction = useRef(0);
+
+  // Fence async status updates so a slow background init or earlier click cannot clobber a newer gesture.
   function startAction() {
     const id = ++latestAction.current;
     return (text: string, tone?: PushStatus["tone"]) => {
       if (latestAction.current === id) setStatus(text ? { text, tone } : undefined);
     };
   }
+
   const [busy, setBusy] = useState(false),
     [testing, setTesting] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const guidance = pushGuidance();
+
   useEffect(() => {
     if (!connected || guidance) return;
     let live = true;
@@ -126,6 +133,7 @@ export function usePush(connected: boolean) {
       live = false;
     };
   }, [guidance, connected, attempt]);
+
   async function toggle() {
     if (busy) return;
     const report = startAction();
@@ -180,6 +188,7 @@ export function usePush(connected: boolean) {
       setBusy(false);
     }
   }
+
   async function testPush() {
     if (testing || !connected) return;
     const report = startAction();
@@ -197,7 +206,8 @@ export function usePush(connected: boolean) {
         expired && tWorkspace("pushCountExpired", { count: expired }),
         accepted && tWorkspace("pushCountAccepted", { count: accepted }),
       ].filter(Boolean);
-      if (counts.length) report(counts.join(" · "), failed || expired ? "error" : "saved");
+      if (counts.length)
+        report(counts.join(tWorkspace("gitListSep")), failed || expired ? "error" : "saved");
       else report(sub || guidance ? tWorkspace("pushNoDevices") : tWorkspace("pushEnableFirst"));
     } catch (error) {
       report(failure(error, tWorkspace("pushTestFailed")), "error");
@@ -205,6 +215,7 @@ export function usePush(connected: boolean) {
       setTesting(false);
     }
   }
+
   const hint =
     guidance ||
     (!connected

@@ -67,9 +67,9 @@ it("does not mistake panel, lead, peer or lookalike text for a worker report", (
   );
 
   for (const [id, sender] of [
-    ["panel", "Panel · modules"],
+    ["panel", "Panel: modules"],
     ["lead", "Lead"],
-    ["peer", "clangd · lead"],
+    ["peer", "clangd (lead)"],
     ["lookalike", "modules"],
   ]) {
     expect(prefix(id)).toBeNull();

@@ -32,13 +32,17 @@ export function QuotaPanel({
   const panelId = useId();
   const [clock, setClock] = useState(now);
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
+
   useEffect(() => {
     if (expanded.size === 0) return;
     const timer = setInterval(() => setClock(Date.now()), 30_000);
     return () => clearInterval(timer);
   }, [expanded.size]);
+
+  // Clamp against `now` so a fresh prop snapshot never appears older than a lagging local tick.
   const displayTime = Math.max(now, clock);
   const labels = quotaRowLabels(quota.rows);
+
   const toggleRow = (key: string, provider: string) => {
     const opening = !expanded.has(key);
     setExpanded((prev) => {
@@ -87,8 +91,9 @@ export function QuotaPanel({
                 ? (localizedReason ?? waitingHint)
                 : [quotaAvailabilityLabel(row.availability), localizedReason]
                     .filter(Boolean)
-                    .join(" · ");
+                    .join(": ");
             const rowLabel = labels[index];
+
             return (
               <div
                 className={`quota-group${open ? " open" : ""}${isError ? " quota-group-error" : ""}`}
@@ -121,15 +126,10 @@ export function QuotaPanel({
                           (localizedReason ?? quotaAvailabilityLabel(row.availability))}
                       </span>
                     )}
-                    {summaryWindows.map((w, wi) => {
+                    {summaryWindows.map((w) => {
                       const pct = Math.round(w.usedPct);
                       return (
                         <span className="quota-metric" key={w.label}>
-                          {wi > 0 && (
-                            <span className="quota-sep" aria-hidden="true">
-                              ·
-                            </span>
-                          )}
                           <span className="quota-win-label">{shortWindowLabel(w.label)}</span>{" "}
                           <span
                             className={`quota-pct quota-pct-${quotaConstraintTone(w.usedPct, !isUnavailable)}`}
@@ -158,24 +158,32 @@ export function QuotaPanel({
                       const pct = Math.round(w.usedPct);
                       return (
                         <div className="quota-detail-window" key={w.label}>
-                          <span className="quota-detail-label">{detailWindowLabel(w.label)}:</span>{" "}
-                          <span
-                            className={`quota-pct quota-pct-${quotaConstraintTone(w.usedPct, !isUnavailable)}`}
-                          >
-                            {tr("quotaPctUsed", { pct })}
+                          <span className="quota-detail-main">
+                            <span className="quota-detail-label">
+                              {detailWindowLabel(w.label)}:
+                            </span>{" "}
+                            <span
+                              className={`quota-pct quota-pct-${quotaConstraintTone(w.usedPct, !isUnavailable)}`}
+                            >
+                              {tr("quotaPctUsed", { pct })}
+                            </span>
                           </span>
                           {w.resetsAt && (
-                            <span className="quota-detail-reset">
+                            <>
                               {" "}
-                              · {tr("quotaResetsAt", { time: formatShortDateTime(w.resetsAt) })}
-                            </span>
+                              <span className="quota-detail-reset">
+                                {tr("quotaResetsAt", { time: formatShortDateTime(w.resetsAt) })}
+                              </span>
+                            </>
                           )}
                         </div>
                       );
                     })}
                     <div className="quota-detail-meta">
                       {row.windows.length > 0 && row.observedAt > 0
-                        ? `${isStale ? `${tr("quotaStale")} · ` : ""}${tr("quotaUpdatedAt", { time: formatRelative(row.observedAt, displayTime) })}`
+                        ? tr(isStale ? "quotaStaleUpdatedAt" : "quotaUpdatedAt", {
+                            time: formatRelative(row.observedAt, displayTime),
+                          })
                         : tr("quotaNotYetObserved")}
                     </div>
                   </div>

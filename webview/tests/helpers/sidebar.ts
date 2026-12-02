@@ -8,7 +8,9 @@ export function healthResponse(issues: object[] = []) {
 }
 
 export function stubHealth(issues: object[] = []) {
-  const fetch = vi.fn(() => Promise.resolve(healthResponse(issues)));
+  const fetch = vi
+    .fn<(url: string, init?: RequestInit) => Promise<ReturnType<typeof healthResponse>>>()
+    .mockResolvedValue(healthResponse(issues));
   vi.stubGlobal("fetch", fetch);
   return fetch;
 }
@@ -22,13 +24,12 @@ export function sidebarProps(
     activeWsId: null,
     connected: true,
     groupOverrides: {},
-    searchQuery: "",
-    searchHits: null,
+    searchResults: { query: "", hits: [] },
     systemStatus: null,
     onSelect: action(),
     onDelete: action(),
     onToggleGroup: action(),
-    onSearchChange: action(),
+    onSearch: () => true,
     onJump: action(),
     onCreate: action(),
     onCreateIn: action(),

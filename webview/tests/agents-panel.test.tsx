@@ -57,12 +57,13 @@ describe("AgentsPanel", () => {
 
   it("shows each session with where it works, what it works on and its agents", () => {
     const { modules } = panel();
-    expect(scopeSummary([lead, w1, w2], project)).toBe("clice · 2 sessions · 1 working");
+    expect(scopeSummary([lead, w1, w2], project)).toBe("clice — 2 sessions, 1 working");
     for (const text of [
       "feat/modules",
       "2 changed",
       "running tests",
-      "opus 5.5 [1m] · high",
+      "opus 5.5 [1m]",
+      "high",
       "850k / 1M",
     ]) {
       expect(within(modules).getByText(text)).toBeTruthy();
@@ -93,7 +94,7 @@ describe("AgentsPanel", () => {
     const { container, actions: a } = panel();
     const archived = container.querySelector<HTMLDetailsElement>(".ap-archived")!;
     expect(archived.open).toBe(false);
-    fireEvent.click(within(archived).getByText("Archived · 1"));
+    fireEvent.click(within(archived).getByText("Archived (1)"));
     expect(archived.open).toBe(true);
     fireEvent.click(within(archived).getByText("Restore"));
     expect(a.onRestore).toHaveBeenCalledWith("w2");

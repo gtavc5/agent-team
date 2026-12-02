@@ -1,10 +1,16 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type WebSocket from "ws";
 import { Server } from "../../src/server/server";
-import { HostRegistry } from "../../src/session/host";
-import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
+import { HostRegistry, type BoundarySteer } from "../../src/session/host";
+import type { SessionConfig } from "../../src/session/types";
+import {
+  Workspace,
+  type WorkspaceCallbacks,
+  type WorkspaceState,
+} from "../../src/workspace/workspace";
 import { toWireMessage } from "../../src/workspace/summary";
-import { FakeHost } from "./fakes";
+import { FakeHost, FakeSession } from "./fakes";
+import { createWorkspace } from "./helpers/workspace-fixture";
 
 async function queuedWorkspace(callbacks: Partial<WorkspaceCallbacks> = {}) {
   const host = new FakeHost();
@@ -38,8 +44,7 @@ type CancelRpc = {
   workspaces: Map<string, Workspace>;
   dispatchAllowed: boolean;
   isProjectSealed: () => boolean;
-  ensureLoaded: () => boolean;
-  persistWorkspaceNow: ReturnType<typeof vi.fn>;
+  residency: { load: () => boolean; flush: ReturnType<typeof vi.fn> };
   broadcastMessageRemoved: ReturnType<typeof vi.fn>;
   flushPendingLeadTools: ReturnType<typeof vi.fn>;
   sendJson: ReturnType<typeof vi.fn>;
@@ -50,8 +55,7 @@ function cancelRpc(ws: Workspace) {
     workspaces: new Map([[ws.id, ws]]),
     dispatchAllowed: true,
     isProjectSealed: () => false,
-    ensureLoaded: () => true,
-    persistWorkspaceNow: vi.fn(),
+    residency: { load: () => true, flush: vi.fn() },
     broadcastMessageRemoved: vi.fn(),
     flushPendingLeadTools: vi.fn(),
     sendJson: vi.fn(),
@@ -143,7 +147,7 @@ describe("queued message draft restoration data", () => {
       cancelled: false,
     });
     server.rpc.workspaces.set(ws.id, ws);
-    server.rpc.ensureLoaded = () => false;
+    server.rpc.residency.load = () => false;
     expect(server.cancel("queued", "unloadable-workspace")).toMatchObject({
       requestId: "unloadable-workspace",
       cancelled: false,
@@ -174,5 +178,143 @@ describe("queued message draft restoration data", () => {
     });
     expect(server.rpc.broadcastMessageRemoved).not.toHaveBeenCalled();
     expect(ws.messages).toContain(queued);
+  });
+});
+
+class BoundarySession extends FakeSession {
+  nextBoundarySteer?: () => BoundarySteer | undefined;
+  setBoundarySteerSource(source: () => BoundarySteer | undefined) {
+    this.nextBoundarySteer = source;
+  }
+}
+
+async function boundaryQueue() {
+  const host = new (class extends FakeHost {
+    createSession(_id: string, config: SessionConfig) {
+      return (this.lastSession = new BoundarySession(config));
+    }
+  })();
+  const saved: WorkspaceState[] = [];
+  const onSaveNow = vi.fn(() => saved.push(structuredClone(ws.getState())));
+  const onMessageDone = vi.fn<WorkspaceCallbacks["onMessageDone"]>();
+  const { ws, agent, registry } = createWorkspace(host, { onSaveNow, onMessageDone }, "mock/test", {
+    backend: "pi",
+  });
+  onTestFinished(() => ws.dispose());
+  const session = ws.agents.get(agent.id)!.session as BoundarySession;
+  session.isRunning = true;
+  const receipts: string[] = [];
+  for (const text of ["first queued", "second queued"])
+    await ws.sendMessage(text, undefined, undefined, undefined, () => receipts.push(text));
+  expect(receipts).toEqual(["first queued", "second queued"]);
+  expect(
+    saved.map((snapshot) =>
+      snapshot.messages!.filter((m) => m.status === "queued").map((m) => m.content),
+    ),
+  ).toEqual([["first queued"], ["first queued", "second queued"]]);
+  const steer = session.nextBoundarySteer?.();
+  expect(steer?.envelope).toMatchObject({ text: "first queued", trigger: "user" });
+  const row = ws.findMessage(steer!.envelope.inputId)!;
+  expect(row.status).toBe("queued");
+  return { ws, agent, registry, session, host, steer: steer!, row, saved, onMessageDone };
+}
+
+function endBoundaryTurn(ws: Workspace, agentId: string, session: FakeSession) {
+  session.isRunning = false;
+  ws.dequeueNext(agentId);
+}
+
+describe("WorkspaceDispatcher boundary steers", () => {
+  it("does not claim a candidate cancelled before the write", async () => {
+    const { ws, session, agent, steer, row } = await boundaryQueue();
+    expect(ws.cancelQueued(row.id)).toBe(true);
+    expect(steer.claim()).toBe(false);
+    endBoundaryTurn(ws, agent.id, session);
+    expect(session.sent).toEqual(["second queued"]);
+  });
+
+  it("restores FIFO after a durable claim expires before the write", async () => {
+    const { ws, session, agent, steer, row, saved } = await boundaryQueue();
+    expect(steer.claim()).toBe(true);
+    expect(saved.at(-1)?.messages?.find((m) => m.id === row.id)?.status).toBe("dispatching");
+    expect(ws.cancelQueued(row.id)).toBe(false);
+    // Pi confirms rejection when its boundary closes after the claim but before writing.
+    steer.finish("rejected");
+    expect(row.status).toBe("queued");
+    expect(session.sent).toEqual([]);
+    endBoundaryTurn(ws, agent.id, session);
+    expect(session.sent).toEqual(["first queued"]);
+    await vi.waitFor(() => expect(row.status).toBe("done"));
+    endBoundaryTurn(ws, agent.id, session);
+    expect(session.sent).toEqual(["first queued", "second queued"]);
+  });
+
+  it("restores a rejected boundary claim in FIFO order exactly once after an immediate crash", async () => {
+    const { ws, registry, agent, host, steer, row, saved, onMessageDone } = await boundaryQueue();
+    expect(steer.claim()).toBe(true);
+    expect(saved.at(-1)?.messages?.find((m) => m.id === row.id)).toMatchObject({
+      status: "dispatching",
+    });
+    expect(row).not.toHaveProperty("dispatchAttempt");
+
+    let atBroadcast: WorkspaceState | undefined;
+    onMessageDone.mockImplementationOnce(() => {
+      atBroadcast = saved.at(-1);
+    });
+    steer.finish("rejected");
+    expect(atBroadcast?.messages?.find((m) => m.id === row.id)).toMatchObject({
+      status: "queued",
+      queuedFor: agent.id,
+    });
+    await ws.dispose();
+
+    const restored = Workspace.fromState(atBroadcast!, registry);
+    onTestFinished(() => restored.dispose());
+    const session = host.lastSession!;
+    restored.settleStartingOnRestore();
+    restored.settlePlainDispatchingOnRestore();
+    restored.dequeueNext(agent.id);
+    expect(session.sent).toEqual(["first queued"]);
+    await vi.waitFor(() => expect(restored.findMessage(row.id)?.status).toBe("done"));
+    endBoundaryTurn(restored, agent.id, session);
+    await vi.waitFor(() =>
+      expect(restored.messages.filter((m) => m.kind === "user").map((m) => m.status)).toEqual([
+        "done",
+        "done",
+      ]),
+    );
+    endBoundaryTurn(restored, agent.id, session);
+    expect(session.sent).toEqual(["first queued", "second queued"]);
+  });
+
+  it("never replays a written steer without a receipt, live or after restore", async () => {
+    const { ws, registry, session, agent, host, steer, row, saved, onMessageDone } =
+      await boundaryQueue();
+    expect(steer.claim()).toBe(true);
+    const claimed = saved.at(-1)!;
+    expect(claimed.messages?.find((m) => m.id === row.id)?.status).toBe("dispatching");
+    // After a write, an unconfirmed outcome is terminal, not a rejection.
+    steer.finish("outcome_unknown");
+    expect(row.status).toBe("outcome_unknown");
+    expect(onMessageDone).toHaveBeenCalledWith(
+      ws.id,
+      row.id,
+      "outcome_unknown",
+      row.content,
+      undefined,
+      {
+        queuedFor: null,
+        steering: false,
+      },
+    );
+    endBoundaryTurn(ws, agent.id, session);
+    expect(session.sent).toEqual(["second queued"]);
+
+    const restored = Workspace.fromState(claimed, registry);
+    onTestFinished(() => restored.dispose());
+    restored.settlePlainDispatchingOnRestore();
+    expect(restored.findMessage(row.id)?.status).toBe("outcome_unknown");
+    restored.dequeueNext(agent.id);
+    expect(host.lastSession!.sent).toEqual(["second queued"]);
   });
 });

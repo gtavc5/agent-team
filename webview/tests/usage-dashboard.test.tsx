@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { App } from "../src/App";
+import * as telemetry from "../src/telemetry";
 import { UsageDashboard } from "../src/usage/UsageDashboard";
 import { FakeSocket } from "./fakeSocket";
 import {
@@ -15,17 +16,27 @@ import {
 afterEach(() => vi.unstubAllGlobals());
 
 const button = (name: string | RegExp) => screen.getByRole<HTMLButtonElement>("button", { name });
-const click = (name: string | RegExp) => fireEvent.click(button(name));
+const click = (name: string | RegExp) => {
+  fireEvent.click(button(name));
+};
 const lastQuery = (request: ReturnType<typeof vi.fn<typeof fetch>>) =>
   Object.fromEntries(usageUrl(request.mock.lastCall![0]).searchParams);
 const recordsList = () => screen.findByRole("list", { name: "Recorded observations and events" });
 const baseQuery = { range: "30d", unit: "inference", granularity: "day" };
+const usageRequest = (records: (query: URLSearchParams) => Response) =>
+  vi.fn<typeof fetch>((url) => {
+    const { pathname, searchParams } = usageUrl(url);
+    return Promise.resolve(
+      pathname.endsWith("/overview") ? overviewResponse() : records(searchParams),
+    );
+  });
 function openDashboard(request: typeof fetch) {
   vi.stubGlobal("fetch", request);
   render(<UsageDashboard onClose={vi.fn()} />);
 }
 
 it("loads server aggregates only after Usage opens from the sidebar", async () => {
+  using record = vi.spyOn(telemetry, "recordTelemetry");
   vi.stubGlobal("WebSocket", FakeSocket);
   const request = vi
     .fn<typeof fetch>()
@@ -44,6 +55,7 @@ it("loads server aggregates only after Usage opens from the sidebar", async () =
   fireEvent.keyDown(document.activeElement!, { key: "Escape" });
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(document.activeElement).toBe(opener);
+  expect(record.mock.calls).toEqual([["usage.open", "open"]]);
 });
 
 it("does not render a superseded Overview after Records needs authentication, and refreshes explicitly", async () => {
@@ -74,13 +86,7 @@ it("keeps records newest-first with exact filter identity and does not price an 
     sessionId: "different-session",
     timestamp: observation.timestamp + 90_000,
   };
-  const request = vi.fn<typeof fetch>((url) =>
-    Promise.resolve(
-      usageUrl(url).pathname.endsWith("/overview")
-        ? overviewResponse()
-        : journeyResponse([other, observation, compaction]),
-    ),
-  );
+  const request = usageRequest(() => journeyResponse([other, observation, compaction]));
   openDashboard(request);
   click("Records");
   const rows = within(await recordsList()).getAllByRole("listitem");
@@ -93,7 +99,7 @@ it("keeps records newest-first with exact filter identity and does not price an 
   expect(within(rows[2]).queryByText("Price")).toBeNull();
   rows[0].querySelector("details")!.open = true;
   rows[1].querySelector("details")!.open = true;
-  expect(within(rows[1]).getByText("API-equivalent · $0.125 USD · as of 2026-06-01")).toBeTruthy();
+  expect(within(rows[1]).getByText("API-equivalent: $0.125 USD (as of 2026-06-01)")).toBeTruthy();
   fireEvent.click(within(rows[0]).getByRole("button", { name: "different-session" }));
   expect(lastQuery(request)).toEqual({ ...baseQuery, page: "1", session: "different-session" });
   click("Remove session filter: different-session");
@@ -103,15 +109,16 @@ it("keeps records newest-first with exact filter identity and does not price an 
 
 it("pins the Records window while paging and acquires a new window on explicit refresh", async () => {
   const refreshedUntil = recordsUntil + 86_400_000;
-  const request = vi.fn<typeof fetch>((url) => {
-    const { pathname, searchParams } = usageUrl(url);
-    if (pathname.endsWith("/overview")) return Promise.resolve(overviewResponse());
-    const page = Number(searchParams.get("page"));
-    const until = searchParams.has("refresh")
+  const request = usageRequest((query) => {
+    const page = Number(query.get("page"));
+    const until = query.has("refresh")
       ? refreshedUntil
-      : Number(searchParams.get("until") ?? recordsUntil);
-    const rows = [{ ...observation, model: `result-${page}` }];
-    return Promise.resolve(journeyResponse(rows, { page, total: 91, until }));
+      : Number(query.get("until") ?? recordsUntil);
+    return journeyResponse([{ ...observation, model: `result-${page}` }], {
+      page,
+      total: 91,
+      until,
+    });
   });
   openDashboard(request);
   click("Records");
@@ -132,14 +139,9 @@ it("pins the Records window while paging and acquires a new window on explicit r
 it.each([false, true])(
   "keeps filters and the UTC pin on exact panel-session drilldown (failed: %s)",
   async (failed) => {
-    const request = vi.fn<typeof fetch>((url) =>
-      Promise.resolve(
-        usageUrl(url).pathname.endsWith("/overview")
-          ? overviewResponse()
-          : failed
-            ? new Response(null, { status: 503 })
-            : journeyResponse([observation]),
-      ),
+    using record = vi.spyOn(telemetry, "recordTelemetry");
+    const request = usageRequest(() =>
+      failed ? new Response(null, { status: 503 }) : journeyResponse([observation]),
     );
     openDashboard(request);
     await screen.findByRole("heading", { name: "Top sessions" });
@@ -163,6 +165,10 @@ it.each([false, true])(
     click("Overview");
     await screen.findByRole("heading", { name: "Top sessions" });
     expect(lastQuery(request)).toEqual(pinned);
+    click("Records");
+    await act(() => Promise.resolve());
+    click("Records");
+    expect(record.mock.calls).toEqual([["usage.records"], ["usage.records"]]);
   },
 );
 

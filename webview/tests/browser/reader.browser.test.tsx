@@ -3,6 +3,7 @@ import type {} from "@vitest/browser-playwright";
 import { afterEach, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
 import journey from "../../../service/tests/corpus/anon-journey.jsonl?raw";
+import { readTracePage } from "../../../shared/subagent-trace";
 import { loadMath, MdBlock } from "../../src/chat/markdown";
 import { EventItem, MessageItem, StepGroup } from "../../src/chat/messages";
 import { FileOpenContext } from "../../src/chat/fileRef";
@@ -10,7 +11,7 @@ import { buildFrames, DEMO_WS_ID, frameDelay, LAYOUT_TURN_ID } from "../../src/d
 import { applyEventsToMessage, withoutLiveTiming } from "../../src/state/stream";
 import type { Message, StreamEvent, Workspace } from "../../src/state/useServer";
 import { WINDOW_OVERSCAN } from "../../src/viewport/transcriptWindow";
-import { FakeSocket, initFrame } from "../fakeSocket";
+import { FakeSocket, initFrame, searchReply } from "../fakeSocket";
 import {
   box,
   cleanupSocketApp,
@@ -27,8 +28,8 @@ import {
 } from "../helpers/appBrowserKit";
 import { nextPaint, rowOffset, scrollGap, scrollTo, themedViewport } from "../helpers/browser";
 import { paintedContrast } from "../helpers/contrast";
-import { agent as makeAgent, message, workspace } from "../helpers/fixtures";
-import { renderTranscript, Transcript } from "../helpers/transcriptBrowserKit";
+import { agent as makeAgent, message, subagentEvent, workspace } from "../helpers/fixtures";
+import { Transcript } from "../helpers/transcriptBrowserKit";
 import "../../src/fonts/sarasa-mono-sc/regular/result.css";
 import "../../src/fonts/sarasa-mono-sc/bold/result.css";
 import "../../src/styles.css";
@@ -58,6 +59,10 @@ const history = (count: number, start = 0) =>
 const enter = () => userEvent.keyboard("{Enter}");
 const click = (element: Element) => page.elementLocator(element).click();
 const bottom = (scroll: HTMLElement) => expect.poll(() => scrollGap(scroll)).toBeLessThanOrEqual(1);
+async function scrollAndPaint(scroll: HTMLElement, top: number) {
+  scrollTo(scroll, top);
+  await nextPaint();
+}
 const fakeTimeouts = () => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 const advance = (ms: number) => void act(() => vi.advanceTimersByTime(ms));
 
@@ -99,6 +104,40 @@ afterEach(async () => {
   document.getSelection()?.removeAllRanges();
   vi.useRealTimers();
   await emulateMotion();
+});
+
+it("keeps the reader's anchor through keyboard resize and an older page", async () => {
+  const { scroll, historyPage } = await boot(390, "dark");
+  // The browser runner owns body; apply its production viewport height to our fixed host.
+  scroll.closest<HTMLElement>("#root")!.style.height = "var(--app-height, 100dvh)";
+  const vv = window.visualViewport!;
+  const height = vi.spyOn(vv, "height", "get");
+  const resize = async (h: number) => {
+    height.mockReturnValue(h);
+    vv.dispatchEvent(new Event("resize"));
+    await nextPaint();
+  };
+  try {
+    historyPage(chat.id, history(20, 20), { hasMore: true });
+    await bottom(scroll);
+    const fullHeight = scroll.clientHeight;
+    await resize(innerHeight - 260);
+    expect(scroll.clientHeight).toBeLessThan(fullHeight);
+    await bottom(scroll);
+    await resize(innerHeight);
+    await scrollAndPaint(scroll, 0);
+    const offset = rowOffset(scroll, row("m20"));
+    get("textarea").focus({ preventScroll: true });
+    await resize(innerHeight - 260);
+    historyPage(chat.id, history(20), { before: 1020, hasMore: false });
+    await nextPaint();
+    expect(row("m19")).not.toBeNull();
+    expect(Math.abs(rowOffset(scroll, row("m20")) - offset)).toBeLessThanOrEqual(2);
+  } finally {
+    height.mockRestore();
+    vv.dispatchEvent(new Event("resize"));
+    await nextPaint();
+  }
 });
 
 const readerViewports = [
@@ -195,8 +234,7 @@ it.each(readerViewports)(
     bounded();
 
     const anchor = "m162";
-    scrollTo(scroll, scroll.scrollTop + y(anchor) + 9);
-    await nextPaint();
+    await scrollAndPaint(scroll, scroll.scrollTop + y(anchor) + 9);
     const anchored = y(anchor);
     const steps = () => get<HTMLButtonElement>("#msg-m160 .step-header button");
     fireEvent.click(steps());
@@ -235,8 +273,7 @@ it.each(readerViewports)(
     await latest();
     fireEvent.click(get("#msg-m364 .forward-ref"));
     await expect.poll(() => steps()?.getAttribute("aria-expanded")).toBe("true");
-    scrollTo(scroll, scroll.scrollTop + y(anchor) - anchored);
-    await nextPaint();
+    await scrollAndPaint(scroll, scroll.scrollTop + y(anchor) - anchored);
     fireEvent.click(steps());
     await nextPaint();
     hold(anchor, anchored);
@@ -284,18 +321,39 @@ it.each(readerViewports)(
     expect(document.activeElement?.closest(".message")).toBe(row(previous));
     expect(row(previous)).not.toBeNull();
     bounded();
+
+    // Focus and selection can change after the last explicit window move.
+    await scrollAndPaint(scroll, scroll.scrollHeight / 2);
+    const leading = get("[data-window-first]");
+    const control = get(".btn-quote", leading);
+    const selected = get(".message-content p", leading.nextElementSibling!);
+    control.focus({ preventScroll: true });
+    selection.removeAllRanges();
+    selection.addRange(contentsRange(selected));
+    await scrollAndPaint(scroll, scroll.scrollTop + 320);
+    expect(get("[data-window-first]")).toBe(leading);
+    socketReceiver(fresh, chat.id).append(prompt(365));
+    expect(get("[data-window-first]")).not.toBe(leading);
+    expect(document.activeElement === control).toBe(true);
+    expect(selection.anchorNode === selected).toBe(true);
+    bounded();
   },
 );
 
 it.each(readerViewports)(
   "scrolls past both ends of a windowed tall reply without a jump ($width)",
   async ({ width, theme }) => {
-    const { scroll, sock, historyPage } = await boot(width, theme, [chat, other]);
+    const { scroll, sock, historyPage, append, receive } = await boot(width, theme, [chat, other]);
     scroll.style.overflowAnchor = "none";
     const tall = prompt(45, { content: "Tall reply text. ".repeat(1800) });
-    const messages = Array.from({ length: 90 }, (_, i) =>
-      i === 45 ? tall : i === 89 ? quote(i, tall.id) : prompt(i),
-    );
+    const resizingReply = prompt(76, { status: "streaming" });
+    const messages = history(90);
+    messages[45] = tall;
+    if (width === 1280) {
+      messages[76] = resizingReply;
+      messages[88] = quote(88, resizingReply.id);
+    }
+    messages[89] = quote(89, tall.id);
     historyPage(chat.id, messages, { hasMore: true });
     await bottom(scroll);
     scrollTo(scroll, 0);
@@ -315,23 +373,20 @@ it.each(readerViewports)(
     expect(bottomOffset()).toBeGreaterThan(scroll.clientHeight);
     expect(row("m46")).toBeNull();
 
+    const expectAfterTall = (offset = 60) => {
+      expect(bottomOffset()).toBeCloseTo(offset, 0);
+      expectVisibleRow(scroll, "m46");
+    };
     // Leave a sliver of the tall row visible, so the viewport top is not in the spacer.
-    scrollTo(scroll, scroll.scrollTop + bottomOffset() - 60);
-    await nextPaint();
-    expect(
-      row("m46"),
-      "the row below the tall reply must replace the bottom spacer",
-    ).not.toBeNull();
-    expectVisibleRow(scroll, "m46");
-    expect(bottomOffset()).toBeCloseTo(60, 0);
+    await scrollAndPaint(scroll, scroll.scrollTop + bottomOffset() - 60);
+    expectAfterTall();
     expect(row("m44")).toBeNull();
 
     const older = Array.from({ length: 50 }, (_, i) => prompt(i - 50));
     historyPage(chat.id, older, { before: messages[0].timestamp, hasMore: false });
     await nextPaint();
     expect(Number(get(".messages-content").dataset.loadedMessages)).toBe(140);
-    expect(bottomOffset()).toBeCloseTo(60, 0);
-    expectVisibleRow(scroll, "m46");
+    expectAfterTall();
 
     await chooseWorkspace(other.name);
     historyPage(other.id, [prompt(99)], { hasMore: false });
@@ -339,20 +394,14 @@ it.each(readerViewports)(
     historyPage(chat.id, messages, { hasMore: true });
     await page.viewport(width, 960);
     await nextPaint();
-    expect(bottomOffset()).toBeCloseTo(60, 0);
-    expectVisibleRow(scroll, "m46");
+    expectAfterTall();
     if (width === 390) {
       await page.viewport(1280, 960);
       await nextPaint();
-      expect(
-        bottomOffset(),
-        "a narrower row's saved offset must not skip past its end",
-      ).toBeCloseTo(0, 0);
-      expectVisibleRow(scroll, "m46");
+      expectAfterTall(0);
     }
 
-    scrollTo(scroll, scroll.scrollTop + rowOffset(scroll, reply()) - 100);
-    await nextPaint();
+    await scrollAndPaint(scroll, scroll.scrollTop + rowOffset(scroll, reply()) - 100);
     expect(row("m44"), "the row above the tall reply must replace the top spacer").not.toBeNull();
     expect(box(row("m44")).bottom).toBeGreaterThan(box(scroll).top);
     expect(rowOffset(scroll, reply())).toBeCloseTo(100, 0);
@@ -367,15 +416,48 @@ it.each(readerViewports)(
       expect(box("[data-window-last]").bottom).toBeGreaterThanOrEqual(box(scroll).bottom);
       expect(scroll.querySelectorAll("[data-transcript-row]").length).toBeLessThanOrEqual(45);
     };
-    scrollTo(scroll, landing);
-    await nextPaint();
+    await scrollAndPaint(scroll, landing);
     expectCovered();
     expect(500 - scroll.scrollTop).toBeLessThanOrEqual(
       box("[data-window-first]").top - box(scroll).bottom,
     );
-    scrollTo(scroll, 500);
-    await nextPaint();
+    await scrollAndPaint(scroll, 500);
     expectCovered();
+
+    if (width !== 1280) return;
+    scrollTo(scroll, scroll.scrollHeight);
+    await bottom(scroll);
+    const jump = () => fireEvent.click(get("#msg-m88 .forward-ref"));
+    jump();
+    await scrollAndPaint(scroll, scroll.scrollTop - 20);
+    scrollTo(scroll, scroll.scrollHeight);
+    await bottom(scroll);
+    const wrapper = row(resizingReply.id).closest<HTMLElement>("[data-transcript-row]")!;
+    wrapper.style.height = "2400px";
+    await nextPaint();
+    append(prompt(90));
+    expect(row("m90")).not.toBeNull();
+    await bottom(scroll);
+    expectVisibleRow(scroll, "m90");
+    expect(box("[data-window-first]").top).toBeLessThanOrEqual(box(scroll).top);
+
+    jump();
+    await nextPaint();
+    await scrollAndPaint(scroll, scroll.scrollTop + rowOffset(scroll, row(resizingReply.id)) + 20);
+    expect(row("m77")).toBeNull();
+    receive({
+      type: "message_done",
+      messageId: resizingReply.id,
+      status: "done",
+      content: resizingReply.content,
+    });
+    expect(row("m77")).toBeNull();
+    const top = scroll.scrollTop;
+    wrapper.style.height = "100px";
+    await nextPaint();
+    expectVisibleRow(scroll, "m77");
+    expectCovered();
+    expect(scroll.scrollTop).toBe(top);
   },
 );
 
@@ -386,8 +468,7 @@ it("retries the cursor for a missing reader anchor after reconnect without follo
   historyPage(chat.id, priorHistory, { hasMore: false });
   await bottom(scroll);
   const offset = () => rowOffset(scroll, row("m10"));
-  scrollTo(scroll, scroll.scrollTop + offset() + 17);
-  await nextPaint();
+  await scrollAndPaint(scroll, scroll.scrollTop + offset() + 17);
   const original = offset();
   expect(original).toBeCloseTo(-17, 0);
 
@@ -509,27 +590,40 @@ it("anchors the first visible row when an older page crosses the window threshol
   expect(scroll.querySelectorAll("[data-transcript-row]").length).toBeLessThanOrEqual(45);
 });
 
-it("keeps an expansion and a quoted reference scoped to the owning workspace", async () => {
-  const { historyPage } = await boot(1280, "light", [chat, other]);
-  const trace = (content: string): StreamEvent[] => [{ kind: "thinking", content }];
-  historyPage(chat.id, [prompt(1, { events: trace("Reasoning in the reader room") })]);
-  fireEvent.click(get("#msg-m1 .trace-header-toggle"));
-  expect(row("m1").textContent).toContain("Reasoning in the reader room");
-  fireEvent.click(get("#msg-m1 .btn-quote"));
-  expect(get("button.quote-bar-content")).not.toBeNull();
+it.each(readerViewports)(
+  "scopes reading expansions to their workspace and carries the picked quote ($width)",
+  async ({ width, theme }) => {
+    await emulateMotion("no-preference");
+    const { historyPage } = await boot(width, theme, [chat, other]);
+    const trace = (content: string): StreamEvent[] => [{ kind: "thinking", content }];
+    const source = prompt(1, { agentId: agent.id, content: "Reader reply" });
+    historyPage(chat.id, [{ ...source, events: trace("Reasoning in the reader room") }]);
+    fireEvent.click(get("#msg-m1 .trace-header-toggle"));
+    expect(row("m1").textContent).toContain("Reasoning in the reader room");
+    const [entering] = get(".chat-fold-body").getAnimations();
+    entering.pause();
+    fireEvent.click(get("#msg-m1 .btn-quote"));
+    expect(get("button.quote-bar-content")).not.toBeNull();
 
-  await chooseWorkspace(other.name);
-  historyPage(other.id, [prompt(1, { events: trace("Other room reasoning") })], { hasMore: true });
-  const toggle = get("#msg-m1 .trace-header-toggle");
-  expect(toggle.getAttribute("aria-expanded")).toBe("false");
-  expect(row("m1").textContent).not.toContain("Reasoning in the reader room");
-  expect(document.querySelector(".quote-bar-content")).toBeNull();
-  await page.elementLocator(toggle).click();
-  expect(row("m1").textContent).toContain("Other room reasoning");
+    await chooseWorkspace(other.name);
+    historyPage(other.id, [prompt(1, { events: trace("Other room reasoning") })], {
+      hasMore: true,
+    });
+    expect(entering.playState).toBe("idle");
+    const toggle = get("#msg-m1 .trace-header-toggle");
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(row("m1").textContent).not.toContain("Reasoning in the reader room");
+    const crossSession = get("div.quote-bar-content");
+    expect(get(".quote-bar-agent", crossSession).textContent).toContain(agent.name);
+    expect(get(".quote-bar-preview", crossSession).textContent).toBe("Reader reply");
+    await expect.element(crossSession).toBeVisible();
+    await page.elementLocator(toggle).click();
+    expect(row("m1").textContent).toContain("Other room reasoning");
 
-  await chooseWorkspace(chat.name);
-  expect(get("button.quote-bar-content")).not.toBeNull();
-});
+    await chooseWorkspace(chat.name);
+    expect(get("button.quote-bar-content").textContent).toContain("Reader reply");
+  },
+);
 
 it("lets the reader cancel a pending quote seek and focus the actual search result instead", async () => {
   await emulateMotion("reduce");
@@ -550,27 +644,20 @@ it("lets the reader cancel a pending quote seek and focus the actual search resu
   expect(document.activeElement).not.toBe(row("m-2"));
   expect(Math.abs(rowOffset(scroll, row("m3")) - prior)).toBeLessThanOrEqual(3);
 
-  const search = get<HTMLInputElement>(".search-bar input");
-  search.focus();
-  fireEvent.change(search, { target: { value: "needle" } });
-  receive({
-    type: "search_results",
-    query: "needle",
-    hits: [
-      {
-        workspaceId: chat.id,
-        workspaceName: chat.name,
-        messageId: "m7",
-        timestamp: rows[7].timestamp,
-        snippet: "needle",
-      },
-    ],
-  });
-  fireEvent.click(get(".search-result-item"));
+  await click(get(".mobile-menu-btn"));
+  const search = page.getByPlaceholder("Search messages…");
+  await search.fill("needle");
+  await expect.poll(() => sock.frames("search")).toEqual([{ type: "search", query: "needle" }]);
+  receive(searchReply("needle", chat, { ...rows[7], content: "needle" }));
+  await click(get(".search-result-item"));
   expect([...document.querySelectorAll(".message-highlight")]).toEqual([row("m7")]);
   expect(document.activeElement).not.toBe(row("m7"));
   expectVisibleRow(scroll, "m7");
-  expect(search.value).toBe("");
+  await expect.element(search).toHaveValue("needle");
+  await expect.element(page.elementLocator(get(".search-results"))).toBeVisible();
+  await search.fill("");
+  expect(get(".search-results")).toBeNull();
+  await expect.element(page.elementLocator(get(".task-list"))).toBeVisible();
 });
 
 it("keeps the mobile composer and transcript anchored without a one-pixel auto-scroll", async () => {
@@ -658,24 +745,24 @@ it.each([
     }
 
     replay(); // thinking starts, even before a body arrives
-    expect(query(".chip-live").textContent).toBe("Thinking · 0s");
+    expect(query(".chip-live").textContent).toBe("Thinking 0s");
     expect(height()).toBe(initialHeight);
     replay(); // first reasoning text, still folded
-    expect(query(".chip-live").textContent).toBe("Thinking · 6s");
+    expect(query(".chip-live").textContent).toBe("Thinking 6s");
     expect(box(query(".chip-live")).right).toBeLessThanOrEqual(
       box(query(".step-header")).right + 0.5,
     );
     expect(query(".events-list")).toBeNull();
     replay(); // thinking end
     replay(); // persisted thinking
-    expect(query(".step-summary").textContent).toBe("1 thinking · 4 tool calls");
+    expect(query(".step-summary").textContent).toBe("1 thinking, 4 tool calls");
     expect(query(".chip-live")).toBeNull();
     const beforeTool = replayAt;
     replay();
     advance(beforeTool + 3000 - Date.now());
-    expect(query(".turn-footer").textContent).toBe("RunTests · 3s");
+    expect(query(".turn-footer").textContent).toBe("RunTests 3s");
     replay(); // agent activity takes precedence
-    expect(query(".turn-footer").textContent).toBe("Checking layout · 3s");
+    expect(query(".turn-footer").textContent).toBe("Checking layout 3s");
     expect(height()).toBe(initialHeight);
     const strip = query(".step-tools");
     await nextPaint();
@@ -699,34 +786,332 @@ it.each([
   },
 );
 
-it("focuses the correct trace scope after collapsing an offscreen detail", async () => {
-  await themedViewport(390, 720, "dark");
-  const events: StreamEvent[] = Array.from({ length: 24 }, () => ({
-    kind: "thinking",
-    content: "A long trace paragraph.",
-  }));
-  const { container, getByRole } = renderTranscript(
-    <>
-      <div style={{ flex: "none", height: 500 }} />
-      <StepGroup group={{ step: 0, events }} />
-    </>,
-    { height: 340 },
-  );
-  const scroller = get(".messages", container);
-  const toggle = getByRole("button", { name: "Expand steps" });
-  await click(toggle);
-  const footer = get(".trace-collapse", container);
-  footer.focus();
-  expect(box(footer).height).toBeGreaterThanOrEqual(44);
-  expect(box(toggle).bottom).toBeLessThan(box(scroller).top);
-  await enter();
-  expect(footer.isConnected).toBe(false);
-  expect(document.activeElement).toBe(toggle);
-  expect(toggle.matches(":focus-visible")).toBe(true);
-  expect(toggle.getAttribute("aria-expanded")).toBe("false");
-  expect(box(toggle).top).toBeGreaterThanOrEqual(box(scroller).top - 1);
-  expect(box(toggle).bottom).toBeLessThanOrEqual(box(scroller).bottom + 1);
+const traceRows = (length: number) =>
+  Array.from({ length }, (_, i) => ({ kind: "thinking", content: `Trace row ${i}.` }));
+
+const traceTask = (taskId: string, events: StreamEvent[]) => ({
+  kind: "subagent_start",
+  content: "",
+  subagent: { taskId, description: taskId, events },
 });
+const y = (el: Element) => box(el).top;
+const maxTop = (el: HTMLElement) => el.scrollHeight - el.clientHeight;
+const placeIn = (scroll: HTMLElement) => (el: HTMLElement, offset: number) =>
+  scrollAndPaint(scroll, scroll.scrollTop + rowOffset(scroll, el) - offset);
+const hold = (el: Element, before: number) =>
+  expect(Math.abs(y(el) - before)).toBeLessThanOrEqual(1);
+// Seek real Chromium animations, independent of the runner's frame rate.
+async function seekFold(group: HTMLElement, ms: number, reduce = false) {
+  const motion = group.getAnimations({ subtree: true });
+  expect(group.hasAttribute("data-folding")).toBe(!reduce);
+  expect(motion.length === 0).toBe(reduce);
+  for (const anim of motion) {
+    if (ms === 280) anim.finish();
+    else {
+      anim.pause();
+      anim.currentTime = ms;
+    }
+  }
+  await nextPaint();
+}
+
+it.each([
+  { count: 2, width: 390, theme: "dark", clamp: false, reduce: false },
+  { count: 80, width: 1280, theme: "light", clamp: false, reduce: false },
+  { count: 80, width: 390, theme: "dark", clamp: true, reduce: false },
+  { count: 80, width: 390, theme: "dark", clamp: false, reduce: true },
+])(
+  "anchors the clicked step edge ($count steps, clamp=$clamp, reduce=$reduce)",
+  async ({ count, width, theme, clamp, reduce }) => {
+    await emulateMotion(reduce ? "reduce" : "no-preference");
+    expect(matchMedia("(prefers-reduced-motion: reduce)").matches).toBe(reduce);
+    const { scroll, historyPage, append } = await boot(width, theme);
+    const events = [{ kind: "tool_use", content: "**Read** path.ts" }, ...traceRows(count - 1)];
+    const before = clamp ? [] : history(80, -68);
+    historyPage(chat.id, [...before, prompt(12, { events }), ...history(45, 13), quote(58, "m12")]);
+    fireEvent.click(get("#msg-m58 .forward-ref"));
+    await nextPaint();
+    const group = get("#msg-m12 .step-group");
+    const head = get(".step-header", group),
+      toggle = get("button", head),
+      prose = get("#msg-m12 .message-content > div > p");
+    const body = () => get(".events-list", group);
+    async function sample(ms: number, target: Element, expected: number) {
+      await seekFold(group, ms, reduce);
+      if (clamp && target === prose && !scroll.scrollTop)
+        expect(y(prose)).toBeLessThanOrEqual(expected + 1);
+      else hold(target, expected);
+      if (width === 390) hold(get(".step-summary", head), y(head) + 2);
+    }
+    const place = placeIn(scroll);
+    await place(head, 56);
+    const top = y(head),
+      folded = y(prose);
+    for (const edge of ["top", "bottom"]) {
+      fireEvent.click(toggle);
+      await sample(0, head, top);
+      await sample(110, head, top);
+      const middle = y(prose);
+      if (!reduce) expect(middle - folded).toBeGreaterThan(1);
+      await sample(279, head, top);
+      const first = get(".event", group),
+        almost = y(first);
+      await sample(280, head, top);
+      hold(first, almost);
+      if (count === 80) expect(box(body()).height).toBeGreaterThan(3000);
+      if (!reduce)
+        expect(middle - folded).toBeLessThan(Math.min(box(body()).height, scroll.clientHeight));
+      const footer = get(".trace-collapse", group),
+        tail = body().querySelectorAll<HTMLElement>(".event")[count - 1];
+      if (edge === "bottom") {
+        await place(footer, scroll.clientHeight / 2);
+        if (width === 390) expect(box(footer).height).toBeGreaterThanOrEqual(44);
+        if (count === 80) expect(box(toggle).bottom).toBeLessThan(box(scroll).top);
+      }
+      if (edge === "bottom" && count === 80 && !clamp) {
+        append(prompt(59));
+        await nextPaint();
+        expect(group.closest("[data-window-first]")).not.toBeNull();
+      }
+      const anchor = edge === "bottom" ? prose : head,
+        start = y(anchor),
+        last = y(tail);
+      const wrapper = group.closest("[data-transcript-row]")!;
+      const measured = vi.spyOn(wrapper.nextElementSibling!, "getBoundingClientRect");
+      if (edge === "bottom" && reduce) {
+        footer.focus();
+        await enter();
+        expect(toggle.matches(":focus-visible")).toBe(true);
+      } else fireEvent.click(edge === "bottom" ? footer : toggle);
+      await sample(0, anchor, start);
+      if (edge === "bottom" && !reduce) {
+        hold(tail, last);
+        await expect.element(tail).toBeInViewport({ ratio: 0.99 });
+      }
+      await sample(110, anchor, start);
+      if (!reduce && edge === "bottom") expect(y(tail)).toBeGreaterThan(last + 1);
+      if (!reduce && edge === "top") {
+        const closing = y(prose);
+        expect(closing - folded).toBeLessThan(middle - folded);
+        fireEvent.click(toggle);
+        hold(prose, closing);
+        fireEvent.click(toggle);
+      }
+      await sample(220, anchor, start);
+      await sample(280, anchor, start);
+      expect(measured.mock.calls.length).toBeLessThanOrEqual(2);
+      measured.mockRestore();
+      expect(body()).toBeNull();
+      if (edge === "bottom") {
+        expect(document.activeElement).toBe(toggle);
+        expect(toggle.getAttribute("aria-expanded")).toBe("false");
+        if (clamp) {
+          expect(scroll.scrollTop).toBe(0);
+          expect(box(toggle).top).toBeGreaterThanOrEqual(box(scroll).top - 1);
+          expect(box(toggle).bottom).toBeLessThanOrEqual(box(scroll).bottom + 1);
+        }
+      }
+    }
+    if (width === 1280) {
+      fireEvent.click(toggle);
+      await seekFold(group, 280);
+      const footer = get(".trace-collapse", group);
+      await place(footer, scroll.clientHeight / 2);
+      fireEvent.click(footer);
+      await seekFold(group, 110);
+      fireEvent.click(get(".jump-latest"));
+      await nextPaint();
+      expect(scrollGap(scroll)).toBeLessThanOrEqual(1);
+    }
+  },
+);
+
+it.each([false, true])("pins StepBox at the tail with exact slack (reduce=%s)", async (reduce) => {
+  await emulateMotion(reduce ? "reduce" : "no-preference");
+  const { scroll, historyPage, streamText } = await boot(1280, "light");
+  historyPage(chat.id, [
+    ...history(12),
+    prompt(12, { events: traceRows(80) }),
+    prompt(13, { status: "streaming" }),
+  ]);
+  await bottom(scroll);
+  const group = get("#msg-m12 .step-group"),
+    head = get(".step-header", group);
+  const toggle = get("button", head),
+    tail = row("m13");
+  const natural = maxTop(scroll);
+  fireEvent.click(toggle);
+  await seekFold(group, 280, reduce);
+  const pinned = natural + 160;
+  await scrollAndPaint(scroll, pinned);
+  const top = y(head);
+  expect(top).toBeGreaterThan(box(scroll).top);
+  fireEvent.click(toggle);
+  for (const t of reduce ? [280] : [0, 110, 279, 280]) {
+    await seekFold(group, t, reduce);
+    hold(head, top);
+  }
+  expect(maxTop(scroll)).toBeCloseTo(pinned, 0);
+  expect(get(".chat-fold-body", group)).toBeNull();
+  await scrollAndPaint(scroll, pinned - 40);
+  hold(head, top + 40);
+  expect(maxTop(scroll)).toBeCloseTo(pinned - 40, 0);
+  const text = get(".message-content p", tail),
+    textTop = y(text);
+  const tailHeight = box(tail).height;
+  streamText("m13", "\n\nA real new line of text.");
+  await nextPaint();
+  const growth = box(tail).height - tailHeight;
+  expect(growth).toBeGreaterThan(1);
+  expect(growth).toBeLessThan(120);
+  hold(text, textTop);
+  expect(maxTop(scroll)).toBeCloseTo(pinned - 40, 0);
+  if (reduce) {
+    fireEvent.wheel(scroll, { deltaY: 50 }); // Already at the padded maximum: no scroll event.
+    expect(maxTop(scroll)).toBeCloseTo(natural + growth, 0);
+    await scrollAndPaint(scroll, 0);
+  } else {
+    fireEvent.click(toggle);
+    await seekFold(group, 280);
+    hold(head, top + 40);
+    fireEvent.click(toggle);
+    await seekFold(group, 0);
+  }
+  fireEvent.click(get(".jump-latest"));
+  expect(group.hasAttribute("data-folding")).toBe(false);
+  await bottom(scroll);
+  expect(box(tail).bottom).toBeLessThanOrEqual(box(scroll).bottom);
+  expect(maxTop(scroll)).toBeCloseTo(natural + box(tail).height - tailHeight, 0);
+});
+
+it.each([false, true])(
+  "anchors SubAgentItem through fold and paging (reduce=%s)",
+  async (reduce) => {
+    await emulateMotion(reduce ? "reduce" : "no-preference");
+    const { scroll, sock, receive, historyPage, view } = await boot(390, "dark");
+    const parent = subagentEvent("subagent_start", "parent");
+    const child = traceTask("child", traceRows(2));
+    const trace = [traceTask("parent", [...traceRows(23), child, ...traceRows(24)])];
+    historyPage(chat.id, [...history(12), prompt(12, { events: [parent] }), prompt(13)]);
+    await bottom(scroll);
+    const group = get("#msg-m12 .subagent-item");
+    const toggle = get(".trace-header-toggle", group),
+      caret = get(".trace-caret", toggle);
+    const prose = get("#msg-m12 .message-content > div > p");
+    const body = () => get(":scope > .chat-fold-body", group);
+    const place = placeIn(scroll);
+    const supply = (count: number) => {
+      const requests = sock.frames("load_subagent_trace");
+      expect(requests).toHaveLength(count);
+      const req = requests[count - 1];
+      receive(readTracePage(req.requestId as number, trace, "parent", req));
+    };
+    const natural = maxTop(scroll);
+    const top = y(toggle);
+    fireEvent.click(toggle);
+    await seekFold(group, 110, reduce);
+    expect(get(".subagent-loading", group).textContent).toContain("Loading trace");
+    const reveal = body()?.getAnimations()[0];
+    supply(1);
+    expect(body()?.getAnimations()[0]).toBe(reveal);
+    expect(get(".subagent-loading", group)).toBeNull();
+    hold(toggle, top);
+    await seekFold(group, 280, reduce);
+    expect(box(get(".subagent-details", group)).height).toBeGreaterThan(scroll.clientHeight);
+
+    await place(toggle, 70);
+    const reading = y(toggle);
+    fireEvent.click(view.getByRole("button", { name: "Earlier" }));
+    expect(get(".subagent-loading", group).textContent).toContain("Loading page");
+    await nextPaint();
+    supply(2);
+    await nextPaint();
+    hold(toggle, reading);
+    expect(group.getAnimations({ subtree: true })).toEqual([]);
+    expect(group.hasAttribute("data-folding")).toBe(false);
+    const nested = get(".subagent-item", group);
+    await place(nested, scroll.clientHeight / 2);
+    fireEvent.click(get(".trace-header-toggle", nested));
+    await seekFold(nested, 110, reduce);
+    expect(group.hasAttribute("data-folding")).toBe(false);
+    supply(3);
+    await seekFold(nested, 280, reduce);
+    expect(nested.textContent).toContain("Trace row 1.");
+
+    // Production trace pages flatten tool rows. Mount an open StepBox here to
+    // exercise both shared-body types under a folding parent, without changing that UI.
+    const island = render(<StepGroup defaultOpen group={{ step: 0, events: traceRows(2) }} />, {
+      baseElement: get(".subagent-trace-page", group),
+    });
+    const nestedBody = get(".chat-fold-body", island.container);
+    const footer = get(":scope > .trace-collapse-footer button", get(".subagent-details", group));
+    await scrollAndPaint(scroll, maxTop(scroll) - 40);
+    expect(box(footer).top).toBeGreaterThan(box(scroll).top);
+    const anchor = y(prose),
+      transform = styleOf(caret).transform;
+    footer.focus({ preventScroll: true });
+    fireEvent.click(footer);
+    expect(document.activeElement).toBe(toggle);
+    await seekFold(group, 110, reduce);
+    hold(prose, anchor);
+    if (!reduce) {
+      expect(styleOf(nestedBody).display).toBe("flow-root");
+      expect(nested.hasAttribute("data-folding")).toBe(false);
+      expect(styleOf(caret).transform).not.toBe(transform);
+      expect(styleOf(caret).transform).not.toBe("none");
+      expect(box(body()).height).toBeGreaterThan(0);
+      expect(box(body()).height).toBeLessThan(scroll.clientHeight);
+    }
+    await seekFold(group, 280, reduce);
+    hold(prose, anchor);
+    expect(get(".subagent-details", group)).toBeNull();
+    expect(maxTop(scroll)).toBeCloseTo(natural, 0);
+    const header = y(toggle);
+    fireEvent.click(toggle);
+    supply(4);
+    await seekFold(group, 280, reduce);
+    hold(toggle, header);
+    await scrollAndPaint(scroll, natural + 40);
+    const pinned = y(toggle);
+    fireEvent.click(toggle);
+    await seekFold(group, 110, reduce);
+    hold(toggle, pinned);
+    await seekFold(group, 280, reduce);
+    hold(toggle, pinned);
+    expect(maxTop(scroll)).toBeCloseTo(natural + 40, 0);
+  },
+);
+
+it.each([false, true])(
+  "keeps a late first trace page at the reader's offset (takeover=%s)",
+  async (takeover) => {
+    await emulateMotion("no-preference");
+    const { scroll, sock, historyPage, receive, streamText } = await boot(1280, "light");
+    const parent = subagentEvent("subagent_start", "task", { description: "Trace" });
+    historyPage(chat.id, [...history(10), prompt(10, { events: [parent], status: "streaming" })]);
+    await bottom(scroll);
+    const group = get("#msg-m10 .subagent-item"),
+      toggle = get(".trace-header-toggle", group);
+    fireEvent.click(toggle);
+    await seekFold(group, takeover ? 110 : 280);
+    if (takeover) {
+      fireEvent.wheel(scroll, { deltaY: -60 });
+      await scrollAndPaint(scroll, scroll.scrollTop - 60);
+    }
+    expect(group.hasAttribute("data-folding")).toBe(false);
+    const top = y(toggle),
+      req = sock.frames("load_subagent_trace")[0];
+    const trace = [traceTask("task", traceRows(24))];
+    receive(readTracePage(req.requestId as number, trace, "task", req));
+    streamText("m10", "\n\nLater streaming text.");
+    await nextPaint();
+    expect(
+      group.getAnimations({ subtree: true }).filter((a) => !(a instanceof CSSTransition)),
+    ).toEqual([]);
+    expect(group.textContent).toContain("Trace row 23.");
+    hold(toggle, top);
+  },
+);
 
 it("keeps Result open when keyboard activation collapses Details", async () => {
   await themedViewport(1280, 720, "light");

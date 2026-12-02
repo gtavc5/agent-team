@@ -1,11 +1,10 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { act, fireEvent, screen } from "@testing-library/react";
-import { uploadImage } from "../src/App";
 import * as format from "../src/format";
 import * as telemetry from "../src/telemetry";
 import { AUTO_RELOAD, type AgentInfo, type Message, type Workspace } from "../src/state/useServer";
 
-import { FakeSocket, initFrame, messagePage } from "./fakeSocket";
+import { FakeSocket, initFrame, messagePage, searchReply } from "./fakeSocket";
 import { advanceTime, event, flushEffects, selectCode } from "./helpers/appTestKit";
 import { agent, message, newMessageFrame, workspace } from "./helpers/fixtures";
 import {
@@ -105,11 +104,12 @@ async function acknowledge(sock: FakeSocket) {
   await flushEffects();
 }
 
-function answerPending(
+function answerPages(
   sock: FakeSocket,
-  requests: () => Record<string, unknown>[],
   respond: (request: Record<string, unknown>) => unknown,
+  olderOnly = false,
 ) {
+  const requests = () => (olderOnly ? olderRequests(sock) : sock.frames("load_messages"));
   let answered = 0;
   for (let asks = requests(); answered < asks.length; asks = requests()) {
     if (answered >= 50) throw new Error("the app never stops paging");
@@ -132,6 +132,8 @@ function boot(
 const frame = () => advanceTime(20);
 
 const composer = () => document.querySelector("textarea")!;
+const searchInput = () => screen.getByPlaceholderText<HTMLInputElement>("Search messages…");
+const typeSearch = (value: string) => fireEvent.change(searchInput(), { target: { value } });
 const railButton = (label: string) => document.querySelector(`.side-rail [aria-label="${label}"]`)!;
 const openAgents = () => fireEvent.click(railButton("Agents and sessions"));
 const workspaceRow = (name: string) =>
@@ -141,6 +143,11 @@ const workspaceRow = (name: string) =>
 const selectWorkspace = (name: string) => fireEvent.click(workspaceRow(name));
 const typeDraft = (value: string) => fireEvent.change(composer(), { target: { value } });
 const pressEnter = () => fireEvent.keyDown(composer(), { key: "Enter" });
+const enterDraft = (value: string) =>
+  flushEffects(() => {
+    typeDraft(value);
+    pressEnter();
+  });
 const windowEvent = (type: string) =>
   act(() => {
     window.dispatchEvent(new Event(type));
@@ -169,6 +176,7 @@ it("routes a cold notification ahead of storage and switches a warm window witho
   const sw = new EventTarget();
   Object.defineProperty(navigator, "serviceWorker", { configurable: true, value: sw });
   try {
+    using record = vi.spyOn(telemetry, "recordTelemetry");
     history.replaceState(null, "", "?ws=w2");
     localStorage.setItem("activeWsId", "w1");
     boot([], { others: ["w2"] });
@@ -184,7 +192,9 @@ it("routes a cold notification ahead of storage and switches a warm window witho
     expect(localStorage.getItem("activeWsId")).toBe("w1");
     expect(location.search).toBe("?ws=w1");
     open("w2");
+    open("w2");
     expect(composer().value).toBe("unfinished note");
+    expect(record.mock.calls).toEqual([["workspace.switch"], ["workspace.switch"]]);
   } finally {
     Reflect.deleteProperty(navigator, "serviceWorker");
     history.replaceState(null, "", prior);
@@ -208,11 +218,19 @@ describe("render cost of a live transcript", { tags: ["app-detail"] }, () => {
     count.mockClear();
     typeDraft("fix @Al");
     expect(count).not.toHaveBeenCalled();
+    sock.receive({
+      type: "agent_activity",
+      workspaceId: "w1",
+      agentId: AGENT.id,
+      activity: "compacting context",
+    });
+    frame();
+    expect(count).toHaveBeenCalledOnce();
   });
 });
 
 describe("UI telemetry middleware", { tags: ["app-detail"] }, () => {
-  it("delegates the closest allowed click or focus action without forwarding private names", () => {
+  it("delegates the closest allowed click without forwarding private names or recording search focus", () => {
     const record = vi.spyOn(telemetry, "recordTelemetry");
     boot([]);
     const rail = railButton("Changes");
@@ -226,11 +244,7 @@ describe("UI telemetry middleware", { tags: ["app-detail"] }, () => {
     document.querySelector(".app")!.append(target);
     fireEvent.click(cancel);
     fireEvent.click(target);
-    expect(record.mock.calls).toEqual([
-      ["panel.diff"],
-      ["sidebar.search"],
-      ["trace.subagent_toggle"],
-    ]);
+    expect(record.mock.calls).toEqual([["panel.diff"], ["trace.subagent_toggle"]]);
   });
 
   it("records older-page requests and user dispatch once, without logging hydration", () => {
@@ -322,16 +336,24 @@ describe("composer", () => {
     typeDraft("second");
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await acknowledge(sock);
+    const model = { id: "test-model", label: "Test model", backend: "pi" };
+    sock.receive({ type: "models_update", models: [model] });
     openAgents();
-    fireEvent.change(screen.getByRole("combobox", { name: "Alice's reasoning effort" }), {
-      target: { value: "high" },
-    });
+    for (const [setting, value] of [
+      ["reasoning effort", "high"],
+      ["model", model.id],
+    ]) {
+      fireEvent.change(screen.getByRole("combobox", { name: `Alice's ${setting}` }), {
+        target: { value },
+      });
+    }
     expect(sock.frames("send_message")).toMatchObject([
       { content: "first" },
       { content: "second" },
       { content: "/effort high" },
+      { content: `/model ${model.id}` },
     ]);
-    expect(record.mock.calls.filter(([action]) => action === "chat.send")).toHaveLength(2);
+    expect(record.mock.calls).toEqual([["chat.send"], ["chat.send"], ["panel.agents"]]);
   });
 
   it("keeps the draft when the message could not be sent", async () => {
@@ -372,12 +394,6 @@ describe("composer", () => {
     expect(sendBtn().getAttribute("aria-busy")).toBeNull();
   });
 
-  async function enterDraft(value: string) {
-    typeDraft(value);
-    pressEnter();
-    await flushEffects();
-  }
-
   it.each(["w", "w2"])(
     "preserves the current draft in %s when a held send completes",
     async (name) => {
@@ -416,13 +432,9 @@ describe("composer", () => {
   });
 });
 
-function searchAndOpen(sock: FakeSocket, hit: { messageId: string; timestamp: number }) {
-  fireEvent.change(document.querySelector(".search-bar input")!, { target: { value: "needle" } });
-  sock.receive({
-    type: "search_results",
-    query: "needle",
-    hits: [{ workspaceId: "w1", workspaceName: "w", snippet: "needle", ...hit }],
-  });
+function searchAndOpen(sock: FakeSocket, id: string, timestamp: number) {
+  typeSearch("needle");
+  sock.receive(searchReply("needle", session("w1"), { id, timestamp, content: "needle" }));
   fireEvent.click(document.querySelector(".search-result-item")!);
   frame();
 }
@@ -433,7 +445,8 @@ describe("search jumps", () => {
 
   it("is dropped when the reader leaves the workspace before it lands", () => {
     const sock = boot(page([100, 101]), { hasMore: true, others: ["w2"] });
-    searchAndOpen(sock, { messageId: "m10", timestamp: 10 });
+    searchAndOpen(sock, "m10", 10);
+    fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
     selectWorkspace("w2");
     sock.receive(messagePage("w1", page([50, 51]), { before: 100, hasMore: true }));
     frame();
@@ -444,16 +457,63 @@ describe("search jumps", () => {
     expect(olderAsks()).toBe(asked);
   });
 
+  it("keeps results open across jumps, hides them when cleared, and defers search during IME", () => {
+    const rows = page([1, 2]);
+    using record = vi.spyOn(telemetry, "recordTelemetry");
+    const sock = boot(rows, { others: ["w2"] });
+    const input = searchInput();
+    fireEvent.compositionStart(input);
+    typeSearch("sou");
+    advanceTime(200);
+    expect(sock.frames("search")).toEqual([]);
+    typeSearch("搜索");
+    fireEvent.compositionEnd(input);
+    advanceTime(80);
+    expect(sock.frames("search")).toEqual([{ type: "search", query: "搜索" }]);
+    expect(record.mock.calls).toEqual([["search.start"]]);
+    const reply = searchReply("搜索", session("w1"), ...rows);
+    sock.receive(reply);
+    for (const { id, content } of rows) {
+      fireEvent.click(screen.getByText(content, { selector: ".search-result-snippet" }));
+      frame();
+      expect(input.value).toBe("搜索");
+      expect(document.querySelectorAll(".search-result-item")).toHaveLength(2);
+      expect(document.querySelector(".message-highlight")?.id).toBe(`msg-${id}`);
+    }
+    fireEvent.focus(input);
+    typeSearch("edited");
+    advanceTime(80);
+    expect(sock.frames("search").at(-1)?.query).toBe("edited");
+    sock.receive(searchReply("edited", session("w2"), rows[0]));
+    fireEvent.click(screen.getByText(rows[0].content, { selector: ".search-result-snippet" }));
+    expect(localStorage.getItem("activeWsId")).toBe("w2");
+    typeSearch("   ");
+    sock.receive(reply); // A result already in flight cannot reopen search.
+    expect(document.querySelector(".search-results")).toBeNull();
+    selectWorkspace("w2");
+    selectWorkspace("w");
+    typeSearch("new episode");
+    advanceTime(80);
+    expect(record.mock.calls).toEqual([
+      ["search.start"],
+      ["search.jump", "stayed"],
+      ["search.jump", "stayed"],
+      ["search.jump", "switched"],
+      ["workspace.sidebar_switch"],
+      ["search.start"],
+    ]);
+  });
+
   it("gives up after a bounded number of pages", () => {
     const sock = boot(page([10_000]), { hasMore: true });
-    searchAndOpen(sock, { messageId: "ancient", timestamp: 1 });
-    answerPending(
+    searchAndOpen(sock, "ancient", 1);
+    answerPages(
       sock,
-      () => olderRequests(sock),
-      (request) => {
-        const before = request.before as number;
-        return messagePage("w1", page([before - 2, before - 1]), { before, hasMore: true });
+      ({ before }) => {
+        const ts = before as number;
+        return messagePage("w1", page([ts - 2, ts - 1]), { before: ts, hasMore: true });
       },
+      true,
     );
     expect(olderRequests(sock)).toHaveLength(10);
     expect(document.querySelector(".info-toast")!.textContent).toMatch(/no longer/);
@@ -477,11 +537,7 @@ describe("search jumps against the server's paging", () => {
   }
 
   const answerAll = (sock: FakeSocket, all: Message[]) =>
-    answerPending(
-      sock,
-      () => sock.frames("load_messages"),
-      (request) => serve(all, request),
-    );
+    answerPages(sock, (request) => serve(all, request));
 
   function startHistory(all: Message[]) {
     const sock = mountApp();
@@ -504,7 +560,7 @@ describe("search jumps against the server's paging", () => {
         historyMessage(i, 1000 + Math.floor(i / 3)),
       );
       const sock = startHistory(all);
-      searchAndOpen(sock, { messageId: all[5].id, timestamp: all[5].timestamp });
+      searchAndOpen(sock, all[5].id, all[5].timestamp);
       answerAll(sock, all);
       expectHistory(all, all[5]);
       expect(FakeSocket.instances).toEqual([sock]);
@@ -516,24 +572,28 @@ describe("search jumps against the server's paging", () => {
     // socket drops before the reply and 100 more messages are written.
     let all = Array.from({ length: 150 }, (_, i) => historyMessage(i, 1000 + i));
     const first = startHistory(all);
-    searchAndOpen(first, { messageId: all[10].id, timestamp: all[10].timestamp });
+    searchAndOpen(first, all[10].id, all[10].timestamp);
     expect(first.frames()).toContainEqual(
       expect.objectContaining({ type: "load_messages", before: 1100 }),
     );
-    first.drop();
+    advanceTime(80);
+    expect(first.frames("search")).toHaveLength(1);
+    using record = vi.spyOn(telemetry, "recordTelemetry");
+    const next = reconnect(first);
     all = [...all, ...Array.from({ length: 100 }, (_, i) => historyMessage(150 + i, 1150 + i))];
     all[249] = {
       ...all[249],
       kind: "user",
       forwardRef: { messageId: "m3", fromAgent: "Agent", fromAvatar: "A", preview: "Early reply" },
     };
-    advanceTime(2_000);
-    const next = currentSocket();
     openSocket(next);
     frame();
     // The newest page, then the jump's now stale older page.
     expect(next.frames("load_messages").map((f) => f.before ?? null)).toEqual([null, 1100]);
     answerAll(next, all);
+    advanceTime(80);
+    expect(searchInput().value).toBe("needle");
+    expect(next.frames("search")).toEqual([{ type: "search", query: "needle" }]);
     expectHistory(all, all[10]);
     expect(FakeSocket.instances).toEqual([first, next]);
 
@@ -547,7 +607,8 @@ describe("search jumps against the server's paging", () => {
     jumpLatest();
     // The quoted row is loaded but unmounted. Mount and focus it without paging.
     const before = next.frames().length;
-    using record = vi.spyOn(telemetry, "recordTelemetry");
+    expect(record.mock.calls.flat()).not.toContain("search.start");
+    record.mockClear();
     fireEvent.click(document.querySelector("#msg-m249 .forward-ref")!);
     expect(record.mock.calls).toEqual([["chat.quote_jump"]]);
     expectHistory(all, all[3]);
@@ -555,6 +616,28 @@ describe("search jumps against the server's paging", () => {
     expect(next.frames()).toHaveLength(before);
     jumpLatest();
   });
+});
+
+it.each(["live", "snapshot", "missing", "gone"])("jumps from a sent quote (%s)", async (mode) => {
+  const ref = { workspaceId: "w2", messageId: "m", fromAgent: "B", fromAvatar: "B", preview: "x" };
+  const sent = message("s", { kind: "user", agentId: null, timestamp: 2, forwardRef: ref });
+  const row = message("m", { content: "x" });
+  const known = mode !== "missing";
+  const found = known && mode !== "gone";
+  const sock = boot(mode === "live" ? [row] : [row, sent], { others: known ? ["w2"] : [] });
+  if (mode === "live") sock.receive(newMessageFrame("w1", sent));
+  const card = document.querySelector("#msg-s .forward-ref")!;
+  expect(card.tagName).toBe(known ? "BUTTON" : "DIV");
+  using record = vi.spyOn(telemetry, "recordTelemetry");
+  fireEvent.click(card);
+  expect(sock.frames("load_messages").at(-1)?.workspaceId).toBe(known ? "w2" : "w1");
+  await flushEffects(() => {
+    if (known) sock.receive(messagePage("w2", found ? [row] : []));
+  });
+  expect(record.mock.calls).toEqual(known ? [["chat.quote_jump"]] : []);
+  expect(!!document.querySelector("#msg-m.message-highlight")).toBe(found);
+  if (mode === "gone")
+    expect(screen.getByText("That message is no longer in the history.")).toBeTruthy();
 });
 
 const attention = (workspaceId: string, unread = 1, lastResult = "done") => ({
@@ -683,7 +766,9 @@ describe("files panel", { tags: ["app-detail"] }, () => {
     await clickToLoad(document.querySelector(".message-content .file-ref")!);
     fireEvent.click(panel()!.querySelector(".side-panel-max")!);
     selectCode(panel()!);
+    using record = vi.spyOn(telemetry, "recordTelemetry");
     fireEvent.click(panel()!.querySelector(".fp-ask")!);
+    expect(record.mock.calls).toEqual([["files.ask"]]);
     expect(input.value).toBe("context first\n\n`src/a.ts:1`\n```typescript\nhi\n```\n");
     expect(document.activeElement).toBe(input);
     expect(panel()!.classList.contains("maximized")).toBe(false);
@@ -838,41 +923,45 @@ describe("debug strip", { tags: ["app-detail"] }, () => {
   });
 });
 
-it.each([true, false])(
-  "uploads with the actual Blob MIME type (compressed: %s)",
-  async (compress) => {
-    const file = new File(["original"], "屏幕截图.webp", { type: "image/webp" });
-    const compressed = new Blob(["compressed"], { type: "image/png" });
-    const saved = { name: file.name, url: "uploads/1-abc.png" };
-    const fetchMock = vi.fn().mockResolvedValue(Response.json(saved));
-    vi.stubGlobal("fetch", fetchMock);
-    vi.stubGlobal(
-      "Image",
-      class {
-        width = 4;
-        height = 4;
-        onload?: () => void;
-        set src(_url: string) {
-          this.onload?.();
-        }
-      },
-    );
-    vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:upload-test");
-    vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
-    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
-      drawImage: vi.fn(),
-    } as unknown as CanvasRenderingContext2D);
-    vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((callback) =>
-      callback(compress ? compressed : null),
-    );
-    const body = compress ? compressed : file;
-    expect(await uploadImage(file)).toEqual(saved);
-    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
-      "upload",
-      expect.objectContaining({
-        body,
-        headers: { "Content-Type": body.type, "X-Filename": encodeURIComponent(file.name) },
-      }),
-    );
-  },
-);
+it.each(["compressed", "original", "failed"])("uploads the image body (%s)", async (mode) => {
+  const sock = boot([]);
+  using record = vi.spyOn(telemetry, "recordTelemetry");
+  const file = new File(["original"], "屏幕截图.webp", { type: "image/webp" });
+  const compressed = new Blob(["compressed"], { type: "image/png" });
+  const saved = { name: file.name, url: "uploads/1-abc.png" };
+  const failed = mode === "failed";
+  const response = failed ? new Response(null, { status: 415 }) : Response.json(saved);
+  const fetchMock = vi.fn().mockResolvedValue(response);
+  vi.stubGlobal("fetch", fetchMock);
+  if (failed) vi.spyOn(console, "error").mockImplementation(() => {});
+  class LoadedImage {
+    width = 4;
+    height = 4;
+    onload?: () => void;
+    set src(_url: string) {
+      this.onload?.();
+    }
+  }
+  vi.stubGlobal("Image", LoadedImage);
+  vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:upload-test");
+  vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+    drawImage: vi.fn(),
+  } as unknown as CanvasRenderingContext2D);
+  vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((callback) =>
+    callback(mode === "compressed" ? compressed : null),
+  );
+  const body = mode === "compressed" ? compressed : file;
+  fireEvent.change(document.querySelector('input[type="file"]')!, { target: { files: [file] } });
+  await enterDraft("with image");
+  if (failed) {
+    expect(sock.frames("send_message")).toEqual([]);
+    expect(record).not.toHaveBeenCalled();
+    expect(composer().value).toBe("with image");
+  } else expect(newestSend(sock)).toMatchObject({ images: [saved] });
+  const headers = { "Content-Type": body.type, "X-Filename": encodeURIComponent(file.name) };
+  expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+    "upload",
+    expect.objectContaining({ body, headers }),
+  );
+});

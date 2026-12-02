@@ -19,11 +19,14 @@ export class LfJsonLineDecoder {
   private partial = "";
   private size = 0;
   private failure?: PiRpcFrameError;
+
   constructor(readonly maxFrameBytes = MAX_FRAME_BYTES) {
     if (!Number.isSafeInteger(maxFrameBytes) || maxFrameBytes < 0)
       throw new RangeError("maxFrameBytes must be a non-negative safe integer");
   }
+
   push(chunk: Buffer | Uint8Array | string): unknown[] {
+    // Latch protocol framing errors permanently so callers cannot resume mid-frame after corruption.
     if (this.failure) throw this.failure;
     const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     const frames: unknown[] = [];
@@ -47,12 +50,14 @@ export class LfJsonLineDecoder {
     }
     return frames;
   }
+
   end(): unknown[] {
     if (this.failure) throw this.failure;
     if ((this.partial + this.utf8.end()).trim())
       this.fail("incomplete_tail_frame", "Pi RPC ended with an incomplete tail frame");
     return [];
   }
+
   private fail(code: FrameErrorCode, message: string): never {
     this.partial = "";
     throw (this.failure = new PiRpcFrameError(code, message));

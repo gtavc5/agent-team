@@ -1,6 +1,7 @@
 import { createTranslator, type MessageCatalog } from "./core";
 
 export const projectMessages = {
+  openCount: { en: "{count} open", "zh-CN": "{count} 个待处理" },
   // Board dialog & header
   issuesDialogLabel: { en: "{name} issues", "zh-CN": "{name} 问题" },
   notesDialogLabel: { en: "{name} notes", "zh-CN": "{name} 笔记" },
@@ -8,10 +9,7 @@ export const projectMessages = {
     en: "{name} objectives",
     "zh-CN": "{name} 目标看板",
   },
-  sealedBadge: {
-    en: "Sealed · read-only",
-    "zh-CN": "已封存 · 只读",
-  },
+  sealedBadge: { en: "Sealed (read-only)", "zh-CN": "已封存（只读）" },
   showGroupLabel: {
     en: "Show",
     "zh-CN": "显示",
@@ -29,12 +27,12 @@ export const projectMessages = {
     "zh-CN": "笔记",
   },
   issuesSummary: {
-    en: "{open} open · {decision} to decide · {accepted} accepted",
-    "zh-CN": "{open} 待处理 · {decision} 待决策 · {accepted} 已接受",
+    en: "{open} open, {decision} to decide, {accepted} accepted",
+    "zh-CN": "{open} 待处理，{decision} 待决策，{accepted} 已接受",
   },
   objectivesSummary: {
-    en: "{active} active · {later} later · {done} done",
-    "zh-CN": "{active} 进行中 · {later} 稍后 · {done} 已完成",
+    en: "{active} active, {later} later, {done} done",
+    "zh-CN": "{active} 进行中，{later} 稍后，{done} 已完成",
   },
   searchIssuesPlaceholder: {
     en: "Search issues…",
@@ -308,11 +306,7 @@ export const projectMessages = {
   },
   writtenRelativeAt: {
     en: "written {time} at {commit}",
-    "zh-CN": "写于 {time} · {commit}",
-  },
-  sectionTasksProgress: {
-    en: "Tasks · {done}/{total}",
-    "zh-CN": "任务 · {done}/{total}",
+    "zh-CN": "写于 {time}，{commit}",
   },
   sectionTasks: {
     en: "Tasks",
@@ -322,17 +316,9 @@ export const projectMessages = {
     en: "No tasks yet.",
     "zh-CN": "暂无任务。",
   },
-  sectionToDecide: {
-    en: "To decide · {count}",
-    "zh-CN": "待决策 · {count}",
-  },
   sectionSettled: {
     en: "Settled",
     "zh-CN": "已决策",
-  },
-  sectionIssuesOpen: {
-    en: "Issues · {count} open",
-    "zh-CN": "问题 · {count} 个待处理",
   },
   acceptedIssuesNote: {
     en: "{count} accepted, not to be fixed.",

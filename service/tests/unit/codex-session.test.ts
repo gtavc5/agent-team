@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { z } from "zod";
 import { readFileSync } from "node:fs";
+import { deferred } from "./helpers/async";
 import { testDirectory } from "./helpers/temp-directory";
 import { join } from "node:path";
 import { readLifecycle } from "../../src/usage/lifecycle";
@@ -399,6 +400,25 @@ describe("CodexSession automatic recovery continuation", () => {
     expect(restored.getState()).not.toHaveProperty("codexRecoveryProof");
   });
 
+  it("rejects a matching history reply if live thread activity invalidated its proof", async () => {
+    const { session } = makeSession();
+    await startFailedBatch(session);
+    server.completeTurn("failed", networkFailure);
+    expect(session.getState()).toHaveProperty("codexRecoveryProof");
+    const history = deferred<typeof firstPage>();
+    server.handlers["thread/turns/list"] = () => history.promise;
+    const onBeforeWrite = vi.fn();
+    const sending = session.send(next(), { onBeforeWrite });
+    await vi.waitFor(() => expect(server.sent("thread/turns/list")).toHaveLength(1));
+    server.notify("thread/status/changed", { threadId: "thr_1" });
+    expect(session.getState()).not.toHaveProperty("codexRecoveryProof");
+    history.resolve(firstPage);
+    await expect(sending).resolves.toMatchObject({ disposition: "rejected" });
+    expect(onBeforeWrite).not.toHaveBeenCalled();
+    expect(server.turns()).toBe(1);
+    expect(session.isRunning).toBe(false);
+  });
+
   it("does not preserve recovery proof across a lost turn/start response", async () => {
     const { session } = makeSession();
     await startFailedBatch(session);
@@ -657,7 +677,7 @@ describe("codex app-server session", () => {
   });
 
   it.each(["thread/start", "thread/resume"])(
-    "sends standalone instructions without advertising dynamic tools on %s",
+    "sends question guidance on %s and registers the tool only for new threads",
     async (method) => {
       const { session } = makeSession();
       if (method === "thread/resume") session.sessionId = "thr_1";
@@ -665,8 +685,87 @@ describe("codex app-server session", () => {
       session.setPanelTools(set);
       await session.send("hi");
       const [params] = server.sent(method);
-      expect(params).toHaveProperty("developerInstructions", set.instructions);
-      expect(params).not.toHaveProperty("dynamicTools");
+      expect(params.developerInstructions).toContain(set.instructions);
+      expect(params.developerInstructions).toContain("wait on the same cell");
+      expect(params.developerInstructions).toContain("request_user_input_async");
+      if (method === "thread/start")
+        expect(params.dynamicTools).toMatchObject([{ tools: [{ name: "ask_questions" }] }]);
+      else expect(params).not.toHaveProperty("dynamicTools");
+    },
+  );
+
+  it.each(["submit", "cancel", "timeout", "late", "stop"])(
+    "resolves a blocking panel question exactly once on %s",
+    async (outcome) => {
+      const { session } = makeSession({ workspaceId: "w", agentId: "a" });
+      session.setPanelTools(standaloneToolset());
+      await sendAndStart(session, "ask");
+      const resolved = vi.fn();
+      session.on("ui_dialog_resolved", resolved);
+      const questions = [
+        { id: "one", question: "Choose", options: [{ label: "A" }] },
+        {
+          id: "two",
+          question: "Select",
+          multiSelect: true,
+          isOther: true,
+          options: [{ label: "B" }, { label: "C" }],
+        },
+      ];
+      const answers = [
+        { id: "one", selected: ["A"] },
+        { id: "two", selected: ["B", "C"], other: "another" },
+      ];
+      if (outcome === "timeout") vi.useFakeTimers();
+      const result = server.request("item/tool/call", {
+        ...codexFields("item/tool/call"),
+        threadId: "thr_1",
+        turnId: "turn_1",
+        tool: "ask_questions",
+        arguments: { questions },
+      });
+      const [dialog] = session.pendingUiDialogs;
+      const reply = (values: object) =>
+        session.respondToUiDialog(dialog.requestId, { requestId: dialog.requestId, ...values });
+      reply({ answers: [] });
+      expect(session.pendingUiDialogs).toHaveLength(1);
+      if (outcome === "stop") {
+        server.reject("turn/interrupt", "temporarily refused");
+        await session.interrupt();
+        expect(session.isRunning).toBe(true);
+        expect(session.pendingUiDialogs).toEqual([dialog]);
+        server.handlers["turn/interrupt"] = () => codexFields("turn/interrupt");
+        const stopping = session.interrupt();
+        reply({ answers });
+        await stopping;
+        server.completeTurn("interrupted");
+      } else if (outcome === "cancel") reply({ cancelled: true });
+      else if (outcome === "timeout") await vi.advanceTimersByTimeAsync(dialog.timeoutMs);
+      else if (outcome === "late") {
+        const now = vi.spyOn(Date, "now").mockReturnValue(dialog.expiresAt);
+        try {
+          reply({ answers });
+        } finally {
+          now.mockRestore();
+        }
+      } else reply({ answers });
+      reply({ answers });
+      reply({ cancelled: true });
+      const response = (await result) as { contentItems: { text: string }[] };
+      const status = {
+        submit: "answered",
+        cancel: "cancelled",
+        timeout: "timed_out",
+        late: "timed_out",
+        stop: "stopped",
+      }[outcome];
+      expect(JSON.parse(response.contentItems[0].text)).toEqual(
+        outcome === "submit" ? { status, answers } : { status, message: "No answer obtained." },
+      );
+      expect(resolved).toHaveBeenCalledTimes(1);
+      expect(session.pendingUiDialogs).toEqual([]);
+      expect(session.isRunning).toBe(outcome !== "stop");
+      session.abort();
     },
   );
 
@@ -680,7 +779,10 @@ describe("codex app-server session", () => {
     session.setPanelTools(tools);
     await session.send("hi");
     const [resume] = server.sent("thread/resume");
-    expect(resume).toMatchObject({ threadId: "thr_1", developerInstructions: tools.instructions });
+    expect(resume).toMatchObject({
+      threadId: "thr_1",
+      developerInstructions: tools.instructions,
+    });
     expect(resume).not.toHaveProperty("dynamicTools");
     expect(server.sent("thread/start")).toEqual([]);
   });

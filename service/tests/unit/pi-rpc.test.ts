@@ -19,6 +19,10 @@ vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();
   return { ...actual, spawn: vi.fn(actual.spawn) };
 });
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return { ...actual, symlinkSync: vi.fn(actual.symlinkSync) };
+});
 
 function recordingClient() {
   const writes: Buffer[] = [];
@@ -219,6 +223,35 @@ describe("prepareControlledPiAgentHome", () => {
       prepareControlledPiAgentHome({ mode: "runtime", sourceAgentDir, dataDir: root, ...options });
     return { root, sourceAgentDir, provider, entry, runtime };
   }
+
+  it.runIf(process.platform === "win32")("copies Pi auth when file symlinks are denied", () => {
+    const { sourceAgentDir, runtime } = source();
+    const auth = '{"mock":"fixture"}';
+    fs.writeFileSync(path.join(sourceAgentDir, "auth.json"), auth);
+    vi.mocked(fs.symlinkSync).mockImplementationOnce(() => {
+      throw Object.assign(new Error("File symlinks denied"), { code: "EPERM" });
+    });
+    const { piAgentDir } = runtime();
+    const managed = path.join(piAgentDir, "auth.json");
+    expect(fs.symlinkSync).toHaveBeenCalledWith(
+      path.join(sourceAgentDir, "auth.json"),
+      managed,
+      "file",
+    );
+    expect(fs.lstatSync(managed).isFile()).toBe(true);
+    expect(fs.readFileSync(managed, "utf8")).toBe(auth);
+    const refreshed = '{"mock":"refreshed"}';
+    fs.writeFileSync(managed, refreshed);
+    vi.mocked(fs.symlinkSync).mockImplementationOnce(() => {
+      throw Object.assign(new Error("File symlinks denied"), { code: "EPERM" });
+    });
+    try {
+      runtime();
+      expect(fs.readFileSync(managed, "utf8")).toBe(refreshed);
+    } finally {
+      vi.mocked(fs.symlinkSync).mockReset();
+    }
+  });
 
   it("resolves a renamed provider by manifest identity and honors package and entry exclusions", () => {
     const { root, provider, sourceAgentDir, runtime } = source();

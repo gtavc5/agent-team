@@ -8,13 +8,11 @@ import {
   type DiscussionLabel,
   type DiscussionRounds,
 } from "../../../shared/room-targets";
-import { RoomDiscussion, conclusionOf, roomUpdates, type DiscussionTurn } from "./room-discussion";
 import { isChineseLanguage } from "../i18n";
-import { hasPersistedPiReport, validatePiAttachments } from "../session/pi-storage";
+import { validatePiAttachments } from "../session/pi-storage";
 import {
   SessionConfig,
   StreamEvent,
-  SubAgentInfo,
   SessionState,
   CommandInfo,
   ContextUsage,
@@ -23,18 +21,23 @@ import {
   ThinkingStats,
   MessageStatus,
   PromptEnvelope,
-  InputTrigger,
   DispatchAttempt,
   ExtensionUiEvent,
   ExtensionUiSnapshot,
   UiDialogRequest,
   UiDialogResponse,
-  mergeToolResult,
   emptyUsage,
   definedFields,
 } from "../session/types";
 import type { GitInfo, PrInfo } from "../repo/git";
-import { type BoundarySteer, HostSessionHandle, HostRegistry } from "../session/host";
+import { HostSessionHandle, HostRegistry } from "../session/host";
+import {
+  WorkspaceDispatcher,
+  type OpeningPrompt,
+  genId,
+  isLeadInput,
+  makeUserMessage,
+} from "./dispatcher";
 import {
   MODEL_OPTIONS,
   type ModelOption,
@@ -43,6 +46,22 @@ import {
   effortLevelsForModel,
   supportsFastMode,
 } from "../config/presets";
+
+import {
+  RETRY_PROGRESS_KINDS,
+  clearRetry,
+  clearLiveTiming,
+  findMessageEvent,
+  normalizeEvents,
+  projectReplyEvent,
+  projectSubagentEvent,
+  projectToolResult,
+  projectLiveProgress,
+  conclusionOf,
+  toolCallFor,
+  withoutLiveTiming,
+} from "./stream-projection";
+import type { DiscussionTurn } from "./room-discussion";
 
 export type { MessageStatus } from "../session/types";
 export type MessageKind = "user" | "agent" | "system";
@@ -54,6 +73,7 @@ export interface MessageImage {
 
 export interface ForwardRef {
   messageId: string;
+  workspaceId?: string;
   fromAgent: string;
   fromAvatar: string;
   preview: string;
@@ -65,6 +85,13 @@ export interface MessageQuote {
   content: string;
   workspaceId?: string;
   from?: MessageOrigin;
+}
+
+export interface QuoteSource {
+  sessionName: string;
+  projectName?: string;
+  cwd: string;
+  agent?: Pick<AgentInfo, "name" | "avatar">;
 }
 
 export interface Message {
@@ -112,7 +139,7 @@ export interface Message {
   liveThinkingSince?: number;
   waitingSince?: number;
   discussion?: DiscussionLabel;
-  // Internal room delivery state. Only the parent (the user's message) is projected.
+  // Durable group delivery slots, projected as one parent input on the wire.
   roomInputs?: Message[];
   roomParent?: string;
   roomAutomatic?: true;
@@ -135,19 +162,15 @@ function makeForwardRef(
   };
 }
 
-export function isRestorableQueuedMessage(msg: Message): boolean {
-  return (
-    !msg.from && (!msg.forwardRef || !!msg.quote) && !!(msg.content.trim() || msg.images?.length)
-  );
+// Metadata belongs on one prompt line; the quoted content is kept verbatim.
+function quoteLabel(label: string): string {
+  return label.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ");
 }
 
-function makeUserMessage(
-  content: string,
-  status: MessageStatus,
-  fields: Partial<Message> = {},
-): Message {
-  const { id = genId("msg"), timestamp = Date.now(), ...rest } = fields;
-  return { id, kind: "user", agentId: null, content, timestamp, status, ...rest };
+function quoteProvenance(workspaceId: string, source?: QuoteSource): string {
+  if (!source) return `another session (${quoteLabel(workspaceId)})`;
+  const project = source.projectName ? `project: ${quoteLabel(source.projectName)}, ` : "";
+  return `another session ${JSON.stringify(quoteLabel(source.sessionName))} (${project}cwd: ${quoteLabel(source.cwd)})`;
 }
 
 export interface AgentInfo {
@@ -224,28 +247,6 @@ export interface MessageOrigin {
   projectId?: string;
 }
 
-function queuedFor(agentId: string, includeSteered = true): (msg: Message) => boolean {
-  return (msg) =>
-    msg.status === "queued" && msg.queuedFor === agentId && (includeSteered || !msg.steering);
-}
-
-function isLeadInput(from: MessageOrigin | undefined): boolean {
-  return from?.role === "lead" || from?.role === "panel";
-}
-
-function isInboxReport(msg: Message): boolean {
-  return !!msg.queuedEnvelope?.reportId && msg.queuedEnvelope.panelContext === undefined;
-}
-
-function pairedPanelMessageId(userMessageId: string): string {
-  return `${userMessageId}:panel`;
-}
-
-function inputTrigger(input?: Message): InputTrigger {
-  const role = input?.from?.role;
-  return !input || role === "panel" ? "system" : (role ?? "user");
-}
-
 // How the panel names a message's sender (the client's label matches).
 export function originLabel(from: MessageOrigin): string {
   if (from.role === "lead") return "Lead";
@@ -272,7 +273,6 @@ export interface WorkspaceInfo {
   // A worker stopped on the user (project/manager.ts awaitsUser); the server
   // adds it to the list it sends.
   awaitsUser?: boolean;
-  // Single-line preview (<= 180 chars) of what the worker is waiting on.
   awaitsUserPrompt?: string;
   // Actionable results since any client last read the session.
   unread: number;
@@ -281,8 +281,8 @@ export interface WorkspaceInfo {
 }
 
 export interface WorkspaceState {
-  leadOutage?: import("../project/lead-recovery").LeadOutage;
   roomClock?: number;
+  leadOutage?: import("../project/lead-recovery").LeadOutage;
   id: string;
   name: string;
   project: string;
@@ -308,19 +308,10 @@ export interface AgentEntry {
   session: HostSessionHandle;
   handler: (event: StreamEvent) => void;
   currentMsg: Message | null;
-  openingPrompt?: {
-    envelope: PromptEnvelope;
-    input?: Message;
-    writeClaimed: boolean;
-    replied: boolean;
-    roomThrough?: number;
-  };
+  readonly openingPrompt?: Readonly<OpeningPrompt>;
   roomCursor?: number;
   discussionTurn?: DiscussionTurn;
-  steeringContext?: Map<string, number>;
-  recoveringDispatching?: boolean;
   networkWaiting?: boolean;
-  activeReportId?: string;
   // Last prompt dispatched to the session — the retry unit for rate limits.
   lastEnvelope?: PromptEnvelope;
   // While set (epoch ms), the queue holds and dequeueNext is a no-op.
@@ -356,7 +347,6 @@ interface PendingTurnFailure {
 export interface TurnInput {
   recovery?: true;
   id: string;
-  // Room deliveries have unique backend IDs but share one transcript input.
   transcriptId?: string;
   replies: string[];
   stopped?: "user" | "restart" | "lead";
@@ -454,137 +444,6 @@ export interface WorkspaceCallbacks {
   onSessionReplaced?: (workspace: Workspace, session: HostSessionHandle) => void;
 }
 
-// Persisted events from older versions may lack fields the renderer
-// indexes (content). Only detached tasks tracked by the session survive a restart.
-export function normalizeEvents(events: StreamEvent[], activeTasks?: ReadonlySet<string>): void {
-  for (const ev of events) {
-    if (typeof ev.content !== "string") ev.content = "";
-    const sa = ev.subagent;
-    if (!sa) continue;
-    if (
-      !activeTasks?.has(sa.taskId) &&
-      (isOutstandingSubagentStatus(sa.status) ||
-        (ev.kind === "subagent_start" && sa.status == null))
-    ) {
-      sa.status = "stopped";
-    }
-    if (sa.events) normalizeEvents(sa.events, activeTasks);
-  }
-}
-
-const RETRY_PROGRESS_KINDS = new Set([
-  "text_delta",
-  "thinking_delta",
-  "thinking",
-  "tool_use",
-  "subagent_start",
-]);
-
-function clearRetry(msg: Message): boolean {
-  if (!msg.events?.some((e) => e.kind === "retry")) return false;
-  msg.events = msg.events.filter((e) => e.kind !== "retry");
-  return true;
-}
-
-function copySubagentExecution(target: SubAgentInfo, source: SubAgentInfo | undefined): void {
-  if (source?.model != null) target.model = source.model;
-  if (source?.effort != null) target.effort = source.effort;
-  if (source?.lastTool != null) target.lastTool = source.lastTool;
-  if (source?.cancellable != null) target.cancellable = source.cancellable;
-}
-
-function enrichSubagent(events: StreamEvent[], patch: SubAgentInfo): number | undefined {
-  const matches = events.filter(
-    (e) =>
-      (e.kind === "subagent_start" || e.kind === "subagent_done") &&
-      e.subagent?.taskId === patch.taskId,
-  );
-  if (matches.length === 0) return;
-  const owner = matches.find((e) => e.kind === "subagent_start") ?? matches[0];
-  const revision = 1 + Math.max(...matches.map((e) => e.subagent!.transcriptRevision ?? 0));
-  for (const e of matches) {
-    const sa = e.subagent!;
-    sa.transcriptRevision = revision;
-    copySubagentExecution(sa, patch);
-    if (patch.description) sa.description = patch.description;
-    if (patch.agentType != null) sa.agentType = patch.agentType;
-    if (patch.prompt != null) sa.prompt = patch.prompt;
-    if (patch.usage != null) sa.usage = patch.usage;
-    if (patch.summary != null) sa.summary = patch.summary;
-    if (patch.durationMs != null) sa.durationMs = patch.durationMs;
-    if (patch.events != null) sa.events = e === owner ? patch.events : undefined;
-    const count = patch.events?.length ?? patch.eventCount;
-    if (count != null) sa.eventCount = count;
-  }
-  return revision;
-}
-
-function toolCallFor(toolUseId: string): (event: StreamEvent) => boolean {
-  return (e) => e.kind === "tool_use" && e.toolUseId === toolUseId;
-}
-
-function subagentEventFor(taskId: string | undefined) {
-  return (kind: StreamEvent["kind"]) => (event: StreamEvent) =>
-    event.kind === kind && event.subagent?.taskId === taskId;
-}
-
-// Apply an inner event to a subagent's transcript. Carriers nest: a
-// grandchild's event arrives as progress(child, _innerEvent: progress(grand,
-// _innerEvent: ev)), so recurse into the nested start's own transcript.
-export function applyInnerEvent(saEvents: StreamEvent[], innerEvent: StreamEvent): boolean {
-  if (innerEvent.kind === "subagent_enrichment") {
-    const patch = innerEvent.subagent;
-    if (!patch) return false;
-    const revision = enrichSubagent(saEvents, patch);
-    if (revision == null) return false;
-    innerEvent.subagent = { ...patch, transcriptRevision: revision };
-    return true;
-  }
-  if (
-    innerEvent.toolUseId &&
-    (innerEvent.kind === "tool_use" || innerEvent.kind === "tool_result")
-  ) {
-    const call = saEvents.find(toolCallFor(innerEvent.toolUseId));
-    if (call) {
-      if (innerEvent.kind === "tool_use") return false;
-      mergeToolResult(call, innerEvent);
-      return true;
-    }
-  }
-  const subagent = innerEvent.subagent;
-  if (
-    subagent?.taskId &&
-    (innerEvent.kind === "subagent_progress" || innerEvent.kind === "subagent_done")
-  ) {
-    const matches = subagentEventFor(subagent.taskId);
-    const nested = innerEvent.kind === "subagent_progress" && subagent._innerEvent;
-    if (nested) {
-      const start = saEvents.find(matches("subagent_start"))?.subagent;
-      // No start here: the carrier has nowhere to go; drop it.
-      return start ? applyInnerEvent((start.events ??= []), nested) : false;
-    }
-    const prev = saEvents.findIndex(matches("subagent_progress"));
-    if (innerEvent.kind === "subagent_progress") {
-      if (prev >= 0) {
-        saEvents[prev] = innerEvent;
-        return true;
-      }
-    } else {
-      if (prev >= 0) saEvents.splice(prev, 1);
-      const start = saEvents.find(matches("subagent_start"))?.subagent;
-      if (start) {
-        copySubagentExecution(start, subagent);
-        start.status = subagent.status;
-        start.summary = subagent.summary;
-        start.usage = subagent.usage;
-        start.durationMs = subagent.durationMs;
-      }
-    }
-  }
-  saEvents.push(innerEvent);
-  return true;
-}
-
 export class Workspace {
   leadOutage?: WorkspaceState["leadOutage"];
   id: string;
@@ -614,6 +473,7 @@ export class Workspace {
   pr: PrInfo | null = null;
 
   private cb?: WorkspaceCallbacks;
+  private readonly dispatcher: WorkspaceDispatcher;
   private hostRegistry: HostRegistry;
   private disposed = false;
   // Messages changed since the history was last saved; new and dropped
@@ -642,6 +502,30 @@ export class Workspace {
     this.createdAt = Date.now();
     this.lastActivityAt = this.createdAt;
     this.cb = cb;
+    this.dispatcher = new WorkspaceDispatcher(
+      this,
+      {
+        isDisposed: () => this.disposed,
+        canDispatch: () => cb?.canDispatch?.(this) !== false,
+        prepareManualInput: (agentId, pair) => cb?.prepareManualInput?.(this, agentId, pair),
+        updateInput: this.finished.bind(this),
+        forgetChanges: (rows) => {
+          for (const row of rows) this.changed.delete(row.id);
+        },
+        beginTurn: (entry, envelope) => this.beginDispatchTurn(entry, envelope),
+        openReply: (entry) => this.ensureAgentMsg(entry),
+        endTurn: (entry, settleReply) => {
+          if (settleReply) {
+            if (entry.currentMsg) this.settle(entry.currentMsg);
+            entry.currentMsg = null;
+          }
+          this.endedTurn(entry);
+        },
+        replaceSteeredReply: (entry, msg) => this.replaceSteeredReply(entry, msg),
+        stopRoomTurn: (entry) => this.stopRoomTurn(entry),
+      },
+      cb,
+    );
   }
 
   get isArchived(): boolean {
@@ -649,9 +533,9 @@ export class Workspace {
   }
 
   get isIdle(): boolean {
-    if (this.automaticInputs.size) return false;
+    if (this.dispatcher.hasAutomaticInputs) return false;
     for (const a of this.agents.values()) {
-      if (this.dispatchHeld(a)) return false;
+      if (this.dispatcher.dispatchHeld(a)) return false;
       if (this.agentState(a) === "waiting") return false;
     }
     return !this.messages.some(
@@ -679,7 +563,8 @@ export class Workspace {
     if (this.disposed) return false;
     if (!this.isQuiet || this.hasPendingDialogs) return true;
     return [...this.agents.values()].some(
-      (entry) => this.dispatchHeld(entry) || entry.session.deployBusy || entry.session.wake,
+      (entry) =>
+        this.dispatcher.dispatchHeld(entry) || entry.session.deployBusy || entry.session.wake,
     );
   }
 
@@ -784,7 +669,7 @@ export class Workspace {
   // Archived: no retry is left to run, and nobody waits on a word from it.
   settleForArchive(): void {
     for (const a of this.agents.values()) {
-      this.dropRetry(a);
+      this.dispatcher.dropRetry(a);
       a.pendingTurnFailures = undefined;
       if (a.delivered) a.delivered.answered = true;
     }
@@ -796,7 +681,7 @@ export class Workspace {
     for (const a of this.agents.values()) {
       a.pendingTurnFailures = undefined;
       if (!isLeadInput(this.messages.find((m) => m.id === a.input?.id)?.from)) continue;
-      this.dropRetry(a);
+      this.dispatcher.dropRetry(a);
       a.lastEnvelope = undefined;
     }
   }
@@ -843,25 +728,8 @@ export class Workspace {
   // Every change a client is told about is one to save.
   private streamed(msg: Message, event: StreamEvent): void {
     this.changed.add(msg.id);
-    const timed = updateLiveTiming(msg, event);
     const agent = msg.agentId ? this.agents.get(msg.agentId) : undefined;
-    // Do not reset the turn's clock for token estimates or detached work.
-    const streamAt =
-      agent?.currentMsg === msg &&
-      msg.status === "streaming" &&
-      event.kind !== "thinking_tokens" &&
-      event.kind !== "subagent_enrichment" &&
-      // Pi's root tool frames own its clock. A card can change after the tool detached,
-      // even while its original message is still streaming.
-      !(event.subagent && agent.session.getState().config.backend === "pi")
-        ? (agent.lastStreamAt = Date.now())
-        : undefined;
-    let retryLabel: string | null | undefined;
-    if (agent && agent.currentMsg === msg) {
-      if (event.kind === "retry") retryLabel = event.content || null;
-      else if (agent.retryLabel && RETRY_PROGRESS_KINDS.has(event.kind)) retryLabel = null;
-      if (retryLabel !== undefined) agent.retryLabel = retryLabel ?? undefined;
-    }
+    const { timed, streamAt, retryLabel } = projectLiveProgress(msg, event, agent);
     this.cb?.onStreamEvent(this.id, msg, timed, streamAt, retryLabel);
   }
 
@@ -885,15 +753,6 @@ export class Workspace {
     this.unseen++;
     this.cb?.onAttention?.(this.id, this.unseen, result);
   }
-
-  private roomClock = 0;
-  private readonly automaticInputs = new Map<string, { input: Message; turn: DiscussionTurn }>();
-  private readonly discussion = new RoomDiscussion(
-    () => [...this.agents.values()].map(({ info }) => info),
-    () => this.roomClock,
-    () => genId("discussion"),
-    (turn) => this.enqueueDiscussion(turn),
-  );
 
   private finished(
     message: Message,
@@ -921,7 +780,7 @@ export class Workspace {
   private finishMessage(
     msg: Message,
     status: MessageStatus,
-    patch?: Partial<Pick<Message, "context" | "effort" | "thinking">>,
+    patch?: Partial<Pick<Message, "context" | "effort" | "thinking" | "discussion">>,
   ): void {
     this.finished(msg, status, msg.content, msg.events, patch);
   }
@@ -1012,145 +871,24 @@ export class Workspace {
     if (!entry.currentMsg) {
       // A turn the CLI started itself: no prompt of ours to retry, unless
       // one is still waiting for its retry.
-      if (entry.openingPrompt) entry.openingPrompt.replied = true;
+      if (entry.openingPrompt) this.dispatcher.replyOpened(entry);
       else if (!entry.retryPending) entry.lastEnvelope = undefined;
       entry.currentMsg = this.makeAgentMsg(entry.info.id);
       const input = entry.openingPrompt?.input;
       if (input && !input.roomAutomatic) entry.currentMsg.replyTo = input.roomParent ?? input.id;
       if (entry.discussionTurn) entry.currentMsg.discussion = entry.discussionTurn.label;
-      if (entry.input) {
-        entry.input.replies.push(entry.currentMsg.id);
-      }
+      entry.input?.replies.push(entry.currentMsg.id);
       this.pushMessage(entry.currentMsg);
     }
     return entry.currentMsg;
   }
 
-  // Process subagent progress/done on a specific message (may differ from currentMsg
-  // when events arrive after the originating message was finalized by a result event).
-  private handleSubagentOnMsg(msg: Message, event: StreamEvent): void {
-    const events = (msg.events ??= []);
-    const taskId = event.subagent?.taskId;
-    const matches = subagentEventFor(taskId);
-    const start =
-      event.kind !== "subagent_enrichment" || event.subagent?.events
-        ? events.find(matches("subagent_start"))
-        : undefined;
-
-    if (event.kind === "subagent_enrichment") {
-      const patch = event.subagent;
-      if (!patch) return;
-      const revision = enrichSubagent(events, patch);
-      if (revision == null) return;
-      // Keep the authoritative transcript on the server; open cards reload it.
-      const { events: transcript, ...fields } = patch;
-      event = {
-        ...event,
-        subagent: {
-          ...fields,
-          eventCount: transcript?.length ?? fields.eventCount,
-          transcriptRevision: revision,
-        },
-      };
-    } else if (event.kind === "subagent_progress") {
-      const innerEvent = event.subagent?._innerEvent;
-      if (innerEvent) {
-        // A carrier for a task whose start this message does not hold: not
-        // renderable on its own, and pushing it made a phantom, permanently
-        // running card. Drop it.
-        if (!start) return;
-        const started = start.subagent!;
-        const saEvents = (started.events ??= []);
-        if (applyInnerEvent(saEvents, innerEvent)) {
-          started.transcriptRevision = (started.transcriptRevision ?? 0) + 1;
-          started.eventCount = saEvents.length;
-          if (innerEvent.kind === "tool_use") {
-            const tool =
-              innerEvent.toolName ?? /^\*\*([^*]{1,80})\*\*/.exec(innerEvent.content)?.[1];
-            if (tool) started.lastTool = tool;
-          }
-          // Detached descendants can still add detail after the parent settles.
-          const done = events.find(matches("subagent_done"))?.subagent;
-          if (done) {
-            done.transcriptRevision = started.transcriptRevision;
-            done.eventCount = started.eventCount;
-            done.lastTool = started.lastTool;
-          }
-          this.streamed(msg, event);
-        }
-        return;
-      }
-      if (start) {
-        event.contentOffset = start.contentOffset;
-        const started = start.subagent!;
-        copySubagentExecution(started, event.subagent);
-        if (
-          event.subagent?.status != null &&
-          (started.status == null || isOutstandingSubagentStatus(started.status))
-        ) {
-          started.status = event.subagent.status;
-        }
-      }
-      const prev = events.findIndex(matches("subagent_progress"));
-      if (prev >= 0) events[prev] = event;
-      else events.push(event);
-    } else if (event.kind === "subagent_done") {
-      const finished = event.subagent;
-      if (start) {
-        event.contentOffset = start.contentOffset;
-        const started = start.subagent!;
-        copySubagentExecution(started, finished);
-        if (finished?.events) {
-          started.events = finished.events;
-          started.eventCount = finished.events.length;
-        }
-        started.status = finished?.status;
-        if (finished?.summary != null) started.summary = finished.summary;
-        started.usage = finished?.usage;
-        if (finished?.durationMs != null) started.durationMs = finished.durationMs;
-      }
-      if (finished) {
-        const started = start?.subagent;
-        const transcriptRevision =
-          (started?.transcriptRevision ?? finished.transcriptRevision ?? 0) + 1;
-        if (started) started.transcriptRevision = transcriptRevision;
-        const { events, ...summary } = finished;
-        event = {
-          ...event,
-          subagent: {
-            ...summary,
-            // Without a start this event itself owns the detail (legacy/orphan runs).
-            ...(!start && { events }),
-            eventCount:
-              (events ?? started?.events)?.length ?? started?.eventCount ?? finished.eventCount,
-            transcriptRevision,
-          },
-        };
-      }
-      const prev = events.findIndex(matches("subagent_progress"));
-      if (prev >= 0) events.splice(prev, 1);
-      events.push(event);
-    }
-    this.streamed(msg, event);
+  private streamSubagent(msg: Message, event: StreamEvent): void {
+    const projected = projectSubagentEvent(msg, event);
+    if (projected) this.streamed(msg, projected);
   }
 
-  private findMessageEvent(
-    matches: (event: StreamEvent) => boolean,
-    agentId?: string,
-  ): { message: Message; event: StreamEvent } | undefined {
-    for (let i = this.messages.length - 1; i >= 0; i--) {
-      const message = this.messages[i];
-      if (agentId != null && message.agentId !== agentId) continue;
-      const event = message.events?.find(matches);
-      if (event) return { message, event };
-    }
-  }
-
-  private finishLateToolResult(
-    { message, event: call }: { message: Message; event: StreamEvent },
-    event: StreamEvent,
-  ): void {
-    mergeToolResult(call, event);
+  private streamLateToolResult(message: Message, event: StreamEvent): void {
     this.streamed(message, event);
     this.finishMessage(message, message.status);
   }
@@ -1197,7 +935,7 @@ export class Workspace {
 
       if (event.kind === "subagent_start" && event.toolUseId) {
         if (!this.messagesLoaded && !this.cb?.ensureLoaded?.(this)) return;
-        const found = this.findMessageEvent(toolCallFor(event.toolUseId), agentId);
+        const found = findMessageEvent(this.messages, toolCallFor(event.toolUseId), agentId);
         if (found && found.message !== entry.currentMsg) {
           const { message: owner, event: call } = found;
           const start = { ...event, contentOffset: call.contentOffset };
@@ -1223,14 +961,15 @@ export class Workspace {
         const taskId = event.subagent?.taskId;
         const owner =
           taskId &&
-          this.findMessageEvent(
+          findMessageEvent(
+            this.messages,
             (e) =>
               (e.kind === "subagent_start" || (enrichment && e.kind === "subagent_done")) &&
               e.subagent?.taskId === taskId,
             agentId,
           )?.message;
         if (owner && (owner !== entry.currentMsg || enrichment)) {
-          this.handleSubagentOnMsg(owner, event);
+          this.streamSubagent(owner, event);
           if (enrichment || event.kind === "subagent_done") this.cb?.onSaveNow?.();
           return;
         }
@@ -1240,8 +979,7 @@ export class Workspace {
       const batch = this.leadOutage?.agentId === agentId && this.leadOutage.batch;
       if (
         batch &&
-        (entry.openingPrompt?.envelope.reportId === batch.id ||
-          entry.activeReportId === batch.id) &&
+        this.dispatcher.isHandlingReport(entry, batch.id) &&
         (event.kind === "tool_use" ||
           event.kind === "tool_result" ||
           event.kind === "subagent_start" ||
@@ -1278,8 +1016,8 @@ export class Workspace {
       // a "streaming" message nothing would ever finish.
       if (!entry.currentMsg && !entry.session.isRunning) {
         if (event.kind === "tool_result" && event.toolUseId) {
-          const found = this.findMessageEvent(toolCallFor(event.toolUseId));
-          if (found) this.finishLateToolResult(found, event);
+          const owner = projectToolResult(this.messages, event);
+          if (owner) this.streamLateToolResult(owner, event);
           return;
         }
         if (event.kind === "notice" || event.kind === "compact" || event.kind === "retry") {
@@ -1359,7 +1097,7 @@ export class Workspace {
           this.recordTerminalContext(entry, entry.currentMsg, event.context, contextPending);
           if (event.effort) entry.currentMsg.effort = event.effort;
           if (event.thinking) entry.currentMsg.thinking = event.thinking;
-          this.finishRoomTurn(entry, entry.currentMsg, !!event.interrupted);
+          this.dispatcher.finishRoomTurn(entry, entry.currentMsg, !!event.interrupted);
           this.finishMessage(
             entry.currentMsg,
             "done",
@@ -1385,8 +1123,9 @@ export class Workspace {
             entry.lastEnvelope = undefined;
             entry.pausedUntil = Date.now();
           }
+        } else {
+          this.dispatcher.finishRoomTurn(entry);
         }
-        if (!entry.currentMsg) this.finishRoomTurn(entry);
         this.finishReply(entry);
         if (event.interrupted && this.projectLink?.role === "worker") this.cb?.onSaveNow?.();
         return;
@@ -1408,7 +1147,7 @@ export class Workspace {
         const confirmed =
           limit &&
           limit.resetsAt * 1000 > Date.now() &&
-          this.isWritable() &&
+          this.dispatcher.isWritable() &&
           !input?.stopped &&
           !entry.discussionTurn;
         if (confirmed) {
@@ -1446,7 +1185,7 @@ export class Workspace {
         this.finishMessage(msg, "error", definedFields({ context: msg.context }));
         if (!msg.discussion)
           this.cb?.onLeadTerminal?.(this, entry.info.id, msg, false, !!activeTurn && !confirmed);
-        this.finishRoomTurn(entry);
+        this.dispatcher.finishRoomTurn(entry);
         this.finishReply(entry);
         if (failedWorkerTurn) this.cb?.onSaveNow?.();
         return;
@@ -1454,59 +1193,38 @@ export class Workspace {
 
       const msg = this.ensureAgentMsg(entry);
       if (event.kind === "subagent_progress" || event.kind === "subagent_done") {
-        this.handleSubagentOnMsg(msg, event);
+        this.streamSubagent(msg, event);
         return;
       }
-      if (event.kind === "text_delta") {
-        msg.content += event.content;
-      } else if (event.kind === "thinking_delta") {
-        // Live only: relayed so the client can show thinking as it streams;
-        // the finished block arrives as a "thinking" event and is what stays.
-      } else if (event.kind === "retry") {
-        // One retry banner per turn, updated in place.
-        const prev = msg.events!.findIndex((e) => e.kind === "retry");
-        event.contentOffset = prev >= 0 ? msg.events![prev].contentOffset : msg.content.length;
-        if (prev >= 0) msg.events![prev] = event;
-        else msg.events!.push(event);
-      } else if (event.kind === "tool_result" && event.toolUseId) {
-        const call = msg.events?.find(toolCallFor(event.toolUseId));
-        // A call an earlier reply of the turn made (a steered message
-        // started a new one while it ran).
-        const found = call ? null : this.findMessageEvent(toolCallFor(event.toolUseId));
-        if (found && found.message !== msg) {
-          this.finishLateToolResult(found, event);
-          return;
-        }
-        if (call) {
-          mergeToolResult(call, event);
-        } else {
-          event.contentOffset = msg.content.length;
-          msg.events!.push(event);
-        }
-      } else {
-        event.contentOffset =
-          event.contentOffset != null && Number.isFinite(event.contentOffset)
-            ? Math.min(Math.max(0, event.contentOffset), msg.content.length)
-            : msg.content.length;
-        msg.events!.push(event);
-        if (event.kind === "compact" && event.context !== undefined) {
-          msg.context = event.context;
-          this.updateLastContext(entry, event.context);
-        }
+      const owner = projectReplyEvent(this.messages, msg, event);
+      if (owner === msg && event.kind === "compact" && event.context !== undefined) {
+        this.updateLastContext(entry, event.context);
       }
-      this.streamed(msg, event);
+      if (owner === msg) this.streamed(msg, event);
+      else this.streamLateToolResult(owner, event);
     };
   }
 
   private finishReply(entry: AgentEntry): void {
     entry.currentMsg = null;
-    // A terminal event can arrive before send() has resolved. Leave the
-    // input fenced until its receipt arrives, then notify idle after settlement.
-    if (entry.openingPrompt?.input) return;
-    if (entry.session.getState().config.backend === "codex") this.settleActiveReport(entry);
-    entry.openingPrompt = undefined;
-    this.endedTurn(entry);
-    setTimeout(() => this.afterTurn(entry.info.id), 0);
+    this.dispatcher.finishReply(entry);
+  }
+
+  private makeAgentEntry(
+    info: AgentInfo,
+    session: HostSessionHandle,
+    handler: AgentEntry["handler"],
+  ): AgentEntry {
+    const dispatcher = this.dispatcher;
+    return {
+      info,
+      session,
+      handler,
+      currentMsg: null,
+      get openingPrompt() {
+        return dispatcher.opening(this);
+      },
+    };
   }
 
   addAgent(
@@ -1533,7 +1251,7 @@ export class Workspace {
     });
     const handler = this.attachSession(id, session);
 
-    this.agents.set(id, { info, session, handler, currentMsg: null });
+    this.agents.set(id, this.makeAgentEntry(info, session, handler));
     this.pushSystemMessage(`${avatar} **${name}** joined the team`);
     return info;
   }
@@ -1571,34 +1289,7 @@ export class Workspace {
     });
     session.on("thinking_levels", () => updateAgent(true));
     session.on("effort_preset_cleared", () => updateAgent(false));
-    session.on("session_checkpoint", () => {
-      if (!this.agents.get(agentId)?.recoveringDispatching) this.cb?.onSaveNow?.();
-    });
-    // A first-input disk proof is durable recovery state, not turn completion.
-    // Save it even while a report recovery probe owns the dispatch fence.
-    session.on("session_anchor", () => this.cb?.onSaveNow?.());
-    session.on("user_message_accepted", (event: { inputId: string }) => {
-      const entry = this.agents.get(agentId);
-      if (entry) this.acceptDispatch(entry, event.inputId, true);
-    });
-    session.on("prompt_outcome_unknown", (event: { inputId: string; reason: string }) => {
-      const entry = this.agents.get(agentId);
-      const msg = entry?.openingPrompt?.input;
-      if (
-        entry &&
-        msg &&
-        msg.status === "dispatching" &&
-        msg.queuedEnvelope?.inputId === event.inputId
-      ) {
-        this.failDispatch(entry, msg, "outcome_unknown", event.reason);
-      }
-    });
-    session.on("agent_settled", (event: { inputId?: string }) => {
-      const entry = this.agents.get(agentId);
-      if (!entry) return;
-      this.acceptDispatch(entry, event.inputId);
-      this.settleActiveReport(entry);
-    });
+    this.dispatcher.attachSession(agentId, session);
     session.on("extension_ui", ({ processGeneration, change }: ExtensionUiEvent) => {
       const entry = this.agents.get(agentId);
       if (
@@ -1633,9 +1324,6 @@ export class Workspace {
     session.on("rateLimit", (info: { rateLimitType?: string; resetsAt?: number }) => {
       if (!this.agents.get(agentId)?.discussionTurn) this.cb?.onRateLimit?.(this.id, agentId, info);
     });
-    session.setBoundarySteerSource?.(() => this.nextBoundarySteer(agentId, session));
-    session.on("steered", (inputId: string) => this.steered(agentId, inputId));
-    session.on("unread", (ids: string[]) => this.unread(ids));
     session.on("deploy_activity", () => this.cb?.onDeployActivity?.());
     session.on("backgroundTasks", () => {
       if (session.runState === "waiting") this.cb?.onDeployActivity?.();
@@ -1643,7 +1331,6 @@ export class Workspace {
       updateAgent(true);
     });
     session.on("wake", () => updateAgent(true));
-    session.on("wakeDue", () => this.dequeueNext(agentId));
     session.on("runState", (state: RunState) => {
       const entry = this.agents.get(agentId);
       if (entry) {
@@ -1675,59 +1362,23 @@ export class Workspace {
     return handler;
   }
 
-  private readonly retiredReportAgents = new Map<string, Promise<void>>();
-
   // Returns the ids of messages dropped with the agent; null if absent.
   removeAgent(agentId: string): string[] | null {
     const entry = this.agents.get(agentId);
     if (!entry) return null;
 
-    const opening = entry.openingPrompt;
-    if (opening?.envelope.reportId && opening.input) {
-      entry.openingPrompt = undefined;
-      if (!opening.writeClaimed) this.requeueReport(opening.input);
-    } else {
-      this.cancelOpeningPrompt(entry, "Agent removed");
-    }
+    this.dispatcher.removingAgent(entry);
     const cleanup = this.releaseSession(agentId, entry);
-    if (
-      this.messages.some(
-        (m) => m.queuedFor === agentId && m.status === "dispatching" && m.dispatchAttempt?.reportId,
-      )
-    ) {
-      this.retiredReportAgents.set(agentId, cleanup);
-      void cleanup.finally(() => this.retiredReportAgents.delete(agentId)).catch(() => {});
-    }
+    this.dispatcher.trackRemovedAgent(agentId, cleanup);
     this.finalizeAbort(entry, false);
     this.agents.delete(agentId);
-    if (this.agents.size < 2) this.cancelDiscussion(false);
-    else this.discussion.remove(agentId);
-    for (const input of this.inputs()) {
-      if (input.queuedFor !== agentId || input.status !== "queued") continue;
-      if (input.roomParent || input.roomAutomatic) this.completeDispatch(input, "error");
-    }
     this.cb?.onCommandsUpdate?.(agentId, []);
 
     if (entry.info.isDefault && this.agents.size > 0) {
       const first = this.agents.values().next().value!;
       first.info.isDefault = true;
     }
-    // What another session sent waits for the agent that takes over; the
-    // sender was told it was queued and expects an answer.
-    const heir = this.resolveAgent();
-    const queued = this.messages.filter(queuedFor(agentId));
-    for (const m of queued) {
-      if (heir && m.from) m.queuedFor = heir.info.id;
-      else if (m.queuedEnvelope?.reportId) delete m.queuedFor;
-      else continue;
-      delete m.steering;
-      this.finished(m);
-    }
-    const dropped = queued.filter((m) => m.queuedFor === agentId).map((m) => m.id);
-    this.messages = this.messages.filter((m) => !dropped.includes(m.id));
-    if (heir && dropped.length < queued.length) {
-      setTimeout(() => this.dequeueNext(heir.info.id), 0);
-    }
+    const dropped = this.dispatcher.moveRemovedAgentQueue(agentId);
 
     this.pushSystemMessage(`${entry.info.avatar} **${entry.info.name}** left the team`);
     return dropped;
@@ -1750,8 +1401,7 @@ export class Workspace {
   // forget it, without starting anything still queued.
   async dispose(): Promise<void> {
     this.disposed = true;
-    this.discussion.cancel();
-    this.automaticInputs.clear();
+    this.dispatcher.cancelDiscussion({ cancelDrafts: false, stopActive: false });
     await Promise.all(
       [...this.agents].map(([agentId, entry]) => this.releaseSession(agentId, entry)),
     );
@@ -1811,12 +1461,9 @@ export class Workspace {
     if (text === "/fast" || text.startsWith("/fast ")) {
       return this.handleFastCommand(text.slice("/fast".length).trim(), agent);
     }
-    if (text === "/goal" || text.startsWith("/goal ")) return this.handleGoalCommand(text, agent);
+    if (text === "/goal" || text.startsWith("/goal "))
+      return zh ? "/goal 已停用。" : "/goal is disabled.";
     return null;
-  }
-
-  private handleGoalCommand(_arg: string, _agent: AgentEntry): CommandOutcome {
-    return this.isZh() ? "/goal 已停用。" : "/goal is disabled.";
   }
 
   private handleFastCommand(arg: string, agent: AgentEntry): string {
@@ -1857,8 +1504,8 @@ export class Workspace {
       !!this.hostRegistry.get(this.hostId)?.replaceSession &&
       (state.config.backend === "codex" || state.config.backend === "pi") &&
       this.agentState(agent) === "idle" &&
-      !this.dispatchHeld(agent) &&
-      !this.held(agent) &&
+      !this.dispatcher.dispatchHeld(agent) &&
+      !this.dispatcher.held(agent) &&
       !agent.currentMsg &&
       !agent.input &&
       !agent.delivered &&
@@ -2092,33 +1739,38 @@ export class Workspace {
     images?: Array<{ name: string; url: string; path: string }>,
     quote?: MessageQuote,
     onAccepted?: () => void,
+    quoteSource?: QuoteSource,
     rounds: DiscussionRounds = 0,
   ): Promise<void> {
-    this.assertWritable();
-    this.cancelDiscussion();
+    this.dispatcher.assertWritable();
     const room = parseRoomTargets(
       content,
       [...this.agents.values()].map(({ info }) => info),
     );
     const group = room.targets.length > 1;
+    const msgImages = images?.length ? images.map(({ name, url }) => ({ name, url })) : undefined;
     if (group && !room.slash) {
-      await this.sendRoomMessage(
+      const { prompt, forwardRef } = this.quotedPrompt(room.clean, quote, quoteSource);
+      const deliveries = room.targets.map(({ id }) => {
+        const agent = this.agents.get(id)!;
+        return { agent, ...this.promptWithImages(agent, prompt, images) };
+      });
+      await this.dispatcher.admitRoom(
         content,
-        room.clean,
-        room.targets,
-        room.firstExplicit?.id ?? this.resolveAgent()?.info.id,
-        images,
-        quote,
-        onAccepted,
+        { images: msgImages, forwardRef, quote },
+        deliveries,
         rounds,
+        room.clean,
+        room.firstExplicit?.id ?? this.resolveAgent()?.info.id,
+        onAccepted,
       );
       return;
     }
     const resolvedTarget =
       target ||
-      (group
+      (group || (room.first && isAllMention(room.first))
         ? (room.firstExplicit?.id ?? this.resolveAgent()?.info.id)
-        : room.first && (isAllMention(room.first) ? this.resolveAgent()?.info.id : room.first));
+        : room.first);
     const cleanContent = group ? room.clean : room.singleClean;
 
     const agent = this.resolveAgent(resolvedTarget);
@@ -2129,6 +1781,7 @@ export class Workspace {
     const command = this.tryHandleCommand(cleanContent.trim(), agent);
     const cmdResult = command instanceof Promise ? await command : command;
     if (cmdResult !== null) {
+      this.dispatcher.cancelDiscussion();
       const userMsg = makeUserMessage(content, "done");
       this.pushMessage(userMsg);
 
@@ -2145,454 +1798,62 @@ export class Workspace {
       return;
     }
 
-    const forwardRef = this.quoteReference(quote);
-    const { text, attachmentIds } = this.manualPrompt(
+    const { prompt, forwardRef } = this.quotedPrompt(cleanContent, quote, quoteSource);
+    const input = this.promptWithImages(agent, prompt, images);
+    await this.dispatcher.admitManual(
       agent,
-      cleanContent,
-      images,
-      quote,
-      forwardRef,
-    );
-
-    // A busy agent queues the message instead of rejecting it; the queue
-    // drains in order whenever the agent becomes idle. A pending rate-limit
-    // retry goes first: the user writing is the cue to try now. A carry-on
-    // would only hold their message up: it goes in its place.
-    // Leave backend slash handling intact, including cold Pi extension commands
-    // whose names may not be available yet and /compact's separate RPC.
-    const { admission, paired, retried, busy } = this.manualAdmission(
-      agent,
+      content,
+      input.text,
+      { images: msgImages, forwardRef, quote, attachmentIds: input.attachmentIds },
       !cleanContent.trimStart().startsWith("/"),
+      onAccepted,
     );
-    const steering = !paired && !this.leadOutage && busy && !retried && this.steerable(agent);
-    const userMsg = makeUserMessage(content, busy ? "queued" : "starting", {
-      images: images?.length ? images.map(({ name, url }) => ({ name, url })) : undefined,
-      forwardRef,
-      ...(busy && { quote }),
-      queuedFor: agent.info.id,
-      ...(steering && { steering: true }),
-    });
-    const modelPrompt = !cleanContent.trimStart().startsWith("/") && !paired;
-    if (this.agents.size > 1 && modelPrompt) this.noteRoomInput(userMsg, [agent.info.id]);
-    this.enqueueManualInput(userMsg, { inputId: userMsg.id, text, attachmentIds }, admission);
-    if (userMsg.roomSequence)
-      this.discussion.begin(
-        userMsg.id,
-        [{ agentId: agent.info.id, id: userMsg.id }],
-        0,
-        cleanContent,
-      );
-    const sending = steering
-      ? this.steer(agent, userMsg)
-      : busy
-        ? undefined
-        : this.dispatchPrompt(agent, userMsg.queuedEnvelope!, userMsg);
-    onAccepted?.();
-    if (sending) await sending;
   }
 
-  private quoteReference(quote?: MessageQuote): ForwardRef | undefined {
-    if (!quote) return;
-    const author = this.authorOf(this.findMessage(quote.messageId) ?? quote);
-    return makeForwardRef(quote.messageId, author, quote.content);
+  private quotedPrompt(content: string, quote?: MessageQuote, quoteSource?: QuoteSource) {
+    let prompt = content;
+    let forwardRef: ForwardRef | undefined;
+    if (quote) {
+      const sourceId = quote.workspaceId;
+      let provenance: string;
+      if (sourceId && sourceId !== this.id) {
+        const author =
+          quoteSource?.agent ??
+          this.quoteAuthorFallback(quote, quoteSource?.sessionName || "Another session");
+        forwardRef = {
+          ...makeForwardRef(quote.messageId, author, quote.content),
+          workspaceId: sourceId,
+        };
+        provenance = quoteProvenance(sourceId, quoteSource);
+      } else {
+        const author = this.authorOf(this.findMessage(quote.messageId) ?? quote);
+        forwardRef = makeForwardRef(quote.messageId, author, quote.content);
+        provenance = author.name;
+      }
+      prompt = `[Quoted from ${provenance}]:\n${quote.content}\n\n${prompt}`;
+    }
+    return { prompt, forwardRef };
   }
 
-  private manualPrompt(
+  private promptWithImages(
     agent: AgentEntry,
-    content: string,
+    text: string,
     images?: Array<{ name: string; url: string; path: string }>,
-    quote?: MessageQuote,
-    forwardRef?: ForwardRef,
   ): Pick<PromptEnvelope, "text" | "attachmentIds"> {
-    let text = quote
-      ? `[Quoted from ${forwardRef?.fromAgent ?? "Unknown"}]:\n${quote.content}\n\n${content}`
-      : content;
     const config = agent.session.getState().config;
-    const attachmentIds =
-      config.backend === "pi" ? images?.map((img) => path.basename(img.url)) : undefined;
+    const pi = config.backend === "pi";
+    const attachmentIds = pi ? images?.map((img) => path.basename(img.url)) : undefined;
     if (attachmentIds?.length)
       validatePiAttachments(this.storage?.uploadsDir ?? config.uploadsDir, attachmentIds);
-    if (config.backend !== "pi" && images?.length) {
+    if (!pi && images?.length) {
       const refs = images.map((img) => img.path).join("\n");
       text = `[User attached image(s). Use the Read tool to view:\n${refs}]\n\n${text || "Please look at the attached image(s)."}`;
     }
     return { text, attachmentIds };
   }
 
-  private async sendRoomMessage(
-    content: string,
-    clean: string,
-    targets: AgentInfo[],
-    synthesizer: string | undefined,
-    images?: Array<{ name: string; url: string; path: string }>,
-    quote?: MessageQuote,
-    accepted?: () => void,
-    rounds: DiscussionRounds = 0,
-  ): Promise<void> {
-    const parent: Message = {
-      id: genId("msg"),
-      kind: "user",
-      agentId: null,
-      content,
-      timestamp: Date.now(),
-      status: "queued",
-      images: images?.length ? images.map(({ name, url }) => ({ name, url })) : undefined,
-      forwardRef: this.quoteReference(quote),
-    };
-    // All structured drafts read the same pre-draft boundary, even when a
-    // busy target does not start until another target has already replied.
-    const through = rounds ? this.roomClock : undefined;
-    const deliveries = targets.map(({ id }) => {
-      const agent = this.agents.get(id)!;
-      const inputId = genId("input");
-      const prompt = this.manualPrompt(agent, clean, images, quote, parent.forwardRef);
-      const input: Message = {
-        id: inputId,
-        kind: "user",
-        agentId: null,
-        content: "",
-        timestamp: parent.timestamp,
-        status: "queued",
-        queuedFor: id,
-        roomParent: parent.id,
-        roomThrough: through,
-        queuedEnvelope: { inputId, ...prompt },
-      };
-      return { agent, input };
-    });
-    this.noteRoomInput(
-      parent,
-      targets.map(({ id }) => id),
-    );
-    // A manual room prompt supersedes waiting lead recovery without sharing
-    // that project's private recovery receipts with other room participants.
-    const admission = this.cb?.prepareManualInput?.(this, targets[0].id, false);
-    for (const { agent, input } of deliveries) {
-      if (!agent.lastEnvelope) this.dropRetry(agent);
-      const retried =
-        agent.retryPending && !agent.session.isRunning && this.retryLast(agent.info.id);
-      if (
-        !retried &&
-        !this.leadOutage &&
-        !this.dispatchHeld(agent) &&
-        !this.held(agent) &&
-        !this.hasQueued(agent)
-      ) {
-        input.status = "starting";
-      }
-    }
-    parent.roomInputs = deliveries.map(({ input }) => input);
-    this.refreshRoomDelivery(parent);
-    this.enqueue(parent, undefined, admission);
-    this.discussion.begin(
-      parent.id,
-      deliveries.map(({ agent, input }) => ({ agentId: agent.info.id, id: input.id })),
-      rounds,
-      clean,
-      synthesizer,
-    );
-    accepted?.();
-    await Promise.all(
-      deliveries.map(async ({ agent, input }) => {
-        if (input.status === "starting")
-          return this.dispatchPrompt(agent, input.queuedEnvelope!, input);
-        this.dequeueNext(agent.info.id);
-      }),
-    );
-  }
-
-  private noteRoomInput(input: Message, recipients: string[]): void {
-    input.roomRecipients = recipients;
-    input.roomSequence = ++this.roomClock;
-  }
-
-  private finishRoomTurn(entry: AgentEntry, message?: Message, interrupted = false): void {
-    if (this.agents.size < 2 && !entry.discussionTurn) return;
-    const text =
-      message?.status === "done" &&
-      !message.localCommand &&
-      !interrupted &&
-      !entry.input?.stopped &&
-      !message.content.startsWith("*(no output —")
-        ? conclusionOf(message)
-        : "";
-    if (message && text) {
-      message.roomSequence = ++this.roomClock;
-      message.roomAuthor = entry.info.name;
-    }
-    const inputId = entry.input?.id;
-    if (inputId) {
-      const limit = this.discussion.settled(
-        entry.info.id,
-        inputId,
-        message && text
-          ? {
-              messageId: message.id,
-              agentId: entry.info.id,
-              text,
-            }
-          : undefined,
-      );
-      if (limit && message?.discussion?.kind === "relay")
-        message.discussion = { ...message.discussion, limitReached: true };
-    }
-    entry.discussionTurn = undefined;
-  }
-
-  private enqueueDiscussion(turn: DiscussionTurn): void {
-    if (!this.isWritable()) return;
-    const input: Message = {
-      id: turn.id,
-      kind: "user",
-      agentId: null,
-      content: "",
-      timestamp: Date.now(),
-      status: "queued",
-      queuedFor: turn.agentId,
-      queuedEnvelope: { inputId: turn.id, text: turn.text, roomDiscussion: true },
-      roomAutomatic: true,
-    };
-    this.automaticInputs.set(turn.id, { input, turn });
-    // Terminal events can precede the send receipt. Let the current event
-    // unwind first; a still-opening target resumes through its normal queue.
-    queueMicrotask(() => {
-      if (this.automaticInputs.has(turn.id)) this.dequeueNext(turn.agentId);
-    });
-  }
-
-  private cancelDiscussion(cancelDrafts = true): void {
-    const drafts =
-      cancelDrafts && this.discussion.inDraftRound
-        ? this.inputs().filter(
-            (input) =>
-              input.status === "queued" &&
-              input.roomParent &&
-              this.discussion.isPendingTurn(input.queuedFor!, input.id),
-          )
-        : [];
-    this.discussion.cancel();
-    this.automaticInputs.clear();
-    for (const draft of drafts) this.completeDispatch(draft, "error");
-    for (const entry of this.agents.values()) {
-      if (!entry.discussionTurn) continue;
-      entry.discussionTurn = undefined;
-      this.cancelOpeningPrompt(entry, "Peer discussion cancelled");
-      entry.session.abort();
-      this.finalizeAbort(entry, true);
-    }
-  }
-
-  private advanceRoomCursor(entry: AgentEntry, through?: number): void {
-    if (through !== undefined && through > (entry.roomCursor ?? 0)) entry.roomCursor = through;
-  }
-
-  private promptWithRoomContext(entry: AgentEntry, envelope: PromptEnvelope, input?: Message) {
-    const turn = input?.roomAutomatic ? this.automaticInputs.get(input.id)?.turn : undefined;
-    if (
-      this.agents.size < 2 ||
-      !input ||
-      (!turn && !input.roomSequence && !input.roomParent) ||
-      envelope.reportId ||
-      envelope.text.trimStart().startsWith("/")
-    )
-      return { envelope };
-    const through = turn?.through ?? input.roomThrough ?? this.roomClock;
-    const block = roomUpdates(
-      this.messages,
-      this.agents,
-      entry.info.id,
-      entry.roomCursor ?? 0,
-      through,
-      turn?.covered,
-    );
-    return {
-      envelope: block ? { ...envelope, text: `${block}\n\n${envelope.text}` } : envelope,
-      through,
-    };
-  }
-
-  private inputs(): Message[] {
-    // Flatten nested dispatch slots in transcript order. Automatic turns
-    // have no transcript row and always wait behind manual input.
-    if (!this.roomClock && !this.automaticInputs.size) return this.messages;
-    const inputs: Message[] = [];
-    for (const message of this.messages) {
-      if (message.roomInputs) inputs.push(...message.roomInputs);
-      else if (message.kind === "user") inputs.push(message);
-    }
-    for (const { input } of this.automaticInputs.values()) inputs.push(input);
-    return inputs;
-  }
-
-  private refreshRoomDelivery(parent: Message): void {
-    const slots = parent.roomInputs!;
-    const pending =
-      slots.find((m) => m.status === "queued") ??
-      slots.find((m) => m.status === "dispatching") ??
-      slots.find((m) => m.status === "starting");
-    parent.status =
-      pending?.status ??
-      (slots.some((m) => m.status === "outcome_unknown")
-        ? "outcome_unknown"
-        : slots.some((m) => m.status === "done")
-          ? "done"
-          : "error");
-    parent.queuedFor = pending?.queuedFor;
-    parent.pendingDelivery = pending?.pendingDelivery;
-    if (!pending) delete parent.roomInputs;
-  }
-
-  private touchInput(input: Message): Message | undefined {
-    if (input.roomAutomatic) return;
-    const visible = input.roomParent ? this.findMessage(input.roomParent) : input;
-    if (visible) {
-      if (visible.roomInputs) this.refreshRoomDelivery(visible);
-      this.changed.add(visible.id);
-    }
-    return visible;
-  }
-
-  private publishInput(input: Message): void {
-    const visible = this.touchInput(input);
-    if (visible) this.finished(visible, visible.status, visible.content);
-  }
-
-  private holdsRoomTurn(entry: AgentEntry): boolean {
-    return !!entry.discussionTurn || this.discussion.isPendingTurn(entry.info.id, entry.input?.id);
-  }
-
-  private manualAdmission(agent: AgentEntry, pair: boolean) {
-    if (!agent.lastEnvelope) this.dropRetry(agent);
-    const retried = agent.retryPending && !agent.session.isRunning && this.retryLast(agent.info.id);
-    const admission = this.cb?.prepareManualInput?.(this, agent.info.id, pair);
-    const paired = admission?.panelContext;
-    const busy =
-      retried || this.dispatchHeld(agent) || this.held(agent) || this.hasQueued(agent, !!paired);
-    return { admission, paired, retried, busy };
-  }
-
-  // Whether a message for the agent now goes into its running turn: the
-  // backend takes one mid-turn (Codex), and neither messages waiting ahead
-  // nor a rate limit hold the queue. Decided before the message is shown,
-  // so clients know it from the start (no cancelling it).
-  private steerable(agent: AgentEntry): boolean {
-    return (
-      !!agent.session.steer &&
-      agent.session.isRunning &&
-      agent.session.canSteer !== false &&
-      !this.holdsRoomTurn(agent) &&
-      !this.held(agent) &&
-      !this.inputs().some(queuedFor(agent.info.id, false))
-    );
-  }
-
-  private nextBoundarySteer(
-    agentId: string,
-    session: HostSessionHandle,
-  ): BoundarySteer | undefined {
-    const entry = this.agents.get(agentId);
-    const available = () =>
-      entry &&
-      this.agents.get(agentId)?.session === session &&
-      this.canDequeue() &&
-      !this.leadOutage &&
-      !this.holdsRoomTurn(entry) &&
-      !this.held(entry) &&
-      !entry.openingPrompt &&
-      !entry.recoveringDispatching;
-    if (!entry || !available()) return;
-    const msg = this.inputs().find(
-      (item) => item.queuedFor === agentId && item.status === "queued",
-    );
-    const envelope = msg?.queuedEnvelope;
-    if (
-      !msg ||
-      !envelope ||
-      msg.roomParent ||
-      msg.roomAutomatic ||
-      envelope.reportId ||
-      envelope.panelContext !== undefined ||
-      envelope.text.trimStart().startsWith("/")
-    )
-      return;
-    const context = this.promptWithRoomContext(entry, envelope, msg);
-    let deliveryTimer: ReturnType<typeof setTimeout> | undefined;
-    return {
-      envelope: { ...context.envelope, trigger: inputTrigger(msg) },
-      claim: () => {
-        if (
-          !available() ||
-          msg.status !== "queued" ||
-          msg.queuedFor !== agentId ||
-          !this.messages.includes(msg)
-        )
-          return false;
-        // Commit before the RPC write. Restart recovery already treats dispatching as non-replayable.
-        msg.status = "dispatching";
-        if (context.through !== undefined)
-          (entry.steeringContext ??= new Map()).set(msg.id, context.through);
-        this.touch([msg.id]);
-        try {
-          this.cb?.onSaveNow?.();
-        } catch (error) {
-          msg.status = "queued";
-          entry.steeringContext?.delete(msg.id);
-          throw error;
-        }
-        this.finished(msg);
-        deliveryTimer = this.revealPendingDelivery(msg, available);
-        return true;
-      },
-      finish: (outcome) => {
-        clearTimeout(deliveryTimer);
-        if (msg.status !== "dispatching") return;
-        if (outcome === "rejected") {
-          msg.status = "queued";
-          delete msg.pendingDelivery;
-          this.finished(msg);
-        } else if (outcome === "read") this.steered(agentId, msg.id);
-        else this.completeDispatch(msg, outcome === "handled" ? "done" : outcome);
-        entry.steeringContext?.delete(msg.id);
-      },
-    };
-  }
-
-  // A message handed to the running turn stays queued until the model reads
-  // it (steered); not taken, it waits like any other.
-  private async steer(agent: AgentEntry, msg: Message): Promise<void> {
-    const context = this.promptWithRoomContext(agent, msg.queuedEnvelope!, msg);
-    if (context.through !== undefined)
-      (agent.steeringContext ??= new Map()).set(msg.id, context.through);
-    const taken = await agent.session.steer!(
-      context.envelope.text,
-      msg.id,
-      inputTrigger(msg),
-    ).catch(() => false);
-    // Given back meanwhile (unread) when the turn ended under the request.
-    if (taken) return;
-    agent.steeringContext?.delete(msg.id);
-    if (!msg.steering) return;
-    delete msg.steering;
-    this.finished(msg);
-    this.dequeueNext(agent.info.id);
-  }
-
-  // The model read a steered message: what follows answers it, as a reply
-  // of its own under it.
-  private steered(agentId: string, inputId: string): void {
-    const entry = this.agents.get(agentId);
-    const msg = this.messages.find((m) => m.id === inputId);
-    if (!entry || !msg) return;
-    this.advanceRoomCursor(entry, entry.steeringContext?.get(inputId));
-    entry.steeringContext?.delete(inputId);
-    const quote = msg.quote ? { quote: null } : undefined;
-    delete msg.steering;
-    delete msg.queuedFor;
-    delete msg.queuedEnvelope;
-    delete msg.quote;
-    delete msg.pendingDelivery;
-    msg.status = "done";
-    this.finished(msg, "done", msg.content, msg.events, quote);
+  private replaceSteeredReply(entry: AgentEntry, msg: Message): void {
+    const agentId = entry.info.id;
     const current = entry.currentMsg;
     if (current && !current.content.trim() && !current.events?.length) {
       // Read with the prompt, before any output: the empty reply goes.
@@ -2613,374 +1874,43 @@ export class Workspace {
     this.pushMessage(entry.currentMsg);
   }
 
-  // Steered messages a turn ended without reading: the queue's again, and
-  // it runs them next, except Lead messages for a session that no longer reports.
-  private unread(ids: string[]): void {
-    const back = this.messages.filter((m) => m.steering && ids.includes(m.id));
-    for (const m of back) {
-      delete m.steering;
-      const entry = m.queuedFor ? this.agents.get(m.queuedFor) : undefined;
-      entry?.steeringContext?.delete(m.id);
-      if (isLeadInput(m.from) && this.projectLink?.unreported) {
-        this.messages.splice(this.messages.indexOf(m), 1);
-        this.cb?.onMessageRemoved?.(this.id, m.id);
-      } else {
-        this.finished(m);
-      }
-    }
-  }
-
   // Who wrote a message, for quotes and forwards.
   private authorOf(msg: Pick<Message, "agentId" | "from">): { name: string; avatar: string } {
     const agent = msg.agentId ? this.agents.get(msg.agentId) : undefined;
-    if (agent) return { name: agent.info.name, avatar: agent.info.avatar };
+    return agent?.info ?? this.quoteAuthorFallback(msg);
+  }
+
+  private quoteAuthorFallback(
+    msg: Pick<Message, "agentId" | "from">,
+    sourceSession?: string,
+  ): { name: string; avatar: string } {
     if (msg.from) return { name: originLabel(msg.from), avatar: "◆" };
+    if (sourceSession && msg.agentId !== null) return { name: sourceSession, avatar: "◆" };
     return { name: "User", avatar: "👤" };
   }
 
-  // A message from another session, to the default agent: the panel shows
-  // `text` with its sender, the model reads `prompt`. It waits in the queue
-  // behind a running turn, earlier queued messages or a rate-limit pause,
-  // unless it can be steered into the running turn.
-  deliver(text: string, from: MessageOrigin, prompt: string): "sent" | "queued" | "steered" {
-    this.assertWritable();
-    const agent = this.resolveAgent();
-    if (!agent) throw new Error(`"${this.name}" has no agent to take the message`);
-    const paused = this.held(agent);
-    const waiting = this.inputs().some(queuedFor(agent.info.id, false));
-    const queued = !!this.leadOutage || this.dispatchHeld(agent) || paused || waiting;
-    const steering = !this.leadOutage && queued && this.steerable(agent);
-    const msg = makeUserMessage(text, queued ? "queued" : "starting", {
-      from,
-      queuedFor: agent.info.id,
-      ...(steering && { steering: true }),
-    });
-    this.enqueue(msg, { inputId: msg.id, text: prompt });
-    if (!queued) {
-      void this.dispatchPrompt(agent, msg.queuedEnvelope!, msg);
-      return "sent";
-    }
-    if (!steering) return "queued";
-    void this.steer(agent, msg);
-    return "steered";
+  deliver(
+    text: string,
+    from: MessageOrigin,
+    prompt: string,
+    id?: string,
+  ): "sent" | "queued" | "steered" {
+    return this.dispatcher.deliver(text, from, prompt, id);
   }
 
-  // Choose the surface once so a fresh transcript and a live reader see the same status.
-  private revealPendingDelivery(input: Message, isCurrent: () => boolean | undefined) {
-    return setTimeout(() => {
-      if (!isCurrent() || (input.status !== "starting" && input.status !== "dispatching")) return;
-      input.pendingDelivery = input.status === "starting" ? "starting" : "sending";
-      this.publishInput(input);
-    }, 350);
-  }
-
-  // `banner` opens the reply of a turn no message of the user's started.
-  private async dispatchPrompt(
-    agent: AgentEntry,
-    prompt: PromptEnvelope | string,
-    input?: Message,
-    banner?: StreamEvent,
-    trigger: InputTrigger = inputTrigger(input),
-  ): Promise<void> {
-    const base = typeof prompt === "string" ? { inputId: genId("input"), text: prompt } : prompt;
-    const { envelope, through } = this.promptWithRoomContext(agent, base, input);
-    const outage = envelope.recovery ? this.leadOutage : undefined;
-    const opening = { envelope, input, writeClaimed: false, replied: false, roomThrough: through };
-    agent.openingPrompt = opening;
-    agent.discussionTurn = input?.roomAutomatic
-      ? this.automaticInputs.get(input.id)?.turn
-      : undefined;
-    agent.lastEnvelope = envelope.reportId || input?.roomAutomatic ? undefined : envelope;
-    if (input) {
-      input.queuedEnvelope ??= envelope;
-      if (!input.from) agent.pendingTurnFailures = undefined;
-      const transcriptId = input.roomParent ?? agent.discussionTurn?.parentId;
-      agent.input = {
-        id: input.id,
-        replies: [],
-        ...(transcriptId && { transcriptId }),
-        ...(envelope.recovery && { recovery: true }),
-      };
-      if (input.from) agent.delivered = agent.input;
-    }
-    if (agent.currentMsg) this.settle(agent.currentMsg);
-    agent.currentMsg = null;
-    agent.lastStreamAt = undefined;
-    agent.retryLabel = undefined;
-    const backend = agent.session.getState().config.backend;
-    // Pi compaction is a standalone command, not a new model turn.
+  private beginDispatchTurn(entry: AgentEntry, envelope: PromptEnvelope): SessionConfig["backend"] {
+    if (entry.currentMsg) this.settle(entry.currentMsg);
+    entry.currentMsg = null;
+    entry.lastStreamAt = undefined;
+    entry.retryLabel = undefined;
+    const backend = entry.session.getState().config.backend;
+    // A standalone Pi compaction does not clear the preceding turn's failure.
     const standaloneCompact =
       backend === "pi" &&
       envelope.panelContext === undefined &&
       /^\/compact(?:\s|$)/.test(envelope.text.trim());
-    this.beganTurn(agent, !standaloneCompact);
-
-    let deliveryTimer: ReturnType<typeof setTimeout> | undefined;
-    const isOpeningReply = () => agent.openingPrompt === opening && !opening.replied;
-    try {
-      if (input?.status === "queued") {
-        input.status = "starting";
-        this.publishInput(input);
-      }
-      if (input?.status === "starting" && !input.roomAutomatic)
-        deliveryTimer = this.revealPendingDelivery(input, isOpeningReply);
-      if (banner) {
-        this.ensureAgentMsg(agent);
-        agent.handler(banner);
-      }
-      const receipt = await agent.session.send(
-        backend === "pi" || backend === "codex" ? { ...envelope, trigger } : envelope.text,
-        {
-          onBeforeWrite: (attempt) => {
-            this.assertWritable();
-            if (agent.openingPrompt !== opening) throw new Error("Prompt dispatch cancelled");
-            if (
-              outage &&
-              (this.leadOutage !== outage ||
-                !outage.batch ||
-                outage.batch.id !== envelope.reportId ||
-                (!outage.batch.manual && Date.now() >= outage.deadline))
-            ) {
-              throw new Error("Outage recovery cancelled before sending");
-            }
-            if (input) {
-              input.dispatchAttempt = attempt;
-              input.status = "dispatching";
-              if (!input.roomAutomatic) {
-                this.touchInput(input);
-                this.cb?.onSaveNow?.();
-              }
-            }
-            opening.writeClaimed = true;
-            if (!input) return;
-            if (envelope.reportId)
-              this.cb?.onReportDeliveryState?.(envelope.reportId, "dispatching");
-            this.publishInput(input);
-          },
-        },
-      );
-      if (agent.openingPrompt !== opening) {
-        if (
-          envelope.reportId &&
-          input?.status === "dispatching" &&
-          !this.agents.has(agent.info.id) &&
-          receipt?.disposition === "rejected"
-        ) {
-          const heir = this.resolveAgent();
-          input.queuedFor = heir?.info.id;
-          this.requeueReport(input);
-          if (heir) this.dequeueNext(heir.info.id);
-        }
-        return;
-      }
-      if (receipt?.disposition === "rejected") {
-        if (
-          receipt.retryable &&
-          input &&
-          !input.roomAutomatic &&
-          !(envelope.reportId && envelope.reportId === this.leadOutage?.batch?.id)
-        ) {
-          this.requeueReport(input);
-          agent.openingPrompt = undefined;
-          this.settleIdleReply(agent);
-          setTimeout(() => this.dequeueNext(agent.info.id), 100);
-        } else {
-          this.failDispatch(agent, input, "error", receipt.error ?? "Prompt rejected");
-        }
-      } else if (receipt?.disposition !== "started") {
-        const handled = receipt?.disposition === "handled";
-        this.acceptDispatch(agent, envelope.inputId, !handled);
-        if (handled) {
-          agent.activeReportId = undefined;
-          this.finishRoomTurn(agent);
-        }
-        if (backend === "codex" && !agent.session.isRunning) this.settleActiveReport(agent);
-        this.settleIdleReply(agent);
-      }
-    } catch (err) {
-      if (agent.openingPrompt !== opening) return;
-      this.failDispatch(
-        agent,
-        input,
-        input?.status === "dispatching" ? "outcome_unknown" : "error",
-        err instanceof Error ? err.message : String(err),
-      );
-    } finally {
-      // A Pi `started` RPC receipt can precede proof of acceptance.
-      if (!isOpeningReply()) clearTimeout(deliveryTimer);
-    }
-  }
-
-  // Flush the proof of an unsent attempt before mirroring the journal.
-  private requeueReport(msg: Message): void {
-    msg.status = "queued";
-    delete msg.pendingDelivery;
-    delete msg.dispatchAttempt;
-    this.touchInput(msg);
-    this.cb?.onSaveNow?.();
-    if (msg.queuedEnvelope?.reportId)
-      this.cb?.onReportDeliveryState?.(msg.queuedEnvelope.reportId, "enqueued");
-    this.publishInput(msg);
-  }
-
-  private enqueueManualInput(
-    msg: Message,
-    envelope: PromptEnvelope,
-    admission?: ManualInputAdmission,
-  ): void {
-    const paired = admission?.panelContext;
-    this.enqueue(
-      msg,
-      paired
-        ? {
-            ...envelope,
-            panelContext: paired.text,
-            reportId: paired.reportId,
-            recovery: paired.recovery,
-          }
-        : envelope,
-      admission,
-    );
-  }
-
-  private enqueue(msg: Message, envelope?: PromptEnvelope, admission?: ManualInputAdmission): void {
-    this.assertWritable();
-    msg.queuedEnvelope = envelope;
-    const panelMessage: Message | undefined =
-      envelope?.panelContext === undefined
-        ? undefined
-        : makeUserMessage(envelope.panelContext, "done", {
-            id: pairedPanelMessageId(msg.id),
-            timestamp: msg.timestamp,
-            from: { workspaceId: this.id, name: "Outage report", role: "panel" },
-          });
-    const messages = panelMessage ? [panelMessage, msg] : [msg];
-    this.messages.push(...messages);
-    this.touch(messages.map((message) => message.id));
-    admission?.stage();
-    try {
-      this.cb?.onSaveNow?.();
-    } catch (error) {
-      for (const message of messages) {
-        const idx = this.messages.lastIndexOf(message);
-        if (idx >= 0) this.messages.splice(idx, 1);
-        this.changed.delete(message.id);
-      }
-      try {
-        admission?.rollback();
-      } catch (rollbackError) {
-        console.error(
-          `[workspace] ${this.id}: could not persist manual input rollback`,
-          rollbackError,
-        );
-      }
-      throw error;
-    }
-    admission?.committed();
-    if (msg.timestamp > this.lastActivityAt) this.lastActivityAt = msg.timestamp;
-    if (panelMessage && envelope?.reportId)
-      this.cb?.onReportDeliveryState?.(envelope.reportId, "enqueued");
-    for (const message of messages) this.cb?.onNewMessage(this.id, message);
-  }
-
-  private completeDispatch(
-    msg: Message,
-    status: "done" | "error" | "outcome_unknown",
-    errorMessage?: string,
-    beforeBroadcast?: () => void,
-  ): void {
-    const reportId = msg.dispatchAttempt?.reportId ?? msg.queuedEnvelope?.reportId;
-    const quote = msg.quote ? { quote: null } : undefined;
-    msg.status = status;
-    delete msg.pendingDelivery;
-    delete msg.queuedEnvelope;
-    delete msg.queuedFor;
-    delete msg.quote;
-    delete msg.steering;
-    if (msg.roomAutomatic) {
-      this.automaticInputs.delete(msg.id);
-      beforeBroadcast?.();
-      return;
-    }
-    const visible = this.touchInput(msg);
-    this.cb?.onSaveNow?.();
-    if (reportId)
-      this.cb?.onReportDeliveryState?.(
-        reportId,
-        status === "done" ? "sent_to_pi" : status,
-        status === "done" ? { acceptedByPiAt: Date.now() } : { errorMessage },
-      );
-    beforeBroadcast?.();
-    if (visible) this.finished(visible, visible.status, visible.content, visible.events, quote);
-    if (status === "outcome_unknown") {
-      this.postSystemMessage(
-        `⚠ Delivery outcome unknown for message ${visible?.id ?? msg.id}. Verify it before retrying; it will not be resent automatically.`,
-      );
-      this.cb?.onSaveNow?.();
-    }
-  }
-
-  private acceptDispatch(entry: AgentEntry, inputId?: string, started = false): void {
-    const opening = entry.openingPrompt;
-    if (!opening || inputId !== opening.envelope.inputId) return;
-    this.advanceRoomCursor(entry, opening.roomThrough);
-    if (opening.input?.roomAutomatic && opening.roomThrough !== undefined) this.cb?.onSaveNow?.();
-    const openReply = () => {
-      if (started && entry.session.isRunning && !opening.replied) this.ensureAgentMsg(entry);
-    };
-    if (opening.input) {
-      entry.activeReportId = opening.envelope.reportId;
-      // Commit the receipt first, then announce the replacement before clearing the pending row.
-      this.completeDispatch(opening.input, "done", undefined, openReply);
-    } else {
-      openReply();
-    }
-    entry.openingPrompt = undefined;
-    setTimeout(() => this.dequeueNext(entry.info.id), 0);
-  }
-
-  private settleActiveReport(entry: AgentEntry): void {
-    if (!entry.activeReportId) return;
-    this.cb?.onReportDeliveryState?.(entry.activeReportId, "settled", {
-      settledAt: Date.now(),
-    });
-    entry.activeReportId = undefined;
-  }
-
-  private failDispatch(
-    entry: AgentEntry,
-    msg: Message | undefined,
-    status: "error" | "outcome_unknown",
-    reason: string,
-  ): void {
-    if (msg) {
-      entry.lastEnvelope = undefined;
-      this.completeDispatch(msg, status, reason);
-    }
-    const replied = entry.openingPrompt?.replied;
-    entry.openingPrompt = undefined;
-    if (status === "error" && !this.disposed && (!replied || entry.currentMsg))
-      entry.handler({ kind: "error", content: `[send failed] ${reason}` });
-    else if (!entry.currentMsg) this.settleIdleReply(entry);
-    this.finishRoomTurn(entry);
-    setTimeout(() => this.dequeueNext(entry.info.id), 0);
-  }
-
-  private settleIdleReply(entry: AgentEntry): void {
-    if (entry.session.isRunning) return;
-    if (entry.currentMsg) this.settle(entry.currentMsg);
-    entry.currentMsg = null;
-    this.endedTurn(entry);
-  }
-
-  private cancelOpeningPrompt(entry: AgentEntry, reason: string): void {
-    const opening = entry.openingPrompt;
-    if (!opening) return;
-    entry.openingPrompt = undefined;
-    entry.lastEnvelope = undefined;
-    const input = opening.input;
-    if (input?.status === "starting") this.completeDispatch(input, "error", reason);
-    else if (input?.status === "dispatching") this.completeDispatch(input, "outcome_unknown");
+    this.beganTurn(entry, !standaloneCompact);
+    return backend;
   }
 
   findMessage(id: string): Message | undefined {
@@ -2988,37 +1918,27 @@ export class Workspace {
   }
 
   findRecoveryInput(reportId: string): Message | undefined {
-    return this.messages.find(
-      (m) => (m.dispatchAttempt?.reportId ?? m.queuedEnvelope?.reportId) === reportId,
-    );
+    return this.dispatcher.findRecoveryInput(reportId);
   }
 
   settleRecoveryOnHold(row: Message, restoring: boolean): void {
-    if (row.status === "queued" || row.status === "starting")
-      this.completeDispatch(
-        row,
-        "error",
-        restoring
-          ? "Server restarted before recovery dispatch"
-          : "Recovery stopped before dispatch",
-      );
-    else if (restoring && row.status === "dispatching")
-      this.completeDispatch(row, "outcome_unknown");
-  }
-
-  unsentInboxRow(id: string): boolean {
-    const m = this.findMessage(id);
-    return !!m && m.status === "queued" && !m.steering && !m.dispatchAttempt && isInboxReport(m);
+    this.dispatcher.settleRecoveryOnHold(row, restoring);
   }
 
   finishBatchedRow(id: string, status: "done" | "outcome_unknown"): void {
-    if (this.unsentInboxRow(id)) this.completeDispatch(this.findMessage(id)!, status);
+    this.dispatcher.finishBatchedRow(id, status);
+  }
+
+  resolveQueuedReport(
+    row: Message,
+    status: "done" | "error" | "outcome_unknown",
+    errorMessage?: string,
+  ): void {
+    this.dispatcher.resolveQueuedReport(row, status, errorMessage);
   }
 
   recoveryAvailability(agentId: string): "unavailable" | "blocked" | "ready" {
-    const entry = this.agents.get(agentId);
-    if (!entry || this.disposed) return "unavailable";
-    return !this.isWritable() || this.dispatchHeld(entry) || this.held(entry) ? "blocked" : "ready";
+    return this.dispatcher.recoveryAvailability(agentId);
   }
 
   startRecovery(
@@ -3027,14 +1947,7 @@ export class Workspace {
     text: string,
     recovery: NonNullable<PromptEnvelope["recovery"]>,
   ): void {
-    const entry = this.agents.get(agentId)!;
-    const envelope = { inputId: reportId, reportId, text, recovery };
-    const msg = makeUserMessage(text, "starting", {
-      id: reportId,
-      from: { workspaceId: this.id, name: "Network recovery", role: "panel" },
-    });
-    this.enqueue(msg, envelope);
-    void this.dispatchPrompt(entry, envelope, msg);
+    this.dispatcher.startRecovery(agentId, reportId, text, recovery);
   }
 
   ensureReportQueued(
@@ -3044,114 +1957,23 @@ export class Workspace {
     from: MessageOrigin,
     content: string,
   ): Message {
-    const existing = this.findMessage(id);
-    if (existing) {
-      if (existing.status === "queued" && !existing.queuedFor) {
-        existing.queuedFor = agentId;
-        this.finished(existing);
-        this.cb?.onSaveNow?.();
-      }
-      return existing;
-    }
-    const msg = makeUserMessage(content, "queued", { id, queuedFor: agentId, from });
-    this.enqueue(msg, envelope);
-    return msg;
+    return this.dispatcher.ensureReportQueued(id, agentId, envelope, from, content);
   }
 
   settleStartingOnRestore(): void {
-    for (const msg of this.inputs()) {
-      // Recovery restore settles the batch and its unwritten input together.
-      const batch = this.leadOutage?.batch;
-      if (msg.status === "starting" && !(batch && msg.queuedEnvelope?.reportId === batch.id))
-        this.completeDispatch(msg, "error", "Server restarted before sending the message");
-    }
+    this.dispatcher.settleStartingOnRestore();
   }
 
   settlePlainDispatchingOnRestore(): void {
-    for (const msg of this.inputs()) {
-      if (msg.status === "dispatching" && !msg.dispatchAttempt?.reportId) {
-        this.completeDispatch(msg, "outcome_unknown");
-      }
-    }
+    this.dispatcher.settlePlainDispatchingOnRestore();
   }
 
-  async recoverDispatchingReport(
+  recoverDispatchingReport(
     msg: Message,
     commit: (settle: () => void) => Promise<void>,
     probe = true,
   ): Promise<void> {
-    const agentId = msg.queuedFor;
-    const entry = this.agents.get(agentId ?? "");
-    if (!entry && msg.status === "dispatching") {
-      const attempt = msg.dispatchAttempt;
-      await this.retiredReportAgents.get(agentId ?? "")?.catch(() => {});
-      await commit(() => {
-        if (
-          msg.status !== "dispatching" ||
-          msg.queuedFor !== agentId ||
-          msg.dispatchAttempt !== attempt ||
-          !attempt?.reportId
-        )
-          return;
-        const found = hasPersistedPiReport(attempt, this.normalizedCwd);
-        this.completeDispatch(msg, found ? "done" : "outcome_unknown");
-      });
-      return;
-    }
-    if (
-      !entry ||
-      entry.recoveringDispatching ||
-      entry.openingPrompt ||
-      msg.status !== "dispatching"
-    )
-      return;
-    entry.recoveringDispatching = true;
-    const attempt = msg.dispatchAttempt;
-    try {
-      // Set the queue fence synchronously; run the probe outside the caller’s board commit.
-      await Promise.resolve();
-      const found =
-        probe && attempt && this.isWritable() && hasPersistedPiReport(attempt, this.normalizedCwd);
-      if (!this.agents.has(entry.info.id)) {
-        await this.recoverDispatchingReport(msg, commit, probe);
-      } else {
-        await commit(() => {
-          if (msg.status === "dispatching")
-            this.completeDispatch(msg, found && this.isWritable() ? "done" : "outcome_unknown");
-        });
-      }
-    } finally {
-      entry.recoveringDispatching = false;
-    }
-  }
-
-  hasQueuedFor(agentId: string, skipInboxReports = false): boolean {
-    return this.inputs().some(
-      (msg) =>
-        msg.status === "queued" &&
-        msg.queuedFor === agentId &&
-        (!skipInboxReports || !isInboxReport(msg)),
-    );
-  }
-
-  private hasQueued(agent: AgentEntry, skipInboxReports = false): boolean {
-    return this.hasQueuedFor(agent.info.id, skipInboxReports);
-  }
-
-  private dispatchHeld(agent: AgentEntry): boolean {
-    return agent.session.isRunning || !!agent.openingPrompt || !!agent.recoveringDispatching;
-  }
-
-  private isWritable(): boolean {
-    return !this.disposed && this.cb?.canDispatch?.(this) !== false;
-  }
-
-  private canDequeue(): boolean {
-    return this.isWritable() && this.cb?.canDequeue?.() !== false;
-  }
-
-  private assertWritable(): void {
-    if (!this.isWritable()) throw new Error("Workspace no longer accepts writes");
+    return this.dispatcher.recoverDispatchingReport(msg, commit, probe);
   }
 
   private sessionStorage(): Partial<SessionConfig> {
@@ -3184,16 +2006,7 @@ export class Workspace {
 
   async seal(): Promise<void> {
     this.disposed = true;
-    this.cancelDiscussion();
-    for (const msg of this.inputs()) {
-      if (msg.status === "queued" || msg.status === "starting")
-        this.completeDispatch(msg, "error", "Project sealed");
-      else if (msg.status === "dispatching") this.completeDispatch(msg, "outcome_unknown");
-    }
-    for (const entry of this.agents.values()) {
-      entry.openingPrompt = undefined;
-      this.dropRetry(entry);
-    }
+    this.dispatcher.seal();
     await Promise.allSettled(
       [...this.agents].map(async ([agentId, entry]) => {
         await this.releaseSession(agentId, entry);
@@ -3203,185 +2016,38 @@ export class Workspace {
     this.cb?.onSaveNow?.();
   }
 
-  // A turn ended. A retry that fell due while it ran goes now, through the
-  // process already up: the start slots space new ones (the server's timer).
-  private afterTurn(agentId: string): void {
-    const entry = this.agents.get(agentId);
-    if (entry?.retryPending && Date.now() >= (entry.pausedUntil ?? 0) && this.retryLast(agentId)) {
-      return;
-    }
-    this.dequeueNext(agentId);
+  hasQueuedFor(agentId: string): boolean {
+    return this.dispatcher.hasQueuedFor(agentId);
   }
 
-  private dropQueuedLeadFor(agentId: string): void {
-    if (this.projectLink?.role !== "worker") return;
-    const queued = this.messages.filter(
-      (m) => m.status === "queued" && m.queuedFor === agentId && isLeadInput(m.from),
-    );
-    for (const m of queued) {
-      if (this.cancelQueued(m.id, true)) {
-        this.cb?.onMessageRemoved?.(this.id, m.id);
-      }
-    }
-  }
-
-  // Runs whenever an agent becomes idle: promote the oldest queued message
-  // for that agent and dispatch its stored prompt.
   dequeueNext(agentId: string): void {
-    const entry = this.agents.get(agentId);
-    if (!this.canDequeue() || !entry || this.dispatchHeld(entry) || this.held(entry)) return;
-    const pending = queuedFor(agentId, false);
-    const paired = this.inputs().find(
-      (m) => pending(m) && m.queuedEnvelope?.panelContext !== undefined,
-    );
-    if (
-      this.leadOutage &&
-      !(paired && this.leadOutage.batch?.id === paired.queuedEnvelope?.reportId)
-    )
-      return;
-    while (true) {
-      const msg = paired ?? this.inputs().find(pending);
-      if (!msg) break;
-      if (!isLeadInput(msg.from) || !this.projectLink?.unreported) {
-        void this.dispatchPrompt(
-          entry,
-          msg.queuedEnvelope ?? { inputId: msg.id, text: msg.content },
-          msg,
-          undefined,
-          msg.roomAutomatic ? "auto" : inputTrigger(msg),
-        );
-        return;
-      }
-      if (!this.cancelQueued(msg.id)) break;
-      this.cb?.onMessageRemoved?.(this.id, msg.id);
-    }
-    // After the queue, as the CLI orders its own wake-ups.
-    const wake = entry.session.wakeDue ? entry.session.takeWake?.() : null;
-    if (wake) {
-      void this.dispatchPrompt(
-        entry,
-        wake.prompt,
-        undefined,
-        {
-          kind: "notice",
-          level: "wakeup",
-          content:
-            "Scheduled wake-up fired — sent by the panel: the CLI process that held it is gone.",
-        },
-        "auto",
-      );
-    }
+    this.dispatcher.dequeueNext(agentId);
   }
 
-  // Hold an agent's queue until `until`; with `retry`, a rate-limit backoff
-  // that only retryLast ends.
   pauseAgent(agentId: string, until: number, retry = false): void {
-    const entry = this.agents.get(agentId);
-    if (!entry) return;
-    entry.pausedUntil = until;
-    entry.retryPending = retry;
-    if (retry) this.cb?.onAgentUpdated?.(this.id, this.agentInfo(entry), true);
+    this.dispatcher.pauseAgent(agentId, until, retry);
   }
 
-  // A spacing pause is over: lift it and move the queue. Its timer can fire
-  // a millisecond before Date.now() reaches the end of the pause.
   endPause(agentId: string): void {
-    const entry = this.agents.get(agentId);
-    if (!entry || entry.retryPending) return;
-    entry.pausedUntil = undefined;
-    this.dequeueNext(agentId);
+    this.dispatcher.endPause(agentId);
   }
 
-  private held(entry: AgentEntry): boolean {
-    return !!entry.retryPending || (!!entry.pausedUntil && Date.now() < entry.pausedUntil);
-  }
-
-  private dropRetry(entry: AgentEntry): void {
-    if (!entry.retryPending) return;
-    entry.retryPending = false;
-    entry.pausedUntil = undefined;
-    this.cb?.onAgentUpdated?.(this.id, this.agentInfo(entry));
-  }
-
-  // Rate-limit recovery, if a retry is still pending (a stop or an archive
-  // drops it): re-dispatch the last prompt, or tell the agent to carry on
-  // when the turn cut was one the CLI started. A turn running now keeps it
-  // pending; it goes when that turn ends.
   retryLast(agentId: string): boolean {
-    const entry = this.agents.get(agentId);
-    if (!this.canDequeue() || !entry?.retryPending || this.dispatchHeld(entry)) return false;
-    this.dropRetry(entry);
-    if (entry.lastEnvelope) {
-      void this.dispatchPrompt(entry, entry.lastEnvelope, undefined, undefined, "retry");
-      return true;
-    }
-    // A message waiting for the agent resumes it as well as a carry-on.
-    if (this.hasQueuedFor(agentId)) return false;
-    this.pushSystemMessage(
-      `↻ **${entry.info.name}** was told to carry on where the usage limit cut it off.`,
-    );
-    void this.dispatchPrompt(
-      entry,
-      "[From the panel] A usage limit cut your turn off. Carry on where you left off.",
-      undefined,
-      undefined,
-      "retry",
-    );
-    // Cut off again, it is told to carry on again, not as a prompt of ours.
-    entry.lastEnvelope = undefined;
-    return true;
+    return this.dispatcher.retryLast(agentId);
   }
 
   postSystemMessage(content: string): void {
     this.pushSystemMessage(content);
   }
 
-  // Remove a still-queued message. Returns false if it no longer exists or
-  // already started running.
-  // A steered one is the running turn's already: only a stop that ends the
-  // turn with it (`evenSteered`) takes it back.
   cancelQueued(messageId: string, evenSteered = false): boolean {
-    const idx = this.messages.findIndex(
-      (m) => m.id === messageId && m.status === "queued" && (evenSteered || !m.steering),
-    );
-    if (idx < 0) return false;
-    const message = this.messages[idx];
-    if (message.roomInputs) {
-      const queued = message.roomInputs.filter((input) => input.status === "queued");
-      for (const input of queued) this.discussion.settled(input.queuedFor!, input.id);
-      if (queued.length < message.roomInputs.length) {
-        for (const input of queued) {
-          input.status = "error";
-          delete input.queuedFor;
-          delete input.queuedEnvelope;
-        }
-        this.refreshRoomDelivery(message);
-        this.finished(message);
-        return true;
-      }
-    }
-    const [removed] = this.messages.splice(idx, 1);
-    if (removed.queuedEnvelope?.panelContext !== undefined) {
-      const panelId = pairedPanelMessageId(removed.id);
-      const panelIndex = this.messages.findIndex((msg) => msg.id === panelId);
-      if (panelIndex >= 0) this.messages.splice(panelIndex, 1);
-      this.cb?.onMessageRemoved?.(this.id, panelId);
-    }
-    const reportId = removed.queuedEnvelope?.reportId ?? removed.dispatchAttempt?.reportId;
-    if (reportId) {
-      this.cb?.onSaveNow?.();
-      this.cb?.onReportDeliveryState?.(reportId, "error", {
-        errorMessage: "Cancelled by user",
-      });
-    }
-    return true;
+    return this.dispatcher.cancelQueued(messageId, evenSteered);
   }
 
   async forwardMessage(messageId: string, targetAgentId: string): Promise<void> {
-    this.assertWritable();
-    const original = this.findMessage(messageId);
+    this.dispatcher.assertWritable();
+    const original = this.messages.find((m) => m.id === messageId);
     if (!original || !original.content) throw new Error("Message not found");
-    this.cancelDiscussion();
 
     const author = this.authorOf(original);
 
@@ -3391,19 +2057,7 @@ export class Workspace {
     const forwardRef = makeForwardRef(messageId, author, original.content);
 
     const prompt = `[Forwarded message from ${author.name}]:\n\n${original.content}`;
-    const { admission, busy } = this.manualAdmission(agent, true);
-    const userMsg = makeUserMessage("", busy ? "queued" : "starting", {
-      forwardRef,
-      queuedFor: agent.info.id,
-    });
-    if (this.agents.size > 1 && !admission?.panelContext)
-      this.noteRoomInput(userMsg, [agent.info.id]);
-    this.enqueueManualInput(userMsg, { inputId: userMsg.id, text: prompt }, admission);
-    if (userMsg.roomSequence)
-      this.discussion.begin(userMsg.id, [{ agentId: agent.info.id, id: userMsg.id }], 0, prompt);
-    if (busy) return;
-
-    await this.dispatchPrompt(agent, userMsg.queuedEnvelope!, userMsg);
+    await this.dispatcher.admitForward(agent, prompt, forwardRef);
   }
 
   cancelSubagent(agentId: string, taskId: string): Promise<void> {
@@ -3426,7 +2080,7 @@ export class Workspace {
   }
 
   abortAgent(agentId: string): void {
-    this.cancelDiscussion();
+    this.dispatcher.cancelDiscussion({ skipAgentId: agentId });
     this.abortAgentTurn(agentId);
   }
 
@@ -3439,7 +2093,10 @@ export class Workspace {
   }
 
   abortAll(by: "user" | "restart" | "lead" = "user"): void {
-    this.cancelDiscussion(by !== "restart");
+    this.dispatcher.cancelDiscussion({
+      cancelDrafts: by !== "restart",
+      stopActive: false,
+    });
     if (by === "user") this.cb?.onLeadStop?.(this);
     for (const entry of this.agents.values()) this.abortEntry(entry, by);
     if (by === "user" && this.projectLink?.role === "worker") this.cb?.onSaveNow?.();
@@ -3452,11 +2109,11 @@ export class Workspace {
   ): void {
     const busy = this.hasWork(entry);
     if (by !== "restart")
-      this.cancelOpeningPrompt(
+      this.dispatcher.cancelOpeningPrompt(
         entry,
         by === "lead" ? "Cancelled by project lead" : "Cancelled by user",
       );
-    if (by === "user") this.dropQueuedLeadFor(agentId ?? entry.info.id);
+    if (by === "user") this.dispatcher.dropQueuedLeadFor(agentId ?? entry.info.id);
     if (busy && entry.input) entry.input.stopped = by;
     entry.session.abort();
     this.finalizeAbort(entry, busy, by);
@@ -3476,11 +2133,15 @@ export class Workspace {
   // abort: a second one while the first is unanswered (the SDK's request has
   // no timeout), or one while the process is still starting.
   async interruptAgent(agentId: string): Promise<void> {
-    this.cancelDiscussion();
+    this.dispatcher.cancelDiscussion({ skipAgentId: agentId });
+    await this.interruptAgentTurn(agentId);
+  }
+
+  private async interruptAgentTurn(agentId: string): Promise<void> {
     const entry = this.agents.get(agentId);
     if (!entry) return;
     this.cb?.onLeadStop?.(this, agentId);
-    this.dropRetry(entry);
+    this.dispatcher.dropRetry(entry);
     const session = entry.session;
     if (
       !session.interrupt ||
@@ -3496,7 +2157,7 @@ export class Workspace {
     if (this.projectLink?.role === "worker") {
       // Codex can return unread steers before its interrupted result, and
       // Pi can stop before producing any result. Fence both before the call.
-      this.dropQueuedLeadFor(agentId);
+      this.dispatcher.dropQueuedLeadFor(agentId);
       entry.pendingTurnFailures = undefined;
       if (session.isRunning && inputBefore) inputBefore.stopped = "user";
       this.cb?.onSaveNow?.();
@@ -3513,8 +2174,28 @@ export class Workspace {
   }
 
   async interruptAll(): Promise<void> {
-    this.cancelDiscussion();
-    await Promise.all([...this.agents.keys()].map((id) => this.interruptAgent(id)));
+    this.dispatcher.cancelDiscussion({ stopActive: false });
+    await Promise.all([...this.agents.keys()].map((id) => this.interruptAgentTurn(id)));
+  }
+
+  private stopRoomTurn(entry: AgentEntry): void {
+    const discussion = entry.discussionTurn;
+    const opening = entry.openingPrompt;
+    const { session, input } = entry;
+    if (input) input.stopped = "user";
+    const abort = () => {
+      if (entry.discussionTurn !== discussion || entry.input !== input) return;
+      this.dispatcher.cancelOpeningPrompt(entry, "Peer discussion cancelled");
+      session.abort();
+      this.finalizeAbort(entry, true);
+    };
+    if (!session.interrupt || (opening && (!session.isRunning || !opening.writeClaimed))) {
+      abort();
+    } else if (!session.interruptPending) {
+      void session.interrupt().then((confirmed) => {
+        if (!confirmed) abort();
+      }, abort);
+    }
   }
 
   // Drops an agent's pending wake-up; null once dropped, else why not.
@@ -3535,10 +2216,11 @@ export class Workspace {
     by: "user" | "restart" | "lead" = "user",
   ): void {
     if (busy && entry.input) entry.input.stopped = by;
-    entry.steeringContext?.clear();
+    entry.discussionTurn = undefined;
+    this.dispatcher.clearSteeringContext(entry);
     if (by !== "restart") {
       entry.pendingTurnFailures = undefined;
-      this.dropRetry(entry);
+      this.dispatcher.dropRetry(entry);
     }
     if (entry.currentMsg && entry.currentMsg.status === "streaming") {
       entry.currentMsg.content = withInterrupted(entry.currentMsg.content);
@@ -3553,11 +2235,11 @@ export class Workspace {
   clearContext(agentId: string): boolean {
     const entry = this.agents.get(agentId);
     if (!entry) return false;
-    if (this.dispatchHeld(entry)) return false;
+    if (this.dispatcher.dispatchHeld(entry)) return false;
     if (this.hasWork(entry) && entry.input) entry.input.stopped = "user";
     entry.roomCursor = undefined;
     entry.pendingTurnFailures = undefined;
-    this.dropRetry(entry);
+    this.dispatcher.dropRetry(entry);
     if (entry.session.resetContext) entry.session.resetContext();
     else {
       entry.session.abort();
@@ -3667,7 +2349,7 @@ export class Workspace {
       cwd: this.cwd,
       normalizedCwd: this.normalizedCwd,
       leadOutage: this.leadOutage ?? undefined,
-      ...(this.roomClock && { roomClock: this.roomClock }),
+      ...(this.dispatcher.roomClock && { roomClock: this.dispatcher.roomClock }),
       agents: [...this.agents.values()].map((a) => {
         return {
           ...a.info,
@@ -3715,7 +2397,7 @@ export class Workspace {
     ws.archivedAt = state.archivedAt ?? null;
     ws.projectLink = state.projectLink;
     ws.leadOutage = state.leadOutage;
-    ws.roomClock = state.roomClock ?? 0;
+    ws.dispatcher.roomClock = state.roomClock ?? 0;
     // Old unread counts included input, placeholders, and system messages.
     ws.unseen = state.attention?.unread ?? 0;
     ws.lastResult = state.attention?.lastResult;
@@ -3742,26 +2424,7 @@ export class Workspace {
       if (restoreMessage(msg, activeTasks.get(msg.agentId ?? ""))) ws.touch([msg.id]);
       return msg;
     });
-    // An orphaned queued report is still owned by the Lead workspace.
-    const agentIds = new Set(state.agents.map((a) => a.id));
-    ws.messages = ws.messages.filter((m) => {
-      if (m.roomInputs) {
-        const before = m.roomInputs.length;
-        m.roomInputs = m.roomInputs.filter(
-          (input) => input.status !== "queued" || agentIds.has(input.queuedFor ?? ""),
-        );
-        if (m.roomInputs.length !== before) {
-          ws.refreshRoomDelivery(m);
-          ws.touch([m.id]);
-        }
-        return true;
-      }
-      if (m.status !== "queued" || !m.queuedFor || agentIds.has(m.queuedFor)) return true;
-      if (!m.queuedEnvelope?.reportId) return false;
-      delete m.queuedFor;
-      ws.touch([m.id]);
-      return true;
-    });
+    ws.dispatcher.restoreQueue(new Set(state.agents.map((a) => a.id)));
     const lastMsg = ws.messages[ws.messages.length - 1];
     ws.lastActivityAt = Math.max(
       state.lastActivityAt ?? 0,
@@ -3777,8 +2440,8 @@ export class Workspace {
       });
       const legacyPrompt = (agentState as AgentState & { lastPrompt?: string }).lastPrompt;
       const handler = ws.attachSession(agentState.id, session);
-      ws.agents.set(agentState.id, {
-        info: {
+      const entry = ws.makeAgentEntry(
+        {
           id: agentState.id,
           name: agentState.name,
           model: agentState.model,
@@ -3789,21 +2452,20 @@ export class Workspace {
         },
         session,
         handler,
-        currentMsg: null,
-        pausedUntil: agentState.pausedUntil,
-        lastEnvelope:
-          agentState.lastEnvelope ??
-          (legacyPrompt != null ? { inputId: genId("input"), text: legacyPrompt } : undefined),
-        retryPending: agentState.pausedUntil !== undefined,
-        pendingTurnFailures: agentState.pendingTurnFailures,
-        roomCursor: agentState.roomCursor,
-      });
+      );
+      entry.pausedUntil = agentState.pausedUntil;
+      entry.lastEnvelope =
+        agentState.lastEnvelope ??
+        (legacyPrompt != null ? { inputId: genId("input"), text: legacyPrompt } : undefined);
+      entry.retryPending = agentState.pausedUntil !== undefined;
+      entry.pendingTurnFailures = agentState.pendingTurnFailures;
+      entry.roomCursor = agentState.roomCursor;
+      ws.agents.set(agentState.id, entry);
       if (agentState.delivered) {
         const { since, waiting, ...delivered } = agentState.delivered;
         if (!delivered.stopped && (waiting || cut.has(delivered.replies.at(-1)!))) {
           delivered.stopped = "restart";
         }
-        const entry = ws.agents.get(agentState.id)!;
         entry.delivered = delivered;
         if (!since) entry.input = delivered;
       }
@@ -3811,46 +2473,6 @@ export class Workspace {
 
     return ws;
   }
-}
-
-function updateLiveTiming(msg: Message, event: StreamEvent): StreamEvent {
-  if (msg.status !== "streaming" || event.kind === "subagent_enrichment") return event;
-  if (event.kind === "thinking_delta" && event.durationMs == null) {
-    const startedAt = event.startedAt ?? msg.liveThinkingSince ?? Date.now();
-    msg.liveThinkingSince = startedAt;
-    delete msg.waitingSince;
-    return { ...event, startedAt, waitingSince: null };
-  }
-
-  // Background card updates aren't progress by the main model.
-  if (
-    event.kind === "subagent_progress" ||
-    event.kind === "subagent_done" ||
-    event.kind === "subagent_start"
-  ) {
-    if (msg.liveThinkingSince != null || event.kind === "subagent_progress") return event;
-  }
-  delete msg.liveThinkingSince;
-  const hasWork = msg.events?.some(
-    (e) =>
-      (e.kind === "tool_use" && e.toolResult == null) ||
-      (e.kind === "subagent_start" && isOutstandingSubagentStatus(e.subagent?.status)),
-  );
-  if (hasWork) delete msg.waitingSince;
-  else msg.waitingSince = Date.now();
-  return { ...event, waitingSince: msg.waitingSince ?? null };
-}
-
-function clearLiveTiming(msg: Message): void {
-  delete msg.liveThinkingSince;
-  delete msg.waitingSince;
-}
-
-function withoutLiveTiming(msg: Message): Message {
-  if (msg.liveThinkingSince == null && msg.waitingSince == null) return msg;
-  const copy = { ...msg };
-  clearLiveTiming(copy);
-  return copy;
 }
 
 function dialogKey(agentId: string, generation: number, requestId: string): string {
@@ -3888,10 +2510,6 @@ function concludingText(msg: Message): boolean {
 function lastThinking(events: StreamEvent[]): StreamEvent | undefined {
   for (let i = events.length - 1; i >= 0; i--) if (events[i].kind === "thinking") return events[i];
   return undefined;
-}
-
-function genId(prefix: string): string {
-  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
 const NO_ACTIVE_SESSION = "No active session — send a message first to start a session.";

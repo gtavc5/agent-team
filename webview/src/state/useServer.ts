@@ -1,3 +1,5 @@
+import { clearQuestionDraft, reconcileQuestionDrafts } from "./questionDrafts";
+import type { UiDialogAnswer, UiDialogRequest } from "../../../shared/ui-dialog";
 import {
   TRACE_MAX_BYTES,
   TRACE_MAX_EVENTS,
@@ -9,6 +11,7 @@ import {
 } from "../../../shared/subagent-trace";
 import type { SubagentStatus } from "../../../shared/subagent-status";
 import type { ContextUsage } from "../../../shared/context-usage";
+import { t } from "../i18n/chat";
 import { setServerLanguage } from "../i18n";
 import { configureTelemetry, recordTelemetry } from "../telemetry";
 import type { TelemetryAction } from "../../../shared/telemetry";
@@ -142,6 +145,7 @@ export interface MessageImage {
 
 export interface ForwardRef {
   messageId: string;
+  workspaceId?: string;
   fromAgent: string;
   fromAvatar: string;
   preview: string;
@@ -454,29 +458,7 @@ export interface CommandInfo {
 
 export type CommandsByAgent = Record<string, Record<string, CommandInfo[]>>;
 
-export type UiDialogMethod = "select" | "confirm" | "input" | "editor";
-
-export interface UiDialogRequest {
-  requestId: string;
-  workspaceId: string;
-  agentId: string;
-  processGeneration: number;
-  method: UiDialogMethod;
-  title: string;
-  message?: string;
-  options?: string[];
-  placeholder?: string;
-  prefill?: string;
-  timeoutMs: number;
-  createdAt: number;
-  expiresAt: number;
-}
-
-export interface UiDialogAnswer {
-  value?: string;
-  confirmed?: boolean;
-  cancelled?: boolean;
-}
+export type { UiDialogAnswer, UiDialogMethod, UiDialogRequest } from "../../../shared/ui-dialog";
 
 function sameDialog(a: UiDialogRequest, b: UiDialogRequest): boolean {
   return (
@@ -520,8 +502,6 @@ type CancelQueuedWaiter = {
 
 function wsTelemetryAction(data: { type: string; force?: unknown }): TelemetryAction | undefined {
   switch (data.type) {
-    case "send_message":
-      return "chat.send";
     case "interrupt":
     case "abort":
     case "cancel_subagent":
@@ -805,6 +785,7 @@ export function useServer() {
             agents: (msg.extensionUi as ExtensionUiSnapshot[] | undefined) ?? [],
             notices: [],
           });
+          reconcileQuestionDrafts((msg.pendingDialogs as UiDialogRequest[] | undefined) ?? []);
           setPendingDialogs((msg.pendingDialogs as UiDialogRequest[] | undefined) ?? []);
           if (msg.hosts) setHosts(msg.hosts as HostInfo[]);
           setProjects((msg.projects as Project[] | undefined) ?? []);
@@ -919,6 +900,7 @@ export function useServer() {
           // Current servers replay the request; accepting the identity fields
           // directly also makes resolution tolerant of older broadcasts.
           const dialog = (msg.dialog ?? msg) as UiDialogRequest;
+          clearQuestionDraft(dialog);
           setPendingDialogs((prev) => prev.filter((d) => !sameDialog(d, dialog)));
           break;
         }
@@ -1479,9 +1461,20 @@ export function useServer() {
       abort: (workspaceId: string, agentId?: string) =>
         send({ type: "abort", workspaceId, agentId }, true),
       // A stop intent may fan out to several running turns; tasks and wake-ups go on.
-      interrupt: (workspaceId: string, agentIds?: string[]) => {
+      interrupt: (workspaceId: string, agentIds?: string[], dialog?: UiDialogRequest) => {
         for (const [i, agentId] of (agentIds ?? [undefined]).entries()) {
-          send({ type: "interrupt", workspaceId, agentId }, i === 0);
+          send(
+            {
+              type: "interrupt",
+              workspaceId,
+              agentId,
+              ...(dialog && {
+                requestId: dialog.requestId,
+                processGeneration: dialog.processGeneration,
+              }),
+            },
+            i === 0,
+          );
         }
       },
       addAgent: (
@@ -1630,8 +1623,18 @@ export function useServer() {
           quote,
           discussionRounds,
         };
+        if (source === "composer") {
+          const origin = quote?.workspaceId;
+          recordTelemetry(
+            !origin
+              ? "chat.send"
+              : origin === wsId
+                ? "chat.send_quote_same"
+                : "chat.send_quote_cross",
+          );
+        }
         const outcome = !sendReceiptRef.current
-          ? send(data, source === "composer")
+          ? send(data)
             ? "unknown"
             : "not_sent"
           : await new Promise<SendOutcome>((resolve) => {
@@ -1643,12 +1646,10 @@ export function useServer() {
                 resolve(result);
               };
               sendWaitersRef.current.set(requestId, finish);
-              if (!send({ ...data, requestId }, source === "composer")) finish("not_sent");
+              if (!send({ ...data, requestId })) finish("not_sent");
             });
-        if (outcome === "unknown")
-          setLastError("Delivery is unconfirmed. Check the conversation before sending again.");
-        else if (outcome === "not_sent")
-          setLastError("Not connected: the message was not sent. You can retry.");
+        if (outcome === "unknown") setLastError(t("deliveryUnconfirmed"));
+        else if (outcome === "not_sent") setLastError(t("deliveryNotSent"));
         return outcome;
       },
       [send],

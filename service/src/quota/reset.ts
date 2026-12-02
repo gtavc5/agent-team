@@ -1,9 +1,11 @@
 // A reset is evidence only for a future instant; transport hints do not authorize replay.
 export type TurnLimit = { resetsAt: number; refusalText?: string };
+
 export function futureReset(seconds: unknown) {
   if (typeof seconds === "number" && seconds > Date.now() / 1000 && seconds <= 8.64e12)
     return seconds;
 }
+
 export function headerReset(headers: Record<string, string | string[] | undefined>) {
   function delta(s: unknown) {
     if (typeof s === "string" && /^\d+(?:\.\d+)?$/.test(s))
@@ -18,6 +20,7 @@ export function headerReset(headers: Record<string, string | string[] | undefine
     delta(headers["ratelimit-reset"])
   );
 }
+
 export const notRecoverable = (s: string) =>
   /\b(?:401|403|unauthenticated|unauthorized|forbidden|permission[ _-]denied|entitlement|billing|insufficient[ _-]quota|usage[ _-]not[ _-]included|invalid[ _-]api[ _-]key)\b/i.test(
     s,

@@ -74,9 +74,12 @@ export function projectStats(
       piMessageCounts.set(key, (piMessageCounts.get(key) ?? 0) + 1);
     }
   }
+  // Poison (`null`) any secondary join key seen across more than one step so colliding message
+  // digests never misattribute usage to the wrong turn.
   function uniqueJoin(map: Map<string, Entry | null>, key: string, e: Entry) {
     if (map.get(key) !== e) map.set(key, map.has(key) ? null : e);
   }
+
   function entry(
     turnId: string,
     id: string,
@@ -107,6 +110,7 @@ export function projectStats(
     entries.set(key, result);
     return result;
   }
+
   for (const m of markers) {
     const scope = JSON.stringify([m.source, m.sessionId]);
     const e = entry(m.turnId, m.stepId, m.kind, m.source, m.sessionId, m.at);
@@ -134,6 +138,7 @@ export function projectStats(
       if (m.kind === "tool") joins.set(JSON.stringify([scope, "tool", m.toolCallId]), e);
     }
   }
+
   for (const f of facts) {
     if ("unit" in f && f.unit !== "inference") continue;
     const scope = JSON.stringify([f.source, f.sessionId]);
@@ -172,6 +177,7 @@ export function projectStats(
       }
     }
   }
+
   const timeline = [...entries.values()].sort((a, b) => (a.at ?? -Infinity) - (b.at ?? -Infinity));
   // An undated receipt or compaction could sit between any two dated samples.
   // Sorting it first for display must not turn an unknown predecessor into a known one.
@@ -208,6 +214,7 @@ export function projectStats(
     else step.promptDelta = step.promptTokens - p.step.promptTokens;
     previous.set(scope, e);
   }
+
   return {
     turns: [...ordered].reverse().slice(offset, offset + limit),
     total: ordered.size,
@@ -220,6 +227,8 @@ export function sessionStats(baseDir: string, { workspaceId, offset, limit }: St
   const markers = readLifecycle(baseDir, workspaceId);
   const facts = withUsageSnapshot(baseDir, (db) => {
     const result: Fact[] = [];
+    // Include backfilled facts lacking an explicit `workspaceId` only when that native session
+    // was never bound to more than one YAAT workspace.
     for (const table of ["observations", "journey"]) {
       const rows = db
         .prepare(

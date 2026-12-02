@@ -51,7 +51,31 @@ export function attentionBreakdown(summary: AttentionSummary): string {
     summary.unread && tWorkspace("unreadCount", { count: summary.unread }),
   ]
     .filter(Boolean)
-    .join(" · ");
+    .join(tWorkspace("gitListSep"));
+}
+
+export function collapsedAttention(workspaces: readonly Workspace[]) {
+  const counts = summarizeAttention(workspaces, null);
+  if (!counts.count) return;
+  const summary = attentionBreakdown(counts);
+  const { yourTurn, failed, unread } = counts;
+  if (yourTurn)
+    return {
+      category: "yourTurn",
+      label:
+        yourTurn === 1
+          ? tWorkspace("yourTurnStatus")
+          : tWorkspace("needYouCount", { count: yourTurn }),
+      summary,
+    };
+  if (failed)
+    return {
+      category: "failed",
+      label:
+        failed === 1 ? tWorkspace("failedSession") : tWorkspace("failedCount", { count: failed }),
+      summary,
+    };
+  return { category: "unread", label: tWorkspace("unreadCount", { count: unread }), summary };
 }
 
 export function describeAttention(summary: AttentionSummary, singularNoun = "session"): string {
@@ -59,7 +83,11 @@ export function describeAttention(summary: AttentionSummary, singularNoun = "ses
     const noun = singularNoun === "background session" ? "后台会话" : "会话";
     if (summary.count === 0) return `没有需要关注的${noun}`;
     const needs = `${summary.count} 个${noun}需要关注`;
-    return summary.yourTurn > 0 ? `${needs}，其中 ${summary.yourTurn} 个等待你回复` : needs;
+    const reasons = [
+      summary.yourTurn && tWorkspace("needYouCount", { count: summary.yourTurn }),
+      summary.failed && tWorkspace("failedCount", { count: summary.failed }),
+    ].filter(Boolean);
+    return reasons.length ? `${needs}，其中${reasons.join("，")}` : needs;
   }
   if (summary.count === 0) return `no ${singularNoun}s need attention`;
   const sessions = `${summary.count} ${singularNoun}${summary.count === 1 ? "" : "s"}`;
@@ -70,5 +98,5 @@ export function describeAttention(summary: AttentionSummary, singularNoun = "ses
     summary.failed && `${summary.failed} failed`,
   ]
     .filter(Boolean)
-    .join(", ");
+    .join(tWorkspace("gitListSep"));
 }

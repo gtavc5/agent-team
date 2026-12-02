@@ -176,7 +176,7 @@ it("opens the recorded foreground siblings by keyboard without changing child or
       .element(
         page
           .elementLocator(card)
-          .getByText(i === 0 ? "2 tools" : "0 tokens · 2 tools", { exact: true }),
+          .getByText(i === 0 ? "2 tools" : "0 tokens, 2 tools", { exact: true }),
       )
       .toBeVisible();
     await nextPaint();
@@ -185,9 +185,9 @@ it("opens the recorded foreground siblings by keyboard without changing child or
     await userEvent.tab();
     expect(document.activeElement).toBe(get(card, ".trace-collapse"));
     await userEvent.keyboard("{Enter}");
-    await expect.element(toggle).toHaveFocus();
-    await expect.element(toggle).toHaveAttribute("aria-expanded", "false");
-    expect(traceTexts(card)).toEqual([]);
+    expect(document.activeElement).toBe(toggle.element());
+    expect(toggle.element().getAttribute("aria-expanded")).toBe("false");
+    await expect.poll(() => traceTexts(card)).toEqual([]);
     expect(widths()).toEqual(collapsed);
   }
 });

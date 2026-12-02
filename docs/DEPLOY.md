@@ -27,13 +27,17 @@ Verify the server is serving on `http://127.0.0.1:9800`:
 - **Layer 1 — [`scripts/setup-prereqs.sh`](../scripts/setup-prereqs.sh):** one-time machine prerequisites (Node.js 26+, Pi runtime and packages).
 - **Layer 2 — [`scripts/yaat-service.sh`](../scripts/yaat-service.sh) + [`scripts/start-server.sh`](../scripts/start-server.sh):** config generation, build, OS service registration, health check, and safe deferred self-redeploy.
 
+The shell entry point locates Node.js 26+ and hands off to the typed operator CLI. `install-deps` and `init-config` work before checkout dependencies are installed. If no compatible Node can be found, `stop` and `status` still work for pre-migration recovery: pass the installed `--label` (default labels still apply). The fallback accepts target selectors (`--base-dir`, `--port`, `--host`, `--label`, `--plist-dir`, `--unit-dir`) and `--dry-run`, and only calls the registered OS manager. It never loads a new registration or deploys.
+
+When installing with an existing `config.toml`, YAAT checks authentication, restart settings and user language using the checkout TOML parser or Python 3.11+ `tomllib` if available. With neither parser, bootstrap can continue, but those settings are unverified: the installer binds to loopback unless you explicitly select a host. Run `install-deps` first if you need the checks.
+
 Run installation from a shell where your preferred Node 26+ and Pi are available. Service startup and deferred deploy use the instance's verified executables without loading a login shell. After removing or moving a pinned installation, run the installer again with the intended toolchain. Python/pip and OpenSSL are not server prerequisites; Node crypto can generate login secrets.
 
 ### Migrate an existing instance
 
 The private layout is a breaking change. Use a maintenance window, not deferred deployment. Drain sessions, stop the target service, and ensure no foreground server or deployment controller uses the same data. Back up the **stopped** instance, checkout release control and previous installation together. Release rollback alone cannot undo a storage migration.
 
-From the updated checkout, inspect the plan first. The one-shot utility runs on Node.js 26+ before the launcher loads runtime pins. It uses the checkout's pinned TOML parser and schema dependencies, not Python or a built server bundle. If dependencies are absent, prepare them in the updated checkout with `npm ci` using Node.js 26+ before the maintenance window; the migration itself installs nothing. For a previously installed service with the default data directory:
+From the updated checkout, inspect the plan first. The one-shot utility runs on Node.js 26+ before the launcher loads runtime pins. The typed migrator runs directly on Node, without a loader, Python or a built server bundle. It uses the checkout's pinned TOML parser and schema dependencies. `node scripts/migrate-layout.mjs` accepts the same arguments as the service command. If dependencies are absent, prepare them in the updated checkout with `npm ci` using Node.js 26+ before the maintenance window; the migration itself installs nothing. For a previously installed service with the default data directory:
 
 ```sh
 ./scripts/yaat-service.sh migrate-layout --check --base-dir "$HOME/.yaat" --repo-dir "$PWD"
@@ -180,7 +184,7 @@ The job builds into `.yaat/releases/<generation>` using the installed runtime pi
 
 ### Cutover recovery
 
-If rollback verification fails, the controller retains `.yaat/releases/transaction.json`. If `recoveryRequired` is true or the journal remains after the controller exits, stop updating. Inspect the journal, release pointers, job status (if available), and the target unit. A boot from an unfinished transaction does not admit work. Keep the journal for recovery: do not hand-edit it or the pointers, prune, or redeploy while recovery is unresolved.
+The controller holds the checkout deploy lock through candidate and rollback verification; direct controller invocations and `deploy-gc` also acquire that lock. If rollback verification fails, the controller retains `.yaat/releases/transaction.json`. If `recoveryRequired` is true or the journal remains after the controller exits, stop updating. Inspect the journal, release pointers, job status (if available), and the target unit. A boot from an unfinished transaction does not admit work. Keep the journal for recovery: do not hand-edit it or the pointers, prune, or redeploy while recovery is unresolved.
 
 After recovery is resolved, `./scripts/yaat-service.sh deploy-gc` can prune staging jobs finished at least a day ago and their unused generations. It keeps the current and rollback generations, any generation still used by a running process, and unfinished jobs.
 

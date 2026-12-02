@@ -22,7 +22,8 @@ export class Auth {
   }
 
   handleLogin(req: http.IncomingMessage, res: http.ServerResponse): void {
-    const page = isChineseLanguage(this.userLanguage?.()) ? LOGIN_PAGE_ZH : LOGIN_PAGE_EN;
+    const zh = isChineseLanguage(this.userLanguage?.());
+    const page = zh ? LOGIN_PAGE_ZH : LOGIN_PAGE_EN;
     if (req.method === "GET") {
       res.setHeader("Content-Type", "text/html; charset=utf-8");
       res.end(page);
@@ -65,7 +66,7 @@ export class Auth {
           res.end(
             page.replace(
               "<!--ERROR-->",
-              '<p style="color:#ff6b6b;margin:0 0 16px">用户名或密码错误</p>',
+              `<p style="color:#ff6b6b;margin:0 0 16px">${zh ? "用户名或密码错误" : "Incorrect username or password"}</p>`,
             ),
           );
         }

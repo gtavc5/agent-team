@@ -23,6 +23,7 @@ export interface PushNotice {
   body: string;
   test?: true;
 }
+
 function load<T>(file: string, root: string, fallback: () => T): T {
   try {
     restrictPrivateFile(file, root);
@@ -32,13 +33,16 @@ function load<T>(file: string, root: string, fallback: () => T): T {
     throw e;
   }
 }
+
 export class SubscriptionLimit extends Error {}
 // Reject new registrations at capacity; never evict a working device silently.
 export const MAX_SUBSCRIPTIONS = 1024;
+
 export class PushStore {
   private key?: webcrypto.JsonWebKey;
   private subs?: Map<string, Subscription>;
   private readonly layout: YaatLayout;
+
   constructor(
     baseDir: string,
     private send = sendPush,
@@ -46,10 +50,12 @@ export class PushStore {
   ) {
     this.layout = yaatLayout(baseDir);
   }
+
   private save(file: string, data: unknown) {
     ensurePrivateDir(this.layout.pushDir, this.layout.root);
     writeAtomicJson(file, data);
   }
+
   private get signingKey() {
     const { root, vapidFile: file } = this.layout;
     return (this.key ??= load(file, root, () => {
@@ -60,9 +66,11 @@ export class PushStore {
       return key;
     }));
   }
+
   publicKey() {
     return rawKey(this.signingKey).toString("base64url");
   }
+
   private get subscriptions() {
     return (this.subs ??= new Map(
       load<Subscription[]>(this.layout.subscriptionsFile, this.layout.root, () => []).map((s) => [
@@ -71,10 +79,12 @@ export class PushStore {
       ]),
     ));
   }
+
   private commit(next: Map<string, Subscription>) {
     this.save(this.layout.subscriptionsFile, Array.from(next.values()));
     this.subs = next;
   }
+
   async subscribe(value: unknown) {
     const sub = value as Partial<Subscription> | null;
     const url = endpointUrl(sub?.endpoint);
@@ -87,6 +97,8 @@ export class PushStore {
       !/^[A-Za-z0-9_-]{87}$/.test(keys.p256dh)
     )
       throw new InvalidSubscription();
+    // Web Push requires an uncompressed P-256 public point (0x04 prefix) on the curve; validate
+    // eagerly so a malformed registration cannot crash later broadcasts.
     const point = Buffer.from(keys.p256dh, "base64url");
     try {
       if (point[0] !== 4) throw new Error();
@@ -105,11 +117,13 @@ export class PushStore {
       }),
     );
   }
+
   unsubscribe(endpoint: unknown) {
     const key = endpointUrl(endpoint).href;
     const next = new Map(this.subscriptions);
     if (next.delete(key)) this.commit(next);
   }
+
   async broadcast(notice: PushNotice) {
     const counts = { accepted: 0, expired: 0, failed: 0, errors: {} as Record<string, number> };
     const queue = [...this.subscriptions.values()].values();

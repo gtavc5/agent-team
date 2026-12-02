@@ -6,26 +6,50 @@ import {
   TELEMETRY_ACTIONS,
   TELEMETRY_BATCH_MAX,
   TELEMETRY_LAYOUTS,
+  TELEMETRY_MAX_ACTION_GAP as MAX_ACTION_GAP,
   TELEMETRY_OUTCOMES,
   type TelemetryBatch,
 } from "../../../shared/telemetry";
 import type { TelemetryConfig } from "../config/config";
 
 const DAY = 86_400_000;
-const MAX_ACTION_GAP = 60_000;
 const PRUNE_INTERVAL = 3600_000;
 // Tolerate ordinary clock skew without letting future-dated rows evade retention.
 const MAX_CLOCK_SKEW = 5 * 60_000;
+function validOutcome({ action, outcome }: TelemetryBatch["events"][number]): boolean {
+  switch (action) {
+    case "search.jump":
+    case "board.ask_lead":
+      return outcome === "stayed" || outcome === "switched";
+    case "usage.open":
+      return outcome === "open";
+    case "chat.send_quote_same":
+    case "chat.send_quote_cross":
+    case "search.start":
+    case "files.ask":
+    case "usage.records":
+    case "workspace.sidebar_switch":
+      return outcome === "trigger";
+    default:
+      if (outcome === "activate")
+        return action === "panel.board" || action === "panel.issues" || action === "panel.notes";
+      // Do not narrow the four historically accepted outcomes for legacy actions.
+      return outcome !== "stayed" && outcome !== "switched";
+  }
+}
+
 export const telemetryBatchSchema = z.strictObject({
   tab_run_id: z.string().regex(/^[a-f0-9]{32}$/),
   events: z
     .array(
-      z.strictObject({
-        ts: z.number().int().min(0).max(8_640_000_000_000_000),
-        layout: z.enum(TELEMETRY_LAYOUTS),
-        action: z.enum(TELEMETRY_ACTIONS),
-        outcome: z.enum(TELEMETRY_OUTCOMES),
-      }),
+      z
+        .strictObject({
+          ts: z.number().int().min(0).max(8_640_000_000_000_000),
+          layout: z.enum(TELEMETRY_LAYOUTS),
+          action: z.enum(TELEMETRY_ACTIONS),
+          outcome: z.enum(TELEMETRY_OUTCOMES),
+        })
+        .refine(validOutcome),
     )
     .min(1)
     .max(TELEMETRY_BATCH_MAX),
@@ -116,7 +140,15 @@ export class TelemetryStore {
   summary(days: number, now = Date.now()) {
     const cutoff = now - Math.min(days, this.config.retention_days) * DAY;
     const db = this.open(false);
-    if (!db) return { enabled: this.enabled, days, counts: [], transitions: [], recentChains: [] };
+    if (!db)
+      return {
+        enabled: this.enabled,
+        days,
+        counts: [],
+        transitions: [],
+        triples: [],
+        recentChains: [],
+      };
     const query = (sql: string) => db.prepare(sql).all(cutoff);
     const counts = query(`
       SELECT layout, action, outcome, count(*) AS count FROM ui_events
@@ -135,6 +167,19 @@ export class TelemetryStore {
         count(*) AS count
       FROM steps WHERE gap BETWEEN 0 AND ${MAX_ACTION_GAP}
       GROUP BY 1, 2, 3, 4, 5, 6, 7 ORDER BY count DESC, 1, 2, 3, 4, 5, 6, 7 LIMIT 30
+    `);
+    const triples = query(`
+      WITH steps AS (
+        SELECT action AS a1, outcome AS o1,
+          lead(action) OVER visit AS a2, lead(outcome) OVER visit AS o2,
+          lead(action, 2) OVER visit AS a3, lead(outcome, 2) OVER visit AS o3,
+          lead(ts) OVER visit - ts AS first_gap,
+          lead(ts, 2) OVER visit - lead(ts) OVER visit AS second_gap
+        FROM ui_events WHERE ts >= ? WINDOW visit AS (PARTITION BY tab_run_id ORDER BY ts, id)
+      )
+      SELECT a1, o1, a2, o2, a3, o3, count(*) AS count FROM steps
+      WHERE first_gap BETWEEN 0 AND ${MAX_ACTION_GAP} AND second_gap BETWEEN 0 AND ${MAX_ACTION_GAP}
+      GROUP BY 1, 2, 3, 4, 5, 6 ORDER BY count DESC, 1, 2, 3, 4, 5, 6 LIMIT 15
     `);
     // Recent action segments, not full visits: split on the same gap as transitions.
     // Use a bounded sample, ordered by latest segment end, without exposing tab tokens.
@@ -162,6 +207,7 @@ export class TelemetryStore {
       days,
       counts,
       transitions,
+      triples,
       recentChains: segments.map((segment) => segment.reverse()),
     };
   }

@@ -58,24 +58,6 @@ const STATE_LABEL_KEY: Record<
   archived: "stateArchived",
 };
 
-const FALLBACK_AGENT_STATE_KEY: Record<string, PanelMessageKey> = {
-  working: "stateWorking",
-  "waiting on background work": "stateWaitingFull",
-  sleeping: "stateSleeping",
-  online: "stateOnline",
-  offline: "stateOffline",
-};
-
-function localizedAgentState(
-  a: AgentInfo,
-  connected: boolean,
-  t: ReturnType<typeof usePanelT>,
-): string {
-  const raw = stateLabel(a, connected);
-  const key = FALLBACK_AGENT_STATE_KEY[raw];
-  return key ? t(key) : raw;
-}
-
 // The sessions in scope with what their agents are doing. In a project's
 // overview (from its lead) every session is a card of two lines, unfolded
 // for the rest: where it works, its objectives, each agent's model and
@@ -345,7 +327,7 @@ function SessionCard({
 
 // An agent in a folded card: what it is doing, or how full its context is.
 function brief(a: AgentInfo, connected: boolean, t: ReturnType<typeof usePanelT>): string {
-  if (agentState(a) !== "idle") return localizedAgentState(a, connected, t);
+  if (agentState(a) !== "idle") return stateLabel(a, connected);
   return a.context ? formatTokens(a.context.tokens) : a.context === null ? t("contextUnknown") : "";
 }
 
@@ -356,7 +338,7 @@ function tasksTag(w: Workspace, t: ReturnType<typeof usePanelT>): string {
   const parts: string[] = [];
   if (running > 0) parts.push(t("inBackgroundCount", { count: running }));
   if (wakes.length > 0) parts.push(t("wakeIn", { time: soon(Math.min(...wakes) - Date.now()) }));
-  return parts.join(" · ");
+  return parts.join(t("listSeparator"));
 }
 
 function AgentRow({
@@ -442,34 +424,34 @@ function AgentRow({
                     </option>
                   )}
                 </select>
-              ) : hasControls ? (
-                <span className="ap-meta-model">{shortModel(a.model)}</span>
               ) : (
-                shortModel(a.model)
+                <span className="ap-meta-model">{shortModel(a.model)}</span>
               )}
               {effortLevels ? (
-                <>
-                  <span className="ap-meta-sep" aria-hidden="true">
-                    {" · "}
-                  </span>
-                  <EffortSelect
-                    className="ap-model ap-effort"
-                    levels={effortLevels}
-                    fallback={effortOf(models, a.model).fallback}
-                    value={a.effort ?? ""}
-                    onChange={(level) => level && onEffort(level)}
-                    label={t("agentReasoningEffortLabel", { name: a.name })}
-                  />
-                </>
+                <EffortSelect
+                  className="ap-model ap-effort"
+                  levels={effortLevels}
+                  fallback={effortOf(models, a.model).fallback}
+                  value={a.effort ?? ""}
+                  onChange={(level) => level && onEffort(level)}
+                  label={t("agentReasoningEffortLabel", { name: a.name })}
+                />
               ) : (
-                a.effort &&
-                (hasControls ? (
-                  <span className="ap-meta-effort">{` · ${a.effort}`}</span>
-                ) : (
-                  ` · ${a.effort}`
-                ))
+                a.effort && (
+                  <>
+                    {" "}
+                    <span className="ap-meta-effort">{a.effort}</span>
+                  </>
+                )
               )}
-              {a.fast && (hasControls ? <span className="ap-meta-fast">{" · ⚡"}</span> : " · ⚡")}
+              {a.fast && (
+                <>
+                  {" "}
+                  <span className="ap-meta-fast" title={t("fastModeTitle")}>
+                    ⚡
+                  </span>
+                </>
+              )}
             </span>
             {!archived && !readOnly && (
               <div className="ap-agent-actions">
@@ -492,10 +474,10 @@ function AgentRow({
           </div>
           {(archived || state !== "idle" || !connected || bg.length > 0) && (
             <div className="ap-agent-state">
-              {archived ? t("stateArchived") : localizedAgentState(a, connected, t)}
+              {archived ? t("stateArchived") : stateLabel(a, connected)}
               {bg.length > 0 &&
                 state !== "waiting" &&
-                ` · ${t("inBackgroundCount", { count: bg.length })}`}
+                `${t("listSeparator")}${t("inBackgroundCount", { count: bg.length })}`}
             </div>
           )}
           {ctx === null && <div className="ap-context">{t("contextUnknown")}</div>}

@@ -62,7 +62,7 @@ describe("a session's background work, in its card", () => {
     expect(rows).toEqual([
       ["shell", "npm run build", "1m 35s"],
       ["agent", "Profile the indexer", "5s"],
-      ["wake-up", "check the CI run", `${at} · in 12m`],
+      ["wake-up", "check the CI run", `${at} (in 12m)`],
     ]);
     // Each agent's under its own row, not under a name of its own again.
     expect(
@@ -113,7 +113,7 @@ describe("a session's background work, in its card", () => {
     const late = ws("late", [
       agent("isla", { state: "sleeping", wake: { at: NOW - 30_000, reason: "check the CI run" } }),
     ]);
-    expect(panel([late]).querySelector(".tp-wake .tp-when")?.textContent).toMatch(/ · due$/);
+    expect(panel([late]).querySelector(".tp-wake .tp-when")?.textContent).toMatch(/ \(due\)$/);
   });
 
   it("stops one task, cancels a wake-up, or stops everything of the session", () => {

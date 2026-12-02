@@ -1,6 +1,7 @@
+import { PanelActionItem } from "../src/chat/TimelineBanners";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { App } from "../src/App";
+
 import { FileOpenContext } from "../src/chat/fileRef";
 import { HistoryHint } from "../src/chat/HistoryHint";
 import { IssueRefContext, MdBlock } from "../src/chat/markdown";
@@ -11,7 +12,6 @@ import {
   MessageBoundary,
   MessageItem,
   originLabel,
-  PanelActionItem,
   SessionLinkContext,
   StepGroup,
   SubAgentItem,
@@ -21,36 +21,12 @@ import { StopControl } from "../src/composer/StopControl";
 import { formatDuration, formatRelative, formatRunTime, formatUptime } from "../src/format";
 import { resetLocaleForTests, setLocaleOverride, setServerLanguage } from "../src/i18n";
 import { chatCatalog, t } from "../src/i18n/chat";
-import type { AgentInfo, Message, StreamEvent } from "../src/state/useServer";
-import { FakeSocket } from "./fakeSocket";
-
-class ReactSocket extends FakeSocket {
-  override receive(frame: unknown) {
-    act(() => super.receive(frame));
-  }
-  override drop() {
-    act(() => super.drop());
-  }
-}
-
-const ALICE: AgentInfo = {
-  id: "a1",
-  name: "Alice",
-  model: "claude-opus-5-5",
-  avatar: "🤖",
-  color: "#888",
-  isDefault: true,
-};
-
-const BOB: AgentInfo = {
-  id: "a2",
-  name: "Bob",
-  model: "gpt-5.6",
-  avatar: "🧠",
-  color: "#4a9",
-  isDefault: false,
-};
-
+import type { Message, StreamEvent } from "../src/state/useServer";
+import { agent, project, workspace } from "./helpers/fixtures";
+import { setupProjectApp, bootProjectApp } from "./helpers/projectApp";
+import { initFrame } from "./fakeSocket";
+const ALICE = agent("a1", { name: "Alice", avatar: "🤖" }),
+  BOB = agent("a2", { name: "Bob", isDefault: false });
 beforeEach(() => {
   Element.prototype.scrollIntoView = vi.fn();
 });
@@ -149,6 +125,7 @@ describe("StopControl localization", () => {
     const onStop = vi.fn();
     const { rerender } = render(<StopControl busyAgents={[ALICE]} onStop={onStop} />);
     const single = screen.getByRole("button", { name: "停止 Alice" });
+    expect(single.textContent).toContain("停止");
     expect(single.getAttribute("title")).toBe("停止 Alice 的当前轮次");
     expect(single.getAttribute("aria-description")).toBe(
       "中断当前轮次。如果无法中断，代理进程可能会停止。",
@@ -211,19 +188,19 @@ describe("markdown.tsx localization", () => {
 describe("messages.tsx localization", () => {
   it("localizes originLabel and ScheduleWakeup chip while preserving technical tool names", () => {
     expect(originLabel({ role: "lead", workspaceId: "w1", name: "proj" })).toBe("Lead");
-    expect(originLabel({ role: "panel", workspaceId: "w1", name: "board" })).toBe("Panel · board");
-    expect(originLabel({ role: "peer", workspaceId: "w1", name: "core" })).toBe("core · lead");
+    expect(originLabel({ role: "panel", workspaceId: "w1", name: "board" })).toBe("Panel: board");
+    expect(originLabel({ role: "peer", workspaceId: "w1", name: "core" })).toBe("core (lead)");
     expect(chipLabelFor("ScheduleWakeup")).toBe("⏰ Wake-up");
     expect(chipLabelFor("Bash")).toBe("Bash");
-    expect(chipLabelFor("mcp__github__get_issue")).toBe("github · get_issue");
+    expect(chipLabelFor("mcp__github__get_issue")).toBe("github/get_issue");
 
     setServerLanguage("zh-CN");
     expect(originLabel({ role: "lead", workspaceId: "w1", name: "proj" })).toBe("主代理");
-    expect(originLabel({ role: "panel", workspaceId: "w1", name: "board" })).toBe("面板 · board");
-    expect(originLabel({ role: "peer", workspaceId: "w1", name: "core" })).toBe("core · 主代理");
+    expect(originLabel({ role: "panel", workspaceId: "w1", name: "board" })).toBe("面板：board");
+    expect(originLabel({ role: "peer", workspaceId: "w1", name: "core" })).toBe("core（主代理）");
     expect(chipLabelFor("ScheduleWakeup")).toBe("⏰ 定时唤醒");
     expect(chipLabelFor("Bash")).toBe("Bash");
-    expect(chipLabelFor("mcp__github__get_issue")).toBe("github · get_issue");
+    expect(chipLabelFor("mcp__github__get_issue")).toBe("github/get_issue");
   });
 
   it("localizes BannerItem, PanelActionItem, EventItem, SubAgentItem, StepGroup, and MessageItem", () => {
@@ -271,21 +248,22 @@ describe("messages.tsx localization", () => {
             durationMs: 420,
           }}
         />
-        <EventItem ev={{ kind: "tool_result", content: "12345678" }} />
+        <EventItem ev={{ kind: "tool_result", content: "12345678", isError: true }} />
         <EventItem
           ev={{ kind: "thinking", content: "", contentLength: 2048 }}
           onLoadDetails={vi.fn()}
         />
       </FileOpenContext.Provider>,
     );
-    expect(evBox.querySelector(".chip-thinking")!.textContent).toBe("思考了 13.7秒 · 1.2k tokens");
+    expect(evBox.querySelector(".chip-thinking")!.textContent).toBe("思考了 13.7秒（1.2k tokens）");
     expect(evBox.querySelector(".event-time")!.getAttribute("title")).toBe(
       "从调用到返回结果的耗时",
     );
     expect(evBox.querySelector(".event-time")!.textContent).toBe("420毫秒");
     expect(evBox.querySelector("code.file-ref")!.getAttribute("title")).toBe("在文件中打开图片");
-    expect(within(evBox).getByRole("button", { name: "显示 · 8 字符" })).toBeTruthy();
-    expect(evBox.querySelector(".event-placeholder")!.textContent).toBe("2.0k 字符 · 点击加载");
+    expect(evBox.querySelector(".event-tool_result .event-chip")?.textContent).toBe("结果");
+    expect(within(evBox).getByRole("button", { name: "显示（8 字符，已失败）" })).toBeTruthy();
+    expect(evBox.querySelector(".event-placeholder")!.textContent).toBe("加载详情（2.0k 字符）");
 
     const { container: subBox } = render(
       <SubagentTraceContext.Provider
@@ -337,7 +315,7 @@ describe("messages.tsx localization", () => {
     );
     fireEvent.click(subToggle);
     expect(within(subBox).getByRole("button", { name: "收起子代理：子代理" })).toBeTruthy();
-    expect(subBox.querySelector(".subagent-usage")!.textContent).toBe("4k tokens · 3 次工具调用");
+    expect(subBox.querySelector(".subagent-usage")!.textContent).toBe("4k tokens，3 次工具调用");
     expect(within(subBox).getByRole("button", { name: "收起子代理" }).textContent).toContain(
       "收起",
     );
@@ -353,7 +331,7 @@ describe("messages.tsx localization", () => {
         }}
       />,
     );
-    expect(stepBox.querySelector(".step-summary")!.textContent).toBe("1 次思考 · 1 次工具调用");
+    expect(stepBox.querySelector(".step-summary")!.textContent).toBe("1 次思考，1 次工具调用");
     fireEvent.click(within(stepBox).getByRole("button", { name: "展开步骤" }));
     expect(stepBox.querySelector(".trace-header-toggle")!.getAttribute("aria-label")).toBe(
       "收起步骤",
@@ -404,7 +382,7 @@ describe("messages.tsx localization", () => {
     );
     expect(msgBox.textContent).toContain("推理 high");
     expect(msgBox.textContent).toContain("⚡ 快速");
-    expect(msgBox.textContent).toContain("上下文 84k / 200k · 42%");
+    expect(msgBox.textContent).toContain("上下文 84k / 200k（42%）");
     expect(msgBox.querySelector(".btn-quote")!.getAttribute("title")).toBe("引用此消息");
     expect(msgBox.querySelector(".queued-badge")!.textContent).toContain("排队中");
     expect([...msgBox.querySelectorAll(".queued-cancel")].at(-1)!.getAttribute("title")).toBe(
@@ -440,62 +418,28 @@ describe("messages.tsx localization", () => {
 
 describe("App shell localization", () => {
   it("renders Chinese shell strings from server config.user.language and falls back cleanly to English", () => {
-    vi.useFakeTimers();
-    FakeSocket.instances = [];
-    vi.stubGlobal("WebSocket", ReactSocket);
-
-    const { container } = render(<App />);
-    const sock = FakeSocket.instances.at(-1)!;
-    act(() => sock.open());
-    sock.receive({
-      type: "init",
-      workspaces: [
-        {
-          id: "w1",
-          name: "alpha",
-          project: "proj",
-          hostId: "local",
-          cwd: "/repo/proj",
-          agents: [ALICE, { ...BOB, busy: true }],
-          messages: [],
-          createdAt: 1,
-          archivedAt: Date.now() - 3 * 86_400_000,
-          projectLink: { projectId: "p1", role: "worker", reports: true },
-        },
-        {
-          id: "w2",
-          name: "beta",
-          project: "proj",
-          hostId: "local",
-          cwd: "/repo/proj",
-          agents: [ALICE],
-          messages: [],
-          createdAt: 1,
-        },
-      ],
-      projects: [
-        {
-          id: "p1",
-          name: "YAAT",
-          root: "/repo/proj",
-          createdAt: 1,
-          status: "sealed",
-          sealedReason: "done",
-          objectives: [],
-        },
-      ],
-      config: {
-        user: { name: "User", avatar: "👤", language: "简体中文" },
-        archiveAfterDays: 7,
-        presets: [],
-        models: [],
-        commands: [],
-        hosts: {},
-      },
-      hosts: [],
+    setupProjectApp();
+    const archived = workspace("w1", {
+      name: "alpha",
+      agents: [ALICE, { ...BOB, busy: true }],
+      archivedAt: Date.now() - 3 * 86_400_000,
+      projectLink: { projectId: "p1", role: "worker" },
     });
-    sock.receive({ type: "workspace_messages", workspaceId: "w1", messages: [], hasMore: false });
-    sock.receive({
+    const sealed = project("p1", { name: "YAAT", status: "sealed", sealedReason: "done" });
+    const { container, history, recv } = bootProjectApp(
+      [archived, workspace("w2", { agents: [ALICE] })],
+      [sealed],
+      archived.id,
+      {
+        config: {
+          ...initFrame([]).config,
+          user: { name: "User", avatar: "👤", language: "简体中文" },
+          archiveAfterDays: 7,
+        },
+      },
+    );
+    history("w1", []);
+    recv({
       type: "ui_dialog_request",
       dialog: {
         workspaceId: "w2",
@@ -513,16 +457,16 @@ describe("App shell localization", () => {
       "还有 1 个会话等待你的回复",
     );
     expect(screen.getByRole("button", { name: "打开会话" })).toBeTruthy();
-    expect(container.querySelector(".sealed-badge")!.textContent).toBe("已封存 · 只读");
+    expect(container.querySelector(".sealed-badge")!.textContent).toBe("已封存（只读）");
     expect(container.querySelector(".sealed-banner")!.textContent).toBe(
       "此项目已封存。历史记录、目标、问题和笔记均为只读。 原因：done",
     );
     expect(container.querySelector(".archived-banner")!.textContent).toContain(
-      "已归档（3天前 · 已空闲超过 7 天）。发送消息即可恢复。",
+      "已于3天前归档，空闲已超过 7 天。发送消息即可恢复。",
     );
     expect(container.querySelector(".empty-state")!.textContent).toBe("发送消息以开始工作。");
     expect(container.querySelector("textarea")!.getAttribute("placeholder")).toBe(
-      "项目已封存 · 只读",
+      "项目已封存（只读）",
     );
     expect(screen.getByRole("button", { name: "附加图片" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "发送" })).toBeTruthy();
@@ -536,15 +480,15 @@ describe("App shell localization", () => {
       "1 other session waiting for your response",
     );
     expect(screen.getByRole("button", { name: "Open session" })).toBeTruthy();
-    expect(container.querySelector(".sealed-badge")!.textContent).toBe("Sealed · read-only");
+    expect(container.querySelector(".sealed-badge")!.textContent).toBe("Sealed (read-only)");
     expect(container.querySelector(".archived-banner")!.textContent).toContain(
-      "Archived 3d ago · idle for over 7 days. Sending a message restores it.",
+      "Archived 3d ago, idle for over 7 days. Sending a message restores it.",
     );
     expect(container.querySelector(".empty-state")!.textContent).toBe(
       "Send a message to start working.",
     );
     expect(container.querySelector("textarea")!.getAttribute("placeholder")).toBe(
-      "Project sealed · read-only",
+      "Project sealed (read-only)",
     );
   });
 });

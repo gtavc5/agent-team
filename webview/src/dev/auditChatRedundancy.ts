@@ -44,12 +44,12 @@ export function auditChatRedundancy(input: ParentNode | string): ChatRedundancyF
       toggles[0]?.getAttribute("aria-expanded") === "true"
         ? "Hide"
         : "Show";
-    const failureSuffix = row.classList.contains("event-failed") ? " · failed" : "";
+    const failureSuffix = row.classList.contains("event-failed") ? ", failed" : "";
     return (
       chips.length !== 1 ||
       text(chips[0]) !== "Result" ||
       toggles.length !== 1 ||
-      !new RegExp(`^${action} · \\d+k? chars${failureSuffix}$`).test(text(toggles[0]))
+      !new RegExp(`^${action} \\(\\d+k? chars${failureSuffix}\\)$`).test(text(toggles[0]))
     );
   });
 

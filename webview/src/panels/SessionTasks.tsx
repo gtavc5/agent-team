@@ -65,8 +65,8 @@ export function AgentTasks({
             {a.wake.reason || t("taskScheduledWakeUp")}
           </span>
           <span className="tp-when">
-            {clock(a.wake.at)} ·{" "}
-            {a.wake.at > now ? t("taskWakeIn", { time: soon(a.wake.at - now) }) : t("taskWakeDue")}
+            {clock(a.wake.at)} (
+            {a.wake.at > now ? t("taskWakeIn", { time: soon(a.wake.at - now) }) : t("taskWakeDue")})
           </span>
           {canCancelWake(a) && (
             <button

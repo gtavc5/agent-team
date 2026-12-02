@@ -164,3 +164,14 @@ export function summarizeMessage(m: Message): Message {
 export function summarizeMessages(messages: Message[]): Message[] {
   return messages.map(summarizeMessage);
 }
+
+export function summarizeHistoryPage(all: readonly Message[], before: number, limit: number) {
+  const older = before === Infinity ? all : all.filter((m) => m.timestamp < before);
+  // A timestamp-only cursor cannot say which neighbors the browser has.
+  // Send every tie after the strict page; the browser drops existing IDs.
+  const tied = before === Infinity || limit === 0 ? [] : all.filter((m) => m.timestamp === before);
+  return {
+    messages: limit === 0 ? [] : summarizeMessages([...older.slice(-limit), ...tied]),
+    hasMore: older.length > limit,
+  };
+}

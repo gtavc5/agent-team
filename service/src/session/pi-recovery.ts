@@ -82,16 +82,13 @@ export function authenticatePiRecoveryMessage(
   return { ...message, content, yaatRecovery };
 }
 
-export function projectPiRecoveryContext(messages: PiContextMessage[]) {
+export function supersededPiRecoveryTurns(messages: PiContextMessage[]) {
   const prior = new Map<string, { outageId: string; start: number; end: number }>();
   const omitted = new Set<number>();
   for (let i = 0; i < messages.length; i++) {
     const message = messages[i];
     if (message.role !== "user" || !message.yaatRecovery) continue;
     const { outageId, inputId, supersedes } = message.yaatRecovery;
-    // `context` receives copies; remove private metadata without replacing a message
-    // or array on an otherwise unchanged request (Pi preserves its cached prefix).
-    delete message.yaatRecovery;
     for (const id of supersedes) {
       const turn = prior.get(id);
       if (turn?.outageId !== outageId) continue;
@@ -108,5 +105,12 @@ export function projectPiRecoveryContext(messages: PiContextMessage[]) {
     });
     if (failedWithoutOutput) prior.set(inputId, { outageId, start: i, end });
   }
+  return omitted;
+}
+
+export function projectPiRecoveryContext(messages: PiContextMessage[]) {
+  const omitted = supersededPiRecoveryTurns(messages);
+  // `context` receives copies; strip metadata without replacing the unchanged prefix.
+  for (const message of messages) if (message.role === "user") delete message.yaatRecovery;
   if (omitted.size) return messages.filter((_, i) => !omitted.has(i));
 }

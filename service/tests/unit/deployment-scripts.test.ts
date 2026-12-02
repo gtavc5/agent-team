@@ -1,4 +1,4 @@
-import { execFile, execFileSync, spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { createServer as httpServer } from "node:http";
 import { promisify } from "node:util";
 import {
@@ -24,9 +24,13 @@ import { closeLoopback, listenOnLoopback } from "./helpers/http-test-scenarios";
 
 const scripts = resolve(__dirname, "../../../scripts");
 const unixSuite = describe.skipIf(process.platform === "win32");
+const takeCheckoutLock =
+  process.platform === "darwin"
+    ? `/usr/bin/perl -MFcntl=:flock -e 'open(my $fd, ">&=9") or die $!; flock($fd, LOCK_EX | LOCK_NB) or exit 1'`
+    : "flock -n 9";
 const shellTest = { timeout: 20_000 }; // One test can launch several independent shell commands.
 const scriptNames =
-  "runtime-paths.sh runtime-pins.awk setup-prereqs.sh start-server.sh yaat-service.sh deploy-deferred.sh deploy-lock.sh deploy-controller.mjs".split(
+  "runtime-paths.sh runtime-pins.awk setup-prereqs.sh start-server.sh yaat-service.sh deploy-deferred.sh deploy-controller.mjs deploy-controller.ts yaat-service.ts".split(
     " ",
   );
 // Only these host utilities are visible; installers and service managers stay stubbed.
@@ -87,6 +91,13 @@ beforeEach(() => {
   trace = join(scratch, "trace");
   mkdirSync(join(root, "scripts"), { recursive: true });
   for (const name of scriptNames) cpSync(join(scripts, name), join(root, "scripts", name));
+  cpSync(join(scripts, "ops"), join(root, "scripts/ops"), { recursive: true });
+  for (const name of ["layout.ts", "host-paths.ts"])
+    seedFile(
+      join(root, "service/src/storage", name),
+      read(join(scripts, "../service/src/storage", name)),
+    );
+
   cpSync(join(scripts, "../config.example.toml"), join(root, "config.example.toml"));
   for (const tool of tools) {
     const source = ["/bin", "/usr/bin"].map((dir) => join(dir, tool)).find(existsSync);
@@ -170,6 +181,12 @@ function start(args: string[] = [], extraEnv?: NodeJS.ProcessEnv, cwd?: string):
   return JSON.parse(ok("start-server", args, extraEnv, cwd));
 }
 
+function installMigrationDependencies() {
+  for (const file of ["config/pricing.ts", "usage/pricing.ts"])
+    seedFile(join(root, "service/src", file), read(join(scripts, "../service/src", file)));
+  link(join(scripts, "../node_modules"), join(root, "node_modules"));
+}
+
 const darwin = { YAAT_SERVICE_OS: "Darwin" };
 unixSuite("deployment scripts", shellTest, () => {
   it.each([0, 1])("records launchd bootstrap result %s without restarting", (exit) => {
@@ -200,20 +217,30 @@ unixSuite("deployment scripts", shellTest, () => {
     expectAbsent(base);
   });
 
-  it.skipIf(process.platform !== "darwin")("records worker failure before bootout", () => {
+  it("records fake launchd worker failure before bootout", () => {
     executable(bin, "launchctl", `printf '%s\\n' "$@" >> ${shellQuote(trace)}`);
     ok("yaat-service", deployArgs("10"), darwin);
     const { id, job } = scheduledJob();
     const plist = join(job, "controller.plist");
-    const convert = ["-convert", "json", "-o", "-", plist];
-    const text = execFileSync("/usr/bin/plutil", convert, { encoding: "utf8" });
-    const { ProgramArguments, EnvironmentVariables } = JSON.parse(text) as {
-      ProgramArguments: [string, ...string[]];
-      EnvironmentVariables: NodeJS.ProcessEnv;
-    };
-    const [cmd, ...args] = ProgramArguments;
-    mkdirSync(join(base, "pi-agent-home"));
-    expect(spawnSync(cmd, args, { env: { HOME: home, ...EnvironmentVariables } }).status).toBe(0);
+    const xml = read(plist);
+    // Read the generated plist's argv and env without invoking a real launchd.
+    const args = Array.from(
+      xml
+        .match(/<key>ProgramArguments<\/key><array>(.*?)<\/array>/)![1]
+        .matchAll(/<string>(.*?)<\/string>/g),
+      (m) => m[1],
+    );
+    const env = Object.fromEntries(
+      Array.from(
+        xml
+          .match(/<key>EnvironmentVariables<\/key><dict>(.*?)<\/dict>/)![1]
+          .matchAll(/<key>(.*?)<\/key><string>(.*?)<\/string>/g),
+        (m) => [m[1], m[2]],
+      ),
+    );
+    const [cmd, ...argv] = args;
+    mkdirSync(join(base, "pi-agent-home"), { recursive: true });
+    expect(spawnSync(cmd, argv, { env: { HOME: home, ...env } }).status).toBe(0);
     expect(traces()).toContain(`bootout\ngui/1000/com.yaat.deploy.${id}`);
     expect(traces()).not.toContain("kickstart");
     expect(read(join(job, "status.json"))).toContain("controller-failed");
@@ -268,24 +295,73 @@ unixSuite("deployment scripts", shellTest, () => {
     });
   });
 
-  it("dispatches migration before checking stale runtime pins or legacy state", () => {
+  it("runs the real typed migration before checking stale pins or legacy state", () => {
     const args = ["--base-dir", base, "--repo-dir", root];
-    mkdirSync(join(root, ".agent-team/releases"), { recursive: true });
-    seedFile(
-      join(root, "scripts/migrate-layout.mjs"),
-      "console.log(JSON.stringify(process.argv.slice(2)))",
-    );
     const override = { PATH: prependPath(dirname(nvm.node)), YAAT_NODE_BIN: "/invalid/pin" };
-    expect(
-      JSON.parse(ok("yaat-service", [...args, "migrate-layout", "--check"], override)),
-    ).toEqual([...args, "--check"]);
+    cpSync(join(scripts, "migrate-layout.ts"), join(root, "scripts/migrate-layout.ts"));
+    const migration = [...args, "migrate-layout", "--check"];
+    expectFailure(run("yaat-service", migration, override), "Run npm ci with Node.js 26+");
+    installMigrationDependencies();
+    seedFile(join(base, "config.toml"), '[auth]\nsession_secret = "keep-private"\n');
+    seedFile(join(base, ".yaat-runtime-paths"), "/invalid/node\n/invalid/npm\n/invalid/pi\n");
+    seedFile(join(base, "push-vapid.json"), "old VAPID identity");
+    const before = inventory(base, "preflight");
+    const plan = ok("yaat-service", migration, override);
+    expectContains(plan, "state/push/vapid.json", "runtime.node");
+    expect(plan).not.toContain("keep-private");
+    expect(inventory(base, "preflight")).toEqual(before);
     rmSync(nvm.node);
     executable(bin, "node", "echo v24.1.0");
     expectFailure(
       run("yaat-service", ["migrate-layout", "--check", ...args]),
       "requires Node.js >= 26",
     );
-    expectAbsent(base, trace);
+    expectAbsent(trace, join(root, ".yaat"));
+  });
+
+  it.skipIf(process.platform !== "linux")("applies the offline migration via yaat-service", () => {
+    cpSync(join(scripts, "migrate-layout.ts"), join(root, "scripts/migrate-layout.ts"));
+    installMigrationDependencies();
+    const legacy = seedFile(join(base, "push-vapid.json"), "old VAPID identity");
+    const flags = ["--base-dir", base, "--repo-dir", root];
+    expect(ok("yaat-service", ["migrate-layout", "--apply", ...flags])).toContain(
+      "state/push/vapid.json",
+    );
+    expect(read(join(base, "state/push/vapid.json"))).toBe("old VAPID identity");
+    expectAbsent(legacy, trace);
+    expect(ok("yaat-service", ["migrate-layout", "--check", ...flags])).toBe(
+      "No layout changes needed.\n",
+    );
+  });
+
+  it("keeps bootstrap install safe without either standard TOML parser", () => {
+    const config = '[auth]\npassword = "keep-private"\n[user]\nlanguage = "English"\n';
+    const cfg = seedFile(configAt(), config);
+    const args = ["install", "--no-build", "--no-start"];
+    const output = ok("yaat-service", args, { YAAT_DISABLE_TOMLLIB: "1" });
+    expectContains(
+      output,
+      "binding to 127.0.0.1",
+      "Cannot verify [server].restart_command",
+      "Cannot verify [user].language",
+    );
+    expect(output).not.toMatch(/keep-private|language is not set/);
+    expect(read(cfg).startsWith(config)).toBe(true);
+    expect(parse(read(cfg)).auth).toEqual({ password: "keep-private" });
+    expect(read(join(scratch, "units/agent-team-server.service"))).toContain(
+      "AGENT_TEAM_HOST=127.0.0.1",
+    );
+  });
+
+  it("reports missing language and authentication when a standard parser confirms both", () => {
+    link(join(scripts, "../node_modules"), join(root, "node_modules"));
+    seedFile(configAt(), "[server]\n");
+    const args = ["install", "--dry-run", "--no-build", "--no-start"];
+    expectContains(ok("yaat-service", args), "No [auth] section", "[user].language is not set");
+    seedFile(configAt(), '[user]\nlanguage = "English"\n');
+    expect(ok("yaat-service", args)).not.toMatch(
+      /language is not set|Cannot verify \[user\]\.language/,
+    );
   });
 
   it("gates mutating service commands on migration, but allows status and stop", () => {
@@ -301,6 +377,54 @@ unixSuite("deployment scripts", shellTest, () => {
     ok("yaat-service", ["status"]);
     ok("yaat-service", ["stop"]);
     expect(traces()).toContain("stop");
+  });
+
+  it("keeps the service launcher bounded and accepts pinned-only Node", () => {
+    expect(read(join(scripts, "yaat-service.sh")).trimEnd().split("\n").length).toBeLessThanOrEqual(
+      150,
+    );
+    const selected = runtime(join(root, "pinned"), "v26.13.1", "pinned");
+    seedFile(
+      configAt(),
+      `[runtime]\n${Object.entries(selected)
+        .map(([name, value]) => `${name} = ${JSON.stringify(value)}`)
+        .join("\n")}\n`,
+    );
+    rmSync(nvm.node);
+    ok("yaat-service", ["install-deps"]);
+    expect(traceLines()).toEqual([
+      "pinned-npm",
+      ...installFlags.split(" "),
+      root,
+      selected.node,
+      selected.pi,
+    ]);
+  });
+
+  it.each(["Linux", "Darwin"])("allows only bounded %s recovery with no Node", (os) => {
+    mkdirSync(join(base, "pi-agent-home"), { recursive: true });
+    rmSync(nvm.node);
+    executable(bin, "node", "echo v24.1.0");
+    executable(bin, "systemctl", traceArgs);
+    executable(bin, "launchctl", traceArgs);
+    const overrides = { YAAT_SERVICE_OS: os };
+    const label = os === "Linux" ? "custom.service" : "custom.plist";
+    ok("yaat-service", ["--label", label, "status", "--base-dir", base], overrides);
+    ok("yaat-service", ["stop", "--label", label], overrides);
+    expect(traceLines()).toEqual(
+      os === "Linux"
+        ? ["--user", "status", label, "--user", "stop", label]
+        : ["print", "gui/1000/custom", "print", "gui/1000/custom", "bootout", "gui/1000/custom"],
+    );
+    const before = traces();
+    expect(ok("yaat-service", ["stop", "--dry-run"], overrides)).toContain("[dry-run]");
+    expectFailure(
+      run("yaat-service", ["stop", "--label", "../unsafe"], overrides),
+      "invalid --label",
+    );
+    expectFailure(run("yaat-service", ["deploy", "--offline"], overrides), "Node.js >= 26");
+    expect(traces()).toBe(before);
+    expectAbsent(join(root, ".yaat"));
   });
 
   it.each(["symlinked foreground", "separate installed"])(
@@ -433,9 +557,10 @@ printf '%s/%s\\n' ${shellQuote(target)} "$2"`,
     const release = (name: string) => join(releasesDir(), name);
     link("gen-keep", release("current"));
     chmodSync(releasesDir(), 0o700);
+
     const locked = (args: string[]) =>
       bash(
-        'REPO_DIR=$PWD; source scripts/deploy-lock.sh; deploy_lock || exit 9; "$@"; result=$?; exit "$result"',
+        `chmod 700 .yaat; exec 9>>.yaat/deploy.lock; ${takeCheckoutLock} || exit 9; "$@"; result=$?; exit "$result"`,
         args,
       );
     expectFailure(
@@ -445,6 +570,12 @@ printf '%s/%s\\n' ${shellQuote(target)} "$2"`,
     expectAbsent(release("jobs"));
     const controller = join(root, "scripts/deploy-controller.mjs");
     expect(runNode([controller, "prepare", root, "two"]).status).toBe(0);
+    for (const args of [
+      ["offline", root, "direct"],
+      ["gc", root],
+    ])
+      expectFailure(locked([nvm.node, controller, ...args]), "Another deploy holds");
+    expectAbsent(release("jobs/direct"));
     const worker = ["scripts/deploy-deferred.sh", "--when-idle", "--timeout", "1", "--job", "two"];
     expect(locked(worker).status).toBe(1);
     expect(JSON.parse(read(release("jobs/two/status.json")))).toMatchObject({
@@ -535,8 +666,11 @@ case "$*" in
 esac`,
     );
     const hits: string[] = [];
+    const locksDuringVerification: Array<number | null> = [];
+    const tryCheckoutLock = () => bash(`exec 9>>.yaat/deploy.lock; ${takeCheckoutLock}`).status;
     const http = httpServer((req, res) => {
       hits.push(req.url!);
+      locksDuringVerification.push(tryCheckoutLock());
       res.end(req.url === "/manifest.webmanifest" ? manifest : "icon");
     });
     const port = await listenOnLoopback(http);
@@ -588,6 +722,8 @@ esac`,
     expect(readlinkSync(join(releasesDir(), "previous"))).toBe("gen-old");
     expect(calls).toEqual(["status", "status"]);
     expect(hits).toEqual(["/manifest.webmanifest", "/icons/test.png"]);
+    expect(locksDuringVerification).toEqual([1, 1]);
+    expect(tryCheckoutLock()).toBe(0);
     expectAbsent(join(releasesDir(), "transaction.json"));
   });
 

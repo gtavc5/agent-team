@@ -1,4 +1,8 @@
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { workspace, systemStatusFixture } from "./helpers/fixtures";
+import { sidebarProps } from "./helpers/sidebar";
+import { cliceProject, cliceSessions } from "./helpers/projectApp";
+import { MobileMenuButton } from "../src/sidebar/MobileMenuButton";
+import { cleanup, act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { resetLocaleForTests, setLocaleOverride, setServerLanguage } from "../src/i18n";
 import { tWorkspace, workspaceMessages } from "../src/i18n/workspace";
@@ -10,7 +14,6 @@ import type {
   AgentInfo,
   CodexAuthState,
   ModelOption,
-  Project,
   UiDialogRequest,
   Workspace,
 } from "../src/state/useServer";
@@ -31,6 +34,7 @@ import { UiDialogModal } from "../src/workspace/UiDialogModal";
 const NOW = 1_800_000_000_000;
 
 afterEach(() => {
+  cleanup();
   resetLocaleForTests();
   vi.unstubAllGlobals();
   vi.useRealTimers();
@@ -52,104 +56,48 @@ describe("workspace i18n catalog", () => {
 });
 
 describe("Sidebar and groups localization", () => {
-  const project: Project = {
-    id: "p1",
-    name: "clice",
-    root: "/repo/clice",
-    leadWorkspaceId: "lead",
-    createdAt: NOW - 10_000,
-    objectives: [],
-  };
-
-  const lead: Workspace = {
-    id: "lead",
-    name: "clice · lead",
-    project: "clice",
-    hostId: "local",
-    cwd: "/repo/clice",
-    git: { branch: "feat/i18n", dirty: 2, ahead: 1, behind: 0 },
-    pr: null,
-    agents: [],
-    messages: [],
-    createdAt: NOW - 5000,
-    lastMessageAt: NOW - 4000,
-    projectLink: { projectId: "p1", role: "lead" },
-  };
-
-  const worker: Workspace = {
-    id: "w1",
+  const project = cliceProject(NOW);
+  const base = cliceSessions(NOW);
+  const lead = { ...base.lead, git: { branch: "feat/i18n", dirty: 2, ahead: 1, behind: 0 } };
+  const worker = {
+    ...base.worker,
     name: "worker-one",
-    project: "clice",
-    hostId: "local",
-    cwd: "/wt/clice-w1",
-    git: null,
-    pr: null,
-    agents: [],
-    messages: [],
-    createdAt: NOW - 4000,
-    lastMessageAt: NOW - 3000,
     awaitsUser: true,
-    projectLink: { projectId: "p1", role: "worker", isolated: true },
+    projectLink: { ...base.worker.projectLink!, isolated: true },
   };
-
-  const archivedWorker: Workspace = {
-    ...worker,
-    id: "w-arch",
-    name: "old-worker",
-    archivedAt: NOW - 1000,
-  };
-
-  const looseArchived: Workspace = {
-    id: "loose-arch",
+  const looseArchived = workspace("loose-arch", {
     name: "loose-old",
-    project: "other",
-    hostId: "local",
     cwd: "",
-    git: null,
-    pr: null,
-    agents: [],
-    messages: [],
-    createdAt: NOW - 9000,
-    lastMessageAt: NOW - 8000,
     archivedAt: NOW - 500,
-  };
-
-  const baseProps = (over: Partial<SidebarProps> = {}): SidebarProps => ({
-    workspaces: [lead, worker, archivedWorker, looseArchived],
-    projects: [project],
-    activeWsId: "lead",
-    connected: false,
-    groupOverrides: {},
-    searchQuery: "",
-    searchHits: null,
-    systemStatus: {
-      osName: "Linux",
-      osArch: "x64",
-      cpuModel: "CPU",
-      cpuCores: 8,
-      cpuUsage: 24,
-      memTotal: 1024 * 1024 * 1024 * 16,
-      memUsed: 1024 * 1024 * 1024 * 4,
-      uptime: 3600,
-      hostname: "dev",
-    },
-    now: NOW,
-    onSelect: vi.fn(),
-    onDelete: vi.fn(),
-    onDeleteProject: vi.fn(),
-    onToggleGroup: vi.fn(),
-    onSearchChange: vi.fn(),
-    onJump: vi.fn(),
-    onCreate: vi.fn(),
-    onCreateProject: vi.fn(),
-    onCreateIn: vi.fn(),
-    onReplayDemo: vi.fn(),
-    onDebugSnapshot: vi.fn(),
-    onPurgeArchived: vi.fn(),
-    onArchiveProject: vi.fn(),
-    onRestoreProject: vi.fn(),
-    onRenameProject: vi.fn(),
-    ...over,
+  });
+  const archivedWorker = { ...worker, id: "w-arch", name: "old-worker", archivedAt: NOW - 1000 };
+  const baseProps = (over: Partial<SidebarProps> = {}) =>
+    sidebarProps({
+      workspaces: [lead, worker, archivedWorker, looseArchived],
+      projects: [project],
+      activeWsId: "lead",
+      connected: false,
+      systemStatus: systemStatusFixture,
+      now: NOW,
+      onCreateProject: vi.fn(),
+      onDeleteProject: vi.fn(),
+      onArchiveProject: vi.fn(),
+      onRestoreProject: vi.fn(),
+      onRenameProject: vi.fn(),
+      ...over,
+    });
+  it("announces failures alongside pending replies in the mobile menu", () => {
+    setServerLanguage("zh-CN");
+    const menu = (yourTurn: number) => (
+      <MobileMenuButton
+        onClick={() => {}}
+        attention={{ count: 1 + yourTurn, failed: 1, yourTurn, unread: 0 }}
+      />
+    );
+    const { rerender } = render(menu(0));
+    expect(screen.getByRole("button", { name: /1 个失败/ })).toBeTruthy();
+    rerender(menu(1));
+    expect(screen.getByRole("button", { name: /1 个等待你回复，1 个失败/ })).toBeTruthy();
   });
 
   it("localizes groups fallback label and sidebar controls in zh-CN, falling back cleanly to en", () => {
@@ -170,11 +118,11 @@ describe("Sidebar and groups localization", () => {
     expect(screen.getByLabelText("折叠 clice")).toBeTruthy();
     expect(screen.getByTitle("在 clice 中新建会话")).toBeTruthy();
     expect(screen.getByTitle("归档 clice 及其会话")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "归档" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "归档 clice 及其会话" })).toBeTruthy();
     expect(screen.getByTitle("2 个已更改文件，领先 1 个提交")).toBeTruthy();
     expect(screen.getByText("隔离")).toBeTruthy();
     expect(screen.getByText("轮到你")).toBeTruthy();
-    expect(screen.getByTitle("1 个等待你回复")).toBeTruthy();
+    expect(screen.queryByTitle("1 个等待你回复")).toBeNull();
     expect(container.querySelector(".system-resources")!.getAttribute("aria-hidden")).toBe("true");
     fireEvent.click(screen.getByRole("button", { name: "调试工具（服务诊断：离线）" }));
     expect(screen.getByText("CPU")).toBeTruthy();
@@ -201,13 +149,14 @@ describe("Sidebar and groups localization", () => {
     fireEvent.click(deleteDialog.getByRole("button", { name: "取消" }));
 
     // Search states
-    rerender(<Sidebar {...baseProps({ searchQuery: "x", searchHits: null })} />);
+    fireEvent.change(screen.getByPlaceholderText("搜索消息…"), { target: { value: "x" } });
     expect(screen.getByText("搜索中…")).toBeTruthy();
-    rerender(<Sidebar {...baseProps({ searchQuery: "x", searchHits: [] })} />);
+    rerender(<Sidebar {...baseProps({ searchResults: { query: "x", hits: [] } })} />);
     expect(screen.getByText("无结果")).toBeTruthy();
 
     // Empty workspaces
-    rerender(<Sidebar {...baseProps({ workspaces: [], projects: [], searchQuery: "" })} />);
+    fireEvent.change(screen.getByPlaceholderText("搜索消息…"), { target: { value: "" } });
+    rerender(<Sidebar {...baseProps({ workspaces: [], projects: [] })} />);
     expect(screen.getByText("暂无工作区")).toBeTruthy();
 
     // Switch reactively back to English
@@ -243,7 +192,7 @@ describe("QuotaPanel and quota helper localization", () => {
           windows: [],
         },
       ]),
-    ).toEqual(["Codex · 原生", "Codex · Pi"]);
+    ).toEqual(["Codex（原生）", "Codex (Pi)"]);
 
     expect(shortWindowLabel("weekly")).toBe("周");
     expect(shortWindowLabel("daily")).toBe("日");
@@ -295,7 +244,7 @@ describe("QuotaPanel and quota helper localization", () => {
     expect(screen.getByText("配额使用")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "刷新" })).toBeNull();
 
-    const agyRow = screen.getByRole("button", { name: /Agy · Gemini/ });
+    const agyRow = screen.getByRole("button", { name: /Agy: Gemini/ });
     expect(agyRow.textContent).not.toContain("已过期");
     expect(agyRow.textContent).toContain("周 34%");
     fireEvent.click(agyRow);
@@ -303,14 +252,14 @@ describe("QuotaPanel and quota helper localization", () => {
     expect(screen.getByText(/每周:/)).toBeTruthy();
     expect(screen.getByText("已用 34%")).toBeTruthy();
     expect(screen.getByText(/重置于 /)).toBeTruthy();
-    expect(screen.getByText(/已过期 · 更新于 16分钟前/)).toBeTruthy();
+    expect(screen.getByText(/已过期，更新于16分钟前/)).toBeTruthy();
 
     const codexRow = screen.getByRole("button", { name: /Codex/ });
     fireEvent.click(codexRow);
-    expect(screen.getByText("不可用 · 用量不可用")).toBeTruthy();
+    expect(screen.getByText("不可用: 用量不可用")).toBeTruthy();
     expect(screen.getAllByText("尚未获取").length).toBeGreaterThanOrEqual(1);
 
-    const setupRow = screen.getByRole("button", { name: /acp-2 · Setup/ });
+    const setupRow = screen.getByRole("button", { name: /acp-2: Setup/ });
     expect(setupRow.textContent).toContain("等待配置");
     fireEvent.click(setupRow);
     expect(screen.getByText(/等待显式完成 ACP 配置/)).toBeTruthy();
@@ -425,6 +374,37 @@ describe("Workspace dialogs localization", () => {
 });
 
 describe("Workspace controls localization", () => {
+  it("switches the blocking question controls without changing the pending answer", () => {
+    setServerLanguage("zh-CN");
+    const dialog: UiDialogRequest = {
+      method: "questions",
+      requestId: "localized-form",
+      workspaceId: "workspace",
+      agentId: "agent",
+      processGeneration: 1,
+      title: "Questions",
+      createdAt: NOW,
+      timeoutMs: 60_000,
+      expiresAt: Date.now() + 60_000,
+      questions: [{ id: "color", question: "Color?", options: [{ label: "Blue" }], isOther: true }],
+    };
+    const respond = vi.fn(() => true);
+    const stop = vi.fn();
+    render(<UiDialogModal dialog={dialog} onRespond={respond} onStop={stop} />);
+    expect(screen.getByRole("dialog", { name: "待答问题" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("radio", { name: "其他" }));
+    fireEvent.change(screen.getByLabelText("其他回答"), { target: { value: "Green" } });
+    fireEvent.click(screen.getByRole("button", { name: "停止本轮" }));
+    expect(stop).toHaveBeenCalledOnce();
+    expect(screen.getByRole("button", { name: "提交" })).toBeTruthy();
+    act(() => setLocaleOverride("en"));
+    expect(screen.getByLabelText<HTMLInputElement>("Other response").value).toBe("Green");
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    expect(respond).toHaveBeenCalledWith(dialog, {
+      answers: [{ id: "color", selected: [], other: "Green" }],
+    });
+  });
+
   it("localizes ExtensionUi, GitBar, ReportSwitch, RoleTag, and UiDialogModal in zh-CN", () => {
     setServerLanguage("zh-CN");
 
@@ -488,9 +468,7 @@ describe("Workspace controls localization", () => {
         }}
       />,
     );
-    expect(
-      gitBar.getByTitle("2 个已更改文件 · 领先上游 1 个提交 · 落后上游 3 个提交"),
-    ).toBeTruthy();
+    expect(gitBar.getByTitle("2 个已更改文件，领先上游 1 个提交，落后上游 3 个提交")).toBeTruthy();
     const prLink = gitBar.getByRole("link", { name: /#42/ });
     expect(prLink.className).toContain("pr-open");
     expect(prLink.getAttribute("title")).toBe("Add zh-CN（开启，检查通过）");

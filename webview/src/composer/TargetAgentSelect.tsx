@@ -1,28 +1,9 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
-import { createTranslator } from "../i18n/core";
+import { useT } from "../i18n/chat";
 import type { AgentInfo } from "../state/useServer";
 import { AgentAvatar } from "../workspace/avatar";
 import { shortModel } from "../workspace/models";
 import { getDefaultAgent } from "./targetRouting";
-
-const catalog = {
-  sendTarget: {
-    en: "Send target: {name} (click to switch)",
-    "zh-CN": "发送目标：{name}（点击切换）",
-  },
-  mentionOverride: {
-    en: "Sending to @{name} via mention (click to change locked target)",
-    "zh-CN": "本次将通过 @ 提及发送给 {name}（点击更改锁定目标）",
-  },
-  sendTo: { en: "Send messages to", "zh-CN": "发送消息给" },
-  defaultBadge: { en: "default", "zh-CN": "默认" },
-  overrideHint: {
-    en: "@{name} in input overrides this message",
-    "zh-CN": "输入框中的 @{name} 将临时覆盖本条消息",
-  },
-} as const;
-
-const { useT } = createTranslator(catalog);
 
 export interface TargetAgentSelectProps {
   agents: AgentInfo[];
@@ -127,9 +108,9 @@ export function TargetAgentSelect(props: TargetAgentSelectProps) {
           ref={panelRef}
           className="target-select-popover"
           role="listbox"
-          aria-label={tr("sendTo")}
+          aria-label={tr("sendTargetOptions")}
         >
-          <div className="target-select-header">{tr("sendTo")}</div>
+          <div className="target-select-header">{tr("sendTargetOptions")}</div>
           {isMentionOverride && (
             <div className="target-select-note">
               {tr("overrideHint", { name: effectiveAgent.name })}

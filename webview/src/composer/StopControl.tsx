@@ -25,7 +25,7 @@ export function StopControl({
       >
         <Icon name="stop" />
         <span className="stop-label" aria-hidden="true">
-          Stop
+          {tr("stopButton")}
         </span>
       </button>
     );
@@ -100,6 +100,7 @@ function StopPopover({
         if (event.pointerType !== "mouse") return;
         clearTimeout(timer.current);
         if (mode === "hover") {
+          // Delay close across the trigger-to-menu gap and keep open if keyboard focus moved inside.
           timer.current = setTimeout(() => {
             if (!panel.current?.contains(document.activeElement)) setMode(null);
           }, 180);

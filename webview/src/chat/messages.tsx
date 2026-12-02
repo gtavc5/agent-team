@@ -3,7 +3,6 @@ import {
   useCallback,
   useMemo,
   memo,
-  Component,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -21,8 +20,8 @@ import {
 } from "./events";
 import { SubagentTraceContext, useTracePage } from "./subagentTrace";
 import { traceBytes, type TraceRow, type TraceWindow } from "../../../shared/subagent-trace";
-import { MAX_PEER_RELAY_HOPS } from "../../../shared/room-targets";
 import { isOutstandingSubagentStatus, type SubagentStatus } from "../../../shared/subagent-status";
+import { ChatFoldBody, useChatFold } from "./useChatFold";
 import { toolNameOf, toolSummary } from "../state/stream";
 import { copySelectionAsMarkdown } from "./clipboard";
 import { CodeBlock, CopyButton, FileRefCode, MdBlock, StreamingMdBlock } from "./markdown";
@@ -34,7 +33,7 @@ import {
   useTranscriptChoice,
 } from "./transcriptChoices";
 import { DEFAULT_USER } from "../state/useServer";
-import { AgentAvatar, Avatar, isImageAvatar } from "../workspace/avatar";
+import { Avatar, isImageAvatar } from "../workspace/avatar";
 import {
   formatTokens,
   formatDuration,
@@ -44,7 +43,12 @@ import {
 } from "../format";
 import { shortModel } from "../workspace/models";
 import { t, useT, type ChatKey } from "../i18n/chat";
-import { agentNameColor } from "../workspace/agents";
+import { BannerItem, PanelActionItem, SessionLinkContext } from "./TimelineBanners";
+import { PendingDeliveryStatus, QueuedBadge } from "./QueuedDelivery";
+import { AgentHeading, MessageStatus, ReplyAvatar } from "./AgentMessageHeader";
+
+export { BannerItem, SessionLinkContext } from "./TimelineBanners";
+export { MessageBoundary } from "./MessageBoundary";
 
 export function workerReportPrefix(content: string): string | undefined {
   return /^(Finished|Progress):(?=\r?\n|$)/.exec(content)?.[0];
@@ -95,213 +99,9 @@ export function originLabel(from: MessageOrigin): string {
   return from.role === "peer" ? t("originPeer", { name: from.name }) : from.name;
 }
 
-// Banners that carry a whole prompt (a wake-up's text, a scheduled
-// wake-up's instructions, a skill's body) start folded to their first line.
-const FOLDING_LEVELS = new Set(["wakeup", "schedule", "skill"]);
-const FOLD_OVER_CHARS = 160;
-const BANNER_LABEL_KEY: Record<string, ChatKey> = {
-  wakeup: "wokeUp",
-  schedule: "scheduled",
-  skill: "skill",
-  error: "error",
-};
-
-export function bannerFirstLine(content: string): string {
-  const line = (content ?? "").split("\n").find((l) => l.trim()) ?? "";
-  const plain = line.replace(/[*_`#>]/g, "").trim();
-  return plain.length > FOLD_OVER_CHARS ? plain.slice(0, FOLD_OVER_CHARS - 1) + "…" : plain;
-}
-
-export function bannerFolds(level: string, content: string): boolean {
-  if (!FOLDING_LEVELS.has(level)) return false;
-  const text = content ?? "";
-  return text.trim().includes("\n") || text.length > FOLD_OVER_CHARS;
-}
-
-// Inline status line: compaction, CLI notices, API retries. Rendered as a
-// sibling of the step box so it is visible without expanding anything.
-export const BannerItem = memo(function BannerItem({
-  ev,
-  onLoadDetails,
-}: {
-  ev: StreamEvent;
-  // Summary pages cap banner bodies; opening one fetches the full message.
-  onLoadDetails?: () => void;
-}) {
-  const tr = useT();
-  const [open, setOpen] = useTranscriptChoice<boolean>("banner", false);
-  const level =
-    ev.kind === "compact"
-      ? "compact"
-      : ev.kind === "retry"
-        ? "retry"
-        : ev.kind === "error"
-          ? "error"
-          : (ev.level ?? "notice");
-  const truncated = (ev.contentLength ?? 0) > (ev.content ?? "").length;
-  const icon =
-    ev.kind === "compact"
-      ? "⇢"
-      : ev.kind === "retry"
-        ? "↻"
-        : level === "wakeup" || level === "schedule"
-          ? "⏰"
-          : level === "skill"
-            ? "✦"
-            : level === "warning" || level === "error"
-              ? "!"
-              : "i";
-  const folds = bannerFolds(level, ev.content);
-  const labelKey = BANNER_LABEL_KEY[level];
-  const label = labelKey ? tr(labelKey) : undefined;
-  return (
-    <div
-      className={`banner banner-${level}${folds && !open ? " banner-folded" : ""}`}
-      data-kind={ev.kind}
-    >
-      <span className="banner-icon">{icon}</span>
-      <div className="banner-text">
-        {label && <span className="banner-label">{label}</span>}
-        {folds && !open ? (
-          <span className="banner-first-line">{bannerFirstLine(ev.content)}</span>
-        ) : ev.kind === "notice" || ev.kind === "error" ? (
-          <MdBlock>{ev.content}</MdBlock>
-        ) : (
-          ev.content
-        )}
-      </div>
-      {(folds || truncated) && (
-        <button
-          className="btn-inline banner-toggle"
-          onClick={() => {
-            if (truncated) onLoadDetails?.();
-            setOpen((v) => !v);
-          }}
-        >
-          {open ? tr("less") : tr("more")}
-        </button>
-      )}
-    </div>
-  );
-});
-
-// Sessions and projects named in the chat (a panel action's target): their
-// names as they are now, and a session opened on a click.
-export interface SessionLinks {
-  open?: (workspaceId: string) => void;
-  nameOf?: (id: string) => string | undefined;
-}
-export const SessionLinkContext = createContext<SessionLinks>({});
-
 // The message's turn is still running: a call left without a result by a
 // stopped one (a restart) is not counted up for ever.
 const TurnRunningContext = createContext(false);
-
-const ACTION_LABEL_KEY: Record<string, ChatKey> = {
-  start_session: "newSession",
-  message_session: "message",
-  message_project: "messageProject",
-  stop_session: "stopped",
-  archive_session: "archivedLabel",
-  report_progress: "progressLead",
-  finish_task: "taskFinished",
-};
-
-// A panel call as the panel renders it (claude.ts formatPanelTool): the
-// line after the tool's name (a title, an id), then the quoted text (a
-// task, a message, a report).
-function actionParts(content: string): { head: string; quote: string } {
-  const lines = (content ?? "").split("\n");
-  const head = lines[0]
-    .replace(/^\*\*[^*]+\*\*\s*/, "")
-    .replace(/`([^`]*)`/g, "$1")
-    .trim();
-  const quote = lines
-    .filter((l) => l.startsWith(">"))
-    .map((l) => l.replace(/^> ?/, ""))
-    .join("\n");
-  return { head, quote };
-}
-
-// A panel call that changed something elsewhere, as a line of its own:
-// what was done, to whom (the session opens on a click), the first line of
-// what was sent, and whether it failed.
-export const PanelActionItem = memo(function PanelActionItem({
-  ev,
-  action,
-  onLoadDetails,
-}: {
-  ev: StreamEvent;
-  action: string;
-  onLoadDetails?: () => void;
-}) {
-  const tr = useT();
-  const [open, setOpen] = useTranscriptChoice<boolean>("action", false);
-  const links = useContext(SessionLinkContext);
-  const { head, quote } = actionParts(ev.content);
-  const failed = !!ev.toolResultIsError;
-  const result = ev.toolResult ?? "";
-  const pending = ev.toolResult == null && ev.resultLength == null;
-  // A summary page cut the text or the answer: expanding fetches them.
-  const partial =
-    (ev.resultLength ?? 0) > result.length || (ev.bodyLength ?? 0) > (ev.content ?? "").length;
-  const session = /\b(ws-[\w-]+)/.exec(failed ? head : `${head} ${result}`)?.[1];
-  const project = /\b(proj-[\w-]+)/.exec(head)?.[1];
-  // The name as it is now; else as the answer quotes it ('Sent to
-  // "modules".'); else a new session's title ("title in folder").
-  const cut = head.lastIndexOf(" in ");
-  const target =
-    links.nameOf?.(session ?? project ?? "") ??
-    ((!failed && /"([^"]+)"/.exec(result)?.[1]) ||
-      (action === "start_session" && cut > 0 ? head.slice(0, cut) : head));
-  const preview = bannerFirstLine(quote);
-  const actionKey = ACTION_LABEL_KEY[action];
-  return (
-    <div
-      className={`banner banner-action${open ? "" : " banner-folded"}${failed ? " banner-failed" : ""}${pending ? " banner-pending" : ""}`}
-      data-action={action}
-    >
-      <span className="banner-icon">{failed ? "!" : "◆"}</span>
-      <div className="banner-text">
-        <span className="banner-label">{actionKey ? tr(actionKey) : action}</span>
-        {target &&
-          (session && links.open ? (
-            <button
-              className="action-target"
-              title={tr("openThatSession")}
-              onClick={() => links.open!(session)}
-            >
-              {target}
-            </button>
-          ) : (
-            <span className="action-target">{target}</span>
-          ))}
-        {failed ? (
-          <span className="action-error">{bannerFirstLine(result)}</span>
-        ) : (
-          !open && preview && <span className="banner-first-line">{preview}</span>
-        )}
-        {open && (
-          <>
-            {quote && <MdBlock>{quote}</MdBlock>}
-            {result && <div className="action-result">{result}</div>}
-          </>
-        )}
-      </div>
-      {(quote || result || partial) && (
-        <button
-          className="btn-inline banner-toggle"
-          onClick={() => {
-            if (partial) onLoadDetails?.();
-            setOpen((v) => !v);
-          }}
-        >
-          {open ? tr("less") : tr("more")}
-        </button>
-      )}
-    </div>
-  );
-});
 
 // Tools that schedule the session's own future (ScheduleWakeup, cron) get a
 // distinct chip so a "sleeping until X" step reads differently from work.
@@ -318,71 +118,8 @@ function chipClassFor(toolName: string | null, kind: string): string {
 export function chipLabelFor(toolName: string): string {
   if (toolName === "ScheduleWakeup") return t("wakeupChip");
   const mcp = toolName.match(/^mcp__(.+?)__(.+)$/);
-  if (mcp) return mcp[1] === "panel" ? mcp[2] : `${mcp[1]} · ${mcp[2]}`;
+  if (mcp) return mcp[1] === "panel" ? mcp[2] : `${mcp[1]}/${mcp[2]}`;
   return toolName;
-}
-
-// Effort, fast mode and context occupancy line under an agent message
-// header. Thinking time and tokens show on the blocks in the steps.
-export function MessageStatus({
-  msg: { effort, fast, context: ctx, discussion },
-}: {
-  msg: Pick<Message, "effort" | "fast" | "context" | "discussion">;
-}) {
-  const tr = useT();
-  if (!effort && !fast && ctx === undefined && !discussion) return null;
-  const pct =
-    ctx && ctx.window > 0 ? Math.min(100, Math.round((ctx.tokens / ctx.window) * 100)) : null;
-  const tone = pct == null ? "" : pct >= 90 ? " ctx-high" : pct >= 70 ? " ctx-warn" : "";
-  return (
-    <div className="message-status">
-      {discussion && (
-        <span className="status-chip">
-          {discussion.kind === "review"
-            ? tr("crossReviewLabel", { round: discussion.round, rounds: discussion.rounds })
-            : discussion.kind === "synthesis"
-              ? tr("finalSynthesis")
-              : tr("peerRelay", {
-                  name: discussion.from,
-                  hop: discussion.hop,
-                  max: MAX_PEER_RELAY_HOPS,
-                })}
-        </span>
-      )}
-      {discussion?.kind === "relay" && discussion.limitReached && (
-        <span className="status-chip">{tr("peerRelayLimit")}</span>
-      )}
-      {effort && (
-        <span className="status-chip" title={tr("reasoningEffort")}>
-          {tr("effortChip", { effort })}
-        </span>
-      )}
-      {fast && (
-        <span className="status-chip fast-chip" title={tr("fastMode")}>
-          {tr("fastChip")}
-        </span>
-      )}
-      {ctx === null && <span className="status-chip ctx-chip">{tr("contextUnknown")}</span>}
-      {ctx && pct != null && (
-        <span
-          className={`status-chip ctx-chip${tone}`}
-          title={tr(ctx.estimated ? "contextEstimate" : "context", {
-            tokens: ctx.tokens.toLocaleString(),
-            window: ctx.window.toLocaleString(),
-          })}
-        >
-          <span className="ctx-bar">
-            <span className="ctx-bar-fill" style={{ width: `${pct}%` }} />
-          </span>
-          {tr("contextChip", {
-            tokens: `${formatTokens(ctx.tokens)}`,
-            window: formatTokens(ctx.window),
-            pct,
-          })}
-        </span>
-      )}
-    </div>
-  );
 }
 
 function thinkingLabel(ev: StreamEvent, tr: ReturnType<typeof useT>): string {
@@ -559,7 +296,9 @@ export const EventItem = memo(function EventItem({
     ? chipLabelFor(toolName)
     : isThinking
       ? thinkingLabel(ev, tr)
-      : (KIND_LABEL_KEY[ev.kind] ?? ev.kind);
+      : KIND_LABEL_KEY[ev.kind]
+        ? tr(KIND_LABEL_KEY[ev.kind])
+        : ev.kind;
   const chipClass = chipClassFor(toolName, ev.kind);
   const [firstLine, nextLine] = isToolUse && !summary ? ev.content.split("\n", 2) : [];
   const duplicateHeading =
@@ -650,16 +389,12 @@ export const EventItem = memo(function EventItem({
               {...telemetryTarget("trace.tool_toggle")}
               onClick={toggleResult}
             >
-              {isResult
-                ? resultOpen
-                  ? tr("hide")
-                  : tr("show")
-                : resultOpen
-                  ? tr("hideResult")
-                  : tr("result")}{" "}
-              {"· "}
-              {resultLabel(resultLen, tr)}
-              {failed ? ` · ${tr("subagentStatusFailed")}` : ""}
+              {tr(failed ? "toggleFailedResult" : "toggleResult", {
+                action: tr(
+                  isResult ? (resultOpen ? "hide" : "show") : resultOpen ? "hideResult" : "result",
+                ),
+                size: resultLabel(resultLen, tr),
+              })}
             </button>
           )}
         </div>
@@ -742,14 +477,13 @@ export const EventItem = memo(function EventItem({
 });
 
 function useBottomCollapse(open: boolean, close: () => void) {
-  const header = useRef<HTMLDivElement>(null);
   const toggle = useRef<HTMLButtonElement>(null);
   const pending = useRef<{ scroller: HTMLElement | null; clipped: boolean } | null>(null);
   const topOfViewport = (scroller: HTMLElement | null) =>
     scroller ? scroller.getBoundingClientRect().top + scroller.clientTop : 0;
 
   useLayoutEffect(() => {
-    const el = header.current ?? toggle.current;
+    const el = toggle.current;
     if (open || !pending.current || !el) return;
     const { scroller, clipped } = pending.current;
     pending.current = null;
@@ -762,10 +496,9 @@ function useBottomCollapse(open: boolean, close: () => void) {
   }, [open]);
 
   return {
-    header,
     toggle,
     collapse: () => {
-      const el = header.current ?? toggle.current;
+      const el = toggle.current;
       if (el) {
         let scroller = el.parentElement;
         while (scroller && !/^(auto|scroll|overlay)$/.test(getComputedStyle(scroller).overflowY)) {
@@ -842,11 +575,12 @@ export const SubAgentItem = memo(function SubAgentItem({
   const tr = useT();
   const [open, setOpen] = useTranscriptChoice<boolean>("subagent", false);
   const reset = useResetTranscriptChoices();
-  const close = () => {
-    reset("trace");
-    setOpen(false);
+  const fold = useChatFold(open);
+  const activate = (edge: "top" | "bottom") => {
+    fold.prepare(edge);
+    if (open) reset("trace");
+    setOpen(!open);
   };
-  const bottom = useBottomCollapse(open, close);
   const sa = ev.subagent;
   const parentPath = traceParent?.path;
   const taskId = sa?.taskId;
@@ -883,14 +617,14 @@ export const SubAgentItem = memo(function SubAgentItem({
     <div className={`subagent-item subagent-${status}`}>
       <div
         className="subagent-header"
-        ref={bottom.header}
+        ref={fold.header}
         {...telemetryTarget("trace.subagent_toggle")}
-        onClick={open ? close : () => setOpen(true)}
+        onClick={() => activate("top")}
       >
         <button
           type="button"
           className="events-toggle trace-header-toggle"
-          ref={bottom.toggle}
+          ref={fold.toggle}
           aria-expanded={open}
           {...telemetryTarget("trace.subagent_toggle")}
           aria-label={open ? tr("collapseSubagent", { role }) : tr("expandSubagent", { role })}
@@ -934,7 +668,16 @@ export const SubAgentItem = memo(function SubAgentItem({
           </button>
         )}
       </div>
-      {open && <SubagentDetails scope={scope} onCollapse={bottom.collapse} />}
+      {fold.mounted && (
+        <ChatFoldBody
+          body={fold.body}
+          inner={fold.inner}
+          open={open}
+          className="subagent-details subagent-body"
+        >
+          <SubagentDetails scope={scope} active={open} onCollapse={() => activate("bottom")} />
+        </ChatFoldBody>
+      )}
     </div>
   );
 });
@@ -956,7 +699,15 @@ function eventFromTraceRow(row: TraceRow): StreamEvent {
   };
 }
 
-function SubagentDetails({ scope, onCollapse }: { scope: TraceScope; onCollapse: () => void }) {
+function SubagentDetails({
+  scope,
+  active,
+  onCollapse,
+}: {
+  scope: TraceScope;
+  active: boolean;
+  onCollapse: () => void;
+}) {
   const tr = useT();
   const connection = useContext(SubagentTraceContext);
   const workspaceId = connection?.workspaceId;
@@ -970,7 +721,12 @@ function SubagentDetails({ scope, onCollapse }: { scope: TraceScope; onCollapse:
     LATEST_TRACE_PAGE,
   );
   const window = useMemo(() => ({ ...cursor, ...(path.length ? { path } : {}) }), [cursor, path]);
-  const { page, isNavigating, timedOut } = useTracePage(connection, target, window, revision);
+  const { page, isNavigating, timedOut } = useTracePage(
+    active ? connection : null,
+    target,
+    window,
+    revision,
+  );
   const projection = useMemo(() => {
     const events = page?.events.map(eventFromTraceRow) ?? [];
     return { blocks: timelineBlocks(events), indexes: new Map(events.map((ev, i) => [ev, i])) };
@@ -991,7 +747,7 @@ function SubagentDetails({ scope, onCollapse }: { scope: TraceScope; onCollapse:
   const usage = page?.usage;
   const reset = () => setCursor(LATEST_TRACE_PAGE);
   return (
-    <div className="subagent-details subagent-body">
+    <>
       {loading && (
         <div className="subagent-loading" role="status">
           {loading}
@@ -1107,7 +863,7 @@ function SubagentDetails({ scope, onCollapse }: { scope: TraceScope; onCollapse:
         label={tr("collapseSubagentLabel")}
         action="trace.subagent_toggle"
       />
-    </div>
+    </>
   );
 }
 
@@ -1135,7 +891,7 @@ function stepSummary(regular: StreamEvent[], tr: ReturnType<typeof useT>): strin
       tr("eventCount", { count: regular.length, plural: regular.length === 1 ? "" : "s" }),
     );
   }
-  return parts.join(" · ");
+  return parts.join(tr("listSeparator"));
 }
 
 // Tool names in order of first use, for the collapsed step header.
@@ -1238,9 +994,10 @@ function StepBox({
     reset("step:");
     setToggled(false);
   };
-  const bottom = useBottomCollapse(open, close);
+  const fold = useChatFold(open);
   if (events.length === 0 && live == null && liveSince == null) return null;
   const toggle = () => {
+    fold.prepare("top");
     if (open) close();
     else {
       onLoadDetails?.();
@@ -1248,7 +1005,7 @@ function StepBox({
     }
   };
   const tools = stepTools(events);
-  const items = open
+  const items = fold.mounted
     ? events.map((ev, i) => (
         <TranscriptChoiceScope key={i} id={`step:${i}`}>
           <EventItem ev={ev} onLoadDetails={onLoadDetails} />
@@ -1256,7 +1013,7 @@ function StepBox({
       ))
     : [];
   // The persisted event takes the same slot, preserving state inside its Markdown body.
-  if (open && live != null) {
+  if (fold.mounted && live != null) {
     items.push(
       <TranscriptChoiceScope key={events.length} id={`step:${events.length}`}>
         <EventItem ev={{ kind: "thinking", content: live }} liveThinking />
@@ -1267,7 +1024,7 @@ function StepBox({
     <div className={`step-group${open ? " open" : ""}`}>
       <div
         className={`step-header${hasBody ? "" : " step-header-static"}`}
-        ref={bottom.header}
+        ref={fold.header}
         {...telemetryTarget(hasBody ? "trace.step_toggle" : undefined)}
         onClick={hasBody ? toggle : undefined}
       >
@@ -1275,7 +1032,7 @@ function StepBox({
           <button
             type="button"
             className="events-toggle trace-header-toggle"
-            ref={bottom.toggle}
+            ref={fold.toggle}
             aria-expanded={open}
             {...telemetryTarget("trace.step_toggle")}
             aria-label={open ? tr("collapseSteps") : tr("expandSteps")}
@@ -1291,15 +1048,18 @@ function StepBox({
         {liveSince != null && <StepThinkingStatus since={liveSince} />}
         {!open && tools.length > 0 && <StepTools tools={tools} />}
       </div>
-      {open && (
-        <div className="events-list">
+      {fold.mounted && (
+        <ChatFoldBody body={fold.body} inner={fold.inner} open={open} className="events-list">
           {items}
           <BottomCollapse
-            onClick={bottom.collapse}
+            onClick={() => {
+              fold.prepare("bottom");
+              close();
+            }}
             label={tr("collapseStepsLabel")}
             action="trace.step_toggle"
           />
-        </div>
+        </ChatFoldBody>
       )}
     </div>
   );
@@ -1407,7 +1167,7 @@ function StepThinkingStatus({ since }: { since: number }) {
   return (
     <span className="event-chip chip-thinking chip-live">
       <span className="streaming-dot" />
-      {tr("thinkingTime", { seconds: secs })}
+      <span>{tr("thinking")}</span> <span className="chip-live-time">{secs}s</span>
     </span>
   );
 }
@@ -1472,55 +1232,28 @@ function TurnFooter({
   }
   useRenderAt(tickAt);
 
-  const label =
-    activity ||
-    (call
-      ? `${chipLabelFor(toolNameOf(call) ?? tr("toolFallback"))} · ${formatDuration(elapsedSeconds(now, call.startedAt!) * 1000)}`
-      : null);
-
-  if (!label && waitElapsed == null) return null;
+  if (!activity && !call && waitElapsed == null) return null;
 
   return (
     <div className="turn-footer">
-      {label ? (
-        <span className="turn-activity">{label}</span>
-      ) : waitElapsed != null ? (
-        tr("quietEvents", { seconds: waitElapsed })
-      ) : null}
-    </div>
-  );
-}
-
-function MessageRenderError({ id }: { id: string }) {
-  const tr = useT();
-  return (
-    <div id={id} className="message-render-error" tabIndex={-1}>
-      {tr("renderError")}
+      {activity ? (
+        <span className="turn-activity">{activity}</span>
+      ) : call ? (
+        <span className="turn-activity">
+          <span>{chipLabelFor(toolNameOf(call) ?? tr("toolFallback"))}</span>{" "}
+          <span className="turn-activity-time">
+            {formatDuration(elapsedSeconds(now, call.startedAt!) * 1000)}
+          </span>
+        </span>
+      ) : (
+        tr("quietEvents", { seconds: waitElapsed ?? 0 })
+      )}
     </div>
   );
 }
 
 // One broken message (an old persisted event missing a field, an unexpected
 // shape) must not blank the whole transcript.
-export class MessageBoundary extends Component<
-  { children: ReactNode; messageId: string },
-  { failed: boolean }
-> {
-  state = { failed: false };
-  static getDerivedStateFromError(): { failed: boolean } {
-    return { failed: true };
-  }
-  componentDidCatch(err: unknown): void {
-    console.error("[render] message", this.props.messageId, err);
-  }
-  render(): ReactNode {
-    if (this.state.failed) {
-      return <MessageRenderError id={`msg-${this.props.messageId}`} />;
-    }
-    return this.props.children;
-  }
-}
-
 // The server leads an agent's notices with its avatar ("avatars/Alice.jpg
 // **Alice** joined the team"): an image, not text to show.
 function systemAvatar(content: string): [string | null, string] {
@@ -1528,150 +1261,7 @@ function systemAvatar(content: string): [string | null, string] {
   return m ? [m[1], m[2]] : [null, content];
 }
 
-function PendingDeliveryStatus({ label }: { label: string }) {
-  return (
-    <span className="delivery-inline" role="status">
-      <span className="streaming-dot" aria-hidden="true" /> {label}
-    </span>
-  );
-}
-
 const noComposerDraft = () => false;
-
-export function canRestoreQueuedDraft(msg: Message): boolean {
-  return (
-    !msg.from && (!msg.forwardRef || !!msg.quote) && !!(msg.content.trim() || msg.images?.length)
-  );
-}
-
-function QueuedBadge({
-  msg,
-  hasDraft,
-  onCancel,
-}: {
-  msg: Message;
-  hasDraft: () => boolean;
-  onCancel?: (message: Message) => void;
-}) {
-  const tr = useT();
-  const [confirming, setConfirming] = useState(false);
-  const confirmAction = useRef<HTMLButtonElement>(null);
-  const cancelAction = useRef<HTMLButtonElement>(null);
-  const wasConfirming = useRef(false);
-
-  useEffect(() => {
-    if (msg.steering) setConfirming(false);
-  }, [msg.steering]);
-  useEffect(() => {
-    if (confirming) confirmAction.current?.focus({ preventScroll: true });
-    else if (wasConfirming.current) cancelAction.current?.focus({ preventScroll: true });
-    wasConfirming.current = confirming;
-    if (!confirming) return;
-    const escape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      setConfirming(false);
-    };
-    document.addEventListener("keydown", escape, true);
-    return () => document.removeEventListener("keydown", escape, true);
-  }, [confirming]);
-
-  const cancellable = onCancel && !msg.steering;
-  const abort = () => setConfirming(false);
-  const request = () => {
-    if (!onCancel) return;
-    if (hasDraft() && canRestoreQueuedDraft(msg)) setConfirming(true);
-    else onCancel(msg);
-  };
-  return (
-    <span
-      className={`queued-badge${cancellable ? " queued-badge-actions" : ""}${confirming ? " queued-badge-confirm" : ""}`}
-      title={msg.steering ? tr("sentRunning") : undefined}
-    >
-      <span className="queued-label" title={confirming ? tr("composerHasDraft") : undefined}>
-        {confirming ? "!" : tr("queuedBadge")}
-      </span>
-      {cancellable && (
-        <>
-          <button
-            ref={confirmAction}
-            className="queued-cancel queued-confirm-action"
-            title={tr("cancelQueuedReplace")}
-            aria-label={tr("cancelQueuedReplace")}
-            aria-hidden={!confirming}
-            tabIndex={confirming ? 0 : -1}
-            onClick={() => {
-              setConfirming(false);
-              onCancel(msg);
-            }}
-          >
-            <span className="queued-confirm-glyph" aria-hidden="true">
-              ✓
-            </span>
-          </button>
-          <button
-            ref={cancelAction}
-            className="queued-cancel"
-            title={confirming ? tr("keepQueued") : tr("removeQueue")}
-            aria-label={confirming ? tr("keepQueued") : tr("removeQueue")}
-            onClick={confirming ? abort : request}
-          >
-            ✕
-          </button>
-        </>
-      )}
-    </span>
-  );
-}
-
-function ReplyAvatar({ agent }: { agent?: AgentInfo }) {
-  return agent ? <AgentAvatar agent={agent} size={32} /> : <div className="avatar-user">?</div>;
-}
-
-function AgentHeading({
-  agent,
-  model,
-  time,
-  timeTitle,
-  streaming,
-  starting,
-}: {
-  agent?: AgentInfo;
-  model?: string;
-  time?: string;
-  timeTitle?: string;
-  streaming?: boolean;
-  starting?: boolean;
-}) {
-  const tr = useT();
-  const modelLabel = agent && shortModel(model ?? agent.model);
-  return (
-    <>
-      {(agent || starting) && (
-        <span
-          className="message-author"
-          title={agent?.name}
-          style={agent ? { color: agentNameColor(agent.color) } : undefined}
-        >
-          {agent?.name ?? tr("startingAgentFallback")}
-        </span>
-      )}
-      {modelLabel !== undefined && (
-        <span className="message-model" title={modelLabel}>
-          {modelLabel}
-        </span>
-      )}
-      <span
-        className={`message-time${starting || streaming ? " message-live-time" : ""}`}
-        title={timeTitle}
-        role={starting ? "status" : undefined}
-      >
-        {starting ? tr("starting") : time}
-      </span>
-      {(starting || streaming) && <span className="streaming-dot" aria-hidden="true" />}
-    </>
-  );
-}
 
 export const MessageItem = memo(function MessageItem({
   user = DEFAULT_USER,
@@ -1683,7 +1273,9 @@ export const MessageItem = memo(function MessageItem({
   hasReply,
   onStartingRow,
   onQuote,
+  workspaceId,
   onJumpToMessage,
+  onJumpToWorkspaceMessage,
   onCancelSubagent,
   onCancelQueued,
   composerHasDraft = noComposerDraft,
@@ -1702,7 +1294,9 @@ export const MessageItem = memo(function MessageItem({
   onStartingRow?: (row: HTMLDivElement | null) => void;
   onOpenWorkspace?: (workspaceId: string) => void;
   onQuote?: (msg: Message) => void;
+  workspaceId?: string;
   onJumpToMessage?: (messageId: string) => void;
+  onJumpToWorkspaceMessage?: (workspaceId: string, messageId: string) => void;
   onCancelSubagent?: (agentId: string, taskId: string) => void;
   onCancelQueued?: (message: Message) => void;
   composerHasDraft?: () => boolean;
@@ -1843,6 +1437,7 @@ export const MessageItem = memo(function MessageItem({
       <button
         type="button"
         className="btn-quote"
+        {...telemetryTarget("chat.quote")}
         aria-label={tr("quoteMessage")}
         title={tr("quoteMessage")}
         onClick={() => onQuote(msg)}
@@ -1866,7 +1461,9 @@ export const MessageItem = memo(function MessageItem({
     ) : null;
 
   const forward = msg.forwardRef;
-  const jump = forward?.messageId && onJumpToMessage;
+  const sourceId = forward?.workspaceId;
+  const crossSession = sourceId && sourceId !== workspaceId;
+  const jump = forward?.messageId && (crossSession ? onJumpToWorkspaceMessage : onJumpToMessage);
   const ForwardRef = jump ? "button" : "div";
 
   return (
@@ -1977,14 +1574,20 @@ export const MessageItem = memo(function MessageItem({
                     author: forward.fromAgent,
                     preview: forward.preview,
                   }),
-                  onClick: () => jump(forward.messageId),
+                  onClick: () =>
+                    crossSession
+                      ? onJumpToWorkspaceMessage?.(sourceId, forward.messageId)
+                      : onJumpToMessage?.(forward.messageId),
                 })}
               >
                 <span className="forward-ref-icon">↩</span>
                 <span className="forward-ref-agent">
                   <Avatar
                     avatar={forward.fromAvatar}
-                    color={agents.find((a) => a.name === forward.fromAgent)?.color ?? "transparent"}
+                    color={
+                      (!crossSession && agents.find((a) => a.name === forward.fromAgent)?.color) ||
+                      "transparent"
+                    }
                     name={forward.fromAgent}
                     size={16}
                   />

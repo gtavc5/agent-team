@@ -269,7 +269,7 @@ export function IssueDetail({
         <span className={`bp-pill is-${x.state}`}>{tr(ISSUE_STATE_KEY[x.state])}</span>
         {x.evidence && (
           <span className={`bi-evidence ev-${x.evidence}`}>
-            {x.evidence} · {tr(EVIDENCE_KEY[x.evidence])}
+            {x.evidence}: {tr(EVIDENCE_KEY[x.evidence])}
           </span>
         )}
         {x.tags.map((t) => (

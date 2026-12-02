@@ -1,3 +1,5 @@
+import acpQuestion from "../unit/fixtures/acp-panel-question.json";
+import { connectClient } from "../unit/helpers/seeded-server";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -135,6 +137,9 @@ export default function (pi) {
           reply = "pi-e2e-worker-finished";
         } else if (prompt.includes("pi-e2e-worker-report")) {
           reply = "pi-e2e-lead-acknowledged";
+        } else if (prompt.includes("pi-e2e-question")) {
+          if (!count) step = call(${JSON.stringify(acpQuestion.name)},${JSON.stringify(acpQuestion.arguments)});
+          else reply = "pi-e2e-answer:" + text(messages.at(-1));
         } else if (prompt.includes("pi-e2e-dialog-")) {
           reply = "pi-e2e-selected:" + (selected ?? "cancelled");
         } else if (prompt.includes("pi-e2e-launch:")) {
@@ -715,6 +720,37 @@ async function runDeterministicPiScenario() {
       }
     }
     await checkDialogs();
+    for (const outcome of ["cancel", "stop", "submit"]) {
+      const offset = frames.length;
+      prompt(lead, "pi-e2e-question");
+      const { dialog } = await seen(
+        "ui_dialog_request",
+        (f) => f.dialog?.method === "questions",
+        offset,
+      );
+      const second = await connectClient(port);
+      expect(second.init.pendingDialogs).toContainEqual(dialog);
+      const answer = {
+        type: "ui_dialog_response",
+        ...dialog,
+        answers: [{ id: "q", selected: ["A"] }],
+      };
+      if (outcome === "cancel") wire({ ...answer, cancelled: true });
+      else if (outcome === "stop") wire({ type: "interrupt", ...dialog });
+      else {
+        second.send(answer);
+        wire(answer);
+      }
+      expect(await second.next("ui_dialog_resolved")).toMatchObject({
+        requestId: dialog!.requestId,
+      });
+      second.send(answer);
+      second.socket.close();
+      await seen("ui_dialog_resolved", (f) => f.requestId === dialog!.requestId, offset);
+      if (outcome === "cancel") await done(lead, 'pi-e2e-answer:{"status":"cancelled"');
+      else if (outcome === "submit") await done(lead, 'pi-e2e-answer:{"status":"answered"');
+      else await vi.waitFor(() => expect(session(lead).isRunning).toBe(false));
+    }
     const openGate = (...names: string[]) => {
       for (const name of names) fs.writeFileSync(path.join(gates, name), "");
     };

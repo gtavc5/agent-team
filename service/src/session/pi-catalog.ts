@@ -4,18 +4,25 @@ import type { PiRpcClient, Payload } from "./pi-rpc";
 import type { CommandInfo, PiAvailableModel, SessionConfig } from "./types";
 
 export class PiModelsFilteredError extends Error {}
+
 type Model = Payload<"get_available_models">["models"][number];
 type Commands = Payload<"get_commands">["commands"];
+
+// Pi handles /compact inside its RPC loop without advertising it in get_commands.
 const compact: CommandInfo = {
   name: "compact",
   source: "pi",
   description: "Compact conversation context",
   argumentHint: "[instructions]",
 };
+
 const levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
 function metadata(model: Model): PiAvailableModel {
   const { id: modelId, provider, name, contextWindow, reasoning, thinkingLevelMap: map } = model;
   const id = `${provider}/${modelId}`;
+  // Standard reasoning tiers default to enabled unless explicitly mapped to null;
+  // extended tiers (xhigh, max) require an explicit provider mapping entry.
   const effortLevels = reasoning
     ? levels.filter(
         (l) => map?.[l] !== null && ((l !== "xhigh" && l !== "max") || map?.[l] !== undefined),
@@ -23,22 +30,27 @@ function metadata(model: Model): PiAvailableModel {
     : ["off"];
   return { id, modelId, provider, name, contextWindow, reasoning, effortLevels };
 }
+
 export class PiCatalog {
   models: PiAvailableModel[] = [];
   applied?: string;
   effort?: string;
   levels?: string[];
   commands: CommandInfo[] = [];
+
   load(models: Model[], commands: Commands, agentDir: string, catalogOnly?: boolean) {
     const native = commands.map((c) => {
       const { name, source, description = "" } = c;
       return { name, source, description, argumentHint: "" };
     });
     this.commands = [compact, ...native];
+
     const { enabledModels: filters } =
       readJson<{ enabledModels?: unknown }>(agentDir, "settings.json") ?? {};
     this.models = models.map(metadata);
     if (Array.isArray(filters) && filters.length) {
+      // path.matchesGlob treats '/' as a directory separator, so flatten provider/model
+      // separators first so a single '*' wildcard can span across 'provider/model'.
       const flat = (id: string) => id.replaceAll("/", ":");
       const match = (id: string) =>
         filters.some((p) => typeof p === "string" && path.matchesGlob(flat(id), flat(p)));
@@ -47,13 +59,16 @@ export class PiCatalog {
     if (catalogOnly && models.length && !this.models.length)
       throw new PiModelsFilteredError("No Pi models matched enabledModels");
   }
+
   find(id = this.applied) {
     return this.models.find((m) => m.id === id || m.modelId === id);
   }
+
   constructor(
     private config: SessionConfig,
     private clear: (warning: string) => void,
   ) {}
+
   validate() {
     const config = this.config;
     const { effort } = config;
@@ -62,6 +77,7 @@ export class PiCatalog {
       this.clear(`${this.applied} has no effort ${effort}; using ${this.effort}.`);
     }
   }
+
   async apply(rpc: PiRpcClient) {
     const config = this.config;
     if (config.model && config.model !== this.applied) {

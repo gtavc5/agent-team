@@ -7,9 +7,13 @@ import {
   usageUnits,
 } from "../../../shared/usage";
 import { DialogFrame } from "../workspace/DialogFrame";
+import { recordTelemetry } from "../telemetry";
 import { Icon } from "../panels/Icon";
 import { useUsageT } from "../i18n/usage";
-import { count, share, tokenParts, UsageOverview, type TrendMode, usd } from "./UsageOverview";
+import { UsageOverview, type TrendMode } from "./UsageOverview";
+import { formatRecordTime, useUsageFormat, tokenParts } from "./format";
+export { formatRecordTime } from "./format";
+import "./UsageDashboard.css";
 
 const sourceLabel: Record<UsageObservation["source"], string> = {
   acp: "ACP",
@@ -17,26 +21,6 @@ const sourceLabel: Record<UsageObservation["source"], string> = {
   codex: "Codex",
 };
 type RecordFilter = "workspace" | "session" | "turn";
-
-const localTime = (timeZone?: string) =>
-  new Intl.DateTimeFormat("en-GB", {
-    year: "numeric",
-    month: "short",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-    timeZone,
-  });
-const browserTime = localTime();
-
-export function formatRecordTime(date: Date, timeZone?: string) {
-  const format = timeZone ? localTime(timeZone) : browserTime;
-  const { day, month, year, hour, minute } = Object.fromEntries(
-    format.formatToParts(date).map(({ type, value }) => [type, value]),
-  );
-  return `${day} ${month} ${year}, ${hour}:${minute}`;
-}
 
 function field(label: string, value: ReactNode) {
   return (
@@ -82,6 +66,7 @@ function JourneyRow({
   onFilter: (field: RecordFilter, value: string) => void;
 }) {
   const tr = useUsageT();
+  const { count, share, usd } = useUsageFormat();
   const date = row.timestamp === null ? null : new Date(row.timestamp);
   const iso = date?.toISOString();
   const filterButton = (field: RecordFilter, value: string, label = value) => (
@@ -98,14 +83,17 @@ function JourneyRow({
           {title}
         </span>
         <span className="usage-row-type">
-          {sourceLabel[row.source]} · {tr(event ? row.kind : row.unit)}
+          <span>{sourceLabel[row.source]}</span>{" "}
+          <span className="usage-row-kind">{tr(event ? row.kind : row.unit)}</span>
         </span>
         <span className="usage-row-time">
           {date ? <time dateTime={iso}>{formatRecordTime(date)}</time> : tr("unknownTime")}
         </span>
         <span className="usage-row-total">
           {!event &&
-            `${count.format(row.input + row.cacheRead + row.cacheWrite + row.output)} tokens`}
+            tr("tokens", {
+              count: count.format(row.input + row.cacheRead + row.cacheWrite + row.output),
+            })}
         </span>
       </summary>
       <dl className="usage-details">
@@ -129,8 +117,8 @@ function JourneyRow({
           <>
             {field(tr("channel"), row.channel || tr("unknown"))}
             {tokenParts
-              .filter(([key]) => key !== "cacheWrite" || row.cacheWrite > 0)
-              .map(([key]) => (
+              .filter((key) => key !== "cacheWrite" || row.cacheWrite > 0)
+              .map((key) => (
                 <Fragment key={key}>{field(tr(key), count.format(row[key]))}</Fragment>
               ))}
             {row.unit === "inference" &&
@@ -141,8 +129,8 @@ function JourneyRow({
             <dt>{tr("price")}</dt>
             <dd>
               {tr(row.price.kind)}
-              {row.price.usd !== null && ` · ${usd.format(row.price.usd)} USD`}
-              {row.price.asOf && ` · ${tr("priceAsOf", { date: row.price.asOf })}`}
+              {row.price.usd !== null && `: ${usd.format(row.price.usd)} USD`}
+              {row.price.asOf && ` (${tr("priceAsOf", { date: row.price.asOf })})`}
             </dd>
             {!!row.toolCalls?.length && (
               <>
@@ -211,7 +199,7 @@ type UsageLoad =
   { version: number; status: "error" } | { version: number; status: "ready"; data: UsageData };
 
 function workspaceLabel({ id, name }: WorkspaceOption) {
-  return name === id ? id : `${name} · ${id.slice(0, 8)}`;
+  return name === id ? id : `${name} (${id.slice(0, 8)})`;
 }
 
 export function UsageDashboard({
@@ -222,15 +210,22 @@ export function UsageDashboard({
   workspaces?: readonly WorkspaceOption[];
 }) {
   const tr = useUsageT();
+  const { count } = useUsageFormat();
   const body = useRef<HTMLDivElement>(null);
   const recordsTab = useRef<HTMLButtonElement>(null);
   const [mode, setMode] = useState<TrendMode>("types");
   const [view, setView] = useState<View>("overview");
+  const chooseView = (next: View) => {
+    if (view === next) return;
+    if (next === "journey") recordTelemetry("usage.records");
+    setView(next);
+  };
   const [range, setRange] = useState<Range>("30d");
   const [unit, setUnit] = useState<ReportingUnit>(defaultUnit);
   const [availableUnits, setAvailableUnits] = useState<ReportingUnit[]>([]);
   const [granularity, setGranularity] = useState<UsageGranularity>("day");
   const [filters, setFilters] = useState(emptyFilters);
+  // Stage free-text substring inputs separately so typing does not fire a ledger query per keystroke.
   const [draft, setDraft] = useState(emptyDraft);
   const [drilldown, setDrilldown] = useState<WorkspaceOption | null>(null);
   const [knownModels, setKnownModels] = useState<string[]>([]);
@@ -248,15 +243,19 @@ export function UsageDashboard({
   const [load, setLoad] = useState<UsageLoad>();
   const [retained, setRetained] = useState<Extract<UsageLoad, { status: "ready" }>>();
   const { version } = request;
+
+  // Pin `until` when paging or drilling into a session so live incoming turns do not shift page offsets.
   const navigate = (page = 1, until?: number, refresh = false) => {
     setRequest((previous) => ({ version: previous.version + 1, refresh, page, until }));
     setJump(String(page));
   };
+
   const changeFilter = (field: FilterField, value: string) => {
     setFilters((previous) => ({ ...previous, [field]: value }));
     if (field in textFields) setDraft((previous) => ({ ...previous, [field]: value }));
     navigate(1, drilldown ? request.until : undefined);
   };
+
   const shortRange = range === "24h" || range === "7d";
   const params = new URLSearchParams({ range, unit, granularity });
   for (const field of filterKeys) if (filters[field]) params.set(field, filters[field]);
@@ -359,10 +358,13 @@ export function UsageDashboard({
   const displayed = current?.status === "ready" ? current : previous;
   const data = displayed?.data ?? null;
   const journey = data?.view === "journey" ? data.payload : null;
+
   const activeFilters = filterKeys.filter((field) => filters[field]);
   const activeCount = activeFilters.length + Number(drilldown !== null);
   const lastPage = journey ? Math.max(1, Math.ceil(journey.total / journey.pageSize)) : 1;
+  // Block page jumps while a filter change is in flight so `lastPage` cannot be evaluated against stale totals.
   const canPaginate = current?.status === "ready";
+
   const goToPage = (page: number) => {
     if (
       canPaginate &&
@@ -375,6 +377,7 @@ export function UsageDashboard({
     )
       navigate(page, request.until ?? data.until);
   };
+
   const pageButton = (
     icon: "first" | "previous" | "next" | "last",
     label: string,
@@ -393,6 +396,7 @@ export function UsageDashboard({
       <Icon name={icon} />
     </button>
   );
+
   const page = journey?.page ?? request.page;
   const selectedWorkspace = workspaces.find(({ id }) => id === filters.workspace);
   const loadState = data
@@ -402,6 +406,7 @@ export function UsageDashboard({
         ? tr("updateFailed")
         : ""
     : "";
+
   return (
     <DialogFrame
       title={tr("dashboard")}
@@ -433,7 +438,7 @@ export function UsageDashboard({
               aria-pressed={view === value}
               onClick={() => {
                 if (view !== value) {
-                  setView(value);
+                  chooseView(value);
                   setDrilldown(null);
                   const pinned =
                     request.until ?? (current?.status === "ready" ? data?.until : undefined);
@@ -487,8 +492,7 @@ export function UsageDashboard({
       <div ref={body} className="dialog-body usage-body" aria-busy={!current}>
         <details className="usage-filters">
           <summary tabIndex={0}>
-            {tr("filters")}
-            {activeCount > 0 && tr("filtersWithCount", { count: activeCount })}
+            {activeCount > 0 ? tr("filtersWithCount", { count: activeCount }) : tr("filters")}
           </summary>
           <form
             onSubmit={(event) => {
@@ -660,7 +664,7 @@ export function UsageDashboard({
               if (body.current) body.current.scrollTop = 0;
               recordsTab.current?.focus({ preventScroll: true });
               setDrilldown({ id: workspaceId, name: workspaceName || workspaceId });
-              setView("journey");
+              chooseView("journey");
               navigate(1, data.until);
             }}
           />
@@ -669,7 +673,7 @@ export function UsageDashboard({
           <section aria-label={tr("journey")}>
             <p className="usage-journey-note">
               {tr("recordsOrderLocal")}
-              {(data.filters.model || data.filters.channel) && ` · ${tr("eventsExcluded")}`}
+              {(data.filters.model || data.filters.channel) && ` ${tr("eventsExcluded")}`}
             </p>
             {!journey.rows.length ? (
               <p className="usage-notice" role="status">
