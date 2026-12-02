@@ -1,3 +1,4 @@
+import { t } from "../i18n/chat";
 import { useCallback, useMemo, useRef, useState } from "react";
 import { selectUiDialogs } from "../state/uiDialogs";
 import type { Project, Workspace, useServer } from "../state/useServer";
@@ -79,8 +80,10 @@ export function useWorkspaceDialogs({
       if (!leadId || !workspacesRef.current.some((w) => w.id === leadId)) return;
       // Added to whatever was being written to the lead, not in its place.
       setBoardProjectId(null);
-      appendTextForWorkspace(leadId, (draft) =>
-        draft.trim() ? `${draft.trimEnd()}\nAbout ${objectiveId}: ` : `About ${objectiveId}: `,
+      appendTextForWorkspace(
+        leadId,
+        (draft) =>
+          `${draft.trim() ? `${draft.trimEnd()}\n` : ""}${t("aboutObjective", { id: objectiveId })}`,
       );
       const changed = openWorkspace(leadId, null);
       recordTelemetry("board.ask_lead", changed ? "switched" : "stayed");

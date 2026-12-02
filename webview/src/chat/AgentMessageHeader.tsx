@@ -1,4 +1,6 @@
-import type { AgentInfo } from "../state/useServer";
+import { useT } from "../i18n/chat";
+import { MAX_PEER_RELAY_HOPS } from "../../../shared/room-targets";
+import type { AgentInfo, Message } from "../state/useServer";
 import { formatTokens } from "../format";
 import { AgentAvatar } from "../workspace/avatar";
 import { shortModel } from "../workspace/models";
@@ -23,6 +25,7 @@ export function AgentHeading({
   streaming?: boolean;
   starting?: boolean;
 }) {
+  const tr = useT();
   const modelLabel = agent && shortModel(model ?? agent.model);
   return (
     <>
@@ -32,7 +35,7 @@ export function AgentHeading({
           title={agent?.name}
           style={agent ? { color: agentNameColor(agent.color) } : undefined}
         >
-          {agent?.name ?? "Agent"}
+          {agent?.name ?? tr("startingAgentFallback")}
         </span>
       )}
       {modelLabel !== undefined && (
@@ -45,7 +48,7 @@ export function AgentHeading({
         title={timeTitle}
         role={starting ? "status" : undefined}
       >
-        {starting ? "Starting…" : time}
+        {starting ? tr("starting") : time}
       </span>
       {(starting || streaming) && <span className="streaming-dot" aria-hidden="true" />}
     </>
@@ -55,36 +58,60 @@ export function AgentHeading({
 // Effort, fast mode and context occupancy line under an agent message
 // header. Thinking time and tokens show on the blocks in the steps.
 export function MessageStatus({
-  msg: { effort, fast, context: ctx },
+  msg: { effort, fast, context: ctx, discussion },
 }: {
-  msg: Pick<AgentInfo, "effort" | "fast" | "context">;
+  msg: Pick<Message, "effort" | "fast" | "context" | "discussion">;
 }) {
-  if (!effort && !fast && ctx === undefined) return null;
+  const tr = useT();
+  if (!effort && !fast && ctx === undefined && !discussion) return null;
   const pct =
     ctx && ctx.window > 0 ? Math.min(100, Math.round((ctx.tokens / ctx.window) * 100)) : null;
   const tone = pct == null ? "" : pct >= 90 ? " ctx-high" : pct >= 70 ? " ctx-warn" : "";
   return (
     <div className="message-status">
+      {discussion && (
+        <span className="status-chip">
+          {discussion.kind === "review"
+            ? tr("crossReviewLabel", { round: discussion.round, rounds: discussion.rounds })
+            : discussion.kind === "synthesis"
+              ? tr("finalSynthesis")
+              : tr("peerRelay", {
+                  name: discussion.from,
+                  hop: discussion.hop,
+                  max: MAX_PEER_RELAY_HOPS,
+                })}
+        </span>
+      )}
+      {discussion?.kind === "relay" && discussion.limitReached && (
+        <span className="status-chip">{tr("peerRelayLimit")}</span>
+      )}
       {effort && (
-        <span className="status-chip" title="Reasoning effort">
-          effort {effort}
+        <span className="status-chip" title={tr("reasoningEffort")}>
+          {tr("effortChip", { effort })}
         </span>
       )}
       {fast && (
-        <span className="status-chip fast-chip" title="Fast mode">
-          ⚡ fast
+        <span className="status-chip fast-chip" title={tr("fastMode")}>
+          {tr("fastChip")}
         </span>
       )}
-      {ctx === null && <span className="status-chip ctx-chip">ctx unknown</span>}
+      {ctx === null && <span className="status-chip ctx-chip">{tr("contextUnknown")}</span>}
       {ctx && pct != null && (
         <span
           className={`status-chip ctx-chip${tone}`}
-          title={`Context${ctx.estimated ? " estimate" : ""}: ${ctx.tokens.toLocaleString()} / ${ctx.window.toLocaleString()} tokens`}
+          title={tr(ctx.estimated ? "contextEstimate" : "context", {
+            tokens: ctx.tokens.toLocaleString(),
+            window: ctx.window.toLocaleString(),
+          })}
         >
           <span className="ctx-bar">
             <span className="ctx-bar-fill" style={{ width: `${pct}%` }} />
           </span>
-          ctx {formatTokens(ctx.tokens)} / {formatTokens(ctx.window)} ({pct}%)
+          {tr("contextChip", {
+            tokens: `${formatTokens(ctx.tokens)}`,
+            window: formatTokens(ctx.window),
+            pct,
+          })}
         </span>
       )}
     </div>

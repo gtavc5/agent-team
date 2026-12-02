@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { Icon } from "../panels/Icon";
+import { useT } from "../i18n/chat";
 import type { AgentInfo } from "../state/useServer";
 
 export function StopControl({
@@ -9,6 +10,7 @@ export function StopControl({
   busyAgents: AgentInfo[];
   onStop: (agentIds: string[]) => void;
 }) {
+  const tr = useT();
   if (busyAgents.length === 0) return null;
   if (busyAgents.length === 1) {
     const agent = busyAgents[0];
@@ -16,14 +18,14 @@ export function StopControl({
       <button
         type="button"
         className="btn-abort"
-        aria-label={`Stop ${agent.name}`}
-        title={`Stop ${agent.name}'s current turn`}
-        aria-description="Interrupts this turn. If interruption is unavailable, the agent process may stop."
+        aria-label={tr("stopAgent", { name: agent.name })}
+        title={tr("stopAgentTitle", { name: agent.name })}
+        aria-description={tr("stopAgentDescription")}
         onClick={() => onStop([agent.id])}
       >
         <Icon name="stop" />
         <span className="stop-label" aria-hidden="true">
-          Stop
+          {tr("stopButton")}
         </span>
       </button>
     );
@@ -38,6 +40,7 @@ function StopPopover({
   busyAgents: AgentInfo[];
   onStop: (agentIds: string[]) => void;
 }) {
+  const tr = useT();
   const id = useId();
   const [mode, setMode] = useState<"hover" | "pinned" | null>(null);
   const root = useRef<HTMLDivElement>(null);
@@ -115,9 +118,9 @@ function StopPopover({
         ref={trigger}
         type="button"
         className="btn-abort"
-        aria-label={`Stop running agents (${count})`}
-        title="Choose current turns to stop"
-        aria-description="Choose which turns to interrupt. If interruption is unavailable, the affected agent process may stop."
+        aria-label={tr("stopRunningAgents", { count })}
+        title={tr("chooseTurnsToStop")}
+        aria-description={tr("chooseTurnsToStopDescription")}
         aria-expanded={!!mode}
         aria-controls={mode ? id : undefined}
         onClick={() => {
@@ -137,24 +140,20 @@ function StopPopover({
             id={id}
             className="stop-actions"
             role="group"
-            aria-label="Stop running turns"
+            aria-label={tr("stopRunningTurns")}
           >
             {busyAgents.map((agent) => (
               <button
                 key={agent.id}
                 type="button"
-                title={`Stop ${agent.name}'s current turn`}
+                title={tr("stopAgentTitle", { name: agent.name })}
                 onClick={() => stop([agent])}
               >
-                Stop {agent.name}
+                {tr("stopAgent", { name: agent.name })}
               </button>
             ))}
-            <button
-              type="button"
-              title="Stop all current turns in this session only"
-              onClick={() => stop(busyAgents)}
-            >
-              Stop all ({count})
+            <button type="button" title={tr("stopAllTurnsTitle")} onClick={() => stop(busyAgents)}>
+              {tr("stopAll", { count })}
             </button>
           </div>
         </div>

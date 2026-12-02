@@ -1,3 +1,5 @@
+import { isZh } from "../i18n";
+import { tWorkspace } from "../i18n/workspace";
 import type { Project, Workspace } from "../state/useServer";
 import { workspaceStatus } from "./groups";
 
@@ -44,12 +46,12 @@ export function summarizeAttention(
 
 export function attentionBreakdown(summary: AttentionSummary): string {
   return [
-    summary.yourTurn && `${summary.yourTurn} need you`,
-    summary.failed && `${summary.failed} failed`,
-    summary.unread && `${summary.unread} unread`,
+    summary.yourTurn && tWorkspace("needYouCount", { count: summary.yourTurn }),
+    summary.failed && tWorkspace("failedCount", { count: summary.failed }),
+    summary.unread && tWorkspace("unreadCount", { count: summary.unread }),
   ]
     .filter(Boolean)
-    .join(", ");
+    .join(tWorkspace("gitListSep"));
 }
 
 export function collapsedAttention(workspaces: readonly Workspace[]) {
@@ -60,15 +62,33 @@ export function collapsedAttention(workspaces: readonly Workspace[]) {
   if (yourTurn)
     return {
       category: "yourTurn",
-      label: yourTurn === 1 ? "Your turn" : `${yourTurn} need you`,
+      label:
+        yourTurn === 1
+          ? tWorkspace("yourTurnStatus")
+          : tWorkspace("needYouCount", { count: yourTurn }),
       summary,
     };
   if (failed)
-    return { category: "failed", label: failed === 1 ? "Failed" : `${failed} failed`, summary };
-  return { category: "unread", label: `${unread} unread`, summary };
+    return {
+      category: "failed",
+      label:
+        failed === 1 ? tWorkspace("failedSession") : tWorkspace("failedCount", { count: failed }),
+      summary,
+    };
+  return { category: "unread", label: tWorkspace("unreadCount", { count: unread }), summary };
 }
 
 export function describeAttention(summary: AttentionSummary, singularNoun = "session"): string {
+  if (isZh()) {
+    const noun = singularNoun === "background session" ? "后台会话" : "会话";
+    if (summary.count === 0) return `没有需要关注的${noun}`;
+    const needs = `${summary.count} 个${noun}需要关注`;
+    const reasons = [
+      summary.yourTurn && tWorkspace("needYouCount", { count: summary.yourTurn }),
+      summary.failed && tWorkspace("failedCount", { count: summary.failed }),
+    ].filter(Boolean);
+    return reasons.length ? `${needs}，其中${reasons.join("，")}` : needs;
+  }
   if (summary.count === 0) return `no ${singularNoun}s need attention`;
   const sessions = `${summary.count} ${singularNoun}${summary.count === 1 ? "" : "s"}`;
   const needs = `${sessions} ${summary.count === 1 ? "needs" : "need"} attention`;
@@ -78,5 +98,5 @@ export function describeAttention(summary: AttentionSummary, singularNoun = "ses
     summary.failed && `${summary.failed} failed`,
   ]
     .filter(Boolean)
-    .join(", ");
+    .join(tWorkspace("gitListSep"));
 }

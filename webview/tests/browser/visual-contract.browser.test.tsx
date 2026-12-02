@@ -134,6 +134,7 @@ function composerGeometry() {
 
 function expectComposerActionsFit() {
   expectNoHorizontalOverflow(0, document.documentElement, get(".input-row"));
+  expectHittable(get(".target-select-btn"), 40);
   expectHittable(trigger().element(), 40);
   expectHittable(page.getByRole("button", { name: "Queue", exact: true }).element(), 40);
 }
@@ -150,6 +151,12 @@ async function narrowStop() {
   const input = page.elementLocator(get(".chat-input"));
   await input.fill("One line");
   expectComposerActionsFit();
+  await tapCenter(get(".target-select-btn"), true);
+  await expect.element(page.getByRole("listbox", { name: "Send messages to" })).toBeVisible();
+  await tapCenter(input.element(), true);
+  await expect
+    .element(page.getByRole("listbox", { name: "Send messages to" }))
+    .not.toBeInTheDocument();
   const singleLine = composerGeometry();
   await input.fill("First line\nSecond line\nThird line");
   const before = composerGeometry();

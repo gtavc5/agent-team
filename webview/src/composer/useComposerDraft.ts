@@ -1,6 +1,15 @@
-import { useCallback, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { t } from "../i18n/chat";
+import type { DiscussionRounds } from "../../../shared/room-targets";
+import { getDefaultAgent, resolveTargetState, clearConflictingMention } from "./targetRouting";
+import { useCallback, useMemo, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { canRestoreQueuedDraft } from "../../../shared/queued-draft";
-import type { Message, MessageImage, MessageOrigin, useServer } from "../state/useServer";
+import type {
+  AgentInfo,
+  Message,
+  MessageImage,
+  MessageOrigin,
+  useServer,
+} from "../state/useServer";
 import { uploadImage } from "./uploadImage";
 
 type PendingImage = {
@@ -22,15 +31,26 @@ type ComposerDraft = {
   quote: QuotedComposerMessage | null;
   images: PendingImage[];
   target: string | null;
+  rounds?: DiscussionRounds;
 };
 type VersionedDraft = ComposerDraft & { revision: number };
 
+const EMPTY_AGENTS: AgentInfo[] = [];
 const EMPTY_DRAFT: ComposerDraft = { text: "", quote: null, images: [], target: null };
+
+// A cancelled queue entry already has an admitted recipient; the persistent
+// workspace lock resumes only after this restored draft is sent or edited.
+function draftRouting(agents: AgentInfo[], lock: string | undefined, draft: ComposerDraft) {
+  if (!draft.target) return resolveTargetState(agents, lock, draft.text);
+  const recovered = agents.find((a) => a.id === draft.target || a.name === draft.target);
+  return { ...resolveTargetState(agents, recovered?.id, ""), sendTarget: draft.target };
+}
 
 function sameDraft(a: ComposerDraft, b: ComposerDraft): boolean {
   return (
     a.text === b.text &&
     a.target === b.target &&
+    a.rounds === b.rounds &&
     a.quote === b.quote &&
     a.images.length === b.images.length &&
     a.images.every((image, index) => image === b.images[index])
@@ -49,6 +69,7 @@ type DraftConnection = Pick<
 
 export function useComposerDraft({
   workspaceId,
+  agents = EMPTY_AGENTS,
   selectedWsId,
   hasComposer,
   sealed,
@@ -58,6 +79,7 @@ export function useComposerDraft({
   setNotice,
   dismissSuggestions,
 }: DraftConnection & {
+  agents?: AgentInfo[];
   workspaceId: string | null;
   selectedWsId: RefObject<string | null>;
   hasComposer: boolean;
@@ -77,6 +99,14 @@ export function useComposerDraft({
   const revisionRef = useRef(0);
   const focusOnOpen = useRef<string | null>(null);
   const [visibleDraft, setVisibleDraft] = useState(EMPTY_DRAFT);
+  const [lockedTargets, setLockedTargets] = useState<Record<string, string>>({});
+  const lockedId = workspaceId ? lockedTargets[workspaceId] : undefined;
+  const agentsRef = useRef(agents);
+  agentsRef.current = agents;
+  const targetState = useMemo(
+    () => draftRouting(agents, lockedId, visibleDraft),
+    [agents, lockedId, visibleDraft],
+  );
   const [sending, setSending] = useState(false);
   const [uploading, setUploading] = useState(false);
   const sendingRef = useRef(false);
@@ -85,6 +115,12 @@ export function useComposerDraft({
   // same batch as a field edit or a workspace switch.
   const storeDraft = useCallback(
     (wsId: string, draft: ComposerDraft, activeQuoteEdited = false): VersionedDraft => {
+      if (
+        draft.rounds &&
+        activeRef.current === wsId &&
+        resolveTargetState(agentsRef.current, null, draft.text).targetAgents.length < 2
+      )
+        draft = { ...draft, rounds: 0 };
       const previous = draftsRef.current.get(wsId);
       if (!activeQuoteEdited && previous && sameDraft(previous, draft)) return previous;
       const stored = { ...draft, revision: ++revisionRef.current };
@@ -98,6 +134,10 @@ export function useComposerDraft({
     (wsId: string) => draftsRef.current.get(wsId) ?? storeDraft(wsId, EMPTY_DRAFT),
     [storeDraft],
   );
+  const setDiscussionRounds = (rounds: DiscussionRounds) => {
+    const wsId = activeRef.current;
+    if (wsId) storeDraft(wsId, { ...captureDraft(wsId), rounds });
+  };
   const presentDraft = useCallback(
     (draft: ComposerDraft, focus: boolean) => {
       setVisibleDraft(draft);
@@ -144,6 +184,36 @@ export function useComposerDraft({
       if (wsId) applyDraft(wsId, { ...captureDraft(wsId), text, target: null }, true);
     },
     [applyDraft, captureDraft],
+  );
+
+  const handleSelectTarget = useCallback(
+    (id: string | null) => {
+      const wsId = activeRef.current;
+      if (!wsId || sealedRef.current) return;
+      setLockedTargets((prev) => {
+        const next = { ...prev };
+        if (id) next[wsId] = id;
+        else delete next[wsId];
+        return next;
+      });
+      const agents = agentsRef.current;
+      const chosen = agents.find((a) => a.id === id) ?? getDefaultAgent(agents);
+      const draft = captureDraft(wsId);
+      if (chosen) {
+        const text = clearConflictingMention(draft.text, chosen, agents);
+        if (text !== draft.text || draft.target) replaceComposerText(text);
+      }
+      textareaRef.current?.focus();
+    },
+    [captureDraft, replaceComposerText],
+  );
+  const handleMentionAgent = useCallback(
+    (agent: AgentInfo) => {
+      const agents = agentsRef.current;
+      if (agents.some((a) => a.id === agent.id))
+        handleSelectTarget(getDefaultAgent(agents)?.id === agent.id ? null : agent.id);
+    },
+    [handleSelectTarget],
   );
 
   const appendTextForWorkspace = useCallback(
@@ -232,9 +302,7 @@ export function useComposerDraft({
         else if (outcome.kind === "unknown") {
           if (outcome.removed) cancelled = message;
           else {
-            showError(
-              "Queue cancellation is unconfirmed. Check the queue before retrying; your draft is unchanged.",
-            );
+            showError(t("queueCancelUnconfirmed"));
             return;
           }
         } else return;
@@ -262,7 +330,7 @@ export function useComposerDraft({
         // recovered draft for the next successful send of that newer one.
         if (draftsRef.current.get(wsId)?.revision !== authorized.revision) {
           recoveredDraftsRef.current.set(wsId, recovered);
-          setNotice("Newer draft kept; the cancelled draft will return after this draft is sent.");
+          setNotice(t("newerDraftKept"));
           return;
         }
         recoveredDraftsRef.current.delete(wsId);
@@ -283,6 +351,7 @@ export function useComposerDraft({
     if (!wsId || sealedRef.current || sendingRef.current) return;
     const submitted = captureDraft(wsId);
     const text = submitted.text.trim();
+    const routing = draftRouting(agentsRef.current, lockedId, submitted);
     if (!text && !submitted.images.length) return;
     const pickedQuote = activeQuoteRef.current;
     const quote = pickedQuote ?? submitted.quote;
@@ -301,7 +370,7 @@ export function useComposerDraft({
           );
         } catch (e) {
           console.error("Image upload failed:", e);
-          showError(`Image upload failed: ${e instanceof Error ? e.message : String(e)}`);
+          showError(t("imageUploadFailed", { error: e instanceof Error ? e.message : String(e) }));
           return;
         } finally {
           setUploading(false);
@@ -310,7 +379,7 @@ export function useComposerDraft({
       outcome = await sendMessage(
         wsId,
         text,
-        submitted.target ?? undefined,
+        routing.sendTarget,
         images,
         quote
           ? {
@@ -322,6 +391,7 @@ export function useComposerDraft({
             }
           : undefined,
         "composer",
+        routing.targetAgents.length > 1 ? (submitted.rounds ?? 0) : undefined,
       );
     } finally {
       sendingRef.current = false;
@@ -341,7 +411,7 @@ export function useComposerDraft({
     for (const image of submitted.images) {
       if (image.file && !recovered?.images.includes(image)) URL.revokeObjectURL(image.preview);
     }
-  }, [applyDraft, captureDraft, sendMessage, showError, updateActiveQuote]);
+  }, [applyDraft, captureDraft, sendMessage, showError, updateActiveQuote, lockedId]);
 
   return {
     textareaRef,
@@ -359,8 +429,11 @@ export function useComposerDraft({
     uploading,
     quotedMsg: activeQuote ?? visibleDraft.quote,
     pendingImages: visibleDraft.images,
-    targetOverride: visibleDraft.target,
-    mentionTarget: visibleDraft.text.match(/(?:^|\s)@(\S+)/)?.[1] ?? null,
+    targetState,
+    discussionRounds: visibleDraft.rounds ?? 0,
+    setDiscussionRounds,
+    handleSelectTarget,
+    handleMentionAgent,
     hasInput: visibleDraft.text.trim().length > 0,
   };
 }

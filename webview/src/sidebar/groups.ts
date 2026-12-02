@@ -1,4 +1,5 @@
 import type { Project, Workspace } from "../state/useServer";
+import { tWorkspace } from "../i18n/workspace";
 import { sessionState } from "../panels/scope";
 import { agentState, isAgentActive } from "../workspace/agents";
 import { sessionAttention } from "./attention";
@@ -66,6 +67,7 @@ export function archivedWorkspaces(workspaces: Workspace[], projects: Project[] 
 export function groupWorkspaces(
   workspaces: Workspace[],
   projects: Project[] = [],
+  noPathLabel = tWorkspace("noPath"),
 ): WorkspaceGroup[] {
   const byId = new Map(projects.map((p) => [p.id, p]));
   const byKey = new Map<string, { live: Workspace[]; archived: Workspace[] }>();
@@ -87,9 +89,11 @@ export function groupWorkspaces(
       (a, b) => isLead(b) - isLead(a) || b.createdAt - a.createdAt || a.id.localeCompare(b.id),
     );
     archived.sort((a, b) => lastActive(b) - lastActive(a));
+    const folderLabel =
+      key === "(no path)" ? noPathLabel : (key.split("/").filter(Boolean).pop() ?? key);
     groups.push({
       key,
-      label: project?.name ?? key.split("/").filter(Boolean).pop() ?? key,
+      label: project?.name ?? folderLabel,
       ...(project && { project }),
       workspaces: live,
       archived,

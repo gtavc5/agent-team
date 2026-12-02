@@ -218,6 +218,14 @@ describe("render cost of a live transcript", { tags: ["app-detail"] }, () => {
     count.mockClear();
     typeDraft("fix @Al");
     expect(count).not.toHaveBeenCalled();
+    sock.receive({
+      type: "agent_activity",
+      workspaceId: "w1",
+      agentId: AGENT.id,
+      activity: "compacting context",
+    });
+    frame();
+    expect(count).toHaveBeenCalledOnce();
   });
 });
 

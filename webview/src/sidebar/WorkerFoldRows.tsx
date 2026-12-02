@@ -1,3 +1,4 @@
+import { useWorkspaceT } from "../i18n/workspace";
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import type { Workspace } from "../state/useServer";
 import {
@@ -122,6 +123,7 @@ export function WorkerFoldRows({
   folding: ReturnType<typeof useWorkerFolding>;
   renderRow: (workspace: Workspace) => ReactNode;
 }) {
+  const tr = useWorkspaceT();
   const { idle, visible, foldable, idleOpen, toggleIdle, foldIdle } = folding.rows(group, items);
   return (
     <>
@@ -133,26 +135,44 @@ export function WorkerFoldRows({
               type="button"
               className="ws-idle-toggle"
               aria-expanded={idleOpen}
-              aria-label={`${idleOpen ? "Hide" : "Show"} ${idle.length} folded session${idle.length === 1 ? "" : "s"}`}
-              title={`${idleOpen ? "Hide" : "Show"} ${idle.length} folded session${idle.length === 1 ? "" : "s"}`}
+              aria-label={
+                idleOpen
+                  ? tr(idle.length === 1 ? "hideFoldedSession" : "hideFoldedSessions", {
+                      count: idle.length,
+                    })
+                  : tr(idle.length === 1 ? "showFoldedSession" : "showFoldedSessions", {
+                      count: idle.length,
+                    })
+              }
+              title={
+                idleOpen
+                  ? tr(idle.length === 1 ? "hideFoldedSession" : "hideFoldedSessions", {
+                      count: idle.length,
+                    })
+                  : tr(idle.length === 1 ? "showFoldedSession" : "showFoldedSessions", {
+                      count: idle.length,
+                    })
+              }
               onClick={toggleIdle}
             >
               <span className="events-toggle" aria-hidden="true">
                 ▸
               </span>
-              <span className="ws-idle-label">... ({idle.length})</span>
+              <span className="ws-idle-label">{tr("idleSessions", { count: idle.length })}</span>
             </button>
             {foldable.length > 0 && (
               <button
                 type="button"
                 className="ws-idle-fold"
-                title={`Fold ${foldable.length} idle session${foldable.length === 1 ? "" : "s"}`}
+                title={tr(foldable.length === 1 ? "foldIdleTitle" : "foldIdlePluralTitle", {
+                  count: foldable.length,
+                })}
                 onClick={(e) => {
                   e.stopPropagation();
                   foldIdle();
                 }}
               >
-                Fold (+{foldable.length})
+                {tr("foldMoreIdle", { count: foldable.length })}
               </button>
             )}
           </div>
@@ -161,7 +181,7 @@ export function WorkerFoldRows({
       ) : foldable.length > 0 ? (
         <div className="ws-idle-row">
           <button type="button" className="ws-idle-toggle" onClick={foldIdle}>
-            Fold ({foldable.length})
+            {tr("foldIdle", { count: foldable.length })}
           </button>
         </div>
       ) : null}

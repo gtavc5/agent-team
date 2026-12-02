@@ -1,5 +1,17 @@
+import { useT } from "../i18n/chat";
 import { Component, type ReactNode } from "react";
 
+function MessageRenderError({ id }: { id: string }) {
+  const tr = useT();
+  return (
+    <div id={id} className="message-render-error" tabIndex={-1}>
+      {tr("renderError")}
+    </div>
+  );
+}
+
+// One broken message (an old persisted event missing a field, an unexpected
+// shape) must not blank the whole transcript.
 export class MessageBoundary extends Component<
   { children: ReactNode; messageId: string },
   { failed: boolean }
@@ -13,11 +25,7 @@ export class MessageBoundary extends Component<
   }
   render(): ReactNode {
     if (this.state.failed) {
-      return (
-        <div id={`msg-${this.props.messageId}`} className="message-render-error" tabIndex={-1}>
-          This message could not be rendered.
-        </div>
-      );
+      return <MessageRenderError id={`msg-${this.props.messageId}`} />;
     }
     return this.props.children;
   }
