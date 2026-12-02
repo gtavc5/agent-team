@@ -13,6 +13,7 @@ import { ACP } from "./acp/auth";
 import {
   acpCheckpointDetector,
   projectAcpReminders,
+  readAcpSessionId,
   type AcpReminder,
 } from "./acp/checkpoint-reminder";
 import type * as Wire from "./panel-dispatch";
@@ -290,11 +291,7 @@ export default function piExtension(pi: ExtensionAPI) {
         { role: "user", content: [{ type: "text", text: event.prompt }] },
         token,
       );
-      reminder = checkpointReminder(
-        ctx.sessionManager,
-        [options.sections.agent_team_panel, instructions ?? ""],
-        next,
-      );
+      reminder = checkpointReminder(ctx.sessionManager, options.sections, next);
     }
 
     if (!pair) {
@@ -351,11 +348,19 @@ export default function piExtension(pi: ExtensionAPI) {
     if (authenticated) return { message: authenticated as typeof message };
   });
 
-  pi.on("context", ({ messages }, ctx) => {
+  pi.on("context", ({ messages }) => {
     pendingReminder = undefined;
     const projected = recovery.projectPiRecoveryContext(messages) as typeof messages | undefined;
-    projectAcpReminders(projected ?? messages, ctx.model?.provider === ACP);
     return projected && { messages: projected };
+  });
+
+  pi.on("context_with_system", ({ messages }, ctx) => {
+    projectAcpReminders(
+      messages,
+      ctx.model?.provider === ACP
+        ? () => readAcpSessionId(env.PI_CODING_AGENT_DIR, ctx.sessionManager.getSessionId())
+        : undefined,
+    );
   });
 
   pi.on("turn_end", async (event, ctx) => {
