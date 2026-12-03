@@ -9,7 +9,7 @@ import { emptyUsage } from "./fakes";
 import { codexFields, withId } from "./fixtures/codex-wire";
 import { CodexSession } from "../../src/session/codex";
 import type { RpcMessage, ThreadItem, Transport, UserInput } from "../../src/session/codex-rpc";
-import type { StreamEvent } from "../../src/session/types";
+import type { StreamEvent, UiDialogRequest } from "../../src/session/types";
 import { HostRegistry, LocalHost } from "../../src/session/host";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
 import { summarizeMessage, toWireMessage } from "../../src/workspace/summary";
@@ -158,11 +158,19 @@ class FakeServer {
     this.notify("turn/started", { ...withId("turn/started", "turn", id), threadId: "thr_1" });
   }
 
+  turnCompletedLine(status = "completed", error: unknown = null, id = "turn_1") {
+    return {
+      method: "turn/completed",
+      params: {
+        ...codexFields("turn/completed"),
+        ...withId("turn/completed", "turn", id, { status, error }),
+        threadId: "thr_1",
+      },
+    };
+  }
+
   completeTurn(status = "completed", error: unknown = null, id = `turn_${this.turns()}`): void {
-    this.notify("turn/completed", {
-      ...withId("turn/completed", "turn", id, { status, error }),
-      threadId: "thr_1",
-    });
+    this.notify("turn/completed", this.turnCompletedLine(status, error, id).params);
   }
 
   item(
@@ -256,6 +264,23 @@ async function sendWorkspaceTurn(ws: Workspace, text: string) {
   await ws.sendMessage(text);
   server.startTurn();
 }
+
+function localRegistry() {
+  const host = new LocalHost("local", "Local");
+  const registry = new HostRegistry();
+  registry.register(host);
+  return { host, registry };
+}
+
+const toolCall = (tool: string, args: unknown, extra: Record<string, unknown> = {}) =>
+  server.request("item/tool/call", {
+    ...codexFields("item/tool/call"),
+    threadId: "thr_1",
+    turnId: "turn_1",
+    tool,
+    arguments: args,
+    ...extra,
+  });
 
 const turnInputTexts = () =>
   server.sent("turn/start").map((p) => (p.input as Array<{ text: string }>)[0].text);
@@ -557,9 +582,7 @@ describe("codex app-server session", () => {
     expect(server.sent("thread/resume")).toEqual([expect.objectContaining({ threadId: "thr_1" })]);
   });
   it("snapshots reasoning from item start, even before or without a summary", async () => {
-    const host = new LocalHost("local", "Local");
-    const registry = new HostRegistry();
-    registry.register(host);
+    const { host, registry } = localRegistry();
     const ws = new Workspace("w", "Workspace", "p", "local", "/tmp", registry);
     ws.addAgent("A", "gpt-6-astra", "A", "#888", { backend: "codex" });
     const clock = vi.spyOn(Date, "now");
@@ -630,20 +653,11 @@ describe("codex app-server session", () => {
     session.setPanelTools(echoTools(handler));
     await session.send("hi");
     const call = (args: unknown, extra: Record<string, unknown> = {}) =>
-      server.request("item/tool/call", {
-        ...codexFields("item/tool/call"),
-        threadId: "thr_1",
-        turnId: "turn_1",
-        tool: "echo",
-        arguments: args,
-        ...extra,
-      });
-    const invalid = (await call({ text: 3 })) as {
-      success: boolean;
-      contentItems: Array<{ text: string }>;
-    };
-    expect(invalid.success).toBe(false);
-    expect(invalid.contentItems[0].text).toContain("text");
+      toolCall("echo", args, extra);
+    expect(await call({ text: 3 })).toMatchObject({
+      success: false,
+      contentItems: [{ text: expect.stringContaining("text") as string }],
+    });
     expect(await call({ text: "hi" }, { tool: "start_session" })).toMatchObject({ success: false });
     // A subagent's thread has none of them.
     expect(await call({ text: "hi" }, { threadId: "thr_sub" })).toMatchObject({ success: false });
@@ -691,14 +705,7 @@ describe("codex app-server session", () => {
     expect(server.sent("thread/start")[0].dynamicTools).toMatchObject([
       { name: "panel", tools: [{ name: "ask_questions" }, { name: "schedule_message" }] },
     ]);
-    const call = (args: object) =>
-      server.request("item/tool/call", {
-        ...codexFields("item/tool/call"),
-        threadId: "thr_1",
-        turnId: "turn_1",
-        tool: "schedule_message",
-        arguments: args,
-      });
+    const call = (args: object) => toolCall("schedule_message", args);
     expect(await call({ action: "cancel", id: "one", workspaceId: "elsewhere" })).toMatchObject({
       success: false,
     });
@@ -751,13 +758,7 @@ describe("codex app-server session", () => {
         { id: "two", selected: ["B", "C"], other: "another" },
       ];
       if (outcome === "timeout") vi.useFakeTimers();
-      const result = server.request("item/tool/call", {
-        ...codexFields("item/tool/call"),
-        threadId: "thr_1",
-        turnId: "turn_1",
-        tool: "ask_questions",
-        arguments: { questions },
-      });
+      const result = toolCall("ask_questions", { questions });
       const [dialog] = session.pendingUiDialogs;
       const reply = (values: object) =>
         session.respondToUiDialog(dialog.requestId, { requestId: dialog.requestId, ...values });
@@ -1292,12 +1293,7 @@ describe("codex session races", () => {
     const unknown = capture(session, "steer_outcome_unknown");
     await sendAndStart(session, "first");
     server.reject("turn/steer", "activeTurnNotSteerable");
-    server.after["turn/steer"] = [
-      {
-        method: "turn/completed",
-        params: { ...withId("turn/completed", "turn", "turn_1"), threadId: "thr_1" },
-      },
-    ];
+    server.after["turn/steer"] = [server.turnCompletedLine()];
     expect(await session.steer("extra", "m1", "user", "turn_1")).toBe(false);
     expect(session.isRunning).toBe(false);
     expect(unknown).toEqual([]);
@@ -1410,18 +1406,10 @@ describe("codex session races", () => {
 
 describe("codex steering through the workspace", () => {
   const removed: string[] = [];
-  function localRegistry() {
-    const registry = new HostRegistry();
-    registry.register(new LocalHost("local", "Local"));
-    return registry;
-  }
-  const workspaceCallbacks: WorkspaceCallbacks = {
-    onNewMessage: () => {},
-    onStreamEvent: () => {},
-    onMessageDone: () => {},
-  };
+  const noop = () => {};
+  const workspaceCallbacks = { onNewMessage: noop, onStreamEvent: noop, onMessageDone: noop };
   function makeWorkspace(callbacks: Partial<WorkspaceCallbacks> = {}) {
-    const ws = new Workspace("ws", "t", "p", "local", "/tmp", localRegistry(), {
+    const ws = new Workspace("ws", "t", "p", "local", "/tmp", localRegistry().registry, {
       ...workspaceCallbacks,
       ...callbacks,
     });
@@ -1470,17 +1458,7 @@ describe("codex steering through the workspace", () => {
       const idle: boolean[] = [];
       const ws = workspaceWithRemovalLog({ onAgentIdle: () => idle.push(ws.isIdle) });
       if (lost) server.hold.add("turn/start");
-      else
-        server.after["turn/start"] = [
-          {
-            method: "turn/completed",
-            params: {
-              ...codexFields("turn/completed"),
-              ...withId("turn/completed", "turn", "turn_1", { status: "completed" }),
-              threadId: "thr_1",
-            },
-          },
-        ];
+      else server.after["turn/start"] = [server.turnCompletedLine()];
       const sending = ws.sendMessage("first");
       if (lost) {
         await flush();
@@ -1506,9 +1484,9 @@ describe("codex steering through the workspace", () => {
           text: "Panel recovery details.",
           recovery: { outageId: "outage-batch", supersedes: ["prior-attempt"] },
         },
-        stage: () => {},
-        rollback: () => {},
-        committed: () => {},
+        stage: noop,
+        rollback: noop,
+        committed: noop,
       });
     const onReportDeliveryState = vi.fn<NonNullable<WorkspaceCallbacks["onReportDeliveryState"]>>();
     const live: ReturnType<typeof toWireMessage>[] = [];
@@ -1555,12 +1533,9 @@ describe("codex steering through the workspace", () => {
     server.startTurn();
     server.userMessage("paired-user", null);
     server.completeTurn();
-    expect(onReportDeliveryState.mock.calls.map(([id, state]) => [id, state])).toEqual([
-      ["outage-batch", "enqueued"],
-      ["outage-batch", "dispatching"],
-      ["outage-batch", "sent_to_pi"],
-      ["outage-batch", "settled"],
-    ]);
+    expect(onReportDeliveryState.mock.calls.map(([id, state]) => [id, state])).toEqual(
+      ["enqueued", "dispatching", "sent_to_pi", "settled"].map((s) => ["outage-batch", s]),
+    );
   });
 
   it("steers a message into the running turn and answers it in a reply of its own", async () => {
@@ -1631,12 +1606,11 @@ describe("codex steering through the workspace", () => {
         2: "queued",
         5: { steering: false, canPromote: true },
       });
-      expect(
-        ws
-          .getMessages()
-          .filter((m) => m.status === "queued")
-          .map(toWireMessage),
-      ).toMatchObject([
+      const queued = ws
+        .getMessages()
+        .filter((m) => m.status === "queued")
+        .map(toWireMessage);
+      expect(queued).toMatchObject([
         { content: "second", canPromote: true },
         { content: "third", canPromote: true },
       ]);
@@ -1719,10 +1693,8 @@ describe("codex steering through the workspace", () => {
     ws.pauseAgent(id, 0);
     await ws.sendMessage("behind");
     expect(server.sent("turn/steer")).toEqual([]);
-    expect(ws.messages.filter((m) => m.status === "queued").map((m) => m.content)).toEqual([
-      "held",
-      "behind",
-    ]);
+    const queued = ws.messages.filter((m) => m.status === "queued").map((m) => m.content);
+    expect(queued).toEqual(["held", "behind"]);
   });
 
   it("does not replay a manual steer fenced before the Hub restarted", async () => {
@@ -1734,7 +1706,7 @@ describe("codex steering through the workspace", () => {
     for (const status of ["dispatching", "queued"] as const) {
       // A pre-promotion Codex cache used queued + steering for the same uncertain write.
       saved.messages!.find((m) => m.id === pending.id)!.status = status;
-      const restored = Workspace.fromState(saved, localRegistry(), workspaceCallbacks);
+      const restored = Workspace.fromState(saved, localRegistry().registry, workspaceCallbacks);
       restored.settlePlainDispatchingOnRestore();
       const second = restored.findMessage(pending.id)!;
       expect(second.status).toBe("outcome_unknown");
@@ -1769,4 +1741,41 @@ describe("codex steering through the workspace", () => {
     expect(entry.delivered?.id).toBe(note.id);
     expect(entry.input?.id).toBe(note.id);
   });
+
+  it.each(["new", "restored"] as const)(
+    "routes Codex ask_questions dialogs with real identity for %s sessions",
+    async (mode) => {
+      const requested: UiDialogRequest[] = [];
+      const resolved: unknown[] = [];
+      const cb: Partial<WorkspaceCallbacks> = {
+        onUiDialogRequest: (d) => requested.push(d),
+        onUiDialogResolved: (d) => resolved.push(d),
+      };
+      let { ws, agent } = makeWorkspace(cb);
+      if (mode === "restored") {
+        const saved = structuredClone(ws.getState());
+        delete saved.agents[0].session.config.agentId;
+        ws = Workspace.fromState(saved, localRegistry().registry, { ...workspaceCallbacks, ...cb });
+        agent = ws.resolveAgent()!.info;
+      }
+      const session = ws.agents.get(agent.id)!.session;
+      session.setPanelTools?.(standaloneToolset());
+      await sendWorkspaceTurn(ws, "ask");
+      const questions = [{ id: "q1", question: "Proceed?", options: [{ label: "Yes" }] }];
+      const answers = [{ id: "q1", selected: ["Yes"] }];
+      const call = toolCall("ask_questions", { questions });
+      const [dialog] = requested;
+      expect(dialog).toMatchObject({ workspaceId: ws.id, agentId: agent.id });
+      expect(ws.getPendingDialogs()).toEqual([dialog]);
+      const { workspaceId, agentId, processGeneration, requestId } = dialog;
+      ws.respondToUiDialog(agentId, processGeneration, requestId, { requestId, answers });
+      const res = (await call) as { contentItems: { text: string }[] };
+      expect(JSON.parse(res.contentItems[0].text)).toEqual({ status: "answered", answers });
+      expect(resolved).toEqual([{ workspaceId, agentId, processGeneration, requestId }]);
+      expect(ws.getPendingDialogs()).toEqual([]);
+      session.emit("ui_dialog_request", { ...dialog, workspaceId: "", agentId: "" });
+      expect(requested.at(-1)).toEqual(dialog);
+      expect(ws.getPendingDialogs()).toEqual([dialog]);
+    },
+  );
 });

@@ -215,24 +215,25 @@ export class LocalHost implements Host {
     restored?: SessionState,
   ): HostSessionHandle {
     if (this.closing) throw new Error("LocalHost is closing");
-    const recorder = this.workspaceUsageRecorder(config.workspaceId);
+    const cfg = { ...config, agentId };
+    const recorder = this.workspaceUsageRecorder(cfg.workspaceId);
     let session: HostSessionHandle;
-    if (config.backend === "codex") {
+    if (cfg.backend === "codex") {
       session = restored
-        ? CodexSession.fromState(restored, recorder)
-        : new CodexSession(config, recorder);
-    } else if (config.backend === "pi") {
+        ? CodexSession.fromState({ ...restored, config: cfg }, recorder)
+        : new CodexSession(cfg, recorder);
+    } else if (cfg.backend === "pi") {
       const options = {
         ...this.piOptions(),
         recordUsage: recorder?.recordUsage,
       };
       session = restored
-        ? PiSession.fromState({ ...restored, config: { ...config, agentId } }, options)
-        : new PiSession({ ...config, agentId }, options);
+        ? PiSession.fromState({ ...restored, config: cfg }, options)
+        : new PiSession(cfg, options);
     } else if (restored) {
       session = new ReadOnlyLegacySession(restored);
     } else {
-      throw new Error(`Backend "${config.backend ?? "unknown"}" cannot create new sessions`);
+      throw new Error(`Backend "${cfg.backend ?? "unknown"}" cannot create new sessions`);
     }
     return this.track(agentId, session);
   }

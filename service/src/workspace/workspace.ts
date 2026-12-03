@@ -1277,11 +1277,12 @@ export class Workspace {
       this.cb?.onExtensionUi?.(event);
     });
     session.on("ui_dialog_request", (dialog: UiDialogRequest) => {
+      const normalized = { ...dialog, workspaceId: this.id, agentId };
       this.pendingDialogs.set(
-        dialogKey(agentId, dialog.processGeneration, dialog.requestId),
-        dialog,
+        dialogKey(agentId, normalized.processGeneration, normalized.requestId),
+        normalized,
       );
-      this.cb?.onUiDialogRequest?.(dialog);
+      this.cb?.onUiDialogRequest?.(normalized);
     });
     session.on("ui_dialog_resolved", (dialog: UiDialogRequest) => {
       if (
