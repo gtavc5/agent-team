@@ -1,7 +1,10 @@
 import http from "node:http";
+import type { Server as TlsServer, TLSSocket } from "node:tls";
+import { credentials, frame, rawH2Server } from "./helpers/raw-h2";
 import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { text as readBody } from "node:stream/consumers";
 import { performance } from "node:perf_hooks";
 import { brotliCompressSync, gzipSync } from "node:zlib";
 import { afterEach, expect, it, vi } from "vitest";
@@ -21,18 +24,22 @@ afterEach(async () => {
   for (const close of clean.splice(0).reverse()) await close();
 });
 async function setup(
-  handler: (req: http.IncomingMessage, res: http.ServerResponse) => void | Promise<void>,
+  handler:
+    TlsServer | ((req: http.IncomingMessage, res: http.ServerResponse) => void | Promise<void>),
   opts: Partial<CcpaProxyOptions> = {},
 ) {
   const baseDir = testDirectory("ccpa-proxy-");
-  const origin = http.createServer((req, res) => {
-    void Promise.resolve(handler(req, res)).catch(() => res.destroy());
-  });
+  const origin =
+    typeof handler === "function"
+      ? http.createServer((req, res) => {
+          void Promise.resolve(handler(req, res)).catch(() => res.destroy());
+        })
+      : handler;
   const port = await listenOnLoopback(origin);
   clean.push(() => closeLoopback(origin));
   const proxy = await startCcpaProxy({
     baseDir,
-    upstreamUrl: `http://127.0.0.1:${port}`,
+    upstreamUrl: `${typeof handler === "function" ? "http" : "https"}://127.0.0.1:${port}`,
     ...opts,
   });
   let closing: Promise<void> | undefined;
@@ -47,10 +54,15 @@ async function setup(
   return { baseDir, proxy, post, close, log: path.join(baseDir, "logs/ccpa-proxy-metrics.jsonl") };
 }
 
-async function readBody(message: http.IncomingMessage) {
-  const chunks = [];
-  for await (const chunk of message) chunks.push(chunk);
-  return Buffer.concat(chunks).toString();
+function postOp(url: string, op: string, payload: object = { model: "sample" }) {
+  return fetch(`${url}/v1internal:${op}`, { method: "POST", body: JSON.stringify(payload) });
+}
+
+async function metrics(log: string): Promise<MetricRow[]> {
+  return (await readFile(log, "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as MetricRow);
 }
 
 async function expectPostStatuses(post: () => Promise<Response>, statuses: number[]) {
@@ -82,6 +94,7 @@ it("retries exactly one pre-header reset, forwards the original request, and rec
   expect(JSON.parse(logText.trim())).toMatchObject({
     attempts: 2,
     proxyRetryRecovered: true,
+    errorCode: "ECONNRESET",
     bytesOut: 15,
   });
 }, 10000);
@@ -103,39 +116,28 @@ it.each([
       });
       const first = vi.fn(),
         second = vi.fn();
-      const send = (url: string) =>
-        fetch(`${url}/v1internal:${operation}`, { method: "POST", body: '{"model":"sample"}' });
+      const send = (url: string) => postOp(url, operation);
       const one = proxy.registerSession(() => first),
         two = proxy.registerSession(() => second);
       const failure = await send(one.url);
       expect(failure.status).toBe(502);
       expect(await failure.json()).toEqual({ error: "pre_header_eof" });
+      const observed = { kind: "proxy_error", operation, attempts: 2 };
       expect(first).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({
-          kind: "proxy_error",
-          operation,
-          status: 502,
-          errorClass: "pre_header_eof",
-          attempts: 2,
-        }),
+        expect.objectContaining({ ...observed, status: 502, errorClass: "pre_header_eof" }),
       );
       time = ttl - 1001;
       const paused = await send(two.url);
       expect(paused.status).toBe(503);
       expect(paused.headers.get("retry-after")).toBe("2");
-      expect(await paused.json()).toMatchObject({
-        error: "circuit_breaker",
-        attempts: 2,
-        retryAfterMs: 1001,
-      });
+      const cooldown = { attempts: 2, retryAfterMs: 1001 };
+      expect(await paused.json()).toMatchObject({ error: "circuit_breaker", ...cooldown });
       expect(second).toHaveBeenCalledExactlyOnceWith(
         expect.objectContaining({
-          kind: "proxy_error",
-          operation,
+          ...observed,
+          ...cooldown,
           status: 503,
           errorClass: "circuit_breaker",
-          attempts: 2,
-          retryAfterMs: 1001,
         }),
       );
       expect(calls).toBe(2);
@@ -166,10 +168,7 @@ it("isolates session routes, observes only model-specific exhaustion, and forwar
     resetTime = new Date(at * 1000).toISOString();
   const send = async (url: string, operation: string) => {
     const calls = paths.length;
-    const response = await fetch(`${url}/v1internal:${operation}?alt=sse`, {
-      method: "POST",
-      body: JSON.stringify({ model: "sample" }),
-    });
+    const response = await postOp(url, `${operation}?alt=sse`);
     expect(response.status).toBe(status);
     expect(await response.json()).toEqual(body);
     expect(paths).toHaveLength(calls + 1);
@@ -240,11 +239,7 @@ it("observes SDK error lines without holding or changing a stream and retires pr
   });
   const seen = vi.fn(),
     route = proxy.registerSession(() => seen);
-  const post = () =>
-    fetch(`${route.url}/v1internal:streamGenerateContent`, {
-      method: "POST",
-      body: '{"model":"m"}',
-    });
+  const post = () => postOp(route.url, "streamGenerateContent", { model: "m" });
   try {
     const forwarded = await post();
     expect(forwarded.status).toBe(200);
@@ -332,10 +327,7 @@ it("records only monitor usage on the owning route, from bounded SSE or a JSON r
     url = env.AGY_ACP_CCPA_BASE_URL,
   ) => {
     const op = stream ? "streamGenerateContent?alt=sse" : "generateContent";
-    const response = await fetch(`${url}/v1internal:${op}`, {
-      method: "POST",
-      body: JSON.stringify({ project: "test", model, request }),
-    });
+    const response = await postOp(url!, op, { project: "test", model, request });
     expect(response.status).toBe(status);
     expect(await response.text()).toBe(stream ? sse : json);
   };
@@ -381,11 +373,7 @@ it("records only monitor usage on the owning route, from bounded SSE or a JSON r
   await post(flash, {}, false, route.url);
   await vi.waitFor(() => expect(failed).toHaveBeenCalledOnce());
   await close();
-  const metrics = (await readFile(log, "utf8"))
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line) as MetricRow);
-  const large = metrics.find((row) => row.bytesIn > 2 ** 20);
+  const large = (await metrics(log)).find((row) => row.bytesIn > 2 ** 20);
   expect(large).toMatchObject({ model: sonar });
   expect(observations[1].id).toBe(`monitor:${large?.reqId}`);
 });
@@ -456,9 +444,9 @@ it.each([
           ? []
           : [mode === "blocked" ? "response" : "interrupted"],
   );
-  expect((JSON.parse((await readFile(log, "utf8")).trim()) as MetricRow).errorClass).toBe(
+  expect((await metrics(log)).map((row) => row.errorClass)).toEqual([
     mode === "abort" ? "client_abort" : mode === "retire" ? "retiring" : "mid_stream_eof",
-  );
+  ]);
 });
 
 it("never retries after response headers or bytes", async () => {
@@ -478,11 +466,80 @@ it("never retries after response headers or bytes", async () => {
   await expect(reader.read()).rejects.toThrow();
   await close();
   expect(calls).toBe(1);
-  expect(JSON.parse((await readFile(log, "utf8")).trim())).toMatchObject({
-    errorClass: "mid_stream_eof",
-    attempts: 1,
-  });
+  expect(await metrics(log)).toMatchObject([
+    { errorClass: "mid_stream_eof", errorCode: "ECONNRESET", attempts: 1 },
+  ]);
 });
+
+it.each(["advancing", "silent", "hard deadline", "idle"])(
+  "retires a PING-silent H2 peer: %s",
+  async (mode) => {
+    const ping = deferred(),
+      closed = deferred();
+    const peers: TLSSocket[] = [];
+    let data!: (text: string, end?: boolean) => void;
+    const origin = rawH2Server((socket, type, id) => {
+      if (type === 6) return ping.resolve(); // Deliberately withhold the ACK.
+      if (type !== 1) return;
+      peers.push(socket);
+      socket.write(frame(1, 4, id, Buffer.from([0x88]))); // :status 200
+      if (peers.length > 1) return void socket.write(frame(0, 1, id, Buffer.from("fresh")));
+      socket.once("close", closed.resolve);
+      data = (s, end = false) => {
+        socket.write(frame(0, Number(end), id, Buffer.from(s)));
+      };
+      data("a", mode === "idle");
+    });
+    vi.useFakeTimers({
+      toFake: ["performance", "setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+    });
+    try {
+      const { post, close, log, proxy } = await setup(origin, {
+        ca: credentials.cert,
+        pingIntervalMs: 100,
+        pingTimeoutMs: 100,
+      });
+      const reader = (await post()).body!.getReader();
+      const chunk = async () => Buffer.from((await reader.read()).value!).toString();
+      expect(await chunk()).toBe("a");
+      if (mode === "idle") expect((await reader.read()).done).toBe(true);
+      vi.advanceTimersByTime(100);
+      await ping.promise;
+      vi.advanceTimersByTime(100);
+      expect(proxy.health().activeH2Sessions).toBe(0);
+      if (mode === "idle") await closed.promise; // no further clock advance
+      if (mode === "advancing" || mode === "idle") {
+        expect(await (await post()).text()).toBe("fresh");
+        expect(peers[1]).not.toBe(peers[0]);
+      }
+      if (mode === "advancing" || mode === "hard deadline") {
+        for (let i = 0; i < (mode === "advancing" ? 2 : 6); i++) {
+          data("b");
+          expect(await chunk()).toBe("b");
+          vi.advanceTimersByTime(200);
+        }
+      }
+      if (mode === "advancing") {
+        data("c", true);
+        expect(await chunk()).toBe("c");
+        expect((await reader.read()).done).toBe(true);
+      } else if (mode !== "idle") {
+        if (mode === "silent") vi.advanceTimersByTime(100);
+        await expect(reader.read()).rejects.toThrow();
+      }
+      await closed.promise;
+      await close();
+      if (["silent", "hard deadline"].includes(mode)) {
+        expect(await metrics(log)).toMatchObject([
+          { attempts: 1, errorClass: "mid_stream_eof", errorCode: "ping_timeout" },
+        ]);
+        expect(proxy.health().errors).toEqual({ mid_stream_eof: 1 });
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
 
 it("retains a prior failure when a retry outlasts the TTL, and admits traffic again after expiry", async () => {
   let time = 0;
@@ -525,11 +582,9 @@ it("cancels before headers without retrying or charging the breaker", async () =
   await expect(response).rejects.toThrow();
   await cancelled.promise;
   await close();
-  expect(JSON.parse((await readFile(log, "utf8")).trim())).toMatchObject({
-    attempts: 1,
-    errorClass: "client_abort",
-    circuitBreakerTripped: false,
-  });
+  expect(await metrics(log)).toMatchObject([
+    { attempts: 1, errorClass: "client_abort", circuitBreakerTripped: false },
+  ]);
 });
 
 it("streams uploads over the retry cap before the client finishes sending", async () => {

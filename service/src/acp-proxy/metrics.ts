@@ -27,6 +27,8 @@ export interface MetricRow {
   proxyRetryRecovered: boolean;
   circuitBreakerTripped: boolean;
   errorClass: string | null;
+  // Last transport failure on this request, including a recovered pre-header retry.
+  errorCode: string | null;
   errorElapsedMs: number | null;
   pingRttMs: number | null;
 }
@@ -40,6 +42,23 @@ export interface ProxyHealth {
   circuitBreakerTrips: number;
   perModel: Record<string, number>;
   errors: Record<string, number>;
+}
+
+// Persist only bounded code tokens, never exception text, URLs, or arbitrary cause data.
+export function transportCode(error: unknown): string | null {
+  let code: string | null = null;
+  for (let depth = 0; depth < 4 && error instanceof Error; depth++, error = error.cause) {
+    const value = (error as NodeJS.ErrnoException).code;
+    if (
+      typeof value === "string" &&
+      value.length <= 64 &&
+      /^(?:[A-Z][A-Z0-9_]*|ping_timeout|h2_goaway|pre_header_eof|connect_error|tls_eof)$/.test(
+        value,
+      )
+    )
+      code = value;
+  }
+  return code;
 }
 
 const healthWindow = 1024;

@@ -2,35 +2,15 @@ import { once } from "node:events";
 import http from "node:http";
 import http2 from "node:http2";
 import https from "node:https";
-import net, { type AddressInfo } from "node:net";
+import net from "node:net";
 import { Readable } from "node:stream";
 import { text } from "node:stream/consumers";
-import tls from "node:tls";
+import type { TLSSocket } from "node:tls";
 import { afterEach, expect, it } from "vitest";
-import { closeLoopback } from "./helpers/http-test-scenarios";
+import { closeLoopback, listenOnLoopback } from "./helpers/http-test-scenarios";
 import { UpstreamPool } from "../../src/acp-proxy/pool";
 
-// Public test credentials for loopback servers only.
-const key = `-----BEGIN PRIVATE KEY-----
-MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgxLwv+mMoar7etZz1
-yyxvGGV7UNvJs+h7YJGgepoxNcKhRANCAARAJCsGqbqfYxOeq6EwYlpAzYQwKcY4
-TMbVSBcBVydVZwhJXeEZ8e4HvtCvPPVdeikb5BQyYchqbl99W7cDpHiA
------END PRIVATE KEY-----
-`;
-const cert = `-----BEGIN CERTIFICATE-----
-MIIBmDCCAT+gAwIBAgIUDSxi06uCDso4rfQgesK4cJYaq5swCgYIKoZIzj0EAwIw
-FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTIwMDEwMTAwMDAwMFoXDTQwMDEwMTAw
-MDAwMFowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D
-AQcDQgAEQCQrBqm6n2MTnquhMGJaQM2EMCnGOEzG1UgXAVcnVWcISV3hGfHuB77Q
-rzz1XXopG+QUMmHIam5ffVu3A6R4gKNvMG0wHQYDVR0OBBYEFGREKrtxBTLkfRtc
-BijhiArFapQJMB8GA1UdIwQYMBaAFGREKrtxBTLkfRtcBijhiArFapQJMA8GA1Ud
-EwEB/wQFMAMBAf8wGgYDVR0RBBMwEYIJbG9jYWxob3N0hwR/AAABMAoGCCqGSM49
-BAMCA0cAMEQCIDKrXAGENYGDSb4PJUQHLAwITS71Db5qcFmCL3VCKAsgAiAj6PYH
-JAQ8pt9jK/wxfxzCbCCt73PGTGJzOXlHlRVPQg==
------END CERTIFICATE-----
-`;
-
-const credentials = { key, cert };
+import { credentials, frame, rawH2Server } from "./helpers/raw-h2";
 const empty = Buffer.alloc(0);
 const cleanup: Array<() => void | Promise<void>> = [];
 
@@ -39,60 +19,24 @@ afterEach(async () => {
 });
 
 async function listen(server: net.Server, protocol = "https") {
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
+  const port = await listenOnLoopback(server);
   cleanup.push(() => closeLoopback(server));
-  return `${protocol}://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  return `${protocol}://127.0.0.1:${port}`;
 }
 
 function makePool(upstreamUrl: string, pingIntervalMs = 1000, pingTimeoutMs = 1000) {
-  const pool = new UpstreamPool({ upstreamUrl, ca: cert, pingIntervalMs, pingTimeoutMs });
+  const pool = new UpstreamPool({
+    upstreamUrl,
+    ca: credentials.cert,
+    pingIntervalMs,
+    pingTimeoutMs,
+  });
   cleanup.push(() => pool.close());
   return pool;
 }
 
 function get(pool: UpstreamPool, path = "/", signal = new AbortController().signal) {
   return pool.request("GET", path, {}, empty, signal);
-}
-
-function frame(type: number, flags: number, streamId = 0, payload = empty): Buffer {
-  const header = Buffer.alloc(9);
-  header.writeUIntBE(payload.length, 0, 3);
-  header[3] = type;
-  header[4] = flags;
-  header.writeUInt32BE(streamId, 5);
-  return Buffer.concat([header, payload]);
-}
-
-// Minimal wire peer for behavior Node's normal server API can't produce: suppress
-// automatic PING ACKs or send RST_STREAM without first ending the response.
-function rawH2(socket: tls.TLSSocket, onFrame: (type: number, streamId: number) => void) {
-  socket.on("error", () => {});
-  socket.write(frame(4, 0)); // SETTINGS
-  let input = empty;
-  let seenPreface = false;
-  socket.on("data", (chunk: Buffer) => {
-    input = Buffer.concat([input, chunk]);
-    if (!seenPreface) {
-      if (input.length < 24) return;
-      seenPreface = true;
-      input = input.subarray(24);
-    }
-    while (input.length >= 9) {
-      const size = input.readUIntBE(0, 3) + 9;
-      if (input.length < size) break;
-      const type = input[3];
-      if (type === 4 && input[4] === 0) socket.write(frame(4, 1)); // SETTINGS ACK
-      onFrame(type, input.readUInt32BE(5));
-      input = input.subarray(size);
-    }
-  });
-}
-
-function rawH2Server(onFrame: (socket: tls.TLSSocket, type: number, streamId: number) => void) {
-  return tls.createServer({ ...credentials, ALPNProtocols: ["h2"] }, (socket) => {
-    rawH2(socket, (type, streamId) => onFrame(socket, type, streamId));
-  });
 }
 
 async function expectAbortedBody(stream: NodeJS.ReadableStream, controller: AbortController) {
@@ -134,19 +78,12 @@ it("pools concurrent HTTP/2 streams and waits for response headers, not the resp
 });
 
 it("evicts an active HTTP/2 session on PING timeout and negotiates a healthy replacement", async () => {
-  const healthy = http2.createServer();
-  healthy.on("stream", (stream: http2.ServerHttp2Stream) => {
-    stream.respond({ ":status": 200 });
-    stream.end("healthy");
-  });
-  let connections = 0;
-  const front = tls.createServer({ ...credentials, ALPNProtocols: ["h2"] }, (socket) => {
-    if (++connections > 1) {
-      healthy.emit("connection", socket);
-      return;
-    }
-    // The peer ignores PING while a request is awaiting headers.
-    rawH2(socket, () => {});
+  let silent: TLSSocket | undefined;
+  const front = rawH2Server((socket, type, id) => {
+    silent ??= socket;
+    if (socket === silent || type !== 1) return;
+    socket.write(frame(1, 4, id, Buffer.from([0x88])));
+    socket.write(frame(0, 1, id, Buffer.from("healthy")));
   });
   const pool = makePool(await listen(front), 30, 200);
   await expect(get(pool)).rejects.toMatchObject({ code: "ping_timeout" });

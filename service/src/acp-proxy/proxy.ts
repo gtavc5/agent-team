@@ -12,7 +12,7 @@ import {
   type ObserveRequest,
 } from "./limit-evidence";
 import { UpstreamPool } from "./pool";
-import { ProxyMetrics, type MetricRow, type ProxyHealth } from "./metrics";
+import { ProxyMetrics, transportCode, type MetricRow, type ProxyHealth } from "./metrics";
 import {
   ccpaRequest,
   monitorResponse,
@@ -176,6 +176,7 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
       proxyRetryRecovered: false,
       circuitBreakerTripped: false,
       errorClass: null,
+      errorCode: null,
       errorElapsedMs: null,
       pingRttMs: null,
     };
@@ -323,6 +324,7 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
           reply = await pool.request(method, path, req.headers, body, control.signal);
         } catch (e) {
           control.signal.throwIfAborted();
+          row.errorCode = transportCode(e);
           const kind = transportError(e);
           row.errorClass = kind ?? "upstream_error";
           row.errorElapsedMs = Math.round(performance.now() - attempt);
@@ -459,7 +461,8 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
         row.proxyRetryRecovered = row.attempts > 1 && successful;
         return;
       }
-    } catch {
+    } catch (error) {
+      row.errorCode = transportCode(error);
       row.errorClass = session?.retiring.signal.aborted
         ? "retiring"
         : control.signal.aborted
