@@ -401,11 +401,54 @@ it.each([
   "outage",
   "scheduled",
   "delayed decoder",
+  "empty cut twice",
+  "upstream cut",
+  "terminal then cut",
+  "unobservable retry",
+  "unresolved tool",
 ])("fences queued B on swallowed ACP error: %s", async (scenario) => {
   const base = files.tempDir();
   vi.stubEnv("HOME", base);
   fs.writeFileSync(path.join(base, "config.toml"), "");
   const route = privateAcpRoute();
+  const cut = [
+    "upstream cut",
+    "terminal then cut",
+    "unobservable retry",
+    "unresolved tool",
+  ].includes(scenario);
+  const partial = "The first half of the reply";
+  const received = deferred();
+  const bytes = `data: ${JSON.stringify({
+    response: {
+      candidates: [
+        {
+          content: {
+            parts: [
+              {
+                text: partial,
+                thoughtSignature: "x".repeat(scenario === "unobservable retry" ? 2 ** 20 : 145000),
+              },
+            ],
+          },
+          ...(scenario === "terminal then cut" && { finishReason: "STOP" }),
+        },
+      ],
+    },
+  })}\n\n`;
+  if (cut) {
+    const origin = http.createServer((_req, res) => {
+      res.write(bytes);
+      void received.promise.then(() => res.destroy());
+    });
+    const port = await listenOnLoopback(origin);
+    const proxy = await startCcpaProxy({ baseDir: base, upstreamUrl: `http://127.0.0.1:${port}` });
+    files.cleanup.push(
+      () => closeLoopback(origin),
+      () => proxy.close(),
+    );
+    route.registerSession.mockImplementation((...args) => proxy.registerSession(...args));
+  }
   const model = { provider: "antigravity-acp", id: "gemini-4-neon" };
   const h = piHarness(files, {
     startupModel: model,
@@ -437,7 +480,7 @@ it.each([
   } else await ws.sendMessage(original);
   const first = h.clients[0];
   const fence = deferred();
-  vi.spyOn(first.rpc, "isolateAcp").mockImplementation(async () => {
+  const isolation = vi.spyOn(first.rpc, "isolateAcp").mockImplementation(async () => {
     await fence.promise;
     await first.rpc.shutdown();
   });
@@ -457,12 +500,33 @@ it.each([
           status: 400,
           streamMessage: refusal,
         });
-      if (decoding) observe({ kind: "decoding", model: model.id, drained: decoded.promise });
+      if (cut) {
+        if (scenario === "unobservable retry")
+          observe({ kind: "rejected", model: model.id, status: 403 });
+        const { url } = registration;
+        const res = await fetch(`${url}/v1internal:${stream}`, {
+          method: "POST",
+          body: JSON.stringify({ model: model.id }),
+        });
+        const reader = res.body!.getReader();
+        let size = 0;
+        while (size < bytes.length) size += (await reader.read()).value!.length;
+        received.resolve();
+        await expect(reader.read()).rejects.toThrow();
+        // This callback belongs to an older request on the same primary model.
+        if (scenario === "terminal then cut") observe({ kind: "interrupted", model: model.id });
+      } else if (scenario === "empty cut twice") observe({ kind: "interrupted", model: model.id });
+      else if (decoding) observe({ kind: "decoding", model: model.id, drained: decoded.promise });
       else evidence();
       const event = h.clients[index].event;
       event({
         ...acpFinal,
-        message: { ...acpFinal.message, content: [{ type: "text", text: refusal }] },
+        message: {
+          ...acpFinal.message,
+          content: [
+            { type: "text", text: cut ? partial : scenario === "empty cut twice" ? "" : refusal },
+          ],
+        },
       });
       const stop = scenario === "interrupt" && ws.interruptAll();
       event(piFrame("agent_settled"));
@@ -477,7 +541,8 @@ it.each([
     h.emit(piFrame("agent_start"));
     h.emit(capturedUserEnd(original));
     const tool = acpFrames.find((f) => f.type === "tool_execution_start")!;
-    if (scenario === "carry on") {
+    if (scenario === "unresolved tool") h.emit(tool);
+    if (scenario === "carry on" || scenario === "upstream cut") {
       const from = acpFrames.findIndex(
         (f) => f.type === "message_start" && f.message?.role === "assistant",
       );
@@ -503,6 +568,14 @@ it.each([
         reason: "network",
       };
     await fail(0);
+    if (["terminal then cut", "unobservable retry"].includes(scenario)) {
+      await vi.waitFor(() => expect(prompts()).toEqual([original, "B"]));
+      expect(retire).not.toHaveBeenCalled();
+      expect(isolation).not.toHaveBeenCalled();
+      expect(ws.messages.find((m) => m.content === partial)?.status).toBe("done");
+      expect(h.clients).toHaveLength(1);
+      return;
+    }
     expect(retire).toHaveBeenCalledOnce();
     ws.dequeueNext(state.agents[0].id);
     h.emit(tool);
@@ -530,9 +603,10 @@ it.each([
     expect(live.all("new_message").map((f) => f.message)).toContainEqual(
       expect.objectContaining({ id: b.id, status: b.status, queuedFor: b.queuedFor }),
     );
-    expect(a.content).toContain(refusal);
+    if (scenario === "empty cut twice") expect(a.content).toBe("");
+    else expect(a.content).toContain(cut ? partial : refusal);
     expect(a.events?.filter((e) => e.kind === "tool_use")).toHaveLength(
-      scenario === "carry on" ? 1 : 0,
+      scenario === "carry on" || cut ? 1 : 0,
     );
     expect(live.all("message_done").find((f) => f.messageId === a.id)).toMatchObject({
       status: a.status,
@@ -558,12 +632,18 @@ it.each([
     if (scenario === "stop") await ws.interruptAll();
     fence.resolve();
     await vi.waitFor(() => expect(prompts()).toHaveLength(2));
+    if (scenario === "unresolved tool") {
+      expect(banner.content).toContain("Verify its effects");
+      expect(a.events?.find((e) => e.kind === "tool_use")).not.toHaveProperty("toolResult");
+      expect(prompts()).toEqual([original, "B"]);
+      return;
+    }
     if (scenario === "stop") {
       expect(prompts()).toEqual(["A", "B"]);
       return;
     }
     const retry = prompts()[1];
-    if (scenario === "carry on") expect(retry).toContain("Do not repeat completed actions");
+    if (scenario === "carry on" || cut) expect(retry).toContain("Do not repeat completed actions");
     else expect(retry).toBe(original);
     const resuming = await snapshot();
     expect(resuming.find((m) => m.id === b.id)?.status).toBe("queued");
@@ -573,13 +653,17 @@ it.each([
     const second = h.clients[1];
     second.event(piFrame("agent_start"));
     second.event(capturedUserEnd(retry));
-    if (scenario === "second failure") await fail(1);
+    if (["second failure", "empty cut twice"].includes(scenario)) await fail(1);
     else {
       second.event(acpFinal);
       second.event(piFrame("agent_settled"));
     }
     await vi.waitFor(() => expect(prompts()).toEqual([original, retry, "B"]));
     // Deliver a late old-generation frame while B is actually running.
+    first.rpc.emit(
+      "event",
+      acpFrames.find((f) => f.type === "tool_execution_end")!,
+    );
     first.rpc.emit("event", tool);
     const last = h.clients.at(-1)!;
     last.event(piFrame("agent_start"));
@@ -591,13 +675,14 @@ it.each([
     expect(
       ended
         .filter((m) => m.replyTo === b.id)
-        .map((m) => m.events?.filter((e) => e.kind === "tool_use")),
+        .map((m) => m.events?.filter((e) => e.kind === "tool_use" || e.kind === "tool_result")),
     ).toEqual([[]]);
-    if (scenario === "second failure")
+    if (["second failure", "empty cut twice"].includes(scenario))
       expect(
         ended.flatMap((m) => m.events ?? []).some((e) => e.content.includes("no further retry")),
       ).toBe(true);
   } finally {
+    received.resolve();
     fence.resolve();
   }
 });

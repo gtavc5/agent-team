@@ -13,6 +13,7 @@ export type ProxyFailure = {
 } & ({ status: 502 } | { status: 503; retryAfterMs: number });
 export type CcpaObservation =
   | ProxyFailure
+  | { kind: "streaming" | "interrupted" | "unobserved"; model: string }
   | { kind: "decoding"; model: string; drained: Promise<void> }
   | { kind: "rejected"; model: string; status: number; streamMessage?: string }
   | { kind: "quota"; exhausted: Map<string, number> }
@@ -43,16 +44,20 @@ function decode(bytes: Buffer | undefined, encoding: unknown): unknown {
 // localharness_external 1.5.2, genai iterateResponseStream (api_client_g3.go:494–513,
 // 552–563): both a data: payload and a standalone scanner line decode responseWithError.
 // This is SDK decoder evidence, not a recording of the incident's HTTP body.
-export function streamRejection(line: Buffer, model: string): CcpaObservation | undefined {
-  if (!line.includes('"error"')) return;
+export function streamEvidence(line: Buffer, model: string): CcpaObservation | undefined {
+  if (
+    !line.includes('"error"') &&
+    !line.includes('"finishReason"') &&
+    !line.includes('"promptFeedback"')
+  )
+    return;
   const data = line.toString().trim();
   const sse = data.startsWith("data:");
   try {
     const payload = record(JSON.parse(sse ? data.slice(5) : data));
     // agy's ccpa_connection/proxy_server.py unwraps exactly one response on data: lines.
-    const { code, message } = record(
-      (sse && "response" in payload ? record(payload.response) : payload).error,
-    );
+    const response = sse && "response" in payload ? record(payload.response) : payload;
+    const { code, message } = record(response.error);
     if (
       typeof code === "number" &&
       Number.isInteger(code) &&
@@ -62,6 +67,30 @@ export function streamRejection(line: Buffer, model: string): CcpaObservation | 
       message.length > 0
     )
       return { kind: "rejected", model, status: code, streamMessage: message };
+    if (!sse) return;
+    // googleapis/js-genai e7366108, Chats_Tests_sendMessage_Google_AI_with_text_stream:
+    // usageMetadata also appears mid-stream; the last candidate carries finishReason: STOP.
+    // Prompt blocking can instead yield only first-chunk feedback (GenerateContentResponse).
+    const candidates = response.candidates;
+    const blocked = record(response.promptFeedback).blockReason;
+    if (
+      (Array.isArray(candidates) &&
+        candidates.length &&
+        candidates.every((candidate) => {
+          const r = record(candidate).finishReason;
+          return (
+            typeof r === "string" &&
+            !!r &&
+            r !== "CONTINUATION" &&
+            r !== "FINISH_REASON_UNSPECIFIED"
+          );
+        })) ||
+      ((!candidates || (Array.isArray(candidates) && !candidates.length)) &&
+        typeof blocked === "string" &&
+        !!blocked &&
+        blocked !== "BLOCKED_REASON_UNSPECIFIED")
+    )
+      return { kind: "response", model, limited: false };
   } catch {
     /* Incomplete or non-JSON lines are not API errors. */
   }

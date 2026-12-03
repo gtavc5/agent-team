@@ -163,6 +163,14 @@ export class PiProviderAdapter {
               !turn.primaryModels.has(observation.model)
             )
               return;
+            // Newer primary headers/decoder work fence late evidence from an older
+            // request, but are not themselves proof that the newer retry succeeded.
+            if (request > turn.observed) {
+              turn.decoding = undefined;
+              if (turn.observation?.kind === "interrupted") turn.observation = undefined;
+              turn.observed = request;
+            }
+            if (observation.kind === "streaming") return;
             if (observation.kind === "decoding") {
               if (!turn.decoding || turn.decoding.request <= request) {
                 const decoding = { request, drained: observation.drained };
@@ -174,7 +182,6 @@ export class PiProviderAdapter {
               return;
             }
             if (turn.decoding && turn.decoding.request <= request) turn.decoding = undefined;
-            turn.observed = request;
             turn.observation =
               observation.kind === "proxy_error" ? atReceipt(observation) : observation;
           };
@@ -238,9 +245,16 @@ export class PiProviderAdapter {
       return { resetsAt: futureReset(observation.resetsAt) };
 
     // Pi reports cumulative usage across tool steps, including on a swallowed final rejection.
-    if (observation.kind !== "rejected" || message.stopReason !== "stop") return;
+    if (message.stopReason !== "stop") return;
     if (!Array.isArray(message.content) || message.content.some((b) => b.type === "toolCall"))
       return;
+    if (observation.kind === "interrupted")
+      return {
+        error:
+          "Antigravity ACP stream interrupted (upstream read failed before the reply completed).",
+        refusalText: "",
+      };
+    if (observation.kind !== "rejected") return;
     const text = message.content
       .filter((b) => b.type === "text")
       .map((b) => b.text)

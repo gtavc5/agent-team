@@ -3,9 +3,10 @@ import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { gzipSync } from "node:zlib";
+import { brotliCompressSync, gzipSync } from "node:zlib";
 import { afterEach, expect, it, vi } from "vitest";
 import { startCcpaProxy, type CcpaProxyOptions } from "../../src/acp-proxy/proxy";
+import type { CcpaObservation } from "../../src/acp-proxy/limit-evidence";
 import type { MetricRow } from "../../src/acp-proxy/metrics";
 
 import { deferred } from "./helpers/async";
@@ -249,10 +250,10 @@ it("observes SDK error lines without holding or changing a stream and retires pr
     expect(forwarded.status).toBe(200);
     const reader = forwarded.body!.getReader(),
       bytes = [Buffer.from((await reader.read()).value!)];
-    expect(seen).not.toHaveBeenCalled();
+    expect(seen).toHaveBeenCalledExactlyOnceWith({ kind: "streaming", model: "m" });
     admit.resolve();
     await vi.waitFor(() =>
-      expect(seen).toHaveBeenCalledExactlyOnceWith({
+      expect(seen).toHaveBeenLastCalledWith({
         kind: "rejected",
         model: "m",
         status: 400,
@@ -387,6 +388,77 @@ it("records only monitor usage on the owning route, from bounded SSE or a JSON r
   const large = metrics.find((row) => row.bytesIn > 2 ** 20);
   expect(large).toMatchObject({ model: sonar });
   expect(observations[1].id).toBe(`monitor:${large?.reqId}`);
+});
+
+it.each([
+  "gzip",
+  "br",
+  "gzip padding",
+  "br padding",
+  "retire",
+  "abort",
+  "too large",
+  "continuation",
+  "blocked",
+])("settles only observable, pre-terminal upstream cuts: %s", async (mode) => {
+  const cut = deferred(),
+    upstreamClosed = deferred();
+  const data =
+    mode === "too large"
+      ? `{"text":"${"x".repeat(2 ** 20)}"}`
+      : mode === "blocked"
+        ? '{"promptFeedback":{"blockReason":"SAFETY"}}'
+        : mode === "continuation"
+          ? '{"candidates":[{"finishReason":"CONTINUATION"}],"usageMetadata":{}}'
+          : ["abort", "retire"].includes(mode) || mode.endsWith("padding")
+            ? '{"usageMetadata":{}}'
+            : '{"error":{"code":400,"message":"bad"}}';
+  const sse = `data: ${data}\n\n`;
+  const bytes = mode.endsWith("padding")
+    ? Buffer.concat([(mode.startsWith("br") ? brotliCompressSync : gzipSync)(sse), Buffer.alloc(1)])
+    : mode === "br"
+      ? brotliCompressSync(sse)
+      : mode === "gzip"
+        ? gzipSync(sse).subarray(0, -8)
+        : Buffer.from(sse);
+  const { proxy, close, log } = await setup(async (_req, res) => {
+    res.once("close", upstreamClosed.resolve);
+    if (/^(gzip|br)/.test(mode)) res.setHeader("content-encoding", mode.split(" ")[0]);
+    res.write(bytes);
+    await cut.promise;
+    res.destroy();
+  });
+  const seen = vi.fn<(observation: CcpaObservation) => void>(),
+    route = proxy.registerSession(() => seen);
+  const req = http.request(`${route.url}/v1internal:streamGenerateContent`, { method: "POST" });
+  req.end('{"model":"m"}');
+  const [res] = (await once(req, "response")) as [http.IncomingMessage];
+  let received = 0;
+  res.on("data", (buf: Buffer) => {
+    if ((received += buf.length) !== bytes.length) return;
+    if (mode === "retire") route.dispose();
+    if (mode === "abort") res.destroy();
+    else cut.resolve();
+  });
+  await once(res, "close").catch(() => {});
+  if (mode === "abort") await upstreamClosed.promise;
+  cut.resolve();
+  await close();
+  const result = seen.mock.calls
+    .map(([o]) => o.kind)
+    .filter((k) => !["streaming", "decoding"].includes(k));
+  expect(result).toEqual(
+    ["br", "gzip"].includes(mode)
+      ? ["rejected"]
+      : mode === "too large"
+        ? ["unobserved"]
+        : ["abort", "retire"].includes(mode)
+          ? []
+          : [mode === "blocked" ? "response" : "interrupted"],
+  );
+  expect((JSON.parse((await readFile(log, "utf8")).trim()) as MetricRow).errorClass).toBe(
+    mode === "abort" ? "client_abort" : mode === "retire" ? "retiring" : "mid_stream_eof",
+  );
 });
 
 it("never retries after response headers or bytes", async () => {

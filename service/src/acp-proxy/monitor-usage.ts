@@ -68,21 +68,37 @@ function usage(bytes: Buffer): Tokens | undefined {
 }
 
 function sampleResponse(sse: boolean, onLine: (line: Buffer) => void) {
-  const buffer = Buffer.allocUnsafe(sse ? 64 * 1024 : 1024 * 1024);
+  const cap = 1024 * 1024;
+  let buffer = Buffer.allocUnsafe(sse ? 64 * 1024 : cap);
   let length = 0;
+  let skipped = false;
   const flush = () => {
     if (length && length <= buffer.length) onLine(buffer.subarray(0, length));
     length = 0;
   };
   return {
+    get skipped() {
+      return skipped;
+    },
     write(chunk: Buffer) {
       for (let offset = 0; offset < chunk.length;) {
         const lf = sse ? chunk.indexOf(10, offset) : -1;
         const end = lf < 0 ? chunk.length : lf;
-        if (length + end - offset <= buffer.length) {
+        const required = length + end - offset;
+        // thoughtSignature alone can exceed 142 KiB. Grow only the passive copy;
+        // if even its hard cap is insufficient, absence of a terminal is unknowable.
+        if (required > buffer.length && required <= cap) {
+          const larger = Buffer.allocUnsafe(Math.min(cap, Math.max(required, buffer.length * 2)));
+          buffer.copy(larger, 0, 0, length);
+          buffer = larger;
+        }
+        if (required <= buffer.length && length <= cap) {
           chunk.copy(buffer, length, offset, end);
           length += end - offset;
-        } else length = buffer.length + 1;
+        } else {
+          length = cap + 1;
+          skipped = true;
+        }
         if (lf < 0) break;
         flush();
         offset = end + 1;
@@ -97,7 +113,7 @@ export function observeResponse(
   headers: IncomingHttpHeaders,
   sse: boolean,
   onLine: (line: Buffer) => void,
-  complete: (timestamp?: number) => void,
+  complete: (timestamp: number | undefined, inspected: boolean) => void,
 ) {
   const encoding = headers["content-encoding"];
   const decoder =
@@ -123,12 +139,16 @@ export function observeResponse(
     finished = true;
     decoder?.destroy();
     if (valid) sample.finish();
-    complete(valid ? timestamp : undefined);
+    complete(valid ? timestamp : undefined, valid && !sample.skipped);
     finishDrain?.();
   };
   decoder?.on("data", (chunk: Buffer) => sample.write(chunk));
   decoder?.once("error", () => done());
-  decoder?.once("end", () => done(true));
+  // A padded compressed member can reach readable EOF before its HTTP stream
+  // closes. The transport, not the codec, owns the final outcome/timestamp.
+  decoder?.once("end", () => {
+    if (timestamp !== undefined) done(true);
+  });
   return {
     get abandoned() {
       return finished && timestamp === undefined;
@@ -137,7 +157,7 @@ export function observeResponse(
       return !finished ? drained : undefined;
     },
     write(chunk: Buffer, track = false) {
-      if (finished) return;
+      if (finished || decoder?.readableEnded) return;
       if (!decoder) sample.write(chunk);
       else if (decoder.writableLength + chunk.length > 128 * 1024) done();
       else if (track)
@@ -149,7 +169,14 @@ export function observeResponse(
     end(at: number) {
       if (finished) return;
       timestamp = at;
-      if (decoder) decoder.end();
+      if (decoder && !decoder.readableEnded) decoder.end();
+      else done(true);
+    },
+    // The HTTP stream broke, not necessarily the decoder. Flush queued writes
+    // without requiring a gzip trailer / Brotli end marker that may never arrive.
+    cut() {
+      if (finished) return;
+      if (decoder && !decoder.readableEnded) decoder.flush(() => done(true));
       else done(true);
     },
     abort: () => done(),

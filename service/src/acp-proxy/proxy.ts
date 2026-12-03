@@ -7,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   ccpaObservation,
   observationCap,
-  streamRejection,
+  streamEvidence,
   type CcpaOperation,
   type ObserveRequest,
 } from "./limit-evidence";
@@ -214,6 +214,8 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
     let upload: Readable | undefined;
     let capture: ReturnType<typeof monitorResponse>;
     let streamCopy: ReturnType<typeof observeResponse>;
+    let failureSide: "read" | "write" | undefined;
+    let onUpstreamCut: (() => void) | undefined;
 
     try {
       const declared = Number(
@@ -358,22 +360,40 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
         const publish = (bytes?: Buffer) =>
           observe?.(ccpaObservation(operation, row.model, reply.status, reply.headers, bytes));
         const successStream = row.isStream && reply.status === 200;
-        let rejected = false;
+        let rejected = false,
+          terminal = false;
         if (successStream && observe && row.model !== "unknown") {
+          observe({ kind: "streaming", model: row.model });
+          let cut = false;
+          const settleCopy = (at: number | undefined, inspected: boolean) => {
+            if (rejected || terminal || session?.retiring.signal.aborted) return;
+            // Even an opaque cut belongs to this request, not to a prior HTTP refusal.
+            if (cut) observe({ kind: inspected ? "interrupted" : "unobserved", model: row.model });
+            else if (at !== undefined) publish();
+          };
+          onUpstreamCut = () => {
+            cut = true;
+            if (!streamCopy || streamCopy.abandoned) return settleCopy(undefined, false);
+            if (streamCopy.draining)
+              observe({ kind: "decoding", model: row.model, drained: streamCopy.draining });
+            streamCopy.cut();
+            streamCopy = undefined;
+          };
           streamCopy = observeResponse(
             reply.headers,
             true,
             (line) => {
               if (rejected || session?.retiring.signal.aborted) return;
-              const error = streamRejection(line, row.model);
-              if (error) {
+              const evidence = streamEvidence(line, row.model);
+              if (evidence?.kind === "rejected") {
                 rejected = true;
-                observe(error);
+                observe(evidence);
+              } else if (!terminal && evidence?.kind === "response") {
+                terminal = true;
+                observe(evidence);
               }
             },
-            (at) => {
-              if (!rejected && at !== undefined) publish();
-            },
+            settleCopy,
           );
         }
         if (!observeBody && !successStream) publish();
@@ -405,18 +425,28 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
           if (capture) monitorSlots--;
         }
 
+        failureSide = "read";
         for await (const chunk of reply.stream as AsyncIterable<Buffer>) {
+          failureSide = undefined;
           row.bytesOut += chunk.length;
           if (sample && row.bytesOut <= observationCap) sample.push(chunk);
           else sample = undefined;
+          failureSide = "write";
           const written = res.write(chunk);
+          failureSide = undefined;
           void capture?.write(chunk);
           const drained = streamCopy?.write(chunk, true);
           if (drained) observe?.({ kind: "decoding", model: row.model, drained });
-          if (!written) await once(res, "drain", { signal: control.signal });
+          if (!written) {
+            failureSide = "write";
+            await once(res, "drain", { signal: control.signal });
+          }
+          failureSide = "read";
         }
+        failureSide = undefined;
         if (observeBody) publish(sample && Buffer.concat(sample));
-        if (successStream && !rejected && (!streamCopy || streamCopy.abandoned)) publish();
+        if (successStream && !terminal && !rejected && (!streamCopy || streamCopy.abandoned))
+          publish();
         // EOF stays on the wire immediately. Only Pi settlement waits for bytes
         // already received by a compressed observer, never for an in-flight retry.
         if (streamCopy?.draining)
@@ -430,11 +460,16 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
         return;
       }
     } catch {
-      row.errorClass = control.signal.aborted
-        ? "client_abort"
-        : res.headersSent
-          ? "mid_stream_eof"
-          : "proxy_error";
+      row.errorClass = session?.retiring.signal.aborted
+        ? "retiring"
+        : control.signal.aborted
+          ? "client_abort"
+          : failureSide === "read"
+            ? "mid_stream_eof"
+            : failureSide === "write"
+              ? "downstream_write"
+              : "proxy_error";
+      if (row.errorClass === "mid_stream_eof") onUpstreamCut?.();
       row.errorElapsedMs = Math.round(performance.now() - start);
       if (!res.headersSent && !res.destroyed) {
         localFailure(row.errorClass, row.attempts);

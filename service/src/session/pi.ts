@@ -907,8 +907,18 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     // A newer primary stream can complete between message_end and agent_settled.
     const swallowed = turn.stoppedMessage && this.provider.classify(turn.stoppedMessage);
     if (swallowed?.error && this.stopping) interrupted = true;
+    // tool_execution_start/end own this map across assistant slices. An absent
+    // result is not a failure receipt: the tool may already have had side effects.
+    const verifyTools = !!swallowed?.error && turn.tools.size > 0;
     const failure = swallowed?.error
-      ? { raw: swallowed.error, content: swallowed.error }
+      ? {
+          raw: swallowed.error,
+          content:
+            swallowed.error +
+            (verifyTools
+              ? " A tool has no recorded result. Verify its effects before retrying; no automatic retry will run."
+              : ""),
+        }
       : turn.failure;
     const limit =
       failure && turn.reset && turn.accepted && !interrupted
@@ -937,7 +947,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       this.emit("event", terminal, undefined, undefined, {
         isolated,
         refusalText: swallowed.refusalText,
-        retry: turn.accepted && !interrupted ? turn.envelope : undefined,
+        retry: turn.accepted && !interrupted && !verifyTools ? turn.envelope : undefined,
       });
       this.emit("done", terminal);
       return;
