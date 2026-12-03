@@ -5,6 +5,7 @@ import * as fs from "node:fs";
 import * as http from "node:http";
 import * as path from "node:path";
 import { expect, it, vi } from "vitest";
+import { LeadRecovery } from "../../src/project/lead-recovery";
 import { listNotes, readNote, writeNote } from "../../src/project/notes";
 import { type PiSession } from "../../src/session/pi";
 import { PiProviderAdapter } from "../../src/session/acp/adapter";
@@ -265,6 +266,46 @@ it("rejects a symlinked notes base directory escaping the project", () => {
   expect(() => listNotes(symlinkNotes)).toThrow(/symbolic link/i);
   expect(() => readNote(symlinkNotes, "secret")).toThrow(/symbolic link/i);
   expect(() => writeNote(symlinkNotes, "leak", "payload", null)).toThrow(/symbolic link/i);
+});
+
+function makeLead(pi: PiSession) {
+  const recovery = new LeadRecovery({
+    journal: vi.fn(),
+    save: vi.fn(),
+    drain: vi.fn(),
+    availability: () => "ready",
+    slot: (delay) => delay,
+  });
+  files.cleanup.push(() => recovery.close());
+  const lead = makeWorkspace({ onLeadTerminal: recovery.terminal.bind(recovery) }, pi);
+  lead.ws.projectLink = { projectId: "proj", role: "lead" };
+  return lead;
+}
+
+const failedRetry = piFrames("messages/retry-failed");
+const failedAssistant = failedRetry.find(
+  (f) => f.type === "message_end" && f.message?.stopReason === "error",
+)!;
+const incident =
+  "Antigravity ACP error -32603: Internal error: ('Connection aborted.', ConnectionAbortedError(10053, '你的主机中的软件中止了一个已建立的连接。'))";
+
+it.each([false, true])("recovers an ACP connection abort unless stopped (%s)", async (stop) => {
+  const { session, emit, done } = piHarness(files);
+  const { ws, agent } = makeLead(session);
+  await ws.sendMessage("work");
+  emit(piFrame("agent_start"));
+  emit(capturedUserEnd("work"));
+  emit({ ...failedAssistant, message: { ...failedAssistant.message, errorMessage: incident } });
+  const stopping = stop && ws.interruptAgent(agent.id);
+  emit((stop ? piFrames("interrupt-abort") : failedRetry).find((f) => f.type === "agent_settled")!);
+  await stopping;
+  expect(done.mock.lastCall?.[0]).toMatchObject(
+    stop
+      ? { kind: "result", interrupted: true }
+      : { kind: "error", content: incident, networkFailure: true },
+  );
+  expect(ws.isNetworkWaiting(agent.id)).toBe(!stop);
+  expect(ws.leadOutage?.phase).toBe(stop ? undefined : "waiting");
 });
 
 it("keeps private dispatch data out of wire messages", () => {

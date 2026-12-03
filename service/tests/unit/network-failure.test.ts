@@ -23,6 +23,10 @@ describe("classifyNetworkFailure", () => {
 
   it.each([
     "read ECONNRESET",
+    "read ECONNABORTED",
+    "Connection aborted.",
+    "ConnectionAbortedError(10053, 'connection stopped')",
+    "Antigravity ACP error -32603: Internal error: ('Connection aborted.', ConnectionAbortedError(10053, '你的主机中的软件中止了一个已建立的连接。'))",
     "OAuth token refresh failed: request to https://auth.example.test/token failed, reason: getaddrinfo ENOTFOUND auth.example.test",
     "OAuth authentication failed: Post /token: net/http: TLS handshake timeout",
     "Request failed: cause: socket hang up",
@@ -49,6 +53,10 @@ describe("classifyNetworkFailure", () => {
     "OAuth /token: invalid_grant: socket hang up",
     "5040 is not a status code",
     "The user's example included ECONNRESET",
+    "The user mentioned ECONNABORTED and ConnectionAbortedError",
+    "The user mentioned that the connection aborted",
+    "HTTP 403 Forbidden: connection aborted",
+    "read ECONNABORTED: certificate verification failed",
     "429 Too Many Requests",
     "HTTP 401 Unauthorized",
     "503 provider error: invalid API key",
