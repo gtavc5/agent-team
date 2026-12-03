@@ -12,7 +12,7 @@ Start with the [architecture and ownership map](docs/ARCHITECTURE.md). For servi
 - Use real-account captures and smoke tests sparingly, one at a time. Prefer existing fixtures or deterministic offline tests; live sessions spend the user's quota.
 - Before a refactor that changes structure or behavior, state which contracts and capabilities it preserves and which it replaces.
 - Keep changes small and reversible. Clean up references to behavior you replace, across code, tests, documentation and skills. Preserve the existing UI layout unless asked to change it; follow [docs/UI_ZEN.md](docs/UI_ZEN.md) for `webview/` UI changes, and state the host surface (trigger, reading location, and reused primitive) when a task changes visible UI or interaction. Comment non-obvious constraints, not the edit itself.
-- Commit and push only when requested. Review non-trivial diffs independently before committing (review skill). Use an imperative conventional commit subject. Keep `main` linear: integrate branches with rebase + `git merge --ff-only`, cherry-pick, or squash; do not create merge commits on `main`.
+- Commit and push only when requested. For any non-trivial code change, or any change that alters event-flow, WebSocket protocol, persistence format, or session-lifecycle behavior, the author is authorized and expected to run one independent read-only review before `finish_task`, user handoff, or committing — whichever comes first (review skill). Use an imperative conventional commit subject. Keep `main` linear: integrate branches with rebase + `git merge --ff-only`, cherry-pick, or squash; do not create merge commits on `main`.
 
 ## Test tiers
 
@@ -30,4 +30,4 @@ Read these when their boundary applies:
 - `.agents/skills/capture-sdk/SKILL.md` — when backend emission order or shape matters; use a recorded Pi/Codex fixture.
 - `.agents/skills/stream-debug/SKILL.md` — before changing session/workspace/client event projection or investigating a transcript rendering issue.
 - `.agents/skills/add-model/SKILL.md` — before editing `service/src/config/presets.ts`.
-- `.agents/skills/review/SKILL.md` — before non-trivial commits and for independent review.
+- `.agents/skills/review/SKILL.md` — before `finish_task`, handoff, or committing any non-trivial or behavior-changing diff, and whenever asked for an independent review.
