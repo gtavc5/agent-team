@@ -316,6 +316,14 @@ describe("Pi boundary steering", () => {
   });
 });
 
+it("rejects startup when the required child extensions did not register without ACP", async () => {
+  const { session } = harness({
+    config: { piSubagentsRoot: "fixture" },
+    requiredExtensionsRegistered: false,
+  });
+  await expect(session.ensureStarted()).rejects.toThrow("Pi subagent RPC unavailable");
+});
+
 describe("PiSession ACP readiness", () => {
   const acp = { provider: "antigravity-acp", id: "sample" };
   const rejected = {

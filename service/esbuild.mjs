@@ -11,7 +11,7 @@ const releaseMarker = (name) => ({
     build.onEnd(({ errors }) => {
       if (errors.length) built.delete(name);
       else built.add(name);
-      // Both the server and its standalone child extension must be present.
+      // The server and both standalone Pi extensions must be present.
       if (built.size === 2) fs.writeFileSync(path.join(outdir, "instance-layout-v1"), "");
     });
   },
@@ -40,7 +40,10 @@ const builds = [
   },
   {
     ...common,
-    entryPoints: { "pi-extension": "src/session/pi-extension.ts" },
+    entryPoints: {
+      "pi-extension": "src/session/pi-extension.ts",
+      "pi-bash-timeout": "src/session/pi-bash-timeout.ts",
+    },
     format: "esm",
     outExtension: { ".js": ".mjs" },
     plugins: [releaseMarker("pi-extension")],
@@ -53,5 +56,5 @@ if (watch) {
   console.log("Watching for changes...");
 } else {
   await Promise.all(builds.map((build) => esbuild.build(build)));
-  console.log("Server and Pi extension built.");
+  console.log("Server and Pi extensions built.");
 }

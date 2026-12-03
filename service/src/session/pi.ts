@@ -442,10 +442,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         throw new Error("Pi startup identity mismatch");
       if (this.file && this.file !== state.sessionFile)
         throw new Error("Pi resumed a different session file");
-      if (
-        this.childRoot &&
-        (!ready.subagentsSessionId || (providerEntry && !ready.requiredExtensionsRegistered))
-      )
+      if (this.childRoot && (!ready.subagentsSessionId || !ready.requiredExtensionsRegistered))
         throw new Error("Pi subagent RPC unavailable");
 
       this.file = state.sessionFile ?? null;

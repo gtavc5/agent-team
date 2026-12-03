@@ -96,6 +96,26 @@ async function fixture(child?: "env" | "header", agentDir?: string) {
     end: () => peer.close(),
   };
 }
+it("adds the bash default and explains only its actual timeout status", async () => {
+  const { run } = await fixture();
+  const status = "Command timed out after 60 seconds";
+  const background = `${status}. The shell exited with code 7 after 0.2 seconds, but background processes it started kept writing output until the timeout.`;
+  const note =
+    "YAAT applied its 60s default because no timeout was specified. For longer work, pass timeout explicitly.";
+  const result = (text: string, timeout?: number, isError = true) => {
+    const input = { command: "fixture", ...(timeout !== undefined && { timeout }) };
+    const call = { toolName: "bash", input };
+    run("tool_call", call);
+    expect(input).toHaveProperty("timeout", timeout ?? 60);
+    return run("tool_result", { ...call, isError, content: [{ type: "text", text }] });
+  };
+  for (const text of [status, `stdout\nstderr\n\n${background}`])
+    expect(result(text)).toEqual({ content: [{ type: "text", text: `${text}\n\n${note}` }] });
+  for (const timeout of [60, 0, -1]) expect(result(status, timeout)).toBeUndefined();
+  expect(result(status, undefined, false)).toBeUndefined();
+  for (const end of ["Command exited with code 1", "Command aborted"])
+    expect(result(`${status}\n\n${end}`)).toBeUndefined();
+});
 const tools = (label: string): PanelToolset => ({
   instructions: "panel",
   tools: [

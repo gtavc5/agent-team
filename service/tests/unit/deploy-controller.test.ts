@@ -22,7 +22,7 @@ const legacyFiles = [
   "webview/index.html",
   "webview/manifest.webmanifest",
 ];
-const candidateFiles = [...legacyFiles, "pi-extension.mjs"];
+const candidateFiles = [...legacyFiles, "pi-extension.mjs", "pi-bash-timeout.mjs"];
 let dir: string;
 beforeEach(() => {
   dir = fs.realpathSync(testDirectory("yaat-job-"));
@@ -504,6 +504,7 @@ describe("cutover safety", () => {
     ["active", layoutMarker, "instance layout build marker"],
     ["candidate", layoutMarker, "instance layout build marker"],
     ["candidate", "pi-extension.mjs", "Missing release artifact"],
+    ["candidate", "pi-bash-timeout.mjs", "Missing release artifact: pi-bash-timeout.mjs"],
   ])("rejects %s without %s before sealing", async (release, file, error) => {
     const f = fixture();
     if (release === "active") fs.unlinkSync(path.join(f.root, "gen-old", file));

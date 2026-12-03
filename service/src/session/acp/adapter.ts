@@ -1,10 +1,7 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { bypassLoopbackProxy } from "../../config/runtime";
-import * as fs from "node:fs";
-import * as path from "node:path";
 import { performance } from "node:perf_hooks";
-import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { label, observedAt, type QuotaSnapshot } from "../../quota/schema";
 import { ACP, ACP_PREPARE_STEP, inspectAcpRuntime, login } from "./auth";
@@ -278,16 +275,6 @@ export class PiProviderAdapter {
     this.route?.dispose();
     this.route = undefined;
   }
-}
-
-export async function registerAcpChildExtension(root: string | undefined, sessionId: string) {
-  const entry = process.env.YAAT_PI_ANTIGRAVITY_ENTRY;
-  if (!root || !entry) return;
-  const module = pathToFileURL(path.join(root, "bundle/required-child-extensions.js"));
-  const options = { sessionId, extensions: [{ id: ACP, path: fs.realpathSync(entry) }] };
-  type Register = (opts: typeof options) => { dispose(): void };
-  const api = (await import(module.href)) as { registerRequiredChildExtensions: Register };
-  return api.registerRequiredChildExtensions(options);
 }
 
 const bucket = z.object({

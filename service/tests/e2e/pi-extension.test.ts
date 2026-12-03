@@ -27,19 +27,16 @@ it.skipIf(!process.env.CI && !localPiBinary)(
         cwd: path.join(repo, "service"),
         env: { ...process.env, YAAT_BUILD_OUT_DIR: built },
       });
-      for (const file of ["server.js", "pi-extension.mjs"]) {
-        const sourceMap = JSON.parse(fs.readFileSync(path.join(built, `${file}.map`), "utf8")) as {
-          sources: string[];
-        };
-        expect(sourceMap.sources.some((source) => source.includes("/pi-coding-agent/"))).toBe(
-          false,
-        );
-        expect(fs.readFileSync(path.join(built, file), "utf8")).not.toMatch(
+      for (const file of ["server.js", "pi-extension.mjs", "pi-bash-timeout.mjs"]) {
+        const output = path.join(built, file);
+        const map = JSON.parse(fs.readFileSync(`${output}.map`, "utf8")) as { sources: string[] };
+        expect(map.sources.join("\n")).not.toContain("/pi-coding-agent/");
+        expect(fs.readFileSync(output, "utf8")).not.toMatch(
           /(?:require\(|import\(|from\s+)["']@earendil-works\/pi-coding-agent/,
         );
+        if (file.endsWith(".mjs")) fs.renameSync(output, path.join(dir, file));
       }
       const bundle = path.join(dir, "pi-extension.mjs");
-      fs.renameSync(path.join(built, "pi-extension.mjs"), bundle);
       const fixture = path.join(dir, "provider.ts");
       const begun = path.join(dir, "provider-begun");
       const requests = path.join(dir, "provider-requests.jsonl");
@@ -164,7 +161,16 @@ it.skipIf(!process.env.CI && !localPiBinary)(
         expect(ready.ownerToolNames).toEqual(["finish_task"]);
         expect(ready.subagentsSessionId).toBeTruthy();
         expect(ready.requiredExtensionsRegistered).toBe(true);
-        expect(fs.readFileSync(requiredChild, "utf8")).toContain(ready.subagentsSessionId);
+        expect(JSON.parse(fs.readFileSync(requiredChild, "utf8"))).toEqual({
+          sessionId: ready.subagentsSessionId,
+          extensions: [
+            {
+              id: "yaat-bash-timeout",
+              path: fs.realpathSync(path.join(dir, "pi-bash-timeout.mjs")),
+            },
+            { id: "antigravity-acp", path: fs.realpathSync(fixture) },
+          ],
+        });
         expect(await bridge.request("staged", { kind: "subagents", method: "status" })).toBe(
           "bus-ok",
         );

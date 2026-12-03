@@ -30,6 +30,7 @@ export type PiHarnessOverrides = {
   state?: (config: SessionConfig) => SessionState;
   disposition?: string;
   delayedQuota?: boolean;
+  requiredExtensionsRegistered?: boolean;
   retire?: { trailing?: object; code?: number };
   holdPromptReply?: boolean;
   startupModel?: { provider: string; id: string };
@@ -86,7 +87,11 @@ export function piHarness(
 
     const peer = piPanelConnection(opts);
     peer.read((frame) => {
-      if (frame.kind === "toolset") peer.send({ kind: "ready", report: piReadyReport(sessionId) });
+      if (frame.kind === "toolset") {
+        const report = piReadyReport(sessionId);
+        report.requiredExtensionsRegistered = override.requiredExtensionsRegistered ?? true;
+        peer.send({ kind: "ready", report });
+      }
     });
     cleanup.push(() => peer.close());
     const wire: Frame[] = [];

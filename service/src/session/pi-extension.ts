@@ -1,7 +1,9 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { once } from "node:events";
-import { statSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import piBashTimeout from "./pi-bash-timeout";
 import { PanelSocket, type ToPi } from "./panel-socket";
 import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
@@ -43,7 +45,20 @@ function registryFingerprint(agentDir: string | undefined) {
   }
 }
 
+async function registerChildExtensions(root: string, sessionId: string, acpEntry?: string) {
+  const module = pathToFileURL(join(root, "bundle/required-child-extensions.js"));
+  // @ts-expect-error The service checks CommonJS types, but esbuild emits this entry as ESM.
+  const bashTimeout = new URL("./pi-bash-timeout.mjs", import.meta.url);
+  const extensions = [{ id: "yaat-bash-timeout", path: realpathSync(fileURLToPath(bashTimeout)) }];
+  if (acpEntry) extensions.push({ id: ACP, path: realpathSync(acpEntry) });
+  const options = { sessionId, extensions };
+  type Register = (opts: typeof options) => { dispose(): void };
+  const api = (await import(module.href)) as { registerRequiredChildExtensions: Register };
+  return api.registerRequiredChildExtensions(options);
+}
+
 export default function piExtension(pi: ExtensionAPI) {
+  piBashTimeout(pi);
   const registry = new QuotaAdapterRegistry<QuotaContext>([
     provider.antigravityAdapter,
     ...oauthAdapters(),
@@ -94,8 +109,7 @@ export default function piExtension(pi: ExtensionAPI) {
     },
   });
 
-  // Child subagents inherit `-e pi-extension.mjs` via home/package config; never bind
-  // panel tools or open a second PanelBridge route from inside a child subagent.
+  // Do not open a panel connection if a detached child loads this via ambient settings.
   if (!port || !key || !token || env.PI_SUBAGENT_CHILD) return;
 
   let toolset: Wire.PanelToolsetFrame | undefined;
@@ -170,7 +184,9 @@ export default function piExtension(pi: ExtensionAPI) {
     started = true;
 
     const root = env.YAAT_PI_SUBAGENTS_ROOT;
-    const required = await provider.registerAcpChildExtension(root, m.getSessionId());
+    const required = root
+      ? await registerChildExtensions(root, m.getSessionId(), env.YAAT_PI_ANTIGRAVITY_ENTRY)
+      : undefined;
     if (signal.aborted) return required?.dispose();
     signal.addEventListener("abort", () => required?.dispose(), { once: true });
 
