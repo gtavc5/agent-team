@@ -731,9 +731,9 @@ export class Workspace {
     this.cb?.onAgentIdle?.(this.id, entry.info.id);
   }
 
-  private recordResult(result: NonNullable<WorkspaceInfo["lastResult"]>): void {
+  private recordResult(result: NonNullable<WorkspaceInfo["lastResult"]>, addUnread = true): void {
     this.lastResult = result;
-    this.unseen++;
+    if (addUnread) this.unseen++;
     this.cb?.onAttention?.(this.id, this.unseen, result);
   }
 
@@ -1061,7 +1061,12 @@ export class Workspace {
         if (event.interrupted && entry.input) entry.input.stopped ??= "user";
         if (entry.currentMsg) {
           if (!event.interrupted && (concludingText(entry.currentMsg) || entry.input?.finished)) {
-            this.recordResult("done");
+            const handedOff =
+              this.projectLink?.role === "worker" &&
+              !this.projectLink.unreported &&
+              entry.input?.finished === true &&
+              isLeadInput(this.findMessage(entry.input.id)?.from);
+            this.recordResult("done", !handedOff);
           }
           // Defense in depth: a turn that ends with neither text nor any
           // visible event is a failure (CLI crash, network drop, spawn
