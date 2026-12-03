@@ -17,7 +17,7 @@ import { futureReset } from "../quota/reset";
 import { applyNonInteractiveGitEnv } from "./git-env";
 import type { BoundarySteer, HostSessionHandle } from "./host";
 import { PanelBridge } from "./panel-bridge";
-import { PiProviderAdapter } from "./acp/adapter";
+import { allowsBoundarySteer, PiProviderAdapter } from "./acp/adapter";
 import { discoverLocalPiPackages, prepareControlledPiAgentHome } from "./pi-agent-home";
 import { PiRpcClient, PiRpcResponseError, type PiRpcSpawnOptions, type Command } from "./pi-rpc";
 import { encodePrompt } from "./pi-recovery";
@@ -45,6 +45,13 @@ const rejected = (error: string, retryable?: boolean): host.SendReceipt =>
 
 type Engine = { rpc: PiRpcClient; key: string; token: string };
 
+type PendingSteer = {
+  wire: string;
+  input: BoundarySteer;
+  writing: boolean;
+  observed: boolean;
+};
+
 class Turn {
   readonly id = randomUUID();
   readonly startedAt = Date.now();
@@ -61,7 +68,11 @@ class Turn {
   nextTrigger = "";
   compactionFloor?: number;
   firstDelta = false;
-  steer?: { wire: string; input: BoundarySteer; claimed: boolean; observed: boolean };
+  // Pi exposes agent-loop boundaries, but no native turn ID in its RPC frames.
+  steerCycleId?: string;
+  compacting = false;
+  provider?: string;
+  steer?: PendingSteer;
 
   constructor(readonly envelope?: host.PromptEnvelope) {}
 }
@@ -89,6 +100,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
   // both fields can temporarily point to the same Turn.
   private opening?: Turn;
   private lastRunState: host.RunState;
+  private lastSteerTurnId: string | null = null;
   private disposed = false;
   private stopping?: Promise<boolean>;
 
@@ -177,6 +189,18 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     return !!(this.turn || this.opening);
   }
 
+  get steerTurnId(): string | null {
+    const turn = this.turn;
+    return this.life.phase === "running" &&
+      turn?.accepted &&
+      !turn.compacting &&
+      !this.stopping &&
+      turn.provider &&
+      allowsBoundarySteer(turn.provider)
+      ? (turn.steerCycleId ?? null)
+      : null;
+  }
+
   get effectiveEffort() {
     return this.catalog.effort ?? null;
   }
@@ -262,9 +286,17 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     this.emit("runState", state);
   }
 
+  private syncSteerTurn() {
+    const id = this.steerTurnId;
+    if (id === this.lastSteerTurnId) return;
+    this.lastSteerTurnId = id;
+    this.emit("steer_turn_changed", id);
+  }
+
   private set(life: Life) {
     this.life = life;
     this.syncRunState();
+    this.syncSteerTurn();
   }
 
   async ensureStarted(): Promise<void> {
@@ -463,7 +495,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         hooks?.onBeforeWrite?.(attempt);
         turn.attempt = attempt;
         const model = this.catalog.find();
-        this.provider.begin(model?.provider, model?.modelId);
+        this.provider.begin(model?.provider, model?.modelId, model?.variants);
       };
 
       if (compact) {
@@ -529,6 +561,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     const attempt = turn.attempt;
     if (turn.accepted || !attempt || !persistedInput(attempt, this.config.cwd, expected)) return;
     turn.accepted = true;
+    this.syncSteerTurn();
     const { inputId, reportId, generation } = attempt;
     this.emit("user_message_accepted", { inputId, reportId, generation });
     this.mark(turn, "user", "stepEnd", attempt.inputId);
@@ -547,7 +580,8 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
 
   private uncertain(turn: Turn, reason: string) {
     this.acknowledge(turn);
-    this.finishSteer(turn, "outcome_unknown");
+    if (turn.steer)
+      this.finishSteer(turn, turn.steer, turn.steer.writing ? "outcome_unknown" : "rejected");
     if (turn.attempt && !turn.accepted)
       this.emit("prompt_outcome_unknown", { inputId: turn.attempt.inputId, reason });
   }
@@ -555,42 +589,56 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
   // Claim a queued steer only inside onBeforeWrite while the extension's turn_end
   // window is still open; finish as "read" only after Pi echoes it and starts work.
   private async steerBoundary(open: () => boolean) {
-    const engine = this.engine,
-      turn = this.turn,
-      input = this.boundary?.();
-    if (!engine || !turn?.accepted || !input || turn.steer || !open()) return;
+    const engine = this.engine;
+    const turn = this.turn;
+    const turnId = this.steerTurnId;
+    const valid = () => this.turn === turn && this.steerTurnId === turnId && open();
+    if (!engine || !turn || !turnId || turn.steer || !valid()) return;
+    const input = this.boundary?.();
+    if (!input) return;
     const wire = `[Panel input ${input.envelope.inputId}]\n${input.envelope.text}`;
-    const pending = (turn.steer = { input, wire, claimed: false as boolean, observed: false });
+    const pending: PendingSteer = { input, wire, writing: false, observed: false };
+    turn.steer = pending;
     try {
-      const result = await engine.rpc.input("steer", wire, {
+      await engine.rpc.input("steer", wire, {
         images: attachments(this.config.uploadsDir, input.envelope.attachmentIds),
         timeoutMs: 1500,
         onBeforeWrite: () => {
-          if (this.turn !== turn || !open() || !input.claim()) throw new Error("Boundary expired");
-          pending.claimed = true;
-          if (!open() || this.turn !== turn) {
-            this.finishSteer(turn, "rejected");
-            throw new Error("Boundary expired");
-          }
+          if (!valid() || !input.claim()) throw new Error("Boundary expired");
+          if (turn.steer !== pending || !valid()) throw new Error("Boundary expired");
+          pending.writing = true;
+        },
+        onResponse: (data, rejected) => {
+          const disposition = obj(data).disposition;
+          if (rejected) this.finishSteer(turn, pending, "rejected");
+          else if (disposition !== "queued")
+            this.finishSteer(
+              turn,
+              pending,
+              disposition === "handled" ? "handled" : "outcome_unknown",
+            );
         },
       });
-      if (result.disposition !== "queued")
-        this.finishSteer(turn, result.disposition === "handled" ? "handled" : "outcome_unknown");
-    } catch (e) {
-      this.finishSteer(turn, e instanceof PiRpcResponseError ? "rejected" : "outcome_unknown");
+    } catch {
+      this.finishSteer(turn, pending, pending.writing ? "outcome_unknown" : "rejected");
     }
   }
 
-  private finishSteer(turn: Turn, outcome: Parameters<BoundarySteer["finish"]>[0]) {
-    const steer = turn.steer;
+  private finishSteer(
+    turn: Turn,
+    pending: PendingSteer,
+    outcome: Parameters<BoundarySteer["finish"]>[0],
+  ) {
+    if (turn.steer !== pending) return;
     turn.steer = undefined;
-    if (steer?.claimed) steer.input.finish(outcome);
+    pending.input.finish(outcome);
   }
 
   private confirmSteer(turn: Turn) {
-    if (turn.steer?.observed && !this.interruptPending) {
+    const pending = turn.steer;
+    if (pending?.observed && !this.interruptPending) {
       turn.reply.split();
-      this.finishSteer(turn, "read");
+      this.finishSteer(turn, pending, "read");
     }
   }
 
@@ -617,6 +665,14 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     }
 
     let turn = this.turn;
+    if (f.type === "agent_start" && turn && this.life.phase === "running") {
+      turn.steerCycleId = randomUUID();
+      turn.provider = this.catalog.applied?.split("/", 1)[0];
+      this.syncSteerTurn();
+    } else if (f.type === "agent_end" && turn) {
+      turn.steerCycleId = undefined;
+      this.syncSteerTurn();
+    }
     const history = () => compactionEntries(this.native, this.config.cwd);
 
     if (f.type === "compaction_start") {
@@ -632,6 +688,8 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         this.emit("user_message_accepted", { inputId: turn.envelope!.inputId });
       }
       if (!turn) this.set({ phase: "compacting", engine, turn: (turn = new Turn()) });
+      turn.compacting = true;
+      this.syncSteerTurn();
       if (this.log) turn.compactionFloor = history()?.length;
       this.event({ kind: "compact", content: `Compacting context (${String(f.reason)})` });
       return;
@@ -649,6 +707,8 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
           this.settle(turn, f.aborted === true);
         } else this.set({ phase: "ready", engine });
       }
+      if (turn) turn.compacting = false;
+      this.syncSteerTurn();
       return;
     }
 
@@ -656,6 +716,11 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     if (!turn) return;
 
     if (f.type === "message_start" && msg.role === "assistant") {
+      const provider = str(msg.provider);
+      if (provider) {
+        turn.provider = provider;
+        this.syncSteerTurn();
+      }
       turn.wakeAnnounced = false;
       turn.reply.nextMessage();
       turn.error = "";
@@ -781,6 +846,9 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
   private settle(turn: Turn, interrupted: boolean) {
     if (this.turn !== turn) return;
     const engine = this.engine!;
+    turn.steerCycleId = undefined;
+    this.syncSteerTurn();
+    // Pi may retain a native queued steer after abort; settlement alone is not a rejection.
     this.uncertain(turn, "Pi settled without confirming the input");
     this.cancelDialogs();
     if (!turn.envelope || turn.accepted)
@@ -889,15 +957,18 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     } else invalid();
   }
 
-  respondToUiDialog(id: string, r: host.UiDialogResponse) {
-    if (this.questions.respond(id, r)) return;
+  respondToUiDialog(id: string, r: host.UiDialogResponse): host.UiDialogResult {
+    const question = this.questions.respond(id, r);
+    if (question !== "not_found") return question;
     const pending = this.dialogs.get(id);
-    if (!pending || r.requestId !== id) return;
+    if (!pending) return "not_found";
+    if (r.requestId !== id) return "invalid";
     const { request, timer } = pending,
       cancelled = r.cancelled || Date.now() >= request.expiresAt;
     const valid =
       request.method === "confirm" ? typeof r.confirmed === "boolean" : typeof r.value === "string";
-    if (!cancelled && (!valid || (request.options && !request.options.includes(r.value!)))) return;
+    if (!cancelled && (!valid || (request.options && !request.options.includes(r.value!))))
+      return "invalid";
     const answer = request.method === "confirm" ? { confirmed: r.confirmed! } : { value: r.value! };
     const value = cancelled ? { cancelled: true as const } : answer;
     clearTimeout(timer);
@@ -906,6 +977,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       .sendExtensionUIResponse({ type: "extension_ui_response", id, ...value })
       .catch(() => undefined);
     this.emit("ui_dialog_resolved", { ...request, cancelled: !!cancelled });
+    return "accepted";
   }
 
   private cancelDialog(id: string) {
@@ -937,9 +1009,11 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         return false;
       } finally {
         this.stopping = undefined;
+        this.syncSteerTurn();
       }
     };
     this.stopping = interrupt();
+    this.syncSteerTurn();
     this.questions.stop();
     return this.stopping;
   }
@@ -972,6 +1046,8 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     this.children.endForeground();
     if (this.opening && this.opening !== turn) this.uncertain(this.opening, reason);
     if (turn) {
+      turn.steerCycleId = undefined;
+      this.syncSteerTurn();
       for (const [toolUseId, call] of turn.tools)
         this.event({
           kind: "tool_result",

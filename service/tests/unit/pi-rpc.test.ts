@@ -322,6 +322,79 @@ describe("prepareControlledPiAgentHome", () => {
     expect(discoverLocalPiPackages(sourceAgentDir).piSubagentsRoot).toBeUndefined();
   });
 
+  it("gates the managed native command policy on the selected provider manifest", () => {
+    const { provider, runtime } = source();
+    for (const [enabled, versions] of [
+      [
+        false,
+        [
+          undefined,
+          25,
+          "0.1",
+          "0.01.25",
+          "0.1.26-alpha.01",
+          "0.1.26+",
+          "0.0.99",
+          "0.1.23",
+          "0.1.24",
+          "0.1.25-alpha.1",
+        ],
+      ],
+      [
+        true,
+        ["0.1.25", "0.1.25+build.01", "0.1.26-alpha.1", "0.1.26", "0.1.100", "0.2.0", "1.0.0"],
+      ],
+    ] as const) {
+      for (const version of versions) {
+        fs.writeFileSync(path.join(provider, "package.json"), JSON.stringify({ version }));
+        const file = path.join(runtime().piAgentDir, acpProfile);
+        const value = JSON.parse(fs.readFileSync(file, "utf8")) as { disabledTools?: string[] };
+        expect(value.disabledTools, String(version)).toEqual(enabled ? ["run_command"] : undefined);
+        fs.unlinkSync(file);
+      }
+    }
+  });
+
+  it("merges valid native tool IDs once, repairs malformed lists, and leaves downgrades alone", () => {
+    const { provider, runtime } = source();
+    const manifest = path.join(provider, "package.json");
+    const { piAgentDir } = runtime();
+    const file = path.join(piAgentDir, acpProfile);
+    const profile = (disabledTools: unknown) => ({
+      permissions: "yolo",
+      runtimeUpdates: "manual",
+      disabledTools,
+      extra: 42,
+    });
+    for (const [before, after] of [
+      [
+        ["other", "other"],
+        ["other", "run_command"],
+      ],
+      [
+        ["run_command", "other", "run_command"],
+        ["run_command", "other"],
+      ],
+      [["other", 42], ["run_command"]],
+      ["invalid", ["run_command"]],
+    ] as const) {
+      const old = JSON.stringify(profile(before));
+      fs.writeFileSync(file, old);
+      fs.writeFileSync(manifest, '{"version":"0.1.23"}');
+      runtime();
+      expect(fs.readFileSync(file, "utf8")).toBe(old);
+      fs.writeFileSync(manifest, '{"version":"0.1.25"}');
+      expect(inspectPiAcpProfile(piAgentDir, undefined, true).status).toBe("valid");
+      expect(fs.readFileSync(file, "utf8")).toBe(old);
+      runtime();
+      expect(JSON.parse(fs.readFileSync(file, "utf8"))).toEqual(profile(after));
+      const unchanged = JSON.stringify(profile(after));
+      fs.writeFileSync(file, unchanged); // Detect even an equivalent atomic rewrite.
+      runtime();
+      expect(fs.readFileSync(file, "utf8")).toBe(unchanged);
+    }
+  });
+
   it("quarantines invalid ACP configuration without mutating it or disabling pi-subagents", () => {
     const { runtime, entry, sourceAgentDir } = source();
     const standalone = path.join(sourceAgentDir, acpProfile);

@@ -85,6 +85,9 @@ describe("project role toolsets", () => {
     for (const set of [standalone, leadTools, workerTools, isolatedTools, ownTools]) {
       expect(set.tools.filter((t) => t.name === "ask_questions")).toHaveLength(1);
       expect(set.instructions).toContain("use the panel question tool");
+      expect(set.instructions).toMatch(
+        /only the panel tools granted to this session.*another interface or identity/,
+      );
       expect(set.instructions).not.toContain("here in your reply and stop");
       const paragraphs = set.instructions.split("\n\n");
       expect(paragraphs).toContain(language);
@@ -93,15 +96,35 @@ describe("project role toolsets", () => {
       expect(
         /agreed plan has a next step.*ask only about a decision that blocks/.test(set.instructions),
       ).toBe(set === leadTools);
+      expect(
+        /settled by existing evidence.*without creating a worktree/.test(set.instructions),
+      ).toBe(set === leadTools);
+      expect(
+        /investigations needing reproduction, capture, or multi-clue tracing/.test(
+          set.instructions,
+        ),
+      ).toBe(set === leadTools);
       expect(/stop and use report_progress.*ask the user—not the lead/.test(set.instructions)).toBe(
         set === workerTools || set === isolatedTools,
       );
       for (const t of set.tools) expect(t.description.length, t.name).toBeLessThan(MCP_TEXT_LIMIT);
     }
+    const startDesc = leadTools.tools.find((t) => t.name === "start_session")!.description;
+    expect(startDesc).toMatch(/root cause is the deliverable.*needs no feature branch/);
     // Measure the prompt, not the host's TMPDIR prefix. Keep project/notes paths in the budget.
     const size = (text: string) => text.replaceAll(h.base, `/tmp/${path.basename(h.base)}`).length;
-    expect(size(leadTools.instructions)).toBeLessThan(5900);
-    expect(size(workerTools.instructions)).toBeLessThan(4500);
+    const assertPromptBudget = (role: "lead" | "worker", length: number, cap: number) => {
+      expect(
+        length,
+        [
+          `Prompt length budget guard failed for ${role}: ${length} chars (cap < ${cap}).`,
+          "This cap is an intentional engineering design constraint to prevent prompt bloat. Do not silently raise it.",
+          "Tighten existing wording, consolidate redundant guidance, or reconsider whether the rule belongs in the prompt instead.",
+        ].join("\n"),
+      ).toBeLessThan(cap);
+    };
+    assertPromptBudget("lead", size(leadTools.instructions), 5500);
+    assertPromptBudget("worker", size(workerTools.instructions), 4000);
   });
 
   it("lets a reporting worker read its project but not dispatch or delete board state", async () => {
@@ -284,11 +307,16 @@ describe("ProjectManager", () => {
       await setupTaskWorkerProject(moduleTask);
 
     // The lead is busy: the report waits in its queue.
-    session(lead).isRunning = true;
+    const leadSession = session(lead);
+    leadSession.isRunning = true;
+    const steer = vi.fn(() => Promise.resolve(true));
+    Object.assign(leadSession, { steer, steerTurnId: "lead-turn" });
     await call(worker, "finish_task", { summary: "done on branch modules" });
     await tick();
-    expect(session(lead).sent).toEqual([]);
+    expect(leadSession.sent).toEqual([]);
     const report = lead.messages.find((m) => m.from?.role === "worker")!;
+    expect(lead.promoteQueuedToCurrentTurn(report.id, "lead-turn")).toBe(false);
+    expect(steer).not.toHaveBeenCalled();
     expect(report).toMatchObject({
       status: "queued",
       content: "Finished:\n\ndone on branch modules",
@@ -477,10 +505,19 @@ describe("message_session and read_session", () => {
     const { worker, session, registry, base, sendFollowUp } = await workerOnFirstTask();
     const agentId = worker.resolveAgent()!.info.id;
     const s = session(worker);
-    Object.assign(s, { steer: () => Promise.resolve(true) });
-    await sendFollowUp();
+    const steer = vi.fn(() => Promise.resolve(true));
+    Object.assign(s, { steer, steerTurnId: "worker-turn" });
+    expect(await sendFollowUp()).toBe(
+      'Sent to "w" (it is working: the message goes into its running turn).',
+    );
     await vi.advanceTimersByTimeAsync(0);
     const followUp = worker.messages.find((m) => m.content === "tests too")!;
+    expect(steer).toHaveBeenCalledExactlyOnceWith(
+      "[From the project lead]\n\ntests too",
+      followUp.id,
+      "lead",
+      undefined,
+    );
     expect(followUp).toMatchObject({ status: "queued", steering: true });
     saveWorkspace(base, worker.getState(), "all");
     saveIndex(base, [worker.id]);

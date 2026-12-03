@@ -6,7 +6,9 @@ export default fixture({
   ...captures["single-queue-order"],
   verify(r) {
     const { queued, second, third } = r.pi!.checkpoints;
-    expect(queued.canSteer).toBe(false);
+    expect(queued.steerTurnId).toEqual(expect.any(String));
+    expect(second.steerTurnId).not.toBe(queued.steerTurnId);
+    expect(third.steerTurnId).toBeNull();
     expect([queued, second, third].map((step) => step.userStatuses)).toEqual([
       ["done", "queued", "queued"],
       ["done", "done", "queued"],

@@ -1,6 +1,8 @@
 import { createTranslator, type MessageCatalog } from "./core";
 
 export const workspaceMessages = {
+  missedSchedule: { en: "Missed schedule", "zh-CN": "已错过定时消息" },
+  missedCount: { en: "{count} with missed schedules", "zh-CN": "{count} 个会话错过了定时消息" },
   agentPresets: { en: "Agent presets", "zh-CN": "代理预设" },
   clearSearch: { en: "Clear search", "zh-CN": "清除搜索" },
   otherResponse: { en: "Other response", "zh-CN": "其他回答" },

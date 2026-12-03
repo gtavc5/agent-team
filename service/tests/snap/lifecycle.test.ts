@@ -93,6 +93,22 @@ it("does not record a read on steer acknowledgement; late Codex results keep the
   expect(lateCommand[1].turnId).toBe(input[0].turnId);
 });
 
+it("keeps a promoted Codex input outcome unknown when the connection closes before its read", async () => {
+  const { rows, result } = await fixture("codex", "steer", (rec) => {
+    const write = rec.entries.findIndex(
+      (e) => "sent" in e && (e.sent as { method?: string }).method === "turn/steer",
+    );
+    // Reuse the recorded close, but lose the connection before the native read.
+    rec.entries = [...rec.entries.slice(0, write + 1), rec.entries.at(-1)!];
+  });
+  expect(rows.filter((row) => row.kind === "user")).toHaveLength(1);
+  expect(result.messages.filter((m) => m.kind === "user").map((m) => m.status)).toEqual([
+    "done",
+    "outcome_unknown",
+  ]);
+  expect(result.sent.filter((m) => m.method === "turn/start")).toHaveLength(1);
+});
+
 it("records a tagged Codex steer in the original turn, then one first delta for the response", async () => {
   const { rows, rec } = await fixture("codex", "steer");
   const input = rows.filter(({ kind }) => kind === "user");

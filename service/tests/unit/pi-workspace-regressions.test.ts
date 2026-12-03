@@ -284,27 +284,37 @@ it("keeps private dispatch data out of wire messages", () => {
 
 it.each([
   [401, "rejected"],
+  [403, "rejected"],
   [403, "quota endpoint"],
   [400, "different request model"],
   [401, "different reply model"],
-  [400, "positive output"],
+  [404, "cumulative usage"],
+  [502, "primary retry"],
+  [200, "sidecar fails"],
+  [504, "sidecar succeeds"],
   [401, "tool call"],
 ] as const)(
   "projects ACP HTTP %i (%s) through the proxy, terminal and snapshot",
   async (status, scenario) => {
-    const origin = http.createServer((_req, res) => res.writeHead(status).end());
+    let upstreamStatus: number = status;
+    const origin = http.createServer((req, res) => {
+      if (req.url?.endsWith(":fetchAvailableModels")) req.socket.destroy();
+      else res.writeHead(upstreamStatus).end();
+    });
     const port = await listenOnLoopback(origin);
     files.cleanup.push(() => closeLoopback(origin));
     const proxy = await startCcpaProxy({
       baseDir: files.tempDir(),
       upstreamUrl: `http://127.0.0.1:${port}`,
+      maxRetries: 0,
     });
     files.cleanup.push(() => proxy.close());
-    const model = "gemini-4-neon";
+    const model = scenario.startsWith("sidecar") ? "gemini-4-hydrogen" : "gemini-4-neon";
+    const variant = model + "-high";
     const startupModel = { provider: "antigravity-acp", id: model };
     const h = piHarness(files, {
       startupModel,
-      models: [startupModel],
+      models: [{ ...startupModel, reasoning: true, thinkingLevelMap: { high: variant } }],
       options: {
         provider: new PiProviderAdapter(proxy),
         env: { AGY_ACP_BIN: process.execPath, AGY_ACP_CCPA_BASE_URL: undefined },
@@ -314,22 +324,36 @@ it.each([
     const onRateLimit = vi.fn();
     const { ws } = makeWorkspace({ onMessageDone, onRateLimit }, h.session);
     await ws.sendMessage("work");
-    h.emit(piFrame("agent_start"));
-    h.emit(piFrame("message_end", { role: "user" }));
+    const frames = piFrames("antigravity-acp-turn");
+    const start = frames.findIndex((f) => f.type === "agent_start");
+    const toolEnd = frames.findIndex((f) => f.type === "turn_end");
+    for (const frame of frames.slice(start, toolEnd + 2)) h.emit(frame);
     const op = scenario === "quota endpoint" ? "fetchAvailableModels" : "streamGenerateContent";
     const url = h.factory.mock.calls[0][0].env!.AGY_ACP_CCPA_BASE_URL;
-    const requestModel = scenario === "different request model" ? "other" : model;
-    const response = await fetch(`${url}/v1internal:${op}?alt=sse`, {
-      method: "POST",
-      body: JSON.stringify({ model: requestModel }),
-    });
-    expect(response.status).toBe(status);
-    await response.text();
+    const request = async (model: string, code: number) => {
+      upstreamStatus = code;
+      const response = await fetch(`${url}/v1internal:${op}?alt=sse`, {
+        method: "POST",
+        body: JSON.stringify({ model }),
+      });
+      expect(response.status).toBe(code);
+      await response.text();
+    };
+    await request(scenario === "different request model" ? "other" : variant, status);
+    if (scenario === "primary retry") await request(model, 200);
+    if (scenario === "sidecar fails") await request("gemini-4-hydrogen-sonar", 404);
+    if (scenario === "sidecar succeeds") await request("gemini-2.5-flash-lite", 200);
+    if (scenario === "rejected")
+      expect(
+        (await fetch(`${url}/v1internal:fetchAvailableModels`, { method: "POST" })).status,
+      ).toBe(502);
     // Use the ACP recording's completed assistant and toolCall envelopes. Vary
     // only the refusal and the evidence being tested, never infer from its text.
-    const frames = piFrames("antigravity-acp-turn");
     const end = frames.find((f) => f.type === "message_end" && f.message?.stopReason === "stop")!;
-    const refusal = "User location is not supported for the API use.";
+    const refusal =
+      status === 404
+        ? "Requested entity was not found."
+        : "User location is not supported for the API use.";
     const tool = frames.find(
       (f) => f.type === "message_end" && f.message?.stopReason === "toolUse",
     )!;
@@ -342,17 +366,11 @@ it.each([
         ...end.message,
         model: scenario === "different reply model" ? "other" : model,
         content,
-        usage: {
-          input: 0,
-          output: Number(scenario === "positive output"),
-          totalTokens: 0,
-          cacheRead: 0,
-          cacheWrite: 0,
-        },
+        usage: { input: 47079, output: 11606, reasoning: 4166, totalTokens: 58685 },
       },
     });
     h.emit(piFrame("agent_settled"));
-    const failed = scenario === "rejected";
+    const failed = ["rejected", "cumulative usage", "sidecar succeeds"].includes(scenario);
     const reply = ws.getInfo().messages.find((m) => m.kind === "agent")!;
     const done = onMessageDone.mock.calls.filter(([, id]) => id === reply.id);
     expect(reply.status).toBe(failed ? "error" : "done");

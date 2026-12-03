@@ -7,6 +7,7 @@ import {
   AUTO_RELOAD,
   useServer,
   type AgentInfo,
+  type CommandInfo,
   type IssueModules,
   type Project,
   type Workspace,
@@ -17,11 +18,14 @@ import { agentQueues, agentState, isAgentActive, pillLabel } from "./workspace/a
 import { fitComposer, useComposerDraft } from "./composer/useComposerDraft";
 import { StopControl } from "./composer/StopControl";
 import { TargetAgentSelect } from "./composer/TargetAgentSelect";
+import { ScheduleDialog } from "./composer/ScheduleDialog";
+import { SchedulePopover } from "./composer/SchedulePopover";
+import { formatScheduleTime } from "./composer/scheduleTime";
 import { Icon } from "./panels/Icon";
 import { SidePanel } from "./panels/SidePanel";
 import { Rail } from "./panels/Rail";
 import { AgentsPanel, type AgentsPanelActions } from "./panels/AgentsPanel";
-import { SessionStats } from "./panels/SessionStats";
+import { tPanel } from "./i18n/panels";
 import { FilesPanel, type CodeQuote } from "./panels/FilesPanel";
 import { scopeSummary, sessionState, stateSummary } from "./panels/scope";
 import { FileOpenContext } from "./chat/fileRef";
@@ -62,7 +66,6 @@ import type { SessionInfo } from "./project/BoardPage";
 import { ColdHistoryHint, HistoryHint } from "./chat/HistoryHint";
 import { DiagramCacheScope } from "./chat/diagramCache";
 import { shouldShowJumpToLatest } from "./chat/jumpLatest";
-import { collectSnapshot, uploadSnapshot } from "./dev/debugSnapshot";
 import { useTranscriptReading } from "./viewport/useTranscriptReading";
 import { t, useT } from "./i18n/chat";
 import { TranscriptChoiceScope, type TranscriptChoices } from "./chat/transcriptChoices";
@@ -79,6 +82,9 @@ export {
 } from "./workspace/dialogs";
 export { UiDialogModal } from "./workspace/UiDialogModal";
 export { Sidebar } from "./sidebar/Sidebar";
+
+const loadSessionStats = () =>
+  import("./panels/SessionStats").then(({ SessionStats }) => ({ default: SessionStats }));
 
 const loadBoardPage = () =>
   import("./project/BoardPage").then((module) => ({ default: module.BoardPage }));
@@ -139,6 +145,12 @@ export { uploadImage } from "./composer/uploadImage";
 
 const NO_ISSUES: IssueModules = [];
 type SwitchAction = "workspace.switch" | "workspace.sidebar_switch" | null;
+const SCHEDULE_COMMAND: CommandInfo = {
+  name: "schedule",
+  description: "Schedule a message for later",
+  argumentHint: "",
+  source: "panel",
+};
 
 function chooseSuggestion(
   event: React.KeyboardEvent,
@@ -153,7 +165,7 @@ function chooseSuggestion(
   if (!["ArrowDown", "ArrowUp", "Enter", "Tab", "Escape"].includes(key)) return false;
   event.preventDefault();
   if (key === "Escape") dismiss();
-  else if (key === "Tab" || key === "Enter") select(options[index].name);
+  else if (key === "Tab" || key === "Enter") select((options[index] ?? options[0]).name);
   else {
     const direction = key === "ArrowDown" ? 1 : -1;
     setIndex((i) => (i + direction + options.length) % options.length);
@@ -183,6 +195,7 @@ export function App() {
     pendingDialogs,
     selectCommandAgent,
     respondUiDialog,
+    setUiDialogDraft,
     hosts,
     systemStatus,
     quota,
@@ -206,6 +219,10 @@ export function App() {
     requestSubagentTrace,
     cancelSubagent,
     cancelQueued,
+    steerQueued,
+    isSteerPending,
+    createSchedule,
+    actOnSchedule,
     startReplayDemo,
     lastError,
     showError,
@@ -235,18 +252,19 @@ export function App() {
     return () => clearTimeout(t);
   }, [notice]);
   const takeSnapshot = useCallback(() => {
-    const snapshot = collectSnapshot();
     setNotice(t("snapshotSaving"));
-    return uploadSnapshot(snapshot).then(
-      (p) => {
-        setNotice(t("snapshotSaved", { path: p }));
-        return p;
-      },
-      (e) => {
-        setNotice(t("snapshotFailed", { error: e instanceof Error ? e.message : String(e) }));
-        throw e;
-      },
-    );
+    return import("./dev/debugSnapshot")
+      .then(({ collectSnapshot, uploadSnapshot }) => uploadSnapshot(collectSnapshot()))
+      .then(
+        (p) => {
+          setNotice(t("snapshotSaved", { path: p }));
+          return p;
+        },
+        (e) => {
+          setNotice(t("snapshotFailed", { error: e instanceof Error ? e.message : String(e) }));
+          throw e;
+        },
+      );
   }, []);
   useEffect(() => {
     const shortcut = (e: KeyboardEvent) => {
@@ -298,7 +316,12 @@ export function App() {
   });
   // A receipt can settle after a switch is requested but before React shows it.
   const selectedWsId = useRef(activeWsId);
+  const [scheduleDialog, setScheduleDialog] = useState<{
+    workspaceId: string;
+    agentId: string;
+  } | null>(null);
   const setActiveWsId = useCallback((id: string | null) => {
+    if (selectedWsId.current !== id) setScheduleDialog(null);
     selectedWsId.current = id;
     setRenderedWsId(id);
   }, []);
@@ -855,7 +878,15 @@ export function App() {
       return a.name.toLowerCase().startsWith(mentionQuery.toLowerCase());
     }) ?? [];
 
-  const filteredCmds = commands.filter((c) => {
+  const scheduleAvailable =
+    !!activeWs && activeWs.archivedAt == null && !!targetAgent && !projectSealed;
+  const visibleSchedules = activeWs?.schedules?.filter(
+    ({ status }) => status === "scheduled" || status === "due_waiting" || status === "missed",
+  );
+  const composerCommands = scheduleAvailable
+    ? [...commands.filter((command) => command.name !== SCHEDULE_COMMAND.name), SCHEDULE_COMMAND]
+    : commands;
+  const filteredCmds = composerCommands.filter((c) => {
     if (cmdQuery === null) return false;
     if (cmdQuery === "") return true;
     return c.name.toLowerCase().startsWith(cmdQuery.toLowerCase());
@@ -882,7 +913,23 @@ export function App() {
     [replaceComposerText, revealComposer, textareaRef],
   );
 
-  const applyCommand = (cmdName: string) => replaceComposerText(`/${cmdName} `);
+  const openSchedule = () => {
+    if (!scheduleAvailable || !activeWs || !targetAgent) return false;
+    replaceComposerText("");
+    dismissSuggestions();
+    setScheduleDialog({ workspaceId: activeWs.id, agentId: targetAgent.id });
+    return true;
+  };
+
+  const applyCommand = (cmdName: string) => {
+    if (cmdName === SCHEDULE_COMMAND.name && openSchedule()) return;
+    replaceComposerText(`/${cmdName} `);
+  };
+
+  const sendFromComposer = () => {
+    if (textareaRef.current?.value.trim() === `/${SCHEDULE_COMMAND.name}` && openSchedule()) return;
+    void handleSend();
+  };
 
   const applyMention = useCallback(
     (agentName: string) => {
@@ -918,7 +965,7 @@ export function App() {
       return;
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      void handleSend();
+      sendFromComposer();
     }
   };
 
@@ -1256,7 +1303,8 @@ export function App() {
                                       msg={msg}
                                       agents={
                                         msg.status === "streaming" ||
-                                        msg.pendingDelivery === "starting"
+                                        msg.pendingDelivery === "starting" ||
+                                        (msg.status === "queued" && msg.canPromote === true)
                                           ? activeWs.agents
                                           : settledAgents
                                       }
@@ -1281,6 +1329,15 @@ export function App() {
                                       }
                                       onCancelSubagent={onCancelSubagent}
                                       onCancelQueued={onCancelQueued}
+                                      onSteerQueued={
+                                        msg.status === "queued" && connected && snapshotReady
+                                          ? steerQueued
+                                          : undefined
+                                      }
+                                      steerPending={
+                                        msg.status === "queued" &&
+                                        isSteerPending(activeWs.id, msg.id)
+                                      }
                                       composerHasDraft={composerHasDraft}
                                       onLoadDetails={onLoadDetails}
                                       onOpenWorkspace={openWorkspace}
@@ -1546,6 +1603,19 @@ export function App() {
                     }
                     rows={1}
                   />
+                  {!!visibleSchedules?.length && (
+                    <SchedulePopover
+                      key={`schedules:${activeWs.id}`}
+                      schedules={visibleSchedules}
+                      agents={activeWs.agents}
+                      disabled={!connected || projectSealed}
+                      onAction={(type, id) => {
+                        if (!actOnSchedule(type, activeWs.id, id)) {
+                          showError("Not connected. Reconnect and try again.");
+                        }
+                      }}
+                    />
+                  )}
                   {!projectSealed && (
                     <StopControl
                       key={activeWs.id}
@@ -1556,9 +1626,7 @@ export function App() {
                   {showPrimary && (
                     <button
                       className="btn-primary-slot"
-                      onClick={() => {
-                        void handleSend();
-                      }}
+                      onClick={sendFromComposer}
                       disabled={!canSend || !hasAgents || sending || uploading || projectSealed}
                       aria-busy={sending || uploading || undefined}
                       aria-label={primaryLabel}
@@ -1660,14 +1728,40 @@ export function App() {
             subtitle={activeWs.name}
             {...listChrome}
           >
-            <SessionStats
-              workspaceId={activeWs.id}
-              connected={connected}
-              agents={activeWs.agents}
+            <LazyOverlay
+              loader={loadSessionStats}
+              properties={{ workspaceId: activeWs.id, connected, agents: activeWs.agents }}
+              loading={<p role="status">{tPanel("statsLoading")}</p>}
+              error={(retry) => (
+                <p role="alert">
+                  {tPanel("statsLoadFailed")}{" "}
+                  <button className="btn-inline" onClick={retry}>
+                    {tr("retry")}
+                  </button>
+                </p>
+              )}
             />
           </SidePanel>
         )}
         {activeWs && <Rail className="side-rail" items={railItems} />}
+
+        {scheduleDialog && activeWs?.id === scheduleDialog.workspaceId && scheduleAvailable && (
+          <ScheduleDialog
+            agents={activeWs.agents}
+            defaultAgentId={scheduleDialog.agentId}
+            connected={connected}
+            onClose={() =>
+              setScheduleDialog((current) => (current === scheduleDialog ? null : current))
+            }
+            onCreate={async (text, runAt, agentId) => {
+              const result = await createSchedule(activeWs.id, text, runAt, agentId);
+              if (result.kind === "created") {
+                setNotice(`Message scheduled for ${formatScheduleTime(result.runAt)}.`);
+              }
+              return result;
+            }}
+          />
+        )}
 
         {showCreateProject && (
           <CreateProjectDialog
@@ -1776,6 +1870,7 @@ export function App() {
           <UiDialogModal
             key={uiDialogKey(currentDialog)}
             dialog={currentDialog}
+            onDraftChange={setUiDialogDraft}
             onRespond={respondUiDialog}
             onStop={() =>
               interrupt(currentDialog.workspaceId, [currentDialog.agentId], currentDialog)

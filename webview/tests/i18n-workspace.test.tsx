@@ -1,4 +1,4 @@
-import { workspace, systemStatusFixture } from "./helpers/fixtures";
+import { agent, quotaReading, workspace, systemStatusFixture } from "./helpers/fixtures";
 import { sidebarProps } from "./helpers/sidebar";
 import { cliceProject, cliceSessions } from "./helpers/projectApp";
 import { MobileMenuButton } from "../src/sidebar/MobileMenuButton";
@@ -7,16 +7,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { resetLocaleForTests, setLocaleOverride, setServerLanguage } from "../src/i18n";
 import { tWorkspace, workspaceMessages } from "../src/i18n/workspace";
 import { groupWorkspaces } from "../src/sidebar/groups";
+import type { QuotaRow } from "../../shared/quota";
 import { QuotaPanel } from "../src/sidebar/QuotaPanel";
 import { detailWindowLabel, quotaRowLabels, shortWindowLabel } from "../src/sidebar/quota";
 import { Sidebar, type SidebarProps } from "../src/sidebar/Sidebar";
-import type {
-  AgentInfo,
-  CodexAuthState,
-  ModelOption,
-  UiDialogRequest,
-  Workspace,
-} from "../src/state/useServer";
+import type { CodexAuthState, ModelOption, UiDialogRequest } from "../src/state/useServer";
 import {
   AddAgentDialog,
   CODEX_LOGIN_COMMAND,
@@ -91,7 +86,7 @@ describe("Sidebar and groups localization", () => {
     const menu = (yourTurn: number) => (
       <MobileMenuButton
         onClick={() => {}}
-        attention={{ count: 1 + yourTurn, failed: 1, yourTurn, unread: 0 }}
+        attention={{ count: 1 + yourTurn, failed: 1, yourTurn, unread: 0, missed: 0 }}
       />
     );
     const { rerender } = render(menu(0));
@@ -173,26 +168,19 @@ describe("Sidebar and groups localization", () => {
 describe("QuotaPanel and quota helper localization", () => {
   it("renders quota headers, short/detail labels, status text, and reset timestamps in zh-CN", () => {
     setServerLanguage("zh-CN");
-    const observedAt = NOW - 120_000;
-
-    expect(
-      quotaRowLabels([
-        {
-          provider: "native-codex",
-          name: "Codex",
-          observedAt,
-          availability: "available",
-          windows: [],
-        },
-        {
-          provider: "openai-codex",
-          name: "Codex",
-          observedAt,
-          availability: "available",
-          windows: [],
-        },
-      ]),
-    ).toEqual(["Codex（原生）", "Codex (Pi)"]);
+    const codex = quotaReading(NOW - 120_000).rows[0];
+    expect(quotaRowLabels([{ ...codex, provider: "native-codex" }, codex])).toEqual([
+      "Codex（原生）",
+      "Codex (Pi)",
+    ]);
+    const unavailable = (provider: string, name: string, reason: QuotaRow["reason"]): QuotaRow => ({
+      provider,
+      name,
+      reason,
+      availability: "unavailable",
+      observedAt: 0,
+      windows: [],
+    });
 
     expect(shortWindowLabel("weekly")).toBe("周");
     expect(shortWindowLabel("daily")).toBe("日");
@@ -220,22 +208,8 @@ describe("QuotaPanel and quota helper localization", () => {
               observedAt: NOW - 16 * 60_000,
               windows: [{ label: "weekly", usedPct: 34, resetsAt: NOW + 3_600_000 }],
             },
-            {
-              provider: "native-codex",
-              name: "Codex",
-              availability: "unavailable",
-              reason: "usage unavailable",
-              observedAt: 0,
-              windows: [],
-            },
-            {
-              provider: "acp-2",
-              name: "Setup",
-              availability: "unavailable",
-              reason: "waiting for ACP setup",
-              observedAt: 0,
-              windows: [],
-            },
+            unavailable("native-codex", "Codex", "usage unavailable"),
+            unavailable("acp-2", "Setup", "waiting for ACP setup"),
           ],
         }}
       />,
@@ -390,7 +364,9 @@ describe("Workspace controls localization", () => {
     };
     const respond = vi.fn(() => true);
     const stop = vi.fn();
-    render(<UiDialogModal dialog={dialog} onRespond={respond} onStop={stop} />);
+    render(
+      <UiDialogModal dialog={dialog} onDraftChange={vi.fn()} onRespond={respond} onStop={stop} />,
+    );
     expect(screen.getByRole("dialog", { name: "待答问题" })).toBeTruthy();
     fireEvent.click(screen.getByRole("radio", { name: "其他" }));
     fireEvent.change(screen.getByLabelText("其他回答"), { target: { value: "Green" } });
@@ -408,24 +384,7 @@ describe("Workspace controls localization", () => {
   it("localizes ExtensionUi, GitBar, ReportSwitch, RoleTag, and UiDialogModal in zh-CN", () => {
     setServerLanguage("zh-CN");
 
-    const agent: AgentInfo = {
-      id: "a1",
-      name: "Alice",
-      model: "pi/model",
-      avatar: "A",
-      color: "#fff",
-      isDefault: true,
-    };
-    const ws: Workspace = {
-      id: "w1",
-      name: "w1",
-      project: "p",
-      hostId: "local",
-      cwd: "/repo",
-      agents: [agent],
-      messages: [],
-      createdAt: NOW,
-    };
+    const ws = workspace("w1", { agents: [agent("a1", { name: "Alice" })] });
 
     const ext = render(
       <ExtensionUi
@@ -513,12 +472,18 @@ describe("Workspace controls localization", () => {
       timeoutMs: 60_000,
       expiresAt: Date.now() + 25_000,
     };
-    const modal = render(<UiDialogModal dialog={dialogReq} onRespond={() => true} />);
+    const renderModal = (dialog: UiDialogRequest) => (
+      <UiDialogModal dialog={dialog} onDraftChange={vi.fn()} onRespond={respond} />
+    );
+    const respond = vi.fn(() => true);
+    const modal = render(renderModal(dialogReq));
     const modalScope = within(modal.getByRole("dialog", { name: "需要输入" }));
     expect(modalScope.getByLabelText("剩余时间").textContent).toMatch(/^剩余 \d+ 秒$/);
     expect(modalScope.getByLabelText("回复")).toBeTruthy();
     expect(modalScope.getByRole("button", { name: "取消" })).toBeTruthy();
     fireEvent.click(modalScope.getByRole("button", { name: "提交" }));
+    expect(respond).toHaveBeenCalledOnce();
+    modal.rerender(renderModal({ ...dialogReq, answeredEpoch: 1 }));
     expect(modalScope.getByRole("status").textContent).toBe("回复已发送，正在等待会话处理…");
 
     // Verify English default when reset

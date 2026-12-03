@@ -47,9 +47,17 @@ Run TypeScript tools with Node when their imports use explicit extensions and th
 
 ## A turn, live and after reconnect
 
-1. `service/src/session/pi.ts` or `service/src/session/codex.ts` maps backend frames to session events. `Workspace` coordinates the agent lifecycle. `WorkspaceDispatcher` owns input claims, the durable write fence and terminal cleanup for both idle sends and turn-boundary steers. A panel send receipt means admission, not proof the model read it.
+1. `service/src/session/pi.ts` or `service/src/session/codex.ts` maps backend frames to session events. `Workspace` coordinates the agent lifecycle. `WorkspaceDispatcher` owns input claims, the durable write fence and terminal cleanup for both idle sends and turn-boundary steers. A panel send receipt means admission, not proof the model read it. Manual sends while busy queue locally. An explicit `steer_queued` names one message and the active `steerTurnId`; its reservation, write claim and read receipt are separate boundaries. Explicit non-delivery releases the same row in place; uncertainty after a write does not permit automatic replay. Project deliveries retain their own steering and inbox policies.
 2. `service/src/workspace/stream-projection.ts` applies live transcript events. `TranscriptWire` sends live frames and history pages; `HistoryResidency` flushes pending writes before evicting an archive. `webview/src/state/useServer.ts` and `webview/src/state/stream.ts` apply live updates. `webview/src/App.tsx` composes transcript rows with `useTranscriptReading`; it does not decide whether an incoming page restores a reading anchor or follows the tail.
 3. A replacement socket gets `init` (workspace summaries, not all history). The client requests `open_workspace`; `workspace_messages` returns the authoritative page. The selected transcript and queue actions must converge with an uninterrupted client. Preserve draft and reading position; do not resend an uncertain input. A socket reconnect is not a backend process restart.
+
+### One-off scheduled follow-ups
+
+From the composer, `/schedule` creates a one-off follow-up. The composer-edge list shows pending and missed items; missed items also raise sidebar attention. An agent can opt in to the [workspace-scoped schedule tool](AGENT_SCHEDULE.md). Neither path creates a transcript row or CLI wake-up at scheduling time.
+
+`service/src/workspace/schedule-store.ts` owns the private instance ledger and checks both the next deadline and a 30-second heartbeat. On an uninterrupted server, a due item waits for its target and ordinary queue to drain. A restart after the deadline, or a wall-clock gap over 90 seconds spanning the deadline or the wait, marks the item **Missed, not sent**. A browser reconnect does not affect this clock. Archive or deletion cancels unsent items; a pending schedule alone is not deploy activity.
+
+At an idle dispatch boundary, the dispatcher durably claims the stable `triggerId` before writing the matching chat row or sending the prompt. The transcript receipt is persisted before it is mirrored in the ledger. An uncertain handoff never runs again automatically; turn completion is recorded separately from acceptance. `init` and `workspace_updated` project the same actionable schedule list.
 
 `service/src/server/model-discovery.ts` owns the catalog shown to clients. A later Pi probe supersedes an earlier one; simultaneous Codex account rechecks share one result. The server projects changes into model choices, quota availability and Lead tools without changing a busy Lead’s prompt mid-turn.
 

@@ -63,10 +63,6 @@ export class CodexObservation {
     this.steerTriggers.delete(inputId);
   }
 
-  clearSteers(): void {
-    this.steerTriggers.clear();
-  }
-
   observeLifecycle(
     method: string,
     params: Record<string, unknown>,

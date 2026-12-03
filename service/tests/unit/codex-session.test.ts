@@ -9,11 +9,12 @@ import { emptyUsage } from "./fakes";
 import { codexFields, withId } from "./fixtures/codex-wire";
 import { CodexSession } from "../../src/session/codex";
 import type { RpcMessage, ThreadItem, Transport, UserInput } from "../../src/session/codex-rpc";
-import type { StreamEvent } from "../../src/session/types";
+import type { StreamEvent, UiDialogRequest } from "../../src/session/types";
 import { HostRegistry, LocalHost } from "../../src/session/host";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
 import { summarizeMessage, toWireMessage } from "../../src/workspace/summary";
 import { standaloneToolset, type PanelToolset } from "../../src/project/tools";
+import { scheduleMessageTool } from "../../src/project/schedule-tool";
 
 // An in-memory `codex app-server`: answers the session's requests from
 // per-method handlers (a throw is a JSON-RPC error), and lets the test send
@@ -28,6 +29,7 @@ class FakeServer {
   private nextId = 1000;
   // Requests of these methods are never answered.
   hold = new Set<string>();
+  failWrite = new Set<string>();
   // Lines sent right after the answer to a method, in the same tick.
   after: Record<string, RpcMessage[]> = {};
   handlers: Record<string, (params: Record<string, unknown>) => unknown> = {
@@ -49,6 +51,7 @@ class FakeServer {
     return {
       write: (m) => {
         this.written.push(m);
+        if (m.method && this.failWrite.has(m.method)) throw new Error("stdio write failed");
         if (m.method && m.id != null) void this.answer(m, listeners);
         else if (!m.method && m.id != null) this.answers.get(m.id)?.(m.error ?? m.result);
       },
@@ -119,8 +122,8 @@ class FakeServer {
     return () => answer();
   }
 
-  userMessage(id: string, clientId: string | null): void {
-    this.item("started", userMessage(id, clientId));
+  userMessage(id: string, clientId: string | null, turnId?: string): void {
+    this.item("started", userMessage(id, clientId), "thr_1", turnId);
   }
 
   warning(message: string): void {
@@ -155,11 +158,19 @@ class FakeServer {
     this.notify("turn/started", { ...withId("turn/started", "turn", id), threadId: "thr_1" });
   }
 
+  turnCompletedLine(status = "completed", error: unknown = null, id = "turn_1") {
+    return {
+      method: "turn/completed",
+      params: {
+        ...codexFields("turn/completed"),
+        ...withId("turn/completed", "turn", id, { status, error }),
+        threadId: "thr_1",
+      },
+    };
+  }
+
   completeTurn(status = "completed", error: unknown = null, id = `turn_${this.turns()}`): void {
-    this.notify("turn/completed", {
-      ...withId("turn/completed", "turn", id, { status, error }),
-      threadId: "thr_1",
-    });
+    this.notify("turn/completed", this.turnCompletedLine(status, error, id).params);
   }
 
   item(
@@ -205,6 +216,8 @@ type CapturedEvent = {
   runState: string;
   steered: string;
   unread: string[];
+  steer_turn_changed: string | null;
+  steer_outcome_unknown: string;
 };
 
 function capture<K extends keyof CapturedEvent>(session: CodexSession, name: K) {
@@ -251,6 +264,23 @@ async function sendWorkspaceTurn(ws: Workspace, text: string) {
   await ws.sendMessage(text);
   server.startTurn();
 }
+
+function localRegistry() {
+  const host = new LocalHost("local", "Local");
+  const registry = new HostRegistry();
+  registry.register(host);
+  return { host, registry };
+}
+
+const toolCall = (tool: string, args: unknown, extra: Record<string, unknown> = {}) =>
+  server.request("item/tool/call", {
+    ...codexFields("item/tool/call"),
+    threadId: "thr_1",
+    turnId: "turn_1",
+    tool,
+    arguments: args,
+    ...extra,
+  });
 
 const turnInputTexts = () =>
   server.sent("turn/start").map((p) => (p.input as Array<{ text: string }>)[0].text);
@@ -552,9 +582,7 @@ describe("codex app-server session", () => {
     expect(server.sent("thread/resume")).toEqual([expect.objectContaining({ threadId: "thr_1" })]);
   });
   it("snapshots reasoning from item start, even before or without a summary", async () => {
-    const host = new LocalHost("local", "Local");
-    const registry = new HostRegistry();
-    registry.register(host);
+    const { host, registry } = localRegistry();
     const ws = new Workspace("w", "Workspace", "p", "local", "/tmp", registry);
     ws.addAgent("A", "gpt-6-astra", "A", "#888", { backend: "codex" });
     const clock = vi.spyOn(Date, "now");
@@ -625,20 +653,11 @@ describe("codex app-server session", () => {
     session.setPanelTools(echoTools(handler));
     await session.send("hi");
     const call = (args: unknown, extra: Record<string, unknown> = {}) =>
-      server.request("item/tool/call", {
-        ...codexFields("item/tool/call"),
-        threadId: "thr_1",
-        turnId: "turn_1",
-        tool: "echo",
-        arguments: args,
-        ...extra,
-      });
-    const invalid = (await call({ text: 3 })) as {
-      success: boolean;
-      contentItems: Array<{ text: string }>;
-    };
-    expect(invalid.success).toBe(false);
-    expect(invalid.contentItems[0].text).toContain("text");
+      toolCall("echo", args, extra);
+    expect(await call({ text: 3 })).toMatchObject({
+      success: false,
+      contentItems: [{ text: expect.stringContaining("text") as string }],
+    });
     expect(await call({ text: "hi" }, { tool: "start_session" })).toMatchObject({ success: false });
     // A subagent's thread has none of them.
     expect(await call({ text: "hi" }, { threadId: "thr_sub" })).toMatchObject({ success: false });
@@ -674,6 +693,28 @@ describe("codex app-server session", () => {
     expect(first).not.toHaveProperty("effort");
     expect(second).toMatchObject({ effort: "high", serviceTier: "priority" });
     expect(server.connections).toBe(1);
+  });
+
+  it("registers the opt-in schedule tool and rejects extra scope in Codex calls", async () => {
+    const { session } = makeSession();
+    const invoke = vi.fn(() => "No scheduled messages.");
+    const set = standaloneToolset();
+    set.tools.push(scheduleMessageTool(invoke));
+    session.setPanelTools(set);
+    await sendAndStart(session, "list schedules");
+    expect(server.sent("thread/start")[0].dynamicTools).toMatchObject([
+      { name: "panel", tools: [{ name: "ask_questions" }, { name: "schedule_message" }] },
+    ]);
+    const call = (args: object) => toolCall("schedule_message", args);
+    expect(await call({ action: "cancel", id: "one", workspaceId: "elsewhere" })).toMatchObject({
+      success: false,
+    });
+    expect(invoke).not.toHaveBeenCalled();
+    expect(await call({ action: "list" })).toEqual({
+      contentItems: [{ type: "inputText", text: "No scheduled messages." }],
+      success: true,
+    });
+    expect(invoke).toHaveBeenCalledWith("list", {});
   });
 
   it.each(["thread/start", "thread/resume"])(
@@ -717,17 +758,11 @@ describe("codex app-server session", () => {
         { id: "two", selected: ["B", "C"], other: "another" },
       ];
       if (outcome === "timeout") vi.useFakeTimers();
-      const result = server.request("item/tool/call", {
-        ...codexFields("item/tool/call"),
-        threadId: "thr_1",
-        turnId: "turn_1",
-        tool: "ask_questions",
-        arguments: { questions },
-      });
+      const result = toolCall("ask_questions", { questions });
       const [dialog] = session.pendingUiDialogs;
       const reply = (values: object) =>
         session.respondToUiDialog(dialog.requestId, { requestId: dialog.requestId, ...values });
-      reply({ answers: [] });
+      expect(await reply({ answers: [] })).toBe("invalid");
       expect(session.pendingUiDialogs).toHaveLength(1);
       if (outcome === "stop") {
         server.reject("turn/interrupt", "temporarily refused");
@@ -736,21 +771,21 @@ describe("codex app-server session", () => {
         expect(session.pendingUiDialogs).toEqual([dialog]);
         server.handlers["turn/interrupt"] = () => codexFields("turn/interrupt");
         const stopping = session.interrupt();
-        reply({ answers });
+        expect(await reply({ answers })).toBe("not_found");
         await stopping;
         server.completeTurn("interrupted");
-      } else if (outcome === "cancel") reply({ cancelled: true });
+      } else if (outcome === "cancel") expect(await reply({ cancelled: true })).toBe("accepted");
       else if (outcome === "timeout") await vi.advanceTimersByTimeAsync(dialog.timeoutMs);
       else if (outcome === "late") {
         const now = vi.spyOn(Date, "now").mockReturnValue(dialog.expiresAt);
         try {
-          reply({ answers });
+          expect(await reply({ answers })).toBe("accepted");
         } finally {
           now.mockRestore();
         }
-      } else reply({ answers });
-      reply({ answers });
-      reply({ cancelled: true });
+      } else expect(await reply({ answers })).toBe("accepted");
+      expect(await reply({ answers })).toBe("not_found");
+      expect(await reply({ cancelled: true })).toBe("not_found");
       const response = (await result) as { contentItems: { text: string }[] };
       const status = {
         submit: "answered",
@@ -1225,6 +1260,96 @@ describe("codex session races", () => {
     ]);
   });
 
+  it("publishes only the active native steer turn and never retargets a manual steer", async () => {
+    const { session } = makeSession();
+    const changes = capture(session, "steer_turn_changed");
+    const answer = server.holdTurnStart("turn_1");
+    const sending = session.send("first");
+    await flush();
+    expect(session.steerTurnId).toBeNull();
+    expect(await session.steer("extra", "m1", "user", "turn_1")).toBe(false);
+    answer();
+    await sending;
+    server.startTurn();
+    expect(session.steerTurnId).toBe("turn_1");
+    server.item("started", { type: "contextCompaction", id: "compact" }, "thr_1", "turn_1");
+    expect(session.steerTurnId).toBeNull();
+    expect(await session.steer("during compaction", "m2", "user", "turn_1")).toBe(false);
+    server.item("completed", { type: "contextCompaction", id: "compact" }, "thr_1", "turn_1");
+    expect(session.steerTurnId).toBe("turn_1");
+    await session.interrupt();
+    expect(session.steerTurnId).toBeNull();
+    server.completeTurn("interrupted");
+    server.startTurn("next");
+    expect(await session.steer("stale", "m3", "user", "turn_1")).toBe(false);
+    expect(server.sent("turn/steer")).toEqual([]);
+    server.completeTurn("completed", null, "next");
+    expect(changes).toEqual(["turn_1", null, "turn_1", null, "next", null]);
+  });
+
+  it("requires the manual clientId on the current native turn to prove read", async () => {
+    const { session } = makeSession();
+    const reads = capture(session, "steered");
+    const unread = capture(session, "unread");
+    await sendAndStart(session, "first");
+    server.userMessage("prompt", null, "turn_1");
+    expect(await session.steer("extra", "m1", "user", "turn_1")).toBe(true);
+    server.userMessage("untagged", null, "turn_1");
+    server.userMessage("wrong-turn", "m1", "previous");
+    server.userMessage("different-id", "other", "turn_1");
+    expect(reads).toEqual([]);
+    server.userMessage("read", "m1", "turn_1");
+    server.completeTurn();
+    expect(reads).toEqual(["m1"]);
+    expect(unread).toEqual([]);
+  });
+
+  it("does not report an explicitly denied steer as unread when the turn ends in the same chunk", async () => {
+    const { session } = makeSession();
+    const unread = capture(session, "unread");
+    const unknown = capture(session, "steer_outcome_unknown");
+    await sendAndStart(session, "first");
+    server.reject("turn/steer", "activeTurnNotSteerable");
+    server.after["turn/steer"] = [server.turnCompletedLine()];
+    expect(await session.steer("extra", "m1", "user", "turn_1")).toBe(false);
+    expect(session.isRunning).toBe(false);
+    expect(unknown).toEqual([]);
+    expect(unread).toEqual([]);
+  });
+
+  it.each(["rpc pending", "rpc admitted", "write failed"])(
+    "reports an uncertain written steer once on transport loss (%s)",
+    async (stage) => {
+      const { session } = makeSession();
+      const unread = capture(session, "unread");
+      const unknown = capture(session, "steer_outcome_unknown");
+      await sendAndStart(session, "first");
+      if (stage === "rpc pending") server.hold.add("turn/steer");
+      if (stage === "write failed") server.failWrite.add("turn/steer");
+      const steering = session.steer("extra", "m1", "user", "turn_1");
+      if (stage !== "rpc pending") expect(await steering).toBe(true);
+      server.exit("Connection lost");
+      expect(await steering).toBe(true);
+      expect(session.steerTurnId).toBeNull();
+      expect(unknown).toEqual(["m1"]);
+      expect(unread).toEqual([]);
+    },
+  );
+
+  it("returns a pending steer unread on native completion without waiting for its RPC reply", async () => {
+    const { session } = makeSession();
+    const unread = capture(session, "unread");
+    const unknown = capture(session, "steer_outcome_unknown");
+    await sendAndStart(session, "first");
+    server.hold.add("turn/steer");
+    const steering = session.steer("extra", "m1", "user", "turn_1");
+    server.completeTurn();
+    expect(await steering).toBe(true);
+    server.exit("Connection lost");
+    expect(unread).toEqual([["m1"]]);
+    expect(unknown).toEqual([]);
+  });
+
   it("does not take a userMessage tagged with an id it never sent for a steered one", async () => {
     const { session } = makeSession();
     const steered = capture(session, "steered");
@@ -1298,18 +1423,10 @@ describe("codex session races", () => {
 
 describe("codex steering through the workspace", () => {
   const removed: string[] = [];
-  function localRegistry() {
-    const registry = new HostRegistry();
-    registry.register(new LocalHost("local", "Local"));
-    return registry;
-  }
-  const workspaceCallbacks: WorkspaceCallbacks = {
-    onNewMessage: () => {},
-    onStreamEvent: () => {},
-    onMessageDone: () => {},
-  };
+  const noop = () => {};
+  const workspaceCallbacks = { onNewMessage: noop, onStreamEvent: noop, onMessageDone: noop };
   function makeWorkspace(callbacks: Partial<WorkspaceCallbacks> = {}) {
-    const ws = new Workspace("ws", "t", "p", "local", "/tmp", localRegistry(), {
+    const ws = new Workspace("ws", "t", "p", "local", "/tmp", localRegistry().registry, {
       ...workspaceCallbacks,
       ...callbacks,
     });
@@ -1334,9 +1451,20 @@ describe("codex steering through the workspace", () => {
     await ws.sendMessage(text);
     return ws.messages.find((m) => m.content === text)!;
   }
+  async function promoteMessageRow(ws: Workspace, text: string) {
+    const msg = await sendMessageRow(ws, text);
+    expect(msg).toMatchObject({ status: "queued" });
+    expect(msg.steering).toBeUndefined();
+    expect(server.sent("turn/steer")).toEqual([]);
+    const turnId = ws.agents.get(msg.queuedFor!)?.session.steerTurnId;
+    expect(turnId).toBe("turn_1");
+    expect(ws.promoteQueuedToCurrentTurn(msg.id, turnId!)).toBe(true);
+    await flush();
+    return msg;
+  }
   function readPromptAndSteer(clientId: string) {
-    server.userMessage("u1", null);
-    server.userMessage("u2", clientId);
+    server.userMessage("u1", null, "turn_1");
+    server.userMessage("u2", clientId, "turn_1");
   }
   const summary = (ws: Workspace) =>
     ws.messages.filter((m) => m.kind !== "system").map((m) => `${m.kind} ${m.status} ${m.content}`);
@@ -1347,17 +1475,7 @@ describe("codex steering through the workspace", () => {
       const idle: boolean[] = [];
       const ws = workspaceWithRemovalLog({ onAgentIdle: () => idle.push(ws.isIdle) });
       if (lost) server.hold.add("turn/start");
-      else
-        server.after["turn/start"] = [
-          {
-            method: "turn/completed",
-            params: {
-              ...codexFields("turn/completed"),
-              ...withId("turn/completed", "turn", "turn_1", { status: "completed" }),
-              threadId: "thr_1",
-            },
-          },
-        ];
+      else server.after["turn/start"] = [server.turnCompletedLine()];
       const sending = ws.sendMessage("first");
       if (lost) {
         await flush();
@@ -1383,9 +1501,9 @@ describe("codex steering through the workspace", () => {
           text: "Panel recovery details.",
           recovery: { outageId: "outage-batch", supersedes: ["prior-attempt"] },
         },
-        stage: () => {},
-        rollback: () => {},
-        committed: () => {},
+        stage: noop,
+        rollback: noop,
+        committed: noop,
       });
     const onReportDeliveryState = vi.fn<NonNullable<WorkspaceCallbacks["onReportDeliveryState"]>>();
     const live: ReturnType<typeof toWireMessage>[] = [];
@@ -1432,26 +1550,26 @@ describe("codex steering through the workspace", () => {
     server.startTurn();
     server.userMessage("paired-user", null);
     server.completeTurn();
-    expect(onReportDeliveryState.mock.calls.map(([id, state]) => [id, state])).toEqual([
-      ["outage-batch", "enqueued"],
-      ["outage-batch", "dispatching"],
-      ["outage-batch", "sent_to_pi"],
-      ["outage-batch", "settled"],
-    ]);
+    expect(onReportDeliveryState.mock.calls.map(([id, state]) => [id, state])).toEqual(
+      ["enqueued", "dispatching", "sent_to_pi", "settled"].map((s) => ["outage-batch", s]),
+    );
   });
 
   it("steers a message into the running turn and answers it in a reply of its own", async () => {
     const ws = await startWorkspace();
     server.agentDelta("a1", "Working.");
-    const steered = await sendMessageRow(ws, "also this");
-    // Handed over, not read yet: still queued, and no longer cancellable.
-    expect(steered.status).toBe("queued");
+    const waiting = await sendMessageRow(ws, "wait for the next turn");
+    const steered = await promoteMessageRow(ws, "also this");
+    // Handed over, not read yet: the durable claim prevents cancellation/replay.
+    expect(steered).toMatchObject({ status: "dispatching", steering: true });
     expect(ws.cancelQueued(steered.id)).toBe(false);
     expect(server.sent("turn/steer")).toEqual([
       expect.objectContaining({ clientUserMessageId: steered.id, expectedTurnId: "turn_1" }),
     ]);
     readPromptAndSteer(steered.id);
     expect(steered.status).toBe("done");
+    expect(waiting.status).toBe("queued");
+    expect(ws.cancelQueued(waiting.id)).toBe(true);
     server.agentDelta("a2", "Done both.");
     await completeWorkspaceTurn();
     expect(summary(ws)).toEqual([
@@ -1480,37 +1598,61 @@ describe("codex steering through the workspace", () => {
   it("queues a message the turn would not take, and runs it when the turn ends", async () => {
     const ws = await startWorkspace();
     server.reject("turn/steer", "activeTurnNotSteerable");
-    const second = await sendMessageRow(ws, "second");
+    const second = await promoteMessageRow(ws, "second");
     expect(second.status).toBe("queued");
     await completeWorkspaceTurn();
     expect(second.status).toBe("done");
     expect(turnInputTexts()).toEqual(["first", "second"]);
   });
 
-  it("stops a turn by interrupt and runs the steered message it never read after it", async () => {
-    const ws = await startWorkspace();
-    const [id] = ws.agents.keys();
-    server.commandStarted("c1", "sleep 30");
-    // Steered, but the command still runs: the model has not read it.
-    const second = await sendMessageRow(ws, "second");
-    await ws.interruptAgent(id);
-    expect(server.sent("turn/interrupt")).toEqual([{ threadId: "thr_1", turnId: "turn_1" }]);
-    // codex drops it with the turn (codex/steer-interrupt): the panel runs it.
-    await completeWorkspaceTurn("interrupted");
-    expect(second.status).toBe("done");
-    expect(turnInputTexts()).toEqual(["first", "second"]);
-    const [reply] = ws.messages.filter((m) => m.kind === "agent");
-    expect(reply.content).toBe("*\\[interrupted\\]*");
-    expect(reply.events!.find((e) => e.kind === "tool_use")).toMatchObject({
-      toolResult: "(interrupted)",
-      toolResultIsError: true,
-    });
-    expect(server.connections).toBe(1);
-  });
+  it.each(["interrupted", "completed"])(
+    "returns an unread steer to its original slot on %s",
+    async (status) => {
+      const updates = vi.fn<WorkspaceCallbacks["onMessageDone"]>();
+      const ws = workspaceWithRemovalLog({ onMessageDone: updates });
+      await sendWorkspaceTurn(ws, "first");
+      server.commandStarted("c1", "sleep 30");
+      await sendMessageRow(ws, "second");
+      const third = await promoteMessageRow(ws, "third");
+      if (status === "interrupted") {
+        await ws.interruptAgent(ws.resolveAgent()!.info.id);
+        expect(server.sent("turn/interrupt")).toEqual([{ threadId: "thr_1", turnId: "turn_1" }]);
+      }
+      server.completeTurn(status);
+      expect(updates.mock.calls.filter(([, id]) => id === third.id).at(-1)).toMatchObject({
+        2: "queued",
+        5: { steering: false, canPromote: true },
+      });
+      const queued = ws
+        .getMessages()
+        .filter((m) => m.status === "queued")
+        .map(toWireMessage);
+      expect(queued).toMatchObject([
+        { content: "second", canPromote: true },
+        { content: "third", canPromote: true },
+      ]);
+      await flush();
+      expect(turnInputTexts()).toEqual(["first", "second"]);
+      server.startTurn("turn_2");
+      expect(ws.promoteQueuedToCurrentTurn(third.id, "turn_1")).toBe(false);
+      server.completeTurn("completed", undefined, "turn_2");
+      await flush();
+      expect(turnInputTexts()).toEqual(["first", "second", "third"]);
+      if (status === "interrupted") {
+        const reply = ws.messages.find((m) => m.kind === "agent")!;
+        expect(reply.content).toBe("*\\[interrupted\\]*");
+        expect(reply.events!.find((e) => e.kind === "tool_use")).toMatchObject({
+          toolResult: "(interrupted)",
+          toolResultIsError: true,
+        });
+      }
+      expect(server.connections).toBe(1);
+    },
+  );
 
   it("drops the empty reply when the steered message is read with the prompt", async () => {
     const ws = await startWorkspace();
-    const second = await sendMessageRow(ws, "second");
+    const second = await promoteMessageRow(ws, "second");
     const [empty] = ws.messages.filter((m) => m.kind === "agent");
     readPromptAndSteer(second.id);
     server.agentDelta("a1", "Both.");
@@ -1523,7 +1665,7 @@ describe("codex steering through the workspace", () => {
     const ws = await startWorkspace();
     const [id] = ws.agents.keys();
     server.agentDelta("a1", "On it.");
-    const second = await sendMessageRow(ws, "second");
+    const second = await promoteMessageRow(ws, "second");
     readPromptAndSteer(second.id);
     // The request that read it is the one the limit refuses.
     ws.pauseAgent(id, Date.now() + 60_000, true);
@@ -1539,7 +1681,7 @@ describe("codex steering through the workspace", () => {
   it("closes a call the earlier reply made when its result comes after a steered message", async () => {
     const ws = await startWorkspace();
     server.commandStarted("c1", "make");
-    const second = await sendMessageRow(ws, "second");
+    const second = await promoteMessageRow(ws, "second");
     readPromptAndSteer(second.id);
     server.item("completed", {
       type: "commandExecution",
@@ -1568,23 +1710,38 @@ describe("codex steering through the workspace", () => {
     ws.pauseAgent(id, 0);
     await ws.sendMessage("behind");
     expect(server.sent("turn/steer")).toEqual([]);
-    expect(ws.messages.filter((m) => m.status === "queued").map((m) => m.content)).toEqual([
-      "held",
-      "behind",
-    ]);
+    const queued = ws.messages.filter((m) => m.status === "queued").map((m) => m.content);
+    expect(queued).toEqual(["held", "behind"]);
   });
 
-  it("gives a message caught mid-steer by a restart back to the queue", async () => {
+  it("does not replay a manual steer fenced before the Hub restarted", async () => {
     const ws = await startWorkspace();
     server.hold.add("turn/steer");
-    void ws.sendMessage("second");
+    const pending = await promoteMessageRow(ws, "second");
+    expect(pending).toMatchObject({ status: "dispatching", steering: true });
+    const saved = structuredClone(ws.getState());
+    for (const status of ["dispatching", "queued"] as const) {
+      // A pre-promotion Codex cache used queued + steering for the same uncertain write.
+      saved.messages!.find((m) => m.id === pending.id)!.status = status;
+      const restored = Workspace.fromState(saved, localRegistry().registry, workspaceCallbacks);
+      restored.settlePlainDispatchingOnRestore();
+      const second = restored.findMessage(pending.id)!;
+      expect(second.status).toBe("outcome_unknown");
+      expect(second.steering).toBeUndefined();
+      expect(restored.cancelQueued(second.id)).toBe(false);
+    }
+    expect(turnInputTexts()).toEqual(["first"]);
+  });
+
+  it("does not replay a manual steer after the Codex process is lost", async () => {
+    const ws = await startWorkspace();
+    server.hold.add("turn/steer");
+    const pending = await promoteMessageRow(ws, "second");
+    server.exit("Connection lost");
     await flush();
-    const state = ws.getState();
-    const restored = Workspace.fromState(state, localRegistry(), workspaceCallbacks);
-    const second = restored.messages.find((m) => m.content === "second")!;
-    expect(second).toMatchObject({ status: "queued" });
-    expect(second.steering).toBeUndefined();
-    expect(restored.cancelQueued(second.id)).toBe(true);
+    expect(pending).toMatchObject({ status: "outcome_unknown" });
+    expect(pending.steering).toBeUndefined();
+    expect(turnInputTexts()).toEqual(["first"]);
   });
 
   it("makes a steered message from another session the one its sender waits on once read", async () => {
@@ -1601,4 +1758,43 @@ describe("codex steering through the workspace", () => {
     expect(entry.delivered?.id).toBe(note.id);
     expect(entry.input?.id).toBe(note.id);
   });
+
+  it.each(["new", "restored"] as const)(
+    "routes Codex ask_questions dialogs with real identity for %s sessions",
+    async (mode) => {
+      const requested: UiDialogRequest[] = [];
+      const resolved: unknown[] = [];
+      const cb: Partial<WorkspaceCallbacks> = {
+        onUiDialogRequest: (d) => requested.push(d),
+        onUiDialogResolved: (d) => resolved.push(d),
+      };
+      let { ws, agent } = makeWorkspace(cb);
+      if (mode === "restored") {
+        const saved = structuredClone(ws.getState());
+        delete saved.agents[0].session.config.agentId;
+        ws = Workspace.fromState(saved, localRegistry().registry, { ...workspaceCallbacks, ...cb });
+        agent = ws.resolveAgent()!.info;
+      }
+      const session = ws.agents.get(agent.id)!.session;
+      session.setPanelTools?.(standaloneToolset());
+      await sendWorkspaceTurn(ws, "ask");
+      const questions = [{ id: "q1", question: "Proceed?", options: [{ label: "Yes" }] }];
+      const answers = [{ id: "q1", selected: ["Yes"] }];
+      const call = toolCall("ask_questions", { questions });
+      const [dialog] = requested;
+      expect(dialog).toMatchObject({ workspaceId: ws.id, agentId: agent.id });
+      expect(ws.getPendingDialogs()).toEqual([dialog]);
+      const { workspaceId, agentId, processGeneration, requestId } = dialog;
+      expect(
+        await ws.respondToUiDialog(agentId, processGeneration, requestId, { requestId, answers }),
+      ).toBe("accepted");
+      const res = (await call) as { contentItems: { text: string }[] };
+      expect(JSON.parse(res.contentItems[0].text)).toEqual({ status: "answered", answers });
+      expect(resolved).toEqual([{ workspaceId, agentId, processGeneration, requestId }]);
+      expect(ws.getPendingDialogs()).toEqual([]);
+      session.emit("ui_dialog_request", { ...dialog, workspaceId: "", agentId: "" });
+      expect(requested.at(-1)).toEqual(dialog);
+      expect(ws.getPendingDialogs()).toEqual([dialog]);
+    },
+  );
 });

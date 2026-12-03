@@ -5,25 +5,23 @@ import type { UiDialogAnswer, UiDialogRequest } from "../state/useServer";
 
 import { DialogFrame } from "./DialogFrame";
 
-// The server owns
-// resolution: after one answer the controls stay disabled until its
-// ui_dialog_resolved broadcast closes the dialog on every client.
 export function UiDialogModal({
   dialog,
   onRespond,
+  onDraftChange,
   onStop,
 }: {
   dialog: UiDialogRequest;
+  onDraftChange: (dialog: UiDialogRequest, value: string) => void;
   onStop?: () => void;
   onRespond: (dialog: UiDialogRequest, answer: UiDialogAnswer) => boolean;
 }) {
   const tr = useWorkspaceT();
-  const [value, setValue] = useState(dialog.prefill ?? "");
-  const [answered, setAnswered] = useState(false);
+  const value = dialog.draft ?? dialog.prefill ?? "";
+  const answered = dialog.answeredEpoch !== undefined;
   const [now, setNow] = useState(() => Date.now());
   const respond = (answer: UiDialogAnswer) => {
-    if (answered) return;
-    if (onRespond(dialog, answer)) setAnswered(true);
+    if (!answered) onRespond(dialog, answer);
   };
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), 1000);
@@ -124,7 +122,7 @@ export function UiDialogModal({
                 value={value}
                 placeholder={dialog.placeholder}
                 disabled={answered}
-                onChange={(event) => setValue(event.target.value)}
+                onChange={(event) => onDraftChange(dialog, event.target.value)}
               />
             ) : (
               <textarea
@@ -133,7 +131,7 @@ export function UiDialogModal({
                 placeholder={dialog.placeholder}
                 disabled={answered}
                 rows={8}
-                onChange={(event) => setValue(event.target.value)}
+                onChange={(event) => onDraftChange(dialog, event.target.value)}
               />
             )}
           </label>
@@ -147,9 +145,9 @@ export function UiDialogModal({
       )}
 
       {dialog.method === "select" && <div className="dialog-actions">{cancel}</div>}
-      {answered && (
+      {(answered || dialog.rejection) && (
         <div className="ui-dialog-sent" role="status">
-          {tr("answerSentWaiting")}
+          {answered ? tr("answerSentWaiting") : dialog.rejection}
         </div>
       )}
     </DialogFrame>

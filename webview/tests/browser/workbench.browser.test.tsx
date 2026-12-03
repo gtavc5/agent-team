@@ -300,6 +300,7 @@ it.each([
           );
         return (
           <UiDialogModal
+            onDraftChange={vi.fn()}
             dialog={request()}
             onRespond={(_dialog, answer) => {
               submit(answer);
@@ -841,6 +842,11 @@ it.each(viewports)(
     expectHorizontalFit(box(form.element()), box(document.documentElement));
     await form.getByRole("radio", { name: "Continue" }).click();
     await expect.element(form.getByRole("button", { name: "Stop turn" })).toBeVisible();
+    await form.getByRole("button", { name: "Submit" }).click();
+    const reason = "Check your answer and try again.";
+    receive({ type: "ui_dialog_rejected", ...dialog, reason });
+    await expect.element(form.getByRole("status")).toHaveTextContent(reason);
+    await expect.element(form.getByRole("radio", { name: "Continue" })).toBeChecked();
     receive({ type: "ui_dialog_resolved", ...dialog });
     await expect.element(form).not.toBeInTheDocument();
   },

@@ -14,6 +14,8 @@ import type { Project } from "../../src/project/store";
 import type { Objective } from "../../src/project/objectives";
 import { workerBoardToolNames } from "./helpers/project-scenarios";
 
+import { yaatLayout } from "../../src/storage/layout";
+import type { ScheduledMessage } from "../../../shared/schedule";
 import { PushStore } from "../../src/push/store";
 import { Server } from "../../src/server/server";
 import { SETTLE_MS } from "../../src/project/manager";
@@ -188,9 +190,24 @@ function waitForLaunch(count: number, what: string) {
 function workspaceUpdates(frames: Frame[], workspaceId: string) {
   return frames
     .filter((f) => f.type === "workspace_updated")
-    .map((f) => f.workspace as { id: string; awaitsUser?: boolean; awaitsUserPrompt?: string })
+    .map(
+      (f) =>
+        f.workspace as {
+          id: string;
+          awaitsUser?: boolean;
+          awaitsUserPrompt?: string;
+          schedules?: ScheduledMessage[];
+        },
+    )
     .filter((w) => w.id === workspaceId);
 }
+
+const ledger = (base: string): ScheduledMessage[] =>
+  (
+    JSON.parse(fs.readFileSync(yaatLayout(base).schedulesFile, "utf8")) as {
+      entries: ScheduledMessage[];
+    }
+  ).entries;
 
 const HISTORY = [
   userMessage("h1", "old prompt", 1000),
@@ -461,6 +478,171 @@ describe("server project boundaries", () => {
       expect(spawn).toHaveBeenCalledOnce();
     },
   );
+
+  it.each(["read", "unread"] as const)(
+    "dispatches a due schedule after a later promoted input is %s and the FIFO drains",
+    { tags: ["fast"] },
+    async (receipt) => {
+      useRecoveryClock();
+      const { server, base, port, frames, send, prompt, waitForFrame } = await startSeeded();
+      const workspaceId = "ws-live";
+      const w = server["workspaces"].get(workspaceId)!;
+      const session = Object.assign(sessionsByAgent.get("a-live")!, {
+        steerTurnId: "native-turn",
+        steer: vi.fn(() => Promise.resolve(true)),
+      });
+      send({
+        type: "schedule_create",
+        workspaceId,
+        text: "follow up",
+        runAt: Date.now() + 1000,
+        requestId: "schedule",
+      });
+      await waitForFrame("schedule_created", "schedule admitted", matchesRequest("schedule"));
+      expect(w.deployBusy).toBe(false);
+      prompt(workspaceId, "foreground");
+      prompt(workspaceId, "next");
+      prompt(workspaceId, "later");
+      await until(
+        () => w.messages.filter((m) => m.status === "queued").length === 2,
+        "normal queue admission",
+      );
+      await vi.advanceTimersByTimeAsync(1000);
+      const snapshot = server["schedules"].list(workspaceId);
+      expect(snapshot).toMatchObject([{ status: "due_waiting" }]);
+      expect(w.messages.filter((m) => m.triggerId)).toEqual([]);
+      await until(
+        () =>
+          workspaceUpdates(frames, workspaceId).at(-1)?.schedules?.[0]?.status === "due_waiting",
+        "live due projection",
+      );
+      const second = new WebSocket(`ws://127.0.0.1:${port}/`);
+      try {
+        const connected = await watchClient(second, until);
+        expect(initialWorkspace(connected.frames, workspaceId).schedules).toEqual(snapshot);
+        expect(workspaceUpdates(frames, workspaceId).at(-1)).toMatchObject({ schedules: snapshot });
+      } finally {
+        second.close();
+      }
+      expect(session.steer).not.toHaveBeenCalled();
+      const later = w.messages.find((m) => m.content === "later")!;
+      send({
+        type: "steer_queued",
+        workspaceId,
+        messageId: later.id,
+        expectedTurnId: session.steerTurnId,
+        requestId: "promote",
+      });
+      await waitForFrame(
+        "steer_queued_result",
+        "later input promoted",
+        (f) => f.requestId === "promote" && f.ok === true,
+      );
+      expect(session.steer).toHaveBeenCalledWith("later", later.id, "user", session.steerTurnId);
+      if (receipt === "unread") session.emit("unread", [later.id]);
+      else session.emit("steered", later.id);
+      const foreground =
+        receipt === "unread" ? ["foreground", "next", "later"] : ["foreground", "next"];
+      for (let i = 0; i < foreground.length; i++) {
+        expect(session.sent).toEqual(foreground.slice(0, i + 1));
+        expect(w.messages.some((m) => m.triggerId)).toBe(false);
+        session.emitTurn({ kind: "result", content: "done" });
+        await vi.advanceTimersByTimeAsync(1);
+      }
+      expect(session.sent).toEqual([...foreground, "[Scheduled follow-up]\nfollow up"]);
+      expect(w.promoteQueuedToCurrentTurn(snapshot[0].triggerId, session.steerTurnId)).toBe(false);
+      expect(session.steer).toHaveBeenCalledOnce();
+      const rows = w.messages.filter((m) => m.triggerId);
+      expect(rows).toMatchObject([
+        { id: snapshot[0].triggerId, triggerId: snapshot[0].triggerId, status: "done" },
+      ]);
+      expect(w.deployBusy).toBe(true);
+      expect(ledger(base)[0].status).toBe("dispatched");
+      expect(ledger(base)[0].dispatchedAt).toBeTypeOf("number");
+      expect(ledger(base)[0]).not.toHaveProperty("turnCompletedAt");
+      session.emitTurn({ kind: "result", content: "done" });
+      await vi.advanceTimersByTimeAsync(5);
+      expect(w.deployBusy).toBe(false);
+      expect(server["schedules"].list(workspaceId)).toEqual([]);
+      expect(session.sent).toHaveLength(foreground.length + 1);
+      expect(ledger(base)[0].turnCompletedAt).toBeGreaterThanOrEqual(ledger(base)[0].dispatchedAt!);
+    },
+  );
+
+  it(
+    "keeps a claimed scheduled chat row unique across a restart without a receipt",
+    { tags: ["fast"] },
+    async () => {
+      useRecoveryClock();
+      const { start } = seed();
+      const workspaceId = "ws-live";
+      const first = await start();
+      vi.spyOn(sessionsByAgent.get("a-live")!, "send").mockReturnValueOnce(new Promise(() => {}));
+      first.send({ type: "schedule_create", workspaceId, runAt: Date.now() + 1000, text: "once" });
+      await first.waitForFrame("schedule_created", "admission");
+      await vi.advanceTimersByTimeAsync(1000);
+      const row = first.server["workspaces"].get(workspaceId)!.messages.find((m) => m.triggerId)!;
+      expect(row.status).toBe("starting");
+      await first.stop();
+      const second = await start();
+      const w = second.server["workspaces"].get(workspaceId)!;
+      w.dequeueNext("a-live");
+      expect(w.messages.filter((m) => m.triggerId)).toMatchObject([
+        { id: row.id, status: "outcome_unknown" },
+      ]);
+      expect(sessionsByAgent.get("a-live")!.sent).toEqual([]);
+      expect(initialWorkspace(second.frames, workspaceId).schedules).toEqual([]);
+    },
+  );
+
+  it("keeps due waits outside deployment, restores them as missed and never re-arms archived schedules", async () => {
+    useRecoveryClock();
+    const { start, writeConfig, base } = seed();
+    writeConfig("[workspace]\nagent_schedule = true\n");
+    const first = await start(true);
+    const workspaceId = "ws-live";
+    const runAt = Date.now() + 2000;
+    const agent = sessionsByAgent.get("a-live")!;
+    await agent
+      .projectTool("schedule_message")
+      .handler({ action: "create", text: "agent follow-up", runAt });
+    first.send({ type: "schedule_create", workspaceId, text: "another", runAt });
+    await first.waitForFrame("schedule_created", "both schedules persisted");
+    const status = await first.rpc({ cmd: "status" });
+    expect(await first.rpc({ ...status, cmd: "seal", deployId: "job" })).toMatchObject({
+      sealed: true,
+    });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(ledger(base).map((s) => [s.createdBy, s.status])).toEqual([
+      ["agent", "due_waiting"],
+      ["user", "due_waiting"],
+    ]);
+    expect(first.server["workspaces"].get(workspaceId)!.deployBusy).toBe(false);
+    await first.stop();
+    const second = await start();
+    const items = initialWorkspace(second.frames, workspaceId).schedules!;
+    expect(items.map((s) => s.status)).toEqual(["missed", "missed"]);
+    expect(launches).toHaveLength(0);
+    second.send({ type: "schedule_dismiss", workspaceId, id: items[1].id });
+    second.send({ type: "schedule_send_now", workspaceId, id: items[0].id });
+    await waitForLaunch(1, "explicit missed delivery");
+    expect(launches[0].sent).toEqual(["[Scheduled follow-up]\nagent follow-up"]);
+    launches[0].emitTurn({ kind: "result", content: "done" });
+    second.send({
+      type: "schedule_create",
+      workspaceId,
+      text: "never reroute",
+      runAt: Date.now() + 5000,
+    });
+    await second.waitForFrame("schedule_created", "future item");
+    second.send({ type: "archive_workspace", workspaceId });
+    await second.waitForFrame("workspace_archived", "target archived");
+    second.send({ type: "unarchive_workspace", workspaceId });
+    await second.waitForFrame("workspace_unarchived", "target restored");
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(ledger(base).at(-1)?.status).toBe("cancelled");
+    expect(launches[0].sent).toHaveLength(1);
+  });
 
   it("admits sends in order after a slow image and before cold dispatch completes", async () => {
     const { server, frames, rpc, prompt } = await startSeeded(undefined, true);
@@ -1100,6 +1282,49 @@ describe("server project boundaries", () => {
     expect(readState(base, "ws-lead").archivedAt).toBeGreaterThan(0);
   });
 
+  const hasNativeCodex = (f: Frame) =>
+    (f.models as Array<{ backend: string }>).some((m) => m.backend === "codex");
+  const nativeCodexQuota = (f: Frame) =>
+    (f.quota as QuotaState).rows.find((row) => row.provider === NATIVE_CODEX);
+  const mockCodexLimits = () =>
+    vi.spyOn(codex, "readCodexRateLimits").mockResolvedValue({
+      limitId: "codex",
+      planType: "plus",
+      primary: { usedPercent: 12, windowDurationMins: 300, resetsAt: null },
+      secondary: null,
+    });
+
+  it("refreshes native Codex models and quota for a connected UI after auth retry", async () => {
+    useRecoveryClock();
+    const { start } = seed();
+    vi.mocked(codex.probeCodexAuth)
+      .mockResolvedValueOnce({
+        ...authenticatedCodex("chatgpt"),
+        authenticated: false,
+        status: "error",
+        accountType: null,
+      })
+      .mockResolvedValue(authenticatedCodex("chatgpt"));
+    const readLimits = mockCodexLimits();
+    const { init, waitForFrame } = await start();
+    expect(init.codexAuth).toMatchObject({ status: "error" });
+    expect(hasNativeCodex(init)).toBe(false);
+    expect(nativeCodexQuota(init)).toMatchObject({
+      availability: "unavailable",
+      reason: "not configured",
+    });
+    expect(readLimits).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(readLimits).toHaveBeenCalledOnce();
+    await waitForFrame("models_update", "native catalog after auth retry", hasNativeCodex);
+    await waitForFrame(
+      "quota_snapshot",
+      "native quota after auth retry",
+      (f) => nativeCodexQuota(f)?.availability === "available",
+    );
+  });
+
   it("gates native Codex on auth while retaining the Pi catalog", async () => {
     const { start, writeConfig } = seed();
     writeConfig("[pi]\n");
@@ -1112,15 +1337,9 @@ describe("server project boundaries", () => {
       accountType: null,
     };
     const auth = vi.mocked(codex.probeCodexAuth).mockResolvedValue(signedOut);
-    const readLimits = vi.spyOn(codex, "readCodexRateLimits").mockResolvedValue({
-      limitId: "codex",
-      planType: "plus",
-      primary: { usedPercent: 12, windowDurationMins: 300, resetsAt: null },
-      secondary: null,
-    });
+    const readLimits = mockCodexLimits();
     const { frames, init, send, waitForFrame } = await start();
-    const hasNative = (f: Frame) =>
-      (f.models as Array<{ backend: string }>).some((m) => m.backend === "codex");
+    const hasNative = hasNativeCodex;
     const pi = expect.objectContaining({ id: piModel.id, backend: "pi" }) as unknown;
     expect(init.codexAuth).toMatchObject({ authenticated: false });
     expect(hasNative(init)).toBe(false);

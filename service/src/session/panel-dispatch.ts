@@ -1,7 +1,7 @@
 import type { QuestionDialogs } from "./questions";
 import { z } from "zod";
 import { row, string, childKey } from "./pi-values";
-import type { PanelToolset } from "../project/tools";
+import type { PanelTool, PanelToolset } from "../project/tools";
 import type { QuotaSnapshot } from "../quota/schema";
 // Gemini rejects empty-string enum values. Preserve the guidance on the wire;
 // execution below still validates against the original Zod enum.
@@ -82,6 +82,11 @@ export function panelToolset(version: number, tools: PanelToolset | null) {
 }
 export type PanelToolsetFrame = ReturnType<typeof panelToolset>;
 
+export function parsePanelToolArgs(tool: PanelTool, args: unknown) {
+  const schema = z.object(tool.shape);
+  return (tool.strictArgs ? schema.strict() : schema).safeParse(args ?? {});
+}
+
 export async function dispatchPanelTool(
   tools: PanelToolset | null,
   input: Call,
@@ -90,7 +95,7 @@ export async function dispatchPanelTool(
 ) {
   const tool = tools?.tools.find(({ name }) => name === input.name);
   if (!tool || typeof input.callId !== "string" || !input.callId) return;
-  const parsed = z.object(tool.shape).safeParse(input.params ?? {});
+  const parsed = parsePanelToolArgs(tool, input.params);
   if (!parsed.success) return { text: z.prettifyError(parsed.error), isError: true };
   try {
     const text = await tool.handler(parsed.data, signal, input.callId, dialogs);

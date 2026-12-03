@@ -199,14 +199,134 @@ describe("probeModelDiscovery", () => {
   });
 });
 
+const makeEvents = () => ({
+  sessionModels: () => [],
+  modelsChanged: vi.fn(),
+  codexQuotaChanged: vi.fn(),
+  authChanged: vi.fn(),
+});
+
+describe("Codex auth retries", () => {
+  const failure = {
+    cliAvailable: true,
+    authenticated: false,
+    status: "error",
+    checkedAt: 1,
+  } as const;
+  const recovered = {
+    ...failure,
+    authenticated: true,
+    status: "authenticated",
+    accountType: "chatgpt",
+  } as const;
+  let catalog: ModelCatalog;
+  let events: ReturnType<typeof makeEvents>;
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    catalog = new ModelCatalog((events = makeEvents()));
+  });
+  afterEach(() => {
+    catalog.close();
+    vi.useRealTimers();
+  });
+
+  it("finishes startup on a probe error and restores native models after a background retry", async () => {
+    const probe = vi
+      .mocked(codex.probeCodexAuth)
+      .mockResolvedValueOnce(failure)
+      .mockResolvedValueOnce(recovered);
+    await catalog.recheckAuth(false);
+    expect(probe).toHaveBeenCalledExactlyOnceWith(expect.any(Object), { timeoutMs: undefined });
+    expect([
+      catalog.checkingAuth,
+      catalog.auth.status,
+      catalog.models.some((m) => m.backend === "codex"),
+    ]).toEqual([false, "error", false]);
+    expect(events.modelsChanged).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(probe).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(probe).toHaveBeenNthCalledWith(2, expect.any(Object), { timeoutMs: 15_000 });
+    expect(catalog.models).toContainEqual(expect.objectContaining({ id: "gpt-6.2-sol[1m]" }));
+    expect(events.modelsChanged).toHaveBeenCalledExactlyOnceWith([], catalog.models);
+    expect(events.authChanged.mock.calls).toEqual([[failure], [recovered]]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(["unauthenticated", "unavailable"] as const)(
+    "does not retry after %s",
+    async (status) => {
+      const probe = vi
+        .mocked(codex.probeCodexAuth)
+        .mockResolvedValue({ ...failure, cliAvailable: status !== "unavailable", status });
+      await catalog.recheckAuth(false);
+      expect([catalog.auth.status, vi.getTimerCount()]).toEqual([status, 0]);
+      expect(probe).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("stops after four background retries and cancels pending or in-flight work on close", async () => {
+    const probe = vi.mocked(codex.probeCodexAuth).mockResolvedValue(failure);
+    await catalog.recheckAuth(false);
+    for (const [i, delay] of [5_000, 15_000, 30_000, 60_000].entries()) {
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      expect(probe).toHaveBeenCalledTimes(i + 1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(probe).toHaveBeenCalledTimes(i + 2);
+    }
+    expect(vi.getTimerCount()).toBe(0);
+
+    probe.mockClear();
+    const pending = new ModelCatalog(events);
+    await pending.recheckAuth(false);
+    expect(vi.getTimerCount()).toBe(1);
+    pending.close();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(probe).toHaveBeenCalledOnce();
+
+    const inFlight = new ModelCatalog(events);
+    const retry = deferred<codex.CodexAuthState>();
+    await inFlight.recheckAuth(false);
+    probe.mockReturnValueOnce(retry.promise);
+    await vi.advanceTimersByTimeAsync(5_000);
+    const priorAuthEvents = events.authChanged.mock.calls.length;
+    inFlight.close();
+    retry.resolve({ ...failure, error: "timed out" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect([inFlight.checkingAuth, vi.getTimerCount()]).toEqual([false, 0]);
+    expect(events.authChanged).toHaveBeenCalledTimes(priorAuthEvents);
+  });
+
+  it("coalesces manual rechecks with scheduled and in-flight retries and resets backoff", async () => {
+    const probe = vi.mocked(codex.probeCodexAuth).mockResolvedValue(failure);
+    await catalog.recheckAuth(false);
+    await vi.advanceTimersByTimeAsync(5_000);
+    const manual = deferred<codex.CodexAuthState>();
+    probe.mockReturnValueOnce(manual.promise);
+    const replaced = catalog.recheckAuth(true);
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(probe).toHaveBeenCalledTimes(3);
+    manual.resolve(failure);
+    await replaced;
+
+    const retry = deferred<codex.CodexAuthState>();
+    probe.mockReturnValueOnce(retry.promise);
+    await vi.advanceTimersByTimeAsync(5_000);
+    const shared = catalog.recheckAuth(true);
+    expect(probe).toHaveBeenCalledTimes(4);
+    retry.resolve(recovered);
+    await shared;
+    expect(events.codexQuotaChanged).toHaveBeenLastCalledWith(false, true);
+    expect(events.authChanged).toHaveBeenLastCalledWith(recovered);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
+
 describe("Server model discovery", () => {
   it("publishes only the newest Pi probe and coalesces overlapping Codex rechecks", async () => {
-    const events = {
-      sessionModels: () => [],
-      modelsChanged: vi.fn(),
-      codexQuotaChanged: vi.fn(),
-      authChanged: vi.fn(),
-    };
+    const events = makeEvents();
     const catalog = new ModelCatalog(events);
     const config = loadConfig(base);
     const prior = deferred<(typeof piModel)[]>();

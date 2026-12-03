@@ -42,18 +42,19 @@ class FailureBudget {
 
   exhausted(key: string) {
     const item = this.entries.get(key);
-    if (item && item.until > performance.now() && (item.attempts >= 2 || item.wait >= 240_000))
-      return item;
+    const remaining = item ? item.until - performance.now() : 0;
+    if (item && remaining > 0 && (item.attempts >= 2 || item.wait >= 240_000))
+      return { ...item, retryAfterMs: Math.ceil(remaining) };
   }
 
-  fail(key: string, attemptStarted: number, elapsed: number) {
+  fail(key: string, attemptStarted: number, elapsed: number, cooldown: number) {
     const now = performance.now();
     const prior = this.entries.get(key);
     // An attempt admitted inside the TTL can itself take longer than the TTL.
     const item = prior && prior.until > attemptStarted ? prior : { attempts: 0, wait: 0, until: 0 };
     item.attempts++;
     item.wait += elapsed;
-    item.until = now + 180_000;
+    item.until = now + cooldown;
     this.entries.delete(key);
     if (this.entries.size >= 512) this.entries.delete(this.entries.keys().next().value!);
     this.entries.set(key, item);
@@ -170,6 +171,22 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
       pingRttMs: null,
     };
 
+    const localFailure = (errorClass: string, attempts: number, retryAfterMs?: number) => {
+      const failure =
+        retryAfterMs === undefined
+          ? { status: 502 as const }
+          : { status: 503 as const, retryAfterMs };
+      row.statusCode = failure.status;
+      if (!control.signal.aborted)
+        observe?.({
+          kind: "proxy_error",
+          operation,
+          model: row.model,
+          ...failure,
+          errorClass,
+          attempts,
+        });
+    };
     const control = new AbortController();
     const abort = () => control.abort();
     res.once("close", abort);
@@ -267,12 +284,14 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
         if (exhausted) {
           row.circuitBreakerTripped = true;
           row.errorClass = "circuit_breaker";
-          row.statusCode = 503;
+          localFailure(row.errorClass, exhausted.attempts, exhausted.retryAfterMs);
+          res.setHeader("Retry-After", Math.ceil(exhausted.retryAfterMs / 1000));
           return json(res, 503, {
             error: row.errorClass,
             model: row.model,
             attempts: exhausted.attempts,
             elapsedWaitMs: exhausted.wait,
+            retryAfterMs: exhausted.retryAfterMs,
           });
         }
 
@@ -287,7 +306,9 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
           row.errorClass = kind ?? "upstream_error";
           row.errorElapsedMs = Math.round(performance.now() - attempt);
           if (kind && key) {
-            budget.fail(key, attempt, row.errorElapsedMs);
+            const metadata =
+              operation === "fetchAvailableModels" || operation === "retrieveUserQuotaSummary";
+            budget.fail(key, attempt, row.errorElapsedMs, metadata ? 15_000 : 180_000);
             const backoff = randomInt(1500, 3001);
             if (
               row.attempts === 1 &&
@@ -299,7 +320,7 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
               if (performance.now() - start < retryBudget) continue;
             }
           }
-          row.statusCode = 502;
+          localFailure(row.errorClass, row.attempts);
           return json(res, 502, { error: row.errorClass });
         }
 
@@ -369,7 +390,7 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
           : "proxy_error";
       row.errorElapsedMs = Math.round(performance.now() - start);
       if (!res.headersSent && !res.destroyed) {
-        row.statusCode = 502;
+        localFailure(row.errorClass, row.attempts);
         json(res, 502, { error: row.errorClass });
       } else res.destroy();
     } finally {

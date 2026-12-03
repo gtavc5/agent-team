@@ -2,6 +2,7 @@ import { executable, findExecutable, readAcp } from "../../config/runtime";
 import { z } from "zod";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { expandHome, hostPaths } from "../../storage/host-paths";
 import { ensurePrivateDir } from "../../storage/layout";
 import { readJson, writeAtomicJson } from "../../storage/atomic-write";
@@ -113,8 +114,32 @@ export function inspectPiAcpLocalAuth(host: string, managed: string, env: NodeJS
   }
 }
 
+// 0.1.25 introduced disabledTools. Build metadata does not affect SemVer precedence.
+function supportsDisabledTools(version: unknown): boolean {
+  if (typeof version !== "string") return false;
+  const parts =
+    /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([a-z\d-]+(?:\.[a-z\d-]+)*))?(?:\+[a-z\d-]+(?:\.[a-z\d-]+)*)?$/i.exec(
+      version,
+    );
+  if (!parts) return false;
+  const [, major, minor, patch, pre] = parts;
+  if (pre?.split(".").some((id) => /^0\d+$/.test(id))) return false;
+  return +major > 0 || +minor > 1 || (+minor === 1 && (+patch > 25 || (+patch === 25 && !pre)));
+}
+
+function withRunCommand(tools: unknown): string[] {
+  const valid =
+    Array.isArray(tools) && tools.every((t): t is string => typeof t === "string" && !!t.trim());
+  return [...new Set([...(valid ? tools : []), "run_command"])];
+}
+
 // Omit `source` for read-only doctor checks; passing `source` provisions the junction and config.json.
-export function inspectPiAcpProfile(agentDir: string, config?: Policy, source?: string) {
+export function inspectPiAcpProfile(
+  agentDir: string,
+  config?: Policy,
+  disableRunCommand = false,
+  source?: string,
+) {
   const dir = path.join(agentDir, profile),
     file = path.join(dir, "config.json");
   try {
@@ -131,12 +156,22 @@ export function inspectPiAcpProfile(agentDir: string, config?: Policy, source?: 
     });
     const permissions = config?.permissions ?? "yolo",
       runtimeUpdates = config?.runtime_updates ?? "manual";
+    const tools = old?.disabledTools;
+    const disabledTools = disableRunCommand ? withRunCommand(tools) : undefined;
     const changed =
-      current?.permissions !== permissions || current?.runtime_updates !== runtimeUpdates;
+      current?.permissions !== permissions ||
+      current?.runtime_updates !== runtimeUpdates ||
+      (disabledTools !== undefined && !isDeepStrictEqual(tools, disabledTools));
     if (source !== undefined) {
       ensurePrivateDir(dir, agentDir);
       mapping(source, agentDir, true);
-      if (changed) writeAtomicJson(file, { ...old, permissions, runtimeUpdates });
+      if (changed)
+        writeAtomicJson(file, {
+          ...old,
+          permissions,
+          runtimeUpdates,
+          ...(disabledTools && { disabledTools }),
+        });
     } else if (changed && fs.existsSync(dir)) fs.accessSync(dir, fs.constants.W_OK);
     return { path: file, status: old ? "valid" : "missing" };
   } catch (e) {
@@ -145,4 +180,8 @@ export function inspectPiAcpProfile(agentDir: string, config?: Policy, source?: 
   }
 }
 
-export const providerProfile = { name: PI_ACP_PACKAGE, prepare: inspectPiAcpProfile };
+export const providerProfile = {
+  name: PI_ACP_PACKAGE,
+  supportsDisabledTools,
+  prepare: inspectPiAcpProfile,
+};

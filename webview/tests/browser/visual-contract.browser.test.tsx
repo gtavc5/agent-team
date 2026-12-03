@@ -1,7 +1,7 @@
 import { render } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
-import { page, userEvent, type Locator } from "vitest/browser";
+import { cdp, page, userEvent, type Locator } from "vitest/browser";
 import type {} from "@vitest/browser-playwright";
 import { FileOpenContext } from "../../src/chat/fileRef";
 import { MdBlock } from "../../src/chat/markdown";
@@ -255,7 +255,7 @@ async function desktopStop() {
 }
 
 // DOM ranges describe text layout, not where the glyphs are painted.
-async function inkRows(element: Element) {
+async function inkRows(element: Element, insetRows = 0) {
   const base64 = await page.elementLocator(element).screenshot({ save: false, scale: "css" });
   const image = new Image();
   image.src = `data:image/png;base64,${base64}`;
@@ -266,10 +266,11 @@ async function inkRows(element: Element) {
   const ctx = canvas.getContext("2d")!;
   ctx.drawImage(image, 0, 0);
   const { data } = ctx.getImageData(0, 0, image.width, image.height);
-  // At rest the crop corner is the unpainted strip background.
+  // Compare against the unpainted left edge; omit the badge border when present.
+  const edge = insetRows * image.width * 4;
   const rows = new Set<number>();
-  for (let i = 0; i < data.length; i += 4) {
-    if ([0, 1, 2].some((c) => Math.abs(data[i + c] - data[c]) >= 28))
+  for (let i = edge; i < data.length - edge; i += 4) {
+    if ([0, 1, 2].some((c) => Math.abs(data[i + c] - data[edge + c]) >= 28))
       rows.add(Math.floor(i / (4 * image.width)));
   }
   expect(rows.size).toBeGreaterThan(0);
@@ -418,6 +419,67 @@ async function queuedConflictGeometry() {
   await escapeConflict(false);
   expect(transitionProperties).toEqual([]);
   expect(sock.frames("cancel_queued")).toEqual([]);
+}
+
+async function queuedSteerGeometry() {
+  const queued = { ...queuedDraft("queued-steer-visual"), canPromote: true };
+  const room = { ...session, agents: [{ ...alpha, steerTurnId: "turn" }] };
+  const sock = bootComposer(room, queued);
+  await document.fonts.ready;
+  const badge = get(".queued-badge");
+  const row = get(`#msg-${queued.id}`);
+  const steer = page.getByRole("button", { name: "Send into current turn" });
+  const remove = page.getByRole("button", { name: "Remove from queue" });
+  expect(box(badge).height).toBe(17);
+  const arrow = steer.element();
+  const cross = remove.element();
+  const slot = bounds(arrow);
+  const crossAtRest = bounds(cross);
+  const gap = (box(arrow).right + box(cross).left) / 2;
+  expect(arrow.getAttribute("title")).toBe("Send into current turn");
+  const inkCenter = async (button: Element) => {
+    const { first, last } = await inkRows(button, 2);
+    return (first + last) / 2;
+  };
+  expect(Math.abs((await inkCenter(arrow)) - (await inkCenter(cross)))).toBeLessThanOrEqual(1);
+  expect(box(arrow).right).toBeLessThan(box(cross).left);
+  for (const y of [box(arrow).top - 2, centerY(box(arrow))]) {
+    expect(document.elementFromPoint(gap, y)?.closest("button")).toBeFalsy();
+  }
+  expectNoHorizontalOverflow(0, row, get(".message-header", row));
+  for (const part of [get(".queued-label"), steer.element(), remove.element()]) expectLegible(part);
+  for (const button of [arrow, cross]) {
+    expectHittable(button);
+    const rect = box(button);
+    expect(rect.width).toBeGreaterThanOrEqual(matchMedia("(pointer: coarse)").matches ? 24 : 18);
+    // Probe a 24px tall target without reaching into the message text below the header.
+    for (const x of [rect.left + 0.25, rect.right - 0.25])
+      for (const y of [rect.top - 4.75, rect.bottom + 1.75])
+        expect(button.contains(document.elementFromPoint(x, y))).toBe(true);
+  }
+  remove.element().focus();
+  await userEvent.tab({ shift: true });
+  expectVisibleFocus(steer.element());
+  if (!matchMedia("(hover: none)").matches) {
+    const restColor = styleOf(arrow).color;
+    await steer.hover();
+    const steerHover = styleOf(arrow).color;
+    expect(steerHover).not.toBe(restColor);
+    expectLegible(arrow);
+    await remove.hover();
+    expect(styleOf(cross).color).not.toBe(restColor);
+    expect(styleOf(cross).color).not.toBe(steerHover);
+  }
+  await page.elementLocator(get(".chat-input")).fill("Current draft");
+  await remove.click();
+  await expect.element(steer).not.toBeInTheDocument();
+  const check = get(".queued-confirm-action", badge);
+  expect(document.activeElement).toBe(check);
+  expect(bounds(check)).toEqual(slot);
+  expect(bounds(cross)).toEqual(crossAtRest);
+  await userEvent.keyboard("{Escape}");
+  await expect.element(steer).toBeVisible();
+  expect(sock.frames("steer_queued", "cancel_queued")).toEqual([]);
 }
 
 async function queuedNarrowConflictGeometry() {
@@ -1018,6 +1080,69 @@ function desktopRail() {
   expect(box(".side-rail").width).toBeGreaterThan(0);
 }
 
+async function scheduleGeometry() {
+  const date = Date.now() - 60_000;
+  bootComposer({
+    ...session,
+    schedules: [
+      {
+        id: "missed",
+        workspaceId: session.id,
+        text: "Follow up on the release notes.",
+        trigger: { kind: "once", runAt: date },
+        createdAt: date - 60_000,
+        createdBy: "user",
+        status: "missed",
+        triggerId: "release-follow-up",
+      },
+    ],
+  });
+  const edge = page.getByRole("button", { name: "1 unsent" });
+  await edge.click();
+  const panel = page.getByRole("group", { name: "Scheduled messages" }).element();
+  // Measure rendered boxes: the list fits above the editor without covering it.
+  expectInViewport(panel);
+  expect(box(panel).bottom).toBeLessThanOrEqual(box(".input-row").top);
+  expectNoHorizontalOverflow(1, panel);
+  expectLegible(get(".attention-missed", panel));
+  expectHittable(
+    page.getByRole("button", { name: "Send now" }).element(),
+    innerWidth <= 768 ? 40 : 32,
+  );
+  await userEvent.keyboard("{Escape}");
+  expect(document.activeElement).toBe(edge.element());
+  await page.elementLocator(get(".chat-input")).fill("/schedule");
+  await userEvent.keyboard("{Enter}");
+  await page.getByLabelText("Message", { exact: true }).fill("Follow up");
+  // Measure settled hit boxes, not the dialog's animated entrance scale.
+  await Promise.all(
+    page
+      .getByRole("dialog")
+      .element()
+      .getAnimations()
+      .map((a) => a.finished),
+  );
+  const quickPick = page.getByRole("button", { name: "In 1 hour" }).element();
+  expectLegible(quickPick);
+  expectHittable(quickPick, innerWidth <= 768 ? 40 : 32);
+  expectInViewport(page.getByRole("button", { name: "Tomorrow at 9" }).element());
+  await page.getByLabelText(/^Local time/).fill("2000-01-01T10:00");
+  await page.getByRole("button", { name: "Schedule message" }).click();
+  const alert = page.getByRole("alert").element();
+  expectLegible(alert);
+  expect(getComputedStyle(alert).marginBottom).toBe("0px");
+  await cdp().send("Emulation.setTimezoneOverride", { timezoneId: "America/New_York" });
+  try {
+    await page.getByLabelText(/^Local time/).fill("2030-11-03T01:30");
+    const second = page.getByRole("radio", { name: "Second (UTC−5)" });
+    await second.click();
+    expectInViewport(second.element());
+    expectLegible(second.element().closest("label")!);
+  } finally {
+    await cdp().send("Emulation.setTimezoneOverride", { timezoneId: "" });
+  }
+}
+
 type Theme = (typeof themes)[number];
 type Viewport = { width: number; height?: number; touch?: boolean };
 const desktop = { width: 1280 };
@@ -1045,6 +1170,8 @@ const specimens = [
       height: 640,
     }),
     ...bothWidths("queued draft conflict geometry and focus", queuedConflictGeometry, theme),
+    ...bothWidths("queued Steer geometry and contrast", queuedSteerGeometry, theme),
+    ...bothWidths("scheduled messages popover", scheduleGeometry, theme),
     specimen(
       "queued narrow draft conflict without header reflow",
       queuedNarrowConflictGeometry,

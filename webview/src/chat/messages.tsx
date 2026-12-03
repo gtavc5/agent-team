@@ -1278,6 +1278,8 @@ export const MessageItem = memo(function MessageItem({
   onJumpToWorkspaceMessage,
   onCancelSubagent,
   onCancelQueued,
+  onSteerQueued,
+  steerPending,
   composerHasDraft = noComposerDraft,
   onLoadDetails,
   onOpenWorkspace,
@@ -1299,6 +1301,8 @@ export const MessageItem = memo(function MessageItem({
   onJumpToWorkspaceMessage?: (workspaceId: string, messageId: string) => void;
   onCancelSubagent?: (agentId: string, taskId: string) => void;
   onCancelQueued?: (message: Message) => void;
+  onSteerQueued?: (workspaceId: string, messageId: string, expectedTurnId: string) => void;
+  steerPending?: boolean;
   composerHasDraft?: () => boolean;
   onLoadDetails?: (messageId: string) => void;
   onMentionAgent?: (agent: AgentInfo) => void;
@@ -1330,10 +1334,15 @@ export const MessageItem = memo(function MessageItem({
   const isUser = msg.kind === "user";
   const starting = isUser && msg.status === "starting";
   const sending = isUser && msg.status === "dispatching";
-  const pending = (starting || sending) && !hasReply;
+  const pending = (starting || sending) && !hasReply && !msg.steering;
   const showStarting = pending && msg.pendingDelivery === "starting";
   const showSending = pending && msg.pendingDelivery === "sending";
-  const target = showStarting ? agents.find((a) => a.id === msg.queuedFor) : undefined;
+  const queued = isUser && msg.status === "queued";
+  const target =
+    showStarting || (queued && msg.canPromote === true)
+      ? agents.find((a) => a.id === msg.queuedFor)
+      : undefined;
+  const steerTurnId = queued && target?.steerTurnId;
 
   if (msg.kind === "system") {
     const [avatar, text] = systemAvatar(msg.content);
@@ -1518,17 +1527,26 @@ export const MessageItem = memo(function MessageItem({
                         {user.name}
                       </span>
                     )}
-                    {msg.status === "queued" && (
+                    {(queued || (sending && msg.steering)) && (
                       <QueuedBadge
                         msg={msg}
                         hasDraft={composerHasDraft}
                         onCancel={onCancelQueued}
+                        onSteer={
+                          workspaceId && steerTurnId && onSteerQueued
+                            ? () => onSteerQueued(workspaceId, msg.id, steerTurnId)
+                            : undefined
+                        }
+                        steerPending={steerPending}
                       />
                     )}
                     <span className="message-time" title={timeTitle}>
                       {time}
                     </span>
-                    {msg.status !== "queued" && (
+                    {msg.triggerId && (
+                      <span className="message-time message-scheduled">Scheduled</span>
+                    )}
+                    {!queued && !msg.steering && (
                       <span className="delivery-inline-slot">
                         {showSending && <PendingDeliveryStatus label={tr("sending")} />}
                       </span>

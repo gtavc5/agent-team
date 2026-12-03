@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { chmodSync, existsSync } from "node:fs";
 import { setGlobalProxyFromEnv } from "node:http";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -141,6 +141,36 @@ it("distinguishes ACP auth states without changing local profiles", () => {
   expect(formatReport(report)).not.toContain("fake-");
   expect(existsSync(join(dir, "state/pi-home"))).toBe(false);
 });
+
+it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+  "checks the selected provider's upgrade on a read-only profile without writing it",
+  () => {
+    const dir = base("[pi]");
+    const home = base();
+    for (const key of ["HOME", "USERPROFILE"]) vi.stubEnv(key, home);
+    const agent = join(home, ".pi/agent"),
+      provider = "pi-antigravity-acp-provider";
+    seedFile(join(agent, "settings.json"), JSON.stringify({ packages: [`npm:${provider}`] }));
+    const pkg = join(agent, "npm/node_modules", provider);
+    seedFile(join(pkg, "extensions/index.ts"), "export {};");
+    const profile = join(dir, "state/pi-home/antigravity-acp-provider");
+    const old = '{"permissions":"yolo","runtimeUpdates":"manual"}';
+    const file = seedFile(join(profile, "config.json"), old);
+    chmodSync(profile, 0o500);
+    try {
+      for (const [version, status] of [
+        ["0.1.24", "valid"],
+        ["0.1.25", "invalid"],
+      ]) {
+        seedFile(join(pkg, "package.json"), JSON.stringify({ version }));
+        expect(doctor(dir).report.facts.acpProfile.value).toBe(status);
+        expect(read(file)).toBe(old);
+      }
+    } finally {
+      chmodSync(profile, 0o700);
+    }
+  },
+);
 
 it("omits ACP diagnostics for an excluded npm package", () => {
   const dir = base(

@@ -56,6 +56,7 @@ it("server close cancels recovery before waiting for deploy retirement", async (
     quota: { stop: () => {} },
     restored: true,
     retryTimers: new Map(),
+    schedules: { close: vi.fn() },
     telemetry: { close: () => {} },
     uiClients: new Set(),
     workspaces,
@@ -66,6 +67,7 @@ it("server close cancels recovery before waiting for deploy retirement", async (
     server,
   );
   try {
+    expect(server.schedules.close).toHaveBeenCalledOnce();
     manager.recovery.restore(lead);
     await vi.advanceTimersByTimeAsync(outage.deadline - Date.now());
     expect(outage).toMatchObject({ phase: "waiting", attempts: 0 });

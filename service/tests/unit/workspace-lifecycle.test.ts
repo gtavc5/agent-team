@@ -425,7 +425,15 @@ describe("Same-room peer discussion", () => {
     const { info: bob, session: b } = addPeer(ws, host);
     onTestFinished(() => ws.dispose());
     await ws.sendMessage("busy", bob.id);
+    const steer = vi.fn(() => Promise.resolve(true));
+    Object.assign(b, { steer, steerTurnId: "busy-turn" });
     await ws.sendMessage("@A @B shared");
+    const parent = ws.getMessages().find((m) => m.content === "@A @B shared")!;
+    const wire = summarizeMessage(parent);
+    expect(wire).not.toHaveProperty("roomInputs");
+    expect(wire).not.toHaveProperty("canPromote");
+    expect(ws.promoteQueuedToCurrentTurn(parent.id, "busy-turn")).toBe(false);
+    expect(steer).not.toHaveBeenCalled();
     expect(
       ws
         .getMessages()

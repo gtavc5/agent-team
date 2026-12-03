@@ -3,18 +3,20 @@ import { tWorkspace } from "../i18n/workspace";
 import type { Project, Workspace } from "../state/useServer";
 import { workspaceStatus } from "./groups";
 
-export type Attention = "yourTurn" | "failed" | "unread";
+export type Attention = "yourTurn" | "missed" | "failed" | "unread";
 
 export interface AttentionSummary {
   count: number;
   unread: number;
   yourTurn: number;
+  missed: number;
   failed: number;
 }
 
 // A live dialog can require an answer even while the turn is still running.
 export function sessionAttention(ws: Workspace): Attention | undefined {
   if (ws.awaitsUser) return "yourTurn";
+  if (ws.schedules?.some(({ status }) => status === "missed")) return "missed";
   const status = workspaceStatus(ws);
   if (ws.lastResult === "failed" && status !== "working" && status !== "waiting") return "failed";
   if ((ws.unread ?? 0) > 0) return "unread";
@@ -28,7 +30,7 @@ export function summarizeAttention(
   const archivedProjects = new Set(
     projects.filter((project) => project.archivedAt != null).map((project) => project.id),
   );
-  const summary: AttentionSummary = { count: 0, unread: 0, yourTurn: 0, failed: 0 };
+  const summary: AttentionSummary = { count: 0, unread: 0, yourTurn: 0, missed: 0, failed: 0 };
   for (const ws of workspaces) {
     if (
       ws.id === activeWsId ||
@@ -47,6 +49,7 @@ export function summarizeAttention(
 export function attentionBreakdown(summary: AttentionSummary): string {
   return [
     summary.yourTurn && tWorkspace("needYouCount", { count: summary.yourTurn }),
+    summary.missed && missedLabel(summary.missed),
     summary.failed && tWorkspace("failedCount", { count: summary.failed }),
     summary.unread && tWorkspace("unreadCount", { count: summary.unread }),
   ]
@@ -54,11 +57,15 @@ export function attentionBreakdown(summary: AttentionSummary): string {
     .join(tWorkspace("gitListSep"));
 }
 
+function missedLabel(count: number): string {
+  return tWorkspace("missedCount", { count });
+}
+
 export function collapsedAttention(workspaces: readonly Workspace[]) {
   const counts = summarizeAttention(workspaces, null);
   if (!counts.count) return;
   const summary = attentionBreakdown(counts);
-  const { yourTurn, failed, unread } = counts;
+  const { yourTurn, missed, failed, unread } = counts;
   if (yourTurn)
     return {
       category: "yourTurn",
@@ -66,6 +73,12 @@ export function collapsedAttention(workspaces: readonly Workspace[]) {
         yourTurn === 1
           ? tWorkspace("yourTurnStatus")
           : tWorkspace("needYouCount", { count: yourTurn }),
+      summary,
+    };
+  if (missed)
+    return {
+      category: "missed",
+      label: missed === 1 ? tWorkspace("missedSchedule") : missedLabel(missed),
       summary,
     };
   if (failed)
@@ -85,6 +98,7 @@ export function describeAttention(summary: AttentionSummary, singularNoun = "ses
     const needs = `${summary.count} 个${noun}需要关注`;
     const reasons = [
       summary.yourTurn && tWorkspace("needYouCount", { count: summary.yourTurn }),
+      summary.missed && missedLabel(summary.missed),
       summary.failed && tWorkspace("failedCount", { count: summary.failed }),
     ].filter(Boolean);
     return reasons.length ? `${needs}，其中${reasons.join("，")}` : needs;
@@ -95,6 +109,7 @@ export function describeAttention(summary: AttentionSummary, singularNoun = "ses
   return [
     needs,
     summary.yourTurn && `${summary.yourTurn} your turn`,
+    summary.missed && missedLabel(summary.missed),
     summary.failed && `${summary.failed} failed`,
   ]
     .filter(Boolean)

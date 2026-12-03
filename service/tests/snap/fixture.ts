@@ -42,7 +42,7 @@ export interface Replay {
 export type PiFrame = { type: string; [key: string]: unknown };
 
 export interface PiCheckpoint {
-  canSteer: boolean;
+  steerTurnId?: string | null;
   runState: string;
   userStatuses: string[];
   prompts: string[];

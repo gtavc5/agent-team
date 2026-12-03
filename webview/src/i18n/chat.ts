@@ -99,8 +99,8 @@ export const chatCatalog = {
   queue: { en: "Queue", "zh-CN": "排队" },
   send: { en: "Send", "zh-CN": "发送" },
   busyNext: {
-    en: "{name} is busy — message will run next",
-    "zh-CN": "{name} 正忙 — 消息将在下一轮执行",
+    en: "Queue message for {name}",
+    "zh-CN": "为 {name} 排队发送消息",
   },
   sendTo: { en: "Send to {name}", "zh-CN": "发送给 {name}" },
   noWorkspaces: {
@@ -275,7 +275,12 @@ export const chatCatalog = {
   peerRelay: { en: "Relay from {name} ({hop}/{max})", "zh-CN": "由 {name} 转交 ({hop}/{max})" },
   peerRelayLimit: { en: "2-hop limit reached", "zh-CN": "已达 2 跳上限" },
   queuedBadge: { en: "queued", "zh-CN": "排队中" },
-  sentRunning: { en: "Sent into the running turn", "zh-CN": "已插入当前运行轮次" },
+  steerAction: { en: "Send into current turn", "zh-CN": "发送到当前轮次" },
+  steeringBadge: { en: "steering", "zh-CN": "正在插入" },
+  sentRunning: {
+    en: "Being sent into the current turn. The agent may not have read it yet.",
+    "zh-CN": "正在发送到当前轮次，代理可能尚未读取。",
+  },
   removeQueue: { en: "Remove from queue", "zh-CN": "从队列中移除" },
   deliveryUnknown: { en: "Delivery outcome unknown.", "zh-CN": "消息投递结果未知。" },
   deliveryUnknownBody: {

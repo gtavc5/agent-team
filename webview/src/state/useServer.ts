@@ -1,5 +1,5 @@
 import { clearQuestionDraft, reconcileQuestionDrafts } from "./questionDrafts";
-import type { UiDialogAnswer, UiDialogRequest } from "../../../shared/ui-dialog";
+import type { UiDialogAnswer, UiDialogRequest as WireDialog } from "../../../shared/ui-dialog";
 import {
   TRACE_MAX_BYTES,
   TRACE_MAX_EVENTS,
@@ -13,6 +13,7 @@ import type { SubagentStatus } from "../../../shared/subagent-status";
 import type { ContextUsage } from "../../../shared/context-usage";
 import { t } from "../i18n/chat";
 import { setServerLanguage } from "../i18n";
+import type { ScheduledMessage } from "../../../shared/schedule";
 import { configureTelemetry, recordTelemetry } from "../telemetry";
 import type { TelemetryAction } from "../../../shared/telemetry";
 import { emptyUi, receiveUi, withoutOwner, type LiveNotice } from "./extensionUi";
@@ -291,6 +292,7 @@ export interface Message {
     "streaming" | "done" | "error" | "queued" | "starting" | "dispatching" | "outcome_unknown";
   events?: StreamEvent[];
   turnId?: string;
+  triggerId?: string;
   images?: MessageImage[];
   forwardRef?: ForwardRef;
   quote?: MessageQuote;
@@ -299,8 +301,9 @@ export interface Message {
   pendingDelivery?: "starting" | "sending";
   replyTo?: string;
   discussion?: DiscussionLabel;
-  // Handed to the agent's running turn (Codex steer): no taking it back.
+  // Being sent into the running turn; not yet proof the agent read it.
   steering?: boolean;
+  canPromote?: boolean;
   // Sent by another session, not the user: the project's lead, one of its
   // sessions, or another project's lead (peer, named by its project).
   from?: MessageOrigin;
@@ -328,6 +331,7 @@ export interface AgentInfo {
   color: string;
   isDefault: boolean;
   canSwitchBackend?: boolean;
+  steerTurnId?: string | null;
   busy?: boolean;
   networkWaiting?: boolean;
   retryPending?: boolean;
@@ -384,6 +388,7 @@ export interface Workspace {
   createdAt: number;
   lastMessageAt?: number;
   archivedAt?: number | null;
+  schedules?: ScheduledMessage[];
   projectLink?: ProjectLink;
   // A worker stopped on the user's reply (its task asked them something).
   awaitsUser?: boolean;
@@ -397,6 +402,11 @@ export interface Workspace {
   // An older page has been requested and not yet arrived.
   loadingOlder?: boolean;
 }
+
+export type ScheduleAction = "schedule_cancel" | "schedule_send_now" | "schedule_dismiss";
+
+export type ScheduleCreateResult =
+  { kind: "created"; runAt: number } | { kind: "rejected"; message: string } | { kind: "unknown" };
 
 export interface SystemStatus {
   osName: string;
@@ -458,15 +468,39 @@ export interface CommandInfo {
 
 export type CommandsByAgent = Record<string, Record<string, CommandInfo[]>>;
 
-export type { UiDialogAnswer, UiDialogMethod, UiDialogRequest } from "../../../shared/ui-dialog";
+interface DialogClientState {
+  answeredEpoch?: number;
+  draft?: string;
+  rejection?: string;
+}
+export type UiDialogRequest = WireDialog & DialogClientState;
+export type { UiDialogAnswer, UiDialogMethod } from "../../../shared/ui-dialog";
 
-function sameDialog(a: UiDialogRequest, b: UiDialogRequest): boolean {
+function sameDialog(a: UiDialogRequest, b: UiDialogRequest | Record<string, unknown>): boolean {
   return (
     a.workspaceId === b.workspaceId &&
     a.agentId === b.agentId &&
     a.processGeneration === b.processGeneration &&
     a.requestId === b.requestId
   );
+}
+
+function reconcileDialogs(
+  pending: UiDialogRequest[],
+  snapshot: WireDialog[],
+  epoch?: number,
+): UiDialogRequest[] {
+  return snapshot.map((dialog) => {
+    const previous = pending.find((item) => sameDialog(item, dialog));
+    if (!previous) return dialog;
+    const { answeredEpoch, draft, rejection } = previous;
+    return {
+      ...dialog,
+      draft,
+      rejection,
+      answeredEpoch: epoch === undefined || epoch === answeredEpoch ? answeredEpoch : undefined,
+    };
+  });
 }
 
 export interface SearchHit {
@@ -500,6 +534,15 @@ type CancelQueuedWaiter = {
   finish: (outcome: CancelQueuedOutcome) => void;
 };
 
+type PendingSteer = {
+  expectedTurnId: string;
+  requestId: string;
+  finish: (error?: string) => void;
+};
+
+const steerKey = (workspaceId: string, messageId: string) => `${workspaceId}/${messageId}`;
+const unknownSteer = "Could not confirm steering. Check the message status before trying again.";
+
 function wsTelemetryAction(data: { type: string; force?: unknown }): TelemetryAction | undefined {
   switch (data.type) {
     case "interrupt":
@@ -508,6 +551,8 @@ function wsTelemetryAction(data: { type: string; force?: unknown }): TelemetryAc
       return "chat.stop";
     case "cancel_queued":
       return "chat.cancel_queued";
+    case "steer_queued":
+      return "chat.steer_queued";
     case "cancel_wakeup":
       return "chat.cancel_wakeup";
     case "load_message_details":
@@ -555,6 +600,7 @@ export function useServer() {
   const [issues, setIssues] = useState<Record<string, IssueModules>>({});
   const [connected, setConnected] = useState(false);
   const [snapshotReady, setSnapshotReady] = useState(false);
+  const epochRef = useRef(0);
   const [connectionEpoch, setConnectionEpoch] = useState(0);
   const traceRequestId = useRef(0);
   const traceReceivers = useRef(new Map<number, (page: TracePage) => void>());
@@ -588,6 +634,14 @@ export function useServer() {
   const dismissNotice = (notice: LiveNotice) =>
     setExtensionUi((prev) => ({ ...prev, notices: prev.notices.filter((n) => n !== notice) }));
   const [pendingDialogs, setPendingDialogs] = useState<UiDialogRequest[]>([]);
+  const updateDialog = useCallback(
+    (identity: WireDialog | Record<string, unknown>, patch: DialogClientState) => {
+      setPendingDialogs((pending) =>
+        pending.map((dialog) => (sameDialog(dialog, identity) ? { ...dialog, ...patch } : dialog)),
+      );
+    },
+    [],
+  );
   const [hosts, setHosts] = useState<HostInfo[]>([]);
   const [quota, setQuota] = useState<QuotaState | null>(null);
   const [systemStatus, setSystemStatus] = useState<SystemStatus | null>(null);
@@ -606,6 +660,17 @@ export function useServer() {
   const sendReceiptRef = useRef(false);
   const nextSendRef = useRef(0);
   const nextCancelRef = useRef(0);
+  const nextSteerRef = useRef(0);
+  const steerWaitersRef = useRef(new Map<string, PendingSteer>());
+  const [pendingSteers, setPendingSteers] = useState<ReadonlySet<string>>(() => new Set());
+  const failPendingSteers = useCallback((error?: string) => {
+    for (const waiter of steerWaitersRef.current.values()) waiter.finish(error);
+  }, []);
+  const nextScheduleRef = useRef(0);
+  const scheduleWaitersRef = useRef(new Map<string, (result: ScheduleCreateResult) => void>());
+  const failPendingSchedules = useCallback(() => {
+    for (const finish of scheduleWaitersRef.current.values()) finish({ kind: "unknown" });
+  }, []);
   const sendWaitersRef = useRef(new Map<string, (outcome: SendOutcome) => void>());
   const cancelWaitersRef = useRef(new Map<string, CancelQueuedWaiter>());
   const failPendingSends = useCallback(() => {
@@ -785,8 +850,10 @@ export function useServer() {
             agents: (msg.extensionUi as ExtensionUiSnapshot[] | undefined) ?? [],
             notices: [],
           });
-          reconcileQuestionDrafts((msg.pendingDialogs as UiDialogRequest[] | undefined) ?? []);
-          setPendingDialogs((msg.pendingDialogs as UiDialogRequest[] | undefined) ?? []);
+          const dialogs = (msg.pendingDialogs as WireDialog[] | undefined) ?? [];
+          const epoch = epochRef.current;
+          reconcileQuestionDrafts(dialogs);
+          setPendingDialogs((prev) => reconcileDialogs(prev, dialogs, epoch));
           if (msg.hosts) setHosts(msg.hosts as HostInfo[]);
           setProjects((msg.projects as Project[] | undefined) ?? []);
           setIssues((msg.issues as Record<string, IssueModules> | undefined) ?? {});
@@ -896,6 +963,10 @@ export function useServer() {
           break;
         }
 
+        case "ui_dialog_rejected":
+          updateDialog(msg, { answeredEpoch: undefined, rejection: String(msg.reason) });
+          break;
+
         case "ui_dialog_resolved": {
           // Current servers replay the request; accepting the identity fields
           // directly also makes resolution tolerant of older broadcasts.
@@ -924,7 +995,7 @@ export function useServer() {
             const dialogs = msg.pendingDialogs as UiDialogRequest[];
             setPendingDialogs((prev) => [
               ...prev.filter((d) => d.workspaceId !== wsId),
-              ...dialogs,
+              ...reconcileDialogs(prev, dialogs),
             ]);
           }
           const incoming = msg.messages as Message[];
@@ -991,6 +1062,7 @@ export function useServer() {
                   ...a,
                   ...agent,
                   context: agent.context,
+                  steerTurnId: agent.steerTurnId,
                   lastStreamAt: agent.lastStreamAt,
                   retryLabel: agent.retryLabel,
                 }
@@ -1067,6 +1139,7 @@ export function useServer() {
                     content,
                     ...("queuedFor" in msg && {
                       queuedFor: (msg.queuedFor as string | null) ?? undefined,
+                      canPromote: msg.canPromote === true || undefined,
                     }),
                     ...("steering" in msg && { steering: msg.steering === true || undefined }),
                     ...("quote" in msg && {
@@ -1189,6 +1262,24 @@ export function useServer() {
           break;
         }
 
+        case "steer_queued_result": {
+          const waiter = steerWaitersRef.current.get(
+            steerKey(workspaceId, msg.messageId as string),
+          );
+          if (
+            !waiter ||
+            waiter.requestId !== msg.requestId ||
+            waiter.expectedTurnId !== msg.expectedTurnId
+          )
+            break;
+          if (msg.ok === true) waiter.finish();
+          else if (msg.ok === false)
+            waiter.finish(
+              typeof msg.error === "string" ? msg.error : "Could not steer the queued message.",
+            );
+          break;
+        }
+
         case "search_results":
           setSearchResults({ query: msg.query as string, hits: msg.hits as SearchHit[] });
           break;
@@ -1223,17 +1314,31 @@ export function useServer() {
           sendWaitersRef.current.get(String(msg.requestId))?.("accepted");
           break;
 
+        case "schedule_created":
+          scheduleWaitersRef.current.get(String(msg.requestId))?.({
+            kind: "created",
+            runAt: msg.runAt as number,
+          });
+          break;
+
         case "error":
           if (typeof msg.requestId === "string") {
+            scheduleWaitersRef.current.get(msg.requestId)?.({
+              kind: "rejected",
+              message: String(msg.message),
+            });
             sendWaitersRef.current.get(msg.requestId)?.("rejected");
             cancelWaitersRef.current.get(msg.requestId)?.finish({ kind: "refused" });
+            for (const waiter of steerWaitersRef.current.values()) {
+              if (waiter.requestId === msg.requestId) waiter.finish();
+            }
           }
           console.error("[server]", msg.message);
           setLastError(String(msg.message));
           break;
       }
     },
-    [flushStreamEvents, scheduleFlush, setWorkspaces, updateWorkspace],
+    [flushStreamEvents, scheduleFlush, setWorkspaces, updateDialog, updateWorkspace],
   );
 
   useEffect(() => {
@@ -1272,10 +1377,12 @@ export function useServer() {
     const ws = new WebSocket(resolveWsUrl());
     failPendingSends();
     failPendingCancels();
+    failPendingSteers(unknownSteer);
+    failPendingSchedules();
     wsRef.current = ws;
     ws.onopen = () => {
       setConnected(true);
-      setConnectionEpoch((n) => n + 1);
+      setConnectionEpoch(++epochRef.current);
       refreshQuota(false);
     };
     ws.onclose = () => {
@@ -1285,6 +1392,8 @@ export function useServer() {
       configureTelemetry(false);
       failPendingSends();
       failPendingCancels();
+      failPendingSteers(unknownSteer);
+      failPendingSchedules();
       setConnected(false);
       setRecheckingCodexAuth(false);
       wsRef.current = null;
@@ -1298,7 +1407,15 @@ export function useServer() {
       handleServerMessage(JSON.parse(e.data as string) as Record<string, unknown>);
     };
     return ws;
-  }, [failPendingSends, failPendingCancels, handleServerMessage, refreshQuota, settleProbe]);
+  }, [
+    failPendingSends,
+    failPendingCancels,
+    failPendingSteers,
+    failPendingSchedules,
+    handleServerMessage,
+    refreshQuota,
+    settleProbe,
+  ]);
 
   // Gives `ws` PROBE_TIMEOUT_MS to show it is alive: any frame, or for an
   // attempt still connecting, opening. Otherwise it is replaced by a new
@@ -1371,12 +1488,22 @@ export function useServer() {
       configureTelemetry(false);
       clearTimeout(reconnectRef.current);
       clearTimeout(probeRef.current);
+      failPendingSteers();
       // Detached first, or its onclose would schedule a reconnect.
       const ws = wsRef.current;
       wsRef.current = null;
       ws?.close();
+      failPendingSchedules();
     };
-  }, [connect, useMock, useReplay, handleServerMessage, setWorkspaces]);
+  }, [
+    connect,
+    useMock,
+    useReplay,
+    failPendingSteers,
+    failPendingSchedules,
+    handleServerMessage,
+    setWorkspaces,
+  ]);
 
   useEffect(() => {
     if (useMock || useReplay) return;
@@ -1456,6 +1583,43 @@ export function useServer() {
           }
         });
       },
+      steerQueued: (workspaceId: string, messageId: string, expectedTurnId: string) => {
+        const key = steerKey(workspaceId, messageId);
+        const waiters = steerWaitersRef.current;
+        if (waiters.has(key)) return;
+        const requestId = `steer:${++nextSteerRef.current}`;
+        const finish = (error?: string) => {
+          clearTimeout(timer);
+          waiters.delete(key);
+          setPendingSteers(new Set(waiters.keys()));
+          if (error) setLastError(error);
+        };
+        const timer = setTimeout(() => finish(unknownSteer), 10_000);
+        waiters.set(key, { requestId, expectedTurnId, finish });
+        setPendingSteers(new Set(waiters.keys()));
+        if (
+          !send({ type: "steer_queued", workspaceId, messageId, expectedTurnId, requestId }, true)
+        ) {
+          finish("Not connected. The steer request was not sent.");
+        }
+      },
+      createSchedule: (workspaceId: string, text: string, runAt: number, agentId?: string) => {
+        const requestId = `schedule:${++nextScheduleRef.current}`;
+        return new Promise<ScheduleCreateResult>((resolve) => {
+          const finish = (result: ScheduleCreateResult) => {
+            clearTimeout(timer);
+            scheduleWaitersRef.current.delete(requestId);
+            resolve(result);
+          };
+          const timer = setTimeout(() => finish({ kind: "unknown" }), 10_000);
+          scheduleWaitersRef.current.set(requestId, finish);
+          if (!send({ type: "schedule_create", workspaceId, text, runAt, agentId, requestId })) {
+            finish({ kind: "rejected", message: "Not connected. Reconnect and try again." });
+          }
+        });
+      },
+      actOnSchedule: (type: ScheduleAction, workspaceId: string, id: string) =>
+        send({ type, workspaceId, id }),
       loadMessageDetails: (workspaceId: string, messageId: string) =>
         send({ type: "load_message_details", workspaceId, messageId }, true),
       abort: (workspaceId: string, agentId?: string) =>
@@ -1493,17 +1657,22 @@ export function useServer() {
         send({ type: "clear_context", workspaceId, agentId }),
       searchServer: (query: string) => send({ type: "search", query }),
       listDirs: (prefix: string) => send({ type: "list_dirs", prefix }),
-      respondUiDialog: (dialog: UiDialogRequest, answer: UiDialogAnswer) =>
-        send({
+      setUiDialogDraft: (dialog: UiDialogRequest, draft: string) => updateDialog(dialog, { draft }),
+      respondUiDialog: (dialog: UiDialogRequest, answer: UiDialogAnswer) => {
+        if (dialog.answeredEpoch !== undefined) return false;
+        const sent = send({
           type: "ui_dialog_response",
           workspaceId: dialog.workspaceId,
           agentId: dialog.agentId,
           processGeneration: dialog.processGeneration,
           requestId: dialog.requestId,
           ...answer,
-        }),
+        });
+        if (sent) updateDialog(dialog, { answeredEpoch: epochRef.current, rejection: undefined });
+        return sent;
+      },
     }),
-    [send],
+    [send, updateDialog],
   );
 
   return {
@@ -1537,6 +1706,8 @@ export function useServer() {
     archiveAfterDays,
     lastError,
     showError: setLastError,
+    isSteerPending: (workspaceId: string, messageId: string) =>
+      pendingSteers.has(steerKey(workspaceId, messageId)),
     clearError: useCallback(() => setLastError(null), []),
     loadMessages: useCallback(
       (wsId: string, before?: number, pageSize?: number) => {

@@ -232,6 +232,9 @@ interface CatalogEvents {
   authChanged(auth: CodexAuthState): void;
 }
 
+const CODEX_AUTH_RETRY_DELAYS_MS = [5_000, 15_000, 30_000, 60_000];
+const CODEX_AUTH_RETRY_TIMEOUT_MS = 15_000;
+
 // Startup, config reload and session discovery all publish through the same catalog.
 // An older Pi probe cannot displace a newer one; Codex rechecks share the same read.
 export class ModelCatalog {
@@ -240,6 +243,8 @@ export class ModelCatalog {
   private closed = false;
   private previouslyAuthenticated = false;
   private pending?: Promise<void>;
+  private authRetryTimer?: NodeJS.Timeout;
+  private authRetryCount = 0;
   private notifyRequested = false;
   private options = availableModelOptions([], { codexAuthenticated: false });
   private account: CodexAuthState;
@@ -281,6 +286,7 @@ export class ModelCatalog {
 
   close(): void {
     this.closed = true;
+    this.clearAuthRetry();
   }
 
   async refreshPi(config: AppConfig, baseDir: string, host?: Host): Promise<void> {
@@ -296,17 +302,40 @@ export class ModelCatalog {
   }
 
   recheckAuth(notify: boolean): Promise<void> {
+    if (this.closed) return Promise.resolve();
+    if (notify) this.authRetryCount = 0;
     this.notifyRequested ||= notify;
-    this.pending ??= this.readAuth().finally(() => {
+    return this.checkAuth();
+  }
+
+  private checkAuth(timeoutMs?: number): Promise<void> {
+    this.clearAuthRetry();
+    this.pending ??= this.readAuth(timeoutMs).finally(() => {
       this.pending = undefined;
+      this.scheduleAuthRetry();
     });
     return this.pending;
   }
 
-  private async readAuth(): Promise<void> {
+  private clearAuthRetry(): void {
+    clearTimeout(this.authRetryTimer);
+    this.authRetryTimer = undefined;
+  }
+
+  private scheduleAuthRetry(): void {
+    if (this.closed || this.account.status !== "error") return;
+    const delay = CODEX_AUTH_RETRY_DELAYS_MS[this.authRetryCount];
+    if (delay === undefined) return;
+    this.authRetryTimer = setTimeout(() => {
+      this.authRetryCount++;
+      void this.checkAuth(CODEX_AUTH_RETRY_TIMEOUT_MS);
+    }, delay).unref();
+  }
+
+  private async readAuth(timeoutMs?: number): Promise<void> {
     const previous = this.account;
     const wasConfigured = this.hasCodexQuota;
-    const result = await probeCodexAuth(codexProcessEnv());
+    const result = await probeCodexAuth(codexProcessEnv(), { timeoutMs });
     if (this.closed) return;
     const notify = this.notifyRequested;
     this.notifyRequested = false;

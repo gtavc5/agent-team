@@ -105,11 +105,14 @@ function SessionCue({ workspace, connected }: { workspace: Workspace; connected:
     >
       <span className="clip">
         {tr(
-          cue === "yourTurn"
-            ? "yourTurnStatus"
-            : cue === "failed"
-              ? "failedSession"
-              : "unreadResult",
+          (
+            {
+              yourTurn: "yourTurnStatus",
+              missed: "missedSchedule",
+              failed: "failedSession",
+              unread: "unreadResult",
+            } as const
+          )[cue],
         )}
       </span>
     </span>

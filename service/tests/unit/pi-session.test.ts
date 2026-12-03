@@ -1,6 +1,7 @@
 // @module-tag mixed-tier
 import { deferred } from "./helpers/async";
 import { migrateInstance, migrationTest } from "./helpers/migrate-instance";
+import { performance } from "node:perf_hooks";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -258,8 +259,8 @@ describe("Pi deployment retirement", { tags: ["fast"] }, () => {
 });
 
 describe("Pi boundary steering", () => {
-  async function setup() {
-    const h = harness();
+  async function setup(override?: PiHarnessOverrides) {
+    const h = harness(override);
     const claim = vi.fn(() => true);
     const finish = vi.fn();
     h.session.setBoundarySteerSource(() => ({
@@ -291,6 +292,100 @@ describe("Pi boundary steering", () => {
     await h.boundary(() => open);
     expect(h.finish.mock.calls).toEqual([["rejected"]]);
     expect(requests(h.client.wire, "steer")).toHaveLength(0);
+  });
+
+  it("releases the steer cycle during compaction and replaces it after a retry", async () => {
+    const h = await setup();
+    const changed = vi.fn();
+    h.session.on("steer_turn_changed", changed);
+    const before = h.session.steerTurnId;
+    expect(before).toEqual(expect.any(String));
+    h.client.event(piFrame("agent_end"));
+    expect(h.session.steerTurnId).toBeNull();
+    h.client.event(piFrame("compaction_start"));
+    await h.boundary();
+    expect(h.claim).not.toHaveBeenCalled();
+    h.client.event(piFrame("compaction_end"));
+    expect(h.session.steerTurnId).toBeNull();
+    h.client.event(piFrame("agent_start"));
+    const retry = h.session.steerTurnId;
+    expect(retry).toEqual(expect.any(String));
+    expect(retry).not.toBe(before);
+    h.client.event(piFrame("agent_end"));
+    h.client.event(piFrame("agent_settled"));
+    expect(changed.mock.calls).toEqual([[null], [retry], [null]]);
+  });
+
+  it("withholds the steer cycle during an in-run compaction", async () => {
+    const h = await setup();
+    const changed = vi.fn();
+    h.session.on("steer_turn_changed", changed);
+    const cycle = h.session.steerTurnId;
+    expect(cycle).toEqual(expect.any(String));
+    h.client.event(piFrame("compaction_start"));
+    expect(h.session.steerTurnId).toBeNull();
+    await h.boundary();
+    expect(h.claim).not.toHaveBeenCalled();
+    h.client.event(piFrame("compaction_end"));
+    expect(h.session.steerTurnId).toBe(cycle);
+    expect(changed.mock.calls).toEqual([[null], [cycle]]);
+  });
+
+  it("never exposes a steer cycle while an active Pi provider is ACP", async () => {
+    const model = { provider: "antigravity-acp", id: "test" };
+    const h = await setup({
+      startupModel: model,
+      models: [model],
+      options: { env: { AGY_ACP_BIN: process.execPath } },
+    });
+    expect(h.session.isRunning).toBe(true);
+    expect(h.session.steerTurnId).toBeNull();
+    await h.boundary();
+    expect(h.claim).not.toHaveBeenCalled();
+    expect(requests(h.client.wire, "steer")).toHaveLength(0);
+  });
+
+  it("invalidates the cycle on Stop before agent_settled", async () => {
+    const h = await setup();
+    const changed = vi.fn();
+    h.session.on("steer_turn_changed", changed);
+    const stopping = h.session.interrupt();
+    expect(h.session.steerTurnId).toBeNull();
+    await h.boundary();
+    h.client.event(piFrame("agent_settled"));
+    expect(await stopping).toBe(true);
+    expect(h.claim).not.toHaveBeenCalled();
+    expect(changed.mock.calls).toEqual([[null]]);
+  });
+
+  it("keeps a denial definitive when it arrives just before settlement", async () => {
+    const h = await setup();
+    const handoff = h.boundary();
+    const frame = await h.write();
+    h.client.respond(frame, undefined, false);
+    h.client.event(piFrame("agent_settled"));
+    await handoff;
+    expect(h.finish.mock.calls).toEqual([["rejected"]]);
+  });
+
+  it("reports a written steer as unknown when Pi exits before confirming it", async () => {
+    const h = await setup();
+    const handoff = h.boundary();
+    await h.write();
+    h.client.disconnect();
+    await handoff;
+    expect(h.session.steerTurnId).toBeNull();
+    expect(h.finish.mock.calls).toEqual([["outcome_unknown"]]);
+  });
+
+  it("does not infer unread from settlement after Pi admitted the native steer", async () => {
+    const h = await setup();
+    const handoff = h.boundary();
+    const frame = await h.write();
+    h.client.event({ ...piReply("steer"), id: frame.id });
+    await handoff;
+    h.client.event(piFrame("agent_settled"));
+    expect(h.finish.mock.calls).toEqual([["outcome_unknown"]]);
   });
 
   it("treats a malformed reply after write as unknown, never a rejection", async () => {
@@ -630,6 +725,75 @@ describe("PiSession dispatch and stream state", () => {
     },
   );
 
+  it("explains only matching ACP proxy failures and keeps catalog probes route-free", () => {
+    let observe!: import("../../src/acp-proxy/limit-evidence").ObserveRequest;
+    const registerSession = vi.fn((callback: typeof observe) => {
+      observe = callback;
+      return { url: "private", dispose: vi.fn() };
+    });
+    const adapter = new PiProviderAdapter({ url: "public", registerSession });
+    const env: NodeJS.ProcessEnv = {};
+    adapter.bind(env, ".", undefined, undefined, true);
+    expect(env.AGY_ACP_CCPA_BASE_URL).toBe("public");
+    expect(registerSession).not.toHaveBeenCalled();
+    adapter.bind({}, ".");
+    adapter.begin("antigravity-acp", "m");
+    const error = "Antigravity ACP error -32603: Internal error: fetchAvailableModels failed";
+    const failure = {
+      kind: "proxy_error",
+      operation: "fetchAvailableModels",
+      model: "m",
+      status: 502,
+      attempts: 2,
+      errorClass: "pre_header_eof",
+    } as const;
+    observe("fetchAvailableModels")!(failure);
+    expect(adapter.explain(error)).toMatch(/502.*closed before response headers/);
+    const paused = {
+      ...failure,
+      status: 503,
+      errorClass: "circuit_breaker",
+      retryAfterMs: 1201,
+    } as const;
+    using clock = vi.spyOn(performance, "now").mockReturnValue(0);
+    observe("fetchAvailableModels")!(paused);
+    expect(adapter.explain(error)).toMatch(/503.*no upstream connection was attempted.*2s/i);
+    observe("streamGenerateContent")!({ ...failure, operation: "streamGenerateContent" });
+    expect(adapter.explain("streamGenerateContent failed")).toMatch(/502/);
+    expect(adapter.explain(error + ": authentication required")).toMatch(
+      /^Antigravity ACP authentication failed/,
+    );
+    expect(adapter.explain(error + ": 429")).toBe(error + ": 429");
+    expect(adapter.explain("retrieveUserQuotaSummary failed")).toBe(
+      "retrieveUserQuotaSummary failed",
+    );
+    const timeout =
+      "Antigravity ACP session/prompt timed out: no progress for 600000ms: authentication required; fetchAvailableModels failed\nquota";
+    const rpc = "Pi is already processing a turn";
+    expect(adapter.explain(rpc)).toBe(rpc);
+    observe("streamGenerateContent")!({
+      ...paused,
+      operation: "streamGenerateContent",
+      retryAfterMs: 180000,
+    });
+    clock.mockReturnValue(600000);
+    const explanation = adapter.explain(timeout);
+    expect(explanation).toMatch(/^YAAT.*503.*No upstream connection was attempted/);
+    expect(explanation.endsWith(timeout)).toBe(true);
+    expect(explanation).not.toContain("Retry after");
+    observe("streamGenerateContent")!({ kind: "response", model: "m", limited: false });
+    expect(adapter.explain(timeout)).toBe(timeout);
+    const retry = observe("fetchAvailableModels")!;
+    expect(adapter.explain(error)).toMatch(/503/);
+    retry({ kind: "quota", exhausted: new Map() });
+    expect(adapter.explain(error)).toBe(error);
+    const stale = observe("fetchAvailableModels")!;
+    stale(paused);
+    adapter.begin("antigravity-acp", "m");
+    stale(paused);
+    expect(adapter.explain(error)).toBe(error);
+  });
+
   it("binds ACP transport evidence to the admitted request's turn and final provider failure", async () => {
     const model = { provider: "antigravity-acp", id: "test" };
     let observe!: import("../../src/acp-proxy/limit-evidence").ObserveRequest;
@@ -638,7 +802,7 @@ describe("PiSession dispatch and stream state", () => {
     const url = "http://127.0.0.1:12345";
     const h = harness({
       startupModel: model,
-      models: [model],
+      models: [{ ...model, thinkingLevelMap: { high: "test-high" } }],
       options: {
         env: { AGY_ACP_CCPA_BASE_URL: undefined, AGY_ACP_BIN: process.execPath },
         recordUsage,
@@ -693,7 +857,15 @@ describe("PiSession dispatch and stream state", () => {
         sessionId: h.session.sessionId,
       }),
     );
-    expect(observe("fetchAvailableModels")).toBeUndefined();
+    const metadataFailure = () =>
+      observe("fetchAvailableModels")!({
+        kind: "proxy_error",
+        operation: "fetchAvailableModels",
+        status: 502,
+        model: "unknown",
+        attempts: 2,
+        errorClass: "pre_header_eof",
+      });
     const previous = observe("streamGenerateContent")!;
     end(); // quota alone
     await begin();
@@ -710,7 +882,8 @@ describe("PiSession dispatch and stream state", () => {
     }
     expect(limits).toEqual([]);
     await begin();
-    observe("streamGenerateContent")!(response);
+    observe("streamGenerateContent")!({ ...response, model: "test-high" });
+    metadataFailure();
     end();
     expect(limits).toEqual([{ resetsAt, refusalText }]);
   });

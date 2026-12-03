@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { LeadRecovery } from "./lead-recovery";
 import { ProjectCommitLock } from "./commit-lock";
 import { ProjectNotesStore } from "./notes";
+import { scheduleMessageTool, type ScheduleAction, type ScheduleActionArgs } from "./schedule-tool";
+export type { ScheduleAction, ScheduleActionArgs } from "./schedule-tool";
 import {
   ReportJournalStore,
   buildReportEnvelope,
@@ -101,6 +103,13 @@ const PEER_WINDOW_MS = 10 * 60_000;
 // What the manager needs from the server that owns the workspaces.
 export interface ProjectHost {
   dispatchAllowed?(): boolean;
+  agentScheduleEnabled?(): boolean;
+  // The host owns schedule storage, current write admission and agent provenance.
+  scheduleAction?(
+    w: Workspace,
+    action: ScheduleAction,
+    args: ScheduleActionArgs,
+  ): string | Promise<string>;
   recoveryReady?(): boolean;
   workspaces(): Iterable<Workspace>;
   workspace(id: string): Workspace | undefined;
@@ -641,6 +650,24 @@ export class ProjectManager {
   }
 
   toolsFor(workspace: Workspace): PanelToolset {
+    const set = this.roleToolset(workspace);
+    if (this.host.scheduleAction && this.host.agentScheduleEnabled?.()) {
+      set.tools.push(
+        scheduleMessageTool((action, args) => {
+          if (!this.host.scheduleAction || !this.host.agentScheduleEnabled?.())
+            throw new Error("Agent scheduling is disabled");
+          if (this.host.dispatchAllowed?.() === false)
+            throw new Error("Scheduling is unavailable during service handoff");
+          if (this.host.workspace(workspace.id) !== workspace || workspace.isArchived)
+            throw new Error("This workspace no longer accepts schedule actions");
+          return this.host.scheduleAction(workspace, action, args);
+        }),
+      );
+    }
+    return set;
+  }
+
+  private roleToolset(workspace: Workspace): PanelToolset {
     const link = workspace.projectLink;
     const project = link && this.store.get(link.projectId);
     const language = this.host.userLanguage?.();

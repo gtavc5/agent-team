@@ -1,5 +1,6 @@
 import { useT } from "../i18n/chat";
 import { useEffect, useRef, useState } from "react";
+import { Icon } from "../panels/Icon";
 import type { Message } from "../state/useServer";
 import { canRestoreQueuedDraft } from "../../../shared/queued-draft";
 
@@ -15,10 +16,14 @@ export function QueuedBadge({
   msg,
   hasDraft,
   onCancel,
+  onSteer,
+  steerPending,
 }: {
   msg: Message;
   hasDraft: () => boolean;
   onCancel?: (message: Message) => void;
+  onSteer?: () => void;
+  steerPending?: boolean;
 }) {
   const tr = useT();
   const [confirming, setConfirming] = useState(false);
@@ -44,6 +49,8 @@ export function QueuedBadge({
   }, [confirming]);
 
   const cancellable = onCancel && !msg.steering;
+  const canSteer = onSteer && !msg.steering;
+  const hasActions = cancellable || canSteer;
   const abort = () => setConfirming(false);
   const request = () => {
     if (!onCancel) return;
@@ -52,40 +59,58 @@ export function QueuedBadge({
   };
   return (
     <span
-      className={`queued-badge${cancellable ? " queued-badge-actions" : ""}${confirming ? " queued-badge-confirm" : ""}`}
+      className={`queued-badge${hasActions ? " queued-badge-actions" : ""}${canSteer ? " queued-badge-steerable" : ""}${confirming && cancellable ? " queued-badge-confirm" : ""}`}
       title={msg.steering ? tr("sentRunning") : undefined}
+      aria-busy={steerPending && !msg.steering ? true : undefined}
     >
-      <span className="queued-label" title={confirming ? tr("composerHasDraft") : undefined}>
-        {confirming ? "!" : tr("queuedBadge")}
+      <span
+        className="queued-label"
+        title={confirming && cancellable ? tr("composerHasDraft") : undefined}
+      >
+        {msg.steering ? tr("steeringBadge") : confirming && cancellable ? "!" : tr("queuedBadge")}
       </span>
+      {canSteer && !(confirming && cancellable) ? (
+        <button
+          key="steer"
+          className="queued-cancel queued-steer"
+          title={tr("steerAction")}
+          aria-label={tr("steerAction")}
+          disabled={steerPending}
+          onClick={onSteer}
+        >
+          <Icon name="up" />
+        </button>
+      ) : cancellable ? (
+        <button
+          key="confirm"
+          ref={confirmAction}
+          className="queued-cancel queued-confirm-action"
+          title={tr("cancelQueuedReplace")}
+          aria-label={tr("cancelQueuedReplace")}
+          aria-hidden={!confirming}
+          tabIndex={confirming ? 0 : -1}
+          disabled={steerPending}
+          onClick={() => {
+            setConfirming(false);
+            onCancel(msg);
+          }}
+        >
+          <span className="queued-confirm-glyph" aria-hidden="true">
+            ✓
+          </span>
+        </button>
+      ) : null}
       {cancellable && (
-        <>
-          <button
-            ref={confirmAction}
-            className="queued-cancel queued-confirm-action"
-            title={tr("cancelQueuedReplace")}
-            aria-label={tr("cancelQueuedReplace")}
-            aria-hidden={!confirming}
-            tabIndex={confirming ? 0 : -1}
-            onClick={() => {
-              setConfirming(false);
-              onCancel(msg);
-            }}
-          >
-            <span className="queued-confirm-glyph" aria-hidden="true">
-              ✓
-            </span>
-          </button>
-          <button
-            ref={cancelAction}
-            className="queued-cancel"
-            title={confirming ? tr("keepQueued") : tr("removeQueue")}
-            aria-label={confirming ? tr("keepQueued") : tr("removeQueue")}
-            onClick={confirming ? abort : request}
-          >
-            ✕
-          </button>
-        </>
+        <button
+          ref={cancelAction}
+          className="queued-cancel"
+          title={confirming ? tr("keepQueued") : tr("removeQueue")}
+          aria-label={confirming ? tr("keepQueued") : tr("removeQueue")}
+          disabled={steerPending}
+          onClick={confirming ? abort : request}
+        >
+          ✕
+        </button>
       )}
     </span>
   );

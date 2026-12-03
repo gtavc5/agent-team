@@ -5,7 +5,7 @@ import { findExecutable } from "../config/runtime";
 import { readJson } from "../storage/atomic-write";
 
 type Filter = { extensions?: unknown; autoload?: unknown };
-type Package = { name?: string; pi?: Filter; bin?: { pi?: string } };
+type Package = { name?: string; version?: string; pi?: Filter; bin?: { pi?: string } };
 export const manifest = (dir: string) => readJson<Package>(dir, "package.json") ?? {};
 
 /** npm's Windows shims are shell scripts. Launch the selected installation's declared bin without a shell. */

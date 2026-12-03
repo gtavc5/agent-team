@@ -1,4 +1,5 @@
 import type { Message } from "./workspace";
+import { canPromoteQueued } from "./dispatcher";
 import { definedFields, type StreamEvent } from "../session/types";
 import { panelActionOf } from "../../../shared/panel-actions";
 
@@ -144,6 +145,10 @@ export function toWireMessage(m: Message): Message {
     !m.roomSequence
   )
     return m;
+  return { ...wireFields(m), ...(hasSubagent && { events: m.events?.map(toWireEvent) }) };
+}
+
+function wireFields(m: Message): Message {
   const {
     queuedEnvelope: _queued,
     dispatchAttempt: _attempt,
@@ -153,12 +158,12 @@ export function toWireMessage(m: Message): Message {
     roomRecipients: _recipients,
     ...wire
   } = m;
-  return hasSubagent ? { ...wire, events: m.events?.map(toWireEvent) } : wire;
+  return canPromoteQueued(m) ? { ...wire, canPromote: true } : wire;
 }
 
 export function summarizeMessage(m: Message): Message {
   if (!m.events?.length) return toWireMessage(m);
-  return { ...toWireMessage(m), events: m.events.map(summarizeEvent), detail: "summary" };
+  return { ...wireFields(m), events: m.events.map(summarizeEvent), detail: "summary" };
 }
 
 export function summarizeMessages(messages: Message[]): Message[] {

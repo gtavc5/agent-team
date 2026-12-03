@@ -41,6 +41,7 @@ import { CodexObservation, type UsageThreadModel } from "./codex-observation";
 import { CodexRecovery, RECOVERY_REJECTED, type RecoveryTurnStart } from "./codex-recovery";
 import { applyNonInteractiveGitEnv } from "./git-env";
 import type { PanelToolset } from "../project/tools";
+import { parsePanelToolArgs } from "./panel-dispatch";
 import { classifyNetworkFailure } from "../project/network-failure";
 import {
   codexContextWindow,
@@ -126,12 +127,11 @@ export class CodexSession extends EventEmitter {
   get pendingUiDialogs() {
     return this.questions.requests;
   }
-  respondToUiDialog(id: string, response: UiDialogResponse) {
+  async respondToUiDialog(id: string, response: UiDialogResponse) {
     // A reply racing Stop waits for the interrupt decision. A failed interrupt
     // leaves the original request open, while an accepted one invalidates it.
-    if (this.questionInterrupt)
-      void this.questionInterrupt.then(() => this.questions.respond(id, response));
-    else this.questions.respond(id, response);
+    if (this.questionInterrupt) await this.questionInterrupt;
+    return this.questions.respond(id, response);
   }
 
   // A late reply from an earlier turn cannot change the current one.
@@ -151,11 +151,16 @@ export class CodexSession extends EventEmitter {
   private capacityRetries = 0;
   private roomDiscussion = false;
   private compacting = false;
+  private readonly compactionItems = new Set<string>();
+  private lastSteerTurnId: string | null = null;
   private readonly recovery = new CodexRecovery();
   // The turn was started with a prompt: its first userMessage item is that
   // prompt, any later one a message steered in.
   private awaitingPrompt = false;
-  private steers: string[] = [];
+  private readonly steers = new Map<
+    string,
+    { turnId: string; manual: boolean; resolve(taken: boolean): void }
+  >();
   private textEmitted = false;
   private itemText = new Map<string, number>();
   private itemStartedAt = new Map<string, number>();
@@ -197,6 +202,25 @@ export class CodexSession extends EventEmitter {
 
   get canSteer(): boolean {
     return !this.capacityRetry;
+  }
+
+  get steerTurnId(): string | null {
+    return this.busy &&
+      this.client &&
+      !this.client.closed &&
+      !this.interruptRequested &&
+      !this.compacting &&
+      !this.compactionItems.size &&
+      !this.capacityRetry
+      ? this.turnId
+      : null;
+  }
+
+  private syncSteerTurn() {
+    const id = this.steerTurnId;
+    if (id === this.lastSteerTurnId) return;
+    this.lastSteerTurnId = id;
+    this.emit("steer_turn_changed", id);
   }
 
   get interruptPending(): boolean {
@@ -461,10 +485,11 @@ export class CodexSession extends EventEmitter {
     if (generation === this.generation && !this.turnId && res.turn.status === "inProgress") {
       this.turnId = res.turn.id;
       this.releaseTurnWaiters();
+      this.syncSteerTurn();
     }
   }
 
-  private retryAfterCapacity(error: TurnError): boolean {
+  private retryAfterCapacity(error: TurnError, completedTurnId: string): boolean {
     const delays = CodexSession.hooks?.capacityRetryDelaysMs ?? CAPACITY_RETRY_DELAYS_MS;
     if (
       this.roomDiscussion ||
@@ -481,7 +506,7 @@ export class CodexSession extends EventEmitter {
     });
     this.resetTurnAttempt();
     // Dropped with the failed turn, like a stopped one's: the queue runs them.
-    this.releaseUnreadSteers();
+    this.finishPendingSteers(completedTurnId);
     const generation = this.generation;
     this.capacityRetry = setTimeout(() => void this.carryOn(generation), delay);
     return true;
@@ -509,40 +534,69 @@ export class CodexSession extends EventEmitter {
     }
   }
 
-  // A message for the running turn: false when there is none to take it
-  // (it ended meanwhile, or it is one codex does not steer), and the
-  // caller sends it as a turn of its own. Taken, it is the model's at its
-  // next request: `steered` says when, `unread` at the turn's end that it
-  // never came.
-  async steer(message: string, inputId: string, trigger: InputTrigger = "user"): Promise<boolean> {
-    if (!this.busy || this.interruptRequested || message.trim() === "/compact") return false;
-    // No turn to take it for minutes: it waits in the queue instead.
-    if (this.capacityRetry) return false;
+  // False is safe to requeue. A successful write stays pending for native read/end
+  // evidence; on transport loss the outcome event owns the input instead.
+  async steer(
+    message: string,
+    inputId: string,
+    trigger: InputTrigger = "user",
+    expectedTurnId?: string,
+  ): Promise<boolean> {
+    if (
+      !this.busy ||
+      this.interruptRequested ||
+      this.capacityRetry ||
+      message.trim() === "/compact"
+    )
+      return false;
+    const manual = expectedTurnId !== undefined;
+    if (manual && this.steerTurnId !== expectedTurnId) return false;
     const generation = this.generation;
-    if (!this.turnId) await new Promise<void>((r) => this.turnWaiters.push(r));
+    if (!manual && !this.turnId) await new Promise<void>((r) => this.turnWaiters.push(r));
     const client = this.client;
     const turnId = this.turnId;
-    if (generation !== this.generation || !turnId || !client || this.interruptRequested) {
+    if (
+      generation !== this.generation ||
+      !turnId ||
+      !client ||
+      client.closed ||
+      this.interruptRequested
+    )
       return false;
-    }
-    // Before the request: its userMessage item can come before the answer.
+
+    if (this.steers.has(inputId)) return true;
+
+    // Record before the request: read, end and denial can arrive in the same stdout chunk.
     this.recovery.discardAttempt();
-    this.steers.push(inputId);
-    this.observation.queueSteer(inputId, trigger);
-    try {
-      await client.request("turn/steer", {
-        threadId: this.sessionId,
-        input: [{ type: "text", text: message, text_elements: [] }],
-        expectedTurnId: turnId,
-        clientUserMessageId: inputId,
-      });
-    } catch {
-      const i = this.steers.indexOf(inputId);
-      if (i >= 0) this.steers.splice(i, 1);
-      this.observation.removeSteer(inputId);
-      return false;
-    }
-    return true;
+    return new Promise<boolean>((resolve) => {
+      const pending = { turnId, manual, resolve };
+      this.steers.set(inputId, pending);
+      this.observation.queueSteer(inputId, trigger);
+      const unknown = () => {
+        if (this.steers.get(inputId) === pending) {
+          this.removeSteer(inputId);
+          this.emit("steer_outcome_unknown", inputId);
+        }
+      };
+      void client
+        .request(
+          "turn/steer",
+          {
+            threadId: this.sessionId,
+            input: [{ type: "text", text: message, text_elements: [] }],
+            expectedTurnId: turnId,
+            clientUserMessageId: inputId,
+          },
+          (response) => {
+            if (this.steers.get(inputId) !== pending) return;
+            if (typeof response.error?.message === "string") this.removeSteer(inputId, false);
+            else if ((response.result as { turnId?: unknown } | undefined)?.turnId === turnId)
+              resolve(true);
+            else unknown();
+          },
+        )
+        .catch(unknown);
+    });
   }
 
   // Stops the running turn; the process lives on. False when none runs.
@@ -553,6 +607,7 @@ export class CodexSession extends EventEmitter {
       return true;
     }
     this.interruptRequested = true;
+    this.syncSteerTurn();
     await this.sendInterrupt();
     return true;
   }
@@ -574,6 +629,7 @@ export class CodexSession extends EventEmitter {
           if (generation === this.generation) {
             this.interruptSent = false;
             this.interruptRequested = false;
+            this.syncSteerTurn();
           }
         },
       );
@@ -589,9 +645,20 @@ export class CodexSession extends EventEmitter {
     for (const release of this.turnWaiters.splice(0)) release();
   }
 
-  private releaseUnreadSteers(): void {
-    const unread = this.steers.splice(0);
-    if (unread.length) this.emit("unread", unread);
+  private removeSteer(inputId: string, taken = true): void {
+    this.steers.get(inputId)?.resolve(taken);
+    this.steers.delete(inputId);
+    this.observation.removeSteer(inputId);
+  }
+
+  private finishPendingSteers(completedTurnId?: string): void {
+    const ids = [...this.steers]
+      .filter(([, steer]) => completedTurnId === undefined || steer.turnId === completedTurnId)
+      .map(([id]) => id);
+    for (const id of ids) this.removeSteer(id);
+    if (completedTurnId === undefined) {
+      for (const id of ids) this.emit("steer_outcome_unknown", id);
+    } else if (ids.length) this.emit("unread", ids);
   }
 
   // Ends the process. A turn it cuts off ends without a terminal event; the
@@ -629,6 +696,7 @@ export class CodexSession extends EventEmitter {
   private closeProcess(): void {
     const client = this.client;
     this.client = null;
+    this.syncSteerTurn();
     this.connecting = null;
     this.clearProcessActivity();
     if (client?.exited && !client.closed) {
@@ -643,12 +711,15 @@ export class CodexSession extends EventEmitter {
     if (client !== this.client) return;
     if (this.busy) this.recovery.discardProof();
     this.client = null;
+    this.syncSteerTurn();
     this.clearProcessActivity();
     if (this.busy) this.failTurn(reason);
   }
 
   private resetTurnAttempt(): void {
     this.turnId = null;
+    this.compactionItems.clear();
+    this.syncSteerTurn();
     this.turnContext = null;
     this.turnStarted = false;
     this.interruptSent = false;
@@ -669,8 +740,6 @@ export class CodexSession extends EventEmitter {
     this.roomDiscussion = false;
     this.compacting = false;
     this.awaitingPrompt = withPrompt;
-    this.steers = [];
-    this.observation.clearSteers();
     this.textEmitted = false;
     this.itemText.clear();
     this.itemStartedAt.clear();
@@ -680,7 +749,7 @@ export class CodexSession extends EventEmitter {
 
   // busy clears before the terminal event: the workspace moves its queue
   // on that event and checks isRunning.
-  private endTurn(terminal?: StreamEvent): void {
+  private endTurn(terminal?: StreamEvent, completedTurnId?: string): void {
     if (terminal?.kind === "error" && this.turnStarted && !this.compacting)
       terminal.context = this.turnContext;
     if (terminal?.context !== undefined) this.context = terminal.context;
@@ -689,11 +758,13 @@ export class CodexSession extends EventEmitter {
     this.recovery.discardAttempt();
     this.cancelCapacityRetry();
     this.turnId = null;
+    this.syncSteerTurn();
     this.interruptRequested = false;
     this.usage.turns++;
     this.usage.duration_ms += Date.now() - this.turnStartedAt;
     this.releaseTurnWaiters();
-    this.releaseUnreadSteers();
+    if (completedTurnId !== undefined) this.finishPendingSteers(completedTurnId);
+    this.finishPendingSteers();
     if (terminal) this.emit("event", terminal);
     this.emit("runState", "idle");
   }
@@ -722,7 +793,10 @@ export class CodexSession extends EventEmitter {
   }
 
   private completeTurn(turn: CodexTurn): void {
-    if (!this.busy || (this.turnId && turn.id !== this.turnId)) return;
+    if (!this.busy || (this.turnId && turn.id !== this.turnId)) {
+      this.finishPendingSteers(turn.id);
+      return;
+    }
     if (turn.status === "failed") {
       const error = turn.error ?? this.turnError;
       this.recovery.settleFailedTurn(
@@ -732,16 +806,17 @@ export class CodexSession extends EventEmitter {
       );
       this.closeTools("(stopped)");
       if (error?.codexErrorInfo === "usageLimitExceeded") {
-        this.endTurn(this.refused(error));
+        this.endTurn(this.refused(error), turn.id);
         return;
       }
-      if (error?.codexErrorInfo === "serverOverloaded" && this.retryAfterCapacity(error)) return;
-      this.endTurn(codexTerminalError(error, this.turnError));
+      if (error?.codexErrorInfo === "serverOverloaded" && this.retryAfterCapacity(error, turn.id))
+        return;
+      this.endTurn(codexTerminalError(error, this.turnError), turn.id);
       return;
     }
     const interrupted = turn.status === "interrupted";
     this.closeTools(interrupted ? "(interrupted)" : "(no result)");
-    this.endTurn(this.resultEvent(interrupted));
+    this.endTurn(this.resultEvent(interrupted), turn.id);
   }
 
   private resultEvent(interrupted: boolean): StreamEvent {
@@ -796,7 +871,7 @@ export class CodexSession extends EventEmitter {
         ? this.panelTools?.tools.find((t) => t.name === call.tool)
         : undefined;
     if (!tool) return reply(`${call.tool} is not available to this session.`, false);
-    const args = z.object(tool.shape).safeParse(call.arguments ?? {});
+    const args = parsePanelToolArgs(tool, call.arguments);
     if (!args.success) return reply(z.prettifyError(args.error), false);
     try {
       if (!this.busy || this.interruptRequested || (this.turnId && call.turnId !== this.turnId))
@@ -865,10 +940,14 @@ export class CodexSession extends EventEmitter {
           this.notice("wakeup", "Codex carried on");
         }
         this.cancelCapacityRetry();
-        if (this.turnId !== turn.id) this.turnContext = null;
+        if (this.turnId !== turn.id) {
+          this.turnContext = null;
+          this.compactionItems.clear();
+        }
         this.turnId = turn.id;
         this.turnStarted = true;
         this.releaseTurnWaiters();
+        this.syncSteerTurn();
         if (this.interruptRequested) void this.sendInterrupt();
         return;
       }
@@ -975,15 +1054,18 @@ export class CodexSession extends EventEmitter {
     switch (item.type) {
       case "userMessage": {
         if (!started) return;
-        if (this.awaitingPrompt) {
-          this.awaitingPrompt = false;
+        const direct = item.clientId && this.steers.get(item.clientId);
+        const manualRead =
+          direct && direct.manual && this.matchesTurn(turnId) && direct.turnId === turnId;
+        if (!manualRead && this.awaitingPrompt) {
+          if (!direct || !direct.manual || this.matchesTurn(turnId)) this.awaitingPrompt = false;
           return;
         }
-        // Tagged with the panel's id, or untagged and taken in order sent.
-        const i = item.clientId ? this.steers.indexOf(item.clientId) : 0;
-        const [inputId] = i >= 0 ? this.steers.splice(i, 1) : [];
+        const inputId = item.clientId
+          ? direct && (!direct.manual || manualRead) && item.clientId
+          : [...this.steers].find(([, steer]) => !steer.manual)?.[0];
         if (!inputId) return;
-        this.observation.removeSteer(inputId);
+        this.removeSteer(inputId);
         // What follows answers the steered message: a reply of its own.
         this.textEmitted = false;
         this.emit("steered", inputId);
@@ -1068,9 +1150,13 @@ export class CodexSession extends EventEmitter {
       case "contextCompaction":
         if (!this.matchesTurn(turnId)) return;
         if (started) {
+          this.compactionItems.add(item.id);
+          this.syncSteerTurn();
           this.turnContext = null;
           return;
         }
+        this.compactionItems.delete(item.id);
+        this.syncSteerTurn();
         // The compacted-context update can arrive before item/completed (codex/resume).
         this.context = this.turnContext;
         this.emit("event", {

@@ -43,6 +43,8 @@ max_age_days = 30
 # (still on disk, restored when opened) and idle CLI processes are shut down.
 # Sending a message to an archived workspace restores it. 0 disables.
 archive_after_days = 14
+# Opt in to the agent's own-workspace schedule tool. See docs/AGENT_SCHEDULE.md.
+# agent_schedule = true
 
 # Off by default. When enabled, ordered UI interactions from browsers (including
 # mobile visitors) are stored only on your self-hosted YAAT server. Nothing is
