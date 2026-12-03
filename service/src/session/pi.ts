@@ -59,6 +59,8 @@ class Turn {
   readonly tools = new Map<string, { name: string; start: number }>();
   accepted = false;
   failure?: PiFailure;
+  stoppedMessage?: AssistantMessage;
+  settling?: { interrupted: boolean; drained: Promise<void> };
   reset = 0;
   refusal = "";
   attempt?: host.DispatchAttempt;
@@ -81,7 +83,7 @@ type Life =
   | { phase: "starting"; boot: Promise<void> }
   | { phase: "ready"; engine: Engine }
   | { phase: "running" | "compacting"; engine: Engine; turn: Turn }
-  | { phase: "closing"; closed: Promise<void> };
+  | { phase: "closing"; closed: Promise<void>; isolating?: boolean };
 
 // Owns one `pi --mode rpc` process paired with an authenticated PanelBridge TCP
 // route. `generation` advances on every close() so late RPC or bridge callbacks
@@ -101,6 +103,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
   private lastRunState: host.RunState;
   private lastSteerTurnId: string | null = null;
   private disposed = false;
+  private isolationFailed = false;
   private stopping?: Promise<boolean>;
 
   private bridge: PanelBridge;
@@ -186,6 +189,10 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
 
   get isRunning() {
     return !!(this.turn || this.opening);
+  }
+
+  get dispatchBlocked() {
+    return this.isolationFailed || !!(this.life.phase === "closing" && this.life.isolating);
   }
 
   get steerTurnId(): string | null {
@@ -300,6 +307,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
 
   async ensureStarted(): Promise<void> {
     if (this.disposed) throw new Error("Pi session is disposed");
+    if (this.isolationFailed) throw new Error("ACP process isolation was not confirmed");
     if (this.engine) return;
     if (this.life.phase === "starting") return this.life.boot;
     if (this.life.phase === "closing") {
@@ -463,6 +471,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     input: string | host.PromptEnvelope,
     hooks?: host.SendHooks,
   ): Promise<host.SendReceipt> {
+    if (this.dispatchBlocked) return rejected("ACP process isolation is not confirmed");
     if (this.disposed || this.isRunning)
       return rejected("Pi session is busy or disposed", !this.disposed);
     const envelope = typeof input === "string" ? { inputId: randomUUID(), text: input } : input;
@@ -656,6 +665,14 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
   }
 
   private frame(f: Row) {
+    const pending = this.turn?.settling;
+    if (pending) {
+      const owner = this.engine;
+      void pending.drained.then(() => {
+        if (this.engine === owner) this.frame(f);
+      });
+      return;
+    }
     if (f.type === "extension_ui_request") return this.ui(f as unknown as RpcExtensionUIRequest);
     const engine = this.engine!;
 
@@ -731,6 +748,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       }
       turn.wakeAnnounced = false;
       turn.reply.nextMessage();
+      turn.stoppedMessage = undefined;
       turn.failure = undefined;
       turn.reset = 0;
       turn.modelStep = randomUUID();
@@ -762,6 +780,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     else if (f.type === "agent_settled") this.settle(turn, f.aborted === true);
     else if (f.type === "auto_retry_start") {
       turn.nextTrigger = "retry";
+      turn.stoppedMessage = undefined;
       turn.failure = undefined;
       turn.reset = 0;
       this.provider.retry();
@@ -799,10 +818,11 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       if (b.type === "text" || b.type === "thinking")
         turn.reply.update(i, `${b.type}_end`, str(b[b.type]) ?? "", this.event);
     });
-    const classified = this.provider.classify(msg as unknown as AssistantMessage);
-    turn.failure = classified?.error
-      ? this.provider.diagnose(classified.error, false)
-      : msg.stopReason === "error"
+    const message = msg as unknown as AssistantMessage;
+    turn.stoppedMessage = message.stopReason === "stop" ? message : undefined;
+    const classified = message.stopReason === "error" ? this.provider.classify(message) : undefined;
+    turn.failure =
+      msg.stopReason === "error"
         ? this.provider.diagnose(str(msg.errorMessage) || "Pi assistant failed")
         : undefined;
     turn.refusal = turn.failure ? userText(msg.content) : "";
@@ -860,6 +880,19 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
 
   private settle(turn: Turn, interrupted: boolean) {
     if (this.turn !== turn) return;
+    if (turn.settling) {
+      turn.settling.interrupted ||= interrupted;
+      return;
+    }
+    const draining = turn.stoppedMessage && this.provider.draining;
+    if (draining) {
+      const pending = (turn.settling = { interrupted, drained: draining });
+      void draining.then(() => {
+        turn.settling = undefined;
+        this.settle(turn, pending.interrupted);
+      });
+      return;
+    }
     const engine = this.engine!;
     turn.steerCycleId = undefined;
     this.syncSteerTurn();
@@ -871,7 +904,12 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
 
     this.usage.turns++;
     this.usage.duration_ms += Date.now() - turn.startedAt;
-    const { failure } = turn;
+    // A newer primary stream can complete between message_end and agent_settled.
+    const swallowed = turn.stoppedMessage && this.provider.classify(turn.stoppedMessage);
+    if (swallowed?.error && this.stopping) interrupted = true;
+    const failure = swallowed?.error
+      ? { raw: swallowed.error, content: swallowed.error }
+      : turn.failure;
     const limit =
       failure && turn.reset && turn.accepted && !interrupted
         ? { resetsAt: turn.reset, refusalText: turn.refusal }
@@ -881,7 +919,8 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         ? {
             kind: "error",
             content: failure.content,
-            ...(!this.stopping &&
+            ...(!swallowed?.error &&
+              !this.stopping &&
               classifyNetworkFailure({
                 backend: "pi",
                 errorMessage: failure.raw,
@@ -890,6 +929,19 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
           }
         : { kind: "result", content: turn.reply.text, effort: this.catalog.effort, interrupted };
 
+    if (swallowed?.error) {
+      const isolated = this.close(swallowed.error, true);
+      // A standalone consumer may not implement workspace recovery.
+      void isolated.catch(() => {});
+      terminal.context = null;
+      this.emit("event", terminal, undefined, undefined, {
+        isolated,
+        refusalText: swallowed.refusalText,
+        retry: turn.accepted && !interrupted ? turn.envelope : undefined,
+      });
+      this.emit("done", terminal);
+      return;
+    }
     const compact = this.life.phase === "compacting";
     const ready: Life = { phase: "ready", engine };
     this.provider.end();
@@ -1035,7 +1087,14 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
 
   abort() {
     if (this.turn) this.settle(this.turn, true);
-    void this.close("Pi stopped");
+    if (this.turn?.settling) {
+      const owner = this.engine;
+      void once(this, "done").then(() => {
+        if (owner && this.engine === owner) void this.close("Pi stopped");
+      });
+      return;
+    }
+    if (this.life.phase !== "closing") void this.close("Pi stopped");
   }
 
   resetContext() {
@@ -1054,13 +1113,13 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     signal.throwIfAborted();
   }
 
-  private async close(reason: string) {
+  private async close(reason: string, isolate = false) {
     if (this.life.phase === "closing") return this.life.closed;
     const engine = this.engine,
       turn = this.turn;
     this.children.endForeground();
     if (this.opening && this.opening !== turn) this.uncertain(this.opening, reason);
-    if (turn) {
+    if (turn && !isolate) {
       turn.steerCycleId = undefined;
       this.syncSteerTurn();
       for (const [toolUseId, call] of turn.tools)
@@ -1082,9 +1141,17 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     this.emit("extension_ui", { ...this.identity(), change: { kind: "reset" } });
     this.provider.dispose();
     if (engine) this.bridge.unregisterSession(engine.key);
-    const closed = engine?.rpc.shutdown() ?? Promise.resolve();
-    this.set({ phase: "closing", closed });
-    await closed.finally(() => this.set({ phase: "idle" }));
+    const closed =
+      (isolate ? engine?.rpc.isolateAcp() : engine?.rpc.shutdown()) ?? Promise.resolve();
+    this.set({ phase: "closing", closed, isolating: isolate });
+    try {
+      await closed;
+    } catch (error) {
+      if (isolate) this.isolationFailed = true;
+      throw error;
+    } finally {
+      this.set({ phase: "idle" });
+    }
   }
 
   async dispose() {

@@ -67,16 +67,11 @@ function usage(bytes: Buffer): Tokens | undefined {
   }
 }
 
-function sampleResponse(sse: boolean) {
+function sampleResponse(sse: boolean, onLine: (line: Buffer) => void) {
   const buffer = Buffer.allocUnsafe(sse ? 64 * 1024 : 1024 * 1024);
   let length = 0;
-  let last: Tokens | undefined;
   const flush = () => {
-    if (length <= buffer.length) {
-      const line = buffer.subarray(0, length);
-      if (!sse || line.subarray(0, 5).toString() === "data:")
-        last = usage(sse ? line.subarray(5) : line) ?? last;
-    }
+    if (length && length <= buffer.length) onLine(buffer.subarray(0, length));
     length = 0;
   };
   return {
@@ -93,18 +88,16 @@ function sampleResponse(sse: boolean) {
         offset = end + 1;
       }
     },
-    finish() {
-      flush();
-      return last;
-    },
+    finish: flush,
   };
 }
 
 /** Observe a bounded copy without adding backpressure to the forwarded stream. */
-export function monitorResponse(
+export function observeResponse(
   headers: IncomingHttpHeaders,
-  stream: boolean,
-  complete: (tokens?: Tokens, timestamp?: number) => void,
+  sse: boolean,
+  onLine: (line: Buffer) => void,
+  complete: (timestamp?: number) => void,
 ) {
   const encoding = headers["content-encoding"];
   const decoder =
@@ -116,34 +109,70 @@ export function monitorResponse(
           ? createBrotliDecompress()
           : undefined;
   if (encoding && encoding !== "identity" && !decoder) return;
-  const sse =
-    headers["content-type"]?.startsWith("text/event-stream") ||
-    (stream && !headers["content-type"]?.startsWith("application/json"));
-  const sample = sampleResponse(sse);
+  const sample = sampleResponse(sse, onLine);
+  let finishDrain: (() => void) | undefined;
+  const drained =
+    decoder &&
+    new Promise<void>((resolve) => {
+      finishDrain = resolve;
+    });
   let finished = false;
   let timestamp: number | undefined;
-  const done = (tokens?: Tokens) => {
+  const done = (valid = false) => {
     if (finished) return;
     finished = true;
     decoder?.destroy();
-    complete(tokens, timestamp);
+    if (valid) sample.finish();
+    complete(valid ? timestamp : undefined);
+    finishDrain?.();
   };
   decoder?.on("data", (chunk: Buffer) => sample.write(chunk));
   decoder?.once("error", () => done());
-  decoder?.once("end", () => done(sample.finish()));
+  decoder?.once("end", () => done(true));
   return {
-    write(chunk: Buffer) {
+    get abandoned() {
+      return finished && timestamp === undefined;
+    },
+    get draining() {
+      return !finished ? drained : undefined;
+    },
+    write(chunk: Buffer, track = false) {
       if (finished) return;
       if (!decoder) sample.write(chunk);
       else if (decoder.writableLength + chunk.length > 128 * 1024) done();
+      else if (track)
+        return new Promise<void>((resolve) => {
+          decoder.write(chunk, () => resolve());
+        });
       else decoder.write(chunk);
     },
     end(at: number) {
       if (finished) return;
       timestamp = at;
       if (decoder) decoder.end();
-      else done(sample.finish());
+      else done(true);
     },
-    abort: done,
+    abort: () => done(),
   };
+}
+
+export function monitorResponse(
+  headers: IncomingHttpHeaders,
+  stream: boolean,
+  complete: (tokens?: Tokens, timestamp?: number) => void,
+) {
+  const sse = !!(
+    headers["content-type"]?.startsWith("text/event-stream") ||
+    (stream && !headers["content-type"]?.startsWith("application/json"))
+  );
+  let last: Tokens | undefined;
+  return observeResponse(
+    headers,
+    sse,
+    (line) => {
+      if (!sse || line.subarray(0, 5).toString() === "data:")
+        last = usage(sse ? line.subarray(5) : line) ?? last;
+    },
+    (at) => complete(last, at),
+  );
 }

@@ -1,5 +1,6 @@
 import { deferred } from "./helpers/async";
 import { closeLoopback, listenOnLoopback } from "./helpers/http-test-scenarios";
+import { gzipSync } from "node:zlib";
 import { EventEmitter } from "node:events";
 import * as fs from "node:fs";
 import * as http from "node:http";
@@ -10,7 +11,10 @@ import { type PiSession } from "../../src/session/pi";
 import { PiProviderAdapter } from "../../src/session/acp/adapter";
 import type { ProxyFailure } from "../../src/acp-proxy/limit-evidence";
 import { startCcpaProxy } from "../../src/acp-proxy/proxy";
-import type { HostSessionHandle } from "../../src/session/host";
+import { LocalHost, type HostSessionHandle } from "../../src/session/host";
+import { saveWorkspace, saveIndex, closeHistory, historyOf } from "../../src/workspace/state";
+import { connectClient, startSeededServer } from "./helpers/seeded-server";
+import type { Message } from "../../src/workspace/workspace";
 import type {
   DispatchAttempt,
   PromptEnvelope,
@@ -381,6 +385,223 @@ it.each([
   },
 );
 
+const acpFrames = piFrames("antigravity-acp-turn");
+const acpFinal = acpFrames.find(
+  (f) => f.type === "message_end" && f.message?.stopReason === "stop",
+)!;
+const refusal = "Request contains an invalid argument.";
+
+it.each([
+  "carry on",
+  "replay",
+  "second failure",
+  "unconfirmed",
+  "stop",
+  "interrupt",
+  "outage",
+  "scheduled",
+  "delayed decoder",
+])("fences queued B on swallowed ACP error: %s", async (scenario) => {
+  const base = files.tempDir();
+  vi.stubEnv("HOME", base);
+  fs.writeFileSync(path.join(base, "config.toml"), "");
+  const route = privateAcpRoute();
+  const model = { provider: "antigravity-acp", id: "gemini-4-neon" };
+  const h = piHarness(files, {
+    startupModel: model,
+    models: [model],
+    options: {
+      provider: route.provider,
+      env: { AGY_ACP_BIN: process.execPath, AGY_ACP_CCPA_BASE_URL: undefined },
+    },
+  });
+  vi.spyOn(LocalHost.prototype, "restoreSession").mockReturnValue(h.session);
+  vi.spyOn(LocalHost.prototype, "discoverPiModels").mockResolvedValue([]);
+  const state = makeWorkspace().ws.getState();
+  saveWorkspace(base, state);
+  saveIndex(base, [state.id]);
+  closeHistory(base);
+  await using live = await startSeededServer(base);
+  const ws = live.server["workspaces"].get(state.id)!;
+  live.send({ type: "open_workspace", workspaceId: ws.id });
+  await live.next("workspace_messages");
+  const original = scenario === "scheduled" ? "[Scheduled follow-up]\nA" : "A";
+  if (scenario === "scheduled") {
+    live.server["schedules"].create({
+      workspaceId: ws.id,
+      text: "A",
+      trigger: { kind: "once", runAt: Date.now() + 20 },
+      createdBy: "user",
+    });
+    await vi.waitFor(() => expect(h.clients[0]?.wire.some((f) => f.type === "prompt")).toBe(true));
+  } else await ws.sendMessage(original);
+  const first = h.clients[0];
+  const fence = deferred();
+  vi.spyOn(first.rpc, "isolateAcp").mockImplementation(async () => {
+    await fence.promise;
+    await first.rpc.shutdown();
+  });
+  try {
+    const prompts = () =>
+      h.clients.flatMap((c) =>
+        c.wire.filter((f) => f.type === "prompt").map((f) => String(f.message)),
+      );
+    const fail = async (index: number) => {
+      const decoded = deferred(),
+        observe = route.observe(stream);
+      const decoding = scenario === "delayed decoder";
+      const evidence = () =>
+        observe({
+          kind: "rejected",
+          model: model.id,
+          status: 400,
+          streamMessage: refusal,
+        });
+      if (decoding) observe({ kind: "decoding", model: model.id, drained: decoded.promise });
+      else evidence();
+      const event = h.clients[index].event;
+      event({
+        ...acpFinal,
+        message: { ...acpFinal.message, content: [{ type: "text", text: refusal }] },
+      });
+      const stop = scenario === "interrupt" && ws.interruptAll();
+      event(piFrame("agent_settled"));
+      if (decoding) {
+        expect(h.done).not.toHaveBeenCalled();
+        evidence();
+        decoded.resolve();
+        await Promise.resolve();
+      }
+      await stop;
+    };
+    h.emit(piFrame("agent_start"));
+    h.emit(capturedUserEnd(original));
+    const tool = acpFrames.find((f) => f.type === "tool_execution_start")!;
+    if (scenario === "carry on") {
+      const from = acpFrames.findIndex(
+        (f) => f.type === "message_start" && f.message?.role === "assistant",
+      );
+      acpFrames.slice(from, acpFrames.findIndex((f) => f.type === "turn_end") + 1).forEach(h.emit);
+      h.emit(piFrame("message_start", { role: "assistant" }));
+    }
+    await ws.sendMessage("B");
+    const registration = route.registerSession.mock.results[0].value as ReturnType<
+      typeof route.registerSession
+    >;
+    const retire = vi.spyOn(registration, "dispose");
+    if (scenario === "outage")
+      ws.leadOutage = {
+        phase: "held",
+        id: "outage",
+        agentId: state.agents[0].id,
+        started: 0,
+        deadline: 0,
+        next: 0,
+        attempts: 1,
+        supersedes: [],
+        retainedReports: [],
+        reason: "network",
+      };
+    await fail(0);
+    expect(retire).toHaveBeenCalledOnce();
+    ws.dequeueNext(state.agents[0].id);
+    h.emit(tool);
+    expect(prompts()).toEqual([original]);
+    if (scenario === "interrupt" || scenario === "outage") {
+      expect(h.done.mock.lastCall?.[0]).toMatchObject(
+        scenario === "interrupt" ? { kind: "result", interrupted: true } : { kind: "error" },
+      );
+      expect(ws.lastResult).toBe(scenario === "interrupt" ? undefined : "failed");
+      fence.resolve();
+      await vi.waitFor(() => expect(h.session.dispatchBlocked).toBe(false));
+      ws.dequeueNext(state.agents[0].id);
+      expect(prompts()).toEqual(scenario === "outage" ? [original] : [original, "B"]);
+      return;
+    }
+    const fresh = await connectClient(live.port);
+    const snapshot = async () => {
+      fresh.send({ type: "open_workspace", workspaceId: ws.id });
+      return (await fresh.next("workspace_messages")).messages as Message[];
+    };
+    const rows = await snapshot(),
+      a = rows.find((m) => m.status === "error")!,
+      b = rows.find((m) => m.content === "B")!;
+    expect(b.status).toBe("queued");
+    expect(live.all("new_message").map((f) => f.message)).toContainEqual(
+      expect.objectContaining({ id: b.id, status: b.status, queuedFor: b.queuedFor }),
+    );
+    expect(a.content).toContain(refusal);
+    expect(a.events?.filter((e) => e.kind === "tool_use")).toHaveLength(
+      scenario === "carry on" ? 1 : 0,
+    );
+    expect(live.all("message_done").find((f) => f.messageId === a.id)).toMatchObject({
+      status: a.status,
+      content: a.content,
+    });
+    const banner = a.events!.find((e) => e.kind === "error")!;
+    expect(
+      live
+        .all("stream_event")
+        .filter((f) => f.messageId === a.id)
+        .map((f) => f.event),
+    ).toContainEqual(expect.objectContaining({ kind: "error", content: banner.content }));
+    expect(h.done.mock.lastCall?.[0]).not.toHaveProperty("networkFailure");
+    if (scenario === "unconfirmed") {
+      await ws.interruptAll();
+      fence.reject(Error("old group still alive"));
+      await vi.waitFor(() => expect(ws.messages.at(-1)?.content).toContain("queue is held"));
+      ws.dequeueNext(state.agents[0].id);
+      expect(prompts()).toEqual([original]);
+      expect(historyOf(base).load(ws.id).at(-1)?.content).toContain("queue is held");
+      return;
+    }
+    if (scenario === "stop") await ws.interruptAll();
+    fence.resolve();
+    await vi.waitFor(() => expect(prompts()).toHaveLength(2));
+    if (scenario === "stop") {
+      expect(prompts()).toEqual(["A", "B"]);
+      return;
+    }
+    const retry = prompts()[1];
+    if (scenario === "carry on") expect(retry).toContain("Do not repeat completed actions");
+    else expect(retry).toBe(original);
+    const resuming = await snapshot();
+    expect(resuming.find((m) => m.id === b.id)?.status).toBe("queued");
+    expect(live.all("message_done").some((f) => f.messageId === b.id)).toBe(false);
+    const notice = resuming.find((m) => m.content.startsWith("↻"))!;
+    expect(live.all("new_message").map((f) => f.message)).toContainEqual(notice);
+    const second = h.clients[1];
+    second.event(piFrame("agent_start"));
+    second.event(capturedUserEnd(retry));
+    if (scenario === "second failure") await fail(1);
+    else {
+      second.event(acpFinal);
+      second.event(piFrame("agent_settled"));
+    }
+    await vi.waitFor(() => expect(prompts()).toEqual([original, retry, "B"]));
+    // Deliver a late old-generation frame while B is actually running.
+    first.rpc.emit("event", tool);
+    const last = h.clients.at(-1)!;
+    last.event(piFrame("agent_start"));
+    last.event(capturedUserEnd("B"));
+    last.event(acpFinal);
+    last.event(piFrame("agent_settled"));
+    const ended = await snapshot();
+    expect(ended.find((m) => m.id === a.id)).toEqual(a);
+    expect(
+      ended
+        .filter((m) => m.replyTo === b.id)
+        .map((m) => m.events?.filter((e) => e.kind === "tool_use")),
+    ).toEqual([[]]);
+    if (scenario === "second failure")
+      expect(
+        ended.flatMap((m) => m.events ?? []).some((e) => e.content.includes("no further retry")),
+      ).toBe(true);
+  } finally {
+    fence.resolve();
+  }
+});
+
 it("keeps private dispatch data out of wire messages", () => {
   const wire = toWireMessage({
     id: "m1",
@@ -407,13 +628,21 @@ it.each([
   [200, "sidecar fails"],
   [504, "sidecar succeeds"],
   [401, "tool call"],
+  [200, "stream error"],
+  [200, "stream recovered"],
+  [200, "different final text"],
 ] as const)(
   "projects ACP HTTP %i (%s) through the proxy, terminal and snapshot",
   async (status, scenario) => {
     let upstreamStatus: number = status;
+    let body = ["stream error", "stream recovered", "different final text"].includes(scenario)
+      ? `data: {"error":{"code":400,"status":"INVALID_ARGUMENT","message":"${refusal}"}}\n\n`
+      : "";
     const origin = http.createServer((req, res) => {
       if (req.url?.endsWith(":fetchAvailableModels")) req.socket.destroy();
-      else res.writeHead(upstreamStatus).end();
+      else if (upstreamStatus === 200)
+        res.writeHead(200, { "content-encoding": "gzip" }).end(gzipSync(body));
+      else res.writeHead(upstreamStatus).end(body);
     });
     const port = await listenOnLoopback(origin);
     files.cleanup.push(() => closeLoopback(origin));
@@ -451,10 +680,13 @@ it.each([
         body: JSON.stringify({ model }),
       });
       expect(response.status).toBe(code);
-      await response.text();
+      expect(await response.text()).toBe(body);
     };
     await request(scenario === "different request model" ? "other" : variant, status);
-    if (scenario === "primary retry") await request(model, 200);
+    if (scenario === "primary retry" || scenario === "stream recovered") {
+      body = "";
+      await request(model, 200);
+    }
     if (scenario === "sidecar fails") await request("gemini-4-hydrogen-sonar", 404);
     if (scenario === "sidecar succeeds") await request("gemini-2.5-flash-lite", 200);
     if (scenario === "rejected")
@@ -464,15 +696,15 @@ it.each([
     // Use the ACP recording's completed assistant and toolCall envelopes. Vary
     // only the refusal and the evidence being tested, never infer from its text.
     const end = frames.find((f) => f.type === "message_end" && f.message?.stopReason === "stop")!;
-    const refusal =
-      status === 404
+    const text = scenario.startsWith("stream ")
+      ? refusal
+      : status === 404
         ? "Requested entity was not found."
         : "User location is not supported for the API use.";
     const tool = frames.find(
       (f) => f.type === "message_end" && f.message?.stopReason === "toolUse",
     )!;
-    const content =
-      scenario === "tool call" ? tool.message!.content : [{ type: "text", text: refusal }];
+    const content = scenario === "tool call" ? tool.message!.content : [{ type: "text", text }];
     h.emit(piFrame("message_start", { role: "assistant" }));
     h.emit({
       ...end,
@@ -484,7 +716,9 @@ it.each([
       },
     });
     h.emit(piFrame("agent_settled"));
-    const failed = ["rejected", "cumulative usage", "sidecar succeeds"].includes(scenario);
+    const failed = ["rejected", "cumulative usage", "sidecar succeeds", "stream error"].includes(
+      scenario,
+    );
     const reply = ws.getInfo().messages.find((m) => m.kind === "agent")!;
     const done = onMessageDone.mock.calls.filter(([, id]) => id === reply.id);
     expect(reply.status).toBe(failed ? "error" : "done");
@@ -494,7 +728,9 @@ it.each([
     expect(onRateLimit).not.toHaveBeenCalled();
     if (failed)
       expect(reply.events?.find((e) => e.kind === "error")?.content).toBe(
-        `Antigravity ACP request failed (HTTP ${status}).`,
+        scenario === "stream error"
+          ? "Antigravity ACP stream interrupted (API 400 inside HTTP 200)."
+          : `Antigravity ACP request failed (HTTP ${status}).`,
       );
   },
 );

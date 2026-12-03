@@ -220,6 +220,64 @@ it("isolates session routes, observes only model-specific exhaustion, and forwar
   expect((await fetch(`${one.url}/v1internal:fetchAvailableModels`)).status).toBe(410);
 });
 
+it("observes SDK error lines without holding or changing a stream and retires pre-header retries", async () => {
+  const admit = deferred(),
+    tail = deferred(),
+    waiting = deferred();
+  const prefix = `data: ${"x".repeat(70000)}\n\ndata: {"response":{"candidates":[{"error":{"code":400}}]}}\n\n`;
+  const suffix =
+    'data: {"response":{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"bad"}}}\r\n\r\n';
+  let calls = 0;
+  const { proxy } = await setup(async (_req, res) => {
+    if (++calls !== 1) return waiting.resolve();
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(prefix + suffix.slice(0, 10));
+    await admit.promise;
+    res.write(suffix.slice(10));
+    await tail.promise;
+    res.end();
+  });
+  const seen = vi.fn(),
+    route = proxy.registerSession(() => seen);
+  const post = () =>
+    fetch(`${route.url}/v1internal:streamGenerateContent`, {
+      method: "POST",
+      body: '{"model":"m"}',
+    });
+  try {
+    const forwarded = await post();
+    expect(forwarded.status).toBe(200);
+    const reader = forwarded.body!.getReader(),
+      bytes = [Buffer.from((await reader.read()).value!)];
+    expect(seen).not.toHaveBeenCalled();
+    admit.resolve();
+    await vi.waitFor(() =>
+      expect(seen).toHaveBeenCalledExactlyOnceWith({
+        kind: "rejected",
+        model: "m",
+        status: 400,
+        streamMessage: "bad",
+      }),
+    );
+    const retry = post();
+    await waiting.promise;
+    route.dispose();
+    expect((await retry).status).toBe(410);
+    expect((await post()).status).toBe(410);
+    tail.resolve();
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) break;
+      bytes.push(Buffer.from(next.value));
+    }
+    expect(Buffer.concat(bytes).toString()).toBe(prefix + suffix);
+    expect(calls).toBe(2);
+  } finally {
+    admit.resolve();
+    tail.resolve();
+  }
+});
+
 it("records only monitor usage on the owning route, from bounded SSE or a JSON response", async () => {
   const usageMetadata = {
     promptTokenCount: 30,

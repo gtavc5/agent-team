@@ -13,7 +13,8 @@ export type ProxyFailure = {
 } & ({ status: 502 } | { status: 503; retryAfterMs: number });
 export type CcpaObservation =
   | ProxyFailure
-  | { kind: "rejected"; model: string; status: number }
+  | { kind: "decoding"; model: string; drained: Promise<void> }
+  | { kind: "rejected"; model: string; status: number; streamMessage?: string }
   | { kind: "quota"; exhausted: Map<string, number> }
   | { kind: "response"; model: string; limited: boolean; resetsAt?: number };
 export type ObserveRequest = (
@@ -36,6 +37,33 @@ function decode(bytes: Buffer | undefined, encoding: unknown): unknown {
     return JSON.parse(bytes.toString()) as unknown;
   } catch {
     return;
+  }
+}
+
+// localharness_external 1.5.2, genai iterateResponseStream (api_client_g3.go:494–513,
+// 552–563): both a data: payload and a standalone scanner line decode responseWithError.
+// This is SDK decoder evidence, not a recording of the incident's HTTP body.
+export function streamRejection(line: Buffer, model: string): CcpaObservation | undefined {
+  if (!line.includes('"error"')) return;
+  const data = line.toString().trim();
+  const sse = data.startsWith("data:");
+  try {
+    const payload = record(JSON.parse(sse ? data.slice(5) : data));
+    // agy's ccpa_connection/proxy_server.py unwraps exactly one response on data: lines.
+    const { code, message } = record(
+      (sse && "response" in payload ? record(payload.response) : payload).error,
+    );
+    if (
+      typeof code === "number" &&
+      Number.isInteger(code) &&
+      code >= 400 &&
+      code < 600 &&
+      typeof message === "string" &&
+      message.length > 0
+    )
+      return { kind: "rejected", model, status: code, streamMessage: message };
+  } catch {
+    /* Incomplete or non-JSON lines are not API errors. */
   }
 }
 

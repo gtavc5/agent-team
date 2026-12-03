@@ -29,6 +29,7 @@ import { HostSessionHandle, HostRegistry } from "../session/host";
 import {
   WorkspaceDispatcher,
   type OpeningPrompt,
+  type AcpInterruption,
   canPromoteQueued,
   genId,
   isLeadInput,
@@ -911,6 +912,7 @@ export class Workspace {
       event: StreamEvent,
       contextPending?: Promise<ContextUsage | null>,
       limit?: import("../quota/reset").TurnLimit,
+      acp?: AcpInterruption,
     ) => {
       const entry = this.agents.get(agentId);
       if (!entry) return;
@@ -1050,6 +1052,8 @@ export class Workspace {
         return;
       }
       if (event.kind === "result") {
+        // Stop wins the visible outcome but cannot waive the polluted-process fence.
+        if (acp) this.dispatcher.isolateAcp(entry, acp, false);
         // A fast Codex turn can finish before the turn/start promise resumes.
         // Its terminal event still proves a turn ran, even without output.
         if (
@@ -1131,13 +1135,17 @@ export class Workspace {
           limit.resetsAt * 1000 > Date.now() &&
           this.dispatcher.isWritable() &&
           !input?.stopped;
-        if (confirmed) {
-          const before =
-            limit.refusalText && msg.content.endsWith(limit.refusalText)
-              ? msg.content.slice(0, -limit.refusalText.length)
-              : msg.content;
-          if (answered(msg, before)) entry.lastEnvelope = undefined;
-        }
+        const refusal = acp?.refusalText ?? limit?.refusalText;
+        const progress = answered(
+          msg,
+          refusal && msg.content.endsWith(refusal)
+            ? msg.content.slice(0, -refusal.length)
+            : msg.content,
+        );
+        if (confirmed && progress) entry.lastEnvelope = undefined;
+        const recovery = acp && this.dispatcher.isolateAcp(entry, acp, progress);
+        if (recovery?.repeated)
+          event.content += " Automatic retry failed; no further retry will run.";
         const failedWorkerTurn =
           activeTurn &&
           input &&
@@ -1152,7 +1160,8 @@ export class Workspace {
         }
         clearRetry(msg);
         // The model saw the prompt a waiting retry would send: it carries on.
-        if (!confirmed && entry.retryPending && answered(msg)) entry.lastEnvelope = undefined;
+        if (!confirmed && !acp && entry.retryPending && answered(msg))
+          entry.lastEnvelope = undefined;
         msg.status = "error";
         this.recordResult("failed");
         clearLiveTiming(msg);
@@ -1164,7 +1173,13 @@ export class Workspace {
           this.cb?.onRateLimit?.(this.id, agentId, { resetsAt: limit.resetsAt, turnFinal: true });
         this.streamed(msg, event);
         this.finishMessage(msg, "error", definedFields({ context: msg.context }));
-        this.cb?.onLeadTerminal?.(this, entry.info.id, msg, false, !!activeTurn && !confirmed);
+        this.cb?.onLeadTerminal?.(
+          this,
+          entry.info.id,
+          msg,
+          false,
+          !!activeTurn && !confirmed && !recovery?.retry,
+        );
         this.finishReply(entry);
         if (failedWorkerTurn) this.cb?.onSaveNow?.();
         return;

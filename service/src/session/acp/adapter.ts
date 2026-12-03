@@ -42,6 +42,7 @@ export class PiProviderAdapter {
     admitted: number;
     observed: number;
     observation?: TurnObservation;
+    decoding?: { request: number; drained: Promise<void> };
   };
   private metadata = new Map<CcpaOperation, { failure?: ObservedFailure }>();
   private readinessError: () => string | undefined = () => undefined;
@@ -162,6 +163,17 @@ export class PiProviderAdapter {
               !turn.primaryModels.has(observation.model)
             )
               return;
+            if (observation.kind === "decoding") {
+              if (!turn.decoding || turn.decoding.request <= request) {
+                const decoding = { request, drained: observation.drained };
+                turn.decoding = decoding;
+                void decoding.drained.then(() => {
+                  if (turn.decoding === decoding) turn.decoding = undefined;
+                });
+              }
+              return;
+            }
+            if (turn.decoding && turn.decoding.request <= request) turn.decoding = undefined;
             turn.observed = request;
             turn.observation =
               observation.kind === "proxy_error" ? atReceipt(observation) : observation;
@@ -215,6 +227,10 @@ export class PiProviderAdapter {
     if (command !== "/quota" && model?.startsWith(`${ACP}/`)) return this.readinessError();
   }
 
+  get draining() {
+    return this.turn?.decoding?.drained;
+  }
+
   classify(message: AssistantMessage) {
     const observation = this.turn?.observation;
     if (!observation || message.provider !== ACP || message.model !== this.turn?.model) return;
@@ -223,8 +239,19 @@ export class PiProviderAdapter {
 
     // Pi reports cumulative usage across tool steps, including on a swallowed final rejection.
     if (observation.kind !== "rejected" || message.stopReason !== "stop") return;
-    if (Array.isArray(message.content) && !message.content.some((b) => b.type === "toolCall"))
-      return { error: `Antigravity ACP request failed (HTTP ${observation.status}).` };
+    if (!Array.isArray(message.content) || message.content.some((b) => b.type === "toolCall"))
+      return;
+    const text = message.content
+      .filter((b) => b.type === "text")
+      .map((b) => b.text)
+      .join("");
+    if (observation.streamMessage && !text.endsWith(observation.streamMessage)) return;
+    return {
+      error: observation.streamMessage
+        ? `Antigravity ACP stream interrupted (API ${observation.status} inside HTTP 200).`
+        : `Antigravity ACP request failed (HTTP ${observation.status}).`,
+      refusalText: observation.streamMessage ?? text,
+    };
   }
 
   end() {
