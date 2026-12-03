@@ -5,20 +5,22 @@ import { performance } from "node:perf_hooks";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { ccpaObservation } from "../../src/acp-proxy/limit-evidence";
 import { ACP_PREPARE_STEP } from "../../src/session/acp/auth";
-import { PiProviderAdapter } from "../../src/session/acp/adapter";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
 import { closeHistory, loadAll, saveIndex, saveWorkspace } from "../../src/workspace/state";
 import { PiSession } from "../../src/session/pi";
 import type { SessionConfig, SessionState, StreamEvent } from "../../src/session/types";
 
 import { piFrame, piReply } from "../snap/pi-wire";
-import { piHarness, writeSession, type PiHarnessOverrides } from "./helpers/pi-session-harness";
+import { piHarness, privateAcpRoute, type PiHarnessOverrides } from "./helpers/pi-session-harness";
+import { writeSession } from "./helpers/pi-wire-harness";
 
 import {
   piSessionTestFiles,
   stubLocalRegistry,
   capturedUserEnd,
+  emptyPiUsage,
   type PiTestRequest as Frame,
 } from "./helpers/pi-test-scenarios";
 import { sessionMessage } from "./helpers/subagent-artifacts";
@@ -38,18 +40,20 @@ function promptTexts(wire: Frame[] = []) {
   return requests(wire, "prompt").map((frame) => frame.message);
 }
 
-function saved(cfg: SessionConfig): SessionState {
-  const session = new PiSession(cfg);
-  cleanup.push(() => session.dispose());
-  return { ...session.getState(), sessionId: "saved" };
+function waitForWrite(h: SessionHarness, type: string) {
+  return vi.waitFor(() => {
+    const frame = h.clients[0]?.wire.find((item) => item.type === type);
+    expect(frame).toBeDefined();
+    return frame!;
+  });
 }
 
-function confirmed(cfg: SessionConfig): SessionState {
-  const file = path.join(cfg.cwd, "saved.jsonl");
-  writeSession(file, "saved", cfg.cwd, [
+function confirmed(config: SessionConfig): SessionState {
+  const file = path.join(config.cwd, "saved.jsonl");
+  writeSession(file, "saved", config.cwd, [
     sessionMessage("one", null, { role: "user", content: "first" }),
   ]);
-  return { ...saved(cfg), sessionFile: file };
+  return { config, sessionId: "saved", sessionFile: file, usage: emptyPiUsage };
 }
 
 function assistantStart() {
@@ -65,26 +69,17 @@ function assistantEnd(
   return { ...frame, message: { ...frame.message, content, stopReason, ...fields } };
 }
 
-const silentWorkspaceCallbacks = {
-  onNewMessage: () => {},
-  onStreamEvent: () => {},
-  onMessageDone: () => {},
-} satisfies WorkspaceCallbacks;
-
-function workspaceFor(h: SessionHarness, callbacks: Partial<WorkspaceCallbacks> = {}) {
+function workspaceWithPi(h: SessionHarness, callbacks: Partial<WorkspaceCallbacks> = {}) {
   const registry = stubLocalRegistry("Local", {
     createSession: () => h.session,
     restoreSession: (_id, state) => PiSession.fromState(state),
   });
   const ws = new Workspace("ws", "test", "project", "local", h.dir, registry, {
-    ...silentWorkspaceCallbacks,
+    onNewMessage: () => {},
+    onStreamEvent: () => {},
+    onMessageDone: () => {},
     ...callbacks,
   });
-  return { ws, registry };
-}
-
-function workspaceWithPi(h: SessionHarness, callbacks?: Partial<WorkspaceCallbacks>) {
-  const { ws, registry } = workspaceFor(h, callbacks);
   const agent = ws.addAgent("Pi", "mock/test", "", "", { backend: "pi" });
   return { ws, registry, agent };
 }
@@ -201,13 +196,7 @@ describe("Pi boundary steering", () => {
     const boundary = (open = () => true) =>
       h.register.mock.calls[0][0].onOp!({ kind: "steer", open });
     readRecordedPrompt(client.event);
-    const write = () =>
-      vi.waitFor(() => {
-        const frame = client.wire.find((item) => item.type === "steer");
-        expect(frame).toBeDefined();
-        return frame!;
-      });
-    return { ...h, client, boundary, write, claim, finish };
+    return { ...h, client, boundary, claim, finish, write: () => waitForWrite(h, "steer") };
   }
 
   it("never writes after the boundary expires during the durable claim", async () => {
@@ -434,56 +423,49 @@ describe("PiSession dispatch and stream state", () => {
     expect(h.factory.mock.calls[0][0].env?.PI_OFFLINE).toBe("1");
   });
 
-  it("sends manual compaction as its own RPC and updates workspace context without prompting", async () => {
-    const h = harness({ state: confirmed });
-    const { ws, agent, registry } = workspaceWithPi(h);
-    const sending = ws.sendMessage("/compact Keep\ndecisions", agent.id);
-    const frame = await vi.waitFor(() => {
-      const last = h.clients[0]?.wire.at(-1);
-      expect(last?.type).toBe("compact");
-      return last!;
-    });
-    const c = h.clients[0];
-    expect(frame.customInstructions).toBe("Keep\ndecisions");
-    const result = {
-      summary: "S",
-      firstKeptEntryId: "kept",
-      tokensBefore: 1234,
-      estimatedTokensAfter: 17,
-    };
-    c.event({ type: "compaction_start", reason: "manual" });
-    c.event({ type: "compaction_end", reason: "manual", result });
-    c.respond(frame, result);
-    await sending;
-    expect(promptTexts(c.wire)).toEqual([]);
-    expect(h.session.isRunning).toBe(false);
-    const expected = { tokens: 17, window: 100, estimated: true };
-    expect(workspaceContext(ws)).toEqual(expected);
-    expect(workspaceContext(Workspace.fromState(ws.getState(), registry))).toEqual(expected);
-  });
-
-  it("settles a recorded failed compact without creating a prompt or a running turn", async () => {
-    const h = harness();
-    const events: StreamEvent[] = [];
-    h.session.on("event", (event: StreamEvent) => events.push(event));
-    await h.session.ensureStarted();
-    const client = h.clients[0];
-    const pending = h.session.send("/compact");
-    const request = await vi.waitFor(() => {
-      const frame = client.wire.at(-1)!;
-      expect(frame.type).toBe("compact");
-      return frame;
-    });
-    const tape = fs.readFileSync(path.join(__dirname, "fixtures/pi-compact-empty.jsonl"), "utf8");
-    for (const line of tape.trim().split("\n")) {
-      const frame = JSON.parse(line) as Frame;
-      client.event(frame.id ? { ...frame, id: request.id } : frame);
-    }
-    await expect(pending).resolves.toEqual({ disposition: "handled" });
-    expect(events.find((event) => event.kind === "error")?.content).toContain("Nothing to compact");
-    expect(promptTexts(client.wire)).toEqual([]);
-    expect(h.session.isRunning).toBe(false);
-  });
+  it.each([false, true])(
+    "settles manual compaction without prompting (empty=%s)",
+    async (empty) => {
+      const h = harness({ state: empty ? undefined : confirmed });
+      const { ws, agent, registry } = workspaceWithPi(h);
+      const events: StreamEvent[] = [];
+      h.session.on("event", (e: StreamEvent) => events.push(e));
+      const sending = empty
+        ? h.session.send("/compact")
+        : ws.sendMessage("/compact Keep\ndecisions", agent.id);
+      const request = await waitForWrite(h, "compact");
+      const client = h.clients[0];
+      if (empty) {
+        const tape = fs.readFileSync(
+          path.join(__dirname, "fixtures/pi-compact-empty.jsonl"),
+          "utf8",
+        );
+        for (const line of tape.trim().split("\n")) {
+          const frame = JSON.parse(line) as Frame;
+          client.event(frame.id ? { ...frame, id: request.id } : frame);
+        }
+        await expect(sending).resolves.toEqual({ disposition: "handled" });
+        expect(events.find((e) => e.kind === "error")?.content).toContain("Nothing to compact");
+      } else {
+        expect(request.customInstructions).toBe("Keep\ndecisions");
+        const result = {
+          summary: "S",
+          firstKeptEntryId: "kept",
+          tokensBefore: 1234,
+          estimatedTokensAfter: 17,
+        };
+        client.event({ type: "compaction_start", reason: "manual" });
+        client.event({ type: "compaction_end", reason: "manual", result });
+        client.respond(request, result);
+        await sending;
+        const expected = { tokens: 17, window: 100, estimated: true };
+        expect(workspaceContext(ws)).toEqual(expected);
+        expect(workspaceContext(Workspace.fromState(ws.getState(), registry))).toEqual(expected);
+      }
+      expect(promptTexts(client.wire)).toEqual([]);
+      expect(h.session.isRunning).toBe(false);
+    },
+  );
 
   it("keeps missing terminal context unknown when earlier Pi stats arrive late", async () => {
     const h = harness();
@@ -526,9 +508,10 @@ describe("PiSession dispatch and stream state", () => {
 
   it("restores a persistently claimed steer as unknown and drains only the next FIFO input", async () => {
     const h = harness();
-    const { ws } = workspaceFor(h, { onSaveNow: () => saveWorkspace(h.dir, ws.getState()) });
+    const { ws, agent } = workspaceWithPi(h, {
+      onSaveNow: () => saveWorkspace(h.dir, ws.getState()),
+    });
     cleanup.push(() => closeHistory(h.dir));
-    const agent = ws.addAgent("Pi", "mock/test", "", "", { backend: "pi" });
     saveIndex(h.dir, [ws.id]);
     await ws.sendMessage("first", agent.id);
     const client = h.clients[0];
@@ -541,11 +524,8 @@ describe("PiSession dispatch and stream state", () => {
     );
     await ws.sendMessage("next", agent.id);
     const boundary = h.register.mock.calls[0][0].onOp!({ kind: "steer", open: () => true });
-    const frame = await vi.waitFor(() => {
-      const steer = client.wire.find((item) => item.type === "steer");
-      expect(steer?.message).toContain("[From the lead] follow");
-      return steer!;
-    });
+    const frame = await waitForWrite(h, "steer");
+    expect(frame.message).toContain("[From the lead] follow");
     client.respond(frame, { disposition: "queued" });
     await boundary;
     const persisted = loadAll(h.dir)[0];
@@ -630,12 +610,7 @@ describe("PiSession dispatch and stream state", () => {
   );
 
   it("explains only matching ACP proxy failures and keeps catalog probes route-free", () => {
-    let observe!: import("../../src/acp-proxy/limit-evidence").ObserveRequest;
-    const registerSession = vi.fn((callback: typeof observe) => {
-      observe = callback;
-      return { url: "private", dispose: vi.fn() };
-    });
-    const adapter = new PiProviderAdapter({ url: "public", registerSession });
+    const { provider: adapter, registerSession, observe } = privateAcpRoute("private", "public");
     const env: NodeJS.ProcessEnv = {};
     adapter.bind(env, ".", undefined, undefined, true);
     expect(env.AGY_ACP_CCPA_BASE_URL).toBe("public");
@@ -651,7 +626,7 @@ describe("PiSession dispatch and stream state", () => {
       attempts: 2,
       errorClass: "pre_header_eof",
     } as const;
-    observe("fetchAvailableModels")!(failure);
+    observe("fetchAvailableModels")(failure);
     expect(adapter.explain(error)).toMatch(/502.*closed before response headers/);
     const paused = {
       ...failure,
@@ -660,9 +635,9 @@ describe("PiSession dispatch and stream state", () => {
       retryAfterMs: 1201,
     } as const;
     using clock = vi.spyOn(performance, "now").mockReturnValue(0);
-    observe("fetchAvailableModels")!(paused);
+    observe("fetchAvailableModels")(paused);
     expect(adapter.explain(error)).toMatch(/503.*no upstream connection was attempted.*2s/i);
-    observe("streamGenerateContent")!({ ...failure, operation: "streamGenerateContent" });
+    observe("streamGenerateContent")({ ...failure, operation: "streamGenerateContent" });
     expect(adapter.explain("streamGenerateContent failed")).toMatch(/502/);
     expect(adapter.explain(error + ": authentication required")).toMatch(
       /^Antigravity ACP authentication failed/,
@@ -675,7 +650,7 @@ describe("PiSession dispatch and stream state", () => {
       "Antigravity ACP session/prompt timed out: no progress for 600000ms: authentication required; fetchAvailableModels failed\nquota";
     const rpc = "Pi is already processing a turn";
     expect(adapter.explain(rpc)).toBe(rpc);
-    observe("streamGenerateContent")!({
+    observe("streamGenerateContent")({
       ...paused,
       operation: "streamGenerateContent",
       retryAfterMs: 180000,
@@ -685,13 +660,16 @@ describe("PiSession dispatch and stream state", () => {
     expect(explanation).toMatch(/^YAAT.*503.*No upstream connection was attempted/);
     expect(explanation.endsWith(timeout)).toBe(true);
     expect(explanation).not.toContain("Retry after");
-    observe("streamGenerateContent")!({ kind: "response", model: "m", limited: false });
+    observe("streamGenerateContent")({ kind: "response", model: "m", limited: false });
     expect(adapter.explain(timeout)).toBe(timeout);
-    const retry = observe("fetchAvailableModels")!;
-    expect(adapter.explain(error)).toMatch(/503/);
-    retry({ kind: "quota", exhausted: new Map() });
-    expect(adapter.explain(error)).toBe(error);
-    const stale = observe("fetchAvailableModels")!;
+    for (const status of [200, 401]) {
+      observe("fetchAvailableModels")(paused);
+      const retry = observe("fetchAvailableModels");
+      expect(adapter.explain(error)).toMatch(/503/);
+      retry(ccpaObservation("fetchAvailableModels", "unknown", status, {}));
+      expect(adapter.diagnose(error)).toEqual({ raw: error, content: error });
+    }
+    const stale = observe("fetchAvailableModels");
     stale(paused);
     adapter.begin("antigravity-acp", "m");
     stale(paused);
@@ -700,24 +678,15 @@ describe("PiSession dispatch and stream state", () => {
 
   it("binds ACP transport evidence to the admitted request's turn and final provider failure", async () => {
     const model = { provider: "antigravity-acp", id: "test" };
-    let observe!: import("../../src/acp-proxy/limit-evidence").ObserveRequest;
-    let monitor: import("../../src/acp-proxy/monitor-usage").MonitorObserver | undefined;
+    const { provider, observe, monitor } = privateAcpRoute();
     const recordUsage = vi.fn();
-    const url = "http://127.0.0.1:12345";
     const h = harness({
       startupModel: model,
       models: [{ ...model, thinkingLevelMap: { high: "test-high" } }],
       options: {
         env: { AGY_ACP_CCPA_BASE_URL: undefined, AGY_ACP_BIN: process.execPath },
         recordUsage,
-        provider: new PiProviderAdapter({
-          url,
-          registerSession: (callback, usage) => {
-            observe = callback;
-            monitor = usage;
-            return { url, dispose: () => {} };
-          },
-        }),
+        provider,
       },
     });
     const resetsAt = Math.floor(Date.now() / 1000) + 900;
@@ -744,8 +713,8 @@ describe("PiSession dispatch and stream state", () => {
     };
     const response = { kind: "response" as const, model: "test", limited: true, resetsAt };
     await begin();
-    expect(monitor?.activeModel()).toBe(model.id);
-    monitor?.record({
+    expect(monitor()?.activeModel()).toBe(model.id);
+    monitor()?.record({
       reqId: "monitor-request",
       model: "gemini-2.5-flash-lite",
       timestamp: Date.now(),
@@ -762,7 +731,7 @@ describe("PiSession dispatch and stream state", () => {
       }),
     );
     const metadataFailure = () =>
-      observe("fetchAvailableModels")!({
+      observe("fetchAvailableModels")({
         kind: "proxy_error",
         operation: "fetchAvailableModels",
         status: 502,
@@ -770,7 +739,7 @@ describe("PiSession dispatch and stream state", () => {
         attempts: 2,
         errorClass: "pre_header_eof",
       });
-    const previous = observe("streamGenerateContent")!;
+    const previous = observe("streamGenerateContent");
     end(); // quota alone
     await begin();
     previous(response);
@@ -781,12 +750,12 @@ describe("PiSession dispatch and stream state", () => {
       { replies: [response, { ...response, limited: false }] },
     ]) {
       await begin();
-      for (const reply of replies) observe("streamGenerateContent")!(reply);
+      for (const reply of replies) observe("streamGenerateContent")(reply);
       end(error);
     }
     expect(limits).toEqual([]);
     await begin();
-    observe("streamGenerateContent")!({ ...response, model: "test-high" });
+    observe("streamGenerateContent")({ ...response, model: "test-high" });
     metadataFailure();
     end();
     expect(limits).toEqual([{ resetsAt, refusalText }]);
@@ -858,21 +827,11 @@ describe("PiSession dispatch and stream state", () => {
     const { session, emit } = h;
     const { ws, agent } = workspaceWithPi(h);
     await session.ensureStarted();
+    const ui = (method: string, fields: object) =>
+      emit({ type: "extension_ui_request", id: "ui", method, ...fields });
     for (let i = 0; i < 25; i++) {
-      emit({
-        type: "extension_ui_request",
-        id: "ui",
-        method: "setStatus",
-        statusKey: `s${i}`,
-        statusText: "x".repeat(255) + "🐈",
-      });
-      emit({
-        type: "extension_ui_request",
-        id: "ui",
-        method: "setWidget",
-        widgetKey: `w${i}`,
-        widgetLines: Array<string>(20).fill("x".repeat(300)),
-      });
+      ui("setStatus", { statusKey: `s${i}`, statusText: "x".repeat(255) + "🐈" });
+      ui("setWidget", { widgetKey: `w${i}`, widgetLines: Array<string>(20).fill("x".repeat(300)) });
     }
     const [saved] = ws.getExtensionUi();
     expect(saved.statuses).toHaveLength(16);
@@ -882,22 +841,10 @@ describe("PiSession dispatch and stream state", () => {
       key: "w17",
       lines: Array<string>(12).fill("x".repeat(256)),
     });
-    emit({
-      type: "extension_ui_request",
-      id: "ui",
-      method: "setStatus",
-      statusKey: "s24",
-      statusText: null,
-    });
+    ui("setStatus", { statusKey: "s24", statusText: null });
     expect(ws.getExtensionUi()).toEqual([saved]);
     session.resetContext();
-    emit({
-      type: "extension_ui_request",
-      id: "ui",
-      method: "setStatus",
-      statusKey: "late",
-      statusText: "obsolete",
-    });
+    ui("setStatus", { statusKey: "late", statusText: "obsolete" });
     expect(ws.getExtensionUi()).toEqual([
       { workspaceId: ws.id, agentId: agent.id, processGeneration: 1, statuses: [], widgets: [] },
     ]);

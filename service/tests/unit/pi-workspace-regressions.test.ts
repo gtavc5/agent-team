@@ -5,10 +5,10 @@ import * as fs from "node:fs";
 import * as http from "node:http";
 import * as path from "node:path";
 import { expect, it, vi } from "vitest";
-import { LeadRecovery } from "../../src/project/lead-recovery";
 import { listNotes, readNote, writeNote } from "../../src/project/notes";
 import { type PiSession } from "../../src/session/pi";
 import { PiProviderAdapter } from "../../src/session/acp/adapter";
+import type { ProxyFailure } from "../../src/acp-proxy/limit-evidence";
 import { startCcpaProxy } from "../../src/acp-proxy/proxy";
 import type { HostSessionHandle } from "../../src/session/host";
 import type {
@@ -26,7 +26,8 @@ import {
   piSessionTestFiles,
   stubLocalRegistry,
 } from "./helpers/pi-test-scenarios";
-import { piHarness } from "./helpers/pi-session-harness";
+import { piHarness, privateAcpRoute } from "./helpers/pi-session-harness";
+import { setupProjects } from "./projectHarness";
 const files = piSessionTestFiles("pi-workspace-");
 function firstWrite(
   input: { inputId: string; reportId?: string },
@@ -40,14 +41,13 @@ class StubSession extends EventEmitter implements HostSessionHandle {
   usage = emptyPiUsage;
   isRunning = false;
   send = vi.fn<HostSessionHandle["send"]>();
-  interrupt = vi.fn(() => {
-    this.isRunning = false;
+  interrupt() {
+    this.abort();
     return Promise.resolve(true);
-  });
-  abort = vi.fn(() => {
+  }
+  abort() {
     this.isRunning = false;
-  });
-  resetContext() {}
+  }
   getState(): SessionState {
     return { sessionId: this.sessionId, config: { backend: "pi", cwd: "." }, usage: this.usage };
   }
@@ -268,18 +268,11 @@ it("rejects a symlinked notes base directory escaping the project", () => {
   expect(() => writeNote(symlinkNotes, "leak", "payload", null)).toThrow(/symbolic link/i);
 });
 
-function makeLead(pi: PiSession) {
-  const recovery = new LeadRecovery({
-    journal: vi.fn(),
-    save: vi.fn(),
-    drain: vi.fn(),
-    availability: () => "ready",
-    slot: (delay) => delay,
-  });
-  files.cleanup.push(() => recovery.close());
-  const lead = makeWorkspace({ onLeadTerminal: recovery.terminal.bind(recovery) }, pi);
-  lead.ws.projectLink = { projectId: "proj", role: "lead" };
-  return lead;
+function makeLead(session: PiSession) {
+  const { registry, create } = setupProjects();
+  vi.spyOn(registry.get("local")!, "createSession").mockReturnValue(session);
+  const { lead: ws } = create("Lead");
+  return { ws, agentId: [...ws.agents.keys()][0] };
 }
 
 const failedRetry = piFrames("messages/retry-failed");
@@ -289,24 +282,104 @@ const failedAssistant = failedRetry.find(
 const incident =
   "Antigravity ACP error -32603: Internal error: ('Connection aborted.', ConnectionAbortedError(10053, '你的主机中的软件中止了一个已建立的连接。'))";
 
-it.each([false, true])("recovers an ACP connection abort unless stopped (%s)", async (stop) => {
-  const { session, emit, done } = piHarness(files);
-  const { ws, agent } = makeLead(session);
-  await ws.sendMessage("work");
-  emit(piFrame("agent_start"));
-  emit(capturedUserEnd("work"));
-  emit({ ...failedAssistant, message: { ...failedAssistant.message, errorMessage: incident } });
-  const stopping = stop && ws.interruptAgent(agent.id);
-  emit((stop ? piFrames("interrupt-abort") : failedRetry).find((f) => f.type === "agent_settled")!);
-  await stopping;
-  expect(done.mock.lastCall?.[0]).toMatchObject(
-    stop
-      ? { kind: "result", interrupted: true }
-      : { kind: "error", content: incident, networkFailure: true },
-  );
-  expect(ws.isNetworkWaiting(agent.id)).toBe(!stop);
-  expect(ws.leadOutage?.phase).toBe(stop ? undefined : "waiting");
-});
+const stream = "streamGenerateContent";
+const models = "fetchAvailableModels";
+const gate = `${stream} failed: HTTP 502`;
+const breaker = `${models} failed: HTTP 503`;
+it.each([
+  ["Windows connection abort", stream, incident, undefined, true],
+  ["Stop after connection abort", stream, incident],
+  ["Stop after local proxy error", stream, gate, "pre_header_eof"],
+  ["final breaker", models, breaker, "circuit_breaker", true],
+  ["final transport", stream, gate, "pre_header_eof", true],
+  ["stale stream", stream, gate],
+  ["stale metadata", models, breaker],
+  ["different operation", "retrieveUserQuotaSummary", gate, "pre_header_eof"],
+  ["401 after 502", stream, `${stream} failed: HTTP 401`],
+  ["cancelled backoff", stream, "Retry cancelled"],
+  ["unclassified upstream", stream, gate, "upstream_error"],
+  ["unclassified handler", stream, gate, "proxy_error"],
+  ["bare 503", models, "HTTP 503 Service Unavailable"],
+  ["final 403", models, `${models} failed: HTTP 403`, "circuit_breaker"],
+  ["final quota", stream, `${gate}: 429 quota exceeded`, "pre_header_eof"],
+  ["final certificate", stream, `${gate}: certificate verification failed`, "pre_header_eof"],
+  ["newer error", stream, `${stream} failed: authentication denied`, "pre_header_eof"],
+] as const)(
+  "uses only the final ACP proxy evidence for Lead recovery (%s)",
+  async (scenario, operation, error, errorClass?: string, recover?: boolean) => {
+    const model = "gemini-4-hydrogen";
+    const startupModel = { provider: "antigravity-acp", id: model };
+    const { provider, observe } = privateAcpRoute();
+    const { session, emit, done } = piHarness(files, {
+      startupModel,
+      models: [startupModel],
+      options: {
+        provider,
+        env: { AGY_ACP_BIN: process.execPath, AGY_ACP_CCPA_BASE_URL: undefined },
+      },
+    });
+    const { ws, agentId } = makeLead(session);
+    const assistant = { ...failedAssistant.message, model, provider: startupModel.provider };
+    const failed = (errorMessage: string) =>
+      emit({ ...failedAssistant, message: { ...assistant, errorMessage } });
+    const proxyError = (errorClass: string): ProxyFailure => ({
+      kind: "proxy_error",
+      operation,
+      model,
+      attempts: 2,
+      errorClass,
+      ...(errorClass === "circuit_breaker"
+        ? { status: 503, retryAfterMs: 15000 }
+        : { status: 502 }),
+    });
+    await ws.sendMessage("work");
+    emit(piFrame("agent_start"));
+    emit(capturedUserEnd("work"));
+    const prior = proxyError(operation === models ? "circuit_breaker" : "pre_header_eof");
+    observe(operation)(prior);
+    const late = observe(operation);
+    failed(`${operation} failed: HTTP ${prior.status}`);
+    emit(failedRetry.find((f) => f.type === "agent_end")!);
+    emit(failedRetry.find((f) => f.type === "auto_retry_start")!);
+    late(prior);
+    if (error !== "Retry cancelled") {
+      emit(piFrame("agent_start"));
+      emit(piFrame("message_start", { role: "assistant" }));
+      if (errorClass) observe(operation)(proxyError(errorClass));
+      if (scenario === "401 after 502") observe(stream)({ kind: "rejected", model, status: 401 });
+      failed(scenario === "newer error" ? gate : error);
+    }
+    emit({ ...failedRetry.find((f) => f.type === "auto_retry_end")!, finalError: error });
+    const stop = scenario.startsWith("Stop");
+    const stopping = stop && ws.interruptAgent(agentId);
+    emit(
+      (stop ? piFrames("interrupt-abort") : failedRetry).find((f) => f.type === "agent_settled")!,
+    );
+    await stopping;
+    const diagnosed = (recover && errorClass) || scenario.startsWith("unclassified");
+    const terminal = done.mock.lastCall?.[0];
+    expect(terminal).toMatchObject(
+      stop
+        ? { kind: "result", interrupted: true }
+        : {
+            kind: "error",
+            content: diagnosed ? (expect.stringContaining("YAAT") as unknown) : error,
+          },
+    );
+    if (recover) expect(terminal).toHaveProperty("networkFailure", true);
+    else expect(terminal).not.toHaveProperty("networkFailure");
+    expect(ws.isNetworkWaiting(agentId)).toBe(Boolean(recover));
+    expect(ws.leadOutage?.phase).toBe(recover ? "waiting" : undefined);
+    if (stop && errorClass) {
+      emit(piFrame("agent_start")); // Autonomous wake: no new prompt and no proxy request.
+      failed(error);
+      emit(piFrame("agent_settled"));
+      expect(done.mock.lastCall?.[0]).toMatchObject({ kind: "error", content: error });
+      expect(done.mock.lastCall?.[0]).not.toHaveProperty("networkFailure");
+      expect(ws.leadOutage).toBeUndefined();
+    }
+  },
+);
 
 it("keeps private dispatch data out of wire messages", () => {
   const wire = toWireMessage({

@@ -1,12 +1,21 @@
-import { ChildProcess } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { expect, vi } from "vitest";
+import type { CcpaOperation } from "../../../src/acp-proxy/limit-evidence";
+import type { CcpaProxy } from "../../../src/acp-proxy/proxy";
+import { PiProviderAdapter } from "../../../src/session/acp/adapter";
 import { PanelBridge } from "../../../src/session/panel-bridge";
 import { PiRpcClient, type PiRpcSpawnOptions } from "../../../src/session/pi-rpc";
 import { PiSession, type PiSessionOptions } from "../../../src/session/pi";
-import type { SessionConfig, SessionState } from "../../../src/session/types";
-import { piIdleState, piPanelConnection, piReadyReport } from "./pi-wire-harness";
+import type { SessionConfig, SessionState, StreamEvent } from "../../../src/session/types";
+import {
+  fakePiChild,
+  piIdleState,
+  piPanelConnection,
+  piReadyReport,
+  piSessionId,
+  writeSession,
+} from "./pi-wire-harness";
 import {
   piSessionWire,
   piSpawnArg,
@@ -32,6 +41,16 @@ export type PiHarnessOverrides = {
     thinkingLevelMap?: Partial<Record<string, string | null>>;
   }>;
 };
+
+export function privateAcpRoute(url = "http://127.0.0.1:12345", publicUrl = url) {
+  const registerSession = vi.fn<CcpaProxy["registerSession"]>(() => ({ url, dispose: vi.fn() }));
+  return {
+    provider: new PiProviderAdapter({ url: publicUrl, registerSession }),
+    registerSession,
+    observe: (operation: CcpaOperation) => registerSession.mock.lastCall![0](operation)!,
+    monitor: () => registerSession.mock.lastCall?.[1],
+  };
+}
 
 export function piHarness(
   { tempDir, cleanup }: ReturnType<typeof piSessionTestFiles>,
@@ -62,10 +81,8 @@ export function piHarness(
     expect(opts.env?.YAAT_PANEL_TOKEN).toMatch(/^[a-f\d]{64}$/);
     const restored = piSpawnArg(opts, "--session", "");
     const sessionFile = restored || path.join(dir, "session.jsonl");
-    const sessionId = restored
-      ? (JSON.parse(fs.readFileSync(restored, "utf8").split("\n")[0]) as { id: string }).id
-      : piSpawnArg(opts, "--session-id", "");
-    if (!restored) writeSession(sessionFile, sessionId, cfg.cwd, []);
+    const sessionId = restored ? piSessionId(restored) : piSpawnArg(opts, "--session-id", "");
+    if (!restored) writeSession(sessionFile, sessionId, cfg.cwd);
 
     const peer = piPanelConnection(opts);
     peer.read((frame) => {
@@ -105,20 +122,19 @@ export function piHarness(
       },
       "preflight denied",
     );
-    const child = override.retire ? new ChildProcess() : undefined;
+    const retired = override.retire && fakePiChild(stdout);
     const end = vi.fn(() => {
-      if (child) {
-        stdin.emit("close"); // Writable EOF can precede trailing stdout on OS pipes.
-        const code = override.retire?.code ?? 0;
-        Object.assign(child, { exitCode: code });
-        child.emit("exit", code, null);
+      if (!retired) return void stdout.end();
+      stdin.emit("close"); // Writable EOF can precede trailing stdout on OS pipes.
+      retired.exit(override.retire?.code ?? 0, () => {
         if (override.retire?.trailing) event(override.retire.trailing);
-        stdout.once("end", () => child.emit("close", code, null));
-      }
-      stdout.end();
+      });
     });
     stdin.on("finish", end);
-    const rpc = new PiRpcClient({ stdin, stdout, child }, { requestTimeoutMs: 800 });
+    const rpc = new PiRpcClient(
+      { stdin, stdout, child: retired?.child },
+      { requestTimeoutMs: 800 },
+    );
     const play = (f: object) => {
       const frame = f as { type: string; message?: { role: string; content: unknown } };
       if (frame.type === "message_end" && frame.message?.role === "user") {
@@ -146,18 +162,8 @@ export function piHarness(
   };
   const session = state ? PiSession.fromState(state, options) : new PiSession(cfg, options);
   cleanup.push(() => session.dispose());
-  const done = vi.fn();
+  const done = vi.fn<(event: StreamEvent) => void>();
   session.on("done", done);
   const emit = (frame: object) => clients[0].event(frame);
   return { dir, state, session, register, factory, clients, emit, done };
-}
-
-export function writeSession(
-  file: string,
-  sessionId: string,
-  cwd: string,
-  entries: Array<Record<string, unknown>>,
-) {
-  const records = [{ type: "session", version: 3, id: sessionId, cwd }, ...entries];
-  fs.writeFileSync(file, `${records.map((entry) => JSON.stringify(entry)).join("\n")}\n`);
 }

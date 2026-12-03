@@ -8,7 +8,7 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { RpcExtensionUIRequest } from "@earendil-works/pi-coding-agent";
 import { estimatedContext, type ContextUsage } from "../../../shared/context-usage";
 import type { PanelToolset } from "../project/tools";
-import { isTransientTransportFailure } from "../project/network-failure";
+import { classifyNetworkFailure } from "../project/network-failure";
 import * as storage from "../storage/layout";
 import { lifecycleWriter, type LifecycleRecord } from "../usage/lifecycle";
 import { attachments, dispatchAttempt, entries, persistedInput } from "./pi-storage";
@@ -17,7 +17,7 @@ import { futureReset } from "../quota/reset";
 import { applyNonInteractiveGitEnv } from "./git-env";
 import type { BoundarySteer, HostSessionHandle } from "./host";
 import { PanelBridge } from "./panel-bridge";
-import { allowsBoundarySteer, PiProviderAdapter } from "./acp/adapter";
+import { allowsBoundarySteer, PiProviderAdapter, type PiFailure } from "./acp/adapter";
 import { discoverLocalPiPackages, prepareControlledPiAgentHome } from "./pi-agent-home";
 import { PiRpcClient, PiRpcResponseError, type PiRpcSpawnOptions, type Command } from "./pi-rpc";
 import { encodePrompt } from "./pi-recovery";
@@ -58,7 +58,7 @@ class Turn {
   readonly reply = new PiReply();
   readonly tools = new Map<string, { name: string; start: number }>();
   accepted = false;
-  error = "";
+  failure?: PiFailure;
   reset = 0;
   refusal = "";
   attempt?: host.DispatchAttempt;
@@ -493,8 +493,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         const attempt = dispatchAttempt(envelope, this.generation, this.native, this.config.cwd);
         hooks?.onBeforeWrite?.(attempt);
         turn.attempt = attempt;
-        const model = this.catalog.find();
-        this.provider.begin(model?.provider, model?.modelId, model?.variants);
+        this.beginProviderTurn();
       };
 
       if (compact) {
@@ -536,9 +535,9 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       const reason = error instanceof Error ? error.message : String(error);
       // Pre-write errors and explicit RPC rejections leave the process clean; post-write transport errors do not.
       if (!turn.attempt || error instanceof PiRpcResponseError) {
-        this.releasePrompt(turn);
         const message =
           error instanceof PiRpcResponseError ? this.provider.explain(reason) : reason;
+        this.releasePrompt(turn);
         return rejected(message, /already processing/i.test(reason) || undefined);
       }
       if (this.turn === turn || this.opening === turn) await this.close(reason);
@@ -551,8 +550,15 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     }
   }
 
+  private beginProviderTurn() {
+    const model = this.catalog.find();
+    this.provider.begin(model?.provider, model?.modelId, model?.variants);
+  }
+
   private releasePrompt(turn: Turn) {
-    if (this.turn === turn) this.set({ phase: "ready", engine: this.engine! });
+    if (this.turn !== turn) return;
+    this.provider.end();
+    this.set({ phase: "ready", engine: this.engine! });
   }
   // Confirm acceptance only once the prompt entry is durable in Pi's JSONL log,
   // not merely written to stdin, so crash recovery never drops or double-sends.
@@ -660,7 +666,10 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       if (!opening?.attempt) this.opening = undefined;
       const turn = new Turn();
       this.set({ phase: "running", engine, turn });
-      if (!opening?.attempt) this.announceWake(turn);
+      if (!opening?.attempt) {
+        this.beginProviderTurn();
+        this.announceWake(turn);
+      }
     }
 
     let turn = this.turn;
@@ -722,7 +731,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       }
       turn.wakeAnnounced = false;
       turn.reply.nextMessage();
-      turn.error = "";
+      turn.failure = undefined;
       turn.reset = 0;
       turn.modelStep = randomUUID();
       turn.firstDelta = false;
@@ -753,13 +762,22 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     else if (f.type === "agent_settled") this.settle(turn, f.aborted === true);
     else if (f.type === "auto_retry_start") {
       turn.nextTrigger = "retry";
+      turn.failure = undefined;
+      turn.reset = 0;
+      this.provider.retry();
       const delay = Math.round(Number(f.delayMs) / 1000);
       this.event({
         kind: "retry",
         content: `Retrying (${String(f.attempt)}/${String(f.maxAttempts)} in ${delay >= 60 ? Math.round(delay / 60) + "m" : delay + "s"}): ${String(f.errorMessage)}`,
       });
     } else if (f.type === "auto_retry_end") {
-      if (f.success === false) turn.error = str(f.finalError) ?? turn.error;
+      const raw = str(f.finalError);
+      // Pi echoes the terminal assistant error here, except on cancellation.
+      // A replacement error has no corroborating observation from message_end.
+      if (f.success === false && raw && raw !== turn.failure?.raw) {
+        turn.failure = this.provider.diagnose(raw, false);
+        turn.reset = 0;
+      }
       this.event({ kind: "retry", content: "" });
     } else if (String(f.type).startsWith("tool_execution_")) this.tool(turn, f);
   }
@@ -782,12 +800,12 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         turn.reply.update(i, `${b.type}_end`, str(b[b.type]) ?? "", this.event);
     });
     const classified = this.provider.classify(msg as unknown as AssistantMessage);
-    turn.error =
-      classified?.error ??
-      (msg.stopReason === "error"
-        ? this.provider.explain(str(msg.errorMessage) ?? "Pi assistant failed")
-        : "");
-    turn.refusal = turn.error ? userText(msg.content) : "";
+    turn.failure = classified?.error
+      ? this.provider.diagnose(classified.error, false)
+      : msg.stopReason === "error"
+        ? this.provider.diagnose(str(msg.errorMessage) || "Pi assistant failed")
+        : undefined;
+    turn.refusal = turn.failure ? userText(msg.content) : "";
     turn.reset = classified?.resetsAt ?? futureReset(msg.yaatLimitReset) ?? 0;
 
     const usage = this.sessionId && piAssistantUsage(this.sessionId, msg);
@@ -853,21 +871,28 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
 
     this.usage.turns++;
     this.usage.duration_ms += Date.now() - turn.startedAt;
+    const { failure } = turn;
     const limit =
-      turn.error && turn.reset && turn.accepted && !interrupted
+      failure && turn.reset && turn.accepted && !interrupted
         ? { resetsAt: turn.reset, refusalText: turn.refusal }
         : undefined;
     const terminal: host.StreamEvent =
-      turn.error && !interrupted
+      failure && !interrupted
         ? {
             kind: "error",
-            content: turn.error,
-            ...(isTransientTransportFailure(turn.error) && { networkFailure: true }),
+            content: failure.content,
+            ...(!this.stopping &&
+              classifyNetworkFailure({
+                backend: "pi",
+                errorMessage: failure.raw,
+                proxyFailure: failure.proxyFailure,
+              }) === "transient" && { networkFailure: true }),
           }
         : { kind: "result", content: turn.reply.text, effort: this.catalog.effort, interrupted };
 
     const compact = this.life.phase === "compacting";
     const ready: Life = { phase: "ready", engine };
+    this.provider.end();
     this.set(ready);
     const readContext = async () => {
       const stats = await engine.rpc.getSessionStats();

@@ -1,12 +1,17 @@
-import { ChildProcess } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { PassThrough, Writable } from "node:stream";
-import { piPanelConnection } from "../unit/helpers/pi-wire-harness";
+import {
+  fakePiChild,
+  piPanelConnection,
+  piReadyReport,
+  piSessionId,
+  writeSession,
+} from "../unit/helpers/pi-wire-harness";
+import { piSpawnArg } from "../unit/helpers/pi-test-scenarios";
 import type { ToPi, PanelSocket } from "../../src/session/panel-socket";
 import { expect } from "vitest";
 import { PiRpcClient, type PiRpcSpawnOptions } from "../../src/session/pi-rpc";
-import type { PanelReadyReport } from "../../src/session/panel-bridge";
 import type { Entry, PiFrame } from "./fixture";
 import { piReply } from "./pi-wire";
 
@@ -42,30 +47,15 @@ export class PiRpcPlayer {
     return path.join(this.dir, "session.jsonl");
   }
   connect = (opts: PiRpcSpawnOptions): PiRpcClient => {
-    const arg = (name: string) => {
-      const i = opts.args!.indexOf(name);
-      return i < 0 ? undefined : opts.args![i + 1];
-    };
-    const saved = arg("--session");
+    const saved = piSpawnArg(opts, "--session", "");
     const sessionFile = this.sessionFile;
     if (saved)
       expect(saved === sessionFile, "restore reopens the synthetic session file").toBe(true);
-    const sessionId = saved
-      ? (JSON.parse(fs.readFileSync(saved, "utf8").split("\n")[0]) as { id: string }).id
-      : arg("--session-id")!;
-    if (!saved)
-      fs.writeFileSync(
-        sessionFile,
-        JSON.stringify({ type: "session", version: 3, id: sessionId, cwd: opts.cwd }) + "\n",
-      );
+    const sessionId = saved ? piSessionId(saved) : piSpawnArg(opts, "--session-id", "");
+    if (!saved) writeSession(sessionFile, sessionId, opts.cwd!);
     this.connections.push({ restored: Boolean(saved) });
     const peer = (this.peer = piPanelConnection(opts));
-    const ready: PanelReadyReport = {
-      quotaProviders: [],
-      ownerToolNames: [],
-      requiredExtensionsRegistered: true,
-      subagentsSessionId: sessionId,
-    };
+    const ready = piReadyReport(sessionId);
     peer.read<ToPi>((op) => {
       if (op.kind === "toolset")
         peer.send({
@@ -104,15 +94,7 @@ export class PiRpcPlayer {
         done();
       },
     });
-    // Replay Node's child lifecycle without launching a process.
-    const child = new ChildProcess();
-    const exit = (code: number) => {
-      if (child.exitCode !== null) return;
-      Object.assign(child, { exitCode: code });
-      child.emit("exit", code, null);
-      stdout.once("end", () => child.emit("close", code, null));
-      stdout.end();
-    };
+    const { child, exit } = fakePiChild(stdout);
     this.exit = exit;
     stdin.on("finish", () => exit(0));
     return new PiRpcClient({ stdin, stdout, child }, { requestTimeoutMs: 1500 });

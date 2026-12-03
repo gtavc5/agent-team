@@ -1,3 +1,5 @@
+import { ChildProcess } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
 import { PassThrough, Writable, type WritableOptions } from "node:stream";
 import type { PanelReadyReport } from "../../../src/session/panel-bridge";
 import type { RpcSessionState as PiRpcSessionState } from "@earendil-works/pi-coding-agent";
@@ -47,6 +49,29 @@ export function piRpcResponse(frame: { type: string; id: string }, data?: unknow
     data,
     ...(error !== undefined && { error }),
   };
+}
+
+export function piSessionId(file: string) {
+  return (JSON.parse(readFileSync(file, "utf8").split("\n")[0]) as { id: string }).id;
+}
+
+export function writeSession(file: string, id: string, cwd: string, entries: object[] = []) {
+  const records = [{ type: "session", version: 3, id, cwd }, ...entries];
+  writeFileSync(file, records.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+}
+
+// Model Node's exit-before-close ordering, including trailing stdout.
+export function fakePiChild(stdout: PassThrough) {
+  const child = new ChildProcess();
+  const exit = (code: number, trailing?: () => void) => {
+    if (child.exitCode !== null) return;
+    Object.assign(child, { exitCode: code });
+    child.emit("exit", code, null);
+    trailing?.();
+    stdout.once("end", () => child.emit("close", code, null));
+    stdout.end();
+  };
+  return { child, exit };
 }
 
 export function createPiWireTransport(stdinOptions: WritableOptions) {

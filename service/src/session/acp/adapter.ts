@@ -11,6 +11,7 @@ import { ACP, ACP_PREPARE_STEP, inspectAcpRuntime, login } from "./auth";
 import type { CcpaObservation, CcpaOperation, ProxyFailure } from "../../acp-proxy/limit-evidence";
 import type { CcpaProxy } from "../../acp-proxy/proxy";
 import { futureReset, notRecoverable } from "../../quota/reset";
+import { hasAuthOrQuotaFailure } from "../../project/network-failure";
 import type { UsageRecorder } from "../usage-observation";
 
 const instructions = [
@@ -31,6 +32,7 @@ function atReceipt(failure: ProxyFailure) {
 
 type ObservedFailure = ReturnType<typeof atReceipt>;
 type TurnObservation = Exclude<CcpaObservation, ProxyFailure> | ObservedFailure;
+export type PiFailure = { raw: string; content: string; proxyFailure?: ProxyFailure };
 
 export class PiProviderAdapter {
   private route?: ReturnType<CcpaProxy["registerSession"]>;
@@ -45,35 +47,59 @@ export class PiProviderAdapter {
   private readinessError: () => string | undefined = () => undefined;
 
   explain(error: string) {
+    return this.diagnose(error).content;
+  }
+
+  diagnose(error: string, matchProxy = true): PiFailure {
+    const raw = { raw: error, content: error };
     // agy appends stderr on the same line after the timeout duration, or on later lines.
     const prefix = error.split(/(?<=\dms):\s|[\r\n]/, 1)[0];
     if (/authentication required|no saved google login/i.test(prefix))
-      return this.turn ? `Antigravity ACP authentication failed. ${login}\n${error}` : error;
+      return this.turn
+        ? { ...raw, content: `Antigravity ACP authentication failed. ${login}\n${error}` }
+        : raw;
     if (
+      !matchProxy ||
+      hasAuthOrQuotaFailure(prefix) ||
       notRecoverable(prefix) ||
       /\b(?:429|quota|authentication|resource[_ ]exhausted|(?:rate|usage)[_ -]limit(?:ed)?)\b/i.test(
         prefix,
       )
     )
-      return error;
+      return raw;
 
     const timeout = /\bAntigravity ACP session\/prompt timed out: no progress for \d+ms$/i.test(
       prefix,
     );
-    let observation: TurnObservation | undefined;
-    if (/\bfetchAvailableModels failed\b/i.test(prefix))
-      observation = this.metadata.get("fetchAvailableModels")?.failure;
-    else if (/\bretrieveUserQuotaSummary failed\b/i.test(prefix))
-      observation = this.metadata.get("retrieveUserQuotaSummary")?.failure;
-    else if (timeout || /\bstreamGenerateContent failed\b/i.test(prefix))
-      observation = this.turn?.observation;
-    if (observation?.kind !== "proxy_error") return error;
+    const operation =
+      timeout || /\bstreamGenerateContent failed\b/i.test(prefix)
+        ? "streamGenerateContent"
+        : /\bfetchAvailableModels failed\b/i.test(prefix)
+          ? "fetchAvailableModels"
+          : /\bretrieveUserQuotaSummary failed\b/i.test(prefix)
+            ? "retrieveUserQuotaSummary"
+            : undefined;
+    if (!operation) return raw;
+    const observation =
+      operation === "streamGenerateContent"
+        ? this.turn?.observation
+        : this.metadata.get(operation)?.failure;
+    if (observation?.kind !== "proxy_error" || observation.operation !== operation) return raw;
+    const status =
+      /\b(?:HTTP(?:\/\d(?:\.\d)?)?\s+|status(?: code)?[ :=]+|failed:\s*)([45]\d\d)\b/i.exec(prefix);
+    if (status && Number(status[1]) !== observation.status) return raw;
+    const diagnosed = (diagnosis: string): PiFailure => ({
+      raw: error,
+      content: timeout ? `${diagnosis}\n${error}` : `${error}. ${diagnosis}`,
+      proxyFailure: this.turn ? observation : undefined,
+    });
 
     if (observation.status === 503) {
       const remainingSec = Math.ceil((observation.deadline - performance.now()) / 1000);
       const wait = remainingSec > 0 ? ` Retry after ${remainingSec}s.` : "";
-      const diagnosis = `YAAT's local proxy paused retries for ${observation.operation} (HTTP 503, circuit breaker). No upstream connection was attempted.${wait}`;
-      return timeout ? `${diagnosis}\n${error}` : `${error}. ${diagnosis}`;
+      return diagnosed(
+        `YAAT's local proxy paused retries for ${observation.operation} (HTTP 503, circuit breaker). No upstream connection was attempted.${wait}`,
+      );
     }
     const reasons: Record<string, string> = {
       pre_header_eof: "upstream closed before response headers",
@@ -85,8 +111,9 @@ export class PiProviderAdapter {
       upstream_error: "upstream request failed before response headers",
       proxy_error: "local proxy failed before sending response headers",
     };
-    const diagnosis = `YAAT proxy HTTP 502 for ${observation.operation}: ${reasons[observation.errorClass] ?? observation.errorClass}.`;
-    return timeout ? `${diagnosis}\n${error}` : `${error}. ${diagnosis}`;
+    return diagnosed(
+      `YAAT proxy HTTP 502 for ${observation.operation}: ${reasons[observation.errorClass] ?? observation.errorClass}.`,
+    );
   }
 
   constructor(private readonly proxy?: Pick<CcpaProxy, "url" | "registerSession">) {}
@@ -167,6 +194,16 @@ export class PiProviderAdapter {
         : undefined;
   }
 
+  retry() {
+    // Pi emits auto_retry_start before the backoff and before the next run starts.
+    // Replace the admission owner so late completions cannot cross that boundary.
+    this.metadata.clear();
+    if (this.turn) {
+      const { model, primaryModels } = this.turn;
+      this.turn = { model, primaryModels, admitted: 0, observed: 0 };
+    }
+  }
+
   preflight(input: string, model?: string) {
     const [command, arg, value] = input.split(/\s+/);
     if ([`/${ACP}`, "/gemini-acp"].includes(command)) {
@@ -190,9 +227,13 @@ export class PiProviderAdapter {
       return { error: `Antigravity ACP request failed (HTTP ${observation.status}).` };
   }
 
-  dispose() {
+  end() {
     this.metadata.clear();
     this.turn = undefined;
+  }
+
+  dispose() {
+    this.end();
     this.route?.dispose();
     this.route = undefined;
   }
