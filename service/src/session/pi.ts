@@ -947,15 +947,18 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     } else invalid();
   }
 
-  respondToUiDialog(id: string, r: host.UiDialogResponse) {
-    if (this.questions.respond(id, r)) return;
+  respondToUiDialog(id: string, r: host.UiDialogResponse): host.UiDialogResult {
+    const question = this.questions.respond(id, r);
+    if (question !== "not_found") return question;
     const pending = this.dialogs.get(id);
-    if (!pending || r.requestId !== id) return;
+    if (!pending) return "not_found";
+    if (r.requestId !== id) return "invalid";
     const { request, timer } = pending,
       cancelled = r.cancelled || Date.now() >= request.expiresAt;
     const valid =
       request.method === "confirm" ? typeof r.confirmed === "boolean" : typeof r.value === "string";
-    if (!cancelled && (!valid || (request.options && !request.options.includes(r.value!)))) return;
+    if (!cancelled && (!valid || (request.options && !request.options.includes(r.value!))))
+      return "invalid";
     const answer = request.method === "confirm" ? { confirmed: r.confirmed! } : { value: r.value! };
     const value = cancelled ? { cancelled: true as const } : answer;
     clearTimeout(timer);
@@ -964,6 +967,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       .sendExtensionUIResponse({ type: "extension_ui_response", id, ...value })
       .catch(() => undefined);
     this.emit("ui_dialog_resolved", { ...request, cancelled: !!cancelled });
+    return "accepted";
   }
 
   private cancelDialog(id: string) {

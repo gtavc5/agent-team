@@ -1,5 +1,5 @@
 import { clearQuestionDraft, reconcileQuestionDrafts } from "./questionDrafts";
-import type { UiDialogAnswer, UiDialogRequest } from "../../../shared/ui-dialog";
+import type { UiDialogAnswer, UiDialogRequest as WireDialog } from "../../../shared/ui-dialog";
 import {
   TRACE_MAX_BYTES,
   TRACE_MAX_EVENTS,
@@ -457,15 +457,39 @@ export interface CommandInfo {
 
 export type CommandsByAgent = Record<string, Record<string, CommandInfo[]>>;
 
-export type { UiDialogAnswer, UiDialogMethod, UiDialogRequest } from "../../../shared/ui-dialog";
+interface DialogClientState {
+  answeredEpoch?: number;
+  draft?: string;
+  rejection?: string;
+}
+export type UiDialogRequest = WireDialog & DialogClientState;
+export type { UiDialogAnswer, UiDialogMethod } from "../../../shared/ui-dialog";
 
-function sameDialog(a: UiDialogRequest, b: UiDialogRequest): boolean {
+function sameDialog(a: UiDialogRequest, b: UiDialogRequest | Record<string, unknown>): boolean {
   return (
     a.workspaceId === b.workspaceId &&
     a.agentId === b.agentId &&
     a.processGeneration === b.processGeneration &&
     a.requestId === b.requestId
   );
+}
+
+function reconcileDialogs(
+  pending: UiDialogRequest[],
+  snapshot: WireDialog[],
+  epoch?: number,
+): UiDialogRequest[] {
+  return snapshot.map((dialog) => {
+    const previous = pending.find((item) => sameDialog(item, dialog));
+    if (!previous) return dialog;
+    const { answeredEpoch, draft, rejection } = previous;
+    return {
+      ...dialog,
+      draft,
+      rejection,
+      answeredEpoch: epoch === undefined || epoch === answeredEpoch ? answeredEpoch : undefined,
+    };
+  });
 }
 
 export interface SearchHit {
@@ -565,6 +589,7 @@ export function useServer() {
   const [issues, setIssues] = useState<Record<string, IssueModules>>({});
   const [connected, setConnected] = useState(false);
   const [snapshotReady, setSnapshotReady] = useState(false);
+  const epochRef = useRef(0);
   const [connectionEpoch, setConnectionEpoch] = useState(0);
   const traceRequestId = useRef(0);
   const traceReceivers = useRef(new Map<number, (page: TracePage) => void>());
@@ -598,6 +623,14 @@ export function useServer() {
   const dismissNotice = (notice: LiveNotice) =>
     setExtensionUi((prev) => ({ ...prev, notices: prev.notices.filter((n) => n !== notice) }));
   const [pendingDialogs, setPendingDialogs] = useState<UiDialogRequest[]>([]);
+  const updateDialog = useCallback(
+    (identity: WireDialog | Record<string, unknown>, patch: DialogClientState) => {
+      setPendingDialogs((pending) =>
+        pending.map((dialog) => (sameDialog(dialog, identity) ? { ...dialog, ...patch } : dialog)),
+      );
+    },
+    [],
+  );
   const [hosts, setHosts] = useState<HostInfo[]>([]);
   const [quota, setQuota] = useState<QuotaState | null>(null);
   const [systemStatus, setSystemStatus] = useState<SystemStatus | null>(null);
@@ -804,8 +837,10 @@ export function useServer() {
             agents: (msg.extensionUi as ExtensionUiSnapshot[] | undefined) ?? [],
             notices: [],
           });
-          reconcileQuestionDrafts((msg.pendingDialogs as UiDialogRequest[] | undefined) ?? []);
-          setPendingDialogs((msg.pendingDialogs as UiDialogRequest[] | undefined) ?? []);
+          const dialogs = (msg.pendingDialogs as WireDialog[] | undefined) ?? [];
+          const epoch = epochRef.current;
+          reconcileQuestionDrafts(dialogs);
+          setPendingDialogs((prev) => reconcileDialogs(prev, dialogs, epoch));
           if (msg.hosts) setHosts(msg.hosts as HostInfo[]);
           setProjects((msg.projects as Project[] | undefined) ?? []);
           setIssues((msg.issues as Record<string, IssueModules> | undefined) ?? {});
@@ -912,6 +947,10 @@ export function useServer() {
           break;
         }
 
+        case "ui_dialog_rejected":
+          updateDialog(msg, { answeredEpoch: undefined, rejection: String(msg.reason) });
+          break;
+
         case "ui_dialog_resolved": {
           // Current servers replay the request; accepting the identity fields
           // directly also makes resolution tolerant of older broadcasts.
@@ -940,7 +979,7 @@ export function useServer() {
             const dialogs = msg.pendingDialogs as UiDialogRequest[];
             setPendingDialogs((prev) => [
               ...prev.filter((d) => d.workspaceId !== wsId),
-              ...dialogs,
+              ...reconcileDialogs(prev, dialogs),
             ]);
           }
           const incoming = msg.messages as Message[];
@@ -1282,7 +1321,7 @@ export function useServer() {
           break;
       }
     },
-    [flushStreamEvents, scheduleFlush, setWorkspaces, updateWorkspace],
+    [flushStreamEvents, scheduleFlush, setWorkspaces, updateDialog, updateWorkspace],
   );
 
   useEffect(() => {
@@ -1326,7 +1365,7 @@ export function useServer() {
     wsRef.current = ws;
     ws.onopen = () => {
       setConnected(true);
-      setConnectionEpoch((n) => n + 1);
+      setConnectionEpoch(++epochRef.current);
       refreshQuota(false);
     };
     ws.onclose = () => {
@@ -1601,17 +1640,22 @@ export function useServer() {
         send({ type: "clear_context", workspaceId, agentId }),
       searchServer: (query: string) => send({ type: "search", query }),
       listDirs: (prefix: string) => send({ type: "list_dirs", prefix }),
-      respondUiDialog: (dialog: UiDialogRequest, answer: UiDialogAnswer) =>
-        send({
+      setUiDialogDraft: (dialog: UiDialogRequest, draft: string) => updateDialog(dialog, { draft }),
+      respondUiDialog: (dialog: UiDialogRequest, answer: UiDialogAnswer) => {
+        if (dialog.answeredEpoch !== undefined) return false;
+        const sent = send({
           type: "ui_dialog_response",
           workspaceId: dialog.workspaceId,
           agentId: dialog.agentId,
           processGeneration: dialog.processGeneration,
           requestId: dialog.requestId,
           ...answer,
-        }),
+        });
+        if (sent) updateDialog(dialog, { answeredEpoch: epochRef.current, rejection: undefined });
+        return sent;
+      },
     }),
-    [send],
+    [send, updateDialog],
   );
 
   return {

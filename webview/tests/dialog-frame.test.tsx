@@ -42,7 +42,7 @@ it("routes Escape only to the blocking Pi dialog and ignores overlay and IME dis
   const view = render(
     <>
       {underlying}
-      <UiDialogModal dialog={dialog} onRespond={onRespond} />
+      <UiDialogModal onDraftChange={vi.fn()} dialog={dialog} onRespond={onRespond} />
     </>,
   );
   const modal = screen.getByRole("dialog", { name: "Pi prompt" });
@@ -93,7 +93,9 @@ it("restores a multi-question draft on remount, submits structured answers and d
   };
   const respond = vi.fn(() => false),
     stop = vi.fn();
-  const modal = <UiDialogModal dialog={dialog} onRespond={respond} onStop={stop} />;
+  const modal = (
+    <UiDialogModal onDraftChange={vi.fn()} dialog={dialog} onRespond={respond} onStop={stop} />
+  );
   const first = render(modal);
   fireEvent.click(screen.getByLabelText("Beta"));
   fireEvent.click(screen.getByLabelText("Gamma"));

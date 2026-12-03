@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { localPiBinary } from "../local-pi";
 import { connectClient, startSeededServer } from "./helpers/seeded-server";
 import { testDirectory } from "./helpers/temp-directory";
+import { DEPLOY_RETRY } from "../../src/server/deploy-control";
 import * as codex from "../../src/session/codex";
 import { LocalHost } from "../../src/session/host";
 import type { PiAvailableModel, UiDialogRequest, UiDialogResponse } from "../../src/session/types";
@@ -24,11 +25,13 @@ class Session extends FakeSession {
   }
   reply = vi.fn<(value: UiDialogResponse) => void>();
   respondToUiDialog(id: string, value: UiDialogResponse) {
-    if (this.current?.requestId !== id || typeof value.confirmed !== "boolean") return;
+    if (this.current?.requestId !== id) return "not_found" as const;
+    if (typeof value.confirmed !== "boolean") return "invalid" as const;
     const resolved = this.current;
     this.current = undefined;
     this.reply(value);
     this.emit("ui_dialog_resolved", resolved);
+    return "accepted" as const;
   }
 }
 
@@ -175,11 +178,23 @@ it("isolates commands, merges runtime models, refreshes thinking levels and cons
     ...owner,
     requestId: dialog.requestId,
   };
+  const resolved = { type: "ui_dialog_resolved", ...owner, requestId: dialog.requestId };
   one.send({ ...reply, processGeneration: 6, confirmed: false });
+  expect(await one.next("ui_dialog_resolved")).toEqual({ ...resolved, processGeneration: 6 });
+  expect(two.all("ui_dialog_resolved")).toEqual([]);
   one.send({ ...reply, value: "invalid confirm" });
+  expect(await one.next("ui_dialog_rejected")).toEqual({
+    ...resolved,
+    type: "ui_dialog_rejected",
+    reason: "Check your answer and try again.",
+  });
+  one.server["bootFence"] = "booting";
+  one.send({ ...reply, confirmed: true });
+  expect(await one.next("ui_dialog_rejected")).toMatchObject({ ...owner, reason: DEPLOY_RETRY });
+  one.server["bootFence"] = undefined;
+  expect(two.all("ui_dialog_rejected")).toEqual([]);
   one.send({ ...reply, confirmed: true });
   two.send({ ...reply, confirmed: true });
-  const resolved = { type: "ui_dialog_resolved", ...owner, requestId: dialog.requestId };
   for (const client of [one, two])
     expect(await client.next("ui_dialog_resolved")).toEqual(resolved);
   expect(sa.reply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ confirmed: true }));
@@ -278,8 +293,12 @@ export default (pi) => {
     processGeneration,
     confirmed: true,
   };
+  one.send({ ...reply, confirmed: "yes" });
+  expect(await one.next("ui_dialog_rejected")).toMatchObject({ requestId, processGeneration });
   one.send(reply);
+  await two.next("ui_dialog_resolved");
   two.send(reply);
+  await two.next("ui_dialog_resolved");
   await vi.waitFor(() => expect(fs.readFileSync(answers, "utf8")).toBe("true"));
   await vi.waitFor(() => expect(one.all("ui_dialog_resolved")).toHaveLength(1));
 }

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { PanelTool } from "../project/tools";
 import { validQuestionAnswers, type QuestionItem } from "../../../shared/questions";
-import type { UiDialogRequest, UiDialogResponse } from "./types";
+import type { UiDialogRequest, UiDialogResponse, UiDialogResult } from "./types";
 import type { UiOwner } from "../../../shared/extension-ui";
 
 const label = z.string().trim().min(1).max(256);
@@ -93,9 +93,9 @@ export class QuestionDialogs {
     });
   }
 
-  respond(id: string, answer: UiDialogResponse) {
+  respond(id: string, answer: UiDialogResponse): UiDialogResult {
     const p = this.pending.get(id);
-    if (!p) return false;
+    if (!p) return "not_found";
     if (Date.now() >= p.request.expiresAt)
       p.finish({ status: "timed_out", message: "No answer obtained." });
     else if (answer.cancelled) p.finish({ status: "cancelled", message: "No answer obtained." });
@@ -107,7 +107,8 @@ export class QuestionDialogs {
         status: "answered",
         answers: answer.answers.map(({ id, selected, other }) => ({ id, selected, other })),
       });
-    return true;
+    else return "invalid";
+    return "accepted";
   }
 
   stop() {

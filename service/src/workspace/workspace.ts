@@ -1853,9 +1853,11 @@ export class Workspace {
     generation: number,
     requestId: string,
     response: UiDialogResponse,
-  ): void {
-    if (!this.pendingDialogs.has(dialogKey(agentId, generation, requestId))) return;
-    this.agents.get(agentId)?.session.respondToUiDialog?.(requestId, response);
+  ) {
+    if (!this.pendingDialogs.has(dialogKey(agentId, generation, requestId))) return "not_found";
+    return (
+      this.agents.get(agentId)?.session.respondToUiDialog?.(requestId, response) ?? "not_found"
+    );
   }
 
   async seal(): Promise<void> {

@@ -437,7 +437,7 @@ async function replayPi(
           case "uiDialogResponse": {
             const dialog = ws.getPendingDialogs()[0];
             expect(dialog?.requestId).toBe(step.requestId);
-            ws.respondToUiDialog(agent.id, dialog.processGeneration, step.requestId, step);
+            await ws.respondToUiDialog(agent.id, dialog.processGeneration, step.requestId, step);
             break;
           }
           case "panelCall":

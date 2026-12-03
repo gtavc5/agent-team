@@ -604,10 +604,20 @@ export class Server {
         ok: !error,
         ...(error && { error }),
       });
+    const dialogIdentity = () => ({
+      workspaceId: msg.workspaceId,
+      agentId: msg.agentId,
+      processGeneration: msg.processGeneration,
+      requestId: msg.requestId,
+    });
+    const rejectDialog = (reason: string) =>
+      this.sendJson(ws, { type: "ui_dialog_rejected", ...dialogIdentity(), reason });
     const reject = (message: string, retryable = false) =>
       msg.type === "steer_queued"
         ? steerResult(message)
-        : this.sendError(ws, message, { retryable, requestId: msg.requestId });
+        : msg.type === "ui_dialog_response"
+          ? rejectDialog(message)
+          : this.sendError(ws, message, { retryable, requestId: msg.requestId });
     if (
       !this.dispatchAllowed &&
       ![
@@ -764,13 +774,20 @@ export class Server {
           typeof requestId !== "string"
         )
           return;
-        workspace?.respondToUiDialog(agentId, processGeneration, requestId, {
+        const result = workspace?.respondToUiDialog(agentId, processGeneration, requestId, {
           requestId,
           answers: Array.isArray(msg.answers) ? msg.answers : undefined,
           value: typeof value === "string" ? value : undefined,
           confirmed: typeof confirmed === "boolean" ? confirmed : undefined,
           cancelled: cancelled === true,
         });
+        void Promise.resolve(result ?? "not_found")
+          .then((outcome) => {
+            if (outcome === "invalid") rejectDialog("Check your answer and try again.");
+            if (outcome === "not_found")
+              this.sendJson(ws, { type: "ui_dialog_resolved", ...dialogIdentity() });
+          })
+          .catch((error) => rejectDialog(errorMessage(error)));
         return;
       }
 

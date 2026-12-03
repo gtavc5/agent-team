@@ -762,7 +762,7 @@ describe("codex app-server session", () => {
       const [dialog] = session.pendingUiDialogs;
       const reply = (values: object) =>
         session.respondToUiDialog(dialog.requestId, { requestId: dialog.requestId, ...values });
-      reply({ answers: [] });
+      expect(await reply({ answers: [] })).toBe("invalid");
       expect(session.pendingUiDialogs).toHaveLength(1);
       if (outcome === "stop") {
         server.reject("turn/interrupt", "temporarily refused");
@@ -771,21 +771,21 @@ describe("codex app-server session", () => {
         expect(session.pendingUiDialogs).toEqual([dialog]);
         server.handlers["turn/interrupt"] = () => codexFields("turn/interrupt");
         const stopping = session.interrupt();
-        reply({ answers });
+        expect(await reply({ answers })).toBe("not_found");
         await stopping;
         server.completeTurn("interrupted");
-      } else if (outcome === "cancel") reply({ cancelled: true });
+      } else if (outcome === "cancel") expect(await reply({ cancelled: true })).toBe("accepted");
       else if (outcome === "timeout") await vi.advanceTimersByTimeAsync(dialog.timeoutMs);
       else if (outcome === "late") {
         const now = vi.spyOn(Date, "now").mockReturnValue(dialog.expiresAt);
         try {
-          reply({ answers });
+          expect(await reply({ answers })).toBe("accepted");
         } finally {
           now.mockRestore();
         }
-      } else reply({ answers });
-      reply({ answers });
-      reply({ cancelled: true });
+      } else expect(await reply({ answers })).toBe("accepted");
+      expect(await reply({ answers })).toBe("not_found");
+      expect(await reply({ cancelled: true })).toBe("not_found");
       const response = (await result) as { contentItems: { text: string }[] };
       const status = {
         submit: "answered",
@@ -1768,7 +1768,9 @@ describe("codex steering through the workspace", () => {
       expect(dialog).toMatchObject({ workspaceId: ws.id, agentId: agent.id });
       expect(ws.getPendingDialogs()).toEqual([dialog]);
       const { workspaceId, agentId, processGeneration, requestId } = dialog;
-      ws.respondToUiDialog(agentId, processGeneration, requestId, { requestId, answers });
+      expect(
+        await ws.respondToUiDialog(agentId, processGeneration, requestId, { requestId, answers }),
+      ).toBe("accepted");
       const res = (await call) as { contentItems: { text: string }[] };
       expect(JSON.parse(res.contentItems[0].text)).toEqual({ status: "answered", answers });
       expect(resolved).toEqual([{ workspaceId, agentId, processGeneration, requestId }]);

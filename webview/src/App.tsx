@@ -191,6 +191,7 @@ export function App() {
     pendingDialogs,
     selectCommandAgent,
     respondUiDialog,
+    setUiDialogDraft,
     hosts,
     systemStatus,
     quota,
@@ -1800,6 +1801,7 @@ export function App() {
           <UiDialogModal
             key={uiDialogKey(currentDialog)}
             dialog={currentDialog}
+            onDraftChange={setUiDialogDraft}
             onRespond={respondUiDialog}
             onStop={() =>
               interrupt(currentDialog.workspaceId, [currentDialog.agentId], currentDialog)

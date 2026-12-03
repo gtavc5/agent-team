@@ -7,13 +7,7 @@ import { CreateProjectDialog } from "../src/workspace/dialogs";
 import { initFrame, messagePage } from "./fakeSocket";
 import { agent, message, project, subagentEvent, workspace } from "./helpers/fixtures";
 import { stubAppSocket } from "./helpers/projectApp";
-import {
-  latestSocket,
-  mountServerHook,
-  mountStateApp,
-  openSocket,
-  receive,
-} from "./helpers/stateTestKit";
+import { latestSocket, mountServerHook, mountStateApp, receive } from "./helpers/stateTestKit";
 
 const alice = agent("a1", { name: "Alice", model: "pi/model-one" });
 const bob = agent("a2", { name: "Bob", isDefault: false });
@@ -22,6 +16,32 @@ const workspaces = [
   workspace("w2", { agents: [alice] }),
 ];
 const init = (fields?: Record<string, unknown>) => initFrame(workspaces, fields);
+
+const dialogOwner = {
+  requestId: "request-1",
+  workspaceId: "w2",
+  agentId: "a1",
+  processGeneration: 4,
+};
+const dialog: UiDialogRequest = {
+  ...dialogOwner,
+  method: "select",
+  title: "Permission needed",
+  message: "Choose how to continue.",
+  options: ["Allow", "Deny"],
+  timeoutMs: 60_000,
+  createdAt: Date.now(),
+  expiresAt: Date.now() + 60_000,
+};
+
+function reconnect() {
+  act(() => {
+    latestSocket().drop();
+    window.dispatchEvent(new Event("online"));
+    latestSocket().open();
+  });
+  return latestSocket();
+}
 
 beforeEach(() => {
   stubAppSocket();
@@ -85,13 +105,9 @@ it("routes out-of-order Pi trace pages to the exact sibling and owner across rec
   expect(card("Other Alpha").getByText("Other owner trace")).toBeTruthy();
   expect(card("Beta").getByText("Beta trace")).toBeTruthy();
   expect(card("Alpha").queryByText(/trace$/)).toBeNull();
-  act(() => {
-    sock.drop();
-    window.dispatchEvent(new Event("online"));
-  });
-  const next = latestSocket();
+  const next = reconnect();
   expect(next).not.toBe(sock);
-  act(() => openSocket(next, init()));
+  receive(next, init());
   receive(next, snapshot);
   const reloaded = requests(next).find((f) => f.messageId === "owner" && f.taskId === "call:0")!;
   expect(reloaded.requestId).not.toBe(alpha.requestId);
@@ -187,12 +203,8 @@ it("renders one Pi child result beside structured steps before and after reconne
     expect(sock.frames().filter((f) => f.type === "load_subagent_trace")).toHaveLength(2),
   );
   answerLatest(sock);
-  act(() => {
-    sock.drop();
-    window.dispatchEvent(new Event("online"));
-  });
-  const next = latestSocket();
-  act(() => openSocket(next, init()));
+  const next = reconnect();
+  receive(next, init());
   receive(
     next,
     messagePage("w1", [{ ...running, events: [{ ...started, subagent: final.subagent }, final] }], {
@@ -269,19 +281,6 @@ it.each([
 ])(
   "routes background permission %s once and resolves only the exact request identity",
   (choice, answer) => {
-    const dialog: UiDialogRequest = {
-      requestId: "request-1",
-      workspaceId: "w2",
-      agentId: "a1",
-      processGeneration: 4,
-      method: "select",
-      title: "Permission needed",
-      message: "Choose how to continue.",
-      options: ["Allow", "Deny"],
-      timeoutMs: 60_000,
-      createdAt: Date.now(),
-      expiresAt: Date.now() + 60_000,
-    };
     const { view, sock } = mountStateApp(init());
     const request = { type: "ui_dialog_request", dialog };
     receive(sock, request, request);
@@ -293,14 +292,7 @@ it.each([
     expect(control.disabled).toBe(true);
     fireEvent.click(control);
     expect(sock.frames().filter((f) => f.type === "ui_dialog_response")).toEqual([
-      {
-        type: "ui_dialog_response",
-        workspaceId: "w2",
-        agentId: "a1",
-        processGeneration: 4,
-        requestId: "request-1",
-        ...answer,
-      },
+      { type: "ui_dialog_response", ...dialogOwner, ...answer },
     ]);
     const resolve = (fields: Partial<UiDialogRequest> = {}) => ({
       type: "ui_dialog_resolved",
@@ -315,6 +307,43 @@ it.each([
     expect(view.getByRole("dialog", { name: dialog.title })).toBeTruthy();
     receive(sock, resolve());
     expect(view.queryByRole("dialog", { name: dialog.title })).toBeNull();
+  },
+);
+
+it.each(["input", "editor"])(
+  "preserves the %s draft and submission across workspace switches and reconnect",
+  (method) => {
+    const prompt = { ...dialog, workspaceId: "w1", method, options: undefined };
+    const snapshot = init({ pendingDialogs: [prompt] });
+    const { view, sock } = mountStateApp(snapshot);
+    const input = () => view.getByLabelText("Response") as HTMLInputElement;
+    const submit = () => fireEvent.click(view.getByText("Submit"));
+    fireEvent.change(input(), { target: { value: "draft" } });
+    submit();
+    const rejected = { ...prompt, type: "ui_dialog_rejected", reason: "Please retry." };
+    receive(sock, { ...rejected, processGeneration: 0 });
+    expect(input().disabled).toBe(true);
+    receive(sock, rejected);
+    expect(view.getByText(rejected.reason)).toBeTruthy();
+    expect(input().disabled).toBe(false);
+    fireEvent.change(input(), { target: { value: "edited" } });
+    submit();
+    fireEvent.click(view.getByTitle("w2"));
+    expect(view.queryByLabelText("Response")).toBeNull();
+    receive(sock, { ...messagePage("w2", []), pendingDialogs: [] });
+    fireEvent.click(view.getByTitle("w1"));
+    receive(sock, { ...messagePage("w1", []), pendingDialogs: [prompt] });
+    expect(input().value).toBe("edited");
+    expect(input().disabled).toBe(true);
+    expect(view.queryByText(rejected.reason)).toBeNull();
+    reconnect();
+    expect(input().disabled).toBe(true);
+    receive(latestSocket(), snapshot);
+    expect(input().disabled).toBe(false);
+    expect(input().value).toBe("edited");
+    submit();
+    receive(reconnect(), init());
+    expect(view.queryByRole("dialog")).toBeNull();
   },
 );
 

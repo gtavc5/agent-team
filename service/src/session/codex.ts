@@ -127,12 +127,11 @@ export class CodexSession extends EventEmitter {
   get pendingUiDialogs() {
     return this.questions.requests;
   }
-  respondToUiDialog(id: string, response: UiDialogResponse) {
+  async respondToUiDialog(id: string, response: UiDialogResponse) {
     // A reply racing Stop waits for the interrupt decision. A failed interrupt
     // leaves the original request open, while an accepted one invalidates it.
-    if (this.questionInterrupt)
-      void this.questionInterrupt.then(() => this.questions.respond(id, response));
-    else this.questions.respond(id, response);
+    if (this.questionInterrupt) await this.questionInterrupt;
+    return this.questions.respond(id, response);
   }
 
   // A late reply from an earlier turn cannot change the current one.

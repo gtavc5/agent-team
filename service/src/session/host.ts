@@ -9,6 +9,7 @@ import type {
   PiAvailableModel,
   UiDialogRequest,
   UiDialogResponse,
+  UiDialogResult,
   PromptEnvelope,
   InputTrigger,
   RunState,
@@ -78,7 +79,10 @@ export interface HostSessionHandle extends EventEmitter {
   getContextUsage?(): Promise<Record<string, unknown> | null>;
   getUsageInfo?(): Promise<Record<string, unknown> | null>;
   readonly pendingUiDialogs?: UiDialogRequest[];
-  respondToUiDialog?(requestId: string, response: UiDialogResponse): void;
+  respondToUiDialog?(
+    requestId: string,
+    response: UiDialogResponse,
+  ): UiDialogResult | Promise<UiDialogResult>;
   getAvailableModels?(): PiAvailableModel[];
   getAvailableThinkingLevels?(model: string): string[] | undefined;
   getCommands?(): CommandInfo[];
