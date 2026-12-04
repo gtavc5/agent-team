@@ -8,12 +8,8 @@ import {
   type AgentRuntimeInfo,
   type WorkspaceCallbacks,
 } from "../../src/workspace/workspace";
-import {
-  summarizeMessages,
-  toWireEvent,
-  toWireMessage,
-  toWireStreamEvent,
-} from "../../src/workspace/summary";
+import { summarizeMessages, toWireEvent, toWireMessage } from "../../src/workspace/summary";
+import { streamEventFrame } from "../../src/server/transcript-wire";
 import { readTracePage } from "../../../shared/subagent-trace";
 import { splitEvents } from "../../../webview/src/chat/events";
 import {
@@ -51,13 +47,16 @@ async function captureBroadcast(backend: Backend, rec: Recording, fixture: Fixtu
     },
     onNewMessage: (_ws, message) =>
       frames.push({ type: "new_message", t: at(), message: clone(toWireMessage(message)) }),
-    onStreamEvent: (_ws, msg, event) =>
-      frames.push({
-        type: "stream_event",
-        t: at(),
-        messageId: msg.id,
-        event: clone(toWireStreamEvent(event, msg)),
-      }),
+    onStreamEvent: (...args) => {
+      const frame = streamEventFrame(...args);
+      frames.push({ ...clone(frame), t: at() });
+      if (frame.event.kind === "retry") {
+        expect(frame.streamAt).toBeUndefined();
+        expect(
+          clientFold(frames, "each").msgs.find((m) => m.id === frame.messageId)?.waitingSince,
+        ).toBe(args[1].waitingSince);
+      }
+    },
     onMessageDone: (_ws, messageId, status, content, events, patch) =>
       frames.push({
         type: "message_done",

@@ -308,6 +308,7 @@ export function projectLiveProgress(msg: Message, event: StreamEvent, agent?: Ag
   const streamAt =
     agent?.currentMsg === msg &&
     msg.status === "streaming" &&
+    event.kind !== "retry" &&
     event.kind !== "thinking_tokens" &&
     event.kind !== "subagent_enrichment" &&
     // Pi's root tool frames own its clock. A card can change after the tool detached,
@@ -341,13 +342,18 @@ function updateLiveTiming(msg: Message, event: StreamEvent): StreamEvent {
   ) {
     if (msg.liveThinkingSince != null || event.kind === "subagent_progress") return event;
   }
+  const wasThinking = msg.liveThinkingSince != null;
   delete msg.liveThinkingSince;
   const hasWork = msg.events?.some(
     (e) =>
       (e.kind === "tool_use" && e.toolResult == null) ||
       (e.kind === "subagent_start" && isOutstandingSubagentStatus(e.subagent?.status)),
   );
-  if (hasWork) delete msg.waitingSince;
+  if (event.kind === "retry") {
+    // A transport update can end live thinking, but cannot restart an existing wait.
+    if (!wasThinking || hasWork || msg.waitingSince != null) return event;
+    msg.waitingSince ??= Date.now();
+  } else if (hasWork) delete msg.waitingSince;
   else msg.waitingSince = Date.now();
   return { ...event, waitingSince: msg.waitingSince ?? null };
 }

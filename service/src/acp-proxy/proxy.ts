@@ -43,31 +43,89 @@ export interface CcpaProxy {
 
 const cap = 32 * 1024 * 1024;
 
-class FailureBudget {
-  private entries = new Map<string, { attempts: number; wait: number; until: number }>();
+const initialCooldown = 15_000;
+const maxCooldown = 180_000;
+type BudgetEntry = {
+  attempts: number;
+  wait: number;
+  until: number;
+  // Only generation requests retain an open breaker after the deadline.
+  cooldown?: number;
+  probing?: boolean;
+};
 
-  exhausted(key: string) {
-    const item = this.entries.get(key);
-    const remaining = item ? item.until - performance.now() : 0;
-    if (item && remaining > 0 && (item.attempts >= 2 || item.wait >= 240_000))
-      return { ...item, retryAfterMs: Math.ceil(remaining) };
+class FailureBudget {
+  private entries = new Map<string, BudgetEntry>();
+
+  private tripped(item: BudgetEntry) {
+    return item.attempts >= 2 || item.wait >= 240_000;
   }
 
-  fail(key: string, attemptStarted: number, elapsed: number, cooldown: number) {
-    const now = performance.now();
+  canRetryNormally(key: string) {
+    const item = this.entries.get(key);
+    return (
+      !item ||
+      !this.tripped(item) ||
+      (item.cooldown === undefined && item.until <= performance.now())
+    );
+  }
+
+  admit(key: string) {
+    const item = this.entries.get(key);
+    if (!item || !this.tripped(item)) return;
+    const remaining = Math.ceil(item.until - performance.now());
+    if (remaining > 0 || item.probing)
+      return { item, retryAfterMs: remaining > 0 ? remaining : initialCooldown };
+    if (item.cooldown !== undefined) {
+      // Age the escalation tier, not an outstanding probe's ownership.
+      if (remaining <= -maxCooldown) item.cooldown = 0;
+      item.probing = true;
+      return { item };
+    }
+  }
+
+  fail(
+    key: string,
+    started: number,
+    elapsed: number,
+    ttl: number,
+    generation: boolean,
+    probe?: BudgetEntry,
+  ) {
     const prior = this.entries.get(key);
+    // Normal dials already in flight when the circuit opened cannot extend it.
+    if (prior?.cooldown !== undefined && !probe)
+      return Math.max(0, Math.ceil(prior.until - performance.now()));
     // An attempt admitted inside the TTL can itself take longer than the TTL.
-    const item = prior && prior.until > attemptStarted ? prior : { attempts: 0, wait: 0, until: 0 };
+    const item: BudgetEntry =
+      probe ?? (prior && prior.until > started ? prior : { attempts: 0, wait: 0, until: 0 });
     item.attempts++;
     item.wait += elapsed;
-    item.until = now + cooldown;
-    this.entries.delete(key);
-    if (this.entries.size >= 512) this.entries.delete(this.entries.keys().next().value!);
-    this.entries.set(key, item);
+    const tripped = this.tripped(item);
+    if (tripped && generation)
+      item.cooldown = Math.min(maxCooldown, Math.max(initialCooldown, (item.cooldown ?? 0) * 2));
+    item.until = performance.now() + (item.cooldown ?? ttl);
+    if (this.remember(key, item) && tripped) return item.cooldown ?? ttl;
   }
 
-  clear(key: string) {
+  private remember(key: string, item: BudgetEntry) {
     this.entries.delete(key);
+    if (this.entries.size >= 512) {
+      // Never evict an in-flight lease and let a second same-key dial through.
+      for (const [oldest, entry] of this.entries) {
+        if (entry.probing) continue;
+        this.entries.delete(oldest);
+        break;
+      }
+      if (this.entries.size >= 512) return false;
+    }
+    this.entries.set(key, item);
+    return true;
+  }
+
+  connected(key: string, probe?: BudgetEntry) {
+    // A normal dial from before the outage cannot release someone else's lease.
+    if (probe || !this.entries.get(key)?.probing) this.entries.delete(key);
   }
 }
 
@@ -151,11 +209,14 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
       )
         ? session.observe(operation)
         : undefined;
-    const monitor =
+    const generation =
       method === "POST" &&
-      (route === "/v1internal:streamGenerateContent" || route === "/v1internal:generateContent")
-        ? session?.monitor
-        : undefined;
+      (route === "/v1internal:streamGenerateContent" || route === "/v1internal:generateContent");
+    const monitor = generation ? session?.monitor : undefined;
+    const ttl =
+      operation === "fetchAvailableModels" || operation === "retrieveUserQuotaSummary"
+        ? initialCooldown
+        : maxCooldown;
     const activeModel = monitor?.activeModel();
 
     const row: MetricRow = {
@@ -210,6 +271,7 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
     session?.retiring.signal.addEventListener("abort", retire, { once: true });
     res.once("close", abort);
     req.once("aborted", abort);
+    let probe: BudgetEntry | undefined;
     let observingBody = false;
     let reservation = 0;
     let upload: Readable | undefined;
@@ -302,21 +364,29 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
       const retryBudget = opts.retryBudgetMs ?? 200_000;
       for (;;) {
         control.signal.throwIfAborted();
-        const exhausted = key && budget.exhausted(key);
-        if (exhausted) {
+        const admission = key ? budget.admit(key) : undefined;
+        if (admission?.retryAfterMs !== undefined) {
+          const { item, retryAfterMs } = admission;
           row.circuitBreakerTripped = true;
+          row.breaker = "blocked";
+          row.retryAfterMs = retryAfterMs;
           row.errorClass = "circuit_breaker";
-          localFailure(row.errorClass, exhausted.attempts, exhausted.retryAfterMs);
-          res.setHeader("Retry-After", Math.ceil(exhausted.retryAfterMs / 1000));
+          localFailure(row.errorClass, item.attempts, retryAfterMs);
+          res.setHeader("Retry-After", Math.ceil(retryAfterMs / 1000));
           return json(res, 503, {
             error: row.errorClass,
             model: row.model,
-            attempts: exhausted.attempts,
-            elapsedWaitMs: exhausted.wait,
-            retryAfterMs: exhausted.retryAfterMs,
+            attempts: item.attempts,
+            elapsedWaitMs: item.wait,
+            retryAfterMs,
           });
         }
 
+        probe = admission?.item;
+        if (probe) {
+          row.breaker = "probe";
+          observe?.({ kind: "probing", model: row.model });
+        }
         row.attempts++;
         const attempt = performance.now();
         let reply;
@@ -329,18 +399,27 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
           row.errorClass = kind ?? "upstream_error";
           row.errorElapsedMs = Math.round(performance.now() - attempt);
           if (kind && key) {
-            const metadata =
-              operation === "fetchAvailableModels" || operation === "retrieveUserQuotaSummary";
-            budget.fail(key, attempt, row.errorElapsedMs, metadata ? 15_000 : 180_000);
+            row.retryAfterMs = budget.fail(
+              key,
+              attempt,
+              row.errorElapsedMs,
+              ttl,
+              generation,
+              probe,
+            );
+            if (probe) row.breaker = "probe_failed";
             const backoff = randomInt(1500, 3001);
             if (
               row.attempts === 1 &&
               (opts.maxRetries ?? 1) > 0 &&
-              !budget.exhausted(key) &&
+              !probe &&
+              row.retryAfterMs === undefined &&
               performance.now() - start + backoff < retryBudget
             ) {
               await delay(backoff, undefined, { signal: control.signal });
-              if (performance.now() - start < retryBudget) continue;
+              // A different request can open the breaker during backoff. Only a new
+              // arrival may take the half-open lease; finish this one with its original 502.
+              if (performance.now() - start < retryBudget && budget.canRetryNormally(key)) continue;
             }
           }
           localFailure(row.errorClass, row.attempts);
@@ -353,7 +432,8 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
         row.connReused = reply.connReused;
         row.tlsHandshakeMs = reply.tlsHandshakeMs;
         const successful = reply.status >= 200 && reply.status < 300;
-        if (successful && key) budget.clear(key);
+        if ((probe || successful) && key) budget.connected(key, probe);
+        if (probe) row.breaker = "probe_recovered";
         row.errorClass = null;
 
         // agy can act on an HTTP rejection before it consumes the body. Publish
@@ -479,6 +559,7 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
         json(res, 502, { error: row.errorClass });
       } else if (!res.writableEnded) res.destroy();
     } finally {
+      if (probe) probe.probing = false;
       capture?.abort();
       streamCopy?.abort();
       session?.retiring.signal.removeEventListener("abort", retire);

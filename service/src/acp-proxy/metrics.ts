@@ -26,6 +26,8 @@ export interface MetricRow {
   attempts: number;
   proxyRetryRecovered: boolean;
   circuitBreakerTripped: boolean;
+  breaker?: "blocked" | "probe" | "probe_failed" | "probe_recovered";
+  retryAfterMs?: number;
   errorClass: string | null;
   // Last transport failure on this request, including a recovered pre-header retry.
   errorCode: string | null;

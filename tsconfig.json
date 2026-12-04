@@ -18,6 +18,7 @@
     "shared/**/*.ts",
     "service/tests/snap/**/*.ts",
     "service/tests/e2e/journey-pilot-*.test.ts",
-    "service/tests/unit/export-anon-corpus.test.ts"
+    "service/tests/unit/export-anon-corpus.test.ts",
+    "service/tests/unit/pi-workspace-regressions.test.ts"
   ]
 }

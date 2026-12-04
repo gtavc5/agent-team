@@ -413,7 +413,13 @@ async function replayPi(
     observe?.(ws);
     const steps = rec.entries.flatMap((e) => ("step" in e ? [e.step] : []));
     expect(steps).toEqual(fixture.steps.map((step, i) => ({ ...step, i })));
+    const clocks = () => [
+      ws.agentInfo(ws.agents.get(agent.id)!).lastStreamAt,
+      ws.messages.at(-1)?.waitingSince,
+    ];
     for (const entry of rec.entries) {
+      const type = "frame" in entry && (entry.frame as PiFrame).type;
+      const beforeRetry = (type === "auto_retry_start" || type === "auto_retry_end") && clocks();
       if (vi.isFakeTimers()) vi.setSystemTime(base + entry.t);
       if ("step" in entry) {
         const step = entry.step;
@@ -496,6 +502,7 @@ async function replayPi(
       } else if ("close" in entry) player.crash();
       else throw new Error("Unsupported Pi tape entry");
       await flush();
+      if (beforeRetry) expect(clocks()).toEqual(beforeRetry);
       observe?.(ws);
     }
     player.finish();

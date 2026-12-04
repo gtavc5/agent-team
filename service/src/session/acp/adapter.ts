@@ -41,6 +41,8 @@ export class PiProviderAdapter {
     primaryModels: Set<string>;
     admitted: number;
     observed: number;
+    onRetry?: (content: string) => void;
+    proxyBanner?: boolean;
     observation?: TurnObservation;
     decoding?: { request: number; drained: Promise<void> };
   };
@@ -163,14 +165,34 @@ export class PiProviderAdapter {
               !turn.primaryModels.has(observation.model)
             )
               return;
-            // Headers are not proof of success, but they rule out the previous
-            // request's failure as evidence about the new primary attempt.
             if (request > turn.observed) {
               turn.decoding = undefined;
-              turn.observation = undefined;
+              // Starting a probe fences late callbacks but has no result of its own yet.
+              if (observation.kind !== "probing" || turn.observation?.kind !== "proxy_error")
+                turn.observation = undefined;
               turn.observed = request;
             }
-            if (observation.kind === "streaming") return;
+            // Headers on the same probe now supersede the previous proxy failure.
+            if (observation.kind === "streaming") turn.observation = undefined;
+            if (observation.kind === "proxy_error" || observation.kind === "probing") {
+              turn.proxyBanner = true;
+              turn.onRetry?.(
+                observation.kind === "probing"
+                  ? "YAAT is reconnecting to the upstream service."
+                  : observation.status === 503
+                    ? "YAAT paused upstream requests (HTTP 503). Waiting for a retry."
+                    : "YAAT proxy request failed (HTTP 502). Waiting for a retry.",
+              );
+            } else if (
+              turn.proxyBanner &&
+              (observation.kind === "streaming" ||
+                observation.kind === "response" ||
+                observation.kind === "rejected")
+            ) {
+              turn.proxyBanner = false;
+              turn.onRetry?.("");
+            }
+            if (observation.kind === "streaming" || observation.kind === "probing") return;
             if (observation.kind === "decoding") {
               if (!turn.decoding || turn.decoding.request <= request) {
                 const decoding = { request, drained: observation.drained };
@@ -205,11 +227,16 @@ export class PiProviderAdapter {
     env.AGY_ACP_CCPA_BASE_URL = this.route?.url ?? this.proxy.url;
   }
 
-  begin(provider?: string, model?: string, variants: readonly string[] = []) {
+  begin(
+    provider?: string,
+    model?: string,
+    variants: readonly string[] = [],
+    onRetry?: (content: string) => void,
+  ) {
     this.metadata.clear();
     this.turn =
       provider === ACP && model
-        ? { model, primaryModels: new Set([model, ...variants]), admitted: 0, observed: 0 }
+        ? { model, primaryModels: new Set([model, ...variants]), admitted: 0, observed: 0, onRetry }
         : undefined;
   }
 
@@ -218,8 +245,8 @@ export class PiProviderAdapter {
     // Replace the admission owner so late completions cannot cross that boundary.
     this.metadata.clear();
     if (this.turn) {
-      const { model, primaryModels } = this.turn;
-      this.turn = { model, primaryModels, admitted: 0, observed: 0 };
+      const { model, primaryModels, onRetry } = this.turn;
+      this.turn = { model, primaryModels, admitted: 0, observed: 0, onRetry };
     }
   }
 

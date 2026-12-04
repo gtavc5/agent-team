@@ -13,6 +13,7 @@ export type ProxyFailure = {
 } & ({ status: 502 } | { status: 503; retryAfterMs: number });
 export type CcpaObservation =
   | ProxyFailure
+  | { kind: "probing"; model: string }
   | { kind: "streaming" | "interrupted" | "unobserved"; model: string }
   | { kind: "decoding"; model: string; drained: Promise<void> }
   | { kind: "rejected"; model: string; status: number; streamMessage?: string }
