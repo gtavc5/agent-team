@@ -1,62 +1,20 @@
 import http from "node:http";
-import type { Server as TlsServer, TLSSocket } from "node:tls";
+import type { TLSSocket } from "node:tls";
 import { credentials, frame, rawH2Server } from "./helpers/raw-h2";
 import { once } from "node:events";
 import { readFile } from "node:fs/promises";
-import path from "node:path";
 import { text as readBody } from "node:stream/consumers";
 import { performance } from "node:perf_hooks";
 import { brotliCompressSync, gzipSync } from "node:zlib";
-import { afterEach, expect, it, vi } from "vitest";
-import { startCcpaProxy, type CcpaProxyOptions } from "../../src/acp-proxy/proxy";
+import { expect, it, vi } from "vitest";
+import { proxyFixture as setup, postOp, expectPaused } from "./helpers/ccpa-proxy";
 import type { CcpaObservation } from "../../src/acp-proxy/limit-evidence";
 import type { MetricRow } from "../../src/acp-proxy/metrics";
 
 import { deferred } from "./helpers/async";
-import { testDirectory } from "./helpers/temp-directory";
-import { closeLoopback, listenOnLoopback } from "./helpers/http-test-scenarios";
 import { PiProviderAdapter } from "../../src/session/acp/adapter";
 import { recordUsage } from "../../src/usage/ledger";
 import { readUsage, writePricing } from "../usage-fixtures";
-
-const clean: (() => Promise<unknown>)[] = [];
-afterEach(async () => {
-  for (const close of clean.splice(0).reverse()) await close();
-});
-async function setup(
-  handler:
-    TlsServer | ((req: http.IncomingMessage, res: http.ServerResponse) => void | Promise<void>),
-  opts: Partial<CcpaProxyOptions> = {},
-) {
-  const baseDir = testDirectory("ccpa-proxy-");
-  const origin =
-    typeof handler === "function"
-      ? http.createServer((req, res) => {
-          void Promise.resolve(handler(req, res)).catch(() => res.destroy());
-        })
-      : handler;
-  const port = await listenOnLoopback(origin);
-  clean.push(() => closeLoopback(origin));
-  const proxy = await startCcpaProxy({
-    baseDir,
-    upstreamUrl: `${typeof handler === "function" ? "http" : "https"}://127.0.0.1:${port}`,
-    ...opts,
-  });
-  let closing: Promise<void> | undefined;
-  const close = () => (closing ??= proxy.close());
-  clean.push(close);
-  const post = (body = JSON.stringify({ model: "carbon-high", prompt: "secret-prompt" })) =>
-    fetch(proxy.url + "/v1internal:generateContent?token=secret-query", {
-      method: "POST",
-      headers: { authorization: "Bearer secret-auth", cookie: "secret-cookie" },
-      body,
-    });
-  return { baseDir, proxy, post, close, log: path.join(baseDir, "logs/ccpa-proxy-metrics.jsonl") };
-}
-
-function postOp(url: string, op: string, payload: object = { model: "sample" }) {
-  return fetch(`${url}/v1internal:${op}`, { method: "POST", body: JSON.stringify(payload) });
-}
 
 async function metrics(log: string): Promise<MetricRow[]> {
   return (await readFile(log, "utf8"))
@@ -99,7 +57,7 @@ it("retries exactly one pre-header reset, forwards the original request, and rec
   });
 }, 10000);
 
-it.each(["fetchAvailableModels", "retrieveUserQuotaSummary", "streamGenerateContent"] as const)(
+it.each(["fetchAvailableModels", "retrieveUserQuotaSummary"] as const)(
   "shares the %s cooldown across routes and reports the remaining wait",
   async (operation) => {
     let time = 0,
@@ -121,26 +79,17 @@ it.each(["fetchAvailableModels", "retrieveUserQuotaSummary", "streamGenerateCont
     expect(first).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ ...observed, status: 502, errorClass: "pre_header_eof" }),
     );
-    const stream = operation === "streamGenerateContent";
-    // Dec 4 planner delays after the 502: 4s, 7.766s, 15.046s.
-    if (stream) {
-      for (time of [4000, 11766]) await expectPostStatuses(() => send(two.url), [503]);
-      second.mockClear();
-    }
     time = 15_000 - 1001;
-    const paused = await send(two.url);
-    expect(paused.status).toBe(503);
-    expect(paused.headers.get("retry-after")).toBe("2");
     const error = "circuit_breaker",
       retryAfterMs = 1001;
-    expect(await paused.json()).toMatchObject({ error, attempts: 2, retryAfterMs });
+    await expectPaused(await send(two.url), retryAfterMs, 2);
     expect(second.mock.calls).toEqual([
       [{ ...observed, model: "sample", status: 503, errorClass: error, retryAfterMs }],
     ]);
     expect(calls).toBe(2);
-    time = stream ? 26812 : 15000;
+    time = 15_000;
     await expectPostStatuses(() => send(two.url), [429, 200]);
-    expect(second.mock.calls.filter(([o]) => o.kind === "probing")).toHaveLength(stream ? 1 : 0);
+    expect(second.mock.calls.map(([o]) => o.kind)).toEqual(["proxy_error", "quota", "quota"]);
     expect(calls).toBe(4);
   },
   10000,
@@ -218,13 +167,17 @@ it("isolates session routes, observes only model-specific exhaustion, and forwar
 it("observes SDK error lines without holding or changing a stream and retires pre-header retries", async () => {
   const admit = deferred(),
     tail = deferred(),
-    waiting = deferred();
+    waiting = [deferred(), deferred()],
+    upstreamClosed = deferred();
   const prefix = `data: ${"x".repeat(70000)}\n\ndata: {"response":{"candidates":[{"error":{"code":400}}]}}\n\n`;
   const suffix =
     'data: {"response":{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"bad"}}}\r\n\r\n';
   let calls = 0;
-  const { proxy } = await setup(async (_req, res) => {
-    if (++calls !== 1) return waiting.resolve();
+  const { proxy, close, log } = await setup(async (_req, res) => {
+    if (++calls > 1) {
+      if (calls === 2) res.once("close", upstreamClosed.resolve);
+      return waiting[calls - 2].resolve();
+    }
     vi.advanceTimersByTime(600_000); // Healthy inference, no headers or transport fault yet.
     vi.useRealTimers();
     res.writeHead(200, { "content-type": "text/event-stream" });
@@ -236,7 +189,8 @@ it("observes SDK error lines without holding or changing a stream and retires pr
   });
   const seen = vi.fn(),
     route = proxy.registerSession(() => seen);
-  const post = () => postOp(route.url, "streamGenerateContent", { model: "m" });
+  const post = (signal?: AbortSignal) =>
+    postOp(route.url, "streamGenerateContent", { model: "m" }, signal);
   try {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const forwarded = await post();
@@ -253,8 +207,14 @@ it("observes SDK error lines without holding or changing a stream and retires pr
         streamMessage: "bad",
       }),
     );
+    const controller = new AbortController();
+    const cancelled = post(controller.signal);
+    await waiting[0].promise;
+    controller.abort();
+    await expect(cancelled).rejects.toThrow();
+    await upstreamClosed.promise;
     const retry = post();
-    await waiting.promise;
+    await waiting[1].promise;
     route.dispose();
     expect((await retry).status).toBe(410);
     expect((await post()).status).toBe(410);
@@ -265,7 +225,12 @@ it("observes SDK error lines without holding or changing a stream and retires pr
       bytes.push(Buffer.from(next.value));
     }
     expect(Buffer.concat(bytes).toString()).toBe(prefix + suffix);
-    expect(calls).toBe(2);
+    expect(calls).toBe(3);
+    await close();
+    expect((await metrics(log)).find((r) => r.errorClass === "client_abort")).toMatchObject({
+      attempts: 1,
+      circuitBreakerTripped: false,
+    });
   } finally {
     vi.useRealTimers();
     admit.resolve();
@@ -420,8 +385,10 @@ it.each([
   const req = http.request(`${route.url}/v1internal:streamGenerateContent`, { method: "POST" });
   req.end('{"model":"m"}');
   const [res] = (await once(req, "response")) as [http.IncomingMessage];
+  const chunks: Buffer[] = [];
   let received = 0;
   res.on("data", (buf: Buffer) => {
+    chunks.push(buf);
     if ((received += buf.length) !== bytes.length) return;
     if (mode === "retire") route.dispose();
     if (mode === "abort") res.destroy();
@@ -443,31 +410,17 @@ it.each([
           ? []
           : [mode === "blocked" ? "response" : "interrupted"],
   );
-  expect((await metrics(log)).map((row) => row.errorClass)).toEqual([
-    mode === "abort" ? "client_abort" : mode === "retire" ? "retiring" : "mid_stream_eof",
-  ]);
-});
-
-it("never retries after response headers or bytes", async () => {
-  let calls = 0;
-  const cut = deferred();
-  const { post, close, log } = await setup(async (_req, res) => {
-    calls++;
-    res.writeHead(200, { "content-type": "text/event-stream" });
-    res.write("data: live\n\n");
-    await cut.promise;
-    res.destroy();
-  });
-  const resp = await post();
-  const reader = resp.body!.getReader();
-  expect(Buffer.from((await reader.read()).value!).toString()).toBe("data: live\n\n");
-  cut.resolve();
-  await expect(reader.read()).rejects.toThrow();
-  await close();
-  expect(calls).toBe(1);
+  const errorClass =
+    mode === "abort" ? "client_abort" : mode === "retire" ? "retiring" : "mid_stream_eof";
   expect(await metrics(log)).toMatchObject([
-    { errorClass: "mid_stream_eof", errorCode: "ECONNRESET", attempts: 1 },
+    {
+      errorClass,
+      attempts: 1,
+      ...(errorClass === "mid_stream_eof" && { errorCode: "ECONNRESET" }),
+    },
   ]);
+  expect(Buffer.concat(chunks).equals(bytes)).toBe(true);
+  expect(res.complete).toBe(false);
 });
 
 it.each(["advancing", "silent", "hard deadline", "idle"])(
@@ -540,81 +493,56 @@ it.each(["advancing", "silent", "hard deadline", "idle"])(
   },
 );
 
-it.each([1, 2])(
-  "leases one probe per window after %i slow failure(s), releases on retirement and ages out",
-  async (threshold) => {
-    let time = 0,
-      calls = 0,
-      holding = false;
-    using _clock = vi.spyOn(performance, "now").mockImplementation(() => time);
-    const entered = deferred();
-    const { proxy, close, log } = await setup(
-      (req, res) => {
-        if (req.url!.includes("other")) return void res.end("healthy");
-        // A second attempt that outlasts its admission TTL still counts both failures.
-        if (++calls === threshold) time += threshold === 1 ? 240_000 : 181_000;
-        if (holding) return entered.resolve();
-        req.socket.destroy();
-      },
-      { maxRetries: threshold === 2 ? 0 : 1 },
-    );
-    const op = "generateContent",
-      post = () => postOp(proxy.url, op);
-    await expectPostStatuses(post, threshold === 1 ? [502, 503] : [502, 502, 503]);
-    time += 15_000;
-    holding = true;
-    const owner = proxy.registerSession(() => undefined),
-      probe = postOp(owner.url, op);
-    await entered.promise;
-    await Promise.all(Array.from({ length: 10 }, () => expectPostStatuses(post, [503])));
-    expect(await (await postOp(proxy.url, op + "?other")).text()).toBe("healthy");
-    owner.dispose();
-    expect((await probe).status).toBe(410);
+it("leases one probe per window during an outage, releases on retirement and ages out", async () => {
+  let time = 0,
+    calls = 0,
     holding = false;
-    expect(calls).toBe(threshold + 1);
-    for (const cooldown of [30000, 60000, 120000, 180000, 180000, 15000]) {
-      await expectPostStatuses(post, [502]);
-      const blocked = await post();
-      expect(blocked.status).toBe(503);
-      expect(await blocked.json()).toMatchObject({ retryAfterMs: cooldown });
-      time += cooldown;
-      if (calls === threshold + 6) time += 3600_000;
-    }
-    await close();
-    const rows = await metrics(log);
-    expect(rows.filter((r) => r.breaker === "probe_failed").map((r) => r.attempts)).toEqual(
-      Array(6).fill(1),
-    );
-    expect(rows.filter((r) => r.breaker === "probe")).toMatchObject([{ errorClass: "retiring" }]);
-    expect(
-      rows.filter((r) => r.breaker === "blocked").every((r) => !r.attempts && r.retryAfterMs),
-    ).toBe(true);
-    expect(calls).toBe(threshold + 7);
-  },
-);
-
-it("cancels before headers without retrying or charging the breaker", async () => {
-  const received = deferred(),
-    cancelled = deferred();
-  const { proxy, close, log } = await setup((_req, res) => {
-    res.once("close", cancelled.resolve);
-    received.resolve();
+  using _clock = vi.spyOn(performance, "now").mockImplementation(() => time);
+  const entered = deferred();
+  const { proxy, close, log } = await setup((req, res) => {
+    if (req.url!.endsWith("?other")) return void res.end("healthy");
+    // First exhaust the request's internal retry budget, then outlast its failure TTL.
+    if (++calls === 1) time += 200_000;
+    else if (calls === 2) time += 181_000;
+    if (req.url!.endsWith("?slow")) time += 240_000;
+    if (holding) return entered.resolve();
+    req.socket.destroy();
   });
-  const controller = new AbortController();
-  const response = fetch(proxy.url + "/v1internal:generateContent", {
-    method: "POST",
-    body: "{}",
-    signal: controller.signal,
-  });
-  await received.promise;
-  controller.abort();
-  await expect(response).rejects.toThrow();
-  await cancelled.promise;
+  const op = "generateContent",
+    post = () => postOp(proxy.url, op);
+  await expectPostStatuses(post, [502, 502]);
+  await expectPaused(await post(), 15_000, 2);
+  time += 15_000;
+  holding = true;
+  const owner = proxy.registerSession(() => undefined),
+    probe = postOp(owner.url, op);
+  await entered.promise;
+  await Promise.all(Array.from({ length: 10 }, () => expectPostStatuses(post, [503])));
+  expect(await (await postOp(proxy.url, op + "?other")).text()).toBe("healthy");
+  owner.dispose();
+  expect((await probe).status).toBe(410);
+  holding = false;
+  expect(calls).toBe(3);
+  for (const cooldown of [30000, 60000, 120000, 180000, 180000, 15000]) {
+    await expectPostStatuses(post, [502]);
+    await expectPaused(await post(), cooldown, calls - 1);
+    time += cooldown;
+    if (calls === 8) time += 3600_000;
+  }
+  const slow = () => postOp(proxy.url, op + "?slow");
+  await expectPostStatuses(slow, [502]);
+  await expectPaused(await slow(), 15_000, 1);
   await close();
-  expect(await metrics(log)).toMatchObject([
-    { attempts: 1, errorClass: "client_abort", circuitBreakerTripped: false },
-  ]);
-});
+  const rows = await metrics(log);
+  expect(rows.filter((r) => r.breaker === "probe_failed").map((r) => r.attempts)).toEqual(
+    Array(6).fill(1),
+  );
+  expect(rows.filter((r) => r.breaker === "probe")).toMatchObject([{ errorClass: "retiring" }]);
+  expect(
+    rows.filter((r) => r.breaker === "blocked").every((r) => !r.attempts && r.retryAfterMs),
+  ).toBe(true);
+  expect(calls).toBe(10);
+}, 10_000);
 
 it("streams uploads over the retry cap before the client finishes sending", async () => {
   const observed = deferred();

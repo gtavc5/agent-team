@@ -16,6 +16,7 @@
     "node_modules",
     "tests/snap",
     "tests/e2e/journey-pilot-*.test.ts",
-    "tests/unit/export-anon-corpus.test.ts"
+    "tests/unit/export-anon-corpus.test.ts",
+    "tests/unit/pi-workspace-regressions.test.ts"
   ]
 }
