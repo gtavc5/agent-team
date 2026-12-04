@@ -15,6 +15,7 @@ import type { SessionConfig, SessionState, StreamEvent } from "../../src/session
 import { piFrame, piReply } from "../snap/pi-wire";
 import { piHarness, privateAcpRoute, type PiHarnessOverrides } from "./helpers/pi-session-harness";
 import { writeSession } from "./helpers/pi-wire-harness";
+import { workspaceCallbacks } from "./helpers/workspace-fixture";
 
 import {
   piSessionTestFiles,
@@ -75,9 +76,7 @@ function workspaceWithPi(h: SessionHarness, callbacks: Partial<WorkspaceCallback
     restoreSession: (_id, state) => PiSession.fromState(state),
   });
   const ws = new Workspace("ws", "test", "project", "local", h.dir, registry, {
-    onNewMessage: () => {},
-    onStreamEvent: () => {},
-    onMessageDone: () => {},
+    ...workspaceCallbacks,
     ...callbacks,
   });
   const agent = ws.addAgent("Pi", "mock/test", "", "", { backend: "pi" });
@@ -650,7 +649,13 @@ describe("PiSession dispatch and stream state", () => {
     expect(adapter.explain(error + ": authentication required")).toMatch(
       /^Antigravity ACP authentication failed/,
     );
-    expect(adapter.explain(error + ": 429")).toBe(error + ": 429");
+    for (const raw of [
+      error + ": 429 quota exceeded",
+      error + ": certificate verification failed",
+      error + ": HTTP 403",
+      "HTTP 503 Service Unavailable",
+    ])
+      expect(adapter.diagnose(raw)).toEqual({ raw, content: raw });
     expect(adapter.explain("retrieveUserQuotaSummary failed")).toBe(
       "retrieveUserQuotaSummary failed",
     );
@@ -679,7 +684,7 @@ describe("PiSession dispatch and stream state", () => {
     }
     const stale = observe("fetchAvailableModels");
     stale(paused);
-    adapter.begin("antigravity-acp", "m");
+    adapter.retry();
     stale(paused);
     expect(adapter.explain(error)).toBe(error);
   });

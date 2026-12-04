@@ -51,9 +51,9 @@ for (const backend of ["codex", "pi"] as Backend[]) {
         const result = await replay(backend, rec, fixture);
         if (backend === "pi") expect(fixture.verify).toBeTypeOf("function");
         fixture.verify?.(result);
-        await expect(transcript(result.messages, backend)).toMatchFileSnapshot(
-          path.join(SNAP_DIR, backend, `${name}.snap.md`),
-        );
+        await expect(
+          transcript(result.messages, backend, rec.header.model === "pi-e2e/scenario"),
+        ).toMatchFileSnapshot(path.join(SNAP_DIR, backend, `${name}.snap.md`));
       });
     });
   });

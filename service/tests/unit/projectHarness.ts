@@ -11,6 +11,7 @@ import { HostRegistry } from "../../src/session/host";
 import { HistoryService } from "../../src/workspace/history-service";
 import { closeHistory, historyFile, historyIndexFile, historyOf } from "../../src/workspace/state";
 import { FakeHost, FakeSession } from "./fakes";
+import { workspaceCallbacks } from "./helpers/workspace-fixture";
 
 const managers: ProjectManager[] = [];
 const closers: Array<() => Promise<void> | void> = [];
@@ -55,9 +56,7 @@ export function setupProjects(onSaveNow?: WorkspaceCallbacks["onSaveNow"]) {
   };
   const saved: string[] = [];
   const cb: WorkspaceCallbacks = {
-    onNewMessage: () => {},
-    onStreamEvent: () => {},
-    onMessageDone: () => {},
+    ...workspaceCallbacks,
     onLeadTerminal: (w, agentId, reply, interrupted) =>
       manager.recovery.terminal(w, agentId, reply, interrupted),
     onLeadStop: (w, agentId) => manager.recovery.stop(w, agentId),

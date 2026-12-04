@@ -8,7 +8,7 @@ import { MCP_TEXT_LIMIT } from "../../src/session/types";
 import { Workspace } from "../../src/workspace/workspace";
 import { historyOf, saveIndex, saveWorkspace, loadAll } from "../../src/workspace/state";
 import { FakeHost, FakeSession } from "./fakes";
-import { HostRegistry } from "../../src/session/host";
+import { createWorkspace } from "./helpers/workspace-fixture";
 import { setupProjects as setup, tick, useRecoveryClock, withTask } from "./projectHarness";
 import {
   setupTaskWorkerProject,
@@ -437,15 +437,8 @@ describe("ProjectManager", () => {
 
 describe("project messages that must not be lost or looped", () => {
   it("wait out a rate-limit pause instead of replacing the prompt to retry", async () => {
-    const registry = new HostRegistry();
     const fake = new FakeHost();
-    registry.register(fake);
-    const ws = new Workspace("ws-x", "w", "p", "local", "/tmp", registry, {
-      onNewMessage: () => {},
-      onStreamEvent: () => {},
-      onMessageDone: () => {},
-    });
-    const agent = ws.addAgent("A", "gpt-6-astra[1m]", "a", "c", { backend: "codex" });
+    const { ws, agent } = createWorkspace(fake, {}, "gpt-6-astra[1m]");
     const s = fake.lastSession!;
     await ws.sendMessage("P1");
     failSessionTurn(s, "Usage limit reached (five-hour).");

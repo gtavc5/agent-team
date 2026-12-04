@@ -161,7 +161,6 @@ export interface Header {
 export type Entry = { t: number } & (
   | { step: Step & { i: number } }
   | { frame: unknown }
-  | { artifacts: Record<string, unknown[]> }
   | {
       panel:
         | { kind: "status"; result: unknown }

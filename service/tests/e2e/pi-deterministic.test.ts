@@ -12,6 +12,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { WebSocket } from "ws";
 import { expect, it, onTestFinished, vi } from "vitest";
+import { prepareScenarioWidgets } from "../../../scripts/fixtures/pi-scenario-widgets";
 import { trackAcceptanceProcesses } from "../../../scripts/capture-child";
 import {
   TRACE_MAX_BYTES,
@@ -66,6 +67,11 @@ const modelId = ${JSON.stringify(model)};
 const note = ${JSON.stringify(note)};
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const call = (name, args) => ({ name, args });
+const holdParent = async (signal) => {
+  fs.writeFileSync(path.join(gates, "parent-started"), "");
+  const deadline = Date.now() + 45000;
+  while (!signal?.aborted && !fs.existsSync(path.join(gates, "parent-release")) && Date.now() < deadline) await pause(30);
+};
 export default function (pi) {
   pi.registerTool({name:"hold_fixture",label:"Hold",description:"Wait for the offline test gate",parameters:{type:"object",properties:{gate:{type:"string"}},required:["gate"]},async execute(_id,{gate},signal){
     if(!["foregrounda","reconcilea"].includes(gate)) throw Error("Unexpected fixture gate");
@@ -117,9 +123,7 @@ export default function (pi) {
             reply = fs.existsSync(path.join(gates, gate)) ? marker : "gate-not-released";
           }
         } else if (prompt === "pi-e2e-hold-parent") {
-          fs.writeFileSync(path.join(gates, "parent-started"), "");
-          const deadline = Date.now() + 45000;
-          while (!options?.signal?.aborted && !fs.existsSync(path.join(gates, "parent-release")) && Date.now() < deadline) await pause(30);
+          await holdParent(options?.signal);
           reply = "pi-e2e-parent-released";
         } else if (messages.some((m) => text(m).includes("background-notice-survived")) && !fs.existsSync(path.join(gates,"notice-received"))) {
           fs.writeFileSync(path.join(gates,"notice-received"), "");
@@ -155,6 +159,7 @@ export default function (pi) {
               { async:true, tasks:[task("a", pair[0]), task("b", pair[1])] };
             step = call("subagent", args);
           }
+          else if (mode === "journey") await holdParent(options?.signal);
           reply = "pi-e2e-launch-returned:" + mode;
         }
         const content = step ? [{type:"toolCall", id:crypto.randomUUID(), name:step.name, arguments:step.args}] : [{type:"text", text:reply}];
@@ -434,11 +439,16 @@ async function runDeterministicPiScenario() {
   let muteJobsChanged = false;
   let disconnect: (() => void) | undefined;
   const captureDir = process.env.PI_CAPTURE_SCENARIO;
+  const captureKind = captureDir && process.env.PI_CAPTURE_KIND;
   const capturePanel = (entry: object) => {
     if (captureDir)
-      fs.appendFileSync(path.join(captureDir, "panel.ndjson"), JSON.stringify(entry) + "\n", {
-        mode: 0o600,
-      });
+      fs.appendFileSync(
+        path.join(captureDir, "panel.ndjson"),
+        JSON.stringify({ at: Date.now(), ...entry }) + "\n",
+        {
+          mode: 0o600,
+        },
+      );
   };
   const collectFailure = async (run: () => unknown) => {
     try {
@@ -967,16 +977,21 @@ async function runDeterministicPiScenario() {
 
     async function checkDetachedChildren() {
       const leadSession = session(lead);
-      for (const mode of ["reconcile", "rpcstop", "busy"]) {
+      const modes =
+        captureKind === "widgets" ? ["busy", "widgetwake"] : ["reconcile", "rpcstop", "journey"];
+      for (const mode of modes) {
         const beforeLaunch = request.mock.calls.length;
         const offset = frames.length;
         prompt(lead, `pi-e2e-launch:${mode}`);
         const [a, b] = await siblings(offset);
         expect(a.taskId).not.toBe(b.taskId);
-        await done(lead, `pi-e2e-launch-returned:${mode}`);
-        await seen("agent_state", (f) => f.workspaceId === lead && f.state === "waiting", offset);
+        if (mode !== "journey") {
+          await done(lead, `pi-e2e-launch-returned:${mode}`);
+          await seen("agent_state", (f) => f.workspaceId === lead && f.state === "waiting", offset);
+        }
         expect(leadSession.backgroundTaskList).toHaveLength(2);
         await waitForFiles([`seen-${mode}a`, `seen-${mode}b`], 15000);
+        const widgets = await prepareScenarioWidgets(captureKind, leadSession, a.taskId, mode);
         const calls = request.mock.calls.length;
         if (mode === "reconcile") {
           await childToolSummary(a.taskId, offset);
@@ -1024,8 +1039,18 @@ async function runDeterministicPiScenario() {
             expect.objectContaining({ id: b.taskId }),
           ]);
           openGate(`${mode}b`);
+        } else if (mode === "widgetwake") {
+          openGate(`${mode}a`, `${mode}b`);
         } else {
-          prompt(lead, "pi-e2e-hold-parent");
+          if (captureKind === "scenario") {
+            const [statusCall] = requestsSince(beforeLaunch, "status");
+            const [key] = request.mock.calls[statusCall];
+            const panel = request.mock.contexts[statusCall] as PanelBridge;
+            const status = { kind: "subagents", method: "status" } as const;
+            for (const _ of [0, 1])
+              capturePanel({ kind: "status", result: await panel.request(key, status) });
+          }
+          if (mode === "busy") prompt(lead, "pi-e2e-hold-parent");
           await waitForFiles(["parent-started"]);
           const jobsBeforeRelease = jobsChanged;
           const callsBeforeRelease = request.mock.calls.length;
@@ -1035,9 +1060,18 @@ async function runDeterministicPiScenario() {
           expect(jobsChanged).toBeGreaterThan(jobsBeforeRelease);
           await statusSince(callsBeforeRelease);
           expect(leadSession.runState).toBe("working");
+          await widgets?.complete();
           openGate("parent-release");
-          await done(lead, "pi-e2e-parent-released");
+          await done(
+            lead,
+            mode === "journey" ? "pi-e2e-launch-returned:journey" : "pi-e2e-parent-released",
+          );
+          if (mode === "journey") {
+            prompt(lead, "pi-e2e-continue");
+            await done(lead, "pi-e2e-ready");
+          }
         }
+        await widgets?.settled();
         const finalA = await child("subagent_done", offset, a.taskId);
         const finalB = await child("subagent_done", offset, b.taskId);
         expect(finalA.status).toBe(mode === "rpcstop" ? "stopped" : "completed");
@@ -1071,10 +1105,13 @@ async function runDeterministicPiScenario() {
         internal.projects.toolsFor(workspace(id)).tools.find((t) => t.name === name)!.handler;
       // A Lead follow-up still enters the busy Pi worker at its boundary, without a manual click.
       const turns = session(worker).usage.turns;
-      prompt(worker, "pi-e2e-child:workerfinish:ready");
-      await waitForFiles(["seen-workerfinish"], 8000);
-      await tool(lead, "message_session")({ session_id: worker, message: "pi-e2e-finish" });
-      openGate("workerfinish");
+      if (captureKind === "scenario") prompt(worker, "pi-e2e-finish");
+      else {
+        prompt(worker, "pi-e2e-child:workerfinish:ready");
+        await waitForFiles(["seen-workerfinish"], 8000);
+        await tool(lead, "message_session")({ session_id: worker, message: "pi-e2e-finish" });
+        openGate("workerfinish");
+      }
       await done(worker, "pi-e2e-worker-finished");
       expect(session(worker).usage.turns).toBe(turns + 1);
       await done(lead, "pi-e2e-lead-acknowledged");

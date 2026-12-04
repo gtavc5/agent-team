@@ -396,6 +396,11 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
     const hasContent = items.length > 0 || past.length > 0;
     // A project of archived sessions only (its lead archived too) has no live one.
     const git = (g.workspaces[0] ?? g.archived[0])?.git;
+    const branch = git?.branch && !DEFAULT_BRANCH.test(git.branch) && (
+      <span className="ws-group-branch" title={gitTitle(git)}>
+        {git.branch}
+      </span>
+    );
     const isRenaming = Boolean(g.project && renaming === g.project.id);
     const canAdd = !g.project || Boolean(g.project.root && g.project.status !== "sealed");
     const canArchiveProject =
@@ -439,39 +444,40 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
             </button>
           )}
           {isRenaming ? (
-            <NameInput
-              name={g.label}
-              label="Project name"
-              className="ws-group-rename"
-              onDone={(name) => {
-                setRenaming(null);
-                if (name) p.onRenameProject?.(g.project!.id, name);
-              }}
-            />
+            <>
+              <NameInput
+                name={g.label}
+                label="Project name"
+                className="ws-group-rename"
+                onDone={(name) => {
+                  setRenaming(null);
+                  if (name) p.onRenameProject?.(g.project!.id, name);
+                }}
+              />
+              {branch}
+            </>
           ) : (
-            <span
-              className="ws-group-label"
-              {...(g.project &&
-                g.project.status !== "sealed" &&
-                p.onRenameProject && {
-                  title: "Double-click to rename",
-                  onDoubleClick: (e: React.MouseEvent) => {
-                    e.stopPropagation();
-                    setRenaming(g.project!.id);
-                  },
-                })}
-            >
-              {g.label}
-            </span>
-          )}
-          {g.project?.status === "sealed" && (
-            <span className="ws-group-sealed" title={g.project.sealedReason ?? undefined}>
-              Sealed
-            </span>
-          )}
-          {git?.branch && !DEFAULT_BRANCH.test(git.branch) && (
-            <span className="ws-group-branch" title={gitTitle(git)}>
-              {git.branch}
+            <span className="ws-group-title">
+              <span
+                className="ws-group-label"
+                {...(g.project &&
+                  g.project.status !== "sealed" &&
+                  p.onRenameProject && {
+                    title: "Double-click to rename",
+                    onDoubleClick: (e: React.MouseEvent) => {
+                      e.stopPropagation();
+                      setRenaming(g.project!.id);
+                    },
+                  })}
+              >
+                {g.label}
+              </span>
+              {g.project?.status === "sealed" && (
+                <span className="ws-group-sealed" title={g.project.sealedReason ?? undefined}>
+                  Sealed
+                </span>
+              )}
+              {branch}
             </span>
           )}
           {!isRenaming && (

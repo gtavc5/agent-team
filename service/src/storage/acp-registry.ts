@@ -1,0 +1,38 @@
+import { InvalidRegularFile, readBounded } from "./regular";
+
+const UUID = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
+
+export function readAcpBindings(path: string) {
+  let registry: unknown;
+  try {
+    registry = JSON.parse(
+      readBounded(path, 2 * 1024 * 1024, "Oversized registry").bytes.toString(),
+    );
+  } catch (error) {
+    if (error instanceof SyntaxError || error instanceof InvalidRegularFile)
+      return { status: "invalid-registry" } as const;
+    return {
+      status: (error as NodeJS.ErrnoException)?.code === "ENOENT" ? "missing" : "unavailable",
+    } as const;
+  }
+  if (!Array.isArray(registry)) return { status: "invalid-registry" } as const;
+  const bindings = new Map<string, string>();
+  const acpOwners = new Map<string, string>();
+  // An empty value marks a conflict, including if a later row repeats one owner.
+  const bind = (map: Map<string, string>, key: string, value: string) => {
+    const previous = map.get(key);
+    map.set(key, previous === undefined || previous === value ? value : "");
+  };
+  for (const entry of registry) {
+    if (!entry || typeof entry !== "object") continue;
+    const { piSessionId, acpSessionId } = entry as Record<string, unknown>;
+    if (typeof piSessionId !== "string" || !UUID.test(piSessionId)) continue;
+    if (typeof acpSessionId !== "string" || !UUID.test(acpSessionId)) continue;
+    bind(bindings, piSessionId, acpSessionId);
+    bind(acpOwners, acpSessionId.toLowerCase(), piSessionId);
+  }
+
+  for (const [pi, acp] of bindings)
+    if (!acp || acpOwners.get(acp.toLowerCase()) !== pi) bindings.delete(pi);
+  return { status: "ok", bindings } as const;
+}

@@ -13,8 +13,8 @@ export default fixture({
       runState: "waiting",
       terminalCount: 1,
       backgroundTasks: [
-        { id: "pi:id-2/id-5", cancellable: true },
-        { id: "pi:id-2/id-7", cancellable: true },
+        { id: "pi:run-1/task-1", cancellable: true },
+        { id: "pi:run-1/task-2", cancellable: true },
       ],
     });
     expect(r.pi!.checkpoints.notified).toMatchObject({
@@ -27,8 +27,8 @@ export default fixture({
         .filter((e) => e.kind === "subagent_done")
         .map((e) => [e.subagent?.taskId, e.subagent?.status]),
     ).toEqual([
-      ["pi:id-2/id-5", "completed"],
-      ["pi:id-2/id-7", "completed"],
+      ["pi:run-1/task-1", "completed"],
+      ["pi:run-1/task-2", "completed"],
     ]);
     expect(r.messages.at(-1)?.events).toMatchObject([
       { kind: "notice", level: "wakeup", contentOffset: 0 },

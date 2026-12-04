@@ -4,7 +4,6 @@ import { expect, it } from "vitest";
 import { PiRpcClient } from "../../src/session/pi-rpc";
 import type { PiFrame } from "./fixture";
 
-const recording = new URL("./pi/messages/subagents-widgets.jsonl", import.meta.url);
 const payload = (frame: PiFrame, prefix: string): unknown => {
   const lines = frame.widgetLines as string[];
   expect(lines).toHaveLength(1);
@@ -12,7 +11,8 @@ const payload = (frame: PiFrame, prefix: string): unknown => {
   return JSON.parse(lines[0].slice(prefix.length)) as unknown;
 };
 
-it("replays native subagent RPC widgets, busy completion and the subsequent wake", async () => {
+it.each(["", "-v2"])("replays busy widgets and native wake (%s)", async (version) => {
+  const recording = new URL(`./pi/messages/subagents-widgets${version}.jsonl`, import.meta.url);
   const [metadata, ...rows] = readFileSync(recording, "utf8")
     .trim()
     .split("\n")
@@ -132,7 +132,7 @@ it("replays native subagent RPC widgets, busy completion and the subsequent wake
         details: {
           runs: [
             {
-              runId: "fixture-run",
+              runId: version ? "fixture-wake-run" : "fixture-run",
               status: "completed",
               childRuns: ["child-1", "child-2"].map((workflowKey) => ({
                 workflowKey,

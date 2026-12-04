@@ -1462,16 +1462,16 @@ export class Workspace {
     const current = Boolean(agent.session.getState().config.fast);
     const want = arg === "" ? !current : arg.toLowerCase();
     if (want !== true && want !== false && want !== "on" && want !== "off") {
-      return `Usage: \`/fast [on|off]\` — fast mode for **${name}** is currently **${current ? "on" : "off"}**.`;
+      return `Usage: \`/fast [on|off]\` — fast mode in this session for **${name}** is currently **${current ? "on" : "off"}**.`;
     }
     const on = want === true || want === "on";
     if (on === current) {
-      return `Fast mode for **${name}** is already **${on ? "on" : "off"}**.`;
+      return `Fast mode in this session for **${name}** is already **${on ? "on" : "off"}**.`;
     }
     agent.session.setFastMode(on);
     this.cb?.onAgentUpdated?.(this.id, this.agentInfo(agent));
     const cost = on ? " Faster responses at higher usage." : "";
-    return `Fast mode for **${name}** turned **${on ? "on" : "off"}**.${cost} ${this.appliesWhen(agent)}`;
+    return `Fast mode in this session for **${name}** turned **${on ? "on" : "off"}**.${cost} ${this.appliesWhen(agent)}`;
   }
 
   private canSwitchBackend(agent: AgentEntry, state: SessionState): boolean {
@@ -2388,7 +2388,7 @@ function isLegacyLocalCommandReply(input: Message | undefined, reply: Message): 
       reply.content,
     );
   if (hasArgs("/fast"))
-    return /^(?:Fast mode for|Usage: `\/fast|\*\*.*\*\* .*does not support fast mode)/.test(
+    return /^(?:Fast mode (?:in this session )?for |Usage: `\/fast|\*\*.*\*\* .*does not support fast mode)/.test(
       reply.content,
     );
   if (prompt === "/usage" || prompt === "/cost")

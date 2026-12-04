@@ -17,14 +17,18 @@ const record = (value: unknown) =>
     ? (value as Record<string, unknown>)
     : undefined;
 
-export function ccpaRequest(body: Buffer): { model: string; monitor: boolean } | undefined {
+export function ccpaRequest(
+  body: Buffer,
+  activeModel?: string,
+): { model: string; monitor: boolean } | undefined {
   if (body.length > 1024 * 1024) {
     // The native CCPA client writes project and model before request, even for a large trajectory.
     const model =
       /^\s*\{\s*"project"\s*:\s*"(?:[^"\\]|\\.)*"\s*,\s*"model"\s*:\s*"([\w.-]{1,96})"\s*,\s*"request"\s*:/.exec(
         body.toString("utf8", 0, 1024),
       )?.[1];
-    if (model && modelId.test(model)) return { model, monitor: model === sonar };
+    if (model && modelId.test(model))
+      return { model, monitor: model === sonar && model !== activeModel };
     return;
   }
   if (!body.length) return;
@@ -37,6 +41,7 @@ export function ccpaRequest(body: Buffer): { model: string; monitor: boolean } |
     // These exact native monitor IDs are not conversation models. Refuse tool-bearing requests
     // as well: child conversations may share the parent's route and use a different model.
     const monitor =
+      model !== activeModel &&
       (model === flashLite || model === sonar) &&
       !!request &&
       (!Array.isArray(tools) || !tools.length);

@@ -6,6 +6,8 @@ import type { StreamEvent } from "../../src/session/types";
 import { testDirectory } from "./helpers/temp-directory";
 
 const dir = () => testDirectory("pi-card-test-");
+const writeStatus = (dir: string, value: object) =>
+  fs.writeFileSync(path.join(dir, "status.json"), JSON.stringify(value));
 const progress = {
   kind: "step",
   id: "step:0",
@@ -16,11 +18,10 @@ const progress = {
   progressText: "Checking",
   activity: { currentTool: "read" },
 };
-const snapshot = {
-  asyncSnapshot: {
-    runs: [{ id: "run", kind: "parallel", children: [progress, { ...progress, id: "step:1" }] }],
-  },
-};
+const statusReply = (children: object[], kind = "parallel") => ({
+  asyncSnapshot: { runs: [{ id: "run", kind, children }] },
+});
+const snapshot = statusReply([progress, { ...progress, id: "step:1" }]);
 const redacted = "[prompt redacted]";
 const jsonl = (...entries: object[]) =>
   entries.map((entry) => JSON.stringify(entry) + "\n").join("");
@@ -30,6 +31,16 @@ const assistant = (...content: object[]) => ({
 });
 const answer = (text: string) => assistant({ type: "text", text });
 const header = { type: "session", id: "child-session", version: 3 };
+function ownedTranscript(...entries: object[]) {
+  const root = fs.realpathSync(dir());
+  const owner = path.join(root, "parent.jsonl");
+  const folder = path.join(root, "parent");
+  fs.mkdirSync(folder);
+  const sessionFile = path.join(folder, "session.jsonl");
+  fs.writeFileSync(sessionFile, jsonl({ ...header, parentSession: owner }, ...entries));
+  return { root, owner, sessionFile };
+}
+
 const trace = (events: StreamEvent[]) =>
   events.filter((event) => event.subagent?.events).at(-1)?.subagent?.events;
 function harness(
@@ -221,10 +232,9 @@ describe("Pi child cards", () => {
     }
   });
 
-  it("deduplicates live background status, stops only the selected child and delivers retained output", async () => {
+  it("stops only the selected child and delivers retained output", async () => {
     const { cards, request, events } = harness();
     cards.tool("tool", { runId: "run", asyncDir: dir() }, true);
-    await cards.refresh();
     await cards.refresh();
     const progress = events.filter((e) => e.kind === "subagent_progress");
     expect(progress.map((e) => e.subagent?.summary)).toEqual(["Checking", "Checking"]);
@@ -248,54 +258,44 @@ describe("Pi child cards", () => {
   });
 
   it("waits for resolved workflow context and measured foreground counters", () => {
-    const root = fs.realpathSync(dir()),
-      owner = path.join(root, "parent.jsonl");
-    const folder = path.join(root, "parent"),
-      sessionFile = path.join(folder, "session.jsonl");
-    fs.mkdirSync(folder);
-    fs.writeFileSync(
-      sessionFile,
-      jsonl(
-        { ...header, parentSession: owner },
-        assistant({ type: "thinking", thinking: "Fresh thought" }),
-      ),
+    const { owner, sessionFile } = ownedTranscript(
+      assistant({ type: "thinking", thinking: "Fresh thought" }),
     );
     const { cards, events } = harness([], owner);
     cards.start("tool", { tasks: [{ agent: "tester", task: "inspect" }] });
-    const update = (context: string, measured = {}) =>
-      cards.tool(
-        "tool",
-        {
-          context,
-          workflowChildren: {
-            children: [
-              {
-                childId: "task-1",
-                sessionFile,
-                activity: { tokens: 0, toolCount: 1, ...measured },
-              },
-            ],
-          },
-        },
-        false,
-      );
+    const child = {
+      childId: "task-1",
+      sessionFile,
+      activity: { tokens: 0, toolCount: 1, turnCount: 1 },
+    };
+    const update = (context: string) =>
+      cards.tool("tool", { context, workflowChildren: { children: [child] } }, false);
     update("mixed");
     expect(trace(events)).toBeUndefined();
     expect(events.at(-1)?.subagent?.usage).toEqual({ toolUses: 1, durationMs: 0 });
     update("fresh");
     expect(trace(events)).toMatchObject([{ kind: "thinking", content: "Fresh thought" }]);
-    update("fresh", { turnCount: 1 }); // A turn alone does not prove zero usage.
-    expect(events.at(-1)?.subagent?.usage?.totalTokens).toBeUndefined();
-    update("fresh", { turnCount: 1, inputTokens: 0, outputTokens: 0 });
+    const activity = { ...child.activity, inputTokens: 0, outputTokens: 0 };
+    cards.tool(
+      "tool",
+      { context: "fresh", workflowChildren: { children: [{ ...child, activity }] } },
+      false,
+    );
     expect(events.at(-1)?.subagent?.usage?.totalTokens).toBe(0);
   });
 
-  it("ignores foreground progress and usage initialized to zero before any assistant usage", () => {
+  it("reports only measured foreground usage and retains its high-water mark", () => {
     const { cards, events } = harness();
-    cards.tool("tool", { progress: [{ index: 0, toolCount: 1, tokens: 0 }] }, false);
-    expect(events.at(-1)?.subagent?.usage).toEqual({ toolUses: 1, durationMs: 0 });
+    const update = (progress: object) => {
+      cards.tool("tool", { progress: [{ index: 0, toolCount: 1, ...progress }] }, false);
+      return events.at(-1)?.subagent?.usage;
+    };
+    expect(update({ tokens: 0, turnCount: 1 })).toEqual({ toolUses: 1, durationMs: 0 });
+    expect(update({ tokens: 0, inputTokens: 0, outputTokens: 0 })?.totalTokens).toBe(0);
+    expect(update({ usage: { input: 8, output: 4 } })?.totalTokens).toBe(12);
+    expect(update({ tokens: 4 })?.totalTokens).toBe(12);
     cards.tool(
-      "tool",
+      "failed",
       {
         results: [
           {
@@ -308,19 +308,11 @@ describe("Pi child cards", () => {
       },
       true,
     );
-    expect(events.at(-1)?.subagent?.usage?.totalTokens).toBeUndefined();
+    expect(events.at(-1)?.subagent?.usage).toEqual({ toolUses: 1, durationMs: 0 });
   });
 
   it("keeps a fork preview-only when later observations omit the launch context", () => {
-    const root = fs.realpathSync(dir());
-    const owner = path.join(root, "parent.jsonl");
-    const folder = path.join(root, "parent");
-    fs.mkdirSync(folder);
-    const sessionFile = path.join(folder, "session.jsonl");
-    fs.writeFileSync(
-      sessionFile,
-      jsonl({ ...header, parentSession: owner }, answer("Copied history")),
-    );
+    const { owner, sessionFile } = ownedTranscript(answer("Copied history"));
     const { cards, events } = harness([], owner);
     cards.start("tool", { context: "fork", agent: "tester" });
     cards.tool(
@@ -334,20 +326,12 @@ describe("Pi child cards", () => {
   });
 
   it("joins only an owned workflow child's live telemetry, including during cold recovery", async () => {
-    const root = fs.realpathSync(dir());
-    const owner = path.join(root, "parent.jsonl");
+    const { root, owner, sessionFile } = ownedTranscript(
+      assistant({ type: "thinking", thinking: "Native history" }),
+    );
     const asyncDir = path.join(root, "run"),
       childDir = path.join(root, "worker");
-    const folder = path.join(root, "parent"),
-      sessionFile = path.join(folder, "session.jsonl");
-    for (const d of [asyncDir, childDir, folder]) fs.mkdirSync(d);
-    fs.writeFileSync(
-      sessionFile,
-      jsonl(
-        { ...header, parentSession: owner },
-        assistant({ type: "thinking", thinking: "Native history" }),
-      ),
-    );
+    for (const d of [asyncDir, childDir]) fs.mkdirSync(d);
     const step = {
       workflowKey: "step:0",
       label: "Parent label",
@@ -355,9 +339,7 @@ describe("Pi child cards", () => {
       runId: "worker",
       status: "running",
     };
-    const write = (dir: string, value: object) =>
-      fs.writeFileSync(path.join(dir, "status.json"), JSON.stringify(value));
-    write(asyncDir, { mode: "workflow", runId: "run", sessionId: owner, steps: [step] });
+    writeStatus(asyncDir, { mode: "workflow", runId: "run", sessionId: owner, steps: [step] });
     const child = {
       mode: "single",
       runId: "worker",
@@ -381,29 +363,21 @@ describe("Pi child cards", () => {
     };
     const target = { asyncDir, runId: "run", taskId: "pi:run/step%3A0" };
     const { cards, events, request } = harness([target], owner);
-    request.mockResolvedValue({
-      asyncSnapshot: {
-        runs: [
-          {
-            id: "run",
-            kind: "workflow",
-            children: [{ ...progress, activity: { currentTool: "read", toolCount: 2 } }],
-          },
-        ],
-      },
-    });
+    request.mockResolvedValue(
+      statusReply([{ ...progress, activity: { currentTool: "read", toolCount: 2 } }], "workflow"),
+    );
     for (const wrong of [
       { sessionId: "other" },
       { parentWorkflowRunId: "other" },
       { mode: "parallel" },
     ]) {
-      write(childDir, { ...child, ...wrong });
+      writeStatus(childDir, { ...child, ...wrong });
       await cards.refresh();
       expect(events.at(-1)?.subagent?.usage?.totalTokens).toBeUndefined();
       expect(events.at(-1)?.subagent?.usage?.toolUses).toBe(2);
       expect(trace(events)).toBeUndefined();
     }
-    write(childDir, child);
+    writeStatus(childDir, child);
     await cards.refresh();
     const info = events.at(-1)?.subagent;
     expect(info).toMatchObject({
@@ -419,7 +393,8 @@ describe("Pi child cards", () => {
     await restored.cards.recover(owner);
     expect(trace(restored.events)).toEqual(trace(events));
     expect(restored.events.at(-1)?.subagent?.usage).toEqual(info?.usage);
-    write(childDir, { ...child, steps: [{ ...child.steps[0], context: "fresh", tokens: 0 }] });
+    const freshStep = { ...child.steps[0], context: "fresh", tokens: 0 };
+    writeStatus(childDir, { ...child, steps: [freshStep] });
     const fresh = harness([target], owner);
     await fresh.cards.recover(owner);
     expect(trace(fresh.events)).toMatchObject([{ kind: "thinking", content: "Native history" }]);
@@ -444,20 +419,18 @@ describe("Pi child cards", () => {
       steps: [{ workflowKey: "selected", runId: "worker", status: "running" }],
     };
     const target = { asyncDir, runId: "workflow", taskId: "pi:workflow/selected" };
-    const store = (dir: string, v: unknown) =>
-      fs.writeFileSync(path.join(dir, "status.json"), JSON.stringify(v));
-    store(asyncDir, disk);
+    writeStatus(asyncDir, disk);
     const own = {
       runId: "worker",
       mode: "single",
       parentWorkflowRunId: "workflow",
       state: "running",
     };
-    store(child, { ...own, sessionId: "other" });
+    writeStatus(child, { ...own, sessionId: "other" });
     const { cards } = harness([target]);
     const stop = () => cards.stop(target.taskId, "owner", root, false);
     await expect(stop()).rejects.toThrow();
-    store(child, { ...own, sessionId: "owner" });
+    writeStatus(child, { ...own, sessionId: "owner" });
     await stop();
     expect(fs.existsSync(path.join(asyncDir, "stop"))).toBe(false);
     expect(JSON.parse(fs.readFileSync(path.join(child, "stop"), "utf8"))).toEqual({
@@ -473,7 +446,7 @@ describe("Pi child cards", () => {
       state: "complete",
       steps: [{ status: "completed", savedOutputPath: "final.md" }],
     };
-    fs.writeFileSync(path.join(asyncDir, "status.json"), JSON.stringify(status));
+    writeStatus(asyncDir, status);
     fs.writeFileSync(path.join(asyncDir, "final.md"), "cold output");
     const { cards, events } = harness([target]);
     await cards.recover("different-session");
@@ -489,7 +462,7 @@ describe("Pi child cards", () => {
     fs.writeFileSync(outside, "unrelated output");
     fs.linkSync(outside, path.join(asyncDir, "linked.md"));
     status.steps[0].savedOutputPath = "linked.md";
-    fs.writeFileSync(path.join(asyncDir, "status.json"), JSON.stringify(status));
+    writeStatus(asyncDir, status);
     await next.cards.recover("owner");
     expect(next.cards.targets).toEqual([target]);
     expect(next.request).not.toHaveBeenCalled();
@@ -511,50 +484,23 @@ describe("Pi child cards", () => {
       name: "AbortError",
       cause: new Error("Panel connection closed"),
     });
-    request.mockImplementation((method: string, params?: object) => {
-      if (method === "status" && params) return Promise.reject(aborted);
-      return Promise.resolve({
-        asyncSnapshot: {
-          runs: [{ id: "run", kind: "parallel", children: [{ ...progress, state: "complete" }] }],
-        },
-      });
-    });
+    const complete = (id: string, readTail: () => Promise<unknown>) => {
+      const reply = statusReply([{ ...progress, id, state: "complete" }]);
+      request.mockImplementation((method, params) =>
+        method === "status" && params ? readTail() : Promise.resolve(reply),
+      );
+    };
+    complete("step:0", () => Promise.reject(aborted));
     await cards.refresh();
     expect(events.filter((e) => e.kind === "subagent_done")).toEqual([]);
     expect(cards.tasks).toHaveLength(2);
-    request.mockImplementation((method: string, params?: object) =>
-      Promise.resolve(
-        method === "status" && params
-          ? { text: "reconciled tail" }
-          : {
-              asyncSnapshot: {
-                runs: [
-                  { id: "run", kind: "parallel", children: [{ ...progress, state: "complete" }] },
-                ],
-              },
-            },
-      ),
-    );
+    complete("step:0", () => Promise.resolve({ text: "reconciled tail" }));
     await cards.refresh();
     expect(events.filter((e) => e.kind === "subagent_done")).toMatchObject([
       { subagent: { status: "completed", summary: "Transcript tail:\nreconciled tail" } },
     ]);
 
-    request.mockImplementation((method: string, params?: object) => {
-      if (method === "status" && params)
-        return Promise.reject(new Error("Subagents status failed"));
-      return Promise.resolve({
-        asyncSnapshot: {
-          runs: [
-            {
-              id: "run",
-              kind: "parallel",
-              children: [{ ...progress, id: "step:1", state: "complete" }],
-            },
-          ],
-        },
-      });
-    });
+    complete("step:1", () => Promise.reject(new Error("Subagents status failed")));
     await cards.refresh();
     expect(events.filter((e) => e.kind === "subagent_done")).toHaveLength(2);
     expect(cards.tasks).toEqual([]);

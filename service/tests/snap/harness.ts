@@ -307,18 +307,6 @@ export async function replay(
   };
 }
 
-// Resolve only explicit artifact slots. No host paths appear in the tape.
-function piArtifacts(value: unknown, dir: string): unknown {
-  if (typeof value === "string" && /^\$child-\d+$/.test(value))
-    return path.join(dir, value.slice(1) + ".jsonl");
-  if (value === "$owner-session") return path.join(dir, "session.jsonl");
-  if (value === "$async-dir") return path.join(dir, "async");
-  if (Array.isArray(value)) return value.map((v) => piArtifacts(v, dir));
-  if (value && typeof value === "object")
-    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, piArtifacts(v, dir)]));
-  return value;
-}
-
 async function replayPi(
   rec: Recording,
   fixture: Fixture,
@@ -480,25 +468,11 @@ async function replayPi(
             throw new Error(`Unsupported Pi step ${step.op}`);
         }
       } else if ("sent" in entry) await player.expect(entry.sent as PiFrame);
-      else if ("frame" in entry) player.play(piArtifacts(entry.frame, dir) as PiFrame);
+      else if ("frame" in entry) player.play(entry.frame as PiFrame);
       else if ("panel" in entry) {
         const done = once(handled, "jobs_changed", { signal: AbortSignal.timeout(1500) });
         player.panel(entry.panel);
         await done;
-      } else if ("artifacts" in entry) {
-        for (const [slot, records] of Object.entries(entry.artifacts)) {
-          if (!/^\$child-\d+$/.test(slot) && slot !== "$async-status")
-            throw new Error("Unknown artifact slot");
-          const file =
-            slot === "$async-status"
-              ? path.join(dir, "async", "status.json")
-              : (piArtifacts(slot, dir) as string);
-          fs.mkdirSync(path.dirname(file), { recursive: true });
-          fs.writeFileSync(
-            file,
-            records.map((rec) => JSON.stringify(piArtifacts(rec, dir))).join("\n") + "\n",
-          );
-        }
       } else if ("close" in entry) player.crash();
       else throw new Error("Unsupported Pi tape entry");
       await flush();
@@ -621,7 +595,10 @@ function renderEvents(
   indent: string,
   out: string[],
   backend: Backend,
+  scenario: boolean,
 ): void {
+  const duration = (ms: number | undefined, variable: boolean) =>
+    ms == null ? "" : ` ${variable ? "<elapsed>" : ms}ms`;
   for (const e of events) {
     switch (e.kind) {
       case "subagent_progress":
@@ -632,11 +609,11 @@ function renderEvents(
       case "subagent_start": {
         const sa = e.subagent!;
         const label = [sa.agentType, sa.taskType].filter(Boolean).join("/");
-        const ran = sa.durationMs != null ? ` ${sa.durationMs}ms` : "";
+        const ran = duration(sa.durationMs, scenario);
         out.push(
           `${indent}card ${label} ${sa.status ?? "?"}${ran} ${q(sa.prompt ?? sa.description)}`,
         );
-        renderEvents(sa.events ?? [], indent + "  ", out, backend);
+        renderEvents(sa.events ?? [], indent + "  ", out, backend, scenario);
         if (sa.summary) out.push(`${indent}  summary ${q(sa.summary)}`);
         continue;
       }
@@ -648,7 +625,7 @@ function renderEvents(
             : e.toolResult;
         const result =
           text == null ? " → (pending)" : ` → ${e.toolResultIsError ? "error " : ""}${q(text, 80)}`;
-        const took = e.durationMs != null ? ` ${e.durationMs}ms` : "";
+        const took = duration(e.durationMs, scenario && e.toolSource !== "panel");
         out.push(`${indent}tool ${e.toolName ?? "?"} ${q(e.content)}${result}${took}`);
         continue;
       }
@@ -670,13 +647,17 @@ function renderEvents(
   }
 }
 
-export function transcript(messages: Message[], backend: Backend = "codex"): string {
+export function transcript(
+  messages: Message[],
+  backend: Backend = "codex",
+  scenario = false,
+): string {
   const out: string[] = [];
   messages.forEach((m, i) => {
     const meta = [
       m.kind,
       m.status,
-      m.context && `ctx ${m.context.tokens}/${m.context.window}`,
+      m.context && `ctx ${scenario ? "<observed>" : m.context.tokens}/${m.context.window}`,
       m.thinking && `thought ${m.thinking.tokens} tokens`,
     ]
       .filter(Boolean)
@@ -690,7 +671,7 @@ export function transcript(messages: Message[], backend: Backend = "codex"): str
       }
     }
     if (content) out.push(`  text ${q(content, 200)}`);
-    renderEvents(m.events ?? [], "  ", out, backend);
+    renderEvents(m.events ?? [], "  ", out, backend, scenario);
   });
   return out.join("\n") + "\n";
 }

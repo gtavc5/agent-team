@@ -1,13 +1,11 @@
 import { resolveInstanceDir, yaatLayout } from "../storage/layout";
 import { lstatSync } from "node:fs";
-import { InvalidRegularFile, readBounded } from "../storage/regular";
+import { readAcpBindings } from "../storage/acp-registry";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-const MAX_REGISTRY_BYTES = 2 * 1024 * 1024;
 const MAX_METADATA_BYTES = 4 * 1024 * 1024;
 const MAX_PAGE_SIZE = 100;
-const UUID = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
 const MODEL_ID = /^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,127}$/;
 
 export type AcpUsageSource = Readonly<{ piSessionId: string; acpSessionId: string }>;
@@ -43,18 +41,6 @@ function isMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException | undefined)?.code === "ENOENT";
 }
 
-function readRegistry(path: string): AcpUsageDiscovery | unknown[] {
-  try {
-    const { bytes } = readBounded(path, MAX_REGISTRY_BYTES, "Oversized registry");
-    const registry: unknown = JSON.parse(bytes.toString());
-    return Array.isArray(registry) ? registry : { status: "invalid-registry" };
-  } catch (error) {
-    if (error instanceof SyntaxError || error instanceof InvalidRegularFile)
-      return { status: "invalid-registry" };
-    return { status: isMissing(error) ? "missing" : "unavailable" };
-  }
-}
-
 /** Discover native databases only through the controlled Pi home's explicit session bindings. */
 export function discoverAcpUsageSources(options: {
   piSessionIds: Iterable<string>;
@@ -64,37 +50,12 @@ export function discoverAcpUsageSources(options: {
   if (!allowed.size) return { status: "ok", sources: [] };
   const dataDir = resolveInstanceDir(options.dataDir ?? process.env.AGENT_TEAM_BASE_DIR);
   const { acpSessionRegistry, acpConversationsDir } = yaatLayout(dataDir);
-  const registry = readRegistry(acpSessionRegistry);
-  if (!Array.isArray(registry)) return registry;
-
-  const bindings = new Map<string, string>();
-  const ambiguousPi = new Set<string>();
-  const acpOwners = new Map<string, string>();
-  const ambiguousAcp = new Set<string>();
-  const bind = (map: Map<string, string>, ambiguous: Set<string>, key: string, value: string) => {
-    const previous = map.get(key);
-    if (previous && previous !== value) ambiguous.add(key);
-    map.set(key, value);
-  };
-  for (const entry of registry) {
-    if (!entry || typeof entry !== "object") continue;
-    const { piSessionId, acpSessionId } = entry as Record<string, unknown>;
-    if (typeof piSessionId !== "string" || !UUID.test(piSessionId)) continue;
-    if (typeof acpSessionId !== "string" || !UUID.test(acpSessionId)) continue;
-    bind(bindings, ambiguousPi, piSessionId, acpSessionId);
-    bind(acpOwners, ambiguousAcp, acpSessionId.toLowerCase(), piSessionId);
-  }
-
+  const registry = readAcpBindings(acpSessionRegistry);
+  if (registry.status !== "ok") return registry;
   const sources: AcpUsageSource[] = [];
   for (const piSessionId of allowed) {
-    const acpSessionId = bindings.get(piSessionId);
-    if (
-      !acpSessionId ||
-      ambiguousPi.has(piSessionId) ||
-      ambiguousAcp.has(acpSessionId.toLowerCase())
-    ) {
-      continue;
-    }
+    const acpSessionId = registry.bindings.get(piSessionId);
+    if (!acpSessionId) continue;
     const source = Object.freeze({ piSessionId, acpSessionId });
     sourcePaths.set(source, join(acpConversationsDir, `${acpSessionId}.db`));
     sources.push(source);

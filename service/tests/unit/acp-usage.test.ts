@@ -3,6 +3,7 @@ import { testDirectory } from "./helpers/temp-directory";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { readAcpSessionId } from "../../src/session/acp/checkpoint-reminder";
 import { withLedger } from "../../src/usage/ledger";
 import { syncAcp, syncSources } from "../../src/usage/sync";
 import { queryUsage } from "../usage-fixtures";
@@ -97,16 +98,21 @@ describe("discoverAcpUsageSources", () => {
     expect(readAcpUsage({ ...source() })).toEqual({ status: "invalid-source" });
   });
 
-  it("rejects traversal and bindings ambiguous across Pi sessions", () => {
-    writeRegistry([
-      { piSessionId: piId, acpSessionId: "../../secret" },
-      { piSessionId: otherPi, acpSessionId: otherAcp },
-      { piSessionId: "00000000-0000-0000-0000-000000000003", acpSessionId: otherAcp },
-    ]);
-    expect(discoverAcpUsageSources({ piSessionIds: [piId, otherPi] })).toEqual({
-      status: "ok",
-      sources: [],
-    });
+  it("rejects invalid and conflicting bindings for both consumers", () => {
+    const binding = (piSessionId: string, acpSessionId: string) => ({ piSessionId, acpSessionId });
+    const own = binding(piId, acpId);
+    for (const entries of [
+      [binding(piId, "../../secret")],
+      [binding("invalid", acpId)],
+      [own, binding(piId, otherAcp), own],
+      [own, binding(otherPi, acpId.toUpperCase())],
+    ]) {
+      writeRegistry(entries);
+      const ids = entries.map((row) => row.piSessionId);
+      expect(discoverAcpUsageSources({ piSessionIds: ids })).toEqual({ status: "ok", sources: [] });
+      for (const pi of ids)
+        expect(readAcpSessionId(dirname(dirname(registry)), pi)).toBeUndefined();
+    }
   });
 
   it("rejects invalid or oversized registries and reports missing files", () => {

@@ -8,10 +8,15 @@ export default fixture({
     expect(
       r.events
         .filter((e) => e.kind === "subagent_done")
-        .map((e) => [e.subagent?.taskId, e.subagent?.model, e.subagent?.summary]),
+        .map((e) => [
+          e.subagent?.taskId,
+          e.subagent?.model,
+          e.subagent?.prompt,
+          e.subagent?.summary,
+        ]),
     ).toEqual([
-      ["pi:id-1/id-4", "pi-e2e/scenario", "x".repeat(18)],
-      ["pi:id-1/id-6", "pi-e2e/scenario", "x".repeat(17)],
+      ["pi:run-1/task-1", "pi-e2e/scenario", "x".repeat(43), "x".repeat(18)],
+      ["pi:run-1/task-2", "pi-e2e/scenario", "x".repeat(42), "x".repeat(17)],
     ]);
   },
 });

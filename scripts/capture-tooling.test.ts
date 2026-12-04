@@ -9,6 +9,7 @@ import { trackCaptureChild } from "./capture-child.ts";
 import { parseJsonl, readJsonl, writeJsonl } from "./capture-io.ts";
 import { REPO_ROOT } from "./script-paths.mjs";
 import { summarizeCapture } from "./summarize-capture.ts";
+import { sanitizer } from "./capture-pi.ts";
 
 void test("JSONL preserves rows and wire delimiters without exposing malformed input", () => {
   const dir = mkdtempSync(join(tmpdir(), "yaat-capture-tooling-"));
@@ -57,7 +58,9 @@ void test("summarize CLI resolves its own checkout from a different working dire
 });
 
 void test("widget excerpt omits unrelated turns before a separate native wake", async () => {
-  type Row = { frame?: { type?: string; message?: { customType?: string } } };
+  type Row = {
+    frame?: { type?: string; message?: { customType?: string; details?: { runs: unknown[] } } };
+  };
   const { widgetClip } = (await import(
     new URL("./pi-scenario-widgets.mjs", import.meta.url).href
   )) as {
@@ -78,6 +81,8 @@ void test("widget excerpt omits unrelated turns before a separate native wake", 
   );
   assert.deepEqual(widgetClip(tape.slice(0, -2), "fixture-run"), tape.slice(0, -2));
   assert.throws(() => widgetClip(tape.slice(0, wake), "fixture-run"), /Missing native wake/);
+  tape[notice].frame!.message!.details!.runs.push({ runId: "other-run" });
+  assert.throws(() => widgetClip(tape, "fixture-run"), /unrelated run notices/);
 });
 
 void test("capture cleanup sends EOF, awaits close and reports spawn failure", async () => {
@@ -92,4 +97,23 @@ void test("capture cleanup sends EOF, awaits close and reports spawn failure", a
     stdio: ["pipe", "pipe", "ignore"],
   });
   await assert.rejects(trackCaptureChild(missing, 1000)(), { code: "ENOENT" });
+});
+
+void test("offline subagent redaction preserves observed counters only at reviewed paths", () => {
+  const clean = sanitizer(undefined, { subagentScenario: true });
+  const record = {
+    completion: { results: [{ index: 1, finalOutput: "private" }] },
+    result: { details: { results: [{ exitCode: 7, toolCalls: [{ expandedText: "$ private" }] }] } },
+    args: { activity: { lastActivityAt: 987654321 }, futureField: "/private/path" },
+  };
+  assert.deepEqual(clean(record), {
+    completion: { results: [{ index: 1, finalOutput: "xxxxxxx" }] },
+    result: { details: { results: [{ exitCode: 7, toolCalls: [{ expandedText: "$" }] }] } },
+    args: { activity: { lastActivityAt: 0 }, field1: "sample" },
+  });
+  assert.deepEqual(sanitizer()(record), {
+    field0: { results: [{ index: 0, finalOutput: "sample" }] },
+    result: { details: { results: [{ exitCode: 0, toolCalls: [{ field0: "sample" }] }] } },
+    args: { field0: { field0: 0 }, field1: "sample" },
+  });
 });

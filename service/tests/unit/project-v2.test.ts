@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProjectManager } from "../../src/project/manager";
+import { workspaceCallbacks } from "./helpers/workspace-fixture";
 import { ReportJournalStore } from "../../src/project/report-journal";
 import { localPiBinary } from "../local-pi";
 import { Server } from "../../src/server/server";
@@ -63,9 +64,7 @@ async function reportFixture() {
     manager.close();
     manager = new ProjectManager(f.base, f.host);
     const callbacks = (id: string): WorkspaceCallbacks => ({
-      onNewMessage: () => {},
-      onStreamEvent: () => {},
-      onMessageDone: () => {},
+      ...workspaceCallbacks,
       onSaveNow: () => save(f.workspaces.get(id)!),
       canDispatch: (w) => manager.get(w.projectLink!.projectId)?.status === "active",
       onReportDeliveryState: (reportId, state, meta) =>

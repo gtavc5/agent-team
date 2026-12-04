@@ -80,17 +80,34 @@ const enums: Record<string, string[]> = {
 // account IDs, or objects deliberately named `usage` or `tokens`.
 const publicNumber =
   /^(?:(?:(?:message|messages\[\])\.)?(?:timestamp|durationMs)|assistantMessageEvent\.contentIndex|(?:(?:message|messages\[\])\.)?usage\.(?:input|output|cacheRead|cacheWrite|reasoning|totalTokens|cost\.(?:input|output|cacheRead|cacheWrite|total))|data\.(?:tokens\.(?:input|output|cacheRead|cacheWrite|total)|contextUsage\.(?:tokens|contextWindow|percent)|userMessages|assistantMessages|toolCalls|toolResults|totalMessages|cost)|details\.runs\[\]\.durationMs)$/;
-export function sanitizer(slots = new Map<string, string>()) {
+// These extra fields belong to the credential-free subagent scenario. Keep the
+// same default redaction for account-backed captures and unknown protocol fields.
+const scenarioKeys = new Set(
+  `activity asyncSnapshot byteLimitExceeded caps children completion endedAt expandedText
+  generatedAt inventoryComplete kind lastActivityAt maxChildrenPerNode maxDepth maxRuns
+  maxSerializedBytes maxStringLength omitted parentToolCallId state toolCount updatedAt workflowState`.split(
+    /\s+/,
+  ),
+);
+const scenarioNumbers = [
+  /^result\.asyncSnapshot\.(?:version|generatedAt|caps\.(?:maxRuns|maxChildrenPerNode|maxDepth|maxStringLength|maxSerializedBytes)|omitted\.(?:runs|children))$/,
+  /^completion\.results\[\]\.index$/,
+  /^result\.details\.results\[\]\.(?:exitCode|index)$/,
+  /^(?:result|partialResult)\.details\.workflowChildren\.(?:version|children\[\]\.activity\.(?:durationMs|lastActivityAt|tokens|toolCount))$/,
+];
+
+export function sanitizer(slots = new Map<string, string>(), { subagentScenario = false } = {}) {
+  const known = (key: string) => keys.has(key) || (subagentScenario && scenarioKeys.has(key));
   const ids = new Map<string, string>();
   function clean(v: unknown, key = "", at = "", readArgs = false): unknown {
     if (Array.isArray(v)) return v.map((x) => clean(x, "", `${at}[]`));
-    if (v && typeof v === "object")
+    if (v && typeof v === "object") {
       return Object.fromEntries(
         Object.entries(v).map(([k, x], i) => [
-          keys.has(k) ? k : `field${i}`,
+          known(k) ? k : `field${i}`,
           clean(
             x,
-            keys.has(k) ? k : "",
+            known(k) ? k : "",
             at ? `${at}.${k}` : k,
             (k === "arguments" &&
               /^(?:(?:(?:message|messages\[\])\.)?content\[\]|assistantMessageEvent\.toolCall)$/.test(
@@ -105,12 +122,16 @@ export function sanitizer(slots = new Map<string, string>()) {
           ),
         ]),
       );
+    }
     if (typeof v === "number")
       return (v === 4 &&
         /^(?:args|(?:message|messages\[\])\.content\[\]\.arguments|assistantMessageEvent\.toolCall\.arguments)\.timeout$/.test(
           at,
         )) ||
         publicNumber.test(at) ||
+        (subagentScenario &&
+          scenarioNumbers.some((pattern) => pattern.test(at)) &&
+          Number.isSafeInteger(v)) ||
         (readArgs &&
           ["offset", "limit"].includes(key) &&
           Number.isSafeInteger(v) &&
@@ -125,6 +146,7 @@ export function sanitizer(slots = new Map<string, string>()) {
       [
         "id",
         "parentId",
+        "parentToolCallId",
         "toolCallId",
         "responseId",
         "runId",
@@ -138,8 +160,21 @@ export function sanitizer(slots = new Map<string, string>()) {
       return ids.get(v);
     }
     if (key === "path") return "fixture.ts";
+    // An offline child preview remains readable after stripping its arguments.
+    if (
+      subagentScenario &&
+      /^result\.details\.results\[\]\.toolCalls\[\]\.(?:text|expandedText)$/.test(at)
+    )
+      return /^(?:hold_fixture|\$)(?=\s|$)/.exec(v)?.[0] ?? "sample";
     // Preserve the concatenation of streamed deltas and finalized content.
-    if (["delta", "content", "text", "thinking"].includes(key)) return "x".repeat(v.length);
+    if (
+      ["delta", "content", "text", "thinking"].includes(key) ||
+      (subagentScenario &&
+        /^(?:args\.tasks\[\]\.task|(?:completion|result\.details)\.results\[\]\.finalOutput)$/.test(
+          at,
+        ))
+    )
+      return "x".repeat(v.length);
     if (key === "oldText" || key === "newText") {
       if (!ids.has(v)) ids.set(v, `edit-${ids.size + 1}`);
       return ids.get(v);

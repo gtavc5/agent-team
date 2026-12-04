@@ -8,7 +8,6 @@ import { loadMath, MdBlock } from "../../src/chat/markdown";
 import { EventItem, MessageItem, StepGroup } from "../../src/chat/messages";
 import { FileOpenContext } from "../../src/chat/fileRef";
 import { buildFrames, DEMO_WS_ID, frameDelay, LAYOUT_TURN_ID } from "../../src/dev/replayFixture";
-import { applyEventsToMessage, withoutLiveTiming } from "../../src/state/stream";
 import type { Message, StreamEvent, Workspace } from "../../src/state/useServer";
 import { WINDOW_OVERSCAN } from "../../src/viewport/transcriptWindow";
 import { FakeSocket, initFrame, searchReply } from "../fakeSocket";
@@ -382,8 +381,7 @@ it.each(readerViewports)(
     expectAfterTall();
     expect(row("m44")).toBeNull();
 
-    const older = Array.from({ length: 50 }, (_, i) => prompt(i - 50));
-    historyPage(chat.id, older, { before: messages[0].timestamp, hasMore: false });
+    historyPage(chat.id, history(50, -50), { before: messages[0].timestamp, hasMore: false });
     await nextPaint();
     expect(Number(get(".messages-content").dataset.loadedMessages)).toBe(140);
     expectAfterTall();
@@ -396,6 +394,8 @@ it.each(readerViewports)(
     await nextPaint();
     expectAfterTall();
     if (width === 390) {
+      // Deliver Chromium's layout-clamped scroll before ResizeObserver commits the new width.
+      window.addEventListener("resize", () => fireEvent.scroll(scroll), { once: true });
       await page.viewport(1280, 960);
       await nextPaint();
       expectAfterTall(0);
@@ -475,14 +475,7 @@ it("retries the cursor for a missing reader anchor after reconnect without follo
   const newer = history(50, 50);
   const before = newer[0].timestamp;
   const requests = (socket: FakeSocket) =>
-    socket
-      .frames()
-      .filter(
-        (frame) =>
-          frame.type === "load_messages" &&
-          frame.workspaceId === chat.id &&
-          frame.before === before,
-      );
+    socket.frames("load_messages").filter((f) => f.workspaceId === chat.id && f.before === before);
   const show = (socket: FakeSocket) =>
     socketReceiver(socket).historyPage(chat.id, newer, { before: null, hasMore: true });
   show(sock);
@@ -509,7 +502,7 @@ it("JR: holds an intersecting tall reply on stream and recorded re-entry, but re
     chat,
     other,
   ]);
-  const rows = Array.from({ length: 12 }, (_, i) => prompt(i));
+  const rows = history(12);
   rows.push(prompt(12, { status: "streaming", content: "Tall readable reply.\n\n".repeat(34) }));
   historyPage(chat.id, rows, { hasMore: false });
   await bottom(scroll);
@@ -565,8 +558,8 @@ it("JR: holds an intersecting tall reply on stream and recorded re-entry, but re
 
 it("anchors the first visible row when an older page crosses the window threshold during live growth", async () => {
   const { scroll, sock, historyPage, append } = await boot(390, "dark");
-  const history = Array.from({ length: 20 }, (_, index) => prompt(index));
-  historyPage(chat.id, [...history, quote(20, "m19")], { hasMore: true });
+  const recent = history(20);
+  historyPage(chat.id, [...recent, quote(20, "m19")], { hasMore: true });
   await bottom(scroll);
   scroll.style.overflowAnchor = "none";
   fireEvent.click(get("#msg-m20 .forward-ref"));
@@ -575,15 +568,14 @@ it("anchors the first visible row when an older page crosses the window threshol
   const beforeRequest = sock.frames().length;
   scrollTo(scroll, 40);
   expect(sock.frames().slice(beforeRequest)).toContainEqual(
-    expect.objectContaining({ type: "load_messages", before: history[0].timestamp }),
+    expect.objectContaining({ type: "load_messages", before: recent[0].timestamp }),
   );
   const offset = () => rowOffset(scroll, row("m0"));
   const before = offset();
   append(prompt(99, { content: "New content below.\n\n".repeat(20) }));
   await nextPaint();
   expect(offset()).toBe(before);
-  const older = Array.from({ length: 50 }, (_, index) => prompt(index - 50));
-  historyPage(chat.id, older, { before: history[0].timestamp, hasMore: true });
+  historyPage(chat.id, history(50, -50), { before: recent[0].timestamp, hasMore: true });
   await nextPaint();
   expect(Math.abs(offset() - before)).toBeLessThanOrEqual(3);
   expect(get("[data-window-first]")).not.toBeNull();
@@ -699,69 +691,50 @@ it.each([
       (frame) =>
         frame.type === "workspace_created" && (frame.workspace as Workspace).id === DEMO_WS_ID,
     )!.workspace as Workspace;
-    const announced = frames.findIndex(
-      (frame) => frame.type === "new_message" && (frame.message as Message).id === LAYOUT_TURN_ID,
+    const { sock } = mountSocketApp(room.id, initFrame([room]));
+    const { receive, historyPage } = socketReceiver(sock);
+    historyPage(room.id, []);
+    const framesForTurn = frames.slice(
+      frames.findIndex(
+        (frame) => frame.type === "new_message" && (frame.message as Message).id === LAYOUT_TURN_ID,
+      ),
     );
-    const tail = frames.slice(announced + 1);
-    const start = tail.findIndex(
-      (frame) => (frame.event as StreamEvent | undefined)?.kind === "thinking_delta",
-    );
-    let msg = applyEventsToMessage(
-      frames[announced].message as Message,
-      tail.slice(0, start).map((frame) => frame.event as StreamEvent),
-    );
-    let agents = room.agents;
-    vi.setSystemTime(msg.waitingSince!);
-    const view = () => (
-      <Transcript>
-        <MessageItem msg={msg} agents={agents} />
-      </Transcript>
-    );
-    const dom = render(view());
+    let replayAt = (framesForTurn[0].message as Message).waitingSince!;
+    vi.setSystemTime(replayAt);
+    const replay = async () => {
+      const frame = framesForTurn.shift()!;
+      advance(replayAt - Date.now());
+      receive(frame);
+      await nextPaint();
+      replayAt += frameDelay(frame);
+    };
+    while ((framesForTurn[0].event as StreamEvent | undefined)?.kind !== "thinking_delta")
+      await replay();
     await document.fonts.ready;
-    const query = (selector: string) => get(selector, dom.container);
+    const query = (selector: string) => get(selector, row(LAYOUT_TURN_ID));
     const height = () => box(query(".step-header")).height;
     const initialHeight = height();
     expect(initialHeight).toBeGreaterThan(0);
     expect(query(".turn-footer")).toBeNull();
 
-    let nextIndex = start;
-    let replayAt = Date.now() + frameDelay(tail[start - 1]);
-    function replay() {
-      advance(replayAt - Date.now());
-      const frame = tail[nextIndex++];
-      if (frame.type === "stream_event")
-        msg = applyEventsToMessage(msg, [frame.event as StreamEvent]);
-      else if (frame.type === "agent_activity")
-        agents = agents.map((agent) =>
-          agent.id === frame.agentId
-            ? { ...agent, activity: frame.activity as string | null }
-            : agent,
-        );
-      else if (frame.type === "message_done")
-        msg = { ...withoutLiveTiming(msg), status: "done", content: frame.content as string };
-      dom.rerender(view());
-      replayAt += frameDelay(frame);
-    }
-
-    replay(); // thinking starts, even before a body arrives
+    await replay(); // thinking starts, even before a body arrives
     expect(query(".chip-live").textContent).toBe("Thinking 0s");
     expect(height()).toBe(initialHeight);
-    replay(); // first reasoning text, still folded
+    await replay(); // first reasoning text, still folded
     expect(query(".chip-live").textContent).toBe("Thinking 6s");
     expect(box(query(".chip-live")).right).toBeLessThanOrEqual(
       box(query(".step-header")).right + 0.5,
     );
     expect(query(".events-list")).toBeNull();
-    replay(); // thinking end
-    replay(); // persisted thinking
+    await replay(); // thinking end
+    await replay(); // persisted thinking
     expect(query(".step-summary").textContent).toBe("1 thinking, 4 tool calls");
     expect(query(".chip-live")).toBeNull();
     const beforeTool = replayAt;
-    replay();
+    await replay();
     advance(beforeTool + 3000 - Date.now());
     expect(query(".turn-footer").textContent).toBe("RunTests 3s");
-    replay(); // agent activity takes precedence
+    await replay(); // agent activity takes precedence
     expect(query(".turn-footer").textContent).toBe("Checking layout 3s");
     expect(height()).toBe(initialHeight);
     const strip = query(".step-tools");
@@ -777,7 +750,7 @@ it.each([
     } else {
       expect(strip.scrollWidth).toBe(strip.clientWidth);
     }
-    while (nextIndex < tail.length) replay();
+    while (framesForTurn.length) await replay();
     expect(query(".turn-footer")).toBeNull();
     expect(query(".message-content").textContent).toContain(
       "The fixtures cover the waiting, thinking, and tool phases.",
@@ -999,6 +972,10 @@ it.each([false, true])(
       caret = get(".trace-caret", toggle);
     const prose = get("#msg-m12 .message-content > div > p");
     const body = () => get(":scope > .chat-fold-body", group);
+    const seekPinned = async (ms: number, anchor: Element, top: number) => {
+      await seekFold(group, ms, reduce);
+      hold(anchor, top);
+    };
     const place = placeIn(scroll);
     const supply = (count: number) => {
       const requests = sock.frames("load_subagent_trace");
@@ -1052,8 +1029,7 @@ it.each([false, true])(
     footer.focus({ preventScroll: true });
     fireEvent.click(footer);
     expect(document.activeElement).toBe(toggle);
-    await seekFold(group, 110, reduce);
-    hold(prose, anchor);
+    await seekPinned(110, prose, anchor);
     if (!reduce) {
       expect(styleOf(nestedBody).display).toBe("flow-root");
       expect(nested.hasAttribute("data-folding")).toBe(false);
@@ -1062,22 +1038,18 @@ it.each([false, true])(
       expect(box(body()).height).toBeGreaterThan(0);
       expect(box(body()).height).toBeLessThan(scroll.clientHeight);
     }
-    await seekFold(group, 280, reduce);
-    hold(prose, anchor);
+    await seekPinned(280, prose, anchor);
     expect(get(".subagent-details", group)).toBeNull();
     expect(maxTop(scroll)).toBeCloseTo(natural, 0);
     const header = y(toggle);
     fireEvent.click(toggle);
     supply(4);
-    await seekFold(group, 280, reduce);
-    hold(toggle, header);
+    await seekPinned(280, toggle, header);
     await scrollAndPaint(scroll, natural + 40);
     const pinned = y(toggle);
     fireEvent.click(toggle);
-    await seekFold(group, 110, reduce);
-    hold(toggle, pinned);
-    await seekFold(group, 280, reduce);
-    hold(toggle, pinned);
+    await seekPinned(110, toggle, pinned);
+    await seekPinned(280, toggle, pinned);
     expect(maxTop(scroll)).toBeCloseTo(natural + 40, 0);
   },
 );

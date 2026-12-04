@@ -336,12 +336,10 @@ export async function startCcpaProxy(opts: CcpaProxyOptions): Promise<CcpaProxy>
           .update("\0")
           .update(body)
           .digest("hex");
-        const details = ccpaRequest(body);
+        const details = ccpaRequest(body, activeModel);
         if (details) {
           row.model = details.model;
-          // Only record sidecar classifier/summarizer calls here; the primary turn model's usage
-          // is already persisted by Pi's native message_end log.
-          captureUsage = !!monitor && details.monitor && details.model !== activeModel;
+          captureUsage = details.monitor;
         }
       } else {
         upload = Readable.from(

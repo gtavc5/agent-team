@@ -59,6 +59,19 @@ function expectDrawerFits() {
 
 const rectCoords = ({ left, top, width, height }: DOMRect) => [left, top, width, height];
 
+function expectProjectTitleBaseline(header: HTMLElement) {
+  // The bottom of a zero-height inline-block marks the text baseline.
+  const baselines = [".ws-group-label", ".ws-group-branch"].map((selector) => {
+    const probe = document.createElement("span");
+    probe.style.cssText = "display:inline-block;width:0;height:0;overflow:hidden";
+    get(selector, header).append(probe);
+    const { bottom } = box(probe);
+    probe.remove();
+    return bottom;
+  });
+  expect(Math.abs(baselines[0] - baselines[1])).toBeLessThanOrEqual(0.5);
+}
+
 async function openDrawerByTouch() {
   // The closing shield must clear before another tap can reach the menu.
   await expect.poll(() => document.querySelector(".sidebar-overlay")).toBeNull();
@@ -141,6 +154,44 @@ it("converges the live failure and unread badges with a fresh sidebar after resu
   expectOnlyUnread();
 });
 
+it.each([
+  { theme: "light", sealed: false, active: true },
+  { theme: "dark", sealed: true, active: false },
+  { theme: "dark", sealed: true, active: true },
+])(
+  "aligns project and branch baselines ($theme, sealed=$sealed, active=$active)",
+  async ({ theme, sealed, active }) => {
+    await themedViewport(1280, 800, theme);
+    const lead = teamSession("lead", {
+      git: { branch: "HEAD", dirty: 0, ahead: 0, behind: 0 },
+    });
+    const loose = workspace("Loose session", { cwd: "/other" });
+    mountTeam(
+      active ? lead.id : loose.id,
+      [lead, loose],
+      [{ ...team, name: "yaat", ...(sealed && { status: "sealed" }) }],
+    );
+    const header = get(".ws-group-header.ws-group-project");
+    const label = get(".ws-group-label", header);
+    const branch = get(".ws-group-branch", header);
+    await document.fonts.ready;
+
+    expect(header.classList.contains("active")).toBe(active);
+    expect(branch.textContent).toBe("HEAD");
+    expect(contentsRange(branch).getBoundingClientRect().right).toBeLessThanOrEqual(
+      box(branch).right + 0.5,
+    );
+    if (sealed) {
+      const pill = get(".ws-group-sealed", header);
+      expect(box(label).right).toBeLessThan(box(pill).left);
+      expect(box(pill).right).toBeLessThan(box(branch).left);
+      expect(Math.abs(centerY(box(pill)) - centerY(box(header)))).toBeLessThanOrEqual(1);
+    }
+
+    expectProjectTitleBaseline(header);
+  },
+);
+
 it.each(["light", "dark"])("fits project cues and actions in 190px (%s)", async (theme) => {
   await themedViewport(1280, 800, theme);
   const name = "batch-img-process";
@@ -210,6 +261,11 @@ it.each(["light", "dark"])("fits project cues and actions in 190px (%s)", async 
       expect(isHitTarget(archive)).toBe(true);
       const label = get(".ws-group-label", header);
       expect(label.clientWidth).toBeLessThan(label.scrollWidth);
+      const branch = get(".ws-group-branch", header);
+      expect(branch.clientWidth).toBeGreaterThan(0);
+      expect(branch.clientWidth).toBeLessThan(branch.scrollWidth);
+      expect(Math.abs(box(label).width - 3 * box(branch).width)).toBeLessThanOrEqual(1);
+      expect(box(get(".ws-group-status", header)).top).toBeGreaterThanOrEqual(box(branch).bottom);
       expect(box(controls).right).toBeLessThanOrEqual(box(header).right);
     }
   }
@@ -332,7 +388,9 @@ it.each(["light", "dark"])(
     touch = true;
     await emulateTouch(true);
     expect(matchMedia("(hover: none) and (pointer: coarse)").matches).toBe(true);
-    const lead = teamSession("lead");
+    const lead = teamSession("lead", {
+      git: { branch: "HEAD", dirty: 0, ahead: 0, behind: 0 },
+    });
     const workers = ["Perseus", "Shorekeeper", "Third"].map((id) => teamSession(id));
     const [first, second, third] = workers;
     const archived = teamSession("Archived worker", { archivedAt: Date.now() });
@@ -343,6 +401,7 @@ it.each(["light", "dark"])(
     await document.fonts.ready;
     const header = get(".ws-group-header.active.current");
     expect(box(header).height).toBeGreaterThanOrEqual(38);
+    expectProjectTitleBaseline(header);
     const count = get(".ws-group-count", header);
     const actions = [".ws-group-add", ".ws-group-archive", ".task-delete"].map((sel) =>
       get(sel, header),

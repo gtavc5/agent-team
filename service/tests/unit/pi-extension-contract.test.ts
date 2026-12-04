@@ -1,11 +1,11 @@
 import { once } from "node:events";
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createServer, type AddressInfo } from "node:net";
 import { PanelSocket, type ToHost } from "../../src/session/panel-socket";
 import { convertToLlm, SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import type { UserMessage } from "@earendil-works/pi-ai";
+import { piFrames } from "../snap/pi-wire";
+import type { AssistantMessage, UserMessage } from "@earendil-works/pi-ai";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { z } from "zod";
 import piExtension from "../../src/session/pi-extension";
@@ -14,6 +14,11 @@ import {
   PI_PANEL_CONTEXT_TYPE,
   signPiRecoveryPrompt,
 } from "../../src/session/pi-recovery";
+import {
+  acpCheckpointDetector,
+  projectAcpReminders,
+} from "../../src/session/acp/checkpoint-reminder";
+import { testDirectory } from "./helpers/temp-directory";
 import { acpProfileLayout } from "../../src/storage/layout";
 import {
   dispatchAttempt,
@@ -209,8 +214,7 @@ it("applies standalone instructions to native Pi and ACP with the session questi
   ).toBeUndefined();
 });
 it("refreshes the registry offline on file changes and preserves paired context across a custom wake", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "yaat-pi-fingerprint-"));
-  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  const dir = testDirectory("yaat-pi-fingerprint-");
   const auth = join(dir, "auth.json");
   writeFileSync(auth, "{}");
   const h = await fixture(undefined, dir);
@@ -255,235 +259,208 @@ it("refreshes the registry offline on file changes and preserves paired context 
   await before("user", "user");
   expect(h.refresh.mock.calls).toEqual(Array.from({ length: 3 }, () => [{ allowNetwork: false }]));
 });
-it("keeps checkpoint reminders on the exact ACP request across duplicates, retries and reload", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "yaat-acp-checkpoint-"));
-  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
-  let sessionManager = SessionManager.create(dir, dir);
-  const h = await fixture(undefined, dir);
-  h.send(panelToolset(1, tools("worker")));
-  await vi.waitFor(() => expect(h.active()).toContain("finish_task"));
-  const { acpSessionRegistry, acpTranscriptFile } = acpProfileLayout(dir);
-  const acpSessionId = "12345678-abcd-1234-1234-123456789abc";
-  const file = acpTranscriptFile(acpSessionId);
-  mkdirSync(dirname(file), { recursive: true });
-  const binding = (id = acpSessionId) =>
-    JSON.stringify([{ piSessionId: sessionManager.getSessionId(), acpSessionId: id }]);
-  const request = "identical request";
-  const user: UserMessage = {
-    role: "user",
-    content: [
-      { type: "text", text: request },
-      { type: "image", mimeType: "image/png", data: "AA==" },
-    ],
-    timestamp: 1,
+it("projects string content and strips only the private binding when a section is removed", () => {
+  const text = "# YAAT session instructions (reminder)\n\nrole\n\n---\n\n";
+  const marker = { acpSessionId: "old", checkpoints: 1, text };
+  const section = "<agent_team_panel>\nrole\n</agent_team_panel>";
+  const system = {
+    role: "system" as const,
+    content: "",
+    timestamp: 0,
+    sections: { agent_team_panel: section },
   };
-  const ctx = (provider: string) => ({ model: { provider }, sessionManager });
-  let sections: Record<string, string>;
-  const before = (provider = "antigravity-acp", hooks = h, prompt: string = request) =>
+  const user = { role: "user" as const, content: "request", timestamp: 0, yaatAcpReminder: marker };
+  projectAcpReminders([system, user], () => "old");
+  expect(user.content).toBe(text + "request");
+  expect(user).not.toHaveProperty("yaatAcpReminder");
+  const custom = {
+    role: "custom" as const,
+    customType: PI_PANEL_CONTEXT_TYPE,
+    display: true,
+    content: "report",
+    timestamp: 0,
+    details: { reportId: "report", yaatAcpReminder: marker },
+  };
+  projectAcpReminders(
+    [system, { ...system, sections: { agent_team_panel: null } }, custom],
+    () => "old",
+  );
+  expect(custom.content).toBe("report");
+  expect(custom.details).toEqual({ reportId: "report" });
+});
+
+function checkpointFiles(dir: string, session: SessionManager) {
+  const { acpSessionRegistry, acpTranscriptFile } = acpProfileLayout(dir);
+  const id = "12345678-abcd-1234-1234-123456789abc";
+  const file = acpTranscriptFile(id);
+  mkdirSync(dirname(file), { recursive: true });
+  const bind = (acpSessionId: string) =>
+    writeFileSync(
+      acpSessionRegistry,
+      JSON.stringify([{ piSessionId: session.getSessionId(), acpSessionId }]),
+    );
+  bind(id);
+  return { file, bind };
+}
+
+it("counts only complete native checkpoint records across reads", () => {
+  const dir = testDirectory("acp-cursor-");
+  const session = SessionManager.create(dir, dir);
+  const { file } = checkpointFiles(dir, session);
+  const detector = acpCheckpointDetector(dir);
+  const count = () => detector(session, { agent_team_panel: "role" })?.checkpoints;
+  expect(count()).toBeUndefined();
+  writeFileSync(file, '{"type":"message","text":"CHECKPOINT"}\n{"type":"CHECKPOINT"\n');
+  appendFileSync(file, `{"padding":"${"é".repeat(34000)}","type":"CHECKPOINT"}`);
+  expect(count()).toBeUndefined();
+  appendFileSync(file, "\n");
+  expect(count()).toBe(1);
+  expect(count()).toBe(1);
+});
+
+it("restores the same checkpointed image request after reload and rebinds a superseded report", async () => {
+  const dir = testDirectory("yaat-acp-checkpoint-");
+  let session = SessionManager.create(dir, dir),
+    hooks = await fixture(undefined, dir);
+  const { file, bind } = checkpointFiles(dir, session);
+  const checkpoint = '{"type":"CHECKPOINT"}\n';
+  writeFileSync(file, checkpoint);
+  const text = "identical request",
+    provider = "antigravity-acp";
+  const image = { type: "image", mimeType: "image/png", data: "AA==" } as const;
+  const user = (value: string) => ({
+    role: "user" as const,
+    content: [{ type: "text" as const, text: value }, image],
+    timestamp: 1,
+  });
+  const options = { selectedTools: [], sections: {} as Record<string, string> };
+  const ctx = () => ({ sessionManager: session, model: { provider } });
+  const before = (prompt = text, model = provider) =>
     hooks.run(
       "before_agent_start",
-      {
-        messageType: "user",
-        prompt,
-        systemPromptOptions: { selectedTools: [], sections: (sections = {}) },
-      },
-      ctx(provider),
+      { messageType: "user", prompt, systemPromptOptions: options },
+      { ...ctx(), model: { provider: model } },
     );
-  const bindUser = (hooks = h, message = user) =>
-    (hooks.run("message_end", { message }) as { message: typeof user } | undefined)?.message;
-  const appendUser = (message = user) => sessionManager.appendMessage(structuredClone(message));
-  const project = (hooks = h, provider = "antigravity-acp") => {
-    const messages = structuredClone(sessionManager.buildSessionContext().messages);
-    const result = hooks.run("context", { messages }, ctx(provider)) as
+  const end = (message: UserMessage) =>
+    (hooks.run("message_end", { message }) as { message: UserMessage } | undefined)?.message;
+  const project = (model = provider) => {
+    const messages = structuredClone(session.buildSessionContext().messages);
+    const result = hooks.run("context", { messages }, ctx()) as
       { messages: typeof messages } | undefined;
-    const system = {
-      role: "system" as const,
-      content: "",
-      timestamp: 0,
-      sections: Object.fromEntries(
-        Object.entries(sections).map(([name, text]) => [name, `<${name}>\n${text}\n</${name}>`]),
-      ),
-    };
-    const projected = [system, ...(result?.messages ?? messages)];
-    // Pi restores system messages before running its second context phase.
-    hooks.run("context_with_system", { messages: projected }, ctx(provider));
-    for (const message of projected) {
-      if (message.role === "user") expect(message).not.toHaveProperty("yaatAcpReminder");
-      if (message.role === "custom") expect(message.details).not.toHaveProperty("yaatAcpReminder");
-    }
-    return convertToLlm(projected).flatMap((m) => (m.role === "user" ? [m.content] : []));
+    const sections = Object.fromEntries(
+      Object.entries(options.sections).map(([k, v]) => [k, `<${k}>\n${v}\n</${k}>`]),
+    );
+    const copy = [
+      { role: "system" as const, timestamp: 0, content: "", sections },
+      ...(result?.messages ?? messages),
+    ];
+    hooks.run("context_with_system", { messages: copy }, { ...ctx(), model: { provider: model } });
+    return convertToLlm(copy).flatMap((m) => (m.role === "user" ? [m.content] : []));
   };
-  const checkpoint = '{"type":"CHECKPOINT"}\n';
-  // Even if a transcript exists at the escaped path, the registry cannot address it.
-  const escaped = acpTranscriptFile("../escape");
-  mkdirSync(dirname(escaped), { recursive: true });
-  writeFileSync(escaped, checkpoint);
-  for (const registry of [undefined, "{", "{}", binding("../escape"), binding()]) {
-    if (registry !== undefined) writeFileSync(acpSessionRegistry, registry);
+  const native = { id: session.getSessionId(), file: session.getSessionFile()! };
+  const receipt = dispatchAttempt({ inputId: "manual", text }, 0, native, dir);
+  await before(text, "openai-codex");
+  expect(end(user(text))).toBeUndefined();
+  await before();
+  hooks.run("agent_settled", { aborted: true });
+  expect(end(user(text))).toBeUndefined();
+  await before();
+  const ordinary = end(user(text))!;
+  expect(ordinary).toMatchObject({
+    content: user(text).content,
+    yaatAcpReminder: { checkpoints: 1 },
+  });
+  session.appendMessage(ordinary);
+  expect(persistedInput(receipt, dir, text)).toBe(true);
+  await before();
+  expect(end(user(text))).toBeUndefined();
+  session.appendMessage(user(text));
+  const baseline = project();
+  expect(baseline).toEqual([
+    [
+      { type: "text", text: expect.stringContaining("MUST NOT call `ask_question`") as unknown },
+      ...user(text).content,
+    ],
+    user(text).content,
+  ]);
+  session = SessionManager.open(native.file);
+  hooks = await fixture(undefined, dir);
+  await before();
+  expect(end(user(text))).toBeUndefined();
+  expect(JSON.stringify(project())).toBe(JSON.stringify(baseline));
+
+  hooks.send(panelToolset(1, { instructions: "replacement role", tools: [] }));
+  await vi.waitFor(async () => {
     await before();
-    expect(bindUser()).toBeUndefined();
-  }
-  writeFileSync(file, '{"type":"message","text":"CHECKPOINT"}\n{"type":"CHECKPOINT"\n');
-  await before();
-  expect(bindUser()).toBeUndefined();
-  // Finish a torn line after a chunk boundary, without counting it in advance.
-  appendFileSync(file, `{"padding":"${"é".repeat(34000)}","type":"CHECKPOINT"}`);
-  await before();
-  expect(bindUser()).toBeUndefined();
-  appendFileSync(file, "\n");
-  for (const provider of ["openai-codex", "kimi-for-coding"]) {
-    await before(provider);
-    expect(bindUser()).toBeUndefined();
-  }
-  await before();
-  h.run("agent_settled", { aborted: true });
-  expect(bindUser()).toBeUndefined();
-  await before();
-  const native = { id: sessionManager.getSessionId(), file: sessionManager.getSessionFile()! };
-  const attempt = dispatchAttempt({ inputId: "manual", text: request }, 0, native, dir);
-  const ordinary = bindUser();
-  expect(ordinary).toMatchObject({ content: user.content, yaatAcpReminder: { checkpoints: 1 } });
-  appendUser(ordinary);
-  expect(persistedInput(attempt, dir, request)).toBe(true);
-  const prefix = project();
-  expect(prefix[0]).toEqual([
-    {
-      type: "text",
-      text: expect.stringMatching(
-        /session instructions \(reminder\)[\s\S]*panel[\s\S]*MUST NOT call `ask_question`/,
-      ) as unknown,
-    },
-    ...user.content,
-  ]);
-  expect(project()).toEqual(prefix); // Retry projects the same prefix; it does not persist it.
-  expect(project(h, "openai-codex")).toEqual([user.content]);
-  await before();
-  expect(bindUser()).toBeUndefined();
-  appendUser();
-
-  // The second checkpoint is first observed by a new Pi extension after retirement.
-  appendFileSync(file, checkpoint);
-  sessionManager = SessionManager.open(native.file);
-  const resumed = await fixture(undefined, dir);
-  resumed.send(panelToolset(1, { instructions: "current panel role", tools: [] }));
-  await vi.waitFor(() => expect(resumed.frames.some((f) => f.kind === "ready")).toBe(true));
-  const pair = { userText: request, panelContext: "worker reports", reportId: "report-1" };
-  resumed.run("input", { source: "rpc", text: encodePiPairedPrompt(pair, "offline") });
-  const { message: custom } = (await before("antigravity-acp", resumed)) as {
-    message: { customType: string; content: string; display: boolean; details: unknown };
-  };
-  expect(bindUser(resumed)).toBeUndefined();
-  expect(custom).toMatchObject({
-    customType: PI_PANEL_CONTEXT_TYPE,
-    details: { yaatAcpReminder: { checkpoints: 2 } },
+    expect(options.sections.agent_team_panel).toBe("replacement role");
   });
-  const report = dispatchAttempt(
-    { inputId: "report", text: request, reportId: pair.reportId },
-    1,
-    native,
-    dir,
-  );
-  appendUser();
-  sessionManager.appendCustomMessageEntry(
-    custom.customType,
-    custom.content,
-    custom.display,
-    custom.details,
-  );
-  expect(hasPersistedPiReport(report, dir)).toBe(true);
-  const pairedPrefix = project(resumed);
-  // ACP has not rebuilt or updated its registry yet. Only the current panel
-  // reminder belongs in the request, not the old role in reconstructed history.
-  expect(pairedPrefix.slice(0, -1)).toEqual([user.content, user.content, user.content]);
-  expect(pairedPrefix.at(-1)).toEqual([
-    {
-      type: "text",
-      text: expect.stringMatching(/current panel role[\s\S]*worker reports$/) as unknown,
-    },
-  ]);
-  expect(sessionManager.buildSessionContext().messages.at(-1)).toMatchObject({
-    content: pair.panelContext,
-  });
-
-  sessionManager = SessionManager.open(native.file);
-  const reloaded = await fixture(undefined, dir);
-  reloaded.send(panelToolset(1, { instructions: "current panel role", tools: [] }));
-  await vi.waitFor(() => expect(reloaded.frames.some((f) => f.kind === "ready")).toBe(true));
-  await before("antigravity-acp", reloaded);
-  expect(bindUser(reloaded)).toBeUndefined();
-  appendUser();
-  // User fingerprints hash {role, content}, ignoring timestamp. Identical ordered
-  // content is stronger than hash equality and includes the original image blocks.
-  const baseline = [...pairedPrefix, user.content];
-  expect(JSON.stringify(project(reloaded))).toBe(JSON.stringify(baseline));
-
+  const staleHistory = [user(text).content, user(text).content];
+  expect(project()).toEqual(staleHistory);
   appendFileSync(file, checkpoint);
-  const signed = (inputId: string, supersedes: string[]) =>
+  const signed = (id: string, supersedes: string[]) =>
     signPiRecoveryPrompt(
       {
-        inputId,
-        text: inputId,
+        inputId: id,
+        text: id,
         recovery: { outageId: "outage", supersedes },
       },
       "offline",
     );
   const failed = signed("failed", []);
-  await before("antigravity-acp", reloaded, failed);
-  const failedInput = bindUser(reloaded, { ...user, content: [{ type: "text", text: failed }] });
-  expect(failedInput).toMatchObject({ yaatAcpReminder: { checkpoints: 3 } });
-  appendUser(failedInput);
-  sessionManager.appendMessage({
-    role: "assistant",
-    api: "openai-responses",
-    provider: "antigravity-acp",
-    model: "test",
-    content: [],
-    stopReason: "error",
-    timestamp: 2,
-    usage: {
-      input: 0,
-      output: 0,
-      cacheRead: 0,
-      cacheWrite: 0,
-      totalTokens: 0,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-    },
-  });
-  const recovered = signed("recovered", ["failed"]);
-  reloaded.run("input", {
-    source: "rpc",
-    text: encodePiPairedPrompt({ ...pair, userText: recovered }, "offline"),
-  });
-  const retry = (await before("antigravity-acp", reloaded, recovered)) as {
-    message: typeof custom;
-  };
-  expect(retry.message.details).toMatchObject({ yaatAcpReminder: { checkpoints: 3 } });
-  appendUser(bindUser(reloaded, { ...user, content: [{ type: "text", text: recovered }] }));
-  sessionManager.appendCustomMessageEntry(
-    PI_PANEL_CONTEXT_TYPE,
-    pair.panelContext,
-    true,
-    retry.message.details,
+  await before(failed);
+  const failedInput = end(user(failed))!;
+  expect(failedInput).toMatchObject({ yaatAcpReminder: { checkpoints: 2 } });
+  session.appendMessage(failedInput);
+  const failure = piFrames("messages/retry-failed").find(
+    (f) => f.type === "message_end" && f.message?.stopReason === "error",
   );
-  const recoveredContext = project(reloaded);
-  expect(recoveredContext.slice(0, -1)).toEqual([
-    ...baseline,
-    [{ type: "text", text: "recovered" }],
+  session.appendMessage(failure!.message as unknown as AssistantMessage);
+
+  const retry = signed("recovered", ["failed"]);
+  const pair = { userText: retry, panelContext: "worker reports", reportId: "report-1" };
+  hooks.run("input", { source: "rpc", text: encodePiPairedPrompt(pair, "offline") });
+  const { message } = (await before(retry)) as {
+    message: { customType: string; content: string; display: boolean; details: unknown };
+  };
+  expect(message).toMatchObject({
+    customType: PI_PANEL_CONTEXT_TYPE,
+    details: { yaatAcpReminder: { checkpoints: 2 } },
+  });
+  const report = dispatchAttempt(
+    { inputId: "report", text: "recovered", reportId: pair.reportId },
+    1,
+    native,
+    dir,
+  );
+  const recovered = end(user(retry))!;
+  expect(recovered).not.toHaveProperty("yaatAcpReminder");
+  session.appendMessage(recovered);
+  session.appendCustomMessageEntry(
+    message.customType,
+    message.content,
+    message.display,
+    message.details,
+  );
+  expect(hasPersistedPiReport(report, dir)).toBe(true);
+  const projected = project();
+  expect(projected.slice(0, -1)).toEqual([...staleHistory, user("recovered").content]);
+  expect(projected.at(-1)).toEqual([
+    {
+      type: "text",
+      text: expect.stringMatching(/replacement role[\s\S]*worker reports$/) as unknown,
+    },
   ]);
+  session = SessionManager.open(native.file);
+  expect(acpCheckpointDetector(dir)(session, options.sections)).toBeUndefined();
+  expect(project()).toEqual(projected);
   const bare = [
-    user.content,
-    user.content,
-    user.content,
-    [{ type: "text", text: pair.panelContext }],
-    user.content,
-    [{ type: "text", text: "recovered" }],
+    ...staleHistory,
+    user("recovered").content,
     [{ type: "text", text: pair.panelContext }],
   ];
-  expect(recoveredContext.at(-1)).not.toEqual(bare.at(-1));
-  expect(project(reloaded, "openai-codex")).toEqual(bare);
-  // Instructions did not change; the checkpoint bindings did.
-  writeFileSync(acpSessionRegistry, binding("abcdef00-abcd-1234-1234-123456789abc"));
-  expect(project(reloaded)).toEqual(bare);
+  expect(project("openai-codex")).toEqual(bare);
+  bind("abcdef00-abcd-1234-1234-123456789abc");
+  expect(project()).toEqual(bare);
 });
 it("keeps native rate-limit evidence on its own failed response", async () => {
   const h = await fixture();

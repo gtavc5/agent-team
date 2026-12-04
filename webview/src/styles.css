@@ -656,6 +656,13 @@ button {
 .quota-row-toggle[aria-expanded="true"] > .quota-caret {
   transform: rotate(90deg);
 }
+.ws-group-title {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+}
 .ws-group-label {
   flex: 0 1 auto;
   min-width: 0;
@@ -682,7 +689,7 @@ button {
   /* Shrinks before the project name does. */
   flex: 0 4 auto;
   min-width: 0;
-  max-width: 35%;
+  max-width: 35cqi;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -783,6 +790,9 @@ button {
   .ws-group-header:has(.ws-group-attention, .session-attention) {
     flex-wrap: wrap;
     row-gap: 2px;
+  }
+  .ws-group-header:has(.ws-group-attention, .session-attention) .ws-group-title {
+    flex: 1 1 0;
   }
   .ws-group-header:has(.ws-group-attention, .session-attention) .ws-group-label {
     flex: 3 1 0;
@@ -6340,6 +6350,9 @@ button.from-author {
 }
 :is(.ws-group-sealed, .bp-sealed, .ap-readonly) {
   font-size: var(--fs-tag);
+}
+.ws-group-sealed {
+  align-self: center;
 }
 .ws-group-sealed,
 .bp-sealed {

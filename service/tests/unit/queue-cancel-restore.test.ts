@@ -1,7 +1,7 @@
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type WebSocket from "ws";
 import { Server } from "../../src/server/server";
-import { HostRegistry, type BoundarySteer } from "../../src/session/host";
+import type { BoundarySteer } from "../../src/session/host";
 import type { SessionConfig } from "../../src/session/types";
 import {
   Workspace,
@@ -10,16 +10,17 @@ import {
 } from "../../src/workspace/workspace";
 import { toWireMessage } from "../../src/workspace/summary";
 import { FakeHost, FakeSession } from "./fakes";
-import { createWorkspace } from "./helpers/workspace-fixture";
+import {
+  createWorkspace,
+  workspaceCallbacks,
+  workspaceRegistry,
+} from "./helpers/workspace-fixture";
 
 async function queuedWorkspace(callbacks: Partial<WorkspaceCallbacks> = {}) {
   const host = new FakeHost();
-  const registry = new HostRegistry();
-  registry.register(host);
+  const registry = workspaceRegistry(host);
   const ws = new Workspace("ws-1", "test", "project", "local", "/tmp", registry, {
-    onNewMessage: () => {},
-    onStreamEvent: () => {},
-    onMessageDone: () => {},
+    ...workspaceCallbacks,
     ...callbacks,
   });
   const agent = ws.addAgent("Alpha", "gpt-5.6-terra", "A", "#888", { backend: "codex" });

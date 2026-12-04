@@ -2,7 +2,8 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { fstatSync, readSync } from "node:fs";
 import { acpProfileLayout } from "../../storage/layout";
-import { readBounded, readRegular } from "../../storage/regular";
+import { readAcpBindings } from "../../storage/acp-registry";
+import { readRegular } from "../../storage/regular";
 import {
   PI_PANEL_CONTEXT_TYPE,
   supersededPiRecoveryTurns,
@@ -11,8 +12,6 @@ import {
 import { count, optional, parseJson, row } from "../pi-values";
 
 export type AcpReminder = { acpSessionId: string; checkpoints: number; text: string };
-const uuid = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
-const registryLimit = 2 * 1024 * 1024;
 const lineLimit = 8 * 1024 * 1024;
 const sectionNames = ["agent_team_panel", "provider_panel"] as const;
 
@@ -23,17 +22,8 @@ function reminderText(sections: (string | undefined)[]) {
 
 export function readAcpSessionId(piAgentDir: string | undefined, piSessionId: string) {
   if (!piAgentDir) return;
-  return optional(() => {
-    const { bytes } = readBounded(
-      acpProfileLayout(piAgentDir).acpSessionRegistry,
-      registryLimit,
-      "Oversized ACP registry",
-    );
-    const records = parseJson(bytes.toString());
-    if (!Array.isArray(records)) return;
-    const { acpSessionId } = row(records.find((record) => row(record).piSessionId === piSessionId));
-    if (typeof acpSessionId === "string" && uuid.test(acpSessionId)) return acpSessionId;
-  });
+  const registry = readAcpBindings(acpProfileLayout(piAgentDir).acpSessionRegistry);
+  return registry.bindings?.get(piSessionId);
 }
 
 type Cursor = { file: string; identity: string; offset: number; checkpoints: number };

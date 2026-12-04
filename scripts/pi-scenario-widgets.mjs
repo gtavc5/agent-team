@@ -2,31 +2,43 @@ import { parseJsonLine, writeJsonl } from "./capture-io.ts";
 import path from "node:path";
 import { sanitizer } from "./capture-pi.ts";
 
-const launch = "pi-e2e-launch:widgetbusy";
+const launch = "pi-e2e-launch:busy";
+const wakeLaunch = "pi-e2e-launch:widgetwake";
 const hold = "pi-e2e-hold-parent";
 const inspect = "/subagents-inspect-rpc fixture-request";
 const asyncPrefix = "PI_SUBAGENT_ASYNC_JSON:";
 const inspectPrefix = "PI_SUBAGENT_INSPECT_JSON:";
 
-// The deterministic scenario may deliver a worker report after the held
-// parent settles and before Pi starts the separate native wake.
-export function widgetClip(clip, runId) {
+// The v2 scenario uses a second run whose children stay gated until its parent is idle.
+export function widgetClip(clip, runId, wakeStart) {
   const held = clip.findIndex((r) => r.sent?.message === hold);
   const parentEnd = clip.findIndex(
     ({ frame: f }, i) => i > held && f?.command === "get_session_stats",
   );
+  const wakeBoundary =
+    wakeStart === undefined
+      ? parentEnd
+      : clip.findIndex(({ frame: f }, i) => i > wakeStart && f?.type === "agent_settled");
   const notice = clip.findIndex(
     ({ frame: f }, i) =>
-      i > parentEnd &&
+      i > wakeBoundary &&
       f?.type === "message_start" &&
       f.message?.customType === "subagent-notify" &&
-      f.message.details.runs.some((r) => r.runId === runId),
+      f.message.details?.runs?.some((r) => r.runId === runId),
   );
   const wake = clip.findLastIndex(({ frame: f }, i) => i < notice && f?.type === "agent_start");
   const end = clip.findIndex(({ frame: f }, i) => i > wake && f?.type === "agent_settled");
-  if (held < 0 || parentEnd < 0 || wake <= parentEnd || end <= notice)
+  if (
+    held < 0 ||
+    parentEnd < 0 ||
+    wakeBoundary < parentEnd ||
+    wake <= wakeBoundary ||
+    end <= notice
+  )
     throw new Error("Missing native wake or settlement");
   const native = clip.slice(wake, end + 1);
+  if (clip[notice].frame.message.details.runs.length !== 1)
+    throw new Error("Native wake contains unrelated run notices");
   if (native.some(({ frame: f }) => f?.type === "message_start" && f.message?.role === "user"))
     throw new Error("Native notice arrived in a user turn, not a separate wake");
   // Shutdown can preempt the wake's stats RPC. The recorded settlement is the boundary.
@@ -44,13 +56,18 @@ export function extractScenarioWidgets(sessions, snap, versions) {
   if (!session) throw new Error("No gated parent RPC trace");
   const start = session.findIndex((r) => r.sent?.message === launch);
   const clip = session.slice(start);
-  const tool = clip.find(
-    ({ frame: f }) => f?.type === "tool_execution_end" && f.toolName === "subagent",
-  )?.frame;
-  const runId = tool?.result.details.asyncId;
-  if (!runId) throw new Error("No gated run launch receipt");
+  const wakeStart = clip.findIndex((r) => r.sent?.message === wakeLaunch);
+  const runAt = (index) =>
+    clip
+      .slice(index)
+      .find(({ frame: f }) => f?.type === "tool_execution_end" && f.toolName === "subagent")?.frame
+      .result.details.asyncId;
+  const runId = runAt(0);
+  const wakeId = wakeStart > 0 && runAt(wakeStart);
+  if (!runId || !wakeId || runId === wakeId) throw new Error("Missing distinct gated run receipts");
   const slots = new Map([
     [runId, "fixture-run"],
+    [wakeId, "fixture-wake-run"],
     ["task-1", "child-1"],
     ["task-2", "child-2"],
   ]);
@@ -60,7 +77,7 @@ export function extractScenarioWidgets(sessions, snap, versions) {
   let parentBusy = false;
   let inspectReply = false;
   let inspectClear = false;
-  for (const { at, sent, frame: f } of widgetClip(clip, runId)) {
+  for (const { at, sent, frame: f } of widgetClip(clip, wakeId, wakeStart)) {
     const add = (entry) => rows.push({ t: at - clip[0].at, ...entry });
     if (sent?.type === "prompt") {
       const { message } = sent;
@@ -198,7 +215,9 @@ export function extractScenarioWidgets(sessions, snap, versions) {
     if (
       (f.type === "response" && ["prompt", "get_session_stats"].includes(f.command)) ||
       ["agent_start", "agent_end", "agent_settled"].includes(f.type) ||
-      (f.type === "message_start" && f.message.customType === "subagent-notify")
+      (f.type === "message_start" &&
+        f.message.customType === "subagent-notify" &&
+        f.message.details?.runs?.some((run) => run.runId === wakeId))
     ) {
       const raw = { ...f };
       if (f.type === "response") delete raw.id; // Replay binds the request ID.
@@ -217,11 +236,12 @@ export function extractScenarioWidgets(sessions, snap, versions) {
     throw new Error("Incomplete native widget lifecycle");
   const header = {
     backend: "pi",
-    fixture: "subagents-widgets",
-    source: "Offline pi --mode rpc / installed pi-subagents; deterministic pi-e2e scenario excerpt",
+    fixture: "subagents-widgets-v2",
+    source:
+      "Offline pi --mode rpc / installed pi-subagents; deterministic pi-e2e scenario, separate gated runs",
     model: "pi-e2e/scenario",
     ...versions,
     recordedAt: new Date(clip[0].at).toISOString(),
   };
-  writeJsonl(path.join(snap, "pi/messages/subagents-widgets.jsonl"), [{ header }, ...rows]);
+  writeJsonl(path.join(snap, "pi/messages/subagents-widgets-v2.jsonl"), [{ header }, ...rows]);
 }

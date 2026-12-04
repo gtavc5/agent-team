@@ -11,7 +11,8 @@ import {
   saveWorkspace,
 } from "../../src/workspace/state";
 import { HistoryIndex } from "../../src/workspace/history-index";
-import type { Message, WorkspaceState } from "../../src/workspace/workspace";
+import type { WorkspaceState } from "../../src/workspace/workspace";
+import { historyMessage } from "./helpers/history";
 import { testDirectory } from "./helpers/temp-directory";
 import { emptyPiUsage } from "./helpers/pi-test-scenarios";
 
@@ -37,19 +38,14 @@ it("loads archived history on cold completion and indexes retained output under 
     runId,
     asyncDir: base,
   }));
-  const owner: Message = {
-    id: "owner",
-    kind: "agent",
+  const owner = historyMessage("owner", "Runner output", Date.now(), {
     agentId,
-    content: "Runner output",
-    status: "done",
-    timestamp: Date.now(),
     events: asyncTasks.map(({ taskId }) => ({
       kind: "subagent_start",
       content: "",
       subagent: { taskId, description: taskId, status: "running" },
     })),
-  };
+  });
   const state: WorkspaceState = {
     id: workspaceId,
     name: "archive",

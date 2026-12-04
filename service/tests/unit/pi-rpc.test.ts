@@ -3,9 +3,10 @@ import {
   prepareControlledPiAgentHome,
   type PrepareControlledPiAgentHomeOptions,
 } from "../../../scripts/fixtures/pi-test-home";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:net";
 import { once } from "node:events";
+import { setTimeout as processPollDelay } from "node:timers/promises";
 import * as fs from "node:fs";
 import { piFrame } from "../snap/pi-wire";
 import * as path from "node:path";
@@ -14,6 +15,8 @@ import { discoverLocalPiPackages, type PiPackageEntry } from "../../src/session/
 import { LfJsonLineDecoder, MAX_FRAME_BYTES, PiRpcClient } from "../../src/session/pi-rpc";
 import { createPiWireTransport } from "./helpers/pi-wire-harness";
 import { testDirectory } from "./helpers/temp-directory";
+
+vi.mock("node:timers/promises", { spy: true });
 
 function recordingClient() {
   const writes: Buffer[] = [];
@@ -144,33 +147,55 @@ describe("Pi RPC process-tree shutdown", () => {
       cwd,
       "localharness_external" + (process.platform === "win32" ? ".exe" : ""),
     );
-    fs.copyFileSync(process.execPath, leaf, fs.constants.COPYFILE_FICLONE);
+    // macOS ps reports the symlink name while dyld resolves Node’s original library paths.
+    if (process.platform === "darwin") fs.symlinkSync(process.execPath, leaf);
+    else fs.copyFileSync(process.execPath, leaf, fs.constants.COPYFILE_FICLONE);
+    const expectExited = (pid: number) => {
+      if (process.platform === "win32") {
+        expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+        return;
+      }
+      // POSIX can still list an exited orphan as a zombie.
+      const rows = execFileSync("ps", ["-axo", "pid=,stat="], { encoding: "utf8", timeout: 1000 });
+      expect(rows).not.toMatch(new RegExp(`^ *${pid} +[^Z\\s]`, "m"));
+    };
+    // Windows libuv kills non-detached children when their parent's job closes.
     fs.writeFileSync(
       file,
-      `const fs=require('node:fs'), child=require('node:child_process'), role=Number(process.argv[2]);
-      if(role===3){process.title='localharness_external'; fs.writeFileSync('ready','');}
-      else {const sub=child.spawn(role===2?${JSON.stringify(leaf)}:process.execPath,[__filename,String(role+1)],{detached:role<2,stdio:'ignore'});sub.unref();}
-      if(role===0){process.stdin.resume();process.stdin.on('end',()=>{fs.writeFileSync('eof','');process.exit(0)})}
-      else setInterval(()=>{if(fs.existsSync(role===3?'release':'eof')) {if(role===3) fs.writeFileSync('finished',''); process.exit(0);}},20);
+      `const fs=require('node:fs'),child=require('node:child_process'),role=Number(process.argv[2]);
+      if(role===3){process.title='localharness_external';fs.writeFileSync('harness.pid.tmp',String(process.pid));fs.renameSync('harness.pid.tmp','harness.pid');}
+      if(role<3){const next=child.spawn(role===2?${JSON.stringify(leaf)}:process.execPath,[__filename,String(role+1)],{detached:role<2||process.platform==='win32',stdio:'ignore'});
+        if(role<2)next.once('exit',code=>process.exit(code??1));next.unref();}
+      if(role===0)process.stdin.resume().once('end',()=>fs.writeFileSync('eof',''));
+      if(role>=2)setInterval(()=>{if(!fs.existsSync(__dirname))process.exit(1);if(!fs.existsSync(role===3?'release':'eof'))return;if(role===3)fs.writeFileSync('finished','');process.exit(0);},20);
       setTimeout(()=>process.exit(1),20000);`,
     );
     const proc = spawn(process.execPath, [file, "0"], { cwd, detached: true, stdio: "pipe" });
     const rpc = new PiRpcClient({ child: proc, stdin: proc.stdin, stdout: proc.stdout });
+    const release = path.join(cwd, "release"),
+      finished = path.join(cwd, "finished");
+    let harness: number | undefined;
+    let isolated: Promise<void> | undefined;
     try {
-      await vi.waitFor(() => expect(fs.existsSync(path.join(cwd, "ready"))).toBe(true), {
-        timeout: 5000,
-      });
+      const readPid = () => Number(fs.readFileSync(path.join(cwd, "harness.pid"), "utf8"));
+      harness = await vi.waitFor(readPid, { timeout: 5000 });
+      vi.mocked(processPollDelay).mockClear();
       const exited = once(proc, "exit");
-      const isolated = rpc
-        .isolateAcp()
-        .then(() => expect(fs.existsSync(path.join(cwd, "finished"))).toBe(true));
-      await exited;
-      expect(fs.existsSync(path.join(cwd, "finished"))).toBe(false);
-      fs.writeFileSync(path.join(cwd, "release"), "");
+      isolated = rpc.isolateAcp().then(() => expect(fs.existsSync(finished)).toBe(true));
+      void isolated.catch(() => {});
+      expect(await exited).toEqual([0, null]);
+      // The first poll delay after Pi's exit proves the remaining harness was observed.
+      await vi.waitFor(() => expect(processPollDelay).toHaveBeenCalled(), { timeout: 3000 });
+      expect(process.kill(harness, 0)).toBe(true);
+      expect(await Promise.race([isolated, Promise.resolve("pending")])).toBe("pending");
+      expect(fs.existsSync(finished)).toBe(false);
+      fs.writeFileSync(release, "");
       await isolated;
     } finally {
-      fs.writeFileSync(path.join(cwd, "release"), "");
+      fs.writeFileSync(release, "");
+      await isolated?.catch(() => {});
       await rpc.shutdown();
+      if (harness) await vi.waitFor(() => expectExited(harness!), { timeout: 3000 });
     }
   }, 20000);
   it("shuts down the spawned process tree, releasing the port held by its child", async () => {

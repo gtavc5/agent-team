@@ -55,7 +55,9 @@ function sourceStrings(text: string): string[] {
 function audit(text: string, source = false): string[] {
   const violations = new Set<string>();
   if (/\/Users\/|\/home\/|[a-z]:\\+Users\\+/i.test(text)) violations.add("host path");
-  if (/sk-|ghp_|AIza|ya29\.|Bearer [A-Za-z0-9._-]{20,}|BEGIN [^\r\n]*PRIVATE KEY/.test(text))
+  // These public fixture IDs contain the secret scanner's sk- prefix.
+  const credentials = text.replace(/\btask-[12]\b(?![\w.-])/g, " ");
+  if (/sk-|ghp_|AIza|ya29\.|Bearer [A-Za-z0-9._-]{20,}|BEGIN [^\r\n]*PRIVATE KEY/.test(credentials))
     violations.add("credential");
   if (/data:image\/|["']?\bdata\\?["']?\s*:\s*\\?["'][A-Za-z0-9+/_-]{101,}/i.test(text))
     violations.add("image payload");
@@ -98,7 +100,7 @@ function files(dir: string): string[] {
 describe("Pi golden fixture privacy sentinel", () => {
   it("audits every tape, snapshot and fixture source without printing sensitive matches", () => {
     const paths = [...files(PI_DIR), join(PI_DIR, "../pi-captures.ts")];
-    expect(paths.filter((file) => file.endsWith(".snap.md"))).toHaveLength(12);
+    expect(paths.filter((file) => file.endsWith(".snap.md"))).toHaveLength(13);
     for (const path of paths) {
       expect(path).toMatch(/\.(?:jsonl|snap\.md|ts)$/);
       expect(
@@ -154,6 +156,7 @@ describe("Pi golden fixture privacy sentinel", () => {
     ["host path", "/home/sentinel/work"],
     ["host path", "C:\\\\Users\\\\sentinel"],
     ["credential", "sk-synthetic-sentinel"],
+    ["credential", "task-1-secret"],
     ["credential", "ghp_synthetic"],
     ["credential", "AIzaSynthetic"],
     ["credential", "ya29.synthetic"],
@@ -182,7 +185,7 @@ describe("Pi golden fixture privacy sentinel", () => {
   it("allows documentation addresses, RFC1918 test hosts and reserved domains", () => {
     expect(
       audit(
-        "user@example.com api.synthetic.test 192.0.2.9 198.51.100.9 203.0.113.9 10.1.2.3 172.31.1.1 192.168.1.1 [2001:db8::9]",
+        "task-1 pi:run-1/task-2 user@example.com api.synthetic.test 192.0.2.9 198.51.100.9 203.0.113.9 10.1.2.3 172.31.1.1 192.168.1.1 [2001:db8::9]",
       ),
     ).toEqual([]);
   });

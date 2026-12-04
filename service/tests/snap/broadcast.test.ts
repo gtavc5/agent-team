@@ -145,6 +145,16 @@ function clientFold(frames: Frame[], mode: "each" | "hidden") {
   return { msgs, spans };
 }
 
+function expectLiveNotice(frames: Frame[], reply: ClientMessage, mode: "each" | "hidden") {
+  const done = frames.findIndex((f) => f.type === "message_done" && f.messageId === reply.id);
+  expect(done).toBeGreaterThan(0);
+  const live = clientFold(frames.slice(0, done), mode).msgs.find((m) => m.id === reply.id);
+  expect(live?.content).toBe(reply.content);
+  expect(live?.events?.filter((e) => e.kind === "notice")).toMatchObject(
+    (reply.events ?? []).filter((e) => e.kind === "notice"),
+  );
+}
+
 const FIXTURES: Array<[Backend, string]> = [
   ["codex", "tools"],
   ["pi", "basic-turn"],
@@ -153,6 +163,7 @@ const FIXTURES: Array<[Backend, string]> = [
   ["pi", "crash-and-restore"],
   ["pi", "pi-subagents-foreground"],
   ["pi", "pi-subagents-async"],
+  ["pi", "pi-subagents-busy"],
   ["pi", "panel-tools-roundtrip"],
 ];
 
@@ -241,8 +252,9 @@ describe("broadcast parity", () => {
       (e) => "frame" in e && (e.frame as { type: string }).type === "tool_execution_end",
     );
     // The status response may arrive before the model resumes after the launch.
-    const t = entries[launch].t + 2;
+    const t = entries[launch].t + 1;
     entries.splice(launch + 1, 0, { ...status, t });
+    for (const entry of entries.slice(launch + 2)) entry.t += 2;
     const { frames } = await captureBroadcast(
       "pi",
       { ...tape, entries },
@@ -253,43 +265,6 @@ describe("broadcast parity", () => {
     expect(updates.length).toBeGreaterThan(0);
     for (const update of updates)
       expect(update.agent).toMatchObject({ busy: true, lastStreamAt: base + entries[launch].t });
-  });
-
-  it("places a subagent followUp between replies in both the live stream and the reopened page", async () => {
-    const name = "pi-subagents-async";
-    const tape = readRecording(recordingPath("pi", name));
-    const fixture = await loadFixture("pi", name);
-    // Deliver the recorded completion as a followUp: same two assistant messages,
-    // without the intervening settlement, stats request and idle agent_start.
-    const types = tape.entries.map((e) => "frame" in e && (e.frame as { type: string }).type);
-    const entries = [
-      ...tape.entries.slice(0, types.indexOf("agent_settled")),
-      ...tape.entries.slice(types.lastIndexOf("agent_start") + 1),
-    ].filter((e) => !("step" in e && e.step.op === "check"));
-    const { frames, messages } = await captureBroadcast(
-      "pi",
-      { ...tape, entries },
-      {
-        ...fixture,
-        steps: fixture.steps.filter((s) => s.op !== "check"),
-      },
-    );
-    const replies = summarizeMessages(messages.filter((m) => m.kind === "agent"));
-    expect(replies).toHaveLength(1);
-    const [snapshot] = replies;
-    const beforeDone = frames.findIndex(
-      (f) => f.type === "message_done" && f.messageId === snapshot.id,
-    );
-    expect(beforeDone).toBeGreaterThan(0);
-    const live = clientFold(frames.slice(0, beforeDone), "each").msgs.find(
-      (m) => m.id === snapshot.id,
-    )!;
-    for (const reply of [live, snapshot]) {
-      expect(reply.content).toBe("x".repeat(44));
-      expect(reply.events?.filter((e) => e.kind === "notice")).toMatchObject([
-        { level: "wakeup", content: "Pi carried on", contentOffset: 32 },
-      ]);
-    }
   });
 
   for (const [backend, name] of FIXTURES) {
@@ -339,6 +314,12 @@ describe("broadcast parity", () => {
             expect(spans.every((span) => span.closedBy === "thinking_delta")).toBe(true);
           }
         }
+        if (name === "pi-subagents-busy")
+          expectLiveNotice(
+            frames,
+            summarizeMessages(messages).find((message) => message.kind === "agent")!,
+            mode,
+          );
         if (name.startsWith("pi-subagents-")) {
           const done = frames.filter(
             (f) => f.type === "stream_event" && (f.event as StreamEvent).kind === "subagent_done",
@@ -347,24 +328,27 @@ describe("broadcast parity", () => {
           const registry = new HostRegistry();
           registry.register(new LocalHost("local", "Local"));
           const reopened = Workspace.fromState(clone(workspaceState), registry).getInfo();
-          for (const frame of done) {
+          const previews =
+            name === "pi-subagents-foreground" ? [["hold_fixture"], ["bash", "bash"]] : [[], []];
+          for (const [child, frame] of done.entries()) {
+            const toolNames = previews[child];
             const subagent = (frame.event as StreamEvent).subagent!;
-            expect(subagent.eventCount ?? 0).toBe(0);
+            expect(subagent.eventCount ?? 0).toBe(toolNames.length);
             expect(subagent.events).toBeUndefined();
             const index = messages.findIndex((m) => m.id === frame.messageId);
             const taskId = subagent.taskId;
-            const page = readTracePage(1, messages[index].events, taskId, { limit: 1 });
+            const page = readTracePage(1, messages[index].events, taskId, { limit: 2 });
             expect(page).toMatchObject({
-              events: [],
+              events: toolNames.map((toolName) => ({ kind: "tool_use", toolName })),
               result: subagent.summary,
-              totalEvents: 0,
+              totalEvents: toolNames.length,
               revision: subagent.transcriptRevision,
               hasMore: false,
               truncated: false,
             });
             expect(page.result).toMatch(/^x+$/);
             const restored = reopened.messages.find((m) => m.id === frame.messageId);
-            expect(readTracePage(1, restored?.events, taskId, { limit: 1 })).toEqual(page);
+            expect(readTracePage(1, restored?.events, taskId, { limit: 2 })).toEqual(page);
             const cards = (events: ClientMessage["events"]) =>
               splitEvents(events ?? []).subagents.map((e) => e.subagent);
             expect(clone(cards(msgs[index].events))).toEqual(

@@ -128,6 +128,11 @@ export function useTranscriptWindow({
     }
     return [...result].sort((a, b) => a - b);
   }, [geometry.indexById, range.start, range.end, scroller, workspaceId]);
+  const windowed = messages.length > WINDOW_ROWS;
+  const reflowing = useCallback(() => {
+    const list = content.current;
+    return windowed && !!list && list.clientWidth !== box.width;
+  }, [box.width, windowed]);
   const measureRows = useCallback(() => {
     const list = content.current;
     if (!list?.clientWidth) return;
@@ -342,6 +347,7 @@ export function useTranscriptWindow({
     indices,
     range,
     pendingRestore,
+    reflowing,
     moveTo,
     track,
     tabAcrossWindow,

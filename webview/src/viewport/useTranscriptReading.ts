@@ -109,7 +109,7 @@ export function useTranscriptReading({
     scroller: messagesContainerRef,
     onRowsResize: reconcileTailSlack,
   });
-  const { moveTo: setTranscriptPosition } = transcript;
+  const { moveTo: setTranscriptPosition, reflowing } = transcript;
   const jumpHighlightTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const clearJumpHighlight = useCallback(() => {
     clearTimeout(jumpHighlightTimerRef.current);
@@ -275,7 +275,16 @@ export function useTranscriptReading({
 
   const onMessagesScrollTrack = () => {
     const el = messagesContainerRef.current;
+    // Rewrapping a tall row can clamp scrollTop to the old window's end.
+    // Its width observer restores the reader against the new spacers.
     if (!el) return;
+    if (
+      !stuckToBottomRef.current &&
+      el.scrollTop < lastScrollTopRef.current &&
+      isAtBottom(el, 1) &&
+      reflowing()
+    )
+      return;
     const anchor = anchorRef.current;
     if (anchor && anchor.wsId === activeWsIdRef.current) {
       // Keep the reader's latest position if they scroll while a page is in flight.
@@ -321,7 +330,7 @@ export function useTranscriptReading({
       const nextHeight = el.clientHeight;
       const nextRange = el.scrollHeight - nextHeight;
       const gap = nextRange - el.scrollTop;
-      if (readingSession.current === activeWsIdRef.current) {
+      if (readingSession.current === activeWsIdRef.current && !reflowing()) {
         // A collapse or taller viewport can reach the end without a scroll
         // event. Never reattach a historical reader because content grew.
         if (!hadSlack && !stuckToBottomRef.current && nextRange < range && gap <= 8) {
@@ -358,7 +367,7 @@ export function useTranscriptReading({
     ro.observe(el);
     if (el.firstElementChild) ro.observe(el.firstElementChild);
     return () => ro.disconnect();
-  }, [activeWs?.id, reconcileTailSlack, saveReadingPosition, syncLatestVisible]);
+  }, [activeWs?.id, reconcileTailSlack, reflowing, saveReadingPosition, syncLatestVisible]);
 
   const followTail = useCallback(
     (el: HTMLElement) => {

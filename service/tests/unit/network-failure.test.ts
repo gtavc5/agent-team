@@ -92,6 +92,8 @@ describe("classifyNetworkFailure", () => {
       expect(classify(kind, 502), kind).toBe("transient");
       expect(classify(kind, 503), kind).toBe("not-transient");
     }
+    for (const kind of ["upstream_error", "proxy_error"])
+      expect(classify(kind, 502)).toBe("not-transient");
     expect(classify("circuit_breaker", 503)).toBe("transient");
     expect(classify("circuit_breaker", 502)).toBe("not-transient");
     expect(classify("circuit_breaker", 503, "Retry cancelled")).toBe("not-transient");

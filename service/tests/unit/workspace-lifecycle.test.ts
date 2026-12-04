@@ -238,6 +238,12 @@ describe("Workspace model switching", () => {
       reply: "**A** runs on **Terra** (`gpt-5.6-terra`).\nAvailable: **gpt-5.6-terra**",
       empty: true,
     },
+    {
+      prompt: "/fast on",
+      reply: "Fast mode in this session for **A** turned **on**.",
+      empty: true,
+    },
+    { prompt: "/fast on", reply: "Fast mode for **A** turned **on**.", empty: true },
     { prompt: "hello", reply: "Hi there.", empty: false },
   ])("recognizes pre-upgrade history after '$prompt'", async ({ prompt, reply, empty }) => {
     const { ws, host, agent } = makeWorkspace();

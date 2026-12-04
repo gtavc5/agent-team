@@ -6,11 +6,10 @@ import { LocalHost } from "../../src/session/host";
 import { ReadOnlyLegacySession } from "../../src/session/legacy";
 import { PiSession } from "../../src/session/pi";
 import type { AnyBackend, SessionState } from "../../src/session/types";
-import { HostRegistry } from "../../src/session/host";
-import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
 import { mergeLocalCommands } from "../../src/server/commands";
 import { Server } from "../../src/server/server";
 import { FakeHost } from "./fakes";
+import { createWorkspace } from "./helpers/workspace-fixture";
 
 const usage = {
   input_tokens: 12,
@@ -116,15 +115,7 @@ describe("Legacy backend compatibility", () => {
       ),
     ).toBe(false);
     const host = new FakeHost();
-    const registry = new HostRegistry();
-    registry.register(host);
-    const cb: WorkspaceCallbacks = {
-      onNewMessage: () => {},
-      onStreamEvent: () => {},
-      onMessageDone: () => {},
-    };
-    const ws = new Workspace("ws", "test", "project", "local", "/tmp", registry, cb);
-    ws.addAgent("A", "gpt-6-astra", "A", "#fff", { backend: "codex" });
+    const { ws } = createWorkspace(host, {}, "gpt-6-astra");
     await ws.sendMessage("/goal finish everything");
     expect(host.lastSession?.sent).toEqual([]);
     expect(host.lastSession?.getState().config.goal).toBeUndefined();

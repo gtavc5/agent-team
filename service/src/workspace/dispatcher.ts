@@ -34,6 +34,26 @@ export type AcpInterruption = {
   refusalText: string;
 };
 
+// Only a fresh, unfinished input can be retried. Progress and report receipts
+// require continuation on the new process so accepted work is never replayed.
+export function acpResume(
+  input: TurnInput | undefined,
+  envelope: PromptEnvelope | undefined,
+  { available, repeated, progress }: { available: boolean; repeated: boolean; progress: boolean },
+): PromptEnvelope | "continue" | undefined {
+  if (
+    !available ||
+    repeated ||
+    !envelope ||
+    !input ||
+    input.stopped ||
+    input.finished ||
+    input.recovery
+  )
+    return;
+  return progress || envelope.reportId ? "continue" : envelope;
+}
+
 type DispatchResult = "done" | "error" | "outcome_unknown";
 
 type ManualInput = Pick<Message, "images" | "forwardRef" | "quote"> & {
@@ -157,7 +177,7 @@ export function genId(prefix: string): string {
 export class WorkspaceDispatcher {
   private readonly scheduledTurns = new ScheduledTurns();
   private readonly openings = new WeakMap<AgentEntry, OpeningPrompt>();
-  private readonly resumeAcp = new WeakMap<AgentEntry, { replay?: PromptEnvelope }>();
+  private readonly resumeAcp = new WeakMap<AgentEntry, PromptEnvelope | "continue">();
   private readonly resumedInputs = new WeakSet<TurnInput>();
   private readonly recoveryProbes = new WeakSet<AgentEntry>();
   private readonly promotedTurns = new Map<Message, string>();
@@ -1168,23 +1188,13 @@ export class WorkspaceDispatcher {
   isolateAcp(entry: AgentEntry, interruption: AcpInterruption, progress: boolean) {
     const { id } = entry.info;
     const repeated = !!entry.input && this.resumedInputs.has(entry.input);
-    const retry = !!(
-      interruption.retry &&
-      entry.input &&
-      !repeated &&
-      !entry.input.stopped &&
-      !entry.input.finished &&
-      !entry.input.recovery &&
-      !this.workspace.leadOutage &&
-      !this.workspace.isArchived &&
-      this.isWritable()
-    );
-    if (retry) {
-      // Use the accepted turn, not rate-limit state (which excludes scheduled prompts).
-      // Report delivery has its own exactly-once receipt; continue rather than replay its marker.
-      this.resumeAcp.set(entry, {
-        replay: !progress && !interruption.retry?.reportId ? interruption.retry : undefined,
-      });
+    const resume = acpResume(entry.input, interruption.retry, {
+      available: !this.workspace.leadOutage && !this.workspace.isArchived && this.isWritable(),
+      repeated,
+      progress,
+    });
+    if (resume) {
+      this.resumeAcp.set(entry, resume);
       entry.retryPending = true;
       this.cb?.onAgentUpdated?.(this.workspace.id, this.workspace.agentInfo(entry), true);
     }
@@ -1205,7 +1215,7 @@ export class WorkspaceDispatcher {
         }
       },
     );
-    return { retry, repeated };
+    return { retry: !!resume, repeated };
   }
 
   dropRetry(entry: AgentEntry): void {
@@ -1228,14 +1238,15 @@ export class WorkspaceDispatcher {
     if (acp) {
       if (this.workspace.leadOutage || entry.input?.stopped) return false;
       if (entry.input) this.resumedInputs.add(entry.input);
-      const { replay } = acp;
+      const replay = acp !== "continue";
       this.workspace.postSystemMessage(
         `↻ **${entry.info.name}**: ACP interrupted the turn. ${replay ? "Retrying the original input once" : "Resuming once without repeating completed actions"} on a fresh process.`,
       );
       void this.dispatchPrompt(
         entry,
-        replay ??
-          "[From the panel] ACP interrupted your turn. Continue where you left off. Do not repeat completed actions.",
+        replay
+          ? acp
+          : "[From the panel] ACP interrupted your turn. Continue where you left off. Do not repeat completed actions.",
         undefined,
         undefined,
         "retry",

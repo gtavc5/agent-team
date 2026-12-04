@@ -285,6 +285,7 @@ it.each(["gpt-6-astra[1m]", "deepseek-v4-pro"])(
       expect(session.sent).toEqual([]);
       return;
     }
+    expect(agentMsgs().at(-1)?.content).toContain("Fast mode in this session for ");
     expect(ws.getInfo(false).agents[0].fast).toBe(true);
     await ws.sendMessage("hello");
     emit({ kind: "text_delta", content: "hi" });

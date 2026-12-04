@@ -4,7 +4,7 @@ import { readTracePage } from "../../shared/subagent-trace";
 import { MessageItem } from "../src/chat/messages";
 import type { CommandInfo, UiDialogRequest } from "../src/state/useServer";
 import { CreateProjectDialog } from "../src/workspace/dialogs";
-import { initFrame, messagePage } from "./fakeSocket";
+import { initFrame, messagePage, type FakeSocket } from "./fakeSocket";
 import { agent, message, project, subagentEvent, workspace } from "./helpers/fixtures";
 import { stubAppSocket } from "./helpers/projectApp";
 import { latestSocket, mountServerHook, mountStateApp, receive } from "./helpers/stateTestKit";
@@ -33,6 +33,10 @@ const dialog: UiDialogRequest = {
   createdAt: Date.now(),
   expiresAt: Date.now() + 60_000,
 };
+
+function tracePage(request: Record<string, unknown>, events: Parameters<typeof readTracePage>[1]) {
+  return readTracePage(request.requestId as number, events, request.taskId as string, request);
+}
 
 function reconnect() {
   act(() => {
@@ -80,17 +84,14 @@ it("routes out-of-order Pi trace pages to the exact sibling and owner across rec
   for (const name of ["Alpha", "Beta", "Other Alpha"]) {
     fireEvent.click(view.getByRole("button", { name: `Expand subagent: ${name}` }));
   }
-  const requests = (socket: typeof sock) =>
-    socket.frames().filter((f) => f.type === "load_subagent_trace");
-  const answer = (request: ReturnType<typeof requests>[number], events = first) =>
-    readTracePage(
-      request.requestId as number,
+  const answer = (request: Record<string, unknown>, events = first) =>
+    tracePage(
+      request,
       events.map((child) => child.trace),
-      request.taskId as string,
-      {},
     );
-  const [alpha, beta, other] = requests(sock);
-  expect(requests(sock)).toMatchObject([
+  const requests = sock.frames("load_subagent_trace");
+  const [alpha, beta, other] = requests;
+  expect(requests).toMatchObject([
     { workspaceId: "w1", messageId: "owner", taskId: "call:0" },
     { workspaceId: "w1", messageId: "owner", taskId: "call:1" },
     { workspaceId: "w1", messageId: "other-owner", taskId: "call:0" },
@@ -109,7 +110,9 @@ it("routes out-of-order Pi trace pages to the exact sibling and owner across rec
   expect(next).not.toBe(sock);
   receive(next, init());
   receive(next, snapshot);
-  const reloaded = requests(next).find((f) => f.messageId === "owner" && f.taskId === "call:0")!;
+  const reloaded = next
+    .frames("load_subagent_trace")
+    .find((f) => f.messageId === "owner" && f.taskId === "call:0")!;
   expect(reloaded.requestId).not.toBe(alpha.requestId);
   receive(next, { ...answer(alpha), events: [{ kind: "text", content: "Stale trace" }] });
   expect(view.queryByText("Stale trace")).toBeNull();
@@ -127,48 +130,35 @@ it("renders one Pi child result beside structured steps before and after reconne
   const { view, sock } = mountStateApp(init());
   receive(sock, messagePage("w1", [running], { hasMore: false }));
   fireEvent.click(view.getByRole("button", { name: "Expand subagent: Check parser" }));
+  const description = "Parser review";
   const final = subagentEvent("subagent_done", taskId, {
-    description: "Parser review",
+    description,
     status: "completed",
     transcriptRevision: 2,
     eventCount: 1,
   });
   const enriched = subagentEvent("subagent_enrichment", taskId, {
-    description: "Parser review",
+    description,
     transcriptRevision: 1,
     eventCount: 1,
   });
+  const events = [
+    { kind: "tool_use", toolName: "grep", content: "**Grep** `parser`", toolResult: "match" },
+  ];
   const stored = {
     ...final,
     subagent: {
       ...final.subagent!,
+      events,
       prompt: "Inspect parser errors",
       summary: "All parser checks passed.",
       usage: { totalTokens: 42, toolUses: 1, durationMs: 20 },
-      events: [
-        { kind: "tool_use", toolName: "grep", content: "**Grep** `parser`", toolResult: "match" },
-      ],
     },
   };
-  const initial = sock.frames().find((frame) => frame.type === "load_subagent_trace")!;
-  receive(
-    sock,
-    readTracePage(
-      initial.requestId as number,
-      [
-        {
-          ...started,
-          subagent: {
-            ...started.subagent!,
-            usage: { toolUses: 1, durationMs: 10 },
-            events: stored.subagent.events,
-          },
-        },
-      ],
-      taskId,
-      {},
-    ),
-  );
+  const respond = (socket: FakeSocket, trace: Parameters<typeof readTracePage>[1]) =>
+    receive(socket, tracePage(socket.frames("load_subagent_trace").at(-1)!, trace));
+  const liveTrace = { ...started.subagent!, events, usage: { toolUses: 1, durationMs: 10 } };
+  respond(sock, [{ ...started, subagent: liveTrace }]);
   const live = view.container.querySelector<HTMLElement>(
     '.subagent-running [data-trace-entries="1"]',
   )!;
@@ -186,11 +176,7 @@ it("renders one Pi child result beside structured steps before and after reconne
     { type: "agent_updated", workspaceId: "w1", agent: alice },
   );
   const answerLatest = (socket: typeof sock) => {
-    const request = socket
-      .frames()
-      .filter((frame) => frame.type === "load_subagent_trace")
-      .at(-1)!;
-    receive(socket, readTracePage(request.requestId as number, [stored], taskId, {}));
+    respond(socket, [stored]);
     const button = view.getByRole("button", { name: "Collapse subagent: Parser review" });
     const card = button.closest<HTMLElement>(".subagent-item")!;
     expect(within(card).getAllByText("All parser checks passed.")).toHaveLength(1);
@@ -199,9 +185,7 @@ it("renders one Pi child result beside structured steps before and after reconne
     expect(card.querySelector(".subagent-prompt")?.textContent).toBe("Inspect parser errors");
     expect(card.querySelector(".subagent-usage")?.textContent).toBe("42 tokens, 1 tools");
   };
-  await waitFor(() =>
-    expect(sock.frames().filter((f) => f.type === "load_subagent_trace")).toHaveLength(2),
-  );
+  await waitFor(() => expect(sock.frames("load_subagent_trace")).toHaveLength(2));
   answerLatest(sock);
   const next = reconnect();
   receive(next, init());

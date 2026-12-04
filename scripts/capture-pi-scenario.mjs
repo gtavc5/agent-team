@@ -4,15 +4,15 @@ import path from "node:path";
 import os from "node:os";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { parseJsonl, readJsonl, writeJsonl } from "./capture-io.ts";
+import { readJsonl, writeJsonl } from "./capture-io.ts";
 import { steerReceipt } from "../service/tests/snap/pi-capture-contract.ts";
-import { moreExcerpts } from "./pi-scenario-excerpts.mjs";
+import { detachedExcerpt, moreExcerpts, subagentSanitizer } from "./pi-scenario-excerpts.mjs";
 import { sanitizer } from "./capture-pi.ts";
 import { extractScenarioWidgets } from "./pi-scenario-widgets.mjs";
 import { discoverLocalPiPackages } from "../service/src/session/pi-agent-home.ts";
 
-function extract(sessions, files, snap) {
-  moreExcerpts(sessions, snap);
+function extractScenario(sessions, panel, snap, versions) {
+  moreExcerpts(sessions, snap, versions);
   const lead = sessions.find((rows) =>
     rows.some((r) => r.sent?.message === "pi-e2e-launch:reconcile"),
   );
@@ -59,42 +59,57 @@ function extract(sessions, files, snap) {
       "pi-e2e-launch:reconcile",
       "A native async notify backfills both original child cards on wake-up.",
     ],
+    [
+      "busy",
+      "pi-e2e-launch:journey",
+      "A native wake joins the launch reply before the next parent turn.",
+    ],
   ]) {
     const start = lead.findIndex((r) => r.sent?.message === prompt);
-    const end = lead.findIndex((r, i) => i > start && r.sent?.type === "prompt");
-    if (start < 0 || end < 0) throw new Error("Incomplete scenario");
-    const clip = lead.slice(start, end),
-      entries = [],
-      slots = new Map(),
-      clean = sanitizer(slots);
-    function children(steps) {
-      const artifacts = {};
-      for (const s of steps) {
-        const file = s.sessionFile;
-        const slot = `$child-${Object.keys(artifacts).length + 1}`;
-        const records = parseJsonl(files.get(file));
-        const leaf = records.findLast((r) => r.message?.role === "assistant");
-        if (records[0].version !== 3 || !leaf) throw new Error("Invalid child artifact");
-        slots.set(file, slot);
-        // Use the actual finalized child message; no invented child transcript.
-        artifacts[slot] = [
-          { type: "session", version: 3, id: "child" },
-          { type: "message", id: "leaf", parentId: null, message: clean(leaf.message) },
-        ];
+    const busy = kind === "busy";
+    const held = busy
+      ? lead.findIndex((r, i) => i > start && r.sent?.message === "pi-e2e-continue")
+      : start;
+    const end = lead.findIndex((r, i) => i > held && r.sent?.type === "prompt");
+    if (start < 0 || held < 0 || end < 0) throw new Error("Incomplete scenario");
+    const clip = lead.slice(start, end);
+    const entries = [];
+    const launch = clip.find(
+      ({ frame }) => frame?.type === "tool_execution_end" && frame.toolName === "subagent",
+    )?.frame.result.details;
+    if (!launch?.runId || Boolean(launch.asyncDir) !== (kind !== "foreground"))
+      throw new Error("Missing expected subagent launch");
+    const clean = subagentSanitizer(launch);
+    const run = launch.asyncDir ? detachedExcerpt(panel, clip, launch.runId) : undefined;
+    if (busy && run.statuses.length < 2)
+      throw new Error("Missing repeated running status replies for the busy journey");
+    const wake = run?.wake;
+    const sideband = busy ? [...run.statuses, run.completion] : [];
+    const timeline = [...clip, ...sideband.map(({ at, ...panel }) => ({ at, panel }))].sort(
+      (a, b) => a.at - b.at,
+    );
+    let step = 0;
+    let waiting = false,
+      waking = false,
+      notified = false,
+      settled = false;
+    for (const { at, frame: f, sent, panel } of timeline) {
+      const t = at - clip[0].at;
+      const add = (e) => entries.push({ t, ...e });
+      if (panel) {
+        add({ panel: clean(panel) });
+        continue;
       }
-      return artifacts;
-    }
-    for (const { at, frame: f, sent } of clip) {
-      const t = at - clip[0].at,
-        add = (e) => entries.push({ t, ...e });
       if (sent) {
         if (sent.type === "prompt") {
-          add({ step: { op: "send", text: prompt, i: 0 } });
-          add({ sent: { type: "prompt", message: prompt } });
+          const text = sent.message;
+          if (text !== prompt && !(busy && text === "pi-e2e-continue"))
+            throw new Error("Unexpected scenario prompt");
+          add({ step: { op: "send", text, i: step++ } });
+          add({ sent: { type: "prompt", message: text } });
         } else if (sent.type === "get_session_stats") add({ sent: { type: sent.type } });
         continue;
       }
-      // Select native frames, not a reconstruction of intermediate deltas.
       if (f.type === "response" && !["prompt", "get_session_stats"].includes(f.command)) continue;
       if (
         f.type.startsWith("tool_execution_") &&
@@ -103,8 +118,7 @@ function extract(sessions, files, snap) {
         continue;
       if (
         f.type.startsWith("message_") &&
-        (f.message?.role === "toolResult" ||
-          (f.message?.role === "custom" && f.message.customType !== "subagent-notify"))
+        (f.message?.role === "toolResult" || (f.message?.role === "custom" && !wake?.has(f)))
       )
         continue;
       if (
@@ -119,37 +133,31 @@ function extract(sessions, files, snap) {
         ].includes(f.type)
       )
         continue;
-      if (f.type === "tool_execution_end") {
-        const d = f.result.details;
-        if (d.asyncDir) slots.set(d.asyncDir, "$async-dir");
-        else add({ artifacts: children(d.results) });
-      }
-      if (f.type === "message_start" && f.message?.customType === "subagent-notify") {
-        const run = f.message.details.runs[0];
-        const status = JSON.parse(files.get(path.join(run.asyncDir, "status.json")));
-        slots.set(status.sessionId, "$owner-session");
-        add({
-          artifacts: {
-            ...children(status.steps),
-            "$async-status": [
-              clean({ runId: status.runId, sessionId: status.sessionId, steps: status.steps }),
-            ],
-          },
-        });
+      if (waiting && f.type === "agent_start") waking = true;
+      if (!busy && f.type === "message_start" && wake?.has(f)) {
+        if (!waking || notified)
+          throw new Error("Expected a separate native wake for the captured run");
+        // Replay the observed Panel completion alongside the native wake. The E2E
+        // mutes these deliveries to exercise its independent status recovery path.
+        const { at: _, ...completion } = run.completion;
+        add({ panel: clean(completion) });
       }
       const raw = { ...f };
-      if (f.type === "response") delete raw.id; // player binds the in-flight request ID
-      const frame = clean(raw);
-      add({ frame });
-      if (
-        kind === "async" &&
-        f.command === "get_session_stats" &&
-        !entries.some((e) => e.step?.i === 1)
-      )
-        add({ step: { op: "check", name: "waiting", i: 1 } });
-      if (f.type === "message_start" && f.message?.customType === "subagent-notify")
-        add({ step: { op: "check", name: "notified", i: 2 } });
+      if (f.type === "response") delete raw.id; // Replay binds the in-flight request ID.
+      add({ frame: clean(raw) });
+      if (run && !busy && !waiting && f.command === "get_session_stats") {
+        const { at: _, ...status } = run.statuses.at(-1);
+        add({ panel: clean(status) });
+        add({ step: { op: "check", name: "waiting", i: step++ } });
+        waiting = true;
+      }
+      if (f.type === "message_end" && wake?.has(f)) {
+        add({ step: { op: "check", name: "notified", i: step++ } });
+        notified = true;
+      }
+      if (f.type === "agent_settled" && notified) settled = true;
     }
+    if (run && !settled) throw new Error("Incomplete detached subagent wake");
     const model = clip.find((r) => r.frame?.message?.role === "assistant").frame.message;
     if (model.provider !== "pi-e2e" || model.model !== "scenario")
       throw new Error("Not the offline E2E provider");
@@ -160,6 +168,7 @@ function extract(sessions, files, snap) {
       description,
       source: "pi-deterministic E2E / Pi RPC excerpt",
       model: "pi-e2e/scenario",
+      ...versions,
       recordedAt: new Date(clip.at(-1).at).toISOString(),
     };
     writeJsonl(path.join(snap, "pi", `${fixture}.jsonl`), [{ header }, ...entries]);
@@ -181,7 +190,12 @@ export function captureScenario(snap, widgets = false) {
       ],
       {
         cwd: path.join(root, "service"),
-        env: { ...process.env, PI_CAPTURE_SCENARIO: dir, NODE_OPTIONS: `--import=${tap.href}` },
+        env: {
+          ...process.env,
+          PI_CAPTURE_SCENARIO: dir,
+          PI_CAPTURE_KIND: widgets ? "widgets" : "scenario",
+          NODE_OPTIONS: `--import=${tap.href}`,
+        },
         timeout: 210000,
         stdio: "inherit",
       },
@@ -190,21 +204,25 @@ export function captureScenario(snap, widgets = false) {
       .readdirSync(dir)
       .filter((name) => name.endsWith(".jsonl"))
       .map((name) => readJsonl(path.join(dir, name)));
-    if (widgets) {
-      const { piSubagentsRoot } = discoverLocalPiPackages();
-      const cli = execFileSync(process.env.PI_BINARY ?? "pi", ["--version"], {
-        encoding: "utf8",
-      }).trim();
-      const { version: piSubagents } = JSON.parse(
-        fs.readFileSync(path.join(piSubagentsRoot, "package.json"), "utf8"),
-      );
-      extractScenarioWidgets(sessions, snap, { cli, piSubagents });
-    } else {
-      const files = new Map(
-        readJsonl(path.join(dir, "files.ndjson")).map(({ file, data }) => [file, data]),
-      );
-      extract(sessions, files, snap);
-    }
+    const { piSubagentsRoot } = discoverLocalPiPackages();
+    const cli = execFileSync(process.env.PI_BINARY ?? "pi", ["--version"], {
+      encoding: "utf8",
+    }).trim();
+    const { version: piSubagents } = JSON.parse(
+      fs.readFileSync(path.join(piSubagentsRoot, "package.json"), "utf8"),
+    );
+    if (![cli, piSubagents].every((version) => /^\d+\.\d+\.\d+(?:-[\w.-]+)?$/.test(version)))
+      throw new Error("Unrecognized offline scenario version");
+    const excerptDir = path.join(dir, "excerpts");
+    fs.mkdirSync(path.join(excerptDir, "pi/messages"), { recursive: true });
+    if (widgets) extractScenarioWidgets(sessions, excerptDir, { cli, piSubagents });
+    else
+      extractScenario(sessions, readJsonl(path.join(dir, "panel.ndjson")), excerptDir, {
+        cli,
+        piSubagents,
+      });
+    // Validate every excerpt before replacing any golden tape.
+    fs.cpSync(excerptDir, snap, { recursive: true });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

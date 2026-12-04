@@ -13,10 +13,14 @@ const a = agent("a", { name: "Alpha" });
 const b = agent("b", { name: "Beta", isDefault: false });
 const active = workspace("active", { agents: [a, b] });
 const other = workspace("other", { agents: [b] });
+const originalTimeZone = process.env.TZ ?? new Intl.DateTimeFormat().resolvedOptions().timeZone;
 const wall = "2030-01-01T15:10";
-const runAt = Date.parse(wall);
-const short = { dateStyle: "short", timeStyle: "short" } as const;
-const display = new Intl.DateTimeFormat(undefined, short).format(runAt);
+const runAt = Date.parse(`${wall}Z`);
+const display = new Intl.DateTimeFormat(undefined, {
+  dateStyle: "short",
+  timeStyle: "short",
+  timeZone: "UTC",
+}).format(runAt);
 const schedule = (
   id: string,
   status: ScheduledMessage["status"],
@@ -48,12 +52,15 @@ const openForm = () => {
 };
 
 beforeEach(() => {
+  vi.stubEnv("TZ", "UTC");
   setupProjectApp();
   stubHealth();
   vi.setSystemTime(new Date("2029-01-01"));
   localStorage.setItem("activeWsId", active.id);
 });
 afterEach(() => {
+  // Windows retains the last active zone when Node deletes an originally unset TZ.
+  vi.stubEnv("TZ", originalTimeZone);
   vi.unstubAllEnvs();
   resetProjectApp();
 });
