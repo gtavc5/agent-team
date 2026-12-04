@@ -558,7 +558,9 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
 
   private beginProviderTurn() {
     const model = this.catalog.find();
-    this.provider.begin(model?.provider, model?.modelId, model?.variants);
+    this.provider.begin(model?.provider, model?.modelId, model?.variants, (content) => {
+      if (this.turn && !this.stopping) this.event({ kind: "retry", content });
+    });
   }
 
   private releasePrompt(turn: Turn) {

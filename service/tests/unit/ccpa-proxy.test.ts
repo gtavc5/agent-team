@@ -99,54 +99,49 @@ it("retries exactly one pre-header reset, forwards the original request, and rec
   });
 }, 10000);
 
-it.each([
-  ["fetchAvailableModels", 15_000],
-  ["retrieveUserQuotaSummary", 15_000],
-  ["streamGenerateContent", 180_000],
-] as const)(
+it.each(["fetchAvailableModels", "retrieveUserQuotaSummary", "streamGenerateContent"] as const)(
   "shares the %s cooldown across routes and reports the remaining wait",
-  async (operation, ttl) => {
+  async (operation) => {
     let time = 0,
       calls = 0;
-    const clock = vi.spyOn(performance, "now").mockImplementation(() => time);
-    try {
-      const { proxy } = await setup((req, res) => {
-        if (++calls <= 2) req.socket.destroy();
-        else res.end("{}");
-      });
-      const first = vi.fn(),
-        second = vi.fn();
-      const send = (url: string) => postOp(url, operation);
-      const one = proxy.registerSession(() => first),
-        two = proxy.registerSession(() => second);
-      const failure = await send(one.url);
-      expect(failure.status).toBe(502);
-      expect(await failure.json()).toEqual({ error: "pre_header_eof" });
-      const observed = { kind: "proxy_error", operation, attempts: 2 };
-      expect(first).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({ ...observed, status: 502, errorClass: "pre_header_eof" }),
-      );
-      time = ttl - 1001;
-      const paused = await send(two.url);
-      expect(paused.status).toBe(503);
-      expect(paused.headers.get("retry-after")).toBe("2");
-      const cooldown = { attempts: 2, retryAfterMs: 1001 };
-      expect(await paused.json()).toMatchObject({ error: "circuit_breaker", ...cooldown });
-      expect(second).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({
-          ...observed,
-          ...cooldown,
-          status: 503,
-          errorClass: "circuit_breaker",
-        }),
-      );
-      expect(calls).toBe(2);
-      time = ttl;
-      await expectPostStatuses(() => send(two.url), [200]);
-      expect(calls).toBe(3);
-    } finally {
-      clock.mockRestore();
+    using _clock = vi.spyOn(performance, "now").mockImplementation(() => time);
+    const { proxy } = await setup((req, res) => {
+      if (++calls <= 2) req.socket.destroy();
+      else res.writeHead(calls === 3 ? 429 : 200).end("{}");
+    });
+    const first = vi.fn(),
+      second = vi.fn<(o: CcpaObservation) => void>();
+    const send = (url: string) => postOp(url, operation);
+    const one = proxy.registerSession(() => first),
+      two = proxy.registerSession(() => second);
+    const failure = await send(one.url);
+    expect(failure.status).toBe(502);
+    expect(await failure.json()).toEqual({ error: "pre_header_eof" });
+    const observed = { kind: "proxy_error", operation, attempts: 2 };
+    expect(first).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ ...observed, status: 502, errorClass: "pre_header_eof" }),
+    );
+    const stream = operation === "streamGenerateContent";
+    // Dec 4 planner delays after the 502: 4s, 7.766s, 15.046s.
+    if (stream) {
+      for (time of [4000, 11766]) await expectPostStatuses(() => send(two.url), [503]);
+      second.mockClear();
     }
+    time = 15_000 - 1001;
+    const paused = await send(two.url);
+    expect(paused.status).toBe(503);
+    expect(paused.headers.get("retry-after")).toBe("2");
+    const error = "circuit_breaker",
+      retryAfterMs = 1001;
+    expect(await paused.json()).toMatchObject({ error, attempts: 2, retryAfterMs });
+    expect(second.mock.calls).toEqual([
+      [{ ...observed, model: "sample", status: 503, errorClass: error, retryAfterMs }],
+    ]);
+    expect(calls).toBe(2);
+    time = stream ? 26812 : 15000;
+    await expectPostStatuses(() => send(two.url), [429, 200]);
+    expect(second.mock.calls.filter(([o]) => o.kind === "probing")).toHaveLength(stream ? 1 : 0);
+    expect(calls).toBe(4);
   },
   10000,
 );
@@ -230,6 +225,8 @@ it("observes SDK error lines without holding or changing a stream and retires pr
   let calls = 0;
   const { proxy } = await setup(async (_req, res) => {
     if (++calls !== 1) return waiting.resolve();
+    vi.advanceTimersByTime(600_000); // Healthy inference, no headers or transport fault yet.
+    vi.useRealTimers();
     res.writeHead(200, { "content-type": "text/event-stream" });
     res.write(prefix + suffix.slice(0, 10));
     await admit.promise;
@@ -241,6 +238,7 @@ it("observes SDK error lines without holding or changing a stream and retires pr
     route = proxy.registerSession(() => seen);
   const post = () => postOp(route.url, "streamGenerateContent", { model: "m" });
   try {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const forwarded = await post();
     expect(forwarded.status).toBe(200);
     const reader = forwarded.body!.getReader(),
@@ -269,6 +267,7 @@ it("observes SDK error lines without holding or changing a stream and retires pr
     expect(Buffer.concat(bytes).toString()).toBe(prefix + suffix);
     expect(calls).toBe(2);
   } finally {
+    vi.useRealTimers();
     admit.resolve();
     tail.resolve();
   }
@@ -541,28 +540,58 @@ it.each(["advancing", "silent", "hard deadline", "idle"])(
   },
 );
 
-it("retains a prior failure when a retry outlasts the TTL, and admits traffic again after expiry", async () => {
-  let time = 0;
-  const clock = vi.spyOn(performance, "now").mockImplementation(() => time);
-  try {
-    let calls = 0;
-    const { post } = await setup(
+it.each([1, 2])(
+  "leases one probe per window after %i slow failure(s), releases on retirement and ages out",
+  async (threshold) => {
+    let time = 0,
+      calls = 0,
+      holding = false;
+    using _clock = vi.spyOn(performance, "now").mockImplementation(() => time);
+    const entered = deferred();
+    const { proxy, close, log } = await setup(
       (req, res) => {
-        if (++calls <= 2) {
-          time += calls === 1 ? 10 : 181_000;
-          req.socket.destroy();
-        } else res.end("ok");
+        if (req.url!.includes("other")) return void res.end("healthy");
+        // A second attempt that outlasts its admission TTL still counts both failures.
+        if (++calls === threshold) time += threshold === 1 ? 240_000 : 181_000;
+        if (holding) return entered.resolve();
+        req.socket.destroy();
       },
-      { maxRetries: 0 },
+      { maxRetries: threshold === 2 ? 0 : 1 },
     );
-    await expectPostStatuses(post, [502, 502, 503]);
-    time += 180_001;
-    expect(await (await post()).text()).toBe("ok");
-    expect(calls).toBe(3);
-  } finally {
-    clock.mockRestore();
-  }
-});
+    const op = "generateContent",
+      post = () => postOp(proxy.url, op);
+    await expectPostStatuses(post, threshold === 1 ? [502, 503] : [502, 502, 503]);
+    time += 15_000;
+    holding = true;
+    const owner = proxy.registerSession(() => undefined),
+      probe = postOp(owner.url, op);
+    await entered.promise;
+    await Promise.all(Array.from({ length: 10 }, () => expectPostStatuses(post, [503])));
+    expect(await (await postOp(proxy.url, op + "?other")).text()).toBe("healthy");
+    owner.dispose();
+    expect((await probe).status).toBe(410);
+    holding = false;
+    expect(calls).toBe(threshold + 1);
+    for (const cooldown of [30000, 60000, 120000, 180000, 180000, 15000]) {
+      await expectPostStatuses(post, [502]);
+      const blocked = await post();
+      expect(blocked.status).toBe(503);
+      expect(await blocked.json()).toMatchObject({ retryAfterMs: cooldown });
+      time += cooldown;
+      if (calls === threshold + 6) time += 3600_000;
+    }
+    await close();
+    const rows = await metrics(log);
+    expect(rows.filter((r) => r.breaker === "probe_failed").map((r) => r.attempts)).toEqual(
+      Array(6).fill(1),
+    );
+    expect(rows.filter((r) => r.breaker === "probe")).toMatchObject([{ errorClass: "retiring" }]);
+    expect(
+      rows.filter((r) => r.breaker === "blocked").every((r) => !r.attempts && r.retryAfterMs),
+    ).toBe(true);
+    expect(calls).toBe(threshold + 7);
+  },
+);
 
 it("cancels before headers without retrying or charging the breaker", async () => {
   const received = deferred(),

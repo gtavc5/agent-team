@@ -16,6 +16,11 @@ import {
 } from "../../src/workspace/summary";
 import { readTracePage } from "../../../shared/subagent-trace";
 import { splitEvents } from "../../../webview/src/chat/events";
+import { streamEventFrame, workspaceMessagesFrame } from "../../src/server/transcript-wire";
+import { piHarness, privateAcpRoute } from "../unit/helpers/pi-session-harness";
+import { piSessionTestFiles } from "../unit/helpers/pi-test-scenarios";
+import { createWorkspace } from "../unit/helpers/workspace-fixture";
+import { piFrame } from "./pi-wire";
 import {
   type Backend,
   type Fixture,
@@ -26,6 +31,7 @@ import {
   loadFixture,
 } from "./harness";
 import {
+  applyEventsToMessage,
   applyStreamBatch,
   withoutLiveTiming,
   type PendingEvent,
@@ -163,6 +169,84 @@ describe("broadcast parity", () => {
   });
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  const files = piSessionTestFiles("acp-retry-");
+  it("projects only current primary transport notices, with the same clocks on reconnect", async () => {
+    const { provider, observe } = privateAcpRoute();
+    const model = { provider: "antigravity-acp", id: "m" };
+    const h = piHarness(files, {
+      startupModel: model,
+      models: [model],
+      options: {
+        provider,
+        env: { AGY_ACP_CCPA_BASE_URL: undefined, AGY_ACP_BIN: process.execPath },
+      },
+    });
+    const host = new LocalHost("local", "Local"),
+      stream = vi.fn<WorkspaceCallbacks["onStreamEvent"]>();
+    const last = () => streamEventFrame(...stream.mock.lastCall!);
+    vi.spyOn(host, "createSession").mockReturnValue(h.session);
+    const { ws, agent } = createWorkspace(host, { onStreamEvent: stream }, "antigravity-acp/m", {
+      backend: "pi",
+    });
+    await ws.sendMessage("work", agent.id);
+    h.emit(piFrame("agent_start"));
+    h.emit(piFrame("message_end", { role: "user" }));
+    const page = () => workspaceMessagesFrame(ws, null, 1).messages.at(-1)!;
+    let live = clone(page()) as ClientMessage;
+    const operation = "streamGenerateContent",
+      admit = () => observe(operation);
+    const old = admit(),
+      header = { kind: "streaming", model: "m" } as const;
+    const failure = {
+      kind: "proxy_error",
+      operation,
+      model: "m",
+      status: 502,
+      attempts: 2,
+      errorClass: "pre_header_eof",
+    } as const;
+    const clock = ws.getInfo(false).agents[0].lastStreamAt,
+      waiting = live.waitingSince;
+    vi.setSystemTime(Date.now() + 600_000);
+    old(header);
+    expect(stream).not.toHaveBeenCalled();
+    expect(h.session.isRunning).toBe(true);
+    const probe = { kind: "probing", model: "m" } as const;
+    for (const [observation, pattern] of [
+      [failure, /502/],
+      [{ ...failure, status: 503, retryAfterMs: 1234 }, /paused.*503/],
+      [probe, /reconnecting/],
+      [header, /^$/],
+    ] as const) {
+      const primary = admit();
+      primary(observation);
+      old(failure);
+      admit()({ ...probe, model: "sidecar" });
+      const { event, streamAt, retryLabel } = last();
+      expect(event.content).toMatch(pattern);
+      expect([streamAt, retryLabel]).toEqual([undefined, event.content || null]);
+      live = applyEventsToMessage(live, [event]);
+      const snapshot = page();
+      expect({ ...live, detail: snapshot.detail }).toEqual(snapshot);
+      expect([
+        live.waitingSince,
+        ws.getInfo(false).agents[0].lastStreamAt,
+        ws.getInfo(false).agents[0].retryLabel,
+      ]).toEqual([waiting, clock, retryLabel ?? undefined]);
+    }
+    expect(stream).toHaveBeenCalledTimes(4);
+    const late = admit();
+    h.emit(piFrame("auto_retry_start"));
+    const current = admit();
+    current(header);
+    late(failure);
+    expect(last().retryLabel).toMatch(/^Retrying/);
+    h.emit(piFrame("agent_settled"));
+    const settled = clone(ws.getMessages());
+    current(probe);
+    expect(ws.getMessages()).toEqual(settled);
   });
 
   it.each([
