@@ -35,28 +35,69 @@ export function validatePiAttachments(dir: string | undefined, ids: string[]) {
 
 export type NativeSession = { file: string; id: string };
 
+// Read physical line 1 only. Keep any body bytes from the last read for callers
+// that need evidence, so ownership and body come from the same descriptor.
+function readHeader(fd: number, id: string, cwd: string): Buffer {
+  const prefix = Buffer.allocUnsafe(64 * 1024 + 1); // Allow a newline after the last header byte.
+  for (let length = 0; length < prefix.length;) {
+    const count = fs.readSync(fd, prefix, length, Math.min(4096, prefix.length - length), null);
+    const newline = prefix.subarray(length, length + count).indexOf(10);
+    if (newline !== -1 || count === 0) {
+      const end = newline === -1 ? length : length + newline;
+      const header = parseJson<SessionHeader>(prefix.toString("utf8", 0, end));
+      if (
+        header?.type !== "session" ||
+        header.id !== id ||
+        typeof header.cwd !== "string" ||
+        header.cwd === "" ||
+        fs.realpathSync(header.cwd) !== fs.realpathSync(cwd)
+      )
+        throw new Error("Pi session header does not match this workspace");
+      return prefix.subarray(end + 1, length + count);
+    }
+    length += count;
+  }
+  throw new Error("Pi session header exceeds 64 KiB");
+}
+
+export function verifySessionHeader({ file, id }: NativeSession, cwd: string): void {
+  readRegular(file, (fd) => readHeader(fd, id, cwd));
+}
+
+const warnedMalformed = new Map<string, number>();
+function warnMalformed(file: string, count: number) {
+  const previous = warnedMalformed.get(file) ?? 0;
+  warnedMalformed.delete(file);
+  warnedMalformed.set(file, Math.max(previous, count));
+  if (warnedMalformed.size > 1024) warnedMalformed.delete(warnedMalformed.keys().next().value!);
+  if (count > previous)
+    console.warn("[pi] Skipped %d malformed session JSONL line(s) in %s", count, file);
+}
+
 export function entries(
   session: NativeSession | undefined,
   cwd: string,
-  mode?: "append" | "evidence",
+  mode?: "append",
 ): SessionEntry[] {
   // A new native session has no file until Pi persists the first user message.
   if (!session || (mode === "append" && !fs.lstatSync(session.file, { throwIfNoEntry: false })))
     return [];
   const { file, id } = session;
-  const raw = readRegular(file, (fd) => fs.readFileSync(fd, "utf8"));
-  const data = raw.trimEnd().split("\n");
-  // An incomplete append cannot invalidate an earlier durable report, but blocks resume.
-  if (mode === "evidence" && !raw.endsWith("\n") && parseJson(data.at(-1)!) === undefined)
-    data.pop();
-  const header = JSON.parse(data.shift()!) as SessionHeader;
-  if (
-    header.type !== "session" ||
-    header.id !== id ||
-    fs.realpathSync(header.cwd) !== fs.realpathSync(cwd)
-  )
-    throw new Error("Pi session header does not match this workspace");
-  return data.map((line) => JSON.parse(line) as SessionEntry);
+  const raw = readRegular(file, (fd) => {
+    const prefix = readHeader(fd, id, cwd);
+    const rest = fs.readFileSync(fd);
+    return (prefix.length ? Buffer.concat([prefix, rest]) : rest).toString("utf8");
+  });
+  const records: SessionEntry[] = [];
+  let malformed = 0;
+  for (const line of raw.split("\n")) {
+    if (!line.trim()) continue;
+    const entry = parseJson<SessionEntry>(line);
+    if (entry && typeof entry === "object" && !Array.isArray(entry)) records.push(entry);
+    else malformed++;
+  }
+  if (malformed) warnMalformed(file, malformed);
+  return records;
 }
 
 // pi-subagents stores default child sessions below the parent's filename stem.
@@ -123,7 +164,7 @@ export function dispatchAttempt(
 export function persistedInput(attempt: DispatchAttempt, cwd: string, expected?: string): boolean {
   const { piSession, reportId, beforeEntryCount } = attempt;
   if (!piSession || !Number.isSafeInteger(beforeEntryCount) || beforeEntryCount < 0) return false;
-  const recent = optional(() => entries(piSession, cwd, "evidence"))?.slice(beforeEntryCount) ?? [];
+  const recent = optional(() => entries(piSession, cwd))?.slice(beforeEntryCount) ?? [];
   return recent.some((entry) => {
     if (entry?.type === "custom_message" && entry.customType === PI_PANEL_CONTEXT_TYPE)
       return !!reportId && row(entry.details).reportId === reportId;

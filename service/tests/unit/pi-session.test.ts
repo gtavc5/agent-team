@@ -859,20 +859,35 @@ describe("PiSession dispatch and stream state", () => {
   });
 });
 
-describe("native Pi session recovery", () => {
-  it.each(["wrong owner", "malformed row"])(
+describe("native Pi session recovery", { tags: ["fast"] }, () => {
+  it.each(["wrong owner", "not line one", "empty cwd", "hardlink", "missing"])(
     "refuses a saved session with %s before spawning",
     async (invalid) => {
       const h = harness({ state: confirmed });
       const file = h.state!.sessionFile!;
-      if (invalid === "wrong owner") writeSession(file, "wrong", h.dir, []);
-      else fs.appendFileSync(file, "{broken}\n");
-      await expect(h.session.ensureStarted()).rejects.toThrow(
-        invalid === "wrong owner" ? /header/ : SyntaxError,
-      );
+      h.session.setPiConfig({ cwd: invalid === "empty cwd" ? process.cwd() : h.dir });
+      if (invalid === "wrong owner") writeSession(file, "wrong", h.dir);
+      else if (invalid === "empty cwd") writeSession(file, "saved", "");
+      else if (invalid === "not line one")
+        fs.writeFileSync(file, "\n" + fs.readFileSync(file, "utf8"));
+      else if (invalid === "hardlink") fs.linkSync(file, path.join(h.dir, "link.jsonl"));
+      else fs.unlinkSync(file);
+      await expect(h.session.ensureStarted()).rejects.toThrow(/header|private regular file|ENOENT/);
       expect(h.factory).not.toHaveBeenCalled();
     },
   );
+
+  it.each(["header at EOF", "torn body"])("starts and sends with %s", async (kind) => {
+    const h = harness({ state: confirmed });
+    const file = h.state!.sessionFile!;
+    if (kind === "header at EOF")
+      fs.writeFileSync(file, fs.readFileSync(file, "utf8").split("\n")[0]);
+    else fs.appendFileSync(file, "\0".repeat(1494));
+    using warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    await h.session.ensureStarted();
+    expect(warn).not.toHaveBeenCalled();
+    await expect(h.session.send("next")).resolves.toEqual({ disposition: "started" });
+  });
 });
 describe("PiSession interrupt recovery", () => {
   it(

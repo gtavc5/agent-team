@@ -11,7 +11,7 @@ import type { PanelToolset } from "../project/tools";
 import { classifyNetworkFailure } from "../project/network-failure";
 import * as storage from "../storage/layout";
 import { lifecycleWriter, type LifecycleRecord } from "../usage/lifecycle";
-import { attachments, dispatchAttempt, entries, persistedInput } from "./pi-storage";
+import { attachments, dispatchAttempt, persistedInput, verifySessionHeader } from "./pi-storage";
 import { compactionEntries, completedCompaction } from "./pi-compaction";
 import { futureReset } from "../quota/reset";
 import { applyNonInteractiveGitEnv } from "./git-env";
@@ -331,7 +331,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     const dir = c.piSessionDir ?? layout.piSessionDir(c.workspaceId ?? "local");
     storage.ensurePrivateDir(dir, c.piSessionDir ?? layout.root);
     const id = (this.sessionId ??= randomUUID());
-    if (this.native) entries(this.native, cwd);
+    if (this.native) verifySessionHeader(this.native, cwd);
 
     const args = this.file ? ["--session", this.file] : ["--session-dir", dir, "--session-id", id];
     const home = c.piAgentDir ? undefined : prepareControlledPiAgentHome(c, layout.root);
