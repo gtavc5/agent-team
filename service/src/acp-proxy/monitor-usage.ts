@@ -67,44 +67,53 @@ function usage(bytes: Buffer): Tokens | undefined {
   }
 }
 
-function sampleResponse(sse: boolean) {
-  const buffer = Buffer.allocUnsafe(sse ? 64 * 1024 : 1024 * 1024);
+function sampleResponse(sse: boolean, onLine: (line: Buffer) => void) {
+  const cap = 1024 * 1024;
+  let buffer = Buffer.allocUnsafe(sse ? 64 * 1024 : cap);
   let length = 0;
-  let last: Tokens | undefined;
+  let skipped = false;
   const flush = () => {
-    if (length <= buffer.length) {
-      const line = buffer.subarray(0, length);
-      if (!sse || line.subarray(0, 5).toString() === "data:")
-        last = usage(sse ? line.subarray(5) : line) ?? last;
-    }
+    if (length && length <= buffer.length) onLine(buffer.subarray(0, length));
     length = 0;
   };
   return {
+    get skipped() {
+      return skipped;
+    },
     write(chunk: Buffer) {
       for (let offset = 0; offset < chunk.length;) {
         const lf = sse ? chunk.indexOf(10, offset) : -1;
         const end = lf < 0 ? chunk.length : lf;
-        if (length + end - offset <= buffer.length) {
+        const required = length + end - offset;
+        // thoughtSignature alone can exceed 142 KiB. Grow only the passive copy;
+        // if even its hard cap is insufficient, absence of a terminal is unknowable.
+        if (required > buffer.length && required <= cap) {
+          const larger = Buffer.allocUnsafe(Math.min(cap, Math.max(required, buffer.length * 2)));
+          buffer.copy(larger, 0, 0, length);
+          buffer = larger;
+        }
+        if (required <= buffer.length && length <= cap) {
           chunk.copy(buffer, length, offset, end);
           length += end - offset;
-        } else length = buffer.length + 1;
+        } else {
+          length = cap + 1;
+          skipped = true;
+        }
         if (lf < 0) break;
         flush();
         offset = end + 1;
       }
     },
-    finish() {
-      flush();
-      return last;
-    },
+    finish: flush,
   };
 }
 
 /** Observe a bounded copy without adding backpressure to the forwarded stream. */
-export function monitorResponse(
+export function observeResponse(
   headers: IncomingHttpHeaders,
-  stream: boolean,
-  complete: (tokens?: Tokens, timestamp?: number) => void,
+  sse: boolean,
+  onLine: (line: Buffer) => void,
+  complete: (timestamp: number | undefined, inspected: boolean) => void,
 ) {
   const encoding = headers["content-encoding"];
   const decoder =
@@ -116,34 +125,81 @@ export function monitorResponse(
           ? createBrotliDecompress()
           : undefined;
   if (encoding && encoding !== "identity" && !decoder) return;
-  const sse =
-    headers["content-type"]?.startsWith("text/event-stream") ||
-    (stream && !headers["content-type"]?.startsWith("application/json"));
-  const sample = sampleResponse(sse);
+  const sample = sampleResponse(sse, onLine);
+  let finishDrain: (() => void) | undefined;
+  const drained =
+    decoder &&
+    new Promise<void>((resolve) => {
+      finishDrain = resolve;
+    });
   let finished = false;
   let timestamp: number | undefined;
-  const done = (tokens?: Tokens) => {
+  const done = (valid = false) => {
     if (finished) return;
     finished = true;
     decoder?.destroy();
-    complete(tokens, timestamp);
+    if (valid) sample.finish();
+    complete(valid ? timestamp : undefined, valid && !sample.skipped);
+    finishDrain?.();
   };
   decoder?.on("data", (chunk: Buffer) => sample.write(chunk));
   decoder?.once("error", () => done());
-  decoder?.once("end", () => done(sample.finish()));
+  // A padded compressed member can reach readable EOF before its HTTP stream
+  // closes. The transport, not the codec, owns the final outcome/timestamp.
+  decoder?.once("end", () => {
+    if (timestamp !== undefined) done(true);
+  });
   return {
-    write(chunk: Buffer) {
-      if (finished) return;
+    get abandoned() {
+      return finished && timestamp === undefined;
+    },
+    get draining() {
+      return !finished ? drained : undefined;
+    },
+    write(chunk: Buffer, track = false) {
+      if (finished || decoder?.readableEnded) return;
       if (!decoder) sample.write(chunk);
       else if (decoder.writableLength + chunk.length > 128 * 1024) done();
+      else if (track)
+        return new Promise<void>((resolve) => {
+          decoder.write(chunk, () => resolve());
+        });
       else decoder.write(chunk);
     },
     end(at: number) {
       if (finished) return;
       timestamp = at;
-      if (decoder) decoder.end();
-      else done(sample.finish());
+      if (decoder && !decoder.readableEnded) decoder.end();
+      else done(true);
     },
-    abort: done,
+    // The HTTP stream broke, not necessarily the decoder. Flush queued writes
+    // without requiring a gzip trailer / Brotli end marker that may never arrive.
+    cut() {
+      if (finished) return;
+      if (decoder && !decoder.readableEnded) decoder.flush(() => done(true));
+      else done(true);
+    },
+    abort: () => done(),
   };
+}
+
+export function monitorResponse(
+  headers: IncomingHttpHeaders,
+  stream: boolean,
+  complete: (tokens?: Tokens, timestamp?: number) => void,
+) {
+  const sse = !!(
+    headers["content-type"]?.startsWith("text/event-stream") ||
+    (stream && !headers["content-type"]?.startsWith("application/json"))
+  );
+  let last: Tokens | undefined;
+  return observeResponse(
+    headers,
+    sse,
+    (line) => {
+      if (!sse || line.subarray(0, 5).toString() === "data:")
+        last = usage(sse ? line.subarray(5) : line) ?? last;
+    },
+    (at) => complete(last, at),
+  );
 }

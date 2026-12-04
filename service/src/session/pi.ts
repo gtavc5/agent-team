@@ -8,7 +8,7 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { RpcExtensionUIRequest } from "@earendil-works/pi-coding-agent";
 import { estimatedContext, type ContextUsage } from "../../../shared/context-usage";
 import type { PanelToolset } from "../project/tools";
-import { isTransientTransportFailure } from "../project/network-failure";
+import { classifyNetworkFailure } from "../project/network-failure";
 import * as storage from "../storage/layout";
 import { lifecycleWriter, type LifecycleRecord } from "../usage/lifecycle";
 import { attachments, dispatchAttempt, entries, persistedInput } from "./pi-storage";
@@ -17,7 +17,7 @@ import { futureReset } from "../quota/reset";
 import { applyNonInteractiveGitEnv } from "./git-env";
 import type { BoundarySteer, HostSessionHandle } from "./host";
 import { PanelBridge } from "./panel-bridge";
-import { allowsBoundarySteer, PiProviderAdapter } from "./acp/adapter";
+import { allowsBoundarySteer, PiProviderAdapter, type PiFailure } from "./acp/adapter";
 import { discoverLocalPiPackages, prepareControlledPiAgentHome } from "./pi-agent-home";
 import { PiRpcClient, PiRpcResponseError, type PiRpcSpawnOptions, type Command } from "./pi-rpc";
 import { encodePrompt } from "./pi-recovery";
@@ -58,9 +58,10 @@ class Turn {
   readonly reply = new PiReply();
   readonly tools = new Map<string, { name: string; start: number }>();
   accepted = false;
-  error = "";
+  failure?: PiFailure;
+  stoppedMessage?: AssistantMessage;
+  settling?: { interrupted: boolean; drained: Promise<void> };
   reset = 0;
-  recycle = false;
   refusal = "";
   attempt?: host.DispatchAttempt;
   modelStep = "";
@@ -82,7 +83,7 @@ type Life =
   | { phase: "starting"; boot: Promise<void> }
   | { phase: "ready"; engine: Engine }
   | { phase: "running" | "compacting"; engine: Engine; turn: Turn }
-  | { phase: "closing"; closed: Promise<void> };
+  | { phase: "closing"; closed: Promise<void>; isolation?: "proxy" | "local" };
 
 // Owns one `pi --mode rpc` process paired with an authenticated PanelBridge TCP
 // route. `generation` advances on every close() so late RPC or bridge callbacks
@@ -102,6 +103,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
   private lastRunState: host.RunState;
   private lastSteerTurnId: string | null = null;
   private disposed = false;
+  private isolationFailed = false;
   private stopping?: Promise<boolean>;
 
   private bridge: PanelBridge;
@@ -187,6 +189,10 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
 
   get isRunning() {
     return !!(this.turn || this.opening);
+  }
+
+  get dispatchBlocked() {
+    return this.isolationFailed || !!(this.life.phase === "closing" && this.life.isolation);
   }
 
   get steerTurnId(): string | null {
@@ -301,6 +307,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
 
   async ensureStarted(): Promise<void> {
     if (this.disposed) throw new Error("Pi session is disposed");
+    if (this.isolationFailed) throw new Error("ACP process isolation was not confirmed");
     if (this.engine) return;
     if (this.life.phase === "starting") return this.life.boot;
     if (this.life.phase === "closing") {
@@ -435,10 +442,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         throw new Error("Pi startup identity mismatch");
       if (this.file && this.file !== state.sessionFile)
         throw new Error("Pi resumed a different session file");
-      if (
-        this.childRoot &&
-        (!ready.subagentsSessionId || (providerEntry && !ready.requiredExtensionsRegistered))
-      )
+      if (this.childRoot && (!ready.subagentsSessionId || !ready.requiredExtensionsRegistered))
         throw new Error("Pi subagent RPC unavailable");
 
       this.file = state.sessionFile ?? null;
@@ -464,6 +468,10 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     input: string | host.PromptEnvelope,
     hooks?: host.SendHooks,
   ): Promise<host.SendReceipt> {
+    // The workspace owns proxy-evidenced replay. A direct caller after a local
+    // failure may wait in ensureStarted(), but cannot open a process before isolation.
+    if (this.isolationFailed || (this.life.phase === "closing" && this.life.isolation === "proxy"))
+      return rejected("ACP process isolation is not confirmed");
     if (this.disposed || this.isRunning)
       return rejected("Pi session is busy or disposed", !this.disposed);
     const envelope = typeof input === "string" ? { inputId: randomUUID(), text: input } : input;
@@ -494,8 +502,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         const attempt = dispatchAttempt(envelope, this.generation, this.native, this.config.cwd);
         hooks?.onBeforeWrite?.(attempt);
         turn.attempt = attempt;
-        const model = this.catalog.find();
-        this.provider.begin(model?.provider, model?.modelId, model?.variants);
+        this.beginProviderTurn();
       };
 
       if (compact) {
@@ -537,9 +544,9 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       const reason = error instanceof Error ? error.message : String(error);
       // Pre-write errors and explicit RPC rejections leave the process clean; post-write transport errors do not.
       if (!turn.attempt || error instanceof PiRpcResponseError) {
-        this.releasePrompt(turn);
         const message =
           error instanceof PiRpcResponseError ? this.provider.explain(reason) : reason;
+        this.releasePrompt(turn);
         return rejected(message, /already processing/i.test(reason) || undefined);
       }
       if (this.turn === turn || this.opening === turn) await this.close(reason);
@@ -552,8 +559,15 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     }
   }
 
+  private beginProviderTurn() {
+    const model = this.catalog.find();
+    this.provider.begin(model?.provider, model?.modelId, model?.variants);
+  }
+
   private releasePrompt(turn: Turn) {
-    if (this.turn === turn) this.set({ phase: "ready", engine: this.engine! });
+    if (this.turn !== turn) return;
+    this.provider.end();
+    this.set({ phase: "ready", engine: this.engine! });
   }
   // Confirm acceptance only once the prompt entry is durable in Pi's JSONL log,
   // not merely written to stdin, so crash recovery never drops or double-sends.
@@ -651,6 +665,14 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
   }
 
   private frame(f: Row) {
+    const pending = this.turn?.settling;
+    if (pending) {
+      const owner = this.engine;
+      void pending.drained.then(() => {
+        if (this.engine === owner) this.frame(f);
+      });
+      return;
+    }
     if (f.type === "extension_ui_request") return this.ui(f as unknown as RpcExtensionUIRequest);
     const engine = this.engine!;
 
@@ -661,7 +683,10 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       if (!opening?.attempt) this.opening = undefined;
       const turn = new Turn();
       this.set({ phase: "running", engine, turn });
-      if (!opening?.attempt) this.announceWake(turn);
+      if (!opening?.attempt) {
+        this.beginProviderTurn();
+        this.announceWake(turn);
+      }
     }
 
     let turn = this.turn;
@@ -723,9 +748,9 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       }
       turn.wakeAnnounced = false;
       turn.reply.nextMessage();
-      turn.error = "";
+      turn.stoppedMessage = undefined;
+      turn.failure = undefined;
       turn.reset = 0;
-      turn.recycle = false;
       turn.modelStep = randomUUID();
       turn.firstDelta = false;
       const trigger = turn.steer?.observed
@@ -755,13 +780,23 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     else if (f.type === "agent_settled") this.settle(turn, f.aborted === true);
     else if (f.type === "auto_retry_start") {
       turn.nextTrigger = "retry";
+      turn.stoppedMessage = undefined;
+      turn.failure = undefined;
+      turn.reset = 0;
+      this.provider.retry();
       const delay = Math.round(Number(f.delayMs) / 1000);
       this.event({
         kind: "retry",
         content: `Retrying (${String(f.attempt)}/${String(f.maxAttempts)} in ${delay >= 60 ? Math.round(delay / 60) + "m" : delay + "s"}): ${String(f.errorMessage)}`,
       });
     } else if (f.type === "auto_retry_end") {
-      if (f.success === false) turn.error = str(f.finalError) ?? turn.error;
+      const raw = str(f.finalError);
+      // Pi echoes the terminal assistant error here, except on cancellation.
+      // A replacement error has no corroborating observation from message_end.
+      if (f.success === false && raw && raw !== turn.failure?.raw) {
+        turn.failure = this.provider.diagnose(raw, false);
+        turn.reset = 0;
+      }
       this.event({ kind: "retry", content: "" });
     } else if (String(f.type).startsWith("tool_execution_")) this.tool(turn, f);
   }
@@ -783,15 +818,15 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       if (b.type === "text" || b.type === "thinking")
         turn.reply.update(i, `${b.type}_end`, str(b[b.type]) ?? "", this.event);
     });
-    const classified = this.provider.classify(msg as unknown as AssistantMessage);
-    turn.error =
-      classified?.error ??
-      (msg.stopReason === "error"
-        ? this.provider.explain(str(msg.errorMessage) ?? "Pi assistant failed")
-        : "");
-    turn.refusal = turn.error ? userText(msg.content) : "";
+    const message = msg as unknown as AssistantMessage;
+    turn.stoppedMessage = message.stopReason === "stop" ? message : undefined;
+    const classified = message.stopReason === "error" ? this.provider.classify(message) : undefined;
+    turn.failure =
+      msg.stopReason === "error"
+        ? this.provider.diagnose(str(msg.errorMessage) || "Pi assistant failed")
+        : undefined;
+    turn.refusal = turn.failure ? userText(msg.content) : "";
     turn.reset = classified?.resetsAt ?? futureReset(msg.yaatLimitReset) ?? 0;
-    turn.recycle = Boolean(classified?.recycle);
 
     const usage = this.sessionId && piAssistantUsage(this.sessionId, msg);
     if (usage) {
@@ -845,6 +880,19 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
 
   private settle(turn: Turn, interrupted: boolean) {
     if (this.turn !== turn) return;
+    if (turn.settling) {
+      turn.settling.interrupted ||= interrupted;
+      return;
+    }
+    const draining = turn.stoppedMessage && this.provider.draining;
+    if (draining) {
+      const pending = (turn.settling = { interrupted, drained: draining });
+      void draining.then(() => {
+        turn.settling = undefined;
+        this.settle(turn, pending.interrupted);
+      });
+      return;
+    }
     const engine = this.engine!;
     turn.steerCycleId = undefined;
     this.syncSteerTurn();
@@ -856,22 +904,63 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
 
     this.usage.turns++;
     this.usage.duration_ms += Date.now() - turn.startedAt;
+    // A newer primary stream can complete between message_end and agent_settled.
+    const swallowed = turn.stoppedMessage && this.provider.classify(turn.stoppedMessage);
+    if (swallowed?.error && this.stopping) interrupted = true;
+    // tool_execution_start/end own this map across assistant slices. An absent
+    // result is not a failure receipt: the tool may already have had side effects.
+    const verifyTools = !!swallowed?.error && turn.tools.size > 0;
+    const localTransport = swallowed?.error !== undefined && swallowed.localTransport === true;
+    const failure = swallowed?.error
+      ? {
+          raw: swallowed.error,
+          content:
+            swallowed.error +
+            (verifyTools
+              ? " A tool has no recorded result. Verify its effects before retrying; no automatic retry will run."
+              : ""),
+        }
+      : turn.failure;
     const limit =
-      turn.error && turn.reset && turn.accepted && !interrupted
+      failure && turn.reset && turn.accepted && !interrupted
         ? { resetsAt: turn.reset, refusalText: turn.refusal }
         : undefined;
     const terminal: host.StreamEvent =
-      turn.error && !interrupted
+      failure && !interrupted
         ? {
             kind: "error",
-            content: turn.error,
-            ...(isTransientTransportFailure(turn.error) && { networkFailure: true }),
+            content: failure.content,
+            ...((!swallowed?.error || (localTransport && !verifyTools)) &&
+              !this.stopping &&
+              classifyNetworkFailure({
+                backend: "pi",
+                errorMessage: failure.raw,
+                proxyFailure: failure.proxyFailure,
+              }) === "transient" && { networkFailure: true }),
           }
         : { kind: "result", content: turn.reply.text, effort: this.catalog.effort, interrupted };
 
+    if (swallowed?.error) {
+      // Fence the old engine before even a synchronous terminal listener can send again.
+      const isolated = this.close(swallowed.error, localTransport ? "local" : "proxy");
+      // A standalone consumer may not implement workspace recovery.
+      void isolated.catch(() => {});
+      terminal.context = null;
+      this.emit("event", terminal, undefined, undefined, {
+        isolated,
+        refusalText: swallowed.refusalText,
+        // A harness error without corroborating proxy evidence cannot authorize replay.
+        retry:
+          turn.accepted && !interrupted && !verifyTools && !localTransport
+            ? turn.envelope
+            : undefined,
+      });
+      this.emit("done", terminal);
+      return;
+    }
     const compact = this.life.phase === "compacting";
-    const recycle = turn.recycle && !interrupted;
     const ready: Life = { phase: "ready", engine };
+    this.provider.end();
     this.set(ready);
     const readContext = async () => {
       const stats = await engine.rpc.getSessionStats();
@@ -885,13 +974,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       }
       return context;
     };
-    if (recycle && this.life === ready)
-      void this.close("Recycling Antigravity ACP process after transport error").catch(
-        () => undefined,
-      );
-    // Skip getSessionStats when we are about to recycle the Pi process so the
-    // RPC read cannot race the shutdown above.
-    const contextPending = compact || recycle ? undefined : readContext().catch(() => null);
+    const contextPending = compact ? undefined : readContext().catch(() => null);
     terminal.context = compact ? this.context : null;
     this.emit("event", terminal, contextPending, limit);
     this.emit("done", terminal);
@@ -1020,7 +1103,14 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
 
   abort() {
     if (this.turn) this.settle(this.turn, true);
-    void this.close("Pi stopped");
+    if (this.turn?.settling) {
+      const owner = this.engine;
+      void once(this, "done").then(() => {
+        if (owner && this.engine === owner) void this.close("Pi stopped");
+      });
+      return;
+    }
+    if (this.life.phase !== "closing") void this.close("Pi stopped");
   }
 
   resetContext() {
@@ -1039,13 +1129,13 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     signal.throwIfAborted();
   }
 
-  private async close(reason: string) {
+  private async close(reason: string, isolation?: "proxy" | "local") {
     if (this.life.phase === "closing") return this.life.closed;
     const engine = this.engine,
       turn = this.turn;
     this.children.endForeground();
     if (this.opening && this.opening !== turn) this.uncertain(this.opening, reason);
-    if (turn) {
+    if (turn && !isolation) {
       turn.steerCycleId = undefined;
       this.syncSteerTurn();
       for (const [toolUseId, call] of turn.tools)
@@ -1067,9 +1157,17 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     this.emit("extension_ui", { ...this.identity(), change: { kind: "reset" } });
     this.provider.dispose();
     if (engine) this.bridge.unregisterSession(engine.key);
-    const closed = engine?.rpc.shutdown() ?? Promise.resolve();
-    this.set({ phase: "closing", closed });
-    await closed.finally(() => this.set({ phase: "idle" }));
+    const closed =
+      (isolation ? engine?.rpc.isolateAcp() : engine?.rpc.shutdown()) ?? Promise.resolve();
+    this.set({ phase: "closing", closed, isolation });
+    try {
+      await closed;
+    } catch (error) {
+      if (isolation) this.isolationFailed = true;
+      throw error;
+    } finally {
+      this.set({ phase: "idle" });
+    }
   }
 
   async dispose() {

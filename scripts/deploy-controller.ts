@@ -103,7 +103,7 @@ const baselineArtifacts = [
   "webview/index.html",
   "webview/manifest.webmanifest",
 ];
-const artifacts = [...baselineArtifacts, "pi-extension.mjs"];
+const artifacts = [...baselineArtifacts, "pi-extension.mjs", "pi-bash-timeout.mjs"];
 
 function atomicJson(file: string, value: object) {
   const temporary = `${file}.${process.pid}.tmp`;

@@ -5,6 +5,7 @@ import {
   classifyNetworkFailure,
   classifyProbeDelivery,
   isTransientTransportFailure,
+  type ProbeDelivery,
   type ProbeDeliveryEvidence,
 } from "../../src/project/network-failure";
 import type { TurnError } from "../../src/session/codex-rpc";
@@ -23,6 +24,10 @@ describe("classifyNetworkFailure", () => {
 
   it.each([
     "read ECONNRESET",
+    "read ECONNABORTED",
+    "Connection aborted.",
+    "ConnectionAbortedError(10053, 'connection stopped')",
+    "Antigravity ACP error -32603: Internal error: ('Connection aborted.', ConnectionAbortedError(10053, '你的主机中的软件中止了一个已建立的连接。'))",
     "OAuth token refresh failed: request to https://auth.example.test/token failed, reason: getaddrinfo ENOTFOUND auth.example.test",
     "OAuth authentication failed: Post /token: net/http: TLS handshake timeout",
     "Request failed: cause: socket hang up",
@@ -73,6 +78,10 @@ describe("classifyNetworkFailure", () => {
     "OAuth /token: invalid_grant: socket hang up",
     "5040 is not a status code",
     "The user's example included ECONNRESET",
+    "The user mentioned ECONNABORTED and ConnectionAbortedError",
+    "The user mentioned that the connection aborted",
+    "HTTP 403 Forbidden: connection aborted",
+    "read ECONNABORTED: certificate verification failed",
     "429 Too Many Requests",
     "HTTP 401 Unauthorized",
     "503 provider error: invalid API key",
@@ -80,6 +89,36 @@ describe("classifyNetworkFailure", () => {
     "read ECONNRESET: 402 Payment Required",
   ])("fails closed for unconfirmed Pi transport evidence: %s", (errorMessage) => {
     expect(classifyNetworkFailure({ backend: "pi", errorMessage })).toBe("not-transient");
+  });
+
+  it("requires a confirmed proxy class and matching status", () => {
+    const operation = "streamGenerateContent";
+    const classify = (errorClass: string, status: 502 | 503, errorMessage?: string) => {
+      const failure = {
+        kind: "proxy_error",
+        operation,
+        model: "m",
+        attempts: 2,
+        errorClass,
+      } as const;
+      const proxyFailure =
+        status === 503 ? { ...failure, status, retryAfterMs: 1 } : { ...failure, status };
+      return classifyNetworkFailure({ backend: "pi", errorMessage, proxyFailure });
+    };
+    for (const kind of [
+      "pre_header_eof",
+      "ping_timeout",
+      "connect_error",
+      "h2_goaway",
+      "h2_error",
+      "tls_eof",
+    ]) {
+      expect(classify(kind, 502), kind).toBe("transient");
+      expect(classify(kind, 503), kind).toBe("not-transient");
+    }
+    expect(classify("circuit_breaker", 503)).toBe("transient");
+    expect(classify("circuit_breaker", 502)).toBe("not-transient");
+    expect(classify("circuit_breaker", 503, "Retry cancelled")).toBe("not-transient");
   });
 
   it.each(["usage-limit", "interrupt", "bad-model"])(
@@ -147,29 +186,17 @@ describe("classifyNetworkFailure", () => {
   });
 });
 
-describe("classifyProbeDelivery", () => {
-  it("accepts positive report proof despite a claimed write with a lost reply", () => {
-    expect(
-      classifyProbeDelivery({ result: { found: true, anchorMissing: false }, writeClaimed: true }),
-    ).toBe("delivered");
-  });
-
-  it.each<ProbeDeliveryEvidence>([
-    { writeClaimed: false },
-    { writeClaimed: true, receipt: { disposition: "rejected" } },
-  ])("requires explicit proof that the input was not delivered: %j", (evidence) => {
-    expect(classifyProbeDelivery(evidence)).toBe("definitively-undelivered");
-  });
-
-  it.each<ProbeDeliveryEvidence>([
-    {},
-    { writeClaimed: true },
-    { result: { found: false, anchorMissing: false } },
-    { result: { found: false, anchorMissing: true } },
-    { result: { found: true, anchorMissing: true } },
-    { receipt: { disposition: "started" } },
-    { receipt: { disposition: "handled" }, writeClaimed: false },
-  ])("does not infer safe replay from ambiguous probe evidence: %j", (evidence) => {
-    expect(classifyProbeDelivery(evidence)).toBe("ambiguous");
-  });
+it.each<[ProbeDelivery, ProbeDeliveryEvidence]>([
+  ["delivered", { result: { found: true, anchorMissing: false }, writeClaimed: true }],
+  ["definitively-undelivered", { writeClaimed: false }],
+  ["definitively-undelivered", { writeClaimed: true, receipt: { disposition: "rejected" } }],
+  ["ambiguous", {}],
+  ["ambiguous", { writeClaimed: true }],
+  ["ambiguous", { result: { found: false, anchorMissing: false } }],
+  ["ambiguous", { result: { found: false, anchorMissing: true } }],
+  ["ambiguous", { result: { found: true, anchorMissing: true } }],
+  ["ambiguous", { receipt: { disposition: "started" } }],
+  ["ambiguous", { receipt: { disposition: "handled" }, writeClaimed: false }],
+])("classifyProbeDelivery requires positive proof (%s): %j", (expected, evidence) => {
+  expect(classifyProbeDelivery(evidence)).toBe(expected);
 });

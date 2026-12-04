@@ -14,6 +14,27 @@ export type AcpReminder = { acpSessionId: string; checkpoints: number; text: str
 const uuid = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
 const registryLimit = 2 * 1024 * 1024;
 const lineLimit = 8 * 1024 * 1024;
+const sectionNames = ["agent_team_panel", "provider_panel"] as const;
+
+function reminderText(sections: (string | undefined)[]) {
+  const instructions = sections.filter((text) => text?.trim()).join("\n\n");
+  return instructions && `# YAAT session instructions (reminder)\n\n${instructions}\n\n---\n\n`;
+}
+
+export function readAcpSessionId(piAgentDir: string | undefined, piSessionId: string) {
+  if (!piAgentDir) return;
+  return optional(() => {
+    const { bytes } = readBounded(
+      acpProfileLayout(piAgentDir).acpSessionRegistry,
+      registryLimit,
+      "Oversized ACP registry",
+    );
+    const records = parseJson(bytes.toString());
+    if (!Array.isArray(records)) return;
+    const { acpSessionId } = row(records.find((record) => row(record).piSessionId === piSessionId));
+    if (typeof acpSessionId === "string" && uuid.test(acpSessionId)) return acpSessionId;
+  });
+}
 
 type Cursor = { file: string; identity: string; offset: number; checkpoints: number };
 type StoredMessage = PiContextMessage & {
@@ -68,24 +89,14 @@ export function acpCheckpointDetector(piAgentDir: string | undefined) {
   let cursor: Cursor | undefined;
   return (
     session: ExtensionContext["sessionManager"],
-    sections: string[],
+    sections: Record<string, string>,
     next?: PiContextMessage,
   ): AcpReminder | undefined => {
-    const instructions = sections.filter((text) => text.trim()).join("\n\n");
-    if (!paths || !instructions) return;
+    const text = reminderText(sectionNames.map((name) => sections[name]));
+    if (!paths || !text) return;
+    const acpSessionId = readAcpSessionId(piAgentDir, session.getSessionId());
+    if (!acpSessionId) return;
     return optional(() => {
-      const { bytes } = readBounded(
-        paths.acpSessionRegistry,
-        registryLimit,
-        "Oversized ACP registry",
-      );
-      const records = parseJson(bytes.toString());
-      if (!Array.isArray(records)) return;
-      const piSessionId = session.getSessionId();
-      const { acpSessionId } = row(
-        records.find((record) => row(record).piSessionId === piSessionId),
-      );
-      if (typeof acpSessionId !== "string" || !uuid.test(acpSessionId)) return;
       cursor = scan(paths.acpTranscriptFile(acpSessionId), cursor);
       const { checkpoints } = cursor;
       if (!checkpoints) return;
@@ -114,19 +125,36 @@ export function acpCheckpointDetector(piAgentDir: string | undefined) {
           (count(reminder.checkpoints) ?? 0) >= checkpoints
         );
       });
-      if (!handled)
-        return {
-          acpSessionId,
-          checkpoints,
-          text: `# YAAT session instructions (reminder)\n\n${instructions}\n\n---\n\n`,
-        };
+      if (!handled) return { acpSessionId, checkpoints, text };
     });
   };
 }
 
-// Pi passes structured copies. Rebuild exactly the same prefix for every ACP
-// request, including retries, without changing what message_end persists.
-export function projectAcpReminders(messages: AgentMessage[], enabled: boolean) {
+function currentReminderText(messages: AgentMessage[]) {
+  return reminderText(
+    sectionNames.map((name) => {
+      for (let i = messages.length - 1; i >= 0; i--) {
+        const message = messages[i];
+        const section = message.role === "system" ? message.sections?.[name] : undefined;
+        if (section === undefined) continue;
+        // Pi wraps each structured section and uses null to remove it.
+        const start = `<${name}>\n`,
+          end = `\n</${name}>`;
+        return section?.startsWith(start) && section.endsWith(end)
+          ? section.slice(start.length, -end.length)
+          : undefined;
+      }
+    }),
+  );
+}
+
+export function projectAcpReminders(
+  messages: AgentMessage[],
+  readSessionId?: () => string | undefined,
+) {
+  // Pi has applied the system prompt patch, but ACP has not yet rebuilt its session.
+  const text = readSessionId && currentReminderText(messages);
+  let activeId: string | undefined;
   for (const message of messages) {
     let metadata: unknown;
     if (message.role === "user") {
@@ -140,8 +168,11 @@ export function projectAcpReminders(messages: AgentMessage[], enabled: boolean) 
       metadata = yaatAcpReminder;
       message.details = rest;
     } else continue;
-    const { text } = row(metadata);
-    if (!enabled || typeof text !== "string" || !text) continue;
+    const reminder = row(metadata);
+    if (!readSessionId || !text || reminder.text !== text) continue;
+    activeId ??= readSessionId() ?? "";
+    if (!activeId || reminder.acpSessionId !== activeId) continue;
+    // Keep matching prefixes byte-stable for retries, tools and ACP's warm history fingerprint.
     message.content =
       typeof message.content === "string"
         ? text + message.content

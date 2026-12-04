@@ -1,7 +1,9 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { once } from "node:events";
-import { statSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import piBashTimeout from "./pi-bash-timeout";
 import { PanelSocket, type ToPi } from "./panel-socket";
 import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
@@ -13,6 +15,7 @@ import { ACP } from "./acp/auth";
 import {
   acpCheckpointDetector,
   projectAcpReminders,
+  readAcpSessionId,
   type AcpReminder,
 } from "./acp/checkpoint-reminder";
 import type * as Wire from "./panel-dispatch";
@@ -42,7 +45,20 @@ function registryFingerprint(agentDir: string | undefined) {
   }
 }
 
+async function registerChildExtensions(root: string, sessionId: string, acpEntry?: string) {
+  const module = pathToFileURL(join(root, "bundle/required-child-extensions.js"));
+  // @ts-expect-error The service checks CommonJS types, but esbuild emits this entry as ESM.
+  const bashTimeout = new URL("./pi-bash-timeout.mjs", import.meta.url);
+  const extensions = [{ id: "yaat-bash-timeout", path: realpathSync(fileURLToPath(bashTimeout)) }];
+  if (acpEntry) extensions.push({ id: ACP, path: realpathSync(acpEntry) });
+  const options = { sessionId, extensions };
+  type Register = (opts: typeof options) => { dispose(): void };
+  const api = (await import(module.href)) as { registerRequiredChildExtensions: Register };
+  return api.registerRequiredChildExtensions(options);
+}
+
 export default function piExtension(pi: ExtensionAPI) {
+  piBashTimeout(pi);
   const registry = new QuotaAdapterRegistry<QuotaContext>([
     provider.antigravityAdapter,
     ...oauthAdapters(),
@@ -93,8 +109,7 @@ export default function piExtension(pi: ExtensionAPI) {
     },
   });
 
-  // Child subagents inherit `-e pi-extension.mjs` via home/package config; never bind
-  // panel tools or open a second PanelBridge route from inside a child subagent.
+  // Do not open a panel connection if a detached child loads this via ambient settings.
   if (!port || !key || !token || env.PI_SUBAGENT_CHILD) return;
 
   let toolset: Wire.PanelToolsetFrame | undefined;
@@ -169,7 +184,9 @@ export default function piExtension(pi: ExtensionAPI) {
     started = true;
 
     const root = env.YAAT_PI_SUBAGENTS_ROOT;
-    const required = await provider.registerAcpChildExtension(root, m.getSessionId());
+    const required = root
+      ? await registerChildExtensions(root, m.getSessionId(), env.YAAT_PI_ANTIGRAVITY_ENTRY)
+      : undefined;
     if (signal.aborted) return required?.dispose();
     signal.addEventListener("abort", () => required?.dispose(), { once: true });
 
@@ -290,11 +307,7 @@ export default function piExtension(pi: ExtensionAPI) {
         { role: "user", content: [{ type: "text", text: event.prompt }] },
         token,
       );
-      reminder = checkpointReminder(
-        ctx.sessionManager,
-        [options.sections.agent_team_panel, instructions ?? ""],
-        next,
-      );
+      reminder = checkpointReminder(ctx.sessionManager, options.sections, next);
     }
 
     if (!pair) {
@@ -351,11 +364,19 @@ export default function piExtension(pi: ExtensionAPI) {
     if (authenticated) return { message: authenticated as typeof message };
   });
 
-  pi.on("context", ({ messages }, ctx) => {
+  pi.on("context", ({ messages }) => {
     pendingReminder = undefined;
     const projected = recovery.projectPiRecoveryContext(messages) as typeof messages | undefined;
-    projectAcpReminders(projected ?? messages, ctx.model?.provider === ACP);
     return projected && { messages: projected };
+  });
+
+  pi.on("context_with_system", ({ messages }, ctx) => {
+    projectAcpReminders(
+      messages,
+      ctx.model?.provider === ACP
+        ? () => readAcpSessionId(env.PI_CODING_AGENT_DIR, ctx.sessionManager.getSessionId())
+        : undefined,
+    );
   });
 
   pi.on("turn_end", async (event, ctx) => {

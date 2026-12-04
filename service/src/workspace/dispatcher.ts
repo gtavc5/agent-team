@@ -21,6 +21,7 @@ import type {
   MessageOrigin,
   Workspace,
   WorkspaceCallbacks,
+  TurnInput,
 } from "./workspace";
 
 export interface OpeningPrompt {
@@ -29,7 +30,14 @@ export interface OpeningPrompt {
   writeClaimed: boolean;
   replied: boolean;
   roomThrough?: number;
+  replyTo?: string;
 }
+
+export type AcpInterruption = {
+  isolated: Promise<void>;
+  retry?: PromptEnvelope;
+  refusalText: string;
+};
 
 type DispatchResult = "done" | "error" | "outcome_unknown";
 
@@ -159,6 +167,8 @@ export function genId(prefix: string): string {
 export class WorkspaceDispatcher {
   private readonly scheduledTurns = new ScheduledTurns();
   private readonly openings = new WeakMap<AgentEntry, OpeningPrompt>();
+  private readonly resumeAcp = new WeakMap<AgentEntry, { replay?: PromptEnvelope }>();
+  private readonly resumedInputs = new WeakSet<TurnInput>();
   private readonly recoveryProbes = new WeakSet<AgentEntry>();
   private readonly promotedTurns = new Map<Message, string>();
   private readonly activeReports = new WeakMap<AgentEntry, string>();
@@ -208,7 +218,7 @@ export class WorkspaceDispatcher {
   }
 
   private canDequeue(): boolean {
-    return this.isWritable() && this.cb?.canDequeue?.() !== false;
+    return !this.workspace.isArchived && this.isWritable() && this.cb?.canDequeue?.() !== false;
   }
 
   finishReply(entry: AgentEntry): void {
@@ -394,7 +404,7 @@ export class WorkspaceDispatcher {
     // Supersede waiting lead recovery without including private recovery context in peer prompts.
     const admission = this.port.prepareManualInput(deliveries[0].agent.info.id, false);
     for (const [i, { agent }] of deliveries.entries()) {
-      if (!agent.lastEnvelope) this.dropRetry(agent);
+      if (!agent.lastEnvelope && !this.resumeAcp.has(agent)) this.dropRetry(agent);
       const retried =
         agent.retryPending && !agent.session.isRunning && this.retryLast(agent.info.id);
       if (
@@ -603,7 +613,7 @@ export class WorkspaceDispatcher {
   }
 
   private manualAdmission(agent: AgentEntry, pair: boolean) {
-    if (!agent.lastEnvelope) this.dropRetry(agent);
+    if (!agent.lastEnvelope && !this.resumeAcp.has(agent)) this.dropRetry(agent);
     const retried = agent.retryPending && !agent.session.isRunning && this.retryLast(agent.info.id);
     const admission = this.port.prepareManualInput(agent.info.id, pair);
     const paired = admission?.panelContext;
@@ -859,7 +869,22 @@ export class WorkspaceDispatcher {
     const base = typeof prompt === "string" ? { inputId: genId("input"), text: prompt } : prompt;
     const { envelope, through } = this.promptWithRoomContext(agent, base, input);
     const outage = envelope.recovery ? this.workspace.leadOutage : undefined;
-    const opening = { envelope, input, writeClaimed: false, replied: false, roomThrough: through };
+    // Retrying an accepted draft has no second delivery row, but still replies to the room input.
+    const replyTo = input
+      ? input.roomAutomatic
+        ? undefined
+        : (input.roomParent ?? input.id)
+      : trigger === "retry"
+        ? agent.input?.transcriptId
+        : undefined;
+    const opening = {
+      envelope,
+      input,
+      writeClaimed: false,
+      replied: false,
+      roomThrough: through,
+      replyTo,
+    };
     this.scheduledTurns.begin(agent, input);
     this.openings.set(agent, opening);
     agent.discussionTurn = input?.roomAutomatic
@@ -1331,7 +1356,12 @@ export class WorkspaceDispatcher {
   }
 
   dispatchHeld(agent: AgentEntry): boolean {
-    return agent.session.isRunning || !!this.opening(agent) || this.recoveryProbes.has(agent);
+    return (
+      agent.session.isRunning ||
+      !!this.opening(agent) ||
+      this.recoveryProbes.has(agent) ||
+      !!agent.session.dispatchBlocked
+    );
   }
 
   seal(): void {
@@ -1485,7 +1515,52 @@ export class WorkspaceDispatcher {
     return !!entry.retryPending || (!!entry.pausedUntil && Date.now() < entry.pausedUntil);
   }
 
+  isolateAcp(entry: AgentEntry, interruption: AcpInterruption, progress: boolean) {
+    const { id } = entry.info;
+    const repeated = !!entry.input && this.resumedInputs.has(entry.input);
+    const retry = !!(
+      interruption.retry &&
+      !entry.discussionTurn &&
+      entry.input &&
+      !repeated &&
+      !entry.input.stopped &&
+      !entry.input.finished &&
+      !entry.input.recovery &&
+      !this.workspace.leadOutage &&
+      !this.workspace.isArchived &&
+      this.isWritable()
+    );
+    if (retry) {
+      // Use the accepted turn, not rate-limit state (which excludes scheduled prompts).
+      // Report delivery has its own exactly-once receipt; continue rather than replay its marker.
+      this.resumeAcp.set(entry, {
+        replay: !progress && !interruption.retry?.reportId ? interruption.retry : undefined,
+      });
+      entry.retryPending = true;
+      this.cb?.onAgentUpdated?.(this.workspace.id, this.workspace.agentInfo(entry), true);
+    }
+    const active = () =>
+      this.workspace.agents.get(id) === entry && !this.workspace.isArchived && this.isWritable();
+    void interruption.isolated.then(
+      () => {
+        if (active()) this.afterTurn(id);
+      },
+      () => {
+        // Retain the dispatch fence even if Stop cancels the retry.
+        this.dropRetry(entry);
+        if (active()) {
+          this.workspace.postSystemMessage(
+            `⚠ **${entry.info.name}**: ACP process shutdown could not be confirmed. The queue is held; no prompt was sent.`,
+          );
+          this.cb?.onSaveNow?.();
+        }
+      },
+    );
+    return { retry, repeated };
+  }
+
   dropRetry(entry: AgentEntry): void {
+    if (this.resumeAcp.delete(entry)) this.finishRoomTurn(entry);
     if (!entry.retryPending) return;
     entry.retryPending = false;
     entry.pausedUntil = undefined;
@@ -1499,7 +1574,28 @@ export class WorkspaceDispatcher {
   retryLast(agentId: string): boolean {
     const entry = this.workspace.agents.get(agentId);
     if (!this.canDequeue() || !entry?.retryPending || this.dispatchHeld(entry)) return false;
+    const acp = this.resumeAcp.get(entry);
+    const resuming = acp && !this.workspace.leadOutage && !entry.input?.stopped;
+    // The existing accepted input (including its room draft slot) owns the retry.
+    if (resuming) this.resumeAcp.delete(entry);
     this.dropRetry(entry);
+    if (acp) {
+      if (!resuming) return false;
+      if (entry.input) this.resumedInputs.add(entry.input);
+      const { replay } = acp;
+      this.workspace.postSystemMessage(
+        `↻ **${entry.info.name}**: ACP interrupted the turn. ${replay ? "Retrying the original input once" : "Resuming once without repeating completed actions"} on a fresh process.`,
+      );
+      void this.dispatchPrompt(
+        entry,
+        replay ??
+          "[From the panel] ACP interrupted your turn. Continue where you left off. Do not repeat completed actions.",
+        undefined,
+        undefined,
+        "retry",
+      );
+      return true;
+    }
     if (entry.lastEnvelope) {
       void this.dispatchPrompt(entry, entry.lastEnvelope, undefined, undefined, "retry");
       return true;

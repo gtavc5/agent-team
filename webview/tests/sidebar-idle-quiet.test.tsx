@@ -56,6 +56,7 @@ it("restores a manual fold and clears it when the group shrinks or the worker be
   const idle = worker("Idle worker");
   const props = workerSidebar([idle, ...blockers]);
   const first = render(<Sidebar {...props} />);
+  first.rerender(<Sidebar {...workerSidebar([{ ...idle, lastResult: "done" }, ...blockers])} />);
   fireEvent.click(screen.getByRole("button", { name: "Fold (1)" }));
   expect(JSON.parse(localStorage.getItem(FOLDED_IDLE_STORAGE_KEY)!)).toEqual(["Idle worker"]);
   first.unmount();

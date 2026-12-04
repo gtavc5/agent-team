@@ -1,29 +1,20 @@
-import type { AssistantMessage, TextContent } from "@earendil-works/pi-ai";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { bypassLoopbackProxy } from "../../config/runtime";
-import * as fs from "node:fs";
-import * as path from "node:path";
 import { performance } from "node:perf_hooks";
-import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { label, observedAt, type QuotaSnapshot } from "../../quota/schema";
 import { ACP, ACP_PREPARE_STEP, inspectAcpRuntime, login } from "./auth";
 import type { CcpaObservation, CcpaOperation, ProxyFailure } from "../../acp-proxy/limit-evidence";
 import type { CcpaProxy } from "../../acp-proxy/proxy";
 import { futureReset, notRecoverable } from "../../quota/reset";
+import { hasAuthOrQuotaFailure, isTransientTransportFailure } from "../../project/network-failure";
 import type { UsageRecorder } from "../usage-observation";
 
 const instructions = [
   "You MUST NOT call `ask_question`. The panel cannot answer ACP elicitation requests, so calling it can stall or drop the interaction. Use pi_ask_questions on the pi-bridge MCP server for blocking decisions and authorization. If unavailable, ask clearly in plain text and end your turn. Wait for an explicit answer before dependent actions.",
   "You MUST NOT use `schedule` (one-shot timers or `IsDaemon=false` cron polling), or wait or poll in the background to keep the current ACP turn open for external results such as CI, builds, deployments, or long commands. While an ACP turn stays open, the panel locks the session's message queue, blocking user follow-ups and worker reports, and does not surface native timer state. Report the current status and end your turn to return control. If you are the project lead and ongoing waiting or follow-up is authorized, hand it off to a worker via `start_session` or `message_session` and end your turn; the panel delivers the worker's result asynchronously.",
 ].join("\n\n");
-
-// agy_acp_server reports a wedged loopback bridge as ordinary assistant text
-// with stopReason "stop" (ccpa-proxy's last observation is then HTTP 200).
-// Anchor on the harness error prefix and require a transport/request signature
-// so ordinary assistant prose quoting "Agent execution error" never matches.
-const acpTransportError =
-  /^Agent execution error:\s+(?:doRequest:\s+error sending request:|.*\b(?:dial tcp\b|connectex:|wsarecv:|wsasend:|error sending request:))/;
 
 export const providerInstructions = (id?: string) => (id === ACP ? instructions : undefined);
 // ACP manages its own multi-step agent loop behind a single Pi request, so Pi-level boundary
@@ -38,6 +29,10 @@ function atReceipt(failure: ProxyFailure) {
 
 type ObservedFailure = ReturnType<typeof atReceipt>;
 type TurnObservation = Exclude<CcpaObservation, ProxyFailure> | ObservedFailure;
+export type PiFailure = { raw: string; content: string; proxyFailure?: ProxyFailure };
+type AcpClassification =
+  | { resetsAt: number | undefined; error?: never }
+  | { error: string; refusalText: string; localTransport?: true; resetsAt?: never };
 
 export class PiProviderAdapter {
   private route?: ReturnType<CcpaProxy["registerSession"]>;
@@ -47,40 +42,65 @@ export class PiProviderAdapter {
     admitted: number;
     observed: number;
     observation?: TurnObservation;
+    decoding?: { request: number; drained: Promise<void> };
   };
   private metadata = new Map<CcpaOperation, { failure?: ObservedFailure }>();
   private readinessError: () => string | undefined = () => undefined;
 
   explain(error: string) {
+    return this.diagnose(error).content;
+  }
+
+  diagnose(error: string, matchProxy = true): PiFailure {
+    const raw = { raw: error, content: error };
     // agy appends stderr on the same line after the timeout duration, or on later lines.
     const prefix = error.split(/(?<=\dms):\s|[\r\n]/, 1)[0];
     if (/authentication required|no saved google login/i.test(prefix))
-      return this.turn ? `Antigravity ACP authentication failed. ${login}\n${error}` : error;
+      return this.turn
+        ? { ...raw, content: `Antigravity ACP authentication failed. ${login}\n${error}` }
+        : raw;
     if (
+      !matchProxy ||
+      hasAuthOrQuotaFailure(prefix) ||
       notRecoverable(prefix) ||
       /\b(?:429|quota|authentication|resource[_ ]exhausted|(?:rate|usage)[_ -]limit(?:ed)?)\b/i.test(
         prefix,
       )
     )
-      return error;
+      return raw;
 
     const timeout = /\bAntigravity ACP session\/prompt timed out: no progress for \d+ms$/i.test(
       prefix,
     );
-    let observation: TurnObservation | undefined;
-    if (/\bfetchAvailableModels failed\b/i.test(prefix))
-      observation = this.metadata.get("fetchAvailableModels")?.failure;
-    else if (/\bretrieveUserQuotaSummary failed\b/i.test(prefix))
-      observation = this.metadata.get("retrieveUserQuotaSummary")?.failure;
-    else if (timeout || /\bstreamGenerateContent failed\b/i.test(prefix))
-      observation = this.turn?.observation;
-    if (observation?.kind !== "proxy_error") return error;
+    const operation =
+      timeout || /\bstreamGenerateContent failed\b/i.test(prefix)
+        ? "streamGenerateContent"
+        : /\bfetchAvailableModels failed\b/i.test(prefix)
+          ? "fetchAvailableModels"
+          : /\bretrieveUserQuotaSummary failed\b/i.test(prefix)
+            ? "retrieveUserQuotaSummary"
+            : undefined;
+    if (!operation) return raw;
+    const observation =
+      operation === "streamGenerateContent"
+        ? this.turn?.observation
+        : this.metadata.get(operation)?.failure;
+    if (observation?.kind !== "proxy_error" || observation.operation !== operation) return raw;
+    const status =
+      /\b(?:HTTP(?:\/\d(?:\.\d)?)?\s+|status(?: code)?[ :=]+|failed:\s*)([45]\d\d)\b/i.exec(prefix);
+    if (status && Number(status[1]) !== observation.status) return raw;
+    const diagnosed = (diagnosis: string): PiFailure => ({
+      raw: error,
+      content: timeout ? `${diagnosis}\n${error}` : `${error}. ${diagnosis}`,
+      proxyFailure: this.turn ? observation : undefined,
+    });
 
     if (observation.status === 503) {
       const remainingSec = Math.ceil((observation.deadline - performance.now()) / 1000);
       const wait = remainingSec > 0 ? ` Retry after ${remainingSec}s.` : "";
-      const diagnosis = `YAAT's local proxy paused retries for ${observation.operation} (HTTP 503, circuit breaker). No upstream connection was attempted.${wait}`;
-      return timeout ? `${diagnosis}\n${error}` : `${error}. ${diagnosis}`;
+      return diagnosed(
+        `YAAT's local proxy paused retries for ${observation.operation} (HTTP 503, circuit breaker). No upstream connection was attempted.${wait}`,
+      );
     }
     const reasons: Record<string, string> = {
       pre_header_eof: "upstream closed before response headers",
@@ -92,8 +112,9 @@ export class PiProviderAdapter {
       upstream_error: "upstream request failed before response headers",
       proxy_error: "local proxy failed before sending response headers",
     };
-    const diagnosis = `YAAT proxy HTTP 502 for ${observation.operation}: ${reasons[observation.errorClass] ?? observation.errorClass}.`;
-    return timeout ? `${diagnosis}\n${error}` : `${error}. ${diagnosis}`;
+    return diagnosed(
+      `YAAT proxy HTTP 502 for ${observation.operation}: ${reasons[observation.errorClass] ?? observation.errorClass}.`,
+    );
   }
 
   constructor(private readonly proxy?: Pick<CcpaProxy, "url" | "registerSession">) {}
@@ -142,7 +163,25 @@ export class PiProviderAdapter {
               !turn.primaryModels.has(observation.model)
             )
               return;
-            turn.observed = request;
+            // Headers are not proof of success, but they rule out the previous
+            // request's failure as evidence about the new primary attempt.
+            if (request > turn.observed) {
+              turn.decoding = undefined;
+              turn.observation = undefined;
+              turn.observed = request;
+            }
+            if (observation.kind === "streaming") return;
+            if (observation.kind === "decoding") {
+              if (!turn.decoding || turn.decoding.request <= request) {
+                const decoding = { request, drained: observation.drained };
+                turn.decoding = decoding;
+                void decoding.drained.then(() => {
+                  if (turn.decoding === decoding) turn.decoding = undefined;
+                });
+              }
+              return;
+            }
+            if (turn.decoding && turn.decoding.request <= request) turn.decoding = undefined;
             turn.observation =
               observation.kind === "proxy_error" ? atReceipt(observation) : observation;
           };
@@ -174,6 +213,16 @@ export class PiProviderAdapter {
         : undefined;
   }
 
+  retry() {
+    // Pi emits auto_retry_start before the backoff and before the next run starts.
+    // Replace the admission owner so late completions cannot cross that boundary.
+    this.metadata.clear();
+    if (this.turn) {
+      const { model, primaryModels } = this.turn;
+      this.turn = { model, primaryModels, admitted: 0, observed: 0 };
+    }
+  }
+
   preflight(input: string, model?: string) {
     const [command, arg, value] = input.split(/\s+/);
     if ([`/${ACP}`, "/gemini-acp"].includes(command)) {
@@ -185,47 +234,59 @@ export class PiProviderAdapter {
     if (command !== "/quota" && model?.startsWith(`${ACP}/`)) return this.readinessError();
   }
 
-  classify(
-    message: AssistantMessage,
-  ): { resetsAt?: number; error?: string; recycle?: boolean } | undefined {
+  get draining() {
+    return this.turn?.decoding?.drained;
+  }
+
+  classify(message: AssistantMessage): AcpClassification | undefined {
     const observation = this.turn?.observation;
     if (message.provider !== ACP || (this.turn && message.model !== this.turn.model)) return;
     if (observation?.kind === "response" && observation.limited && message.stopReason === "error")
       return { resetsAt: futureReset(observation.resetsAt) };
-    if (
-      message.stopReason !== "stop" ||
-      !Array.isArray(message.content) ||
-      message.content.some((b) => b.type === "toolCall")
-    )
+
+    // Pi reports cumulative usage across tool steps, including on a swallowed final rejection.
+    if (message.stopReason !== "stop") return;
+    if (!Array.isArray(message.content) || message.content.some((b) => b.type === "toolCall"))
       return;
-    // Usage accumulates across steps, including when ACP swallows a final rejection.
-    if (observation?.kind === "rejected")
-      return { error: `Antigravity ACP request failed (HTTP ${observation.status}).` };
-    // A local harness transport error need not produce a failed proxy observation.
+    if (observation?.kind === "interrupted")
+      return {
+        error:
+          "Antigravity ACP stream interrupted (upstream read failed before the reply completed).",
+        refusalText: "",
+      };
     const text = message.content
-      .filter((b): b is TextContent => b.type === "text")
+      .filter((b) => b.type === "text")
       .map((b) => b.text)
-      .join("")
-      .trim();
-    if (acpTransportError.test(text)) return { error: text, recycle: true };
+      .join("");
+    if (observation?.kind === "rejected") {
+      if (observation.streamMessage && !text.endsWith(observation.streamMessage)) return;
+      return {
+        error: observation.streamMessage
+          ? `Antigravity ACP stream interrupted (API ${observation.status} inside HTTP 200).`
+          : `Antigravity ACP request failed (HTTP ${observation.status}).`,
+        refusalText: observation.streamMessage ?? text,
+      };
+    }
+    // A wedged local harness can report a transport failure after HTTP 200,
+    // with no matching failure at the proxy. Plain text alone never authorizes replay.
+    const harnessError = text.trim();
+    if (
+      /^Agent execution error:\s+/.test(harnessError) &&
+      isTransientTransportFailure(harnessError)
+    )
+      return { error: harnessError, refusalText: text, localTransport: true };
+  }
+
+  end() {
+    this.metadata.clear();
+    this.turn = undefined;
   }
 
   dispose() {
-    this.metadata.clear();
-    this.turn = undefined;
+    this.end();
     this.route?.dispose();
     this.route = undefined;
   }
-}
-
-export async function registerAcpChildExtension(root: string | undefined, sessionId: string) {
-  const entry = process.env.YAAT_PI_ANTIGRAVITY_ENTRY;
-  if (!root || !entry) return;
-  const module = pathToFileURL(path.join(root, "bundle/required-child-extensions.js"));
-  const options = { sessionId, extensions: [{ id: ACP, path: fs.realpathSync(entry) }] };
-  type Register = (opts: typeof options) => { dispose(): void };
-  const api = (await import(module.href)) as { registerRequiredChildExtensions: Register };
-  return api.registerRequiredChildExtensions(options);
 }
 
 const bucket = z.object({

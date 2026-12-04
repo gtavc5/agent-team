@@ -2,7 +2,7 @@ import { chmod, mkdir, readdir, readFile, stat, truncate, writeFile } from "node
 import { join } from "node:path";
 import { beforeEach, expect, it } from "vitest";
 import { testDirectory } from "./helpers/temp-directory";
-import { ProxyMetrics, type MetricRow } from "../../src/acp-proxy/metrics";
+import { ProxyMetrics, transportCode, type MetricRow } from "../../src/acp-proxy/metrics";
 
 const row: MetricRow = {
   ts: "2026-01-01T00:00:00.000Z",
@@ -22,6 +22,7 @@ const row: MetricRow = {
   proxyRetryRecovered: false,
   circuitBreakerTripped: false,
   errorClass: null,
+  errorCode: null,
   errorElapsedMs: null,
   pingRttMs: null,
 };
@@ -31,6 +32,15 @@ let logPath: string;
 beforeEach(() => {
   baseDir = testDirectory("ccpa-proxy-metrics-");
   logPath = join(baseDir, "logs", "ccpa-proxy-metrics.jsonl");
+});
+
+it("keeps bounded cause codes rather than exception text in diagnostics", () => {
+  const err = (code: string) => Object.assign(new Error("private"), { code });
+  expect(transportCode(Object.assign(err("ERR_WRAPPED"), { cause: err("ECONNRESET") }))).toBe(
+    "ECONNRESET",
+  );
+  for (const code of ["https://private", "A".repeat(65), "ECONNRESET\nprivate"])
+    expect(transportCode(err(code))).toBeNull();
 });
 
 it("splits a queued batch cleanly across the rotation boundary", async () => {

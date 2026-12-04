@@ -96,6 +96,26 @@ async function fixture(child?: "env" | "header", agentDir?: string) {
     end: () => peer.close(),
   };
 }
+it("adds the bash default and explains only its actual timeout status", async () => {
+  const { run } = await fixture();
+  const status = "Command timed out after 60 seconds";
+  const background = `${status}. The shell exited with code 7 after 0.2 seconds, but background processes it started kept writing output until the timeout.`;
+  const note =
+    "YAAT applied its 60s default because no timeout was specified. For longer work, pass timeout explicitly.";
+  const result = (text: string, timeout?: number, isError = true) => {
+    const input = { command: "fixture", ...(timeout !== undefined && { timeout }) };
+    const call = { toolName: "bash", input };
+    run("tool_call", call);
+    expect(input).toHaveProperty("timeout", timeout ?? 60);
+    return run("tool_result", { ...call, isError, content: [{ type: "text", text }] });
+  };
+  for (const text of [status, `stdout\nstderr\n\n${background}`])
+    expect(result(text)).toEqual({ content: [{ type: "text", text: `${text}\n\n${note}` }] });
+  for (const timeout of [60, 0, -1]) expect(result(status, timeout)).toBeUndefined();
+  expect(result(status, undefined, false)).toBeUndefined();
+  for (const end of ["Command exited with code 1", "Command aborted"])
+    expect(result(`${status}\n\n${end}`)).toBeUndefined();
+});
 const tools = (label: string): PanelToolset => ({
   instructions: "panel",
   tools: [
@@ -258,13 +278,14 @@ it("keeps checkpoint reminders on the exact ACP request across duplicates, retri
     timestamp: 1,
   };
   const ctx = (provider: string) => ({ model: { provider }, sessionManager });
+  let sections: Record<string, string>;
   const before = (provider = "antigravity-acp", hooks = h, prompt: string = request) =>
     hooks.run(
       "before_agent_start",
       {
         messageType: "user",
         prompt,
-        systemPromptOptions: { selectedTools: [], sections: {} },
+        systemPromptOptions: { selectedTools: [], sections: (sections = {}) },
       },
       ctx(provider),
     );
@@ -275,9 +296,22 @@ it("keeps checkpoint reminders on the exact ACP request across duplicates, retri
     const messages = structuredClone(sessionManager.buildSessionContext().messages);
     const result = hooks.run("context", { messages }, ctx(provider)) as
       { messages: typeof messages } | undefined;
-    return convertToLlm(result?.messages ?? messages).flatMap((m) =>
-      m.role === "user" ? [m.content] : [],
-    );
+    const system = {
+      role: "system" as const,
+      content: "",
+      timestamp: 0,
+      sections: Object.fromEntries(
+        Object.entries(sections).map(([name, text]) => [name, `<${name}>\n${text}\n</${name}>`]),
+      ),
+    };
+    const projected = [system, ...(result?.messages ?? messages)];
+    // Pi restores system messages before running its second context phase.
+    hooks.run("context_with_system", { messages: projected }, ctx(provider));
+    for (const message of projected) {
+      if (message.role === "user") expect(message).not.toHaveProperty("yaatAcpReminder");
+      if (message.role === "custom") expect(message.details).not.toHaveProperty("yaatAcpReminder");
+    }
+    return convertToLlm(projected).flatMap((m) => (m.role === "user" ? [m.content] : []));
   };
   const checkpoint = '{"type":"CHECKPOINT"}\n';
   // Even if a transcript exists at the escaped path, the registry cannot address it.
@@ -358,9 +392,9 @@ it("keeps checkpoint reminders on the exact ACP request across duplicates, retri
   );
   expect(hasPersistedPiReport(report, dir)).toBe(true);
   const pairedPrefix = project(resumed);
-  // Pi converts the custom message to the latest user request. All earlier user
-  // messages are eligible only for the provider's history/external-delta.
-  expect(pairedPrefix.slice(0, -1)).toEqual([...prefix, user.content, user.content]);
+  // ACP has not rebuilt or updated its registry yet. Only the current panel
+  // reminder belongs in the request, not the old role in reconstructed history.
+  expect(pairedPrefix.slice(0, -1)).toEqual([user.content, user.content, user.content]);
   expect(pairedPrefix.at(-1)).toEqual([
     {
       type: "text",
@@ -373,6 +407,8 @@ it("keeps checkpoint reminders on the exact ACP request across duplicates, retri
 
   sessionManager = SessionManager.open(native.file);
   const reloaded = await fixture(undefined, dir);
+  reloaded.send(panelToolset(1, { instructions: "current panel role", tools: [] }));
+  await vi.waitFor(() => expect(reloaded.frames.some((f) => f.kind === "ready")).toBe(true));
   await before("antigravity-acp", reloaded);
   expect(bindUser(reloaded)).toBeUndefined();
   appendUser();
@@ -429,10 +465,25 @@ it("keeps checkpoint reminders on the exact ACP request across duplicates, retri
     true,
     retry.message.details,
   );
-  expect(project(reloaded).slice(0, -1)).toEqual([
+  const recoveredContext = project(reloaded);
+  expect(recoveredContext.slice(0, -1)).toEqual([
     ...baseline,
     [{ type: "text", text: "recovered" }],
   ]);
+  const bare = [
+    user.content,
+    user.content,
+    user.content,
+    [{ type: "text", text: pair.panelContext }],
+    user.content,
+    [{ type: "text", text: "recovered" }],
+    [{ type: "text", text: pair.panelContext }],
+  ];
+  expect(recoveredContext.at(-1)).not.toEqual(bare.at(-1));
+  expect(project(reloaded, "openai-codex")).toEqual(bare);
+  // Instructions did not change; the checkpoint bindings did.
+  writeFileSync(acpSessionRegistry, binding("abcdef00-abcd-1234-1234-123456789abc"));
+  expect(project(reloaded)).toEqual(bare);
 });
 it("keeps native rate-limit evidence on its own failed response", async () => {
   const h = await fixture();

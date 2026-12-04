@@ -1,6 +1,7 @@
 import { describe, it, expect, onTestFinished, vi } from "vitest";
 import { summarizeMessage } from "../../src/workspace/summary";
 import { FakeHost, FakeSession } from "./fakes";
+import { deferred } from "./helpers/async";
 import {
   createWorkspace,
   workspaceCallbacks,
@@ -527,6 +528,71 @@ describe("Same-room peer discussion", () => {
     }
     expect(a.sent).toHaveLength(2);
     expect(b.sent).toHaveLength(2);
+  });
+
+  it("includes a recovered manual ACP draft in the room's first review", async () => {
+    const { ws, host, session: a } = makeWorkspace();
+    const { info: bob, session: b } = addPeer(ws, host);
+    onTestFinished(() => ws.dispose());
+    const proposal = "@all proposal";
+    await ws.sendMessage(proposal, undefined, undefined, undefined, undefined, undefined, 1);
+    const parent = ws.getMessages().find((message) => message.content === proposal)!;
+    const draft = ws.agents.get(bob.id)!.input!;
+    finish(a, "draft A");
+    b.isRunning = false;
+    const fence = deferred<void>();
+    Object.assign(b, { dispatchBlocked: true });
+    b.emit("event", { kind: "error", content: "ACP stream interrupted" }, undefined, undefined, {
+      isolated: fence.promise,
+      refusalText: "",
+      retry: { inputId: draft.id, text: "proposal" },
+    });
+    await tick();
+    expect(b.sent).toEqual(["proposal"]);
+    Object.assign(b, { dispatchBlocked: false });
+    fence.resolve();
+    await vi.waitFor(() => expect(b.sent).toEqual(["proposal", "proposal"]));
+    finish(b, "recovered draft B");
+    await vi.waitFor(() => expect(a.sent.at(-1)).toContain("Cross-review 1/1"));
+    expect(a.sent.at(-1)).toContain("recovered draft B");
+    expect(b.sent.at(-1)).toContain("Cross-review 1/1");
+    expect(
+      ws.getMessages().find((message) => message.content === "recovered draft B")?.replyTo,
+    ).toBe(parent.id);
+    expect(ws.getMessages().filter((message) => message.kind === "user")).toEqual([parent]);
+  });
+
+  it("fences an interrupted ACP peer review without retrying the automatic turn", async () => {
+    const onLeadTerminal = vi.fn<NonNullable<WorkspaceCallbacks["onLeadTerminal"]>>();
+    const { ws, host, session: a } = makeWorkspace({ onLeadTerminal });
+    const { info: bob, session: b } = addPeer(ws, host);
+    onTestFinished(() => ws.dispose());
+    await ws.sendMessage("@all proposal", undefined, undefined, undefined, undefined, undefined, 1);
+    finish(a, "draft A");
+    finish(b, "draft B");
+    await tick();
+    expect(b.sent.at(-1)).toContain("Cross-review 1/1");
+    onLeadTerminal.mockClear();
+
+    const interruption = deferred<void>();
+    Object.assign(b, { dispatchBlocked: true, isRunning: false });
+    b.emit("event", { kind: "error", content: "ACP stream interrupted" }, undefined, undefined, {
+      isolated: interruption.promise,
+      refusalText: "",
+      retry: { inputId: "automatic-review", text: "retry the review" },
+    });
+    expect(onLeadTerminal).not.toHaveBeenCalled();
+    expect(ws.getMessages().at(-1)).toMatchObject({
+      status: "error",
+      discussion: { kind: "review" },
+    });
+    await ws.sendMessage("manual follow-up", bob.id);
+    expect(b.sent).toHaveLength(2);
+    Object.assign(b, { dispatchBlocked: false });
+    interruption.resolve();
+    await tick();
+    expect(b.sent).toHaveLength(3);
+    expect(b.sent.at(-1)).toContain("manual follow-up");
   });
 
   it("leaves an active discussion alone when an attachment is rejected", async () => {

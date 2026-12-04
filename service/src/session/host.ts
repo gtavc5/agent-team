@@ -39,6 +39,7 @@ export interface HostSessionHandle extends EventEmitter {
   sessionId: string | null;
   usage: UsageStats;
   readonly isRunning: boolean;
+  readonly dispatchBlocked?: boolean;
   readonly runState?: RunState;
   readonly effectiveEffort?: string | null;
   readonly backgroundTaskList?: BackgroundTask[];

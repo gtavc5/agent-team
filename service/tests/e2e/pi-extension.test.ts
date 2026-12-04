@@ -27,27 +27,24 @@ it.skipIf(!process.env.CI && !localPiBinary)(
         cwd: path.join(repo, "service"),
         env: { ...process.env, YAAT_BUILD_OUT_DIR: built },
       });
-      for (const file of ["server.js", "pi-extension.mjs"]) {
-        const sourceMap = JSON.parse(fs.readFileSync(path.join(built, `${file}.map`), "utf8")) as {
-          sources: string[];
-        };
-        expect(sourceMap.sources.some((source) => source.includes("/pi-coding-agent/"))).toBe(
-          false,
-        );
-        expect(fs.readFileSync(path.join(built, file), "utf8")).not.toMatch(
+      for (const file of ["server.js", "pi-extension.mjs", "pi-bash-timeout.mjs"]) {
+        const output = path.join(built, file);
+        const map = JSON.parse(fs.readFileSync(`${output}.map`, "utf8")) as { sources: string[] };
+        expect(map.sources.join("\n")).not.toContain("/pi-coding-agent/");
+        expect(fs.readFileSync(output, "utf8")).not.toMatch(
           /(?:require\(|import\(|from\s+)["']@earendil-works\/pi-coding-agent/,
         );
+        if (file.endsWith(".mjs")) fs.renameSync(output, path.join(dir, file));
       }
       const bundle = path.join(dir, "pi-extension.mjs");
-      fs.renameSync(path.join(built, "pi-extension.mjs"), bundle);
       const fixture = path.join(dir, "provider.ts");
       const begun = path.join(dir, "provider-begun");
-      const request = path.join(dir, "first-provider-request");
+      const requests = path.join(dir, "provider-requests.jsonl");
       fs.writeFileSync(
         fixture,
         `
-      import { writeFileSync, readFileSync } from "node:fs";
-      import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+      import { appendFileSync, writeFileSync, readFileSync } from "node:fs";
+      import { createAssistantMessageEventStream, getCurrentSystemPrompt } from "@earendil-works/pi-ai";
       export default function(pi) {
         let manager;
         pi.on("session_start", (_, ctx) => {
@@ -62,9 +59,12 @@ it.skipIf(!process.env.CI && !localPiBinary)(
           models: [{id:"offline", name:"offline", reasoning:false, input:["text"],
             cost:{input:0,output:0,cacheRead:0,cacheWrite:0}, contextWindow:100000,maxTokens:4096}],
           streamSimple(model, {messages}) {
+            appendFileSync(${JSON.stringify(requests)}, JSON.stringify({
+              systemPrompt: getCurrentSystemPrompt(messages),
+              users: messages.filter(m => m.role === "user").map(m => m.content[0].text),
+            }) + '\\n');
             if (!messages.some(m=>m.role==='toolResult')) {
               writeFileSync(${JSON.stringify(begun)}, readFileSync(manager.getSessionFile()));
-              writeFileSync(${JSON.stringify(request)}, JSON.stringify(messages.filter(m => m.role === "user")));
               pi.events.emit('subagent:async-complete',{runId:'demo',results:[{agent:'tester',output:'connected answer',status:'completed'}]});
             }
             const tool = messages.some(m => m.toolsAdded?.some(t => t.name === "finish_task")) &&
@@ -97,10 +97,13 @@ it.skipIf(!process.env.CI && !localPiBinary)(
       const { port } = await bridge.listen();
       const completion = vi.fn();
       const handler = vi.fn(({ text }: Record<string, unknown>) => Promise.resolve(String(text)));
+      const toolsetReady = vi.fn();
+      let instructions = "Offline panel tools";
       const token = bridge.registerSession({
         sessionKey: "staged",
+        onTools: toolsetReady,
         getToolset: () => ({
-          instructions: "Offline panel tools",
+          instructions,
           tools: [
             {
               name: "finish_task",
@@ -158,7 +161,16 @@ it.skipIf(!process.env.CI && !localPiBinary)(
         expect(ready.ownerToolNames).toEqual(["finish_task"]);
         expect(ready.subagentsSessionId).toBeTruthy();
         expect(ready.requiredExtensionsRegistered).toBe(true);
-        expect(fs.readFileSync(requiredChild, "utf8")).toContain(ready.subagentsSessionId);
+        expect(JSON.parse(fs.readFileSync(requiredChild, "utf8"))).toEqual({
+          sessionId: ready.subagentsSessionId,
+          extensions: [
+            {
+              id: "yaat-bash-timeout",
+              path: fs.realpathSync(path.join(dir, "pi-bash-timeout.mjs")),
+            },
+            { id: "antigravity-acp", path: fs.realpathSync(fixture) },
+          ],
+        });
         expect(await bridge.request("staged", { kind: "subagents", method: "status" })).toBe(
           "bus-ok",
         );
@@ -181,13 +193,18 @@ it.skipIf(!process.env.CI && !localPiBinary)(
         const stored = fs.readFileSync(begun, "utf8");
         expect(stored).toContain("human request");
         expect(stored).not.toContain("[yaat-paired-prompt]");
-        const users = JSON.parse(fs.readFileSync(request, "utf8")) as {
-          content: { text: string }[];
-        }[];
-        expect(users.map((m) => m.content[0].text)).toEqual([
+        const projected = () =>
+          fs
+            .readFileSync(requests, "utf8")
+            .trimEnd()
+            .split("\n")
+            .map((line) => JSON.parse(line) as { systemPrompt: string; users: string[] });
+        const [first, toolContinuation] = projected();
+        expect(first.users).toEqual([
           "human request",
           expect.stringMatching(/Offline panel tools[\s\S]*worker context$/),
         ]);
+        expect(toolContinuation.users).toEqual(first.users);
         const { messages } = await rpc.call("get_messages");
         expect(messages.find((m) => m.role === "user")).toMatchObject({
           content: [{ type: "text", text: "human request" }],
@@ -200,6 +217,7 @@ it.skipIf(!process.env.CI && !localPiBinary)(
           { text: "offline called" },
           expect.any(AbortSignal),
           "call-1",
+          undefined,
         );
         expect(completion).toHaveBeenCalledWith({
           runId: "demo",
@@ -213,6 +231,17 @@ it.skipIf(!process.env.CI && !localPiBinary)(
             },
           ],
         });
+        instructions = "Updated panel tools";
+        bridge.notifyToolsetChanged("staged");
+        await vi.waitFor(() => expect(toolsetReady).toHaveBeenCalledTimes(2));
+        await rpc.input("prompt", "new request");
+        await vi.waitFor(() => expect(settled).toHaveBeenCalledTimes(2));
+        // ACP would only update the registry after seeing this request.
+        const rebuilt = projected().at(-1)!;
+        expect(rebuilt.systemPrompt).toContain(
+          "<agent_team_panel>\nUpdated panel tools\n</agent_team_panel>",
+        );
+        expect(rebuilt.users).toEqual(["human request", "worker context", "new request"]);
       } finally {
         await rpc.shutdown();
       }

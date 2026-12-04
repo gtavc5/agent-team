@@ -146,6 +146,42 @@ afterEach(() => {
 });
 
 describe("Pi RPC process-tree shutdown", () => {
+  it("waits for an ACP harness that outlives Pi and its detached supervisor", async () => {
+    const cwd = testDirectory("pi-acp-exit-"),
+      file = path.join(cwd, "tree.cjs");
+    const leaf = path.join(
+      cwd,
+      "localharness_external" + (process.platform === "win32" ? ".exe" : ""),
+    );
+    fs.copyFileSync(process.execPath, leaf, fs.constants.COPYFILE_FICLONE);
+    fs.writeFileSync(
+      file,
+      `const fs=require('node:fs'), child=require('node:child_process'), role=Number(process.argv[2]);
+      if(role===3){process.title='localharness_external'; fs.writeFileSync('ready','');}
+      else {const sub=child.spawn(role===2?${JSON.stringify(leaf)}:process.execPath,[__filename,String(role+1)],{detached:role<2,stdio:'ignore'});sub.unref();}
+      if(role===0){process.stdin.resume();process.stdin.on('end',()=>{fs.writeFileSync('eof','');process.exit(0)})}
+      else setInterval(()=>{if(fs.existsSync(role===3?'release':'eof')) {if(role===3) fs.writeFileSync('finished',''); process.exit(0);}},20);
+      setTimeout(()=>process.exit(1),20000);`,
+    );
+    const proc = spawn(process.execPath, [file, "0"], { cwd, detached: true, stdio: "pipe" });
+    const rpc = new PiRpcClient({ child: proc, stdin: proc.stdin, stdout: proc.stdout });
+    try {
+      await vi.waitFor(() => expect(fs.existsSync(path.join(cwd, "ready"))).toBe(true), {
+        timeout: 5000,
+      });
+      const exited = once(proc, "exit");
+      const isolated = rpc
+        .isolateAcp()
+        .then(() => expect(fs.existsSync(path.join(cwd, "finished"))).toBe(true));
+      await exited;
+      expect(fs.existsSync(path.join(cwd, "finished"))).toBe(false);
+      fs.writeFileSync(path.join(cwd, "release"), "");
+      await isolated;
+    } finally {
+      fs.writeFileSync(path.join(cwd, "release"), "");
+      await rpc.shutdown();
+    }
+  }, 20000);
   it("shuts down the spawned process tree, releasing the port held by its child", async () => {
     const dir = testDirectory("pi-rpc-tree-");
     const worker = path.join(dir, "worker.cjs"),

@@ -21,7 +21,7 @@ it("counts each live background session once and excludes active, archived and a
     workspace("failed", { lastResult: "failed" }),
     workspace("archived", { archivedAt: 2, awaitsUser: true }),
     workspace("archived-project", { unread: 4, projectLink: { projectId: "p2", role: "worker" } }),
-    workspace("quiet"),
+    workspace("quiet", { unread: 0, lastResult: "done" }),
   ];
   expect(
     summarizeAttention(sessions, "active", [project("p1"), project("p2", { archivedAt: 2 })]),

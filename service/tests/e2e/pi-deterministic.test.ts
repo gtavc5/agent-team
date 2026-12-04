@@ -47,7 +47,7 @@ const foregroundA = "e2eforegroundalpha";
 const foregroundB = "e2eforegroundbeta";
 const note = { slug: "design", content: "pi-e2e note body", expected_version: null };
 
-function writeScenario(file: string, gates: string, subagents: string) {
+function writeScenario(file: string, gates: string) {
   const sdk = createRequire(localPiSdkAnchor!)
     .resolve.paths("@earendil-works/pi-ai")
     ?.map((dir) => path.join(dir, "@earendil-works/pi-ai", "package.json"))
@@ -74,14 +74,12 @@ export default function (pi) {
     return {content:[{type:"text",text:"gate released"}],details:{}};
   }});
   let selected;
-  if (!process.env.PI_SUBAGENT_CHILD) {
-    let registration;
-    pi.on("session_start", async (_event, ctx) => {
-      const { registerRequiredChildExtensions } = await import(${JSON.stringify(pathToFileURL(path.join(subagents, "bundle/required-child-extensions.js")).href)});
-      registration = registerRequiredChildExtensions({ sessionId: ctx.sessionManager.getSessionId(), extensions: [{ id:"pi-e2e", path:${JSON.stringify(file)} }] });
-    });
-    pi.on("session_shutdown", () => registration?.dispose());
-  }
+  pi.on("tool_result", ({toolName, input, content, isError}) => {
+    if (toolName !== "bash") return;
+    if (pi.getCommands().some(({name}) => name === "quota") || pi.getAllTools().some(({name}) => name === "write_objective"))
+      throw Error("The foreground child loaded the YAAT panel extension");
+    fs.appendFileSync(path.join(gates, "child-bash"), JSON.stringify([input.timeout, isError, content[0].text]) + "\\n");
+  });
   pi.on("before_agent_start", async (event, ctx) => {
     const dialog = /pi-e2e-dialog-(click|timeout)/.exec(event.prompt)?.[1];
     if (dialog) selected = await ctx.ui.select(dialog, ["red", "blue"], { timeout: dialog === "click" ? 5000 : 400 });
@@ -110,6 +108,8 @@ export default function (pi) {
           if (!count) fs.appendFileSync(seenFile, marker + "\\n");
           if ((gate === "foregrounda" || gate === "reconcilea") && count === 0) {
             step = call("hold_fixture", { gate });
+          } else if (gate === "foregroundb" && count < 2) {
+            step = call("bash", count ? {command:"printf partial; sleep 5", timeout:1} : {command:"printf ok"});
           } else {
             const deadline = Date.now() + 45000;
             if (gate === "Bunknown") pi.sendMessage({customType:"steer-test-notice",content:"background-notice-survived",display:true}, { triggerTurn:true });
@@ -458,7 +458,7 @@ async function runDeterministicPiScenario() {
     execFileSync("git", ["init", "-q", repo], { env: { ...process.env, HOME: root } });
     const extension = path.join(home.piAgentDir, "extensions", "scenario.ts");
     fs.mkdirSync(path.dirname(extension));
-    writeScenario(extension, gates, subagents);
+    writeScenario(extension, gates);
     const write = (file: string, text: string) => {
       fs.mkdirSync(path.dirname(file), { recursive: true });
       fs.writeFileSync(file, text);
@@ -483,7 +483,7 @@ async function runDeterministicPiScenario() {
     );
     write(
       path.join(home.piAgentDir, "agents/pi-e2e-child.md"),
-      `---\nname: pi-e2e-child\ndescription: Deterministic Pi test child\nextensions: []\ntools: read, hold_fixture\n---\nFollow the acceptance scenario.\n`,
+      `---\nname: pi-e2e-child\ndescription: Deterministic Pi test child\nextensions: ${extension}\ntools: read, hold_fixture, bash\n---\nFollow the acceptance scenario.\n`,
     );
     write(
       path.join(data, "config.toml"),
@@ -548,13 +548,15 @@ async function runDeterministicPiScenario() {
       expect(config.backend).toBe("pi");
       return create.call(this, id, { ...config, ...isolate });
     });
-    // Observe the authenticated socket and RPC operations; keep the extension real.
+    // Observe socket connections and RPC operations; keep the extension real.
+    let panelConnections = 0;
     // eslint-disable-next-line @typescript-eslint/unbound-method
     const listen = PanelBridge.prototype.listen;
     vi.spyOn(PanelBridge.prototype, "listen").mockImplementation(async function (
       this: PanelBridge,
     ) {
       const address = await listen.call(this);
+      this["server"].on("connection", () => panelConnections++);
       ports.add(address.port);
       return address;
     });
@@ -933,6 +935,7 @@ async function runDeterministicPiScenario() {
       return result?.split("\n").at(-1)?.trim();
     };
     async function checkForegroundChildren() {
+      const connections = panelConnections;
       const offset = frames.length;
       prompt(lead, "pi-e2e-launch:foreground");
       const [a, b] = await siblings(offset);
@@ -942,6 +945,12 @@ async function runDeterministicPiScenario() {
       expect(childDone(offset, a.taskId)).toBe(false);
       openGate("foregrounda", "foregroundb");
       await done(lead, "pi-e2e-launch-returned:foreground");
+      const bash = fs.readFileSync(path.join(gates, "child-bash"), "utf8").trimEnd().split("\n");
+      expect(bash.map((line) => JSON.parse(line) as unknown)).toEqual([
+        [60, false, "ok"],
+        [1, true, "partial\n\nCommand timed out after 1 seconds"],
+      ]);
+      expect(panelConnections).toBe(connections);
       for (const [taskId, marker] of [
         [a.taskId, foregroundA],
         [b.taskId, foregroundB],

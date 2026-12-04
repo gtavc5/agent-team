@@ -640,7 +640,7 @@ printf '%s/%s\\n' ${shellQuote(target)} "$2"`,
       "npm",
       `echo "$*" >> "$TRACE"
 if [[ \${2:-} == build ]]; then
-  cd "$YAAT_BUILD_OUT_DIR"; mkdir -p webview/icons; touch instance-layout-v1 history-worker.js pi-extension.mjs webview/index.html
+  cd "$YAAT_BUILD_OUT_DIR"; mkdir -p webview/icons; touch instance-layout-v1 history-worker.js pi-extension.mjs pi-bash-timeout.mjs webview/index.html
   printf %s ${shellQuote(manifest)} > webview/manifest.webmanifest; printf icon > webview/icons/test.png
   printf %s ${shellQuote(`console.log(${JSON.stringify(doctor)});`)} > server.js
 fi`,

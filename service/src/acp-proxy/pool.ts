@@ -36,6 +36,8 @@ interface H2Connection {
   active: number;
   used: boolean;
   ready: boolean;
+  lastProgress: number;
+  drain?: { timer?: NodeJS.Timeout; failure?: Error };
   goaway?: { code: number; lastStreamId: number };
   tlsHandshakeMs: number;
 }
@@ -146,7 +148,8 @@ export class UpstreamPool {
 
   get activeH2Sessions(): number {
     return [...this.h2Connections].filter(
-      ({ session, goaway, ready }) => ready && !goaway && !session.closed && !session.destroyed,
+      ({ session, goaway, ready, drain }) =>
+        ready && !goaway && !drain && !session.closed && !session.destroyed,
     ).length;
   }
 
@@ -197,7 +200,13 @@ export class UpstreamPool {
         if (this.h1Agent) return await this.requestH1(forwarded);
         for (const connection of this.h2Connections) {
           const { session, goaway, limit, active } = connection;
-          if (!goaway && !session.closed && !session.destroyed && active < limit) {
+          if (
+            !connection.drain &&
+            !goaway &&
+            !session.closed &&
+            !session.destroyed &&
+            active < limit
+          ) {
             return await this.requestH2(connection, forwarded);
           }
         }
@@ -264,6 +273,7 @@ export class UpstreamPool {
       active: 0,
       used: false,
       ready: false,
+      lastProgress: performance.now(),
       tlsHandshakeMs: elapsed,
     };
     this.h2Connections.add(connection);
@@ -277,7 +287,7 @@ export class UpstreamPool {
         setupTimeoutMs,
       ).unref();
       session.on("remoteSettings", (settings: http2.Settings) => {
-        stopPing ??= this.startPing(session);
+        stopPing ??= this.startPing(connection);
         connection.limit = settings.maxConcurrentStreams ?? Infinity;
         connection.ready = true;
         if (connection.limit > 0) {
@@ -295,6 +305,7 @@ export class UpstreamPool {
       session.once("close", () => {
         clearTimeout(timeout);
         stopPing?.();
+        clearTimeout(connection.drain?.timer);
         this.h2Connections.delete(connection);
         reject(disconnected());
       });
@@ -331,24 +342,50 @@ export class UpstreamPool {
     this.h1Agent = agent;
   }
 
-  private startPing(session: http2.ClientHttp2Session): () => void {
+  private startPing(connection: H2Connection): () => void {
+    const { session } = connection;
     let timeout: NodeJS.Timeout | undefined;
+    const stop = () => {
+      clearInterval(interval);
+      clearTimeout(timeout);
+      timeout = undefined;
+    };
+    const retire = (error: Error) => {
+      stop();
+      if (session.closed || session.destroyed || connection.drain) return;
+      if (!connection.active) return session.destroy(error);
+      const drain: NonNullable<H2Connection["drain"]> = {};
+      connection.drain = drain;
+      // Give an advancing response three PING timeouts of silence (at most 30s).
+      // Even continuous traffic must vacate the suspect connection in four such windows.
+      const stall = Math.min(30_000, 3 * this.opts.pingTimeoutMs);
+      const deadline = performance.now() + 4 * stall;
+      const check = () => {
+        if (session.destroyed) return;
+        const left = Math.min(deadline, connection.lastProgress + stall) - performance.now();
+        if (left > 0) drain.timer = setTimeout(check, Math.ceil(left)).unref();
+        else {
+          // Node can surface a generic RST_STREAM when the session is destroyed.
+          drain.failure = error;
+          session.destroy(error);
+        }
+      };
+      check();
+    };
     const interval = setInterval(() => {
       if (timeout || session.closed || session.destroyed) return;
       timeout = setTimeout(() => {
-        session.destroy(upstreamError("ping_timeout", "Upstream HTTP/2 PING timed out"));
+        retire(upstreamError("ping_timeout", "Upstream HTTP/2 PING timed out"));
       }, this.opts.pingTimeoutMs).unref();
       session.ping((error, duration) => {
+        if (!timeout) return; // A late ACK cannot revive a retired connection.
         clearTimeout(timeout);
         timeout = undefined;
         if (!error) this.pingRtt = duration;
-        else if (!session.closed && !session.destroyed) session.destroy(error);
+        else retire(error);
       });
     }, this.opts.pingIntervalMs).unref();
-    return () => {
-      clearInterval(interval);
-      clearTimeout(timeout);
-    };
+    return stop;
   }
 
   private requestH2(
@@ -366,7 +403,7 @@ export class UpstreamPool {
         { endStream: false },
       );
       const connReused = connection.used;
-      connection.active++;
+      if (connection.active++ === 0) connection.lastProgress = performance.now();
       connection.used = true;
       let responseBody: PassThrough | undefined;
       const abort = () => {
@@ -384,7 +421,7 @@ export class UpstreamPool {
         }
       };
       const fail = (cause: Error) => {
-        const { goaway } = connection;
+        const { goaway, drain } = connection;
         // Graceful NO_ERROR GOAWAY still lets streams <= lastStreamId complete; only > lastStreamId was refused.
         const error = signal.aborted
           ? classify(signal.reason)
@@ -392,7 +429,7 @@ export class UpstreamPool {
               (goaway.code !== http2.constants.NGHTTP2_NO_ERROR ||
                 (stream.id ?? Infinity) > goaway.lastStreamId)
             ? upstreamError("h2_goaway", "Upstream HTTP/2 session rejected the stream with GOAWAY")
-            : cause;
+            : (drain?.failure ?? cause);
         reject(error);
         responseBody?.destroy(error);
       };
@@ -405,8 +442,14 @@ export class UpstreamPool {
         stopUpload();
         if (stream.rstCode !== http2.constants.NGHTTP2_NO_ERROR) fail(reset());
         else if (!responseBody || !stream.readableEnded) fail(disconnected());
+        if (connection.drain && !connection.active && !connection.session.destroyed)
+          connection.session.destroy();
       });
       stream.once("response", (response) => {
+        const progress = () => {
+          connection.lastProgress = performance.now();
+        };
+        progress();
         const readable = new PassThrough();
         responseBody = readable;
         readable.on("error", () => {});
@@ -417,9 +460,11 @@ export class UpstreamPool {
         });
         // Node does not emit an error for a peer RST_STREAM with CANCEL.
         stream.once("end", () => {
-          if (stream.rstCode !== http2.constants.NGHTTP2_NO_ERROR) fail(reset());
+          if (connection.drain?.failure) fail(connection.drain.failure);
+          else if (stream.rstCode !== http2.constants.NGHTTP2_NO_ERROR) fail(reset());
           else readable.end();
         });
+        stream.on("data", progress);
         stream.pipe(readable, { end: false });
         resolve({
           status: Number(response[":status"]),

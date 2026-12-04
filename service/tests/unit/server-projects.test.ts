@@ -18,7 +18,7 @@ import { yaatLayout } from "../../src/storage/layout";
 import type { ScheduledMessage } from "../../../shared/schedule";
 import { PushStore } from "../../src/push/store";
 import { Server } from "../../src/server/server";
-import { SETTLE_MS } from "../../src/project/manager";
+import { SETTLE_MS, START_SPACING_MS } from "../../src/project/manager";
 import { standaloneToolset } from "../../src/project/tools";
 import {
   closeHistory,
@@ -182,6 +182,15 @@ const newMessage = (frames: Frame[], content: string, status?: Message["status"]
     (message) =>
       message?.content === content && (status === undefined || message.status === status),
   );
+
+async function reconnectSnapshot(port: number, workspaceId: string) {
+  const socket = new WebSocket(`ws://127.0.0.1:${port}/`);
+  try {
+    return initialWorkspace((await watchClient(socket, until)).frames, workspaceId);
+  } finally {
+    socket.close();
+  }
+}
 
 function waitForLaunch(count: number, what: string) {
   return until(() => launches.length === count, what);
@@ -350,8 +359,7 @@ async function startSeeded(options?: Parameters<typeof seed>[0], deploy = false)
 
 // A workspace as saved: what it is, and its history.
 const readState = (base: string, id: string): WorkspaceState => {
-  const dir = path.join(base, "cache", "workspaces");
-  const meta = JSON.parse(fs.readFileSync(path.join(dir, `${id}.json`), "utf-8")) as WorkspaceState;
+  const meta = [...readWorkspaceMetadata(base)].find((workspace) => workspace.id === id)!;
   const messages = historyOf(base).load(id);
   closeHistory(base);
   return { ...meta, messages };
@@ -516,14 +524,8 @@ describe("server project boundaries", () => {
           workspaceUpdates(frames, workspaceId).at(-1)?.schedules?.[0]?.status === "due_waiting",
         "live due projection",
       );
-      const second = new WebSocket(`ws://127.0.0.1:${port}/`);
-      try {
-        const connected = await watchClient(second, until);
-        expect(initialWorkspace(connected.frames, workspaceId).schedules).toEqual(snapshot);
-        expect(workspaceUpdates(frames, workspaceId).at(-1)).toMatchObject({ schedules: snapshot });
-      } finally {
-        second.close();
-      }
+      expect((await reconnectSnapshot(port, workspaceId)).schedules).toEqual(snapshot);
+      expect(workspaceUpdates(frames, workspaceId).at(-1)).toMatchObject({ schedules: snapshot });
       expect(session.steer).not.toHaveBeenCalled();
       const later = w.messages.find((m) => m.content === "later")!;
       send({
@@ -700,9 +702,7 @@ describe("server project boundaries", () => {
       content: "not admitted",
       requestId: "fenced",
     };
-    const report = sessionsByAgent
-      .get("a-live")!
-      .panelTools!.tools.find((tool) => tool.name === "report_progress")!;
+    const report = sessionsByAgent.get("a-live")!.projectTool("report_progress");
     await report.handler({ text: "durable report behind the fence" }, undefined, "test-call");
     const inbox = path.join(base, "projects/proj-1/inbox.json");
     expect(fs.readFileSync(inbox, "utf8")).toContain("durable report behind the fence");
@@ -762,18 +762,12 @@ describe("server project boundaries", () => {
       session: { config: { backend: "pi", effort: "low", cwd: root } },
     });
     const restarted = await start();
-    try {
-      const { init } = restarted;
-      const workspace = (init.workspaces as WorkspaceState[]).find((w) => w.id === "ws-live");
-      expect(workspace?.agents[0]).toMatchObject({
-        id: "a-live",
-        model: "demo/model",
-        effort: "low",
-        canSwitchBackend: false,
-      });
-    } finally {
-      await restarted.stop();
-    }
+    expect(initialWorkspace(restarted.frames, "ws-live").agents[0]).toMatchObject({
+      id: "a-live",
+      model: "demo/model",
+      effort: "low",
+      canSwitchBackend: false,
+    });
   });
 
   const onePreset = '[[agent_presets]]\nname="One"\ncolor="blue"\navatar="1"';
@@ -870,7 +864,7 @@ describe("server project boundaries", () => {
       color: "blue",
     });
     await waitForFrame("agent_added", "standalone agent", (f) => f.workspaceId === "ws-live");
-    const addedId = (frames.find(frameOfType("agent_added"))!.agent as { id: string }).id;
+    const addedId = (frames.find(frameOfType("agent_added"))!.agent as AgentState).id;
     const added = sessionsByAgent.get(addedId)!;
     expect(added.panelTools).toEqual(standaloneToolset("Icelandic"));
 
@@ -1017,10 +1011,57 @@ describe("server project boundaries", () => {
     expect(saved.messages!.some((m) => m.from?.role === "lead")).toBe(true);
   });
 
+  it(
+    "records completed Lead handoffs without adding or clearing unread",
+    { tags: ["fast"] },
+    async () => {
+      useRecoveryClock();
+      const { base, frames, port, prompt, send } = await startSeeded();
+      const workspaceId = "ws-live";
+      const worker = sessionsByAgent.get("a-live")!;
+      const dispatch = sessionsByAgent.get("a-lead")!.projectTool("message_session");
+      const isAttention = workspaceFrame("workspace_attention", workspaceId);
+      for (const [message, unread] of [
+        ["Lead task", 0],
+        ["User question", 1],
+        ["Lead follow-up", 1],
+        ["No report", 2],
+        ["Reporting disabled", 3],
+      ] as const) {
+        const count = worker.sent.length;
+        if (message === "User question") prompt(workspaceId, message);
+        else {
+          await dispatch.handler({ session_id: workspaceId, message });
+          await vi.advanceTimersByTimeAsync(START_SPACING_MS);
+        }
+        await until(() => worker.sent.length > count, message);
+        if (message !== "No report")
+          expect(await worker.projectTool("finish_task").handler({ summary: "Ready." })).toBe(
+            "Reported to the lead.",
+          );
+        if (message === "Reporting disabled") {
+          send({ type: "set_reporting", workspaceId, reports: false });
+          await until(() => !worker.projectTool("finish_task"), "reporting disabled");
+        }
+        const before = frames.length;
+        const updated = () => frames.slice(before).find(isAttention);
+        if (message === "No report") worker.emitTurn({ kind: "text_delta", content: "Done." });
+        worker.emitTurn({ kind: "result", content: "" });
+        const result = { unread, lastResult: "done" };
+        await until(() => !!updated(), message);
+        expect(updated()).toMatchObject(result);
+        expect(await reconnectSnapshot(port, workspaceId)).toMatchObject(result);
+        await vi.advanceTimersByTimeAsync(500);
+        expect(
+          [...readWorkspaceMetadata(base)].find((w) => w.id === workspaceId)?.attention,
+        ).toMatchObject(result);
+      }
+    },
+  );
+
   it("delivers the final Lead reply only when the reporting worker settles after the Lead", async () => {
-    const { start } = seed();
     const push = capturePushes();
-    const { prompt } = await start();
+    const { prompt } = await startSeeded();
     prompt("ws-live", "Finish the report");
     await waitForLaunch(1, "worker launch");
     const worker = launches[0];
@@ -1063,24 +1104,21 @@ describe("server project boundaries", () => {
     // first is told too.
     prompt("ws-live", "main");
     await waitForLaunch(1, "the turn");
-    const other = new WebSocket(`ws://127.0.0.1:${port}/`);
-    const got: Array<Record<string, unknown>> = [];
-    other.on("message", (raw: Buffer) => got.push(JSON.parse(raw.toString()) as never));
-    await until(() => got.some((f) => f.type === "init"), "the second client's list");
-    other.close();
-    expect(initialWorkspace(got, "ws-live").awaitsUser).toBeUndefined();
+    const reopened = await reconnectSnapshot(port, "ws-live");
+    expect(reopened).not.toHaveProperty("awaitsUser");
+    expect(reopened).not.toHaveProperty("awaitsUserPrompt");
     const told = () => {
-      const updates = workspaceUpdates(frames, "ws-live");
-      const latest = updates.at(-1);
-      return !!latest && latest.awaitsUser === undefined && latest.awaitsUserPrompt === undefined;
+      const last = workspaceUpdates(frames, "ws-live").at(-1);
+      return !!last && last.awaitsUser === undefined && last.awaitsUserPrompt === undefined;
     };
     await until(told, "the first client told it no longer waits");
 
     send({ type: "unarchive_workspace", workspaceId: "ws-w" });
-    const updated = () => workspaceUpdates(frames, "ws-w");
-    await until(() => updated().length > 0, "the restored worker's update");
-    expect(updated()[0]).toMatchObject({ awaitsUser: true, awaitsUserPrompt: "Which branch?" });
-    expect(push).not.toHaveBeenCalled(); // History load, restore, and both init snapshots.
+    await until(() => workspaceUpdates(frames, "ws-w").length > 0, "the restored worker's update");
+    const restoredWait = { awaitsUser: true, awaitsUserPrompt: "Which branch?" };
+    expect(workspaceUpdates(frames, "ws-w")[0]).toMatchObject(restoredWait);
+    expect(await reconnectSnapshot(port, "ws-w")).toMatchObject(restoredWait);
+    expect(push).not.toHaveBeenCalled(); // History load, restore, and init snapshots.
     launches[0].emitTurn({ kind: "text_delta", content: "Which revision?" });
     expect(push).not.toHaveBeenCalled();
     launches[0].emitTurn({ kind: "result", content: "" });
@@ -1092,10 +1130,8 @@ describe("server project boundaries", () => {
 
   it("reconciles a lead's persisted wait before showing a new dialog to connected clients", async () => {
     const { base, start } = seed();
-    saveWorkspace(base, {
-      ...readState(base, "ws-lead"),
-      attention: { unread: 0, awaitsUser: true },
-    });
+    const lead = readState(base, "ws-lead");
+    saveWorkspace(base, { ...lead, attention: { unread: 0, awaitsUser: true } });
     closeHistory(base);
     const { frames } = await start();
     expect(initialWorkspace(frames, "ws-lead").awaitsUser).toBeUndefined();
@@ -1119,34 +1155,26 @@ describe("server project boundaries", () => {
   });
 
   it("projects the remaining queue when a client cancels or removes an agent", async () => {
-    const { start } = seed();
-    const { frames, send } = await start();
+    const { frames, send, prompt, waitForFrame } = await startSeeded();
     const workspaceId = "ws-live";
-    send({ type: "send_message", workspaceId, content: "First turn" });
+    prompt(workspaceId, "First turn");
     await waitForLaunch(1, "first turn");
     const queued = (content: string) =>
-      frames.find(
-        (f) =>
-          f.type === "new_message" &&
-          f.workspaceId === workspaceId &&
-          (f.message as Message).content === content &&
-          f.queued === true,
-      )?.message as Message | undefined;
+      frames
+        .filter(workspaceFrame("new_message", workspaceId))
+        .find((f) => (f.message as Message).content === content && f.queued === true)?.message as
+        Message | undefined;
     for (const content of ["Cancel", "Remove with agent"]) {
-      send({ type: "send_message", workspaceId, content });
+      prompt(workspaceId, content);
       await until(() => Boolean(queued(content)), `queued ${content}`);
       const messageId = queued(content)!.id;
       if (content === "Cancel") send({ type: "cancel_queued", workspaceId, messageId });
       else send({ type: "remove_agent", workspaceId, agentId: "a-live" });
-      const removed = () =>
-        frames.find(
-          (f) =>
-            f.type === "message_removed" &&
-            f.workspaceId === workspaceId &&
-            f.messageId === messageId,
-        );
-      await until(() => Boolean(removed()), `removed ${content}`);
-      expect(removed()).toMatchObject({ queued: false });
+      const matches = (f: Frame) => f.workspaceId === workspaceId && f.messageId === messageId;
+      await waitForFrame("message_removed", `removed ${content}`, matches);
+      expect(framesOfType(frames, "message_removed").find(matches)).toMatchObject({
+        queued: false,
+      });
     }
   });
 
@@ -1199,9 +1227,8 @@ describe("server project boundaries", () => {
   });
 
   it("saves a worker's turn a shutdown cut off as cut by the restart, and what drove it", async () => {
-    const { base, start } = seed();
-    const { send, stop } = await start();
-    send({ type: "send_message", workspaceId: "ws-lead", content: "hello" });
+    const { base, prompt, stop } = await startSeeded();
+    prompt("ws-lead", "hello");
     await waitForLaunch(1, "lead query");
     await launches[0]
       .projectTool("message_session")
@@ -1214,8 +1241,7 @@ describe("server project boundaries", () => {
   });
 
   it("archives a lead only with its project, which a session opened again brings back", async () => {
-    const { base, start } = seed();
-    const { frames, send, waitForFrame, stop } = await start();
+    const { base, frames, send, waitForFrame, stop } = await startSeeded();
     const archived = () => framesOfType(frames, "workspace_archived").map((f) => f.workspaceId);
     const project = () =>
       framesOfType(frames, "project_updated").at(-1)?.project as { archivedAt?: number };
@@ -1258,27 +1284,19 @@ describe("server project boundaries", () => {
   });
 
   it("purges archived workers but never an archived lead, and the board forgets them", async () => {
-    const { base, start } = seed({ leadArchived: true });
-    const { frames, send, stop } = await start();
-    try {
-      send({ type: "purge_archived" });
-      await until(
-        () =>
-          hasFrame(frames, "workspace_deleted", (f) => f.workspaceId === "ws-w") &&
-          hasFrame(frames, "project_updated"),
-        "worker purge",
-      );
-      expect(framesOfType(frames, "workspace_deleted")).toEqual([
-        { type: "workspace_deleted", workspaceId: "ws-w" },
-      ]);
-      expect(hasFrame(frames, "project_deleted")).toBe(false);
-      const updated = framesOfType(frames, "project_updated").pop()!;
-      expect((updated.project as { objectives: Objective[] }).objectives[0].sessions).toEqual([
-        "ws-live",
-      ]);
-    } finally {
-      await stop();
-    }
+    const { base, frames, send, stop, waitForFrame } = await startSeeded({ leadArchived: true });
+    send({ type: "purge_archived" });
+    await waitForFrame("workspace_deleted", "worker purge", (f) => f.workspaceId === "ws-w");
+    await waitForFrame("project_updated", "board update");
+    expect(framesOfType(frames, "workspace_deleted")).toEqual([
+      { type: "workspace_deleted", workspaceId: "ws-w" },
+    ]);
+    expect(hasFrame(frames, "project_deleted")).toBe(false);
+    const updated = framesOfType(frames, "project_updated").at(-1)!;
+    expect((updated.project as { objectives: Objective[] }).objectives[0].sessions).toEqual([
+      "ws-live",
+    ]);
+    await stop();
     expect(readState(base, "ws-lead").archivedAt).toBeGreaterThan(0);
   });
 
@@ -1296,7 +1314,6 @@ describe("server project boundaries", () => {
 
   it("refreshes native Codex models and quota for a connected UI after auth retry", async () => {
     useRecoveryClock();
-    const { start } = seed();
     vi.mocked(codex.probeCodexAuth)
       .mockResolvedValueOnce({
         ...authenticatedCodex("chatgpt"),
@@ -1306,7 +1323,7 @@ describe("server project boundaries", () => {
       })
       .mockResolvedValue(authenticatedCodex("chatgpt"));
     const readLimits = mockCodexLimits();
-    const { init, waitForFrame } = await start();
+    const { init, waitForFrame } = await startSeeded();
     expect(init.codexAuth).toMatchObject({ status: "error" });
     expect(hasNativeCodex(init)).toBe(false);
     expect(nativeCodexQuota(init)).toMatchObject({
@@ -1339,27 +1356,21 @@ describe("server project boundaries", () => {
     const auth = vi.mocked(codex.probeCodexAuth).mockResolvedValue(signedOut);
     const readLimits = mockCodexLimits();
     const { frames, init, send, waitForFrame } = await start();
-    const hasNative = hasNativeCodex;
     const pi = expect.objectContaining({ id: piModel.id, backend: "pi" }) as unknown;
     expect(init.codexAuth).toMatchObject({ authenticated: false });
-    expect(hasNative(init)).toBe(false);
+    expect(hasNativeCodex(init)).toBe(false);
     expect(init.models).toContainEqual(pi);
     const quotaRow = (f: Frame, availability: string) =>
-      (f.quota as QuotaState).rows.some(
-        (r) => r.provider === "native-codex" && r.availability === availability,
-      );
+      nativeCodexQuota(f)?.availability === availability;
     expect(quotaRow(init, "unavailable")).toBe(true);
     send({ type: "refresh_quota", force: true });
-    await waitForFrame(
-      "quota_snapshot",
-      "auth-gated refresh",
-      (f) => !(f.quota as QuotaState).refreshing,
-    );
+    const refreshed = (f: Frame) => !(f.quota as QuotaState).refreshing;
+    await waitForFrame("quota_snapshot", "auth-gated refresh", refreshed);
     expect(readLimits).not.toHaveBeenCalled();
 
     auth.mockResolvedValue(authenticatedCodex("chatgpt"));
     send({ type: "recheck_codex_auth" });
-    await waitForFrame("models_update", "native catalog", hasNative);
+    await waitForFrame("models_update", "native catalog", hasNativeCodex);
     await waitForFrame("quota_snapshot", "native quota", (f) => quotaRow(f, "available"));
     expect(frames.filter(frameOfType("models_update")).at(-1)?.models).toContainEqual(pi);
 
@@ -1369,7 +1380,7 @@ describe("server project boundaries", () => {
     await until(() => {
       const fresh = frames.slice(beforeSignOut);
       return (
-        hasFrame(fresh, "models_update", (f) => !hasNative(f)) &&
+        hasFrame(fresh, "models_update", (f) => !hasNativeCodex(f)) &&
         hasFrame(fresh, "quota_snapshot", (f) => quotaRow(f, "unavailable"))
       );
     }, "native Codex is gated again at sign-out");
@@ -1380,22 +1391,18 @@ describe("server project boundaries", () => {
     auth.mockResolvedValue(authenticatedCodex("apiKey"));
     send({ type: "recheck_codex_auth" });
     await until(
-      () => hasFrame(frames.slice(beforeApiKey), "models_update", hasNative),
+      () => hasFrame(frames.slice(beforeApiKey), "models_update", hasNativeCodex),
       "API-key catalog",
     );
     const beforeRefresh = frames.length;
     send({ type: "refresh_quota", force: true });
     await until(
       () =>
-        hasFrame(frames.slice(beforeRefresh), "quota_snapshot", (frame) => {
-          const quota = frame.quota as QuotaState;
-          return (
-            !quota.refreshing &&
-            quota.rows.some(
-              (row) => row.provider === "native-codex" && row.reason === "not configured",
-            )
-          );
-        }),
+        hasFrame(
+          frames.slice(beforeRefresh),
+          "quota_snapshot",
+          (f) => refreshed(f) && nativeCodexQuota(f)?.reason === "not configured",
+        ),
       "API-key usage quota remains inapplicable",
     );
     expect(readLimits).not.toHaveBeenCalled();
@@ -1544,8 +1551,7 @@ describe("server quota and retry wiring", () => {
 
 describe("server ACP proxy startup", () => {
   it("shows proxy health from the running server", async () => {
-    const { start } = seed();
-    const { port } = await start();
+    const { port } = await startSeeded();
     const response = await fetch(`http://127.0.0.1:${port}/api/diagnostics`);
     expect(response.ok).toBe(true);
     expect(await response.json()).toMatchObject({

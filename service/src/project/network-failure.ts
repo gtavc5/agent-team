@@ -1,14 +1,31 @@
+import type { ProxyFailure } from "../acp-proxy/limit-evidence";
 import type { CodexErrorInfo } from "../session/codex-rpc";
 import type { DispatchedReportProbeResult, SendReceipt } from "../session/types";
 
 // Pass terminal backend evidence, not a retry banner or transcript text.
 export type NetworkFailureEvidence =
-  | { backend: "pi"; errorMessage?: string | null }
+  | { backend: "pi"; errorMessage?: string | null; proxyFailure?: ProxyFailure }
   | { backend: "codex"; codexErrorInfo?: CodexErrorInfo | null; errorMessage?: string | null };
 
 export type NetworkFailure = "transient" | "not-transient";
 
 const gatewayErrors = new Set([502, 503, 504]);
+// Only classes emitted for a confirmed failure before the upstream response.
+const proxyTransport = new Set([
+  "pre_header_eof",
+  "ping_timeout",
+  "connect_error",
+  "h2_goaway",
+  "h2_error",
+  "tls_eof",
+]);
+
+function proxyTransportFailure({ status, errorClass }: ProxyFailure): boolean {
+  // The breaker opens only after the proxy records confirmed transport failures.
+  if (status === 503) return errorClass === "circuit_breaker";
+  return status === 502 && proxyTransport.has(errorClass);
+}
+
 const codexTransport = new Set([
   "httpConnectionFailed",
   "responseStreamConnectionFailed",
@@ -30,7 +47,7 @@ function codexTransportFailure(info: CodexErrorInfo | null | undefined): boolean
   );
 }
 
-function hasAuthOrQuotaFailure(text: string): boolean {
+export function hasAuthOrQuotaFailure(text: string): boolean {
   // OAuth and token endpoints can themselves have transport failures. Reject
   // denial evidence, not the name of the operation that failed.
   if (
@@ -46,9 +63,16 @@ function hasAuthOrQuotaFailure(text: string): boolean {
 
 export function isTransientTransportFailure(text: string): boolean {
   if (hasAuthOrQuotaFailure(text)) return false;
+  const error = text.trimStart();
   return (
     /(?:^|[:(=\["']\s*|\b(?:connect|read|write|getaddrinfo)\s+)(?:ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|EPIPE|UND_ERR_(?:SOCKET|CONNECT_TIMEOUT|HEADERS_TIMEOUT|BODY_TIMEOUT)|ERR_STREAM_PREMATURE_CLOSE)\b/.test(
-      text.trimStart(),
+      error,
+    ) ||
+    /(?:^|:\s*|\b(?:connect|read|write)\s+)ECONNABORTED\b|["']code["']:\s*["']ECONNABORTED["']/.test(
+      error,
+    ) ||
+    /(?:^|:\s*)(?:connection aborted\.?(?=$|:)|ConnectionAbortedError(?=\(|:)|\(['"]connection aborted\.['"],\s*ConnectionAbortedError\()/i.test(
+      error,
     ) ||
     /\b(?:TLS handshake (?:failed|failure|timed out|timeout|error)|socket (?:hang up|disconnected|closed unexpectedly|timed out)|(?:response )?stream (?:disconnected|closed prematurely|ended unexpectedly|reset)|connection (?:reset|refused|timed out|closed unexpectedly))\b/i.test(
       text,
@@ -61,9 +85,7 @@ export function isTransientTransportFailure(text: string): boolean {
     /\b(?:wsarecv|wsasend):\s+(?:An existing connection was forcibly closed by the remote host|An established connection was aborted)\b/i.test(
       text,
     ) ||
-    /\bdial tcp\b.*:\s+(?:i\/o timeout|connect:\s+connection\s+(?:refused|reset|timed\s+out))\b/i.test(
-      text,
-    )
+    /\bdial tcp\b.*:\s+i\/o timeout\b/i.test(text)
   );
 }
 
@@ -72,7 +94,11 @@ export function classifyNetworkFailure(evidence: NetworkFailureEvidence): Networ
   const transient =
     evidence.backend === "codex" && evidence.codexErrorInfo != null
       ? !hasAuthOrQuotaFailure(message) && codexTransportFailure(evidence.codexErrorInfo)
-      : isTransientTransportFailure(message);
+      : evidence.backend === "pi" && evidence.proxyFailure
+        ? !hasAuthOrQuotaFailure(message) &&
+          !/^Retry cancelled$/i.test(message.trim()) &&
+          proxyTransportFailure(evidence.proxyFailure)
+        : isTransientTransportFailure(message);
   return transient ? "transient" : "not-transient";
 }
 
