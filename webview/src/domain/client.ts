@@ -226,6 +226,7 @@ export interface AgentInfo {
   networkWaiting?: boolean;
   retryPending?: boolean;
   state?: RunState;
+  compacting?: boolean;
   lastStreamAt?: number;
   retryLabel?: string;
   // Transient label of what the agent is doing (compacting, a long tool...).

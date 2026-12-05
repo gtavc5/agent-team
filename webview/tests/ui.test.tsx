@@ -1,8 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, fireEvent } from "@testing-library/react";
 import { EventItem, BannerItem } from "../src/chat/messages";
+import { StreamSilence } from "../src/sidebar/StreamSilence";
+import { workspace, subagentEvent } from "./helpers/fixtures";
 import { ConfirmDialog } from "../src/workspace/dialogs";
 import type { Message, StreamEvent } from "../src/domain/client";
+import { summarizeEvent } from "../../service/src/workspace/summary";
 import { formatPiToolUse } from "../../service/src/session/pi-tool-format";
 import { applyEventsToMessage } from "../src/state/stream";
 import { agent as makeAgent, message } from "./helpers/fixtures";
@@ -146,6 +149,48 @@ it("replaces the retry banner and removes it when the turn recovers or fails", (
   }
 });
 
+it("keeps ACP background tool notifications out of streamed and restored prose", () => {
+  // Anonymized projection excerpt, Dec 5, stream rows 5838–5843. Offsets rebased to the excerpt.
+  const before = "当前测试/生产";
+  const after = "比为 `1:1`。";
+  const activity = ev("thinking", {
+    content: "\n[Antigravity tool: Running view_file — in_progress]\n",
+    durationMs: 65,
+    contentOffset: before.length,
+  });
+  const initial = streaming("m1", { content: before });
+  const live = applyEventsToMessage(initial, [activity, ev("text_delta", { content: after })]);
+  const view = render(viewMessage(live));
+  const paragraphs = () =>
+    [...view.container.querySelectorAll(".message-content p")].map((p) => p.textContent);
+  expect(paragraphs()).toContain("当前测试/生产比为 1:1。");
+  expect(view.container.querySelector(".step-summary")).toBeTruthy();
+  view.rerender(
+    viewMessage(
+      turn("m1", {
+        content: before + after,
+        events: [summarizeEvent({ ...activity, kind: "thinking" })],
+      }),
+    ),
+  );
+  expect(paragraphs()).toContain("当前测试/生产比为 1:1。");
+});
+
+it("keeps background activity after its prose when a child finishes on an earlier card", () => {
+  const events = [
+    { ...subagentEvent("subagent_start", "child"), contentOffset: 1 },
+    ev("tool_use", { toolName: "Read", content: "Read", contentOffset: 2 }),
+    ev("thinking", {
+      content: "[Antigravity tool: Running view_file — in_progress]",
+      contentOffset: 3,
+    }),
+    { ...subagentEvent("subagent_done", "child", { status: "completed" }), contentOffset: 4 },
+  ];
+  const view = render(viewMessage(turn("m1", { content: "ABCD", events })));
+  const tail = view.getByText("CD").closest(".message-content > div");
+  expect(tail?.querySelector(".step-summary")?.textContent).toMatch(/thinking/i);
+});
+
 describe("streaming turn footer", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
@@ -166,6 +211,29 @@ describe("streaming turn footer", () => {
     expect(footer(container)).toBeNull();
   });
 
+  it("restores both silence cues after compaction ends with its history still visible", () => {
+    const since = Date.now() - 130_000;
+    const show = (compacting: boolean) => {
+      const owner = { ...agent, busy: true, lastStreamAt: since, compacting };
+      return (
+        <>
+          {messageView([owner])(
+            msg({
+              waitingSince: since,
+              events: [ev("compact", { content: "Compacting context (manual)" })],
+            }),
+          )}
+          <StreamSilence workspace={workspace("w", { agents: [owner] })} />
+        </>
+      );
+    };
+    const item = render(show(true));
+    expect(item.queryByText(/No new events/)).toBeNull();
+    expect(item.queryByText("Quiet")).toBeNull();
+    item.rerender(show(false));
+    expect(item.getByText(/No new events/)).toBeTruthy();
+    expect(item.getByText("Quiet")).toBeTruthy();
+  });
   it("rechecks a wait deadline if the wall clock moved backward", () => {
     vi.setSystemTime(10_000);
     const clock = vi.spyOn(Date, "now");

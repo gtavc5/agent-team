@@ -15,6 +15,10 @@ const tool = (
 ) => summarizeEvent(ev("tool_use", { toolName, content, toolResult, ...extra }));
 
 describe("summarizeEvent", () => {
+  it("keeps legacy thinking with an absent body readable", () => {
+    const legacy = JSON.parse('{"kind":"thinking","durationMs":5}') as StreamEvent;
+    expect(summarizeEvent(legacy)).toEqual({ ...legacy, content: "", contentLength: 0 });
+  });
   it("keeps only the first line of a tool call and records the sizes", () => {
     const s = tool("Bash", "**Bash**\n```bash\nnpm test\n```", "x".repeat(5000), {
       toolUseId: "t1",

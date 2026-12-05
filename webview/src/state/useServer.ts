@@ -644,6 +644,7 @@ export function useServer() {
                   context: agent.context,
                   steerTurnId: agent.steerTurnId,
                   lastStreamAt: agent.lastStreamAt,
+                  compacting: agent.compacting,
                   retryLabel: agent.retryLabel,
                 }
               : a,
@@ -750,6 +751,7 @@ export function useServer() {
           flushStreamEvents();
           patchAgent(msg.agentId as string, {
             busy: false,
+            compacting: undefined,
             lastStreamAt: undefined,
             retryLabel: undefined,
           });

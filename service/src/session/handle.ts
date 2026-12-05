@@ -28,6 +28,7 @@ export interface BoundarySteer {
 export interface HostSessionHandle extends EventEmitter {
   sessionId: string | null;
   usage: UsageStats;
+  readonly isCompacting?: boolean;
   readonly isRunning: boolean;
   readonly dispatchBlocked?: boolean;
   readonly runState?: RunState;

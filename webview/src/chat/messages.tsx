@@ -9,6 +9,7 @@ import {
   createContext,
   useContext,
 } from "react";
+import { isBackgroundToolActivity } from "../../../shared/stream-events";
 import { telemetryTarget } from "../ui/telemetryEvents";
 import type { ReactNode } from "react";
 import {
@@ -1143,7 +1144,9 @@ function TurnFooter({
   msg,
   activity,
   detailEvents,
+  compacting,
 }: {
+  compacting?: boolean;
   msg: Message;
   activity?: string | null;
   detailEvents: StreamEvent[];
@@ -1167,6 +1170,7 @@ function TurnFooter({
     if (call?.startedAt != null) {
       tickAt = Math.min(tickAt, nextSecondAt(now, call.startedAt));
     } else if (
+      !compacting &&
       msg.waitingSince != null &&
       !workInFlight(detailEvents) &&
       !detailEvents.some((e) => e.kind === "retry")
@@ -1341,15 +1345,27 @@ export const MessageItem = memo(function MessageItem({
     // Older logs carry no offsets at all: those events all happened before
     // the answer, so they go first, not after it. Within newer logs an event
     // without one (errors, some notices) sits with the event before it.
-    const anyOffset = detailEvents.some((e) => e.contentOffset != null);
     const resolved = new Map<StreamEvent, number>();
     let last = 0;
     for (const e of detailEvents) {
       const taskId = e.subagent?.taskId;
-      const own = taskId && startOffsets.has(taskId) ? startOffsets.get(taskId)! : e.contentOffset;
-      const off = !anyOffset ? 0 : (own ?? last);
-      resolved.set(e, off);
-      last = off;
+      last = e.contentOffset ?? last;
+      resolved.set(e, (taskId ? startOffsets.get(taskId) : undefined) ?? last);
+    }
+    // ACP reports background tool activity as thinking while the same Markdown block streams.
+    // Keep it with the next step boundary (or the tail), preserving event order and Markdown.
+    let boundary = body.length;
+    for (let i = detailEvents.length - 1; i >= 0; i--) {
+      const event = detailEvents[i];
+      const offset = resolved.get(event)!;
+      if (offset > 0 && isBackgroundToolActivity(event))
+        resolved.set(event, Math.max(offset, boundary));
+      else if (!(
+        event.subagent?.taskId &&
+        startOffsets.has(event.subagent.taskId) &&
+        event.kind !== "subagent_start"
+      ))
+        boundary = offset;
     }
     const offsetOf = (e: StreamEvent): number => resolved.get(e) ?? 0;
     const uniqueOffsets = [...new Set(detailEvents.map(offsetOf))].sort((a, b) => a - b);
@@ -1603,7 +1619,12 @@ export const MessageItem = memo(function MessageItem({
                   </div>
                 )}
             {!isUser && streaming && (
-              <TurnFooter msg={msg} activity={agent?.activity} detailEvents={detailEvents} />
+              <TurnFooter
+                compacting={agent?.compacting}
+                msg={msg}
+                activity={agent?.activity}
+                detailEvents={detailEvents}
+              />
             )}
           </div>
         </div>

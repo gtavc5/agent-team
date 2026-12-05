@@ -191,6 +191,10 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     return !!(this.turn || this.opening);
   }
 
+  get isCompacting() {
+    return !!this.turn?.compacting;
+  }
+
   get dispatchBlocked() {
     return this.isolationFailed || !!(this.life.phase === "closing" && this.life.isolating);
   }
@@ -713,6 +717,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       }
       if (!turn) this.set({ phase: "compacting", engine, turn: (turn = new Turn()) });
       turn.compacting = true;
+      this.emit("compaction_changed");
       this.syncSteerTurn();
       if (this.log) turn.compactionFloor = history()?.length;
       this.event({ kind: "compact", content: `Compacting context (${String(f.reason)})` });
@@ -724,6 +729,8 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       const { event, marker } = completedCompaction(f, window, history, turn?.compactionFloor);
       if (marker && turn) this.mark(turn, "compaction", "compaction", randomUUID(), marker);
       if (event.context !== undefined) this.context = event.context;
+      if (turn) turn.compacting = false;
+      this.emit("compaction_changed");
       this.event(event);
       if (turn && this.life.phase === "compacting") {
         if (turn.envelope) {
@@ -731,7 +738,6 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
           this.settle(turn, f.aborted === true);
         } else this.set({ phase: "ready", engine });
       }
-      if (turn) turn.compacting = false;
       this.syncSteerTurn();
       return;
     }

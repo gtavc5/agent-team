@@ -141,6 +141,7 @@ export interface AgentRuntimeInfo extends AgentInfo {
   retryPending: boolean;
   state: RunState;
   activity: string | null;
+  compacting?: boolean;
   lastStreamAt?: number;
   retryLabel?: string;
   effort: string | null;

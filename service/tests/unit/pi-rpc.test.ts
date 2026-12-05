@@ -70,6 +70,36 @@ describe("LfJsonLineDecoder", () => {
 });
 
 describe("PiRpcClient", () => {
+  it.each(["silent", "compacting", "ended", "abort"] as const)(
+    "bounds an unacknowledged prompt (%s)",
+    async (state) => {
+      vi.useFakeTimers();
+      const { client, emit } = recordingClient();
+      try {
+        const receipt = expect(client.input("prompt", "test")).rejects.toThrow(
+          "Pi RPC prompt timed out",
+        );
+        await vi.advanceTimersByTimeAsync(1);
+        if (state !== "silent") emit(piFrame("compaction_start"));
+        if (state === "ended" || state === "abort") {
+          await vi.advanceTimersByTimeAsync(31_000);
+          if (state === "ended") emit(piFrame("compaction_end"));
+          else {
+            const stopped = client.call("abort");
+            await vi.advanceTimersByTimeAsync(1);
+            emit({ ...piFrame("response", { command: "abort" }), id: "req-2" });
+            await stopped;
+          }
+        }
+        await vi.advanceTimersByTimeAsync(state === "compacting" ? 900_000 : 2000);
+        await receipt;
+      } finally {
+        vi.useRealTimers();
+        await client.shutdown();
+      }
+    },
+  );
+
   it.each(["", "-v2"])(
     "decodes widget inspection, busy completion and a separate wake (%s)",
     async (version) => {

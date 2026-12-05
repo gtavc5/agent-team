@@ -7,7 +7,7 @@ export const SILENCE_MS = 120_000;
 // A timestamp comes from the same turn stream on a fresh snapshot and live.
 // Do not invent a start time from when the browser opened the session.
 export function StreamSilence({ workspace }: { workspace: Workspace }) {
-  const busy = workspace.agents.filter((a) => a.busy || agentQueues(a));
+  const busy = workspace.agents.filter((a) => !a.compacting && (a.busy || agentQueues(a)));
   const queued = workspace.queued ? <span className="session-silence">Queued</span> : null;
   if (!busy.length || busy.some((a) => a.lastStreamAt == null)) return queued;
   const since = Math.max(...busy.map((a) => a.lastStreamAt!));

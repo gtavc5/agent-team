@@ -1,3 +1,4 @@
+import { isBackgroundToolActivity } from "../../../shared/stream-events";
 import type { Message } from "./types";
 import { canPromoteQueued } from "./dispatcher";
 import { definedFields, type StreamEvent } from "../session/types";
@@ -77,6 +78,7 @@ export function toWireStreamEvent(e: StreamEvent, message: Message): StreamEvent
 
 export function summarizeEvent(e: StreamEvent): StreamEvent {
   const base: StreamEvent = { kind: e.kind, content: "" };
+  if (isBackgroundToolActivity(e)) base.backgroundToolActivity = true;
   if (e.toolName) base.toolName = e.toolName;
   if (e.level) base.level = e.level;
   if (e.toolUseId) base.toolUseId = e.toolUseId;

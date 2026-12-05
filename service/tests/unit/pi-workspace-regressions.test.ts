@@ -202,6 +202,48 @@ it("rolls back a report on failed save and flushes history before recording canc
   expect(order).toEqual(["saved", "r1:error"]);
 });
 
+it("waits through preflight compaction and drains queued reports once in order", async () => {
+  const h = piHarness(files, { holdPromptReply: true });
+  const { ws, agent } = makeWorkspace({}, h.session);
+  await h.session.ensureStarted();
+  const client = h.clients[0];
+  const prompts = () => client.wire.filter((frame) => frame.type === "prompt");
+  const rows = ["one", "two"].map((id) =>
+    ws.ensureReportQueued(
+      id,
+      agent.id,
+      { inputId: id, text: `[agent-team:report:${id}]\n${id}`, reportId: id },
+      { workspaceId: "worker", name: "Worker", role: "worker" },
+      id,
+    ),
+  );
+  vi.useFakeTimers();
+  try {
+    ws.dequeueNext(agent.id);
+    await vi.waitFor(() => expect(prompts()).toHaveLength(1));
+    client.event(piFrame("compaction_start"));
+    expect(ws.getInfo(false).agents[0].compacting).toBe(true);
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(rows.map((row) => row.status)).toEqual(["dispatching", "queued"]);
+    client.event(piFrame("compaction_end"));
+    expect(ws.getInfo(false).agents[0].compacting).toBeUndefined();
+    for (const [index, row] of rows.entries()) {
+      await vi.waitFor(() => expect(prompts()).toHaveLength(index + 1));
+      const prompt = prompts()[index];
+      expect(prompt.message).toContain(row.content);
+      client.event({ ...piReply("prompt"), id: prompt.id });
+      client.event(piFrame("agent_start"));
+      client.event(capturedUserEnd(prompt.message));
+      client.event(piFrame("agent_settled"));
+      expect(row.status).toBe("done");
+    }
+    expect(h.clients).toHaveLength(1);
+    expect(prompts()).toHaveLength(2);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it.each(["before write", "busy", "started", "unknown"] as const)(
   "isolates a native wake from a worker report (%s)",
   async (receipt) => {

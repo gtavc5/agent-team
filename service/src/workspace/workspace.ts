@@ -1058,6 +1058,7 @@ export class Workspace {
       this.cb?.onSaveNow?.();
       updateAgent(true);
     });
+    session.on("compaction_changed", () => updateAgent(true));
     session.on("wake", () => updateAgent(true));
     session.on("runState", (state: RunState) => {
       const entry = this.agents.get(agentId);
@@ -1844,6 +1845,7 @@ export class Workspace {
         state: this.agentState(a),
         activity: a.activity ?? null,
         lastStreamAt: a.lastStreamAt ?? undefined,
+        compacting: a.session.isCompacting || undefined,
         retryLabel: a.retryLabel || undefined,
         effort: state.config.effort ?? null,
         effectiveEffort: effectiveEffort || undefined,

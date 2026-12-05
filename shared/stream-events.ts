@@ -44,6 +44,7 @@ export interface StreamEvent {
   toolInput?: ToolInput;
   step?: number;
   contentOffset?: number;
+  backgroundToolActivity?: boolean;
   toolUseId?: string;
   isMarkdown?: boolean;
   // Pi Bash's configured limit, kept separate from elapsed durationMs.
@@ -67,4 +68,14 @@ export interface StreamEvent {
   contentLength?: number;
   bodyLength?: number;
   resultLength?: number;
+}
+
+// Some ACP providers interleave background tool notifications with a single text block.
+// Summaries omit thinking bodies, so retain their placement independently of the text.
+export function isBackgroundToolActivity(event: StreamEvent) {
+  return (
+    event.kind === "thinking" &&
+    (event.backgroundToolActivity === true ||
+      event.content?.trimStart().startsWith("[Antigravity tool:"))
+  );
 }
