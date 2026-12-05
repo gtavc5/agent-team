@@ -1,6 +1,8 @@
+import { fitComposer } from "../viewport/fitComposer";
 import { useCallback, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { canRestoreQueuedDraft } from "../../../shared/queued-draft";
-import type { Message, MessageImage, MessageOrigin, useServer } from "../state/useServer";
+import type { Message, MessageImage, MessageOrigin } from "../domain/client";
+import type { useServer } from "../state/useServer";
 import { uploadImage } from "./uploadImage";
 
 type PendingImage = {
@@ -35,11 +37,6 @@ function sameDraft(a: ComposerDraft, b: ComposerDraft): boolean {
     a.images.length === b.images.length &&
     a.images.every((image, index) => image === b.images[index])
   );
-}
-
-export function fitComposer(input: HTMLTextAreaElement) {
-  input.style.height = "36px";
-  input.style.height = Math.min(input.scrollHeight, 120) + "px";
 }
 
 type DraftConnection = Pick<

@@ -6,7 +6,7 @@ import type { UiChange } from "../../../shared/extension-ui";
 import foregroundTape from "../../../service/tests/snap/pi/pi-subagents-foreground.jsonl?raw";
 import asyncTape from "../../../service/tests/snap/pi/pi-subagents-async.jsonl?raw";
 import extensionTape from "../../../service/tests/unit/fixtures/pi-1.6-extension-ui.jsonl?raw";
-import type { Message } from "../../src/state/useServer";
+import type { Message } from "../../src/domain/client";
 import type { SubagentStatus } from "../../../shared/subagent-status";
 import { emptyUi, receiveUi } from "../../src/state/extensionUi";
 import { ExtensionUi } from "../../src/workspace/ExtensionUi";

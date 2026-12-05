@@ -4,7 +4,7 @@ import { describe, it, expect, vi } from "vitest";
 import { render, fireEvent } from "@testing-library/react";
 import { MessageItem } from "../src/App";
 import { SessionLinkContext } from "../src/chat/messages";
-import type { Message, StreamEvent } from "../src/state/useServer";
+import type { Message, StreamEvent } from "../src/domain/client";
 
 const call = (tool: string, content: string, over: Partial<StreamEvent> = {}): StreamEvent => ({
   kind: "tool_use",

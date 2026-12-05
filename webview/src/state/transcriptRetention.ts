@@ -1,5 +1,5 @@
 import { isOutstandingSubagentStatus } from "../../../shared/subagent-status";
-import type { Message, Workspace } from "./useServer";
+import type { Message, Workspace } from "../domain/client";
 
 export const INACTIVE_TRANSCRIPT_BUDGET = 1024 * 1024;
 

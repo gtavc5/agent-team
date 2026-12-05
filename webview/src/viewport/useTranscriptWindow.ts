@@ -7,7 +7,7 @@ import {
   type KeyboardEvent,
   type RefObject,
 } from "react";
-import type { Message } from "../state/useServer";
+import type { Message } from "../domain/client";
 import { rememberReadingPosition, type ReadingPosition } from "./readingAnchor";
 import {
   rowAt,

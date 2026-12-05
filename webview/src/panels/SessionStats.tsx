@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import type { SessionStatsPage, StatsStep, StatsTurn } from "../../../shared/session-stats";
-import { formatFullDateTime, formatRunTime } from "../format";
-import type { Workspace } from "../state/useServer";
-import { telemetryTarget } from "../telemetryEvents";
+import { formatFullDateTime, formatRunTime } from "../ui/format";
+import type { Workspace } from "../domain/client";
+import { telemetryTarget } from "../ui/telemetryEvents";
 
 const PAGE_SIZE = 20;
 const turnKey = (turn: StatsTurn) => turn.key ?? turn.turnId;

@@ -1,6 +1,6 @@
 import { QuestionForm } from "./QuestionForm";
 import { useEffect, useState } from "react";
-import type { UiDialogAnswer, UiDialogRequest } from "../state/useServer";
+import type { UiDialogAnswer, UiDialogRequest } from "../domain/client";
 
 import { DialogFrame } from "./DialogFrame";
 

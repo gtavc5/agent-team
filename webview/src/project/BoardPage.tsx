@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { recordTelemetry } from "../telemetry";
+import { recordTelemetry } from "../ui/telemetry";
 import type {
   IssueModule,
   IssueModules,
@@ -8,7 +8,7 @@ import type {
   ObjectiveStatus,
   Project,
   TaskState,
-} from "../state/useServer";
+} from "../domain/client";
 import {
   InlineMd,
   IssueRefContext,
@@ -16,9 +16,9 @@ import {
   ProsePathContext,
   type IssueRefs,
 } from "../chat/markdown";
-import { FileOpenContext, splitFileRef } from "../chat/fileRef";
-import { formatRelative } from "../format";
-import { Icon } from "../panels/Icon";
+import { FileOpenContext, splitFileRef } from "../ui/fileRef";
+import { formatRelative } from "../ui/format";
+import { Icon } from "../ui/Icon";
 import {
   areaCounts,
   compareObjectives,
@@ -57,7 +57,7 @@ import {
 } from "./parts";
 import { NotesView, openInEditor, reachable, type BoardFile } from "./NotesView";
 import { NameInput } from "./NameInput";
-import { inVSCode } from "../vscode";
+import { inVSCode } from "../ui/vscode";
 import "./BoardPage.css";
 
 // A worker session as the board shows it.

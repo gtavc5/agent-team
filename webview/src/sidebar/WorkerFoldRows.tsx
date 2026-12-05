@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import type { Workspace } from "../state/useServer";
+import type { Workspace } from "../domain/client";
 import {
   canFoldIdleWorkers,
   canFoldWorker,

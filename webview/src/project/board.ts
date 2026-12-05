@@ -1,4 +1,4 @@
-import type { BrokenObjective, Objective, ObjectiveStatus, Priority } from "../state/useServer";
+import type { BrokenObjective, Objective, ObjectiveStatus, Priority } from "../domain/client";
 
 // The board's view of a project's objectives: dependencies both ways, where
 // each objective stands, and the layout of the dependency graph. The server

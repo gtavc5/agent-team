@@ -1,7 +1,7 @@
 import { fireEvent, render, waitFor } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { EventItem } from "../src/chat/messages";
-import { FileOpenContext } from "../src/chat/fileRef";
+import { FileOpenContext } from "../src/ui/fileRef";
 import type { StreamEvent } from "../../service/src/session/types";
 import { summarizeEvent } from "../../service/src/workspace/summary";
 

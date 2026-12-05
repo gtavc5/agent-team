@@ -1,5 +1,5 @@
 import { useEffect, useId, useState } from "react";
-import type { Workspace } from "../state/useServer";
+import type { Workspace } from "../domain/client";
 import { agentQueues } from "../workspace/agents";
 
 export const SILENCE_MS = 120_000;

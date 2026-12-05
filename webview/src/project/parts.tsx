@@ -1,7 +1,7 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { InlineMd, MdBlock, NoLinks } from "../chat/markdown";
-import type { Objective } from "../state/useServer";
-import { Icon } from "../panels/Icon";
+import type { Objective } from "../domain/client";
+import { Icon } from "../ui/Icon";
 
 // Pieces the board's two views share.
 

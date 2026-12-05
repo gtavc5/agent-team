@@ -1,11 +1,11 @@
 import { useState, useRef, useEffect, useMemo, useId } from "react";
 import type { TelemetryAction, TelemetryConfirmation } from "../../../shared/telemetry";
-import { recordTelemetry } from "../telemetry";
+import { recordTelemetry } from "../ui/telemetry";
 import { EffortSelect, effortOf } from "./EffortSelect";
-import type { AgentPreset, CodexAuthState, ModelOption, HostInfo } from "../state/useServer";
+import type { AgentPreset, CodexAuthState, ModelOption, HostInfo } from "../domain/client";
 import { isImageAvatar } from "./avatar";
 import { DialogFrame } from "./DialogFrame";
-import { copyText } from "../chat/clipboard";
+import { copyText } from "../ui/clipboard";
 
 import { CODEX_SETUP_VALUE, isCodexSetup, needsCodexSetup, usableModels } from "./models";
 export const CODEX_LOGIN_COMMAND = "npx codex login";

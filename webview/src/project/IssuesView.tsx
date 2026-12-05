@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
-import type { Evidence, IssueModule, IssueState, Objective } from "../state/useServer";
+import type { Evidence, IssueModule, IssueState, Objective } from "../domain/client";
 import { InlineMd, NoLinks } from "../chat/markdown";
-import { formatRelative } from "../format";
+import { formatRelative } from "../ui/format";
 import {
   issueMatches,
   issueSummary,

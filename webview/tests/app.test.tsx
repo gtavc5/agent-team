@@ -1,8 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { act, fireEvent, screen } from "@testing-library/react";
-import * as format from "../src/format";
-import * as telemetry from "../src/telemetry";
-import { AUTO_RELOAD, type AgentInfo, type Message, type Workspace } from "../src/state/useServer";
+import * as format from "../src/ui/format";
+import * as telemetry from "../src/ui/telemetry";
+import { AUTO_RELOAD, type AgentInfo, type Message, type Workspace } from "../src/domain/client";
 
 import { FakeSocket, initFrame, messagePage, searchReply } from "./fakeSocket";
 import { advanceTime, event, flushEffects, selectCode } from "./helpers/appTestKit";

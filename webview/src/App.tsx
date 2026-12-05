@@ -1,39 +1,41 @@
 import { SubagentTraceContext } from "./chat/subagentTrace";
 import { useState, useRef, useEffect, useCallback, useMemo } from "react";
 import { flushSync } from "react-dom";
-import { recordTelemetry } from "./telemetry";
-import { recordTelemetryEvent, telemetryTarget } from "./telemetryEvents";
-import { PHONE } from "./viewport/facts";
+import { recordTelemetry } from "./ui/telemetry";
+import { recordTelemetryEvent, telemetryTarget } from "./ui/telemetryEvents";
+import { PHONE } from "./ui/viewportFacts";
 import {
   AUTO_RELOAD,
-  useServer,
   type AgentInfo,
   type CommandInfo,
   type IssueModules,
   type Project,
   type Workspace,
-} from "./state/useServer";
+} from "./domain/client";
+import { useServer } from "./state/useServer";
 import { groupWorkspaces } from "./sidebar/groups";
 import { inactiveTranscriptBytes } from "./state/transcriptRetention";
 import { agentQueues, agentState, isAgentActive, pillLabel } from "./workspace/agents";
-import { fitComposer, useComposerDraft } from "./composer/useComposerDraft";
+import { fitComposer } from "./viewport/fitComposer";
+import { useComposerDraft } from "./composer/useComposerDraft";
 import { StopControl } from "./composer/StopControl";
 import { ScheduleDialog } from "./composer/ScheduleDialog";
 import { SchedulePopover } from "./composer/SchedulePopover";
 import { formatScheduleTime } from "./composer/scheduleTime";
-import { Icon } from "./panels/Icon";
+import { Icon } from "./ui/Icon";
 import { SidePanel } from "./panels/SidePanel";
 import { Rail } from "./panels/Rail";
 import { AgentsPanel, type AgentsPanelActions } from "./panels/AgentsPanel";
 import { SessionStats } from "./panels/SessionStats";
 import { FilesPanel, type CodeQuote } from "./panels/FilesPanel";
 import { scopeSummary, sessionState, stateSummary } from "./panels/scope";
-import { FileOpenContext } from "./chat/fileRef";
-import { extractImageFiles, installMacCtrlClipboard } from "./chat/clipboard";
+import { FileOpenContext } from "./ui/fileRef";
+import { extractImageFiles, installMacCtrlClipboard } from "./ui/clipboard";
 import { installMacTextKeys } from "./chat/textKeys";
-import { isImeKeyEvent } from "./chat/ime";
+import { isImeKeyEvent } from "./ui/ime";
 import { AgentAvatar } from "./workspace/avatar";
-import { formatRelative, shortModel } from "./format";
+import { formatRelative } from "./ui/format";
+import { shortModel } from "./workspace/models";
 import {
   MessageItem,
   MessageBoundary,
@@ -54,7 +56,7 @@ import { UiDialogModal } from "./workspace/UiDialogModal";
 import { useDialogKeys } from "./workspace/DialogFrame";
 import { LazyOverlay } from "./workspace/LazyOverlay";
 import { useWorkspaceDialogs } from "./workspace/useWorkspaceDialogs";
-import { useWorkspacePanels } from "./workspace/useWorkspacePanels";
+import { useWorkspacePanels } from "./panels/useWorkspacePanels";
 import { writeSetting } from "./workspace/viewSettings";
 import { uiDialogKey } from "./state/uiDialogs";
 import { Sidebar } from "./sidebar/Sidebar";
@@ -65,7 +67,7 @@ import { ReportSwitch } from "./workspace/ReportSwitch";
 import type { SessionInfo } from "./project/BoardPage";
 import { ColdHistoryHint, HistoryHint } from "./chat/HistoryHint";
 import { DiagramCacheScope } from "./chat/diagramCache";
-import { shouldShowJumpToLatest } from "./chat/jumpLatest";
+import { shouldShowJumpToLatest } from "./viewport/jumpLatest";
 import { collectSnapshot, uploadSnapshot } from "./dev/debugSnapshot";
 import { useTranscriptReading } from "./viewport/useTranscriptReading";
 import { TranscriptChoiceScope, type TranscriptChoices } from "./chat/transcriptChoices";

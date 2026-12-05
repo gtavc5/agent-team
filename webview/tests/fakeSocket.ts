@@ -1,4 +1,4 @@
-import type { Message, Workspace } from "../src/state/useServer";
+import type { Message, Workspace } from "../src/domain/client";
 
 export const initFrame = (workspaces: Workspace[], fields: Record<string, unknown> = {}) => ({
   type: "init",

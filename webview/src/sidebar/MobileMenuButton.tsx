@@ -1,4 +1,4 @@
-import { Icon } from "../panels/Icon";
+import { Icon } from "../ui/Icon";
 import { describeAttention, type AttentionSummary } from "./attention";
 
 export function MobileMenuButton({

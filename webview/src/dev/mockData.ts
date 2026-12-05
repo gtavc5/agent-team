@@ -7,7 +7,7 @@ import type {
   Objective,
   Project,
   StreamEvent,
-} from "../state/useServer";
+} from "../domain/client";
 
 const MOCK_AGENTS = [
   {

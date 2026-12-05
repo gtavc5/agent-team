@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Icon } from "./Icon";
+import { Icon } from "../ui/Icon";
 
 export const PANEL_MIN_WIDTH = 300;
 // The chat beside (or under) a panel keeps at least this much.

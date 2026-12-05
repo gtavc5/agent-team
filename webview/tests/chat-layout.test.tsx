@@ -1,6 +1,6 @@
 import { fireEvent, render } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
-import { FileOpenContext } from "../src/chat/fileRef";
+import { FileOpenContext } from "../src/ui/fileRef";
 import { MessageItem } from "../src/chat/messages";
 import { agent, message } from "./helpers/fixtures";
 import { advanceTime } from "./helpers/stateTestKit";

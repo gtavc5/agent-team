@@ -1,4 +1,4 @@
-import type { UiDialogRequest } from "./useServer";
+import type { UiDialogRequest } from "../domain/client";
 
 export function uiDialogKey(dialog: UiDialogRequest): string {
   return [dialog.workspaceId, dialog.agentId, dialog.processGeneration, dialog.requestId].join(":");

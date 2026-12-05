@@ -1,4 +1,4 @@
-import type { StreamEvent, Message, SubAgentInfo } from "./useServer";
+import type { StreamEvent, Message, SubAgentInfo } from "../domain/client";
 import {
   attachToolResult,
   findSubagentEvent,
@@ -6,7 +6,7 @@ import {
   isTerminalSubagent,
   mergeSubagentInfo,
   upsertSubagentProgress,
-} from "../chat/events";
+} from "../domain/streamEvents";
 
 export interface PendingEvent {
   wsId: string;

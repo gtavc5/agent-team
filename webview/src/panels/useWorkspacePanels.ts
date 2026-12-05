@@ -1,12 +1,12 @@
 import { useCallback, useMemo, useRef, useState } from "react";
-import { splitFileRef, type FileOpenOptions, type FileRef } from "../chat/fileRef";
-import type { RailItem } from "../panels/Rail";
-import { workCount } from "../panels/SessionTasks";
-import { fileRoots, scopeSessions, sessionState } from "../panels/scope";
-import type { Project, Workspace } from "../state/useServer";
-import { recordTelemetry } from "../telemetry";
-import { PHONE } from "../viewport/facts";
-import { readSetting, writeSetting } from "./viewSettings";
+import { splitFileRef, type FileOpenOptions, type FileRef } from "../ui/fileRef";
+import type { RailItem } from "./Rail";
+import { workCount } from "./SessionTasks";
+import { fileRoots, scopeSessions, sessionState } from "./scope";
+import type { Project, Workspace } from "../domain/client";
+import { recordTelemetry } from "../ui/telemetry";
+import { PHONE } from "../ui/viewportFacts";
+import { readSetting, writeSetting } from "../workspace/viewSettings";
 
 type PanelId = "agents" | "files" | "changes" | "stats";
 const WORKSPACE_ROOT: FileRef = { path: "." };

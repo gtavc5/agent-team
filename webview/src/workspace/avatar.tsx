@@ -1,5 +1,5 @@
 import type { CSSProperties } from "react";
-import type { AgentInfo } from "../state/useServer";
+import type { AgentInfo } from "../domain/client";
 
 export function isImageAvatar(avatar: string): boolean {
   return (

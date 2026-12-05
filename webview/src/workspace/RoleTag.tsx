@@ -1,4 +1,4 @@
-import type { ProjectLink } from "../state/useServer";
+import type { ProjectLink } from "../domain/client";
 
 // A project session's role beside its name: the lead, or a worker kept to
 // its own task. `name` already saying "lead" makes the tag redundant.

@@ -9,30 +9,31 @@ import {
   createContext,
   useContext,
 } from "react";
-import { telemetryTarget } from "../telemetryEvents";
+import { telemetryTarget } from "../ui/telemetryEvents";
 import type { ReactNode } from "react";
-import type { Message, MessageOrigin, AgentInfo, StreamEvent } from "../state/useServer";
 import {
-  hasOutstandingSubagents,
-  SUBAGENT_KINDS,
-  timelineBlocks,
-  type TimelineBlock,
-} from "./events";
+  DEFAULT_USER,
+  type Message,
+  type MessageOrigin,
+  type AgentInfo,
+  type StreamEvent,
+} from "../domain/client";
+import { hasOutstandingSubagents, timelineBlocks, type TimelineBlock } from "./events";
+import { SUBAGENT_KINDS } from "../domain/streamEvents";
 import { SubagentTraceContext, useTracePage } from "./subagentTrace";
 import { traceBytes, type TraceRow, type TraceWindow } from "../../../shared/subagent-trace";
 import { isOutstandingSubagentStatus, type SubagentStatus } from "../../../shared/subagent-status";
 import { ChatFoldBody, useChatFold } from "./useChatFold";
 import { toolNameOf, toolSummary } from "../state/stream";
-import { copySelectionAsMarkdown } from "./clipboard";
+import { copySelectionAsMarkdown } from "../ui/clipboard";
 import { CodeBlock, CopyButton, FileRefCode, MdBlock, StreamingMdBlock } from "./markdown";
-import { FileOpenContext } from "./fileRef";
+import { FileOpenContext } from "../ui/fileRef";
 import { LocalDayContext, parseLocalDayKey } from "./localDay";
 import {
   TranscriptChoiceScope,
   useResetTranscriptChoices,
   useTranscriptChoice,
 } from "./transcriptChoices";
-import { DEFAULT_USER } from "../state/useServer";
 import { Avatar, isImageAvatar } from "../workspace/avatar";
 import {
   formatTokens,
@@ -40,7 +41,7 @@ import {
   formatRunTime,
   formatMessageTime,
   formatFullDateTime,
-} from "../format";
+} from "../ui/format";
 import { shortModel } from "../workspace/models";
 import { BannerItem, PanelActionItem, SessionLinkContext } from "./TimelineBanners";
 import { PendingDeliveryStatus, QueuedBadge } from "./QueuedDelivery";

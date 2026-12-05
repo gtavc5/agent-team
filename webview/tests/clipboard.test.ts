@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { extractImageFiles, installMacCtrlClipboard } from "../src/chat/clipboard";
+import { extractImageFiles, installMacCtrlClipboard } from "../src/ui/clipboard";
 
 const vscode = "Mozilla/5.0 (Macintosh) Code/1.140.0 Chrome/138.0 Electron/37.6.0";
 let uninstall: (() => void) | undefined;

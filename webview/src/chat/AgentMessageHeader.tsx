@@ -1,5 +1,5 @@
-import type { AgentInfo } from "../state/useServer";
-import { formatTokens } from "../format";
+import type { AgentInfo } from "../domain/client";
+import { formatTokens } from "../ui/format";
 import { AgentAvatar } from "../workspace/avatar";
 import { shortModel } from "../workspace/models";
 import { agentNameColor } from "../workspace/agents";

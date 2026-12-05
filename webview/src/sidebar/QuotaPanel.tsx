@@ -1,7 +1,7 @@
 import { useEffect, useId, useState } from "react";
 import type { QuotaState } from "../../../shared/quota";
-import { formatRelative } from "../format";
-import { Icon } from "../panels/Icon";
+import { formatRelative } from "../ui/format";
+import { Icon } from "../ui/Icon";
 import { SidebarDisclosure } from "./SidebarDisclosure";
 import {
   detailWindowLabel,

@@ -1,7 +1,7 @@
 import { afterEach, describe, it, expect, vi } from "vitest";
 import { act, render, fireEvent, within } from "@testing-library/react";
 import { SubAgentItem } from "../src/App";
-import type { StreamEvent, Message } from "../src/state/useServer";
+import type { StreamEvent, Message } from "../src/domain/client";
 import { applyEventsToMessage } from "../src/state/stream";
 import { readTracePage } from "../../shared/subagent-trace";
 import { MessageBoundary } from "../src/chat/messages";

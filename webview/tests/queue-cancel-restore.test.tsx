@@ -1,7 +1,7 @@
 import { act, fireEvent, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Message, Workspace } from "../src/state/useServer";
-import * as telemetry from "../src/telemetry";
+import type { Message, Workspace } from "../src/domain/client";
+import * as telemetry from "../src/ui/telemetry";
 import { type FakeSocket, initFrame, messagePage } from "./fakeSocket";
 import { flushEffects } from "./helpers/appTestKit";
 import { resetProjectApp, setupProjectApp } from "./helpers/projectApp";

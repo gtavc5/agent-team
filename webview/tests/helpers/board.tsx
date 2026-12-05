@@ -2,7 +2,7 @@ import { render } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { vi } from "vitest";
 import { BoardPage } from "../../src/project/BoardPage";
-import type { Issue, IssueModule, Project } from "../../src/state/useServer";
+import type { Issue, IssueModule, Project } from "../../src/domain/client";
 import { project } from "./fixtures";
 
 type BoardFields = Omit<ComponentProps<typeof BoardPage>, "project">;

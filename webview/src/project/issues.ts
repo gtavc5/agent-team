@@ -6,7 +6,7 @@ import type {
   IssueModule,
   IssueModules,
   IssueState,
-} from "../state/useServer";
+} from "../domain/client";
 
 // The board's view of a project's issues: each with where it sits, the
 // filters, and the links to objectives both ways. The server keeps the same

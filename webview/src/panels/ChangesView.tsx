@@ -1,8 +1,8 @@
 import { useCallback, useMemo, useRef, type CSSProperties, type ReactNode } from "react";
 import { toJsxRuntime } from "hast-util-to-jsx-runtime";
 import { Fragment, jsx, jsxs } from "react/jsx-runtime";
-import { highlightTree } from "../chat/highlight";
-import { FileIcon } from "./Icon";
+import { highlightTree } from "../ui/highlight";
+import { FileIcon } from "./FileIcon";
 import { textOffset, useSelectedLines, type PickedLines } from "./selection";
 
 export type ChangeStatus = "added" | "modified" | "deleted" | "renamed" | "untracked";

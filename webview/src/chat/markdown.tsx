@@ -13,7 +13,7 @@ import {
 import Markdown, { defaultUrlTransform, type ExtraProps, type Options } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkCjkFriendly from "remark-cjk-friendly";
-import { rehypeCodeHighlight } from "./highlight";
+import { rehypeCodeHighlight } from "../ui/highlight";
 import { prepareSource } from "./mdSource";
 import {
   FILE_EXT,
@@ -23,19 +23,19 @@ import {
   linkFileRef,
   parseFileRef,
   splitFileRef,
-} from "./fileRef";
-import { codeText, copyText } from "./clipboard";
-import { Icon } from "../panels/Icon";
+} from "../ui/fileRef";
+import { codeText, copyText } from "../ui/clipboard";
+import { Icon } from "../ui/Icon";
 import { AgentAvatar } from "../workspace/avatar";
 import { agentNameColor } from "../workspace/agents";
-import type { AgentInfo } from "../state/useServer";
+import type { AgentInfo } from "../domain/client";
 import {
   DiagramPreview,
   diagramLanguage,
   diagramSource,
   useDiagramPreview,
-  type DiagramLanguage,
 } from "./DiagramPreview";
+import { type DiagramLanguage } from "./diagramTypes";
 
 const DiagramSlot = createContext("");
 

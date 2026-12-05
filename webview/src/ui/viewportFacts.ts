@@ -1,5 +1,3 @@
-import { isStandalone } from "./viewport";
-
 // Keep in sync with the phone layout media query in styles.css.
 export const PHONE = "(max-width: 768px), (max-height: 500px)";
 
@@ -37,4 +35,12 @@ export function readViewportFacts(): ViewportFacts {
   };
   probe.remove();
   return facts;
+}
+
+export function isStandalone(): boolean {
+  return (
+    (navigator as unknown as { standalone?: boolean }).standalone === true ||
+    (typeof window.matchMedia === "function" &&
+      window.matchMedia("(display-mode: standalone)").matches)
+  );
 }

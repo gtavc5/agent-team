@@ -1,6 +1,6 @@
 import { useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { ImagePathContext, MdBlock, ProsePathContext } from "../chat/markdown";
-import { FileOpenContext, splitFileRef, WIN_DRIVE, type FileRef } from "../chat/fileRef";
+import { FileOpenContext, splitFileRef, WIN_DRIVE, type FileRef } from "../ui/fileRef";
 import {
   CodeView,
   languageFor,
@@ -8,10 +8,11 @@ import {
   type FileResponse,
   type FileView,
 } from "../panels/FilesPanel";
-import { FileIcon, Icon } from "../panels/Icon";
+import { FileIcon } from "../panels/FileIcon";
+import { Icon } from "../ui/Icon";
 import { CopyImageButton, ImagePreview, useImagePreview } from "../panels/ImagePreview";
-import { formatSize, utf8Length } from "../format";
-import { inVSCode } from "../vscode";
+import { formatSize, utf8Length } from "../ui/format";
+import { inVSCode } from "../ui/vscode";
 
 // The project's notes on the board page: their folders as a tree on the
 // left, a file in full on the right. Paths are as the board writes them:

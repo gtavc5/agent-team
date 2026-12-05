@@ -91,7 +91,7 @@ export function selectSummaryWindows(windows: QuotaWindow[]): QuotaWindow[] {
     .map((entry) => entry.w);
 }
 
-export { formatShortDateTime } from "../format";
+export { formatShortDateTime } from "../ui/format";
 
 // Map expected cold-start / unconfigured reasons to non-alarm hints so they don't look like fetch errors.
 export function quotaWaitingHint(row: QuotaRow): string | undefined {

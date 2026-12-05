@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { cdp, page, userEvent, type Locator } from "vitest/browser";
 import type {} from "@vitest/browser-playwright";
-import { FileOpenContext } from "../../src/chat/fileRef";
+import { FileOpenContext } from "../../src/ui/fileRef";
 import { MdBlock } from "../../src/chat/markdown";
 import { BannerItem, EventItem, MessageItem, StepGroup } from "../../src/chat/messages";
 import { TranscriptChoiceScope } from "../../src/chat/transcriptChoices";

@@ -2,7 +2,7 @@ import { act, fireEvent, render, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { readTracePage } from "../../shared/subagent-trace";
 import { MessageItem } from "../src/chat/messages";
-import type { CommandInfo, UiDialogRequest } from "../src/state/useServer";
+import type { CommandInfo, UiDialogRequest } from "../src/domain/client";
 import { CreateProjectDialog } from "../src/workspace/dialogs";
 import { initFrame, messagePage, type FakeSocket } from "./fakeSocket";
 import { agent, message, project, subagentEvent, workspace } from "./helpers/fixtures";

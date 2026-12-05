@@ -1,5 +1,5 @@
-import { Icon, type IconName } from "./Icon";
-import { telemetryTarget } from "../telemetryEvents";
+import { Icon, type IconName } from "../ui/Icon";
+import { telemetryTarget } from "../ui/telemetryEvents";
 
 export interface RailItem {
   id: string;

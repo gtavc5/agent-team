@@ -1,4 +1,4 @@
-import type { ProjectLink } from "../state/useServer";
+import type { ProjectLink } from "../domain/client";
 
 // Whether a project session reports to the lead, as the user switches it.
 // The lead itself has no switch.

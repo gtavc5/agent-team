@@ -1,20 +1,19 @@
-import { telemetryTarget } from "../telemetryEvents";
-import { recordTelemetry } from "../telemetry";
+import { telemetryTarget } from "../ui/telemetryEvents";
+import { recordTelemetry } from "../ui/telemetry";
 import type { QuotaState } from "../../../shared/quota";
 import { memo, useState, useEffect, useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
-import type { Workspace, Project, SystemStatus, SearchHit } from "../state/useServer";
+import type { Workspace, Project, SystemStatus, SearchHit } from "../domain/client";
 import {
   groupWorkspaces,
   isGroupExpanded,
   archivedWorkspaces,
   archivedFolderLabel,
-  workspaceStatus,
-  type GroupStatus,
   type WorkspaceGroup,
 } from "./groups";
-import { Icon } from "../panels/Icon";
+import { workspaceStatus, type GroupStatus } from "./workspaceStatus";
+import { Icon } from "../ui/Icon";
 import { DEFAULT_BRANCH } from "../panels/scope";
-import { formatRelative } from "../format";
+import { formatRelative } from "../ui/format";
 import { RoleTag } from "../workspace/RoleTag";
 import { NameInput } from "../project/NameInput";
 import { ConfirmDialog } from "../workspace/dialogs";

@@ -1,5 +1,5 @@
 import { createContext, memo, useContext } from "react";
-import type { StreamEvent } from "../state/useServer";
+import type { StreamEvent } from "../domain/client";
 import { MdBlock } from "./markdown";
 import { useTranscriptChoice } from "./transcriptChoices";
 

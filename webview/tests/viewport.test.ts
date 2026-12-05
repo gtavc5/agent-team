@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { readViewportFacts } from "../src/viewport/facts";
+import { readViewportFacts } from "../src/ui/viewportFacts";
 import { fullHeight, keyboardOpen, readSafeTop, viewportVars } from "../src/viewport/viewport";
 
 const browser = {

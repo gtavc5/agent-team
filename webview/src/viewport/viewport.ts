@@ -45,14 +45,6 @@ export function readSafeTop(): number {
   return top;
 }
 
-export function isStandalone(): boolean {
-  return (
-    (navigator as unknown as { standalone?: boolean }).standalone === true ||
-    (typeof window.matchMedia === "function" &&
-      window.matchMedia("(display-mode: standalone)").matches)
-  );
-}
-
 // The height the app should occupy when no keyboard is up, or null to leave
 // the CSS default (top/bottom pinning) in charge.
 export function fullHeight(f: ViewportMetrics): number | null {

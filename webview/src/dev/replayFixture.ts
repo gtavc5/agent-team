@@ -1,5 +1,5 @@
 import { readTracePage, type TraceTarget, type TraceWindow } from "../../../shared/subagent-trace";
-import type { StreamEvent, SubAgentInfo } from "../state/useServer";
+import type { StreamEvent, SubAgentInfo } from "../domain/client";
 
 // Synthetic replay for reviewing every event-rendering path by eye.
 // Triggered by the 🎬 button in the sidebar; plays a scripted conversation

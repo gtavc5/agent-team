@@ -1,5 +1,5 @@
-import type { Project, Workspace } from "../state/useServer";
-import { sessionState } from "../panels/scope";
+import type { Project, Workspace } from "../domain/client";
+import { workspaceStatus, type GroupStatus } from "./workspaceStatus";
 import { agentState, isAgentActive } from "../workspace/agents";
 import { sessionAttention } from "./attention";
 
@@ -8,8 +8,6 @@ export const STALE_MS = 3 * 86_400_000;
 // Quiet project workers older than this fold on a fresh sidebar mount.
 export const IDLE_FOLD_MS = 60 * 60 * 1000;
 const MIN_IDLE_FOLD_WORKERS = 4;
-
-export type GroupStatus = "working" | "waiting" | "sleeping" | "idle";
 
 export interface WorkspaceGroup {
   // Group key = the workspace cwd, so same-folder workspaces fold together;
@@ -25,15 +23,6 @@ export interface WorkspaceGroup {
   createdAt: number;
   running: boolean;
   status: GroupStatus;
-}
-
-// Effective sidebar status: preserve the independent `busy` flag when
-// `agent_busy` arrives before `agent_state` flips an explicit "idle" state.
-export function workspaceStatus(ws: Workspace): GroupStatus {
-  if (ws.archivedAt != null) return "idle";
-  if (ws.agents.some((a) => a.busy)) return "working";
-  const s = sessionState(ws);
-  return s === "archived" ? "idle" : s;
 }
 
 function groupStatus(workspaces: Workspace[]): GroupStatus {

@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, fireEvent } from "@testing-library/react";
 import { EventItem, BannerItem } from "../src/chat/messages";
 import { ConfirmDialog } from "../src/workspace/dialogs";
-import type { Message, StreamEvent } from "../src/state/useServer";
+import type { Message, StreamEvent } from "../src/domain/client";
 import { formatPiToolUse } from "../../service/src/session/pi-tool-format";
 import { applyEventsToMessage } from "../src/state/stream";
 import { agent as makeAgent, message } from "./helpers/fixtures";

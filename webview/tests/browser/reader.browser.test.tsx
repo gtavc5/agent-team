@@ -6,9 +6,9 @@ import journey from "../../../service/tests/corpus/anon-journey.jsonl?raw";
 import { readTracePage } from "../../../shared/subagent-trace";
 import { loadMath, MdBlock } from "../../src/chat/markdown";
 import { EventItem, MessageItem, StepGroup } from "../../src/chat/messages";
-import { FileOpenContext } from "../../src/chat/fileRef";
+import { FileOpenContext } from "../../src/ui/fileRef";
 import { buildFrames, DEMO_WS_ID, frameDelay, LAYOUT_TURN_ID } from "../../src/dev/replayFixture";
-import type { Message, StreamEvent, Workspace } from "../../src/state/useServer";
+import type { Message, StreamEvent, Workspace } from "../../src/domain/client";
 import { WINDOW_OVERSCAN } from "../../src/viewport/transcriptWindow";
 import { FakeSocket, initFrame, searchReply } from "../fakeSocket";
 import {

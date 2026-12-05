@@ -1,4 +1,4 @@
-import type { Objective, ObjectiveTask, Project, Workspace } from "../state/useServer";
+import type { Objective, ObjectiveTask, Project, Workspace } from "../domain/client";
 import { agentState } from "../workspace/agents";
 import type { FileRoot } from "./FilesPanel";
 

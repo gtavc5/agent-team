@@ -1,7 +1,7 @@
 import { act, cleanup } from "@testing-library/react";
 import { expect, vi } from "vitest";
 import { cdp, page } from "vitest/browser";
-import type { Message } from "../../src/state/useServer";
+import type { Message } from "../../src/domain/client";
 import { FakeSocket, messagePage } from "../fakeSocket";
 import { mountFixedApp } from "./browser";
 

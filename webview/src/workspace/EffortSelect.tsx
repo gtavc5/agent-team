@@ -1,4 +1,4 @@
-import type { ModelOption } from "../state/useServer";
+import type { ModelOption } from "../domain/client";
 
 export function selectableLevels(levels?: string[]): levels is string[] {
   return !!levels?.some((level) => level !== "off");

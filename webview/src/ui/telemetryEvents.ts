@@ -1,5 +1,5 @@
 import type { SyntheticEvent } from "react";
-import type { TelemetryAction } from "../../shared/telemetry";
+import type { TelemetryAction } from "../../../shared/telemetry";
 import { recordTelemetry } from "./telemetry";
 
 const clickActions = [

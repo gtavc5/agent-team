@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { act, fireEvent, screen } from "@testing-library/react";
-import type { Project } from "../src/state/useServer";
-import * as telemetry from "../src/telemetry";
+import type { Project } from "../src/domain/client";
+import * as telemetry from "../src/ui/telemetry";
 import { issue, issueModule } from "./helpers/board";
 import { agent, message, newMessageFrame, objective } from "./helpers/fixtures";
 import {

@@ -95,5 +95,3 @@ export function formatMessageTime(timestamp: number, now: number | Date = Date.n
 export function formatFullDateTime(timestamp: number): string {
   return new Date(timestamp).toLocaleString();
 }
-
-export { shortModel } from "./workspace/models";

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
-import { isLatestMessageVisible } from "../chat/jumpLatest";
-import type { Message, Workspace, useServer } from "../state/useServer";
+import { isLatestMessageVisible } from "./jumpLatest";
+import type { Message, Workspace } from "../domain/client";
+import type { useServer } from "../state/useServer";
 import {
   readingAnchorElement,
   rememberReadingPosition,

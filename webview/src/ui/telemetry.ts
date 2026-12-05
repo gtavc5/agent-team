@@ -4,9 +4,9 @@ import {
   type TelemetryBatch,
   type TelemetryEvent,
   type TelemetryOutcome,
-} from "../../shared/telemetry";
+} from "../../../shared/telemetry";
 
-import { PHONE } from "./viewport/facts";
+import { PHONE } from "./viewportFacts";
 
 const URL = "api/telemetry";
 const FLUSH_SIZE = 20;

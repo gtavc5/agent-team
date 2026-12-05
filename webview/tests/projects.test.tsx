@@ -3,7 +3,7 @@ import { render, fireEvent } from "@testing-library/react";
 import { groupWorkspaces } from "../src/sidebar/groups";
 import { Sidebar, type SidebarProps } from "../src/sidebar/Sidebar";
 import { MessageItem } from "../src/chat/messages";
-import type { Message } from "../src/state/useServer";
+import type { Message } from "../src/domain/client";
 import { initFrame, messagePage } from "./fakeSocket";
 import { renderCreateDialog } from "./helpers/appTestKit";
 import { agent, message, workspace } from "./helpers/fixtures";

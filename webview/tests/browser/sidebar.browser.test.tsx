@@ -4,7 +4,7 @@ import type {} from "@vitest/browser-playwright";
 import pilotJson from "../../../service/tests/corpus/anon-pilot.jsonl?raw";
 import type { DebugSnapshot } from "../../src/dev/debugSnapshot";
 import { FOLDED_IDLE_STORAGE_KEY } from "../../src/sidebar/WorkerFoldRows";
-import type { Workspace } from "../../src/state/useServer";
+import type { Workspace } from "../../src/domain/client";
 import { initFrame, searchReply } from "../fakeSocket";
 import {
   box,

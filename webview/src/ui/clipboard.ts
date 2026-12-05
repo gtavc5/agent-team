@@ -1,5 +1,5 @@
 import TurndownService from "turndown";
-import { inVSCode } from "../vscode";
+import { inVSCode } from "./vscode";
 
 const turndown = new TurndownService({ headingStyle: "atx", codeBlockStyle: "fenced" });
 // Text copies as it reads: a path keeps its underscores and backslashes.

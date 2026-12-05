@@ -15,7 +15,8 @@ import {
   workspaceMessagesFrame,
 } from "../../service/src/server/transcript-wire";
 import { MessageItem } from "../src/chat/messages";
-import { HIDDEN_FLUSH_MS, type Workspace as ClientWorkspace } from "../src/state/useServer";
+import { HIDDEN_FLUSH_MS } from "../src/state/useServer";
+import { type Workspace as ClientWorkspace } from "../src/domain/client";
 import { FakeSocket, initFrame } from "./fakeSocket";
 import {
   latestSocket,

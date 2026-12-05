@@ -7,8 +7,8 @@ import {
   usageUnits,
 } from "../../../shared/usage";
 import { DialogFrame } from "../workspace/DialogFrame";
-import { recordTelemetry } from "../telemetry";
-import { Icon } from "../panels/Icon";
+import { recordTelemetry } from "../ui/telemetry";
+import { Icon } from "../ui/Icon";
 import {
   count,
   priceLabel,

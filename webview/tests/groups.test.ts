@@ -6,7 +6,7 @@ import {
   initialIdleWorkers,
   isGroupExpanded,
 } from "../src/sidebar/groups";
-import type { Workspace } from "../src/state/useServer";
+import type { Workspace } from "../src/domain/client";
 import { agent, project, workspace } from "./helpers/fixtures";
 
 const NOW = 1_800_000_000_000;

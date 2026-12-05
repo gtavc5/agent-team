@@ -1,3 +1,4 @@
+import type { DiagramLanguage, DiagramTheme } from "./diagramTypes";
 import {
   isValidElement,
   useContext,
@@ -10,14 +11,11 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
-import { Icon } from "../panels/Icon";
-import { telemetryTarget } from "../telemetryEvents";
+import { Icon } from "../ui/Icon";
+import { telemetryTarget } from "../ui/telemetryEvents";
 import { DiagramCache, DiagramCacheContext, type DiagramAnswer } from "./diagramCache";
 import { useTranscriptChoice, useTranscriptChoiceOwner } from "./transcriptChoices";
 import "./DiagramPreview.css";
-
-export type DiagramLanguage = "mermaid" | "graphviz";
-export type DiagramTheme = "light" | "dark";
 
 function textOf(node: ReactNode): string {
   if (typeof node === "string" || typeof node === "number") return String(node);

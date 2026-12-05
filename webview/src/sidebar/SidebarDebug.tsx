@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import type { SystemStatus } from "../state/useServer";
-import { formatBytes } from "../format";
-import { Icon } from "../panels/Icon";
+import type { SystemStatus } from "../domain/client";
+import { formatBytes } from "../ui/format";
+import { Icon } from "../ui/Icon";
 import { SidebarDisclosure } from "./SidebarDisclosure";
 import { quotaTone } from "./quota";
 import { usePush } from "./usePush";

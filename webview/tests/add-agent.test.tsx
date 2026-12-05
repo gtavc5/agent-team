@@ -3,7 +3,7 @@ import { render, fireEvent } from "@testing-library/react";
 import { AddAgentDialog, CodexSetupDialog, CODEX_LOGIN_COMMAND } from "../src/workspace/dialogs";
 import { CODEX_SETUP_VALUE } from "../src/workspace/models";
 import type { ComponentProps } from "react";
-import type { CodexAuthState, ModelOption } from "../src/state/useServer";
+import type { CodexAuthState, ModelOption } from "../src/domain/client";
 
 const opus = "anthropic/claude-opus-5-5";
 const gemini = "google/gemini-4-argon";

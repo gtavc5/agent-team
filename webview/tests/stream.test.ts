@@ -8,7 +8,7 @@ import {
   toolNameOf,
   toolSummary,
 } from "../src/state/stream";
-import { Message, StreamEvent } from "../src/state/useServer";
+import { Message, StreamEvent } from "../src/domain/client";
 import {
   INACTIVE_TRANSCRIPT_BUDGET,
   inactiveTranscriptBytes,

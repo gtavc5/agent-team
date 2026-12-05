@@ -1,8 +1,8 @@
 import { isOutstandingSubagentStatus } from "../../../shared/subagent-status";
 import { useEffect, useState } from "react";
-import type { AgentInfo, Workspace } from "../state/useServer";
+import type { AgentInfo, Workspace } from "../domain/client";
 import { agentState } from "../workspace/agents";
-import { formatDuration } from "../format";
+import { formatDuration } from "../ui/format";
 
 export interface TaskActions {
   onStopTask: (workspaceId: string, agentId: string, taskId: string) => void;

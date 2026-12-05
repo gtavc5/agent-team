@@ -1,7 +1,8 @@
 import { useCallback, useMemo, useRef, useState } from "react";
 import { selectUiDialogs } from "../state/uiDialogs";
-import type { Project, Workspace, useServer } from "../state/useServer";
-import { recordTelemetry } from "../telemetry";
+import type { Project, Workspace } from "../domain/client";
+import type { useServer } from "../state/useServer";
+import { recordTelemetry } from "../ui/telemetry";
 
 type DialogConnection = Pick<
   ReturnType<typeof useServer>,

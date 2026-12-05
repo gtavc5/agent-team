@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import type { ScheduledMessage } from "../../../shared/schedule";
 import { formatScheduleTime } from "./scheduleTime";
-import type { AgentInfo, ScheduleAction } from "../state/useServer";
+import type { AgentInfo, ScheduleAction } from "../domain/client";
 
 export function SchedulePopover({
   schedules,

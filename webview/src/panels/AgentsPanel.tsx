@@ -1,11 +1,5 @@
 import { Fragment, memo, useState } from "react";
-import type {
-  AgentInfo,
-  CodexAuthState,
-  ModelOption,
-  Project,
-  Workspace,
-} from "../state/useServer";
+import type { AgentInfo, CodexAuthState, ModelOption, Project, Workspace } from "../domain/client";
 import { AgentAvatar } from "../workspace/avatar";
 import { ConfirmDialog } from "../workspace/dialogs";
 import {
@@ -18,7 +12,7 @@ import {
 } from "../workspace/models";
 import { EffortSelect, effortOf, selectableLevels } from "../workspace/EffortSelect";
 import { agentNameColor, agentState, stateLabel } from "../workspace/agents";
-import { formatRelative, formatTokens } from "../format";
+import { formatRelative, formatTokens } from "../ui/format";
 import { DEFAULT_BRANCH, sessionName, sessionState, sessionWork } from "./scope";
 import {
   AgentTasks,
@@ -28,7 +22,7 @@ import {
   workCount,
   type TaskActions,
 } from "./SessionTasks";
-import { Icon } from "./Icon";
+import { Icon } from "../ui/Icon";
 import { InlineMd } from "../chat/markdown";
 import { RoleTag } from "../workspace/RoleTag";
 import { ReportSwitch } from "../workspace/ReportSwitch";

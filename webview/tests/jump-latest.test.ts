@@ -4,7 +4,7 @@ import {
   findLatestMessageElement,
   isMessageRectVisible,
   shouldShowJumpToLatest,
-} from "../src/chat/jumpLatest";
+} from "../src/viewport/jumpLatest";
 
 it.each([
   [-1000, 900, true], // Tall row spans the viewport.

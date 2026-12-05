@@ -1,5 +1,5 @@
 import { useId, useState } from "react";
-import type { AgentInfo, ScheduleCreateResult } from "../state/useServer";
+import type { AgentInfo, ScheduleCreateResult } from "../domain/client";
 import { DialogFrame } from "../workspace/DialogFrame";
 import { localOccurrences, schedulePreset, utcOffset, type ScheduleTime } from "./scheduleTime";
 

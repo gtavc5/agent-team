@@ -2,7 +2,7 @@ import { fireEvent, render } from "@testing-library/react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { ComponentProps } from "react";
 import { expect, it, vi } from "vitest";
-import { FileOpenContext } from "../src/chat/fileRef";
+import { FileOpenContext } from "../src/ui/fileRef";
 import { InlineMd, loadMath, MdBlock, StreamingMdBlock } from "../src/chat/markdown";
 import { EventItem } from "../src/chat/messages";
 

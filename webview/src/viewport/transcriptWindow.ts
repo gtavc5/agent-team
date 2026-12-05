@@ -1,4 +1,4 @@
-import type { Message } from "../state/useServer";
+import type { Message } from "../domain/client";
 
 // Leave room inside the 45-row DOM budget for focus, a selection's endpoints,
 // and the synthetic Starting row attached to a pending input.

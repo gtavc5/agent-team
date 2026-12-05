@@ -4,7 +4,7 @@
 // the DOM itself (message bodies trimmed, tool payloads stripped). Posted
 // to the server, which stores it as a JSON file.
 
-import { readViewportFacts, ViewportFacts } from "../viewport/facts";
+import { readViewportFacts, ViewportFacts } from "../ui/viewportFacts";
 import { markToolSummaryDuplicates } from "./auditChatRedundancy";
 
 export interface RectBox {

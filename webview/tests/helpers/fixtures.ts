@@ -6,7 +6,7 @@ import type {
   StreamEvent,
   SystemStatus,
   Workspace,
-} from "../../src/state/useServer";
+} from "../../src/domain/client";
 
 export function agent(id: string, fields: Partial<AgentInfo> = {}): AgentInfo {
   return {

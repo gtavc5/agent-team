@@ -9,12 +9,13 @@ import {
 } from "react";
 import { toJsxRuntime } from "hast-util-to-jsx-runtime";
 import { Fragment, jsx, jsxs } from "react/jsx-runtime";
-import { highlightTree } from "../chat/highlight";
-import { copyText } from "../chat/clipboard";
+import { highlightTree } from "../ui/highlight";
+import { copyText } from "../ui/clipboard";
 import { ImagePathContext, MdBlock } from "../chat/markdown";
-import { FileOpenContext, splitFileRef, WIN_DRIVE, type FileRef } from "../chat/fileRef";
-import { formatSize, utf8Length } from "../format";
-import { FileIcon, Icon } from "./Icon";
+import { FileOpenContext, splitFileRef, WIN_DRIVE, type FileRef } from "../ui/fileRef";
+import { formatSize, utf8Length } from "../ui/format";
+import { FileIcon } from "./FileIcon";
+import { Icon } from "../ui/Icon";
 import { CopyImageButton, ImagePreview, useImagePreview } from "./ImagePreview";
 import {
   ChangeCount,

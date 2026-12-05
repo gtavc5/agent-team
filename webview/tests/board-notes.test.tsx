@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { fireEvent, screen, within, waitFor } from "@testing-library/react";
-import type { IssueModules } from "../src/state/useServer";
-import * as telemetry from "../src/telemetry";
+import type { IssueModules } from "../src/domain/client";
+import * as telemetry from "../src/ui/telemetry";
 import { flushEffects } from "./helpers/appTestKit";
 import { boardProject, issue, issueModule, renderBoard } from "./helpers/board";
 import { objective as o } from "./helpers/fixtures";

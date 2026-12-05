@@ -1,4 +1,4 @@
-import type { CodexAuthState, ModelOption } from "../state/useServer";
+import type { CodexAuthState, ModelOption } from "../domain/client";
 
 export const CODEX_SETUP_VALUE = "__codex_setup__";
 

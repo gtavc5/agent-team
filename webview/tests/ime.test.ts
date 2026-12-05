@@ -1,5 +1,5 @@
 import { it, expect } from "vitest";
-import { isImeKeyEvent } from "../src/chat/ime";
+import { isImeKeyEvent } from "../src/ui/ime";
 
 it.each([
   ["ordinary Enter", "Enter", 1000, false, false, 0, false],

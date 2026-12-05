@@ -1,15 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { StrictMode, type ReactNode } from "react";
 import { act } from "@testing-library/react";
-import {
-  useServer,
-  PROBE_TIMEOUT_MS,
-  HEARTBEAT_MS,
-  HIDDEN_FLUSH_MS,
-  type Message,
-  type StreamEvent,
-  type Workspace,
-} from "../src/state/useServer";
+import { useServer, PROBE_TIMEOUT_MS, HEARTBEAT_MS, HIDDEN_FLUSH_MS } from "../src/state/useServer";
+import { type Message, type StreamEvent, type Workspace } from "../src/domain/client";
 import { FakeSocket, initFrame, messagePage } from "./fakeSocket";
 import {
   message,

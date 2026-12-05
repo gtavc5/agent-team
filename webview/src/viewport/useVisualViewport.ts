@@ -1,13 +1,13 @@
 import { useEffect, type RefObject } from "react";
-import { fitComposer } from "../composer/useComposerDraft";
+import { fitComposer } from "./fitComposer";
 import {
   viewportVars,
   fullHeight,
   keyboardOpen,
-  isStandalone,
   readSafeTop,
   type ViewportMetrics,
 } from "./viewport";
+import { isStandalone } from "../ui/viewportFacts";
 import { ViewportTracker, isTextInput } from "./viewportHeal";
 
 export function useVisualViewport(

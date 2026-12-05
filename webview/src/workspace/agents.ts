@@ -1,4 +1,4 @@
-import type { AgentInfo, RunState } from "../state/useServer";
+import type { AgentInfo, RunState } from "../domain/client";
 
 type Rgb = readonly [number, number, number];
 

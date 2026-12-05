@@ -1,5 +1,5 @@
-import type { Project, Workspace } from "../state/useServer";
-import { workspaceStatus } from "./groups";
+import type { Project, Workspace } from "../domain/client";
+import { workspaceStatus } from "./workspaceStatus";
 
 export type Attention = "yourTurn" | "missed" | "failed" | "unread";
 
