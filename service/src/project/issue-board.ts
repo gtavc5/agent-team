@@ -79,9 +79,9 @@ export class IssueBoard {
       (!f.objective || linkedObjectives(at).includes(f.objective)) &&
       (!q || `${at.issue.id}\n${at.issue.text}`.toLowerCase().includes(q));
     const out = [summary(entries)];
-    let shown = 0;
-    let cut = 0;
-    let size = 0;
+    let shown = 0,
+      cut = 0,
+      size = 0;
     // Line by line, so a module too large for the listing is cut, not left
     // out; past the first line that does not fit, nothing is, so no issue
     // shows under a heading not its own.
@@ -136,15 +136,14 @@ export class IssueBoard {
           ? `${oid} (${o.status}${o.archived ? ", archived" : ""}) ${o.title}`
           : `${oid} (missing)`;
       };
-      const where = at.group
-        ? `${at.module.id}/${at.group.id} — ${at.module.title} › ${at.group.title}`
-        : `${at.module.id} — ${at.module.title}`;
+      const where = `${issuePath(at.module, at.group)} — ${at.module.title}${at.group ? ` › ${at.group.title}` : ""}`;
+      const written = age(at.issue);
       return [
         issueHeading(at.issue),
         `in ${where}`,
         ...(at.group?.notes ? [`group notes: ${at.group.notes}`] : []),
         `objectives: ${linkedObjectives(at).map(ref).join("; ") || "none"}`,
-        ...(age(at.issue) ? [`written ${age(at.issue)}`] : []),
+        ...(written ? [`written ${written}`] : []),
         "",
         at.issue.text,
       ].join("\n");
@@ -170,9 +169,13 @@ export class IssueBoard {
   // `stamp`: when the texts given are written, and at which commit.
   write(patches: IssuePatch[], stamp: Stamp = { at: Date.now() }): string {
     if (patches.length === 0) return "Nothing to write.";
-    const before = new Map(this.modules().map((m) => [m.id, m]));
-    const modules = new Map([...before].map(([id, m]) => [id, structuredClone(m)]));
+    const before = this.modules();
+    const modules = structuredClone(before);
     const touched = new Set<string>();
+    const written = {
+      written: stamp.at,
+      ...(stamp.commit !== undefined && { commit: stamp.commit }),
+    };
     const kept: string[] = [];
     const out: string[] = [];
     const known = new Set(this.objectives().map((o) => o.id));
@@ -192,10 +195,6 @@ export class IssueBoard {
           throw new Error(`evidence must be one of ${EVIDENCE.join(", ")}`);
         }
         if (p.text === "") throw new Error("text cannot be empty");
-        const written = {
-          written: stamp.at,
-          ...(stamp.commit !== undefined && { commit: stamp.commit }),
-        };
         for (const o of p.objectives ?? []) {
           checkId(o);
           if (!known.has(o)) unknown.add(o);
@@ -231,7 +230,7 @@ export class IssueBoard {
         };
         if (p.text !== undefined && p.text !== at?.issue.text) {
           delete issue.commit;
-          Object.assign(issue, { text: p.text, ...written });
+          Object.assign(issue, written);
         }
         if (p.evidence === "") delete issue.evidence;
         else if (p.evidence !== undefined) issue.evidence = p.evidence;
@@ -267,7 +266,7 @@ export class IssueBoard {
     if (!fixedBy.trim()) {
       throw new Error("Say what fixed them (a PR, a commit), or why they no longer hold");
     }
-    const modules = new Map(this.modules().map((m) => [m.id, structuredClone(m)]));
+    const modules = structuredClone(this.modules());
     const index = locate([...modules.values()]);
     const found = [...new Set(ids)].map((id) => requireIssue(index, id));
     const touched = new Set<string>();
@@ -366,13 +365,7 @@ export class IssueBoard {
     return out;
   }
 
-  // One line for project_status.
-  summary(): string {
-    const entries = this.store.list();
-    return entries.length ? summary(entries) : "(none)";
-  }
-
-  private modules(): IssueModule[] {
+  private modules(): Map<string, IssueModule> {
     const entries = this.store.list();
     const broken = entries.filter((m) => "error" in m);
     if (broken.length) {
@@ -382,7 +375,7 @@ export class IssueBoard {
         `Unreadable issue files: ${broken.map((b) => `${b.id}.toml`).join(", ")}; fix them first`,
       );
     }
-    return entries as IssueModule[];
+    return new Map((entries as IssueModule[]).map((m) => [m.id, m]));
   }
 
   private module(modules: ModuleEntry[], id: string): IssueModule {
@@ -487,6 +480,10 @@ function issueHeading(x: Issue): string {
 export function issueLine(x: Issue, includeTags = true): string {
   const f = flags(x, includeTags);
   return `- ${x.id}${f.length ? ` [${f.join(", ")}]` : ""} ${oneLine(x.text, LINE_TEXT)}`;
+}
+
+export function issueSummary(entries: ModuleEntry[]): string {
+  return entries.length ? summary(entries) : "(none)";
 }
 
 function summary(entries: ModuleEntry[]): string {

@@ -9,7 +9,6 @@ import {
   type AgentInfo,
   type CommandInfo,
   type IssueModules,
-  type Project,
   type Workspace,
 } from "./domain/client";
 import { useServer } from "./state/useServer";
@@ -31,7 +30,7 @@ import { FilesPanel, type CodeQuote } from "./panels/FilesPanel";
 import { scopeSummary, sessionState, stateSummary } from "./panels/scope";
 import { FileOpenContext } from "./ui/fileRef";
 import { extractImageFiles, installMacCtrlClipboard } from "./ui/clipboard";
-import { installMacTextKeys } from "./chat/textKeys";
+import { installMacTextKeys } from "./ui/textKeys";
 import { isImeKeyEvent } from "./ui/ime";
 import { AgentAvatar } from "./workspace/avatar";
 import { formatRelative } from "./ui/format";
@@ -44,21 +43,13 @@ import {
   workerReportPrefix,
 } from "./chat/messages";
 import { LocalDayProvider } from "./chat/localDay";
-import {
-  AddAgentDialog,
-  CodexSetupDialog,
-  CreateProjectDialog,
-  CreateWorkspaceDialog,
-  ConfirmDialog,
-} from "./workspace/dialogs";
 import { ExtensionUi } from "./workspace/ExtensionUi";
-import { UiDialogModal } from "./workspace/UiDialogModal";
 import { useDialogKeys } from "./workspace/DialogFrame";
 import { LazyOverlay } from "./workspace/LazyOverlay";
+import { WorkspaceDialogAlert, WorkspaceModals } from "./workspace/WorkspaceModals";
 import { useWorkspaceDialogs } from "./workspace/useWorkspaceDialogs";
 import { useWorkspacePanels } from "./panels/useWorkspacePanels";
 import { writeSetting } from "./workspace/viewSettings";
-import { uiDialogKey } from "./state/uiDialogs";
 import { Sidebar } from "./sidebar/Sidebar";
 import { summarizeAttention } from "./sidebar/attention";
 import { MobileMenuButton } from "./sidebar/MobileMenuButton";
@@ -71,19 +62,6 @@ import { shouldShowJumpToLatest } from "./viewport/jumpLatest";
 import { collectSnapshot, uploadSnapshot } from "./dev/debugSnapshot";
 import { useTranscriptReading } from "./viewport/useTranscriptReading";
 import { TranscriptChoiceScope, type TranscriptChoices } from "./chat/transcriptChoices";
-
-// Re-exported for tests and for anyone importing the old single-file layout.
-export { GitBar } from "./workspace/GitBar";
-export { EventItem, SubAgentItem, StepGroup, MessageItem, BannerItem } from "./chat/messages";
-export {
-  AddAgentDialog,
-  CodexSetupDialog,
-  CreateProjectDialog,
-  CreateWorkspaceDialog,
-  ConfirmDialog,
-} from "./workspace/dialogs";
-export { UiDialogModal } from "./workspace/UiDialogModal";
-export { Sidebar } from "./sidebar/Sidebar";
 
 const loadBoardPage = () =>
   import("./project/BoardPage").then((module) => ({ default: module.BoardPage }));
@@ -141,8 +119,6 @@ export function BoardFallback({
   );
 }
 
-export { uploadImage } from "./composer/uploadImage";
-
 const NO_ISSUES: IssueModules = [];
 type SwitchAction = "workspace.switch" | "workspace.sidebar_switch" | null;
 const SIDEBAR_DEFAULT = 260;
@@ -178,6 +154,7 @@ function chooseSuggestion(
 }
 
 export function App() {
+  const server = useServer();
   const {
     workspaces,
     projects,
@@ -187,29 +164,18 @@ export function App() {
     connectionEpoch,
     setActiveTranscript,
     user,
-    presets,
     models,
     codexAuth,
-    recheckingCodexAuth,
-    recheckCodexAuth,
     commands,
     extensionUi,
     dismissNotice,
     pendingDialogs,
     selectCommandAgent,
-    respondUiDialog,
-    setUiDialogDraft,
-    hosts,
     systemStatus,
     quota,
     refreshQuota,
-    createWorkspace,
-    createProject,
     renameProject,
-    sealProject,
-    deleteProject,
     deleteWorkspace,
-    addAgent,
     removeAgent,
     sendMessage,
     abort,
@@ -232,15 +198,12 @@ export function App() {
     clearError,
     searchServer,
     searchResults,
-    listDirs,
-    dirSuggestions,
     archiveWorkspace,
     unarchiveWorkspace,
     setReporting,
-    purgeArchived,
     archiveProject,
     archiveAfterDays,
-  } = useServer();
+  } = server;
   // Sessions and projects named in the chat, by their names as they are now;
   // recomputed only when one of those names changes.
   const namesKey = [...workspaces, ...projects].map((x) => `${x.id}\t${x.name}`).join("\n");
@@ -592,52 +555,31 @@ export function App() {
     [onSelectWorkspace],
   );
 
-  const {
-    boardProject,
-    boardProjectId,
-    openBoard,
-    leaveBoard,
-    closeBoard,
-    onRenameProject,
-    onDeleteBoardProject,
-    onArchiveBoardProject,
-    onSealBoardProject,
-    askLead,
-    openSessionFromBoard,
-    askDeleteProject,
-    deletingProjectId,
-    closeDeleteProject,
-    sealingProjectId,
-    closeSealProject,
-    currentDialog,
-    otherDialog,
-    otherDialogCount,
-    createSession,
-    showCreateProject,
-    projectFolders,
-    onCreateWorkspace,
-    onCreateProject,
-    closeCreateWorkspace,
-    closeCreateProject,
-    purgeScope,
-    onPurgeArchived,
-    closePurge,
-    addAgentFor,
-    openAddAgent,
-    closeAddAgent,
-    showCodexSetup,
-    openCodexSetup,
-    closeCodexSetup,
-  } = useWorkspaceDialogs({
-    activeWsId,
-    projects,
-    workspaces,
-    pendingDialogs,
-    archiveProject,
-    renameProject,
-    openWorkspace,
-    appendTextForWorkspace,
-  });
+  const dialogs = useWorkspaceDialogs({ activeWsId, projects, pendingDialogs });
+  const { openAddAgent, openCodexSetup } = dialogs;
+  const [boardProjectId, setBoardProjectId] = useState<string | null>(null);
+  const boardProject = projects.find((project) => project.id === boardProjectId);
+  const leadId = boardProject?.leadWorkspaceId ?? boardProject?.lead?.workspaceId;
+  const openBoard = (id: string) => {
+    if (boardProjectId === id) return;
+    recordTelemetry("panel.board", "open");
+    setBoardProjectId(id);
+  };
+  const leaveBoard = useCallback(() => setBoardProjectId(null), []);
+  const closeBoard = () => {
+    recordTelemetry("panel.close");
+    leaveBoard();
+  };
+  const askLead = (objectiveId: string) => {
+    if (!leadId) return;
+    // Add the objective to the lead's draft without replacing it.
+    leaveBoard();
+    appendTextForWorkspace(leadId, (draft) =>
+      draft.trim() ? `${draft.trimEnd()}\nAbout ${objectiveId}: ` : `About ${objectiveId}: `,
+    );
+    const changed = openWorkspace(leadId, null);
+    recordTelemetry("board.ask_lead", changed ? "switched" : "stayed");
+  };
   const {
     openPanel,
     togglePanel,
@@ -1008,17 +950,7 @@ export function App() {
         onClickCapture={recordTelemetryEvent}
       >
         {!activeWs && toasts}
-        {otherDialog && (
-          <div className="ui-dialog-alert" role="alert">
-            <span>
-              {otherDialogCount} other session{otherDialogCount === 1 ? "" : "s"} waiting for your
-              response
-            </span>
-            <button type="button" onClick={() => onSelectWorkspace(otherDialog.workspaceId)}>
-              Open session
-            </button>
-          </div>
-        )}
+        <WorkspaceDialogAlert requests={dialogs.requests} onSelectWorkspace={onSelectWorkspace} />
         {(sidebarOpen || sidebarShield) && (
           <div
             className={`sidebar-overlay${sidebarOpen ? "" : " closing"}`}
@@ -1046,15 +978,15 @@ export function App() {
             systemStatus={systemStatus}
             onSelect={onSelectSidebar}
             onDelete={onDeleteWorkspace}
-            onDeleteProject={askDeleteProject}
+            onDeleteProject={dialogs.askDeleteProject}
             onToggleGroup={toggleGroup}
             onSearch={searchServer}
             onJump={jumpFromSearch}
-            onCreate={onCreateWorkspace}
-            onCreateProject={onCreateProject}
-            onCreateIn={onCreateWorkspace}
+            onCreate={dialogs.onCreateWorkspace}
+            onCreateProject={dialogs.onCreateProject}
+            onCreateIn={dialogs.onCreateWorkspace}
             onReplayDemo={onReplayDemo}
-            onPurgeArchived={onPurgeArchived}
+            onPurgeArchived={dialogs.onPurgeArchived}
             onArchiveWorkspace={archiveWorkspace}
             onArchiveProject={onArchiveProject}
             onRenameProject={renameProject}
@@ -1719,168 +1651,63 @@ export function App() {
           />
         )}
 
-        {showCreateProject && (
-          <CreateProjectDialog
-            onClose={closeCreateProject}
-            onCreate={createProject}
-            hosts={hosts}
-            onListDirs={listDirs}
-            dirSuggestions={dirSuggestions}
-          />
-        )}
-
-        {createSession && (
-          <CreateWorkspaceDialog
-            hosts={hosts}
-            onClose={closeCreateWorkspace}
-            onCreate={createWorkspace}
-            onListDirs={listDirs}
-            dirSuggestions={dirSuggestions}
-            initialPath={createSession.path}
-            projectFolders={projectFolders}
-          />
-        )}
-
-        {purgeScope && (
-          <ConfirmDialog
-            title="Delete archived sessions"
-            body={purgeBody(workspaces, projects, purgeScope.projectId)}
-            confirmLabel="Delete all"
-            danger
-            onConfirm={() => purgeArchived(purgeScope.projectId)}
-            onClose={closePurge}
-          />
-        )}
-
-        {boardProject && (
-          <LazyOverlay
-            loader={loadBoardPage}
-            loading={<BoardFallback projectName={boardProject.name} onClose={closeBoard} />}
-            error={(retry) => (
-              <BoardFallback
-                projectName={boardProject.name}
-                onClose={closeBoard}
-                failed
-                retry={retry}
+        <WorkspaceModals
+          dialogs={dialogs}
+          connection={server}
+          projects={projects}
+          workspaces={workspaces}
+          board={
+            boardProject && (
+              <LazyOverlay
+                loader={loadBoardPage}
+                loading={<BoardFallback projectName={boardProject.name} onClose={closeBoard} />}
+                error={(retry) => (
+                  <BoardFallback
+                    projectName={boardProject.name}
+                    onClose={closeBoard}
+                    failed
+                    retry={retry}
+                  />
+                )}
+                properties={{
+                  project: boardProject,
+                  issues: issues[boardProject.id] ?? NO_ISSUES,
+                  sessions: boardSessions,
+                  onClose: closeBoard,
+                  onOpenSession: (id) => {
+                    leaveBoard();
+                    openWorkspace(id);
+                  },
+                  onAskLead:
+                    boardProject.status !== "sealed" && leadId && workspaceIds.has(leadId)
+                      ? askLead
+                      : null,
+                  onRename: (name) => renameProject(boardProject.id, name),
+                  onArchive:
+                    boardProject.status === "sealed"
+                      ? undefined
+                      : (archived) => archiveProject(boardProject.id, archived),
+                  onSeal:
+                    boardProject.status === "sealed"
+                      ? undefined
+                      : () => dialogs.askSealProject(boardProject.id),
+                  onDelete: () => dialogs.askDeleteProject(boardProject.id),
+                }}
               />
-            )}
-            properties={{
-              project: boardProject,
-              issues: issues[boardProject.id] ?? NO_ISSUES,
-              sessions: boardSessions,
-              onClose: closeBoard,
-              onOpenSession: openSessionFromBoard,
-              onAskLead:
-                boardProject.status !== "sealed" &&
-                (boardProject.leadWorkspaceId ?? boardProject.lead?.workspaceId) &&
-                workspaces.some(
-                  (w) => w.id === (boardProject.leadWorkspaceId ?? boardProject.lead?.workspaceId),
-                )
-                  ? askLead
-                  : null,
-              onRename: onRenameProject,
-              onArchive: boardProject.status === "sealed" ? undefined : onArchiveBoardProject,
-              onSeal: boardProject.status === "sealed" ? undefined : onSealBoardProject,
-              onDelete: onDeleteBoardProject,
-            }}
-          />
-        )}
-
-        {sealingProjectId && (
-          <ConfirmDialog
-            title="Seal project"
-            body="Sealing stops its sessions and makes its history, board and notes permanently read-only."
-            confirmLabel="Seal project"
-            danger
-            onConfirm={() => sealProject(sealingProjectId)}
-            onClose={closeSealProject}
-          />
-        )}
-
-        {deletingProjectId &&
-          (() => {
-            const project = projects.find((p) => p.id === deletingProjectId);
-            if (!project) return null;
-            const sessions = workspaces.filter(
-              (w) => w.projectLink?.projectId === project.id && w.projectLink.role === "worker",
-            ).length;
-            const kept =
-              sessions === 0
-                ? ""
-                : sessions === 1
-                  ? " The session it started stays as a plain workspace."
-                  : ` The ${sessions} sessions it started stay as plain workspaces.`;
-            return (
-              <ConfirmDialog
-                title={`Delete project ${project.name}`}
-                body={`Deletes its lead session, objectives and notes.${kept}`}
-                confirmLabel="Delete project"
-                danger
-                onConfirm={() => deleteProject(project.id)}
-                onClose={closeDeleteProject}
-              />
-            );
-          })()}
-
-        {currentDialog && (
-          <UiDialogModal
-            key={uiDialogKey(currentDialog)}
-            dialog={currentDialog}
-            onDraftChange={setUiDialogDraft}
-            onRespond={respondUiDialog}
-            onStop={() =>
-              interrupt(currentDialog.workspaceId, [currentDialog.agentId], currentDialog)
-            }
-          />
-        )}
-
-        {addAgentFor && !projectSealed && (
-          <AddAgentDialog
-            presets={presets}
-            models={models}
-            codexAuth={codexAuth}
-            onOpenCodexSetup={openCodexSetup}
-            suspended={showCodexSetup}
-            onClose={closeAddAgent}
-            onAdd={(name, model, avatar, color, effort) =>
-              addAgent(addAgentFor, name, model, avatar, color, effort)
-            }
-          />
-        )}
-
-        {showCodexSetup && (
-          <CodexSetupDialog
-            codexAuth={codexAuth}
-            rechecking={recheckingCodexAuth}
-            onRecheck={recheckCodexAuth}
-            onClose={closeCodexSetup}
-          />
-        )}
+            )
+          }
+        />
       </div>
     </SessionLinkContext.Provider>
   );
 }
 
-// Project leads survive a purge (server: purge_archived).
 // "name — folder", unless the name already starts with the folder's
 // ("clice · lead" of the project clice).
 function headerTitle(ws: Workspace): string {
   return ws.name === ws.project || ws.name.startsWith(`${ws.project} `)
     ? ws.name
     : `${ws.name} — ${ws.project}`;
-}
-
-function purgeBody(workspaces: Workspace[], projects: Project[], projectId: string | null): string {
-  const known = new Set(projects.map((p) => p.id));
-  const project = projects.find((p) => p.id === projectId);
-  // A project's lead is never purged: the project goes with it.
-  const doomed = workspaces.filter((w) => {
-    const link = w.projectLink && known.has(w.projectLink.projectId) ? w.projectLink : null;
-    if (w.archivedAt == null || link?.role === "lead") return false;
-    return projectId === null ? !link : link?.projectId === projectId;
-  });
-  const whose = project ? ` of ${project.name}` : " that belong to no project";
-  return `Permanently delete the ${doomed.length} archived session(s)${whose}, with their message history and logs.`;
 }
 
 // The page is in front of the user: visible, focused, and touched in the

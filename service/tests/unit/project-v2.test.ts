@@ -431,6 +431,46 @@ describe("Report outbox crash boundaries", () => {
     expect(f.firstReport().leadDelivery.state).toBe("dispatching");
   });
 
+  it("leaves the next report queued if the Lead goes offline during inbox recovery", async () => {
+    const f = await reportFixture();
+    await f.finishOffline();
+    await f.call(f.worker, "report_progress", { text: "later report" });
+    const before = f.restartOnline();
+    await before.drain(false);
+    const [first, later] = f.journal();
+    Object.assign(before.session, {
+      send(envelope: PromptEnvelope, hooks: SendHooks) {
+        hooks.onBeforeWrite?.(attempt(envelope));
+        return new Promise<SendReceipt>(() => {});
+      },
+    });
+    before.lead.dequeueNext(before.lead.resolveAgent()!.info.id);
+    const next = f.restart();
+    const started = deferred();
+    const release = deferred();
+    const recover = next.lead.recoverDispatchingReport.bind(next.lead);
+    const probe = vi
+      .spyOn(next.lead, "recoverDispatchingReport")
+      .mockImplementationOnce(async (...args) => {
+        started.resolve();
+        await release.promise;
+        await recover(...args);
+      });
+    const draining = next.drain();
+    await Promise.race([started.promise, draining]);
+    f.host.isLeadOnline = () => false;
+    release.resolve();
+    await draining;
+    expect(probe).toHaveBeenCalledOnce();
+    expect(next.lead.findMessage(first.leadMessageId)?.status).toBe("outcome_unknown");
+    expect(next.lead.findMessage(later.leadMessageId)?.status).toBe("queued");
+    expect(next.session.sent).toEqual([]);
+
+    f.host.isLeadOnline = () => true;
+    await next.drain();
+    expect(next.session.sent).toEqual([expect.stringContaining("later report")]);
+  });
+
   it("does not replay a durable write claim when the inbox mirror was lost", async () => {
     const f = await reportFixture();
     const next = await f.stageQueuedReport();

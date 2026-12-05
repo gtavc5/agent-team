@@ -173,6 +173,70 @@ describe("ProjectManager", () => {
     expect(tool.description).not.toContain('"Scout"');
   });
 
+  it("shares the configured default for Lead and workers, but honors worker preset and request overrides", async () => {
+    const h = setup();
+    const fallback = "gpt-6.2-sol[1m]";
+    const configured = "gpt-6.2-astra[1m]";
+    h.host.modelOptions = () =>
+      [fallback, configured].map((id) => ({ id, label: id, backend: "codex" }));
+    h.host.projectDefaults = () => ({
+      model: configured,
+      effort: "high",
+      lead_name: "Coordinator",
+    });
+    h.host.agentPresets = () => [
+      { name: "General", avatar: "G", color: "blue" },
+      { name: "Scout", avatar: "S", color: "red", model: fallback, effort: "low" },
+    ];
+    const { lead } = h.create("model selection");
+    expect(lead.resolveAgent()?.info.name).toBe("Coordinator");
+    expect(h.session(lead).getState().config).toMatchObject({ model: configured, effort: "high" });
+    for (const [overrides, name, model, effort] of [
+      [{}, "General", configured, "high"],
+      [{ preset: "Scout" }, "Scout", fallback, "low"],
+      [{ preset: "Scout", model: configured, effort: "medium" }, "Scout", configured, "medium"],
+      [{ preset: "General", model: configured }, "General", configured, undefined],
+    ] as const) {
+      const previous = h.workers().length;
+      await h.call(lead, "start_session", {
+        title: "worker",
+        cwd: "wt",
+        task: "check",
+        ...overrides,
+      });
+      const worker = h.workers()[previous];
+      expect(worker.resolveAgent()?.info.name).toBe(name);
+      expect(h.session(worker).getState().config).toMatchObject({ model, effort });
+    }
+  });
+
+  it("rolls back the new Lead and project on agent failure, but only the new workspace for a worker", async () => {
+    const h = setup();
+    const { lead, project } = h.create("existing");
+    await withTask(h.call, lead);
+    const fail = () => {
+      throw new Error("agent creation failed");
+    };
+    const addAgent = vi.spyOn(h.host, "addAgent").mockImplementationOnce(fail);
+    expect(() => h.manager.create("new project", null)).toThrow("agent creation failed");
+    expect(fs.readdirSync(path.join(h.base, "projects"))).toEqual([project.id]);
+    expect([...h.workspaces.keys()]).toEqual([lead.id]);
+
+    addAgent.mockImplementationOnce(fail);
+    await expect(
+      h.call(lead, "start_session", {
+        title: "new worker",
+        cwd: "wt",
+        task: "implement",
+        objective_id: "core/modules",
+        task_id: "t1",
+      }),
+    ).rejects.toThrow("agent creation failed");
+    expect([...h.workspaces.keys()]).toEqual([lead.id]);
+    expect(h.manager.list().map(({ id }) => id)).toEqual([project.id]);
+    expect(h.objectives()[0]).toMatchObject({ sessions: [], tasks: [{ id: "t1", state: "todo" }] });
+  });
+
   it("starts a worker in a worktree folder and hands it the task", async () => {
     const { lead, project, call, session, workspaces, root, objectives } =
       setupLeadProject("clice");
@@ -469,20 +533,6 @@ describe("project messages that must not be lost or looped", () => {
     }
     await expect(send(a, b)).rejects.toThrow("stop here and tell the user");
     expect(session(b.lead).sent.at(-1)).toContain("otherwise no reply is needed");
-  });
-});
-
-describe("project edge cases", () => {
-  it("refuse board updates for a deleted project instead of recreating its folder", async () => {
-    const { lead, project, base, manager } = setupLeadProject("a");
-    const tools = manager.toolsFor(lead).tools;
-    manager.delete(project.id);
-    await expect(
-      tools
-        .find((t) => t.name === "write_objective")!
-        .handler({ id: "core/late", title: "late", goal: "g" }),
-    ).rejects.toThrow(`No project ${project.id}`);
-    expect(fs.existsSync(path.join(base, "projects", project.id))).toBe(false);
   });
 });
 

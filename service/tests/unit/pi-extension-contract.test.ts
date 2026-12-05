@@ -517,3 +517,23 @@ it("advertises strict Gemini-compatible schemas for each role but validates the 
   });
   expect(handler).not.toHaveBeenCalled();
 });
+
+it("rejects unknown fields in write_issues patches before applying any of them", async () => {
+  const writeIssues = vi.fn(() => Promise.resolve("ok"));
+  const project = { id: "p", name: "Project" } as Project;
+  const tools = leadToolset({ writeIssues } as unknown as PanelApi, project, "/tmp/notes", []);
+  const issue = { module: "host", text: "Missing status" };
+  const call = (issues: object[]) =>
+    dispatchPanelTool(
+      tools,
+      { kind: "call", callId: "one", name: "write_issues", params: { issues } },
+      new AbortController().signal,
+    );
+  expect(await call([issue, { ...issue, unknown: true }])).toMatchObject({ isError: true });
+  expect(writeIssues).not.toHaveBeenCalled();
+  expect(await call([{ ...issue, id: "", group: "", evidence: "" }])).toEqual({
+    text: "ok",
+    isError: false,
+  });
+  expect(writeIssues).toHaveBeenCalledWith("p", [{ ...issue, group: "", evidence: "" }], undefined);
+});

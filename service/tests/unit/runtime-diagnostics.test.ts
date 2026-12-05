@@ -97,16 +97,21 @@ it("shows policy and binary provenance but redacts credentials", () => {
   redact(report);
 });
 
-it("distinguishes ACP auth states without changing local profiles", () => {
+function seedAcpProvider() {
   const dir = base("[pi]");
   const home = base();
   for (const key of ["HOME", "USERPROFILE"]) vi.stubEnv(key, home);
-  vi.stubEnv("GEMINI_API_KEY", undefined);
   const agent = join(home, ".pi/agent");
   const provider = "pi-antigravity-acp-provider";
   const put = (file: string, text: string) => seedFile(join(agent, file), text);
   put(`npm/node_modules/${provider}/extensions/index.ts`, "export {};");
   put("settings.json", JSON.stringify({ packages: [`npm:${provider}`] }));
+  return { dir, put, pkg: join(agent, "npm/node_modules", provider) };
+}
+
+it("distinguishes ACP auth states without changing local profiles", () => {
+  const { dir, put } = seedAcpProvider();
+  vi.stubEnv("GEMINI_API_KEY", undefined);
   const auth = (marker: string) => {
     const entry = {
       type: "oauth",
@@ -136,14 +141,7 @@ it("distinguishes ACP auth states without changing local profiles", () => {
 it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
   "checks the selected provider's upgrade on a read-only profile without writing it",
   () => {
-    const dir = base("[pi]");
-    const home = base();
-    for (const key of ["HOME", "USERPROFILE"]) vi.stubEnv(key, home);
-    const agent = join(home, ".pi/agent"),
-      provider = "pi-antigravity-acp-provider";
-    seedFile(join(agent, "settings.json"), JSON.stringify({ packages: [`npm:${provider}`] }));
-    const pkg = join(agent, "npm/node_modules", provider);
-    seedFile(join(pkg, "extensions/index.ts"), "export {};");
+    const { dir, pkg } = seedAcpProvider();
     const profile = join(dir, "state/pi-home/antigravity-acp-provider");
     const old = '{"permissions":"yolo","runtimeUpdates":"manual"}';
     const file = seedFile(join(profile, "config.json"), old);

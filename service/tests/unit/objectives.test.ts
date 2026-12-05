@@ -269,33 +269,44 @@ describe("the lead's objective tools", () => {
   });
 
   it("does not bring back a project deleted while a write waited for git", async () => {
-    const { project, leadTool, manager, base } = setupLeadProject("clice");
-    const dir = path.join(base, "projects", project.id);
-    const write = leadTool("write_objective", { id: "a/x", title: "x", goal: "g", context: "c" });
+    const { lead, project, manager, projectDir } = setupLeadProject("clice");
+    const writeObjective = manager
+      .toolsFor(lead)
+      .tools.find((t) => t.name === "write_objective")!.handler;
+    const write = writeObjective({ id: "a/x", title: "x", goal: "g", context: "c" });
+    // Enter the project lock and reach the Git lookup before deleting the project.
+    await Promise.resolve();
     manager.delete(project.id);
     await expect(write).rejects.toThrow(`No project ${project.id}`);
-    expect(fs.existsSync(dir)).toBe(false);
+    await expect(writeObjective({ id: "core/late", title: "late", goal: "g" })).rejects.toThrow(
+      `No project ${project.id}`,
+    );
+    expect(fs.existsSync(projectDir)).toBe(false);
   });
 
   it("delete an objective and take it out of what depended on it", async () => {
-    const { lead, call, objectives } = await withObjective();
+    const { lead, call, objectives, frames } = await withObjective();
     await call(lead, "write_objective", { id: "a/y", title: "y", goal: "g", depends_on: ["a/x"] });
     await call(lead, "write_issue_group", { module: "m", title: "M", objectives: ["a/x"] });
     await call(lead, "write_issues", {
       issues: [{ id: "i#1", module: "m", text: "t", objectives: ["a/x", "a/y"] }],
     });
     // What it said comes back, so the history keeps it.
+    const before = frames.length;
     expect(await call(lead, "delete_objective", { id: "a/x" })).toMatch(
       /^Deleted a\/x\. Taken out of the depends_on of a\/y\. Taken out of 2 issue links\.\n\na\/x — x\n/,
     );
     expect(objectives().map((o) => [o.id, o.dependsOn])).toEqual([["a/y", []]]);
+    expect(frames.slice(before).filter((f) => f.type === "project_updated")).toMatchObject([
+      { project: { objectives: [{ id: "a/y", dependsOn: [] }] } },
+    ]);
     expect(await call(lead, "read_issue", { id: "i#1" })).toContain("objectives: a/y (active) y");
   });
 
   it("broadcast the board when a file is edited by hand", async () => {
     await withProjectWatchClock(async () => {
-      const { project, frames, manager, base } = setupLeadProject("clice");
-      const dir = path.join(base, "projects", project.id, "objectives", "core");
+      const { frames, manager, projectDir } = setupLeadProject("clice");
+      const dir = path.join(projectDir, "objectives", "core");
       fs.mkdirSync(dir, { recursive: true });
       manager.list();
       await vi.advanceTimersByTimeAsync(250);

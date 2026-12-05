@@ -1,4 +1,4 @@
-import { inVSCode } from "../ui/vscode";
+import { inVSCode } from "./vscode";
 
 type Step = ["backward" | "forward", "character" | "word" | `${string}boundary`];
 

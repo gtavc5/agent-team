@@ -15,11 +15,6 @@ import {
 } from "../../src/config/presets";
 
 describe("codex model presets", () => {
-  it("exposes codex models only when its CLI is available", () => {
-    expect(MODEL_OPTIONS.length > 0).toBe(isCodexCliAvailable());
-    expect(MODEL_OPTIONS.every((m) => m.backend === "codex")).toBe(true);
-  });
-
   it("filters unauthenticated native codex models while keeping Pi openai-codex/* models intact", () => {
     const piModels = [
       {
@@ -49,20 +44,14 @@ describe("codex model presets", () => {
     expect(unlocked.some((m) => m.id === "openai-codex/gpt-5.4" && m.backend === "pi")).toBe(true);
   });
 
-  it("maps the 1M suffix to a context window override and a plain CLI model id", () => {
-    expect(codexModelId("gpt-6-astra[1m]")).toBe("gpt-6-astra");
-    expect(codexContextWindow("gpt-6-astra[1m]")).toBe(872_000);
-    expect(codexContextWindow("gpt-6-astra")).toBeNull();
-    expect(codexContextWindow("provider/model[1m]")).toBeNull();
-  });
-
-  it("offers only the four curated long-context options in picker order", () => {
+  it("offers only the four curated long-context codex options when its CLI is available", () => {
     const picker = [
       ["gpt-6.2-sol[1m]", "GPT-6.2-Sol (1M)"],
       ["gpt-6.2-astra[1m]", "GPT-6.2-Astra (1M)"],
       ["gpt-6.1-terra[1m]", "GPT-6.1 Terra (1M)"],
       ["gpt-6-luna[1m]", "GPT-6-Luna (1M)"],
     ];
+    expect(MODEL_OPTIONS.every((m) => m.backend === "codex")).toBe(true);
     expect(MODEL_OPTIONS.map(({ id, label }) => [id, label])).toEqual(
       isCodexCliAvailable() ? picker : [],
     );
@@ -98,6 +87,7 @@ describe("codex model presets", () => {
         expect(codexContextWindow(option)).toBe(suffix ? 872_000 : null);
       }
     }
+    expect(codexContextWindow("provider/model[1m]")).toBeNull();
   });
 
   it("retains native gpt-5.5 metadata for existing sessions but not the picker", () => {

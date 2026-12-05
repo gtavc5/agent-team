@@ -28,7 +28,7 @@ Peers in a layer are independent. Session owns the host handle, panel tool and l
 
 | Webview source           | Owns                                                                                                                                      |
 | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `webview/src/domain/`    | Client data contracts and shared stream-event folding.                                                                                    |
+| `webview/src/domain/`    | Client data contracts and stream-event helper exports.                                                                                    |
 | `webview/src/ui/`        | Shared UI primitives, browser integration, formatting and telemetry.                                                                      |
 | `webview/src/state/`     | WebSocket client, stream reducers, snapshots, dialog state and transcript retention.                                                      |
 | `webview/src/chat/`      | Message rows, Markdown, diagrams, tool events and inline subagent traces.                                                                 |
@@ -44,7 +44,7 @@ Peers in a layer are independent. Session owns the host handle, panel tool and l
 
 | Cross-package or tooling source | Owns                                                                                                                                                                                                         |
 | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `shared/`                       | Flat TypeScript contracts for context, quota, usage/session stats, panel actions, extension UI, subagent status/traces and telemetry. No server startup or DOM.                                              |
+| `shared/`                       | Flat TypeScript contracts and host-message stream folding, shared across service and webview. No server startup or DOM.                                                                                      |
 | `scripts/` — host               | Prerequisite setup, runtime pinning, service registration, startup and staged deployment.                                                                                                                    |
 | `scripts/` — verification       | `scripts/run-tests.mjs` and `scripts/test-reporter.mjs` route tiers and rerun hints; browser harness, demo/corpus seeds, export and benchmarks support offline journeys.                                     |
 | `scripts/` — protocol evidence  | `scripts/capture-sdk.ts` and Pi capture/scenario helpers record real protocol; `scripts/summarize-capture.ts` inspects it. `scripts/smoke-codex.ts` and `scripts/e2e-pi-acp.ts` exercise installed backends. |

@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { installMacTextKeys } from "../src/chat/textKeys";
+import { installMacTextKeys } from "../src/ui/textKeys";
 
 const vscode = "Mozilla/5.0 Code/1.140.0 Electron/37.6.0";
 let uninstall: (() => void) | undefined;

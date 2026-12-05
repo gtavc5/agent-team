@@ -36,36 +36,6 @@ export interface ProjectLead {
   workspaceId: string;
 }
 
-// Shared listing machinery; each store supplies its own malformed-file entries and parser.
-export function listCachedProjectFiles<T extends { id: string }>(
-  cache: Map<string, { key: string; value: T }>,
-  files: Array<{ file: string; before?: T; invalid?: T; read: () => T }>,
-): T[] {
-  const out: T[] = [];
-  const present = new Set<string>();
-  for (const { file, before, invalid, read } of files) {
-    if (before !== undefined) {
-      out.push(before);
-      continue;
-    }
-    let key: string;
-    try {
-      const stat = fs.statSync(file);
-      if (!stat.isFile()) continue;
-      key = `${stat.ino}:${stat.size}:${stat.mtimeMs}`;
-    } catch {
-      continue;
-    }
-    present.add(file);
-    const cached = cache.get(file);
-    const value = invalid ?? (cached?.key === key ? cached.value : read());
-    if (invalid === undefined && cached?.key !== key) cache.set(file, { key, value });
-    out.push(value);
-  }
-  for (const file of cache.keys()) if (!present.has(file)) cache.delete(file);
-  return out.sort((a, b) => a.id.localeCompare(b.id));
-}
-
 export class ProjectStore {
   private readonly layout: YaatLayout;
   private projects = new Map<string, Project>();
@@ -111,6 +81,12 @@ export class ProjectStore {
 
   get(id: string): Project | undefined {
     return this.projects.get(id);
+  }
+
+  require(id: string): Project {
+    const project = this.get(id);
+    if (!project) throw new Error(`No project ${id}`);
+    return project;
   }
 
   notesDir(id: string): string {

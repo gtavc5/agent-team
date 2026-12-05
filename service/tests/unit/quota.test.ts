@@ -18,6 +18,7 @@ import * as codexRpc from "../../src/session/codex-rpc";
 import { QuotaAdapterRegistry } from "../../src/quota/registry";
 import { deferred } from "./helpers/async";
 import { testDirectory } from "./helpers/temp-directory";
+import { appServerConnection } from "../snap/app-server-connection";
 type Reader = () => Promise<QuotaSnapshot>;
 type Readers = (Reader | undefined)[];
 function monitor() {
@@ -217,20 +218,14 @@ it.each(["recovers", "exhausts"])(
 
 it("closes the Codex quota app-server on shutdown without waiting for RPC or timeout", async () => {
   vi.useFakeTimers();
-  let reply: ((msg: codexRpc.RpcMessage) => void) | undefined;
-  let disconnect: ((reason: string) => void) | undefined;
   const { promise: readStarted, resolve: markReadStarted } = deferred<void>();
   const write = vi.fn((msg: codexRpc.RpcMessage) => {
-    if (msg.method === "initialize") reply?.({ id: msg.id, result: {} });
+    if (msg.method === "initialize") conn.deliver({ id: msg.id, result: {} });
     if (msg.method === "account/rateLimits/read") markReadStarted();
   });
-  const close = vi.fn(() => disconnect?.("closed"));
-  vi.spyOn(codexRpc, "spawnAppServer").mockReturnValue({
-    write,
-    close,
-    onMessage: (cb) => (reply = cb),
-    onClose: (cb) => (disconnect = cb),
-  });
+  const conn = appServerConnection(write);
+  const close = vi.spyOn(conn.transport, "close");
+  vi.spyOn(codexRpc, "spawnAppServer").mockReturnValue(conn.transport);
   const q = new Monitor(() => {}, new QuotaAdapterRegistry([new CodexQuotaSource()]));
   const ongoing = q.refresh(() => undefined);
   await q.refresh(() => undefined, { newlyReadable: [NATIVE_CODEX] });

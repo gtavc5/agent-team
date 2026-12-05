@@ -1,7 +1,11 @@
 import type { LegacyBackend, AnyBackend, Backend } from "../config/presets";
-import type { TraceUsage } from "../../../shared/subagent-trace";
+import type {
+  StreamEvent as SharedStreamEvent,
+  SubAgentInfo as SharedSubAgentInfo,
+  ThinkingStats,
+} from "../../../shared/stream-events";
+export type { NoticeLevel, ThinkingStats, ToolInput } from "../../../shared/stream-events";
 import type { SubagentStatus } from "../../../shared/subagent-status";
-import type { ContextUsage } from "../../../shared/context-usage";
 export type { ContextUsage } from "../../../shared/context-usage";
 
 /** Project optional fields without confusing omission with empty strings, false or null. */
@@ -22,13 +26,6 @@ export interface CommandInfo {
   argumentHint: string;
   aliases?: string[];
   source?: "panel" | "pi" | "extension" | "skill" | "prompt";
-}
-
-export interface ToolInput {
-  tool: string;
-  file_path?: string;
-  old_string?: string;
-  new_string?: string;
 }
 
 export type ToolSource = "panel" | "builtin" | "extension" | "mcp";
@@ -57,59 +54,16 @@ export type StreamEventKind =
   // Empty content clears it, as do real assistant progress and terminal errors.
   | "retry";
 
-// "schedule": the agent scheduled its own wake-up (what it will do, when).
-// "wakeup": that wake-up (or a background task) fired and started a turn.
-// "skill": the CLI expanded a slash command we sent (a skill's instructions)
-// into the user turn; shown collapsed so the reply has its context.
-export type NoticeLevel = "info" | "notice" | "warning" | "error" | "schedule" | "wakeup" | "skill";
-
-export interface StreamEvent {
+export interface StreamEvent extends SharedStreamEvent {
   kind: StreamEventKind;
-  content: string;
   // Confirmed transient transport on a terminal error; not delivery proof.
   networkFailure?: true;
-  // Tool name for tool_use events (the content is the formatted markdown).
-  toolName?: string;
   toolSource?: ToolSource;
-  level?: NoticeLevel;
-  // A terminal or successful compaction boundary. Null means unknown at
-  // this boundary, while omission means the event does not update occupancy.
-  context?: ContextUsage | null;
-  // On result events: the effort the turn actually ran at.
+  // Terminal turn stats and the effort the turn actually ran at.
   effort?: string;
-  // On result events: thinking tokens and time of the turn's main loop.
   thinking?: ThinkingStats;
-  // On result events: the user stopped the turn (interrupt); the process and
-  // its background work go on.
   interrupted?: boolean;
-  // On thinking events: how long the block took to think, and (patched in
-  // by a later thinking_tokens event) how many tokens it spent. On a tool
-  // call (its result, then the call it merges into): from call to result.
-  durationMs?: number;
-  // A closing thinking_delta immediately followed by a persisted thinking event.
-  thinkingFollows?: true;
-  // Start of a tool call or a live thinking block (ms since the epoch).
-  startedAt?: number;
-  // Workspace stream only: when the wait began, or null when it ended.
-  waitingSince?: number | null;
-  tokens?: number;
-  toolInput?: ToolInput;
-  step?: number;
-  contentOffset?: number;
-  toolUseId?: string;
-  isMarkdown?: boolean;
-  // Pi Bash's configured limit, kept separate from elapsed durationMs.
-  timeoutSeconds?: number;
-  // A tool_result the tool reported as failed.
-  isError?: boolean;
-  toolResult?: string;
-  toolResultIsMarkdown?: boolean;
-  toolResultIsError?: boolean;
   subagent?: SubAgentInfo;
-  // Summary-page fields (see summary.ts): sizes of bodies not included.
-  contentLength?: number;
-  bodyLength?: number;
-  resultLength?: number;
 }
 
 // What an agent is doing from the user's point of view. "waiting" = the
@@ -118,45 +72,10 @@ export interface StreamEvent {
 // state but "working" (where they queue).
 export type RunState = "idle" | "working" | "waiting" | "sleeping";
 
-export interface ThinkingStats {
-  tokens: number;
-  durationMs: number;
-}
-
-export interface SubAgentInfo {
-  taskId: string;
-  description: string;
-  model?: string;
-  effort?: string;
+export interface SubAgentInfo extends SharedSubAgentInfo {
   prompt?: string;
-  agentType?: string;
-  status?: SubagentStatus;
-  lastTool?: string;
-  usage?: TraceUsage;
-  // From the task's start to its end, by our clock: every kind of task.
-  durationMs?: number;
-  summary?: string;
-  // Advanced by the workspace on every trace change, even when the count is unchanged.
-  transcriptRevision?: number;
-  eventCount?: number;
   events?: StreamEvent[];
-  // SDK task type ("local_agent", "local_bash", "local_monitor"...). Absent
-  // on older records, which were all agents.
-  taskType?: string;
-  cancellable?: boolean;
   _innerEvent?: StreamEvent;
-}
-
-/** Merge a result into its call without clearing previously observed metadata. */
-export function mergeToolResult(
-  call: StreamEvent,
-  result: Pick<StreamEvent, "content" | "isMarkdown" | "isError" | "durationMs">,
-  includeCallError = false,
-): void {
-  call.toolResult = result.content;
-  if (result.isMarkdown) call.toolResultIsMarkdown = true;
-  if (result.isError || (includeCallError && call.isError)) call.toolResultIsError = true;
-  if (result.durationMs != null) call.durationMs = result.durationMs;
 }
 
 export interface UsageStats {

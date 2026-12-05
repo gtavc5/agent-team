@@ -1,10 +1,9 @@
 import { afterEach, describe, it, expect, vi } from "vitest";
 import { act, render, fireEvent, within } from "@testing-library/react";
-import { SubAgentItem } from "../src/App";
+import { MessageBoundary, SubAgentItem } from "../src/chat/messages";
 import type { StreamEvent, Message } from "../src/domain/client";
 import { applyEventsToMessage } from "../src/state/stream";
 import { readTracePage } from "../../shared/subagent-trace";
-import { MessageBoundary } from "../src/chat/messages";
 import { SubagentTraceContext } from "../src/chat/subagentTrace";
 import { TranscriptChoiceScope } from "../src/chat/transcriptChoices";
 import { advanceTime, event, messageView, renderCreateDialog } from "./helpers/appTestKit";

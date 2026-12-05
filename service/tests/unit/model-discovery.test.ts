@@ -17,6 +17,17 @@ import { testDirectory } from "./helpers/temp-directory";
 const secret = "test-credential-never-returned-by-model-discovery";
 let base: string;
 
+const authState = (
+  status: codex.CodexAuthState["status"],
+  extra: Partial<codex.CodexAuthState> = {},
+): codex.CodexAuthState => ({
+  cliAvailable: status !== "unavailable",
+  authenticated: status === "authenticated",
+  status,
+  checkedAt: 1,
+  ...extra,
+});
+
 beforeEach(() => {
   base = testDirectory("yaat-model-discovery-test-");
   fs.writeFileSync(path.join(base, "config.toml"), "[pi]\n");
@@ -25,12 +36,7 @@ beforeEach(() => {
   vi.stubEnv("CODEX_HOME", undefined);
   vi.stubEnv("OPENAI_API_KEY", undefined);
   vi.stubEnv("CODEX_API_KEY", undefined);
-  vi.spyOn(codex, "probeCodexAuth").mockResolvedValue({
-    cliAvailable: true,
-    authenticated: false,
-    status: "unauthenticated",
-    checkedAt: 1,
-  });
+  vi.spyOn(codex, "probeCodexAuth").mockResolvedValue(authState("unauthenticated"));
 });
 
 afterEach(() => {
@@ -53,12 +59,7 @@ describe("probeModelDiscovery", () => {
     "classifies Codex probe status %s with usable Pi models",
     async (status, code, severity) => {
       mockPiModels();
-      vi.mocked(codex.probeCodexAuth).mockResolvedValue({
-        cliAvailable: status !== "unavailable",
-        authenticated: false,
-        status,
-        checkedAt: 1,
-      });
+      vi.mocked(codex.probeCodexAuth).mockResolvedValue(authState(status));
       const result = await probeModelDiscovery(loadConfig(base), base);
       expect(result.issues).toEqual([expect.objectContaining({ code, severity })]);
     },
@@ -126,12 +127,7 @@ describe("probeModelDiscovery", () => {
 
   it("only treats omitted Pi as informational when native Codex works and Pi is not referenced", async () => {
     fs.writeFileSync(path.join(base, "config.toml"), "");
-    vi.mocked(codex.probeCodexAuth).mockResolvedValue({
-      cliAvailable: true,
-      authenticated: true,
-      status: "authenticated",
-      checkedAt: 1,
-    });
+    vi.mocked(codex.probeCodexAuth).mockResolvedValue(authState("authenticated"));
     const config = loadConfig(base);
     const result = await probeModelDiscovery(config, base);
     expect(result.issues).toEqual([
@@ -183,9 +179,7 @@ describe("probeModelDiscovery", () => {
       path.join(base, "config.toml"),
       `[pi]\ndefault_model = "demo/model"\n[projects]\nmodel = "${secret}"\n`,
     );
-    vi.spyOn(LocalHost.prototype, "discoverPiModels").mockResolvedValue([
-      { id: "demo/model", provider: "demo", modelId: "model" },
-    ]);
+    mockPiModels();
     const result = await probeModelDiscovery(loadConfig(base), base);
     expect(result.defaultModel).toBe("demo/model");
     expect(result.issues).toContainEqual(
@@ -207,18 +201,8 @@ const makeEvents = () => ({
 });
 
 describe("Codex auth retries", () => {
-  const failure = {
-    cliAvailable: true,
-    authenticated: false,
-    status: "error",
-    checkedAt: 1,
-  } as const;
-  const recovered = {
-    ...failure,
-    authenticated: true,
-    status: "authenticated",
-    accountType: "chatgpt",
-  } as const;
+  const failure = authState("error");
+  const recovered = authState("authenticated", { accountType: "chatgpt" });
   let catalog: ModelCatalog;
   let events: ReturnType<typeof makeEvents>;
   beforeEach(() => {
@@ -257,9 +241,7 @@ describe("Codex auth retries", () => {
   it.each(["unauthenticated", "unavailable"] as const)(
     "does not retry after %s",
     async (status) => {
-      const probe = vi
-        .mocked(codex.probeCodexAuth)
-        .mockResolvedValue({ ...failure, cliAvailable: status !== "unavailable", status });
+      const probe = vi.mocked(codex.probeCodexAuth).mockResolvedValue(authState(status));
       await catalog.recheckAuth(false);
       expect([catalog.auth.status, vi.getTimerCount()]).toEqual([status, 0]);
       expect(probe).toHaveBeenCalledOnce();
@@ -355,12 +337,6 @@ describe("Server model discovery", () => {
   it("retains a warning after observing Codex authentication and then losing it", async () => {
     mockPiModels();
     const auth = vi.mocked(codex.probeCodexAuth);
-    const signedOut = {
-      cliAvailable: true,
-      authenticated: false,
-      status: "unauthenticated",
-      checkedAt: 1,
-    } as const;
     await using server = await startSeededServer(base);
     const url = `http://127.0.0.1:${server.port}/api/diagnostics`;
     const text = await (await fetch(`${url}?format=text`)).text();
@@ -372,7 +348,7 @@ describe("Server model discovery", () => {
     expect(await issues()).toContainEqual(unauthenticated("info"));
     for (const status of ["authenticated", "unauthenticated"] as const) {
       const authenticated = status === "authenticated";
-      auth.mockResolvedValue({ ...signedOut, status, authenticated });
+      auth.mockResolvedValue(authState(status));
       server.send({ type: "recheck_codex_auth" });
       expect(await server.next("codex_auth_update")).toMatchObject({
         codexAuth: { authenticated },
@@ -388,13 +364,7 @@ describe("Server model discovery", () => {
     const catalog = vi.spyOn(LocalHost.prototype, "discoverPiModels");
     if (failure) catalog.mockRejectedValue(failure);
     else catalog.mockResolvedValue([]);
-    vi.mocked(codex.probeCodexAuth).mockResolvedValue({
-      cliAvailable: true,
-      authenticated: false,
-      status: "error",
-      error: secret,
-      checkedAt: 1,
-    });
+    vi.mocked(codex.probeCodexAuth).mockResolvedValue(authState("error", { error: secret }));
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     await using client = await startSeededServer(base);
     const snapshot = client.server.modelDiscoverySnapshot();

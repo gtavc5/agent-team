@@ -1,7 +1,8 @@
+import { definedFields } from "../session/types";
 import { randomUUID } from "node:crypto";
 import { LeadRecovery } from "./lead-recovery";
 import { ProjectCommitLock } from "./commit-lock";
-import { ProjectNotesStore } from "./notes";
+import { listNotes, readNote, writeNote } from "./notes";
 import { scheduleMessageTool, type ScheduleAction, type ScheduleActionArgs } from "./schedule-tool";
 export type { ScheduleAction, ScheduleActionArgs } from "./schedule-tool";
 import {
@@ -11,7 +12,6 @@ import {
   type FrozenReportPlan,
   type ReportLeadDelivery,
 } from "./report-journal";
-import * as fs from "fs";
 import * as os from "os";
 import type { ProjectsConfig } from "../config/config";
 import {
@@ -30,52 +30,50 @@ import {
   effortLevelsForModel,
 } from "../config/presets";
 import { resolveWorkspacePath } from "../repo/dirs";
-import { gitCommitsSince, gitHead, gitStatus, gitWorktrees, repositoryRoot } from "../repo/git";
-import type { EntryInfo, EntryKind, SessionRow } from "../workspace/history-index";
-import { entryHeader, entryLabel, formatEntryPage, queryHistoryTable } from "./history-queries";
+import { gitCommitsSince, gitHead, repositoryRoot } from "../repo/git";
+import { projectQueries } from "./history-queries";
+import { sameRoot } from "./paths";
+import { INTERRUPTED, oneLine, projectLead, projectMembers, sessionState } from "./session-view";
 import type { HistoryService } from "../workspace/history-service";
-import { originLabel, type Workspace } from "../workspace/workspace";
+import type { Workspace } from "../workspace/workspace";
 import { type Message, type MessageOrigin, type ProjectLink } from "../workspace/types";
 import { ProjectStore, type Project } from "./store";
 import {
   LIMITS,
   OBJECTIVE_STATUSES,
-  ObjectiveStore,
   checkId,
-  checkLength,
   checkTask,
-  dependencies,
   cycleThrough,
+  dependencies,
   isTombstone,
+  ObjectiveStore,
+  checkLength,
   type BrokenObjective,
   type Objective,
   type Stamp,
   type Task,
 } from "./objectives";
 import { IssueStore, locate, type IssueModule, type ModuleEntry } from "./issues";
-import { IssueBoard, issueLine, issuesOf, type GroupPatch } from "./issue-board";
+import { IssueBoard, issueLine, issuesOf } from "./issue-board";
 import {
   selectablePresetNames,
   leadToolset,
   standaloneToolset,
   workerToolset,
   type FinishPatch,
-  type ItemPatch,
-  type ObjectivePatch,
   type PanelApi,
-  type HistorySearch,
+  type ItemPatch,
+  type ObjectiveFilter,
+  type ObjectivePatch,
   type StartSessionArgs,
 } from "./tools";
 import { type PanelToolset } from "../session/panel-tools";
 
-// Entries per message in read_session.
-const ENTRIES_SHOWN = 60;
-// Open issues read_objective lists, and current_task.
-const ISSUES_SHOWN = 30;
-const TASK_ISSUES_SHOWN = 10;
 // Commits whose distance from HEAD one read counts; past them a text shows
 // its commit only.
 const AGES_COUNTED = 40;
+const ISSUES_SHOWN = 30;
+const TASK_ISSUES_SHOWN = 10;
 
 // Model for seeded demo sessions, not a runtime fallback.
 export const LEAD_MODEL = "gpt-6.2-sol[1m]";
@@ -159,7 +157,8 @@ export type ProjectInfo = Project & { objectives: Array<Objective | BrokenObject
 // projects' leads. Every message between sessions goes through the normal
 // send path, shown with its sender (Message.from).
 export class ProjectManager {
-  private store: ProjectStore;
+  private readonly store: ProjectStore;
+  private readonly api: PanelApi;
   private readonly commitLock = new ProjectCommitLock();
   private readonly deferredInboxes = new Set<string>();
   private draining = 0;
@@ -227,6 +226,7 @@ export class ProjectManager {
     private host: ProjectHost,
   ) {
     this.store = new ProjectStore(baseDir);
+    this.api = this.panelApi();
   }
 
   get(id: string): Project | undefined {
@@ -245,14 +245,14 @@ export class ProjectManager {
     for (const t of this.timers.keys()) clearTimeout(t);
     this.timers.clear();
     this.settling.clear();
-    for (const b of this.boards.values()) b.close();
-    this.boards.clear();
-    for (const s of this.issueStores.values()) s.close();
-    this.issueStores.clear();
+    for (const stores of [this.boards, this.issueStores]) {
+      for (const store of stores.values()) store.close();
+      stores.clear();
+    }
   }
 
   list(): ProjectInfo[] {
-    return this.store.list().map((p) => ({ ...p, objectives: this.board(p.id).list() }));
+    return this.store.list().map((p) => this.projectInfo(p));
   }
 
   // Each project's issues, for a client that connects; those with none are
@@ -271,42 +271,47 @@ export class ProjectManager {
     return out;
   }
 
-  // The model leads, and workers started without one, run on: the
-  // configured one where a lead may run on it, its effort where it has it.
-  private panelModels(): string[] {
-    return (this.host.modelOptions?.() ?? MODEL_OPTIONS).map((model) => model.id);
+  private modelCatalog() {
+    const options = this.host.modelOptions?.();
+    const models = (options ?? MODEL_OPTIONS).map((model) => model.id);
+    const config = this.host.projectDefaults?.();
+    return { options, models, config, defaultModel: selectDefaultModel(models, config?.model) };
   }
 
-  private defaultModel(models: string[]): { model?: string; effort?: string } {
-    const { model: configured, effort } = this.host.projectDefaults?.() ?? {};
-    const model = selectDefaultModel(models, configured);
-    return {
-      model,
-      ...(model &&
-        model === configured &&
-        effort &&
-        effortLevelsForModel(model, this.host.modelOptions?.())?.includes(effort) !== false && {
-          effort,
-        }),
-    };
-  }
-
-  private missingDefaultModel(): ModelSelectionError {
-    const issue = this.host.modelDiscoveryIssue?.();
-    return issue ? new ModelSelectionError(issue) : noModelsAvailable();
+  // Lead and worker launch share catalog validation, but a worker can take
+  // its explicit model from a named preset (and gets that error source).
+  private resolveModel(requestModel?: string, presetModel?: string) {
+    const { options, models, config, defaultModel } = this.modelCatalog();
+    const explicit = requestModel ?? presetModel;
+    if (explicit !== undefined && !models.includes(explicit)) {
+      throw invalidExplicitModel(
+        requestModel !== undefined ? "request.model" : "agent_presets.model",
+      );
+    }
+    const model = explicit ?? defaultModel;
+    if (model === undefined) {
+      const issue = this.host.modelDiscoveryIssue?.();
+      throw issue ? new ModelSelectionError(issue) : noModelsAvailable();
+    }
+    const levels = effortLevelsForModel(model, options);
+    const configuredEffort = config?.effort;
+    const defaultEffort =
+      model &&
+      model === config?.model &&
+      configuredEffort &&
+      levels?.includes(configuredEffort) !== false
+        ? configuredEffort
+        : undefined;
+    return { model, levels, defaultEffort };
   }
 
   private agentPresets(): AgentPreset[] {
     return this.host.agentPresets?.() ?? AGENT_PRESETS;
   }
 
-  create(name: string, root: string | null, model?: string, cwd?: string): Project {
-    const models = this.panelModels();
-    const defaults = this.defaultModel(models);
-    if (model !== undefined && !models.includes(model)) throw invalidExplicitModel("request.model");
-    model ??= defaults.model;
-    if (model === undefined) throw this.missingDefaultModel();
-    const taken = root !== null && this.store.list().find((p) => sameRoot(p.root, root));
+  create(name: string, root: string | null, requestModel?: string, cwd?: string): Project {
+    const { model, defaultEffort } = this.resolveModel(requestModel);
+    const taken = root !== null && this.findByRoot(root);
     if (taken) throw new Error(`${root} is already the project "${taken.name}"`);
     const project = this.store.create(name, root);
     let lead: Workspace | undefined;
@@ -320,22 +325,25 @@ export class ProjectManager {
       this.issues(project.id);
       const preset = this.agentPresets()[0];
       const identity = this.host.projectDefaults?.();
-      const effort = model === defaults.model ? defaults.effort : undefined;
       this.host.addAgent(
         lead,
         identity?.lead_name ?? "Lead",
         model,
         identity?.lead_avatar ?? preset.avatar,
         identity?.lead_color ?? preset.color,
-        effort,
+        defaultEffort,
       );
     } catch (e) {
       if (lead) this.host.removeWorkspace(lead.id);
-      this.store.remove(project.id);
+      this.removeProject(project.id);
       throw e;
     }
     this.changed(project.id);
     return project;
+  }
+
+  private findByRoot(root: string): Project | undefined {
+    return this.store.list().find((p) => sameRoot(p.root, root));
   }
 
   // Every folder is part of a project, the one of its repository (a git
@@ -344,7 +352,7 @@ export class ProjectManager {
   // folder. The lead runs nothing until it is written to.
   ensureFor(cwd: string, name?: string): Project {
     const root = repositoryRoot(cwd);
-    const existing = this.store.list().find((p) => sameRoot(p.root, root));
+    const existing = this.findByRoot(root);
     if (existing?.status === "sealed") throw new Error("Project is sealed");
     const project = existing ?? this.create(name?.trim() || path.basename(root) || root, root);
     // Work there again brings an archived project back.
@@ -370,10 +378,12 @@ export class ProjectManager {
       if (w.projectLink) continue;
       let root = roots.get(w.cwd);
       if (root === undefined) roots.set(w.cwd, (root = repositoryRoot(w.cwd)));
-      appendToList(byRoot, root, w);
+      const list = byRoot.get(root) ?? [];
+      list.push(w);
+      byRoot.set(root, list);
     }
     for (const [root, list] of byRoot) {
-      const existing = this.store.list().find((p) => sameRoot(p.root, root));
+      const existing = this.findByRoot(root);
       if (existing?.status === "sealed") continue;
       let project = existing;
       if (!project) {
@@ -466,12 +476,16 @@ export class ProjectManager {
       this.host.saveWorkspaceNow(w);
       this.host.workspaceChanged(w);
     }
-    this.boards.get(id)?.close();
-    this.boards.delete(id);
-    this.issueStores.get(id)?.close();
-    this.issueStores.delete(id);
-    this.store.remove(id);
+    this.removeProject(id);
     this.host.broadcast({ type: "project_deleted", projectId: id });
+  }
+
+  private removeProject(id: string): void {
+    for (const stores of [this.boards, this.issueStores]) {
+      stores.get(id)?.close();
+      stores.delete(id);
+    }
+    this.store.remove(id);
   }
 
   // A worker session is being deleted: the objectives stop pointing at it,
@@ -482,26 +496,446 @@ export class ProjectManager {
     await this.commitLock
       .run(id, () => {
         const project = this.store.get(id);
-        if (!project || project.status !== "active" || !this.leadOnline(project)) return;
-        this.rewrite(
-          id,
-          (o) => namesSession(o, workspace.id),
-          (o) => ({
-            ...o,
-            sessions: o.sessions.filter((s) => s !== workspace.id),
-            tasks: o.tasks.map((t) =>
-              t.session === workspace.id
-                ? {
-                    ...t,
-                    session: undefined,
-                    state: t.state === "doing" ? ("todo" as const) : t.state,
-                  }
-                : t,
-            ),
-          }),
-        );
+        if (project?.status === "active" && this.leadOnline(project))
+          this.forgetSession(id, workspace.id);
       })
       .catch((error) => console.error("[projects] forget", error));
+  }
+
+  // The project's objectives and issues are watched so hand edits reach clients.
+  private board(id: string): ObjectiveStore {
+    return this.watchedStore(id, this.boards, ObjectiveStore, this.store.objectivesDir(id), () =>
+      this.changed(id),
+    );
+  }
+
+  private issues(id: string): IssueStore {
+    return this.watchedStore(id, this.issueStores, IssueStore, this.store.issuesDir(id), () =>
+      this.issuesChanged(id),
+    );
+  }
+
+  private watchedStore<T extends { watch(onChange: () => void): void }>(
+    id: string,
+    stores: Map<string, T>,
+    Store: new (dir: string) => T,
+    dir: string,
+    changed: () => void,
+  ): T {
+    if (stores.has(id)) return stores.get(id)!;
+    if (this.closed) throw new Error("The server is shutting down");
+    // A tool that awaited while its project was deleted must not bring
+    // the project's folder back.
+    this.store.require(id);
+    const store = new Store(dir);
+    store.watch(changed);
+    stores.set(id, store);
+    return store;
+  }
+
+  private issueBoard(id: string): IssueBoard {
+    this.store.require(id);
+    return new IssueBoard(this.issues(id), () => this.readableObjectives(id));
+  }
+
+  private readableObjectives(id: string): Objective[] {
+    return this.board(id).list().filter(isObjective);
+  }
+
+  private requireObjective(projectId: string, id: string): Objective {
+    checkId(id);
+    const o = this.board(projectId).get(id);
+    if (!o) throw new Error(`No objective ${id}`);
+    return o;
+  }
+
+  // The archive is read and deleted, never written.
+  private saveObjective(projectId: string, o: Objective): void {
+    if (o.archived) throw new Error(`${o.id} is in the archive: read-only`);
+    this.board(projectId).write({ ...o, updatedAt: Math.max(Date.now(), o.updatedAt + 1) });
+    this.changed(projectId);
+  }
+
+  private listObjectives(projectId: string, filter: ObjectiveFilter): string {
+    const all = this.board(projectId).list();
+    const objectives = all.filter(isObjective);
+    const deps = dependencies(objectives);
+    const inView = objectives.filter((o) => !!o.archived === !!filter.archived);
+    const shown = inView.filter(
+      ({ area, status }) =>
+        (!filter.area || area === filter.area) && (!filter.status || status === filter.status),
+    );
+    const issues = this.issueBoard(projectId).linked();
+    const out: string[] = [];
+    let area = "";
+    for (const o of shown) {
+      if (o.area !== area) out.push(`${out.length ? "\n" : ""}## ${o.area}`);
+      area = o.area;
+      const live = o.tasks.filter((t) => t.state !== "dropped");
+      const done = live.filter((t) => t.state === "done").length;
+      const open = o.decisions.filter((d) => !d.outcome).length;
+      const { blockedBy, dropped } = deps.get(o.id)!;
+      const bugs = issues.get(o.id)?.open.length ?? 0;
+      out.push(
+        `- ${o.id} [${o.status}, ${o.priority}] ${o.title} — tasks ${done}/${live.length}` +
+          (open ? `, ${open} open decision${open === 1 ? "" : "s"}` : "") +
+          (bugs ? `, ${bugs} open issue${bugs === 1 ? "" : "s"}` : "") +
+          (blockedBy.length ? `; blocked by ${blockedBy.join(", ")}` : "") +
+          (dropped.length ? `; prerequisite dropped: ${dropped.join(", ")}` : ""),
+      );
+    }
+    for (const b of all) if ("error" in b) out.push(`- ${b.id} UNREADABLE: ${b.error}`);
+    if (shown.length === 0) {
+      // Say what there is, so an empty filter is not taken for an empty board.
+      const counts = OBJECTIVE_STATUSES.map(
+        (st) => [st, inView.filter((o) => o.status === st).length] as const,
+      )
+        .filter(([, n]) => n)
+        .map(([st, n]) => `${n} ${st}`);
+      const archived = objectives.filter((o) => o.archived).length;
+      if (!filter.archived && archived) counts.push(`${archived} archived`);
+      out.unshift(
+        `No ${filter.status ?? ""} objectives here${counts.length ? ` (${counts.join(", ")})` : ""}.`.replace(
+          "  ",
+          " ",
+        ),
+      );
+    }
+    return out.join("\n");
+  }
+
+  private async readObjective(projectId: string, id: string): Promise<string> {
+    const age = await this.ages(projectId, [this.requireObjective(projectId, id).contextCommit]);
+    return this.describeObjective(projectId, this.requireObjective(projectId, id), age, false);
+  }
+
+  // One objective in full, read in one go; `forTask` (a worker's
+  // current_task) leaves out what is not its work: who needs it, its
+  // sessions, more than a few issues.
+  private describeObjective(
+    projectId: string,
+    o: Objective,
+    age: (at?: number, commit?: string) => string,
+    forTask: boolean,
+  ): string {
+    const out = [`${o.id} — ${o.title}`];
+    const archived = o.archived ? " (archived)" : "";
+    if (isTombstone(o)) return `${out[0]}\nstatus: dropped${archived} — ${o.reason ?? ""}`;
+    const objectives = this.readableObjectives(projectId);
+    const byId = new Map(objectives.map((x) => [x.id, x]));
+    const info = dependencies(objectives).get(o.id)!;
+    const ref = (id: string) => {
+      const target = byId.get(id);
+      if (!target) return `${id} (missing)`;
+      return `${id} (${target.status}${info.blockedBy.includes(id) ? ", blocking" : ""}${target.archived ? ", archived" : ""})`;
+    };
+    const live = o.sessions.flatMap((sid) => {
+      const w = this.host.workspace(sid);
+      return w && !w.isArchived ? [`${sid} "${w.name}" (${sessionState(w)})`] : [];
+    });
+    if (live.length < o.sessions.length)
+      live.push(`${o.sessions.length - live.length} archived or deleted`);
+    out.push(
+      `status: ${o.status}${archived}, priority: ${o.priority}${o.reason ? ` — ${o.reason}` : ""}`,
+    );
+    if (o.goal) out.push(`goal: ${o.goal}`);
+    out.push(`depends on: ${o.dependsOn.map(ref).join(", ") || "nothing"}`);
+    if (!forTask) {
+      out.push(
+        `needed by: ${info.unblocks.join(", ") || "nothing"}`,
+        `sessions: ${live.join(", ") || "none"}`,
+      );
+    }
+    out.push(`updated: ${new Date(o.updatedAt).toISOString()}`);
+    if (o.context) {
+      const written = age(o.contextWritten, o.contextCommit);
+      out.push("", `context (${written ? `written ${written}` : "undated"}):`, o.context);
+    }
+    appendObjectiveSection(out, "tasks", o.tasks, (t) => taskLine(t, true));
+    appendObjectiveSection(out, "decisions", o.decisions, (d) =>
+      d.outcome
+        ? `- ${d.id} settled: ${d.question} → ${d.outcome}`
+        : `- ${d.id} open: ${d.question}`,
+    );
+    const issues = this.issueBoard(projectId).linked().get(o.id);
+    if (issues) {
+      const shown = forTask ? TASK_ISSUES_SHOWN : ISSUES_SHOWN;
+      out.push("", "issues:");
+      for (const { issue } of issues.open.slice(0, shown)) out.push(issueLine(issue, false));
+      const more = issues.open.length - shown;
+      if (more > 0) out.push(`(${more} more: list_issues with objective ${o.id})`);
+      if (issues.accepted) out.push(`(${issues.accepted} accepted: list_issues with states)`);
+    }
+    if (o.notes) out.push("", "links:", o.notes);
+    return out.join("\n");
+  }
+
+  // A worker's new objective names its session, as start_session's would.
+  // Done is not a status to write: a done objective is deleted. Dropped
+  // shrinks it to its title and the reason.
+  private async writeObjective(
+    projectId: string,
+    patch: ObjectivePatch,
+    sessionId?: string,
+  ): Promise<string> {
+    checkId(patch.id);
+    if (patch.status === "done") {
+      throw new Error(
+        sessionId
+          ? "An objective whose work is done is deleted, by the lead: report your part with finish_task"
+          : "An objective whose work is done is deleted, not marked done: delete_objective; the history keeps it",
+      );
+    }
+    // Text sent back as it is is not new: neither refused nor dated anew.
+    const before = this.board(projectId).get(patch.id);
+    const changedContext = patch.context !== before?.context;
+    if (changedContext) checkLength("The context", patch.context, LIMITS.context);
+    if (patch.notes !== before?.notes) {
+      checkLength("notes", patch.notes, LIMITS.notes, "links to design docs, not their content");
+    }
+    const stamp =
+      patch.context && changedContext ? await this.stamp(projectId, sessionId) : undefined;
+    const current = this.board(projectId).get(patch.id);
+    if (current?.archived) throw new Error(`${patch.id} is in the archive: read-only`);
+    if (!current && (!patch.title || (!patch.goal && patch.status !== "dropped"))) {
+      throw new Error(`${patch.id} does not exist yet: give it a title and a goal`);
+    }
+    if (patch.title === "" || patch.goal === "") throw new Error("title and goal cannot be empty");
+    let next = { ...(current ?? newObjective(patch.id, sessionId)), ...definedFields(patch) };
+    if (stamp && next.context !== current?.context) {
+      next.contextWritten = stamp.at;
+      next.contextCommit = stamp.commit;
+    }
+    // A reason explains the status or priority it was given with; a
+    // dropped one's, the drop.
+    const moved =
+      current &&
+      ((patch.status && patch.status !== current.status) ||
+        (patch.priority && patch.priority !== current.priority && next.status !== "dropped"));
+    if (moved && patch.reason === undefined) delete next.reason;
+    for (const key of ["reason", "context", "notes"] as const)
+      if (next[key] === "") delete next[key];
+    if (!next.context) {
+      delete next.contextWritten;
+      delete next.contextCommit;
+    }
+    if (next.status === "dropped") {
+      if (!next.reason) throw new Error(`Say why ${next.id} is dropped (reason)`);
+      const { id, area, title, reason, updatedAt } = next;
+      next = { ...newObjective(id), area, title, status: "dropped", reason, updatedAt };
+    } else if (!next.goal) {
+      throw new Error(`${next.id} was dropped and kept only its title: give it a goal`);
+    }
+    next.dependsOn = [...new Set(next.dependsOn)].filter((d) => d !== next.id);
+    for (const d of next.dependsOn) checkId(d);
+    const others = this.readableObjectives(projectId).filter((o) => o.id !== next.id);
+    const cycle = cycleThrough([...others, next], next.id);
+    if (cycle) throw new Error(`That makes a dependency cycle: ${cycle.join(" → ")}`);
+    this.saveObjective(projectId, next);
+    const missing = next.dependsOn.filter((d) => !others.some((o) => o.id === d));
+    const deps =
+      patch.dependsOn === undefined
+        ? ""
+        : ` Depends on: ${next.dependsOn.join(", ") || "nothing"}.`;
+    const warn = missing.length ? ` Not objectives (yet): ${missing.join(", ")}.` : "";
+    const kept = next.status === "dropped" ? " Kept as its title and the reason." : "";
+    return `${current ? "Updated" : "Created"} ${next.id} [${next.status}, ${next.priority}].${kept}${deps}${warn}`;
+  }
+
+  // A worker that takes up a task nobody carries out is its session.
+  private updateItem(
+    projectId: string,
+    oid: string,
+    itemId: string,
+    patch: ItemPatch,
+    sessionId?: string,
+  ): string {
+    const o = this.requireObjective(projectId, oid);
+    // Clearing out what a dropped one still holds is fine; adding to it not.
+    if (o.status === "dropped" && !patch.remove) {
+      throw new Error(`${o.id} is dropped: make it active first`);
+    }
+    const task = o.tasks.find((t) => t.id === itemId);
+    const decision = task ? undefined : o.decisions.find((d) => d.id === itemId);
+    if (!(task || decision)) throw new Error(`No item ${itemId} in ${o.id}`);
+    if (patch.remove) {
+      this.saveObjective(projectId, {
+        ...o,
+        tasks: o.tasks.filter((t) => t.id !== itemId),
+        decisions: o.decisions.filter((d) => d.id !== itemId),
+      });
+      return `Removed ${o.id} ${itemId}.`;
+    }
+    const next = { ...o };
+    if (task) {
+      if (patch.outcome !== undefined)
+        throw new Error(`${itemId} is a task; outcome is for decisions`);
+      if (patch.text !== task.text) checkTask(patch.text);
+      const updated = {
+        ...task,
+        ...(patch.text && { text: patch.text }),
+        ...(patch.state && { state: patch.state }),
+        ...(sessionId && patch.state === "doing" && !task.session && { session: sessionId }),
+      };
+      next.tasks = o.tasks.map((t) => (t === task ? updated : t));
+    } else if (decision) {
+      if (patch.state) throw new Error(`${itemId} is a decision; settle it with an outcome`);
+      if (patch.text !== decision.question) {
+        checkLength("The question", patch.text, LIMITS.decision, "the question alone");
+      }
+      if (patch.outcome !== decision.outcome) {
+        checkLength(
+          "The outcome",
+          patch.outcome,
+          LIMITS.decision,
+          "what was decided, not the discussion",
+        );
+      }
+      const updated = { ...decision, ...(patch.text && { question: patch.text }) };
+      if (patch.outcome === "") delete updated.outcome;
+      else if (patch.outcome !== undefined) updated.outcome = patch.outcome;
+      next.decisions = o.decisions.map((x) => (x === decision ? updated : x));
+    }
+    this.saveObjective(projectId, next);
+    const updated = `Updated ${o.id} ${itemId}.`;
+    if (!task || patch.state !== "done") return updated;
+    const todo = next.tasks.filter((t) => t.state === "todo").map((t) => t.id);
+    return todo.length ? `${updated} Remaining todo: ${todo.join(", ")}.` : updated;
+  }
+
+  // What a worker session is on, for when its own context no longer holds
+  // it: the task as the lead gave it, the lead's later messages, and its
+  // objectives on the board as they are now (an isolated worker's own tasks
+  // in them only).
+  private async currentTask(workspaceId: string, objectiveId?: string): Promise<string> {
+    const w = this.host.workspace(workspaceId);
+    const projectId = w?.projectLink?.projectId;
+    if (!w || !projectId) throw new Error("This session belongs to no project");
+    if (objectiveId) {
+      if (w.projectLink?.isolated) throw new Error("An isolated session reads only its own task");
+      return this.readObjective(projectId, objectiveId);
+    }
+    if (!this.host.loadWorkspace(w)) throw new Error(`"${w.name}" cannot be loaded`);
+    // Keep only delivered lead messages; queued/undelivered ones were not
+    // received by this turn and may still drive a later turn.
+    const fromLead = w.getMessages().filter((m) => m.from?.role === "lead" && m.status === "done");
+    const when = (t: number) => new Date(t).toISOString();
+    const cap = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)} …(cut)` : s);
+    const out = [`You are session ${w.id} "${w.name}" in ${w.cwd}.`, ""];
+    const [task, ...later] = fromLead;
+    out.push(
+      task
+        ? `The task, as the lead gave it (${when(task.timestamp)}):\n\n${cap(task.content, 6000)}`
+        : "(no task from the lead in this session)",
+    );
+    for (const m of later.slice(-5)) {
+      out.push("", `Later from the lead (${when(m.timestamp)}):\n\n${cap(m.content, 2000)}`);
+    }
+    const mine = this.objectivesOf(projectId, w.id);
+    const age = w.projectLink?.isolated
+      ? undefined
+      : await this.ages(
+          projectId,
+          mine.map((o) => o.contextCommit),
+        );
+    for (const o of mine) {
+      const text = age
+        ? this.describeObjective(projectId, this.requireObjective(projectId, o.id), age, true)
+        : ownTasks(o, w.id);
+      out.push("", "---", "", text);
+    }
+    if (mine.length === 0) out.push("", "(no objective on the board names this session)");
+    return out.join("\n");
+  }
+
+  // The objective a worker's finished context goes to: the one named, or
+  // the one it works on.
+  private contextTarget(projectId: string, sessionId: string, named?: string): Objective {
+    let id = named;
+    if (!id) {
+      const mine = this.objectivesOf(projectId, sessionId).filter((o) => !o.archived);
+      if (mine.length !== 1) {
+        throw new Error(
+          mine.length
+            ? `you work on ${mine.map((o) => o.id).join(", ")}; objective_id says which`
+            : "no objective on the board names this session",
+        );
+      }
+      id = mine[0].id;
+    }
+    const o = this.requireObjective(projectId, id);
+    if (o.archived || o.status === "dropped") {
+      throw new Error(`${o.id} is ${o.archived ? "in the archive" : "dropped"}`);
+    }
+    return o;
+  }
+
+  // The objectives a worker session works on.
+  private objectivesOf(projectId: string, sessionId: string): Objective[] {
+    return this.readableObjectives(projectId).filter((o) => namesSession(o, sessionId));
+  }
+
+  private addItems(projectId: string, oid: string, tasks: string[], decisions: string[]): string {
+    for (const t of tasks) checkTask(t);
+    for (const d of decisions) checkLength("A question", d, LIMITS.decision, "the question alone");
+    const o = this.requireObjective(projectId, oid);
+    if (o.status === "dropped") throw new Error(`${o.id} is dropped: make it active first`);
+    const next = (prefix: string, items: Array<{ id: string }>) => {
+      const n = Math.max(0, ...items.map(({ id }) => Number(id.slice(1)) || 0));
+      return (i: number) => `${prefix}${n + i + 1}`;
+    };
+    const taskId = next("t", o.tasks);
+    const decisionId = next("d", o.decisions);
+    const addedTasks = tasks.map((text, i) => ({ id: taskId(i), text, state: "todo" as const }));
+    const addedDecisions = decisions.map((question, i) => ({ id: decisionId(i), question }));
+    this.saveObjective(projectId, {
+      ...o,
+      tasks: [...o.tasks, ...addedTasks],
+      decisions: [...o.decisions, ...addedDecisions],
+    });
+    const ids = [...addedTasks, ...addedDecisions].map((x) => x.id);
+    return ids.length ? `Added ${ids.join(", ")} to ${o.id}.` : "Nothing to add.";
+  }
+
+  // What depended on it no longer does: done or a mistake, it is not
+  // waited for.
+  // What it said goes back in the result, so the call keeps it findable in
+  // the history.
+  private deleteObjective(projectId: string, id: string): string {
+    const o = this.requireObjective(projectId, id);
+    const said = this.describeObjective(projectId, o, () => "", false);
+    this.board(projectId).remove(o.id);
+    const dependents = this.rewrite(
+      projectId,
+      (x) => x.dependsOn.includes(o.id),
+      (x) => ({ ...x, dependsOn: x.dependsOn.filter((d) => d !== o.id) }),
+    );
+    this.changed(projectId);
+    let links = 0;
+    try {
+      links = this.changingIssues(projectId, (board) => board.unlink(o.id));
+    } catch (e) {
+      console.error(`[projects] issues still link ${o.id}`, e);
+    }
+    const deps = dependents.length
+      ? ` Taken out of the depends_on of ${dependents.join(", ")}.`
+      : "";
+    const issues = links ? ` Taken out of ${links} issue link${links === 1 ? "" : "s"}.` : "";
+    return `Deleted ${o.id}.${deps}${issues}\n\n${said}`;
+  }
+
+  private forgetSession(projectId: string, sessionId: string): void {
+    const update = (o: Objective): Objective => ({
+      ...o,
+      sessions: o.sessions.filter((s) => s !== sessionId),
+      tasks: o.tasks.map((t) =>
+        t.session === sessionId
+          ? { ...t, session: undefined, state: t.state === "doing" ? "todo" : t.state }
+          : t,
+      ),
+    });
+    const written = this.rewrite(projectId, (o) => namesSession(o, sessionId), update);
+    if (written.length) this.changed(projectId);
   }
 
   // Applies `change` to every objective on the board `match` picks, each
@@ -514,7 +948,7 @@ export class ProjectManager {
   ): string[] {
     const board = this.board(projectId);
     const written: string[] = [];
-    for (const listed of this.objectives(projectId)) {
+    for (const listed of board.list().filter(isObjective)) {
       if (listed.archived || !match(listed)) continue;
       try {
         const fresh = board.get(listed.id);
@@ -525,50 +959,33 @@ export class ProjectManager {
         console.error(`[projects] ${listed.id}: not updated`, e);
       }
     }
-    if (written.length) this.changed(projectId);
     return written;
   }
 
-  // The project's objectives, watched so hand edits reach the board too.
-  private board(id: string): ObjectiveStore {
-    return this.watchedStore(id, this.boards, () => {
-      const board = new ObjectiveStore(this.store.objectivesDir(id));
-      board.watch(() => this.changed(id));
-      return board;
-    });
-  }
-
-  // The project's issues, watched like its objectives; they go to the
-  // clients in messages of their own.
-  private issues(id: string): IssueStore {
-    return this.watchedStore(id, this.issueStores, () => {
-      const issues = new IssueStore(this.store.issuesDir(id));
-      issues.watch(() => this.issuesChanged(id));
-      return issues;
-    });
-  }
-
-  private watchedStore<T>(id: string, stores: Map<string, T>, create: () => T): T {
-    const cached = stores.get(id);
-    if (cached !== undefined) return cached;
-    if (this.closed) throw new Error("The server is shutting down");
-    // A tool that awaited while its project was deleted must not bring
-    // the project's folder back.
-    this.require(id);
-    const store = create();
-    stores.set(id, store);
-    return store;
-  }
-
-  private issueBoard(id: string): IssueBoard {
-    this.require(id);
-    return new IssueBoard(this.issues(id), () => this.objectives(id));
+  private sessionWork(projectId: string): Map<string, string[]> {
+    const bySession = new Map<string, string[]>();
+    for (const o of this.readableObjectives(projectId)) {
+      if (o.archived || isTombstone(o)) continue;
+      const tasksBySession = new Map<string, string[]>(o.sessions.map((sid) => [sid, []]));
+      for (const { id, state, session } of o.tasks) {
+        if (!session) continue;
+        const tasks = tasksBySession.get(session) ?? [];
+        tasks.push(`${id} [${state}]`);
+        tasksBySession.set(session, tasks);
+      }
+      for (const [sid, tasks] of tasksBySession) {
+        const work = bySession.get(sid) ?? [];
+        work.push(tasks.length ? `${o.id} (${tasks.join(", ")})` : o.id);
+        bySession.set(sid, work);
+      }
+    }
+    return bySession;
   }
 
   // When a text is written, and the commit of its writer's folder: a
   // worker's, or the repository for the lead.
   private async stamp(projectId: string, sessionId?: string): Promise<Stamp> {
-    const root = this.require(projectId).root;
+    const root = this.store.require(projectId).root;
     const commit =
       root && (await gitHead((sessionId && this.host.workspace(sessionId)?.cwd) || root));
     return { at: Date.now(), ...(commit && { commit }) };
@@ -581,7 +998,7 @@ export class ProjectManager {
     projectId: string,
     commits: Array<string | undefined>,
   ): Promise<(at?: number, commit?: string) => string> {
-    const root = this.require(projectId).root;
+    const root = this.store.require(projectId).root;
     const since = new Map<string, number | undefined>();
     const wanted = [...new Set(commits.filter((c): c is string => !!c))].slice(0, AGES_COUNTED);
     if (root)
@@ -593,10 +1010,12 @@ export class ProjectManager {
       const days = today - day(at);
       const ago = days <= 0 ? "today" : days === 1 ? "1 day ago" : `${days} days ago`;
       const when = `${ago} (${new Date(at).toISOString().slice(0, 10)}, UTC)`;
-      if (!commit) return when;
-      const n = since.get(commit);
-      if (n === undefined) return `${when} at ${commit}`;
-      return `${when} at ${commit}, ${n} commit${n === 1 ? "" : "s"} since`;
+      const n = commit ? since.get(commit) : undefined;
+      return (
+        when +
+        (commit ? ` at ${commit}` : "") +
+        (n === undefined ? "" : `, ${n} commit${n === 1 ? "" : "s"} since`)
+      );
     };
   }
 
@@ -611,35 +1030,12 @@ export class ProjectManager {
   }
 
   private issuesChanged(id: string): void {
-    if (!this.store.get(id)) return;
-    this.host.broadcast({ type: "project_issues", projectId: id, modules: this.issues(id).list() });
-  }
-
-  private objectives(id: string): Objective[] {
-    return this.board(id)
-      .list()
-      .filter((o): o is Objective => !("error" in o));
-  }
-
-  private objective(projectId: string, id: string): Objective {
-    checkId(id);
-    const o = this.board(projectId).get(id);
-    if (!o) throw new Error(`No objective ${id}`);
-    return o;
-  }
-
-  // The archive is read and deleted, never written.
-  private saveObjective(projectId: string, o: Objective): void {
-    if (o.archived) throw new Error(`${o.id} is in the archive: read-only`);
-    this.board(projectId).write({ ...o, updatedAt: Math.max(Date.now(), o.updatedAt + 1) });
-    this.changed(projectId);
-  }
-
-  // What a lead may start workers on, its default first.
-  private workerModels(): string[] {
-    const models = this.panelModels();
-    const first = this.defaultModel(models).model;
-    return first ? [first, ...models.filter((m) => m !== first)] : models;
+    if (this.store.get(id))
+      this.host.broadcast({
+        type: "project_issues",
+        projectId: id,
+        modules: this.issues(id).list(),
+      });
   }
 
   toolsFor(workspace: Workspace): PanelToolset {
@@ -665,24 +1061,24 @@ export class ProjectManager {
     const project = link && this.store.get(link.projectId);
     const language = this.host.userLanguage?.();
     if (!link || !project) return standaloneToolset(language);
-    return link.role === "lead"
-      ? leadToolset(
-          this.api,
-          project,
-          this.store.notesDir(project.id),
-          this.workerModels(),
-          this.agentPresets(),
-          language,
-        )
-      : workerToolset(
-          this.api,
-          workspace.id,
-          project,
-          this.store.notesDir(project.id),
-          link.isolated === true,
-          link.unreported === true,
-          language,
-        );
+    const notes = this.store.notesDir(project.id);
+    if (link.role !== "lead") {
+      return workerToolset(
+        this.api,
+        workspace.id,
+        project,
+        notes,
+        link.isolated === true,
+        link.unreported === true,
+        language,
+      );
+    }
+    const { models, defaultModel } = this.modelCatalog();
+    // The default is listed first in the tool's instructions and schema.
+    const ordered = defaultModel
+      ? [defaultModel, ...models.filter((m) => m !== defaultModel)]
+      : models;
+    return leadToolset(this.api, project, notes, ordered, this.agentPresets(), language);
   }
 
   private refreshPanelTools(w: Workspace): void {
@@ -948,9 +1344,7 @@ export class ProjectManager {
   }
 
   private markAnswered(w: Workspace): void {
-    for (const { input } of w.lastDelivered()) {
-      if (input.from?.role === "lead" || input.from?.role === "panel") w.markAnswered(input.id);
-    }
+    for (const id of leadInputIds(w)) w.markAnswered(id);
     this.host.persistWorkspace(w);
   }
 
@@ -958,9 +1352,7 @@ export class ProjectManager {
   // start slot, follow-ups queued behind a turn or steered into it unread),
   // and the panel's word to carry on.
   private dropQueuedFromLead(w: Workspace, evenSteered = true): void {
-    const queued = w.messages.filter(
-      (m) => m.status === "queued" && (m.from?.role === "lead" || m.from?.role === "panel"),
-    );
+    const queued = w.messages.filter((m) => m.status === "queued" && isLeadInput(m));
     for (const m of queued) {
       if (w.cancelQueued(m.id, evenSteered)) {
         this.host.broadcast({
@@ -997,24 +1389,22 @@ export class ProjectManager {
     if (!project) return;
     this.host.broadcast({
       type: "project_updated",
-      project: { ...project, objectives: this.board(id).list() },
+      project: this.projectInfo(project),
     });
   }
 
-  private require(id: string): Project {
-    const project = this.store.get(id);
-    if (!project) throw new Error(`No project ${id}`);
-    return project;
+  private projectInfo(project: Project): ProjectInfo {
+    return { ...project, objectives: this.board(project.id).list() };
   }
 
   private requireActive(id: string): Project {
-    const project = this.require(id);
+    const project = this.store.require(id);
     if (project.status === "sealed") throw new Error(`Project "${project.name}" is sealed`);
     return project;
   }
 
   private leadOnline(project: Project): boolean {
-    return Boolean(this.leadOf(project.id)) && this.host.isLeadOnline?.(project) !== false;
+    return !!projectLead(this.host, project) && this.host.isLeadOnline?.(project) !== false;
   }
 
   private boardMutation<A extends unknown[], T>(
@@ -1025,13 +1415,13 @@ export class ProjectManager {
         const project = this.requireActive(id);
         if (!this.leadOnline(project))
           throw new Error("Project lead is offline; its board and notes are read-only");
-        return await mutate.call(this, id, ...args);
+        return await mutate(id, ...args);
       });
   }
 
   async sealProject(id: string, reason?: string): Promise<void> {
     await this.commitLock.run(id, async () => {
-      const project = this.require(id);
+      const project = this.store.require(id);
       if (project.status === "active")
         this.store.save({
           ...project,
@@ -1083,7 +1473,7 @@ export class ProjectManager {
   }
 
   private members(id: string): Workspace[] {
-    return [...this.host.workspaces()].filter((w) => w.projectLink?.projectId === id);
+    return projectMembers(this.host.workspaces(), id);
   }
 
   private workers(id: string): Workspace[] {
@@ -1091,15 +1481,17 @@ export class ProjectManager {
   }
 
   private leadOf(id: string): Workspace | undefined {
-    const leadId = this.store.get(id)?.leadWorkspaceId;
-    return leadId ? this.host.workspace(leadId) : undefined;
+    return projectLead(this.host, this.store.get(id));
   }
 
-  private session(projectId: string, sessionId: string): Workspace {
+  // A session the lead may send work to, stop or archive.
+  private managed(projectId: string, sessionId: string): Workspace {
+    this.requireActive(projectId);
     const w = this.host.workspace(sessionId);
     if (!w || w.projectLink?.projectId !== projectId || w.projectLink.role !== "worker") {
       throw new Error(`No session ${sessionId} in this project`);
     }
+    if (w.projectLink.unreported) throw new Error(unreportedError(w));
     return w;
   }
 
@@ -1109,36 +1501,6 @@ export class ProjectManager {
         "This session does not report to the lead: the user switched that off. Tell the user here instead.",
       );
     }
-  }
-
-  // A session the lead may send work to, stop or archive.
-  private managed(projectId: string, sessionId: string): Workspace {
-    this.requireActive(projectId);
-    const w = this.session(projectId, sessionId);
-    if (w.projectLink?.unreported) throw new Error(unreportedError(w));
-    return w;
-  }
-
-  private sessionWork(projectId: string): Map<string, string[]> {
-    const bySession = new Map<string, string[]>();
-    for (const o of this.objectives(projectId)) {
-      if (o.archived || isTombstone(o)) continue;
-      const tasksBySession = new Map<string, Task[]>();
-      for (const t of o.tasks) {
-        if (!t.session) continue;
-        appendToList(tasksBySession, t.session, t);
-      }
-      const ids = new Set([...o.sessions, ...tasksBySession.keys()]);
-      for (const sid of ids) {
-        const tasks = tasksBySession.get(sid);
-        appendToList(
-          bySession,
-          sid,
-          tasks?.length ? `${o.id} (${tasks.map((t) => `${t.id} [${t.state}]`).join(", ")})` : o.id,
-        );
-      }
-    }
-    return bySession;
   }
 
   // `text` is what the panel shows, `prompt` what the model reads. Throws
@@ -1157,79 +1519,15 @@ export class ProjectManager {
     return outcome;
   }
 
-  private fromLead(projectId: string, text: string): [MessageOrigin, string] {
-    const origin: MessageOrigin = {
-      workspaceId: this.leadOf(projectId)?.id ?? "",
-      name: "lead",
-      role: "lead",
-    };
-    return [origin, `[From the project lead]\n\n${text}`];
-  }
-
-  private async status(projectId: string): Promise<string> {
-    const project = this.require(projectId);
-    const out = [
-      `# ${project.name}`,
-      project.root ? `Repository: ${project.root}` : "No Git repository.",
-      `Notes: ${this.store.notesDir(projectId)}`,
-      "",
-      "## Worktrees",
-    ];
-    const sessions = this.workers(projectId);
-    for (const wt of project.root ? await gitWorktrees(project.root) : []) {
-      const git = await gitStatus(wt);
-      // Which live sessions work there: a worktree no one uses can be reused.
-      const users = this.members(projectId).filter((w) => !w.isArchived && sameRoot(w.cwd, wt));
-      const use = users.length
-        ? `in use by ${users
-            .map(
-              (w) =>
-                `${w.id} (${sessionState(w)}${w.projectLink?.unreported ? ", the user's own: not yours to reuse" : ""})`,
-            )
-            .join(", ")}`
-        : "free";
-      out.push(
-        git
-          ? `- ${wt} — ${git.branch ?? "detached"}, ${git.dirty} uncommitted, ahead ${git.ahead}, behind ${git.behind}; ${use}`
-          : `- ${wt}; ${use}`,
-      );
-    }
-    out.push("", "## Sessions");
-    if (sessions.length === 0) out.push("(none)");
-    const workBySession = this.sessionWork(projectId);
-    for (const w of sessions) {
-      const last = w.messagesLoaded
-        ? [...w.getMessages()].reverse().find((m) => m.kind === "agent")
-        : undefined;
-      const cut = last && (last.status === "error" || last.content.endsWith(INTERRUPTED));
-      const state = `${sessionState(w)}${cut ? ", its last turn did not finish" : ""}`;
-      const dialog = w.hasPendingDialogs ? "; pending dialog waiting for the user" : "";
-      const tasks = workBySession.get(w.id);
-      const linked = tasks?.length ? ` — tasks: ${tasks.join(", ")}` : "";
-      const excerpt = last ? ` — last reply: ${oneLine(last.content, 160)}` : "";
-      const own = w.projectLink?.unreported ? " (the user's own: does not report to you)" : "";
-      out.push(`- ${w.id} "${w.name}"${own} in ${w.cwd} — ${state}${dialog}${linked}${excerpt}`);
-    }
-    out.push("", "## Active objectives", this.listObjectives(projectId, { status: "active" }));
-    out.push("", "## Issues", this.issueBoard(projectId).summary());
-    out.push("", "## Size", await this.size(projectId));
-    return out.join("\n");
-  }
-
-  // How much the board and the notes hold: what every agent reading them
-  // reads.
-  private async size(projectId: string): Promise<string> {
-    const { board, archive } = this.board(projectId).sizes();
-    const issues = this.issues(projectId).size();
-    const notes = await folderSize(this.store.notesDir(projectId));
-    const kb = (n: number) => `${Math.ceil(n / 1024)} KB`;
-    const files = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
-    return [
-      `- objectives: ${files(board.files, "file")}, ${kb(board.bytes)}` +
-        (archive.files ? `; archive: ${files(archive.files, "file")}, ${kb(archive.bytes)}` : ""),
-      `- issues: ${files(issues.files, "module")}, ${kb(issues.bytes)}`,
-      `- notes: ${files(notes.files, "file")}, ${kb(notes.bytes)}`,
-    ].join("\n");
+  private deliverFromLead(projectId: string, target: Workspace, text: string) {
+    const delay = this.spaceStart(target);
+    const outcome = this.deliver(
+      target,
+      text,
+      { workspaceId: this.leadOf(projectId)?.id ?? "", name: "lead", role: "lead" },
+      `[From the project lead]\n\n${text}`,
+    );
+    return { delay, outcome };
   }
 
   private workerPreset(
@@ -1262,7 +1560,7 @@ export class ProjectManager {
 
   private startSession(projectId: string, a: StartSessionArgs): string {
     this.assertDispatchAllowed();
-    const project = this.require(projectId);
+    const project = this.store.require(projectId);
     const input =
       a.cwd === "~" || a.cwd.startsWith("~/") ? path.join(os.homedir(), a.cwd.slice(1)) : a.cwd;
     const cwd = resolveWorkspacePath(
@@ -1274,28 +1572,17 @@ export class ProjectManager {
       );
     }
     const presets = this.agentPresets();
-    let chosen: AgentPreset | undefined;
-    if (a.preset !== undefined) {
-      const matches = presets.filter((p) => p.name === a.preset);
-      const name = JSON.stringify(a.preset);
-      if (!matches.length) {
-        const names = selectablePresetNames(presets.map((p) => p.name));
-        throw new Error(`Unknown preset ${name}; one of: ${names || "(none)"}`);
-      }
-      if (matches.length > 1) {
-        throw new Error(`Ambiguous preset ${name}; ${matches.length} presets have this name`);
-      }
-      chosen = matches[0];
+    const matches = a.preset === undefined ? [] : presets.filter((p) => p.name === a.preset);
+    const [chosen] = matches;
+    if (a.preset !== undefined && !chosen) {
+      const names = selectablePresetNames(presets.map((p) => p.name));
+      throw new Error(`Unknown preset ${JSON.stringify(a.preset)}; one of: ${names || "(none)"}`);
     }
-    const models = this.panelModels();
-    const defaults = this.defaultModel(models);
-    const explicit = a.model ?? chosen?.model;
-    if (explicit !== undefined && !models.includes(explicit)) {
-      throw invalidExplicitModel(a.model !== undefined ? "request.model" : "agent_presets.model");
-    }
-    const model = explicit ?? defaults.model;
-    if (model === undefined) throw this.missingDefaultModel();
-    const levels = effortLevelsForModel(model, this.host.modelOptions?.());
+    if (matches.length > 1)
+      throw new Error(
+        `Ambiguous preset ${JSON.stringify(a.preset)}; ${matches.length} presets have this name`,
+      );
+    const { model, levels, defaultEffort } = this.resolveModel(a.model, chosen?.model);
     if (a.effort && levels && !levels.includes(a.effort)) {
       throw new Error(
         levels.length
@@ -1303,7 +1590,7 @@ export class ProjectManager {
           : `${model} takes no effort level`,
       );
     }
-    const objective = a.objectiveId ? this.objective(projectId, a.objectiveId) : undefined;
+    const objective = a.objectiveId ? this.requireObjective(projectId, a.objectiveId) : undefined;
     if (objective?.archived) throw new Error(`${objective.id} is in the archive: read-only`);
     if (objective?.status === "dropped") {
       throw new Error(`${objective.id} is dropped: make it active first`);
@@ -1313,12 +1600,16 @@ export class ProjectManager {
       throw new Error(`No task ${a.taskId} in ${objective!.id}`);
     }
 
-    const defaultEffort = model === defaults.model ? defaults.effort : undefined;
-    let effort = a.effort ?? defaultEffort;
-    if (chosen && a.effort === undefined) {
-      effort = a.model === undefined ? defaultEffort : undefined;
-      if (chosen.effort !== undefined) {
-        effort = levels?.includes(chosen.effort) ? chosen.effort : undefined;
+    // A named preset's effort prevails over the project default; a model
+    // override with a preset does not implicitly inherit the project's effort.
+    let effort: string | undefined;
+    if (a.effort != null) {
+      effort = a.effort;
+    } else {
+      if (chosen?.effort !== undefined) {
+        if (levels?.includes(chosen.effort)) effort = chosen.effort;
+      } else if (!chosen || a.model === undefined) {
+        effort = defaultEffort;
       }
     }
     const preset = chosen ?? this.workerPreset(projectId, presets, model, effort);
@@ -1344,8 +1635,7 @@ export class ProjectManager {
         ),
       });
     }
-    const delay = this.spaceStart(w);
-    this.deliver(w, a.task, ...this.fromLead(projectId, a.task));
+    const { delay } = this.deliverFromLead(projectId, w, a.task);
     const started = `Started session ${w.id} ("${a.title}") in ${cwd} on ${model}.`;
     return delay === 0
       ? started
@@ -1381,208 +1671,12 @@ export class ProjectManager {
     return delay;
   }
 
-  // Any session, by its id: one is only known from a search or a message.
-  private readable(sessionId: string): Workspace {
-    const w = this.host.workspace(sessionId);
-    if (!w) throw new Error(`No session ${sessionId}`);
-    return w;
-  }
-
-  // Archived sessions that belong to no project, in the project's folders
-  // (the repository, folders in it, its worktrees).
-  private async history(projectId: string): Promise<Workspace[]> {
-    const root = this.require(projectId).root;
-    if (!root) return [];
-    const roots = await gitWorktrees(root);
-    return [...this.host.workspaces()].filter((w) => {
-      if (!w.isArchived || w.projectLink) return false;
-      const cwd = canonicalPath(w.cwd);
-      return roots.some((r) => containsFolder(canonicalPath(r), cwd));
-    });
-  }
-
-  // The project a history tool reads: its own, another by name or id, or
-  // none for every session ("*").
-  private target(projectId: string, project?: string): Project | null {
-    if (project === undefined) return this.require(projectId);
-    if (project === "*") return null;
-    const all = this.store.list();
-    const byId = all.find((p) => p.id === project);
-    if (byId) return byId;
-    const named = all.filter((p) => p.name.toLowerCase() === project.toLowerCase());
-    if (named.length === 1) return named[0];
-    const list = all.map((p) => `${p.id} "${p.name}"`).join(", ");
-    throw new Error(
-      named.length
-        ? `"${project}" names ${named.length} projects; give the id: ${list}`
-        : `No project "${project}": ${list}`,
-    );
-  }
-
-  // What the history tools reach: a project's sessions, its lead's included,
-  // and the archived ones of no project in its folders; or every session.
-  private async scope(projectId: string, project?: string, session?: string) {
-    if (session) return [this.readable(session)];
-    const target = this.target(projectId, project);
-    const sessions = target
-      ? [...new Set([...this.members(target.id), ...(await this.history(target.id))])]
-      : [...this.host.workspaces()];
-    return sessions.sort((a, b) => b.lastActivityAt - a.lastActivityAt);
-  }
-
-  private async searchHistory(projectId: string, args: HistorySearch): Promise<string> {
-    const { project, session, folder, query, in: requestedKinds, ...search } = args;
-    const base = this.target(projectId, project) ?? this.require(projectId);
-    const within =
-      folder && path.resolve(base.root ?? this.leadOf(base.id)?.cwd ?? this.baseDir, folder);
-    const sessions = (await this.scope(projectId, project, session)).filter(
-      (w) => !within || containsFolder(within, w.cwd),
-    );
-    const names = new Map(sessions.map((w) => [w.id, w.name]));
-    const kinds: EntryKind[] =
-      requestedKinds ??
-      (search.call ? ["tool_output"] : search.tool ? ["tool_call", "tool_output"] : ["said"]);
-    const terms = queryTerms(query ?? "");
-    const result = await this.host.history.search({
-      ...search,
-      terms,
-      kinds,
-      sessions: sessions.map((w) => w.id),
-    });
-    const listed = terms.length === 0 && !search.regex;
-    const out = result.hits.map((h) => {
-      const call = h.call ? ` · output of #${h.call.entry}: ${oneLine(h.call.head, 100)}` : "";
-      const lines = [`- ${entryHeader(h, names.get(h.session))}${call}`];
-      let last = -1;
-      for (const l of h.lines) {
-        if (search.context && last >= 0 && l.n > last + 1) lines.push("  --");
-        lines.push(`  ${l.n}${l.match || listed ? ":" : "-"} ${l.text}`);
-        last = l.n;
-      }
-      if (h.moreLines)
-        lines.push(`  (+${h.moreLines} more ${listed ? "lines" : "matching lines"})`);
-      return lines.join("\n");
-    });
-    if (result.more) out.push(`(more: offset ${search.offset + search.limit})`);
-    if (out.length === 0) {
-      out.push(`(nothing matches in ${kinds.join(", ")})`);
-      const elsewhere = Object.entries(result.elsewhere ?? {});
-      if (elsewhere.length) {
-        out.push(
-          `(it does in ${elsewhere.map(([k, n]) => `${n} ${k}`).join(", ")} entries: ask with in)`,
-        );
-      }
-      if (result.tools) out.push(`(the tools used there: ${result.tools.join(", ") || "none"})`);
-    }
-    if (result.pending)
-      out.push(`(the index is catching up: ${result.pending} messages are not searchable yet)`);
-    return out.join("\n");
-  }
-
-  private async readEntry(
-    entry: number,
-    from: number,
-    count: number,
-    fromChar: number,
-  ): Promise<string> {
-    const e = await this.host.history.read(entry, from, count, fromChar);
-    if (!e) throw new Error(`No entry #${entry}`);
-    return formatEntryPage(e, this.readable(e.session).name, fromChar);
-  }
-
-  private async readSession(
-    sessionId: string,
-    count: number,
-    around?: string,
-    tools = false,
-    start = false,
-  ): Promise<string> {
-    const w = this.readable(sessionId);
-    if (!this.host.loadWorkspace(w)) throw new Error(`"${w.name}" cannot be loaded`);
-    const agents = new Map([...w.agents.values()].map((a) => [a.info.id, a.info.name]));
-    const messages = w.getMessages().filter((x) => x.kind !== "system");
-    const at = around ? messages.findIndex((m) => m.id === around) : -1;
-    if (around && at < 0) throw new Error(`No message ${around} in "${w.name}"`);
-    const shown =
-      at >= 0
-        ? messages.slice(Math.max(0, at - 5), at + 6)
-        : start
-          ? messages.slice(0, count)
-          : messages.slice(-count);
-    const out = [
-      `Session ${w.id} "${w.name}" in ${w.cwd} — ${w.isArchived ? "archived" : sessionState(w)} · ${messages.length} messages`,
-    ];
-    const entries = new Map<string, Array<EntryInfo & { head: string }>>();
-    for (const e of await this.host.history.entries(
-      w.id,
-      shown.map((m) => m.id),
-    )) {
-      appendToList(entries, e.message, e);
-    }
-    for (const m of shown) {
-      const who = m.from
-        ? originLabel(m.from)
-        : m.kind === "user"
-          ? "user"
-          : (agents.get(m.agentId ?? "") ?? "agent");
-      const calls = (m.events ?? []).filter((e) => e.kind === "tool_use").length;
-      const list = entries.get(m.id);
-      const said = list?.find((e) => e.kind === "said" && e.depth === 0);
-      out.push(
-        "",
-        `--- ${who} · ${new Date(m.timestamp).toISOString()} · ${m.status}${calls ? ` · ${calls} tool calls` : ""} · ${m.id}`,
-        m.content.length > 3000
-          ? `${m.content.slice(0, 3000)} …(truncated${said ? `: read_entry #${said.entry}` : ""})`
-          : m.content,
-      );
-      if (!tools) continue;
-      if (!list && m.events?.length) out.push("  (not indexed yet)");
-      const others = list?.filter((e) => e !== said) ?? [];
-      for (const e of others.slice(0, ENTRIES_SHOWN)) {
-        out.push(
-          `  #${e.entry} ${entryLabel(e)} · ${e.lineCount} lines${e.head ? ` · ${oneLine(e.head, 120)}` : ""}`,
-        );
-      }
-      if (others.length > ENTRIES_SHOWN)
-        out.push(
-          `  (+${others.length - ENTRIES_SHOWN} more: search_history with session ${w.id} and message ${m.id})`,
-        );
-    }
-    return out.join("\n");
-  }
-
-  // One read-only SQL statement over the histories search_history reaches.
-  private async queryHistory(projectId: string, query: string, project?: string): Promise<string> {
-    const sessions: SessionRow[] = (await this.scope(projectId, project)).map((w) => ({
-      id: w.id,
-      name: w.name,
-      cwd: w.cwd,
-      project: w.projectLink ? (this.store.get(w.projectLink.projectId)?.name ?? null) : null,
-      role: w.projectLink?.role ?? null,
-      created_at: w.createdAt,
-      last_active: w.lastActivityAt,
-      archived_at: w.archivedAt,
-    }));
-    return queryHistoryTable(this.host.history, query, sessions);
-  }
-
-  private listProjects(projectId: string): string {
-    const others = this.store.list().filter((p) => p.id !== projectId);
-    if (others.length === 0) return "(no other projects)";
-    return others
-      .map((p) => {
-        const lead = this.leadOf(p.id);
-        return `- ${p.id} "${p.name}" — ${p.root ?? "no Git repository"} — lead ${lead ? sessionState(lead) : "missing"}${p.archivedAt ? " — archived" : ""}`;
-      })
-      .join("\n");
-  }
-
   private messageProject(projectId: string, targetId: string, text: string): string {
     this.assertDispatchAllowed();
     if (targetId === projectId) throw new Error("That is this project; use message_session");
     const self = this.requireActive(projectId);
     const other = this.requireActive(targetId);
-    const lead = this.leadOf(targetId);
+    const lead = projectLead(this.host, other);
     if (!lead) throw new Error(`Project "${other.name}" has no lead`);
     const pair = [projectId, targetId].sort().join(" ");
     const now = Date.now();
@@ -1595,350 +1689,16 @@ export class ProjectManager {
     this.deliver(
       lead,
       text,
-      { workspaceId: this.leadOf(projectId)?.id ?? "", name: self.name, role: "peer", projectId },
+      {
+        workspaceId: projectLead(this.host, self)?.id ?? "",
+        name: self.name,
+        role: "peer",
+        projectId,
+      },
       `[From the lead of project "${self.name}" (${projectId}). If they ask for something, answer with message_project; otherwise no reply is needed.]\n\n${text}`,
     );
     this.peerLog.set(pair, [...recent, now]);
     return `Sent to the lead of "${other.name}". An answer, if any, arrives later as a message from that project.`;
-  }
-
-  private listObjectives(
-    projectId: string,
-    filter: { area?: string; status?: string; archived?: boolean },
-  ): string {
-    const all = this.board(projectId).list();
-    const objectives = all.filter((o): o is Objective => !("error" in o));
-    const deps = dependencies(objectives);
-    const inView = objectives.filter((o) => !!o.archived === !!filter.archived);
-    const shown = inView.filter(
-      (o) =>
-        (!filter.area || o.area === filter.area) && (!filter.status || o.status === filter.status),
-    );
-    const broken = all.filter((o): o is BrokenObjective => "error" in o);
-    const issues = this.issueBoard(projectId).linked();
-    const out: string[] = [];
-    let area = "";
-    for (const o of shown) {
-      if (o.area !== area) {
-        area = o.area;
-        out.push(`${out.length ? "\n" : ""}## ${area}`);
-      }
-      const live = o.tasks.filter((t) => t.state !== "dropped");
-      const done = live.filter((t) => t.state === "done").length;
-      const open = o.decisions.filter((d) => !d.outcome).length;
-      const { blockedBy, dropped } = deps.get(o.id)!;
-      const bugs = issues.get(o.id)?.open.length ?? 0;
-      out.push(
-        `- ${o.id} [${o.status}, ${o.priority}] ${o.title} — tasks ${done}/${live.length}` +
-          (open ? `, ${open} open decision${open === 1 ? "" : "s"}` : "") +
-          (bugs ? `, ${bugs} open issue${bugs === 1 ? "" : "s"}` : "") +
-          (blockedBy.length ? `; blocked by ${blockedBy.join(", ")}` : "") +
-          (dropped.length ? `; prerequisite dropped: ${dropped.join(", ")}` : ""),
-      );
-    }
-    for (const b of broken) out.push(`- ${b.id} UNREADABLE: ${b.error}`);
-    if (shown.length === 0) {
-      // Say what there is, so an empty filter is not taken for an empty board.
-      const counts = OBJECTIVE_STATUSES.map(
-        (st) => [st, inView.filter((o) => o.status === st).length] as const,
-      )
-        .filter(([, n]) => n)
-        .map(([st, n]) => `${n} ${st}`);
-      const archived = objectives.filter((o) => o.archived).length;
-      if (!filter.archived && archived) counts.push(`${archived} archived`);
-      out.unshift(
-        `No ${filter.status ?? ""} objectives here${counts.length ? ` (${counts.join(", ")})` : ""}.`.replace(
-          "  ",
-          " ",
-        ),
-      );
-    }
-    return out.join("\n");
-  }
-
-  private async readObjective(projectId: string, id: string): Promise<string> {
-    const age = await this.ages(projectId, [this.objective(projectId, id).contextCommit]);
-    return this.describeObjective(projectId, id, age, false);
-  }
-
-  // One objective in full, read in one go; `forTask` (a worker's
-  // current_task) leaves out what is not its work: who needs it, its
-  // sessions, more than a few issues.
-  private describeObjective(
-    projectId: string,
-    id: string,
-    age: (at?: number, commit?: string) => string,
-    forTask: boolean,
-  ): string {
-    const o = this.objective(projectId, id);
-    const out = [`${o.id} — ${o.title}`];
-    const archived = o.archived ? " (archived)" : "";
-    if (isTombstone(o)) return `${out[0]}\nstatus: dropped${archived} — ${o.reason ?? ""}`;
-    const objectives = this.objectives(projectId);
-    const byId = new Map(objectives.map((x) => [x.id, x]));
-    const info = dependencies(objectives).get(o.id)!;
-    const ref = (x: string) => {
-      const target = byId.get(x);
-      if (!target) return `${x} (missing)`;
-      const flags = [
-        target.status,
-        info.blockedBy.includes(x) && "blocking",
-        target.archived && "archived",
-      ];
-      return `${x} (${flags.filter(Boolean).join(", ")})`;
-    };
-    const live = o.sessions.flatMap((sid) => {
-      const w = this.host.workspace(sid);
-      return w && !w.isArchived ? [`${sid} "${w.name}" (${sessionState(w)})`] : [];
-    });
-    const gone = o.sessions.length - live.length;
-    out.push(
-      `status: ${o.status}${archived}, priority: ${o.priority}${o.reason ? ` — ${o.reason}` : ""}`,
-    );
-    if (o.goal) out.push(`goal: ${o.goal}`);
-    out.push(`depends on: ${o.dependsOn.map(ref).join(", ") || "nothing"}`);
-    if (!forTask) {
-      out.push(
-        `needed by: ${info.unblocks.join(", ") || "nothing"}`,
-        `sessions: ${[...live, ...(gone ? [`${gone} archived or deleted`] : [])].join(", ") || "none"}`,
-      );
-    }
-    out.push(`updated: ${new Date(o.updatedAt).toISOString()}`);
-    if (o.context) {
-      const written = age(o.contextWritten, o.contextCommit);
-      out.push("", `context (${written ? `written ${written}` : "undated"}):`, o.context);
-    }
-    appendObjectiveSection(out, "tasks", o.tasks, (t) => taskLine(t, true));
-    appendObjectiveSection(out, "decisions", o.decisions, (d) =>
-      d.outcome
-        ? `- ${d.id} settled: ${d.question} → ${d.outcome}`
-        : `- ${d.id} open: ${d.question}`,
-    );
-    const issues = this.issueBoard(projectId).linked().get(o.id);
-    if (issues) {
-      const shown = forTask ? TASK_ISSUES_SHOWN : ISSUES_SHOWN;
-      out.push("", "issues:");
-      for (const { issue } of issues.open.slice(0, shown)) out.push(issueLine(issue, false));
-      const more = issues.open.length - shown;
-      if (more > 0) out.push(`(${more} more: list_issues with objective ${o.id})`);
-      if (issues.accepted) out.push(`(${issues.accepted} accepted: list_issues with states)`);
-    }
-    if (o.notes) out.push("", "links:", o.notes);
-    return out.join("\n");
-  }
-
-  // A worker's new objective names its session, as start_session's would.
-  // Done is not a status to write: a done objective is deleted. Dropped
-  // shrinks it to its title and the reason.
-  private async writeObjective(
-    projectId: string,
-    patch: ObjectivePatch,
-    sessionId?: string,
-  ): Promise<string> {
-    checkId(patch.id);
-    if (patch.status === "done") {
-      throw new Error(
-        sessionId
-          ? "An objective whose work is done is deleted, by the lead: report your part with finish_task"
-          : "An objective whose work is done is deleted, not marked done: delete_objective; the history keeps it",
-      );
-    }
-    // Text sent back as it is is not new: neither refused nor dated anew.
-    const before = this.board(projectId).get(patch.id);
-    if (patch.context !== before?.context)
-      checkLength("The context", patch.context, LIMITS.context);
-    if (patch.notes !== before?.notes) {
-      checkLength("notes", patch.notes, LIMITS.notes, "links to design docs, not their content");
-    }
-    const stamp =
-      patch.context && patch.context !== before?.context
-        ? await this.stamp(projectId, sessionId)
-        : undefined;
-    const current = this.board(projectId).get(patch.id);
-    if (current?.archived) throw new Error(`${patch.id} is in the archive: read-only`);
-    if (!current && (!patch.title || (!patch.goal && patch.status !== "dropped"))) {
-      throw new Error(`${patch.id} does not exist yet: give it a title and a goal`);
-    }
-    if (patch.title === "" || patch.goal === "") throw new Error("title and goal cannot be empty");
-    const defined = Object.fromEntries(
-      Object.entries(patch).filter(([, v]) => v !== undefined),
-    ) as ObjectivePatch;
-    let next = { ...(current ?? newObjective(patch.id, sessionId)), ...defined };
-    if (stamp && next.context !== current?.context) {
-      next.contextWritten = stamp.at;
-      if (stamp.commit) next.contextCommit = stamp.commit;
-      else delete next.contextCommit;
-    }
-    // A reason explains the status or priority it was given with; a
-    // dropped one's, the drop.
-    const moved =
-      current &&
-      ((patch.status && patch.status !== current.status) ||
-        (patch.priority && patch.priority !== current.priority && next.status !== "dropped"));
-    if (moved && patch.reason === undefined) delete next.reason;
-    for (const key of ["reason", "context", "notes"] as const)
-      if (next[key] === "") delete next[key];
-    if (!next.context) {
-      delete next.contextWritten;
-      delete next.contextCommit;
-    }
-    if (next.status === "dropped") {
-      if (!next.reason) throw new Error(`Say why ${next.id} is dropped (reason)`);
-      const { id, area, title, reason, updatedAt } = next;
-      next = { ...newObjective(id), area, title, status: "dropped", reason, updatedAt };
-    } else if (!next.goal) {
-      throw new Error(`${next.id} was dropped and kept only its title: give it a goal`);
-    }
-    next.dependsOn = [...new Set(next.dependsOn)].filter((d) => d !== next.id);
-    for (const d of next.dependsOn) checkId(d);
-    const others = this.objectives(projectId).filter((o) => o.id !== next.id);
-    const cycle = cycleThrough([...others, next], next.id);
-    if (cycle) throw new Error(`That makes a dependency cycle: ${cycle.join(" → ")}`);
-    this.saveObjective(projectId, next);
-    const known = new Set(others.map((o) => o.id));
-    const missing = next.dependsOn.filter((d) => !known.has(d));
-    const deps =
-      patch.dependsOn !== undefined
-        ? ` Depends on: ${next.dependsOn.join(", ") || "nothing"}.`
-        : "";
-    const warn = missing.length ? ` Not objectives (yet): ${missing.join(", ")}.` : "";
-    const kept = next.status === "dropped" ? " Kept as its title and the reason." : "";
-    return `${current ? "Updated" : "Created"} ${next.id} [${next.status}, ${next.priority}].${kept}${deps}${warn}`;
-  }
-
-  // A worker that takes up a task nobody carries out is its session.
-  private updateItem(
-    projectId: string,
-    oid: string,
-    itemId: string,
-    patch: ItemPatch,
-    sessionId?: string,
-  ): string {
-    const o = this.objective(projectId, oid);
-    // Clearing out what a dropped one still holds is fine; adding to it not.
-    if (o.status === "dropped" && !patch.remove) {
-      throw new Error(`${o.id} is dropped: make it active first`);
-    }
-    if (patch.remove) {
-      if (![...o.tasks, ...o.decisions].some((x) => x.id === itemId)) {
-        throw new Error(`No item ${itemId} in ${o.id}`);
-      }
-      this.saveObjective(projectId, {
-        ...o,
-        tasks: o.tasks.filter((t) => t.id !== itemId),
-        decisions: o.decisions.filter((d) => d.id !== itemId),
-      });
-      return `Removed ${o.id} ${itemId}.`;
-    }
-    const next = { ...o };
-    const task = o.tasks.find((t) => t.id === itemId);
-    if (task) {
-      if (patch.outcome !== undefined)
-        throw new Error(`${itemId} is a task; outcome is for decisions`);
-      if (patch.text !== task.text) checkTask(patch.text);
-      const updated = {
-        ...task,
-        ...(patch.text && { text: patch.text }),
-        ...(patch.state && { state: patch.state }),
-        ...(sessionId && patch.state === "doing" && !task.session && { session: sessionId }),
-      };
-      next.tasks = o.tasks.map((t) => (t === task ? updated : t));
-    } else {
-      const d = o.decisions.find((x) => x.id === itemId);
-      if (!d) throw new Error(`No item ${itemId} in ${o.id}`);
-      if (patch.state) throw new Error(`${itemId} is a decision; settle it with an outcome`);
-      if (patch.text !== d.question) {
-        checkLength("The question", patch.text, LIMITS.decision, "the question alone");
-      }
-      if (patch.outcome !== d.outcome) {
-        checkLength(
-          "The outcome",
-          patch.outcome,
-          LIMITS.decision,
-          "what was decided, not the discussion",
-        );
-      }
-      const updated = { ...d, ...(patch.text && { question: patch.text }) };
-      if (patch.outcome === "") delete updated.outcome;
-      else if (patch.outcome !== undefined) updated.outcome = patch.outcome;
-      next.decisions = o.decisions.map((x) => (x === d ? updated : x));
-    }
-    this.saveObjective(projectId, next);
-    if (task && patch.state === "done") {
-      const todo = next.tasks.filter((t) => t.state === "todo").map((t) => t.id);
-      if (todo.length > 0) return `Updated ${o.id} ${itemId}. Remaining todo: ${todo.join(", ")}.`;
-    }
-    return `Updated ${o.id} ${itemId}.`;
-  }
-
-  // What a worker session is on, for when its own context no longer holds
-  // it: the task as the lead gave it, the lead's later messages, and its
-  // objectives on the board as they are now (an isolated worker's own tasks
-  // in them only).
-  private async currentTask(workspaceId: string, objectiveId?: string): Promise<string> {
-    const w = this.host.workspace(workspaceId);
-    const projectId = w?.projectLink?.projectId;
-    if (!w || !projectId) throw new Error("This session belongs to no project");
-    if (objectiveId) {
-      if (w.projectLink?.isolated) throw new Error("An isolated session reads only its own task");
-      return this.readObjective(projectId, objectiveId);
-    }
-    if (!this.host.loadWorkspace(w)) throw new Error(`"${w.name}" cannot be loaded`);
-    // Keep only delivered lead messages; queued/undelivered ones were not
-    // received by this turn and may still drive a later turn.
-    const fromLead = w.getMessages().filter((m) => m.from?.role === "lead" && m.status === "done");
-    const when = (t: number) => new Date(t).toISOString();
-    const cap = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)} …(cut)` : s);
-    const out = [`You are session ${w.id} "${w.name}" in ${w.cwd}.`, ""];
-    const [task, ...later] = fromLead;
-    out.push(
-      task
-        ? `The task, as the lead gave it (${when(task.timestamp)}):\n\n${cap(task.content, 6000)}`
-        : "(no task from the lead in this session)",
-    );
-    for (const m of later.slice(-5)) {
-      out.push("", `Later from the lead (${when(m.timestamp)}):\n\n${cap(m.content, 2000)}`);
-    }
-    const mine = this.objectivesOf(projectId, w.id);
-    if (w.projectLink?.isolated) {
-      for (const o of mine) out.push("", "---", "", ownTasks(o, w.id));
-    } else {
-      const age = await this.ages(
-        projectId,
-        mine.map((o) => o.contextCommit),
-      );
-      for (const o of mine)
-        out.push("", "---", "", this.describeObjective(projectId, o.id, age, true));
-    }
-    if (mine.length === 0) out.push("", "(no objective on the board names this session)");
-    return out.join("\n");
-  }
-
-  // The objective a worker's finished context goes to: the one named, or
-  // the one it works on.
-  private contextTarget(projectId: string, sessionId: string, named?: string): Objective {
-    let id = named;
-    if (!id) {
-      const mine = this.objectivesOf(projectId, sessionId).filter((o) => !o.archived);
-      if (mine.length !== 1) {
-        throw new Error(
-          mine.length
-            ? `you work on ${mine.map((o) => o.id).join(", ")}; objective_id says which`
-            : "no objective on the board names this session",
-        );
-      }
-      id = mine[0].id;
-    }
-    const o = this.objective(projectId, id);
-    if (o.archived || o.status === "dropped") {
-      throw new Error(`${o.id} is ${o.archived ? "in the archive" : "dropped"}`);
-    }
-    return o;
-  }
-
-  // The objectives a worker session works on.
-  private objectivesOf(projectId: string, sessionId: string): Objective[] {
-    return this.objectives(projectId).filter((o) => namesSession(o, sessionId));
   }
 
   private async workerReport(
@@ -1991,13 +1751,10 @@ export class ProjectManager {
           }
         }
         frozenPlan = {
-          answeredInputIds: w
-            .lastDelivered()
-            .filter(({ input }) => input.from?.role === "lead" || input.from?.role === "panel")
-            .map(({ input }) => input.id),
+          answeredInputIds: leadInputIds(w),
           finishedInputIds: w.currentInputIds(),
           contextWrite,
-          taskTransitions: this.objectives(id)
+          taskTransitions: this.readableObjectives(id)
             .filter((o) => !o.archived)
             .flatMap((o) =>
               o.tasks
@@ -2049,32 +1806,28 @@ export class ProjectManager {
     for (const objectiveId of ids) {
       const current = board.get(objectiveId);
       if (!current || current.archived || current.status === "dropped") continue;
-      let next = current;
       const context = plan.contextWrite;
-      if (
-        context?.objectiveId === objectiveId &&
-        current.updatedAt === context.expectedPrevUpdatedAt
-      ) {
-        next = {
-          ...next,
-          context: context.context,
-          contextWritten: context.stamp?.at ?? receivedAt,
-          contextCommit: context.stamp?.commit,
-        };
-      }
+      const write =
+        context?.objectiveId === objectiveId && current.updatedAt === context.expectedPrevUpdatedAt;
       const tasks = current.tasks.map((task) =>
         task.state === "doing" &&
         plan.taskTransitions.some(
-          (t) =>
-            t.objectiveId === objectiveId &&
-            t.taskId === task.id &&
-            t.expectedSession === task.session,
+          ({ objectiveId: oid, taskId, expectedSession }) =>
+            oid === objectiveId && taskId === task.id && expectedSession === task.session,
         )
           ? { ...task, state: "review" as const }
           : task,
       );
-      if (tasks.some((task, i) => task !== current.tasks[i])) next = { ...next, tasks };
-      if (next !== current) this.saveObjective(id, next);
+      if (write || tasks.some((task, i) => task !== current.tasks[i]))
+        this.saveObjective(id, {
+          ...current,
+          tasks,
+          ...(write && {
+            context: context.context,
+            contextWritten: context.stamp?.at ?? receivedAt,
+            contextCommit: context.stamp?.commit,
+          }),
+        });
     }
   }
 
@@ -2083,8 +1836,8 @@ export class ProjectManager {
     const id = w.projectLink!.projectId;
     const latest = this.journal(id)
       .list()
-      .reverse()
-      .find((row) => row.kind === "final");
+      .filter((row) => row.kind === "final")
+      .at(-1);
     if (!latest || !ids.includes(latest.leadMessageId)) return "none";
     return this.workers(id).every((worker) => worker.isArchived || worker.isQuiet)
       ? "ready"
@@ -2117,7 +1870,7 @@ export class ProjectManager {
     const recoveries: Promise<void>[] = [];
     let lead: Workspace | undefined;
     await this.commitLock.run(id, () => {
-      const project = this.require(id);
+      const project = this.store.require(id);
       const online = this.leadOnline(project);
       const active = project.status === "active";
       lead = this.leadOf(id);
@@ -2180,7 +1933,7 @@ export class ProjectManager {
       dispatch &&
       target &&
       this.store.get(id)?.status === "active" &&
-      this.leadOnline(this.require(id)) &&
+      this.leadOnline(this.store.require(id)) &&
       !target.isArchived &&
       !target.leadOutage &&
       target.messagesLoaded
@@ -2189,165 +1942,110 @@ export class ProjectManager {
     }
   }
 
-  private api: PanelApi = {
-    projectStatus: (pid) => this.status(pid),
-    startSession: this.boardMutation((pid, args: StartSessionArgs) => this.startSession(pid, args)),
-    readSession: (_pid, sid, count, around, tools, start) =>
-      this.readSession(sid, count, around, tools, start),
-    searchHistory: (pid, a) => this.searchHistory(pid, a),
-    readEntry: (_pid, entry, from, count, fromChar) => this.readEntry(entry, from, count, fromChar),
-    queryHistory: (pid, query, project) => this.queryHistory(pid, query, project),
-    messageSession: (pid, sid, text) => {
-      this.assertDispatchAllowed();
-      const w = this.managed(pid, sid);
-      // A real dialog blocks new messages; the inferred “Your turn” badge does not.
-      if (w.hasPendingDialogs) throw new Error(`"${w.name}" is waiting for the user in a dialog`);
-      const delay = this.spaceStart(w);
-      const outcome = this.deliver(w, text, ...this.fromLead(pid, text));
-      // A queued follow-up clears “Your turn” before the agent starts its next turn.
-      if (outcome === "queued") this.showAwaiting(w);
-      if (delay > 0) {
-        return `Sent to "${w.name}"; it goes out in ${Math.ceil(delay / 1000)} s: starts are spaced out.`;
-      }
-      const note =
-        outcome === "queued"
-          ? " (queued: it is busy)"
-          : outcome === "steered"
-            ? " (it is working: the message goes into its running turn)"
-            : "";
-      return `Sent to "${w.name}"${note}.`;
-    },
-    stopSession: (pid, sid) => {
-      const w = this.managed(pid, sid);
-      this.dropQueuedFromLead(w);
-      this.markAnswered(w);
-      w.abortAll("lead");
-      this.host.persistWorkspace(w);
-      return `Stopped "${w.name}".`;
-    },
-    archiveSession: (pid, sid) => {
-      const w = this.managed(pid, sid);
-      if (w.isArchived) return `"${w.name}" is already archived.`;
-      if (!this.host.archiveWorkspace(w)) {
-        throw new Error(`"${w.name}" is still working or has queued messages; stop it first`);
-      }
-      return `Archived "${w.name}".`;
-    },
-    listObjectives: (pid, filter) => {
-      this.require(pid);
-      return this.listObjectives(pid, filter);
-    },
-    readObjective: (pid, id) => {
-      this.require(pid);
-      return this.readObjective(pid, id);
-    },
-    currentTask: (wid, oid) => this.currentTask(wid, oid),
-    writeObjective: this.boardMutation((pid, patch: ObjectivePatch, sid?: string) =>
-      this.writeObjective(pid, patch, sid),
-    ),
-    addItems: this.boardMutation((pid, oid: string, tasks: string[], decisions: string[]) => {
-      for (const t of tasks) checkTask(t);
-      for (const d of decisions)
-        checkLength("A question", d, LIMITS.decision, "the question alone");
-      const o = this.objective(pid, oid);
-      if (o.status === "dropped") throw new Error(`${o.id} is dropped: make it active first`);
-      const next = (prefix: string, items: Array<{ id: string }>) => {
-        const n = Math.max(0, ...items.map(({ id }) => Number(id.slice(1)) || 0));
-        return (i: number) => `${prefix}${n + i + 1}`;
-      };
-      const taskId = next("t", o.tasks);
-      const decisionId = next("d", o.decisions);
-      const addedTasks = tasks.map((text, i) => ({ id: taskId(i), text, state: "todo" as const }));
-      const addedDecisions = decisions.map((question, i) => ({ id: decisionId(i), question }));
-      this.saveObjective(pid, {
-        ...o,
-        tasks: [...o.tasks, ...addedTasks],
-        decisions: [...o.decisions, ...addedDecisions],
-      });
-      const ids = [...addedTasks, ...addedDecisions].map((x) => x.id);
-      return ids.length ? `Added ${ids.join(", ")} to ${o.id}.` : "Nothing to add.";
-    }),
-    updateItem: this.boardMutation(
-      (pid, oid: string, itemId: string, patch: ItemPatch, sid?: string) =>
-        this.updateItem(pid, oid, itemId, patch, sid),
-    ),
-    // What depended on it no longer does: done or a mistake, it is not
-    // waited for.
-    // What it said goes back in the result, so the call keeps it findable in
-    // the history.
-    deleteObjective: this.boardMutation((pid, id: string) => {
-      const o = this.objective(pid, id);
-      const said = this.describeObjective(pid, o.id, () => "", false);
-      this.board(pid).remove(o.id);
-      const dependents = this.rewrite(
-        pid,
-        (x) => x.dependsOn.includes(o.id),
-        (x) => ({ ...x, dependsOn: x.dependsOn.filter((d) => d !== o.id) }),
-      );
-      this.changed(pid);
-      let links = 0;
-      try {
-        this.changingIssues(pid, (b) => (links = b.unlink(o.id)));
-      } catch (e) {
-        console.error(`[projects] issues still link ${o.id}`, e);
-      }
-      const out = [`Deleted ${o.id}.`];
-      if (dependents.length) out.push(`Taken out of the depends_on of ${dependents.join(", ")}.`);
-      if (links) out.push(`Taken out of ${links} issue link${links === 1 ? "" : "s"}.`);
-      return `${out.join(" ")}\n\n${said}`;
-    }),
-    listIssues: (pid, filter) => this.issueBoard(pid).list(filter),
-    readIssue: async (pid, t) => {
-      // The commits of the issues the read shows, counted first.
-      const modules = this.issues(pid)
-        .list()
-        .filter((m): m is IssueModule => !("error" in m));
-      const module = modules.find((m) => m.id === t.module);
-      const shown = t.id
-        ? [locate(modules).byId.get(t.id)?.issue]
-        : module && t.group === undefined
-          ? issuesOf(module)
-          : (module?.groups.find((g) => g.id === t.group)?.issues ?? []);
-      const age = await this.ages(
-        pid,
-        shown.map((x) => x?.commit),
-      );
-      return this.issueBoard(pid).read(t.id, t.module, t.group, (x) => age(x.written, x.commit));
-    },
-    writeIssues: this.boardMutation(async (pid, patches, sid) => {
-      const stamp = await this.stamp(pid, sid);
-      return this.changingIssues(pid, (b) => b.write(patches, stamp));
-    }),
-    writeIssueGroup: this.boardMutation((pid, patch: GroupPatch) =>
-      this.changingIssues(pid, (board) => board.writeGroup(patch)),
-    ),
-    closeIssues: this.boardMutation((pid, ids: string[], fixedBy: string) =>
-      this.changingIssues(pid, (board) => board.close(ids, fixedBy)),
-    ),
-    listProjects: (pid) => {
-      this.require(pid);
-      return this.listProjects(pid);
-    },
-    messageProject: (pid, target, text) => this.messageProject(pid, target, text),
-    listNotes: (id) => {
-      this.require(id);
-      return new ProjectNotesStore(this.store.notesDir(id)).listNotes();
-    },
-    readNote: (id, slug) => {
-      this.require(id);
-      return new ProjectNotesStore(this.store.notesDir(id)).readNote(slug);
-    },
-    writeNote: this.boardMutation((id, slug, content, expected) =>
-      new ProjectNotesStore(this.store.notesDir(id)).writeNote(slug, content, expected),
-    ),
-    workerReport: (wsId, text, final, finish, callId) =>
-      this.workerReport(wsId, text, final, finish, callId),
-    checkReporting: (wsId) => this.checkReporting(this.host.workspace(wsId)),
-  };
-}
+  private notesDir(id: string): string {
+    this.store.require(id);
+    return this.store.notesDir(id);
+  }
 
-// How the workspace marks a turn cut off (a stop, a restart).
-const INTERRUPTED = "*\\[interrupted\\]*";
+  private panelApi(): PanelApi {
+    return {
+      ...projectQueries({
+        baseDir: this.baseDir,
+        store: this.store,
+        host: this.host,
+        objectives: {
+          files: this.board.bind(this),
+          sessionWork: this.sessionWork.bind(this),
+          listObjectives: this.listObjectives.bind(this),
+        },
+        issuesFor: (id) => this.issues(id),
+      }),
+      startSession: this.boardMutation(this.startSession.bind(this)),
+      messageSession: (pid, sid, text) => {
+        this.assertDispatchAllowed();
+        const w = this.managed(pid, sid);
+        // A real dialog blocks new messages; the inferred “Your turn” badge does not.
+        if (w.hasPendingDialogs) throw new Error(`"${w.name}" is waiting for the user in a dialog`);
+        const { delay, outcome } = this.deliverFromLead(pid, w, text);
+        // A queued follow-up clears “Your turn” before the agent starts its next turn.
+        if (outcome === "queued") this.showAwaiting(w);
+        if (delay > 0) {
+          return `Sent to "${w.name}"; it goes out in ${Math.ceil(delay / 1000)} s: starts are spaced out.`;
+        }
+        const note =
+          outcome === "queued"
+            ? " (queued: it is busy)"
+            : outcome === "steered"
+              ? " (it is working: the message goes into its running turn)"
+              : "";
+        return `Sent to "${w.name}"${note}.`;
+      },
+      stopSession: (pid, sid) => {
+        const w = this.managed(pid, sid);
+        this.dropQueuedFromLead(w);
+        this.markAnswered(w);
+        w.abortAll("lead");
+        this.host.persistWorkspace(w);
+        return `Stopped "${w.name}".`;
+      },
+      archiveSession: (pid, sid) => {
+        const w = this.managed(pid, sid);
+        if (w.isArchived) return `"${w.name}" is already archived.`;
+        if (!this.host.archiveWorkspace(w)) {
+          throw new Error(`"${w.name}" is still working or has queued messages; stop it first`);
+        }
+        return `Archived "${w.name}".`;
+      },
+      listObjectives: (id, filter) => {
+        this.store.require(id);
+        return this.listObjectives(id, filter);
+      },
+      readObjective: (id, objectiveId) => {
+        this.store.require(id);
+        return this.readObjective(id, objectiveId);
+      },
+      currentTask: this.currentTask.bind(this),
+      writeObjective: this.boardMutation(this.writeObjective.bind(this)),
+      addItems: this.boardMutation(this.addItems.bind(this)),
+      updateItem: this.boardMutation(this.updateItem.bind(this)),
+      deleteObjective: this.boardMutation(this.deleteObjective.bind(this)),
+      listIssues: (pid, filter) => this.issueBoard(pid).list(filter),
+      readIssue: async (pid, t) => {
+        // The commits of the issues the read shows, counted first.
+        const modules = this.issues(pid).list();
+        const module = modules.find((m): m is IssueModule => m.id === t.module && !("error" in m));
+        const shown = t.id
+          ? [locate(modules).byId.get(t.id)?.issue]
+          : module && t.group === undefined
+            ? issuesOf(module)
+            : (module?.groups.find((g) => g.id === t.group)?.issues ?? []);
+        const age = await this.ages(
+          pid,
+          shown.map((x) => x?.commit),
+        );
+        return this.issueBoard(pid).read(t.id, t.module, t.group, (x) => age(x.written, x.commit));
+      },
+      writeIssues: this.boardMutation(async (pid, patches, sid) => {
+        const stamp = await this.stamp(pid, sid);
+        return this.changingIssues(pid, (b) => b.write(patches, stamp));
+      }),
+      writeIssueGroup: this.boardMutation((id, patch) =>
+        this.changingIssues(id, (b) => b.writeGroup(patch)),
+      ),
+      closeIssues: this.boardMutation((id, ids, fixedBy) =>
+        this.changingIssues(id, (b) => b.close(ids, fixedBy)),
+      ),
+      messageProject: this.messageProject.bind(this),
+      listNotes: (id) => listNotes(this.notesDir(id)),
+      readNote: (id, slug) => readNote(this.notesDir(id), slug),
+      writeNote: this.boardMutation((id, slug, content, expected) =>
+        writeNote(this.notesDir(id), slug, content, expected),
+      ),
+      workerReport: this.workerReport.bind(this),
+      checkReporting: (wsId) => this.checkReporting(this.host.workspace(wsId)),
+    };
+  }
+}
 
 // A worker the lead started that stopped on the user: an agent's last turn, on
 // the task or on what the user wrote since, ended without calling finish_task
@@ -2378,6 +2076,17 @@ function lastFinishIndex(messages: Message[]): number {
     if (finishedTask(messages[i])) return i;
   }
   return -1;
+}
+
+function isLeadInput(m: Message): boolean {
+  return m.from?.role === "lead" || m.from?.role === "panel";
+}
+
+function leadInputIds(w: Workspace): string[] {
+  return w
+    .lastDelivered()
+    .filter(({ input }) => isLeadInput(input))
+    .map(({ input }) => input.id);
 }
 
 // A refused finish_task (a context too long, say) reported nothing.
@@ -2415,7 +2124,7 @@ function asked(messages: Message[], input: Message): Message {
       const last = messages
         .slice(j + 1, i)
         .filter((x) => x.kind === "agent")
-        .pop();
+        .at(-1);
       if (last?.status !== "error" || !messages[j]?.from) break;
     } else {
       break;
@@ -2435,127 +2144,6 @@ function fromLead(m: { from?: MessageOrigin }, lead: Workspace | undefined): boo
 
 function unreportedError(w: Workspace): string {
   return `"${w.name}" does not report to the lead: it is the user's own session, not yours to message, stop or archive`;
-}
-
-function appendToList<T>(map: Map<string, T[]>, key: string, value: T): void {
-  const list = map.get(key);
-  if (list) list.push(value);
-  else map.set(key, [value]);
-}
-
-function namesSession(o: Objective, sessionId: string): boolean {
-  return o.sessions.includes(sessionId) || o.tasks.some((t) => t.session === sessionId);
-}
-
-function newObjective(id: string, sessionId?: string): Objective {
-  return {
-    id,
-    area: id.split("/")[0],
-    title: "",
-    goal: "",
-    status: "active",
-    priority: "normal",
-    dependsOn: [],
-    tasks: [],
-    decisions: [],
-    sessions: sessionId ? [sessionId] : [],
-    updatedAt: 0,
-  };
-}
-
-function appendObjectiveSection<T>(
-  out: string[],
-  title: string,
-  items: T[],
-  line: (item: T) => string,
-): void {
-  out.push("", `${title}:`);
-  for (const item of items) out.push(line(item));
-  if (!items.length) out.push("(none)");
-}
-
-function taskLine(t: Task, showSession = false): string {
-  return `- ${t.id} [${t.state}] ${t.text}${showSession && t.session ? ` (session ${t.session})` : ""}`;
-}
-
-// An objective as an isolated worker sees it: what it is for, and the
-// worker's own tasks in it.
-function ownTasks(o: Objective, sessionId: string): string {
-  const out = [`${o.id} — ${o.title}`];
-  if (o.status !== "active") out.push(`status: ${o.status}${o.reason ? ` — ${o.reason}` : ""}`);
-  if (o.goal) out.push(`goal: ${o.goal}`);
-  appendObjectiveSection(
-    out,
-    "your tasks",
-    o.tasks.filter((t) => t.session === sessionId),
-    taskLine,
-  );
-  return out.join("\n");
-}
-
-function containsFolder(parent: string, child: string): boolean {
-  return (
-    child === parent ||
-    child.startsWith(parent.endsWith(path.sep) ? parent : `${parent}${path.sep}`)
-  );
-}
-
-function canonicalPath(dir: string): string {
-  try {
-    return fs.realpathSync.native(dir);
-  } catch {
-    return path.resolve(dir);
-  }
-}
-
-function sameRoot(a: string | null, b: string): boolean {
-  return a !== null && canonicalPath(a) === canonicalPath(b);
-}
-
-function sessionState(w: Workspace): string {
-  if (w.isArchived) return "archived";
-  const agents = [...w.agents.values()];
-  const working = agents.some((a) => a.session.isRunning);
-  const retries = w.projectLink?.role === "worker" ? agents.filter((a) => a.retryPending) : [];
-  if (retries.length) {
-    const next = Math.min(...retries.map((a) => a.pausedUntil ?? Infinity));
-    const at = Number.isFinite(next) ? ` at ${new Date(next).toISOString()}` : "";
-    return `${working ? "working; " : ""}waiting to retry${at}`;
-  }
-  if (working) return "working";
-  return w.messages.some(
-    (m) => m.status === "queued" || m.status === "starting" || m.status === "dispatching",
-  )
-    ? "waiting to start"
-    : "idle";
-}
-
-// Files under a folder and their bytes; dot files (an editor's) left out.
-async function folderSize(dir: string): Promise<{ files: number; bytes: number }> {
-  const out = { files: 0, bytes: 0 };
-  let entries: fs.Dirent[];
-  try {
-    entries = await fs.promises.readdir(dir, { withFileTypes: true });
-  } catch {
-    return out;
-  }
-  for (const e of entries) {
-    if (e.name.startsWith(".")) continue;
-    const at = path.join(dir, e.name);
-    if (e.isDirectory()) {
-      const sub = await folderSize(at);
-      out.files += sub.files;
-      out.bytes += sub.bytes;
-    } else if (e.isFile()) {
-      try {
-        out.bytes += (await fs.promises.stat(at)).size;
-        out.files++;
-      } catch {
-        // Gone since it was listed.
-      }
-    }
-  }
-  return out;
 }
 
 function silentNoticeHeader(name: string, id: string): string {
@@ -2600,12 +2188,56 @@ function failedTurnNotice(input: Message, reply: Message): string {
     .join("\n\n");
 }
 
-function oneLine(s: string, max: number): string {
-  const t = s.replace(/\s+/g, " ").trim();
-  return t.length > max ? t.slice(0, max) + "…" : t;
+function isObjective(o: Objective | BrokenObjective): o is Objective {
+  return !("error" in o);
 }
 
-// Words, and "quoted phrases" kept whole.
-function queryTerms(query: string): string[] {
-  return [...query.matchAll(/"([^"]+)"|(\S+)/g)].map((m) => m[1] ?? m[2]);
+function namesSession(o: Objective, sessionId: string): boolean {
+  return o.sessions.includes(sessionId) || o.tasks.some((t) => t.session === sessionId);
+}
+
+function newObjective(id: string, sessionId?: string): Objective {
+  return {
+    id,
+    area: id.split("/")[0],
+    title: "",
+    goal: "",
+    status: "active",
+    priority: "normal",
+    dependsOn: [],
+    tasks: [],
+    decisions: [],
+    sessions: sessionId ? [sessionId] : [],
+    updatedAt: 0,
+  };
+}
+
+function appendObjectiveSection<T>(
+  out: string[],
+  title: string,
+  items: T[],
+  line: (item: T) => string,
+): void {
+  out.push("", `${title}:`);
+  if (!items.length) out.push("(none)");
+  for (const item of items) out.push(line(item));
+}
+
+function taskLine(t: Task, showSession = false): string {
+  return `- ${t.id} [${t.state}] ${t.text}${showSession && t.session ? ` (session ${t.session})` : ""}`;
+}
+
+// An objective as an isolated worker sees it: what it is for, and the
+// worker's own tasks in it.
+function ownTasks(o: Objective, sessionId: string): string {
+  const out = [`${o.id} — ${o.title}`];
+  if (o.status !== "active") out.push(`status: ${o.status}${o.reason ? ` — ${o.reason}` : ""}`);
+  if (o.goal) out.push(`goal: ${o.goal}`);
+  appendObjectiveSection(
+    out,
+    "your tasks",
+    o.tasks.filter((t) => t.session === sessionId),
+    taskLine,
+  );
+  return out.join("\n");
 }

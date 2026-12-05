@@ -1,36 +1,16 @@
 import type { SubagentStatus } from "../../../shared/subagent-status";
 import type { ContextUsage } from "../../../shared/context-usage";
 import type { ScheduledMessage } from "../../../shared/schedule";
-import type { TraceUsage } from "../../../shared/subagent-trace";
+import type { StreamEvent, ThinkingStats } from "../../../shared/stream-events";
 import type { UiDialogRequest as WireDialog } from "../../../shared/ui-dialog";
 
-export interface ToolInput {
-  tool: string;
-  file_path?: string;
-  old_string?: string;
-  new_string?: string;
-}
-
-export interface SubAgentInfo {
-  taskId: string;
-  description: string;
-  model?: string;
-  effort?: string;
-  agentType?: string;
-  // SDK task type; absent on older records (all agents).
-  taskType?: string;
-  status?: SubagentStatus;
-  lastTool?: string;
-  usage?: TraceUsage;
-  // From the task's start to its end: every kind of task.
-  durationMs?: number;
-  summary?: string;
-  transcriptRevision?: number;
-  eventCount?: number;
-  cancellable?: boolean;
-}
-
-export type NoticeLevel = "info" | "notice" | "warning" | "error" | "schedule" | "wakeup" | "skill";
+export type {
+  NoticeLevel,
+  StreamEvent,
+  SubAgentInfo,
+  ThinkingStats,
+  ToolInput,
+} from "../../../shared/stream-events";
 
 export type RunState = "idle" | "working" | "waiting" | "sleeping";
 
@@ -48,46 +28,6 @@ export interface PrInfo {
   state: "open" | "merged" | "closed";
   draft: boolean;
   checks: "success" | "failure" | "pending" | null;
-}
-
-// Thinking over a whole turn (Claude only).
-export interface ThinkingStats {
-  tokens: number;
-  durationMs: number;
-}
-
-export interface StreamEvent {
-  kind: string;
-  content: string;
-  toolName?: string;
-  level?: NoticeLevel;
-  toolInput?: ToolInput;
-  step?: number;
-  contentOffset?: number;
-  toolUseId?: string;
-  isMarkdown?: boolean;
-  // Pi Bash's configured limit, kept separate from elapsed durationMs.
-  timeoutSeconds?: number;
-  // A tool_result the tool reported as failed.
-  isError?: boolean;
-  toolResult?: string;
-  toolResultIsMarkdown?: boolean;
-  toolResultIsError?: boolean;
-  // A finished thinking block: how long it took and, once its API call
-  // ends, how many tokens it spent. A tool call: from call to result.
-  durationMs?: number;
-  // A closing thinking_delta immediately followed by a persisted thinking event.
-  thinkingFollows?: true;
-  // Start of a tool call or a live thinking block.
-  startedAt?: number;
-  waitingSince?: number | null;
-  tokens?: number;
-  context?: ContextUsage | null;
-  subagent?: SubAgentInfo;
-  // Present on summary pages instead of the bodies.
-  contentLength?: number;
-  bodyLength?: number;
-  resultLength?: number;
 }
 
 export interface MessageImage {

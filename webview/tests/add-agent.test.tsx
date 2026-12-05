@@ -1,9 +1,12 @@
 import { it, expect, vi, afterEach } from "vitest";
-import { render, fireEvent } from "@testing-library/react";
+import { act, fireEvent, render, renderHook } from "@testing-library/react";
 import { AddAgentDialog, CodexSetupDialog, CODEX_LOGIN_COMMAND } from "../src/workspace/dialogs";
 import { CODEX_SETUP_VALUE } from "../src/workspace/models";
 import type { ComponentProps } from "react";
 import type { CodexAuthState, ModelOption } from "../src/domain/client";
+import { WorkspaceModals } from "../src/workspace/WorkspaceModals";
+import { useWorkspaceDialogs } from "../src/workspace/useWorkspaceDialogs";
+import { project, workspace } from "./helpers/fixtures";
 
 const opus = "anthropic/claude-opus-5-5";
 const gemini = "google/gemini-4-argon";
@@ -131,3 +134,71 @@ it.each([true, false])(
     expect(writeText).toHaveBeenCalledExactlyOnceWith(CODEX_LOGIN_COMMAND);
   },
 );
+
+it("shows Add Agent only for its owning workspace when another project is sealed", () => {
+  const projects = [
+    project("sealed", { status: "sealed" }),
+    project("active", { status: "active" }),
+  ];
+  const workspaces = projects.map(({ id }) =>
+    workspace(id, { projectLink: { projectId: id, role: "lead" } }),
+  );
+  const { result } = renderHook(() =>
+    useWorkspaceDialogs({ activeWsId: "sealed", projects, pendingDialogs: [] }),
+  );
+  const connection = {
+    presets: [preset],
+    models,
+    codexAuth: signedIn,
+    recheckingCodexAuth: false,
+    recheckCodexAuth: noop,
+    hosts: [],
+    dirSuggestions: { prefix: "", dirs: [] },
+    listDirs: noop,
+    createWorkspace: noop,
+    createProject: noop,
+    purgeArchived: noop,
+    sealProject: noop,
+    deleteProject: noop,
+    addAgent: vi.fn(),
+    interrupt: noop,
+    setUiDialogDraft: noop,
+    respondUiDialog: () => false,
+  };
+  const modal = () => (
+    <WorkspaceModals
+      dialogs={result.current}
+      projects={projects}
+      workspaces={workspaces}
+      connection={connection}
+    />
+  );
+  act(() => result.current.openAddAgent("sealed"));
+  const view = render(modal());
+  expect(view.queryByRole("dialog", { name: "Add Agent" })).toBeNull();
+
+  act(() => result.current.openAddAgent("active"));
+  view.rerender(modal());
+  expect(view.getByRole("dialog", { name: "Add Agent" })).toBeTruthy();
+  fireEvent.click(view.getByRole("button", { name: "Add" }));
+  expect(connection.addAgent).toHaveBeenCalledExactlyOnceWith(
+    "active",
+    "Kisara",
+    opus,
+    "k",
+    "#fff",
+    undefined,
+  );
+});
+
+it("does not treat a click event as a create-session path", () => {
+  const { result } = renderHook(() =>
+    useWorkspaceDialogs({ activeWsId: null, projects: [], pendingDialogs: [] }),
+  );
+  act(() => result.current.onCreateWorkspace("/repo"));
+  expect(result.current.base).toEqual({ kind: "createSession", path: "/repo" });
+  const onClick: () => void = result.current.onCreateWorkspace;
+  const view = render(<button onClick={onClick}>New session</button>);
+  fireEvent.click(view.getByRole("button", { name: "New session" }));
+  expect(result.current.base).toEqual({ kind: "createSession", path: undefined });
+});

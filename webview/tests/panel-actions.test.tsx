@@ -2,8 +2,7 @@
 // failed), a report to the lead — each a line of its own, not a step.
 import { describe, it, expect, vi } from "vitest";
 import { render, fireEvent } from "@testing-library/react";
-import { MessageItem } from "../src/App";
-import { SessionLinkContext } from "../src/chat/messages";
+import { MessageItem, SessionLinkContext } from "../src/chat/messages";
 import type { Message, StreamEvent } from "../src/domain/client";
 
 const call = (tool: string, content: string, over: Partial<StreamEvent> = {}): StreamEvent => ({

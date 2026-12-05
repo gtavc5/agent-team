@@ -6,12 +6,18 @@ import { deferred } from "./helpers/async";
 
 const jwt = (account: string) =>
   `test.${Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: account } })).toString("base64url")}.synthetic`;
-const registry = (timeoutMs?: number) => new QuotaAdapterRegistry(oauthAdapters(), timeoutMs);
-const context = (): OAuthQuotaContext => ({
-  hasOAuth: () => true,
-  token: (id) => Promise.resolve(id === "openai-codex" ? jwt("account-a") : "synthetic"),
-});
 const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
+function setup(impl?: (url: string, opts: RequestInit) => Promise<Response>, timeoutMs?: number) {
+  const fetcher = impl
+    ? vi.fn(impl)
+    : vi.fn<(url: string, opts: RequestInit) => Promise<Response>>();
+  vi.stubGlobal("fetch", fetcher);
+  const ctx: OAuthQuotaContext = {
+    hasOAuth: () => true,
+    token: (id) => Promise.resolve(id === "openai-codex" ? jwt("account-a") : "synthetic"),
+  };
+  return { fetcher, r: new QuotaAdapterRegistry(oauthAdapters(), timeoutMs), ctx };
+}
 const openai = {
   user_id: "private",
   email: "private",
@@ -39,10 +45,8 @@ afterEach(() => {
   vi.useRealTimers();
 });
 it("does not join a previous login’s pending read", async () => {
-  const ctx = context(),
-    r = registry();
   const first = deferred<Response>();
-  const fetcher = vi.fn((_url: string, opts: RequestInit) =>
+  const { fetcher, r, ctx } = setup((_url, opts) =>
     new Headers(opts.headers).get("chatgpt-account-id") === "account-a"
       ? first.promise
       : Promise.resolve(
@@ -51,7 +55,6 @@ it("does not join a previous login’s pending read", async () => {
           }),
         ),
   );
-  vi.stubGlobal("fetch", fetcher);
   const a = r.read("openai-codex", ctx);
   await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
   ctx.token = () => Promise.resolve(jwt("account-b"));
@@ -63,7 +66,7 @@ it("does not join a previous login’s pending read", async () => {
   expect(fetcher).toHaveBeenCalledTimes(2);
 });
 it("reads only the fixed OAuth usage endpoints, normalizes verified windows and strips account data", async () => {
-  const fetcher = vi.fn((url: string, opts: RequestInit) => {
+  const { fetcher, r, ctx } = setup((url, opts) => {
     expect(opts.redirect).toBe("error");
     expect(opts.body).toBeUndefined();
     expect(opts.method ?? "GET").toBe("GET");
@@ -77,9 +80,6 @@ it("reads only the fixed OAuth usage endpoints, normalizes verified windows and 
     expect(h.get("authorization")).toBe("Bearer synthetic");
     return Promise.resolve(Response.json(kimi));
   });
-  vi.stubGlobal("fetch", fetcher);
-  const r = registry();
-  const ctx = context();
   const [g, k] = await Promise.all(["openai-codex", "kimi-coding"].map((id) => r.read(id, ctx)));
   expect(g.groups).toEqual([
     {
@@ -100,11 +100,8 @@ it("reads only the fixed OAuth usage endpoints, normalizes verified windows and 
 });
 it("force bypasses a resolved same-login cache while forced in-flight reads still coalesce", async () => {
   vi.useFakeTimers();
-  const fetcher = vi.fn(() => Promise.resolve(Response.json(openai)));
-  vi.stubGlobal("fetch", fetcher);
-  const r = registry(),
-    ctx = context(),
-    id = "openai-codex";
+  const { fetcher, r, ctx } = setup(() => Promise.resolve(Response.json(openai)));
+  const id = "openai-codex";
   await r.read(id, ctx);
   expect(fetcher).toHaveBeenCalledTimes(1);
 
@@ -122,16 +119,13 @@ it("force bypasses a resolved same-login cache while forced in-flight reads stil
 });
 
 it("isolates a failed vendor and never exposes endpoint errors", async () => {
-  const fetcher = vi.fn((url: string) =>
+  const { fetcher, r, ctx } = setup((url) =>
     Promise.resolve(
       url.includes("kimi.com")
         ? Response.json(kimi)
         : new Response("private error", { status: 403 }),
     ),
   );
-  vi.stubGlobal("fetch", fetcher);
-  const r = registry(),
-    ctx = context();
   const results = await Promise.all(["openai-codex", "kimi-coding"].map((id) => r.read(id, ctx)));
   expect(results.map((r) => r.availability)).toEqual(["unavailable", "available"]);
   expect(fetcher).toHaveBeenCalledTimes(2);
@@ -140,10 +134,7 @@ it("isolates a failed vendor and never exposes endpoint errors", async () => {
 
 it("cancels one OAuth reader without canceling the other same-login reader", async () => {
   const result = deferred<Response>();
-  const fetcher = vi.fn((_url: string, _opts: RequestInit) => result.promise);
-  vi.stubGlobal("fetch", fetcher);
-  const r = registry();
-  const ctx = context();
+  const { fetcher, r, ctx } = setup(() => result.promise);
   const callers = [new AbortController(), new AbortController()];
   const reads = callers.map(({ signal }) => r.read("kimi-coding", ctx, signal));
   await nextTurn();
@@ -160,10 +151,7 @@ it("aborts an OAuth transport at its last caller’s deadline and ignores its la
   const deadline = new AbortController();
   const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
   const result = deferred<Response>();
-  const fetcher = vi.fn((_url: string, _opts: RequestInit) => result.promise);
-  vi.stubGlobal("fetch", fetcher);
-  const r = registry(5_000);
-  const ctx = context();
+  const { fetcher, r, ctx } = setup(() => result.promise, 5_000);
   const first = r.read("kimi-coding", ctx);
   await nextTurn();
   expect(fetcher).toHaveBeenCalledOnce();
@@ -180,10 +168,8 @@ it("aborts an OAuth transport at its last caller’s deadline and ignores its la
 
 it("does not fetch when cancellation arrives before the OAuth token resolves", async () => {
   const token = deferred<string>();
-  const ctx = { ...context(), token: vi.fn(() => token.promise) };
-  const fetcher = vi.fn();
-  vi.stubGlobal("fetch", fetcher);
-  const r = registry();
+  const { fetcher, r, ctx: base } = setup();
+  const ctx = { ...base, token: vi.fn(() => token.promise) };
   expect(await r.read("kimi-coding", { ...ctx, hasOAuth: () => false })).toMatchObject({
     reason: "not configured",
   });
@@ -201,13 +187,8 @@ it("does not fetch when cancellation arrives before the OAuth token resolves", a
 
 it("validates the shared quota snapshot contract before caching an OAuth sample", async () => {
   const invalid = { usages: { limit_5h: { used_ratio: 1.5 } } };
-  const fetcher = vi
-    .fn()
-    .mockResolvedValueOnce(Response.json(invalid))
-    .mockResolvedValueOnce(Response.json(kimi));
-  vi.stubGlobal("fetch", fetcher);
-  const r = registry();
-  const ctx = context();
+  const { fetcher, r, ctx } = setup();
+  fetcher.mockResolvedValueOnce(Response.json(invalid)).mockResolvedValueOnce(Response.json(kimi));
   expect(await r.read("kimi-coding", ctx)).toMatchObject({
     availability: "unavailable",
     groups: [],

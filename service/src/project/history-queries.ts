@@ -1,23 +1,326 @@
-import type { EntryInfo, EntryText, SessionRow, SqlValue } from "../workspace/history-index";
+import * as fs from "fs";
+import * as path from "path";
+import { gitStatus, gitWorktrees } from "../repo/git";
+import type {
+  EntryInfo,
+  EntryKind,
+  EntryText,
+  SessionRow,
+  SqlValue,
+} from "../workspace/history-index";
 import type { HistoryService } from "../workspace/history-service";
+import { originLabel, type Workspace } from "../workspace/workspace";
+import { issueSummary } from "./issue-board";
+import type { IssueStore } from "./issues";
+import type { ObjectiveStore } from "./objectives";
+import { canonicalPath, containsFolder, sameRoot } from "./paths";
+import { INTERRUPTED, oneLine, projectLead, projectMembers, sessionState } from "./session-view";
+import type { Project, ProjectStore } from "./store";
+import type { PanelApi } from "./tools";
 
+type QueryTools = Pick<
+  PanelApi,
+  "projectStatus" | "searchHistory" | "readSession" | "readEntry" | "queryHistory" | "listProjects"
+>;
+
+interface ProjectQueryDeps {
+  baseDir: string;
+  store: ProjectStore;
+  host: {
+    workspaces(): Iterable<Workspace>;
+    workspace(id: string): Workspace | undefined;
+    loadWorkspace(workspace: Workspace): boolean;
+    history: HistoryService;
+  };
+  objectives: {
+    files(id: string): ObjectiveStore;
+    sessionWork(id: string): Map<string, string[]>;
+    listObjectives: PanelApi["listObjectives"];
+  };
+  issuesFor: (id: string) => IssueStore;
+}
+
+export function projectQueries(deps: ProjectQueryDeps): QueryTools {
+  const { baseDir, store, host, objectives, issuesFor } = deps;
+  // How much the board and the notes hold: what every agent reading them
+  // reads.
+  async function size(projectId: string): Promise<string> {
+    const { board, archive } = objectives.files(projectId).sizes();
+    const issues = issuesFor(projectId).size();
+    const notes = await folderSize(store.notesDir(projectId));
+    const describe = ({ files, bytes }: { files: number; bytes: number }, unit = "file") =>
+      `${files} ${unit}${files === 1 ? "" : "s"}, ${Math.ceil(bytes / 1024)} KB`;
+    return [
+      `- objectives: ${describe(board)}${archive.files ? `; archive: ${describe(archive)}` : ""}`,
+      `- issues: ${describe(issues, "module")}`,
+      `- notes: ${describe(notes)}`,
+    ].join("\n");
+  }
+
+  // Any session, by its id: one is only known from a search or a message.
+  function readable(sessionId: string): Workspace {
+    const w = host.workspace(sessionId);
+    if (!w) throw new Error(`No session ${sessionId}`);
+    return w;
+  }
+
+  // The project a history tool reads: its own, another by name or id, or
+  // none for every session ("*").
+  function target(projectId: string, project?: string): Project | null {
+    if (project === undefined) return store.require(projectId);
+    if (project === "*") return null;
+    const all = store.list();
+    const byId = all.find((p) => p.id === project);
+    if (byId) return byId;
+    const named = all.filter((p) => p.name.toLowerCase() === project.toLowerCase());
+    if (named.length === 1) return named[0];
+    const list = all.map((p) => `${p.id} "${p.name}"`).join(", ");
+    throw new Error(
+      named.length
+        ? `"${project}" names ${named.length} projects; give the id: ${list}`
+        : `No project "${project}": ${list}`,
+    );
+  }
+
+  // What the history tools reach: a project's sessions, its lead's included,
+  // and the archived ones of no project in its folders; or every session.
+  async function scope(target: Project | null, session?: string): Promise<Workspace[]> {
+    if (session) return [readable(session)];
+    const sessions = target ? projectMembers(host.workspaces(), target.id) : [...host.workspaces()];
+    // A project's history includes archived sessions with no project in its folders.
+    const root = target && store.require(target.id).root;
+    if (root) {
+      const roots = await gitWorktrees(root);
+      for (const w of host.workspaces()) {
+        if (!w.isArchived || w.projectLink) continue;
+        const cwd = canonicalPath(w.cwd);
+        if (roots.some((r) => containsFolder(canonicalPath(r), cwd))) sessions.push(w);
+      }
+    }
+    return (target ? [...new Set(sessions)] : sessions).sort(
+      (a, b) => b.lastActivityAt - a.lastActivityAt,
+    );
+  }
+
+  return {
+    async projectStatus(projectId) {
+      const project = store.require(projectId);
+      const out = [
+        `# ${project.name}`,
+        project.root ? `Repository: ${project.root}` : "No Git repository.",
+        `Notes: ${store.notesDir(projectId)}`,
+        "",
+        "## Worktrees",
+      ];
+      const sessions = projectMembers(host.workspaces(), projectId).filter(
+        (w) => w.projectLink?.role === "worker",
+      );
+      for (const wt of project.root ? await gitWorktrees(project.root) : []) {
+        const git = await gitStatus(wt);
+        // Which live sessions work there: a worktree no one uses can be reused.
+        const users = projectMembers(host.workspaces(), projectId).filter(
+          (w) => !w.isArchived && sameRoot(w.cwd, wt),
+        );
+        const use = users.length
+          ? `in use by ${users
+              .map(
+                (w) =>
+                  `${w.id} (${sessionState(w)}${w.projectLink?.unreported ? ", the user's own: not yours to reuse" : ""})`,
+              )
+              .join(", ")}`
+          : "free";
+        out.push(
+          git
+            ? `- ${wt} — ${git.branch ?? "detached"}, ${git.dirty} uncommitted, ahead ${git.ahead}, behind ${git.behind}; ${use}`
+            : `- ${wt}; ${use}`,
+        );
+      }
+      out.push("", "## Sessions");
+      if (sessions.length === 0) out.push("(none)");
+      const workBySession = objectives.sessionWork(projectId);
+      for (const w of sessions) {
+        const last = w.messagesLoaded
+          ? [...w.getMessages()].reverse().find((m) => m.kind === "agent")
+          : undefined;
+        const cut = last && (last.status === "error" || last.content.endsWith(INTERRUPTED));
+        const state = `${sessionState(w)}${cut ? ", its last turn did not finish" : ""}`;
+        const dialog = w.hasPendingDialogs ? "; pending dialog waiting for the user" : "";
+        const tasks = workBySession.get(w.id);
+        const linked = tasks?.length ? ` — tasks: ${tasks.join(", ")}` : "";
+        const excerpt = last ? ` — last reply: ${oneLine(last.content, 160)}` : "";
+        const own = w.projectLink?.unreported ? " (the user's own: does not report to you)" : "";
+        out.push(`- ${w.id} "${w.name}"${own} in ${w.cwd} — ${state}${dialog}${linked}${excerpt}`);
+      }
+      const active = objectives.listObjectives(projectId, { status: "active" });
+      const issues = issueSummary(issuesFor(projectId).list());
+      out.push(
+        `\n## Active objectives\n${active}`,
+        `\n## Issues\n${issues}`,
+        `\n## Size\n${await size(projectId)}`,
+      );
+      return out.join("\n");
+    },
+
+    async searchHistory(projectId, args) {
+      const { project, session, folder, query, in: requestedKinds, ...search } = args;
+      const selected = target(projectId, project);
+      const base = selected ?? store.require(projectId);
+      const within =
+        folder && path.resolve(base.root ?? projectLead(host, base)?.cwd ?? baseDir, folder);
+      const sessions = (await scope(selected, session)).filter(
+        (w) => !within || containsFolder(within, w.cwd),
+      );
+      const names = new Map(sessions.map((w) => [w.id, w.name]));
+      const kinds: EntryKind[] =
+        requestedKinds ??
+        (search.call ? ["tool_output"] : search.tool ? ["tool_call", "tool_output"] : ["said"]);
+      const terms = queryTerms(query ?? "");
+      const result = await host.history.search({
+        ...search,
+        terms,
+        kinds,
+        sessions: sessions.map((w) => w.id),
+      });
+      const listed = terms.length === 0 && !search.regex;
+      const out = result.hits.map((h) => {
+        const call = h.call ? ` · output of #${h.call.entry}: ${oneLine(h.call.head, 100)}` : "";
+        const lines = [`- ${entryHeader(h, names.get(h.session))}${call}`];
+        let last = -1;
+        for (const l of h.lines) {
+          if (search.context && last >= 0 && l.n > last + 1) lines.push("  --");
+          lines.push(`  ${l.n}${l.match || listed ? ":" : "-"} ${l.text}`);
+          last = l.n;
+        }
+        if (h.moreLines)
+          lines.push(`  (+${h.moreLines} more ${listed ? "lines" : "matching lines"})`);
+        return lines.join("\n");
+      });
+      if (result.more) out.push(`(more: offset ${search.offset + search.limit})`);
+      if (out.length === 0) {
+        out.push(`(nothing matches in ${kinds.join(", ")})`);
+        const elsewhere = Object.entries(result.elsewhere ?? {});
+        if (elsewhere.length) {
+          out.push(
+            `(it does in ${elsewhere.map(([k, n]) => `${n} ${k}`).join(", ")} entries: ask with in)`,
+          );
+        }
+        if (result.tools) out.push(`(the tools used there: ${result.tools.join(", ") || "none"})`);
+      }
+      if (result.pending)
+        out.push(`(the index is catching up: ${result.pending} messages are not searchable yet)`);
+      return out.join("\n");
+    },
+
+    async readEntry(_projectId, entry, from, count, fromChar) {
+      const e = await host.history.read(entry, from, count, fromChar);
+      if (!e) throw new Error(`No entry #${entry}`);
+      return formatEntryPage(e, readable(e.session).name, fromChar);
+    },
+
+    async readSession(_, sessionId, count, around, tools, start) {
+      const w = readable(sessionId);
+      if (!host.loadWorkspace(w)) throw new Error(`"${w.name}" cannot be loaded`);
+      const agents = new Map([...w.agents.values()].map((a) => [a.info.id, a.info.name]));
+      const messages = w.getMessages().filter((x) => x.kind !== "system");
+      const at = around ? messages.findIndex((m) => m.id === around) : -1;
+      if (around && at < 0) throw new Error(`No message ${around} in "${w.name}"`);
+      const shown =
+        at >= 0
+          ? messages.slice(Math.max(0, at - 5), at + 6)
+          : start
+            ? messages.slice(0, count)
+            : messages.slice(-count);
+      const out = [
+        `Session ${w.id} "${w.name}" in ${w.cwd} — ${sessionState(w)} · ${messages.length} messages`,
+      ];
+      const entries = new Map<string, Array<EntryInfo & { head: string }>>();
+      for (const e of await host.history.entries(
+        w.id,
+        shown.map((m) => m.id),
+      )) {
+        const list = entries.get(e.message) ?? [];
+        list.push(e);
+        entries.set(e.message, list);
+      }
+      for (const m of shown) {
+        const who = m.from
+          ? originLabel(m.from)
+          : m.kind === "user"
+            ? "user"
+            : (agents.get(m.agentId ?? "") ?? "agent");
+        const calls = (m.events ?? []).filter((e) => e.kind === "tool_use").length;
+        const list = entries.get(m.id);
+        const said = list?.find((e) => e.kind === "said" && e.depth === 0);
+        out.push(
+          "",
+          `--- ${who} · ${new Date(m.timestamp).toISOString()} · ${m.status}${calls ? ` · ${calls} tool calls` : ""} · ${m.id}`,
+          m.content.length > 3000
+            ? `${m.content.slice(0, 3000)} …(truncated${said ? `: read_entry #${said.entry}` : ""})`
+            : m.content,
+        );
+        if (!tools) continue;
+        if (!list && m.events?.length) out.push("  (not indexed yet)");
+        const others = list?.filter((e) => e !== said) ?? [];
+        for (const e of others.slice(0, ENTRIES_SHOWN)) {
+          out.push(
+            `  #${e.entry} ${entryLabel(e)} · ${e.lineCount} lines${e.head ? ` · ${oneLine(e.head, 120)}` : ""}`,
+          );
+        }
+        if (others.length > ENTRIES_SHOWN)
+          out.push(
+            `  (+${others.length - ENTRIES_SHOWN} more: search_history with session ${w.id} and message ${m.id})`,
+          );
+      }
+      return out.join("\n");
+    },
+
+    // One read-only SQL statement over the histories search_history reaches.
+    async queryHistory(projectId, query, project) {
+      const sessions: SessionRow[] = (await scope(target(projectId, project))).map((w) => ({
+        id: w.id,
+        name: w.name,
+        cwd: w.cwd,
+        project: w.projectLink ? (store.get(w.projectLink.projectId)?.name ?? null) : null,
+        role: w.projectLink?.role ?? null,
+        created_at: w.createdAt,
+        last_active: w.lastActivityAt,
+        archived_at: w.archivedAt,
+      }));
+      return queryHistoryTable(host.history, query, sessions);
+    },
+
+    listProjects(projectId) {
+      store.require(projectId);
+      const others = store.list().filter((p) => p.id !== projectId);
+      if (others.length === 0) return "(no other projects)";
+      return others
+        .map((p) => {
+          const lead = projectLead(host, p);
+          return `- ${p.id} "${p.name}" — ${p.root ?? "no Git repository"} — lead ${lead ? sessionState(lead) : "missing"}${p.archivedAt ? " — archived" : ""}`;
+        })
+        .join("\n");
+    },
+  };
+}
+
+const ENTRIES_SHOWN = 60;
 // A long result must tell the reader where to resume, including inside a single line.
 const LINE_CAP = 4000;
 const OUTPUT_CAP = 60_000;
 const CELL_CAP = 1000;
 const SQL_ROWS = 200;
 
-export function entryLabel(e: Pick<EntryInfo, "kind" | "role" | "tool" | "depth">): string {
+function entryLabel(e: Pick<EntryInfo, "kind" | "role" | "tool" | "depth">): string {
   const what =
     e.kind === "said" ? `said by ${e.role ?? "?"}` : e.tool ? `${e.kind} ${e.tool}` : e.kind;
   return e.depth > 0 ? `${what}, in a subagent` : what;
 }
 
-export function entryHeader(e: EntryInfo, name: string | undefined): string {
+function entryHeader(e: EntryInfo, name: string | undefined): string {
   return `#${e.entry} · ${e.session} "${name ?? "?"}" · ${new Date(e.ts).toISOString()} · ${entryLabel(e)} · message ${e.message}`;
 }
 
-export function formatEntryPage(e: EntryText, name: string, fromChar: number): string {
+function formatEntryPage(e: EntryText, name: string, fromChar: number): string {
   if (e.lines.length === 0) return `#${e.entry} has ${e.lineCount} lines`;
   const out: string[] = [];
   let size = 0;
@@ -33,14 +336,12 @@ export function formatEntryPage(e: EntryText, name: string, fromChar: number): s
     size += piece.length;
   }
   const last = e.from + out.length - 1;
-  return [
-    `${entryHeader(e, name)} — lines ${e.from}–${last} of ${e.lineCount}`,
-    ...out,
-    ...(last < e.lineCount ? [`(more: from_line ${last + 1})`] : []),
-  ].join("\n");
+  out.unshift(`${entryHeader(e, name)} — lines ${e.from}–${last} of ${e.lineCount}`);
+  if (last < e.lineCount) out.push(`(more: from_line ${last + 1})`);
+  return out.join("\n");
 }
 
-export async function queryHistoryTable(
+async function queryHistoryTable(
   history: HistoryService,
   query: string,
   sessions: SessionRow[],
@@ -57,4 +358,32 @@ export async function queryHistoryTable(
     ...r.rows.map((row) => r.columns.map((c) => cell(row[c])).join("\t")),
     `(${r.rows.length} rows${r.truncated ? `, stopped at ${SQL_ROWS}: narrow it or page with limit/offset` : ""})`,
   ].join("\n");
+}
+
+// Files under a folder and their bytes; dot files (an editor's) left out.
+async function folderSize(dir: string): Promise<{ files: number; bytes: number }> {
+  const out = { files: 0, bytes: 0 };
+  const entries = await fs.promises.readdir(dir, { withFileTypes: true }).catch(() => []);
+  for (const e of entries) {
+    if (e.name.startsWith(".")) continue;
+    const at = path.join(dir, e.name);
+    if (e.isDirectory()) {
+      const sub = await folderSize(at);
+      out.files += sub.files;
+      out.bytes += sub.bytes;
+    } else if (e.isFile()) {
+      try {
+        out.bytes += (await fs.promises.stat(at)).size;
+        out.files++;
+      } catch {
+        // Gone since it was listed.
+      }
+    }
+  }
+  return out;
+}
+
+// Words, and "quoted phrases" kept whole.
+function queryTerms(query: string): string[] {
+  return [...query.matchAll(/"([^"]+)"|(\S+)/g)].map((m) => m[1] ?? m[2]);
 }

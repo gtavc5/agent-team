@@ -19,6 +19,7 @@ import type {
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isOutstandingSubagentStatus } from "../../../shared/subagent-status";
+import { toolCallFor } from "../../../shared/stream-projection";
 import { applyExtensionUi } from "../../../shared/extension-ui";
 import { validatePiAttachments } from "../session/pi-storage";
 import {
@@ -60,7 +61,6 @@ import {
 } from "../config/presets";
 
 import {
-  RETRY_PROGRESS_KINDS,
   clearRetry,
   clearLiveTiming,
   findMessageEvent,
@@ -69,7 +69,6 @@ import {
   projectSubagentEvent,
   projectToolResult,
   projectLiveProgress,
-  toolCallFor,
   withoutLiveTiming,
 } from "./stream-projection";
 
@@ -663,7 +662,7 @@ export class Workspace {
         if (found && found.message !== entry.currentMsg) {
           const { message: owner, event: call } = found;
           const start = { ...event, contentOffset: call.contentOffset };
-          owner.events!.push(start);
+          owner.events = [...owner.events!, start];
           this.streamed(owner, start);
           this.cb?.onSaveNow?.();
           return;
@@ -728,11 +727,10 @@ export class Workspace {
         return;
       }
       if (event.kind === "retry" && !event.content) {
-        if (entry.currentMsg && clearRetry(entry.currentMsg))
+        if (entry.currentMsg && clearRetry(entry.currentMsg, event))
           this.streamed(entry.currentMsg, event);
         return;
       }
-      if (entry.currentMsg && RETRY_PROGRESS_KINDS.has(event.kind)) clearRetry(entry.currentMsg);
 
       // Nothing in flight: a late tool result belongs to the call that
       // made it, and a banner (CLI notice, post-turn compaction, hook
@@ -764,9 +762,8 @@ export class Workspace {
         if (event.kind === "subagent_start") {
           const msg = this.makeAgentMsg(agentId);
           this.pushMessage(msg);
-          event.contentOffset = 0;
-          msg.events!.push(event);
-          this.streamed(msg, event);
+          const { projected } = projectReplyEvent(this.messages, msg, event);
+          this.streamed(msg, projected);
           this.settle(msg);
           return;
         }
@@ -783,14 +780,6 @@ export class Workspace {
 
       // text comes via text_delta streaming; finalized text event is redundant
       if (event.kind === "text") return;
-      if (event.kind === "thinking_tokens") {
-        const msg = entry.currentMsg;
-        if (!msg) return;
-        const block = lastThinking(msg.events!);
-        if (block && block.tokens == null) block.tokens = event.tokens;
-        this.streamed(msg, event);
-        return;
-      }
       if (event.kind === "result") {
         // Stop wins the visible outcome but cannot waive the polluted-process fence.
         if (acp) this.dispatcher.isolateAcp(entry, acp, false);
@@ -824,7 +813,7 @@ export class Workspace {
           entry.currentMsg.status = "done";
           clearLiveTiming(entry.currentMsg);
           // The retry succeeded; "API retry 2/10 in 5s" is no longer true.
-          clearRetry(entry.currentMsg);
+          clearRetry(entry.currentMsg, event);
           this.recordTerminalContext(entry, entry.currentMsg, event.context, contextPending);
           if (event.effort) entry.currentMsg.effort = event.effort;
           if (event.thinking) entry.currentMsg.thinking = event.thinking;
@@ -885,7 +874,10 @@ export class Workspace {
         if (confirmed && progress) entry.lastEnvelope = undefined;
         const recovery = acp && this.dispatcher.isolateAcp(entry, acp, progress);
         if (recovery?.repeated)
-          event.content += " Automatic retry failed; no further retry will run.";
+          event = {
+            ...event,
+            content: event.content + " Automatic retry failed; no further retry will run.",
+          };
         const failedWorkerTurn =
           activeTurn &&
           input &&
@@ -898,7 +890,6 @@ export class Workspace {
         if (failedWorkerTurn) {
           (entry.pendingTurnFailures ??= []).push({ inputId: input.id, replyId: msg.id });
         }
-        clearRetry(msg);
         // The model saw the prompt a waiting retry would send: it carries on.
         if (!confirmed && !acp && entry.retryPending && answered(msg))
           entry.lastEnvelope = undefined;
@@ -906,12 +897,14 @@ export class Workspace {
         this.recordResult("failed");
         clearLiveTiming(msg);
         this.recordTerminalContext(entry, msg, event.context, contextPending);
-        event.contentOffset = msg.content.length;
-        msg.events!.push(event);
+        const { projected } = projectReplyEvent(this.messages, msg, {
+          ...event,
+          contentOffset: msg.content.length,
+        });
         this.touch([msg.id]);
         if (confirmed)
           this.cb?.onRateLimit?.(this.id, agentId, { resetsAt: limit.resetsAt, turnFinal: true });
-        this.streamed(msg, event);
+        this.streamed(msg, projected);
         this.finishMessage(msg, "error", definedFields({ context: msg.context }));
         this.cb?.onLeadTerminal?.(
           this,
@@ -930,12 +923,12 @@ export class Workspace {
         this.streamSubagent(msg, event);
         return;
       }
-      const owner = projectReplyEvent(this.messages, msg, event);
+      const { owner, projected } = projectReplyEvent(this.messages, msg, event);
       if (owner === msg && event.kind === "compact" && event.context !== undefined) {
         this.updateLastContext(entry, event.context);
       }
-      if (owner === msg) this.streamed(msg, event);
-      else this.streamLateToolResult(owner, event);
+      if (owner === msg) this.streamed(msg, projected);
+      else this.streamLateToolResult(owner, projected);
     };
   }
 
@@ -2097,11 +2090,6 @@ function concludingText(msg: Message): boolean {
     }
   }
   return !!msg.content.slice(after).trim();
-}
-
-function lastThinking(events: StreamEvent[]): StreamEvent | undefined {
-  for (let i = events.length - 1; i >= 0; i--) if (events[i].kind === "thinking") return events[i];
-  return undefined;
 }
 
 const NO_ACTIVE_SESSION = "No active session — send a message first to start a session.";

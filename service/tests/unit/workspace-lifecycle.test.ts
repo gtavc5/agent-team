@@ -193,10 +193,15 @@ it("snapshots the active timer but not live thinking or transient persistence", 
   expect(JSON.stringify(ws.getState())).not.toContain("liveThinkingSince");
   emit({ kind: "thinking", content: "finished", durationMs: 500 });
   emit({ kind: "tool_use", content: "Read", toolUseId: "read" });
+  const before = reply.events!;
   emit({ kind: "thinking_tokens", content: "", tokens: 42 });
   expect(timing()).toEqual([undefined, undefined]);
   clock.mockReturnValue(10000);
   emit({ kind: "tool_result", content: "OK", toolUseId: "read" });
+  expect(ws.messages.find((m) => m.id === reply.id)).toBe(reply);
+  expect(reply.events).not.toBe(before);
+  expect(before[0].tokens).toBeUndefined();
+  expect(before[1].toolResult).toBeUndefined();
   expect(timing()).toEqual([10000, undefined]);
   expect(JSON.stringify(ws.getState())).not.toContain("waitingSince");
   emit({ kind: "result", content: "" });
