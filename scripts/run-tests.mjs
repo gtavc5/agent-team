@@ -1,20 +1,31 @@
 import { fork, spawn } from "node:child_process";
 import { createRequire } from "node:module";
-import { availableParallelism } from "node:os";
+import { availableParallelism, totalmem } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { formatTestLocFailure, measureTestLoc } from "./test-loc-ratio.mjs";
-import { entryHint, rerunCommand, useNativeReporter } from "./test-reporter.mjs";
+import { entryHint, isCI, rerunCommand, useNativeReporter } from "./test-reporter.mjs";
+import { browserWorkers, jobPreload, workerSlots, withTestLock } from "./test-resources.mjs";
 
 const [workspace, tier, ...args] = process.argv.slice(2);
 const script = fileURLToPath(import.meta.url);
 const repo = dirname(dirname(script));
 
-function runAsync(args, cwd) {
+function runAsync(args, cwd, env = process.env) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, args, { cwd, stdio: "inherit" });
+    const child = spawn(process.execPath, [...jobPreload(), ...args], {
+      cwd,
+      env,
+      stdio: "inherit",
+    });
     child.once("error", reject);
     child.once("close", (code) => resolve(code ?? 1));
+  });
+}
+
+function buildPiExtensions() {
+  return runAsync(["esbuild.mjs", "--pi-extensions-only"], join(repo, "service"), {
+    ...process.env,
+    YAAT_BUILD_OUT_DIR: join(repo, "dist"),
   });
 }
 
@@ -26,22 +37,39 @@ async function timed(label, run) {
 }
 
 async function runRoot() {
-  const workspaceRun = (workspace, tier, flags = []) =>
-    runWorkspace(workspace, tier, flags, join(repo, workspace));
+  const workspaceRun = (workspace, suite, flags = []) =>
+    runWorkspace(workspace, suite, flags, join(repo, workspace), tier === "ci" || tier === "slow");
   const parallel = async (...runs) => (await Promise.all(runs)).find(Boolean) ?? 0;
-  const workers = Math.max(1, Math.min(4, Math.ceil(availableParallelism() / 3)));
+  const workers = !(tier === "ci" && isCI(process.env))
+    ? Math.max(1, Math.min(4, Math.floor(workerSlots() / 2)))
+    : Math.max(1, Math.min(4, Math.ceil(availableParallelism() / 3)));
+  const pools = async (...jobs) => {
+    if (isCI(process.env) || workerSlots() > 1) return parallel(...jobs.map((run) => run()));
+    for (const run of jobs) {
+      const failure = await run();
+      if (failure) return failure;
+    }
+    return 0;
+  };
   const workerFlag = `--maxWorkers=${workers}`;
   const tooling = () =>
     runAsync(
-      ["--test", "scripts/capture-tooling.test.ts", "scripts/test-loc-ratio.test.mjs"],
+      [
+        "--test",
+        "scripts/capture-tooling.test.ts",
+        "scripts/test-loc-ratio.test.mjs",
+        "scripts/test-resources.test.mjs",
+      ],
       repo,
     );
-  const browser = () => workspaceRun("webview", "browser", ["--from-suite", workerFlag]);
+  const chromiumWorkers = tier === "ci" && isCI(process.env) ? workers : browserWorkers();
+  const browser = () =>
+    workspaceRun("webview", "browser", ["--from-suite", `--maxWorkers=${chromiumWorkers}`]);
   const browserE2e = (files) =>
     workspaceRun("service", "e2e", [
       "--from-suite",
       "--fileParallelism",
-      `--maxWorkers=${Math.min(2, workers)}`,
+      `--maxWorkers=${Math.min(2, chromiumWorkers)}`,
       ...files,
     ]);
   switch (tier) {
@@ -52,16 +80,26 @@ async function runRoot() {
         (args.length ? 0 : tooling())
       );
     case "fast": {
-      const failure = formatTestLocFailure(measureTestLoc(repo));
-      if (failure) {
-        console.error(failure);
-        return 1;
-      }
-      // Preserve CLI behavior (including native reporter stdout) for explicit arguments.
+      const guard = async () => {
+        const { assessTestLoc, measureTestLoc } = await import("./test-loc-ratio.mjs");
+        const { level, message } = assessTestLoc(measureTestLoc(repo));
+        if (message) console.error(message);
+        return level === "error" ? 1 : 0;
+      };
       if (args.length)
-        return (await workspaceRun("service", tier, args)) || workspaceRun("webview", tier, args);
+        return (
+          (await guard()) ||
+          (await workspaceRun("service", tier, args)) ||
+          workspaceRun("webview", tier, args)
+        );
       return timed("fast", () =>
-        parallel(workspaceRun("service", tier), workspaceRun("webview", tier)),
+        parallel(
+          pools(
+            () => workspaceRun("service", tier),
+            () => workspaceRun("webview", tier),
+          ),
+          guard(),
+        ),
       );
     }
     case "browser":
@@ -83,24 +121,33 @@ async function runRoot() {
           "journey-mermaid.test.ts",
           "journey-pilot-subagent.test.ts",
         ]);
-      return timed("slow", () =>
-        parallel(
-          runAsync([npm, "run", "check"], repo),
-          workspaceRun("service", "unit", [
-            workerFlag,
-            "--exclude",
-            "**/{deployment-scripts,deterministic-process-exit,export-anon-corpus,git-env,test-output-governance}.test.*",
-          ]),
-          workspaceRun("webview", "unit", [
-            workerFlag,
-            "--exclude",
-            "**/{queue-journey,telemetry,pwa,browser-server,events,format,textKeys}.test.*",
-          ]),
-          browser(),
-          stabilityE2e(),
-          tooling(),
-        ),
-      );
+      const units = () =>
+        pools(
+          () =>
+            workspaceRun("service", "unit", [
+              workerFlag,
+              "--exclude",
+              "**/{deterministic-process-exit,export-anon-corpus,git-env,test-output-governance}.test.*",
+            ]),
+          () =>
+            workspaceRun("webview", "unit", [
+              workerFlag,
+              "--exclude",
+              "**/{queue-journey,telemetry,pwa,browser-server,events,format,textKeys}.test.*",
+            ]),
+          tooling,
+        );
+      const check = () => runAsync([npm, "run", "check"], repo);
+      return timed("slow", async () => {
+        const built = await buildPiExtensions();
+        if (built) return built;
+        if (
+          totalmem() <= 24 * 2 ** 30 ||
+          workerSlots() < 2 * workers + chromiumWorkers + Math.min(2, chromiumWorkers)
+        )
+          return (await check()) || (await units()) || (await browser()) || stabilityE2e();
+        return parallel(check(), units(), browser(), stabilityE2e());
+      });
     }
     case "ci": {
       const npm = process.env.npm_execpath;
@@ -125,18 +172,30 @@ async function runRoot() {
         }
         const windows = process.platform === "win32";
         const tags = windows ? "!shutdown-stress and !offline-migration" : "!shutdown-stress";
-        const units = parallel(
-          workspaceRun("service", "unit", [workerFlag, `--tagsFilter=${tags}`]),
-          workspaceRun("webview", "unit", [workerFlag]),
-        );
-        const browserReliability = async () =>
-          (await chromiumReady) ||
-          (await browser()) ||
-          // On a warm Windows runner Chromium is ready before the units finish.
-          // Let those release their workers before the full-stack browser journeys.
-          (windows && (await units)) ||
-          (await browserE2e(["demo-browser.test.ts", "journey-", "telemetry-browser.test.ts"]));
-        const common = await parallel(units, browserReliability(), tooling());
+        const units = () =>
+          pools(
+            () => workspaceRun("service", "unit", [workerFlag, `--tagsFilter=${tags}`]),
+            () => workspaceRun("webview", "unit", [workerFlag]),
+          );
+        const journeys = () =>
+          browserE2e(["demo-browser.test.ts", "journey-", "telemetry-browser.test.ts"]);
+        const common = await (async () => {
+          if (!isCI(process.env))
+            return (
+              (await chromiumReady) ||
+              (await units()) ||
+              (await tooling()) ||
+              (await browser()) ||
+              journeys()
+            );
+          const runningUnits = units();
+          const browserReliability = async () =>
+            (await chromiumReady) ||
+            (await browser()) ||
+            (windows && (await runningUnits)) ||
+            journeys();
+          return parallel(runningUnits, browserReliability(), tooling());
+        })();
         if (common) return common;
         // The Windows migrator must refuse ANY running YAAT process; the host is now idle.
         if (windows)
@@ -159,7 +218,7 @@ async function runRoot() {
   throw new Error(`Unknown test tier: ${tier}`);
 }
 
-async function runWorkspace(workspace, tier, input, cwd = process.cwd()) {
+async function runWorkspace(workspace, tier, input, cwd = process.cwd(), built = false) {
   const args = [...input];
   const require = createRequire(join(cwd, "package.json"));
   const vitest = dirname(require.resolve("vitest/package.json"));
@@ -171,6 +230,8 @@ async function runWorkspace(workspace, tier, input, cwd = process.cwd()) {
   }[tier];
   const fromSuite = args[0] === "--from-suite";
   if (fromSuite) args.shift();
+  if (tier === "browser" && !fromSuite && !args.some((arg) => /^--maxWorkers(?:=|$)/.test(arg)))
+    args.unshift(`--maxWorkers=${browserWorkers()}`);
   const flags = [...(config ? ["--config", config] : []), ...args];
   const delimiter = flags.indexOf("--");
   const cliFlags = flags.slice(0, delimiter < 0 ? undefined : delimiter);
@@ -179,6 +240,10 @@ async function runWorkspace(workspace, tier, input, cwd = process.cwd()) {
   // Vitest 5 handles --version only on the root command, not `vitest run`.
   if (cliFlags.some((arg) => arg === "-v" || arg === "--version"))
     return runAsync([cli, "--version"], cwd);
+  if (!built && workspace === "service" && (tier === "unit" || tier === "e2e")) {
+    const result = await buildPiExtensions();
+    if (result) return result;
+  }
   const { filter, options } = args.length
     ? (await import(pathToFileURL(require.resolve("vitest/node")).href)).parseCLI([
         "vitest",
@@ -206,6 +271,7 @@ async function runWorkspace(workspace, tier, input, cwd = process.cwd()) {
     `--reporter=${join(repo, "scripts/test-reporter.mjs").replaceAll("\\", "/")}`,
   ]);
   const child = fork(cli, ["run", ...flags], {
+    execArgv: jobPreload(),
     cwd,
     env: {
       ...process.env,
@@ -226,4 +292,6 @@ async function runWorkspace(workspace, tier, input, cwd = process.cwd()) {
   });
 }
 
-process.exitCode = await (workspace === "root" ? runRoot() : runWorkspace(workspace, tier, args));
+process.exitCode = await withTestLock(tier, () =>
+  workspace === "root" ? runRoot() : runWorkspace(workspace, tier, args),
+);

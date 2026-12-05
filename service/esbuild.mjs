@@ -55,6 +55,7 @@ if (watch) {
   await Promise.all(contexts.map((context) => context.watch()));
   console.log("Watching for changes...");
 } else {
-  await Promise.all(builds.map((build) => esbuild.build(build)));
-  console.log("Server and Pi extensions built.");
+  const selected = process.argv.includes("--pi-extensions-only") ? builds.slice(1) : builds;
+  await Promise.all(selected.map((build) => esbuild.build(build)));
+  if (selected === builds) console.log("Server and Pi extensions built.");
 }

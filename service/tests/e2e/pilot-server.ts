@@ -20,7 +20,13 @@ export function sandboxAgent(root: string, cwd: string, id = "pilot-agent"): Age
     color: "#668899",
     isDefault: true,
     session: {
-      config: { backend: "pi", cwd, model: pilotModel, piAgentDir: join(root, "agent-home") },
+      config: {
+        backend: "pi",
+        cwd,
+        model: pilotModel,
+        piBridgeExtensionPath: "fixture",
+        piAgentDir: join(root, "agent-home"),
+      },
       sessionId: null,
       usage: {
         input_tokens: 0,

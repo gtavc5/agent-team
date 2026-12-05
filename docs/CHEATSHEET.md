@@ -112,3 +112,5 @@ Run from the repository root in a development checkout (not an installed checkou
 | Local stability, browser geometry and journeys           | `npm run test:slow`                                           |
 | Cross-platform reliability, including build and Chromium | `npm run test:ci`                                             |
 | Build UI then server                                     | `npm run build`                                               |
+
+Local Slow, Browser, E2E and CI commands share one lock per OS user, including workspace-level commands. The waiting runner prints the holder's PID and checkout. Set `YAAT_TEST_LOCK=0` to bypass the lock. CI runners keep their own scheduling. Local worker pools use CPU and physical memory to budget parallelism. Use `YAAT_TEST_MAX_WORKERS` to lower the worker budget. On hosts with 24 GiB or less, Slow separates checks, units, browser tests and built browser journeys.
