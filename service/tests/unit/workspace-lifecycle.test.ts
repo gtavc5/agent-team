@@ -12,30 +12,25 @@ import { HostSessionHandle } from "../../src/session/handle";
 import { LocalHost } from "../../src/session/host";
 import type { SessionConfig, StreamEvent } from "../../src/session/types";
 
-// Like ClaudeSession: abort() clears the running flag synchronously.
-class WakeSession extends FakeSession {
-  abort(): void {
-    this.isRunning = false;
-  }
-  get wakeDue(): boolean {
-    return this.pendingWake !== null && !this.isRunning;
-  }
-  pendingWake: { prompt: string; reason: string } | null = null;
-  takeWake() {
-    const w = this.pendingWake;
-    this.pendingWake = null;
-    return w;
-  }
-  signalWake() {
-    this.pendingWake = { prompt: "Check the runs.", reason: "runs" };
-    this.emit("wakeDue");
-  }
+function signalWake(session: FakeSession) {
+  let pending = true;
+  Object.defineProperty(session, "wakeDue", { get: () => pending && !session.isRunning });
+  Object.assign(session, {
+    takeWake() {
+      pending = false;
+      return { prompt: "Check the runs.", reason: "runs" };
+    },
+  });
+  session.emit("wakeDue");
 }
 
 class LifecycleHost extends FakeHost {
-  sessions = new Map<string, WakeSession>();
+  sessions = new Map<string, FakeSession>();
   createSession(id: string, config: SessionConfig) {
-    const session = new WakeSession(config);
+    const session = new FakeSession(config);
+    session.abort = () => {
+      session.isRunning = false;
+    };
     this.sessions.set(id, session);
     return (this.lastSession = session);
   }
@@ -371,7 +366,7 @@ describe("Workspace wake-ups", () => {
     const { ws, session } = makeWorkspace();
     await ws.sendMessage("first");
     await ws.sendMessage("queued");
-    session.signalWake();
+    signalWake(session);
     await tick();
     expect(session.sent).toEqual(["first"]);
     const order = ["first", "queued", "Check the runs."];
@@ -400,7 +395,7 @@ describe("Workspace wake-ups", () => {
       await tick();
     }
     ws.pauseAgent(agent.id, Date.now() + (guard === "retry" ? -1 : 60_000), guard === "retry");
-    session.signalWake();
+    signalWake(session);
     await tick();
     expect(session.sent).toEqual(prior);
     if (guard === "retry") {

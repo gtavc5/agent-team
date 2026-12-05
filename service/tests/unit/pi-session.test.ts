@@ -2,6 +2,7 @@
 import { deferred } from "./helpers/async";
 import { migrateInstance, migrationTest } from "./helpers/migrate-instance";
 import { performance } from "node:perf_hooks";
+import { emptyUsage } from "./fakes";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -21,7 +22,6 @@ import {
   piSessionTestFiles,
   stubLocalRegistry,
   capturedUserEnd,
-  emptyPiUsage,
   type PiTestRequest as Frame,
 } from "./helpers/pi-test-scenarios";
 import { sessionMessage } from "./helpers/subagent-artifacts";
@@ -54,7 +54,7 @@ function confirmed(config: SessionConfig): SessionState {
   writeSession(file, "saved", config.cwd, [
     sessionMessage("one", null, { role: "user", content: "first" }),
   ]);
-  return { config, sessionId: "saved", sessionFile: file, usage: emptyPiUsage };
+  return { config, sessionId: "saved", sessionFile: file, usage: emptyUsage };
 }
 
 function assistantStart() {

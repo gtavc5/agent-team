@@ -8,7 +8,7 @@ import { createServer } from "node:net";
 import { once } from "node:events";
 import { setTimeout as processPollDelay } from "node:timers/promises";
 import * as fs from "node:fs";
-import { piFrame } from "../snap/pi-wire";
+import { piFrame, piFrames } from "../snap/pi-wire";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { discoverLocalPiPackages, type PiPackageEntry } from "../../src/session/pi-agent-home";
@@ -70,6 +70,74 @@ describe("LfJsonLineDecoder", () => {
 });
 
 describe("PiRpcClient", () => {
+  it.each(["", "-v2"])(
+    "decodes widget inspection, busy completion and a separate wake (%s)",
+    async (version) => {
+      const frames = piFrames("messages/subagents-widgets" + version);
+      const start = frames.findIndex((f) => f.widgetKey === "subagent-inspect");
+      expect(start).toBeGreaterThan(0);
+      const [reply, clear, ack, ...tail] = frames.slice(start);
+      const { client, stdout, emit, writes } = recordingClient();
+      const trace: typeof frames = [];
+      client.on("event", (f: typeof reply) => trace.push(f));
+      try {
+        const inspection = client.input(
+          "prompt",
+          "/subagents-inspect-rpc fixture-request fixture-run step:0 --lines 2",
+        );
+        await flushWrites();
+        emit(reply, clear, { ...ack, id: (JSON.parse(writes[0].toString()) as { id: string }).id });
+        await expect(inspection).resolves.toEqual({ disposition: "handled" });
+        const payload = (frame: typeof reply, prefix: string) => {
+          const [line] = frame.widgetLines as string[];
+          expect(line.startsWith(prefix)).toBe(true);
+          return JSON.parse(line.slice(prefix.length)) as unknown;
+        };
+        expect(payload(trace[0], "PI_SUBAGENT_INSPECT_JSON:")).toMatchObject({
+          kind: "pi-subagents.inspect-reply",
+          version: 1,
+          requestId: "fixture-request",
+          asyncId: "fixture-run",
+          childId: "step:0",
+          status: "running",
+          label: "child-1",
+          messages: [{ role: "user", kind: "text" }],
+        });
+        expect(trace[1]).toMatchObject({ method: "setWidget", widgetKey: "subagent-inspect" });
+        expect(trace[1]).not.toHaveProperty("widgetLines");
+        emit(...tail.filter((f) => f.type !== "response"));
+        const lifecycle = trace.slice(2).map((f) => f.message?.customType ?? f.widgetKey ?? f.type);
+        expect(lifecycle).toEqual([
+          "agent_start",
+          "subagent-async",
+          "agent_end",
+          "agent_settled",
+          "agent_start",
+          "subagent-notify",
+          "agent_end",
+          "agent_settled",
+        ]);
+        expect(payload(trace[3], "PI_SUBAGENT_ASYNC_JSON:")).toMatchObject({
+          runs: [
+            {
+              id: "fixture-run",
+              state: "complete",
+              children: [
+                { id: "child-1", state: "complete" },
+                { id: "child-2", state: "complete" },
+              ],
+            },
+          ],
+        });
+        expect(trace[7].message?.details).toMatchObject({
+          runs: [{ runId: version ? "fixture-wake-run" : "fixture-run" }],
+        });
+      } finally {
+        stdout.end();
+      }
+    },
+  );
+
   it("matches out-of-order responses and drains concurrent stdout messages synchronously", async () => {
     const { client, stdout, emit, writes } = recordingClient();
     const first = client.input("prompt", "one");

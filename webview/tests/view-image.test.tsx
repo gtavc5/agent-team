@@ -14,19 +14,6 @@ const image = (path = "/tmp/one.png", over: Partial<StreamEvent> = {}): StreamEv
   ...over,
 });
 
-it("hands the exact Windows filename to Files rather than parsing its anchor as a line", () => {
-  const path = "C:\\captures\\one `image`#L3.png";
-  const open = vi.fn();
-  const { getByRole, queryByRole } = render(
-    <FileOpenContext.Provider value={open}>
-      <EventItem ev={image(path)} />
-    </FileOpenContext.Provider>,
-  );
-  fireEvent.click(getByRole("button", { name: path }));
-  expect(open).toHaveBeenCalledExactlyOnceWith(path, { literalPath: true });
-  expect(queryByRole("button", { name: /open file/i })).toBeNull();
-});
-
 it.each([
   { path: `artifacts/${"nested/".repeat(30)}one.png`, retries: 2 },
   { path: "artifacts/one.png\nfinal.png", retries: 1 },

@@ -42,6 +42,7 @@ export default fixture({
     // current project instructions again on resume.
     expect(r.sessions).toHaveLength(2);
     expect(r.sessions[1].sessionId).toBe(r.sessions[0].sessionId);
+    expect(r.sent.filter((s) => s.method === "thread/start")).toHaveLength(1);
     const resume = r.sent.find((s) => s.method === "thread/resume");
     expect(resume?.params).toMatchObject({ threadId: r.sessions[0].sessionId });
     expect(resume?.params).not.toHaveProperty("dynamicTools");

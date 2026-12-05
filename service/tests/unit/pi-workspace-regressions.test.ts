@@ -1,11 +1,11 @@
 import { deferred } from "./helpers/async";
 import { proxyFixture, postOp, expectPaused } from "./helpers/ccpa-proxy";
-import { EventEmitter } from "node:events";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import { applyEventsToMessage } from "../../../webview/src/state/stream";
 import type { Message as ClientMessage } from "../../../webview/src/state/useServer";
 import { streamEventFrame, workspaceMessagesFrame } from "../../src/server/transcript-wire";
+import { RecordingSession } from "./fakes";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as path from "node:path";
@@ -21,12 +21,7 @@ import { saveWorkspace, saveIndex, closeHistory, historyOf } from "../../src/wor
 import { connectClient, startSeededServer } from "./helpers/seeded-server";
 import { workspaceCallbacks } from "./helpers/workspace-fixture";
 import type { Message } from "../../src/workspace/types";
-import type {
-  DispatchAttempt,
-  PromptEnvelope,
-  SendReceipt,
-  SessionState,
-} from "../../src/session/types";
+import type { DispatchAttempt, PromptEnvelope, SendReceipt } from "../../src/session/types";
 import { summarizeEvent, summarizeMessage, toWireMessage } from "../../src/workspace/summary";
 import { acpResume } from "../../src/workspace/dispatcher";
 import { ScheduleStore } from "../../src/workspace/schedule-store";
@@ -35,7 +30,6 @@ import { type TurnInput } from "../../src/workspace/types";
 import { piFrame, piFrames, piReply } from "../snap/pi-wire";
 import {
   capturedUserEnd,
-  emptyPiUsage,
   piSessionTestFiles,
   stubLocalRegistry,
 } from "./helpers/pi-test-scenarios";
@@ -50,29 +44,22 @@ function firstWrite(
   return { ...input, generation: 0, beforeLeafId: null, beforeEntryCount: 0, startedAt };
 }
 
-class StubSession extends EventEmitter implements HostSessionHandle {
-  sessionId = "fixture";
-  usage = emptyPiUsage;
-  isRunning = false;
-  send = vi.fn<HostSessionHandle["send"]>();
-  interrupt() {
-    this.abort();
-    return Promise.resolve(true);
-  }
-  abort() {
-    this.isRunning = false;
-  }
-  getState(): SessionState {
-    return { sessionId: this.sessionId, config: { backend: "pi", cwd: "." }, usage: this.usage };
-  }
-}
-
 function makeWorkspace(
   callbacks: Partial<WorkspaceCallbacks> = {},
   pi?: PiSession,
   model = "mock/test",
 ) {
-  const session = new StubSession();
+  const session = Object.assign(new RecordingSession({ backend: "pi", cwd: "." }), {
+    sessionId: "fixture",
+    send: vi.fn<HostSessionHandle["send"]>(),
+    abort() {
+      session.isRunning = false;
+    },
+    interrupt() {
+      session.abort();
+      return Promise.resolve(true);
+    },
+  });
   const registry = stubLocalRegistry("local", {
     createSession: () => pi ?? session,
     restoreSession: () => session,
@@ -118,7 +105,7 @@ function report(ws: Workspace, agentId: string, text = "report body") {
   return ws.ensureReportQueued(envelope.inputId, agentId, envelope, worker, text);
 }
 
-function deferTurn(ws: Workspace, session: StubSession) {
+function deferTurn(ws: Workspace, session: ReturnType<typeof makeWorkspace>["session"]) {
   const result = deferred<SendReceipt>();
   let write!: () => void;
   session.send.mockImplementationOnce((input, hooks) => {
@@ -154,7 +141,10 @@ it("publishes one slow-start reply whether acceptance or output opens it", async
       write();
       expect(restore()).toBe("outcome_unknown");
       expect(agentMsgs()).toEqual([]);
-      expect(toWireMessage(input)).toMatchObject({
+      const wire = toWireMessage(input);
+      expect(wire).not.toHaveProperty("dispatchAttempt");
+      expect(wire).not.toHaveProperty("queuedEnvelope");
+      expect(wire).toMatchObject({
         status: "dispatching",
         pendingDelivery: "starting",
       });
@@ -856,21 +846,6 @@ it("publishes and persists an interrupted stream before continuing on a fresh pr
       .load(ws.id)
       .find((m) => m.id === a.id),
   ).toMatchObject({ content: a.content, status: a.status });
-});
-
-it("keeps private dispatch data out of wire messages", () => {
-  const wire = toWireMessage({
-    id: "m1",
-    kind: "user",
-    agentId: null,
-    content: "hi",
-    timestamp: 1,
-    status: "queued",
-    queuedEnvelope: { inputId: "m1", text: "secret prompt" },
-    dispatchAttempt: firstWrite({ inputId: "m1" }, 1),
-  });
-  expect("queuedEnvelope" in wire).toBe(false);
-  expect("dispatchAttempt" in wire).toBe(false);
 });
 
 it("classifies only the last primary response matching the recorded ACP reply", () => {

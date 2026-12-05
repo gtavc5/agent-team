@@ -45,6 +45,10 @@ describe("applyEventsToMessage", () => {
       lastTool: "Read",
     });
     const done = subagentEvent("subagent_done", "child", { status: "completed", eventCount: 0 });
+    const timed = { ...done, subagent: { ...done.subagent!, durationMs: 6000 } };
+    expect(applyEventsToMessage(msg(), [start, timed, done]).events?.[0].subagent?.durationMs).toBe(
+      6000,
+    );
     const loaded = [start, progress];
     const live = applyEventsToMessage(msg({ events: loaded }), [done]);
     const expected = {

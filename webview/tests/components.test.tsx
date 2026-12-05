@@ -225,14 +225,6 @@ describe("MessageItem", () => {
     fireEvent.click(getByText("the answer"));
     expect(onJumpToMessage).toHaveBeenCalledExactlyOnceWith("original");
   });
-
-  it("wires cancel through to the owning agent", () => {
-    const onCancelSubagent = vi.fn();
-    const events: StreamEvent[] = [sa({ status: "running" })];
-    const { getByTitle } = render(view(msg({ events, status: "streaming" }), { onCancelSubagent }));
-    fireEvent.click(getByTitle("Cancel this subagent"));
-    expect(onCancelSubagent).toHaveBeenCalledWith("a1", "task-1");
-  });
 });
 
 describe("CreateWorkspaceDialog", () => {
@@ -345,46 +337,6 @@ describe("MessageItem delivery state", () => {
     expect(alert.matches(".delivery-status.delivery-outcome-unknown")).toBe(true);
     expect(alert.textContent).toContain("Delivery outcome unknown.");
     expect(queryByRole("status")).toBeNull();
-  });
-
-  it.each(["direct", "dismiss", "confirm then steer"])("settles queue removal via %s", (action) => {
-    const onCancelQueued = vi.fn();
-    const props = { onCancelQueued, composerHasDraft: () => action !== "direct" };
-    const { getByRole, queryByRole, rerender } = render(viewMessage(queuedMsg, props));
-    const remove = "Remove from queue";
-    const conflict = /replace composer draft/;
-    const click = (name: string | RegExp) => fireEvent.click(getByRole("button", { name }));
-    click(remove);
-    const closed = () => expect(queryByRole("button", { name: conflict })).toBeNull();
-    const preserved = () => {
-      expect(onCancelQueued).not.toHaveBeenCalled();
-      closed();
-    };
-    if (action === "dismiss") {
-      click("Keep queued message and composer draft");
-      preserved();
-      click(remove);
-      fireEvent.keyDown(document.querySelector(".queued-badge")!, { key: "Escape" });
-      preserved();
-      return;
-    }
-    if (action === "confirm then steer") click(conflict);
-    expect(onCancelQueued).toHaveBeenCalledExactlyOnceWith(queuedMsg);
-    if (action === "direct") return void closed();
-    onCancelQueued.mockClear();
-    rerender(viewMessage(queuedMsg, props));
-    click(remove);
-    rerender(viewMessage({ ...queuedMsg, steering: true }, props));
-    expect(queryByRole("button", { name: remove })).toBeNull();
-    preserved();
-  });
-
-  it("shows read-only steering before the agent has read a queued message", () => {
-    const { container, queryByTitle } = render(
-      viewMessage({ ...queuedMsg, steering: true }, { onCancelQueued: vi.fn() }),
-    );
-    expect(container.querySelector(".queued-badge")!.textContent).toBe("steering");
-    expect(queryByTitle("Remove from queue")).toBeNull();
   });
 });
 

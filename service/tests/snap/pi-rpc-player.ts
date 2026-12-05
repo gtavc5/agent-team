@@ -5,20 +5,18 @@ import {
   fakePiChild,
   piPanelConnection,
   piReadyReport,
-  piSessionId,
-  writeSession,
+  openPiSession,
 } from "../unit/helpers/pi-wire-harness";
-import { piSpawnArg } from "../unit/helpers/pi-test-scenarios";
 import type { ToPi, PanelSocket } from "../../src/session/panel-socket";
 import { expect } from "vitest";
 import { PiRpcClient, type PiRpcSpawnOptions } from "../../src/session/pi-rpc";
 import type { Entry, PiFrame } from "./fixture";
-import { piReply } from "./pi-wire";
 
 // A real PiRpcClient reads LF-delimited stdout and writes to a controlled stdin.
 // Only startup replies are supplied by the player; turn traffic is tape-ordered.
 // This does not launch Pi or verify extension registration in a real process.
 export class PiRpcPlayer {
+  readonly stops: unknown[] = [];
   readonly sent: PiFrame[] = [];
   readonly connections: Array<{ restored: boolean }> = [];
   private readonly written: PiFrame[] = [];
@@ -41,18 +39,24 @@ export class PiRpcPlayer {
     private readonly dir: string,
     private readonly model: string,
     private readonly contextWindow: number,
+    private readonly catalog: { commands?: object[]; levels?: string[]; models?: object[] } = {},
   ) {}
 
   get sessionFile() {
     return path.join(this.dir, "session.jsonl");
   }
   connect = (opts: PiRpcSpawnOptions): PiRpcClient => {
-    const saved = piSpawnArg(opts, "--session", "");
-    const sessionFile = this.sessionFile;
-    if (saved)
-      expect(saved === sessionFile, "restore reopens the synthetic session file").toBe(true);
-    const sessionId = saved ? piSessionId(saved) : piSpawnArg(opts, "--session-id", "");
-    if (!saved) writeSession(sessionFile, sessionId, opts.cwd!);
+    const [provider, id] = this.model.split("/");
+    const model = { provider, id, contextWindow: this.contextWindow };
+    const { saved, sessionId, startup } = openPiSession(
+      opts,
+      this.dir,
+      model,
+      this.catalog.models ?? [model],
+      this.catalog.commands ?? [],
+      this.catalog.levels ?? ["low"],
+    );
+    if (saved) expect(saved).toBe(this.sessionFile);
     this.connections.push({ restored: Boolean(saved) });
     const peer = (this.peer = piPanelConnection(opts));
     const ready = piReadyReport(sessionId);
@@ -63,29 +67,23 @@ export class PiRpcPlayer {
           report: { ...ready, ownerToolNames: op.tools.map((t) => t.name) },
         });
       else if (op.kind === "call_reply") peer.resolve(op);
-      else if (op.kind === "subagents" && op.method === "status")
+      else if (op.kind === "subagents" && op.method === "stop") {
+        this.stops.push(op.params);
+        peer.send({ kind: "reply", id: op.id, result: {} });
+      } else if (op.kind === "subagents" && op.method === "status")
         peer.send({ kind: "reply", id: op.id, result: this.snapshot ?? null });
     });
     const stdout = new PassThrough();
     this.stdout = stdout;
     this.streams.push(stdout);
-    const [provider, id] = this.model.split("/");
-    const model = { provider, id, contextWindow: this.contextWindow };
-    const startup = [
-      ["get_state", { model, sessionId, sessionFile, thinkingLevel: "low" }],
-      ["get_available_models", { models: [model] }],
-      ["get_commands", { commands: [] }],
-      ["get_available_thinking_levels", { levels: ["low"] }],
-    ] as const;
+    const order = [...startup.keys()];
     let next = 0;
     const stdin = new Writable({
       write: (chunk: Buffer, _, done) => {
         const command = JSON.parse(chunk.toString()) as PiFrame;
-        const boot = startup[next];
-        if (boot && boot[0] === command.type) {
+        if (order[next] === command.type) {
           next++;
-          const reply = piReply(command.type);
-          this.play({ ...reply, id: command.id, data: { ...(reply.data as object), ...boot[1] } });
+          this.play({ ...startup.get(command.type)!, id: command.id });
         } else {
           this.sent.push(command);
           this.written.push(command);

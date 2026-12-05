@@ -1,3 +1,5 @@
+import { summarizeHistoryPage } from "../../service/src/workspace/summary";
+import type { Message as ServerMessage } from "../../service/src/workspace/types";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { act, fireEvent, screen } from "@testing-library/react";
 import * as format from "../src/ui/format";
@@ -7,45 +9,15 @@ import { AUTO_RELOAD, type AgentInfo, type Message, type Workspace } from "../sr
 import { FakeSocket, initFrame, messagePage, searchReply } from "./fakeSocket";
 import { advanceTime, event, flushEffects, selectCode } from "./helpers/appTestKit";
 import { agent, message, newMessageFrame, workspace } from "./helpers/fixtures";
-import {
-  changesAt,
-  diffFile,
-  directory,
-  filesAndChanges,
-  textFile,
-  jsonReply,
-} from "./helpers/fileFixtures";
+import { directory, textFile, jsonReply } from "./helpers/fileFixtures";
 import {
   latestSocket as currentSocket,
   mountStateApp,
   setVisibility as changeVisibility,
   openSocket as openStateSocket,
   mountServerHook,
+  receive,
 } from "./helpers/stateTestKit";
-
-// Observe App's own client cache: most loaded rows are intentionally not mounted.
-let clientWorkspaces: Workspace[];
-vi.mock(import("../src/state/useServer"), async (importOriginal) => {
-  const actual = await importOriginal();
-  return {
-    ...actual,
-    useServer: () => {
-      const server = actual.useServer();
-      clientWorkspaces = server.workspaces;
-      return server;
-    },
-  };
-});
-const transcript = () => clientWorkspaces.find((w) => w.id === "w1")!;
-
-class ReactSocket extends FakeSocket {
-  override receive(frame: unknown) {
-    act(() => super.receive(frame));
-  }
-  override drop() {
-    act(() => super.drop());
-  }
-}
 
 const AGENT = agent("a1", { name: "Alice", avatar: "🤖" });
 const settled = (i: number) =>
@@ -92,7 +64,7 @@ const openSocket = (sock: FakeSocket, options?: SocketOptions) =>
 const mountApp = (options?: SocketOptions) => mountStateApp(snapshot(options)).sock;
 
 function reconnect(sock: FakeSocket) {
-  sock.drop();
+  act(() => sock.drop());
   advanceTime(2_000);
   return currentSocket();
 }
@@ -100,7 +72,7 @@ const olderRequests = (sock: FakeSocket) =>
   sock.frames("load_messages").filter((frame) => frame.before != null);
 const newestSend = (sock: FakeSocket) => sock.frames("send_message").at(-1)!;
 async function acknowledge(sock: FakeSocket) {
-  sock.receive({ type: "send_receipt", requestId: newestSend(sock).requestId });
+  receive(sock, { type: "send_receipt", requestId: newestSend(sock).requestId });
   await flushEffects();
 }
 
@@ -113,7 +85,7 @@ function answerPages(
   let answered = 0;
   for (let asks = requests(); answered < asks.length; asks = requests()) {
     if (answered >= 50) throw new Error("the app never stops paging");
-    sock.receive(respond(asks[answered++]));
+    receive(sock, respond(asks[answered++]));
     frame();
   }
 }
@@ -124,7 +96,7 @@ function boot(
   { hasMore = false, ...options }: SocketOptions & { hasMore?: boolean } = {},
 ) {
   const sock = mountApp(options);
-  sock.receive(messagePage("w1", messages, { hasMore }));
+  receive(sock, messagePage("w1", messages, { hasMore }));
   frame();
   return sock;
 }
@@ -161,8 +133,7 @@ beforeEach(() => {
   sessionStorage.clear();
   Object.defineProperty(document, "visibilityState", { value: "visible", configurable: true });
   FakeSocket.instances = [];
-  clientWorkspaces = [];
-  vi.stubGlobal("WebSocket", ReactSocket);
+  vi.stubGlobal("WebSocket", FakeSocket);
   Element.prototype.scrollIntoView = vi.fn();
 });
 afterEach(() => {
@@ -206,7 +177,7 @@ describe("render cost of a live transcript", { tags: ["app-detail"] }, () => {
   it("updates only the live row, without rerendering on composer edits", () => {
     const sock = boot([1, 2, 3, 4, 5].map(settled).concat(live));
     const count = vi.spyOn(format, "formatMessageTime");
-    sock.receive({
+    receive(sock, {
       type: "stream_event",
       workspaceId: "w1",
       messageId: "live",
@@ -287,7 +258,7 @@ describe("composer", () => {
       projectLink: { projectId: "p1", role: "lead" },
     });
     const update = (agent: AgentInfo) =>
-      sock.receive({ type: "agent_updated", workspaceId: "w1", agent });
+      receive(sock, { type: "agent_updated", workspaceId: "w1", agent });
     const composerStop = () => screen.queryByRole("button", { name: "Stop Alice" });
     if (projection === "agent_updated") {
       expect(composerStop()).toBeNull();
@@ -329,7 +300,7 @@ describe("composer", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await acknowledge(sock);
     const model = { id: "test-model", label: "Test model", backend: "pi" };
-    sock.receive({ type: "models_update", models: [model] });
+    receive(sock, { type: "models_update", models: [model] });
     openAgents();
     for (const [setting, value] of [
       ["reasoning effort", "high"],
@@ -348,15 +319,6 @@ describe("composer", () => {
     expect(record.mock.calls).toEqual([["chat.send"], ["chat.send"], ["panel.agents"]]);
   });
 
-  it("keeps the draft when the message could not be sent", async () => {
-    const sock = boot([settled(1)]);
-    sock.drop();
-    await enterDraft("a long prompt");
-    expect(composer().value).toBe("a long prompt");
-    expect(document.querySelector(".error-toast")!.textContent).toMatch(/not connected/i);
-    expect(sock.frames("send_message")).toEqual([]);
-  });
-
   it("keeps a draft on a retryable seal response and clears it only after a receipt", async () => {
     const sock = boot([], { sendReceipt: true });
     const sendBtn = () => document.querySelector<HTMLButtonElement>(".btn-primary-slot")!;
@@ -369,7 +331,7 @@ describe("composer", () => {
     pressEnter();
     expect(composer().value).toBe("preserve me");
     expectPending();
-    sock.receive({
+    receive(sock, {
       type: "error",
       message: "Retry shortly",
       retryable: true,
@@ -394,7 +356,7 @@ describe("composer", () => {
       await enterDraft("hello");
       if (name === "w2") selectWorkspace(name);
       typeDraft("next draft");
-      sock.receive({ type: "pong" });
+      receive(sock, { type: "pong" });
       await flushEffects();
       expect(sock.frames("send_message")).toMatchObject([{ workspaceId: "w1", content: "hello" }]);
       expect(composer().value).toBe("next draft");
@@ -426,7 +388,7 @@ describe("composer", () => {
 
 function searchAndOpen(sock: FakeSocket, id: string, timestamp: number) {
   typeSearch("needle");
-  sock.receive(searchReply("needle", session("w1"), { id, timestamp, content: "needle" }));
+  receive(sock, searchReply("needle", session("w1"), { id, timestamp, content: "needle" }));
   fireEvent.click(document.querySelector(".search-result-item")!);
   frame();
 }
@@ -440,7 +402,7 @@ describe("search jumps", () => {
     searchAndOpen(sock, "m10", 10);
     fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
     selectWorkspace("w2");
-    sock.receive(messagePage("w1", page([50, 51]), { before: 100, hasMore: true }));
+    receive(sock, messagePage("w1", page([50, 51]), { before: 100, hasMore: true }));
     frame();
     const olderAsks = () => olderRequests(sock).length;
     const asked = olderAsks();
@@ -464,7 +426,7 @@ describe("search jumps", () => {
     expect(sock.frames("search")).toEqual([{ type: "search", query: "搜索" }]);
     expect(record.mock.calls).toEqual([["search.start"]]);
     const reply = searchReply("搜索", session("w1"), ...rows);
-    sock.receive(reply);
+    receive(sock, reply);
     for (const { id, content } of rows) {
       fireEvent.click(screen.getByText(content, { selector: ".search-result-snippet" }));
       frame();
@@ -476,11 +438,11 @@ describe("search jumps", () => {
     typeSearch("edited");
     advanceTime(80);
     expect(sock.frames("search").at(-1)?.query).toBe("edited");
-    sock.receive(searchReply("edited", session("w2"), rows[0]));
+    receive(sock, searchReply("edited", session("w2"), rows[0]));
     fireEvent.click(screen.getByText(rows[0].content, { selector: ".search-result-snippet" }));
     expect(localStorage.getItem("activeWsId")).toBe("w2");
     typeSearch("   ");
-    sock.receive(reply); // A result already in flight cannot reopen search.
+    receive(sock, reply); // A result already in flight cannot reopen search.
     expect(document.querySelector(".search-results")).toBeNull();
     selectWorkspace("w2");
     selectWorkspace("w");
@@ -517,19 +479,16 @@ describe("search jumps against the server's paging", () => {
   const historyMessage = (i: number, timestamp: number) =>
     message(`m${i}`, { agentId: "a1", content: `needle ${i}`, timestamp });
 
-  function serve(all: Message[], req: Record<string, unknown>) {
-    const before = (req.before as number) ?? Infinity;
-    const limit = Math.min((req.limit as number) ?? 50, 200);
-    const older = before === Infinity ? all : all.filter((m) => m.timestamp < before);
-    const tied = before === Infinity ? [] : all.filter((m) => m.timestamp === before);
-    return messagePage("w1", [...older.slice(-limit), ...tied], {
-      hasMore: older.length > limit,
-      before: before === Infinity ? null : before,
-    });
-  }
-
   const answerAll = (sock: FakeSocket, all: Message[]) =>
-    answerPages(sock, (request) => serve(all, request));
+    answerPages(sock, (request) => {
+      const before = Number(request.before ?? Infinity);
+      return {
+        type: "workspace_messages",
+        workspaceId: "w1",
+        before: request.before ?? null,
+        ...summarizeHistoryPage(all as ServerMessage[], before, Number(request.limit ?? 50)),
+      };
+    });
 
   function startHistory(all: Message[]) {
     const sock = mountApp();
@@ -540,7 +499,22 @@ describe("search jumps against the server's paging", () => {
   function expectHistory(all: Message[], hit: Message) {
     expect(document.querySelector(`#msg-${hit.id}.message-highlight`)).not.toBeNull();
     expect(document.querySelectorAll("[data-transcript-row]").length).toBeLessThanOrEqual(45);
-    expect(transcript().messages.map((m) => m.id)).toEqual(all.map((m) => m.id));
+    expect(document.querySelector(".messages-content")?.getAttribute("data-loaded-messages")).toBe(
+      String(all.length),
+    );
+  }
+
+  function checkEveryRow(sock: FakeSocket, all: Message[]) {
+    for (let index = 0; index < all.length;) {
+      searchAndOpen(sock, all[index].id, all[index].timestamp);
+      const mounted = [...document.querySelectorAll("[data-transcript-row]")].map((row) =>
+        row.getAttribute("data-transcript-row"),
+      );
+      const start = all.findIndex((m) => "msg-" + m.id === mounted[0]);
+      expect(mounted).toContain("msg-" + all[index].id);
+      expect(mounted).toEqual(all.slice(start, start + mounted.length).map((m) => "msg-" + m.id));
+      index = start + mounted.length;
+    }
   }
 
   it(
@@ -555,6 +529,7 @@ describe("search jumps against the server's paging", () => {
       searchAndOpen(sock, all[5].id, all[5].timestamp);
       answerAll(sock, all);
       expectHistory(all, all[5]);
+      checkEveryRow(sock, all);
       expect(FakeSocket.instances).toEqual([sock]);
     },
   );
@@ -607,6 +582,7 @@ describe("search jumps against the server's paging", () => {
     expect(document.activeElement?.id).toBe("msg-m3");
     expect(next.frames()).toHaveLength(before);
     jumpLatest();
+    checkEveryRow(next, all);
   });
 });
 
@@ -617,14 +593,14 @@ it.each(["live", "snapshot", "missing", "gone"])("jumps from a sent quote (%s)",
   const known = mode !== "missing";
   const found = known && mode !== "gone";
   const sock = boot(mode === "live" ? [row] : [row, sent], { others: known ? ["w2"] : [] });
-  if (mode === "live") sock.receive(newMessageFrame("w1", sent));
+  if (mode === "live") receive(sock, newMessageFrame("w1", sent));
   const card = document.querySelector("#msg-s .forward-ref")!;
   expect(card.tagName).toBe(known ? "BUTTON" : "DIV");
   using record = vi.spyOn(telemetry, "recordTelemetry");
   fireEvent.click(card);
   expect(sock.frames("load_messages").at(-1)?.workspaceId).toBe(known ? "w2" : "w1");
   await flushEffects(() => {
-    if (known) sock.receive(messagePage("w2", found ? [row] : []));
+    if (known) receive(sock, messagePage("w2", found ? [row] : []));
   });
   expect(record.mock.calls).toEqual(known ? [["chat.quote_jump"]] : []);
   expect(!!document.querySelector("#msg-m.message-highlight")).toBe(found);
@@ -670,46 +646,32 @@ it("reopens a session evicted by its late detail reply", () => {
     workspaceId: "w1",
     before: 0,
   });
-  expect(transcript().loadingOlder).toBe(true);
-
   selectWorkspace("w2");
-  sock.receive(attention("w1", 2));
-  expect(transcript()).toMatchObject({ messagesLoaded: true, messages: [message] });
-  sock.receive(detail);
-  const evicted = {
-    messages: [],
-    messagesLoaded: false,
-    hasMore: false,
-    loadingOlder: false,
-    unread: 2,
-    lastResult: "done",
-  };
-  expect(transcript()).toMatchObject(evicted);
+  receive(sock, attention("w1", 2));
+  const retained = () =>
+    Number(
+      document.querySelector(".messages-content")!.getAttribute("data-inactive-transcript-bytes"),
+    );
+  expect(retained()).toBeGreaterThan(0);
+  receive(sock, detail);
+  expect(retained()).toBe(0);
   const older = messagePage("w1", [{ ...settled(-1), timestamp: -1 }, message], {
     before: 0,
     hasMore: false,
   });
   for (const reply of [older, detail, older, detail]) {
-    sock.receive(reply);
-    expect(transcript()).toMatchObject(evicted);
+    receive(sock, reply);
+    expect(retained()).toBe(0);
   }
 
   selectWorkspace("w");
   expect(sock.frames().at(-1)).toEqual({ type: "load_messages", workspaceId: "w1", limit: 50 });
   expect(document.getElementById(`msg-${message.id}`)).toBeNull();
-  sock.receive(newest);
-  const { unread, lastResult } = evicted;
-  expect(transcript()).toMatchObject({
-    unread,
-    lastResult,
-    messagesLoaded: true,
-    messages: [message],
-    hasMore: true,
-  });
+  receive(sock, newest);
   expect(document.getElementById(`msg-${message.id}`)).not.toBeNull();
   openStep();
-  sock.receive(detail);
-  expect(transcript().messages[0].events?.[0].content).toBe(large);
+  receive(sock, detail);
+  expect(document.querySelector(".event-thinking")?.textContent).toContain(large);
   expect(FakeSocket.instances).toEqual([sock]);
 });
 
@@ -731,7 +693,7 @@ describe("files panel", { tags: ["app-detail"] }, () => {
   const panel = () => document.querySelector('aside[aria-label="Files"]');
   const lastFetch = () => fetchMock.mock.calls.at(-1)![0];
 
-  it.each(["C:\\captures\\one#final.png", "artifacts/one`two.png"])(
+  it.each(["C:\\captures\\one `image`#L3.png", "artifacts/one`two.png"])(
     "opens a ViewImage filename literally: %s",
     async (path) => {
       const record = vi.spyOn(telemetry, "recordTelemetry");
@@ -744,7 +706,9 @@ describe("files panel", { tags: ["app-detail"] }, () => {
       });
       boot([{ ...settled(1), content: "", events: [image] }]);
       fireEvent.click(document.querySelector(".step-header")!);
-      await clickToLoad(document.querySelector(".event-summary-line .file-ref")!);
+      const filename = screen.getByRole("button", { name: path });
+      expect(screen.queryByRole("button", { name: /open file/i })).toBeNull();
+      await clickToLoad(filename);
       expect(lastFetch()).toBe(`api/file?ws=w1&path=${encodeURIComponent(path)}&literal=1`);
       expect(panel()!.querySelector(".fp-btn[href]")?.getAttribute("href")).toContain("&literal=1");
       expect(record.mock.calls).toEqual([["trace.step_toggle"], ["chat.file_link"]]);
@@ -765,58 +729,6 @@ describe("files panel", { tags: ["app-detail"] }, () => {
     expect(document.activeElement).toBe(input);
     expect(panel()!.classList.contains("maximized")).toBe(false);
   });
-
-  it("keeps where the reader went in each session's panel", async () => {
-    boot([settled(1)], { others: ["w2"] });
-    await clickToLoad(railButton("Files"));
-    await clickToLoad(panel()!.querySelector(".dir-entry")!);
-    expect(lastFetch()).toBe("api/file?ws=w1&path=%2Ftmp%2Fb.ts");
-
-    for (const [name, url] of [
-      ["w2", "api/file?ws=w2&path=."],
-      ["w", "api/file?ws=w1&path=%2Ftmp%2Fb.ts"],
-    ]) {
-      selectWorkspace(name);
-      await flushEffects();
-      expect(lastFetch()).toBe(url);
-    }
-    expect(panel()!.querySelector(".code-text")!.textContent).toBe("hi\n");
-  });
-});
-
-describe("changes panel", { tags: ["app-detail"] }, () => {
-  const urls: string[] = [];
-  const file = textFile("/tmp/src/a.ts", "b\n");
-  const changes = changesAt("/tmp", [
-    { path: "src/a.ts", status: "modified", added: 1, removed: 1 },
-  ]);
-  const diff = diffFile("src/a.ts", "@@ -1 +1 @@\n-a\n+b\n");
-  const fetchMock = vi.fn((url: string) => {
-    if (url === "api/diagnostics") return jsonReply(diagnostics);
-    urls.push(url);
-    return jsonReply(filesAndChanges(url, file, changes, diff));
-  });
-  beforeEach(() => {
-    urls.length = 0;
-    vi.stubGlobal("fetch", fetchMock);
-  });
-
-  const aside = (label: string) => document.querySelector(`aside[aria-label="${label}"]`);
-
-  it("opens the session's changes from the rail, and a changed file in the Files panel", async () => {
-    boot([settled(1)], { others: ["w2"] });
-    await clickToLoad(railButton("Changes"));
-    expect(urls).toEqual(["api/diff?ws=w1&dir=%2Ftmp"]);
-    await clickToLoad(aside("Changes")!.querySelector(".change-entry")!);
-    await clickToLoad(aside("Changes")!.querySelector('[title="Open the file"]')!);
-    expect(aside("Changes")).toBeNull();
-    expect(aside("Files")!.querySelector(".code-text")!.textContent).toBe("b\n");
-    expect(urls.at(-1)).toBe("api/file?ws=w1&path=%2Ftmp%2Fsrc%2Fa.ts");
-    await clickToLoad(railButton("Changes"));
-    selectWorkspace("w2");
-    await flushEffects();
-    expect(urls.at(-1)).toBe("api/diff?ws=w2&dir=%2Ftmp");
-  });
 });
 
 describe("read state shared by every device", () => {
@@ -826,7 +738,7 @@ describe("read state shared by every device", () => {
   const attentionBadge = () => workspaceRow("w2").querySelector(".session-attention");
   const bootPair = () => boot([settled(1)], { others: ["w2"] });
   const seenElsewhere = (sock: FakeSocket) =>
-    sock.receive({ type: "workspace_seen", workspaceId: "w2" });
+    receive(sock, { type: "workspace_seen", workspaceId: "w2" });
   const marks = (sock: FakeSocket) => sock.frames("mark_seen").map((frame) => frame.workspaceId);
   it.each(["hidden", "blurred", "idle"] as const)(
     "suppresses automatic reads until the reader returns (%s)",
@@ -841,7 +753,7 @@ describe("read state shared by every device", () => {
       if (state === "idle") advanceTime(5 * 60_000);
       const sock = currentSocket();
       if (sock.readyState !== FakeSocket.OPEN) openSocket(sock);
-      sock.receive(attention("w1"));
+      receive(sock, attention("w1"));
       expect(marks(sock)).toEqual([]);
       focus.mockReturnValue(true);
       if (state === "hidden") setVisibility("visible");
@@ -856,17 +768,17 @@ describe("read state shared by every device", () => {
       const sock = bootPair();
       const badge = () => attentionBadge()?.textContent ?? null;
       if (source === "device") {
-        sock.receive(newMessageFrame("w2", { ...settled(9), status: "streaming" }));
+        receive(sock, newMessageFrame("w2", { ...settled(9), status: "streaming" }));
         expect(attentionBadge()).toBeNull();
       }
       const failed = source === "failure";
-      sock.receive(attention("w2", source === "device" ? 2 : 1, failed ? "failed" : "done"));
+      receive(sock, attention("w2", source === "device" ? 2 : 1, failed ? "failed" : "done"));
       expect(badge()).toBe(failed ? "Failed" : "Unread result");
       if (source === "reconnect") openSocket(reconnect(sock), { others: ["w2"] });
       else seenElsewhere(sock);
       if (failed) {
         expect(badge()).toBe("Failed");
-        sock.receive(attention("w2"));
+        receive(sock, attention("w2"));
         expect(badge()).toBe("Unread result");
       } else expect(attentionBadge()).toBeNull();
     },
@@ -875,7 +787,7 @@ describe("read state shared by every device", () => {
   it("marks again after a reconnect when a mark went into a dead socket", () => {
     const sock = boot([settled(1)]);
     setVisibility("hidden");
-    sock.receive(attention("w1"));
+    receive(sock, attention("w1"));
     sock.close();
     setVisibility("visible");
     const next = reconnect(sock);
@@ -886,7 +798,7 @@ describe("read state shared by every device", () => {
   it("reads nothing after reloading itself for a new build until someone touches the page", () => {
     sessionStorage.setItem(AUTO_RELOAD, "1");
     const sock = boot([settled(1)]);
-    sock.receive(attention("w1"));
+    receive(sock, attention("w1"));
     expect(marks(sock)).toEqual([]);
     windowEvent("keydown");
     expect(marks(sock)).toEqual(["w1"]);

@@ -100,8 +100,14 @@ describe("Pi child cards", () => {
         { progress: [{ index: 0, agent: "tester", sessionFile, ...data }] },
         false,
       );
-    update({ currentTool: "grep", currentToolArgs: "preview" });
-    expect(trace(events)).toMatchObject([{ kind: "tool_use", toolName: "grep" }]);
+    const current = { currentTool: "grep", currentToolArgs: "preview", currentToolStartedAt: 10 };
+    const recentTools = [{ tool: "grep", args: "preview", endMs: 20 }];
+    update(current);
+    update({ ...current, recentTools });
+    update({ recentTools });
+    expect(trace(events)).toMatchObject([
+      { kind: "tool_use", toolName: "grep", content: "**grep** preview" },
+    ]);
     const tool = assistant(
       { type: "thinking", thinking: "Inspect café" },
       { type: "text", text: "Before grep" },
@@ -191,20 +197,6 @@ describe("Pi child cards", () => {
     expect(trace(events)?.map((event) => event.content)).not.toContain("Final answer");
   });
 
-  it("does not duplicate a tool preview when current work completes", () => {
-    const { cards, events } = harness();
-    const update = (data: object) =>
-      cards.tool("tool", { progress: [{ index: 0, ...data }] }, false);
-    const recentTools = [{ tool: "grep", args: "pattern", endMs: 20 }];
-    const current = { currentTool: "grep", currentToolArgs: "pattern", currentToolStartedAt: 10 };
-    update(current);
-    update({ ...current, recentTools });
-    update({ recentTools });
-    expect(trace(events)).toMatchObject([
-      { kind: "tool_use", toolName: "grep", content: "**grep** pattern" },
-    ]);
-  });
-
   it("does not read symlink, hard-link or foreign session history", () => {
     const root = fs.realpathSync(dir()),
       child = path.join(root, "parent");
@@ -230,31 +222,6 @@ describe("Pi child cards", () => {
       expect(JSON.stringify(events)).not.toContain("Private text");
       expect(trace(events)).toMatchObject([{ kind: "tool_use", toolName: "bash" }]);
     }
-  });
-
-  it("stops only the selected child and delivers retained output", async () => {
-    const { cards, request, events } = harness();
-    cards.tool("tool", { runId: "run", asyncDir: dir() }, true);
-    await cards.refresh();
-    const progress = events.filter((e) => e.kind === "subagent_progress");
-    expect(progress.map((e) => e.subagent?.summary)).toEqual(["Checking", "Checking"]);
-    const [first, second] = cards.tasks;
-    await cards.stop(second.id, "owner");
-    expect(request).toHaveBeenCalledWith("stop", { id: "run", childId: "step:1" });
-    const output = "final answer\n".repeat(501);
-    const result = {
-      index: 1,
-      workflowKey: "step:1",
-      agent: "tester",
-      status: "completed",
-      finalOutput: output,
-    };
-    cards.tool("run", { runId: "run", results: [result] }, true);
-    expect(events.at(-1)).toMatchObject({
-      kind: "subagent_done",
-      subagent: { taskId: second.id, summary: output, model: "offline", effort: "high" },
-    });
-    expect(cards.tasks.map((t) => t.id)).toEqual([first.id]);
   });
 
   it("waits for resolved workflow context and measured foreground counters", () => {

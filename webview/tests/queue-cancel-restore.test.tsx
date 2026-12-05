@@ -184,44 +184,22 @@ it("steers only with live queue eligibility and the target turn, without changin
   expect(accepted.expectedTurnId).toBe("turn-2");
   receive(sock, { ...accepted, type: "steer_queued_result", ok: true });
   expect(document.querySelector(".queued-label")?.textContent).toBe("queued");
-  const dispatching = {
-    ...queued,
-    status: "dispatching",
-    steering: true,
-    pendingDelivery: "sending",
-  } as const;
-  receive(sock, patch(dispatching));
-  const steering = () => document.querySelector(".queued-badge")?.textContent;
-  expect(steering()).toBe("steering");
-  expect(removeButton()).toBeNull();
+  receive(sock, runtime("turn-3"), patch({ steering: false }));
   expect(steer()).toBeNull();
-  expect(screen.queryByText("Sending…")).toBeNull();
-
-  act(() => sock.drop());
-  const reconnect = (room: Workspace, row: Message) => {
-    advanceTime(2_000);
-    const socket = latestSocket();
-    act(() => openSocket(socket, initFrame([room])));
-    receive(socket, messagePage(room.id, [row]));
-    return socket;
-  };
-  const replacement = reconnect(session, dispatching);
-  expect(steering()).toBe("steering");
-  expect(replacement.frames("steer_queued")).toEqual([]);
-  receive(replacement, runtime("turn-3"), patch({ steering: false }));
-  expect(steer()).toBeNull();
-  expect(steering()).toContain("queued");
-  receive(replacement, patch({ canPromote: true }));
+  expect(document.querySelector(".queued-label")?.textContent).toBe("queued");
+  receive(sock, patch({ canPromote: true }));
   fireEvent.click(steer()!);
-  act(() => replacement.drop());
+  act(() => sock.drop());
   expect(steer()).toBeNull();
   expect(document.querySelector(".error-toast")?.textContent).toContain(
     "Could not confirm steering",
   );
-  const reconnected = reconnect(
-    { ...session, agents: [runtime("turn-4").agent] },
-    { ...queued, canPromote: true },
+  advanceTime(2_000);
+  const reconnected = latestSocket();
+  act(() =>
+    openSocket(reconnected, initFrame([{ ...session, agents: [runtime("turn-4").agent] }])),
   );
+  receive(reconnected, messagePage(session.id, [{ ...queued, canPromote: true }]));
   expect(steer()?.disabled).toBe(false);
   expect(reconnected.frames("steer_queued")).toEqual([]);
 });
@@ -368,17 +346,25 @@ describe("queued message draft restore", () => {
     },
   );
 
-  it("dismisses the conflict without restoring if dispatch starts before confirmation", () => {
-    const { sock } = boot();
-    typeDraft();
-    remove();
-    expect(document.querySelector(".queued-label")?.textContent).toBe("!");
+  it.each(["dispatching", "steering"] as const)(
+    "dismisses the conflict when %s starts before confirmation",
+    (mode) => {
+      const { sock } = boot();
+      typeDraft();
+      remove();
+      expect(document.querySelector(".queued-label")?.textContent).toBe("!");
 
-    dispatchQueued(sock);
-    expect(document.querySelector(".queued-badge")).toBeNull();
-    expectCancels(sock, 0);
-    expect(composer().value).toBe("current draft");
-  });
+      if (mode === "dispatching") dispatchQueued(sock);
+      else receive(sock, queuedUpdate({ status: "queued", steering: true, queuedFor: alpha.id }));
+      expect(document.querySelector(".queued-badge")?.textContent).toBe(
+        mode === "steering" ? "steering" : undefined,
+      );
+      expect(removeButton()).toBeNull();
+      expect(screen.queryByRole("button", { name: /replace composer draft/ })).toBeNull();
+      expectCancels(sock, 0);
+      expect(composer().value).toBe("current draft");
+    },
+  );
 
   it.each([false, true])(
     "does not restore when the server refuses cancellation (existing draft: %s)",

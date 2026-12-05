@@ -57,6 +57,9 @@ export class FakeSession extends RecordingSession {
     this.config.goal = goal ?? undefined;
   }
   panelTools: PanelToolset | null = null;
+  projectTool(name: string) {
+    return this.panelTools!.tools.find((tool) => tool.name === name)!;
+  }
   setPanelTools(tools: PanelToolset | null): void {
     this.panelTools = tools;
   }

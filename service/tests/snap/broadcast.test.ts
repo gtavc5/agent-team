@@ -5,7 +5,12 @@ import type { StreamEvent } from "../../src/session/types";
 import { LocalHost, HostRegistry } from "../../src/session/host";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
 import { type AgentRuntimeInfo } from "../../src/workspace/types";
-import { summarizeMessages, toWireEvent, toWireMessage } from "../../src/workspace/summary";
+import {
+  summarizeMessage,
+  summarizeMessages,
+  toWireEvent,
+  toWireMessage,
+} from "../../src/workspace/summary";
 import { streamEventFrame } from "../../src/server/transcript-wire";
 import { readTracePage } from "../../../shared/subagent-trace";
 import { splitEvents } from "../../../webview/src/chat/events";
@@ -170,6 +175,41 @@ describe("broadcast parity", () => {
   });
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it("opens the reasoning clock on native item start and closes it even with an empty summary", async () => {
+    const rec = readRecording(recordingPath("codex", "tools"));
+    const base = Date.parse(rec.header.recordedAt) - rec.entries.at(-1)!.t;
+    const boundaries: number[] = [];
+    for (const e of rec.entries) {
+      if (!("frame" in e)) continue;
+      const f = e.frame as {
+        method?: string;
+        params?: { item?: { type: string; summary: string[]; content: string[] } };
+      };
+      const item = f.params?.item;
+      if (item?.type !== "reasoning") continue;
+      boundaries.push(base + e.t);
+      if (f.method === "item/completed") {
+        item.summary = [];
+        item.content = [];
+      }
+    }
+    const clocks: Array<[number, number | undefined, number | undefined]> = [];
+    await replaySnap("codex", rec, await loadFixture("codex", "tools"), {
+      onNewMessage: () => {},
+      onMessageDone: () => {},
+      onStreamEvent(_id, message, event) {
+        if (event.kind !== "thinking_delta") return;
+        const row = summarizeMessage(message);
+        clocks.push([Date.now(), row.liveThinkingSince, row.waitingSince]);
+        if (event.content) expect(JSON.stringify(row)).not.toContain(event.content);
+      },
+    });
+    const [start, end] = boundaries;
+    expect(clocks[0]).toEqual([start, start, undefined]);
+    expect(clocks.slice(1, -1).map(([, since]) => since)).toEqual([start]);
+    expect(clocks.at(-1)).toEqual([end, undefined, end]);
   });
 
   it.each([

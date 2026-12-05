@@ -1,3 +1,4 @@
+import { emptyUsage } from "./fakes";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { expect, it, vi } from "vitest";
@@ -14,7 +15,6 @@ import { HistoryIndex } from "../../src/workspace/history-index";
 import type { WorkspaceState } from "../../src/workspace/types";
 import { historyMessage } from "./helpers/history";
 import { testDirectory } from "./helpers/temp-directory";
-import { emptyPiUsage } from "./helpers/pi-test-scenarios";
 
 it("loads archived history on cold completion and indexes retained output under the correct sibling", async () => {
   const base = testDirectory("yaat-cold-archive-");
@@ -66,7 +66,7 @@ it("loads archived history on cold completion and indexes retained output under 
         session: {
           sessionId,
           config: { cwd: base, backend: "pi" },
-          usage: { ...emptyPiUsage },
+          usage: { ...emptyUsage },
           asyncTasks,
         },
       },

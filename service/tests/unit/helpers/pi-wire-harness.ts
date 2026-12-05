@@ -2,10 +2,11 @@ import { ChildProcess } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { PassThrough, Writable, type WritableOptions } from "node:stream";
 import type { PanelReadyReport } from "../../../src/session/panel-bridge";
-import type { RpcSessionState as PiRpcSessionState } from "@earendil-works/pi-coding-agent";
+import { join } from "node:path";
+import { piSpawnArg } from "./pi-test-scenarios";
 import { PanelSocket } from "../../../src/session/panel-socket";
 import type { PiRpcSpawnOptions } from "../../../src/session/pi-rpc";
-import { piReply } from "../../snap/pi-wire";
+import { piFrames, piReply } from "../../snap/pi-wire";
 
 export function piPanelConnection({ env }: PiRpcSpawnOptions) {
   return PanelSocket.connect(
@@ -24,20 +25,32 @@ export function piReadyReport(sessionId: string): PanelReadyReport {
   };
 }
 
-export function piIdleState(
-  sessionId: PiRpcSessionState["sessionId"],
-  sessionFile: PiRpcSessionState["sessionFile"],
-  model = { provider: "mock", id: "test" },
+const boot = piFrames("messages/startup");
+export function openPiSession(
+  opts: PiRpcSpawnOptions,
+  dir: string,
+  model: { provider: string; id: string },
+  models: object[],
+  commands: object[],
+  levels: string[],
 ) {
-  return {
-    sessionId,
-    sessionFile,
-    thinkingLevel: "low",
-    isStreaming: false,
-    isCompacting: false,
-    pendingMessageCount: 0,
-    model,
+  const saved = piSpawnArg(opts, "--session", "");
+  const sessionFile = saved || join(dir, "session.jsonl");
+  const sessionId = saved ? piSessionId(saved) : piSpawnArg(opts, "--session-id", "");
+  if (!saved) writeSession(sessionFile, sessionId, opts.cwd!);
+  const values: Record<string, object> = {
+    get_state: { model, sessionFile, sessionId, thinkingLevel: "low" },
+    get_available_models: { models },
+    get_commands: { commands },
+    get_available_thinking_levels: { levels },
   };
+  const startup = new Map(
+    boot.map((sample) => [
+      sample.command!,
+      { ...sample, data: { ...(sample.data as object), ...values[sample.command!] } },
+    ]),
+  );
+  return { saved, sessionFile, sessionId, startup };
 }
 
 export function piRpcResponse(frame: { type: string; id: string }, data?: unknown, error?: string) {

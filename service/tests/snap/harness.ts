@@ -1,3 +1,4 @@
+import { appServerConnection } from "./app-server-connection";
 // Snap fixtures: scripted Codex and Pi tapes replayed
 // through the real session and workspace.
 import { EventEmitter, once } from "node:events";
@@ -84,38 +85,33 @@ async function flush(): Promise<void> {
 
 // One connection per app-server process. Each recorded write must be the
 // session's next write; recorded responses are mapped to its request ids.
-class AppServerPlayer {
-  private conn: {
-    listeners: Array<(m: RpcMessage) => void>;
-    closers: Array<(r: string) => void>;
-  } | null = null;
+export class AppServerPlayer {
+  private conn?: ReturnType<typeof appServerConnection>;
   private written: RpcMessage[] = [];
   private ids = new Map<number | string, number | string>();
   private tags = new Map<unknown, unknown>();
   sent: RpcMessage[] = [];
 
   connect(): Transport {
-    const conn = {
-      listeners: [] as Array<(m: RpcMessage) => void>,
-      closers: [] as Array<(r: string) => void>,
-    };
+    const conn = appServerConnection((m) => {
+      if (this.conn !== conn) return;
+      this.written.push(m);
+      this.sent.push(m);
+    });
     this.conn = conn;
-    return {
-      write: (m) => {
-        if (this.conn !== conn) return;
-        this.written.push(m);
-        this.sent.push(m);
-      },
-      onMessage: (cb) => conn.listeners.push(cb),
-      onClose: (cb) => conn.closers.push(cb),
-      close: () => {},
-    };
+    return { ...conn.transport, close: () => {} };
   }
 
-  async expect(rec: RpcMessage, where: string): Promise<void> {
-    for (let i = 0; i < 40 && this.written.length === 0; i++) {
-      await flush();
-      if (i >= 10) await new Promise((r) => setTimeout(r, 2));
+  async expect(rec: RpcMessage, where: string, ioTimeoutMs?: number): Promise<void> {
+    if (ioTimeoutMs !== undefined) {
+      await expect
+        .poll(() => this.written.length, { timeout: ioTimeoutMs, interval: 10, message: where })
+        .toBeGreaterThan(0);
+    } else {
+      for (let i = 0; i < 40 && this.written.length === 0; i++) {
+        await flush();
+        if (i >= 10) await new Promise((r) => setTimeout(r, 2));
+      }
     }
     const m = this.written.shift();
     const what = (x: RpcMessage | undefined) =>
@@ -157,13 +153,13 @@ class AppServerPlayer {
         params: { ...params, item: { ...params!.item, clientId: this.tags.get(clientId) } },
       };
     }
-    for (const cb of this.conn?.listeners ?? []) cb(m);
+    this.conn?.deliver(m);
   }
 
   close(): void {
     const conn = this.conn;
-    this.conn = null;
-    for (const cb of conn?.closers ?? []) cb("the backend exited (recording)");
+    this.conn = undefined;
+    conn?.exit("the backend exited (recording)");
   }
 }
 
@@ -204,9 +200,8 @@ export async function replay(
   cb?: WorkspaceCallbacks,
   usageRecorder?: UsageRecorder,
   lifecycleDir?: string,
-  observe?: (workspace: Workspace) => void,
 ): Promise<Replay> {
-  if (backend === "pi") return replayPi(rec, fixture, cb, usageRecorder, lifecycleDir, observe);
+  if (backend === "pi") return replayPi(rec, fixture, cb, usageRecorder, lifecycleDir);
   const model = rec.header.model || DEFAULT_MODEL[backend];
   const host = new SnapHost("local", "Local", undefined, usageRecorder);
   const registry = new HostRegistry();
@@ -249,7 +244,6 @@ export async function replay(
 
   const running: Promise<unknown>[] = [];
   try {
-    observe?.(ws);
     for (const [i, e] of rec.entries.entries()) {
       at(e.t);
       if ("step" in e) {
@@ -283,7 +277,6 @@ export async function replay(
         player.close();
         await flush();
       }
-      observe?.(ws);
     }
     await Promise.all(running);
     await flush();
@@ -310,7 +303,6 @@ async function replayPi(
   cb?: WorkspaceCallbacks,
   usageRecorder?: UsageRecorder,
   lifecycleDir?: string,
-  observe?: (workspace: Workspace) => void,
 ): Promise<Replay> {
   const base = Date.parse(rec.header.recordedAt) - (rec.entries.at(-1)?.t ?? 0);
   if (vi.isFakeTimers()) vi.setSystemTime(base);
@@ -395,7 +387,6 @@ async function replayPi(
   let project: ReturnType<typeof makePiProject> | undefined;
   try {
     if (fixture.piProject) project = makePiProject(dir, registry, ws, session);
-    observe?.(ws);
     const steps = rec.entries.flatMap((e) => ("step" in e ? [e.step] : []));
     expect(steps).toEqual(fixture.steps.map((step, i) => ({ ...step, i })));
     const clocks = () => [
@@ -474,7 +465,6 @@ async function replayPi(
       else throw new Error("Unsupported Pi tape entry");
       await flush();
       if (beforeRetry) expect(clocks()).toEqual(beforeRetry);
-      observe?.(ws);
     }
     player.finish();
     await Promise.all(running);

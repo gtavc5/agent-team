@@ -496,6 +496,15 @@ export async function runDemoBrowserSuite(
     await packageFile.click({ timeout: 10_000 });
     await visible(files.locator("pre.code-text"), 10_000);
 
+    await worker("wake-up time").click();
+    await packageFile.waitFor();
+    await worker("mobile panels").click();
+    await visible(files.locator("pre.code-text"), 10_000);
+    assert(
+      (await files.innerText()).includes("package.json"),
+      "Expected the restored package.json preview",
+    );
+
     // Ask Lines flow: select lines in pre.code-text, click Ask button, verify quote in composer.
     const selectedOk = await page.evaluate<boolean>(`(() => {
       const pre = document.querySelector(".files-panel pre.code-text");
@@ -530,24 +539,59 @@ export async function runDemoBrowserSuite(
     // The Files panel remembers its last path across rail switches.
     await files.getByTitle("Parent folder").click();
 
-    // Git Changes panel + diff view for mobile panels worktree.
-    await page.locator('nav.side-rail button[aria-label="Changes"]').click();
+    // A binary change and a nested change in the scratch worktree keep folder
+    // disclosure observable while navigating between a diff and Files.
+    fs.appendFileSync(
+      path.join(seeded.worktrees.mobilePanels, "docs", "ARCHITECTURE.md"),
+      "\nDemo change\n",
+    );
+    const binary = "webview/public/icons/icon-192.png";
+    fs.unlinkSync(path.join(seeded.worktrees.mobilePanels, binary));
+    await files.getByTitle("Changes against the base branch").click();
+    assert(
+      (await files.getByTitle(binary, { exact: true }).innerText()).includes("binary"),
+      "Deleted binary file lost its label",
+    );
     await visible(files.filter({ hasText: "styles.css" }), 10_000);
     await visible(files.filter({ hasText: "NOTES.md" }), 10_000);
+    const folder = files.getByTitle("docs", { exact: true });
+    await folder.click();
+    await files.getByTitle("docs/ARCHITECTURE.md").waitFor({ state: "detached" });
     await page.locator(".files-panel .change-entry", { hasText: "styles.css" }).click();
     await visible(files.filter({ hasText: "sheet header: 44px touch targets" }), 10_000);
 
     await files.getByTitle("All changes").click();
+    strictEqual(await folder.getAttribute("aria-expanded"), "false");
+    await files.getByTitle("Files", { exact: true }).click();
+    await files.getByTitle("Changes against the base branch").click();
+    strictEqual(await folder.getAttribute("aria-expanded"), "false");
     await files.getByTitle("NOTES.md", { exact: true }).click();
     await files.locator(".diff-add", { hasText: "# Mobile panels" }).waitFor();
     await files.getByTitle("All changes").click();
-    await page.locator('nav.side-rail button[aria-label="Files"]').click();
+    await files.getByTitle("Files", { exact: true }).click();
     await packageFile.waitFor();
     const fresh = "Fresh on-disk Demo change";
     fs.writeFileSync(path.join(seeded.worktrees.mobilePanels, "fresh.txt"), `${fresh}\n`);
     await page.getByRole("button", { name: "Changes", exact: true }).click();
     await files.getByTitle("fresh.txt", { exact: true }).click();
     await files.locator(".diff-add", { hasText: fresh }).waitFor();
+
+    await files.getByTitle("Open the file").click();
+    await visible(
+      page
+        .getByRole("complementary", { name: "Files", exact: true })
+        .locator(".code-text", { hasText: fresh }),
+      10_000,
+    );
+    await page.getByRole("button", { name: "Changes", exact: true }).click();
+    const wakeDiff = page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return (
+        url.pathname.endsWith("/api/diff") && url.searchParams.get("ws") === seeded.workspaces.wake
+      );
+    });
+    await worker("wake-up time").click();
+    strictEqual((await wakeDiff).ok(), true);
 
     // Agents panel from Lead (project overview: sessions, models, effort, context, quota/system).
     await lead.click();
