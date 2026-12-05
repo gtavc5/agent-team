@@ -125,8 +125,35 @@ Note that `--port` and `--host` are saved in the OS service file written by `ins
 `install` writes `~/Library/LaunchAgents/com.yaat.server.plist` and loads it in your `gui/<uid>` domain.
 
 - **Keychain & GUI session (`Aqua`):** the plist sets `LimitLoadToSessionType = Aqua` so the server and child agent processes run inside your desktop login session and can read the macOS login Keychain and credential helpers. Keep a GUI session logged in (or enable auto-login for headless Macs); SSH-only logins without an active Aqua session do not have a `gui/<uid>` domain.
+- **CPU & I/O scheduling (`ProcessType = Interactive`):** both `com.yaat.server.plist` and transient deploy worker plists set `ProcessType = Interactive`. Without it, `launchd` treats the LaunchAgent as `Standard` (`daemon`) and applies a process-tree QoS clamp (`QOS_CLASS_UTILITY`, `PRI = 20T`) plus I/O throttling that child processes (`pi`, `codex`, builds, tests, Chromium) inherit and **cannot** lift with `taskpolicy` or `pthread_set_qos_class_self_np`. On Apple Silicon Macs, that traps the entire server and all worker workloads on Efficiency cores while Performance cores sit idle.
 - **In-app restart (`restart_command`):** `init-config` sets `restart_command = ["launchctl", "kickstart", "-k", "gui/<uid>/com.yaat.server"]` under `[server]` in `config.toml`. Without it, UI-triggered server restarts are disabled on macOS.
 - **Logs:** written to `~/.yaat/logs/server.out.log` and `~/.yaat/logs/server.err.log` (or view with `./scripts/yaat-service.sh logs`).
+
+### Troubleshooting macOS: Apple Silicon E-core throttling / stale plist
+
+**Symptoms to watch for:** on an Apple Silicon Mac, Activity Monitor shows only Efficiency cores pegged while Performance cores stay mostly idle, host load spikes sharply during parallel worktree builds/tests, Pi sessions feel sluggish or freeze under load, or fast tests time out unexpectedly.
+
+**Quick check (read-only):**
+
+```bash
+grep -n ProcessType ~/Library/LaunchAgents/com.yaat.server.plist
+launchctl print "gui/$(id -u)/com.yaat.server" | grep -E "pid =|spawn type"
+ps -M -o pid,pri,stat,comm -p <server-pid>
+```
+
+- **Bad (throttled / stale plist):** `ProcessType` is missing from the plist, `launchctl print` shows `spawn type = daemon (3)`, and `ps -M` shows all threads pinned at priority **`20`** (`20T`, `QOS_CLASS_UTILITY` clamp).
+- **Good:** the plist contains `<key>ProcessType</key><string>Interactive</string>`, `launchctl print` shows `spawn type = interactive (4)`, and `ps -M` shows normal priority **`31`** or higher (`31T` / `37T`, `QOS_CLASS_DEFAULT`+).
+
+**How to fix (external shell, when sessions are idle):**
+
+`deploy-deferred --when-idle` and `restart` (`launchctl kickstart -k`) reuse `launchd`'s already-loaded in-memory job definition—they **do not** rewrite or re-read `~/Library/LaunchAgents/com.yaat.server.plist`. Whenever the plist template changes (or an older installation predates `ProcessType = Interactive`), drain active sessions and reload the registration once from an **external terminal** in the installed checkout (never from inside a YAAT session, because `bootout` immediately terminates the server and active agent processes):
+
+```bash
+./scripts/yaat-service.sh install --no-build
+./scripts/yaat-service.sh health --wait 15
+```
+
+This keeps your existing `~/.yaat/config.toml`, rewrites `com.yaat.server.plist`, and reloads it via `launchctl bootout` + `bootstrap`. Pass `--host`, `--port`, `--base-dir`, or `--label` if your installation uses non-default values.
 
 ---
 

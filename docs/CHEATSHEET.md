@@ -29,13 +29,14 @@ For the one-time storage layout change, use the [offline migration procedure](DE
 
 To check for incoming dependency changes before pulling, run `git fetch && git diff --name-only HEAD..@{upstream} -- package-lock.json package.json service/package.json webview/package.json` and inspect any changed manifests.
 
-| Installed instance / change                                               | Action                                                                                               |
-| ------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| Code only; running server and launcher support deploy control             | Use **safe deferred deployment** below.                                                              |
-| Service stopped, old control socket unavailable, or admission seal broken | Use **offline maintenance** below if the launcher and rollback release are compatible.               |
-| Dependency manifest or `package-lock.json` changed                        | Schedule downtime; see **dependency maintenance** below.                                             |
-| Data or dependencies incompatible with the prior release                  | Prepare a separate migration and restore plan; release rollback cannot restore data or dependencies. |
-| `recoveryRequired` or a journal remains after the controller exits        | Stop updating; see [cutover recovery](DEPLOY.md#cutover-recovery).                                   |
+| Installed instance / change                                               | Action                                                                                                                                                                                                              |
+| ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Code only; running server and launcher support deploy control             | Use **safe deferred deployment** below.                                                                                                                                                                             |
+| OS service file changed (macOS launchd plist / Linux systemd unit)        | Wait for idle and run `./scripts/yaat-service.sh install --no-build` from an external shell (`deploy-deferred` / `kickstart` does not reload plist/unit definitions). See [macOS launchd](DEPLOY.md#macos-launchd). |
+| Service stopped, old control socket unavailable, or admission seal broken | Use **offline maintenance** below if the launcher and rollback release are compatible.                                                                                                                              |
+| Dependency manifest or `package-lock.json` changed                        | Schedule downtime; see **dependency maintenance** below.                                                                                                                                                            |
+| Data or dependencies incompatible with the prior release                  | Prepare a separate migration and restore plan; release rollback cannot restore data or dependencies.                                                                                                                |
+| `recoveryRequired` or a journal remains after the controller exits        | Stop updating; see [cutover recovery](DEPLOY.md#cutover-recovery).                                                                                                                                                  |
 
 **Safe deferred deployment — clean installed checkout, unchanged dependencies.** From the panel, use only this deploy path and only with explicit authorization in the current turn:
 

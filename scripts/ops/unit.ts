@@ -145,8 +145,11 @@ export function register(u: Unit, noStart: boolean): void {
         u.label,
         ["/bin/bash", join(u.repo, "scripts/start-server.sh")],
         serviceEnv(u),
+        // Without Interactive, launchd clamps the server and every spawned agent/test
+        // child to Utility QoS (E-cores + throttled I/O), which children cannot lift.
         `  <key>WorkingDirectory</key>${xmlString(u.repo)}
   <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>ProcessType</key><string>Interactive</string>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
 ${plistLogs(...(logs(u) as [string, string]))}`,
