@@ -1,3 +1,21 @@
+import type {
+  DispatchCallbacks,
+  PendingTurnFailure,
+  AgentEntry,
+  TurnInput,
+  ManualInputAdmission,
+  WorkspaceInfo,
+  WorkspaceState,
+  AgentInfo,
+  AgentRuntimeInfo,
+  AgentState,
+  ProjectLink,
+  MessageOrigin,
+  ForwardRef,
+  MessageQuote,
+  QuoteSource,
+  Message,
+} from "./types";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isOutstandingSubagentStatus } from "../../../shared/subagent-status";
@@ -10,11 +28,8 @@ import {
   CommandInfo,
   ContextUsage,
   RunState,
-  BackgroundTask,
-  ThinkingStats,
   MessageStatus,
   PromptEnvelope,
-  DispatchAttempt,
   ExtensionUiEvent,
   ExtensionUiSnapshot,
   UiDialogRequest,
@@ -22,19 +37,19 @@ import {
   emptyUsage,
   definedFields,
 } from "../session/types";
-import type { ScheduledMessage } from "../../../shared/schedule";
-import type { ScheduleStore } from "./schedule-store";
+
 import type { GitInfo, PrInfo } from "../repo/git";
-import { HostSessionHandle, HostRegistry } from "../session/host";
+import type { HostSessionHandle } from "../session/handle";
+import { HostRegistry } from "../session/host";
 import {
   WorkspaceDispatcher,
-  type OpeningPrompt,
   type AcpInterruption,
   canPromoteQueued,
   genId,
   isLeadInput,
   makeUserMessage,
 } from "./dispatcher";
+
 import {
   MODEL_OPTIONS,
   type ModelOption,
@@ -57,85 +72,6 @@ import {
   toolCallFor,
   withoutLiveTiming,
 } from "./stream-projection";
-
-export type { MessageStatus } from "../session/types";
-export type MessageKind = "user" | "agent" | "system";
-
-export interface MessageImage {
-  name: string;
-  url: string;
-}
-
-export interface ForwardRef {
-  messageId: string;
-  workspaceId?: string;
-  fromAgent: string;
-  fromAvatar: string;
-  preview: string;
-}
-
-export interface MessageQuote {
-  messageId: string;
-  agentId: string | null;
-  content: string;
-  workspaceId?: string;
-  from?: MessageOrigin;
-}
-
-export interface QuoteSource {
-  sessionName: string;
-  projectName?: string;
-  cwd: string;
-  agent?: Pick<AgentInfo, "name" | "avatar">;
-}
-
-export interface Message {
-  id: string;
-  // Present only on the input materialized when a one-off schedule starts a turn.
-  triggerId?: string;
-  kind: MessageKind;
-  agentId: string | null;
-  content: string;
-  timestamp: number;
-  status: MessageStatus;
-  events?: StreamEvent[];
-  turnId?: string;
-  localCommand?: true;
-  images?: MessageImage[];
-  forwardRef?: ForwardRef;
-  // The complete composer quote, unlike the truncated display forwardRef.
-  // Kept so cancelling a queued input can restore the original draft.
-  quote?: MessageQuote;
-  // Sent by another session rather than typed by the user.
-  from?: MessageOrigin;
-  // Queued-message bookkeeping: which agent will run it and the fully built
-  // prompt to dispatch (kept on the message so queues survive restarts).
-  queuedFor?: string;
-  queuedEnvelope?: PromptEnvelope;
-  dispatchAttempt?: DispatchAttempt;
-  // The delayed status already shown to readers; keep it stable through the write.
-  pendingDelivery?: "starting" | "sending";
-  // First agent reply opened for a pending input, independent of delivery receipt.
-  replyTo?: string;
-  // Reserved for a running turn. Only explicit non-delivery makes it cancellable again.
-  steering?: boolean;
-  // Wire only: row eligibility, to be combined with the target agent's steerTurnId.
-  canPromote?: boolean;
-  // Agent replies: reasoning effort the turn ran with, whether it ran in
-  // fast mode, and the context occupancy reported when it finished.
-  effort?: string;
-  fast?: boolean;
-  // Agent replies: the model the turn ran on (an agent's model can change).
-  model?: string;
-  context?: ContextUsage | null;
-  // Thinking tokens and time of the turn, when the backend reports them.
-  thinking?: ThinkingStats;
-  // "summary" when the events carry only chips/counts (history pages); the
-  // full events arrive via load_message_details.
-  detail?: "summary";
-  liveThinkingSince?: number;
-  waitingSince?: number;
-}
 
 function makeForwardRef(
   messageId: string,
@@ -161,81 +97,6 @@ function quoteProvenance(workspaceId: string, source?: QuoteSource): string {
   return `another session ${JSON.stringify(quoteLabel(source.sessionName))} (${project}cwd: ${quoteLabel(source.cwd)})`;
 }
 
-export interface AgentInfo {
-  id: string;
-  name: string;
-  model: string;
-  avatar: string;
-  color: string;
-  isDefault: boolean;
-  // Named account from config [accounts.*]; undefined = local login.
-  account?: string;
-}
-
-// Wire form of an agent: info plus transient runtime state.
-export interface AgentRuntimeInfo extends AgentInfo {
-  // Both capability and identity: null unless this specific turn can accept manual steering.
-  steerTurnId: string | null;
-  canSwitchBackend: boolean;
-  busy: boolean;
-  networkWaiting: boolean;
-  retryPending: boolean;
-  state: RunState;
-  activity: string | null;
-  lastStreamAt?: number;
-  retryLabel?: string;
-  effort: string | null;
-  // Backend default when known; does not change the configured override above.
-  effectiveEffort?: string;
-  // The levels /effort takes for its model.
-  effortLevels: string[];
-  fast: boolean;
-  // Background work the agent is waiting on (see RunState "waiting").
-  backgroundTasks: BackgroundTask[];
-  // Context occupancy at its latest backend boundary. Undefined means there
-  // is no occupancy to show (fresh, cleared, or an archived/unloaded history).
-  context?: ContextUsage | null;
-  // A scheduled wake-up it is sleeping until.
-  wake: { at: number; reason: string } | null;
-}
-
-export interface AgentState extends AgentInfo {
-  session: SessionState;
-  // AgentEntry.delivered, and whether the agent got another message since.
-  delivered?: TurnInput & { since?: boolean };
-  pendingTurnFailures?: PendingTurnFailure[];
-  // A rate-limit pause still to be retried, with the prompt the retry sends.
-  pausedUntil?: number;
-  lastEnvelope?: PromptEnvelope;
-}
-
-// A workspace in a project: its lead agent's, or a worker session the lead
-// started (see project/manager.ts).
-export type ProjectRole = "lead" | "worker";
-
-export interface ProjectLink {
-  projectId: string;
-  role: ProjectRole;
-  // A worker kept to its own task: its panel tools reach nothing else of
-  // the project.
-  isolated?: boolean;
-  // A worker that does not report to the lead (one the user made, or one
-  // the user switched off): it reads the project, the lead neither hears
-  // from it nor sends it work.
-  unreported?: boolean;
-}
-
-// Who sent a message the user did not type: the project's lead, one of its
-// worker sessions, another project's lead, or the panel about a worker (its
-// workspace and name).
-export interface MessageOrigin {
-  workspaceId: string;
-  name: string;
-  role: "lead" | "worker" | "peer" | "panel";
-  // The sender's project, for a peer.
-  projectId?: string;
-}
-
 // How the panel names a message's sender (the client's label matches).
 export function originLabel(from: MessageOrigin): string {
   if (from.role === "lead") return "Lead";
@@ -243,118 +104,9 @@ export function originLabel(from: MessageOrigin): string {
   return from.role === "peer" ? `${from.name} · lead` : from.name;
 }
 
-export interface WorkspaceInfo {
-  id: string;
-  name: string;
-  project: string;
-  hostId: string;
-  cwd: string;
-  git: GitInfo | null;
-  pr: PrInfo | null;
-  agents: AgentRuntimeInfo[];
-  messages: Message[];
-  createdAt: number;
-  lastMessageAt?: number;
-  // Set while the workspace is archived (idle past the configured window or
-  // archived by hand). Archived workspaces keep their history on disk only.
-  archivedAt: number | null;
-  projectLink?: ProjectLink;
-  // A worker stopped on the user (project/manager.ts awaitsUser); the server
-  // adds it to the list it sends.
-  awaitsUser?: boolean;
-  // Actionable results since any client last read the session.
-  unread: number;
-  lastResult?: "done" | "failed";
-  queued?: boolean;
-  schedules?: ScheduledMessage[];
-}
-
-export interface WorkspaceState {
-  leadOutage?: import("../project/lead-recovery").LeadOutage;
-  id: string;
-  name: string;
-  project: string;
-  hostId: string;
-  cwd: string;
-  normalizedCwd?: string;
-  agents: AgentState[];
-  // Absent when the workspace's history is not loaded in memory; the
-  // persistence layer then keeps whatever is already on disk.
-  messages?: Message[];
-  createdAt: number;
-  lastActivityAt?: number;
-  archivedAt?: number | null;
-  projectLink?: ProjectLink;
-  attention?: { unread: number; lastResult?: WorkspaceInfo["lastResult"]; awaitsUser: boolean };
-}
-
 type CommandOutcome = string | null;
 
-export interface AgentEntry {
-  extensionUi?: ExtensionUiSnapshot;
-  info: AgentInfo;
-  session: HostSessionHandle;
-  handler: (event: StreamEvent) => void;
-  currentMsg: Message | null;
-  readonly openingPrompt?: Readonly<OpeningPrompt>;
-  networkWaiting?: boolean;
-  // Last prompt dispatched to the session — the retry unit for rate limits.
-  lastEnvelope?: PromptEnvelope;
-  // While set (epoch ms), the queue holds and dequeueNext is a no-op.
-  pausedUntil?: number;
-  // The pause ends in a retry of lastEnvelope (a rate limit), not just in the
-  // queue moving on (spaced starts); with no lastEnvelope, in a carry-on.
-  retryPending?: boolean;
-  // Transient "doing X right now" label from the session (see setActivity).
-  activity?: string | null;
-  runState?: RunState;
-  lastStreamAt?: number;
-  retryLabel?: string;
-  // Context at the latest boundary; the cache flag distinguishes an
-  // intentionally absent value from one that has not been resolved yet.
-  lastContext?: ContextUsage | null;
-  hasCachedContext?: boolean;
-  contextRevision?: number;
-  // The message the agent got last, and the last one from another session
-  // (the same record while nothing came after it).
-  input?: TurnInput;
-  delivered?: TurnInput;
-  pendingTurnFailures?: PendingTurnFailure[];
-}
-
-interface PendingTurnFailure {
-  inputId: string;
-  replyId: string;
-}
-
-// A message an agent got and the turns it drove: their replies (a wake-up's
-// included, not a local command's), what cut the latest short, and whether
-// its sender has heard what came of it.
-export interface TurnInput {
-  recovery?: true;
-  id: string;
-  replies: string[];
-  stopped?: "user" | "restart" | "lead";
-  answered?: boolean;
-  finished?: boolean;
-  // Background work or a wake-up was still to come: a crash cuts it off.
-  waiting?: boolean;
-}
-
-export interface ManualInputAdmission {
-  panelContext?: {
-    reportId: string;
-    text: string;
-    recovery: NonNullable<PromptEnvelope["recovery"]>;
-  };
-  stage(): void;
-  rollback(): void;
-  committed(): void;
-}
-
-export interface WorkspaceCallbacks {
-  schedules?: ScheduleStore;
-  onNewMessage: (wsId: string, msg: Message) => void;
+export interface WorkspaceCallbacks extends DispatchCallbacks {
   onStreamEvent: (
     wsId: string,
     msg: Message,
@@ -387,17 +139,11 @@ export interface WorkspaceCallbacks {
   onLeadStop?: (workspace: Workspace, agentId?: string) => void;
   onAgentBusy?: (wsId: string, agentId: string, streamAt: number) => void;
   onAgentIdle?: (wsId: string, agentId: string) => void;
-  onSaveNow?: () => void;
   prepareManualInput?: (
     workspace: Workspace,
     agentId: string,
     pair: boolean,
   ) => ManualInputAdmission | undefined;
-  onReportDeliveryState?: (
-    reportId: string,
-    state: "enqueued" | "dispatching" | "sent_to_pi" | "outcome_unknown" | "error" | "settled",
-    meta?: { errorMessage?: string; acceptedByPiAt?: number; settledAt?: number },
-  ) => void;
   onExtensionUi?: (event: ExtensionUiEvent) => void;
   onUiDialogRequest?: (dialog: UiDialogRequest) => void;
   onUiDialogResolved?: (
@@ -409,7 +155,6 @@ export interface WorkspaceCallbacks {
   canDispatch?: (ws: Workspace) => boolean;
   onDeployActivity?: () => void;
   trackCleanup?: (work: Promise<void>) => Promise<void>;
-  canDequeue?: () => boolean;
   onRateLimit?: (
     wsId: string,
     agentId: string,
@@ -417,11 +162,6 @@ export interface WorkspaceCallbacks {
   ) => void;
   onAgentActivity?: (wsId: string, agentId: string, activity: string | null) => void;
   onAgentState?: (wsId: string, agentId: string, state: RunState) => void;
-  // Agent attributes changed: persistent ones (effort level...) or, when
-  // `transient`, runtime-only ones (background tasks) that need no save.
-  onAgentUpdated?: (wsId: string, agent: AgentRuntimeInfo, transient?: boolean) => void;
-  // A message left the list (an empty reply a steered message replaced).
-  onMessageRemoved?: (wsId: string, msgId: string) => void;
   // An SDK message the session did not know how to render; logged so a
   // missing rendering is diagnosable instead of silent.
   onUnhandled?: (wsId: string, agentId: string, msg: unknown) => void;

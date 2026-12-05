@@ -1,7 +1,7 @@
 import { createHash } from "crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { openPrivateDatabase } from "../storage/layout";
-import type { Message } from "./workspace";
+import type { Message } from "./types";
 
 // Every workspace's messages, one row each, the Message as JSON. A save
 // writes only the messages that changed: a long history is tens of

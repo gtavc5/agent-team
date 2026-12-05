@@ -3,11 +3,11 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   classifyNetworkFailure,
-  classifyProbeDelivery,
   isTransientTransportFailure,
+  classifyProbeDelivery,
   type ProbeDelivery,
   type ProbeDeliveryEvidence,
-} from "../../src/project/network-failure";
+} from "../../src/session/network-failure";
 import type { TurnError } from "../../src/session/codex-rpc";
 import { piFrames } from "../snap/pi-wire";
 

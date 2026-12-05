@@ -1,5 +1,14 @@
-import { inspectAcpRuntime } from "../session/acp/auth";
-import type { DiagnosticIssue } from "./diagnostics";
+import { inspectAcpRuntime } from "./acp/auth";
+
+export interface DiagnosticIssue {
+  severity?: "info" | "warning";
+  stage: string;
+  code: string;
+  value: string | null;
+  source: string;
+  impact: string;
+  nextStep: string;
+}
 
 export interface ModelDiscoveryIssue extends DiagnosticIssue {
   stage: "model-discovery" | "model-selection";

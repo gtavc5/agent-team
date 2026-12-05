@@ -2,7 +2,8 @@ import { ACP } from "./acp/auth";
 import * as path from "node:path";
 import { readJson } from "../storage/atomic-write";
 import type { PiRpcClient, Payload } from "./pi-rpc";
-import type { CommandInfo, PiAvailableModel, SessionConfig } from "./types";
+import type { CommandInfo, SessionConfig } from "./types";
+import type { PiAvailableModel } from "../config/presets";
 
 export class PiModelsFilteredError extends Error {}
 

@@ -11,7 +11,7 @@ import {
   unavailable,
   type QuotaSnapshot,
 } from "../../src/quota/schema";
-import { QuotaMonitor as Monitor } from "../../src/server/quota";
+import { QuotaMonitor as Monitor } from "../../src/quota/monitor";
 import { codexQuota, CodexQuotaSource } from "../../src/server/native-codex-quota";
 import * as codex from "../../src/session/codex";
 import * as codexRpc from "../../src/session/codex-rpc";

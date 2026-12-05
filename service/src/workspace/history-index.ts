@@ -2,7 +2,7 @@ import { openPrivateDatabase } from "../storage/layout";
 import * as fs from "fs";
 import type { DatabaseSync, SQLInputValue, SQLOutputValue, StatementSync } from "node:sqlite";
 import type { StreamEvent } from "../session/types";
-import type { Message } from "./workspace";
+import type { Message } from "./types";
 
 // The search index over the history (history-db.ts): every message cut into
 // entries — what was said, thinking, each tool call, each tool's output,

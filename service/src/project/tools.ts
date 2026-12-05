@@ -1,4 +1,5 @@
-import { questionTool, type QuestionDialogs } from "../session/questions";
+import type { PanelTool, PanelToolset } from "../session/panel-tools";
+import { questionTool } from "../session/questions";
 import { z } from "zod";
 import { definedFields as defined } from "../session/types";
 import type { AgentPreset } from "../config/presets";
@@ -19,27 +20,6 @@ import type { GroupPatch, IssueFilter, IssuePatch } from "./issue-board";
 
 // Instructions and role-scoped tools delivered through Pi's panel bridge or
 // Codex app-server. All session roles can ask the user.
-
-export interface PanelTool {
-  name: string;
-  description: string;
-  shape: z.ZodRawShape;
-  strictArgs?: boolean;
-  handler: (
-    args: Record<string, unknown>,
-    signal?: AbortSignal,
-    callId?: string,
-    dialogs?: QuestionDialogs,
-  ) => Promise<string>;
-  // Refused to the session's subagents, which inherit its tools, with this
-  // as the reason: the call speaks for the session itself.
-  subagentRefusal?: string;
-}
-
-export interface PanelToolset {
-  instructions: string;
-  tools: PanelTool[];
-}
 
 export interface StartSessionArgs {
   title: string;

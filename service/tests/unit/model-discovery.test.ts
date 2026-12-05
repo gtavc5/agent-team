@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../../src/config/config";
-import type { RuntimeReport } from "../../src/config/diagnostics";
+import type { RuntimeReport } from "../../src/server/diagnostics";
 import {
   ModelCatalog,
   describeModelDiscovery,

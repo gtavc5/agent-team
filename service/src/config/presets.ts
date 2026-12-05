@@ -1,6 +1,21 @@
-import { codexBinary } from "../session/codex-rpc";
-import type { Backend, PiAvailableModel } from "../session/types";
-export type { Backend, LegacyBackend, AnyBackend } from "../session/types";
+import { codexBinary } from "./codex-binary";
+
+export type Backend = "pi" | "codex";
+
+export type LegacyBackend = "claude" | "cursor" | "agy";
+export type AnyBackend = Backend | LegacyBackend;
+
+export interface PiAvailableModel {
+  /** Exact CCPA server models advertised by the ACP thinking-level map. */
+  variants?: string[];
+  id: string;
+  provider: string;
+  modelId: string;
+  name?: string;
+  reasoning?: boolean;
+  effortLevels?: string[];
+  contextWindow?: number;
+}
 
 export interface AgentPreset {
   name: string;

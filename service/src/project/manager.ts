@@ -20,7 +20,7 @@ import {
   noModelsAvailable,
   selectDefaultModel,
   type ModelDiscoveryIssue,
-} from "../config/model-diagnostics";
+} from "../session/model-selection";
 import * as path from "path";
 import {
   AGENT_PRESETS,
@@ -34,13 +34,8 @@ import { gitCommitsSince, gitHead, gitStatus, gitWorktrees, repositoryRoot } fro
 import type { EntryInfo, EntryKind, SessionRow } from "../workspace/history-index";
 import { entryHeader, entryLabel, formatEntryPage, queryHistoryTable } from "./history-queries";
 import type { HistoryService } from "../workspace/history-service";
-import {
-  originLabel,
-  type Message,
-  type MessageOrigin,
-  type ProjectLink,
-  type Workspace,
-} from "../workspace/workspace";
+import { originLabel, type Workspace } from "../workspace/workspace";
+import { type Message, type MessageOrigin, type ProjectLink } from "../workspace/types";
 import { ProjectStore, type Project } from "./store";
 import {
   LIMITS,
@@ -69,9 +64,9 @@ import {
   type ObjectivePatch,
   type PanelApi,
   type HistorySearch,
-  type PanelToolset,
   type StartSessionArgs,
 } from "./tools";
+import { type PanelToolset } from "../session/panel-tools";
 
 // Entries per message in read_session.
 const ENTRIES_SHOWN = 60;

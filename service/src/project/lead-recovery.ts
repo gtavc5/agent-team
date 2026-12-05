@@ -1,42 +1,16 @@
+import type { LeadOutage, Message, ManualInputAdmission } from "../workspace/types";
 import { randomUUID } from "node:crypto";
-import type { Workspace, Message, ManualInputAdmission } from "../workspace/workspace";
+import type { Workspace } from "../workspace/workspace";
 import {
   decideReportDelivery,
   type ReportJournalStore,
   type ReportLeadDelivery,
 } from "./report-journal";
-import { isTransientTransportFailure } from "./network-failure";
+import { isTransientTransportFailure } from "../session/network-failure";
 
 const WINDOW = 30 * 60_000;
 const DISPATCH_RECHECK_MS = 1000;
 const DELAYS = [30_000, 60_000, 120_000, 300_000, 600_000];
-
-// The hold survives cutoff and restart: draining the saved inbox must not wake a
-// stopped Lead. A manual message releases it. Never reconstruct it from history.
-export interface LeadOutage {
-  id: string;
-  agentId: string;
-  started: number;
-  deadline: number;
-  next: number;
-  attempts: number;
-  supersedes: string[];
-  retainedReports: string[];
-  originInputId?: string;
-  reason: string;
-  phase: "waiting" | "sending" | "held";
-  batch?: {
-    id: string;
-    reports: string[];
-    manual: boolean;
-    manualFollowUp?: boolean;
-    progress?: boolean;
-    admitted?: boolean;
-    completed?: boolean;
-    replyId?: string;
-    terminalFailure?: "retryable" | "hold";
-  };
-}
 
 interface Host {
   journal(w: Workspace): ReportJournalStore;

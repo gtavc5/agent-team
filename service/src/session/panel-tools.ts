@@ -1,0 +1,22 @@
+import type { z } from "zod";
+import type { QuestionItem } from "../../../shared/questions";
+export interface PanelTool {
+  name: string;
+  description: string;
+  shape: z.ZodRawShape;
+  strictArgs?: boolean;
+  handler: (
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+    callId?: string,
+    dialogs?: { ask(questions: QuestionItem[], signal: AbortSignal): Promise<string> },
+  ) => Promise<string>;
+  // Refused to the session's subagents, which inherit its tools, with this
+  // as the reason: the call speaks for the session itself.
+  subagentRefusal?: string;
+}
+
+export interface PanelToolset {
+  instructions: string;
+  tools: PanelTool[];
+}

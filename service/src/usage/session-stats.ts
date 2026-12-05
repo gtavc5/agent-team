@@ -4,7 +4,7 @@ import { historyFile } from "../workspace/state";
 import type { SessionStatsPage, StatsStep, StatsTurn } from "../../../shared/session-stats";
 import type { JourneyEvent, UsageObservation } from "../../../shared/usage";
 import { withUsageSnapshot } from "./ledger";
-import { readLifecycle } from "./lifecycle";
+import { readLifecycle } from "../session/lifecycle";
 
 type Fact = JourneyEvent | UsageObservation;
 type Marker = ReturnType<typeof readLifecycle>[number];

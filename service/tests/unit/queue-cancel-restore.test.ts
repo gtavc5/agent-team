@@ -1,13 +1,10 @@
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type WebSocket from "ws";
 import { Server } from "../../src/server/server";
-import type { BoundarySteer } from "../../src/session/host";
+import type { BoundarySteer } from "../../src/session/handle";
 import type { SessionConfig } from "../../src/session/types";
-import {
-  Workspace,
-  type WorkspaceCallbacks,
-  type WorkspaceState,
-} from "../../src/workspace/workspace";
+import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
+import { type WorkspaceState } from "../../src/workspace/types";
 import { toWireMessage } from "../../src/workspace/summary";
 import { FakeHost, FakeSession } from "./fakes";
 import {

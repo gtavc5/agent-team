@@ -2,9 +2,9 @@ import * as path from "path";
 import { existsSync, realpathSync } from "node:fs";
 import { refreshUsage } from "./usage/service";
 import { Server } from "./server/server";
-import { doctor } from "./config/doctor";
+import { doctor } from "./server/doctor";
 import { assertCurrentLayout, resolveInstanceDir, yaatLayout } from "./storage/layout";
-import { formatReport } from "./config/diagnostics";
+import { formatReport } from "./server/diagnostics";
 
 const port = parseInt(process.env.AGENT_TEAM_PORT ?? "9800", 10);
 const baseDir = resolveInstanceDir(process.env.AGENT_TEAM_BASE_DIR);

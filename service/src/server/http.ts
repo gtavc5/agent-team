@@ -14,7 +14,7 @@ import { statsRequest } from "../usage/session-stats";
 import { PushStore, SubscriptionLimit } from "../push/store";
 import { InvalidSubscription } from "../push/transport";
 import type { Auth } from "./auth";
-import { formatReport, type RuntimeReport } from "../config/diagnostics";
+import { formatReport, type RuntimeReport } from "./diagnostics";
 import { NotRegularFile, readFileView, resolveFilePath } from "../repo/files";
 import { changes, fileDiff, NotARepository } from "../repo/diff";
 import { openInVSCode, VSCodeUnavailable } from "../repo/vscode";

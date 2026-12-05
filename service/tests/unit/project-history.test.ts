@@ -6,7 +6,8 @@ import * as fs from "fs";
 import * as path from "path";
 import { childTrace, historyMessage, userMessage as msg } from "./helpers/history";
 import { setupProjects } from "./projectHarness";
-import { Workspace, type Message } from "../../src/workspace/workspace";
+import { Workspace } from "../../src/workspace/workspace";
+import { type Message } from "../../src/workspace/types";
 
 function setup() {
   const s = setupProjects();

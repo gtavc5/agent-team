@@ -2,7 +2,7 @@ import { join } from "node:path";
 import { chromium, type Page } from "playwright";
 import { ensureWebviewBuilt } from "../../../scripts/browser-harness";
 import type { Server } from "../../src/server/server";
-import type { WorkspaceState } from "../../src/workspace/workspace";
+import type { WorkspaceState } from "../../src/workspace/types";
 import { observeBrowserErrors } from "./pilot-assertions";
 import { pilotServer } from "./pilot-server";
 

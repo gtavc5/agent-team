@@ -1,7 +1,6 @@
+import type { DispatchedReportProbeResult, SendReceipt } from "./types";
 import type { ProxyFailure } from "../acp-proxy/limit-evidence";
-import type { CodexErrorInfo } from "../session/codex-rpc";
-import type { DispatchedReportProbeResult, SendReceipt } from "../session/types";
-
+import type { CodexErrorInfo } from "./codex-rpc";
 // Pass terminal backend evidence, not a retry banner or transcript text.
 export type NetworkFailureEvidence =
   | { backend: "pi"; errorMessage?: string | null; proxyFailure?: ProxyFailure }

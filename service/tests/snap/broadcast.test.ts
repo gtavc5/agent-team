@@ -3,11 +3,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type { StreamEvent } from "../../src/session/types";
 import { LocalHost, HostRegistry } from "../../src/session/host";
-import {
-  Workspace,
-  type AgentRuntimeInfo,
-  type WorkspaceCallbacks,
-} from "../../src/workspace/workspace";
+import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
+import { type AgentRuntimeInfo } from "../../src/workspace/types";
 import { summarizeMessages, toWireEvent, toWireMessage } from "../../src/workspace/summary";
 import { streamEventFrame } from "../../src/server/transcript-wire";
 import { readTracePage } from "../../../shared/subagent-trace";

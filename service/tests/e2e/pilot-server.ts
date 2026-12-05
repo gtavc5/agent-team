@@ -7,7 +7,7 @@ import { Server } from "../../src/server/server";
 import * as codex from "../../src/session/codex";
 import { LocalHost } from "../../src/session/host";
 import { closeHistory, saveIndex, saveWorkspace } from "../../src/workspace/state";
-import type { AgentState, WorkspaceState } from "../../src/workspace/workspace";
+import type { AgentState, WorkspaceState } from "../../src/workspace/types";
 
 export const pilotModel = "pi-e2e/scenario";
 

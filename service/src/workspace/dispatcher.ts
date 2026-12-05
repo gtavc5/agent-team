@@ -1,4 +1,17 @@
-import type { BoundarySteer, HostSessionHandle } from "../session/host";
+import type {
+  DispatchCallbacks,
+  ProjectLink,
+  LeadOutage,
+  AgentRuntimeInfo,
+  OpeningPrompt,
+  AgentEntry,
+  ForwardRef,
+  ManualInputAdmission,
+  Message,
+  MessageOrigin,
+  TurnInput,
+} from "./types";
+import type { BoundarySteer, HostSessionHandle } from "../session/handle";
 import { ReadOnlyLegacySession } from "../session/legacy";
 import { mirrorScheduleRow, ScheduledTurns } from "./schedule-handoff";
 import { hasPersistedPiReport } from "../session/pi-storage";
@@ -10,23 +23,6 @@ import type {
   SessionConfig,
   StreamEvent,
 } from "../session/types";
-import type {
-  AgentEntry,
-  ForwardRef,
-  ManualInputAdmission,
-  Message,
-  MessageOrigin,
-  Workspace,
-  WorkspaceCallbacks,
-  TurnInput,
-} from "./workspace";
-
-export interface OpeningPrompt {
-  envelope: PromptEnvelope;
-  input?: Message;
-  writeClaimed: boolean;
-  replied: boolean;
-}
 
 export type AcpInterruption = {
   isolated: Promise<void>;
@@ -60,24 +56,23 @@ type ManualInput = Pick<Message, "images" | "forwardRef" | "quote"> & {
   attachmentIds?: string[];
 };
 
-type DispatchWorkspace = Pick<
-  Workspace,
-  | "id"
-  | "isArchived"
-  | "messagesLoaded"
-  | "name"
-  | "normalizedCwd"
-  | "agents"
-  | "messages"
-  | "lastActivityAt"
-  | "projectLink"
-  | "leadOutage"
-  | "resolveAgent"
-  | "findMessage"
-  | "touch"
-  | "agentInfo"
-  | "postSystemMessage"
->;
+interface DispatchWorkspace {
+  id: string;
+  isArchived: boolean;
+  messagesLoaded: boolean;
+  name: string;
+  normalizedCwd: string;
+  agents: Map<string, AgentEntry>;
+  messages: Message[];
+  lastActivityAt: number;
+  projectLink?: ProjectLink;
+  leadOutage?: LeadOutage;
+  resolveAgent(target?: string): AgentEntry | null;
+  findMessage(id: string): Message | undefined;
+  touch(ids: Iterable<string>): void;
+  agentInfo(entry: AgentEntry): AgentRuntimeInfo;
+  postSystemMessage(content: string): void;
+}
 
 // The workspace supplies lifecycle admission and renders the resulting dispatch effects.
 interface DispatchPort {
@@ -97,17 +92,6 @@ interface DispatchPort {
   endTurn(entry: AgentEntry, settleReply?: boolean): void;
   replaceSteeredReply(entry: AgentEntry, msg: Message): void;
 }
-
-type DispatchCallbacks = Pick<
-  WorkspaceCallbacks,
-  | "canDequeue"
-  | "schedules"
-  | "onSaveNow"
-  | "onReportDeliveryState"
-  | "onNewMessage"
-  | "onMessageRemoved"
-  | "onAgentUpdated"
->;
 
 export function makeUserMessage(
   content: string,

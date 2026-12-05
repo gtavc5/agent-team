@@ -6,27 +6,27 @@ import * as path from "path";
 import { execFile, spawn } from "child_process";
 import { promisify } from "util";
 import { WebSocketServer, WebSocket } from "ws";
+import { Workspace, WorkspaceCallbacks } from "../workspace/workspace";
 import {
-  Workspace,
-  WorkspaceCallbacks,
   type AgentRuntimeInfo,
   type Message,
   type MessageQuote,
   type QuoteSource,
   type ProjectLink,
   type WorkspaceInfo,
-} from "../workspace/workspace";
+} from "../workspace/types";
 import { loadConfig, AppConfig } from "../config/config";
 import { TelemetryStore } from "../storage/telemetry";
 import { recordJourney, recordUsage } from "../usage/ledger";
-import { ModelSelectionError, type ModelDiscoveryIssue } from "../config/model-diagnostics";
+import { ModelSelectionError, type ModelDiscoveryIssue } from "../session/model-selection";
 import {
   MODEL_OPTIONS,
   backendForModel,
   effortLevelsForModel,
   type ModelOption,
 } from "../config/presets";
-import { CommandInfo, type Backend } from "../session/types";
+import { CommandInfo } from "../session/types";
+import { type Backend } from "../config/presets";
 import { HostRegistry, LocalHost } from "../session/host";
 import { completeDirs, ensureProjectDir, resolveWorkspacePath } from "../repo/dirs";
 import { GitScanner } from "../repo/scanner";
@@ -53,15 +53,15 @@ import {
   PRIVATE_FILE_MODE,
 } from "../storage/layout";
 import { DeployControl, DEPLOY_RETRY, type DeployTarget } from "./deploy-control";
-import { QuotaMonitor, type QuotaRefreshOptions } from "./quota";
+import { QuotaMonitor, type QuotaRefreshOptions } from "../quota/monitor";
 import { ACP, inspectAcpRuntime, ACP_PREPARE_STEP } from "../session/acp/auth";
-import { quotaRoutes, type QuotaReader } from "./quota";
+import { quotaRoutes, type QuotaReader } from "../quota/monitor";
 import { CodexQuotaSource } from "./native-codex-quota";
 import { QuotaAdapterRegistry } from "../quota/registry";
 import { oauthAdapters } from "../quota/oauth";
 import { NATIVE_CODEX, providerId, unavailable, type QuotaReadOptions } from "../quota/schema";
 import { SystemMonitor } from "./system";
-import { serviceReport } from "../config/diagnostics";
+import { serviceReport } from "./diagnostics";
 import { applyRuntimeEnvironment, RuntimeConfigError } from "../config/runtime";
 import { startCcpaProxy, type CcpaProxy } from "../acp-proxy/proxy";
 

@@ -4,7 +4,7 @@
 import { execFileSync } from "node:child_process";
 import type { StreamEvent } from "../service/src/session/types.ts";
 import { CodexSession } from "../service/src/session/codex.ts";
-import { codexBinary } from "../service/src/session/codex-rpc.ts";
+import { codexBinary } from "../service/src/config/codex-binary.ts";
 
 const [slug, effort] = process.argv.slice(2);
 if (!slug) {

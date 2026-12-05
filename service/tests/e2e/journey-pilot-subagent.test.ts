@@ -5,7 +5,7 @@ import { type AnonCorpus } from "../../../scripts/export-anon-corpus";
 import { TRACE_MAX_BYTES, TRACE_MAX_EVENTS } from "../../../shared/subagent-trace";
 import { ProjectStore } from "../../src/project/store";
 import { PiRpcClient } from "../../src/session/pi-rpc";
-import type { Message, WorkspaceState } from "../../src/workspace/workspace";
+import type { Message, WorkspaceState } from "../../src/workspace/types";
 import { loadFixture, readRecording, recordingPath, replay } from "../snap/harness";
 import { expectEquivalent, stableGeometry, transcriptState } from "./pilot-assertions";
 import { pilotBrowser, refreshSession, sandboxAgent, selectSession } from "./pilot-browser";

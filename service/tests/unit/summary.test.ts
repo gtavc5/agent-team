@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { summarizeEvent, summarizeMessage } from "../../src/workspace/summary";
 import { StreamEvent } from "../../src/session/types";
-import { Message } from "../../src/workspace/workspace";
+import { Message } from "../../src/workspace/types";
 import { userMessage } from "./helpers/history";
 
 const ev = (kind: string, over: Partial<StreamEvent> = {}): StreamEvent =>

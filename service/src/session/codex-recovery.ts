@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import { classifyNetworkFailure } from "../project/network-failure";
+import { classifyNetworkFailure } from "./network-failure";
 import type {
   AppServerClient,
   CodexTurn,

@@ -1,7 +1,7 @@
 import type { QuestionDialogs } from "./questions";
 import { z } from "zod";
 import { row, string, childKey } from "./pi-values";
-import type { PanelTool, PanelToolset } from "../project/tools";
+import type { PanelTool, PanelToolset } from "./panel-tools";
 import type { QuotaSnapshot } from "../quota/schema";
 // Gemini rejects empty-string enum values. Preserve the guidance on the wire;
 // execution below still validates against the original Zod enum.

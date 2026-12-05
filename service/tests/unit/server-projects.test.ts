@@ -9,7 +9,7 @@ import { ChildProcess } from "node:child_process";
 import { DeployControl } from "../../src/server/deploy-control";
 import * as path from "path";
 import WebSocket from "ws";
-import type { Message, WorkspaceState, AgentState } from "../../src/workspace/workspace";
+import type { Message, WorkspaceState, AgentState } from "../../src/workspace/types";
 import type { Project } from "../../src/project/store";
 import type { Objective } from "../../src/project/objectives";
 import { workerBoardToolNames } from "./helpers/project-scenarios";
@@ -27,7 +27,8 @@ import {
   saveIndex,
   saveWorkspace,
 } from "../../src/workspace/state";
-import type { PiAvailableModel, PromptEnvelope, SessionConfig } from "../../src/session/types";
+import type { PiAvailableModel } from "../../src/config/presets";
+import type { PromptEnvelope, SessionConfig } from "../../src/session/types";
 import * as codex from "../../src/session/codex";
 import { LocalHost } from "../../src/session/host";
 import { PanelBridge } from "../../src/session/panel-bridge";

@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { buildSync } from "esbuild";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { RuntimeReport } from "../../src/config/diagnostics";
+import type { RuntimeReport } from "../../src/server/diagnostics";
 import { executable, shellQuote } from "./helpers/deploy-sandbox";
 import { inventory, read, seedFile as write } from "./helpers/migrate-instance";
 import { testDirectory } from "./helpers/temp-directory";

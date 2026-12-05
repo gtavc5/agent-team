@@ -1,5 +1,5 @@
 import { EventEmitter } from "events";
-import type { HostSessionHandle } from "./host";
+import type { HostSessionHandle } from "./handle";
 import type {
   PromptEnvelope,
   RunState,

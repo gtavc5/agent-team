@@ -1,4 +1,5 @@
-import type { Message, Workspace, TurnInput } from "../workspace/workspace";
+import type { Message, TurnInput } from "../workspace/types";
+import type { Workspace } from "../workspace/workspace";
 import type { PushNotice } from "./store";
 
 export function replyPreview(text: string) {

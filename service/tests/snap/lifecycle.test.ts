@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { replayWithUsage } from "./usage-replay";
-import { readLifecycle } from "../../src/usage/lifecycle";
+import { readLifecycle } from "../../src/session/lifecycle";
 import { type readRecording, type Backend } from "./harness";
 
 type RecordedNotification = { method: string; params: Record<string, unknown> };

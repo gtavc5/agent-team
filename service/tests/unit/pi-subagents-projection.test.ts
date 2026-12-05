@@ -11,7 +11,7 @@ import {
   saveWorkspace,
 } from "../../src/workspace/state";
 import { HistoryIndex } from "../../src/workspace/history-index";
-import type { WorkspaceState } from "../../src/workspace/workspace";
+import type { WorkspaceState } from "../../src/workspace/types";
 import { historyMessage } from "./helpers/history";
 import { testDirectory } from "./helpers/temp-directory";
 import { emptyPiUsage } from "./helpers/pi-test-scenarios";

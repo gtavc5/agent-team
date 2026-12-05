@@ -38,7 +38,8 @@ import { prepareControlledPiAgentHome } from "../../../scripts/fixtures/pi-test-
 import type { StreamEvent, UiDialogRequest } from "../../src/session/types";
 import { HistoryService } from "../../src/workspace/history-service";
 import { historyFile, historyIndexFile } from "../../src/workspace/state";
-import type { Message, Workspace, WorkspaceInfo } from "../../src/workspace/workspace";
+import type { Message, WorkspaceInfo } from "../../src/workspace/types";
+import type { Workspace } from "../../src/workspace/workspace";
 import { localPiBinary, localPiSdkAnchor } from "../local-pi";
 
 const model = "pi-e2e/scenario";

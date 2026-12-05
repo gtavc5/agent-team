@@ -11,7 +11,7 @@ import { pathToFileURL } from "node:url";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import WebSocket from "ws";
 import { waitForState } from "../e2e/pilot-assertions";
-import { lifecycleWriter } from "../../src/usage/lifecycle";
+import { lifecycleWriter } from "../../src/session/lifecycle";
 import { recordJourney } from "../../src/usage/ledger";
 import { saveCachedCommands } from "../../src/workspace/state";
 import { inventory, migrateArgs, read, seedFile } from "./helpers/migrate-instance";

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import type { PanelTool } from "../project/tools";
+import type { PanelTool } from "./panel-tools";
 import { validQuestionAnswers, type QuestionItem } from "../../../shared/questions";
 import type { UiDialogRequest, UiDialogResponse, UiDialogResult } from "./types";
 import type { UiOwner } from "../../../shared/extension-ui";

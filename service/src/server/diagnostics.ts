@@ -1,12 +1,12 @@
+import type { DiagnosticIssue } from "../session/model-selection";
 import { yaatLayout } from "../storage/layout";
-import { findExecutable } from "./runtime";
-export { executable, findExecutable } from "./runtime";
+import { findExecutable } from "../config/runtime";
 import { hostPaths } from "../storage/host-paths";
 
-import type { AppConfig } from "./config";
+import type { AppConfig } from "../config/config";
 import type { ProxyHealth } from "../acp-proxy/metrics";
 import { discoverLocalPiPackages, packageName } from "../session/pi-agent-home";
-import type { ModelDiscoverySnapshot } from "../server/model-discovery";
+import type { ModelDiscoverySnapshot } from "./model-discovery";
 import {
   inspectPiAcpProfile,
   inspectPiAcpLocalAuth,
@@ -14,16 +14,6 @@ import {
   inspectAcpRuntime,
   ACP_PREPARE_STEP,
 } from "../session/acp/auth";
-
-export interface DiagnosticIssue {
-  severity?: "info" | "warning";
-  stage: string;
-  code: string;
-  value: string | null;
-  source: string;
-  impact: string;
-  nextStep: string;
-}
 
 export interface RuntimeReport {
   facts: Record<string, { value: string; source: string }>;

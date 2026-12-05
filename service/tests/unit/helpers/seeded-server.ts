@@ -7,7 +7,7 @@ import * as path from "node:path";
 import { once } from "node:events";
 import WebSocket from "ws";
 import { emptyUsage } from "../fakes";
-import type { AgentState } from "../../../src/workspace/workspace";
+import type { AgentState } from "../../../src/workspace/types";
 
 export function serverDirectories(prefix: string, register: (base: string) => void) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), prefix));

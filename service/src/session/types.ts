@@ -1,17 +1,13 @@
+import type { LegacyBackend, AnyBackend, Backend } from "../config/presets";
 import type { TraceUsage } from "../../../shared/subagent-trace";
 import type { SubagentStatus } from "../../../shared/subagent-status";
 import type { ContextUsage } from "../../../shared/context-usage";
 export type { ContextUsage } from "../../../shared/context-usage";
 
-export type Backend = "pi" | "codex";
-
 /** Project optional fields without confusing omission with empty strings, false or null. */
 export function definedFields<T extends object>(fields: T): T {
   return Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined)) as T;
 }
-export type LegacyBackend = "claude" | "cursor" | "agy";
-export type AnyBackend = Backend | LegacyBackend;
-
 export function isLegacyBackend(b: string | undefined): b is LegacyBackend {
   return b === "claude" || b === "cursor" || b === "agy";
 }
@@ -235,18 +231,6 @@ export type { ExtensionUiEvent, ExtensionUiSnapshot, UiChange } from "../../../s
 export type UiDialogResult = "accepted" | "invalid" | "not_found";
 
 export type { UiDialogMethod, UiDialogRequest, UiDialogResponse } from "../../../shared/ui-dialog";
-
-export interface PiAvailableModel {
-  /** Exact CCPA server models advertised by the ACP thinking-level map. */
-  variants?: string[];
-  id: string;
-  provider: string;
-  modelId: string;
-  name?: string;
-  reasoning?: boolean;
-  effortLevels?: string[];
-  contextWindow?: number;
-}
 
 export interface DispatchedReportProbeResult {
   found: boolean;

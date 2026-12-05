@@ -25,10 +25,10 @@ import {
 } from "../service/tests/snap/fixture.ts";
 import {
   AppServerClient,
-  codexBinary,
   spawnAppServer,
   type Transport,
 } from "../service/src/session/codex-rpc.ts";
+import { codexBinary } from "../service/src/config/codex-binary.ts";
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const SNAP = path.join(ROOT, "service", "tests", "snap");

@@ -1,3 +1,4 @@
+import type { TelemetryConfig } from "../storage/telemetry";
 import * as fs from "fs";
 import TOML from "@iarna/toml";
 import { yaatLayout } from "../storage/layout";
@@ -19,11 +20,6 @@ export interface ServerConfig {
   proxy?: ProxyConfig;
   remote_uploads_url?: string;
   restart_command?: string[];
-}
-
-export interface TelemetryConfig {
-  enabled: boolean;
-  retention_days: number;
 }
 
 export interface WorkspaceConfig {

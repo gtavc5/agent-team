@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { deferred } from "./helpers/async";
 import { testDirectory } from "./helpers/temp-directory";
 import { join } from "node:path";
-import { readLifecycle } from "../../src/usage/lifecycle";
+import { readLifecycle } from "../../src/session/lifecycle";
 import { emptyUsage } from "./fakes";
 import { codexFields, withId } from "./fixtures/codex-wire";
 import { CodexSession } from "../../src/session/codex";
@@ -13,7 +13,8 @@ import type { StreamEvent, UiDialogRequest } from "../../src/session/types";
 import { HostRegistry, LocalHost } from "../../src/session/host";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
 import { summarizeMessage, toWireMessage } from "../../src/workspace/summary";
-import { standaloneToolset, type PanelToolset } from "../../src/project/tools";
+import { standaloneToolset } from "../../src/project/tools";
+import { type PanelToolset } from "../../src/session/panel-tools";
 import { scheduleMessageTool } from "../../src/project/schedule-tool";
 
 // An in-memory `codex app-server`: answers the session's requests from

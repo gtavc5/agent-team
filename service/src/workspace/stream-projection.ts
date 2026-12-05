@@ -1,6 +1,6 @@
 import { isOutstandingSubagentStatus } from "../../../shared/subagent-status";
 import { mergeToolResult, type StreamEvent, type SubAgentInfo } from "../session/types";
-import type { AgentEntry, Message } from "./workspace";
+import type { AgentEntry, Message } from "./types";
 
 // Persisted events from older versions may lack fields the renderer
 // indexes (content). Only detached tasks tracked by the session survive a restart.

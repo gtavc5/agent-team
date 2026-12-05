@@ -15,11 +15,12 @@ import { type PiSession } from "../../src/session/pi";
 import { PiProviderAdapter } from "../../src/session/acp/adapter";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { ccpaObservation, type ProxyFailure } from "../../src/acp-proxy/limit-evidence";
-import { LocalHost, type HostSessionHandle } from "../../src/session/host";
+import { LocalHost } from "../../src/session/host";
+import { type HostSessionHandle } from "../../src/session/handle";
 import { saveWorkspace, saveIndex, closeHistory, historyOf } from "../../src/workspace/state";
 import { connectClient, startSeededServer } from "./helpers/seeded-server";
 import { workspaceCallbacks } from "./helpers/workspace-fixture";
-import type { Message } from "../../src/workspace/workspace";
+import type { Message } from "../../src/workspace/types";
 import type {
   DispatchAttempt,
   PromptEnvelope,
@@ -29,7 +30,8 @@ import type {
 import { summarizeEvent, summarizeMessage, toWireMessage } from "../../src/workspace/summary";
 import { acpResume } from "../../src/workspace/dispatcher";
 import { ScheduleStore } from "../../src/workspace/schedule-store";
-import { Workspace, type WorkspaceCallbacks, type TurnInput } from "../../src/workspace/workspace";
+import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
+import { type TurnInput } from "../../src/workspace/types";
 import { piFrame, piFrames, piReply } from "../snap/pi-wire";
 import {
   capturedUserEnd,

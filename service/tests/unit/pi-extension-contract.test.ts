@@ -31,8 +31,8 @@ import {
   standaloneToolset,
   workerToolset,
   type PanelApi,
-  type PanelToolset,
 } from "../../src/project/tools";
+import { type PanelToolset } from "../../src/session/panel-tools";
 import type { Project } from "../../src/project/store";
 
 afterEach(() => {

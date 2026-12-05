@@ -1,5 +1,5 @@
 import type { ScheduleStore } from "./schedule-store";
-import type { AgentEntry, Message } from "./workspace";
+import type { AgentEntry, Message } from "./types";
 
 // The transcript is persisted before a receipt is mirrored to the schedule ledger. A crash in
 // that gap can lose a mirror update, but cannot create another turn for the same trigger.

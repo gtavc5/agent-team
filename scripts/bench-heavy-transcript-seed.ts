@@ -4,7 +4,7 @@ import { ProjectStore } from "../service/src/project/store";
 import type { StreamEvent } from "../service/src/session/types";
 import { saveIndex } from "../service/src/workspace/state";
 import { summarizeMessages } from "../service/src/workspace/summary";
-import type { AgentState, Message, WorkspaceState } from "../service/src/workspace/workspace";
+import type { AgentState, Message, WorkspaceState } from "../service/src/workspace/types";
 import { assertCurrentLayout, yaatLayout, ensurePrivateDir } from "../service/src/storage/layout";
 import { seedCommit, seedGit, seedWorkspaces } from "./seed-corpus";
 

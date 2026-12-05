@@ -5,8 +5,8 @@ import {
   type QuotaRow,
   type QuotaState,
   type QuotaSnapshot,
-} from "../quota/schema";
-import type { QuotaAdapterRegistry } from "../quota/registry";
+} from "./schema";
+import type { QuotaAdapterRegistry } from "./registry";
 
 export interface QuotaReader {
   configured: string[];

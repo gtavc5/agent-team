@@ -5,9 +5,9 @@ import {
   LegacyLayoutError,
   yaatLayout,
 } from "../storage/layout";
-import { loadConfig } from "./config";
+import { loadConfig } from "../config/config";
 import { runtimeReport, serviceReport, type RuntimeReport } from "./diagnostics";
-import { RuntimeConfigError } from "./runtime";
+import { RuntimeConfigError } from "../config/runtime";
 
 // Inspect candidate inputs, not a running Server or scratch backend. Even an
 // offline Pi extension or Codex process can write to the real user's home.

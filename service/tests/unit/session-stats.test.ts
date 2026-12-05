@@ -1,12 +1,10 @@
 import { expect, it } from "vitest";
 import { createServer } from "node:http";
-import { mkdtempSync, rmSync } from "node:fs";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { testDirectory } from "./helpers/temp-directory";
 import { Auth } from "../../src/server/auth";
 import { HttpHandler } from "../../src/server/http";
 import { recordUsage } from "../../src/usage/ledger";
-import { lifecycleWriter } from "../../src/usage/lifecycle";
+import { lifecycleWriter } from "../../src/session/lifecycle";
 import { historyOf, closeHistory } from "../../src/workspace/state";
 import { projectStats, sessionStats, statsRequest } from "../../src/usage/session-stats";
 import type { SessionStatsPage } from "../../../shared/session-stats";
@@ -133,7 +131,7 @@ it("keeps an unbound ACP receipt unattributed rather than guessing a turn or obs
 });
 
 it("shows a read-only transcript-only legacy turn without inventing prompt tokens or timing", () => {
-  const base = mkdtempSync(join(tmpdir(), "stats-legacy-"));
+  const base = testDirectory("stats-legacy-");
   try {
     historyOf(base).save(
       "legacy",
@@ -162,12 +160,11 @@ it("shows a read-only transcript-only legacy turn without inventing prompt token
     ]);
   } finally {
     closeHistory(base);
-    rmSync(base, { recursive: true, force: true });
   }
 });
 
 it("serves persisted observations on reload without leaking another workspace or duplicating an inference", async () => {
-  const base = mkdtempSync(join(tmpdir(), "stats-http-"));
+  const base = testDirectory("stats-http-");
   const handler = new HttpHandler(new Auth(() => null), base, base, base, (id) =>
     id === "ws" ? base : undefined,
   );
@@ -213,7 +210,6 @@ it("serves persisted observations on reload without leaking another workspace or
     expect((await fetch(url.replace("/ws/", "/missing/"))).status).toBe(404);
   } finally {
     await new Promise<void>((r) => server.close(() => r()));
-    rmSync(base, { recursive: true, force: true });
   }
 });
 

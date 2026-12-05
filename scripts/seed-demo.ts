@@ -17,7 +17,7 @@ import type {
   Message,
   MessageOrigin,
   WorkspaceState,
-} from "../service/src/workspace/workspace";
+} from "../service/src/workspace/types";
 import type { StreamEvent } from "../service/src/session/types";
 
 import { isScriptMain, REPO_ROOT as ROOT } from "./script-paths.mjs";

@@ -8,7 +8,7 @@ import {
 } from "../storage/layout";
 import { HistoryDb } from "./history-db";
 import { readJson as readStoredJson } from "../storage/atomic-write";
-import { Message, WorkspaceState } from "./workspace";
+import { Message, WorkspaceState } from "./types";
 import type { CommandInfo, StreamEvent } from "../session/types";
 
 interface StateIndex {

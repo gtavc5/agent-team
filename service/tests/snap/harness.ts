@@ -19,15 +19,12 @@ import { ReportJournalStore } from "../../src/project/report-journal";
 import { HistoryService } from "../../src/workspace/history-service";
 import { CodexSession } from "../../src/session/codex";
 import type { RpcMessage, Transport } from "../../src/session/codex-rpc";
-import { LocalHost, HostRegistry, type HostSessionHandle } from "../../src/session/host";
+import { LocalHost, HostRegistry } from "../../src/session/host";
+import { type HostSessionHandle } from "../../src/session/handle";
 import type { UsageRecorder } from "../../src/session/usage-observation";
-import type { PanelToolset } from "../../src/project/tools";
-import {
-  Workspace,
-  type Message,
-  type WorkspaceCallbacks,
-  type WorkspaceState,
-} from "../../src/workspace/workspace";
+import type { PanelToolset } from "../../src/session/panel-tools";
+import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
+import { type Message, type WorkspaceState } from "../../src/workspace/types";
 
 import {
   type Backend,

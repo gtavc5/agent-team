@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { PanelTool } from "./tools";
+import type { PanelTool } from "../session/panel-tools";
 
 const nonblank = z.string().refine((value) => value.trim().length > 0, "Must not be blank");
 const scheduleInput = z.strictObject({

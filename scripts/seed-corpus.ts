@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { closeHistory, saveWorkspace } from "../service/src/workspace/state";
-import type { WorkspaceState } from "../service/src/workspace/workspace";
+import type { WorkspaceState } from "../service/src/workspace/types";
 
 export const seedGit = (...args: string[]) => execFileSync("git", args, { stdio: "pipe" });
 

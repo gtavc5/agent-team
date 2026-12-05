@@ -8,7 +8,8 @@ import {
 } from "./helpers/workspace-fixture";
 import { historyMessage, userMessage } from "./helpers/history";
 import { Workspace, WorkspaceCallbacks } from "../../src/workspace/workspace";
-import { HostSessionHandle, LocalHost } from "../../src/session/host";
+import { HostSessionHandle } from "../../src/session/handle";
+import { LocalHost } from "../../src/session/host";
 import type { SessionConfig, StreamEvent } from "../../src/session/types";
 
 // Like ClaudeSession: abort() clears the running flag synchronously.

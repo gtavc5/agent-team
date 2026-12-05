@@ -3,7 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { hostPaths } from "../storage/host-paths";
 import type { AppConfig } from "../config/config";
-import { selectDefaultModel, type ModelDiscoveryIssue } from "../config/model-diagnostics";
+import { selectDefaultModel, type ModelDiscoveryIssue } from "../session/model-selection";
 import {
   availableModelOptions,
   backendForModel,
@@ -13,9 +13,8 @@ import {
 import { codexProcessEnv, probeCodexAuth, type CodexAuthState } from "../session/codex";
 import { LocalHost, type Host } from "../session/host";
 import { PiModelsFilteredError } from "../session/pi-catalog";
-import type { Backend, PiAvailableModel, SessionConfig } from "../session/types";
-
-export type { ModelDiscoveryIssue } from "../config/model-diagnostics";
+import type { Backend, PiAvailableModel } from "../config/presets";
+import type { SessionConfig } from "../session/types";
 
 export interface ModelDiscoverySnapshot {
   models: ModelOption[];

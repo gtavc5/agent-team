@@ -8,7 +8,7 @@ import { ACP, ACP_PREPARE_STEP, inspectAcpRuntime, login } from "./auth";
 import type { CcpaObservation, CcpaOperation, ProxyFailure } from "../../acp-proxy/limit-evidence";
 import type { CcpaProxy } from "../../acp-proxy/proxy";
 import { futureReset, notRecoverable } from "../../quota/reset";
-import { hasAuthOrQuotaFailure } from "../../project/network-failure";
+import { hasAuthOrQuotaFailure } from "../network-failure";
 import type { UsageRecorder } from "../usage-observation";
 
 const instructions = [

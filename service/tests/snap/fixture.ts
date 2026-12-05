@@ -1,8 +1,8 @@
 // The capture scripts load this tape schema under plain Node.
-import type { Message } from "../../src/workspace/workspace";
+import type { Message } from "../../src/workspace/types";
 import type { PromptEnvelope, StreamEvent, UsageStats } from "../../src/session/types";
 import type { RpcMessage } from "../../src/session/codex-rpc";
-import type { PanelToolset } from "../../src/project/tools";
+import type { PanelToolset } from "../../src/session/panel-tools";
 import { z } from "zod";
 
 export type Backend = "codex" | "pi";

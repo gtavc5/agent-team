@@ -11,7 +11,7 @@ import {
 } from "./helpers/seeded-server";
 import { createHash } from "crypto";
 import { DatabaseSync } from "node:sqlite";
-import type { Message, MessageQuote, WorkspaceState } from "../../src/workspace/workspace";
+import type { Message, MessageQuote, WorkspaceState } from "../../src/workspace/types";
 import { ProjectStore } from "../../src/project/store";
 
 import type { StreamEvent } from "../../src/session/types";

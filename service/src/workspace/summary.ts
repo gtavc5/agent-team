@@ -1,4 +1,4 @@
-import type { Message } from "./workspace";
+import type { Message } from "./types";
 import { canPromoteQueued } from "./dispatcher";
 import { definedFields, type StreamEvent } from "../session/types";
 import { panelActionOf } from "../../../shared/panel-actions";

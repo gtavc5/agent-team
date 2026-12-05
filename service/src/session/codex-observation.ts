@@ -1,4 +1,4 @@
-import { lifecycleWriter } from "../usage/lifecycle";
+import { lifecycleWriter } from "./lifecycle";
 import type { CodexTurn, ThreadItem, ThreadTokenUsage } from "./codex-rpc";
 import type { InputTrigger, SessionConfig } from "./types";
 import { isTokenCount, type UsageRecorder } from "./usage-observation";

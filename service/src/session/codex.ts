@@ -23,7 +23,6 @@ import {
 import {
   AppServerClient,
   RpcRequestError,
-  codexBinary,
   spawnAppServer,
   type CodexThread,
   type CodexTurn,
@@ -37,12 +36,13 @@ import {
   type Transport,
   type TurnError,
 } from "./codex-rpc";
+import { codexBinary } from "../config/codex-binary";
 import { CodexObservation, type UsageThreadModel } from "./codex-observation";
 import { CodexRecovery, RECOVERY_REJECTED, type RecoveryTurnStart } from "./codex-recovery";
 import { applyNonInteractiveGitEnv } from "./git-env";
-import type { PanelToolset } from "../project/tools";
+import type { PanelToolset } from "./panel-tools";
 import { parsePanelToolArgs } from "./panel-dispatch";
-import { classifyNetworkFailure } from "../project/network-failure";
+import { classifyNetworkFailure } from "./network-failure";
 import {
   codexContextWindow,
   codexFastTier,

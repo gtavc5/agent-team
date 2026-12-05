@@ -7,7 +7,8 @@ import { testDirectory } from "./helpers/temp-directory";
 import { DEPLOY_RETRY } from "../../src/server/deploy-control";
 import * as codex from "../../src/session/codex";
 import { LocalHost } from "../../src/session/host";
-import type { PiAvailableModel, UiDialogRequest, UiDialogResponse } from "../../src/session/types";
+import type { PiAvailableModel } from "../../src/config/presets";
+import type { UiDialogRequest, UiDialogResponse } from "../../src/session/types";
 import { FakeSession } from "./fakes";
 
 class Session extends FakeSession {

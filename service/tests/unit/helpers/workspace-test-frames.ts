@@ -1,5 +1,6 @@
 import { expect } from "vitest";
-import type { Message, Workspace } from "../../../src/workspace/workspace";
+import type { Message } from "../../../src/workspace/types";
+import type { Workspace } from "../../../src/workspace/workspace";
 
 export type Frame = Record<string, unknown>;
 
