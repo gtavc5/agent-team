@@ -303,6 +303,7 @@ button {
 /* ---- Sidebar ------------------------------------------------------------ */
 
 .sidebar {
+  container: sidebar / inline-size;
   flex-shrink: 0;
   background: var(--bg-secondary);
   display: flex;
@@ -313,19 +314,20 @@ button {
 .resize-handle {
   width: 4px;
   cursor: col-resize;
+  touch-action: none;
+  user-select: none;
   background: transparent;
   flex-shrink: 0;
   position: relative;
   margin-left: -2px;
   z-index: 2;
 }
-.resize-handle:is(:hover, :active) {
+.resize-handle:is(:hover, :active, :focus-visible) {
   background: var(--accent);
   opacity: 0.6;
 }
 
 .sidebar-header {
-  container: sidebar-header / inline-size;
   padding: calc(12px + env(safe-area-inset-top, 0px)) 12px 10px 16px;
   font-size: 11px;
   font-weight: 600;
@@ -336,20 +338,19 @@ button {
   align-items: center;
   justify-content: space-between;
 }
-@container sidebar-header (max-width: 268px) {
-  .sidebar-title {
-    text-transform: none;
-    letter-spacing: normal;
-  }
-  .sidebar-title:has(.disconnected) > span:first-child {
-    display: none;
-  }
+.sidebar-title {
+  /* When both labels cannot fit, keep the offline line in view. */
+  display: flex;
+  flex-wrap: wrap;
+  align-content: end;
+  column-gap: 4px;
+  line-height: 16px;
+  height: 16px;
 }
 .sidebar-actions {
   display: flex;
   flex-shrink: 0;
   max-width: 100%;
-  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 2px;
 }
@@ -500,10 +501,10 @@ button {
 }
 
 .disconnected {
+  letter-spacing: normal;
   color: var(--error);
   font-size: var(--fs-tag);
   text-transform: none;
-  margin-left: 4px;
 }
 
 .search-bar {
@@ -513,6 +514,7 @@ button {
   position: relative;
 }
 .search-bar input {
+  min-width: 0;
   flex: 1;
   background: var(--bg-tertiary);
   border: 1px solid transparent;
@@ -1056,6 +1058,9 @@ button {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+}
+.task-name-text {
+  overflow: hidden;
 }
 .task-name-text,
 .bp-card-top,
@@ -4327,7 +4332,7 @@ button.forward-ref:active {
   font-weight: 600;
   color: var(--text-muted);
   text-transform: uppercase;
-  min-width: 52px;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -4343,12 +4348,12 @@ button.forward-ref:active {
   white-space: nowrap;
 }
 .status-bar {
-  width: 60px;
+  flex: 1 1 60px;
+  max-width: 60px;
   height: 5px;
   background: var(--bg-tertiary);
   border-radius: 3px;
   overflow: hidden;
-  flex-shrink: 0;
 }
 .status-bar-fill {
   display: block;
@@ -4382,6 +4387,60 @@ button.forward-ref:active {
 ::-webkit-scrollbar-thumb:hover {
   background: var(--scrollbar-thumb-hover);
   background-clip: padding-box;
+}
+
+.status-compact {
+  display: none;
+}
+@container sidebar (max-width: 228px) {
+  .sidebar-header {
+    padding-inline: 5px;
+  }
+  .sidebar-actions {
+    gap: 0;
+  }
+  .sidebar-header button {
+    width: 22px;
+  }
+  .sidebar-title > span:first-child,
+  .task-name-text .task-role-isolated,
+  .quota-metric:not(.quota-highest),
+  .quota-win-label,
+  .status-full {
+    display: none;
+  }
+  .search-bar {
+    padding-inline: 8px;
+  }
+  .status-compact {
+    display: inline;
+  }
+  .status-bar {
+    max-width: none;
+  }
+  .status-pct {
+    min-width: 4ch;
+    text-align: right;
+  }
+}
+
+@media (width > 768px) and (height > 500px) {
+  .sidebar-collapsed .sidebar {
+    display: none;
+  }
+  .sidebar-collapsed .empty-header {
+    display: flex;
+  }
+  .sidebar-collapsed .mobile-menu-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    min-height: 32px;
+    padding-inline: 2px;
+  }
+  .sidebar-collapsed .mobile-menu-btn > .attention-badge {
+    position: static;
+  }
 }
 
 /* ---- Mobile ------------------------------------------------------------- */
@@ -4442,6 +4501,9 @@ button.forward-ref:active {
   .sidebar-title {
     text-transform: none;
     letter-spacing: normal;
+  }
+  .sidebar-title:has(.disconnected) > span:first-child {
+    display: none;
   }
   .sidebar-actions {
     gap: 0;
@@ -4824,7 +4886,7 @@ button.forward-ref:active {
     white-space: normal;
   }
 
-  .empty-header.mobile-only {
+  .empty-header {
     display: flex;
   }
   .msg-images img {

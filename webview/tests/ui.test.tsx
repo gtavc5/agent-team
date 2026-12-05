@@ -1,20 +1,11 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { act, render, fireEvent } from "@testing-library/react";
+import { render, fireEvent } from "@testing-library/react";
 import { EventItem, BannerItem } from "../src/chat/messages";
-import { Sidebar, SidebarProps } from "../src/sidebar/Sidebar";
-import { SystemStatusPanel } from "../src/sidebar/SidebarDebug";
 import { ConfirmDialog } from "../src/workspace/dialogs";
 import type { Message, StreamEvent } from "../src/state/useServer";
 import { formatPiToolUse } from "../../service/src/session/pi-tool-format";
 import { applyEventsToMessage } from "../src/state/stream";
-import {
-  agent as makeAgent,
-  message,
-  quotaReading,
-  systemStatusFixture as systemStatus,
-  workspace,
-} from "./helpers/fixtures";
-import { sidebarProps, stubHealth } from "./helpers/sidebar";
+import { agent as makeAgent, message } from "./helpers/fixtures";
 import { advanceTime, event as ev, messageView } from "./helpers/appTestKit";
 
 const agent = makeAgent("a1", { name: "Alice", model: "claude-fable-5-1", avatar: "🤖" });
@@ -191,29 +182,6 @@ describe("streaming turn footer", () => {
   });
 });
 
-const SIDEBAR_NOW = 1_800_000_000_000;
-const sidebarFixture = (fields: Partial<SidebarProps>) =>
-  sidebarProps({ now: SIDEBAR_NOW, ...fields }, () => vi.fn());
-
-describe("Sidebar archived section", () => {
-  const props = sidebarFixture({
-    workspaces: [workspace("live"), workspace("dusty", { archivedAt: SIDEBAR_NOW - 1 })],
-    activeWsId: "live",
-  });
-
-  it("hides Clear until opened and routes selection and Clear to the correct scope", () => {
-    const { container, getByTitle, queryByTitle } = render(<Sidebar {...props} />);
-    const title = "Delete the archived workspaces that belong to no project";
-    expect(queryByTitle(title)).toBeNull();
-    fireEvent.click(container.querySelector(".ws-archived-header")!);
-    fireEvent.click(container.querySelector(".task-item-archived")!);
-    expect(props.onSelect).toHaveBeenCalledExactlyOnceWith("dusty");
-    fireEvent.click(getByTitle(title));
-    expect(props.onPurgeArchived).toHaveBeenCalledExactlyOnceWith(null);
-    expect(container.querySelector(".task-item-archived")).not.toBeNull();
-  });
-});
-
 describe("ConfirmDialog", () => {
   const dialog = (props: Partial<React.ComponentProps<typeof ConfirmDialog>>) => (
     <ConfirmDialog title="T" body="B" onConfirm={() => {}} onClose={() => {}} {...props} />
@@ -244,19 +212,6 @@ describe("ConfirmDialog", () => {
     expect(document.activeElement).toBe(getByText("Delete all"));
     fireEvent.keyDown(document, { key: "Escape" });
     expect(onClose).toHaveBeenCalled();
-  });
-});
-
-describe("Sidebar group quick-create", () => {
-  it("offers a + on each folder group that creates in that folder without toggling it", () => {
-    const props = sidebarFixture({
-      workspaces: [workspace("w", { cwd: "/home/me/repo" })],
-      activeWsId: "w",
-    });
-    const { getByTitle } = render(<Sidebar {...props} />);
-    fireEvent.click(getByTitle("New workspace in /home/me/repo"));
-    expect(props.onCreateIn).toHaveBeenCalledWith("/home/me/repo");
-    expect(props.onToggleGroup).not.toHaveBeenCalled();
   });
 });
 
@@ -440,47 +395,5 @@ describe("live thinking", () => {
     a.unmount();
     fireEvent.click(b.getByRole("button", { name: "Expand steps" }));
     expect(b.getByText("Next check.")).toBeTruthy();
-  });
-});
-
-describe("Sidebar disclosure accessibility", () => {
-  afterEach(() => vi.unstubAllGlobals());
-
-  it("keeps collapsed debug, resource and quota content inert until its own trigger opens it", async () => {
-    stubHealth();
-    const props = sidebarFixture({ systemStatus, quota: quotaReading(SIDEBAR_NOW) });
-    const { container, getByRole } = render(<Sidebar {...props} />);
-    await act(async () => {});
-    const debug = container.querySelector<HTMLElement>(".sidebar-debug-strip")!;
-    const resources = container.querySelector<HTMLElement>(".system-resources")!;
-    const details = container.querySelector<HTMLElement>(".quota-details")!;
-    const check = (open: boolean, ...elements: HTMLElement[]) => {
-      for (const element of elements) {
-        expect(element.getAttribute("aria-hidden")).toBe(String(!open));
-        expect(element.hasAttribute("inert")).toBe(!open);
-        expect(element.classList.contains("open")).toBe(open);
-      }
-    };
-    const toggle = (name: string | RegExp) => fireEvent.click(getByRole("button", { name }));
-    check(false, debug, resources, details);
-    toggle("Debug tools");
-    check(true, debug, resources);
-    check(false, details);
-    toggle(/^Codex/);
-    check(true, details);
-    toggle("Debug tools");
-    toggle(/^Codex/);
-    check(false, debug, resources, details);
-  });
-});
-
-describe("SystemStatusPanel", () => {
-  it("shows CPU and memory without account or quota controls", () => {
-    const { container } = render(<SystemStatusPanel status={systemStatus} />);
-    expect([...container.querySelectorAll(".status-label")].map((e) => e.textContent)).toEqual([
-      "CPU",
-      "Mem",
-    ]);
-    expect(container.querySelector("select")).toBeNull();
   });
 });

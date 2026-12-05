@@ -1,5 +1,6 @@
 import { SubagentTraceContext } from "./chat/subagentTrace";
 import { useState, useRef, useEffect, useCallback, useMemo } from "react";
+import { flushSync } from "react-dom";
 import { recordTelemetry } from "./telemetry";
 import { recordTelemetryEvent, telemetryTarget } from "./telemetryEvents";
 import { PHONE } from "./viewport/facts";
@@ -142,6 +143,10 @@ export { uploadImage } from "./composer/uploadImage";
 
 const NO_ISSUES: IssueModules = [];
 type SwitchAction = "workspace.switch" | "workspace.sidebar_switch" | null;
+const SIDEBAR_DEFAULT = 260;
+const SIDEBAR_MIN = 188;
+const SIDEBAR_MAX = 500;
+const SIDEBAR_SNAP = 132;
 const SCHEDULE_COMMAND: CommandInfo = {
   name: "schedule",
   description: "Schedule a message for later",
@@ -324,7 +329,12 @@ export function App() {
   const [mentionIdx, setMentionIdx] = useState(0);
   const [cmdQuery, setCmdQuery] = useState<string | null>(null);
   const [cmdIdx, setCmdIdx] = useState(0);
-  const [sidebarWidth, setSidebarWidth] = useState(260);
+  const sidebarRef = useRef<HTMLDivElement>(null);
+  const [desktopSidebar, setDesktopSidebar] = useState({
+    width: SIDEBAR_DEFAULT,
+    collapsed: false,
+  });
+  const sidebarWidth = desktopSidebar.collapsed ? 0 : desktopSidebar.width;
   const [sidebarOpen, setSidebarOpen] = useState(false);
   // The drawer's overlay outlives it a moment: the second tap of a double
   // tap on a session lands on it, not on whatever the drawer just uncovered.
@@ -340,8 +350,6 @@ export function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const composingRef = useRef(false);
   const compositionEndTsRef = useRef(0);
-
-  const draggingRef = useRef(false);
 
   const sortedWorkspaces = useMemo(
     () =>
@@ -837,34 +845,13 @@ export function App() {
     selectCommandAgent(activeWs?.id ?? null, targetAgent?.id ?? null);
   }, [activeWs?.id, targetAgent?.id, selectCommandAgent]);
 
-  const onResizeStart = useCallback(
-    (e: React.MouseEvent) => {
-      e.preventDefault();
-      draggingRef.current = true;
-      const startX = e.clientX;
-      const startW = sidebarWidth;
-
-      const onMove = (ev: MouseEvent) => {
-        if (!draggingRef.current) return;
-        const w = Math.max(150, Math.min(500, startW + ev.clientX - startX));
-        setSidebarWidth(w);
-      };
-
-      const onUp = () => {
-        draggingRef.current = false;
-        document.removeEventListener("mousemove", onMove);
-        document.removeEventListener("mouseup", onUp);
-        document.body.style.cursor = "";
-        document.body.style.userSelect = "";
-      };
-
-      document.body.style.cursor = "col-resize";
-      document.body.style.userSelect = "none";
-      document.addEventListener("mousemove", onMove);
-      document.addEventListener("mouseup", onUp);
-    },
-    [sidebarWidth],
-  );
+  function openWorkspaceMenu() {
+    if (window.matchMedia?.(PHONE).matches) setSidebarOpen(true);
+    else {
+      flushSync(() => setDesktopSidebar((sidebar) => ({ ...sidebar, collapsed: false })));
+      sidebarRef.current?.querySelector<HTMLElement>("button")?.focus();
+    }
+  }
 
   const mentionAgents =
     activeWs?.agents.filter((a) => {
@@ -1013,7 +1000,11 @@ export function App() {
 
   return (
     <SessionLinkContext.Provider value={sessionLinks}>
-      <div className="app" ref={appRef} onClickCapture={recordTelemetryEvent}>
+      <div
+        className={desktopSidebar.collapsed ? "app sidebar-collapsed" : "app"}
+        ref={appRef}
+        onClickCapture={recordTelemetryEvent}
+      >
         {!activeWs && toasts}
         {otherDialog && (
           <div className="ui-dialog-alert" role="alert">
@@ -1034,6 +1025,8 @@ export function App() {
         )}
         <div
           className={`sidebar${sidebarOpen ? " sidebar-open" : ""}`}
+          ref={sidebarRef}
+          id="workspace-sidebar"
           style={{ width: sidebarWidth }}
         >
           <Sidebar
@@ -1068,17 +1061,50 @@ export function App() {
           />
         </div>
 
-        <div className="resize-handle" onMouseDown={onResizeStart} />
+        <div
+          className="resize-handle"
+          role="separator"
+          aria-label="Workspace sidebar"
+          aria-orientation="vertical"
+          aria-valuemin={0}
+          title="Drag to resize, double-click to reset, or press Enter to toggle"
+          aria-controls="workspace-sidebar"
+          aria-valuetext={desktopSidebar.collapsed ? "Collapsed" : `${sidebarWidth} pixels`}
+          aria-valuemax={SIDEBAR_MAX}
+          aria-valuenow={sidebarWidth}
+          tabIndex={0}
+          onPointerDown={(event) => {
+            if (event.button === 0) event.currentTarget.setPointerCapture(event.pointerId);
+          }}
+          onPointerMove={(event) => {
+            if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+            const rawWidth = event.clientX - appRef.current!.getBoundingClientRect().left;
+            setDesktopSidebar((sidebar) =>
+              rawWidth < SIDEBAR_SNAP
+                ? { ...sidebar, collapsed: true }
+                : {
+                    width: Math.max(SIDEBAR_MIN, Math.min(SIDEBAR_MAX, rawWidth)),
+                    collapsed: false,
+                  },
+            );
+          }}
+          onDoubleClick={() => setDesktopSidebar({ width: SIDEBAR_DEFAULT, collapsed: false })}
+          onKeyDown={(event) => {
+            if (!["Enter", "ArrowLeft", "ArrowRight"].includes(event.key)) return;
+            event.preventDefault();
+            setDesktopSidebar((sidebar) => ({
+              ...sidebar,
+              collapsed: event.key === "Enter" ? !sidebar.collapsed : event.key === "ArrowLeft",
+            }));
+          }}
+        />
 
         <div className="main-panel">
           {activeWs ? (
             <>
               <div className="panel-header" ref={headerRef}>
                 <div className="panel-header-top">
-                  <MobileMenuButton
-                    attention={backgroundAttention}
-                    onClick={() => setSidebarOpen(true)}
-                  />
+                  <MobileMenuButton attention={backgroundAttention} onClick={openWorkspaceMenu} />
                   {(() => {
                     const isLead = activeWs.projectLink?.role === "lead" && !!activeProject;
                     const titleText = isLead ? activeProject.name : headerTitle(activeWs);
@@ -1593,11 +1619,8 @@ export function App() {
             </>
           ) : (
             <>
-              <div className="empty-header mobile-only">
-                <MobileMenuButton
-                  attention={backgroundAttention}
-                  onClick={() => setSidebarOpen(true)}
-                />
+              <div className="empty-header">
+                <MobileMenuButton attention={backgroundAttention} onClick={openWorkspaceMenu} />
                 <span>Agent Team</span>
               </div>
               <div className="empty-state">

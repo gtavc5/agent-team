@@ -54,7 +54,10 @@ function StatusBar({ label, pct, extra }: { label: string; pct: number; extra?: 
             style={{ width: `${pct}%`, background: STATUS_COLORS[quotaTone(pct)] }}
           />
         </span>
-        <span className="status-pct">{extra ?? `${pct}%`}</span>
+        <span className="status-pct" title={extra}>
+          {extra && <span className="status-full">{extra}</span>}
+          <span className={extra ? "status-compact" : undefined}>{pct}%</span>
+        </span>
       </span>
     </div>
   );

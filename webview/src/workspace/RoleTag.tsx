@@ -9,7 +9,7 @@ export function RoleTag({ link, name }: { link?: ProjectLink; name?: string }) {
   if (!link?.isolated) return null;
   return (
     <span
-      className="task-role-tag"
+      className="task-role-tag task-role-isolated"
       title="Sees only its own task: none of the board, notes, issues or other sessions"
     >
       isolated

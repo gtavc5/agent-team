@@ -80,6 +80,8 @@ export function QuotaPanel({
             const needsSetup = row.reason === "waiting for ACP setup";
             const isStale = isQuotaStale(row, displayTime);
             const summaryWindows = selectSummaryWindows(row.windows);
+            const [first, second] = summaryWindows;
+            const highest = second && second.usedPct > first.usedPct ? second : first;
             const statusText = needsSetup
               ? "Waiting for explicit ACP setup"
               : waitingHint
@@ -121,7 +123,10 @@ export function QuotaPanel({
                     {summaryWindows.map((w) => {
                       const pct = Math.round(w.usedPct);
                       return (
-                        <span className="quota-metric" key={w.label}>
+                        <span
+                          className={w === highest ? "quota-metric quota-highest" : "quota-metric"}
+                          key={w.label}
+                        >
                           <span className="quota-win-label">{shortWindowLabel(w.label)}</span>{" "}
                           <span
                             className={`quota-pct quota-pct-${quotaConstraintTone(w.usedPct, !isUnavailable)}`}

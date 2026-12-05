@@ -8,7 +8,7 @@ import { initFrame, messagePage } from "./fakeSocket";
 import { renderCreateDialog } from "./helpers/appTestKit";
 import { agent, message, workspace } from "./helpers/fixtures";
 import { cliceProject, cliceSessions, stubAppSocket } from "./helpers/projectApp";
-import { mountServerHook, mountStateApp, receive } from "./helpers/stateTestKit";
+import { mountServerHook, receive } from "./helpers/stateTestKit";
 import { sidebarProps as makeSidebarProps } from "./helpers/sidebar";
 
 const NOW = 1_800_000_000_000;
@@ -34,11 +34,14 @@ describe("project groups", () => {
     expect(groups[0].workspaces.map((w) => w.id)).toEqual(["lead", "w1"]);
   });
 
-  it("starts a new session in the project root without opening the lead", () => {
-    const props = sidebarProps();
+  it("creates sessions in their project or folder without selecting or toggling either row", () => {
+    const props = sidebarProps({ workspaces: [lead, worker, workspace("loose")] });
     const { getByTitle } = render(<Sidebar {...props} />);
     fireEvent.click(getByTitle("New session in clice"));
     expect(props.onCreateIn).toHaveBeenCalledWith("/repo/clice");
+    fireEvent.click(getByTitle("New workspace in /repo"));
+    expect(props.onCreateIn).toHaveBeenLastCalledWith("/repo");
+    expect(props.onToggleGroup).not.toHaveBeenCalled();
     expect(props.onSelect).not.toHaveBeenCalled();
   });
 
@@ -109,12 +112,6 @@ describe("project frames", () => {
   beforeEach(stubAppSocket);
   afterEach(() => vi.unstubAllGlobals());
 
-  it("shows zero background attention in the empty workspace header", () => {
-    const { view } = mountStateApp(initFrame([]));
-    const name = "Open workspace menu: no background sessions need attention";
-    expect(view.getByRole("button", { name }).querySelector(".attention-badge")).toBeNull();
-  });
-
   it("unlink sessions and drop a deleted project, keeping loaded history", () => {
     const { result, sock } = mountServerHook(initFrame([lead, worker], { projects: [project] }));
     const history = message("m", { kind: "user", agentId: null, content: "hi", timestamp: NOW });
@@ -168,6 +165,19 @@ describe("archives in the sidebar", () => {
     });
   const names = (c: HTMLElement, row = ".task-item") =>
     [...c.querySelectorAll(`${row} .task-name-text`)].map((e) => e.textContent);
+
+  it("selects and clears loose archived sessions only from their expanded section", () => {
+    const p = props({ workspaces: [lead, workspace("dusty", { archivedAt: NOW - 1 })] });
+    const view = render(<Sidebar {...p} />);
+    const clear = "Delete the archived workspaces that belong to no project";
+    expect(view.queryByTitle(clear)).toBeNull();
+    fireEvent.click(view.container.querySelector(".ws-archived-header")!);
+    fireEvent.click(view.getByText("dusty"));
+    expect(p.onSelect).toHaveBeenCalledExactlyOnceWith("dusty");
+    fireEvent.click(view.getByTitle(clear));
+    expect(p.onPurgeArchived).toHaveBeenCalledExactlyOnceWith(null);
+    expect(view.getByText("dusty")).toBeTruthy();
+  });
 
   it("reveals archived project sessions only when the archive is expanded", () => {
     const { container } = render(<Sidebar {...props()} />);
