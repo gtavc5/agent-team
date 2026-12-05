@@ -99,13 +99,11 @@ export const SNAPSHOT_SELECTORS = [
   ".main-panel",
   ".panel-header",
   ".messages",
+  ".messages-content",
   ".input-area",
   ".input-row",
   ".chat-input",
   ".empty-state",
-  // First and last transcript entries: where the content actually sits.
-  ".messages .message",
-  ".messages > :last-child",
 ];
 
 const MAX_VISIBLE_ITEMS_IN_HTML = 16;
@@ -400,7 +398,13 @@ export function trimmedHtml(maxMessages = 3): string {
       keep.add(active);
     }
     for (const item of items) {
-      if (!keep.has(item)) item.remove();
+      if (!keep.has(item)) {
+        const row = item.parentElement;
+        item.remove();
+        if (row?.hasAttribute("data-transcript-row") && row.childElementCount === 0) {
+          row.remove();
+        }
+      }
     }
   }
   for (const list of clone.querySelectorAll(".events-list")) {
@@ -432,6 +436,18 @@ export function trimmedHtml(maxMessages = 3): string {
   return "<!doctype html>\n" + clone.outerHTML;
 }
 
+// First and last real transcript entries, skipping spacers and sentinels.
+function transcriptBoundaryGeometry(): ElementGeometry[] {
+  const list = document.querySelector(".messages");
+  if (!list) return [];
+  const items = transcriptItems(list);
+  if (items.length === 0) return [];
+  return [
+    geometryOf(items[0], ".messages :first-transcript-item"),
+    geometryOf(items[items.length - 1], ".messages :last-transcript-item"),
+  ];
+}
+
 export function collectSnapshot(): DebugSnapshot {
   const rootStyle = document.documentElement.style;
   const cssVars: Record<string, string> = {};
@@ -451,7 +467,10 @@ export function collectSnapshot(): DebugSnapshot {
       scrollY: window.scrollY,
     },
     cssVars,
-    elements: SNAPSHOT_SELECTORS.map(geometry).filter((g): g is ElementGeometry => !!g),
+    elements: [
+      ...SNAPSHOT_SELECTORS.map(geometry).filter((g): g is ElementGeometry => !!g),
+      ...transcriptBoundaryGeometry(),
+    ],
     ...(activeTurn && { activeTurn }),
     html: trimmedHtml(),
   };
