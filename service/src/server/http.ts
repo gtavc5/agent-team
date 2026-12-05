@@ -48,6 +48,17 @@ const MIME: Record<string, string> = {
   ".bmp": "image/bmp",
 };
 
+type Disposition = "inline" | "attachment";
+
+function contentDisposition(disposition: Disposition, filename: string): string {
+  const fallback = filename.replace(/[^ -~]|["\\/%;]/g, "_");
+  const encoded = encodeURIComponent(filename).replace(
+    /['()*]/g,
+    (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase(),
+  );
+  return `${disposition}; filename="${fallback}"; filename*=UTF-8''${encoded}`;
+}
+
 const GZIP_EXTS = new Set([".js", ".css", ".html", ".json", ".svg", ".webmanifest", ".wasm"]);
 
 // Everything that is not the WebSocket: login, the app bundle, uploads,
@@ -226,7 +237,18 @@ export class HttpHandler {
       const ext = upload ? extension.toLowerCase() : extension;
       res.setHeader("Content-Type", MIME[ext] ?? "application/octet-stream");
       if (upload) {
-        res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+        if (url.searchParams.get("download") === "1") {
+          const name = path.win32
+            .basename(url.searchParams.get("name") ?? "")
+            .replace(/[\p{Cc}\p{Bidi_Control}]/gu, "")
+            .trimEnd()
+            .replace(/^[.\s]+/, "");
+          res.setHeader(
+            "Content-Disposition",
+            contentDisposition("attachment", name || path.basename(target)),
+          );
+          res.setHeader("Cache-Control", "no-store");
+        } else res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
         // Uploaded .html/.svg would otherwise run script on the app's origin.
         res.setHeader("Content-Security-Policy", "sandbox");
         res.setHeader("X-Content-Type-Options", "nosniff");
@@ -353,17 +375,22 @@ export class HttpHandler {
   // and only its notes and repository are read.
   private handleFile(url: URL, raw: boolean, res: http.ServerResponse): void {
     const input = url.searchParams.get("path") ?? "";
+    const disposition = raw
+      ? url.searchParams.get("download") === "1"
+        ? "attachment"
+        : "inline"
+      : null;
     const literalPath = url.searchParams.get("literal") === "1";
     const project = url.searchParams.get("project");
     if (project === null) {
       const found = this.workspacePath(url.searchParams.get("ws") ?? "", input, literalPath);
-      return this.sendFile(found.abs, raw, res, undefined, found.ref);
+      return this.sendFile(found.abs, disposition, res, undefined, found.ref);
     }
     this.projectPath(project, input).then(
       (found) =>
         "status" in found
           ? json(res, found.status, { error: found.error })
-          : this.sendFile(found.abs, raw, res, found.candidates, found.ref),
+          : this.sendFile(found.abs, disposition, res, found.candidates, found.ref),
       (e: unknown) => json(res, 500, { error: errorMessage(e) }),
     );
   }
@@ -400,7 +427,7 @@ export class HttpHandler {
   // for a shorthand), and `candidates`, what a path not there may mean.
   private sendFile(
     abs: string,
-    raw: boolean,
+    disposition: Disposition | null,
     res: http.ServerResponse,
     candidates?: string[],
     ref?: string,
@@ -423,7 +450,7 @@ export class HttpHandler {
         JSON.stringify({ error, path: abs, ...(status === 404 && candidates && { candidates }) }),
       );
     };
-    if (raw) return this.sendRaw(abs, res, fail);
+    if (disposition) return this.sendRaw(abs, disposition, res, fail);
     readFileView(abs).then((view) => {
       res.setHeader("Content-Type", "application/json; charset=utf-8");
       res.setHeader("Cache-Control", "no-store");
@@ -526,7 +553,12 @@ export class HttpHandler {
 
   // Headers go out only once the file is open, so an unreadable file is
   // still an error response; a cancelled download closes the file.
-  private sendRaw(abs: string, res: http.ServerResponse, fail: (e: unknown) => void): void {
+  private sendRaw(
+    abs: string,
+    disposition: Disposition,
+    res: http.ServerResponse,
+    fail: (e: unknown) => void,
+  ): void {
     fs.promises.stat(abs).then((stat) => {
       if (!stat.isFile()) return fail(new NotRegularFile());
       const stream = fs.createReadStream(abs);
@@ -541,8 +573,7 @@ export class HttpHandler {
         if (ext !== ".pdf") res.setHeader("Content-Security-Policy", "sandbox");
         res.setHeader("X-Content-Type-Options", "nosniff");
         res.setHeader("Cache-Control", "no-store");
-        const name = encodeURIComponent(path.basename(abs));
-        res.setHeader("Content-Disposition", `inline; filename*=UTF-8''${name}`);
+        res.setHeader("Content-Disposition", contentDisposition(disposition, path.basename(abs)));
         pipeline(stream, res, () => {});
       });
     }, fail);

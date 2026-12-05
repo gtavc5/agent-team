@@ -392,6 +392,25 @@ describe("static files", () => {
 });
 
 describe("uploads", () => {
+  it("serves attachment names as sanitized metadata for the same uploaded bytes", async () => {
+    const { url } = json<{ url: string }>(await upload("photo"));
+    const inline = await authenticated("/" + url);
+    expect(inline.headers["content-disposition"]).toBeUndefined();
+    expect(inline.headers["cache-control"]).toContain("immutable");
+    for (const [name, ascii, utf8] of [
+      ["../dir\\..图\r\n'().png", "_'().png", "%E5%9B%BE%27%28%29.png"],
+      ["../...", path.basename(url), path.basename(url)],
+      [".. .", path.basename(url), path.basename(url)],
+      ["p\u202eng.png", "png.png", "png.png"],
+    ]) {
+      const res = await authenticated(`/${url}?download=1&name=${encodeURIComponent(name)}`);
+      expect(res.body).toEqual(inline.body);
+      expect(res.headers["cache-control"]).toBe("no-store");
+      expect(res.headers["content-disposition"]).toBe(
+        `attachment; filename="${ascii}"; filename*=UTF-8''${utf8}`,
+      );
+    }
+  });
   it.each([
     [undefined, "image.jpg"],
     ["../../escape.sh", "../../escape.sh"],
@@ -517,6 +536,20 @@ describe("file previews", () => {
     );
     expect(view.truncated).toBe(true);
     expect(view.entries[0]).toMatchObject({ name: "zz-sub", dir: true });
+  });
+
+  it("selects inline or attachment headers for the same raw file", async () => {
+    const file = path.join(dir, "图.png");
+    fs.writeFileSync(file, "photo");
+    for (const mode of ["inline", "attachment"]) {
+      const res = await authenticated(
+        previewPath("file/raw", file) + (mode === "attachment" ? "&download=1" : ""),
+      );
+      expect(text(res)).toBe("photo");
+      expect(res.headers["content-disposition"]).toBe(
+        `${mode}; filename="_.png"; filename*=UTF-8''%E5%9B%BE.png`,
+      );
+    }
   });
 
   it("preserves a literal filename in previews and raw downloads", async () => {

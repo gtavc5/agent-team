@@ -231,6 +231,7 @@ export function FilePreview({
   const result = useFileJson(fileUrl(project, file.path));
   const view = result && "value" in result ? result.value : null;
   const raw = fileUrl(project, file.path, true);
+  const downloadHref = raw + "&download=1";
   const image = useImagePreview(raw, view?.kind === "image" ? view.size : null);
   const found = view?.ref;
   const resolveImage = (ref: string) =>
@@ -282,6 +283,11 @@ export function FilePreview({
           </button>
         )}
         {view?.kind === "image" && <CopyImageButton key={raw} raw={raw} preview={image} />}
+        {view && view.kind !== "dir" && (
+          <a className="fp-btn" href={downloadHref} download={name}>
+            Download
+          </a>
+        )}
         <button className="side-panel-btn bn-close" aria-label="Close the file" onClick={onClose}>
           <Icon name="close" />
         </button>
@@ -333,7 +339,7 @@ export function FilePreview({
             <CodeView content={view.content} lang={languageFor(file.path)} target={file} />
           )
         ) : view?.kind === "image" ? (
-          <ImagePreview preview={image} alt={name} />
+          <ImagePreview downloadHref={downloadHref} filename={name} preview={image} alt={name} />
         ) : (
           <div className="file-note">A binary file: nothing to show.</div>
         )}

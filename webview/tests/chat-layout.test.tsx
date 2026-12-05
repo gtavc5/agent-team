@@ -38,24 +38,47 @@ it("keeps live tool time in sync and clears it when a turn stops with the tool o
   }
 });
 
-it("opens a message attachment as an isolated link, not a workspace file reference", () => {
+it.each([
+  [
+    "/uploads/shot.png",
+    "Screenshot",
+    "/uploads/shot.png?download=1&name=Screenshot.png",
+    "Screenshot.png",
+  ],
+  [
+    "/uploads/shot.png",
+    ".capture",
+    "/uploads/shot.png?download=1&name=.capture.png",
+    ".capture.png",
+  ],
+  [
+    "/uploads/shot.png?name=",
+    "Screenshot",
+    "/uploads/shot.png?name=Screenshot.png&download=1",
+    "Screenshot.png",
+  ],
+  ["/uploads/shot.png", "night.jpg", "/uploads/shot.png?download=1&name=night.jpg", "night.jpg"],
+  [
+    "/uploads/shot.png?name=original.png",
+    "Screenshot",
+    "/uploads/shot.png?name=original.png&download=1",
+    "original.png",
+  ],
+])("downloads %s as the original attachment for %s", (url, name, href, download) => {
   const openFile = vi.fn();
-  const url = "/uploads/shot.png";
   const { getByRole } = render(
     <FileOpenContext.Provider value={openFile}>
-      <MessageItem
-        msg={message("m", { kind: "user", images: [{ name: "Screenshot", url }] })}
-        agents={[]}
-      />
+      <MessageItem msg={message("m", { kind: "user", images: [{ name, url }] })} agents={[]} />
     </FileOpenContext.Provider>,
   );
-  const link = getByRole("link", { name: "Screenshot" });
+  const link = getByRole("link", { name });
   expect([
     link.getAttribute("href"),
+    link.getAttribute("download"),
     link.getAttribute("target"),
     link.getAttribute("rel"),
-  ]).toEqual([url, "_blank", "noopener noreferrer"]);
-  expect(getByRole("img", { name: "Screenshot" }).getAttribute("src")).toBe(url);
+  ]).toEqual([href, download, null, null]);
+  expect(getByRole("img", { name }).getAttribute("src")).toBe(url);
   link.addEventListener("click", (event) => event.preventDefault(), { once: true });
   fireEvent.click(link);
   expect(openFile).not.toHaveBeenCalled();

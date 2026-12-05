@@ -1,3 +1,4 @@
+import { imageDownloadLink } from "../ui/downloadUrl";
 import {
   useState,
   useCallback,
@@ -1585,11 +1586,20 @@ export const MessageItem = memo(function MessageItem({
 
             {msg.images && msg.images.length > 0 && (
               <div className="msg-images">
-                {msg.images.map((img, i) => (
-                  <a key={i} href={img.url} target="_blank" rel="noopener noreferrer">
-                    <img src={img.url} alt={img.name} />
-                  </a>
-                ))}
+                {msg.images.map((img, i) => {
+                  const link = imageDownloadLink(img.url, img.name);
+                  if (!link) return <img key={i} src={img.url} alt={img.name} />;
+                  return (
+                    <a
+                      key={i}
+                      href={link.href}
+                      download={link.download}
+                      {...(link.external && { target: "_blank", rel: "noopener noreferrer" })}
+                    >
+                      <img src={img.url} alt={img.name} />
+                    </a>
+                  );
+                })}
               </div>
             )}
 

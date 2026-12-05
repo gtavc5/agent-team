@@ -5419,6 +5419,13 @@ button.from-author {
   border-bottom: 1px solid var(--border);
   min-width: 0;
 }
+.fp-download-bar {
+  flex-wrap: wrap;
+}
+.fp-download-bar .fp-path {
+  flex-basis: 10ch;
+  min-width: 10ch;
+}
 .fp-path {
   flex: 1 1 auto;
   min-width: 0;
@@ -5537,6 +5544,15 @@ button.from-author {
   display: flex;
   justify-content: center;
   padding: 16px;
+}
+.file-image-link {
+  display: block;
+  max-width: 100%;
+}
+.md-image-link {
+  display: inline-block;
+  max-width: 100%;
+  line-height: 0;
 }
 .file-image img {
   max-width: 100%;
@@ -6307,9 +6323,6 @@ button.from-author {
   }
   .fp-path {
     flex-basis: 0;
-  }
-  .fp-image-bar .fp-path {
-    min-width: 10ch;
   }
   .fp-roots {
     order: -1;

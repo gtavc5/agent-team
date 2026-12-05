@@ -364,6 +364,8 @@ export function FilesPanel({
   const rawUrl = (p: string) =>
     `api/file/raw?ws=${encodeURIComponent(wsId)}&path=${encodeURIComponent(p)}${literal}`;
   const raw = rawUrl(path);
+  const filename = path.split(/[\\/]/).pop() || path;
+  const downloadHref = raw + "&download=1";
   const image = useImagePreview(raw, !changesOn && view?.kind === "image" ? view.size : null);
   const isMarkdown = view?.kind === "text" && languageFor(path) === "markdown";
   const go = (next: FileRef) => {
@@ -488,9 +490,10 @@ export function FilesPanel({
     );
   }
 
+  const canDownload = view != null && view.kind !== "dir";
   return (
     <div className="files-panel">
-      <div className={view?.kind === "image" ? "fp-bar fp-image-bar" : "fp-bar"}>
+      <div className={canDownload ? "fp-bar fp-download-bar" : "fp-bar"}>
         <button className="fp-btn fp-up" title="Parent folder" onClick={() => open(parentOf(path))}>
           <Icon name="up" />
         </button>
@@ -531,10 +534,15 @@ export function FilesPanel({
           {copied ? "Copied" : view?.kind === "image" ? "Copy path" : "Copy"}
         </button>
         {view?.kind === "image" && <CopyImageButton key={raw} raw={raw} preview={image} />}
-        {view && view.kind !== "dir" && (
-          <a className="fp-btn" href={raw} target="_blank" rel="noopener noreferrer">
-            Raw
-          </a>
+        {canDownload && (
+          <>
+            <a className="fp-btn" href={downloadHref} download={filename}>
+              Download
+            </a>
+            <a className="fp-btn" href={raw} target="_blank" rel="noopener noreferrer">
+              Raw
+            </a>
+          </>
         )}
         <button
           className="fp-btn fp-toggle"
@@ -566,7 +574,14 @@ export function FilesPanel({
             Showing the first {formatSize(utf8Length(view.content))} of {formatSize(view.size)}.
           </div>
         )}
-        {view?.kind === "image" && <ImagePreview preview={image} alt={path} />}
+        {view?.kind === "image" && (
+          <ImagePreview
+            downloadHref={downloadHref}
+            filename={filename}
+            preview={image}
+            alt={path}
+          />
+        )}
         {view?.kind === "binary" && (
           <div className="file-note">
             Binary file ({formatSize(view.size)}).{" "}

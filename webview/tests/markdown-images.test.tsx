@@ -41,7 +41,10 @@ const images = (urls: string[]) => urls.map((url, i) => `![Image ${i}](<${url}>)
 const sources = (container: HTMLElement) =>
   [...container.querySelectorAll("img")].map((img) => img.getAttribute("src"));
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
 it("leaves chat images intact without routing to the filesystem", () => {
   const { container } = render(
@@ -160,4 +163,50 @@ it("routes Board and Notes Markdown images using the resolved note reference", a
     ...routes.map(([, path]) => `api/file/raw?project=p%201&path=${encodeURIComponent(path)}`),
     "uploads/a.png",
   ]);
+});
+
+it("offers downloads only on stand-alone images with usable URLs", () => {
+  vi.spyOn(document, "baseURI", "get").mockReturnValue(location.origin + "/mount/");
+  const signed = "https://example.test/uploads/a.png?token=a%20b";
+  const raw = "/api/file/raw?path=sub%2Fa.png";
+  const mounted = location.origin + "/mount/uploads/a.png?download=1&name=original";
+  const { container } = render(
+    <MdBlock>
+      {[
+        "![更阴森的老屋](uploads/id.png)",
+        `![纸嫁衣夜景恐怖版](${raw})`,
+        `![alt](${mounted})`,
+        "![](data:image/png;base64,AAAA)",
+        `![](${signed})`,
+        "[![linked](uploads/id.png)](https://example.test/)",
+        "![local](figures/a.png)",
+        "![avatar](avatars/me.png)",
+        "![mounted](/mount/uploads/b.png)",
+        "![relative](./uploads/c.png)",
+        `![sibling](${location.origin}/sibling/uploads/p.png?sig=a%20b)`,
+      ].join("\n\n")}
+    </MdBlock>,
+  );
+  const links = [...container.querySelectorAll("img")].map((img) => img.closest("a"));
+  expect(links.map((a) => a?.getAttribute("href"))).toEqual([
+    "uploads/id.png?download=1",
+    raw + "&download=1",
+    mounted,
+    "data:image/png;base64,AAAA",
+    signed,
+    "https://example.test/",
+    undefined,
+    undefined,
+    "/mount/uploads/b.png?download=1",
+    "./uploads/c.png?download=1",
+    undefined,
+  ]);
+  expect(links.slice(0, 5).map((a) => [a?.download, a?.target])).toEqual([
+    ["id.png", ""],
+    ["a.png", ""],
+    ["original", ""],
+    ["image.png", ""],
+    ["a.png", "_blank"],
+  ]);
+  expect(container.querySelector("a a")).toBeNull();
 });

@@ -1,3 +1,4 @@
+import { imageDownloadLink } from "../ui/downloadUrl";
 import {
   Fragment,
   createContext,
@@ -348,7 +349,12 @@ export function FileRefCode({
 function Link({ href, children, node: _node, ...rest }: ComponentProps<"a"> & ExtraProps) {
   const openable = useOpenable();
   const issue = useContext(IssueRefContext) ? issueOf(href) : null;
-  if (issue) return <IssueLink id={issue}>{children}</IssueLink>;
+  if (issue)
+    return (
+      <InLink.Provider value={true}>
+        <IssueLink id={issue}>{children}</IssueLink>
+      </InLink.Provider>
+    );
   if (href && /^(https?:|mailto:)/i.test(href)) {
     return (
       <a {...rest} href={href} target="_blank" rel="noopener noreferrer">
@@ -403,6 +409,7 @@ const LOCAL_FILE_URL = /^file:\/\/(?:localhost)?(?=\/)/i;
 function imageUrl(url: string, resolve: ((path: string) => string) | null): string {
   if (IMAGE_URL.test(url) || ROUTED_IMAGE.test(url)) return url;
   if (!resolve) return defaultUrlTransform(url);
+  if (url.startsWith("/") && imageDownloadLink(url)) return url;
 
   let path = url.split(/[?#]/, 1)[0];
   const fileUrl = LOCAL_FILE_URL.test(path);
@@ -560,7 +567,26 @@ function remarkWorkerReport(prefix: string) {
   };
 }
 
+function MarkdownImage({ node: _node, src, alt, ...rest }: ComponentProps<"img"> & ExtraProps) {
+  const inLink = useContext(InLink);
+  const image = <img {...rest} src={src} alt={alt} />;
+  const link = !inLink && typeof src === "string" && imageDownloadLink(src);
+  if (!link) return image;
+  return (
+    <a
+      className="md-image-link"
+      href={link.href}
+      download={link.download}
+      title={`Download ${link.download}`}
+      {...(link.external && { target: "_blank", rel: "noopener noreferrer" })}
+    >
+      {image}
+    </a>
+  );
+}
+
 const mdComponents = {
+  img: MarkdownImage,
   pre: CodeBlock,
   table: ScrollTable,
   a: Link,

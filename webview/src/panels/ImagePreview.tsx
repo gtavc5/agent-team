@@ -57,12 +57,24 @@ export function useImagePreview(raw: string, size: number | null): Preview | nul
   return loaded?.request === request ? loaded.preview : null;
 }
 
-export function ImagePreview({ preview, alt }: { preview: Preview | null; alt: string }) {
+export function ImagePreview({
+  preview,
+  alt,
+  downloadHref,
+  filename,
+}: {
+  downloadHref: string;
+  filename: string;
+  preview: Preview | null;
+  alt: string;
+}) {
   if (!preview) return <div className="file-note">Loading…</div>;
   if ("error" in preview) return <div className="file-note file-error">{preview.error}</div>;
   return (
     <div className="file-image">
-      <img src={preview.src} alt={alt} />
+      <a className="file-image-link" href={downloadHref} download={filename}>
+        <img src={preview.src} alt={alt} />
+      </a>
     </div>
   );
 }
