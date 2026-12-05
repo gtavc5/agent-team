@@ -15,6 +15,7 @@ import { discoverLocalPiPackages, type PiPackageEntry } from "../../src/session/
 import { LfJsonLineDecoder, MAX_FRAME_BYTES, PiRpcClient } from "../../src/session/pi-rpc";
 import { createPiWireTransport } from "./helpers/pi-wire-harness";
 import { testDirectory } from "./helpers/temp-directory";
+import { deferred } from "./helpers/async";
 
 vi.mock("node:timers/promises", { spy: true });
 
@@ -277,19 +278,27 @@ describe("Pi RPC process-tree shutdown", () => {
     try {
       const readPid = () => Number(fs.readFileSync(path.join(cwd, "harness.pid"), "utf8"));
       harness = await vi.waitFor(readPid, { timeout: 5000 });
-      vi.mocked(processPollDelay).mockClear();
+      const polled = deferred();
+      const { setTimeout: realDelay } =
+        await vi.importActual<typeof import("node:timers/promises")>("node:timers/promises");
+      vi.mocked(processPollDelay).mockImplementationOnce((...args) => {
+        polled.resolve();
+        return realDelay(...args);
+      });
       const exited = once(proc, "exit");
       isolated = rpc.isolateAcp().then(() => expect(fs.existsSync(finished)).toBe(true));
       void isolated.catch(() => {});
       expect(await exited).toEqual([0, null]);
       // The first poll delay after Pi's exit proves the remaining harness was observed.
-      await vi.waitFor(() => expect(processPollDelay).toHaveBeenCalled(), { timeout: 3000 });
+      // Surface an inventory failure directly instead of timing out on the spy.
+      await Promise.race([polled.promise, isolated]);
       expect(process.kill(harness, 0)).toBe(true);
       expect(await Promise.race([isolated, Promise.resolve("pending")])).toBe("pending");
       expect(fs.existsSync(finished)).toBe(false);
       fs.writeFileSync(release, "");
       await isolated;
     } finally {
+      vi.mocked(processPollDelay).mockReset();
       fs.writeFileSync(release, "");
       await isolated?.catch(() => {});
       await rpc.shutdown();
@@ -560,21 +569,30 @@ describe("prepareControlledPiAgentHome", () => {
     },
   );
 
-  it.skipIf(process.platform === "win32")("does not follow a managed ACP profile symlink", () => {
+  it.for([
+    { kind: "hard link", link: fs.linkSync },
+    { kind: "symlink", link: fs.symlinkSync },
+  ])("rejects a managed ACP profile $kind", ({ kind, link }, { skip }) => {
+    // Creating a file symlink on Windows requires a privilege unavailable on some hosts.
+    if (kind === "symlink" && process.platform === "win32") skip();
     const { root, runtime } = source();
     const { piAgentDir } = runtime();
     const profile = path.join(piAgentDir, acpProfile);
     const outside = path.join(root, "outside.json");
     fs.writeFileSync(outside, "{}");
     fs.unlinkSync(profile);
-    fs.symlinkSync(outside, profile);
-    expect(runtime().resolvedPackages.piAntigravityEntryPath).toBeUndefined();
+    link(outside, profile);
     expect(inspectPiAcpProfile(piAgentDir)).toMatchObject({
       status: "invalid",
       reason: "not a regular file",
     });
+    if (kind === "hard link" && process.platform !== "win32")
+      expect(runtime).toThrow("hard-linked private entry");
+    else expect(runtime().resolvedPackages.piAntigravityEntryPath).toBeUndefined();
     expect(fs.readFileSync(outside, "utf8")).toBe("{}");
-    expect(fs.lstatSync(profile).isSymbolicLink()).toBe(true);
+    const stat = fs.lstatSync(profile);
+    if (kind === "symlink") expect(stat.isSymbolicLink()).toBe(true);
+    else expect(stat.nlink).toBe(2);
   });
 
   it("maps first host login and refresh while refusing to replace a separate managed ACP store", () => {

@@ -23,6 +23,18 @@ export function browserWorkers() {
   return Math.max(1, Math.min(4, Math.floor(workerSlots() / 4)));
 }
 
+export async function runCiTestPhases(
+  { chromiumReady, units, tooling, offlineMigration, browser, journeys },
+  hosted = isCI(process.env),
+) {
+  // Preserve local sequencing. On hosted runners install can overlap units,
+  // but Chromium's renderer and utility processes need their own phase.
+  const preparation = hosted
+    ? (await Promise.all([units(), chromiumReady, tooling()])).find(Boolean)
+    : (await chromiumReady) || (await units()) || (await tooling());
+  return preparation || (await offlineMigration()) || (await browser()) || (await journeys());
+}
+
 export async function withTestLock(tier, run) {
   if (
     isCI(process.env) ||

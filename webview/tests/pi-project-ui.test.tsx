@@ -12,12 +12,13 @@ import { PiRpcPlayer, type PiFrame } from "../../service/tests/snap/harness";
 import { piFrame } from "../../service/tests/snap/pi-wire";
 import dialogs from "../../service/tests/unit/fixtures/pi-dialog-inputs.jsonl?raw";
 import widgets from "../../service/tests/unit/fixtures/pi-1.6-extension-ui.jsonl?raw";
-import { connectHub, reconnectHub, holdHubReply } from "./helpers/hub";
+import { connectHub, reconnectHub, holdHubReply, waitForHubReply } from "./helpers/hub";
 import { App } from "../src/App";
 import { ProjectStore } from "../../service/src/project/store";
 import { historyMessage } from "../../service/tests/unit/helpers/history";
 import { CreateProjectDialog } from "../src/workspace/dialogs";
 import { useServer } from "../src/state/useServer";
+import type { UiDialogRequest } from "../src/domain/client";
 
 const requests = (tape: string) =>
   tape
@@ -188,17 +189,32 @@ it(
       const native = await start();
       const observer = await connectClient(await server.listening);
       const nextDialog = async () =>
-        (await observer.next("ui_dialog_request"))
-          .dialog as import("../src/domain/client").UiDialogRequest;
+        (await observer.next("ui_dialog_request")).dialog as UiDialogRequest;
+      const openDialog = async (play: () => void) => {
+        const socket = hub.sockets.at(-1)!;
+        const request = nextDialog();
+        await act(async () => {
+          const delivered = waitForHubReply(
+            socket,
+            (frame) =>
+              frame.type === "ui_dialog_request" &&
+              (frame.dialog as UiDialogRequest).agentId === "w2-a",
+            "Pi dialog for w2-a",
+          );
+          await Promise.all([request, delivered, Promise.resolve().then(play)]);
+        });
+        fireEvent.click(app.getByRole("button", { name: "Open session" }));
+        return request;
+      };
       for (const choice of ["Allow", "Deny", "Cancel"]) {
         const frame = requests(dialogs).find((f) => f.method === "select")!;
         native.play(requests(widgets).find((f) => f.method === "setStatus")!);
-        native.play(frame);
-        native.play(frame);
-        fireEvent.click(await app.findByRole("button", { name: "Open session" }));
+        const owner = await openDialog(() => {
+          native.play(frame);
+          native.play(frame);
+        });
         const modal = within(await app.findByRole("dialog", { name: "Permission needed" }));
         const button = modal.getByRole<HTMLButtonElement>("button", { name: choice });
-        const owner = await nextDialog();
         const socket = hub.sockets.at(-1)!;
         const expectSnapshot = (snapshot: Record<string, unknown>) => {
           expect(snapshot.pendingDialogs).toEqual([owner]);
@@ -266,8 +282,9 @@ it(
         fireEvent.click(app.getByText("Archive", { selector: ".sidebar *", exact: true }));
       }
       for (const method of ["input", "editor"]) {
-        native.play(requests(dialogs).find((f) => f.method === method)!);
-        fireEvent.click(await app.findByRole("button", { name: "Open session" }));
+        const owner = await openDialog(() =>
+          native.play(requests(dialogs).find((f) => f.method === method)!),
+        );
         const input = () => app.getByLabelText("Response") as HTMLTextAreaElement;
         const submit = () => fireEvent.click(app.getByText("Submit"));
         fireEvent.change(input(), { target: { value: "draft" } });
@@ -276,7 +293,6 @@ it(
         const reject = holdHubReply(socket, (f) => f.type === "ui_dialog_rejected");
         submit();
         const release = await reject;
-        const owner = await nextDialog();
         socket.send(
           JSON.stringify({
             ...owner,

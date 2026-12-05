@@ -5,7 +5,8 @@ import { pilotServer, sandboxAgent } from "../../service/tests/e2e/pilot-server"
 import { asyncChildTape } from "../../service/tests/snap/async-child-tape";
 import { App } from "../src/App";
 import { childTrace, historyMessage } from "../../service/tests/unit/helpers/history";
-import { connectHub, holdHubReply, reconnectHub } from "./helpers/hub";
+import { connectHub, holdHubReply, reconnectHub, waitForHubReply } from "./helpers/hub";
+import type { StreamEvent } from "../src/domain/client";
 
 it("routes held and refreshed Pi traces to their owner across a reconnect", async () => {
   let tape: ReturnType<typeof asyncChildTape>;
@@ -42,21 +43,46 @@ it("routes held and refreshed Pi traces to their owner across a reconnect", asyn
       const hub = connectHub(origin, id);
       const app = render(<App />);
       try {
-        const toggle = (name: string) =>
-          app.findByRole("button", { name: "Expand subagent: " + name }, { timeout: 4000 });
-        await expect.poll(() => hub.hydrated.has(hub.sockets[0])).toBe(true);
-        const input = app.container.querySelector("textarea.chat-input")!;
-        fireEvent.change(input, { target: { value: tape.prompt } });
-        fireEvent.keyDown(input, { key: "Enter" });
-        tape.writeTrace(true);
-        await tape.start();
-        const first = await toggle("Alpha");
         const socket = hub.sockets[0];
+        const toggle = (name: string) =>
+          app.getByRole("button", { name: "Expand subagent: " + name });
+        await expect
+          .poll(() => app.container.querySelector('[aria-label="Expand subagent: Other Alpha"]'))
+          .toBeTruthy();
+        const input = app.container.querySelector<HTMLTextAreaElement>("textarea.chat-input")!;
+        expect(input.disabled).toBe(false);
+        await act(async () => {
+          const childStart = (childId: string) =>
+            waitForHubReply(
+              socket,
+              (frame) => {
+                const event = frame.event as StreamEvent | undefined;
+                return (
+                  frame.type === "stream_event" &&
+                  frame.workspaceId === id &&
+                  event?.kind === "subagent_start" &&
+                  event.subagent?.taskId === childId
+                );
+              },
+              childId,
+            );
+          const starts = [childStart(taskId), childStart("pi:run-1/task-2")];
+          const start = Promise.resolve().then(() => {
+            fireEvent.change(input, { target: { value: tape.prompt } });
+            fireEvent.keyDown(input, { key: "Enter" });
+            tape.writeTrace(true);
+            return tape.start();
+          });
+          await Promise.all([...starts, start]);
+          // The client batches live stream events on the next animation frame.
+          await new Promise(requestAnimationFrame);
+        });
+        const first = toggle("Alpha");
         const held = holdHubReply(socket, (f) => f.type === "subagent_trace_page");
         fireEvent.click(first);
         const stale = await held;
         for (const name of ["Other Alpha", "Beta"]) {
-          fireEvent.click(await toggle(name));
+          fireEvent.click(toggle(name));
           const siblingCard = (
             await app.findByRole("button", { name: "Collapse subagent: " + name })
           ).closest<HTMLElement>(".subagent-item")!;

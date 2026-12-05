@@ -4,7 +4,13 @@ import { availableParallelism, totalmem } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { entryHint, isCI, rerunCommand, useNativeReporter } from "./test-reporter.mjs";
-import { browserWorkers, jobPreload, workerSlots, withTestLock } from "./test-resources.mjs";
+import {
+  browserWorkers,
+  jobPreload,
+  runCiTestPhases,
+  workerSlots,
+  withTestLock,
+} from "./test-resources.mjs";
 
 const [workspace, tier, ...args] = process.argv.slice(2);
 const script = fileURLToPath(import.meta.url);
@@ -152,9 +158,9 @@ async function runRoot() {
     case "ci": {
       const npm = process.env.npm_execpath;
       if (!npm || args.length) throw new Error("Use npm run test:ci without filters.");
+      const check = process.env.YAAT_CI_CHECK === "1";
       return timed("ci", async () => {
-        // Overlap Playwright's slow Windows Server Media Foundation install with
-        // build and unit suites that do not launch Chromium.
+        // Install Windows media support alongside checks, build and units.
         const chromiumReady =
           process.env.YAAT_CI_INSTALL_CHROMIUM === "1"
             ? (() => {
@@ -165,10 +171,12 @@ async function runRoot() {
                 );
               })()
             : Promise.resolve(0);
-        const build = await runAsync([npm, "run", "build"], repo);
-        if (build) {
+        const preparation =
+          (check && (await timed("check", () => runAsync([npm, "run", "check"], repo)))) ||
+          (await runAsync([npm, "run", "build"], repo));
+        if (preparation) {
           await chromiumReady;
-          return build;
+          return preparation;
         }
         const windows = process.platform === "win32";
         const tags = windows ? "!shutdown-stress and !offline-migration" : "!shutdown-stress";
@@ -179,32 +187,26 @@ async function runRoot() {
           );
         const journeys = () =>
           browserE2e(["demo-browser.test.ts", "journey-", "telemetry-browser.test.ts"]);
-        const common = await (async () => {
-          if (!isCI(process.env))
-            return (
-              (await chromiumReady) ||
-              (await units()) ||
-              (await tooling()) ||
-              (await browser()) ||
-              journeys()
-            );
-          const runningUnits = units();
-          const browserReliability = async () =>
-            (await chromiumReady) ||
-            (await browser()) ||
-            (windows && (await runningUnits)) ||
-            journeys();
-          return parallel(runningUnits, browserReliability(), tooling());
-        })();
+        // The Windows migrator rejects any possibly live YAAT process. Run
+        // these cases after units close, before starting any browser process.
+        const offlineMigration = () =>
+          windows
+            ? workspaceRun("service", "unit", [
+                "--maxWorkers=1",
+                "--tagsFilter=offline-migration",
+                "pi-session.test.ts",
+                "web-push.test.ts",
+              ])
+            : 0;
+        const common = await runCiTestPhases({
+          chromiumReady,
+          units,
+          tooling,
+          offlineMigration,
+          browser,
+          journeys,
+        });
         if (common) return common;
-        // The Windows migrator must refuse ANY running YAAT process; the host is now idle.
-        if (windows)
-          return workspaceRun("service", "unit", [
-            "--maxWorkers=1",
-            "--tagsFilter=offline-migration",
-            "pi-session.test.ts",
-            "web-push.test.ts",
-          ]);
         if (process.platform !== "linux") return 0;
         // Pi takes a host-level port baseline. Run it after all other test listeners close.
         return workspaceRun("service", "e2e", [

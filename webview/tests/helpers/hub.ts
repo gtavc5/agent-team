@@ -1,3 +1,4 @@
+import { on } from "node:events";
 import { vi } from "vitest";
 import { PilotSocket } from "../../../service/tests/e2e/pilot-server";
 
@@ -87,4 +88,24 @@ export function holdHubReply(
       resolve((target = socket) => target.onmessage!.call(target, event));
     };
   });
+}
+
+// Wait on the real socket without intercepting delivery or polling the DOM.
+export async function waitForHubReply(
+  socket: PilotSocket,
+  matches: (frame: Record<string, unknown>) => boolean,
+  label: string,
+) {
+  try {
+    for await (const [data] of on(socket, "message", {
+      close: ["close"],
+      signal: AbortSignal.timeout(4000),
+    })) {
+      if (Buffer.isBuffer(data) && matches(JSON.parse(data.toString()) as Record<string, unknown>))
+        return;
+    }
+  } catch (error) {
+    throw new Error(`Waiting for Hub reply: ${label}`, { cause: error });
+  }
+  throw new Error(`Hub disconnected before sending ${label}`);
 }
