@@ -169,9 +169,11 @@ export function readAcpUsage(
     // The managed gemini directory may link to the host login. The DB itself must not be a link.
     if (!lstatSync(path).isFile()) return { status: "unavailable" };
     using db = new DatabaseSync(path, { readOnly: true });
+    // agy acp 1.5.25+ writes populated protobuf blobs with size = 0; keep strict
+    // length(data) = size verification for legacy non-zero rows and bound blob length.
     const query = db.prepare(`
       SELECT idx, CASE
-        WHEN typeof(data) = 'blob' AND length(data) = size AND size <= ? THEN data
+        WHEN typeof(data) = 'blob' AND (length(data) = size OR size = 0) AND length(data) <= ? THEN data
       END AS data
       FROM gen_metadata WHERE idx > ? ORDER BY idx LIMIT ?
     `);

@@ -240,6 +240,19 @@ describe("readAcpUsage", () => {
     expect(readAcpUsage(binding, { afterIdx: 10 })).toEqual(page(10, []));
   });
 
+  it("decodes agy acp rows written with size = 0 while still enforcing the blob size cap", () => {
+    createDb(acpId, [
+      [0, metadata(2, 0, scalar(2, 120), scalar(3, 45), scalar(5, 300)), 0],
+      [1, Buffer.alloc(4 * 1024 * 1024 + 1), 0],
+      [2, metadata(3, 0, scalar(2, 10)), 1],
+    ]);
+    expect(readAcpUsage(source())).toEqual(
+      page(2, [counters(0, 2000, { inputTokens: 120, outputTokens: 45, cacheReadTokens: 300 })], {
+        skippedRows: 2,
+      }),
+    );
+  });
+
   it("reports redacted errors without opening missing, symlinked, or invalid databases", () => {
     const binding = source();
     expect(readAcpUsage(binding, { limit: 101 })).toEqual({ status: "invalid-query" });
