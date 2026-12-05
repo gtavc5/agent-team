@@ -650,14 +650,7 @@ export function transcript(
       .filter(Boolean)
       .join(" ");
     out.push(`## ${i + 1} ${meta}`);
-    let content = m.content;
-    if (backend === "pi" && m.kind === "system") {
-      for (const [index, input] of messages.entries()) {
-        if (input.status === "outcome_unknown")
-          content = content.replace(input.id, `#${index + 1}`);
-      }
-    }
-    if (content) out.push(`  text ${q(content, 200)}`);
+    if (m.content) out.push(`  text ${q(m.content, 200)}`);
     renderEvents(m.events ?? [], "  ", out, backend, scenario);
   });
   return out.join("\n") + "\n";

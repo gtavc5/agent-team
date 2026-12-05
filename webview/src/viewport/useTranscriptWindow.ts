@@ -128,11 +128,10 @@ export function useTranscriptWindow({
     }
     return [...result].sort((a, b) => a - b);
   }, [geometry.indexById, range.start, range.end, scroller, workspaceId]);
-  const windowed = messages.length > WINDOW_ROWS;
   const reflowing = useCallback(() => {
     const list = content.current;
-    return windowed && !!list && list.clientWidth !== box.width;
-  }, [box.width, windowed]);
+    return !!list?.clientWidth && list.clientWidth !== box.width;
+  }, [box.width]);
   const measureRows = useCallback(() => {
     const list = content.current;
     if (!list?.clientWidth) return;
@@ -174,7 +173,7 @@ export function useTranscriptWindow({
       const previous = observedBox.current;
       if (width > 0 && height > 0 && (previous.width !== width || previous.height !== height)) {
         observedBox.current = { width, height };
-        if (workspaceId && messages.length > WINDOW_ROWS) {
+        if (workspaceId && (messages.length > WINDOW_ROWS || previous.width !== width)) {
           // A size change can reflow rows or move either end of the window.
           // Carry the latest reading position into the spacer commit.
           moveTo(getReadingPosition(workspaceId) ?? { following: true });

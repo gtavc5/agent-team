@@ -45,18 +45,20 @@ describe("project groups", () => {
     expect(props.onSelect).not.toHaveBeenCalled();
   });
 
-  it.each([lead, worker])("shows the active $id's own attention exactly once", (selected) => {
-    const working = { ...selected, awaitsUser: true, agents: [agent("a", { state: "working" })] };
-    const props = sidebarProps({ activeWsId: selected.id });
-    const sessions = props.workspaces.map((ws) => (ws.id === selected.id ? working : ws));
-    const { getByText, queryByText, rerender } = render(
-      <Sidebar {...props} workspaces={sessions} />,
-    );
-    const owner = selected === lead ? ".ws-group-header.active" : ".task-item.active";
-    expect(getByText("Your turn").closest(owner)).toBeTruthy();
-    rerender(<Sidebar {...props} />);
-    expect(queryByText("Your turn")).toBeNull();
-  });
+  it.each([lead, worker])(
+    "shows $id's attention only after selecting another session",
+    (selected) => {
+      const working = { ...selected, awaitsUser: true, agents: [agent("a", { state: "working" })] };
+      const props = sidebarProps({ activeWsId: selected.id });
+      const sessions = props.workspaces.map((ws) => (ws.id === selected.id ? working : ws));
+      const { getByText, queryByText, rerender } = render(
+        <Sidebar {...props} workspaces={sessions} />,
+      );
+      expect(queryByText("Your turn")).toBeNull();
+      rerender(<Sidebar {...props} workspaces={sessions} activeWsId={null} />);
+      expect(getByText("Your turn")).toBeTruthy();
+    },
+  );
 
   it("summarizes lead and worker attention on a collapsed row without expanding it", () => {
     const active = { ...worker, id: "w3", awaitsUser: true };
@@ -72,9 +74,9 @@ describe("project groups", () => {
     });
     const { container, getByRole } = render(<Sidebar {...props} />);
     const header = container.querySelector(".ws-group-project")!;
-    const summary = getByRole("status", { name: "clice: 2 need you, 2 unread" });
-    expect(summary.textContent).toBe("2 need you");
-    expect(summary.title).toBe("2 need you, 2 unread");
+    const summary = getByRole("status", { name: "clice: 1 need you, 2 unread" });
+    expect(summary.textContent).toBe("Your turn");
+    expect(summary.title).toBe("1 need you, 2 unread");
     expect(header.querySelector(".ws-group-count")).toBeNull();
     expect(container.querySelector(".ws-group-items")).toBeNull();
     expect(props.onToggleGroup).not.toHaveBeenCalled();

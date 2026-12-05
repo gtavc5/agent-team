@@ -80,9 +80,28 @@ function SessionWait({ workspace }: { workspace: Workspace }) {
   return <StreamSilence workspace={workspace} />;
 }
 
-function SessionCue({ workspace, connected }: { workspace: Workspace; connected: boolean }) {
-  const cue = sessionAttention(workspace);
+function SessionCue({
+  workspace,
+  connected,
+  activeWsId,
+}: {
+  workspace: Workspace;
+  connected: boolean;
+  activeWsId: string | null;
+}) {
+  const cue = workspace.id === activeWsId ? undefined : sessionAttention(workspace);
   if (!cue) return connected ? <SessionWait workspace={workspace} /> : null;
+  if (cue === "unread") {
+    const count = workspace.unread ?? 0;
+    return (
+      <span
+        className="session-attention attention-badge"
+        title={`${count} unread result${count === 1 ? "" : "s"}`}
+      >
+        <span className="clip">{count}</span>
+      </span>
+    );
+  }
   return (
     <span
       className={`session-attention attention-${cue}${cue === "yourTurn" ? " awaits-tag" : ""}`}
@@ -93,7 +112,6 @@ function SessionCue({ workspace, connected }: { workspace: Workspace; connected:
             yourTurn: "Your turn",
             missed: "Missed schedule",
             failed: "Failed",
-            unread: "Unread result",
           }[cue]
         }
       </span>
@@ -307,7 +325,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
             {archived ? (
               <span className="task-time">{time}</span>
             ) : (
-              <SessionCue workspace={ws} connected={p.connected} />
+              <SessionCue activeWsId={p.activeWsId} workspace={ws} connected={p.connected} />
             )}
           </div>
           {folder && <div className="task-meta">{folder}</div>}
@@ -389,7 +407,8 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
       : undefined;
     const items = g.workspaces.filter((w) => w !== lead);
     const past = g.archived.filter((w) => w !== lead);
-    const attention = !expanded && !shelf ? collapsedAttention(g.workspaces) : undefined;
+    const attention =
+      !expanded && !shelf ? collapsedAttention(g.workspaces, p.activeWsId) : undefined;
     const liveLead = !shelf && lead?.archivedAt == null ? lead : undefined;
     const status = expanded ? (liveLead ? workspaceStatus(liveLead) : "idle") : g.status;
     const hasContent = items.length > 0 || past.length > 0;
@@ -494,7 +513,11 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
                   {attention.label}
                 </span>
               ) : liveLead ? (
-                <SessionCue workspace={liveLead} connected={p.connected} />
+                <SessionCue
+                  activeWsId={p.activeWsId}
+                  workspace={liveLead}
+                  connected={p.connected}
+                />
               ) : null}
               {!expanded && !attention && items.length > 0 && (
                 <span className="ws-group-count">{items.length}</span>

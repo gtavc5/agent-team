@@ -13,10 +13,10 @@ export interface AttentionSummary {
 
 // A live dialog can require an answer even while the turn is still running.
 export function sessionAttention(ws: Workspace): Attention | undefined {
-  if (ws.awaitsUser) return "yourTurn";
   if (ws.schedules?.some(({ status }) => status === "missed")) return "missed";
   const status = workspaceStatus(ws);
   if (ws.lastResult === "failed" && status !== "working" && status !== "waiting") return "failed";
+  if (ws.awaitsUser) return "yourTurn";
   if ((ws.unread ?? 0) > 0) return "unread";
 }
 
@@ -46,9 +46,9 @@ export function summarizeAttention(
 
 export function attentionBreakdown(summary: AttentionSummary): string {
   return [
-    summary.yourTurn && `${summary.yourTurn} need you`,
     summary.missed && missedLabel(summary.missed),
     summary.failed && `${summary.failed} failed`,
+    summary.yourTurn && `${summary.yourTurn} need you`,
     summary.unread && `${summary.unread} unread`,
   ]
     .filter(Boolean)
@@ -59,17 +59,11 @@ function missedLabel(count: number): string {
   return `${count} with missed schedules`;
 }
 
-export function collapsedAttention(workspaces: readonly Workspace[]) {
-  const counts = summarizeAttention(workspaces, null);
+export function collapsedAttention(workspaces: readonly Workspace[], activeWsId: string | null) {
+  const counts = summarizeAttention(workspaces, activeWsId);
   if (!counts.count) return;
   const summary = attentionBreakdown(counts);
   const { yourTurn, missed, failed, unread } = counts;
-  if (yourTurn)
-    return {
-      category: "yourTurn",
-      label: yourTurn === 1 ? "Your turn" : `${yourTurn} need you`,
-      summary,
-    };
   if (missed)
     return {
       category: "missed",
@@ -78,6 +72,12 @@ export function collapsedAttention(workspaces: readonly Workspace[]) {
     };
   if (failed)
     return { category: "failed", label: failed === 1 ? "Failed" : `${failed} failed`, summary };
+  if (yourTurn)
+    return {
+      category: "yourTurn",
+      label: yourTurn === 1 ? "Your turn" : `${yourTurn} need you`,
+      summary,
+    };
   return { category: "unread", label: `${unread} unread`, summary };
 }
 
@@ -87,9 +87,10 @@ export function describeAttention(summary: AttentionSummary, singularNoun = "ses
   const needs = `${sessions} ${summary.count === 1 ? "needs" : "need"} attention`;
   return [
     needs,
-    summary.yourTurn && `${summary.yourTurn} your turn`,
     summary.missed && missedLabel(summary.missed),
     summary.failed && `${summary.failed} failed`,
+    summary.yourTurn && `${summary.yourTurn} your turn`,
+    summary.unread && `${summary.unread} unread`,
   ]
     .filter(Boolean)
     .join(", ");

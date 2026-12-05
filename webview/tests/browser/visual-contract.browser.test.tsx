@@ -414,6 +414,29 @@ async function queuedConflictGeometry() {
   expect(sock.frames("cancel_queued")).toEqual([]);
 }
 
+async function uncertainDeliveryGeometry() {
+  const report = message("uncertain", {
+    kind: "user",
+    agentId: null,
+    status: "outcome_unknown",
+    from: { workspaceId: "worker", role: "worker", name: "A very long worker name ".repeat(5) },
+    content: "Finished",
+  });
+  bootComposer(session, report);
+  await document.fonts.ready;
+  const row = get("#msg-uncertain");
+  const header = get(".message-header", row);
+  const label = get(".delivery-inline", header);
+  const note = get(".delivery-outcome-unknown", row);
+  expect(label.textContent).toBe("Unconfirmed");
+  expect(label.scrollWidth).toBeLessThanOrEqual(label.clientWidth);
+  expectNoHorizontalOverflow(0, row, header, note);
+  expectLegible(note);
+  expect(styleOf(note).borderTopWidth).toBe("0px");
+  expect(styleOf(note).backgroundColor).toBe("rgba(0, 0, 0, 0)");
+  expect(box(note).top).toBeGreaterThanOrEqual(box(header).bottom);
+}
+
 async function queuedSteerGeometry() {
   const queued = { ...queuedDraft("queued-steer-visual"), canPromote: true };
   const room = { ...session, agents: [{ ...alpha, steerTurnId: "turn" }] };
@@ -575,7 +598,7 @@ function transcriptPalette() {
 async function activeSidebar() {
   stubHealth();
   const active = workspace("review", { name: "Review", awaitsUser: true });
-  const next = workspace("Next session");
+  const next = workspace("Next session", { awaitsUser: true });
   const archive = vi.fn();
   render(
     <div style={{ width: 260 }}>
@@ -589,7 +612,8 @@ async function activeSidebar() {
     </div>,
   );
   const cue = page.getByText("Your turn", { exact: true }).element();
-  const current = cue.closest(".task-item")!;
+  const current = get(".task-item.active");
+  expect(current.querySelector(".session-attention")).toBeNull();
   const neighbor = page.getByText(next.name, { exact: true }).element();
   const activeTitle = page.getByText(active.name, { exact: true }).element();
   const action = page.elementLocator(current).getByRole("button", { name: "Archive session" });
@@ -1163,6 +1187,7 @@ const specimens = [
       height: 640,
     }),
     ...bothWidths("queued draft conflict geometry and focus", queuedConflictGeometry, theme),
+    ...bothWidths("unconfirmed report attached to its row", uncertainDeliveryGeometry, theme),
     ...bothWidths("queued Steer geometry and contrast", queuedSteerGeometry, theme),
     ...bothWidths("scheduled messages popover", scheduleGeometry, theme),
     specimen(

@@ -789,12 +789,6 @@ export class WorkspaceDispatcher {
       );
     beforeBroadcast?.();
     this.port.updateInput(msg, status, msg.content, msg.events, quote);
-    if (status === "outcome_unknown") {
-      this.workspace.postSystemMessage(
-        `⚠ Delivery outcome unknown for message ${msg.id}. Verify it before retrying; it will not be resent automatically.`,
-      );
-      this.cb?.onSaveNow?.();
-    }
   }
 
   private acceptDispatch(entry: AgentEntry, inputId?: string, started = false): void {

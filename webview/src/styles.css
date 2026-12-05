@@ -789,20 +789,23 @@ button {
 }
 /* On narrow rows the cue sits below the name, leaving room for the inline actions. */
 @container workspace-group (max-width: 210px) {
-  .ws-group-header:has(.ws-group-attention, .session-attention) {
+  .ws-group-header:has(.ws-group-attention, .session-attention:not(.attention-badge)) {
     flex-wrap: wrap;
     row-gap: 2px;
   }
-  .ws-group-header:has(.ws-group-attention, .session-attention) .ws-group-title {
+  .ws-group-header:has(.ws-group-attention, .session-attention:not(.attention-badge))
+    .ws-group-title {
     flex: 1 1 0;
   }
-  .ws-group-header:has(.ws-group-attention, .session-attention) .ws-group-label {
+  .ws-group-header:has(.ws-group-attention, .session-attention:not(.attention-badge))
+    .ws-group-label {
     flex: 3 1 0;
   }
-  .ws-group-header:has(.ws-group-attention, .session-attention) .ws-group-branch {
+  .ws-group-header:has(.ws-group-attention, .session-attention:not(.attention-badge))
+    .ws-group-branch {
     flex: 1 1 0;
   }
-  .ws-group-status:has(.ws-group-attention, .session-attention) {
+  .ws-group-status:has(.ws-group-attention, .session-attention:not(.attention-badge)) {
     order: 1;
     flex-basis: 100%;
     justify-content: flex-start;
@@ -915,15 +918,7 @@ button {
 }
 .task-item.active .task-name,
 .task-item.active
-  :is(
-    .task-meta,
-    .task-time,
-    .task-role-tag,
-    .session-attention,
-    .session-silence,
-    .task-archive,
-    .task-delete
-  ),
+  :is(.task-meta, .task-time, .task-role-tag, .session-silence, .task-archive, .task-delete),
 .ws-group-header.active
   :is(
     .ws-group-label,
@@ -932,7 +927,6 @@ button {
     .events-toggle,
     .ws-group-add,
     .ws-group-pill,
-    .session-attention,
     .ws-group-attention,
     .session-silence,
     .ws-group-sealed,
@@ -941,15 +935,9 @@ button {
   ) {
   color: var(--on-solid);
 }
-.task-item.active :is(.session-attention, .session-silence),
+.task-item.active .session-silence,
 .ws-group-header.active
-  :is(
-    .session-attention,
-    .ws-group-attention,
-    .session-silence,
-    .ws-group-sealed,
-    .ws-group-count
-  ) {
+  :is(.ws-group-attention, .session-silence, .ws-group-sealed, .ws-group-count) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1113,7 +1101,7 @@ button {
     opacity: 1;
     pointer-events: auto;
   }
-  .task-item.active:has(.session-attention, .session-silence) .task-hover {
+  .task-item.active:has(.session-silence) .task-hover {
     position: static;
     align-self: center;
     flex-shrink: 0;
@@ -1185,6 +1173,10 @@ button {
   font-weight: 600;
   line-height: 18px;
   text-align: center;
+}
+.attention-badge-failed {
+  background: var(--error-soft);
+  color: var(--error);
 }
 .attention-badge-your-turn {
   background: var(--warning-soft);
@@ -1752,6 +1744,7 @@ button {
 .message-agent .message-header {
   flex-wrap: nowrap;
 }
+.message-user .from-author,
 .message-user .user-author,
 .message-agent .message-author {
   min-width: 0;
@@ -6374,25 +6367,10 @@ button.from-author {
 }
 
 /* Delivery state, sealed projects and blocking Pi dialogs. */
-.delivery-status {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  margin: 5px 0 8px;
-  padding: 7px 10px;
-  border-radius: var(--radius);
-  font-size: 12px;
-  line-height: 1.45;
-}
 .delivery-outcome-unknown {
-  display: block;
-  border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent);
-  background: var(--warning-soft);
-  color: var(--text-body);
-}
-.delivery-outcome-unknown strong {
-  color: var(--warning);
-  font-weight: 600;
+  font-size: var(--fs-meta);
+  color: var(--text-secondary);
+  margin-bottom: 4px;
 }
 .message-outcome-unknown .message-content {
   border-left: 2px solid var(--warning);

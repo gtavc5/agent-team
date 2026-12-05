@@ -173,8 +173,8 @@ it(
       const app = render(<App />);
       await app.findByText("Prior answer");
       expect(app.container.querySelector<HTMLTextAreaElement>(".chat-input")?.disabled).toBe(true);
-      expect(app.getByRole("alert").textContent).toMatch(
-        /may still process this message.*will not resend it automatically/i,
+      expect(app.container.querySelector(".delivery-outcome-unknown")?.textContent).toMatch(
+        /may still process this message.*Check for a reply/i,
       );
       const create = vi.fn();
       const form = render(<CreateProjectDialog onCreate={create} onClose={() => {}} />);

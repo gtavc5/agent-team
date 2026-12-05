@@ -329,14 +329,31 @@ describe("MessageItem delivery state", () => {
     },
   );
 
-  it("shows the outcome-unknown alert immediately instead of a pending indicator", () => {
-    const { getByRole, queryByRole, rerender } = render(view("dispatching"));
-    rerender(view("outcome_unknown"));
-    const alert = getByRole("alert");
-    expect(alert.matches(".delivery-status.delivery-outcome-unknown")).toBe(true);
-    expect(alert.textContent).toContain("Delivery outcome unknown.");
-    expect(queryByRole("status")).toBeNull();
+  it("keeps delivery uncertainty attached to its sender", () => {
+    const { container, getByRole, rerender } = render(view("outcome_unknown"));
+    expect(container.querySelector(".delivery-inline-slot")?.textContent).toBe("Unconfirmed");
+    expect(getByRole("status").textContent).toContain("Check for a reply");
+    rerender(
+      viewMessage({
+        ...queuedMsg,
+        status: "outcome_unknown",
+        from: { workspaceId: "worker", name: "Worker", role: "worker" },
+      }),
+    );
+    expect(getByRole("status").textContent).toBe(
+      "The agent may have received this report. It will not be sent again automatically.",
+    );
   });
+});
+
+it("hides the legacy generated delivery banner on restored histories", () => {
+  const content =
+    "⚠ Delivery outcome unknown for message report-123. Verify it before retrying; it will not be resent automatically.";
+  const view = messageView([]);
+  const restored = render(view(message("legacy", { kind: "system", content })));
+  expect(restored.container.textContent).toBe("");
+  restored.rerender(view(message("quoted", { kind: "user", content })));
+  expect(restored.container.textContent).toContain(content);
 });
 
 const legacyMessage = (content: string, events: StreamEvent[]) =>

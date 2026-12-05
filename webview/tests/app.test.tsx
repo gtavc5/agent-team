@@ -773,13 +773,13 @@ describe("read state shared by every device", () => {
       }
       const failed = source === "failure";
       receive(sock, attention("w2", source === "device" ? 2 : 1, failed ? "failed" : "done"));
-      expect(badge()).toBe(failed ? "Failed" : "Unread result");
+      expect(badge()).toBe(failed ? "Failed" : source === "device" ? "2" : "1");
       if (source === "reconnect") openSocket(reconnect(sock), { others: ["w2"] });
       else seenElsewhere(sock);
       if (failed) {
         expect(badge()).toBe("Failed");
         receive(sock, attention("w2"));
-        expect(badge()).toBe("Unread result");
+        expect(badge()).toBe("1");
       } else expect(attentionBadge()).toBeNull();
     },
   );

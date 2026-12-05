@@ -12,9 +12,7 @@
   card pi-e2e-child stopped "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
   card pi-e2e-child stopped "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
   error "Pi process exited (1)"
-## 6 system done
-  text "⚠ Delivery outcome unknown for message #4. Verify it before retrying; it will not be resent automatically."
-## 7 user done
+## 6 user done
   text "check retained notices"
-## 8 agent done ctx <observed>/100000
+## 7 agent done ctx <observed>/100000
   text "xxxxxxxxxxxx"

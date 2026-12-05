@@ -1294,6 +1294,13 @@ export const MessageItem = memo(function MessageItem({
   const steerTurnId = queued && target?.steerTurnId;
 
   if (msg.kind === "system") {
+    // Older transcripts stored a generated second row for the same uncertain input.
+    if (
+      /^⚠ Delivery outcome unknown for message [^\s]+\. Verify it before retrying; it will not be resent automatically\.$/.test(
+        msg.content,
+      )
+    )
+      return null;
     const [avatar, text] = systemAvatar(msg.content);
     return (
       <div id={`msg-${msg.id}`} className="system-message" tabIndex={-1}>
@@ -1507,6 +1514,9 @@ export const MessageItem = memo(function MessageItem({
                     )}
                     {!queued && !msg.steering && (
                       <span className="delivery-inline-slot">
+                        {msg.status === "outcome_unknown" && (
+                          <span className="delivery-inline">Unconfirmed</span>
+                        )}
                         {showSending && <PendingDeliveryStatus label="Sending…" />}
                       </span>
                     )}
@@ -1535,9 +1545,10 @@ export const MessageItem = memo(function MessageItem({
             {!isUser && <MessageStatus msg={msg} />}
 
             {msg.status === "outcome_unknown" && (
-              <div className="delivery-status delivery-outcome-unknown" role="alert">
-                <strong>Delivery outcome unknown.</strong> The agent may still process this message.
-                The panel will not resend it automatically. Verify what happened before retrying.
+              <div className="delivery-outcome-unknown" role="status">
+                {from?.role === "worker"
+                  ? "The agent may have received this report. It will not be sent again automatically."
+                  : "The agent may still process this message. Check for a reply before sending it again."}
               </div>
             )}
 

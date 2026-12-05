@@ -252,7 +252,7 @@ it("converges the live failure and unread badges with a fresh sidebar after resu
     expect(row(failed.name)).toBeTruthy();
     expect(running()).toBeNull();
     expect(badge(failed.name)).toBeUndefined();
-    expect(badge(unread.name)).toBe("Unread result");
+    expect(badge(unread.name)).toBe("1");
     expect(get(".ws-group-attention")).toBeNull();
   };
   expectOnlyUnread();
@@ -381,7 +381,7 @@ it.each(["light", "dark"])("fits project cues and actions in 190px (%s)", async 
   expect(document.activeElement).toBe(toggle);
   await userEvent.keyboard("{Enter}");
   expect(folderCue()).toBeNull();
-  expect(get(".session-attention", row(folder.name)).textContent).toBe("Unread result");
+  expect(get(".session-attention", row(folder.name)).textContent).toBe("3");
   await userEvent.keyboard(" ");
   expect(folderCue().textContent).toBe("1 unread");
 });
@@ -392,22 +392,31 @@ it("shows the expanded lead's full cue beside visible workers", async () => {
   const worker = teamSession("worker", { awaitsUser: true });
   const { receive } = mountTeam(worker.id, [lead, worker]);
   const header = get(".ws-group-project");
+  get(".sidebar").style.width = "190px";
   for (const selected of [false, true]) {
     if (selected) await page.elementLocator(get(".ws-group-label", header)).click();
     expect(header.classList.contains("active")).toBe(selected);
     for (const [label, fields] of [
-      ["Unread result", { unread: 1 }],
+      ["1", { unread: 1 }],
       ["Failed", { lastResult: "failed" }],
       ["Your turn", { awaitsUser: true }],
     ] as const) {
       receive({ type: "workspace_updated", workspace: { ...lead, ...fields } });
       const cue = get(".session-attention", header);
+      expect(get(".session-attention", row(worker.name))?.textContent).toBe(
+        selected ? "Your turn" : undefined,
+      );
+      if (selected) {
+        expect(cue).toBeNull();
+        continue;
+      }
+      if (label === "1")
+        expect(box(cue).top).toBeLessThan(box(get(".ws-group-label", header)).bottom);
       const clip = get(".clip", cue);
       expect(clip.textContent).toBe(label);
       const ink = inkBox(clip);
       expect(ink.left).toBeGreaterThanOrEqual(box(cue).left - 1);
       expect(ink.right).toBeLessThanOrEqual(box(cue).right + 1);
-      expect(get(".session-attention", row(worker.name)).textContent).toBe("Your turn");
       expect(get(".ws-group-attention", header)).toBeNull();
     }
   }
@@ -428,7 +437,7 @@ it("keeps the drawer badge through native mobile reading, peeking and resolving"
   const menu = get<HTMLButtonElement>(".panel-header .mobile-menu-btn");
   const expectBadge = async (count: number) => {
     const name = count
-      ? `Open workspace menu: ${count} background session${count === 1 ? "" : "s"} need${count === 1 ? "s" : ""} attention, 1 your turn`
+      ? `Open workspace menu: ${count} background session${count === 1 ? "" : "s"} need${count === 1 ? "s" : ""} attention, 1 your turn${count === 2 ? ", 1 unread" : ""}`
       : "Open workspace menu: no background sessions need attention";
     await expect.element(page.elementLocator(menu)).toHaveAccessibleName(name);
     const badge = menu.querySelector(".attention-badge");
@@ -477,11 +486,12 @@ it("keeps the drawer badge through native mobile reading, peeking and resolving"
   const selected = row(waiting.name)!;
   expect(selected.classList.contains("active")).toBe(true);
   const yourTurn = get(".session-attention", selected);
-  expect(yourTurn.textContent).toBe("Your turn");
-  expect(isHitTarget(yourTurn)).toBe(true);
+  expect(yourTurn).toBeNull();
   expect(isHitTarget(get(".task-delete", selected))).toBe(true);
   await tapRow(active.name);
   await expectBadge(1);
+  receive({ type: "workspace_updated", workspace: { ...waiting, lastResult: "failed" } });
+  expect(menu.querySelector(".attention-badge-failed")).toBeTruthy();
   receive({ type: "workspace_updated", workspace: { ...waiting, awaitsUser: false } });
   await expectBadge(0);
   expect(consoleError).not.toHaveBeenCalled();

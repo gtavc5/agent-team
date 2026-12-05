@@ -144,6 +144,22 @@ const readerViewports = [
   { width: 390, theme: "dark" },
 ];
 
+it("retains a short history reader when widening clamps scroll before ResizeObserver", async () => {
+  const { scroll, historyPage } = await boot(390, "light");
+  scroll.style.overflowAnchor = "none";
+  const messages = history(30);
+  messages[13] = prompt(13, { content: "Tall reply text. ".repeat(1800) });
+  historyPage(chat.id, messages, { hasMore: false });
+  await bottom(scroll);
+  const offset = () => rowOffset(scroll, row("m14"));
+  await scrollAndPaint(scroll, scroll.scrollTop + offset() - 50);
+  expect(offset()).toBeCloseTo(50, 0);
+  window.addEventListener("resize", () => fireEvent.scroll(scroll), { once: true });
+  await page.viewport(1280, 844);
+  await nextPaint();
+  expectVisibleRow(scroll, "m14");
+  expect(box(row("m13")).bottom - box(scroll).top).toBeCloseTo(0, 0);
+});
 it.each(readerViewports)(
   "keeps the same reader through paging, detail, eviction and reconnect ($width)",
   async ({ width, theme }) => {

@@ -145,7 +145,8 @@ describe("Lead recovery batch settlement", () => {
     await m1;
     await vi.advanceTimersByTimeAsync(1);
     expect(h.reportState()).toEqual(["outcome_unknown"]);
-    expect(unknownBanner(h.lead)).toBe(true);
+    expect(h.lead.messages.find((m) => m.content === "M1")?.status).toBe("outcome_unknown");
+    expect(unknownBanner(h.lead)).toBe(false);
     expect(h.leadSession.sent).toEqual(["original request", "M2"]);
     expect(h.lead.leadOutage).toBeUndefined();
   });
@@ -172,7 +173,7 @@ describe("Lead recovery batch settlement", () => {
       const ambiguous = status === "dispatching";
       expect(lead.findMessage(m1.id)?.status).toBe(ambiguous ? "outcome_unknown" : "error");
       expect(h.reportState()).toEqual([ambiguous ? "outcome_unknown" : "pending"]);
-      expect(unknownBanner(lead)).toBe(ambiguous);
+      expect(unknownBanner(lead)).toBe(false);
       expect(lead.leadOutage?.phase).toBe("held");
       expect(lead.leadOutage?.batch).toBeUndefined();
       await vi.advanceTimersByTimeAsync(31 * 60_000);

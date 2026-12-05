@@ -18,7 +18,7 @@ export function MobileMenuButton({
       <Icon name="menu" />
       {attention.count > 0 && (
         <span
-          className={`attention-badge${attention.yourTurn > 0 ? " attention-badge-your-turn" : ""}`}
+          className={`attention-badge${attention.failed || attention.missed ? " attention-badge-failed" : attention.yourTurn > 0 ? " attention-badge-your-turn" : ""}`}
           aria-hidden="true"
         >
           {attention.count}
