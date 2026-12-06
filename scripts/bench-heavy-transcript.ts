@@ -1,74 +1,116 @@
 // Offline production-bundle benchmark. See service/tests/corpus/README.md.
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdtempSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { resolveInstanceDir } from "../service/src/storage/layout";
 import { INACTIVE_TRANSCRIPT_BUDGET } from "../webview/src/state/transcriptRetention";
 import {
   browserViewport,
   ensureWebviewBuilt,
+  isolateBenchmarkRuntime,
   launchChromium,
   loopbackOrigin,
+  onShutdownSignal,
   openProfilePage,
+  removeTempDir,
   round,
   sampleCdpMemory,
   startLoopbackServer,
 } from "./browser-harness";
 import {
+  extractAnonymizedWorkspace,
   fixtures,
   messageId,
+  seedAnonymizedWorkspace,
   seedHeavyTranscript,
   type Fixture,
 } from "./bench-heavy-transcript-seed";
-import { REPO_ROOT } from "./script-paths.mjs";
+import { isScriptMain, REPO_ROOT } from "./script-paths.mjs";
 import { seedGit } from "./seed-corpus";
 
-const [primary, secondary, light] = fixtures;
 const tail = (ws: Fixture) => `#msg-${messageId(ws, ws.count - 1)}`;
 
-function isolateRuntime(base: string) {
-  // This CLI owns its process. Do not load the Server or execute Git before
-  // dropping inherited credentials, provider settings and global Git config.
-  const allowed = /^(?:PATH|SYSTEMROOT|WINDIR|COMSPEC|PATHEXT|TMP|TEMP|TMPDIR)$/;
-  for (const key of Object.keys(process.env))
-    if (!allowed.test(key.toUpperCase())) delete process.env[key];
-  const home = join(base, "home");
-  mkdirSync(home);
-  Object.assign(process.env, {
-    HOME: home,
-    USERPROFILE: home,
-    CODEX_HOME: join(home, ".codex"),
-    PI_CODING_AGENT_DIR: join(home, ".pi"),
-    XDG_CONFIG_HOME: home,
-    XDG_DATA_HOME: home,
-    XDG_CACHE_HOME: home,
-    XDG_STATE_HOME: home,
-    AGENT_TEAM_HOME: home,
-    YAAT_PI_BIN: join(home, "missing-pi"),
-    AGY_ACP_BIN: join(home, "missing-acp"),
-    VITEST: "true",
-    GIT_CONFIG_NOSYSTEM: "1",
-  });
+export interface HeavyBenchmarkOptions {
+  dryRun: boolean;
+  workspace?: string;
+  baseDir?: string;
 }
 
-async function run(base: string, dryRun: boolean, signal: AbortSignal) {
+const USAGE =
+  "Usage: npm run bench:heavy -- [--dry-run] [--workspace <id> [--base-dir <yaat-dir>]]";
+
+export function parseHeavyArgs(args: string[]): HeavyBenchmarkOptions {
+  let dryRun = false;
+  let workspace: string | undefined;
+  let baseDir: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--dry-run") dryRun = true;
+    else if (arg === "--workspace" && args[i + 1]) workspace = args[++i];
+    else if (arg === "--base-dir" && args[i + 1]) baseDir = args[++i];
+    else throw new Error(USAGE);
+  }
+  if (baseDir && !workspace) throw new Error(USAGE);
+  return { dryRun, workspace, baseDir };
+}
+
+function pageTargets(count: number): Array<{ loaded: number; anchorSeq: number }> {
+  const targets: Array<{ loaded: number; anchorSeq: number }> = [];
+  for (let prev = 50; prev < Math.min(150, count); prev += 50) {
+    targets.push({ loaded: Math.min(prev + 50, count), anchorSeq: Math.max(0, count - prev) });
+  }
+  return targets;
+}
+
+async function run(base: string, options: HeavyBenchmarkOptions, signal: AbortSignal) {
   const webDir = join(base, "webview");
-  if (!dryRun) {
+  const callerCwd = process.env.INIT_CWD ?? process.cwd();
+  const extracted = options.workspace
+    ? extractAnonymizedWorkspace(
+        resolveInstanceDir(
+          options.baseDir ?? process.env.AGENT_TEAM_BASE_DIR ?? join(homedir(), ".yaat"),
+          callerCwd,
+        ),
+        options.workspace,
+        join(base, "anonymized-workspace.jsonl"),
+      )
+    : undefined;
+
+  if (!options.dryRun) {
     assert(
       !existsSync(join(REPO_ROOT, "webview/public/replay.jsonl")),
       "Remove the local replay capture from webview/public before benchmarking",
     );
     ensureWebviewBuilt(true, true, webDir);
   }
-  isolateRuntime(base);
+  isolateBenchmarkRuntime(base);
   const revision = seedGit("-C", REPO_ROOT, "rev-parse", "--short", "HEAD").toString().trim();
-  const fixture = seedHeavyTranscript(base);
-  assert.deepEqual([fixture.workspaces, fixture.active, fixture.messages], [93, 8, 1902]);
-  assert(fixture.storedBytes > 40 * 1024 ** 2 && fixture.summaryBytes < fixture.storedBytes / 5);
+
+  let primary: Fixture;
+  let secondary: Fixture | undefined;
+  let light: Fixture;
+  let fixture: Record<string, number>;
+  if (extracted) {
+    const seeded = seedAnonymizedWorkspace(base, extracted.workspace);
+    primary = seeded.primary;
+    light = seeded.light;
+    fixture = seeded.stats;
+  } else {
+    [primary, secondary, light] = fixtures;
+    const stats = seedHeavyTranscript(base);
+    assert.deepEqual([stats.workspaces, stats.active, stats.messages], [93, 8, 1902]);
+    assert(stats.storedBytes > 40 * 1024 ** 2 && stats.summaryBytes < stats.storedBytes / 5);
+    fixture = stats;
+  }
+
   // Deliver a pending shutdown signal after the synchronous build and seed.
   await new Promise<void>((resolve) => setImmediate(resolve));
   signal.throwIfAborted();
-  if (dryRun) return { revision, fixture, dryRun };
+  const modeMeta = extracted
+    ? { mode: "workspace" as const, redactedBytes: extracted.redactedBytes }
+    : {};
+  if (options.dryRun) return { revision, ...modeMeta, fixture, dryRun: true };
 
   const server = await startLoopbackServer(base, webDir);
   try {
@@ -138,41 +180,59 @@ async function run(base: string, dryRun: boolean, signal: AbortSignal) {
         await ready(ws);
       };
       const pageOlder = async (ws: Fixture) => {
-        for (const loaded of [100, 150]) {
+        const targets = pageTargets(ws.count);
+        for (const { loaded, anchorSeq } of targets) {
           await chat.evaluate((el) => {
             el.scrollTop = 0;
           });
-          const anchor = `#msg-${messageId(ws, ws.count - loaded + 50)}`;
+          const anchor = `#msg-${messageId(ws, anchorSeq)}`;
           await list
             .and(chat.locator(`[data-loaded-messages="${loaded}"]`))
             .locator(anchor)
             .waitFor({ state: "attached" });
         }
+        return targets.at(-1)?.loaded;
       };
       const start = performance.now();
       await page.goto(origin, { waitUntil: "domcontentloaded" });
       await ready(primary);
       const coldNavigationMs = round(performance.now() - start);
-      const curve = [await sample("primary initial", 50)];
+      const curve = [await sample("primary initial", Math.min(50, primary.count))];
       const switchMs = [];
       for (let i = 0; i < 3; i++) {
         await select(light);
-        const start = performance.now();
+        const t0 = performance.now();
         await select(primary);
-        switchMs.push(round(performance.now() - start));
+        switchMs.push(round(performance.now() - t0));
       }
-      await pageOlder(primary);
-      curve.push(await sample("primary paged", 150));
-      await select(secondary);
-      await pageOlder(secondary);
-      curve.push(await sample("secondary paged, primary inactive", 150));
+      const primaryPaged = await pageOlder(primary);
+      if (primaryPaged !== undefined) curve.push(await sample("primary paged", primaryPaged));
+      if (secondary) {
+        await select(secondary);
+        const secondaryPaged = await pageOlder(secondary);
+        if (secondaryPaged !== undefined)
+          curve.push(await sample("secondary paged, primary inactive", secondaryPaged));
+      }
       await select(light);
-      curve.push(await sample("light, both leads inactive", light.count));
+      curve.push(
+        await sample(
+          secondary ? "light, both leads inactive" : "light, primary inactive",
+          light.count,
+        ),
+      );
       signal.throwIfAborted();
       assert.equal(externalRequests, 0, "Browser tried to make an external request");
       assert.deepEqual(consoleErrors, []);
       assert.deepEqual(pageErrors, []);
-      return { revision, browser: browser.version(), fixture, coldNavigationMs, switchMs, curve };
+      return {
+        revision,
+        ...modeMeta,
+        browser: browser.version(),
+        fixture,
+        coldNavigationMs,
+        switchMs,
+        curve,
+      };
     } finally {
       signal.removeEventListener("abort", interrupt);
       await browser.close();
@@ -182,20 +242,17 @@ async function run(base: string, dryRun: boolean, signal: AbortSignal) {
   }
 }
 
-const args = process.argv.slice(2);
-assert(
-  args.length === 0 || (args.length === 1 && args[0] === "--dry-run"),
-  "Usage: npm run bench:heavy -- [--dry-run]",
-);
-const base = mkdtempSync(join(tmpdir(), "yaat-heavy-transcript-"));
-const abort = new AbortController();
-const onInterrupt = () => abort.abort(new Error("Benchmark interrupted"));
-for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, onInterrupt);
-const report = console.log.bind(console);
-console.log = console.error.bind(console);
-try {
-  report(JSON.stringify(await run(base, args.length > 0, abort.signal), null, 2));
-} finally {
-  for (const signal of ["SIGINT", "SIGTERM"] as const) process.off(signal, onInterrupt);
-  rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+if (isScriptMain("bench-heavy-transcript.ts")) {
+  const options = parseHeavyArgs(process.argv.slice(2));
+  const base = mkdtempSync(join(tmpdir(), "yaat-heavy-transcript-"));
+  const abort = new AbortController();
+  const offSignal = onShutdownSignal(() => abort.abort(new Error("Benchmark interrupted")));
+  const report = console.log.bind(console);
+  console.log = console.error.bind(console);
+  try {
+    report(JSON.stringify(await run(base, options, abort.signal), null, 2));
+  } finally {
+    offSignal();
+    removeTempDir(base);
+  }
 }

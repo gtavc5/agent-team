@@ -10,7 +10,7 @@ import { pathToFileURL } from "node:url";
 import { localPiBinary, localPiSdkAnchor } from "../service/tests/local-pi.ts";
 import { trackCaptureChild } from "./capture-child.ts";
 import { jsonLine, parseJsonLine, readJsonl, writeJsonl } from "./capture-io.ts";
-import { sanitizer } from "./capture-pi.ts";
+import { PI_ISOLATED_FLAGS, sanitizer } from "./capture-pi.ts";
 
 export async function captureRetry(snap, fail = false) {
   const frames = readJsonl(path.join(snap, "pi/tools-bash-edit.jsonl"))
@@ -55,15 +55,10 @@ export async function captureRetry(snap, fail = false) {
     const child = spawn(
       localPiBinary,
       [
-        "--mode",
-        "rpc",
+        ...PI_ISOLATED_FLAGS,
         "--offline",
         "--no-session",
         "--no-tools",
-        "--no-context-files",
-        "--no-extensions",
-        "--no-mcp",
-        "--no-skills",
         "-e",
         ext,
         "--model",

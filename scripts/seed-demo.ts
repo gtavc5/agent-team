@@ -21,7 +21,7 @@ import type {
 import type { StreamEvent } from "../service/src/session/types";
 
 import { isScriptMain, REPO_ROOT as ROOT } from "./script-paths.mjs";
-import { seedCommit, seedGit as git, seedWorkspaces } from "./seed-corpus";
+import { EMPTY_USAGE, seedCommit, seedGit as git, seedWorkspaces } from "./seed-corpus";
 
 // Use actual scratch paths for both Markdown cases: a native absolute path
 // with a line suffix, and a file URL with a line range.
@@ -194,14 +194,6 @@ type = "local"
     let seq = 0;
     const id = (p: string) => `${p}-${now.toString(36)}-${++seq}`;
 
-    const usage = {
-      input_tokens: 0,
-      output_tokens: 0,
-      cache_read_tokens: 0,
-      cache_creation_tokens: 0,
-      turns: 0,
-      duration_ms: 0,
-    };
     // As the server adds them: the lead's model (workers inherit it), its
     // default effort, permissions bypassed.
     const model = LEAD_MODEL;
@@ -216,7 +208,7 @@ type = "local"
       session: {
         sessionId: null,
         config: { cwd, backend: backendForModel(model), model, effort },
-        usage,
+        usage: { ...EMPTY_USAGE },
       },
     });
 
@@ -250,7 +242,7 @@ type = "local"
       content: string,
       toolResult: string,
       step: number,
-      contentOffset = 0,
+      extra?: Partial<StreamEvent>,
     ): StreamEvent => ({
       kind: "tool_use",
       content,
@@ -258,76 +250,28 @@ type = "local"
       toolUseId: `toolu_demo${++tool}`,
       toolResult,
       step,
-      contentOffset,
+      contentOffset: 0,
+      ...extra,
     });
-    const panelTool = (name: string, input: object, result: string, step: number) =>
-      toolCall(
-        `mcp__panel__${name}`,
-        `**${name}**\n\`\`\`json\n${JSON.stringify(input, null, 2)}\n\`\`\``,
-        result,
-        step,
-      );
     const report = (name: "report_progress" | "finish_task", text: string, step: number) =>
       toolCall(`mcp__panel__${name}`, `**${name}**\n\n> ${text}`, "Delivered to the lead.", step);
     const read = (file: string, result: string, step: number) =>
       toolCall("Read", `**Read** \`${file}\``, result, step);
     const bash = (command: string, result: string, step: number) =>
       toolCall("Bash", `**Bash**\n\`\`\`bash\n${command}\n\`\`\``, result, step);
-    const edit = (file: string, from: string, to: string, step: number, at = 0): StreamEvent => {
-      const lines = (src: string, sign: string) =>
+    const edit = (file: string, from: string, to: string, step: number): StreamEvent => {
+      const diff = (src: string, sign: string) =>
         src
           .split("\n")
           .map((line) => `${sign} ${line}`)
           .join("\n");
-      return {
-        ...toolCall(
-          "Edit",
-          `**Edit** \`${file}\`\n\`\`\`diff\n${lines(from, "-")}\n${lines(to, "+")}\n\`\`\``,
-          `The file ${file} has been updated.`,
-          step,
-          at,
-        ),
-        toolInput: { tool: "Edit", file_path: file, old_string: from, new_string: to },
-      };
-    };
-    const thinking = (content: string, step: number, at = 0): StreamEvent => ({
-      kind: "thinking",
-      content,
-      step,
-      contentOffset: at,
-      durationMs: 4200,
-      tokens: 180,
-    });
-    const explore = (description: string, summary: string, at = 0): StreamEvent[] => {
-      const toolUseId = `toolu_demo${++tool}`;
-      const subagent = {
-        taskId: `a${tool}demo`,
-        description,
-        prompt: `${description}. Report file paths with line numbers.`,
-        agentType: "Explore",
-        taskType: "local_agent",
-      };
-      return [
-        {
-          kind: "subagent_start",
-          content: description,
-          toolUseId,
-          contentOffset: at,
-          subagent: {
-            ...subagent,
-            status: "completed",
-            summary,
-            usage: { totalTokens: 41_200, toolUses: 14, durationMs: 48_000 },
-          },
-        },
-        {
-          kind: "subagent_done",
-          content: summary,
-          toolUseId,
-          contentOffset: at,
-          subagent: { taskId: subagent.taskId, description: "", status: "completed", summary },
-        },
-      ];
+      return toolCall(
+        "Edit",
+        `**Edit** \`${file}\`\n\`\`\`diff\n${diff(from, "-")}\n${diff(to, "+")}\n\`\`\``,
+        `The file ${file} has been updated.`,
+        step,
+        { toolInput: { tool: "Edit", file_path: file, old_string: from, new_string: to } },
+      );
     };
 
     // The project and its sessions.
@@ -399,6 +343,16 @@ type = "local"
         `Started session ${ws.id} ("${ws.name}") in ${ws.cwd} on ${model}.`,
         step,
       );
+    const readSidePanel = read(
+      "webview/src/panels/SidePanel.tsx",
+      "export function SidePanel({ … }) {\n  …\n}",
+      2,
+    );
+    const exploreId = `toolu_demo${++tool}`;
+    const exploreTask = `a${tool}demo`;
+    const exploreDesc = "Find where the wake-up time is computed";
+    const exploreSummary =
+      "service/src/session/codex.ts noteSchedule: at = now + delaySeconds; the CLI's result says the real delay.";
     lead.messages = [
       joined(300, leadAgent),
       user(
@@ -408,23 +362,50 @@ type = "local"
       reply(
         leadAgent,
         94,
+        `分成两件事，各开一个 worker：
+
+1. **mobile panels** — \`webview/src/panels/SidePanel.tsx\` 的 sheet 头部按钮只有 26px，\`webview/src/styles.css:3588\` 的 body 内边距在手机上也偏小。worktree 在 \`ui/mobile-panels\`。
+2. **wake-up time** — CLI 把唤醒时间向上取整到整分钟，结果面板比实际早 30–90 秒。见 \`service/src/session/codex.ts\` 的 \`noteSchedule\`。
+
+看板上记为 \`ui/mobile-panels\` 和 \`session/wake-time\`。`,
         [
-          "分成两件事，各开一个 worker：",
-          "",
-          "1. **mobile panels** — `webview/src/panels/SidePanel.tsx` 的 sheet 头部按钮只有 26px，" +
-            "`webview/src/styles.css:3588` 的 body 内边距在手机上也偏小。worktree 在 `ui/mobile-panels`。",
-          "2. **wake-up time** — CLI 把唤醒时间向上取整到整分钟，结果面板比实际早 30–90 秒。" +
-            "见 `service/src/session/codex.ts` 的 `noteSchedule`。",
-          "",
-          "看板上记为 `ui/mobile-panels` 和 `session/wake-time`。",
-        ].join("\n"),
-        [
-          thinking("两个互不相关的改动，可以并行。", 1),
-          read("webview/src/panels/SidePanel.tsx", "export function SidePanel({ … }) {\n  …\n}", 2),
-          ...explore(
-            "Find where the wake-up time is computed",
-            "service/src/session/codex.ts noteSchedule: at = now + delaySeconds; the CLI's result says the real delay.",
-          ),
+          {
+            kind: "thinking",
+            content: "两个互不相关的改动，可以并行。",
+            step: 1,
+            contentOffset: 0,
+            durationMs: 4200,
+            tokens: 180,
+          },
+          readSidePanel,
+          {
+            kind: "subagent_start",
+            content: exploreDesc,
+            toolUseId: exploreId,
+            contentOffset: 0,
+            subagent: {
+              taskId: exploreTask,
+              description: exploreDesc,
+              prompt: `${exploreDesc}. Report file paths with line numbers.`,
+              agentType: "Explore",
+              taskType: "local_agent",
+              status: "completed",
+              summary: exploreSummary,
+              usage: { totalTokens: 41_200, toolUses: 14, durationMs: 48_000 },
+            },
+          },
+          {
+            kind: "subagent_done",
+            content: exploreSummary,
+            toolUseId: exploreId,
+            contentOffset: 0,
+            subagent: {
+              taskId: exploreTask,
+              description: "",
+              status: "completed",
+              summary: exploreSummary,
+            },
+          },
           startSession(mobile, "Sheet header and Files toolbar: 44px touch targets.", 4),
           startSession(wake, "Take the wake-up time from the CLI's result.", 5),
         ],
@@ -432,15 +413,11 @@ type = "local"
       ),
       user(
         40,
-        [
-          "Finished:",
-          "",
-          "唤醒时间修好了：`service/src/session/codex.ts` 改成读 CLI 的 tool result（`in 93s`），" +
-            "被拒绝的调用不再算作已安排。",
-          "",
-          "测试：`service/tests/unit/codex-session.test.ts`，snap `service/tests/snap/codex/interrupt.snap.md` 两行时间变了，" +
-            "和 CLI 自己说的 12:51 / 12:53 对得上。",
-        ].join("\n"),
+        `Finished:
+
+唤醒时间修好了：\`service/src/session/codex.ts\` 改成读 CLI 的 tool result（\`in 93s\`），被拒绝的调用不再算作已安排。
+
+测试：\`service/tests/unit/codex-session.test.ts\`，snap \`service/tests/snap/codex/interrupt.snap.md\` 两行时间变了，和 CLI 自己说的 12:51 / 12:53 对得上。`,
         origin(wake, "worker"),
       ),
       reply(
@@ -449,9 +426,9 @@ type = "local"
         "收到。`session/wake-time` 做完了，已从看板删掉。改动在 worktree `fix/wake-time`，可以直接看 " +
           "[claude.ts](service/src/session/codex.ts) 的 diff。",
         [
-          panelTool(
-            "delete_objective",
-            { id: "session/wake-time" },
+          toolCall(
+            "mcp__panel__delete_objective",
+            `**delete_objective**\n\`\`\`json\n${JSON.stringify({ id: "session/wake-time" }, null, 2)}\n\`\`\``,
             "Deleted session/wake-time.",
             1,
           ),
@@ -469,49 +446,45 @@ type = "local"
       joined(90, mobileAgent),
       user(
         89,
-        [
-          "目标 `ui/mobile-panels`：手机上的面板 sheet 要好点。",
-          "",
-          "- 头部按钮至少 44px 触控区",
-          "- 文件工具栏按钮同样处理，路径保持可读",
-          "- 完成后用 report_progress 汇报，附上改了哪些文件",
-        ].join("\n"),
+        `目标 \`ui/mobile-panels\`：手机上的面板 sheet 要好点。
+
+- 头部按钮至少 44px 触控区
+- 文件工具栏按钮同样处理，路径保持可读
+- 完成后用 report_progress 汇报，附上改了哪些文件`,
         origin(lead, "lead"),
       ),
       reply(
         mobileAgent,
         60,
-        [
-          "sheet 头部已经改好，截图对比过：",
-          "",
-          "| 元素 | 之前 | 之后 |",
-          "| --- | --- | --- |",
-          "| 关闭 / 固定按钮 | 26px | 44px |",
-          "| 文件工具栏按钮 | 24px | 36px |",
-          "| 目录行高 | 30px | 44px |",
-          "",
-          "改动在 `webview/src/styles.css` 和 `webview/src/panels/SidePanel.tsx:62`。测试：",
-          "",
-          "```bash",
-          "npx vitest run tests/agents-panel.test.tsx tests/files-panel.test.tsx",
-          "```",
-          "",
-          "手机上从文件列表进入预览，再用 **Ask Lines** 把选中的行带回聊天：",
-          "",
-          "```mermaid",
-          "flowchart TD",
-          "  Files --> Preview --> Chat",
-          "```",
-          "",
-          "两个面板共用同一套 sheet 外壳：",
-          "",
-          "```dot",
-          "digraph panels {",
-          "  node [shape=box];",
-          "  SidePanel -> { Files Agents };",
-          "}",
-          "```",
-        ].join("\n"),
+        `sheet 头部已经改好，截图对比过：
+
+| 元素 | 之前 | 之后 |
+| --- | --- | --- |
+| 关闭 / 固定按钮 | 26px | 44px |
+| 文件工具栏按钮 | 24px | 36px |
+| 目录行高 | 30px | 44px |
+
+改动在 \`webview/src/styles.css\` 和 \`webview/src/panels/SidePanel.tsx:62\`。测试：
+
+\`\`\`bash
+npx vitest run tests/agents-panel.test.tsx tests/files-panel.test.tsx
+\`\`\`
+
+手机上从文件列表进入预览，再用 **Ask Lines** 把选中的行带回聊天：
+
+\`\`\`mermaid
+flowchart TD
+  Files --> Preview --> Chat
+\`\`\`
+
+两个面板共用同一套 sheet 外壳：
+
+\`\`\`dot
+digraph panels {
+  node [shape=box];
+  SidePanel -> { Files Agents };
+}
+\`\`\``,
         [
           read("webview/src/styles.css", "…", 1),
           edit(
@@ -600,14 +573,12 @@ type = "local"
       reply(
         soloAgent,
         17,
-        [
-          "基本准确，两处过时：",
-          "",
-          "- `README.md` 提到的 `npm run deploy` 已经换成 `scripts/deploy-deferred.sh`",
-          "- 配置示例见 `config.example.toml`，`[auth]` 一节多了 `max_age_days`",
-          "",
-          "要我改吗？",
-        ].join("\n"),
+        `基本准确，两处过时：
+
+- \`README.md\` 提到的 \`npm run deploy\` 已经换成 \`scripts/deploy-deferred.sh\`
+- 配置示例见 \`config.example.toml\`，\`[auth]\` 一节多了 \`max_age_days\`
+
+要我改吗？`,
         [
           read("README.md", "# Agent Team\n…", 1),
           bash("grep -n deploy README.md", "88:npm run deploy", 2),

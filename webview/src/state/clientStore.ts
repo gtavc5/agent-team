@@ -998,22 +998,6 @@ export class ClientStore {
     }));
   }
 
-  loadMockData(data: {
-    workspaces: Workspace[];
-    projects: Project[];
-    presets: AgentPreset[];
-    models: ModelOption[];
-    codexAuth: CodexAuthState;
-    systemStatus: SystemStatus;
-  }): void {
-    this.commit({
-      ...data,
-      workspaceIds: new Set(data.workspaces.map((w) => w.id)),
-      connected: true,
-      snapshotReady: true,
-    });
-  }
-
   dispose(): void {
     this.scheduledFlush?.cancel();
     this.scheduledFlush = undefined;

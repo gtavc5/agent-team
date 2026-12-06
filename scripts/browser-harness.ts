@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 import { chromium, type BrowserContext, type CDPSession, type LaunchOptions } from "playwright";
@@ -121,4 +121,48 @@ export function verifyPortClosed(port: number): Promise<boolean> {
     socket.once("connect", () => done(false));
     socket.once("error", (err: NodeJS.ErrnoException) => done(err.code === "ECONNREFUSED"));
   });
+}
+
+export function isolateBenchmarkRuntime(base: string): void {
+  // Drop inherited credentials, provider settings, and global Git config before
+  // loading the Server or executing Git inside an isolated benchmark process.
+  const allowed = /^(?:PATH|SYSTEMROOT|WINDIR|COMSPEC|PATHEXT|TMP|TEMP|TMPDIR)$/;
+  for (const key of Object.keys(process.env))
+    if (!allowed.test(key.toUpperCase())) delete process.env[key];
+  const home = join(base, "home");
+  mkdirSync(home, { recursive: true });
+  Object.assign(process.env, {
+    HOME: home,
+    USERPROFILE: home,
+    CODEX_HOME: join(home, ".codex"),
+    PI_CODING_AGENT_DIR: join(home, ".pi"),
+    XDG_CONFIG_HOME: home,
+    XDG_DATA_HOME: home,
+    XDG_CACHE_HOME: home,
+    XDG_STATE_HOME: home,
+    AGENT_TEAM_HOME: home,
+    YAAT_PI_BIN: join(home, "missing-pi"),
+    AGY_ACP_BIN: join(home, "missing-acp"),
+    VITEST: "true",
+    GIT_CONFIG_NOSYSTEM: "1",
+  });
+}
+
+export function removeTempDir(dir: string): void {
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  } catch {
+    // Ignore transient ENOTEMPTY if an OS git subprocess finishes slightly later.
+  }
+}
+
+export function onShutdownSignal(handler: (signal: NodeJS.Signals) => void): () => void {
+  const onSigint = () => handler("SIGINT");
+  const onSigterm = () => handler("SIGTERM");
+  process.once("SIGINT", onSigint);
+  process.once("SIGTERM", onSigterm);
+  return () => {
+    process.off("SIGINT", onSigint);
+    process.off("SIGTERM", onSigterm);
+  };
 }

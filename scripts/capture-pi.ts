@@ -96,6 +96,23 @@ const scenarioNumbers = [
   /^(?:result|partialResult)\.details\.workflowChildren\.(?:version|children\[\]\.activity\.(?:durationMs|lastActivityAt|tokens|toolCount))$/,
 ];
 
+export const PI_ISOLATED_FLAGS = [
+  "--mode",
+  "rpc",
+  "--no-extensions",
+  "--no-mcp",
+  "--no-skills",
+  "--no-context-files",
+];
+
+const idKeys = new Set(
+  "id parentId parentToolCallId toolCallId responseId runId asyncId childId workflowKey workflowRunId".split(
+    " ",
+  ),
+);
+const textKeys = new Set(["delta", "content", "text", "thinking"]);
+const readNumericKeys = new Set(["offset", "limit"]);
+
 export function sanitizer(slots = new Map<string, string>(), { subagentScenario = false } = {}) {
   const known = (key: string) => keys.has(key) || (subagentScenario && scenarioKeys.has(key));
   const ids = new Map<string, string>();
@@ -118,7 +135,7 @@ export function sanitizer(slots = new Map<string, string>(), { subagentScenario 
               "type" in v &&
               v.type === "toolCall") ||
               (k === "args" && at === "" && "toolName" in v && v.toolName === "read") ||
-              (readArgs && ["offset", "limit"].includes(k) && typeof x === "number"),
+              (readArgs && readNumericKeys.has(k) && typeof x === "number"),
           ),
         ]),
       );
@@ -133,7 +150,7 @@ export function sanitizer(slots = new Map<string, string>(), { subagentScenario 
           scenarioNumbers.some((pattern) => pattern.test(at)) &&
           Number.isSafeInteger(v)) ||
         (readArgs &&
-          ["offset", "limit"].includes(key) &&
+          readNumericKeys.has(key) &&
           Number.isSafeInteger(v) &&
           v >= 0 &&
           v <= 1_000_000)
@@ -142,20 +159,7 @@ export function sanitizer(slots = new Map<string, string>(), { subagentScenario 
     if (typeof v !== "string" || v === "") return v;
     if (slots.has(v)) return slots.get(v);
     if (enums[key]?.includes(v)) return v;
-    if (
-      [
-        "id",
-        "parentId",
-        "parentToolCallId",
-        "toolCallId",
-        "responseId",
-        "runId",
-        "asyncId",
-        "childId",
-        "workflowKey",
-        "workflowRunId",
-      ].includes(key)
-    ) {
+    if (idKeys.has(key)) {
       if (!ids.has(v)) ids.set(v, `id-${ids.size + 1}`);
       return ids.get(v);
     }
@@ -168,7 +172,7 @@ export function sanitizer(slots = new Map<string, string>(), { subagentScenario 
       return /^(?:hold_fixture|\$)(?=\s|$)/.exec(v)?.[0] ?? "sample";
     // Preserve the concatenation of streamed deltas and finalized content.
     if (
-      ["delta", "content", "text", "thinking"].includes(key) ||
+      textKeys.has(key) ||
       (subagentScenario &&
         /^(?:args\.tasks\[\]\.task|(?:completion|result\.details)\.results\[\]\.finalOutput)$/.test(
           at,
@@ -254,18 +258,7 @@ export async function capturePi(args: string[], snap: string) {
           );
           const output = execFileSync(
             "pi",
-            [
-              "--offline",
-              "--mode",
-              "rpc",
-              "--no-extensions",
-              "--no-skills",
-              "--no-mcp",
-              "--no-tools",
-              "--no-context-files",
-              "--session",
-              session,
-            ],
+            ["--offline", ...PI_ISOLATED_FLAGS, "--no-tools", "--session", session],
             {
               cwd: dir,
               env: {
@@ -365,8 +358,7 @@ export async function capturePi(args: string[], snap: string) {
     const child = spawn(
       "pi",
       [
-        "--mode",
-        "rpc",
+        ...PI_ISOLATED_FLAGS,
         ...(acp && extension
           ? ["-e", extension, "-e", path.join(dir, "guard.ts"), "--tools", "read"]
           : builtins
@@ -374,10 +366,6 @@ export async function capturePi(args: string[], snap: string) {
             : ["--no-tools"]),
         ...(dialog ? ["-e", path.join(dir, "dialog.ts")] : []),
         "--no-session",
-        "--no-extensions",
-        "--no-mcp",
-        "--no-skills",
-        "--no-context-files",
         "--no-prompt-templates",
         "--thinking",
         "high",

@@ -13,7 +13,13 @@ import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { discoverLocalPiPackages, type PiPackageEntry } from "../../src/session/pi-agent-home";
 import { LfJsonLineDecoder, MAX_FRAME_BYTES, PiRpcClient } from "../../src/session/pi-rpc";
-import { createPiWireTransport } from "./helpers/pi-wire-harness";
+import { PiSession } from "../../src/session/pi";
+import {
+  createPiWireTransport,
+  openPiSession,
+  piPanelConnection,
+  piReadyReport,
+} from "./helpers/pi-wire-harness";
 import { testDirectory } from "./helpers/temp-directory";
 import { deferred } from "./helpers/async";
 
@@ -239,9 +245,7 @@ afterEach(() => {
 });
 
 describe("Pi RPC process-tree shutdown", () => {
-  it("waits for an ACP harness that outlives Pi and its detached supervisor", async () => {
-    const cwd = testDirectory("pi-acp-exit-"),
-      file = path.join(cwd, "tree.cjs");
+  const createAcpHarnessLeaf = (cwd: string) => {
     const leaf = path.join(
       cwd,
       "localharness_external" + (process.platform === "win32" ? ".exe" : ""),
@@ -249,20 +253,32 @@ describe("Pi RPC process-tree shutdown", () => {
     // macOS ps reports the symlink name while dyld resolves Node’s original library paths.
     if (process.platform === "darwin") fs.symlinkSync(process.execPath, leaf);
     else fs.copyFileSync(process.execPath, leaf, fs.constants.COPYFILE_FICLONE);
-    const expectExited = (pid: number) => {
-      if (process.platform === "win32") {
-        expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
-        return;
-      }
-      // POSIX can still list an exited orphan as a zombie.
-      const rows = execFileSync("ps", ["-axo", "pid=,stat="], { encoding: "utf8", timeout: 1000 });
-      expect(rows).not.toMatch(new RegExp(`^ *${pid} +[^Z\\s]`, "m"));
-    };
+    return leaf;
+  };
+
+  const expectExited = (pid: number) => {
+    if (process.platform === "win32") {
+      expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+      return;
+    }
+    // POSIX can still list an exited orphan as a zombie.
+    const rows = execFileSync("ps", ["-axo", "pid=,stat="], { encoding: "utf8", timeout: 1000 });
+    expect(rows).not.toMatch(new RegExp(`^ *${pid} +[^Z\\s]`, "m"));
+  };
+
+  const readTreePids = (cwd: string) =>
+    [0, 1, 2, 3].map((role) => Number(fs.readFileSync(path.join(cwd, `role-${role}.pid`), "utf8")));
+
+  it("waits for an ACP harness that outlives Pi and its detached supervisor", async () => {
+    const cwd = testDirectory("pi-acp-exit-"),
+      file = path.join(cwd, "tree.cjs");
+    const leaf = createAcpHarnessLeaf(cwd);
     // Windows libuv kills non-detached children when their parent's job closes.
     fs.writeFileSync(
       file,
       `const fs=require('node:fs'),child=require('node:child_process'),role=Number(process.argv[2]);
-      if(role===3){process.title='localharness_external';fs.writeFileSync('harness.pid.tmp',String(process.pid));fs.renameSync('harness.pid.tmp','harness.pid');}
+      fs.writeFileSync('role-'+role+'.pid.tmp',String(process.pid));fs.renameSync('role-'+role+'.pid.tmp','role-'+role+'.pid');
+      if(role===3)process.title='localharness_external';
       if(role<3){const next=child.spawn(role===2?${JSON.stringify(leaf)}:process.execPath,[__filename,String(role+1)],{detached:role<2||process.platform==='win32',stdio:'ignore'});
         if(role<2)next.once('exit',code=>process.exit(code??1));next.unref();}
       if(role===0)process.stdin.resume().once('end',()=>fs.writeFileSync('eof',''));
@@ -273,11 +289,11 @@ describe("Pi RPC process-tree shutdown", () => {
     const rpc = new PiRpcClient({ child: proc, stdin: proc.stdin, stdout: proc.stdout });
     const release = path.join(cwd, "release"),
       finished = path.join(cwd, "finished");
-    let harness: number | undefined;
+    let pids: number[] = [];
     let isolated: Promise<void> | undefined;
     try {
-      const readPid = () => Number(fs.readFileSync(path.join(cwd, "harness.pid"), "utf8"));
-      harness = await vi.waitFor(readPid, { timeout: 5000 });
+      pids = await vi.waitFor(() => readTreePids(cwd), { timeout: 5000 });
+      const harness = pids[3];
       const polled = deferred();
       const { setTimeout: realDelay } =
         await vi.importActual<typeof import("node:timers/promises")>("node:timers/promises");
@@ -297,12 +313,88 @@ describe("Pi RPC process-tree shutdown", () => {
       expect(fs.existsSync(finished)).toBe(false);
       fs.writeFileSync(release, "");
       await isolated;
+      for (const pid of pids) expectExited(pid);
     } finally {
       vi.mocked(processPollDelay).mockReset();
       fs.writeFileSync(release, "");
       await isolated?.catch(() => {});
       await rpc.shutdown();
-      if (harness) await vi.waitFor(() => expectExited(harness!), { timeout: 3000 });
+      for (const pid of pids) await vi.waitFor(() => expectExited(pid), { timeout: 3000 });
+    }
+  }, 20000);
+
+  it("disposes PiSession with an attached ACP child tree and leaves zero residual PIDs", async () => {
+    const cwd = testDirectory("pi-acp-dispose-"),
+      file = path.join(cwd, "fake-pi-acp.cjs");
+    const leaf = createAcpHarnessLeaf(cwd);
+    // Role 0 answers Pi startup RPC while keeping a 3-level attached ACP subtree alive,
+    // ignoring stdin EOF and SIGTERM so PiSession.dispose() must reap the full tree.
+    fs.writeFileSync(
+      file,
+      `const fs=require('node:fs'),child=require('node:child_process'),rl=require('node:readline'),role=Number(process.argv[2]);
+      fs.writeFileSync('role-'+role+'.pid.tmp',String(process.pid));fs.renameSync('role-'+role+'.pid.tmp','role-'+role+'.pid');
+      if(role===3)process.title='localharness_external';
+      process.on('SIGTERM',()=>{});
+      if(role<3){const next=child.spawn(role===2?${JSON.stringify(leaf)}:process.execPath,[__filename,String(role+1)],{stdio:'ignore'});next.unref();}
+      if(role===0){
+        const replies=JSON.parse(fs.readFileSync('startup.json','utf8'));
+        rl.createInterface({input:process.stdin}).on('line',line=>{
+          if(!line.trim())return;
+          const m=JSON.parse(line);
+          if(replies[m.type])process.stdout.write(JSON.stringify({...replies[m.type],id:m.id})+'\\n');
+        });
+      }
+      setInterval(()=>{if(!fs.existsSync(__dirname))process.exit(1);},100);
+      setTimeout(()=>process.exit(1),20000);`,
+    );
+    let peer: ReturnType<typeof piPanelConnection> | undefined;
+    const session = new PiSession(
+      { backend: "pi", cwd, dataDir: cwd, piAgentDir: cwd, piBridgeExtensionPath: "fixture" },
+      {
+        readyTimeoutMs: 5_000,
+        rpcFactory: (opts) => {
+          const { sessionId, startup } = openPiSession(
+            opts,
+            cwd,
+            { provider: "antigravity-acp", id: "offline" },
+            [{ provider: "antigravity-acp", id: "offline", contextWindow: 100_000 }],
+            [{ name: "antigravity-acp", source: "extension" }],
+            ["low", "high"],
+          );
+          fs.writeFileSync(
+            path.join(cwd, "startup.json"),
+            JSON.stringify(Object.fromEntries(startup)),
+          );
+          peer = piPanelConnection(opts);
+          peer.read((frame) => {
+            if (frame.kind === "toolset")
+              peer?.send({ kind: "ready", report: piReadyReport(sessionId) });
+          });
+          const proc = spawn(process.execPath, [file, "0"], {
+            cwd,
+            detached: process.platform !== "win32",
+            stdio: ["pipe", "pipe", "ignore"],
+          });
+          return new PiRpcClient({ child: proc, stdin: proc.stdin, stdout: proc.stdout });
+        },
+      },
+    );
+    let pids: number[] = [];
+    try {
+      await session.ensureStarted();
+      pids = await vi.waitFor(() => readTreePids(cwd), { timeout: 5000 });
+      await session.dispose();
+      for (const pid of pids) await vi.waitFor(() => expectExited(pid), { timeout: 3000 });
+    } finally {
+      peer?.close();
+      await session.dispose().catch(() => {});
+      for (const pid of pids) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      }
     }
   }, 20000);
   it("shuts down the spawned process tree, releasing the port held by its child", async () => {

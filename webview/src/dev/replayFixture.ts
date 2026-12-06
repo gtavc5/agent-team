@@ -62,53 +62,25 @@ export function splitEvents(events: StreamEvent[]) {
 
 Horizontal rule above. 中文渲染测试：多智能体编排面板。`;
 
-function textDeltas(messageId: string, text: string, chunk = 24): Frame[] {
-  const frames: Frame[] = [];
-  for (let i = 0; i < text.length; i += chunk) {
-    frames.push(ev(messageId, { kind: "text_delta", content: text.slice(i, i + chunk) }));
-  }
-  return frames;
-}
-
-function ev(messageId: string, event: Record<string, unknown>): Frame {
-  return { type: "stream_event", workspaceId: DEMO_WS_ID, messageId, event };
-}
-
-function subagentInner(
-  messageId: string,
-  parentTaskId: string,
-  innerEvent: Record<string, unknown>,
-): Frame {
-  return ev(messageId, {
-    kind: "subagent_progress",
-    content: "",
-    subagent: { taskId: parentTaskId, description: "", _innerEvent: innerEvent },
-  });
-}
-
-function newMessage(message: Record<string, unknown>): Frame {
-  return { type: "new_message", workspaceId: DEMO_WS_ID, message };
-}
-
-function userMessage(
+const ev = (messageId: string, event: Record<string, unknown>): Frame => ({
+  type: "stream_event",
+  workspaceId: DEMO_WS_ID,
+  messageId,
+  event,
+});
+const newMessage = (message: Record<string, unknown>): Frame => ({
+  type: "new_message",
+  workspaceId: DEMO_WS_ID,
+  message,
+});
+const userMessage = (
   id: string,
   content: string,
   timestamp: number,
   extra?: Record<string, unknown>,
-): Frame {
-  return newMessage({
-    id,
-    kind: "user",
-    agentId: null,
-    content,
-    timestamp,
-    status: "done",
-    ...extra,
-  });
-}
-
-function agentMessage(id: string, timestamp: number, extra?: Record<string, unknown>): Frame {
-  return newMessage({
+) => newMessage({ id, kind: "user", agentId: null, content, timestamp, status: "done", ...extra });
+const agentMessage = (id: string, timestamp: number, extra?: Record<string, unknown>) =>
+  newMessage({
     id,
     kind: "agent",
     agentId: AGENT.id,
@@ -118,44 +90,47 @@ function agentMessage(id: string, timestamp: number, extra?: Record<string, unkn
     events: [],
     ...extra,
   });
-}
-
-function messageDone(
+const messageDone = (
   messageId: string,
   content: string,
   status = "done",
   extra?: Record<string, unknown>,
-): Frame {
-  return { type: "message_done", workspaceId: DEMO_WS_ID, messageId, status, content, ...extra };
-}
-
-function activity(message: string | null): Frame {
-  return { type: "agent_activity", workspaceId: DEMO_WS_ID, agentId: AGENT.id, activity: message };
-}
-
-function runStart(taskId: string, description: string, agentType: string, prompt?: string) {
-  return {
-    taskId,
-    description,
-    agentType,
-    ...(prompt !== undefined && { prompt }),
-    status: "running",
-    events: [],
-  };
-}
-
-function runDone(
+): Frame => ({
+  type: "message_done",
+  workspaceId: DEMO_WS_ID,
+  messageId,
+  status,
+  content,
+  ...extra,
+});
+const activity = (message: string | null): Frame => ({
+  type: "agent_activity",
+  workspaceId: DEMO_WS_ID,
+  agentId: AGENT.id,
+  activity: message,
+});
+const textDeltas = (messageId: string, text: string, chunk = 24): Frame[] =>
+  Array.from({ length: Math.ceil(text.length / chunk) }, (_, i) =>
+    ev(messageId, { kind: "text_delta", content: text.slice(i * chunk, (i + 1) * chunk) }),
+  );
+const runStart = (taskId: string, description: string, agentType: string, prompt?: string) => ({
+  taskId,
+  description,
+  agentType,
+  ...(prompt !== undefined && { prompt }),
+  status: "running",
+  events: [],
+});
+const runDone = (
   taskId: string,
   status: SubAgentInfo["status"],
   summary: string,
   usage?: SubAgentInfo["usage"],
-) {
-  return {
-    kind: "subagent_done",
-    content: "",
-    subagent: { taskId, description: "", status, summary, ...(usage && { usage }) },
-  };
-}
+) => ({
+  kind: "subagent_done",
+  content: "",
+  subagent: { taskId, description: "", status, summary, ...(usage && { usage }) },
+});
 
 export function buildFrames(): Frame[] {
   const frames: Frame[] = [];
@@ -219,7 +194,13 @@ export function buildFrames(): Frame[] {
   const emit = (kind: string, content: string, fields?: Record<string, unknown>) =>
     ev(M1, event(kind, content, fields));
   const inner = (taskId: string, ...events: Record<string, unknown>[]) =>
-    events.map((item) => subagentInner(M1, taskId, item));
+    events.map((_innerEvent) =>
+      ev(M1, {
+        kind: "subagent_progress",
+        content: "",
+        subagent: { taskId, description: "", _innerEvent },
+      }),
+    );
   const progress = (
     taskId: string,
     description: string,
@@ -651,19 +632,16 @@ export async function startDemoReplay(
     const { delayAfterMs: _delay, ...wire } = frame;
     const frameStart = performance.now();
     dispatch(projectDemoTrace(wire));
-    if (pacing.mode === "raf") {
+    const delay =
+      pacing.mode === "raf" || pacing.speed === 0
+        ? 0
+        : Math.round(frameDelay(frame) / pacing.speed);
+    if (delay > 0) {
+      commitSamplesMs.push(performance.now() - frameStart);
+      await new Promise((r) => setTimeout(r, delay));
+    } else {
       await nextFrameCommit();
       commitSamplesMs.push(performance.now() - frameStart);
-    } else {
-      const baseDelay = frameDelay(frame);
-      const delay = pacing.speed === 0 ? 0 : Math.round(baseDelay / pacing.speed);
-      if (delay > 0) {
-        commitSamplesMs.push(performance.now() - frameStart);
-        await new Promise((r) => setTimeout(r, delay));
-      } else {
-        await nextFrameCommit();
-        commitSamplesMs.push(performance.now() - frameStart);
-      }
     }
     if (runId !== activeReplayRun) return;
     publish(false);

@@ -29,7 +29,7 @@ import { HEARTBEAT_MS, PROBE_TIMEOUT_MS, WsTransport } from "./wsTransport";
 export { HEARTBEAT_MS, HIDDEN_FLUSH_MS, PROBE_TIMEOUT_MS, steerKey };
 export type { ClientState, Message, StreamEvent };
 
-export type ServerClientMode = "live" | "mock" | "replay";
+export type ServerClientMode = "live" | "replay";
 
 export interface ServerClientOptions {
   mode?: ServerClientMode;
@@ -38,7 +38,6 @@ export interface ServerClientOptions {
 function detectMode(): ServerClientMode {
   if (!import.meta.env.DEV || typeof window === "undefined") return "live";
   const params = new URLSearchParams(window.location.search);
-  if (params.has("mock")) return "mock";
   if (params.has("replay")) return "replay";
   return "live";
 }
@@ -90,37 +89,7 @@ export class ServerClient {
   start = (): void => {
     if (!this.stopped) return;
     this.stopped = false;
-    // Load dev-only modes dynamically under import.meta.env.DEV so Vite drops
-    // mockData (which calls Date.now() at module load) and dev replay from production builds.
-    if (import.meta.env.DEV && this.mode === "mock") {
-      void import("../dev/mockData").then(
-        ({
-          MOCK_MODELS,
-          MOCK_PRESETS,
-          MOCK_PROJECTS,
-          MOCK_PROJECT_WORKSPACES,
-          MOCK_SYSTEM_STATUS,
-          MOCK_WORKSPACES,
-        }) => {
-          if (this.stopped) return;
-          this.store.loadMockData({
-            workspaces: [...MOCK_WORKSPACES, ...MOCK_PROJECT_WORKSPACES],
-            projects: MOCK_PROJECTS,
-            presets: MOCK_PRESETS,
-            models: MOCK_MODELS,
-            codexAuth: {
-              cliAvailable: true,
-              authenticated: true,
-              status: "authenticated",
-              accountType: "chatgpt",
-              checkedAt: Date.now(),
-            },
-            systemStatus: MOCK_SYSTEM_STATUS,
-          });
-        },
-      );
-      return;
-    }
+    // Load dev replay dynamically under import.meta.env.DEV so Vite drops it from production builds.
     if (import.meta.env.DEV && this.mode === "replay") {
       this.store.setConnected(true);
       void import("../dev/replay").then(({ startReplay }) => {

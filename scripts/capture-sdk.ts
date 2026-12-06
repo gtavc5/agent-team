@@ -13,7 +13,8 @@ import { capturePi } from "./capture-pi.ts";
 import { writeJsonl } from "./capture-io.ts";
 import http from "node:http";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { setTimeout as sleep } from "node:timers/promises";
+import { REPO_ROOT as ROOT } from "./script-paths.mjs";
 import {
   type Entry,
   type Fixture,
@@ -30,14 +31,11 @@ import {
 } from "../service/src/session/codex-rpc.ts";
 import { codexBinary } from "../service/src/config/codex-binary.ts";
 
-const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const SNAP = path.join(ROOT, "service", "tests", "snap");
 const PAUSE_MS = 30_000;
 const MAX_PER_RUN = 4;
 // A request can hang ~2 min before the CLI times it out and retries.
 const STEP_DEADLINE_MS = 300_000;
-
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 class Tape {
   entries: Entry[] = [];

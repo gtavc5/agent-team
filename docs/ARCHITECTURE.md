@@ -40,20 +40,20 @@ Peers in a layer are independent. Session owns the host handle, panel tool and l
 | `webview/src/workspace/` | Agent identities, model/effort selection, git bar, workspace and extension dialogs.                                                                            |
 | `webview/src/usage/`     | Usage dashboard, overview charts and records.                                                                                                                  |
 | `webview/src/shell/`     | Top-level pane hosts (`SidebarPane`, `WorkspaceView`, `WorkspaceModalsHost`) subscribing to fine-grained slices of `ServerClient`.                             |
-| `webview/src/dev/`       | Debug snapshots, mock data and local replay tools.                                                                                                             |
+| `webview/src/dev/`       | Debug snapshots and local replay tools.                                                                                                                        |
 | `webview/src/fonts/`     | Bundled Sarasa Mono SC font subsets and styles.                                                                                                                |
 
 The eager CSS entry point, `webview/src/styles.css`, imports shared controls and
 subsystem styles in cascade order. The Board and Usage keep view-specific CSS
 in their lazy chunks and share eager rules with their loading surfaces.
 
-| Cross-package or tooling source | Owns                                                                                                                                                                                                         |
-| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `shared/`                       | Flat TypeScript contracts and host-message stream folding, shared across service and webview. No server startup or DOM.                                                                                      |
-| `scripts/` — host               | Prerequisite setup, runtime pinning, service registration, startup and staged deployment.                                                                                                                    |
-| `scripts/` — verification       | `scripts/run-tests.mjs` and `scripts/test-reporter.mjs` route tiers and rerun hints; browser harness, demo/corpus seeds, export and benchmarks support offline journeys.                                     |
-| `scripts/` — protocol evidence  | `scripts/capture-sdk.ts` and Pi capture/scenario helpers record real protocol; `scripts/summarize-capture.ts` inspects it. `scripts/smoke-codex.ts` and `scripts/e2e-pi-acp.ts` exercise installed backends. |
-| `scripts/` — assets             | `scripts/sarasa-font.ts` and `scripts/vscode-icons.ts` import fonts and icons.                                                                                                                               |
+| Cross-package or tooling source | Owns                                                                                                                                                                           |
+| ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `shared/`                       | Flat TypeScript contracts and host-message stream folding, shared across service and webview. No server startup or DOM.                                                        |
+| `scripts/` — host               | Prerequisite setup, runtime pinning, service registration, startup and staged deployment.                                                                                      |
+| `scripts/` — verification       | `scripts/run-tests.mjs` and `scripts/test-reporter.mjs` route tiers and rerun hints; browser harness, demo/corpus seeds, export and benchmarks support offline journeys.       |
+| `scripts/` — protocol evidence  | `scripts/capture-sdk.ts` and Pi capture/scenario helpers record real protocol; `scripts/summarize-capture.ts` inspects it. `scripts/smoke-codex.ts` exercises installed Codex. |
+| `scripts/` — assets             | `scripts/sarasa-font.ts` and `scripts/vscode-icons.ts` import fonts and icons.                                                                                                 |
 
 Run TypeScript tools with Node when their imports use explicit extensions and their types can be stripped. The benchmark, Demo seeder, capture and backend smoke tools still use `tsx`: they import service modules with extensionless paths or TypeScript parameter properties.
 

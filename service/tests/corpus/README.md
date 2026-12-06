@@ -22,7 +22,7 @@ The test assigns sandbox destinations to the leading switch burst and seeds gene
 
 ## Heavy transcript profile
 
-Run `npm run bench:heavy -- --dry-run` to seed and validate the synthetic corpus without a build, server, or browser. Run `npm run --silent bench:heavy` with Playwright Chromium for the full benchmark. It uses a scratch build and home, disables native provider startup, and blocks external browser requests. It does not read real session activity.
+Run `npm run bench:heavy -- --dry-run` to seed and validate the synthetic corpus without a build, server, or browser. Run `npm run --silent bench:heavy` with Playwright Chromium for the full benchmark. To profile one real workspace's full history read-only through the allowlist anonymizer into an isolated temporary instance (without requiring telemetry or committing fixtures), pass `--workspace <id> [--base-dir <yaat-dir>]` (optionally with `--dry-run`). It uses a scratch build and home, disables native provider startup, and blocks external browser requests. The default synthetic run does not read real session activity.
 
 The JSON report records cold-open time, three light-to-heavy switch times, and Chromium heap and DOM samples. Times include Playwright navigation or click through the animation frame after the latest row mounts. The fixture uses aggregate cache counts, message sizes, event counts, and Markdown frequencies: 93 synthetic sessions, including two leads paged to 150 loaded rows each. Samples report loaded rows, mounted rows, and inactive payload bytes separately. JavaScript heap size is not total tab memory. Compare runs on the same host and Chromium build. Keep this manual benchmark outside the test tiers; those tiers cover reconnect, reading continuity, and diagram interactions.
 

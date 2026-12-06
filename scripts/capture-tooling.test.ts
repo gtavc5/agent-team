@@ -62,7 +62,7 @@ void test("widget excerpt omits unrelated turns before a separate native wake", 
     frame?: { type?: string; message?: { customType?: string; details?: { runs: unknown[] } } };
   };
   const { widgetClip } = (await import(
-    new URL("./pi-scenario-widgets.mjs", import.meta.url).href
+    new URL("./capture-pi-scenario.mjs", import.meta.url).href
   )) as {
     widgetClip: (rows: Row[], runId: string) => Row[];
   };
