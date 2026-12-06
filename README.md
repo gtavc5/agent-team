@@ -6,9 +6,11 @@ lead starts **workers** in the repository or a git worktree, and every one of
 them is a conversation you can open and join — from a browser, or from a phone
 where the panel installs as a home-screen app.
 
-The panel runs Pi and Codex (through `codex app-server`). Claude, Cursor and
-agy sessions from older versions remain readable as history but cannot be sent
-new work. The panel provides the orchestration and UI, not a model of its own.
+The panel runs Pi (including optional Antigravity ACP through
+`pi-antigravity-acp-provider`) and Codex (through `codex app-server`). Sessions
+from older direct Claude, Cursor, and pre-Pi `agy` backends remain readable as
+history but cannot be sent new work. The panel provides the orchestration and
+UI, not a model of its own.
 
 ## Quick Deploy & Quick Update
 
