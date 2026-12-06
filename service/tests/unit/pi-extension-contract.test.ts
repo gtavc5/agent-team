@@ -25,7 +25,7 @@ import {
   projectAcpReminders,
 } from "../../src/session/acp/checkpoint-reminder";
 import { testDirectory } from "./helpers/temp-directory";
-import { acpProfileLayout } from "../../src/storage/layout";
+import { acpProfileLayout, yaatLayout } from "../../src/storage/layout";
 import {
   dispatchAttempt,
   hasPersistedPiReport,
@@ -40,6 +40,7 @@ import {
 } from "../../src/project/tools";
 import { type PanelToolset } from "../../src/session/panel-tools";
 import type { Project } from "../../src/project/store";
+import { setupProjects } from "./projectHarness";
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -49,6 +50,7 @@ async function fixture(
   agentDir?: string,
   model?: object,
   restored: string[] = [],
+  savedSession?: SessionManager,
 ) {
   const frames: ToHost[] = [];
   let peer!: PanelSocket;
@@ -92,7 +94,7 @@ async function fixture(
     getProviderAuthStatus: () => ({}),
     refresh,
   };
-  const ctx = { sessionManager, modelRegistry, model };
+  const ctx = { sessionManager: savedSession ?? sessionManager, modelRegistry, model };
   const run = (name: string, e = {}, context: object = ctx) => hooks.get(name)!(e, context);
   hooks.get("session_start")?.({}, ctx);
   onTestFinished(async () => {
@@ -497,6 +499,65 @@ function checkpointFiles(dir: string, session: SessionManager) {
   bind(id);
   return { file, bind };
 }
+
+it("applies private project instructions to native Pi and the resumed ACP checkpoint request", async () => {
+  const { base, manager, create } = setupProjects();
+  const { project, lead } = create("project");
+  const file = join(yaatLayout(base).projectDir(project.id), "AGENTS.md");
+  const directive = "Private project directive";
+  writeFileSync(file, directive);
+  const set = manager.toolsFor(lead);
+
+  const native = await fixture();
+  native.send(panelToolset(1, set));
+  const nativeOptions = { selectedTools: ["read"], sections: {} as Record<string, string> };
+  await vi.waitFor(async () => {
+    await native.run("before_agent_start", { systemPromptOptions: nativeOptions });
+    expect(nativeOptions.sections.agent_team_panel).toContain(directive);
+  });
+
+  const home = testDirectory("yaat-acp-project-");
+  const initial = SessionManager.create(lead.cwd, home);
+  const user = (text: string): UserMessage => ({
+    role: "user",
+    content: [{ type: "text", text }],
+    timestamp: 1,
+  });
+  initial.appendMessage(user("previous request"));
+  const { file: checkpoint } = checkpointFiles(home, initial);
+  writeFileSync(checkpoint, '{"type":"CHECKPOINT"}\n');
+  const session = SessionManager.open(initial.getSessionFile()!);
+  const h = await fixture(undefined, home, { provider: "antigravity-acp" }, [], session);
+  h.send(panelToolset(1, set));
+  const options = { selectedTools: ["read"], sections: {} as Record<string, string> };
+  const prompt = "continuing request";
+  const before = (value: string) =>
+    h.run("before_agent_start", {
+      messageType: "user",
+      prompt: value,
+      systemPromptOptions: options,
+    });
+  await vi.waitFor(async () => {
+    await before(prompt);
+    expect(options.sections.agent_team_panel).toContain(directive);
+  });
+  const { message } = h.run("message_end", { message: user(prompt) }) as { message: UserMessage };
+  session.appendMessage(message);
+  const sections = Object.fromEntries(
+    Object.entries(options.sections).map(([k, v]) => [k, `<${k}>\n${v}\n</${k}>`]),
+  );
+  const context = [
+    { role: "system" as const, timestamp: 0, content: "", sections },
+    ...structuredClone(session.buildSessionContext().messages),
+  ];
+  h.run("context_with_system", { messages: context });
+  expect(convertToLlm(context).at(-1)?.content).toMatchObject([
+    { type: "text", text: expect.stringContaining(directive) as unknown },
+    { type: "text", text: prompt },
+  ]);
+  await before("later request");
+  expect(h.run("message_end", { message: user("later request") })).toBeUndefined();
+});
 
 it("counts only complete native checkpoint records across reads", () => {
   const dir = testDirectory("acp-cursor-");

@@ -371,6 +371,7 @@ export class CodexSession extends HostSessionBase {
   private threadParams(): Record<string, unknown> {
     const model = this.config.model;
     const window = model ? codexContextWindow(model) : null;
+    const instructions = this.panelTools?.instructions;
     return {
       cwd: this.config.cwd,
       ...(model && { model: codexModelId(model) }),
@@ -383,10 +384,10 @@ export class CodexSession extends HostSessionBase {
         "features.apps": false,
         "features.sleep_tool": false,
       },
-      ...(this.panelTools?.instructions && {
-        developerInstructions: this.panelTools.tools.some((t) => t.name === questionTool.name)
-          ? this.panelTools.instructions + "\n\n" + questionGuidance
-          : this.panelTools.instructions,
+      ...(instructions && {
+        developerInstructions: this.panelTools?.tools.some((t) => t.name === questionTool.name)
+          ? instructions + "\n\n" + questionGuidance
+          : instructions,
       }),
     };
   }

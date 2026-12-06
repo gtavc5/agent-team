@@ -18,6 +18,7 @@ export function acpProfileLayout(piAgentDir: string) {
 
 export const PRIVATE_FILE_MODE = 0o600;
 export const PRIVATE_DIR_MODE = 0o700;
+export const PROJECT_INSTRUCTIONS_FILE = "AGENTS.md";
 
 export function resolveInstanceDir(explicit?: string, cwd = process.cwd()): string {
   return path.resolve(cwd, explicit || ".yaat");
@@ -193,6 +194,10 @@ export function ensurePrivateDir(dir: string, root = dir): void {
   privateParents(dir, root, true);
 }
 
+export function privateDirectoryExists(dir: string, root: string): boolean {
+  return privateParents(dir, root);
+}
+
 export function restrictPrivateFile(file: string, root = path.dirname(file)): void {
   if (privateParents(path.dirname(file), root)) restrictRegularFile(file);
 }
@@ -206,12 +211,13 @@ function restrictRegularFile(file: string): void {
 
 // Only descend into YAAT-owned data. Never follow links or walk generic logs, host
 // profiles or Pi packages: they can contain unrelated files and executable tools.
-function hardenTree(file: string): void {
+function hardenTree(file: string, skip?: (file: string) => boolean): void {
+  if (skip?.(file)) return;
   const stat = statOf(file);
   if (stat?.isFile()) return setMode(file, stat, PRIVATE_FILE_MODE);
   if (!stat?.isDirectory()) return;
   setMode(file, stat, PRIVATE_DIR_MODE);
-  for (const name of fs.readdirSync(file)) hardenTree(path.join(file, name));
+  for (const name of fs.readdirSync(file)) hardenTree(path.join(file, name), skip);
 }
 
 export function restrictPiHome(dir: string): void {
@@ -253,8 +259,15 @@ export function initializePrivateStorage(layout: YaatLayout): void {
     path.join(logsDir, "server.err.log"),
   ])
     restrictPrivateFile(file, root);
-  for (const dir of [
+  // The optional, operator-owned instruction file is read-only to YAAT. Its
+  // loader reports invalid entries without making instance startup depend on them.
+  hardenTree(
     projectsDir,
+    (file) =>
+      path.basename(file) === PROJECT_INSTRUCTIONS_FILE &&
+      path.dirname(path.dirname(file)) === projectsDir,
+  );
+  for (const dir of [
     layout.workspaceCacheDir,
     layout.pushDir,
     layout.uploadsDir,

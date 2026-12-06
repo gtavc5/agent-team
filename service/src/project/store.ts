@@ -1,7 +1,14 @@
 import * as fs from "fs";
 import * as path from "path";
-import { yaatLayout, type YaatLayout, ensurePrivateDir } from "../storage/layout";
+import {
+  yaatLayout,
+  type YaatLayout,
+  ensurePrivateDir,
+  privateDirectoryExists,
+  PROJECT_INSTRUCTIONS_FILE,
+} from "../storage/layout";
 import { writeAtomicJson } from "../storage/atomic-write";
+import { readBounded } from "../storage/regular";
 
 // A project: one repository (with any worktrees, on any disk) that a lead
 // agent looks after. Its external memory lives here, in the server's data
@@ -9,9 +16,12 @@ import { writeAtomicJson } from "../storage/atomic-write";
 // and free-form notes the lead (or its subagents) keep as markdown files.
 //
 //   projects/<id>/project.json
+//   projects/<id>/AGENTS.md (optional private project instructions)
 //   projects/<id>/objectives/<area>/<name>.toml
 //   projects/<id>/issues/<module>.toml
 //   projects/<id>/notes/*.md
+
+const instructionByteLimit = 4096;
 
 export interface Project {
   schemaVersion: 2;
@@ -103,6 +113,33 @@ export class ProjectStore {
 
   projectDir(id: string): string {
     return this.layout.projectDir(id);
+  }
+
+  localInstructions(id: string): { file: string; text: string } | undefined {
+    const dir = this.projectDir(id);
+    const file = path.join(dir, PROJECT_INSTRUCTIONS_FILE);
+    const skip = (reason: string) => {
+      const text = `Skipped ${file}: ${reason}`;
+      console.warn(`[projects] ${text}`);
+      return { file, text };
+    };
+    const oversized = `it exceeds the ${instructionByteLimit}-byte limit. Shorten the file and reopen the session.`;
+    try {
+      if (!privateDirectoryExists(dir, this.layout.root)) return;
+      const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (!stat) return;
+      if (!stat.isFile()) return skip("expected a readable, regular UTF-8 file.");
+      const { bytes } = readBounded(file, instructionByteLimit, oversized);
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      if (text.trim()) return { file, text };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      return skip(
+        error instanceof Error && error.message === oversized
+          ? oversized
+          : "expected a readable, regular UTF-8 file.",
+      );
+    }
   }
 
   create(name: string, root: string | null): Project {

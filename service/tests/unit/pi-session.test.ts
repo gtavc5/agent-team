@@ -18,6 +18,8 @@ import { piFrame, piReply } from "../snap/pi-wire";
 import { piHarness, privateAcpRoute, type PiHarnessOverrides } from "./helpers/pi-session-harness";
 import { writeSession } from "./helpers/pi-wire-harness";
 import { workspaceCallbacks } from "./helpers/workspace-fixture";
+import { setupProjects } from "./projectHarness";
+import { yaatLayout } from "../../src/storage/layout";
 
 import {
   piSessionTestFiles,
@@ -95,6 +97,27 @@ function readRecordedPrompt(event: EmitFrame) {
   event(piFrame("agent_start"));
   event(piFrame("message_end", { role: "user" }));
 }
+
+it(
+  "sends current project-local instructions through the Pi bridge on start and reload",
+  { tags: ["fast"] },
+  async () => {
+    const projectHarness = setupProjects();
+    const { project, lead } = projectHarness.create("project");
+    const h = harness({ config: { cwd: projectHarness.root }, retire: {} });
+    h.session.setPanelTools(projectHarness.manager.toolsFor(lead));
+    const file = path.join(yaatLayout(projectHarness.base).projectDir(project.id), "AGENTS.md");
+    fs.writeFileSync(file, "First project directive");
+    await h.session.ensureStarted();
+    expect(h.toolsets.at(-1)?.instructions).toContain("First project directive");
+
+    await h.session.retireIdleProcess(new AbortController().signal);
+    fs.writeFileSync(file, "Updated project directive");
+    await h.session.ensureStarted();
+    expect(h.toolsets.at(-1)?.instructions).toContain("Updated project directive");
+    expect(h.toolsets.at(-1)?.instructions).not.toContain("First project directive");
+  },
+);
 migrationTest("resumes the exact migrated Pi leaf without sending a new prompt", async () => {
   const h = harness({
     state(cfg) {

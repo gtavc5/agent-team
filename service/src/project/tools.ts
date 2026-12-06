@@ -295,6 +295,28 @@ export function standaloneToolset(language?: string): PanelToolset {
   return { instructions: panelInstructions(language).join("\n\n"), tools: [questionTool] };
 }
 
+export function withProjectLocalInstructions(
+  set: PanelToolset,
+  read: () => { file: string; text: string } | undefined,
+): PanelToolset {
+  return {
+    tools: set.tools,
+    // Backends can reopen within the same workspace without rebuilding its tool declarations.
+    get instructions() {
+      const local = read();
+      if (!local) return set.instructions;
+      return [
+        set.instructions,
+        "<project_local_instructions>",
+        `Project-local instructions from ${local.file} (private YAAT instance storage, outside Git).`,
+        "",
+        local.text,
+        "</project_local_instructions>",
+      ].join("\n");
+    },
+  };
+}
+
 function uniquePresetNames(names: string[]): string[] {
   const counts = new Map<string, number>();
   for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);

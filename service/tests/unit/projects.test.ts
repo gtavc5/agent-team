@@ -3,13 +3,16 @@ import { deferred } from "./helpers/async";
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import * as fs from "fs";
 import * as path from "path";
+import { execFileSync } from "node:child_process";
 import { standaloneToolset } from "../../src/project/tools";
+import { initializePrivateStorage, yaatLayout } from "../../src/storage/layout";
 import { SETTLE_MS, START_SPACING_MS, awaitsUser } from "../../src/project/manager";
 import { MCP_TEXT_LIMIT } from "../../src/session/types";
 import { Workspace } from "../../src/workspace/workspace";
 import { historyOf, saveIndex, saveWorkspace, loadAll } from "../../src/workspace/state";
 import { FakeHost, FakeSession } from "./fakes";
 import { createWorkspace } from "./helpers/workspace-fixture";
+import { checkoutGitEnv } from "./helpers/checkout-git";
 import { setupProjects as setup, tick, useRecoveryClock, withTask } from "./projectHarness";
 import {
   setupTaskWorkerProject,
@@ -147,6 +150,121 @@ describe("project status", () => {
 });
 
 describe("project role toolsets", () => {
+  it("shares private instructions across a project checkout and linked worktree by role", () => {
+    const h = setup();
+    const git = (...args: string[]) =>
+      execFileSync("git", args, { cwd: h.root, env: checkoutGitEnv(h.base), stdio: "pipe" });
+    const repoInstructions = "Repository instructions\n";
+    fs.writeFileSync(path.join(h.root, "AGENTS.md"), repoInstructions);
+    git("init", "-q");
+    git("add", "AGENTS.md");
+    git("-c", "user.name=YAAT", "-c", "user.email=test@example.test", "commit", "-qm", "init");
+    const worktree = path.join(h.base, "linked");
+    git("worktree", "add", "--detach", worktree);
+    const { project, lead } = h.create("project");
+    const other = h.create("other").lead;
+    const file = path.join(yaatLayout(h.base).projectDir(project.id), "AGENTS.md");
+    fs.writeFileSync(file, "Private project instructions");
+    const workerLink = { projectId: project.id, role: "worker" as const };
+    const worker = h.host.createWorkspace("worker", worktree, workerLink);
+    const own = new Workspace("own", "own", "repo", "local", worktree, h.registry);
+    h.manager.restored(own);
+    expect(own.projectLink).toEqual({ ...workerLink, unreported: true });
+    for (const workspace of [lead, worker, own]) {
+      expect(h.manager.toolsFor(workspace).instructions).toContain(
+        `<project_local_instructions>\nProject-local instructions from ${file}`,
+      );
+      expect(h.manager.toolsFor(workspace).instructions).toContain(
+        "Private project instructions\n</project_local_instructions>",
+      );
+    }
+    const isolated = h.host.createWorkspace("isolated", worktree, {
+      ...workerLink,
+      isolated: true,
+    });
+    const isolatedOwn = h.host.createWorkspace("isolated own", worktree, {
+      ...workerLink,
+      isolated: true,
+      unreported: true,
+    });
+    const standalone = new Workspace(
+      "standalone",
+      "standalone",
+      "repo",
+      "local",
+      h.root,
+      h.registry,
+    );
+    for (const workspace of [other, isolated, isolatedOwn, standalone])
+      expect(h.manager.toolsFor(workspace).instructions).not.toContain(
+        "<project_local_instructions>",
+      );
+    for (const checkout of [h.root, worktree])
+      expect(fs.readFileSync(path.join(checkout, "AGENTS.md"), "utf8")).toBe(repoInstructions);
+  });
+
+  it("enforces the raw UTF-8 byte limit and reports unreadable instructions safely", () => {
+    const h = setup();
+    const { lead, project } = h.create("project");
+    const set = h.manager.toolsFor(lead);
+    const file = path.join(yaatLayout(h.base).projectDir(project.id), "AGENTS.md");
+    const baseline = set.instructions;
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      for (const text of ["", " \t\n\u3000"]) {
+        fs.writeFileSync(file, text);
+        expect(set.instructions).toBe(baseline);
+      }
+      const exact = "规".repeat(1365) + "\n";
+      expect(Buffer.byteLength(exact)).toBe(4096);
+      fs.writeFileSync(file, exact);
+      expect(set.instructions).toContain(exact);
+      expect(warning).not.toHaveBeenCalled();
+      fs.writeFileSync(file, exact + "x");
+      const oversized = set.instructions;
+      expect(oversized).toContain(`Skipped ${file}: it exceeds the 4096-byte limit`);
+      expect(oversized).not.toContain("规");
+      expect(warning).toHaveBeenCalledOnce();
+
+      fs.writeFileSync(file, Buffer.from([0xff]));
+      expect(set.instructions).toContain(
+        `Skipped ${file}: expected a readable, regular UTF-8 file.`,
+      );
+      fs.unlinkSync(file);
+      fs.mkdirSync(file);
+      expect(set.instructions).toContain(
+        `Skipped ${file}: expected a readable, regular UTF-8 file.`,
+      );
+      expect(warning).toHaveBeenCalledTimes(3);
+      fs.rmdirSync(file);
+
+      const external = path.join(h.root, "AGENTS.md");
+      fs.writeFileSync(external, "External content", { mode: 0o644 });
+      fs.linkSync(external, file);
+      expect(() => initializePrivateStorage(yaatLayout(h.base))).not.toThrow();
+      const rejected = set.instructions;
+      expect(rejected).toContain(`Skipped ${file}: expected a readable, regular UTF-8 file.`);
+      expect(rejected).not.toContain("External content");
+      fs.unlinkSync(file);
+
+      if (process.platform !== "win32") {
+        fs.symlinkSync(path.join(h.root, "missing.md"), file);
+        expect(set.instructions).toContain(
+          `Skipped ${file}: expected a readable, regular UTF-8 file.`,
+        );
+        fs.unlinkSync(file);
+        if (process.getuid?.() !== 0) {
+          fs.writeFileSync(file, "Unreadable content", { mode: 0o000 });
+          expect(set.instructions).toContain(
+            `Skipped ${file}: expected a readable, regular UTF-8 file.`,
+          );
+        }
+      }
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
   it("layers guidance for Lead and reporting workers over shared judgment and language", async () => {
     const h = setup();
     h.host.userLanguage = () => "Icelandic";

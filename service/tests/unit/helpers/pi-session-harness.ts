@@ -4,6 +4,7 @@ import type { CcpaOperation } from "../../../src/acp-proxy/limit-evidence";
 import type { CcpaProxy } from "../../../src/acp-proxy/proxy";
 import { PiProviderAdapter } from "../../../src/session/acp/adapter";
 import { PanelBridge } from "../../../src/session/panel-bridge";
+import type { PanelToolsetFrame } from "../../../src/session/panel-dispatch";
 import { PiRpcClient, type PiRpcSpawnOptions } from "../../../src/session/pi-rpc";
 import { PiSession, type PiSessionOptions } from "../../../src/session/pi";
 import type { SessionConfig, SessionState, StreamEvent } from "../../../src/session/types";
@@ -64,6 +65,7 @@ export function piHarness(
   const panel = new PanelBridge();
   cleanup.push(() => panel.close());
   const register = vi.spyOn(panel, "registerSession");
+  const toolsets: PanelToolsetFrame[] = [];
   const clients: {
     rpc: PiRpcClient;
     wire: Frame[];
@@ -89,6 +91,7 @@ export function piHarness(
     const peer = piPanelConnection(opts);
     peer.read((frame) => {
       if (frame.kind === "toolset") {
+        toolsets.push(frame);
         const report = piReadyReport(sessionId);
         report.requiredExtensionsRegistered = override.requiredExtensionsRegistered ?? true;
         peer.send({ kind: "ready", report });
@@ -171,5 +174,5 @@ export function piHarness(
   const done = vi.fn<(event: StreamEvent) => void>();
   session.on("done", done);
   const emit = (frame: object) => clients[0].event(frame);
-  return { dir, state, session, register, factory, clients, emit, done };
+  return { dir, state, session, register, factory, clients, emit, done, toolsets };
 }

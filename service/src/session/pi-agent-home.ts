@@ -97,20 +97,22 @@ function syncLink(src: string, dir: string, name: string) {
   const source = path.resolve(src, name),
     destination = path.join(dir, name);
   const stat = fs.lstatSync(destination, { throwIfNoEntry: false });
-  const agents = name === "agents";
-  const available = agents
-    ? fs.statSync(source, { throwIfNoEntry: false })?.isDirectory()
-    : fs.existsSync(source);
+  const directory = name === "agents" || name === "skills";
+  const sourceStat = fs.statSync(source, { throwIfNoEntry: false });
+  const available = directory ? sourceStat?.isDirectory() : sourceStat?.isFile();
   if (!available) {
-    if ((agents || name === "models.json") && stat?.isSymbolicLink()) fs.unlinkSync(destination);
+    if (stat?.isSymbolicLink()) fs.unlinkSync(destination);
     return;
   }
   if (stat?.isSymbolicLink() && fs.readlinkSync(destination) === source) return;
-  if (stat && !stat.isSymbolicLink() && agents) {
-    const backup = fs.mkdtempSync(path.join(path.dirname(destination), "agents-backup-"));
-    fs.renameSync(destination, path.join(backup, "agents"));
+  // These resources were previously unmanaged and may already exist locally.
+  if (stat && !stat.isSymbolicLink() && (name === "skills" || name === "AGENTS.override.md"))
+    return;
+  if (stat && !stat.isSymbolicLink() && directory) {
+    const backup = fs.mkdtempSync(path.join(dir, `${name}-backup-`));
+    fs.renameSync(destination, path.join(backup, name));
   } else fs.rmSync(destination, { force: true });
-  fs.symlinkSync(source, destination, agents ? "junction" : "file");
+  fs.symlinkSync(source, destination, directory ? "junction" : "file");
 }
 
 // Both runtime and isolated fixtures write the same package selections and provider policy.
@@ -169,8 +171,17 @@ export function prepareControlledPiAgentHome(
   storage.ensurePrivateDir(dir, layout.root);
   storage.restrictPiHome(dir);
   const home = writeHomeSettings(dir, source, config, settingsFrom(source));
-  for (const name of ["auth.json", "AGENTS.md", "AGENTS.local.md", "agents", "models.json"])
+  for (const name of [
+    "auth.json",
+    "AGENTS.md",
+    "AGENTS.override.md",
+    "agents",
+    "models.json",
+    "skills",
+  ])
     syncLink(source, dir, name);
+  const obsolete = path.join(dir, "AGENTS.local.md");
+  if (fs.lstatSync(obsolete, { throwIfNoEntry: false })?.isSymbolicLink()) fs.unlinkSync(obsolete);
 
   // Seed models-store.json as an independent regular file rather than a symlink so concurrent
   // Pi processes never mutate the user's standalone host cache.

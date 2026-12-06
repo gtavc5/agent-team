@@ -17,7 +17,13 @@ import { ProjectReporting, SETTLE_MS, awaitsUser } from "./reporting";
 import { scheduleMessageTool, type ScheduleAction, type ScheduleActionArgs } from "./schedule-tool";
 import { projectLead, projectMembers } from "./session-view";
 import { ProjectStore, type Project } from "./store";
-import { leadToolset, standaloneToolset, workerToolset, type PanelApi } from "./tools";
+import {
+  leadToolset,
+  standaloneToolset,
+  withProjectLocalInstructions,
+  workerToolset,
+  type PanelApi,
+} from "./tools";
 
 export { START_SPACING_MS, SETTLE_MS, awaitsUser };
 export type { ProjectHost, ProjectInfo, ScheduleAction, ScheduleActionArgs };
@@ -395,7 +401,9 @@ export class ProjectManager {
         }),
       );
     }
-    return set;
+    const link = workspace.projectLink;
+    if (!link || link.isolated || !this.store.get(link.projectId)) return set;
+    return withProjectLocalInstructions(set, () => this.store.localInstructions(link.projectId));
   }
 
   private roleToolset(workspace: Workspace): PanelToolset {

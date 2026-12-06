@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { z } from "zod";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { deferred } from "./helpers/async";
 import { testDirectory } from "./helpers/temp-directory";
 import { join } from "node:path";
@@ -17,6 +17,8 @@ import { toWireMessage } from "../../src/workspace/summary";
 import { standaloneToolset } from "../../src/project/tools";
 import { type PanelToolset } from "../../src/session/panel-tools";
 import { scheduleMessageTool } from "../../src/project/schedule-tool";
+import { yaatLayout } from "../../src/storage/layout";
+import { setupProjects } from "./projectHarness";
 
 // An in-memory `codex app-server`: answers the session's requests from
 // per-method handlers (a throw is a JSON-RPC error), and lets the test send
@@ -615,6 +617,27 @@ describe("codex app-server session", () => {
     await session.send("second");
     expect(server.connections).toBe(2);
     expect(server.sent("thread/resume")).toEqual([expect.objectContaining({ threadId: "thr_1" })]);
+  });
+  it("reads project-local instructions on thread start and each thread resume", async () => {
+    const h = setupProjects();
+    const { project, lead } = h.create("project");
+    const { session } = makeSession({ cwd: h.root });
+    session.setPanelTools(h.manager.toolsFor(lead));
+    const file = join(yaatLayout(h.base).projectDir(project.id), "AGENTS.md");
+    writeFileSync(file, "First private directive");
+    await sendAndStart(session, "first");
+    expect(server.sent("thread/start")[0].developerInstructions).toEqual(
+      expect.stringContaining("First private directive"),
+    );
+    server.completeTurn();
+    await session.retireIdleProcess(new AbortController().signal);
+    writeFileSync(file, "Updated private directive");
+    await session.send("second");
+    const [params] = server.sent("thread/resume");
+    expect(params.developerInstructions).toEqual(
+      expect.stringContaining("Updated private directive"),
+    );
+    expect(params.developerInstructions).not.toContain("First private directive");
   });
   it("forwards validated arguments only for known panel tools on the owning thread", async () => {
     const { session } = makeSession();
