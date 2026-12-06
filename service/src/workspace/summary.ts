@@ -2,7 +2,7 @@ import { isBackgroundToolActivity } from "../../../shared/stream-events";
 import type { Message } from "./types";
 import { canPromoteQueued } from "./delivery-queue";
 import { definedFields, type StreamEvent } from "../session/types";
-import { panelActionOf } from "../../../shared/panel-actions";
+import { isScheduleCreate, panelActionOf } from "../../../shared/panel-actions";
 
 // History pages carry only what the collapsed view needs: kinds, chips,
 // counts, banners. Bodies (thinking text, tool output, subagent transcripts)
@@ -96,18 +96,29 @@ export function summarizeEvent(e: StreamEvent): StreamEvent {
     case "tool_use": {
       const body = e.content ?? "";
       // The panel's calls show as lines of their own (a session started, a
-      // message sent): what was sent and answered, like a banner's text.
+      // message sent, a scheduled message created): what was sent and answered, like a banner's text.
       const panel = panelActionOf(e);
+      const scheduleCreate = isScheduleCreate(e);
+      const inlineBanner = !!panel || scheduleCreate;
+      if (e.toolInput?.tool === "schedule_message") {
+        base.toolInput = definedFields({
+          tool: e.toolInput.tool,
+          scheduleAction: e.toolInput.scheduleAction,
+          runAt: e.toolInput.runAt,
+        });
+      }
       const viewImage =
-        !panel && (e.toolName === "ViewImage" || (!e.toolName && body.startsWith("**ViewImage**")));
-      base.content = panel ? capped(body) : firstLine(body);
+        !inlineBanner &&
+        (e.toolName === "ViewImage" || (!e.toolName && body.startsWith("**ViewImage**")));
+      base.content = inlineBanner ? capped(body) : firstLine(body);
       // A multiline filename is cut even when its first line is short.
       if (viewImage && body.includes("\n") && !base.content.endsWith("…")) base.content += "…";
       base.bodyLength = body.length;
       if (e.toolResult != null) {
         // A length-only summary cannot tell legacy "done" from real
         // four-character output. Keep just the placeholders the row hides.
-        if (panel) base.toolResult = capped(e.toolResult);
+        if (panel || (scheduleCreate && e.toolResultIsError))
+          base.toolResult = capped(e.toolResult);
         base.resultLength = e.toolResult.length;
         if (viewImage && (e.toolResult === "" || e.toolResult === "done"))
           base.toolResult = e.toolResult;

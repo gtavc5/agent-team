@@ -144,6 +144,11 @@
     font: 13px/1.5 var(--font-mono);
   }
 }
+.dialog-field .schedule-tz-offset {
+  color: var(--text-muted);
+  font-size: var(--fs-meta);
+  font-weight: 400;
+}
 .schedule-time-options {
   display: flex;
   flex-wrap: wrap;
@@ -156,13 +161,17 @@
     color: var(--text-secondary);
     font-size: var(--fs-meta);
   }
+  & .btn-inline {
+    justify-content: center;
+    min-width: var(--hit-control);
+  }
 }
 .schedule-dialog {
   & textarea {
     resize: vertical;
   }
   & [role="alert"] {
-    margin-top: 4px;
+    margin: 4px 0 0;
     font-size: var(--fs-meta);
     color: var(--error);
   }
@@ -388,7 +397,7 @@
 }
 
 @media (max-width: 768px), (max-height: 500px) {
-  .schedule-dialog .dialog-field :is(input, .schedule-dialog select, .schedule-dialog textarea) {
+  .schedule-dialog .dialog-field :is(input, select, textarea) {
     font-size: 16px;
   }
 }

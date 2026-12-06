@@ -1,8 +1,13 @@
 import type { StreamEvent } from "../domain/client";
 
-// Tools that schedule the session's own future (ScheduleWakeup, cron) get a
-// distinct chip so a "sleeping until X" step reads differently from work.
-const SCHEDULE_TOOLS = new Set(["ScheduleWakeup", "CronCreate", "CronDelete"]);
+// Tools that schedule the session's own future (ScheduleWakeup, cron, schedule_message) get a
+// distinct chip so a schedule step reads differently from ordinary work.
+const SCHEDULE_TOOLS = new Set([
+  "ScheduleWakeup",
+  "CronCreate",
+  "CronDelete",
+  "mcp__panel__schedule_message",
+]);
 
 export function chipClassFor(toolName: string | null, kind: string): string {
   if (toolName && SCHEDULE_TOOLS.has(toolName)) return "chip-schedule";
@@ -14,6 +19,7 @@ export function chipClassFor(toolName: string | null, kind: string): string {
 // names.
 export function chipLabelFor(toolName: string): string {
   if (toolName === "ScheduleWakeup") return "⏰ Wake-up";
+  if (toolName === "mcp__panel__schedule_message") return "⏰ Schedule";
   const mcp = toolName.match(/^mcp__(.+?)__(.+)$/);
   if (mcp) return mcp[1] === "panel" ? mcp[2] : `${mcp[1]}/${mcp[2]}`;
   return toolName;

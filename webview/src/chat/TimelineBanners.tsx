@@ -1,4 +1,5 @@
 import { createContext, memo, useContext } from "react";
+import { formatScheduleTime } from "../ui/format";
 import type { StreamEvent } from "../domain/client";
 import { MdBlock } from "./markdown";
 import { useTranscriptChoice } from "./transcriptChoices";
@@ -196,6 +197,85 @@ export const PanelActionItem = memo(function PanelActionItem({
           className="btn-inline banner-toggle"
           onClick={() => {
             if (partial) onLoadDetails?.();
+            setOpen((v) => !v);
+          }}
+        >
+          {open ? "less" : "more"}
+        </button>
+      )}
+    </div>
+  );
+});
+
+// A schedule_message(action: "create") call, elevated into the reading stream
+// using the purple .banner-schedule primitive with browser-local time formatting.
+export const ScheduleBannerItem = memo(function ScheduleBannerItem({
+  ev,
+  onLoadDetails,
+}: {
+  ev: StreamEvent;
+  onLoadDetails?: () => void;
+}) {
+  const [open, setOpen] = useTranscriptChoice<boolean>("schedule", false);
+  const { quote } = actionParts(ev.content);
+  const runAt = ev.toolInput?.runAt;
+  const date = typeof runAt === "number" && Number.isFinite(runAt) ? new Date(runAt) : null;
+  const validDate = date && Number.isFinite(date.getTime()) ? date : null;
+  const failed = !!ev.toolResultIsError;
+  const result = ev.toolResult ?? "";
+  const pending = ev.toolResult == null && ev.resultLength == null;
+  const truncated =
+    (ev.bodyLength ?? 0) > (ev.content ?? "").length ||
+    (failed && (ev.resultLength ?? 0) > result.length);
+  const folds = bannerFolds("schedule", quote);
+  const canToggle = folds || truncated || (failed && (!!quote || bannerFolds("schedule", result)));
+  const isFolded = !open && canToggle;
+
+  return (
+    <div
+      className={`banner banner-schedule${isFolded ? " banner-folded" : ""}${failed ? " banner-failed" : ""}${pending ? " banner-pending" : ""}`}
+      data-kind="tool_use"
+      data-action="schedule_message"
+    >
+      <span className="banner-icon">{failed ? "!" : "⏰"}</span>
+      <div className="banner-text">
+        <span className="banner-label">Scheduled</span>
+        {validDate && (
+          <time className="schedule-banner-time" dateTime={validDate.toISOString()}>
+            {formatScheduleTime(validDate.getTime())}
+          </time>
+        )}
+        {failed ? (
+          isFolded ? (
+            <span className="clip action-error">{bannerFirstLine(result) || "Failed"}</span>
+          ) : open ? (
+            <>
+              {quote && (
+                <blockquote>
+                  <MdBlock>{quote}</MdBlock>
+                </blockquote>
+              )}
+              {result && <div className="action-result">{result}</div>}
+            </>
+          ) : (
+            <span className="action-error">{result || "Failed"}</span>
+          )
+        ) : isFolded ? (
+          quote && <span className="banner-first-line">{bannerFirstLine(quote)}</span>
+        ) : (
+          quote && (
+            <blockquote>
+              <MdBlock>{quote}</MdBlock>
+            </blockquote>
+          )
+        )}
+      </div>
+      {canToggle && (
+        <button
+          type="button"
+          className="btn-inline banner-toggle"
+          onClick={() => {
+            if (truncated) onLoadDetails?.();
             setOpen((v) => !v);
           }}
         >

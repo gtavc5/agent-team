@@ -1,10 +1,17 @@
 import type { LegacyBackend, AnyBackend, Backend } from "../config/presets";
 import type {
+  ScheduleToolAction,
   StreamEvent as SharedStreamEvent,
   SubAgentInfo as SharedSubAgentInfo,
   ThinkingStats,
+  ToolInput,
 } from "../../../shared/stream-events";
-export type { NoticeLevel, ThinkingStats, ToolInput } from "../../../shared/stream-events";
+export type {
+  NoticeLevel,
+  ScheduleToolAction,
+  ThinkingStats,
+  ToolInput,
+} from "../../../shared/stream-events";
 import type { SubagentStatus } from "../../../shared/subagent-status";
 export type { ContextUsage } from "../../../shared/context-usage";
 
@@ -313,6 +320,35 @@ export function formatToolUse(block: Record<string, unknown>): string {
   }
 }
 
+const SCHEDULE_TOOL_ACTIONS: ReadonlySet<ScheduleToolAction> = new Set([
+  "list",
+  "create",
+  "cancel",
+  "send_now",
+  "dismiss",
+]);
+
+// Keep structured schedule inputs browser-local: never bake host-timezone dates into persisted text.
+export function panelToolInput(
+  tool: string,
+  input: Record<string, unknown>,
+): ToolInput | undefined {
+  if (tool !== "schedule_message") return undefined;
+  const rawAction = input.action;
+  const scheduleAction =
+    typeof rawAction === "string" && SCHEDULE_TOOL_ACTIONS.has(rawAction as ScheduleToolAction)
+      ? (rawAction as ScheduleToolAction)
+      : undefined;
+  const runAt =
+    typeof input.runAt === "number" && Number.isFinite(input.runAt) ? input.runAt : undefined;
+  if (!scheduleAction && runAt === undefined) return undefined;
+  return {
+    tool: "schedule_message",
+    ...(scheduleAction && { scheduleAction }),
+    ...(runAt !== undefined && { runAt }),
+  };
+}
+
 // The panel's own tools (project/tools.ts), shown by what they do.
 export function formatPanelTool(
   tool: string,
@@ -346,6 +382,28 @@ export function formatPanelTool(
     case "write_note": {
       const version = field("expected_version");
       return `${head} \`${str(field("slug"))}\`${version ? ` (v:${str(version)})` : ""}`;
+    }
+    case "schedule_message": {
+      const action = field("action");
+      field("id");
+      const text = field("text");
+      field("runAt");
+      switch (action) {
+        case "create":
+          return typeof text === "string" && text.trim()
+            ? `${head} Schedule message${quote(text.trim())}`
+            : `${head} Schedule message`;
+        case "list":
+          return `${head} List scheduled messages`;
+        case "cancel":
+          return `${head} Cancel scheduled message`;
+        case "send_now":
+          return `${head} Send scheduled message now`;
+        case "dismiss":
+          return `${head} Dismiss scheduled message`;
+        default:
+          return action ? `${head} ${str(action)}` : head;
+      }
     }
     default:
       if (remaining) return head;

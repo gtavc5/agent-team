@@ -66,7 +66,11 @@ export interface ChatComposerProps {
   showJumpToLatest: boolean;
   onJumpToLatest: () => void;
   onJumpToMessage: (msgId: string) => void;
-  onOpenSchedule: (workspaceId: string, agentId: string) => void;
+  onOpenSchedule: (
+    workspaceId: string,
+    agentId: string,
+    draft?: { initialText: string; sourceDraft: string },
+  ) => void;
   dismissSuggestionsRef: RefObject<() => void>;
   toasts: ReactNode;
 }
@@ -162,21 +166,37 @@ export const ChatComposer = memo(function ChatComposer({
     return c.name.toLowerCase().startsWith(cmdQuery.toLowerCase());
   });
 
-  const openSchedule = () => {
+  const openSchedule = (source: "command" | "button") => {
     if (!scheduleAvailable || !targetAgent) return false;
-    replaceComposerText("");
+    const raw = textareaRef.current?.value ?? "";
+    const trimmed = raw.trim();
+    if (source === "command") {
+      // Clear only the /schedule command text when triggered as a slash command.
+      replaceComposerText("");
+      dismissSuggestions();
+      onOpenSchedule(workspace.id, targetAgent.id);
+      return true;
+    }
+    const isCommandText =
+      /^\/schedule(?:\s|$)/i.test(trimmed) || (cmdQuery !== null && /^\/[\w-]*$/.test(trimmed));
     dismissSuggestions();
-    onOpenSchedule(workspace.id, targetAgent.id);
+    const draft =
+      trimmed.length > 0 && !isCommandText ? { initialText: raw, sourceDraft: raw } : undefined;
+    onOpenSchedule(workspace.id, targetAgent.id, draft);
     return true;
   };
 
   const applyCommand = (cmdName: string) => {
-    if (cmdName === SCHEDULE_COMMAND.name && openSchedule()) return;
+    if (cmdName === SCHEDULE_COMMAND.name && openSchedule("command")) return;
     replaceComposerText(`/${cmdName} `);
   };
 
   const sendFromComposer = () => {
-    if (textareaRef.current?.value.trim() === `/${SCHEDULE_COMMAND.name}` && openSchedule()) return;
+    if (
+      textareaRef.current?.value.trim() === `/${SCHEDULE_COMMAND.name}` &&
+      openSchedule("command")
+    )
+      return;
     void handleSend();
   };
 
@@ -375,6 +395,17 @@ export const ChatComposer = memo(function ChatComposer({
         >
           <Icon name="attach" />
         </button>
+        {scheduleAvailable && (
+          <button
+            type="button"
+            className="btn-schedule"
+            onClick={() => openSchedule("button")}
+            title="Schedule a message (/schedule)"
+            aria-label="Schedule a message"
+          >
+            <Icon name="clock" />
+          </button>
+        )}
         <textarea
           ref={textareaRef}
           className="chat-input"

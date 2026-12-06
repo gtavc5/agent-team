@@ -1138,23 +1138,103 @@ function desktopRail() {
 }
 
 async function scheduleGeometry() {
-  const date = Date.now() - 60_000;
-  bootComposer({
+  const now = Date.now();
+  const date = now - 60_000;
+  const upcoming = now + 30 * 60_000;
+  const later = now + 90 * 60_000;
+  const pendingRoom = {
     ...session,
     schedules: [
       {
-        id: "missed",
+        id: "soon",
         workspaceId: session.id,
-        text: "Follow up on the release notes.",
-        trigger: { kind: "once", runAt: date },
-        createdAt: date - 60_000,
-        createdBy: "user",
-        status: "missed",
-        triggerId: "release-follow-up",
+        text: "Check CI status after rebase.",
+        trigger: { kind: "once" as const, runAt: upcoming },
+        createdAt: date,
+        createdBy: "user" as const,
+        status: "scheduled" as const,
+        triggerId: "check-ci",
+      },
+      {
+        id: "later",
+        workspaceId: session.id,
+        text: "Post release summary.",
+        trigger: { kind: "once" as const, runAt: later },
+        createdAt: date,
+        createdBy: "agent" as const,
+        status: "scheduled" as const,
+        triggerId: "release-summary",
       },
     ],
+  };
+  const sock = bootComposer(pendingRoom);
+  socketReceiver(sock).historyPage(session.id, [
+    message("sched-fired", {
+      kind: "user",
+      agentId: null,
+      content: "Check CI status after rebase.",
+      triggerId: "check-ci",
+    }),
+    message("sched-reply", {
+      kind: "agent",
+      agentId: alpha.id,
+      content: "Scheduled the follow-up.",
+      events: [
+        {
+          kind: "tool_use",
+          toolName: "mcp__panel__schedule_message",
+          toolUseId: "t-sched",
+          toolInput: { tool: "schedule_message", scheduleAction: "create", runAt: upcoming },
+          content: "**schedule_message** Schedule message\n\n> Check CI status after rebase.",
+          toolResult: JSON.stringify({ id: "soon", status: "scheduled" }),
+        },
+      ],
+    }),
+  ]);
+  const hitMin = innerWidth <= 768 ? 40 : 32;
+
+  // Transcript schedule banner and fired user header badge stay legible and aligned without overflow.
+  const firedRow = get("#msg-sched-fired");
+  const firedAuthor = get(".user-author", firedRow);
+  expect(box(firedAuthor).width).toBeGreaterThan(0);
+  expect(firedAuthor.scrollWidth).toBeLessThanOrEqual(firedAuthor.clientWidth);
+  const firedBadge = get(".message-scheduled", firedRow);
+  expectLegible(firedBadge);
+  const banner = get(".banner-schedule");
+  expectNoHorizontalOverflow(1, banner);
+  expectLegible(get(".banner-label", banner));
+  expectLegible(get(".schedule-banner-time", banner));
+
+  // Composer clock entry and purple next-time trigger fit without overflow.
+  const clockBtn = page.getByRole("button", { name: "Schedule a message" }).element();
+  expectHittable(clockBtn, innerWidth <= 768 ? 40 : 36);
+  const pendingTrigger = get(".composer-schedule-trigger");
+  expect(pendingTrigger.className).not.toContain("has-missed");
+  expectLegible(get(".composer-schedule-time", pendingTrigger));
+  expectLegible(get(".composer-schedule-count", pendingTrigger));
+  expectNoHorizontalOverflow(0, document.documentElement, get(".input-row"));
+
+  // Switch to missed state: error styling takes priority over purple.
+  socketReceiver(sock).receive({
+    type: "workspace_updated",
+    workspace: {
+      ...session,
+      schedules: [
+        {
+          id: "missed",
+          workspaceId: session.id,
+          text: "Follow up on the release notes.",
+          trigger: { kind: "once", runAt: date },
+          createdAt: date - 60_000,
+          createdBy: "user",
+          status: "missed",
+          triggerId: "release-follow-up",
+        },
+      ],
+    },
   });
   const edge = page.getByRole("button", { name: "1 unsent" });
+  expectLegible(edge.element());
   await edge.click();
   const panel = page.getByRole("group", { name: "Scheduled messages" }).element();
   // Measure rendered boxes: the list fits above the editor without covering it.
@@ -1162,10 +1242,7 @@ async function scheduleGeometry() {
   expect(box(panel).bottom).toBeLessThanOrEqual(box(".input-row").top);
   expectNoHorizontalOverflow(1, panel);
   expectLegible(get(".attention-missed", panel));
-  expectHittable(
-    page.getByRole("button", { name: "Send now" }).element(),
-    innerWidth <= 768 ? 40 : 32,
-  );
+  expectHittable(page.getByRole("button", { name: "Send now" }).element(), hitMin);
   await userEvent.keyboard("{Escape}");
   expect(document.activeElement).toBe(edge.element());
   await page.elementLocator(get(".chat-input")).fill("/schedule");
@@ -1179,10 +1256,17 @@ async function scheduleGeometry() {
       .getAnimations()
       .map((a) => a.finished),
   );
-  const quickPick = page.getByRole("button", { name: "In 1 hour" }).element();
-  expectLegible(quickPick);
-  expectHittable(quickPick, innerWidth <= 768 ? 40 : 32);
-  expectInViewport(page.getByRole("button", { name: "Tomorrow at 9" }).element());
+  const presets = ["+15m", "+1h", "+3h", "Tomorrow at 9"].map((name) =>
+    page.getByRole("button", { name }).element(),
+  );
+  for (const preset of presets) {
+    expectLegible(preset);
+    expectHittable(preset, hitMin);
+  }
+  // All four quick-time presets share one horizontal row.
+  const firstTop = box(presets[0]).top;
+  for (const preset of presets.slice(1))
+    expect(Math.abs(box(preset).top - firstTop)).toBeLessThanOrEqual(2);
   await page.getByLabelText(/^Local time/).fill("2000-01-01T10:00");
   await page.getByRole("button", { name: "Schedule message" }).click();
   const alert = page.getByRole("alert").element();

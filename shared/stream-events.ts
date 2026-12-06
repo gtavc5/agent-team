@@ -2,11 +2,15 @@ import type { ContextUsage } from "./context-usage";
 import type { SubagentStatus } from "./subagent-status";
 import type { TraceUsage } from "./subagent-trace";
 
+export type ScheduleToolAction = "list" | "create" | "cancel" | "send_now" | "dismiss";
+
 export interface ToolInput {
   tool: string;
   file_path?: string;
   old_string?: string;
   new_string?: string;
+  scheduleAction?: ScheduleToolAction;
+  runAt?: number;
 }
 
 // Schedule and wakeup are notifications; skill marks an expanded user command.

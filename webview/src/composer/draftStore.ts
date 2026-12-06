@@ -194,6 +194,14 @@ export class ComposerDraftStore {
     this.publishSnapshot();
   };
 
+  clearTextIfMatches = (wsId: string, expectedText: string): boolean => {
+    const current = this.drafts.get(wsId);
+    if (!current || current.text !== expectedText) return false;
+    this.applyDraft(wsId, { ...current, text: "", target: null }, false);
+    this.publishSnapshot();
+    return true;
+  };
+
   appendTextForWorkspace = (wsId: string, append: (text: string) => string): void => {
     const draft = this.captureDraft(wsId);
     const text = append(draft.text);

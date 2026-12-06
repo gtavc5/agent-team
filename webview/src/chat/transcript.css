@@ -142,11 +142,31 @@
   align-self: center;
 }
 .message-scheduled {
-  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  padding: 0 6px;
+  border-radius: var(--radius-sm);
+  font-size: var(--fs-tag);
+  font-weight: 600;
+  line-height: 16px;
+  letter-spacing: 0.2px;
+  color: var(--purple);
+  background: var(--purple-soft);
+  border: 1px solid color-mix(in srgb, var(--purple) 25%, transparent);
+  white-space: nowrap;
+}
+.message-scheduled-icon {
+  font-size: 10px;
+  line-height: 1;
 }
 .delivery-inline-slot {
   flex: 1 1 0;
   min-width: min(85px, 35%);
+  &:empty {
+    display: none;
+  }
 }
 .delivery-inline {
   display: block;

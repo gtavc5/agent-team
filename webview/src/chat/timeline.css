@@ -448,6 +448,24 @@
   border-left: 2px solid var(--purple);
   color: var(--text-secondary);
 }
+.banner-schedule.banner-failed {
+  border-color: color-mix(in srgb, var(--error) 35%, transparent);
+  background: color-mix(in srgb, var(--error) 6%, transparent);
+  & :is(.banner-icon, .banner-label) {
+    color: var(--error);
+  }
+  & .banner-text blockquote {
+    border-left-color: var(--error);
+  }
+}
+.schedule-banner-time {
+  flex-shrink: 0;
+  margin-right: 8px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
 .banner-action {
   color: var(--text-primary);
   border-color: color-mix(in srgb, var(--accent) 35%, transparent);

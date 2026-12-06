@@ -1,4 +1,11 @@
-import { definedFields, fenced, formatPanelTool, type ToolInput, type ToolSource } from "./types";
+import {
+  definedFields,
+  fenced,
+  formatPanelTool,
+  panelToolInput,
+  type ToolInput,
+  type ToolSource,
+} from "./types";
 
 import { contentText, parseJson, row, type Row as Args } from "./pi-values";
 
@@ -52,7 +59,13 @@ export function formatPiToolUse(toolName: string, input?: Args, owned?: Readonly
   const rest = definedFields({ ...args });
   if (owned?.has(toolName)) {
     const content = formatPanelTool(toolName, args, rest) + json(rest);
-    return { toolName: `mcp__panel__${toolName}`, toolSource: "panel", content };
+    const toolInput = panelToolInput(toolName, args);
+    return {
+      toolName: `mcp__panel__${toolName}`,
+      toolSource: "panel",
+      content,
+      ...(toolInput && { toolInput }),
+    };
   }
 
   // Native Pi builtins use lowercase names (`read`, `bash`, ...); capitalized or unrecognized

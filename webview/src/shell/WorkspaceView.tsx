@@ -345,6 +345,8 @@ export const WorkspaceView = memo(function WorkspaceView({
   const [scheduleDialog, setScheduleDialog] = useState<{
     workspaceId: string;
     agentId: string;
+    initialText?: string;
+    sourceDraft?: string;
   } | null>(null);
   useEffect(() => {
     setScheduleDialog(null);
@@ -586,9 +588,20 @@ export const WorkspaceView = memo(function WorkspaceView({
     [draftStore, revealComposer],
   );
 
-  const openScheduleDialog = useCallback((workspaceId: string, agentId: string) => {
-    setScheduleDialog({ workspaceId, agentId });
-  }, []);
+  const openScheduleDialog = useCallback(
+    (
+      workspaceId: string,
+      agentId: string,
+      draft?: { initialText: string; sourceDraft: string },
+    ) => {
+      setScheduleDialog({
+        workspaceId,
+        agentId,
+        ...(draft && { initialText: draft.initialText, sourceDraft: draft.sourceDraft }),
+      });
+    },
+    [],
+  );
 
   const isAnyRunning = activeWs?.agents.some(isAgentActive) ?? false;
   const scheduleAvailable =
@@ -969,6 +982,7 @@ export const WorkspaceView = memo(function WorkspaceView({
         <ScheduleDialog
           agents={activeWs.agents}
           defaultAgentId={scheduleDialog.agentId}
+          initialText={scheduleDialog.initialText}
           connected={connected}
           onClose={() =>
             setScheduleDialog((current) => (current === scheduleDialog ? null : current))
@@ -976,6 +990,12 @@ export const WorkspaceView = memo(function WorkspaceView({
           onCreate={async (text, runAt, agentId) => {
             const result = await client.createSchedule(activeWs.id, text, runAt, agentId);
             if (result.kind === "created") {
+              if (scheduleDialog.sourceDraft !== undefined) {
+                draftStore.clearTextIfMatches(
+                  scheduleDialog.workspaceId,
+                  scheduleDialog.sourceDraft,
+                );
+              }
               setNotice(`Message scheduled for ${formatScheduleTime(result.runAt)}.`);
             }
             return result;

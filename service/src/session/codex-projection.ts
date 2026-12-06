@@ -1,6 +1,6 @@
 import { classifyNetworkFailure } from "./network-failure";
 import type { RateLimitWindow, ThreadItem, TurnError } from "./codex-rpc";
-import { fenced, formatToolUse, type StreamEvent } from "./types";
+import { fenced, formatToolUse, panelToolInput, type StreamEvent, type ToolInput } from "./types";
 
 export const PANEL_NAMESPACE = "panel";
 
@@ -130,7 +130,9 @@ export class CodexStreamProjector {
         if (started) {
           const name = item.namespace === PANEL_NAMESPACE ? `mcp__panel__${item.tool}` : item.tool;
           const input = (item.arguments ?? {}) as Record<string, unknown>;
-          return this.toolUse(item, name, formatToolUse({ name, input }));
+          const toolInput =
+            item.namespace === PANEL_NAMESPACE ? panelToolInput(item.tool, input) : undefined;
+          return this.toolUse(item, name, formatToolUse({ name, input }), toolInput);
         }
         const text = (item.contentItems ?? []).map((c) => c.text ?? "").join("\n");
         return this.toolResult(item, text, item.success === false, item.durationMs);
@@ -191,11 +193,16 @@ export class CodexStreamProjector {
     });
   }
 
-  private toolUse(item: ThreadItem, toolName: string, content: string): void {
+  private toolUse(
+    item: ThreadItem,
+    toolName: string,
+    content: string,
+    toolInput?: ToolInput,
+  ): void {
     this.openTools.add(item.id);
     const startedAt = Date.now();
     this.itemStartedAt.set(item.id, startedAt);
-    this.emit(toolUseEvent(item.id, toolName, content, startedAt));
+    this.emit(toolUseEvent(item.id, toolName, content, startedAt, toolInput));
   }
 
   private toolResult(
@@ -293,8 +300,21 @@ export function windowType(w: RateLimitWindow): "five_hour" | "seven_day" {
   return (w.windowDurationMins ?? 0) <= 24 * 60 ? "five_hour" : "seven_day";
 }
 
-function toolUseEvent(toolUseId: string, toolName: string, content: string, startedAt: number) {
-  return { kind: "tool_use" as const, toolName, content, toolUseId, startedAt };
+function toolUseEvent(
+  toolUseId: string,
+  toolName: string,
+  content: string,
+  startedAt: number,
+  toolInput?: ToolInput,
+) {
+  return {
+    kind: "tool_use" as const,
+    toolName,
+    content,
+    toolUseId,
+    startedAt,
+    ...(toolInput && { toolInput }),
+  };
 }
 
 function commandUseContent(item: Extract<ThreadItem, { type: "commandExecution" }>): string {

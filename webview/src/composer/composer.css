@@ -54,7 +54,7 @@
   & button:disabled {
     opacity: 0.4;
   }
-  & .btn-icon {
+  & .btn-primary-slot .btn-icon {
     display: none;
   }
 }
@@ -79,7 +79,8 @@
     text-overflow: ellipsis;
   }
 }
-.input-row :is(.btn-primary-slot, .btn-attach, .btn-abort, .composer-schedule-trigger) {
+.input-row
+  :is(.btn-primary-slot, .btn-attach, .btn-schedule, .btn-abort, .composer-schedule-trigger) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -118,12 +119,12 @@
     fill: currentColor;
   }
 }
-.input-row .btn-attach {
+.input-row :is(.btn-attach, .btn-schedule) {
   width: 36px;
   min-width: 36px;
   color: var(--text-secondary);
   line-height: 1;
-  &:hover {
+  &:hover:not(:disabled) {
     background: var(--bg-hover);
     color: var(--text-primary);
   }
@@ -202,15 +203,47 @@
   }
 }
 .input-row .composer-schedule-trigger {
-  padding: 0 4px;
-  color: var(--text-secondary);
+  gap: 4px;
+  padding: 0 8px;
+  color: var(--purple);
+  background: var(--purple-soft);
+  border: 1px solid color-mix(in srgb, var(--purple) 28%, transparent);
   font-size: var(--fs-meta);
+  font-variant-numeric: tabular-nums;
+  max-width: 100%;
+  overflow: hidden;
   &:is(:hover, [aria-expanded="true"]) {
-    background: var(--bg-hover);
+    background: color-mix(in srgb, var(--purple) 16%, transparent);
+    border-color: color-mix(in srgb, var(--purple) 45%, transparent);
   }
   &.has-missed {
     color: var(--error);
+    background: var(--error-soft);
+    border-color: color-mix(in srgb, var(--error) 32%, transparent);
+    &:is(:hover, [aria-expanded="true"]) {
+      background: color-mix(in srgb, var(--error) 16%, transparent);
+      border-color: color-mix(in srgb, var(--error) 50%, transparent);
+    }
   }
+}
+.composer-schedule {
+  min-width: 0;
+  flex-shrink: 1;
+}
+.composer-schedule-icon {
+  flex-shrink: 0;
+  font-size: 11px;
+  line-height: 1;
+}
+.composer-schedule-time {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.composer-schedule-count {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  font-weight: 400;
 }
 .schedule-popover {
   position: absolute;
@@ -241,13 +274,16 @@
   display: flex;
   flex-wrap: wrap;
   gap: 2px 8px;
+  margin-top: 3px;
   color: var(--text-secondary);
   font-size: var(--fs-meta);
+  font-variant-numeric: tabular-nums;
 }
 .schedule-actions {
   display: flex;
   justify-content: flex-end;
   gap: 4px;
+  margin-top: 4px;
   & .btn-inline {
     display: inline-flex;
     align-items: center;
@@ -504,7 +540,7 @@
   .stop-label {
     display: none;
   }
-  .input-row :is(.btn-primary-slot, .btn-attach, .btn-abort) {
+  .input-row :is(.btn-primary-slot, .btn-attach, .btn-schedule, .btn-abort) {
     width: 40px;
     min-width: 40px;
     height: 40px;
@@ -513,7 +549,7 @@
     font-size: 16px;
     line-height: 1;
   }
-  .input-row .btn-attach {
+  .input-row :is(.btn-attach, .btn-schedule) {
     border-radius: var(--radius-sm);
   }
   .input-row .composer-stop .btn-abort {
@@ -564,7 +600,7 @@
     & .btn-text {
       display: none;
     }
-    & .btn-icon {
+    & .btn-primary-slot .btn-icon {
       display: flex;
     }
   }

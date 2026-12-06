@@ -1,28 +1,46 @@
 import { useId, useState } from "react";
 import type { AgentInfo, ScheduleCreateResult } from "../domain/client";
 import { DialogFrame } from "../workspace/DialogFrame";
-import { localOccurrences, schedulePreset, utcOffset, type ScheduleTime } from "./scheduleTime";
+import {
+  localOccurrences,
+  schedulePreset,
+  utcOffset,
+  type SchedulePreset,
+  type ScheduleTime,
+} from "./scheduleTime";
+
+type ScheduleError = { field: "text" | "time" | "form"; message: string };
+
+const QUICK_PRESETS: readonly { pick: Exclude<SchedulePreset, "default">; label: string }[] = [
+  { pick: "15m", label: "+15m" },
+  { pick: "hour", label: "+1h" },
+  { pick: "3h", label: "+3h" },
+  { pick: "tomorrow", label: "Tomorrow at 9" },
+];
 
 export function ScheduleDialog({
   agents,
   defaultAgentId,
+  initialText = "",
   connected,
   onCreate,
   onClose,
 }: {
   agents: AgentInfo[];
   defaultAgentId: string;
+  initialText?: string;
   connected: boolean;
   onCreate: (text: string, runAt: number, agentId: string) => Promise<ScheduleCreateResult>;
   onClose: () => void;
 }) {
   const errorId = useId();
-  const [text, setText] = useState("");
+  const [text, setText] = useState(initialText);
   const [when, setWhen] = useState(() => schedulePreset("default"));
   const [agentId, setAgentId] = useState(defaultAgentId);
   const [pending, setPending] = useState(false);
   const [uncertain, setUncertain] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<ScheduleError | null>(null);
+  const hasInitialText = initialText.trim().length > 0;
   const targetExists = agents.some((agent) => agent.id === agentId);
   const choices = when.pinned === undefined ? localOccurrences(when.wall) : [when.pinned];
   const runAt = choices.length === 1 ? choices[0] : when.occurrence;
@@ -34,16 +52,26 @@ export function ScheduleDialog({
 
   const submit = async () => {
     if (!connected || pending || uncertain || !targetExists) return;
+    if (!text.trim()) {
+      setError({ field: "text", message: "Enter a message to schedule." });
+      return;
+    }
     if (!choices.length) {
-      setError("Choose a valid local time. This time does not exist on the selected date.");
+      setError({
+        field: "time",
+        message: "Choose a valid local time. This time does not exist on the selected date.",
+      });
       return;
     }
     if (runAt === undefined) {
-      setError("This local time occurs twice. Choose the first or second occurrence.");
+      setError({
+        field: "time",
+        message: "This local time occurs twice. Choose the first or second occurrence.",
+      });
       return;
     }
-    if (!text.trim() || runAt <= Date.now()) {
-      setError("Enter a message and choose a date and time in the future.");
+    if (runAt <= Date.now()) {
+      setError({ field: "time", message: "Choose a date and time in the future." });
       return;
     }
     setError(null);
@@ -53,8 +81,11 @@ export function ScheduleDialog({
     if (result.kind === "created") onClose();
     else if (result.kind === "unknown") {
       setUncertain(true);
-      setError("Could not confirm scheduling. Check scheduled messages before trying again.");
-    } else setError(result.message);
+      setError({
+        field: "form",
+        message: "Could not confirm scheduling. Check scheduled messages before trying again.",
+      });
+    } else setError({ field: "form", message: result.message });
   };
 
   return (
@@ -70,19 +101,32 @@ export function ScheduleDialog({
       <label className="dialog-field">
         Message
         <textarea
-          data-dialog-focus
+          data-dialog-focus={!hasInitialText ? "" : undefined}
           rows={4}
           value={text}
-          onChange={(e) => setText(e.target.value)}
+          aria-describedby={error?.field === "text" ? errorId : undefined}
+          onChange={(e) => {
+            setText(e.target.value);
+            if (!uncertain) setError(null);
+          }}
           required
         />
+        {error?.field === "text" && (
+          <p id={errorId} role="alert">
+            {error.message}
+          </p>
+        )}
       </label>
       <div className="dialog-field">
-        <label htmlFor={`${errorId}-time`}>Local time {offset && <span>({offset})</span>}</label>
+        <label className="dialog-field-label" htmlFor={`${errorId}-time`}>
+          Local time {offset && <span className="schedule-tz-offset">({offset})</span>}
+        </label>
         <input
           id={`${errorId}-time`}
+          data-dialog-focus={hasInitialText ? "" : undefined}
           type="datetime-local"
           value={when.wall}
+          aria-describedby={error?.field === "time" ? errorId : undefined}
           onChange={(e) => selectTime({ wall: e.target.value })}
           required
         />
@@ -102,21 +146,22 @@ export function ScheduleDialog({
           </div>
         )}
         <div className="schedule-time-options">
-          <button
-            type="button"
-            className="btn-inline"
-            onClick={() => selectTime(schedulePreset("hour"))}
-          >
-            In 1 hour
-          </button>
-          <button
-            type="button"
-            className="btn-inline"
-            onClick={() => selectTime(schedulePreset("tomorrow"))}
-          >
-            Tomorrow at 9
-          </button>
+          {QUICK_PRESETS.map(({ pick, label }) => (
+            <button
+              key={pick}
+              type="button"
+              className="btn-inline"
+              onClick={() => selectTime(schedulePreset(pick))}
+            >
+              {label}
+            </button>
+          ))}
         </div>
+        {error?.field === "time" && (
+          <p id={errorId} role="alert">
+            {error.message}
+          </p>
+        )}
       </div>
       {(agents.length > 1 || !targetExists) && (
         <label className="dialog-field">
@@ -135,9 +180,9 @@ export function ScheduleDialog({
           </select>
         </label>
       )}
-      {error && (
+      {error?.field === "form" && (
         <p id={errorId} role="alert">
-          {error}
+          {error.message}
         </p>
       )}
       <div className="dialog-actions">

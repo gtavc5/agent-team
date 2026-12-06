@@ -14,3 +14,15 @@ export function panelActionOf(event: { kind: string; toolName?: string }): strin
   const name = event.toolName.slice(prefix.length);
   return PANEL_ACTIONS.has(name) ? name : null;
 }
+
+export function isScheduleCreate(event: {
+  kind: string;
+  toolName?: string;
+  toolInput?: { scheduleAction?: string };
+}): boolean {
+  return (
+    event.kind === "tool_use" &&
+    event.toolName === "mcp__panel__schedule_message" &&
+    event.toolInput?.scheduleAction === "create"
+  );
+}

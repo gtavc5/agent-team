@@ -9,7 +9,7 @@ import { shortModel } from "../workspace/models";
 import { timelineBlocks, type TimelineBlock } from "./events";
 import { MdBlock } from "./markdown";
 import { SubagentTraceContext, useTracePage } from "./subagentTrace";
-import { BannerItem, PanelActionItem } from "./TimelineBanners";
+import { BannerItem, PanelActionItem, ScheduleBannerItem } from "./TimelineBanners";
 import {
   TranscriptChoiceScope,
   useResetTranscriptChoices,
@@ -346,6 +346,8 @@ export function TimelineBlockItem({
       return <BannerItem ev={block.ev} onLoadDetails={onLoadDetails} />;
     case "action":
       return <PanelActionItem ev={block.ev} action={block.action} onLoadDetails={onLoadDetails} />;
+    case "schedule":
+      return <ScheduleBannerItem ev={block.ev} onLoadDetails={onLoadDetails} />;
     case "subagent":
       return (
         <SubAgentItem

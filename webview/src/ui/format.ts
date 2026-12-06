@@ -95,3 +95,9 @@ export function formatMessageTime(timestamp: number, now: number | Date = Date.n
 export function formatFullDateTime(timestamp: number): string {
   return new Date(timestamp).toLocaleString();
 }
+
+export function formatScheduleTime(instant: number): string {
+  return new Intl.DateTimeFormat(undefined, { dateStyle: "short", timeStyle: "short" }).format(
+    instant,
+  );
+}

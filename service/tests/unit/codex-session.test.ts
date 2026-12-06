@@ -673,6 +673,30 @@ describe("codex app-server session", () => {
       success: true,
     });
     expect(invoke).toHaveBeenCalledWith("list", {});
+
+    const events: StreamEvent[] = [];
+    session.on("event", (ev: StreamEvent) => events.push(ev));
+    const future = Date.now() + 3_600_000;
+    server.notify("item/started", {
+      threadId: "thr_1",
+      turnId: "turn_1",
+      item: {
+        id: "sched-1",
+        type: "dynamicToolCall",
+        namespace: "panel",
+        tool: "schedule_message",
+        arguments: { action: "create", text: "Follow up on CI", runAt: future },
+      },
+    });
+    await flush();
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        kind: "tool_use",
+        toolName: "mcp__panel__schedule_message",
+        content: "**schedule_message** Schedule message\n\n> Follow up on CI",
+        toolInput: { tool: "schedule_message", scheduleAction: "create", runAt: future },
+      }),
+    );
   });
 
   it.each(["thread/start", "thread/resume"])(
