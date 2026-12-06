@@ -1,6 +1,6 @@
 import { isBackgroundToolActivity } from "../../../shared/stream-events";
 import type { Message } from "./types";
-import { canPromoteQueued } from "./dispatcher";
+import { canPromoteQueued } from "./delivery-queue";
 import { definedFields, type StreamEvent } from "../session/types";
 import { panelActionOf } from "../../../shared/panel-actions";
 

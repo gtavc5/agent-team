@@ -1404,8 +1404,9 @@ describe("server quota and retry wiring", () => {
       session.emit(
         "event",
         { kind: "error", content: error },
-        undefined,
-        mode === "unrelated 429" ? undefined : { resetsAt: reset / 1000, refusalText: "refused" },
+        mode === "unrelated 429"
+          ? undefined
+          : { limit: { resetsAt: reset / 1000, refusalText: "refused" } },
       );
       await until(
         () =>

@@ -10,6 +10,7 @@ import {
   subagentSummaryFor,
   toolCallFor,
 } from "../../../shared/stream-projection";
+import { sessionCapabilities } from "../session/handle";
 import type { StreamEvent, SubAgentInfo } from "../session/types";
 import type { AgentEntry, Message } from "./types";
 
@@ -280,26 +281,25 @@ export function projectLiveProgress(msg: Message, event: StreamEvent, agent?: Ag
   // Do not reset the turn's clock for token estimates or detached work.
   let streamAt: number | undefined;
   if (
-    agent?.currentMsg === msg &&
+    agent?.live.currentMsg === msg &&
     msg.status === "streaming" &&
     event.kind !== "retry" &&
     event.kind !== "thinking_tokens" &&
     event.kind !== "subagent_enrichment" &&
-    // Pi's root tool frames own its clock. A card can change after the tool detached,
-    // even while its original message is still streaming.
-    !(event.subagent && agent.session.getState().config.backend === "pi")
+    // Backends with detached subagents (Pi) own their clock via root tool frames.
+    !(event.subagent && !sessionCapabilities(agent.session).subagentEventsAdvanceStreamClock)
   ) {
     streamAt = Date.now();
-    agent.lastStreamAt = streamAt;
+    agent.live.lastStreamAt = streamAt;
   }
   let retryLabel: string | null | undefined;
-  if (agent && agent.currentMsg === msg) {
+  if (agent && agent.live.currentMsg === msg) {
     if (event.kind === "retry") {
       retryLabel = event.content || null;
-    } else if (agent.retryLabel && RETRY_PROGRESS_KINDS.has(event.kind)) {
+    } else if (agent.live.retryLabel && RETRY_PROGRESS_KINDS.has(event.kind)) {
       retryLabel = null;
     }
-    if (retryLabel !== undefined) agent.retryLabel = retryLabel ?? undefined;
+    if (retryLabel !== undefined) agent.live.retryLabel = retryLabel ?? undefined;
   }
   return { timed, streamAt, retryLabel };
 }

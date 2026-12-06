@@ -1,56 +1,45 @@
-import type {
-  DispatchCallbacks,
-  ProjectLink,
-  LeadOutage,
-  AgentRuntimeInfo,
-  OpeningPrompt,
-  AgentEntry,
-  ForwardRef,
-  ManualInputAdmission,
-  Message,
-  MessageOrigin,
-  TurnInput,
-} from "./types";
-import type { BoundarySteer, HostSessionHandle } from "../session/handle";
-import { ReadOnlyLegacySession } from "../session/legacy";
-import { mirrorScheduleRow, ScheduledTurns } from "./schedule-handoff";
-import { hasPersistedPiReport } from "../session/pi-storage";
+import {
+  probePersistedDispatch,
+  sessionCapabilities,
+  type BoundarySteer,
+  type HostSessionHandle,
+  type ProcessIsolation,
+} from "../session/handle";
 import type {
   DispatchAttempt,
   InputTrigger,
   MessageStatus,
   PromptEnvelope,
-  SessionConfig,
   StreamEvent,
 } from "../session/types";
+import {
+  canPromoteQueued,
+  decideIsolationResume,
+  DeliveryQueue,
+  isInboxReport,
+  isLeadInput,
+  isUnsentInboxRow,
+  pairedPanelMessageId,
+  type DispatchResult,
+} from "./delivery-queue";
+import { beginScheduledTurn, mirrorScheduleRow, observeScheduledTurn } from "./schedule-handoff";
+import {
+  holdDeadline,
+  isAgentHeld,
+  isRetryPending,
+  type AgentDispatchPhase,
+  type AgentEntry,
+  type AgentRuntimeInfo,
+  type DispatchCallbacks,
+  type ForwardRef,
+  type LeadOutage,
+  type ManualInputAdmission,
+  type Message,
+  type MessageOrigin,
+  type ProjectLink,
+} from "./types";
 
-export type AcpInterruption = {
-  isolated: Promise<void>;
-  retry?: PromptEnvelope;
-  refusalText: string;
-};
-
-// Only a fresh, unfinished input can be retried. Progress and report receipts
-// require continuation on the new process so accepted work is never replayed.
-export function acpResume(
-  input: TurnInput | undefined,
-  envelope: PromptEnvelope | undefined,
-  { available, repeated, progress }: { available: boolean; repeated: boolean; progress: boolean },
-): PromptEnvelope | "continue" | undefined {
-  if (
-    !available ||
-    repeated ||
-    !envelope ||
-    !input ||
-    input.stopped ||
-    input.finished ||
-    input.recovery
-  )
-    return;
-  return progress || envelope.reportId ? "continue" : envelope;
-}
-
-type DispatchResult = "done" | "error" | "outcome_unknown";
+export { canPromoteQueued, decideIsolationResume, isLeadInput };
 
 type ManualInput = Pick<Message, "images" | "forwardRef" | "quote"> & {
   attachmentIds?: string[];
@@ -87,7 +76,7 @@ interface DispatchPort {
     patch?: { quote: null },
   ): void;
   forgetChanges(rows: Message[]): void;
-  beginTurn(entry: AgentEntry, envelope: PromptEnvelope): SessionConfig["backend"];
+  beginTurn(entry: AgentEntry, envelope: PromptEnvelope): void;
   openReply(entry: AgentEntry): void;
   endTurn(entry: AgentEntry, settleReply?: boolean): void;
   replaceSteeredReply(entry: AgentEntry, msg: Message): void;
@@ -102,51 +91,6 @@ export function makeUserMessage(
   return { id, kind: "user", agentId: null, content, timestamp, status, ...rest };
 }
 
-function queuedFor(agentId: string, includeSteered = true): (msg: Message) => boolean {
-  return (msg) =>
-    msg.status === "queued" && msg.queuedFor === agentId && (includeSteered || !msg.steering);
-}
-
-export function isLeadInput(from: MessageOrigin | undefined): boolean {
-  return from?.role === "lead" || from?.role === "panel";
-}
-
-// The browser gets this predicate, not the stored prompt (which can contain private panel context).
-export function canPromoteQueued(msg: Message): boolean {
-  const envelope = msg.queuedEnvelope;
-  return !!(
-    msg.kind === "user" &&
-    msg.status === "queued" &&
-    msg.queuedFor &&
-    !msg.from &&
-    !msg.steering &&
-    !msg.localCommand &&
-    !msg.dispatchAttempt &&
-    envelope &&
-    !envelope.reportId &&
-    envelope.panelContext === undefined &&
-    !envelope.text.trimStart().startsWith("/") &&
-    !msg.content
-      .replace(/(?:^|\s)@\S+\s*/, " ")
-      .trimStart()
-      .startsWith("/")
-  );
-}
-
-function isInboxReport(msg: Message): boolean {
-  return !!msg.queuedEnvelope?.reportId && msg.queuedEnvelope.panelContext === undefined;
-}
-
-function isUnsentInboxRow(msg: Message | undefined): msg is Message {
-  return (
-    !!msg && msg.status === "queued" && !msg.steering && !msg.dispatchAttempt && isInboxReport(msg)
-  );
-}
-
-function pairedPanelMessageId(userMessageId: string): string {
-  return `${userMessageId}:panel`;
-}
-
 function inputTrigger(input?: Message): InputTrigger {
   const role = input?.from?.role;
   return !input || role === "panel" ? "system" : (role ?? "user");
@@ -156,16 +100,10 @@ export function genId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-// Queue rows are the durable source of truth, in transcript order. Fences here
-// only describe the currently attached sessions; they never survive restore.
+// Queue rows live directly on persisted Messages in transcript order, while DeliveryQueue
+// owns the single write path for delivery fields and runtime-only turn promotion bindings.
 export class WorkspaceDispatcher {
-  private readonly scheduledTurns = new ScheduledTurns();
-  private readonly openings = new WeakMap<AgentEntry, OpeningPrompt>();
-  private readonly resumeAcp = new WeakMap<AgentEntry, PromptEnvelope | "continue">();
-  private readonly resumedInputs = new WeakSet<TurnInput>();
-  private readonly recoveryProbes = new WeakSet<AgentEntry>();
-  private readonly promotedTurns = new Map<Message, string>();
-  private readonly activeReports = new WeakMap<AgentEntry, string>();
+  private readonly queue = new DeliveryQueue(() => this.workspace.messages);
   private readonly retiredReportAgents = new Map<string, Promise<void>>();
 
   constructor(
@@ -174,20 +112,66 @@ export class WorkspaceDispatcher {
     private readonly cb?: DispatchCallbacks,
   ) {}
 
-  opening(entry: AgentEntry): Readonly<OpeningPrompt> | undefined {
-    return this.openings.get(entry);
+  opening(
+    entry: AgentEntry,
+  ): Extract<AgentDispatchPhase, { readonly kind: "opening" }> | undefined {
+    return entry.dispatch.phase.kind === "opening" ? entry.dispatch.phase : undefined;
+  }
+
+  private clearOpening(entry: AgentEntry): void {
+    if (entry.dispatch.phase.kind !== "opening") return;
+    clearTimeout(entry.dispatch.phase.deliveryTimer);
+    entry.dispatch.phase = { kind: "idle" };
+  }
+
+  private scheduleDequeue(entry: AgentEntry, delayMs: number, run: () => void): void {
+    clearTimeout(entry.dispatch.dequeueTimer);
+    entry.dispatch.dequeueTimer = setTimeout(() => {
+      entry.dispatch.dequeueTimer = undefined;
+      if (this.port.isDisposed() || this.workspace.agents.get(entry.info.id) !== entry) return;
+      run();
+    }, delayMs);
+  }
+
+  scheduleDequeueLater(entry: AgentEntry): void {
+    this.scheduleDequeue(entry, 0, () => this.dequeueNext(entry.info.id));
+  }
+
+  clearTimers(entry: AgentEntry): void {
+    clearTimeout(entry.dispatch.dequeueTimer);
+    entry.dispatch.dequeueTimer = undefined;
+    if (entry.dispatch.phase.kind === "opening") {
+      clearTimeout(entry.dispatch.phase.deliveryTimer);
+      entry.dispatch.phase.deliveryTimer = undefined;
+    }
   }
 
   replyOpened(entry: AgentEntry): void {
-    const opening = this.openings.get(entry);
-    if (opening) opening.replied = true;
+    const opening = this.opening(entry);
+    if (opening) {
+      opening.replied = true;
+      clearTimeout(opening.deliveryTimer);
+      opening.deliveryTimer = undefined;
+    }
   }
 
   isHandlingReport(entry: AgentEntry, reportId: string): boolean {
     return (
       this.opening(entry)?.envelope.reportId === reportId ||
-      this.activeReports.get(entry) === reportId
+      entry.dispatch.activeReportId === reportId
     );
+  }
+
+  hasAnyQueued(): boolean {
+    return this.queue.hasAnyQueued();
+  }
+
+  hasActiveForAgent(agentId: string): boolean {
+    return this.queue.hasActiveForAgent(agentId);
+  }
+
+  clearRuntimeState(): void {
+    this.queue.clearRuntimeState();
   }
 
   isWritable(): boolean {
@@ -203,20 +187,20 @@ export class WorkspaceDispatcher {
   }
 
   finishReply(entry: AgentEntry): void {
-    this.scheduledTurns.observe(this.cb?.schedules, this.workspace.id, entry, true);
+    observeScheduledTurn(this.cb?.schedules, this.workspace.id, entry, true);
     // A terminal event can arrive before send() has resolved. Leave the
     // input fenced until its receipt arrives, then notify idle after settlement.
     if (this.opening(entry)?.input) return;
-    if (entry.session.getState().config.backend === "codex") this.settleActiveReport(entry);
-    this.openings.delete(entry);
+    if (!sessionCapabilities(entry.session).explicitSettlement) this.settleActiveReport(entry);
+    this.clearOpening(entry);
     this.port.endTurn(entry);
-    setTimeout(() => this.afterTurn(entry.info.id), 0);
+    this.scheduleDequeue(entry, 0, () => this.afterTurn(entry.info.id));
   }
 
   attachSession(agentId: string, session: HostSessionHandle): void {
     session.on("session_checkpoint", () => {
       const entry = this.workspace.agents.get(agentId);
-      if (!entry || !this.recoveryProbes.has(entry)) this.cb?.onSaveNow?.();
+      if (!entry || entry.dispatch.phase.kind !== "probing_recovery") this.cb?.onSaveNow?.();
     });
     // A first-input disk proof is durable recovery state, not turn completion.
     // Save it even while a report recovery probe owns the dispatch fence.
@@ -258,18 +242,18 @@ export class WorkspaceDispatcher {
       this.cb?.onAgentUpdated?.(this.workspace.id, this.workspace.agentInfo(entry), true);
       // Before Pi claims the boundary, no write was possible. A claimed input
       // stays fenced until its own native receipt, even when Stop wins the race.
-      for (const [msg, turnId] of this.promotedTurns) {
-        if (msg.queuedFor === agentId && msg.status === "queued" && turnId !== session.steerTurnId)
-          this.requeueUnsent(msg);
+      for (const stale of this.queue.stalePromotions(agentId, session.steerTurnId)) {
+        this.requeueUnsent(stale);
       }
     });
     session.on("wakeDue", () => this.dequeueNext(agentId));
   }
 
   removingAgent(entry: AgentEntry): void {
+    this.clearTimers(entry);
     const opening = this.opening(entry);
     if (opening?.envelope.reportId && opening.input) {
-      this.openings.delete(entry);
+      this.clearOpening(entry);
       if (!opening.writeClaimed) this.requeueUnsent(opening.input);
     } else {
       this.cancelOpeningPrompt(entry, "Agent removed");
@@ -277,11 +261,7 @@ export class WorkspaceDispatcher {
   }
 
   trackRemovedAgent(agentId: string, cleanup: Promise<void>): void {
-    if (
-      this.workspace.messages.some(
-        (m) => m.queuedFor === agentId && m.status === "dispatching" && m.dispatchAttempt?.reportId,
-      )
-    ) {
+    if (this.queue.hasDispatchingReportForAgent(agentId)) {
       this.retiredReportAgents.set(agentId, cleanup);
       void cleanup.finally(() => this.retiredReportAgents.delete(agentId)).catch(() => {});
     }
@@ -291,21 +271,29 @@ export class WorkspaceDispatcher {
     // What another session sent waits for the agent that takes over; the
     // sender was told it was queued and expects an answer.
     const heir = this.workspace.resolveAgent();
-    const queued = this.workspace.messages.filter(queuedFor(agentId));
-    for (const m of queued) {
-      this.promotedTurns.delete(m);
-      if (heir && m.from) m.queuedFor = heir.info.id;
-      else if (m.queuedEnvelope?.reportId) delete m.queuedFor;
-      else continue;
-      delete m.steering;
-      this.port.updateInput(m);
+    const queued = this.queue.listQueuedForAgent(agentId);
+    const dropped: string[] = [];
+    for (const msg of queued) {
+      if (heir && msg.from) {
+        this.queue.assignAgent(msg, heir.info.id);
+        this.queue.requeue(msg);
+        this.port.updateInput(msg);
+      } else if (msg.queuedEnvelope?.reportId) {
+        this.queue.assignAgent(msg, undefined);
+        this.queue.requeue(msg);
+        this.port.updateInput(msg);
+      } else {
+        this.queue.cancel(msg, true);
+        dropped.push(msg.id);
+      }
     }
-    const dropped = queued.filter((m) => m.queuedFor === agentId).map((m) => m.id);
-    this.workspace.messages = this.workspace.messages.filter((m) => !dropped.includes(m.id));
+    if (dropped.length) {
+      const droppedSet = new Set(dropped);
+      this.workspace.messages = this.workspace.messages.filter((m) => !droppedSet.has(m.id));
+    }
     if (heir && dropped.length < queued.length) {
-      setTimeout(() => this.dequeueNext(heir.info.id), 0);
+      this.scheduleDequeue(heir, 0, () => this.dequeueNext(heir.info.id));
     }
-
     return dropped;
   }
 
@@ -326,7 +314,13 @@ export class WorkspaceDispatcher {
       ...(busy && { quote }),
       queuedFor: agent.info.id,
     });
-    this.enqueueManualInput(msg, { inputId: msg.id, text: prompt, attachmentIds }, admission);
+    this.enqueueManualInput(
+      msg,
+      agent.info.id,
+      { inputId: msg.id, text: prompt, attachmentIds },
+      busy ? "queued" : "starting",
+      admission,
+    );
     const sending = busy ? undefined : this.dispatchPrompt(agent, msg.queuedEnvelope!, msg);
     onAccepted?.();
     if (sending) await sending;
@@ -338,17 +332,31 @@ export class WorkspaceDispatcher {
       forwardRef,
       queuedFor: agent.info.id,
     });
-    this.enqueueManualInput(msg, { inputId: msg.id, text: prompt }, admission);
+    this.enqueueManualInput(
+      msg,
+      agent.info.id,
+      { inputId: msg.id, text: prompt },
+      busy ? "queued" : "starting",
+      admission,
+    );
     if (!busy) await this.dispatchPrompt(agent, msg.queuedEnvelope!, msg);
   }
 
   private manualAdmission(agent: AgentEntry, pair: boolean) {
-    if (!agent.lastEnvelope && !this.resumeAcp.has(agent)) this.dropRetry(agent);
-    const retried = agent.retryPending && !agent.session.isRunning && this.retryLast(agent.info.id);
+    if (agent.dispatch.hold.kind === "rate_limit_retry" && !agent.dispatch.hold.envelope) {
+      this.dropRetry(agent);
+    }
+    const retried =
+      isRetryPending(agent.dispatch.hold) &&
+      !agent.session.isRunning &&
+      this.retryLast(agent.info.id);
     const admission = this.port.prepareManualInput(agent.info.id, pair);
     const paired = admission?.panelContext;
     const busy =
-      retried || this.dispatchHeld(agent) || this.held(agent) || this.hasQueued(agent, !!paired);
+      retried ||
+      this.dispatchHeld(agent) ||
+      this.held(agent) ||
+      this.queue.hasQueued(agent.info.id, { skipInboxReports: !!paired });
     return { admission, busy };
   }
 
@@ -360,7 +368,7 @@ export class WorkspaceDispatcher {
 
   promoteQueuedToCurrentTurn(messageId: string, expectedTurnId: string): boolean {
     const msg = this.workspace.findMessage(messageId);
-    const agent = msg?.queuedFor && this.workspace.agents.get(msg.queuedFor);
+    const agent = msg?.queuedFor ? this.workspace.agents.get(msg.queuedFor) : undefined;
     if (
       !msg ||
       !agent ||
@@ -373,16 +381,17 @@ export class WorkspaceDispatcher {
     const direct = !!agent.session.steer;
     if (!direct && !agent.session.setBoundarySteerSource) return false;
 
-    msg.steering = true;
-    this.promotedTurns.set(msg, expectedTurnId);
+    const rollback = this.queue.promote(msg, expectedTurnId, direct);
+    if (!rollback) return false;
     try {
       // Codex writes immediately; after a Hub crash it cannot prove non-delivery.
       // Pi persists this same fence later, inside the actual boundary write.
-      if (direct) this.persistWriteClaim(msg);
+      if (direct) {
+        this.workspace.touch([msg.id]);
+        this.cb?.onSaveNow?.();
+      }
     } catch (error) {
-      msg.status = "queued";
-      delete msg.steering;
-      this.promotedTurns.delete(msg);
+      rollback();
       throw error;
     }
     this.port.updateInput(msg);
@@ -400,7 +409,7 @@ export class WorkspaceDispatcher {
       agent.session.isRunning &&
       agent.session.canSteer !== false &&
       !this.held(agent) &&
-      !this.workspace.messages.some(queuedFor(agent.info.id, false))
+      !this.queue.hasQueued(agent.info.id, { includeSteered: false })
     );
   }
 
@@ -411,31 +420,18 @@ export class WorkspaceDispatcher {
   ): BoundarySteer | undefined {
     const entry = this.workspace.agents.get(agentId);
     const available = () =>
-      entry &&
+      !!entry &&
       this.workspace.agents.get(agentId)?.session === session &&
       this.canDequeue() &&
       !this.workspace.leadOutage &&
       !this.held(entry) &&
-      !this.opening(entry) &&
-      !this.recoveryProbes.has(entry);
+      entry.dispatch.phase.kind === "idle";
     if (!available()) return;
-    const pending = queuedFor(agentId);
     const turnId = session.steerTurnId;
-    const promoted = (msg: Message) => !!turnId && this.promotedTurns.get(msg) === turnId;
-    // An ACP steer invalidates its prompt cache binding, so only user promotions cross its boundary.
-    const msg =
-      this.workspace.messages.find((m) => pending(m) && promoted(m)) ??
-      (explicitOnly ? undefined : this.workspace.messages.find(pending));
-    const envelope = msg?.queuedEnvelope;
-    if (
-      !msg ||
-      (!msg.from && !promoted(msg)) ||
-      !envelope ||
-      envelope.reportId ||
-      envelope.panelContext !== undefined ||
-      envelope.text.trimStart().startsWith("/")
-    )
-      return;
+    const msg = this.queue.nextForBoundarySteer(agentId, turnId, explicitOnly);
+    if (!msg) return;
+    const envelope = msg.queuedEnvelope ?? { inputId: msg.id, text: msg.content };
+    const promotedForTurn = () => !!turnId && this.queue.isPromotedForTurn(msg, turnId);
     let claimed = false;
     let deliveryTimer: ReturnType<typeof setTimeout> | undefined;
     return {
@@ -443,22 +439,25 @@ export class WorkspaceDispatcher {
       claim: () => {
         if (
           !available() ||
-          ((explicitOnly || !msg.from) && (!promoted(msg) || session.steerTurnId !== turnId)) ||
+          ((explicitOnly || !msg.from) && (!promotedForTurn() || session.steerTurnId !== turnId)) ||
           msg.status !== "queued" ||
           msg.queuedFor !== agentId ||
           !this.workspace.messages.includes(msg)
         )
           return false;
+        const wasSteered = !!msg.steering;
+        const rollback = this.queue.claimWrite(msg);
         try {
           claimed = true;
-          this.persistWriteClaim(msg);
+          this.workspace.touch([msg.id]);
+          this.cb?.onSaveNow?.();
         } catch (error) {
           claimed = false;
-          msg.status = "queued";
+          rollback();
           throw error;
         }
         this.port.updateInput(msg);
-        if (!msg.steering) deliveryTimer = this.revealPendingDelivery(msg, available);
+        if (!wasSteered) deliveryTimer = this.revealPendingDelivery(msg, available);
         return true;
       },
       finish: (outcome) => {
@@ -466,7 +465,7 @@ export class WorkspaceDispatcher {
         // A denied/expired boundary can precede the write claim (e.g. attachment read failed).
         if (
           !(claimed && msg.status === "dispatching") &&
-          !(outcome === "rejected" && msg.status === "queued" && promoted(msg))
+          !(outcome === "rejected" && msg.status === "queued" && promotedForTurn())
         )
           return;
         claimed = false;
@@ -488,12 +487,12 @@ export class WorkspaceDispatcher {
         expectedTurnId,
       );
     } catch {
-      if (msg.steering && this.promotedTurns.get(msg) === expectedTurnId)
+      if (this.queue.matchesActiveSteer(msg, expectedTurnId))
         this.completeDispatch(msg, "outcome_unknown");
       return;
     }
     // An earlier request may settle after the same row was returned and promoted again.
-    if (taken || !msg.steering || this.promotedTurns.get(msg) !== expectedTurnId) return;
+    if (taken || !this.queue.matchesActiveSteer(msg, expectedTurnId)) return;
     this.requeueUnsent(msg);
     this.dequeueNext(agent.info.id);
   }
@@ -502,14 +501,8 @@ export class WorkspaceDispatcher {
   // of its own under it.
   private steered(agentId: string, inputId: string): void {
     const entry = this.workspace.agents.get(agentId);
-    const msg = this.workspace.messages.find((m) => m.id === inputId);
-    if (
-      !entry ||
-      !msg ||
-      msg.queuedFor !== agentId ||
-      (!msg.steering && msg.status !== "dispatching")
-    )
-      return;
+    const msg = this.workspace.findMessage(inputId);
+    if (!entry || !msg || !this.queue.canReceiveSteerRead(agentId, msg)) return;
     this.completeDispatch(msg, "done");
     this.port.replaceSteeredReply(entry, msg);
   }
@@ -517,10 +510,11 @@ export class WorkspaceDispatcher {
   // Steered messages a turn ended without reading: the queue's again, and
   // it runs them next, except Lead messages for a session that no longer reports.
   private unread(ids: string[]): void {
-    const back = this.workspace.messages.filter((m) => m.steering && ids.includes(m.id));
-    for (const m of back) {
+    for (const m of this.queue.steeredWithIds(ids)) {
       if (isLeadInput(m.from) && this.workspace.projectLink?.unreported) {
-        this.workspace.messages.splice(this.workspace.messages.indexOf(m), 1);
+        this.queue.cancel(m, true);
+        const idx = this.workspace.messages.indexOf(m);
+        if (idx >= 0) this.workspace.messages.splice(idx, 1);
         this.cb?.onMessageRemoved?.(this.workspace.id, m.id);
       } else {
         this.requeueUnsent(m);
@@ -537,7 +531,7 @@ export class WorkspaceDispatcher {
     const agent = this.workspace.resolveAgent();
     if (!agent) throw new Error(`"${this.workspace.name}" has no agent to take the message`);
     const paused = this.held(agent);
-    const waiting = this.workspace.messages.some(queuedFor(agent.info.id, false));
+    const waiting = this.queue.hasQueued(agent.info.id, { includeSteered: false });
     const queued = !!this.workspace.leadOutage || this.dispatchHeld(agent) || paused || waiting;
     const steering = !this.workspace.leadOutage && queued && this.steerable(agent);
     const msg = makeUserMessage(text, queued ? "queued" : "starting", {
@@ -545,7 +539,12 @@ export class WorkspaceDispatcher {
       queuedFor: agent.info.id,
       ...(steering && { steering: true }),
     });
-    this.enqueue(msg, { inputId: msg.id, text: prompt });
+    this.enqueue(
+      msg,
+      agent.info.id,
+      { inputId: msg.id, text: prompt },
+      steering ? "steering" : queued ? "queued" : "starting",
+    );
     if (!queued) {
       void this.dispatchPrompt(agent, msg.queuedEnvelope!, msg);
       return "sent";
@@ -556,10 +555,10 @@ export class WorkspaceDispatcher {
   }
 
   // Choose the surface once so a fresh transcript and a live reader see the same status.
-  private revealPendingDelivery(input: Message, isCurrent: () => boolean | undefined) {
+  private revealPendingDelivery(input: Message, isCurrent: () => boolean) {
     return setTimeout(() => {
-      if (!isCurrent() || (input.status !== "starting" && input.status !== "dispatching")) return;
-      input.pendingDelivery = input.status === "starting" ? "starting" : "sending";
+      if (!isCurrent()) return;
+      if (!this.queue.revealPending(input)) return;
       this.port.updateInput(input);
     }, 350);
   }
@@ -575,33 +574,43 @@ export class WorkspaceDispatcher {
     const envelope =
       typeof prompt === "string" ? { inputId: genId("input"), text: prompt } : prompt;
     const outage = envelope.recovery ? this.workspace.leadOutage : undefined;
-    const opening = { envelope, input, writeClaimed: false, replied: false };
-    this.scheduledTurns.begin(agent, input);
-    this.openings.set(agent, opening);
-    agent.lastEnvelope = envelope.reportId || input?.triggerId ? undefined : envelope;
+    const opening: Extract<AgentDispatchPhase, { readonly kind: "opening" }> = {
+      kind: "opening",
+      envelope,
+      input,
+      writeClaimed: false,
+      replied: false,
+    };
+    beginScheduledTurn(agent, input);
+    this.clearOpening(agent);
+    agent.dispatch.phase = opening;
+    agent.dispatch.lastEnvelope = envelope.reportId || input?.triggerId ? undefined : envelope;
     if (input) {
-      input.queuedEnvelope ??= envelope;
-      if (!input.from) agent.pendingTurnFailures = undefined;
-      agent.input = { id: input.id, replies: [], ...(envelope.recovery && { recovery: true }) };
-      if (input.from) agent.delivered = agent.input;
+      if (!input.from) agent.turns.pendingFailures = [];
+      agent.turns.input = {
+        id: input.id,
+        replies: [],
+        ...(envelope.recovery && { recovery: true }),
+      };
+      if (input.from) agent.turns.delivered = agent.turns.input;
     }
-    const backend = this.port.beginTurn(agent, envelope);
+    const caps = sessionCapabilities(agent.session);
+    this.port.beginTurn(agent, envelope);
 
-    let deliveryTimer: ReturnType<typeof setTimeout> | undefined;
     const isOpeningReply = () => this.opening(agent) === opening && !opening.replied;
     try {
-      if (input?.status === "queued") {
-        input.status = "starting";
+      if (input && this.queue.markStarting(input)) {
         this.port.updateInput(input);
       }
-      if (input?.status === "starting")
-        deliveryTimer = this.revealPendingDelivery(input, isOpeningReply);
+      if (input?.status === "starting") {
+        opening.deliveryTimer = this.revealPendingDelivery(input, isOpeningReply);
+      }
       if (banner) {
         this.port.openReply(agent);
         agent.handler(banner);
       }
       const receipt = await agent.session.send(
-        backend === "pi" || backend === "codex" ? { ...envelope, trigger } : envelope.text,
+        caps.acceptsEnvelope ? { ...envelope, trigger } : envelope.text,
         {
           onBeforeWrite: (attempt) => {
             this.assertWritable();
@@ -632,7 +641,7 @@ export class WorkspaceDispatcher {
           receipt?.disposition === "rejected"
         ) {
           const heir = this.workspace.resolveAgent();
-          input.queuedFor = heir?.info.id;
+          this.queue.assignAgent(input, heir?.info.id);
           this.requeueUnsent(input);
           if (heir) this.dequeueNext(heir.info.id);
         }
@@ -646,17 +655,17 @@ export class WorkspaceDispatcher {
           !(envelope.reportId && envelope.reportId === this.workspace.leadOutage?.batch?.id)
         ) {
           this.requeueUnsent(input);
-          this.openings.delete(agent);
+          this.clearOpening(agent);
           this.settleIdleReply(agent);
-          setTimeout(() => this.dequeueNext(agent.info.id), 100);
+          this.scheduleDequeue(agent, 100, () => this.dequeueNext(agent.info.id));
         } else {
           this.failDispatch(agent, input, "error", receipt.error ?? "Prompt rejected");
         }
       } else if (receipt?.disposition !== "started") {
         const handled = receipt?.disposition === "handled";
         this.acceptDispatch(agent, envelope.inputId, !handled);
-        if (handled) this.activeReports.delete(agent);
-        if (backend === "codex" && !agent.session.isRunning) this.settleActiveReport(agent);
+        if (handled) agent.dispatch.activeReportId = undefined;
+        if (!caps.explicitSettlement && !agent.session.isRunning) this.settleActiveReport(agent);
         this.settleIdleReply(agent);
       }
     } catch (err) {
@@ -669,30 +678,31 @@ export class WorkspaceDispatcher {
       );
     } finally {
       // A Pi `started` RPC receipt can precede proof of acceptance.
-      if (!isOpeningReply()) clearTimeout(deliveryTimer);
+      if (!isOpeningReply()) {
+        clearTimeout(opening.deliveryTimer);
+        opening.deliveryTimer = undefined;
+      }
     }
   }
 
   // Restart recovery treats a durable claim as non-replayable without contrary
   // evidence. Only idle sends supply native attempt evidence for a report probe.
   private persistWriteClaim(input?: Message, attempt?: DispatchAttempt): void {
-    if (input) {
-      this.workspace.touch([input.id]);
-      if (attempt) input.dispatchAttempt = attempt;
-      input.status = "dispatching";
+    const rollback = input ? this.queue.claimWrite(input, attempt) : undefined;
+    if (input) this.workspace.touch([input.id]);
+    try {
+      this.cb?.onSaveNow?.();
+    } catch (error) {
+      rollback?.();
+      throw error;
     }
-    this.cb?.onSaveNow?.();
   }
 
   // Persist proof of non-delivery before publishing the renewed queue affordance
   // or mirroring the report journal. Keep the row in its original FIFO position.
   private requeueUnsent(msg: Message): void {
     this.workspace.touch([msg.id]);
-    msg.status = "queued";
-    this.promotedTurns.delete(msg);
-    delete msg.steering;
-    delete msg.pendingDelivery;
-    delete msg.dispatchAttempt;
+    this.queue.requeue(msg);
     this.cb?.onSaveNow?.();
     if (msg.queuedEnvelope?.reportId)
       this.cb?.onReportDeliveryState?.(msg.queuedEnvelope.reportId, "enqueued");
@@ -701,12 +711,15 @@ export class WorkspaceDispatcher {
 
   private enqueueManualInput(
     msg: Message,
+    agentId: string,
     envelope: PromptEnvelope,
+    mode: "queued" | "starting",
     admission?: ManualInputAdmission,
   ): void {
     const paired = admission?.panelContext;
     this.enqueue(
       msg,
+      agentId,
       paired
         ? {
             ...envelope,
@@ -715,13 +728,20 @@ export class WorkspaceDispatcher {
             recovery: paired.recovery,
           }
         : envelope,
+      mode,
       admission,
     );
   }
 
-  private enqueue(msg: Message, envelope: PromptEnvelope, admission?: ManualInputAdmission): void {
+  private enqueue(
+    msg: Message,
+    agentId: string | undefined,
+    envelope: PromptEnvelope,
+    mode: "queued" | "starting" | "steering",
+    admission?: ManualInputAdmission,
+  ): void {
     this.assertWritable();
-    msg.queuedEnvelope = envelope;
+    this.queue.admit(msg, agentId, envelope, mode);
     const panelMessage: Message | undefined =
       envelope.panelContext === undefined
         ? undefined
@@ -760,27 +780,14 @@ export class WorkspaceDispatcher {
     for (const message of messages) this.cb?.onNewMessage(this.workspace.id, message);
   }
 
-  private setTerminalInput(msg: Message, status: DispatchResult): { quote: null } | undefined {
-    const quote = msg.quote ? { quote: null } : undefined;
-    msg.status = status;
-    delete msg.pendingDelivery;
-    delete msg.queuedEnvelope;
-    delete msg.queuedFor;
-    delete msg.quote;
-    this.promotedTurns.delete(msg);
-    delete msg.steering;
-    return quote;
-  }
-
   private completeDispatch(
     msg: Message,
     status: DispatchResult,
     errorMessage?: string,
     beforeBroadcast?: () => void,
   ): void {
-    const reportId = msg.dispatchAttempt?.reportId ?? msg.queuedEnvelope?.reportId;
     this.workspace.touch([msg.id]);
-    const quote = this.setTerminalInput(msg, status);
+    const { quote, reportId } = this.queue.settle(msg, status);
     this.cb?.onSaveNow?.();
     if (msg.triggerId && this.cb?.schedules)
       mirrorScheduleRow(this.cb.schedules, this.workspace.id, msg);
@@ -801,25 +808,24 @@ export class WorkspaceDispatcher {
       if (started && entry.session.isRunning && !opening.replied) this.port.openReply(entry);
     };
     if (opening.input) {
-      if (opening.envelope.reportId) this.activeReports.set(entry, opening.envelope.reportId);
-      else this.activeReports.delete(entry);
+      entry.dispatch.activeReportId = opening.envelope.reportId;
       // Commit the receipt first, then announce the replacement before clearing the pending row.
       this.completeDispatch(opening.input, "done", undefined, openReply);
-      this.scheduledTurns.observe(this.cb?.schedules, this.workspace.id, entry, false);
+      observeScheduledTurn(this.cb?.schedules, this.workspace.id, entry, false);
     } else {
       openReply();
     }
-    this.openings.delete(entry);
-    setTimeout(() => this.dequeueNext(entry.info.id), 0);
+    this.clearOpening(entry);
+    this.scheduleDequeue(entry, 0, () => this.dequeueNext(entry.info.id));
   }
 
   private settleActiveReport(entry: AgentEntry): void {
-    const reportId = this.activeReports.get(entry);
+    const reportId = entry.dispatch.activeReportId;
     if (!reportId) return;
     this.cb?.onReportDeliveryState?.(reportId, "settled", {
       settledAt: Date.now(),
     });
-    this.activeReports.delete(entry);
+    entry.dispatch.activeReportId = undefined;
   }
 
   private failDispatch(
@@ -829,15 +835,15 @@ export class WorkspaceDispatcher {
     reason: string,
   ): void {
     if (msg) {
-      entry.lastEnvelope = undefined;
+      entry.dispatch.lastEnvelope = undefined;
       this.completeDispatch(msg, status, reason);
     }
     const replied = this.opening(entry)?.replied;
-    this.openings.delete(entry);
-    if (status === "error" && !this.port.isDisposed() && (!replied || entry.currentMsg))
+    this.clearOpening(entry);
+    if (status === "error" && !this.port.isDisposed() && (!replied || entry.live.currentMsg))
       entry.handler({ kind: "error", content: `[send failed] ${reason}` });
-    else if (!entry.currentMsg) this.settleIdleReply(entry);
-    setTimeout(() => this.dequeueNext(entry.info.id), 0);
+    else if (!entry.live.currentMsg) this.settleIdleReply(entry);
+    this.scheduleDequeue(entry, 0, () => this.dequeueNext(entry.info.id));
   }
 
   private settleIdleReply(entry: AgentEntry): void {
@@ -847,17 +853,15 @@ export class WorkspaceDispatcher {
   cancelOpeningPrompt(entry: AgentEntry, reason: string): void {
     const opening = this.opening(entry);
     if (!opening) return;
-    this.openings.delete(entry);
-    entry.lastEnvelope = undefined;
+    this.clearOpening(entry);
+    entry.dispatch.lastEnvelope = undefined;
     const input = opening.input;
     if (input?.status === "starting") this.completeDispatch(input, "error", reason);
     else if (input?.status === "dispatching") this.completeDispatch(input, "outcome_unknown");
   }
 
   findRecoveryInput(reportId: string): Message | undefined {
-    return this.workspace.messages.find(
-      (m) => (m.dispatchAttempt?.reportId ?? m.queuedEnvelope?.reportId) === reportId,
-    );
+    return this.queue.findByReportId(reportId);
   }
 
   settleRecoveryOnHold(row: Message, restoring: boolean): void {
@@ -901,7 +905,7 @@ export class WorkspaceDispatcher {
       id: reportId,
       from: { workspaceId: this.workspace.id, name: "Network recovery", role: "panel" },
     });
-    this.enqueue(msg, envelope);
+    this.enqueue(msg, undefined, envelope, "starting");
     void this.dispatchPrompt(entry, envelope, msg);
   }
 
@@ -915,21 +919,27 @@ export class WorkspaceDispatcher {
     const existing = this.workspace.findMessage(id);
     if (existing) {
       if (existing.status === "queued" && !existing.queuedFor) {
-        existing.queuedFor = agentId;
+        const rollback = this.queue.assignAgent(existing, agentId);
+        try {
+          this.workspace.touch([existing.id]);
+          this.cb?.onSaveNow?.();
+        } catch (error) {
+          rollback();
+          throw error;
+        }
         this.port.updateInput(existing);
-        this.cb?.onSaveNow?.();
       }
       return existing;
     }
     const msg = makeUserMessage(content, "queued", { id, queuedFor: agentId, from });
-    this.enqueue(msg, envelope);
+    this.enqueue(msg, agentId, envelope, "queued");
     return msg;
   }
 
   settleStartingOnRestore(): void {
+    const batch = this.workspace.leadOutage?.batch;
     for (const msg of this.workspace.messages) {
       // Recovery restore settles the batch and its unwritten input together.
-      const batch = this.workspace.leadOutage?.batch;
       if (msg.status === "starting" && !(batch && msg.queuedEnvelope?.reportId === batch.id))
         this.completeDispatch(
           msg,
@@ -965,19 +975,13 @@ export class WorkspaceDispatcher {
           !attempt?.reportId
         )
           return;
-        const found = hasPersistedPiReport(attempt, this.workspace.normalizedCwd);
+        const found = probePersistedDispatch(attempt, this.workspace.normalizedCwd);
         this.completeDispatch(msg, found ? "done" : "outcome_unknown");
       });
       return;
     }
-    if (
-      !entry ||
-      this.recoveryProbes.has(entry) ||
-      this.opening(entry) ||
-      msg.status !== "dispatching"
-    )
-      return;
-    this.recoveryProbes.add(entry);
+    if (!entry || entry.dispatch.phase.kind !== "idle" || msg.status !== "dispatching") return;
+    entry.dispatch.phase = { kind: "probing_recovery" };
     const attempt = msg.dispatchAttempt;
     try {
       // Set the queue fence synchronously; run the probe outside the caller’s board commit.
@@ -986,7 +990,7 @@ export class WorkspaceDispatcher {
         probe &&
         attempt &&
         this.isWritable() &&
-        hasPersistedPiReport(attempt, this.workspace.normalizedCwd);
+        probePersistedDispatch(attempt, this.workspace.normalizedCwd);
       if (!this.workspace.agents.has(entry.info.id)) {
         await this.recoverDispatchingReport(msg, commit, probe);
       } else {
@@ -996,22 +1000,16 @@ export class WorkspaceDispatcher {
         });
       }
     } finally {
-      this.recoveryProbes.delete(entry);
+      if (entry.dispatch.phase.kind === "probing_recovery") {
+        entry.dispatch.phase = { kind: "idle" };
+      }
     }
-  }
-
-  private hasQueued(agent: AgentEntry, skipInboxReports = false): boolean {
-    const pending = queuedFor(agent.info.id);
-    return this.workspace.messages.some(
-      (msg) => pending(msg) && (!skipInboxReports || !isInboxReport(msg)),
-    );
   }
 
   dispatchHeld(agent: AgentEntry): boolean {
     return (
       agent.session.isRunning ||
-      !!this.opening(agent) ||
-      this.recoveryProbes.has(agent) ||
+      agent.dispatch.phase.kind !== "idle" ||
       !!agent.session.dispatchBlocked
     );
   }
@@ -1023,7 +1021,8 @@ export class WorkspaceDispatcher {
       else if (msg.status === "dispatching") this.completeDispatch(msg, "outcome_unknown");
     }
     for (const entry of this.workspace.agents.values()) {
-      this.openings.delete(entry);
+      this.clearTimers(entry);
+      this.clearOpening(entry);
       this.dropRetry(entry);
     }
   }
@@ -1032,7 +1031,12 @@ export class WorkspaceDispatcher {
   // process already up: the start slots space new ones (the server's timer).
   private afterTurn(agentId: string): void {
     const entry = this.workspace.agents.get(agentId);
-    if (entry?.retryPending && Date.now() >= (entry.pausedUntil ?? 0) && this.retryLast(agentId)) {
+    if (
+      entry &&
+      isRetryPending(entry.dispatch.hold) &&
+      Date.now() >= (holdDeadline(entry.dispatch.hold) ?? 0) &&
+      this.retryLast(agentId)
+    ) {
       return;
     }
     this.dequeueNext(agentId);
@@ -1040,12 +1044,9 @@ export class WorkspaceDispatcher {
 
   dropQueuedLeadFor(agentId: string): void {
     if (this.workspace.projectLink?.role !== "worker") return;
-    const queued = this.workspace.messages.filter(
-      (m) => m.status === "queued" && m.queuedFor === agentId && isLeadInput(m.from),
-    );
-    for (const m of queued) {
-      if (this.cancelQueued(m.id, true)) {
-        this.cb?.onMessageRemoved?.(this.workspace.id, m.id);
+    for (const msg of this.queue.listQueuedLeadForAgent(agentId)) {
+      if (this.cancelQueued(msg.id, true)) {
+        this.cb?.onMessageRemoved?.(this.workspace.id, msg.id);
       }
     }
   }
@@ -1055,24 +1056,18 @@ export class WorkspaceDispatcher {
   dequeueNext(agentId: string): void {
     const entry = this.workspace.agents.get(agentId);
     if (!this.canDequeue() || !entry || this.dispatchHeld(entry) || this.held(entry)) return;
-    const pending = queuedFor(agentId, false);
-    const paired = this.workspace.messages.find(
-      (m) => pending(m) && m.queuedEnvelope?.panelContext !== undefined,
-    );
-    if (
-      this.workspace.leadOutage &&
-      !(paired && this.workspace.leadOutage.batch?.id === paired.queuedEnvelope?.reportId)
-    )
-      return;
+    const outageBatchId = this.workspace.leadOutage
+      ? (this.workspace.leadOutage.batch?.id ?? "")
+      : undefined;
     while (true) {
-      const msg = paired ?? this.workspace.messages.find(pending);
-      if (!msg) break;
+      const msg = this.queue.nextForDequeue(agentId, outageBatchId);
+      if (!msg) {
+        if (this.workspace.leadOutage) return;
+        break;
+      }
       if (!isLeadInput(msg.from) || !this.workspace.projectLink?.unreported) {
-        void this.dispatchPrompt(
-          entry,
-          msg.queuedEnvelope ?? { inputId: msg.id, text: msg.content },
-          msg,
-        );
+        const envelope = msg.queuedEnvelope ?? { inputId: msg.id, text: msg.content };
+        void this.dispatchPrompt(entry, envelope, msg);
         return;
       }
       if (!this.cancelQueued(msg.id)) break;
@@ -1111,14 +1106,14 @@ export class WorkspaceDispatcher {
       !store ||
       ws.isArchived ||
       !ws.messagesLoaded ||
-      entry.currentMsg ||
-      (entry.runState ?? entry.session.runState ?? "idle") !== "idle" ||
-      this.hasQueued(entry)
+      entry.live.currentMsg ||
+      (entry.live.runState ?? entry.session.runState ?? "idle") !== "idle" ||
+      this.queue.hasQueued(agentId)
     )
       return;
     const due = store.claim(ws.id, agentId, ws.resolveAgent()?.info.id);
     if (!due) return;
-    if (entry.session instanceof ReadOnlyLegacySession) {
+    if (sessionCapabilities(entry.session).readOnly) {
       store.markCancelled(ws.id, due.triggerId);
       return;
     }
@@ -1135,7 +1130,7 @@ export class WorkspaceDispatcher {
     });
     const envelope = { inputId: row.id, text: `[Scheduled follow-up]\n${row.content}` };
     try {
-      this.enqueue(row, envelope);
+      this.enqueue(row, agentId, envelope, "starting");
     } catch (error) {
       store.markCancelled(ws.id, due.triggerId);
       throw error;
@@ -1148,40 +1143,54 @@ export class WorkspaceDispatcher {
   pauseAgent(agentId: string, until: number, retry = false): void {
     const entry = this.workspace.agents.get(agentId);
     if (!entry) return;
-    entry.pausedUntil = until;
-    entry.retryPending = retry;
-    if (retry) this.cb?.onAgentUpdated?.(this.workspace.id, this.workspace.agentInfo(entry), true);
+    if (retry) {
+      entry.dispatch.hold = {
+        kind: "rate_limit_retry",
+        until,
+        envelope: entry.dispatch.lastEnvelope,
+      };
+      this.cb?.onAgentUpdated?.(this.workspace.id, this.workspace.agentInfo(entry), true);
+    } else {
+      entry.dispatch.hold = { kind: "spacing", until };
+    }
   }
 
   // A spacing pause is over: lift it and move the queue. Its timer can fire
   // a millisecond before Date.now() reaches the end of the pause.
   endPause(agentId: string): void {
     const entry = this.workspace.agents.get(agentId);
-    if (!entry || entry.retryPending) return;
-    entry.pausedUntil = undefined;
+    if (!entry || entry.dispatch.hold.kind !== "spacing") return;
+    entry.dispatch.hold = { kind: "none" };
     this.dequeueNext(agentId);
   }
 
   held(entry: AgentEntry): boolean {
-    return !!entry.retryPending || (!!entry.pausedUntil && Date.now() < entry.pausedUntil);
+    return isAgentHeld(entry.dispatch.hold);
   }
 
-  isolateAcp(entry: AgentEntry, interruption: AcpInterruption, progress: boolean) {
+  handleProcessIsolation(entry: AgentEntry, isolation: ProcessIsolation, progress: boolean) {
     const { id } = entry.info;
-    const repeated = !!entry.input && this.resumedInputs.has(entry.input);
-    const resume = acpResume(entry.input, interruption.retry, {
+    const repeated = !!entry.turns.input?.isolationResumed;
+    const resume = decideIsolationResume(entry.turns.input, isolation.retry, {
       available: !this.workspace.leadOutage && !this.workspace.isArchived && this.isWritable(),
       repeated,
       progress,
     });
     if (resume) {
-      this.resumeAcp.set(entry, resume);
-      entry.retryPending = true;
+      entry.dispatch.hold =
+        resume === "continue"
+          ? { kind: "isolation_resume", source: isolation.source, mode: "continue" }
+          : {
+              kind: "isolation_resume",
+              source: isolation.source,
+              mode: "replay",
+              envelope: resume,
+            };
       this.cb?.onAgentUpdated?.(this.workspace.id, this.workspace.agentInfo(entry), true);
     }
     const active = () =>
       this.workspace.agents.get(id) === entry && !this.workspace.isArchived && this.isWritable();
-    void interruption.isolated.then(
+    void isolation.isolated.then(
       () => {
         if (active()) this.afterTurn(id);
       },
@@ -1190,7 +1199,7 @@ export class WorkspaceDispatcher {
         this.dropRetry(entry);
         if (active()) {
           this.workspace.postSystemMessage(
-            `⚠ **${entry.info.name}**: ACP process shutdown could not be confirmed. The queue is held; no prompt was sent.`,
+            `⚠ **${entry.info.name}**: ${isolation.source} process shutdown could not be confirmed. The queue is held; no prompt was sent.`,
           );
           this.cb?.onSaveNow?.();
         }
@@ -1200,46 +1209,49 @@ export class WorkspaceDispatcher {
   }
 
   dropRetry(entry: AgentEntry): void {
-    this.resumeAcp.delete(entry);
-    if (!entry.retryPending) return;
-    entry.retryPending = false;
-    entry.pausedUntil = undefined;
+    if (!isRetryPending(entry.dispatch.hold)) return;
+    entry.dispatch.hold = { kind: "none" };
     this.cb?.onAgentUpdated?.(this.workspace.id, this.workspace.agentInfo(entry));
   }
 
-  // Rate-limit recovery, if a retry is still pending (a stop or an archive
-  // drops it): re-dispatch the last prompt, or tell the agent to carry on
-  // when the turn cut was one the CLI started. A turn running now keeps it
-  // pending; it goes when that turn ends.
+  // Rate-limit or process-isolation recovery, if a retry is still pending (a stop or
+  // an archive drops it): re-dispatch the last prompt, or tell the agent to carry on
+  // when the turn cut was one the CLI started. A turn running now keeps it pending;
+  // it goes when that turn ends.
   retryLast(agentId: string): boolean {
     const entry = this.workspace.agents.get(agentId);
-    if (!this.canDequeue() || !entry?.retryPending || this.dispatchHeld(entry)) return false;
-    const acp = this.resumeAcp.get(entry);
+    if (
+      !this.canDequeue() ||
+      !entry ||
+      !isRetryPending(entry.dispatch.hold) ||
+      this.dispatchHeld(entry)
+    )
+      return false;
+    const hold = entry.dispatch.hold;
     this.dropRetry(entry);
-    if (acp) {
-      if (this.workspace.leadOutage || entry.input?.stopped) return false;
-      if (entry.input) this.resumedInputs.add(entry.input);
-      const replay = acp !== "continue";
+    if (hold.kind === "isolation_resume") {
+      if (this.workspace.leadOutage || entry.turns.input?.stopped) return false;
+      if (entry.turns.input) entry.turns.input.isolationResumed = true;
+      const replay = hold.mode === "replay" ? hold.envelope : undefined;
       this.workspace.postSystemMessage(
-        `↻ **${entry.info.name}**: ACP interrupted the turn. ${replay ? "Retrying the original input once" : "Resuming once without repeating completed actions"} on a fresh process.`,
+        `↻ **${entry.info.name}**: ${hold.source} interrupted the turn. ${replay ? "Retrying the original input once" : "Resuming once without repeating completed actions"} on a fresh process.`,
       );
       void this.dispatchPrompt(
         entry,
-        replay
-          ? acp
-          : "[From the panel] ACP interrupted your turn. Continue where you left off. Do not repeat completed actions.",
+        replay ??
+          `[From the panel] ${hold.source} interrupted your turn. Continue where you left off. Do not repeat completed actions.`,
         undefined,
         undefined,
         "retry",
       );
       return true;
     }
-    if (entry.lastEnvelope) {
-      void this.dispatchPrompt(entry, entry.lastEnvelope, undefined, undefined, "retry");
+    if (hold.envelope) {
+      void this.dispatchPrompt(entry, hold.envelope, undefined, undefined, "retry");
       return true;
     }
     // A message waiting for the agent resumes it as well as a carry-on.
-    if (this.workspace.messages.some(queuedFor(agentId))) return false;
+    if (this.queue.hasQueued(agentId)) return false;
     this.workspace.postSystemMessage(
       `↻ **${entry.info.name}** was told to carry on where the usage limit cut it off.`,
     );
@@ -1251,7 +1263,7 @@ export class WorkspaceDispatcher {
       "retry",
     );
     // Cut off again, it is told to carry on again, not as a prompt of ours.
-    entry.lastEnvelope = undefined;
+    entry.dispatch.lastEnvelope = undefined;
     return true;
   }
 
@@ -1260,19 +1272,18 @@ export class WorkspaceDispatcher {
   // A steered one is the running turn's already: only a stop that ends the
   // turn with it (`evenSteered`) takes it back.
   cancelQueued(messageId: string, evenSteered = false): boolean {
-    const idx = this.workspace.messages.findIndex(
-      (m) => m.id === messageId && m.status === "queued" && (evenSteered || !m.steering),
-    );
-    if (idx < 0) return false;
-    const [removed] = this.workspace.messages.splice(idx, 1);
-    this.promotedTurns.delete(removed);
-    if (removed.queuedEnvelope?.panelContext !== undefined) {
+    const removed = this.workspace.findMessage(messageId);
+    if (!removed || !this.queue.cancel(removed, evenSteered)) return false;
+    const envelope = removed.queuedEnvelope;
+    const idx = this.workspace.messages.indexOf(removed);
+    if (idx >= 0) this.workspace.messages.splice(idx, 1);
+    if (envelope?.panelContext !== undefined) {
       const panelId = pairedPanelMessageId(removed.id);
       const panelIndex = this.workspace.messages.findIndex((msg) => msg.id === panelId);
       if (panelIndex >= 0) this.workspace.messages.splice(panelIndex, 1);
       this.cb?.onMessageRemoved?.(this.workspace.id, panelId);
     }
-    const reportId = removed.queuedEnvelope?.reportId ?? removed.dispatchAttempt?.reportId;
+    const reportId = envelope?.reportId ?? removed.dispatchAttempt?.reportId;
     if (reportId) {
       this.cb?.onSaveNow?.();
       this.cb?.onReportDeliveryState?.(reportId, "error", {
@@ -1284,12 +1295,10 @@ export class WorkspaceDispatcher {
 
   restoreQueue(agentIds: ReadonlySet<string>): void {
     // An orphaned queued report is still owned by the Lead workspace.
-    this.workspace.messages = this.workspace.messages.filter((m) => {
-      if (m.status !== "queued" || !m.queuedFor || agentIds.has(m.queuedFor)) return true;
-      if (!m.queuedEnvelope?.reportId) return false;
-      delete m.queuedFor;
-      this.workspace.touch([m.id]);
-      return true;
-    });
+    this.workspace.messages = this.queue.pruneOrphanedQueue(
+      this.workspace.messages,
+      agentIds,
+      (ids) => this.workspace.touch(ids),
+    );
   }
 }

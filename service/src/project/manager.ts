@@ -1649,17 +1649,7 @@ export class ProjectManager {
   private spaceStart(w: Workspace): number {
     const agent = w.resolveAgent();
     const now = Date.now();
-    const waits =
-      !agent ||
-      agent.session.isRunning ||
-      agent.retryPending ||
-      (agent.pausedUntil !== undefined && now < agent.pausedUntil) ||
-      w.messages.some(
-        (m) =>
-          (m.status === "queued" || m.status === "starting" || m.status === "dispatching") &&
-          m.queuedFor === agent.info.id,
-      );
-    if (waits) return 0;
+    if (!agent || w.isAgentOccupied(agent.info.id, now)) return 0;
     const delay = this.takeStartSlot();
     if (delay > 0) {
       const agentId = agent.info.id;

@@ -1,9 +1,8 @@
 import { QuestionDialogs } from "./questions";
 import { randomUUID } from "node:crypto";
-import { EventEmitter, once } from "node:events";
+import { once } from "node:events";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { stripVTControlCharacters } from "node:util";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { RpcExtensionUIRequest } from "@earendil-works/pi-coding-agent";
 import { estimatedContext, type ContextUsage } from "../../../shared/context-usage";
@@ -15,11 +14,13 @@ import { attachments, dispatchAttempt, persistedInput, verifySessionHeader } fro
 import { compactionEntries, completedCompaction } from "./pi-compaction";
 import { futureReset } from "../quota/reset";
 import { applyNonInteractiveGitEnv } from "./git-env";
-import type { BoundarySteer, HostSessionHandle } from "./handle";
+import { PI_CAPABILITIES, type BoundarySteer, type SessionEventMeta } from "./handle";
+import { HostSessionBase } from "./session-base";
 import { PanelBridge } from "./panel-bridge";
 import { allowsBoundarySteer, PiProviderAdapter, type PiFailure } from "./acp/adapter";
 import { ACP } from "./acp/auth";
 import { discoverLocalPiPackages, prepareControlledPiAgentHome } from "./pi-agent-home";
+import { PiExtensionUi } from "./pi-extension-ui";
 import { PiRpcClient, PiRpcResponseError, type PiRpcSpawnOptions, type Command } from "./pi-rpc";
 import { encodePrompt } from "./pi-recovery";
 import { PiSubagents } from "./pi-subagents";
@@ -89,20 +90,16 @@ type Life =
 // Owns one `pi --mode rpc` process paired with an authenticated PanelBridge TCP
 // route. `generation` advances on every close() so late RPC or bridge callbacks
 // from a retired process cannot mutate a replacement engine.
-export class PiSession extends EventEmitter implements HostSessionHandle {
+export class PiSession extends HostSessionBase {
+  readonly capabilities = PI_CAPABILITIES;
   readonly canSteer = false; // Only the explicit Pi turn boundary can claim a queued input.
-  sessionId: string | null = null;
   private file: string | null = null;
-  usage = host.emptyUsage();
 
   private life: Life = { phase: "idle" };
-  private generation = 0;
   // Set by send() to block concurrent sends across async startup, and retained
   // alongside `life.turn` until the startup receipt or send() cleanup clears it;
   // both fields can temporarily point to the same Turn.
   private opening?: Turn;
-  private lastRunState: host.RunState;
-  private lastSteerTurnId: string | null = null;
   private disposed = false;
   private isolationFailed = false;
   private stopping?: Promise<boolean>;
@@ -121,7 +118,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     () => (this.turn && !this.stopping ? this.identity() : undefined),
     (e, r) => this.emit(e, r),
   );
-  private dialogs = new Map<string, { request: host.UiDialogRequest; timer: NodeJS.Timeout }>();
+  private readonly extUi: PiExtensionUi;
   private log: ReturnType<typeof lifecycleWriter>;
 
   constructor(
@@ -136,6 +133,19 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       this.event({ kind: "notice", level: "warning", content });
       this.emit("effort_preset_cleared");
     });
+    this.extUi = new PiExtensionUi(
+      {
+        identity: () => this.identity(),
+        sendResponse: (payload) => {
+          void this.engine?.rpc.sendExtensionUIResponse(payload).catch(() => undefined);
+        },
+        onExtensionUi: (event) => this.emit("extension_ui", event),
+        onDialogRequest: (request) => this.emit("ui_dialog_request", request),
+        onDialogResolved: (request) => this.emit("ui_dialog_resolved", request),
+        onUnhandled: (frame) => this.emit("unhandled", frame),
+      },
+      options.dialogFallbackTimeoutMs ?? 110_000,
+    );
 
     const anchor = obj(obj(restored).persistedSessionAnchor);
     this.sessionId = restored?.sessionId ?? (str(anchor.sessionId) || null);
@@ -158,7 +168,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       () => this.file ?? this.sessionId,
     );
 
-    this.lastRunState = this.runState;
+    this.initSyncedState();
     if (restored?.asyncTasks?.length)
       setImmediate(() => void this.children.recover(this.file ?? this.sessionId));
   }
@@ -231,7 +241,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
   get deployBusy() {
     return (
       this.runState !== "idle" ||
-      !!this.dialogs.size ||
+      !!this.extUi.size ||
       this.life.phase === "starting" ||
       this.life.phase === "closing"
     );
@@ -257,11 +267,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
   getCommands = () => this.catalog.commands;
 
   getContextUsage() {
-    if (!this.context) return Promise.resolve(null);
-    const { tokens: totalTokens, window: maxTokens, estimated } = this.context;
-    const percentage = (100 * totalTokens) / maxTokens,
-      model = this.catalog.applied;
-    return Promise.resolve({ totalTokens, maxTokens, estimated, percentage, model });
+    return Promise.resolve(this.formatContextUsage(this.context, this.catalog.applied));
   }
 
   getUsageInfo = () => Promise.resolve(this.stats ?? null);
@@ -288,21 +294,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     this.boundary = source;
   }
 
-  private event = (e: host.StreamEvent) => this.emit("event", e);
-
-  private syncRunState() {
-    const state = this.runState;
-    if (state === this.lastRunState) return;
-    this.lastRunState = state;
-    this.emit("runState", state);
-  }
-
-  private syncSteerTurn() {
-    const id = this.steerTurnId;
-    if (id === this.lastSteerTurnId) return;
-    this.lastSteerTurnId = id;
-    this.emit("steer_turn_changed", id);
-  }
+  private event = (e: host.StreamEvent) => this.emitEvent(e);
 
   private set(life: Life) {
     this.life = life;
@@ -685,7 +677,8 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       });
       return;
     }
-    if (f.type === "extension_ui_request") return this.ui(f as unknown as RpcExtensionUIRequest);
+    if (f.type === "extension_ui_request")
+      return this.extUi.handle(f as unknown as RpcExtensionUIRequest);
     const engine = this.engine!;
 
     // Autonomous wakes arrive with no turn (or before send() reaches onBeforeWrite);
@@ -917,8 +910,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     if (!turn.envelope || turn.accepted)
       this.emit("agent_settled", { inputId: turn.envelope?.inputId });
 
-    this.usage.turns++;
-    this.usage.duration_ms += Date.now() - turn.startedAt;
+    this.recordTurnUsage(turn.startedAt);
     // A newer primary stream can complete between message_end and agent_settled.
     const swallowed = turn.stoppedMessage && this.provider.classify(turn.stoppedMessage);
     if (swallowed?.error && this.stopping) interrupted = true;
@@ -959,10 +951,13 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       // A standalone consumer may not implement workspace recovery.
       void isolated.catch(() => {});
       terminal.context = null;
-      this.emit("event", terminal, undefined, undefined, {
-        isolated,
-        refusalText: swallowed.refusalText,
-        retry: turn.accepted && !interrupted && !verifyTools ? turn.envelope : undefined,
+      this.emitEvent(terminal, {
+        isolation: {
+          isolated,
+          refusalText: swallowed.refusalText,
+          retry: turn.accepted && !interrupted && !verifyTools ? turn.envelope : undefined,
+          source: "ACP",
+        },
       });
       this.emit("done", terminal);
       return;
@@ -985,12 +980,14 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     };
     const contextPending = compact ? undefined : readContext().catch(() => null);
     terminal.context = compact ? this.context : null;
-    this.emit("event", terminal, contextPending, limit);
+    const meta: SessionEventMeta | undefined =
+      contextPending || limit ? { contextPending, limit } : undefined;
+    this.emitEvent(terminal, meta);
     this.emit("done", terminal);
   }
 
   get pendingUiDialogs() {
-    return [...this.questions.requests, ...[...this.dialogs.values()].map((d) => d.request)];
+    return [...this.questions.requests, ...this.extUi.requests];
   }
 
   private identity() {
@@ -998,87 +995,15 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     return { workspaceId, agentId, processGeneration: this.generation };
   }
 
-  private ui(f: RpcExtensionUIRequest) {
-    // `.slice(0, n)` operates on UTF-16 code units; strip any trailing split lead surrogate.
-    const clean = (s: string, n: number) =>
-      stripVTControlCharacters(s.slice(0, n * 8))
-        .replace(/[\x00-\x1f\x7f-\x9f]/g, " ")
-        .slice(0, n)
-        .replace(/[\uD800-\uDBFF]$/, "");
-    const { method, id } = f;
-    const invalid = () => this.emit("unhandled", { type: f.type, method, id });
-    const key = (s: unknown) => typeof s === "string" && s.length > 0 && s.length <= 128;
-    const show = (change: host.UiChange) =>
-      this.emit("extension_ui", { ...this.identity(), change });
-
-    if (!key(id)) return invalid();
-    const createdAt = Date.now();
-    if (method === "notify" && typeof f.message === "string")
-      show({ kind: "notify", id, message: clean(f.message, 1024), level: f.notifyType ?? "info" });
-    else if (method === "setStatus" && key(f.statusKey)) {
-      const raw = f.statusText;
-      if (raw !== undefined && typeof raw !== "string") return invalid();
-      show({ kind: "status", key: f.statusKey, text: raw && clean(raw, 256) });
-    } else if (method === "setWidget" && key(f.widgetKey)) {
-      const { widgetKey: key, widgetLines: raw, widgetPlacement: placement = "aboveEditor" } = f;
-      // PiSubagents already projects structured child cards; suppress duplicate TUI widget lines.
-      if (key === "subagent-async") return;
-      if (raw !== undefined && !Array.isArray(raw)) return invalid();
-      const valid = raw?.filter((l) => typeof l === "string");
-      if (valid?.length !== raw?.length) {
-        invalid();
-        if (!valid?.length) return;
-      }
-      const lines = valid?.slice(0, 12).map((l) => clean(l, 256));
-      show({ kind: "widget", key, placement, lines });
-    } else if (
-      method === "select" ||
-      method === "confirm" ||
-      method === "input" ||
-      method === "editor"
-    ) {
-      if (this.dialogs.has(id)) return;
-      const fallback = this.options.dialogFallbackTimeoutMs ?? 110000;
-      const timeoutMs = Math.max(0, ("timeout" in f ? f.timeout : undefined) ?? fallback);
-      const { type: _type, id: requestId, ...dialog } = f;
-      const timing = { timeoutMs, createdAt, expiresAt: createdAt + timeoutMs };
-      const request = { ...this.identity(), ...dialog, requestId, ...timing };
-      const timer = setTimeout(() => this.cancelDialog(id), timeoutMs).unref();
-      this.dialogs.set(id, { request, timer });
-      this.emit("ui_dialog_request", request);
-    } else invalid();
-  }
-
   respondToUiDialog(id: string, r: host.UiDialogResponse): host.UiDialogResult {
     const question = this.questions.respond(id, r);
     if (question !== "not_found") return question;
-    const pending = this.dialogs.get(id);
-    if (!pending) return "not_found";
-    if (r.requestId !== id) return "invalid";
-    const { request, timer } = pending,
-      cancelled = r.cancelled || Date.now() >= request.expiresAt;
-    const valid =
-      request.method === "confirm" ? typeof r.confirmed === "boolean" : typeof r.value === "string";
-    if (!cancelled && (!valid || (request.options && !request.options.includes(r.value!))))
-      return "invalid";
-    const answer = request.method === "confirm" ? { confirmed: r.confirmed! } : { value: r.value! };
-    const value = cancelled ? { cancelled: true as const } : answer;
-    clearTimeout(timer);
-    this.dialogs.delete(id);
-    void this.engine?.rpc
-      .sendExtensionUIResponse({ type: "extension_ui_response", id, ...value })
-      .catch(() => undefined);
-    this.emit("ui_dialog_resolved", { ...request, cancelled: !!cancelled });
-    return "accepted";
-  }
-
-  private cancelDialog(id: string) {
-    this.respondToUiDialog(id, { requestId: id, cancelled: true });
+    return this.extUi.respond(id, r);
   }
 
   private cancelDialogs() {
     this.questions.stop();
-    for (const id of this.dialogs.keys()) this.cancelDialog(id);
+    this.extUi.cancelAll();
   }
 
   async stopTask(id: string) {
@@ -1162,7 +1087,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     }
     this.opening = undefined;
     this.cancelDialogs();
-    this.generation++;
+    this.advanceGeneration();
     this.emit("extension_ui", { ...this.identity(), change: { kind: "reset" } });
     this.provider.dispose();
     if (engine) this.bridge.unregisterSession(engine.key);

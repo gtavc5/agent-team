@@ -1,5 +1,5 @@
 import { EventEmitter } from "events";
-import type { HostSessionHandle } from "./handle";
+import { LEGACY_CAPABILITIES, type HostSessionHandle } from "./handle";
 import type {
   PromptEnvelope,
   RunState,
@@ -10,6 +10,7 @@ import type {
 } from "./types";
 
 export class ReadOnlyLegacySession extends EventEmitter implements HostSessionHandle {
+  readonly capabilities = LEGACY_CAPABILITIES;
   readonly isRunning = false;
   readonly runState: RunState = "idle";
   readonly canSteer = false;

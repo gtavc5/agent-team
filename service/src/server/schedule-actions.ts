@@ -1,4 +1,4 @@
-import { ReadOnlyLegacySession } from "../session/legacy";
+import { sessionCapabilities } from "../session/handle";
 import type { ScheduleStore } from "../workspace/schedule-store";
 import type { Workspace } from "../workspace/workspace";
 
@@ -19,7 +19,7 @@ export function scheduleAction(
       if (agentId !== undefined && (typeof agentId !== "string" || !workspace.agents.has(agentId)))
         throw new Error("Schedule target agent not found");
       const target = workspace.resolveAgent(agentId);
-      if (!target || target.session instanceof ReadOnlyLegacySession)
+      if (!target || sessionCapabilities(target.session).readOnly)
         throw new Error("A schedule needs a writable agent");
       if (typeof runAt !== "number" || typeof text !== "string")
         throw new Error("Expected a message and a future time");

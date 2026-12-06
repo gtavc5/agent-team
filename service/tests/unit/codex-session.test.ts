@@ -1592,8 +1592,8 @@ describe("codex steering through the workspace", () => {
     });
     const note = ws.messages.find((m) => m.content === "note")!;
     readPromptAndSteer(note.id);
-    expect(entry.delivered?.id).toBe(note.id);
-    expect(entry.input?.id).toBe(note.id);
+    expect(entry.turns.delivered?.id).toBe(note.id);
+    expect(entry.turns.input?.id).toBe(note.id);
   });
 
   it.each(["new", "restored"] as const)(

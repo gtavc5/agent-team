@@ -23,7 +23,7 @@ import { workspaceCallbacks } from "./helpers/workspace-fixture";
 import type { Message } from "../../src/workspace/types";
 import type { DispatchAttempt, PromptEnvelope, SendReceipt } from "../../src/session/types";
 import { summarizeEvent, summarizeMessage, toWireMessage } from "../../src/workspace/summary";
-import { acpResume } from "../../src/workspace/dispatcher";
+import { decideIsolationResume } from "../../src/workspace/dispatcher";
 import { ScheduleStore } from "../../src/workspace/schedule-store";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
 import { type TurnInput } from "../../src/workspace/types";
@@ -628,19 +628,21 @@ it("chooses the ACP handoff from the accepted input and its effects", () => {
   const input: TurnInput = { id: "A", replies: [] };
   const envelope = { inputId: "A", text: "work" };
   const active = { available: true, repeated: false, progress: false };
-  expect(acpResume(input, envelope, active)).toBe(envelope);
-  expect(acpResume(input, { ...envelope, reportId: "report" }, active)).toBe("continue");
-  expect(acpResume(input, envelope, { ...active, progress: true })).toBe("continue");
+  expect(decideIsolationResume(input, envelope, active)).toBe(envelope);
+  expect(decideIsolationResume(input, { ...envelope, reportId: "report" }, active)).toBe(
+    "continue",
+  );
+  expect(decideIsolationResume(input, envelope, { ...active, progress: true })).toBe("continue");
   for (const blocked of [
     undefined,
     { ...input, stopped: "user" as const },
     { ...input, finished: true },
     { ...input, recovery: true as const },
   ])
-    expect(acpResume(blocked, envelope, active)).toBeUndefined();
-  expect(acpResume(input, undefined, active)).toBeUndefined();
-  expect(acpResume(input, envelope, { ...active, repeated: true })).toBeUndefined();
-  expect(acpResume(input, envelope, { ...active, available: false })).toBeUndefined();
+    expect(decideIsolationResume(blocked, envelope, active)).toBeUndefined();
+  expect(decideIsolationResume(input, undefined, active)).toBeUndefined();
+  expect(decideIsolationResume(input, envelope, { ...active, repeated: true })).toBeUndefined();
+  expect(decideIsolationResume(input, envelope, { ...active, available: false })).toBeUndefined();
 });
 
 function acpQueue(callbacks: Partial<WorkspaceCallbacks> = {}) {
@@ -753,7 +755,7 @@ it("holds queued input across ACP isolation while a Lead outage owns dispatch", 
   h.cut();
   h.settle();
   expect(h.ws.lastResult).toBe("failed");
-  expect(h.ws.agents.get(h.agent.id)?.retryPending).not.toBe(true);
+  expect(h.ws.isRetryPending(h.agent.id)).toBe(false);
   exit.resolve();
   await vi.waitFor(() => expect(h.session.dispatchBlocked).toBe(false));
   h.ws.dequeueNext(h.agent.id);

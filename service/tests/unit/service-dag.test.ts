@@ -63,3 +63,29 @@ it("keeps service files acyclic and imports strictly below their subsystem", () 
   }
   files.forEach(visit);
 });
+
+it("keeps workspace imports confined to the public session boundary (handle, host, types)", () => {
+  const root = resolve(__dirname, "../../src");
+  const allowedSessionTargets = new Set([
+    resolve(root, "session/handle.ts"),
+    resolve(root, "session/host.ts"),
+    resolve(root, "session/types.ts"),
+  ]);
+  const workspaceFiles = globSync("workspace/**/*.{ts,tsx,mts,cts,js,mjs,cjs}", { cwd: root }).map(
+    (file) => resolve(root, file),
+  );
+  const options = { moduleResolution: ts.ModuleResolutionKind.Node10 };
+  for (const file of workspaceFiles) {
+    for (const specifier of imports(file)) {
+      if (!specifier.startsWith(".")) continue;
+      const target = ts.resolveModuleName(specifier, file, options, ts.sys).resolvedModule;
+      if (!target) continue;
+      const dep = resolve(target.resolvedFileName);
+      if (relative(root, dep).split(sep)[0] === "session" && !allowedSessionTargets.has(dep)) {
+        throw Error(
+          `${relative(root, file)} bypasses the session boundary by importing ${relative(root, dep)}`,
+        );
+      }
+    }
+  }
+});

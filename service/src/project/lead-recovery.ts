@@ -95,7 +95,7 @@ export class LeadRecovery {
     const o = w.leadOutage;
     if (o && o.agentId !== agentId) return;
     if (o) {
-      if (o.phase === "sending" && o.batch && w.agents.get(agentId)?.input?.recovery) {
+      if (o.phase === "sending" && o.batch && w.agentInput(agentId)?.recovery) {
         const providerFailure = reply.events?.some((e) => e.kind === "error" && e.networkFailure);
         o.batch.completed = true;
         o.batch.replyId = reply.id;
@@ -116,13 +116,13 @@ export class LeadRecovery {
       }
       return;
     }
-    const agent = w.agents.get(agentId);
+    const input = w.agentInput(agentId);
     if (
       this.closed ||
       reply.status !== "error" ||
       interrupted ||
-      agent?.input?.recovery ||
-      agent?.retryPending
+      input?.recovery ||
+      w.isRetryPending(agentId)
     )
       return;
     const error = reply.events?.filter((e) => e.kind === "error").at(-1);
@@ -138,7 +138,7 @@ export class LeadRecovery {
       attempts: 0,
       supersedes: [],
       retainedReports: [],
-      originInputId: agent?.input?.id,
+      originInputId: input?.id,
       reason: reason.slice(0, 500),
       phase: "waiting",
     };

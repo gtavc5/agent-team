@@ -13,7 +13,7 @@ import type {
 import type { ScheduledMessage } from "../../../shared/schedule";
 import type { ScheduleStore } from "./schedule-store";
 import type { GitInfo, PrInfo } from "../repo/git";
-import type { HostSessionHandle } from "../session/handle";
+import type { HostSessionHandle, SessionEventMeta } from "../session/handle";
 
 // The hold survives cutoff and restart: draining the saved inbox must not wake a
 // stopped Lead. A manual message releases it. Never reconstruct it from history.
@@ -241,36 +241,99 @@ export interface WorkspaceState {
   attention?: { unread: number; lastResult?: WorkspaceInfo["lastResult"]; awaitsUser: boolean };
 }
 
-export interface AgentEntry {
-  extensionUi?: ExtensionUiSnapshot;
-  info: AgentInfo;
-  session: HostSessionHandle;
-  handler: (event: StreamEvent) => void;
+// Mutually exclusive queue-hold / retry states for an agent.
+export type AgentHoldState =
+  | { readonly kind: "none" }
+  // Spaced start pause: lifts automatically when the timer expires; never persisted.
+  | { readonly kind: "spacing"; readonly until: number }
+  // Usage/rate-limit backoff: persisted across restarts; retries `envelope` or carries on.
+  | {
+      readonly kind: "rate_limit_retry";
+      readonly until: number;
+      readonly envelope?: PromptEnvelope;
+    }
+  // Backend-initiated process isolation handoff: runs once after the isolated process exits.
+  | {
+      readonly kind: "isolation_resume";
+      readonly source: string;
+      readonly mode: "replay" | "continue";
+      readonly envelope?: PromptEnvelope;
+    };
+
+export function isRetryPending(
+  hold: AgentHoldState,
+): hold is Extract<AgentHoldState, { readonly kind: "rate_limit_retry" | "isolation_resume" }> {
+  return hold.kind === "rate_limit_retry" || hold.kind === "isolation_resume";
+}
+
+export function holdDeadline(hold: AgentHoldState): number | undefined {
+  return hold.kind === "spacing" || hold.kind === "rate_limit_retry" ? hold.until : undefined;
+}
+
+export function isAgentHeld(hold: AgentHoldState, now = Date.now()): boolean {
+  return isRetryPending(hold) || (hold.kind === "spacing" && now < hold.until);
+}
+
+// Mutually exclusive dispatch fence states owned by WorkspaceDispatcher.
+export type AgentDispatchPhase =
+  | { readonly kind: "idle" }
+  | {
+      readonly kind: "opening";
+      readonly envelope: PromptEnvelope;
+      readonly input?: Message;
+      writeClaimed: boolean;
+      replied: boolean;
+      deliveryTimer?: ReturnType<typeof setTimeout>;
+    }
+  | { readonly kind: "probing_recovery" };
+
+// Context at the latest boundary: explicitly separates unresolved cache from an
+// intentionally absent (undefined) or unknown (null) backend occupancy value.
+export type ContextCache =
+  | { readonly resolved: false; readonly revision: number }
+  | {
+      readonly resolved: true;
+      readonly value: ContextUsage | null | undefined;
+      readonly revision: number;
+    };
+
+export interface AgentLiveState {
   currentMsg: Message | null;
-  readonly openingPrompt?: Readonly<OpeningPrompt>;
-  networkWaiting?: boolean;
-  // Last prompt dispatched to the session — the retry unit for rate limits.
-  lastEnvelope?: PromptEnvelope;
-  // While set (epoch ms), the queue holds and dequeueNext is a no-op.
-  pausedUntil?: number;
-  // The pause ends in a retry of lastEnvelope (a rate limit), not just in the
-  // queue moving on (spaced starts); with no lastEnvelope, in a carry-on.
-  retryPending?: boolean;
-  // Transient "doing X right now" label from the session (see setActivity).
-  activity?: string | null;
   runState?: RunState;
+  activity: string | null;
   lastStreamAt?: number;
   retryLabel?: string;
-  // Context at the latest boundary; the cache flag distinguishes an
-  // intentionally absent value from one that has not been resolved yet.
-  lastContext?: ContextUsage | null;
-  hasCachedContext?: boolean;
-  contextRevision?: number;
+  networkWaiting: boolean;
+  extensionUi?: ExtensionUiSnapshot;
+  context: ContextCache;
+  progressTimer?: ReturnType<typeof setTimeout>;
+}
+
+export interface AgentDispatchState {
+  phase: AgentDispatchPhase;
+  hold: AgentHoldState;
+  // Last prompt dispatched to the session — the retry unit for rate limits.
+  lastEnvelope?: PromptEnvelope;
+  activeReportId?: string;
+  scheduledTurn?: { row: Message; ended: boolean };
+  dequeueTimer?: ReturnType<typeof setTimeout>;
+}
+
+export interface AgentTurnHistory {
   // The message the agent got last, and the last one from another session
   // (the same record while nothing came after it).
   input?: TurnInput;
   delivered?: TurnInput;
-  pendingTurnFailures?: PendingTurnFailure[];
+  pendingFailures: PendingTurnFailure[];
+}
+
+export interface AgentEntry {
+  info: AgentInfo;
+  session: HostSessionHandle;
+  handler: (event: StreamEvent, meta?: SessionEventMeta) => void;
+  readonly live: AgentLiveState;
+  readonly dispatch: AgentDispatchState;
+  readonly turns: AgentTurnHistory;
 }
 
 export interface PendingTurnFailure {
@@ -290,6 +353,8 @@ export interface TurnInput {
   finished?: boolean;
   // Background work or a wake-up was still to come: a crash cuts it off.
   waiting?: boolean;
+  // Runtime-only guard so process isolation never retries the same turn input twice.
+  isolationResumed?: true;
 }
 
 export interface ManualInputAdmission {
@@ -301,13 +366,6 @@ export interface ManualInputAdmission {
   stage(): void;
   rollback(): void;
   committed(): void;
-}
-
-export interface OpeningPrompt {
-  envelope: PromptEnvelope;
-  input?: Message;
-  writeClaimed: boolean;
-  replied: boolean;
 }
 
 export interface DispatchCallbacks {

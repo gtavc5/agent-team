@@ -445,7 +445,7 @@ async function replayPi(
               pendingDialogIds: ws.getPendingDialogs().map((d) => d.requestId),
               contextUsage: await session.getContextUsage(),
               backgroundTasks: session.backgroundTaskList,
-              lastEnvelope: ws.agents.get(agent.id)?.lastEnvelope,
+              lastEnvelope: ws.agents.get(agent.id)?.dispatch.lastEnvelope,
               generation: ws.messages.filter((m) => m.kind === "user").at(-1)?.dispatchAttempt
                 ?.generation,
             };

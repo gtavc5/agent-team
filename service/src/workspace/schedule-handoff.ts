@@ -16,29 +16,24 @@ export function mirrorScheduleRow(store: ScheduleStore, workspaceId: string, row
 }
 
 // A fast backend can finish before its start receipt. Only stamp completion when both arrived.
-export class ScheduledTurns {
-  private readonly active = new WeakMap<AgentEntry, { row: Message; ended: boolean }>();
+export function beginScheduledTurn(entry: AgentEntry, row?: Message): void {
+  entry.dispatch.scheduledTurn = row?.triggerId ? { row, ended: false } : undefined;
+}
 
-  begin(entry: AgentEntry, row?: Message): void {
-    if (row?.triggerId) this.active.set(entry, { row, ended: false });
-    else this.active.delete(entry);
+export function observeScheduledTurn(
+  store: ScheduleStore | undefined,
+  workspaceId: string,
+  entry: AgentEntry,
+  ended: boolean,
+): void {
+  const turn = entry.dispatch.scheduledTurn;
+  if (!turn || !store) return;
+  turn.ended ||= ended;
+  if (!turn.ended || turn.row.status !== "done") return;
+  try {
+    store.complete(workspaceId, turn.row.triggerId!);
+  } catch (error) {
+    console.error(`[schedule] Could not record turn completion for ${turn.row.triggerId}`, error);
   }
-
-  observe(
-    store: ScheduleStore | undefined,
-    workspaceId: string,
-    entry: AgentEntry,
-    ended: boolean,
-  ): void {
-    const turn = this.active.get(entry);
-    if (!turn || !store) return;
-    turn.ended ||= ended;
-    if (!turn.ended || turn.row.status !== "done") return;
-    try {
-      store.complete(workspaceId, turn.row.triggerId!);
-    } catch (error) {
-      console.error(`[schedule] Could not record turn completion for ${turn.row.triggerId}`, error);
-    }
-    this.active.delete(entry);
-  }
+  entry.dispatch.scheduledTurn = undefined;
 }

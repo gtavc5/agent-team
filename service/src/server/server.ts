@@ -1414,9 +1414,13 @@ export class Server {
     // sessions at once.
     for (const workspace of this.workspaces.values()) {
       if (workspace.isArchived || this.isProjectSealed(workspace)) continue;
-      for (const [agentId, entry] of workspace.agents) {
-        if (entry.retryPending) {
-          this.scheduleRetry(workspace.id, agentId, (entry.pausedUntil ?? 0) - Date.now());
+      for (const [agentId] of workspace.agents) {
+        if (workspace.isRetryPending(agentId)) {
+          this.scheduleRetry(
+            workspace.id,
+            agentId,
+            (workspace.retryDeadline(agentId) ?? 0) - Date.now(),
+          );
         } else if (
           workspace.messages.some((m) => m.status === "queued" && m.queuedFor === agentId)
         ) {
@@ -1559,8 +1563,8 @@ export class Server {
         () => {
           this.retryTimers.delete(key);
           const w = this.workspaces.get(wsId);
-          if (!w || !w.agents.get(agentId)?.retryPending || w.isArchived) return;
-          const remaining = (w.agents.get(agentId)?.pausedUntil ?? 0) - Date.now();
+          if (!w || !w.isRetryPending(agentId) || w.isArchived) return;
+          const remaining = (w.retryDeadline(agentId) ?? 0) - Date.now();
           if (remaining > 0) {
             this.scheduleRetry(wsId, agentId, remaining);
             return;
@@ -1588,11 +1592,8 @@ export class Server {
     const entry = ws?.agents.get(agentId);
     if (!ws || !entry) return;
     const agentName = entry.info.name;
-    if (!entry.currentMsg && !entry.openingPrompt && !entry.retryPending)
-      entry.lastEnvelope = undefined;
 
     const now = Date.now();
-    if (entry.retryPending && (entry.pausedUntil ?? 0) > now) return;
     const reset = info.resetsAt ? info.resetsAt * 1000 + 60_000 : 0;
     const strictReset = (info.resetsAt ?? 0) * 1000;
     if (info.turnFinal && (!Number.isFinite(strictReset) || strictReset <= now)) return;
@@ -1602,7 +1603,8 @@ export class Server {
     const delay = info.turnFinal
       ? strictReset - now
       : Math.min(Math.max(retryAt - now, 60_000), cap);
-    ws.pauseAgent(agentId, now + delay, true);
+    const scheduled = ws.scheduleRateLimitPause(agentId, now + delay, now);
+    if (!scheduled) return;
     const at = new Date(now + delay).toLocaleTimeString();
     const limit =
       info.rateLimitType === "seven_day"
@@ -1611,7 +1613,7 @@ export class Server {
           ? "5-hour"
           : "usage";
     ws.postSystemMessage(
-      entry.lastEnvelope
+      scheduled.hasEnvelope
         ? `⏳ **${agentName}** hit the ${limit} limit — auto-retrying at ${at}.`
         : `⏳ **${agentName}** hit the ${limit} limit — it will be told to carry on at ${at}.`,
     );

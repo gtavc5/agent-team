@@ -402,7 +402,11 @@ describe("interrupting a workspace", () => {
     const otherSession = host.lastSession!;
     await ws.sendMessage("first", agentInfo.id);
     const stats = deferred<{ tokens: number; window: number }>();
-    session.emit("event", { kind: "result", content: "", context: null }, stats.promise);
+    session.emit(
+      "event",
+      { kind: "result", content: "", context: null },
+      { contextPending: stats.promise },
+    );
     session.isRunning = false;
     const clearedReply = ws.messages.find((m) => m.kind === "agent" && m.agentId === agentInfo.id)!;
 

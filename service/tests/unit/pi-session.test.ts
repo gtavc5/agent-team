@@ -767,8 +767,8 @@ describe("PiSession dispatch and stream state", () => {
     });
     const resetsAt = Math.floor(Date.now() / 1000) + 900;
     const limits: unknown[] = [];
-    h.session.on("event", (_e, _context, limit) => {
-      if (limit) limits.push(limit);
+    h.session.on("event", (_e, meta?: { limit?: unknown }) => {
+      if (meta?.limit) limits.push(meta.limit);
     });
     const begin = async () => {
       await h.session.send("work");
@@ -844,8 +844,8 @@ describe("PiSession dispatch and stream state", () => {
       const h = harness();
       const resetsAt = Math.floor(Date.now() / 1000) + 90;
       const limits: unknown[] = [];
-      h.session.on("event", (_e, _context, limit) => {
-        if (limit) limits.push(limit);
+      h.session.on("event", (_e, meta?: { limit?: unknown }) => {
+        if (meta?.limit) limits.push(meta.limit);
       });
       await h.session.send("work");
       const { emit: event } = h;
