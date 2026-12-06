@@ -21,6 +21,7 @@ import {
   button,
   cleanupSocketApp,
   contentsRange,
+  emulateMotion,
   emulateTouch,
   expectTouchCorners,
   get,
@@ -52,6 +53,7 @@ afterEach(async () => {
   if (originalTheme !== null) document.documentElement.setAttribute("data-theme", originalTheme);
   if (touch) await emulateTouch(false);
   touch = false;
+  await emulateMotion();
 });
 
 function expectHorizontalFit(inner: DOMRect, outer: DOMRect) {
@@ -145,9 +147,24 @@ it.each(viewports)(
     // it so this checks restoration, regardless of the browser's pointer focus.
     (boardRail.element() as HTMLElement).focus();
     await focused(boardRail);
-    await boardRail.click();
+    // Windows Server CI defaults to prefers-reduced-motion: reduce; force normal
+    // motion and observe transitionrun so a slow frame cannot outrun a 130 ms fade.
+    await emulateMotion("no-preference");
+    const transitions: string[] = [];
+    const onTransition = (event: TransitionEvent) => {
+      if ((event.target as Element | null)?.matches?.(".board-page")) {
+        transitions.push(event.propertyName);
+      }
+    };
+    document.addEventListener("transitionrun", onTransition);
     const board = page.getByRole("dialog", { name: "Workbench objectives" });
-    expect(board.element().getAnimations().length).toBeGreaterThan(0);
+    try {
+      await boardRail.click();
+      await expect.element(board).toBeVisible();
+      await expect.poll(() => transitions.length).toBeGreaterThan(0);
+    } finally {
+      document.removeEventListener("transitionrun", onTransition);
+    }
     await expect.element(board.getByPlaceholder("Search objectives…")).toBeVisible();
     const search = box(board.getByPlaceholder("Search objectives…").element());
     const views = box(board.getByRole("group", { name: "View" }).element());
