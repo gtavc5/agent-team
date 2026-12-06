@@ -1,10 +1,13 @@
 // @vitest-environment jsdom
-import { expect, it } from "vitest";
+import { renderHook } from "@testing-library/react";
+import { expect, it, vi } from "vitest";
+import { message, workspace } from "./helpers/fixtures";
 import {
   findLatestMessageElement,
   isMessageRectVisible,
   shouldShowJumpToLatest,
 } from "../src/viewport/jumpLatest";
+import { useTranscriptReading } from "../src/viewport/useTranscriptReading";
 
 it.each([
   [-1000, 900, true], // Tall row spans the viewport.
@@ -53,4 +56,30 @@ it("offers Jump to latest only when loaded history is off-screen and not followi
   ]) {
     expect(shouldShowJumpToLatest({ ...ready, ...patch })).toBe(false);
   }
+});
+
+it("only updates activeTranscript when activeWsId changes, not on message appends", () => {
+  const setActiveTranscript = vi.fn();
+  const base = {
+    appRef: { current: null },
+    textareaRef: { current: null },
+    connected: true,
+    snapshotReady: true,
+    connectionEpoch: 1,
+    setActiveTranscript,
+    hasError: false,
+    loadMessages: vi.fn(() => true),
+    setNotice: vi.fn(),
+  };
+  const ws1 = workspace("w1", { messagesLoaded: true, messages: [message("m1")] });
+  const { rerender } = renderHook(
+    ({ wsId, ws }) => useTranscriptReading({ ...base, activeWsId: wsId, activeWs: ws }),
+    { initialProps: { wsId: "w1", ws: ws1 } },
+  );
+  expect(setActiveTranscript).toHaveBeenCalledTimes(1);
+  rerender({ wsId: "w1", ws: { ...ws1, messages: [...ws1.messages, message("m2")] } });
+  expect(setActiveTranscript).toHaveBeenCalledTimes(1);
+  rerender({ wsId: "w2", ws: workspace("w2", { messagesLoaded: true, messages: [] }) });
+  expect(setActiveTranscript).toHaveBeenLastCalledWith("w2");
+  expect(setActiveTranscript).toHaveBeenCalledTimes(2);
 });

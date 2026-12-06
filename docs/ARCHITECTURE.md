@@ -32,7 +32,7 @@ Peers in a layer are independent. Session owns the host handle, panel tool and l
 | `webview/src/ui/`        | Shared UI primitives, browser integration, formatting and telemetry.                                                                                           |
 | `webview/src/state/`     | React-free `WsTransport`, `ClientStore`, request trackers, `ServerClient`, `ServerProvider` selectors, stream reducers, dialog state and transcript retention. |
 | `webview/src/chat/`      | Message rows, Markdown, diagrams, tool events and inline subagent traces.                                                                                      |
-| `webview/src/viewport/`  | `useTranscriptReading` arbitrates reading anchors, jumps and tail-following. `useTranscriptWindow` owns mounted rows and spacer geometry.                      |
+| `webview/src/viewport/`  | `TranscriptReader` (`useTranscriptReading`) arbitrates reading anchors, jumps and tail-following. `TranscriptWindow` owns mounted rows and spacer geometry.    |
 | `webview/src/composer/`  | `ComposerDraftStore` and `ChatComposer` own per-workspace draft revisions, receipt recovery, image uploads and the Stop control.                               |
 | `webview/src/sidebar/`   | Workspace groups, worker folding, attention cues, quota, push preferences and debug feedback.                                                                  |
 | `webview/src/panels/`    | Companion rail, agents, tasks, files/diffs, previews and session stats.                                                                                        |
