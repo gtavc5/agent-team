@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { it, expect } from "vitest";
 import { agentState, isAgentActive, agentQueues } from "../src/workspace/agents";
 import { agent } from "./helpers/fixtures";

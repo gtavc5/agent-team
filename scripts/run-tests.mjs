@@ -8,6 +8,7 @@ import {
   browserWorkers,
   jobPreload,
   runCiTestPhases,
+  runParallelChecks,
   workerSlots,
   withTestLock,
 } from "./test-resources.mjs";
@@ -28,11 +29,72 @@ function runAsync(args, cwd, env = process.env) {
   });
 }
 
+function resolveBin(cwd, pkg, binName = pkg) {
+  const require = createRequire(join(cwd, "package.json"));
+  const manifestPath = require.resolve(`${pkg}/package.json`);
+  const { bin } = require(manifestPath);
+  const entry = typeof bin === "string" ? bin : bin?.[binName];
+  if (!entry) throw new Error(`Missing ${binName} binary in ${manifestPath}`);
+  return join(dirname(manifestPath), entry);
+}
+
 function buildPiExtensions() {
   return runAsync(["esbuild.mjs", "--pi-extensions-only"], join(repo, "service"), {
     ...process.env,
     YAAT_BUILD_OUT_DIR: join(repo, "dist"),
   });
+}
+
+function buildService() {
+  return runAsync(["esbuild.mjs"], join(repo, "service"), {
+    ...process.env,
+    YAAT_BUILD_OUT_DIR: join(repo, "dist"),
+  });
+}
+
+function buildWebview() {
+  const cwd = join(repo, "webview");
+  return runAsync([resolveBin(cwd, "vite"), "build", "--logLevel", "error"], cwd);
+}
+
+function typecheckTasks() {
+  return [
+    {
+      name: "typecheck:webview",
+      args: [resolveBin(join(repo, "webview"), "typescript", "tsc"), "-p", "tsconfig.json"],
+      cwd: join(repo, "webview"),
+    },
+    {
+      name: "typecheck:service",
+      args: [resolveBin(join(repo, "service"), "typescript", "tsc"), "-p", "tsconfig.json"],
+      cwd: join(repo, "service"),
+    },
+    {
+      name: "typecheck:root",
+      args: [resolveBin(repo, "typescript", "tsc"), "-p", "tsconfig.json"],
+      cwd: repo,
+    },
+  ];
+}
+
+function runTypecheck() {
+  return runParallelChecks(typecheckTasks(), { label: "typecheck" });
+}
+
+function runCheck(concurrency = workerSlots()) {
+  const [webviewTc, serviceTc, rootTc] = typecheckTasks();
+  // Longest-processing-time-first so bounded pools (e.g. 4-vCPU CI) start eslint
+  // immediately and backfill shorter read-only checks as slots free up.
+  return runParallelChecks(
+    [
+      { name: "lint", args: [resolveBin(repo, "eslint"), "."], cwd: repo },
+      webviewTc,
+      { name: "fmt:check", args: [resolveBin(repo, "prettier"), "--check", "."], cwd: repo },
+      serviceTc,
+      rootTc,
+    ],
+    { label: "check", concurrency },
+  );
 }
 
 async function timed(label, run) {
@@ -79,6 +141,12 @@ async function runRoot() {
       ...files,
     ]);
   switch (tier) {
+    case "typecheck":
+      if (args.length) throw new Error("Use npm run typecheck without filters.");
+      return runTypecheck();
+    case "check":
+      if (args.length) throw new Error("Use npm run check without filters.");
+      return runCheck();
     case "unit":
       return (
         (await workspaceRun("service", tier, args)) ||
@@ -113,14 +181,10 @@ async function runRoot() {
     case "e2e":
       return workspaceRun("service", tier, args);
     case "slow": {
-      const npm = process.env.npm_execpath;
-      if (!npm || args.length) throw new Error("Use npm run test:slow without filters.");
+      if (args.length) throw new Error("Use npm run test:slow without filters.");
       const stabilityE2e = async () =>
         // Build once before either worker can read dist/webview.
-        (await runAsync(
-          [npm, "run", "--silent", "build", "-w", "webview", "--", "--logLevel", "error"],
-          repo,
-        )) ||
+        (await buildWebview()) ||
         browserE2e([
           "demo-browser.test.ts",
           "journey-markdown-images.test.ts",
@@ -143,48 +207,69 @@ async function runRoot() {
             ]),
           tooling,
         );
-      const check = () => runAsync([npm, "run", "check"], repo);
+      const otherSlowSlots = 2 * workers + chromiumWorkers + Math.min(2, chromiumWorkers);
       return timed("slow", async () => {
         const built = await buildPiExtensions();
         if (built) return built;
-        if (
-          totalmem() <= 24 * 2 ** 30 ||
-          workerSlots() < 2 * workers + chromiumWorkers + Math.min(2, chromiumWorkers)
-        )
-          return (await check()) || (await units()) || (await browser()) || stabilityE2e();
-        return parallel(check(), units(), browser(), stabilityE2e());
+        if (totalmem() <= 24 * 2 ** 30 || workerSlots() <= otherSlowSlots)
+          return (await runCheck()) || (await units()) || (await browser()) || stabilityE2e();
+        return parallel(
+          runCheck(workerSlots() - otherSlowSlots),
+          units(),
+          browser(),
+          stabilityE2e(),
+        );
       });
     }
     case "ci": {
-      const npm = process.env.npm_execpath;
-      if (!npm || args.length) throw new Error("Use npm run test:ci without filters.");
+      if (args.length) throw new Error("Use npm run test:ci without filters.");
       const check = process.env.YAAT_CI_CHECK === "1";
+      const installChromium = process.env.YAAT_CI_INSTALL_CHROMIUM === "1";
       return timed("ci", async () => {
         // Install Windows media support alongside checks, build and units.
-        const chromiumReady =
-          process.env.YAAT_CI_INSTALL_CHROMIUM === "1"
-            ? (() => {
-                const require = createRequire(join(repo, "package.json"));
-                const cli = join(dirname(require.resolve("playwright/package.json")), "cli.js");
-                return timed("playwright-install", () =>
-                  runAsync([cli, "install", "--with-deps", "chromium"], repo),
-                );
-              })()
-            : Promise.resolve(0);
+        let chromiumActive = installChromium;
+        const chromiumReady = installChromium
+          ? (() => {
+              const require = createRequire(join(repo, "package.json"));
+              const cli = join(dirname(require.resolve("playwright/package.json")), "cli.js");
+              return timed("playwright-install", () =>
+                runAsync([cli, "install", "--with-deps", "chromium"], repo),
+              ).finally(() => {
+                chromiumActive = false;
+              });
+            })()
+          : Promise.resolve(0);
+        // Reserve one slot while the Chromium installer runs so check does not
+        // oversubscribe a 4-vCPU runner.
+        const checkConcurrency = Math.max(1, workerSlots() - (chromiumActive ? 1 : 0));
+        // Build the service bundle (including standalone Pi extensions) before units
+        // start so service tests never race esbuild writing dist/pi-extension.mjs.
         const preparation =
-          (check && (await timed("check", () => runAsync([npm, "run", "check"], repo)))) ||
-          (await runAsync([npm, "run", "build"], repo));
+          (check && (await timed("check", () => runCheck(checkConcurrency)))) ||
+          (await timed("build:service", buildService));
         if (preparation) {
           await chromiumReady;
           return preparation;
         }
+        if (!chromiumActive) {
+          const installed = await chromiumReady;
+          if (installed) return installed;
+        }
+        const build = () => timed("build:webview", buildWebview);
         const windows = process.platform === "win32";
         const tags = windows ? "!shutdown-stress and !offline-migration" : "!shutdown-stress";
-        const units = () =>
-          pools(
-            () => workspaceRun("service", "unit", [workerFlag, `--tagsFilter=${tags}`]),
-            () => workspaceRun("webview", "unit", [workerFlag]),
-          );
+        const unitJobs = [
+          {
+            name: "service:unit",
+            slots: workers,
+            run: () => workspaceRun("service", "unit", [workerFlag, `--tagsFilter=${tags}`]),
+          },
+          {
+            name: "webview:unit",
+            slots: workers,
+            run: () => workspaceRun("webview", "unit", [workerFlag]),
+          },
+        ];
         const journeys = () =>
           browserE2e(["demo-browser.test.ts", "journey-", "telemetry-browser.test.ts"]);
         // The Windows migrator rejects any possibly live YAAT process. Run
@@ -200,7 +285,9 @@ async function runRoot() {
             : 0;
         const common = await runCiTestPhases({
           chromiumReady,
-          units,
+          chromiumActive,
+          build,
+          unitJobs,
           tooling,
           offlineMigration,
           browser,
