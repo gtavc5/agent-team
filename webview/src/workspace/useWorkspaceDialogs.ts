@@ -3,7 +3,7 @@ import type { Project, UiDialogRequest } from "../domain/client";
 import { selectUiDialogs } from "../state/uiDialogs";
 import { recordTelemetry } from "../ui/telemetry";
 
-type BaseModal =
+export type BaseModal =
   | { kind: "createSession"; path?: string }
   | { kind: "createProject" }
   | { kind: "purge"; projectId: string | null }

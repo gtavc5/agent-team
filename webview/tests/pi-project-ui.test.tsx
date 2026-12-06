@@ -2,7 +2,7 @@ import { connectClient } from "../../service/tests/unit/helpers/seeded-server";
 import { DEPLOY_RETRY } from "../../service/src/server/deploy-control";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { act, cleanup, fireEvent, render, renderHook, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { pilotServer, pilotModel, sandboxAgent } from "../../service/tests/e2e/pilot-server";
 import { PiSession } from "../../service/src/session/pi";
@@ -17,7 +17,8 @@ import { App } from "../src/App";
 import { ProjectStore } from "../../service/src/project/store";
 import { historyMessage } from "../../service/tests/unit/helpers/history";
 import { CreateProjectDialog } from "../src/workspace/dialogs";
-import { useServer } from "../src/state/useServer";
+import { selectAgentCommands } from "../src/state/clientStore";
+import { ServerClient } from "../src/state/serverClient";
 import type { UiDialogRequest } from "../src/domain/client";
 
 const requests = (tape: string) =>
@@ -113,52 +114,60 @@ async function withUi(
 it("keeps the selected agent's commands across another Pi startup and removal", async () =>
   withUi(async (hub, start, server) => {
     await start("w2-b");
-    const hook = renderHook(useServer);
-    const state = () => hook.result.current;
-    const names = () => state().commands.map((c) => c.name);
-    await expect.poll(() => state().workspaces.length).toBeGreaterThan(0);
-    const global = names();
-    act(() => state().selectCommandAgent("w2", "w2-b"));
-    const ws = server["workspaces"].get("w2")!;
-    const currentAgent = () =>
-      state()
-        .workspaces.find((w) => w.id === "w2")
-        ?.agents.find((a) => a.id === "w2-a");
-    const send = (text: string) => state().sendMessage("w2", text, "w2-a");
-    expect(state().models.find((m) => m.id === pilotModel)?.effortLevels).toEqual(["low"]);
-    hub.sockets[0].send(
-      JSON.stringify({
-        type: "add_agent",
-        workspaceId: "w2",
-        name: "Invalid",
-        model: pilotModel,
-        effort: "high",
-      }),
-    );
-    await expect.poll(() => state().lastError).toContain("has no effort high");
-    await send("/effort");
-    await expect.poll(() => ws.messages.at(-1)?.content).toContain("not yet known");
-    await send("/model " + pilotModel);
-    await send("/effort low");
-    await expect.poll(currentAgent).toMatchObject({ effort: "low", effortLevels: ["low"] });
-    const native = await start();
-    await expect.poll(currentAgent).toMatchObject({ effortLevels: ["low", "high"] });
-    await send("/goal status");
-    await expect.poll(() => ws.messages.at(-1)?.content).toBe("/goal is disabled.");
-    expect(native.sent).toEqual([]);
-    await expect.poll(() => state().models.some((m) => m.id === "native/w2-a")).toBe(true);
-    expect(names()).toContain("w2-b");
-    expect(names()).not.toContain("w2-a");
-    act(() => state().selectCommandAgent("w2", "w2-a"));
-    expect(state().commands.map((c) => c.source + ":" + c.name)).toEqual(
-      expect.arrayContaining(["panel:model", "skill:model", "skill:w2-a"]),
-    );
-    expect(state().commands.some((c) => c.name === "goal" && c.source === "extension")).toBe(false);
-    expect(state().models.map((m) => m.id)).toContain("native/w2-b");
-    hub.sockets[0].send(
-      JSON.stringify({ type: "remove_agent", workspaceId: "w2", agentId: "w2-a" }),
-    );
-    await expect.poll(names).toEqual(global);
+    const client = new ServerClient({ mode: "live" });
+    client.start();
+    try {
+      let selectedAgent: string | null = null;
+      const state = () => client.getState();
+      const commands = () =>
+        selectAgentCommands(state(), selectedAgent ? "w2" : null, selectedAgent);
+      const names = () => commands().map((c) => c.name);
+      await expect.poll(() => state().workspaces.length).toBeGreaterThan(0);
+      const global = names();
+      selectedAgent = "w2-b";
+      const ws = server["workspaces"].get("w2")!;
+      const currentAgent = () =>
+        state()
+          .workspaces.find((w) => w.id === "w2")
+          ?.agents.find((a) => a.id === "w2-a");
+      const send = (text: string) => client.sendMessage("w2", text, "w2-a");
+      expect(state().models.find((m) => m.id === pilotModel)?.effortLevels).toEqual(["low"]);
+      hub.sockets[0].send(
+        JSON.stringify({
+          type: "add_agent",
+          workspaceId: "w2",
+          name: "Invalid",
+          model: pilotModel,
+          effort: "high",
+        }),
+      );
+      await expect.poll(() => state().lastError).toContain("has no effort high");
+      await send("/effort");
+      await expect.poll(() => ws.messages.at(-1)?.content).toContain("not yet known");
+      await send("/model " + pilotModel);
+      await send("/effort low");
+      await expect.poll(currentAgent).toMatchObject({ effort: "low", effortLevels: ["low"] });
+      const native = await start();
+      await expect.poll(currentAgent).toMatchObject({ effortLevels: ["low", "high"] });
+      await send("/goal status");
+      await expect.poll(() => ws.messages.at(-1)?.content).toBe("/goal is disabled.");
+      expect(native.sent).toEqual([]);
+      await expect.poll(() => state().models.some((m) => m.id === "native/w2-a")).toBe(true);
+      expect(names()).toContain("w2-b");
+      expect(names()).not.toContain("w2-a");
+      selectedAgent = "w2-a";
+      expect(commands().map((c) => c.source + ":" + c.name)).toEqual(
+        expect.arrayContaining(["panel:model", "skill:model", "skill:w2-a"]),
+      );
+      expect(commands().some((c) => c.name === "goal" && c.source === "extension")).toBe(false);
+      expect(state().models.map((m) => m.id)).toContain("native/w2-b");
+      hub.sockets[0].send(
+        JSON.stringify({ type: "remove_agent", workspaceId: "w2", agentId: "w2-a" }),
+      );
+      await expect.poll(names).toEqual(global);
+    } finally {
+      client.stop();
+    }
     const { init } = await connectClient(await server.listening);
     expect(init.commandsByAgent).not.toHaveProperty(["w2", "w2-a"]);
     for (const list of [init.extensionUi, init.pendingDialogs])

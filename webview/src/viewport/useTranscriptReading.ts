@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { isLatestMessageVisible } from "./jumpLatest";
 import type { Message, Workspace } from "../domain/client";
-import type { useServer } from "../state/useServer";
 import {
   readingAnchorElement,
   rememberReadingPosition,
@@ -18,15 +17,14 @@ const JUMP_PAGE = 200;
 const JUMP_MAX_PAGES = 10;
 const NO_MESSAGES: Message[] = [];
 
-type TranscriptConnection = Pick<
-  ReturnType<typeof useServer>,
-  | "connected"
-  | "snapshotReady"
-  | "connectionEpoch"
-  | "setActiveTranscript"
-  | "lastError"
-  | "loadMessages"
->;
+type TranscriptConnection = {
+  connected: boolean;
+  snapshotReady: boolean;
+  connectionEpoch: number;
+  setActiveTranscript: (workspaceId: string | null) => void;
+  hasError: boolean;
+  loadMessages: (wsId: string, before?: number, pageSize?: number) => boolean;
+};
 
 export function useTranscriptReading({
   appRef,
@@ -37,7 +35,7 @@ export function useTranscriptReading({
   snapshotReady,
   connectionEpoch,
   setActiveTranscript,
-  lastError,
+  hasError,
   loadMessages,
   setNotice,
 }: TranscriptConnection & {
@@ -165,8 +163,8 @@ export function useTranscriptReading({
   useLayoutEffect(() => {
     if (!coldPage) return;
     if (activeLoaded || transcriptMessages.length || !connected) setColdPage(null);
-    else if (lastError && coldPage.pending) setColdPage({ ...coldPage, pending: false });
-  }, [activeLoaded, transcriptMessages.length, connected, lastError, coldPage]);
+    else if (hasError && coldPage.pending) setColdPage({ ...coldPage, pending: false });
+  }, [activeLoaded, transcriptMessages.length, connected, hasError, coldPage]);
 
   // The open workspace dropped its history (archived while in view, e.g. by
   // a project's lead): fetch it again rather than spin until a switch.

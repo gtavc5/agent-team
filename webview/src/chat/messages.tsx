@@ -15,6 +15,7 @@ import { telemetryTarget } from "../ui/telemetryEvents";
 import type { ReactNode } from "react";
 import {
   DEFAULT_USER,
+  originLabel,
   type Message,
   type MessageOrigin,
   type AgentInfo,
@@ -49,6 +50,7 @@ import { BannerItem, PanelActionItem, SessionLinkContext } from "./TimelineBanne
 import { PendingDeliveryStatus, QueuedBadge } from "./QueuedDelivery";
 import { AgentHeading, MessageStatus, ReplyAvatar } from "./AgentMessageHeader";
 
+export { originLabel } from "../domain/client";
 export { BannerItem, SessionLinkContext } from "./TimelineBanners";
 export { MessageBoundary } from "./MessageBoundary";
 
@@ -94,12 +96,6 @@ const ORIGIN_GLYPH: Record<MessageOrigin["role"], string> = {
   worker: "◇",
   panel: "▣",
 };
-
-export function originLabel(from: MessageOrigin): string {
-  if (from.role === "lead") return "Lead";
-  if (from.role === "panel") return `Panel: ${from.name}`;
-  return from.role === "peer" ? `${from.name} (lead)` : from.name;
-}
 
 // The message's turn is still running: a call left without a result by a
 // stopped one (a restart) is not counted up for ever.

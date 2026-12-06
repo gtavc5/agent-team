@@ -22,7 +22,7 @@ export default {
     sequence: { sequencer: FastSequencer },
     maxWorkers: Math.max(1, Math.min(5, Math.ceil(workerSlots() / 2))),
     include: [
-      "tests/{app,dialog-frame,docs-contract,events,lazy-overlay,liveness,markdown-images,pi-project-ui,queue-cancel-restore,queue-journey,stream,subagent-trace-recording,transcript-recording,transcript-window,viewport,ui}.test.{ts,tsx}",
+      "tests/{app,client-store,dialog-frame,docs-contract,events,lazy-overlay,liveness,markdown-images,pi-project-ui,queue-cancel-restore,queue-journey,render-isolation,request-trackers,stream,subagent-trace-recording,transcript-recording,transcript-window,viewport,ui}.test.{ts,tsx}",
     ],
     tagsFilter: ["!history-stress && !app-detail"],
   },

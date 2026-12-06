@@ -1,8 +1,6 @@
 import { useCallback, useMemo, useRef, useState } from "react";
 import { splitFileRef, type FileOpenOptions, type FileRef } from "../ui/fileRef";
 import type { RailItem } from "./Rail";
-import { workCount } from "./SessionTasks";
-import { fileRoots, scopeSessions, sessionState } from "./scope";
 import type { Project, Workspace } from "../domain/client";
 import { recordTelemetry } from "../ui/telemetry";
 import { PHONE } from "../ui/viewportFacts";
@@ -50,7 +48,6 @@ export function useWorkspacePanels({
   activeWsId,
   activeWs,
   activeProject,
-  workspaces,
   sidebarWidth,
   boardProjectId,
   openBoard,
@@ -58,7 +55,6 @@ export function useWorkspacePanels({
   activeWsId: string | null;
   activeWs: Workspace | undefined;
   activeProject: Project | undefined;
-  workspaces: Workspace[];
   sidebarWidth: number;
   boardProjectId: string | null;
   openBoard: (id: string) => void;
@@ -119,23 +115,7 @@ export function useWorkspacePanels({
     writeSetting("panelDock", panelPinned ? "0" : "1");
     setPanelPinned(!panelPinned);
   }, [panelPinned]);
-  // What the side panels cover: the project's sessions, or this workspace.
-  const scope = useMemo(
-    () => scopeSessions(activeWs, workspaces, activeProject),
-    [activeWs, workspaces, activeProject],
-  );
-  // From a project's lead, the Agents panel is the project's overview; from
-  // any other session, that session alone.
-  const overview = activeWs?.projectLink?.role === "lead";
-  const panelSessions = useMemo(
-    () => (overview ? scope : activeWs ? [activeWs] : []),
-    [overview, scope, activeWs],
-  );
-  function panelItem(
-    id: PanelId,
-    label: string,
-    extra?: Pick<RailItem, "badge" | "quiet">,
-  ): RailItem {
+  function panelItem(id: PanelId, label: string, extra?: Pick<RailItem, "quiet">): RailItem {
     return {
       id,
       label,
@@ -159,11 +139,7 @@ export function useWorkspacePanels({
           },
         ]
       : []),
-    panelItem("agents", "Agents and sessions", {
-      badge:
-        panelSessions.filter((w) => sessionState(w) === "working").length +
-        workCount(panelSessions),
-    }),
+    panelItem("agents", "Agents and sessions"),
     panelItem("files", "Files"),
     panelItem("changes", "Changes", { quiet: true }),
     panelItem("stats", "Session stats"),
@@ -175,7 +151,6 @@ export function useWorkspacePanels({
   // starting the panel over.
   const keepFile = (ref: FileRef) =>
     files && setFileTargets((t) => ({ ...t, [fileScope]: { ...files, ref } }));
-  const roots = useMemo(() => fileRoots(scope), [scope]);
   // Opens a file named in the chat, relative to a workspace's folder: a
   // message delivered from another session names paths in that session's.
   const fileOpener = useMemo(() => createFileOpeners(showFile, activeWsIdRef), [showFile]);
@@ -202,12 +177,9 @@ export function useWorkspacePanels({
     hidePanel,
     hidePanelOnPhone,
     revealComposer,
-    overview,
-    panelSessions,
     railItems,
     fileScope,
     files,
-    roots,
     showFile,
     keepFile,
     fileOpener,

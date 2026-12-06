@@ -59,6 +59,12 @@ export interface MessageOrigin {
   projectId?: string;
 }
 
+export function originLabel(from: MessageOrigin): string {
+  if (from.role === "lead") return "Lead";
+  if (from.role === "panel") return `Panel: ${from.name}`;
+  return from.role === "peer" ? `${from.name} (lead)` : from.name;
+}
+
 export interface MessageQuote {
   messageId: string;
   agentId: string | null;

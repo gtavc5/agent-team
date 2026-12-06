@@ -383,7 +383,7 @@ describe("queued message draft restore", () => {
   it.each([false, true])(
     "keeps an edit in the same batch as a cancellation receipt (quote: %s)",
     async (pick) => {
-      const { sock } = boot([original, alternate, queued]);
+      const { sock } = boot([original, alternate, queued], { sendReceipt: true });
       remove();
       await flushEffects(() => {
         if (pick) pickQuote(alternate);
@@ -395,6 +395,11 @@ describe("queued message draft restore", () => {
       if (pick) typeDraft("New draft");
       await pressEnter();
       if (pick) expect(lastSend(sock)).toMatchObject({ quote: { messageId: alternate.id } });
+      vi.spyOn(console, "error").mockImplementation(() => {});
+      await settleSend(sock, "Send rejected");
+      expectDraft("New draft", false, pick ? alternate.content : undefined);
+      await pressEnter();
+      await settleSend(sock);
       expectDraft(queued.content, true);
     },
   );

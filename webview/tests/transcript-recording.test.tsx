@@ -1,4 +1,3 @@
-import { act, renderHook } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { pilotServer, pilotModel, sandboxAgent } from "../../service/tests/e2e/pilot-server";
 import { PiRpcClient } from "../../service/src/session/pi-rpc";
@@ -8,7 +7,7 @@ import {
   recordingPath,
   type PiFrame,
 } from "../../service/tests/snap/harness";
-import { useServer } from "../src/state/useServer";
+import { ServerClient } from "../src/state/serverClient";
 import type { Workspace } from "../src/domain/client";
 import { historyMessage } from "../../service/tests/unit/helpers/history";
 import { connectHub, holdHubReply } from "./helpers/hub";
@@ -51,10 +50,12 @@ it.each(["pi-subagents-foreground", "single-queue-order"])(
         },
         async (origin) => {
           const hub = connectHub(origin, id);
-          const continuous = renderHook(useServer);
-          const reconnecting = renderHook(useServer);
-          const live = () => continuous.result.current.workspaces[0];
-          const current = () => reconnecting.result.current.workspaces[0];
+          const continuous = new ServerClient({ mode: "live" });
+          const reconnecting = new ServerClient({ mode: "live" });
+          continuous.start();
+          reconnecting.start();
+          const live = () => continuous.getState().workspaces[0];
+          const current = () => reconnecting.getState().workspaces[0];
           const wait = { timeout: 4000, interval: 10 };
           try {
             setVisibility("hidden");
@@ -78,7 +79,7 @@ it.each(["pi-subagents-foreground", "single-queue-order"])(
                 if ("sent" in e) await player!.expect(e.sent as PiFrame);
                 else if ("frame" in e) player!.play(e.frame as PiFrame);
                 else if ("step" in e && e.step.op === "send") {
-                  void continuous.result.current.sendMessage(id, e.step.text);
+                  void continuous.sendMessage(id, e.step.text);
                 } else if ("step" in e && e.step.op === "check" && e.step.name === "queued") {
                   // The recording checks queue admission before the next text delta.
                   await expect
@@ -93,14 +94,14 @@ it.each(["pi-subagents-foreground", "single-queue-order"])(
                 }
               }
             };
-            continuous.result.current.loadMessages(id);
+            continuous.loadMessages(id);
             await expect.poll(() => live().messages[0]?.id, wait).toBe("anchor");
             // Lose the socket while Pi is starting, before the first reply opens.
             const firstFrame = tape.entries.findIndex((e) => "frame" in e);
             await play(0, firstFrame);
             await expect.poll(() => current().agents[0].busy, wait).toBe(true);
             const prior = hub.sockets[1];
-            const epoch = reconnecting.result.current.connectionEpoch;
+            const epoch = reconnecting.getState().connectionEpoch;
             const closed = new Promise<void>((resolve) => prior.once("close", resolve));
             prior.close();
             await closed;
@@ -122,12 +123,12 @@ it.each(["pi-subagents-foreground", "single-queue-order"])(
             expect(live().queued).toBe(queued.length > 0);
             setVisibility("visible");
             await expect
-              .poll(() => reconnecting.result.current.connectionEpoch, wait)
+              .poll(() => reconnecting.getState().connectionEpoch, wait)
               .toBeGreaterThan(epoch);
             setVisibility("hidden");
             const socket = hub.sockets.at(-1)!;
             expect(socket).not.toBe(prior);
-            const load = reconnecting.result.current.loadMessages;
+            const load = reconnecting.loadMessages;
             load(id, undefined, 1);
             await expect.poll(() => current().messagesLoaded, wait).toBe(true);
             const cursor = current().messages[0].timestamp;
@@ -146,13 +147,13 @@ it.each(["pi-subagents-foreground", "single-queue-order"])(
             load(id, undefined, 50);
             await expect.poll(() => current().messages[0].timestamp, wait).toBeLessThan(cursor);
             for (const m of current().messages.filter((m) => m.events?.length))
-              reconnecting.result.current.loadMessageDetails(id, m.id);
+              reconnecting.loadMessageDetails(id, m.id);
             const parity = () =>
               vi.waitFor(() => expect(transcript(current())).toEqual(transcript(live())), wait);
             await parity();
             expect(current().agents[0].busy).toBe(true);
             const before = current();
-            act(() => release());
+            release();
             expect(current()).toBe(before);
             await play(checkpoint + 1, settle);
             await expect
@@ -191,8 +192,8 @@ it.each(["pi-subagents-foreground", "single-queue-order"])(
             await parity();
             player!.finish();
           } finally {
-            continuous.unmount();
-            reconnecting.unmount();
+            continuous.stop();
+            reconnecting.stop();
             setVisibility("visible");
             hub.close();
           }

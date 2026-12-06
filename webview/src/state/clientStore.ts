@@ -1,0 +1,1024 @@
+import {
+  DEFAULT_USER,
+  type AgentInfo,
+  type AgentPreset,
+  type CodexAuthState,
+  type CommandInfo,
+  type CommandsByAgent,
+  type DialogClientState,
+  type GitInfo,
+  type HostInfo,
+  type IssueModules,
+  type Message,
+  type MessageQuote,
+  type ModelOption,
+  type PrInfo,
+  type Project,
+  type RunState,
+  type SearchHit,
+  type StreamEvent,
+  type SystemStatus,
+  type UiDialogRequest,
+  type Workspace,
+} from "../domain/client";
+import {
+  sameAgent,
+  type ExtensionUiEvent,
+  type ExtensionUiSnapshot,
+} from "../../../shared/extension-ui";
+import type { QuotaState } from "../../../shared/quota";
+import type { UiDialogRequest as WireDialog } from "../../../shared/ui-dialog";
+import { emptyUi, receiveUi, withoutOwner, type LiveNotice, type LiveUi } from "./extensionUi";
+import {
+  applyStreamBatch,
+  downgradedMessageIds,
+  mergeLatestPage,
+  withoutLiveTiming,
+  type PendingEvent,
+} from "./stream";
+import { retainInactiveTranscripts } from "./transcriptRetention";
+
+// Hidden tabs get no animation frames; stream events still need applying.
+export const HIDDEN_FLUSH_MS = 1_000;
+
+export interface ClientState {
+  connected: boolean;
+  snapshotReady: boolean;
+  connectionEpoch: number;
+  lastError: string | null;
+  workspaces: Workspace[];
+  activeTranscriptId: string | null;
+  lastUsedTranscripts: string[];
+  workspaceIds: ReadonlySet<string>;
+  projects: Project[];
+  issues: Record<string, IssueModules>;
+  user: typeof DEFAULT_USER;
+  presets: AgentPreset[];
+  models: ModelOption[];
+  codexAuth: CodexAuthState | null;
+  recheckingCodexAuth: boolean;
+  hosts: HostInfo[];
+  archiveAfterDays: number;
+  globalCommands: CommandInfo[];
+  commandsByAgent: CommandsByAgent;
+  quota: QuotaState | null;
+  systemStatus: SystemStatus | null;
+  searchResults: { query: string; hits: SearchHit[] };
+  dirSuggestions: { prefix: string; dirs: string[] };
+  extensionUi: LiveUi;
+  pendingDialogs: UiDialogRequest[];
+  pendingSteers: ReadonlySet<string>;
+}
+
+export function selectAgentCommands(
+  state: Pick<ClientState, "commandsByAgent" | "globalCommands">,
+  workspaceId: string | null | undefined,
+  agentId: string | null | undefined,
+): CommandInfo[] {
+  return workspaceId && agentId
+    ? (state.commandsByAgent[workspaceId]?.[agentId] ?? state.globalCommands)
+    : state.globalCommands;
+}
+
+export interface FlushScheduler {
+  isHidden(): boolean;
+  scheduleFrame(fn: () => void): () => void;
+  scheduleHidden(fn: () => void, ms: number): () => void;
+}
+
+function scheduleTimeout(fn: () => void, ms: number): () => void {
+  const timer = setTimeout(fn, ms);
+  return () => clearTimeout(timer);
+}
+
+export const defaultFlushScheduler: FlushScheduler = {
+  isHidden: () => typeof document !== "undefined" && document.visibilityState === "hidden",
+  scheduleFrame(fn) {
+    if (typeof requestAnimationFrame === "undefined") return scheduleTimeout(fn, 0);
+    const frame = requestAnimationFrame(fn);
+    return () => cancelAnimationFrame(frame);
+  },
+  scheduleHidden: scheduleTimeout,
+};
+
+export interface ClientStoreOptions {
+  retainInactive?: boolean;
+  scheduler?: FlushScheduler;
+  now?: () => number;
+  onReconcileQuestionDrafts?: (dialogs: WireDialog[]) => void;
+  onClearQuestionDraft?: (dialog: UiDialogRequest) => void;
+}
+
+function sameDialog(a: UiDialogRequest, b: WireDialog | Record<string, unknown>): boolean {
+  return (
+    a.workspaceId === b.workspaceId &&
+    a.agentId === b.agentId &&
+    a.processGeneration === b.processGeneration &&
+    a.requestId === b.requestId
+  );
+}
+
+function reconcileDialogs(
+  pending: UiDialogRequest[],
+  snapshot: WireDialog[],
+  epoch?: number,
+): UiDialogRequest[] {
+  return snapshot.map((dialog) => {
+    const previous = pending.find((item) => sameDialog(item, dialog));
+    if (!previous) return dialog;
+    const { answeredEpoch, draft, rejection } = previous;
+    const next = {
+      ...dialog,
+      draft,
+      rejection,
+      answeredEpoch: epoch === undefined || epoch === answeredEpoch ? answeredEpoch : undefined,
+    };
+    return keepRecord(previous, next);
+  });
+}
+
+function keepList<T>(previous: T[], next: T[]): T[] {
+  return previous === next ||
+    (previous.length === next.length &&
+      previous.every((item, index) => Object.is(item, next[index])))
+    ? previous
+    : next;
+}
+
+function keepSet<T>(previous: ReadonlySet<T>, next: Iterable<T>): ReadonlySet<T> {
+  const candidate = new Set(next);
+  if (candidate.size === previous.size) {
+    let same = true;
+    for (const item of candidate) {
+      if (!previous.has(item)) {
+        same = false;
+        break;
+      }
+    }
+    if (same) return previous;
+  }
+  return candidate;
+}
+
+function keepRecord<T extends object>(previous: T, next: T): T {
+  if (previous === next) return previous;
+  const keys = Object.keys(next) as (keyof T)[];
+  return keys.length === Object.keys(previous).length &&
+    keys.every((key) => Object.hasOwn(previous, key) && Object.is(previous[key], next[key]))
+    ? previous
+    : next;
+}
+
+function keepUi(previous: LiveUi, next: LiveUi): LiveUi {
+  return keepRecord(previous, {
+    agents: keepList(previous.agents, next.agents),
+    notices: keepList(previous.notices, next.notices),
+  });
+}
+
+export class ClientStore {
+  private state: ClientState = {
+    connected: false,
+    snapshotReady: false,
+    connectionEpoch: 0,
+    lastError: null,
+    workspaces: [],
+    activeTranscriptId: null,
+    lastUsedTranscripts: [],
+    workspaceIds: new Set(),
+    projects: [],
+    issues: {},
+    user: DEFAULT_USER,
+    presets: [],
+    models: [],
+    codexAuth: null,
+    recheckingCodexAuth: false,
+    hosts: [],
+    archiveAfterDays: 0,
+    globalCommands: [],
+    commandsByAgent: {},
+    quota: null,
+    systemStatus: null,
+    searchResults: { query: "", hits: [] },
+    dirSuggestions: { prefix: "", dirs: [] },
+    extensionUi: emptyUi,
+    pendingDialogs: [],
+    pendingSteers: new Set(),
+  };
+  private readonly listeners = new Set<() => void>();
+  private readonly options: ClientStoreOptions;
+  private readonly scheduler: FlushScheduler;
+  private readonly now: () => number;
+  private pendingEvents: PendingEvent[] = [];
+  private scheduledFlush: { hidden: boolean; cancel: () => void } | undefined;
+  private noticeTimer: { expiresAt: number; cancel: () => void } | undefined;
+
+  constructor(options: ClientStoreOptions = {}) {
+    this.options = options;
+    this.scheduler = options.scheduler ?? defaultFlushScheduler;
+    this.now = options.now ?? Date.now;
+  }
+
+  getState = (): ClientState => this.state;
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  };
+
+  private commit(patch: Partial<ClientState>): void {
+    const previous = this.state;
+    const next = keepRecord(previous, { ...previous, ...patch });
+    if (next === previous) return;
+    this.state = next;
+    if (next.extensionUi !== previous.extensionUi) this.scheduleNoticeExpiry();
+    for (const listener of this.listeners) listener();
+  }
+
+  private retain(
+    workspaces: Workspace[],
+    activeId = this.state.activeTranscriptId,
+    lastUsed = this.state.lastUsedTranscripts,
+  ): Workspace[] {
+    return this.options.retainInactive === false
+      ? workspaces
+      : retainInactiveTranscripts(workspaces, activeId, lastUsed);
+  }
+
+  private mapWorkspace(id: string, apply: (workspace: Workspace) => Workspace): Workspace[] {
+    const { workspaces } = this.state;
+    return keepList(
+      workspaces,
+      workspaces.map((w) => (w.id === id ? keepRecord(w, apply(w)) : w)),
+    );
+  }
+
+  private updateWorkspace(id: string, apply: (workspace: Workspace) => Workspace): void {
+    this.commit({ workspaces: this.retain(this.mapWorkspace(id, apply)) });
+  }
+
+  private updateAgent(
+    workspaceId: string,
+    agentId: string,
+    apply: (agent: AgentInfo) => AgentInfo,
+  ): void {
+    this.updateWorkspace(workspaceId, (w) => ({
+      ...w,
+      agents: keepList(
+        w.agents,
+        w.agents.map((a) => (a.id === agentId ? keepRecord(a, apply(a)) : a)),
+      ),
+    }));
+  }
+
+  private enqueueStreamEvent(event: PendingEvent): void {
+    this.pendingEvents.push(event);
+    const hidden = this.scheduler.isHidden();
+    if (this.scheduledFlush?.hidden === hidden) return;
+    this.scheduledFlush?.cancel();
+    const flush = () => this.flushStreamEvents();
+    const cancel = hidden
+      ? this.scheduler.scheduleHidden(flush, HIDDEN_FLUSH_MS)
+      : this.scheduler.scheduleFrame(flush);
+    this.scheduledFlush = { hidden, cancel };
+  }
+
+  private drainStreamEvents(): Workspace[] {
+    this.scheduledFlush?.cancel();
+    this.scheduledFlush = undefined;
+    const batch = this.pendingEvents;
+    const { workspaces } = this.state;
+    if (batch.length === 0) return workspaces;
+    this.pendingEvents = [];
+    type Progress = Pick<AgentInfo, "lastStreamAt" | "retryLabel">;
+    const updates = new Map<string, Map<string, Progress>>();
+    for (const { wsId, agentId, streamAt, retryLabel } of batch) {
+      if (!agentId || (streamAt == null && retryLabel === undefined)) continue;
+      let agents = updates.get(wsId);
+      if (!agents) updates.set(wsId, (agents = new Map<string, Progress>()));
+      const progress = agents.get(agentId) ?? {};
+      if (streamAt != null) progress.lastStreamAt = streamAt;
+      if (retryLabel !== undefined) progress.retryLabel = retryLabel ?? undefined;
+      agents.set(agentId, progress);
+    }
+    const next = applyStreamBatch(workspaces, batch).map((w, index) => {
+      const previous = workspaces[index];
+      const progress = updates.get(w.id);
+      if (w === previous && !progress) return w;
+      const agents = progress
+        ? keepList(
+            w.agents,
+            w.agents.map((a) => {
+              const patch = progress.get(a.id);
+              return patch ? keepRecord(a, { ...a, ...patch }) : a;
+            }),
+          )
+        : w.agents;
+      return keepRecord(previous, {
+        ...w,
+        agents,
+        messages: keepList(previous.messages, w.messages),
+      });
+    });
+    return keepList(workspaces, next);
+  }
+
+  // Snapshot replies already contain earlier stream events. Applying the
+  // queued deltas after the snapshot would repeat them.
+  flushStreamEvents(): void {
+    if (this.pendingEvents.length === 0) return;
+    this.commit({ workspaces: this.retain(this.drainStreamEvents()) });
+  }
+
+  setConnected(connected: boolean, epoch = this.state.connectionEpoch): void {
+    this.commit({ connected, connectionEpoch: epoch });
+  }
+
+  setSnapshotReady(ready: boolean): void {
+    this.commit({ snapshotReady: ready });
+  }
+
+  setLastError(error: string | null): void {
+    this.commit({ lastError: error });
+  }
+
+  setRecheckingCodexAuth(rechecking: boolean): void {
+    this.commit({ recheckingCodexAuth: rechecking });
+  }
+
+  setPendingSteers(keys: ReadonlySet<string>): void {
+    const previous = this.state.pendingSteers;
+    if (previous.size === keys.size && [...previous].every((key) => keys.has(key))) return;
+    this.commit({ pendingSteers: keys });
+  }
+
+  setActiveTranscript(workspaceId: string | null): void {
+    const { activeTranscriptId, lastUsedTranscripts, workspaceIds } = this.state;
+    let lastUsed = lastUsedTranscripts;
+    if (workspaceId !== activeTranscriptId) {
+      lastUsed = lastUsed.filter((id) => id !== workspaceId && workspaceIds.has(id));
+      if (workspaceId !== null) lastUsed.push(workspaceId);
+    }
+    // Exempt the new reader before retaining the batch, and account for the
+    // workspace the reader just left even when there are no queued deltas.
+    const workspaces = this.retain(this.drainStreamEvents(), workspaceId, lastUsed);
+    this.commit({ activeTranscriptId: workspaceId, lastUsedTranscripts: lastUsed, workspaces });
+  }
+
+  markLoadingOlder(workspaceId: string, before: number): void {
+    this.updateWorkspace(workspaceId, (w) =>
+      w.messagesLoaded && w.messages[0]?.timestamp === before ? { ...w, loadingOlder: true } : w,
+    );
+  }
+
+  updateDialog(identity: WireDialog | Record<string, unknown>, patch: DialogClientState): void {
+    const { pendingDialogs } = this.state;
+    this.commit({
+      pendingDialogs: keepList(
+        pendingDialogs,
+        pendingDialogs.map((dialog) =>
+          sameDialog(dialog, identity) ? keepRecord(dialog, { ...dialog, ...patch }) : dialog,
+        ),
+      ),
+    });
+  }
+
+  dismissNotice(notice: LiveNotice): void {
+    const { extensionUi } = this.state;
+    this.commit({
+      extensionUi: keepUi(extensionUi, {
+        ...extensionUi,
+        notices: extensionUi.notices.filter((n) => n !== notice),
+      }),
+    });
+  }
+
+  private scheduleNoticeExpiry(): void {
+    const expiresAt = this.state.extensionUi.notices[0]?.expiresAt;
+    if (this.noticeTimer?.expiresAt === expiresAt) return;
+    this.noticeTimer?.cancel();
+    this.noticeTimer = undefined;
+    if (expiresAt === undefined) return;
+    const cancel = scheduleTimeout(
+      () => {
+        this.noticeTimer = undefined;
+        const now = this.now();
+        const { extensionUi } = this.state;
+        const notices = keepList(
+          extensionUi.notices,
+          extensionUi.notices.filter((n) => n.expiresAt > now),
+        );
+        if (notices === extensionUi.notices) this.scheduleNoticeExpiry();
+        else this.commit({ extensionUi: { ...extensionUi, notices } });
+      },
+      Math.max(0, expiresAt - this.now()),
+    );
+    this.noticeTimer = { expiresAt, cancel };
+  }
+
+  applyFrame(
+    msg: Record<string, unknown>,
+    epoch?: number,
+  ): { downgradedMessageIds: string[] } | void {
+    const workspaceId = msg.workspaceId as string;
+    const agentId = msg.agentId as string;
+    switch (msg.type) {
+      case "init":
+        this.applyInit(msg, epoch);
+        break;
+
+      case "workspace_updated": {
+        const info = msg.workspace as Workspace;
+        this.flushStreamEvents();
+        this.updateWorkspace(info.id, (w) => ({
+          ...info,
+          messages: w.messages,
+          messagesLoaded: w.messagesLoaded,
+          hasMore: w.hasMore,
+          loadingOlder: w.loadingOlder,
+        }));
+        break;
+      }
+
+      case "workspace_attention": {
+        const unread = msg.unread as number;
+        const lastResult = msg.lastResult as Workspace["lastResult"];
+        this.updateWorkspace(workspaceId, (w) => ({ ...w, unread, lastResult }));
+        break;
+      }
+
+      case "workspace_seen":
+        this.updateWorkspace(workspaceId, (w) => ({ ...w, unread: 0 }));
+        break;
+
+      case "project_deleted": {
+        const projectId = msg.projectId as string;
+        const { projects, issues } = this.state;
+        const next = { ...issues };
+        delete next[projectId];
+        this.commit({
+          projects: keepList(
+            projects,
+            projects.filter((p) => p.id !== projectId),
+          ),
+          issues: keepRecord(issues, next),
+        });
+        break;
+      }
+
+      case "project_issues": {
+        const projectId = msg.projectId as string;
+        const modules = msg.modules as IssueModules;
+        const { issues } = this.state;
+        this.commit({ issues: keepRecord(issues, { ...issues, [projectId]: modules }) });
+        break;
+      }
+
+      case "project_updated": {
+        const project = msg.project as Project;
+        const { projects } = this.state;
+        this.commit({
+          projects: projects.some((p) => p.id === project.id)
+            ? keepList(
+                projects,
+                projects.map((p) => (p.id === project.id ? project : p)),
+              )
+            : [...projects, project],
+        });
+        break;
+      }
+
+      case "hosts_update": {
+        const hosts = msg.hosts as HostInfo[];
+        this.commit({ hosts: keepList(this.state.hosts, hosts) });
+        break;
+      }
+
+      case "commands_update": {
+        // Older servers have one global command list.
+        const commands = msg.commands as CommandInfo[];
+        this.commit({ globalCommands: keepList(this.state.globalCommands, commands) });
+        break;
+      }
+
+      case "agent_commands_update": {
+        const commands = msg.commands as CommandInfo[];
+        const { commandsByAgent } = this.state;
+        const previous = commandsByAgent[workspaceId]?.[agentId];
+        if (previous && keepList(previous, commands) === previous) break;
+        this.commit({
+          commandsByAgent: {
+            ...commandsByAgent,
+            [workspaceId]: { ...commandsByAgent[workspaceId], [agentId]: commands },
+          },
+        });
+        break;
+      }
+
+      case "identities_update": {
+        const user = msg.user as typeof DEFAULT_USER;
+        const presets = msg.presets as AgentPreset[];
+        this.commit({
+          user: keepRecord(this.state.user, user),
+          presets: keepList(this.state.presets, presets),
+        });
+        break;
+      }
+
+      case "models_update": {
+        const models = msg.models as ModelOption[];
+        this.commit({ models: keepList(this.state.models, models) });
+        break;
+      }
+
+      case "codex_auth_update": {
+        const codexAuth = (msg.codexAuth as CodexAuthState | undefined) ?? null;
+        this.commit({ codexAuth, recheckingCodexAuth: false });
+        break;
+      }
+
+      case "extension_ui": {
+        const event = msg.event as ExtensionUiEvent;
+        const { extensionUi } = this.state;
+        this.commit({
+          extensionUi: keepUi(extensionUi, receiveUi(extensionUi, event, this.now())),
+        });
+        break;
+      }
+
+      case "ui_dialog_request": {
+        const dialog = msg.dialog as UiDialogRequest;
+        const { pendingDialogs } = this.state;
+        if (pendingDialogs.some((d) => sameDialog(d, dialog))) break;
+        this.commit({ pendingDialogs: [...pendingDialogs, dialog] });
+        break;
+      }
+
+      case "ui_dialog_rejected":
+        this.updateDialog(msg, { answeredEpoch: undefined, rejection: String(msg.reason) });
+        break;
+
+      case "ui_dialog_resolved": {
+        // Current servers replay the request; accepting the identity fields
+        // directly also makes resolution tolerant of older broadcasts.
+        const dialog = (msg.dialog ?? msg) as UiDialogRequest;
+        this.options.onClearQuestionDraft?.(dialog);
+        const { pendingDialogs } = this.state;
+        this.commit({
+          pendingDialogs: keepList(
+            pendingDialogs,
+            pendingDialogs.filter((d) => !sameDialog(d, dialog)),
+          ),
+        });
+        break;
+      }
+
+      case "workspace_messages":
+        return { downgradedMessageIds: this.applyWorkspaceMessages(msg) };
+
+      case "workspace_created": {
+        const ws = msg.workspace as Workspace;
+        this.flushStreamEvents();
+        const { workspaces, workspaceIds } = this.state;
+        this.commit({
+          workspaces: this.retain([...workspaces, ws]),
+          workspaceIds: new Set([...workspaceIds, ws.id]),
+        });
+        break;
+      }
+
+      case "workspace_deleted":
+        this.applyWorkspaceDeleted(workspaceId);
+        break;
+
+      case "agent_added": {
+        const agent = msg.agent as AgentInfo;
+        this.updateWorkspace(workspaceId, (w) => ({ ...w, agents: [...w.agents, agent] }));
+        break;
+      }
+
+      case "agent_updated": {
+        const agent = msg.agent as AgentInfo;
+        this.flushStreamEvents();
+        this.updateAgent(workspaceId, agent.id, (a) => ({
+          ...a,
+          ...agent,
+          context: agent.context,
+          steerTurnId: agent.steerTurnId,
+          lastStreamAt: agent.lastStreamAt,
+          compacting: agent.compacting,
+          retryLabel: agent.retryLabel,
+        }));
+        break;
+      }
+
+      case "agent_removed":
+        this.applyAgentRemoved(workspaceId, agentId);
+        break;
+
+      case "new_message": {
+        const message = msg.message as Message;
+        const queued = msg.queued as boolean | undefined;
+        this.flushStreamEvents();
+        this.updateWorkspace(workspaceId, (w) => ({
+          ...w,
+          messages: [...w.messages, message],
+          lastMessageAt: Math.max(w.lastMessageAt ?? w.createdAt, message.timestamp),
+          queued: queued ?? w.queued,
+        }));
+        break;
+      }
+
+      case "stream_event":
+        if (!msg.event) break;
+        this.enqueueStreamEvent({
+          wsId: workspaceId,
+          messageId: msg.messageId as string,
+          event: msg.event as StreamEvent,
+          agentId: msg.agentId as string | undefined,
+          streamAt: msg.streamAt as number | undefined,
+          retryLabel: msg.retryLabel as string | null | undefined,
+        });
+        break;
+
+      case "message_done":
+        this.applyMessageDone(workspaceId, msg);
+        break;
+
+      case "agent_busy": {
+        const streamAt = msg.streamAt as number | undefined;
+        this.flushStreamEvents();
+        this.updateAgent(workspaceId, agentId, (a) => ({
+          ...a,
+          busy: true,
+          canSwitchBackend: false,
+          lastStreamAt: streamAt,
+          retryLabel: undefined,
+        }));
+        break;
+      }
+
+      case "agent_idle":
+        this.flushStreamEvents();
+        this.updateAgent(workspaceId, agentId, (a) => ({
+          ...a,
+          busy: false,
+          compacting: undefined,
+          lastStreamAt: undefined,
+          retryLabel: undefined,
+        }));
+        break;
+
+      case "agent_activity": {
+        const activity = (msg.activity as string | null) ?? null;
+        this.updateAgent(workspaceId, agentId, (a) => ({ ...a, activity }));
+        break;
+      }
+
+      case "workspace_archived": {
+        const archivedAt = msg.archivedAt as number;
+        // The server dropped the history; forget ours so reopening reloads.
+        this.updateWorkspace(workspaceId, (w) => ({
+          ...w,
+          archivedAt,
+          agents: keepList(
+            w.agents,
+            w.agents.map((a) => keepRecord(a, { ...a, context: undefined })),
+          ),
+          messages: keepList(w.messages, []),
+          messagesLoaded: false,
+          hasMore: false,
+          loadingOlder: false,
+        }));
+        break;
+      }
+
+      case "workspace_unarchived":
+        this.updateWorkspace(workspaceId, (w) => ({ ...w, archivedAt: null }));
+        break;
+
+      case "message_details": {
+        const messageId = msg.messageId as string;
+        const events = msg.events as StreamEvent[];
+        this.flushStreamEvents();
+        this.updateWorkspace(workspaceId, (w) => {
+          const index = w.messages.findIndex((m) => m.id === messageId);
+          if (index < 0) return w;
+          const current = w.messages[index];
+          const message = keepRecord(current, { ...current, events, detail: undefined });
+          if (message === current) return w;
+          const messages = w.messages.slice();
+          messages[index] = message;
+          return { ...w, messages };
+        });
+        break;
+      }
+
+      case "workspace_git_update": {
+        const git = (msg.git as GitInfo | null) ?? null;
+        const pr = (msg.pr as PrInfo | null) ?? null;
+        this.updateWorkspace(workspaceId, (w) => ({ ...w, git, pr }));
+        break;
+      }
+
+      case "agent_state": {
+        const state = msg.state as RunState;
+        this.updateAgent(workspaceId, agentId, (a) => ({ ...a, state }));
+        break;
+      }
+
+      case "message_removed": {
+        const messageId = msg.messageId as string;
+        const queued = msg.queued as boolean | undefined;
+        this.flushStreamEvents();
+        this.updateWorkspace(workspaceId, (w) => ({
+          ...w,
+          queued: queued ?? w.queued,
+          messages: keepList(
+            w.messages,
+            w.messages.filter((m) => m.id !== messageId),
+          ),
+        }));
+        break;
+      }
+
+      case "search_results": {
+        const query = msg.query as string;
+        const hits = msg.hits as SearchHit[];
+        const { searchResults } = this.state;
+        this.commit({
+          searchResults: keepRecord(searchResults, {
+            query,
+            hits: keepList(searchResults.hits, hits),
+          }),
+        });
+        break;
+      }
+
+      case "dirs": {
+        const prefix = msg.prefix as string;
+        const dirs = msg.dirs as string[];
+        const { dirSuggestions } = this.state;
+        this.commit({
+          dirSuggestions: keepRecord(dirSuggestions, {
+            prefix,
+            dirs: keepList(dirSuggestions.dirs, dirs),
+          }),
+        });
+        break;
+      }
+
+      case "quota_snapshot": {
+        const quota = msg.quota as QuotaState;
+        this.commit({ quota });
+        break;
+      }
+
+      case "system_status":
+        this.commit({
+          systemStatus: {
+            osName: msg.osName as string,
+            osArch: msg.osArch as string,
+            cpuModel: msg.cpuModel as string,
+            cpuCores: msg.cpuCores as number,
+            cpuUsage: msg.cpuUsage as number,
+            memTotal: msg.memTotal as number,
+            memUsed: msg.memUsed as number,
+            uptime: msg.uptime as number,
+            hostname: msg.hostname as string,
+          },
+        });
+        break;
+    }
+  }
+
+  private applyInit(msg: Record<string, unknown>, epoch?: number): void {
+    this.flushStreamEvents();
+    const { workspaces: previous, pendingDialogs, hosts } = this.state;
+    const incoming = msg.workspaces as Workspace[];
+    const prevMap = new Map(previous.map((w) => [w.id, w]));
+    const workspaces =
+      previous.length === 0
+        ? incoming
+        : incoming.map((w) => {
+            const existing = prevMap.get(w.id);
+            return existing?.messagesLoaded
+              ? keepRecord(existing, {
+                  ...w,
+                  messages: existing.messages,
+                  messagesLoaded: true,
+                  hasMore: existing.hasMore,
+                })
+              : w;
+          });
+    const config = msg.config as {
+      presets?: AgentPreset[];
+      user?: typeof DEFAULT_USER;
+      models: ModelOption[];
+      codexAuth?: CodexAuthState;
+      commands?: CommandInfo[];
+      archiveAfterDays?: number;
+    };
+    const dialogs = (msg.pendingDialogs as WireDialog[] | undefined) ?? [];
+    this.options.onReconcileQuestionDrafts?.(dialogs);
+    this.commit({
+      workspaces: this.retain(keepList(previous, workspaces)),
+      workspaceIds: keepSet(
+        this.state.workspaceIds,
+        workspaces.map((w) => w.id),
+      ),
+      user: config.user ?? DEFAULT_USER,
+      presets: config.presets ?? [],
+      models: config.models,
+      codexAuth: (msg.codexAuth as CodexAuthState | undefined) ?? config.codexAuth ?? null,
+      recheckingCodexAuth: false,
+      archiveAfterDays: config.archiveAfterDays ?? 0,
+      globalCommands: (msg.commands as CommandInfo[] | undefined) ?? config.commands ?? [],
+      commandsByAgent: (msg.commandsByAgent as CommandsByAgent | undefined) ?? {},
+      extensionUi: {
+        agents: (msg.extensionUi as ExtensionUiSnapshot[] | undefined) ?? [],
+        notices: [],
+      },
+      pendingDialogs: keepList(pendingDialogs, reconcileDialogs(pendingDialogs, dialogs, epoch)),
+      hosts: (msg.hosts as HostInfo[] | undefined) || hosts,
+      projects: (msg.projects as Project[] | undefined) ?? [],
+      issues: (msg.issues as Record<string, IssueModules> | undefined) ?? {},
+      quota: (msg.quota as QuotaState | undefined) ?? null,
+      snapshotReady: true,
+    });
+  }
+
+  private applyWorkspaceDeleted(workspaceId: string): void {
+    const { workspaces, workspaceIds, commandsByAgent, extensionUi, pendingDialogs } = this.state;
+    const next = keepList(
+      workspaces,
+      workspaces.filter((w) => w.id !== workspaceId),
+    );
+    const commands = { ...commandsByAgent };
+    delete commands[workspaceId];
+    this.commit({
+      workspaces: this.retain(next),
+      workspaceIds: next === workspaces ? workspaceIds : new Set(next.map((w) => w.id)),
+      commandsByAgent: keepRecord(commandsByAgent, commands),
+      extensionUi: keepUi(extensionUi, withoutOwner(extensionUi, workspaceId)),
+      pendingDialogs: keepList(
+        pendingDialogs,
+        pendingDialogs.filter((d) => d.workspaceId !== workspaceId),
+      ),
+    });
+  }
+
+  private applyWorkspaceMessages(msg: Record<string, unknown>): string[] {
+    this.flushStreamEvents();
+    const workspaceId = msg.workspaceId as string;
+    const { extensionUi, pendingDialogs } = this.state;
+    const patch: Partial<ClientState> = {};
+    if (Array.isArray(msg.extensionUi)) {
+      const agents = msg.extensionUi as ExtensionUiSnapshot[];
+      patch.extensionUi = keepUi(extensionUi, {
+        agents: [...extensionUi.agents.filter((a) => a.workspaceId !== workspaceId), ...agents],
+        notices: extensionUi.notices.filter(
+          (n) =>
+            n.workspaceId !== workspaceId ||
+            agents.some((a) => sameAgent(n, a) && n.processGeneration === a.processGeneration),
+        ),
+      });
+    }
+    if (Array.isArray(msg.pendingDialogs)) {
+      const dialogs = msg.pendingDialogs as WireDialog[];
+      patch.pendingDialogs = keepList(pendingDialogs, [
+        ...pendingDialogs.filter((d) => d.workspaceId !== workspaceId),
+        ...reconcileDialogs(pendingDialogs, dialogs),
+      ]);
+    }
+    const incoming = msg.messages as Message[];
+    const hasMore = msg.hasMore as boolean;
+    // Set on older-page replies; null/absent on a fetch of the newest page.
+    const before = (msg.before as number | null | undefined) ?? null;
+    const downgraded: string[] = [];
+    patch.workspaces = this.retain(
+      this.mapWorkspace(workspaceId, (w) => {
+        if (before != null) {
+          // An older page cannot prepend to a dropped cache or a different cursor.
+          if (!w.messagesLoaded || before !== w.messages[0]?.timestamp) return w;
+          const existingIds = new Set(w.messages.map((m) => m.id));
+          const newMsgs = incoming.filter((m) => !existingIds.has(m.id));
+          return {
+            ...w,
+            messages: newMsgs.length ? [...newMsgs, ...w.messages] : w.messages,
+            hasMore,
+            loadingOlder: false,
+          };
+        }
+        // The newest page wins where it overlaps even a contiguous live tail.
+        const merged = mergeLatestPage(w.messages, incoming);
+        // A complete snapshot can prove an older cached row was removed.
+        const messages =
+          !hasMore && merged.length > incoming.length ? merged.slice(-incoming.length) : merged;
+        for (const id of downgradedMessageIds(w.messages, messages)) downgraded.push(id);
+        return {
+          ...w,
+          messages: keepList(w.messages, messages),
+          messagesLoaded: true,
+          hasMore: messages.length > incoming.length ? !w.messagesLoaded || w.hasMore : hasMore,
+          // A newest-page reply cannot complete a request still targeting the same cursor.
+          loadingOlder: !!w.loadingOlder && messages[0]?.timestamp === w.messages[0]?.timestamp,
+        };
+      }),
+    );
+    this.commit(patch);
+    return downgraded;
+  }
+
+  private applyAgentRemoved(workspaceId: string, agentId: string): void {
+    const { commandsByAgent, extensionUi, pendingDialogs } = this.state;
+    let commands = commandsByAgent;
+    if (commandsByAgent[workspaceId]?.[agentId]) {
+      const agents = { ...commandsByAgent[workspaceId] };
+      delete agents[agentId];
+      commands = { ...commandsByAgent };
+      if (Object.keys(agents).length > 0) commands[workspaceId] = agents;
+      else delete commands[workspaceId];
+    }
+    this.commit({
+      workspaces: this.retain(
+        this.mapWorkspace(workspaceId, (w) => ({
+          ...w,
+          agents: keepList(
+            w.agents,
+            w.agents.filter((a) => a.id !== agentId),
+          ),
+        })),
+      ),
+      commandsByAgent: commands,
+      extensionUi: keepUi(extensionUi, withoutOwner(extensionUi, workspaceId, agentId)),
+      pendingDialogs: keepList(
+        pendingDialogs,
+        pendingDialogs.filter((d) => d.workspaceId !== workspaceId || d.agentId !== agentId),
+      ),
+    });
+  }
+
+  private applyMessageDone(workspaceId: string, msg: Record<string, unknown>): void {
+    const { messageId, status, content, events, context, effort, thinking } = msg as Pick<
+      Message,
+      "status" | "content" | "events" | "context" | "effort" | "thinking"
+    > & { messageId: string };
+    const pendingDelivery =
+      status === "starting" || status === "dispatching"
+        ? (msg.pendingDelivery as Message["pendingDelivery"])
+        : undefined;
+    this.flushStreamEvents();
+    this.updateWorkspace(workspaceId, (w) => ({
+      ...w,
+      queued: (msg.queued as boolean | undefined) ?? w.queued,
+      messages: keepList(
+        w.messages,
+        w.messages.map((m) =>
+          m.id !== messageId
+            ? m
+            : keepRecord(m, {
+                ...withoutLiveTiming(m),
+                status,
+                content,
+                ...("queuedFor" in msg && {
+                  queuedFor: (msg.queuedFor as string | null) ?? undefined,
+                  canPromote: msg.canPromote === true || undefined,
+                }),
+                ...("steering" in msg && { steering: msg.steering === true || undefined }),
+                ...("quote" in msg && { quote: (msg.quote as MessageQuote | null) ?? undefined }),
+                ...(m.kind === "user" && { pendingDelivery }),
+                ...(events && { events }),
+                ...(context !== undefined && { context }),
+                ...(effort && { effort }),
+                ...(thinking && { thinking }),
+              }),
+        ),
+      ),
+    }));
+  }
+
+  loadMockData(data: {
+    workspaces: Workspace[];
+    projects: Project[];
+    presets: AgentPreset[];
+    models: ModelOption[];
+    codexAuth: CodexAuthState;
+    systemStatus: SystemStatus;
+  }): void {
+    this.commit({
+      ...data,
+      workspaceIds: new Set(data.workspaces.map((w) => w.id)),
+      connected: true,
+      snapshotReady: true,
+    });
+  }
+
+  dispose(): void {
+    this.scheduledFlush?.cancel();
+    this.scheduledFlush = undefined;
+    this.pendingEvents = [];
+    this.noticeTimer?.cancel();
+    this.noticeTimer = undefined;
+  }
+}

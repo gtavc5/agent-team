@@ -23,12 +23,8 @@ import {
   replay as replaySnap,
   loadFixture,
 } from "./harness";
-import {
-  applyStreamBatch,
-  withoutLiveTiming,
-  type PendingEvent,
-} from "../../../webview/src/state/stream";
-import type { Message as ClientMessage } from "../../../webview/src/state/useServer";
+import { ClientStore, type FlushScheduler } from "../../../webview/src/state/clientStore";
+import type { Message as ClientMessage } from "../../../webview/src/domain/client";
 
 type Frame = Record<string, unknown> & { type: string; t: number };
 const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
@@ -86,15 +82,36 @@ interface LiveSpan {
   closedBy: string | null;
 }
 
-// Mirrors useServer: stream events wait for a flush; message_done flushes
-// first, then replaces status/content/events and applies the stats patch.
+const MANUAL_SCHEDULER: FlushScheduler = {
+  isHidden: () => false,
+  scheduleFrame: () => () => {},
+  scheduleHidden: () => () => {},
+};
+
+// Runs captured broadcast frames through the real ClientStore projection
+// (stream events wait for a flush; message_done flushes first, then settles).
 function clientFold(frames: Frame[], mode: "each" | "hidden") {
-  let msgs: ClientMessage[] = [];
-  let pending: PendingEvent[] = [];
+  const store = new ClientStore({ retainInactive: false, scheduler: MANUAL_SCHEDULER });
+  store.applyFrame({
+    type: "workspace_created",
+    workspace: {
+      id: "ws",
+      name: "ws",
+      project: "ws",
+      hostId: "local",
+      cwd: "/",
+      createdAt: 0,
+      agents: [],
+      messages: [],
+      messagesLoaded: true,
+      hasMore: false,
+    },
+  });
+  const currentMsgs = () => store.getState().workspaces[0].messages;
   const spans: LiveSpan[] = [];
   const open = new Map<string, LiveSpan>();
   const observe = (t: number, by: string) => {
-    for (const m of msgs) {
+    for (const m of currentMsgs()) {
       const o = open.get(m.id);
       if (m.liveThinking != null && !o) {
         const s = { messageId: m.id, openedAt: t, closedAt: null, closedBy: null };
@@ -107,44 +124,24 @@ function clientFold(frames: Frame[], mode: "each" | "hidden") {
       }
     }
   };
-  const flushPending = (t: number, by: string) => {
-    if (!pending.length) return;
-    const batch = pending;
-    pending = [];
-    msgs = applyStreamBatch([{ id: "ws", messages: msgs }], batch)[0].messages;
-    observe(t, by);
-  };
   for (const f of frames) {
-    if (f.type === "new_message") {
-      msgs = [...msgs, f.message as ClientMessage];
-    } else if (f.type === "stream_event") {
-      pending.push({ wsId: "ws", messageId: f.messageId as string, event: f.event as never });
-      if (mode === "each") flushPending(f.t, (f.event as StreamEvent).kind);
-    } else if (f.type === "message_done") {
-      flushPending(f.t, "flush-before-done");
-      msgs = msgs.map((m) => {
-        if (m.id !== f.messageId) return m;
-        const events = f.events as ClientMessage["events"];
-        return {
-          ...withoutLiveTiming(m),
-          status: f.status as ClientMessage["status"],
-          content: f.content as string,
-          ...("queuedFor" in f ? { queuedFor: (f.queuedFor as string | null) ?? undefined } : {}),
-          ...("steering" in f ? { steering: f.steering === true || undefined } : {}),
-          ...(m.kind === "user" && {
-            pendingDelivery: f.pendingDelivery as ClientMessage["pendingDelivery"],
-          }),
-          ...(events ? { events } : {}),
-          ...("context" in f ? { context: f.context as ClientMessage["context"] } : {}),
-          ...(f.effort ? { effort: f.effort as string } : {}),
-          ...(f.thinking ? { thinking: f.thinking as ClientMessage["thinking"] } : {}),
-        };
-      });
+    if (f.type === "message_done") {
+      store.flushStreamEvents();
+      observe(f.t, "flush-before-done");
+      store.applyFrame({ ...f, workspaceId: "ws" });
       observe(f.t, "message_done");
+    } else {
+      store.applyFrame({ ...f, workspaceId: "ws" });
+      if (f.type === "stream_event" && mode === "each") {
+        store.flushStreamEvents();
+        observe(f.t, (f.event as StreamEvent).kind);
+      }
     }
   }
-  flushPending(Infinity, "end");
-  return { msgs, spans };
+  store.flushStreamEvents();
+  observe(Infinity, "end");
+  store.dispose();
+  return { msgs: currentMsgs(), spans };
 }
 
 function expectLiveNotice(frames: Frame[], reply: ClientMessage, mode: "each" | "hidden") {

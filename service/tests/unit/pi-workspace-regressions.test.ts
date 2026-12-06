@@ -3,7 +3,7 @@ import { proxyFixture, postOp, expectPaused } from "./helpers/ccpa-proxy";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import { applyEventsToMessage } from "../../../webview/src/state/stream";
-import type { Message as ClientMessage } from "../../../webview/src/state/useServer";
+import type { Message as ClientMessage } from "../../../webview/src/domain/client";
 import { streamEventFrame, workspaceMessagesFrame } from "../../src/server/transcript-wire";
 import { RecordingSession } from "./fakes";
 import * as fs from "node:fs";
