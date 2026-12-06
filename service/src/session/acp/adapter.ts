@@ -17,9 +17,8 @@ const instructions = [
 ].join("\n\n");
 
 export const providerInstructions = (id?: string) => (id === ACP ? instructions : undefined);
-// ACP manages its own multi-step agent loop behind a single Pi request, so Pi-level boundary
-// steering cannot safely interleave user messages mid-turn.
-export const allowsBoundarySteer = (id?: string) => id !== ACP;
+export const allowsBoundarySteer = (id: string, acpBoundarySteer: boolean) =>
+  id !== ACP || acpBoundarySteer;
 
 function atReceipt(failure: ProxyFailure) {
   return failure.status === 503

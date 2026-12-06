@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { loadUsagePricing, type UsagePricingConfig } from "../config/config";
 import { discoverAcpUsageSources, readAcpUsage } from "./acp";
 import { insertObservation, maintainUsageLedger, withLedger } from "./ledger";
+import { pruneArchivedAcp } from "./acp-prune";
 import { importPiFile } from "./pi-history";
 import {
   readPiSessionId,
@@ -125,11 +126,11 @@ function syncManagedAcp(
     dataDir: baseDir,
     piSessionIds: sessions.keys(),
   });
-  if (discovery.status !== "ok") return discovery.status === "missing" ? 0 : 1;
-  if (!discovery.sources.length) return 0;
+  if (discovery.status !== "ok" && discovery.status !== "missing") return 1;
+  const sources = discovery.status === "ok" ? discovery.sources : [];
   return withLedger(baseDir, (db) => {
     let incomplete = 0;
-    for (const source of discovery.sources) {
+    for (const source of sources) {
       const session = source.acpSessionId;
       const workspaceId = sessions.get(source.piSessionId)?.workspaceId;
       if (workspaceId) recordWorkspaceBinding(db, "acp", session, workspaceId);
@@ -183,6 +184,7 @@ function syncManagedAcp(
       }
       if (partial) incomplete++;
     }
+    pruneArchivedAcp(baseDir, db);
     return incomplete;
   });
 }

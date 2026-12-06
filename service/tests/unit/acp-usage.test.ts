@@ -1,4 +1,13 @@
-import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  utimesSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { testDirectory } from "./helpers/temp-directory";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -52,6 +61,8 @@ let conversations: string;
 
 beforeEach(() => {
   home = testDirectory("acp-usage-");
+  vi.stubEnv("HOME", home);
+  vi.stubEnv("USERPROFILE", home);
   vi.stubEnv("AGENT_TEAM_BASE_DIR", join(home, ".yaat"));
   registry = join(home, ".yaat/state/pi-home/antigravity-acp-provider/sessions.json");
   const hostGemini = join(home, ".pi/agent/antigravity-acp-provider/gemini");
@@ -265,5 +276,107 @@ describe("readAcpUsage", () => {
     rmSync(path);
     writeFileSync(path, sensitive);
     expect(readAcpUsage(binding)).toEqual({ status: "unavailable" });
+  });
+});
+
+describe("archived ACP pruning after ingestion", () => {
+  it("requires an old archive, complete cursor, unlocked DB and released registry binding", () => {
+    const base = join(home, ".yaat"),
+      ws = "ws-sample";
+    const sessions = join(base, "logs/pi-sessions", ws);
+    mkdirSync(sessions, { recursive: true });
+    writeFileSync(
+      join(sessions, `sample_${piId}.jsonl`),
+      JSON.stringify({ type: "session", version: 3, id: piId }) + "\n",
+    );
+    const file = createDb(acpId, [[1, metadata(42, 0, scalar(2, 5))]]);
+    const meta = file.slice(0, -3) + ".meta";
+    writeFileSync(meta, "");
+    const old = new Date(Date.now() - 40 * 86400_000);
+    for (const f of [file, meta]) utimesSync(f, old, old);
+    const cache = join(base, "cache");
+    mkdirSync(join(cache, "workspaces"), { recursive: true });
+    writeFileSync(join(cache, "index.json"), JSON.stringify({ workspaceIds: [ws] }));
+    const archive = (archivedAt: number | null) =>
+      writeFileSync(
+        join(cache, "workspaces", ws + ".json"),
+        JSON.stringify({ id: ws, archivedAt, agents: [] }),
+      );
+    archive(+old);
+    expect(syncAcp(base)).toBe(0);
+    expect(existsSync(file)).toBe(true);
+    writeRegistry([]);
+    archive(null);
+    syncAcp(base);
+    expect(existsSync(file)).toBe(true);
+    archive(+old);
+    for (const [partial, idx] of [
+      [1, 1],
+      [0, 0],
+    ]) {
+      withLedger(base, (db) =>
+        db.prepare("UPDATE acp_cursor SET partial=?, idx=?").run(partial, idx),
+      );
+      syncAcp(base);
+      expect(existsSync(file)).toBe(true);
+    }
+    withLedger(base, (db) => db.exec("UPDATE acp_cursor SET idx=1"));
+    const locked = new DatabaseSync(file);
+    locked.exec("BEGIN IMMEDIATE");
+    try {
+      syncAcp(base);
+      expect(existsSync(file)).toBe(true);
+    } finally {
+      locked.close();
+    }
+    const other = createDb(otherAcp, []);
+    const nonUuid = join(conversations, "unknown.db");
+    writeFileSync(nonUuid, "");
+    if (process.platform !== "win32") {
+      symlinkSync(other, file + "-wal");
+      syncAcp(base);
+      expect(existsSync(file)).toBe(true);
+      rmSync(file + "-wal");
+    }
+    // Copy a quiescent, committed WAL before its last connection checkpoints it.
+    const staged = join(home, "staged.db");
+    copyFileSync(file, staged);
+    {
+      using writer = new DatabaseSync(staged);
+      writer.exec(
+        "PRAGMA journal_mode=WAL; INSERT INTO gen_metadata SELECT 2,data,size FROM gen_metadata WHERE idx=1",
+      );
+      for (const suffix of ["", "-wal", "-shm"]) {
+        copyFileSync(staged + suffix, file + suffix);
+        utimesSync(file + suffix, old, old);
+      }
+    }
+    const wal = readFileSync(file + "-wal");
+    syncAcp(base);
+    expect(readFileSync(file + "-wal")).toEqual(wal);
+    writeRegistry([{ piSessionId: piId, acpSessionId: acpId }]);
+    expect(syncAcp(base)).toBe(0);
+    writeRegistry([]);
+    const hostRegistry = join(home, ".pi/agent/antigravity-acp-provider/sessions.json");
+    writeFileSync(hostRegistry, JSON.stringify([{ acpSessionId: acpId }]));
+    syncAcp(base);
+    expect(existsSync(file)).toBe(true);
+    rmSync(hostRegistry);
+    rmSync(registry);
+    for (const f of [file, file + "-wal", file + "-shm"])
+      if (existsSync(f)) utimesSync(f, old, old);
+    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+    try {
+      expect(syncAcp(base)).toBe(0);
+      for (const f of [file, meta, file + "-wal", file + "-shm"]) expect(existsSync(f)).toBe(true);
+    } finally {
+      platform.mockRestore();
+    }
+    syncAcp(base);
+    for (const f of [file, meta, file + "-wal", file + "-shm"])
+      expect(existsSync(f)).toBe(process.platform === "win32");
+    expect(existsSync(other)).toBe(true);
+    expect(existsSync(nonUuid)).toBe(true);
+    expect(syncAcp(base)).toBe(0);
   });
 });

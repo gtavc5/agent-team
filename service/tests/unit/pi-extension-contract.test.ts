@@ -1,3 +1,4 @@
+// @module-tag mixed-tier
 import { once } from "node:events";
 import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -462,7 +463,60 @@ it("restores the same checkpointed image request after reload and rebinds a supe
   bind("abcdef00-abcd-1234-1234-123456789abc");
   expect(project()).toEqual(bare);
 });
-it("keeps native rate-limit evidence on its own failed response", async () => {
+it.each([
+  ["antigravity-acp", "antigravity-acp", "1", true],
+  ["antigravity-acp", "antigravity-acp", undefined, false],
+  ["openai-codex", "openai-codex", undefined, true],
+  ["virtual", "antigravity-acp", undefined, false],
+  ["antigravity-acp", "openai-codex", undefined, true],
+] as const)(
+  "gates boundary requests for %s routed to %s with ACP flag %s",
+  { tags: ["fast"] },
+  async (selected, provider, flag, expected) => {
+    vi.stubEnv("YAAT_PI_ACP_BOUNDARY_STEER", flag);
+    const h = await fixture();
+    h.send(panelToolset(1, tools("steer")));
+    await vi.waitFor(() => expect(h.frames.some((frame) => frame.kind === "ready")).toBe(true));
+    const steer = h.run(
+      "turn_end",
+      {
+        outcome: "completed",
+        context: { pendingMessages: [] },
+        message: { role: "assistant", provider },
+      },
+      { model: { provider: selected } },
+    );
+    if (expected) {
+      await vi.waitFor(() => expect(h.frames.find((f) => f.kind === "steer")).toBeDefined());
+      const request = h.frames.find((f) => f.kind === "steer")!;
+      h.send({ kind: "call_reply", id: request.id });
+    }
+    await steer;
+    expect(h.frames.filter((f) => f.kind === "steer")).toHaveLength(expected ? 1 : 0);
+  },
+);
+
+it(
+  "ignores Pi rate-limit evidence for ACP even when ACP boundary steering is enabled",
+  { tags: ["fast"] },
+  async () => {
+    vi.stubEnv("YAAT_PI_ACP_BOUNDARY_STEER", "1");
+    const h = await fixture();
+    h.run("after_provider_response", { status: 429, headers: { "retry-after": "60" } });
+    expect(
+      h.run("message_end", {
+        message: {
+          role: "assistant",
+          provider: "antigravity-acp",
+          stopReason: "error",
+          errorMessage: "429 too many requests",
+        },
+      }),
+    ).toBeUndefined();
+  },
+);
+
+it("keeps native rate-limit evidence on its own failed response", { tags: ["fast"] }, async () => {
   const h = await fixture();
   const at = Math.floor(Date.now() / 1000) + 300;
   const error = (errorMessage: string) =>

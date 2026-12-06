@@ -100,6 +100,7 @@ export class CodexSession extends EventEmitter {
   // played back, an in-memory server) instead of a real app-server.
   static hooks: {
     transport?: (session: CodexSession, env: NodeJS.ProcessEnv) => Transport;
+    idleTimeoutMs?: number;
     capacityRetryDelaysMs?: number[];
   } | null = null;
 
@@ -111,6 +112,39 @@ export class CodexSession extends EventEmitter {
   private panelTools: PanelToolset | null = null;
 
   private busy = false;
+  private idleTimer?: NodeJS.Timeout;
+  private idleRetirement?: Promise<void>;
+
+  private clearIdleTimer(): void {
+    clearTimeout(this.idleTimer);
+    this.idleTimer = undefined;
+  }
+
+  private scheduleIdleRetirement(): void {
+    this.clearIdleTimer();
+    if (!this.client || this.busy || this.config.goal || this.idleRetirement) return;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined;
+      if (this.deployBusy || this.pendingUiDialogs.length) {
+        this.scheduleIdleRetirement();
+        return;
+      }
+      const client = this.client;
+      if (!client) return;
+      this.idleRetirement = Promise.resolve()
+        .then(() => client.retireProcess())
+        .catch(() => {
+          if (client === this.client) {
+            if (this.busy) this.failTurn("Codex closed during idle retirement");
+            this.closeProcess();
+          }
+        })
+        .finally(() => {
+          this.idleRetirement = undefined;
+        });
+    }, CodexSession.hooks?.idleTimeoutMs ?? 600_000).unref();
+  }
+
   private readonly commandsInFlight = new Set<string>();
   private panelCalls = 0;
   private readonly retiring = new Set<Promise<void>>();
@@ -244,6 +278,7 @@ export class CodexSession extends EventEmitter {
 
   setGoal(goal: string | null): void {
     this.config.goal = goal ?? undefined;
+    this.scheduleIdleRetirement();
   }
 
   // Codex retains tool declarations in the thread. Refresh panel
@@ -284,7 +319,10 @@ export class CodexSession extends EventEmitter {
       CodexSession.hooks?.transport?.(this, env) ?? spawnAppServer({ cwd: this.config.cwd, env });
     const client: AppServerClient = new AppServerClient(transport, {
       notification: (method, params, emittedAtMs) => {
-        if (client === this.client) this.onNotification(method, params, emittedAtMs);
+        if (client === this.client) {
+          this.onNotification(method, params, emittedAtMs);
+          if (!this.busy) this.scheduleIdleRetirement();
+        }
       },
       // A process being shut down calls no panel tool any more.
       request: (method, params) =>
@@ -396,6 +434,12 @@ export class CodexSession extends EventEmitter {
   }
 
   async send(input: string | PromptEnvelope, hooks?: SendHooks): Promise<SendReceipt | void> {
+    if (this.idleRetirement) {
+      const generation = this.generation;
+      await this.idleRetirement;
+      if (generation !== this.generation)
+        return { disposition: "rejected", error: "Codex dispatch cancelled" };
+    }
     if (this.busy) throw new Error("Session is busy");
     const prompt: PromptEnvelope =
       typeof input === "string" ? { text: input, inputId: "codex" } : input;
@@ -669,6 +713,7 @@ export class CodexSession extends EventEmitter {
       this.connecting ||
       this.client?.hasPendingRequests ||
       this.panelCalls ||
+      this.idleRetirement ||
       this.retiring.size ||
       this.commandsInFlight.size ||
       [...this.subagents.values()].some((card) => !card.done),
@@ -678,15 +723,22 @@ export class CodexSession extends EventEmitter {
   async retireIdleProcess(signal: AbortSignal): Promise<void> {
     signal.throwIfAborted();
     if (this.deployBusy) throw new Error("Codex is busy");
-    await this.client?.retireProcess();
+    this.clearIdleTimer();
+    try {
+      await this.client?.retireProcess();
+    } finally {
+      this.scheduleIdleRetirement();
+    }
   }
 
   async dispose(): Promise<void> {
     this.abort();
+    await this.idleRetirement;
     await Promise.all(this.retiring);
   }
 
   private closeProcess(): void {
+    this.clearIdleTimer();
     const client = this.client;
     this.client = null;
     this.syncSteerTurn();
@@ -702,6 +754,7 @@ export class CodexSession extends EventEmitter {
 
   private onClose(client: AppServerClient, reason: string): void {
     if (client !== this.client) return;
+    this.clearIdleTimer();
     if (this.busy) this.recovery.discardProof();
     this.client = null;
     this.syncSteerTurn();
@@ -721,6 +774,7 @@ export class CodexSession extends EventEmitter {
   }
 
   private beginTurn(withPrompt: boolean): void {
+    this.clearIdleTimer();
     this.generation++;
     this.busy = true;
     this.toolAbort = new AbortController();
@@ -758,6 +812,7 @@ export class CodexSession extends EventEmitter {
     if (completedTurnId !== undefined) this.finishPendingSteers(completedTurnId);
     this.finishPendingSteers();
     if (terminal) this.emit("event", terminal);
+    this.scheduleIdleRetirement();
     this.emit("runState", "idle");
   }
 

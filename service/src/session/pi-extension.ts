@@ -352,7 +352,7 @@ export default function piExtension(pi: ExtensionAPI) {
         /\b(?:429|rate[ _-]limit(?:ed|_exceeded)?|usage limit|too many requests)\b/i.test(error);
       const retry = limited && !notRecoverable(error) && futureReset(reset);
       reset = detail = undefined;
-      if (retry && message.stopReason === "error" && provider.allowsBoundarySteer(message.provider))
+      if (retry && message.stopReason === "error" && message.provider !== ACP)
         return { message: { ...message, yaatLimitReset: retry } };
     }
     const authenticated = recovery.authenticatePiRecoveryMessage(message, token);
@@ -381,7 +381,11 @@ export default function piExtension(pi: ExtensionAPI) {
 
   pi.on("turn_end", async (event, ctx) => {
     if (!started || !ctx.model || ctx.signal?.aborted || event.outcome !== "completed") return;
-    if (event.context.pendingMessages.length || !provider.allowsBoundarySteer(ctx.model.provider))
+    const id = event.message.role === "assistant" ? event.message.provider : ctx.model.provider;
+    if (
+      event.context.pendingMessages.length ||
+      !provider.allowsBoundarySteer(id, env.YAAT_PI_ACP_BOUNDARY_STEER === "1")
+    )
       return;
     // Pi must stay at the turn boundary until the host finishes claiming the input.
     await peer?.request({ kind: "steer", until: Date.now() + 2000 }).catch(() => undefined);

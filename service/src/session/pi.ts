@@ -18,6 +18,7 @@ import { applyNonInteractiveGitEnv } from "./git-env";
 import type { BoundarySteer, HostSessionHandle } from "./handle";
 import { PanelBridge } from "./panel-bridge";
 import { allowsBoundarySteer, PiProviderAdapter, type PiFailure } from "./acp/adapter";
+import { ACP } from "./acp/auth";
 import { discoverLocalPiPackages, prepareControlledPiAgentHome } from "./pi-agent-home";
 import { PiRpcClient, PiRpcResponseError, type PiRpcSpawnOptions, type Command } from "./pi-rpc";
 import { encodePrompt } from "./pi-recovery";
@@ -43,7 +44,7 @@ export interface PiSessionOptions extends Pick<host.SessionConfig, "piBinary" | 
 const rejected = (error: string, retryable?: boolean): host.SendReceipt =>
   host.definedFields({ disposition: "rejected", error, retryable });
 
-type Engine = { rpc: PiRpcClient; key: string; token: string };
+type Engine = { rpc: PiRpcClient; key: string; token: string; acpBoundarySteer: boolean };
 
 type PendingSteer = {
   wire: string;
@@ -115,7 +116,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
   private catalog: PiCatalog;
   private context: ContextUsage | null = null;
   private stats?: Row;
-  private boundary?: () => BoundarySteer | undefined;
+  private boundary?: (explicitOnly: boolean) => BoundarySteer | undefined;
   private readonly questions = new QuestionDialogs(
     () => (this.turn && !this.stopping ? this.identity() : undefined),
     (e, r) => this.emit(e, r),
@@ -206,7 +207,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       !turn.compacting &&
       !this.stopping &&
       turn.provider &&
-      allowsBoundarySteer(turn.provider)
+      allowsBoundarySteer(turn.provider, this.life.engine.acpBoundarySteer)
       ? (turn.steerCycleId ?? null)
       : null;
   }
@@ -283,7 +284,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     this.setModel(this.config.model ?? this.catalog.applied ?? "", level);
   }
 
-  setBoundarySteerSource(source: () => BoundarySteer | undefined) {
+  setBoundarySteerSource(source: (explicitOnly: boolean) => BoundarySteer | undefined) {
     this.boundary = source;
   }
 
@@ -389,7 +390,15 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
       if (c.piOffline !== false || options.catalogOnly) env.PI_OFFLINE = "1";
       else delete env.PI_OFFLINE;
 
+      env.PI_ANTIGRAVITY_BINDING_IDLE_MS ??= String((c.piAcp?.binding_idle_seconds ?? 600) * 1000);
+      const extraArgs = options.piArgs ?? c.piArgs ?? [];
       const providerEntry = c.piAntigravityEntryPath ?? packages.piAntigravityEntryPath;
+      const acpBoundarySteer =
+        !!providerEntry &&
+        providerEntry === packages.piAntigravityEntryPath &&
+        packages.acpProfile?.supportsPiToolBoundaries === true &&
+        !extraArgs.some((arg) => arg === "--no-extensions" || arg === "-ne");
+      env.YAAT_PI_ACP_BOUNDARY_STEER = acpBoundarySteer ? "1" : undefined;
       this.provider.bind(
         env,
         cwd,
@@ -413,9 +422,9 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
 
       const binary = options.piBinary ?? c.piBinary ?? env.YAAT_PI_BIN;
       args.unshift("--mode", "rpc");
-      args.push("-e", extension, ...(options.piArgs ?? c.piArgs ?? []));
+      args.push("-e", extension, ...extraArgs);
       rpc = (options.rpcFactory ?? PiRpcClient.spawn)({ binary, cwd, env, args });
-      const engine = { rpc, key, token };
+      const engine = { rpc, key, token, acpBoundarySteer };
 
       // Pi creates the session JSONL file lazily on the first persisted message; harden it once it appears.
       let hardened = !!c.piSessionDir;
@@ -611,7 +620,7 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
     const turnId = this.steerTurnId;
     const valid = () => this.turn === turn && this.steerTurnId === turnId && open();
     if (!engine || !turn || !turnId || turn.steer || !valid()) return;
-    const input = this.boundary?.();
+    const input = this.boundary?.(turn.provider === ACP);
     if (!input) return;
     const wire = `[Panel input ${input.envelope.inputId}]\n${input.envelope.text}`;
     const pending: PendingSteer = { input, wire, writing: false, observed: false };
@@ -831,7 +840,8 @@ export class PiSession extends EventEmitter implements HostSessionHandle {
         ? this.provider.diagnose(str(msg.errorMessage) || "Pi assistant failed")
         : undefined;
     turn.refusal = turn.failure ? userText(msg.content) : "";
-    turn.reset = classified?.resetsAt ?? futureReset(msg.yaatLimitReset) ?? 0;
+    const nativeReset = message.provider === ACP ? undefined : futureReset(msg.yaatLimitReset);
+    turn.reset = classified?.resetsAt ?? nativeReset ?? 0;
 
     const usage = this.sessionId && piAssistantUsage(this.sessionId, msg);
     if (usage) {

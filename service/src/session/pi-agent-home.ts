@@ -83,7 +83,7 @@ export function discoverLocalPiPackages(
     acpProfile: provider
       ? {
           entry: provider,
-          disableRunCommand: providerProfile.supportsDisabledTools(
+          supportsPiToolBoundaries: providerProfile.supportsPiToolBoundaries(
             optional(() => manifest(packageSource(provider)).version),
           ),
         }
@@ -130,7 +130,12 @@ export function writeHomeSettings(
   const { acpProfile, packages, ...resolvedPackages } = discovered;
   const provider =
     acpProfile &&
-    providerProfile.prepare(piAgentDir, config.piAcp, acpProfile.disableRunCommand, loginSource);
+    providerProfile.prepare(
+      piAgentDir,
+      config.piAcp,
+      acpProfile.supportsPiToolBoundaries,
+      loginSource,
+    );
   let providerError: string | undefined;
   if (provider?.status === "invalid") {
     resolvedPackages.piAntigravityEntryPath = undefined;
@@ -145,7 +150,13 @@ export function writeHomeSettings(
   });
   const env: Record<string, string> = { PI_CODING_AGENT_DIR: piAgentDir };
   if (config.piOffline !== false) env.PI_OFFLINE = "1";
-  return { piAgentDir, settingsPath, env, resolvedPackages, providerError };
+  return {
+    piAgentDir,
+    settingsPath,
+    env,
+    resolvedPackages: { ...resolvedPackages, acpProfile: providerError ? undefined : acpProfile },
+    providerError,
+  };
 }
 
 export function prepareControlledPiAgentHome(

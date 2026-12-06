@@ -1,4 +1,5 @@
 // @module-tag mixed-tier
+import { readAcp } from "../../src/config/runtime";
 import { deferred } from "./helpers/async";
 import { migrateInstance, migrationTest } from "./helpers/migrate-instance";
 import { performance } from "node:perf_hooks";
@@ -123,6 +124,27 @@ migrationTest("resumes the exact migrated Pi leaf without sending a new prompt",
   expect(promptTexts(h.clients[0].wire)).toEqual([]);
 });
 
+describe("ACP binding idle timeout", { tags: ["fast"] }, () => {
+  it.each([
+    [undefined, undefined, "600000"],
+    [12, undefined, "12000"],
+    [12, "5000", "5000"],
+  ] as const)(
+    "passes %s seconds with environment override %s",
+    async (seconds, override, expected) => {
+      const { session, factory } = harness({
+        config: { piAcp: readAcp(seconds === undefined ? {} : { binding_idle_seconds: seconds }) },
+        options: { env: { PI_ANTIGRAVITY_BINDING_IDLE_MS: override } },
+      });
+      await session.ensureStarted();
+      expect(factory.mock.lastCall![0].env?.PI_ANTIGRAVITY_BINDING_IDLE_MS).toBe(expected);
+    },
+  );
+  it.each([0, -1, 86401, 1.5, "600"])("rejects invalid binding_idle_seconds %j", (value) =>
+    expect(() => readAcp({ binding_idle_seconds: value })).toThrow("integer from 1 to 86400"),
+  );
+});
+
 describe("Pi deployment retirement", { tags: ["fast"] }, () => {
   it("holds a busy turn and can start a replacement after clean idle retirement", async () => {
     const active = harness({ retire: {} });
@@ -180,22 +202,23 @@ describe("Pi deployment retirement", { tags: ["fast"] }, () => {
   });
 });
 
-describe("Pi boundary steering", () => {
+describe("Pi boundary steering", { tags: ["fast"] }, () => {
   async function setup(override?: PiHarnessOverrides) {
     const h = harness(override);
     const claim = vi.fn(() => true);
     const finish = vi.fn();
-    h.session.setBoundarySteerSource(() => ({
+    const source = vi.fn((_explicitOnly: boolean) => ({
       envelope: { text: "follow", inputId: "B" },
       claim,
       finish,
     }));
+    h.session.setBoundarySteerSource(source);
     await h.session.send("first");
     const client = h.clients[0];
     const boundary = (open = () => true) =>
       h.register.mock.calls[0][0].onOp!({ kind: "steer", open });
     readRecordedPrompt(client.event);
-    return { ...h, client, boundary, claim, finish, write: () => waitForWrite(h, "steer") };
+    return { ...h, client, boundary, source, claim, finish, write: () => waitForWrite(h, "steer") };
   }
 
   it("never writes after the boundary expires during the durable claim", async () => {
@@ -206,6 +229,7 @@ describe("Pi boundary steering", () => {
       return true;
     });
     await h.boundary(() => open);
+    expect(h.source).toHaveBeenCalledExactlyOnceWith(false);
     expect(h.finish.mock.calls).toEqual([["rejected"]]);
     expect(requests(h.client.wire, "steer")).toHaveLength(0);
   });
@@ -240,19 +264,58 @@ describe("Pi boundary steering", () => {
     },
   );
 
-  it("never exposes a steer cycle while an active Pi provider is ACP", async () => {
-    const model = { provider: "antigravity-acp", id: "test" };
-    const h = await setup({
-      startupModel: model,
-      models: [model],
-      options: { env: { AGY_ACP_BIN: process.execPath } },
-    });
-    expect(h.session.isRunning).toBe(true);
-    expect(h.session.steerTurnId).toBeNull();
-    await h.boundary();
-    expect(h.claim).not.toHaveBeenCalled();
-    expect(requests(h.client.wire, "steer")).toHaveLength(0);
-  });
+  it.each([
+    ["0.1.25", true],
+    ["0.1.26", true],
+    ["0.2.0", true],
+    ["0.1.24", false],
+    ["0.1.25-alpha.1", false],
+    ["invalid", false],
+    ["unreadable", false],
+    [undefined, false],
+    ["0.1.25", false, "--no-extensions"],
+    ["0.1.25", false, "-ne"],
+  ] as const)(
+    "gates ACP boundary steering with installed manifest %s (enabled=%s, flag=%s)",
+    async (version, enabled, flag?: "--no-extensions" | "-ne") => {
+      const root = path.join(temp(), "pi-antigravity-acp-provider");
+      fs.mkdirSync(path.join(root, "extensions"), { recursive: true });
+      fs.writeFileSync(path.join(root, "extensions/index.ts"), "");
+      if (version !== undefined)
+        fs.writeFileSync(
+          path.join(root, "package.json"),
+          version === "unreadable" ? "{" : JSON.stringify({ name: path.basename(root), version }),
+        );
+      const model = { provider: "antigravity-acp", id: "test" };
+      const h = await setup({
+        config: { piAgentDir: undefined, dataDir: temp(), piPackages: [root] },
+        startupModel: model,
+        models: [model],
+        options: {
+          piArgs: flag ? [flag, "-e", "other-provider.ts"] : undefined,
+          env: { AGY_ACP_BIN: process.execPath, YAAT_PI_ACP_BOUNDARY_STEER: "1" },
+        },
+      });
+      expect(h.session.isRunning).toBe(true);
+      expect(h.factory.mock.calls[0][0].env?.YAAT_PI_ACP_BOUNDARY_STEER).toBe(
+        enabled ? "1" : undefined,
+      );
+      if (enabled) {
+        expect(h.session.steerTurnId).toEqual(expect.any(String));
+        const handoff = h.boundary();
+        const frame = await h.write();
+        h.client.respond(frame, { disposition: "queued" });
+        await handoff;
+        expect(h.claim).toHaveBeenCalledOnce();
+        expect(h.source).toHaveBeenCalledExactlyOnceWith(true);
+      } else {
+        expect(h.session.steerTurnId).toBeNull();
+        await h.boundary();
+        expect(h.claim).not.toHaveBeenCalled();
+        expect(requests(h.client.wire, "steer")).toHaveLength(0);
+      }
+    },
+  );
 
   it("invalidates the cycle on Stop before agent_settled", async () => {
     const h = await setup();
@@ -774,8 +837,9 @@ describe("PiSession dispatch and stream state", () => {
     expect(limits).toEqual([{ resetsAt, refusalText }]);
   });
 
-  it.each(["final", "retry-success", "unknown-delivery", "bare"])(
+  it.each(["final", "retry-success", "unknown-delivery", "bare", "acp"])(
     "only promotes turn-final native evidence (%s)",
+    { tags: ["fast"] },
     async (scenario) => {
       const h = harness();
       const resetsAt = Math.floor(Date.now() / 1000) + 90;
@@ -791,6 +855,7 @@ describe("PiSession dispatch and stream state", () => {
       event(
         assistantEnd([{ type: "text", text: "429 refusal" }], "error", {
           errorMessage: "429 refusal",
+          ...(scenario === "acp" && { provider: "antigravity-acp" }),
           ...(scenario !== "bare" && { yaatLimitReset: resetsAt }),
         }),
       );

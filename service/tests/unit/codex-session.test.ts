@@ -553,6 +553,48 @@ describe("codex app-server session", () => {
       expect(onBeforeWrite).toHaveBeenCalledTimes(1);
     },
   );
+  it("resets idle recycling on activity, waits through a busy turn, and resumes quietly", async () => {
+    const { session, events } = makeSession();
+    CodexSession.hooks!.idleTimeoutMs = 40;
+    await sendAndStart(session, "first");
+    await vi.advanceTimersByTimeAsync(80);
+    server.completeTurn();
+    await vi.advanceTimersByTimeAsync(30);
+    await sendAndStart(session, "second");
+    await vi.advanceTimersByTimeAsync(80);
+    expect(server.connections).toBe(1);
+    server.completeTurn();
+    await vi.advanceTimersByTimeAsync(40);
+    await session.send("third");
+    expect(server.sent("thread/resume")).toEqual([expect.objectContaining({ threadId: "thr_1" })]);
+    expect(events.filter((e) => e.kind === "error")).toEqual([]);
+    server.startTurn();
+    server.completeTurn();
+    await session.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it("settles a trailing autonomous turn if the retiring app-server exits mid-turn", async () => {
+    CodexSession.hooks = {
+      idleTimeoutMs: 40,
+      transport: () => {
+        const transport = server.transport();
+        const retire = transport.retireProcess!.bind(transport);
+        transport.retireProcess = () => {
+          server.startTurn("autonomous");
+          return retire();
+        };
+        return transport;
+      },
+    };
+    const { session, events } = makeSession();
+    await sendAndStart(session, "first");
+    server.completeTurn();
+    await vi.advanceTimersByTimeAsync(40);
+    expect(session.isRunning).toBe(false);
+    expect(events.at(-1)?.kind).toBe("error");
+    await session.send("next");
+    expect(server.connections).toBe(2);
+  });
   it("retires the idle process and resumes its thread on the next turn", async () => {
     const { session } = makeSession();
     await session.send("first");
@@ -632,6 +674,7 @@ describe("codex app-server session", () => {
     async (outcome) => {
       const { session } = makeSession({ workspaceId: "w", agentId: "a" });
       session.setPanelTools(standaloneToolset());
+      CodexSession.hooks!.idleTimeoutMs = 40;
       await sendAndStart(session, "ask");
       const resolved = vi.fn();
       session.on("ui_dialog_resolved", resolved);
@@ -655,6 +698,7 @@ describe("codex app-server session", () => {
       const reply = (values: object) =>
         session.respondToUiDialog(dialog.requestId, { requestId: dialog.requestId, ...values });
       expect(await reply({ answers: [] })).toBe("invalid");
+      await vi.advanceTimersByTimeAsync(80);
       expect(session.pendingUiDialogs).toHaveLength(1);
       if (outcome === "stop") {
         server.reject("turn/interrupt", "temporarily refused");

@@ -127,7 +127,7 @@ export function serviceReport(
   const profile = inspectPiAcpProfile(
     managedHome,
     settings,
-    packages?.acpProfile?.disableRunCommand,
+    packages?.acpProfile?.supportsPiToolBoundaries,
   );
   report.facts.acpProfile = { value: profile.status, source: profile.path };
   if (profile.status === "invalid" && !acpExcluded) {

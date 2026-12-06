@@ -15,9 +15,9 @@ export default {
         ? ["tests/unit/test-output-governance.test.mjs"]
         : [
             "tests/snap/{snap,broadcast}.test.ts",
-            "tests/unit/{instance-layout,filesystem-boundaries,pi-tool-format,summary}.test.ts",
+            "tests/unit/{acp-usage,instance-layout,filesystem-boundaries,pi-tool-format,summary}.test.ts",
             "tests/unit/{codex-session,deterministic-process-exit,pi-workspace-regressions,project-dispatch,queue-cancel-restore}.test.ts",
-            "tests/unit/{pi-session,pi-subagent-cards,project-files,server-projects}.test.ts",
+            "tests/unit/{pi-extension-contract,pi-session,pi-subagent-cards,project-files,server-projects}.test.ts",
           ],
   },
 };

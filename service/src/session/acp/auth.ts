@@ -114,8 +114,8 @@ export function inspectPiAcpLocalAuth(host: string, managed: string, env: NodeJS
   }
 }
 
-// 0.1.25 introduced disabledTools. Build metadata does not affect SemVer precedence.
-function supportsDisabledTools(version: unknown): boolean {
+// 0.1.25 introduced disabledTools and Pi-tool-boundary steering. Build metadata does not affect precedence.
+function supportsPiToolBoundaries(version: unknown): boolean {
   if (typeof version !== "string") return false;
   const parts =
     /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([a-z\d-]+(?:\.[a-z\d-]+)*))?(?:\+[a-z\d-]+(?:\.[a-z\d-]+)*)?$/i.exec(
@@ -182,6 +182,6 @@ export function inspectPiAcpProfile(
 
 export const providerProfile = {
   name: PI_ACP_PACKAGE,
-  supportsDisabledTools,
+  supportsPiToolBoundaries,
   prepare: inspectPiAcpProfile,
 };

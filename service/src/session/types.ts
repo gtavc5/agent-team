@@ -180,6 +180,7 @@ export interface SessionConfig {
   piSubagentsRoot?: string;
   piAntigravityEntryPath?: string;
   piAcp?: {
+    binding_idle_seconds?: number;
     permissions?: "yolo" | "default" | "auto_edit";
     runtime_updates?: "automatic" | "notify" | "manual";
   };

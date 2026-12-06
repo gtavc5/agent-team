@@ -6,9 +6,9 @@ import { toWireMessage } from "../../src/workspace/summary";
 import { FakeHost, FakeSession } from "./fakes";
 import { createWorkspace } from "./helpers/workspace-fixture";
 
-async function boundaryQueue() {
+async function boundaryQueue(explicitOnly = false, projectFirst = false) {
   const host = new FakeHost();
-  let nextBoundarySteer: () => BoundarySteer | undefined;
+  let nextBoundarySteer: (explicitOnly: boolean) => BoundarySteer | undefined;
   vi.spyOn(host, "createSession").mockImplementation(
     (_id, config) =>
       (host.lastSession = Object.assign(new FakeSession(config), {
@@ -26,21 +26,29 @@ async function boundaryQueue() {
   onTestFinished(() => ws.dispose());
   const session = Object.assign(host.lastSession!, {
     steerTurnId: "turn-1",
-    nextBoundarySteer: () => nextBoundarySteer(),
+    nextBoundarySteer: () => nextBoundarySteer(explicitOnly),
   });
   session.isRunning = true;
   session.emit("steer_turn_changed");
+  if (projectFirst)
+    expect(
+      ws.deliver(
+        "project delivery",
+        { workspaceId: "worker", name: "Worker", role: "worker" },
+        "project prompt",
+      ),
+    ).toBe("queued");
   const receipts: string[] = [];
   for (const text of ["first queued", "second queued"])
     await ws.sendMessage(text, undefined, undefined, undefined, () => receipts.push(text));
   expect(receipts).toEqual(["first queued", "second queued"]);
   expect(
     saved.map((snapshot) =>
-      snapshot.messages!.filter((m) => m.status === "queued").map((m) => m.content),
+      snapshot.messages!.filter((m) => m.status === "queued" && !m.from).map((m) => m.content),
     ),
-  ).toEqual([["first queued"], ["first queued", "second queued"]]);
-  const [first, row] = ws.messages.filter((m) => m.kind === "user");
-  expect(session.nextBoundarySteer?.()).toBeUndefined();
+  ).toEqual([...(projectFirst ? [[]] : []), ["first queued"], ["first queued", "second queued"]]);
+  const [first, row] = ws.messages.filter((m) => m.kind === "user" && !m.from);
+  if (explicitOnly || !projectFirst) expect(session.nextBoundarySteer?.()).toBeUndefined();
   expect([first.steering, row.steering]).toEqual([undefined, undefined]);
   const promote = () => {
     expect(ws.promoteQueuedToCurrentTurn(row.id, "turn-1")).toBe(true);
@@ -97,6 +105,24 @@ describe("WorkspaceDispatcher boundary steers", () => {
     endBoundaryTurn(ws, agent.id, session);
     expect(session.sent).toEqual(["first queued"]);
   });
+
+  it.each([true, false])(
+    "handles a project FIFO head with explicitOnly=%s",
+    async (explicitOnly) => {
+      const { ws, session, agent, first, row, promote } = await boundaryQueue(explicitOnly, true);
+      const project = ws.messages.find((msg) => msg.from)!;
+      expect(session.nextBoundarySteer()?.envelope.inputId).toBe(
+        explicitOnly ? undefined : project.id,
+      );
+      const steer = promote();
+      expect(steer.claim()).toBe(true);
+      steer.finish("read");
+      expect(row.status).toBe("done");
+      expect([project.status, first.status]).toEqual(["queued", "queued"]);
+      endBoundaryTurn(ws, agent.id, session);
+      expect(session.sent).toEqual(["project prompt"]);
+    },
+  );
 
   it("restores a rejected boundary claim in FIFO order exactly once after an immediate crash", async () => {
     const { ws, registry, agent, host, promote, first, row, saved, onMessageDone } =

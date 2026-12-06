@@ -243,7 +243,9 @@ export class WorkspaceDispatcher {
       this.acceptDispatch(entry, event.inputId);
       this.settleActiveReport(entry);
     });
-    session.setBoundarySteerSource?.(() => this.nextBoundarySteer(agentId, session));
+    session.setBoundarySteerSource?.((explicitOnly) =>
+      this.nextBoundarySteer(agentId, session, explicitOnly),
+    );
     session.on("steered", (inputId: string) => this.steered(agentId, inputId));
     session.on("unread", (ids: string[]) => this.unread(ids));
     session.on("steer_outcome_unknown", (id: string) => {
@@ -405,6 +407,7 @@ export class WorkspaceDispatcher {
   private nextBoundarySteer(
     agentId: string,
     session: HostSessionHandle,
+    explicitOnly: boolean,
   ): BoundarySteer | undefined {
     const entry = this.workspace.agents.get(agentId);
     const available = () =>
@@ -419,10 +422,10 @@ export class WorkspaceDispatcher {
     const pending = queuedFor(agentId);
     const turnId = session.steerTurnId;
     const promoted = (msg: Message) => !!turnId && this.promotedTurns.get(msg) === turnId;
-    // Only explicit promotion may jump the FIFO head; project inputs keep their old priority.
+    // An ACP steer invalidates its prompt cache binding, so only user promotions cross its boundary.
     const msg =
       this.workspace.messages.find((m) => pending(m) && promoted(m)) ??
-      this.workspace.messages.find(pending);
+      (explicitOnly ? undefined : this.workspace.messages.find(pending));
     const envelope = msg?.queuedEnvelope;
     if (
       !msg ||
@@ -440,7 +443,7 @@ export class WorkspaceDispatcher {
       claim: () => {
         if (
           !available() ||
-          (!msg.from && (!promoted(msg) || session.steerTurnId !== turnId)) ||
+          ((explicitOnly || !msg.from) && (!promoted(msg) || session.steerTurnId !== turnId)) ||
           msg.status !== "queued" ||
           msg.queuedFor !== agentId ||
           !this.workspace.messages.includes(msg)

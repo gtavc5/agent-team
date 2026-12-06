@@ -45,7 +45,7 @@ export interface HostSessionHandle extends EventEmitter {
   ): Promise<boolean>;
   readonly steerTurnId?: string | null;
   readonly canSteer?: boolean;
-  setBoundarySteerSource?(source: () => BoundarySteer | undefined): void;
+  setBoundarySteerSource?(source: (explicitOnly: boolean) => BoundarySteer | undefined): void;
   abort(): void;
   resetContext?(): void;
   dispose?(): Promise<void>;

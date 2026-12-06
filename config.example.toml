@@ -73,6 +73,7 @@ type = "local"
 # `permissions = "auto_edit"` and `<gemini-dir>/config/hooks.json`); see
 # docs/DEPLOY.md#optional-antigravity-acp-runtime.
 # [pi.acp]
+# binding_idle_seconds = 600 # 1–86400; PI_ANTIGRAVITY_BINDING_IDLE_MS takes precedence
 # permissions = "auto_edit"  # default | auto_edit (recommended for agy acp) | yolo (.par)
 # runtime_updates = "manual" # manual | notify | automatic
 # binary = "/absolute/path/to/yaat-agy-acp" # overrides AGY_ACP_BIN; restart required
