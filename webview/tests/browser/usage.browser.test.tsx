@@ -14,7 +14,13 @@ import { themedViewport } from "../helpers/browser";
 import { paintedContrast } from "../helpers/contrast";
 import { deferred } from "../helpers/deferred";
 import { workspace } from "../helpers/fixtures";
-import { journeyResponse, observation, overviewResponse, usageUrl } from "../usageFixtures";
+import {
+  journeyResponse,
+  observation,
+  overview,
+  overviewResponse,
+  usageUrl,
+} from "../usageFixtures";
 import "../../src/styles.css";
 
 const viewports = [
@@ -69,7 +75,8 @@ it.each(viewports)(
     const channelValue = "a&b";
     const request = vi.fn<typeof fetch>(async (url) => {
       const { pathname, searchParams } = usageUrl(url);
-      if (pathname === "/api/usage/overview") return overviewResponse();
+      if (pathname === "/api/usage/overview")
+        return overviewResponse({ trend: overview.trend.slice(1) });
       if (pathname !== "/api/usage/journey") return notFound();
       if (searchParams.get("channel") === channelValue) {
         return searchParams.has("refresh") ? retry.promise : failure.promise;
@@ -81,7 +88,14 @@ it.each(viewports)(
     const opener = page.getByRole("button", { name: "Usage", exact: true });
     await opener.click();
     const dialog = page.getByRole("dialog", { name: "Usage dashboard" });
-    await expect.element(dialog.getByRole("img", { name: "Token types by UTC day" })).toBeVisible();
+    const chart = dialog.getByRole("img", { name: "Token types by UTC day" });
+    await expect.element(chart).toBeVisible();
+    await expect.element(dialog.getByText("90%", { exact: true })).toBeVisible();
+    const line = chart.element().querySelector(".usage-share-foreground .usage-share-point")!;
+    const plotBox = chart.element().getBoundingClientRect();
+    const pointBox = line.getBoundingClientRect();
+    expect((pointBox.top - plotBox.top) / plotBox.height).toBeCloseTo(0.2);
+
     const views = dialog.getByRole("group", { name: "Usage views" }).element();
     // The lazy Usage override keeps Board's responsive view order out of this dialog.
     expect(getComputedStyle(views).order).toBe("0");

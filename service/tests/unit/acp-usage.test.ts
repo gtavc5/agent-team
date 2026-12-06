@@ -13,9 +13,9 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readAcpSessionId } from "../../src/session/acp/checkpoint-reminder";
-import { withLedger } from "../../src/usage/ledger";
+import { recordUsage, withLedger } from "../../src/usage/ledger";
 import { syncAcp, syncSources } from "../../src/usage/sync";
-import { queryUsage } from "../usage-fixtures";
+import { queryUsage, usageObservation } from "../usage-fixtures";
 import { type AcpUsageRow, discoverAcpUsageSources, readAcpUsage } from "../../src/usage/acp";
 
 const piId = "00000000-0000-0000-0000-000000000001";
@@ -53,6 +53,28 @@ function metadata(seconds: number, nanos: number, ...usage: Buffer[]): Buffer {
     nested(9, nested(4, scalar(1, seconds), scalar(2, nanos))),
     nested(21, Buffer.from(model)),
   );
+}
+
+// agy 1.5.25 stores the inference step first, followed by related tool steps.
+function agyMetadata(label?: string, base = "gemini-4-neon", timing?: Buffer): Buffer {
+  return Buffer.concat([
+    nested(
+      1,
+      nested(4, scalar(2, 120), scalar(3, 45), scalar(5, 300)),
+      nested(19, Buffer.from(base)),
+      ...(label === undefined ? [] : [nested(21, Buffer.from(label))]),
+      ...(timing ? [timing] : []),
+    ),
+    nested(2, varint(130), varint(131)),
+  ]);
+}
+
+function addSteps(path: string, ...timing: Buffer[]): void {
+  using db = new DatabaseSync(path);
+  db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB)");
+  const insert = db.prepare("INSERT INTO steps VALUES (?,?)");
+  insert.run(130, Buffer.concat(timing));
+  insert.run(131, nested(7, scalar(1, 90)));
 }
 
 let home: string;
@@ -264,6 +286,37 @@ describe("readAcpUsage", () => {
     );
   });
 
+  it.each([
+    ["Gemini 4 Neon (High)", "gemini-4-neon", "gemini-4-neon-high"],
+    ["Gemini 4 Neon (Medium)", "gemini-4-neon", "gemini-4-neon-medium"],
+    ["Gemini 4 Hydrogen (High)", "gemini-4-hydrogen", "gemini-4-hydrogen-high"],
+    ["Gemini 4 Carbon (High)", "gemini-4-carbon", "gemini-4-carbon-high"],
+    ["Gemini 3.8 Flash (Medium)", "gemini-3.8-flash", "gemini-3.8-flash-medium"],
+    ["Unrecognized (High)", "gemini-4-neon", "gemini-4-neon"],
+    [undefined, "gemini-4-neon", "gemini-4-neon"],
+  ])("decodes agy label %s and inference completion from packed steps", (label, base, modelId) => {
+    const path = createDb(acpId, [
+      [0, agyMetadata(label, base), 0],
+      [1, agyMetadata(label, base, nested(9, nested(4, scalar(1, 10)))), 0],
+    ]);
+    addSteps(
+      path,
+      nested(1, scalar(1, 20)),
+      nested(6, scalar(1, 25)),
+      nested(7, scalar(1, 30), scalar(2, 456_789_123)),
+      nested(8, scalar(1, 40)),
+    );
+    expect(readAcpUsage(source())).toEqual(
+      page(
+        1,
+        [30_456, 10_000].map((time, idx) => ({
+          ...counters(idx, time, { inputTokens: 120, outputTokens: 45, cacheReadTokens: 300 }),
+          modelId,
+        })),
+      ),
+    );
+  });
+
   it("reports redacted errors without opening missing, symlinked, or invalid databases", () => {
     const binding = source();
     expect(readAcpUsage(binding, { limit: 101 })).toEqual({ status: "invalid-query" });
@@ -277,6 +330,120 @@ describe("readAcpUsage", () => {
     writeFileSync(path, sensitive);
     expect(readAcpUsage(binding)).toEqual({ status: "unavailable" });
   });
+});
+
+describe("ACP parser generation replay", () => {
+  const prepare = (idx: number, partial = 0) => {
+    const base = join(home, ".yaat");
+    const sessions = join(base, "logs/pi-sessions/ws-sample");
+    mkdirSync(sessions, { recursive: true });
+    writeFileSync(
+      join(sessions, `sample_${piId}.jsonl`),
+      JSON.stringify({ type: "session", version: 3, id: piId }) + "\n",
+    );
+    withLedger(base, (db) => {
+      db.exec("DROP TABLE acp_cursor_decoder; PRAGMA user_version=2");
+      db.prepare("INSERT INTO acp_cursor VALUES (?,?,?)").run(acpId, idx, partial);
+    });
+    return base;
+  };
+
+  const cursor = (base: string) =>
+    withLedger(base, (db) =>
+      db
+        .prepare(
+          "SELECT c.idx, c.partial, d.generation FROM acp_cursor c JOIN acp_cursor_decoder d USING(session, idx)",
+        )
+        .get(),
+    );
+
+  it("backfills missing facts and repairs undated facts across pages while preserving complete facts", () => {
+    const base = prepare(19, 1);
+    const blob = agyMetadata("Gemini 4 Neon (High)");
+    const path = createDb(
+      acpId,
+      Array.from({ length: 20 }, (_, idx) => [idx, blob, 0]),
+    );
+    addSteps(path, nested(7, scalar(1, 30)));
+    const old = {
+      ...usageObservation,
+      source: "acp",
+      sessionId: acpId,
+      id: "0",
+      timestamp: null,
+    } as const;
+    const complete = { ...old, id: "1", timestamp: 15000, model };
+    recordUsage(base, old);
+    recordUsage(base, complete);
+
+    expect(syncAcp(base)).toBe(0);
+    expect(cursor(base)).toEqual({ idx: 19, partial: 0, generation: 1 });
+    const rows = queryUsage(base);
+    expect(rows).toHaveLength(20);
+    expect(rows.find(({ id }) => id === "1")).toMatchObject(complete);
+    for (const row of rows.filter(({ id }) => id !== "1"))
+      expect(row).toMatchObject({ timestamp: 30000, model });
+    expect(syncAcp(base)).toBe(0);
+    expect(queryUsage(base)).toEqual(rows);
+  });
+
+  it("repairs a legacy write after rollback, filling each recovered field independently", () => {
+    const base = prepare(0);
+    const blob = agyMetadata("Gemini 4 Neon (High)");
+    const path = createDb(acpId, [[0, blob, 0]]);
+    addSteps(path, nested(7, scalar(1, 30)));
+    expect(syncAcp(base)).toBe(0);
+
+    // The previous release still uses an implicit three-column cursor insert.
+    withLedger(base, (db) =>
+      db.prepare("INSERT OR REPLACE INTO acp_cursor VALUES (?,?,?)").run(acpId, 1, 0),
+    );
+    const old = {
+      ...usageObservation,
+      source: "acp",
+      sessionId: acpId,
+      id: "1",
+      timestamp: null,
+      model,
+    } as const;
+    recordUsage(base, old);
+    {
+      using db = new DatabaseSync(path);
+      db.prepare("INSERT INTO gen_metadata VALUES (1,?,0)").run(
+        agyMetadata(undefined, "invalid model"),
+      );
+    }
+    expect(syncAcp(base)).toBe(1);
+    expect(cursor(base)).toEqual({ idx: 1, partial: 1, generation: 1 });
+    expect(queryUsage(base).find(({ id }) => id === "1")).toMatchObject({
+      ...old,
+      timestamp: 30000,
+    });
+  });
+
+  it.each([false, true])(
+    "does not replay an empty or malformed source again (malformed=%s)",
+    (malformed) => {
+      const base = prepare(4);
+      const path = createDb(acpId, malformed ? [[4, Buffer.from([10, 9])]] : []);
+      expect(syncAcp(base)).toBe(Number(malformed));
+      expect(cursor(base)).toEqual({
+        idx: malformed ? 4 : -1,
+        partial: Number(malformed),
+        generation: 1,
+      });
+      // An empty incremental read needs no cursor write on later syncs.
+      withLedger(base, (db) =>
+        db.exec(`
+      CREATE TRIGGER guard_cursor BEFORE UPDATE ON acp_cursor
+      BEGIN SELECT RAISE(ABORT, 'Unexpected cursor rewrite'); END;
+    `),
+      );
+      expect(syncAcp(base)).toBe(Number(malformed));
+      expect(queryUsage(base)).toEqual([]);
+      expect(existsSync(path)).toBe(true);
+    },
+  );
 });
 
 describe("archived ACP pruning after ingestion", () => {

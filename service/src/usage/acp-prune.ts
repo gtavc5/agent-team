@@ -73,7 +73,8 @@ export function pruneArchivedAcp(baseDir: string, ledger: DatabaseSync): void {
     JOIN usage_workspace w ON w.session=c.session COLLATE NOCASE AND w.source='acp'
     WHERE c.partial=0 GROUP BY c.session HAVING count(*)=1`);
   const fact = ledger.prepare(
-    "SELECT 1 FROM observations WHERE source='acp' AND session=? AND id=?",
+    `SELECT 1 FROM observations WHERE source='acp' AND session=? AND id=?
+      AND timestamp IS NOT NULL AND json_extract(fact,'$.model') IS NOT NULL`,
   );
   for (const { session, idx, owner } of candidates.all()) {
     if (

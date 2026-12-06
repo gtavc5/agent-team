@@ -65,37 +65,43 @@ export function discoverAcpUsageSources(options: {
 
 type Field = bigint | Uint8Array;
 
+function protobufReader(bytes: Uint8Array) {
+  return {
+    offset: 0,
+    varint(): bigint {
+      let value = 0n;
+      for (let shift = 0n; shift <= 63n; shift += 7n) {
+        const byte = bytes[this.offset++];
+        if (byte === undefined || (shift === 63n && byte > 1)) break;
+        value |= BigInt(byte & 0x7f) << shift;
+        if ((byte & 0x80) === 0) return value;
+      }
+      throw new Error("Invalid protobuf varint");
+    },
+  };
+}
+
 function fields(bytes: Uint8Array, wanted: readonly number[]): Map<number, Field> {
   const result = new Map<number, Field>();
-  let offset = 0;
-  function varint(): bigint {
-    let value = 0n;
-    for (let shift = 0n; shift <= 63n; shift += 7n) {
-      const byte = bytes[offset++];
-      if (byte === undefined || (shift === 63n && byte > 1)) break;
-      value |= BigInt(byte & 0x7f) << shift;
-      if ((byte & 0x80) === 0) return value;
-    }
-    throw new Error("Invalid protobuf varint");
-  }
-  while (offset < bytes.length) {
-    const tag = varint();
+  const reader = protobufReader(bytes);
+  while (reader.offset < bytes.length) {
+    const tag = reader.varint();
     if (tag < 8n || tag > 0xffff_ffffn) throw new Error("Invalid protobuf tag");
     const field = Number(tag >> 3n);
     const wire = Number(tag & 7n);
     const selected = wanted.includes(field);
     let value: Field | undefined;
     if (wire === 0) {
-      value = varint();
+      value = reader.varint();
     } else if (wire === 2) {
-      const length = varint();
-      if (length > BigInt(bytes.length - offset)) throw new Error("Invalid protobuf length");
-      const end = offset + Number(length);
-      if (selected) value = bytes.subarray(offset, end);
-      offset = end;
+      const length = reader.varint();
+      if (length > BigInt(bytes.length - reader.offset)) throw new Error("Invalid protobuf length");
+      const end = reader.offset + Number(length);
+      if (selected) value = bytes.subarray(reader.offset, end);
+      reader.offset = end;
     } else if (wire === 1 || wire === 5) {
-      offset += wire === 1 ? 8 : 4;
-      if (offset > bytes.length) throw new Error("Truncated protobuf field");
+      reader.offset += wire === 1 ? 8 : 4;
+      if (reader.offset > bytes.length) throw new Error("Truncated protobuf field");
     } else {
       throw new Error("Unsupported protobuf wire type");
     }
@@ -120,26 +126,55 @@ function counter(field: Field | undefined): number {
   return Number(field);
 }
 
-// Provenance: ws-1795577437371-4836k1 (#14555 embedded agy descriptor; #14561/#14772
-// storage and envelope paths). Neon gen_metadata samples 26e2c834:1 and be7d71fc:70
-// confirm the numeric projection. Usage fields 9/10 subdivide field 3, not extra tokens.
-function decodeRow(idx: number, data: Uint8Array): AcpUsageRow {
-  const chat = fields(bytes(fields(data, [1]).get(1)), [4, 9, 21]);
-  const usage = fields(bytes(chat.get(4)), [2, 3, 4, 5]);
-  const timing = chat.has(9) && fields(bytes(chat.get(9)), [4]).get(4);
-  const stamp = timing ? fields(bytes(timing), [1, 2]) : new Map<number, Field>();
-  const model = chat.get(21);
-  const label =
-    model instanceof Uint8Array && model.length <= 128 ? Buffer.from(model).toString("utf8") : "";
-  const modelId = MODEL_ID.test(label) ? label : null;
+function modelText(field: Field | undefined): string {
+  return field instanceof Uint8Array && field.length <= 128
+    ? Buffer.from(field).toString("utf8")
+    : "";
+}
+
+function decodeModel(chat: Map<number, Field>): string | null {
+  const label = modelText(chat.get(21));
+  if (MODEL_ID.test(label)) return label;
+  const base = modelText(chat.get(19));
+  if (!MODEL_ID.test(base)) return null;
+  const display = /^(.+) \((minimal|low|medium|high|xhigh|max)\)$/i.exec(label);
+  if (display && display[1].toLowerCase().replaceAll(" ", "-") === base.toLowerCase()) {
+    const slug = `${base}-${display[2].toLowerCase()}`;
+    if (MODEL_ID.test(slug)) return slug;
+  }
+  return base;
+}
+
+function decodeTimestamp(field: Field | undefined): number | null {
+  if (field === undefined) return null;
+  const stamp = fields(bytes(field), [1, 2]);
   const seconds = counter(stamp.get(1));
   const nanos = counter(stamp.get(2));
   const timestampMs = seconds * 1000 + Math.floor(nanos / 1_000_000);
+  return stamp.has(1) && nanos < 1_000_000_000 && timestampMs <= 8.64e15 ? timestampMs : null;
+}
+
+// Provenance: ws-1795577437371-4836k1 (#14555 embedded agy descriptor; #14561/#14772
+// storage and envelope paths). Neon gen_metadata samples 26e2c834:1 and be7d71fc:70
+// confirm the numeric projection. Usage fields 9/10 subdivide field 3, not extra tokens.
+function decodeRow(
+  idx: number,
+  data: Uint8Array,
+  stepTimestamp: (step: number) => number | null,
+): AcpUsageRow {
+  const envelope = fields(data, [1, 2]);
+  const chat = fields(bytes(envelope.get(1)), [4, 9, 19, 21]);
+  const usage = fields(bytes(chat.get(4)), [2, 3, 4, 5]);
+  let timestampMs = chat.has(9) ? decodeTimestamp(fields(bytes(chat.get(9)), [4]).get(4)) : null;
+  const steps = envelope.get(2);
+  if (timestampMs === null && steps instanceof Uint8Array && steps.length) {
+    // The first packed reference is the inference step. Later references can be tool results.
+    timestampMs = stepTimestamp(counter(protobufReader(steps).varint()));
+  }
   return {
     idx,
-    modelId,
-    timestampMs:
-      stamp.has(1) && nanos < 1_000_000_000 && timestampMs <= 8.64e15 ? timestampMs : null,
+    modelId: decodeModel(chat),
+    timestampMs,
     inputTokens: counter(usage.get(2)),
     outputTokens: counter(usage.get(3)),
     cacheWriteTokens: counter(usage.get(4)),
@@ -177,6 +212,28 @@ export function readAcpUsage(
       END AS data
       FROM gen_metadata WHERE idx > ? ORDER BY idx LIMIT ?
     `);
+    // Legacy databases need no step lookup. Prepare lazily for the newer envelope.
+    let stepQuery: ReturnType<DatabaseSync["prepare"]> | undefined;
+    const stepTimestamp = (step: number): number | null => {
+      try {
+        stepQuery ??= db.prepare(`
+          SELECT CASE WHEN typeof(metadata) = 'blob' AND length(metadata) <= ?
+            THEN metadata END AS metadata FROM steps WHERE idx = ?
+        `);
+        const metadata = stepQuery.get(MAX_METADATA_BYTES, step)?.metadata;
+        if (!(metadata instanceof Uint8Array)) return null;
+        const timing = fields(metadata, [1, 6, 7, 8]);
+        // On agy 1.5.25, field 7 marks completion and field 8 can move with later updates.
+        return (
+          decodeTimestamp(timing.get(7)) ??
+          decodeTimestamp(timing.get(8)) ??
+          decodeTimestamp(timing.get(6)) ??
+          decodeTimestamp(timing.get(1))
+        );
+      } catch {
+        return null;
+      }
+    };
     const rows: AcpUsageRow[] = [];
     let skippedRows = 0;
     let nextAfterIdx = afterIdx;
@@ -189,7 +246,9 @@ export function readAcpUsage(
       if (typeof idx !== "number" || !Number.isSafeInteger(idx)) return { status: "unavailable" };
       nextAfterIdx = idx;
       try {
-        rows.push(decodeRow(idx, bytes(data instanceof Uint8Array ? data : undefined)));
+        rows.push(
+          decodeRow(idx, bytes(data instanceof Uint8Array ? data : undefined), stepTimestamp),
+        );
       } catch {
         skippedRows++;
       }

@@ -117,6 +117,9 @@ export function syncAcp(baseDir: string): number {
   return syncManagedAcp(baseDir, managedSessions(baseDir), loadUsagePricing(baseDir));
 }
 
+// Earlier cursors can point past valid inferences from an unsupported envelope.
+const ACP_PARSER_GENERATION = 1;
+
 function syncManagedAcp(
   baseDir: string,
   sessions: Map<string, ManagedPiSession>,
@@ -130,13 +133,23 @@ function syncManagedAcp(
   const sources = discovery.status === "ok" ? discovery.sources : [];
   return withLedger(baseDir, (db) => {
     let incomplete = 0;
+    // A legacy writer can advance the cursor after a release rollback. Its new idx
+    // no longer matches the decoder checkpoint, so the next upgrade replays it.
+    const readCursor = db.prepare(`
+      SELECT c.idx, c.partial, d.generation FROM acp_cursor c
+      LEFT JOIN acp_cursor_decoder d ON d.session=c.session AND d.idx=c.idx
+      WHERE c.session=?
+    `);
+    const writeCursor = db.prepare("INSERT OR REPLACE INTO acp_cursor VALUES (?,?,?)");
+    const writeDecoder = db.prepare("INSERT OR REPLACE INTO acp_cursor_decoder VALUES (?,?,?)");
     for (const source of sources) {
       const session = source.acpSessionId;
       const workspaceId = sessions.get(source.piSessionId)?.workspaceId;
       if (workspaceId) recordWorkspaceBinding(db, "acp", session, workspaceId);
-      const cursor = db.prepare("SELECT idx, partial FROM acp_cursor WHERE session=?").get(session);
-      let partial = Boolean(cursor?.partial);
-      let afterIdx = Number(cursor?.idx ?? -1);
+      const cursor = readCursor.get(session);
+      let replay = Boolean(cursor && cursor.generation !== ACP_PARSER_GENERATION);
+      let partial = !replay && Boolean(cursor?.partial);
+      let afterIdx = replay ? -1 : Number(cursor?.idx ?? -1);
       // Commit in 16-row pages so large ACP backfills yield the SQLite write lock between pages
       // and advance `acp_cursor` atomically with inserted observations.
       while (true) {
@@ -145,8 +158,10 @@ function syncManagedAcp(
           partial = true;
           break;
         }
-        if (page.nextAfterIdx === afterIdx) break;
-        partial ||= page.skippedRows > 0;
+        if (page.nextAfterIdx === afterIdx && !replay) break;
+        partial ||=
+          page.skippedRows > 0 ||
+          page.rows.some((row) => row.timestampMs === null || row.modelId === null);
         db.exec("BEGIN IMMEDIATE");
         try {
           for (const row of page.rows)
@@ -169,16 +184,19 @@ function syncManagedAcp(
               },
               prices,
             );
-          db.prepare("INSERT OR REPLACE INTO acp_cursor VALUES(?,?,?)").run(
-            session,
-            page.nextAfterIdx,
-            Number(partial),
-          );
+          const current = readCursor.get(session);
+          const currentDecoder = current?.generation === ACP_PARSER_GENERATION;
+          if (!currentDecoder || Number(current.idx) <= page.nextAfterIdx) {
+            partial ||= currentDecoder && Boolean(current.partial);
+            writeCursor.run(session, page.nextAfterIdx, Number(partial));
+            writeDecoder.run(session, page.nextAfterIdx, ACP_PARSER_GENERATION);
+          }
           db.exec("COMMIT");
         } catch (error) {
           db.exec("ROLLBACK");
           throw error;
         }
+        replay = false;
         afterIdx = page.nextAfterIdx;
         if (!page.hasMore) break;
       }

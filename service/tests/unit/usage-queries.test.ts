@@ -370,7 +370,7 @@ it("migrates v1 JSON facts, supporting dated indexes without changing stored dat
   }
   expect(overview(dir, q)).toMatchObject({ count: 1, at96: 1 });
   expect(journey(dir, q)).toEqual(lastPage([event, obs]));
-  expect(withLedger(dir, (db) => db.prepare("PRAGMA user_version").get()?.user_version)).toBe(2);
+  expect(withLedger(dir, (db) => db.prepare("PRAGMA user_version").get()?.user_version)).toBe(3);
 });
 
 it("floors epoch ms to UTC hours across midnight and merges effort variants before selecting the top six", () => {
