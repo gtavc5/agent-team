@@ -1,3 +1,4 @@
+import { QUOTA_STALE_AFTER, type QuotaState } from "../../../shared/quota";
 import { deferred } from "./helpers/async";
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import * as fs from "fs";
@@ -64,6 +65,86 @@ function workerCommands(
       call(worker, "finish_task", { summary, ...(context !== undefined && { progress: context }) }),
   };
 }
+
+describe("project status", () => {
+  it("fronts the same live quota snapshot for leads and reporting workers", async () => {
+    const h = setup();
+    const { lead } = h.create("project");
+    const worker = await startWorker(h, lead, workerTask);
+    expect(await h.call(lead, "project_status")).not.toContain("## Quota");
+    const now = Date.UTC(2026, 11, 6, 12);
+    const observedAt = now - 42_000;
+    const quota: QuotaState = {
+      refreshing: false,
+      rows: [
+        {
+          provider: "codex",
+          name: "Codex",
+          availability: "available",
+          observedAt,
+          windows: [{ label: "5h", usedPct: 25.5, resetsAt: now + 3_600_000 }],
+        },
+        {
+          provider: "kimi",
+          name: "",
+          availability: "unavailable",
+          reason: "waiting for Pi session",
+          observedAt,
+          windows: [],
+        },
+      ],
+    };
+    h.host.quotaState = () => quota;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      const leadStatus = await h.call(lead, "project_status");
+      const workerStatus = await h.call(worker, "project_status");
+      const section = (status: string) => status.match(/## Quota\n[^]*?(?=\n\n##)/)?.[0];
+      expect(section(leadStatus)).toBe(section(workerStatus));
+      expect(section(leadStatus)).toBe(
+        "## Quota\n- Codex (codex): 5h: 74.5% remaining, resets 2026-12-06T13:00:00.000Z (observed 42s ago)\n- kimi: unavailable (waiting for Pi session)",
+      );
+      expect(leadStatus.indexOf("## Quota")).toBeLessThan(leadStatus.indexOf("## Dispatch"));
+      expect(workerStatus).not.toContain("## Dispatch");
+      clock.mockReturnValue(observedAt + QUOTA_STALE_AFTER + 1);
+      expect(await h.call(worker, "project_status")).toContain("(observed 900s ago, stale)");
+      quota.rows[0].availability = "unavailable";
+      quota.rows[0].reason = "usage unavailable";
+      expect(await h.call(worker, "project_status")).toContain(
+        "Codex (codex): unavailable (usage unavailable); last known 5h: 74.5% remaining, resets 2026-12-06T13:00:00.000Z (observed 900s ago, stale)",
+      );
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("shows exact dispatch effort choices ahead of worktrees and sessions", async () => {
+    const h = setup();
+    h.host.modelOptions = () => [
+      { id: "mock/levels", label: "Levels", backend: "pi", effortLevels: ["low", "high", "max"] },
+      { id: "mock/none", label: "None", backend: "pi", effortLevels: [] },
+      { id: "mock/unknown", label: "Unknown", backend: "pi" },
+    ];
+    const { lead } = h.create("project");
+    const status = await h.call(lead, "project_status");
+    expect(status).toMatch(
+      /## Dispatch[^]*- mock\/levels \(low, high, max\)[^]*- mock\/none \(no effort\)[^]*- mock\/unknown \(effort unknown\)\n\n## Worktrees[^]*## Sessions/,
+    );
+  });
+
+  it("counts archived workers and preserves the full live worker row", async () => {
+    const h = setup();
+    const { lead } = h.create("project");
+    const live = await startWorker(h, lead, { ...workerTask, title: "Live worker" });
+    const archived = await startWorker(h, lead, { ...workerTask, title: "Archived worker" });
+    archived.archivedAt = Date.now();
+    const status = await h.call(lead, "project_status");
+    expect(status).toContain(`- ${live.id} "Live worker" in ${live.cwd} — `);
+    expect(status).toContain("Archived sessions: 1 (use read_session");
+    expect(status).not.toContain(archived.id);
+    expect(status).not.toContain("Archived worker");
+  });
+});
 
 describe("project role toolsets", () => {
   it("layers guidance for Lead and reporting workers over shared judgment and language", async () => {

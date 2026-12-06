@@ -1,5 +1,6 @@
 import * as fs from "fs";
 import * as path from "path";
+import { QUOTA_STALE_AFTER, type QuotaState } from "../../../shared/quota";
 import { gitStatus, gitWorktrees } from "../repo/git";
 import type {
   EntryInfo,
@@ -31,6 +32,7 @@ interface ProjectQueryDeps {
     workspace(id: string): Workspace | undefined;
     loadWorkspace(workspace: Workspace): boolean;
     history: HistoryService;
+    quotaState?(): QuotaState;
   };
   objectives: {
     files(id: string): ObjectiveStore;
@@ -103,15 +105,17 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
   }
 
   return {
-    async projectStatus(projectId) {
+    async projectStatus(projectId, dispatch) {
       const project = store.require(projectId);
       const out = [
         `# ${project.name}`,
         project.root ? `Repository: ${project.root}` : "No Git repository.",
         `Notes: ${store.notesDir(projectId)}`,
-        "",
-        "## Worktrees",
       ];
+      const quota = host.quotaState?.();
+      if (quota?.rows.length) out.push("", "## Quota", ...quotaLines(quota, Date.now()));
+      if (dispatch) out.push("", dispatch);
+      out.push("", "## Worktrees");
       const sessions = projectMembers(host.workspaces(), projectId).filter(
         (w) => w.projectLink?.role === "worker",
       );
@@ -138,7 +142,12 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
       out.push("", "## Sessions");
       if (sessions.length === 0) out.push("(none)");
       const workBySession = objectives.sessionWork(projectId);
+      let archived = 0;
       for (const w of sessions) {
+        if (w.isArchived) {
+          archived++;
+          continue;
+        }
         const last = w.messagesLoaded
           ? [...w.getMessages()].reverse().find((m) => m.kind === "agent")
           : undefined;
@@ -151,6 +160,10 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
         const own = w.projectLink?.unreported ? " (the user's own: does not report to you)" : "";
         out.push(`- ${w.id} "${w.name}"${own} in ${w.cwd} — ${state}${dialog}${linked}${excerpt}`);
       }
+      if (archived)
+        out.push(
+          `Archived sessions: ${archived} (use read_session with an id, search_history, or query_history to inspect)`,
+        );
       const active = objectives.listObjectives(projectId, { status: "active" });
       const issues = issueSummary(issuesFor(projectId).list());
       out.push(
@@ -301,6 +314,24 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
         .join("\n");
     },
   };
+}
+
+function quotaLines(quota: QuotaState, now: number): string[] {
+  return quota.rows.map((row) => {
+    const name =
+      row.name && row.name !== row.provider ? `${row.name} (${row.provider})` : row.provider;
+    const unavailable = `unavailable${row.reason ? ` (${row.reason})` : ""}`;
+    if (!row.windows.length) return `- ${name}: ${unavailable}`;
+    const prefix = row.availability === "available" ? "" : `${unavailable}; last known `;
+    const age = Math.max(0, now - row.observedAt);
+    const stale = age >= QUOTA_STALE_AFTER ? ", stale" : "";
+    const windows = row.windows.map(({ label, usedPct, resetsAt }) => {
+      const remaining = Math.max(0, Math.min(100, 100 - usedPct));
+      const reset = resetsAt === undefined ? "" : `, resets ${new Date(resetsAt).toISOString()}`;
+      return `${label}: ${Number(remaining.toFixed(2))}% remaining${reset}`;
+    });
+    return `- ${name}: ${prefix}${windows.join("; ")} (observed ${Math.floor(age / 1000)}s ago${stale})`;
+  });
 }
 
 const ENTRIES_SHOWN = 60;

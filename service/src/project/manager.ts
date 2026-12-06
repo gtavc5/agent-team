@@ -415,12 +415,20 @@ export class ProjectManager {
         language,
       );
     }
-    const { models, defaultModel } = this.dispatch.modelCatalog();
+    const { models, defaultModel, options } = this.dispatch.modelCatalog();
     // The default is listed first in the tool's instructions and schema.
     const ordered = defaultModel
       ? [defaultModel, ...models.filter((m) => m !== defaultModel)]
       : models;
-    return leadToolset(this.api, project, notes, ordered, this.dispatch.agentPresets(), language);
+    return leadToolset(
+      this.api,
+      project,
+      notes,
+      ordered,
+      this.dispatch.agentPresets(),
+      language,
+      options,
+    );
   }
 
   private refreshPanelTools(w: Workspace): void {

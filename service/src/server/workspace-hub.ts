@@ -413,6 +413,7 @@ export class WorkspaceHub {
       scheduleAction: (w, action, args) =>
         JSON.stringify(this.manageSchedule(w, action, args, "agent")),
       recoveryReady: () => this.deps.isRecoveryReady(),
+      quotaState: () => this.deps.quotaService.state(),
       workspaces: () => this.deps.workspaces.values(),
       workspace: (id) => this.deps.workspaces.get(id),
       createWorkspace: (name, cwd, link) => this.makeWorkspace(name, cwd, undefined, link),

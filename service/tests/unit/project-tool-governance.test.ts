@@ -153,7 +153,9 @@ it("lists or reads notes with a portable schema and enforces full slug validatio
   }
 });
 it("keeps dispatch declarations static while publishing model, preset and dispatch choices in status", async () => {
-  const api = { projectStatus: () => Promise.resolve("Board") } as unknown as PanelApi;
+  const api = {
+    projectStatus: (_id: string, dispatch?: string) => Promise.resolve(`${dispatch}\nBoard`),
+  } as unknown as PanelApi;
   const first = leadToolset(api, project, "notes", ["one"]);
   const second = leadToolset(
     api,
@@ -168,7 +170,7 @@ it("keeps dispatch declarations static while publishing model, preset and dispat
   const status = await call(second, "project_status", {});
   for (const detail of [
     "Board",
-    "Models: two",
+    "- two (effort unknown)",
     'Presets: "Scout" (two)',
     'Dispatch hints: "Scout": Research',
   ])

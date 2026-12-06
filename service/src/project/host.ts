@@ -1,3 +1,4 @@
+import type { QuotaState } from "../../../shared/quota";
 import type { ProjectsConfig } from "../config/config";
 import type { AgentPreset, ModelOption } from "../config/presets";
 import type { ModelDiscoveryIssue } from "../session/model-selection";
@@ -32,6 +33,7 @@ export interface ProjectHost {
   ): void;
   // config.toml's [projects]: the model and effort leads default to.
   isLeadOnline?(project: Project): boolean;
+  quotaState?(): QuotaState;
   modelOptions?(): ModelOption[];
   modelDiscoveryIssue?(): ModelDiscoveryIssue | undefined;
   projectDefaults?(): ProjectsConfig;

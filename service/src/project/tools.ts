@@ -2,7 +2,7 @@ import type { PanelTool, PanelToolset } from "../session/panel-tools";
 import { questionTool } from "../session/questions";
 import { z } from "zod";
 import { definedFields as defined } from "../session/types";
-import type { AgentPreset } from "../config/presets";
+import { effortLevelsForModel, type AgentPreset, type ModelOption } from "../config/presets";
 import { ENTRY_KINDS, type EntryKind } from "../workspace/history-index";
 import { type Note, type NoteSummary } from "./notes";
 import type { Project } from "./store";
@@ -86,7 +86,7 @@ type IssueTarget = Pick<IssuePatch, "id" | "module" | "group">;
 type ToolResult = string | Promise<string>;
 
 export interface PanelApi {
-  projectStatus(projectId: string): Promise<string>;
+  projectStatus(projectId: string, dispatch?: string): Promise<string>;
   startSession(projectId: string, args: StartSessionArgs): ToolResult;
   readSession(
     projectId: string,
@@ -314,8 +314,14 @@ export function leadToolset(
   models: string[],
   agentPresets: Array<Pick<AgentPreset, "name" | "model" | "effort" | "when_to_use">> = [],
   language?: string,
+  modelOptions?: ModelOption[],
 ): PanelToolset {
   const id = project.id;
+  const modelChoices = models.map((model) => {
+    const levels = effortLevelsForModel(model, modelOptions);
+    const effort = levels === undefined ? "effort unknown" : levels.join(", ") || "no effort";
+    return `- ${model} (${effort})`;
+  });
   const uniqueNames = new Set(uniquePresetNames(agentPresets.map((preset) => preset.name)));
   const selectablePresets = agentPresets.filter((preset) => uniqueNames.has(preset.name));
   const presets = selectablePresets
@@ -341,7 +347,7 @@ export function leadToolset(
         "Delegate substantial work — authorized investigations needing reproduction, capture, or multi-clue tracing, plus branch/PR work, multi-file changes, slow/full test runs, visual checks, and non-trivial rework — using worktrees for code changes to keep main clean, unless asked to keep it here; hand off inline work if it grows.",
         "Check project_status. Prefer manage_session (message) for an idle reporting worker whose context fits; else start_session with a self-contained task, and tell the user which session owns it.",
         "Send messages only for authorized work (including confirmed rework or acceptance criteria), outside requests, or eligible turn recovery below. Never message just to ask for a report.",
-        "Use preset defaults and dispatch hints to choose the best fit, reusing presets for similar tasks or switching providers when capacity is tight. Override model or effort when needed.",
+        "Reuse fitting presets or existing session context, override model or baseline effort as task uncertainty and verification cost warrant, and consult valid quota snapshots to choose a capable provider when capacity is tight on a new dispatch.",
       ].join("\n"),
       [
         "User-created or unreported sessions (marked in project_status) are not yours to message, stop, or archive.",
@@ -367,12 +373,15 @@ export function leadToolset(
           api,
           id,
           [
+            "## Dispatch",
             project.root
               ? "Reuse an idle, clean worktree whose branch is merged or pushed. Archive its idle session before switching branches. Create a new worktree only when all are taken (at most four unless requested)."
               : "Use an existing directory; this project has no Git worktrees.",
-            `Models: ${models.join(", ") || "none available"}. The first model is the default unless a preset supplies one.`,
             presets && `Presets: ${presets}.`,
             dispatchHints && `Dispatch hints: ${dispatchHints}.`,
+            "Models: The first model is the default unless a preset supplies one.",
+            ...modelChoices,
+            !modelChoices.length && "(none available)",
           ]
             .filter(Boolean)
             .join("\n"),
@@ -461,7 +470,7 @@ function projectStatusTool(api: PanelApi, id: string, dispatch?: string): Projec
     "Worktrees, worker sessions, active objectives, issues, and the size of the board and notes." +
       (dispatch ? " Includes model and preset dispatch choices." : ""),
     {},
-    async () => [await api.projectStatus(id), dispatch].filter(Boolean).join("\n\n"),
+    async () => api.projectStatus(id, dispatch),
   );
 }
 
