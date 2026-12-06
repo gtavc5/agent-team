@@ -166,3 +166,24 @@ it.each(["user-created", "reporting switched off"])(
     expect(own.isArchived).toBe(false);
   },
 );
+
+it("reports waiting on background tasks in project_status while a worker's subagent runs", async () => {
+  const { worker, lead, call, session, endTurn } = await setupWorkerProject(task);
+  const s = session(worker);
+  s.emit("event", { kind: "text_delta", content: "Waiting on independent review." });
+  endTurn(worker);
+  s.emit("runState", "waiting");
+
+  const status = await call(lead, "project_status");
+  expect(status).toContain(
+    `- ${worker.id} "${worker.name}" in ${worker.cwd} — waiting on background tasks — last reply: Waiting on independent review.`,
+  );
+  expect(await call(lead, "read_session", { session_id: worker.id })).toContain(
+    `— waiting on background tasks ·`,
+  );
+
+  s.emit("runState", "idle");
+  expect(await call(lead, "project_status")).toContain(
+    `- ${worker.id} "${worker.name}" in ${worker.cwd} — idle — last reply: Waiting on independent review.`,
+  );
+});

@@ -21,6 +21,9 @@ export function sessionState(w: Workspace): string {
     return `${working ? "working; " : ""}waiting to retry${at}`;
   }
   if (working) return "working";
+  if (agents.some((a) => (a.live.runState ?? a.session.runState) === "waiting")) {
+    return "waiting on background tasks";
+  }
   return w.messages.some(
     (m) => m.status === "queued" || m.status === "starting" || m.status === "dispatching",
   )
