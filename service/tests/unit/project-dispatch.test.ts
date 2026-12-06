@@ -14,7 +14,11 @@ it("blocks a pending dialog but accepts a Lead message while the unfinished task
     await setupWorkerProject(task);
   const s = session(worker);
   const send = () =>
-    call(lead, "message_session", { session_id: worker.id, message: "Check tests too" });
+    call(lead, "manage_session", {
+      action: "message",
+      session_id: worker.id,
+      message: "Check tests too",
+    });
   const dialog = {
     workspaceId: worker.id,
     agentId: worker.resolveAgent()!.info.id,
@@ -95,7 +99,9 @@ it.each(["direct message", "backend slash command", "Stop"])(
 
     const args = { session_id: worker.id };
     expect(await call(lead, "stop_session", args)).toBe('Stopped "worker".');
-    expect(await call(lead, "archive_session", args)).toBe('Archived "worker".');
+    expect(await call(lead, "manage_session", { ...args, action: "archive" })).toBe(
+      'Archived "worker".',
+    );
     expect(restored.isArchived).toBe(true);
 
     const message = messageWorker(call, lead, restored);
@@ -158,10 +164,14 @@ it.each(["user-created", "reporting switched off"])(
     expect(await call(lead, "project_status")).toContain(
       `- ${own.id} "${own.name}" (the user's own: does not report to you)`,
     );
-    for (const tool of ["message_session", "stop_session", "archive_session"]) {
-      await expect(
-        call(lead, tool, { session_id: own.id, message: "Check tests too" }),
-      ).rejects.toThrow("the user's own session");
+    for (const [tool, args] of [
+      ["manage_session", { action: "message", message: "Check tests too" }],
+      ["stop_session", {}],
+      ["manage_session", { action: "archive" }],
+    ] as const) {
+      await expect(call(lead, tool, { session_id: own.id, ...args })).rejects.toThrow(
+        "the user's own session",
+      );
     }
     expect(own.isArchived).toBe(false);
   },

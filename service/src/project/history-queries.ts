@@ -268,7 +268,7 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
         }
         if (others.length > ENTRIES_SHOWN)
           out.push(
-            `  (+${others.length - ENTRIES_SHOWN} more: search_history with session ${w.id} and message ${m.id})`,
+            `  (+${others.length - ENTRIES_SHOWN} more: search_history with session_id ${w.id} and message_id ${m.id})`,
           );
       }
       return out.join("\n");
@@ -329,7 +329,7 @@ function formatEntryPage(e: EntryText, name: string, fromChar: number): string {
     const offset = i === 0 ? fromChar : 0;
     const piece =
       line.length > LINE_CAP
-        ? `${line.slice(0, LINE_CAP)}…(the line goes on: from_line ${n} from_char ${offset + LINE_CAP})`
+        ? `${line.slice(0, LINE_CAP)}…(the line goes on: offset ${n} from_char ${offset + LINE_CAP})`
         : line;
     if (out.length && size + piece.length > OUTPUT_CAP) break;
     out.push(`${n}: ${piece}`);
@@ -337,7 +337,7 @@ function formatEntryPage(e: EntryText, name: string, fromChar: number): string {
   }
   const last = e.from + out.length - 1;
   out.unshift(`${entryHeader(e, name)} — lines ${e.from}–${last} of ${e.lineCount}`);
-  if (last < e.lineCount) out.push(`(more: from_line ${last + 1})`);
+  if (last < e.lineCount) out.push(`(more: offset ${last + 1})`);
   return out.join("\n");
 }
 

@@ -101,7 +101,7 @@ async function reportFixture() {
       .panelTools!.tools.find((tool) => tool.name === name)!
       .handler(args, undefined, id);
   const finish = (w = worker) =>
-    call(w, "finish_task", { summary: "done", context: "frozen context" }, callId);
+    call(w, "finish_task", { summary: "done", progress: "frozen context" }, callId);
   const finishOffline = () => {
     online = false;
     return finish();
@@ -171,7 +171,7 @@ describe("Project v2", () => {
     const args = { slug: "design", content: "contents", expected_version: null };
     const written = JSON.parse(await f.call(lead, "write_note", args)) as { version: string };
     expect(written.version).toHaveLength(16);
-    expect(await f.call(other, "list_notes")).toBe("[]");
+    expect(await f.call(other, "read_note")).toBe("[]");
     await expect(f.call(lead, "write_note", args)).rejects.toThrow(/version conflict/);
     await expect(f.call(lead, "write_note", { ...args, slug: "../escape" })).rejects.toThrow(
       /slug/,
@@ -190,7 +190,7 @@ describe("Project v2", () => {
       names(isolated).filter((name) => name.endsWith("note") || name.endsWith("notes")),
     ).toEqual([]);
     f.manager.setReporting(worker.id, false);
-    expect(names(worker)).toEqual(expect.arrayContaining(["list_notes", "read_note"]));
+    expect(names(worker)).toEqual(expect.arrayContaining(["read_note"]));
     expect(names(worker)).not.toContain("write_note");
     await f.manager.sealProject(a.id, "complete");
     await expect(
@@ -279,14 +279,19 @@ describe("Report outbox crash boundaries", () => {
       expect(f.firstReport().boardState).toBe("pending");
       expect(f.worker.lastDelivered()[0]).toMatchObject({ answered: true });
       expect(f.objectives()[0].tasks[0].state).toBe("review");
-      await f.call(f.lead, "add_items", { objective_id: objective, tasks: ["new task"] });
-      await f.call(f.worker, "update_item", {
+      await f.call(f.lead, "write_item", {
+        action: "add",
+        objective_id: objective,
+        tasks: ["new task"],
+      });
+      await f.call(f.worker, "write_item", {
+        action: "update",
         objective_id: objective,
         item_id: "t2",
-        state: "doing",
+        task_state: "doing",
       });
       expect(f.objectives()[0].tasks[1].session).toBe(f.worker.id);
-      await f.call(f.lead, "write_objective", { id: objective, context: "new context" });
+      await f.call(f.lead, "write_objective", { objective_id: objective, progress: "new context" });
       f.endTurn(f.worker);
       f.worker.deliver(
         "new input",
@@ -666,7 +671,7 @@ export default (pi) => {
       .mockReturnValueOnce(blocked.promise);
     const seal = next.manager.sealProject(f.project.id, "done");
     const board = expect(
-      f.call(next.lead, "write_objective", { id: objective, context: "late" }),
+      f.call(next.lead, "write_objective", { objective_id: objective, progress: "late" }),
     ).rejects.toThrow(/sealed/);
     const report = expect(f.finish(next.worker)).rejects.toThrow(/sealed/);
     await vi.waitFor(() => expect(next.manager.get(f.project.id)?.status).toBe("sealed"));

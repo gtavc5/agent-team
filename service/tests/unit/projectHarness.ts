@@ -175,8 +175,16 @@ export async function withTask(
   call: (w: Workspace, tool: string, args?: Record<string, unknown>) => Promise<string>,
   lead: Workspace,
 ): Promise<void> {
-  await call(lead, "write_objective", { id: "core/modules", title: "Modules", goal: "C++20" });
-  await call(lead, "add_items", { objective_id: "core/modules", tasks: ["implement"] });
+  await call(lead, "write_objective", {
+    objective_id: "core/modules",
+    title: "Modules",
+    goal: "C++20",
+  });
+  await call(lead, "write_item", {
+    action: "add",
+    objective_id: "core/modules",
+    tasks: ["implement"],
+  });
 }
 
 export function failNetwork(session: FakeSession) {

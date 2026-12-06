@@ -4,7 +4,7 @@
   text "pi-e2e-lead-plan"
 ## 3 agent done ctx <observed>/100000
   text "xxxxxxxxxxxxxxxxxxx"
-  tool mcp__panel__write_objective "**write_objective** ```json { \"id\": \"pi-e2e/suite\", \"title\": \"Pi E2E\", \"goal\": \"run scenario\" } ```" → "Updated pi-e2e/suite [active, normal]." 0ms
+  tool mcp__panel__write_objective "**write_objective** ```json { \"objective_id\": \"pi-e2e/suite\", \"title\": \"Pi E2E\", \"goal\": \"run scenar…" → "Updated pi-e2e/suite [active, normal]." 0ms
 ## 4 user done
   text "[From the project lead] pi-e2e-worker-notes"
 ## 5 agent done ctx <observed>/100000
@@ -14,4 +14,4 @@
   text "pi-e2e-finish"
 ## 7 agent done ctx <observed>/100000
   text "xxxxxxxxxxxxxxxxxxxxxx"
-  tool mcp__panel__finish_task "**finish_task** > pi-e2e-worker-report ```json { \"summary\": \"pi-e2e-worker-report\", \"context\": \"revi…" → "Reported to the lead." 0ms
+  tool mcp__panel__finish_task "**finish_task** > pi-e2e-worker-report ```json { \"summary\": \"pi-e2e-worker-report\", \"progress\": \"rev…" → "Reported to the lead." 0ms

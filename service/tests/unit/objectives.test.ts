@@ -79,50 +79,72 @@ describe("objective files", () => {
 describe("the lead's objective tools", () => {
   async function withObjective() {
     const project = setupLeadProject("clice");
-    await project.leadTool("write_objective", { id: "a/x", title: "x", goal: "g" });
+    await project.leadTool("write_objective", { objective_id: "a/x", title: "x", goal: "g" });
     return {
       ...project,
-      readObjective: () => project.leadTool("read_objective", { id: "a/x" }),
+      readObjective: () => project.leadTool("read_board", { objective_id: "a/x" }),
       patchObjective: (
-        patch: Omit<ObjectivePatch, "id" | "dependsOn"> & { depends_on?: string[] },
-      ) => project.leadTool("write_objective", { id: "a/x", ...patch }),
+        patch: Omit<ObjectivePatch, "id" | "dependsOn" | "context"> & {
+          depends_on?: string[];
+          progress?: string;
+        },
+      ) => project.leadTool("write_objective", { objective_id: "a/x", ...patch }),
       addItems: (items: { tasks?: string[]; decisions?: string[] }) =>
-        project.leadTool("add_items", { objective_id: "a/x", ...items }),
-      updateItem: (itemId: string, patch: ItemPatch) =>
-        project.leadTool("update_item", { objective_id: "a/x", item_id: itemId, ...patch }),
+        project.leadTool("write_item", { action: "add", objective_id: "a/x", ...items }),
+      updateItem: (itemId: string, { state: task_state, ...patch }: ItemPatch) =>
+        project.leadTool("write_item", {
+          action: "update",
+          objective_id: "a/x",
+          item_id: itemId,
+          task_state,
+          ...patch,
+        }),
     };
   }
 
   it("create, patch and list objectives with what blocks them", async () => {
     const { leadTool, objectives } = setupLeadProject("clice");
-    await leadTool("write_objective", { id: "index/format", title: "Format", goal: "v2" });
-    await expect(leadTool("write_objective", { id: "core/x", title: "x" })).rejects.toThrow(
-      "give it a title and a goal",
-    );
+    await leadTool("write_objective", {
+      objective_id: "index/format",
+      title: "Format",
+      goal: "v2",
+    });
+    await expect(
+      leadTool("write_objective", { objective_id: "core/x", title: "x" }),
+    ).rejects.toThrow("give it a title and a goal");
     expect(
       await leadTool("write_objective", {
-        id: "core/modules",
+        objective_id: "core/modules",
         title: "Modules",
         goal: "C++20 modules",
         priority: "high",
         depends_on: ["index/format", "core/later"],
       }),
     ).toContain("Not objectives (yet): core/later");
-    await leadTool("write_objective", { id: "core/modules", status: "later", reason: "wait" });
+    await leadTool("write_objective", {
+      objective_id: "core/modules",
+      status: "later",
+      reason: "wait",
+    });
     expect(objectives().find((o) => o.id === "core/modules")).toMatchObject({
       title: "Modules",
       status: "later",
       reason: "wait",
       priority: "high",
     });
-    expect(await leadTool("list_objectives")).toContain("blocked by index/format");
-    expect(await leadTool("list_objectives", { status: "later" })).toContain("core/modules");
-    expect(await leadTool("list_objectives", { area: "index" })).not.toContain("core/");
+    expect(await leadTool("read_board")).toContain("blocked by index/format");
+    expect(await leadTool("read_board", { status: "later" })).toContain("core/modules");
+    expect(await leadTool("read_board", { area: "index" })).not.toContain("core/");
   });
 
   it("refuse a dependency cycle", async () => {
     const { lead, call, patchObjective } = await withObjective();
-    await call(lead, "write_objective", { id: "a/y", title: "y", goal: "g", depends_on: ["a/x"] });
+    await call(lead, "write_objective", {
+      objective_id: "a/y",
+      title: "y",
+      goal: "g",
+      depends_on: ["a/x"],
+    });
     await expect(patchObjective({ depends_on: ["a/y"] })).rejects.toThrow(
       "dependency cycle: a/x → a/y → a/x",
     );
@@ -152,13 +174,17 @@ describe("the lead's objective tools", () => {
 
   it("keeps a dropped objective as its title and reason, without accepting a done state", async () => {
     const { leadTool, objectives } = setupLeadProject("clice");
-    await leadTool("write_objective", { id: "build/cmake", title: "CMake", goal: "g" });
-    await leadTool("add_items", { objective_id: "build/cmake", tasks: ["presets"] });
+    await leadTool("write_objective", { objective_id: "build/cmake", title: "CMake", goal: "g" });
+    await leadTool("write_item", {
+      action: "add",
+      objective_id: "build/cmake",
+      tasks: ["presets"],
+    });
     await expect(
-      leadTool("write_objective", { id: "build/cmake", status: "dropped" }),
+      leadTool("write_objective", { objective_id: "build/cmake", status: "dropped" }),
     ).rejects.toThrow("Say why build/cmake is dropped");
     await leadTool("write_objective", {
-      id: "build/cmake",
+      objective_id: "build/cmake",
       status: "dropped",
       reason: "Bazel builds clice",
     });
@@ -169,16 +195,16 @@ describe("the lead's objective tools", () => {
       tasks: [],
     });
     await expect(
-      leadTool("write_objective", { id: "build/cmake", status: "active" }),
+      leadTool("write_objective", { objective_id: "build/cmake", status: "active" }),
     ).rejects.toThrow("give it a goal");
     await expect(
-      leadTool("write_objective", { id: "build/cmake", status: "done" }),
+      leadTool("write_objective", { objective_id: "build/cmake", status: "done" }),
     ).rejects.toThrow("is deleted, not marked done: delete_objective");
   });
 
   it("refuse board text over its limit, and a task over one line", async () => {
     const { readObjective, patchObjective, addItems, updateItem } = await withObjective();
-    await expect(patchObjective({ context: "x".repeat(1001) })).rejects.toThrow(
+    await expect(patchObjective({ progress: "x".repeat(1001) })).rejects.toThrow(
       "The context is 1001 characters, over the 1000 the board takes.",
     );
     await expect(patchObjective({ notes: "x".repeat(501) })).rejects.toThrow(
@@ -212,27 +238,32 @@ describe("the lead's objective tools", () => {
         encoding: "utf-8",
       }).trim();
     const { lead } = create("clice");
-    await call(lead, "write_objective", { id: "a/x", title: "x", goal: "g", context: "lexer" });
+    await call(lead, "write_objective", {
+      objective_id: "a/x",
+      title: "x",
+      goal: "g",
+      progress: "lexer",
+    });
     const at = head();
     const today = new Date().toISOString().slice(0, 10);
-    expect(await call(lead, "read_objective", { id: "a/x" })).toContain(
+    expect(await call(lead, "read_board", { objective_id: "a/x" })).toContain(
       `context (written today (${today}, UTC) at ${at}, 0 commits since):\nlexer`,
     );
     git("commit", "-q", "--allow-empty", "-m", "two");
-    expect(await call(lead, "read_objective", { id: "a/x" })).toContain(
+    expect(await call(lead, "read_board", { objective_id: "a/x" })).toContain(
       `at ${at}, 1 commit since):`,
     );
     // Written on a branch HEAD does not have: its commit, no count.
     git("switch", "-q", "-c", "side");
     git("commit", "-q", "--allow-empty", "-m", "side");
-    await call(lead, "write_objective", { id: "a/x", context: "on a branch" });
+    await call(lead, "write_objective", { objective_id: "a/x", progress: "on a branch" });
     const side = head();
     git("switch", "-q", "main");
-    expect(await call(lead, "read_objective", { id: "a/x" })).toContain(
+    expect(await call(lead, "read_board", { objective_id: "a/x" })).toContain(
       `at ${side}):\non a branch`,
     );
     // Clearing the context clears its date.
-    await call(lead, "write_objective", { id: "a/x", context: "" });
+    await call(lead, "write_objective", { objective_id: "a/x", progress: "" });
     expect(objectives()[0].contextWritten).toBeUndefined();
     expect(objectives()[0].contextCommit).toBeUndefined();
   });
@@ -243,16 +274,16 @@ describe("the lead's objective tools", () => {
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, "old.toml"), 'title = "old"\ngoal = "g"\nstatus = "done"\n');
     expect(objectives()[0]).toMatchObject({ id: "a/old", archived: true });
-    expect(await call(lead, "list_objectives", { archived: true })).toContain("a/old [done");
-    expect(await call(lead, "read_objective", { id: "a/old" })).toContain(
+    expect(await call(lead, "read_board", { archived: true })).toContain("a/old [done");
+    expect(await call(lead, "read_board", { objective_id: "a/old" })).toContain(
       "status: done (archived)",
     );
-    await expect(call(lead, "write_objective", { id: "a/old", context: "x" })).rejects.toThrow(
-      "a/old is in the archive",
-    );
+    await expect(
+      call(lead, "write_objective", { objective_id: "a/old", progress: "x" }),
+    ).rejects.toThrow("a/old is in the archive");
     for (const [tool, args] of [
-      ["add_items", { objective_id: "a/old", tasks: ["x"] }],
-      ["update_item", { objective_id: "a/old", item_id: "t1", remove: true }],
+      ["write_item", { action: "add", objective_id: "a/old", tasks: ["x"] }],
+      ["write_item", { action: "update", objective_id: "a/old", item_id: "t1", remove: true }],
       ["start_session", { title: "w", cwd: "wt", task: "t", objective_id: "a/old" }],
     ] as const) {
       await expect(call(lead, tool, args), tool).rejects.toThrow(/in the archive|No item/);
@@ -261,10 +292,12 @@ describe("the lead's objective tools", () => {
     expect(fs.readFileSync(file, "utf-8")).toBe('title = "old"\ngoal = "g"\nstatus = "done"\n');
     // Deleting what an archived one depends on leaves the archive as it is.
     fs.writeFileSync(file, 'title = "old"\ngoal = "g"\nstatus = "done"\ndepends_on = ["a/x"]\n');
-    await call(lead, "write_objective", { id: "a/x", title: "x", goal: "g" });
-    expect(await call(lead, "delete_objective", { id: "a/x" })).toMatch(/^Deleted a\/x\.\n\n/);
+    await call(lead, "write_objective", { objective_id: "a/x", title: "x", goal: "g" });
+    expect(await call(lead, "delete_objective", { objective_id: "a/x" })).toMatch(
+      /^Deleted a\/x\.\n\n/,
+    );
     expect(fs.readFileSync(file, "utf-8")).toContain('depends_on = ["a/x"]');
-    await call(lead, "delete_objective", { id: "a/old" });
+    await call(lead, "delete_objective", { objective_id: "a/old" });
     expect(objectives()).toEqual([]);
   });
 
@@ -273,27 +306,32 @@ describe("the lead's objective tools", () => {
     const writeObjective = manager
       .toolsFor(lead)
       .tools.find((t) => t.name === "write_objective")!.handler;
-    const write = writeObjective({ id: "a/x", title: "x", goal: "g", context: "c" });
+    const write = writeObjective({ objective_id: "a/x", title: "x", goal: "g", progress: "c" });
     // Enter the project lock and reach the Git lookup before deleting the project.
     await Promise.resolve();
     manager.delete(project.id);
     await expect(write).rejects.toThrow(`No project ${project.id}`);
-    await expect(writeObjective({ id: "core/late", title: "late", goal: "g" })).rejects.toThrow(
-      `No project ${project.id}`,
-    );
+    await expect(
+      writeObjective({ objective_id: "core/late", title: "late", goal: "g" }),
+    ).rejects.toThrow(`No project ${project.id}`);
     expect(fs.existsSync(projectDir)).toBe(false);
   });
 
   it("delete an objective and take it out of what depended on it", async () => {
     const { lead, call, objectives, frames } = await withObjective();
-    await call(lead, "write_objective", { id: "a/y", title: "y", goal: "g", depends_on: ["a/x"] });
-    await call(lead, "write_issue_group", { module: "m", title: "M", objectives: ["a/x"] });
+    await call(lead, "write_objective", {
+      objective_id: "a/y",
+      title: "y",
+      goal: "g",
+      depends_on: ["a/x"],
+    });
+    await call(lead, "write_issue_group", { module: "m", title: "M", objective_ids: ["a/x"] });
     await call(lead, "write_issues", {
-      issues: [{ id: "i#1", module: "m", text: "t", objectives: ["a/x", "a/y"] }],
+      issues: [{ id: "i#1", module: "m", text: "t", objective_ids: ["a/x", "a/y"] }],
     });
     // What it said comes back, so the history keeps it.
     const before = frames.length;
-    expect(await call(lead, "delete_objective", { id: "a/x" })).toMatch(
+    expect(await call(lead, "delete_objective", { objective_id: "a/x" })).toMatch(
       /^Deleted a\/x\. Taken out of the depends_on of a\/y\. Taken out of 2 issue links\.\n\na\/x — x\n/,
     );
     expect(objectives().map((o) => [o.id, o.dependsOn])).toEqual([["a/y", []]]);

@@ -31,6 +31,23 @@ const bus = "subagents:rpc:v1";
 const resetLabel = ({ resetsAt }: QuotaWindow) =>
   resetsAt ? ` (resets ${new Date(resetsAt).toISOString()})` : "";
 
+function supportsToolActivation(model: ExtensionContext["model"]) {
+  const compat = object(model?.compat);
+  if (compat.supportsMidConvoSystemMessages !== true) return false;
+  switch (model?.api) {
+    case "anthropic-messages":
+      return compat.supportsMidConvoToolChanges === true;
+    case "openai-completions":
+      return compat.supportsMidConvoToolAdditions === true;
+    case "openai-responses":
+    case "openai-codex-responses":
+    case "azure-openai-responses":
+      return compat.supportsAdditionalTools === true || compat.supportsToolSearch === true;
+    default:
+      return false;
+  }
+}
+
 function registryFingerprint(agentDir: string | undefined) {
   if (!agentDir) return;
   try {
@@ -114,19 +131,76 @@ export default function piExtension(pi: ExtensionAPI) {
 
   let toolset: Wire.PanelToolsetFrame | undefined;
   let connected = false;
-  const owned = new Map<string, string>();
+  const owned = new Map<string, { signature: string; definition: Tool }>();
   const names = () => toolset?.tools.map((t) => t.name).filter((name) => owned.has(name)) ?? [];
-  const select = (active: string[], enabled = true) => [
-    ...active.filter((name) => !owned.has(name)),
-    ...(enabled ? names() : []),
-  ];
+  // A role or model can select a tool eagerly. Only search activations survive a demotion.
+  const eagerOnly = new Set<string>();
+  const canSearch = (model: ExtensionContext["model"]) =>
+    supportsToolActivation(model) &&
+    pi.getAllTools().some((t) => t.name === "tool_search" && t.reachesTools);
+  let searchEnabled = false;
+  function select(active: string[], search: boolean) {
+    const selected = new Set(active.filter((name) => !owned.has(name)));
+    if (!connected) return [...selected];
+    for (const tool of toolset?.tools ?? []) {
+      if (!owned.has(tool.name)) continue;
+      if (tool.tier === "deferred") {
+        const activated = active.includes(tool.name) && !eagerOnly.has(tool.name);
+        if (search) {
+          selected.add("tool_search");
+          eagerOnly.delete(tool.name);
+          if (!activated) continue;
+        } else if (!activated) eagerOnly.add(tool.name);
+      }
+      selected.add(tool.name);
+    }
+    return [...selected];
+  }
 
-  function apply(next: Wire.PanelToolsetFrame) {
-    if (next.version <= (toolset?.version ?? -1) || signal.aborted) return;
+  // Withdraw only the search activation that YAAT supplied. Pi and other extensions
+  // may already have selected the same loader for their own tools.
+  let addedSearch = false;
+  function syncSelection(active: string[], search: boolean) {
+    const base = addedSearch ? active.filter((name) => name !== "tool_search") : active;
+    const next = select(base, search);
+    addedSearch = !base.includes("tool_search") && next.includes("tool_search");
+    pi.setActiveTools(next);
+    return next;
+  }
+
+  function hide(name: string) {
+    const entry = owned.get(name);
+    if (!entry || entry.definition.exposure === "hidden") return;
+    entry.definition = { ...entry.definition, exposure: "hidden" };
+    pi.registerTool(entry.definition);
+  }
+
+  function apply(next: Wire.PanelToolsetFrame, restore: string[]) {
+    if (signal.aborted || (toolset && next.version <= toolset.version && connected)) return;
+    if (toolset && next.version <= toolset.version) next = toolset;
+    const previousActive = new Set([...pi.getActiveTools(), ...restore]);
     const existing = new Set(pi.getAllTools().map(({ name }) => name));
-    for (const { name, description, schema } of next.tools) {
-      const signature = JSON.stringify({ description, schema });
-      if (owned.get(name) === signature || (!owned.has(name) && existing.has(name))) continue;
+    for (const name of owned.keys()) {
+      if (!next.tools.some((tool) => tool.name === name)) {
+        hide(name);
+        eagerOnly.delete(name);
+      }
+    }
+    for (const { name, description, schema, tier, access } of next.tools) {
+      const signature = JSON.stringify({ description, schema, tier, access });
+      const entry = owned.get(name);
+      if (
+        (entry?.signature === signature && entry.definition.exposure !== "hidden") ||
+        (!entry && existing.has(name))
+      )
+        continue;
+      const previousTier = toolset?.tools.find((tool) => tool.name === name)?.tier;
+      if (
+        tier === "core" &&
+        previousTier !== "core" &&
+        !(previousTier === "deferred" && previousActive.has(name))
+      )
+        eagerOnly.add(name);
       const execute: Tool["execute"] = async (callId, params: unknown, cancel = signal) => {
         const op = { kind: "call" as const, name, params, callId };
         if (!connected || !peer) throw new Error("Panel connection unavailable");
@@ -138,8 +212,18 @@ export default function piExtension(pi: ExtensionAPI) {
         return { content: [{ type: "text", text }], details: {} };
       };
       const parameters = schema as Tool["parameters"];
-      pi.registerTool({ name, label: name, description, parameters, execute });
-      owned.set(name, signature);
+      const definition: Tool = {
+        name,
+        label: name,
+        description,
+        parameters,
+        execute,
+        annotations: { readOnlyHint: access === "read" },
+        exposure:
+          name === "ask_questions" ? "model-only" : tier === "deferred" ? "deferred" : "direct",
+      };
+      pi.registerTool(definition);
+      owned.set(name, { signature, definition });
     }
     toolset = next;
   }
@@ -204,6 +288,7 @@ export default function piExtension(pi: ExtensionAPI) {
       requiredExtensionsRegistered: !!required,
     };
 
+    let restore: string[] = [];
     while (!signal.aborted) {
       try {
         const socket = (peer = PanelSocket.connect(port, key!, token!));
@@ -211,9 +296,11 @@ export default function piExtension(pi: ExtensionAPI) {
           if (frame.kind === "auth_error") return life.abort();
           if (!connected && frame.kind !== "toolset") return socket.close();
           if (frame.kind === "toolset") {
-            apply(frame);
-            pi.setActiveTools(select(pi.getActiveTools()));
+            apply(frame, restore);
             connected = true;
+            searchEnabled = canSearch(ctx.model);
+            syncSelection([...pi.getActiveTools(), ...restore], searchEnabled);
+            restore = [];
             report.ownerToolNames = names();
             socket.send({ kind: "ready", report });
           } else if (frame.kind === "call_reply") socket.resolve(frame);
@@ -226,8 +313,11 @@ export default function piExtension(pi: ExtensionAPI) {
       }
       peer?.close();
       peer = undefined;
+      if (connected)
+        restore = pi.getActiveTools().filter((name) => owned.has(name) && !eagerOnly.has(name));
       connected = false;
-      pi.setActiveTools(select(pi.getActiveTools(), false));
+      for (const name of owned.keys()) hide(name);
+      syncSelection(pi.getActiveTools(), false);
       await delay(250, undefined, { signal }).catch(() => undefined);
     }
   }
@@ -295,7 +385,19 @@ export default function piExtension(pi: ExtensionAPI) {
     }
 
     const options = event.systemPromptOptions;
-    options.selectedTools = select(options.selectedTools, connected);
+    const search = canSearch(ctx.model);
+    if (connected && search !== searchEnabled) {
+      // Pi starts each turn from its base loadout. Persist a model switch there as well.
+      searchEnabled = search;
+      const active = syncSelection(pi.getActiveTools(), search);
+      options.selectedTools = [
+        ...options.selectedTools.filter(
+          (name) => !owned.has(name) && (name !== "tool_search" || active.includes(name)),
+        ),
+        ...active.filter((name) => owned.has(name)),
+      ];
+    }
+    options.selectedTools = select(options.selectedTools, search);
     options.sections.agent_team_panel = connected ? (toolset?.instructions ?? "") : "";
     const instructions = provider.providerInstructions(ctx.model?.provider);
     if (instructions) options.sections.provider_panel = instructions;

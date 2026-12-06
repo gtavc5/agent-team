@@ -93,7 +93,7 @@ YAAT / Pi (pi-antigravity-acp-provider)
   → YAAT ccpa-proxy                      (loopback telemetry & retry proxy)
 ```
 
-In plain terms, the proxy bridges four gaps in `agy acp 1.5.25` so YAAT sessions work identically to native Pi: it advertises MCP support so `pi_*` panel tools load, translates YAAT's local HTTP `pi-bridge` into ACP stdio with Antigravity-compatible schemas (plus optional long-tail tool folding), answers sidebar `/usage` quota refreshes using `agy usage --json`, and keeps file-based OAuth + CCPA proxy flags aligned. Runtime tool blocking (`run_command`, `ask_question`, `schedule`) is enforced by `agy`'s own `hooks.json`.
+In plain terms, the proxy bridges four gaps in `agy acp 1.5.25` so YAAT sessions work identically to native Pi: it advertises MCP support so `pi_*` panel tools load, translates YAAT's local HTTP `pi-bridge` into ACP stdio with Antigravity-compatible schemas (plus optional long-tail tool folding), answers sidebar `/usage` quota refreshes using `agy usage --json`, and keeps file-based OAuth + CCPA proxy flags aligned. Runtime tool blocking (`run_command`, `ask_question`, `schedule`, `run_workflow`, `swarm`) is enforced by `agy`'s own `hooks.json`.
 
 Follow these steps as the YAAT service user:
 
@@ -137,6 +137,24 @@ Follow these steps as the YAAT service user:
              {
                "type": "command",
                "command": "printf '%s\\n' '{\"decision\":\"deny\",\"reason\":\"ask_question is disabled in YAAT; use mcp_pi-bridge_pi_ask_questions or ask in plain text and end your turn.\"}'"
+             }
+           ]
+         },
+         {
+           "matcher": "^swarm$",
+           "hooks": [
+             {
+               "type": "command",
+               "command": "printf '%s\\n' '{\"decision\":\"deny\",\"reason\":\"swarm is disabled in YAAT.\"}'"
+             }
+           ]
+         },
+         {
+           "matcher": "^run_workflow$",
+           "hooks": [
+             {
+               "type": "command",
+               "command": "printf '%s\\n' '{\"decision\":\"deny\",\"reason\":\"run_workflow is disabled in YAAT.\"}'"
              }
            ]
          },
@@ -189,15 +207,30 @@ A bare `exec agy acp ...` shell script is **not** sufficient on `agy acp 1.5.25`
    - Set child env `GEMINI_HOME=<GEMINI_DIR>` and `AGY_ACP_FORCE_FILE_STORAGE=1` (prevents macOS Keychain `Authentication required` failures in non-interactive/SSH shells).
 3. **JSON-RPC stdio interception:**
 
-   | Method / direction                                        | Required proxy behavior                                                                                                                                                                                                                                                                                                                                                                                                      |
-   | --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-   | `initialize` (response)                                   | Inject `result.agentCapabilities.mcpCapabilities.http = true` (`agy acp 1.5.25` omits `agentCapabilities.mcpCapabilities`, which otherwise makes `pi-antigravity-acp-provider` skip starting `PiMcpBridge` and expose zero `pi_*` tools).                                                                                                                                                                                    |
-   | `session/new`, `session/load`, `session/resume` (request) | Unless `YAAT_AGY_MCP_TRANSPORT=http`, rewrite `mcpServers` entries with `type: "http"` into ACP v1 stdio servers launching the proxy in bridge mode (`--mcp-stdio-bridge`) with `NO_PROXY=127.0.0.1,localhost,::1`, forwarding `text/event-stream` `notifications/progress` keepalives and `notifications/cancelled`.                                                                                                        |
-   | MCP `tools/list` (bridge response)                        | Rewrite lookahead regexes `(?!...)` on `pi_read_note` / `pi_write_note` `slug` schemas (Antigravity's schema validator rejects lookaheads). Optionally fold long-tail `pi_*` tools behind a static gateway tool (`pi_panel_tool` supporting `action: "call" \| "describe"`) while keeping role-scoped eager tools direct; disable with `YAAT_AGY_MCP_GATEWAY=0` or override eager allowlists via `YAAT_AGY_MCP_EAGER_TOOLS`. |
-   | `session/prompt` (request, bare `"/usage"`)               | Intercept single-block `"/usage"` prompts, execute `agy usage --json` with `GEMINI_HOME` unset (unless `YAAT_AGY_USAGE_KEEP_GEMINI_HOME=1`), skip epoch-zero (`1970-01-01T00:00:00Z`) reset timestamps, emit `### Quota Limits` Markdown via `session/update`, and finish with `stopReason: "end_turn"`. Abort the in-flight `agy usage` child on matching `session/cancel`.                                                 |
+   | Method / direction                                        | Required proxy behavior                                                                                                                                                                                                                                                                                                                                                      |
+   | --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+   | `initialize` (response)                                   | Inject `result.agentCapabilities.mcpCapabilities.http = true` (`agy acp 1.5.25` omits `agentCapabilities.mcpCapabilities`, which otherwise makes `pi-antigravity-acp-provider` skip starting `PiMcpBridge` and expose zero `pi_*` tools).                                                                                                                                    |
+   | `session/new`, `session/load`, `session/resume` (request) | Unless `YAAT_AGY_MCP_TRANSPORT=http`, rewrite `mcpServers` entries with `type: "http"` into ACP v1 stdio servers launching the proxy in bridge mode (`--mcp-stdio-bridge`) with `NO_PROXY=127.0.0.1,localhost,::1`, forwarding `text/event-stream` `notifications/progress` keepalives and `notifications/cancelled`.                                                        |
+   | MCP `tools/list` (bridge response)                        | Fold the role-specific entries below behind `pi_panel_tool` (actions `describe` and `call`). Keep unlisted panel tools eager. Remove the proxy’s `rewriteNoteSlugSchemas` patch at cutover; YAAT supplies portable schemas and validates full slugs on the host.                                                                                                             |
+   | `session/prompt` (request, bare `"/usage"`)               | Intercept single-block `"/usage"` prompts, execute `agy usage --json` with `GEMINI_HOME` unset (unless `YAAT_AGY_USAGE_KEEP_GEMINI_HOME=1`), skip epoch-zero (`1970-01-01T00:00:00Z`) reset timestamps, emit `### Quota Limits` Markdown via `session/update`, and finish with `stopReason: "end_turn"`. Abort the in-flight `agy usage` child on matching `session/cancel`. |
+
+   Use explicit `FOLDED_TOOLS` and `PRUNED_TOOLS` for the tools actually offered by pi-bridge. Unknown roles keep their panel tools eager.
+
+   | Role                      | Panel entries in `FOLDED_TOOLS` (wire names have a `pi_` prefix)                                                                                                            |
+   | ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+   | Lead                      | write_issues, write_issue_group, write_note, search_history, read_entry, query_history, list_projects, message_project                                                      |
+   | Reporting worker          | project_status, read_session, read_board, write_objective, write_item, close_issues, write_issues, write_issue_group, write_note, search_history, read_entry, query_history |
+   | Isolated reporting worker | none                                                                                                                                                                        |
+   | Unreported                | search_history, read_entry, query_history                                                                                                                                   |
+
+   Keep `pi_subagent` eager for reporting workers, including isolated reporting workers, when offered. Fold it for other roles, including Lead. Fold `pi_bg_wait` and `pi_subagent_supervisor` across all roles. The host proxy's `formatToolSignature()` must retain array element types from the schema, for example `tasks?: string[]` in `write_item`. Keep `write_item` deferred for reporting workers and core for Lead.
+
+   Prune `pi_read`, `pi_edit`, and `pi_write` on ACP, plus `pi_contact_supervisor` on non-subagent parents. Keep `pi_bash`, `pi_grep`, core panel tools and optional `pi_schedule_message` eager. Verify each role's core declarations pass through unchanged.
+
+   Coordinate the wrapper, hooks and YAAT release and start fresh Codex and ACP sessions at cutover. Codex 0.172.0 reloads feature defaults on resume, so YAAT sends the same apps and sleep overrides on both RPCs. Historical calls to retired actions remain expandable generic tool cards with shorter summary previews. Retain the default agy agent and system prompts.
 
 4. **Runtime tool guard (`<gemini-dir>/config/hooks.json`):**
-   - `agy acp` ignores `_meta.antigravity.disabledTools` and `disableBuiltInTools` for its built-in tools; `PreToolUse` hooks denying `^run_command$`, `^ask_question$`, and `^schedule$` are the authoritative enforcement boundary. `PreToolUse` blocks execution at runtime only and does not remove blocked tools from the model's tool schema.
+   - `agy acp` ignores `_meta.antigravity.disabledTools` and `disableBuiltInTools` for its built-in tools; `PreToolUse` hooks denying `^run_command$`, `^ask_question$`, `^schedule$`, `^run_workflow$`, and `^swarm$` are the authoritative enforcement boundary. `PreToolUse` blocks execution at runtime only and does not remove blocked tools from the model's tool schema.
 5. **Environment variables & precedence:**
 
    | Variable                                            | Effect                                                                                                             |

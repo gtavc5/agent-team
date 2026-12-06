@@ -1,10 +1,9 @@
 // Panel calls with an effect elsewhere render as transcript actions.
 export const PANEL_ACTIONS: ReadonlySet<string> = new Set([
   "start_session",
-  "message_session",
+  "manage_session",
   "message_project",
   "stop_session",
-  "archive_session",
   "report_progress",
   "finish_task",
 ]);

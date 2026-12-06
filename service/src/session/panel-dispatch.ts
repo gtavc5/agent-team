@@ -73,7 +73,9 @@ export function panelToolset(version: number, tools: PanelToolset | null) {
     kind: "toolset" as const,
     version,
     instructions: tools?.instructions ?? "",
-    tools: (tools?.tools ?? []).map(({ name, description, shape }) => ({
+    tools: (tools?.tools ?? []).map(({ name, description, shape, tier, access }) => ({
+      tier,
+      access,
       name,
       description,
       schema: parameters(shape),

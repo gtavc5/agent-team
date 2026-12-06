@@ -59,9 +59,9 @@ function workerCommands(
   return {
     message: messageWorker(call, lead, worker),
     stop: () => call(lead, "stop_session", { session_id: worker.id }),
-    archive: () => call(lead, "archive_session", { session_id: worker.id }),
+    archive: () => call(lead, "manage_session", { action: "archive", session_id: worker.id }),
     finish: (summary: string, context?: string) =>
-      call(worker, "finish_task", { summary, ...(context !== undefined && { context }) }),
+      call(worker, "finish_task", { summary, ...(context !== undefined && { progress: context }) }),
   };
 }
 
@@ -134,9 +134,8 @@ describe("project role toolsets", () => {
     expect(tools).toContain("read_session");
     for (const forbidden of [
       "start_session",
-      "message_session",
+      "manage_session",
       "stop_session",
-      "archive_session",
       "delete_objective",
     ]) {
       expect(tools).not.toContain(forbidden);
@@ -169,8 +168,10 @@ describe("ProjectManager", () => {
     );
     expect(createWorkspace).not.toHaveBeenCalled();
     const tool = session(lead).panelTools!.tools.find((t) => t.name === "start_session")!;
-    expect(tool.description).toContain('Presets: "Offline" (mock/offline).');
-    expect(tool.description).not.toContain('"Scout"');
+    const status = await call(lead, "project_status");
+    expect(tool.description).not.toContain("Presets:");
+    expect(status).toContain('Presets: "Offline" (mock/offline).');
+    expect(status).not.toContain('"Scout"');
   });
 
   it("shares the configured default for Lead and workers, but honors worker preset and request overrides", async () => {
@@ -329,12 +330,16 @@ describe("ProjectManager", () => {
   it("starts an isolated worker that sees its own tasks and nothing else of the board", async () => {
     const { lead, project, call, session, workers, objectives } = setupLeadProject("clice");
     await withTask(call, lead);
-    await call(lead, "add_items", {
+    await call(lead, "write_item", {
+      action: "add",
       objective_id: "core/modules",
       tasks: ["document"],
       decisions: ["which std?"],
     });
-    await call(lead, "write_objective", { id: "core/modules", context: "lexer half done" });
+    await call(lead, "write_objective", {
+      objective_id: "core/modules",
+      progress: "lexer half done",
+    });
     const worker = await startTaskWorker({ call, workers }, lead, {
       title: "modules",
       task: "Implement it.",
@@ -359,7 +364,7 @@ describe("ProjectManager", () => {
     await expect(call(worker, "current_task", { objective_id: "core/modules" })).rejects.toThrow(
       "reads only its own task",
     );
-    await call(worker, "finish_task", { summary: "done", context: "rewritten" });
+    await call(worker, "finish_task", { summary: "done", progress: "rewritten" });
     expect(objectives()[0]).toMatchObject({
       context: "lexer half done",
       tasks: [{ id: "t1", state: "review" }, { state: "todo" }],
@@ -413,21 +418,35 @@ describe("ProjectManager", () => {
     await withTask(call, lead);
     await call(lead, "start_session", { title: "w", cwd: "wt", task: "t" });
     const w = workers()[0];
-    await call(w, "update_item", { objective_id: "core/modules", item_id: "t1", state: "doing" });
+    await call(w, "write_item", {
+      action: "update",
+      objective_id: "core/modules",
+      item_id: "t1",
+      task_state: "doing",
+    });
     expect(objectives()[0].tasks[0]).toMatchObject({ state: "doing", session: w.id });
-    await call(w, "write_objective", { id: "core/modules", context: "half the lexer" });
+    await call(w, "write_objective", { objective_id: "core/modules", progress: "half the lexer" });
     expect(objectives()[0].context).toBe("half the lexer");
     // Not added to an objective it only wrote to.
     expect(objectives()[0].sessions).toEqual([]);
-    await call(w, "write_objective", { id: "core/docs", title: "Docs", goal: "Write them" });
+    await call(w, "write_objective", {
+      objective_id: "core/docs",
+      title: "Docs",
+      goal: "Write them",
+    });
     expect(objectives().find((o) => o.id === "core/docs")!.sessions).toEqual([w.id]);
     expect(await call(w, "current_task")).toContain("core/docs");
     // The lead's own taking up names nobody.
-    await call(lead, "add_items", { objective_id: "core/modules", tasks: ["bench"] });
-    await call(lead, "update_item", {
+    await call(lead, "write_item", {
+      action: "add",
+      objective_id: "core/modules",
+      tasks: ["bench"],
+    });
+    await call(lead, "write_item", {
+      action: "update",
       objective_id: "core/modules",
       item_id: "t2",
-      state: "doing",
+      task_state: "doing",
     });
     const modules = objectives().find((o) => o.id === "core/modules")!;
     expect(modules.tasks[1]).toMatchObject({ text: "bench", state: "doing" });
@@ -436,12 +455,14 @@ describe("ProjectManager", () => {
 
   it("archives only an idle worker", async () => {
     const { worker, lead, call, session } = await setupWorkerProject(workerTask);
-    await expect(call(lead, "archive_session", { session_id: worker.id })).rejects.toThrow(
-      "still working",
-    );
+    await expect(
+      call(lead, "manage_session", { action: "archive", session_id: worker.id }),
+    ).rejects.toThrow("still working");
     // The turn ends.
     endSessionTurn(session(worker));
-    expect(await call(lead, "archive_session", { session_id: worker.id })).toBe('Archived "w".');
+    expect(await call(lead, "manage_session", { action: "archive", session_id: worker.id })).toBe(
+      'Archived "w".',
+    );
     expect(worker.isArchived).toBe(true);
   });
 
@@ -469,7 +490,7 @@ describe("ProjectManager", () => {
       await held.promise;
       return stamp(...a);
     };
-    const report = tool("finish_task").handler({ summary: "done", context: "Done." });
+    const report = tool("finish_task").handler({ summary: "done", progress: "Done." });
     manager.setReporting(worker.id, false);
     held.resolve();
     await expect(report).rejects.toThrow("does not report to the lead");
@@ -491,11 +512,13 @@ describe("ProjectManager", () => {
     await tick();
     expect(contents()).not.toContain("steered");
     expect(s.sent.filter((p) => p.startsWith("[From the project lead]"))).toHaveLength(1);
-    await expect(write.handler({ id: "core/modules", title: "Renamed" })).rejects.toThrow(
+    await expect(write.handler({ objective_id: "core/modules", title: "Renamed" })).rejects.toThrow(
       "does not report to the lead",
     );
-    expect(await call(worker, "read_objective", { id: "core/modules" })).toContain("Modules");
-    expect(await call(worker, "read_objective", { id: "core/modules" })).not.toContain("Renamed");
+    expect(await call(worker, "read_board", { objective_id: "core/modules" })).toContain("Modules");
+    expect(await call(worker, "read_board", { objective_id: "core/modules" })).not.toContain(
+      "Renamed",
+    );
   });
 });
 
@@ -536,7 +559,7 @@ describe("project messages that must not be lost or looped", () => {
   });
 });
 
-describe("message_session and read_session", () => {
+describe("manage_session and read_session", () => {
   async function workerOnFirstTask() {
     const fixture = await setupWorkerProject(firstTask);
     const { call, lead, worker } = fixture;
@@ -589,7 +612,7 @@ describe("message_session and read_session", () => {
     const [other] = workers();
     for (const id of [a.lead.id, other.id]) {
       await expect(
-        call(a.lead, "message_session", { session_id: id, message: "x" }),
+        call(a.lead, "manage_session", { action: "message", session_id: id, message: "x" }),
       ).rejects.toThrow(`No session ${id} in this project`);
     }
   });

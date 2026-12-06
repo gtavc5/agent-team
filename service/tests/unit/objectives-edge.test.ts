@@ -4,11 +4,13 @@ import * as fs from "fs";
 import fsModule from "fs";
 import * as path from "path";
 import { syncBuiltinESMExports } from "module";
+import { dispatchPanelTool } from "../../src/session/panel-dispatch";
+import { ObjectiveStore } from "../../src/project/objectives";
 import { setupLeadProject } from "./helpers/project-scenarios";
 
 async function withObjective() {
   const harness = setupLeadProject("p");
-  await harness.leadTool("write_objective", { id: "a/x", title: "x", goal: "g" });
+  await harness.leadTool("write_objective", { objective_id: "a/x", title: "x", goal: "g" });
   const dir = path.join(harness.projectDir, "objectives", "a");
   return { ...harness, dir, file: path.join(dir, "x.toml") };
 }
@@ -16,15 +18,77 @@ async function withObjective() {
 describe("serializer round-trip", () => {
   it('through the tool: notes ending in """ leave the objective readable', async () => {
     const { leadTool } = await withObjective();
-    await leadTool("write_objective", { id: "a/x", notes: 'Example:\n"""' });
-    await expect(leadTool("read_objective", { id: "a/x" })).resolves.toContain('Example:\n"""');
+    await leadTool("write_objective", { objective_id: "a/x", notes: 'Example:\n"""' });
+    await expect(leadTool("read_board", { objective_id: "a/x" })).resolves.toContain(
+      'Example:\n"""',
+    );
   });
 });
 
 describe("hand edits", () => {
+  it("accepts unchanged oversized hand-edited fields through panel dispatch and rejects new oversized values", async () => {
+    const { lead, leadTool, session, workers, projectDir } = await withObjective();
+    await leadTool("write_item", {
+      objective_id: "a/x",
+      action: "add",
+      tasks: ["work"],
+      decisions: ["question"],
+    });
+    await leadTool("start_session", {
+      title: "w",
+      cwd: "wt",
+      task: "work",
+      objective_id: "a/x",
+      task_id: "t1",
+    });
+    const store = new ObjectiveStore(path.join(projectDir, "objectives"));
+    const previous = store.get("a/x")!;
+    const progress = "p".repeat(1001),
+      notes = "n".repeat(501),
+      outcome = "o".repeat(301);
+    store.write({
+      ...previous,
+      context: progress,
+      notes,
+      decisions: previous.decisions.map((d) => ({ ...d, outcome })),
+    });
+    const call = (name: string, params: object, w = lead) =>
+      dispatchPanelTool(
+        session(w).panelTools,
+        { kind: "call", name, params, callId: "one" },
+        new AbortController().signal,
+      );
+    expect(
+      (await call("write_objective", { objective_id: "a/x", title: "renamed", progress, notes }))
+        ?.isError,
+    ).toBe(false);
+    expect(
+      (
+        await call("write_item", {
+          action: "update",
+          objective_id: "a/x",
+          item_id: "d1",
+          text: "clarified",
+          outcome,
+        })
+      )?.isError,
+    ).toBe(false);
+    expect(
+      (await call("write_objective", { objective_id: "a/x", notes: notes + "x" }))?.isError,
+    ).toBe(true);
+    expect((await call("finish_task", { summary: "done", progress }, workers()[0]))?.isError).toBe(
+      false,
+    );
+    expect(store.get("a/x")).toMatchObject({
+      context: progress,
+      notes,
+      title: "renamed",
+      decisions: [{ question: "clarified", outcome }],
+    });
+  });
   it("tasks added by hand without an id get ids that do not collide", async () => {
     const { leadTool, file, objectives } = await withObjective();
-    await leadTool("add_items", { objective_id: "a/x", tasks: ["one", "two"] });
+    await leadTool("write_item", { action: "add", objective_id: "a/x", tasks: ["one", "two"] });
     // The user deletes t1 and appends a task without an id.
 
     const text = fs.readFileSync(file, "utf-8");
@@ -62,9 +126,9 @@ describe("hand edits", () => {
     const { leadTool, file } = await withObjective();
 
     fs.appendFileSync(file, 'depends = ["a/y"]\n');
-    await expect(leadTool("write_objective", { id: "a/x", priority: "high" })).rejects.toThrow(
-      "unknown key depends",
-    );
+    await expect(
+      leadTool("write_objective", { objective_id: "a/x", priority: "high" }),
+    ).rejects.toThrow("unknown key depends");
     expect(fs.readFileSync(file, "utf-8")).toContain("depends = ");
   });
 });
@@ -75,7 +139,7 @@ describe("hand edits", () => {
 describe("the list cache", () => {
   it("finish_task does not revert an update the lead made just before", async () => {
     const { call, leadTool, workers, objectives } = await withObjective();
-    await leadTool("add_items", { objective_id: "a/x", tasks: ["one", "two"] });
+    await leadTool("write_item", { action: "add", objective_id: "a/x", tasks: ["one", "two"] });
     const cjs = fsModule;
     const rename = cjs.renameSync;
     const tick0 = new Date("2026-01-01T00:00:00Z");
@@ -92,7 +156,12 @@ describe("the list cache", () => {
         objective_id: "a/x",
         task_id: "t1",
       });
-      await leadTool("update_item", { objective_id: "a/x", item_id: "t2", state: "done" });
+      await leadTool("write_item", {
+        action: "update",
+        objective_id: "a/x",
+        item_id: "t2",
+        task_state: "done",
+      });
       await call(workers()[0], "finish_task", { summary: "done" });
     } finally {
       cjs.renameSync = rename;

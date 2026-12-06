@@ -4,8 +4,7 @@ import * as path from "path";
 import { ensurePrivateDir } from "../storage/layout";
 import { writeAtomicText } from "../storage/atomic-write";
 
-export const NOTE_SLUG_PATTERN =
-  /^(?!.*\.\.)(?!.*\.[mM][dD]$)[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}(?![\s\S])/;
+const NOTE_SLUG_PATTERN = /^(?!.*\.\.)(?!.*\.[mM][dD]$)[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}(?![\s\S])/;
 
 export interface NoteSummary {
   slug: string;
@@ -163,7 +162,9 @@ export function readNote(notesDir: string, slugInput: string): Note {
   const realDir = resolveNotesDir(notesDir, false);
   const existing = realDir ? existingContent(realDir, slug) : null;
   if (!existing)
-    throw new Error(`Note "${slug}" does not exist; call list_notes to see available notes`);
+    throw new Error(
+      `Note "${slug}" does not exist; call read_note without a slug to see available notes`,
+    );
   return Object.assign(
     { slug, content: existing.content },
     summary(slug, existing.content, existing.stat),

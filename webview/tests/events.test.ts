@@ -82,13 +82,13 @@ describe("timelineBlocks", () => {
       read,
       tool("mcp__panel__start_session"),
       impostor,
-      tool("mcp__panel__message_session"),
+      tool("mcp__panel__manage_session"),
     ];
     expect(timelineBlocks(events)).toMatchObject([
       { kind: "steps", events: [read] },
       { kind: "action", action: "start_session" },
       { kind: "steps", events: [impostor] },
-      { kind: "action", action: "message_session" },
+      { kind: "action", action: "manage_session" },
     ]);
     expect(splitEvents(events).regular).toEqual([read, impostor]);
   });

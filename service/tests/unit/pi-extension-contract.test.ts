@@ -4,7 +4,12 @@ import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createServer, type AddressInfo } from "node:net";
 import { PanelSocket, type ToHost } from "../../src/session/panel-socket";
-import { convertToLlm, SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+  convertToLlm,
+  createToolSearchExtension,
+  SessionManager,
+  type ExtensionAPI,
+} from "@earendil-works/pi-coding-agent";
 import { piFrames } from "../snap/pi-wire";
 import type { AssistantMessage, UserMessage } from "@earendil-works/pi-ai";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
@@ -39,7 +44,12 @@ import type { Project } from "../../src/project/store";
 afterEach(() => {
   vi.unstubAllEnvs();
 });
-async function fixture(child?: "env" | "header", agentDir?: string) {
+async function fixture(
+  child?: "env" | "header",
+  agentDir?: string,
+  model?: object,
+  restored: string[] = [],
+) {
   const frames: ToHost[] = [];
   let peer!: PanelSocket;
   const server = createServer((socket) => {
@@ -58,8 +68,8 @@ async function fixture(child?: "env" | "header", agentDir?: string) {
     vi.stubEnv(key, value);
   const hooks = new Map<string, (e: object, ctx: object) => unknown>();
   const registered = new Map<string, { name: string; parameters: object }>();
-  let active = ["read"];
-  piExtension({
+  let active = ["read", ...restored];
+  const pi = {
     registerCommand: () => {},
     events: { on: () => () => {} },
     on: (name: string, f: (e: object, ctx: object) => unknown) => hooks.set(name, f),
@@ -69,7 +79,9 @@ async function fixture(child?: "env" | "header", agentDir?: string) {
       active = names;
     },
     registerTool: (t: { name: string; parameters: object }) => registered.set(t.name, t),
-  } as unknown as ExtensionAPI);
+  } as unknown as ExtensionAPI;
+  await createToolSearchExtension()(pi);
+  piExtension(pi);
   const sessionManager = {
     getSessionId: () => "session",
     getHeader: () => ({ parentSession: child === "header" ? "owner" : undefined }),
@@ -80,7 +92,7 @@ async function fixture(child?: "env" | "header", agentDir?: string) {
     getProviderAuthStatus: () => ({}),
     refresh,
   };
-  const ctx = { sessionManager, modelRegistry };
+  const ctx = { sessionManager, modelRegistry, model };
   const run = (name: string, e = {}, context: object = ctx) => hooks.get(name)!(e, context);
   hooks.get("session_start")?.({}, ctx);
   onTestFinished(async () => {
@@ -94,6 +106,8 @@ async function fixture(child?: "env" | "header", agentDir?: string) {
     );
   return {
     run,
+    pi,
+    ctx,
     refresh,
     registered,
     frames,
@@ -126,6 +140,8 @@ const tools = (label: string): PanelToolset => ({
   instructions: "panel",
   tools: [
     {
+      tier: "core" as const,
+      access: "write" as const,
       name: "finish_task",
       description: "Finish",
       shape: { summary: z.string().describe(label) },
@@ -153,6 +169,184 @@ it("updates same-name schemas, ignores older versions, and reactivates current t
   await vi.waitFor(() => expect(h.active()).toEqual(["read"]));
   await new Promise((done) => setTimeout(done, 350));
   expect(attempts()).toBe(2);
+});
+const responses = {
+  api: "openai-responses",
+  compat: { supportsMidConvoSystemMessages: true, supportsAdditionalTools: true },
+};
+it(
+  "loads deferred tools through Pi search, retains them across turns and hides revoked grants",
+  { tags: ["fast"] },
+  async () => {
+    const h = await fixture(undefined, undefined, responses);
+    const set = workerToolset({} as PanelApi, "w", { id: "p", name: "P" } as Project, "/tmp/notes");
+    const frame = panelToolset(1, set);
+    expect(frame.tools.find((t) => t.name === "query_history")?.tier).toBe("deferred");
+    h.send(frame);
+    await vi.waitFor(() => expect(h.active()).toContain("tool_search"));
+    expect(h.active()).not.toContain("query_history");
+    expect(h.registered.get("query_history")).toMatchObject({
+      exposure: "deferred",
+      annotations: { readOnlyHint: true },
+    });
+    expect(h.registered.get("ask_questions")).toMatchObject({ exposure: "model-only" });
+    expect(h.registered.get("finish_task")).toMatchObject({ annotations: { readOnlyHint: false } });
+    const search = h.registered.get("tool_search") as unknown as {
+      execute(
+        id: string,
+        args: { query: string; limit: number },
+      ): Promise<{ details: { loaded: string[] } }>;
+    };
+    expect(
+      (await search.execute("s", { query: "query_history", limit: 1 })).details.loaded,
+    ).toEqual(["query_history"]);
+    const options = { selectedTools: h.active(), sections: {} };
+    await h.run("before_agent_start", { systemPromptOptions: options });
+    expect(options.selectedTools).toContain("query_history");
+    h.end();
+    await vi.waitFor(() => expect(h.frames.filter((f) => f.kind === "auth")).toHaveLength(2));
+    expect(h.registered.get("query_history")).toMatchObject({ exposure: "hidden" });
+    expect(h.active()).not.toContain("tool_search");
+    h.send(frame);
+    await vi.waitFor(() => expect(h.active()).toContain("query_history"));
+    h.send(panelToolset(2, standaloneToolset()));
+    await vi.waitFor(() =>
+      expect(h.registered.get("query_history")).toMatchObject({ exposure: "hidden" }),
+    );
+    expect(h.active()).not.toContain("query_history");
+    expect(h.active()).not.toContain("tool_search");
+    expect(
+      (await search.execute("s", { query: "query_history", limit: 1 })).details.loaded,
+    ).toEqual([]);
+    h.send({ ...frame, version: 3 });
+    await vi.waitFor(() =>
+      expect(h.registered.get("query_history")).toMatchObject({ exposure: "deferred" }),
+    );
+    expect(h.active()).not.toContain("query_history");
+  },
+);
+it.each([
+  ["anthropic-messages", "supportsMidConvoToolChanges", true, true],
+  ["anthropic-messages", "supportsMidConvoToolAdditions", true, false],
+  ["openai-completions", "supportsMidConvoToolAdditions", true, true],
+  ["openai-completions", "supportsAdditionalTools", true, false],
+  ["openai-responses", "supportsToolSearch", true, true],
+  ["azure-openai-responses", "supportsAdditionalTools", true, true],
+  ["openai-codex-responses", "supportsToolSearch", true, true],
+  ["openai-responses", "supportsAdditionalTools", false, false],
+  ["unknown", "supportsToolSearch", true, false],
+] as const)(
+  "selects the correct exposure for %s with %s and mid-conversation system messages %s",
+  { tags: ["fast"] },
+  async (api, flag, system, defer) => {
+    const h = await fixture(undefined, undefined, {
+      api,
+      compat: { [flag]: true, supportsMidConvoSystemMessages: system },
+    });
+    h.send(
+      panelToolset(
+        1,
+        workerToolset({} as PanelApi, "w", { id: "p", name: "P" } as Project, "/tmp/notes"),
+      ),
+    );
+    await vi.waitFor(() => expect(h.active()).toContain("finish_task"));
+    expect(h.active().includes("query_history")).toBe(!defer);
+  },
+);
+it(
+  "clears eager fallback from the base selection when switching models",
+  { tags: ["fast"] },
+  async () => {
+    const h = await fixture();
+    h.send(
+      panelToolset(
+        1,
+        workerToolset({} as PanelApi, "w", { id: "p", name: "P" } as Project, "/tmp/notes"),
+      ),
+    );
+    await vi.waitFor(() => expect(h.active()).toContain("query_history"));
+    for (let i = 0; i < 2; i++) {
+      const options = { selectedTools: [...h.active()], sections: {} };
+      await h.run(
+        "before_agent_start",
+        { systemPromptOptions: options },
+        { ...h.ctx, model: responses },
+      );
+      expect(options.selectedTools).not.toContain("query_history");
+      expect(h.active()).not.toContain("query_history");
+    }
+  },
+);
+it(
+  "drops automatic core selections on role demotion and retains search activations",
+  { tags: ["fast"] },
+  async () => {
+    const h = await fixture(undefined, undefined, responses);
+    const frame = (version: number, unreported: boolean) =>
+      panelToolset(
+        version,
+        workerToolset(
+          {} as PanelApi,
+          "w",
+          { id: "p", name: "P" } as Project,
+          "notes",
+          false,
+          unreported,
+        ),
+      );
+    h.send(frame(1, true));
+    await vi.waitFor(() => expect(h.active()).toContain("read_board"));
+    h.send(frame(2, false));
+    await vi.waitFor(() => expect(h.active()).toContain("finish_task"));
+    for (const name of ["read_board", "read_session", "project_status"])
+      expect(h.active()).not.toContain(name);
+    const search = h.registered.get("tool_search") as unknown as {
+      execute(id: string, params: { query: string; limit: number }): Promise<unknown>;
+    };
+    await search.execute("s", { query: "read_board", limit: 1 });
+    expect(h.active()).toContain("read_board");
+    h.send(frame(3, true));
+    await vi.waitFor(() => expect(h.active()).not.toContain("finish_task"));
+    h.send(frame(4, false));
+    await vi.waitFor(() => expect(h.active()).toContain("finish_task"));
+    expect(h.active()).toContain("read_board");
+    expect(h.active()).not.toContain("read_session");
+  },
+);
+it.each([false, true])(
+  "restores the previous search selection (%s) on model fallback",
+  { tags: ["fast"] },
+  async (initial) => {
+    const h = await fixture(undefined, undefined, responses, initial ? ["tool_search"] : []);
+    h.send(
+      panelToolset(
+        1,
+        workerToolset({} as PanelApi, "w", { id: "p", name: "P" } as Project, "notes"),
+      ),
+    );
+    await vi.waitFor(() => expect(h.active()).toContain("finish_task"));
+    expect(h.active()).toContain("tool_search");
+    const options = { selectedTools: [...h.active()], sections: {} };
+    await h.run(
+      "before_agent_start",
+      { systemPromptOptions: options },
+      { ...h.ctx, model: undefined },
+    );
+    expect(h.active().includes("tool_search")).toBe(initial);
+    expect(options.selectedTools.includes("tool_search")).toBe(initial);
+    expect(options.selectedTools).toContain("query_history");
+  },
+);
+it("preserves a restored Pi selection when the panel registers", { tags: ["fast"] }, async () => {
+  const h = await fixture(undefined, undefined, responses, ["query_history"]);
+  h.send(
+    panelToolset(
+      1,
+      workerToolset({} as PanelApi, "w", { id: "p", name: "P" } as Project, "/tmp/notes"),
+    ),
+  );
+  await vi.waitFor(() => expect(h.active()).toContain("finish_task"));
+  expect(h.active()).toContain("query_history");
 });
 it.each(["env", "header"] as const)("never connects from a child marked by %s", async (child) => {
   const connect = vi.spyOn(PanelSocket, "connect");
@@ -554,6 +748,8 @@ it("advertises strict Gemini-compatible schemas for each role but validates the 
   }
   const handler = vi.fn(() => Promise.resolve("ok"));
   const tool = {
+    tier: "core" as const,
+    access: "write" as const,
     name: "limited",
     description: "limited",
     shape: { evidence: z.enum(["R", ""]).optional() },

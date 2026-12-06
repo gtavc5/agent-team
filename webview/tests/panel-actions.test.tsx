@@ -20,10 +20,10 @@ const events: StreamEvent[] = [
     { toolResult: 'Started session ws-17-abc ("fix lexer") in /repo/wt/lexer on claude-opus-5-5.' },
   ),
   call("read_session", "**read_session** `ws-17-abc`", { toolResult: "Session ws-17-abc …" }),
-  call("message_session", "**message_session** `ws-17-abc`\n\n> please rebase", {
+  call("manage_session", "**manage_session** `ws-17-abc`\n\n> please rebase", {
     toolResult: 'Sent to "fix lexer" (queued: it is busy).',
   }),
-  call("message_session", "**message_session** `ws-9`\n\n> hi", {
+  call("manage_session", "**manage_session** `ws-9`\n\n> hi", {
     toolResult: "No session ws-9 in this project",
     toolResultIsError: true,
   }),
@@ -47,8 +47,8 @@ describe("the panel's actions in a reply", () => {
     const actions = [...container.querySelectorAll<HTMLElement>(".banner-action")];
     expect(actions.map((a) => a.dataset.action)).toEqual([
       "start_session",
-      "message_session",
-      "message_session",
+      "manage_session",
+      "manage_session",
       "finish_task",
     ]);
     expect(actions[0].textContent).toContain("Fix the lexer overflow.");
@@ -73,6 +73,19 @@ describe("the panel's actions in a reply", () => {
     );
   });
 
+  it("shows the archive action and links to its session", () => {
+    const open = vi.fn();
+    const archive = call("manage_session", "**manage_session** archive `ws-9`", {
+      toolResult: 'Archived "worker".',
+    });
+    const { container } = render(
+      <MessageItem msg={{ ...msg, events: [archive] }} agents={[]} onOpenWorkspace={open} />,
+    );
+    expect(container.querySelector(".banner-label")?.textContent).toBe("Archived");
+    fireEvent.click(container.querySelector(".action-target")!);
+    expect(open).toHaveBeenCalledWith("ws-9");
+  });
+
   it("name sessions as they are called now, from a history page too", () => {
     // A summary page: no answer yet for the new session, the message's
     // answer cut; the names come from the sessions the panel knows.
@@ -83,7 +96,7 @@ describe("the panel's actions in a reply", () => {
         call("start_session", "**start_session** fix lexer in `wt/lexer`\n\n> Fix it.", {
           resultLength: 80,
         }),
-        call("message_session", "**message_session** `ws-17-abc`\n\n> please rebase", {
+        call("manage_session", "**manage_session** `ws-17-abc`\n\n> please rebase", {
           toolResult: "Sent to",
           resultLength: 40,
         }),

@@ -287,7 +287,16 @@ const usageLimit = {
 
 const echoTools = (handler: (args: Record<string, unknown>) => Promise<string>): PanelToolset => ({
   instructions: "You are a session of the project.",
-  tools: [{ name: "echo", description: "Echo the text.", shape: { text: z.string() }, handler }],
+  tools: [
+    {
+      tier: "core" as const,
+      access: "write" as const,
+      name: "echo",
+      description: "Echo the text.",
+      shape: { text: z.string() },
+      handler,
+    },
+  ],
 });
 
 describe("CodexSession automatic recovery continuation", () => {
@@ -629,6 +638,21 @@ describe("codex app-server session", () => {
     expect(handler.mock.calls.map(([args]) => args)).toEqual([{ text: "ok" }]);
   });
 
+  it("defers only the history query inside the panel namespace", async () => {
+    const { session } = makeSession();
+    const set = standaloneToolset();
+    set.tools.push({ ...set.tools[0], name: "query_history", tier: "deferred", access: "read" });
+    session.setPanelTools(set);
+    await sendAndStart(session, "query");
+    const [namespace] = server.sent("thread/start")[0].dynamicTools as {
+      tools: { name: string; deferLoading?: boolean }[];
+    }[];
+    expect(namespace.tools.map((t) => [t.name, t.deferLoading])).toEqual([
+      ["ask_questions", undefined],
+      ["query_history", true],
+    ]);
+  });
+
   it("registers the opt-in schedule tool and rejects extra scope in Codex calls", async () => {
     const { session } = makeSession();
     const invoke = vi.fn(() => "No scheduled messages.");
@@ -660,6 +684,7 @@ describe("codex app-server session", () => {
       session.setPanelTools(set);
       await session.send("hi");
       const [params] = server.sent(method);
+      expect(params.config).toMatchObject({ "features.apps": false, "features.sleep_tool": false });
       expect(params.developerInstructions).toContain(set.instructions);
       expect(params.developerInstructions).toContain("wait on the same cell");
       expect(params.developerInstructions).toContain("request_user_input_async");

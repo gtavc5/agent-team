@@ -1,6 +1,8 @@
 import type { z } from "zod";
 import type { QuestionItem } from "../../../shared/questions";
 export interface PanelTool {
+  tier: "core" | "deferred";
+  access: "read" | "write";
   name: string;
   description: string;
   shape: z.ZodRawShape;

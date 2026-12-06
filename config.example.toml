@@ -118,7 +118,7 @@ language = "简体中文"
 # then model alone, then presets without a model, then built-ins.
 # Model and effort are optional defaults in the Add Agent dialog; use an exact picker ID.
 # when_to_use is optional short dispatch guidance shown only to project leads in
-# start_session; blank values are ignored. Keep it beside the preset it describes.
+# project_status; blank values are ignored. Keep it beside the preset it describes.
 # [[agent_presets]]
 # name = "Scout"
 # avatar = "🔎"

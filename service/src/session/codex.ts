@@ -377,7 +377,12 @@ export class CodexSession extends HostSessionBase {
       sandbox: "danger-full-access",
       approvalPolicy: "never",
       serviceTier: this.serviceTier(),
-      ...(window && { config: { model_context_window: window } }),
+      // app-server 0.172.0 reloads feature defaults when a fresh process resumes the thread.
+      config: {
+        ...(window && { model_context_window: window }),
+        "features.apps": false,
+        "features.sleep_tool": false,
+      },
       ...(this.panelTools?.instructions && {
         developerInstructions: this.panelTools.tools.some((t) => t.name === questionTool.name)
           ? this.panelTools.instructions + "\n\n" + questionGuidance
@@ -431,7 +436,13 @@ export class CodexSession extends HostSessionBase {
       description: "The agent-team panel: its projects, sessions and board.",
       tools: tools.tools.map((t) => {
         const { $schema: _, ...schema } = z.toJSONSchema(z.object(t.shape));
-        return { type: "function", name: t.name, description: t.description, inputSchema: schema };
+        return {
+          type: "function",
+          name: t.name,
+          description: t.description,
+          inputSchema: schema,
+          ...(t.tier === "deferred" && { deferLoading: true }),
+        };
       }),
     };
   }

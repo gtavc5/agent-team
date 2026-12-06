@@ -63,14 +63,14 @@ describe("the lead's history tools at their limits", () => {
     const read = await call(lead, "read_entry", { entry });
     expect(read.split("\n").slice(1)).toEqual([
       "1: short",
-      `2: ${"z".repeat(4000)}…(the line goes on: from_line 2 from_char 4000)`,
+      `2: ${"z".repeat(4000)}…(the line goes on: offset 2 from_char 4000)`,
     ]);
-    const rest = await call(lead, "read_entry", { entry, from_line: 2, from_char: 4000 });
+    const rest = await call(lead, "read_entry", { entry, offset: 2, from_char: 4000 });
     expect(rest.split("\n").slice(1)).toEqual([`2: ${"z".repeat(1000)}`]);
 
     const listed = await call(lead, "read_session", { session_id: w.id, tools: true });
     expect(listed.match(/^ {2}#\d+ /gm)).toHaveLength(60);
-    expect(listed).toContain(`(+80 more: search_history with session ${w.id} and message `);
+    expect(listed).toContain(`(+80 more: search_history with session_id ${w.id} and message_id `);
   });
 
   it("read_session says when a turn's tool calls are not indexed yet", async () => {

@@ -726,8 +726,8 @@ describe("server project boundaries", () => {
   const firstDispatchHint = `${onePreset}\nwhen_to_use="First dispatch hint"`;
 
   it("sends identities on init and refreshes preset names and hints in lead tools on config reload", async () => {
-    const startSessionDescription = () =>
-      sessionsByAgent.get("a-lead")!.projectTool("start_session")?.description;
+    const projectStatus = () =>
+      sessionsByAgent.get("a-lead")!.projectTool("project_status").handler({});
     const { writeConfig, start } = seed();
     const source = `[user]\nname="Ada"\n${firstDispatchHint}`;
     writeConfig(source);
@@ -736,8 +736,8 @@ describe("server project boundaries", () => {
       user: { name: "Ada" },
       presets: [{ name: "One" }],
     });
-    expect(startSessionDescription()).toContain('Presets: "One".');
-    expect(startSessionDescription()).toContain('Dispatch hints: "One": First dispatch hint.');
+    expect(await projectStatus()).toContain('Presets: "One".');
+    expect(await projectStatus()).toContain('Dispatch hints: "One": First dispatch hint.');
     writeConfig(
       source
         .replace("Ada", "Other")
@@ -752,12 +752,12 @@ describe("server project boundaries", () => {
         }),
       { timeout: 3500 },
     );
-    expect(startSessionDescription()).toContain('Presets: "Two".');
-    expect(startSessionDescription()).toContain('Dispatch hints: "Two": Second dispatch hint.');
-    expect(startSessionDescription()).not.toContain('"One"');
-    expect(startSessionDescription()).not.toContain("First dispatch hint");
+    expect(await projectStatus()).toContain('Presets: "Two".');
+    expect(await projectStatus()).toContain('Dispatch hints: "Two": Second dispatch hint.');
+    expect(await projectStatus()).not.toContain('"One"');
+    expect(await projectStatus()).not.toContain("First dispatch hint");
     writeConfig(`[user]\nname="Other"\n${onePreset.replace("One", "Two")}`);
-    await vi.waitFor(() => expect(startSessionDescription()).not.toContain("Dispatch hints:"), {
+    await vi.waitFor(async () => expect(await projectStatus()).not.toContain("Dispatch hints:"), {
       timeout: 3500,
     });
   });
@@ -849,7 +849,7 @@ describe("server project boundaries", () => {
     }
   });
 
-  it("refreshes start_session models on unstarted/idle leads and defers running leads until idle", async () => {
+  it("refreshes project_status models on unstarted/idle leads and defers running leads until idle", async () => {
     vi.spyOn(LocalHost.prototype, "discoverPiModels").mockResolvedValue([
       {
         id: "antigravity-acp/claude-opus-4-6-thinking",
@@ -862,11 +862,9 @@ describe("server project boundaries", () => {
     const { send, prompt, waitForFrame } = await start();
     const leadSession = sessionsByAgent.get("a-lead")!;
     const liveSession = sessionsByAgent.get("a-live")!;
-    const startDescription = (session: FakeSession) =>
-      session.panelTools?.tools.find((t) => t.name === "start_session")?.description ?? "";
-
+    const status = (session: FakeSession) => session.projectTool("project_status").handler({});
     // Boot-discovered Pi models reach the restored unstarted lead.
-    expect(startDescription(leadSession)).toContain("antigravity-acp/claude-opus-4-6-thinking");
+    expect(await status(leadSession)).toContain("antigravity-acp/claude-opus-4-6-thinking");
 
     // Create a second project whose lead stays unstarted/idle.
     const beforeIds = new Set(sessionsByAgent.keys());
@@ -878,7 +876,7 @@ describe("server project boundaries", () => {
     );
     const idleLeadId = [...sessionsByAgent.keys()].find((id) => !beforeIds.has(id))!;
     const idleLeadSession = sessionsByAgent.get(idleLeadId)!;
-    expect(startDescription(idleLeadSession)).toContain("antigravity-acp/claude-opus-4-6-thinking");
+    expect(await status(idleLeadSession)).toContain("antigravity-acp/claude-opus-4-6-thinking");
 
     // Start a turn on ws-lead so it is actively running.
     prompt("ws-lead", "hello");
@@ -900,16 +898,13 @@ describe("server project boundaries", () => {
     );
 
     // The unstarted/idle lead updates immediately; the running lead is untouched mid-turn.
-    expect(startDescription(idleLeadSession)).toContain("kimi-coding/k2p5");
-    expect(startDescription(leadSession)).not.toContain("kimi-coding/k2p5");
+    expect(await status(idleLeadSession)).toContain("kimi-coding/k2p5");
+    expect(await status(leadSession)).not.toContain("kimi-coding/k2p5");
 
     // Once the running lead finishes its turn and becomes idle, its tools refresh.
     launches[0].emit("event", { kind: "result", content: "done" });
-    await until(
-      () => startDescription(leadSession).includes("kimi-coding/k2p5"),
-      "lead tools refreshed on idle",
-    );
-    expect(startDescription(leadSession)).toContain("kimi-coding/k2p5");
+    await vi.waitFor(async () => expect(await status(leadSession)).toContain("kimi-coding/k2p5"));
+    expect(await status(leadSession)).toContain("kimi-coding/k2p5");
   });
 
   it("re-attaches the panel tools and delivers to an archived worker without losing its history", async () => {
@@ -927,10 +922,9 @@ describe("server project boundaries", () => {
 
     prompt("ws-lead", "hello");
     await waitForLaunch(1, "lead query");
-    const reply = await launches[0].projectTool("message_session").handler({
-      session_id: "ws-w",
-      message: "please rebase",
-    });
+    const reply = await launches[0]
+      .projectTool("manage_session")
+      .handler({ action: "message", session_id: "ws-w", message: "please rebase" });
     expect(reply).toBe('Sent to "worker".');
     await waitForLaunch(2, "worker query");
     expect(launches[1].panelTools?.tools.map((t) => t.name)).toEqual(workerBoardToolNames);
@@ -957,7 +951,7 @@ describe("server project boundaries", () => {
       const { base, frames, port, prompt, send } = await startSeeded();
       const workspaceId = "ws-live";
       const worker = sessionsByAgent.get("a-live")!;
-      const dispatch = sessionsByAgent.get("a-lead")!.projectTool("message_session");
+      const dispatch = sessionsByAgent.get("a-lead")!.projectTool("manage_session");
       const isAttention = workspaceFrame("workspace_attention", workspaceId);
       for (const [message, unread] of [
         ["Lead task", 0],
@@ -969,7 +963,7 @@ describe("server project boundaries", () => {
         const count = worker.sent.length;
         if (message === "User question") prompt(workspaceId, message);
         else {
-          await dispatch.handler({ session_id: workspaceId, message });
+          await dispatch.handler({ action: "message", session_id: workspaceId, message });
           await vi.advanceTimersByTimeAsync(START_SPACING_MS);
         }
         await until(() => worker.sent.length > count, message);
@@ -1192,8 +1186,8 @@ describe("server project boundaries", () => {
     prompt("ws-lead", "hello");
     await waitForLaunch(1, "lead query");
     await launches[0]
-      .projectTool("message_session")
-      .handler({ session_id: "ws-live", message: "build it" });
+      .projectTool("manage_session")
+      .handler({ action: "message", session_id: "ws-live", message: "build it" });
     await waitForLaunch(2, "worker query");
     await stop();
     const saved = readState(base, "ws-live");

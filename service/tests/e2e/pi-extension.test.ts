@@ -106,6 +106,8 @@ it.skipIf(!process.env.CI && !localPiBinary)(
           instructions,
           tools: [
             {
+              tier: "core" as const,
+              access: "write" as const,
               name: "finish_task",
               shape: { text: z.string() },
               description: "Finish",

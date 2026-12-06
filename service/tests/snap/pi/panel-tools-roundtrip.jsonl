@@ -1,34 +1,34 @@
-{"header":{"backend":"pi","fixture":"panel-tools-roundtrip","description":"Recorded Panel calls persist Notes, Board and Journal effects through panel RPC.","source":"three pi-deterministic E2E turn excerpts; real Panel handlers at tool anchors","model":"pi-e2e/scenario","cli":"1.7.0","piSubagents":"0.90.0","recordedAt":"2026-12-04T13:50:09.465Z"}}
+{"header":{"backend":"pi","fixture":"panel-tools-roundtrip","description":"Recorded Panel calls persist Notes, Board and Journal effects through panel RPC.","source":"three pi-deterministic E2E turn excerpts; real Panel handlers at tool anchors","model":"pi-e2e/scenario","cli":"1.7.0","piSubagents":"0.90.0","recordedAt":"2026-12-06T01:17:13.094Z"}}
 {"t":0,"step":{"i":0,"op":"send","text":"pi-e2e-lead-plan"}}
 {"t":0,"sent":{"type":"prompt","message":"pi-e2e-lead-plan"}}
 {"t":2,"frame":{"type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}}
 {"t":2,"frame":{"type":"agent_start"}}
-{"t":4,"frame":{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"xxxxxxxxxxxxxxxx"}],"timestamp":1796392197440}}}
-{"t":4,"frame":{"type":"tool_execution_start","toolCallId":"objective","toolName":"write_objective","args":{"id":"pi-e2e/suite","title":"Pi E2E","goal":"run scenario"}}}
+{"t":4,"frame":{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"xxxxxxxxxxxxxxxx"}],"timestamp":1796519821408}}}
+{"t":4,"frame":{"type":"tool_execution_start","toolCallId":"objective","toolName":"write_objective","args":{"objective_id":"pi-e2e/suite","title":"Pi E2E","goal":"run scenario"}}}
 {"t":4,"step":{"i":1,"op":"panelCall","callId":"objective"}}
-{"t":5,"frame":{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"xxxxxxxxxxxxxxxxxxx"}],"api":"sample","provider":"pi-e2e","model":"scenario","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":1796392197484,"durationMs":0,"thinkingLevel":"sample"}}}
+{"t":5,"frame":{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"xxxxxxxxxxxxxxxxxxx"}],"api":"sample","provider":"pi-e2e","model":"scenario","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":1796519821452,"durationMs":0,"thinkingLevel":"sample"}}}
 {"t":5,"frame":{"type":"agent_settled","aborted":false}}
-{"t":6,"sent":{"type":"get_session_stats"}}
-{"t":6,"frame":{"type":"response","command":"get_session_stats","success":true,"data":{"sessionFile":"sample","sessionId":"sample","userMessages":1,"assistantMessages":4,"toolCalls":3,"toolResults":3,"totalMessages":9,"tokens":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0},"cost":0,"contextUsage":{"tokens":8392,"contextWindow":100000,"percent":8.392}}}}
-{"t":398,"step":{"i":2,"op":"send","text":"[From the project lead]\n\npi-e2e-worker-notes"}}
-{"t":398,"sent":{"type":"prompt","message":"[From the project lead]\n\npi-e2e-worker-notes"}}
-{"t":401,"frame":{"type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}}
-{"t":401,"frame":{"type":"agent_start"}}
-{"t":402,"frame":{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}],"timestamp":1796392197881}}}
-{"t":402,"frame":{"type":"tool_execution_start","toolCallId":"note","toolName":"write_note","args":{"slug":"design","content":"pi-e2e note body","expected_version":null}}}
-{"t":402,"step":{"i":3,"op":"panelCall","callId":"note"}}
-{"t":403,"frame":{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"xxxxxxxxxxxxxxxxxxx"}],"api":"sample","provider":"pi-e2e","model":"scenario","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":1796392197915,"durationMs":0,"thinkingLevel":"sample"}}}
-{"t":404,"frame":{"type":"agent_settled","aborted":false}}
-{"t":404,"sent":{"type":"get_session_stats"}}
-{"t":404,"frame":{"type":"response","command":"get_session_stats","success":true,"data":{"sessionFile":"sample","sessionId":"sample","userMessages":1,"assistantMessages":5,"toolCalls":4,"toolResults":4,"totalMessages":11,"tokens":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0},"cost":0,"contextUsage":{"tokens":7384,"contextWindow":100000,"percent":7.384}}}}
-{"t":11892,"step":{"i":4,"op":"send","text":"pi-e2e-finish"}}
-{"t":11892,"sent":{"type":"prompt","message":"pi-e2e-finish"}}
-{"t":11896,"frame":{"type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}}
-{"t":11896,"frame":{"type":"agent_start"}}
-{"t":11897,"frame":{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"xxxxxxxxxxxxx"}],"timestamp":1796392209409}}}
-{"t":11897,"frame":{"type":"tool_execution_start","toolCallId":"report","toolName":"finish_task","args":{"summary":"pi-e2e-worker-report","context":"reviewed by scenario"}}}
-{"t":11897,"step":{"i":5,"op":"panelCall","callId":"report"}}
-{"t":11897,"frame":{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"xxxxxxxxxxxxxxxxxxxxxx"}],"api":"sample","provider":"pi-e2e","model":"scenario","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":1796392209456,"durationMs":0,"thinkingLevel":"sample"}}}
-{"t":11897,"frame":{"type":"agent_settled","aborted":false}}
-{"t":11898,"sent":{"type":"get_session_stats"}}
-{"t":11899,"frame":{"type":"response","command":"get_session_stats","success":true,"data":{"sessionFile":"sample","sessionId":"sample","userMessages":2,"assistantMessages":7,"toolCalls":5,"toolResults":5,"totalMessages":15,"tokens":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0},"cost":0,"contextUsage":{"tokens":7420,"contextWindow":100000,"percent":7.42}}}}
+{"t":5,"sent":{"type":"get_session_stats"}}
+{"t":6,"frame":{"type":"response","command":"get_session_stats","success":true,"data":{"sessionFile":"sample","sessionId":"sample","userMessages":1,"assistantMessages":4,"toolCalls":3,"toolResults":3,"totalMessages":9,"tokens":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0},"cost":0,"contextUsage":{"tokens":8098,"contextWindow":100000,"percent":8.097999999999999}}}}
+{"t":408,"step":{"i":2,"op":"send","text":"[From the project lead]\n\npi-e2e-worker-notes"}}
+{"t":408,"sent":{"type":"prompt","message":"[From the project lead]\n\npi-e2e-worker-notes"}}
+{"t":410,"frame":{"type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}}
+{"t":410,"frame":{"type":"agent_start"}}
+{"t":412,"frame":{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}],"timestamp":1796519821860}}}
+{"t":412,"frame":{"type":"tool_execution_start","toolCallId":"note","toolName":"write_note","args":{"slug":"design","content":"pi-e2e note body","expected_version":null}}}
+{"t":412,"step":{"i":3,"op":"panelCall","callId":"note"}}
+{"t":413,"frame":{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"xxxxxxxxxxxxxxxxxxx"}],"api":"sample","provider":"pi-e2e","model":"scenario","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":1796519821894,"durationMs":0,"thinkingLevel":"sample"}}}
+{"t":413,"frame":{"type":"agent_settled","aborted":false}}
+{"t":414,"sent":{"type":"get_session_stats"}}
+{"t":414,"frame":{"type":"response","command":"get_session_stats","success":true,"data":{"sessionFile":"sample","sessionId":"sample","userMessages":1,"assistantMessages":5,"toolCalls":4,"toolResults":4,"totalMessages":11,"tokens":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0},"cost":0,"contextUsage":{"tokens":7251,"contextWindow":100000,"percent":7.251}}}}
+{"t":11531,"step":{"i":4,"op":"send","text":"pi-e2e-finish"}}
+{"t":11531,"sent":{"type":"prompt","message":"pi-e2e-finish"}}
+{"t":11532,"frame":{"type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}}
+{"t":11532,"frame":{"type":"agent_start"}}
+{"t":11534,"frame":{"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"xxxxxxxxxxxxx"}],"timestamp":1796519833015}}}
+{"t":11534,"frame":{"type":"tool_execution_start","toolCallId":"report","toolName":"finish_task","args":{"summary":"pi-e2e-worker-report","progress":"reviewed by scenario"}}}
+{"t":11534,"step":{"i":5,"op":"panelCall","callId":"report"}}
+{"t":11534,"frame":{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"xxxxxxxxxxxxxxxxxxxxxx"}],"api":"sample","provider":"pi-e2e","model":"scenario","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":1796519833082,"durationMs":0,"thinkingLevel":"sample"}}}
+{"t":11534,"frame":{"type":"agent_settled","aborted":false}}
+{"t":11534,"sent":{"type":"get_session_stats"}}
+{"t":11534,"frame":{"type":"response","command":"get_session_stats","success":true,"data":{"sessionFile":"sample","sessionId":"sample","userMessages":2,"assistantMessages":7,"toolCalls":5,"toolResults":5,"totalMessages":15,"tokens":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0},"cost":0,"contextUsage":{"tokens":7287,"contextWindow":100000,"percent":7.287000000000001}}}}

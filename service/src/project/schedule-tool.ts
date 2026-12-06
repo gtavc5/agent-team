@@ -23,6 +23,8 @@ export function scheduleMessageTool(
   invoke: (action: ScheduleAction, args: ScheduleActionArgs) => string | Promise<string>,
 ): PanelTool {
   return {
+    tier: "core",
+    access: "write",
     name: "schedule_message",
     description:
       "Manage scheduled messages in this session only: list, create a one-time message, cancel, send now, or dismiss by ID.",

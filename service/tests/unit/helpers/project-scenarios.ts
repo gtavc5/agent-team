@@ -19,7 +19,8 @@ export function setupLeadProject(name: string) {
 }
 
 export function messageWorker(call: ProjectHarness["call"], lead: Workspace, worker: Workspace) {
-  return (message: string) => call(lead, "message_session", { session_id: worker.id, message });
+  return (message: string) =>
+    call(lead, "manage_session", { action: "message", session_id: worker.id, message });
 }
 
 export function endSessionTurn(session: FakeSession, result: { interrupted?: true } = {}) {
@@ -49,16 +50,14 @@ export const workerBoardToolNames = [
   "report_progress",
   "finish_task",
   "current_task",
-  "list_objectives",
+  "read_board",
   "write_objective",
-  "add_items",
-  "update_item",
+  "write_item",
   "list_issues",
   "read_issue",
   "write_issues",
   "write_issue_group",
   "close_issues",
-  "list_notes",
   "read_note",
   "write_note",
   "project_status",

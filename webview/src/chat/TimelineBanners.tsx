@@ -101,10 +101,9 @@ export const SessionLinkContext = createContext<SessionLinks>({});
 
 const ACTION_LABEL: Record<string, string> = {
   start_session: "New session",
-  message_session: "Message",
+  manage_session: "Message",
   message_project: "Message to project",
   stop_session: "Stopped",
-  archive_session: "Archived",
   report_progress: "Progress to lead",
   finish_task: "Task finished",
 };
@@ -163,7 +162,11 @@ export const PanelActionItem = memo(function PanelActionItem({
     >
       <span className="banner-icon">{failed ? "!" : "◆"}</span>
       <div className="banner-text">
-        <span className="banner-label">{ACTION_LABEL[action] ?? action}</span>
+        <span className="banner-label">
+          {action === "manage_session" && head.startsWith("archive ")
+            ? "Archived"
+            : (ACTION_LABEL[action] ?? action)}
+        </span>
         {target &&
           (session && links.open ? (
             <button

@@ -129,16 +129,16 @@ export default function (pi) {
         } else if (messages.some((m) => text(m).includes("background-notice-survived")) && !fs.existsSync(path.join(gates,"notice-received"))) {
           fs.writeFileSync(path.join(gates,"notice-received"), "");
         } else if (prompt.includes("pi-e2e-lead-plan")) {
-          const steps = [call("write_objective", {id:"pi-e2e/suite", title:"Pi E2E", goal:"run scenario"}),
-            call("add_items", {objective_id:"pi-e2e/suite", tasks:["exercise Pi Worker"]}),
+          const steps = [call("write_objective", {objective_id:"pi-e2e/suite", title:"Pi E2E", goal:"run scenario"}),
+            call("write_item", { action: "add", objective_id:"pi-e2e/suite", tasks:["exercise Pi Worker"]}),
             call("start_session", {title:"Pi Worker", cwd:".", task:"pi-e2e-worker-notes", model:modelId, objective_id:"pi-e2e/suite", task_id:"t1"})];
           step = steps[count]; reply = "pi-e2e-lead-planned";
         } else if (prompt.includes("pi-e2e-worker-notes")) {
-          const steps = [call("write_note", note), call("read_note", {slug:note.slug}), call("list_notes", {}),
+          const steps = [call("write_note", note), call("read_note", {slug:note.slug}), call("read_note", {}),
             call("write_note", {...note, content:"stale write"})];
           step = steps[count]; reply = "pi-e2e-worker-noted";
         } else if (prompt.includes("pi-e2e-finish")) {
-          if (!count) step = call("finish_task", {summary:"pi-e2e-worker-report", context:"reviewed by scenario"});
+          if (!count) step = call("finish_task", {summary:"pi-e2e-worker-report", progress:"reviewed by scenario"});
           reply = "pi-e2e-worker-finished";
         } else if (prompt.includes("pi-e2e-worker-report")) {
           reply = "pi-e2e-lead-acknowledged";
@@ -705,8 +705,10 @@ async function runDeterministicPiScenario() {
     expect(writes.map(({ isError }) => isError)).toEqual([false, true]);
     expect(writes[0].content).toMatch(/[a-f0-9]{16}/);
     expect(writes[1].content).toMatch(/version conflict/i);
-    expect(results.find((r) => r.toolName?.includes("read_note"))?.content).toContain(note.content);
-    expect(results.find((r) => r.toolName?.includes("list_notes"))?.content).toContain(note.slug);
+    const reads = results.filter((r) => r.toolName?.includes("read_note"));
+    expect(reads).toHaveLength(2);
+    expect(reads[0].content).toContain(note.content);
+    expect(reads[1].content).toContain(note.slug);
     await seen(
       "workspace_updated",
       (f) => f.workspace?.id === worker && f.workspace.awaitsUser === true,
@@ -1110,7 +1112,10 @@ async function runDeterministicPiScenario() {
       else {
         prompt(worker, "pi-e2e-child:workerfinish:ready");
         await waitForFiles(["seen-workerfinish"], 8000);
-        await tool(lead, "message_session")({ session_id: worker, message: "pi-e2e-finish" });
+        await tool(
+          lead,
+          "manage_session",
+        )({ action: "message", session_id: worker, message: "pi-e2e-finish" });
         openGate("workerfinish");
       }
       await done(worker, "pi-e2e-worker-finished");

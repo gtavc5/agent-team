@@ -363,7 +363,8 @@ export class ProjectDispatch {
 
   messageProject(projectId: string, targetId: string, text: string): string {
     this.assertDispatchAllowed();
-    if (targetId === projectId) throw new Error("That is this project; use message_session");
+    if (targetId === projectId)
+      throw new Error("That is this project; use manage_session with action message");
     const self = this.deps.requireActive(projectId);
     const other = this.deps.requireActive(targetId);
     const lead = projectLead(this.deps.host, other);

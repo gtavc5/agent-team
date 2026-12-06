@@ -246,8 +246,8 @@ export class ProjectBoard {
       out.push("", "issues:");
       for (const { issue } of issues.open.slice(0, shown)) out.push(issueLine(issue, false));
       const more = issues.open.length - shown;
-      if (more > 0) out.push(`(${more} more: list_issues with objective ${o.id})`);
-      if (issues.accepted) out.push(`(${issues.accepted} accepted: list_issues with states)`);
+      if (more > 0) out.push(`(${more} more: list_issues with objective_id ${o.id})`);
+      if (issues.accepted) out.push(`(${issues.accepted} accepted: list_issues with issue_states)`);
     }
     if (o.notes) out.push("", "links:", o.notes);
     return out.join("\n");

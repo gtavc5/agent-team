@@ -329,33 +329,24 @@ export function formatPanelTool(
   switch (tool) {
     case "start_session":
       return `${head} ${str(field("title"))} in \`${str(field("cwd"))}\`${quote(input.task)}`;
-    case "message_session":
+    case "manage_session":
+      if (field("action") === "archive") return `${head} archive \`${str(field("session_id"))}\``;
       return `${head} \`${str(field("session_id"))}\`${quote(input.message)}`;
     case "message_project":
       return `${head} \`${str(field("project_id"))}\`${quote(input.message)}`;
     case "read_session":
     case "stop_session":
-    case "archive_session":
       return `${head} \`${str(field("session_id"))}\``;
-    case "update_objective": {
-      const id = field("id"),
-        status = field("status");
-      const what = [id ?? "new", status && `→ ${str(status)}`, field("title")];
-      const notes = input.notes ? quote(input.notes) : "";
-      return `${head} ${what.filter(Boolean).map(str).join(" ")}${notes}`;
-    }
     case "report_progress":
       return `${head}${quote(input.text)}`;
     case "finish_task":
       return `${head}${quote(input.summary)}`;
     case "read_note":
-      return `${head} \`${str(field("slug"))}\``;
+      return input.slug === undefined ? head : `${head} \`${str(field("slug"))}\``;
     case "write_note": {
       const version = field("expected_version");
       return `${head} \`${str(field("slug"))}\`${version ? ` (v:${str(version)})` : ""}`;
     }
-    case "list_notes":
-      return head;
     default:
       if (remaining) return head;
       return Object.keys(input).length

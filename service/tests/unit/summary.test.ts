@@ -55,14 +55,14 @@ describe("summarizeEvent", () => {
   });
 
   it("keeps what a panel call sent and got back, as a banner's text, and whether it failed", () => {
-    const content = "**message_session** `ws-9`\n\n> please rebase";
+    const content = "**manage_session** `ws-9`\n\n> please rebase";
     const message = (content: string, result: string, extra?: Partial<StreamEvent>) =>
-      tool("mcp__panel__message_session", content, result, extra);
+      tool("mcp__panel__manage_session", content, result, extra);
     expect(
       message(content, "No session ws-9 in this project", { toolResultIsError: true }),
     ).toEqual({
       kind: "tool_use",
-      toolName: "mcp__panel__message_session",
+      toolName: "mcp__panel__manage_session",
       content,
       bodyLength: content.length,
       toolResult: "No session ws-9 in this project",

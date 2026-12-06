@@ -152,20 +152,20 @@ describe("the lead's history tools", () => {
     expect(failed).toContain(`${w.id} "crash hunt"`);
     expect(failed).toContain("tool_output Bash · message a1");
     expect(failed).toContain("250: FAILED: TemplateResolver.PartialSpec");
-    expect(await search({ query: "resolver.cpp", level: "subagents" })).toContain(
+    expect(await search({ query: "resolver.cpp", depth: "subagents" })).toContain(
       "said by subagent, in a subagent",
     );
     expect(await search({ query: "overload", in: ["thinking"] })).toContain("thinking");
 
     // The whole output, by lines.
     const entry = Number(hit(failed));
-    const lines = await leadTool("read_entry", { entry, from_line: 249, lines: 3 });
+    const lines = await leadTool("read_entry", { entry, offset: 249, limit: 3 });
     expect(lines).toContain("lines 249–251 of 300");
     expect(lines.split("\n").slice(1)).toEqual([
       "249: test 249 ok",
       "250: FAILED: TemplateResolver.PartialSpec",
       "251: test 251 ok",
-      "(more: from_line 252)",
+      "(more: offset 252)",
     ]);
     // The session with its tool calls by entry.
     const read = await leadTool("read_session", { session_id: w.id, tools: true });

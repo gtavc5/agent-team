@@ -102,6 +102,8 @@ export function panelTools(tools: CodexTool[], instructions?: string): PanelTool
         shape[k] = required.has(k) ? type : type.optional();
       }
       return {
+        tier: "core",
+        access: "write",
         name: t.name,
         description: t.description,
         shape,

@@ -235,7 +235,7 @@ function moreExcerpts(sessions, snap, versions) {
       "pi-e2e-lead-plan",
       "write_objective",
       "objective",
-      { id: "pi-e2e/suite", title: "Pi E2E", goal: "run scenario" },
+      { objective_id: "pi-e2e/suite", title: "Pi E2E", goal: "run scenario" },
     ],
     [
       "[From the project lead]\n\npi-e2e-worker-notes",
@@ -247,7 +247,7 @@ function moreExcerpts(sessions, snap, versions) {
       "pi-e2e-finish",
       "finish_task",
       "report",
-      { summary: "pi-e2e-worker-report", context: "reviewed by scenario" },
+      { summary: "pi-e2e-worker-report", progress: "reviewed by scenario" },
     ],
   ]) {
     let called = false;
