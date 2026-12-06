@@ -247,7 +247,7 @@ function SessionCard({
           </div>
           <footer className="ap-session-foot">
             {readOnly ? (
-              <span className="ap-readonly">Sealed (read-only)</span>
+              <span className="ap-readonly sealed-badge">Sealed (read-only)</span>
             ) : (
               <>
                 {state !== "archived" && (
@@ -363,7 +363,7 @@ function AgentRow({
         <AgentAvatar agent={a} size={22} />
         <div className="ap-agent-main">
           <div className="ap-agent-top">
-            <span className="ap-agent-name" style={{ color: agentNameColor(a.color) }}>
+            <span className="clip ap-agent-name" style={{ color: agentNameColor(a.color) }}>
               {a.name}
             </span>
             <span className={`ap-meta${hasControls ? " has-controls" : ""}`}>
@@ -393,7 +393,7 @@ function AgentRow({
                   )}
                 </select>
               ) : (
-                <span className="ap-meta-model">{shortModel(a.model)}</span>
+                <span className="clip ap-meta-model">{shortModel(a.model)}</span>
               )}
               {effortLevels ? (
                 <EffortSelect

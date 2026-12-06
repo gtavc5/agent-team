@@ -191,3 +191,9 @@ export function reach(objectives: Objective[], id: string, direction: "up" | "do
   }
   return seen;
 }
+
+// A worker session as the board shows it.
+export interface SessionInfo {
+  name: string;
+  state: "working" | "idle" | "archived";
+}

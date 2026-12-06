@@ -177,7 +177,7 @@ export const PanelActionItem = memo(function PanelActionItem({
             <span className="action-target">{target}</span>
           ))}
         {failed ? (
-          <span className="action-error">{bannerFirstLine(result)}</span>
+          <span className="clip action-error">{bannerFirstLine(result)}</span>
         ) : (
           !open && preview && <span className="banner-first-line">{preview}</span>
         )}

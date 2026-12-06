@@ -687,8 +687,16 @@ it("keeps the archive label and scroll width anchored when a native drawer list 
   await emulateMotion("reduce");
   expect(matchMedia("(prefers-reduced-motion: reduce)").matches).toBe(true);
   const sessions = archivePilotSessions();
-  mountTeam("lead", sessions);
+  const { receive } = mountTeam("lead", sessions);
+  receive({
+    type: "agent_busy",
+    workspaceId: "lead",
+    agentId: teamAgent.id,
+    streamAt: Date.now(),
+  });
+  expect(get(".ws-group-header.active .task-status.running").getAnimations()).toHaveLength(0);
   const list = get(".task-list");
+  if (list.offsetWidth > list.clientWidth) expect(list.offsetWidth - list.clientWidth).toBe(8);
   const toggle = button(/^Archived\b/);
   const archive = toggle.element();
   const label = toggle.getByText("Archived", { exact: true });
@@ -714,6 +722,23 @@ it("keeps the archive label and scroll width anchored when a native drawer list 
 
   // Send a platform wheel event, not a scripted scrollTop assignment.
   const frame = window.frameElement!.getBoundingClientRect();
+  const actionBtn = get(".sidebar-header button");
+  const btnBox = box(actionBtn);
+  const btnPoint = {
+    x: frame.x + ((btnBox.left + btnBox.width / 2) * frame.width) / innerWidth,
+    y: frame.y + ((btnBox.top + btnBox.height / 2) * frame.height) / innerHeight,
+    button: "left" as const,
+    clickCount: 1,
+  };
+  await cdp().send("Input.dispatchMouseEvent", { type: "mousePressed", ...btnPoint });
+  expect(box(actionBtn).width).toBe(btnBox.width);
+  await cdp().send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 0 });
+  await cdp().send("Input.dispatchMouseEvent", {
+    type: "mouseReleased",
+    ...btnPoint,
+    x: 0,
+    y: 0,
+  });
   const listBox = box(list);
   await cdp().send("Input.dispatchMouseEvent", {
     type: "mouseWheel",

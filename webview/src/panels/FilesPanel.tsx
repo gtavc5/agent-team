@@ -270,7 +270,7 @@ function DirView({
           onClick={() => open(`${base}${sep}${e.name}`)}
         >
           <FileIcon name={e.name} dir={e.dir} />
-          <span className="dir-entry-name">
+          <span className="clip dir-entry-name">
             {e.name}
             {e.dir && <span className="dir-slash">/</span>}
           </span>
@@ -440,7 +440,7 @@ export function FilesPanel({
               <Icon name="up" />
             </button>
           )}
-          <span className="fp-path" title={shown}>
+          <span className="clip fp-path" title={shown}>
             <bdi>{changed ? changed.path : changesOnly ? (root?.label ?? top) : "Changes"}</bdi>
           </span>
           {changed ? (
@@ -512,7 +512,7 @@ export function FilesPanel({
             ))}
           </select>
         )}
-        <span className="fp-path" title={path}>
+        <span className="clip fp-path" title={path}>
           <bdi>{shownPath(path, root, roots.length > 1)}</bdi>
         </span>
         {isMarkdown && (

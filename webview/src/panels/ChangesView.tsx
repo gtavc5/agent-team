@@ -171,7 +171,7 @@ export function ChangesList({
             ›
           </span>
           <FileIcon name={d.name.slice(d.name.lastIndexOf("/") + 1)} dir />
-          <span className="dir-entry-name">{d.name}</span>
+          <span className="clip dir-entry-name">{d.name}</span>
         </button>,
       );
       if (!shut) walk(d, depth + 1);
@@ -189,7 +189,7 @@ export function ChangesList({
             {LETTER[f.status]}
           </span>
           <FileIcon name={changeName(f.path).replace(/\/$/, "")} dir={f.path.endsWith("/")} />
-          <span className="dir-entry-name">{changeName(f.path)}</span>
+          <span className="clip dir-entry-name">{changeName(f.path)}</span>
           <ChangeCount added={f.added} removed={f.removed} />
         </button>,
       );

@@ -144,6 +144,23 @@ async function expectMenuReachable() {
   for (const action of stopMenu().getByRole("button").elements()) expectHittable(action, 24);
 }
 
+async function expectComposerSettled(before: ReturnType<typeof composerGeometry>) {
+  // Touch tap holds :active press scale briefly (~150 ms in Blink) and transitions
+  // scale back over --motion-press (90 ms); surrounding layout must never shift,
+  // and the Stop button must return to its exact resting box once released.
+  const immediate = composerGeometry();
+  expect({
+    document: immediate.document,
+    transcript: immediate.transcript,
+    input: immediate.input,
+  }).toEqual({
+    document: before.document,
+    transcript: before.transcript,
+    input: before.input,
+  });
+  await expect.poll(() => composerGeometry()).toEqual(before);
+}
+
 async function narrowStop() {
   expect(matchMedia("(hover: none)").matches).toBe(true);
   const sock = bootComposer();
@@ -167,7 +184,7 @@ async function narrowStop() {
 
   await tapCenter(trigger().element(), true);
   await expectMenuReachable();
-  expect(composerGeometry()).toEqual(before);
+  await expectComposerSettled(before);
   await tapCenter(input.element(), true);
   await expect.element(stopMenu()).not.toBeInTheDocument();
   expect(sock.frames("interrupt")).toEqual([]);
@@ -189,7 +206,7 @@ async function narrowStop() {
   expect(sock.frames("interrupt")).toEqual([
     { type: "interrupt", workspaceId: session.id, agentId: beta.id },
   ]);
-  expect(composerGeometry()).toEqual(before);
+  await expectComposerSettled(before);
   expectComposerActionsFit();
 }
 
@@ -790,6 +807,29 @@ async function sidebarRevealGeometry() {
     expect(getComputedStyle(element).transitionDuration).toBe("0s");
     expect(element.getAnimations()).toHaveLength(0);
   }
+  const action = capture.element();
+  const rest = box(action);
+  const frame = window.frameElement!.getBoundingClientRect();
+  const pointer = {
+    x: frame.x + (((rest.left + rest.right) / 2) * frame.width) / innerWidth,
+    y: frame.y + (centerY(rest) * frame.height) / innerHeight,
+    button: "left" as const,
+    clickCount: 1,
+  };
+  const session = cdp();
+  await session.send("Input.dispatchMouseEvent", { type: "mousePressed", ...pointer });
+  try {
+    expect(action.matches(":active")).toBe(true);
+    expect(box(action).width).toBe(rest.width);
+  } finally {
+    // Release outside the control so the gesture does not trigger a capture.
+    await session.send("Input.dispatchMouseEvent", {
+      ...pointer,
+      type: "mouseReleased",
+      x: 0,
+      y: 0,
+    });
+  }
   await toggleBoth();
   expectDisclosure(false, ...disclosures);
   expect(transitions).toHaveLength(0);
@@ -1223,3 +1263,28 @@ it.each(specimens)(
     await run();
   },
 );
+
+it("keeps transcript attachment bounds on desktop and compact viewports", async () => {
+  const images = [
+    [960, 480],
+    [480, 960],
+  ].map(([width, height]) => ({
+    name: `Attachment ${width}`,
+    url: `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"/>`)}`,
+  }));
+  const row = message("attachment", { kind: "user", agentId: null, images });
+  const { container } = render(<MessageItem msg={row} agents={[]} />);
+  const attachments = [...container.querySelectorAll<HTMLImageElement>(".msg-images img")];
+  await Promise.all(attachments.map((image) => image.decode()));
+  for (const [width, height, maxWidth, maxHeight] of [
+    [1280, 844, 300, 200],
+    [390, 844, 200, 150],
+    [1280, 480, 200, 150],
+  ]) {
+    await page.viewport(width, height);
+    expect(attachments.map((image) => [box(image).width, box(image).height])).toEqual([
+      [maxWidth, maxWidth / 2],
+      [maxHeight / 2, maxHeight],
+    ]);
+  }
+});

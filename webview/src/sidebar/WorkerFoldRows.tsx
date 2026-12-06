@@ -140,7 +140,7 @@ export function WorkerFoldRows({
               <span className="events-toggle" aria-hidden="true">
                 ▸
               </span>
-              <span className="ws-idle-label">... ({idle.length})</span>
+              <span className="ws-idle-label clip">... ({idle.length})</span>
             </button>
             {foldable.length > 0 && (
               <button

@@ -34,7 +34,7 @@ export function AgentTasks({
       {outstandingBackgroundTasks(a).map((t) => (
         <div key={t.id} className="tp-task">
           <span className={`tp-type t-${t.type}`}>{TYPE_LABEL[t.type] ?? t.type}</span>
-          <span className="tp-desc" title={t.description}>
+          <span className="clip tp-desc" title={t.description}>
             {t.description || t.id}
           </span>
           {t.status === "queued" && <span className="tp-when">Queued</span>}
@@ -55,7 +55,7 @@ export function AgentTasks({
       {a.wake && (
         <div className="tp-task tp-wake">
           <span className="tp-type t-wake">wake-up</span>
-          <span className="tp-desc" title={a.wake.reason}>
+          <span className="clip tp-desc" title={a.wake.reason}>
             {a.wake.reason || "scheduled wake-up"}
           </span>
           <span className="tp-when">

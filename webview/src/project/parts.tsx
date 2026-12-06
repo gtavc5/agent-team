@@ -94,7 +94,7 @@ export function DetailHead({
       <button className="bp-back" aria-label="Back" onClick={close}>
         ‹
       </button>
-      <span className="bp-id">{id}</span>
+      <span className="clip bp-id">{id}</span>
       {children}
       <button
         className="side-panel-btn bp-close bp-detail-close"
@@ -143,5 +143,13 @@ export function FilterChip({
     >
       {label} <span className="bp-chip-count">{count}</span>
     </button>
+  );
+}
+
+export function brokenFile({ id, error }: { id: string; error: string }) {
+  return (
+    <div key={id} className="bp-broken">
+      <strong>{id}.toml</strong> cannot be read: {error}
+    </div>
   );
 }

@@ -39,7 +39,7 @@ const STATUS_COLORS = { danger: "var(--error)", warn: "var(--warning)", normal: 
 function StatusBar({ label, pct, extra }: { label: string; pct: number; extra?: string }) {
   return (
     <div className="status-item">
-      <span className="status-label">{label}</span>
+      <span className="clip status-label">{label}</span>
       <span className="status-value">
         <span
           className="status-bar"
@@ -241,7 +241,7 @@ export function SidebarDebug({
   return (
     <>
       <div className="sidebar-header">
-        <span className="sidebar-title">
+        <span className="sidebar-title clip">
           <span>Workspaces</span> {!connected && <span className="disconnected">offline</span>}
         </span>
         <span className="sidebar-actions">

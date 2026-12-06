@@ -147,6 +147,7 @@ it.each(viewports)(
     await focused(boardRail);
     await boardRail.click();
     const board = page.getByRole("dialog", { name: "Workbench objectives" });
+    expect(board.element().getAnimations().length).toBeGreaterThan(0);
     await expect.element(board.getByPlaceholder("Search objectives…")).toBeVisible();
     const search = box(board.getByPlaceholder("Search objectives…").element());
     const views = box(board.getByRole("group", { name: "View" }).element());
@@ -165,7 +166,10 @@ it.each(viewports)(
     const dependency = board.getByRole("button", { name: "Completed work" });
     (dependency.element() as HTMLElement).focus();
     await userEvent.keyboard("{Enter}");
-    await focused(board.getByRole("complementary", { name: "Completed work" }));
+    const detail = board.getByRole("complementary", { name: "Completed work" });
+    await focused(detail);
+    if (width === 390)
+      expect(bounds(detail.element())).toEqual(bounds(get(".bp-body", board.element())));
     await userEvent.tab();
     await focused(button(width === 390 ? "Back" : "Ask the lead", board));
     await escape();

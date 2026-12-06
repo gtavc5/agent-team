@@ -105,7 +105,7 @@ export function QuotaPanel({
                   <span className="quota-caret" aria-hidden="true">
                     ▸
                   </span>{" "}
-                  <span className="quota-name">{rowLabel}</span>{" "}
+                  <span className="clip quota-name">{rowLabel}</span>{" "}
                   <span className="quota-summary">
                     {waitingHint && <span className="quota-detail-meta">{waitingHint}</span>}
                     {isError && (

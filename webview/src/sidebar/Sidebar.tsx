@@ -152,7 +152,7 @@ function ArchiveHeader({
       <span className="events-toggle" aria-hidden="true">
         ▸
       </span>
-      <span className="ws-group-label">{label}</span>
+      <span className="clip ws-group-label">{label}</span>
       {count !== undefined && <span className="ws-group-count">{count}</span>}
       {children}
     </div>
@@ -415,7 +415,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
     // A project of archived sessions only (its lead archived too) has no live one.
     const git = (g.workspaces[0] ?? g.archived[0])?.git;
     const branch = git?.branch && !DEFAULT_BRANCH.test(git.branch) && (
-      <span className="ws-group-branch" title={gitTitle(git)}>
+      <span className="clip ws-group-branch" title={gitTitle(git)}>
         {git.branch}
       </span>
     );
@@ -477,7 +477,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
           ) : (
             <span className="ws-group-title">
               <span
-                className="ws-group-label"
+                className="clip ws-group-label"
                 {...(g.project &&
                   g.project.status !== "sealed" &&
                   p.onRenameProject && {
@@ -491,7 +491,10 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
                 {g.label}
               </span>
               {g.project?.status === "sealed" && (
-                <span className="ws-group-sealed" title={g.project.sealedReason ?? undefined}>
+                <span
+                  className="ws-group-sealed sealed-badge sealed-badge-pill"
+                  title={g.project.sealedReason ?? undefined}
+                >
                   Sealed
                 </span>
               )}

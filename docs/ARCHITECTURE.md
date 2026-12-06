@@ -43,6 +43,10 @@ Peers in a layer are independent. Session owns the host handle, panel tool and l
 | `webview/src/dev/`       | Debug snapshots, mock data and local replay tools.                                                                                                             |
 | `webview/src/fonts/`     | Bundled Sarasa Mono SC font subsets and styles.                                                                                                                |
 
+The eager CSS entry point, `webview/src/styles.css`, imports shared controls and
+subsystem styles in cascade order. The Board and Usage keep view-specific CSS
+in their lazy chunks and share eager rules with their loading surfaces.
+
 | Cross-package or tooling source | Owns                                                                                                                                                                                                         |
 | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `shared/`                       | Flat TypeScript contracts and host-message stream folding, shared across service and webview. No server startup or DOM.                                                                                      |

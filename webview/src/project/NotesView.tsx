@@ -264,7 +264,7 @@ export function FilePreview({
         <button className="bp-back bn-back" aria-label="Back" onClick={onClose}>
           ‹
         </button>
-        <span className="bn-path" title={view?.path ?? file.path}>
+        <span className="clip bn-path" title={view?.path ?? file.path}>
           <bdi>{file.path}</bdi>
         </span>
         {editor && view && view.kind !== "dir" && (
@@ -305,7 +305,7 @@ export function FilePreview({
                 {result.candidates.map((c) => (
                   <button key={c} className="dir-entry" onClick={() => onRef(c)}>
                     <FileIcon name={c.split("/").pop() ?? c} dir={false} />
-                    <span className="dir-entry-name">{c}</span>
+                    <span className="clip dir-entry-name">{c}</span>
                   </button>
                 ))}
               </div>
@@ -320,7 +320,7 @@ export function FilePreview({
                 onClick={() => onRef(`${file.path.replace(/\/$/, "")}/${e.name}`)}
               >
                 <FileIcon name={e.name} dir={e.dir} />
-                <span className="dir-entry-name">{e.name}</span>
+                <span className="clip dir-entry-name">{e.name}</span>
               </button>
             ))}
           </div>
