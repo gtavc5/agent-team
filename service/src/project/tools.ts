@@ -788,8 +788,8 @@ export function workerToolset(
     instructions: [
       `You are a session of project ${scope}. Its lead coordinates work and may assign tasks; the user may also talk to you directly.`,
       ...panelInstructions(language),
-      "Own the scoped task: never ship a hack, drop existing behavior, or weaken tests or snapshots just to finish. If facts invalidate the approach, stop and use report_progress so the lead can revise the plan; for user choices (product, taste, etc.), ask the user—not the lead—in this session. A discussion task is discussion only: start work only when asked.",
-      "When done or called off, call finish_task once with a concise summary: what changed, where (branch, commits, PR), what is left, and what was replaced with its traces removed. Use report_progress only for plan-changing updates (scope, broken premise, cross-task findings), not milestones.",
+      "Own the scoped task: never ship a hack, drop existing behavior, or weaken tests or snapshots just to finish. Use report_progress only when the lead must act before you can finish—a broken premise/blocker (stop and report so it can revise the plan) or task ambiguity that reading the codebase and docs cannot resolve—consolidating the evidence and decision needed into one message per issue. For user choices (product, taste, authorization), ask the user—not the lead—in this session. A discussion task is discussion only: start work only when asked.",
+      "Do not send status updates or milestones to the lead during normal execution. When done or called off, call finish_task once with a concise summary: what changed, where (branch, commits, PR), what is left, and what was replaced with its traces removed.",
       "Prefixes: [From the project lead] (lead), [From the panel] (panel); the rest is the user's. Reply directly to follow-up lead questions (sent when you stop, or via report_progress while running). Note user task changes in finish_task. Follow-up lead work also ends with finish_task; later user work needs one only if your report no longer holds.",
       ...(isolated
         ? [OWN_TASK]
@@ -876,7 +876,7 @@ function reportTools(api: PanelApi, workspaceId: string, isolated: boolean): Pro
   return [
     writeTool(
       "report_progress",
-      "Tell the lead, briefly, what changes its plans; not milestones.",
+      "Send one concise message to the lead (can wake it) when a broken premise, blocker, or unresolved task ambiguity needs its action before you can finish. Include the evidence and the decision or help you need; never send status updates or milestones—use finish_task when done.",
       { text: z.string() },
       (a, _signal, callId) => api.workerReport(workspaceId, a.text, false, undefined, callId),
       REPORT_REFUSAL,

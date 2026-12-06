@@ -185,13 +185,22 @@ describe("project role toolsets", () => {
           set.instructions,
         ),
       ).toBe(set === leadTools);
-      expect(/stop and use report_progress.*ask the user—not the lead/.test(set.instructions)).toBe(
+      expect(
+        /Use report_progress only when the lead must act.*ask the user—not the lead/.test(
+          set.instructions,
+        ),
+      ).toBe(set === workerTools || set === isolatedTools);
+      expect(/Do not send status updates or milestones to the lead/.test(set.instructions)).toBe(
         set === workerTools || set === isolatedTools,
       );
       for (const t of set.tools) expect(t.description.length, t.name).toBeLessThan(MCP_TEXT_LIMIT);
     }
     const startDesc = leadTools.tools.find((t) => t.name === "start_session")!.description;
     expect(startDesc).toMatch(/root cause is the deliverable.*needs no feature branch/);
+    const progressDesc = workerTools.tools.find((t) => t.name === "report_progress")!.description;
+    expect(progressDesc).toMatch(
+      /broken premise, blocker, or unresolved task ambiguity.*never send status updates or milestones/,
+    );
     // Measure the prompt, not the host's TMPDIR prefix. Keep project/notes paths in the budget.
     const size = (text: string) => text.replaceAll(h.base, `/tmp/${path.basename(h.base)}`).length;
     const assertPromptBudget = (role: "lead" | "worker", length: number, cap: number) => {
