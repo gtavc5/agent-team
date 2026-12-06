@@ -1096,6 +1096,186 @@ describe("codex app-server session", () => {
       "\n\nSecond.",
     ]);
   });
+
+  it("projects imageGeneration and sleep ThreadItems without leaking base64 payloads", async () => {
+    const usageJourneys: Array<{ kind: string; name: string }> = [];
+    const session = new CodexSession(
+      { cwd: "/tmp", backend: "codex", model: "gpt-6-astra" },
+      {
+        recordUsage: () => {},
+        recordJourney: (entry) => usageJourneys.push({ kind: entry.kind, name: entry.name }),
+      },
+    );
+    const events: StreamEvent[] = [];
+    session.on("event", (event: StreamEvent) => events.push(event));
+    await session.send("draw a diagram and wait");
+    server.startTurn("turn_1");
+
+    const emitItem = (phase: "started" | "completed", item: Record<string, unknown>) =>
+      server.notify(`item/${phase}`, { threadId: "thr_1", turnId: "turn_1", item });
+
+    const hugeBase64 = "A".repeat(200_000);
+    // 1. Completed with savedPath + revisedPrompt + huge base64 result (must not leak base64).
+    emitItem("started", {
+      type: "imageGeneration",
+      id: "ig_saved",
+      status: "in_progress",
+      revisedPrompt: null,
+      failure: null,
+      generationId: null,
+      result: "",
+    });
+    emitItem("completed", {
+      type: "imageGeneration",
+      id: "ig_saved",
+      status: "completed",
+      revisedPrompt: "Minimalist architecture diagram",
+      failure: null,
+      savedPath: "/tmp/generated/arch.png",
+      generationId: "gen_1",
+      result: hugeBase64,
+    });
+
+    // 2. Completed with inline base64 only (no savedPath/fileId) -> decoded size summary only.
+    emitItem("started", {
+      type: "imageGeneration",
+      id: "ig_inline",
+      status: "in_progress",
+      revisedPrompt: "Sunset over harbor",
+      failure: null,
+      generationId: null,
+      result: "",
+    });
+    emitItem("completed", {
+      type: "imageGeneration",
+      id: "ig_inline",
+      status: "completed",
+      revisedPrompt: "Sunset over harbor",
+      failure: null,
+      generationId: "gen_2",
+      result: hugeBase64,
+    });
+
+    // 3. Completed with fileId variant.
+    emitItem("started", {
+      type: "imageGeneration",
+      id: "ig_file",
+      status: "in_progress",
+      revisedPrompt: null,
+      failure: null,
+      generationId: null,
+      fileId: "",
+    });
+    emitItem("completed", {
+      type: "imageGeneration",
+      id: "ig_file",
+      status: "completed",
+      revisedPrompt: null,
+      failure: null,
+      generationId: "gen_3",
+      fileId: "file_abc123",
+    });
+
+    // 4. Failed with usageLimitExceeded and plain status failure.
+    emitItem("started", {
+      type: "imageGeneration",
+      id: "ig_limit",
+      status: "in_progress",
+      revisedPrompt: null,
+      failure: null,
+      generationId: null,
+      result: "",
+    });
+    emitItem("completed", {
+      type: "imageGeneration",
+      id: "ig_limit",
+      status: "failed",
+      revisedPrompt: null,
+      failure: { type: "usageLimitExceeded", limitId: "images", resetsAt: 1796500000 },
+      generationId: null,
+      result: "",
+    });
+    emitItem("started", {
+      type: "imageGeneration",
+      id: "ig_failed",
+      status: "in_progress",
+      revisedPrompt: "Line 1\nLine 2",
+      failure: null,
+      generationId: null,
+      result: "",
+    });
+    emitItem("completed", {
+      type: "imageGeneration",
+      id: "ig_failed",
+      status: "failed",
+      revisedPrompt: null,
+      failure: null,
+      generationId: null,
+      result: "",
+    });
+
+    // 5. Interruptible sleep item.
+    emitItem("started", { type: "sleep", id: "sleep_1", durationMs: 5000 });
+    emitItem("completed", { type: "sleep", id: "sleep_1", durationMs: 5000 });
+
+    server.completeTurn("completed", null, "turn_1");
+    await flush();
+
+    const byId = (kind: StreamEvent["kind"], id: string) =>
+      events.find((e) => e.kind === kind && e.toolUseId === id);
+
+    expect(byId("tool_use", "ig_saved")).toMatchObject({
+      toolName: "ImageGeneration",
+      content: "**ImageGeneration**",
+    });
+    expect(byId("tool_result", "ig_saved")).toMatchObject({
+      content: "Saved to /tmp/generated/arch.png\nRevised prompt: Minimalist architecture diagram",
+    });
+    expect(byId("tool_result", "ig_saved")?.isError).toBeUndefined();
+
+    expect(byId("tool_use", "ig_inline")).toMatchObject({
+      toolName: "ImageGeneration",
+      content: "**ImageGeneration** Sunset over harbor",
+    });
+    expect(byId("tool_result", "ig_inline")).toMatchObject({
+      content: "Revised prompt: Sunset over harbor\nImage data (146 KB)",
+    });
+
+    expect(byId("tool_result", "ig_file")).toMatchObject({
+      content: "File ID: file_abc123",
+    });
+
+    expect(byId("tool_result", "ig_limit")).toMatchObject({
+      isError: true,
+      content: `Usage limit exceeded (images), resets at ${new Date(1796500000 * 1000).toISOString()}`,
+    });
+    expect(byId("tool_use", "ig_failed")).toMatchObject({
+      toolName: "ImageGeneration",
+      content: "**ImageGeneration**\nLine 1\nLine 2",
+    });
+    expect(byId("tool_result", "ig_failed")).toMatchObject({
+      isError: true,
+      content: "Image generation failed",
+    });
+
+    expect(byId("tool_use", "sleep_1")).toMatchObject({
+      toolName: "Sleep",
+      content: "**Sleep** 5s",
+    });
+    expect(byId("tool_result", "sleep_1")).toMatchObject({
+      content: "done",
+    });
+    expect(byId("tool_result", "sleep_1")?.isError).toBeUndefined();
+
+    // Base64 payload must never appear in any projected StreamEvent.
+    expect(JSON.stringify(events)).not.toContain("AAAA".repeat(16));
+    expect(usageJourneys).toEqual(
+      expect.arrayContaining([
+        { kind: "tool", name: "ImageGeneration" },
+        { kind: "tool", name: "Sleep" },
+      ]),
+    );
+  });
 });
 
 describe("codex session races", () => {

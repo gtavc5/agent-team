@@ -109,7 +109,7 @@ const ACTION_LABEL: Record<string, string> = {
   finish_task: "Task finished",
 };
 
-// A panel call as the panel renders it (claude.ts formatPanelTool): the
+// A panel call as the panel renders it (session/types.ts formatPanelTool): the
 // line after the tool's name (a title, an id), then the quoted text (a
 // task, a message, a report).
 function actionParts(content: string): { head: string; quote: string } {

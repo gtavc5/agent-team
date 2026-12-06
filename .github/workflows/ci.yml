@@ -35,6 +35,15 @@ jobs:
           node-version: 26
           cache: npm
       - run: npm ci
+      - name: Resolve Playwright version
+        id: playwright
+        run: node -e "const fs = require('node:fs'); const version = require('./node_modules/playwright-core/package.json').version; if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, 'version=' + version + '\n');"
+      - name: Cache Playwright Chromium
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ms-playwright
+          key: playwright-chromium-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}
       - if: runner.os == 'Linux'
         run: |
           npm install -g @earendil-works/pi-coding-agent@1.7.0
@@ -42,8 +51,16 @@ jobs:
           printf '%s\n' '{"packages":["npm:pi-subagents"]}' > "$HOME/.pi/agent/settings.json"
       - if: runner.os == 'Linux'
         run: npm run check
-      - if: runner.os == 'Linux'
-        run: npx playwright install --with-deps chromium
+      - if: runner.os == 'Linux' && steps.playwright-cache.outputs.cache-hit == 'true'
+        name: Install Playwright Linux system deps
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ms-playwright
+        run: npx playwright install-deps chromium
+      - if: runner.os == 'Linux' && steps.playwright-cache.outputs.cache-hit != 'true'
+        name: Install Playwright Chromium headless shell
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ms-playwright
+        run: npx playwright install --with-deps --only-shell chromium
       - if: runner.os == 'Linux'
         name: Prove missing Pi fails closed
         run: |
@@ -51,5 +68,6 @@ jobs:
           grep -F 'Pi E2E requires the pi binary' "$RUNNER_TEMP/pi-negative.log"
       - run: npm run test:ci
         env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ms-playwright
           YAAT_CI_CHECK: ${{ runner.os == 'Windows' && '1' || '' }}
-          YAAT_CI_INSTALL_CHROMIUM: ${{ runner.os == 'Windows' && '1' || '' }}
+          YAAT_CI_INSTALL_CHROMIUM: ${{ runner.os == 'Windows' && steps.playwright-cache.outputs.cache-hit != 'true' && '1' || '' }}

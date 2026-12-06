@@ -5,11 +5,12 @@ import { join } from "node:path";
 import {
   chromium,
   type Browser,
+  type BrowserContext,
   type BrowserContextOptions,
   type ConsoleMessage,
   type Page,
 } from "playwright";
-import { expect } from "vitest";
+import { afterAll, expect } from "vitest";
 import { ensureWebviewBuilt } from "../../../scripts/browser-harness";
 import { seedDemo, type SeedDemoResult } from "../../../scripts/seed-demo";
 import { Server } from "../../src/server/server";
@@ -20,6 +21,24 @@ type PageOptions = BrowserContextOptions & {
   timeout: number;
   ignoreConsoleError?: (message: ConsoleMessage, origin: string) => boolean;
 };
+
+let sharedBrowser: Promise<Browser> | undefined;
+
+async function acquireBrowser(): Promise<Browser> {
+  if (sharedBrowser) {
+    const existing = await sharedBrowser.catch(() => undefined);
+    if (existing?.isConnected()) return existing;
+    sharedBrowser = undefined;
+  }
+  sharedBrowser = chromium.launch();
+  return sharedBrowser;
+}
+
+afterAll(async () => {
+  const browser = await sharedBrowser?.catch(() => undefined);
+  sharedBrowser = undefined;
+  await browser?.close();
+});
 
 export async function runDemoJourney(
   prefix: string,
@@ -34,16 +53,16 @@ export async function runDemoJourney(
   const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
   const previousHost = process.env.AGENT_TEAM_HOST;
   let server: Server | undefined;
-  let browser: Browser | undefined;
+  let context: BrowserContext | undefined;
   try {
-    const seed = seedDemo(dir, { quiet: true, writeConfig: true });
+    const seed = seedDemo(dir, { quiet: true, writeConfig: true, lightweightRepo: true });
     prepare?.(dir, seed);
     closeHistory(dir);
     process.env.AGENT_TEAM_HOST = "127.0.0.1";
     server = new Server(0, dir, join(__dirname, "../../../dist/webview"));
     const origin = `http://127.0.0.1:${await server.listening}`;
-    browser = await chromium.launch();
-    const context = await browser.newContext(options);
+    const browser = await acquireBrowser();
+    context = await browser.newContext(options);
     const errors: string[] = [];
     context.on("page", (page) => {
       page.on("console", (message) => {
@@ -58,7 +77,7 @@ export async function runDemoJourney(
     expect(errors, "Chromium errors").toEqual([]);
   } finally {
     try {
-      await browser?.close();
+      await context?.close();
     } finally {
       try {
         await server?.close();

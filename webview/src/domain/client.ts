@@ -211,7 +211,7 @@ export interface Message {
   thinking?: ThinkingStats;
   // History pages arrive as summaries; full events load on first expand.
   detail?: "summary";
-  // Text is client-only; the timestamps also arrive in streaming snapshots.
+  // Transient live-streaming state: bounded liveThinking and timestamps arrive in streaming snapshots.
   liveThinking?: string;
   // Keep the body in place until the separately batched thinking event arrives.
   closingThinking?: string;

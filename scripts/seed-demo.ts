@@ -46,6 +46,9 @@ export interface SeedDemoOptions {
   quiet?: boolean;
   // Write a minimal config.toml if absent (used by automated E2E/benchmark runs).
   writeConfig?: boolean;
+  // Initialize a minimal local Git repository with the same worktree topology instead of
+  // cloning the full YAAT repo (for journey tests that do not inspect full repo files).
+  lightweightRepo?: boolean;
 }
 
 export interface SeedDemoResult {
@@ -142,15 +145,26 @@ type = "local"
 
   function populate(): SeedDemoResult {
     ensurePrivateDir(demo, base);
-    git("clone", "--quiet", "--no-hardlinks", ROOT, repo);
-    // Agents here must not push to the real repository.
-    git("-C", repo, "remote", "remove", "origin");
-    // Only the remote-free Demo clone has these four intentional root fixtures.
-    fs.appendFileSync(
-      path.join(repo, ".gitignore"),
-      "\n!/WAKE-TIME.md\n!/FILE-ROUTES.md\n!/NOTES.md\n!/fresh.txt\n",
-    );
-    seedCommit(repo, "demo", "demo@localhost", ".gitignore", "Allow Demo journey fixtures");
+    if (options.lightweightRepo) {
+      fs.mkdirSync(path.join(repo, "webview", "src"), { recursive: true });
+      git("init", "--quiet", "-b", "demo-base", repo);
+      fs.writeFileSync(
+        path.join(repo, ".gitignore"),
+        "!/WAKE-TIME.md\n!/FILE-ROUTES.md\n!/NOTES.md\n!/fresh.txt\n",
+      );
+      fs.writeFileSync(path.join(repo, "webview", "src", "styles.css"), "/* demo */\n");
+      seedCommit(repo, "demo", "demo@localhost", ".", "Allow Demo journey fixtures");
+    } else {
+      git("clone", "--quiet", "--no-hardlinks", ROOT, repo);
+      // Agents here must not push to the real repository.
+      git("-C", repo, "remote", "remove", "origin");
+      // Only the remote-free Demo clone has these four intentional root fixtures.
+      fs.appendFileSync(
+        path.join(repo, ".gitignore"),
+        "\n!/WAKE-TIME.md\n!/FILE-ROUTES.md\n!/NOTES.md\n!/fresh.txt\n",
+      );
+      seedCommit(repo, "demo", "demo@localhost", ".gitignore", "Allow Demo journey fixtures");
+    }
     let baseBranch = git("-C", repo, "rev-parse", "--abbrev-ref", "HEAD").toString("utf-8").trim();
     if (!baseBranch || baseBranch === "HEAD") {
       baseBranch = "demo-base";

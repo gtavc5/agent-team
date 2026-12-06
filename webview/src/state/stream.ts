@@ -1,4 +1,5 @@
 import type { StreamEvent, Message } from "../domain/client";
+import { appendLiveThinking } from "../../../shared/stream-events";
 import { StreamProjection } from "../../../shared/stream-projection";
 import { isSubagentEvent } from "../domain/streamEvents";
 
@@ -54,13 +55,13 @@ function liveThinkingAfter(m: Message, evts: StreamEvent[]): LiveTiming {
       text = undefined;
       since = undefined;
     } else if (e.startedAt != null) {
-      text = (e.startedAt === since ? (text ?? "") : "") + e.content;
+      text = appendLiveThinking(e.startedAt === since ? (text ?? "") : "", e.content ?? "");
       since = e.startedAt;
     } else if (text == null || !e.content) {
-      text = e.content ?? "";
+      text = appendLiveThinking("", e.content ?? "");
       since = !e.content ? Date.now() : (since ?? Date.now());
     } else {
-      text += e.content;
+      text = appendLiveThinking(text, e.content);
     }
   }
   return {
@@ -168,9 +169,11 @@ function reconcileMessage(cur: Message, next: Message): Message {
     const { detail: _summary, ...rest } = next;
     return { ...rest, events: cur.events };
   }
-  // Keep a locally received prefix only if the server is still on that block.
+  // Prefer the server's bounded liveThinking buffer when present; fall back to
+  // a locally received prefix only when a snapshot omits liveThinking.
   if (
     next.status === "streaming" &&
+    next.liveThinking == null &&
     next.liveThinkingSince != null &&
     next.liveThinkingSince === cur.liveThinkingSince &&
     cur.liveThinking != null

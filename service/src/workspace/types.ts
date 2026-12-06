@@ -116,6 +116,8 @@ export interface Message {
   // "summary" when the events carry only chips/counts (history pages); the
   // full events arrive via load_message_details.
   detail?: "summary";
+  // Transient live-streaming fields: included in streaming snapshots, never persisted.
+  liveThinking?: string;
   liveThinkingSince?: number;
   waitingSince?: number;
 }

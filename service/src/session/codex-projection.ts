@@ -143,6 +143,15 @@ export class CodexStreamProjector {
         // The path on the call is the useful payload; the empty result still
         // settles its timer and pairs with the tool_use in every projection.
         return this.toolResult(item, "");
+      case "imageGeneration": {
+        if (started) return this.toolUse(item, "ImageGeneration", imageGenerationUseContent(item));
+        const { content, isError } = imageGenerationResult(item);
+        return this.toolResult(item, content, isError);
+      }
+      case "sleep":
+        if (started)
+          return this.toolUse(item, "Sleep", `**Sleep** ${formatSleepDuration(item.durationMs)}`);
+        return this.toolResult(item, "done");
       case "collabAgentToolCall":
         if (started)
           return this.toolUse(
@@ -303,4 +312,65 @@ function commandText(item: Extract<ThreadItem, { type: "commandExecution" }>): s
 function changeList(changes: Array<{ path: string; kind: { type: string } }>): string {
   const mark = (t: string) => (t === "add" ? "+" : t === "delete" ? "-" : "~");
   return changes.map((c) => `${mark(c.kind.type)} ${c.path}`).join("\n");
+}
+
+function imageGenerationUseContent(item: Extract<ThreadItem, { type: "imageGeneration" }>): string {
+  const prompt = item.revisedPrompt?.trim();
+  if (!prompt) return "**ImageGeneration**";
+  return prompt.includes("\n") ? `**ImageGeneration**\n${prompt}` : `**ImageGeneration** ${prompt}`;
+}
+
+function imageGenerationResult(item: Extract<ThreadItem, { type: "imageGeneration" }>): {
+  content: string;
+  isError: boolean;
+} {
+  const isError = item.failure != null || (item.status !== "" && item.status !== "completed");
+  const lines: string[] = [];
+  if (item.failure) {
+    if (item.failure.type === "usageLimitExceeded") {
+      const reset =
+        typeof item.failure.resetsAt === "number" &&
+        Number.isFinite(item.failure.resetsAt) &&
+        item.failure.resetsAt > 0
+          ? `, resets at ${new Date(item.failure.resetsAt * 1000).toISOString()}`
+          : "";
+      lines.push(`Usage limit exceeded (${item.failure.limitId})${reset}`);
+    } else {
+      lines.push(`Image generation failed (${String(item.failure.type)})`);
+    }
+  } else if (isError) {
+    lines.push(`Image generation ${item.status}`);
+  }
+  if (item.savedPath) lines.push(`Saved to ${item.savedPath}`);
+  const prompt = item.revisedPrompt?.trim();
+  if (prompt) lines.push(`Revised prompt: ${prompt}`);
+  if (item.fileId) {
+    lines.push(`File ID: ${item.fileId}`);
+  } else if (!isError && !item.savedPath && item.result) {
+    // Never dump raw base64 image payloads into transcript text; report decoded size instead.
+    const bytes = estimateBase64Bytes(item.result);
+    if (bytes > 0) lines.push(`Image data (${formatByteSize(bytes)})`);
+  }
+  if (lines.length === 0) lines.push(item.status || "completed");
+  return { content: lines.join("\n"), isError };
+}
+
+function estimateBase64Bytes(raw: string): number {
+  const comma = raw.startsWith("data:") ? raw.indexOf(",") : -1;
+  const body = (comma >= 0 ? raw.slice(comma + 1) : raw).replace(/\s+/g, "");
+  if (!body.length) return 0;
+  const padding = body.endsWith("==") ? 2 : body.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((body.length * 3) / 4) - padding);
+}
+
+function formatByteSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatSleepDuration(durationMs: number): string {
+  if (!Number.isFinite(durationMs) || durationMs < 0) return "0ms";
+  if (durationMs >= 1000 && durationMs % 1000 === 0) return `${durationMs / 1000}s`;
+  return `${durationMs}ms`;
 }

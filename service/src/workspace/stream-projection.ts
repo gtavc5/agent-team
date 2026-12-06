@@ -1,3 +1,4 @@
+import { appendLiveThinking } from "../../../shared/stream-events";
 import { isOutstandingSubagentStatus } from "../../../shared/subagent-status";
 import {
   clearsRetry,
@@ -308,6 +309,8 @@ function updateLiveTiming(msg: Message, event: StreamEvent): StreamEvent {
   if (msg.status !== "streaming" || event.kind === "subagent_enrichment") return event;
   if (event.kind === "thinking_delta" && event.durationMs == null) {
     const startedAt = event.startedAt ?? msg.liveThinkingSince ?? Date.now();
+    const prev = msg.liveThinkingSince === startedAt ? (msg.liveThinking ?? "") : "";
+    msg.liveThinking = appendLiveThinking(prev, event.content ?? "");
     msg.liveThinkingSince = startedAt;
     delete msg.waitingSince;
     return { ...event, startedAt, waitingSince: null };
@@ -322,6 +325,7 @@ function updateLiveTiming(msg: Message, event: StreamEvent): StreamEvent {
     if (msg.liveThinkingSince != null || event.kind === "subagent_progress") return event;
   }
   const wasThinking = msg.liveThinkingSince != null;
+  delete msg.liveThinking;
   delete msg.liveThinkingSince;
   const hasWork = msg.events?.some(
     (e) =>
@@ -341,12 +345,14 @@ function updateLiveTiming(msg: Message, event: StreamEvent): StreamEvent {
 }
 
 export function clearLiveTiming(msg: Message): void {
+  delete msg.liveThinking;
   delete msg.liveThinkingSince;
   delete msg.waitingSince;
 }
 
 export function withoutLiveTiming(msg: Message): Message {
-  if (msg.liveThinkingSince == null && msg.waitingSince == null) return msg;
+  if (msg.liveThinking == null && msg.liveThinkingSince == null && msg.waitingSince == null)
+    return msg;
   const copy = { ...msg };
   clearLiveTiming(copy);
   return copy;

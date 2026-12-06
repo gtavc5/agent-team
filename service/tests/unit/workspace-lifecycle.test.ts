@@ -1,4 +1,5 @@
 import { describe, it, expect, onTestFinished, vi } from "vitest";
+import { LIVE_THINKING_MAX_CHARS } from "../../../shared/stream-events";
 import { summarizeMessage } from "../../src/workspace/summary";
 import { FakeHost, FakeSession } from "./fakes";
 import {
@@ -172,7 +173,7 @@ it.each(["turn", "subagent"])(
   },
 );
 
-it("snapshots the active timer but not live thinking or transient persistence", async () => {
+it("snapshots the active timer and bounded live thinking without persisting transient fields", async () => {
   const clock = vi.spyOn(Date, "now").mockReturnValue(1000);
   onTestFinished(() => {
     clock.mockRestore();
@@ -189,9 +190,11 @@ it("snapshots the active timer but not live thinking or transient persistence", 
   emit({ kind: "thinking_delta", content: "draft", startedAt: 7500 });
   emit({ kind: "thinking_delta", content: " more" });
   expect(timing()).toEqual([undefined, 7500]);
-  expect(JSON.stringify(summarizeMessage(reply))).not.toContain("draft");
+  expect(summarizeMessage(reply).liveThinking).toBe("draft more");
+  expect(JSON.stringify(ws.getState())).not.toContain("liveThinking");
   expect(JSON.stringify(ws.getState())).not.toContain("liveThinkingSince");
   emit({ kind: "thinking", content: "finished", durationMs: 500 });
+  expect(summarizeMessage(reply).liveThinking).toBeUndefined();
   emit({ kind: "tool_use", content: "Read", toolUseId: "read" });
   const before = reply.events!;
   emit({ kind: "thinking_tokens", content: "", tokens: 42 });
@@ -206,10 +209,41 @@ it("snapshots the active timer but not live thinking or transient persistence", 
   expect(JSON.stringify(ws.getState())).not.toContain("waitingSince");
   emit({ kind: "result", content: "" });
   expect(timing()).toEqual([undefined, undefined]);
+  expect(summarizeMessage(reply).liveThinking).toBeUndefined();
   expect(reply.events?.map((e) => [e.kind, e.tokens, e.durationMs])).toEqual([
     ["thinking", 42, 500],
     ["tool_use", undefined, undefined],
   ]);
+  await ws.dispose();
+});
+
+it("bounds in-flight liveThinking to the latest tail and clears it on block or turn end", async () => {
+  const { ws, emit } = makeWorkspace();
+  await ws.sendMessage("go");
+  const reply = ws.messages.find((m) => m.kind === "agent")!;
+  const head = "a".repeat(LIVE_THINKING_MAX_CHARS + 200);
+  const tail = "\n[Antigravity tool: read_file]";
+  emit({ kind: "thinking_delta", content: "", startedAt: 5000 });
+  expect(summarizeMessage(reply)).toMatchObject({ liveThinking: "", liveThinkingSince: 5000 });
+  emit({ kind: "thinking_delta", content: head, startedAt: 5000 });
+  emit({ kind: "thinking_delta", content: tail, startedAt: 5000 });
+  const snap = summarizeMessage(reply);
+  expect(snap.liveThinkingSince).toBe(5000);
+  expect(snap.liveThinking!.length).toBeLessThanOrEqual(LIVE_THINKING_MAX_CHARS);
+  expect(snap.liveThinking!.startsWith("…")).toBe(true);
+  expect(snap.liveThinking!.endsWith(tail)).toBe(true);
+  expect(JSON.stringify(ws.getState())).not.toContain("Antigravity tool");
+  // Closing thinking_delta clears the transient buffer immediately.
+  emit({ kind: "thinking_delta", content: "", durationMs: 2500 });
+  expect(summarizeMessage(reply).liveThinking).toBeUndefined();
+  expect(summarizeMessage(reply).liveThinkingSince).toBeUndefined();
+  // Starting a new thinking block and finishing the turn also clears liveThinking.
+  emit({ kind: "thinking_delta", content: "second block", startedAt: 9000 });
+  expect(summarizeMessage(reply).liveThinking).toBe("second block");
+  emit({ kind: "result", content: "" });
+  expect(summarizeMessage(reply).liveThinking).toBeUndefined();
+  expect(summarizeMessage(reply).liveThinkingSince).toBeUndefined();
+  await ws.dispose();
 });
 
 describe("Workspace model switching", () => {

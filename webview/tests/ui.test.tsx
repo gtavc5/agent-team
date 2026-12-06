@@ -464,4 +464,34 @@ describe("live thinking", () => {
     fireEvent.click(b.getByRole("button", { name: "Expand steps" }));
     expect(b.getByText("Next check.")).toBeTruthy();
   });
+
+  it("renders identical expand caret and live thinking body on continuous stream and fresh snapshot", () => {
+    vi.setSystemTime(30_000);
+    const acpProgress = "[Antigravity tool: read_file]\nChecking stream projection.";
+    const streamed = applyEventsToMessage(live(), [thought(acpProgress, 26_000)]);
+    const snapshot = live({
+      detail: "summary",
+      liveThinking: streamed.liveThinking,
+      liveThinkingSince: streamed.liveThinkingSince,
+    });
+    const continuous = render(viewMessage(streamed));
+    const fresh = render(viewMessage(snapshot));
+    expect(fresh.container.querySelector(".step-header")?.textContent).toBe(
+      continuous.container.querySelector(".step-header")?.textContent,
+    );
+    const continuousExpand = continuous.container.querySelector(
+      'button[aria-label="Expand steps"]',
+    );
+    const freshExpand = fresh.container.querySelector('button[aria-label="Expand steps"]');
+    expect(continuousExpand).not.toBeNull();
+    expect(freshExpand).not.toBeNull();
+    fireEvent.click(continuousExpand!);
+    fireEvent.click(freshExpand!);
+    expect(fresh.container.querySelector(".live-thinking")?.textContent).toBe(
+      continuous.container.querySelector(".live-thinking")?.textContent,
+    );
+    expect(fresh.container.querySelector(".live-thinking")?.textContent).toContain(
+      "[Antigravity tool: read_file]",
+    );
+  });
 });

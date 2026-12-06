@@ -294,6 +294,17 @@ export interface DynamicToolCallResponse {
   success: boolean;
 }
 
+export interface ImageGenerationFailure {
+  type: "usageLimitExceeded";
+  limitId: string;
+  resetsAt: number | null;
+}
+
+export interface ImageGenerationInputImage {
+  path: string;
+  sha256: string;
+}
+
 export type ThreadItem = { id: string } & (
   | { type: "userMessage"; clientId: string | null; content: unknown[] }
   | { type: "agentMessage"; text: string }
@@ -346,6 +357,19 @@ export type ThreadItem = { id: string } & (
     }
   | { type: "webSearch"; query: string }
   | { type: "imageView"; path: string }
+  | {
+      type: "imageGeneration";
+      status: string;
+      revisedPrompt: string | null;
+      transparentBackground?: boolean;
+      failure: ImageGenerationFailure | null;
+      savedPath?: string;
+      inputImages?: ImageGenerationInputImage[];
+      generationId: string | null;
+      fileId?: string;
+      result?: string;
+    }
+  | { type: "sleep"; durationMs: number }
   | { type: "plan"; text: string }
   | { type: "contextCompaction" }
 );

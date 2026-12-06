@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { LIVE_THINKING_MAX_CHARS } from "../../shared/stream-events";
 import { StreamProjection } from "../../shared/stream-projection";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
@@ -272,6 +273,16 @@ describe("mergeLatestPage", () => {
       liveThinking: "so far",
       liveThinkingSince: 1_000,
     });
+    // Server snapshot with liveThinking supersedes a stale client prefix collected before disconnect.
+    const fresher = msg({
+      detail: "summary",
+      liveThinking: "so far\n[Antigravity tool: read_file]",
+      liveThinkingSince: 1_000,
+    });
+    expect(mergeLatestPage([cur], [fresher])[0]).toMatchObject({
+      liveThinking: "so far\n[Antigravity tool: read_file]",
+      liveThinkingSince: 1_000,
+    });
     const afterPause = { ...next, liveThinkingSince: undefined, waitingSince: 2_000 };
     expect(mergeLatestPage([cur], [afterPause])[0]).toEqual(afterPause);
     const newBlock = { ...next, liveThinkingSince: 3_000 };
@@ -405,5 +416,31 @@ describe("live thinking", () => {
       liveThinking: "next",
       events: [read],
     });
+  });
+
+  it("bounds liveThinking identically across continuous streaming and snapshot reconnect", () => {
+    const first = ev("thinking_delta", {
+      content: "x".repeat(LIVE_THINKING_MAX_CHARS + 50),
+      startedAt: 1_000,
+    });
+    const second = ev("thinking_delta", {
+      content: "\n[Antigravity tool: bash]",
+      startedAt: 1_000,
+    });
+    const continuous = applyEventsToMessage(msg(), [first, second]);
+    expect(continuous.liveThinking!.length).toBeLessThanOrEqual(LIVE_THINKING_MAX_CHARS);
+    expect(continuous.liveThinking!.startsWith("…")).toBe(true);
+    expect(continuous.liveThinking!.endsWith("\n[Antigravity tool: bash]")).toBe(true);
+
+    // Reconnect mid-stream from the server snapshot after `first`, then receive `second` live.
+    const mid = applyEventsToMessage(msg(), [first]);
+    const snapshot = msg({
+      detail: "summary",
+      liveThinking: mid.liveThinking,
+      liveThinkingSince: 1_000,
+    });
+    const reconnected = applyEventsToMessage(mergeLatestPage([], [snapshot])[0], [second]);
+    expect(reconnected.liveThinking).toBe(continuous.liveThinking);
+    expect(reconnected.liveThinkingSince).toBe(continuous.liveThinkingSince);
   });
 });

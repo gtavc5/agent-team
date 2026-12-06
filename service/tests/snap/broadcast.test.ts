@@ -54,6 +54,12 @@ async function captureBroadcast(backend: Backend, rec: Recording, fixture: Fixtu
           clientFold(frames, "each").msgs.find((m) => m.id === frame.messageId)?.waitingSince,
         ).toBe(args[1].waitingSince);
       }
+      if (frame.event.kind === "thinking_delta") {
+        const live = clientFold(frames, "each").msgs.find((m) => m.id === frame.messageId);
+        const snapshot = summarizeMessage(args[1]);
+        expect(snapshot.liveThinking).toBe(live?.liveThinking);
+        expect(snapshot.liveThinkingSince).toBe(live?.liveThinkingSince);
+      }
     },
     onMessageDone: (_ws, messageId, status, content, events, patch) =>
       frames.push({
@@ -192,21 +198,28 @@ describe("broadcast parity", () => {
         item.content = [];
       }
     }
-    const clocks: Array<[number, number | undefined, number | undefined]> = [];
-    await replaySnap("codex", rec, await loadFixture("codex", "tools"), {
+    const clocks: Array<[number, number | undefined, number | undefined, string | undefined]> = [];
+    let expectedLive = "";
+    const { workspaceState } = await replaySnap("codex", rec, await loadFixture("codex", "tools"), {
       onNewMessage: () => {},
       onMessageDone: () => {},
       onStreamEvent(_id, message, event) {
         if (event.kind !== "thinking_delta") return;
         const row = summarizeMessage(message);
-        clocks.push([Date.now(), row.liveThinkingSince, row.waitingSince]);
-        if (event.content) expect(JSON.stringify(row)).not.toContain(event.content);
+        clocks.push([Date.now(), row.liveThinkingSince, row.waitingSince, row.liveThinking]);
+        if (event.durationMs == null) {
+          expectedLive += event.content;
+          expect(row.liveThinking).toBe(expectedLive);
+        } else {
+          expect(row.liveThinking).toBeUndefined();
+        }
       },
     });
     const [start, end] = boundaries;
-    expect(clocks[0]).toEqual([start, start, undefined]);
+    expect(clocks[0]).toEqual([start, start, undefined, ""]);
     expect(clocks.slice(1, -1).map(([, since]) => since)).toEqual([start]);
-    expect(clocks.at(-1)).toEqual([end, undefined, end]);
+    expect(clocks.at(-1)).toEqual([end, undefined, end, undefined]);
+    expect(JSON.stringify(workspaceState)).not.toContain("liveThinking");
   });
 
   it.each([
