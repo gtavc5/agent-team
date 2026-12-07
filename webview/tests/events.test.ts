@@ -2,7 +2,7 @@
 import { describe, it, expect } from "vitest";
 import { splitEvents, timelineBlocks, hasOutstandingSubagents } from "../src/chat/events";
 import { originLabel as chatOriginLabel } from "../src/chat/messages";
-import { originLabel } from "../src/domain/client";
+import { originLabel } from "../src/workspace/originLabel";
 import { streamEvent as ev, subagentEvent } from "./helpers/fixtures";
 
 const start = (taskId: string) =>
@@ -106,7 +106,7 @@ describe("timelineBlocks", () => {
   });
 });
 
-it("defines originLabel in domain/client and re-exports it for chat callers", () => {
+it("shares the localized originLabel and re-exports it for chat callers", () => {
   expect(chatOriginLabel).toBe(originLabel);
   const origin = { workspaceId: "workspace", name: "Alpha" };
   expect(originLabel({ ...origin, role: "lead" })).toBe("Lead");

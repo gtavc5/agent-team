@@ -1,8 +1,10 @@
+import { setServerLanguage } from "../ui/i18n";
 import {
   createContext,
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useRef,
   useSyncExternalStore,
   type ReactNode,
@@ -32,7 +34,18 @@ export function ServerProvider({
     return () => client.stop();
   }, [client, externalClient]);
 
-  return <ServerClientContext.Provider value={client}>{children}</ServerClientContext.Provider>;
+  return (
+    <ServerClientContext.Provider value={client}>
+      <ServerLanguage />
+      {children}
+    </ServerClientContext.Provider>
+  );
+}
+
+function ServerLanguage() {
+  const language = useServerSelector((s) => s.user.language);
+  useLayoutEffect(() => setServerLanguage(language), [language]);
+  return null;
 }
 
 export function useServerClient(): ServerClient {

@@ -1,3 +1,4 @@
+import type { DiscussionLabel } from "../../../shared/room-targets";
 import type { SubagentStatus } from "../../../shared/subagent-status";
 import type { ContextUsage } from "../../../shared/context-usage";
 import type { ScheduledMessage } from "../../../shared/schedule";
@@ -57,12 +58,6 @@ export interface MessageOrigin {
   name: string;
   role: "lead" | "worker" | "peer" | "panel";
   projectId?: string;
-}
-
-export function originLabel(from: MessageOrigin): string {
-  if (from.role === "lead") return "Lead";
-  if (from.role === "panel") return `Panel: ${from.name}`;
-  return from.role === "peer" ? `${from.name} (lead)` : from.name;
 }
 
 export interface MessageQuote {
@@ -197,6 +192,7 @@ export interface Message {
   // The delivery status already revealed by the workspace.
   pendingDelivery?: "starting" | "sending";
   replyTo?: string;
+  discussion?: DiscussionLabel;
   // Being sent into the running turn; not yet proof the agent read it.
   steering?: boolean;
   canPromote?: boolean;
@@ -292,6 +288,7 @@ export interface Workspace {
   projectLink?: ProjectLink;
   // A worker stopped on the user's reply (its task asked them something).
   awaitsUser?: boolean;
+  awaitsUserPrompt?: string;
   // Actionable results since any client last read the session (server-owned).
   unread?: number;
   lastResult?: "done" | "failed";
@@ -319,7 +316,13 @@ export interface SystemStatus {
   hostname: string;
 }
 
-export const DEFAULT_USER = { name: "You", avatar: "avatars/header.jpg" };
+export interface UserIdentity {
+  name: string;
+  avatar: string;
+  language?: string;
+}
+
+export const DEFAULT_USER: UserIdentity = { name: "You", avatar: "avatars/header.jpg" };
 
 export interface AgentPreset {
   model?: string;

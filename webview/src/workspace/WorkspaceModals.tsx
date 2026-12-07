@@ -1,3 +1,4 @@
+import { useT } from "../ui/i18n/chat";
 import type { ComponentProps, ReactNode } from "react";
 import type { Project, UiDialogRequest, Workspace } from "../domain/client";
 import { uiDialogKey } from "../state/uiDialogs";
@@ -41,6 +42,7 @@ interface WorkspaceModalsProps {
 }
 
 export function WorkspaceModals(props: WorkspaceModalsProps) {
+  const tr = useT();
   const { dialogs, board, projects, workspaces, connection } = props;
   const { base, closeBase, codexSetupOpen, openCodexSetup, closeCodexSetup } = dialogs;
   const { currentDialog } = dialogs.requests;
@@ -102,9 +104,9 @@ export function WorkspaceModals(props: WorkspaceModalsProps) {
 
       {base?.kind === "purge" && (
         <ConfirmDialog
-          title="Delete archived sessions"
-          body={purgeBody(workspaces, projects, base.projectId)}
-          confirmLabel="Delete all"
+          title={tr("deleteArchived")}
+          body={purgeBody(workspaces, projects, base.projectId, tr)}
+          confirmLabel={tr("deleteAll")}
           danger
           onConfirm={() => purgeArchived(base.projectId)}
           onClose={closeBase}
@@ -116,9 +118,9 @@ export function WorkspaceModals(props: WorkspaceModalsProps) {
 
       {base?.kind === "sealProject" && (
         <ConfirmDialog
-          title="Seal project"
-          body="Sealing stops its sessions and makes its history, board and notes permanently read-only."
-          confirmLabel="Seal project"
+          title={tr("sealProject")}
+          body={tr("sealBody")}
+          confirmLabel={tr("sealProject")}
           danger
           onConfirm={() => sealProject(base.projectId)}
           onClose={closeBase}
@@ -127,9 +129,9 @@ export function WorkspaceModals(props: WorkspaceModalsProps) {
 
       {projectToDelete && (
         <ConfirmDialog
-          title={`Delete project ${projectToDelete.name}`}
-          body={deleteProjectBody(workspaces, projectToDelete)}
-          confirmLabel="Delete project"
+          title={tr("deleteProjectTitle", { name: projectToDelete.name })}
+          body={deleteProjectBody(workspaces, projectToDelete, tr)}
+          confirmLabel={tr("deleteProject")}
           danger
           onConfirm={() => deleteProject(projectToDelete.id)}
           onClose={closeBase}
@@ -179,21 +181,29 @@ export function WorkspaceDialogAlert({
   requests: WorkspaceModalState["requests"];
   onSelectWorkspace: (id: string) => void;
 }) {
+  const tr = useT();
   if (!otherDialog) return null;
   return (
     <div className="ui-dialog-alert" role="alert">
       <span>
-        {otherDialogCount} other session{otherDialogCount === 1 ? "" : "s"} waiting for your
-        response
+        {tr("otherSessionsWaiting", {
+          count: otherDialogCount,
+          plural: otherDialogCount === 1 ? "" : "s",
+        })}
       </span>
       <button type="button" onClick={() => onSelectWorkspace(otherDialog.workspaceId)}>
-        Open session
+        {tr("openSession")}
       </button>
     </div>
   );
 }
 
-function purgeBody(workspaces: Workspace[], projects: Project[], projectId: string | null): string {
+function purgeBody(
+  workspaces: Workspace[],
+  projects: Project[],
+  projectId: string | null,
+  tr: ReturnType<typeof useT>,
+): string {
   const known = new Set(projects.map((p) => p.id));
   const project = projects.find((p) => p.id === projectId);
   // A project's lead is never purged: the project goes with it.
@@ -202,16 +212,20 @@ function purgeBody(workspaces: Workspace[], projects: Project[], projectId: stri
     if (w.archivedAt == null || link?.role === "lead") return false;
     return projectId === null ? !link : link?.projectId === projectId;
   });
-  const whose = project ? ` of ${project.name}` : " that belong to no project";
-  return `Permanently delete the ${doomed.length} archived session(s)${whose}, with their message history and logs.`;
+  return project
+    ? tr("purgeBodyProject", { count: doomed.length, name: project.name })
+    : tr("purgeBodyNoProject", { count: doomed.length });
 }
 
-function deleteProjectBody(workspaces: Workspace[], project: Project): string {
+function deleteProjectBody(
+  workspaces: Workspace[],
+  project: Project,
+  tr: ReturnType<typeof useT>,
+): string {
   const sessions = workspaces.filter(
     (w) => w.projectLink?.projectId === project.id && w.projectLink.role === "worker",
   ).length;
-  const body = "Deletes its lead session, objectives and notes.";
-  if (sessions === 0) return body;
-  if (sessions === 1) return `${body} The session it started stays as a plain workspace.`;
-  return `${body} The ${sessions} sessions it started stay as plain workspaces.`;
+  const kept =
+    sessions === 0 ? "" : sessions === 1 ? tr("keptOne") : tr("keptMany", { count: sessions });
+  return tr("deleteProjectBody", { kept });
 }

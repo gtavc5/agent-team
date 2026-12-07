@@ -26,6 +26,8 @@ import {
   splitFileRef,
 } from "../ui/fileRef";
 import { codeText, copyText } from "../ui/clipboard";
+import { useLocale } from "../ui/i18n";
+import { t, useT } from "../ui/i18n/chat";
 import { Icon } from "../ui/Icon";
 import { AgentAvatar } from "../workspace/avatar";
 import { agentNameColor } from "../workspace/agents";
@@ -42,18 +44,19 @@ const DiagramSlot = createContext("");
 
 export function CopyButton({
   text,
-  label = "Copy",
+  label,
   className,
 }: {
   text: () => string;
   label?: string;
   className?: string;
 }) {
+  const tr = useT();
   const [copied, setCopied] = useState(false);
   const button = useRef<HTMLButtonElement>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
-  const name = copied ? "Copied" : label;
+  const name = copied ? tr("copied") : (label ?? tr("copy"));
   return (
     <button
       ref={button}
@@ -285,12 +288,13 @@ function issueOf(href: string | undefined): string | null {
 }
 
 function IssueLink({ id, children }: { id: string; children: ReactNode }) {
+  const tr = useT();
   const refs = useContext(IssueRefContext);
   return (
     <button
       type="button"
       className="issue-ref"
-      title={`Issue ${id}`}
+      title={tr("issue", { id })}
       onClick={() => refs?.open(id)}
     >
       {children}
@@ -490,14 +494,14 @@ function remarkDetails() {
           const details: MdNode = {
             type: "details",
             data: { hName: "details", hProperties: m[1] ? { open: true } : {} },
-            children: [summary("Details")],
+            children: [summary(t("details"))],
           };
           into.push(details);
           outer.push(into);
           into = untitled = details.children!;
           continue;
         } else if (into === untitled && into.length === 1) {
-          into[0] = summary(m[2].trim() || "Details");
+          into[0] = summary(m[2].trim() || t("details"));
         } else {
           into.push(...prose(m[0]));
         }
@@ -662,6 +666,7 @@ export const MdBlock = memo(function MdBlock({
   workerAgent,
   workerPrefix,
 }: MdBlockProps) {
+  useLocale();
   const { text, hasMath } = useMemo(() => prepareSource(children, thinking), [children, thinking]);
   const math = useMathPlugins(hasMath);
   const resolveImage = useContext(ImagePathContext);

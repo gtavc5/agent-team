@@ -1,4 +1,5 @@
-import { fireEvent, screen, within } from "@testing-library/react";
+import { setLocaleOverride, resetLocaleForTests } from "../src/ui/i18n";
+import { act, fireEvent, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ScheduledMessage } from "../../shared/schedule";
 import {
@@ -67,6 +68,7 @@ beforeEach(() => {
   localStorage.setItem("activeWsId", active.id);
 });
 afterEach(() => {
+  resetLocaleForTests();
   // Windows retains the last active zone when Node deletes an originally unset TZ.
   vi.stubEnv("TZ", originalTimeZone);
   vi.unstubAllEnvs();
@@ -358,4 +360,20 @@ it("preserves composer drafts, smart-focuses the dialog, and never leaks /schedu
     runAt: secondCreate.runAt,
   });
   expect(input.value).toBe("Edited while waiting");
+});
+
+it("keeps the schedule draft and focused time when the language changes", () => {
+  boot();
+  const form = openForm();
+  fill(form.text, "中文 reminder");
+  const time = form.getByLabelText<HTMLInputElement>(/^Local time/);
+  time.focus();
+  const wall = time.value;
+  act(() => setLocaleOverride("zh-CN"));
+  expect(screen.getByRole("dialog", { name: "定时发送消息" })).toBeTruthy();
+  expect(form.getByLabelText("消息")).toBe(form.text);
+  expect(form.text.value).toBe("中文 reminder");
+  expect(document.activeElement).toBe(time);
+  expect(time.value).toBe(wall);
+  expect(form.getByRole("button", { name: "定时发送" })).toBeTruthy();
 });

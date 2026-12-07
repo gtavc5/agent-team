@@ -1,3 +1,4 @@
+import { useProjectT } from "../ui/i18n/project";
 import type { ReactNode } from "react";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { IssueRefContext, ProsePathContext } from "../chat/markdown";
@@ -46,6 +47,7 @@ export const BoardPage = memo(function BoardPage({
   onSeal?: () => void;
   onDelete: () => void;
 }) {
+  const tr = useProjectT();
   const [mode, setMode] = useState<"objectives" | "issues" | "notes">("objectives");
   const [noteFile, setNoteFile] = useState<BoardFile | null>(null);
   // Where the open file was opened from: closing it goes back there.
@@ -121,10 +123,10 @@ export const BoardPage = memo(function BoardPage({
       if (!editor) return showFile(ref);
       void openInEditor(project.id, splitFileRef(ref)).then((why) => {
         if (why === null || !pageRef.current || n !== opening.current) return;
-        showFile(ref, why && `${why}: the file is shown here instead.`);
+        showFile(ref, why && tr("openFallbackNotice", { why }));
       });
     },
-    [editor, project.id, showFile],
+    [editor, project.id, showFile, tr],
   );
   const closeFile = () => {
     setNoteFile(null);
@@ -191,7 +193,10 @@ export const BoardPage = memo(function BoardPage({
         className={`board-page${detail ? " has-detail" : ""}`}
         role="dialog"
         aria-modal="true"
-        aria-label={`${project.name} ${mode}`}
+        aria-label={tr(
+          showNotes ? "notesDialogLabel" : showIssues ? "issuesDialogLabel" : "boardDialogLabel",
+          { name: project.name },
+        )}
         tabIndex={-1}
         onClick={(e) => e.stopPropagation()}
       >
@@ -202,33 +207,46 @@ export const BoardPage = memo(function BoardPage({
               className="bp-sealed sealed-badge sealed-badge-pill"
               title={project.sealedReason ?? undefined}
             >
-              Sealed (read-only)
+              {tr("sealedBadge")}
             </span>
           )}
-          <div className="bp-views bp-modes" role="group" aria-label="Show">
-            <button aria-pressed={mode === "objectives"} onClick={() => choose("objectives")}>
-              Objectives
+          <div className="bp-views bp-modes" role="group" aria-label={tr("showGroupLabel")}>
+            <button
+              aria-pressed={mode === "objectives"}
+
+              onClick={() => choose("objectives")}
+            >
+              {tr("tabObjectives")}
             </button>
             <button
               className="bp-mode-secondary"
               aria-pressed={showIssues}
               onClick={() => choose("issues")}
             >
-              Issues{openIssues > 0 && <span className="bp-count">{openIssues}</span>}
+              {tr("tabIssues")}
+              {openIssues > 0 && <span className="bp-count">{openIssues}</span>}
             </button>
             <button
               className="bp-mode-secondary"
               aria-pressed={showNotes}
               onClick={() => choose("notes")}
             >
-              Notes
+              {tr("tabNotes")}
             </button>
           </div>
           {!showNotes && (
             <span className="bp-summary">
               {showIssues
-                ? `${entries.filter((e) => e.issue.state === "open").length} open, ${entries.filter((e) => e.issue.state === "decision").length} to decide, ${entries.filter((e) => e.issue.state === "accepted").length} accepted`
-                : `${counts.active} active, ${counts.later} later, ${counts.done} done`}
+                ? tr("issuesSummary", {
+                    open: entries.filter((e) => e.issue.state === "open").length,
+                    decision: entries.filter((e) => e.issue.state === "decision").length,
+                    accepted: entries.filter((e) => e.issue.state === "accepted").length,
+                  })
+                : tr("objectivesSummary", {
+                    active: counts.active,
+                    later: counts.later,
+                    done: counts.done,
+                  })}
             </span>
           )}
           {!showNotes && (
@@ -236,7 +254,9 @@ export const BoardPage = memo(function BoardPage({
               ref={searchRef}
               className="bp-search"
               type="search"
-              placeholder={showIssues ? "Search issues…" : "Search objectives…"}
+              placeholder={
+                showIssues ? tr("searchIssuesPlaceholder") : tr("searchObjectivesPlaceholder")
+              }
               value={showIssues ? issueFilter.search : filter.search}
               onChange={(e) =>
                 showIssues
@@ -246,16 +266,20 @@ export const BoardPage = memo(function BoardPage({
             />
           )}
           {mode === "objectives" && (
-            <div className="bp-views" role="group" aria-label="View">
+            <div className="bp-views" role="group" aria-label={tr("viewGroupLabel")}>
               <button aria-pressed={view === "list"} onClick={() => setView("list")}>
-                List
+                {tr("viewList")}
               </button>
               <button aria-pressed={view === "graph"} onClick={() => setView("graph")}>
-                Dependencies
+                {tr("viewDependencies")}
               </button>
             </div>
           )}
-          <button className="side-panel-btn bp-close" aria-label="Close" onClick={onClose}>
+          <button
+            className="side-panel-btn bp-close"
+            aria-label={tr("closeLabel")}
+            onClick={onClose}
+          >
             <Icon name="close" />
           </button>
         </header>
@@ -314,13 +338,14 @@ function ProjectName({
   onRename: (name: string) => void;
   readOnly?: boolean;
 }) {
+  const tr = useProjectT();
   const [editing, setEditing] = useState(false);
   if (readOnly) return <span className="bp-name">{name}</span>;
   return (
     <span className={`bp-name-slot${editing ? " is-editing" : ""}`}>
       <button
         className="bp-name"
-        title="Rename"
+        title={tr("renameTitle")}
         tabIndex={editing ? -1 : undefined}
         onClick={() => setEditing(true)}
       >
@@ -329,7 +354,7 @@ function ProjectName({
       {editing && (
         <NameInput
           name={name}
-          label="Project name"
+          label={tr("projectNameLabel")}
           className="bp-name-input"
           onDone={(renamed) => {
             setEditing(false);

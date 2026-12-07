@@ -48,6 +48,12 @@ export default defineConfig({
         codeSplitting: {
           includeDependenciesRecursively: false,
           groups: [
+            // Cache the shell's bilingual catalog independently of the application entry.
+            // Board and Usage dictionaries follow their own import graphs.
+            {
+              name: "shell-i18n",
+              test: /[\\/]src[\\/]ui[\\/]i18n[\\/](?:core|locale|transport|chat|workspace|panels)\.ts$/,
+            },
             {
               name: "react-vendor",
               test: /[\\/]node_modules[\\/](?:react|react-dom|scheduler)[\\/]/,

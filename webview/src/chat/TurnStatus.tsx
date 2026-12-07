@@ -1,3 +1,4 @@
+import { useT } from "../ui/i18n/chat";
 import { useEffect, useState } from "react";
 import { type Message, type StreamEvent } from "../domain/client";
 import { toolNameOf } from "../state/stream";
@@ -51,6 +52,7 @@ export function TurnFooter({
   activity?: string | null;
   detailEvents: StreamEvent[];
 }) {
+  const tr = useT();
   const now = Date.now();
   const thinkingLive = msg.liveThinkingSince != null;
   let call: StreamEvent | undefined;
@@ -94,13 +96,13 @@ export function TurnFooter({
         <span className="turn-activity">{activity}</span>
       ) : call ? (
         <span className="turn-activity">
-          <span>{chipLabelFor(toolNameOf(call) ?? "tool")}</span>{" "}
+          <span>{chipLabelFor(toolNameOf(call) ?? tr("toolFallback"))}</span>{" "}
           <span className="turn-activity-time">
             {formatDuration(elapsedSeconds(now, call.startedAt!) * 1000)}
           </span>
         </span>
       ) : (
-        `No new events for ${waitElapsed}s`
+        tr("quietEvents", { seconds: waitElapsed ?? 0 })
       )}
     </div>
   );

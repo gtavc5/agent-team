@@ -13,6 +13,7 @@ export function useComposerDraftController(ctx: ComposerDraftContext): ComposerD
   useLayoutEffect(() => {
     store.presentActiveDraft();
   }, [store, ctx.workspaceId, ctx.hasComposer]);
+  useLayoutEffect(() => store.publishSnapshot(), [store, ctx.agents]);
   return store;
 }
 

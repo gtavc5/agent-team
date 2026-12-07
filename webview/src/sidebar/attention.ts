@@ -1,3 +1,5 @@
+import { isZh } from "../ui/i18n";
+import { tWorkspace } from "../ui/i18n/workspace";
 import type { Project, Workspace } from "../domain/client";
 import { workspaceStatus } from "./workspaceStatus";
 
@@ -47,16 +49,16 @@ export function summarizeAttention(
 export function attentionBreakdown(summary: AttentionSummary): string {
   return [
     summary.missed && missedLabel(summary.missed),
-    summary.failed && `${summary.failed} failed`,
-    summary.yourTurn && `${summary.yourTurn} need you`,
-    summary.unread && `${summary.unread} unread`,
+    summary.failed && tWorkspace("failedCount", { count: summary.failed }),
+    summary.yourTurn && tWorkspace("needYouCount", { count: summary.yourTurn }),
+    summary.unread && tWorkspace("unreadCount", { count: summary.unread }),
   ]
     .filter(Boolean)
-    .join(", ");
+    .join(tWorkspace("gitListSep"));
 }
 
 function missedLabel(count: number): string {
-  return `${count} with missed schedules`;
+  return tWorkspace("missedCount", { count });
 }
 
 export function collapsedAttention(workspaces: readonly Workspace[], activeWsId: string | null) {
@@ -67,30 +69,50 @@ export function collapsedAttention(workspaces: readonly Workspace[], activeWsId:
   if (missed)
     return {
       category: "missed",
-      label: missed === 1 ? "Missed schedule" : missedLabel(missed),
+      label: missed === 1 ? tWorkspace("missedSchedule") : missedLabel(missed),
       summary,
     };
   if (failed)
-    return { category: "failed", label: failed === 1 ? "Failed" : `${failed} failed`, summary };
+    return {
+      category: "failed",
+      label:
+        failed === 1 ? tWorkspace("failedSession") : tWorkspace("failedCount", { count: failed }),
+      summary,
+    };
   if (yourTurn)
     return {
       category: "yourTurn",
-      label: yourTurn === 1 ? "Your turn" : `${yourTurn} need you`,
+      label:
+        yourTurn === 1
+          ? tWorkspace("yourTurnStatus")
+          : tWorkspace("needYouCount", { count: yourTurn }),
       summary,
     };
-  return { category: "unread", label: `${unread} unread`, summary };
+  return { category: "unread", label: tWorkspace("unreadCount", { count: unread }), summary };
 }
 
 export function describeAttention(summary: AttentionSummary, singularNoun = "session"): string {
+  if (isZh()) {
+    const noun = singularNoun === "background session" ? "后台会话" : "会话";
+    if (summary.count === 0) return `没有需要关注的${noun}`;
+    const needs = `${summary.count} 个${noun}需要关注`;
+    const reasons = [
+      summary.yourTurn && tWorkspace("needYouCount", { count: summary.yourTurn }),
+      summary.missed && missedLabel(summary.missed),
+      summary.failed && tWorkspace("failedCount", { count: summary.failed }),
+      summary.unread && tWorkspace("unreadCount", { count: summary.unread }),
+    ].filter(Boolean);
+    return reasons.length ? `${needs}，其中${reasons.join("，")}` : needs;
+  }
   if (summary.count === 0) return `no ${singularNoun}s need attention`;
   const sessions = `${summary.count} ${singularNoun}${summary.count === 1 ? "" : "s"}`;
   const needs = `${sessions} ${summary.count === 1 ? "needs" : "need"} attention`;
   return [
     needs,
     summary.missed && missedLabel(summary.missed),
-    summary.failed && `${summary.failed} failed`,
+    summary.failed && tWorkspace("failedCount", { count: summary.failed }),
     summary.yourTurn && `${summary.yourTurn} your turn`,
-    summary.unread && `${summary.unread} unread`,
+    summary.unread && tWorkspace("unreadCount", { count: summary.unread }),
   ]
     .filter(Boolean)
     .join(", ");

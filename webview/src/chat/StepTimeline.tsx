@@ -1,3 +1,4 @@
+import { useT } from "../ui/i18n/chat";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { type StreamEvent } from "../domain/client";
 import { toolNameOf } from "../state/stream";
@@ -15,21 +16,31 @@ import { chipClassFor, chipLabelFor } from "./toolPresentation";
 import { TimelineBlockItem, timelineBlockKey, type TraceScope } from "./TimelineCards";
 import { BottomCollapse } from "./TraceCollapse";
 import { useElapsed } from "./TurnStatus";
-function stepSummary(regular: StreamEvent[]): string {
+function stepSummary(regular: StreamEvent[], tr: ReturnType<typeof useT>): string {
   const count = (kind: string) => regular.filter((e) => e.kind === kind).length;
   const thinkingCount = count("thinking");
   const toolCount = count("tool_use");
   const errorCount = count("error");
   const resultCount = count("tool_result");
   const parts: string[] = [];
-  if (thinkingCount > 0) parts.push(`${thinkingCount} thinking`);
-  if (toolCount > 0) parts.push(`${toolCount} tool call${toolCount === 1 ? "" : "s"}`);
-  if (resultCount > 0) parts.push(`${resultCount} result${resultCount === 1 ? "" : "s"}`);
-  if (errorCount > 0) parts.push(`${errorCount} error${errorCount === 1 ? "" : "s"}`);
+  if (thinkingCount > 0) parts.push(tr("thinkingCount", { count: thinkingCount }));
+  if (toolCount > 0) {
+    parts.push(tr("toolCallCount", { count: toolCount, plural: toolCount === 1 ? "" : "s" }));
+  }
+  if (resultCount > 0) {
+    parts.push(tr("resultCount", { count: resultCount, plural: resultCount === 1 ? "" : "s" }));
+  }
+  if (errorCount > 0) {
+    parts.push(tr("errorCount", { count: errorCount, plural: errorCount === 1 ? "" : "s" }));
+  }
   const other = regular.length - thinkingCount - toolCount - resultCount - errorCount;
-  if (other > 0) parts.push(`${other} other`);
-  if (parts.length === 0) parts.push(`${regular.length} event${regular.length === 1 ? "" : "s"}`);
-  return parts.join(", ");
+  if (other > 0) parts.push(tr("otherCount", { count: other }));
+  if (parts.length === 0) {
+    parts.push(
+      tr("eventCount", { count: regular.length, plural: regular.length === 1 ? "" : "s" }),
+    );
+  }
+  return parts.join(tr("listSeparator"));
 }
 
 // Tool names in order of first use, for the collapsed step header.
@@ -98,6 +109,7 @@ function StepBox({
   onLoadDetails?: () => void;
   defaultOpen?: boolean;
 }) {
+  const tr = useT();
   const [toggled, setToggled] = useTranscriptChoice<boolean | null>("steps", null);
   const reset = useResetTranscriptChoices();
   const hasBody = !!live?.trim() || events.some(hasVisibleEventBody);
@@ -147,7 +159,7 @@ function StepBox({
             ref={fold.toggle}
             aria-expanded={open}
             {...telemetryTarget("trace.step_toggle")}
-            aria-label={open ? "Collapse steps" : "Expand steps"}
+            aria-label={open ? tr("collapseSteps") : tr("expandSteps")}
           >
             <span className="trace-caret" aria-hidden="true">
               ▸
@@ -156,7 +168,7 @@ function StepBox({
         ) : (
           <span className="trace-header-placeholder" aria-hidden="true" />
         )}
-        {events.length > 0 && <span className="step-summary">{stepSummary(events)}</span>}
+        {events.length > 0 && <span className="step-summary">{stepSummary(events, tr)}</span>}
         {liveSince != null && <StepThinkingStatus since={liveSince} />}
         {!open && tools.length > 0 && <StepTools tools={tools} />}
       </div>
@@ -168,7 +180,7 @@ function StepBox({
               fold.prepare("bottom");
               close();
             }}
-            label="Collapse steps"
+            label={tr("collapseStepsLabel")}
             action="trace.step_toggle"
           />
         </ChatFoldBody>
@@ -242,11 +254,12 @@ export function StepTimeline({
 }
 
 function StepThinkingStatus({ since }: { since: number }) {
+  const tr = useT();
   const secs = useElapsed(since);
   return (
     <span className="event-chip chip-thinking chip-live">
       <span className="streaming-dot" />
-      <span>Thinking</span> <span className="chip-live-time">{secs}s</span>
+      <span>{tr("thinking")}</span> <span className="chip-live-time">{secs}s</span>
     </span>
   );
 }

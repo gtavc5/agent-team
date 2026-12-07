@@ -1,7 +1,8 @@
+import { collectSnapshot, uploadSnapshot } from "./dev/debugSnapshot";
+import { t, useT } from "./ui/i18n/chat";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { SessionLinkContext } from "./chat/messages";
-import { collectSnapshot, uploadSnapshot } from "./dev/debugSnapshot";
 import { SidebarPane } from "./shell/SidebarPane";
 import {
   BoardFallback,
@@ -68,16 +69,17 @@ const ToastHost = memo(function ToastHost({
 }) {
   const client = useServerClient();
   const lastError = useLastError();
+  const tr = useT();
   if (!notice && !lastError) return null;
   return (
     <div className="toasts">
       {notice && (
-        <div className="info-toast" role="status" onClick={onClearNotice} title="Dismiss">
+        <div className="info-toast" role="status" onClick={onClearNotice} title={tr("dismiss")}>
           {notice}
         </div>
       )}
       {lastError && (
-        <div className="error-toast" onClick={client.clearError} title="Dismiss">
+        <div className="error-toast" onClick={client.clearError} title={tr("dismiss")}>
           ⚠ {lastError}
         </div>
       )}
@@ -94,6 +96,7 @@ const NOOP_SHELL_ACTIONS: WorkspaceShellActions = {
 };
 
 function AppShell() {
+  const tr = useT();
   const client = useServerClient();
   const [notice, setNotice] = useState<string | null>(null);
   const clearNotice = useCallback(() => setNotice(null), []);
@@ -105,14 +108,14 @@ function AppShell() {
 
   const takeSnapshot = useCallback(() => {
     const snapshot = collectSnapshot();
-    setNotice("Saving debug snapshot…");
+    setNotice(t("snapshotSaving"));
     return uploadSnapshot(snapshot).then(
       (p) => {
-        setNotice(`Snapshot saved: ${p}`);
+        setNotice(t("snapshotSaved", { path: p }));
         return p;
       },
       (e) => {
-        setNotice(`Snapshot failed: ${e instanceof Error ? e.message : e}`);
+        setNotice(t("snapshotFailed", { error: e instanceof Error ? e.message : String(e) }));
         throw e;
       },
     );
@@ -251,7 +254,7 @@ function AppShell() {
   const openWorkspace = useCallback(
     (id: string, action?: SwitchAction) => {
       if (client.getState().workspaceIds.has(id)) return onSelectWorkspace(id, action);
-      setNotice("That session no longer exists.");
+      setNotice(t("sessionGone"));
       return false;
     },
     [client, onSelectWorkspace],
@@ -393,12 +396,16 @@ function AppShell() {
         <div
           className="resize-handle"
           role="separator"
-          aria-label="Workspace sidebar"
+          aria-label={tr("sidebarName")}
           aria-orientation="vertical"
           aria-valuemin={0}
-          title="Drag to resize, double-click to reset, or press Enter to toggle"
+          title={tr("sidebarResize")}
           aria-controls="workspace-sidebar"
-          aria-valuetext={desktopSidebar.collapsed ? "Collapsed" : `${sidebarWidth} pixels`}
+          aria-valuetext={
+            desktopSidebar.collapsed
+              ? tr("sidebarCollapsed")
+              : tr("sidebarPixels", { count: sidebarWidth })
+          }
           aria-valuemax={SIDEBAR_MAX}
           aria-valuenow={sidebarWidth}
           tabIndex={0}

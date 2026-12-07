@@ -549,3 +549,32 @@
     background: var(--bg-hover);
   }
 }
+
+.ap-awaits-prompt {
+  display: block;
+  width: calc(100% - 2 * (var(--ap-pad) - 6px));
+  min-width: 0;
+  margin: -4px calc(var(--ap-pad) - 6px) 8px;
+  padding: 2px 6px;
+  font: inherit;
+  font-size: var(--fs-meta);
+  line-height: 1.4;
+  text-align: left;
+  color: var(--warning);
+  background: none;
+  border: none;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@media (hover: hover) {
+  .ap-awaits-prompt:hover {
+    text-decoration: underline;
+  }
+}
+.ap-awaits-prompt:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+  border-radius: var(--radius-sm);
+}

@@ -1,3 +1,7 @@
+import { t } from "../ui/i18n/chat";
+import type { DiscussionRounds } from "../../../shared/room-targets";
+import type { AgentInfo } from "../domain/client";
+import { getDefaultAgent, clearConflictingMention, resolveTargetState } from "./targetRouting";
 import type { RefObject } from "react";
 import { canRestoreQueuedDraft } from "../../../shared/queued-draft";
 import type {
@@ -28,7 +32,8 @@ export type QuotedComposerMessage = {
 export type ComposerDraftSnapshot = {
   quotedMsg: QuotedComposerMessage | null;
   pendingImages: PendingImage[];
-  targetOverride: string | null;
+  targetState: ReturnType<typeof resolveTargetState>;
+  discussionRounds: DiscussionRounds;
   mentionTarget: string | null;
   hasInput: boolean;
   sending: boolean;
@@ -36,6 +41,7 @@ export type ComposerDraftSnapshot = {
 };
 
 export type ComposerDraftContext = {
+  agents?: AgentInfo[];
   workspaceId: string | null;
   selectedWsId: RefObject<string | null>;
   hasComposer: boolean;
@@ -47,6 +53,7 @@ export type ComposerDraftContext = {
     images?: MessageImage[],
     quote?: MessageQuote,
     source?: "composer",
+    discussionRounds?: DiscussionRounds,
   ) => Promise<SendOutcome>;
   cancelQueued: (wsId: string, messageId: string) => Promise<CancelQueuedOutcome>;
   showError: (message: string) => void;
@@ -59,15 +66,26 @@ type ComposerDraft = {
   quote: QuotedComposerMessage | null;
   images: PendingImage[];
   target: string | null;
+  rounds?: DiscussionRounds;
 };
 type VersionedDraft = ComposerDraft & { revision: number };
 
+const EMPTY_AGENTS: AgentInfo[] = [];
 const EMPTY_DRAFT: ComposerDraft = { text: "", quote: null, images: [], target: null };
+
+// A cancelled queue entry already has an admitted recipient; the persistent
+// workspace lock resumes only after this restored draft is sent or edited.
+function draftRouting(agents: AgentInfo[], lock: string | undefined, draft: ComposerDraft) {
+  if (!draft.target) return resolveTargetState(agents, lock, draft.text);
+  const recovered = agents.find((a) => a.id === draft.target || a.name === draft.target);
+  return { ...resolveTargetState(agents, recovered?.id, ""), sendTarget: draft.target };
+}
 
 function sameDraft(a: ComposerDraft, b: ComposerDraft): boolean {
   return (
     a.text === b.text &&
     a.target === b.target &&
+    a.rounds === b.rounds &&
     a.quote === b.quote &&
     a.images.length === b.images.length &&
     a.images.every((image, index) => image === b.images[index])
@@ -77,6 +95,7 @@ function sameDraft(a: ComposerDraft, b: ComposerDraft): boolean {
 export class ComposerDraftStore {
   readonly textareaRef = { current: null as HTMLTextAreaElement | null };
 
+  private readonly locks = new Map<string, string>();
   private readonly drafts = new Map<string, VersionedDraft>();
   private readonly recoveredDrafts = new Map<string, ComposerDraft>();
   private readonly listeners = new Set<() => void>();
@@ -86,9 +105,11 @@ export class ComposerDraftStore {
   private visibleDraft = EMPTY_DRAFT;
   private sending = false;
   private uploading = false;
-  private snapshot = this.readSnapshot();
+  private snapshot: ComposerDraftSnapshot;
 
-  constructor(private context: ComposerDraftContext) {}
+  constructor(private context: ComposerDraftContext) {
+    this.snapshot = this.readSnapshot();
+  }
 
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
@@ -105,7 +126,8 @@ export class ComposerDraftStore {
     return {
       quotedMsg: this.activeQuote ?? this.visibleDraft.quote,
       pendingImages: this.visibleDraft.images,
-      targetOverride: this.visibleDraft.target,
+      targetState: this.routing(this.visibleDraft),
+      discussionRounds: this.visibleDraft.rounds ?? 0,
       mentionTarget: this.visibleDraft.text.match(/(?:^|\s)@(\S+)/)?.[1] ?? null,
       hasInput: this.visibleDraft.text.trim().length > 0,
       sending: this.sending,
@@ -113,13 +135,27 @@ export class ComposerDraftStore {
     };
   }
 
-  private publishSnapshot(): void {
+  private routing(draft: ComposerDraft) {
+    return draftRouting(
+      this.context.agents ?? EMPTY_AGENTS,
+      this.locks.get(this.context.workspaceId ?? ""),
+      draft,
+    );
+  }
+  publishSnapshot(): void {
     const next = this.readSnapshot();
     const previous = this.snapshot;
     if (
       next.quotedMsg === previous.quotedMsg &&
       next.pendingImages === previous.pendingImages &&
-      next.targetOverride === previous.targetOverride &&
+      next.discussionRounds === previous.discussionRounds &&
+      next.targetState.effectiveAgent === previous.targetState.effectiveAgent &&
+      next.targetState.lockedAgent === previous.targetState.lockedAgent &&
+      next.targetState.mentionedAgent === previous.targetState.mentionedAgent &&
+      next.targetState.targetAgents.length === previous.targetState.targetAgents.length &&
+      next.targetState.targetAgents.every(
+        (agent, i) => agent === previous.targetState.targetAgents[i],
+      ) &&
       next.mentionTarget === previous.mentionTarget &&
       next.hasInput === previous.hasInput &&
       next.sending === previous.sending &&
@@ -137,6 +173,12 @@ export class ComposerDraftStore {
     draft: ComposerDraft,
     activeQuoteEdited = false,
   ): VersionedDraft {
+    if (
+      draft.rounds &&
+      this.context.workspaceId === wsId &&
+      this.routing(draft).targetAgents.length < 2
+    )
+      draft = { ...draft, rounds: 0 };
     const previous = this.drafts.get(wsId);
     if (!activeQuoteEdited && previous && sameDraft(previous, draft)) return previous;
     const stored = { ...draft, revision: ++this.revision };
@@ -222,6 +264,31 @@ export class ComposerDraftStore {
     this.publishSnapshot();
   };
 
+  setDiscussionRounds = (rounds: DiscussionRounds) => {
+    const id = this.context.workspaceId;
+    if (!id || this.context.sealed) return;
+    this.storeDraft(id, { ...this.captureDraft(id), rounds });
+    this.publishSnapshot();
+  };
+  handleSelectTarget = (id: string | null) => {
+    const { workspaceId, agents = EMPTY_AGENTS, sealed } = this.context;
+    if (!workspaceId || sealed) return;
+    if (id) this.locks.set(workspaceId, id);
+    else this.locks.delete(workspaceId);
+    const chosen = agents.find((a) => a.id === id) ?? getDefaultAgent(agents);
+    const draft = this.captureDraft(workspaceId);
+    if (chosen) {
+      const text = clearConflictingMention(draft.text, chosen, agents);
+      if (text !== draft.text || draft.target) this.replaceComposerText(text);
+    }
+    this.publishSnapshot();
+    this.textareaRef.current?.focus();
+  };
+  handleMentionAgent = (agent: AgentInfo) => {
+    const agents = this.context.agents ?? EMPTY_AGENTS;
+    if (agents.some((a) => a.id === agent.id))
+      this.handleSelectTarget(getDefaultAgent(agents)?.id === agent.id ? null : agent.id);
+  };
   removeQuote = (): void => {
     const wsId = this.context.workspaceId;
     if (!wsId) return;
@@ -276,9 +343,7 @@ export class ComposerDraftStore {
       else if (outcome.kind === "unknown") {
         if (outcome.removed) cancelled = message;
         else {
-          showError(
-            "Queue cancellation is unconfirmed. Check the queue before retrying; your draft is unchanged.",
-          );
+          showError(t("queueCancelUnconfirmed"));
           return;
         }
       } else return;
@@ -306,7 +371,7 @@ export class ComposerDraftStore {
       // recovered draft for the next successful send of that newer one.
       if (this.drafts.get(wsId)?.revision !== authorized.revision) {
         this.recoveredDrafts.set(wsId, recovered);
-        setNotice("Newer draft kept; the cancelled draft will return after this draft is sent.");
+        setNotice(t("newerDraftKept"));
         return;
       }
       this.recoveredDrafts.delete(wsId);
@@ -326,6 +391,7 @@ export class ComposerDraftStore {
     if (!wsId || sealed || this.sending) return;
     const submitted = this.captureDraft(wsId);
     const text = submitted.text.trim();
+    const routing = this.routing(submitted);
     if (!text && !submitted.images.length) return;
     const pickedQuote = this.activeQuote;
     const quote = pickedQuote ?? submitted.quote;
@@ -344,7 +410,7 @@ export class ComposerDraftStore {
           );
         } catch (e) {
           console.error("Image upload failed:", e);
-          showError(`Image upload failed: ${e instanceof Error ? e.message : String(e)}`);
+          showError(t("imageUploadFailed", { error: e instanceof Error ? e.message : String(e) }));
           return;
         } finally {
           this.uploading = false;
@@ -354,7 +420,7 @@ export class ComposerDraftStore {
       const outcome = await sendMessage(
         wsId,
         text,
-        submitted.target ?? undefined,
+        routing.sendTarget,
         images,
         quote
           ? {
@@ -366,6 +432,7 @@ export class ComposerDraftStore {
             }
           : undefined,
         "composer",
+        ...(routing.targetAgents.length > 1 ? ([submitted.rounds ?? 0] as const) : []),
       );
       // Retain only a definitively unsent draft. An unknown delivery may
       // already be in the conversation; don't leave it ready for a double-send.

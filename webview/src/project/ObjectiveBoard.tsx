@@ -1,3 +1,5 @@
+import { STATUS_KEY, PRIORITY_KEY, STAGE_KEY } from "./objectiveLabels";
+import { useProjectT } from "../ui/i18n/project";
 import type { ReactNode, RefObject } from "react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { InlineMd } from "../chat/markdown";
@@ -19,7 +21,7 @@ import {
   type Relations,
 } from "./board";
 import { isOpen, type IssueEntry } from "./issues";
-import { ObjectiveDetail, STATUS_LABEL } from "./ObjectiveDetail";
+import { ObjectiveDetail } from "./ObjectiveDetail";
 import { brokenFile, FilterChip } from "./parts";
 const STATUSES: ObjectiveStatus[] = ["active", "later", "done", "dropped"];
 const NO_ISSUES: IssueEntry[] = [];
@@ -131,6 +133,7 @@ export function ObjectiveBoard({
     setFilter,
     setSelected,
   } = state;
+  const tr = useProjectT();
   const sealed = project.status === "sealed";
   const broken = project.objectives.filter(isBroken);
   const toggleStatus = (s: ObjectiveStatus) =>
@@ -142,14 +145,14 @@ export function ObjectiveBoard({
 
   return (
     <div className="bp-body">
-      <nav className="bp-nav" aria-label="Filters">
+      <nav className="bp-nav" aria-label={tr("filtersLabel")}>
         <div className="bp-areas">
           <button
             className={`bp-area${filter.area === null ? " active" : ""}`}
             aria-pressed={filter.area === null}
             onClick={() => setFilter((f) => ({ ...f, area: null }))}
           >
-            <span className="bp-area-name">All areas</span>
+            <span className="bp-area-name">{tr("allAreas")}</span>
             <span className="bp-count">{inView}</span>
           </button>
           {areaCounts(objectives, filter).map((a) => (
@@ -165,11 +168,11 @@ export function ObjectiveBoard({
           ))}
         </div>
         <div className="bp-filters">
-          <div className="bp-statuses" role="group" aria-label="Status">
+          <div className="bp-statuses" role="group" aria-label={tr("statusGroupLabel")}>
             {STATUSES.map((s) => (
               <FilterChip
                 key={s}
-                label={STATUS_LABEL[s]}
+                label={tr(STATUS_KEY[s])}
                 count={counts[s]}
                 pressed={!filter.archive && filter.statuses.includes(s)}
                 disabled={filter.archive}
@@ -179,7 +182,7 @@ export function ObjectiveBoard({
             {archivedCount > 0 && (
               <FilterChip
                 className="bp-archive-toggle"
-                label="Archive"
+                label={tr("archiveFilterLabel")}
                 count={archivedCount}
                 pressed={filter.archive}
                 onClick={() => {
@@ -192,17 +195,17 @@ export function ObjectiveBoard({
         </div>
         {onArchive && !sealed && (
           <button className="bp-archive" onClick={() => onArchive(!project.archivedAt)}>
-            {project.archivedAt ? "Restore project" : "Archive project"}
+            {project.archivedAt ? tr("restoreProject") : tr("archiveProject")}
           </button>
         )}
         {onSeal && !sealed && (
           <button className="bp-archive bp-seal" onClick={onSeal}>
-            Seal project
+            {tr("sealProject")}
           </button>
         )}
         {!sealed && (
           <button className="bp-delete" onClick={onDelete}>
-            Delete project
+            {tr("deleteProject")}
           </button>
         )}
       </nav>
@@ -210,17 +213,12 @@ export function ObjectiveBoard({
       <main className="bp-main" ref={mainRef}>
         {!filter.archive && broken.map(brokenFile)}
         {objectives.length === 0 ? (
-          broken.length === 0 && (
-            <div className="bp-empty">
-              No objectives yet. Tell the lead what you want done, put off or dropped; it keeps the
-              board.
-            </div>
-          )
+          broken.length === 0 && <div className="bp-empty">{tr("emptyObjectives")}</div>
         ) : shown.length === 0 ? (
           <div className="bp-empty">
             {filter.archive && !filter.search && !filter.area
-              ? "Nothing archived."
-              : "Nothing matches."}
+              ? tr("nothingArchived")
+              : tr("nothingMatches")}
           </div>
         ) : view === "list" || filter.archive ? (
           <ObjectiveList
@@ -334,6 +332,7 @@ function ObjectiveCard({
   openIssues: number;
   onSelect: (id: string) => void;
 }) {
+  const tr = useProjectT();
   const { done, total } = progress(o);
   const toDecide = openDecisions(o);
   const st = o.archived ? null : stage(o, rel);
@@ -349,10 +348,10 @@ function ObjectiveCard({
       <span className="bp-card-top">
         <span className="clip bp-id">{o.id}</span>
         {o.priority !== "normal" && (
-          <span className={`bp-prio prio-${o.priority}`}>{o.priority}</span>
+          <span className={`bp-prio prio-${o.priority}`}>{tr(PRIORITY_KEY[o.priority])}</span>
         )}
         {o.status !== "active" && (
-          <span className={`bp-pill st-${o.status}`}>{STATUS_LABEL[o.status]}</span>
+          <span className={`bp-pill st-${o.status}`}>{tr(STATUS_KEY[o.status])}</span>
         )}
       </span>
       <span className="bp-card-title">
@@ -366,25 +365,33 @@ function ObjectiveCard({
       {o.reason && o.status !== "active" && <span className="bp-card-reason">{o.reason}</span>}
       <span className="bp-card-foot">
         {total > 0 && (
-          <span className="bp-progress" title={`${done} of ${total} tasks done`}>
+          <span className="bp-progress" title={tr("tasksProgressTitle", { done, total })}>
             <span className="bp-bar">
               <span style={{ width: `${(done / total) * 100}%` }} />
             </span>
             {done}/{total}
           </span>
         )}
-        {toDecide > 0 && !o.archived && <span className="bp-decide">{toDecide} to decide</span>}
+        {toDecide > 0 && !o.archived && (
+          <span className="bp-decide">{tr("toDecideCount", { count: toDecide })}</span>
+        )}
         {openIssues > 0 && !o.archived && (
           <span className="bi-count">
-            {openIssues} issue{openIssues === 1 ? "" : "s"}
+            {tr(openIssues === 1 ? "issueCountOne" : "issueCountMany", { count: openIssues })}
           </span>
         )}
         {st && (
           <span className={`bp-stage stage-${st.replace(" ", "-")}`}>
-            {st === "blocked" ? `blocked by ${rel.blockedBy.length}` : st}
+            {st === "blocked"
+              ? tr("stageBlockedBy", { count: rel.blockedBy.length })
+              : tr(STAGE_KEY[st])}
           </span>
         )}
-        {o.archived && <span className="bp-updated">archived {formatRelative(o.updatedAt)}</span>}
+        {o.archived && (
+          <span className="bp-updated">
+            {tr("archivedRelative", { time: formatRelative(o.updatedAt) })}
+          </span>
+        )}
         {live.length > 0 && (
           <span className="bp-live" title={live.map((s) => sessions.get(s)!.name).join(", ")}>
             <span className="streaming-dot" /> {live.length}
@@ -412,6 +419,7 @@ function DependencyGraph({
   selected: string | null;
   onSelect: (id: string) => void;
 }) {
+  const tr = useProjectT();
   const { columns, independent } = useMemo(() => layout(objectives), [objectives]);
   const shownIds = useMemo(() => new Set(objectives.map((o) => o.id)), [objectives]);
   const [focus, setFocus] = useState<string | null>(null);
@@ -503,13 +511,15 @@ function DependencyGraph({
         </span>
         <span className="bp-node-meta">
           {o.id}
-          {st && <span className={`bp-stage stage-${st.replace(" ", "-")}`}>{st}</span>}
+          {st && (
+            <span className={`bp-stage stage-${st.replace(" ", "-")}`}>{tr(STAGE_KEY[st])}</span>
+          )}
           {o.status !== "active" && (
-            <span className={`bp-pill st-${o.status}`}>{STATUS_LABEL[o.status]}</span>
+            <span className={`bp-pill st-${o.status}`}>{tr(STATUS_KEY[o.status])}</span>
           )}
           {hidden.length > 0 && (
-            <span className="bp-hidden" title={`Not shown: ${hidden.join(", ")}`}>
-              +{hidden.length} not shown
+            <span className="bp-hidden" title={tr("notShownTitle", { ids: hidden.join(", ") })}>
+              {tr("notShownBadge", { count: hidden.length })}
             </span>
           )}
         </span>
@@ -531,13 +541,13 @@ function DependencyGraph({
       {lines("under")}
       {columns.map((col, i) => (
         <div key={i} className="bp-column">
-          <div className="bp-column-title">Step {i + 1}</div>
+          <div className="bp-column-title">{tr("graphStepColumn", { step: i + 1 })}</div>
           {col.map(node)}
         </div>
       ))}
       {independent.length > 0 && (
         <div className="bp-column bp-independent">
-          <div className="bp-column-title">Independent</div>
+          <div className="bp-column-title">{tr("graphIndependentColumn")}</div>
           {independent.map(node)}
         </div>
       )}

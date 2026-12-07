@@ -1,3 +1,4 @@
+import { useWorkspaceT } from "../ui/i18n/workspace";
 import { useState, type ReactNode } from "react";
 import {
   validQuestionAnswers,
@@ -16,6 +17,7 @@ function QuestionField({
   answer: QuestionAnswer;
   change: (a: QuestionAnswer) => void;
 }) {
+  const tr = useWorkspaceT();
   const choice = q.multiSelect ? "checkbox" : "radio";
   return (
     <fieldset className="question-field">
@@ -57,12 +59,12 @@ function QuestionField({
               })
             }
           />
-          Other
+          {tr("otherChoice")}
         </label>
       )}
       {(!q.options.length || answer.other !== undefined) && (
         <label className="dialog-field">
-          <span>{q.options.length ? "Other response" : "Response"}</span>
+          <span>{tr(q.options.length ? "otherResponse" : "responseLabel")}</span>
           <input
             type={q.isSecret ? "password" : "text"}
             maxLength={4096}
@@ -88,6 +90,7 @@ export function QuestionForm({
   stop: () => void;
   submit: (answers: QuestionAnswer[]) => void;
 }) {
+  const tr = useWorkspaceT();
   const [answers, setAnswers] = useState(() => loadQuestionDraft(dialog));
   const questions = dialog.questions ?? [];
   return (
@@ -118,7 +121,7 @@ export function QuestionForm({
           disabled={disabled}
           onClick={stop}
         >
-          Stop turn
+          {tr("stopTurn")}
         </button>
         {cancel}
         <button
@@ -126,7 +129,7 @@ export function QuestionForm({
           className="btn-primary"
           disabled={disabled || !validQuestionAnswers(questions, answers)}
         >
-          Submit
+          {tr("submit")}
         </button>
       </div>
     </form>
