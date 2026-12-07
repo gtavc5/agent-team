@@ -211,11 +211,18 @@ it("sends, streams, cancels, switches sessions, resyncs and stops through the Hu
   }
 }, 15_000);
 
-it("keeps a late Codex command result on its original reply through a steer and reconnect", async () => {
-  const tape = readRecording(recordingPath("codex", "steer-late-command"));
+async function runCodexJourney(
+  id: string,
+  extra: Partial<Parameters<typeof pilotServer>[0] extends (r: string) => (infer W)[] ? W : never>,
+  body: (ctx: {
+    player: AppServerPlayer;
+    server: Parameters<Parameters<typeof pilotServer>[1]>[1];
+    hub: ReturnType<typeof connectHub>;
+    app: ReturnType<typeof render>;
+    remount: () => ReturnType<typeof render>;
+  }) => Promise<void>,
+) {
   const player = new AppServerPlayer();
-  const title = "Steer journey";
-  const id = "codex-journey";
   try {
     CodexSession.hooks = { transport: () => player.connect() };
     await pilotServer(
@@ -225,122 +232,28 @@ it("keeps a late Codex command result on its original reply through a steer and 
         return [
           {
             id,
-            name: title,
-            project: title,
+            name: id,
+            project: id,
             hostId: "local",
             cwd: root,
             createdAt: 1,
             agents: [agent],
             messages: [],
+            ...extra,
           },
         ];
       },
-      async (origin) => {
+      async (origin, server) => {
         const hub = connectHub(origin, id);
         let app = render(<App />);
+        const remount = () => {
+          app.unmount();
+          app = render(<App />);
+          return app;
+        };
         try {
           await expect.poll(() => hub.hydrated.has(hub.sockets[0])).toBe(true);
-          const input = app.container.querySelector<HTMLTextAreaElement>("textarea.chat-input")!;
-          const send = async (text: string) => {
-            await expect.poll(() => input.value).toBe("");
-            fireEvent.change(input, { target: { value: text } });
-            fireEvent.keyDown(input, { key: "Enter" });
-          };
-          const waiting = "Wait for the next turn";
-          const row = async (text: string) =>
-            within(
-              (await app.findByText(text, { exact: true })).closest<HTMLElement>("[id^=msg-]")!,
-            );
-          let promoted = "";
-          let read = false;
-          for (const entry of tape.entries) {
-            if ("step" in entry && entry.step.op === "send") {
-              if (entry.step.i > 0) {
-                await send(waiting);
-                promoted = entry.step.text;
-              }
-              await send(entry.step.text);
-            } else if ("sent" in entry) {
-              const write = entry.sent as RpcMessage;
-              if (write.method === "turn/steer")
-                fireEvent.click(
-                  await (
-                    await row(promoted)
-                  ).findByRole("button", { name: "Send into current turn" }),
-                );
-              await player.expect(write, "Hub steer", 4000);
-            } else if ("frame" in entry) {
-              const frame = entry.frame as RpcMessage;
-              const item = (
-                frame.params as { item?: { type: string; clientId?: string } } | undefined
-              )?.item;
-              if (frame.method === "item/completed" && item?.type === "commandExecution")
-                expect(read).toBe(true);
-              if (frame.method === "item/started" && item?.clientId) {
-                read = true;
-                const handed = await row(promoted);
-                await handed.findByText("steering");
-                const readOnly = (entry: Awaited<ReturnType<typeof row>>) => {
-                  expect(entry.queryByTitle("Remove from queue")).toBeNull();
-                  expect(
-                    entry.queryByRole("button", { name: "Send into current turn" }),
-                  ).toBeNull();
-                  expect(entry.queryByText("Sending…")).toBeNull();
-                };
-                readOnly(handed);
-                await reconnectHub(hub.sockets[0]);
-                await expect
-                  .poll(() => hub.hydrated.has(hub.sockets[1]), { timeout: 4000 })
-                  .toBe(true);
-                const restored = await row(promoted);
-                await restored.findByText("steering");
-                readOnly(restored);
-              }
-              player.play(frame);
-              if (frame.method === "item/started" && item?.clientId) {
-                fireEvent.click((await row(waiting)).getByTitle("Remove from queue"));
-                await expect.poll(() => app.queryByText(waiting, { exact: true })).toBeNull();
-              }
-            }
-          }
-          player.finish();
-          for (const connected of [true, false]) {
-            if (!connected) {
-              app.unmount();
-              app = render(<App />);
-            }
-            await app.findByText("apricot plum", { selector: ".message-content *" });
-            const [original, reply] = app.container.querySelectorAll<HTMLElement>(
-              ".messages .message-agent",
-            );
-            expect(reply.querySelector(".step-header")).toBeNull();
-            fireEvent.click(original.querySelector(".step-header")!);
-            const result = await within(original).findByRole("button", { name: /^Result/ });
-            fireEvent.click(result);
-            await within(original).findByText("apricot", { exact: true });
-          }
-          const socket = hub.sockets.at(-1)!;
-          for (const content of ["/effort high", "/fast on", "Next prompt"])
-            socket.send(JSON.stringify({ type: "send_message", workspaceId: id, content }));
-          const writes = (method: string) =>
-            player.sent.filter((m) => m.method === method).map((m) => m.params);
-          await expect
-            .poll(() => writes("turn/start"), { timeout: 4000 })
-            .toMatchObject([
-              { model: "gpt-6-astra", serviceTier: "default", summary: "detailed" },
-              { model: "gpt-6-astra", effort: "high", serviceTier: "priority" },
-            ]);
-          expect(writes("turn/start")[0]).not.toHaveProperty("effort");
-          expect(writes("thread/start")).toMatchObject([
-            {
-              model: "gpt-6-astra",
-              serviceTier: "default",
-              sandbox: "danger-full-access",
-              approvalPolicy: "never",
-              config: { model_context_window: 872000 },
-            },
-          ]);
-          expect(writes("initialize")).toHaveLength(1);
+          await body({ player, server, hub, app, remount });
           player.close();
         } finally {
           app.unmount();
@@ -352,4 +265,178 @@ it("keeps a late Codex command result on its original reply through a steer and 
     player.close();
     CodexSession.hooks = null;
   }
+}
+
+it("keeps a late Codex command result on its original reply through a steer and reconnect", async () => {
+  const tape = readRecording(recordingPath("codex", "steer-late-command"));
+  const id = "codex-journey";
+  await runCodexJourney(
+    id,
+    { name: "Steer journey", project: "Steer journey" },
+    async ({ player, hub, app, remount }) => {
+      const input = app.container.querySelector<HTMLTextAreaElement>("textarea.chat-input")!;
+      const send = async (text: string) => {
+        await expect.poll(() => input.value).toBe("");
+        fireEvent.change(input, { target: { value: text } });
+        fireEvent.keyDown(input, { key: "Enter" });
+      };
+      const waiting = "Wait for the next turn";
+      const row = async (text: string) =>
+        within((await app.findByText(text, { exact: true })).closest<HTMLElement>("[id^=msg-]")!);
+      let promoted = "";
+      let read = false;
+      for (const entry of tape.entries) {
+        if ("step" in entry && entry.step.op === "send") {
+          if (entry.step.i > 0) {
+            await send(waiting);
+            promoted = entry.step.text;
+          }
+          await send(entry.step.text);
+        } else if ("sent" in entry) {
+          const write = entry.sent as RpcMessage;
+          if (write.method === "turn/steer")
+            fireEvent.click(
+              await (await row(promoted)).findByRole("button", { name: "Send into current turn" }),
+            );
+          await player.expect(write, "Hub steer", 4000);
+        } else if ("frame" in entry) {
+          const frame = entry.frame as RpcMessage;
+          const item = (frame.params as { item?: { type: string; clientId?: string } } | undefined)
+            ?.item;
+          if (frame.method === "item/completed" && item?.type === "commandExecution")
+            expect(read).toBe(true);
+          if (frame.method === "item/started" && item?.clientId) {
+            read = true;
+            const handed = await row(promoted);
+            await handed.findByText("steering");
+            const readOnly = (entry: Awaited<ReturnType<typeof row>>) => {
+              expect(entry.queryByTitle("Remove from queue")).toBeNull();
+              expect(entry.queryByRole("button", { name: "Send into current turn" })).toBeNull();
+              expect(entry.queryByText("Sending…")).toBeNull();
+            };
+            readOnly(handed);
+            await reconnectHub(hub.sockets[0]);
+            await expect.poll(() => hub.hydrated.has(hub.sockets[1]), { timeout: 4000 }).toBe(true);
+            const restored = await row(promoted);
+            await restored.findByText("steering");
+            readOnly(restored);
+          }
+          player.play(frame);
+          if (frame.method === "item/started" && item?.clientId) {
+            fireEvent.click((await row(waiting)).getByTitle("Remove from queue"));
+            await expect.poll(() => app.queryByText(waiting, { exact: true })).toBeNull();
+          }
+        }
+      }
+      player.finish();
+      let current = app;
+      for (const connected of [true, false]) {
+        if (!connected) current = remount();
+        await current.findByText("apricot plum", { selector: ".message-content *" });
+        const [original, reply] = current.container.querySelectorAll<HTMLElement>(
+          ".messages .message-agent",
+        );
+        expect(reply.querySelector(".step-header")).toBeNull();
+        fireEvent.click(original.querySelector(".step-header")!);
+        const result = await within(original).findByRole("button", { name: /^Result/ });
+        fireEvent.click(result);
+        await within(original).findByText("apricot", { exact: true });
+      }
+      const socket = hub.sockets.at(-1)!;
+      for (const content of ["/effort high", "/fast on", "Next prompt"])
+        socket.send(JSON.stringify({ type: "send_message", workspaceId: id, content }));
+      const writes = (method: string) =>
+        player.sent.filter((m) => m.method === method).map((m) => m.params);
+      await expect
+        .poll(() => writes("turn/start"), { timeout: 4000 })
+        .toMatchObject([
+          { model: "gpt-6-astra", serviceTier: "default", summary: "detailed" },
+          { model: "gpt-6-astra", effort: "high", serviceTier: "priority" },
+        ]);
+      expect(writes("turn/start")[0]).not.toHaveProperty("effort");
+      expect(writes("thread/start")).toMatchObject([
+        {
+          model: "gpt-6-astra",
+          serviceTier: "default",
+          sandbox: "danger-full-access",
+          approvalPolicy: "never",
+          config: { model_context_window: 872000 },
+        },
+      ]);
+      expect(writes("initialize")).toHaveLength(1);
+    },
+  );
+});
+
+it("promotes, cancels, and preserves a queued Lead message across Stop on a recorded Codex tape", async () => {
+  const tape = readRecording(recordingPath("codex", "steer-interrupt"));
+  const id = "worker-stop-journey";
+  await runCodexJourney(
+    id,
+    { projectLink: { projectId: "stop-proj", role: "worker" } },
+    async ({ player, server, hub, app }) => {
+      const input = app.container.querySelector<HTMLTextAreaElement>("textarea.chat-input")!;
+      const ws = server["workspaces"].get(id)!;
+      const leadOrigin = { workspaceId: "lead-ws", name: "Lead", role: "lead" as const };
+      const row = async (text: string) =>
+        within((await app.findByText(text, { exact: true })).closest<HTMLElement>("[id^=msg-]")!);
+      let leadText = "";
+      for (const entry of tape.entries) {
+        if ("step" in entry && entry.step.op === "send" && !entry.step.requeued) {
+          if (entry.step.i === 0) {
+            fireEvent.change(input, { target: { value: entry.step.text } });
+            fireEvent.keyDown(input, { key: "Enter" });
+            await expect.poll(() => input.value).toBe("");
+          } else {
+            leadText = entry.step.text;
+            fireEvent.change(input, { target: { value: "Earlier user note" } });
+            fireEvent.keyDown(input, { key: "Enter" });
+            await expect.poll(() => input.value).toBe("");
+            expect(ws.deliver(leadText, leadOrigin, `[From the project lead]\n\n${leadText}`)).toBe(
+              "queued",
+            );
+            expect(
+              ws.deliver("Discard me", leadOrigin, "[From the project lead]\n\nDiscard me"),
+            ).toBe("queued");
+            const checkAffordances = async () => {
+              const target = await row(leadText);
+              await target.findByRole("button", { name: "Send into current turn" });
+              expect(target.getByTitle("Remove from queue")).toBeTruthy();
+            };
+            await checkAffordances();
+            await reconnectHub(hub.sockets[0]);
+            await expect.poll(() => hub.hydrated.has(hub.sockets[1]), { timeout: 4000 }).toBe(true);
+            await checkAffordances();
+            fireEvent.change(input, { target: { value: "local draft" } });
+            fireEvent.click((await row("Discard me")).getByTitle("Remove from queue"));
+            await expect.poll(() => app.queryByText("Discard me")).toBeNull();
+            expect(input.value).toBe("local draft");
+            ws.cancelQueued(ws.messages.find((m) => m.content === "Earlier user note")!.id);
+          }
+        } else if ("step" in entry && entry.step.op === "interrupt") {
+          fireEvent.click(await screen.findByRole("button", { name: "Stop Codex" }));
+        } else if ("sent" in entry) {
+          const write = entry.sent as RpcMessage;
+          if (write.method === "turn/steer") {
+            fireEvent.click(
+              await (await row(leadText)).findByRole("button", { name: "Send into current turn" }),
+            );
+            await (await row(leadText)).findByText("steering");
+            expect(input.value).toBe("local draft");
+          }
+          await player.expect(write, `Hub ${write.method ?? "write"}`, 4000);
+        } else if ("frame" in entry) {
+          player.play(entry.frame as RpcMessage);
+        }
+      }
+      player.finish();
+      await app.findByText(/banana/i, { selector: ".message-content *" });
+      const starts = player.sent.filter((m) => m.method === "turn/start");
+      expect(starts).toHaveLength(2);
+      expect((starts[1].params as { input: Array<{ text: string }> }).input[0].text).toBe(
+        `[From the project lead]\n\n${leadText}`,
+      );
+      expect(ws.messages.find((m) => m.content === leadText)?.status).toBe("done");
+    },
+  );
 });

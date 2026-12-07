@@ -147,34 +147,49 @@ export function summarizeEvent(e: StreamEvent): StreamEvent {
   return base;
 }
 
+export type WireMessageOptions = { unreported?: boolean };
+
 /** Strip persistence-only dispatch fields before broadcasting a message over WS. */
-export function toWireMessage(m: Message): Message {
+export function wireMessage(m: Message, opts?: WireMessageOptions): Message {
   const hasSubagent = m.events?.some((e) => e.subagent) ?? false;
   if (!hasSubagent && m.queuedEnvelope === undefined && m.dispatchAttempt === undefined) return m;
-  return { ...wireFields(m), ...(hasSubagent && { events: m.events?.map(toWireEvent) }) };
+  return { ...wireFields(m, opts), ...(hasSubagent && { events: m.events?.map(toWireEvent) }) };
 }
 
-function wireFields(m: Message): Message {
+export function toWireMessage(m: Message): Message {
+  return wireMessage(m);
+}
+
+function wireFields(m: Message, opts?: WireMessageOptions): Message {
   const { queuedEnvelope: _queued, dispatchAttempt: _attempt, ...wire } = m;
-  return canPromoteQueued(m) ? { ...wire, canPromote: true } : wire;
+  return canPromoteQueued(m, opts) ? { ...wire, canPromote: true } : wire;
 }
 
 export function summarizeMessage(m: Message): Message {
-  if (!m.events?.length) return toWireMessage(m);
-  return { ...wireFields(m), events: m.events.map(summarizeEvent), detail: "summary" };
+  return summarizeWireMessage(m);
 }
 
-export function summarizeMessages(messages: Message[]): Message[] {
-  return messages.map(summarizeMessage);
+function summarizeWireMessage(m: Message, opts?: WireMessageOptions): Message {
+  if (!m.events?.length) return wireMessage(m, opts);
+  return { ...wireFields(m, opts), events: m.events.map(summarizeEvent), detail: "summary" };
 }
 
-export function summarizeHistoryPage(all: readonly Message[], before: number, limit: number) {
+export function summarizeMessages(messages: Message[], opts?: WireMessageOptions): Message[] {
+  return messages.map((m) => summarizeWireMessage(m, opts));
+}
+
+export function summarizeHistoryPage(
+  all: readonly Message[],
+  before: number,
+  limit: number,
+  opts?: WireMessageOptions,
+) {
   const older = before === Infinity ? all : all.filter((m) => m.timestamp < before);
   // A timestamp-only cursor cannot say which neighbors the browser has.
   // Send every tie after the strict page; the browser drops existing IDs.
   const tied = before === Infinity || limit === 0 ? [] : all.filter((m) => m.timestamp === before);
   return {
-    messages: limit === 0 ? [] : summarizeMessages([...older.slice(-limit), ...tied]),
+    messages: limit === 0 ? [] : summarizeMessages([...older.slice(-limit), ...tied], opts),
     hasMore: older.length > limit,
   };
 }

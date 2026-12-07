@@ -12,13 +12,13 @@ export function pairedPanelMessageId(userMessageId: string): string {
 }
 
 // The browser gets this predicate, not the stored prompt (which can contain private panel context).
-export function canPromoteQueued(msg: Message): boolean {
+export function canPromoteQueued(msg: Message, opts?: { unreported?: boolean }): boolean {
   const envelope = msg.queuedEnvelope;
   return !!(
     msg.kind === "user" &&
     msg.status === "queued" &&
     msg.queuedFor &&
-    !msg.from &&
+    (!msg.from || (msg.from.role === "lead" && !opts?.unreported)) &&
     !msg.steering &&
     !msg.localCommand &&
     !msg.dispatchAttempt &&
@@ -132,8 +132,13 @@ export class DeliveryQueue {
     return true;
   }
 
-  promote(msg: Message, expectedTurnId: string, directWrite: boolean): (() => void) | null {
-    if (msg.status !== "queued" || !canPromoteQueued(msg)) return null;
+  promote(
+    msg: Message,
+    expectedTurnId: string,
+    directWrite: boolean,
+    opts?: { unreported?: boolean },
+  ): (() => void) | null {
+    if (msg.status !== "queued" || !canPromoteQueued(msg, opts)) return null;
     const rollback = this.snapshot(msg);
     msg.steering = true;
     this.expectedTurnIds.set(msg.id, expectedTurnId);
@@ -178,8 +183,11 @@ export class DeliveryQueue {
     return { quote, reportId };
   }
 
-  cancel(msg: Message, evenSteered = false): boolean {
-    if (msg.status !== "queued" || (!evenSteered && msg.steering)) return false;
+  cancel(msg: Message, evenSteered: boolean | "unclaimed" = false): boolean {
+    if (msg.status !== "queued") return false;
+    if (msg.steering && evenSteered !== true) {
+      if (evenSteered !== "unclaimed" || !this.expectedTurnIds.has(msg.id)) return false;
+    }
     this.expectedTurnIds.delete(msg.id);
     return true;
   }
@@ -283,11 +291,13 @@ export class DeliveryQueue {
     agentId: string,
     turnId: string | null | undefined,
     explicitOnly = false,
+    excludeLead = false,
   ): Message | undefined {
     let promoted: Message | undefined;
     let head: Message | undefined;
     for (const m of this.getMessages()) {
       if (m.queuedFor !== agentId || m.status !== "queued") continue;
+      if (excludeLead && isLeadInput(m.from)) continue;
       head ??= m;
       if (!promoted && this.isPromotedForTurn(m, turnId)) {
         promoted = m;
@@ -312,12 +322,6 @@ export class DeliveryQueue {
   listQueuedForAgent(agentId: string, includeSteered = true): Message[] {
     return this.getMessages().filter(
       (m) => m.queuedFor === agentId && m.status === "queued" && (includeSteered || !m.steering),
-    );
-  }
-
-  listQueuedLeadForAgent(agentId: string): Message[] {
-    return this.getMessages().filter(
-      (m) => m.queuedFor === agentId && m.status === "queued" && isLeadInput(m.from),
     );
   }
 

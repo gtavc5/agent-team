@@ -8,6 +8,7 @@ import { standaloneToolset } from "../../src/project/tools";
 import { initializePrivateStorage, yaatLayout } from "../../src/storage/layout";
 import { SETTLE_MS, START_SPACING_MS, awaitsUser } from "../../src/project/manager";
 import { MCP_TEXT_LIMIT } from "../../src/session/types";
+import type { BoundarySteer } from "../../src/session/handle";
 import { Workspace } from "../../src/workspace/workspace";
 import { historyOf, saveIndex, saveWorkspace, loadAll } from "../../src/workspace/state";
 import { FakeHost, FakeSession } from "./fakes";
@@ -735,6 +736,49 @@ describe("ProjectManager", () => {
       "Renamed",
     );
   });
+
+  it("drops an unclaimed ACP-promoted Lead message on setReporting(false) but keeps a claimed one until settled", async () => {
+    const sources = new WeakMap<
+      FakeSession,
+      (explicitOnly: boolean) => BoundarySteer | undefined
+    >();
+    using _spy = vi.spyOn(FakeHost.prototype, "createSession").mockImplementation(function (
+      this: FakeHost,
+      _id,
+      config,
+    ) {
+      const s = Object.assign(new FakeSession(config), {
+        setBoundarySteerSource: (src: (explicitOnly: boolean) => BoundarySteer | undefined) =>
+          sources.set(s, src),
+      });
+      return (this.lastSession = s);
+    });
+    const { worker, lead, call, session, manager, frames } = await setupWorkerProject(firstTask);
+    const { message } = workerCommands(call, lead, worker);
+    const s = session(worker);
+    const nextAcp = () => sources.get(s)!(true);
+    Object.assign(s, { isRunning: true, steerTurnId: "acp-turn-1" });
+    s.emit("steer_turn_changed");
+
+    await message("claimed acp");
+    await message("unclaimed acp");
+    const claimed = worker.messages.find((m) => m.content === "claimed acp")!;
+    const unclaimed = worker.messages.find((m) => m.content === "unclaimed acp")!;
+    expect(worker.promoteQueuedToCurrentTurn(claimed.id, "acp-turn-1")).toBe(true);
+    const steer = nextAcp()!;
+    expect(steer.claim()).toBe(true);
+    expect(worker.promoteQueuedToCurrentTurn(unclaimed.id, "acp-turn-1")).toBe(true);
+
+    manager.setReporting(worker.id, false);
+    expect(worker.findMessage(unclaimed.id)).toBeUndefined();
+    expect(frames).toContainEqual(
+      expect.objectContaining({ type: "message_removed", messageId: unclaimed.id }),
+    );
+    expect(nextAcp()).toBeUndefined();
+    expect(worker.findMessage(claimed.id)).toMatchObject({ status: "dispatching", steering: true });
+    steer.finish("rejected");
+    expect(worker.findMessage(claimed.id)).toBeUndefined();
+  });
 });
 
 describe("project messages that must not be lost or looped", () => {
@@ -782,42 +826,88 @@ describe("manage_session and read_session", () => {
     return { ...fixture, sendFollowUp: () => commands.message("tests too"), stop: commands.stop };
   }
 
-  recoveryTest("persists a user interrupt without replaying an unread Lead steer", async () => {
-    const { worker, session, registry, base, sendFollowUp } = await workerOnFirstTask();
-    const agentId = worker.resolveAgent()!.info.id;
-    const s = session(worker);
-    const steer = vi.fn(() => Promise.resolve(true));
-    Object.assign(s, { steer, steerTurnId: "worker-turn" });
-    expect(await sendFollowUp()).toBe(
-      'Sent to "w" (it is working: the message goes into its running turn).',
-    );
-    await vi.advanceTimersByTimeAsync(0);
-    const followUp = worker.messages.find((m) => m.content === "tests too")!;
-    expect(steer).toHaveBeenCalledExactlyOnceWith(
-      "[From the project lead]\n\ntests too",
-      followUp.id,
-      "lead",
-      undefined,
-    );
-    expect(followUp).toMatchObject({ status: "queued", steering: true });
-    saveWorkspace(base, worker.getState(), "all");
-    saveIndex(base, [worker.id]);
-    const cb = (worker as unknown as { cb: { onSaveNow?: () => void } }).cb;
-    cb.onSaveNow = () => void saveWorkspace(base, worker.getState(), worker.takeChanged());
-    Object.assign(s, {
-      interrupt: () => {
-        s.emit("unread", [followUp.id]);
-        endSessionTurn(s, { interrupted: true });
-        return Promise.resolve(true);
-      },
-    });
-    await worker.interruptAgent(agentId);
-    await vi.advanceTimersByTimeAsync(0);
-    expect(s.sent).toEqual(["[From the project lead]\n\nfirst task"]);
-    const restored = Workspace.fromState(loadAll(base)[0], registry);
-    expect(restored.findMessage(followUp.id)).toBeUndefined();
-    expect(restored.lastDelivered()[0].stopped).toBe("user");
-  });
+  recoveryTest(
+    "persists a user interrupt and preserves an unread Lead steer to run next",
+    async () => {
+      const { worker, session, registry, base, sendFollowUp } = await workerOnFirstTask();
+      const agentId = worker.resolveAgent()!.info.id;
+      const s = session(worker);
+      const steer = vi.fn(() => Promise.resolve(true));
+      Object.assign(s, { steer, steerTurnId: "worker-turn" });
+      expect(await sendFollowUp()).toBe(
+        'Sent to "w" (it is working: the message goes into its running turn).',
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      const followUp = worker.messages.find((m) => m.content === "tests too")!;
+      expect(steer).toHaveBeenCalledExactlyOnceWith(
+        "[From the project lead]\n\ntests too",
+        followUp.id,
+        "lead",
+        undefined,
+      );
+      expect(followUp).toMatchObject({ status: "queued", steering: true });
+      saveWorkspace(base, worker.getState(), "all");
+      saveIndex(base, [worker.id]);
+      const cb = (worker as unknown as { cb: { onSaveNow?: () => void } }).cb;
+      cb.onSaveNow = () => void saveWorkspace(base, worker.getState(), worker.takeChanged());
+      Object.assign(s, {
+        interrupt: () => {
+          s.emit("unread", [followUp.id]);
+          endSessionTurn(s, { interrupted: true });
+          return Promise.resolve(true);
+        },
+      });
+      await worker.interruptAgent(agentId);
+      expect(followUp.status).toBe("queued");
+      expect(followUp.steering).toBeUndefined();
+      const restoredBeforeDequeue = Workspace.fromState(loadAll(base)[0], registry);
+      expect(restoredBeforeDequeue.findMessage(followUp.id)).toMatchObject({
+        status: "queued",
+        queuedFor: agentId,
+      });
+      expect(restoredBeforeDequeue.lastDelivered()[0].stopped).toBe("user");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(s.sent).toEqual([
+        "[From the project lead]\n\nfirst task",
+        "[From the project lead]\n\ntests too",
+      ]);
+      expect(followUp.status).toBe("done");
+    },
+  );
+
+  recoveryTest(
+    "preserves queued Lead messages across user abort, while Lead stop_session drops them",
+    async () => {
+      const { worker, session, sendFollowUp } = await workerOnFirstTask();
+      const agentId = worker.resolveAgent()!.info.id;
+      const s = session(worker);
+      expect(await sendFollowUp()).toBe('Sent to "w" (queued: it is busy).');
+      const followUp = worker.messages.find((m) => m.content === "tests too")!;
+      vi.spyOn(s, "abort").mockImplementationOnce(() => {
+        s.isRunning = false;
+      });
+      worker.abortAgent(agentId);
+      expect(worker.findMessage(followUp.id)).toMatchObject({
+        status: "queued",
+        queuedFor: agentId,
+      });
+      expect(worker.lastDelivered()[0].stopped).toBe("user");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(s.sent).toEqual([
+        "[From the project lead]\n\nfirst task",
+        "[From the project lead]\n\ntests too",
+      ]);
+
+      const stopped = await workerOnFirstTask();
+      expect(await stopped.sendFollowUp()).toBe('Sent to "w" (queued: it is busy).');
+      expect(await stopped.stop()).toBe('Stopped "w".');
+      expect(stopped.worker.messages.find((m) => m.content === "tests too")).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(stopped.session(stopped.worker).sent).toEqual([
+        "[From the project lead]\n\nfirst task",
+      ]);
+    },
+  );
 
   it("refuse the lead itself and other projects' sessions", async () => {
     const { create, call, workers } = setup();

@@ -9,7 +9,7 @@ import { DeliveryQueue } from "../../src/workspace/delivery-queue";
 import { makeUserMessage } from "../../src/workspace/dispatcher";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
 import { isRetryPending, type Message, type WorkspaceState } from "../../src/workspace/types";
-import { toWireMessage } from "../../src/workspace/summary";
+import { summarizeMessages, toWireMessage, wireMessage } from "../../src/workspace/summary";
 import { FakeHost, FakeSession } from "./fakes";
 import { createWorkspace } from "./helpers/workspace-fixture";
 
@@ -206,6 +206,66 @@ describe("WorkspaceDispatcher boundary steers", () => {
     expect(restored.findMessage(row.id)?.status).toBe("outcome_unknown");
     restored.dequeueNext(agent.id);
     expect(host.lastSession!.sent).toEqual(["first queued"]);
+  });
+
+  it("promotes queued Lead messages across ACP explicitOnly while blocking non-lead, special, and unreported rows", async () => {
+    const { ws, session, agent } = await boundaryQueue(true, false);
+    const lead = { workspaceId: "lead-ws", name: "Lead", role: "lead" as const };
+    ws.projectLink = { projectId: "p1", role: "worker" };
+
+    // Reporting Lead message: no ACP auto-steer, but manually promotable with trigger "lead".
+    expect(ws.deliver("lead follow-up", lead, "[From the project lead]\n\nlead follow-up")).toBe(
+      "queued",
+    );
+    const leadMsg = ws.messages.find((m) => m.content === "lead follow-up")!;
+    expect(toWireMessage(leadMsg)).toMatchObject({ status: "queued", canPromote: true });
+    expect(summarizeMessages([leadMsg])[0]).toMatchObject({ status: "queued", canPromote: true });
+    expect(wireMessage(leadMsg, { unreported: true }).canPromote).toBeUndefined();
+    expect(session.nextBoundarySteer?.()).toBeUndefined();
+
+    // Unreported blocks both promotion and boundary steering.
+    ws.projectLink = { projectId: "p1", role: "worker", unreported: true };
+    expect(ws.promoteQueuedToCurrentTurn(leadMsg.id, "turn-1")).toBe(false);
+    ws.projectLink = { projectId: "p1", role: "worker" };
+    expect(ws.promoteQueuedToCurrentTurn(leadMsg.id, "turn-1")).toBe(true);
+    expect(toWireMessage(leadMsg).canPromote).toBeUndefined();
+    ws.projectLink = { projectId: "p1", role: "worker", unreported: true };
+    expect(session.nextBoundarySteer?.()).toBeUndefined();
+
+    // Reporting restored: promoted Lead message crosses the ACP explicitOnly boundary cleanly.
+    ws.projectLink = { projectId: "p1", role: "worker" };
+    const steer = session.nextBoundarySteer?.();
+    expect(steer?.envelope).toMatchObject({
+      inputId: leadMsg.id,
+      text: "[From the project lead]\n\nlead follow-up",
+      trigger: "lead",
+    });
+    expect(steer?.claim()).toBe(true);
+    steer?.finish("read");
+    expect(leadMsg.status).toBe("done");
+
+    // Non-promotable origins, slash commands, and internal envelopes stay blocked.
+    ws.deliver("panel", { workspaceId: "w1", name: "Panel", role: "panel" }, "[From the panel] p");
+    ws.deliver("worker", { workspaceId: "w2", name: "W2", role: "worker" }, "report");
+    ws.deliver("peer", { workspaceId: "p2", name: "Peer", role: "peer" }, "peer");
+    ws.deliver("/compact", lead, "[From the project lead]\n\n/compact");
+    ws.messages.push(
+      makeUserMessage("rep", "queued", {
+        from: lead,
+        queuedFor: agent.id,
+        queuedEnvelope: { inputId: "rep-msg", reportId: "rep-1", text: "rep" },
+      }),
+      makeUserMessage("ctx", "queued", {
+        from: lead,
+        queuedFor: agent.id,
+        queuedEnvelope: { inputId: "ctx-msg", panelContext: "outage", text: "ctx" },
+      }),
+    );
+    for (const msg of ws.messages.filter((m) => m.from && m.status === "queued")) {
+      expect(toWireMessage(msg).canPromote).toBeUndefined();
+      expect(ws.promoteQueuedToCurrentTurn(msg.id, "turn-1")).toBe(false);
+    }
+    expect(session.nextBoundarySteer?.()).toBeUndefined();
   });
 });
 
