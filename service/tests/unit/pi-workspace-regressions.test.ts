@@ -441,6 +441,49 @@ const acpFinal = acpFrames.find(
 )!;
 const refusal = "Request contains an invalid argument.";
 
+it("does not open a Lead network recovery after the one ACP replay fails locally", async () => {
+  const model = { provider: "antigravity-acp", id: String(acpFinal.message?.model) };
+  const route = privateAcpRoute();
+  const h = piHarness(files, {
+    startupModel: model,
+    models: [model],
+    options: {
+      provider: route.provider,
+      env: { AGY_ACP_BIN: process.execPath, AGY_ACP_CCPA_BASE_URL: undefined },
+    },
+  });
+  const { ws, agentId } = makeLead(h.session);
+  await ws.sendMessage("A");
+  h.emit(piFrame("agent_start"));
+  h.emit(capturedUserEnd("A"));
+  route.observe(stream)({ kind: "rejected", model: model.id, status: 502 });
+  h.emit({ ...acpFinal, message: { ...acpFinal.message, content: [] } });
+  h.emit(piFrame("agent_settled"));
+  await vi.waitFor(() =>
+    expect(h.clients[1]?.wire).toContainEqual(
+      expect.objectContaining({ type: "prompt", message: "A" }),
+    ),
+  );
+
+  const retry = h.clients[1];
+  retry.event(piFrame("agent_start"));
+  retry.event(capturedUserEnd("A"));
+  route.observe(stream)({ kind: "response", model: model.id, limited: false });
+  retry.event({
+    ...acpFinal,
+    message: {
+      ...acpFinal.message,
+      content: [
+        { type: "text", text: "Agent execution error: dial tcp 127.0.0.1:54667: i/o timeout" },
+      ],
+    },
+  });
+  retry.event(piFrame("agent_settled"));
+  expect(ws.isNetworkWaiting(agentId)).toBe(false);
+  expect(ws.leadOutage).toBeUndefined();
+  expect(ws.messages.at(-1)?.events?.at(-1)?.content).toContain("no further retry");
+});
+
 it("shows transport retries through recovery without mistaking them for model progress", async () => {
   let time = 0;
   vi.spyOn(performance, "now").mockImplementation(() => time);
@@ -890,6 +933,28 @@ it("publishes and persists an interrupted stream before continuing on a fresh pr
       .load(ws.id)
       .find((m) => m.id === a.id),
   ).toMatchObject({ content: a.content, status: a.status });
+});
+
+it("retains a breaker while probing but not after the new stream starts", () => {
+  const { provider, observe } = privateAcpRoute();
+  const model = transportFailure.model;
+  provider.bind({}, ".");
+  provider.begin("antigravity-acp", model);
+  const breaker = {
+    ...transportFailure,
+    status: 503,
+    retryAfterMs: 1000,
+    errorClass: "circuit_breaker",
+  } as const;
+  observe(stream)(breaker);
+  const probe = observe(stream);
+  probe({ kind: "probing", model });
+  expect(provider.diagnose(`${stream} failed: HTTP 503`).proxyFailure).toMatchObject(breaker);
+  probe({ kind: "streaming", model });
+  expect(
+    provider.diagnose("Antigravity ACP session/prompt timed out: no progress for 1000ms")
+      .proxyFailure,
+  ).toBeUndefined();
 });
 
 it("classifies only the last primary response matching the recorded ACP reply", () => {

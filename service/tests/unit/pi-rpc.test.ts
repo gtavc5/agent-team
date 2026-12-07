@@ -25,6 +25,15 @@ import { deferred } from "./helpers/async";
 
 vi.mock("node:timers/promises", { spy: true });
 
+vi.mock("node:child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return { ...actual, spawn: vi.fn(actual.spawn) };
+});
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return { ...actual, symlinkSync: vi.fn(actual.symlinkSync) };
+});
+
 function recordingClient() {
   const writes: Buffer[] = [];
   const { stdin, stdout, emit } = createPiWireTransport({
@@ -409,18 +418,21 @@ describe("Pi RPC process-tree shutdown", () => {
       parent,
       `const child=require("node:child_process").fork(${JSON.stringify(worker)},[],{stdio:["ignore","ignore","ignore","ipc"]});child.on("message",port=>console.log(JSON.stringify({type:"ready",port})));process.on('SIGTERM',()=>{});process.stdin.resume();setInterval(()=>{},1000);`,
     );
-    const proc = spawn(process.execPath, [parent], {
-      detached: true,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    const client = new PiRpcClient({ child: proc, stdin: proc.stdin, stdout: proc.stdout });
+    const client = PiRpcClient.spawn({ binary: process.execPath, args: [parent] });
     try {
       const [ready] = (await once(client, "event", { signal: AbortSignal.timeout(5000) })) as [
         { port: number },
       ];
+      expect(spawn).toHaveBeenCalledWith(
+        process.execPath,
+        [parent],
+        expect.objectContaining({ detached: process.platform !== "win32", windowsHide: true }),
+      );
       expect(ready.port).toBeGreaterThan(0);
       await client.shutdown(1800);
-      expect(proc.exitCode ?? proc.signalCode).not.toBeNull();
+      expect(spawn).not.toHaveReturnedWith(
+        expect.objectContaining({ exitCode: null, signalCode: null }),
+      );
       await vi.waitFor(
         async () => {
           const probe = createServer();
@@ -471,6 +483,35 @@ describe("prepareControlledPiAgentHome", () => {
       prepareControlledPiAgentHome({ mode: "runtime", sourceAgentDir, dataDir: root, ...options });
     return { root, sourceAgentDir, provider, entry, runtime };
   }
+
+  it.runIf(process.platform === "win32")("copies Pi auth when file symlinks are denied", () => {
+    const { sourceAgentDir, runtime } = source();
+    const auth = '{"mock":"fixture"}';
+    fs.writeFileSync(path.join(sourceAgentDir, "auth.json"), auth);
+    vi.mocked(fs.symlinkSync).mockImplementationOnce(() => {
+      throw Object.assign(new Error("File symlinks denied"), { code: "EPERM" });
+    });
+    const { piAgentDir } = runtime();
+    const managed = path.join(piAgentDir, "auth.json");
+    expect(fs.symlinkSync).toHaveBeenCalledWith(
+      path.join(sourceAgentDir, "auth.json"),
+      managed,
+      "file",
+    );
+    expect(fs.lstatSync(managed).isFile()).toBe(true);
+    expect(fs.readFileSync(managed, "utf8")).toBe(auth);
+    const refreshed = '{"mock":"refreshed"}';
+    fs.writeFileSync(managed, refreshed);
+    vi.mocked(fs.symlinkSync).mockImplementationOnce(() => {
+      throw Object.assign(new Error("File symlinks denied"), { code: "EPERM" });
+    });
+    try {
+      runtime();
+      expect(fs.readFileSync(managed, "utf8")).toBe(refreshed);
+    } finally {
+      vi.mocked(fs.symlinkSync).mockReset();
+    }
+  });
 
   it("resolves a renamed provider by manifest identity and honors package and entry exclusions", () => {
     const { root, provider, sourceAgentDir, runtime } = source();

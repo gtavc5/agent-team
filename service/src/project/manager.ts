@@ -81,7 +81,7 @@ export class ProjectManager {
       later: (id, ms, fn) => this.dispatch.later(id, ms, fn),
       cancelTimer: (t) => this.dispatch.cancelTimer(t),
       assertDispatchAllowed: () => this.dispatch.assertDispatchAllowed(),
-      deliver: (target, text, from, prompt) => this.dispatch.deliver(target, text, from, prompt),
+      deliver: (...args) => this.dispatch.deliver(...args),
     });
     this.recovery = new LeadRecovery({
       journal: (w) => this.reporting.journal(w.projectLink!.projectId),
@@ -454,6 +454,10 @@ export class ProjectManager {
 
   showAllAwaiting(): void {
     this.reporting.showAllAwaiting();
+  }
+
+  awaitsUserPrompt(w: Workspace): string | undefined {
+    return this.reporting.awaitsUserPrompt(w);
   }
 
   awaitsUser(w: Workspace): boolean {

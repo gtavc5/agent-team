@@ -154,12 +154,18 @@ export class ProjectDispatch {
     text: string,
     from: MessageOrigin,
     prompt: string,
+    deliveryId?: string,
   ): "sent" | "queued" | "steered" {
     this.assertDispatchAllowed();
     if (target.agents.size === 0) throw new Error(`"${target.name}" has no agent`);
     if (!this.deps.host.restoreWorkspace(target))
       throw new Error(`"${target.name}" cannot be loaded`);
-    const outcome = target.deliver(text, from, prompt);
+    // A waiting notice may be saved in the lead before the worker's answer marker.
+    const existing = deliveryId ? target.findMessage(deliveryId) : undefined;
+    if (existing)
+      return existing.status === "queued" ? (existing.steering ? "steered" : "queued") : "sent";
+    const outcome = target.deliver(text, from, prompt, deliveryId);
+
     this.deps.host.persistWorkspace(target);
     return outcome;
   }

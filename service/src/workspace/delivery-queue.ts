@@ -20,6 +20,9 @@ export function canPromoteQueued(msg: Message): boolean {
     msg.queuedFor &&
     !msg.from &&
     !msg.steering &&
+    !msg.roomInputs &&
+    !msg.roomParent &&
+    !msg.roomAutomatic &&
     !msg.localCommand &&
     !msg.dispatchAttempt &&
     envelope &&
@@ -74,6 +77,27 @@ export class DeliveryQueue {
   private readonly expectedTurnIds = new Map<string, string>();
 
   constructor(private readonly getMessages: () => readonly Message[]) {}
+
+  refreshRoomDelivery(parent: Message): void {
+    const slots = parent.roomInputs!;
+    const pending =
+      slots.find((m) => m.status === "queued") ??
+      slots.find((m) => m.status === "dispatching") ??
+      slots.find((m) => m.status === "starting");
+    parent.status =
+      pending?.status ??
+      (slots.some((m) => m.status === "outcome_unknown")
+        ? "outcome_unknown"
+        : slots.some((m) => m.status === "done")
+          ? "done"
+          : "error");
+    parent.queuedFor = pending?.queuedFor;
+    parent.pendingDelivery = pending?.pendingDelivery;
+    if (!pending) {
+      delete parent.roomInputs;
+      delete parent.quote;
+    }
+  }
 
   private snapshot(msg: Message): () => void {
     const status = msg.status;
@@ -242,7 +266,10 @@ export class DeliveryQueue {
   }
 
   hasAnyQueued(): boolean {
-    return this.getMessages().some((m) => m.kind === "user" && m.status === "queued");
+    // An automatic discussion turn has no editable transcript row.
+    return this.getMessages().some(
+      (m) => m.kind === "user" && m.status === "queued" && !m.roomAutomatic,
+    );
   }
 
   hasActiveForAgent(agentId: string): boolean {

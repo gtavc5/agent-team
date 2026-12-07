@@ -1,3 +1,4 @@
+import { discussionRounds } from "../../../shared/room-targets";
 import { execFile } from "child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "fs";
@@ -73,7 +74,7 @@ export async function fetchRemoteImages(
         await execFileAsync(
           "curl",
           ["-sfL", "--connect-timeout", "10", "--max-time", "30", "-o", temporary, url],
-          { timeout: 35000 },
+          { timeout: 35000, windowsHide: true },
         );
         fs.renameSync(temporary, img.path);
         console.log(`[fetchRemoteImages] ${url} → ${img.path}`);
@@ -480,14 +481,16 @@ export class WsMessageRouter {
         if (!residency.load(workspace)) return reply(false);
         const queued = workspace.findMessage(messageId);
         const cancelled = workspace.cancelQueued(messageId);
+        const removed = cancelled && !workspace.findMessage(messageId);
         if (cancelled) {
           residency.flush(workspace.id);
-          wsHub.broadcastMessageRemoved(workspace.id, messageId, workspace.hasQueuedInput);
+          if (removed)
+            wsHub.broadcastMessageRemoved(workspace.id, messageId, workspace.hasQueuedInput);
           workspaceHub.flushPendingLeadTools(workspace);
         }
         return reply(
           cancelled,
-          cancelled && queued && canRestoreQueuedDraft(queued) ? queued : undefined,
+          removed && queued && canRestoreQueuedDraft(queued) ? queued : undefined,
         );
       }
 
@@ -585,6 +588,7 @@ export class WsMessageRouter {
           images,
           quote,
           sendReceipt,
+          discussionRounds(msg.discussionRounds),
         );
         sendReceipt();
       } catch (error) {

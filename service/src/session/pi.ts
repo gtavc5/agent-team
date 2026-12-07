@@ -85,7 +85,7 @@ type Life =
   | { phase: "starting"; boot: Promise<void> }
   | { phase: "ready"; engine: Engine }
   | { phase: "running" | "compacting"; engine: Engine; turn: Turn }
-  | { phase: "closing"; closed: Promise<void>; isolating?: boolean };
+  | { phase: "closing"; closed: Promise<void>; isolation?: "proxy" | "local" };
 
 // Owns one `pi --mode rpc` process paired with an authenticated PanelBridge TCP
 // route. `generation` advances on every close() so late RPC or bridge callbacks
@@ -207,7 +207,7 @@ export class PiSession extends HostSessionBase {
   }
 
   get dispatchBlocked() {
-    return this.isolationFailed || !!(this.life.phase === "closing" && this.life.isolating);
+    return this.isolationFailed || !!(this.life.phase === "closing" && this.life.isolation);
   }
 
   get steerTurnId(): string | null {
@@ -473,7 +473,10 @@ export class PiSession extends HostSessionBase {
     input: string | host.PromptEnvelope,
     hooks?: host.SendHooks,
   ): Promise<host.SendReceipt> {
-    if (this.dispatchBlocked) return rejected("ACP process isolation is not confirmed");
+    // The workspace owns proxy-evidenced replay. A direct caller after a local
+    // failure may wait in ensureStarted(), but cannot open a process before isolation.
+    if (this.isolationFailed || (this.life.phase === "closing" && this.life.isolation === "proxy"))
+      return rejected("ACP process isolation is not confirmed");
     if (this.disposed || this.isRunning)
       return rejected("Pi session is busy or disposed", !this.disposed);
     const envelope = typeof input === "string" ? { inputId: randomUUID(), text: input } : input;
@@ -917,6 +920,7 @@ export class PiSession extends HostSessionBase {
     // tool_execution_start/end own this map across assistant slices. An absent
     // result is not a failure receipt: the tool may already have had side effects.
     const verifyTools = !!swallowed?.error && turn.tools.size > 0;
+    const localTransport = swallowed?.error !== undefined && swallowed.localTransport === true;
     const failure = swallowed?.error
       ? {
           raw: swallowed.error,
@@ -936,7 +940,7 @@ export class PiSession extends HostSessionBase {
         ? {
             kind: "error",
             content: failure.content,
-            ...(!swallowed?.error &&
+            ...((!swallowed?.error || (localTransport && !verifyTools)) &&
               !this.stopping &&
               classifyNetworkFailure({
                 backend: "pi",
@@ -947,7 +951,8 @@ export class PiSession extends HostSessionBase {
         : { kind: "result", content: turn.reply.text, effort: this.catalog.effort, interrupted };
 
     if (swallowed?.error) {
-      const isolated = this.close(swallowed.error, true);
+      // Fence the old engine before even a synchronous terminal listener can send again.
+      const isolated = this.close(swallowed.error, localTransport ? "local" : "proxy");
       // A standalone consumer may not implement workspace recovery.
       void isolated.catch(() => {});
       terminal.context = null;
@@ -955,7 +960,10 @@ export class PiSession extends HostSessionBase {
         isolation: {
           isolated,
           refusalText: swallowed.refusalText,
-          retry: turn.accepted && !interrupted && !verifyTools ? turn.envelope : undefined,
+          retry:
+            turn.accepted && !interrupted && !verifyTools && !localTransport
+              ? turn.envelope
+              : undefined,
           source: "ACP",
         },
       });
@@ -1063,13 +1071,13 @@ export class PiSession extends HostSessionBase {
     signal.throwIfAborted();
   }
 
-  private async close(reason: string, isolate = false) {
+  private async close(reason: string, isolation?: "proxy" | "local") {
     if (this.life.phase === "closing") return this.life.closed;
     const engine = this.engine,
       turn = this.turn;
     this.children.endForeground();
     if (this.opening && this.opening !== turn) this.uncertain(this.opening, reason);
-    if (turn && !isolate) {
+    if (turn && !isolation) {
       turn.steerCycleId = undefined;
       this.syncSteerTurn();
       for (const [toolUseId, call] of turn.tools)
@@ -1092,12 +1100,12 @@ export class PiSession extends HostSessionBase {
     this.provider.dispose();
     if (engine) this.bridge.unregisterSession(engine.key);
     const closed =
-      (isolate ? engine?.rpc.isolateAcp() : engine?.rpc.shutdown()) ?? Promise.resolve();
-    this.set({ phase: "closing", closed, isolating: isolate });
+      (isolation ? engine?.rpc.isolateAcp() : engine?.rpc.shutdown()) ?? Promise.resolve();
+    this.set({ phase: "closing", closed, isolation });
     try {
       await closed;
     } catch (error) {
-      if (isolate) this.isolationFailed = true;
+      if (isolation) this.isolationFailed = true;
       throw error;
     } finally {
       this.set({ phase: "idle" });

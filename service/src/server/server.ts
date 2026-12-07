@@ -153,7 +153,10 @@ export class Server {
     });
     this.quota = this.quotaService.monitor;
     this.hostRegistry = this.initHosts();
-    this.auth = new Auth(() => this.config.auth);
+    this.auth = new Auth(
+      () => this.config.auth,
+      () => this.config.user.language,
+    );
     this.git = new GitScanner(
       () => [...this.workspaces.values()].filter((w) => !w.isArchived),
       (w) =>
@@ -465,6 +468,7 @@ export class Server {
             this.workspaceHub.applyPanelTools(workspace);
         }
       }
+      if (languageChanged) this.workspaceHub.refreshCommandLanguage();
       this.wsHub.broadcastUI({ type: "identities_update", user: this.config.user, presets });
       const telemetry = this.config.telemetry;
       if (
@@ -501,7 +505,11 @@ export class Server {
     this.residency.flushAll();
     this.wsHub.broadcastError("Server is restarting...");
     await this.close();
-    const child = spawn(command[0], command.slice(1), { detached: true, stdio: "ignore" });
+    const child = spawn(command[0], command.slice(1), {
+      detached: true,
+      windowsHide: true,
+      stdio: "ignore",
+    });
     child.unref();
     console.log("[restart] Restart command launched after server shutdown...");
     setTimeout(() => process.exit(0), 500);
@@ -564,9 +572,7 @@ export class Server {
             agentId,
             (workspace.retryDeadline(agentId) ?? 0) - Date.now(),
           );
-        } else if (
-          workspace.messages.some((m) => m.status === "queued" && m.queuedFor === agentId)
-        ) {
+        } else if (workspace.hasQueuedFor(agentId)) {
           setTimeout(() => workspace.dequeueNext(agentId), this.projects.takeStartSlot(1000));
         }
       }

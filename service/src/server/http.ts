@@ -575,9 +575,15 @@ export class HttpHandler {
       if (!stat.isFile()) return fail(new NotRegularFile());
       const stream = fs.createReadStream(abs);
       stream.once("error", (e) => {
-        if (!res.headersSent) fail(e);
+        if (!res.destroyed && !res.headersSent) fail(e);
       });
       stream.once("open", () => {
+        // The response may have closed while the file was opening. In that
+        // case pipeline can throw synchronously instead of calling its callback.
+        if (res.destroyed || res.writableEnded || res.socket?.destroyed) {
+          stream.destroy();
+          return;
+        }
         const ext = path.extname(abs).trim().toLowerCase();
         res.setHeader("Content-Type", MIME[ext] ?? "application/octet-stream");
         // A previewed .html/.svg must not run script on the app's origin; a

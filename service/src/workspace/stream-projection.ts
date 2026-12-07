@@ -350,6 +350,20 @@ export function clearLiveTiming(msg: Message): void {
   delete msg.waitingSince;
 }
 
+// Preamble before the last tool event is not the turn's conclusion.
+export function conclusionOf(message: Message): string {
+  let after = 0;
+  for (const event of message.events ?? []) {
+    if (
+      event.kind === "tool_use" ||
+      event.kind === "tool_result" ||
+      event.kind === "subagent_start"
+    )
+      after = Math.max(after, event.contentOffset ?? 0);
+  }
+  return message.content.slice(after).trim();
+}
+
 export function withoutLiveTiming(msg: Message): Message {
   if (msg.liveThinking == null && msg.liveThinkingSince == null && msg.waitingSince == null)
     return msg;

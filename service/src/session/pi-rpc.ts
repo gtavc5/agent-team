@@ -114,7 +114,14 @@ export class PiRpcClient extends EventEmitter {
   static spawn(options: PiRpcSpawnOptions = {}): PiRpcClient {
     const { binary = "pi", args = ["--mode", "rpc"], cwd, env, detached = true } = options;
     const entry = windowsPiEntry(binary, env);
-    const config = { cwd, env, detached, windowsHide: true, stdio: "pipe" as const };
+    const config = {
+      cwd,
+      env,
+      // Unix shutdown signals a process group; Windows taskkill follows the tree by PID.
+      detached: process.platform === "win32" ? false : detached,
+      windowsHide: true,
+      stdio: "pipe" as const,
+    };
     const child = entry
       ? spawn(process.execPath, [entry, ...args], config)
       : spawn(binary, args, config);
@@ -256,7 +263,10 @@ export class PiRpcClient extends EventEmitter {
     if (process.platform === "win32") {
       const args = ["/PID", String(pid), "/T", "/F"];
       try {
-        await promisify(execFile)("taskkill", args, { timeout: Math.max(1, remaining()) });
+        await promisify(execFile)("taskkill", args, {
+          timeout: Math.max(1, remaining()),
+          windowsHide: true,
+        });
       } catch (error) {
         if (alive()) throw error;
       }

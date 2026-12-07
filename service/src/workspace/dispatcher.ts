@@ -1,3 +1,6 @@
+import type { DiscussionRounds } from "../../../shared/room-targets";
+import { RoomDiscussion, roomUpdates } from "./room-discussion";
+import { conclusionOf } from "./stream-projection";
 import {
   probePersistedDispatch,
   sessionCapabilities,
@@ -30,6 +33,7 @@ import {
   type AgentDispatchPhase,
   type AgentEntry,
   type AgentRuntimeInfo,
+  type DiscussionTurn,
   type DispatchCallbacks,
   type ForwardRef,
   type LeadOutage,
@@ -80,6 +84,7 @@ interface DispatchPort {
   openReply(entry: AgentEntry): void;
   endTurn(entry: AgentEntry, settleReply?: boolean): void;
   replaceSteeredReply(entry: AgentEntry, msg: Message): void;
+  stopRoomTurn(entry: AgentEntry): void;
 }
 
 export function makeUserMessage(
@@ -93,6 +98,7 @@ export function makeUserMessage(
 
 function inputTrigger(input?: Message): InputTrigger {
   const role = input?.from?.role;
+  if (input?.roomAutomatic) return "auto";
   return !input || role === "panel" ? "system" : (role ?? "user");
 }
 
@@ -103,8 +109,23 @@ export function genId(prefix: string): string {
 // Queue rows live directly on persisted Messages in transcript order, while DeliveryQueue
 // owns the single write path for delivery fields and runtime-only turn promotion bindings.
 export class WorkspaceDispatcher {
-  private readonly queue = new DeliveryQueue(() => this.workspace.messages);
+  private readonly queue = new DeliveryQueue(() => this.inputs());
   private readonly retiredReportAgents = new Map<string, Promise<void>>();
+
+  private readonly steeringContext = new WeakMap<AgentEntry, Map<string, number>>();
+  roomClock = 0;
+  private hasRoomSlots = false;
+  private readonly automaticInputs = new Map<string, { input: Message; turn: DiscussionTurn }>();
+  private readonly discussion = new RoomDiscussion(
+    () => [...this.workspace.agents.values()].map(({ info }) => info),
+    () => this.roomClock,
+    () => genId("discussion"),
+    (turn) => this.enqueueDiscussion(turn),
+  );
+
+  get hasAutomaticInputs(): boolean {
+    return this.automaticInputs.size > 0;
+  }
 
   constructor(
     private readonly workspace: DispatchWorkspace,
@@ -271,6 +292,16 @@ export class WorkspaceDispatcher {
     // What another session sent waits for the agent that takes over; the
     // sender was told it was queued and expects an answer.
     const heir = this.workspace.resolveAgent();
+    if (this.workspace.agents.size < 2) this.cancelDiscussion({ cancelDrafts: false });
+    else this.discussion.remove(agentId);
+    for (const input of this.inputs()) {
+      if (
+        input.status === "queued" &&
+        input.queuedFor === agentId &&
+        (input.roomParent || input.roomAutomatic)
+      )
+        this.completeDispatch(input, "error", "Agent removed");
+    }
     const queued = this.queue.listQueuedForAgent(agentId);
     const dropped: string[] = [];
     for (const msg of queued) {
@@ -314,6 +345,8 @@ export class WorkspaceDispatcher {
       ...(busy && { quote }),
       queuedFor: agent.info.id,
     });
+    if (allowPair && !admission?.panelContext && this.workspace.agents.size > 1)
+      msg.roomRecipients = [agent.info.id];
     this.enqueueManualInput(
       msg,
       agent.info.id,
@@ -321,9 +354,12 @@ export class WorkspaceDispatcher {
       busy ? "queued" : "starting",
       admission,
     );
+    this.cancelDiscussion();
+    this.beginRelay(msg, agent, prompt);
     const sending = busy ? undefined : this.dispatchPrompt(agent, msg.queuedEnvelope!, msg);
     onAccepted?.();
     if (sending) await sending;
+    else this.dequeueNext(agent.info.id);
   }
 
   async admitForward(agent: AgentEntry, prompt: string, forwardRef: ForwardRef): Promise<void> {
@@ -332,6 +368,8 @@ export class WorkspaceDispatcher {
       forwardRef,
       queuedFor: agent.info.id,
     });
+    if (!admission?.panelContext && this.workspace.agents.size > 1)
+      msg.roomRecipients = [agent.info.id];
     this.enqueueManualInput(
       msg,
       agent.info.id,
@@ -339,7 +377,235 @@ export class WorkspaceDispatcher {
       busy ? "queued" : "starting",
       admission,
     );
+    this.cancelDiscussion();
+    this.beginRelay(msg, agent, prompt);
     if (!busy) await this.dispatchPrompt(agent, msg.queuedEnvelope!, msg);
+    else this.dequeueNext(agent.info.id);
+  }
+
+  async admitRoom(
+    content: string,
+    fields: Omit<ManualInput, "attachmentIds">,
+    deliveries: Array<{ agent: AgentEntry; text: string; attachmentIds?: string[] }>,
+    rounds: DiscussionRounds,
+    proposal: string,
+    synthesizer?: string,
+    accepted?: () => void,
+  ): Promise<void> {
+    const parent = makeUserMessage(content, "queued", fields);
+    const through = rounds ? this.roomClock : undefined;
+    const slots = deliveries.map(({ agent, text, attachmentIds }) => {
+      const inputId = genId("input");
+      const slot = makeUserMessage("", "queued", {
+        id: inputId,
+        timestamp: parent.timestamp,
+        roomParent: parent.id,
+        roomThrough: through,
+      });
+      this.queue.admit(slot, agent.info.id, { inputId, text, attachmentIds }, "queued");
+      return slot;
+    });
+    // Supersede waiting lead recovery without including private recovery context in peer prompts.
+    const admission = this.port.prepareManualInput(deliveries[0].agent.info.id, false);
+    for (const [i, { agent }] of deliveries.entries()) {
+      if (agent.dispatch.hold.kind === "rate_limit_retry" && !agent.dispatch.hold.envelope)
+        this.dropRetry(agent);
+      const retried =
+        isRetryPending(agent.dispatch.hold) &&
+        !agent.session.isRunning &&
+        this.retryLast(agent.info.id);
+      if (
+        !retried &&
+        !this.workspace.leadOutage &&
+        !this.dispatchHeld(agent) &&
+        !this.held(agent) &&
+        !this.hasQueuedFor(agent.info.id)
+      )
+        this.queue.markStarting(slots[i]);
+    }
+    parent.roomRecipients = deliveries.map(({ agent }) => agent.info.id);
+    this.hasRoomSlots = true;
+    parent.roomInputs = slots;
+    this.queue.refreshRoomDelivery(parent);
+    this.persistAdmission(parent, undefined, admission);
+    accepted?.();
+    this.cancelDiscussion();
+    this.discussion.begin(
+      parent.id,
+      slots.map((input) => ({ agentId: input.queuedFor!, id: input.id })),
+      rounds,
+      proposal,
+      synthesizer,
+    );
+    await Promise.all(
+      deliveries.map(async ({ agent }, i) => {
+        const input = slots[i];
+        if (input.status === "starting")
+          return this.dispatchPrompt(agent, input.queuedEnvelope!, input);
+        this.dequeueNext(agent.info.id);
+      }),
+    );
+  }
+
+  private beginRelay(input: Message, agent: AgentEntry, prompt: string): void {
+    if (input.roomRecipients)
+      this.discussion.begin(input.id, [{ agentId: agent.info.id, id: input.id }], 0, prompt);
+  }
+
+  finishRoomTurn(entry: AgentEntry, message?: Message, interrupted = false): void {
+    if (this.workspace.agents.size < 2 && !entry.discussionTurn) return;
+    const text =
+      message?.status === "done" &&
+      !interrupted &&
+      !entry.turns.input?.stopped &&
+      !message.content.startsWith("*(no output —")
+        ? conclusionOf(message)
+        : "";
+    if (message && text) {
+      message.roomSequence = ++this.roomClock;
+      message.roomAuthor = entry.info.name;
+    }
+    if (entry.turns.input) {
+      const limit = this.discussion.settled(
+        entry.info.id,
+        entry.turns.input.id,
+        message && text ? { messageId: message.id, agentId: entry.info.id, text } : undefined,
+      );
+      if (limit && message?.discussion?.kind === "relay")
+        message.discussion = { ...message.discussion, limitReached: true };
+    }
+    entry.discussionTurn = undefined;
+  }
+
+  private enqueueDiscussion(turn: DiscussionTurn): void {
+    if (!this.isWritable()) return;
+    const input = makeUserMessage("", "queued", {
+      id: turn.id,
+      roomAutomatic: true,
+    });
+    this.queue.admit(
+      input,
+      turn.agentId,
+      { inputId: turn.id, text: turn.text, roomDiscussion: true },
+      "queued",
+    );
+    this.automaticInputs.set(turn.id, { input, turn });
+    // Let the current terminal event unwind; a target still awaiting a receipt drains normally.
+    queueMicrotask(() => {
+      if (this.automaticInputs.has(turn.id)) this.dequeueNext(turn.agentId);
+    });
+  }
+
+  cancelDiscussion({
+    cancelDrafts = true,
+    stopActive = true,
+    skipAgentId,
+  }: {
+    cancelDrafts?: boolean;
+    stopActive?: boolean;
+    skipAgentId?: string;
+  } = {}): void {
+    const drafts =
+      cancelDrafts && this.discussion.inDraftRound
+        ? this.inputs().filter(
+            (input) =>
+              input.status === "queued" &&
+              input.roomParent &&
+              this.discussion.isPendingTurn(input.queuedFor!, input.id),
+          )
+        : [];
+    const draftsWithHiddenSteer = [...this.workspace.agents.values()].filter((entry) =>
+      this.discussion.isPendingTurn(entry.info.id, entry.turns.input?.id),
+    );
+    this.discussion.cancel();
+    this.automaticInputs.clear();
+    for (const entry of draftsWithHiddenSteer) {
+      if (this.steerTurnId(entry))
+        this.cb?.onAgentUpdated?.(this.workspace.id, this.workspace.agentInfo(entry), true);
+    }
+    for (const draft of drafts) this.completeDispatch(draft, "error", "Peer discussion cancelled");
+    if (stopActive) {
+      for (const entry of this.workspace.agents.values()) {
+        if (entry.discussionTurn && entry.info.id !== skipAgentId) this.port.stopRoomTurn(entry);
+      }
+    }
+  }
+
+  clearSteeringContext(entry: AgentEntry): void {
+    this.steeringContext.delete(entry);
+  }
+
+  private holdsRoomTurn(entry: AgentEntry): boolean {
+    return (
+      !!entry.discussionTurn || this.discussion.isPendingTurn(entry.info.id, entry.turns.input?.id)
+    );
+  }
+
+  private promptWithRoomContext(entry: AgentEntry, envelope: PromptEnvelope, input?: Message) {
+    const turn = input?.roomAutomatic ? this.automaticInputs.get(input.id)?.turn : undefined;
+    if (
+      !input ||
+      this.workspace.agents.size < 2 ||
+      (!turn && !input.roomRecipients && !input.roomParent) ||
+      envelope.reportId ||
+      envelope.text.trimStart().startsWith("/")
+    )
+      return { envelope };
+    const through = turn?.through ?? input.roomThrough ?? this.roomClock;
+    const block = roomUpdates(
+      this.workspace.messages,
+      this.workspace.agents,
+      entry.info.id,
+      entry.roomCursor ?? 0,
+      through,
+      turn?.covered,
+    );
+    return {
+      envelope: block ? { ...envelope, text: `${block}\n\n${envelope.text}` } : envelope,
+      through,
+    };
+  }
+
+  private advanceRoomCursor(entry: AgentEntry, through?: number): void {
+    if (through !== undefined && through > (entry.roomCursor ?? 0)) entry.roomCursor = through;
+  }
+
+  private rememberSteeringContext(entry: AgentEntry, inputId: string, through?: number): void {
+    if (through === undefined) return;
+    let pending = this.steeringContext.get(entry);
+    if (!pending) this.steeringContext.set(entry, (pending = new Map<string, number>()));
+    pending.set(inputId, through);
+  }
+
+  private inputs(): Message[] {
+    if (!this.hasRoomSlots && !this.hasAutomaticInputs) return this.workspace.messages;
+    const inputs: Message[] = [];
+    for (const message of this.workspace.messages) {
+      if (message.roomInputs) inputs.push(...message.roomInputs);
+      else if (message.kind === "user") inputs.push(message);
+    }
+    // Automatic work has no transcript row and always follows pending manual input.
+    for (const { input } of this.automaticInputs.values()) inputs.push(input);
+    return inputs;
+  }
+
+  private touchInput(input: Message): Message | undefined {
+    if (input.roomAutomatic) return;
+    const message = input.roomParent ? this.workspace.findMessage(input.roomParent) : input;
+    if (message) {
+      if (message.roomInputs) this.queue.refreshRoomDelivery(message);
+      this.workspace.touch([message.id]);
+    }
+    return message;
+  }
+
+  private publishInput(input: Message): void {
+    const message = this.touchInput(input);
+    if (message) this.port.updateInput(message);
+  }
+
+  hasQueuedFor(agentId: string): boolean {
+    return this.queue.hasQueued(agentId);
   }
 
   private manualAdmission(agent: AgentEntry, pair: boolean) {
@@ -361,7 +627,10 @@ export class WorkspaceDispatcher {
   }
 
   steerTurnId(entry: AgentEntry): string | null {
-    return !this.workspace.leadOutage && !this.held(entry) && entry.session.isRunning
+    return !this.holdsRoomTurn(entry) &&
+      !this.workspace.leadOutage &&
+      !this.held(entry) &&
+      entry.session.isRunning
       ? (entry.session.steerTurnId ?? null)
       : null;
   }
@@ -408,6 +677,7 @@ export class WorkspaceDispatcher {
       !!agent.session.steer &&
       agent.session.isRunning &&
       agent.session.canSteer !== false &&
+      !this.holdsRoomTurn(agent) &&
       !this.held(agent) &&
       !this.queue.hasQueued(agent.info.id, { includeSteered: false })
     );
@@ -424,18 +694,20 @@ export class WorkspaceDispatcher {
       this.workspace.agents.get(agentId)?.session === session &&
       this.canDequeue() &&
       !this.workspace.leadOutage &&
+      !this.holdsRoomTurn(entry) &&
       !this.held(entry) &&
       entry.dispatch.phase.kind === "idle";
-    if (!available()) return;
+    if (!entry || !available()) return;
     const turnId = session.steerTurnId;
     const msg = this.queue.nextForBoundarySteer(agentId, turnId, explicitOnly);
     if (!msg) return;
     const envelope = msg.queuedEnvelope ?? { inputId: msg.id, text: msg.content };
+    const context = this.promptWithRoomContext(entry, envelope, msg);
     const promotedForTurn = () => !!turnId && this.queue.isPromotedForTurn(msg, turnId);
     let claimed = false;
     let deliveryTimer: ReturnType<typeof setTimeout> | undefined;
     return {
-      envelope: { ...envelope, trigger: inputTrigger(msg) },
+      envelope: { ...context.envelope, trigger: inputTrigger(msg) },
       claim: () => {
         if (
           !available() ||
@@ -457,6 +729,7 @@ export class WorkspaceDispatcher {
           throw error;
         }
         this.port.updateInput(msg);
+        this.rememberSteeringContext(entry, msg.id, context.through);
         if (!wasSteered) deliveryTimer = this.revealPendingDelivery(msg, available);
         return true;
       },
@@ -472,16 +745,19 @@ export class WorkspaceDispatcher {
         if (outcome === "rejected") this.requeueUnsent(msg);
         else if (outcome === "read") this.steered(agentId, msg.id);
         else this.completeDispatch(msg, outcome === "handled" ? "done" : outcome);
+        this.steeringContext.get(entry)?.delete(msg.id);
       },
     };
   }
 
   // The native RPC admits the input. Read, unread, and lost delivery are later receipts.
   private async steer(agent: AgentEntry, msg: Message, expectedTurnId?: string): Promise<void> {
+    const context = this.promptWithRoomContext(agent, msg.queuedEnvelope!, msg);
+    this.rememberSteeringContext(agent, msg.id, context.through);
     let taken: boolean;
     try {
       taken = await agent.session.steer!(
-        msg.queuedEnvelope?.text ?? msg.content,
+        context.envelope.text,
         msg.id,
         inputTrigger(msg),
         expectedTurnId,
@@ -503,6 +779,7 @@ export class WorkspaceDispatcher {
     const entry = this.workspace.agents.get(agentId);
     const msg = this.workspace.findMessage(inputId);
     if (!entry || !msg || !this.queue.canReceiveSteerRead(agentId, msg)) return;
+    this.advanceRoomCursor(entry, this.steeringContext.get(entry)?.get(msg.id));
     this.completeDispatch(msg, "done");
     this.port.replaceSteeredReply(entry, msg);
   }
@@ -526,7 +803,12 @@ export class WorkspaceDispatcher {
   // `text` with its sender, the model reads `prompt`. It waits in the queue
   // behind a running turn, earlier queued messages or a rate-limit pause,
   // unless it can be steered into the running turn.
-  deliver(text: string, from: MessageOrigin, prompt: string): "sent" | "queued" | "steered" {
+  deliver(
+    text: string,
+    from: MessageOrigin,
+    prompt: string,
+    id?: string,
+  ): "sent" | "queued" | "steered" {
     this.assertWritable();
     const agent = this.workspace.resolveAgent();
     if (!agent) throw new Error(`"${this.workspace.name}" has no agent to take the message`);
@@ -535,6 +817,7 @@ export class WorkspaceDispatcher {
     const queued = !!this.workspace.leadOutage || this.dispatchHeld(agent) || paused || waiting;
     const steering = !this.workspace.leadOutage && queued && this.steerable(agent);
     const msg = makeUserMessage(text, queued ? "queued" : "starting", {
+      id,
       from,
       queuedFor: agent.info.id,
       ...(steering && { steering: true }),
@@ -559,7 +842,7 @@ export class WorkspaceDispatcher {
     return setTimeout(() => {
       if (!isCurrent()) return;
       if (!this.queue.revealPending(input)) return;
-      this.port.updateInput(input);
+      this.publishInput(input);
     }, 350);
   }
 
@@ -571,24 +854,42 @@ export class WorkspaceDispatcher {
     banner?: StreamEvent,
     trigger: InputTrigger = inputTrigger(input),
   ): Promise<void> {
-    const envelope =
-      typeof prompt === "string" ? { inputId: genId("input"), text: prompt } : prompt;
+    const base = typeof prompt === "string" ? { inputId: genId("input"), text: prompt } : prompt;
+    const { envelope, through } = this.promptWithRoomContext(agent, base, input);
+
     const outage = envelope.recovery ? this.workspace.leadOutage : undefined;
+    // Retrying an accepted draft has no second delivery row, but still replies to the room input.
+    const replyTo = input
+      ? input.roomAutomatic
+        ? undefined
+        : (input.roomParent ?? input.id)
+      : trigger === "retry"
+        ? agent.turns.input?.transcriptId
+        : undefined;
     const opening: Extract<AgentDispatchPhase, { readonly kind: "opening" }> = {
       kind: "opening",
       envelope,
       input,
       writeClaimed: false,
       replied: false,
+      roomThrough: through,
+      replyTo,
     };
     beginScheduledTurn(agent, input);
     this.clearOpening(agent);
     agent.dispatch.phase = opening;
-    agent.dispatch.lastEnvelope = envelope.reportId || input?.triggerId ? undefined : envelope;
+    agent.discussionTurn = input?.roomAutomatic
+      ? this.automaticInputs.get(input.id)?.turn
+      : undefined;
+    agent.dispatch.lastEnvelope =
+      envelope.reportId || input?.roomAutomatic || input?.triggerId ? undefined : envelope;
+
     if (input) {
-      if (!input.from) agent.turns.pendingFailures = [];
+      if (!input.from && !input.roomAutomatic) agent.turns.pendingFailures = [];
+      const transcriptId = input.roomParent ?? agent.discussionTurn?.parentId;
       agent.turns.input = {
         id: input.id,
+        ...(transcriptId && { transcriptId }),
         replies: [],
         ...(envelope.recovery && { recovery: true }),
       };
@@ -600,9 +901,9 @@ export class WorkspaceDispatcher {
     const isOpeningReply = () => this.opening(agent) === opening && !opening.replied;
     try {
       if (input && this.queue.markStarting(input)) {
-        this.port.updateInput(input);
+        this.publishInput(input);
       }
-      if (input?.status === "starting") {
+      if (input?.status === "starting" && !input.roomAutomatic) {
         opening.deliveryTimer = this.revealPendingDelivery(input, isOpeningReply);
       }
       if (banner) {
@@ -629,7 +930,7 @@ export class WorkspaceDispatcher {
             if (!input) return;
             if (envelope.reportId)
               this.cb?.onReportDeliveryState?.(envelope.reportId, "dispatching");
-            this.port.updateInput(input);
+            this.publishInput(input);
           },
         },
       );
@@ -651,6 +952,7 @@ export class WorkspaceDispatcher {
         if (
           receipt.retryable &&
           input &&
+          !input.roomAutomatic &&
           !input.triggerId &&
           !(envelope.reportId && envelope.reportId === this.workspace.leadOutage?.batch?.id)
         ) {
@@ -664,7 +966,10 @@ export class WorkspaceDispatcher {
       } else if (receipt?.disposition !== "started") {
         const handled = receipt?.disposition === "handled";
         this.acceptDispatch(agent, envelope.inputId, !handled);
-        if (handled) agent.dispatch.activeReportId = undefined;
+        if (handled) {
+          agent.dispatch.activeReportId = undefined;
+          this.finishRoomTurn(agent);
+        }
         if (!caps.explicitSettlement && !agent.session.isRunning) this.settleActiveReport(agent);
         this.settleIdleReply(agent);
       }
@@ -689,11 +994,12 @@ export class WorkspaceDispatcher {
   // evidence. Only idle sends supply native attempt evidence for a report probe.
   private persistWriteClaim(input?: Message, attempt?: DispatchAttempt): void {
     const rollback = input ? this.queue.claimWrite(input, attempt) : undefined;
-    if (input) this.workspace.touch([input.id]);
+    if (input) this.touchInput(input);
     try {
-      this.cb?.onSaveNow?.();
+      if (!input?.roomAutomatic) this.cb?.onSaveNow?.();
     } catch (error) {
       rollback?.();
+      if (input) this.touchInput(input);
       throw error;
     }
   }
@@ -701,12 +1007,18 @@ export class WorkspaceDispatcher {
   // Persist proof of non-delivery before publishing the renewed queue affordance
   // or mirroring the report journal. Keep the row in its original FIFO position.
   private requeueUnsent(msg: Message): void {
-    this.workspace.touch([msg.id]);
+    this.forgetSteeringContext(msg);
     this.queue.requeue(msg);
+    const visible = this.touchInput(msg);
     this.cb?.onSaveNow?.();
     if (msg.queuedEnvelope?.reportId)
       this.cb?.onReportDeliveryState?.(msg.queuedEnvelope.reportId, "enqueued");
-    this.port.updateInput(msg);
+    if (visible) this.port.updateInput(visible);
+  }
+
+  private forgetSteeringContext(msg: Message): void {
+    const entry = msg.queuedFor && this.workspace.agents.get(msg.queuedFor);
+    if (entry) this.steeringContext.get(entry)?.delete(msg.id);
   }
 
   private enqueueManualInput(
@@ -742,8 +1054,17 @@ export class WorkspaceDispatcher {
   ): void {
     this.assertWritable();
     this.queue.admit(msg, agentId, envelope, mode);
+    this.persistAdmission(msg, envelope, admission);
+  }
+
+  private persistAdmission(
+    msg: Message,
+    envelope?: PromptEnvelope,
+    admission?: ManualInputAdmission,
+  ): void {
+    this.assertWritable();
     const panelMessage: Message | undefined =
-      envelope.panelContext === undefined
+      envelope?.panelContext === undefined
         ? undefined
         : makeUserMessage(envelope.panelContext, "done", {
             id: pairedPanelMessageId(msg.id),
@@ -775,7 +1096,7 @@ export class WorkspaceDispatcher {
     admission?.committed();
     if (msg.timestamp > this.workspace.lastActivityAt)
       this.workspace.lastActivityAt = msg.timestamp;
-    if (panelMessage && envelope.reportId)
+    if (panelMessage && envelope?.reportId)
       this.cb?.onReportDeliveryState?.(envelope.reportId, "enqueued");
     for (const message of messages) this.cb?.onNewMessage(this.workspace.id, message);
   }
@@ -786,8 +1107,19 @@ export class WorkspaceDispatcher {
     errorMessage?: string,
     beforeBroadcast?: () => void,
   ): void {
-    this.workspace.touch([msg.id]);
+    const parent = msg.roomParent ? this.workspace.findMessage(msg.roomParent) : undefined;
+    const hadParentQuote = !!parent?.quote;
+    this.forgetSteeringContext(msg);
     const { quote, reportId } = this.queue.settle(msg, status);
+    if (msg.roomAutomatic) {
+      this.automaticInputs.delete(msg.id);
+      beforeBroadcast?.();
+      return;
+    }
+    const visible = this.touchInput(msg);
+    // Admission is still cancellable; only a positive receipt publishes the text to peers.
+    if (status === "done" && visible?.roomRecipients && !visible.roomSequence)
+      visible.roomSequence = ++this.roomClock;
     this.cb?.onSaveNow?.();
     if (msg.triggerId && this.cb?.schedules)
       mirrorScheduleRow(this.cb.schedules, this.workspace.id, msg);
@@ -798,12 +1130,21 @@ export class WorkspaceDispatcher {
         status === "done" ? { acceptedByPiAt: Date.now() } : { errorMessage },
       );
     beforeBroadcast?.();
-    this.port.updateInput(msg, status, msg.content, msg.events, quote);
+    if (visible)
+      this.port.updateInput(
+        visible,
+        visible.status,
+        visible.content,
+        visible.events,
+        quote ?? (hadParentQuote && !visible.quote ? { quote: null } : undefined),
+      );
   }
 
   private acceptDispatch(entry: AgentEntry, inputId?: string, started = false): void {
     const opening = this.opening(entry);
     if (!opening || inputId !== opening.envelope.inputId) return;
+    this.advanceRoomCursor(entry, opening.roomThrough);
+    if (opening.input?.roomAutomatic && opening.roomThrough !== undefined) this.cb?.onSaveNow?.();
     const openReply = () => {
       if (started && entry.session.isRunning && !opening.replied) this.port.openReply(entry);
     };
@@ -843,6 +1184,7 @@ export class WorkspaceDispatcher {
     if (status === "error" && !this.port.isDisposed() && (!replied || entry.live.currentMsg))
       entry.handler({ kind: "error", content: `[send failed] ${reason}` });
     else if (!entry.live.currentMsg) this.settleIdleReply(entry);
+    this.finishRoomTurn(entry);
     this.scheduleDequeue(entry, 0, () => this.dequeueNext(entry.info.id));
   }
 
@@ -938,7 +1280,7 @@ export class WorkspaceDispatcher {
 
   settleStartingOnRestore(): void {
     const batch = this.workspace.leadOutage?.batch;
-    for (const msg of this.workspace.messages) {
+    for (const msg of this.inputs()) {
       // Recovery restore settles the batch and its unwritten input together.
       if (msg.status === "starting" && !(batch && msg.queuedEnvelope?.reportId === batch.id))
         this.completeDispatch(
@@ -950,7 +1292,7 @@ export class WorkspaceDispatcher {
   }
 
   settlePlainDispatchingOnRestore(): void {
-    for (const msg of this.workspace.messages) {
+    for (const msg of this.inputs()) {
       if (msg.status === "dispatching" && !msg.dispatchAttempt?.reportId) {
         this.completeDispatch(msg, "outcome_unknown");
       }
@@ -1015,7 +1357,8 @@ export class WorkspaceDispatcher {
   }
 
   seal(): void {
-    for (const msg of this.workspace.messages) {
+    this.cancelDiscussion({ stopActive: false });
+    for (const msg of this.inputs()) {
       if (msg.status === "queued" || msg.status === "starting")
         this.completeDispatch(msg, "error", "Project sealed");
       else if (msg.status === "dispatching") this.completeDispatch(msg, "outcome_unknown");
@@ -1172,7 +1515,11 @@ export class WorkspaceDispatcher {
     const { id } = entry.info;
     const repeated = !!entry.turns.input?.isolationResumed;
     const resume = decideIsolationResume(entry.turns.input, isolation.retry, {
-      available: !this.workspace.leadOutage && !this.workspace.isArchived && this.isWritable(),
+      available:
+        !entry.discussionTurn &&
+        !this.workspace.leadOutage &&
+        !this.workspace.isArchived &&
+        this.isWritable(),
       repeated,
       progress,
     });
@@ -1208,8 +1555,9 @@ export class WorkspaceDispatcher {
     return { retry: !!resume, repeated };
   }
 
-  dropRetry(entry: AgentEntry): void {
+  dropRetry(entry: AgentEntry, resuming = false): void {
     if (!isRetryPending(entry.dispatch.hold)) return;
+    if (!resuming) this.finishRoomTurn(entry);
     entry.dispatch.hold = { kind: "none" };
     this.cb?.onAgentUpdated?.(this.workspace.id, this.workspace.agentInfo(entry));
   }
@@ -1228,7 +1576,11 @@ export class WorkspaceDispatcher {
     )
       return false;
     const hold = entry.dispatch.hold;
-    this.dropRetry(entry);
+    const resuming =
+      hold.kind === "isolation_resume"
+        ? !this.workspace.leadOutage && !entry.turns.input?.stopped
+        : !!hold.envelope || !this.queue.hasQueued(agentId);
+    this.dropRetry(entry, resuming);
     if (hold.kind === "isolation_resume") {
       if (this.workspace.leadOutage || entry.turns.input?.stopped) return false;
       if (entry.turns.input) entry.turns.input.isolationResumed = true;
@@ -1274,6 +1626,26 @@ export class WorkspaceDispatcher {
   cancelQueued(messageId: string, evenSteered = false): boolean {
     const removed = this.workspace.findMessage(messageId);
     if (!removed || !this.queue.cancel(removed, evenSteered)) return false;
+    if (removed.roomInputs) {
+      const queued = removed.roomInputs.filter((input) => input.status === "queued");
+      for (const input of queued) this.discussion.settled(input.queuedFor!, input.id);
+      if (queued.length < removed.roomInputs.length) {
+        for (const input of queued) this.queue.settle(input, "error");
+        this.workspace.touch([removed.id]);
+        const hadQuote = !!removed.quote;
+        this.queue.refreshRoomDelivery(removed);
+        this.port.updateInput(
+          removed,
+          removed.status,
+          removed.content,
+          removed.events,
+          hadQuote && !removed.quote ? { quote: null } : undefined,
+        );
+        return true;
+      }
+    } else if (removed.roomRecipients) {
+      this.discussion.settled(removed.queuedFor!, removed.id);
+    }
     const envelope = removed.queuedEnvelope;
     const idx = this.workspace.messages.indexOf(removed);
     if (idx >= 0) this.workspace.messages.splice(idx, 1);
@@ -1295,6 +1667,29 @@ export class WorkspaceDispatcher {
 
   restoreQueue(agentIds: ReadonlySet<string>): void {
     // An orphaned queued report is still owned by the Lead workspace.
+    for (const m of this.workspace.messages) {
+      // Older room histories assigned sequence numbers on admission instead of receipt.
+      if (
+        m.roomSequence &&
+        m.roomRecipients &&
+        m.status !== "done" &&
+        !m.roomInputs?.some((slot) => slot.status === "done")
+      ) {
+        delete m.roomSequence;
+        this.workspace.touch([m.id]);
+      }
+      if (m.roomInputs) {
+        this.hasRoomSlots = true;
+        const slots = m.roomInputs.filter(
+          (input) => input.status !== "queued" || agentIds.has(input.queuedFor ?? ""),
+        );
+        if (slots.length !== m.roomInputs.length) {
+          m.roomInputs = slots;
+          this.queue.refreshRoomDelivery(m);
+          this.workspace.touch([m.id]);
+        }
+      }
+    }
     this.workspace.messages = this.queue.pruneOrphanedQueue(
       this.workspace.messages,
       agentIds,

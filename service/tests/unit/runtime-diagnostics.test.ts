@@ -5,7 +5,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { loadConfig } from "../../src/config/config";
 import { doctor } from "../../src/server/doctor";
 import { formatReport, serviceReport } from "../../src/server/diagnostics";
-import { applyRuntimeEnvironment } from "../../src/config/runtime";
+import { applyRuntimeEnvironment, findExecutable } from "../../src/config/runtime";
 import { read, seedFile } from "./helpers/migrate-instance";
 import { testDirectory } from "./helpers/temp-directory";
 
@@ -17,6 +17,15 @@ function base(toml?: string) {
 afterEach(() => vi.unstubAllEnvs());
 const redact = (report: ReturnType<typeof serviceReport>) =>
   expect(JSON.stringify(report) + formatReport(report)).not.toContain("supersecret");
+
+it.runIf(process.platform === "win32").each(["exe", "cmd", "bat"])(
+  "finds a Windows %s executable without a suffix",
+  (extension) => {
+    const dir = base();
+    const binary = seedFile(join(dir, `agy.${extension}`), "fixture");
+    expect(findExecutable("agy", { PATH: dir })).toBe(binary);
+  },
+);
 
 it("accepts disabled and zero ACP proxy settings", () => {
   const dir = base(

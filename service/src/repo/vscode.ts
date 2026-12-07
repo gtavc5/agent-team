@@ -74,6 +74,7 @@ function run(cli: string, args: string[], hook: string, timeoutMs: number): Prom
     const child = spawn(cli, args, {
       env: { ...process.env, VSCODE_IPC_HOOK_CLI: hook },
       detached: true,
+      windowsHide: true,
       stdio: ["ignore", "ignore", "pipe"],
     });
     let stderr = "";

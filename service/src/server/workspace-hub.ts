@@ -1,3 +1,4 @@
+import type { DiscussionRounds } from "../../../shared/room-targets";
 import * as path from "path";
 import type { AppConfig } from "../config/config";
 import {
@@ -65,7 +66,33 @@ export class WorkspaceHub {
   listInfo(w: Workspace): WorkspaceInfo {
     const info = w.getInfo(false);
     info.schedules = this.deps.schedules.list(w.id);
-    return this.deps.projects().awaitsUser(w) ? { ...info, awaitsUser: true } : info;
+    const projects = this.deps.projects();
+    if (projects.awaitsUser(w)) {
+      info.awaitsUser = true;
+      info.awaitsUserPrompt = projects.awaitsUserPrompt(w);
+    }
+    return info;
+  }
+
+  refreshCommandLanguage(): void {
+    const userLanguage = this.deps.config().user.language;
+    this.deps.wsHub.broadcastUI({
+      type: "commands_update",
+      commands: mergeLocalCommands([], userLanguage),
+    });
+    for (const w of this.deps.workspaces.values()) {
+      if (this.isProjectSealed(w)) continue;
+      const byAgent = this.commandsByAgent.get(w.id);
+      for (const agentId of w.agents.keys()) {
+        const existing = byAgent?.get(agentId);
+        const commands = mergeLocalCommands(
+          existing?.filter((c) => c.source !== "panel") ?? [],
+          userLanguage,
+        );
+        if (existing) byAgent?.set(agentId, commands);
+        this.deps.wsHub.broadcastAgentCommands(w.id, agentId, commands);
+      }
+    }
   }
 
   initPayload(buildId: string, telemetryEnabled: boolean) {
@@ -76,12 +103,12 @@ export class WorkspaceHub {
         Object.fromEntries(
           (this.isProjectSealed(w) ? [] : [...w.agents.keys()]).map((id) => [
             id,
-            this.commandsByAgent.get(w.id)?.get(id) ?? mergeLocalCommands([]),
+            this.commandsByAgent.get(w.id)?.get(id) ?? mergeLocalCommands([], config.user.language),
           ]),
         ),
       ]),
     );
-    const commands = mergeLocalCommands([]);
+    const commands = mergeLocalCommands([], config.user.language);
     return {
       type: "init",
       sendReceipt: true,
@@ -243,13 +270,14 @@ export class WorkspaceHub {
     images?: Array<{ name: string; url: string; path: string }>,
     quote?: MessageQuote,
     onAccepted?: () => void,
+    rounds?: DiscussionRounds,
   ): Promise<void> {
     const workspace = this.deps.workspaces.get(workspaceId);
     if (!workspace) throw new Error("Workspace not found");
     if (!this.unarchiveWorkspace(workspace)) throw new Error("Workspace could not be loaded");
     const quoteSource =
       quote?.workspaceId && quote.workspaceId !== workspaceId ? this.quoteSource(quote) : undefined;
-    await workspace.sendMessage(content, target, images, quote, onAccepted, quoteSource);
+    await workspace.sendMessage(content, target, images, quote, onAccepted, quoteSource, rounds);
     this.deps.residency.schedule(workspaceId);
   }
 
@@ -401,7 +429,7 @@ export class WorkspaceHub {
       return;
     }
     if (!workspace) this.commandsByAgent.set(wsId, (workspace = new Map<string, CommandInfo[]>()));
-    const commands = mergeLocalCommands(list);
+    const commands = mergeLocalCommands(list, this.deps.config().user.language);
     workspace.set(agentId, commands);
     this.deps.wsHub.broadcastAgentCommands(wsId, agentId, commands);
   }
@@ -546,6 +574,7 @@ export class WorkspaceHub {
       },
       modelOptions: () => this.deps.catalog.models,
       piConfig: () => this.piConfig(),
+      userLanguage: () => this.deps.config().user.language,
       onSessionReplaced: (workspace, session) => {
         session.setPanelTools?.(this.deps.projects().toolsFor(workspace));
       },

@@ -2,6 +2,7 @@ import { describe, it, expect, onTestFinished, vi } from "vitest";
 import { LIVE_THINKING_MAX_CHARS } from "../../../shared/stream-events";
 import { summarizeMessage } from "../../src/workspace/summary";
 import { FakeHost, FakeSession } from "./fakes";
+import { deferred } from "./helpers/async";
 import {
   createWorkspace,
   workspaceCallbacks,
@@ -446,5 +447,324 @@ describe("Workspace wake-ups", () => {
     } else ws.endPause(agent.id);
     await tick();
     expect(session.sent).toEqual([...prior, "Check the runs."]);
+  });
+});
+
+describe("Same-room peer discussion", () => {
+  const finish = (session: FakeSession, text: string, interrupted = false) => {
+    if (text) session.emit("event", { kind: "text_delta", content: text });
+    session.isRunning = false;
+    session.emit("event", { kind: "result", content: "", interrupted });
+  };
+
+  const addPeer = (ws: Workspace, host: LifecycleHost, name = "B") => {
+    const info = ws.addAgent(name, "gpt-5.6-terra", "b", "#888", { backend: "codex" });
+    return { info, session: host.sessions.get(info.id)! };
+  };
+
+  it("sends one group prompt to each peer and queues the busy one", async () => {
+    const { ws, host, session: a } = makeWorkspace();
+    const { info: bob, session: b } = addPeer(ws, host);
+    onTestFinished(() => ws.dispose());
+    await ws.sendMessage("busy", bob.id);
+    const steer = vi.fn(() => Promise.resolve(true));
+    Object.assign(b, { steer, steerTurnId: "busy-turn" });
+    await ws.sendMessage("@A @B shared");
+    const parent = ws.getMessages().find((m) => m.content === "@A @B shared")!;
+    const wire = summarizeMessage(parent);
+    expect(wire).not.toHaveProperty("roomInputs");
+    expect(wire).not.toHaveProperty("canPromote");
+    expect(ws.promoteQueuedToCurrentTurn(parent.id, "busy-turn")).toBe(false);
+    expect(steer).not.toHaveBeenCalled();
+    expect(
+      ws
+        .getMessages()
+        .filter((m) => m.kind === "user")
+        .map((m) => m.content),
+    ).toEqual(["busy", "@A @B shared"]);
+    expect(a.sent).toHaveLength(1);
+    expect(a.sent[0]).toContain("shared");
+    expect(a.sent[0]).toContain("User: busy");
+    expect(b.sent).toEqual(["busy"]);
+    finish(b, "busy reply");
+    await tick();
+    expect(b.sent).toEqual(["busy", "shared"]);
+    expect(ws.hasQueuedInput).toBe(false);
+  });
+
+  it("runs one cross-review round and synthesizes on the first explicit target", async () => {
+    const { ws, host, session: a } = makeWorkspace();
+    const { session: b } = addPeer(ws, host);
+    onTestFinished(() => ws.dispose());
+    await ws.sendMessage(
+      "@B @A proposal",
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      1,
+    );
+    expect(a.sent).toEqual(["proposal"]);
+    expect(b.sent).toEqual(["proposal"]);
+    finish(a, "draft A");
+    await tick();
+    finish(b, "draft B");
+    // The reviewers are queued internally, not as cancellable composer drafts.
+    expect(ws.isIdle).toBe(false);
+    expect(ws.hasQueuedInput).toBe(false);
+    await tick();
+    expect(a.sent.at(-1)).toContain("Cross-review 1/1");
+    expect(b.sent.at(-1)).toContain("Cross-review 1/1");
+    expect(b.sent.at(-1)).toContain("Do not modify files");
+    finish(a, "review A");
+    finish(b, "review B");
+    await tick();
+    expect(b.sent.at(-1)).toContain("Consensus / Remaining trade-offs / Recommended plan");
+    expect(ws.getMessages().filter((m) => m.kind === "user")).toHaveLength(1);
+    expect(ws.getMessages().at(-1)?.discussion).toEqual({ kind: "synthesis" });
+  });
+
+  it("relays a peer mention at most twice and projects the last hop's limit", async () => {
+    const onMessageDone = vi.fn<WorkspaceCallbacks["onMessageDone"]>();
+    const { ws, host, session: a } = makeWorkspace({ onMessageDone });
+    const { session: b } = addPeer(ws, host);
+    onTestFinished(() => ws.dispose());
+    await ws.sendMessage("@A proposal");
+    finish(a, "@B Please verify this.");
+    await tick();
+    expect(b.sent.at(-1)).toContain("A requested your input");
+    finish(b, "@A Please check the assumptions.");
+    await tick();
+    expect(a.sent.at(-1)).toContain("B requested your input");
+    finish(a, "@B Any other objections?");
+    await tick();
+    expect(a.sent).toHaveLength(2);
+    expect(b.sent).toHaveLength(1);
+    const label = { kind: "relay", from: "B", hop: 2, limitReached: true };
+    expect(ws.getMessages().at(-1)?.discussion).toEqual(label);
+    expect(onMessageDone.mock.lastCall?.[5]).toMatchObject({ discussion: label });
+  });
+
+  it("shares a manual input only after receipt, never while its draft is cancellable", async () => {
+    const { ws, host, agent, session: a } = makeWorkspace();
+    const { info: bob, session: b } = addPeer(ws, host);
+    onTestFinished(() => ws.dispose());
+    await ws.sendMessage("busy", agent.id);
+    await ws.sendMessage("cancel me", agent.id);
+    await ws.sendMessage("peer check", bob.id);
+    expect(b.sent.at(-1)).not.toContain("cancel me");
+    expect(ws.cancelQueued(ws.messages.find((m) => m.content === "cancel me")!.id)).toBe(true);
+    await ws.sendMessage("accepted later", agent.id);
+    finish(b, "checked");
+    await ws.sendMessage("before receipt", bob.id);
+    expect(b.sent.at(-1)).not.toContain("accepted later");
+    finish(a, "ready");
+    await tick();
+    finish(b, "checked again");
+    await ws.sendMessage("after receipt", bob.id);
+    expect(b.sent.at(-1)).toContain("User: accepted later");
+    finish(b, "done");
+    await ws.sendMessage("next", bob.id);
+    expect(b.sent.at(-1)).not.toContain("accepted later");
+  });
+
+  it("publishes the restored steer turn when a manual follow-up ends review", async () => {
+    const onAgentUpdated = vi.fn<NonNullable<WorkspaceCallbacks["onAgentUpdated"]>>();
+    const { ws, host, agent, session: a } = makeWorkspace({ onAgentUpdated });
+    addPeer(ws, host);
+    onTestFinished(() => ws.dispose());
+    Object.assign(a, { steerTurnId: "draft-turn" });
+    await ws.sendMessage("@all draft", undefined, undefined, undefined, undefined, undefined, 1);
+    expect(ws.getInfo(false).agents[0].steerTurnId).toBeNull();
+    onAgentUpdated.mockClear();
+    await ws.sendMessage("new question", agent.id);
+    const fresh = ws.getInfo(false).agents[0];
+    expect(fresh.steerTurnId).toBe("draft-turn");
+    expect(onAgentUpdated).toHaveBeenCalledWith(ws.id, fresh, true);
+  });
+
+  it("includes the accepted manual draft after a confirmed quota retry", async () => {
+    const {
+      ws,
+      host,
+      session: a,
+    } = makeWorkspace({ onRateLimit: (_id, id) => ws.pauseAgent(id, Date.now() + 60_000, true) });
+    const { info: bob, session: b } = addPeer(ws, host);
+    onTestFinished(() => ws.dispose());
+    await ws.sendMessage("@all proposal", undefined, undefined, undefined, undefined, undefined, 1);
+    finish(a, "draft A");
+    b.isRunning = false;
+    b.emit(
+      "event",
+      { kind: "error", content: "limited" },
+      { limit: { resetsAt: Date.now() / 1000 + 60 } },
+    );
+    expect(ws.retryLast(bob.id)).toBe(true);
+    finish(b, "draft after quota reset");
+    await tick();
+    expect(a.sent.at(-1)).toContain("draft after quota reset");
+    expect(b.sent.at(-1)).toContain("Cross-review 1/1");
+  });
+
+  it("interrupts active automatic turns without aborting their sessions", async () => {
+    const { ws, host, agent, session: a } = makeWorkspace();
+    const { session: b } = addPeer(ws, host);
+    onTestFinished(() => ws.dispose());
+    await ws.sendMessage("@all proposal", undefined, undefined, undefined, undefined, undefined, 2);
+    finish(a, "draft A");
+    finish(b, "draft B");
+    await tick();
+    expect(a.sent.at(-1)).toContain("Cross-review 1/2");
+    const graceful = [a, b].map((peer) => {
+      const abort = vi.spyOn(peer, "abort");
+      const interrupt = vi.fn(() => {
+        finish(peer, "", true);
+        return Promise.resolve(true);
+      });
+      Object.assign(peer, { interrupt });
+      return { abort, interrupt };
+    });
+    await ws.interruptAgent(agent.id);
+    await tick();
+    for (const { interrupt, abort } of graceful) {
+      expect(interrupt).toHaveBeenCalledOnce();
+      expect(abort).not.toHaveBeenCalled();
+    }
+    expect(a.sent).toHaveLength(2);
+    expect(b.sent).toHaveLength(2);
+  });
+
+  it("includes a recovered manual ACP draft in the room's first review", async () => {
+    const { ws, host, session: a } = makeWorkspace();
+    const { info: bob, session: b } = addPeer(ws, host);
+    onTestFinished(() => ws.dispose());
+    const proposal = "@all proposal";
+    await ws.sendMessage(proposal, undefined, undefined, undefined, undefined, undefined, 1);
+    const parent = ws.getMessages().find((message) => message.content === proposal)!;
+    const draft = ws.agents.get(bob.id)!.turns.input!;
+    finish(a, "draft A");
+    b.isRunning = false;
+    const fence = deferred<void>();
+    Object.assign(b, { dispatchBlocked: true });
+    b.emit(
+      "event",
+      { kind: "error", content: "ACP stream interrupted" },
+      {
+        isolation: {
+          source: "ACP",
+          isolated: fence.promise,
+          refusalText: "",
+          retry: { inputId: draft.id, text: "proposal" },
+        },
+      },
+    );
+    await tick();
+    expect(b.sent).toEqual(["proposal"]);
+    Object.assign(b, { dispatchBlocked: false });
+    fence.resolve();
+    await vi.waitFor(() => expect(b.sent).toEqual(["proposal", "proposal"]));
+    finish(b, "recovered draft B");
+    await vi.waitFor(() => expect(a.sent.at(-1)).toContain("Cross-review 1/1"));
+    expect(a.sent.at(-1)).toContain("recovered draft B");
+    expect(b.sent.at(-1)).toContain("Cross-review 1/1");
+    expect(
+      ws.getMessages().find((message) => message.content === "recovered draft B")?.replyTo,
+    ).toBe(parent.id);
+    expect(ws.getMessages().filter((message) => message.kind === "user")).toEqual([parent]);
+  });
+
+  it("fences an interrupted ACP peer review without retrying the automatic turn", async () => {
+    const onLeadTerminal = vi.fn<NonNullable<WorkspaceCallbacks["onLeadTerminal"]>>();
+    const { ws, host, session: a } = makeWorkspace({ onLeadTerminal });
+    const { info: bob, session: b } = addPeer(ws, host);
+    onTestFinished(() => ws.dispose());
+    await ws.sendMessage("@all proposal", undefined, undefined, undefined, undefined, undefined, 1);
+    finish(a, "draft A");
+    finish(b, "draft B");
+    await tick();
+    expect(b.sent.at(-1)).toContain("Cross-review 1/1");
+    onLeadTerminal.mockClear();
+
+    const interruption = deferred<void>();
+    Object.assign(b, { dispatchBlocked: true, isRunning: false });
+    b.emit(
+      "event",
+      { kind: "error", content: "ACP stream interrupted" },
+      {
+        isolation: {
+          source: "ACP",
+          isolated: interruption.promise,
+          refusalText: "",
+          retry: { inputId: "automatic-review", text: "retry the review" },
+        },
+      },
+    );
+    expect(onLeadTerminal).not.toHaveBeenCalled();
+    expect(ws.getMessages().at(-1)).toMatchObject({
+      status: "error",
+      discussion: { kind: "review" },
+    });
+    await ws.sendMessage("manual follow-up", bob.id);
+    expect(b.sent).toHaveLength(2);
+    Object.assign(b, { dispatchBlocked: false });
+    interruption.resolve();
+    await tick();
+    expect(b.sent).toHaveLength(3);
+    expect(b.sent.at(-1)).toContain("manual follow-up");
+  });
+
+  it("leaves an active discussion alone when an attachment is rejected", async () => {
+    const { ws, host, session: a } = makeWorkspace();
+    const { session: b } = addPeer(ws, host);
+    const pi = ws.addAgent("Pi", "fixture", "p", "#888", { backend: "pi" });
+    onTestFinished(() => ws.dispose());
+    await ws.sendMessage(
+      "@A @B proposal",
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      1,
+    );
+    finish(a, "draft A");
+    finish(b, "draft B");
+    await tick();
+    expect(a.sent.at(-1)).toContain("Cross-review 1/1");
+    await expect(
+      ws.sendMessage("invalid image", pi.id, [
+        { name: "missing.png", url: "/uploads/missing.png", path: "/missing.png" },
+      ]),
+    ).rejects.toThrow(/upload/i);
+    expect(a.isRunning).toBe(true);
+    expect(b.isRunning).toBe(true);
+    finish(a, "review A");
+    finish(b, "review B");
+    await tick();
+    expect(a.sent.at(-1)).toContain("Consensus / Remaining trade-offs / Recommended plan");
+  });
+
+  it("cancels running automatic turns when a new manual message arrives", async () => {
+    const { ws, host, session: a } = makeWorkspace();
+    const { session: b } = addPeer(ws, host);
+    onTestFinished(() => ws.dispose());
+    await ws.sendMessage(
+      "@全体 proposal",
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      2,
+    );
+    finish(a, "draft A");
+    await tick();
+    finish(b, "draft B");
+    await tick();
+    expect(a.sent.at(-1)).toContain("Cross-review 1/2");
+    await ws.sendMessage("@A new manual request");
+    expect(a.sent.at(-1)).toContain("new manual request");
+    expect(a.sent.join("\n")).not.toContain("Cross-review 2/2");
   });
 });

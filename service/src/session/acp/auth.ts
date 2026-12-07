@@ -85,7 +85,11 @@ export function inspectPiAcpLocalAuth(host: string, managed: string, env: NodeJS
 
   let file = path.join(host, "auth.json");
   try {
-    const auth = record(file) ?? record((file = path.join(managed, "auth.json")));
+    // On Windows a regular managed file can hold a Pi-refreshed credential independent of the host.
+    const local = path.join(managed, "auth.json");
+    const usesLocal =
+      process.platform === "win32" && fs.lstatSync(local, { throwIfNoEntry: false })?.isFile();
+    const auth = usesLocal ? record((file = local)) : (record(file) ?? record((file = local)));
     const entry = auth?.[ACP] as Record<string, unknown> | undefined;
     if (entry?.type === "api_key" && typeof entry.key === "string" && entry.key.trim())
       return result("present", file, "Local Pi API key");

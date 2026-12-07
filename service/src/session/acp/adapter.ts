@@ -8,7 +8,7 @@ import { ACP, ACP_PREPARE_STEP, inspectAcpRuntime, login } from "./auth";
 import type { CcpaObservation, CcpaOperation, ProxyFailure } from "../../acp-proxy/limit-evidence";
 import type { CcpaProxy } from "../../acp-proxy/proxy";
 import { futureReset, notRecoverable } from "../../quota/reset";
-import { hasAuthOrQuotaFailure } from "../network-failure";
+import { hasAuthOrQuotaFailure, isTransientTransportFailure } from "../network-failure";
 import type { UsageRecorder } from "../usage-observation";
 
 const instructions = [
@@ -30,6 +30,9 @@ function atReceipt(failure: ProxyFailure) {
 type ObservedFailure = ReturnType<typeof atReceipt>;
 type TurnObservation = Exclude<CcpaObservation, ProxyFailure> | ObservedFailure;
 export type PiFailure = { raw: string; content: string; proxyFailure?: ProxyFailure };
+type AcpClassification =
+  | { resetsAt: number | undefined; error?: never }
+  | { error: string; refusalText: string; localTransport?: true; resetsAt?: never };
 
 export class PiProviderAdapter {
   private route?: ReturnType<CcpaProxy["registerSession"]>;
@@ -162,13 +165,15 @@ export class PiProviderAdapter {
               !turn.primaryModels.has(observation.model)
             )
               return;
-            // Newer primary headers/decoder work fence late evidence from an older
-            // request, but are not themselves proof that the newer retry succeeded.
             if (request > turn.observed) {
               turn.decoding = undefined;
-              if (turn.observation?.kind === "interrupted") turn.observation = undefined;
+              // Starting a probe fences late callbacks but has no result of its own yet.
+              if (observation.kind !== "probing" || turn.observation?.kind !== "proxy_error")
+                turn.observation = undefined;
               turn.observed = request;
             }
+            // Headers on the same probe now supersede the previous proxy failure.
+            if (observation.kind === "streaming") turn.observation = undefined;
             if (observation.kind === "proxy_error" || observation.kind === "probing") {
               turn.proxyBanner = true;
               turn.onRetry?.(
@@ -260,34 +265,43 @@ export class PiProviderAdapter {
     return this.turn?.decoding?.drained;
   }
 
-  classify(message: AssistantMessage) {
+  classify(message: AssistantMessage): AcpClassification | undefined {
     const observation = this.turn?.observation;
-    if (!observation || message.provider !== ACP || message.model !== this.turn?.model) return;
-    if (observation.kind === "response" && observation.limited && message.stopReason === "error")
+    if (message.provider !== ACP || (this.turn && message.model !== this.turn.model)) return;
+    if (observation?.kind === "response" && observation.limited && message.stopReason === "error")
       return { resetsAt: futureReset(observation.resetsAt) };
 
     // Pi reports cumulative usage across tool steps, including on a swallowed final rejection.
     if (message.stopReason !== "stop") return;
     if (!Array.isArray(message.content) || message.content.some((b) => b.type === "toolCall"))
       return;
-    if (observation.kind === "interrupted")
+    if (observation?.kind === "interrupted")
       return {
         error:
           "Antigravity ACP stream interrupted (upstream read failed before the reply completed).",
         refusalText: "",
       };
-    if (observation.kind !== "rejected") return;
     const text = message.content
       .filter((b) => b.type === "text")
       .map((b) => b.text)
       .join("");
-    if (observation.streamMessage && !text.endsWith(observation.streamMessage)) return;
-    return {
-      error: observation.streamMessage
-        ? `Antigravity ACP stream interrupted (API ${observation.status} inside HTTP 200).`
-        : `Antigravity ACP request failed (HTTP ${observation.status}).`,
-      refusalText: observation.streamMessage ?? text,
-    };
+    if (observation?.kind === "rejected") {
+      if (observation.streamMessage && !text.endsWith(observation.streamMessage)) return;
+      return {
+        error: observation.streamMessage
+          ? `Antigravity ACP stream interrupted (API ${observation.status} inside HTTP 200).`
+          : `Antigravity ACP request failed (HTTP ${observation.status}).`,
+        refusalText: observation.streamMessage ?? text,
+      };
+    }
+    // A wedged local harness can report a transport failure after HTTP 200,
+    // with no matching failure at the proxy. Plain text alone never authorizes replay.
+    const harnessError = text.trim();
+    if (
+      /^Agent execution error:\s+/.test(harnessError) &&
+      isTransientTransportFailure(harnessError)
+    )
+      return { error: harnessError, refusalText: text, localTransport: true };
   }
 
   end() {

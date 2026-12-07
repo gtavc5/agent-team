@@ -1,8 +1,9 @@
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { expandHome, hostPaths } from "../storage/host-paths";
 import * as storage from "../storage/layout";
-import { readJson, writeAtomicJson } from "../storage/atomic-write";
+import { readJson, writeAtomicJson, writeAtomicText } from "../storage/atomic-write";
 import { providerProfile } from "./acp/auth";
 import { packageEntry, manifest } from "./pi-package-entry";
 import type { SessionConfig } from "./types";
@@ -94,25 +95,97 @@ export function discoverLocalPiPackages(
 }
 
 function syncLink(src: string, dir: string, name: string) {
+  if (
+    process.platform !== "win32" ||
+    name !== "auth.json" ||
+    !fs.lstatSync(path.join(dir, name), { throwIfNoEntry: false })?.isFile()
+  )
+    return syncResource(src, dir, name);
+  // Pi takes proper-lockfile's <auth.json>.lock directory while refreshing a regular
+  // credential file. Never compare or replace a seed across a concurrent Pi refresh.
+  const lock = path.join(dir, "auth.json.lock");
+  try {
+    fs.mkdirSync(lock);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST" && fs.existsSync(path.join(dir, name)))
+      return;
+    throw error;
+  }
+  try {
+    syncResource(src, dir, name);
+  } finally {
+    fs.rmdirSync(lock);
+  }
+}
+
+function syncResource(src: string, dir: string, name: string) {
   const source = path.resolve(src, name),
     destination = path.join(dir, name);
   const stat = fs.lstatSync(destination, { throwIfNoEntry: false });
   const directory = name === "agents" || name === "skills";
   const sourceStat = fs.statSync(source, { throwIfNoEntry: false });
   const available = directory ? sourceStat?.isDirectory() : sourceStat?.isFile();
+  // Without file-symlink privileges, remember which resource copies YAAT owns.
+  // Reconcile only an unchanged seed: a local override or Pi credential refresh
+  // takes ownership of the regular file without modifying the host profile.
+  const mirror =
+    process.platform === "win32" && !directory
+      ? path.join(dir, `.yaat-mirrored-${name}.json`)
+      : undefined;
+  const previous = mirror && readJson<string>(mirror);
+  const digest = (text: string) => createHash("sha256").update(text).digest("hex");
+  const sourceText = () => {
+    const text = fs.readFileSync(source, "utf8");
+    if (name === "auth.json") {
+      try {
+        JSON.parse(text.replace(/^\uFEFF/, ""));
+      } catch {
+        throw new Error(
+          "Host Pi credentials are not valid JSON; managed credentials were not replaced",
+        );
+      }
+    }
+    return text;
+  };
+  if (previous && mirror) {
+    if (stat?.isFile() && digest(fs.readFileSync(destination, "utf8")) === previous) {
+      if (available) {
+        const text = sourceText(),
+          next = digest(text);
+        if (next !== previous) {
+          writeAtomicText(destination, text);
+          writeAtomicJson(mirror, next);
+        }
+        return;
+      }
+      fs.unlinkSync(destination);
+    }
+    fs.unlinkSync(mirror);
+  }
   if (!available) {
     if (stat?.isSymbolicLink()) fs.unlinkSync(destination);
     return;
   }
   if (stat?.isSymbolicLink() && fs.readlinkSync(destination) === source) return;
+  if (process.platform === "win32" && name === "auth.json" && stat?.isFile()) return;
   // These resources were previously unmanaged and may already exist locally.
   if (stat && !stat.isSymbolicLink() && (name === "skills" || name === "AGENTS.override.md"))
     return;
   if (stat && !stat.isSymbolicLink() && directory) {
     const backup = fs.mkdtempSync(path.join(dir, `${name}-backup-`));
     fs.renameSync(destination, path.join(backup, name));
-  } else fs.rmSync(destination, { force: true });
-  fs.symlinkSync(source, destination, directory ? "junction" : "file");
+  } else if (stat) fs.rmSync(destination);
+  try {
+    fs.symlinkSync(source, destination, directory ? "junction" : "file");
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (process.platform !== "win32" || directory || (code !== "EPERM" && code !== "EACCES"))
+      throw error;
+    const text = sourceText();
+    fs.writeFileSync(destination, text, { flag: "wx", mode: storage.PRIVATE_FILE_MODE });
+    storage.restrictPrivateFile(destination);
+    if (mirror) writeAtomicJson(mirror, digest(text));
+  }
 }
 
 // Both runtime and isolated fixtures write the same package selections and provider policy.

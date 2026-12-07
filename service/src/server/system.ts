@@ -83,7 +83,7 @@ function readVmStat(signal: AbortSignal): Promise<string | null> {
     execFile(
       "/usr/bin/vm_stat",
       [],
-      { encoding: "utf8", signal, killSignal: "SIGKILL", maxBuffer: 16 * 1024 },
+      { encoding: "utf8", signal, killSignal: "SIGKILL", maxBuffer: 16 * 1024, windowsHide: true },
       (error, stdout) => resolve(error ? null : stdout),
     );
   });

@@ -20,6 +20,7 @@ import { testDirectory } from "./helpers/temp-directory";
 let base: string;
 let root: string;
 let notes: string;
+const dirLink = process.platform === "win32" ? "junction" : "dir";
 
 function writeFixtureFile(directory: string, ref: string, content = "") {
   const file = path.join(directory, ref);
@@ -34,15 +35,15 @@ beforeAll(() => {
   writeFixtureFile(root, "src/a.cpp", "int a;\n");
   writeFixtureFile(notes, "rules/cli.md", "# CLI\n");
   fs.writeFileSync(path.join(base, "secret.txt"), "no");
-  fs.symlinkSync(base, path.join(root, "out"));
+  fs.symlinkSync(base, path.join(root, "out"), dirLink);
 });
 
 afterAll(() => fs.rmSync(base, { recursive: true, force: true }));
 
 it("maps board paths and confines symlinks to the project", { tags: ["fast"] }, () => {
   const link = path.join(base, "repo-link");
-  fs.symlinkSync(root, link);
-  fs.symlinkSync(path.join(base, "nowhere"), path.join(root, "dangling"));
+  fs.symlinkSync(root, link, dirLink);
+  fs.symlinkSync(path.join(base, "nowhere"), path.join(root, "dangling"), dirLink);
   const source = path.join(root, "src", "a.cpp");
   for (const [input, expected] of [
     ["notes/rules/cli.md", path.join(notes, "rules", "cli.md")],

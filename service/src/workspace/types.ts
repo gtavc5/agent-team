@@ -1,3 +1,4 @@
+import type { DiscussionLabel } from "../../../shared/room-targets";
 import type {
   StreamEvent,
   SessionState,
@@ -72,7 +73,26 @@ export interface QuoteSource {
   agent?: Pick<AgentInfo, "name" | "avatar">;
 }
 
+export interface DiscussionTurn {
+  id: string;
+  parentId: string;
+  agentId: string;
+  text: string;
+  label: DiscussionLabel;
+  covered: ReadonlySet<string>;
+  through: number;
+}
+
 export interface Message {
+  discussion?: DiscussionLabel;
+  // Durable group delivery slots, projected as one parent input on the wire.
+  roomInputs?: Message[];
+  roomParent?: string;
+  roomAutomatic?: true;
+  roomThrough?: number;
+  roomSequence?: number;
+  roomRecipients?: string[];
+  roomAuthor?: string;
   id: string;
   // Present only on the input materialized when a one-off schedule starts a turn.
   triggerId?: string;
@@ -162,6 +182,7 @@ export interface AgentRuntimeInfo extends AgentInfo {
 }
 
 export interface AgentState extends AgentInfo {
+  roomCursor?: number;
   session: SessionState;
   // AgentEntry.delivered, and whether the agent got another message since.
   delivered?: TurnInput & { since?: boolean };
@@ -217,6 +238,7 @@ export interface WorkspaceInfo {
   // A worker stopped on the user (project/manager.ts awaitsUser); the server
   // adds it to the list it sends.
   awaitsUser?: boolean;
+  awaitsUserPrompt?: string;
   // Actionable results since any client last read the session.
   unread: number;
   lastResult?: "done" | "failed";
@@ -225,6 +247,7 @@ export interface WorkspaceInfo {
 }
 
 export interface WorkspaceState {
+  roomClock?: number;
   leadOutage?: LeadOutage;
   id: string;
   name: string;
@@ -285,6 +308,8 @@ export type AgentDispatchPhase =
       readonly input?: Message;
       writeClaimed: boolean;
       replied: boolean;
+      roomThrough?: number;
+      replyTo?: string;
       deliveryTimer?: ReturnType<typeof setTimeout>;
     }
   | { readonly kind: "probing_recovery" };
@@ -330,6 +355,8 @@ export interface AgentTurnHistory {
 }
 
 export interface AgentEntry {
+  roomCursor?: number;
+  discussionTurn?: DiscussionTurn;
   info: AgentInfo;
   session: HostSessionHandle;
   handler: (event: StreamEvent, meta?: SessionEventMeta) => void;
@@ -347,6 +374,7 @@ export interface PendingTurnFailure {
 // included, not a local command's), what cut the latest short, and whether
 // its sender has heard what came of it.
 export interface TurnInput {
+  transcriptId?: string;
   recovery?: true;
   id: string;
   replies: string[];

@@ -150,12 +150,28 @@ export function summarizeEvent(e: StreamEvent): StreamEvent {
 /** Strip persistence-only dispatch fields before broadcasting a message over WS. */
 export function toWireMessage(m: Message): Message {
   const hasSubagent = m.events?.some((e) => e.subagent) ?? false;
-  if (!hasSubagent && m.queuedEnvelope === undefined && m.dispatchAttempt === undefined) return m;
+  if (
+    !hasSubagent &&
+    m.queuedEnvelope === undefined &&
+    m.dispatchAttempt === undefined &&
+    !m.roomInputs &&
+    !m.roomRecipients &&
+    !m.roomSequence
+  )
+    return m;
   return { ...wireFields(m), ...(hasSubagent && { events: m.events?.map(toWireEvent) }) };
 }
 
 function wireFields(m: Message): Message {
-  const { queuedEnvelope: _queued, dispatchAttempt: _attempt, ...wire } = m;
+  const {
+    queuedEnvelope: _queued,
+    dispatchAttempt: _attempt,
+    roomInputs: _inputs,
+    roomSequence: _sequence,
+    roomAuthor: _author,
+    roomRecipients: _recipients,
+    ...wire
+  } = m;
   return canPromoteQueued(m) ? { ...wire, canPromote: true } : wire;
 }
 

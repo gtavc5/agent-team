@@ -25,6 +25,12 @@ import { isOutstandingSubagentStatus } from "../../../shared/subagent-status";
 import { toolCallFor } from "../../../shared/stream-projection";
 import { applyExtensionUi } from "../../../shared/extension-ui";
 import {
+  isAllMention,
+  parseRoomTargets,
+  type DiscussionRounds,
+} from "../../../shared/room-targets";
+import { isChineseLanguage } from "../config/i18n";
+import {
   SessionConfig,
   StreamEvent,
   SessionState,
@@ -75,6 +81,7 @@ import {
   projectSubagentEvent,
   projectToolResult,
   projectLiveProgress,
+  conclusionOf,
   withoutLiveTiming,
 } from "./stream-projection";
 
@@ -126,7 +133,7 @@ export interface WorkspaceCallbacks extends DispatchCallbacks {
     status: MessageStatus,
     content: string,
     events?: StreamEvent[],
-    patch?: Partial<Pick<Message, "context" | "effort" | "thinking">> & {
+    patch?: Partial<Pick<Message, "context" | "effort" | "thinking" | "discussion">> & {
       queuedFor?: string | null;
       quote?: MessageQuote | null;
       steering?: boolean;
@@ -172,6 +179,7 @@ export interface WorkspaceCallbacks extends DispatchCallbacks {
   onUnhandled?: (wsId: string, agentId: string, msg: unknown) => void;
   modelOptions?(): ModelOption[];
   piConfig?: () => Partial<SessionConfig>;
+  userLanguage?: () => string | undefined;
   onSessionReplaced?: (workspace: Workspace, session: HostSessionHandle) => void;
 }
 
@@ -253,6 +261,7 @@ export class Workspace {
           this.endedTurn(entry);
         },
         replaceSteeredReply: (entry, msg) => this.replaceSteeredReply(entry, msg),
+        stopRoomTurn: (entry) => this.stopRoomTurn(entry),
       },
       cb,
     );
@@ -263,6 +272,7 @@ export class Workspace {
   }
 
   get isIdle(): boolean {
+    if (this.dispatcher.hasAutomaticInputs) return false;
     for (const a of this.agents.values()) {
       if (this.dispatcher.dispatchHeld(a)) return false;
       if (this.agentState(a) === "waiting") return false;
@@ -353,7 +363,7 @@ export class Workspace {
     for (const [agentId, a] of this.agents) {
       const t = a.turns.input;
       if (t) {
-        const input = this.messages.find((m) => m.id === t.id);
+        const input = this.findMessage(t.transcriptId ?? t.id);
         if (!input) continue;
         const replies = this.messages.filter((m) => t.replies.includes(m.id));
         out.push({ agentId, input, replies, stopped: t.stopped, finished: t.finished });
@@ -543,7 +553,7 @@ export class Workspace {
     status = message.status,
     content = message.content,
     events?: StreamEvent[],
-    patch?: Partial<Pick<Message, "context" | "effort" | "thinking">> & {
+    patch?: Partial<Pick<Message, "context" | "effort" | "thinking" | "discussion">> & {
       quote?: MessageQuote | null;
     },
   ): void {
@@ -565,7 +575,7 @@ export class Workspace {
   private finishMessage(
     msg: Message,
     status: MessageStatus,
-    patch?: Partial<Pick<Message, "context" | "effort" | "thinking">>,
+    patch?: Partial<Pick<Message, "context" | "effort" | "thinking" | "discussion">>,
   ): void {
     this.finished(msg, status, msg.content, msg.events, patch);
   }
@@ -591,6 +601,7 @@ export class Workspace {
     );
     for (const m of messages) restoreMessage(m, activeTasks.get(m.agentId ?? ""));
     this.messages = messages;
+    this.dispatcher.restoreQueue(new Set(this.agents.keys()));
     this.messagesLoaded = true;
     const last = messages[messages.length - 1];
     if (last && last.timestamp > this.lastActivityAt) this.lastActivityAt = last.timestamp;
@@ -661,7 +672,8 @@ export class Workspace {
       if (opening) this.dispatcher.replyOpened(entry);
       else if (!isRetryPending(entry.dispatch.hold)) entry.dispatch.lastEnvelope = undefined;
       entry.live.currentMsg = this.makeAgentMsg(entry.info.id);
-      if (opening?.input) entry.live.currentMsg.replyTo = opening.input.id;
+      if (opening?.replyTo) entry.live.currentMsg.replyTo = opening.replyTo;
+      if (entry.discussionTurn) entry.live.currentMsg.discussion = entry.discussionTurn.label;
       entry.turns.input?.replies.push(entry.live.currentMsg.id);
       this.pushMessage(entry.live.currentMsg);
     }
@@ -875,6 +887,7 @@ export class Workspace {
           this.recordTerminalContext(entry, currentMsg, event.context, contextPending);
           if (event.effort) currentMsg.effort = event.effort;
           if (event.thinking) currentMsg.thinking = event.thinking;
+          this.dispatcher.finishRoomTurn(entry, currentMsg, !!event.interrupted);
           this.finishMessage(
             currentMsg,
             "done",
@@ -882,9 +895,11 @@ export class Workspace {
               context: currentMsg.context,
               effort: event.effort || undefined,
               thinking: event.thinking || undefined,
+              discussion: currentMsg.discussion,
             }),
           );
-          this.cb?.onLeadTerminal?.(this, entry.info.id, currentMsg, !!event.interrupted, true);
+          if (!currentMsg.discussion)
+            this.cb?.onLeadTerminal?.(this, entry.info.id, currentMsg, !!event.interrupted, true);
           // A turn the model answered while a retry waits (a wake-up, a
           // task's report): the limit is over. That turn saw the cut prompt,
           // so the retry carries on rather than sending it again, and now.
@@ -896,6 +911,8 @@ export class Workspace {
               envelope: undefined,
             };
           }
+        } else {
+          this.dispatcher.finishRoomTurn(entry);
         }
         this.finishReply(entry);
         if (event.interrupted && this.projectLink?.role === "worker") this.cb?.onSaveNow?.();
@@ -918,7 +935,8 @@ export class Workspace {
           limit &&
           limit.resetsAt * 1000 > Date.now() &&
           this.dispatcher.isWritable() &&
-          !input?.stopped;
+          !input?.stopped &&
+          !entry.discussionTurn;
         const refusal = isolation?.refusalText ?? limit?.refusalText;
         const progress = answered(
           msg,
@@ -932,6 +950,7 @@ export class Workspace {
         if (recovery?.repeated)
           event = {
             ...event,
+            networkFailure: undefined,
             content: event.content + " Automatic retry failed; no further retry will run.",
           };
         const failedWorkerTurn =
@@ -969,13 +988,16 @@ export class Workspace {
           this.cb?.onRateLimit?.(this.id, agentId, { resetsAt: limit.resetsAt, turnFinal: true });
         this.streamed(msg, projected);
         this.finishMessage(msg, "error", definedFields({ context: msg.context }));
-        this.cb?.onLeadTerminal?.(
-          this,
-          entry.info.id,
-          msg,
-          false,
-          !!activeTurn && !confirmed && !recovery?.retry,
-        );
+        if (!msg.discussion)
+          this.cb?.onLeadTerminal?.(
+            this,
+            entry.info.id,
+            msg,
+            false,
+            !!activeTurn && !confirmed && !recovery?.retry,
+          );
+        if (!recovery?.retry && !(confirmed && entry.dispatch.hold.kind === "rate_limit_retry"))
+          this.dispatcher.finishRoomTurn(entry);
         this.finishReply(entry);
         if (failedWorkerTurn) this.cb?.onSaveNow?.();
         return;
@@ -1131,7 +1153,7 @@ export class Workspace {
       });
     });
     session.on("rateLimit", (info: { rateLimitType?: string; resetsAt?: number }) => {
-      this.cb?.onRateLimit?.(this.id, agentId, info);
+      if (!this.agents.get(agentId)?.discussionTurn) this.cb?.onRateLimit?.(this.id, agentId, info);
     });
     session.on("deploy_activity", () => this.cb?.onDeployActivity?.());
     session.on("backgroundTasks", () => {
@@ -1216,6 +1238,7 @@ export class Workspace {
   // forget it, without starting anything still queued.
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.dispatcher.cancelDiscussion({ cancelDrafts: false, stopActive: false });
     await Promise.all(
       [...this.agents].map(([agentId, entry]) => this.releaseSession(agentId, entry)),
     );
@@ -1249,16 +1272,22 @@ export class Workspace {
   }
 
   // A slash command handled here answers locally; other commands go to the backend.
+  private isZh(): boolean {
+    return isChineseLanguage(this.cb?.userLanguage?.());
+  }
+
   private tryHandleCommand(text: string, agent: AgentEntry): CommandOutcome | Promise<string> {
+    const zh = this.isZh();
     if (text === "/usage" || text === "/cost") {
       return (
         agent.session
           .getUsageInfo?.()
-          .then((data) => (data ? formatUsageInfo(data) : NO_ACTIVE_SESSION)) ?? NO_ACTIVE_SESSION
+          .then((data) => (data ? formatUsageInfo(data, zh) : noActiveSession(zh))) ??
+        noActiveSession(zh)
       );
     }
     if (text === "/context") {
-      return formatContextUsage(this.lastContext(agent), agent.info.model);
+      return formatContextUsage(this.lastContext(agent), agent.info.model, zh);
     }
     if (text === "/effort" || text.startsWith("/effort ")) {
       return this.handleEffortCommand(text.slice("/effort".length).trim(), agent);
@@ -1269,27 +1298,39 @@ export class Workspace {
     if (text === "/fast" || text.startsWith("/fast ")) {
       return this.handleFastCommand(text.slice("/fast".length).trim(), agent);
     }
-    if (text === "/goal" || text.startsWith("/goal ")) return "/goal is disabled.";
+    if (text === "/goal" || text.startsWith("/goal "))
+      return zh ? "/goal 已停用。" : "/goal is disabled.";
     return null;
   }
 
   private handleFastCommand(arg: string, agent: AgentEntry): string {
+    const zh = this.isZh();
     const model = agent.info.model;
     const name = agent.info.name;
     if (!supportsFastMode(model) || !agent.session.setFastMode) {
-      return `**${name}** (${model}) does not support fast mode.`;
+      return zh
+        ? `**${name}**（${model}）不支持快速模式。`
+        : `**${name}** (${model}) does not support fast mode.`;
     }
     const current = Boolean(agent.session.getState().config.fast);
     const want = arg === "" ? !current : arg.toLowerCase();
     if (want !== true && want !== false && want !== "on" && want !== "off") {
-      return `Usage: \`/fast [on|off]\` — fast mode in this session for **${name}** is currently **${current ? "on" : "off"}**.`;
+      return zh
+        ? `用法：\`/fast [on|off]\` —— **${name}** 当前的快速模式为 **${current ? "开启" : "关闭"}**。`
+        : `Usage: \`/fast [on|off]\` — fast mode in this session for **${name}** is currently **${current ? "on" : "off"}**.`;
     }
     const on = want === true || want === "on";
     if (on === current) {
-      return `Fast mode in this session for **${name}** is already **${on ? "on" : "off"}**.`;
+      return zh
+        ? `**${name}** 的快速模式已是 **${on ? "开启" : "关闭"}** 状态。`
+        : `Fast mode in this session for **${name}** is already **${on ? "on" : "off"}**.`;
     }
     agent.session.setFastMode(on);
     this.cb?.onAgentUpdated?.(this.id, this.agentInfo(agent));
+    if (zh) {
+      const cost = on ? "响应更快，消耗更高。" : "";
+      return `**${name}** 的快速模式已 **${on ? "开启" : "关闭"}**。${cost}${this.appliesWhen(agent)}`;
+    }
     const cost = on ? " Faster responses at higher usage." : "";
     return `Fast mode in this session for **${name}** turned **${on ? "on" : "off"}**.${cost} ${this.appliesWhen(agent)}`;
   }
@@ -1312,6 +1353,7 @@ export class Workspace {
       !this.messages.some(
         (m, index) =>
           m.queuedFor === agent.info.id ||
+          m.roomInputs?.some((input) => input.queuedFor === agent.info.id) ||
           (m.kind === "agent" &&
             m.agentId === agent.info.id &&
             !m.localCommand &&
@@ -1321,6 +1363,7 @@ export class Workspace {
   }
 
   private handleModelCommand(arg: string, agent: AgentEntry): string {
+    const zh = this.isZh();
     const { name, model: current } = agent.info;
     const state = agent.session.getState();
     const backend =
@@ -1337,9 +1380,22 @@ export class Workspace {
     const choices = canSwitchBackend ? catalog : catalog.filter((m) => m.backend === backend);
     const label = (id: string) => choices.find((m) => m.id === id)?.label ?? id;
     if (!arg) {
+      const choiceList = choices
+        .map((m) => (m.id === current ? `**${m.id}**` : `\`${m.id}\``))
+        .join(" · ");
+      if (zh) {
+        return [
+          `**${name}** 当前使用 **${label(current)}**（\`${current}\`）。`,
+          `可用模型：${choiceList}`,
+          "",
+          canSwitchBackend
+            ? "使用 `/model <id>` 切换模型（首轮对话前也支持跨后端切换）。"
+            : "使用 `/model <id>` 切换模型，对话上下文会保留。",
+        ].join("\n");
+      }
       return [
         `**${name}** runs on **${label(current)}** (\`${current}\`).`,
-        `Available: ${choices.map((m) => (m.id === current ? `**${m.id}**` : `\`${m.id}\``)).join(" · ")}`,
+        `Available: ${choiceList}`,
         "",
         canSwitchBackend
           ? "Use `/model <id>` to switch, including to another backend before the first turn."
@@ -1347,20 +1403,35 @@ export class Workspace {
       ].join("\n");
     }
     const next = arg;
-    if (next === current) return `**${name}** already runs on **${label(current)}**.`;
+    if (next === current) {
+      return zh
+        ? `**${name}** 当前已在使用 **${label(current)}**。`
+        : `**${name}** already runs on **${label(current)}**.`;
+    }
     const target = catalog.find((m) => m.id === next);
     const nextBackend = target?.backend ?? backendForModel(next);
     const crossesBackend = backend !== nextBackend;
     if (crossesBackend && !canSwitchBackend) {
+      if (zh) {
+        const [kind, of] = {
+          pi: ["Pi 会话", "Pi"],
+          codex: ["Codex 对话", "Codex"],
+        }[backend];
+        return `**${name}** 无法切换到 \`${next}\`：${kind}只能继续使用 ${of} 模型。`;
+      }
       const [kind, of] = {
         pi: ["Pi session", "Pi"],
         codex: ["Codex thread", "Codex"],
       }[backend];
       return `**${name}** cannot move to \`${next}\`: a ${kind} continues only on a ${of} model.`;
     }
-    if (crossesBackend && !target) return `\`${next}\` is not in the model list.`;
+    if (crossesBackend && !target) {
+      return zh ? `\`${next}\` 不在模型列表中。` : `\`${next}\` is not in the model list.`;
+    }
     if (!crossesBackend && !agent.session.setModel) {
-      return `**${name}** cannot switch models; add an agent on \`${next}\` instead.`;
+      return zh
+        ? `**${name}** 不支持切换模型；请改用添加使用 \`${next}\` 的新 Agent。`
+        : `**${name}** cannot switch models; add an agent on \`${next}\` instead.`;
     }
 
     const declared = crossesBackend
@@ -1377,7 +1448,9 @@ export class Workspace {
     const fast = Boolean(state.config.fast) && supportsFastMode(next);
     if (crossesBackend) {
       const host = this.hostRegistry.get(this.hostId);
-      if (!host?.connected || !host.replaceSession) return `Host not connected: ${this.hostId}`;
+      if (!host?.connected || !host.replaceSession) {
+        return zh ? `主机未连接：${this.hostId}` : `Host not connected: ${this.hostId}`;
+      }
       const session = host.replaceSession(agent.info.id, {
         ...state.config,
         ...(nextBackend === "pi" && this.cb?.piConfig?.()),
@@ -1401,6 +1474,14 @@ export class Workspace {
     agent.info.model = next;
     this.cb?.onAgentUpdated?.(this.id, this.agentInfo(agent));
     const known = choices.some((m) => m.id === next);
+    if (zh) {
+      return [
+        `**${name}** 已从 ${label(current)} 切换到 **${label(next)}**${crossesBackend ? "。" : "（对话上下文保留）。"}${this.appliesWhen(agent)}`,
+        ...(known
+          ? []
+          : ["", `\`${next}\` 不在模型列表中：若 CLI 无法识别该模型，下一轮对话将失败。`]),
+      ].join("\n");
+    }
     return [
       `**${name}** moves from ${label(current)} to **${label(next)}**${crossesBackend ? "." : "; the conversation carries over."} ${this.appliesWhen(agent)}`,
       ...(known
@@ -1420,17 +1501,33 @@ export class Workspace {
   }
 
   private handleEffortCommand(arg: string, agent: AgentEntry): string {
+    const zh = this.isZh();
     const model = agent.info.model;
     const levels = this.effortLevels(agent, model);
-    if (!levels) return `Effort levels for ${model} are not yet known.`;
+    if (!levels) {
+      return zh
+        ? `${model} 的推理强度档位尚未就绪。`
+        : `Effort levels for ${model} are not yet known.`;
+    }
     if (levels.length === 0) {
-      return `**${agent.info.name}** (${model}) does not support effort levels.`;
+      return zh
+        ? `**${agent.info.name}**（${model}）不支持调节推理强度。`
+        : `**${agent.info.name}** (${model}) does not support effort levels.`;
     }
 
     const current = agent.session.getState().config.effort;
     const levelList = levels.map((l) => (l === current ? `**${l}**` : `\`${l}\``)).join(" · ");
 
     if (!arg) {
+      if (zh) {
+        return [
+          `**${agent.info.name}**（${model}）`,
+          `当前推理强度：${current ?? "*（默认）*"}`,
+          `可用档位：${levelList}`,
+          "",
+          "使用 `/effort <level>` 修改推理强度。",
+        ].join("\n");
+      }
       return [
         `**${agent.info.name}** (${model})`,
         `Effort: ${current ?? "*(default)*"}`,
@@ -1442,25 +1539,38 @@ export class Workspace {
 
     const level = arg.toLowerCase();
     if (!levels.includes(level)) {
-      return `Invalid effort level \`${arg}\` for ${model}. Available: ${levelList}`;
+      return zh
+        ? `${model} 不支持推理强度 \`${arg}\`。可用档位：${levelList}`
+        : `Invalid effort level \`${arg}\` for ${model}. Available: ${levelList}`;
     }
     if (level === current) {
-      return `Effort for **${agent.info.name}** is already **${level}**.`;
+      return zh
+        ? `**${agent.info.name}** 的推理强度已是 **${level}**。`
+        : `Effort for **${agent.info.name}** is already **${level}**.`;
     }
     if (!agent.session.setEffort) {
-      return `**${agent.info.name}** does not support changing the effort level.`;
+      return zh
+        ? `**${agent.info.name}** 不支持修改推理强度。`
+        : `**${agent.info.name}** does not support changing the effort level.`;
     }
 
     agent.session.setEffort(level);
     this.cb?.onAgentUpdated?.(this.id, this.agentInfo(agent));
+    if (zh) {
+      return `**${agent.info.name}** 的推理强度已设为 **${level}**${current ? `（原为 ${current}）` : ""}。${this.appliesWhen(agent)}`;
+    }
     return `Effort for **${agent.info.name}** set to **${level}**${current ? ` (was ${current})` : ""}. ${this.appliesWhen(agent)}`;
   }
 
   private appliesWhen(agent: AgentEntry): string {
+    const zh = this.isZh();
     const state = this.agentState(agent);
-    return agent.session.optionsPending && (state === "waiting" || state === "sleeping")
-      ? `Applies once **${agent.info.name}** has no background work or pending wake-up.`
-      : "Applies from the next message.";
+    if (agent.session.optionsPending && (state === "waiting" || state === "sleeping")) {
+      return zh
+        ? `将在 **${agent.info.name}** 完成当前后台任务且无待处理唤醒后生效。`
+        : `Applies once **${agent.info.name}** has no background work or pending wake-up.`;
+    }
+    return zh ? "从下一条消息开始生效。" : "Applies from the next message.";
   }
 
   async sendMessage(
@@ -1470,15 +1580,38 @@ export class Workspace {
     quote?: MessageQuote,
     onAccepted?: () => void,
     quoteSource?: QuoteSource,
+    rounds: DiscussionRounds = 0,
   ): Promise<void> {
     this.dispatcher.assertWritable();
-    let resolvedTarget = target;
-    let cleanContent = content;
-    const mentionMatch = content.match(/(?:^|\s)@(\S+)/);
-    if (mentionMatch) {
-      if (!resolvedTarget) resolvedTarget = mentionMatch[1];
-      cleanContent = content.replace(/(?:^|\s)@\S+\s*/, " ").trim();
+    const room = parseRoomTargets(
+      content,
+      [...this.agents.values()].map(({ info }) => info),
+    );
+    const group = room.targets.length > 1;
+    const msgImages = images?.length ? images.map(({ name, url }) => ({ name, url })) : undefined;
+    if (group && !room.slash) {
+      const { prompt, forwardRef } = this.quotedPrompt(room.clean, quote, quoteSource);
+      const deliveries = room.targets.map(({ id }) => {
+        const agent = this.agents.get(id)!;
+        return { agent, ...this.promptWithImages(agent, prompt, images) };
+      });
+      await this.dispatcher.admitRoom(
+        content,
+        { images: msgImages, forwardRef, quote },
+        deliveries,
+        rounds,
+        room.clean,
+        room.firstExplicit?.id ?? this.resolveAgent()?.info.id,
+        onAccepted,
+      );
+      return;
     }
+    const resolvedTarget =
+      target ||
+      (group || (room.first && isAllMention(room.first))
+        ? (room.firstExplicit?.id ?? this.resolveAgent()?.info.id)
+        : room.first);
+    const cleanContent = group ? room.clean : room.singleClean;
 
     const agent = this.resolveAgent(resolvedTarget);
     if (!agent)
@@ -1488,6 +1621,7 @@ export class Workspace {
     const command = this.tryHandleCommand(cleanContent.trim(), agent);
     const cmdResult = command instanceof Promise ? await command : command;
     if (cmdResult !== null) {
+      this.dispatcher.cancelDiscussion();
       const userMsg = makeUserMessage(content, "done");
       this.pushMessage(userMsg);
 
@@ -1504,9 +1638,20 @@ export class Workspace {
       return;
     }
 
-    const msgImages = images?.map(({ name, url }) => ({ name, url }));
+    const { prompt, forwardRef } = this.quotedPrompt(cleanContent, quote, quoteSource);
+    const input = this.promptWithImages(agent, prompt, images);
+    await this.dispatcher.admitManual(
+      agent,
+      content,
+      input.text,
+      { images: msgImages, forwardRef, quote, attachmentIds: input.attachmentIds },
+      !cleanContent.trimStart().startsWith("/"),
+      onAccepted,
+    );
+  }
 
-    let prompt = cleanContent;
+  private quotedPrompt(content: string, quote?: MessageQuote, quoteSource?: QuoteSource) {
+    let prompt = content;
     let forwardRef: ForwardRef | undefined;
     if (quote) {
       const sourceId = quote.workspaceId;
@@ -1527,27 +1672,22 @@ export class Workspace {
       }
       prompt = `[Quoted from ${provenance}]:\n${quote.content}\n\n${prompt}`;
     }
+    return { prompt, forwardRef };
+  }
+
+  private promptWithImages(
+    agent: AgentEntry,
+    text: string,
+    images?: Array<{ name: string; url: string; path: string }>,
+  ): Pick<PromptEnvelope, "text" | "attachmentIds"> {
     const preparedAttachments = images?.length
       ? prepareSessionAttachments(agent.session, images, this.storage?.uploadsDir)
       : undefined;
     const attachmentIds = preparedAttachments?.attachmentIds;
     if (preparedAttachments?.promptPrefix) {
-      prompt = `${preparedAttachments.promptPrefix}${prompt || "Please look at the attached image(s)."}`;
+      text = `${preparedAttachments.promptPrefix}${text || "Please look at the attached image(s)."}`;
     }
-
-    await this.dispatcher.admitManual(
-      agent,
-      content,
-      prompt,
-      {
-        images: msgImages?.length ? msgImages : undefined,
-        forwardRef,
-        quote,
-        attachmentIds,
-      },
-      !cleanContent.trimStart().startsWith("/"),
-      onAccepted,
-    );
+    return { text, attachmentIds };
   }
 
   private replaceSteeredReply(entry: AgentEntry, msg: Message): void {
@@ -1588,8 +1728,13 @@ export class Workspace {
     return { name: "User", avatar: "👤" };
   }
 
-  deliver(text: string, from: MessageOrigin, prompt: string): "sent" | "queued" | "steered" {
-    return this.dispatcher.deliver(text, from, prompt);
+  deliver(
+    text: string,
+    from: MessageOrigin,
+    prompt: string,
+    id?: string,
+  ): "sent" | "queued" | "steered" {
+    return this.dispatcher.deliver(text, from, prompt, id);
   }
 
   private beginDispatchTurn(entry: AgentEntry, envelope: PromptEnvelope): void {
@@ -1712,6 +1857,10 @@ export class Workspace {
     this.cb?.onSaveNow?.();
   }
 
+  hasQueuedFor(agentId: string): boolean {
+    return this.dispatcher.hasQueuedFor(agentId);
+  }
+
   dequeueNext(agentId: string): void {
     this.dispatcher.dequeueNext(agentId);
   }
@@ -1776,6 +1925,11 @@ export class Workspace {
   }
 
   abortAgent(agentId: string): void {
+    this.dispatcher.cancelDiscussion({ skipAgentId: agentId });
+    this.abortAgentTurn(agentId);
+  }
+
+  private abortAgentTurn(agentId: string): void {
     const entry = this.agents.get(agentId);
     if (!entry) return;
     this.cb?.onLeadStop?.(this, agentId);
@@ -1784,6 +1938,10 @@ export class Workspace {
   }
 
   abortAll(by: "user" | "restart" | "lead" = "user"): void {
+    this.dispatcher.cancelDiscussion({
+      cancelDrafts: by !== "restart",
+      stopActive: false,
+    });
     if (by === "user") this.cb?.onLeadStop?.(this);
     for (const entry of this.agents.values()) this.abortEntry(entry, by);
     if (by === "user" && this.projectLink?.role === "worker") this.cb?.onSaveNow?.();
@@ -1820,6 +1978,11 @@ export class Workspace {
   // abort: a second one while the first is unanswered (the SDK's request has
   // no timeout), or one while the process is still starting.
   async interruptAgent(agentId: string): Promise<void> {
+    this.dispatcher.cancelDiscussion({ skipAgentId: agentId });
+    await this.interruptAgentTurn(agentId);
+  }
+
+  private async interruptAgentTurn(agentId: string): Promise<void> {
     const entry = this.agents.get(agentId);
     if (!entry) return;
     this.cb?.onLeadStop?.(this, agentId);
@@ -1831,7 +1994,7 @@ export class Workspace {
       session.interruptPending ||
       (opening && (!session.isRunning || !opening.writeClaimed))
     ) {
-      this.abortAgent(agentId);
+      this.abortAgentTurn(agentId);
       return;
     }
     this.settleStale(entry);
@@ -1852,12 +2015,36 @@ export class Workspace {
       entry.turns.input === inputBefore &&
       entry.live.currentMsg?.id === msgBefore
     ) {
-      this.abortAgent(agentId);
+      this.abortAgentTurn(agentId);
     }
   }
 
   async interruptAll(): Promise<void> {
-    await Promise.all([...this.agents.keys()].map((id) => this.interruptAgent(id)));
+    this.dispatcher.cancelDiscussion({ stopActive: false });
+    await Promise.all([...this.agents.keys()].map((id) => this.interruptAgentTurn(id)));
+  }
+
+  private stopRoomTurn(entry: AgentEntry): void {
+    const discussion = entry.discussionTurn;
+    const opening = this.dispatcher.opening(entry);
+    const {
+      session,
+      turns: { input },
+    } = entry;
+    if (input) input.stopped = "user";
+    const abort = () => {
+      if (entry.discussionTurn !== discussion || entry.turns.input !== input) return;
+      this.dispatcher.cancelOpeningPrompt(entry, "Peer discussion cancelled");
+      session.abort();
+      this.finalizeAbort(entry, true);
+    };
+    if (!session.interrupt || (opening && (!session.isRunning || !opening.writeClaimed))) {
+      abort();
+    } else if (!session.interruptPending) {
+      void session.interrupt().then((confirmed) => {
+        if (!confirmed) abort();
+      }, abort);
+    }
   }
 
   // Drops an agent's pending wake-up; null once dropped, else why not.
@@ -1879,6 +2066,8 @@ export class Workspace {
     scheduleDequeue = true,
   ): void {
     if (busy && entry.turns.input) entry.turns.input.stopped = by;
+    entry.discussionTurn = undefined;
+    this.dispatcher.clearSteeringContext(entry);
     if (by !== "restart") {
       entry.turns.pendingFailures = [];
       this.dispatcher.dropRetry(entry);
@@ -1899,6 +2088,7 @@ export class Workspace {
     if (this.dispatcher.dispatchHeld(entry)) return false;
     if (this.hasWork(entry) && entry.turns.input) entry.turns.input.stopped = "user";
     entry.turns.pendingFailures = [];
+    entry.roomCursor = undefined;
     this.dispatcher.dropRetry(entry);
     if (entry.session.resetContext) entry.session.resetContext();
     else {
@@ -2010,6 +2200,7 @@ export class Workspace {
       cwd: this.cwd,
       normalizedCwd: this.normalizedCwd,
       leadOutage: this.leadOutage ?? undefined,
+      ...(this.dispatcher.roomClock && { roomClock: this.dispatcher.roomClock }),
       agents: [...this.agents.values()].map((a) => {
         const delivered = a.turns.delivered
           ? (() => {
@@ -2026,6 +2217,7 @@ export class Workspace {
             pausedUntil: a.dispatch.hold.until,
             lastEnvelope: a.dispatch.hold.envelope,
           }),
+          ...(a.roomCursor && { roomCursor: a.roomCursor }),
         };
       }),
       messages: this.messagesLoaded ? this.messages.map(withoutLiveTiming) : undefined,
@@ -2063,6 +2255,7 @@ export class Workspace {
     ws.archivedAt = state.archivedAt ?? null;
     ws.projectLink = state.projectLink;
     ws.leadOutage = state.leadOutage;
+    ws.dispatcher.roomClock = state.roomClock ?? 0;
     // Old unread counts included input, placeholders, and system messages.
     ws.unseen = state.attention?.unread ?? 0;
     ws.lastResult = state.attention?.lastResult;
@@ -2143,6 +2336,7 @@ export class Workspace {
       entry.turns.pendingFailures = agentState.pendingTurnFailures
         ? [...agentState.pendingTurnFailures]
         : [];
+      entry.roomCursor = agentState.roomCursor;
       ws.agents.set(agentState.id, entry);
       if (agentState.delivered) {
         const { since, waiting, ...delivered } = agentState.delivered;
@@ -2187,16 +2381,15 @@ function answered(msg: Message, content = msg.content): boolean {
 
 // A plan or preamble before the last tool call is not the turn's conclusion.
 function concludingText(msg: Message): boolean {
-  let after = 0;
-  for (const e of msg.events ?? []) {
-    if (e.kind === "tool_use" || e.kind === "tool_result" || e.kind === "subagent_start") {
-      after = Math.max(after, e.contentOffset ?? 0);
-    }
-  }
-  return !!msg.content.slice(after).trim();
+  return !!conclusionOf(msg);
 }
 
 const NO_ACTIVE_SESSION = "No active session — send a message first to start a session.";
+const NO_ACTIVE_SESSION_ZH = "当前没有活跃会话——请先发送一条消息以启动会话。";
+
+function noActiveSession(zh: boolean): string {
+  return zh ? NO_ACTIVE_SESSION_ZH : NO_ACTIVE_SESSION;
+}
 
 function isLegacyLocalCommandReply(input: Message | undefined, reply: Message): boolean {
   if (
@@ -2230,50 +2423,79 @@ function isLegacyLocalCommandReply(input: Message | undefined, reply: Message): 
   return hasArgs("/goal") && reply.content === "/goal is disabled.";
 }
 
-function formatUsageInfo(data: Record<string, unknown>): string {
-  const lines: string[] = ["## Session Usage"];
+function formatUsageInfo(data: Record<string, unknown>, zh = false): string {
+  const lines: string[] = [zh ? "## 会话用量" : "## Session Usage"];
 
   const session = data.session as Record<string, unknown> | undefined;
   if (session) {
     const cost = session.total_cost_usd as number | undefined;
-    if (cost != null) lines.push(`**Session cost:** $${cost.toFixed(4)}`);
+    if (cost != null) {
+      lines.push(
+        zh ? `**会话费用：** $${cost.toFixed(4)}` : `**Session cost:** $${cost.toFixed(4)}`,
+      );
+    }
     const dur = session.total_duration_ms as number | undefined;
-    if (dur != null) lines.push(`**Duration:** ${Math.round(dur / 1000)}s`);
+    if (dur != null) {
+      lines.push(
+        zh ? `**耗时：** ${Math.round(dur / 1000)} 秒` : `**Duration:** ${Math.round(dur / 1000)}s`,
+      );
+    }
     const added = session.total_lines_added as number | undefined;
     const removed = session.total_lines_removed as number | undefined;
-    if (added != null || removed != null)
-      lines.push(`**Lines:** +${added ?? 0} / -${removed ?? 0}`);
+    if (added != null || removed != null) {
+      lines.push(
+        zh
+          ? `**代码行数：** +${added ?? 0} / -${removed ?? 0}`
+          : `**Lines:** +${added ?? 0} / -${removed ?? 0}`,
+      );
+    }
   }
 
   const sub = data.subscription_type as string | undefined;
-  if (sub) lines.push(`**Plan:** ${sub}`);
+  if (sub) lines.push(zh ? `**订阅计划：** ${sub}` : `**Plan:** ${sub}`);
 
   const rl = data.rate_limits as Record<string, unknown> | undefined;
   if (rl) {
-    lines.push("", "### Rate Limits");
+    lines.push("", zh ? "### 速率限制" : "### Rate Limits");
     for (const key of ["five_hour", "seven_day"] as const) {
       const w = rl[key] as Record<string, unknown> | undefined;
       if (!w) continue;
       const util = w.utilization as number;
       const resets = w.resets_at as string | undefined;
-      const label = key === "five_hour" ? "5-hour" : "7-day";
+      const label = key === "five_hour" ? (zh ? "5 小时" : "5-hour") : zh ? "7 天" : "7-day";
       const bar = renderBar(util);
-      const resetStr = resets ? ` (resets ${new Date(resets).toLocaleTimeString()})` : "";
-      lines.push(`**${label}:** ${bar} ${util.toFixed(1)}%${resetStr}`);
+      const resetStr = resets
+        ? zh
+          ? `（${new Date(resets).toLocaleTimeString()} 重置）`
+          : ` (resets ${new Date(resets).toLocaleTimeString()})`
+        : "";
+      lines.push(
+        zh
+          ? `**${label}：** ${bar} ${util.toFixed(1)}%${resetStr}`
+          : `**${label}:** ${bar} ${util.toFixed(1)}%${resetStr}`,
+      );
     }
   }
 
   return lines.join("\n");
 }
 
-function formatContextUsage(context: ContextUsage | null | undefined, model: string): string {
-  const lines = ["## Context Usage", `**Model:** ${model}`];
-  if (context === undefined) return [...lines, "**Occupancy:** Empty"].join("\n");
-  if (context === null) return [...lines, "**Occupancy:** Unknown"].join("\n");
+function formatContextUsage(
+  context: ContextUsage | null | undefined,
+  model: string,
+  zh: boolean,
+): string {
+  const lines = zh
+    ? ["## 上下文占用", `**模型：** ${model}`]
+    : ["## Context Usage", `**Model:** ${model}`];
+  if (context === undefined)
+    return [...lines, zh ? "**占用：** 空" : "**Occupancy:** Empty"].join("\n");
+  if (context === null)
+    return [...lines, zh ? "**占用：** 未知" : "**Occupancy:** Unknown"].join("\n");
   const { tokens, window, estimated } = context;
   const pct = (tokens / window) * 100;
   lines.push(
-    `**Tokens${estimated ? " (estimate)" : ""}:** ${(tokens / 1000).toFixed(1)}k / ${(window / 1000).toFixed(1)}k ${renderBar(pct)} ${pct.toFixed(1)}%`,
+    `${zh ? `**Tokens${estimated ? "（估算）" : ""}：**` : `**Tokens${estimated ? " (estimate)" : ""}:**`} ${(tokens / 1000).toFixed(1)}k / ${(window / 1000).toFixed(1)}k ${renderBar(pct)} ${pct.toFixed(1)}%`,
   );
   return lines.join("\n");
 }

@@ -106,6 +106,7 @@ class CodexActiveTurn {
   constructor(
     public awaitingPrompt: boolean,
     public compacting: boolean,
+    readonly roomDiscussion: boolean,
   ) {}
 
   waitForTurnId(): Promise<void> {
@@ -480,7 +481,7 @@ export class CodexSession extends HostSessionBase {
     const prepared = this.recovery.prepare(prompt, compact, this.sessionId);
     if (!prepared) return RECOVERY_REJECTED;
     const { recovery, previous, texts } = prepared;
-    this.beginTurn(!compact && texts.length > 0, compact);
+    this.beginTurn(!compact && texts.length > 0, compact, prompt.roomDiscussion === true);
     this.observation.setTrigger(prompt.trigger ?? "user");
     // A turn stopped and replaced meanwhile: what this one's requests do
     // later is not the new turn's.
@@ -578,6 +579,7 @@ export class CodexSession extends HostSessionBase {
     const delays = CodexSession.hooks?.capacityRetryDelaysMs ?? CAPACITY_RETRY_DELAYS_MS;
     if (
       !turn ||
+      turn.roomDiscussion ||
       turn.compacting ||
       turn.interruptRequested ||
       turn.capacityRetries >= delays.length
@@ -805,11 +807,11 @@ export class CodexSession extends HostSessionBase {
     this.observation.resetTurnAttempt();
   }
 
-  private beginTurn(withPrompt: boolean, compacting = false): void {
+  private beginTurn(withPrompt: boolean, compacting = false, roomDiscussion = false): void {
     this.clearIdleTimer();
     this.advanceGeneration();
     this.questionInterrupt = undefined;
-    this.turn = new CodexActiveTurn(withPrompt, compacting);
+    this.turn = new CodexActiveTurn(withPrompt, compacting, roomDiscussion);
     this.observation.resetTurnAttempt();
     this.recovery.discardAttempt();
     this.projector.resetTurn();

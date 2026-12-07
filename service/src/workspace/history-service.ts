@@ -127,6 +127,7 @@ export class HistoryService {
     }
     return new Promise((resolve, reject) => {
       const child = spawn(process.execPath, [this.workerFile], {
+        windowsHide: true,
         stdio: ["pipe", "pipe", "inherit"],
       });
       let out = "";
