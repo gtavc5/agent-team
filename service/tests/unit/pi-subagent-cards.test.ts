@@ -807,4 +807,31 @@ describe("Pi child cards", () => {
       ["pi:fg-run/task-3", "failed", "timed out"],
     ]);
   });
+
+  it("strips thinking suffix from model when normalizing SubAgentInfo model and effort", () => {
+    const { cards, events } = harness();
+    cards.tool(
+      "call",
+      {
+        progress: [
+          {
+            index: 0,
+            agent: "tester",
+            model: "antigravity-acp/gemini-4-hydrogen:high",
+            thinking: "high",
+          },
+          { index: 1, agent: "tester", model: "antigravity-acp/gemini-4-hydrogen:xhigh" },
+          { index: 2, agent: "tester", model: "openrouter/model:free", thinking: "medium" },
+        ],
+      },
+      false,
+    );
+
+    const starts = events.filter((e) => e.kind === "subagent_start").map((e) => e.subagent);
+    expect(starts).toMatchObject([
+      { model: "antigravity-acp/gemini-4-hydrogen", effort: "high" },
+      { model: "antigravity-acp/gemini-4-hydrogen", effort: "xhigh" },
+      { model: "openrouter/model:free", effort: "medium" },
+    ]);
+  });
 });

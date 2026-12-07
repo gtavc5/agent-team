@@ -54,6 +54,26 @@ function launchSeeds(args: Row): Map<string, Seed> {
   return seeds;
 }
 
+const THINKING_LEVELS = new Set([
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+]);
+
+function splitModelThinking(model?: string): { model?: string; effort?: string } {
+  if (!model) return {};
+  const colon = model.lastIndexOf(":");
+  if (colon <= 0) return { model };
+  const suffix = model.slice(colon + 1);
+  if (!THINKING_LEVELS.has(suffix)) return { model };
+  return { model: model.slice(0, colon), effort: suffix };
+}
+
 const key = (run: string, child: string) =>
   `pi:${encodeURIComponent(run)}/${encodeURIComponent(child)}`;
 
@@ -227,6 +247,7 @@ export class PiSubagents {
     const since = card?.since ?? (count(data.startedAt) || Date.now());
     const elapsed = duration ?? previous?.usage?.durationMs;
     const provisional = !output || output.startsWith("Transcript tail:\n");
+    const parsedModel = splitModelThinking(text(data.model) ?? previous?.model);
 
     const info: SubAgentInfo = {
       ...previous,
@@ -235,8 +256,8 @@ export class PiSubagents {
       description:
         label ?? sessionName ?? seed?.label ?? agentType ?? previous?.description ?? "Subagent",
       prompt: seed?.task ?? human(data.task) ?? previous?.prompt,
-      model: text(data.model) ?? previous?.model,
-      effort: text(data.thinking) ?? previous?.effort,
+      model: parsedModel.model,
+      effort: text(data.thinking) ?? parsedModel.effort ?? previous?.effort,
       lastTool:
         trace?.lastTool ?? text(activity.currentTool ?? data.currentTool) ?? previous?.lastTool,
       summary: live
