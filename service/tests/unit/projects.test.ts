@@ -85,7 +85,10 @@ describe("project status", () => {
           name: "Codex",
           availability: "available",
           observedAt,
-          windows: [{ label: "5h", usedPct: 25.5, resetsAt: now + 3_600_000 }],
+          windows: [
+            { label: "5h", usedPct: 25.5, resetsAt: now + 3_600_000 },
+            { label: "weekly", usedPct: 40, resetsAt: now + 4.5 * 86_400_000 },
+          ],
         },
         {
           provider: "kimi",
@@ -105,7 +108,7 @@ describe("project status", () => {
       const section = (status: string) => status.match(/## Quota\n[^]*?(?=\n\n##)/)?.[0];
       expect(section(leadStatus)).toBe(section(workerStatus));
       expect(section(leadStatus)).toBe(
-        "## Quota\n- Codex (codex): 5h: 74.5% remaining, resets 2026-12-06T13:00:00.000Z (observed 42s ago)\n- kimi: unavailable (waiting for Pi session)",
+        "## Quota\n- Codex (codex): 5h: 74.5% remaining, resets 2026-12-06T13:00:00.000Z (in 1h); weekly: 60% remaining, resets 2026-12-11T00:00:00.000Z (in 4.5d) (observed 42s ago)\n- kimi: unavailable (waiting for Pi session)",
       );
       expect(leadStatus.indexOf("## Quota")).toBeLessThan(leadStatus.indexOf("## Dispatch"));
       expect(workerStatus).not.toContain("## Dispatch");
@@ -114,7 +117,11 @@ describe("project status", () => {
       quota.rows[0].availability = "unavailable";
       quota.rows[0].reason = "usage unavailable";
       expect(await h.call(worker, "project_status")).toContain(
-        "Codex (codex): unavailable (usage unavailable); last known 5h: 74.5% remaining, resets 2026-12-06T13:00:00.000Z (observed 900s ago, stale)",
+        "Codex (codex): unavailable (usage unavailable); last known 5h: 74.5% remaining, resets 2026-12-06T13:00:00.000Z (in 46m); weekly: 60% remaining, resets 2026-12-11T00:00:00.000Z (in 4.5d) (observed 900s ago, stale)",
+      );
+      clock.mockReturnValue(now + 3_600_000);
+      expect(await h.call(worker, "project_status")).toContain(
+        "resets 2026-12-06T13:00:00.000Z (past)",
       );
     } finally {
       clock.mockRestore();
