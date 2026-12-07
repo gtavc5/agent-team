@@ -6,11 +6,13 @@ import * as path from "path";
 import { afterEach, vi } from "vitest";
 import { ProjectManager, type ProjectHost } from "../../src/project/manager";
 import type { Objective } from "../../src/project/objectives";
-import { Workspace, type Message, type WorkspaceCallbacks } from "../../src/workspace/workspace";
+import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
+import { type Message } from "../../src/workspace/types";
 import { HostRegistry } from "../../src/session/host";
 import { HistoryService } from "../../src/workspace/history-service";
 import { closeHistory, historyFile, historyIndexFile, historyOf } from "../../src/workspace/state";
 import { FakeHost, FakeSession } from "./fakes";
+import { workspaceCallbacks } from "./helpers/workspace-fixture";
 
 const managers: ProjectManager[] = [];
 const closers: Array<() => Promise<void> | void> = [];
@@ -55,9 +57,7 @@ export function setupProjects(onSaveNow?: WorkspaceCallbacks["onSaveNow"]) {
   };
   const saved: string[] = [];
   const cb: WorkspaceCallbacks = {
-    onNewMessage: () => {},
-    onStreamEvent: () => {},
-    onMessageDone: () => {},
+    ...workspaceCallbacks,
     onLeadTerminal: (w, agentId, reply, interrupted) =>
       manager.recovery.terminal(w, agentId, reply, interrupted),
     onLeadStop: (w, agentId) => manager.recovery.stop(w, agentId),
@@ -175,8 +175,16 @@ export async function withTask(
   call: (w: Workspace, tool: string, args?: Record<string, unknown>) => Promise<string>,
   lead: Workspace,
 ): Promise<void> {
-  await call(lead, "write_objective", { id: "core/modules", title: "Modules", goal: "C++20" });
-  await call(lead, "add_items", { objective_id: "core/modules", tasks: ["implement"] });
+  await call(lead, "write_objective", {
+    objective_id: "core/modules",
+    title: "Modules",
+    goal: "C++20",
+  });
+  await call(lead, "write_item", {
+    action: "add",
+    objective_id: "core/modules",
+    tasks: ["implement"],
+  });
 }
 
 export function failNetwork(session: FakeSession) {

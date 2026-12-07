@@ -1,7 +1,7 @@
 import { act, cleanup } from "@testing-library/react";
 import { expect, vi } from "vitest";
 import { cdp, page } from "vitest/browser";
-import type { Message } from "../../src/state/useServer";
+import type { Message } from "../../src/domain/client";
 import { FakeSocket, messagePage } from "../fakeSocket";
 import { mountFixedApp } from "./browser";
 
@@ -123,8 +123,40 @@ export async function tapPoint(point: { x: number; y: number }, session = cdp())
   await session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
 }
 
-export const emulateTouch = (enabled: boolean) =>
-  cdp().send("Emulation.setTouchEmulationEnabled", { enabled });
+export async function emulateTouch(enabled: boolean, session = cdp()) {
+  await session.send("Emulation.setTouchEmulationEnabled", { enabled });
+  if (enabled) return;
+  // Blink's GestureTap arms a ~150ms EventHandler::active_interval_timer_ that
+  // survives early :active clears (e.g. a BeginMainFrame fake mousemove) and
+  // later clears :hover in the next test. An off-screen mouse press/release
+  // stops that timer without clicking test DOM, and moving across the iframe
+  // corner back off-screen clears stale inner :active/:hover.
+  await session.send("Input.dispatchMouseEvent", {
+    type: "mousePressed",
+    x: -1,
+    y: -1,
+    button: "left",
+    clickCount: 1,
+  });
+  await session.send("Input.dispatchMouseEvent", {
+    type: "mouseReleased",
+    x: -1,
+    y: -1,
+    button: "left",
+    clickCount: 1,
+  });
+  const frame = window.frameElement?.getBoundingClientRect();
+  await session.send("Input.dispatchMouseEvent", {
+    type: "mouseMoved",
+    x: frame ? Math.ceil(frame.x) : 0,
+    y: frame ? Math.ceil(frame.y) : 0,
+  });
+  await session.send("Input.dispatchMouseEvent", {
+    type: "mouseMoved",
+    x: -1,
+    y: -1,
+  });
+}
 export const emulateMotion = (motion?: string) =>
   cdp().send("Emulation.setEmulatedMedia", {
     features: motion ? [{ name: "prefers-reduced-motion", value: motion }] : [],

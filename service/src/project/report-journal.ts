@@ -1,7 +1,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import { formatReportMarker, type MessageStatus, type PromptEnvelope } from "../session/types";
-import type { Message } from "../workspace/workspace";
+import type { Message } from "../workspace/types";
 import { writeAtomicJson } from "../storage/atomic-write";
 
 export type ReportKind = "final" | "progress" | "failure";

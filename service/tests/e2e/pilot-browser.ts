@@ -1,12 +1,31 @@
 import { join } from "node:path";
-import { chromium, type Page } from "playwright";
+import { chromium, type Browser, type Page } from "playwright";
+import { afterAll } from "vitest";
 import { ensureWebviewBuilt } from "../../../scripts/browser-harness";
 import type { Server } from "../../src/server/server";
-import type { WorkspaceState } from "../../src/workspace/workspace";
+import type { WorkspaceState } from "../../src/workspace/types";
 import { observeBrowserErrors } from "./pilot-assertions";
 import { pilotServer } from "./pilot-server";
 
 export { pilotModel, sandboxAgent } from "./pilot-server";
+
+let sharedBrowser: Promise<Browser> | undefined;
+
+async function acquireBrowser(): Promise<Browser> {
+  if (sharedBrowser) {
+    const existing = await sharedBrowser.catch(() => undefined);
+    if (existing?.isConnected()) return existing;
+    sharedBrowser = undefined;
+  }
+  sharedBrowser = chromium.launch();
+  return sharedBrowser;
+}
+
+afterAll(async () => {
+  const browser = await sharedBrowser?.catch(() => undefined);
+  sharedBrowser = undefined;
+  await browser?.close();
+});
 
 export async function pilotBrowser(
   setup: (root: string) => WorkspaceState[],
@@ -16,12 +35,13 @@ export async function pilotBrowser(
   await pilotServer(
     setup,
     async (origin, server, firstWorkspaceId) => {
-      const browser = await chromium.launch();
+      const browser = await acquireBrowser();
+      const context = await browser.newContext({
+        viewport: { width: 1280, height: 800 },
+        reducedMotion: "reduce",
+      });
       try {
-        const page = await browser.newPage({
-          viewport: { width: 1280, height: 800 },
-          reducedMotion: "reduce",
-        });
+        const page = await context.newPage();
         page.setDefaultTimeout(6_000);
         const checkErrors = observeBrowserErrors(page);
         await page.addInitScript((id) => {
@@ -41,7 +61,7 @@ export async function pilotBrowser(
         }
         checkErrors();
       } finally {
-        await browser.close();
+        await context.close();
       }
     },
     join(__dirname, "../../../dist/webview"),

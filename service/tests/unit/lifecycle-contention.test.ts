@@ -1,14 +1,14 @@
 import { Worker } from "node:worker_threads";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { testDirectory } from "./helpers/temp-directory";
 import { DatabaseSync } from "node:sqlite";
 import { it, expect } from "vitest";
-import { readLifecycle, lifecycleWriter } from "../../src/usage/lifecycle";
+import { readLifecycle, lifecycleWriter } from "../../src/session/lifecycle";
 
 it("waits for the initial exclusive schema transaction on the reader thread", async () => {
-  const baseDir = mkdtempSync(join(tmpdir(), "stats-schema-"));
+  const baseDir = testDirectory("stats-schema-");
   const dir = join(baseDir, "state");
   mkdirSync(dir);
   const signal = new Int32Array(new SharedArrayBuffer(4));
@@ -26,27 +26,20 @@ it("waits for the initial exclusive schema transaction on the reader thread", as
     expect(readLifecycle(baseDir, "ws")).toEqual([]);
   } finally {
     await worker.terminate();
-    rmSync(baseDir, { recursive: true, force: true });
   }
 });
 
 it("retains a boundary after another writer holds the lifecycle database", async () => {
-  const baseDir = mkdtempSync(join(tmpdir(), "stats-contention-"));
+  const baseDir = testDirectory("stats-contention-");
   const write = lifecycleWriter({ dataDir: baseDir, workspaceId: "ws" }, "pi", () => "thread")!;
   const step = { turnId: "turn", stepId: "step", kind: "model" as const };
-  try {
-    write({ ...step, marker: "stepStart", at: 1 });
-    const db = new DatabaseSync(join(baseDir, "state", "lifecycle.sqlite"));
-    try {
-      db.exec("BEGIN IMMEDIATE");
-      write({ ...step, marker: "firstDelta", at: 2 });
-    } finally {
-      db.close();
-    }
-    await expect
-      .poll(() => readLifecycle(baseDir, "ws").map((m) => m.marker))
-      .toEqual(["stepStart", "firstDelta"]);
-  } finally {
-    rmSync(baseDir, { recursive: true, force: true });
+  write({ ...step, marker: "stepStart", at: 1 });
+  {
+    using db = new DatabaseSync(join(baseDir, "state", "lifecycle.sqlite"));
+    db.exec("BEGIN IMMEDIATE");
+    write({ ...step, marker: "firstDelta", at: 2 });
   }
+  await expect
+    .poll(() => readLifecycle(baseDir, "ws").map((m) => m.marker))
+    .toEqual(["stepStart", "firstDelta"]);
 });

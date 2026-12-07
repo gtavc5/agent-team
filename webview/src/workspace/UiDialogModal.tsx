@@ -1,7 +1,7 @@
 import { QuestionForm } from "./QuestionForm";
 import { useEffect, useState } from "react";
-import { useWorkspaceT } from "../i18n/workspace";
-import type { UiDialogAnswer, UiDialogRequest } from "../state/useServer";
+import { useWorkspaceT } from "../ui/i18n/workspace";
+import type { UiDialogAnswer, UiDialogRequest } from "../domain/client";
 
 import { DialogFrame } from "./DialogFrame";
 

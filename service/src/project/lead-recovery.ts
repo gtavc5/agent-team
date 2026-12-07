@@ -1,42 +1,16 @@
+import type { LeadOutage, Message, ManualInputAdmission } from "../workspace/types";
 import { randomUUID } from "node:crypto";
-import type { Workspace, Message, ManualInputAdmission } from "../workspace/workspace";
+import type { Workspace } from "../workspace/workspace";
 import {
   decideReportDelivery,
   type ReportJournalStore,
   type ReportLeadDelivery,
 } from "./report-journal";
-import { isTransientTransportFailure } from "./network-failure";
+import { isTransientTransportFailure } from "../session/network-failure";
 
 const WINDOW = 30 * 60_000;
 const DISPATCH_RECHECK_MS = 1000;
 const DELAYS = [30_000, 60_000, 120_000, 300_000, 600_000];
-
-// The hold survives cutoff and restart: draining the saved inbox must not wake a
-// stopped Lead. A manual message releases it. Never reconstruct it from history.
-export interface LeadOutage {
-  id: string;
-  agentId: string;
-  started: number;
-  deadline: number;
-  next: number;
-  attempts: number;
-  supersedes: string[];
-  retainedReports: string[];
-  originInputId?: string;
-  reason: string;
-  phase: "waiting" | "sending" | "held";
-  batch?: {
-    id: string;
-    reports: string[];
-    manual: boolean;
-    manualFollowUp?: boolean;
-    progress?: boolean;
-    admitted?: boolean;
-    completed?: boolean;
-    replyId?: string;
-    terminalFailure?: "retryable" | "hold";
-  };
-}
 
 interface Host {
   journal(w: Workspace): ReportJournalStore;
@@ -121,7 +95,7 @@ export class LeadRecovery {
     const o = w.leadOutage;
     if (o && o.agentId !== agentId) return;
     if (o) {
-      if (o.phase === "sending" && o.batch && w.agents.get(agentId)?.input?.recovery) {
+      if (o.phase === "sending" && o.batch && w.agentInput(agentId)?.recovery) {
         const providerFailure = reply.events?.some((e) => e.kind === "error" && e.networkFailure);
         o.batch.completed = true;
         o.batch.replyId = reply.id;
@@ -142,13 +116,13 @@ export class LeadRecovery {
       }
       return;
     }
-    const agent = w.agents.get(agentId);
+    const input = w.agentInput(agentId);
     if (
       this.closed ||
       reply.status !== "error" ||
       interrupted ||
-      agent?.input?.recovery ||
-      agent?.retryPending
+      input?.recovery ||
+      w.isRetryPending(agentId)
     )
       return;
     const error = reply.events?.filter((e) => e.kind === "error").at(-1);
@@ -164,7 +138,7 @@ export class LeadRecovery {
       attempts: 0,
       supersedes: [],
       retainedReports: [],
-      originInputId: agent?.input?.id,
+      originInputId: input?.id,
       reason: reason.slice(0, 500),
       phase: "waiting",
     };

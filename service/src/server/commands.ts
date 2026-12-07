@@ -1,4 +1,4 @@
-import { isChineseLanguage } from "../i18n";
+import { isChineseLanguage } from "../config/i18n";
 import type { CommandInfo } from "../session/types";
 
 // Commands handled by this server (Workspace.tryHandleCommand) rather than

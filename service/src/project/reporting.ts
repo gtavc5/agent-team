@@ -1,0 +1,865 @@
+import { randomUUID } from "node:crypto";
+import type { Message, MessageOrigin } from "../workspace/types";
+import type { Workspace } from "../workspace/workspace";
+import type { ProjectBoard } from "./board";
+import type { ProjectCommitLock } from "./commit-lock";
+import type { ProjectHost } from "./host";
+import type { LeadRecovery } from "./lead-recovery";
+import { LIMITS, checkLength, type Objective, type Stamp } from "./objectives";
+import {
+  ReportJournalStore,
+  buildReportEnvelope,
+  reportLeadMessageId,
+  type FrozenReportPlan,
+  type ReportLeadDelivery,
+} from "./report-journal";
+import { INTERRUPTED, oneLine, projectLead, projectMembers } from "./session-view";
+import type { Project, ProjectStore } from "./store";
+import type { FinishPatch } from "./tools";
+
+// A worker has had nothing to run for this long before the lead is told it
+// went idle without reporting: a finished background task starts the turn
+// that reads its output a second or two after the task is gone.
+export const SETTLE_MS = 15_000;
+
+export interface ProjectReportingDeps {
+  store: ProjectStore;
+  commitLock: ProjectCommitLock;
+  board: ProjectBoard;
+  startSpacingMs: number;
+  host: ProjectHost;
+  recovery: () => LeadRecovery;
+  requireActive(id: string): Project;
+  leadOnline(project: Project): boolean;
+  stamp(projectId: string, sessionId?: string): Promise<Stamp>;
+  takeStartSlot(earliest?: number): number;
+  later(projectId: string, ms: number, fn: () => void): ReturnType<typeof setTimeout> | undefined;
+  cancelTimer(timer: ReturnType<typeof setTimeout>): void;
+  assertDispatchAllowed(): void;
+  deliver(
+    target: Workspace,
+    text: string,
+    from: MessageOrigin,
+    prompt: string,
+    deliveryId?: string,
+  ): "sent" | "queued" | "steered";
+}
+
+export class ProjectReporting {
+  private readonly journals = new Map<string, ReportJournalStore>();
+  private readonly deferredInboxes = new Set<string>();
+  private readonly settling = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly carrying = new Set<string>();
+  private readonly projectedAwaitsPrompt = new WeakMap<Workspace, string | undefined>();
+  private draining = 0;
+  private closed = false;
+
+  constructor(private readonly deps: ProjectReportingDeps) {}
+
+  get drainingCount(): number {
+    return this.draining;
+  }
+
+  close(): void {
+    this.closed = true;
+    this.settling.clear();
+  }
+
+  clearProjectMembers(members: Workspace[]): void {
+    for (const w of members) {
+      this.settling.delete(w.id);
+      this.carrying.delete(w.id);
+    }
+  }
+
+  resumeDispatch(): void {
+    for (const id of this.deferredInboxes) {
+      this.deferredInboxes.delete(id);
+      if (this.deps.store.get(id))
+        void this.drainInbox(id).catch((error) =>
+          console.error("[projects] inbox resume failed", error),
+        );
+    }
+  }
+
+  journal(id: string): ReportJournalStore {
+    let journal = this.journals.get(id);
+    if (!journal) {
+      journal = new ReportJournalStore();
+      journal.load(this.deps.store.projectDir(id));
+      journal.compact();
+      this.journals.set(id, journal);
+    }
+    return journal;
+  }
+
+  private leadOf(id: string): Workspace | undefined {
+    return projectLead(this.deps.host, this.deps.store.get(id));
+  }
+
+  private workers(id: string): Workspace[] {
+    return projectMembers(this.deps.host.workspaces(), id).filter(
+      (w) => w.projectLink?.role === "worker",
+    );
+  }
+
+  checkReporting(w: Workspace | undefined): void {
+    if (w?.projectLink?.unreported) {
+      throw new Error(
+        "This session does not report to the lead: the user switched that off. Tell the user here instead.",
+      );
+    }
+  }
+
+  // A worker's turn ended or its agent went idle: the check waits until it
+  // has stayed so for SETTLE_MS.
+  workerIdle(w: Workspace): void {
+    if (
+      w.projectLink?.role !== "worker" ||
+      this.deps.store.get(w.projectLink.projectId)?.status !== "active"
+    )
+      return;
+    this.showAwaiting(w, true);
+    const lead = this.leadOf(w.projectLink.projectId);
+    if (lead) this.deps.host.onWorkersSettling?.(lead);
+    this.settleAfter(w, SETTLE_MS);
+  }
+
+  awaitsUserPrompt(w: Workspace): string | undefined {
+    if (!this.awaitsUser(w)) return undefined;
+    if (w.hasPendingDialogs) {
+      const dialog = w.getPendingDialogs()[0];
+      const question = dialog?.questions?.[0]?.question;
+      return question ? clipPrompt(question) : summarizePendingDialog(dialog);
+    }
+    const reply = waitingReply(w);
+    return reply ? extractWaitingPrompt(reply.content) : undefined;
+  }
+
+  // Only an edge into waiting counts for unseen, while a prompt preview change
+  // while still waiting (e.g. pending dialog arriving or resolving) still
+  // broadcasts so live clients match a fresh init snapshot.
+  showAwaiting(w: Workspace, live = false): void {
+    const waiting = this.awaitsUser(w);
+    const prompt = waiting ? this.awaitsUserPrompt(w) : undefined;
+    const waitingChanged = waiting !== w.projectedAwaitsUser;
+    if (!waitingChanged) {
+      if (!waiting) {
+        this.projectedAwaitsPrompt.delete(w);
+        return;
+      }
+      if (!this.projectedAwaitsPrompt.has(w)) {
+        this.projectedAwaitsPrompt.set(w, prompt);
+        return;
+      }
+      if (this.projectedAwaitsPrompt.get(w) === prompt) return;
+      this.projectedAwaitsPrompt.set(w, prompt);
+      this.deps.host.workspaceChanged(w);
+      return;
+    }
+    w.projectedAwaitsUser = waiting;
+    if (waiting) this.projectedAwaitsPrompt.set(w, prompt);
+    else this.projectedAwaitsPrompt.delete(w);
+    if (waiting) {
+      w.unseen++;
+      if (live) this.deps.host.onWorkerWaiting?.(w);
+    }
+    this.deps.host.persistWorkspace(w);
+    this.deps.host.workspaceChanged(w);
+  }
+
+  // Before a client that connects gets the list: the others are told first
+  // what changed unseen (a stop, an archive), so all hold the same.
+  showAllAwaiting(): void {
+    for (const w of this.deps.host.workspaces()) this.showAwaiting(w);
+  }
+
+  awaitsUser(w: Workspace): boolean {
+    const link = w.projectLink;
+    return (
+      w.hasPendingDialogs ||
+      (!!link && !this.deps.store.get(link.projectId)?.archivedAt && awaitsUser(w))
+    );
+  }
+
+  // After a restart: workers that still owe their lead a word (a turn the
+  // restart cut off, a notice that was still waiting) are checked again,
+  // spaced out like starts so the leads do not all wake at once.
+  recheckWorkers(): void {
+    let delay = SETTLE_MS;
+    for (const w of this.deps.host.workspaces()) {
+      const link = w.projectLink;
+      if (link?.role !== "worker" || link.unreported || w.isArchived) continue;
+      const lead = this.leadOf(link.projectId);
+      const messages = w.getMessages();
+      const owed = w
+        .lastDelivered()
+        .some((d) => fromLead(asked(messages, d.input), lead) && !d.answered);
+      if (!owed && !w.pendingTurnFailures().length) continue;
+      this.settleAfter(w, delay);
+      delay += this.deps.startSpacingMs;
+    }
+  }
+
+  private settleAfter(w: Workspace, ms: number): void {
+    const pending = this.settling.get(w.id);
+    if (pending) this.deps.cancelTimer(pending);
+    const t = this.deps.later(w.projectLink!.projectId, ms, () => {
+      this.settling.delete(w.id);
+      void this.tellIfSilent(w.id).catch((error) => console.error("[projects]", error));
+      this.showAwaiting(w);
+    });
+    if (t) this.settling.set(w.id, t);
+  }
+
+  // A worker that went quiet may owe a report even if another lead input
+  // has already replaced the failed turn's input in lastDelivered().
+  private async tellIfSilent(workspaceId: string): Promise<void> {
+    const w = this.deps.host.workspace(workspaceId);
+    const link = w?.projectLink;
+    if (!w || link?.role !== "worker" || link.unreported || w.isArchived) return;
+    if (!w.messagesLoaded || !w.isQuiet) return;
+    const id = link.projectId;
+    const stillQuiet = () =>
+      !this.closed &&
+      this.deps.host.workspace(workspaceId) === w &&
+      w.projectLink === link &&
+      !w.isArchived &&
+      w.messagesLoaded &&
+      w.isQuiet;
+    if (w.pendingTurnFailures().length) {
+      const shouldDrain = await this.deps.commitLock.run(id, () => {
+        const project = this.deps.store.get(id);
+        if (
+          !stillQuiet() ||
+          project?.status !== "active" ||
+          project.archivedAt ||
+          !project.leadWorkspaceId
+        )
+          return false;
+        const messages = w.getMessages();
+        const superseded = new Set(
+          w
+            .lastDelivered()
+            .filter(({ since, stopped }) => since || stopped === "user")
+            .map(({ input }) => input.id),
+        );
+        let committed = false;
+        for (const { inputId, replyId } of w.pendingTurnFailures()) {
+          const got = w.findMessage(inputId);
+          const reply = w.findMessage(replyId);
+          const input = got && (got.from?.role === "panel" ? asked(messages, got) : got);
+          if (
+            !superseded.has(inputId) &&
+            input?.from?.role === "lead" &&
+            input.from.workspaceId === project.leadWorkspaceId &&
+            reply?.status === "error"
+          ) {
+            this.journal(id).append({
+              reportId: randomUUID(),
+              callId: `turn-failure:${w.id}:${replyId}`,
+              kind: "failure",
+              workerWsId: w.id,
+              workerName: w.name,
+              payload: { text: failedTurnNotice(input, reply) },
+              frozenPlan: null,
+              boardState: "not_applicable",
+              leadDelivery: { state: "pending" },
+              createdAt: reply.timestamp,
+            });
+            w.markAnswered(inputId);
+            committed = true;
+          }
+          w.clearTurnFailure(replyId);
+        }
+        this.deps.host.saveWorkspaceNow(w);
+        return committed && this.deps.leadOnline(project);
+      });
+      if (shouldDrain) await this.drainInbox(id);
+    }
+
+    const lead = this.leadOf(id);
+    if (
+      !stillQuiet() ||
+      this.deps.store.get(id)?.status !== "active" ||
+      this.deps.store.get(id)?.archivedAt ||
+      !lead ||
+      lead.isArchived
+    )
+      return;
+    const messages = w.getMessages();
+    const task = taskOf(messages);
+    for (const { input: got, replies, stopped, answered, since } of w.lastDelivered()) {
+      const input = asked(messages, got);
+      if (!fromLead(input, lead) || answered) continue;
+      if (since || stopped === "user" || (replies.at(-1)?.status === "error" && !stopped)) {
+        w.markAnswered(got.id);
+        this.deps.host.persistWorkspace(w);
+        continue;
+      }
+      if (input.id === task?.id && !stopped) {
+        if (this.awaitsUser(w)) {
+          const body = awaitingUserNotice(w.name, this.awaitsUserPrompt(w));
+          this.deps.deliver(
+            lead,
+            body,
+            { workspaceId: w.id, name: w.name, role: "panel" },
+            `${silentNoticeHeader(w.name, w.id)}\n\n${body}`,
+            `waiting:${w.id}:${got.id}`,
+          );
+        }
+        w.markAnswered(got.id);
+        this.deps.host.saveWorkspaceNow(w);
+        continue;
+      }
+      // Carried on once already: someone has to look at what keeps cutting it.
+      if (stopped === "restart" && got.from?.role !== "panel") {
+        this.carryOn(w, got);
+        continue;
+      }
+      const text = replies.map(replyText).filter(Boolean).pop();
+      const how =
+        stopped === "restart"
+          ? "a server restart cut it off again after it carried on"
+          : "its turn ended";
+      const body = silentTurnNotice(input, how, text);
+      this.deps.deliver(
+        lead,
+        body,
+        { workspaceId: w.id, name: w.name, role: "panel" },
+        `${silentNoticeHeader(w.name, w.id)}\n\n${body}`,
+      );
+      w.markAnswered(got.id);
+      this.deps.host.persistWorkspace(w);
+    }
+  }
+
+  // A turn on what the lead sent that a server restart cut off goes on
+  // without the lead, in a start slot of its own; what comes of it counts as
+  // the answer to that. Not if the user wrote to the worker meanwhile.
+  private carryOn(w: Workspace, cut: { id: string }): void {
+    if (this.carrying.has(w.id)) return;
+    const delay = this.deps.takeStartSlot();
+    if (delay === 0) return this.carryOnNow(w, cut);
+    this.carrying.add(w.id);
+    const t = this.deps.later(w.projectLink!.projectId, delay, () => {
+      this.carrying.delete(w.id);
+      this.carryOnNow(w, cut);
+    });
+    if (!t) this.carrying.delete(w.id);
+  }
+
+  private carryOnNow(w: Workspace, cut: { id: string }): void {
+    this.deps.assertDispatchAllowed();
+    if (this.deps.host.workspace(w.id) !== w || w.isArchived || !w.isQuiet) return;
+    const d = w.lastDelivered().find((x) => x.input.id === cut.id);
+    if (!d || d.since || d.answered) return;
+    w.markAnswered(cut.id);
+    const text = "A server restart cut your turn off. Carry on where you left off.";
+    this.deps.deliver(
+      w,
+      text,
+      { workspaceId: w.id, name: w.name, role: "panel" },
+      `[From the panel] ${text}`,
+    );
+  }
+
+  markAnswered(w: Workspace): void {
+    for (const id of leadInputIds(w)) w.markAnswered(id);
+    this.deps.host.persistWorkspace(w);
+  }
+
+  // What the lead said that has not run yet (a task still waiting for its
+  // start slot, follow-ups queued behind a turn or steered into it unread),
+  // and the panel's word to carry on.
+  dropQueuedFromLead(w: Workspace, evenSteered = true): void {
+    const queued = w.messages.filter((m) => m.status === "queued" && isLeadInput(m));
+    for (const m of queued) {
+      if (w.cancelQueued(m.id, evenSteered)) {
+        this.deps.host.broadcast({
+          type: "message_removed",
+          workspaceId: w.id,
+          messageId: m.id,
+          queued: w.hasQueuedInput,
+        });
+      }
+    }
+  }
+
+  mirrorReportDelivery(
+    workspace: Workspace,
+    reportId: string,
+    state: ReportLeadDelivery["state"],
+    meta?: Omit<ReportLeadDelivery, "state">,
+  ): void {
+    const id = workspace.projectLink?.projectId;
+    if (!id) return;
+    if (this.deps.recovery().receipt(workspace, reportId, state, meta?.errorMessage)) return;
+    const row =
+      state === "enqueued" ? workspace.findMessage(reportLeadMessageId(reportId)) : undefined;
+    this.journal(id).updateLeadDelivery(reportId, { ...meta, state }, row);
+  }
+
+  async workerReport(
+    workspaceId: string,
+    text: string,
+    final: boolean,
+    finish: FinishPatch = {},
+    callId: string = randomUUID(),
+  ): Promise<string> {
+    const w = this.deps.host.workspace(workspaceId);
+    const id = w?.projectLink?.role === "worker" ? w.projectLink.projectId : undefined;
+    if (!w || !id) throw new Error("This session has no project lead");
+    const receivedAt = Date.now();
+    const stamp = final && finish.context ? await this.deps.stamp(id, w.id) : undefined;
+    const { ack, online } = await this.deps.commitLock.run(id, () => {
+      const project = this.deps.requireActive(id);
+      this.checkReporting(w);
+      const journal = this.journal(id);
+      const online = this.deps.leadOnline(project);
+      const waiting = online && !this.leadOf(id)?.resolveAgent();
+      const saved = waiting
+        ? "Report saved and awaiting a Lead agent."
+        : "Report saved for the offline lead.";
+      const sent = final ? "Reported to the lead." : "Sent to the lead.";
+      const duplicate = journal.findByCallId(callId);
+      if (duplicate) {
+        const pending = duplicate.leadDelivery.state === "pending" && (!online || waiting);
+        return { ack: pending ? saved : sent, online };
+      }
+      let frozenPlan: FrozenReportPlan | null = null;
+      let unwritten = "";
+      if (final) {
+        let contextWrite: FrozenReportPlan["contextWrite"] = null;
+        if (finish.context && !w.projectLink?.isolated) {
+          let target: Objective | undefined;
+          try {
+            target = this.deps.board.contextTarget(id, w.id, finish.objectiveId);
+          } catch (error) {
+            unwritten = ` The context was not written: ${error instanceof Error ? error.message : String(error)}.`;
+          }
+          if (finish.context !== target?.context) {
+            checkLength("The context", finish.context, LIMITS.context);
+            if (target)
+              contextWrite = {
+                objectiveId: target.id,
+                expectedPrevUpdatedAt: target.updatedAt,
+                context: finish.context,
+                stamp: { at: receivedAt, commit: stamp?.commit },
+              };
+          }
+        }
+        frozenPlan = {
+          answeredInputIds: leadInputIds(w),
+          finishedInputIds: w.currentInputIds(),
+          contextWrite,
+          taskTransitions: this.deps.board
+            .readableObjectives(id)
+            .filter((o) => !o.archived)
+            .flatMap((o) =>
+              o.tasks
+                .filter((t) => t.session === w.id && t.state === "doing")
+                .map((t) => ({ objectiveId: o.id, taskId: t.id, expectedSession: w.id })),
+            ),
+        };
+      }
+      journal.append({
+        reportId: randomUUID(),
+        callId,
+        kind: final ? "final" : "progress",
+        workerWsId: w.id,
+        workerName: w.name,
+        payload: { text, ...finish },
+        frozenPlan,
+        boardState: final ? "pending" : "not_applicable",
+        leadDelivery: { state: "pending" },
+        createdAt: receivedAt,
+      });
+      if (final) {
+        w.markFinished(frozenPlan?.finishedInputIds ?? []);
+        this.deps.host.saveWorkspaceNow(w);
+      }
+      return { ack: `${online && !waiting ? sent : saved}${unwritten}`, online };
+    });
+    if (online)
+      await this.drainInbox(id).catch((error) =>
+        console.error(`[projects] ${id}: report saved; drain failed`, error),
+      );
+    return ack;
+  }
+
+  private applyFrozenReport(
+    id: string,
+    workerId: string,
+    plan: FrozenReportPlan,
+    receivedAt: number,
+  ): void {
+    const worker = this.deps.host.workspace(workerId);
+    if (worker) {
+      for (const inputId of plan.answeredInputIds) worker.markAnswered(inputId);
+      if (plan.finishedInputIds?.length) worker.markFinished(plan.finishedInputIds);
+      this.deps.host.saveWorkspaceNow(worker);
+    }
+    this.deps.board.applyFrozenReportPlan(id, plan, receivedAt);
+  }
+
+  // A reply to a progress report or an older final in a batch is not the Lead's wrap-up.
+  finalReportState(w: Workspace, ids: string[]): "none" | "busy" | "ready" {
+    const id = w.projectLink!.projectId;
+    const latest = this.journal(id)
+      .list()
+      .filter((row) => row.kind === "final")
+      .at(-1);
+    if (!latest || !ids.includes(latest.leadMessageId)) return "none";
+    return this.workers(id).every((worker) => worker.isArchived || worker.isQuiet)
+      ? "ready"
+      : "busy";
+  }
+
+  leadAgentsChanged(workspace: Workspace): void {
+    const link = workspace.projectLink;
+    if (link?.role !== "lead" || !this.deps.store.get(link.projectId)) return;
+    void this.drainInbox(link.projectId).catch((error) =>
+      console.error(`[projects] ${link.projectId}: report drain failed`, error),
+    );
+  }
+
+  async drainInbox(id: string, dispatch = true): Promise<void> {
+    if (this.deps.host.dispatchAllowed?.() === false) {
+      this.deferredInboxes.add(id);
+      return;
+    }
+    this.deferredInboxes.delete(id);
+    this.draining++;
+    try {
+      await this.drainInboxNow(id, dispatch);
+    } finally {
+      this.draining--;
+    }
+  }
+
+  private async drainInboxNow(id: string, dispatch: boolean): Promise<void> {
+    const recoveries: Promise<void>[] = [];
+    let lead: Workspace | undefined;
+    await this.deps.commitLock.run(id, () => {
+      const project = this.deps.store.require(id);
+      const online = this.deps.leadOnline(project);
+      const active = project.status === "active";
+      lead = this.leadOf(id);
+      const journal = this.journal(id);
+      const entries = journal.list();
+      if (!entries.length) return;
+      if (active && online) {
+        for (const report of entries) {
+          if (report.kind !== "final" || report.boardState !== "pending" || !report.frozenPlan)
+            continue;
+          this.applyFrozenReport(id, report.workerWsId, report.frozenPlan, report.createdAt);
+          journal.updateBoardState(report.reportId, "applied");
+        }
+      }
+      if (!lead || lead.leadOutage || !this.deps.host.loadWorkspace(lead)) return;
+      const target = lead;
+      // Flush any dirty Lead history before reconciling in-memory rows against inbox.json.
+      this.deps.host.saveWorkspaceNow(target);
+      const deliveries = journal.planDeliveries((messageId) => target.findMessage(messageId));
+      for (const { report, row: msg, action } of deliveries) {
+        if (typeof action === "object" && msg) {
+          target.resolveQueuedReport(msg, action.finish, report.leadDelivery.errorMessage);
+        } else if (action === "probe" && msg) {
+          // A probe holds the agent queue, not the project lock. Its result re-enters the lock.
+          recoveries.push(
+            target.recoverDispatchingReport(
+              msg,
+              (settle) => this.deps.commitLock.run(id, settle),
+              active && online,
+            ),
+          );
+        } else if (active && online && action === "enqueue") {
+          const agent = target.resolveAgent();
+          if (!agent || (target.isArchived && !this.deps.host.restoreWorkspace(target))) continue;
+          const failure = report.kind === "failure";
+          const body = failure
+            ? (report.payload.text ?? "")
+            : `${report.kind === "final" ? "Finished" : "Progress"}:\n\n${report.payload.text}`;
+          const header = failure
+            ? silentNoticeHeader(report.workerName, report.workerWsId)
+            : `[From session "${report.workerName}" (${report.workerWsId})]`;
+          target.ensureReportQueued(
+            report.leadMessageId,
+            agent.info.id,
+            buildReportEnvelope(report, `${header}\n\n${body}`),
+            {
+              workspaceId: report.workerWsId,
+              name: report.workerName,
+              role: failure ? "panel" : "worker",
+            },
+            body,
+          );
+          journal.updateLeadDelivery(report.reportId, { state: "enqueued" });
+        }
+      }
+    });
+    await Promise.all(recoveries);
+    const target = lead;
+    if (
+      dispatch &&
+      target &&
+      this.deps.store.get(id)?.status === "active" &&
+      this.deps.leadOnline(this.deps.store.require(id)) &&
+      !target.isArchived &&
+      !target.leadOutage &&
+      target.messagesLoaded
+    ) {
+      for (const agentId of target.agents.keys()) target.dequeueNext(agentId);
+    }
+  }
+}
+
+// A worker the lead started that stopped on the user: an agent's last turn, on
+// the task or on what the user wrote since, ended without calling finish_task
+// and was not superseded by a later successful finish_task in the workspace.
+// Not what it answered the lead later, nor a turn that failed or was cut off.
+export function awaitsUser(w: Workspace): boolean {
+  if (w.hasPendingDialogs) return true;
+  return waitingReply(w) !== undefined;
+}
+
+function waitingReply(w: Workspace): Message | undefined {
+  const link = w.projectLink;
+  if (link?.role !== "worker" || link.unreported) return undefined;
+  if (w.isArchived || !w.messagesLoaded || !w.isQuiet) return undefined;
+  const messages = w.getMessages();
+  const task = taskOf(messages);
+  if (!task) return undefined;
+  const lastHandoff = lastReportIndex(messages);
+  let best: Message | undefined;
+  let bestIdx = -1;
+  for (const { input, replies, stopped, finished } of w.lastTurns()) {
+    const from = asked(messages, input);
+    if (from.from && from.id !== task.id) continue;
+    const last = replies[replies.length - 1];
+    if (
+      stopped ||
+      finished ||
+      last?.status !== "done" ||
+      last.discussion ||
+      last.content.endsWith(INTERRUPTED)
+    )
+      continue;
+    const idx = messages.indexOf(last);
+    if (lastHandoff >= 0 && idx <= lastHandoff) continue;
+    if (replies.some(finishedTask) || reportedProgress(last)) continue;
+    if (idx >= bestIdx) {
+      best = last;
+      bestIdx = idx;
+    }
+  }
+  return best;
+}
+
+function lastReportIndex(messages: Message[]): number {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (finishedTask(messages[i]) || reportedProgress(messages[i])) return i;
+  }
+  return -1;
+}
+
+// A refused report_progress reported nothing.
+function reportedProgress(m: Message): boolean {
+  return (
+    m.kind === "agent" &&
+    !!m.events?.some(
+      (e) =>
+        e.kind === "tool_use" &&
+        e.toolName === "mcp__panel__report_progress" &&
+        e.toolResult !== undefined &&
+        !e.toolResultIsError,
+    )
+  );
+}
+
+function isLeadInput(m: Message): boolean {
+  return m.from?.role === "lead" || m.from?.role === "panel";
+}
+
+function leadInputIds(w: Workspace): string[] {
+  return w
+    .lastDelivered()
+    .filter(({ input }) => isLeadInput(input))
+    .map(({ input }) => input.id);
+}
+
+// A refused finish_task (a context too long, say) reported nothing.
+function finishedTask(m: Message): boolean {
+  return (
+    m.kind === "agent" &&
+    !!m.events?.some(
+      (e) =>
+        e.kind === "tool_use" && e.toolName === "mcp__panel__finish_task" && !e.toolResultIsError,
+    )
+  );
+}
+
+// The task a worker was started with: its first message, from the lead (a
+// session the user started has none).
+function taskOf(messages: Message[]): Message | undefined {
+  const first = messages.find((m) => m.kind !== "system");
+  return first?.from?.role === "lead" ? first : undefined;
+}
+
+// What a message to a worker answers to. The panel's word to carry on stands
+// for the message whose turn it carries on (the last one from another
+// session: what the user typed meanwhile was a command the panel answered,
+// or for another agent); the lead's word right after a failed turn (a retry)
+// stands for that turn's input. A new Lead message after Stop starts fresh.
+function asked(messages: Message[], input: Message): Message {
+  let m = input;
+  let i = messages.indexOf(input);
+  while (i > 0) {
+    let j = i - 1;
+    if (m.from?.role === "panel") {
+      while (j >= 0 && !(messages[j].kind === "user" && messages[j].from)) j--;
+    } else if (m.from?.role === "lead") {
+      while (j >= 0 && messages[j].kind !== "user") j--;
+      const last = messages
+        .slice(j + 1, i)
+        .filter((x) => x.kind === "agent")
+        .at(-1);
+      if (last?.status !== "error" || !messages[j]?.from) break;
+    } else {
+      break;
+    }
+    if (j < 0) break;
+    m = messages[j];
+    i = j;
+  }
+  return m;
+}
+
+// A message the project's current lead sent (not one from before the project
+// was deleted and the worker adopted again).
+function fromLead(m: { from?: MessageOrigin }, lead: Workspace | undefined): boolean {
+  return m.from?.role === "lead" && !!lead && m.from.workspaceId === lead.id;
+}
+
+function silentNoticeHeader(name: string, id: string): string {
+  return `[From the panel, about session "${name}" (${id}). Act on it if there is something to do; no reply to the session is needed.]`;
+}
+
+function replyText(reply: Message): string {
+  const text = reply.content;
+  return (text.endsWith(INTERRUPTED) ? text.slice(0, -INTERRUPTED.length) : text).trim();
+}
+
+function lastReplyContext(text?: string): string {
+  return text ? `Its last reply:\n\n${text.length > 1500 ? `…${text.slice(-1500)}` : text}` : "";
+}
+
+function silentTurnNotice(input: Message, how: string, text?: string): string {
+  return [
+    `No report on your message "${oneLine(input.content, 80)}" (${how}).`,
+    lastReplyContext(text),
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+function awaitingUserNotice(name: string, prompt?: string): string {
+  return prompt
+    ? `Session "${name}" is waiting for the user: ${prompt}`
+    : `Session "${name}" is waiting for the user.`;
+}
+
+const AWAITS_USER_PROMPT_MAX = 180;
+const QUESTION_ENDING = /[?？]["'”’)\]}】》）]*$/;
+
+function clipPrompt(s: string, max = AWAITS_USER_PROMPT_MAX): string {
+  const t = s.replace(/\s+/g, " ").trim();
+  return t.length > max ? `${t.slice(0, max - 1).trimEnd()}…` : t;
+}
+
+function summarizePendingDialog(dialog?: { title?: string; message?: string }): string | undefined {
+  const title = typeof dialog?.title === "string" ? dialog.title.replace(/\s+/g, " ").trim() : "";
+  const message =
+    typeof dialog?.message === "string" ? dialog.message.replace(/\s+/g, " ").trim() : "";
+  if (title && message) return clipPrompt(title === message ? title : `${title} — ${message}`);
+  const text = title || message;
+  return text ? clipPrompt(text) : undefined;
+}
+
+function cleanMarkdownLine(raw: string): string {
+  let line = raw.trim();
+  if (!line) return "";
+  if (/^([-*_]\s*){3,}$/.test(line)) return "";
+  if (/^\|?(\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?$/.test(line)) return "";
+  line = line
+    .replace(/^(?:>\s*)+/, "")
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/^(?:[-*+]|\d+[.)])\s+/, "")
+    .replace(/^\[[ xX]\]\s+/, "")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/~~([^~]+)~~/g, "$1")
+    .replace(/(^|\s)\*([^*\s][^*]*?)\*(?=\s|$|[.,!?;:，。！？；：])/g, "$1$2")
+    .replace(/\s+/g, " ")
+    .trim();
+  return line;
+}
+
+function extractQuestionSentence(line: string): string | undefined {
+  const parts = line
+    .split(/(?<=[.!?]["'”’)\]}】》）]*)\s+|(?<=[。！？]["'”’)\]}】》）]*)\s*/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  for (let i = parts.length - 1; i >= 0; i--) {
+    if (QUESTION_ENDING.test(parts[i])) return parts[i];
+  }
+  return QUESTION_ENDING.test(line) ? line : undefined;
+}
+
+function extractWaitingPrompt(content: string): string | undefined {
+  const text = (
+    content.endsWith(INTERRUPTED) ? content.slice(0, -INTERRUPTED.length) : content
+  ).trim();
+  if (!text) return undefined;
+  const meaningful: string[] = [];
+  let inFence = false;
+  for (const rawLine of text.split(/\r?\n/)) {
+    if (/^\s*(?:```|~~~)/.test(rawLine)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const cleaned = cleanMarkdownLine(rawLine);
+    if (cleaned) meaningful.push(cleaned);
+  }
+  if (!meaningful.length) return undefined;
+  for (let i = meaningful.length - 1; i >= 0; i--) {
+    const question = extractQuestionSentence(meaningful[i]);
+    if (question) return clipPrompt(question);
+  }
+  return clipPrompt(meaningful[meaningful.length - 1]);
+}
+
+function failedTurnNotice(input: Message, reply: Message): string {
+  const error = reply.events
+    ?.filter((e) => e.kind === "error")
+    .at(-1)
+    ?.content.trim();
+  const tool = reply.events?.filter((e) => e.kind === "tool_use" && e.toolName).at(-1);
+  const toolResult = tool?.toolResult?.trim();
+  const toolContext = tool?.toolName
+    ? `Last tool: ${oneLine(tool.toolName, 80)}${tool.toolResultIsError ? " (reported an error)" : ""}${toolResult ? ` — ${oneLine(toolResult, 500)}` : tool.toolResult === undefined ? " (outcome unknown)" : " (returned)"}`
+    : "";
+  return [
+    `Worker turn failed on your message "${oneLine(input.content, 80)}".`,
+    error ? `Error: ${oneLine(error, 500)}` : "",
+    lastReplyContext(replyText(reply)),
+    toolContext,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}

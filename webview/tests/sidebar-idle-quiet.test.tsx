@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { Sidebar } from "../src/sidebar/Sidebar";
 import { FOLDED_IDLE_STORAGE_KEY } from "../src/sidebar/WorkerFoldRows";
 import { StreamSilence } from "../src/sidebar/StreamSilence";
-import type { Workspace } from "../src/state/useServer";
+import type { Workspace } from "../src/domain/client";
 import { advanceTime } from "./helpers/appTestKit";
 import { agent, project, workspace } from "./helpers/fixtures";
 import { sidebarProps } from "./helpers/sidebar";

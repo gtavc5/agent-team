@@ -296,7 +296,7 @@ it("routes live attention only on eligible, non-retrying terminal transitions", 
     timestamp: 1,
   };
   lead.messages.push(input);
-  agent.input = { id: input.id, replies: ["reply"] };
+  agent.turns.input = { id: input.id, replies: ["reply"] };
   const reply = { ...input, kind: "agent" as const, id: "reply", content: "**All done**." };
   let live = false,
     atRest = false;
@@ -318,7 +318,7 @@ it("routes live attention only on eligible, non-retrying terminal transitions", 
     from: { role: "worker" as const, workspaceId: "worker", name: "Worker" },
   };
   lead.messages.push(workerInput);
-  agent.input = { id: "final", replies: [] };
+  agent.turns.input = { id: "final", replies: [] };
   terminal();
   expect(emit).toHaveBeenCalledTimes(1);
   atRest = true;
@@ -326,9 +326,9 @@ it("routes live attention only on eligible, non-retrying terminal transitions", 
   cues.flush(lead);
   expect(emit).toHaveBeenCalledTimes(2);
   const fail = () => cues.terminal(lead, agent.info.id, { ...reply, status: "error" }, false);
-  agent.retryPending = true;
+  lead.pauseAgent(agent.info.id, Date.now() + 60_000, true);
   fail();
-  agent.retryPending = false;
+  lead.clearRetry(agent.info.id);
   lead.leadOutage = {
     id: "o",
     agentId: agent.info.id,

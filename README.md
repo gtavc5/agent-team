@@ -6,9 +6,11 @@ lead starts **workers** in the repository or a git worktree, and every one of
 them is a conversation you can open and join — from a browser, or from a phone
 where the panel installs as a home-screen app.
 
-The panel runs Pi and Codex (through `codex app-server`). Claude, Cursor and
-agy sessions from older versions remain readable as history but cannot be sent
-new work. The panel provides the orchestration and UI, not a model of its own.
+The panel runs Pi (including optional Antigravity ACP through
+`pi-antigravity-acp-provider`) and Codex (through `codex app-server`). Sessions
+from older direct Claude, Cursor, and pre-Pi `agy` backends remain readable as
+history but cannot be sent new work. The panel provides the orchestration and
+UI, not a model of its own.
 
 ## Quick Deploy & Quick Update
 
@@ -137,7 +139,7 @@ Use TLS and keep authentication enabled when exposing the panel beyond localhost
 
 ### Session attention
 
-The sidebar keeps session positions fixed as turns run. Each session shows its highest-priority cue: Your turn, Failed, or Unread result. Only an answer, failure, or new request for the user's input adds unread attention. The project row summarizes its lead and workers even when folded. A silent active turn shows the time since its last stream event, not a guessed cause. Read, idle workers can be folded without moving sessions that need attention.
+The sidebar keeps session positions fixed as turns run. Background sessions show failures or missed schedules first, then requests for input, then a numeric unread badge. Only an answer, failure, or new request for the user's input adds unread attention. The project row summarizes its lead and workers even when folded. A silent active turn shows the time since its last stream event, not a guessed cause. Read, idle workers can be folded without moving sessions that need attention.
 
 Switching sessions keeps the reader at the same message, or follows the latest reply if they were already at the bottom. Jump to latest resumes following.
 

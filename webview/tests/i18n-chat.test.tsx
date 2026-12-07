@@ -2,7 +2,7 @@ import { PanelActionItem } from "../src/chat/TimelineBanners";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { FileOpenContext } from "../src/chat/fileRef";
+import { FileOpenContext } from "../src/ui/fileRef";
 import { HistoryHint } from "../src/chat/HistoryHint";
 import { IssueRefContext, MdBlock } from "../src/chat/markdown";
 import {
@@ -18,10 +18,10 @@ import {
 } from "../src/chat/messages";
 import { SubagentTraceContext } from "../src/chat/subagentTrace";
 import { StopControl } from "../src/composer/StopControl";
-import { formatDuration, formatRelative, formatRunTime, formatUptime } from "../src/format";
-import { resetLocaleForTests, setLocaleOverride, setServerLanguage } from "../src/i18n";
-import { chatCatalog, t } from "../src/i18n/chat";
-import type { Message, StreamEvent } from "../src/state/useServer";
+import { formatDuration, formatRelative, formatRunTime, formatUptime } from "../src/ui/format";
+import { resetLocaleForTests, setLocaleOverride, setServerLanguage } from "../src/ui/i18n";
+import { chatCatalog, t } from "../src/ui/i18n/chat";
+import type { Message, StreamEvent } from "../src/domain/client";
 import { agent, project, workspace } from "./helpers/fixtures";
 import { setupProjectApp, bootProjectApp } from "./helpers/projectApp";
 import { initFrame } from "./fakeSocket";
@@ -199,6 +199,7 @@ describe("messages.tsx localization", () => {
     expect(originLabel({ role: "panel", workspaceId: "w1", name: "board" })).toBe("面板：board");
     expect(originLabel({ role: "peer", workspaceId: "w1", name: "core" })).toBe("core（主代理）");
     expect(chipLabelFor("ScheduleWakeup")).toBe("⏰ 定时唤醒");
+    expect(chipLabelFor("mcp__panel__schedule_message")).toBe("⏰ 定时发送");
     expect(chipLabelFor("Bash")).toBe("Bash");
     expect(chipLabelFor("mcp__github__get_issue")).toBe("github/get_issue");
   });
@@ -378,8 +379,13 @@ describe("messages.tsx localization", () => {
           onJumpToMessage={vi.fn()}
         />
         <MessageItem msg={unknownMsg} agents={[ALICE]} />
+        <MessageItem
+          msg={{ ...userQueued, id: "scheduled-msg", status: "done", triggerId: "test-trigger" }}
+          agents={[ALICE]}
+        />
       </>,
     );
+    expect(msgBox.querySelector(".message-scheduled")?.textContent).toContain("已计划");
     expect(msgBox.textContent).toContain("推理 high");
     expect(msgBox.textContent).toContain("⚡ 快速");
     expect(msgBox.textContent).toContain("上下文 84k / 200k（42%）");
@@ -392,7 +398,7 @@ describe("messages.tsx localization", () => {
       "跳转到来自 Alice 的引用消息：Done",
     );
     expect(msgBox.querySelector(".delivery-outcome-unknown")!.textContent).toContain(
-      "消息投递结果未知。",
+      "代理可能仍在处理这条消息。请先查看是否有回复，再决定是否重发。",
     );
   });
 
@@ -457,7 +463,9 @@ describe("App shell localization", () => {
       "还有 1 个会话等待你的回复",
     );
     expect(screen.getByRole("button", { name: "打开会话" })).toBeTruthy();
-    expect(container.querySelector(".sealed-badge")!.textContent).toBe("已封存（只读）");
+    expect(container.querySelector(".panel-header .sealed-badge")!.textContent).toBe(
+      "已封存（只读）",
+    );
     expect(container.querySelector(".sealed-banner")!.textContent).toBe(
       "此项目已封存。历史记录、目标、问题和笔记均为只读。 原因：done",
     );
@@ -480,7 +488,9 @@ describe("App shell localization", () => {
       "1 other session waiting for your response",
     );
     expect(screen.getByRole("button", { name: "Open session" })).toBeTruthy();
-    expect(container.querySelector(".sealed-badge")!.textContent).toBe("Sealed (read-only)");
+    expect(container.querySelector(".panel-header .sealed-badge")!.textContent).toBe(
+      "Sealed (read-only)",
+    );
     expect(container.querySelector(".archived-banner")!.textContent).toContain(
       "Archived 3d ago, idle for over 7 days. Sending a message restores it.",
     );

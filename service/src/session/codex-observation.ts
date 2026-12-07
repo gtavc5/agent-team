@@ -1,4 +1,4 @@
-import { lifecycleWriter } from "../usage/lifecycle";
+import { lifecycleWriter } from "./lifecycle";
 import type { CodexTurn, ThreadItem, ThreadTokenUsage } from "./codex-rpc";
 import type { InputTrigger, SessionConfig } from "./types";
 import { isTokenCount, type UsageRecorder } from "./usage-observation";
@@ -184,6 +184,8 @@ export class CodexObservation {
       case "dynamicToolCall":
       case "webSearch":
       case "imageView":
+      case "imageGeneration":
+      case "sleep":
       case "collabAgentToolCall":
         // A command may complete after the next turn starts. Keep its native turn ID.
         mark("tool", started ? "toolStart" : "toolResult", { toolCallId: stepId });
@@ -349,6 +351,10 @@ function codexJourneyItemName(item: ThreadItem): string | undefined {
       return "WebSearch";
     case "imageView":
       return "ViewImage";
+    case "imageGeneration":
+      return "ImageGeneration";
+    case "sleep":
+      return "Sleep";
     case "collabAgentToolCall":
       return item.tool;
   }

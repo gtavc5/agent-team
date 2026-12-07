@@ -16,7 +16,7 @@ import {
   sessionCookie,
 } from "./helpers/http-test-scenarios";
 import { loopbackRequest, type RequestOptions } from "./helpers/loopback-request";
-import type { Message, WorkspaceState } from "../../src/workspace/workspace";
+import type { Message, WorkspaceState } from "../../src/workspace/types";
 import { closeHistory, saveIndex, saveWorkspace } from "../../src/workspace/state";
 
 const ROOT = path.resolve(__dirname, "../../..");

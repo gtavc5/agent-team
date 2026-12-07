@@ -8,18 +8,18 @@ import { ACP, ACP_PREPARE_STEP, inspectAcpRuntime, login } from "./auth";
 import type { CcpaObservation, CcpaOperation, ProxyFailure } from "../../acp-proxy/limit-evidence";
 import type { CcpaProxy } from "../../acp-proxy/proxy";
 import { futureReset, notRecoverable } from "../../quota/reset";
-import { hasAuthOrQuotaFailure, isTransientTransportFailure } from "../../project/network-failure";
+import { hasAuthOrQuotaFailure, isTransientTransportFailure } from "../network-failure";
 import type { UsageRecorder } from "../usage-observation";
 
 const instructions = [
+  "When pi_panel_tool is available on pi-bridge, use its describe and call actions to access the panel tools listed there.",
   "You MUST NOT call `ask_question`. The panel cannot answer ACP elicitation requests, so calling it can stall or drop the interaction. Use pi_ask_questions on the pi-bridge MCP server for blocking decisions and authorization. If unavailable, ask clearly in plain text and end your turn. Wait for an explicit answer before dependent actions.",
-  "You MUST NOT use `schedule` (one-shot timers or `IsDaemon=false` cron polling), or wait or poll in the background to keep the current ACP turn open for external results such as CI, builds, deployments, or long commands. While an ACP turn stays open, the panel locks the session's message queue, blocking user follow-ups and worker reports, and does not surface native timer state. Report the current status and end your turn to return control. If you are the project lead and ongoing waiting or follow-up is authorized, hand it off to a worker via `start_session` or `message_session` and end your turn; the panel delivers the worker's result asynchronously.",
+  "You MUST NOT use `schedule` (one-shot timers or `IsDaemon=false` cron polling), or wait or poll in the background to keep the current ACP turn open for external results such as CI, builds, deployments, or long commands. While an ACP turn stays open, the panel locks the session's message queue, blocking user follow-ups and worker reports, and does not surface native timer state. Report the current status and end your turn to return control. If you are the project lead and ongoing waiting or follow-up is authorized, hand it off to a worker via `start_session` or `manage_session` with action message and end your turn; the panel delivers the worker's result asynchronously.",
 ].join("\n\n");
 
 export const providerInstructions = (id?: string) => (id === ACP ? instructions : undefined);
-// ACP manages its own multi-step agent loop behind a single Pi request, so Pi-level boundary
-// steering cannot safely interleave user messages mid-turn.
-export const allowsBoundarySteer = (id?: string) => id !== ACP;
+export const allowsBoundarySteer = (id: string, acpBoundarySteer: boolean) =>
+  id !== ACP || acpBoundarySteer;
 
 function atReceipt(failure: ProxyFailure) {
   return failure.status === 503

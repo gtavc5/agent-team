@@ -42,6 +42,7 @@ export interface AcpProxyConfig {
 }
 
 export interface AcpConfig {
+  binding_idle_seconds?: number;
   binary?: string;
   permissions?: "default" | "auto_edit" | "yolo";
   runtime_updates?: "automatic" | "notify" | "manual";
@@ -120,7 +121,10 @@ export function readAcp(input: unknown): AcpConfig | undefined {
   if (input === undefined) return undefined;
   const raw = table(input, "pi.acp");
   if (
-    Object.keys(raw).some((k) => !["permissions", "runtime_updates", "binary", "proxy"].includes(k))
+    Object.keys(raw).some(
+      (k) =>
+        !["permissions", "runtime_updates", "binary", "proxy", "binding_idle_seconds"].includes(k),
+    )
   )
     throw new RuntimeConfigError("Unsupported key in [pi.acp]");
   const { binary } = raw;
@@ -140,8 +144,23 @@ export function readAcp(input: unknown): AcpConfig | undefined {
   );
   if (binary !== undefined && !absoluteExecutable(binary))
     throw new RuntimeConfigError("pi.acp.binary must be an absolute executable path");
+  const { binding_idle_seconds } = raw;
+  if (
+    binding_idle_seconds !== undefined &&
+    (typeof binding_idle_seconds !== "number" ||
+      !Number.isInteger(binding_idle_seconds) ||
+      binding_idle_seconds < 1 ||
+      binding_idle_seconds > 86400)
+  )
+    throw new RuntimeConfigError("pi.acp.binding_idle_seconds must be an integer from 1 to 86400");
   const proxy = readAcpProxy(raw.proxy);
-  return { binary, permissions, runtime_updates, ...(proxy && { proxy }) };
+  return {
+    ...(binding_idle_seconds !== undefined && { binding_idle_seconds }),
+    binary,
+    permissions,
+    runtime_updates,
+    ...(proxy && { proxy }),
+  };
 }
 
 export function applyRuntimeEnvironment(proxy?: ProxyConfig, binary?: string) {

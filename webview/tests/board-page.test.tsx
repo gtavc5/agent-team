@@ -3,7 +3,7 @@ import { fireEvent, within } from "@testing-library/react";
 import type { SessionInfo } from "../src/project/BoardPage";
 import { layout } from "../src/project/board";
 import data from "./fixtures/board-objectives.json";
-import type { Objective } from "../src/state/useServer";
+import type { Objective } from "../src/domain/client";
 import { boardProject, renderBoard } from "./helpers/board";
 import { objective as o, project as makeProject } from "./helpers/fixtures";
 

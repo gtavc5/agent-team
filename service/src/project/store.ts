@@ -1,7 +1,14 @@
 import * as fs from "fs";
 import * as path from "path";
-import { yaatLayout, type YaatLayout, ensurePrivateDir } from "../storage/layout";
+import {
+  yaatLayout,
+  type YaatLayout,
+  ensurePrivateDir,
+  privateDirectoryExists,
+  PROJECT_INSTRUCTIONS_FILE,
+} from "../storage/layout";
 import { writeAtomicJson } from "../storage/atomic-write";
+import { readBounded } from "../storage/regular";
 
 // A project: one repository (with any worktrees, on any disk) that a lead
 // agent looks after. Its external memory lives here, in the server's data
@@ -9,9 +16,12 @@ import { writeAtomicJson } from "../storage/atomic-write";
 // and free-form notes the lead (or its subagents) keep as markdown files.
 //
 //   projects/<id>/project.json
+//   projects/<id>/AGENTS.md (optional private project instructions)
 //   projects/<id>/objectives/<area>/<name>.toml
 //   projects/<id>/issues/<module>.toml
 //   projects/<id>/notes/*.md
+
+const instructionByteLimit = 4096;
 
 export interface Project {
   schemaVersion: 2;
@@ -34,36 +44,6 @@ export interface Project {
 export interface ProjectLead {
   hostId: string;
   workspaceId: string;
-}
-
-// Shared listing machinery; each store supplies its own malformed-file entries and parser.
-export function listCachedProjectFiles<T extends { id: string }>(
-  cache: Map<string, { key: string; value: T }>,
-  files: Array<{ file: string; before?: T; invalid?: T; read: () => T }>,
-): T[] {
-  const out: T[] = [];
-  const present = new Set<string>();
-  for (const { file, before, invalid, read } of files) {
-    if (before !== undefined) {
-      out.push(before);
-      continue;
-    }
-    let key: string;
-    try {
-      const stat = fs.statSync(file);
-      if (!stat.isFile()) continue;
-      key = `${stat.ino}:${stat.size}:${stat.mtimeMs}`;
-    } catch {
-      continue;
-    }
-    present.add(file);
-    const cached = cache.get(file);
-    const value = invalid ?? (cached?.key === key ? cached.value : read());
-    if (invalid === undefined && cached?.key !== key) cache.set(file, { key, value });
-    out.push(value);
-  }
-  for (const file of cache.keys()) if (!present.has(file)) cache.delete(file);
-  return out.sort((a, b) => a.id.localeCompare(b.id));
 }
 
 export class ProjectStore {
@@ -113,6 +93,12 @@ export class ProjectStore {
     return this.projects.get(id);
   }
 
+  require(id: string): Project {
+    const project = this.get(id);
+    if (!project) throw new Error(`No project ${id}`);
+    return project;
+  }
+
   notesDir(id: string): string {
     return path.join(this.projectDir(id), "notes");
   }
@@ -127,6 +113,33 @@ export class ProjectStore {
 
   projectDir(id: string): string {
     return this.layout.projectDir(id);
+  }
+
+  localInstructions(id: string): { file: string; text: string } | undefined {
+    const dir = this.projectDir(id);
+    const file = path.join(dir, PROJECT_INSTRUCTIONS_FILE);
+    const skip = (reason: string) => {
+      const text = `Skipped ${file}: ${reason}`;
+      console.warn(`[projects] ${text}`);
+      return { file, text };
+    };
+    const oversized = `it exceeds the ${instructionByteLimit}-byte limit. Shorten the file and reopen the session.`;
+    try {
+      if (!privateDirectoryExists(dir, this.layout.root)) return;
+      const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (!stat) return;
+      if (!stat.isFile()) return skip("expected a readable, regular UTF-8 file.");
+      const { bytes } = readBounded(file, instructionByteLimit, oversized);
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      if (text.trim()) return { file, text };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      return skip(
+        error instanceof Error && error.message === oversized
+          ? oversized
+          : "expected a readable, regular UTF-8 file.",
+      );
+    }
   }
 
   create(name: string, root: string | null): Project {

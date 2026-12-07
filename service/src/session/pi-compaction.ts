@@ -19,7 +19,11 @@ export function completedCompaction(
   const success = !!frame.result && !frame.aborted && !frame.errorMessage;
   const estimate = typeof after === "number" ? ` → ~${after}` : "";
   const count = typeof before === "number" ? `: ${before}${estimate} tokens` : "";
-  const status = frame.aborted ? "Compaction aborted" : "Context compacted";
+  const status = frame.aborted
+    ? "Compaction aborted"
+    : success
+      ? "Context compacted"
+      : "Compaction ended";
   const content = string(frame.errorMessage) ?? `${status} (${String(frame.reason)})${count}`;
   const event: StreamEvent = { kind: "compact", content };
   if (success) event.context = estimatedContext(after, window);

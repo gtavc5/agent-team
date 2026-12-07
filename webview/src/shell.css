@@ -1,0 +1,422 @@
+.app {
+  position: relative;
+  display: flex;
+  height: 100%;
+}
+.report-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+  &::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text-muted);
+    transition: background-color var(--motion-quick) var(--ease-out);
+  }
+  &.on::before {
+    background: var(--success);
+  }
+}
+.ws-report-btn {
+  margin-right: 6px;
+}
+.main-panel {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--bg-primary);
+}
+.panel-header {
+  display: flex;
+  flex-direction: column;
+  padding: calc(10px + env(safe-area-inset-top, 0px)) 20px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-secondary);
+}
+.panel-header-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+}
+.panel-title {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: var(--fs-name);
+  font-weight: 600;
+  & .task-role-tag {
+    font-size: var(--fs-meta);
+    font-weight: 500;
+  }
+}
+.agents-chip {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 50%;
+  padding: 2px 10px 2px 3px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  background: var(--bg-primary);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  &:is(:hover, [aria-pressed="true"]) {
+    color: var(--text-primary);
+    border-color: var(--border-strong);
+  }
+}
+.agents-chip-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agents-chip-status {
+  color: var(--text-muted);
+  margin-inline-start: 3px;
+}
+.agents-chip-avatars {
+  display: flex;
+  flex-shrink: 0;
+  & > * + * {
+    margin-left: -6px;
+  }
+}
+.agent-status-dot,
+.pr-checks {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.agent-status-dot {
+  &.agent-status-online {
+    background: var(--success);
+  }
+  &.agent-status-offline {
+    background: var(--error);
+  }
+  &.agent-status-busy {
+    background: var(--accent);
+    animation: var(--motion-animation, pulse) 1.5s infinite;
+  }
+  &.agent-status-waiting {
+    animation: var(--motion-animation, pulse) 1.5s infinite;
+  }
+  &:is(.agent-status-waiting, .agent-status-sleeping) {
+    background: var(--purple);
+  }
+}
+.workspace-info-bar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  padding-top: 6px;
+  margin-top: 6px;
+  border-top: 1px solid var(--border);
+  min-width: 0;
+  & .sealed-badge {
+    font-size: 10px;
+  }
+}
+.ws-info-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 50%;
+  overflow: hidden;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: var(--fs-meta);
+  color: var(--text-muted);
+  & .icon {
+    width: 12px;
+    height: 12px;
+  }
+}
+.ws-info-branch {
+  flex-shrink: 0;
+  color: var(--success);
+  gap: 6px;
+}
+
+/* Cut at the front so the folder's own name remains visible. */
+.ws-info-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  direction: rtl;
+  text-align: left;
+}
+.ws-branch-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.git-badge,
+.pr-state {
+  flex-shrink: 0;
+  font-size: 10px;
+  line-height: 14px;
+  padding: 0 5px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-tertiary);
+  color: var(--text-muted);
+}
+.git-dirty {
+  color: var(--warning);
+}
+.git-ahead {
+  color: var(--accent-text);
+}
+.git-behind {
+  color: var(--error);
+}
+.ws-info-spacer {
+  flex: 1;
+}
+.pr-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  text-decoration: none;
+  color: var(--text-secondary);
+  font-size: var(--fs-meta);
+  max-width: 40%;
+  overflow: hidden;
+  flex-shrink: 1;
+  min-width: 0;
+  transition:
+    border-color var(--motion-fade) var(--ease-out),
+    color var(--motion-fade) var(--ease-out);
+  &:hover {
+    border-color: var(--accent);
+    color: var(--text-primary);
+  }
+}
+.pr-open .pr-state {
+  color: var(--success);
+}
+.pr-draft .pr-state {
+  color: var(--text-secondary);
+}
+.pr-merged .pr-state {
+  color: var(--purple);
+}
+.pr-closed .pr-state {
+  color: var(--error);
+}
+.pr-checks-success {
+  background: var(--success);
+}
+.pr-checks-failure {
+  background: var(--error);
+}
+.pr-checks-pending {
+  background: var(--warning);
+  animation: var(--motion-animation, pulse) 1.5s infinite;
+}
+.pr-number {
+  font-weight: 600;
+  white-space: nowrap;
+}
+.pr-title {
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.archived-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 8px;
+  padding: 6px 10px;
+  border-radius: var(--radius);
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: var(--fs-text);
+  & .btn-inline {
+    flex-shrink: 0;
+    color: var(--accent-text);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    padding: 2px 10px;
+    font-weight: 500;
+    &:hover:not(:disabled) {
+      color: var(--accent-text);
+      background: color-mix(in srgb, var(--accent) 8%, var(--bg-elevated));
+      border-color: var(--accent);
+    }
+    &:focus-visible {
+      outline-offset: 1px;
+      border-color: var(--focus-ring);
+    }
+  }
+}
+.empty-header {
+  display: none;
+  align-items: center;
+  gap: 8px;
+  padding: calc(10px + env(safe-area-inset-top, 0px)) 16px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-secondary);
+  font-weight: 600;
+  font-size: 14px;
+}
+.empty-state {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  font-size: 14px;
+  text-align: center;
+  padding: 32px;
+  line-height: 1.6;
+}
+.mobile-menu-btn {
+  display: none;
+  position: relative;
+  color: var(--text-primary);
+  font-size: 20px;
+  padding-right: 8px;
+  flex-shrink: 0;
+  & > .icon {
+    width: 18px;
+    height: 18px;
+    vertical-align: middle;
+  }
+  & > .attention-badge {
+    position: absolute;
+    top: 1px;
+    right: -1px;
+    box-shadow: 0 0 0 2px var(--bg-secondary);
+  }
+}
+
+@media (width > 768px) and (height > 500px) {
+  .sidebar-collapsed {
+    & .sidebar {
+      display: none;
+    }
+    & .empty-header {
+      display: flex;
+    }
+    & .mobile-menu-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      min-height: 32px;
+      padding-inline: 2px;
+      & > .attention-badge {
+        position: static;
+      }
+    }
+  }
+}
+.sealed-banner {
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-secondary);
+  color: var(--text-muted);
+  font-size: var(--fs-text);
+  line-height: 1.45;
+}
+
+@media (max-width: 768px), (max-height: 500px) {
+  .pr-open .pr-number {
+    color: var(--success);
+  }
+  .pr-merged .pr-number {
+    color: var(--purple);
+  }
+  .pr-closed .pr-number {
+    color: var(--error);
+  }
+  .app {
+    overflow: hidden;
+  }
+  .main-panel {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+  }
+  .panel-header {
+    flex-shrink: 0;
+    padding: calc(6px + env(safe-area-inset-top, 0px)) 12px 6px;
+  }
+  .panel-header-top {
+    gap: 8px;
+  }
+  .panel-title {
+    min-width: min(100%, 10ch);
+    font-size: var(--fs-text);
+  }
+  .agents-chip {
+    flex-shrink: 1;
+    max-width: none;
+  }
+  .workspace-info-bar {
+    gap: 4px;
+    margin-top: 4px;
+    padding-top: 4px;
+    & .sealed-badge,
+    & .ws-info-item:first-child,
+    & .ws-info-spacer,
+    & .ws-archive-btn,
+    & .ws-report-btn {
+      display: none;
+    }
+  }
+  .ws-info-branch {
+    flex-shrink: 1;
+    max-width: none;
+    gap: 3px;
+    & .git-badge {
+      padding-inline: 3px;
+    }
+  }
+  .pr-card {
+    flex-shrink: 0;
+    max-width: none;
+    padding: 1px 6px;
+    & :is(.pr-title, .pr-state) {
+      display: none;
+    }
+  }
+  .archived-banner {
+    font-size: var(--fs-meta);
+  }
+  .empty-header {
+    display: flex;
+    flex-shrink: 0;
+  }
+  .mobile-menu-btn {
+    display: inline-block;
+    width: 40px;
+    height: 40px;
+    padding: 0;
+    text-align: left;
+  }
+}

@@ -1,8 +1,8 @@
 import { useEffect, useId, useState } from "react";
 import type { QuotaState } from "../../../shared/quota";
-import { formatRelative } from "../format";
-import { Icon } from "../panels/Icon";
-import { useWorkspaceT } from "../i18n/workspace";
+import { formatRelative } from "../ui/format";
+import { Icon } from "../ui/Icon";
+import { useWorkspaceT } from "../ui/i18n/workspace";
 import { SidebarDisclosure } from "./SidebarDisclosure";
 import {
   detailWindowLabel,
@@ -85,6 +85,8 @@ export function QuotaPanel({
             const isStale = isQuotaStale(row, displayTime);
             const summaryWindows = selectSummaryWindows(row.windows);
             const localizedReason = row.reason ? quotaReasonLabel(row.reason) : undefined;
+            const [first, second] = summaryWindows;
+            const highest = second && second.usedPct > first.usedPct ? second : first;
             const statusText = needsSetup
               ? tr("quotaWaitingExplicitAcpSetup")
               : waitingHint
@@ -110,7 +112,7 @@ export function QuotaPanel({
                   <span className="quota-caret" aria-hidden="true">
                     ▸
                   </span>{" "}
-                  <span className="quota-name">{rowLabel}</span>{" "}
+                  <span className="clip quota-name">{rowLabel}</span>{" "}
                   <span className="quota-summary">
                     {waitingHint && <span className="quota-detail-meta">{waitingHint}</span>}
                     {isError && (
@@ -129,7 +131,10 @@ export function QuotaPanel({
                     {summaryWindows.map((w) => {
                       const pct = Math.round(w.usedPct);
                       return (
-                        <span className="quota-metric" key={w.label}>
+                        <span
+                          className={w === highest ? "quota-metric quota-highest" : "quota-metric"}
+                          key={w.label}
+                        >
                           <span className="quota-win-label">{shortWindowLabel(w.label)}</span>{" "}
                           <span
                             className={`quota-pct quota-pct-${quotaConstraintTone(w.usedPct, !isUnavailable)}`}

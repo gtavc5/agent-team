@@ -1,7 +1,7 @@
 import * as crypto from "crypto";
 import type * as http from "http";
 import type { AuthConfig } from "../config/config";
-import { isChineseLanguage } from "../i18n";
+import { isChineseLanguage } from "../config/i18n";
 
 // Cookie sessions for the one configured user. The config is read on every
 // call: config.toml hot-reloads.

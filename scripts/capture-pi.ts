@@ -80,17 +80,51 @@ const enums: Record<string, string[]> = {
 // account IDs, or objects deliberately named `usage` or `tokens`.
 const publicNumber =
   /^(?:(?:(?:message|messages\[\])\.)?(?:timestamp|durationMs)|assistantMessageEvent\.contentIndex|(?:(?:message|messages\[\])\.)?usage\.(?:input|output|cacheRead|cacheWrite|reasoning|totalTokens|cost\.(?:input|output|cacheRead|cacheWrite|total))|data\.(?:tokens\.(?:input|output|cacheRead|cacheWrite|total)|contextUsage\.(?:tokens|contextWindow|percent)|userMessages|assistantMessages|toolCalls|toolResults|totalMessages|cost)|details\.runs\[\]\.durationMs)$/;
-export function sanitizer(slots = new Map<string, string>()) {
+// These extra fields belong to the credential-free subagent scenario. Keep the
+// same default redaction for account-backed captures and unknown protocol fields.
+const scenarioKeys = new Set(
+  `activity asyncSnapshot byteLimitExceeded caps children completion endedAt expandedText
+  generatedAt inventoryComplete kind lastActivityAt maxChildrenPerNode maxDepth maxRuns
+  maxSerializedBytes maxStringLength omitted parentToolCallId state toolCount updatedAt workflowState`.split(
+    /\s+/,
+  ),
+);
+const scenarioNumbers = [
+  /^result\.asyncSnapshot\.(?:version|generatedAt|caps\.(?:maxRuns|maxChildrenPerNode|maxDepth|maxStringLength|maxSerializedBytes)|omitted\.(?:runs|children))$/,
+  /^completion\.results\[\]\.index$/,
+  /^result\.details\.results\[\]\.(?:exitCode|index)$/,
+  /^(?:result|partialResult)\.details\.workflowChildren\.(?:version|children\[\]\.activity\.(?:durationMs|lastActivityAt|tokens|toolCount))$/,
+];
+
+export const PI_ISOLATED_FLAGS = [
+  "--mode",
+  "rpc",
+  "--no-extensions",
+  "--no-mcp",
+  "--no-skills",
+  "--no-context-files",
+];
+
+const idKeys = new Set(
+  "id parentId parentToolCallId toolCallId responseId runId asyncId childId workflowKey workflowRunId".split(
+    " ",
+  ),
+);
+const textKeys = new Set(["delta", "content", "text", "thinking"]);
+const readNumericKeys = new Set(["offset", "limit"]);
+
+export function sanitizer(slots = new Map<string, string>(), { subagentScenario = false } = {}) {
+  const known = (key: string) => keys.has(key) || (subagentScenario && scenarioKeys.has(key));
   const ids = new Map<string, string>();
   function clean(v: unknown, key = "", at = "", readArgs = false): unknown {
     if (Array.isArray(v)) return v.map((x) => clean(x, "", `${at}[]`));
-    if (v && typeof v === "object")
+    if (v && typeof v === "object") {
       return Object.fromEntries(
         Object.entries(v).map(([k, x], i) => [
-          keys.has(k) ? k : `field${i}`,
+          known(k) ? k : `field${i}`,
           clean(
             x,
-            keys.has(k) ? k : "",
+            known(k) ? k : "",
             at ? `${at}.${k}` : k,
             (k === "arguments" &&
               /^(?:(?:(?:message|messages\[\])\.)?content\[\]|assistantMessageEvent\.toolCall)$/.test(
@@ -101,18 +135,22 @@ export function sanitizer(slots = new Map<string, string>()) {
               "type" in v &&
               v.type === "toolCall") ||
               (k === "args" && at === "" && "toolName" in v && v.toolName === "read") ||
-              (readArgs && ["offset", "limit"].includes(k) && typeof x === "number"),
+              (readArgs && readNumericKeys.has(k) && typeof x === "number"),
           ),
         ]),
       );
+    }
     if (typeof v === "number")
       return (v === 4 &&
         /^(?:args|(?:message|messages\[\])\.content\[\]\.arguments|assistantMessageEvent\.toolCall\.arguments)\.timeout$/.test(
           at,
         )) ||
         publicNumber.test(at) ||
+        (subagentScenario &&
+          scenarioNumbers.some((pattern) => pattern.test(at)) &&
+          Number.isSafeInteger(v)) ||
         (readArgs &&
-          ["offset", "limit"].includes(key) &&
+          readNumericKeys.has(key) &&
           Number.isSafeInteger(v) &&
           v >= 0 &&
           v <= 1_000_000)
@@ -121,25 +159,26 @@ export function sanitizer(slots = new Map<string, string>()) {
     if (typeof v !== "string" || v === "") return v;
     if (slots.has(v)) return slots.get(v);
     if (enums[key]?.includes(v)) return v;
-    if (
-      [
-        "id",
-        "parentId",
-        "toolCallId",
-        "responseId",
-        "runId",
-        "asyncId",
-        "childId",
-        "workflowKey",
-        "workflowRunId",
-      ].includes(key)
-    ) {
+    if (idKeys.has(key)) {
       if (!ids.has(v)) ids.set(v, `id-${ids.size + 1}`);
       return ids.get(v);
     }
     if (key === "path") return "fixture.ts";
+    // An offline child preview remains readable after stripping its arguments.
+    if (
+      subagentScenario &&
+      /^result\.details\.results\[\]\.toolCalls\[\]\.(?:text|expandedText)$/.test(at)
+    )
+      return /^(?:hold_fixture|\$)(?=\s|$)/.exec(v)?.[0] ?? "sample";
     // Preserve the concatenation of streamed deltas and finalized content.
-    if (["delta", "content", "text", "thinking"].includes(key)) return "x".repeat(v.length);
+    if (
+      textKeys.has(key) ||
+      (subagentScenario &&
+        /^(?:args\.tasks\[\]\.task|(?:completion|result\.details)\.results\[\]\.finalOutput)$/.test(
+          at,
+        ))
+    )
+      return "x".repeat(v.length);
     if (key === "oldText" || key === "newText") {
       if (!ids.has(v)) ids.set(v, `edit-${ids.size + 1}`);
       return ids.get(v);
@@ -219,18 +258,7 @@ export async function capturePi(args: string[], snap: string) {
           );
           const output = execFileSync(
             "pi",
-            [
-              "--offline",
-              "--mode",
-              "rpc",
-              "--no-extensions",
-              "--no-skills",
-              "--no-mcp",
-              "--no-tools",
-              "--no-context-files",
-              "--session",
-              session,
-            ],
+            ["--offline", ...PI_ISOLATED_FLAGS, "--no-tools", "--session", session],
             {
               cwd: dir,
               env: {
@@ -330,8 +358,7 @@ export async function capturePi(args: string[], snap: string) {
     const child = spawn(
       "pi",
       [
-        "--mode",
-        "rpc",
+        ...PI_ISOLATED_FLAGS,
         ...(acp && extension
           ? ["-e", extension, "-e", path.join(dir, "guard.ts"), "--tools", "read"]
           : builtins
@@ -339,10 +366,6 @@ export async function capturePi(args: string[], snap: string) {
             : ["--no-tools"]),
         ...(dialog ? ["-e", path.join(dir, "dialog.ts")] : []),
         "--no-session",
-        "--no-extensions",
-        "--no-mcp",
-        "--no-skills",
-        "--no-context-files",
         "--no-prompt-templates",
         "--thinking",
         "high",

@@ -2,7 +2,7 @@ import { render } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { vi } from "vitest";
 import { AgentsPanel, type AgentsPanelActions } from "../../src/panels/AgentsPanel";
-import type { Workspace } from "../../src/state/useServer";
+import type { Workspace } from "../../src/domain/client";
 
 export function agentsActions(
   fields: Partial<AgentsPanelActions> = {},

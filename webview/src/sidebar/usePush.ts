@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { tWorkspace } from "../i18n/workspace";
+import { tWorkspace } from "../ui/i18n/workspace";
 
 export function pushGuidance() {
   if (!window.isSecureContext) return tWorkspace("pushHttps");

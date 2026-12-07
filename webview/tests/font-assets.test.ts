@@ -1,3 +1,4 @@
+// @vitest-environment node
 // Packaging check: browsers can load representative glyphs, but do not expose
 // whether every generated Unicode slice has its corresponding bundled file.
 import { describe, it, expect } from "vitest";

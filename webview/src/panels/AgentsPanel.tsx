@@ -1,11 +1,5 @@
 import { Fragment, memo, useState } from "react";
-import type {
-  AgentInfo,
-  CodexAuthState,
-  ModelOption,
-  Project,
-  Workspace,
-} from "../state/useServer";
+import type { AgentInfo, CodexAuthState, ModelOption, Project, Workspace } from "../domain/client";
 import { AgentAvatar } from "../workspace/avatar";
 import { ConfirmDialog } from "../workspace/dialogs";
 import {
@@ -18,8 +12,8 @@ import {
 } from "../workspace/models";
 import { EffortSelect, effortOf, selectableLevels } from "../workspace/EffortSelect";
 import { agentNameColor, agentState, stateLabel } from "../workspace/agents";
-import { formatRelative, formatTokens } from "../format";
-import { usePanelT, type PanelMessageKey } from "../i18n/panels";
+import { formatRelative, formatTokens } from "../ui/format";
+import { usePanelT, type PanelMessageKey } from "../ui/i18n/panels";
 import { DEFAULT_BRANCH, sessionName, sessionState, sessionWork } from "./scope";
 import {
   AgentTasks,
@@ -29,7 +23,7 @@ import {
   workCount,
   type TaskActions,
 } from "./SessionTasks";
-import { Icon } from "./Icon";
+import { Icon } from "../ui/Icon";
 import { InlineMd } from "../chat/markdown";
 import { RoleTag } from "../workspace/RoleTag";
 import { ReportSwitch } from "../workspace/ReportSwitch";
@@ -278,7 +272,7 @@ function SessionCard({
           </div>
           <footer className="ap-session-foot">
             {readOnly ? (
-              <span className="ap-readonly">{t("sealedReadOnly")}</span>
+              <span className="ap-readonly sealed-badge">{t("sealedReadOnly")}</span>
             ) : (
               <>
                 {state !== "archived" && (
@@ -395,7 +389,7 @@ function AgentRow({
         <AgentAvatar agent={a} size={22} />
         <div className="ap-agent-main">
           <div className="ap-agent-top">
-            <span className="ap-agent-name" style={{ color: agentNameColor(a.color) }}>
+            <span className="clip ap-agent-name" style={{ color: agentNameColor(a.color) }}>
               {a.name}
             </span>
             <span className={`ap-meta${hasControls ? " has-controls" : ""}`}>
@@ -425,7 +419,7 @@ function AgentRow({
                   )}
                 </select>
               ) : (
-                <span className="ap-meta-model">{shortModel(a.model)}</span>
+                <span className="clip ap-meta-model">{shortModel(a.model)}</span>
               )}
               {effortLevels ? (
                 <EffortSelect

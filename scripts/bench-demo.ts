@@ -15,60 +15,16 @@ import {
   launchChromium,
   loopbackOrigin,
   mb,
+  onShutdownSignal,
   openProfilePage,
+  removeTempDir,
   round,
   sampleCdpMemory,
   startLoopbackServer,
   verifyPortClosed,
-  type CdpMemorySample,
 } from "./browser-harness";
 import { isScriptMain } from "./script-paths.mjs";
 import { seedDemo } from "./seed-demo";
-
-export interface ServerMemorySample {
-  rssMb: number;
-  heapUsedMb: number;
-  heapTotalMb: number;
-}
-
-export interface ReplayBenchmarkStats {
-  totalFrames: number;
-  dispatchedFrames: number;
-  durationMs: number;
-  framesPerSec: number;
-  p50CommitMs: number;
-  p95CommitMs: number;
-  maxCommitMs: number;
-}
-
-export interface DemoBenchmarkMetrics {
-  seedMs: number;
-  serverStartMs: number;
-  hydrationMs: number;
-  workspaceSwitchSamplesMs: number[];
-  workspaceSwitchP50Ms: number;
-  workspaceSwitchP95Ms: number;
-  workspaceSwitchMaxMs: number;
-  boardOpenMs: number;
-  replay: ReplayBenchmarkStats;
-  clientBeforeReplay: CdpMemorySample;
-  clientAfterReplay: CdpMemorySample;
-  clientHeapDeltaMb: number;
-  clientDomNodesDelta: number;
-  serverBeforeReplay: ServerMemorySample;
-  serverAfterReplay: ServerMemorySample;
-  desktopOverflowPx: number;
-  mobileOverflowPx: number;
-  totalDurationMs: number;
-}
-
-export interface DemoSuiteResult {
-  metrics: DemoBenchmarkMetrics;
-  consoleErrors: string[];
-  pageErrors: string[];
-  journeysVerified: string[];
-  portClosed: boolean;
-}
 
 export interface DemoSuiteOptions {
   afterSeed?: (instance: ReturnType<typeof seedDemo>) => void;
@@ -77,27 +33,24 @@ export interface DemoSuiteOptions {
   quiet?: boolean;
 }
 
+export type ServerMemorySample = ReturnType<typeof sampleServerMemory>;
+export type DemoSuiteResult = Awaited<ReturnType<typeof runDemoBrowserSuite>>;
+export type DemoBenchmarkMetrics = DemoSuiteResult["metrics"];
+export type ReplayBenchmarkStats = DemoBenchmarkMetrics["replay"];
+
 function percentile(values: readonly number[], p: number): number {
-  if (values.length === 0) return 0;
+  if (!values.length) return 0;
   const sorted = [...values].sort((a, b) => a - b);
-  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
-  return sorted[idx];
+  return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))];
 }
 
-function sampleServerMemory(): ServerMemorySample {
+function sampleServerMemory() {
   const mem = process.memoryUsage();
-  return {
-    rssMb: mb(mem.rss),
-    heapUsedMb: mb(mem.heapUsed),
-    heapTotalMb: mb(mem.heapTotal),
-  };
+  return { rssMb: mb(mem.rss), heapUsedMb: mb(mem.heapUsed), heapTotalMb: mb(mem.heapTotal) };
 }
 
-async function measureHorizontalOverflowPx(page: Page): Promise<number> {
-  return page.evaluate<number>(
-    `(() => Math.max(0, document.documentElement.scrollWidth - window.innerWidth))()`,
-  );
-}
+const measureHorizontalOverflowPx = (page: Page) =>
+  page.evaluate<number>("Math.max(0, document.documentElement.scrollWidth - window.innerWidth)");
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(`Demo E2E assertion failed: ${message}`);
@@ -114,27 +67,20 @@ async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
       }),
     ]);
   } finally {
-    if (timer) clearTimeout(timer);
+    clearTimeout(timer);
   }
 }
 
 let activeTeardown: (() => Promise<void>) | null = null;
 
-export async function runDemoBrowserSuite(
-  options: DemoSuiteOptions = {},
-): Promise<DemoSuiteResult> {
+export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
   ensureWebviewBuilt(options.rebuildWebview, options.quiet);
   const suiteStarted = performance.now();
 
   const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "yaat-demo-e2e-")));
-  let consoleErrors: string[];
-  let pageErrors: string[];
-  const journeysVerified: string[] = [];
-
   let server: Server | undefined;
   let port: number | undefined;
   let browser: Browser | undefined;
-  let metrics: Omit<DemoBenchmarkMetrics, "totalDurationMs">;
   let portClosed = false;
 
   let teardownPromise: Promise<void> | null = null;
@@ -146,17 +92,13 @@ export async function runDemoBrowserSuite(
       if (port !== undefined) {
         portClosed = await verifyPortClosed(port);
       }
-      try {
-        fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-      } catch {
-        // Ignore transient ENOTEMPTY if an OS git subprocess finishes slightly later.
-      }
+      removeTempDir(tmpDir);
     })();
     return teardownPromise;
   };
   activeTeardown = teardown;
 
-  try {
+  const run = async () => {
     const tSeed = performance.now();
     const seeded = seedDemo(tmpDir, { quiet: true, writeConfig: true });
     const seedMs = round(performance.now() - tSeed);
@@ -173,11 +115,14 @@ export async function runDemoBrowserSuite(
       permissions: ["clipboard-read", "clipboard-write"],
       colorScheme: "light",
     });
-    const profiled = await openProfilePage(context);
-    const { page, cdp } = profiled;
-    ({ consoleErrors, pageErrors } = profiled);
+    const { page, cdp, consoleErrors, pageErrors } = await openProfilePage(context);
 
+    const journeysVerified: string[] = [];
     const visible = (locator: Locator, timeout = 5_000) => locator.waitFor({ timeout });
+    const hidden = (locator: Locator, timeout = 5_000) =>
+      locator.waitFor({ state: "hidden", timeout });
+    const closeSidePanel = () =>
+      page.locator('aside.side-panel button[aria-label^="Close"]').click();
     const lead = page.locator(".ws-group-project .ws-group-label", { hasText: "agent-team" });
     const worker = (name: string) => page.locator(".task-item", { hasText: name });
     const transcript = (marker: string) =>
@@ -221,7 +166,7 @@ export async function runDemoBrowserSuite(
           },
           { timeout: 10_000 },
         ),
-        page.locator(".messages .file-ref", { hasText: label }).click({ timeout: 5000 }),
+        page.locator(".messages .file-ref", { hasText: label }).click({ timeout: 5_000 }),
       ]);
       assert(response.ok(), `File preview returned ${response.status()} for ${label}`);
       const marker = fs.readFileSync(file, "utf8").split("\n")[line - 1];
@@ -250,7 +195,7 @@ export async function runDemoBrowserSuite(
           mark.height === (end - line + 1) * lineHeight,
         `Incorrect highlight for ${label}: ${JSON.stringify({ view, mark, text, lineHeight })}`,
       );
-      await page.locator('aside.side-panel button[aria-label^="Close"]').click();
+      await closeSidePanel();
     }
     journeysVerified.push("archived-reply-file-links");
 
@@ -266,12 +211,12 @@ export async function runDemoBrowserSuite(
     strictEqual(await searchInput.inputValue(), query, "Opening a result should keep the query");
     await visible(searchHit);
     await searchInput.fill("");
-    await searchHit.waitFor({ state: "hidden", timeout: 5_000 });
+    await hidden(searchHit);
     await lead.click();
     await transcript("分成两件事");
     // Collapse project Archived now that active workspace is no longer archived.
     await projectArchiveToggle.click();
-    await archivedPast.waitFor({ state: "hidden", timeout: 5_000 });
+    await hidden(archivedPast);
     journeysVerified.push("hydration-sidebar-archive-search");
 
     // ---- Journey 2: Workspace switching latency + message history rendering ----
@@ -309,7 +254,7 @@ export async function runDemoBrowserSuite(
     await visible(page.getByRole("cell", { name: "目录行高", exact: true }), 10_000);
     await visible(page.locator(".ws-info-branch", { hasText: "ui/mobile-panels" }), 10_000);
     // Wait for dirty count (modified styles.css + untracked NOTES.md = 2) from real GitScanner.
-    await page.locator(".ws-info-branch .git-dirty").waitFor({ state: "visible", timeout: 10_000 });
+    await visible(page.locator(".ws-info-branch .git-dirty"), 10_000);
 
     const workerReply = page.locator(".message-agent", { hasText: "sheet 头部已经改好" });
     const actions = workerReply.locator(".message-actions");
@@ -482,7 +427,7 @@ export async function runDemoBrowserSuite(
     // Check wake-up time branch + ahead indicator from real GitScanner.
     await worker("wake-up time").click();
     await visible(page.locator(".ws-info-branch", { hasText: "fix/wake-time" }), 10_000);
-    await page.locator(".ws-info-branch .git-ahead").waitFor({ state: "visible", timeout: 10_000 });
+    await visible(page.locator(".ws-info-branch .git-ahead"), 10_000);
     journeysVerified.push("workspace-switch-history-git-indicators");
 
     // ---- Journey 3: Side panels (Files, Preview, Ask Lines, Git Changes Diff, Agents/Tasks) ----
@@ -496,21 +441,27 @@ export async function runDemoBrowserSuite(
     await packageFile.click({ timeout: 10_000 });
     await visible(files.locator("pre.code-text"), 10_000);
 
+    await worker("wake-up time").click();
+    await packageFile.waitFor();
+    await worker("mobile panels").click();
+    await visible(files.locator("pre.code-text"), 10_000);
+    assert(
+      (await files.innerText()).includes("package.json"),
+      "Expected the restored package.json preview",
+    );
+
     // Ask Lines flow: select lines in pre.code-text, click Ask button, verify quote in composer.
     const selectedOk = await page.evaluate<boolean>(`(() => {
       const pre = document.querySelector(".files-panel pre.code-text");
       if (!pre) return false;
       const walk = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
       const nodes = [];
-      let n;
-      while ((n = walk.nextNode())) {
-        if (n.textContent && n.textContent.length > 0) nodes.push(n);
-      }
+      for (let n; (n = walk.nextNode()); ) if (n.textContent) nodes.push(n);
       if (nodes.length < 3) return false;
       const range = document.createRange();
+      const end = nodes[Math.min(nodes.length - 1, 6)];
       range.setStart(nodes[1], 0);
-      const endNode = nodes[Math.min(nodes.length - 1, 6)];
-      range.setEnd(endNode, endNode.textContent.length);
+      range.setEnd(end, end.textContent.length);
       const sel = window.getSelection();
       if (!sel) return false;
       sel.removeAllRanges();
@@ -520,7 +471,7 @@ export async function runDemoBrowserSuite(
     })()`);
     assert(selectedOk, "Failed to select lines inside FilesPanel code view");
     const askBtn = page.locator(".files-panel button.fp-ask");
-    await askBtn.waitFor({ state: "visible", timeout: 5_000 });
+    await visible(askBtn);
     await askBtn.click();
     const composerValue = await page.locator("textarea").first().inputValue();
     assert(
@@ -530,24 +481,59 @@ export async function runDemoBrowserSuite(
     // The Files panel remembers its last path across rail switches.
     await files.getByTitle("Parent folder").click();
 
-    // Git Changes panel + diff view for mobile panels worktree.
-    await page.locator('nav.side-rail button[aria-label="Changes"]').click();
+    // A binary change and a nested change in the scratch worktree keep folder
+    // disclosure observable while navigating between a diff and Files.
+    fs.appendFileSync(
+      path.join(seeded.worktrees.mobilePanels, "docs", "ARCHITECTURE.md"),
+      "\nDemo change\n",
+    );
+    const binary = "webview/public/icons/icon-192.png";
+    fs.unlinkSync(path.join(seeded.worktrees.mobilePanels, binary));
+    await files.getByTitle("Changes against the base branch").click();
+    assert(
+      (await files.getByTitle(binary, { exact: true }).innerText()).includes("binary"),
+      "Deleted binary file lost its label",
+    );
     await visible(files.filter({ hasText: "styles.css" }), 10_000);
     await visible(files.filter({ hasText: "NOTES.md" }), 10_000);
+    const folder = files.getByTitle("docs", { exact: true });
+    await folder.click();
+    await files.getByTitle("docs/ARCHITECTURE.md").waitFor({ state: "detached" });
     await page.locator(".files-panel .change-entry", { hasText: "styles.css" }).click();
     await visible(files.filter({ hasText: "sheet header: 44px touch targets" }), 10_000);
 
     await files.getByTitle("All changes").click();
+    strictEqual(await folder.getAttribute("aria-expanded"), "false");
+    await files.getByTitle("Files", { exact: true }).click();
+    await files.getByTitle("Changes against the base branch").click();
+    strictEqual(await folder.getAttribute("aria-expanded"), "false");
     await files.getByTitle("NOTES.md", { exact: true }).click();
     await files.locator(".diff-add", { hasText: "# Mobile panels" }).waitFor();
     await files.getByTitle("All changes").click();
-    await page.locator('nav.side-rail button[aria-label="Files"]').click();
+    await files.getByTitle("Files", { exact: true }).click();
     await packageFile.waitFor();
     const fresh = "Fresh on-disk Demo change";
     fs.writeFileSync(path.join(seeded.worktrees.mobilePanels, "fresh.txt"), `${fresh}\n`);
     await page.getByRole("button", { name: "Changes", exact: true }).click();
     await files.getByTitle("fresh.txt", { exact: true }).click();
     await files.locator(".diff-add", { hasText: fresh }).waitFor();
+
+    await files.getByTitle("Open the file").click();
+    await visible(
+      page
+        .getByRole("complementary", { name: "Files", exact: true })
+        .locator(".code-text", { hasText: fresh }),
+      10_000,
+    );
+    await page.getByRole("button", { name: "Changes", exact: true }).click();
+    const wakeDiff = page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return (
+        url.pathname.endsWith("/api/diff") && url.searchParams.get("ws") === seeded.workspaces.wake
+      );
+    });
+    await worker("wake-up time").click();
+    strictEqual((await wakeDiff).ok(), true);
 
     // Agents panel from Lead (project overview: sessions, models, effort, context, quota/system).
     await lead.click();
@@ -558,8 +544,8 @@ export async function runDemoBrowserSuite(
     await visible(mobileCard);
     await mobileCard.getByRole("button", { name: "Unfold mobile panels" }).click();
     await visible(mobileCard.locator('select[aria-label$="model"]'));
-    await page.locator('aside.side-panel button[aria-label^="Close"]').click();
-    await page.locator("aside.side-panel").waitFor({ state: "hidden", timeout: 5_000 });
+    await closeSidePanel();
+    await hidden(page.locator("aside.side-panel"));
     journeysVerified.push("side-panels-files-diff-asklines-agents");
 
     // ---- Journey 4: Board view (Objectives graph, detail drawer, Issues, Notes) ----
@@ -581,7 +567,7 @@ export async function runDemoBrowserSuite(
     const active = boardButton("Status", /^Active\b/);
     await active.click();
     await visible(card("Search in the Files panel"));
-    await phoneCard.waitFor({ state: "hidden", timeout: 5_000 });
+    await hidden(phoneCard);
     await active.click();
     await phoneCard.click();
     const phoneDetail = board.getByRole("complementary", { name: "Panels on phones", exact: true });
@@ -595,7 +581,7 @@ export async function runDemoBrowserSuite(
     await visible(row("04-12#2"));
     const openIssues = boardButton("State", /^Open/);
     await openIssues.click();
-    await row("04-12#1").waitFor({ state: "hidden", timeout: 5_000 });
+    await hidden(row("04-12#1"));
     await openIssues.click();
     await row("04-12#1").click();
     await visible(board.getByRole("complementary", { name: "Issue 04-12#1" }));
@@ -606,7 +592,7 @@ export async function runDemoBrowserSuite(
     await board.getByRole("treeitem", { name: "mobile-spec.md" }).click();
     await visible(board.getByRole("heading", { name: "Mobile Panels Spec" }));
     await board.getByRole("button", { name: "Close", exact: true }).click();
-    await board.waitFor({ state: "hidden", timeout: 5_000 });
+    await hidden(board);
     journeysVerified.push("board-objectives-graph-issues-notes");
 
     // ---- Journey 5: Workspace 🎬 Replay Demo — Desktop (1280x800) & Mobile (390x844) ----
@@ -620,35 +606,33 @@ export async function runDemoBrowserSuite(
     await worker("Replay Demo").click({ timeout: 10_000 });
 
     // Wait for all replay frames to finish streaming through the live client pipeline.
-    await page.waitForFunction(
-      `Boolean(window.__yaatDemoReplay && window.__yaatDemoReplay.done === true)`,
-      undefined,
-      { timeout: 30_000 },
-    );
+    await page.waitForFunction("Boolean(window.__yaatDemoReplay?.done)", undefined, {
+      timeout: 30_000,
+    });
 
-    const replayFields = [
-      ["totalFrames", null],
-      ["dispatchedFrames", null],
-      ["durationMs", 2],
-      ["framesPerSec", 1],
-      ["p50CommitMs", 2],
-      ["p95CommitMs", 2],
-      ["maxCommitMs", 2],
-    ] as const;
-    const replayKeys = replayFields.map(([key]) => key);
-    const rawReplay = await page.evaluate<ReplayBenchmarkStats | null>(
-      `(() => {
-        const s = window.__yaatDemoReplay;
-        return s ? Object.fromEntries(${JSON.stringify(replayKeys)}.map((key) => [key, s[key]])) : null;
-      })()`,
+    const rawReplay = await page.evaluate<{
+      totalFrames: number;
+      dispatchedFrames: number;
+      durationMs: number;
+      framesPerSec: number;
+      p50CommitMs: number;
+      p95CommitMs: number;
+      maxCommitMs: number;
+    } | null>(
+      "window.__yaatDemoReplay && (({ totalFrames, dispatchedFrames, durationMs, framesPerSec, p50CommitMs, p95CommitMs, maxCommitMs }) => ({ totalFrames, dispatchedFrames, durationMs, framesPerSec, p50CommitMs, p95CommitMs, maxCommitMs }))(window.__yaatDemoReplay)",
     );
     assert(
       rawReplay && rawReplay.dispatchedFrames === rawReplay.totalFrames,
       "Replay did not finish all frames",
     );
-    const replayStats = { ...rawReplay };
-    for (const [key, digits] of replayFields)
-      if (digits !== null) replayStats[key] = round(replayStats[key], digits);
+    const replayStats = {
+      ...rawReplay,
+      durationMs: round(rawReplay.durationMs, 2),
+      framesPerSec: round(rawReplay.framesPerSec, 1),
+      p50CommitMs: round(rawReplay.p50CommitMs, 2),
+      p95CommitMs: round(rawReplay.p95CommitMs, 2),
+      maxCommitMs: round(rawReplay.maxCommitMs, 2),
+    };
 
     // Verify standalone Archived section from replayFixture ("old-experiment") expands and collapses.
     const standaloneArchive = page.locator(".ws-archived .ws-archived-header");
@@ -657,8 +641,8 @@ export async function runDemoBrowserSuite(
     });
     await standaloneArchive.click({ timeout: 5_000 });
     await visible(oldExperiment);
-    await standaloneArchive.click();
-    await oldExperiment.waitFor({ state: "hidden", timeout: 5_000 });
+    await standaloneArchive.click({ timeout: 5_000 });
+    await hidden(oldExperiment);
 
     for (const marker of [
       "Markdown torture test",
@@ -672,9 +656,9 @@ export async function runDemoBrowserSuite(
     // Exercise subagent Cancel on the still-running "Watch CI for regressions" subagent.
     const running = page.locator(".subagent-item", { hasText: "Watch CI for regressions" });
     const cancelBtn = running.getByRole("button", { name: "Cancel", exact: true });
-    await cancelBtn.waitFor({ state: "visible", timeout: 5_000 });
+    await visible(cancelBtn);
     await cancelBtn.click();
-    await cancelBtn.waitFor({ state: "hidden", timeout: 5_000 });
+    await hidden(cancelBtn);
     await running.getByTitle("stopped", { exact: true }).waitFor();
     await running.and(page.locator(".subagent-stopped")).waitFor();
     await page
@@ -690,13 +674,10 @@ export async function runDemoBrowserSuite(
 
     // Mobile viewport check (390x844): Replay Demo + mobile sidebar drawer + seeded worker.
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.locator("button.mobile-menu-btn").waitFor({ state: "visible", timeout: 5_000 });
+    await visible(page.locator("button.mobile-menu-btn"));
     const replayMobileOverflow = await measureHorizontalOverflowPx(page);
     await page.locator("button.mobile-menu-btn").click();
-    await page.locator(".sidebar-title", { hasText: "Workspaces" }).waitFor({
-      state: "visible",
-      timeout: 5_000,
-    });
+    await visible(page.locator(".sidebar-title", { hasText: "Workspaces" }));
     await worker("mobile panels").click();
     await visible(workerReply, 10_000);
     await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true });
@@ -705,34 +686,39 @@ export async function runDemoBrowserSuite(
     await checkDiagrams(true);
     const workerMobileOverflow = await measureHorizontalOverflowPx(page);
     journeysVerified.push("replay-demo-cancel-desktop-and-mobile");
-    metrics = {
-      seedMs,
-      serverStartMs,
-      hydrationMs,
-      workspaceSwitchSamplesMs,
-      workspaceSwitchP50Ms: round(percentile(workspaceSwitchSamplesMs, 50)),
-      workspaceSwitchP95Ms: round(percentile(workspaceSwitchSamplesMs, 95)),
-      workspaceSwitchMaxMs: round(Math.max(0, ...workspaceSwitchSamplesMs)),
-      boardOpenMs,
-      replay: replayStats,
-      clientBeforeReplay,
-      clientAfterReplay,
-      clientHeapDeltaMb: round(clientAfterReplay.jsHeapUsedMb - clientBeforeReplay.jsHeapUsedMb),
-      clientDomNodesDelta: clientAfterReplay.domNodes - clientBeforeReplay.domNodes,
-      serverBeforeReplay,
-      serverAfterReplay,
-      desktopOverflowPx,
-      mobileOverflowPx: Math.max(replayMobileOverflow, workerMobileOverflow),
+    return {
+      metrics: {
+        seedMs,
+        serverStartMs,
+        hydrationMs,
+        workspaceSwitchSamplesMs,
+        workspaceSwitchP50Ms: round(percentile(workspaceSwitchSamplesMs, 50)),
+        workspaceSwitchP95Ms: round(percentile(workspaceSwitchSamplesMs, 95)),
+        workspaceSwitchMaxMs: round(Math.max(0, ...workspaceSwitchSamplesMs)),
+        boardOpenMs,
+        replay: replayStats,
+        clientBeforeReplay,
+        clientAfterReplay,
+        clientHeapDeltaMb: round(clientAfterReplay.jsHeapUsedMb - clientBeforeReplay.jsHeapUsedMb),
+        clientDomNodesDelta: clientAfterReplay.domNodes - clientBeforeReplay.domNodes,
+        serverBeforeReplay,
+        serverAfterReplay,
+        desktopOverflowPx,
+        mobileOverflowPx: Math.max(replayMobileOverflow, workerMobileOverflow),
+      },
+      consoleErrors,
+      pageErrors,
+      journeysVerified,
     };
-  } finally {
+  };
+
+  const outcome = await run().finally(async () => {
     await teardown();
     if (activeTeardown === teardown) activeTeardown = null;
-  }
+  });
   return {
-    metrics: { ...metrics, totalDurationMs: round(performance.now() - suiteStarted) },
-    consoleErrors,
-    pageErrors,
-    journeysVerified,
+    ...outcome,
+    metrics: { ...outcome.metrics, totalDurationMs: round(performance.now() - suiteStarted) },
     portClosed,
   };
 }
@@ -799,7 +785,7 @@ if (isScriptMain("bench-demo.ts")) {
     console.log = (...args: unknown[]) => console.error(...args);
   }
   let exiting = false;
-  const onSignal = (sig: NodeJS.Signals) => {
+  onShutdownSignal((sig) => {
     if (exiting) return;
     exiting = true;
     const code = sig === "SIGINT" ? 130 : 143;
@@ -809,9 +795,7 @@ if (isScriptMain("bench-demo.ts")) {
     } else {
       finish();
     }
-  };
-  process.once("SIGINT", () => onSignal("SIGINT"));
-  process.once("SIGTERM", () => onSignal("SIGTERM"));
+  });
 
   runDemoBrowserSuite({ rebuildWebview, quiet: jsonOnly })
     .then((result) => {

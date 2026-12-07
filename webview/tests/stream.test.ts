@@ -1,4 +1,6 @@
 // @vitest-environment node
+import { LIVE_THINKING_MAX_CHARS } from "../../shared/stream-events";
+import { StreamProjection } from "../../shared/stream-projection";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import {
   applyEventsToMessage,
@@ -8,7 +10,7 @@ import {
   toolNameOf,
   toolSummary,
 } from "../src/state/stream";
-import { Message, StreamEvent } from "../src/state/useServer";
+import { Message, StreamEvent } from "../src/domain/client";
 import {
   INACTIVE_TRANSCRIPT_BUDGET,
   inactiveTranscriptBytes,
@@ -30,110 +32,155 @@ const traceSummary = (taskId: string, eventCount: number, transcriptRevision: nu
     lastTool: "Read",
   });
 
-describe("applyEventsToMessage", () => {
-  it("folds sparse lifecycle metadata identically for live and timeline cards", () => {
+describe("stream projection", () => {
+  it("copies the events array only once without mutating prior rows or their subagent data", () => {
+    const start = subagentEvent("subagent_start", "child", { status: "running" });
+    Object.freeze(start.subagent);
+    Object.freeze(start);
+    const events = Object.freeze([start]);
+    const projection = new StreamProjection({ content: "", events });
+    expect(projection.events).toBe(events);
+
+    projection.fold(subagentEvent("subagent_done", "child", { status: "completed" }));
+    const draft = projection.events;
+    expect(draft).not.toBe(events);
+    projection.fold(traceSummary("child", 1, 1));
+    expect(projection.events).toBe(draft);
+    expect(projection.changes()?.events).toBe(draft);
+    expect(draft[0].subagent).toMatchObject({ status: "completed", eventCount: 1 });
+    expect(events).toStrictEqual([subagentEvent("subagent_start", "child", { status: "running" })]);
+  });
+
+  it("updates retries in place at the original offset and adds a fresh banner after output", () => {
+    const retry = ev("retry", { content: "Retry 1", contentOffset: 3 });
+    const update = ev("retry", { content: "Retry 2", contentOffset: 9 });
+    const waiting = applyEventsToMessage(msg({ events: [retry] }), [update]);
+    expect(waiting.events).toEqual([{ ...update, contentOffset: 3 }]);
+
+    const next = ev("retry", { content: "Retry 3", contentOffset: 5 });
+    const out = applyEventsToMessage(waiting, [ev("text_delta", { content: "ok" }), next]);
+    expect(out).toMatchObject({ content: "ok", events: [next] });
+  });
+
+  it("attaches tool results to their calls and keeps an unmatched result", () => {
+    const call = ev("tool_use", { toolUseId: "t" });
+    const orphan = ev("tool_result", { toolUseId: "missing", content: "orphan" });
+    const out = applyEventsToMessage(msg({ events: [call] }), [
+      ev("tool_result", { toolUseId: "t", isError: true, isMarkdown: true, durationMs: 10 }),
+      ev("tool_result", { toolUseId: "t", content: "updated" }),
+      orphan,
+    ]);
+    expect(out.events).toEqual([
+      {
+        ...call,
+        toolResult: "updated",
+        toolResultIsError: true,
+        toolResultIsMarkdown: true,
+        durationMs: 10,
+      },
+      orphan,
+    ]);
+  });
+
+  it("applies a thinking token count only to the latest thinking block", () => {
+    const older = ev("thinking");
+    const latest = ev("thinking", { durationMs: 900 });
+    const out = applyEventsToMessage(msg({ events: [older, latest] }), [
+      ev("thinking_tokens", { tokens: 42 }),
+    ]);
+    expect(out.events).toEqual([older, { ...latest, tokens: 42 }]);
+  });
+
+  it("merges sparse lifecycle fields without losing reported zero counts", () => {
     const start = subagentEvent("subagent_start", "child", {
       description: "Audit",
       agentType: "Explore",
-      status: "running",
-      eventCount: 5,
     });
     const progress = subagentEvent("subagent_progress", "child", {
       model: "opus",
       effort: "high",
       eventCount: 9,
-      lastTool: "Read",
+      durationMs: 6000,
     });
     const done = subagentEvent("subagent_done", "child", { status: "completed", eventCount: 0 });
-    const loaded = [start, progress];
-    const live = applyEventsToMessage(msg({ events: loaded }), [done]);
+    const events = [start, progress, done];
+    const out = applyEventsToMessage(msg(), events);
     const expected = {
-      taskId: "child",
       description: "Audit",
       agentType: "Explore",
+      status: "completed",
       model: "opus",
       effort: "high",
-      lastTool: "Read",
+      durationMs: 6000,
       eventCount: 0,
-      status: "completed",
     };
-    expect(live.events!.map((e) => e.kind)).toEqual(["subagent_start", "subagent_done"]);
-    expect(live.events![0].subagent).toMatchObject(expected);
-    expect(splitEvents([...loaded, done]).subagents[0].subagent).toMatchObject(expected);
-    expect(start.subagent).toMatchObject({ status: "running", eventCount: 5 });
-    expect(start.subagent).not.toHaveProperty("model");
+    expect(out.events?.map((e) => e.kind)).toEqual(["subagent_start", "subagent_done"]);
+    expect(out.events?.[0].subagent).toMatchObject(expected);
+    expect(splitEvents(events).subagents[0].subagent).toMatchObject(expected);
   });
 
-  it("attaches a failed result to its matching tool call and retains an unmatched result", () => {
-    const out = applyEventsToMessage(msg({ events: [ev("tool_use", { toolUseId: "t1" })] }), [
-      ev("tool_result", {
-        toolUseId: "t1",
-        content: "No such session",
-        isMarkdown: true,
-        isError: true,
-      }),
-      ev("tool_result", { toolUseId: "missing", content: "orphan" }),
+  it("ignores older enrichment revisions", () => {
+    const start = subagentEvent("subagent_start", "child", { status: "running" });
+    const out = applyEventsToMessage(msg({ events: [start] }), [
+      traceSummary("child", 50, 7),
+      traceSummary("child", 2, 6),
     ]);
-    expect(out.events).toMatchObject([
-      {
-        kind: "tool_use",
-        toolUseId: "t1",
-        toolResult: "No such session",
-        toolResultIsMarkdown: true,
-        toolResultIsError: true,
-      },
-      { kind: "tool_result", content: "orphan" },
-    ]);
-  });
-
-  it("keeps one retry event per message, preserving its position", () => {
-    const first = applyEventsToMessage(msg(), [
-      ev("retry", { content: "retry 1/10", contentOffset: 3 }),
-      ev("notice", { content: "fyi" }),
-    ]);
-    const second = applyEventsToMessage(first, [ev("retry", { content: "retry 2/10" })]);
-    expect(second.events!.map((e) => [e.kind, e.content, e.contentOffset])).toEqual([
-      ["retry", "retry 2/10", 3],
-      ["notice", "fyi", undefined],
-    ]);
-  });
-
-  it("clears retry on recovery and applies batched retry and progress in wire order", () => {
-    const retry = ev("retry", { content: "Retry 1", contentOffset: 0 });
-    const next = ev("retry", { content: "Retry 2", contentOffset: 2 });
-    const run = (...events: StreamEvent[]) => applyEventsToMessage(msg(), events).events;
-    expect(run(retry, ev("retry"))).toEqual([]);
-    expect(run(retry, ev("error", { content: "failed" }))).toMatchObject([{ kind: "error" }]);
-    expect(run(retry, ev("text_delta", { content: "ok" }), next)).toEqual([next]);
-    expect(run(retry, ev("thinking_delta", { content: "thinking" }))).toEqual([]);
-  });
-
-  it("applies absolute progress and revision without attaching a trace or mutating the original card", () => {
-    const start = subagentEvent("subagent_start", "task", {
-      description: "Audit",
-      status: "running",
-      eventCount: 1,
-    });
-    const input = msg({ events: [start] });
-    const out = applyEventsToMessage(input, [
-      traceSummary("task", 50, 7),
-      traceSummary("task", 2, 6),
-    ]);
-    expect(start.subagent!.eventCount).toBe(1);
-    expect(out.events).toHaveLength(1);
-    expect(out.events![0].subagent).toMatchObject({
+    expect(out.events?.[0].subagent).toStrictEqual({
+      ...start.subagent,
       eventCount: 50,
       transcriptRevision: 7,
       lastTool: "Read",
     });
-    expect(out.events![0].subagent).not.toHaveProperty("events");
   });
 
-  it("returns the same message object when nothing applies", () => {
-    const m = msg();
+  it("retains the original message and array when nothing applies and scans delta batches once", () => {
+    const m = msg({
+      events: [
+        ev("thinking", { tokens: 42 }),
+        ev("tool_use", { toolUseId: "t", toolResult: "A" }),
+        subagentEvent("subagent_start", "child", { transcriptRevision: 7 }),
+      ],
+    });
+    const noops = [
+      ev("text_delta"),
+      ev("thinking_tokens", { tokens: 99 }),
+      traceSummary("child", 2, 6),
+      traceSummary("missing", 50, 8),
+    ];
     expect(applyEventsToMessage(m, [])).toBe(m);
-    // A batch of deltas that change nothing must not defeat memo either.
-    expect(applyEventsToMessage(m, [ev("text_delta", { content: "" })])).toBe(m);
+    expect(applyEventsToMessage(m, noops)).toBe(m);
+    expect(applyEventsToMessage(m, [ev("retry", { content: "retrying" }), ev("retry")])).toBe(m);
+    expect(
+      applyEventsToMessage(m, [
+        ev("tool_result", { toolUseId: "t", content: "B" }),
+        ev("tool_result", { toolUseId: "t", content: "A" }),
+      ]),
+    ).toBe(m);
+    const findSpy = vi.spyOn(m.events!, "findIndex");
+    const deltas = Array.from({ length: 64 }, () => ev("text_delta", { content: "x" }));
+    const streamed = applyEventsToMessage(m, deltas);
+    expect(streamed.events).toBe(m.events);
+    expect(findSpy).toHaveBeenCalledTimes(1);
+    findSpy.mockRestore();
+  });
+
+  it("clears retry on terminal, empty-retry or thinking frames and folds compact context", () => {
+    const retry = ev("retry", { content: "Retry", contentOffset: 0 });
+    for (const kind of ["retry", "error", "result", "thinking_delta"]) {
+      const frame = ev(kind);
+      const out = applyEventsToMessage(msg({ events: [retry] }), [frame]);
+      expect(out.events).toEqual(kind === "error" || kind === "result" ? [frame] : []);
+    }
+    const mixed = applyEventsToMessage(msg(), [
+      ev("text_delta", { content: "a" }),
+      retry,
+      ev("text_delta", { content: "b" }),
+    ]);
+    expect(mixed).toMatchObject({ content: "ab", events: [] });
+    const estimate = { window: 1_048_576, tokens: 40_000, estimated: true } as const;
+    const compact = (context?: Message["context"]) => ev("compact", { context });
+    expect(applyEventsToMessage(msg(), [compact(estimate), compact()]).context).toBe(estimate);
+    expect(applyEventsToMessage(msg(), [compact(estimate), compact(null)]).context).toBeNull();
   });
 });
 
@@ -226,6 +273,16 @@ describe("mergeLatestPage", () => {
       liveThinking: "so far",
       liveThinkingSince: 1_000,
     });
+    // Server snapshot with liveThinking supersedes a stale client prefix collected before disconnect.
+    const fresher = msg({
+      detail: "summary",
+      liveThinking: "so far\n[Antigravity tool: read_file]",
+      liveThinkingSince: 1_000,
+    });
+    expect(mergeLatestPage([cur], [fresher])[0]).toMatchObject({
+      liveThinking: "so far\n[Antigravity tool: read_file]",
+      liveThinkingSince: 1_000,
+    });
     const afterPause = { ...next, liveThinkingSince: undefined, waitingSince: 2_000 };
     expect(mergeLatestPage([cur], [afterPause])[0]).toEqual(afterPause);
     const newBlock = { ...next, liveThinkingSince: 3_000 };
@@ -313,23 +370,6 @@ it(
   },
 );
 
-describe("thinking tokens", () => {
-  it("land on the latest thinking block, and are not listed", () => {
-    const m = msg({
-      timestamp: 1,
-      events: [
-        { kind: "thinking", content: "Hm", durationMs: 900 },
-        { kind: "tool_use", content: "Read /a", toolUseId: "t1" },
-      ],
-    });
-    const next = applyEventsToMessage(m, [{ kind: "thinking_tokens", content: "", tokens: 42 }]);
-    expect(next.events!.map((e) => [e.kind, e.tokens])).toEqual([
-      ["thinking", 42],
-      ["tool_use", undefined],
-    ]);
-  });
-});
-
 describe("live thinking", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
@@ -378,12 +418,29 @@ describe("live thinking", () => {
     });
   });
 
-  it("sets context after compaction, preserves it on abort and honors a clear", () => {
-    const estimate = { window: 1_048_576, tokens: 40_000, estimated: true } as const;
-    const compacted = applyEventsToMessage(msg(), [ev("compact", { context: estimate })]);
-    const aborted = applyEventsToMessage(compacted, [ev("compact")]);
-    expect(compacted.context).toEqual(estimate);
-    expect(aborted.context).toEqual(estimate);
-    expect(applyEventsToMessage(aborted, [ev("compact", { context: null })]).context).toBeNull();
+  it("bounds liveThinking identically across continuous streaming and snapshot reconnect", () => {
+    const first = ev("thinking_delta", {
+      content: "x".repeat(LIVE_THINKING_MAX_CHARS + 50),
+      startedAt: 1_000,
+    });
+    const second = ev("thinking_delta", {
+      content: "\n[Antigravity tool: bash]",
+      startedAt: 1_000,
+    });
+    const continuous = applyEventsToMessage(msg(), [first, second]);
+    expect(continuous.liveThinking!.length).toBeLessThanOrEqual(LIVE_THINKING_MAX_CHARS);
+    expect(continuous.liveThinking!.startsWith("…")).toBe(true);
+    expect(continuous.liveThinking!.endsWith("\n[Antigravity tool: bash]")).toBe(true);
+
+    // Reconnect mid-stream from the server snapshot after `first`, then receive `second` live.
+    const mid = applyEventsToMessage(msg(), [first]);
+    const snapshot = msg({
+      detail: "summary",
+      liveThinking: mid.liveThinking,
+      liveThinkingSince: 1_000,
+    });
+    const reconnected = applyEventsToMessage(mergeLatestPage([], [snapshot])[0], [second]);
+    expect(reconnected.liveThinking).toBe(continuous.liveThinking);
+    expect(reconnected.liveThinkingSince).toBe(continuous.liveThinkingSince);
   });
 });

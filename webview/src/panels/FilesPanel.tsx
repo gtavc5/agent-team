@@ -9,13 +9,14 @@ import {
 } from "react";
 import { toJsxRuntime } from "hast-util-to-jsx-runtime";
 import { Fragment, jsx, jsxs } from "react/jsx-runtime";
-import { highlightTree } from "../chat/highlight";
-import { copyText } from "../chat/clipboard";
+import { highlightTree } from "../ui/highlight";
+import { copyText } from "../ui/clipboard";
 import { ImagePathContext, MdBlock } from "../chat/markdown";
-import { FileOpenContext, splitFileRef, WIN_DRIVE, type FileRef } from "../chat/fileRef";
-import { formatSize, utf8Length } from "../format";
-import { tPanel, usePanelT } from "../i18n/panels";
-import { FileIcon, Icon } from "./Icon";
+import { FileOpenContext, splitFileRef, WIN_DRIVE, type FileRef } from "../ui/fileRef";
+import { formatSize, utf8Length } from "../ui/format";
+import { FileIcon } from "./FileIcon";
+import { tPanel, usePanelT } from "../ui/i18n/panels";
+import { Icon } from "../ui/Icon";
 import { CopyImageButton, ImagePreview, useImagePreview } from "./ImagePreview";
 import {
   ChangeCount,
@@ -271,7 +272,7 @@ function DirView({
           onClick={() => open(`${base}${sep}${e.name}`)}
         >
           <FileIcon name={e.name} dir={e.dir} />
-          <span className="dir-entry-name">
+          <span className="clip dir-entry-name">
             {e.name}
             {e.dir && <span className="dir-slash">/</span>}
           </span>
@@ -367,6 +368,8 @@ export function FilesPanel({
   const rawUrl = (p: string) =>
     `api/file/raw?ws=${encodeURIComponent(wsId)}&path=${encodeURIComponent(p)}${literal}`;
   const raw = rawUrl(path);
+  const filename = path.split(/[\\/]/).pop() || path;
+  const downloadHref = raw + "&download=1";
   const image = useImagePreview(raw, !changesOn && view?.kind === "image" ? view.size : null);
   const isMarkdown = view?.kind === "text" && languageFor(path) === "markdown";
   const go = (next: FileRef) => {
@@ -441,7 +444,7 @@ export function FilesPanel({
               <Icon name="up" />
             </button>
           )}
-          <span className="fp-path" title={shown}>
+          <span className="clip fp-path" title={shown}>
             <bdi>
               {changed ? changed.path : changesOnly ? (root?.label ?? top) : t("changesTitle")}
             </bdi>
@@ -493,9 +496,10 @@ export function FilesPanel({
     );
   }
 
+  const canDownload = view != null && view.kind !== "dir";
   return (
     <div className="files-panel">
-      <div className={view?.kind === "image" ? "fp-bar fp-image-bar" : "fp-bar"}>
+      <div className={canDownload ? "fp-bar fp-download-bar" : "fp-bar"}>
         <button
           className="fp-btn fp-up"
           title={t("parentFolderTitle")}
@@ -518,7 +522,7 @@ export function FilesPanel({
             ))}
           </select>
         )}
-        <span className="fp-path" title={path}>
+        <span className="clip fp-path" title={path}>
           <bdi>{shownPath(path, root, roots.length > 1)}</bdi>
         </span>
         {isMarkdown && (
@@ -540,10 +544,15 @@ export function FilesPanel({
           {copied ? t("copied") : view?.kind === "image" ? t("copyPathTitle") : t("copy")}
         </button>
         {view?.kind === "image" && <CopyImageButton key={raw} raw={raw} preview={image} />}
-        {view && view.kind !== "dir" && (
-          <a className="fp-btn" href={raw} target="_blank" rel="noopener noreferrer">
-            {t("rawFile")}
-          </a>
+        {canDownload && (
+          <>
+            <a className="fp-btn" href={downloadHref} download={filename}>
+              {t("downloadFile")}{" "}
+            </a>
+            <a className="fp-btn" href={raw} target="_blank" rel="noopener noreferrer">
+              {t("rawFile")}
+            </a>
+          </>
         )}
         <button
           className="fp-btn fp-toggle"
@@ -578,7 +587,14 @@ export function FilesPanel({
             })}
           </div>
         )}
-        {view?.kind === "image" && <ImagePreview preview={image} alt={path} />}
+        {view?.kind === "image" && (
+          <ImagePreview
+            downloadHref={downloadHref}
+            filename={filename}
+            preview={image}
+            alt={path}
+          />
+        )}
         {view?.kind === "binary" && (
           <div className="file-note">
             {t("binaryFilePrefix", { size: formatSize(view.size) })}

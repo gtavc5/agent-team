@@ -9,7 +9,7 @@ import { formatPiToolUse } from "../../src/session/pi-tool-format";
 import type { StreamEvent } from "../../src/session/types";
 import { childTrace, historyMessage as msg, setupHistory } from "./helpers/history";
 import { testDirectory } from "./helpers/temp-directory";
-import type { MessageStatus } from "../../src/workspace/workspace";
+import type { MessageStatus } from "../../src/session/types";
 
 describe("history index version 5", () => {
   it("rebuilds an existing v4 index and restores its entries from history", () => {

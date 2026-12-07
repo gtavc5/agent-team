@@ -1,6 +1,6 @@
-import { useWorkspaceT } from "../i18n/workspace";
+import { useWorkspaceT } from "../ui/i18n/workspace";
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import type { Workspace } from "../state/useServer";
+import type { Workspace } from "../domain/client";
 import {
   canFoldIdleWorkers,
   canFoldWorker,
@@ -158,7 +158,9 @@ export function WorkerFoldRows({
               <span className="events-toggle" aria-hidden="true">
                 ▸
               </span>
-              <span className="ws-idle-label">{tr("idleSessions", { count: idle.length })}</span>
+              <span className="ws-idle-label clip">
+                {tr("idleSessions", { count: idle.length })}
+              </span>
             </button>
             {foldable.length > 0 && (
               <button

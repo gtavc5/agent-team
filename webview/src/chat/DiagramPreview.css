@@ -6,37 +6,21 @@
   --diagram-status-end: calc(
     2 * var(--diagram-action-width) + 2 * var(--diagram-action-gap) + var(--diagram-action-inset)
   );
+  & > pre[hidden] {
+    display: none;
+  }
 }
-
-.code-block--diagram > pre[hidden] {
-  display: none;
-}
-
 .code-block .code-block-actions {
   display: flex;
   align-items: center;
   gap: var(--diagram-action-gap);
-}
-
-.code-block .code-block-actions .copy-btn {
-  position: static;
-  flex: none;
-  width: var(--diagram-action-width);
-  margin: 0;
-}
-
-@media (hover: none) {
-  .code-block.code-block--diagram {
-    --diagram-action-width: 28px;
-    /* Leave room for both enlarged touch targets. */
-    --diagram-action-gap: 10px;
-    --code-copy-end: calc(var(--diagram-status-end) + 1px);
-  }
-  .code-block .code-block-actions .copy-btn {
-    position: relative;
+  & .copy-btn {
+    position: static;
+    flex: none;
+    width: var(--diagram-action-width);
+    margin: 0;
   }
 }
-
 .diagram-preview {
   max-width: 100%;
   padding: 10px 12px;
@@ -46,42 +30,35 @@
   background: var(--bg-tertiary);
   color: var(--text-primary);
   line-height: 1.5;
+  & > svg {
+    display: block;
+    max-width: none;
+    height: auto;
+    margin: 0 auto;
+  }
 }
-
-.diagram-preview > svg {
-  display: block;
-  max-width: none;
-  height: auto;
-  margin: 0 auto;
-}
-
 .diagram-reservation::before {
   content: "";
   display: block;
   inline-size: var(--diagram-width);
   block-size: var(--diagram-height);
 }
-
-.diagram-preview--mermaid text {
-  fill: var(--text-primary) !important;
-  font-family: var(--font-mono) !important;
+.diagram-preview--mermaid {
+  & text {
+    fill: var(--text-primary) !important;
+    font-family: var(--font-mono) !important;
+  }
+  & .edgeLabel rect.background {
+    opacity: 1 !important;
+  }
 }
-
-/* Keep the connector from showing through the label it describes. */
-.diagram-preview--mermaid .edgeLabel rect.background {
-  opacity: 1 !important;
-}
-
-/* The renderer supplies theme-aware default marks. Only the canvas needs
-   clearing here; explicit node, edge and label colors stay untouched. */
-.diagram-preview--graphviz > svg > g > polygon[fill="white" i],
-.diagram-preview--graphviz > svg > g > polygon[fill="#fff" i],
-.diagram-preview--graphviz > svg > g > polygon[fill="#ffffff" i] {
+.diagram-preview--graphviz
+  > svg
+  > g
+  > polygon:is([fill="white" i], [fill="#fff" i], [fill="#ffffff" i]) {
   fill: transparent;
 }
-
 .diagram-preview-status {
-  /* Neither source nor the sticky actions should move while rendering. */
   position: absolute;
   top: var(--diagram-action-inset);
   right: var(--diagram-status-end);
@@ -94,17 +71,26 @@
   color: var(--text-muted);
   font-size: var(--fs-meta);
   line-height: 16px;
+  &:not(:empty) {
+    padding: 3px 6px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+  }
 }
-
-.diagram-preview-status:not(:empty) {
-  padding: 3px 6px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-elevated);
-}
-
 .diagram-preview-error {
   margin: 4px 0;
   font-size: var(--fs-meta);
   color: var(--error);
   overflow-wrap: anywhere;
+}
+
+@media (hover: none) {
+  .code-block--diagram.code-block {
+    --diagram-action-width: 28px;
+    --diagram-action-gap: 10px;
+    --code-copy-end: calc(var(--diagram-status-end) + 1px);
+  }
+  .code-block .code-block-actions .copy-btn {
+    position: relative;
+  }
 }

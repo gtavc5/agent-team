@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
@@ -51,10 +51,35 @@ for (const backend of ["codex", "pi"] as Backend[]) {
         const result = await replay(backend, rec, fixture);
         if (backend === "pi") expect(fixture.verify).toBeTypeOf("function");
         fixture.verify?.(result);
-        await expect(transcript(result.messages, backend)).toMatchFileSnapshot(
-          path.join(SNAP_DIR, backend, `${name}.snap.md`),
-        );
+        await expect(
+          transcript(result.messages, backend, rec.header.model === "pi-e2e/scenario"),
+        ).toMatchFileSnapshot(path.join(SNAP_DIR, backend, `${name}.snap.md`));
       });
     });
   });
 }
+
+it("keeps the literal Windows image path and ignores a duplicated native completion", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  onTestFinished(() => {
+    vi.useRealTimers();
+  });
+  const tape = readRecording(recordingPath("codex", "view-image"));
+  const path = "C:\\captures\\one.png";
+  tape.entries = tape.entries.flatMap<(typeof tape.entries)[number]>((e) => {
+    if (!("frame" in e)) return [e];
+    const frame = e.frame as {
+      method?: string;
+      params?: { item?: { type: string; path: string } };
+    };
+    if (frame.params?.item?.type !== "imageView") return [e];
+    frame.params.item.path = path;
+    return frame.method === "item/completed" ? [e, e] : [e];
+  });
+  const r = await replay("codex", tape, await loadFixture("codex", "view-image"));
+  const events = r.events.filter((e) => e.kind === "tool_use" || e.kind === "tool_result");
+  expect(events).toMatchObject([
+    { kind: "tool_use", content: `**ViewImage** \`${path}\`` },
+    { kind: "tool_result", content: "", durationMs: 1 },
+  ]);
+});

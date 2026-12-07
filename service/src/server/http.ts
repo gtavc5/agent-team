@@ -14,7 +14,7 @@ import { statsRequest } from "../usage/session-stats";
 import { PushStore, SubscriptionLimit } from "../push/store";
 import { InvalidSubscription } from "../push/transport";
 import type { Auth } from "./auth";
-import { formatReport, type RuntimeReport } from "../config/diagnostics";
+import { formatReport, type RuntimeReport } from "./diagnostics";
 import { NotRegularFile, readFileView, resolveFilePath } from "../repo/files";
 import { changes, fileDiff, NotARepository } from "../repo/diff";
 import { openInVSCode, VSCodeUnavailable } from "../repo/vscode";
@@ -48,6 +48,17 @@ const MIME: Record<string, string> = {
   ".bmp": "image/bmp",
 };
 
+type Disposition = "inline" | "attachment";
+
+function contentDisposition(disposition: Disposition, filename: string): string {
+  const fallback = filename.replace(/[^ -~]|["\\/%;]/g, "_");
+  const encoded = encodeURIComponent(filename).replace(
+    /['()*]/g,
+    (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase(),
+  );
+  return `${disposition}; filename="${fallback}"; filename*=UTF-8''${encoded}`;
+}
+
 const GZIP_EXTS = new Set([".js", ".css", ".html", ".json", ".svg", ".webmanifest", ".wasm"]);
 
 // Everything that is not the WebSocket: login, the app bundle, uploads,
@@ -55,8 +66,8 @@ const GZIP_EXTS = new Set([".js", ".css", ".html", ".json", ".svg", ".webmanifes
 export class HttpHandler {
   // Pre-compressed static assets (the JS bundle is ~600 KB raw; gzip is
   // roughly a quarter of that). Cached by path + mtime.
-  private gzipCache = new Map<string, { mtimeMs: number; data: Buffer }>();
-  private cachedBuildId: string | null = null;
+  private gzipCache = new Map<string, { mtimeMs: number; data: Buffer; buildId?: string }>();
+  private cachedBuildId: { mtimeMs: number; id: string } | null = null;
 
   constructor(
     private auth: Auth,
@@ -225,14 +236,28 @@ export class HttpHandler {
       const extension = path.extname(target);
       const ext = upload ? extension.toLowerCase() : extension;
       res.setHeader("Content-Type", MIME[ext] ?? "application/octet-stream");
+      const isIndexHtml = !upload && (pathname === "/" || pathname === "/index.html");
       if (upload) {
-        res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+        if (url.searchParams.get("download") === "1") {
+          const name = path.win32
+            .basename(url.searchParams.get("name") ?? "")
+            .replace(/[\p{Cc}\p{Bidi_Control}]/gu, "")
+            .trimEnd()
+            .replace(/^[.\s]+/, "");
+          res.setHeader(
+            "Content-Disposition",
+            contentDisposition("attachment", name || path.basename(target)),
+          );
+          res.setHeader("Cache-Control", "no-store");
+        } else res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
         // Uploaded .html/.svg would otherwise run script on the app's origin.
         res.setHeader("Content-Security-Policy", "sandbox");
         res.setHeader("X-Content-Type-Options", "nosniff");
       } else if (pathname === "/sw.js") {
         res.setHeader("Cache-Control", "no-cache");
         res.setHeader("Service-Worker-Allowed", "./");
+      } else if (isIndexHtml || pathname === "/manifest.webmanifest") {
+        res.setHeader("Cache-Control", "no-cache");
       } else if (pathname.startsWith("/assets/")) {
         // Everything under assets/ is content-hashed by Vite (JS, CSS, fonts).
         res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
@@ -240,6 +265,10 @@ export class HttpHandler {
         // Not content-hashed, so not immutable; a day spares the home-screen
         // app a re-download on every cold start.
         res.setHeader("Cache-Control", "public, max-age=86400");
+      }
+      if (isIndexHtml) {
+        this.serveIndexHtml(target, req.headers["accept-encoding"], res);
+        return;
       }
       const gz = !upload && this.gzipped(target, ext, req.headers["accept-encoding"]);
       if (gz) {
@@ -336,14 +365,19 @@ export class HttpHandler {
   // Identifies the served bundle; a client that reconnects and sees a
   // different id reloads itself (home-screen apps never reload on their own).
   buildId(): string {
-    if (this.cachedBuildId) return this.cachedBuildId;
+    const indexPath = path.join(this.webDir, "index.html");
     try {
-      const html = fs.readFileSync(path.join(this.webDir, "index.html"), "utf-8");
-      this.cachedBuildId = crypto.createHash("sha1").update(html).digest("hex").slice(0, 12);
+      const mtimeMs = fs.statSync(indexPath).mtimeMs;
+      if (this.cachedBuildId && this.cachedBuildId.mtimeMs === mtimeMs) {
+        return this.cachedBuildId.id;
+      }
+      const html = fs.readFileSync(indexPath, "utf-8");
+      const id = crypto.createHash("sha1").update(html).digest("hex").slice(0, 12);
+      this.cachedBuildId = { mtimeMs, id };
+      return id;
     } catch {
-      this.cachedBuildId = String(process.pid);
+      return String(process.pid);
     }
-    return this.cachedBuildId;
   }
 
   // File preview: a view (listing, text, or what kind of file it is) as JSON,
@@ -353,17 +387,22 @@ export class HttpHandler {
   // and only its notes and repository are read.
   private handleFile(url: URL, raw: boolean, res: http.ServerResponse): void {
     const input = url.searchParams.get("path") ?? "";
+    const disposition = raw
+      ? url.searchParams.get("download") === "1"
+        ? "attachment"
+        : "inline"
+      : null;
     const literalPath = url.searchParams.get("literal") === "1";
     const project = url.searchParams.get("project");
     if (project === null) {
       const found = this.workspacePath(url.searchParams.get("ws") ?? "", input, literalPath);
-      return this.sendFile(found.abs, raw, res, undefined, found.ref);
+      return this.sendFile(found.abs, disposition, res, undefined, found.ref);
     }
     this.projectPath(project, input).then(
       (found) =>
         "status" in found
           ? json(res, found.status, { error: found.error })
-          : this.sendFile(found.abs, raw, res, found.candidates, found.ref),
+          : this.sendFile(found.abs, disposition, res, found.candidates, found.ref),
       (e: unknown) => json(res, 500, { error: errorMessage(e) }),
     );
   }
@@ -400,7 +439,7 @@ export class HttpHandler {
   // for a shorthand), and `candidates`, what a path not there may mean.
   private sendFile(
     abs: string,
-    raw: boolean,
+    disposition: Disposition | null,
     res: http.ServerResponse,
     candidates?: string[],
     ref?: string,
@@ -423,7 +462,7 @@ export class HttpHandler {
         JSON.stringify({ error, path: abs, ...(status === 404 && candidates && { candidates }) }),
       );
     };
-    if (raw) return this.sendRaw(abs, res, fail);
+    if (disposition) return this.sendRaw(abs, disposition, res, fail);
     readFileView(abs).then((view) => {
       res.setHeader("Content-Type", "application/json; charset=utf-8");
       res.setHeader("Cache-Control", "no-store");
@@ -526,7 +565,12 @@ export class HttpHandler {
 
   // Headers go out only once the file is open, so an unreadable file is
   // still an error response; a cancelled download closes the file.
-  private sendRaw(abs: string, res: http.ServerResponse, fail: (e: unknown) => void): void {
+  private sendRaw(
+    abs: string,
+    disposition: Disposition,
+    res: http.ServerResponse,
+    fail: (e: unknown) => void,
+  ): void {
     fs.promises.stat(abs).then((stat) => {
       if (!stat.isFile()) return fail(new NotRegularFile());
       const stream = fs.createReadStream(abs);
@@ -547,8 +591,7 @@ export class HttpHandler {
         if (ext !== ".pdf") res.setHeader("Content-Security-Policy", "sandbox");
         res.setHeader("X-Content-Type-Options", "nosniff");
         res.setHeader("Cache-Control", "no-store");
-        const name = encodeURIComponent(path.basename(abs));
-        res.setHeader("Content-Disposition", `inline; filename*=UTF-8''${name}`);
+        res.setHeader("Content-Disposition", contentDisposition(disposition, path.basename(abs)));
         pipeline(stream, res, () => {});
       });
     }, fail);
@@ -605,16 +648,41 @@ export class HttpHandler {
     });
   }
 
+  private serveIndexHtml(
+    target: string,
+    acceptEncoding: string | string[] | undefined,
+    res: http.ServerResponse,
+  ): void {
+    const buildId = this.buildId();
+    res.setHeader("Vary", "Accept-Encoding");
+    if (acceptsGzip(acceptEncoding)) {
+      const mtimeMs = fs.statSync(target).mtimeMs;
+      const cached = this.gzipCache.get(target);
+      if (cached && cached.mtimeMs === mtimeMs && cached.buildId === buildId) {
+        res.setHeader("Content-Encoding", "gzip");
+        res.setHeader("Content-Length", cached.data.length);
+        res.end(cached.data);
+        return;
+      }
+      const body = Buffer.from(injectBuildId(fs.readFileSync(target, "utf-8"), buildId), "utf-8");
+      const gz = zlib.gzipSync(body, { level: 6 });
+      this.gzipCache.set(target, { mtimeMs, data: gz, buildId });
+      res.setHeader("Content-Encoding", "gzip");
+      res.setHeader("Content-Length", gz.length);
+      res.end(gz);
+      return;
+    }
+    const body = Buffer.from(injectBuildId(fs.readFileSync(target, "utf-8"), buildId), "utf-8");
+    res.setHeader("Content-Length", body.length);
+    res.end(body);
+  }
+
   private gzipped(
     file: string,
     ext: string,
     acceptEncoding: string | string[] | undefined,
   ): Buffer | null {
-    if (!GZIP_EXTS.has(ext)) return null;
-    const accept = Array.isArray(acceptEncoding)
-      ? acceptEncoding.join(",")
-      : (acceptEncoding ?? "");
-    if (!/\bgzip\b/.test(accept)) return null;
+    if (!GZIP_EXTS.has(ext) || !acceptsGzip(acceptEncoding)) return null;
     const mtimeMs = fs.statSync(file).mtimeMs;
     const cached = this.gzipCache.get(file);
     if (cached && cached.mtimeMs === mtimeMs) return cached.data;
@@ -622,6 +690,22 @@ export class HttpHandler {
     this.gzipCache.set(file, { mtimeMs, data });
     return data;
   }
+}
+
+function acceptsGzip(acceptEncoding: string | string[] | undefined): boolean {
+  const accept = Array.isArray(acceptEncoding) ? acceptEncoding.join(",") : (acceptEncoding ?? "");
+  return /\bgzip\b/.test(accept);
+}
+
+function injectBuildId(html: string, buildId: string): string {
+  const tag = `<meta name="yaat-build" content="${buildId}" />`;
+  if (/<head(?:\s[^>]*)?>/i.test(html)) {
+    return html.replace(/<head(?:\s[^>]*)?>/i, (match) => `${match}\n    ${tag}`);
+  }
+  if (/<html(?:\s[^>]*)?>/i.test(html)) {
+    return html.replace(/<html(?:\s[^>]*)?>/i, (match) => `${match}<head>${tag}</head>`);
+  }
+  return `${tag}${html}`;
 }
 
 function collectBody(

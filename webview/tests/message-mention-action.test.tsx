@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, expect, it, vi } from "vitest";
 import type { ComponentProps } from "react";
 import { MessageItem } from "../src/chat/messages";
-import { resetLocaleForTests, setServerLanguage } from "../src/i18n";
+import { resetLocaleForTests, setServerLanguage } from "../src/ui/i18n";
 import { agent, message } from "./helpers/fixtures";
 
 const alice = agent("a1", { name: "Alice" });

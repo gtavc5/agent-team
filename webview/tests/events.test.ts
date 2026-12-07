@@ -1,6 +1,8 @@
 // @vitest-environment node
 import { describe, it, expect } from "vitest";
 import { splitEvents, timelineBlocks, hasOutstandingSubagents } from "../src/chat/events";
+import { originLabel as chatOriginLabel } from "../src/chat/messages";
+import { originLabel } from "../src/workspace/originLabel";
 import { streamEvent as ev, subagentEvent } from "./helpers/fixtures";
 
 const start = (taskId: string) =>
@@ -80,13 +82,13 @@ describe("timelineBlocks", () => {
       read,
       tool("mcp__panel__start_session"),
       impostor,
-      tool("mcp__panel__message_session"),
+      tool("mcp__panel__manage_session"),
     ];
     expect(timelineBlocks(events)).toMatchObject([
       { kind: "steps", events: [read] },
       { kind: "action", action: "start_session" },
       { kind: "steps", events: [impostor] },
-      { kind: "action", action: "message_session" },
+      { kind: "action", action: "manage_session" },
     ]);
     expect(splitEvents(events).regular).toEqual([read, impostor]);
   });
@@ -102,4 +104,13 @@ describe("timelineBlocks", () => {
     expect(stopped).not.toBe(completed);
     expect(stopped?.subagent?.status).toBe("stopped");
   });
+});
+
+it("shares the localized originLabel and re-exports it for chat callers", () => {
+  expect(chatOriginLabel).toBe(originLabel);
+  const origin = { workspaceId: "workspace", name: "Alpha" };
+  expect(originLabel({ ...origin, role: "lead" })).toBe("Lead");
+  expect(originLabel({ ...origin, role: "worker" })).toBe("Alpha");
+  expect(originLabel({ ...origin, role: "peer" })).toBe("Alpha (lead)");
+  expect(originLabel({ ...origin, role: "panel" })).toBe("Panel: Alpha");
 });

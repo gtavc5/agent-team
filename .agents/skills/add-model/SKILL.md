@@ -11,6 +11,6 @@ Pi models come from the running model catalog, not `MODEL_OPTIONS`. Use the full
 
 ## Native Codex
 
-Verify the **pinned** `@openai/codex` binary from `service/package.json`, not a `codex` on `PATH`. Presence in `MODEL_OPTIONS` does not prove the account can run a model. Check `~/.codex/models_cache.json` for visible slugs and supported reasoning levels. If a binary bump is needed, install the exact version into the service workspace, compare the generated experimental app-server types with `service/src/session/codex-rpc.ts`, and capture relevant protocol fixtures again (capture-sdk skill).
+The service resolves the executable in `service/src/config/codex-binary.ts`. Verify the **pinned** `@openai/codex` binary from `service/package.json`, not a `codex` on `PATH`. Presence in `MODEL_OPTIONS` does not prove the account can run a model. Check `~/.codex/models_cache.json` for visible slugs and supported reasoning levels. If a binary bump is needed, install the exact version into the service workspace, compare the generated experimental app-server types with `service/src/session/codex-rpc.ts`, and capture relevant protocol fixtures again (capture-sdk skill).
 
 One `npm run smoke:codex -- <slug> <effort>` exercises the actual binary through `CodexSession` and spends account quota. Do not loop or parallelize it. For a retired native ID, retain any option metadata needed to resume existing agents, but remove it from the picker. Cover routing/options edits in `service/tests/unit/presets.test.ts`. A live service restart is a separate permission (deploy skill).

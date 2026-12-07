@@ -1,17 +1,23 @@
 // @module-tag mixed-tier
 // The real Server in-process over a seeded data dir, with in-memory sessions.
 import { deferred } from "./helpers/async";
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from "vitest";
 import * as fs from "fs";
-import { savedAgent as agent, serverDirectories, watchClient } from "./helpers/seeded-server";
+import {
+  connectClient,
+  savedAgent as agent,
+  serverDirectories,
+  watchClient,
+} from "./helpers/seeded-server";
 import * as net from "node:net";
-import { ChildProcess } from "node:child_process";
 import { DeployControl } from "../../src/server/deploy-control";
 import * as path from "path";
 import WebSocket from "ws";
-import type { Message, WorkspaceState, AgentState } from "../../src/workspace/workspace";
+import { Workspace } from "../../src/workspace/workspace";
+import type { Message, WorkspaceState, AgentState } from "../../src/workspace/types";
 import type { Project } from "../../src/project/store";
 import type { Objective } from "../../src/project/objectives";
+import { workspaceRegistry } from "./helpers/workspace-fixture";
 import { workerBoardToolNames } from "./helpers/project-scenarios";
 
 import { yaatLayout } from "../../src/storage/layout";
@@ -27,17 +33,15 @@ import {
   saveIndex,
   saveWorkspace,
 } from "../../src/workspace/state";
-import type { PiAvailableModel, PromptEnvelope, SessionConfig } from "../../src/session/types";
+import type { SessionConfig } from "../../src/session/types";
 import * as codex from "../../src/session/codex";
 import { LocalHost } from "../../src/session/host";
-import { PanelBridge } from "../../src/session/panel-bridge";
 import { PiSession } from "../../src/session/pi";
 import { PiRpcClient } from "../../src/session/pi-rpc";
-import { piSessionWire, piSpawnArg } from "./helpers/pi-test-scenarios";
-import { piIdleState, piReadyReport } from "./helpers/pi-wire-harness";
+import { PiRpcPlayer } from "../snap/pi-rpc-player";
 import { NATIVE_CODEX, type QuotaState } from "../../src/quota/schema";
 import { ACP, ACP_PREPARE_STEP } from "../../src/session/acp/auth";
-import { FakeSession } from "./fakes";
+import { RecordingSession, FakeSession } from "./fakes";
 import { historyMessage, userMessage } from "./helpers/history";
 import {
   frameOfType,
@@ -48,42 +52,12 @@ import {
   type Frame,
 } from "./helpers/workspace-test-frames";
 
-let launches: TestSession[] = [];
-let sessionsByAgent = new Map<string, TestSession>();
+let launches: FakeSession[] = [];
+let sessionsByAgent = new Map<string, FakeSession>();
 const ENV_KEYS = ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"];
 let savedEnv: Record<string, string | undefined>;
 const seededDirs = new Set<string>();
 const stopClients = new Set<() => Promise<void>>();
-
-class TestSession extends FakeSession {
-  availableModels: PiAvailableModel[] = [];
-  setPiConfig =
-    this.config.backend === "pi"
-      ? vi.fn((config: Partial<SessionConfig>) => Object.assign(this.config, config))
-      : undefined;
-
-  getAvailableModels() {
-    return this.availableModels;
-  }
-
-  override send(input: string | PromptEnvelope) {
-    if (!this.sent.length) launches.push(this);
-    return super.send(input);
-  }
-
-  override abort() {
-    this.isRunning = false;
-  }
-
-  projectTool(name: string) {
-    return this.panelTools!.tools.find((tool) => tool.name === name)!;
-  }
-
-  emitTurn(event: { kind: "text_delta" | "result"; content: string }) {
-    if (event.kind === "result") this.isRunning = false;
-    this.emit("event", event);
-  }
-}
 
 function authenticatedCodex(accountType: "apiKey" | "chatgpt") {
   return {
@@ -102,16 +76,25 @@ beforeEach(() => {
   launches = [];
   sessionsByAgent = new Map();
   vi.spyOn(codex, "probeCodexAuth").mockResolvedValue(authenticatedCodex("apiKey"));
-  vi.spyOn(LocalHost.prototype, "createSession").mockImplementation((id, config) => {
-    const s = new TestSession(config);
-    sessionsByAgent.set(id, s);
-    return s;
+  vi.spyOn(FakeSession.prototype, "send").mockImplementation(function (this: FakeSession, input) {
+    if (!this.sent.length) launches.push(this);
+    return RecordingSession.prototype.send.call(this, input);
   });
-  vi.spyOn(LocalHost.prototype, "restoreSession").mockImplementation((id, state) => {
-    const s = new TestSession(state.config);
-    sessionsByAgent.set(id, s);
-    return s;
-  });
+  const register = (id: string, config: SessionConfig) => {
+    const session = new FakeSession(config);
+    session.abort = () => {
+      session.isRunning = false;
+    };
+    session.on("event", (e: { kind: string }) => {
+      if (e.kind === "result") session.isRunning = false;
+    });
+    sessionsByAgent.set(id, session);
+    return session;
+  };
+  vi.spyOn(LocalHost.prototype, "createSession").mockImplementation(register);
+  vi.spyOn(LocalHost.prototype, "restoreSession").mockImplementation((id, state) =>
+    register(id, state.config),
+  );
 });
 
 afterEach(async () => {
@@ -141,16 +124,7 @@ function capturePushes() {
     .mockResolvedValue({ accepted: 0, expired: 0, failed: 0, errors: {} });
 }
 
-function trackStartSessionDescription() {
-  const setPanelTools = vi.spyOn(TestSession.prototype, "setPanelTools");
-  return () =>
-    setPanelTools.mock.calls
-      .map(([set]) => set?.tools.find((tool) => tool.name === "start_session")?.description)
-      .filter((description) => description !== undefined)
-      .at(-1);
-}
-
-function holdFirstSend(leadSession: TestSession): () => void {
+function holdFirstSend(leadSession: FakeSession): () => void {
   const origSend = leadSession.send.bind(leadSession);
   const gate = deferred();
   vi.spyOn(leadSession, "send").mockImplementationOnce(async (input) => {
@@ -412,7 +386,7 @@ describe("server project boundaries", () => {
     expect(status.blockers).toMatchObject({ workspaces: 1 });
     const seal = { ...status, cmd: "seal", deployId: "job" };
     expect(await rpc(seal)).toMatchObject({ sealed: false });
-    launches[0].emitTurn({ kind: "result", content: "" });
+    launches[0].emit("event", { kind: "result", content: "" });
     await vi.waitFor(async () =>
       expect((await rpc({ cmd: "status" })).blockers).toMatchObject({ workspaces: 0 }),
     );
@@ -438,28 +412,14 @@ describe("server project boundaries", () => {
       vi.spyOn(LocalHost.prototype, "discoverPiModels").mockResolvedValue([]);
       useRecoveryClock();
       const dirs = seed({ piWorkers: true });
+      const player = new PiRpcPlayer(dirs.base, "mock/test", 100);
+      onTestFinished(() => player.close());
       const exited = vi.fn();
-      const spawn = vi.spyOn(PiRpcClient, "spawn").mockImplementation((options = {}) => {
-        const id = piSpawnArg(options, "--session-id", "");
-        const { stdin, stdout } = piSessionWire({
-          state: piIdleState(id, path.join(dirs.base, "worker.jsonl")),
-          models: [{ provider: "mock", id: "test" }],
-          commands: [],
-          stats: {},
-        });
-        const child = new ChildProcess();
-        stdin.once("finish", () => {
-          Object.assign(child, { exitCode: 0 });
-          child.emit("exit", 0, null);
-          stdout.once("end", () => {
-            exited();
-            child.emit("close", 0, null);
-          });
-          stdout.end();
-        });
-        return new PiRpcClient({ stdin, stdout, child });
+      const spawn = vi.spyOn(PiRpcClient, "spawn").mockImplementation((options) => {
+        const rpc = player.connect(options!);
+        rpc["transport"].child!.once("close", exited);
+        return rpc;
       });
-      vi.spyOn(PanelBridge.prototype, "waitForReady").mockResolvedValue(piReadyReport("worker"));
 
       const { server, rpc } = await dirs.start(true);
       expect(server["projects"].get("proj-1")?.status).toBe("active");
@@ -548,7 +508,7 @@ describe("server project boundaries", () => {
       for (let i = 0; i < foreground.length; i++) {
         expect(session.sent).toEqual(foreground.slice(0, i + 1));
         expect(w.messages.some((m) => m.triggerId)).toBe(false);
-        session.emitTurn({ kind: "result", content: "done" });
+        session.emit("event", { kind: "result", content: "done" });
         await vi.advanceTimersByTimeAsync(1);
       }
       expect(session.sent).toEqual([...foreground, "[Scheduled follow-up]\nfollow up"]);
@@ -562,7 +522,7 @@ describe("server project boundaries", () => {
       expect(ledger(base)[0].status).toBe("dispatched");
       expect(ledger(base)[0].dispatchedAt).toBeTypeOf("number");
       expect(ledger(base)[0]).not.toHaveProperty("turnCompletedAt");
-      session.emitTurn({ kind: "result", content: "done" });
+      session.emit("event", { kind: "result", content: "done" });
       await vi.advanceTimersByTimeAsync(5);
       expect(w.deployBusy).toBe(false);
       expect(server["schedules"].list(workspaceId)).toEqual([]);
@@ -629,7 +589,7 @@ describe("server project boundaries", () => {
     second.send({ type: "schedule_send_now", workspaceId, id: items[0].id });
     await waitForLaunch(1, "explicit missed delivery");
     expect(launches[0].sent).toEqual(["[Scheduled follow-up]\nagent follow-up"]);
-    launches[0].emitTurn({ kind: "result", content: "done" });
+    launches[0].emit("event", { kind: "result", content: "done" });
     second.send({
       type: "schedule_create",
       workspaceId,
@@ -683,12 +643,12 @@ describe("server project boundaries", () => {
     await waitForLaunch(1, "cold start completed");
     expect(launches[0].sent).toHaveLength(1);
     expect(launches[0].sent[0]).toMatch(/delayed\.png\]\n\ncold start msg$/);
-    launches[0].emitTurn({ kind: "result", content: "" });
+    launches[0].emit("event", { kind: "result", content: "" });
     await until(
       () => launches[0].sent.includes("queued while cold"),
       "queued follow-up dispatched after cold start turn",
     );
-    launches[0].emitTurn({ kind: "result", content: "" });
+    launches[0].emit("event", { kind: "result", content: "" });
   });
 
   it("keeps the candidate fenced, journals a worker report, and dispatches only after verification", async () => {
@@ -751,8 +711,8 @@ describe("server project boundaries", () => {
     });
     expect(launches[0].sent).toEqual(["first prompt"]);
     expect(launches[0].panelTools?.tools.map((tool) => tool.name)).toContain("finish_task");
-    launches[0].emitTurn({ kind: "text_delta", content: "done" });
-    launches[0].emitTurn({ kind: "result", content: "" });
+    launches[0].emit("event", { kind: "text_delta", content: "done" });
+    launches[0].emit("event", { kind: "result", content: "" });
     await server.close();
     const saved = readState(base, "ws-live");
     expect(saved.projectLink).toMatchObject({ projectId: "proj-1", role: "worker" });
@@ -774,7 +734,8 @@ describe("server project boundaries", () => {
   const firstDispatchHint = `${onePreset}\nwhen_to_use="First dispatch hint"`;
 
   it("sends identities on init and refreshes preset names and hints in lead tools on config reload", async () => {
-    const startSessionDescription = trackStartSessionDescription();
+    const projectStatus = () =>
+      sessionsByAgent.get("a-lead")!.projectTool("project_status").handler({});
     const { writeConfig, start } = seed();
     const source = `[user]\nname="Ada"\n${firstDispatchHint}`;
     writeConfig(source);
@@ -783,8 +744,8 @@ describe("server project boundaries", () => {
       user: { name: "Ada" },
       presets: [{ name: "One" }],
     });
-    expect(startSessionDescription()).toContain('Presets: "One".');
-    expect(startSessionDescription()).toContain('Dispatch hints: "One": First dispatch hint.');
+    expect(await projectStatus()).toContain('Presets: "One".');
+    expect(await projectStatus()).toContain('Dispatch hints: "One": First dispatch hint.');
     writeConfig(
       source
         .replace("Ada", "Other")
@@ -799,12 +760,12 @@ describe("server project boundaries", () => {
         }),
       { timeout: 3500 },
     );
-    expect(startSessionDescription()).toContain('Presets: "Two".');
-    expect(startSessionDescription()).toContain('Dispatch hints: "Two": Second dispatch hint.');
-    expect(startSessionDescription()).not.toContain('"One"');
-    expect(startSessionDescription()).not.toContain("First dispatch hint");
+    expect(await projectStatus()).toContain('Presets: "Two".');
+    expect(await projectStatus()).toContain('Dispatch hints: "Two": Second dispatch hint.');
+    expect(await projectStatus()).not.toContain('"One"');
+    expect(await projectStatus()).not.toContain("First dispatch hint");
     writeConfig(`[user]\nname="Other"\n${onePreset.replace("One", "Two")}`);
-    await vi.waitFor(() => expect(startSessionDescription()).not.toContain("Dispatch hints:"), {
+    await vi.waitFor(async () => expect(await projectStatus()).not.toContain("Dispatch hints:"), {
       timeout: 3500,
     });
   });
@@ -815,8 +776,9 @@ describe("server project boundaries", () => {
     writeConfig(
       '[pi]\noffline = true\nexclude_packages = ["private-extension"]\n[pi.acp]\npermissions = "yolo"\n',
     );
-    await start();
-    const pi = sessionsByAgent.get("a-live")!;
+    vi.spyOn(LocalHost.prototype, "restoreSession").mockRestore();
+    const { server } = await start();
+    const pi = server["workspaces"].get("ws-live")!.resolveAgent()!.session;
     expect(pi.getState().config).toMatchObject({
       piOffline: true,
       piExcludePackages: ["private-extension"],
@@ -834,8 +796,9 @@ describe("server project boundaries", () => {
         }),
       { timeout: 3500 },
     );
-    expect(pi.setPiConfig).toHaveBeenCalledOnce();
-    expect(sessionsByAgent.get("a-lead")!.getState().config.piAcp).toBeUndefined();
+    expect(
+      server["workspaces"].get("ws-lead")!.resolveAgent()!.session.getState().config.piAcp,
+    ).toBeUndefined();
   });
 
   it("installs and refreshes standalone instructions on restore, detach, add and replace", async () => {
@@ -910,7 +873,7 @@ describe("server project boundaries", () => {
     }
   });
 
-  it("refreshes start_session models on unstarted/idle leads and defers running leads until idle", async () => {
+  it("refreshes project_status models on unstarted/idle leads and defers running leads until idle", async () => {
     vi.spyOn(LocalHost.prototype, "discoverPiModels").mockResolvedValue([
       {
         id: "antigravity-acp/claude-opus-4-6-thinking",
@@ -918,17 +881,14 @@ describe("server project boundaries", () => {
         modelId: "claude-opus-4-6-thinking",
       },
     ]);
-    const setPanelTools = vi.spyOn(TestSession.prototype, "setPanelTools");
     const { base, start, writeConfig } = seed();
     writeConfig("[pi]\n");
     const { send, prompt, waitForFrame } = await start();
     const leadSession = sessionsByAgent.get("a-lead")!;
     const liveSession = sessionsByAgent.get("a-live")!;
-    const startDescription = (session: TestSession) =>
-      session.panelTools?.tools.find((t) => t.name === "start_session")?.description ?? "";
-
+    const status = (session: FakeSession) => session.projectTool("project_status").handler({});
     // Boot-discovered Pi models reach the restored unstarted lead.
-    expect(startDescription(leadSession)).toContain("antigravity-acp/claude-opus-4-6-thinking");
+    expect(await status(leadSession)).toContain("antigravity-acp/claude-opus-4-6-thinking");
 
     // Create a second project whose lead stays unstarted/idle.
     const beforeIds = new Set(sessionsByAgent.keys());
@@ -940,38 +900,35 @@ describe("server project boundaries", () => {
     );
     const idleLeadId = [...sessionsByAgent.keys()].find((id) => !beforeIds.has(id))!;
     const idleLeadSession = sessionsByAgent.get(idleLeadId)!;
-    expect(startDescription(idleLeadSession)).toContain("antigravity-acp/claude-opus-4-6-thinking");
+    expect(await status(idleLeadSession)).toContain("antigravity-acp/claude-opus-4-6-thinking");
 
     // Start a turn on ws-lead so it is actively running.
     prompt("ws-lead", "hello");
     await waitForLaunch(1, "lead turn running");
-    setPanelTools.mockClear();
 
     // Discover a new Pi model while ws-lead is running.
-    liveSession.availableModels = [
-      {
-        id: "kimi-coding/k2p5",
-        provider: "kimi-coding",
-        modelId: "k2p5",
-      },
-    ];
+    Object.assign(liveSession, {
+      getAvailableModels: () => [
+        {
+          id: "kimi-coding/k2p5",
+          provider: "kimi-coding",
+          modelId: "k2p5",
+        },
+      ],
+    });
     liveSession.emit("commands", []);
     await waitForFrame("models_update", "models_update broadcast", (f) =>
       (f.models as Array<{ id: string }>).some((m) => m.id === "kimi-coding/k2p5"),
     );
 
     // The unstarted/idle lead updates immediately; the running lead is untouched mid-turn.
-    expect(startDescription(idleLeadSession)).toContain("kimi-coding/k2p5");
-    expect(setPanelTools.mock.instances.filter((inst) => inst === leadSession)).toHaveLength(0);
-    expect(startDescription(leadSession)).not.toContain("kimi-coding/k2p5");
+    expect(await status(idleLeadSession)).toContain("kimi-coding/k2p5");
+    expect(await status(leadSession)).not.toContain("kimi-coding/k2p5");
 
     // Once the running lead finishes its turn and becomes idle, its tools refresh.
-    launches[0].emitTurn({ kind: "result", content: "done" });
-    await until(
-      () => startDescription(leadSession).includes("kimi-coding/k2p5"),
-      "lead tools refreshed on idle",
-    );
-    expect(startDescription(leadSession)).toContain("kimi-coding/k2p5");
+    launches[0].emit("event", { kind: "result", content: "done" });
+    await vi.waitFor(async () => expect(await status(leadSession)).toContain("kimi-coding/k2p5"));
+    expect(await status(leadSession)).toContain("kimi-coding/k2p5");
   });
 
   it("re-attaches the panel tools and delivers to an archived worker without losing its history", async () => {
@@ -989,10 +946,9 @@ describe("server project boundaries", () => {
 
     prompt("ws-lead", "hello");
     await waitForLaunch(1, "lead query");
-    const reply = await launches[0].projectTool("message_session").handler({
-      session_id: "ws-w",
-      message: "please rebase",
-    });
+    const reply = await launches[0]
+      .projectTool("manage_session")
+      .handler({ action: "message", session_id: "ws-w", message: "please rebase" });
     expect(reply).toBe('Sent to "worker".');
     await waitForLaunch(2, "worker query");
     expect(launches[1].panelTools?.tools.map((t) => t.name)).toEqual(workerBoardToolNames);
@@ -1019,7 +975,7 @@ describe("server project boundaries", () => {
       const { base, frames, port, prompt, send } = await startSeeded();
       const workspaceId = "ws-live";
       const worker = sessionsByAgent.get("a-live")!;
-      const dispatch = sessionsByAgent.get("a-lead")!.projectTool("message_session");
+      const dispatch = sessionsByAgent.get("a-lead")!.projectTool("manage_session");
       const isAttention = workspaceFrame("workspace_attention", workspaceId);
       for (const [message, unread] of [
         ["Lead task", 0],
@@ -1031,7 +987,7 @@ describe("server project boundaries", () => {
         const count = worker.sent.length;
         if (message === "User question") prompt(workspaceId, message);
         else {
-          await dispatch.handler({ session_id: workspaceId, message });
+          await dispatch.handler({ action: "message", session_id: workspaceId, message });
           await vi.advanceTimersByTimeAsync(START_SPACING_MS);
         }
         await until(() => worker.sent.length > count, message);
@@ -1045,8 +1001,8 @@ describe("server project boundaries", () => {
         }
         const before = frames.length;
         const updated = () => frames.slice(before).find(isAttention);
-        if (message === "No report") worker.emitTurn({ kind: "text_delta", content: "Done." });
-        worker.emitTurn({ kind: "result", content: "" });
+        if (message === "No report") worker.emit("event", { kind: "text_delta", content: "Done." });
+        worker.emit("event", { kind: "result", content: "" });
         const result = { unread, lastResult: "done" };
         await until(() => !!updated(), message);
         expect(updated()).toMatchObject(result);
@@ -1068,10 +1024,10 @@ describe("server project boundaries", () => {
     await worker.projectTool("finish_task").handler({ summary: "Ready." });
     await waitForLaunch(2, "Lead launch");
     const lead = launches[1];
-    lead.emitTurn({ kind: "text_delta", content: "**Ready to merge**." });
-    lead.emitTurn({ kind: "result", content: "" });
+    lead.emit("event", { kind: "text_delta", content: "**Ready to merge**." });
+    lead.emit("event", { kind: "result", content: "" });
     expect(push).not.toHaveBeenCalled();
-    worker.emitTurn({ kind: "result", content: "" });
+    worker.emit("event", { kind: "result", content: "" });
     await until(() => push.mock.calls.length > 0, "deferred notification");
     expect(push.mock.calls.flat()).toEqual([
       { wsId: "ws-lead", trigger: "reply", body: "Ready to merge." },
@@ -1119,9 +1075,9 @@ describe("server project boundaries", () => {
     expect(workspaceUpdates(frames, "ws-w")[0]).toMatchObject(restoredWait);
     expect(await reconnectSnapshot(port, "ws-w")).toMatchObject(restoredWait);
     expect(push).not.toHaveBeenCalled(); // History load, restore, and init snapshots.
-    launches[0].emitTurn({ kind: "text_delta", content: "Which revision?" });
+    launches[0].emit("event", { kind: "text_delta", content: "Which revision?" });
     expect(push).not.toHaveBeenCalled();
-    launches[0].emitTurn({ kind: "result", content: "" });
+    launches[0].emit("event", { kind: "result", content: "" });
     await until(() => push.mock.calls.length > 0, "live worker notification");
     expect(push.mock.calls.flat()).toEqual([
       { trigger: "yourTurn", wsId: "ws-live", body: "Waiting for your reply" },
@@ -1154,28 +1110,116 @@ describe("server project boundaries", () => {
     });
   });
 
-  it("projects the remaining queue when a client cancels or removes an agent", async () => {
+  it(
+    "restores only a confirmed user cancellation to its requester",
+    { tags: ["fast"] },
+    async () => {
+      const { server, base, port, prompt } = await startSeeded();
+      const ws = server["workspaces"].get("ws-live")!;
+      const client = await connectClient(port);
+      const observer = await connectClient(port);
+      prompt(ws.id, "First turn");
+      await waitForLaunch(1, "busy worker");
+      const quote = {
+        messageId: "original",
+        agentId: "a-live",
+        content: "Original answer",
+        workspaceId: "ws-source",
+        from: { workspaceId: "ws-lead", name: "Lead", role: "lead" as const },
+      };
+      const images = [
+        { name: "diagram.png", url: "uploads/diagram.png", path: "/tmp/diagram.png" },
+      ];
+      const text = "@Live follow up";
+      await ws.sendMessage(text, undefined, images, quote);
+      const row = ws.messages.find((m) => m.content === text)!;
+      const draft = {
+        content: text,
+        queuedFor: "a-live",
+        images: [{ name: "diagram.png", url: "uploads/diagram.png" }],
+        quote,
+      };
+      await vi.waitFor(() =>
+        expect(
+          historyOf(base)
+            .load(ws.id)
+            .find((m) => m.id === row.id),
+        ).toMatchObject(draft),
+      );
+      const saved = [...readWorkspaceMetadata(base)].find((state) => state.id === ws.id)!;
+      const restoredWorkspace = Workspace.fromState(
+        { ...saved, messages: historyOf(base).load(ws.id) },
+        workspaceRegistry(),
+      );
+      onTestFinished(() => restoredWorkspace.dispose());
+      expect(restoredWorkspace.findMessage(row.id)).toMatchObject(draft);
+      async function cancel(messageId: string, requestId: string, workspaceId = ws.id) {
+        client.send({ type: "cancel_queued", messageId, requestId, workspaceId });
+        const reply = await client.next("cancel_queued_result");
+        expect(reply).toMatchObject({ messageId, requestId, workspaceId });
+        return reply;
+      }
+      const restored = await cancel(row.id, "remove");
+      expect(restored).toMatchObject({ cancelled: true, message: draft });
+      expect(restored.message).not.toHaveProperty("queuedEnvelope");
+      expect(await observer.next("message_removed")).toEqual({
+        type: "message_removed",
+        workspaceId: ws.id,
+        messageId: row.id,
+        queued: false,
+      });
+      observer.send({ type: "ping" });
+      await observer.next("pong");
+      expect(observer.all("cancel_queued_result")).toEqual([]);
+      const refused = await cancel(row.id, "again");
+      expect(refused.cancelled).toBe(false);
+      expect(refused).not.toHaveProperty("message");
+
+      await ws.sendMessage(text, undefined, images, quote);
+      const next = ws.messages.find((m) => m.content === text)!;
+      await ws.forwardMessage(next.id, "a-live");
+      ws.deliver("Project instruction", quote.from, "Project prompt");
+      for (const content of ["", "Project instruction"]) {
+        const other = ws.messages.find((m) => m.status === "queued" && m.content === content)!;
+        const result = await cancel(other.id, "remove-" + other.id);
+        expect(result.cancelled).toBe(true);
+        expect(result).not.toHaveProperty("message");
+      }
+      expect((await cancel(next.id, "missing", "missing")).cancelled).toBe(false);
+      vi.spyOn(server["residency"], "load").mockReturnValueOnce(false);
+      expect((await cancel(next.id, "unloadable")).cancelled).toBe(false);
+      expect(ws.findMessage(next.id)?.status).toBe("queued");
+      next.status = "dispatching";
+      expect((await cancel(next.id, "already-started")).cancelled).toBe(false);
+      expect(client.all("message_removed").some((f) => f.messageId === next.id)).toBe(false);
+      expect(ws.findMessage(next.id)).toBe(next);
+      next.status = "queued";
+      launches[0].emit("event", { kind: "result", content: "" });
+      await vi.waitFor(() =>
+        expect(client.all("message_done")).toContainEqual(
+          expect.objectContaining({ messageId: next.id, quote: null }),
+        ),
+      );
+      expect(ws.findMessage(next.id)?.quote).toBeUndefined();
+    },
+  );
+
+  it("removes an agent's queued row for connected clients", async () => {
     const { frames, send, prompt, waitForFrame } = await startSeeded();
     const workspaceId = "ws-live";
     prompt(workspaceId, "First turn");
-    await waitForLaunch(1, "first turn");
-    const queued = (content: string) =>
-      frames
-        .filter(workspaceFrame("new_message", workspaceId))
-        .find((f) => (f.message as Message).content === content && f.queued === true)?.message as
-        Message | undefined;
-    for (const content of ["Cancel", "Remove with agent"]) {
-      prompt(workspaceId, content);
-      await until(() => Boolean(queued(content)), `queued ${content}`);
-      const messageId = queued(content)!.id;
-      if (content === "Cancel") send({ type: "cancel_queued", workspaceId, messageId });
-      else send({ type: "remove_agent", workspaceId, agentId: "a-live" });
-      const matches = (f: Frame) => f.workspaceId === workspaceId && f.messageId === messageId;
-      await waitForFrame("message_removed", `removed ${content}`, matches);
-      expect(framesOfType(frames, "message_removed").find(matches)).toMatchObject({
-        queued: false,
-      });
-    }
+    await waitForLaunch(1, "busy worker");
+    prompt(workspaceId, "Remove with agent");
+    const match = (f: Frame) =>
+      (f.message as Message).content === "Remove with agent" && f.queued === true;
+    await waitForFrame("new_message", "queued row", match);
+    const { id } = framesOfType(frames, "new_message").find(match)!.message as Message;
+    send({ type: "remove_agent", workspaceId, agentId: "a-live" });
+    await waitForFrame(
+      "message_removed",
+      "agent queue cleared",
+      (f) => f.workspaceId === workspaceId && f.messageId === id && f.queued === false,
+    );
   });
 
   it("keeps the room input on live and reopened transcripts when only its queued delivery is cancelled", async () => {
@@ -1231,8 +1275,8 @@ describe("server project boundaries", () => {
     prompt("ws-lead", "hello");
     await waitForLaunch(1, "lead query");
     await launches[0]
-      .projectTool("message_session")
-      .handler({ session_id: "ws-live", message: "build it" });
+      .projectTool("manage_session")
+      .handler({ action: "message", session_id: "ws-live", message: "build it" });
     await waitForLaunch(2, "worker query");
     await stop();
     const saved = readState(base, "ws-live");
@@ -1443,8 +1487,9 @@ describe("server quota and retry wiring", () => {
       session.emit(
         "event",
         { kind: "error", content: error },
-        undefined,
-        mode === "unrelated 429" ? undefined : { resetsAt: reset / 1000, refusalText: "refused" },
+        mode === "unrelated 429"
+          ? undefined
+          : { limit: { resetsAt: reset / 1000, refusalText: "refused" } },
       );
       await until(
         () =>
@@ -1540,7 +1585,7 @@ describe("server quota and retry wiring", () => {
     refresh.mockClear();
     prompt("ws-live", "use quota");
     await waitForLaunch(1, "quota turn start");
-    launches[0].emitTurn({ kind: "result", content: "done" });
+    launches[0].emit("event", { kind: "result", content: "done" });
     await until(() => refresh.mock.calls.length === 1, "turn-end refresh");
     expect(refresh).toHaveBeenCalledWith(expect.any(Function), {
       force: false,

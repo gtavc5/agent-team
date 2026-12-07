@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempDisposableSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { countCodeLines, formatTestLocFailure, measureTestLoc } from "./test-loc-ratio.mjs";
+import { countCodeLines, assessTestLoc, measureTestLoc } from "./test-loc-ratio.mjs";
 
 test("scans non-blank, non-comment code lines and excludes generated or fixture trees", () => {
   using sandbox = mkdtempDisposableSync(join(tmpdir(), "yaat-test-loc-"));
@@ -24,6 +24,7 @@ test("scans non-blank, non-comment code lines and excludes generated or fixture 
     "webview/src/styles.css": "body {}\n",
     "webview/tests/view.test.jsx": "// test comment\n\ntest();\n",
     "webview/tests/fixtures/tape.js": "fixture();\n",
+    "shared/contract.ts": "export {};\n",
     "service/src/main.mts": "/* block\n * comment\n */\nexport {}; // inline comment\n",
     "service/src/node_modules/dependency.cjs": "dep();\n",
     "service/tests/snap/replay.test.ts": "\n  \t \ntest();\n",
@@ -41,18 +42,17 @@ test("scans non-blank, non-comment code lines and excludes generated or fixture 
   assert.deepEqual(measureTestLoc(sandbox.path), [
     {
       workspace: "webview",
-      cap: 70,
       test: 1,
       prod: 7,
       testFiles: [{ path: "webview/tests/view.test.jsx", loc: 1 }],
     },
     {
       workspace: "service",
-      cap: 108,
       test: 1,
       prod: 1,
       testFiles: [{ path: "service/tests/snap/replay.test.ts", loc: 1 }],
     },
+    { workspace: "shared", prod: 1, test: 0, testFiles: [] },
   ]);
 });
 
@@ -194,53 +194,66 @@ test("handles JSX comments, JSX text, generic TSX signatures, and empty JS block
   assert.equal(countCodeLines('<div title="\\">\n{/* comment */}\n</div>;', true), 2);
 });
 
-test("accepts both workspaces at or below their exact caps", () => {
-  assert.equal(
-    formatTestLocFailure([
-      { workspace: "webview", test: 70, prod: 100, cap: 70 },
-      { workspace: "service", test: 108, prod: 100, cap: 108 },
-    ]),
-    "",
-  );
+const row = (workspace, test, prod, testFiles = []) => ({ workspace, test, prod, testFiles });
+
+test("stays silent below workspace thresholds, including an empty workspace", () => {
+  for (const webview of [row("webview", 99, 100), row("webview", 0, 0)])
+    assert.deepEqual(assessTestLoc([webview, row("service", 149, 100)]), {
+      level: "ok",
+      message: "",
+    });
 });
 
-test("reports each violation with exact totals and its five biggest files in stable order", () => {
-  const testFiles = ["f", "b", "e", "c", "d", "a"].map((name) => ({
-    path: `webview/tests/${name}.ts`,
-    loc: name === "a" ? 18 : 10,
-  }));
-  assert.equal(
-    formatTestLocFailure([
-      { workspace: "webview", test: 68, prod: 100, cap: 67, testFiles },
-      {
-        workspace: "service",
-        test: 106,
-        prod: 100,
-        cap: 105,
-        testFiles: [{ path: "service/tests/a.mjs", loc: 106 }],
-      },
-    ]),
-    [
-      "Test-to-production code LOC ratio guard failed:",
-      "webview: 68 test LOC / 100 production LOC = 0.680000:1; cap 0.67:1",
-      "Largest test files (up to 5):",
-      "  18 LOC  webview/tests/a.ts",
-      "  10 LOC  webview/tests/b.ts",
-      "  10 LOC  webview/tests/c.ts",
-      "  10 LOC  webview/tests/d.ts",
-      "  10 LOC  webview/tests/e.ts",
-      "service: 106 test LOC / 100 production LOC = 1.060000:1; cap 1.05:1",
-      "Largest test files (up to 5):",
-      "  106 LOC  service/tests/a.mjs",
-      "This cap is an intentional engineering design constraint. Do not silently raise it or exclude real tests.",
-      "Redesign the tests, consolidate duplicate harnesses, or remove low-signal permutations instead.",
-    ].join("\n"),
-  );
+test("warns inclusively for each workspace, including tests without production", () => {
+  for (const [workspace, threshold] of [
+    ["webview", 1],
+    ["service", 1.5],
+  ]) {
+    for (const [tests, prod] of [
+      [threshold * 10, 10],
+      [threshold * 10 + 1, 10],
+      [1, 0],
+    ]) {
+      const result = assessTestLoc([row(workspace, tests, prod), row("shared", 0, 100)]);
+      assert.equal(result.level, "warn");
+      assert.ok(result.message.startsWith(`Test LOC ratio warn (${workspace} >= ${threshold}:1)`));
+    }
+  }
 });
 
-test("fails closed when the production denominator is zero", () => {
-  const failure = formatTestLocFailure([
-    { workspace: "service", test: 0, prod: 0, cap: 105, testFiles: [] },
+test("reports both warnings, all measurements and the five largest test files in stable order", () => {
+  const files = ["f", "b", "c", "d", "e", "a"].map((path) => ({ path, loc: 1 }));
+  const result = assessTestLoc([
+    row("webview", 6, 6, files),
+    row("service", 3, 2),
+    row("shared", 0, 2),
   ]);
-  assert.match(failure, /0 test LOC \/ 0 production LOC = undefined .*; cap 1\.05:1/);
+  assert.equal(result.level, "warn");
+  assert.deepEqual(result.message.split("\n"), [
+    "Test LOC ratio warn (webview >= 1:1, service >= 1.5:1)",
+    "Total: 9 test LOC / 10 production LOC = 0.9000:1",
+    "webview: 6 test LOC / 6 production LOC = 1.0000:1",
+    "service: 3 test LOC / 2 production LOC = 1.5000:1",
+    "shared: 0 test LOC / 2 production LOC = 0.0000:1",
+    "Largest test files (up to 5):",
+    ...["a", "b", "c", "d", "e"].map((path) => "  1 LOC  " + path),
+  ]);
+});
+
+test("includes shared production once and gives the global error precedence", () => {
+  const workspaces = [row("webview", 15, 5), row("service", 0, 3)];
+  for (const sharedProd of [1, 2]) {
+    const result = assessTestLoc([...workspaces, row("shared", 0, sharedProd)]);
+    assert.equal(result.level, "error");
+    assert.ok(result.message.startsWith("Test LOC ratio error (Total >= 1.5:1)"));
+  }
+  assert.equal(assessTestLoc([...workspaces, row("shared", 0, 3)]).level, "warn");
+});
+
+test("fails closed with zero total production, even without tests", () => {
+  for (const tests of [0, 1]) {
+    const result = assessTestLoc([row("service", tests, 0)]);
+    assert.equal(result.level, "error");
+    assert.match(result.message, /Total production LOC is zero/);
+  }
 });

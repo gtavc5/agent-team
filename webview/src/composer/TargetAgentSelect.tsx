@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
-import { useT } from "../i18n/chat";
-import type { AgentInfo } from "../state/useServer";
+import { useT } from "../ui/i18n/chat";
+import type { AgentInfo } from "../domain/client";
 import { AgentAvatar } from "../workspace/avatar";
 import { shortModel } from "../workspace/models";
 import { getDefaultAgent } from "./targetRouting";

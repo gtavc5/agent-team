@@ -69,11 +69,14 @@ type = "local"
 # offline = false  # allow Pi to access npm on startup (default: true)
 
 # YAAT owns the permission/update fields in its Pi profile, not the host profile.
-# yolo allows edits and commands without asking. Use default for confirmation.
+# Prefer the official `agy acp` wrapper (`permissions = "auto_edit"` +
+# `<gemini-dir>/config/hooks.json`); bundled `agy_acp_server.par` is sunset
+# (still supported as a legacy fallback). See docs/DEPLOY.md#optional-antigravity-acp-runtime.
 # [pi.acp]
-# permissions = "yolo"       # default | auto_edit | yolo
+# binding_idle_seconds = 600 # 1–86400; PI_ANTIGRAVITY_BINDING_IDLE_MS takes precedence
+# permissions = "auto_edit"  # default | auto_edit (recommended for agy acp) | yolo (sunset .par)
 # runtime_updates = "manual" # manual | notify | automatic
-# binary = "/absolute/path/to/agy_acp_server.par" # overrides AGY_ACP_BIN; restart required
+# binary = "/absolute/path/to/yaat-agy-acp" # overrides AGY_ACP_BIN; restart required
 
 # Loopback proxy for Pi Antigravity ACP traffic. Changes require a restart.
 # An existing AGY_ACP_CCPA_BASE_URL environment variable still takes precedence.
@@ -115,7 +118,7 @@ language = "简体中文"
 # then model alone, then presets without a model, then built-ins.
 # Model and effort are optional defaults in the Add Agent dialog; use an exact picker ID.
 # when_to_use is optional short dispatch guidance shown only to project leads in
-# start_session; blank values are ignored. Keep it beside the preset it describes.
+# project_status; blank values are ignored. Keep it beside the preset it describes.
 # [[agent_presets]]
 # name = "Scout"
 # avatar = "🔎"

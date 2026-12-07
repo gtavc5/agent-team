@@ -1,6 +1,6 @@
-import { isZh } from "../i18n";
-import { useWorkspaceT } from "../i18n/workspace";
-import type { ModelOption } from "../state/useServer";
+import { isZh } from "../ui/i18n";
+import { useWorkspaceT } from "../ui/i18n/workspace";
+import type { ModelOption } from "../domain/client";
 
 export function selectableLevels(levels?: string[]): levels is string[] {
   return !!levels?.some((level) => level !== "off");

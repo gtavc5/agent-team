@@ -166,3 +166,22 @@ function realNear(base: string, abs: string): string | null {
   }
   return cur;
 }
+
+export function containsFolder(parent: string, child: string): boolean {
+  return (
+    child === parent ||
+    child.startsWith(parent.endsWith(path.sep) ? parent : `${parent}${path.sep}`)
+  );
+}
+
+export function canonicalPath(dir: string): string {
+  try {
+    return fs.realpathSync.native(dir);
+  } catch {
+    return path.resolve(dir);
+  }
+}
+
+export function sameRoot(a: string | null, b: string): boolean {
+  return a !== null && canonicalPath(a) === canonicalPath(b);
+}

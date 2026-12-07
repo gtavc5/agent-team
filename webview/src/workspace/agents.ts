@@ -1,5 +1,5 @@
-import { tPanel } from "../i18n/panels";
-import type { AgentInfo, RunState } from "../state/useServer";
+import { tPanel } from "../ui/i18n/panels";
+import type { AgentInfo, RunState } from "../domain/client";
 
 type Rgb = readonly [number, number, number];
 

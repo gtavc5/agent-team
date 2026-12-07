@@ -4,7 +4,7 @@
 // the DOM itself (message bodies trimmed, tool payloads stripped). Posted
 // to the server, which stores it as a JSON file.
 
-import { readViewportFacts, ViewportFacts } from "../viewport/facts";
+import { readViewportFacts, ViewportFacts } from "../ui/viewportFacts";
 import { markToolSummaryDuplicates } from "./auditChatRedundancy";
 
 export interface RectBox {
@@ -99,13 +99,11 @@ export const SNAPSHOT_SELECTORS = [
   ".main-panel",
   ".panel-header",
   ".messages",
+  ".messages-content",
   ".input-area",
   ".input-row",
   ".chat-input",
   ".empty-state",
-  // First and last transcript entries: where the content actually sits.
-  ".messages .message",
-  ".messages > :last-child",
 ];
 
 const MAX_VISIBLE_ITEMS_IN_HTML = 16;
@@ -155,6 +153,17 @@ function geometryOf(el: Element, selector: string): ElementGeometry {
   };
 }
 
+function labeledGeometry(el: Element, selector: string) {
+  return { ...geometryOf(el, selector), text: boundedText(el, MAX_STATUS_TEXT_CHARS) };
+}
+
+function rowIndex(rowTops: number[], top: number): number {
+  const found = rowTops.findIndex((t) => Math.abs(t - top) <= ROW_TOP_TOLERANCE_PX);
+  if (found >= 0) return found;
+  rowTops.push(top);
+  return rowTops.length - 1;
+}
+
 function geometry(selector: string): ElementGeometry | null {
   const el = document.querySelector(selector);
   return el ? geometryOf(el, selector) : null;
@@ -179,18 +188,14 @@ function isActiveTurnElement(el: Element): boolean {
 }
 
 function measureLineCount(el: Element): number {
-  const text = (el.textContent ?? "").trim();
-  if (!text) return 0;
+  if (!(el.textContent ?? "").trim()) return 0;
   if (typeof document.createRange === "function") {
     try {
       const range = document.createRange();
       range.selectNodeContents(el);
       const lineTops: number[] = [];
       for (const rect of range.getClientRects()) {
-        if (rect.width === 0 && rect.height === 0) continue;
-        if (!lineTops.some((t) => Math.abs(t - rect.top) <= ROW_TOP_TOLERANCE_PX)) {
-          lineTops.push(rect.top);
-        }
+        if (rect.width !== 0 || rect.height !== 0) rowIndex(lineTops, rect.top);
       }
       if (lineTops.length > 0) return lineTops.length;
     } catch {
@@ -200,28 +205,16 @@ function measureLineCount(el: Element): number {
   return 1;
 }
 
-function collectToolChips(chipElements: Element[]): {
-  toolChips: ChipGeometry[];
-  toolChipsTotal: number;
-  toolChipsTruncated: boolean;
-  toolChipRowCount: number;
-} {
+function collectToolChips(chipElements: Element[]) {
   const total = chipElements.length;
-  const selected =
-    total > MAX_TOOL_CHIPS ? chipElements.slice(total - MAX_TOOL_CHIPS) : chipElements;
   const rowTops: number[] = [];
-  const toolChips: ChipGeometry[] = selected.map((chip) => {
+  const toolChips: ChipGeometry[] = chipElements.slice(-MAX_TOOL_CHIPS).map((chip) => {
     const rect = rectBox(chip);
-    let row = rowTops.findIndex((t) => Math.abs(t - rect.top) <= ROW_TOP_TOLERANCE_PX);
-    if (row < 0) {
-      row = rowTops.length;
-      rowTops.push(rect.top);
-    }
     return {
       label: boundedText(chip, MAX_CHIP_LABEL_CHARS),
       className: chip.className,
       rect,
-      row,
+      row: rowIndex(rowTops, rect.top),
       overflows: chip.scrollWidth > chip.clientWidth,
     };
   });
@@ -291,12 +284,7 @@ export function collectActiveTurn(root: ParentNode = document): ActiveTurnDiagno
       open,
       rect: rectBox(trailingStep),
       ...(headerEl && { header: geometryOf(headerEl, ".step-header") }),
-      ...(liveChipEl && {
-        liveChip: {
-          ...geometryOf(liveChipEl, ".step-header .chip-live"),
-          text: boundedText(liveChipEl, MAX_STATUS_TEXT_CHARS),
-        },
-      }),
+      ...(liveChipEl && { liveChip: labeledGeometry(liveChipEl, ".step-header .chip-live") }),
       ...(summaryEl && {
         summary: {
           text: boundedText(summaryEl, MAX_STATUS_TEXT_CHARS),
@@ -339,18 +327,8 @@ export function collectActiveTurn(root: ParentNode = document): ActiveTurnDiagno
       ...geometryOf(footerEl, ".turn-footer"),
       state,
       text,
-      ...(liveChipEl && {
-        liveChip: {
-          ...geometryOf(liveChipEl, ".turn-footer .chip-live"),
-          text: boundedText(liveChipEl, MAX_STATUS_TEXT_CHARS),
-        },
-      }),
-      ...(activityEl && {
-        activity: {
-          ...geometryOf(activityEl, ".turn-footer .turn-activity"),
-          text: boundedText(activityEl, MAX_STATUS_TEXT_CHARS),
-        },
-      }),
+      ...(liveChipEl && { liveChip: labeledGeometry(liveChipEl, ".turn-footer .chip-live") }),
+      ...(activityEl && { activity: labeledGeometry(activityEl, ".turn-footer .turn-activity") }),
     };
   }
 
@@ -393,20 +371,23 @@ export function trimmedHtml(maxMessages = 3): string {
         }
       }
     }
-    const activeItems = items.filter(isActiveTurnElement);
-    for (const active of activeItems.slice(
-      Math.max(0, activeItems.length - MAX_ACTIVE_TURNS_IN_HTML),
-    )) {
+    for (const active of items.filter(isActiveTurnElement).slice(-MAX_ACTIVE_TURNS_IN_HTML)) {
       keep.add(active);
     }
     for (const item of items) {
-      if (!keep.has(item)) item.remove();
+      if (!keep.has(item)) {
+        const row = item.parentElement;
+        item.remove();
+        if (row?.hasAttribute("data-transcript-row") && row.childElementCount === 0) {
+          row.remove();
+        }
+      }
     }
   }
   for (const list of clone.querySelectorAll(".events-list")) {
     const events = [...list.children];
     if (events.length > MAX_HTML_EVENTS) {
-      const keep = new Set<Element>(events.slice(events.length - MAX_HTML_EVENTS));
+      const keep = new Set<Element>(events.slice(-MAX_HTML_EVENTS));
       for (const ev of events) {
         if (ev.classList.contains("live-thinking")) keep.add(ev);
       }
@@ -432,6 +413,18 @@ export function trimmedHtml(maxMessages = 3): string {
   return "<!doctype html>\n" + clone.outerHTML;
 }
 
+// First and last real transcript entries, skipping spacers and sentinels.
+function transcriptBoundaryGeometry(): ElementGeometry[] {
+  const list = document.querySelector(".messages");
+  if (!list) return [];
+  const items = transcriptItems(list);
+  if (items.length === 0) return [];
+  return [
+    geometryOf(items[0], ".messages :first-transcript-item"),
+    geometryOf(items[items.length - 1], ".messages :last-transcript-item"),
+  ];
+}
+
 export function collectSnapshot(): DebugSnapshot {
   const rootStyle = document.documentElement.style;
   const cssVars: Record<string, string> = {};
@@ -451,7 +444,10 @@ export function collectSnapshot(): DebugSnapshot {
       scrollY: window.scrollY,
     },
     cssVars,
-    elements: SNAPSHOT_SELECTORS.map(geometry).filter((g): g is ElementGeometry => !!g),
+    elements: [
+      ...SNAPSHOT_SELECTORS.map(geometry).filter((g): g is ElementGeometry => !!g),
+      ...transcriptBoundaryGeometry(),
+    ],
     ...(activeTurn && { activeTurn }),
     html: trimmedHtml(),
   };

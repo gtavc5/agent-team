@@ -3,17 +3,27 @@ import {
   prepareControlledPiAgentHome,
   type PrepareControlledPiAgentHomeOptions,
 } from "../../../scripts/fixtures/pi-test-home";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:net";
 import { once } from "node:events";
+import { setTimeout as processPollDelay } from "node:timers/promises";
 import * as fs from "node:fs";
-import { piFrame } from "../snap/pi-wire";
+import { piFrame, piFrames } from "../snap/pi-wire";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { discoverLocalPiPackages, type PiPackageEntry } from "../../src/session/pi-agent-home";
 import { LfJsonLineDecoder, MAX_FRAME_BYTES, PiRpcClient } from "../../src/session/pi-rpc";
-import { createPiWireTransport } from "./helpers/pi-wire-harness";
+import { PiSession } from "../../src/session/pi";
+import {
+  createPiWireTransport,
+  openPiSession,
+  piPanelConnection,
+  piReadyReport,
+} from "./helpers/pi-wire-harness";
 import { testDirectory } from "./helpers/temp-directory";
+import { deferred } from "./helpers/async";
+
+vi.mock("node:timers/promises", { spy: true });
 
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();
@@ -76,6 +86,104 @@ describe("LfJsonLineDecoder", () => {
 });
 
 describe("PiRpcClient", () => {
+  it.each(["silent", "compacting", "ended", "abort"] as const)(
+    "bounds an unacknowledged prompt (%s)",
+    async (state) => {
+      vi.useFakeTimers();
+      const { client, emit } = recordingClient();
+      try {
+        const receipt = expect(client.input("prompt", "test")).rejects.toThrow(
+          "Pi RPC prompt timed out",
+        );
+        await vi.advanceTimersByTimeAsync(1);
+        if (state !== "silent") emit(piFrame("compaction_start"));
+        if (state === "ended" || state === "abort") {
+          await vi.advanceTimersByTimeAsync(31_000);
+          if (state === "ended") emit(piFrame("compaction_end"));
+          else {
+            const stopped = client.call("abort");
+            await vi.advanceTimersByTimeAsync(1);
+            emit({ ...piFrame("response", { command: "abort" }), id: "req-2" });
+            await stopped;
+          }
+        }
+        await vi.advanceTimersByTimeAsync(state === "compacting" ? 900_000 : 2000);
+        await receipt;
+      } finally {
+        vi.useRealTimers();
+        await client.shutdown();
+      }
+    },
+  );
+
+  it.each(["", "-v2"])(
+    "decodes widget inspection, busy completion and a separate wake (%s)",
+    async (version) => {
+      const frames = piFrames("messages/subagents-widgets" + version);
+      const start = frames.findIndex((f) => f.widgetKey === "subagent-inspect");
+      expect(start).toBeGreaterThan(0);
+      const [reply, clear, ack, ...tail] = frames.slice(start);
+      const { client, stdout, emit, writes } = recordingClient();
+      const trace: typeof frames = [];
+      client.on("event", (f: typeof reply) => trace.push(f));
+      try {
+        const inspection = client.input(
+          "prompt",
+          "/subagents-inspect-rpc fixture-request fixture-run step:0 --lines 2",
+        );
+        await flushWrites();
+        emit(reply, clear, { ...ack, id: (JSON.parse(writes[0].toString()) as { id: string }).id });
+        await expect(inspection).resolves.toEqual({ disposition: "handled" });
+        const payload = (frame: typeof reply, prefix: string) => {
+          const [line] = frame.widgetLines as string[];
+          expect(line.startsWith(prefix)).toBe(true);
+          return JSON.parse(line.slice(prefix.length)) as unknown;
+        };
+        expect(payload(trace[0], "PI_SUBAGENT_INSPECT_JSON:")).toMatchObject({
+          kind: "pi-subagents.inspect-reply",
+          version: 1,
+          requestId: "fixture-request",
+          asyncId: "fixture-run",
+          childId: "step:0",
+          status: "running",
+          label: "child-1",
+          messages: [{ role: "user", kind: "text" }],
+        });
+        expect(trace[1]).toMatchObject({ method: "setWidget", widgetKey: "subagent-inspect" });
+        expect(trace[1]).not.toHaveProperty("widgetLines");
+        emit(...tail.filter((f) => f.type !== "response"));
+        const lifecycle = trace.slice(2).map((f) => f.message?.customType ?? f.widgetKey ?? f.type);
+        expect(lifecycle).toEqual([
+          "agent_start",
+          "subagent-async",
+          "agent_end",
+          "agent_settled",
+          "agent_start",
+          "subagent-notify",
+          "agent_end",
+          "agent_settled",
+        ]);
+        expect(payload(trace[3], "PI_SUBAGENT_ASYNC_JSON:")).toMatchObject({
+          runs: [
+            {
+              id: "fixture-run",
+              state: "complete",
+              children: [
+                { id: "child-1", state: "complete" },
+                { id: "child-2", state: "complete" },
+              ],
+            },
+          ],
+        });
+        expect(trace[7].message?.details).toMatchObject({
+          runs: [{ runId: version ? "fixture-wake-run" : "fixture-run" }],
+        });
+      } finally {
+        stdout.end();
+      }
+    },
+  );
+
   it("matches out-of-order responses and drains concurrent stdout messages synchronously", async () => {
     const { client, stdout, emit, writes } = recordingClient();
     const first = client.input("prompt", "one");
@@ -146,40 +254,156 @@ afterEach(() => {
 });
 
 describe("Pi RPC process-tree shutdown", () => {
-  it("waits for an ACP harness that outlives Pi and its detached supervisor", async () => {
-    const cwd = testDirectory("pi-acp-exit-"),
-      file = path.join(cwd, "tree.cjs");
+  const createAcpHarnessLeaf = (cwd: string) => {
     const leaf = path.join(
       cwd,
       "localharness_external" + (process.platform === "win32" ? ".exe" : ""),
     );
-    fs.copyFileSync(process.execPath, leaf, fs.constants.COPYFILE_FICLONE);
+    // macOS ps reports the symlink name while dyld resolves Node’s original library paths.
+    if (process.platform === "darwin") fs.symlinkSync(process.execPath, leaf);
+    else fs.copyFileSync(process.execPath, leaf, fs.constants.COPYFILE_FICLONE);
+    return leaf;
+  };
+
+  const expectExited = (pid: number) => {
+    if (process.platform === "win32") {
+      expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+      return;
+    }
+    // POSIX can still list an exited orphan as a zombie.
+    const rows = execFileSync("ps", ["-axo", "pid=,stat="], { encoding: "utf8", timeout: 1000 });
+    expect(rows).not.toMatch(new RegExp(`^ *${pid} +[^Z\\s]`, "m"));
+  };
+
+  const readTreePids = (cwd: string) =>
+    [0, 1, 2, 3].map((role) => Number(fs.readFileSync(path.join(cwd, `role-${role}.pid`), "utf8")));
+
+  it("waits for an ACP harness that outlives Pi and its detached supervisor", async () => {
+    const cwd = testDirectory("pi-acp-exit-"),
+      file = path.join(cwd, "tree.cjs");
+    const leaf = createAcpHarnessLeaf(cwd);
+    // Windows libuv kills non-detached children when their parent's job closes.
     fs.writeFileSync(
       file,
-      `const fs=require('node:fs'), child=require('node:child_process'), role=Number(process.argv[2]);
-      if(role===3){process.title='localharness_external'; fs.writeFileSync('ready','');}
-      else {const sub=child.spawn(role===2?${JSON.stringify(leaf)}:process.execPath,[__filename,String(role+1)],{detached:role<2,stdio:'ignore'});sub.unref();}
-      if(role===0){process.stdin.resume();process.stdin.on('end',()=>{fs.writeFileSync('eof','');process.exit(0)})}
-      else setInterval(()=>{if(fs.existsSync(role===3?'release':'eof')) {if(role===3) fs.writeFileSync('finished',''); process.exit(0);}},20);
+      `const fs=require('node:fs'),child=require('node:child_process'),role=Number(process.argv[2]);
+      fs.writeFileSync('role-'+role+'.pid.tmp',String(process.pid));fs.renameSync('role-'+role+'.pid.tmp','role-'+role+'.pid');
+      if(role===3)process.title='localharness_external';
+      if(role<3){const next=child.spawn(role===2?${JSON.stringify(leaf)}:process.execPath,[__filename,String(role+1)],{detached:role<2||process.platform==='win32',stdio:'ignore'});
+        if(role<2)next.once('exit',code=>process.exit(code??1));next.unref();}
+      if(role===0)process.stdin.resume().once('end',()=>fs.writeFileSync('eof',''));
+      if(role>=2)setInterval(()=>{if(!fs.existsSync(__dirname))process.exit(1);if(!fs.existsSync(role===3?'release':'eof'))return;if(role===3)fs.writeFileSync('finished','');process.exit(0);},20);
       setTimeout(()=>process.exit(1),20000);`,
     );
     const proc = spawn(process.execPath, [file, "0"], { cwd, detached: true, stdio: "pipe" });
     const rpc = new PiRpcClient({ child: proc, stdin: proc.stdin, stdout: proc.stdout });
+    const release = path.join(cwd, "release"),
+      finished = path.join(cwd, "finished");
+    let pids: number[] = [];
+    let isolated: Promise<void> | undefined;
     try {
-      await vi.waitFor(() => expect(fs.existsSync(path.join(cwd, "ready"))).toBe(true), {
-        timeout: 5000,
+      pids = await vi.waitFor(() => readTreePids(cwd), { timeout: 5000 });
+      const harness = pids[3];
+      const polled = deferred();
+      const { setTimeout: realDelay } =
+        await vi.importActual<typeof import("node:timers/promises")>("node:timers/promises");
+      vi.mocked(processPollDelay).mockImplementationOnce((...args) => {
+        polled.resolve();
+        return realDelay(...args);
       });
       const exited = once(proc, "exit");
-      const isolated = rpc
-        .isolateAcp()
-        .then(() => expect(fs.existsSync(path.join(cwd, "finished"))).toBe(true));
-      await exited;
-      expect(fs.existsSync(path.join(cwd, "finished"))).toBe(false);
-      fs.writeFileSync(path.join(cwd, "release"), "");
+      isolated = rpc.isolateAcp().then(() => expect(fs.existsSync(finished)).toBe(true));
+      void isolated.catch(() => {});
+      expect(await exited).toEqual([0, null]);
+      // The first poll delay after Pi's exit proves the remaining harness was observed.
+      // Surface an inventory failure directly instead of timing out on the spy.
+      await Promise.race([polled.promise, isolated]);
+      expect(process.kill(harness, 0)).toBe(true);
+      expect(await Promise.race([isolated, Promise.resolve("pending")])).toBe("pending");
+      expect(fs.existsSync(finished)).toBe(false);
+      fs.writeFileSync(release, "");
       await isolated;
+      for (const pid of pids) expectExited(pid);
     } finally {
-      fs.writeFileSync(path.join(cwd, "release"), "");
+      vi.mocked(processPollDelay).mockReset();
+      fs.writeFileSync(release, "");
+      await isolated?.catch(() => {});
       await rpc.shutdown();
+      for (const pid of pids) await vi.waitFor(() => expectExited(pid), { timeout: 3000 });
+    }
+  }, 20000);
+
+  it("disposes PiSession with an attached ACP child tree and leaves zero residual PIDs", async () => {
+    const cwd = testDirectory("pi-acp-dispose-"),
+      file = path.join(cwd, "fake-pi-acp.cjs");
+    const leaf = createAcpHarnessLeaf(cwd);
+    // Role 0 answers Pi startup RPC while keeping a 3-level attached ACP subtree alive,
+    // ignoring stdin EOF and SIGTERM so PiSession.dispose() must reap the full tree.
+    fs.writeFileSync(
+      file,
+      `const fs=require('node:fs'),child=require('node:child_process'),rl=require('node:readline'),role=Number(process.argv[2]);
+      fs.writeFileSync('role-'+role+'.pid.tmp',String(process.pid));fs.renameSync('role-'+role+'.pid.tmp','role-'+role+'.pid');
+      if(role===3)process.title='localharness_external';
+      process.on('SIGTERM',()=>{});
+      if(role<3){const next=child.spawn(role===2?${JSON.stringify(leaf)}:process.execPath,[__filename,String(role+1)],{stdio:'ignore'});next.unref();}
+      if(role===0){
+        const replies=JSON.parse(fs.readFileSync('startup.json','utf8'));
+        rl.createInterface({input:process.stdin}).on('line',line=>{
+          if(!line.trim())return;
+          const m=JSON.parse(line);
+          if(replies[m.type])process.stdout.write(JSON.stringify({...replies[m.type],id:m.id})+'\\n');
+        });
+      }
+      setInterval(()=>{if(!fs.existsSync(__dirname))process.exit(1);},100);
+      setTimeout(()=>process.exit(1),20000);`,
+    );
+    let peer: ReturnType<typeof piPanelConnection> | undefined;
+    const session = new PiSession(
+      { backend: "pi", cwd, dataDir: cwd, piAgentDir: cwd, piBridgeExtensionPath: "fixture" },
+      {
+        readyTimeoutMs: 5_000,
+        rpcFactory: (opts) => {
+          const { sessionId, startup } = openPiSession(
+            opts,
+            cwd,
+            { provider: "antigravity-acp", id: "offline" },
+            [{ provider: "antigravity-acp", id: "offline", contextWindow: 100_000 }],
+            [{ name: "antigravity-acp", source: "extension" }],
+            ["low", "high"],
+          );
+          fs.writeFileSync(
+            path.join(cwd, "startup.json"),
+            JSON.stringify(Object.fromEntries(startup)),
+          );
+          peer = piPanelConnection(opts);
+          peer.read((frame) => {
+            if (frame.kind === "toolset")
+              peer?.send({ kind: "ready", report: piReadyReport(sessionId) });
+          });
+          const proc = spawn(process.execPath, [file, "0"], {
+            cwd,
+            detached: process.platform !== "win32",
+            stdio: ["pipe", "pipe", "ignore"],
+          });
+          return new PiRpcClient({ child: proc, stdin: proc.stdin, stdout: proc.stdout });
+        },
+      },
+    );
+    let pids: number[] = [];
+    try {
+      await session.ensureStarted();
+      pids = await vi.waitFor(() => readTreePids(cwd), { timeout: 5000 });
+      await session.dispose();
+      for (const pid of pids) await vi.waitFor(() => expectExited(pid), { timeout: 3000 });
+    } finally {
+      peer?.close();
+      await session.dispose().catch(() => {});
+      for (const pid of pids) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      }
     }
   }, 20000);
   it("shuts down the spawned process tree, releasing the port held by its child", async () => {
@@ -478,21 +702,30 @@ describe("prepareControlledPiAgentHome", () => {
     },
   );
 
-  it.skipIf(process.platform === "win32")("does not follow a managed ACP profile symlink", () => {
+  it.for([
+    { kind: "hard link", link: fs.linkSync },
+    { kind: "symlink", link: fs.symlinkSync },
+  ])("rejects a managed ACP profile $kind", ({ kind, link }, { skip }) => {
+    // Creating a file symlink on Windows requires a privilege unavailable on some hosts.
+    if (kind === "symlink" && process.platform === "win32") skip();
     const { root, runtime } = source();
     const { piAgentDir } = runtime();
     const profile = path.join(piAgentDir, acpProfile);
     const outside = path.join(root, "outside.json");
     fs.writeFileSync(outside, "{}");
     fs.unlinkSync(profile);
-    fs.symlinkSync(outside, profile);
-    expect(runtime().resolvedPackages.piAntigravityEntryPath).toBeUndefined();
+    link(outside, profile);
     expect(inspectPiAcpProfile(piAgentDir)).toMatchObject({
       status: "invalid",
       reason: "not a regular file",
     });
+    if (kind === "hard link" && process.platform !== "win32")
+      expect(runtime).toThrow("hard-linked private entry");
+    else expect(runtime().resolvedPackages.piAntigravityEntryPath).toBeUndefined();
     expect(fs.readFileSync(outside, "utf8")).toBe("{}");
-    expect(fs.lstatSync(profile).isSymbolicLink()).toBe(true);
+    const stat = fs.lstatSync(profile);
+    if (kind === "symlink") expect(stat.isSymbolicLink()).toBe(true);
+    else expect(stat.nlink).toBe(2);
   });
 
   it("maps first host login and refresh while refusing to replace a separate managed ACP store", () => {

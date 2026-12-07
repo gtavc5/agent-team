@@ -1,7 +1,7 @@
 import { useEffect, useId, useState } from "react";
-import { useT } from "../i18n/chat";
-import { useWorkspaceT } from "../i18n/workspace";
-import type { Workspace } from "../state/useServer";
+import { useT } from "../ui/i18n/chat";
+import { useWorkspaceT } from "../ui/i18n/workspace";
+import type { Workspace } from "../domain/client";
 import { agentQueues } from "../workspace/agents";
 
 export const SILENCE_MS = 120_000;
@@ -10,7 +10,7 @@ export const SILENCE_MS = 120_000;
 // Do not invent a start time from when the browser opened the session.
 export function StreamSilence({ workspace }: { workspace: Workspace }) {
   const tr = useWorkspaceT();
-  const busy = workspace.agents.filter((a) => a.busy || agentQueues(a));
+  const busy = workspace.agents.filter((a) => !a.compacting && (a.busy || agentQueues(a)));
   const queued = workspace.queued ? (
     <span className="session-silence">{tr("queuedSession")}</span>
   ) : null;

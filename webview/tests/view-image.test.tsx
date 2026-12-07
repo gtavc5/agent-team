@@ -1,7 +1,7 @@
 import { fireEvent, render, waitFor } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { EventItem } from "../src/chat/messages";
-import { FileOpenContext } from "../src/chat/fileRef";
+import { FileOpenContext } from "../src/ui/fileRef";
 import type { StreamEvent } from "../../service/src/session/types";
 import { summarizeEvent } from "../../service/src/workspace/summary";
 
@@ -12,19 +12,6 @@ const image = (path = "/tmp/one.png", over: Partial<StreamEvent> = {}): StreamEv
   content: `**ViewImage** \`${path}\``,
   toolResult: "",
   ...over,
-});
-
-it("hands the exact Windows filename to Files rather than parsing its anchor as a line", () => {
-  const path = "C:\\captures\\one `image`#L3.png";
-  const open = vi.fn();
-  const { getByRole, queryByRole } = render(
-    <FileOpenContext.Provider value={open}>
-      <EventItem ev={image(path)} />
-    </FileOpenContext.Provider>,
-  );
-  fireEvent.click(getByRole("button", { name: path }));
-  expect(open).toHaveBeenCalledExactlyOnceWith(path, { literalPath: true });
-  expect(queryByRole("button", { name: /open file/i })).toBeNull();
 });
 
 it.each([

@@ -4,14 +4,14 @@ import { cliceProject, cliceSessions } from "./helpers/projectApp";
 import { MobileMenuButton } from "../src/sidebar/MobileMenuButton";
 import { cleanup, act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { resetLocaleForTests, setLocaleOverride, setServerLanguage } from "../src/i18n";
-import { tWorkspace, workspaceMessages } from "../src/i18n/workspace";
+import { resetLocaleForTests, setLocaleOverride, setServerLanguage } from "../src/ui/i18n";
+import { tWorkspace, workspaceMessages } from "../src/ui/i18n/workspace";
 import { groupWorkspaces } from "../src/sidebar/groups";
 import type { QuotaRow } from "../../shared/quota";
 import { QuotaPanel } from "../src/sidebar/QuotaPanel";
 import { detailWindowLabel, quotaRowLabels, shortWindowLabel } from "../src/sidebar/quota";
 import { Sidebar, type SidebarProps } from "../src/sidebar/Sidebar";
-import type { CodexAuthState, ModelOption, UiDialogRequest } from "../src/state/useServer";
+import type { CodexAuthState, ModelOption, UiDialogRequest } from "../src/domain/client";
 import {
   AddAgentDialog,
   CODEX_LOGIN_COMMAND,
@@ -81,6 +81,18 @@ describe("Sidebar and groups localization", () => {
       onRenameProject: vi.fn(),
       ...over,
     });
+  it("returns from an explicit language to the current configured language", () => {
+    render(<Sidebar {...baseProps()} />);
+    fireEvent.click(screen.getByRole("button", { name: /Debug tools/ }));
+    const select = screen.getByRole<HTMLSelectElement>("combobox", { name: "Display language" });
+    fireEvent.change(select, { target: { value: "en" } });
+    act(() => setServerLanguage("zh-CN"));
+    expect(select.value).toBe("en");
+    expect(screen.getByTitle("New session")).toBeTruthy();
+    fireEvent.change(select, { target: { value: "" } });
+    expect(screen.getByRole("combobox", { name: "显示语言" })).toBe(select);
+    expect(screen.getByTitle("新建会话")).toBeTruthy();
+  });
   it("announces failures alongside pending replies in the mobile menu", () => {
     setServerLanguage("zh-CN");
     const menu = (yourTurn: number) => (

@@ -8,7 +8,7 @@ import {
   historyOf,
 } from "../../../src/workspace/state";
 import type { StreamEvent, SubAgentInfo } from "../../../src/session/types";
-import type { Message } from "../../../src/workspace/workspace";
+import type { Message } from "../../../src/workspace/types";
 import { testDirectory } from "./temp-directory";
 
 export function childTrace(

@@ -1,8 +1,8 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { InlineMd, MdBlock, NoLinks } from "../chat/markdown";
-import type { Objective } from "../state/useServer";
-import { Icon } from "../panels/Icon";
-import { tProject, useProjectT } from "../i18n/project";
+import type { Objective } from "../domain/client";
+import { Icon } from "../ui/Icon";
+import { tProject, useProjectT } from "../ui/i18n/project";
 
 // Pieces the board's two views share.
 
@@ -96,7 +96,7 @@ export function DetailHead({
       <button className="bp-back" aria-label={tr("backLabel")} onClick={close}>
         ‹
       </button>
-      <span className="bp-id">{id}</span>
+      <span className="clip bp-id">{id}</span>
       {children}
       <button
         className="side-panel-btn bp-close bp-detail-close"
@@ -145,5 +145,13 @@ export function FilterChip({
     >
       {label} <span className="bp-chip-count">{count}</span>
     </button>
+  );
+}
+
+export function brokenFile({ id, error }: { id: string; error: string }) {
+  return (
+    <div key={id} className="bp-broken">
+      <strong>{id}.toml</strong> {tProject("brokenFileSuffix", { error })}
+    </div>
   );
 }

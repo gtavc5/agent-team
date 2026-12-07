@@ -1,5 +1,5 @@
-import { useWorkspaceT } from "../i18n/workspace";
-import type { ProjectLink } from "../state/useServer";
+import { useWorkspaceT } from "../ui/i18n/workspace";
+import type { ProjectLink } from "../domain/client";
 
 // Whether a project session reports to the lead, as the user switches it.
 // The lead itself has no switch.

@@ -6,6 +6,12 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
 import {
+  extractAnonymizedWorkspace,
+  seedAnonymizedWorkspace,
+} from "../../../scripts/bench-heavy-transcript-seed";
+import { parseHeavyArgs } from "../../../scripts/bench-heavy-transcript";
+import { closeHistory, loadWorkspaceMessages } from "../../src/workspace/state";
+import {
   type AnonCorpus,
   assertJourneyCorpus,
   assertRedactedCorpus,
@@ -217,5 +223,107 @@ it("refuses a legacy corpus base before opening SQLite", () => {
     expect(() => exportCorpus(base, [0])).toThrow("migrate-layout");
   } finally {
     rmSync(base, { recursive: true, force: true });
+  }
+});
+
+it("extracts full workspace history read-only through the allowlist sanitizer and seeds an isolated heavy benchmark", () => {
+  const root = mkdtempSync(join(tmpdir(), "yaat-heavy-anon-"));
+  const sourceBase = join(root, "source");
+  const targetBase = join(root, "target");
+  try {
+    const cache = join(sourceBase, "cache");
+    mkdirSync(join(cache, "workspaces"), { recursive: true });
+    const workspaceId = "ws-private-heavy";
+    const metadataFile = join(cache, "workspaces", `${workspaceId}.json`);
+    const metadata = JSON.stringify({
+      id: workspaceId,
+      name: "Alice Private Repo",
+      cwd: "/Users/alice/secret-repo",
+      agents: [{ id: "agent-secret", name: "AliceAgent", model: "claude-opus" }],
+      createdAt: 1_700_000_000_000,
+    });
+    writeFileSync(metadataFile, metadata);
+    // Intentionally omit state/telemetry.db and exceed exportCorpus's 20-message cap.
+    {
+      using history = new DatabaseSync(join(cache, "history.db"));
+      history.exec("CREATE TABLE messages (session, seq, body)");
+      const insert = history.prepare("INSERT INTO messages VALUES (?, ?, ?)");
+      for (let seq = 0; seq < 65; seq++) {
+        const isUser = seq % 2 === 0;
+        insert.run(
+          workspaceId,
+          seq,
+          JSON.stringify({
+            id: `secret-msg-${seq}`,
+            kind: isUser ? "user" : "agent",
+            agentId: isUser ? null : "agent-secret",
+            content: `Private prompt ${seq} from alice@corp.internal /Users/alice/token-${seq}`,
+            timestamp: 1_700_000_000_000 + seq * 1000,
+            status: seq === 64 ? "streaming" : "done",
+            ...(isUser
+              ? { images: [{ name: "secret.png", url: "/api/uploads/secret.png" }] }
+              : {
+                  events: [
+                    {
+                      kind: "tool_use",
+                      toolName: "Bash",
+                      toolUseId: `tool-secret-${seq}`,
+                      content: "cat /Users/alice/.env",
+                      toolResult: "SECRET_KEY=super-secret-value",
+                      durationMs: 42,
+                    },
+                    {
+                      kind: "subagent_start",
+                      content: "delegate secret audit",
+                      subagent: {
+                        taskId: `sub-secret-${seq}`,
+                        description: "Audit /Users/alice/repo",
+                        status: "running",
+                      },
+                    },
+                  ],
+                }),
+          }),
+        );
+      }
+    }
+
+    const anonFile = join(root, "anonymized.jsonl");
+    const extracted = extractAnonymizedWorkspace(sourceBase, workspaceId, anonFile);
+    const serialized = readFileSync(anonFile, "utf8");
+    assertRedactedCorpus(JSON.parse(serialized));
+    expect(serialized).not.toMatch(/alice|secret|SECRET_KEY|corp\.internal|\/Users\//i);
+    expect(extracted.workspace.messages).toHaveLength(65);
+    expect(extracted.redactedBytes).toBeGreaterThan(0);
+    // Source instance stays untouched.
+    expect(readFileSync(metadataFile, "utf8")).toBe(metadata);
+
+    const seeded = seedAnonymizedWorkspace(targetBase, extracted.workspace);
+    expect(seeded.primary.count).toBe(65);
+    expect(seeded.stats).toMatchObject({
+      workspaces: 2,
+      active: 2,
+      primaryMessages: 65,
+      messages: 71,
+    });
+    expect(seeded.stats.storedBytes).toBeGreaterThan(0);
+    expect(seeded.stats.summaryBytes).toBeGreaterThan(0);
+
+    const loaded = loadWorkspaceMessages(targetBase, seeded.primary.id);
+    const lightLoaded = loadWorkspaceMessages(targetBase, seeded.light.id);
+    expect(loaded).toHaveLength(65);
+    expect(loaded.at(-1)!.timestamp).toBeGreaterThan(lightLoaded.at(-1)!.timestamp);
+    expect(loaded.every((m) => m.images === undefined)).toBe(true);
+    expect(loaded.at(-1)?.status).toBe("done");
+    expect(JSON.stringify(loaded)).not.toMatch(/alice|secret|SECRET_KEY|corp\.internal|\/Users\//i);
+
+    expect(
+      parseHeavyArgs(["--dry-run", "--workspace", workspaceId, "--base-dir", sourceBase]),
+    ).toEqual({ dryRun: true, workspace: workspaceId, baseDir: sourceBase });
+    expect(() => parseHeavyArgs(["--base-dir", sourceBase])).toThrow(/Usage:/);
+    expect(() => parseHeavyArgs(["--unknown"])).toThrow(/Usage:/);
+  } finally {
+    closeHistory(targetBase);
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

@@ -1,28 +1,48 @@
+import { useT } from "../ui/i18n/chat";
 import { useId, useState } from "react";
-import type { AgentInfo, ScheduleCreateResult } from "../state/useServer";
+import type { AgentInfo, ScheduleCreateResult } from "../domain/client";
 import { DialogFrame } from "../workspace/DialogFrame";
-import { localOccurrences, schedulePreset, utcOffset, type ScheduleTime } from "./scheduleTime";
+import {
+  localOccurrences,
+  schedulePreset,
+  utcOffset,
+  type SchedulePreset,
+  type ScheduleTime,
+} from "./scheduleTime";
+
+type ScheduleError = { field: "text" | "time" | "form"; message: string };
+
+const QUICK_PRESETS: readonly { pick: Exclude<SchedulePreset, "default">; label: string }[] = [
+  { pick: "15m", label: "+15m" },
+  { pick: "hour", label: "+1h" },
+  { pick: "3h", label: "+3h" },
+  { pick: "tomorrow", label: "Tomorrow at 9" },
+];
 
 export function ScheduleDialog({
   agents,
   defaultAgentId,
+  initialText = "",
   connected,
   onCreate,
   onClose,
 }: {
   agents: AgentInfo[];
   defaultAgentId: string;
+  initialText?: string;
   connected: boolean;
   onCreate: (text: string, runAt: number, agentId: string) => Promise<ScheduleCreateResult>;
   onClose: () => void;
 }) {
+  const tr = useT();
   const errorId = useId();
-  const [text, setText] = useState("");
+  const [text, setText] = useState(initialText);
   const [when, setWhen] = useState(() => schedulePreset("default"));
   const [agentId, setAgentId] = useState(defaultAgentId);
   const [pending, setPending] = useState(false);
   const [uncertain, setUncertain] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<ScheduleError | null>(null);
+  const hasInitialText = initialText.trim().length > 0;
   const targetExists = agents.some((agent) => agent.id === agentId);
   const choices = when.pinned === undefined ? localOccurrences(when.wall) : [when.pinned];
   const runAt = choices.length === 1 ? choices[0] : when.occurrence;
@@ -34,16 +54,26 @@ export function ScheduleDialog({
 
   const submit = async () => {
     if (!connected || pending || uncertain || !targetExists) return;
+    if (!text.trim()) {
+      setError({ field: "text", message: tr("scheduleEmpty") });
+      return;
+    }
     if (!choices.length) {
-      setError("Choose a valid local time. This time does not exist on the selected date.");
+      setError({
+        field: "time",
+        message: tr("scheduleInvalid"),
+      });
       return;
     }
     if (runAt === undefined) {
-      setError("This local time occurs twice. Choose the first or second occurrence.");
+      setError({
+        field: "time",
+        message: tr("scheduleAmbiguous"),
+      });
       return;
     }
-    if (!text.trim() || runAt <= Date.now()) {
-      setError("Enter a message and choose a date and time in the future.");
+    if (runAt <= Date.now()) {
+      setError({ field: "time", message: tr("schedulePast") });
       return;
     }
     setError(null);
@@ -53,13 +83,16 @@ export function ScheduleDialog({
     if (result.kind === "created") onClose();
     else if (result.kind === "unknown") {
       setUncertain(true);
-      setError("Could not confirm scheduling. Check scheduled messages before trying again.");
-    } else setError(result.message);
+      setError({
+        field: "form",
+        message: tr("scheduleUnknown"),
+      });
+    } else setError({ field: "form", message: result.message });
   };
 
   return (
     <DialogFrame
-      title="Schedule a message"
+      title={tr("scheduleTitle")}
       className="schedule-dialog"
       onClose={onClose}
       onSubmit={(event) => {
@@ -68,26 +101,43 @@ export function ScheduleDialog({
       }}
     >
       <label className="dialog-field">
-        Message
+        {tr("message")}
         <textarea
-          data-dialog-focus
+          data-dialog-focus={!hasInitialText ? "" : undefined}
           rows={4}
           value={text}
-          onChange={(e) => setText(e.target.value)}
+          aria-describedby={error?.field === "text" ? errorId : undefined}
+          onChange={(e) => {
+            setText(e.target.value);
+            if (!uncertain) setError(null);
+          }}
           required
         />
+        {error?.field === "text" && (
+          <p id={errorId} role="alert">
+            {error.message}
+          </p>
+        )}
       </label>
       <div className="dialog-field">
-        <label htmlFor={`${errorId}-time`}>Local time {offset && <span>({offset})</span>}</label>
+        <label className="dialog-field-label" htmlFor={`${errorId}-time`}>
+          {tr("localTime")} {offset && <span className="schedule-tz-offset">({offset})</span>}
+        </label>
         <input
           id={`${errorId}-time`}
+          data-dialog-focus={hasInitialText ? "" : undefined}
           type="datetime-local"
           value={when.wall}
+          aria-describedby={error?.field === "time" ? errorId : undefined}
           onChange={(e) => selectTime({ wall: e.target.value })}
           required
         />
         {choices.length > 1 && (
-          <div className="schedule-time-options" role="radiogroup" aria-label="Time occurrence">
+          <div
+            className="schedule-time-options"
+            role="radiogroup"
+            aria-label={tr("timeOccurrence")}
+          >
             {choices.map((instant, i) => (
               <label key={instant}>
                 <input
@@ -96,37 +146,38 @@ export function ScheduleDialog({
                   checked={when.occurrence === instant}
                   onChange={() => selectTime({ wall: when.wall, occurrence: instant })}
                 />
-                {i === 0 ? "First" : "Second"} ({utcOffset(instant)})
+                {i === 0 ? tr("firstOccurrence") : tr("secondOccurrence")} ({utcOffset(instant)})
               </label>
             ))}
           </div>
         )}
         <div className="schedule-time-options">
-          <button
-            type="button"
-            className="btn-inline"
-            onClick={() => selectTime(schedulePreset("hour"))}
-          >
-            In 1 hour
-          </button>
-          <button
-            type="button"
-            className="btn-inline"
-            onClick={() => selectTime(schedulePreset("tomorrow"))}
-          >
-            Tomorrow at 9
-          </button>
+          {QUICK_PRESETS.map(({ pick, label }) => (
+            <button
+              key={pick}
+              type="button"
+              className="btn-inline"
+              onClick={() => selectTime(schedulePreset(pick))}
+            >
+              {pick === "tomorrow" ? tr("tomorrowAtNine") : label}
+            </button>
+          ))}
         </div>
+        {error?.field === "time" && (
+          <p id={errorId} role="alert">
+            {error.message}
+          </p>
+        )}
       </div>
       {(agents.length > 1 || !targetExists) && (
         <label className="dialog-field">
-          Agent
+          {tr("agentField")}{" "}
           <select
             value={targetExists ? agentId : ""}
             onChange={(e) => setAgentId(e.target.value)}
             required
           >
-            {!targetExists && <option value="">Choose an agent</option>}
+            {!targetExists && <option value="">{tr("chooseAgent")}</option>}
             {agents.map((agent) => (
               <option key={agent.id} value={agent.id}>
                 {agent.name}
@@ -135,14 +186,14 @@ export function ScheduleDialog({
           </select>
         </label>
       )}
-      {error && (
+      {error?.field === "form" && (
         <p id={errorId} role="alert">
-          {error}
+          {error.message}
         </p>
       )}
       <div className="dialog-actions">
         <button type="button" className="btn-secondary" onClick={onClose}>
-          Close
+          {tr("close")}
         </button>
         <button
           type="submit"
@@ -151,7 +202,7 @@ export function ScheduleDialog({
           aria-describedby={error ? errorId : undefined}
           disabled={!connected || pending || uncertain || !targetExists}
         >
-          {pending ? "Scheduling…" : "Schedule message"}
+          {pending ? tr("scheduling") : tr("scheduleSubmit")}
         </button>
       </div>
     </DialogFrame>

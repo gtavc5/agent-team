@@ -1,7 +1,7 @@
 import { useUsageFormat, tokenParts } from "./format";
 import { useId } from "react";
 import type { UsageObservation, UsageOverview as OverviewData } from "../../../shared/usage";
-import { tUsage, useUsageT } from "../i18n/usage";
+import { tUsage, useUsageT } from "../ui/i18n/usage";
 import "./UsageOverview.css";
 
 const priceBases = ["reported", "channel-estimate", "api-equivalent"] as const;
@@ -93,6 +93,12 @@ function TokenTrend({
         );
   const peak = Math.max(0, ...buckets.map(({ row }) => (row ? totalTokens(row) : 0)));
 
+  const minShare = buckets.reduce(
+    (min, { row }) => (row && row.prompt > 0 ? Math.min(min, row.cacheRead / row.prompt) : min),
+    1,
+  );
+  const floor = minShare >= 0.8 ? 80 : minShare >= 0.6 ? 60 : 0;
+
   // Break the cache-share overlay across buckets with zero prompt tokens instead of interpolating across idle gaps.
   const runs: string[][] = [];
   let run: string[] | undefined;
@@ -102,7 +108,8 @@ function TokenTrend({
       continue;
     }
     if (!run) runs.push((run = []));
-    run.push(`${center} ${100 * (1 - row.cacheRead / row.prompt)}`);
+    const y = ((1 - row.cacheRead / row.prompt) / (1 - floor / 100)) * 100;
+    run.push(`${center} ${Math.max(0, Math.min(100, y))}`);
   }
   const sharePath = runs
     .filter((points) => points.length > 1)
@@ -183,7 +190,7 @@ function TokenTrend({
                   detail:
                     peak > 0 ? tr("chartPeak", { count: count.format(peak) }) : tr("chartNoPeak"),
                 })}{" "}
-                {tr("chartShareNote")}
+                {tr("chartShareNote", { floor })}
               </desc>
               {[0, 50, 100].map((y) => (
                 <line key={y} x1="0" x2="100" y1={y} y2={y} vectorEffect="non-scaling-stroke" />
@@ -246,8 +253,8 @@ function TokenTrend({
           </div>
           <div className="usage-axis usage-share-axis" aria-hidden="true">
             <span>100%</span>
-            <span>50%</span>
-            <span>0%</span>
+            <span>{(100 + floor) / 2}%</span>
+            <span>{floor}%</span>
           </div>
           <div className="usage-dates">
             <time dateTime={new Date(since).toISOString()}>{axisFormat.format(since)}</time>

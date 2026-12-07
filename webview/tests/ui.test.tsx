@@ -1,20 +1,14 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { act, render, fireEvent } from "@testing-library/react";
+import { render, fireEvent } from "@testing-library/react";
 import { EventItem, BannerItem } from "../src/chat/messages";
-import { Sidebar, SidebarProps } from "../src/sidebar/Sidebar";
-import { SystemStatusPanel } from "../src/sidebar/SidebarDebug";
+import { StreamSilence } from "../src/sidebar/StreamSilence";
+import { workspace, subagentEvent } from "./helpers/fixtures";
 import { ConfirmDialog } from "../src/workspace/dialogs";
-import type { Message, StreamEvent } from "../src/state/useServer";
+import type { Message, StreamEvent } from "../src/domain/client";
+import { summarizeEvent } from "../../service/src/workspace/summary";
 import { formatPiToolUse } from "../../service/src/session/pi-tool-format";
 import { applyEventsToMessage } from "../src/state/stream";
-import {
-  agent as makeAgent,
-  message,
-  quotaReading,
-  systemStatusFixture as systemStatus,
-  workspace,
-} from "./helpers/fixtures";
-import { sidebarProps, stubHealth } from "./helpers/sidebar";
+import { agent as makeAgent, message } from "./helpers/fixtures";
 import { advanceTime, event as ev, messageView } from "./helpers/appTestKit";
 
 const agent = makeAgent("a1", { name: "Alice", model: "claude-fable-5-1", avatar: "🤖" });
@@ -155,6 +149,48 @@ it("replaces the retry banner and removes it when the turn recovers or fails", (
   }
 });
 
+it("keeps ACP background tool notifications out of streamed and restored prose", () => {
+  // Anonymized projection excerpt, Dec 5, stream rows 5838–5843. Offsets rebased to the excerpt.
+  const before = "当前测试/生产";
+  const after = "比为 `1:1`。";
+  const activity = ev("thinking", {
+    content: "\n[Antigravity tool: Running view_file — in_progress]\n",
+    durationMs: 65,
+    contentOffset: before.length,
+  });
+  const initial = streaming("m1", { content: before });
+  const live = applyEventsToMessage(initial, [activity, ev("text_delta", { content: after })]);
+  const view = render(viewMessage(live));
+  const paragraphs = () =>
+    [...view.container.querySelectorAll(".message-content p")].map((p) => p.textContent);
+  expect(paragraphs()).toContain("当前测试/生产比为 1:1。");
+  expect(view.container.querySelector(".step-summary")).toBeTruthy();
+  view.rerender(
+    viewMessage(
+      turn("m1", {
+        content: before + after,
+        events: [summarizeEvent({ ...activity, kind: "thinking" })],
+      }),
+    ),
+  );
+  expect(paragraphs()).toContain("当前测试/生产比为 1:1。");
+});
+
+it("keeps background activity after its prose when a child finishes on an earlier card", () => {
+  const events = [
+    { ...subagentEvent("subagent_start", "child"), contentOffset: 1 },
+    ev("tool_use", { toolName: "Read", content: "Read", contentOffset: 2 }),
+    ev("thinking", {
+      content: "[Antigravity tool: Running view_file — in_progress]",
+      contentOffset: 3,
+    }),
+    { ...subagentEvent("subagent_done", "child", { status: "completed" }), contentOffset: 4 },
+  ];
+  const view = render(viewMessage(turn("m1", { content: "ABCD", events })));
+  const tail = view.getByText("CD").closest(".message-content > div");
+  expect(tail?.querySelector(".step-summary")?.textContent).toMatch(/thinking/i);
+});
+
 describe("streaming turn footer", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
@@ -175,6 +211,29 @@ describe("streaming turn footer", () => {
     expect(footer(container)).toBeNull();
   });
 
+  it("restores both silence cues after compaction ends with its history still visible", () => {
+    const since = Date.now() - 130_000;
+    const show = (compacting: boolean) => {
+      const owner = { ...agent, busy: true, lastStreamAt: since, compacting };
+      return (
+        <>
+          {messageView([owner])(
+            msg({
+              waitingSince: since,
+              events: [ev("compact", { content: "Compacting context (manual)" })],
+            }),
+          )}
+          <StreamSilence workspace={workspace("w", { agents: [owner] })} />
+        </>
+      );
+    };
+    const item = render(show(true));
+    expect(item.queryByText(/No new events/)).toBeNull();
+    expect(item.queryByText("Quiet")).toBeNull();
+    item.rerender(show(false));
+    expect(item.getByText(/No new events/)).toBeTruthy();
+    expect(item.getByText("Quiet")).toBeTruthy();
+  });
   it("rechecks a wait deadline if the wall clock moved backward", () => {
     vi.setSystemTime(10_000);
     const clock = vi.spyOn(Date, "now");
@@ -188,29 +247,6 @@ describe("streaming turn footer", () => {
     } finally {
       clock.mockRestore();
     }
-  });
-});
-
-const SIDEBAR_NOW = 1_800_000_000_000;
-const sidebarFixture = (fields: Partial<SidebarProps>) =>
-  sidebarProps({ now: SIDEBAR_NOW, ...fields }, () => vi.fn());
-
-describe("Sidebar archived section", () => {
-  const props = sidebarFixture({
-    workspaces: [workspace("live"), workspace("dusty", { archivedAt: SIDEBAR_NOW - 1 })],
-    activeWsId: "live",
-  });
-
-  it("hides Clear until opened and routes selection and Clear to the correct scope", () => {
-    const { container, getByTitle, queryByTitle } = render(<Sidebar {...props} />);
-    const title = "Delete the archived workspaces that belong to no project";
-    expect(queryByTitle(title)).toBeNull();
-    fireEvent.click(container.querySelector(".ws-archived-header")!);
-    fireEvent.click(container.querySelector(".task-item-archived")!);
-    expect(props.onSelect).toHaveBeenCalledExactlyOnceWith("dusty");
-    fireEvent.click(getByTitle(title));
-    expect(props.onPurgeArchived).toHaveBeenCalledExactlyOnceWith(null);
-    expect(container.querySelector(".task-item-archived")).not.toBeNull();
   });
 });
 
@@ -244,19 +280,6 @@ describe("ConfirmDialog", () => {
     expect(document.activeElement).toBe(getByText("Delete all"));
     fireEvent.keyDown(document, { key: "Escape" });
     expect(onClose).toHaveBeenCalled();
-  });
-});
-
-describe("Sidebar group quick-create", () => {
-  it("offers a + on each folder group that creates in that folder without toggling it", () => {
-    const props = sidebarFixture({
-      workspaces: [workspace("w", { cwd: "/home/me/repo" })],
-      activeWsId: "w",
-    });
-    const { getByTitle } = render(<Sidebar {...props} />);
-    fireEvent.click(getByTitle("New workspace in /home/me/repo"));
-    expect(props.onCreateIn).toHaveBeenCalledWith("/home/me/repo");
-    expect(props.onToggleGroup).not.toHaveBeenCalled();
   });
 });
 
@@ -441,46 +464,34 @@ describe("live thinking", () => {
     fireEvent.click(b.getByRole("button", { name: "Expand steps" }));
     expect(b.getByText("Next check.")).toBeTruthy();
   });
-});
 
-describe("Sidebar disclosure accessibility", () => {
-  afterEach(() => vi.unstubAllGlobals());
-
-  it("keeps collapsed debug, resource and quota content inert until its own trigger opens it", async () => {
-    stubHealth();
-    const props = sidebarFixture({ systemStatus, quota: quotaReading(SIDEBAR_NOW) });
-    const { container, getByRole } = render(<Sidebar {...props} />);
-    await act(async () => {});
-    const debug = container.querySelector<HTMLElement>(".sidebar-debug-strip")!;
-    const resources = container.querySelector<HTMLElement>(".system-resources")!;
-    const details = container.querySelector<HTMLElement>(".quota-details")!;
-    const check = (open: boolean, ...elements: HTMLElement[]) => {
-      for (const element of elements) {
-        expect(element.getAttribute("aria-hidden")).toBe(String(!open));
-        expect(element.hasAttribute("inert")).toBe(!open);
-        expect(element.classList.contains("open")).toBe(open);
-      }
-    };
-    const toggle = (name: string | RegExp) => fireEvent.click(getByRole("button", { name }));
-    check(false, debug, resources, details);
-    toggle("Debug tools");
-    check(true, debug, resources);
-    check(false, details);
-    toggle(/^Codex/);
-    check(true, details);
-    toggle("Debug tools");
-    toggle(/^Codex/);
-    check(false, debug, resources, details);
-  });
-});
-
-describe("SystemStatusPanel", () => {
-  it("shows CPU and memory without account or quota controls", () => {
-    const { container } = render(<SystemStatusPanel status={systemStatus} />);
-    expect([...container.querySelectorAll(".status-label")].map((e) => e.textContent)).toEqual([
-      "CPU",
-      "Mem",
-    ]);
-    expect(container.querySelector("select")).toBeNull();
+  it("renders identical expand caret and live thinking body on continuous stream and fresh snapshot", () => {
+    vi.setSystemTime(30_000);
+    const acpProgress = "[Antigravity tool: read_file]\nChecking stream projection.";
+    const streamed = applyEventsToMessage(live(), [thought(acpProgress, 26_000)]);
+    const snapshot = live({
+      detail: "summary",
+      liveThinking: streamed.liveThinking,
+      liveThinkingSince: streamed.liveThinkingSince,
+    });
+    const continuous = render(viewMessage(streamed));
+    const fresh = render(viewMessage(snapshot));
+    expect(fresh.container.querySelector(".step-header")?.textContent).toBe(
+      continuous.container.querySelector(".step-header")?.textContent,
+    );
+    const continuousExpand = continuous.container.querySelector(
+      'button[aria-label="Expand steps"]',
+    );
+    const freshExpand = fresh.container.querySelector('button[aria-label="Expand steps"]');
+    expect(continuousExpand).not.toBeNull();
+    expect(freshExpand).not.toBeNull();
+    fireEvent.click(continuousExpand!);
+    fireEvent.click(freshExpand!);
+    expect(fresh.container.querySelector(".live-thinking")?.textContent).toBe(
+      continuous.container.querySelector(".live-thinking")?.textContent,
+    );
+    expect(fresh.container.querySelector(".live-thinking")?.textContent).toContain(
+      "[Antigravity tool: read_file]",
+    );
   });
 });

@@ -285,6 +285,7 @@ it.each(["gpt-6-astra[1m]", "deepseek-v4-pro"])(
       expect(session.sent).toEqual([]);
       return;
     }
+    expect(agentMsgs().at(-1)?.content).toContain("Fast mode in this session for ");
     expect(ws.getInfo(false).agents[0].fast).toBe(true);
     await ws.sendMessage("hello");
     emit({ kind: "text_delta", content: "hi" });
@@ -401,7 +402,11 @@ describe("interrupting a workspace", () => {
     const otherSession = host.lastSession!;
     await ws.sendMessage("first", agentInfo.id);
     const stats = deferred<{ tokens: number; window: number }>();
-    session.emit("event", { kind: "result", content: "", context: null }, stats.promise);
+    session.emit(
+      "event",
+      { kind: "result", content: "", context: null },
+      { contextPending: stats.promise },
+    );
     session.isRunning = false;
     const clearedReply = ws.messages.find((m) => m.kind === "agent" && m.agentId === agentInfo.id)!;
 

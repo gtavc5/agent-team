@@ -1,11 +1,21 @@
-import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  utimesSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { testDirectory } from "./helpers/temp-directory";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { withLedger } from "../../src/usage/ledger";
+import { readAcpSessionId } from "../../src/session/acp/checkpoint-reminder";
+import { recordUsage, withLedger } from "../../src/usage/ledger";
 import { syncAcp, syncSources } from "../../src/usage/sync";
-import { queryUsage } from "../usage-fixtures";
+import { queryUsage, usageObservation } from "../usage-fixtures";
 import { type AcpUsageRow, discoverAcpUsageSources, readAcpUsage } from "../../src/usage/acp";
 
 const piId = "00000000-0000-0000-0000-000000000001";
@@ -45,12 +55,36 @@ function metadata(seconds: number, nanos: number, ...usage: Buffer[]): Buffer {
   );
 }
 
+// agy 1.5.25 stores the inference step first, followed by related tool steps.
+function agyMetadata(label?: string, base = "gemini-4-neon", timing?: Buffer): Buffer {
+  return Buffer.concat([
+    nested(
+      1,
+      nested(4, scalar(2, 120), scalar(3, 45), scalar(5, 300)),
+      nested(19, Buffer.from(base)),
+      ...(label === undefined ? [] : [nested(21, Buffer.from(label))]),
+      ...(timing ? [timing] : []),
+    ),
+    nested(2, varint(130), varint(131)),
+  ]);
+}
+
+function addSteps(path: string, ...timing: Buffer[]): void {
+  using db = new DatabaseSync(path);
+  db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB)");
+  const insert = db.prepare("INSERT INTO steps VALUES (?,?)");
+  insert.run(130, Buffer.concat(timing));
+  insert.run(131, nested(7, scalar(1, 90)));
+}
+
 let home: string;
 let registry: string;
 let conversations: string;
 
 beforeEach(() => {
   home = testDirectory("acp-usage-");
+  vi.stubEnv("HOME", home);
+  vi.stubEnv("USERPROFILE", home);
   vi.stubEnv("AGENT_TEAM_BASE_DIR", join(home, ".yaat"));
   registry = join(home, ".yaat/state/pi-home/antigravity-acp-provider/sessions.json");
   const hostGemini = join(home, ".pi/agent/antigravity-acp-provider/gemini");
@@ -97,16 +131,21 @@ describe("discoverAcpUsageSources", () => {
     expect(readAcpUsage({ ...source() })).toEqual({ status: "invalid-source" });
   });
 
-  it("rejects traversal and bindings ambiguous across Pi sessions", () => {
-    writeRegistry([
-      { piSessionId: piId, acpSessionId: "../../secret" },
-      { piSessionId: otherPi, acpSessionId: otherAcp },
-      { piSessionId: "00000000-0000-0000-0000-000000000003", acpSessionId: otherAcp },
-    ]);
-    expect(discoverAcpUsageSources({ piSessionIds: [piId, otherPi] })).toEqual({
-      status: "ok",
-      sources: [],
-    });
+  it("rejects invalid and conflicting bindings for both consumers", () => {
+    const binding = (piSessionId: string, acpSessionId: string) => ({ piSessionId, acpSessionId });
+    const own = binding(piId, acpId);
+    for (const entries of [
+      [binding(piId, "../../secret")],
+      [binding("invalid", acpId)],
+      [own, binding(piId, otherAcp), own],
+      [own, binding(otherPi, acpId.toUpperCase())],
+    ]) {
+      writeRegistry(entries);
+      const ids = entries.map((row) => row.piSessionId);
+      expect(discoverAcpUsageSources({ piSessionIds: ids })).toEqual({ status: "ok", sources: [] });
+      for (const pi of ids)
+        expect(readAcpSessionId(dirname(dirname(registry)), pi)).toBeUndefined();
+    }
   });
 
   it("rejects invalid or oversized registries and reports missing files", () => {
@@ -234,6 +273,50 @@ describe("readAcpUsage", () => {
     expect(readAcpUsage(binding, { afterIdx: 10 })).toEqual(page(10, []));
   });
 
+  it("decodes agy acp rows written with size = 0 while still enforcing the blob size cap", () => {
+    createDb(acpId, [
+      [0, metadata(2, 0, scalar(2, 120), scalar(3, 45), scalar(5, 300)), 0],
+      [1, Buffer.alloc(4 * 1024 * 1024 + 1), 0],
+      [2, metadata(3, 0, scalar(2, 10)), 1],
+    ]);
+    expect(readAcpUsage(source())).toEqual(
+      page(2, [counters(0, 2000, { inputTokens: 120, outputTokens: 45, cacheReadTokens: 300 })], {
+        skippedRows: 2,
+      }),
+    );
+  });
+
+  it.each([
+    ["Gemini 4 Neon (High)", "gemini-4-neon", "gemini-4-neon-high"],
+    ["Gemini 4 Neon (Medium)", "gemini-4-neon", "gemini-4-neon-medium"],
+    ["Gemini 4 Hydrogen (High)", "gemini-4-hydrogen", "gemini-4-hydrogen-high"],
+    ["Gemini 4 Carbon (High)", "gemini-4-carbon", "gemini-4-carbon-high"],
+    ["Gemini 3.8 Flash (Medium)", "gemini-3.8-flash", "gemini-3.8-flash-medium"],
+    ["Unrecognized (High)", "gemini-4-neon", "gemini-4-neon"],
+    [undefined, "gemini-4-neon", "gemini-4-neon"],
+  ])("decodes agy label %s and inference completion from packed steps", (label, base, modelId) => {
+    const path = createDb(acpId, [
+      [0, agyMetadata(label, base), 0],
+      [1, agyMetadata(label, base, nested(9, nested(4, scalar(1, 10)))), 0],
+    ]);
+    addSteps(
+      path,
+      nested(1, scalar(1, 20)),
+      nested(6, scalar(1, 25)),
+      nested(7, scalar(1, 30), scalar(2, 456_789_123)),
+      nested(8, scalar(1, 40)),
+    );
+    expect(readAcpUsage(source())).toEqual(
+      page(
+        1,
+        [30_456, 10_000].map((time, idx) => ({
+          ...counters(idx, time, { inputTokens: 120, outputTokens: 45, cacheReadTokens: 300 }),
+          modelId,
+        })),
+      ),
+    );
+  });
+
   it("reports redacted errors without opening missing, symlinked, or invalid databases", () => {
     const binding = source();
     expect(readAcpUsage(binding, { limit: 101 })).toEqual({ status: "invalid-query" });
@@ -246,5 +329,221 @@ describe("readAcpUsage", () => {
     rmSync(path);
     writeFileSync(path, sensitive);
     expect(readAcpUsage(binding)).toEqual({ status: "unavailable" });
+  });
+});
+
+describe("ACP parser generation replay", () => {
+  const prepare = (idx: number, partial = 0) => {
+    const base = join(home, ".yaat");
+    const sessions = join(base, "logs/pi-sessions/ws-sample");
+    mkdirSync(sessions, { recursive: true });
+    writeFileSync(
+      join(sessions, `sample_${piId}.jsonl`),
+      JSON.stringify({ type: "session", version: 3, id: piId }) + "\n",
+    );
+    withLedger(base, (db) => {
+      db.exec("DROP TABLE acp_cursor_decoder; PRAGMA user_version=2");
+      db.prepare("INSERT INTO acp_cursor VALUES (?,?,?)").run(acpId, idx, partial);
+    });
+    return base;
+  };
+
+  const cursor = (base: string) =>
+    withLedger(base, (db) =>
+      db
+        .prepare(
+          "SELECT c.idx, c.partial, d.generation FROM acp_cursor c JOIN acp_cursor_decoder d USING(session, idx)",
+        )
+        .get(),
+    );
+
+  it("backfills missing facts and repairs undated facts across pages while preserving complete facts", () => {
+    const base = prepare(19, 1);
+    const blob = agyMetadata("Gemini 4 Neon (High)");
+    const path = createDb(
+      acpId,
+      Array.from({ length: 20 }, (_, idx) => [idx, blob, 0]),
+    );
+    addSteps(path, nested(7, scalar(1, 30)));
+    const old = {
+      ...usageObservation,
+      source: "acp",
+      sessionId: acpId,
+      id: "0",
+      timestamp: null,
+    } as const;
+    const complete = { ...old, id: "1", timestamp: 15000, model };
+    recordUsage(base, old);
+    recordUsage(base, complete);
+
+    expect(syncAcp(base)).toBe(0);
+    expect(cursor(base)).toEqual({ idx: 19, partial: 0, generation: 1 });
+    const rows = queryUsage(base);
+    expect(rows).toHaveLength(20);
+    expect(rows.find(({ id }) => id === "1")).toMatchObject(complete);
+    for (const row of rows.filter(({ id }) => id !== "1"))
+      expect(row).toMatchObject({ timestamp: 30000, model });
+    expect(syncAcp(base)).toBe(0);
+    expect(queryUsage(base)).toEqual(rows);
+  });
+
+  it("repairs a legacy write after rollback, filling each recovered field independently", () => {
+    const base = prepare(0);
+    const blob = agyMetadata("Gemini 4 Neon (High)");
+    const path = createDb(acpId, [[0, blob, 0]]);
+    addSteps(path, nested(7, scalar(1, 30)));
+    expect(syncAcp(base)).toBe(0);
+
+    // The previous release still uses an implicit three-column cursor insert.
+    withLedger(base, (db) =>
+      db.prepare("INSERT OR REPLACE INTO acp_cursor VALUES (?,?,?)").run(acpId, 1, 0),
+    );
+    const old = {
+      ...usageObservation,
+      source: "acp",
+      sessionId: acpId,
+      id: "1",
+      timestamp: null,
+      model,
+    } as const;
+    recordUsage(base, old);
+    {
+      using db = new DatabaseSync(path);
+      db.prepare("INSERT INTO gen_metadata VALUES (1,?,0)").run(
+        agyMetadata(undefined, "invalid model"),
+      );
+    }
+    expect(syncAcp(base)).toBe(1);
+    expect(cursor(base)).toEqual({ idx: 1, partial: 1, generation: 1 });
+    expect(queryUsage(base).find(({ id }) => id === "1")).toMatchObject({
+      ...old,
+      timestamp: 30000,
+    });
+  });
+
+  it.each([false, true])(
+    "does not replay an empty or malformed source again (malformed=%s)",
+    (malformed) => {
+      const base = prepare(4);
+      const path = createDb(acpId, malformed ? [[4, Buffer.from([10, 9])]] : []);
+      expect(syncAcp(base)).toBe(Number(malformed));
+      expect(cursor(base)).toEqual({
+        idx: malformed ? 4 : -1,
+        partial: Number(malformed),
+        generation: 1,
+      });
+      // An empty incremental read needs no cursor write on later syncs.
+      withLedger(base, (db) =>
+        db.exec(`
+      CREATE TRIGGER guard_cursor BEFORE UPDATE ON acp_cursor
+      BEGIN SELECT RAISE(ABORT, 'Unexpected cursor rewrite'); END;
+    `),
+      );
+      expect(syncAcp(base)).toBe(Number(malformed));
+      expect(queryUsage(base)).toEqual([]);
+      expect(existsSync(path)).toBe(true);
+    },
+  );
+});
+
+describe("archived ACP pruning after ingestion", () => {
+  it("requires an old archive, complete cursor, unlocked DB and released registry binding", () => {
+    const base = join(home, ".yaat"),
+      ws = "ws-sample";
+    const sessions = join(base, "logs/pi-sessions", ws);
+    mkdirSync(sessions, { recursive: true });
+    writeFileSync(
+      join(sessions, `sample_${piId}.jsonl`),
+      JSON.stringify({ type: "session", version: 3, id: piId }) + "\n",
+    );
+    const file = createDb(acpId, [[1, metadata(42, 0, scalar(2, 5))]]);
+    const meta = file.slice(0, -3) + ".meta";
+    writeFileSync(meta, "");
+    const old = new Date(Date.now() - 40 * 86400_000);
+    for (const f of [file, meta]) utimesSync(f, old, old);
+    const cache = join(base, "cache");
+    mkdirSync(join(cache, "workspaces"), { recursive: true });
+    writeFileSync(join(cache, "index.json"), JSON.stringify({ workspaceIds: [ws] }));
+    const archive = (archivedAt: number | null) =>
+      writeFileSync(
+        join(cache, "workspaces", ws + ".json"),
+        JSON.stringify({ id: ws, archivedAt, agents: [] }),
+      );
+    archive(+old);
+    expect(syncAcp(base)).toBe(0);
+    expect(existsSync(file)).toBe(true);
+    writeRegistry([]);
+    archive(null);
+    syncAcp(base);
+    expect(existsSync(file)).toBe(true);
+    archive(+old);
+    for (const [partial, idx] of [
+      [1, 1],
+      [0, 0],
+    ]) {
+      withLedger(base, (db) =>
+        db.prepare("UPDATE acp_cursor SET partial=?, idx=?").run(partial, idx),
+      );
+      syncAcp(base);
+      expect(existsSync(file)).toBe(true);
+    }
+    withLedger(base, (db) => db.exec("UPDATE acp_cursor SET idx=1"));
+    const locked = new DatabaseSync(file);
+    locked.exec("BEGIN IMMEDIATE");
+    try {
+      syncAcp(base);
+      expect(existsSync(file)).toBe(true);
+    } finally {
+      locked.close();
+    }
+    const other = createDb(otherAcp, []);
+    const nonUuid = join(conversations, "unknown.db");
+    writeFileSync(nonUuid, "");
+    if (process.platform !== "win32") {
+      symlinkSync(other, file + "-wal");
+      syncAcp(base);
+      expect(existsSync(file)).toBe(true);
+      rmSync(file + "-wal");
+    }
+    // Copy a quiescent, committed WAL before its last connection checkpoints it.
+    const staged = join(home, "staged.db");
+    copyFileSync(file, staged);
+    {
+      using writer = new DatabaseSync(staged);
+      writer.exec(
+        "PRAGMA journal_mode=WAL; INSERT INTO gen_metadata SELECT 2,data,size FROM gen_metadata WHERE idx=1",
+      );
+      for (const suffix of ["", "-wal", "-shm"]) {
+        copyFileSync(staged + suffix, file + suffix);
+        utimesSync(file + suffix, old, old);
+      }
+    }
+    const wal = readFileSync(file + "-wal");
+    syncAcp(base);
+    expect(readFileSync(file + "-wal")).toEqual(wal);
+    writeRegistry([{ piSessionId: piId, acpSessionId: acpId }]);
+    expect(syncAcp(base)).toBe(0);
+    writeRegistry([]);
+    const hostRegistry = join(home, ".pi/agent/antigravity-acp-provider/sessions.json");
+    writeFileSync(hostRegistry, JSON.stringify([{ acpSessionId: acpId }]));
+    syncAcp(base);
+    expect(existsSync(file)).toBe(true);
+    rmSync(hostRegistry);
+    rmSync(registry);
+    for (const f of [file, file + "-wal", file + "-shm"])
+      if (existsSync(f)) utimesSync(f, old, old);
+    const platform = vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+    try {
+      expect(syncAcp(base)).toBe(0);
+      for (const f of [file, meta, file + "-wal", file + "-shm"]) expect(existsSync(f)).toBe(true);
+    } finally {
+      platform.mockRestore();
+    }
+    syncAcp(base);
+    for (const f of [file, meta, file + "-wal", file + "-shm"])
+      expect(existsSync(f)).toBe(process.platform === "win32");
+    expect(existsSync(other)).toBe(true);
+    expect(existsSync(nonUuid)).toBe(true);
+    expect(syncAcp(base)).toBe(0);
   });
 });

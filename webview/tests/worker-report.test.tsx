@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { fireEvent, within } from "@testing-library/react";
-import type { MessageOrigin } from "../src/state/useServer";
+import type { MessageOrigin } from "../src/domain/client";
 import { agent, message } from "./helpers/fixtures";
 import {
   bootProjectApp,

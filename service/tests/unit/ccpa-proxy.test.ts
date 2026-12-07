@@ -1,3 +1,4 @@
+import { ccpaRequest } from "../../src/acp-proxy/monitor-usage";
 import http from "node:http";
 import type { TLSSocket } from "node:tls";
 import { credentials, frame, rawH2Server } from "./helpers/raw-h2";
@@ -5,7 +6,7 @@ import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { text as readBody } from "node:stream/consumers";
 import { performance } from "node:perf_hooks";
-import { brotliCompressSync, gzipSync } from "node:zlib";
+import { brotliCompressSync, createGzip, gzipSync } from "node:zlib";
 import { expect, it, vi } from "vitest";
 import { proxyFixture as setup, postOp, expectPaused } from "./helpers/ccpa-proxy";
 import type { CcpaObservation } from "../../src/acp-proxy/limit-evidence";
@@ -157,8 +158,11 @@ it("isolates session routes, observes only model-specific exhaustion, and forwar
   body = { error: { status: "RESOURCE_EXHAUSTED", message: "usage_not_included" } };
   await send(two.url, "streamGenerateContent");
   expect(b).toHaveBeenLastCalledWith({ kind: "response", model: "sample", limited: false });
+  status = 403;
+  await send(two.url, "streamGenerateContent");
+  expect(b).toHaveBeenLastCalledWith({ kind: "rejected", model: "sample", status });
   expect(a).toHaveBeenCalledTimes(2);
-  expect(b).toHaveBeenCalledTimes(3);
+  expect(b).toHaveBeenCalledTimes(4);
   one.dispose();
   two.dispose();
   expect((await fetch(`${one.url}/v1internal:fetchAvailableModels`)).status).toBe(410);
@@ -180,14 +184,18 @@ it("observes SDK error lines without holding or changing a stream and retires pr
     }
     vi.advanceTimersByTime(600_000); // Healthy inference, no headers or transport fault yet.
     vi.useRealTimers();
-    res.writeHead(200, { "content-type": "text/event-stream" });
-    res.write(prefix + suffix.slice(0, 10));
+    res.writeHead(200, { "content-type": "text/event-stream", "content-encoding": "gzip" });
+    const gzip = createGzip();
+    gzip.pipe(res);
+    gzip.write(prefix + suffix.slice(0, 10));
+    gzip.flush();
     await admit.promise;
-    res.write(suffix.slice(10));
+    gzip.write(suffix.slice(10));
+    gzip.flush();
     await tail.promise;
-    res.end();
+    gzip.end();
   });
-  const seen = vi.fn(),
+  const seen = vi.fn<(event: CcpaObservation) => void>(),
     route = proxy.registerSession(() => seen);
   const post = (signal?: AbortSignal) =>
     postOp(route.url, "streamGenerateContent", { model: "m" }, signal);
@@ -197,15 +205,16 @@ it("observes SDK error lines without holding or changing a stream and retires pr
     expect(forwarded.status).toBe(200);
     const reader = forwarded.body!.getReader(),
       bytes = [Buffer.from((await reader.read()).value!)];
-    expect(seen).toHaveBeenCalledExactlyOnceWith({ kind: "streaming", model: "m" });
+    const evidence = () =>
+      seen.mock.calls.map(([event]) => event).filter((event) => event.kind !== "decoding");
+    const streaming = { kind: "streaming", model: "m" };
+    expect(evidence()).toEqual([streaming]);
     admit.resolve();
     await vi.waitFor(() =>
-      expect(seen).toHaveBeenLastCalledWith({
-        kind: "rejected",
-        model: "m",
-        status: 400,
-        streamMessage: "bad",
-      }),
+      expect(evidence()).toEqual([
+        streaming,
+        { kind: "rejected", model: "m", status: 400, streamMessage: "bad" },
+      ]),
     );
     const controller = new AbortController();
     const cancelled = post(controller.signal);
@@ -236,6 +245,17 @@ it("observes SDK error lines without holding or changing a stream and retires pr
     admit.resolve();
     tail.resolve();
   }
+});
+
+const flash = "gemini-2.5-flash-lite",
+  sonar = "gemini-4-hydrogen-sonar";
+
+it("excludes child requests and an oversized primary sonar request from monitor usage", () => {
+  const classified = (model: string, request: object, activeModel = "main") =>
+    ccpaRequest(Buffer.from(JSON.stringify({ project: "test", model, request })), activeModel);
+  expect(classified("gemini-4-neon", {})?.monitor).toBe(false);
+  expect(classified(flash, { tools: [{ name: "read" }] })?.monitor).toBe(false);
+  expect(classified(sonar, { contents: ["x".repeat(2 ** 20)] }, sonar)?.monitor).toBe(false);
 });
 
 it("records only monitor usage on the owning route, from bounded SSE or a JSON response", async () => {
@@ -274,8 +294,6 @@ it("records only monitor usage on the owning route, from bounded SSE or a JSON r
       },
     ],
   });
-  const flash = "gemini-2.5-flash-lite",
-    sonar = "gemini-4-hydrogen-sonar";
   const adapter = new PiProviderAdapter(proxy);
   const env: NodeJS.ProcessEnv = {};
   const record = vi.fn((fact: Parameters<typeof recordUsage>[1]) => recordUsage(baseDir, fact));
@@ -296,10 +314,8 @@ it("records only monitor usage on the owning route, from bounded SSE or a JSON r
     expect(await response.text()).toBe(stream ? sse : json);
   };
   adapter.begin("antigravity-acp", flash);
-  await post(flash); // A selected main model is not a monitor.
+  await post(flash);
   adapter.begin("antigravity-acp", "gemini-4-hydrogen");
-  await post("gemini-4-neon"); // A child with its own main model may share this route.
-  await post(flash, { tools: [{ name: "read" }] });
   await post(flash, {}, false, proxy.url); // Standalone traffic has no owner.
   status = 429;
   await post(flash);
@@ -342,86 +358,81 @@ it("records only monitor usage on the owning route, from bounded SSE or a JSON r
   expect(observations[1].id).toBe(`monitor:${large?.reqId}`);
 });
 
+const rejected = { error: { code: 400, message: "bad" } };
+const usageOnly = { usageMetadata: {} };
 it.each([
-  "gzip",
-  "br",
-  "gzip padding",
-  "br padding",
-  "retire",
-  "abort",
-  "too large",
-  "continuation",
-  "blocked",
-])("settles only observable, pre-terminal upstream cuts: %s", async (mode) => {
-  const cut = deferred(),
-    upstreamClosed = deferred();
-  const data =
-    mode === "too large"
-      ? `{"text":"${"x".repeat(2 ** 20)}"}`
-      : mode === "blocked"
-        ? '{"promptFeedback":{"blockReason":"SAFETY"}}'
-        : mode === "continuation"
-          ? '{"candidates":[{"finishReason":"CONTINUATION"}],"usageMetadata":{}}'
-          : ["abort", "retire"].includes(mode) || mode.endsWith("padding")
-            ? '{"usageMetadata":{}}'
-            : '{"error":{"code":400,"message":"bad"}}';
-  const sse = `data: ${data}\n\n`;
-  const bytes = mode.endsWith("padding")
-    ? Buffer.concat([(mode.startsWith("br") ? brotliCompressSync : gzipSync)(sse), Buffer.alloc(1)])
-    : mode === "br"
-      ? brotliCompressSync(sse)
-      : mode === "gzip"
-        ? gzipSync(sse).subarray(0, -8)
-        : Buffer.from(sse);
-  const { proxy, close, log } = await setup(async (_req, res) => {
-    res.once("close", upstreamClosed.resolve);
-    if (/^(gzip|br)/.test(mode)) res.setHeader("content-encoding", mode.split(" ")[0]);
-    res.write(bytes);
-    await cut.promise;
-    res.destroy();
-  });
-  const seen = vi.fn<(observation: CcpaObservation) => void>(),
-    route = proxy.registerSession(() => seen);
-  const req = http.request(`${route.url}/v1internal:streamGenerateContent`, { method: "POST" });
-  req.end('{"model":"m"}');
-  const [res] = (await once(req, "response")) as [http.IncomingMessage];
-  const chunks: Buffer[] = [];
-  let received = 0;
-  res.on("data", (buf: Buffer) => {
-    chunks.push(buf);
-    if ((received += buf.length) !== bytes.length) return;
-    if (mode === "retire") route.dispose();
-    if (mode === "abort") res.destroy();
-    else cut.resolve();
-  });
-  await once(res, "close").catch(() => {});
-  if (mode === "abort") await upstreamClosed.promise;
-  cut.resolve();
-  await close();
-  const result = seen.mock.calls
-    .map(([o]) => o.kind)
-    .filter((k) => !["streaming", "decoding"].includes(k));
-  expect(result).toEqual(
-    ["br", "gzip"].includes(mode)
-      ? ["rejected"]
-      : mode === "too large"
-        ? ["unobserved"]
-        : ["abort", "retire"].includes(mode)
-          ? []
-          : [mode === "blocked" ? "response" : "interrupted"],
-  );
-  const errorClass =
-    mode === "abort" ? "client_abort" : mode === "retire" ? "retiring" : "mid_stream_eof";
-  expect(await metrics(log)).toMatchObject([
-    {
-      errorClass,
-      attempts: 1,
-      ...(errorClass === "mid_stream_eof" && { errorCode: "ECONNRESET" }),
-    },
-  ]);
-  expect(Buffer.concat(chunks).equals(bytes)).toBe(true);
-  expect(res.complete).toBe(false);
-});
+  ["gzip", rejected, ["rejected"]],
+  ["br", rejected, ["rejected"]],
+  ["gzip padding", usageOnly, ["interrupted"]],
+  ["br padding", usageOnly, ["interrupted"]],
+  ["retire", usageOnly, []],
+  ["abort", usageOnly, []],
+  ["too large", { text: "x".repeat(2 ** 20) }, ["unobserved"]],
+  [
+    "continuation",
+    { ...usageOnly, candidates: [{ finishReason: "CONTINUATION" }] },
+    ["interrupted"],
+  ],
+  ["stop", { response: { candidates: [{ finishReason: "STOP" }] } }, ["response"]],
+  ["blocked", { promptFeedback: { blockReason: "SAFETY" } }, ["response"]],
+] as const)(
+  "settles only observable, pre-terminal upstream cuts: %s",
+  async (mode, data, expected) => {
+    const cut = deferred(),
+      upstreamClosed = deferred();
+    const sse = `data: ${JSON.stringify(data)}\n\n`;
+    const bytes = mode.endsWith("padding")
+      ? Buffer.concat([
+          (mode.startsWith("br") ? brotliCompressSync : gzipSync)(sse),
+          Buffer.alloc(1),
+        ])
+      : mode === "br"
+        ? brotliCompressSync(sse)
+        : mode === "gzip"
+          ? gzipSync(sse).subarray(0, -8)
+          : Buffer.from(sse);
+    const { proxy, close, log } = await setup(async (_req, res) => {
+      res.once("close", upstreamClosed.resolve);
+      if (/^(gzip|br)/.test(mode)) res.setHeader("content-encoding", mode.split(" ")[0]);
+      res.write(bytes);
+      await cut.promise;
+      res.destroy();
+    });
+    const seen = vi.fn<(observation: CcpaObservation) => void>(),
+      route = proxy.registerSession(() => seen);
+    const req = http.request(`${route.url}/v1internal:streamGenerateContent`, { method: "POST" });
+    req.end('{"model":"m"}');
+    const [res] = (await once(req, "response")) as [http.IncomingMessage];
+    const chunks: Buffer[] = [];
+    let received = 0;
+    res.on("data", (buf: Buffer) => {
+      chunks.push(buf);
+      if ((received += buf.length) !== bytes.length) return;
+      if (mode === "retire") route.dispose();
+      if (mode === "abort") res.destroy();
+      else cut.resolve();
+    });
+    await once(res, "close").catch(() => {});
+    if (mode === "abort") await upstreamClosed.promise;
+    cut.resolve();
+    await close();
+    const result = seen.mock.calls
+      .map(([o]) => o.kind)
+      .filter((k) => !["streaming", "decoding"].includes(k));
+    expect(result).toEqual(expected);
+    const errorClass =
+      mode === "abort" ? "client_abort" : mode === "retire" ? "retiring" : "mid_stream_eof";
+    expect(await metrics(log)).toMatchObject([
+      {
+        errorClass,
+        attempts: 1,
+        ...(errorClass === "mid_stream_eof" && { errorCode: "ECONNRESET" }),
+      },
+    ]);
+    expect(Buffer.concat(chunks).equals(bytes)).toBe(true);
+    expect(res.complete).toBe(false);
+  },
+);
 
 it.each(["advancing", "silent", "hard deadline", "idle"])(
   "retires a PING-silent H2 peer: %s",

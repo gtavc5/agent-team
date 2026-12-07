@@ -1,12 +1,7 @@
-import type { StreamEvent, Message, SubAgentInfo } from "./useServer";
-import {
-  attachToolResult,
-  findSubagentEvent,
-  isSubagentEvent,
-  isTerminalSubagent,
-  mergeSubagentInfo,
-  upsertSubagentProgress,
-} from "../chat/events";
+import type { StreamEvent, Message } from "../domain/client";
+import { appendLiveThinking } from "../../../shared/stream-events";
+import { StreamProjection } from "../../../shared/stream-projection";
+import { isSubagentEvent } from "../domain/streamEvents";
 
 export interface PendingEvent {
   wsId: string;
@@ -17,104 +12,18 @@ export interface PendingEvent {
   retryLabel?: string | null;
 }
 
-// Kinds that only carry streamed text and never land in `events`.
-const DELTA_KINDS = new Set(["text_delta", "thinking_delta"]);
-const RETRY_PROGRESS_KINDS = new Set([
-  "text_delta",
-  "thinking_delta",
-  "thinking",
-  "tool_use",
-  "subagent_start",
-]);
-
-function clearsRetry(e: StreamEvent): boolean {
-  return (
-    RETRY_PROGRESS_KINDS.has(e.kind) ||
-    e.kind === "error" ||
-    e.kind === "result" ||
-    (e.kind === "retry" && !e.content)
-  );
-}
-
-// Fold a batch of stream events into a message. Mirrors the server-side
-// aggregation in task.ts so the client view converges with what gets
-// persisted: tool results attach to their tool_use, subagent lifecycles fold
-// onto the start event, retries update in place.
 export function applyEventsToMessage(m: Message, evts: StreamEvent[]): Message {
-  if (evts.length === 0) return m;
-  const deltas = evts.filter((e) => DELTA_KINDS.has(e.kind));
-  const regular = evts.filter((e) => !DELTA_KINDS.has(e.kind));
-  let events = [...(m.events ?? [])];
-
-  let content = m.content;
-  const textDelta = deltas
-    .filter((e) => e.kind === "text_delta")
-    .map((e) => e.content)
-    .join("");
-  if (textDelta) content = (content || "") + textDelta;
+  if (!evts.length) return m;
+  const projection = new StreamProjection(m);
+  for (const event of evts) projection.fold(event);
+  const changes = projection.changes();
   const live = liveThinkingAfter(m, evts);
   const liveChanged =
     live.liveThinking !== m.liveThinking ||
     live.closingThinking !== m.closingThinking ||
     live.liveThinkingSince !== m.liveThinkingSince ||
     live.waitingSince !== m.waitingSince;
-  if (regular.length === 0) {
-    const retryCleared = evts.some(clearsRetry) && events.some((e) => e.kind === "retry");
-    if (retryCleared) events = events.filter((e) => e.kind !== "retry");
-    return textDelta || liveChanged || retryCleared
-      ? { ...withoutLiveTiming(m), content, ...live, ...(retryCleared && { events }) }
-      : m;
-  }
-
-  let context = m.context;
-
-  for (const ev of evts) {
-    if (clearsRetry(ev) && events.some((e) => e.kind === "retry")) {
-      events = events.filter((e) => e.kind !== "retry");
-    }
-    if (DELTA_KINDS.has(ev.kind)) continue;
-    const attached = attachToolResult(events, ev);
-    if (attached) {
-      events[attached.index] = attached.event;
-      continue;
-    }
-    // Tokens of the latest thinking block (task.ts does the same).
-    if (ev.kind === "thinking_tokens") {
-      let idx = events.length - 1;
-      while (idx >= 0 && events[idx].kind !== "thinking") idx--;
-      if (idx >= 0 && events[idx].tokens == null) {
-        events[idx] = { ...events[idx], tokens: ev.tokens };
-      }
-      continue;
-    }
-    if (ev.kind === "retry") {
-      if (!ev.content) continue;
-      const idx = events.findIndex((e) => e.kind === "retry");
-      if (idx >= 0) {
-        events[idx] = { ...ev, contentOffset: events[idx].contentOffset };
-        continue;
-      }
-    }
-    const taskId = ev.subagent?.taskId;
-    if (ev.kind === "subagent_progress" && taskId) {
-      const start = findSubagentEvent(events, "subagent_start", taskId);
-      events = recordSubagentProgress(events, ev, taskId, start);
-      continue;
-    }
-    if (ev.kind === "subagent_enrichment") {
-      if (ev.subagent) enrichSubagent(events, ev.subagent);
-      continue;
-    }
-    if (ev.kind === "subagent_done" && taskId) {
-      finishSubagent(events, ev, taskId);
-      continue;
-    }
-    if (ev.kind === "compact" && ev.context !== undefined) context = ev.context;
-    events.push(ev);
-  }
-  const next: Message = { ...withoutLiveTiming(m), content, events, ...live };
-  if (context !== undefined) next.context = context;
-  return next;
+  return changes || liveChanged ? { ...withoutLiveTiming(m), ...changes, ...live } : m;
 }
 
 type LiveTiming = Pick<
@@ -146,13 +55,13 @@ function liveThinkingAfter(m: Message, evts: StreamEvent[]): LiveTiming {
       text = undefined;
       since = undefined;
     } else if (e.startedAt != null) {
-      text = (e.startedAt === since ? (text ?? "") : "") + e.content;
+      text = appendLiveThinking(e.startedAt === since ? (text ?? "") : "", e.content ?? "");
       since = e.startedAt;
     } else if (text == null || !e.content) {
-      text = e.content ?? "";
+      text = appendLiveThinking("", e.content ?? "");
       since = !e.content ? Date.now() : (since ?? Date.now());
     } else {
-      text += e.content;
+      text = appendLiveThinking(text, e.content);
     }
   }
   return {
@@ -179,73 +88,6 @@ export function withoutLiveTiming(m: Message): Message {
     ...rest
   } = m;
   return rest;
-}
-
-function mergeLifecycle(start: StreamEvent, update: StreamEvent): StreamEvent {
-  if (update.kind === "subagent_progress" && isTerminalSubagent(start)) return start;
-  return { ...start, subagent: mergeSubagentInfo(start.subagent, update.subagent!) };
-}
-
-function recordSubagentProgress(
-  events: StreamEvent[],
-  update: StreamEvent,
-  taskId: string,
-  start: number,
-): StreamEvent[] {
-  const next = upsertSubagentProgress(events, update, taskId);
-  if (start >= 0) {
-    next[start] = mergeLifecycle(next[start], update);
-  }
-  return next;
-}
-
-// Keep the terminal frame in wire order, and keep the original card's position.
-// Both callers own their event array before changing it.
-function finishSubagent(events: StreamEvent[], done: StreamEvent, taskId: string): void {
-  const progress = findSubagentEvent(events, "subagent_progress", taskId);
-  const fallback = progress >= 0 ? events.splice(progress, 1)[0] : undefined;
-  const start = findSubagentEvent(events, "subagent_start", taskId);
-  if (start >= 0) {
-    const base = fallback
-      ? {
-          ...events[start],
-          subagent: mergeSubagentInfo(fallback.subagent, events[start].subagent!),
-        }
-      : events[start];
-    events[start] = mergeLifecycle(base, done);
-  }
-  events.push(
-    start < 0 && fallback
-      ? { ...done, subagent: mergeSubagentInfo(fallback.subagent, done.subagent!) }
-      : done,
-  );
-}
-
-function enrichSubagent(events: StreamEvent[], patch: SubAgentInfo): void {
-  for (let i = 0; i < events.length; i++) {
-    const e = events[i];
-    const sa = e.subagent;
-    if (sa?.taskId !== patch.taskId || (e.kind !== "subagent_start" && e.kind !== "subagent_done"))
-      continue;
-    const revision = patch.transcriptRevision;
-    if (revision != null && revision <= (sa.transcriptRevision ?? 0)) continue;
-    events[i] = {
-      ...e,
-      subagent: {
-        ...sa,
-        ...(revision != null && { transcriptRevision: revision }),
-        ...(patch.description && { description: patch.description }),
-        ...(patch.agentType != null && { agentType: patch.agentType }),
-        ...(patch.usage != null && { usage: patch.usage }),
-        ...(patch.model != null && { model: patch.model }),
-        ...(patch.effort != null && { effort: patch.effort }),
-        ...(patch.durationMs != null && { durationMs: patch.durationMs }),
-        ...(patch.summary != null && { summary: patch.summary }),
-        ...(patch.lastTool != null && { lastTool: patch.lastTool }),
-        ...(patch.eventCount != null && { eventCount: patch.eventCount }),
-      },
-    };
-  }
 }
 
 // Apply a batch of pending events to every workspace it touches.
@@ -327,9 +169,11 @@ function reconcileMessage(cur: Message, next: Message): Message {
     const { detail: _summary, ...rest } = next;
     return { ...rest, events: cur.events };
   }
-  // Keep a locally received prefix only if the server is still on that block.
+  // Prefer the server's bounded liveThinking buffer when present; fall back to
+  // a locally received prefix only when a snapshot omits liveThinking.
   if (
     next.status === "streaming" &&
+    next.liveThinking == null &&
     next.liveThinkingSince != null &&
     next.liveThinkingSince === cur.liveThinkingSince &&
     cur.liveThinking != null

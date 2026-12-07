@@ -1,9 +1,18 @@
+import { readFileSync, readdirSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { expect, it } from "vitest";
 import uiZen from "../../docs/UI_ZEN.md?raw";
-import css from "../src/styles.css?raw";
-import boardCss from "../src/project/BoardPage.css?raw";
 import usageCss from "../src/usage/UsageDashboard.css?raw";
 import usageOverviewCss from "../src/usage/UsageOverview.css?raw";
+
+// Constructable stylesheets ignore @import, so expand the two CSS entry points
+// in cascade order before inspecting their rules.
+function stylesheet(path: string): string {
+  const file = resolve(import.meta.dirname, path);
+  return readFileSync(file, "utf8").replaceAll(/@import "\.\/([^"]+)";/g, (_, relative: string) =>
+    stylesheet(resolve(dirname(file), relative)),
+  );
+}
 
 function parseSheet(source: string) {
   const sheet = new CSSStyleSheet();
@@ -14,13 +23,13 @@ function parseSheet(source: string) {
 function* styleRules(rules: Iterable<CSSRule>): Iterable<CSSStyleRule> {
   for (const rule of rules) {
     if (rule instanceof CSSStyleRule) yield rule;
-    else if ("cssRules" in rule) yield* styleRules(rule.cssRules as CSSRuleList);
+    if ("cssRules" in rule) yield* styleRules(rule.cssRules as CSSRuleList);
   }
 }
 
-const rules = parseSheet(css);
+const rules = parseSheet(stylesheet("../src/styles.css"));
 const componentRules = [...styleRules(rules)].filter((r) => !r.selectorText.startsWith(":root"));
-const boardRules = [...styleRules(parseSheet(boardCss))];
+const boardRules = [...styleRules(parseSheet(stylesheet("../src/project/BoardPage.css")))];
 const usageRules = [
   ...styleRules(parseSheet(usageCss)),
   ...styleRules(parseSheet(usageOverviewCss)),
@@ -136,4 +145,15 @@ it("removes the inner tint only inside already-tinted subagent containers", () =
   expect(background(".subagent-details .subagent-prompt")).toBe("transparent");
   expect(background(".ap-session")).toBe("var(--bg-primary)");
   expect(background(".ap-work")).toBe("var(--bg-secondary)");
+});
+
+it("keeps shared UI styles independent of product surfaces", () => {
+  const dir = resolve(import.meta.dirname, "../src/ui");
+  const privateSelector =
+    /\.(?:ap-|bi-|bn-|bp-|composer-|dialog-|event-|message-|sidebar-|subagent-|ws-)/;
+  for (const file of readdirSync(dir).filter((name) => name.endsWith(".css"))) {
+    for (const { selectorText } of styleRules(parseSheet(stylesheet(resolve(dir, file))))) {
+      expect(selectorText, file).not.toMatch(privateSelector);
+    }
+  }
 });

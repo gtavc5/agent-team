@@ -185,7 +185,7 @@ function enqueueDarwin(
       NODE_V8_COVERAGE: "",
       NODE_DISABLE_COMPILE_CACHE: "1",
     },
-    `  <key>RunAtLoad</key><true/>\n  <key>LaunchOnlyOnce</key><true/>\n${plistLogs(log, log)}`,
+    `  <key>ProcessType</key><string>Interactive</string>\n  <key>RunAtLoad</key><true/>\n  <key>LaunchOnlyOnce</key><true/>\n${plistLogs(log, log)}`,
   );
   writeFileSync(plist, content, { mode: 0o600, flag: "wx" });
   return succeeds(u.launchctl, ["bootstrap", gui(u), plist], { env, stdio: "inherit" });

@@ -10,7 +10,11 @@ import {
   TELEMETRY_OUTCOMES,
   type TelemetryBatch,
 } from "../../../shared/telemetry";
-import type { TelemetryConfig } from "../config/config";
+
+export interface TelemetryConfig {
+  enabled: boolean;
+  retention_days: number;
+}
 
 const DAY = 86_400_000;
 const PRUNE_INTERVAL = 3600_000;

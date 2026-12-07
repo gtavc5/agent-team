@@ -2,7 +2,7 @@ import type { ComponentProps } from "react";
 import { act, render } from "@testing-library/react";
 import { vi } from "vitest";
 import { MessageItem } from "../../src/chat/messages";
-import type { Message } from "../../src/state/useServer";
+import type { Message } from "../../src/domain/client";
 import { CreateWorkspaceDialog } from "../../src/workspace/dialogs";
 
 export { streamEvent as event } from "./fixtures";

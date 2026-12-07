@@ -1,5 +1,5 @@
 import { useLayoutEffect, useState } from "react";
-import { useT } from "../i18n/chat";
+import { useT } from "../ui/i18n/chat";
 
 export function ColdHistoryHint() {
   const [show, setShow] = useState(false);

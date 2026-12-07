@@ -1,5 +1,5 @@
 import { useRef } from "react";
-import { isImeKeyEvent } from "../chat/ime";
+import { isImeKeyEvent } from "../ui/ime";
 
 // A name edited in place: Enter or leaving the field ends with the new name
 // (null when it is blank or unchanged), Escape with null.

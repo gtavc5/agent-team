@@ -1,5 +1,5 @@
-import { tPanel, type PanelMessageKey } from "../i18n/panels";
-import type { Objective, ObjectiveTask, Project, Workspace } from "../state/useServer";
+import { tPanel, type PanelMessageKey } from "../ui/i18n/panels";
+import type { Objective, ObjectiveTask, Project, Workspace } from "../domain/client";
 import { agentState } from "../workspace/agents";
 import type { FileRoot } from "./FilesPanel";
 

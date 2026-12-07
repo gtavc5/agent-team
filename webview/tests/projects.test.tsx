@@ -3,12 +3,12 @@ import { render, fireEvent } from "@testing-library/react";
 import { groupWorkspaces } from "../src/sidebar/groups";
 import { Sidebar, type SidebarProps } from "../src/sidebar/Sidebar";
 import { MessageItem } from "../src/chat/messages";
-import type { Message } from "../src/state/useServer";
+import type { Message } from "../src/domain/client";
 import { initFrame, messagePage } from "./fakeSocket";
 import { renderCreateDialog } from "./helpers/appTestKit";
 import { agent, message, workspace } from "./helpers/fixtures";
 import { cliceProject, cliceSessions, stubAppSocket } from "./helpers/projectApp";
-import { mountServerHook, mountStateApp, receive } from "./helpers/stateTestKit";
+import { mountServerHook, receive } from "./helpers/stateTestKit";
 import { sidebarProps as makeSidebarProps } from "./helpers/sidebar";
 
 const NOW = 1_800_000_000_000;
@@ -34,26 +34,31 @@ describe("project groups", () => {
     expect(groups[0].workspaces.map((w) => w.id)).toEqual(["lead", "w1"]);
   });
 
-  it("starts a new session in the project root without opening the lead", () => {
-    const props = sidebarProps();
+  it("creates sessions in their project or folder without selecting or toggling either row", () => {
+    const props = sidebarProps({ workspaces: [lead, worker, workspace("loose")] });
     const { getByTitle } = render(<Sidebar {...props} />);
     fireEvent.click(getByTitle("New session in clice"));
     expect(props.onCreateIn).toHaveBeenCalledWith("/repo/clice");
+    fireEvent.click(getByTitle("New workspace in /repo"));
+    expect(props.onCreateIn).toHaveBeenLastCalledWith("/repo");
+    expect(props.onToggleGroup).not.toHaveBeenCalled();
     expect(props.onSelect).not.toHaveBeenCalled();
   });
 
-  it.each([lead, worker])("shows the active $id's own attention exactly once", (selected) => {
-    const working = { ...selected, awaitsUser: true, agents: [agent("a", { state: "working" })] };
-    const props = sidebarProps({ activeWsId: selected.id });
-    const sessions = props.workspaces.map((ws) => (ws.id === selected.id ? working : ws));
-    const { getByText, queryByText, rerender } = render(
-      <Sidebar {...props} workspaces={sessions} />,
-    );
-    const owner = selected === lead ? ".ws-group-header.active" : ".task-item.active";
-    expect(getByText("Your turn").closest(owner)).toBeTruthy();
-    rerender(<Sidebar {...props} />);
-    expect(queryByText("Your turn")).toBeNull();
-  });
+  it.each([lead, worker])(
+    "shows $id's attention only after selecting another session",
+    (selected) => {
+      const working = { ...selected, awaitsUser: true, agents: [agent("a", { state: "working" })] };
+      const props = sidebarProps({ activeWsId: selected.id });
+      const sessions = props.workspaces.map((ws) => (ws.id === selected.id ? working : ws));
+      const { getByText, queryByText, rerender } = render(
+        <Sidebar {...props} workspaces={sessions} />,
+      );
+      expect(queryByText("Your turn")).toBeNull();
+      rerender(<Sidebar {...props} workspaces={sessions} activeWsId={null} />);
+      expect(getByText("Your turn")).toBeTruthy();
+    },
+  );
 
   it("summarizes lead and worker attention on a collapsed row without expanding it", () => {
     const active = { ...worker, id: "w3", awaitsUser: true };
@@ -69,9 +74,9 @@ describe("project groups", () => {
     });
     const { container, getByRole } = render(<Sidebar {...props} />);
     const header = container.querySelector(".ws-group-project")!;
-    const summary = getByRole("status", { name: "clice: 2 need you, 2 unread" });
-    expect(summary.textContent).toBe("2 need you");
-    expect(summary.title).toBe("2 need you, 2 unread");
+    const summary = getByRole("status", { name: "clice: 1 need you, 2 unread" });
+    expect(summary.textContent).toBe("Your turn");
+    expect(summary.title).toBe("1 need you, 2 unread");
     expect(header.querySelector(".ws-group-count")).toBeNull();
     expect(container.querySelector(".ws-group-items")).toBeNull();
     expect(props.onToggleGroup).not.toHaveBeenCalled();
@@ -108,12 +113,6 @@ describe("messages from the project", () => {
 describe("project frames", () => {
   beforeEach(stubAppSocket);
   afterEach(() => vi.unstubAllGlobals());
-
-  it("shows zero background attention in the empty workspace header", () => {
-    const { view } = mountStateApp(initFrame([]));
-    const name = "Open workspace menu: no background sessions need attention";
-    expect(view.getByRole("button", { name }).querySelector(".attention-badge")).toBeNull();
-  });
 
   it("unlink sessions and drop a deleted project, keeping loaded history", () => {
     const { result, sock } = mountServerHook(initFrame([lead, worker], { projects: [project] }));
@@ -168,6 +167,19 @@ describe("archives in the sidebar", () => {
     });
   const names = (c: HTMLElement, row = ".task-item") =>
     [...c.querySelectorAll(`${row} .task-name-text`)].map((e) => e.textContent);
+
+  it("selects and clears loose archived sessions only from their expanded section", () => {
+    const p = props({ workspaces: [lead, workspace("dusty", { archivedAt: NOW - 1 })] });
+    const view = render(<Sidebar {...p} />);
+    const clear = "Delete the archived workspaces that belong to no project";
+    expect(view.queryByTitle(clear)).toBeNull();
+    fireEvent.click(view.container.querySelector(".ws-archived-header")!);
+    fireEvent.click(view.getByText("dusty"));
+    expect(p.onSelect).toHaveBeenCalledExactlyOnceWith("dusty");
+    fireEvent.click(view.getByTitle(clear));
+    expect(p.onPurgeArchived).toHaveBeenCalledExactlyOnceWith(null);
+    expect(view.getByText("dusty")).toBeTruthy();
+  });
 
   it("reveals archived project sessions only when the archive is expanded", () => {
     const { container } = render(<Sidebar {...props()} />);

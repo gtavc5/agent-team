@@ -1,11 +1,10 @@
 import {
   MAX_PEER_RELAY_HOPS,
   roomProse,
-  type DiscussionLabel,
   type DiscussionRounds,
   type RoomAgent,
 } from "../../../shared/room-targets";
-import type { Message } from "./workspace";
+import type { DiscussionTurn, Message } from "./types";
 import { conclusionOf } from "./stream-projection";
 
 const GUARDRAIL =
@@ -48,16 +47,6 @@ export function roomUpdates(
   return updates.length
     ? `[Room updates since your last turn]\n${updates.join("\n")}\n[End room updates]`
     : "";
-}
-
-export interface DiscussionTurn {
-  id: string;
-  parentId: string;
-  agentId: string;
-  text: string;
-  label: DiscussionLabel;
-  covered: ReadonlySet<string>;
-  through: number;
 }
 
 type Reply = { messageId: string; agentId: string; text: string };

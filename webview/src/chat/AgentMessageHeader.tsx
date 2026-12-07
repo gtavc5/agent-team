@@ -1,7 +1,8 @@
-import { useT } from "../i18n/chat";
+import type { Message } from "../domain/client";
 import { MAX_PEER_RELAY_HOPS } from "../../../shared/room-targets";
-import type { AgentInfo, Message } from "../state/useServer";
-import { formatTokens } from "../format";
+import { useT } from "../ui/i18n/chat";
+import type { AgentInfo } from "../domain/client";
+import { formatTokens } from "../ui/format";
 import { AgentAvatar } from "../workspace/avatar";
 import { shortModel } from "../workspace/models";
 import { agentNameColor } from "../workspace/agents";

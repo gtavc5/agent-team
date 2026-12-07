@@ -3,7 +3,7 @@ import { expect, it, vi } from "vitest";
 import { DialogFrame } from "../src/workspace/DialogFrame";
 import { UiDialogModal } from "../src/workspace/UiDialogModal";
 import { selectUiDialogs, uiDialogKey } from "../src/state/uiDialogs";
-import type { UiDialogRequest } from "../src/state/useServer";
+import type { UiDialogRequest } from "../src/domain/client";
 
 const makeDialog = (requestId: string, workspaceId = "w", createdAt = 1): UiDialogRequest => ({
   requestId,

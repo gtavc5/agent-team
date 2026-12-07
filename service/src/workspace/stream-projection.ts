@@ -1,6 +1,19 @@
+import { appendLiveThinking } from "../../../shared/stream-events";
 import { isOutstandingSubagentStatus } from "../../../shared/subagent-status";
-import { mergeToolResult, type StreamEvent, type SubAgentInfo } from "../session/types";
-import type { AgentEntry, Message } from "./workspace";
+import {
+  clearsRetry,
+  executionFields,
+  finishSubagentInfo,
+  isTerminalSubagent,
+  RETRY_PROGRESS_KINDS,
+  StreamProjection,
+  subagentEventFor,
+  subagentSummaryFor,
+  toolCallFor,
+} from "../../../shared/stream-projection";
+import { sessionCapabilities } from "../session/handle";
+import type { StreamEvent, SubAgentInfo } from "../session/types";
+import type { AgentEntry, Message } from "./types";
 
 // Persisted events from older versions may lack fields the renderer
 // indexes (content). Only detached tasks tracked by the session survive a restart.
@@ -20,223 +33,188 @@ export function normalizeEvents(events: StreamEvent[], activeTasks?: ReadonlySet
   }
 }
 
-export const RETRY_PROGRESS_KINDS = new Set([
-  "text_delta",
-  "thinking_delta",
-  "thinking",
-  "tool_use",
-  "subagent_start",
-]);
-
-export function clearRetry(msg: Message): boolean {
-  if (!msg.events?.some((e) => e.kind === "retry")) return false;
-  msg.events = msg.events.filter((e) => e.kind !== "retry");
+export function clearRetry(msg: Message, event: StreamEvent): boolean {
+  if (!clearsRetry(event)) return false;
+  const projection = new StreamProjection(msg);
+  if (!projection.clearRetry()) return false;
+  Object.assign(msg, projection.changes());
   return true;
 }
 
-function copySubagentExecution(target: SubAgentInfo, source: SubAgentInfo | undefined): void {
-  if (source?.model != null) target.model = source.model;
-  if (source?.effort != null) target.effort = source.effort;
-  if (source?.lastTool != null) target.lastTool = source.lastTool;
-  if (source?.cancellable != null) target.cancellable = source.cancellable;
-}
-
-function enrichSubagent(events: StreamEvent[], patch: SubAgentInfo): number | undefined {
-  const matches = events.filter(
-    (e) =>
-      (e.kind === "subagent_start" || e.kind === "subagent_done") &&
-      e.subagent?.taskId === patch.taskId,
-  );
-  if (matches.length === 0) return;
+function enrichSubagent(projection: StreamProjection<StreamEvent>, patch: SubAgentInfo) {
+  const matches = projection.events.filter(subagentSummaryFor(patch.taskId));
+  if (!matches.length) return;
   const owner = matches.find((e) => e.kind === "subagent_start") ?? matches[0];
-  const revision = 1 + Math.max(...matches.map((e) => e.subagent!.transcriptRevision ?? 0));
-  for (const e of matches) {
-    const sa = e.subagent!;
-    sa.transcriptRevision = revision;
-    copySubagentExecution(sa, patch);
-    if (patch.description) sa.description = patch.description;
-    if (patch.agentType != null) sa.agentType = patch.agentType;
-    if (patch.prompt != null) sa.prompt = patch.prompt;
-    if (patch.usage != null) sa.usage = patch.usage;
-    if (patch.summary != null) sa.summary = patch.summary;
-    if (patch.durationMs != null) sa.durationMs = patch.durationMs;
-    if (patch.events != null) sa.events = e === owner ? patch.events : undefined;
-    const count = patch.events?.length ?? patch.eventCount;
-    if (count != null) sa.eventCount = count;
-  }
-  return revision;
+  const transcriptRevision =
+    1 + Math.max(...matches.map((e) => e.subagent!.transcriptRevision ?? 0));
+  const { events, ...fields } = patch;
+  const eventCount = events?.length ?? patch.eventCount;
+  projection.enrichSubagent({ ...patch, transcriptRevision, eventCount }, (e) => ({
+    ...(patch.prompt != null && { prompt: patch.prompt }),
+    ...(events && { events: e === owner ? events : undefined }),
+  }));
+  return { ...fields, eventCount, transcriptRevision };
 }
 
-export function toolCallFor(toolUseId: string): (event: StreamEvent) => boolean {
-  return (e) => e.kind === "tool_use" && e.toolUseId === toolUseId;
-}
-
-function subagentEventFor(taskId: string | undefined) {
-  return (kind: StreamEvent["kind"]) => (event: StreamEvent) =>
-    event.kind === kind && event.subagent?.taskId === taskId;
-}
-
-// Apply an inner event to a subagent's transcript. Carriers nest: a
-// grandchild's event arrives as progress(child, _innerEvent: progress(grand,
-// _innerEvent: ev)), so recurse into the nested start's own transcript.
-function applyInnerEvent(saEvents: StreamEvent[], innerEvent: StreamEvent): boolean {
-  if (innerEvent.kind === "subagent_enrichment") {
-    const patch = innerEvent.subagent;
-    if (!patch) return false;
-    const revision = enrichSubagent(saEvents, patch);
-    if (revision == null) return false;
-    innerEvent.subagent = { ...patch, transcriptRevision: revision };
-    return true;
-  }
-  if (
-    innerEvent.toolUseId &&
-    (innerEvent.kind === "tool_use" || innerEvent.kind === "tool_result")
-  ) {
-    const call = saEvents.find(toolCallFor(innerEvent.toolUseId));
-    if (call) {
-      if (innerEvent.kind === "tool_use") return false;
-      mergeToolResult(call, innerEvent);
-      return true;
-    }
-  }
-  const subagent = innerEvent.subagent;
-  if (
-    subagent?.taskId &&
-    (innerEvent.kind === "subagent_progress" || innerEvent.kind === "subagent_done")
-  ) {
-    const matches = subagentEventFor(subagent.taskId);
-    const nested = innerEvent.kind === "subagent_progress" && subagent._innerEvent;
-    if (nested) {
-      const start = saEvents.find(matches("subagent_start"))?.subagent;
-      // No start here: the carrier has nowhere to go; drop it.
-      return start ? applyInnerEvent((start.events ??= []), nested) : false;
-    }
-    const prev = saEvents.findIndex(matches("subagent_progress"));
-    if (innerEvent.kind === "subagent_progress") {
-      if (prev >= 0) {
-        saEvents[prev] = innerEvent;
-        return true;
-      }
-    } else {
-      if (prev >= 0) saEvents.splice(prev, 1);
-      const start = saEvents.find(matches("subagent_start"))?.subagent;
-      if (start) {
-        copySubagentExecution(start, subagent);
-        start.status = subagent.status;
-        start.summary = subagent.summary;
-        start.usage = subagent.usage;
-        start.durationMs = subagent.durationMs;
-      }
-    }
-  }
-  saEvents.push(innerEvent);
-  return true;
-}
-
-// Process subagent progress/done on a specific message (may differ from currentMsg
-// when events arrive after the originating message was finalized by a result event).
-export function projectSubagentEvent(msg: Message, event: StreamEvent): StreamEvent | undefined {
-  const events = (msg.events ??= []);
-  const taskId = event.subagent?.taskId;
-  const matches = subagentEventFor(taskId);
-  const start =
-    event.kind !== "subagent_enrichment" || event.subagent?.events
-      ? events.find(matches("subagent_start"))
-      : undefined;
-
+// Carriers can nest. Only the server has the child transcript to fold into.
+function applyInnerEvent(
+  events: StreamEvent[] | undefined,
+  event: StreamEvent,
+): StreamEvent[] | undefined {
+  const projection = new StreamProjection<StreamEvent>({ content: "", events });
+  const patch = event.subagent;
   if (event.kind === "subagent_enrichment") {
-    const patch = event.subagent;
-    if (!patch) return;
-    const revision = enrichSubagent(events, patch);
-    if (revision == null) return;
-    // Keep the authoritative transcript on the server; open cards reload it.
-    const { events: transcript, ...fields } = patch;
-    event = {
-      ...event,
-      subagent: {
-        ...fields,
-        eventCount: transcript?.length ?? fields.eventCount,
-        transcriptRevision: revision,
-      },
-    };
-  } else if (event.kind === "subagent_progress") {
-    const innerEvent = event.subagent?._innerEvent;
-    if (innerEvent) {
-      // A carrier for a task whose start this message does not hold: not
-      // renderable on its own, and pushing it made a phantom, permanently
-      // running card. Drop it.
-      if (!start) return;
-      const started = start.subagent!;
-      const saEvents = (started.events ??= []);
-      if (applyInnerEvent(saEvents, innerEvent)) {
-        started.transcriptRevision = (started.transcriptRevision ?? 0) + 1;
-        started.eventCount = saEvents.length;
-        if (innerEvent.kind === "tool_use") {
-          const tool = innerEvent.toolName ?? /^\*\*([^*]{1,80})\*\*/.exec(innerEvent.content)?.[1];
-          if (tool) started.lastTool = tool;
-        }
-        // Detached descendants can still add detail after the parent settles.
-        const done = events.find(matches("subagent_done"))?.subagent;
-        if (done) {
-          done.transcriptRevision = started.transcriptRevision;
-          done.eventCount = started.eventCount;
-          done.lastTool = started.lastTool;
-        }
-        return event;
-      }
-      return;
+    if (!patch || !enrichSubagent(projection, patch)) return;
+  } else if (
+    event.kind === "tool_use" &&
+    event.toolUseId &&
+    events?.some(toolCallFor(event.toolUseId))
+  ) {
+    return;
+  } else if (projection.attachToolResult(event)) {
+    // A matched result advances the outer revision even if its fields are unchanged.
+    return projection.changes()?.events ?? events;
+  } else if (
+    patch?.taskId &&
+    (event.kind === "subagent_progress" || event.kind === "subagent_done")
+  ) {
+    if (event.kind === "subagent_progress" && patch._innerEvent) {
+      const index = projection.events.findIndex(subagentEventFor("subagent_start", patch.taskId));
+      const child = projection.events[index];
+      if (!child) return;
+      const nested = applyInnerEvent(child.subagent!.events, patch._innerEvent);
+      if (!nested) return;
+      projection.replace(index, { ...child, subagent: { ...child.subagent!, events: nested } });
+    } else if (event.kind === "subagent_done") {
+      finishTraceSubagent(projection, event, patch);
+    } else {
+      projection.storeSubagentProgress(event);
     }
-    if (start) {
-      event.contentOffset = start.contentOffset;
-      const started = start.subagent!;
-      copySubagentExecution(started, event.subagent);
-      if (
-        event.subagent?.status != null &&
-        (started.status == null || isOutstandingSubagentStatus(started.status))
-      ) {
-        started.status = event.subagent.status;
-      }
-    }
-    const prev = events.findIndex(matches("subagent_progress"));
-    if (prev >= 0) events[prev] = event;
-    else events.push(event);
-  } else if (event.kind === "subagent_done") {
-    const finished = event.subagent;
-    if (start) {
-      event.contentOffset = start.contentOffset;
-      const started = start.subagent!;
-      copySubagentExecution(started, finished);
-      if (finished?.events) {
-        started.events = finished.events;
-        started.eventCount = finished.events.length;
-      }
-      started.status = finished?.status;
-      if (finished?.summary != null) started.summary = finished.summary;
-      started.usage = finished?.usage;
-      if (finished?.durationMs != null) started.durationMs = finished.durationMs;
-    }
-    if (finished) {
-      const started = start?.subagent;
-      const transcriptRevision =
-        (started?.transcriptRevision ?? finished.transcriptRevision ?? 0) + 1;
-      if (started) started.transcriptRevision = transcriptRevision;
-      const { events, ...summary } = finished;
-      event = {
-        ...event,
-        subagent: {
-          ...summary,
-          // Without a start this event itself owns the detail (legacy/orphan runs).
-          ...(!start && { events }),
-          eventCount:
-            (events ?? started?.events)?.length ?? started?.eventCount ?? finished.eventCount,
-          transcriptRevision,
-        },
-      };
-    }
-    const prev = events.findIndex(matches("subagent_progress"));
-    if (prev >= 0) events.splice(prev, 1);
-    events.push(event);
+  } else {
+    projection.append(event);
   }
+  return projection.changes()?.events;
+}
+
+function finishTraceSubagent(
+  projection: StreamProjection<StreamEvent>,
+  event: StreamEvent,
+  patch: SubAgentInfo,
+): void {
+  const index = projection.events.findIndex(subagentEventFor("subagent_start", patch.taskId));
+  const prev = projection.events[index]?.subagent;
+  if (prev) {
+    projection.updateSubagent(
+      index,
+      finishSubagentInfo(prev, patch, {
+        ...executionFields(patch),
+        ...(patch.cancellable != null && { cancellable: patch.cancellable }),
+        summary: patch.summary,
+        durationMs: patch.durationMs,
+      }),
+    );
+  }
+  projection.appendSubagentDone(event);
+}
+
+function finishReplySubagent(
+  projection: StreamProjection<StreamEvent>,
+  event: StreamEvent,
+  startIndex: number,
+): StreamEvent {
+  const patch = event.subagent;
+  if (!patch) {
+    projection.appendSubagentDone(event);
+    return event;
+  }
+  const started = projection.events[startIndex]?.subagent;
+  const { events, ...summary } = patch;
+  const transcriptRevision = (started?.transcriptRevision ?? patch.transcriptRevision ?? 0) + 1;
+  if (started) {
+    const fallback = projection.events.find(
+      subagentEventFor("subagent_progress", patch.taskId),
+    )?.subagent;
+    projection.updateSubagent(
+      startIndex,
+      finishSubagentInfo(started, patch, {
+        ...executionFields(patch),
+        description: started.description || fallback?.description || patch.description,
+        ...(patch.cancellable != null && { cancellable: patch.cancellable }),
+        ...(patch.summary != null && { summary: patch.summary }),
+        ...(patch.durationMs != null && { durationMs: patch.durationMs }),
+        transcriptRevision,
+        ...(events && { events, eventCount: events.length }),
+      }),
+    );
+  }
+  const terminal = {
+    ...event,
+    subagent: {
+      ...summary,
+      // An orphan terminal event owns its own detail.
+      ...(!started && events && { events }),
+      eventCount: (events ?? started?.events)?.length ?? started?.eventCount ?? patch.eventCount,
+      transcriptRevision,
+    },
+  };
+  projection.appendSubagentDone(terminal);
+  return terminal;
+}
+
+export function projectSubagentEvent(msg: Message, event: StreamEvent): StreamEvent | undefined {
+  const projection = new StreamProjection(msg);
+  const patch = event.subagent;
+  const taskId = patch?.taskId;
+  const startIndex = projection.events.findIndex(subagentEventFor("subagent_start", taskId));
+  const start = projection.events[startIndex];
+  const started = start?.subagent;
+  if (event.kind === "subagent_enrichment") {
+    const subagent = patch && enrichSubagent(projection, patch);
+    if (!subagent) return;
+    event = { ...event, subagent };
+  } else if (event.kind === "subagent_progress" && patch?._innerEvent) {
+    // Without a start the carrier would make a phantom running card.
+    if (!started) return;
+    const inner = patch._innerEvent;
+    const events = applyInnerEvent(started.events, inner);
+    if (!events) return;
+    const details = {
+      transcriptRevision: (started.transcriptRevision ?? 0) + 1,
+      eventCount: events.length,
+      lastTool:
+        (inner.kind === "tool_use"
+          ? (inner.toolName ?? /^\*\*([^*]{1,80})\*\*/.exec(inner.content)?.[1])
+          : undefined) || started.lastTool,
+    };
+    // Detached descendants can add detail after their parent settles.
+    for (const kind of ["subagent_start", "subagent_done"]) {
+      const index = projection.events.findIndex(subagentEventFor(kind, taskId));
+      const row = projection.events[index];
+      if (row?.subagent) {
+        projection.updateSubagent(index, {
+          ...row.subagent,
+          ...details,
+          ...(kind === "subagent_start" && { events }),
+        });
+      }
+    }
+  } else {
+    if (start) event = { ...event, contentOffset: start.contentOffset };
+    if (event.kind === "subagent_done") {
+      event = finishReplySubagent(projection, event, startIndex);
+    } else {
+      if (started && start) {
+        projection.updateSubagent(startIndex, {
+          ...started,
+          ...executionFields(patch),
+          ...(patch?.cancellable != null && { cancellable: patch.cancellable }),
+          ...(patch?.status != null && !isTerminalSubagent(start) && { status: patch.status }),
+        });
+      }
+      projection.storeSubagentProgress(event);
+    }
+  }
+  Object.assign(msg, projection.changes());
   return event;
 }
 
@@ -261,66 +239,68 @@ export function projectToolResult(
 ): Message | undefined {
   if (!event.toolUseId) return;
   const matches = toolCallFor(event.toolUseId);
-  const call = active?.events?.find(matches);
-  const owner =
-    call && active ? { event: call, message: active } : findMessageEvent(messages, matches);
+  const owner = active?.events?.some(matches)
+    ? active
+    : findMessageEvent(messages, matches)?.message;
   if (!owner) return;
-  mergeToolResult(owner.event, event);
-  return owner.message;
+  const projection = new StreamProjection(owner);
+  projection.attachToolResult(event);
+  Object.assign(owner, projection.changes());
+  return owner;
 }
 
 // The recipient can differ from the active reply when a tool completed late.
-export function projectReplyEvent(
-  messages: readonly Message[],
-  msg: Message,
-  event: StreamEvent,
-): Message {
-  if (event.kind === "text_delta") {
-    msg.content += event.content;
-  } else if (event.kind === "thinking_delta") {
-    // Live only: relayed so the client can show thinking as it streams;
-    // the finished block arrives as a "thinking" event and is what stays.
-  } else if (event.kind === "retry") {
-    // One retry banner per turn, updated in place.
-    const prev = msg.events!.findIndex((e) => e.kind === "retry");
-    event.contentOffset = prev >= 0 ? msg.events![prev].contentOffset : msg.content.length;
-    if (prev >= 0) msg.events![prev] = event;
-    else msg.events!.push(event);
-  } else if (event.kind === "tool_result" && event.toolUseId) {
+export function projectReplyEvent(messages: readonly Message[], msg: Message, event: StreamEvent) {
+  if (event.kind === "tool_result" && event.toolUseId) {
     const owner = projectToolResult(messages, event, msg);
-    if (owner) return owner;
-    event.contentOffset = msg.content.length;
-    msg.events!.push(event);
-  } else {
-    event.contentOffset =
-      event.contentOffset != null && Number.isFinite(event.contentOffset)
-        ? Math.min(Math.max(0, event.contentOffset), msg.content.length)
-        : msg.content.length;
-    msg.events!.push(event);
-    if (event.kind === "compact" && event.context !== undefined) msg.context = event.context;
+    if (owner) return { owner, projected: event };
   }
-  return msg;
+  if (
+    event.kind !== "text_delta" &&
+    event.kind !== "thinking_delta" &&
+    event.kind !== "thinking_tokens"
+  ) {
+    const end = msg.content.length;
+    const offset =
+      event.kind === "retry" || (event.kind === "tool_result" && event.toolUseId)
+        ? end
+        : event.contentOffset;
+    event = {
+      ...event,
+      contentOffset:
+        offset != null && Number.isFinite(offset) ? Math.min(Math.max(0, offset), end) : end,
+    };
+  }
+  const projection = new StreamProjection(msg);
+  const projected = projection.fold(event);
+  Object.assign(msg, projection.changes());
+  return { owner: msg, projected };
 }
 
 export function projectLiveProgress(msg: Message, event: StreamEvent, agent?: AgentEntry) {
   const timed = updateLiveTiming(msg, event);
   // Do not reset the turn's clock for token estimates or detached work.
-  const streamAt =
-    agent?.currentMsg === msg &&
+  let streamAt: number | undefined;
+  if (
+    agent?.live.currentMsg === msg &&
     msg.status === "streaming" &&
     event.kind !== "retry" &&
     event.kind !== "thinking_tokens" &&
     event.kind !== "subagent_enrichment" &&
-    // Pi's root tool frames own its clock. A card can change after the tool detached,
-    // even while its original message is still streaming.
-    !(event.subagent && agent.session.getState().config.backend === "pi")
-      ? (agent.lastStreamAt = Date.now())
-      : undefined;
+    // Backends with detached subagents (Pi) own their clock via root tool frames.
+    !(event.subagent && !sessionCapabilities(agent.session).subagentEventsAdvanceStreamClock)
+  ) {
+    streamAt = Date.now();
+    agent.live.lastStreamAt = streamAt;
+  }
   let retryLabel: string | null | undefined;
-  if (agent && agent.currentMsg === msg) {
-    if (event.kind === "retry") retryLabel = event.content || null;
-    else if (agent.retryLabel && RETRY_PROGRESS_KINDS.has(event.kind)) retryLabel = null;
-    if (retryLabel !== undefined) agent.retryLabel = retryLabel ?? undefined;
+  if (agent && agent.live.currentMsg === msg) {
+    if (event.kind === "retry") {
+      retryLabel = event.content || null;
+    } else if (agent.live.retryLabel && RETRY_PROGRESS_KINDS.has(event.kind)) {
+      retryLabel = null;
+    }
+    if (retryLabel !== undefined) agent.live.retryLabel = retryLabel ?? undefined;
   }
   return { timed, streamAt, retryLabel };
 }
@@ -329,6 +309,8 @@ function updateLiveTiming(msg: Message, event: StreamEvent): StreamEvent {
   if (msg.status !== "streaming" || event.kind === "subagent_enrichment") return event;
   if (event.kind === "thinking_delta" && event.durationMs == null) {
     const startedAt = event.startedAt ?? msg.liveThinkingSince ?? Date.now();
+    const prev = msg.liveThinkingSince === startedAt ? (msg.liveThinking ?? "") : "";
+    msg.liveThinking = appendLiveThinking(prev, event.content ?? "");
     msg.liveThinkingSince = startedAt;
     delete msg.waitingSince;
     return { ...event, startedAt, waitingSince: null };
@@ -343,6 +325,7 @@ function updateLiveTiming(msg: Message, event: StreamEvent): StreamEvent {
     if (msg.liveThinkingSince != null || event.kind === "subagent_progress") return event;
   }
   const wasThinking = msg.liveThinkingSince != null;
+  delete msg.liveThinking;
   delete msg.liveThinkingSince;
   const hasWork = msg.events?.some(
     (e) =>
@@ -353,12 +336,16 @@ function updateLiveTiming(msg: Message, event: StreamEvent): StreamEvent {
     // A transport update can end live thinking, but cannot restart an existing wait.
     if (!wasThinking || hasWork || msg.waitingSince != null) return event;
     msg.waitingSince ??= Date.now();
-  } else if (hasWork) delete msg.waitingSince;
-  else msg.waitingSince = Date.now();
+  } else if (hasWork) {
+    delete msg.waitingSince;
+  } else {
+    msg.waitingSince = Date.now();
+  }
   return { ...event, waitingSince: msg.waitingSince ?? null };
 }
 
 export function clearLiveTiming(msg: Message): void {
+  delete msg.liveThinking;
   delete msg.liveThinkingSince;
   delete msg.waitingSince;
 }
@@ -378,7 +365,8 @@ export function conclusionOf(message: Message): string {
 }
 
 export function withoutLiveTiming(msg: Message): Message {
-  if (msg.liveThinkingSince == null && msg.waitingSince == null) return msg;
+  if (msg.liveThinking == null && msg.liveThinkingSince == null && msg.waitingSince == null)
+    return msg;
   const copy = { ...msg };
   clearLiveTiming(copy);
   return copy;

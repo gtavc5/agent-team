@@ -1,12 +1,13 @@
 import { EventEmitter } from "node:events";
 import type * as http from "node:http";
 import { describe, expect, it } from "vitest";
-import { isChineseLanguage, pickText } from "../../src/i18n";
+import { isChineseLanguage, pickText } from "../../src/config/i18n";
 import { Auth } from "../../src/server/auth";
 import { mergeLocalCommands } from "../../src/server/commands";
 import { HostRegistry } from "../../src/session/host";
 import type { SessionConfig } from "../../src/session/types";
-import { Workspace, type Message } from "../../src/workspace/workspace";
+import type { Message } from "../../src/workspace/types";
+import { Workspace } from "../../src/workspace/workspace";
 import { FakeHost, FakeSession } from "./fakes";
 
 class RichFakeSession extends FakeSession {

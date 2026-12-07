@@ -65,3 +65,40 @@ it("only explicit upload posts the captured data, never later DOM changes or a s
   });
   await expect(uploadSnapshot(snapshot)).rejects.toThrow(/^snapshot upload failed: 500$/);
 });
+
+it("drops emptied transcript-row wrappers and measures the actual first and last transcript entries", () => {
+  document.body.innerHTML = `
+    <div class="messages">
+      <div class="messages-content">
+        <div class="history-hint">Scroll up for older messages</div>
+        <div aria-hidden="true" style="height: 400px;"></div>
+        <div data-transcript-row="msg-1" data-window-first="true"><div id="msg-1" class="message">First</div></div>
+        <div data-transcript-row="msg-2"><div id="msg-2" class="message">Second</div></div>
+        <div data-transcript-row="msg-3"><div id="msg-3" class="message">Third</div></div>
+        <div data-transcript-row="msg-4"><div id="msg-4" class="message">Fourth</div></div>
+        <div data-transcript-row="msg-5" data-window-last="true"><div id="msg-5" class="message">Fifth</div></div>
+        <div aria-hidden="true"></div>
+      </div>
+    </div>
+  `;
+  const content = document.querySelector(".messages-content")!;
+  const first = document.querySelector("#msg-1")!;
+  const last = document.querySelector("#msg-5")!;
+  vi.spyOn(content, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 600, 1200));
+  vi.spyOn(first, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 20, 600, 80));
+  vi.spyOn(last, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 1100, 600, 60));
+
+  const snapshot = collectSnapshot();
+  expect(snapshot.html).not.toContain('data-transcript-row="msg-1"');
+  expect(snapshot.html).not.toContain('data-transcript-row="msg-2"');
+  expect(snapshot.html).toContain('data-transcript-row="msg-3"');
+  expect(snapshot.html).toContain('data-transcript-row="msg-5"');
+  expect(document.querySelector('[data-transcript-row="msg-1"]')).not.toBeNull();
+
+  const firstGeom = snapshot.elements.find(
+    (e) => e.selector === ".messages :first-transcript-item",
+  );
+  const lastGeom = snapshot.elements.find((e) => e.selector === ".messages :last-transcript-item");
+  expect(firstGeom?.rect).toMatchObject({ top: 20, height: 80 });
+  expect(lastGeom?.rect).toMatchObject({ top: 1100, height: 60 });
+});

@@ -13,7 +13,7 @@ export function withLedger<T>(baseDir: string, work: (db: DatabaseSync) => T): T
   const db = openPrivateDatabase(usageFile, undefined, root);
   try {
     db.exec("PRAGMA busy_timeout=50");
-    if (schemaVersion(db) < 2) migrate(db);
+    if (schemaVersion(db) < 3) migrate(db);
     return work(db);
   } finally {
     db.close();
@@ -53,8 +53,13 @@ function migrate(db: DatabaseSync): void {
       source TEXT NOT NULL, session TEXT NOT NULL, workspace TEXT NOT NULL,
       PRIMARY KEY (source,session,workspace)
     );
-    CREATE INDEX IF NOT EXISTS usage_workspace_workspace ON usage_workspace(workspace,source,session);
-    PRAGMA user_version=2;`);
+    CREATE INDEX IF NOT EXISTS usage_workspace_workspace ON usage_workspace(workspace,source,session);`);
+  if (version < 3)
+    // Keep the legacy cursor table shape writable by the previous release after rollback.
+    db.exec(`CREATE TABLE acp_cursor_decoder (
+      session TEXT PRIMARY KEY, idx INTEGER NOT NULL, generation INTEGER NOT NULL
+    );
+    PRAGMA user_version=3;`);
   db.exec("COMMIT");
 }
 
@@ -69,6 +74,26 @@ export function insertObservation(
     )
   )
     return;
+  if (obs.source === "acp") {
+    const prior = db
+      .prepare("SELECT fact FROM observations WHERE source='acp' AND session=? AND id=?")
+      .get(obs.sessionId, obs.id);
+    if (prior) {
+      const old = JSON.parse(String(prior.fact)) as UsageObservation;
+      const timestamp = old.timestamp ?? obs.timestamp;
+      const model = old.model ?? obs.model;
+      if (timestamp !== old.timestamp || model !== old.model) {
+        const repaired = { ...old, timestamp, model };
+        const price = channelEstimate(repaired, prices) ?? repaired.price;
+        db.prepare("UPDATE observations SET fact=? WHERE source='acp' AND session=? AND id=?").run(
+          JSON.stringify({ ...repaired, price }),
+          obs.sessionId,
+          obs.id,
+        );
+      }
+      return;
+    }
+  }
   const price = channelEstimate(obs, prices);
   insertLive(db, price ? { ...obs, price } : obs);
 }

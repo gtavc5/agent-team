@@ -1,7 +1,7 @@
 import type { Placement } from "../../../shared/extension-ui";
-import { useWorkspaceT } from "../i18n/workspace";
+import { useWorkspaceT } from "../ui/i18n/workspace";
 import type { LiveUi, LiveNotice } from "../state/extensionUi";
-import type { Workspace } from "../state/useServer";
+import type { Workspace } from "../domain/client";
 
 // In flow on both sides of the composer, never overlay its controls. Extension
 // output is terminal text, not a chat message or trusted rich content.

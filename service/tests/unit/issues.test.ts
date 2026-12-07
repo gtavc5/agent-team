@@ -95,7 +95,12 @@ function issueBoard() {
     ...project,
     dir,
     file: (module: string) => path.join(dir, `${module}.toml`),
-    writeIssues: (...issues: IssuePatch[]) => project.leadTool("write_issues", { issues }),
+    writeIssues: (
+      ...issues: (Omit<IssuePatch, "state" | "objectives"> & {
+        issue_state?: IssuePatch["state"];
+        objective_ids?: string[];
+      })[]
+    ) => project.leadTool("write_issues", { issues }),
   };
 }
 
@@ -124,7 +129,7 @@ describe("issue tools", () => {
         text: "Wrong host for b.cpp",
       },
       { id: "h3r2#1", module: "hosting", group: "chain", text: "Edges lost" },
-      { module: "hosting", text: "Not a defect?", state: "decision" },
+      { module: "hosting", text: "Not a defect?", issue_state: "decision" },
     );
     expect(created).toMatch(
       /^Created \d\d-\d\d#1 in hosting\/chain\.\nCreated h3r2#1 in hosting\/chain\.\nCreated \d\d-\d\d#2 in hosting\.$/,
@@ -135,7 +140,7 @@ describe("issue tools", () => {
     expect(list).toContain("### hosting/chain Host chains — One scan mixes configurations.");
     expect(list).toMatch(/- \d\d-\d\d#1 \[R, 回归\] Wrong host for b\.cpp/);
     expect(list).toMatch(/- \d\d-\d\d#2 \[decision\] Not a defect\?/);
-    expect(await leadTool("list_issues", { states: ["decision"] })).not.toContain("h3r2#1");
+    expect(await leadTool("list_issues", { issue_states: ["decision"] })).not.toContain("h3r2#1");
     expect(await leadTool("list_issues", { query: "EDGES" })).toContain("h3r2#1");
   });
 
@@ -182,32 +187,42 @@ describe("issue tools", () => {
 
   it("show an objective's linked issues, its own and its group's, in the board tools", async () => {
     const { writeIssues, leadTool } = await withModule();
-    await leadTool("write_objective", { id: "index/hosts", title: "Hosts", goal: "Right host" });
+    await leadTool("write_objective", {
+      objective_id: "index/hosts",
+      title: "Hosts",
+      goal: "Right host",
+    });
     await leadTool("write_issue_group", {
       module: "hosting",
       group: "chain",
-      objectives: ["index/hosts"],
+      objective_ids: ["index/hosts"],
     });
     await writeIssues(
       { id: "b#1", module: "hosting", group: "chain", text: "Wrong host" },
-      { id: "b#2", module: "paths", text: "Case-insensitive paths", objectives: ["index/hosts"] },
+      {
+        id: "b#2",
+        module: "paths",
+        text: "Case-insensitive paths",
+        objective_ids: ["index/hosts"],
+      },
       {
         id: "b#3",
         module: "paths",
         text: "Symlinks",
-        state: "accepted",
-        objectives: ["index/hosts"],
+        issue_state: "accepted",
+        objective_ids: ["index/hosts"],
       },
       { id: "b#4", module: "paths", text: "Unrelated" },
     );
-    expect(await leadTool("list_objectives")).toContain("tasks 0/0, 2 open issues");
-    const read = await leadTool("read_objective", { id: "index/hosts" });
+    expect(await leadTool("read_board")).toContain("tasks 0/0, 2 open issues");
+    const read = await leadTool("read_board", { objective_id: "index/hosts" });
+    expect(read).toContain("list_issues with issue_states");
     expect(read).toContain("issues:\n- b#1 Wrong host\n- b#2 Case-insensitive paths\n(1 accepted");
-    expect(await leadTool("list_issues", { objective: "index/hosts" })).not.toContain("b#4");
+    expect(await leadTool("list_issues", { objective_id: "index/hosts" })).not.toContain("b#4");
     expect(await leadTool("read_issue", { id: "b#1" })).toContain(
       "objectives: index/hosts (active) Hosts",
     );
-    expect(await writeIssues({ id: "b#4", objectives: ["index/nope"] })).toBe(
+    expect(await writeIssues({ id: "b#4", objective_ids: ["index/nope"] })).toBe(
       "Updated b#4.\nNot objectives (yet): index/nope.",
     );
   });

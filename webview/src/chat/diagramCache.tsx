@@ -1,5 +1,5 @@
 import { createContext, useLayoutEffect, useMemo, type ReactNode } from "react";
-import type { DiagramLanguage, DiagramTheme } from "./DiagramPreview";
+import type { DiagramLanguage, DiagramTheme } from "./diagramTypes";
 
 const KIB = 1024;
 const MAX_ENTRIES = 4;

@@ -1,7 +1,8 @@
+import { useT } from "../ui/i18n/chat";
 import { useEffect, useId, useRef, useState } from "react";
 import type { ScheduledMessage } from "../../../shared/schedule";
-import { formatScheduleTime } from "./scheduleTime";
-import type { AgentInfo, ScheduleAction } from "../state/useServer";
+import { formatNextScheduleTime, formatScheduleTime } from "./scheduleTime";
+import type { AgentInfo, ScheduleAction } from "../domain/client";
 
 export function SchedulePopover({
   schedules,
@@ -16,9 +17,22 @@ export function SchedulePopover({
 }) {
   const id = useId();
   const [open, setOpen] = useState(false);
+  const tr = useT();
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const missed = schedules.some((schedule) => schedule.status === "missed");
+  const nextRunAt = schedules.reduce(
+    (earliest, schedule) => Math.min(earliest, schedule.trigger.runAt),
+    Infinity,
+  );
+  const hasNext = Number.isFinite(nextRunAt);
+  const triggerTitle = missed
+    ? tr("scheduleMissed")
+    : hasNext
+      ? schedules.length === 1
+        ? tr("scheduleAt", { time: formatScheduleTime(nextRunAt) })
+        : tr("scheduleListNext", { count: schedules.length, time: formatScheduleTime(nextRunAt) })
+      : tr("scheduleList");
 
   useEffect(() => {
     if (!open) return;
@@ -53,15 +67,29 @@ export function SchedulePopover({
         ref={trigger}
         type="button"
         className={`composer-schedule-trigger${missed ? " has-missed" : ""}`}
-        title="Scheduled messages"
+        title={triggerTitle}
         aria-expanded={open}
         aria-controls={open ? id : undefined}
         onClick={() => setOpen(!open)}
       >
-        {missed ? `${schedules.length} unsent` : `Scheduled ${schedules.length}`}
+        {missed ? (
+          tr("scheduleUnsent", { count: schedules.length })
+        ) : (
+          <>
+            <span className="composer-schedule-icon" aria-hidden="true">
+              ⏰
+            </span>
+            <span className="composer-schedule-time">
+              {hasNext ? formatNextScheduleTime(nextRunAt) : schedules.length}
+            </span>
+            {schedules.length > 1 && (
+              <span className="composer-schedule-count">· {schedules.length}</span>
+            )}
+          </>
+        )}
       </button>
       {open && (
-        <div id={id} className="schedule-popover" role="group" aria-label="Scheduled messages">
+        <div id={id} className="schedule-popover" role="group" aria-label={tr("scheduleList")}>
           <ul className="schedule-list">
             {schedules.map((schedule) => {
               const { id, status, trigger, text, agentId } = schedule;
@@ -73,10 +101,10 @@ export function SchedulePopover({
                   <div className="schedule-meta">
                     <time dateTime={date.toISOString()}>{formatScheduleTime(trigger.runAt)}</time>
                     {agent && <span>{agent.name}</span>}
-                    {status === "scheduled" && <span>Scheduled</span>}
-                    {status === "due_waiting" && <span>Waiting to send</span>}
+                    {status === "scheduled" && <span>{tr("scheduled")}</span>}
+                    {status === "due_waiting" && <span>{tr("scheduleWaiting")}</span>}
                     {status === "missed" && (
-                      <span className="attention-missed">Missed, not sent</span>
+                      <span className="attention-missed">{tr("scheduleNotSent")}</span>
                     )}
                   </div>
                   <div className="schedule-actions">
@@ -88,7 +116,7 @@ export function SchedulePopover({
                           disabled={disabled}
                           onClick={() => act("schedule_send_now", id)}
                         >
-                          Send now
+                          {tr("sendNow")}
                         </button>
                         <button
                           type="button"
@@ -96,7 +124,7 @@ export function SchedulePopover({
                           disabled={disabled}
                           onClick={() => act("schedule_dismiss", id)}
                         >
-                          Dismiss
+                          {tr("dismiss")}
                         </button>
                       </>
                     ) : (
@@ -106,7 +134,7 @@ export function SchedulePopover({
                         disabled={disabled}
                         onClick={() => act("schedule_cancel", id)}
                       >
-                        Cancel
+                        {tr("cancel")}
                       </button>
                     )}
                   </div>

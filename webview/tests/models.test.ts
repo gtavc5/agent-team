@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 import {
   CODEX_SETUP_VALUE,
@@ -8,7 +9,7 @@ import {
   shortModel,
   usableModels,
 } from "../src/workspace/models";
-import type { CodexAuthState, ModelOption } from "../src/state/useServer";
+import type { CodexAuthState, ModelOption } from "../src/domain/client";
 
 describe("model IDs", () => {
   it("shortens bare and qualified Claude IDs consistently, including dated long-context models", () => {
@@ -53,4 +54,15 @@ it("gates native Codex by authentication, not by the Pi provider prefix", () => 
   expect(needsCodexSetup({ ...signedOut, cliAvailable: false })).toBe(false);
   expect(isCodexSetup(CODEX_SETUP_VALUE)).toBe(true);
   expect(isCodexSetup(options[1].id)).toBe(false);
+});
+
+it.each([
+  ["claude-fable-5-1[1m]", "fable 5.1 [1m]"],
+  ["claude-haiku-4-5-20251001", "haiku 4.5"],
+  ["gpt-5.6-sol", "gpt 5.6 sol"],
+  ["deepseek-v4-pro", "deepseek v4 pro"],
+  ["cursor/composer-2.5", "composer 2.5"],
+  ["agy/gemini-4-carbon", "gemini 4 carbon"],
+])("shortens %s to %s", (id, label) => {
+  expect(shortModel(id)).toBe(label);
 });

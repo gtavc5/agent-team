@@ -48,6 +48,7 @@ type Pending = {
   command: string;
   finish: (error?: Error, data?: unknown) => void;
   onResponse?: PromptOptions["onResponse"];
+  preflight?: (active: boolean) => void;
 };
 
 const asError = (error: unknown) => (error instanceof Error ? error : new Error(String(error)));
@@ -146,8 +147,22 @@ export class PiRpcClient extends EventEmitter {
     const id = `req-${++this.nextId}`;
     const timeout = options.timeoutMs ?? this.options.requestTimeoutMs ?? 30_000;
     return new Promise<Payload<C>>((resolve, reject) => {
-      const expire = () => finish(new Error(`Pi RPC ${command} timed out after ${timeout}ms`));
-      const timer = setTimeout(expire, timeout).unref();
+      let budget = timeout;
+      const expire = () => finish(new Error(`Pi RPC ${command} timed out after ${budget}ms`));
+      let timer = setTimeout(expire, timeout).unref();
+      // Never let repeated compaction notifications renew a prompt indefinitely.
+      const deadline = performance.now() + 15 * 60_000;
+      let compacting = false;
+      const preflight = (active: boolean) => {
+        if (compacting === active) return;
+        compacting = active;
+        clearTimeout(timer);
+        budget = Math.max(
+          1,
+          Math.ceil(Math.min(active ? Infinity : timeout, deadline - performance.now())),
+        );
+        timer = setTimeout(expire, budget).unref();
+      };
       const finish = (error?: Error, data?: unknown) => {
         if (!this.pending.delete(id)) return;
         clearTimeout(timer);
@@ -160,6 +175,13 @@ export class PiRpcClient extends EventEmitter {
       void this.write({ id, type: command, ...fields }, () => {
         if (!this.pending.has(id)) throw new Error("Pi request expired before write");
         options.onBeforeWrite?.();
+        if (command === "prompt") this.pending.get(id)!.preflight = preflight;
+        if (command === "abort") {
+          for (const pending of this.pending.values()) {
+            pending.preflight?.(false);
+            delete pending.preflight;
+          }
+        }
       }).catch((error) => finish(asError(error)));
     });
   }
@@ -179,6 +201,10 @@ export class PiRpcClient extends EventEmitter {
   private dispatch(frame: unknown): void {
     const response = frame as Fields | null;
     if (response?.type !== "response") {
+      if (response?.type === "compaction_start" || response?.type === "compaction_end") {
+        for (const pending of this.pending.values())
+          pending.preflight?.(response.type === "compaction_start");
+      }
       this.emit("event", frame);
       return;
     }

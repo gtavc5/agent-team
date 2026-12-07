@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { yaatLayout } from "../../src/storage/layout";
 import { PiRpcPlayer } from "./pi-rpc-player";
-import { readLifecycle } from "../../src/usage/lifecycle";
+import { readLifecycle } from "../../src/session/lifecycle";
 import { sessionStats } from "../../src/usage/session-stats";
 import { syncPi } from "../../src/usage/sync";
 import { loadFixture, readRecording, recordingPath, replay } from "./harness";

@@ -223,6 +223,7 @@ unixSuite("deployment scripts", shellTest, () => {
     const { id, job } = scheduledJob();
     const plist = join(job, "controller.plist");
     const xml = read(plist);
+    expect(xml).toContain("<key>ProcessType</key><string>Interactive</string>");
     // Read the generated plist's argv and env without invoking a real launchd.
     const args = Array.from(
       xml
@@ -281,12 +282,14 @@ unixSuite("deployment scripts", shellTest, () => {
     const service = read(join(scratch, registration));
     expectContains(service, instance, "scripts/start-server.sh");
     if (linux) expectAbsent(join(instance, "logs"));
-    else
+    else {
+      expect(service).toContain("<key>ProcessType</key><string>Interactive</string>");
       for (const name of ["server.out.log", "server.err.log"]) {
         const log = join(instance, "logs", name);
         expect(service).toContain(log);
         expect([modeOf(dirname(log)), modeOf(log)]).toEqual([0o700, 0o600]);
       }
+    }
     expect(traceLines()).toEqual(["nvm-pi", "--version"]);
     stubBundle();
     expect(start([], { ...opts, YAAT_NODE_BIN: "/bad/node" })).toMatchObject({

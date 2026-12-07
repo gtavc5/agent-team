@@ -1,5 +1,5 @@
 import mermaid from "mermaid";
-import type { DiagramTheme } from "./DiagramPreview";
+import type { DiagramTheme } from "./diagramTypes";
 
 let nextId = 0;
 let queue: Promise<unknown> = Promise.resolve();

@@ -8,7 +8,7 @@ import {
   getDefaultAgent,
   resolveTargetState,
 } from "../src/composer/targetRouting";
-import { resetLocaleForTests, setLocaleOverride } from "../src/i18n";
+import { resetLocaleForTests, setLocaleOverride } from "../src/ui/i18n";
 import { agent } from "./helpers/fixtures";
 
 const lead = agent("lead", { name: "Lead" });

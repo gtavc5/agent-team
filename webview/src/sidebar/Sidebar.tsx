@@ -1,22 +1,21 @@
-import { telemetryTarget } from "../telemetryEvents";
-import { recordTelemetry } from "../telemetry";
+import { useUsageT } from "../ui/i18n/usage";
+import { tWorkspace, useWorkspaceT } from "../ui/i18n/workspace";
+import { telemetryTarget } from "../ui/telemetryEvents";
+import { recordTelemetry } from "../ui/telemetry";
 import type { QuotaState } from "../../../shared/quota";
 import { memo, useState, useEffect, useLayoutEffect, useMemo, useRef, type ReactNode } from "react";
-import type { Workspace, Project, SystemStatus, SearchHit } from "../state/useServer";
+import type { Workspace, Project, SystemStatus, SearchHit } from "../domain/client";
 import {
   groupWorkspaces,
   isGroupExpanded,
   archivedWorkspaces,
   archivedFolderLabel,
-  workspaceStatus,
-  type GroupStatus,
   type WorkspaceGroup,
 } from "./groups";
-import { Icon } from "../panels/Icon";
+import { workspaceStatus, type GroupStatus } from "./workspaceStatus";
+import { Icon } from "../ui/Icon";
 import { DEFAULT_BRANCH } from "../panels/scope";
-import { formatRelative } from "../format";
-import { useUsageT } from "../i18n/usage";
-import { tWorkspace, useWorkspaceT } from "../i18n/workspace";
+import { formatRelative } from "../ui/format";
 import { RoleTag } from "../workspace/RoleTag";
 import { NameInput } from "../project/NameInput";
 import { ConfirmDialog } from "../workspace/dialogs";
@@ -90,10 +89,29 @@ function SessionWait({ workspace }: { workspace: Workspace }) {
   return <StreamSilence workspace={workspace} />;
 }
 
-function SessionCue({ workspace, connected }: { workspace: Workspace; connected: boolean }) {
+function SessionCue({
+  workspace,
+  connected,
+  activeWsId,
+}: {
+  workspace: Workspace;
+  connected: boolean;
+  activeWsId: string | null;
+}) {
   const tr = useWorkspaceT();
-  const cue = sessionAttention(workspace);
+  const cue = workspace.id === activeWsId ? undefined : sessionAttention(workspace);
   if (!cue) return connected ? <SessionWait workspace={workspace} /> : null;
+  if (cue === "unread") {
+    const count = workspace.unread ?? 0;
+    return (
+      <span
+        className="session-attention attention-badge"
+        title={tr(count === 1 ? "unreadResultOne" : "unreadResults", { count })}
+      >
+        <span className="clip">{count}</span>
+      </span>
+    );
+  }
   return (
     <span
       title={
@@ -152,7 +170,7 @@ function ArchiveHeader({
       <span className="events-toggle" aria-hidden="true">
         ▸
       </span>
-      <span className="ws-group-label">{label}</span>
+      <span className="clip ws-group-label">{label}</span>
       {count !== undefined && <span className="ws-group-count">{count}</span>}
       {children}
     </div>
@@ -326,7 +344,7 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
             {archived ? (
               <span className="task-time">{time}</span>
             ) : (
-              <SessionCue workspace={ws} connected={p.connected} />
+              <SessionCue activeWsId={p.activeWsId} workspace={ws} connected={p.connected} />
             )}
           </div>
           {folder && <div className="task-meta">{folder}</div>}
@@ -407,14 +425,20 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
       ? [...g.workspaces, ...g.archived].find((w) => w.projectLink?.role === "lead")
       : undefined;
     const items = g.workspaces.filter((w) => w !== lead);
+    const groupTitlePath = g.key === "(no path)" ? tr("noPath") : g.key;
     const past = g.archived.filter((w) => w !== lead);
-    const attention = !expanded && !shelf ? collapsedAttention(g.workspaces) : undefined;
+    const attention =
+      !expanded && !shelf ? collapsedAttention(g.workspaces, p.activeWsId) : undefined;
     const liveLead = !shelf && lead?.archivedAt == null ? lead : undefined;
     const status = expanded ? (liveLead ? workspaceStatus(liveLead) : "idle") : g.status;
     const hasContent = items.length > 0 || past.length > 0;
     // A project of archived sessions only (its lead archived too) has no live one.
     const git = (g.workspaces[0] ?? g.archived[0])?.git;
-    const groupTitlePath = g.key === "(no path)" ? tr("noPath") : g.key;
+    const branch = git?.branch && !DEFAULT_BRANCH.test(git.branch) && (
+      <span className="clip ws-group-branch" title={gitTitle(git)}>
+        {git.branch}
+      </span>
+    );
     const isRenaming = Boolean(g.project && renaming === g.project.id);
     const canAdd = !g.project || Boolean(g.project.root && g.project.status !== "sealed");
     const canArchiveProject =
@@ -460,39 +484,43 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
             </button>
           )}
           {isRenaming ? (
-            <NameInput
-              name={g.label}
-              label={tr("projectNameLabel")}
-              className="ws-group-rename"
-              onDone={(name) => {
-                setRenaming(null);
-                if (name) p.onRenameProject?.(g.project!.id, name);
-              }}
-            />
+            <>
+              <NameInput
+                name={g.label}
+                label={tr("projectNameLabel")}
+                className="ws-group-rename"
+                onDone={(name) => {
+                  setRenaming(null);
+                  if (name) p.onRenameProject?.(g.project!.id, name);
+                }}
+              />
+              {branch}
+            </>
           ) : (
-            <span
-              className="ws-group-label"
-              {...(g.project &&
-                g.project.status !== "sealed" &&
-                p.onRenameProject && {
-                  title: tr("doubleClickRename"),
-                  onDoubleClick: (e: React.MouseEvent) => {
-                    e.stopPropagation();
-                    setRenaming(g.project!.id);
-                  },
-                })}
-            >
-              {g.label}
-            </span>
-          )}
-          {g.project?.status === "sealed" && (
-            <span className="ws-group-sealed" title={g.project.sealedReason ?? undefined}>
-              {tr("sealed")}
-            </span>
-          )}
-          {git?.branch && !DEFAULT_BRANCH.test(git.branch) && (
-            <span className="ws-group-branch" title={gitTitle(git)}>
-              {git.branch}
+            <span className="ws-group-title">
+              <span
+                className="clip ws-group-label"
+                {...(g.project &&
+                  g.project.status !== "sealed" &&
+                  p.onRenameProject && {
+                    title: tr("doubleClickRename"),
+                    onDoubleClick: (e: React.MouseEvent) => {
+                      e.stopPropagation();
+                      setRenaming(g.project!.id);
+                    },
+                  })}
+              >
+                {g.label}
+              </span>
+              {g.project?.status === "sealed" && (
+                <span
+                  className="ws-group-sealed sealed-badge sealed-badge-pill"
+                  title={g.project.sealedReason ?? undefined}
+                >
+                  {tr("sealed")}
+                </span>
+              )}
+              {branch}
             </span>
           )}
           {!isRenaming && (
@@ -510,7 +538,11 @@ export const Sidebar = memo(function Sidebar(p: SidebarProps) {
                   {attention.label}
                 </span>
               ) : liveLead ? (
-                <SessionCue workspace={liveLead} connected={p.connected} />
+                <SessionCue
+                  activeWsId={p.activeWsId}
+                  workspace={liveLead}
+                  connected={p.connected}
+                />
               ) : null}
               {!expanded && !attention && items.length > 0 && (
                 <span className="ws-group-count">{items.length}</span>

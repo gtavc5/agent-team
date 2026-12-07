@@ -1,0 +1,241 @@
+@layer base, primitives;
+
+/* Plain hex palette tokens are also read at runtime by Mermaid and Graphviz WASM. */
+:root {
+  color-scheme: light;
+  --bg-primary: #ffffff;
+  --bg-secondary: #f2f2f2;
+  --bg-tertiary: #f7f8fa;
+  --bg-elevated: #ffffff;
+  --text-strong: #171a20;
+  --text-primary: #252a32;
+  --text-body: #343b45;
+  --text-secondary: #47515e;
+  --text-muted: #596270;
+  --border: #eceef1;
+  --border-strong: #d8dce2;
+  --accent: #0099ff;
+  --accent-text: #0064b5;
+  --accent-action-text: #005ba9;
+  --accent-solid: #008cff;
+  --accent-hover: #007ae6;
+  --on-solid: #ffffff;
+  --on-error: #ffffff;
+  --focus-ring: #0064b5;
+  --active-row-pill: rgb(0 38 84 / 34%);
+  --active-row-pill-hover: rgb(0 38 84 / 52%);
+  --success: #24643e;
+  --warning: #765009;
+  --error: #a52b3c;
+  --purple: #694396;
+  --syntax-keyword: #9b3754;
+  --syntax-string: #215e50;
+  --syntax-literal: #005b9f;
+  --syntax-symbol: #604498;
+  --syntax-name: #795132;
+  --backdrop: rgb(30 40 56 / 28%);
+  --shadow-ink: #27364a;
+  --shadow-strength: 15%;
+  --photo-overlay: rgb(22 25 31 / 76%);
+  --on-photo: #ffffff;
+  --bg-hover: color-mix(in srgb, var(--text-primary) 5%, transparent);
+  --bg-hover-strong: color-mix(in srgb, var(--text-primary) 10%, transparent);
+  --bg-hover-row: color-mix(in srgb, var(--text-primary) 5%, var(--bg-secondary));
+  --bg-active: color-mix(in srgb, var(--accent) 10%, transparent);
+  --bg-highlight: color-mix(in srgb, var(--accent) 22%, transparent);
+  --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
+  --success-soft: color-mix(in srgb, var(--success) 10%, transparent);
+  --warning-soft: color-mix(in srgb, var(--warning) 10%, transparent);
+  --error-soft: color-mix(in srgb, var(--error) 10%, transparent);
+  --purple-soft: color-mix(in srgb, var(--purple) 10%, transparent);
+  --scrollbar-thumb: color-mix(in srgb, var(--text-muted) 32%, transparent);
+  --scrollbar-thumb-hover: color-mix(in srgb, var(--text-muted) 75%, transparent);
+  --radius-xs: 3px;
+  --radius-sm: 5px;
+  --radius: 8px;
+  --radius-overlay: 12px;
+  --press-scale: 0.97;
+  --motion-press: 90ms;
+  --motion-quick: 130ms;
+  --motion-fade: 160ms;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: linear(0, 0.45 28%, 0.88 62%, 1.015 82%, 1);
+  --font-mono: "Sarasa Mono SC", "Cascadia Code", Consolas, "JetBrains Mono", Menlo, monospace;
+  --font-ui: var(--font-mono);
+  --shadow-elevated: 0 6px 20px
+    color-mix(in srgb, var(--shadow-ink) var(--shadow-strength), transparent);
+  --shadow-small: 0 2px 8px
+    color-mix(in srgb, var(--shadow-ink) var(--shadow-strength), transparent);
+  --fs-name: 13px;
+  --fs-text: 12px;
+  --fs-meta: 11px;
+  --fs-tag: 10px;
+  --hit-row: 28px;
+  --hit-control: 32px;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-primary: #1b1b1d;
+  --bg-secondary: #141416;
+  --bg-tertiary: #242428;
+  --bg-elevated: #2e2e33;
+  --text-strong: #f0f0f0;
+  --text-primary: #dfdfdf;
+  --text-body: #d1d1d1;
+  --text-secondary: #bcbcbc;
+  --text-muted: #a7a7a7;
+  --border: #2c2c32;
+  --border-strong: #3e3e46;
+  --accent: #0099ff;
+  --accent-text: #6bc2ff;
+  --accent-action-text: #6bc2ff;
+  --accent-solid: #0073e6;
+  --accent-hover: #0062cc;
+  --on-solid: #ffffff;
+  --on-error: #151515;
+  --focus-ring: #0099ff;
+  --success: #9bcca6;
+  --warning: #e6c183;
+  --error: #f49ca5;
+  --purple: #cbb0e9;
+  --syntax-keyword: #e9a4b8;
+  --syntax-string: #a4cdb4;
+  --syntax-literal: #96c3ef;
+  --syntax-symbol: #cbb4eb;
+  --syntax-name: #e0bb92;
+  --backdrop: rgb(14 14 14 / 54%);
+  --shadow-ink: #101010;
+  --shadow-strength: 42%;
+  --bg-hover: color-mix(in srgb, var(--text-primary) 8%, transparent);
+  --bg-hover-strong: color-mix(in srgb, var(--text-primary) 13%, transparent);
+  --bg-hover-row: color-mix(in srgb, var(--text-primary) 8%, var(--bg-secondary));
+}
+
+@media (max-width: 768px), (max-height: 500px) {
+  :root {
+    --fs-name: 14px;
+    --fs-text: 13px;
+    --fs-meta: 12px;
+    --fs-tag: 11px;
+    --hit-row: 40px;
+    --hit-control: 40px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --press-scale: 1;
+    --motion-press: 0ms;
+    --motion-quick: 0ms;
+    --motion-fade: 0ms;
+    --motion-animation: none;
+  }
+}
+
+@layer base {
+  * {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+  }
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 4px;
+    border: 2px solid transparent;
+    background-clip: padding-box;
+    &:hover {
+      background: var(--scrollbar-thumb-hover);
+      background-clip: padding-box;
+    }
+  }
+  @supports not selector(::-webkit-scrollbar) {
+    * {
+      scrollbar-width: thin;
+      scrollbar-color: var(--scrollbar-thumb) transparent;
+    }
+  }
+  /* iOS standalone + viewport-fit=cover pulls html under the status bar; grow by top inset. */
+  html {
+    min-height: calc(100% + env(safe-area-inset-top, 0px));
+    background: var(--bg-primary);
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+  }
+  /* Pinned to the visual viewport so the composer sits flush on the mobile keyboard. */
+  body {
+    position: fixed;
+    inset: var(--app-offset, 0px) 0 0;
+    width: 100%;
+    height: var(--app-height, auto);
+    overflow: hidden;
+    font-family: var(--font-ui);
+    font-size: 14px;
+    color: var(--text-primary);
+    background: var(--bg-primary);
+  }
+  #root {
+    height: 100%;
+  }
+  code,
+  pre,
+  kbd {
+    font-family: var(--font-mono);
+  }
+  :where(button, input, select, textarea) {
+    font: inherit;
+    color: inherit;
+  }
+  :where(button) {
+    background: none;
+    border: 0;
+    padding: 0;
+    cursor: pointer;
+    transition:
+      background-color var(--motion-quick) var(--ease-out),
+      border-color var(--motion-quick) var(--ease-out),
+      scale var(--motion-press) var(--ease-out);
+  }
+  :where(button):active:not(:disabled) {
+    scale: var(--press-scale);
+  }
+  :where(button):disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+  :where(input, select, textarea)::placeholder {
+    color: var(--text-muted);
+    opacity: 1;
+  }
+  :where(button, a, select, summary, [tabindex]:not([tabindex="-1"])):focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: -2px;
+  }
+  :where(input[type="checkbox"], input[type="radio"]):focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
+  }
+}
+
+@keyframes pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@keyframes spin {
+  to {
+    rotate: 360deg;
+  }
+}

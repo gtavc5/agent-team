@@ -1,6 +1,6 @@
 import { readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
-import { executable, findExecutable } from "../src/config/diagnostics";
+import { executable, findExecutable } from "../src/config/runtime";
 
 // Resolve before fixtures switch cwd/HOME. Do not mistake a missing `which`
 // executable for a missing Pi binary.

@@ -12,7 +12,8 @@ import {
   string,
   type Row,
 } from "./pi-values";
-import { mergeToolResult, type StreamEvent } from "./types";
+import { mergeToolResult } from "../../../shared/stream-projection";
+import type { StreamEvent } from "./types";
 
 const MAX_BYTES = 2 * 1024 * 1024;
 const MAX_LINE = 256 * 1024;
@@ -159,12 +160,10 @@ export class PiChildTrace {
       const id = string(message.toolCallId);
       const index = id && this.calls.get(id);
       if (typeof index !== "number") return;
-      const call = { ...this.events[index] };
-      mergeToolResult(call, {
+      this.events[index] = mergeToolResult(this.events[index], {
         content: clip(extractPiToolResultText(message.content)),
         isError: message.isError === true,
       });
-      this.events[index] = call;
       this.changed = true;
     } else if (message.role === "assistant") {
       const tokens = childTokens(row(message.usage));

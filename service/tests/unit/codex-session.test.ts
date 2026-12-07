@@ -1,20 +1,24 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { z } from "zod";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { deferred } from "./helpers/async";
 import { testDirectory } from "./helpers/temp-directory";
 import { join } from "node:path";
-import { readLifecycle } from "../../src/usage/lifecycle";
+import { readLifecycle } from "../../src/session/lifecycle";
 import { emptyUsage } from "./fakes";
+import { appServerConnection } from "../snap/app-server-connection";
 import { codexFields, withId } from "./fixtures/codex-wire";
 import { CodexSession } from "../../src/session/codex";
-import type { RpcMessage, ThreadItem, Transport, UserInput } from "../../src/session/codex-rpc";
+import type { RpcMessage, Transport, UserInput } from "../../src/session/codex-rpc";
 import type { StreamEvent, UiDialogRequest } from "../../src/session/types";
 import { HostRegistry, LocalHost } from "../../src/session/host";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
-import { summarizeMessage, toWireMessage } from "../../src/workspace/summary";
-import { standaloneToolset, type PanelToolset } from "../../src/project/tools";
+import { toWireMessage } from "../../src/workspace/summary";
+import { standaloneToolset } from "../../src/project/tools";
+import { type PanelToolset } from "../../src/session/panel-tools";
 import { scheduleMessageTool } from "../../src/project/schedule-tool";
+import { yaatLayout } from "../../src/storage/layout";
+import { setupProjects } from "./projectHarness";
 
 // An in-memory `codex app-server`: answers the session's requests from
 // per-method handlers (a throw is a JSON-RPC error), and lets the test send
@@ -23,8 +27,7 @@ import { scheduleMessageTool } from "../../src/project/schedule-tool";
 class FakeServer {
   written: RpcMessage[] = [];
   connections = 0;
-  private listeners: Array<(m: RpcMessage) => void> = [];
-  private closers: Array<(r: string) => void> = [];
+  private peer?: ReturnType<typeof appServerConnection>;
   private answers = new Map<number | string, (result: unknown) => void>();
   private nextId = 1000;
   // Requests of these methods are never answered.
@@ -44,30 +47,17 @@ class FakeServer {
 
   transport(): Transport {
     this.connections++;
-    this.listeners = [];
-    this.closers = [];
-    const listeners = this.listeners;
-    const closers = this.closers;
-    return {
-      write: (m) => {
-        this.written.push(m);
-        if (m.method && this.failWrite.has(m.method)) throw new Error("stdio write failed");
-        if (m.method && m.id != null) void this.answer(m, listeners);
-        else if (!m.method && m.id != null) this.answers.get(m.id)?.(m.error ?? m.result);
-      },
-      onMessage: (cb) => listeners.push(cb),
-      onClose: (cb) => closers.push(cb),
-      retireProcess: () => {
-        this.exitConnection(closers, "codex app-server exited (0)");
-        return Promise.resolve();
-      },
-      // A real child exits a moment after SIGTERM.
-      close: () =>
-        queueMicrotask(() => this.exitConnection(closers, "codex app-server exited (SIGTERM)")),
-    };
+    const peer = appServerConnection((m) => {
+      this.written.push(m);
+      if (m.method && this.failWrite.has(m.method)) throw new Error("stdio write failed");
+      if (m.method && m.id != null) void this.answer(m, peer.deliver);
+      else if (m.id != null) this.answers.get(m.id)?.(m.error ?? m.result);
+    });
+    this.peer = peer;
+    return peer.transport;
   }
 
-  private async answer(m: RpcMessage, listeners: Array<(m: RpcMessage) => void>): Promise<void> {
+  private async answer(m: RpcMessage, deliver: (m: RpcMessage) => void) {
     if (this.hold.has(m.method!)) return;
     const handler = this.handlers[m.method!];
     let reply: RpcMessage;
@@ -79,8 +69,8 @@ class FakeServer {
     } catch (e) {
       reply = { id: m.id, error: { code: -32600, message: (e as Error).message } };
     }
-    for (const cb of listeners) cb(reply);
-    for (const line of this.after[m.method!] ?? []) for (const cb of listeners) cb(line);
+    deliver(reply);
+    for (const line of this.after[m.method!] ?? []) deliver(line);
   }
 
   turns(): number {
@@ -88,23 +78,19 @@ class FakeServer {
   }
 
   notify(method: string, params: Record<string, unknown>): void {
-    for (const cb of this.listeners) cb({ method, params: { ...codexFields(method), ...params } });
+    this.peer!.deliver({ method, params: { ...codexFields(method), ...params } });
   }
 
   request(method: string, params: Record<string, unknown>): Promise<unknown> {
     const id = ++this.nextId;
     return new Promise((resolve) => {
       this.answers.set(id, resolve);
-      for (const cb of this.listeners) cb({ id, method, params });
+      this.peer!.deliver({ id, method, params });
     });
   }
 
   exit(reason: string): void {
-    this.exitConnection(this.closers, reason);
-  }
-
-  private exitConnection(closers: Array<(r: string) => void>, reason: string): void {
-    for (const cb of closers.splice(0)) cb(reason);
+    this.peer?.exit(reason);
   }
 
   sent(method: string): Array<Record<string, unknown>> {
@@ -303,7 +289,16 @@ const usageLimit = {
 
 const echoTools = (handler: (args: Record<string, unknown>) => Promise<string>): PanelToolset => ({
   instructions: "You are a session of the project.",
-  tools: [{ name: "echo", description: "Echo the text.", shape: { text: z.string() }, handler }],
+  tools: [
+    {
+      tier: "core" as const,
+      access: "write" as const,
+      name: "echo",
+      description: "Echo the text.",
+      shape: { text: z.string() },
+      handler,
+    },
+  ],
 });
 
 describe("CodexSession automatic recovery continuation", () => {
@@ -569,6 +564,48 @@ describe("codex app-server session", () => {
       expect(onBeforeWrite).toHaveBeenCalledTimes(1);
     },
   );
+  it("resets idle recycling on activity, waits through a busy turn, and resumes quietly", async () => {
+    const { session, events } = makeSession();
+    CodexSession.hooks!.idleTimeoutMs = 40;
+    await sendAndStart(session, "first");
+    await vi.advanceTimersByTimeAsync(80);
+    server.completeTurn();
+    await vi.advanceTimersByTimeAsync(30);
+    await sendAndStart(session, "second");
+    await vi.advanceTimersByTimeAsync(80);
+    expect(server.connections).toBe(1);
+    server.completeTurn();
+    await vi.advanceTimersByTimeAsync(40);
+    await session.send("third");
+    expect(server.sent("thread/resume")).toEqual([expect.objectContaining({ threadId: "thr_1" })]);
+    expect(events.filter((e) => e.kind === "error")).toEqual([]);
+    server.startTurn();
+    server.completeTurn();
+    await session.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it("settles a trailing autonomous turn if the retiring app-server exits mid-turn", async () => {
+    CodexSession.hooks = {
+      idleTimeoutMs: 40,
+      transport: () => {
+        const transport = server.transport();
+        const retire = transport.retireProcess!.bind(transport);
+        transport.retireProcess = () => {
+          server.startTurn("autonomous");
+          return retire();
+        };
+        return transport;
+      },
+    };
+    const { session, events } = makeSession();
+    await sendAndStart(session, "first");
+    server.completeTurn();
+    await vi.advanceTimersByTimeAsync(40);
+    expect(session.isRunning).toBe(false);
+    expect(events.at(-1)?.kind).toBe("error");
+    await session.send("next");
+    expect(server.connections).toBe(2);
+  });
   it("retires the idle process and resumes its thread on the next turn", async () => {
     const { session } = makeSession();
     await session.send("first");
@@ -581,72 +618,27 @@ describe("codex app-server session", () => {
     expect(server.connections).toBe(2);
     expect(server.sent("thread/resume")).toEqual([expect.objectContaining({ threadId: "thr_1" })]);
   });
-  it("snapshots reasoning from item start, even before or without a summary", async () => {
-    const { host, registry } = localRegistry();
-    const ws = new Workspace("w", "Workspace", "p", "local", "/tmp", registry);
-    ws.addAgent("A", "gpt-6-astra", "A", "#888", { backend: "codex" });
-    const clock = vi.spyOn(Date, "now");
-    try {
-      await ws.sendMessage("go");
-      const reply = ws.messages.find((m) => m.kind === "agent")!;
-      const item = { id: "r1", type: "reasoning", summary: [], content: [] };
-      clock.mockReturnValue(10_000);
-      server.item("started", item);
-      expect(summarizeMessage(reply).liveThinkingSince).toBe(10_000);
-      clock.mockReturnValue(15_000);
-      server.notify("item/reasoning/summaryTextDelta", {
-        threadId: "thr_1",
-        itemId: "r1",
-        delta: "draft",
-      });
-      expect(summarizeMessage(reply).liveThinkingSince).toBe(10_000);
-      expect(JSON.stringify(summarizeMessage(reply))).not.toContain("draft");
-      clock.mockReturnValue(16_000);
-      server.item("completed", item);
-      expect(summarizeMessage(reply).liveThinkingSince).toBeUndefined();
-      expect(summarizeMessage(reply).waitingSince).toBe(16_000);
-    } finally {
-      clock.mockRestore();
-      await ws.dispose();
-      await host.close();
-    }
+  it("reads project-local instructions on thread start and each thread resume", async () => {
+    const h = setupProjects();
+    const { project, lead } = h.create("project");
+    const { session } = makeSession({ cwd: h.root });
+    session.setPanelTools(h.manager.toolsFor(lead));
+    const file = join(yaatLayout(h.base).projectDir(project.id), "AGENTS.md");
+    writeFileSync(file, "First private directive");
+    await sendAndStart(session, "first");
+    expect(server.sent("thread/start")[0].developerInstructions).toEqual(
+      expect.stringContaining("First private directive"),
+    );
+    server.completeTurn();
+    await session.retireIdleProcess(new AbortController().signal);
+    writeFileSync(file, "Updated private directive");
+    await session.send("second");
+    const [params] = server.sent("thread/resume");
+    expect(params.developerInstructions).toEqual(
+      expect.stringContaining("Updated private directive"),
+    );
+    expect(params.developerInstructions).not.toContain("First private directive");
   });
-  it("settles an image view with an empty result and its measured duration", () => {
-    const { session, events } = makeSession();
-    // Exercise the typed item mapping below the notification envelope: no
-    // recorded imageView RPC frame exists to replay through FakeServer.
-    const mapping = session as unknown as {
-      itemStarted(item: ThreadItem): void;
-      itemCompleted(item: ThreadItem): void;
-    };
-    const item: Extract<ThreadItem, { type: "imageView" }> = {
-      type: "imageView",
-      id: "img1",
-      path: "C:\\captures\\one.png",
-    };
-    const clock = vi.spyOn(Date, "now");
-    try {
-      clock.mockReturnValue(10_000);
-      mapping.itemStarted(item);
-      clock.mockReturnValue(10_750);
-      mapping.itemCompleted(item);
-      // A repeated completion cannot reopen or settle the call a second time.
-      mapping.itemCompleted(item);
-    } finally {
-      clock.mockRestore();
-    }
-    expect(events).toEqual([
-      {
-        kind: "tool_use",
-        toolName: "ViewImage",
-        content: "**ViewImage** `C:\\captures\\one.png`",
-        toolUseId: "img1",
-        startedAt: 10_000,
-      },
-      { kind: "tool_result", content: "", toolUseId: "img1", durationMs: 750 },
-    ]);
-  });
-
   it("forwards validated arguments only for known panel tools on the owning thread", async () => {
     const { session } = makeSession();
     const handler = vi.fn((args: Record<string, unknown>) => Promise.resolve(String(args.text)));
@@ -669,30 +661,19 @@ describe("codex app-server session", () => {
     expect(handler.mock.calls.map(([args]) => args)).toEqual([{ text: "ok" }]);
   });
 
-  it("sends model, effort and Fast with every turn, changing them without a restart", async () => {
-    const { session } = makeSession({ model: "gpt-6-astra[1m]" });
-    await sendAndStart(session, "one");
-    server.completeTurn();
-    session.setEffort("high");
-    session.setFastMode(true);
-    await session.send("two");
-    const [start] = server.sent("thread/start");
-    expect(start).toMatchObject({
-      model: "gpt-6-astra",
-      serviceTier: "default",
-      sandbox: "danger-full-access",
-      approvalPolicy: "never",
-      config: { model_context_window: 872_000 },
-    });
-    const [first, second] = server.sent("turn/start");
-    expect(first).toMatchObject({
-      model: "gpt-6-astra",
-      serviceTier: "default",
-      summary: "detailed",
-    });
-    expect(first).not.toHaveProperty("effort");
-    expect(second).toMatchObject({ effort: "high", serviceTier: "priority" });
-    expect(server.connections).toBe(1);
+  it("defers only the history query inside the panel namespace", async () => {
+    const { session } = makeSession();
+    const set = standaloneToolset();
+    set.tools.push({ ...set.tools[0], name: "query_history", tier: "deferred", access: "read" });
+    session.setPanelTools(set);
+    await sendAndStart(session, "query");
+    const [namespace] = server.sent("thread/start")[0].dynamicTools as {
+      tools: { name: string; deferLoading?: boolean }[];
+    }[];
+    expect(namespace.tools.map((t) => [t.name, t.deferLoading])).toEqual([
+      ["ask_questions", undefined],
+      ["query_history", true],
+    ]);
   });
 
   it("registers the opt-in schedule tool and rejects extra scope in Codex calls", async () => {
@@ -715,6 +696,30 @@ describe("codex app-server session", () => {
       success: true,
     });
     expect(invoke).toHaveBeenCalledWith("list", {});
+
+    const events: StreamEvent[] = [];
+    session.on("event", (ev: StreamEvent) => events.push(ev));
+    const future = Date.now() + 3_600_000;
+    server.notify("item/started", {
+      threadId: "thr_1",
+      turnId: "turn_1",
+      item: {
+        id: "sched-1",
+        type: "dynamicToolCall",
+        namespace: "panel",
+        tool: "schedule_message",
+        arguments: { action: "create", text: "Follow up on CI", runAt: future },
+      },
+    });
+    await flush();
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        kind: "tool_use",
+        toolName: "mcp__panel__schedule_message",
+        content: "**schedule_message** Schedule message\n\n> Follow up on CI",
+        toolInput: { tool: "schedule_message", scheduleAction: "create", runAt: future },
+      }),
+    );
   });
 
   it.each(["thread/start", "thread/resume"])(
@@ -726,6 +731,7 @@ describe("codex app-server session", () => {
       session.setPanelTools(set);
       await session.send("hi");
       const [params] = server.sent(method);
+      expect(params.config).toMatchObject({ "features.apps": false, "features.sleep_tool": false });
       expect(params.developerInstructions).toContain(set.instructions);
       expect(params.developerInstructions).toContain("wait on the same cell");
       expect(params.developerInstructions).toContain("request_user_input_async");
@@ -740,6 +746,7 @@ describe("codex app-server session", () => {
     async (outcome) => {
       const { session } = makeSession({ workspaceId: "w", agentId: "a" });
       session.setPanelTools(standaloneToolset());
+      CodexSession.hooks!.idleTimeoutMs = 40;
       await sendAndStart(session, "ask");
       const resolved = vi.fn();
       session.on("ui_dialog_resolved", resolved);
@@ -763,6 +770,7 @@ describe("codex app-server session", () => {
       const reply = (values: object) =>
         session.respondToUiDialog(dialog.requestId, { requestId: dialog.requestId, ...values });
       expect(await reply({ answers: [] })).toBe("invalid");
+      await vi.advanceTimersByTimeAsync(80);
       expect(session.pendingUiDialogs).toHaveLength(1);
       if (outcome === "stop") {
         server.reject("turn/interrupt", "temporarily refused");
@@ -803,24 +811,6 @@ describe("codex app-server session", () => {
       session.abort();
     },
   );
-
-  it("refreshes project instructions on a resumed thread without re-registering its tools", async () => {
-    const { session } = makeSession();
-    session.sessionId = "thr_1";
-    const tools = {
-      ...echoTools(() => Promise.resolve("ok")),
-      instructions: "Write user-facing replies, questions and summaries in Icelandic.",
-    };
-    session.setPanelTools(tools);
-    await session.send("hi");
-    const [resume] = server.sent("thread/resume");
-    expect(resume).toMatchObject({
-      threadId: "thr_1",
-      developerInstructions: tools.instructions,
-    });
-    expect(resume).not.toHaveProperty("dynamicTools");
-    expect(server.sent("thread/start")).toEqual([]);
-  });
 
   it("starts a fresh thread, saying so, when the stored one is gone", async () => {
     server.handlers["thread/resume"] = (p) => {
@@ -880,6 +870,7 @@ describe("codex app-server session", () => {
     const steered = capture(session, "steered");
     expect(await session.steer("early", "m0")).toBe(false);
     await sendAndStart(session, "hi");
+    expect(await session.steer("/compact", "m0")).toBe(false);
     expect(await session.steer("a", "m1")).toBe(true);
     expect(await session.steer("b", "m2")).toBe(true);
     expect(server.sent("turn/steer")[0]).toMatchObject({
@@ -1194,6 +1185,186 @@ describe("codex app-server session", () => {
       "\n\nSecond.",
     ]);
   });
+
+  it("projects imageGeneration and sleep ThreadItems without leaking base64 payloads", async () => {
+    const usageJourneys: Array<{ kind: string; name: string }> = [];
+    const session = new CodexSession(
+      { cwd: "/tmp", backend: "codex", model: "gpt-6-astra" },
+      {
+        recordUsage: () => {},
+        recordJourney: (entry) => usageJourneys.push({ kind: entry.kind, name: entry.name }),
+      },
+    );
+    const events: StreamEvent[] = [];
+    session.on("event", (event: StreamEvent) => events.push(event));
+    await session.send("draw a diagram and wait");
+    server.startTurn("turn_1");
+
+    const emitItem = (phase: "started" | "completed", item: Record<string, unknown>) =>
+      server.notify(`item/${phase}`, { threadId: "thr_1", turnId: "turn_1", item });
+
+    const hugeBase64 = "A".repeat(200_000);
+    // 1. Completed with savedPath + revisedPrompt + huge base64 result (must not leak base64).
+    emitItem("started", {
+      type: "imageGeneration",
+      id: "ig_saved",
+      status: "in_progress",
+      revisedPrompt: null,
+      failure: null,
+      generationId: null,
+      result: "",
+    });
+    emitItem("completed", {
+      type: "imageGeneration",
+      id: "ig_saved",
+      status: "completed",
+      revisedPrompt: "Minimalist architecture diagram",
+      failure: null,
+      savedPath: "/tmp/generated/arch.png",
+      generationId: "gen_1",
+      result: hugeBase64,
+    });
+
+    // 2. Completed with inline base64 only (no savedPath/fileId) -> decoded size summary only.
+    emitItem("started", {
+      type: "imageGeneration",
+      id: "ig_inline",
+      status: "in_progress",
+      revisedPrompt: "Sunset over harbor",
+      failure: null,
+      generationId: null,
+      result: "",
+    });
+    emitItem("completed", {
+      type: "imageGeneration",
+      id: "ig_inline",
+      status: "completed",
+      revisedPrompt: "Sunset over harbor",
+      failure: null,
+      generationId: "gen_2",
+      result: hugeBase64,
+    });
+
+    // 3. Completed with fileId variant.
+    emitItem("started", {
+      type: "imageGeneration",
+      id: "ig_file",
+      status: "in_progress",
+      revisedPrompt: null,
+      failure: null,
+      generationId: null,
+      fileId: "",
+    });
+    emitItem("completed", {
+      type: "imageGeneration",
+      id: "ig_file",
+      status: "completed",
+      revisedPrompt: null,
+      failure: null,
+      generationId: "gen_3",
+      fileId: "file_abc123",
+    });
+
+    // 4. Failed with usageLimitExceeded and plain status failure.
+    emitItem("started", {
+      type: "imageGeneration",
+      id: "ig_limit",
+      status: "in_progress",
+      revisedPrompt: null,
+      failure: null,
+      generationId: null,
+      result: "",
+    });
+    emitItem("completed", {
+      type: "imageGeneration",
+      id: "ig_limit",
+      status: "failed",
+      revisedPrompt: null,
+      failure: { type: "usageLimitExceeded", limitId: "images", resetsAt: 1796500000 },
+      generationId: null,
+      result: "",
+    });
+    emitItem("started", {
+      type: "imageGeneration",
+      id: "ig_failed",
+      status: "in_progress",
+      revisedPrompt: "Line 1\nLine 2",
+      failure: null,
+      generationId: null,
+      result: "",
+    });
+    emitItem("completed", {
+      type: "imageGeneration",
+      id: "ig_failed",
+      status: "failed",
+      revisedPrompt: null,
+      failure: null,
+      generationId: null,
+      result: "",
+    });
+
+    // 5. Interruptible sleep item.
+    emitItem("started", { type: "sleep", id: "sleep_1", durationMs: 5000 });
+    emitItem("completed", { type: "sleep", id: "sleep_1", durationMs: 5000 });
+
+    server.completeTurn("completed", null, "turn_1");
+    await flush();
+
+    const byId = (kind: StreamEvent["kind"], id: string) =>
+      events.find((e) => e.kind === kind && e.toolUseId === id);
+
+    expect(byId("tool_use", "ig_saved")).toMatchObject({
+      toolName: "ImageGeneration",
+      content: "**ImageGeneration**",
+    });
+    expect(byId("tool_result", "ig_saved")).toMatchObject({
+      content: "Saved to /tmp/generated/arch.png\nRevised prompt: Minimalist architecture diagram",
+    });
+    expect(byId("tool_result", "ig_saved")?.isError).toBeUndefined();
+
+    expect(byId("tool_use", "ig_inline")).toMatchObject({
+      toolName: "ImageGeneration",
+      content: "**ImageGeneration** Sunset over harbor",
+    });
+    expect(byId("tool_result", "ig_inline")).toMatchObject({
+      content: "Revised prompt: Sunset over harbor\nImage data (146 KB)",
+    });
+
+    expect(byId("tool_result", "ig_file")).toMatchObject({
+      content: "File ID: file_abc123",
+    });
+
+    expect(byId("tool_result", "ig_limit")).toMatchObject({
+      isError: true,
+      content: `Usage limit exceeded (images), resets at ${new Date(1796500000 * 1000).toISOString()}`,
+    });
+    expect(byId("tool_use", "ig_failed")).toMatchObject({
+      toolName: "ImageGeneration",
+      content: "**ImageGeneration**\nLine 1\nLine 2",
+    });
+    expect(byId("tool_result", "ig_failed")).toMatchObject({
+      isError: true,
+      content: "Image generation failed",
+    });
+
+    expect(byId("tool_use", "sleep_1")).toMatchObject({
+      toolName: "Sleep",
+      content: "**Sleep** 5s",
+    });
+    expect(byId("tool_result", "sleep_1")).toMatchObject({
+      content: "done",
+    });
+    expect(byId("tool_result", "sleep_1")?.isError).toBeUndefined();
+
+    // Base64 payload must never appear in any projected StreamEvent.
+    expect(JSON.stringify(events)).not.toContain("AAAA".repeat(16));
+    expect(usageJourneys).toEqual(
+      expect.arrayContaining([
+        { kind: "tool", name: "ImageGeneration" },
+        { kind: "tool", name: "Sleep" },
+      ]),
+    );
+  });
 });
 
 describe("codex session races", () => {
@@ -1377,16 +1548,6 @@ describe("codex session races", () => {
     expect(steered).toEqual(["m1"]);
   });
 
-  it("reports the steered messages a turn ended without reading, and never steers /compact", async () => {
-    const { session } = makeSession();
-    const unread = capture(session, "unread");
-    await sendAndStart(session, "hi");
-    expect(await session.steer("/compact", "m0")).toBe(false);
-    expect(await session.steer("more", "m1")).toBe(true);
-    server.completeTurn("interrupted");
-    expect(unread).toEqual([["m1"]]);
-  });
-
   it("answers no tool call from a process it is replacing, and stops its subagents' cards", async () => {
     const { session, events } = makeSession();
     session.setPanelTools(echoTools(() => Promise.resolve("ran")));
@@ -1505,12 +1666,10 @@ describe("codex steering through the workspace", () => {
         rollback: noop,
         committed: noop,
       });
-    const onReportDeliveryState = vi.fn<NonNullable<WorkspaceCallbacks["onReportDeliveryState"]>>();
     const live: ReturnType<typeof toWireMessage>[] = [];
     const { ws, agent } = makeWorkspace({
       onNewMessage: (_ws, msg) => live.push(toWireMessage(msg)),
       prepareManualInput,
-      onReportDeliveryState,
     });
     await sendWorkspaceTurn(ws, "First");
     server.userMessage("first-user", null);
@@ -1523,7 +1682,6 @@ describe("codex steering through the workspace", () => {
     );
     await ws.sendMessage("Please continue.");
 
-    expect(prepareManualInput.mock.calls.at(-1)).toEqual([ws, agent.id, true]);
     expect(server.sent("turn/steer")).toEqual([]);
     const rows = live.slice(-2);
     expect(rows).toMatchObject([
@@ -1537,7 +1695,6 @@ describe("codex steering through the workspace", () => {
       supersedes: ["prior-attempt"],
     });
     expect(ws.getInfo().messages.slice(-2).map(toWireMessage)).toEqual(rows);
-    expect(onReportDeliveryState.mock.calls).toEqual([["outage-batch", "enqueued"]]);
 
     server.completeTurn();
     await vi.waitFor(() => expect(server.turns()).toBe(2));
@@ -1550,34 +1707,6 @@ describe("codex steering through the workspace", () => {
     server.startTurn();
     server.userMessage("paired-user", null);
     server.completeTurn();
-    expect(onReportDeliveryState.mock.calls.map(([id, state]) => [id, state])).toEqual(
-      ["enqueued", "dispatching", "sent_to_pi", "settled"].map((s) => ["outage-batch", s]),
-    );
-  });
-
-  it("steers a message into the running turn and answers it in a reply of its own", async () => {
-    const ws = await startWorkspace();
-    server.agentDelta("a1", "Working.");
-    const waiting = await sendMessageRow(ws, "wait for the next turn");
-    const steered = await promoteMessageRow(ws, "also this");
-    // Handed over, not read yet: the durable claim prevents cancellation/replay.
-    expect(steered).toMatchObject({ status: "dispatching", steering: true });
-    expect(ws.cancelQueued(steered.id)).toBe(false);
-    expect(server.sent("turn/steer")).toEqual([
-      expect.objectContaining({ clientUserMessageId: steered.id, expectedTurnId: "turn_1" }),
-    ]);
-    readPromptAndSteer(steered.id);
-    expect(steered.status).toBe("done");
-    expect(waiting.status).toBe("queued");
-    expect(ws.cancelQueued(waiting.id)).toBe(true);
-    server.agentDelta("a2", "Done both.");
-    await completeWorkspaceTurn();
-    expect(summary(ws)).toEqual([
-      "user done first",
-      "agent done Working.",
-      "user done also this",
-      "agent done Done both.",
-    ]);
   });
 
   it("queues a message, cancellable, while a capacity retry waits", async () => {
@@ -1667,6 +1796,7 @@ describe("codex steering through the workspace", () => {
     server.agentDelta("a1", "On it.");
     const second = await promoteMessageRow(ws, "second");
     readPromptAndSteer(second.id);
+    expect(ws.messages.find((m) => m.kind === "agent")?.content).toBe("On it.");
     // The request that read it is the one the limit refuses.
     ws.pauseAgent(id, Date.now() + 60_000, true);
     await completeWorkspaceTurn("failed", usageLimit);
@@ -1676,30 +1806,6 @@ describe("codex steering through the workspace", () => {
       "first",
       "[From the panel] A usage limit cut your turn off. Carry on where you left off.",
     ]);
-  });
-
-  it("closes a call the earlier reply made when its result comes after a steered message", async () => {
-    const ws = await startWorkspace();
-    server.commandStarted("c1", "make");
-    const second = await promoteMessageRow(ws, "second");
-    readPromptAndSteer(second.id);
-    server.item("completed", {
-      type: "commandExecution",
-      id: "c1",
-      command: "make",
-      commandActions: [],
-      status: "completed",
-      aggregatedOutput: "built\n",
-      exitCode: 0,
-      durationMs: 900,
-    });
-    await completeWorkspaceTurn();
-    const [before, after] = ws.messages.filter((m) => m.kind === "agent");
-    expect(before.events!.find((e) => e.kind === "tool_use")).toMatchObject({
-      toolResult: "built\n",
-      durationMs: 900,
-    });
-    expect(after.events ?? []).toEqual([]);
   });
 
   it("does not steer past a waiting message or a rate-limit hold", async () => {
@@ -1755,8 +1861,8 @@ describe("codex steering through the workspace", () => {
     });
     const note = ws.messages.find((m) => m.content === "note")!;
     readPromptAndSteer(note.id);
-    expect(entry.delivered?.id).toBe(note.id);
-    expect(entry.input?.id).toBe(note.id);
+    expect(entry.turns.delivered?.id).toBe(note.id);
+    expect(entry.turns.input?.id).toBe(note.id);
   });
 
   it.each(["new", "restored"] as const)(

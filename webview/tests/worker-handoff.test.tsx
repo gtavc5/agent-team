@@ -1,8 +1,8 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it } from "vitest";
-import { resetLocaleForTests, setLocaleOverride } from "../src/i18n";
+import { resetLocaleForTests, setLocaleOverride } from "../src/ui/i18n";
 import { Sidebar } from "../src/sidebar/Sidebar";
-import type { Workspace } from "../src/state/useServer";
+import type { Workspace } from "../src/domain/client";
 import { initFrame } from "./fakeSocket";
 import { renderAgents } from "./helpers/agentsPanel";
 import { agent, workspace } from "./helpers/fixtures";

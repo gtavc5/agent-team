@@ -1,5 +1,5 @@
 import DOMPurify from "dompurify";
-import type { DiagramLanguage, DiagramTheme } from "./DiagramPreview";
+import type { DiagramLanguage, DiagramTheme } from "./diagramTypes";
 
 const BLOCKED_TAGS = [
   "script",

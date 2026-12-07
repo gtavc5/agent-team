@@ -52,7 +52,7 @@ export default defineConfig({
             // Board and Usage dictionaries follow their own import graphs.
             {
               name: "shell-i18n",
-              test: /[\\/]src[\\/]i18n[\\/](?:core|chat|workspace|panels)\.ts$/,
+              test: /[\\/]src[\\/]ui[\\/]i18n[\\/](?:core|locale|transport|chat|workspace|panels)\.ts$/,
             },
             {
               name: "react-vendor",
@@ -61,7 +61,7 @@ export default defineConfig({
             },
             {
               name: "markdown-vendor",
-              test: /[\\/]node_modules[\\/](?:react-markdown|remark-(?:parse|rehype|gfm|cjk-friendly))[\\/]/,
+              test: /[\\/]node_modules[\\/](?:react-markdown|remark-(?:parse|rehype|gfm|cjk-friendly)|turndown)[\\/]/,
               includeDependenciesRecursively: true,
             },
             {

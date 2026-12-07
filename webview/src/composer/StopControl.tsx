@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
-import { Icon } from "../panels/Icon";
-import { useT } from "../i18n/chat";
-import type { AgentInfo } from "../state/useServer";
+import { Icon } from "../ui/Icon";
+import { useT } from "../ui/i18n/chat";
+import type { AgentInfo } from "../domain/client";
 
 export function StopControl({
   busyAgents,

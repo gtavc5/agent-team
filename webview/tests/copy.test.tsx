@@ -2,9 +2,9 @@ import { afterEach, expect, it, vi } from "vitest";
 import { fireEvent, render, waitFor } from "@testing-library/react";
 import { EventItem, MessageItem } from "../src/chat/messages";
 import { loadMath, MdBlock } from "../src/chat/markdown";
-import { FileOpenContext } from "../src/chat/fileRef";
-import { MAX_COPY_HTML } from "../src/chat/clipboard";
-import type { Message } from "../src/state/useServer";
+import { FileOpenContext } from "../src/ui/fileRef";
+import { MAX_COPY_HTML } from "../src/ui/clipboard";
+import type { Message } from "../src/domain/client";
 import { message } from "./helpers/fixtures";
 
 const reply =

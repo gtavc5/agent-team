@@ -5,19 +5,20 @@
 [data-folding] > .chat-fold-body {
   display: grid;
   overflow: clip;
+  & > .chat-fold-slice {
+    min-height: 0;
+    max-height: var(--fold-viewport);
+  }
 }
 .chat-fold-body[inert] {
   overflow: clip;
 }
-[data-folding] > .chat-fold-body > .chat-fold-slice {
-  min-height: 0;
-  max-height: var(--fold-viewport);
-}
 .messages:has([data-folding]) {
   overflow-anchor: none;
 }
+
 @media (prefers-reduced-motion: no-preference) {
   .trace-header-toggle .trace-caret {
-    transition: transform 280ms ease;
+    transition: transform 280ms var(--ease-out);
   }
 }

@@ -8,28 +8,28 @@ const obj = (v: unknown): Obj => (v && typeof v === "object" ? (v as Obj) : {});
 const str = (v: unknown): string =>
   typeof v === "string" ? v : (JSON.stringify(v) ?? "undefined");
 const tail = (v: unknown, n = 6): string => str(v).slice(-n);
+const clip = (v: unknown, n = 60): string => JSON.stringify(str(v).slice(0, n));
 
 // A JSON-RPC message of `codex app-server`, either way. A subagent's
 // frames name their own thread, not the first thread seen in this recording.
 function codexFrame(m: Obj, parts: string[], tape: { mainThread?: unknown }): void {
   const p = obj(m.params);
   tape.mainThread ??= p.threadId;
-  if (m.method) parts.push(str(m.method) + (m.id != null ? ` [req ${str(m.id)}]` : ""));
-  else parts.push(`[res ${str(m.id)}]`);
+  parts.push(
+    m.method ? str(m.method) + (m.id != null ? ` [req ${str(m.id)}]` : "") : `[res ${str(m.id)}]`,
+  );
   if (p.threadId && p.threadId !== tape.mainThread) parts.push(`@sub:${tail(p.threadId)}`);
   const item = obj(p.item);
   if (item.type) parts.push(`${str(item.type)}#${tail(item.id)}`);
   if (item.status) parts.push(`status=${str(item.status)}`);
-  if (item.command) parts.push(`cmd=${JSON.stringify(str(item.command).slice(0, 50))}`);
+  if (item.command) parts.push(`cmd=${clip(item.command, 50)}`);
   if (item.exitCode != null) parts.push(`exit=${str(item.exitCode)}`);
   if (item.tool) parts.push(`tool=${str(item.namespace ?? "")}.${str(item.tool)}`);
-  if (item.text) parts.push(`text=${JSON.stringify(str(item.text).slice(0, 60))}`);
-  if (Array.isArray(item.summary) && item.summary.length)
-    parts.push(`summary=${JSON.stringify(str(item.summary).slice(0, 60))}`);
-  if (Array.isArray(item.content) && item.content.length)
-    parts.push(`content=${JSON.stringify(str(item.content).slice(0, 60))}`);
+  if (item.text) parts.push(`text=${clip(item.text)}`);
+  for (const key of ["summary", "content"] as const)
+    if (Array.isArray(item[key]) && item[key].length) parts.push(`${key}=${clip(item[key])}`);
   if (p.itemId) parts.push(`#${tail(p.itemId)}`);
-  if (p.delta != null) parts.push(JSON.stringify(str(p.delta).slice(0, 60)));
+  if (p.delta != null) parts.push(clip(p.delta));
   const turn = obj(p.turn);
   if (turn.id) parts.push(`turn=${tail(turn.id)} ${str(turn.status)}`);
   if (turn.error) parts.push(`error=${JSON.stringify(turn.error)}`);
@@ -46,7 +46,7 @@ function codexFrame(m: Obj, parts: string[], tape: { mainThread?: unknown }): vo
     );
   if (m.method === "turn/start" || m.method === "turn/steer") {
     const text = (Array.isArray(p.input) ? p.input : []).map((i) => str(obj(i).text)).join(" ");
-    parts.push(JSON.stringify(text.slice(0, 60)));
+    parts.push(clip(text));
   }
   if (m.result !== undefined) parts.push(JSON.stringify(m.result).slice(0, 200));
   if (m.error) parts.push(`error=${JSON.stringify(m.error)}`);

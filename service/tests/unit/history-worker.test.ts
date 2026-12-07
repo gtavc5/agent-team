@@ -7,7 +7,7 @@ import { Worker } from "worker_threads";
 import { buildSync } from "esbuild";
 import { historyMessage as msg, setupHistory } from "./helpers/history";
 import type { SearchQuery } from "../../src/workspace/history-index";
-import type { Message } from "../../src/workspace/workspace";
+import type { Message } from "../../src/workspace/types";
 
 let out: string;
 let workerFile: string;

@@ -55,10 +55,10 @@ it("server close cancels recovery before waiting for deploy retirement", async (
     projects: manager,
     quota: { stop: () => {} },
     restored: true,
-    retryTimers: new Map(),
+    retries: { close: () => {} },
     schedules: { close: vi.fn() },
     telemetry: { close: () => {} },
-    uiClients: new Set(),
+    wsHub: { stopHeartbeat: () => {}, terminateAll: () => {} },
     workspaces,
     wss: socket,
   };

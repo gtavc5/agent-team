@@ -1,4 +1,4 @@
-import type { BrokenObjective, Objective, ObjectiveStatus, Priority } from "../state/useServer";
+import type { BrokenObjective, Objective, ObjectiveStatus, Priority } from "../domain/client";
 
 // The board's view of a project's objectives: dependencies both ways, where
 // each objective stands, and the layout of the dependency graph. The server
@@ -190,4 +190,10 @@ export function reach(objectives: Objective[], id: string, direction: "up" | "do
     stack.push(...next(x));
   }
   return seen;
+}
+
+// A worker session as the board shows it.
+export interface SessionInfo {
+  name: string;
+  state: "working" | "idle" | "archived";
 }

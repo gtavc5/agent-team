@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { fireEvent } from "@testing-library/react";
 import { flushEffects } from "./helpers/appTestKit";
 import { textFile, jsonReply } from "./helpers/fileFixtures";
-import type { Message, Project, Workspace } from "../src/state/useServer";
+import type { Message, Project, Workspace } from "../src/domain/client";
 import { message, newMessageFrame } from "./helpers/fixtures";
 import {
   bootProjectApp as boot,

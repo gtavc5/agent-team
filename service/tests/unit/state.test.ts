@@ -16,7 +16,8 @@ import {
   saveIndex,
   saveWorkspace,
 } from "../../src/workspace/state";
-import { type Message, Workspace, type WorkspaceState } from "../../src/workspace/workspace";
+import { type Message, type WorkspaceState } from "../../src/workspace/types";
+import { Workspace } from "../../src/workspace/workspace";
 import { emptyUsage } from "./fakes";
 import { historyMessage, userMessage } from "./helpers/history";
 import { testDirectory } from "./helpers/temp-directory";

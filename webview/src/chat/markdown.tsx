@@ -1,3 +1,4 @@
+import { imageDownloadLink } from "../ui/downloadUrl";
 import {
   Fragment,
   createContext,
@@ -13,7 +14,7 @@ import {
 import Markdown, { defaultUrlTransform, type ExtraProps, type Options } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkCjkFriendly from "remark-cjk-friendly";
-import { rehypeCodeHighlight } from "./highlight";
+import { rehypeCodeHighlight } from "../ui/highlight";
 import { prepareSource } from "./mdSource";
 import {
   FILE_EXT,
@@ -23,21 +24,21 @@ import {
   linkFileRef,
   parseFileRef,
   splitFileRef,
-} from "./fileRef";
-import { codeText, copyText } from "./clipboard";
-import { useLocale } from "../i18n";
-import { t, useT } from "../i18n/chat";
-import { Icon } from "../panels/Icon";
+} from "../ui/fileRef";
+import { codeText, copyText } from "../ui/clipboard";
+import { useLocale } from "../ui/i18n";
+import { t, useT } from "../ui/i18n/chat";
+import { Icon } from "../ui/Icon";
 import { AgentAvatar } from "../workspace/avatar";
 import { agentNameColor } from "../workspace/agents";
-import type { AgentInfo } from "../state/useServer";
+import type { AgentInfo } from "../domain/client";
 import {
   DiagramPreview,
   diagramLanguage,
   diagramSource,
   useDiagramPreview,
-  type DiagramLanguage,
 } from "./DiagramPreview";
+import { type DiagramLanguage } from "./diagramTypes";
 
 const DiagramSlot = createContext("");
 
@@ -352,7 +353,12 @@ export function FileRefCode({
 function Link({ href, children, node: _node, ...rest }: ComponentProps<"a"> & ExtraProps) {
   const openable = useOpenable();
   const issue = useContext(IssueRefContext) ? issueOf(href) : null;
-  if (issue) return <IssueLink id={issue}>{children}</IssueLink>;
+  if (issue)
+    return (
+      <InLink.Provider value={true}>
+        <IssueLink id={issue}>{children}</IssueLink>
+      </InLink.Provider>
+    );
   if (href && /^(https?:|mailto:)/i.test(href)) {
     return (
       <a {...rest} href={href} target="_blank" rel="noopener noreferrer">
@@ -407,6 +413,7 @@ const LOCAL_FILE_URL = /^file:\/\/(?:localhost)?(?=\/)/i;
 function imageUrl(url: string, resolve: ((path: string) => string) | null): string {
   if (IMAGE_URL.test(url) || ROUTED_IMAGE.test(url)) return url;
   if (!resolve) return defaultUrlTransform(url);
+  if (url.startsWith("/") && imageDownloadLink(url)) return url;
 
   let path = url.split(/[?#]/, 1)[0];
   const fileUrl = LOCAL_FILE_URL.test(path);
@@ -564,7 +571,26 @@ function remarkWorkerReport(prefix: string) {
   };
 }
 
+function MarkdownImage({ node: _node, src, alt, ...rest }: ComponentProps<"img"> & ExtraProps) {
+  const inLink = useContext(InLink);
+  const image = <img {...rest} src={src} alt={alt} />;
+  const link = !inLink && typeof src === "string" && imageDownloadLink(src);
+  if (!link) return image;
+  return (
+    <a
+      className="md-image-link"
+      href={link.href}
+      download={link.download}
+      title={`Download ${link.download}`}
+      {...(link.external && { target: "_blank", rel: "noopener noreferrer" })}
+    >
+      {image}
+    </a>
+  );
+}
+
 const mdComponents = {
+  img: MarkdownImage,
   pre: CodeBlock,
   table: ScrollTable,
   a: Link,

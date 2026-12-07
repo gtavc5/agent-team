@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { usePanelT } from "../i18n/panels";
+import { usePanelT } from "../ui/i18n/panels";
 
 export const INLINE_IMAGE_LIMIT = 10 * 1024 * 1024;
 
@@ -69,7 +69,17 @@ export function useImagePreview(raw: string, size: number | null): Preview | nul
   return loaded?.request === request ? loaded.preview : null;
 }
 
-export function ImagePreview({ preview, alt }: { preview: Preview | null; alt: string }) {
+export function ImagePreview({
+  preview,
+  alt,
+  downloadHref,
+  filename,
+}: {
+  downloadHref: string;
+  filename: string;
+  preview: Preview | null;
+  alt: string;
+}) {
   const t = usePanelT();
   if (!preview) return <div className="file-note">{t("loading")}</div>;
   if ("error" in preview) {
@@ -79,7 +89,9 @@ export function ImagePreview({ preview, alt }: { preview: Preview | null; alt: s
   }
   return (
     <div className="file-image">
-      <img src={preview.src} alt={alt} />
+      <a className="file-image-link" href={downloadHref} download={filename}>
+        <img src={preview.src} alt={alt} />
+      </a>
     </div>
   );
 }

@@ -1,6 +1,6 @@
 import { QUOTA_STALE_AFTER, type QuotaRow, type QuotaWindow } from "../../../shared/quota";
-import { isZh } from "../i18n";
-import { tWorkspace } from "../i18n/workspace";
+import { isZh } from "../ui/i18n";
+import { tWorkspace } from "../ui/i18n/workspace";
 
 export function quotaTone(pct: number): "danger" | "warn" | "normal" {
   if (pct >= 80) return "danger";
@@ -110,7 +110,7 @@ export function selectSummaryWindows(windows: QuotaWindow[]): QuotaWindow[] {
     .map((entry) => entry.w);
 }
 
-export { formatShortDateTime } from "../format";
+export { formatShortDateTime } from "../ui/format";
 
 export function quotaAvailabilityLabel(availability: QuotaRow["availability"]): string {
   switch (availability) {

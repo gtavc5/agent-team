@@ -3,8 +3,7 @@ import * as path from "path";
 import { writeAtomicText } from "../storage/atomic-write";
 import { ensurePrivateDir } from "../storage/layout";
 import TOML from "@iarna/toml";
-import { DirWatcher, filesSignature } from "./watch";
-import { listCachedProjectFiles } from "./store";
+import { DirWatcher, filesSignature, filesSize, listCachedProjectFiles } from "./watch";
 
 // A project's objectives: one TOML file per objective under
 // <dir>/<area>/<name>.toml, so the lead (through its tools), the user (by
@@ -143,17 +142,10 @@ export class ObjectiveStore {
   // How many objective files there are and their bytes, on the board and in
   // the archive.
   sizes(): Record<"board" | "archive", { files: number; bytes: number }> {
-    const out = { board: { files: 0, bytes: 0 }, archive: { files: 0, bytes: 0 } };
-    for (const { file, archived } of this.files()) {
-      try {
-        const at = out[archived ? "archive" : "board"];
-        at.bytes += fs.statSync(file).size;
-        at.files++;
-      } catch {
-        // Gone since it was listed.
-      }
-    }
-    return out;
+    const board: string[] = [],
+      archive: string[] = [];
+    for (const entry of this.files()) (entry.archived ? archive : board).push(entry.file);
+    return { board: filesSize(board), archive: filesSize(archive) };
   }
 
   // The objective with this id, active or archived.
@@ -304,22 +296,8 @@ const DECISION_KEYS = new Set(["id", "question", "outcome"]);
 
 export function parse(id: string, text: string, mtimeMs = Date.now()): Objective {
   const raw = TOML.parse(text.replace(/^\uFEFF/, "")) as Record<string, unknown>;
-  // A misspelt key (depends = …) would otherwise vanish without a trace.
-  for (const key of Object.keys(raw)) if (!KEYS.has(key)) throw new Error(`unknown key ${key}`);
-  const str = (key: string, required = false): string | undefined => {
-    const v = raw[key];
-    if (v === undefined || v === "") {
-      if (required) throw new Error(`missing ${key}`);
-      return undefined;
-    }
-    if (typeof v !== "string") throw new Error(`${key} must be a string`);
-    return v;
-  };
-  const oneOf = <T extends string>(key: string, allowed: readonly T[], fallback: T): T => {
-    const v = raw[key] ?? fallback;
-    if (!allowed.includes(v as T)) throw new Error(`${key} must be one of ${allowed.join(", ")}`);
-    return v as T;
-  };
+  checkTomlKeys(raw, KEYS);
+  const str = tomlText(raw);
   const list = (key: string): unknown[] => {
     const v = raw[key] ?? [];
     if (!Array.isArray(v)) throw new Error(`${key} must be a list`);
@@ -328,17 +306,16 @@ export function parse(id: string, text: string, mtimeMs = Date.now()): Objective
   const tables = (key: string, allowed: Set<string>): Array<Record<string, unknown>> =>
     list(key).map((v, i) => {
       if (typeof v !== "object" || v === null) throw new Error(`${key} entries must be tables`);
-      for (const k of Object.keys(v)) {
-        if (!allowed.has(k)) throw new Error(`unknown key ${key}[${i}].${k}`);
-      }
-      return v as Record<string, unknown>;
+      const row = v as Record<string, unknown>;
+      checkTomlKeys(row, allowed, `${key}[${i}].`);
+      return row;
     });
   const updated = raw.updated;
   const written = raw.context_written;
   if (written !== undefined && !(written instanceof Date)) {
     throw new Error("context_written must be a date and time");
   }
-  const status = oneOf("status", OBJECTIVE_STATUSES, "active");
+  const status = tomlOption(raw.status ?? "active", OBJECTIVE_STATUSES, "status");
 
   const taskRows = tables("tasks", TASK_KEYS);
   const taskIds = itemIds(taskRows, "t", "tasks");
@@ -347,31 +324,29 @@ export function parse(id: string, text: string, mtimeMs = Date.now()): Objective
   return {
     id,
     area: id.split("/")[0],
-    title: str("title", true)!,
+    title: str("title", true),
     // A dropped objective may be only its title and the reason.
     goal: str("goal", status !== "dropped") ?? "",
     status,
-    priority: oneOf("priority", PRIORITIES, "normal"),
+    priority: tomlOption(raw.priority ?? "normal", PRIORITIES, "priority"),
     ...optional("reason", str("reason")),
     ...optional("context", str("context")),
     ...(written instanceof Date && { contextWritten: written.getTime() }),
     ...optional("contextCommit", str("context_commit")),
     dependsOn: strings(list("depends_on"), "depends_on"),
     tasks: taskRows.map((o, i) => {
-      const field = entryField(o, `tasks[${i}]`);
-      const state = o.state ?? "todo";
-      if (!TASK_STATES.includes(state as TaskState)) {
-        throw new Error(`tasks[${i}].state must be one of ${TASK_STATES.join(", ")}`);
-      }
+      const where = `tasks[${i}].`;
+      const field = tomlText(o, where);
+      const state = tomlOption(o.state ?? "todo", TASK_STATES, `${where}state`);
       return {
         id: taskIds[i],
         text: field("text") ?? "",
-        state: state as TaskState,
+        state,
         ...optional("session", field("session")),
       };
     }),
     decisions: decisionRows.map((o, i) => {
-      const field = entryField(o, `decisions[${i}]`);
+      const field = tomlText(o, `decisions[${i}].`);
       return {
         id: decisionIds[i],
         question: field("question") ?? "",
@@ -388,29 +363,56 @@ export function parse(id: string, text: string, mtimeMs = Date.now()): Objective
 // entry added by hand never takes another's id); duplicates are an error.
 function itemIds(rows: Array<Record<string, unknown>>, prefix: string, key: string): string[] {
   const given = rows.map((r, i) => {
-    const v = r.id;
-    if (v === undefined || v === "") return undefined;
-    if (typeof v !== "string") throw new Error(`${key}[${i}].id must be a string`);
-    return v;
+    return tomlText(r, `${key}[${i}].`)("id");
   });
   let next = Math.max(
     0,
     ...given.map((v) => (v?.startsWith(prefix) ? Number(v.slice(1)) || 0 : 0)),
   );
   const ids = given.map((v) => v ?? `${prefix}${++next}`);
-  const dup = ids.find((v, i) => ids.indexOf(v) !== i);
+  const dup = duplicateId(ids);
   if (dup) throw new Error(`${key}: id ${dup} is used twice`);
   return ids;
 }
 
-// A string field of a [[tasks]] or [[decisions]] entry; "" counts as absent.
-function entryField(o: Record<string, unknown>, where: string) {
-  return (key: string): string | undefined => {
-    const v = o[key];
-    if (v === undefined || v === "") return undefined;
-    if (typeof v !== "string") throw new Error(`${where}.${key} must be a string`);
-    return v;
-  };
+export function duplicateId(ids: string[]): string | undefined {
+  const seen = new Set<string>();
+  for (const id of ids) {
+    if (seen.has(id)) return id;
+    seen.add(id);
+  }
+}
+
+// A misspelt field would otherwise vanish when the file is rewritten.
+export function checkTomlKeys(
+  raw: Record<string, unknown>,
+  allowed: Set<string>,
+  where = "",
+): void {
+  for (const key of Object.keys(raw))
+    if (!allowed.has(key)) throw new Error(`unknown key ${where}${key}`);
+}
+
+export function tomlText(raw: Record<string, unknown>, where = "") {
+  function text(key: string, required: true): string;
+  function text(key: string, required?: boolean): string | undefined;
+  function text(key: string, required = false): string | undefined {
+    const value = raw[key];
+    if (typeof value === "string" && value !== "") return value;
+    if (value !== undefined && value !== "") throw new Error(`${where}${key} must be a string`);
+    if (required) throw new Error(`missing ${where}${key}`);
+  }
+  return text;
+}
+
+export function tomlOption<T extends string>(
+  value: unknown,
+  allowed: readonly T[],
+  field: string,
+): T {
+  if (!allowed.includes(value as T))
+    throw new Error(`${field} must be one of ${allowed.join(", ")}`);
+  return value as T;
 }
 
 function strings(list: unknown[], key: string): string[] {

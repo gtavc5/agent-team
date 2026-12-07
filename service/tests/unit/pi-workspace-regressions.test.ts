@@ -1,12 +1,11 @@
 import { deferred } from "./helpers/async";
 import { proxyFixture, postOp, expectPaused } from "./helpers/ccpa-proxy";
-import { gzipSync } from "node:zlib";
-import { EventEmitter } from "node:events";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import { applyEventsToMessage } from "../../../webview/src/state/stream";
-import type { Message as ClientMessage } from "../../../webview/src/state/useServer";
+import type { Message as ClientMessage } from "../../../webview/src/domain/client";
 import { streamEventFrame, workspaceMessagesFrame } from "../../src/server/transcript-wire";
+import { RecordingSession } from "./fakes";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as path from "node:path";
@@ -14,23 +13,23 @@ import { expect, it, vi } from "vitest";
 import { listNotes, readNote, writeNote } from "../../src/project/notes";
 import { type PiSession } from "../../src/session/pi";
 import { PiProviderAdapter } from "../../src/session/acp/adapter";
-import type { ProxyFailure } from "../../src/acp-proxy/limit-evidence";
-import { LocalHost, type HostSessionHandle } from "../../src/session/host";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { ccpaObservation, type ProxyFailure } from "../../src/acp-proxy/limit-evidence";
+import { LocalHost } from "../../src/session/host";
+import { type HostSessionHandle } from "../../src/session/handle";
 import { saveWorkspace, saveIndex, closeHistory, historyOf } from "../../src/workspace/state";
 import { connectClient, startSeededServer } from "./helpers/seeded-server";
-import type { Message } from "../../src/workspace/workspace";
-import type {
-  DispatchAttempt,
-  PromptEnvelope,
-  SendReceipt,
-  SessionState,
-} from "../../src/session/types";
-import { summarizeMessage, toWireMessage } from "../../src/workspace/summary";
+import { workspaceCallbacks } from "./helpers/workspace-fixture";
+import type { Message } from "../../src/workspace/types";
+import type { DispatchAttempt, PromptEnvelope, SendReceipt } from "../../src/session/types";
+import { summarizeEvent, summarizeMessage, toWireMessage } from "../../src/workspace/summary";
+import { decideIsolationResume } from "../../src/workspace/dispatcher";
+import { ScheduleStore } from "../../src/workspace/schedule-store";
 import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
+import { type TurnInput } from "../../src/workspace/types";
 import { piFrame, piFrames, piReply } from "../snap/pi-wire";
 import {
   capturedUserEnd,
-  emptyPiUsage,
   piSessionTestFiles,
   stubLocalRegistry,
 } from "./helpers/pi-test-scenarios";
@@ -45,37 +44,28 @@ function firstWrite(
   return { ...input, generation: 0, beforeLeafId: null, beforeEntryCount: 0, startedAt };
 }
 
-class StubSession extends EventEmitter implements HostSessionHandle {
-  sessionId = "fixture";
-  usage = emptyPiUsage;
-  isRunning = false;
-  send = vi.fn<HostSessionHandle["send"]>();
-  interrupt() {
-    this.abort();
-    return Promise.resolve(true);
-  }
-  abort() {
-    this.isRunning = false;
-  }
-  getState(): SessionState {
-    return { sessionId: this.sessionId, config: { backend: "pi", cwd: "." }, usage: this.usage };
-  }
-}
-
 function makeWorkspace(
   callbacks: Partial<WorkspaceCallbacks> = {},
   pi?: PiSession,
   model = "mock/test",
 ) {
-  const session = new StubSession();
+  const session = Object.assign(new RecordingSession({ backend: "pi", cwd: "." }), {
+    sessionId: "fixture",
+    send: vi.fn<HostSessionHandle["send"]>(),
+    abort() {
+      session.isRunning = false;
+    },
+    interrupt() {
+      session.abort();
+      return Promise.resolve(true);
+    },
+  });
   const registry = stubLocalRegistry("local", {
     createSession: () => pi ?? session,
     restoreSession: () => session,
   });
   const ws = new Workspace("ws", "Lead", "proj", "local", files.tempDir(), registry, {
-    onNewMessage: () => {},
-    onStreamEvent: () => {},
-    onMessageDone: () => {},
+    ...workspaceCallbacks,
     ...callbacks,
   });
   const agent = ws.addAgent("A", model, "", "", { backend: "pi" });
@@ -115,7 +105,7 @@ function report(ws: Workspace, agentId: string, text = "report body") {
   return ws.ensureReportQueued(envelope.inputId, agentId, envelope, worker, text);
 }
 
-function deferTurn(ws: Workspace, session: StubSession) {
+function deferTurn(ws: Workspace, session: ReturnType<typeof makeWorkspace>["session"]) {
   const result = deferred<SendReceipt>();
   let write!: () => void;
   session.send.mockImplementationOnce((input, hooks) => {
@@ -151,7 +141,10 @@ it("publishes one slow-start reply whether acceptance or output opens it", async
       write();
       expect(restore()).toBe("outcome_unknown");
       expect(agentMsgs()).toEqual([]);
-      expect(toWireMessage(input)).toMatchObject({
+      const wire = toWireMessage(input);
+      expect(wire).not.toHaveProperty("dispatchAttempt");
+      expect(wire).not.toHaveProperty("queuedEnvelope");
+      expect(wire).toMatchObject({
         status: "dispatching",
         pendingDelivery: "starting",
       });
@@ -207,6 +200,48 @@ it("rolls back a report on failed save and flushes history before recording canc
   order.length = 0;
   expect(ws.cancelQueued("input")).toBe(true);
   expect(order).toEqual(["saved", "r1:error"]);
+});
+
+it("waits through preflight compaction and drains queued reports once in order", async () => {
+  const h = piHarness(files, { holdPromptReply: true });
+  const { ws, agent } = makeWorkspace({}, h.session);
+  await h.session.ensureStarted();
+  const client = h.clients[0];
+  const prompts = () => client.wire.filter((frame) => frame.type === "prompt");
+  const rows = ["one", "two"].map((id) =>
+    ws.ensureReportQueued(
+      id,
+      agent.id,
+      { inputId: id, text: `[agent-team:report:${id}]\n${id}`, reportId: id },
+      { workspaceId: "worker", name: "Worker", role: "worker" },
+      id,
+    ),
+  );
+  vi.useFakeTimers();
+  try {
+    ws.dequeueNext(agent.id);
+    await vi.waitFor(() => expect(prompts()).toHaveLength(1));
+    client.event(piFrame("compaction_start"));
+    expect(ws.getInfo(false).agents[0].compacting).toBe(true);
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(rows.map((row) => row.status)).toEqual(["dispatching", "queued"]);
+    client.event(piFrame("compaction_end"));
+    expect(ws.getInfo(false).agents[0].compacting).toBeUndefined();
+    for (const [index, row] of rows.entries()) {
+      await vi.waitFor(() => expect(prompts()).toHaveLength(index + 1));
+      const prompt = prompts()[index];
+      expect(prompt.message).toContain(row.content);
+      client.event({ ...piReply("prompt"), id: prompt.id });
+      client.event(piFrame("agent_start"));
+      client.event(capturedUserEnd(prompt.message));
+      client.event(piFrame("agent_settled"));
+      expect(row.status).toBe("done");
+    }
+    expect(h.clients).toHaveLength(1);
+    expect(prompts()).toHaveLength(2);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it.each(["before write", "busy", "started", "unknown"] as const)(
@@ -292,16 +327,11 @@ const failedRetry = piFrames("messages/retry-failed");
 const failedAssistant = failedRetry.find(
   (f) => f.type === "message_end" && f.message?.stopReason === "error",
 )!;
-const incident =
-  "Antigravity ACP error -32603: Internal error: ('Connection aborted.', ConnectionAbortedError(10053, '你的主机中的软件中止了一个已建立的连接。'))";
-
-function acpHarness(provider: PiProviderAdapter, id = "gemini-4-neon", variant?: string) {
-  const startupModel = { provider: "antigravity-acp", id };
+function acpHarness(provider: PiProviderAdapter) {
+  const startupModel = { provider: "antigravity-acp", id: "gemini-4-neon" };
   return piHarness(files, {
     startupModel,
-    models: [
-      { ...startupModel, ...(variant && { reasoning: true, thinkingLevelMap: { high: variant } }) },
-    ],
+    models: [startupModel],
     options: { provider, env: { AGY_ACP_BIN: process.execPath, AGY_ACP_CCPA_BASE_URL: undefined } },
   });
 }
@@ -309,107 +339,99 @@ function acpHarness(provider: PiProviderAdapter, id = "gemini-4-neon", variant?:
 const stream = "streamGenerateContent";
 const models = "fetchAvailableModels";
 const gate = `${stream} failed: HTTP 502`;
-const breaker = `${models} failed: HTTP 503`;
-it.each([
-  ["Windows connection abort", stream, incident, undefined, true],
-  ["Stop after connection abort", stream, incident],
-  ["Stop after local proxy error", stream, gate, "pre_header_eof"],
-  ["final breaker", models, breaker, "circuit_breaker", true],
-  ["final transport", stream, gate, "pre_header_eof", true],
-  ["stale stream", stream, gate],
-  ["breaker while probing", stream, `${stream} failed: HTTP 503`, "circuit_breaker", true],
-  [
-    "breaker superseded by streaming headers",
-    stream,
-    "Antigravity ACP session/prompt timed out: no progress for 1000ms",
-  ],
-  ["stale metadata", models, breaker],
-  ["different operation", "retrieveUserQuotaSummary", gate, "pre_header_eof"],
-  ["401 after 502", stream, `${stream} failed: HTTP 401`],
-  ["cancelled backoff", stream, "Retry cancelled"],
-  ["unclassified upstream", stream, gate, "upstream_error"],
-  ["unclassified handler", stream, gate, "proxy_error"],
-  ["bare 503", models, "HTTP 503 Service Unavailable"],
-  ["final 403", models, `${models} failed: HTTP 403`, "circuit_breaker"],
-  ["final quota", stream, `${gate}: 429 quota exceeded`, "pre_header_eof"],
-  ["final certificate", stream, `${gate}: certificate verification failed`, "pre_header_eof"],
-  ["newer error", stream, `${stream} failed: authentication denied`, "pre_header_eof"],
-] as const)(
-  "uses only the final ACP proxy evidence for Lead recovery (%s)",
-  async (scenario, operation, error, errorClass?: string, recover?: boolean) => {
-    const model = "gemini-4-hydrogen";
+const transportFailure: ProxyFailure = {
+  kind: "proxy_error",
+  operation: stream,
+  model: "gemini-4-neon",
+  status: 502,
+  attempts: 2,
+  errorClass: "pre_header_eof",
+};
+const failedMessage = {
+  ...failedAssistant,
+  message: {
+    ...failedAssistant.message,
+    provider: "antigravity-acp",
+    model: transportFailure.model,
+    errorMessage: gate,
+  },
+};
+const retryFrame = (type: string) => failedRetry.find((f) => f.type === type)!;
+
+it.each(["confirmed", "unclassified", "stopped"])(
+  "updates the Lead outage after an ACP failure (%s)",
+  async (mode) => {
     const { provider, observe } = privateAcpRoute();
-    const { session, emit, done } = acpHarness(provider, model);
+    const { session, emit, done } = acpHarness(provider);
     const { ws, agentId } = makeLead(session);
-    const assistant = { ...failedAssistant.message, model, provider: "antigravity-acp" };
-    const failed = (errorMessage: string) =>
-      emit({ ...failedAssistant, message: { ...assistant, errorMessage } });
-    const proxyError = (errorClass: string): ProxyFailure => ({
-      kind: "proxy_error",
-      operation,
-      model,
-      attempts: 2,
-      errorClass,
-      ...(errorClass === "circuit_breaker"
-        ? { status: 503, retryAfterMs: 15000 }
-        : { status: 502 }),
-    });
     await ws.sendMessage("work");
     emit(piFrame("agent_start"));
     emit(capturedUserEnd("work"));
-    const prior = proxyError(operation === models ? "circuit_breaker" : "pre_header_eof");
-    observe(operation)(prior);
-    const late = observe(operation);
-    failed(`${operation} failed: HTTP ${prior.status}`);
-    emit(failedRetry.find((f) => f.type === "agent_end")!);
-    emit(failedRetry.find((f) => f.type === "auto_retry_start")!);
-    late(prior);
-    if (error !== "Retry cancelled") {
-      emit(piFrame("agent_start"));
-      emit(piFrame("message_start", { role: "assistant" }));
-      if (errorClass) observe(operation)(proxyError(errorClass));
-      if (
-        scenario === "breaker while probing" ||
-        scenario === "breaker superseded by streaming headers"
-      ) {
-        if (!errorClass) observe(stream)(proxyError("circuit_breaker"));
-        const probe = observe(stream);
-        probe({ kind: "probing", model });
-        if (scenario === "breaker superseded by streaming headers")
-          probe({ kind: "streaming", model });
-      }
-      if (scenario === "401 after 502") observe(stream)({ kind: "rejected", model, status: 401 });
-      failed(scenario === "newer error" ? gate : error);
-    }
-    emit({ ...failedRetry.find((f) => f.type === "auto_retry_end")!, finalError: error });
-    const stop = scenario.startsWith("Stop");
-    const stopping = stop && ws.interruptAgent(agentId);
+    emit(failedMessage);
+    emit(retryFrame("agent_end"));
+    emit(retryFrame("auto_retry_start"));
+    emit(piFrame("agent_start"));
+    observe(stream)({
+      ...transportFailure,
+      errorClass: mode === "unclassified" ? "upstream_error" : "pre_header_eof",
+    });
+    emit(failedMessage);
+    emit({ ...retryFrame("auto_retry_end"), finalError: gate });
+    const stopping = mode === "stopped" && ws.interruptAgent(agentId);
     emit(
-      (stop ? piFrames("interrupt-abort") : failedRetry).find((f) => f.type === "agent_settled")!,
+      mode === "stopped"
+        ? piFrames("interrupt-abort").find((f) => f.type === "agent_settled")!
+        : retryFrame("agent_settled"),
     );
     await stopping;
-    const diagnosed = (recover && errorClass) || scenario.startsWith("unclassified");
+    expect(ws.isNetworkWaiting(agentId)).toBe(mode === "confirmed");
+    expect(ws.leadOutage?.phase).toBe(mode === "confirmed" ? "waiting" : undefined);
     const terminal = done.mock.lastCall?.[0];
-    expect(terminal).toMatchObject(
-      stop
-        ? { kind: "result", interrupted: true }
-        : {
-            kind: "error",
-            content: diagnosed ? (expect.stringContaining("YAAT") as unknown) : error,
-          },
-    );
-    if (recover) expect(terminal).toHaveProperty("networkFailure", true);
+    if (mode === "confirmed") expect(terminal).toHaveProperty("networkFailure", true);
     else expect(terminal).not.toHaveProperty("networkFailure");
-    expect(ws.isNetworkWaiting(agentId)).toBe(Boolean(recover));
-    expect(ws.leadOutage?.phase).toBe(recover ? "waiting" : undefined);
-    if (stop && errorClass) {
-      emit(piFrame("agent_start")); // Autonomous wake: no new prompt and no proxy request.
-      failed(error);
-      emit(piFrame("agent_settled"));
-      expect(done.mock.lastCall?.[0]).toMatchObject({ kind: "error", content: error });
-      expect(done.mock.lastCall?.[0]).not.toHaveProperty("networkFailure");
+    if (mode === "stopped") {
+      expect(terminal).toMatchObject({ kind: "result", interrupted: true });
+      emit(piFrame("agent_start"));
+      emit(failedMessage);
+      emit(retryFrame("agent_settled"));
+      expect(done.mock.lastCall?.[0]).toMatchObject({ kind: "error", content: gate });
       expect(ws.leadOutage).toBeUndefined();
+    } else {
+      expect(terminal?.kind).toBe("error");
+      expect(terminal?.content).toContain("YAAT");
     }
+  },
+);
+
+it.each(["stale", "cancelled", "new final error"])(
+  "drops superseded Pi retry evidence (%s)",
+  async (mode) => {
+    const { provider, observe } = privateAcpRoute();
+    const h = acpHarness(provider);
+    await h.session.send("work");
+    h.emit(piFrame("agent_start"));
+    h.emit(capturedUserEnd("work"));
+    const stale = observe(stream);
+    stale(transportFailure);
+    h.emit(failedMessage);
+    h.emit(retryFrame("agent_end"));
+    h.emit(retryFrame("auto_retry_start"));
+    stale(transportFailure);
+    const finalError =
+      mode === "cancelled"
+        ? "Retry cancelled"
+        : mode === "stale"
+          ? gate
+          : gate + ": authentication denied";
+    if (mode !== "cancelled") {
+      h.emit(piFrame("agent_start"));
+      if (mode === "new final error") observe(stream)(transportFailure);
+      h.emit(failedMessage);
+    }
+    h.emit({ ...retryFrame("auto_retry_end"), finalError });
+    h.emit(retryFrame("agent_settled"));
+    expect(h.done.mock.lastCall?.[0]).toMatchObject({ kind: "error", content: finalError });
+    expect(h.done.mock.lastCall?.[0]).not.toHaveProperty("networkFailure");
   },
 );
 
@@ -462,21 +484,6 @@ it("does not open a Lead network recovery after the one ACP replay fails locally
   expect(ws.messages.at(-1)?.events?.at(-1)?.content).toContain("no further retry");
 });
 
-// Resume the captured ACP turn at the model wait after its first tool result.
-async function startAcpTurn(
-  proxy: Awaited<ReturnType<typeof proxyFixture>>["proxy"],
-  callbacks: Partial<WorkspaceCallbacks>,
-  model = "gemini-4-neon",
-  variant?: string,
-) {
-  const h = acpHarness(new PiProviderAdapter(proxy), model, variant);
-  const { ws } = makeWorkspace(callbacks, h.session, `antigravity-acp/${model}`);
-  await ws.sendMessage("work");
-  const start = acpFrames.findIndex((f) => f.type === "agent_start");
-  acpFrames.slice(start, acpFrames.findIndex((f) => f.type === "turn_end") + 2).forEach(h.emit);
-  return { ws, ...h, url: h.factory.mock.calls[0][0].env!.AGY_ACP_CCPA_BASE_URL! };
-}
-
 it("shows transport retries through recovery without mistaking them for model progress", async () => {
   let time = 0;
   vi.spyOn(performance, "now").mockImplementation(() => time);
@@ -485,20 +492,30 @@ it("shows transport retries through recovery without mistaking them for model pr
   const { proxy } = await proxyFixture(dial);
   let live!: ClientMessage;
   const banners: string[] = [];
-  const { ws, session, emit, url } = await startAcpTurn(proxy, {
-    onNewMessage: (_, m) => {
-      if (m.kind === "agent") live = structuredClone(toWireMessage(m));
+  const { session, emit, factory } = acpHarness(new PiProviderAdapter(proxy));
+  const { ws } = makeWorkspace(
+    {
+      onNewMessage: (_, m) => {
+        if (m.kind === "agent") live = structuredClone(toWireMessage(m));
+      },
+      onStreamEvent: (...args) => {
+        const { event, streamAt, retryLabel } = streamEventFrame(...args);
+        live = applyEventsToMessage(live, [structuredClone(event)]);
+        if (event.kind === "retry") {
+          expect(streamAt).toBeUndefined();
+          expect(retryLabel).toBe(event.content || null);
+          banners.push(event.content);
+        }
+      },
     },
-    onStreamEvent: (...args) => {
-      const { event, streamAt, retryLabel } = streamEventFrame(...args);
-      live = applyEventsToMessage(live, [structuredClone(event)]);
-      if (event.kind === "retry") {
-        expect(streamAt).toBeUndefined();
-        expect(retryLabel).toBe(event.content || null);
-        banners.push(event.content);
-      }
-    },
-  });
+    session,
+    "antigravity-acp/gemini-4-neon",
+  );
+  await ws.sendMessage("work");
+  // The native provider is waiting for its second model step when transport retries start.
+  const start = acpFrames.findIndex((f) => f.type === "agent_start");
+  acpFrames.slice(start, acpFrames.findIndex((f) => f.type === "turn_end") + 2).forEach(emit);
+  const url = factory.mock.calls[0][0].env!.AGY_ACP_CCPA_BASE_URL!;
   const clocks = () => [live.waitingSince, ws.getInfo(false).agents[0].lastStreamAt];
   const initial = clocks();
   expect(initial).toEqual([expect.any(Number), expect.any(Number)]);
@@ -573,63 +590,258 @@ it("shows transport retries through recovery without mistaking them for model pr
   expect(ws.getMessages()).toEqual(settled);
 });
 
-it.each([
-  "carry on",
-  "replay",
-  "second failure",
-  "unconfirmed",
-  "stop",
-  "interrupt",
-  "outage",
-  "scheduled",
-  "delayed decoder",
-  "empty cut twice",
-  "upstream cut",
-  "terminal then cut",
-  "unobservable retry",
-  "unresolved tool",
-])("fences queued B on swallowed ACP error: %s", async (scenario) => {
-  const base = files.tempDir();
-  vi.stubEnv("HOME", base);
-  fs.writeFileSync(path.join(base, "config.toml"), "");
+function acpTurn(provider: PiProviderAdapter) {
+  const h = acpHarness(provider);
+  const prompts = () =>
+    h.clients.flatMap((c) =>
+      c.wire.filter((f) => f.type === "prompt").map((f) => String(f.message)),
+    );
+  const tool = acpFrames.find((f) => f.type === "tool_execution_start")!;
+  const ready = (text: string, progress?: "tool" | "completed") => {
+    const { event } = h.clients.at(-1)!;
+    event(piFrame("agent_start"));
+    event(capturedUserEnd(text));
+    if (progress === "tool") event(tool);
+    if (progress === "completed") {
+      const start = acpFrames.findIndex(
+        (f) => f.type === "message_start" && f.message?.role === "assistant",
+      );
+      acpFrames.slice(start, acpFrames.findIndex((f) => f.type === "turn_end") + 1).forEach(event);
+      event(piFrame("message_start", { role: "assistant" }));
+    }
+  };
+  const answer = (text: string) =>
+    h.clients.at(-1)!.event({
+      ...acpFinal,
+      message: { ...acpFinal.message, content: [{ type: "text", text }] },
+    });
+  const settle = () => h.clients.at(-1)!.event(piFrame("agent_settled"));
+  const queueBehind = async (ws: Workspace, text: string, progress?: "tool" | "completed") => {
+    ready(text, progress);
+    const rpc = h.clients[0].rpc;
+    const exited = deferred();
+    vi.spyOn(rpc, "isolateAcp").mockImplementation(async () => {
+      await exited.promise;
+      await rpc.shutdown();
+    });
+    await ws.sendMessage("B");
+    return exited;
+  };
+  return { ...h, prompts, ready, answer, settle, queueBehind, tool };
+}
+
+it("waits for decoding at settlement and ignores obsolete request evidence", async () => {
   const route = privateAcpRoute();
-  const cut = [
-    "upstream cut",
-    "terminal then cut",
-    "unobservable retry",
-    "unresolved tool",
-  ].includes(scenario);
+  const h = acpTurn(route.provider);
+  const model = "gemini-4-neon";
+  for (const kind of ["response", "unobserved", "rejected"] as const) {
+    await h.session.send("A");
+    h.ready("A");
+    const stale = route.observe(stream);
+    stale({ kind: "rejected", model, status: 403 });
+    const current = route.observe(stream);
+    const decoded = deferred();
+    current({ kind: "decoding", model, drained: decoded.promise });
+    h.answer(refusal);
+    h.done.mockClear();
+    h.settle();
+    expect(h.done).not.toHaveBeenCalled();
+    current(
+      kind === "rejected"
+        ? { kind, model, status: 400, streamMessage: refusal }
+        : kind === "response"
+          ? { kind, model, limited: false }
+          : { kind, model },
+    );
+    route.observe(models)({ ...transportFailure, operation: models });
+    stale({ kind: "interrupted", model });
+    decoded.resolve();
+    await vi.waitFor(() => expect(h.done).toHaveBeenCalledOnce());
+    const terminal = h.done.mock.lastCall?.[0];
+    if (kind === "rejected")
+      expect(terminal).toMatchObject({
+        kind: "error",
+        content: "Antigravity ACP stream interrupted (API 400 inside HTTP 200).",
+      });
+    else expect(terminal?.kind).toBe("result");
+  }
+});
+
+it("chooses the ACP handoff from the accepted input and its effects", () => {
+  const input: TurnInput = { id: "A", replies: [] };
+  const envelope = { inputId: "A", text: "work" };
+  const active = { available: true, repeated: false, progress: false };
+  expect(decideIsolationResume(input, envelope, active)).toBe(envelope);
+  expect(decideIsolationResume(input, { ...envelope, reportId: "report" }, active)).toBe(
+    "continue",
+  );
+  expect(decideIsolationResume(input, envelope, { ...active, progress: true })).toBe("continue");
+  for (const blocked of [
+    undefined,
+    { ...input, stopped: "user" as const },
+    { ...input, finished: true },
+    { ...input, recovery: true as const },
+  ])
+    expect(decideIsolationResume(blocked, envelope, active)).toBeUndefined();
+  expect(decideIsolationResume(input, undefined, active)).toBeUndefined();
+  expect(decideIsolationResume(input, envelope, { ...active, repeated: true })).toBeUndefined();
+  expect(decideIsolationResume(input, envelope, { ...active, available: false })).toBeUndefined();
+});
+
+function acpQueue(callbacks: Partial<WorkspaceCallbacks> = {}) {
+  const route = privateAcpRoute();
+  const h = acpTurn(route.provider);
+  const { ws, agent } = makeWorkspace(callbacks, h.session, "antigravity-acp/gemini-4-neon");
+  const cut = (text = "") => {
+    route.observe(stream)({ kind: "interrupted", model: "gemini-4-neon" });
+    h.answer(text);
+  };
+  return { ...h, ws, agent, cut, observe: route.observe };
+}
+
+it("replays a refused scheduled input once and automatically releases B after an empty cut", async () => {
+  let now = Date.now();
+  const schedules = new ScheduleStore(files.tempDir(), { now: () => now, onWake() {} });
+  files.cleanup.push(() => schedules.close());
+  const onRateLimit = vi.fn();
+  const h = acpQueue({ schedules, onRateLimit });
+  schedules.create({
+    workspaceId: h.ws.id,
+    text: "A",
+    trigger: { kind: "once", runAt: now + 1 },
+    createdBy: "user",
+  });
+  now++;
+  h.ws.dequeueNext(h.agent.id);
+  const original = "[Scheduled follow-up]\nA";
+  await vi.waitFor(() => expect(h.prompts()).toEqual([original]));
+  const exited = await h.queueBehind(h.ws, original);
+  h.observe(stream)({
+    kind: "rejected",
+    model: "gemini-4-neon",
+    status: 400,
+    streamMessage: refusal,
+  });
+  h.answer(refusal);
+  h.settle();
+  expect(h.ws.messages.find((m) => m.status === "error")?.content).toBe(refusal);
+  expect(h.done.mock.lastCall?.[0]).not.toHaveProperty("networkFailure");
+  expect(onRateLimit).not.toHaveBeenCalled();
+  expect(h.prompts()).toEqual([original]);
+  exited.resolve();
+  await vi.waitFor(() => expect(h.prompts()).toEqual([original, original]));
+  expect(h.ws.messages.find((m) => m.content === "B")?.status).toBe("queued");
+  h.ready(original);
+  h.cut();
+  h.settle();
+  expect(h.ws.messages.filter((m) => m.status === "error").at(-1)?.content).toBe("");
+  await vi.waitFor(() => expect(h.prompts()).toEqual([original, original, "B"]));
+  expect(
+    h.ws.messages
+      .flatMap((m) => m.events ?? [])
+      .some((e) => e.content.includes("no further retry")),
+  ).toBe(true);
+});
+
+it.each(["before settlement", "during isolation", "unfinished tool"] as const)(
+  "dispatches B only after the ACP process exits (%s)",
+  async (boundary) => {
+    const h = acpQueue();
+    await h.ws.sendMessage("A");
+    const exit = await h.queueBehind(
+      h.ws,
+      "A",
+      boundary === "unfinished tool" ? "tool" : undefined,
+    );
+    h.cut(refusal);
+    const stopping = boundary === "before settlement" && h.ws.interruptAll();
+    h.settle();
+    await stopping;
+    if (boundary === "during isolation") await h.ws.interruptAll();
+    if (boundary === "before settlement") {
+      expect(h.done.mock.lastCall?.[0]).toMatchObject({ kind: "result", interrupted: true });
+      expect(h.ws.lastResult).toBeUndefined();
+    }
+    if (boundary === "unfinished tool") {
+      const failed = h.ws.messages.find((m) => m.status === "error")!;
+      expect(failed.content).toContain(refusal);
+      expect(failed.events?.find((e) => e.kind === "error")?.content).toContain(
+        "Verify its effects",
+      );
+      expect(failed.events?.filter((e) => e.kind === "tool_use").map((e) => e.toolResult)).toEqual([
+        undefined,
+      ]);
+    }
+    h.ws.dequeueNext(h.agent.id);
+    expect(h.prompts()).toEqual(["A"]);
+    exit.resolve();
+    await vi.waitFor(() => expect(h.prompts()).toEqual(["A", "B"]));
+  },
+);
+
+it("holds queued input across ACP isolation while a Lead outage owns dispatch", async () => {
+  const h = acpQueue();
+  await h.ws.sendMessage("A");
+  const exit = await h.queueBehind(h.ws, "A");
+  h.ws.leadOutage = {
+    phase: "held",
+    id: "outage",
+    agentId: h.agent.id,
+    started: 0,
+    deadline: 0,
+    next: 0,
+    attempts: 1,
+    supersedes: [],
+    retainedReports: [],
+    reason: "network",
+  };
+  h.cut();
+  h.settle();
+  expect(h.ws.lastResult).toBe("failed");
+  expect(h.ws.isRetryPending(h.agent.id)).toBe(false);
+  exit.resolve();
+  await vi.waitFor(() => expect(h.session.dispatchBlocked).toBe(false));
+  h.ws.dequeueNext(h.agent.id);
+  expect(h.prompts()).toEqual(["A"]);
+  expect(h.ws.messages.find((m) => m.content === "B")?.status).toBe("queued");
+});
+
+it("persists the dispatch hold when Stop cancels recovery but process exit cannot be confirmed", async () => {
+  const base = files.tempDir();
+  files.cleanup.push(() => closeHistory(base));
+  const h = acpQueue({
+    onSaveNow: () => {
+      saveWorkspace(base, h.ws.getState());
+    },
+  });
+  await h.ws.sendMessage("A");
+  const exit = await h.queueBehind(h.ws, "A");
+  h.cut();
+  h.settle();
+  await h.ws.interruptAll();
+  exit.reject(Error("old group still alive"));
+  await vi.waitFor(() =>
+    expect(historyOf(base).load(h.ws.id).at(-1)?.content).toContain("queue is held"),
+  );
+  h.ws.dequeueNext(h.agent.id);
+  expect(h.prompts()).toEqual(["A"]);
+});
+
+it("publishes and persists an interrupted stream before continuing on a fresh process", async () => {
+  const base = files.tempDir();
+  fs.writeFileSync(path.join(base, "config.toml"), "");
+  vi.stubEnv("HOME", base);
   const partial = "The first half of the reply";
   const received = deferred();
-  const bytes = `data: ${JSON.stringify({
-    response: {
-      candidates: [
-        {
-          content: {
-            parts: [
-              {
-                text: partial,
-                thoughtSignature: "x".repeat(scenario === "unobservable retry" ? 2 ** 20 : 145000),
-              },
-            ],
-          },
-          ...(scenario === "terminal then cut" && { finishReason: "STOP" }),
-        },
-      ],
+  const bytes = `data: ${JSON.stringify({ response: { candidates: [{ content: { parts: [{ text: partial, thoughtSignature: "x".repeat(145000) }] } }] } })}\n\n`;
+  const { proxy } = await proxyFixture(
+    (_req, res) => {
+      res.write(bytes);
+      void received.promise.then(() => res.destroy());
     },
-  })}\n\n`;
-  if (cut) {
-    const { proxy } = await proxyFixture(
-      (_req, res) => {
-        res.write(bytes);
-        void received.promise.then(() => res.destroy());
-      },
-      { baseDir: base },
-    );
-    route.registerSession.mockImplementation((...args) => proxy.registerSession(...args));
-  }
-  const model = "gemini-4-neon";
-  const h = acpHarness(route.provider, model);
+    { baseDir: base },
+  );
+  const h = acpTurn(new PiProviderAdapter(proxy));
   vi.spyOn(LocalHost.prototype, "restoreSession").mockReturnValue(h.session);
   vi.spyOn(LocalHost.prototype, "discoverPiModels").mockResolvedValue([]);
   const state = makeWorkspace().ws.getState();
@@ -640,331 +852,153 @@ it.each([
   const ws = live.server["workspaces"].get(state.id)!;
   live.send({ type: "open_workspace", workspaceId: ws.id });
   await live.next("workspace_messages");
-  const original = scenario === "scheduled" ? "[Scheduled follow-up]\nA" : "A";
-  if (scenario === "scheduled") {
-    live.server["schedules"].create({
-      workspaceId: ws.id,
-      text: "A",
-      trigger: { kind: "once", runAt: Date.now() + 20 },
-      createdBy: "user",
-    });
-    await vi.waitFor(() => expect(h.clients[0]?.wire.some((f) => f.type === "prompt")).toBe(true));
-  } else await ws.sendMessage(original);
+  await ws.sendMessage("A");
   const first = h.clients[0];
-  const fence = deferred();
-  const isolation = vi.spyOn(first.rpc, "isolateAcp").mockImplementation(async () => {
-    await fence.promise;
-    await first.rpc.shutdown();
-  });
-  try {
-    const prompts = () =>
-      h.clients.flatMap((c) =>
-        c.wire.filter((f) => f.type === "prompt").map((f) => String(f.message)),
-      );
-    const fail = async (index: number) => {
-      const decoded = deferred(),
-        observe = route.observe(stream);
-      const decoding = scenario === "delayed decoder";
-      const evidence = () =>
-        observe({
-          kind: "rejected",
-          model,
-          status: 400,
-          streamMessage: refusal,
-        });
-      if (cut) {
-        if (scenario === "unobservable retry") observe({ kind: "rejected", model, status: 403 });
-        const { url } = registration;
-        const res = await postOp(url, stream, { model });
-        const reader = res.body!.getReader();
-        let size = 0;
-        while (size < bytes.length) size += (await reader.read()).value!.length;
-        received.resolve();
-        await expect(reader.read()).rejects.toThrow();
-        // This callback belongs to an older request on the same primary model.
-        if (scenario === "terminal then cut") observe({ kind: "interrupted", model });
-      } else if (scenario === "empty cut twice") observe({ kind: "interrupted", model });
-      else if (decoding) observe({ kind: "decoding", model, drained: decoded.promise });
-      else evidence();
-      const event = h.clients[index].event;
-      event({
-        ...acpFinal,
-        message: {
-          ...acpFinal.message,
-          content: [
-            { type: "text", text: cut ? partial : scenario === "empty cut twice" ? "" : refusal },
-          ],
-        },
-      });
-      const stop = scenario === "interrupt" && ws.interruptAll();
-      event(piFrame("agent_settled"));
-      if (decoding) {
-        expect(h.done).not.toHaveBeenCalled();
-        evidence();
-        decoded.resolve();
-        await Promise.resolve();
-      }
-      await stop;
-    };
-    h.emit(piFrame("agent_start"));
-    h.emit(capturedUserEnd(original));
-    const tool = acpFrames.find((f) => f.type === "tool_execution_start")!;
-    if (scenario === "unresolved tool") h.emit(tool);
-    if (scenario === "carry on" || scenario === "upstream cut") {
-      const from = acpFrames.findIndex(
-        (f) => f.type === "message_start" && f.message?.role === "assistant",
-      );
-      acpFrames.slice(from, acpFrames.findIndex((f) => f.type === "turn_end") + 1).forEach(h.emit);
-      h.emit(piFrame("message_start", { role: "assistant" }));
-    }
-    await ws.sendMessage("B");
-    const registration = route.registerSession.mock.results[0].value as ReturnType<
-      typeof route.registerSession
-    >;
-    const retire = vi.spyOn(registration, "dispose");
-    if (scenario === "outage")
-      ws.leadOutage = {
-        phase: "held",
-        id: "outage",
-        agentId: state.agents[0].id,
-        started: 0,
-        deadline: 0,
-        next: 0,
-        attempts: 1,
-        supersedes: [],
-        retainedReports: [],
-        reason: "network",
-      };
-    await fail(0);
-    if (["terminal then cut", "unobservable retry"].includes(scenario)) {
-      await vi.waitFor(() => expect(prompts()).toEqual([original, "B"]));
-      expect(retire).not.toHaveBeenCalled();
-      expect(isolation).not.toHaveBeenCalled();
-      expect(ws.messages.find((m) => m.content === partial)?.status).toBe("done");
-      expect(h.clients).toHaveLength(1);
-      return;
-    }
-    expect(retire).toHaveBeenCalledOnce();
-    ws.dequeueNext(state.agents[0].id);
-    h.emit(tool);
-    expect(prompts()).toEqual([original]);
-    if (scenario === "interrupt" || scenario === "outage") {
-      expect(h.done.mock.lastCall?.[0]).toMatchObject(
-        scenario === "interrupt" ? { kind: "result", interrupted: true } : { kind: "error" },
-      );
-      expect(ws.lastResult).toBe(scenario === "interrupt" ? undefined : "failed");
-      fence.resolve();
-      await vi.waitFor(() => expect(h.session.dispatchBlocked).toBe(false));
-      ws.dequeueNext(state.agents[0].id);
-      expect(prompts()).toEqual(scenario === "outage" ? [original] : [original, "B"]);
-      return;
-    }
-    const fresh = await connectClient(live.port);
-    const snapshot = async () => {
-      fresh.send({ type: "open_workspace", workspaceId: ws.id });
-      return (await fresh.next("workspace_messages")).messages as Message[];
-    };
-    const rows = await snapshot(),
-      a = rows.find((m) => m.status === "error")!,
-      b = rows.find((m) => m.content === "B")!;
-    expect(b.status).toBe("queued");
+  const exit = await h.queueBehind(ws, "A", "completed");
+  const url = h.factory.mock.calls[0][0].env!.AGY_ACP_CCPA_BASE_URL!;
+  const reader = (await postOp(url, stream, { model: "gemini-4-neon" })).body!.getReader();
+  let size = 0;
+  while (size < bytes.length) size += (await reader.read()).value!.length;
+  received.resolve();
+  await expect(reader.read()).rejects.toThrow();
+  h.answer(partial);
+  h.settle();
+  expect((await postOp(url, stream, { model: "gemini-4-neon" })).status).toBe(410);
+  const fresh = await connectClient(live.port);
+  const snapshot = async () => {
+    fresh.send({ type: "open_workspace", workspaceId: ws.id });
+    return (await fresh.next("workspace_messages")).messages as Message[];
+  };
+  const rows = await snapshot();
+  const a = rows.find((m) => m.status === "error")!,
+    b = rows.find((m) => m.content === "B")!;
+  expect(b.status).toBe("queued");
+  expect(a.content).toContain(partial);
+  expect(a.events?.filter((e) => e.kind === "tool_use")).toHaveLength(1);
+  const banner = a.events!.find((e) => e.kind === "error")!;
+  // The snapshot reply and the live frames travel on separate sockets.
+  await vi.waitFor(() => {
     expect(live.all("new_message").map((f) => f.message)).toContainEqual(
       expect.objectContaining({ id: b.id, status: b.status, queuedFor: b.queuedFor }),
     );
-    if (scenario === "empty cut twice") expect(a.content).toBe("");
-    else expect(a.content).toContain(cut ? partial : refusal);
-    expect(a.events?.filter((e) => e.kind === "tool_use")).toHaveLength(
-      scenario === "carry on" || cut ? 1 : 0,
+    const terminal = live.all("message_done").filter((f) => f.messageId === a.id);
+    expect(terminal).toHaveLength(1);
+    expect(terminal[0]).toMatchObject({ status: a.status, content: a.content });
+    expect((terminal[0].events as NonNullable<Message["events"]>).map(summarizeEvent)).toEqual(
+      a.events,
     );
-    expect(live.all("message_done").find((f) => f.messageId === a.id)).toMatchObject({
-      status: a.status,
-      content: a.content,
-    });
-    const banner = a.events!.find((e) => e.kind === "error")!;
     expect(
       live
         .all("stream_event")
         .filter((f) => f.messageId === a.id)
         .map((f) => f.event),
     ).toContainEqual(expect.objectContaining({ kind: "error", content: banner.content }));
-    expect(h.done.mock.lastCall?.[0]).not.toHaveProperty("networkFailure");
-    if (scenario === "unconfirmed") {
-      await ws.interruptAll();
-      fence.reject(Error("old group still alive"));
-      await vi.waitFor(() => expect(ws.messages.at(-1)?.content).toContain("queue is held"));
-      ws.dequeueNext(state.agents[0].id);
-      expect(prompts()).toEqual([original]);
-      expect(historyOf(base).load(ws.id).at(-1)?.content).toContain("queue is held");
-      return;
-    }
-    if (scenario === "stop") await ws.interruptAll();
-    fence.resolve();
-    await vi.waitFor(() => expect(prompts()).toHaveLength(2));
-    if (scenario === "unresolved tool") {
-      expect(banner.content).toContain("Verify its effects");
-      expect(a.events?.find((e) => e.kind === "tool_use")).not.toHaveProperty("toolResult");
-      expect(prompts()).toEqual([original, "B"]);
-      return;
-    }
-    if (scenario === "stop") {
-      expect(prompts()).toEqual(["A", "B"]);
-      return;
-    }
-    const retry = prompts()[1];
-    if (scenario === "carry on" || cut) expect(retry).toContain("Do not repeat completed actions");
-    else expect(retry).toBe(original);
-    const resuming = await snapshot();
-    expect(resuming.find((m) => m.id === b.id)?.status).toBe("queued");
-    expect(live.all("message_done").some((f) => f.messageId === b.id)).toBe(false);
-    const notice = resuming.find((m) => m.content.startsWith("↻"))!;
-    expect(live.all("new_message").map((f) => f.message)).toContainEqual(notice);
-    const second = h.clients[1];
-    second.event(piFrame("agent_start"));
-    second.event(capturedUserEnd(retry));
-    if (["second failure", "empty cut twice"].includes(scenario)) await fail(1);
-    else {
-      second.event(acpFinal);
-      second.event(piFrame("agent_settled"));
-    }
-    await vi.waitFor(() => expect(prompts()).toEqual([original, retry, "B"]));
-    // Deliver a late old-generation frame while B is actually running.
-    first.rpc.emit(
-      "event",
-      acpFrames.find((f) => f.type === "tool_execution_end")!,
-    );
-    first.rpc.emit("event", tool);
-    const last = h.clients.at(-1)!;
-    last.event(piFrame("agent_start"));
-    last.event(capturedUserEnd("B"));
-    last.event(acpFinal);
-    last.event(piFrame("agent_settled"));
-    const ended = await snapshot();
-    expect(ended.find((m) => m.id === a.id)).toEqual(a);
-    expect(
-      ended
-        .filter((m) => m.replyTo === b.id)
-        .map((m) => m.events?.filter((e) => e.kind === "tool_use" || e.kind === "tool_result")),
-    ).toEqual([[]]);
-    if (["second failure", "empty cut twice"].includes(scenario))
-      expect(
-        ended.flatMap((m) => m.events ?? []).some((e) => e.content.includes("no further retry")),
-      ).toBe(true);
-  } finally {
-    received.resolve();
-    fence.resolve();
-  }
-});
-
-it("keeps private dispatch data out of wire messages", () => {
-  const wire = toWireMessage({
-    id: "m1",
-    kind: "user",
-    agentId: null,
-    content: "hi",
-    timestamp: 1,
-    status: "queued",
-    queuedEnvelope: { inputId: "m1", text: "secret prompt" },
-    dispatchAttempt: firstWrite({ inputId: "m1" }, 1),
   });
-  expect("queuedEnvelope" in wire).toBe(false);
-  expect("dispatchAttempt" in wire).toBe(false);
+  expect(h.prompts()).toEqual(["A"]);
+  exit.resolve();
+  await vi.waitFor(() => expect(h.prompts()).toHaveLength(2));
+  const retry = h.prompts()[1];
+  expect(retry).toContain("Do not repeat completed actions");
+  const resuming = await snapshot();
+  expect(resuming.find((m) => m.id === b.id)?.status).toBe("queued");
+  const notice = resuming.find((m) => m.content.startsWith("↻"))!;
+  await vi.waitFor(() =>
+    expect(live.all("new_message").map((f) => f.message)).toContainEqual(notice),
+  );
+  // The pong fences earlier frames on the live socket before checking for absence.
+  live.send({ type: "ping" });
+  await live.next("pong");
+  expect(live.all("message_done").some((f) => f.messageId === b.id)).toBe(false);
+  h.ready(retry);
+  h.answer("done");
+  h.settle();
+  await vi.waitFor(() => expect(h.prompts()).toEqual(["A", retry, "B"]));
+  first.rpc.emit(
+    "event",
+    acpFrames.find((f) => f.type === "tool_execution_end")!,
+  );
+  first.rpc.emit("event", h.tool);
+  h.ready("B");
+  h.answer("done");
+  h.settle();
+  const ended = await snapshot();
+  expect(ended.find((m) => m.id === a.id)).toEqual(a);
+  expect(
+    ended
+      .filter((m) => m.replyTo === b.id)
+      .map((m) => m.events?.filter((e) => e.kind === "tool_use" || e.kind === "tool_result")),
+  ).toEqual([[]]);
+  expect(
+    historyOf(base)
+      .load(ws.id)
+      .find((m) => m.id === a.id),
+  ).toMatchObject({ content: a.content, status: a.status });
 });
 
-it.each([
-  [401, "rejected"],
-  [403, "rejected"],
-  [403, "quota endpoint"],
-  [400, "different request model"],
-  [401, "different reply model"],
-  [404, "cumulative usage"],
-  [502, "primary retry"],
-  [200, "sidecar fails"],
-  [504, "sidecar succeeds"],
-  [401, "tool call"],
-  [200, "stream error"],
-  [200, "stream recovered"],
-  [200, "different final text"],
-] as const)(
-  "projects ACP HTTP %i (%s) through the proxy, terminal and snapshot",
-  async (status, scenario) => {
-    let upstreamStatus: number = status;
-    let body = ["stream error", "stream recovered", "different final text"].includes(scenario)
-      ? `data: {"error":{"code":400,"status":"INVALID_ARGUMENT","message":"${refusal}"}}\n\n`
-      : "";
-    const { proxy } = await proxyFixture(
-      (req, res) => {
-        if (req.url?.endsWith(":fetchAvailableModels")) req.socket.destroy();
-        else if (upstreamStatus === 200)
-          res.writeHead(200, { "content-encoding": "gzip" }).end(gzipSync(body));
-        else res.writeHead(upstreamStatus).end(body);
-      },
-      { maxRetries: 0 },
-    );
-    const model = scenario.startsWith("sidecar") ? "gemini-4-hydrogen" : "gemini-4-neon";
-    const variant = model + "-high";
-    const onMessageDone = vi.fn<WorkspaceCallbacks["onMessageDone"]>(),
-      onRateLimit = vi.fn();
-    const { ws, url, emit } = await startAcpTurn(
-      proxy,
-      { onMessageDone, onRateLimit },
-      model,
-      variant,
-    );
-    const op = scenario === "quota endpoint" ? models : stream;
-    const request = async (model: string, code: number) => {
-      upstreamStatus = code;
-      const response = await postOp(url, op + "?alt=sse", { model });
-      expect(response.status).toBe(code);
-      expect(await response.text()).toBe(body);
-    };
-    await request(scenario === "different request model" ? "other" : variant, status);
-    if (scenario === "primary retry" || scenario === "stream recovered") {
-      body = "";
-      await request(model, 200);
-    }
-    if (scenario === "sidecar fails") await request("gemini-4-hydrogen-sonar", 404);
-    if (scenario === "sidecar succeeds") await request("gemini-2.5-flash-lite", 200);
-    if (scenario === "rejected")
-      expect(
-        (await fetch(`${url}/v1internal:fetchAvailableModels`, { method: "POST" })).status,
-      ).toBe(502);
-    // Use the ACP recording's completed assistant and toolCall envelopes. Vary
-    // only the refusal and the evidence being tested, never infer from its text.
-    const text = scenario.startsWith("stream ")
-      ? refusal
-      : status === 404
-        ? "Requested entity was not found."
-        : "User location is not supported for the API use.";
-    const tool = acpFrames.find(
-      (f) => f.type === "message_end" && f.message?.stopReason === "toolUse",
-    )!;
-    const content = scenario === "tool call" ? tool.message!.content : [{ type: "text", text }];
-    emit(piFrame("message_start", { role: "assistant" }));
-    emit({
-      ...acpFinal,
-      message: {
-        ...acpFinal.message,
-        model: scenario === "different reply model" ? "other" : model,
-        content,
-        usage: { input: 47079, output: 11606, reasoning: 4166, totalTokens: 58685 },
-      },
+it("retains a breaker while probing but not after the new stream starts", () => {
+  const { provider, observe } = privateAcpRoute();
+  const model = transportFailure.model;
+  provider.bind({}, ".");
+  provider.begin("antigravity-acp", model);
+  const breaker = {
+    ...transportFailure,
+    status: 503,
+    retryAfterMs: 1000,
+    errorClass: "circuit_breaker",
+  } as const;
+  observe(stream)(breaker);
+  const probe = observe(stream);
+  probe({ kind: "probing", model });
+  expect(provider.diagnose(`${stream} failed: HTTP 503`).proxyFailure).toMatchObject(breaker);
+  probe({ kind: "streaming", model });
+  expect(
+    provider.diagnose("Antigravity ACP session/prompt timed out: no progress for 1000ms")
+      .proxyFailure,
+  ).toBeUndefined();
+});
+
+it("classifies only the last primary response matching the recorded ACP reply", () => {
+  const { provider, observe } = privateAcpRoute();
+  const model = "gemini-4-neon",
+    variant = model + "-high",
+    sidecar = "gemini-2.5-flash-lite";
+  provider.bind({}, ".");
+  const begin = () => provider.begin("antigravity-acp", model, [variant]);
+  const status = (code: number, requestModel = variant) =>
+    observe(stream)(ccpaObservation(stream, requestModel, code, {}));
+  const recorded = acpFinal.message as unknown as AssistantMessage;
+  const reply = {
+    ...recorded,
+    model,
+    content: [{ type: "text" as const, text: refusal }],
+    usage: { ...recorded.usage, input: 47079, output: 11606, totalTokens: 58685 },
+  };
+  const toolReply = acpFrames.find(
+    (f) => f.type === "message_end" && f.message?.stopReason === "toolUse",
+  )!.message as unknown as AssistantMessage;
+  const classified = () => provider.classify(reply);
+  for (const code of [401, 403, 404, 504]) {
+    begin();
+    status(code);
+    status(200, sidecar);
+    observe(models)(ccpaObservation(models, "unknown", 403, {}));
+    expect(classified()).toEqual({
+      error: `Antigravity ACP request failed (HTTP ${code}).`,
+      refusalText: refusal,
     });
-    emit(piFrame("agent_settled"));
-    const failed = ["rejected", "cumulative usage", "sidecar succeeds", "stream error"].includes(
-      scenario,
-    );
-    const reply = ws.getInfo().messages.find((m) => m.kind === "agent")!;
-    const done = onMessageDone.mock.calls.filter(([, id]) => id === reply.id);
-    expect(reply.status).toBe(failed ? "error" : "done");
-    expect(done.map((args) => args.slice(2, 5))).toEqual([
-      [reply.status, reply.content, reply.events],
-    ]);
-    expect(onRateLimit).not.toHaveBeenCalled();
-    if (failed)
-      expect(reply.events?.find((e) => e.kind === "error")?.content).toBe(
-        scenario === "stream error"
-          ? "Antigravity ACP stream interrupted (API 400 inside HTTP 200)."
-          : `Antigravity ACP request failed (HTTP ${status}).`,
-      );
-  },
-);
+    expect(provider.classify({ ...reply, model: "other" })).toBeUndefined();
+    expect(provider.classify({ ...reply, content: toolReply.content })).toBeUndefined();
+    status(200);
+    status(404, sidecar);
+    expect(classified()).toBeUndefined();
+  }
+  begin();
+  status(400, "other");
+  expect(classified()).toBeUndefined();
+  observe(stream)({ kind: "rejected", model, status: 400, streamMessage: "different text" });
+  expect(classified()).toBeUndefined();
+  observe(stream)({ kind: "rejected", model, status: 400, streamMessage: refusal });
+  expect(classified()?.error).toContain("inside HTTP 200");
+  status(200);
+  expect(classified()).toBeUndefined();
+});

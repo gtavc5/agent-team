@@ -1,7 +1,7 @@
-import { useT } from "../i18n/chat";
+import { useT } from "../ui/i18n/chat";
 import { useEffect, useRef, useState } from "react";
-import { Icon } from "../panels/Icon";
-import type { Message } from "../state/useServer";
+import { Icon } from "../ui/Icon";
+import type { Message } from "../domain/client";
 import { canRestoreQueuedDraft } from "../../../shared/queued-draft";
 
 export function PendingDeliveryStatus({ label }: { label: string }) {

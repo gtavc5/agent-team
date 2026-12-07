@@ -1,8 +1,8 @@
 // The capture scripts load this tape schema under plain Node.
-import type { Message } from "../../src/workspace/workspace";
+import type { Message } from "../../src/workspace/types";
 import type { PromptEnvelope, StreamEvent, UsageStats } from "../../src/session/types";
 import type { RpcMessage } from "../../src/session/codex-rpc";
-import type { PanelToolset } from "../../src/project/tools";
+import type { PanelToolset } from "../../src/session/panel-tools";
 import { z } from "zod";
 
 export type Backend = "codex" | "pi";
@@ -102,6 +102,8 @@ export function panelTools(tools: CodexTool[], instructions?: string): PanelTool
         shape[k] = required.has(k) ? type : type.optional();
       }
       return {
+        tier: "core",
+        access: "write",
         name: t.name,
         description: t.description,
         shape,
@@ -161,7 +163,6 @@ export interface Header {
 export type Entry = { t: number } & (
   | { step: Step & { i: number } }
   | { frame: unknown }
-  | { artifacts: Record<string, unknown[]> }
   | {
       panel:
         | { kind: "status"; result: unknown }

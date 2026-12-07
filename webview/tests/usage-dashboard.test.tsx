@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { App } from "../src/App";
-import * as telemetry from "../src/telemetry";
+import * as telemetry from "../src/ui/telemetry";
 import { UsageDashboard } from "../src/usage/UsageDashboard";
 import { FakeSocket } from "./fakeSocket";
 import {

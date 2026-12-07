@@ -1,24 +1,22 @@
 import * as fs from "node:fs";
-import * as path from "node:path";
 import { expect, vi } from "vitest";
 import type { CcpaOperation } from "../../../src/acp-proxy/limit-evidence";
 import type { CcpaProxy } from "../../../src/acp-proxy/proxy";
 import { PiProviderAdapter } from "../../../src/session/acp/adapter";
 import { PanelBridge } from "../../../src/session/panel-bridge";
+import type { PanelToolsetFrame } from "../../../src/session/panel-dispatch";
 import { PiRpcClient, type PiRpcSpawnOptions } from "../../../src/session/pi-rpc";
 import { PiSession, type PiSessionOptions } from "../../../src/session/pi";
 import type { SessionConfig, SessionState, StreamEvent } from "../../../src/session/types";
 import {
+  createPiWireTransport,
+  piRpcResponse,
   fakePiChild,
-  piIdleState,
+  openPiSession,
   piPanelConnection,
   piReadyReport,
-  piSessionId,
-  writeSession,
 } from "./pi-wire-harness";
 import {
-  piSessionWire,
-  piSpawnArg,
   piTestConfig,
   type piSessionTestFiles,
   type PiTestRequest as Frame,
@@ -67,6 +65,7 @@ export function piHarness(
   const panel = new PanelBridge();
   cleanup.push(() => panel.close());
   const register = vi.spyOn(panel, "registerSession");
+  const toolsets: PanelToolsetFrame[] = [];
   const clients: {
     rpc: PiRpcClient;
     wire: Frame[];
@@ -80,14 +79,19 @@ export function piHarness(
   const factory = vi.fn((opts: PiRpcSpawnOptions) => {
     expect(register).toHaveBeenCalledTimes(clients.length + 1);
     expect(opts.env?.YAAT_PANEL_TOKEN).toMatch(/^[a-f\d]{64}$/);
-    const restored = piSpawnArg(opts, "--session", "");
-    const sessionFile = restored || path.join(dir, "session.jsonl");
-    const sessionId = restored ? piSessionId(restored) : piSpawnArg(opts, "--session-id", "");
-    if (!restored) writeSession(sessionFile, sessionId, cfg.cwd);
-
+    const model = override.startupModel ?? { provider: "mock", id: "test" };
+    const { sessionFile, sessionId, startup } = openPiSession(
+      opts,
+      dir,
+      model,
+      override.models ?? [{ provider: "mock", id: "test", contextWindow: 100 }],
+      ["quota", "antigravity-acp", "gemini-acp"].map((name) => ({ name, source: "extension" })),
+      ["low", "high"],
+    );
     const peer = piPanelConnection(opts);
     peer.read((frame) => {
       if (frame.kind === "toolset") {
+        toolsets.push(frame);
         const report = piReadyReport(sessionId);
         report.requiredExtensionsRegistered = override.requiredExtensionsRegistered ?? true;
         peer.send({ kind: "ready", report });
@@ -99,34 +103,34 @@ export function piHarness(
       stdin,
       stdout,
       emit: event,
-      respond,
-    } = piSessionWire(
-      {
-        state: piIdleState(sessionId, sessionFile, override.startupModel),
-        models: override.models ?? [{ provider: "mock", id: "test", contextWindow: 100 }],
-        commands: [
-          { name: "quota", source: "extension" },
-          { name: "antigravity-acp", source: "extension" },
-          { name: "gemini-acp", source: "extension" },
-        ],
-        stats: {
-          tokens: { input: 99, output: 7 },
-          cost: 3,
-          contextUsage: { tokens: null, contextWindow: 100 },
-        },
-      },
-      (frame, reply) => {
+    } = createPiWireTransport({
+      write(chunk: Buffer, _, callback) {
+        const frame = JSON.parse(chunk.toString()) as Frame;
         wire.push(frame);
-        if (frame.type === "compact" || frame.type === "steer") return true;
-        if (frame.type !== "prompt") return false;
-        if (override.holdPromptReply) return true;
-        if (override.delayedQuota && frame.message === "/quota")
-          setTimeout(() => reply({ disposition }), 31_000);
-        else reply({ disposition }, disposition !== "rejected");
-        return true;
+        const boot = startup.get(frame.type);
+        if (boot) event({ ...boot, id: frame.id });
+        else if (frame.type === "prompt") {
+          if (!override.holdPromptReply && override.delayedQuota && frame.message === "/quota")
+            setTimeout(() => respond(frame, { disposition }), 31000);
+          else if (!override.holdPromptReply)
+            respond(frame, { disposition }, disposition !== "rejected");
+        } else if (frame.type !== "compact" && frame.type !== "steer")
+          respond(
+            frame,
+            frame.type === "get_session_stats"
+              ? {
+                  tokens: { input: 99, output: 7 },
+                  cost: 3,
+                  contextUsage: { tokens: null, contextWindow: 100 },
+                }
+              : undefined,
+          );
+        callback();
       },
-      "preflight denied",
-    );
+    });
+    function respond(frame: Frame, data?: unknown, success = true) {
+      event(piRpcResponse(frame, data, success ? undefined : "preflight denied"));
+    }
     const retired = override.retire && fakePiChild(stdout);
     const end = vi.fn(() => {
       if (!retired) return void stdout.end();
@@ -170,5 +174,5 @@ export function piHarness(
   const done = vi.fn<(event: StreamEvent) => void>();
   session.on("done", done);
   const emit = (frame: object) => clients[0].event(frame);
-  return { dir, state, session, register, factory, clients, emit, done };
+  return { dir, state, session, register, factory, clients, emit, done, toolsets };
 }

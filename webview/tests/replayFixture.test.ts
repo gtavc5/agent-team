@@ -1,7 +1,8 @@
+// @vitest-environment node
 import { it, expect, vi } from "vitest";
 import { buildFrames, cancelDemoSubagent, DEMO_WS_ID } from "../src/dev/replayFixture";
 import { startReplay } from "../src/dev/replay";
-import type { StreamEvent } from "../src/state/useServer";
+import type { StreamEvent } from "../src/domain/client";
 
 it("keeps Demo stream events attached to announced messages and preceding tool or child starts", () => {
   const frames = buildFrames();
@@ -74,6 +75,7 @@ it("replays server logs with skipped unhandled frames and completes every announ
   ]
     .map((line) => JSON.stringify(line))
     .join("\n");
+  vi.stubGlobal("window", { location: { search: "" } });
   vi.stubGlobal("fetch", () => Promise.resolve(new Response(log)));
   const frames: Record<string, unknown>[] = [];
   try {

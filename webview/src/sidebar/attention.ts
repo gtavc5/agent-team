@@ -1,7 +1,7 @@
-import { isZh } from "../i18n";
-import { tWorkspace } from "../i18n/workspace";
-import type { Project, Workspace } from "../state/useServer";
-import { workspaceStatus } from "./groups";
+import { isZh } from "../ui/i18n";
+import { tWorkspace } from "../ui/i18n/workspace";
+import type { Project, Workspace } from "../domain/client";
+import { workspaceStatus } from "./workspaceStatus";
 
 export type Attention = "yourTurn" | "missed" | "failed" | "unread";
 
@@ -15,10 +15,10 @@ export interface AttentionSummary {
 
 // A live dialog can require an answer even while the turn is still running.
 export function sessionAttention(ws: Workspace): Attention | undefined {
-  if (ws.awaitsUser) return "yourTurn";
   if (ws.schedules?.some(({ status }) => status === "missed")) return "missed";
   const status = workspaceStatus(ws);
   if (ws.lastResult === "failed" && status !== "working" && status !== "waiting") return "failed";
+  if (ws.awaitsUser) return "yourTurn";
   if ((ws.unread ?? 0) > 0) return "unread";
 }
 
@@ -48,9 +48,9 @@ export function summarizeAttention(
 
 export function attentionBreakdown(summary: AttentionSummary): string {
   return [
-    summary.yourTurn && tWorkspace("needYouCount", { count: summary.yourTurn }),
     summary.missed && missedLabel(summary.missed),
     summary.failed && tWorkspace("failedCount", { count: summary.failed }),
+    summary.yourTurn && tWorkspace("needYouCount", { count: summary.yourTurn }),
     summary.unread && tWorkspace("unreadCount", { count: summary.unread }),
   ]
     .filter(Boolean)
@@ -61,20 +61,11 @@ function missedLabel(count: number): string {
   return tWorkspace("missedCount", { count });
 }
 
-export function collapsedAttention(workspaces: readonly Workspace[]) {
-  const counts = summarizeAttention(workspaces, null);
+export function collapsedAttention(workspaces: readonly Workspace[], activeWsId: string | null) {
+  const counts = summarizeAttention(workspaces, activeWsId);
   if (!counts.count) return;
   const summary = attentionBreakdown(counts);
   const { yourTurn, missed, failed, unread } = counts;
-  if (yourTurn)
-    return {
-      category: "yourTurn",
-      label:
-        yourTurn === 1
-          ? tWorkspace("yourTurnStatus")
-          : tWorkspace("needYouCount", { count: yourTurn }),
-      summary,
-    };
   if (missed)
     return {
       category: "missed",
@@ -86,6 +77,15 @@ export function collapsedAttention(workspaces: readonly Workspace[]) {
       category: "failed",
       label:
         failed === 1 ? tWorkspace("failedSession") : tWorkspace("failedCount", { count: failed }),
+      summary,
+    };
+  if (yourTurn)
+    return {
+      category: "yourTurn",
+      label:
+        yourTurn === 1
+          ? tWorkspace("yourTurnStatus")
+          : tWorkspace("needYouCount", { count: yourTurn }),
       summary,
     };
   return { category: "unread", label: tWorkspace("unreadCount", { count: unread }), summary };
@@ -100,6 +100,7 @@ export function describeAttention(summary: AttentionSummary, singularNoun = "ses
       summary.yourTurn && tWorkspace("needYouCount", { count: summary.yourTurn }),
       summary.missed && missedLabel(summary.missed),
       summary.failed && tWorkspace("failedCount", { count: summary.failed }),
+      summary.unread && tWorkspace("unreadCount", { count: summary.unread }),
     ].filter(Boolean);
     return reasons.length ? `${needs}，其中${reasons.join("，")}` : needs;
   }
@@ -108,10 +109,11 @@ export function describeAttention(summary: AttentionSummary, singularNoun = "ses
   const needs = `${sessions} ${summary.count === 1 ? "needs" : "need"} attention`;
   return [
     needs,
-    summary.yourTurn && `${summary.yourTurn} your turn`,
     summary.missed && missedLabel(summary.missed),
-    summary.failed && `${summary.failed} failed`,
+    summary.failed && tWorkspace("failedCount", { count: summary.failed }),
+    summary.yourTurn && `${summary.yourTurn} your turn`,
+    summary.unread && tWorkspace("unreadCount", { count: summary.unread }),
   ]
     .filter(Boolean)
-    .join(tWorkspace("gitListSep"));
+    .join(", ");
 }

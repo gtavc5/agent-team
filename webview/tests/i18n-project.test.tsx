@@ -1,10 +1,10 @@
 import { objective as makeObjective } from "./helpers/fixtures";
 import { cleanup, act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { resetLocaleForTests, setLocaleOverride, setServerLanguage } from "../src/i18n";
-import { projectMessages, tProject } from "../src/i18n/project";
+import { resetLocaleForTests, setLocaleOverride, setServerLanguage } from "../src/ui/i18n";
+import { projectMessages, tProject } from "../src/ui/i18n/project";
 import { BoardPage, type SessionInfo } from "../src/project/BoardPage";
-import type { IssueModules, Project } from "../src/state/useServer";
+import type { IssueModules, Project } from "../src/domain/client";
 
 const NOW = Date.now();
 

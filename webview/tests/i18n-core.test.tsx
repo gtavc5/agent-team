@@ -7,7 +7,7 @@ import {
   resolveLocale,
   setLocaleOverride,
   setServerLanguage,
-} from "../src/i18n";
+} from "../src/ui/i18n";
 
 afterEach(() => {
   cleanup();

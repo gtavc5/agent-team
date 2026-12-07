@@ -1,5 +1,5 @@
-import { useWorkspaceT } from "../i18n/workspace";
-import type { ProjectLink } from "../state/useServer";
+import { useWorkspaceT } from "../ui/i18n/workspace";
+import type { ProjectLink } from "../domain/client";
 
 // A project session's role beside its name: the lead, or a worker kept to
 // its own task. `name` already saying "lead" makes the tag redundant.
@@ -12,7 +12,7 @@ export function RoleTag({ link, name }: { link?: ProjectLink; name?: string }) {
   }
   if (!link?.isolated) return null;
   return (
-    <span className="task-role-tag" title={tr("roleIsolatedTitle")}>
+    <span className="task-role-tag task-role-isolated" title={tr("roleIsolatedTitle")}>
       {tr("roleIsolated")}
     </span>
   );

@@ -10,7 +10,7 @@ import { TranscriptChoiceScope } from "../../src/chat/transcriptChoices";
 import { AgentsPanel } from "../../src/panels/AgentsPanel";
 import { DiffView } from "../../src/panels/ChangesView";
 import { CodeView } from "../../src/panels/FilesPanel";
-import type { UiDialogRequest } from "../../src/state/useServer";
+import type { UiDialogRequest } from "../../src/domain/client";
 import { AddAgentDialog, CreateWorkspaceDialog } from "../../src/workspace/dialogs";
 import { UiDialogModal } from "../../src/workspace/UiDialogModal";
 import { initFrame } from "../fakeSocket";
@@ -21,6 +21,7 @@ import {
   button,
   cleanupSocketApp,
   contentsRange,
+  emulateMotion,
   emulateTouch,
   expectTouchCorners,
   get,
@@ -52,6 +53,7 @@ afterEach(async () => {
   if (originalTheme !== null) document.documentElement.setAttribute("data-theme", originalTheme);
   if (touch) await emulateTouch(false);
   touch = false;
+  await emulateMotion();
 });
 
 function expectHorizontalFit(inner: DOMRect, outer: DOMRect) {
@@ -116,7 +118,12 @@ it.each(viewports)(
     const files = page.getByRole("complementary", { name: "Files", exact: true });
     await expect.element(files).toHaveFocus();
     // The button name includes the file size as well as its name.
-    await files.getByRole("button", { name: imageName, exact: false }).click();
+    const entry = files.getByRole("button", { name: imageName, exact: false });
+    await expect.element(entry).toBeVisible();
+    const directoryBar = get(".fp-bar", files.element());
+    expect(getComputedStyle(directoryBar).flexWrap).toBe(width === 390 ? "wrap" : "nowrap");
+    expect(getComputedStyle(get(".fp-path", directoryBar)).minWidth).toBe("0px");
+    await entry.click();
     await checkImage(files.element(), ".fp-bar", 0);
     const pathCopy = files.getByRole("button", { name: "Copy path" });
     (pathCopy.element() as HTMLElement).focus();
@@ -140,8 +147,24 @@ it.each(viewports)(
     // it so this checks restoration, regardless of the browser's pointer focus.
     (boardRail.element() as HTMLElement).focus();
     await focused(boardRail);
-    await boardRail.click();
+    // Windows Server CI defaults to prefers-reduced-motion: reduce; force normal
+    // motion and observe transitionrun so a slow frame cannot outrun a 130 ms fade.
+    await emulateMotion("no-preference");
+    const transitions: string[] = [];
+    const onTransition = (event: TransitionEvent) => {
+      if ((event.target as Element | null)?.matches?.(".board-page")) {
+        transitions.push(event.propertyName);
+      }
+    };
+    document.addEventListener("transitionrun", onTransition);
     const board = page.getByRole("dialog", { name: "Workbench objectives" });
+    try {
+      await boardRail.click();
+      await expect.element(board).toBeVisible();
+      await expect.poll(() => transitions.length).toBeGreaterThan(0);
+    } finally {
+      document.removeEventListener("transitionrun", onTransition);
+    }
     await expect.element(board.getByPlaceholder("Search objectives…")).toBeVisible();
     const search = box(board.getByPlaceholder("Search objectives…").element());
     const views = box(board.getByRole("group", { name: "View" }).element());
@@ -160,7 +183,10 @@ it.each(viewports)(
     const dependency = board.getByRole("button", { name: "Completed work" });
     (dependency.element() as HTMLElement).focus();
     await userEvent.keyboard("{Enter}");
-    await focused(board.getByRole("complementary", { name: "Completed work" }));
+    const detail = board.getByRole("complementary", { name: "Completed work" });
+    await focused(detail);
+    if (width === 390)
+      expect(bounds(detail.element())).toEqual(bounds(get(".bp-body", board.element())));
     await userEvent.tab();
     await focused(button(width === 390 ? "Back" : "Ask the lead", board));
     await escape();
@@ -214,6 +240,13 @@ it.each(viewports)(
       rawReplies[rawIndex]();
       await expect.element(copy).toBeEnabled();
       const img = within.getByRole("img").element() as HTMLImageElement;
+      const download = within
+        .getByRole("link", { name: "Download", exact: true })
+        .element() as HTMLAnchorElement;
+      expect(download.download).toBe(imageName);
+      expect(new URL(download.href).searchParams.get("download")).toBe("1");
+      expect(img.closest("a")?.href).toBe(download.href);
+      expect(img.closest("a")?.download).toBe(imageName);
       await img.decode();
       expect(img.src).toMatch(/^data:image\/svg\+xml;/);
       expect(img.naturalWidth).toBe(960);
@@ -223,10 +256,15 @@ it.each(viewports)(
       expectHorizontalFit(box(img), box(document.documentElement));
       expect(host.querySelector(".file-image svg, .file-image script")).toBeNull();
       const bar = get(barSelector, host);
-      for (const control of bar.querySelectorAll(".fp-btn, .bn-path, .fp-path")) {
-        expectHorizontalFit(box(control), box(bar));
-        if (control.matches(".fp-path, .bn-path"))
-          expect(box(control).width).toBeGreaterThanOrEqual(64);
+      try {
+        if (width === 1280 && barSelector === ".fp-bar") bar.style.width = "300px";
+        for (const control of bar.querySelectorAll(".fp-btn, .bn-path, .fp-path")) {
+          expectHorizontalFit(box(control), box(bar));
+          if (control.matches(".fp-path, .bn-path"))
+            expect(box(control).width).toBeGreaterThanOrEqual(64);
+        }
+      } finally {
+        bar.style.width = "";
       }
     }
   },

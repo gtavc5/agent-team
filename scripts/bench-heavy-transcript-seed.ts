@@ -1,12 +1,15 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { ProjectStore } from "../service/src/project/store";
 import type { StreamEvent } from "../service/src/session/types";
 import { saveIndex } from "../service/src/workspace/state";
 import { summarizeMessages } from "../service/src/workspace/summary";
-import type { AgentState, Message, WorkspaceState } from "../service/src/workspace/workspace";
+import type { AgentState, Message, WorkspaceState } from "../service/src/workspace/types";
 import { assertCurrentLayout, yaatLayout, ensurePrivateDir } from "../service/src/storage/layout";
-import { seedCommit, seedGit, seedWorkspaces } from "./seed-corpus";
+import { jsonLine } from "./capture-io";
+import { assertRedactedCorpus, redactCorpus, type AnonCorpus } from "./export-anon-corpus";
+import { EMPTY_USAGE, seedCommit, seedGit, seedWorkspaces } from "./seed-corpus";
 
 // [Messages per archive, number of archives] from aggregate quantiles.
 const archiveSizes = [
@@ -191,7 +194,84 @@ function messagesFor(ws: Fixture, ordinal: number): Message[] {
   });
 }
 
-export function seedHeavyTranscript(base: string) {
+type JsonRow = Record<string, unknown>;
+const isPlainObject = (value: unknown): value is JsonRow =>
+  Boolean(value) && typeof value === "object" && !Array.isArray(value);
+
+const KNOWN_EVENT_KINDS = new Set<StreamEvent["kind"]>([
+  "text",
+  "text_delta",
+  "thinking",
+  "thinking_delta",
+  "tool_use",
+  "tool_result",
+  "notice",
+  "subagent_start",
+  "subagent_progress",
+  "subagent_done",
+]);
+
+const isEventKind = (value: unknown): value is StreamEvent["kind"] =>
+  typeof value === "string" && KNOWN_EVENT_KINDS.has(value as StreamEvent["kind"]);
+
+function projectRedactedEvent(raw: JsonRow): StreamEvent {
+  const kind: StreamEvent["kind"] = isEventKind(raw.kind) ? raw.kind : "notice";
+  const event: StreamEvent = {
+    kind,
+    content: typeof raw.content === "string" ? raw.content : "",
+  };
+  if (typeof raw.toolName === "string") event.toolName = raw.toolName;
+  if (typeof raw.toolUseId === "string") event.toolUseId = raw.toolUseId;
+  if (typeof raw.toolResult === "string") event.toolResult = raw.toolResult;
+  if (typeof raw.durationMs === "number" && Number.isFinite(raw.durationMs))
+    event.durationMs = raw.durationMs;
+  if (typeof raw.contentOffset === "number" && Number.isFinite(raw.contentOffset))
+    event.contentOffset = raw.contentOffset;
+  if (raw.level === "info" || raw.level === "warning" || raw.level === "wakeup")
+    event.level = raw.level;
+  if (isPlainObject(raw.subagent)) {
+    const sub = raw.subagent;
+    const status = sub.status === "failed" || sub.status === "stopped" ? sub.status : "completed";
+    event.subagent = {
+      taskId: typeof sub.taskId === "string" && sub.taskId ? sub.taskId : "bench-task",
+      description: typeof sub.description === "string" ? sub.description : "",
+      status,
+      ...(typeof sub.summary === "string" && { summary: sub.summary }),
+      ...(Array.isArray(sub.events) && {
+        events: sub.events.filter(isPlainObject).map(projectRedactedEvent),
+      }),
+    };
+  }
+  return event;
+}
+
+function projectRedactedMessages(ws: Fixture, rawMessages: JsonRow[]): Message[] {
+  let lastTs = epoch;
+  return rawMessages.map((raw, seq) => {
+    const kind: Message["kind"] =
+      raw.kind === "user" || raw.kind === "agent" || raw.kind === "system" ? raw.kind : "agent";
+    const timestamp =
+      typeof raw.timestamp === "number" && Number.isFinite(raw.timestamp) && raw.timestamp > 0
+        ? raw.timestamp
+        : lastTs + 1000;
+    lastTs = timestamp;
+    const status: Message["status"] = raw.status === "error" ? "error" : "done";
+    const events = Array.isArray(raw.events)
+      ? raw.events.filter(isPlainObject).map(projectRedactedEvent)
+      : undefined;
+    return {
+      id: messageId(ws, seq),
+      kind,
+      agentId: kind === "agent" ? `${ws.id}-agent` : null,
+      content: typeof raw.content === "string" ? raw.content : "",
+      timestamp,
+      status,
+      ...(events && events.length > 0 && { events }),
+    };
+  });
+}
+
+function initOfflineInstance(base: string, leadFixtures: readonly Fixture[]): string[] {
   assertCurrentLayout(base);
   ensurePrivateDir(base);
   writeFileSync(
@@ -209,16 +289,15 @@ enabled = false
     { mode: 0o600, flag: "wx" },
   );
   const projects = new ProjectStore(base);
-  const repos = fixtures.slice(0, 3).map((ws, i) => {
+  return leadFixtures.map((ws, i) => {
     const root = join(base, `synthetic-repo-${i + 1}`);
     mkdirSync(root);
     seedGit("-C", root, "init", "--quiet", "-b", "main");
     writeFileSync(join(root, "sample.txt"), "Synthetic source\n");
     seedCommit(root, "Benchmark", "benchmark@example.invalid", "sample.txt", "Seed synthetic file");
     writeFileSync(join(root, "sample.txt"), "Synthetic source\nSynthetic change\n");
-    const id = `bench-project-${i}`;
     projects.save({
-      id,
+      id: `bench-project-${i}`,
       schemaVersion: 2,
       status: "active",
       root,
@@ -229,17 +308,26 @@ enabled = false
     });
     return root;
   });
+}
+
+function seedFixtureSet(
+  base: string,
+  list: readonly Fixture[],
+  leadCount: number,
+  buildMessages: (ws: Fixture, ordinal: number) => Message[],
+) {
+  const repos = initOfflineInstance(base, list.slice(0, leadCount));
   const stats = {
-    workspaces: fixtures.length,
-    active: 8,
+    workspaces: list.length,
+    active: list.filter((ws) => !ws.archived).length,
     messages: 0,
     storedBytes: 0,
     summaryBytes: 0,
   };
   function* states(): Iterable<WorkspaceState> {
-    for (const [i, ws] of fixtures.entries()) {
+    for (const [i, ws] of list.entries()) {
       const cwd = repos[ws.project];
-      const messages = messagesFor(ws, i);
+      const messages = buildMessages(ws, i);
       const model = "gpt-6-luna";
       const agent: AgentState = {
         id: `${ws.id}-agent`,
@@ -251,17 +339,10 @@ enabled = false
         session: {
           sessionId: null,
           config: { cwd, backend: "codex", model },
-          usage: {
-            input_tokens: 0,
-            output_tokens: 0,
-            cache_read_tokens: 0,
-            cache_creation_tokens: 0,
-            turns: 0,
-            duration_ms: 0,
-          },
+          usage: { ...EMPTY_USAGE },
         },
       };
-      const lastActivityAt = messages.at(-1)!.timestamp;
+      const lastActivityAt = messages.at(-1)?.timestamp ?? epoch;
       stats.messages += messages.length;
       stats.storedBytes += Buffer.byteLength(JSON.stringify(messages));
       stats.summaryBytes += Buffer.byteLength(JSON.stringify(summarizeMessages(messages)));
@@ -273,17 +354,101 @@ enabled = false
         cwd,
         agents: [agent],
         messages,
-        createdAt: messages[0].timestamp,
+        createdAt: messages[0]?.timestamp ?? epoch,
         lastActivityAt,
         archivedAt: ws.archived ? lastActivityAt + 1000 : null,
-        projectLink: { projectId: `bench-project-${ws.project}`, role: i < 3 ? "lead" : "worker" },
+        projectLink: {
+          projectId: `bench-project-${ws.project}`,
+          role: i < leadCount ? "lead" : "worker",
+        },
       };
     }
   }
   seedWorkspaces(base, states());
   saveIndex(
     base,
-    fixtures.map(({ id }) => id),
+    list.map(({ id }) => id),
   );
   return stats;
+}
+
+export function extractAnonymizedWorkspace(
+  sourceBase: string,
+  workspaceId: string,
+  outFile: string,
+) {
+  if (!/^[a-zA-Z0-9_-]+$/.test(workspaceId)) throw new Error("Invalid workspace identifier");
+  assertCurrentLayout(sourceBase);
+  const layout = yaatLayout(sourceBase);
+  const metadataRaw: unknown = JSON.parse(
+    readFileSync(layout.workspaceMetadataFile(workspaceId), "utf8"),
+  );
+  if (
+    !isPlainObject(metadataRaw) ||
+    metadataRaw.id !== workspaceId ||
+    !Array.isArray(metadataRaw.agents)
+  ) {
+    throw new Error("Invalid workspace cache metadata");
+  }
+  const messages: AnonCorpus["workspaces"][number]["messages"] = [];
+  {
+    using db = new DatabaseSync(layout.historyFile, { readOnly: true });
+    const rows = db
+      .prepare("SELECT body FROM messages WHERE session = ? ORDER BY seq ASC")
+      .all(workspaceId);
+    for (const row of rows) {
+      if (typeof row?.body !== "string") continue;
+      const parsed: unknown = JSON.parse(row.body);
+      if (isPlainObject(parsed))
+        messages.push(parsed as AnonCorpus["workspaces"][number]["messages"][number]);
+    }
+  }
+  if (!messages.length) throw new Error("Selected workspace has no stored messages");
+  const redacted = redactCorpus({
+    workspaces: [
+      { metadata: metadataRaw as AnonCorpus["workspaces"][number]["metadata"], messages },
+    ],
+    telemetry: [],
+  });
+  const serialized = jsonLine(redacted);
+  writeFileSync(outFile, serialized, { flag: "wx", mode: 0o600 });
+  assertRedactedCorpus(JSON.parse(serialized));
+  return {
+    workspace: redacted.workspaces[0],
+    redactedBytes: Buffer.byteLength(serialized) - 1,
+    outFile,
+  };
+}
+
+export function seedAnonymizedWorkspace(base: string, anon: AnonCorpus["workspaces"][number]) {
+  const primary: Fixture = {
+    id: "bench-ws-0",
+    name: "Anonymized Workspace",
+    project: 0,
+    archived: false,
+    count: anon.messages.length,
+  };
+  const light: Fixture = {
+    id: "bench-ws-1",
+    name: "Synthetic Light Switch",
+    project: 0,
+    archived: false,
+    count: 6,
+  };
+  const primaryMessages = projectRedactedMessages(primary, anon.messages);
+  const lightBase = Math.min(epoch, primaryMessages[0]?.timestamp ?? epoch) - 60_000;
+  const stats = seedFixtureSet(base, [primary, light], 1, (ws, ordinal) =>
+    ordinal === 0
+      ? primaryMessages
+      : messagesFor(ws, 2).map((msg, seq) => ({ ...msg, timestamp: lightBase + seq * 1000 })),
+  );
+  return {
+    primary,
+    light,
+    stats: { ...stats, primaryMessages: primary.count },
+  };
+}
+
+export function seedHeavyTranscript(base: string) {
+  return seedFixtureSet(base, fixtures, 3, messagesFor);
 }

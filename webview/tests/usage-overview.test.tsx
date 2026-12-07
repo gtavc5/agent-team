@@ -1,4 +1,4 @@
-import { setLocaleOverride, resetLocaleForTests } from "../src/i18n";
+import { setLocaleOverride, resetLocaleForTests } from "../src/ui/i18n";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { UsageOverview } from "../src/usage/UsageOverview";
@@ -39,6 +39,42 @@ it("plots UTC day buckets against the requested half-open window, including inte
   });
   expect(slots).toHaveLength(2);
   expect(Number(slots[1].getAttribute("x"))).toBeCloseTo(60);
+});
+
+it.each([
+  [80, 80, 90, 100],
+  [60, 60, 80, 100],
+  [50, 0, 50, 50],
+  [undefined, 80, 90, undefined],
+])("plots the cache share %s on the %s%% floor", (cacheRead, floor, middle, y) => {
+  const [row] = overview.trend;
+  const trend = [
+    { ...row, day: "2026-06-01", prompt: 100, cacheRead: 0 },
+    ...(cacheRead === undefined
+      ? []
+      : [
+          { ...row, day: "2026-06-02", prompt: 100, cacheRead },
+          { ...row, day: "2026-06-03", prompt: 100, cacheRead: 100 },
+        ]),
+    { ...row, day: "2026-06-04", prompt: 100, cacheRead: 0 },
+  ];
+  const { container } = render(
+    <UsageOverview {...props} since={Date.UTC(2026, 5, 2)} data={{ ...overview, trend }} />,
+  );
+  const chart = screen.getByRole("img", { name: "Token types by UTC day" });
+  expect(chart.querySelector("desc")?.textContent).toContain(
+    `Cache read share uses the right axis, ${floor}% to 100%.`,
+  );
+  expect(
+    [...container.querySelectorAll(".usage-share-axis span")].map((tick) => tick.textContent),
+  ).toEqual(["100%", `${middle}%`, `${floor}%`]);
+  const path = chart.querySelector(".usage-share-foreground path");
+  if (y === undefined) {
+    expect(path).toBeNull();
+    expect(screen.getByText("No dated tokens returned")).toBeTruthy();
+  } else {
+    expect(path?.getAttribute("d")).toBe(`M 25 ${y} L 75 0`);
+  }
 });
 
 it("uses server-supplied model families and never turns an unknown rank into a filter", () => {

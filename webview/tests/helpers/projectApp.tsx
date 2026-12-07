@@ -1,5 +1,5 @@
 import { vi } from "vitest";
-import type { Project, Workspace } from "../../src/state/useServer";
+import type { Project, Workspace } from "../../src/domain/client";
 import { FakeSocket, initFrame, messagePage } from "../fakeSocket";
 import { project, workspace } from "./fixtures";
 import { advanceTime, mountStateApp, receive } from "./stateTestKit";

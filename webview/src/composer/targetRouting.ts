@@ -1,4 +1,4 @@
-import type { AgentInfo } from "../state/useServer";
+import type { AgentInfo } from "../domain/client";
 import {
   defaultRoomAgent,
   firstMention,
@@ -93,6 +93,7 @@ export function clearConflictingMention(
     (a) => (a.name === name || a.id === name) && a.id !== targetAgent.id,
   );
   if (!conflicting) return text;
-  // Strip the leading mention token and the spaces that followed it.
-  return text.slice(match[0].length).replace(/^\s+/, "");
+  // A repeated name or ID is still one deduplicated recipient. Leaving any
+  // recognized mention behind would override the user's explicit selection.
+  return clean;
 }

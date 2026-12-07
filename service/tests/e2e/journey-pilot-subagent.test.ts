@@ -5,8 +5,9 @@ import { type AnonCorpus } from "../../../scripts/export-anon-corpus";
 import { TRACE_MAX_BYTES, TRACE_MAX_EVENTS } from "../../../shared/subagent-trace";
 import { ProjectStore } from "../../src/project/store";
 import { PiRpcClient } from "../../src/session/pi-rpc";
-import type { Message, WorkspaceState } from "../../src/workspace/workspace";
+import type { Message, WorkspaceState } from "../../src/workspace/types";
 import { loadFixture, readRecording, recordingPath, replay } from "../snap/harness";
+import { asyncChildTape } from "../snap/async-child-tape";
 import { expectEquivalent, stableGeometry, transcriptState } from "./pilot-assertions";
 import { pilotBrowser, refreshSession, sandboxAgent, selectSession } from "./pilot-browser";
 
@@ -163,6 +164,43 @@ it("keeps the reading anchor, width and child transcript stable across toggles, 
       await closeTrace.click();
       expect(wasStored()).toEqual(stored);
 
+      const children = stored!.filter((e) => e.kind === "subagent_start").map((e) => e.subagent!);
+      const widths = () =>
+        page
+          .locator(`.main-panel, .messages, #msg-${reply.id}, #msg-${reply.id} .subagent-item`)
+          .evaluateAll((nodes) => nodes.map((n) => n.getBoundingClientRect().width));
+      const folded = await widths();
+      expect(folded).toHaveLength(5);
+      expect(folded.every((width) => width > 0)).toBe(true);
+      for (const [i, child] of children.entries()) {
+        const current = cards.nth(i);
+        const toggle = current.locator(".trace-header-toggle").first();
+        await toggle.press("Enter");
+        await current
+          .locator(".subagent-summary")
+          .getByText(child.summary!, { exact: true })
+          .waitFor();
+        expect(await current.locator(".subagent-events .chip-tool").allTextContents()).toHaveLength(
+          child.events!.length,
+        );
+        expect(
+          await cards
+            .nth(1 - i)
+            .locator(".subagent-details")
+            .count(),
+        ).toBe(0);
+        expect(await widths()).toEqual(folded);
+        await page.keyboard.press("Tab");
+        expect(
+          await current.locator(".trace-collapse").evaluate((el) => el === document.activeElement),
+        ).toBe(true);
+        await page.keyboard.press("Enter");
+        await current.locator(".subagent-details").waitFor({ state: "detached" });
+        expect(await toggle.evaluate((el) => el === document.activeElement)).toBe(true);
+        expect(await toggle.getAttribute("aria-expanded")).toBe("false");
+        expect(await widths()).toEqual(folded);
+      }
+
       await page.locator(".ws-archive-toggle").click();
       const archives = page.locator(".task-item-archived");
       expect(await archives.count()).toBe(3);
@@ -181,3 +219,127 @@ it("keeps the reading anchor, width and child transcript stable across toggles, 
     },
   );
 }, 45_000);
+
+it("keeps the async child on the settled reply across cancellation, delayed trace and reconnect", async () => {
+  let tape: ReturnType<typeof asyncChildTape> | undefined;
+  try {
+    await pilotBrowser(
+      (root) => {
+        tape = asyncChildTape(root, "x".repeat(38));
+        return [
+          {
+            id: "async",
+            name: "Children",
+            project: "Children",
+            hostId: "local",
+            cwd: root,
+            createdAt: 1,
+            agents: [
+              sandboxAgent(root, root),
+              { ...sandboxAgent(root, root, "bob"), name: "Bob", isDefault: false },
+            ],
+            messages: [],
+          },
+        ];
+      },
+      async (page, server) => {
+        await page.setViewportSize({ width: 320, height: 800 });
+        const input = page.locator("textarea.chat-input");
+        await input.fill(tape!.prompt);
+        await input.press("Enter");
+        await tape!.start();
+        const owner = page.locator(".messages .message-agent").first();
+        const cards = owner.locator(".subagent-item");
+        const alpha = cards.first(),
+          beta = cards.nth(1);
+        const header = alpha.locator(".subagent-header");
+        const cancel = header.getByTitle("Cancel this subagent");
+        await cancel.waitFor();
+        expect(await header.locator(".subagent-model").innerText()).toBe("opus 5.5");
+        const geometry = await header.evaluate((el) => {
+          const button = el.querySelector(".btn-cancel-subagent")!.getBoundingClientRect();
+          return [
+            Math.abs(button.right - el.getBoundingClientRect().right),
+            button.left - el.querySelector(".streaming-dot")!.getBoundingClientRect().right,
+            el.scrollWidth - el.clientWidth,
+          ];
+        });
+        expect(geometry[0]).toBeLessThanOrEqual(1);
+        expect(geometry[1]).toBeLessThanOrEqual(10);
+        expect(geometry[2]).toBeLessThanOrEqual(1);
+        await cancel.click();
+        await expect.poll(() => tape!.player.stops).toEqual([{ id: "run-1", childId: "task-1" }]);
+        await tape!.finish(true);
+        await alpha.locator(".subagent-status-icon[title=completed]").waitFor();
+        expect(await cancel.count()).toBe(0);
+        await alpha.getByRole("button", { name: /^Expand subagent/ }).click();
+        await alpha.locator('[data-trace-entries="0"]').waitFor();
+        await alpha.getByText("1 tools", { exact: true }).waitFor();
+        await beta.getByRole("button", { name: /^Expand subagent/ }).click();
+        await beta.getByText("0 tokens, 2 tools", { exact: true }).waitFor();
+        tape!.writeTrace(false);
+        tape!.complete();
+        const text = alpha.locator(".event-text .event-content");
+        await text.waitFor();
+        const detail = await text.innerText();
+        expect(detail).toBe("x".repeat(32));
+        const reopened = page.waitForEvent("websocket");
+        for (const socket of server["wss"].clients) socket.close();
+        const socket = await reopened;
+        await socket.waitForEvent("framereceived", {
+          predicate: ({ payload }) =>
+            (JSON.parse(payload.toString()) as { type: string }).type === "subagent_trace_page",
+        });
+        expect(await text.allTextContents()).toEqual([detail]);
+        expect(await beta.locator(".event-text").count()).toBe(0);
+        expect(await page.locator(".message-agent").last().locator(".subagent-item").count()).toBe(
+          0,
+        );
+        await page.setViewportSize({ width: 360, height: 760 });
+        const raw = readFileSync(
+          new URL("../unit/fixtures/pi-1.6-extension-ui.jsonl", import.meta.url),
+          "utf8",
+        );
+        const frames = raw
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line) as import("../snap/fixture").PiFrame);
+        const [above, below, clear] = frames.filter((f) => f.method === "setWidget");
+        const player = tape!.player;
+        player.play(above);
+        const widget = page.locator(".extension-widget");
+        await widget.waitFor();
+        expect(await widget.textContent()).toBe("<b>not HTML</b>\nline two");
+        expect(await widget.locator("*").count()).toBe(0);
+        expect(
+          await page.locator('[data-placement="aboveEditor"] section > strong').innerText(),
+        ).toBe("Pilot Agent");
+        expect(await page.getByRole("region", { name: "Bob extension UI" }).count()).toBe(0);
+        player.play(below);
+        const moved = page.locator('[data-placement="belowEditor"] .extension-widget');
+        await moved.waitFor();
+        expect(await moved.innerText()).toBe("moved");
+        expect(
+          await moved.evaluate(
+            (el) =>
+              el.getBoundingClientRect().top >
+              document.querySelector(".input-row")!.getBoundingClientRect().bottom,
+          ),
+        ).toBe(true);
+        player.play(frames.find((f) => f.notifyType === "warning")!);
+        const dismiss = page.getByRole("button", { name: "Dismiss notification" });
+        await dismiss.focus();
+        await page.keyboard.press("Shift+Tab");
+        await page.keyboard.press("Tab");
+        expect(await dismiss.evaluate((el) => el === document.activeElement)).toBe(true);
+        await page.keyboard.press("Enter");
+        await dismiss.waitFor({ state: "detached" });
+        player.play(clear);
+        await widget.waitFor({ state: "detached" });
+        tape!.player.finish();
+      },
+    );
+  } finally {
+    tape?.player.close();
+  }
+}, 45000);

@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { fireEvent, within, act, cleanup } from "@testing-library/react";
 import { workCount } from "../src/panels/SessionTasks";
-import type { AgentInfo, Workspace } from "../src/state/useServer";
+import type { AgentInfo, Workspace } from "../src/domain/client";
 import { agentsActions as actions, renderAgents } from "./helpers/agentsPanel";
 import { agent as makeAgent, workspace } from "./helpers/fixtures";
 import { bootProjectApp, stubAppSocket } from "./helpers/projectApp";

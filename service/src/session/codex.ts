@@ -1,35 +1,34 @@
-import { QuestionDialogs, questionTool } from "./questions";
-import type { UiDialogResponse } from "./types";
-import { estimatedContext } from "../../../shared/context-usage";
-import { EventEmitter } from "events";
-import * as os from "os";
 import { z } from "zod";
-import { isTokenCount, type UsageRecorder } from "./usage-observation";
+import { estimatedContext } from "../../../shared/context-usage";
 import {
-  ContextUsage,
-  RunState,
-  StreamEvent,
-  UsageStats,
-  SessionConfig,
-  SessionState,
-  PromptEnvelope,
-  InputTrigger,
-  type NoticeLevel,
-  SendHooks,
-  SendReceipt,
-  fenced,
-  formatToolUse,
-} from "./types";
+  codexContextWindow,
+  codexFastTier,
+  codexModelId,
+  defaultEffortForModel,
+} from "../config/presets";
+import { CodexObservation, type UsageThreadModel } from "./codex-observation";
+import {
+  codexProcessEnv,
+  probeCodexAccount,
+  probeCodexRateLimits,
+  type CodexAuthState,
+  type CodexAuthStatus,
+} from "./codex-probe";
+import {
+  CodexStreamProjector,
+  PANEL_NAMESPACE,
+  codexTerminalError,
+  windowType,
+} from "./codex-projection";
+import { CodexRecovery, RECOVERY_REJECTED, type RecoveryTurnStart } from "./codex-recovery";
 import {
   AppServerClient,
   RpcRequestError,
-  codexBinary,
   spawnAppServer,
   type CodexThread,
   type CodexTurn,
   type DynamicToolCallParams,
   type DynamicToolCallResponse,
-  type GetAccountResponse,
   type RateLimitSnapshot,
   type RateLimitWindow,
   type ThreadItem,
@@ -37,18 +36,28 @@ import {
   type Transport,
   type TurnError,
 } from "./codex-rpc";
-import { CodexObservation, type UsageThreadModel } from "./codex-observation";
-import { CodexRecovery, RECOVERY_REJECTED, type RecoveryTurnStart } from "./codex-recovery";
 import { applyNonInteractiveGitEnv } from "./git-env";
-import type { PanelToolset } from "../project/tools";
+import { CODEX_CAPABILITIES } from "./handle";
 import { parsePanelToolArgs } from "./panel-dispatch";
-import { classifyNetworkFailure } from "../project/network-failure";
+import type { PanelToolset } from "./panel-tools";
+import { QuestionDialogs, questionTool } from "./questions";
+import { HostSessionBase } from "./session-base";
 import {
-  codexContextWindow,
-  codexFastTier,
-  codexModelId,
-  defaultEffortForModel,
-} from "../config/presets";
+  type ContextUsage,
+  type InputTrigger,
+  type NoticeLevel,
+  type PromptEnvelope,
+  type RunState,
+  type SendHooks,
+  type SendReceipt,
+  type SessionConfig,
+  type SessionState,
+  type StreamEvent,
+  type UiDialogResponse,
+} from "./types";
+import { isTokenCount, type UsageRecorder } from "./usage-observation";
+
+export { codexProcessEnv, type CodexAuthState, type CodexAuthStatus };
 
 // The panel's tools reach Codex as client-defined tools of this namespace,
 // declared when the thread starts (the thread keeps them across resumes;
@@ -56,10 +65,6 @@ import {
 // get them (codex/tools), so nothing needs refusing to subagents.
 const questionGuidance =
   "In YAAT, use panel.ask_questions when the next step needs a user decision or authorization. Do not use request_user_input_async: YAAT renders it as plain chat text which subsequent tool steps can bury. If functions.exec yields, wait on the same cell until the answer arrives. Do not repeat the question or take dependent actions without an answer. If the tool is unavailable, ask clearly in plain text and end the turn. Optional clarifications may stay in plain text.";
-
-const PANEL_NAMESPACE = "panel";
-
-type SubagentCard = { description: string; startedAt: number; lastText: string; done: boolean };
 
 type OpenThreadResponse = UsageThreadModel & { thread: CodexThread };
 
@@ -78,6 +83,63 @@ const CAPACITY_CONTINUE = [
   "Inspect the current conversation and workspace state, preserve completed work, and do not repeat commands or edits that already succeeded.",
 ].join(" ");
 
+// Cohesive turn-scoped state: created on beginTurn and discarded on endTurn so
+// no turnId, interrupt flag, timer, or waiter can leak across turns.
+class CodexActiveTurn {
+  readonly startedAt = Date.now();
+  readonly compactionItems = new Set<string>();
+  readonly toolAbort = new AbortController();
+  turnId: string | null = null;
+  // Codex announced the turn (turn/started): it can be interrupted.
+  started = false;
+  interruptRequested = false;
+  interruptSent = false;
+  // Steers waiting for the turn's id (turn/start not answered yet).
+  private waiters: Array<() => void> = [];
+  // The turn's error (an `error` notification); turn/completed follows.
+  error: TurnError | null = null;
+  // The panel's turn runs on in a new one of codex's once this fires.
+  capacityRetry: NodeJS.Timeout | null = null;
+  capacityRetries = 0;
+  context: ContextUsage | null = null;
+
+  constructor(
+    public awaitingPrompt: boolean,
+    public compacting: boolean,
+    readonly roomDiscussion: boolean,
+  ) {}
+
+  waitForTurnId(): Promise<void> {
+    return new Promise<void>((resolve) => this.waiters.push(resolve));
+  }
+
+  releaseWaiters(): void {
+    for (const release of this.waiters.splice(0)) release();
+  }
+
+  cancelCapacityRetry(): void {
+    clearTimeout(this.capacityRetry ?? undefined);
+    this.capacityRetry = null;
+  }
+
+  resetAttempt(): void {
+    this.turnId = null;
+    this.compactionItems.clear();
+    this.context = null;
+    this.started = false;
+    this.interruptSent = false;
+    this.error = null;
+  }
+
+  cleanup(): void {
+    this.toolAbort.abort();
+    this.cancelCapacityRetry();
+    this.turnId = null;
+    this.interruptRequested = false;
+    this.releaseWaiters();
+  }
+}
+
 // A Codex session is one long-lived `codex app-server` (JSON-RPC over stdio,
 // see codex-rpc.ts) holding one thread, started on the first message and
 // resumed by thread id after a restart. A turn runs from turn/start to
@@ -85,21 +147,14 @@ const CAPACITY_CONTINUE = [
 // and Stop is turn/interrupt, which leaves the process up. Frame facts are
 // in the stream-debug skill; every case below has a recording in
 // tests/snap/codex.
-export class CodexSession extends EventEmitter {
-  sessionId: string | null = null;
-  usage: UsageStats = {
-    input_tokens: 0,
-    output_tokens: 0,
-    cache_read_tokens: 0,
-    cache_creation_tokens: 0,
-    turns: 0,
-    duration_ms: 0,
-  };
+export class CodexSession extends HostSessionBase {
+  readonly capabilities = CODEX_CAPABILITIES;
 
   // Replaced by the tests: the connection a session opens (a recording
   // played back, an in-memory server) instead of a real app-server.
   static hooks: {
     transport?: (session: CodexSession, env: NodeJS.ProcessEnv) => Transport;
+    idleTimeoutMs?: number;
     capacityRetryDelaysMs?: number[];
   } | null = null;
 
@@ -110,12 +165,42 @@ export class CodexSession extends EventEmitter {
   private launched: string | null = null;
   private panelTools: PanelToolset | null = null;
 
-  private busy = false;
-  private readonly commandsInFlight = new Set<string>();
+  private turn: CodexActiveTurn | null = null;
+  private idleTimer?: NodeJS.Timeout;
+  private idleRetirement?: Promise<void>;
+
+  private clearIdleTimer(): void {
+    clearTimeout(this.idleTimer);
+    this.idleTimer = undefined;
+  }
+
+  private scheduleIdleRetirement(): void {
+    this.clearIdleTimer();
+    if (!this.client || this.turn || this.config.goal || this.idleRetirement) return;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined;
+      if (this.deployBusy || this.pendingUiDialogs.length) {
+        this.scheduleIdleRetirement();
+        return;
+      }
+      const client = this.client;
+      if (!client) return;
+      this.idleRetirement = Promise.resolve()
+        .then(() => client.retireProcess())
+        .catch(() => {
+          if (client === this.client) {
+            if (this.turn) this.failTurn("Codex closed during idle retirement");
+            this.closeProcess();
+          }
+        })
+        .finally(() => {
+          this.idleRetirement = undefined;
+        });
+    }, CodexSession.hooks?.idleTimeoutMs ?? 600_000).unref();
+  }
   private panelCalls = 0;
   private readonly retiring = new Set<Promise<void>>();
   private questionInterrupt?: Promise<void>;
-  private toolAbort = new AbortController();
   private readonly questions = new QuestionDialogs(
     () => ({
       workspaceId: this.config.workspaceId ?? "",
@@ -124,55 +209,18 @@ export class CodexSession extends EventEmitter {
     }),
     (e, r) => this.emit(e, r),
   );
-  get pendingUiDialogs() {
-    return this.questions.requests;
-  }
-  async respondToUiDialog(id: string, response: UiDialogResponse) {
-    // A reply racing Stop waits for the interrupt decision. A failed interrupt
-    // leaves the original request open, while an accepted one invalidates it.
-    if (this.questionInterrupt) await this.questionInterrupt;
-    return this.questions.respond(id, response);
-  }
 
-  // A late reply from an earlier turn cannot change the current one.
-  private generation = 0;
-  private turnId: string | null = null;
-  // Codex announced the turn (turn/started): it can be interrupted.
-  private turnStarted = false;
-  private turnStartedAt = 0;
-  private interruptRequested = false;
-  private interruptSent = false;
-  // Steers waiting for the turn's id (turn/start not answered yet).
-  private turnWaiters: Array<() => void> = [];
-  // The turn's error (an `error` notification); turn/completed follows.
-  private turnError: TurnError | null = null;
-  // The panel's turn runs on in a new one of codex's once this fires.
-  private capacityRetry: NodeJS.Timeout | null = null;
-  private capacityRetries = 0;
-  private roomDiscussion = false;
-  private compacting = false;
-  private readonly compactionItems = new Set<string>();
-  private lastSteerTurnId: string | null = null;
   private readonly recovery = new CodexRecovery();
-  // The turn was started with a prompt: its first userMessage item is that
-  // prompt, any later one a message steered in.
-  private awaitingPrompt = false;
+  private readonly projector = new CodexStreamProjector((event) => this.emitEvent(event));
   private readonly steers = new Map<
     string,
     { turnId: string; manual: boolean; resolve(taken: boolean): void }
   >();
-  private textEmitted = false;
-  private itemText = new Map<string, number>();
-  private itemStartedAt = new Map<string, number>();
-  private openTools = new Set<string>();
   private context: ContextUsage | null = null;
-  private turnContext: ContextUsage | null = null;
   private rateLimits: RateLimitSnapshot | null = null;
   // Codex repeats a warning on every turn (a model without metadata): each
   // is shown once.
-  private warned = new Set<string>();
-  // Subagent threads by id, as cards of the turn that spawned them.
-  private subagents = new Map<string, SubagentCard>();
+  private readonly warned = new Set<string>();
 
   private readonly observation: CodexObservation;
 
@@ -184,14 +232,26 @@ export class CodexSession extends EventEmitter {
     this.observation = new CodexObservation(config, usageRecorder, (turnId) =>
       this.matchesTurn(turnId),
     );
+    this.initSyncedState();
+  }
+
+  get pendingUiDialogs() {
+    return this.questions.requests;
+  }
+
+  async respondToUiDialog(id: string, response: UiDialogResponse) {
+    // A reply racing Stop waits for the interrupt decision. A failed interrupt
+    // leaves the original request open, while an accepted one invalidates it.
+    if (this.questionInterrupt) await this.questionInterrupt;
+    return this.questions.respond(id, response);
   }
 
   get isRunning(): boolean {
-    return this.busy;
+    return this.turn !== null;
   }
 
   get runState(): RunState {
-    return this.busy ? "working" : "idle";
+    return this.turn !== null ? "working" : "idle";
   }
 
   get effectiveEffort(): string | null {
@@ -201,30 +261,24 @@ export class CodexSession extends EventEmitter {
   }
 
   get canSteer(): boolean {
-    return !this.capacityRetry;
+    return !this.turn?.capacityRetry;
   }
 
   get steerTurnId(): string | null {
-    return this.busy &&
+    const turn = this.turn;
+    return turn &&
       this.client &&
       !this.client.closed &&
-      !this.interruptRequested &&
-      !this.compacting &&
-      !this.compactionItems.size &&
-      !this.capacityRetry
-      ? this.turnId
+      !turn.interruptRequested &&
+      !turn.compacting &&
+      !turn.compactionItems.size &&
+      !turn.capacityRetry
+      ? turn.turnId
       : null;
   }
 
-  private syncSteerTurn() {
-    const id = this.steerTurnId;
-    if (id === this.lastSteerTurnId) return;
-    this.lastSteerTurnId = id;
-    this.emit("steer_turn_changed", id);
-  }
-
   get interruptPending(): boolean {
-    return this.interruptRequested;
+    return !!this.turn?.interruptRequested;
   }
 
   // Effort, model and Fast are turn/start parameters: they apply from the
@@ -245,6 +299,7 @@ export class CodexSession extends EventEmitter {
 
   setGoal(goal: string | null): void {
     this.config.goal = goal ?? undefined;
+    this.scheduleIdleRetirement();
   }
 
   // Codex retains tool declarations in the thread. Refresh panel
@@ -285,7 +340,10 @@ export class CodexSession extends EventEmitter {
       CodexSession.hooks?.transport?.(this, env) ?? spawnAppServer({ cwd: this.config.cwd, env });
     const client: AppServerClient = new AppServerClient(transport, {
       notification: (method, params, emittedAtMs) => {
-        if (client === this.client) this.onNotification(method, params, emittedAtMs);
+        if (client === this.client) {
+          this.onNotification(method, params, emittedAtMs);
+          if (!this.turn) this.scheduleIdleRetirement();
+        }
       },
       // A process being shut down calls no panel tool any more.
       request: (method, params) =>
@@ -314,17 +372,23 @@ export class CodexSession extends EventEmitter {
   private threadParams(): Record<string, unknown> {
     const model = this.config.model;
     const window = model ? codexContextWindow(model) : null;
+    const instructions = this.panelTools?.instructions;
     return {
       cwd: this.config.cwd,
       ...(model && { model: codexModelId(model) }),
       sandbox: "danger-full-access",
       approvalPolicy: "never",
       serviceTier: this.serviceTier(),
-      ...(window && { config: { model_context_window: window } }),
-      ...(this.panelTools?.instructions && {
-        developerInstructions: this.panelTools.tools.some((t) => t.name === questionTool.name)
-          ? this.panelTools.instructions + "\n\n" + questionGuidance
-          : this.panelTools.instructions,
+      // app-server 0.172.0 reloads feature defaults when a fresh process resumes the thread.
+      config: {
+        ...(window && { model_context_window: window }),
+        "features.apps": false,
+        "features.sleep_tool": false,
+      },
+      ...(instructions && {
+        developerInstructions: this.panelTools?.tools.some((t) => t.name === questionTool.name)
+          ? instructions + "\n\n" + questionGuidance
+          : instructions,
       }),
     };
   }
@@ -374,7 +438,13 @@ export class CodexSession extends EventEmitter {
       description: "The agent-team panel: its projects, sessions and board.",
       tools: tools.tools.map((t) => {
         const { $schema: _, ...schema } = z.toJSONSchema(z.object(t.shape));
-        return { type: "function", name: t.name, description: t.description, inputSchema: schema };
+        return {
+          type: "function",
+          name: t.name,
+          description: t.description,
+          inputSchema: schema,
+          ...(t.tier === "deferred" && { deferLoading: true }),
+        };
       }),
     };
   }
@@ -397,7 +467,13 @@ export class CodexSession extends EventEmitter {
   }
 
   async send(input: string | PromptEnvelope, hooks?: SendHooks): Promise<SendReceipt | void> {
-    if (this.busy) throw new Error("Session is busy");
+    if (this.idleRetirement) {
+      const generation = this.generation;
+      await this.idleRetirement;
+      if (generation !== this.generation)
+        return { disposition: "rejected", error: "Codex dispatch cancelled" };
+    }
+    if (this.turn) throw new Error("Session is busy");
     const prompt: PromptEnvelope =
       typeof input === "string" ? { text: input, inputId: "codex" } : input;
     const { text, panelContext } = prompt;
@@ -405,10 +481,8 @@ export class CodexSession extends EventEmitter {
     const prepared = this.recovery.prepare(prompt, compact, this.sessionId);
     if (!prepared) return RECOVERY_REJECTED;
     const { recovery, previous, texts } = prepared;
-    this.beginTurn(!compact && texts.length > 0);
+    this.beginTurn(!compact && texts.length > 0, compact, prompt.roomDiscussion === true);
     this.observation.setTrigger(prompt.trigger ?? "user");
-    this.roomDiscussion = prompt.roomDiscussion === true;
-    this.compacting = compact;
     // A turn stopped and replaced meanwhile: what this one's requests do
     // later is not the new turn's.
     const generation = this.generation;
@@ -419,6 +493,7 @@ export class CodexSession extends EventEmitter {
         return { disposition: "rejected", error: "Codex dispatch cancelled" };
       if (previous) {
         const safe = await this.recovery.isLastFailed(client, previous).catch(() => false);
+        const active = this.currentTurn();
         if (
           !safe ||
           !this.recovery.hasProof(previous) ||
@@ -426,12 +501,12 @@ export class CodexSession extends EventEmitter {
           client.closed ||
           this.sessionId !== previous.threadId ||
           generation !== this.generation ||
-          !this.busy ||
-          this.turnId ||
-          this.interruptRequested
+          !active ||
+          active.turnId ||
+          active.interruptRequested
         ) {
           this.recovery.discardProof(previous);
-          if (generation === this.generation && this.busy && !this.turnId) this.endTurn();
+          if (generation === this.generation && active && !active.turnId) this.endTurn();
           return RECOVERY_REJECTED;
         }
         // Workspace persists this consumed proof before it allows the write.
@@ -456,7 +531,7 @@ export class CodexSession extends EventEmitter {
       }
     } catch (e) {
       if (previous) this.recovery.discardProof(previous);
-      if (generation === this.generation && this.busy) {
+      if (generation === this.generation && this.turn) {
         this.failTurn(e instanceof Error ? e.message : String(e));
       }
       if (hooks) {
@@ -467,6 +542,10 @@ export class CodexSession extends EventEmitter {
         throw e;
       }
     }
+  }
+
+  private currentTurn(): CodexActiveTurn | null {
+    return this.turn;
   }
 
   private async startTurn(
@@ -482,53 +561,58 @@ export class CodexSession extends EventEmitter {
       ...this.turnParams(),
     });
     evidence?.acknowledge(res);
-    if (generation === this.generation && !this.turnId && res.turn.status === "inProgress") {
-      this.turnId = res.turn.id;
-      this.releaseTurnWaiters();
+    const turn = this.turn;
+    if (
+      generation === this.generation &&
+      turn &&
+      !turn.turnId &&
+      res.turn.status === "inProgress"
+    ) {
+      turn.turnId = res.turn.id;
+      turn.releaseWaiters();
       this.syncSteerTurn();
     }
   }
 
   private retryAfterCapacity(error: TurnError, completedTurnId: string): boolean {
+    const turn = this.turn;
     const delays = CodexSession.hooks?.capacityRetryDelaysMs ?? CAPACITY_RETRY_DELAYS_MS;
     if (
-      this.roomDiscussion ||
-      this.compacting ||
-      this.interruptRequested ||
-      this.capacityRetries >= delays.length
+      !turn ||
+      turn.roomDiscussion ||
+      turn.compacting ||
+      turn.interruptRequested ||
+      turn.capacityRetries >= delays.length
     ) {
       return false;
     }
-    const delay = delays[this.capacityRetries++];
-    this.emit("event", {
+    const delay = delays[turn.capacityRetries++];
+    this.emitEvent({
       kind: "retry",
-      content: `${error.message} Retrying in ${Math.ceil(delay / 1000)}s (${this.capacityRetries}/${delays.length}).`,
+      content: `${error.message} Retrying in ${Math.ceil(delay / 1000)}s (${turn.capacityRetries}/${delays.length}).`,
     });
-    this.resetTurnAttempt();
+    this.resetTurnAttempt(turn);
     // Dropped with the failed turn, like a stopped one's: the queue runs them.
     this.finishPendingSteers(completedTurnId);
     const generation = this.generation;
-    this.capacityRetry = setTimeout(() => void this.carryOn(generation), delay);
+    turn.capacityRetry = setTimeout(() => void this.carryOn(generation), delay);
     return true;
   }
 
-  private cancelCapacityRetry(): void {
-    clearTimeout(this.capacityRetry ?? undefined);
-    this.capacityRetry = null;
-  }
-
   private async carryOn(generation: number): Promise<void> {
-    this.capacityRetry = null;
-    this.awaitingPrompt = true;
+    const turn = this.turn;
+    if (!turn || generation !== this.generation) return;
+    turn.capacityRetry = null;
+    turn.awaitingPrompt = true;
     try {
       const client = await this.connect();
       // Not when codex carried on by itself meanwhile.
-      if (generation === this.generation && !this.turnId) {
+      if (generation === this.generation && this.turn === turn && !turn.turnId) {
         this.observation.setTrigger("retry");
         await this.startTurn(client, [CAPACITY_CONTINUE], generation);
       }
     } catch (e) {
-      if (generation === this.generation && this.busy) {
+      if (generation === this.generation && this.turn) {
         this.failTurn(e instanceof Error ? e.message : String(e));
       }
     }
@@ -542,25 +626,21 @@ export class CodexSession extends EventEmitter {
     trigger: InputTrigger = "user",
     expectedTurnId?: string,
   ): Promise<boolean> {
-    if (
-      !this.busy ||
-      this.interruptRequested ||
-      this.capacityRetry ||
-      message.trim() === "/compact"
-    )
+    const turn = this.turn;
+    if (!turn || turn.interruptRequested || turn.capacityRetry || message.trim() === "/compact")
       return false;
     const manual = expectedTurnId !== undefined;
     if (manual && this.steerTurnId !== expectedTurnId) return false;
     const generation = this.generation;
-    if (!manual && !this.turnId) await new Promise<void>((r) => this.turnWaiters.push(r));
+    if (!manual && !turn.turnId) await turn.waitForTurnId();
     const client = this.client;
-    const turnId = this.turnId;
+    const turnId = this.turn?.turnId;
     if (
       generation !== this.generation ||
       !turnId ||
       !client ||
       client.closed ||
-      this.interruptRequested
+      this.turn?.interruptRequested
     )
       return false;
 
@@ -601,34 +681,35 @@ export class CodexSession extends EventEmitter {
 
   // Stops the running turn; the process lives on. False when none runs.
   async interrupt(): Promise<boolean> {
-    if (!this.busy) return false;
-    if (this.capacityRetry) {
-      this.endTurn(this.resultEvent(true));
+    const turn = this.turn;
+    if (!turn) return false;
+    if (turn.capacityRetry) {
+      this.endTurn(this.resultEvent(turn, true));
       return true;
     }
-    this.interruptRequested = true;
+    turn.interruptRequested = true;
     this.syncSteerTurn();
-    await this.sendInterrupt();
+    await this.sendInterrupt(turn);
     return true;
   }
 
   // Only once codex started the turn (turn/started): before, there is no
   // turn of its to stop. A failed request leaves the turn running, and a
   // second Stop tries again.
-  private async sendInterrupt(): Promise<void> {
+  private async sendInterrupt(turn: CodexActiveTurn): Promise<void> {
     const client = this.client;
-    if (!client || !this.turnStarted || !this.turnId || this.interruptSent) return;
-    this.interruptSent = true;
+    if (!client || !turn.started || !turn.turnId || turn.interruptSent) return;
+    turn.interruptSent = true;
     const generation = this.generation;
-    const tools = this.toolAbort;
+    const tools = turn.toolAbort;
     const interrupt = client
-      .request("turn/interrupt", { threadId: this.sessionId, turnId: this.turnId })
+      .request("turn/interrupt", { threadId: this.sessionId, turnId: turn.turnId })
       .then(
         () => tools.abort(),
         () => {
-          if (generation === this.generation) {
-            this.interruptSent = false;
-            this.interruptRequested = false;
+          if (generation === this.generation && this.turn === turn) {
+            turn.interruptSent = false;
+            turn.interruptRequested = false;
             this.syncSteerTurn();
           }
         },
@@ -639,10 +720,6 @@ export class CodexSession extends EventEmitter {
     } finally {
       if (this.questionInterrupt === interrupt) this.questionInterrupt = undefined;
     }
-  }
-
-  private releaseTurnWaiters(): void {
-    for (const release of this.turnWaiters.splice(0)) release();
   }
 
   private removeSteer(inputId: string, taken = true): void {
@@ -664,41 +741,48 @@ export class CodexSession extends EventEmitter {
   // Ends the process. A turn it cuts off ends without a terminal event; the
   // workspace closes its message itself.
   abort(): void {
-    this.generation++;
-    if (this.busy) this.recovery.discardProof();
+    this.advanceGeneration();
+    if (this.turn) this.recovery.discardProof();
     this.closeProcess();
-    if (this.busy) this.endTurn();
+    if (this.turn) this.endTurn();
   }
 
   get deployBusy(): boolean {
     return Boolean(
-      this.busy ||
+      this.turn ||
       this.connecting ||
       this.client?.hasPendingRequests ||
       this.panelCalls ||
+      this.idleRetirement ||
       this.retiring.size ||
-      this.commandsInFlight.size ||
-      [...this.subagents.values()].some((card) => !card.done),
+      this.projector.hasActiveProcessActivity,
     );
   }
 
   async retireIdleProcess(signal: AbortSignal): Promise<void> {
     signal.throwIfAborted();
     if (this.deployBusy) throw new Error("Codex is busy");
-    await this.client?.retireProcess();
+    this.clearIdleTimer();
+    try {
+      await this.client?.retireProcess();
+    } finally {
+      this.scheduleIdleRetirement();
+    }
   }
 
   async dispose(): Promise<void> {
     this.abort();
+    await this.idleRetirement;
     await Promise.all(this.retiring);
   }
 
   private closeProcess(): void {
+    this.clearIdleTimer();
     const client = this.client;
     this.client = null;
     this.syncSteerTurn();
     this.connecting = null;
-    this.clearProcessActivity();
+    this.projector.clearProcessActivity();
     if (client?.exited && !client.closed) {
       const exited = client.exited;
       this.retiring.add(exited);
@@ -709,121 +793,94 @@ export class CodexSession extends EventEmitter {
 
   private onClose(client: AppServerClient, reason: string): void {
     if (client !== this.client) return;
-    if (this.busy) this.recovery.discardProof();
+    this.clearIdleTimer();
+    if (this.turn) this.recovery.discardProof();
     this.client = null;
     this.syncSteerTurn();
-    this.clearProcessActivity();
-    if (this.busy) this.failTurn(reason);
+    this.projector.clearProcessActivity();
+    if (this.turn) this.failTurn(reason);
   }
 
-  private resetTurnAttempt(): void {
-    this.turnId = null;
-    this.compactionItems.clear();
+  private resetTurnAttempt(turn: CodexActiveTurn): void {
+    turn.resetAttempt();
     this.syncSteerTurn();
-    this.turnContext = null;
-    this.turnStarted = false;
-    this.interruptSent = false;
-    this.turnError = null;
     this.observation.resetTurnAttempt();
   }
 
-  private beginTurn(withPrompt: boolean): void {
-    this.generation++;
-    this.busy = true;
-    this.toolAbort = new AbortController();
+  private beginTurn(withPrompt: boolean, compacting = false, roomDiscussion = false): void {
+    this.clearIdleTimer();
+    this.advanceGeneration();
     this.questionInterrupt = undefined;
-    this.resetTurnAttempt();
-    this.turnStartedAt = Date.now();
-    this.interruptRequested = false;
+    this.turn = new CodexActiveTurn(withPrompt, compacting, roomDiscussion);
+    this.observation.resetTurnAttempt();
     this.recovery.discardAttempt();
-    this.capacityRetries = 0;
-    this.roomDiscussion = false;
-    this.compacting = false;
-    this.awaitingPrompt = withPrompt;
-    this.textEmitted = false;
-    this.itemText.clear();
-    this.itemStartedAt.clear();
-    this.openTools.clear();
-    this.emit("runState", "working");
+    this.projector.resetTurn();
+    this.syncSteerTurn();
+    this.syncRunState();
   }
 
-  // busy clears before the terminal event: the workspace moves its queue
+  // turn clears before the terminal event: the workspace moves its queue
   // on that event and checks isRunning.
   private endTurn(terminal?: StreamEvent, completedTurnId?: string): void {
-    if (terminal?.kind === "error" && this.turnStarted && !this.compacting)
-      terminal.context = this.turnContext;
+    const turn = this.turn;
+    if (!turn) return;
+    if (terminal?.kind === "error" && turn.started && !turn.compacting)
+      terminal.context = turn.context;
     if (terminal?.context !== undefined) this.context = terminal.context;
-    this.toolAbort.abort();
-    this.busy = false;
+    this.turn = null;
+    turn.cleanup();
     this.recovery.discardAttempt();
-    this.cancelCapacityRetry();
-    this.turnId = null;
     this.syncSteerTurn();
-    this.interruptRequested = false;
-    this.usage.turns++;
-    this.usage.duration_ms += Date.now() - this.turnStartedAt;
-    this.releaseTurnWaiters();
+    this.recordTurnUsage(turn.startedAt);
     if (completedTurnId !== undefined) this.finishPendingSteers(completedTurnId);
     this.finishPendingSteers();
-    if (terminal) this.emit("event", terminal);
-    this.emit("runState", "idle");
+    if (terminal) this.emitEvent(terminal);
+    this.scheduleIdleRetirement();
+    this.syncRunState();
   }
 
   private failTurn(message: string): void {
-    this.closeTools("(stopped)");
+    this.projector.closeOpenTools("(stopped)");
     // Process/RPC failures do not establish what the remote model or its tools did.
     this.endTurn({ kind: "error", content: `[Codex error] ${message}` });
   }
 
-  // Calls the turn left without a completion: an interrupted command gets
-  // no item/completed (codex/interrupt).
-  private closeTools(content: string): void {
-    for (const id of this.openTools) {
-      this.emit("event", { kind: "tool_result", content, toolUseId: id, isError: true });
-    }
-    this.openTools.clear();
-  }
-
-  // The process is gone, and the commands and subagents it ran with it.
-  private clearProcessActivity(): void {
-    for (const [taskId, card] of this.subagents) {
-      if (!card.done) this.finishSubagent(taskId, card);
-    }
-    this.commandsInFlight.clear();
-  }
-
-  private completeTurn(turn: CodexTurn): void {
-    if (!this.busy || (this.turnId && turn.id !== this.turnId)) {
-      this.finishPendingSteers(turn.id);
+  private completeTurn(turnFrame: CodexTurn): void {
+    const active = this.turn;
+    if (!active || (active.turnId && turnFrame.id !== active.turnId)) {
+      this.finishPendingSteers(turnFrame.id);
       return;
     }
-    if (turn.status === "failed") {
-      const error = turn.error ?? this.turnError;
+    if (turnFrame.status === "failed") {
+      const error = turnFrame.error ?? active.error;
       this.recovery.settleFailedTurn(
-        turn,
+        turnFrame,
         this.client && this.sessionId,
-        this.turnStarted && !this.interruptRequested,
+        active.started && !active.interruptRequested,
       );
-      this.closeTools("(stopped)");
+      this.projector.closeOpenTools("(stopped)");
       if (error?.codexErrorInfo === "usageLimitExceeded") {
-        this.endTurn(this.refused(error), turn.id);
+        this.endTurn(this.refused(error), turnFrame.id);
         return;
       }
-      if (error?.codexErrorInfo === "serverOverloaded" && this.retryAfterCapacity(error, turn.id))
+      if (
+        error?.codexErrorInfo === "serverOverloaded" &&
+        this.retryAfterCapacity(error, turnFrame.id)
+      )
         return;
-      this.endTurn(codexTerminalError(error, this.turnError), turn.id);
+      this.endTurn(codexTerminalError(error, active.error), turnFrame.id);
       return;
     }
-    const interrupted = turn.status === "interrupted";
-    this.closeTools(interrupted ? "(interrupted)" : "(no result)");
-    this.endTurn(this.resultEvent(interrupted), turn.id);
+    const interrupted = turnFrame.status === "interrupted";
+    this.projector.closeOpenTools(interrupted ? "(interrupted)" : "(no result)");
+    this.endTurn(this.resultEvent(active, interrupted), turnFrame.id);
   }
 
-  private resultEvent(interrupted: boolean): StreamEvent {
+  private resultEvent(turn: CodexActiveTurn, interrupted: boolean): StreamEvent {
     return {
       kind: "result",
       content: "",
-      ...(!(interrupted && this.compacting) && { context: this.turnContext }),
+      ...(!(interrupted && turn.compacting) && { context: turn.context }),
       effort: this.effectiveEffort ?? undefined,
       ...(interrupted && { interrupted: true }),
     };
@@ -874,10 +931,11 @@ export class CodexSession extends EventEmitter {
     const args = parsePanelToolArgs(tool, call.arguments);
     if (!args.success) return reply(z.prettifyError(args.error), false);
     try {
-      if (!this.busy || this.interruptRequested || (this.turnId && call.turnId !== this.turnId))
+      const turn = this.turn;
+      if (!turn || turn.interruptRequested || (turn.turnId && call.turnId !== turn.turnId))
         return reply("Turn ended", false);
       return reply(
-        await tool.handler(args.data, this.toolAbort.signal, call.callId, this.questions),
+        await tool.handler(args.data, turn.toolAbort.signal, call.callId, this.questions),
         true,
       );
     } catch (e) {
@@ -895,13 +953,14 @@ export class CodexSession extends EventEmitter {
     const started = method === "item/started";
     const itemBoundary = started || method === "item/completed";
     const item = itemBoundary ? (params.item as ThreadItem | undefined) : undefined;
+    const active = this.turn;
     this.recovery.observe(
       method,
       params,
       root,
       item,
-      this.turnStarted,
-      this.busy ? this.turnId : null,
+      !!active?.started,
+      active ? active.turnId : null,
     );
     // Lifecycle reads the current turn and prompt state before this frame can change them.
     const lifecycleSample = this.observation.observeLifecycle(
@@ -910,13 +969,10 @@ export class CodexSession extends EventEmitter {
       threadId,
       root,
       item,
-      this.awaitingPrompt,
-      this.compacting,
+      !!active?.awaitingPrompt,
+      !!active?.compacting,
     );
-    if (item?.type === "commandExecution") {
-      if (started) this.commandsInFlight.add(item.id);
-      else this.commandsInFlight.delete(item.id);
-    }
+    this.projector.trackCommand(item, started);
     if (method === "turn/started" || started) this.emit("deploy_activity");
     this.observation.observeUsage(
       method,
@@ -928,35 +984,36 @@ export class CodexSession extends EventEmitter {
       lifecycleSample,
     );
     if (threadId && !root) {
-      if (item) this.projectSubagentItem(threadId, item, started);
+      if (item) this.projector.projectSubagentItem(threadId, item, started);
       return;
     }
     switch (method) {
       case "turn/started": {
-        const turn = params.turn as CodexTurn;
-        if (!this.busy) {
+        const turnFrame = params.turn as CodexTurn;
+        if (!this.turn) {
           // A turn codex started itself (a goal carrying on).
           this.beginTurn(false);
           this.notice("wakeup", "Codex carried on");
         }
-        this.cancelCapacityRetry();
-        if (this.turnId !== turn.id) {
-          this.turnContext = null;
-          this.compactionItems.clear();
+        const turn = this.turn!;
+        turn.cancelCapacityRetry();
+        if (turn.turnId !== turnFrame.id) {
+          turn.context = null;
+          turn.compactionItems.clear();
         }
-        this.turnId = turn.id;
-        this.turnStarted = true;
-        this.releaseTurnWaiters();
+        turn.turnId = turnFrame.id;
+        turn.started = true;
+        turn.releaseWaiters();
         this.syncSteerTurn();
-        if (this.interruptRequested) void this.sendInterrupt();
+        if (turn.interruptRequested) void this.sendInterrupt(turn);
         return;
       }
       case "turn/completed":
         return this.completeTurn(params.turn as CodexTurn);
       case "item/started":
-        return this.itemStarted(item as ThreadItem, params.turnId);
+        return this.projectItem(item as ThreadItem, true, params.turnId);
       case "item/completed":
-        return this.itemCompleted(item as ThreadItem, params.turnId);
+        return this.projectItem(item as ThreadItem, false, params.turnId);
       case "item/commandExecution/outputDelta":
       case "item/fileChange/outputDelta":
       case "item/fileChange/patchUpdated":
@@ -965,17 +1022,17 @@ export class CodexSession extends EventEmitter {
         if (root && this.matchesTurn(params.turnId)) this.emit("stream_progress");
         return;
       case "item/agentMessage/delta":
-        return this.text(params.itemId as string, params.delta as string);
+        return this.projector.text(params.itemId as string, params.delta as string);
       case "item/reasoning/summaryTextDelta":
-        return this.thinkingDelta(params.itemId as string, params.delta as string);
+        return this.projector.thinkingDelta(params.itemId as string, params.delta as string);
       case "thread/tokenUsage/updated":
         return this.noteTokens(params.tokenUsage as ThreadTokenUsage, params.turnId);
       case "account/rateLimits/updated":
         return this.noteRateLimits(params.rateLimits as RateLimitSnapshot);
       case "error": {
         const error = params.error as TurnError;
-        if (params.willRetry) this.emit("event", { kind: "retry", content: error.message });
-        else this.turnError = error;
+        if (params.willRetry) this.emitEvent({ kind: "retry", content: error.message });
+        else if (this.turn) this.turn.error = error;
         break;
       }
       case "turn/plan/updated": {
@@ -996,252 +1053,55 @@ export class CodexSession extends EventEmitter {
   }
 
   private notice(level: NoticeLevel, content: string): void {
-    this.emit("event", { kind: "notice", level, content });
-  }
-
-  // Several agent messages in a turn are paragraphs of one reply.
-  private text(itemId: string, delta: string): void {
-    if (!delta) return;
-    const sent = this.itemText.get(itemId);
-    const lead = sent === undefined && this.textEmitted ? "\n\n" : "";
-    this.itemText.set(itemId, (sent ?? 0) + delta.length);
-    this.textEmitted = true;
-    this.emit("event", { kind: "text_delta", content: lead + delta });
-  }
-
-  private toolUse(item: ThreadItem, toolName: string, content: string): void {
-    this.openTools.add(item.id);
-    const startedAt = Date.now();
-    this.itemStartedAt.set(item.id, startedAt);
-    this.emit("event", toolUseEvent(item.id, toolName, content, startedAt));
-  }
-
-  private toolResult(
-    item: ThreadItem,
-    content: string,
-    isError = false,
-    durationMs?: number | null,
-  ): void {
-    if (!this.openTools.delete(item.id)) return;
-    const started = this.itemStartedAt.get(item.id);
-    this.emit("event", {
-      kind: "tool_result",
-      content,
-      toolUseId: item.id,
-      ...(isError && { isError: true }),
-      durationMs: durationMs ?? (started !== undefined ? Date.now() - started : undefined),
-    });
-  }
-
-  private thinkingDelta(
-    itemId: string,
-    content: string,
-    startedAt = this.itemStartedAt.get(itemId) ?? Date.now(),
-  ): void {
-    this.itemStartedAt.set(itemId, startedAt);
-    this.emit("event", { kind: "thinking_delta", content, startedAt });
-  }
-
-  private itemStarted(item: ThreadItem, turnId?: unknown): void {
-    this.projectItem(item, true, turnId);
-  }
-
-  private itemCompleted(item: ThreadItem, turnId?: unknown): void {
-    this.projectItem(item, false, turnId);
+    this.emitEvent({ kind: "notice", level, content });
   }
 
   private projectItem(item: ThreadItem, started: boolean, turnId: unknown): void {
-    switch (item.type) {
-      case "userMessage": {
-        if (!started) return;
-        const direct = item.clientId && this.steers.get(item.clientId);
-        const manualRead =
-          direct && direct.manual && this.matchesTurn(turnId) && direct.turnId === turnId;
-        if (!manualRead && this.awaitingPrompt) {
-          if (!direct || !direct.manual || this.matchesTurn(turnId)) this.awaitingPrompt = false;
-          return;
-        }
-        const inputId = item.clientId
-          ? direct && (!direct.manual || manualRead) && item.clientId
-          : [...this.steers].find(([, steer]) => !steer.manual)?.[0];
-        if (!inputId) return;
-        this.removeSteer(inputId);
-        // What follows answers the steered message: a reply of its own.
-        this.textEmitted = false;
-        this.emit("steered", inputId);
+    if (item.type === "userMessage") {
+      if (!started) return;
+      const turn = this.turn;
+      const direct = item.clientId && this.steers.get(item.clientId);
+      const manualRead =
+        direct && direct.manual && this.matchesTurn(turnId) && direct.turnId === turnId;
+      if (!manualRead && turn?.awaitingPrompt) {
+        if (!direct || !direct.manual || this.matchesTurn(turnId)) turn.awaitingPrompt = false;
         return;
       }
-      case "agentMessage": {
-        if (started) return;
-        // The text deltas did not carry: the rest of the item's text.
-        const rest = item.text.slice(this.itemText.get(item.id) ?? 0);
-        if (rest.trim()) this.text(item.id, rest);
-        return;
-      }
-      case "reasoning": {
-        if (started) return this.thinkingDelta(item.id, "", Date.now());
-        const text = (item.summary.length ? item.summary : item.content).join("\n\n").trim();
-        const start = this.itemStartedAt.get(item.id);
-        this.itemStartedAt.delete(item.id);
-        const durationMs = start == null ? undefined : Date.now() - start;
-        if (text) this.emit("event", { kind: "thinking", content: text, durationMs });
-        else if (durationMs != null)
-          this.emit("event", { kind: "thinking_delta", content: "", durationMs });
-        return;
-      }
-      case "commandExecution": {
-        if (started) return this.toolUse(item, "Bash", commandUseContent(item));
-        const exit = item.exitCode ?? 0;
-        const status = exit === 0 ? "" : ` (exit code ${exit})`;
-        const output = item.aggregatedOutput ?? "";
-        return this.toolResult(
-          item,
-          `${output || (status ? "" : "(no output)")}${status}`,
-          false,
-          item.durationMs,
-        );
-      }
-      case "fileChange":
-        if (started)
-          return this.toolUse(item, "Edit", `**Edit**\n${fenced(changeList(item.changes))}`);
-        return this.toolResult(
-          item,
-          item.status === "completed" ? "applied" : item.status,
-          item.status !== "completed",
-        );
-      case "mcpToolCall":
-        if (started) return this.toolUse(item, "MCP", `**MCP** \`${item.server}.${item.tool}\``);
-        return this.toolResult(
-          item,
-          item.error
-            ? `Error: ${item.error.message}`
-            : JSON.stringify(item.result?.structuredContent ?? item.result?.content ?? "done"),
-          !!item.error,
-          item.durationMs,
-        );
-      case "dynamicToolCall": {
-        if (started) {
-          const name = item.namespace === PANEL_NAMESPACE ? `mcp__panel__${item.tool}` : item.tool;
-          const input = (item.arguments ?? {}) as Record<string, unknown>;
-          return this.toolUse(item, name, formatToolUse({ name, input }));
-        }
-        const text = (item.contentItems ?? []).map((c) => c.text ?? "").join("\n");
-        return this.toolResult(item, text, item.success === false, item.durationMs);
-      }
-      case "webSearch":
-        if (started) return this.toolUse(item, "WebSearch", `**WebSearch** ${item.query}`);
-        return this.toolResult(item, "done");
-      case "imageView":
-        if (started) return this.toolUse(item, "ViewImage", `**ViewImage** \`${item.path}\``);
-        // The path on the call is the useful payload; the empty result still
-        // settles its timer and pairs with the tool_use in every projection.
-        return this.toolResult(item, "");
-      case "collabAgentToolCall":
-        if (started)
-          return this.toolUse(
-            item,
-            "Agent",
-            `**Agent** ${item.tool}${item.prompt ? `\n\n> ${item.prompt}` : ""}`,
-          );
-        return this.toolResult(item, "done");
-      case "subAgentActivity":
-        if (started) this.subagentActivity(item);
-        return;
-      case "contextCompaction":
-        if (!this.matchesTurn(turnId)) return;
-        if (started) {
-          this.compactionItems.add(item.id);
-          this.syncSteerTurn();
-          this.turnContext = null;
-          return;
-        }
-        this.compactionItems.delete(item.id);
+      const inputId = item.clientId
+        ? direct && (!direct.manual || manualRead) && item.clientId
+        : [...this.steers].find(([, steer]) => !steer.manual)?.[0];
+      if (!inputId) return;
+      this.removeSteer(inputId);
+      // What follows answers the steered message: a reply of its own.
+      this.projector.resetParagraphs();
+      this.emit("steered", inputId);
+      return;
+    }
+    if (item.type === "contextCompaction") {
+      const turn = this.turn;
+      if (!turn || !this.matchesTurn(turnId)) return;
+      if (started) {
+        turn.compactionItems.add(item.id);
         this.syncSteerTurn();
-        // The compacted-context update can arrive before item/completed (codex/resume).
-        this.context = this.turnContext;
-        this.emit("event", {
-          kind: "compact",
-          content: "Context compacted",
-          context: this.context,
-        });
-    }
-  }
-
-  // A subagent's card: its spawn starts it, its end ends it, and its
-  // thread's items are the card's events. A subagent sent more work is the
-  // same card going on.
-  private subagentActivity(item: Extract<ThreadItem, { type: "subAgentActivity" }>): void {
-    const taskId = item.agentThreadId;
-    const description = item.agentPath.split("/").filter(Boolean).at(-1) ?? item.agentPath;
-    const known = this.subagents.get(taskId);
-    if (item.kind === "started" && !known) {
-      this.subagents.set(taskId, { description, startedAt: Date.now(), lastText: "", done: false });
-      this.emit("event", {
-        kind: "subagent_start",
-        content: description,
-        subagent: {
-          taskId,
-          description,
-          agentType: "subagent",
-          taskType: "local_agent",
-          status: "running",
-          events: [],
-        },
+        turn.context = null;
+        return;
+      }
+      turn.compactionItems.delete(item.id);
+      this.syncSteerTurn();
+      // The compacted-context update can arrive before item/completed (codex/resume).
+      this.context = turn.context;
+      this.emitEvent({
+        kind: "compact",
+        content: "Context compacted",
+        context: this.context,
       });
-    } else if ((item.kind === "completed" || item.kind === "interrupted") && known) {
-      this.finishSubagent(taskId, known, {
-        description,
-        status: item.kind === "completed" ? "completed" : "stopped",
-      });
+      return;
     }
-  }
-
-  private finishSubagent(
-    taskId: string,
-    card: SubagentCard,
-    completion?: { description: string; status: "completed" | "stopped" },
-  ): void {
-    card.done = true;
-    this.emit("event", {
-      kind: "subagent_done",
-      content: "",
-      subagent: {
-        taskId,
-        description: completion?.description ?? card.description,
-        status: completion?.status ?? "stopped",
-        durationMs: Date.now() - card.startedAt,
-        ...(completion && card.lastText && { summary: card.lastText }),
-      },
-    });
-  }
-
-  private projectSubagentItem(threadId: string, item: ThreadItem, started: boolean): void {
-    const card = this.subagents.get(threadId);
-    if (!card) return;
-    let event: StreamEvent;
-    if (item.type === "commandExecution") {
-      event = started
-        ? toolUseEvent(item.id, "Bash", commandUseContent(item), Date.now())
-        : {
-            kind: "tool_result",
-            content: item.aggregatedOutput || "(no output)",
-            toolUseId: item.id,
-          };
-    } else if (!started && item.type === "agentMessage") {
-      const text = item.text.trim();
-      if (!text) return;
-      card.lastText = text;
-      event = { kind: "text", content: text };
-    } else return;
-    this.emit("event", {
-      kind: "subagent_progress",
-      content: "",
-      subagent: { taskId: threadId, description: "", _innerEvent: event },
-    });
+    this.projector.projectRootItem(item, started);
   }
 
   private matchesTurn(turnId: unknown): boolean {
-    return this.busy && this.turnId !== null && turnId === this.turnId;
+    return this.turn !== null && this.turn.turnId !== null && turnId === this.turn.turnId;
   }
 
   private noteTokens(usage: ThreadTokenUsage, turnId: unknown): void {
@@ -1250,11 +1110,11 @@ export class CodexSession extends EventEmitter {
     this.usage.output_tokens += last.outputTokens;
     this.usage.cache_read_tokens += last.cachedInputTokens;
     this.usage.cache_creation_tokens += last.cacheWriteInputTokens;
-    if (!this.matchesTurn(turnId)) return;
+    if (!this.turn || !this.matchesTurn(turnId)) return;
     const { inputTokens, outputTokens, reasoningOutputTokens } = last;
     // Occupancy is estimated from the request input and retained output, not
     // from billing totals. A compact-only update can have no request counts.
-    this.turnContext =
+    this.turn.context =
       isTokenCount(inputTokens) &&
       inputTokens > 0 &&
       isTokenCount(outputTokens) &&
@@ -1280,15 +1140,7 @@ export class CodexSession extends EventEmitter {
   }
 
   getContextUsage(): Promise<Record<string, unknown> | null> {
-    const c = this.context;
-    if (!c) return Promise.resolve(null);
-    return Promise.resolve({
-      totalTokens: c.tokens,
-      maxTokens: c.window,
-      percentage: (c.tokens / c.window) * 100,
-      model: this.config.model,
-      estimated: c.estimated,
-    });
+    return Promise.resolve(this.formatContextUsage(this.context, this.config.model));
   }
 
   async getUsageInfo(): Promise<Record<string, unknown> | null> {
@@ -1324,106 +1176,6 @@ export class CodexSession extends EventEmitter {
   }
 }
 
-export function codexProcessEnv(overrides?: Record<string, string>): NodeJS.ProcessEnv {
-  const env = { ...process.env, ...overrides };
-  if (env.OPENAI_API_KEY && !env.CODEX_API_KEY) env.CODEX_API_KEY = env.OPENAI_API_KEY;
-  return env;
-}
-
-function codexTerminalError(error: TurnError | null, notice: TurnError | null): StreamEvent {
-  const content = `[Codex error] ${errorText(error?.message)}`;
-  const transient =
-    classifyNetworkFailure({
-      backend: "codex",
-      codexErrorInfo: error?.codexErrorInfo ?? notice?.codexErrorInfo,
-      errorMessage: error?.message,
-    }) === "transient";
-  return { kind: "error", content, ...(transient && { networkFailure: true }) };
-}
-
-// A backend error codex passes on as the response body: its message.
-function errorText(message: string | undefined): string {
-  if (!message) return "Turn failed";
-  try {
-    const body = JSON.parse(message) as { detail?: unknown; error?: { message?: unknown } };
-    const text = body.detail ?? body.error?.message;
-    if (typeof text === "string") return text;
-  } catch {
-    // plain text
-  }
-  return message;
-}
-
-// The panel's limit types: a window of up to a day is the short one.
-function windowType(w: RateLimitWindow): "five_hour" | "seven_day" {
-  return (w.windowDurationMins ?? 0) <= 24 * 60 ? "five_hour" : "seven_day";
-}
-
-function toolUseEvent(toolUseId: string, toolName: string, content: string, startedAt: number) {
-  return { kind: "tool_use" as const, toolName, content, toolUseId, startedAt };
-}
-
-function commandUseContent(item: Extract<ThreadItem, { type: "commandExecution" }>): string {
-  return `**Bash**\n${fenced(commandText(item), "bash")}`;
-}
-
-// What the model ran, without the shell codex wraps it in.
-function commandText(item: Extract<ThreadItem, { type: "commandExecution" }>): string {
-  const actions = item.commandActions ?? [];
-  if (actions.length === 1) return actions[0].command;
-  const wrapped = /^\/bin\/(?:ba|z)?sh -lc '(.*)'$/s.exec(item.command);
-  return wrapped ? wrapped[1].replace(/'\\''/g, "'") : item.command;
-}
-
-function changeList(changes: Array<{ path: string; kind: { type: string } }>): string {
-  const mark = (t: string) => (t === "add" ? "+" : t === "delete" ? "-" : "~");
-  return changes.map((c) => `${mark(c.kind.type)} ${c.path}`).join("\n");
-}
-
-// Account probes share a short-lived app-server and never open a thread.
-async function probeAccount<Response, Result>(
-  createTransport: () => Transport,
-  timeoutMs: number,
-  request: {
-    method: string;
-    params: unknown;
-    project: (response: Response) => Result;
-    onError: (error: unknown) => Result;
-  },
-  signal?: AbortSignal,
-): Promise<Result> {
-  let transport: Transport | undefined;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let cancel!: () => void;
-  const interrupted = new Promise<never>((_, reject) => {
-    cancel = () => reject(new Error("Codex account probe timed out"));
-    timer = setTimeout(cancel, timeoutMs);
-    timer.unref?.();
-    signal?.addEventListener("abort", cancel, { once: true });
-  });
-  const attempt = async () => {
-    transport = createTransport();
-    const client = new AppServerClient(transport, {
-      notification: () => {},
-      request: () => Promise.reject(new Error("not answered")),
-      close: () => {},
-    });
-    await client.initialize();
-    signal?.throwIfAborted();
-    const response = await client.request<Response>(request.method, request.params);
-    return request.project(response);
-  };
-  try {
-    return await Promise.race([attempt(), interrupted]);
-  } catch (error) {
-    return request.onError(error);
-  } finally {
-    clearTimeout(timer);
-    signal?.removeEventListener("abort", cancel);
-    transport?.close();
-  }
-}
-
 // The account's Codex limits without a turn: account/rateLimits/read on a
 // short-lived app-server costs no quota. Null without a ChatGPT login.
 export async function readCodexRateLimits(
@@ -1431,28 +1183,7 @@ export async function readCodexRateLimits(
   signal?: AbortSignal,
 ): Promise<RateLimitSnapshot | null> {
   if (signal?.aborted || CodexSession.hooks?.transport) return null;
-  return probeAccount<{ rateLimits: RateLimitSnapshot }, RateLimitSnapshot | null>(
-    () => spawnAppServer({ cwd: os.tmpdir(), env }),
-    15_000,
-    {
-      method: "account/rateLimits/read",
-      params: { excludeResetCreditDetails: true },
-      project: (res) => res.rateLimits,
-      onError: () => null,
-    },
-    signal,
-  );
-}
-
-export type CodexAuthStatus = "authenticated" | "unauthenticated" | "unavailable" | "error";
-
-export interface CodexAuthState {
-  cliAvailable: boolean;
-  authenticated: boolean;
-  status: CodexAuthStatus;
-  accountType?: string | null;
-  error?: string;
-  checkedAt: number;
+  return probeCodexRateLimits(env, signal);
 }
 
 // Probe Codex CLI authentication without starting a thread or spending quota.
@@ -1464,39 +1195,5 @@ export async function probeCodexAuth(
     codexBinary?: () => string;
   },
 ): Promise<CodexAuthState> {
-  const failure = (status: "unavailable" | "error", error: unknown): CodexAuthState => ({
-    cliAvailable: status !== "unavailable",
-    authenticated: false,
-    status,
-    accountType: null,
-    error: error instanceof Error ? error.message : String(error),
-    checkedAt: Date.now(),
-  });
-  if (opts?.codexBinary || !opts?.transport) {
-    try {
-      (opts?.codexBinary ?? codexBinary)();
-    } catch (error) {
-      return failure("unavailable", error);
-    }
-  }
-
-  return probeAccount<GetAccountResponse, CodexAuthState>(
-    () => (opts?.transport ? opts.transport() : spawnAppServer({ cwd: os.tmpdir(), env })),
-    opts?.timeoutMs ?? 5_000,
-    {
-      method: "account/read",
-      params: { refreshToken: false },
-      project: (res) => {
-        const authenticated = res?.account != null || res?.requiresOpenaiAuth === false;
-        return {
-          cliAvailable: true,
-          authenticated,
-          status: authenticated ? "authenticated" : "unauthenticated",
-          accountType: res?.account?.type ?? null,
-          checkedAt: Date.now(),
-        };
-      },
-      onError: (error) => failure("error", error),
-    },
-  );
+  return probeCodexAccount(env, opts);
 }

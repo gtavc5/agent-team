@@ -2,14 +2,19 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { StrictMode, type ReactNode } from "react";
 import { act } from "@testing-library/react";
 import {
-  useServer,
   PROBE_TIMEOUT_MS,
   HEARTBEAT_MS,
   HIDDEN_FLUSH_MS,
+  ServerClient,
+} from "../src/state/serverClient";
+import { RECONNECT_DELAY_MS, WsTransport, resolveWsUrl } from "../src/state/wsTransport";
+import {
+  AUTO_RELOAD,
+  AUTO_RELOAD_TARGET,
   type Message,
   type StreamEvent,
   type Workspace,
-} from "../src/state/useServer";
+} from "../src/domain/client";
 import { FakeSocket, initFrame, messagePage } from "./fakeSocket";
 import {
   message,
@@ -25,6 +30,7 @@ import {
   openSocket,
   receive,
   setVisibility,
+  type TestServerHandle,
 } from "./helpers/stateTestKit";
 
 const init = initFrame([]);
@@ -145,6 +151,7 @@ it("finishes a turn with pending stream events, final thinking and context", () 
   // No frame between the child updates and message_done.
   receive(
     ws,
+    streamFrame({ kind: "text_delta", content: " stale" }),
     streamFrame(start),
     streamFrame(subagentEvent("subagent_enrichment", "t", trace)),
     replyDone({
@@ -157,6 +164,7 @@ it("finishes a turn with pending stream events, final thinking and context", () 
   expect([reply().liveThinking, reply().liveThinkingSince]).toEqual([undefined, undefined]);
   expect(reply()).toMatchObject({
     status: "done",
+    content: "ok",
     thinking,
     effort: "medium",
     context,
@@ -171,10 +179,9 @@ describe("snapshot replies after events still waiting for a frame", () => {
       const { result, ws } = connected();
       receive(ws, initialLivePage());
       const call = { kind: "tool_use", content: "**Read** a", toolUseId: "t1" };
-      if (type === "workspace_messages")
-        receive(ws, streamFrame({ kind: "text_delta", content: " world" }));
       receive(
         ws,
+        streamFrame({ kind: "text_delta", content: " world" }),
         streamFrame(call),
         type === "workspace_messages"
           ? workspacePage([liveMessage({ content: "Hello world", events: [call] })])
@@ -182,7 +189,7 @@ describe("snapshot replies after events still waiting for a frame", () => {
       );
       frame();
       expect(result.current.workspaces[0].messages[0]).toMatchObject({
-        content: type === "workspace_messages" ? "Hello world" : "Hello",
+        content: "Hello world",
         events: [call],
       });
     },
@@ -322,12 +329,60 @@ describe("connection attempts", () => {
       const attempt = latestSocket();
       expect(attempt).not.toBe(ws);
       expect(attempt.readyState).toBe(FakeSocket.CONNECTING);
+      // Late events from the detached socket cannot settle the replacement probe or reconnect.
+      act(() => {
+        ws.receive(pong);
+        ws.onclose?.();
+      });
       if (opens) act(() => openSnapshot(attempt));
       advanceTime(PROBE_TIMEOUT_MS);
       expect(attempt.readyState).toBe(opens ? FakeSocket.OPEN : FakeSocket.CLOSED);
       expect(latestSocket() === attempt).toBe(opens);
+      expect(FakeSocket.instances).toHaveLength(opens ? 2 : 3);
     },
   );
+
+  it("invokes onVisible before probing (only when visible) and stops/restarts cleanly with monotonic epoch", async () => {
+    const [onOpen, onClose, onVisible] = [vi.fn(), vi.fn(), vi.fn()];
+    const t = new WsTransport({ onOpen, onClose, onFrame: vi.fn(), onVisible });
+    const open = () => (t.start(), latestSocket().open(), latestSocket());
+    const fireVisible = (ev: "visible" | "pageshow" | "online") =>
+      ev === "visible" ? setVisibility("visible") : window.dispatchEvent(new Event(ev));
+    try {
+      const first = open();
+      expect(first.url).toBe(resolveWsUrl());
+      setVisibility("hidden");
+      vi.advanceTimersByTime(HEARTBEAT_MS);
+      expect([onVisible.mock.calls.length, first.frames()]).toEqual([0, []]);
+      const refresh = { type: "refresh_quota", force: false };
+      onVisible.mockImplementation(() => t.send(refresh));
+      for (const ev of ["visible", "pageshow", "online"] as const) {
+        fireVisible(ev);
+        expect(first.frames().slice(-2)).toEqual([refresh, { type: "ping" }]);
+        first.receive(pong);
+      }
+      t.probe();
+      const waiters = [t.waitForProbe(), t.waitForProbe()];
+      t.stop();
+      await Promise.all(waiters);
+      first.onclose?.();
+      for (const ev of ["visible", "pageshow", "online"] as const) fireVisible(ev);
+      expect([first.readyState, vi.getTimerCount(), onClose.mock.calls.length]).toEqual([
+        FakeSocket.CLOSED,
+        0,
+        0,
+      ]);
+      expect(onVisible).toHaveBeenCalledTimes(3);
+      open().drop();
+      t.stop();
+      vi.advanceTimersByTime(RECONNECT_DELAY_MS);
+      expect(FakeSocket.instances).toHaveLength(2);
+      open();
+      expect([onOpen.mock.calls, t.getEpoch()]).toEqual([[[1], [2], [3]], 3]);
+    } finally {
+      t.stop();
+    }
+  });
 
   it("does not reconnect after unmounting", () => {
     const { ws, unmount } = connected();
@@ -342,7 +397,7 @@ describe("connection attempts", () => {
 describe("history pages", () => {
   const settled = (timestamp: number, patch: Partial<Message> = {}) =>
     message(`m${timestamp}`, { timestamp, ...patch });
-  const ids = (r: { current: ReturnType<typeof useServer> }) =>
+  const ids = (r: { current: TestServerHandle }) =>
     r.current.workspaces[0].messages.map((m) => m.id);
 
   it("does not take an older page as the history of an archived workspace", () => {
@@ -453,5 +508,125 @@ describe("history pages", () => {
       queued: false,
       unread: 3,
     });
+  });
+});
+
+describe("buildId auto-reload", () => {
+  const originalLocation = window.location;
+  let reloadMock: ReturnType<typeof vi.fn>;
+
+  function setBuildMeta(buildId: string | null) {
+    document.querySelector('meta[name="yaat-build"]')?.remove();
+    if (buildId !== null) {
+      const meta = document.createElement("meta");
+      meta.setAttribute("name", "yaat-build");
+      meta.setAttribute("content", buildId);
+      document.head.appendChild(meta);
+    }
+  }
+
+  beforeEach(() => {
+    sessionStorage.clear();
+    setBuildMeta(null);
+    reloadMock = vi.fn();
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: { ...originalLocation, reload: reloadMock },
+    });
+  });
+
+  afterEach(() => {
+    setBuildMeta(null);
+    sessionStorage.clear();
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: originalLocation,
+    });
+  });
+
+  it("reloads immediately on cold start when HTML buildId differs from first init buildId", () => {
+    setBuildMeta("build-old");
+    const client = new ServerClient({ mode: "live" });
+    client.handleServerMessage({ ...initFrame([W]), buildId: "build-new" });
+
+    expect(reloadMock).toHaveBeenCalledTimes(1);
+    expect(sessionStorage.getItem(AUTO_RELOAD)).toBe("1");
+    expect(sessionStorage.getItem(AUTO_RELOAD_TARGET)).toBe("build-new");
+    expect(client.getState().workspaces).toEqual([]);
+  });
+
+  it("prevents an infinite reload loop when stale HTML persists after reloading for the same target, and resets once matched", () => {
+    setBuildMeta("build-old");
+    sessionStorage.setItem(AUTO_RELOAD_TARGET, "build-new");
+
+    const staleClient = new ServerClient({ mode: "live" });
+    staleClient.handleServerMessage({ ...initFrame([W]), buildId: "build-new" });
+
+    expect(reloadMock).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem(AUTO_RELOAD)).toBeNull();
+    expect(sessionStorage.getItem(AUTO_RELOAD_TARGET)).toBe("build-new");
+    expect(staleClient.getState().workspaces).toEqual([W]);
+
+    // A later deploy to a newer build still triggers a single reload attempt.
+    staleClient.handleServerMessage({ ...initFrame([W]), buildId: "build-newer" });
+    expect(reloadMock).toHaveBeenCalledTimes(1);
+    expect(sessionStorage.getItem(AUTO_RELOAD)).toBe("1");
+    expect(sessionStorage.getItem(AUTO_RELOAD_TARGET)).toBe("build-newer");
+
+    // Rolling back to the already-loaded HTML buildId does not reload and clears the loop guard.
+    reloadMock.mockClear();
+    sessionStorage.removeItem(AUTO_RELOAD);
+    sessionStorage.setItem(AUTO_RELOAD_TARGET, "build-new");
+    const rollbackClient = new ServerClient({ mode: "live" });
+    rollbackClient.handleServerMessage({ ...initFrame([W]), buildId: "build-new" });
+    rollbackClient.handleServerMessage({ ...initFrame([W]), buildId: "build-old" });
+    expect(reloadMock).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem(AUTO_RELOAD_TARGET)).toBeNull();
+
+    // Once the served HTML matches the server buildId, the loop guard clears.
+    reloadMock.mockClear();
+    sessionStorage.removeItem(AUTO_RELOAD);
+    sessionStorage.setItem(AUTO_RELOAD_TARGET, "build-newer");
+    setBuildMeta("build-newer");
+    const freshClient = new ServerClient({ mode: "live" });
+    freshClient.handleServerMessage({ ...initFrame([W]), buildId: "build-newer" });
+
+    expect(reloadMock).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem(AUTO_RELOAD_TARGET)).toBeNull();
+    expect(freshClient.getState().workspaces).toEqual([W]);
+  });
+
+  it("avoids an unguarded reload loop when sessionStorage throws on stale HTML", () => {
+    setBuildMeta("build-old");
+    const setItemSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("QuotaExceededError");
+    });
+    try {
+      const client = new ServerClient({ mode: "live" });
+      client.handleServerMessage({ ...initFrame([W]), buildId: "build-new" });
+
+      expect(reloadMock).not.toHaveBeenCalled();
+      expect(client.getState().workspaces).toEqual([W]);
+    } finally {
+      setItemSpy.mockRestore();
+    }
+  });
+
+  it("does not reload on first connect when HTML buildId matches or is absent, and still reloads on subsequent mismatch", () => {
+    for (const initialMeta of ["build-1", null, ""]) {
+      reloadMock.mockClear();
+      sessionStorage.clear();
+      setBuildMeta(initialMeta);
+
+      const client = new ServerClient({ mode: "live" });
+      client.handleServerMessage({ ...initFrame([W]), buildId: "build-1" });
+      expect(reloadMock).not.toHaveBeenCalled();
+      expect(client.getState().workspaces).toEqual([W]);
+
+      client.handleServerMessage({ ...initFrame([W]), buildId: "build-2" });
+      expect(reloadMock).toHaveBeenCalledTimes(1);
+      expect(sessionStorage.getItem(AUTO_RELOAD)).toBe("1");
+      expect(sessionStorage.getItem(AUTO_RELOAD_TARGET)).toBe("build-2");
+    }
   });
 });

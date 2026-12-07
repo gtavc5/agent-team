@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { TelemetryBatch } from "../../shared/telemetry";
-import { configureTelemetry, recordTelemetry } from "../src/telemetry";
+import { configureTelemetry, recordTelemetry } from "../src/ui/telemetry";
 import { deferred } from "./helpers/deferred";
 const post = vi.fn<typeof fetch>();
 const beacon = vi.fn<(url: string, body: Blob) => boolean>();

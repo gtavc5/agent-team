@@ -1,9 +1,10 @@
-import { tWorkspace, useWorkspaceT } from "../i18n/workspace";
-import { t } from "../i18n/chat";
+import { useLocaleOverride, setLocaleOverride } from "../ui/i18n/core";
+import { tWorkspace, useWorkspaceT } from "../ui/i18n/workspace";
+import { t } from "../ui/i18n/chat";
 import { useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import type { SystemStatus } from "../state/useServer";
-import { formatBytes } from "../format";
-import { Icon } from "../panels/Icon";
+import type { SystemStatus } from "../domain/client";
+import { formatBytes } from "../ui/format";
+import { Icon } from "../ui/Icon";
 import { SidebarDisclosure } from "./SidebarDisclosure";
 import { quotaTone } from "./quota";
 import { usePush } from "./usePush";
@@ -42,7 +43,7 @@ const STATUS_COLORS = { danger: "var(--error)", warn: "var(--warning)", normal: 
 function StatusBar({ label, pct, extra }: { label: string; pct: number; extra?: string }) {
   return (
     <div className="status-item">
-      <span className="status-label">{label}</span>
+      <span className="clip status-label">{label}</span>
       <span className="status-value">
         <span
           className="status-bar"
@@ -57,7 +58,10 @@ function StatusBar({ label, pct, extra }: { label: string; pct: number; extra?: 
             style={{ width: `${pct}%`, background: STATUS_COLORS[quotaTone(pct)] }}
           />
         </span>
-        <span className="status-pct">{extra ?? `${pct}%`}</span>
+        <span className="status-pct" title={extra}>
+          {extra && <span className="status-full">{extra}</span>}
+          <span className={extra ? "status-compact" : undefined}>{pct}%</span>
+        </span>
       </span>
     </div>
   );
@@ -121,6 +125,7 @@ export function SidebarDebug({
   const tr = useWorkspaceT();
   const push = usePush(connected);
   const debug = new URLSearchParams(window.location.search).get("debug") === "1";
+  const localeOverride = useLocaleOverride();
   const [debugOpen, setDebugOpen] = useState(debug);
   const [health, setHealth] = useState<"unknown" | "healthy" | "unhealthy">("unknown");
   const [snapshot, setSnapshot] = useState<SnapshotState>({ phase: "idle" });
@@ -243,7 +248,7 @@ export function SidebarDebug({
   return (
     <>
       <div className="sidebar-header">
-        <span className="sidebar-title">
+        <span className="sidebar-title clip">
           <span>{tr("workspaces")}</span>{" "}
           {!connected && <span className="disconnected">{tr("offline")}</span>}
         </span>
@@ -308,6 +313,22 @@ export function SidebarDebug({
         role="group"
         aria-label={tr("debugTools")}
       >
+        <select
+          className="sidebar-language"
+          aria-label={tr("displayLanguage")}
+          value={localeOverride ?? ""}
+          onChange={({ currentTarget: { value } }) =>
+            setLocaleOverride(value === "en" || value === "zh-CN" ? value : null)
+          }
+        >
+          <option value="">{tr("serverLanguage")}</option>
+          <option lang="en" value="en">
+            English
+          </option>
+          <option lang="zh-CN" value="zh-CN">
+            简体中文
+          </option>
+        </select>
         {status && (
           <span
             key={status.source}

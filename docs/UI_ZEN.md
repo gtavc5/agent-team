@@ -14,16 +14,14 @@
 
 ## Vocabulary & Reference Map
 
-- **Type scale:** list, sidebar, side-panel, and board text uses `--fs-name`, `--fs-text`, `--fs-meta`, and `--fs-tag` (with mobile step-up in `@media (max-width: 768px), (max-height: 500px)`) in `webview/src/styles.css`.
+- **Type scale:** list, sidebar, side-panel, and board text uses `--fs-name`, `--fs-text`, `--fs-meta`, and `--fs-tag` (with mobile step-up in `@media (max-width: 768px), (max-height: 500px)`) in `webview/src/ui/base.css`.
 - **Host surfaces:**
-  - Inline reading-stream expansion: `EventItem` and `SubAgentItem` in `webview/src/chat/messages.tsx`.
-  - Companion files, diffs, and entities: `SidePanel` (`.side-panel` in `webview/src/styles.css`, `webview/src/panels/SidePanel.tsx`), such as `FilesPanel` (`webview/src/panels/FilesPanel.tsx`) and `ChangesList` / `DiffView` (`webview/src/panels/ChangesView.tsx`).
-  - Blocking tasks only (confirmations and required input): `DialogFrame` (`.dialog` in `webview/src/styles.css`, `webview/src/workspace/DialogFrame.tsx`).
-- **Controls:**
-  - Inline low-noise actions: `.btn-inline`, `.panel-btn` in `webview/src/styles.css`.
-  - Standalone form, primary, and destructive actions: `.btn-primary`, `.btn-secondary`, `.btn-danger`, `.btn-ghost` in `webview/src/styles.css`.
-  - Filters: `FilterChip` (`.bp-chip`) in `webview/src/project/parts.tsx`.
-- **Optical & touch geometry:** expand mobile touch hit targets without bloating card padding (`.ap-toggle` in `webview/src/styles.css`), evaluated by visible marks and state-specific boundaries rather than invisible hit boxes.
+  - Inline reading-stream expansion: `EventItem` in `webview/src/chat/EventItem.tsx` and `SubAgentItem` in `webview/src/chat/TimelineCards.tsx`.
+  - Companion files, diffs, and entities: `SidePanel` (`.side-panel` in `webview/src/panels/panel-shell.css`, `webview/src/panels/SidePanel.tsx`), such as `FilesPanel` (`webview/src/panels/FilesPanel.tsx`) and `ChangesList` / `DiffView` (`webview/src/panels/ChangesView.tsx`).
+  - Blocking tasks only (confirmations and required input): `DialogFrame` (`.dialog` in `webview/src/workspace/dialogs.css`, `webview/src/workspace/DialogFrame.tsx`).
+- **Controls & cascade:** `@layer base, primitives;` in `webview/src/ui/base.css` resets native `<button>` and `:focus-visible` defaults at zero specificity, places shared `.btn-inline`, `.btn-primary`, `.btn-secondary`, `.btn-danger`, `.btn-ghost`, `.clip`, and `.sealed-badge` in `webview/src/ui/controls.css` (`@layer primitives`), and leaves subsystem stylesheets unlayered so component rules always outrank primitives regardless of bundle order. Filters use `FilterChip` (`.bp-chip`) in `webview/src/project/parts.tsx`, and panels use `.panel-btn` in `webview/src/panels/panel-shell.css`.
+- **Compositor motion:** tactile button press (`--press-scale`), `@starting-style` overlay/popover entry, and caret rotation (`transform`) run on `--motion-press`, `--motion-quick`, `--motion-fade`, `--ease-out`, and `--ease-spring` in `webview/src/ui/base.css` (disabled in `@media (prefers-reduced-motion: reduce)`), without animating layout height in the reading stream.
+- **Optical & touch geometry:** expand mobile touch hit targets without bloating card padding (`.ap-toggle` in `webview/src/panels/agents.css`), evaluated by visible marks and state-specific boundaries rather than invisible hit boxes.
 - **Nested flatness:** strip inner background tint inside already-tinted status containers (`background: transparent` inside `.subagent-item` via `.subagent-item .subagent-item` and `.subagent-details` rules), while un-tinted containers like `.ap-session` may still distinguish inner focus blocks such as `.ap-work`.
 
 ## Engineering Loop

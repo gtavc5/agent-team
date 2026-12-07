@@ -1,14 +1,18 @@
+import { QUOTA_STALE_AFTER, type QuotaState } from "../../../shared/quota";
 import { deferred } from "./helpers/async";
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
 import * as fs from "fs";
 import * as path from "path";
+import { execFileSync } from "node:child_process";
 import { standaloneToolset } from "../../src/project/tools";
+import { initializePrivateStorage, yaatLayout } from "../../src/storage/layout";
 import { SETTLE_MS, START_SPACING_MS, awaitsUser } from "../../src/project/manager";
 import { MCP_TEXT_LIMIT } from "../../src/session/types";
 import { Workspace } from "../../src/workspace/workspace";
 import { historyOf, saveIndex, saveWorkspace, loadAll } from "../../src/workspace/state";
 import { FakeHost, FakeSession } from "./fakes";
-import { HostRegistry } from "../../src/session/host";
+import { createWorkspace } from "./helpers/workspace-fixture";
+import { checkoutGitEnv } from "./helpers/checkout-git";
 import { setupProjects as setup, tick, useRecoveryClock, withTask } from "./projectHarness";
 import {
   setupTaskWorkerProject,
@@ -59,13 +63,208 @@ function workerCommands(
   return {
     message: messageWorker(call, lead, worker),
     stop: () => call(lead, "stop_session", { session_id: worker.id }),
-    archive: () => call(lead, "archive_session", { session_id: worker.id }),
+    archive: () => call(lead, "manage_session", { action: "archive", session_id: worker.id }),
     finish: (summary: string, context?: string) =>
-      call(worker, "finish_task", { summary, ...(context !== undefined && { context }) }),
+      call(worker, "finish_task", { summary, ...(context !== undefined && { progress: context }) }),
   };
 }
 
+describe("project status", () => {
+  it("fronts the same live quota snapshot for leads and reporting workers", async () => {
+    const h = setup();
+    const { lead } = h.create("project");
+    const worker = await startWorker(h, lead, workerTask);
+    expect(await h.call(lead, "project_status")).not.toContain("## Quota");
+    const now = Date.UTC(2026, 11, 6, 12);
+    const observedAt = now - 42_000;
+    const quota: QuotaState = {
+      refreshing: false,
+      rows: [
+        {
+          provider: "codex",
+          name: "Codex",
+          availability: "available",
+          observedAt,
+          windows: [{ label: "5h", usedPct: 25.5, resetsAt: now + 3_600_000 }],
+        },
+        {
+          provider: "kimi",
+          name: "",
+          availability: "unavailable",
+          reason: "waiting for Pi session",
+          observedAt,
+          windows: [],
+        },
+      ],
+    };
+    h.host.quotaState = () => quota;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      const leadStatus = await h.call(lead, "project_status");
+      const workerStatus = await h.call(worker, "project_status");
+      const section = (status: string) => status.match(/## Quota\n[^]*?(?=\n\n##)/)?.[0];
+      expect(section(leadStatus)).toBe(section(workerStatus));
+      expect(section(leadStatus)).toBe(
+        "## Quota\n- Codex (codex): 5h: 74.5% remaining, resets 2026-12-06T13:00:00.000Z (observed 42s ago)\n- kimi: unavailable (waiting for Pi session)",
+      );
+      expect(leadStatus.indexOf("## Quota")).toBeLessThan(leadStatus.indexOf("## Dispatch"));
+      expect(workerStatus).not.toContain("## Dispatch");
+      clock.mockReturnValue(observedAt + QUOTA_STALE_AFTER + 1);
+      expect(await h.call(worker, "project_status")).toContain("(observed 900s ago, stale)");
+      quota.rows[0].availability = "unavailable";
+      quota.rows[0].reason = "usage unavailable";
+      expect(await h.call(worker, "project_status")).toContain(
+        "Codex (codex): unavailable (usage unavailable); last known 5h: 74.5% remaining, resets 2026-12-06T13:00:00.000Z (observed 900s ago, stale)",
+      );
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("shows exact dispatch effort choices ahead of worktrees and sessions", async () => {
+    const h = setup();
+    h.host.modelOptions = () => [
+      { id: "mock/levels", label: "Levels", backend: "pi", effortLevels: ["low", "high", "max"] },
+      { id: "mock/none", label: "None", backend: "pi", effortLevels: [] },
+      { id: "mock/unknown", label: "Unknown", backend: "pi" },
+    ];
+    const { lead } = h.create("project");
+    const status = await h.call(lead, "project_status");
+    expect(status).toMatch(
+      /## Dispatch[^]*- mock\/levels \(low, high, max\)[^]*- mock\/none \(no effort\)[^]*- mock\/unknown \(effort unknown\)\n\n## Worktrees[^]*## Sessions/,
+    );
+  });
+
+  it("counts archived workers and preserves the full live worker row", async () => {
+    const h = setup();
+    const { lead } = h.create("project");
+    const live = await startWorker(h, lead, { ...workerTask, title: "Live worker" });
+    const archived = await startWorker(h, lead, { ...workerTask, title: "Archived worker" });
+    archived.archivedAt = Date.now();
+    const status = await h.call(lead, "project_status");
+    expect(status).toContain(`- ${live.id} "Live worker" in ${live.cwd} — `);
+    expect(status).toContain("Archived sessions: 1 (use read_session");
+    expect(status).not.toContain(archived.id);
+    expect(status).not.toContain("Archived worker");
+  });
+});
+
 describe("project role toolsets", () => {
+  it("shares private instructions across a project checkout and linked worktree by role", () => {
+    const h = setup();
+    const git = (...args: string[]) =>
+      execFileSync("git", args, { cwd: h.root, env: checkoutGitEnv(h.base), stdio: "pipe" });
+    const repoInstructions = "Repository instructions\n";
+    fs.writeFileSync(path.join(h.root, "AGENTS.md"), repoInstructions);
+    git("init", "-q");
+    git("add", "AGENTS.md");
+    git("-c", "user.name=YAAT", "-c", "user.email=test@example.test", "commit", "-qm", "init");
+    const worktree = path.join(h.base, "linked");
+    git("worktree", "add", "--detach", worktree);
+    const { project, lead } = h.create("project");
+    const other = h.create("other").lead;
+    const file = path.join(yaatLayout(h.base).projectDir(project.id), "AGENTS.md");
+    fs.writeFileSync(file, "Private project instructions");
+    const workerLink = { projectId: project.id, role: "worker" as const };
+    const worker = h.host.createWorkspace("worker", worktree, workerLink);
+    const own = new Workspace("own", "own", "repo", "local", worktree, h.registry);
+    h.manager.restored(own);
+    expect(own.projectLink).toEqual({ ...workerLink, unreported: true });
+    for (const workspace of [lead, worker, own]) {
+      expect(h.manager.toolsFor(workspace).instructions).toContain(
+        `<project_local_instructions>\nProject-local instructions from ${file}`,
+      );
+      expect(h.manager.toolsFor(workspace).instructions).toContain(
+        "Private project instructions\n</project_local_instructions>",
+      );
+    }
+    const isolated = h.host.createWorkspace("isolated", worktree, {
+      ...workerLink,
+      isolated: true,
+    });
+    const isolatedOwn = h.host.createWorkspace("isolated own", worktree, {
+      ...workerLink,
+      isolated: true,
+      unreported: true,
+    });
+    const standalone = new Workspace(
+      "standalone",
+      "standalone",
+      "repo",
+      "local",
+      h.root,
+      h.registry,
+    );
+    for (const workspace of [other, isolated, isolatedOwn, standalone])
+      expect(h.manager.toolsFor(workspace).instructions).not.toContain(
+        "<project_local_instructions>",
+      );
+    for (const checkout of [h.root, worktree])
+      expect(fs.readFileSync(path.join(checkout, "AGENTS.md"), "utf8")).toBe(repoInstructions);
+  });
+
+  it("enforces the raw UTF-8 byte limit and reports unreadable instructions safely", () => {
+    const h = setup();
+    const { lead, project } = h.create("project");
+    const set = h.manager.toolsFor(lead);
+    const file = path.join(yaatLayout(h.base).projectDir(project.id), "AGENTS.md");
+    const baseline = set.instructions;
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      for (const text of ["", " \t\n\u3000"]) {
+        fs.writeFileSync(file, text);
+        expect(set.instructions).toBe(baseline);
+      }
+      const exact = "规".repeat(1365) + "\n";
+      expect(Buffer.byteLength(exact)).toBe(4096);
+      fs.writeFileSync(file, exact);
+      expect(set.instructions).toContain(exact);
+      expect(warning).not.toHaveBeenCalled();
+      fs.writeFileSync(file, exact + "x");
+      const oversized = set.instructions;
+      expect(oversized).toContain(`Skipped ${file}: it exceeds the 4096-byte limit`);
+      expect(oversized).not.toContain("规");
+      expect(warning).toHaveBeenCalledOnce();
+
+      fs.writeFileSync(file, Buffer.from([0xff]));
+      expect(set.instructions).toContain(
+        `Skipped ${file}: expected a readable, regular UTF-8 file.`,
+      );
+      fs.unlinkSync(file);
+      fs.mkdirSync(file);
+      expect(set.instructions).toContain(
+        `Skipped ${file}: expected a readable, regular UTF-8 file.`,
+      );
+      expect(warning).toHaveBeenCalledTimes(3);
+      fs.rmdirSync(file);
+
+      const external = path.join(h.root, "AGENTS.md");
+      fs.writeFileSync(external, "External content", { mode: 0o644 });
+      fs.linkSync(external, file);
+      expect(() => initializePrivateStorage(yaatLayout(h.base))).not.toThrow();
+      const rejected = set.instructions;
+      expect(rejected).toContain(`Skipped ${file}: expected a readable, regular UTF-8 file.`);
+      expect(rejected).not.toContain("External content");
+      fs.unlinkSync(file);
+
+      if (process.platform !== "win32") {
+        fs.symlinkSync(path.join(h.root, "missing.md"), file);
+        expect(set.instructions).toContain(
+          `Skipped ${file}: expected a readable, regular UTF-8 file.`,
+        );
+        fs.unlinkSync(file);
+        if (process.getuid?.() !== 0) {
+          fs.writeFileSync(file, "Unreadable content", { mode: 0o000 });
+          expect(set.instructions).toContain(
+            `Skipped ${file}: expected a readable, regular UTF-8 file.`,
+          );
+        }
+      }
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
   it("layers guidance for Lead and reporting workers over shared judgment and language", async () => {
     const h = setup();
     h.host.userLanguage = () => "Icelandic";
@@ -104,13 +303,22 @@ describe("project role toolsets", () => {
           set.instructions,
         ),
       ).toBe(set === leadTools);
-      expect(/stop and use report_progress.*ask the user—not the lead/.test(set.instructions)).toBe(
+      expect(
+        /Use report_progress only when the lead must act.*ask the user—not the lead/.test(
+          set.instructions,
+        ),
+      ).toBe(set === workerTools || set === isolatedTools);
+      expect(/Do not send status updates or milestones to the lead/.test(set.instructions)).toBe(
         set === workerTools || set === isolatedTools,
       );
       for (const t of set.tools) expect(t.description.length, t.name).toBeLessThan(MCP_TEXT_LIMIT);
     }
     const startDesc = leadTools.tools.find((t) => t.name === "start_session")!.description;
     expect(startDesc).toMatch(/root cause is the deliverable.*needs no feature branch/);
+    const progressDesc = workerTools.tools.find((t) => t.name === "report_progress")!.description;
+    expect(progressDesc).toMatch(
+      /broken premise, blocker, or unresolved task ambiguity.*never send status updates or milestones/,
+    );
     // Measure the prompt, not the host's TMPDIR prefix. Keep project/notes paths in the budget.
     const size = (text: string) => text.replaceAll(h.base, `/tmp/${path.basename(h.base)}`).length;
     const assertPromptBudget = (role: "lead" | "worker", length: number, cap: number) => {
@@ -134,9 +342,8 @@ describe("project role toolsets", () => {
     expect(tools).toContain("read_session");
     for (const forbidden of [
       "start_session",
-      "message_session",
+      "manage_session",
       "stop_session",
-      "archive_session",
       "delete_objective",
     ]) {
       expect(tools).not.toContain(forbidden);
@@ -169,8 +376,74 @@ describe("ProjectManager", () => {
     );
     expect(createWorkspace).not.toHaveBeenCalled();
     const tool = session(lead).panelTools!.tools.find((t) => t.name === "start_session")!;
-    expect(tool.description).toContain('Presets: "Offline" (mock/offline).');
-    expect(tool.description).not.toContain('"Scout"');
+    const status = await call(lead, "project_status");
+    expect(tool.description).not.toContain("Presets:");
+    expect(status).toContain('Presets: "Offline" (mock/offline).');
+    expect(status).not.toContain('"Scout"');
+  });
+
+  it("shares the configured default for Lead and workers, but honors worker preset and request overrides", async () => {
+    const h = setup();
+    const fallback = "gpt-6.2-sol[1m]";
+    const configured = "gpt-6.2-astra[1m]";
+    h.host.modelOptions = () =>
+      [fallback, configured].map((id) => ({ id, label: id, backend: "codex" }));
+    h.host.projectDefaults = () => ({
+      model: configured,
+      effort: "high",
+      lead_name: "Coordinator",
+    });
+    h.host.agentPresets = () => [
+      { name: "General", avatar: "G", color: "blue" },
+      { name: "Scout", avatar: "S", color: "red", model: fallback, effort: "low" },
+    ];
+    const { lead } = h.create("model selection");
+    expect(lead.resolveAgent()?.info.name).toBe("Coordinator");
+    expect(h.session(lead).getState().config).toMatchObject({ model: configured, effort: "high" });
+    for (const [overrides, name, model, effort] of [
+      [{}, "General", configured, "high"],
+      [{ preset: "Scout" }, "Scout", fallback, "low"],
+      [{ preset: "Scout", model: configured, effort: "medium" }, "Scout", configured, "medium"],
+      [{ preset: "General", model: configured }, "General", configured, undefined],
+    ] as const) {
+      const previous = h.workers().length;
+      await h.call(lead, "start_session", {
+        title: "worker",
+        cwd: "wt",
+        task: "check",
+        ...overrides,
+      });
+      const worker = h.workers()[previous];
+      expect(worker.resolveAgent()?.info.name).toBe(name);
+      expect(h.session(worker).getState().config).toMatchObject({ model, effort });
+    }
+  });
+
+  it("rolls back the new Lead and project on agent failure, but only the new workspace for a worker", async () => {
+    const h = setup();
+    const { lead, project } = h.create("existing");
+    await withTask(h.call, lead);
+    const fail = () => {
+      throw new Error("agent creation failed");
+    };
+    const addAgent = vi.spyOn(h.host, "addAgent").mockImplementationOnce(fail);
+    expect(() => h.manager.create("new project", null)).toThrow("agent creation failed");
+    expect(fs.readdirSync(path.join(h.base, "projects"))).toEqual([project.id]);
+    expect([...h.workspaces.keys()]).toEqual([lead.id]);
+
+    addAgent.mockImplementationOnce(fail);
+    await expect(
+      h.call(lead, "start_session", {
+        title: "new worker",
+        cwd: "wt",
+        task: "implement",
+        objective_id: "core/modules",
+        task_id: "t1",
+      }),
+    ).rejects.toThrow("agent creation failed");
+    expect([...h.workspaces.keys()]).toEqual([lead.id]);
+    expect(h.manager.list().map(({ id }) => id)).toEqual([project.id]);
+    expect(h.objectives()[0]).toMatchObject({ sessions: [], tasks: [{ id: "t1", state: "todo" }] });
   });
 
   it("starts a worker in a worktree folder and hands it the task", async () => {
@@ -265,12 +538,16 @@ describe("ProjectManager", () => {
   it("starts an isolated worker that sees its own tasks and nothing else of the board", async () => {
     const { lead, project, call, session, workers, objectives } = setupLeadProject("clice");
     await withTask(call, lead);
-    await call(lead, "add_items", {
+    await call(lead, "write_item", {
+      action: "add",
       objective_id: "core/modules",
       tasks: ["document"],
       decisions: ["which std?"],
     });
-    await call(lead, "write_objective", { id: "core/modules", context: "lexer half done" });
+    await call(lead, "write_objective", {
+      objective_id: "core/modules",
+      progress: "lexer half done",
+    });
     const worker = await startTaskWorker({ call, workers }, lead, {
       title: "modules",
       task: "Implement it.",
@@ -295,7 +572,7 @@ describe("ProjectManager", () => {
     await expect(call(worker, "current_task", { objective_id: "core/modules" })).rejects.toThrow(
       "reads only its own task",
     );
-    await call(worker, "finish_task", { summary: "done", context: "rewritten" });
+    await call(worker, "finish_task", { summary: "done", progress: "rewritten" });
     expect(objectives()[0]).toMatchObject({
       context: "lexer half done",
       tasks: [{ id: "t1", state: "review" }, { state: "todo" }],
@@ -349,21 +626,35 @@ describe("ProjectManager", () => {
     await withTask(call, lead);
     await call(lead, "start_session", { title: "w", cwd: "wt", task: "t" });
     const w = workers()[0];
-    await call(w, "update_item", { objective_id: "core/modules", item_id: "t1", state: "doing" });
+    await call(w, "write_item", {
+      action: "update",
+      objective_id: "core/modules",
+      item_id: "t1",
+      task_state: "doing",
+    });
     expect(objectives()[0].tasks[0]).toMatchObject({ state: "doing", session: w.id });
-    await call(w, "write_objective", { id: "core/modules", context: "half the lexer" });
+    await call(w, "write_objective", { objective_id: "core/modules", progress: "half the lexer" });
     expect(objectives()[0].context).toBe("half the lexer");
     // Not added to an objective it only wrote to.
     expect(objectives()[0].sessions).toEqual([]);
-    await call(w, "write_objective", { id: "core/docs", title: "Docs", goal: "Write them" });
+    await call(w, "write_objective", {
+      objective_id: "core/docs",
+      title: "Docs",
+      goal: "Write them",
+    });
     expect(objectives().find((o) => o.id === "core/docs")!.sessions).toEqual([w.id]);
     expect(await call(w, "current_task")).toContain("core/docs");
     // The lead's own taking up names nobody.
-    await call(lead, "add_items", { objective_id: "core/modules", tasks: ["bench"] });
-    await call(lead, "update_item", {
+    await call(lead, "write_item", {
+      action: "add",
+      objective_id: "core/modules",
+      tasks: ["bench"],
+    });
+    await call(lead, "write_item", {
+      action: "update",
       objective_id: "core/modules",
       item_id: "t2",
-      state: "doing",
+      task_state: "doing",
     });
     const modules = objectives().find((o) => o.id === "core/modules")!;
     expect(modules.tasks[1]).toMatchObject({ text: "bench", state: "doing" });
@@ -372,12 +663,14 @@ describe("ProjectManager", () => {
 
   it("archives only an idle worker", async () => {
     const { worker, lead, call, session } = await setupWorkerProject(workerTask);
-    await expect(call(lead, "archive_session", { session_id: worker.id })).rejects.toThrow(
-      "still working",
-    );
+    await expect(
+      call(lead, "manage_session", { action: "archive", session_id: worker.id }),
+    ).rejects.toThrow("still working");
     // The turn ends.
     endSessionTurn(session(worker));
-    expect(await call(lead, "archive_session", { session_id: worker.id })).toBe('Archived "w".');
+    expect(await call(lead, "manage_session", { action: "archive", session_id: worker.id })).toBe(
+      'Archived "w".',
+    );
     expect(worker.isArchived).toBe(true);
   });
 
@@ -405,7 +698,7 @@ describe("ProjectManager", () => {
       await held.promise;
       return stamp(...a);
     };
-    const report = tool("finish_task").handler({ summary: "done", context: "Done." });
+    const report = tool("finish_task").handler({ summary: "done", progress: "Done." });
     manager.setReporting(worker.id, false);
     held.resolve();
     await expect(report).rejects.toThrow("does not report to the lead");
@@ -427,25 +720,20 @@ describe("ProjectManager", () => {
     await tick();
     expect(contents()).not.toContain("steered");
     expect(s.sent.filter((p) => p.startsWith("[From the project lead]"))).toHaveLength(1);
-    await expect(write.handler({ id: "core/modules", title: "Renamed" })).rejects.toThrow(
+    await expect(write.handler({ objective_id: "core/modules", title: "Renamed" })).rejects.toThrow(
       "does not report to the lead",
     );
-    expect(await call(worker, "read_objective", { id: "core/modules" })).toContain("Modules");
-    expect(await call(worker, "read_objective", { id: "core/modules" })).not.toContain("Renamed");
+    expect(await call(worker, "read_board", { objective_id: "core/modules" })).toContain("Modules");
+    expect(await call(worker, "read_board", { objective_id: "core/modules" })).not.toContain(
+      "Renamed",
+    );
   });
 });
 
 describe("project messages that must not be lost or looped", () => {
   it("wait out a rate-limit pause instead of replacing the prompt to retry", async () => {
-    const registry = new HostRegistry();
     const fake = new FakeHost();
-    registry.register(fake);
-    const ws = new Workspace("ws-x", "w", "p", "local", "/tmp", registry, {
-      onNewMessage: () => {},
-      onStreamEvent: () => {},
-      onMessageDone: () => {},
-    });
-    const agent = ws.addAgent("A", "gpt-6-astra[1m]", "a", "c", { backend: "codex" });
+    const { ws, agent } = createWorkspace(fake, {}, "gpt-6-astra[1m]");
     const s = fake.lastSession!;
     await ws.sendMessage("P1");
     failSessionTurn(s, "Usage limit reached (five-hour).");
@@ -479,21 +767,7 @@ describe("project messages that must not be lost or looped", () => {
   });
 });
 
-describe("project edge cases", () => {
-  it("refuse board updates for a deleted project instead of recreating its folder", async () => {
-    const { lead, project, base, manager } = setupLeadProject("a");
-    const tools = manager.toolsFor(lead).tools;
-    manager.delete(project.id);
-    await expect(
-      tools
-        .find((t) => t.name === "write_objective")!
-        .handler({ id: "core/late", title: "late", goal: "g" }),
-    ).rejects.toThrow(`No project ${project.id}`);
-    expect(fs.existsSync(path.join(base, "projects", project.id))).toBe(false);
-  });
-});
-
-describe("message_session and read_session", () => {
+describe("manage_session and read_session", () => {
   async function workerOnFirstTask() {
     const fixture = await setupWorkerProject(firstTask);
     const { call, lead, worker } = fixture;
@@ -546,7 +820,7 @@ describe("message_session and read_session", () => {
     const [other] = workers();
     for (const id of [a.lead.id, other.id]) {
       await expect(
-        call(a.lead, "message_session", { session_id: id, message: "x" }),
+        call(a.lead, "manage_session", { action: "message", session_id: id, message: "x" }),
       ).rejects.toThrow(`No session ${id} in this project`);
     }
   });
@@ -813,7 +1087,7 @@ describe("a worker that goes idle without reporting", () => {
     say("Which branch?");
     await endAndSettle();
     expect(told()).toHaveLength(1);
-    const delivered = [...w.agents.values()][0].delivered!;
+    const delivered = [...w.agents.values()][0].turns.delivered!;
     expect(delivered.answered).toBe(true);
     // Simulate a crash after the Lead's enqueue but before the worker's marker reached disk.
     delete delivered.answered;

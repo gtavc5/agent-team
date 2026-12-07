@@ -1,11 +1,12 @@
+import { FileIcon } from "../src/panels/FileIcon";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { render, fireEvent, waitFor, act } from "@testing-library/react";
 import { FilesPanel, type FileRoot, type CodeQuote, type FileView } from "../src/panels/FilesPanel";
 import { INLINE_IMAGE_LIMIT } from "../src/panels/ImagePreview";
 import { fileRoots } from "../src/panels/scope";
-import { FileOpenContext, linkFileRef, parseFileRef } from "../src/chat/fileRef";
+import { FileOpenContext, linkFileRef, parseFileRef } from "../src/ui/fileRef";
 import { MdBlock } from "../src/chat/markdown";
-import type { Workspace } from "../src/state/useServer";
+import type { Workspace } from "../src/domain/client";
 import { deferred } from "./helpers/deferred";
 import { directory as dir, textFile as text } from "./helpers/fileFixtures";
 import { flushEffects, selectCode } from "./helpers/appTestKit";
@@ -141,6 +142,11 @@ describe("FilesPanel", () => {
       response.resolve(pngResponse());
       const preview = await findByRole("img");
       expect(preview.getAttribute("src")).toBe("data:image/png;base64,aW1hZ2UgYnl0ZXM=");
+      const download = await findByRole("link", { name: "Download" });
+      for (const link of [download, preview.closest("a")]) {
+        expect(link?.getAttribute("href")).toBe("api/file/raw?ws=w1&path=%2Fw%2Fa.png&download=1");
+        expect(link?.getAttribute("download")).toBe("a.png");
+      }
       fireEvent.click(copy);
       expect(write).toHaveBeenCalledTimes(1);
       const [item] = write.mock.calls[0][0];
@@ -388,4 +394,13 @@ describe("file references in replies", () => {
     const { container } = md("Fixed in `service/src/index.ts:1182`.");
     expect(container.querySelector(".file-ref")).toBeNull();
   });
+});
+
+it("reserves icon geometry while the filename dictionary loads", async () => {
+  const { container, rerender } = render(<FileIcon name="src/example.ts" />);
+  const icon = container.querySelector("img")!;
+  expect([icon.width, icon.height]).toEqual([16, 16]);
+  await waitFor(() => expect(icon.src).toMatch(/file_type_typescript\.svg$/));
+  rerender(<FileIcon name="Android" dir />);
+  expect(icon.src).toMatch(/folder_type_android\.svg$/);
 });

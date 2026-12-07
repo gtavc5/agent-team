@@ -4,9 +4,8 @@ import * as path from "node:path";
 import { afterEach, vi } from "vitest";
 import { HostRegistry, type Host } from "../../../src/session/host";
 import type { PiRpcSpawnOptions } from "../../../src/session/pi-rpc";
-import type { SessionConfig, UsageStats } from "../../../src/session/types";
+import type { SessionConfig } from "../../../src/session/types";
 import { piFrame } from "../../snap/pi-wire";
-import { createPiWireTransport, piIdleState, piRpcResponse } from "./pi-wire-harness";
 
 export type PiTestRequest = { id: string; type: string; [key: string]: unknown };
 
@@ -39,44 +38,6 @@ export function piSpawnArg({ args }: PiRpcSpawnOptions, flag: string, fallback: 
   return args?.includes(flag) ? args[args.indexOf(flag) + 1] : fallback;
 }
 
-type PiStartupReplies = {
-  state: ReturnType<typeof piIdleState>;
-  models: object[];
-  commands: object[];
-  stats: object;
-};
-
-export function piSessionWire(
-  replies: PiStartupReplies,
-  onRequest?: (
-    frame: PiTestRequest,
-    respond: (data?: unknown, success?: boolean) => void,
-  ) => boolean,
-  error?: string,
-) {
-  const fixtures: Record<string, object> = {
-    get_state: replies.state,
-    get_available_models: { models: replies.models },
-    get_available_thinking_levels: { levels: ["low", "high"] },
-    get_commands: { commands: replies.commands },
-    get_session_stats: replies.stats,
-    prompt: { disposition: "started" },
-  };
-  const transport = createPiWireTransport({
-    write(chunk: Buffer, _, callback) {
-      const frame = JSON.parse(chunk.toString()) as PiTestRequest;
-      if (!onRequest?.(frame, (data, success) => respond(frame, data, success))) {
-        respond(frame, Object.hasOwn(fixtures, frame.type) ? fixtures[frame.type] : undefined);
-      }
-      callback();
-    },
-  });
-  function respond(frame: PiTestRequest, data?: unknown, success = true) {
-    transport.emit(piRpcResponse(frame, data, success ? undefined : error));
-  }
-  return { ...transport, respond };
-}
-
 export function stubLocalRegistry(
   label: string,
   sessions: Pick<Host, "createSession" | "restoreSession">,
@@ -91,15 +52,6 @@ export function stubLocalRegistry(
   });
   return registry;
 }
-
-export const emptyPiUsage = {
-  input_tokens: 0,
-  output_tokens: 0,
-  cache_read_tokens: 0,
-  cache_creation_tokens: 0,
-  turns: 0,
-  duration_ms: 0,
-} satisfies UsageStats;
 
 export function capturedUserEnd(text: unknown) {
   const frame = piFrame("message_end", { role: "user" });

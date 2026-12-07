@@ -3,16 +3,20 @@ import { resolve } from "node:path";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { assertJourneyCorpus } from "../../scripts/export-anon-corpus";
-import {
-  pilotModel,
-  pilotServer,
-  PilotSocket,
-  sandboxAgent,
-} from "../../service/tests/e2e/pilot-server";
+import { pilotModel, pilotServer, sandboxAgent } from "../../service/tests/e2e/pilot-server";
 import { ProjectStore } from "../../service/src/project/store";
 import { PiRpcClient } from "../../service/src/session/pi-rpc";
-import { PiRpcPlayer } from "../../service/tests/snap/harness";
+import {
+  AppServerPlayer,
+  PiRpcPlayer,
+  readRecording,
+  recordingPath,
+} from "../../service/tests/snap/harness";
+import { CodexSession } from "../../service/src/session/codex";
+import type { RpcMessage } from "../../service/src/session/codex-rpc";
+import { savedAgent } from "../../service/tests/unit/helpers/seeded-server";
 import { piOps, playPi, queueTape, recordedPrompt } from "../../service/tests/snap/queue-tape";
+import { connectHub, reconnectHub } from "./helpers/hub";
 import { App } from "../src/App";
 
 it("sends, streams, cancels, switches sessions, resyncs and stops through the Hub", async () => {
@@ -73,48 +77,8 @@ it("sends, streams, cancels, switches sessions, resyncs and stops through the Hu
         }));
       },
       async (origin, _server, firstId) => {
-        // Node's native WebSocket emits events from a different realm in jsdom.
-        const sockets: PilotSocket[] = [];
-        const hydrated = new Set<PilotSocket>();
-        const completed = new Map<PilotSocket, Set<string>>();
-        const nativeFetch = fetch;
-        // Socket updates come from actual I/O; synchronize on rendered outcomes.
-        vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", false);
-        vi.stubGlobal(
-          "WebSocket",
-          class extends PilotSocket {
-            constructor(url: string) {
-              super(new URL(new URL(url).pathname, origin.replace(/^http/, "ws")).href);
-              sockets.push(this);
-              const replies = new Set<string>();
-              completed.set(this, replies);
-              this.on("message", (data) => {
-                if (!Buffer.isBuffer(data)) return;
-                const frame = JSON.parse(data.toString()) as {
-                  type: string;
-                  workspaceId?: string;
-                  before?: string | null;
-                  status?: string;
-                  content?: string;
-                };
-                if (frame.workspaceId !== firstId) return;
-                if (frame.type === "workspace_messages" && frame.before === null)
-                  hydrated.add(this);
-                if (frame.type === "message_done" && frame.status === "done" && frame.content)
-                  replies.add(frame.content);
-              });
-            }
-          },
-        );
-        vi.stubGlobal("fetch", (url: string, options?: RequestInit) =>
-          nativeFetch(new URL(url, origin).href, options),
-        );
-        const scroll = Object.getOwnPropertyDescriptor(Element.prototype, "scrollIntoView");
-        Object.defineProperty(Element.prototype, "scrollIntoView", {
-          configurable: true,
-          value: () => {},
-        });
-        localStorage.setItem("activeWsId", firstId);
+        const hub = connectHub(origin, firstId);
+        const { sockets, completed, hydrated } = hub;
         let app = render(<App />);
         try {
           // The Hub performs real I/O. Bound the wire wait separately from the DOM
@@ -193,14 +157,7 @@ it("sends, streams, cancels, switches sessions, resyncs and stops through the Hu
           expect(state()).toEqual(pending);
 
           // A real disconnect followed by a foreground liveness check and a fresh socket.
-          const disconnected = new Promise<void>((resolve) =>
-            sockets[0].once("close", () => resolve()),
-          );
-          await act(async () => {
-            sockets[0].close();
-            await disconnected;
-            document.dispatchEvent(new Event("visibilitychange"));
-          });
+          await act(() => reconnectHub(sockets[0]));
           await waitForHydration(1);
           expect(sockets).toHaveLength(2);
           expect(state()).toEqual(pending);
@@ -245,10 +202,7 @@ it("sends, streams, cancels, switches sessions, resyncs and stops through the Hu
           player!.finish();
         } finally {
           app.unmount();
-          localStorage.clear();
-          if (scroll) Object.defineProperty(Element.prototype, "scrollIntoView", scroll);
-          else Reflect.deleteProperty(Element.prototype, "scrollIntoView");
-          vi.unstubAllGlobals();
+          hub.close();
         }
       },
     );
@@ -256,3 +210,146 @@ it("sends, streams, cancels, switches sessions, resyncs and stops through the Hu
     player?.close();
   }
 }, 15_000);
+
+it("keeps a late Codex command result on its original reply through a steer and reconnect", async () => {
+  const tape = readRecording(recordingPath("codex", "steer-late-command"));
+  const player = new AppServerPlayer();
+  const title = "Steer journey";
+  const id = "codex-journey";
+  try {
+    CodexSession.hooks = { transport: () => player.connect() };
+    await pilotServer(
+      (root) => {
+        const agent = savedAgent("codex-agent", "Codex", root);
+        agent.model = agent.session.config.model = "gpt-6-astra[1m]";
+        return [
+          {
+            id,
+            name: title,
+            project: title,
+            hostId: "local",
+            cwd: root,
+            createdAt: 1,
+            agents: [agent],
+            messages: [],
+          },
+        ];
+      },
+      async (origin) => {
+        const hub = connectHub(origin, id);
+        let app = render(<App />);
+        try {
+          await expect.poll(() => hub.hydrated.has(hub.sockets[0])).toBe(true);
+          const input = app.container.querySelector<HTMLTextAreaElement>("textarea.chat-input")!;
+          const send = async (text: string) => {
+            await expect.poll(() => input.value).toBe("");
+            fireEvent.change(input, { target: { value: text } });
+            fireEvent.keyDown(input, { key: "Enter" });
+          };
+          const waiting = "Wait for the next turn";
+          const row = async (text: string) =>
+            within(
+              (await app.findByText(text, { exact: true })).closest<HTMLElement>("[id^=msg-]")!,
+            );
+          let promoted = "";
+          let read = false;
+          for (const entry of tape.entries) {
+            if ("step" in entry && entry.step.op === "send") {
+              if (entry.step.i > 0) {
+                await send(waiting);
+                promoted = entry.step.text;
+              }
+              await send(entry.step.text);
+            } else if ("sent" in entry) {
+              const write = entry.sent as RpcMessage;
+              if (write.method === "turn/steer")
+                fireEvent.click(
+                  await (
+                    await row(promoted)
+                  ).findByRole("button", { name: "Send into current turn" }),
+                );
+              await player.expect(write, "Hub steer", 4000);
+            } else if ("frame" in entry) {
+              const frame = entry.frame as RpcMessage;
+              const item = (
+                frame.params as { item?: { type: string; clientId?: string } } | undefined
+              )?.item;
+              if (frame.method === "item/completed" && item?.type === "commandExecution")
+                expect(read).toBe(true);
+              if (frame.method === "item/started" && item?.clientId) {
+                read = true;
+                const handed = await row(promoted);
+                await handed.findByText("steering");
+                const readOnly = (entry: Awaited<ReturnType<typeof row>>) => {
+                  expect(entry.queryByTitle("Remove from queue")).toBeNull();
+                  expect(
+                    entry.queryByRole("button", { name: "Send into current turn" }),
+                  ).toBeNull();
+                  expect(entry.queryByText("Sending…")).toBeNull();
+                };
+                readOnly(handed);
+                await reconnectHub(hub.sockets[0]);
+                await expect
+                  .poll(() => hub.hydrated.has(hub.sockets[1]), { timeout: 4000 })
+                  .toBe(true);
+                const restored = await row(promoted);
+                await restored.findByText("steering");
+                readOnly(restored);
+              }
+              player.play(frame);
+              if (frame.method === "item/started" && item?.clientId) {
+                fireEvent.click((await row(waiting)).getByTitle("Remove from queue"));
+                await expect.poll(() => app.queryByText(waiting, { exact: true })).toBeNull();
+              }
+            }
+          }
+          player.finish();
+          for (const connected of [true, false]) {
+            if (!connected) {
+              app.unmount();
+              app = render(<App />);
+            }
+            await app.findByText("apricot plum", { selector: ".message-content *" });
+            const [original, reply] = app.container.querySelectorAll<HTMLElement>(
+              ".messages .message-agent",
+            );
+            expect(reply.querySelector(".step-header")).toBeNull();
+            fireEvent.click(original.querySelector(".step-header")!);
+            const result = await within(original).findByRole("button", { name: /^Result/ });
+            fireEvent.click(result);
+            await within(original).findByText("apricot", { exact: true });
+          }
+          const socket = hub.sockets.at(-1)!;
+          for (const content of ["/effort high", "/fast on", "Next prompt"])
+            socket.send(JSON.stringify({ type: "send_message", workspaceId: id, content }));
+          const writes = (method: string) =>
+            player.sent.filter((m) => m.method === method).map((m) => m.params);
+          await expect
+            .poll(() => writes("turn/start"), { timeout: 4000 })
+            .toMatchObject([
+              { model: "gpt-6-astra", serviceTier: "default", summary: "detailed" },
+              { model: "gpt-6-astra", effort: "high", serviceTier: "priority" },
+            ]);
+          expect(writes("turn/start")[0]).not.toHaveProperty("effort");
+          expect(writes("thread/start")).toMatchObject([
+            {
+              model: "gpt-6-astra",
+              serviceTier: "default",
+              sandbox: "danger-full-access",
+              approvalPolicy: "never",
+              config: { model_context_window: 872000 },
+            },
+          ]);
+          expect(writes("initialize")).toHaveLength(1);
+          player.close();
+        } finally {
+          app.unmount();
+          hub.close();
+        }
+      },
+    );
+  } finally {
+    player.close();
+    CodexSession.hooks = null;
+  }
+});

@@ -1,4 +1,5 @@
-import type { Message, Workspace, TurnInput } from "../workspace/workspace";
+import type { Message, TurnInput } from "../workspace/types";
+import type { Workspace } from "../workspace/workspace";
 import type { PushNotice } from "./store";
 
 export function replyPreview(text: string) {
@@ -52,7 +53,7 @@ export class PushCues {
   }
 
   failure(w: Workspace, agentId: string) {
-    if (!this.active(w) || w.agents.get(agentId)?.retryPending) return;
+    if (!this.active(w) || w.isRetryPending(agentId)) return;
     this.pending.delete(w);
     const outage = w.leadOutage;
     if (outage?.agentId === agentId) {
@@ -64,12 +65,13 @@ export class PushCues {
 
   terminal(w: Workspace, agentId: string, reply: Message, interrupted: boolean) {
     const agent = w.agents.get(agentId);
+    const input = agent?.turns.input;
     if (
       !agent ||
       !this.active(w) ||
       interrupted ||
-      agent.retryPending ||
-      agent.input?.stopped ||
+      w.isRetryPending(agentId) ||
+      input?.stopped ||
       (w.leadOutage?.agentId === agentId && w.leadOutage.phase !== "held")
     )
       return;
@@ -80,22 +82,18 @@ export class PushCues {
     if (
       reply.status !== "done" ||
       w.projectLink?.role !== "lead" ||
-      !agent.input ||
-      this.notified.has(agent.input)
+      !input ||
+      this.notified.has(input)
     )
       return;
-    const input = w.findMessage(agent.input.id);
-    if (
-      input?.kind !== "user" ||
-      input.localCommand ||
-      (input.from && input.from.role !== "worker")
-    )
+    const msg = w.findMessage(input.id);
+    if (msg?.kind !== "user" || msg.localCommand || (msg.from && msg.from.role !== "worker"))
       return;
-    this.conclusion(w, agentId, reply, !input.from, [input.id]);
+    this.conclusion(w, agentId, reply, !msg.from, [msg.id]);
   }
 
   conclusion(w: Workspace, agentId: string, reply: Message, direct: boolean, ids: string[]) {
-    const turn = w.agents.get(agentId)?.input;
+    const turn = w.agentInput(agentId);
     if (!turn || turn.stopped || !this.active(w) || this.notified.has(turn)) return;
     // Slice past the last tool/subagent offset so intermediate preamble before a dispatch tool call
     // is not mistaken for a final user-facing conclusion.
@@ -126,7 +124,7 @@ export class PushCues {
     if (
       !this.active(w) ||
       w.projectLink?.role !== "lead" ||
-      w.agents.get(agentId)?.input !== turn ||
+      w.agentInput(agentId) !== turn ||
       turn.stopped ||
       this.notified.has(turn)
     )

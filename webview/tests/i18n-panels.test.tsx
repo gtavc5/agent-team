@@ -2,8 +2,8 @@ import { agent, workspace } from "./helpers/fixtures";
 import { agentsActions as makeActions } from "./helpers/agentsPanel";
 import { cleanup, act, fireEvent, render, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { resetLocaleForTests, setLocaleOverride, setServerLanguage } from "../src/i18n";
-import { panelMessages, tPanel } from "../src/i18n/panels";
+import { resetLocaleForTests, setLocaleOverride, setServerLanguage } from "../src/ui/i18n";
+import { panelMessages, tPanel } from "../src/ui/i18n/panels";
 import { AgentsPanel } from "../src/panels/AgentsPanel";
 import { ChangeCount, ChangesList, DiffView, type Changes } from "../src/panels/ChangesView";
 import { FilesPanel, type FileView } from "../src/panels/FilesPanel";
@@ -11,7 +11,7 @@ import { Rail } from "../src/panels/Rail";
 import { soon } from "../src/panels/SessionTasks";
 import { SidePanel } from "../src/panels/SidePanel";
 import { scopeSummary, stateSummary } from "../src/panels/scope";
-import type { AgentInfo, ModelOption, Project, Workspace } from "../src/state/useServer";
+import type { AgentInfo, ModelOption, Project, Workspace } from "../src/domain/client";
 
 const NOW = 1_800_000_000_000;
 

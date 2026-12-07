@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { fireEvent, within, act } from "@testing-library/react";
 import { scopeSessions, scopeSummary } from "../src/panels/scope";
-import type { AgentInfo, ModelOption, Objective, Project, Workspace } from "../src/state/useServer";
+import type { AgentInfo, ModelOption, Objective, Project, Workspace } from "../src/domain/client";
 import { renderAgents } from "./helpers/agentsPanel";
 import { agent as makeAgent, message, newMessageFrame } from "./helpers/fixtures";
 import panelFixture from "./fixtures/agents-panel-sessions.json";

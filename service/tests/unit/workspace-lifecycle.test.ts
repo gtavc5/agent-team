@@ -1,4 +1,5 @@
 import { describe, it, expect, onTestFinished, vi } from "vitest";
+import { LIVE_THINKING_MAX_CHARS } from "../../../shared/stream-events";
 import { summarizeMessage } from "../../src/workspace/summary";
 import { FakeHost, FakeSession } from "./fakes";
 import { deferred } from "./helpers/async";
@@ -9,33 +10,29 @@ import {
 } from "./helpers/workspace-fixture";
 import { historyMessage, userMessage } from "./helpers/history";
 import { Workspace, WorkspaceCallbacks } from "../../src/workspace/workspace";
-import { HostSessionHandle, LocalHost } from "../../src/session/host";
+import { HostSessionHandle } from "../../src/session/handle";
+import { LocalHost } from "../../src/session/host";
 import type { SessionConfig, StreamEvent } from "../../src/session/types";
 
-// Like ClaudeSession: abort() clears the running flag synchronously.
-class WakeSession extends FakeSession {
-  abort(): void {
-    this.isRunning = false;
-  }
-  get wakeDue(): boolean {
-    return this.pendingWake !== null && !this.isRunning;
-  }
-  pendingWake: { prompt: string; reason: string } | null = null;
-  takeWake() {
-    const w = this.pendingWake;
-    this.pendingWake = null;
-    return w;
-  }
-  signalWake() {
-    this.pendingWake = { prompt: "Check the runs.", reason: "runs" };
-    this.emit("wakeDue");
-  }
+function signalWake(session: FakeSession) {
+  let pending = true;
+  Object.defineProperty(session, "wakeDue", { get: () => pending && !session.isRunning });
+  Object.assign(session, {
+    takeWake() {
+      pending = false;
+      return { prompt: "Check the runs.", reason: "runs" };
+    },
+  });
+  session.emit("wakeDue");
 }
 
 class LifecycleHost extends FakeHost {
-  sessions = new Map<string, WakeSession>();
+  sessions = new Map<string, FakeSession>();
   createSession(id: string, config: SessionConfig) {
-    const session = new WakeSession(config);
+    const session = new FakeSession(config);
+    session.abort = () => {
+      session.isRunning = false;
+    };
     this.sessions.set(id, session);
     return (this.lastSession = session);
   }
@@ -177,7 +174,7 @@ it.each(["turn", "subagent"])(
   },
 );
 
-it("snapshots the active timer but not live thinking or transient persistence", async () => {
+it("snapshots the active timer and bounded live thinking without persisting transient fields", async () => {
   const clock = vi.spyOn(Date, "now").mockReturnValue(1000);
   onTestFinished(() => {
     clock.mockRestore();
@@ -194,22 +191,60 @@ it("snapshots the active timer but not live thinking or transient persistence", 
   emit({ kind: "thinking_delta", content: "draft", startedAt: 7500 });
   emit({ kind: "thinking_delta", content: " more" });
   expect(timing()).toEqual([undefined, 7500]);
-  expect(JSON.stringify(summarizeMessage(reply))).not.toContain("draft");
+  expect(summarizeMessage(reply).liveThinking).toBe("draft more");
+  expect(JSON.stringify(ws.getState())).not.toContain("liveThinking");
   expect(JSON.stringify(ws.getState())).not.toContain("liveThinkingSince");
   emit({ kind: "thinking", content: "finished", durationMs: 500 });
+  expect(summarizeMessage(reply).liveThinking).toBeUndefined();
   emit({ kind: "tool_use", content: "Read", toolUseId: "read" });
+  const before = reply.events!;
   emit({ kind: "thinking_tokens", content: "", tokens: 42 });
   expect(timing()).toEqual([undefined, undefined]);
   clock.mockReturnValue(10000);
   emit({ kind: "tool_result", content: "OK", toolUseId: "read" });
+  expect(ws.messages.find((m) => m.id === reply.id)).toBe(reply);
+  expect(reply.events).not.toBe(before);
+  expect(before[0].tokens).toBeUndefined();
+  expect(before[1].toolResult).toBeUndefined();
   expect(timing()).toEqual([10000, undefined]);
   expect(JSON.stringify(ws.getState())).not.toContain("waitingSince");
   emit({ kind: "result", content: "" });
   expect(timing()).toEqual([undefined, undefined]);
+  expect(summarizeMessage(reply).liveThinking).toBeUndefined();
   expect(reply.events?.map((e) => [e.kind, e.tokens, e.durationMs])).toEqual([
     ["thinking", 42, 500],
     ["tool_use", undefined, undefined],
   ]);
+  await ws.dispose();
+});
+
+it("bounds in-flight liveThinking to the latest tail and clears it on block or turn end", async () => {
+  const { ws, emit } = makeWorkspace();
+  await ws.sendMessage("go");
+  const reply = ws.messages.find((m) => m.kind === "agent")!;
+  const head = "a".repeat(LIVE_THINKING_MAX_CHARS + 200);
+  const tail = "\n[Antigravity tool: read_file]";
+  emit({ kind: "thinking_delta", content: "", startedAt: 5000 });
+  expect(summarizeMessage(reply)).toMatchObject({ liveThinking: "", liveThinkingSince: 5000 });
+  emit({ kind: "thinking_delta", content: head, startedAt: 5000 });
+  emit({ kind: "thinking_delta", content: tail, startedAt: 5000 });
+  const snap = summarizeMessage(reply);
+  expect(snap.liveThinkingSince).toBe(5000);
+  expect(snap.liveThinking!.length).toBeLessThanOrEqual(LIVE_THINKING_MAX_CHARS);
+  expect(snap.liveThinking!.startsWith("…")).toBe(true);
+  expect(snap.liveThinking!.endsWith(tail)).toBe(true);
+  expect(JSON.stringify(ws.getState())).not.toContain("Antigravity tool");
+  // Closing thinking_delta clears the transient buffer immediately.
+  emit({ kind: "thinking_delta", content: "", durationMs: 2500 });
+  expect(summarizeMessage(reply).liveThinking).toBeUndefined();
+  expect(summarizeMessage(reply).liveThinkingSince).toBeUndefined();
+  // Starting a new thinking block and finishing the turn also clears liveThinking.
+  emit({ kind: "thinking_delta", content: "second block", startedAt: 9000 });
+  expect(summarizeMessage(reply).liveThinking).toBe("second block");
+  emit({ kind: "result", content: "" });
+  expect(summarizeMessage(reply).liveThinking).toBeUndefined();
+  expect(summarizeMessage(reply).liveThinkingSince).toBeUndefined();
+  await ws.dispose();
 });
 
 describe("Workspace model switching", () => {
@@ -239,6 +274,12 @@ describe("Workspace model switching", () => {
       reply: "**A** runs on **Terra** (`gpt-5.6-terra`).\nAvailable: **gpt-5.6-terra**",
       empty: true,
     },
+    {
+      prompt: "/fast on",
+      reply: "Fast mode in this session for **A** turned **on**.",
+      empty: true,
+    },
+    { prompt: "/fast on", reply: "Fast mode for **A** turned **on**.", empty: true },
     { prompt: "hello", reply: "Hi there.", empty: false },
   ])("recognizes pre-upgrade history after '$prompt'", async ({ prompt, reply, empty }) => {
     const { ws, host, agent } = makeWorkspace();
@@ -365,7 +406,7 @@ describe("Workspace wake-ups", () => {
     const { ws, session } = makeWorkspace();
     await ws.sendMessage("first");
     await ws.sendMessage("queued");
-    session.signalWake();
+    signalWake(session);
     await tick();
     expect(session.sent).toEqual(["first"]);
     const order = ["first", "queued", "Check the runs."];
@@ -394,7 +435,7 @@ describe("Workspace wake-ups", () => {
       await tick();
     }
     ws.pauseAgent(agent.id, Date.now() + (guard === "retry" ? -1 : 60_000), guard === "retry");
-    session.signalWake();
+    signalWake(session);
     await tick();
     expect(session.sent).toEqual(prior);
     if (guard === "retry") {
@@ -410,7 +451,7 @@ describe("Workspace wake-ups", () => {
 });
 
 describe("Same-room peer discussion", () => {
-  const finish = (session: WakeSession, text: string, interrupted = false) => {
+  const finish = (session: FakeSession, text: string, interrupted = false) => {
     if (text) session.emit("event", { kind: "text_delta", content: text });
     session.isRunning = false;
     session.emit("event", { kind: "result", content: "", interrupted });
@@ -469,6 +510,9 @@ describe("Same-room peer discussion", () => {
     finish(a, "draft A");
     await tick();
     finish(b, "draft B");
+    // The reviewers are queued internally, not as cancellable composer drafts.
+    expect(ws.isIdle).toBe(false);
+    expect(ws.hasQueuedInput).toBe(false);
     await tick();
     expect(a.sent.at(-1)).toContain("Cross-review 1/1");
     expect(b.sent.at(-1)).toContain("Cross-review 1/1");
@@ -500,6 +544,67 @@ describe("Same-room peer discussion", () => {
     const label = { kind: "relay", from: "B", hop: 2, limitReached: true };
     expect(ws.getMessages().at(-1)?.discussion).toEqual(label);
     expect(onMessageDone.mock.lastCall?.[5]).toMatchObject({ discussion: label });
+  });
+
+  it("shares a manual input only after receipt, never while its draft is cancellable", async () => {
+    const { ws, host, agent, session: a } = makeWorkspace();
+    const { info: bob, session: b } = addPeer(ws, host);
+    onTestFinished(() => ws.dispose());
+    await ws.sendMessage("busy", agent.id);
+    await ws.sendMessage("cancel me", agent.id);
+    await ws.sendMessage("peer check", bob.id);
+    expect(b.sent.at(-1)).not.toContain("cancel me");
+    expect(ws.cancelQueued(ws.messages.find((m) => m.content === "cancel me")!.id)).toBe(true);
+    await ws.sendMessage("accepted later", agent.id);
+    finish(b, "checked");
+    await ws.sendMessage("before receipt", bob.id);
+    expect(b.sent.at(-1)).not.toContain("accepted later");
+    finish(a, "ready");
+    await tick();
+    finish(b, "checked again");
+    await ws.sendMessage("after receipt", bob.id);
+    expect(b.sent.at(-1)).toContain("User: accepted later");
+    finish(b, "done");
+    await ws.sendMessage("next", bob.id);
+    expect(b.sent.at(-1)).not.toContain("accepted later");
+  });
+
+  it("publishes the restored steer turn when a manual follow-up ends review", async () => {
+    const onAgentUpdated = vi.fn<NonNullable<WorkspaceCallbacks["onAgentUpdated"]>>();
+    const { ws, host, agent, session: a } = makeWorkspace({ onAgentUpdated });
+    addPeer(ws, host);
+    onTestFinished(() => ws.dispose());
+    Object.assign(a, { steerTurnId: "draft-turn" });
+    await ws.sendMessage("@all draft", undefined, undefined, undefined, undefined, undefined, 1);
+    expect(ws.getInfo(false).agents[0].steerTurnId).toBeNull();
+    onAgentUpdated.mockClear();
+    await ws.sendMessage("new question", agent.id);
+    const fresh = ws.getInfo(false).agents[0];
+    expect(fresh.steerTurnId).toBe("draft-turn");
+    expect(onAgentUpdated).toHaveBeenCalledWith(ws.id, fresh, true);
+  });
+
+  it("includes the accepted manual draft after a confirmed quota retry", async () => {
+    const {
+      ws,
+      host,
+      session: a,
+    } = makeWorkspace({ onRateLimit: (_id, id) => ws.pauseAgent(id, Date.now() + 60_000, true) });
+    const { info: bob, session: b } = addPeer(ws, host);
+    onTestFinished(() => ws.dispose());
+    await ws.sendMessage("@all proposal", undefined, undefined, undefined, undefined, undefined, 1);
+    finish(a, "draft A");
+    b.isRunning = false;
+    b.emit(
+      "event",
+      { kind: "error", content: "limited" },
+      { limit: { resetsAt: Date.now() / 1000 + 60 } },
+    );
+    expect(ws.retryLast(bob.id)).toBe(true);
+    finish(b, "draft after quota reset");
+    await tick();
+    expect(a.sent.at(-1)).toContain("draft after quota reset");
+    expect(b.sent.at(-1)).toContain("Cross-review 1/1");
   });
 
   it("interrupts active automatic turns without aborting their sessions", async () => {
@@ -537,16 +642,23 @@ describe("Same-room peer discussion", () => {
     const proposal = "@all proposal";
     await ws.sendMessage(proposal, undefined, undefined, undefined, undefined, undefined, 1);
     const parent = ws.getMessages().find((message) => message.content === proposal)!;
-    const draft = ws.agents.get(bob.id)!.input!;
+    const draft = ws.agents.get(bob.id)!.turns.input!;
     finish(a, "draft A");
     b.isRunning = false;
     const fence = deferred<void>();
     Object.assign(b, { dispatchBlocked: true });
-    b.emit("event", { kind: "error", content: "ACP stream interrupted" }, undefined, undefined, {
-      isolated: fence.promise,
-      refusalText: "",
-      retry: { inputId: draft.id, text: "proposal" },
-    });
+    b.emit(
+      "event",
+      { kind: "error", content: "ACP stream interrupted" },
+      {
+        isolation: {
+          source: "ACP",
+          isolated: fence.promise,
+          refusalText: "",
+          retry: { inputId: draft.id, text: "proposal" },
+        },
+      },
+    );
     await tick();
     expect(b.sent).toEqual(["proposal"]);
     Object.assign(b, { dispatchBlocked: false });
@@ -576,11 +688,18 @@ describe("Same-room peer discussion", () => {
 
     const interruption = deferred<void>();
     Object.assign(b, { dispatchBlocked: true, isRunning: false });
-    b.emit("event", { kind: "error", content: "ACP stream interrupted" }, undefined, undefined, {
-      isolated: interruption.promise,
-      refusalText: "",
-      retry: { inputId: "automatic-review", text: "retry the review" },
-    });
+    b.emit(
+      "event",
+      { kind: "error", content: "ACP stream interrupted" },
+      {
+        isolation: {
+          source: "ACP",
+          isolated: interruption.promise,
+          refusalText: "",
+          retry: { inputId: "automatic-review", text: "retry the review" },
+        },
+      },
+    );
     expect(onLeadTerminal).not.toHaveBeenCalled();
     expect(ws.getMessages().at(-1)).toMatchObject({
       status: "error",

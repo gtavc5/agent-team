@@ -1,4 +1,4 @@
-import { useWorkspaceT } from "../i18n/workspace";
+import { useWorkspaceT } from "../ui/i18n/workspace";
 import { useState, type ReactNode } from "react";
 import {
   validQuestionAnswers,

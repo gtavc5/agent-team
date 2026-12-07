@@ -1,3 +1,4 @@
+import { appServerConnection } from "./app-server-connection";
 // Snap fixtures: scripted Codex and Pi tapes replayed
 // through the real session and workspace.
 import { EventEmitter, once } from "node:events";
@@ -19,15 +20,12 @@ import { ReportJournalStore } from "../../src/project/report-journal";
 import { HistoryService } from "../../src/workspace/history-service";
 import { CodexSession } from "../../src/session/codex";
 import type { RpcMessage, Transport } from "../../src/session/codex-rpc";
-import { LocalHost, HostRegistry, type HostSessionHandle } from "../../src/session/host";
+import { LocalHost, HostRegistry } from "../../src/session/host";
+import { type HostSessionHandle } from "../../src/session/handle";
 import type { UsageRecorder } from "../../src/session/usage-observation";
-import type { PanelToolset } from "../../src/project/tools";
-import {
-  Workspace,
-  type Message,
-  type WorkspaceCallbacks,
-  type WorkspaceState,
-} from "../../src/workspace/workspace";
+import type { PanelToolset } from "../../src/session/panel-tools";
+import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
+import { type Message, type WorkspaceState } from "../../src/workspace/types";
 
 import {
   type Backend,
@@ -87,38 +85,33 @@ async function flush(): Promise<void> {
 
 // One connection per app-server process. Each recorded write must be the
 // session's next write; recorded responses are mapped to its request ids.
-class AppServerPlayer {
-  private conn: {
-    listeners: Array<(m: RpcMessage) => void>;
-    closers: Array<(r: string) => void>;
-  } | null = null;
+export class AppServerPlayer {
+  private conn?: ReturnType<typeof appServerConnection>;
   private written: RpcMessage[] = [];
   private ids = new Map<number | string, number | string>();
   private tags = new Map<unknown, unknown>();
   sent: RpcMessage[] = [];
 
   connect(): Transport {
-    const conn = {
-      listeners: [] as Array<(m: RpcMessage) => void>,
-      closers: [] as Array<(r: string) => void>,
-    };
+    const conn = appServerConnection((m) => {
+      if (this.conn !== conn) return;
+      this.written.push(m);
+      this.sent.push(m);
+    });
     this.conn = conn;
-    return {
-      write: (m) => {
-        if (this.conn !== conn) return;
-        this.written.push(m);
-        this.sent.push(m);
-      },
-      onMessage: (cb) => conn.listeners.push(cb),
-      onClose: (cb) => conn.closers.push(cb),
-      close: () => {},
-    };
+    return { ...conn.transport, close: () => {} };
   }
 
-  async expect(rec: RpcMessage, where: string): Promise<void> {
-    for (let i = 0; i < 40 && this.written.length === 0; i++) {
-      await flush();
-      if (i >= 10) await new Promise((r) => setTimeout(r, 2));
+  async expect(rec: RpcMessage, where: string, ioTimeoutMs?: number): Promise<void> {
+    if (ioTimeoutMs !== undefined) {
+      await expect
+        .poll(() => this.written.length, { timeout: ioTimeoutMs, interval: 10, message: where })
+        .toBeGreaterThan(0);
+    } else {
+      for (let i = 0; i < 40 && this.written.length === 0; i++) {
+        await flush();
+        if (i >= 10) await new Promise((r) => setTimeout(r, 2));
+      }
     }
     const m = this.written.shift();
     const what = (x: RpcMessage | undefined) =>
@@ -160,13 +153,13 @@ class AppServerPlayer {
         params: { ...params, item: { ...params!.item, clientId: this.tags.get(clientId) } },
       };
     }
-    for (const cb of this.conn?.listeners ?? []) cb(m);
+    this.conn?.deliver(m);
   }
 
   close(): void {
     const conn = this.conn;
-    this.conn = null;
-    for (const cb of conn?.closers ?? []) cb("the backend exited (recording)");
+    this.conn = undefined;
+    conn?.exit("the backend exited (recording)");
   }
 }
 
@@ -207,9 +200,8 @@ export async function replay(
   cb?: WorkspaceCallbacks,
   usageRecorder?: UsageRecorder,
   lifecycleDir?: string,
-  observe?: (workspace: Workspace) => void,
 ): Promise<Replay> {
-  if (backend === "pi") return replayPi(rec, fixture, cb, usageRecorder, lifecycleDir, observe);
+  if (backend === "pi") return replayPi(rec, fixture, cb, usageRecorder, lifecycleDir);
   const model = rec.header.model || DEFAULT_MODEL[backend];
   const host = new SnapHost("local", "Local", undefined, usageRecorder);
   const registry = new HostRegistry();
@@ -252,7 +244,6 @@ export async function replay(
 
   const running: Promise<unknown>[] = [];
   try {
-    observe?.(ws);
     for (const [i, e] of rec.entries.entries()) {
       at(e.t);
       if ("step" in e) {
@@ -286,7 +277,6 @@ export async function replay(
         player.close();
         await flush();
       }
-      observe?.(ws);
     }
     await Promise.all(running);
     await flush();
@@ -307,25 +297,12 @@ export async function replay(
   };
 }
 
-// Resolve only explicit artifact slots. No host paths appear in the tape.
-function piArtifacts(value: unknown, dir: string): unknown {
-  if (typeof value === "string" && /^\$child-\d+$/.test(value))
-    return path.join(dir, value.slice(1) + ".jsonl");
-  if (value === "$owner-session") return path.join(dir, "session.jsonl");
-  if (value === "$async-dir") return path.join(dir, "async");
-  if (Array.isArray(value)) return value.map((v) => piArtifacts(v, dir));
-  if (value && typeof value === "object")
-    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, piArtifacts(v, dir)]));
-  return value;
-}
-
 async function replayPi(
   rec: Recording,
   fixture: Fixture,
   cb?: WorkspaceCallbacks,
   usageRecorder?: UsageRecorder,
   lifecycleDir?: string,
-  observe?: (workspace: Workspace) => void,
 ): Promise<Replay> {
   const base = Date.parse(rec.header.recordedAt) - (rec.entries.at(-1)?.t ?? 0);
   if (vi.isFakeTimers()) vi.setSystemTime(base);
@@ -410,7 +387,6 @@ async function replayPi(
   let project: ReturnType<typeof makePiProject> | undefined;
   try {
     if (fixture.piProject) project = makePiProject(dir, registry, ws, session);
-    observe?.(ws);
     const steps = rec.entries.flatMap((e) => ("step" in e ? [e.step] : []));
     expect(steps).toEqual(fixture.steps.map((step, i) => ({ ...step, i })));
     const clocks = () => [
@@ -469,7 +445,7 @@ async function replayPi(
               pendingDialogIds: ws.getPendingDialogs().map((d) => d.requestId),
               contextUsage: await session.getContextUsage(),
               backgroundTasks: session.backgroundTaskList,
-              lastEnvelope: ws.agents.get(agent.id)?.lastEnvelope,
+              lastEnvelope: ws.agents.get(agent.id)?.dispatch.lastEnvelope,
               generation: ws.messages.filter((m) => m.kind === "user").at(-1)?.dispatchAttempt
                 ?.generation,
             };
@@ -480,30 +456,15 @@ async function replayPi(
             throw new Error(`Unsupported Pi step ${step.op}`);
         }
       } else if ("sent" in entry) await player.expect(entry.sent as PiFrame);
-      else if ("frame" in entry) player.play(piArtifacts(entry.frame, dir) as PiFrame);
+      else if ("frame" in entry) player.play(entry.frame as PiFrame);
       else if ("panel" in entry) {
         const done = once(handled, "jobs_changed", { signal: AbortSignal.timeout(1500) });
         player.panel(entry.panel);
         await done;
-      } else if ("artifacts" in entry) {
-        for (const [slot, records] of Object.entries(entry.artifacts)) {
-          if (!/^\$child-\d+$/.test(slot) && slot !== "$async-status")
-            throw new Error("Unknown artifact slot");
-          const file =
-            slot === "$async-status"
-              ? path.join(dir, "async", "status.json")
-              : (piArtifacts(slot, dir) as string);
-          fs.mkdirSync(path.dirname(file), { recursive: true });
-          fs.writeFileSync(
-            file,
-            records.map((rec) => JSON.stringify(piArtifacts(rec, dir))).join("\n") + "\n",
-          );
-        }
       } else if ("close" in entry) player.crash();
       else throw new Error("Unsupported Pi tape entry");
       await flush();
       if (beforeRetry) expect(clocks()).toEqual(beforeRetry);
-      observe?.(ws);
     }
     player.finish();
     await Promise.all(running);
@@ -621,7 +582,10 @@ function renderEvents(
   indent: string,
   out: string[],
   backend: Backend,
+  scenario: boolean,
 ): void {
+  const duration = (ms: number | undefined, variable: boolean) =>
+    ms == null ? "" : ` ${variable ? "<elapsed>" : ms}ms`;
   for (const e of events) {
     switch (e.kind) {
       case "subagent_progress":
@@ -632,11 +596,11 @@ function renderEvents(
       case "subagent_start": {
         const sa = e.subagent!;
         const label = [sa.agentType, sa.taskType].filter(Boolean).join("/");
-        const ran = sa.durationMs != null ? ` ${sa.durationMs}ms` : "";
+        const ran = duration(sa.durationMs, scenario);
         out.push(
           `${indent}card ${label} ${sa.status ?? "?"}${ran} ${q(sa.prompt ?? sa.description)}`,
         );
-        renderEvents(sa.events ?? [], indent + "  ", out, backend);
+        renderEvents(sa.events ?? [], indent + "  ", out, backend, scenario);
         if (sa.summary) out.push(`${indent}  summary ${q(sa.summary)}`);
         continue;
       }
@@ -648,7 +612,7 @@ function renderEvents(
             : e.toolResult;
         const result =
           text == null ? " → (pending)" : ` → ${e.toolResultIsError ? "error " : ""}${q(text, 80)}`;
-        const took = e.durationMs != null ? ` ${e.durationMs}ms` : "";
+        const took = duration(e.durationMs, scenario && e.toolSource !== "panel");
         out.push(`${indent}tool ${e.toolName ?? "?"} ${q(e.content)}${result}${took}`);
         continue;
       }
@@ -670,27 +634,24 @@ function renderEvents(
   }
 }
 
-export function transcript(messages: Message[], backend: Backend = "codex"): string {
+export function transcript(
+  messages: Message[],
+  backend: Backend = "codex",
+  scenario = false,
+): string {
   const out: string[] = [];
   messages.forEach((m, i) => {
     const meta = [
       m.kind,
       m.status,
-      m.context && `ctx ${m.context.tokens}/${m.context.window}`,
+      m.context && `ctx ${scenario ? "<observed>" : m.context.tokens}/${m.context.window}`,
       m.thinking && `thought ${m.thinking.tokens} tokens`,
     ]
       .filter(Boolean)
       .join(" ");
     out.push(`## ${i + 1} ${meta}`);
-    let content = m.content;
-    if (backend === "pi" && m.kind === "system") {
-      for (const [index, input] of messages.entries()) {
-        if (input.status === "outcome_unknown")
-          content = content.replace(input.id, `#${index + 1}`);
-      }
-    }
-    if (content) out.push(`  text ${q(content, 200)}`);
-    renderEvents(m.events ?? [], "  ", out, backend);
+    if (m.content) out.push(`  text ${q(m.content, 200)}`);
+    renderEvents(m.events ?? [], "  ", out, backend, scenario);
   });
   return out.join("\n") + "\n";
 }

@@ -1,10 +1,10 @@
 import { afterEach, describe, it, expect, vi } from "vitest";
 import { act, render, fireEvent, within } from "@testing-library/react";
-import { SubAgentItem } from "../src/App";
-import type { StreamEvent, Message } from "../src/state/useServer";
+import { setLocaleOverride } from "../src/ui/i18n";
+import { MessageBoundary, SubAgentItem } from "../src/chat/messages";
+import type { StreamEvent, Message } from "../src/domain/client";
 import { applyEventsToMessage } from "../src/state/stream";
 import { readTracePage } from "../../shared/subagent-trace";
-import { MessageBoundary } from "../src/chat/messages";
 import { SubagentTraceContext } from "../src/chat/subagentTrace";
 import { TranscriptChoiceScope } from "../src/chat/transcriptChoices";
 import { advanceTime, event, messageView, renderCreateDialog } from "./helpers/appTestKit";
@@ -66,6 +66,35 @@ describe("SubAgentItem", () => {
     expect(button("Latest").disabled).toBe(true);
   });
 
+  it("translates an already expanded omitted trace row without requesting it again", () => {
+    const ev = sa({ status: "completed" });
+    const page = readTracePage(
+      1,
+      [sa({ events: [event("notice", { content: "original" })] })],
+      "task-1",
+      {},
+    );
+    const requestPage = vi.fn<
+      NonNullable<React.ContextType<typeof SubagentTraceContext>>["requestPage"]
+    >((_, __, receive) => {
+      receive({ ...page, events: [{ kind: "omitted", content: "", truncated: true }] });
+      return () => {};
+    });
+    const view = render(
+      <SubagentTraceContext value={{ workspaceId: "ws", epoch: 1, requestPage }}>
+        <SubAgentItem ev={ev} messageId="reply" />
+      </SubagentTraceContext>,
+    );
+    fireEvent.click(view.getByRole("button", { name: /Expand subagent/ }));
+    expect(view.getByText("Step shortened to fit this page.")).toBeTruthy();
+    try {
+      act(() => setLocaleOverride("zh-CN"));
+      expect(view.getByText("步骤已缩短以适应当前页面。")).toBeTruthy();
+      expect(requestPage).toHaveBeenCalledOnce();
+    } finally {
+      act(() => setLocaleOverride(null));
+    }
+  });
   it("ignores a timed-out Pi trace and keeps Retry scoped to its open card", () => {
     stubAppSocket();
     vi.useFakeTimers();
@@ -225,14 +254,6 @@ describe("MessageItem", () => {
     fireEvent.click(getByText("the answer"));
     expect(onJumpToMessage).toHaveBeenCalledExactlyOnceWith("original");
   });
-
-  it("wires cancel through to the owning agent", () => {
-    const onCancelSubagent = vi.fn();
-    const events: StreamEvent[] = [sa({ status: "running" })];
-    const { getByTitle } = render(view(msg({ events, status: "streaming" }), { onCancelSubagent }));
-    fireEvent.click(getByTitle("Cancel this subagent"));
-    expect(onCancelSubagent).toHaveBeenCalledWith("a1", "task-1");
-  });
 });
 
 describe("CreateWorkspaceDialog", () => {
@@ -338,54 +359,31 @@ describe("MessageItem delivery state", () => {
     },
   );
 
-  it("shows the outcome-unknown alert immediately instead of a pending indicator", () => {
-    const { getByRole, queryByRole, rerender } = render(view("dispatching"));
-    rerender(view("outcome_unknown"));
-    const alert = getByRole("alert");
-    expect(alert.matches(".delivery-status.delivery-outcome-unknown")).toBe(true);
-    expect(alert.textContent).toContain("Delivery outcome unknown.");
-    expect(queryByRole("status")).toBeNull();
-  });
-
-  it.each(["direct", "dismiss", "confirm then steer"])("settles queue removal via %s", (action) => {
-    const onCancelQueued = vi.fn();
-    const props = { onCancelQueued, composerHasDraft: () => action !== "direct" };
-    const { getByRole, queryByRole, rerender } = render(viewMessage(queuedMsg, props));
-    const remove = "Remove from queue";
-    const conflict = /replace composer draft/;
-    const click = (name: string | RegExp) => fireEvent.click(getByRole("button", { name }));
-    click(remove);
-    const closed = () => expect(queryByRole("button", { name: conflict })).toBeNull();
-    const preserved = () => {
-      expect(onCancelQueued).not.toHaveBeenCalled();
-      closed();
-    };
-    if (action === "dismiss") {
-      click("Keep queued message and composer draft");
-      preserved();
-      click(remove);
-      fireEvent.keyDown(document.querySelector(".queued-badge")!, { key: "Escape" });
-      preserved();
-      return;
-    }
-    if (action === "confirm then steer") click(conflict);
-    expect(onCancelQueued).toHaveBeenCalledExactlyOnceWith(queuedMsg);
-    if (action === "direct") return void closed();
-    onCancelQueued.mockClear();
-    rerender(viewMessage(queuedMsg, props));
-    click(remove);
-    rerender(viewMessage({ ...queuedMsg, steering: true }, props));
-    expect(queryByRole("button", { name: remove })).toBeNull();
-    preserved();
-  });
-
-  it("shows read-only steering before the agent has read a queued message", () => {
-    const { container, queryByTitle } = render(
-      viewMessage({ ...queuedMsg, steering: true }, { onCancelQueued: vi.fn() }),
+  it("keeps delivery uncertainty attached to its sender", () => {
+    const { container, getByRole, rerender } = render(view("outcome_unknown"));
+    expect(container.querySelector(".delivery-inline-slot")?.textContent).toBe("Unconfirmed");
+    expect(getByRole("status").textContent).toContain("Check for a reply");
+    rerender(
+      viewMessage({
+        ...queuedMsg,
+        status: "outcome_unknown",
+        from: { workspaceId: "worker", name: "Worker", role: "worker" },
+      }),
     );
-    expect(container.querySelector(".queued-badge")!.textContent).toBe("steering");
-    expect(queryByTitle("Remove from queue")).toBeNull();
+    expect(getByRole("status").textContent).toBe(
+      "The agent may have received this report. It will not be sent again automatically.",
+    );
   });
+});
+
+it("hides the legacy generated delivery banner on restored histories", () => {
+  const content =
+    "⚠ Delivery outcome unknown for message report-123. Verify it before retrying; it will not be resent automatically.";
+  const view = messageView([]);
+  const restored = render(view(message("legacy", { kind: "system", content })));
+  expect(restored.container.textContent).toBe("");
+  restored.rerender(view(message("quoted", { kind: "user", content })));
+  expect(restored.container.textContent).toContain(content);
 });
 
 const legacyMessage = (content: string, events: StreamEvent[]) =>

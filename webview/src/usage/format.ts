@@ -1,5 +1,5 @@
-import { getLocale, useLocale, type Locale } from "../i18n";
-import { tUsage } from "../i18n/usage";
+import { getLocale, useLocale, type Locale } from "../ui/i18n";
+import { tUsage } from "../ui/i18n/usage";
 
 export const tokenParts = ["input", "cacheRead", "cacheWrite", "output"] as const;
 

@@ -1,14 +1,15 @@
 // In-memory stand-ins for the CLI sessions a Workspace drives: they record
 // what was sent and never start a process.
 import { EventEmitter } from "events";
-import type { Host, HostSessionHandle, HostInfo } from "../../src/session/host";
+import type { Host, HostInfo } from "../../src/session/host";
+import type { HostSessionHandle } from "../../src/session/handle";
 import type {
   PromptEnvelope,
   SessionConfig,
   SessionState,
   UsageStats,
 } from "../../src/session/types";
-import type { PanelToolset } from "../../src/project/tools";
+import type { PanelToolset } from "../../src/session/panel-tools";
 
 export const emptyUsage: UsageStats = {
   input_tokens: 0,
@@ -56,6 +57,9 @@ export class FakeSession extends RecordingSession {
     this.config.goal = goal ?? undefined;
   }
   panelTools: PanelToolset | null = null;
+  projectTool(name: string) {
+    return this.panelTools!.tools.find((tool) => tool.name === name)!;
+  }
   setPanelTools(tools: PanelToolset | null): void {
     this.panelTools = tools;
   }

@@ -1,4 +1,4 @@
-import { availableParallelism } from "node:os";
+import { workerSlots } from "../scripts/test-resources.mjs";
 import unit from "./vitest.config.mjs";
 
 // Cover core journeys and keep their operator/contributor entry points usable.
@@ -9,15 +9,15 @@ export default {
     ...unit.test,
     projects: undefined,
     tagsFilter: ["!mixed-tier or fast"],
-    maxWorkers: Math.max(1, Math.min(5, Math.ceil(availableParallelism() / 2))),
+    maxWorkers: Math.max(1, Math.min(5, Math.floor(workerSlots() / 2))),
     include:
       process.env.YAAT_TEST_REPORTER_FIXTURE === "1"
         ? ["tests/unit/test-output-governance.test.mjs"]
         : [
             "tests/snap/{snap,broadcast}.test.ts",
-            "tests/unit/{instance-layout,deployment-scripts,filesystem-boundaries,migrate-layout,pi-tool-format,summary}.test.ts",
-            "tests/unit/{codex-session,deterministic-process-exit,pi-workspace-regressions,project-dispatch,queue-cancel-restore,workspace-lifecycle}.test.ts",
-            "tests/unit/{pi-session,pi-subagent-cards,server-projects}.test.ts",
+            "tests/unit/{acp-usage,instance-layout,filesystem-boundaries,pi-tool-format,summary}.test.ts",
+            "tests/unit/{codex-session,deterministic-process-exit,pi-workspace-regressions,project-dispatch,project-tool-governance,project-history-tools,queue-cancel-restore,workspace-lifecycle}.test.ts",
+            "tests/unit/{pi-extension-contract,pi-session,pi-subagent-cards,project-files,server-projects}.test.ts",
           ],
   },
 };

@@ -4,7 +4,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, fireEvent, within, screen } from "@testing-library/react";
 import { MdBlock } from "../src/chat/markdown";
 import issueFixture from "./fixtures/board-issues.json";
-import type { IssueModules } from "../src/state/useServer";
+import type { IssueModules } from "../src/domain/client";
 import { boardProject, issue, issueModule as mod, renderBoard } from "./helpers/board";
 import { objective as o } from "./helpers/fixtures";
 

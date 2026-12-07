@@ -1,16 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
-import * as os from "node:os";
+import { testDirectory } from "./helpers/temp-directory";
 import * as path from "node:path";
 import { LocalHost } from "../../src/session/host";
 import { ReadOnlyLegacySession } from "../../src/session/legacy";
 import { PiSession } from "../../src/session/pi";
-import type { AnyBackend, SessionState } from "../../src/session/types";
-import { HostRegistry } from "../../src/session/host";
-import { Workspace, type WorkspaceCallbacks } from "../../src/workspace/workspace";
+import type { AnyBackend } from "../../src/config/presets";
+import type { SessionState } from "../../src/session/types";
 import { mergeLocalCommands } from "../../src/server/commands";
 import { Server } from "../../src/server/server";
 import { FakeHost } from "./fakes";
+import { createWorkspace } from "./helpers/workspace-fixture";
 
 const usage = {
   input_tokens: 12,
@@ -35,7 +35,7 @@ function state(backend: string): SessionState {
 }
 
 function serverDirs() {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "legacy-server-"));
+  const base = testDirectory("legacy-server-");
   const web = path.join(base, "web");
   fs.mkdirSync(web, { recursive: true });
   fs.writeFileSync(path.join(web, "index.html"), "<html></html>");
@@ -45,7 +45,7 @@ function serverDirs() {
 
 afterEach(() => {
   vi.restoreAllMocks();
-  vi.doUnmock("../../src/session/codex-rpc");
+  vi.doUnmock("../../src/config/codex-binary");
   vi.resetModules();
 });
 
@@ -89,15 +89,11 @@ describe("read-only legacy restoration", () => {
 
 describe("Legacy backend compatibility", () => {
   it("starts normally and exposes no Codex models without the Codex CLI", async () => {
-    vi.doMock("../../src/session/codex-rpc", async (importOriginal) => {
-      const original = await importOriginal<typeof import("../../src/session/codex-rpc")>();
-      return {
-        ...original,
-        codexBinary: () => {
-          throw new Error("Codex CLI unavailable");
-        },
-      };
-    });
+    vi.doMock("../../src/config/codex-binary", () => ({
+      codexBinary: () => {
+        throw new Error("Codex CLI unavailable");
+      },
+    }));
     const { MODEL_OPTIONS } = await import("../../src/config/presets");
     expect(MODEL_OPTIONS).toEqual([]);
     const { Server: DegradedServer } = await import("../../src/server/server");
@@ -105,7 +101,6 @@ describe("Legacy backend compatibility", () => {
     const server = new DegradedServer(0, base, web);
     await server.listening;
     await server.close();
-    fs.rmSync(base, { recursive: true, force: true });
   });
 
   it("disables /goal in both command discovery and Workspace", async () => {
@@ -116,15 +111,7 @@ describe("Legacy backend compatibility", () => {
       ),
     ).toBe(false);
     const host = new FakeHost();
-    const registry = new HostRegistry();
-    registry.register(host);
-    const cb: WorkspaceCallbacks = {
-      onNewMessage: () => {},
-      onStreamEvent: () => {},
-      onMessageDone: () => {},
-    };
-    const ws = new Workspace("ws", "test", "project", "local", "/tmp", registry, cb);
-    ws.addAgent("A", "gpt-6-astra", "A", "#fff", { backend: "codex" });
+    const { ws } = createWorkspace(host, {}, "gpt-6-astra");
     await ws.sendMessage("/goal finish everything");
     expect(host.lastSession?.sent).toEqual([]);
     expect(host.lastSession?.getState().config.goal).toBeUndefined();
@@ -144,17 +131,13 @@ describe("Legacy backend compatibility", () => {
       platform.mockRestore();
     }
     expect(close).not.toHaveBeenCalled();
-    expect((server as unknown as { httpServer: { listening: boolean } }).httpServer.listening).toBe(
-      true,
-    );
+    const { httpServer } = server as unknown as { httpServer: { listening: boolean } };
+    expect(httpServer.listening).toBe(true);
 
     const closing = server.close();
     expect(closing).toBeInstanceOf(Promise);
     await closing;
     expect(close).toHaveBeenCalledTimes(1);
-    expect((server as unknown as { httpServer: { listening: boolean } }).httpServer.listening).toBe(
-      false,
-    );
-    fs.rmSync(base, { recursive: true, force: true });
+    expect(httpServer.listening).toBe(false);
   });
 });

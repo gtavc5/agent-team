@@ -7,7 +7,7 @@ import { Server } from "../../src/server/server";
 import * as codex from "../../src/session/codex";
 import { LocalHost } from "../../src/session/host";
 import { closeHistory, saveIndex, saveWorkspace } from "../../src/workspace/state";
-import type { AgentState, WorkspaceState } from "../../src/workspace/workspace";
+import type { AgentState, WorkspaceState } from "../../src/workspace/types";
 
 export const pilotModel = "pi-e2e/scenario";
 
@@ -20,7 +20,13 @@ export function sandboxAgent(root: string, cwd: string, id = "pilot-agent"): Age
     color: "#668899",
     isDefault: true,
     session: {
-      config: { backend: "pi", cwd, model: pilotModel, piAgentDir: join(root, "agent-home") },
+      config: {
+        backend: "pi",
+        cwd,
+        model: pilotModel,
+        piBridgeExtensionPath: "fixture",
+        piAgentDir: join(root, "agent-home"),
+      },
       sessionId: null,
       usage: {
         input_tokens: 0,

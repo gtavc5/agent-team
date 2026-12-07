@@ -3,11 +3,11 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   classifyNetworkFailure,
-  classifyProbeDelivery,
   isTransientTransportFailure,
+  classifyProbeDelivery,
   type ProbeDelivery,
   type ProbeDeliveryEvidence,
-} from "../../src/project/network-failure";
+} from "../../src/session/network-failure";
 import type { TurnError } from "../../src/session/codex-rpc";
 import { piFrames } from "../snap/pi-wire";
 
@@ -116,6 +116,8 @@ describe("classifyNetworkFailure", () => {
       expect(classify(kind, 502), kind).toBe("transient");
       expect(classify(kind, 503), kind).toBe("not-transient");
     }
+    for (const kind of ["upstream_error", "proxy_error"])
+      expect(classify(kind, 502)).toBe("not-transient");
     expect(classify("circuit_breaker", 503)).toBe("transient");
     expect(classify("circuit_breaker", 502)).toBe("not-transient");
     expect(classify("circuit_breaker", 503, "Retry cancelled")).toBe("not-transient");

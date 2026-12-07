@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import { summarizeEvent, summarizeMessage } from "../../src/workspace/summary";
 import { StreamEvent } from "../../src/session/types";
-import { Message } from "../../src/workspace/workspace";
+import { Message } from "../../src/workspace/types";
 import { userMessage } from "./helpers/history";
 
 const ev = (kind: string, over: Partial<StreamEvent> = {}): StreamEvent =>
@@ -15,6 +15,10 @@ const tool = (
 ) => summarizeEvent(ev("tool_use", { toolName, content, toolResult, ...extra }));
 
 describe("summarizeEvent", () => {
+  it("keeps legacy thinking with an absent body readable", () => {
+    const legacy = JSON.parse('{"kind":"thinking","durationMs":5}') as StreamEvent;
+    expect(summarizeEvent(legacy)).toEqual({ ...legacy, content: "", contentLength: 0 });
+  });
   it("keeps only the first line of a tool call and records the sizes", () => {
     const s = tool("Bash", "**Bash**\n```bash\nnpm test\n```", "x".repeat(5000), {
       toolUseId: "t1",
@@ -51,14 +55,14 @@ describe("summarizeEvent", () => {
   });
 
   it("keeps what a panel call sent and got back, as a banner's text, and whether it failed", () => {
-    const content = "**message_session** `ws-9`\n\n> please rebase";
+    const content = "**manage_session** `ws-9`\n\n> please rebase";
     const message = (content: string, result: string, extra?: Partial<StreamEvent>) =>
-      tool("mcp__panel__message_session", content, result, extra);
+      tool("mcp__panel__manage_session", content, result, extra);
     expect(
       message(content, "No session ws-9 in this project", { toolResultIsError: true }),
     ).toEqual({
       kind: "tool_use",
-      toolName: "mcp__panel__message_session",
+      toolName: "mcp__panel__manage_session",
       content,
       bodyLength: content.length,
       toolResult: "No session ws-9 in this project",
@@ -81,6 +85,54 @@ describe("summarizeEvent", () => {
       content: "**read_session** `ws-1`",
       bodyLength: "**read_session** `ws-1`\nmore".length,
       resultLength: 900,
+    });
+  });
+
+  it("preserves schedule_message toolInput and caps create banners while keeping other actions as steps", () => {
+    const runAt = Date.parse("2030-01-01T15:10:00.000Z");
+    const createContent = "**schedule_message** Schedule message\n\n> Check the build";
+    const jsonResult = JSON.stringify({ id: "s1", status: "scheduled", trigger: { runAt } });
+    const created = tool("mcp__panel__schedule_message", createContent, jsonResult, {
+      toolInput: { tool: "schedule_message", scheduleAction: "create", runAt },
+    });
+    expect(created).toEqual({
+      kind: "tool_use",
+      toolName: "mcp__panel__schedule_message",
+      toolInput: { tool: "schedule_message", scheduleAction: "create", runAt },
+      content: createContent,
+      bodyLength: createContent.length,
+      resultLength: jsonResult.length,
+    });
+    expect(created).not.toHaveProperty("toolResult");
+
+    const failed = tool("mcp__panel__schedule_message", createContent, "Schedule time is in past", {
+      toolInput: { tool: "schedule_message", scheduleAction: "create", runAt },
+      toolResultIsError: true,
+    });
+    expect(failed).toEqual({
+      kind: "tool_use",
+      toolName: "mcp__panel__schedule_message",
+      toolInput: { tool: "schedule_message", scheduleAction: "create", runAt },
+      content: createContent,
+      bodyLength: createContent.length,
+      toolResult: "Schedule time is in past",
+      resultLength: "Schedule time is in past".length,
+      toolResultIsError: true,
+    });
+
+    const listed = tool(
+      "mcp__panel__schedule_message",
+      "**schedule_message** List scheduled messages\nextra",
+      "[]",
+      { toolInput: { tool: "schedule_message", scheduleAction: "list" } },
+    );
+    expect(listed).toEqual({
+      kind: "tool_use",
+      toolName: "mcp__panel__schedule_message",
+      toolInput: { tool: "schedule_message", scheduleAction: "list" },
+      content: "**schedule_message** List scheduled messages",
+      bodyLength: "**schedule_message** List scheduled messages\nextra".length,
+      resultLength: 2,
     });
   });
 

@@ -3,7 +3,7 @@ import type { ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { cdp, page, userEvent, type Locator } from "vitest/browser";
 import type {} from "@vitest/browser-playwright";
-import { FileOpenContext } from "../../src/chat/fileRef";
+import { FileOpenContext } from "../../src/ui/fileRef";
 import { MdBlock } from "../../src/chat/markdown";
 import { BannerItem, EventItem, MessageItem, StepGroup } from "../../src/chat/messages";
 import { TranscriptChoiceScope } from "../../src/chat/transcriptChoices";
@@ -145,6 +145,23 @@ async function expectMenuReachable() {
   for (const action of stopMenu().getByRole("button").elements()) expectHittable(action, 24);
 }
 
+async function expectComposerSettled(before: ReturnType<typeof composerGeometry>) {
+  // Touch tap holds :active press scale briefly (~150 ms in Blink) and transitions
+  // scale back over --motion-press (90 ms); surrounding layout must never shift,
+  // and the Stop button must return to its exact resting box once released.
+  const immediate = composerGeometry();
+  expect({
+    document: immediate.document,
+    transcript: immediate.transcript,
+    input: immediate.input,
+  }).toEqual({
+    document: before.document,
+    transcript: before.transcript,
+    input: before.input,
+  });
+  await expect.poll(() => composerGeometry()).toEqual(before);
+}
+
 async function narrowStop() {
   expect(matchMedia("(hover: none)").matches).toBe(true);
   const sock = bootComposer();
@@ -174,7 +191,7 @@ async function narrowStop() {
 
   await tapCenter(trigger().element(), true);
   await expectMenuReachable();
-  expect(composerGeometry()).toEqual(before);
+  await expectComposerSettled(before);
   await tapCenter(input.element(), true);
   await expect.element(stopMenu()).not.toBeInTheDocument();
   expect(sock.frames("interrupt")).toEqual([]);
@@ -196,7 +213,37 @@ async function narrowStop() {
   expect(sock.frames("interrupt")).toEqual([
     { type: "interrupt", workspaceId: session.id, agentId: beta.id },
   ]);
-  expect(composerGeometry()).toEqual(before);
+  await expectComposerSettled(before);
+  const upcoming = Date.now() + 3600000;
+  socketReceiver(sock).receive({
+    type: "workspace_updated",
+    workspace: {
+      ...session,
+      agents: [{ ...alpha, name: "A long destination agent name" }, beta],
+      schedules: [
+        {
+          id: "scheduled",
+          workspaceId: session.id,
+          agentId: alpha.id,
+          text: "Check progress",
+          trigger: { kind: "once", runAt: upcoming },
+          createdAt: Date.now(),
+          createdBy: "user",
+          status: "scheduled",
+        },
+      ],
+    },
+  });
+  await expect.element(page.elementLocator(get(".composer-schedule-trigger"))).toBeVisible();
+  const editor = get(".chat-input");
+  const style = getComputedStyle(editor);
+  expect(
+    box(editor).width - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight),
+  ).toBeGreaterThanOrEqual(72);
+  get(".target-select-btn").focus();
+  await userEvent.keyboard("{Enter}{ArrowDown}");
+  expectVisibleFocus(get('.target-select-option[aria-selected="true"]'));
+  await userEvent.keyboard("{Escape}");
   expectComposerActionsFit();
 }
 
@@ -421,6 +468,29 @@ async function queuedConflictGeometry() {
   expect(sock.frames("cancel_queued")).toEqual([]);
 }
 
+async function uncertainDeliveryGeometry() {
+  const report = message("uncertain", {
+    kind: "user",
+    agentId: null,
+    status: "outcome_unknown",
+    from: { workspaceId: "worker", role: "worker", name: "A very long worker name ".repeat(5) },
+    content: "Finished",
+  });
+  bootComposer(session, report);
+  await document.fonts.ready;
+  const row = get("#msg-uncertain");
+  const header = get(".message-header", row);
+  const label = get(".delivery-inline", header);
+  const note = get(".delivery-outcome-unknown", row);
+  expect(label.textContent).toBe("Unconfirmed");
+  expect(label.scrollWidth).toBeLessThanOrEqual(label.clientWidth);
+  expectNoHorizontalOverflow(0, row, header, note);
+  expectLegible(note);
+  expect(styleOf(note).borderTopWidth).toBe("0px");
+  expect(styleOf(note).backgroundColor).toBe("rgba(0, 0, 0, 0)");
+  expect(box(note).top).toBeGreaterThanOrEqual(box(header).bottom);
+}
+
 async function queuedSteerGeometry() {
   const queued = { ...queuedDraft("queued-steer-visual"), canPromote: true };
   const room = { ...session, agents: [{ ...alpha, steerTurnId: "turn" }] };
@@ -582,7 +652,7 @@ function transcriptPalette() {
 async function activeSidebar() {
   stubHealth();
   const active = workspace("review", { name: "Review", awaitsUser: true });
-  const next = workspace("Next session");
+  const next = workspace("Next session", { awaitsUser: true });
   const archive = vi.fn();
   render(
     <div style={{ width: 260 }}>
@@ -596,7 +666,8 @@ async function activeSidebar() {
     </div>,
   );
   const cue = page.getByText("Your turn", { exact: true }).element();
-  const current = cue.closest(".task-item")!;
+  const current = get(".task-item.active");
+  expect(current.querySelector(".session-attention")).toBeNull();
   const neighbor = page.getByText(next.name, { exact: true }).element();
   const activeTitle = page.getByText(active.name, { exact: true }).element();
   const action = page.elementLocator(current).getByRole("button", { name: "Archive session" });
@@ -772,6 +843,29 @@ async function sidebarRevealGeometry() {
   for (const element of disclosures) {
     expect(getComputedStyle(element).transitionDuration).toBe("0s");
     expect(element.getAnimations()).toHaveLength(0);
+  }
+  const action = capture.element();
+  const rest = box(action);
+  const frame = window.frameElement!.getBoundingClientRect();
+  const pointer = {
+    x: frame.x + (((rest.left + rest.right) / 2) * frame.width) / innerWidth,
+    y: frame.y + (centerY(rest) * frame.height) / innerHeight,
+    button: "left" as const,
+    clickCount: 1,
+  };
+  const session = cdp();
+  await session.send("Input.dispatchMouseEvent", { type: "mousePressed", ...pointer });
+  try {
+    expect(action.matches(":active")).toBe(true);
+    expect(box(action).width).toBe(rest.width);
+  } finally {
+    // Release outside the control so the gesture does not trigger a capture.
+    await session.send("Input.dispatchMouseEvent", {
+      ...pointer,
+      type: "mouseReleased",
+      x: 0,
+      y: 0,
+    });
   }
   await toggleBoth();
   expectDisclosure(false, ...disclosures);
@@ -1081,23 +1175,103 @@ function desktopRail() {
 }
 
 async function scheduleGeometry() {
-  const date = Date.now() - 60_000;
-  bootComposer({
+  const now = Date.now();
+  const date = now - 60_000;
+  const upcoming = now + 30 * 60_000;
+  const later = now + 90 * 60_000;
+  const pendingRoom = {
     ...session,
     schedules: [
       {
-        id: "missed",
+        id: "soon",
         workspaceId: session.id,
-        text: "Follow up on the release notes.",
-        trigger: { kind: "once", runAt: date },
-        createdAt: date - 60_000,
-        createdBy: "user",
-        status: "missed",
-        triggerId: "release-follow-up",
+        text: "Check CI status after rebase.",
+        trigger: { kind: "once" as const, runAt: upcoming },
+        createdAt: date,
+        createdBy: "user" as const,
+        status: "scheduled" as const,
+        triggerId: "check-ci",
+      },
+      {
+        id: "later",
+        workspaceId: session.id,
+        text: "Post release summary.",
+        trigger: { kind: "once" as const, runAt: later },
+        createdAt: date,
+        createdBy: "agent" as const,
+        status: "scheduled" as const,
+        triggerId: "release-summary",
       },
     ],
+  };
+  const sock = bootComposer(pendingRoom);
+  socketReceiver(sock).historyPage(session.id, [
+    message("sched-fired", {
+      kind: "user",
+      agentId: null,
+      content: "Check CI status after rebase.",
+      triggerId: "check-ci",
+    }),
+    message("sched-reply", {
+      kind: "agent",
+      agentId: alpha.id,
+      content: "Scheduled the follow-up.",
+      events: [
+        {
+          kind: "tool_use",
+          toolName: "mcp__panel__schedule_message",
+          toolUseId: "t-sched",
+          toolInput: { tool: "schedule_message", scheduleAction: "create", runAt: upcoming },
+          content: "**schedule_message** Schedule message\n\n> Check CI status after rebase.",
+          toolResult: JSON.stringify({ id: "soon", status: "scheduled" }),
+        },
+      ],
+    }),
+  ]);
+  const hitMin = innerWidth <= 768 ? 40 : 32;
+
+  // Transcript schedule banner and fired user header badge stay legible and aligned without overflow.
+  const firedRow = get("#msg-sched-fired");
+  const firedAuthor = get(".user-author", firedRow);
+  expect(box(firedAuthor).width).toBeGreaterThan(0);
+  expect(firedAuthor.scrollWidth).toBeLessThanOrEqual(firedAuthor.clientWidth);
+  const firedBadge = get(".message-scheduled", firedRow);
+  expectLegible(firedBadge);
+  const banner = get(".banner-schedule");
+  expectNoHorizontalOverflow(1, banner);
+  expectLegible(get(".banner-label", banner));
+  expectLegible(get(".schedule-banner-time", banner));
+
+  // Composer clock entry and purple next-time trigger fit without overflow.
+  const clockBtn = page.getByRole("button", { name: "Schedule a message" }).element();
+  expectHittable(clockBtn, innerWidth <= 768 ? 40 : 36);
+  const pendingTrigger = get(".composer-schedule-trigger");
+  expect(pendingTrigger.className).not.toContain("has-missed");
+  expectLegible(get(".composer-schedule-time", pendingTrigger));
+  expectLegible(get(".composer-schedule-count", pendingTrigger));
+  expectNoHorizontalOverflow(0, document.documentElement, get(".input-row"));
+
+  // Switch to missed state: error styling takes priority over purple.
+  socketReceiver(sock).receive({
+    type: "workspace_updated",
+    workspace: {
+      ...session,
+      schedules: [
+        {
+          id: "missed",
+          workspaceId: session.id,
+          text: "Follow up on the release notes.",
+          trigger: { kind: "once", runAt: date },
+          createdAt: date - 60_000,
+          createdBy: "user",
+          status: "missed",
+          triggerId: "release-follow-up",
+        },
+      ],
+    },
   });
   const edge = page.getByRole("button", { name: "1 unsent" });
+  expectLegible(edge.element());
   await edge.click();
   const panel = page.getByRole("group", { name: "Scheduled messages" }).element();
   // Measure rendered boxes: the list fits above the editor without covering it.
@@ -1105,10 +1279,7 @@ async function scheduleGeometry() {
   expect(box(panel).bottom).toBeLessThanOrEqual(box(".input-row").top);
   expectNoHorizontalOverflow(1, panel);
   expectLegible(get(".attention-missed", panel));
-  expectHittable(
-    page.getByRole("button", { name: "Send now" }).element(),
-    innerWidth <= 768 ? 40 : 32,
-  );
+  expectHittable(page.getByRole("button", { name: "Send now" }).element(), hitMin);
   await userEvent.keyboard("{Escape}");
   expect(document.activeElement).toBe(edge.element());
   await page.elementLocator(get(".chat-input")).fill("/schedule");
@@ -1122,10 +1293,17 @@ async function scheduleGeometry() {
       .getAnimations()
       .map((a) => a.finished),
   );
-  const quickPick = page.getByRole("button", { name: "In 1 hour" }).element();
-  expectLegible(quickPick);
-  expectHittable(quickPick, innerWidth <= 768 ? 40 : 32);
-  expectInViewport(page.getByRole("button", { name: "Tomorrow at 9" }).element());
+  const presets = ["+15m", "+1h", "+3h", "Tomorrow at 9"].map((name) =>
+    page.getByRole("button", { name }).element(),
+  );
+  for (const preset of presets) {
+    expectLegible(preset);
+    expectHittable(preset, hitMin);
+  }
+  // All four quick-time presets share one horizontal row.
+  const firstTop = box(presets[0]).top;
+  for (const preset of presets.slice(1))
+    expect(Math.abs(box(preset).top - firstTop)).toBeLessThanOrEqual(2);
   await page.getByLabelText(/^Local time/).fill("2000-01-01T10:00");
   await page.getByRole("button", { name: "Schedule message" }).click();
   const alert = page.getByRole("alert").element();
@@ -1170,6 +1348,7 @@ const specimens = [
       height: 640,
     }),
     ...bothWidths("queued draft conflict geometry and focus", queuedConflictGeometry, theme),
+    ...bothWidths("unconfirmed report attached to its row", uncertainDeliveryGeometry, theme),
     ...bothWidths("queued Steer geometry and contrast", queuedSteerGeometry, theme),
     ...bothWidths("scheduled messages popover", scheduleGeometry, theme),
     specimen(
@@ -1205,3 +1384,28 @@ it.each(specimens)(
     await run();
   },
 );
+
+it("keeps transcript attachment bounds on desktop and compact viewports", async () => {
+  const images = [
+    [960, 480],
+    [480, 960],
+  ].map(([width, height]) => ({
+    name: `Attachment ${width}`,
+    url: `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"/>`)}`,
+  }));
+  const row = message("attachment", { kind: "user", agentId: null, images });
+  const { container } = render(<MessageItem msg={row} agents={[]} />);
+  const attachments = [...container.querySelectorAll<HTMLImageElement>(".msg-images img")];
+  await Promise.all(attachments.map((image) => image.decode()));
+  for (const [width, height, maxWidth, maxHeight] of [
+    [1280, 844, 300, 200],
+    [390, 844, 200, 150],
+    [1280, 480, 200, 150],
+  ]) {
+    await page.viewport(width, height);
+    expect(attachments.map((image) => [box(image).width, box(image).height])).toEqual([
+      [maxWidth, maxWidth / 2],
+      [maxHeight / 2, maxHeight],
+    ]);
+  }
+});

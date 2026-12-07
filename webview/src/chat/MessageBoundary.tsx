@@ -1,4 +1,3 @@
-import { useT } from "../i18n/chat";
 import { Component, type ReactNode } from "react";
 
 function MessageRenderError({ id }: { id: string }) {
@@ -10,6 +9,7 @@ function MessageRenderError({ id }: { id: string }) {
   );
 }
 
+import { useT } from "../ui/i18n/chat";
 // One broken message (an old persisted event missing a field, an unexpected
 // shape) must not blank the whole transcript.
 export class MessageBoundary extends Component<

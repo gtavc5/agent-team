@@ -1,10 +1,10 @@
 import { isOutstandingSubagentStatus } from "../../../shared/subagent-status";
 import { useEffect, useState } from "react";
-import { isZh } from "../i18n";
-import { tPanel, usePanelT, type PanelMessageKey } from "../i18n/panels";
-import type { AgentInfo, Workspace } from "../state/useServer";
+import { isZh } from "../ui/i18n";
+import { tPanel, usePanelT, type PanelMessageKey } from "../ui/i18n/panels";
+import type { AgentInfo, Workspace } from "../domain/client";
 import { agentState } from "../workspace/agents";
-import { formatDuration } from "../format";
+import { formatDuration } from "../ui/format";
 
 export interface TaskActions {
   onStopTask: (workspaceId: string, agentId: string, taskId: string) => void;
@@ -61,7 +61,7 @@ export function AgentTasks({
       {a.wake && (
         <div className="tp-task tp-wake">
           <span className="tp-type t-wake">{t("taskTypeWakeUp")}</span>
-          <span className="tp-desc" title={a.wake.reason}>
+          <span className="clip tp-desc" title={a.wake.reason}>
             {a.wake.reason || t("taskScheduledWakeUp")}
           </span>
           <span className="tp-when">

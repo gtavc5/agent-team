@@ -1,21 +1,58 @@
-.usage-overview .usage-overview-caption {
-  display: flex;
-  justify-content: space-between;
-  align-items: start;
-  flex-wrap: wrap;
-  gap: 6px;
+.usage-overview {
+  --usage-input: var(--accent-text);
+  --usage-family-4: #a2365d;
+  --usage-family-5: #17737d;
+  & .usage-overview-caption {
+    display: flex;
+    justify-content: space-between;
+    align-items: start;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  & .usage-legend {
+    & li {
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+    & i {
+      flex: none;
+    }
+  }
+  & :is([class^="usage-overview-family-"], .usage-overview-other) {
+    fill: currentColor;
+  }
+  & .usage-trend {
+    grid-template-columns: max-content minmax(0, 1fr) max-content;
+    font-size: var(--fs-meta);
+  }
+  & .usage-plot {
+    margin-block: 0.75em;
+    & svg {
+      overflow: visible;
+    }
+  }
+  & .usage-share-axis {
+    text-align: left;
+  }
+  & .usage-share-key {
+    width: 16px;
+    height: 2px;
+    background: var(--text-strong);
+  }
+  & .usage-dates {
+    gap: 8px;
+    & time + time {
+      text-align: right;
+    }
+  }
+  & > .usage-charts {
+    align-items: start;
+  }
 }
-.usage-overview-ranking button[aria-pressed="true"] {
-  color: var(--text-strong);
-  border-color: var(--accent);
-  background: var(--bg-active);
-}
-.usage-overview .usage-legend li {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-.usage-overview .usage-legend i {
-  flex: none;
+
+:root[data-theme="dark"] .usage-overview {
+  --usage-family-4: #ef9fbb;
+  --usage-family-5: #8dd5dc;
 }
 .usage-overview-family-0 {
   color: var(--usage-input);
@@ -29,15 +66,6 @@
 .usage-overview-family-3 {
   color: var(--usage-output);
 }
-.usage-overview {
-  --usage-input: var(--accent-text);
-  --usage-family-4: #a2365d;
-  --usage-family-5: #17737d;
-}
-:root[data-theme="dark"] .usage-overview {
-  --usage-family-4: #ef9fbb;
-  --usage-family-5: #8dd5dc;
-}
 .usage-overview-family-4 {
   color: var(--usage-family-4);
 }
@@ -47,29 +75,8 @@
 .usage-overview-other {
   color: var(--text-secondary);
 }
-.usage-overview :is([class^="usage-overview-family-"], .usage-overview-other) {
-  fill: currentColor;
-}
 .usage-overview-bucket-hit {
   fill: transparent;
-}
-.usage-overview .usage-trend {
-  grid-template-columns: max-content minmax(0, 1fr) max-content;
-  font-size: var(--fs-meta);
-}
-.usage-overview .usage-plot {
-  margin-block: 0.75em;
-}
-.usage-overview .usage-share-axis {
-  text-align: left;
-}
-.usage-overview .usage-plot svg {
-  overflow: visible;
-}
-.usage-overview .usage-share-key {
-  width: 16px;
-  height: 2px;
-  background: var(--text-strong);
 }
 .usage-share-foreground,
 .usage-share-halo {
@@ -81,23 +88,16 @@
 .usage-share-foreground {
   stroke: var(--text-strong);
   stroke-width: 2px;
+  & .usage-share-point {
+    stroke-width: 4px;
+  }
 }
-/* A contrasting edge keeps the line legible over every stack color and the plot background. */
 .usage-share-halo {
   stroke: var(--bg-tertiary);
   stroke-width: 5px;
-}
-.usage-share-foreground .usage-share-point {
-  stroke-width: 4px;
-}
-.usage-share-halo .usage-share-point {
-  stroke-width: 7px;
-}
-.usage-overview .usage-dates {
-  gap: 8px;
-}
-.usage-overview .usage-dates time + time {
-  text-align: right;
+  & .usage-share-point {
+    stroke-width: 7px;
+  }
 }
 .usage-rankings {
   display: grid;
@@ -105,41 +105,36 @@
   align-content: start;
   gap: 10px;
 }
-.usage-overview > .usage-charts {
-  align-items: start;
-}
 .usage-overview-ranking {
   display: grid;
   list-style: none;
-  padding: 0;
-  margin: 0;
-}
-.usage-overview-ranking li {
-  min-width: 0;
-}
-.usage-overview-ranking button,
-.usage-overview-rank-static {
-  display: grid;
-  align-content: start;
-  gap: 2px;
-  width: 100%;
-  min-width: 0;
-  box-sizing: border-box;
-  padding: 4px 6px;
-  border: 1px solid transparent;
-  border-radius: var(--radius);
-  background: transparent;
-  color: var(--text-primary);
-  font: inherit;
-  font-size: var(--fs-meta);
-  text-align: start;
-}
-.usage-overview-ranking button:hover:not(:disabled, [aria-pressed="true"]) {
-  background: var(--bg-hover);
-}
-.usage-overview-ranking button:focus-visible {
-  outline: 2px solid var(--focus-ring);
-  outline-offset: -2px;
+  & li {
+    min-width: 0;
+  }
+  & button,
+  & .usage-overview-rank-static {
+    display: grid;
+    align-content: start;
+    gap: 2px;
+    width: 100%;
+    min-width: 0;
+    padding: 4px 6px;
+    border: 1px solid transparent;
+    border-radius: var(--radius);
+    color: var(--text-primary);
+    font-size: var(--fs-meta);
+    text-align: start;
+  }
+  & button {
+    &:hover:not(:disabled, [aria-pressed="true"]) {
+      background: var(--bg-hover);
+    }
+    &[aria-pressed="true"] {
+      color: var(--text-strong);
+      border-color: var(--accent);
+      background: var(--bg-active);
+    }
+  }
 }
 .usage-overview-rank-meta {
   color: var(--text-secondary);
@@ -154,14 +149,14 @@
   justify-content: space-between;
   gap: 8px;
   min-width: 0;
-}
-.usage-overview-rank-label > span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.usage-overview-rank-label strong {
-  color: var(--text-strong);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
+  & > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  & strong {
+    color: var(--text-strong);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
 }

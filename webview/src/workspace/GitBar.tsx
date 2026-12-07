@@ -1,6 +1,6 @@
-import { useWorkspaceT } from "../i18n/workspace";
-import type { GitInfo, PrInfo } from "../state/useServer";
-import { Icon } from "../panels/Icon";
+import { useWorkspaceT } from "../ui/i18n/workspace";
+import type { GitInfo, PrInfo } from "../domain/client";
+import { Icon } from "../ui/Icon";
 
 // Branch, working-tree and PR summary for the workspace header.
 export function GitBar({ git, pr }: { git: GitInfo | null; pr: PrInfo | null }) {

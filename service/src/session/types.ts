@@ -1,17 +1,24 @@
-import type { TraceUsage } from "../../../shared/subagent-trace";
+import type { LegacyBackend, AnyBackend, Backend } from "../config/presets";
+import type {
+  ScheduleToolAction,
+  StreamEvent as SharedStreamEvent,
+  SubAgentInfo as SharedSubAgentInfo,
+  ThinkingStats,
+  ToolInput,
+} from "../../../shared/stream-events";
+export type {
+  NoticeLevel,
+  ScheduleToolAction,
+  ThinkingStats,
+  ToolInput,
+} from "../../../shared/stream-events";
 import type { SubagentStatus } from "../../../shared/subagent-status";
-import type { ContextUsage } from "../../../shared/context-usage";
 export type { ContextUsage } from "../../../shared/context-usage";
-
-export type Backend = "pi" | "codex";
 
 /** Project optional fields without confusing omission with empty strings, false or null. */
 export function definedFields<T extends object>(fields: T): T {
   return Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined)) as T;
 }
-export type LegacyBackend = "claude" | "cursor" | "agy";
-export type AnyBackend = Backend | LegacyBackend;
-
 export function isLegacyBackend(b: string | undefined): b is LegacyBackend {
   return b === "claude" || b === "cursor" || b === "agy";
 }
@@ -26,13 +33,6 @@ export interface CommandInfo {
   argumentHint: string;
   aliases?: string[];
   source?: "panel" | "pi" | "extension" | "skill" | "prompt";
-}
-
-export interface ToolInput {
-  tool: string;
-  file_path?: string;
-  old_string?: string;
-  new_string?: string;
 }
 
 export type ToolSource = "panel" | "builtin" | "extension" | "mcp";
@@ -61,59 +61,16 @@ export type StreamEventKind =
   // Empty content clears it, as do real assistant progress and terminal errors.
   | "retry";
 
-// "schedule": the agent scheduled its own wake-up (what it will do, when).
-// "wakeup": that wake-up (or a background task) fired and started a turn.
-// "skill": the CLI expanded a slash command we sent (a skill's instructions)
-// into the user turn; shown collapsed so the reply has its context.
-export type NoticeLevel = "info" | "notice" | "warning" | "error" | "schedule" | "wakeup" | "skill";
-
-export interface StreamEvent {
+export interface StreamEvent extends SharedStreamEvent {
   kind: StreamEventKind;
-  content: string;
   // Confirmed transient transport on a terminal error; not delivery proof.
   networkFailure?: true;
-  // Tool name for tool_use events (the content is the formatted markdown).
-  toolName?: string;
   toolSource?: ToolSource;
-  level?: NoticeLevel;
-  // A terminal or successful compaction boundary. Null means unknown at
-  // this boundary, while omission means the event does not update occupancy.
-  context?: ContextUsage | null;
-  // On result events: the effort the turn actually ran at.
+  // Terminal turn stats and the effort the turn actually ran at.
   effort?: string;
-  // On result events: thinking tokens and time of the turn's main loop.
   thinking?: ThinkingStats;
-  // On result events: the user stopped the turn (interrupt); the process and
-  // its background work go on.
   interrupted?: boolean;
-  // On thinking events: how long the block took to think, and (patched in
-  // by a later thinking_tokens event) how many tokens it spent. On a tool
-  // call (its result, then the call it merges into): from call to result.
-  durationMs?: number;
-  // A closing thinking_delta immediately followed by a persisted thinking event.
-  thinkingFollows?: true;
-  // Start of a tool call or a live thinking block (ms since the epoch).
-  startedAt?: number;
-  // Workspace stream only: when the wait began, or null when it ended.
-  waitingSince?: number | null;
-  tokens?: number;
-  toolInput?: ToolInput;
-  step?: number;
-  contentOffset?: number;
-  toolUseId?: string;
-  isMarkdown?: boolean;
-  // Pi Bash's configured limit, kept separate from elapsed durationMs.
-  timeoutSeconds?: number;
-  // A tool_result the tool reported as failed.
-  isError?: boolean;
-  toolResult?: string;
-  toolResultIsMarkdown?: boolean;
-  toolResultIsError?: boolean;
   subagent?: SubAgentInfo;
-  // Summary-page fields (see summary.ts): sizes of bodies not included.
-  contentLength?: number;
-  bodyLength?: number;
-  resultLength?: number;
 }
 
 // What an agent is doing from the user's point of view. "waiting" = the
@@ -122,45 +79,10 @@ export interface StreamEvent {
 // state but "working" (where they queue).
 export type RunState = "idle" | "working" | "waiting" | "sleeping";
 
-export interface ThinkingStats {
-  tokens: number;
-  durationMs: number;
-}
-
-export interface SubAgentInfo {
-  taskId: string;
-  description: string;
-  model?: string;
-  effort?: string;
+export interface SubAgentInfo extends SharedSubAgentInfo {
   prompt?: string;
-  agentType?: string;
-  status?: SubagentStatus;
-  lastTool?: string;
-  usage?: TraceUsage;
-  // From the task's start to its end, by our clock: every kind of task.
-  durationMs?: number;
-  summary?: string;
-  // Advanced by the workspace on every trace change, even when the count is unchanged.
-  transcriptRevision?: number;
-  eventCount?: number;
   events?: StreamEvent[];
-  // SDK task type ("local_agent", "local_bash", "local_monitor"...). Absent
-  // on older records, which were all agents.
-  taskType?: string;
-  cancellable?: boolean;
   _innerEvent?: StreamEvent;
-}
-
-/** Merge a result into its call without clearing previously observed metadata. */
-export function mergeToolResult(
-  call: StreamEvent,
-  result: Pick<StreamEvent, "content" | "isMarkdown" | "isError" | "durationMs">,
-  includeCallError = false,
-): void {
-  call.toolResult = result.content;
-  if (result.isMarkdown) call.toolResultIsMarkdown = true;
-  if (result.isError || (includeCallError && call.isError)) call.toolResultIsError = true;
-  if (result.durationMs != null) call.durationMs = result.durationMs;
 }
 
 export interface UsageStats {
@@ -238,18 +160,6 @@ export type UiDialogResult = "accepted" | "invalid" | "not_found";
 
 export type { UiDialogMethod, UiDialogRequest, UiDialogResponse } from "../../../shared/ui-dialog";
 
-export interface PiAvailableModel {
-  /** Exact CCPA server models advertised by the ACP thinking-level map. */
-  variants?: string[];
-  id: string;
-  provider: string;
-  modelId: string;
-  name?: string;
-  reasoning?: boolean;
-  effortLevels?: string[];
-  contextWindow?: number;
-}
-
 export interface DispatchedReportProbeResult {
   found: boolean;
   anchorMissing: boolean;
@@ -279,6 +189,7 @@ export interface SessionConfig {
   piSubagentsRoot?: string;
   piAntigravityEntryPath?: string;
   piAcp?: {
+    binding_idle_seconds?: number;
     permissions?: "yolo" | "default" | "auto_edit";
     runtime_updates?: "automatic" | "notify" | "manual";
   };
@@ -411,6 +322,35 @@ export function formatToolUse(block: Record<string, unknown>): string {
   }
 }
 
+const SCHEDULE_TOOL_ACTIONS: ReadonlySet<ScheduleToolAction> = new Set([
+  "list",
+  "create",
+  "cancel",
+  "send_now",
+  "dismiss",
+]);
+
+// Keep structured schedule inputs browser-local: never bake host-timezone dates into persisted text.
+export function panelToolInput(
+  tool: string,
+  input: Record<string, unknown>,
+): ToolInput | undefined {
+  if (tool !== "schedule_message") return undefined;
+  const rawAction = input.action;
+  const scheduleAction =
+    typeof rawAction === "string" && SCHEDULE_TOOL_ACTIONS.has(rawAction as ScheduleToolAction)
+      ? (rawAction as ScheduleToolAction)
+      : undefined;
+  const runAt =
+    typeof input.runAt === "number" && Number.isFinite(input.runAt) ? input.runAt : undefined;
+  if (!scheduleAction && runAt === undefined) return undefined;
+  return {
+    tool: "schedule_message",
+    ...(scheduleAction && { scheduleAction }),
+    ...(runAt !== undefined && { runAt }),
+  };
+}
+
 // The panel's own tools (project/tools.ts), shown by what they do.
 export function formatPanelTool(
   tool: string,
@@ -427,33 +367,46 @@ export function formatPanelTool(
   switch (tool) {
     case "start_session":
       return `${head} ${str(field("title"))} in \`${str(field("cwd"))}\`${quote(input.task)}`;
-    case "message_session":
+    case "manage_session":
+      if (field("action") === "archive") return `${head} archive \`${str(field("session_id"))}\``;
       return `${head} \`${str(field("session_id"))}\`${quote(input.message)}`;
     case "message_project":
       return `${head} \`${str(field("project_id"))}\`${quote(input.message)}`;
     case "read_session":
     case "stop_session":
-    case "archive_session":
       return `${head} \`${str(field("session_id"))}\``;
-    case "update_objective": {
-      const id = field("id"),
-        status = field("status");
-      const what = [id ?? "new", status && `→ ${str(status)}`, field("title")];
-      const notes = input.notes ? quote(input.notes) : "";
-      return `${head} ${what.filter(Boolean).map(str).join(" ")}${notes}`;
-    }
     case "report_progress":
       return `${head}${quote(input.text)}`;
     case "finish_task":
       return `${head}${quote(input.summary)}`;
     case "read_note":
-      return `${head} \`${str(field("slug"))}\``;
+      return input.slug === undefined ? head : `${head} \`${str(field("slug"))}\``;
     case "write_note": {
       const version = field("expected_version");
       return `${head} \`${str(field("slug"))}\`${version ? ` (v:${str(version)})` : ""}`;
     }
-    case "list_notes":
-      return head;
+    case "schedule_message": {
+      const action = field("action");
+      field("id");
+      const text = field("text");
+      field("runAt");
+      switch (action) {
+        case "create":
+          return typeof text === "string" && text.trim()
+            ? `${head} Schedule message${quote(text.trim())}`
+            : `${head} Schedule message`;
+        case "list":
+          return `${head} List scheduled messages`;
+        case "cancel":
+          return `${head} Cancel scheduled message`;
+        case "send_now":
+          return `${head} Send scheduled message now`;
+        case "dismiss":
+          return `${head} Dismiss scheduled message`;
+        default:
+          return action ? `${head} ${str(action)}` : head;
+      }
+    }
     default:
       if (remaining) return head;
       return Object.keys(input).length

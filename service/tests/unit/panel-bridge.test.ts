@@ -64,7 +64,16 @@ it("multiplexes concurrent calls, controls and live ACL updates; cancels work on
   });
   const set = {
     instructions: "Worker",
-    tools: [{ name: "work", description: "Work", shape: { text: z.string() }, handler }],
+    tools: [
+      {
+        tier: "core" as const,
+        access: "write" as const,
+        name: "work",
+        description: "Work",
+        shape: { text: z.string() },
+        handler,
+      },
+    ],
   };
   let enabled = true;
   const reconnect = vi.fn(() => Promise.resolve());

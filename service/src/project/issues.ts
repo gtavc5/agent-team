@@ -3,9 +3,8 @@ import * as path from "path";
 import { writeAtomicText } from "../storage/atomic-write";
 import { ensurePrivateDir } from "../storage/layout";
 import TOML from "@iarna/toml";
-import { tomlString } from "./objectives";
-import { DirWatcher, filesSignature } from "./watch";
-import { listCachedProjectFiles } from "./store";
+import { duplicateId, checkTomlKeys, tomlOption, tomlString, tomlText } from "./objectives";
+import { DirWatcher, filesSignature, filesSize, listCachedProjectFiles } from "./watch";
 
 // A project's known defects, apart from the objectives: one TOML file per
 // module under <dir>/<module>.toml, laid out as it reads, the module's title
@@ -45,13 +44,8 @@ export interface IssueGroup {
   issues: Issue[];
 }
 
-export interface IssueModule {
-  id: string;
-  title: string;
-  notes?: string;
-  objectives: string[];
+export interface IssueModule extends IssueGroup {
   // Issues in no group, then the groups.
-  issues: Issue[];
   groups: IssueGroup[];
   updatedAt: number;
 }
@@ -115,17 +109,7 @@ export class IssueStore {
 
   // How many module files there are and their bytes.
   size(): { files: number; bytes: number } {
-    const out = { files: 0, bytes: 0 };
-    for (const { file, dir } of this.files()) {
-      if (dir) continue;
-      try {
-        out.bytes += fs.statSync(file).size;
-        out.files++;
-      } catch {
-        // Gone since it was listed.
-      }
-    }
-    return out;
+    return filesSize(this.files().flatMap(({ file, dir }) => (dir ? [] : [file])));
   }
 
   get(id: string): IssueModule | undefined {
@@ -279,20 +263,8 @@ const ISSUE_KEYS = new Set([
 
 type Raw = Record<string, unknown>;
 
-// A misspelt key (evidance = …) would otherwise vanish without a trace.
 function fields(raw: Raw, allowed: Set<string>, where: string) {
-  for (const key of Object.keys(raw)) {
-    if (!allowed.has(key)) throw new Error(`unknown key ${where}${key}`);
-  }
-  const str = (key: string, required = false): string | undefined => {
-    const v = raw[key];
-    if (v === undefined || v === "") {
-      if (required) throw new Error(`missing ${where}${key}`);
-      return undefined;
-    }
-    if (typeof v !== "string") throw new Error(`${where}${key} must be a string`);
-    return v;
-  };
+  checkTomlKeys(raw, allowed, where);
   const list = (key: string, kind: "strings" | "tables"): unknown[] => {
     const v = raw[key] ?? [];
     const valid =
@@ -304,7 +276,7 @@ function fields(raw: Raw, allowed: Set<string>, where: string) {
     return v as unknown[];
   };
   return {
-    str,
+    str: tomlText(raw, where),
     strings: (key: string) => list(key, "strings") as string[],
     tables: (key: string) => list(key, "tables") as Raw[],
   };
@@ -312,16 +284,11 @@ function fields(raw: Raw, allowed: Set<string>, where: string) {
 
 function parseIssue(raw: Raw, where: string): Issue {
   const f = fields(raw, ISSUE_KEYS, where);
-  const id = f.str("id", true)!;
+  const id = f.str("id", true);
   if (!isIssueId(id)) throw new Error(`${where}id "${id}": no spaces, at most 40`);
-  const state = f.str("state") ?? "open";
-  if (!ISSUE_STATES.includes(state as IssueState)) {
-    throw new Error(`${where}state must be one of ${ISSUE_STATES.join(", ")}`);
-  }
+  const state = tomlOption(f.str("state") ?? "open", ISSUE_STATES, `${where}state`);
   const evidence = f.str("evidence");
-  if (evidence !== undefined && !EVIDENCE.includes(evidence as Evidence)) {
-    throw new Error(`${where}evidence must be one of ${EVIDENCE.join(", ")}`);
-  }
+  if (evidence !== undefined) tomlOption(evidence, EVIDENCE, `${where}evidence`);
   const written = raw.written;
   if (written !== undefined && !(written instanceof Date)) {
     throw new Error(`${where}written must be a date and time`);
@@ -329,10 +296,10 @@ function parseIssue(raw: Raw, where: string): Issue {
   const commit = f.str("commit");
   return {
     id,
-    state: state as IssueState,
+    state,
     ...(evidence !== undefined && { evidence: evidence as Evidence }),
     tags: f.strings("tags"),
-    text: f.str("text", true)!,
+    text: f.str("text", true),
     ...(written instanceof Date && { written: written.getTime() }),
     ...(commit !== undefined && { commit }),
     objectives: f.strings("objectives"),
@@ -342,35 +309,34 @@ function parseIssue(raw: Raw, where: string): Issue {
 export function parseModule(id: string, text: string, mtimeMs = Date.now()): IssueModule {
   const raw = TOML.parse(text.replace(/^\uFEFF/, "")) as Raw;
   const f = fields(raw, MODULE_KEYS, "");
-  const issues = f.tables("issues").map((r, i) => parseIssue(r, `issues[${i}].`));
+  const issuesAt = (at: ReturnType<typeof fields>, where = "") =>
+    at.tables("issues").map((row, i) => parseIssue(row, `${where}issues[${i}].`));
+  const part = (partId: string, at: ReturnType<typeof fields>) => {
+    const notes = at.str("notes");
+    return {
+      id: partId,
+      title: at.str("title", true),
+      ...(notes !== undefined && { notes }),
+      objectives: at.strings("objectives"),
+    };
+  };
+  const issues = issuesAt(f);
   const groups = f.tables("groups").map((r, i): IssueGroup => {
     const where = `groups[${i}].`;
     const g = fields(r, GROUP_KEYS, where);
-    const gid = g.str("id", true)!;
+    const gid = g.str("id", true);
     if (!GROUP_PATTERN.test(gid)) {
       throw new Error(`${where}id "${gid}": use lowercase letters, digits, . and -`);
     }
-    const notes = g.str("notes");
-    return {
-      id: gid,
-      title: g.str("title", true)!,
-      ...(notes !== undefined && { notes }),
-      objectives: g.strings("objectives"),
-      issues: g.tables("issues").map((x, j) => parseIssue(x, `${where}issues[${j}].`)),
-    };
+    return { ...part(gid, g), issues: issuesAt(g, where) };
   });
-  const dupGroup = groups.find((g, i) => groups.findIndex((x) => x.id === g.id) !== i);
-  if (dupGroup) throw new Error(`group ${dupGroup.id} is there twice`);
-  const ids = [...issues, ...groups.flatMap((g) => g.issues)].map((x) => x.id);
-  const dup = ids.find((x, i) => ids.indexOf(x) !== i);
+  const dupGroup = duplicateId(groups.map((g) => g.id));
+  if (dupGroup) throw new Error(`group ${dupGroup} is there twice`);
+  const dup = duplicateId([...issues, ...groups.flatMap((g) => g.issues)].map((x) => x.id));
   if (dup) throw new Error(`issue ${dup} is there twice`);
-  const notes = f.str("notes");
   const updated = raw.updated;
   return {
-    id,
-    title: f.str("title", true)!,
-    ...(notes !== undefined && { notes }),
-    objectives: f.strings("objectives"),
+    ...part(id, f),
     issues,
     groups,
     updatedAt: updated instanceof Date ? updated.getTime() : mtimeMs,

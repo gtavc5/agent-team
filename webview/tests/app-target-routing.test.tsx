@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { fireEvent, cleanup, screen } from "@testing-library/react";
 import { resolveTargetState } from "../src/composer/targetRouting";
-import type { Message, Project, Workspace } from "../src/state/useServer";
+import type { Message, Project, Workspace } from "../src/domain/client";
 import { type FakeSocket, initFrame } from "./fakeSocket";
 import { bootProjectApp, setupProjectApp, resetProjectApp, frame } from "./helpers/projectApp";
 import { flushEffects } from "./helpers/appTestKit";
@@ -100,16 +100,18 @@ describe("Same-room peer discussion controls", () => {
       discussionRounds: 1,
     });
   });
-  it("lets the target picker replace group routing", async () => {
-    const socket = boot([room()]);
-    const text = "@all proposal";
-    typeDraft(text);
-    fireEvent.click(targetBtn()!);
-    fireEvent.click(screen.getByText("Bob", { exact: true }));
-    expect(composer().value).toBe("proposal");
-    await pressEnter();
-    expect(sendFrames(socket).at(-1)).toMatchObject({ content: "proposal", target: BOB.id });
-  });
+  it.each(["@all proposal", "@Alice @a1 proposal"])(
+    "clears conflicting recipients on explicit pick: %s",
+    async (text) => {
+      const socket = boot([room()]);
+      typeDraft(text);
+      fireEvent.click(targetBtn()!);
+      fireEvent.click(screen.getByText("Bob", { exact: true }));
+      expect(composer().value).toBe("proposal");
+      await pressEnter();
+      expect(sendFrames(socket).at(-1)).toMatchObject({ content: "proposal", target: BOB.id });
+    },
+  );
 
   it.each([
     [

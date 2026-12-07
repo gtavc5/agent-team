@@ -1,378 +1,388 @@
-import { act, fireEvent, render, waitFor, within } from "@testing-library/react";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { readTracePage } from "../../shared/subagent-trace";
-import { MessageItem } from "../src/chat/messages";
-import type { CommandInfo, UiDialogRequest } from "../src/state/useServer";
+import { connectClient } from "../../service/tests/unit/helpers/seeded-server";
+import { DEPLOY_RETRY } from "../../service/src/server/deploy-control";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { act, cleanup, fireEvent, render, within } from "@testing-library/react";
+import { expect, it, vi } from "vitest";
+import { pilotServer, pilotModel, sandboxAgent } from "../../service/tests/e2e/pilot-server";
+import { PiSession } from "../../service/src/session/pi";
+import { PiRpcClient } from "../../service/src/session/pi-rpc";
+import type { Server } from "../../service/src/server/server";
+import { PiRpcPlayer, type PiFrame } from "../../service/tests/snap/harness";
+import { piFrame } from "../../service/tests/snap/pi-wire";
+import dialogs from "../../service/tests/unit/fixtures/pi-dialog-inputs.jsonl?raw";
+import widgets from "../../service/tests/unit/fixtures/pi-1.6-extension-ui.jsonl?raw";
+import { connectHub, reconnectHub, holdHubReply, waitForHubReply } from "./helpers/hub";
+import { App } from "../src/App";
+import { ProjectStore } from "../../service/src/project/store";
+import { historyMessage } from "../../service/tests/unit/helpers/history";
 import { CreateProjectDialog } from "../src/workspace/dialogs";
-import { initFrame, messagePage } from "./fakeSocket";
-import { agent, message, project, subagentEvent, workspace } from "./helpers/fixtures";
-import { stubAppSocket } from "./helpers/projectApp";
-import { latestSocket, mountServerHook, mountStateApp, receive } from "./helpers/stateTestKit";
+import { selectAgentCommands } from "../src/state/clientStore";
+import { ServerClient } from "../src/state/serverClient";
+import type { UiDialogRequest } from "../src/domain/client";
 
-const alice = agent("a1", { name: "Alice", model: "pi/model-one" });
-const bob = agent("a2", { name: "Bob", isDefault: false });
-const workspaces = [
-  workspace("w1", { agents: [alice, bob] }),
-  workspace("w2", { agents: [alice] }),
-];
-const init = (fields?: Record<string, unknown>) => initFrame(workspaces, fields);
-
-const dialogOwner = {
-  requestId: "request-1",
-  workspaceId: "w2",
-  agentId: "a1",
-  processGeneration: 4,
-};
-const dialog: UiDialogRequest = {
-  ...dialogOwner,
-  method: "select",
-  title: "Permission needed",
-  message: "Choose how to continue.",
-  options: ["Allow", "Deny"],
-  timeoutMs: 60_000,
-  createdAt: Date.now(),
-  expiresAt: Date.now() + 60_000,
-};
-
-function reconnect() {
-  act(() => {
-    latestSocket().drop();
-    window.dispatchEvent(new Event("online"));
-    latestSocket().open();
-  });
-  return latestSocket();
+const requests = (tape: string) =>
+  tape
+    .trim()
+    .split("\n")
+    .map((s) => JSON.parse(s) as PiFrame)
+    .filter((f) => f.type === "extension_ui_request");
+async function withUi(
+  run: (
+    hub: ReturnType<typeof connectHub>,
+    start: (agent?: string) => Promise<PiRpcPlayer>,
+    server: Server,
+  ) => Promise<void>,
+) {
+  const peers: PiRpcPlayer[] = [];
+  try {
+    await pilotServer(
+      (root) => {
+        new ProjectStore(root).save({
+          schemaVersion: 2,
+          id: "history",
+          name: "Archive",
+          root: null,
+          status: "sealed",
+          createdAt: 1,
+          leadWorkspaceId: "w1",
+          lead: { hostId: "local", workspaceId: "w1" },
+        });
+        return ["w1", "w2"].map((id) => ({
+          id,
+          name: id,
+          project: id,
+          cwd: root,
+          createdAt: 1,
+          hostId: "local",
+          messages:
+            id === "w1"
+              ? [
+                  historyMessage("prior", "Prior answer", 1, { agentId: "w1-a" }),
+                  historyMessage("unknown", "Unconfirmed input", 2, {
+                    kind: "user",
+                    agentId: null,
+                    status: "outcome_unknown",
+                  }),
+                ]
+              : [],
+          ...(id === "w1" && { projectLink: { projectId: "history", role: "lead" as const } }),
+          agents: [
+            { ...sandboxAgent(root, root, id + "-a"), model: "native/" + id + "-a" },
+            { ...sandboxAgent(root, root, id + "-b"), isDefault: false },
+          ],
+        }));
+      },
+      async (origin, server) => {
+        const hub = connectHub(origin, "w1");
+        try {
+          await run(
+            hub,
+            async (agent = "w2-a") => {
+              const ws = server["workspaces"].get("w2")!;
+              const dir = join(ws.cwd, agent);
+              mkdirSync(dir);
+              const player = new PiRpcPlayer(dir, pilotModel, 100, {
+                models: [{ provider: "native", id: agent }],
+                levels: ["low", "high"],
+                commands: [
+                  { source: "skill", name: agent },
+                  { source: "skill", name: "model" },
+                  { source: "extension", name: "goal" },
+                ],
+              });
+              peers.push(player);
+              vi.spyOn(PiRpcClient, "spawn").mockImplementationOnce((opts) =>
+                player.connect(opts!),
+              );
+              await (ws.agents.get(agent)!.session as PiSession).ensureStarted();
+              return player;
+            },
+            server,
+          );
+        } finally {
+          cleanup();
+          hub.close();
+        }
+      },
+    );
+  } finally {
+    for (const peer of peers) peer.close();
+  }
 }
 
-beforeEach(() => {
-  stubAppSocket();
-  localStorage.setItem("activeWsId", "w1");
-});
-afterEach(() => {
-  vi.restoreAllMocks();
-  vi.unstubAllGlobals();
-});
+it("keeps the selected agent's commands across another Pi startup and removal", async () =>
+  withUi(async (hub, start, server) => {
+    await start("w2-b");
+    const client = new ServerClient({ mode: "live" });
+    client.start();
+    try {
+      let selectedAgent: string | null = null;
+      const state = () => client.getState();
+      const commands = () =>
+        selectAgentCommands(state(), selectedAgent ? "w2" : null, selectedAgent);
+      const names = () => commands().map((c) => c.name);
+      await expect.poll(() => state().workspaces.length).toBeGreaterThan(0);
+      const global = names();
+      selectedAgent = "w2-b";
+      const ws = server["workspaces"].get("w2")!;
+      const currentAgent = () =>
+        state()
+          .workspaces.find((w) => w.id === "w2")
+          ?.agents.find((a) => a.id === "w2-a");
+      const send = (text: string) => client.sendMessage("w2", text, "w2-a");
+      expect(state().models.find((m) => m.id === pilotModel)?.effortLevels).toEqual(["low"]);
+      hub.sockets[0].send(
+        JSON.stringify({
+          type: "add_agent",
+          workspaceId: "w2",
+          name: "Invalid",
+          model: pilotModel,
+          effort: "high",
+        }),
+      );
+      await expect.poll(() => state().lastError).toContain("has no effort high");
+      await send("/effort");
+      await expect.poll(() => ws.messages.at(-1)?.content).toContain("not yet known");
+      await send("/model " + pilotModel);
+      await send("/effort low");
+      await expect.poll(currentAgent).toMatchObject({ effort: "low", effortLevels: ["low"] });
+      const native = await start();
+      await expect.poll(currentAgent).toMatchObject({ effortLevels: ["low", "high"] });
+      await send("/goal status");
+      await expect.poll(() => ws.messages.at(-1)?.content).toBe("/goal is disabled.");
+      expect(native.sent).toEqual([]);
+      await expect.poll(() => state().models.some((m) => m.id === "native/w2-a")).toBe(true);
+      expect(names()).toContain("w2-b");
+      expect(names()).not.toContain("w2-a");
+      selectedAgent = "w2-a";
+      expect(commands().map((c) => c.source + ":" + c.name)).toEqual(
+        expect.arrayContaining(["panel:model", "skill:model", "skill:w2-a"]),
+      );
+      expect(commands().some((c) => c.name === "goal" && c.source === "extension")).toBe(false);
+      expect(state().models.map((m) => m.id)).toContain("native/w2-b");
+      hub.sockets[0].send(
+        JSON.stringify({ type: "remove_agent", workspaceId: "w2", agentId: "w2-a" }),
+      );
+      await expect.poll(names).toEqual(global);
+    } finally {
+      client.stop();
+    }
+    const { init } = await connectClient(await server.listening);
+    expect(init.commandsByAgent).not.toHaveProperty(["w2", "w2-a"]);
+    for (const list of [init.extensionUi, init.pendingDialogs])
+      expect(list).not.toEqual(
+        expect.arrayContaining([expect.objectContaining({ agentId: "w2-a" })]),
+      );
+  }));
 
-it("routes out-of-order Pi trace pages to the exact sibling and owner across reconnect", () => {
-  const child = (taskId: string, description: string, content: string) => ({
-    card: subagentEvent("subagent_start", taskId, { description, status: "completed" }),
-    trace: {
-      kind: "subagent_start",
-      content: "",
-      subagent: { taskId, description, events: [{ kind: "text", content }] },
-    },
-  });
-  const first = [child("call:0", "Alpha", "Alpha trace"), child("call:1", "Beta", "Beta trace")];
-  const second = [child("call:0", "Other Alpha", "Other owner trace")];
-  const snapshot = messagePage(
-    "w1",
-    [
-      message("owner", { agentId: alice.id, events: first.map((child) => child.card) }),
-      message("other-owner", {
-        agentId: bob.id,
-        timestamp: 2,
-        events: second.map((child) => child.card),
-      }),
-    ],
-    { hasMore: false },
-  );
-  const { view, sock } = mountStateApp(init());
-  receive(sock, snapshot);
-  for (const name of ["Alpha", "Beta", "Other Alpha"]) {
-    fireEvent.click(view.getByRole("button", { name: `Expand subagent: ${name}` }));
-  }
-  const requests = (socket: typeof sock) =>
-    socket.frames().filter((f) => f.type === "load_subagent_trace");
-  const answer = (request: ReturnType<typeof requests>[number], events = first) =>
-    readTracePage(
-      request.requestId as number,
-      events.map((child) => child.trace),
-      request.taskId as string,
-      {},
-    );
-  const [alpha, beta, other] = requests(sock);
-  expect(requests(sock)).toMatchObject([
-    { workspaceId: "w1", messageId: "owner", taskId: "call:0" },
-    { workspaceId: "w1", messageId: "owner", taskId: "call:1" },
-    { workspaceId: "w1", messageId: "other-owner", taskId: "call:0" },
-  ]);
-  const card = (name: string) =>
-    within(
-      view
-        .getByRole("button", { name: `Collapse subagent: ${name}` })
-        .closest<HTMLElement>(".subagent-item")!,
-    );
-  receive(sock, answer(other, second), answer(beta));
-  expect(card("Other Alpha").getByText("Other owner trace")).toBeTruthy();
-  expect(card("Beta").getByText("Beta trace")).toBeTruthy();
-  expect(card("Alpha").queryByText(/trace$/)).toBeNull();
-  const next = reconnect();
-  expect(next).not.toBe(sock);
-  receive(next, init());
-  receive(next, snapshot);
-  const reloaded = requests(next).find((f) => f.messageId === "owner" && f.taskId === "call:0")!;
-  expect(reloaded.requestId).not.toBe(alpha.requestId);
-  receive(next, { ...answer(alpha), events: [{ kind: "text", content: "Stale trace" }] });
-  expect(view.queryByText("Stale trace")).toBeNull();
-  receive(next, answer(reloaded));
-  expect(card("Alpha").getByText("Alpha trace")).toBeTruthy();
-});
+it(
+  "routes native dialogs, carries drafts across reconnect and retires widget ownership",
+  async () =>
+    withUi(async (hub, start, server) => {
+      const app = render(<App />);
+      // Start the DOM assertion after the real Hub has served the seeded page.
+      // Disk and WebSocket startup are separate from rendering that frame.
+      const first = hub.sockets[0];
+      if (!hub.hydrated.has(first))
+        await waitForHubReply(
+          first,
+          (frame) =>
+            frame.type === "workspace_messages" &&
+            frame.workspaceId === "w1" &&
+            frame.before === null,
+          "initial sealed workspace history",
+        );
+      await app.findByText("Prior answer");
+      expect(app.container.querySelector<HTMLTextAreaElement>(".chat-input")?.disabled).toBe(true);
+      expect(app.container.querySelector(".delivery-outcome-unknown")?.textContent).toMatch(
+        /may still process this message.*Check for a reply/i,
+      );
+      const create = vi.fn();
+      const form = render(<CreateProjectDialog onCreate={create} onClose={() => {}} />);
+      fireEvent.change(form.getByLabelText("Name"), { target: { value: "Research" } });
+      expect(create).not.toHaveBeenCalled();
+      fireEvent.click(form.getByLabelText("Create without a Git repository"));
+      fireEvent.click(form.getByRole("button", { name: "Create project" }));
+      expect(create).toHaveBeenCalledExactlyOnceWith("Research", null);
+      form.unmount();
 
-it("renders one Pi child result beside structured steps before and after reconnect", async () => {
-  const taskId = "pi:call/step%3A0";
-  const started = subagentEvent("subagent_start", taskId, {
-    description: "Check parser",
-    status: "running",
-  });
-  const running = message("owner", { agentId: alice.id, events: [started] });
-  const { view, sock } = mountStateApp(init());
-  receive(sock, messagePage("w1", [running], { hasMore: false }));
-  fireEvent.click(view.getByRole("button", { name: "Expand subagent: Check parser" }));
-  const final = subagentEvent("subagent_done", taskId, {
-    description: "Parser review",
-    status: "completed",
-    transcriptRevision: 2,
-    eventCount: 1,
-  });
-  const enriched = subagentEvent("subagent_enrichment", taskId, {
-    description: "Parser review",
-    transcriptRevision: 1,
-    eventCount: 1,
-  });
-  const stored = {
-    ...final,
-    subagent: {
-      ...final.subagent!,
-      prompt: "Inspect parser errors",
-      summary: "All parser checks passed.",
-      usage: { totalTokens: 42, toolUses: 1, durationMs: 20 },
-      events: [
-        { kind: "tool_use", toolName: "grep", content: "**Grep** `parser`", toolResult: "match" },
-      ],
-    },
-  };
-  const initial = sock.frames().find((frame) => frame.type === "load_subagent_trace")!;
-  receive(
-    sock,
-    readTracePage(
-      initial.requestId as number,
-      [
-        {
-          ...started,
-          subagent: {
-            ...started.subagent!,
-            usage: { toolUses: 1, durationMs: 10 },
-            events: stored.subagent.events,
-          },
-        },
-      ],
-      taskId,
-      {},
-    ),
-  );
-  const live = view.container.querySelector<HTMLElement>(
-    '.subagent-running [data-trace-entries="1"]',
-  )!;
-  expect(live.querySelector(".subagent-usage")?.textContent).toBe("1 tools");
-  fireEvent.click(within(live).getByRole("button", { name: /Result \(/ }));
-  expect(within(live).getByText("match")).toBeTruthy();
-  receive(
-    sock,
-    ...[enriched, final].map((event) => ({
-      type: "stream_event",
-      workspaceId: "w1",
-      messageId: "owner",
-      event,
-    })),
-    { type: "agent_updated", workspaceId: "w1", agent: alice },
-  );
-  const answerLatest = (socket: typeof sock) => {
-    const request = socket
-      .frames()
-      .filter((frame) => frame.type === "load_subagent_trace")
-      .at(-1)!;
-    receive(socket, readTracePage(request.requestId as number, [stored], taskId, {}));
-    const button = view.getByRole("button", { name: "Collapse subagent: Parser review" });
-    const card = button.closest<HTMLElement>(".subagent-item")!;
-    expect(within(card).getAllByText("All parser checks passed.")).toHaveLength(1);
-    expect(card.querySelector(".subagent-summary")?.textContent).toBe("All parser checks passed.");
-    expect(card.querySelector(".subagent-events .chip-tool")?.textContent).toMatch(/grep/i);
-    expect(card.querySelector(".subagent-prompt")?.textContent).toBe("Inspect parser errors");
-    expect(card.querySelector(".subagent-usage")?.textContent).toBe("42 tokens, 1 tools");
-  };
-  await waitFor(() =>
-    expect(sock.frames().filter((f) => f.type === "load_subagent_trace")).toHaveLength(2),
-  );
-  answerLatest(sock);
-  const next = reconnect();
-  receive(next, init());
-  receive(
-    next,
-    messagePage("w1", [{ ...running, events: [{ ...started, subagent: final.subagent }, final] }], {
-      hasMore: false,
+      const native = await start();
+      const observer = await connectClient(await server.listening);
+      const nextDialog = async () =>
+        (await observer.next("ui_dialog_request")).dialog as UiDialogRequest;
+      const openDialog = async (play: () => void) => {
+        const socket = hub.sockets.at(-1)!;
+        const request = nextDialog();
+        await act(async () => {
+          const delivered = waitForHubReply(
+            socket,
+            (frame) =>
+              frame.type === "ui_dialog_request" &&
+              (frame.dialog as UiDialogRequest).agentId === "w2-a",
+            "Pi dialog for w2-a",
+          );
+          await Promise.all([request, delivered, Promise.resolve().then(play)]);
+        });
+        fireEvent.click(app.getByRole("button", { name: "Open session" }));
+        return request;
+      };
+      for (const choice of ["Allow", "Deny", "Cancel"]) {
+        const frame = requests(dialogs).find((f) => f.method === "select")!;
+        native.play(requests(widgets).find((f) => f.method === "setStatus")!);
+        const owner = await openDialog(() => {
+          native.play(frame);
+          native.play(frame);
+        });
+        const modal = within(await app.findByRole("dialog", { name: "Permission needed" }));
+        const button = modal.getByRole<HTMLButtonElement>("button", { name: choice });
+        const socket = hub.sockets.at(-1)!;
+        const expectSnapshot = (snapshot: Record<string, unknown>) => {
+          expect(snapshot.pendingDialogs).toEqual([owner]);
+          expect(snapshot.extensionUi).toContainEqual(
+            expect.objectContaining({
+              workspaceId: owner.workspaceId,
+              agentId: owner.agentId,
+              processGeneration: owner.processGeneration,
+              statuses: [{ key: "progress", text: "ready" }],
+            }),
+          );
+        };
+        if (choice === "Allow") expectSnapshot((await connectClient(await server.listening)).init);
+        observer.send({ type: "open_workspace", workspaceId: owner.workspaceId });
+        expectSnapshot(await observer.next("workspace_messages"));
+        const invalid = holdHubReply(socket, (f) => f.type === "ui_dialog_rejected");
+        socket.send(
+          JSON.stringify({ ...owner, type: "ui_dialog_response", value: "invalid option" }),
+        );
+        (await invalid)();
+        expect(observer.all("ui_dialog_rejected")).toEqual([]);
+        const identity = {
+          workspaceId: owner.workspaceId,
+          agentId: owner.agentId,
+          processGeneration: owner.processGeneration,
+          requestId: owner.requestId,
+        };
+        for (const mismatch of [
+          { workspaceId: "w1" },
+          { agentId: "w2-b" },
+          { processGeneration: owner.processGeneration - 1 },
+        ])
+          socket.send(
+            JSON.stringify({
+              type: "ui_dialog_response",
+              ...identity,
+              ...mismatch,
+              cancelled: true,
+            }),
+          );
+        const barrier = holdHubReply(socket, (f) => f.type === "pong");
+        socket.send(JSON.stringify({ type: "ping" }));
+        (await barrier)();
+        expect(button.isConnected).toBe(true);
+        fireEvent.click(button);
+        expect(button.disabled).toBe(true);
+        fireEvent.click(button);
+        observer.send({
+          ...identity,
+          type: "ui_dialog_response",
+          ...(choice === "Cancel" ? { cancelled: true } : { value: choice }),
+        });
+        expect(await observer.next("ui_dialog_resolved")).toMatchObject({
+          requestId: owner.requestId,
+        });
+        await expect
+          .poll(() => app.queryByRole("dialog", { name: "Permission needed" }))
+          .toBeNull();
+        await native.expect({
+          type: "extension_ui_response",
+          id: frame.id,
+          ...(choice === "Cancel" ? { cancelled: true } : { value: choice }),
+        });
+        native.finish();
+        fireEvent.click(app.getByText("Archive", { selector: ".sidebar *", exact: true }));
+      }
+      for (const method of ["input", "editor"]) {
+        const owner = await openDialog(() =>
+          native.play(requests(dialogs).find((f) => f.method === method)!),
+        );
+        const input = () => app.getByLabelText("Response") as HTMLTextAreaElement;
+        const submit = () => fireEvent.click(app.getByText("Submit"));
+        fireEvent.change(input(), { target: { value: "draft" } });
+        server["bootFence"] = "booting";
+        const socket = hub.sockets.at(-1)!;
+        const reject = holdHubReply(socket, (f) => f.type === "ui_dialog_rejected");
+        submit();
+        const release = await reject;
+        socket.send(
+          JSON.stringify({
+            ...owner,
+            type: "ui_dialog_response",
+            processGeneration: owner.processGeneration - 1,
+          }),
+        );
+        const barrier = holdHubReply(socket, (f) => f.type === "pong");
+        socket.send(JSON.stringify({ type: "ping" }));
+        (await barrier)();
+        expect(input().disabled).toBe(true);
+        release();
+        await expect.poll(() => input().disabled).toBe(false);
+        await app.findByText(DEPLOY_RETRY);
+        fireEvent.change(input(), { target: { value: "edited" } });
+        // Admission fails but this client loses the rejection in flight.
+        const lost = holdHubReply(socket, (f) => f.type === "ui_dialog_rejected");
+        submit();
+        await lost;
+        server["bootFence"] = undefined;
+        fireEvent.click(app.getByText("Archive", { selector: ".sidebar *", exact: true }));
+        expect(app.queryByLabelText("Response")).toBeNull();
+        fireEvent.click(app.getByTitle("w2"));
+        expect(input().disabled).toBe(true);
+        expect(input().value).toBe("edited");
+        await reconnectHub(socket);
+        await expect.poll(() => input().disabled).toBe(false);
+        expect(input().value).toBe("edited");
+        const replacement = hub.sockets.at(-1)!;
+        const missed = holdHubReply(replacement, (f) => f.type === "ui_dialog_resolved");
+        submit();
+        await missed;
+        expect(input().disabled).toBe(true);
+        await reconnectHub(replacement);
+        await expect.poll(() => app.queryByRole("dialog")).toBeNull();
+        await native.expect({
+          type: "extension_ui_response",
+          id: "recorded-" + method,
+          value: "edited",
+        });
+        fireEvent.click(app.getByText("Archive", { selector: ".sidebar *", exact: true }));
+      }
+      const confirm = piFrame("extension_ui_request");
+      expect(confirm.method).toBe("confirm");
+      native.play(confirm);
+      const owner = await nextDialog();
+      observer.send({ ...owner, type: "ui_dialog_response", value: "wrong" });
+      expect((await observer.next("ui_dialog_rejected")).reason).toBe(
+        "Check your answer and try again.",
+      );
+      observer.send({ ...owner, type: "ui_dialog_response", confirmed: true });
+      await native.expect({ type: "extension_ui_response", id: confirm.id, confirmed: true });
+      fireEvent.click(app.getByTitle("w2"));
+      const frames = requests(widgets);
+      const [above, below] = frames.filter((f) => f.method === "setWidget");
+      native.play(below);
+      expect(
+        (await app.findByText("moved")).closest('[data-placement="belowEditor"]'),
+      ).toBeTruthy();
+      native.play(above);
+      await app.findByText("<b>not HTML</b>", { exact: false });
+      expect(app.container.querySelector(".extension-widget b")).toBeNull();
+      const held = holdHubReply(hub.sockets.at(-1)!, (f) => f.type === "extension_ui");
+      native.play(frames.find((f) => f.method === "setStatus")!);
+      const stale = await held;
+      native.close();
+      await expect.poll(() => app.container.querySelector(".extension-widget")).toBeNull();
+      act(() => stale());
+      expect(app.queryByText("ready")).toBeNull();
     }),
-  );
-  answerLatest(next);
-});
-
-it("applies Pi commands and models to their owner and falls back when that owner is removed", () => {
-  const command = (name: string, source: CommandInfo["source"]): CommandInfo => ({
-    name,
-    source,
-    description: "",
-    argumentHint: "",
-  });
-  const sibling = command("other", "skill");
-  const global = command("global", "panel");
-  const { result, sock } = mountServerHook(
-    init({
-      commands: [global],
-      commandsByAgent: { w1: { a2: [sibling] } },
-    }),
-  );
-  const updated = command("updated", "extension");
-  const models = [{ id: "pi/new", label: "New model", backend: "pi" }];
-  act(() => result.current.selectCommandAgent("w1", "a2"));
-  receive(
-    sock,
-    { type: "agent_commands_update", workspaceId: "w1", agentId: "a1", commands: [updated] },
-    { type: "models_update", models },
-  );
-  expect(result.current.commands).toEqual([sibling]);
-  expect(result.current.models).toEqual(models);
-  act(() => result.current.selectCommandAgent("w1", "a1"));
-  expect(result.current.commands).toEqual([updated]);
-  receive(sock, { type: "agent_removed", workspaceId: "w1", agentId: "a1" });
-  expect(result.current.commands).toEqual([global]);
-});
-
-it("renders extension widgets as text, then ignores late updates from the retired process", () => {
-  const owner = { workspaceId: "w1", agentId: "a1", processGeneration: 7 };
-  const widget = { key: "w", placement: "belowEditor", lines: ["<img src=x> **not markdown**"] };
-  const { view, sock } = mountStateApp(
-    init({ extensionUi: [{ ...owner, statuses: [], widgets: [widget] }] }),
-  );
-  const below = view.container.querySelector<HTMLElement>('[data-placement="belowEditor"]')!;
-  expect(within(below).getByText(widget.lines[0])).toBeTruthy();
-  expect(below.querySelector(".extension-widget img, .extension-widget strong")).toBeNull();
-  const update = (change: object, processGeneration = 7) => ({
-    type: "extension_ui",
-    event: { ...owner, processGeneration, change },
-  });
-  receive(
-    sock,
-    update({ kind: "widget", ...widget, placement: "aboveEditor", lines: ["Moved widget"] }),
-  );
-  expect(view.container.querySelector('[data-placement="aboveEditor"]')?.textContent).toContain(
-    "Moved widget",
-  );
-  receive(
-    sock,
-    update({ kind: "reset" }, 8),
-    update({ kind: "status", key: "stale", text: "Retired status" }),
-  );
-  expect(view.queryByText("Moved widget")).toBeNull();
-  expect(view.queryByText("Retired status")).toBeNull();
-});
-
-it.each([
-  ["Allow", { value: "Allow" }],
-  ["Deny", { value: "Deny" }],
-  ["Cancel", { cancelled: true }],
-])(
-  "routes background permission %s once and resolves only the exact request identity",
-  (choice, answer) => {
-    const { view, sock } = mountStateApp(init());
-    const request = { type: "ui_dialog_request", dialog };
-    receive(sock, request, request);
-    expect(view.getByText(/1 other session waiting/)).toBeTruthy();
-    fireEvent.click(view.getByRole("button", { name: "Open session" }));
-    const modal = within(view.getByRole("dialog", { name: dialog.title }));
-    const control = modal.getByRole<HTMLButtonElement>("button", { name: choice });
-    fireEvent.click(control);
-    expect(control.disabled).toBe(true);
-    fireEvent.click(control);
-    expect(sock.frames().filter((f) => f.type === "ui_dialog_response")).toEqual([
-      { type: "ui_dialog_response", ...dialogOwner, ...answer },
-    ]);
-    const resolve = (fields: Partial<UiDialogRequest> = {}) => ({
-      type: "ui_dialog_resolved",
-      dialog: { ...dialog, ...fields },
-    });
-    receive(
-      sock,
-      resolve({ processGeneration: 3 }),
-      resolve({ workspaceId: "w1" }),
-      resolve({ agentId: "a2" }),
-    );
-    expect(view.getByRole("dialog", { name: dialog.title })).toBeTruthy();
-    receive(sock, resolve());
-    expect(view.queryByRole("dialog", { name: dialog.title })).toBeNull();
-  },
+  15000,
 );
-
-it.each(["input", "editor"])(
-  "preserves the %s draft and submission across workspace switches and reconnect",
-  (method) => {
-    const prompt = { ...dialog, workspaceId: "w1", method, options: undefined };
-    const snapshot = init({ pendingDialogs: [prompt] });
-    const { view, sock } = mountStateApp(snapshot);
-    const input = () => view.getByLabelText("Response") as HTMLInputElement;
-    const submit = () => fireEvent.click(view.getByText("Submit"));
-    fireEvent.change(input(), { target: { value: "draft" } });
-    submit();
-    const rejected = { ...prompt, type: "ui_dialog_rejected", reason: "Please retry." };
-    receive(sock, { ...rejected, processGeneration: 0 });
-    expect(input().disabled).toBe(true);
-    receive(sock, rejected);
-    expect(view.getByText(rejected.reason)).toBeTruthy();
-    expect(input().disabled).toBe(false);
-    fireEvent.change(input(), { target: { value: "edited" } });
-    submit();
-    fireEvent.click(view.getByTitle("w2"));
-    expect(view.queryByLabelText("Response")).toBeNull();
-    receive(sock, { ...messagePage("w2", []), pendingDialogs: [] });
-    fireEvent.click(view.getByTitle("w1"));
-    receive(sock, { ...messagePage("w1", []), pendingDialogs: [prompt] });
-    expect(input().value).toBe("edited");
-    expect(input().disabled).toBe(true);
-    expect(view.queryByText(rejected.reason)).toBeNull();
-    reconnect();
-    expect(input().disabled).toBe(true);
-    receive(latestSocket(), snapshot);
-    expect(input().disabled).toBe(false);
-    expect(input().value).toBe("edited");
-    submit();
-    receive(reconnect(), init());
-    expect(view.queryByRole("dialog")).toBeNull();
-  },
-);
-
-it("creates a repository-less project only when requested and preserves sealed chat read-only", () => {
-  const onCreate = vi.fn();
-  const form = render(<CreateProjectDialog onClose={() => {}} onCreate={onCreate} />);
-  fireEvent.change(form.getByLabelText("Name"), { target: { value: "Research" } });
-  expect(onCreate).not.toHaveBeenCalled();
-  fireEvent.click(form.getByLabelText("Create without a Git repository"));
-  fireEvent.click(form.getByRole("button", { name: "Create project" }));
-  expect(onCreate).toHaveBeenCalledExactlyOnceWith("Research", null);
-  form.unmount();
-  const sealed = project("p1", { root: null, leadWorkspaceId: "w1", status: "sealed" });
-  const lead = { ...workspaces[0], projectLink: { projectId: "p1", role: "lead" as const } };
-  const { view, sock } = mountStateApp(initFrame([lead], { projects: [sealed] }));
-  receive(
-    sock,
-    messagePage("w1", [message("old", { agentId: alice.id, content: "Prior answer" })], {
-      hasMore: false,
-    }),
-  );
-  expect(view.getByText("Prior answer")).toBeTruthy();
-  expect(view.container.querySelector<HTMLTextAreaElement>(".chat-input")?.disabled).toBe(true);
-});
-
-it("warns that an uncertain delivery is not automatically resent", () => {
-  const msg = message("unknown", { kind: "user", agentId: null, status: "outcome_unknown" });
-  const warning = render(<MessageItem msg={msg} agents={[alice]} />).getByRole("alert");
-  expect(warning.textContent).toMatch(
-    /may still process this message.*will not resend it automatically/i,
-  );
-});

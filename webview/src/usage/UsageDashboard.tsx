@@ -7,9 +7,9 @@ import {
   usageUnits,
 } from "../../../shared/usage";
 import { DialogFrame } from "../workspace/DialogFrame";
-import { recordTelemetry } from "../telemetry";
-import { Icon } from "../panels/Icon";
-import { useUsageT } from "../i18n/usage";
+import { recordTelemetry } from "../ui/telemetry";
+import { Icon } from "../ui/Icon";
+import { useUsageT } from "../ui/i18n/usage";
 import { UsageOverview, type TrendMode } from "./UsageOverview";
 import { formatRecordTime, useUsageFormat, tokenParts } from "./format";
 export { formatRecordTime } from "./format";

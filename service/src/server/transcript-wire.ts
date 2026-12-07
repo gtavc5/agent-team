@@ -8,7 +8,8 @@ import { readTracePage } from "../../../shared/subagent-trace";
 import { appendLog, isLoggedEvent } from "../workspace/state";
 import type { HistoryResidency } from "../workspace/history-residency";
 import { sidebarHits } from "../workspace/history-service";
-import type { Message, Workspace, WorkspaceCallbacks } from "../workspace/workspace";
+import type { Message } from "../workspace/types";
+import type { Workspace, WorkspaceCallbacks } from "../workspace/workspace";
 
 export function newMessageFrame(workspaceId: string, message: Message) {
   return {

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import type { PanelTool } from "../project/tools";
+import type { PanelTool } from "./panel-tools";
 import { validQuestionAnswers, type QuestionItem } from "../../../shared/questions";
 import type { UiDialogRequest, UiDialogResponse, UiDialogResult } from "./types";
 import type { UiOwner } from "../../../shared/extension-ui";
@@ -23,6 +23,8 @@ const shape = {
 };
 
 export const questionTool: PanelTool = {
+  tier: "core",
+  access: "write",
   name: "ask_questions",
   description:
     "Ask the user for decisions or authorization and wait for answers. Use unique question IDs and option labels. Empty options allow a typed answer. Cancel or timeout gives no authorization.",

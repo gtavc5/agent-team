@@ -1,0 +1,4 @@
+{"source":"pi --offline --mode rpc / local input extension","cli":"1.7.0"}
+{"type":"extension_ui_request","id":"recorded-select","method":"select","title":"Permission needed","options":["Allow","Deny"]}
+{"type":"extension_ui_request","id":"recorded-input","method":"input","title":"Input"}
+{"type":"extension_ui_request","id":"recorded-editor","method":"editor","title":"Editor","prefill":""}

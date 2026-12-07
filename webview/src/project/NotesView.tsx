@@ -1,6 +1,6 @@
 import { useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { ImagePathContext, MdBlock, ProsePathContext } from "../chat/markdown";
-import { FileOpenContext, splitFileRef, WIN_DRIVE, type FileRef } from "../chat/fileRef";
+import { FileOpenContext, splitFileRef, WIN_DRIVE, type FileRef } from "../ui/fileRef";
 import {
   CodeView,
   languageFor,
@@ -8,11 +8,12 @@ import {
   type FileResponse,
   type FileView,
 } from "../panels/FilesPanel";
-import { FileIcon, Icon } from "../panels/Icon";
+import { FileIcon } from "../panels/FileIcon";
+import { Icon } from "../ui/Icon";
 import { CopyImageButton, ImagePreview, useImagePreview } from "../panels/ImagePreview";
-import { formatSize, utf8Length } from "../format";
-import { tProject, useProjectT } from "../i18n/project";
-import { inVSCode } from "../vscode";
+import { formatSize, utf8Length } from "../ui/format";
+import { tProject, useProjectT } from "../ui/i18n/project";
+import { inVSCode } from "../ui/vscode";
 
 // The project's notes on the board page: their folders as a tree on the
 // left, a file in full on the right. Paths are as the board writes them:
@@ -233,6 +234,7 @@ export function FilePreview({
   const result = useFileJson(fileUrl(project, file.path));
   const view = result && "value" in result ? result.value : null;
   const raw = fileUrl(project, file.path, true);
+  const downloadHref = raw + "&download=1";
   const image = useImagePreview(raw, view?.kind === "image" ? view.size : null);
   const found = view?.ref;
   const resolveImage = (ref: string) =>
@@ -265,7 +267,7 @@ export function FilePreview({
         <button className="bp-back bn-back" aria-label={tr("backLabel")} onClick={onClose}>
           ‹
         </button>
-        <span className="bn-path" title={view?.path ?? file.path}>
+        <span className="clip bn-path" title={view?.path ?? file.path}>
           <bdi>{file.path}</bdi>
         </span>
         {editor && view && view.kind !== "dir" && (
@@ -284,6 +286,11 @@ export function FilePreview({
           </button>
         )}
         {view?.kind === "image" && <CopyImageButton key={raw} raw={raw} preview={image} />}
+        {view && view.kind !== "dir" && (
+          <a className="fp-btn" href={downloadHref} download={name}>
+            Download
+          </a>
+        )}
         <button
           className="side-panel-btn bn-close"
           aria-label={tr("closeFileLabel")}
@@ -305,7 +312,7 @@ export function FilePreview({
                 {result.candidates.map((c) => (
                   <button key={c} className="dir-entry" onClick={() => onRef(c)}>
                     <FileIcon name={c.split("/").pop() ?? c} dir={false} />
-                    <span className="dir-entry-name">{c}</span>
+                    <span className="clip dir-entry-name">{c}</span>
                   </button>
                 ))}
               </div>
@@ -320,7 +327,7 @@ export function FilePreview({
                 onClick={() => onRef(`${file.path.replace(/\/$/, "")}/${e.name}`)}
               >
                 <FileIcon name={e.name} dir={e.dir} />
-                <span className="dir-entry-name">{e.name}</span>
+                <span className="clip dir-entry-name">{e.name}</span>
               </button>
             ))}
           </div>
@@ -339,7 +346,7 @@ export function FilePreview({
             <CodeView content={view.content} lang={languageFor(file.path)} target={file} />
           )
         ) : view?.kind === "image" ? (
-          <ImagePreview preview={image} alt={name} />
+          <ImagePreview downloadHref={downloadHref} filename={name} preview={image} alt={name} />
         ) : (
           <div className="file-note">{tr("binaryFileNote")}</div>
         )}

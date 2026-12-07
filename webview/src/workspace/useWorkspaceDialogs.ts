@@ -1,180 +1,81 @@
-import { t } from "../i18n/chat";
 import { useCallback, useMemo, useRef, useState } from "react";
+import type { Project, UiDialogRequest } from "../domain/client";
 import { selectUiDialogs } from "../state/uiDialogs";
-import type { Project, Workspace, useServer } from "../state/useServer";
-import { recordTelemetry } from "../telemetry";
+import { recordTelemetry } from "../ui/telemetry";
 
-type DialogConnection = Pick<
-  ReturnType<typeof useServer>,
-  "pendingDialogs" | "archiveProject" | "renameProject"
->;
+export type BaseModal =
+  | { kind: "createSession"; path?: string }
+  | { kind: "createProject" }
+  | { kind: "purge"; projectId: string | null }
+  | { kind: "deleteProject"; projectId: string }
+  | { kind: "sealProject"; projectId: string }
+  | { kind: "addAgent"; workspaceId: string };
 
 export function useWorkspaceDialogs({
   activeWsId,
   projects,
-  workspaces,
   pendingDialogs,
-  archiveProject,
-  renameProject,
-  openWorkspace,
-  appendTextForWorkspace,
-}: DialogConnection & {
+}: {
   activeWsId: string | null;
   projects: Project[];
-  workspaces: Workspace[];
-  openWorkspace: (id: string, action?: null) => boolean;
-  appendTextForWorkspace: (id: string, append: (text: string) => string) => void;
+  pendingDialogs: readonly UiDialogRequest[];
 }) {
-  // The project whose board page is open, whichever workspace is.
-  const [boardProjectId, setBoardProjectId] = useState<string | null>(null);
-  const openBoard = useCallback(
-    (id: string) => {
-      if (boardProjectId === id) return;
-      recordTelemetry("panel.board", "open");
-      setBoardProjectId(id);
-    },
-    [boardProjectId],
-  );
-  const closeBoard = useCallback(() => {
-    recordTelemetry("panel.close");
-    setBoardProjectId(null);
-  }, []);
-  const [deletingProjectId, setDeletingProjectId] = useState<string | null>(null);
-  const [sealingProjectId, setSealingProjectId] = useState<string | null>(null);
-  const closeDeleteProject = useCallback(() => setDeletingProjectId(null), []);
-  const boardProject = projects.find((p) => p.id === boardProjectId);
+  const [base, setBase] = useState<BaseModal | null>(null);
+  const closeBase = useCallback(() => setBase(null), []);
+  // Setup can sit above Add Agent; keep its draft mounted while sign-in runs.
+  const [codexSetupOpen, setCodexSetupOpen] = useState(false);
+  const openCodexSetup = useCallback(() => setCodexSetupOpen(true), []);
+  const closeCodexSetup = useCallback(() => setCodexSetupOpen(false), []);
   const projectsRef = useRef(projects);
   projectsRef.current = projects;
-  const workspacesRef = useRef(workspaces);
-  workspacesRef.current = workspaces;
-  // A lead whose project has not arrived yet has nothing to delete.
-  const askDeleteProject = useCallback((id: string) => {
-    if (projectsRef.current.some((p) => p.id === id)) setDeletingProjectId(id);
+  const askDeleteProject = useCallback((projectId: string) => {
+    // A lead whose project has not arrived yet has nothing to delete.
+    if (projectsRef.current.some((p) => p.id === projectId))
+      setBase({ kind: "deleteProject", projectId });
   }, []);
-  const onRenameProject = useCallback(
-    (name: string) => {
-      if (boardProjectId) renameProject(boardProjectId, name);
-    },
-    [boardProjectId, renameProject],
+  const askSealProject = useCallback(
+    (projectId: string) => setBase({ kind: "sealProject", projectId }),
+    [],
   );
-  const onDeleteBoardProject = useCallback(() => {
-    if (boardProjectId) setDeletingProjectId(boardProjectId);
-  }, [boardProjectId]);
-  const onArchiveBoardProject = useCallback(
-    (archived: boolean) => {
-      if (boardProjectId) archiveProject(boardProjectId, archived);
-    },
-    [boardProjectId, archiveProject],
-  );
-  const onSealBoardProject = useCallback(() => {
-    if (boardProjectId) setSealingProjectId(boardProjectId);
-  }, [boardProjectId]);
-
-  // From the board: open the project's lead with the objective named in the
-  // composer, ready for the question.
-  const askLead = useCallback(
-    (objectiveId: string) => {
-      const project = projectsRef.current.find((p) => p.id === boardProjectId);
-      if (project?.status === "sealed") return;
-      const leadId = project?.leadWorkspaceId ?? project?.lead?.workspaceId;
-      if (!leadId || !workspacesRef.current.some((w) => w.id === leadId)) return;
-      // Added to whatever was being written to the lead, not in its place.
-      setBoardProjectId(null);
-      appendTextForWorkspace(
-        leadId,
-        (draft) =>
-          `${draft.trim() ? `${draft.trimEnd()}\n` : ""}${t("aboutObjective", { id: objectiveId })}`,
-      );
-      const changed = openWorkspace(leadId, null);
-      recordTelemetry("board.ask_lead", changed ? "switched" : "stayed");
-    },
-    [boardProjectId, appendTextForWorkspace, openWorkspace],
-  );
-  const leaveBoard = useCallback(() => setBoardProjectId(null), []);
-  const openSessionFromBoard = useCallback(
-    (id: string) => {
-      setBoardProjectId(null);
-      openWorkspace(id);
-    },
-    [openWorkspace],
-  );
-
-  const [createSession, setCreateSession] = useState<{ path?: string } | null>(null);
-  const [showCreateProject, setShowCreateProject] = useState(false);
-  const [purgeScope, setPurgeScope] = useState<{ projectId: string | null } | null>(null);
-  // The workspace the Add Agent dialog is open for.
-  const [addAgentFor, setAddAgentFor] = useState<string | null>(null);
-  const [showCodexSetup, setShowCodexSetup] = useState(false);
-  const openCodexSetup = useCallback(() => setShowCodexSetup(true), []);
-  const closeCodexSetup = useCallback(() => setShowCodexSetup(false), []);
-  const onCreateWorkspace = useCallback((cwd?: string) => {
+  const onCreateWorkspace = useCallback((path?: string) => {
     recordTelemetry("dialog.add_session", "open");
-    setCreateSession({ path: cwd });
+    setBase({ kind: "createSession", path: typeof path === "string" ? path : undefined });
   }, []);
   const onCreateProject = useCallback(() => {
     recordTelemetry("dialog.add_project", "open");
-    setShowCreateProject(true);
+    setBase({ kind: "createProject" });
   }, []);
   const onPurgeArchived = useCallback(
-    (projectId: string | null) => setPurgeScope({ projectId }),
+    (projectId: string | null) => setBase({ kind: "purge", projectId }),
     [],
   );
-  const closePurge = useCallback(() => setPurgeScope(null), []);
-  const closeCreateWorkspace = useCallback(() => setCreateSession(null), []);
-  const closeCreateProject = useCallback(() => setShowCreateProject(false), []);
-  const closeAddAgent = useCallback(() => setAddAgentFor(null), []);
-  const closeSealProject = useCallback(() => setSealingProjectId(null), []);
-  const openAddAgent = useCallback((id: string) => {
+  const openAddAgent = useCallback((workspaceId: string) => {
     recordTelemetry("dialog.add_agent", "open");
-    setAddAgentFor(id);
+    setBase({ kind: "addAgent", workspaceId });
   }, []);
-  const { currentDialog, otherDialog, otherDialogCount } = useMemo(
+  const requests = useMemo(
     () => selectUiDialogs(pendingDialogs, activeWsId),
     [pendingDialogs, activeWsId],
   );
 
-  const projectFolders = useMemo(
-    () => [
-      ...projects.flatMap((p) => (p.root ? [p.root] : [])),
-      ...workspaces.filter((w) => w.projectLink).map((w) => w.cwd),
-    ],
-    [projects, workspaces],
-  );
   return {
-    boardProject,
-    boardProjectId,
-    openBoard,
-    leaveBoard,
-    closeBoard,
-    onRenameProject,
-    onDeleteBoardProject,
-    onArchiveBoardProject,
-    onSealBoardProject,
-    askLead,
-    openSessionFromBoard,
-    askDeleteProject,
-    deletingProjectId,
-    closeDeleteProject,
-    sealingProjectId,
-    closeSealProject,
-    currentDialog,
-    otherDialog,
-    otherDialogCount,
-    createSession,
-    showCreateProject,
-    projectFolders,
-    onCreateWorkspace,
-    onCreateProject,
-    closeCreateWorkspace,
-    closeCreateProject,
-    purgeScope,
-    onPurgeArchived,
-    closePurge,
-    addAgentFor,
-    openAddAgent,
-    closeAddAgent,
-    showCodexSetup,
+    base,
+    closeBase,
+    codexSetupOpen,
     openCodexSetup,
     closeCodexSetup,
+    requests,
+    onCreateWorkspace,
+    onCreateProject,
+    onPurgeArchived,
+    askDeleteProject,
+    askSealProject,
+    openAddAgent,
   };
 }
+
+type WorkspaceDialogs = ReturnType<typeof useWorkspaceDialogs>;
+export type WorkspaceModalState = Pick<
+  WorkspaceDialogs,
+  "base" | "closeBase" | "codexSetupOpen" | "openCodexSetup" | "closeCodexSetup" | "requests"
+>;

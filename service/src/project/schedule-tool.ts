@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { PanelTool } from "./tools";
+import type { PanelTool } from "../session/panel-tools";
 
 const nonblank = z.string().refine((value) => value.trim().length > 0, "Must not be blank");
 const scheduleInput = z.strictObject({
@@ -23,6 +23,8 @@ export function scheduleMessageTool(
   invoke: (action: ScheduleAction, args: ScheduleActionArgs) => string | Promise<string>,
 ): PanelTool {
   return {
+    tier: "core",
+    access: "write",
     name: "schedule_message",
     description:
       "Manage scheduled messages in this session only: list, create a one-time message, cancel, send now, or dismiss by ID.",
