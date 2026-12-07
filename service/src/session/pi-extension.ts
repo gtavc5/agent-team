@@ -20,7 +20,7 @@ import {
 } from "./acp/checkpoint-reminder";
 import type * as Wire from "./panel-dispatch";
 import { row as object } from "./pi-values";
-import { childCompletion } from "./panel-dispatch";
+import { childCompletion, childStarted } from "./panel-dispatch";
 import { futureReset, headerReset, notRecoverable } from "../quota/reset";
 import * as recovery from "./pi-recovery";
 
@@ -332,6 +332,7 @@ export default function piExtension(pi: ExtensionAPI) {
   });
 
   for (const event of [
+    "subagent:async-started",
     "subagent:jobs-changed",
     "subagent:child-status",
     "subagent:async-complete",
@@ -339,7 +340,8 @@ export default function piExtension(pi: ExtensionAPI) {
   ]) {
     const off = pi.events.on(event, (value) => {
       const completion = event === "subagent:async-complete" ? childCompletion(value) : undefined;
-      void note({ kind: "jobs_changed", completion });
+      const started = event === "subagent:async-started" ? childStarted(value) : undefined;
+      void note({ kind: "jobs_changed", completion, started });
     });
     signal.addEventListener("abort", off, { once: true });
   }

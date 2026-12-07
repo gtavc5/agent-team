@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { PiSubagents } from "../../src/session/pi-subagents";
+import { childCompletion } from "../../src/session/panel-dispatch";
 import type { StreamEvent } from "../../src/session/types";
 import { testDirectory } from "./helpers/temp-directory";
 
@@ -60,6 +61,24 @@ function harness(
   return { cards, events, request };
 }
 describe("Pi child cards", () => {
+  it("refreshes and anchors the first detached siblings after empty startup recovery", async () => {
+    const { cards, events, request } = harness();
+    request.mockResolvedValueOnce({ asyncSnapshot: { runs: [] } });
+    await cards.recover(null, true);
+    expect(request).not.toHaveBeenCalled();
+    await cards.refresh();
+
+    cards.start("launch", { async: true, tasks: [{ agent: "tester" }, { agent: "tester" }] });
+    cards.tool("launch", { runId: "run", asyncDir: dir() }, true);
+    await cards.refresh();
+
+    expect(events.filter((e) => e.kind === "subagent_start")).toMatchObject([
+      { toolUseId: "launch", subagent: { taskId: "pi:run/step%3A0", cancellable: true } },
+      { toolUseId: "launch", subagent: { taskId: "pi:run/step%3A1", cancellable: true } },
+    ]);
+    expect(cards.targets).toHaveLength(2);
+  });
+
   it("joins out-of-order completions to the seeded sibling and ignores management calls", () => {
     const { cards, events } = harness();
     cards.start("status", { action: "status", agent: "scout", task: "Not a launch" });
@@ -471,5 +490,321 @@ describe("Pi child cards", () => {
     await cards.refresh();
     expect(events.filter((e) => e.kind === "subagent_done")).toHaveLength(2);
     expect(cards.tasks).toEqual([]);
+  });
+
+  it("tracks and stops children beyond the 8-child snapshot cap and serializes recovery with completion", async () => {
+    const asyncDir = dir();
+    const steps = Array.from({ length: 9 }, (_, i) => ({
+      workflowKey: `task-${i + 1}`,
+      agent: "worker",
+      status: "running",
+    }));
+    writeStatus(asyncDir, { runId: "run", sessionId: "owner", state: "running", steps });
+    const { cards, events, request } = harness([], "owner");
+    request.mockImplementation((method: string, params?: object) =>
+      Promise.resolve(
+        method === "status" && !params
+          ? statusReply(
+              steps.slice(0, 8).map((s) => ({ ...progress, id: s.workflowKey, state: "running" })),
+            )
+          : {},
+      ),
+    );
+    cards.start("launch-1", {
+      async: true,
+      tasks: steps.map((s) => ({ agent: s.agent, task: s.workflowKey })),
+    });
+    cards.tool("launch-1", { runId: "run", asyncDir }, true);
+    await cards.refresh();
+    expect(cards.tasks).toHaveLength(9);
+    expect(cards.targets.map((t) => t.taskId)).toContain("pi:run/task-9");
+    await cards.stop("pi:run/task-9", "owner");
+    expect(request).toHaveBeenCalledWith("stop", { id: "run", childId: "task-9" });
+
+    // Parent completion with a status-less success:false sibling and a detached child only closes terminal children.
+    const partial = childCompletion({
+      runId: "run",
+      results: [
+        { index: 0, workflowKey: "task-1", success: false },
+        { index: 1, workflowKey: "task-2", status: "completed", detached: true },
+        { index: 8, workflowKey: "task-9", status: "completed", finalOutput: "ninth done" },
+      ],
+    });
+    expect(partial).toBeTruthy();
+    cards.onAsyncComplete(partial!);
+    // Later empty completion must not clobber the formal output before projection.
+    cards.onAsyncComplete({
+      runId: "run",
+      results: [{ index: 8, workflowKey: "task-9", status: "completed" }],
+    });
+    await Promise.all([cards.recover("owner"), cards.refresh()]);
+    expect(events.filter((e) => e.kind === "subagent_done")).toMatchObject([
+      { subagent: { taskId: "pi:run/task-9", status: "completed", summary: "ninth done" } },
+    ]);
+    expect(cards.targets).toHaveLength(8);
+  });
+
+  it("preserves a formal hint arriving during a sibling tail, keeps live detached recovery, and ignores in-run symlinks", async () => {
+    // 1. Formal output arriving for step:1 while step:0 awaits tail() must not be discarded.
+    let resolveTail!: (v: unknown) => void;
+    const { cards, events, request } = harness();
+    request.mockImplementation((method: string, params?: object) => {
+      if (method === "status" && params) return new Promise((r) => (resolveTail = r));
+      return Promise.resolve(
+        statusReply([
+          { ...progress, id: "step:0", state: "complete" },
+          { ...progress, id: "step:1", state: "running" },
+        ]),
+      );
+    });
+    cards.tool("launch", { runId: "run", asyncDir: dir() }, true);
+    cards.onAsyncComplete({
+      runId: "run",
+      results: [{ index: 1, workflowKey: "step:1", status: "completed" }],
+    });
+    const pending = cards.refresh();
+    await vi.waitFor(() => expect(resolveTail).toBeTypeOf("function"));
+    cards.onAsyncComplete({
+      runId: "run",
+      results: [{ index: 1, workflowKey: "step:1", status: "completed", finalOutput: "formal B" }],
+    });
+    resolveTail({ text: "tail A" });
+    await pending;
+    expect(
+      events
+        .filter((e) => e.kind === "subagent_done")
+        .map((e) => [e.subagent?.taskId, e.subagent?.summary]),
+    ).toEqual([
+      ["pi:run/step%3A0", "Transcript tail:\ntail A"],
+      ["pi:run/step%3A1", "formal B"],
+    ]);
+
+    // 2. Cold recovery checks the detached child's own PID, not a dead parent workflow PID,
+    //    and consumes ignored hints for pre-restart siblings without duplicating cards.
+    const root = dir(),
+      wfDir = path.join(root, "wf"),
+      childDir = path.join(root, "child-run");
+    fs.mkdirSync(wfDir);
+    fs.mkdirSync(childDir);
+    writeStatus(wfDir, {
+      mode: "workflow",
+      runId: "wf",
+      sessionId: "owner",
+      pid: 2147483647,
+      state: "running",
+      steps: [
+        { workflowKey: "done-before", status: "completed" },
+        { workflowKey: "detached-1", runId: "child-run", status: "detached" },
+      ],
+    });
+    writeStatus(childDir, {
+      mode: "single",
+      runId: "child-run",
+      parentWorkflowRunId: "wf",
+      sessionId: "owner",
+      pid: process.pid,
+      state: "running",
+      steps: [{ status: "running", progressText: "still alive" }],
+    });
+    const killSpy = vi.spyOn(process, "kill").mockImplementation((pid) => {
+      if (pid === 2147483647) throw Object.assign(new Error("ESRCH"), { code: "ESRCH" });
+      return true;
+    });
+    try {
+      const target = { runId: "wf", asyncDir: wfDir, taskId: "pi:wf/detached-1" };
+      const rec = harness([target], "owner");
+      rec.cards.onAsyncComplete({
+        runId: "wf",
+        results: [
+          { index: 0, workflowKey: "done-before", status: "completed", finalOutput: "old" },
+        ],
+      });
+      await rec.cards.recover("owner");
+      expect(rec.events.filter((e) => e.kind === "subagent_start")).toEqual([]);
+      expect(rec.cards.targets).toEqual([target]);
+      expect(rec.events.at(-1)?.subagent).toMatchObject({
+        taskId: target.taskId,
+        status: "running",
+        summary: "still alive",
+      });
+      // Ignored pre-restart sibling hint must be consumed so later refreshes do not retain it.
+      expect((rec.cards as unknown as { hints: Map<string, unknown> }).hints.size).toBe(0);
+      // Live Stop for a detached workflow step must target the verified child runner, not the parent step.
+      await rec.cards.stop(target.taskId, "owner", undefined, true);
+      expect(rec.request).toHaveBeenCalledWith("stop", { id: "child-run" });
+    } finally {
+      killSpy.mockRestore();
+    }
+
+    // 3. Explicit foregroundOnly calls do not block unanchored background runs,
+    //    and live refresh rejects in-run symlinks in savedOutputPath.
+    const symDir = dir();
+    const realSub = path.join(symDir, "real");
+    fs.mkdirSync(realSub);
+    fs.writeFileSync(path.join(realSub, "secret.md"), "in-run secret");
+    fs.symlinkSync(
+      realSub,
+      path.join(symDir, "alias"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    writeStatus(symDir, {
+      runId: "run",
+      sessionId: "owner",
+      state: "running",
+      steps: [{ workflowKey: "step:0", status: "running", savedOutputPath: "alias/secret.md" }],
+    });
+    const live = harness([], "owner");
+    let snapState = "running";
+    live.request.mockImplementation((method: string, params?: object) =>
+      Promise.resolve(
+        method === "status" && params
+          ? { text: "safe tail" }
+          : statusReply([{ ...progress, id: "step:0", state: snapState }]),
+      ),
+    );
+    live.cards.start("fg-only", { foregroundOnly: true, agent: "scout" });
+    live.cards.onAsyncStarted({ runId: "run", asyncDir: symDir });
+    await live.cards.refresh();
+    expect(live.cards.targets.map((t) => t.taskId)).toEqual(["pi:run/step%3A0"]);
+    snapState = "complete";
+    writeStatus(symDir, {
+      runId: "run",
+      sessionId: "owner",
+      state: "complete",
+      steps: [{ workflowKey: "step:0", status: "completed", savedOutputPath: "alias/secret.md" }],
+    });
+    await live.cards.refresh();
+    expect(live.events.at(-1)?.subagent?.summary).toBe("Transcript tail:\nsafe tail");
+    expect(JSON.stringify(live.events)).not.toContain("in-run secret");
+
+    // 4. Dynamic workflow reactivating from disk alone (even after complete with empty snapshot)
+    //    must still project new steps and Stop targets, and transient RPC failure must not drop
+    //    later artifact output.
+    const dynDir = dir();
+    fs.writeFileSync(path.join(dynDir, "step1.md"), "step 1 done");
+    writeStatus(dynDir, {
+      runId: "dyn",
+      sessionId: "owner",
+      state: "complete",
+      steps: [{ workflowKey: "step-1", status: "completed", savedOutputPath: "step1.md" }],
+    });
+    const dyn = harness([], "owner");
+    dyn.request.mockResolvedValue({ asyncSnapshot: { runs: [] } });
+    dyn.cards.tool("dyn-launch", { runId: "dyn", asyncDir: dynDir }, true);
+    await dyn.cards.recover("owner");
+    await dyn.cards.refresh();
+    writeStatus(dynDir, {
+      runId: "dyn",
+      sessionId: "owner",
+      state: "running",
+      steps: [
+        { workflowKey: "step-1", status: "completed", savedOutputPath: "step1.md" },
+        { workflowKey: "step-2", status: "running", progressText: "second stage" },
+      ],
+    });
+    await dyn.cards.refresh();
+    expect(dyn.cards.targets.map((t) => t.taskId)).toEqual(["pi:dyn/step-2"]);
+    expect(dyn.events.at(-1)?.subagent).toMatchObject({
+      taskId: "pi:dyn/step-2",
+      status: "running",
+      summary: "second stage",
+    });
+
+    // Transient snapshot + tail RPC failure before artifact is written must backfill once healthy.
+    writeStatus(dynDir, {
+      runId: "dyn",
+      sessionId: "owner",
+      state: "complete",
+      steps: [
+        { workflowKey: "step-1", status: "completed", savedOutputPath: "step1.md" },
+        { workflowKey: "step-2", status: "completed", savedOutputPath: "step2.md" },
+      ],
+    });
+    dyn.request.mockRejectedValueOnce(new Error("transient snapshot failure"));
+    dyn.request.mockRejectedValueOnce(new Error("transient tail failure"));
+    await dyn.cards.refresh();
+    fs.writeFileSync(path.join(dynDir, "step2.md"), "step 2 artifact");
+    dyn.request.mockResolvedValue({ asyncSnapshot: { runs: [] } });
+    await dyn.cards.refresh();
+    expect(dyn.events.at(-1)?.subagent).toMatchObject({
+      taskId: "pi:dyn/step-2",
+      status: "completed",
+      summary: "step 2 artifact",
+    });
+
+    // 5. Refresh queued across microtasks right as refreshLoop() drains must not be dropped.
+    const drainEvents: StreamEvent[] = [];
+    let queued: Promise<void> | undefined;
+    let fired = false;
+    const drain = new PiSubagents(
+      (e) => {
+        drainEvents.push(e);
+        if (!fired && e.kind === "subagent_progress") {
+          fired = true;
+          queueMicrotask(() =>
+            queueMicrotask(() => {
+              drain.onAsyncComplete({
+                runId: "run",
+                results: [
+                  { index: 0, workflowKey: "step:0", status: "completed", finalOutput: "drained" },
+                ],
+              });
+              queued = drain.refresh();
+            }),
+          );
+        }
+      },
+      () => Promise.resolve(statusReply([progress])),
+    );
+    drain.tool("launch", { runId: "run", asyncDir: dir() }, true);
+    await drain.refresh();
+    await vi.waitFor(() => expect(queued).toBeDefined());
+    await queued;
+    expect(drainEvents.at(-1)?.subagent).toMatchObject({
+      taskId: "pi:run/step%3A0",
+      status: "completed",
+      summary: "drained",
+    });
+  });
+
+  it("maps foreground execution.status and retires a previously shown card on detached handoff", () => {
+    const { cards, events } = harness();
+    cards.start("fg", {
+      async: false,
+      tasks: [{ agent: "a" }, { agent: "b" }, { agent: "c" }, { agent: "d" }],
+    });
+    cards.tool(
+      "fg",
+      { runId: "fg-run", progress: [{ index: 0, workflowKey: "task-1", agent: "a" }] },
+      false,
+    );
+    cards.tool(
+      "fg",
+      {
+        runId: "fg-run",
+        results: [
+          { index: 0, workflowKey: "task-1", exitCode: 0, execution: { status: "detached" } },
+          { index: 1, workflowKey: "task-2", exitCode: 1, execution: { status: "paused" } },
+          {
+            index: 2,
+            workflowKey: "task-3",
+            exitCode: 0,
+            execution: { status: "failed", timedOut: true, error: "timed out" },
+          },
+          { index: 3, workflowKey: "task-4", exitCode: 0, execution: { status: "detached" } },
+        ],
+      },
+      true,
+    );
+    expect(cards.tasks).toEqual([]);
+    expect(
+      events
+        .filter((e) => e.kind === "subagent_done")
+        .map((e) => [e.subagent?.taskId, e.subagent?.status, e.subagent?.summary]),
+    ).toEqual([
+      ["pi:fg-run/task-1", "stopped", undefined],
+      ["pi:fg-run/task-2", "paused", undefined],
+      ["pi:fg-run/task-3", "failed", "timed out"],
+    ]);
   });
 });

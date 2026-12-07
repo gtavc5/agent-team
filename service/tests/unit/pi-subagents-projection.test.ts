@@ -23,15 +23,20 @@ it("loads archived history on cold completion and indexes retained output under 
     runId = "async-run",
     sessionId = "parent";
   fs.writeFileSync(path.join(base, "config.toml"), "");
-  const steps = ["alpha", "beta"].map((workflowKey) => ({
-    childId: "",
-    workflowKey,
-    agent: workflowKey,
-    status: "completed",
-    savedOutputPath: workflowKey + ".md",
-  }));
-  for (const step of steps)
-    fs.writeFileSync(path.join(base, step.savedOutputPath), step.agent + " final answer");
+  const steps = [
+    ...["alpha", "beta"].map((workflowKey) => ({
+      childId: "",
+      workflowKey,
+      agent: workflowKey,
+      status: "completed",
+      savedOutputPath: workflowKey + ".md",
+    })),
+    { childId: "", workflowKey: "gamma", agent: "gamma", status: "stopped" },
+  ];
+  for (const step of steps) {
+    if ("savedOutputPath" in step && step.savedOutputPath)
+      fs.writeFileSync(path.join(base, step.savedOutputPath), step.agent + " final answer");
+  }
   fs.writeFileSync(path.join(base, "status.json"), JSON.stringify({ sessionId, runId, steps }));
   const asyncTasks = steps.map(({ workflowKey }) => ({
     taskId: `pi:${runId}/${workflowKey}`,
@@ -87,11 +92,14 @@ it("loads archived history on cold completion and indexes retained output under 
       expect(cards?.map((c) => [c?.taskId, c?.status, c?.summary, c?.events?.length ?? 0])).toEqual(
         steps.map((step, i) => [
           asyncTasks[i].taskId,
-          "completed",
-          step.agent + " final answer",
+          step.status,
+          step.status === "completed" ? step.agent + " final answer" : undefined,
           0,
         ]),
       );
+      const ws = server["workspaces"].get(workspaceId);
+      expect(ws?.agents.get(agentId)?.session.runState).toBe("idle");
+      expect(ws?.agents.get(agentId)?.session.getState().asyncTasks).toEqual([]);
     });
   } finally {
     await server.close();
@@ -101,6 +109,7 @@ it("loads archived history on cold completion and indexes retained output under 
   try {
     expect(index.sync(5000)).toBe(true);
     for (const [i, step] of steps.entries()) {
+      if (step.status !== "completed") continue;
       const terms = [step.agent + " final answer"];
       const { hits } = index.search({ terms, kinds: ["said"], depth: "subagents", limit: 10 });
       expect(hits.map((h) => h.subagentTaskId)).toEqual([asyncTasks[i].taskId]);

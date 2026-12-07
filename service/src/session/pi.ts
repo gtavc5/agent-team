@@ -358,7 +358,8 @@ export class PiSession extends HostSessionBase {
         if (op.kind === "quota") this.emit("piQuota", op.snapshot);
         if (op.kind === "steer") await this.steerBoundary(op.open);
         if (op.kind === "jobs_changed") {
-          if (op.completion) this.children.tool(op.completion.runId, op.completion, true);
+          if (op.started) this.children.onAsyncStarted(op.started);
+          if (op.completion) this.children.onAsyncComplete(op.completion);
           await this.children.refresh();
         }
       },

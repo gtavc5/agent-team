@@ -72,7 +72,13 @@ export function asyncChildTape(root: string, label = "Alpha") {
     completeSibling(output: string) {
       player.panel({
         kind: "jobs_changed",
-        completion: { ...terminal, results: [{ ...terminal.results[1], finalOutput: output }] },
+        completion: {
+          ...terminal,
+          results: [
+            { ...terminal.results[0], status: "running", finalOutput: undefined },
+            { ...terminal.results[1], finalOutput: output },
+          ],
+        },
       });
     },
     writeTrace(tool: boolean) {
@@ -95,6 +101,17 @@ export function asyncChildTape(root: string, label = "Alpha") {
         root,
         selected.map((message) => ({ type: "message", message: { ...message, usage: undefined } })),
       );
+    },
+    async inspectStatus(message = "check progress") {
+      await player.expect({ type: "prompt", message });
+      for (const frame of piFrames("messages/subagent-status-midrun")) player.play(frame);
+      await player.expect({ type: "get_session_stats" });
+      for (const entry of entries) {
+        if ("frame" in entry && (entry.frame as PiFrame).command === "get_session_stats") {
+          player.play(entry.frame as PiFrame);
+          break;
+        }
+      }
     },
     update(measured = false) {
       if (measured) Object.assign(children[0], { tokens: 42 });

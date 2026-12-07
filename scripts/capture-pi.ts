@@ -83,7 +83,7 @@ const publicNumber =
 // These extra fields belong to the credential-free subagent scenario. Keep the
 // same default redaction for account-backed captures and unknown protocol fields.
 const scenarioKeys = new Set(
-  `activity asyncSnapshot byteLimitExceeded caps children completion endedAt expandedText
+  `action activity asyncSnapshot byteLimitExceeded caps children completion endedAt expandedText
   generatedAt inventoryComplete kind lastActivityAt maxChildrenPerNode maxDepth maxRuns
   maxSerializedBytes maxStringLength omitted parentToolCallId state toolCount updatedAt workflowState`.split(
     /\s+/,
