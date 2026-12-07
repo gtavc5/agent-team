@@ -2,8 +2,16 @@ import { lstatSync, readdirSync, type Dirent } from "node:fs";
 import { yaatLayout } from "../storage/layout";
 import { join } from "node:path";
 import { loadUsagePricing, type UsagePricingConfig } from "../config/config";
-import { discoverAcpUsageSources, readAcpUsage } from "./acp";
+import {
+  discoverAcpUsageSources,
+  hasUnrecordedAcpMetadata,
+  readAcpUsage,
+  readAcpUsageRows,
+  type AcpUsageRow,
+  type AcpUsageSource,
+} from "./acp";
 import { insertObservation, maintainUsageLedger, withLedger } from "./ledger";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { pruneArchivedAcp } from "./acp-prune";
 import { importPiFile } from "./pi-history";
 import {
@@ -119,6 +127,82 @@ export function syncAcp(baseDir: string): number {
 
 // Earlier cursors can point past valid inferences from an unsupported envelope.
 const ACP_PARSER_GENERATION = 1;
+const ACP_REPAIR_WINDOW = 32;
+
+function acpObservation(source: AcpUsageSource, row: AcpUsageRow) {
+  return {
+    source: "acp" as const,
+    sessionId: source.acpSessionId,
+    piSessionId: source.piSessionId,
+    channel: "antigravity-acp",
+    unit: "inference" as const,
+    id: String(row.idx),
+    timestamp: row.timestampMs,
+    model: row.modelId,
+    input: row.inputTokens,
+    cacheRead: row.cacheReadTokens,
+    cacheWrite: row.cacheWriteTokens,
+    output: row.outputTokens,
+    price: { kind: "unpriced" as const, usd: null },
+  };
+}
+
+/** Re-read recently undated ACP facts within a bounded window behind the cursor. */
+function repairLateAcpSteps(
+  db: DatabaseSync,
+  source: AcpUsageSource,
+  afterIdx: number,
+  prices: UsagePricingConfig,
+  readCursor: StatementSync,
+  writeCursor: StatementSync,
+): boolean {
+  const session = source.acpSessionId;
+  const ids = Array.from({ length: Math.min(ACP_REPAIR_WINDOW, afterIdx + 1) }, (_, i) =>
+    String(afterIdx - i),
+  );
+  const idxs = db
+    .prepare(
+      `SELECT id FROM observations
+       WHERE session=? AND unit='inference' AND timestamp IS NULL AND source='acp'
+         AND id IN (${ids.map(() => "?").join(",")})`,
+    )
+    .all(session, ...ids)
+    .map((row) => Number(row.id));
+  if (!idxs.length) return true;
+  const page = readAcpUsageRows(source, idxs);
+  if (page.status !== "ok") return true;
+  const dated = page.rows.filter((row) => row.timestampMs !== null);
+  if (!dated.length) return true;
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    for (const row of dated) insertObservation(db, acpObservation(source, row), prices);
+    const current = readCursor.get(session);
+    const incomplete = db
+      .prepare(
+        `SELECT 1 FROM observations
+         WHERE source='acp' AND session=?
+           AND (timestamp IS NULL OR json_extract(fact,'$.model') IS NULL)
+         LIMIT 1`,
+      )
+      .get(session);
+    const hasObs = db.prepare(
+      "SELECT 1 FROM observations WHERE source='acp' AND session=? AND id=?",
+    );
+    const clear =
+      current?.generation === ACP_PARSER_GENERATION &&
+      Boolean(current.partial) &&
+      !incomplete &&
+      !hasUnrecordedAcpMetadata(source, Number(current.idx), (idx) =>
+        Boolean(hasObs.get(session, String(idx))),
+      );
+    if (clear) writeCursor.run(session, Number(current.idx), 0);
+    db.exec("COMMIT");
+    return Boolean(current?.partial) && !clear;
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
 
 function syncManagedAcp(
   baseDir: string,
@@ -150,6 +234,9 @@ function syncManagedAcp(
       let replay = Boolean(cursor && cursor.generation !== ACP_PARSER_GENERATION);
       let partial = !replay && Boolean(cursor?.partial);
       let afterIdx = replay ? -1 : Number(cursor?.idx ?? -1);
+      if (!replay && partial && afterIdx >= 0) {
+        partial = repairLateAcpSteps(db, source, afterIdx, prices, readCursor, writeCursor);
+      }
       // Commit in 16-row pages so large ACP backfills yield the SQLite write lock between pages
       // and advance `acp_cursor` atomically with inserted observations.
       while (true) {
@@ -164,26 +251,7 @@ function syncManagedAcp(
           page.rows.some((row) => row.timestampMs === null || row.modelId === null);
         db.exec("BEGIN IMMEDIATE");
         try {
-          for (const row of page.rows)
-            insertObservation(
-              db,
-              {
-                source: "acp",
-                sessionId: session,
-                piSessionId: source.piSessionId,
-                channel: "antigravity-acp",
-                unit: "inference",
-                id: String(row.idx),
-                timestamp: row.timestampMs,
-                model: row.modelId,
-                input: row.inputTokens,
-                cacheRead: row.cacheReadTokens,
-                cacheWrite: row.cacheWriteTokens,
-                output: row.outputTokens,
-                price: { kind: "unpriced", usd: null },
-              },
-              prices,
-            );
+          for (const row of page.rows) insertObservation(db, acpObservation(source, row), prices);
           const current = readCursor.get(session);
           const currentDecoder = current?.generation === ACP_PARSER_GENERATION;
           if (!currentDecoder || Number(current.idx) <= page.nextAfterIdx) {

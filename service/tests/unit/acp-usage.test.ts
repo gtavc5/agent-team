@@ -16,7 +16,11 @@ import { readAcpSessionId } from "../../src/session/acp/checkpoint-reminder";
 import { recordUsage, withLedger } from "../../src/usage/ledger";
 import { syncAcp, syncSources } from "../../src/usage/sync";
 import { queryUsage, usageObservation } from "../usage-fixtures";
-import { type AcpUsageRow, discoverAcpUsageSources, readAcpUsage } from "../../src/usage/acp";
+import { overview } from "../../src/usage/queries";
+import * as acpReader from "../../src/usage/acp";
+
+const { discoverAcpUsageSources, readAcpUsage, readAcpUsageRows } = acpReader;
+type AcpUsageRow = acpReader.AcpUsageRow;
 
 const piId = "00000000-0000-0000-0000-000000000001";
 const otherPi = "00000000-0000-7000-8000-000000000002";
@@ -330,6 +334,30 @@ describe("readAcpUsage", () => {
     writeFileSync(path, sensitive);
     expect(readAcpUsage(binding)).toEqual({ status: "unavailable" });
   });
+
+  it("reads targeted gen_metadata indices and validates inputs", () => {
+    const path = createDb(acpId, [
+      [0, agyMetadata("Gemini 4 Neon (High)"), 0],
+      [2, Buffer.from([10, 9]), 0],
+      [5, agyMetadata("Gemini 4 Neon (High)"), 0],
+    ]);
+    addSteps(path, nested(7, scalar(1, 30)));
+    const binding = source();
+    expect(readAcpUsageRows({ ...binding }, [0])).toEqual({ status: "invalid-source" });
+    expect(readAcpUsageRows(binding, [])).toEqual({ status: "invalid-query" });
+    expect(readAcpUsageRows(binding, [-1])).toEqual({ status: "invalid-query" });
+    expect(readAcpUsageRows(binding, [NaN])).toEqual({ status: "invalid-query" });
+    expect(
+      readAcpUsageRows(
+        binding,
+        Array.from({ length: 101 }, (_, i) => i),
+      ),
+    ).toEqual({ status: "invalid-query" });
+    expect(readAcpUsageRows(binding, [5, 2, 5, 9])).toEqual({
+      status: "ok",
+      rows: [counters(5, 30_000, { inputTokens: 120, outputTokens: 45, cacheReadTokens: 300 })],
+    });
+  });
 });
 
 describe("ACP parser generation replay", () => {
@@ -545,5 +573,162 @@ describe("archived ACP pruning after ingestion", () => {
     expect(existsSync(other)).toBe(true);
     expect(existsSync(nonUuid)).toBe(true);
     expect(syncAcp(base)).toBe(0);
+  });
+});
+
+describe("late-step repair for split commits", () => {
+  const setupManaged = () => {
+    const base = join(home, ".yaat");
+    const sessions = join(base, "logs/pi-sessions/ws-sample");
+    mkdirSync(sessions, { recursive: true });
+    writeFileSync(
+      join(sessions, `sample_${piId}.jsonl`),
+      JSON.stringify({ type: "session", version: 3, id: piId }) + "\n",
+    );
+    return base;
+  };
+
+  const cursor = (base: string) =>
+    withLedger(base, (db) =>
+      db
+        .prepare(
+          "SELECT c.idx, c.partial, d.generation FROM acp_cursor c JOIN acp_cursor_decoder d USING(session, idx)",
+        )
+        .get(),
+    );
+
+  const metaStep = (step: number) =>
+    Buffer.concat([
+      nested(
+        1,
+        nested(4, scalar(2, 120), scalar(3, 45), scalar(5, 300)),
+        nested(19, Buffer.from("gemini-4-neon")),
+        nested(21, Buffer.from("Gemini 4 Neon (High)")),
+      ),
+      nested(2, varint(step)),
+    ]);
+
+  const insertStep = (path: string, idx: number, seconds: number, nanos = 0) => {
+    using db = new DatabaseSync(path);
+    db.exec("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, metadata BLOB)");
+    db.prepare("INSERT INTO steps VALUES (?,?)").run(
+      idx,
+      nested(7, scalar(1, seconds), ...(nanos ? [scalar(2, nanos)] : [])),
+    );
+  };
+
+  it("backfills timestamp and clears partial once late step commits", () => {
+    const base = setupManaged();
+    const path = createDb(acpId, [[0, metaStep(130), 0]]);
+
+    expect(syncAcp(base)).toBe(1);
+    expect(cursor(base)).toEqual({ idx: 0, partial: 1, generation: 1 });
+    expect(
+      overview(base, { since: 0, until: 100_000, granularity: "hour", unit: "inference" }).count,
+    ).toBe(0);
+
+    insertStep(path, 130, 30, 456_789_123);
+    expect(syncAcp(base)).toBe(0);
+    expect(cursor(base)).toEqual({ idx: 0, partial: 0, generation: 1 });
+    expect(queryUsage(base)).toMatchObject([{ id: "0", timestamp: 30_456, model }]);
+    expect(
+      overview(base, { since: 0, until: 100_000, granularity: "hour", unit: "inference" }).count,
+    ).toBe(1);
+
+    const spy = vi.spyOn(acpReader, "readAcpUsageRows");
+    try {
+      withLedger(base, (db) =>
+        db.exec(
+          "CREATE TRIGGER guard_cursor BEFORE UPDATE ON acp_cursor BEGIN SELECT RAISE(ABORT, 'Unexpected cursor rewrite'); END;",
+        ),
+      );
+      expect(syncAcp(base)).toBe(0);
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("advances past undated rows, repairs earlier tail rows, and keeps partial when an earlier row was skipped", () => {
+    const base = setupManaged();
+    const path = createDb(acpId, [
+      [0, Buffer.from([10, 9]), 0],
+      [1, metaStep(130), 0],
+      ...Array.from({ length: 19 }, (_, i): [number, Buffer, number] => [i + 2, metaStep(140), 0]),
+    ]);
+    insertStep(path, 140, 50);
+
+    expect(syncAcp(base)).toBe(1);
+    expect(cursor(base)).toEqual({ idx: 20, partial: 1, generation: 1 });
+
+    insertStep(path, 130, 30);
+    expect(syncAcp(base)).toBe(1);
+    expect(cursor(base)).toEqual({ idx: 20, partial: 1, generation: 1 });
+    const rows = queryUsage(base);
+    expect(rows).toHaveLength(20);
+    expect(rows.find(({ id }) => id === "1")).toMatchObject({ timestamp: 30_000, model });
+
+    const spy = vi.spyOn(acpReader, "readAcpUsageRows");
+    try {
+      expect(syncAcp(base)).toBe(1);
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("bounds tail lookup via covering index as orphan rows accumulate and ignores non-numeric live IDs", () => {
+    const base = setupManaged();
+    const path = createDb(acpId, [
+      ...Array.from({ length: 500 }, (_, idx): [number, Buffer, number] => [idx, metaStep(999), 0]),
+      ...Array.from({ length: 31 }, (_, i): [number, Buffer, number] => [
+        500 + i,
+        metaStep(140),
+        0,
+      ]),
+      [531, metaStep(130), 0],
+    ]);
+    insertStep(path, 140, 50);
+    recordUsage(base, {
+      ...usageObservation,
+      source: "acp",
+      sessionId: acpId,
+      id: "ccpa-live-1",
+      timestamp: null,
+      model,
+    });
+
+    expect(syncAcp(base)).toBe(1);
+    expect(cursor(base)).toEqual({ idx: 531, partial: 1, generation: 1 });
+    withLedger(base, (db) => {
+      const plan = db
+        .prepare(
+          `EXPLAIN QUERY PLAN SELECT id FROM observations
+           WHERE session=? AND unit='inference' AND timestamp IS NULL AND source='acp'
+             AND id IN (${Array.from({ length: 32 }, () => "?").join(",")})`,
+        )
+        .all(acpId, ...Array.from({ length: 32 }, (_, i) => String(531 - i)));
+      expect(String(plan[0].detail)).toContain(
+        "USING INDEX observations_session_time (session=? AND unit=? AND timestamp=? AND source=? AND id=?)",
+      );
+    });
+
+    const spy = vi.spyOn(acpReader, "readAcpUsageRows");
+    try {
+      insertStep(path, 130, 30);
+      expect(syncAcp(base)).toBe(1);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(spy.mock.calls[0][1]).toEqual([531]);
+      expect(queryUsage(base).find(({ id }) => id === "531")).toMatchObject({
+        timestamp: 30_000,
+        model,
+      });
+
+      spy.mockClear();
+      expect(syncAcp(base)).toBe(1);
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

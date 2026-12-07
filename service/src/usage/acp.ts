@@ -34,6 +34,10 @@ export type AcpUsagePage =
     }
   | { status: "missing" | "unavailable" | "invalid-source" | "invalid-query" };
 
+export type AcpUsageRowsResult =
+  | { status: "ok"; rows: AcpUsageRow[] }
+  | { status: "missing" | "unavailable" | "invalid-source" | "invalid-query" };
+
 // The reader accepts only bindings returned by discovery; paths never leave this module.
 const sourcePaths = new WeakMap<AcpUsageSource, string>();
 
@@ -182,36 +186,22 @@ function decodeRow(
   };
 }
 
-/** Read a bounded page in idx order. The cursor advances past non-decodable rows. */
-export function readAcpUsage(
+// agy acp 1.5.25+ writes populated protobuf blobs with size = 0; keep strict
+// length(data) = size verification for legacy non-zero rows and bound blob length.
+const GEN_METADATA_DATA_SQL = `CASE
+  WHEN typeof(data) = 'blob' AND (length(data) = size OR size = 0) AND length(data) <= ? THEN data
+END AS data`;
+
+function withAcpDatabase<T extends { status: string }>(
   source: AcpUsageSource,
-  options: { afterIdx?: number; limit?: number } = {},
-): AcpUsagePage {
+  read: (db: DatabaseSync, stepTimestamp: (step: number) => number | null) => T,
+): T | { status: "missing" | "unavailable" | "invalid-source" } {
   const path = sourcePaths.get(source);
   if (!path) return { status: "invalid-source" };
-  const { afterIdx = -1, limit = MAX_PAGE_SIZE } = options;
-  if (
-    !Number.isSafeInteger(afterIdx) ||
-    afterIdx < -1 ||
-    !Number.isInteger(limit) ||
-    limit < 1 ||
-    limit > MAX_PAGE_SIZE
-  ) {
-    return { status: "invalid-query" };
-  }
-
   try {
     // The managed gemini directory may link to the host login. The DB itself must not be a link.
     if (!lstatSync(path).isFile()) return { status: "unavailable" };
     using db = new DatabaseSync(path, { readOnly: true });
-    // agy acp 1.5.25+ writes populated protobuf blobs with size = 0; keep strict
-    // length(data) = size verification for legacy non-zero rows and bound blob length.
-    const query = db.prepare(`
-      SELECT idx, CASE
-        WHEN typeof(data) = 'blob' AND (length(data) = size OR size = 0) AND length(data) <= ? THEN data
-      END AS data
-      FROM gen_metadata WHERE idx > ? ORDER BY idx LIMIT ?
-    `);
     // Legacy databases need no step lookup. Prepare lazily for the newer envelope.
     let stepQuery: ReturnType<DatabaseSync["prepare"]> | undefined;
     const stepTimestamp = (step: number): number | null => {
@@ -234,6 +224,31 @@ export function readAcpUsage(
         return null;
       }
     };
+    return read(db, stepTimestamp);
+  } catch (error) {
+    return { status: isMissing(error) ? "missing" : "unavailable" };
+  }
+}
+
+/** Read a bounded page in idx order. The cursor advances past non-decodable rows. */
+export function readAcpUsage(
+  source: AcpUsageSource,
+  options: { afterIdx?: number; limit?: number } = {},
+): AcpUsagePage {
+  const { afterIdx = -1, limit = MAX_PAGE_SIZE } = options;
+  if (
+    !Number.isSafeInteger(afterIdx) ||
+    afterIdx < -1 ||
+    !Number.isInteger(limit) ||
+    limit < 1 ||
+    limit > MAX_PAGE_SIZE
+  ) {
+    return { status: "invalid-query" };
+  }
+  return withAcpDatabase(source, (db, stepTimestamp) => {
+    const query = db.prepare(
+      `SELECT idx, ${GEN_METADATA_DATA_SQL} FROM gen_metadata WHERE idx > ? ORDER BY idx LIMIT ?`,
+    );
     const rows: AcpUsageRow[] = [];
     let skippedRows = 0;
     let nextAfterIdx = afterIdx;
@@ -254,7 +269,57 @@ export function readAcpUsage(
       }
     }
     return { status: "ok", rows, nextAfterIdx, hasMore, skippedRows };
-  } catch (error) {
-    return { status: isMissing(error) ? "missing" : "unavailable" };
+  });
+}
+
+/** Re-read a bounded set of specific gen_metadata indices (e.g. for late-step timestamp repair). */
+export function readAcpUsageRows(
+  source: AcpUsageSource,
+  idxs: readonly number[],
+): AcpUsageRowsResult {
+  const unique = [...new Set(idxs)];
+  if (
+    !unique.length ||
+    unique.length > MAX_PAGE_SIZE ||
+    unique.some((idx) => !Number.isSafeInteger(idx) || idx < 0)
+  ) {
+    return { status: "invalid-query" };
   }
+  return withAcpDatabase(source, (db, stepTimestamp) => {
+    const placeholders = unique.map(() => "?").join(",");
+    const query = db.prepare(
+      `SELECT idx, ${GEN_METADATA_DATA_SQL} FROM gen_metadata WHERE idx IN (${placeholders}) ORDER BY idx`,
+    );
+    const rows: AcpUsageRow[] = [];
+    for (const { idx, data } of query.iterate(MAX_METADATA_BYTES, ...unique)) {
+      if (typeof idx !== "number" || !Number.isSafeInteger(idx)) return { status: "unavailable" };
+      try {
+        rows.push(
+          decodeRow(idx, bytes(data instanceof Uint8Array ? data : undefined), stepTimestamp),
+        );
+      } catch {
+        // Non-decodable rows remain skipped during targeted repair.
+      }
+    }
+    return { status: "ok", rows };
+  });
+}
+
+/** Return true if any gen_metadata row up to maxIdx is absent from observations (e.g. skipped/corrupt). */
+export function hasUnrecordedAcpMetadata(
+  source: AcpUsageSource,
+  maxIdx: number,
+  hasObservation: (idx: number) => boolean,
+): boolean {
+  if (!Number.isSafeInteger(maxIdx) || maxIdx < 0) return true;
+  const result = withAcpDatabase(source, (db) => {
+    const query = db.prepare("SELECT idx FROM gen_metadata WHERE idx <= ?");
+    for (const { idx } of query.iterate(maxIdx)) {
+      if (typeof idx !== "number" || !Number.isSafeInteger(idx) || !hasObservation(idx)) {
+        return { status: "ok" as const, missing: true };
+      }
+    }
+    return { status: "ok" as const, missing: false };
+  });
+  return result.status !== "ok" || result.missing;
 }
