@@ -13,6 +13,11 @@ import { expect, it, vi } from "vitest";
 import { listNotes, readNote, writeNote } from "../../src/project/notes";
 import { type PiSession } from "../../src/session/pi";
 import { PiProviderAdapter } from "../../src/session/acp/adapter";
+import {
+  identifyAcpRoots,
+  parsePosixSnapshot,
+  parseWindowsSnapshot,
+} from "../../src/session/acp/process-exit";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { ccpaObservation, type ProxyFailure } from "../../src/acp-proxy/limit-evidence";
 import { LocalHost } from "../../src/session/host";
@@ -936,4 +941,123 @@ it("classifies only the last primary response matching the recorded ACP reply", 
   expect(classified()?.error).toContain("inside HTTP 200");
   status(200);
   expect(classified()).toBeUndefined();
+});
+
+it("forwards runtime-resolved ACP provider directory and binary path to isolateAcp", async () => {
+  const pkgRoot = files.tempDir();
+  const entry = path.join(pkgRoot, "extensions", "index.ts");
+  fs.mkdirSync(path.dirname(entry), { recursive: true });
+  fs.writeFileSync(path.join(pkgRoot, "package.json"), JSON.stringify({ name: "custom-acp-pkg" }));
+  fs.writeFileSync(entry, "export {};\n");
+  const route = privateAcpRoute();
+  const startupModel = { provider: "antigravity-acp", id: "gemini-4-neon" };
+  const h = piHarness(files, {
+    startupModel,
+    models: [startupModel],
+    config: { piAntigravityEntryPath: entry },
+    options: {
+      provider: route.provider,
+      env: { AGY_ACP_BIN: process.execPath, AGY_ACP_CCPA_BASE_URL: undefined },
+    },
+  });
+  await h.session.send("A");
+  const rpc = h.clients[0].rpc;
+  const isolate = vi.spyOn(rpc, "isolateAcp").mockImplementation(async () => {
+    await rpc.shutdown();
+  });
+  h.clients[0].event(piFrame("agent_start"));
+  h.clients[0].event(capturedUserEnd("A"));
+  route.observe(stream)({ kind: "interrupted", model: "gemini-4-neon" });
+  h.clients[0].event({
+    ...acpFinal,
+    message: { ...acpFinal.message, content: [{ type: "text", text: "" }] },
+  });
+  h.clients[0].event(piFrame("agent_settled"));
+  await vi.waitFor(() => expect(isolate).toHaveBeenCalledOnce());
+  expect(isolate).toHaveBeenCalledWith({ providerDir: pkgRoot, binary: process.execPath });
+});
+
+it("parses POSIX/Windows process snapshots and identifies only direct ACP supervisor roots", () => {
+  const posixDir = "/Users/Alice Smith/My Packages/acp-provider";
+  const posixBin = "/Users/Alice Smith/My Tools/custom acp launcher";
+  const posixRows = parsePosixSnapshot(
+    [
+      "  100     1   100 Ss   /Users/Alice Smith/bin/node /opt/pi/cli.js --mode rpc",
+      `  110   100   100 S    /bin/zsh -c rg ${posixDir}/src/acp/supervisor.mjs`,
+      `  111   100   100 S    /bin/cat ${posixDir}/README.md`,
+      `  112   100   100 S    /usr/local/bin/node /tmp/ordinary-tool.mjs --command ${posixBin}`,
+      `  113   100   100 S    ${posixBin} --help`,
+      "  120   100   120 Ss   /usr/local/bin/node /opt/jobs/runner.mjs /tmp/job.json",
+      `  121   120   121 Ss   /usr/local/bin/node ${posixDir}/src/acp/supervisor.mjs --command ${posixBin}`,
+      `  140   100   140 Z+   `,
+      `  200   100   200 Ss   /Users/Alice Smith/bin/node ${posixDir}/src/acp/supervisor.mjs --command ${posixBin}`,
+      `  201   100   201 Ss   /opt/node_modules/pi-antigravity-acp-provider/src/acp/supervisor.mjs`,
+      "  210   100   210 Ss   /usr/local/bin/node /opt/node_modules/pi-antigravity-acp-provider/src/acp/supervisor.mjs --command /opt/any/bin",
+    ].join("\r\n"),
+    100,
+  );
+  expect(posixRows.find((r) => r.pid === 140)).toMatchObject({ zombie: true, command: "" });
+  expect([
+    ...identifyAcpRoots(posixRows, 100, { providerDir: posixDir, binary: posixBin }, false),
+  ]).toEqual([200]);
+  expect([...identifyAcpRoots(posixRows, 100, {}, false)]).toEqual([210]);
+  expect(() => parsePosixSnapshot("bad line", 100)).toThrow("Could not read process inventory");
+  expect(() => parsePosixSnapshot("  100 1 100 S node", 999)).toThrow(
+    "Incomplete process inventory",
+  );
+
+  const winDir = "C:\\Users\\Alice Smith\\Packages\\acp-provider";
+  const winBin = "C:\\Program Files\\My ACP\\launcher.exe";
+  const winRows = parseWindowsSnapshot(
+    "\uFEFF" +
+      JSON.stringify([
+        { ProcessId: 0, ParentProcessId: 0, Name: "System Idle Process", CommandLine: null },
+        {
+          ProcessId: 10,
+          ParentProcessId: 4,
+          Name: "node.exe",
+          CommandLine: '"C:\\Program Files\\nodejs\\node.exe" cli.js',
+        },
+        {
+          ProcessId: 20,
+          ParentProcessId: 10,
+          Name: "node.exe",
+          CommandLine: `"C:\\Program Files\\nodejs\\node.exe" "${winDir}\\src\\acp\\supervisor.mjs" --command "c:\\program files\\my acp\\launcher" acp`,
+        },
+        {
+          ProcessId: 21,
+          ParentProcessId: 10,
+          Name: "launcher.exe",
+          CommandLine: `"${winBin}" --help`,
+        },
+        { ProcessId: 30, ParentProcessId: 10, Name: "node.exe", CommandLine: "node sup.cjs" },
+        { ProcessId: 31, ParentProcessId: 30, Name: "node.exe", CommandLine: "node agy.cjs" },
+        {
+          ProcessId: 32,
+          ParentProcessId: 31,
+          Name: "localharness_external.exe",
+          CommandLine: null,
+        },
+      ]),
+    10,
+  );
+  expect([...identifyAcpRoots(winRows, 10, { providerDir: winDir, binary: winBin }, true)]).toEqual(
+    [20, 30],
+  );
+  expect(
+    parseWindowsSnapshot(
+      JSON.stringify({ ProcessId: 10, ParentProcessId: 4, Name: "node.exe", CommandLine: null }),
+      10,
+    ),
+  ).toHaveLength(1);
+  expect(() =>
+    parseWindowsSnapshot(
+      JSON.stringify([
+        { ProcessId: 10, ParentProcessId: 4, Name: "node.exe", CommandLine: "node cli.js" },
+        { ProcessId: 20, ParentProcessId: 10, Name: "node.exe" },
+      ]),
+      10,
+    ),
+  ).toThrow("Could not read process inventory");
+  expect(() => parseWindowsSnapshot("[]", 10)).toThrow("Incomplete process inventory");
 });
