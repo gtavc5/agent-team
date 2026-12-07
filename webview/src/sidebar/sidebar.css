@@ -1445,3 +1445,9 @@
     min-height: 36px;
   }
 }
+
+.sidebar-language {
+  min-width: 0;
+  max-width: 10em;
+  font-size: var(--fs-meta);
+}

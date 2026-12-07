@@ -134,6 +134,7 @@ function composerGeometry() {
 
 function expectComposerActionsFit() {
   expectNoHorizontalOverflow(0, document.documentElement, get(".input-row"));
+  expectHittable(get(".target-select-btn"), 40);
   expectHittable(trigger().element(), 40);
   expectHittable(page.getByRole("button", { name: "Queue", exact: true }).element(), 40);
 }
@@ -167,6 +168,12 @@ async function narrowStop() {
   const input = page.elementLocator(get(".chat-input"));
   await input.fill("One line");
   expectComposerActionsFit();
+  await tapCenter(get(".target-select-btn"), true);
+  await expect.element(page.getByRole("listbox", { name: "Send messages to" })).toBeVisible();
+  await tapCenter(input.element(), true);
+  await expect
+    .element(page.getByRole("listbox", { name: "Send messages to" }))
+    .not.toBeInTheDocument();
   const singleLine = composerGeometry();
   await input.fill("First line\nSecond line\nThird line");
   const before = composerGeometry();
@@ -207,6 +214,36 @@ async function narrowStop() {
     { type: "interrupt", workspaceId: session.id, agentId: beta.id },
   ]);
   await expectComposerSettled(before);
+  const upcoming = Date.now() + 3600000;
+  socketReceiver(sock).receive({
+    type: "workspace_updated",
+    workspace: {
+      ...session,
+      agents: [{ ...alpha, name: "A long destination agent name" }, beta],
+      schedules: [
+        {
+          id: "scheduled",
+          workspaceId: session.id,
+          agentId: alpha.id,
+          text: "Check progress",
+          trigger: { kind: "once", runAt: upcoming },
+          createdAt: Date.now(),
+          createdBy: "user",
+          status: "scheduled",
+        },
+      ],
+    },
+  });
+  await expect.element(page.elementLocator(get(".composer-schedule-trigger"))).toBeVisible();
+  const editor = get(".chat-input");
+  const style = getComputedStyle(editor);
+  expect(
+    box(editor).width - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight),
+  ).toBeGreaterThanOrEqual(72);
+  get(".target-select-btn").focus();
+  await userEvent.keyboard("{Enter}{ArrowDown}");
+  expectVisibleFocus(get('.target-select-option[aria-selected="true"]'));
+  await userEvent.keyboard("{Escape}");
   expectComposerActionsFit();
 }
 

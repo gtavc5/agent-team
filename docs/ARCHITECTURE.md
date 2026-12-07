@@ -29,7 +29,7 @@ Peers in a layer are independent. Session owns the host handle, panel tool and l
 | Webview source           | Owns                                                                                                                                                           |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `webview/src/domain/`    | Client data contracts and stream-event helper exports.                                                                                                         |
-| `webview/src/ui/`        | Shared UI primitives, browser integration, formatting and telemetry.                                                                                           |
+| `webview/src/ui/`        | Shared UI primitives, bilingual catalogs and locale resolution (`webview/src/ui/i18n/`), browser integration, formatting and telemetry.                        |
 | `webview/src/state/`     | React-free `WsTransport`, `ClientStore`, request trackers, `ServerClient`, `ServerProvider` selectors, stream reducers, dialog state and transcript retention. |
 | `webview/src/chat/`      | Message rows, Markdown, diagrams, tool events and inline subagent traces.                                                                                      |
 | `webview/src/viewport/`  | `TranscriptReader` (`useTranscriptReading`) arbitrates reading anchors, jumps and tail-following. `TranscriptWindow` owns mounted rows and spacer geometry.    |

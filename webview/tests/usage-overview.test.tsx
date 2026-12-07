@@ -1,3 +1,4 @@
+import { setLocaleOverride, resetLocaleForTests } from "../src/ui/i18n";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { UsageOverview } from "../src/usage/UsageOverview";
@@ -134,4 +135,25 @@ it("charts the 169-hour boundary but rejects an oversized UTC window", () => {
   expect(
     screen.getByText("Cannot chart this UTC window at the selected granularity."),
   ).toBeTruthy();
+});
+
+it("uses localized ranking entities and UTC bucket sizes in the Chinese chart description", () => {
+  setLocaleOverride("zh-CN");
+  try {
+    const view = render(
+      <UsageOverview
+        {...props}
+        granularity="hour"
+        data={{ ...overview, ranking: [], sessionRanking: [] }}
+      />,
+    );
+    expect(screen.getByText("未返回模型用量汇总")).toBeTruthy();
+    expect(screen.getByText("未返回会话用量汇总")).toBeTruthy();
+    expect(
+      screen.getByRole("img", { name: /UTC 每小时/ }).querySelector("desc")?.textContent,
+    ).toContain("按 UTC 每小时分组");
+    view.unmount();
+  } finally {
+    resetLocaleForTests();
+  }
 });

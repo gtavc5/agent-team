@@ -1,3 +1,4 @@
+import { isZh } from "../ui/i18n";
 import { formatScheduleTime } from "../ui/format";
 export { formatScheduleTime };
 
@@ -61,7 +62,9 @@ export function formatNextScheduleTime(instant: number, now = Date.now()): strin
     target.getMonth() === ref.getMonth() &&
     target.getDate() === ref.getDate()
   ) {
-    return new Intl.DateTimeFormat(undefined, { timeStyle: "short" }).format(instant);
+    return new Intl.DateTimeFormat(isZh() ? "zh-CN" : undefined, { timeStyle: "short" }).format(
+      instant,
+    );
   }
   return formatScheduleTime(instant);
 }

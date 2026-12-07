@@ -656,3 +656,46 @@
     --queued-action-width: 24px;
   }
 }
+
+.message-footer-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 6px;
+}
+.btn-mention-agent {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  max-width: 100%;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 16px;
+  cursor: pointer;
+  transition:
+    color 0.15s,
+    border-color 0.15s,
+    background 0.15s;
+}
+.btn-mention-agent:hover,
+.btn-mention-agent:focus-visible {
+  color: var(--accent-text);
+  border-color: var(--accent);
+}
+.btn-mention-agent:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+.btn-mention-at {
+  flex-shrink: 0;
+  opacity: 0.85;
+}
+.btn-mention-name {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

@@ -1,3 +1,4 @@
+import { useT, type ChatKey } from "../ui/i18n/chat";
 import { chipClassFor, chipLabelFor, isRunningTool } from "./toolPresentation";
 import { useElapsed } from "./TurnStatus";
 import type { ReactNode } from "react";
@@ -16,18 +17,21 @@ import { BottomCollapse, useBottomCollapse } from "./TraceCollapse";
 // stopped one (a restart) is not counted up for ever.
 export const TurnRunningContext = createContext(false);
 
-function thinkingLabel(ev: StreamEvent): string {
-  const head = ev.durationMs != null ? `Thought for ${formatDuration(ev.durationMs)}` : "Thinking";
+function thinkingLabel(ev: StreamEvent, tr: ReturnType<typeof useT>): string {
+  const head =
+    ev.durationMs != null
+      ? tr("thoughtFor", { duration: formatDuration(ev.durationMs) })
+      : tr("thinking");
   if (!ev.tokens) return head;
   const tokens = ev.tokens < 1000 ? String(ev.tokens) : `${(ev.tokens / 1000).toFixed(1)}k`;
-  return `${head} (${tokens} tokens)`;
+  return tr("thinkingTokens", { head, tokens });
 }
 
-const KIND_LABEL: Record<string, string> = {
-  thinking: "Thinking",
-  tool_result: "Result",
-  text: "Text",
-  error: "Error",
+const KIND_LABEL_KEY: Record<string, ChatKey> = {
+  thinking: "thinking",
+  tool_result: "result",
+  text: "text",
+  error: "error",
 };
 
 // A tool body under its row: the row already shows the first line.
@@ -36,12 +40,14 @@ function afterFirstLine(content: string, singleLine = content): string {
   return nl < 0 ? singleLine : content.slice(nl + 1);
 }
 
-function resultLabel(len: number): string {
-  return len > 1000 ? `${Math.round(len / 1000)}k chars` : `${len} chars`;
+function resultLabel(len: number, tr: ReturnType<typeof useT>): string {
+  return tr("chars", { count: len > 1000 ? `${Math.round(len / 1000)}k` : len });
 }
 
-function formatSize(len: number): string {
-  return len > 1000 ? `${(len / 1000).toFixed(len < 10000 ? 1 : 0)}k chars` : `${len} chars`;
+function formatSize(len: number, tr: ReturnType<typeof useT>): string {
+  return tr("chars", {
+    count: len > 1000 ? `${(len / 1000).toFixed(len < 10000 ? 1 : 0)}k` : len,
+  });
 }
 
 // Strip Codex's outer Markdown delimiters only. toolSummary also removes
@@ -62,6 +68,7 @@ function ViewImagePath({
   truncated: boolean;
   onLoadDetails?: () => void;
 }) {
+  const tr = useT();
   const openFile = useContext(FileOpenContext);
   const pending = useRef(false);
   const open = useCallback(
@@ -86,7 +93,7 @@ function ViewImagePath({
 
   if (!openFile || !path) return <code>{path}</code>;
   return (
-    <FileRefCode target={path} title="Open image in Files" onOpen={open}>
+    <FileRefCode target={path} title={tr("openImageFiles")} onOpen={open}>
       {path}
     </FileRefCode>
   );
@@ -154,6 +161,7 @@ export const EventItem = memo(function EventItem({
   // bodies get fetched.
   onLoadDetails?: () => void;
 }) {
+  const tr = useT();
   const [resultOpen, setResultOpen] = useTranscriptChoice<boolean>("tool-result", false);
   const [bodyOpen, setBodyOpen] = useTranscriptChoice<boolean>("tool-body", false);
   const resultFold = useBottomCollapse(resultOpen, () => setResultOpen(false));
@@ -182,8 +190,10 @@ export const EventItem = memo(function EventItem({
   const label = toolName
     ? chipLabelFor(toolName)
     : isThinking
-      ? thinkingLabel(ev)
-      : (KIND_LABEL[ev.kind] ?? ev.kind);
+      ? thinkingLabel(ev, tr)
+      : KIND_LABEL_KEY[ev.kind]
+        ? tr(KIND_LABEL_KEY[ev.kind])
+        : ev.kind;
   const chipClass = chipClassFor(toolName, ev.kind);
   const [firstLine, nextLine] = isToolUse && !summary ? ev.content.split("\n", 2) : [];
   const duplicateHeading =
@@ -239,20 +249,20 @@ export const EventItem = memo(function EventItem({
         <div className="event-row">
           <span className={`event-chip ${chipClass}`}>{label}</span>
           {isToolUse && ev.durationMs != null && (
-            <span className="event-time" title="From the call to its result">
+            <span className="event-time" title={tr("fromCallResult")}>
               {formatRunTime(ev.durationMs)}
             </span>
           )}
           {running && ev.startedAt != null && (
-            <span className="event-time event-time-live" title="Running for">
+            <span className="event-time event-time-live" title={tr("runningFor")}>
               {formatDuration(runningSecs * 1000)}
             </span>
           )}
           {isToolUse && timeoutSeconds !== undefined && (
-            <span className="event-timeout" title={`Timeout: ${timeoutSeconds}s`}>
+            <span className="event-timeout" title={tr("bashTimeout", { seconds: timeoutSeconds })}>
               {ev.durationMs != null || (running && ev.startedAt != null)
-                ? ` / ${timeoutSeconds}s`
-                : `max ${timeoutSeconds}s`}
+                ? tr("bashTimeoutSlash", { seconds: timeoutSeconds })
+                : tr("bashTimeoutMax", { seconds: timeoutSeconds })}
             </span>
           )}
           {hasHiddenBody && (
@@ -263,7 +273,7 @@ export const EventItem = memo(function EventItem({
               aria-expanded={bodyOpen}
               onClick={toggleBody}
             >
-              {bodyOpen ? "Hide" : "Details"}
+              {bodyOpen ? tr("hide") : tr("details")}
             </button>
           )}
           {(isResult || hasResult) && (
@@ -274,9 +284,12 @@ export const EventItem = memo(function EventItem({
               {...telemetryTarget("trace.tool_toggle")}
               onClick={toggleResult}
             >
-              {isResult ? (resultOpen ? "Hide" : "Show") : resultOpen ? "Hide result" : "Result"} (
-              {resultLabel(resultLen)}
-              {failed ? ", failed" : ""})
+              {tr(failed ? "toggleFailedResult" : "toggleResult", {
+                action: tr(
+                  isResult ? (resultOpen ? "hide" : "show") : resultOpen ? "hideResult" : "result",
+                ),
+                size: resultLabel(resultLen, tr),
+              })}
             </button>
           )}
         </div>
@@ -298,7 +311,9 @@ export const EventItem = memo(function EventItem({
           {...telemetryTarget("trace.tool_toggle")}
           onClick={isResult ? toggleResult : toggleBody}
         >
-          Load details ({formatSize(bodyMissing ? (ev.contentLength ?? 0) : bodyLen)})
+          {tr("tapToLoad", {
+            size: formatSize(bodyMissing ? (ev.contentLength ?? 0) : bodyLen, tr),
+          })}
         </button>
       )}
       {isResult ? (
@@ -330,7 +345,7 @@ export const EventItem = memo(function EventItem({
           {hasHiddenBody && bodyOpen && (
             <BottomCollapse
               onClick={bodyFold.collapse}
-              label="Hide details"
+              label={tr("hideDetails")}
               action="trace.tool_toggle"
             />
           )}
@@ -348,7 +363,7 @@ export const EventItem = memo(function EventItem({
       {resultOpen && (isResult ? ev.content : ev.toolResult) && (
         <BottomCollapse
           onClick={resultFold.collapse}
-          label="Hide result"
+          label={tr("hideResult")}
           action="trace.tool_toggle"
         />
       )}

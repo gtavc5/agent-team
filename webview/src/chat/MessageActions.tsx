@@ -1,3 +1,4 @@
+import { useT } from "../ui/i18n/chat";
 import { type AgentInfo, type Message } from "../domain/client";
 import { telemetryTarget } from "../ui/telemetryEvents";
 import { Avatar } from "../workspace/avatar";
@@ -18,14 +19,15 @@ export function MessageActions({
   streaming: boolean;
   onQuote?: (msg: Message) => void;
 }) {
+  const tr = useT();
   const quoteButton =
     canQuote && onQuote ? (
       <button
         type="button"
         className="btn-quote"
         {...telemetryTarget("chat.quote")}
-        aria-label="Quote this message"
-        title="Quote this message"
+        aria-label={tr("quoteMessage")}
+        title={tr("quoteMessage")}
         onClick={() => onQuote(msg)}
       >
         ↩
@@ -40,7 +42,7 @@ export function MessageActions({
     <div className="message-actions">
       {quoteButton}
       {copyBody && (
-        <CopyButton className="btn-copy-message" label="Copy message" text={() => body} />
+        <CopyButton className="btn-copy-message" label={tr("copyMessage")} text={() => body} />
       )}
     </div>
   ) : null;
@@ -59,6 +61,7 @@ export function ForwardReference({
   onJumpToWorkspaceMessage?: (workspaceId: string, messageId: string) => void;
   onJumpToMessage?: (messageId: string) => void;
 }) {
+  const tr = useT();
   const sourceId = forward?.workspaceId;
   const crossSession = sourceId && sourceId !== workspaceId;
   const jump = forward?.messageId && (crossSession ? onJumpToWorkspaceMessage : onJumpToMessage);
@@ -69,9 +72,12 @@ export function ForwardReference({
       className="forward-ref"
       {...(jump && {
         type: "button" as const,
-        title: "Jump to quoted message",
+        title: tr("jumpQuoted"),
         ...telemetryTarget("chat.quote_jump"),
-        "aria-label": `Jump to quoted message from ${forward.fromAgent}: ${forward.preview}`,
+        "aria-label": tr("jumpQuotedFrom", {
+          author: forward.fromAgent,
+          preview: forward.preview,
+        }),
         onClick: () =>
           crossSession
             ? onJumpToWorkspaceMessage?.(sourceId, forward.messageId)

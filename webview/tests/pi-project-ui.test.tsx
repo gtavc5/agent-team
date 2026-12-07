@@ -181,6 +181,18 @@ it(
   async () =>
     withUi(async (hub, start, server) => {
       const app = render(<App />);
+      // Start the DOM assertion after the real Hub has served the seeded page.
+      // Disk and WebSocket startup are separate from rendering that frame.
+      const first = hub.sockets[0];
+      if (!hub.hydrated.has(first))
+        await waitForHubReply(
+          first,
+          (frame) =>
+            frame.type === "workspace_messages" &&
+            frame.workspaceId === "w1" &&
+            frame.before === null,
+          "initial sealed workspace history",
+        );
       await app.findByText("Prior answer");
       expect(app.container.querySelector<HTMLTextAreaElement>(".chat-input")?.disabled).toBe(true);
       expect(app.container.querySelector(".delivery-outcome-unknown")?.textContent).toMatch(

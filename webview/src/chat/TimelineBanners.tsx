@@ -1,4 +1,5 @@
 import { createContext, memo, useContext } from "react";
+import { useT, type ChatKey } from "../ui/i18n/chat";
 import { formatScheduleTime } from "../ui/format";
 import type { StreamEvent } from "../domain/client";
 import { MdBlock } from "./markdown";
@@ -8,11 +9,11 @@ import { useTranscriptChoice } from "./transcriptChoices";
 // wake-up's instructions, a skill's body) start folded to their first line.
 const FOLDING_LEVELS = new Set(["wakeup", "schedule", "skill"]);
 const FOLD_OVER_CHARS = 160;
-const BANNER_LABEL: Record<string, string> = {
-  wakeup: "Woke up",
-  schedule: "Scheduled",
-  skill: "Skill",
-  error: "Error",
+const BANNER_LABEL_KEY: Record<string, ChatKey> = {
+  wakeup: "wokeUp",
+  schedule: "scheduled",
+  skill: "skill",
+  error: "error",
 };
 
 export function bannerFirstLine(content: string): string {
@@ -37,6 +38,7 @@ export const BannerItem = memo(function BannerItem({
   // Summary pages cap banner bodies; opening one fetches the full message.
   onLoadDetails?: () => void;
 }) {
+  const tr = useT();
   const [open, setOpen] = useTranscriptChoice<boolean>("banner", false);
   const level =
     ev.kind === "compact"
@@ -60,7 +62,8 @@ export const BannerItem = memo(function BannerItem({
               ? "!"
               : "i";
   const folds = bannerFolds(level, ev.content);
-  const label = BANNER_LABEL[level];
+  const labelKey = BANNER_LABEL_KEY[level];
+  const label = labelKey ? tr(labelKey) : undefined;
   return (
     <div
       className={`banner banner-${level}${folds && !open ? " banner-folded" : ""}`}
@@ -85,7 +88,7 @@ export const BannerItem = memo(function BannerItem({
             setOpen((v) => !v);
           }}
         >
-          {open ? "less" : "more"}
+          {open ? tr("less") : tr("more")}
         </button>
       )}
     </div>
@@ -100,15 +103,14 @@ export interface SessionLinks {
 }
 export const SessionLinkContext = createContext<SessionLinks>({});
 
-const ACTION_LABEL: Record<string, string> = {
-  start_session: "New session",
-  manage_session: "Message",
-  message_project: "Message to project",
-  stop_session: "Stopped",
-  report_progress: "Progress to lead",
-  finish_task: "Task finished",
+const ACTION_LABEL_KEY: Record<string, ChatKey> = {
+  start_session: "newSession",
+  manage_session: "message",
+  message_project: "messageProject",
+  stop_session: "stopped",
+  report_progress: "progressLead",
+  finish_task: "taskFinished",
 };
-
 // A panel call as the panel renders it (session/types.ts formatPanelTool): the
 // line after the tool's name (a title, an id), then the quoted text (a
 // task, a message, a report).
@@ -137,6 +139,7 @@ export const PanelActionItem = memo(function PanelActionItem({
   action: string;
   onLoadDetails?: () => void;
 }) {
+  const tr = useT();
   const [open, setOpen] = useTranscriptChoice<boolean>("action", false);
   const links = useContext(SessionLinkContext);
   const { head, quote } = actionParts(ev.content);
@@ -156,6 +159,7 @@ export const PanelActionItem = memo(function PanelActionItem({
     ((!failed && /"([^"]+)"/.exec(result)?.[1]) ||
       (action === "start_session" && cut > 0 ? head.slice(0, cut) : head));
   const preview = bannerFirstLine(quote);
+  const actionKey = ACTION_LABEL_KEY[action];
   return (
     <div
       className={`banner banner-action${open ? "" : " banner-folded"}${failed ? " banner-failed" : ""}${pending ? " banner-pending" : ""}`}
@@ -165,14 +169,16 @@ export const PanelActionItem = memo(function PanelActionItem({
       <div className="banner-text">
         <span className="banner-label">
           {action === "manage_session" && head.startsWith("archive ")
-            ? "Archived"
-            : (ACTION_LABEL[action] ?? action)}
+            ? tr("archivedLabel")
+            : actionKey
+              ? tr(actionKey)
+              : action}
         </span>
         {target &&
           (session && links.open ? (
             <button
               className="action-target"
-              title="Open that session"
+              title={tr("openThatSession")}
               onClick={() => links.open!(session)}
             >
               {target}
@@ -200,7 +206,7 @@ export const PanelActionItem = memo(function PanelActionItem({
             setOpen((v) => !v);
           }}
         >
-          {open ? "less" : "more"}
+          {open ? tr("less") : tr("more")}
         </button>
       )}
     </div>
@@ -216,6 +222,7 @@ export const ScheduleBannerItem = memo(function ScheduleBannerItem({
   ev: StreamEvent;
   onLoadDetails?: () => void;
 }) {
+  const tr = useT();
   const [open, setOpen] = useTranscriptChoice<boolean>("schedule", false);
   const { quote } = actionParts(ev.content);
   const runAt = ev.toolInput?.runAt;
@@ -239,7 +246,7 @@ export const ScheduleBannerItem = memo(function ScheduleBannerItem({
     >
       <span className="banner-icon">{failed ? "!" : "⏰"}</span>
       <div className="banner-text">
-        <span className="banner-label">Scheduled</span>
+        <span className="banner-label">{tr("scheduled")}</span>
         {validDate && (
           <time className="schedule-banner-time" dateTime={validDate.toISOString()}>
             {formatScheduleTime(validDate.getTime())}
@@ -247,7 +254,9 @@ export const ScheduleBannerItem = memo(function ScheduleBannerItem({
         )}
         {failed ? (
           isFolded ? (
-            <span className="clip action-error">{bannerFirstLine(result) || "Failed"}</span>
+            <span className="clip action-error">
+              {bannerFirstLine(result) || tr("failedStatus")}
+            </span>
           ) : open ? (
             <>
               {quote && (
@@ -258,7 +267,7 @@ export const ScheduleBannerItem = memo(function ScheduleBannerItem({
               {result && <div className="action-result">{result}</div>}
             </>
           ) : (
-            <span className="action-error">{result || "Failed"}</span>
+            <span className="action-error">{result || tr("failedStatus")}</span>
           )
         ) : isFolded ? (
           quote && <span className="banner-first-line">{bannerFirstLine(quote)}</span>
@@ -279,7 +288,7 @@ export const ScheduleBannerItem = memo(function ScheduleBannerItem({
             setOpen((v) => !v);
           }}
         >
-          {open ? "less" : "more"}
+          {open ? tr("less") : tr("more")}
         </button>
       )}
     </div>

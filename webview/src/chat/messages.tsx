@@ -1,11 +1,7 @@
+import { originLabel } from "../workspace/originLabel";
+import { useT } from "../ui/i18n/chat";
 import { memo, useContext, useMemo } from "react";
-import {
-  DEFAULT_USER,
-  originLabel,
-  type AgentInfo,
-  type Message,
-  type MessageOrigin,
-} from "../domain/client";
+import { DEFAULT_USER, type AgentInfo, type Message, type MessageOrigin } from "../domain/client";
 import { copySelectionAsMarkdown } from "../ui/clipboard";
 import { imageDownloadLink } from "../ui/downloadUrl";
 import { formatFullDateTime, formatMessageTime } from "../ui/format";
@@ -24,7 +20,7 @@ import { StepTimeline } from "./StepTimeline";
 import { TurnFooter } from "./TurnStatus";
 import { messageSegments } from "./messageSegments";
 
-export { originLabel } from "../domain/client";
+export { originLabel };
 export { EventItem } from "./EventItem";
 export { chipLabelFor } from "./toolPresentation";
 export { MessageBoundary } from "./MessageBoundary";
@@ -104,6 +100,8 @@ export const MessageItem = memo(function MessageItem({
   composerHasDraft = noComposerDraft,
   onLoadDetails,
   onOpenWorkspace,
+  onMentionAgent,
+  isTurnTail = true,
 }: {
   msg: Message;
   agents: AgentInfo[];
@@ -124,7 +122,10 @@ export const MessageItem = memo(function MessageItem({
   steerPending?: boolean;
   composerHasDraft?: () => boolean;
   onLoadDetails?: (messageId: string) => void;
+  onMentionAgent?: (agent: AgentInfo) => void;
+  isTurnTail?: boolean;
 }) {
+  const tr = useT();
   // Only wired while the message is a summary; once details arrive the
   // prop becomes undefined and the items render their bodies directly.
   const summarized = msg.detail === "summary";
@@ -182,6 +183,8 @@ export const MessageItem = memo(function MessageItem({
   const from = isUser ? msg.from : undefined;
   const agent = !isUser ? agents.find((a) => a.id === msg.agentId) : undefined;
   const streaming = msg.status === "streaming";
+  const showMentionAction =
+    !isUser && !streaming && !!agent && agents.length > 1 && isTurnTail && !!onMentionAgent;
   const deliveryClass =
     msg.status === "queued"
       ? " message-queued"
@@ -261,7 +264,7 @@ export const MessageItem = memo(function MessageItem({
                     {from && onOpenWorkspace ? (
                       <button
                         className="message-author from-author"
-                        title="Open that session"
+                        title={tr("openThatSession")}
                         onClick={() => onOpenWorkspace(from.workspaceId)}
                       >
                         {originLabel(from)}
@@ -294,15 +297,15 @@ export const MessageItem = memo(function MessageItem({
                         <span className="message-scheduled-icon" aria-hidden="true">
                           ⏰
                         </span>
-                        <span>Scheduled</span>
+                        <span>{tr("scheduled")}</span>
                       </span>
                     )}
                     {!queued && !msg.steering && (
                       <span className="delivery-inline-slot">
                         {msg.status === "outcome_unknown" && (
-                          <span className="delivery-inline">Unconfirmed</span>
+                          <span className="delivery-inline">{tr("unconfirmed")}</span>
                         )}
-                        {showSending && <PendingDeliveryStatus label="Sending…" />}
+                        {showSending && <PendingDeliveryStatus label={tr("sending")} />}
                       </span>
                     )}
                   </>
@@ -331,9 +334,7 @@ export const MessageItem = memo(function MessageItem({
 
             {msg.status === "outcome_unknown" && (
               <div className="delivery-outcome-unknown" role="status">
-                {from?.role === "worker"
-                  ? "The agent may have received this report. It will not be sent again automatically."
-                  : "The agent may still process this message. Check for a reply before sending it again."}
+                {from?.role === "worker" ? tr("unknownReport") : tr("deliveryUnknownBody")}
               </div>
             )}
 
@@ -409,6 +410,23 @@ export const MessageItem = memo(function MessageItem({
                 activity={agent?.activity}
                 detailEvents={detailEvents}
               />
+            )}
+            {showMentionAction && (
+              <div className="message-footer-actions">
+                <button
+                  type="button"
+                  className="btn-mention-agent"
+                  data-agent-id={agent.id}
+                  title={tr("replyToAgent", { name: agent.name })}
+                  aria-label={tr("replyToAgent", { name: agent.name })}
+                  onClick={() => onMentionAgent(agent)}
+                >
+                  <span className="btn-mention-at" aria-hidden="true">
+                    @
+                  </span>
+                  <span className="btn-mention-name">{agent.name}</span>
+                </button>
+              </div>
             )}
           </div>
         </div>

@@ -1,5 +1,6 @@
 import { afterEach, describe, it, expect, vi } from "vitest";
 import { act, render, fireEvent, within } from "@testing-library/react";
+import { setLocaleOverride } from "../src/ui/i18n";
 import { MessageBoundary, SubAgentItem } from "../src/chat/messages";
 import type { StreamEvent, Message } from "../src/domain/client";
 import { applyEventsToMessage } from "../src/state/stream";
@@ -65,6 +66,35 @@ describe("SubAgentItem", () => {
     expect(button("Latest").disabled).toBe(true);
   });
 
+  it("translates an already expanded omitted trace row without requesting it again", () => {
+    const ev = sa({ status: "completed" });
+    const page = readTracePage(
+      1,
+      [sa({ events: [event("notice", { content: "original" })] })],
+      "task-1",
+      {},
+    );
+    const requestPage = vi.fn<
+      NonNullable<React.ContextType<typeof SubagentTraceContext>>["requestPage"]
+    >((_, __, receive) => {
+      receive({ ...page, events: [{ kind: "omitted", content: "", truncated: true }] });
+      return () => {};
+    });
+    const view = render(
+      <SubagentTraceContext value={{ workspaceId: "ws", epoch: 1, requestPage }}>
+        <SubAgentItem ev={ev} messageId="reply" />
+      </SubagentTraceContext>,
+    );
+    fireEvent.click(view.getByRole("button", { name: /Expand subagent/ }));
+    expect(view.getByText("Step shortened to fit this page.")).toBeTruthy();
+    try {
+      act(() => setLocaleOverride("zh-CN"));
+      expect(view.getByText("步骤已缩短以适应当前页面。")).toBeTruthy();
+      expect(requestPage).toHaveBeenCalledOnce();
+    } finally {
+      act(() => setLocaleOverride(null));
+    }
+  });
   it("ignores a timed-out Pi trace and keeps Retry scoped to its open card", () => {
     stubAppSocket();
     vi.useFakeTimers();

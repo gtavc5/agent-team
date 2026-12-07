@@ -2,6 +2,7 @@ import { useEffect, useRef, type ReactNode } from "react";
 import { InlineMd, MdBlock, NoLinks } from "../chat/markdown";
 import type { Objective } from "../domain/client";
 import { Icon } from "../ui/Icon";
+import { tProject, useProjectT } from "../ui/i18n/project";
 
 // Pieces the board's two views share.
 
@@ -35,7 +36,7 @@ export function objectiveRef(
 ) {
   if (!objective)
     return (
-      <span key={id} className="bp-ref missing" title="Not an objective">
+      <span key={id} className="bp-ref missing" title={tProject("notAnObjective")}>
         <span className="clip">{id}</span>
       </span>
     );
@@ -89,16 +90,17 @@ export function DetailHead({
   close: () => void;
   children?: ReactNode;
 }) {
+  const tr = useProjectT();
   return (
     <div className="bp-detail-head">
-      <button className="bp-back" aria-label="Back" onClick={close}>
+      <button className="bp-back" aria-label={tr("backLabel")} onClick={close}>
         ‹
       </button>
       <span className="clip bp-id">{id}</span>
       {children}
       <button
         className="side-panel-btn bp-close bp-detail-close"
-        aria-label="Close details"
+        aria-label={tr("closeDetailsLabel")}
         onClick={close}
       >
         <Icon name="close" />
@@ -149,7 +151,7 @@ export function FilterChip({
 export function brokenFile({ id, error }: { id: string; error: string }) {
   return (
     <div key={id} className="bp-broken">
-      <strong>{id}.toml</strong> cannot be read: {error}
+      <strong>{id}.toml</strong> {tProject("brokenFileSuffix", { error })}
     </div>
   );
 }

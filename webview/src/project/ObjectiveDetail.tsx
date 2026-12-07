@@ -1,17 +1,13 @@
+import { STATUS_KEY, PRIORITY_KEY, TASK_STATE_KEY } from "./objectiveLabels";
+import { useProjectT } from "../ui/i18n/project";
 import { InlineMd, NoLinks } from "../chat/markdown";
-import type { Objective, ObjectiveStatus, TaskState } from "../domain/client";
+import type { Objective, TaskState } from "../domain/client";
 import { formatRelative } from "../ui/format";
 import type { SessionInfo } from "./board";
 import { progress, type Relations } from "./board";
 import { isOpen, issueSummary, type IssueEntry } from "./issues";
 import { DetailHead, detailMarkdown, DetailPane, DetailSection, objectiveRef } from "./parts";
 
-export const STATUS_LABEL: Record<ObjectiveStatus, string> = {
-  active: "Active",
-  later: "Later",
-  done: "Done",
-  dropped: "Dropped",
-};
 const TASK_MARK: Record<TaskState, string> = {
   todo: "○",
   doing: "◐",
@@ -43,6 +39,7 @@ export function ObjectiveDetail({
   onOpenIssue: (id: string) => void;
   onAskLead: ((objectiveId: string) => void) | null;
 }) {
+  const tr = useProjectT();
   const byId = new Map(all.map((x) => [x.id, x]));
   const { done, total } = progress(o);
   const open = o.decisions.filter((d) => !d.outcome);
@@ -54,7 +51,11 @@ export function ObjectiveDetail({
     const target = byId.get(id);
     const title =
       target &&
-      `${STATUS_LABEL[target.status]}${target.archived ? " (archived)" : ""}: ${target.goal || target.reason || ""}`;
+      tr("objectiveRefTitle", {
+        status: tr(STATUS_KEY[target.status]),
+        note: target.archived ? tr("archivedParen") : "",
+        detail: target.goal || target.reason || "",
+      });
     return objectiveRef(id, target, onSelect, title, rel.blockedBy.includes(id));
   };
   const openIssues = issues.filter(isOpen);
@@ -80,7 +81,7 @@ export function ObjectiveDetail({
       <DetailHead id={o.id} close={onClose}>
         {onAskLead && (
           <button className="bp-ask" onClick={() => onAskLead(o.id)}>
-            Ask the lead
+            {tr("askLead")}
           </button>
         )}
       </DetailHead>
@@ -88,10 +89,14 @@ export function ObjectiveDetail({
         <InlineMd>{o.title}</InlineMd>
       </h2>
       <div className="bp-meta">
-        <span className={`bp-pill st-${o.status}`}>{STATUS_LABEL[o.status]}</span>
-        {o.archived && <span className="bp-pill">Archived</span>}
-        <span className={`bp-prio prio-${o.priority}`}>{o.priority} priority</span>
-        <span className="bp-updated">updated {formatRelative(o.updatedAt)}</span>
+        <span className={`bp-pill st-${o.status}`}>{tr(STATUS_KEY[o.status])}</span>
+        {o.archived && <span className="bp-pill">{tr("archivedPill")}</span>}
+        <span className={`bp-prio prio-${o.priority}`}>
+          {tr("priorityDetail", { priority: tr(PRIORITY_KEY[o.priority]) })}
+        </span>
+        <span className="bp-updated">
+          {tr("updatedRelative", { time: formatRelative(o.updatedAt) })}
+        </span>
       </div>
       {o.reason && (
         <p className={`bp-reason st-${o.status}`}>
@@ -100,7 +105,7 @@ export function ObjectiveDetail({
       )}
 
       {o.goal && (
-        <DetailSection title="Goal">
+        <DetailSection title={tr("sectionGoal")}>
           <p className="bp-goal">
             <InlineMd>{o.goal}</InlineMd>
           </p>
@@ -108,39 +113,43 @@ export function ObjectiveDetail({
       )}
 
       {!kept && (
-        <DetailSection title="Depends on">
+        <DetailSection title={tr("sectionDependsOn")}>
           {o.dependsOn.length ? (
             <div className="bp-refs">{o.dependsOn.map(ref)}</div>
           ) : (
-            <p className="bp-none">Nothing: it can start any time.</p>
+            <p className="bp-none">{tr("noDependencies")}</p>
           )}
         </DetailSection>
       )}
       {rel.unblocks.length > 0 && (
-        <DetailSection title="Needed by">
+        <DetailSection title={tr("sectionNeededBy")}>
           <div className="bp-refs">{rel.unblocks.map(ref)}</div>
         </DetailSection>
       )}
 
       {o.context && (
-        <DetailSection title="Where it stands">
+        <DetailSection title={tr("sectionWhereItStands")}>
           {detailMarkdown(o.context)}
           {o.contextWritten !== undefined && (
             <p className="bp-updated bp-written">
-              written {formatRelative(o.contextWritten)}
-              {o.contextCommit && ` at ${o.contextCommit}`}
+              {o.contextCommit
+                ? tr("writtenRelativeAt", {
+                    time: formatRelative(o.contextWritten),
+                    commit: o.contextCommit,
+                  })
+                : tr("writtenRelative", { time: formatRelative(o.contextWritten) })}
             </p>
           )}
         </DetailSection>
       )}
 
       {!kept && (
-        <DetailSection title="Tasks" meta={total ? `${done}/${total}` : undefined}>
+        <DetailSection title={tr("sectionTasks")} meta={total ? `${done}/${total}` : undefined}>
           {o.tasks.length ? (
             <ul className="bp-tasks">
               {o.tasks.map((t) => (
                 <li key={t.id} className={`task-${t.state}`}>
-                  <span className="bp-task-mark" title={t.state}>
+                  <span className="bp-task-mark" title={tr(TASK_STATE_KEY[t.state])}>
                     {TASK_MARK[t.state]}
                   </span>
                   <span className="bp-task-text">
@@ -151,13 +160,13 @@ export function ObjectiveDetail({
               ))}
             </ul>
           ) : (
-            <p className="bp-none">No tasks yet.</p>
+            <p className="bp-none">{tr("noTasks")}</p>
           )}
         </DetailSection>
       )}
 
       {open.length > 0 && (
-        <DetailSection title="To decide" meta={open.length}>
+        <DetailSection title={tr("issueStateDecision")} meta={open.length}>
           <ul className="bp-decisions open">
             {open.map((d) => (
               <li key={d.id}>
@@ -168,7 +177,7 @@ export function ObjectiveDetail({
         </DetailSection>
       )}
       {settled.length > 0 && (
-        <DetailSection title="Settled">
+        <DetailSection title={tr("sectionSettled")}>
           <ul className="bp-decisions">
             {settled.map((d) => (
               <li key={d.id}>
@@ -185,7 +194,7 @@ export function ObjectiveDetail({
       )}
 
       {issues.length > 0 && (
-        <DetailSection title="Issues" meta={`${openIssues.length} open`}>
+        <DetailSection title={tr("tabIssues")} meta={tr("openCount", { count: openIssues.length })}>
           {openIssues.length > 0 && (
             <ul className="bi-linked">
               {openIssues.map((e) => (
@@ -205,16 +214,20 @@ export function ObjectiveDetail({
               ))}
             </ul>
           )}
-          {accepted > 0 && <p className="bp-none">{accepted} accepted, not to be fixed.</p>}
+          {accepted > 0 && (
+            <p className="bp-none">{tr("acceptedIssuesNote", { count: accepted })}</p>
+          )}
         </DetailSection>
       )}
 
       {o.sessions.some((s) => sessions.has(s)) && (
-        <DetailSection title="Sessions">
+        <DetailSection title={tr("sectionSessions")}>
           <div className="bp-refs">{o.sessions.map(session)}</div>
         </DetailSection>
       )}
-      {o.notes && <DetailSection title="Notes">{detailMarkdown(o.notes)}</DetailSection>}
+      {o.notes && (
+        <DetailSection title={tr("sectionNotes")}>{detailMarkdown(o.notes)}</DetailSection>
+      )}
     </DetailPane>
   );
 }

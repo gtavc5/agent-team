@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect, useMemo, useId } from "react";
 import type { TelemetryAction, TelemetryConfirmation } from "../../../shared/telemetry";
 import { recordTelemetry } from "../ui/telemetry";
+import { useWorkspaceT } from "../ui/i18n/workspace";
 import { EffortSelect, effortOf } from "./EffortSelect";
 import type { AgentPreset, CodexAuthState, ModelOption, HostInfo } from "../domain/client";
 import { isImageAvatar } from "./avatar";
@@ -15,7 +16,7 @@ export const CODEX_LOGIN_COMMAND = "npx codex login";
 export function ConfirmDialog({
   title,
   body,
-  confirmLabel = "Confirm",
+  confirmLabel,
   danger = false,
   telemetryAction,
   onConfirm,
@@ -29,6 +30,8 @@ export function ConfirmDialog({
   onConfirm: () => void;
   onClose: () => void;
 }) {
+  const tr = useWorkspaceT();
+  const resolvedConfirmLabel = confirmLabel ?? tr("confirm");
   const opened = useRef<TelemetryConfirmation>(undefined);
   useEffect(() => {
     if (telemetryAction && opened.current !== telemetryAction)
@@ -49,7 +52,7 @@ export function ConfirmDialog({
           className="btn-secondary"
           onClick={cancel}
         >
-          Cancel
+          {tr("cancel")}
         </button>
         <button
           data-dialog-focus={danger ? undefined : ""}
@@ -61,7 +64,7 @@ export function ConfirmDialog({
             onClose();
           }}
         >
-          {confirmLabel}
+          {resolvedConfirmLabel}
         </button>
       </div>
     </DialogFrame>
@@ -87,10 +90,11 @@ function FormActions({
   disabled: boolean;
   onClose: () => void;
 }) {
+  const tr = useWorkspaceT();
   return (
     <div className="dialog-actions">
       <button type="button" className="btn-secondary" onClick={onClose}>
-        Cancel
+        {tr("cancel")}
       </button>
       <button type="submit" className="btn-primary" disabled={disabled}>
         {label}
@@ -137,6 +141,7 @@ export function AddAgentDialog({
   onClose: () => void;
   onAdd: (name: string, model: string, avatar: string, color: string, effort?: string) => void;
 }) {
+  const tr = useWorkspaceT();
   const showCodexHint = needsCodexSetup(codexAuth);
   const selectableModels = useMemo(() => usableModels(models, codexAuth), [codexAuth, models]);
 
@@ -174,7 +179,7 @@ export function AddAgentDialog({
 
   return (
     <DialogFrame
-      title="Add Agent"
+      title={tr("addAgentTitle")}
       onClose={cancel}
       suspended={suspended}
       onSubmit={(event) => {
@@ -191,7 +196,7 @@ export function AddAgentDialog({
         onClose();
       }}
     >
-      <div className="preset-grid" role="group" aria-label="Agent presets">
+      <div className="preset-grid" role="group" aria-label={tr("agentPresets")}>
         {presets.map((p, i) => (
           <button
             key={p.name}
@@ -234,7 +239,7 @@ export function AddAgentDialog({
       </div>
 
       <label className="dialog-field">
-        <span>Name (or use preset)</span>
+        <span>{tr("nameOrUsePreset")}</span>
         <input
           data-dialog-focus
           value={customName}
@@ -245,12 +250,12 @@ export function AddAgentDialog({
 
       <div className="dialog-field">
         <label className="dialog-field-label" htmlFor="add-agent-model">
-          Model
+          {tr("modelLabel")}
         </label>
         <select id="add-agent-model" value={model} onChange={(e) => chooseModel(e.target.value)}>
           {selectableModels.length === 0 && (
             <option value="" disabled>
-              No models available
+              {tr("noModelsAvailable")}
             </option>
           )}
           {BACKEND_GROUPS.map(([backend, label]) => {
@@ -270,7 +275,7 @@ export function AddAgentDialog({
               return (
                 <optgroup key={backend} label={label}>
                   <option value={CODEX_SETUP_VALUE} className="codex-unauth-option">
-                    Codex (not signed in)
+                    {tr("codexNotSignedIn")}
                   </option>
                 </optgroup>
               );
@@ -280,25 +285,25 @@ export function AddAgentDialog({
         </select>
         {showCodexHint && onOpenCodexSetup && (
           <button type="button" className="codex-auth-hint" onClick={onOpenCodexSetup}>
-            Sign in to Codex…
+            {tr("signInToCodexEllipsis")}
           </button>
         )}
       </div>
 
       {effortOf(selectableModels, model).levels.length > 0 && (
         <label className="dialog-field">
-          <span>Effort</span>
+          <span>{tr("effortLabel")}</span>
           <EffortSelect
             {...effortOf(selectableModels, model)}
             value={effort}
             onChange={setEffort}
-            label="Reasoning effort"
+            label={tr("reasoningEffort")}
             fresh
           />
         </label>
       )}
 
-      <FormActions label="Add" disabled={!model} onClose={cancel} />
+      <FormActions label={tr("add")} disabled={!model} onClose={cancel} />
     </DialogFrame>
   );
 }
@@ -314,6 +319,7 @@ export function CodexSetupDialog({
   onRecheck: () => void;
   onClose: () => void;
 }) {
+  const tr = useWorkspaceT();
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const [checkRequested, setCheckRequested] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
@@ -347,34 +353,29 @@ export function CodexSetupDialog({
   };
 
   const statusNote = (() => {
-    if (rechecking) return "Checking Codex sign-in…";
-    if (codexAuth?.authenticated) return "Codex is signed in.";
+    if (rechecking) return tr("codexCheckingSignIn");
+    if (codexAuth?.authenticated) return tr("codexSignedIn");
     if (codexAuth?.status === "error") {
       return codexAuth.error
-        ? `Check failed: ${codexAuth.error}`
-        : "Check failed. Try Re-check again.";
+        ? tr("checkFailed", { error: codexAuth.error })
+        : tr("codexCheckFailedRetry");
     }
     if (codexAuth?.status === "unavailable") {
-      return "Codex CLI binary is unavailable on the server.";
+      return tr("codexCliUnavailable");
     }
-    if (!codexAuth?.checkedAt) return "Waiting for the Codex sign-in status…";
-    return checkRequested
-      ? "Still not signed in. Finish running the command above, then click Re-check."
-      : null;
+    if (!codexAuth?.checkedAt) return tr("codexWaitingStatus");
+    return checkRequested ? tr("codexStillNotSignedIn") : null;
   })();
 
   return (
     <DialogFrame
-      title="Sign in to Codex"
+      title={tr("signInToCodex")}
       className="dialog-codex-setup"
       overlayClass="dialog-codex-setup-overlay"
       priority={1}
       onClose={onClose}
     >
-      <p className="dialog-body">
-        Run this command in your terminal to sign in with your Codex account, then re-check to
-        unlock Codex models and quota:
-      </p>
+      <p className="dialog-body">{tr("codexSetupBody")}</p>
       <div className="codex-cmd-box">
         <code className="codex-cmd-code">{CODEX_LOGIN_COMMAND}</code>
         <button
@@ -382,7 +383,11 @@ export function CodexSetupDialog({
           className="btn-secondary codex-copy-btn"
           onClick={() => void handleCopy()}
         >
-          {copyState === "copied" ? "Copied" : copyState === "failed" ? "Copy failed" : "Copy"}
+          {copyState === "copied"
+            ? tr("copied")
+            : copyState === "failed"
+              ? tr("copyFailed")
+              : tr("copy")}
         </button>
       </div>
       {statusNote && (
@@ -395,7 +400,7 @@ export function CodexSetupDialog({
       )}
       <div className="dialog-actions">
         <button type="button" className="btn-secondary" onClick={onClose}>
-          Close
+          {tr("close")}
         </button>
         <button
           data-dialog-focus
@@ -404,7 +409,7 @@ export function CodexSetupDialog({
           disabled={rechecking}
           onClick={handleRecheck}
         >
-          {rechecking ? "Checking…" : "Re-check"}
+          {rechecking ? tr("checking") : tr("recheck")}
         </button>
       </div>
     </DialogFrame>
@@ -423,6 +428,7 @@ export function CreateProjectDialog({
   onClose: () => void;
   onCreate: (name: string, root: string | null) => void;
 } & DirectorySource) {
+  const tr = useWorkspaceT();
   const [name, setName] = useState("");
   const [withoutGit, setWithoutGit] = useState(false);
   const local = hosts.find((host) => host.type === "local");
@@ -434,8 +440,8 @@ export function CreateProjectDialog({
     onListDirs: local?.connected === false ? undefined : onListDirs,
     dirSuggestions,
     disabled: withoutGit,
-    label: "Repository path",
-    placeholder: withoutGit ? "No repository" : "/path/to/repository",
+    label: tr("repositoryPath"),
+    placeholder: withoutGit ? tr("noRepository") : "/path/to/repository",
   });
   const cancel = cancelAddDialog("dialog.add_project", onClose);
   const onEscape = () => {
@@ -444,7 +450,7 @@ export function CreateProjectDialog({
   const canSubmit = name.trim().length > 0 && (withoutGit || root.trim().length > 0);
   return (
     <DialogFrame
-      title="New Project"
+      title={tr("newProjectTitle")}
       onClose={cancel}
       onEscape={onEscape}
       onSubmit={(e) => {
@@ -456,11 +462,11 @@ export function CreateProjectDialog({
       }}
     >
       <label className="dialog-field">
-        <span>Name</span>
+        <span>{tr("nameLabel")}</span>
         <input
           data-dialog-focus
           value={name}
-          placeholder="Project name…"
+          placeholder={tr("projectNamePlaceholder")}
           onChange={(e) => setName(e.target.value)}
         />
       </label>
@@ -471,12 +477,10 @@ export function CreateProjectDialog({
           checked={withoutGit}
           onChange={(e) => setWithoutGit(e.target.checked)}
         />
-        <span>Create without a Git repository</span>
+        <span>{tr("createWithoutGit")}</span>
       </label>
-      <p className="dialog-help">
-        A project without Git still has objectives, issues, notes and a lead session.
-      </p>
-      <FormActions label="Create project" disabled={!canSubmit} onClose={cancel} />
+      <p className="dialog-help">{tr("createWithoutGitHelp")}</p>
+      <FormActions label={tr("createProject")} disabled={!canSubmit} onClose={cancel} />
     </DialogFrame>
   );
 }
@@ -657,6 +661,7 @@ export function CreateWorkspaceDialog({
   // outside them all starts a project, which can be named here.
   projectFolders?: string[];
 }) {
+  const tr = useWorkspaceT();
   const [name, setName] = useState("");
   const [projectName, setProjectName] = useState("");
   const [hostId, setHostId] = useState(hosts[0]?.id ?? "local");
@@ -668,7 +673,7 @@ export function CreateWorkspaceDialog({
     onListDirs,
     dirSuggestions,
     initialPath: initialPath ?? "~/",
-    label: "Directory path",
+    label: tr("directoryPath"),
     placeholder: "~/workspace/...",
   });
   const cancel = cancelAddDialog("dialog.add_session", onClose);
@@ -695,20 +700,25 @@ export function CreateWorkspaceDialog({
   };
 
   return (
-    <DialogFrame title="New Session" onClose={cancel} onEscape={onEscape} onSubmit={handleSubmit}>
+    <DialogFrame
+      title={tr("newSessionTitle")}
+      onClose={cancel}
+      onEscape={onEscape}
+      onSubmit={handleSubmit}
+    >
       <label className="dialog-field">
-        <span>Name</span>
+        <span>{tr("nameLabel")}</span>
         <input
           data-dialog-focus
           value={name}
           onChange={(e) => setName(e.target.value)}
-          placeholder={defaultName || "Session name…"}
+          placeholder={defaultName || tr("sessionNamePlaceholder")}
         />
       </label>
       {field}
       {newProject && (
         <label className="dialog-field">
-          <span>Project</span>
+          <span>{tr("projectLabel")}</span>
           <input
             value={projectName}
             onChange={(e) => setProjectName(e.target.value)}
@@ -718,7 +728,7 @@ export function CreateWorkspaceDialog({
       )}
       {hosts.length > 1 && (
         <label className="dialog-field">
-          <span>Host</span>
+          <span>{tr("hostLabel")}</span>
           <select value={hostId} onChange={(e) => setHostId(e.target.value)}>
             {hosts.map((h) => (
               <option key={h.id} value={h.id}>
@@ -728,7 +738,7 @@ export function CreateWorkspaceDialog({
           </select>
         </label>
       )}
-      <FormActions label="Create session" disabled={!canSubmit} onClose={cancel} />
+      <FormActions label={tr("createSession")} disabled={!canSubmit} onClose={cancel} />
     </DialogFrame>
   );
 }

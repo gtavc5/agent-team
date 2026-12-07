@@ -1,3 +1,4 @@
+import { t, useT } from "../ui/i18n/chat";
 import { memo, useMemo, useRef } from "react";
 import type { IssueModules } from "../domain/client";
 import type { SessionInfo } from "../project/BoardPage";
@@ -35,6 +36,7 @@ export function BoardFallback({
   failed?: boolean;
   retry?: () => void;
 }) {
+  const tr = useT();
   const page = useRef<HTMLDivElement>(null);
   useDialogKeys(page, { onEscape: onClose });
   return (
@@ -44,7 +46,7 @@ export function BoardFallback({
         className="board-page"
         role="dialog"
         aria-modal="true"
-        aria-label={`${projectName} objectives`}
+        aria-label={tr("objectivesAria", { name: projectName })}
         tabIndex={-1}
         onClick={(event) => event.stopPropagation()}
       >
@@ -53,7 +55,7 @@ export function BoardFallback({
           <button
             type="button"
             className="side-panel-btn bp-close"
-            aria-label="Close"
+            aria-label={tr("close")}
             data-dialog-focus
             onClick={onClose}
           >
@@ -62,13 +64,11 @@ export function BoardFallback({
         </header>
         <div className="bp-empty">
           <p role={failed ? "alert" : "status"}>
-            {failed
-              ? "Could not load objectives. Check your connection and try again."
-              : "Loading objectives…"}
+            {failed ? tr("objectivesLoadFailed") : tr("loadingObjectives")}
           </p>
           {failed && (
             <button type="button" className="btn-secondary" onClick={retry}>
-              Retry
+              {tr("retry")}
             </button>
           )}
         </div>
@@ -173,8 +173,10 @@ function WorkspaceModalsOpen({
     if (!leadId) return;
     // Add the objective to the lead's draft without replacing it.
     leaveBoard();
-    appendTextForWorkspace(leadId, (draft) =>
-      draft.trim() ? `${draft.trimEnd()}\nAbout ${objectiveId}: ` : `About ${objectiveId}: `,
+    appendTextForWorkspace(
+      leadId,
+      (draft) =>
+        `${draft.trim() ? `${draft.trimEnd()}\n` : ""}${t("aboutObjective", { id: objectiveId })}`,
     );
     const changed = openWorkspace(leadId, null);
     recordTelemetry("board.ask_lead", changed ? "switched" : "stayed");

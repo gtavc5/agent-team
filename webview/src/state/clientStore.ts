@@ -1,3 +1,5 @@
+import type { UserIdentity } from "../domain/client";
+import type { DiscussionLabel } from "../../../shared/room-targets";
 import {
   DEFAULT_USER,
   type AgentInfo,
@@ -813,7 +815,7 @@ export class ClientStore {
           });
     const config = msg.config as {
       presets?: AgentPreset[];
-      user?: typeof DEFAULT_USER;
+      user?: UserIdentity;
       models: ModelOption[];
       codexAuth?: CodexAuthState;
       commands?: CommandInfo[];
@@ -992,6 +994,7 @@ export class ClientStore {
                 ...(context !== undefined && { context }),
                 ...(effort && { effort }),
                 ...(thinking && { thinking }),
+                ...(msg.discussion ? { discussion: msg.discussion as DiscussionLabel } : {}),
               }),
         ),
       ),

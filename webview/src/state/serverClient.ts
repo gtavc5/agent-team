@@ -1,3 +1,5 @@
+import type { DiscussionRounds } from "../../../shared/room-targets";
+import { transportText } from "../ui/i18n/transport";
 import type { TracePage, TraceTarget, TraceWindow } from "../../../shared/subagent-trace";
 import type { UiDialogAnswer } from "../../../shared/ui-dialog";
 import {
@@ -336,7 +338,7 @@ export class ServerClient {
         requestId,
         expectedTurnId,
         false,
-        "Not connected. The steer request was not sent.",
+        transportText("steerDisconnected"),
       );
     }
   };
@@ -354,7 +356,7 @@ export class ServerClient {
     return new Promise<ScheduleCreateResult>((resolve) => {
       this.scheduleTracker.track(requestId, resolve);
       if (!this.send({ type: "schedule_create", workspaceId, text, runAt, agentId, requestId })) {
-        this.scheduleTracker.reject(requestId, "Not connected. Reconnect and try again.");
+        this.scheduleTracker.reject(requestId, transportText("reconnectRetry"));
       }
     });
   };
@@ -494,9 +496,18 @@ export class ServerClient {
     images?: Array<{ name: string; url: string }>,
     quote?: MessageQuote,
     source?: "composer",
+    discussionRounds?: DiscussionRounds,
   ): Promise<SendOutcome> => {
     if (this.transport.isProbing()) await this.transport.waitForProbe();
-    const data = { type: "send_message", workspaceId: wsId, content, target, images, quote };
+    const data = {
+      type: "send_message",
+      workspaceId: wsId,
+      content,
+      target,
+      images,
+      quote,
+      discussionRounds,
+    };
     if (source === "composer") {
       const origin = quote?.workspaceId;
       recordTelemetry(
@@ -515,11 +526,9 @@ export class ServerClient {
           }
         });
     if (outcome === "unknown") {
-      this.store.setLastError(
-        "Delivery is unconfirmed. Check the conversation before sending again.",
-      );
+      this.store.setLastError(transportText("deliveryUnconfirmed"));
     } else if (outcome === "not_sent") {
-      this.store.setLastError("Not connected: the message was not sent. You can retry.");
+      this.store.setLastError(transportText("deliveryNotSent"));
     }
     return outcome;
   };

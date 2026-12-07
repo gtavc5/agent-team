@@ -1,3 +1,4 @@
+import { useT } from "../ui/i18n/chat";
 import { useId, useState } from "react";
 import type { AgentInfo, ScheduleCreateResult } from "../domain/client";
 import { DialogFrame } from "../workspace/DialogFrame";
@@ -33,6 +34,7 @@ export function ScheduleDialog({
   onCreate: (text: string, runAt: number, agentId: string) => Promise<ScheduleCreateResult>;
   onClose: () => void;
 }) {
+  const tr = useT();
   const errorId = useId();
   const [text, setText] = useState(initialText);
   const [when, setWhen] = useState(() => schedulePreset("default"));
@@ -53,25 +55,25 @@ export function ScheduleDialog({
   const submit = async () => {
     if (!connected || pending || uncertain || !targetExists) return;
     if (!text.trim()) {
-      setError({ field: "text", message: "Enter a message to schedule." });
+      setError({ field: "text", message: tr("scheduleEmpty") });
       return;
     }
     if (!choices.length) {
       setError({
         field: "time",
-        message: "Choose a valid local time. This time does not exist on the selected date.",
+        message: tr("scheduleInvalid"),
       });
       return;
     }
     if (runAt === undefined) {
       setError({
         field: "time",
-        message: "This local time occurs twice. Choose the first or second occurrence.",
+        message: tr("scheduleAmbiguous"),
       });
       return;
     }
     if (runAt <= Date.now()) {
-      setError({ field: "time", message: "Choose a date and time in the future." });
+      setError({ field: "time", message: tr("schedulePast") });
       return;
     }
     setError(null);
@@ -83,14 +85,14 @@ export function ScheduleDialog({
       setUncertain(true);
       setError({
         field: "form",
-        message: "Could not confirm scheduling. Check scheduled messages before trying again.",
+        message: tr("scheduleUnknown"),
       });
     } else setError({ field: "form", message: result.message });
   };
 
   return (
     <DialogFrame
-      title="Schedule a message"
+      title={tr("scheduleTitle")}
       className="schedule-dialog"
       onClose={onClose}
       onSubmit={(event) => {
@@ -99,7 +101,7 @@ export function ScheduleDialog({
       }}
     >
       <label className="dialog-field">
-        Message
+        {tr("message")}
         <textarea
           data-dialog-focus={!hasInitialText ? "" : undefined}
           rows={4}
@@ -119,7 +121,7 @@ export function ScheduleDialog({
       </label>
       <div className="dialog-field">
         <label className="dialog-field-label" htmlFor={`${errorId}-time`}>
-          Local time {offset && <span className="schedule-tz-offset">({offset})</span>}
+          {tr("localTime")} {offset && <span className="schedule-tz-offset">({offset})</span>}
         </label>
         <input
           id={`${errorId}-time`}
@@ -131,7 +133,11 @@ export function ScheduleDialog({
           required
         />
         {choices.length > 1 && (
-          <div className="schedule-time-options" role="radiogroup" aria-label="Time occurrence">
+          <div
+            className="schedule-time-options"
+            role="radiogroup"
+            aria-label={tr("timeOccurrence")}
+          >
             {choices.map((instant, i) => (
               <label key={instant}>
                 <input
@@ -140,7 +146,7 @@ export function ScheduleDialog({
                   checked={when.occurrence === instant}
                   onChange={() => selectTime({ wall: when.wall, occurrence: instant })}
                 />
-                {i === 0 ? "First" : "Second"} ({utcOffset(instant)})
+                {i === 0 ? tr("firstOccurrence") : tr("secondOccurrence")} ({utcOffset(instant)})
               </label>
             ))}
           </div>
@@ -153,7 +159,7 @@ export function ScheduleDialog({
               className="btn-inline"
               onClick={() => selectTime(schedulePreset(pick))}
             >
-              {label}
+              {pick === "tomorrow" ? tr("tomorrowAtNine") : label}
             </button>
           ))}
         </div>
@@ -165,13 +171,13 @@ export function ScheduleDialog({
       </div>
       {(agents.length > 1 || !targetExists) && (
         <label className="dialog-field">
-          Agent
+          {tr("agentField")}{" "}
           <select
             value={targetExists ? agentId : ""}
             onChange={(e) => setAgentId(e.target.value)}
             required
           >
-            {!targetExists && <option value="">Choose an agent</option>}
+            {!targetExists && <option value="">{tr("chooseAgent")}</option>}
             {agents.map((agent) => (
               <option key={agent.id} value={agent.id}>
                 {agent.name}
@@ -187,7 +193,7 @@ export function ScheduleDialog({
       )}
       <div className="dialog-actions">
         <button type="button" className="btn-secondary" onClick={onClose}>
-          Close
+          {tr("close")}
         </button>
         <button
           type="submit"
@@ -196,7 +202,7 @@ export function ScheduleDialog({
           aria-describedby={error ? errorId : undefined}
           disabled={!connected || pending || uncertain || !targetExists}
         >
-          {pending ? "Scheduling…" : "Schedule message"}
+          {pending ? tr("scheduling") : tr("scheduleSubmit")}
         </button>
       </div>
     </DialogFrame>

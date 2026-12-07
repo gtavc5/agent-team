@@ -1,3 +1,6 @@
+import { originLabel } from "../workspace/originLabel";
+import { useT } from "../ui/i18n/chat";
+import { TargetAgentSelect } from "./TargetAgentSelect";
 import {
   memo,
   useCallback,
@@ -9,7 +12,7 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import { originLabel, type CommandInfo, type Workspace } from "../domain/client";
+import { type CommandInfo, type Workspace } from "../domain/client";
 import {
   useAgentCommands,
   useConnectionStatus,
@@ -33,7 +36,7 @@ import { useComposerDraftState } from "./useComposerDraft";
 
 const SCHEDULE_COMMAND: CommandInfo = {
   name: "schedule",
-  description: "Schedule a message for later",
+  description: "",
   argumentHint: "",
   source: "panel",
 };
@@ -87,9 +90,10 @@ export const ChatComposer = memo(function ChatComposer({
   toasts,
 }: ChatComposerProps) {
   const client = useServerClient();
+  const tr = useT();
   const { connected } = useConnectionStatus();
   const extensionUi = useServerSelector((s) => s.extensionUi);
-  const { quotedMsg, pendingImages, targetOverride, mentionTarget, hasInput, sending, uploading } =
+  const { quotedMsg, pendingImages, targetState, discussionRounds, hasInput, sending, uploading } =
     useComposerDraftState(draftStore);
   const {
     textareaRef,
@@ -101,6 +105,7 @@ export const ChatComposer = memo(function ChatComposer({
     handleSend,
   } = draftStore;
 
+  const { handleSelectTarget, setDiscussionRounds } = draftStore;
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionIdx, setMentionIdx] = useState(0);
   const [cmdQuery, setCmdQuery] = useState<string | null>(null);
@@ -127,15 +132,12 @@ export const ChatComposer = memo(function ChatComposer({
 
   const agents = workspace.agents;
   const hasAgents = agents.length > 0;
-  // The agent a Send would go to: first @mention in the draft, else the
-  // default agent. Recovery can be stopped without making Send queue.
-  const targetAgent =
-    (targetOverride && agents.find((a) => a.id === targetOverride || a.name === targetOverride)) ||
-    (mentionTarget && agents.find((a) => a.name === mentionTarget)) ||
-    agents.find((a) => a.isDefault) ||
-    agents[0] ||
-    null;
-  const targetBusy = !!targetAgent && agentQueues(targetAgent);
+  const { effectiveAgent: targetAgent, targetAgents } = targetState;
+  const multiTarget = targetAgents.length > 1;
+  const targetBusy = targetAgents.length > 0 && targetAgents.every(agentQueues);
+  const roomSendLabel = multiTarget
+    ? tr("sendTo", { name: targetAgents.map((agent) => agent.name).join(tr("roomNameSeparator")) })
+    : undefined;
   const stoppableAgents = connected
     ? agents.filter(
         (a) =>
@@ -158,7 +160,10 @@ export const ChatComposer = memo(function ChatComposer({
     ({ status }) => status === "scheduled" || status === "due_waiting" || status === "missed",
   );
   const composerCommands = scheduleAvailable
-    ? [...commands.filter((command) => command.name !== SCHEDULE_COMMAND.name), SCHEDULE_COMMAND]
+    ? [
+        ...commands.filter((command) => command.name !== SCHEDULE_COMMAND.name),
+        { ...SCHEDULE_COMMAND, description: tr("scheduleLater") },
+      ]
     : commands;
   const filteredCmds = composerCommands.filter((c) => {
     if (cmdQuery === null) return false;
@@ -220,7 +225,7 @@ export const ChatComposer = memo(function ChatComposer({
 
   const canSend = hasInput || pendingImages.length > 0;
   const showPrimary = !targetBusy || canSend || sending || uploading;
-  const primaryLabel = uploading ? "Uploading..." : targetBusy ? "Queue" : "Send";
+  const primaryLabel = uploading ? tr("uploading") : targetBusy ? tr("queue") : tr("send");
 
   const handleKeyDown = (e: KeyboardEvent) => {
     if (isImeKeyEvent(e, composingRef.current, compositionEndTsRef.current)) return;
@@ -275,7 +280,7 @@ export const ChatComposer = memo(function ChatComposer({
             {...telemetryTarget("chat.jump_latest")}
             onClick={onJumpToLatest}
           >
-            Jump to latest ↓
+            {tr("jumpToLatest")}
           </button>
         )}
       </div>
@@ -284,7 +289,7 @@ export const ChatComposer = memo(function ChatComposer({
           const canJump = (quotedMsg.wsId ?? workspace.id) === workspace.id;
           const QuotePreview = canJump ? "button" : "div";
           const author =
-            quoteAgent?.name ?? (quotedMsg.from ? originLabel(quotedMsg.from) : "User");
+            quoteAgent?.name ?? (quotedMsg.from ? originLabel(quotedMsg.from) : tr("userFallback"));
           const preview =
             quotedMsg.content.slice(0, 100) + (quotedMsg.content.length > 100 ? "..." : "");
           return (
@@ -293,9 +298,9 @@ export const ChatComposer = memo(function ChatComposer({
                 className="quote-bar-content"
                 {...(canJump && {
                   type: "button" as const,
-                  title: "Jump to quoted message",
+                  title: tr("jumpQuoted"),
                   ...telemetryTarget("chat.quote_jump"),
-                  "aria-label": `Jump to quoted message from ${author}: ${preview}`,
+                  "aria-label": tr("jumpQuotedFrom", { author, preview }),
                   onClick: () => onJumpToMessage(quotedMsg.id),
                 })}
               >
@@ -314,7 +319,7 @@ export const ChatComposer = memo(function ChatComposer({
               <button
                 type="button"
                 className="quote-bar-close"
-                title="Remove quote"
+                title={tr("removeQuote")}
                 onClick={removeQuote}
               >
                 ✕
@@ -377,6 +382,27 @@ export const ChatComposer = memo(function ChatComposer({
         placement="aboveEditor"
         dismiss={client.dismissNotice}
       />
+      {roomSendLabel && (
+        <div className="room-composer-meta">
+          <span title={roomSendLabel}>{roomSendLabel}</span>
+          <button
+            type="button"
+            className="btn-inline"
+            disabled={projectSealed}
+            onClick={() =>
+              setDiscussionRounds(discussionRounds === 0 ? 1 : discussionRounds === 1 ? 2 : 0)
+            }
+          >
+            {tr(
+              discussionRounds === 0
+                ? "noCrossReview"
+                : discussionRounds === 1
+                  ? "crossReviewOne"
+                  : "crossReviewTwo",
+            )}
+          </button>
+        </div>
+      )}
       <div className="input-row">
         <input
           ref={fileInputRef}
@@ -390,8 +416,8 @@ export const ChatComposer = memo(function ChatComposer({
           className="btn-attach"
           onClick={() => fileInputRef.current?.click()}
           disabled={!hasAgents || projectSealed}
-          title="Attach image"
-          aria-label="Attach image"
+          title={tr("attachImage")}
+          aria-label={tr("attachImage")}
         >
           <Icon name="attach" />
         </button>
@@ -400,12 +426,21 @@ export const ChatComposer = memo(function ChatComposer({
             type="button"
             className="btn-schedule"
             onClick={() => openSchedule("button")}
-            title="Schedule a message (/schedule)"
-            aria-label="Schedule a message"
+            title={tr("scheduleTooltip")}
+            aria-label={tr("scheduleTitle")}
           >
             <Icon name="clock" />
           </button>
         )}
+        <TargetAgentSelect
+          key={`target-${workspace.id}`}
+          agents={workspace.agents}
+          effectiveAgent={targetState.effectiveAgent}
+          lockedAgent={targetState.lockedAgent}
+          isMentionOverride={targetState.isMentionOverride}
+          disabled={!hasAgents || projectSealed}
+          onSelectTarget={handleSelectTarget}
+        />
         <textarea
           ref={textareaRef}
           className="chat-input"
@@ -432,14 +467,14 @@ export const ChatComposer = memo(function ChatComposer({
           disabled={!hasAgents || projectSealed}
           placeholder={
             projectSealed
-              ? "Project sealed (read-only)"
+              ? tr("projectSealed")
               : window.matchMedia?.(PHONE).matches
                 ? agents.length > 1
-                  ? "Message, or @ an agent"
-                  : "Message, or / for commands"
+                  ? tr("messageOrMention")
+                  : tr("messageOrCommands")
                 : agents.length > 1
-                  ? "Type / for commands, @ to mention an agent..."
-                  : "Type / for commands, or send a message..."
+                  ? tr("typeCommandsMention")
+                  : tr("typeCommandsSend")
           }
           rows={1}
         />
@@ -451,7 +486,7 @@ export const ChatComposer = memo(function ChatComposer({
             disabled={!connected || projectSealed}
             onAction={(type, id) => {
               if (!client.actOnSchedule(type, workspace.id, id)) {
-                client.showError("Not connected. Reconnect and try again.");
+                client.showError(tr("reconnectRetry"));
               }
             }}
           />
@@ -471,11 +506,12 @@ export const ChatComposer = memo(function ChatComposer({
             aria-busy={sending || uploading || undefined}
             aria-label={primaryLabel}
             title={
-              targetBusy
-                ? `Queue message for ${targetAgent.name}`
+              roomSendLabel ??
+              (targetBusy && targetAgent
+                ? tr("busyNext", { name: targetAgent.name })
                 : targetAgent && agents.length > 1
-                  ? `Send to ${targetAgent.name}`
-                  : "Send"
+                  ? tr("sendTo", { name: targetAgent.name })
+                  : tr("send"))
             }
           >
             <span className="btn-text">{primaryLabel}</span>

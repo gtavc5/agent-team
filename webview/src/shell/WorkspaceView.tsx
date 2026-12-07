@@ -1,3 +1,6 @@
+import { LazyOverlay } from "../workspace/LazyOverlay";
+import { tPanel } from "../ui/i18n/panels";
+import { useT, t } from "../ui/i18n/chat";
 import {
   memo,
   useCallback,
@@ -25,7 +28,8 @@ import { AgentsPanel, type AgentsPanelActions } from "../panels/AgentsPanel";
 import { FilesPanel, type CodeQuote } from "../panels/FilesPanel";
 import { Rail, type RailItem } from "../panels/Rail";
 import { workCount } from "../panels/SessionTasks";
-import { SessionStats } from "../panels/SessionStats";
+const loadSessionStats = () =>
+  import("../panels/SessionStats").then(({ SessionStats }) => ({ default: SessionStats }));
 import { SidePanel } from "../panels/SidePanel";
 import {
   fileRoots,
@@ -160,6 +164,7 @@ function sameAgentsPanelSessions(a: Workspace[], b: Workspace[]): boolean {
           w.pr === other.pr &&
           w.projectLink === other.projectLink &&
           w.awaitsUser === other.awaitsUser &&
+          w.awaitsUserPrompt === other.awaitsUserPrompt &&
           w.lastMessageAt === other.lastMessageAt &&
           w.createdAt === other.createdAt &&
           (w.agents === other.agents ||
@@ -235,6 +240,7 @@ function AgentsPanelHost({
   overview: boolean;
   chrome: ReturnType<typeof useWorkspacePanels>["listChrome"];
 }) {
+  const tr = useT();
   const sessions = useServerSelector(
     (s) => agentsPanelSessions(activeWsId, s.workspaces, project),
     sameAgentsPanelSessions,
@@ -245,7 +251,7 @@ function AgentsPanelHost({
   );
   return (
     <SidePanel
-      title="Agents"
+      title={tr("agents")}
       subtitle={scopeSummary(sessions, overview ? project : undefined)}
       {...chrome}
     >
@@ -318,6 +324,7 @@ export const WorkspaceView = memo(function WorkspaceView({
   shellActionsRef,
 }: WorkspaceViewProps) {
   const client = useServerClient();
+  const tr = useT();
   const activeWs = useWorkspace(activeWsId);
   const activeProject = useProject(activeWs?.projectLink?.projectId);
   const { connected, snapshotReady, connectionEpoch } = useConnectionStatus();
@@ -360,6 +367,7 @@ export const WorkspaceView = memo(function WorkspaceView({
   const draftStore = useComposerDraftController({
     workspaceId: activeWsId,
     selectedWsId,
+    agents: activeWs?.agents,
     hasComposer: !!activeWs,
     sealed: projectSealed,
     sendMessage: client.sendMessage,
@@ -629,13 +637,13 @@ export const WorkspaceView = memo(function WorkspaceView({
                   return (
                     <span
                       className="panel-title"
-                      title={isLead ? `${activeProject.name} (lead)` : titleText}
+                      title={isLead ? tr("headerLead", { name: activeProject.name }) : titleText}
                     >
                       <span className="clip">{titleText}</span>
                       {isLead && (
                         <>
                           {" "}
-                          <span className="task-role-tag">lead</span>
+                          <span className="task-role-tag">{tr("leadTag")}</span>
                         </>
                       )}
                     </span>
@@ -644,7 +652,7 @@ export const WorkspaceView = memo(function WorkspaceView({
                 <button
                   className="agents-chip"
                   aria-pressed={openPanel === "agents"}
-                  title="Agents and sessions"
+                  title={tr("agentsAndSessions")}
                   {...telemetryTarget(openPanel === "agents" ? "panel.close" : "panel.agents")}
                   onClick={() => togglePanel("agents")}
                 >
@@ -659,7 +667,7 @@ export const WorkspaceView = memo(function WorkspaceView({
                   <span className="agents-chip-label">
                     {activeWs.agents.length > 1 ? (
                       <>
-                        <span>{activeWs.agents.length} agents</span>{" "}
+                        <span>{tr("agentCount", { count: activeWs.agents.length })}</span>{" "}
                         <span className="agents-chip-status">
                           {chipStatus(activeWs, connected)}
                         </span>
@@ -680,7 +688,7 @@ export const WorkspaceView = memo(function WorkspaceView({
                 <GitBar git={activeWs.git ?? null} pr={activeWs.pr ?? null} />
                 {projectSealed && (
                   <span className="sealed-badge" title={activeProject?.sealedReason ?? undefined}>
-                    Sealed (read-only)
+                    {tr("sealedReadOnly")}
                   </span>
                 )}
                 <span className="ws-info-spacer" />
@@ -703,33 +711,38 @@ export const WorkspaceView = memo(function WorkspaceView({
                 activeWs.projectLink?.role !== "lead" ? (
                   <button
                     className="btn-ghost ws-archive-btn"
-                    title="Archive: unload history from memory and stop idle sessions"
+                    title={tr("archiveTitle")}
                     disabled={isAnyRunning}
                     onClick={() => client.archiveWorkspace(activeWs.id)}
                   >
-                    Archive
+                    {tr("archive")}
                   </button>
                 ) : null}
               </div>
               {projectSealed && (
                 <div className="sealed-banner" role="status">
-                  This project is sealed. History, objectives, issues and notes are read-only.
-                  {activeProject?.sealedReason ? ` Reason: ${activeProject.sealedReason}` : ""}
+                  {tr("sealedBanner")}
+                  {activeProject?.sealedReason
+                    ? tr("reason", { reason: activeProject.sealedReason })
+                    : ""}
                 </div>
               )}
               {activeWs.archivedAt != null && (
                 <div className="archived-banner">
                   <span>
-                    Archived {formatRelative(activeWs.archivedAt)}
-                    {archiveAfterDays > 0 ? `, idle for over ${archiveAfterDays} days` : ""}.
-                    Sending a message restores it.
+                    {archiveAfterDays > 0
+                      ? tr("archivedNoticeIdle", {
+                          time: formatRelative(activeWs.archivedAt),
+                          days: archiveAfterDays,
+                        })
+                      : tr("archivedNotice", { time: formatRelative(activeWs.archivedAt) })}
                   </span>
                   {!projectSealed && (
                     <button
                       className="btn-inline"
                       onClick={() => client.unarchiveWorkspace(activeWs.id)}
                     >
-                      Restore
+                      {tr("restore")}
                     </button>
                   )}
                 </div>
@@ -775,8 +788,8 @@ export const WorkspaceView = memo(function WorkspaceView({
                           return (
                             <div className="empty-state">
                               {activeWs.agents.length === 0
-                                ? "Add an agent to get started."
-                                : "Send a message to start working."}
+                                ? tr("addAgentStart")
+                                : tr("sendMessageStart")}
                             </div>
                           );
                         }
@@ -814,6 +827,14 @@ export const WorkspaceView = memo(function WorkspaceView({
                                   prev.kind === "agent" &&
                                   !!msg.turnId &&
                                   msg.turnId === prev.turnId;
+                                const nextMsg = msgs[i + 1];
+                                const isTurnTail = !(
+                                  nextMsg &&
+                                  msg.kind === "agent" &&
+                                  nextMsg.kind === "agent" &&
+                                  msg.turnId &&
+                                  nextMsg.turnId === msg.turnId
+                                );
                                 const item = (
                                   <MessageItem
                                     user={user}
@@ -858,6 +879,10 @@ export const WorkspaceView = memo(function WorkspaceView({
                                     composerHasDraft={draftStore.composerHasDraft}
                                     onLoadDetails={onLoadDetails}
                                     onOpenWorkspace={openWorkspace}
+                                    onMentionAgent={
+                                      projectSealed ? undefined : draftStore.handleMentionAgent
+                                    }
+                                    isTurnTail={isTurnTail}
                                   />
                                 );
                                 const from = msg.from?.workspaceId;
@@ -915,9 +940,7 @@ export const WorkspaceView = memo(function WorkspaceView({
               <span>Agent Team</span>
             </div>
             <div className="empty-state">
-              {!hasAnyWorkspaces
-                ? "No workspaces yet. Click + to create one."
-                : "Select a workspace."}
+              {!hasAnyWorkspaces ? tr("noWorkspaces") : tr("selectWorkspace")}
             </div>
           </>
         )}
@@ -935,7 +958,11 @@ export const WorkspaceView = memo(function WorkspaceView({
         />
       )}
       {files && openPanel === "files" && (
-        <SidePanel title="Files" subtitle={activeProject?.name ?? activeWs?.name} {...filesChrome}>
+        <SidePanel
+          title={tr("files")}
+          subtitle={activeProject?.name ?? activeWs?.name}
+          {...filesChrome}
+        >
           <FilesPanelHost
             activeWsId={activeWsId}
             project={activeProject}
@@ -948,7 +975,7 @@ export const WorkspaceView = memo(function WorkspaceView({
         </SidePanel>
       )}
       {activeWs && openPanel === "changes" && (
-        <SidePanel title="Changes" subtitle={activeWs.name} {...filesChrome}>
+        <SidePanel title={tr("changes")} subtitle={activeWs.name} {...filesChrome}>
           <FilesPanelHost
             activeWsId={activeWsId}
             project={activeProject}
@@ -965,8 +992,25 @@ export const WorkspaceView = memo(function WorkspaceView({
         </SidePanel>
       )}
       {activeWs && openPanel === "stats" && (
-        <SidePanel key={activeWs.id} title="Session stats" subtitle={activeWs.name} {...listChrome}>
-          <SessionStats workspaceId={activeWs.id} connected={connected} agents={activeWs.agents} />
+        <SidePanel
+          key={activeWs.id}
+          title={tr("sessionStats")}
+          subtitle={activeWs.name}
+          {...listChrome}
+        >
+          <LazyOverlay
+            loader={loadSessionStats}
+            properties={{ workspaceId: activeWs.id, connected, agents: activeWs.agents }}
+            loading={<p role="status">{tPanel("statsLoading")}</p>}
+            error={(retry) => (
+              <p role="alert">
+                {tPanel("statsLoadFailed")}{" "}
+                <button className="btn-inline" onClick={retry}>
+                  {tr("retry")}
+                </button>
+              </p>
+            )}
+          />
         </SidePanel>
       )}
       {activeWs && (
@@ -996,7 +1040,7 @@ export const WorkspaceView = memo(function WorkspaceView({
                   scheduleDialog.sourceDraft,
                 );
               }
-              setNotice(`Message scheduled for ${formatScheduleTime(result.runAt)}.`);
+              setNotice(tr("messageScheduledFor", { time: formatScheduleTime(result.runAt) }));
             }
             return result;
           }}
@@ -1066,12 +1110,12 @@ function usePageAttended(): boolean {
 }
 
 function chipLabel(ws: Workspace, connected: boolean): string {
-  if (ws.agents.length === 0) return "No agents";
+  if (ws.agents.length === 0) return t("noAgents");
   return pillLabel(ws.agents[0], connected);
 }
 
 function chipStatus(ws: Workspace, connected: boolean): string {
-  if (!connected) return "offline";
+  if (!connected) return t("offline");
   return stateSummary(
     ws.agents.map((a) => {
       const s = agentState(a);
