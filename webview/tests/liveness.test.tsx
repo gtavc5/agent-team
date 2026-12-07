@@ -1,9 +1,20 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { StrictMode, type ReactNode } from "react";
 import { act } from "@testing-library/react";
-import { PROBE_TIMEOUT_MS, HEARTBEAT_MS, HIDDEN_FLUSH_MS } from "../src/state/serverClient";
+import {
+  PROBE_TIMEOUT_MS,
+  HEARTBEAT_MS,
+  HIDDEN_FLUSH_MS,
+  ServerClient,
+} from "../src/state/serverClient";
 import { RECONNECT_DELAY_MS, WsTransport, resolveWsUrl } from "../src/state/wsTransport";
-import { type Message, type StreamEvent, type Workspace } from "../src/domain/client";
+import {
+  AUTO_RELOAD,
+  AUTO_RELOAD_TARGET,
+  type Message,
+  type StreamEvent,
+  type Workspace,
+} from "../src/domain/client";
 import { FakeSocket, initFrame, messagePage } from "./fakeSocket";
 import {
   message,
@@ -497,5 +508,125 @@ describe("history pages", () => {
       queued: false,
       unread: 3,
     });
+  });
+});
+
+describe("buildId auto-reload", () => {
+  const originalLocation = window.location;
+  let reloadMock: ReturnType<typeof vi.fn>;
+
+  function setBuildMeta(buildId: string | null) {
+    document.querySelector('meta[name="yaat-build"]')?.remove();
+    if (buildId !== null) {
+      const meta = document.createElement("meta");
+      meta.setAttribute("name", "yaat-build");
+      meta.setAttribute("content", buildId);
+      document.head.appendChild(meta);
+    }
+  }
+
+  beforeEach(() => {
+    sessionStorage.clear();
+    setBuildMeta(null);
+    reloadMock = vi.fn();
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: { ...originalLocation, reload: reloadMock },
+    });
+  });
+
+  afterEach(() => {
+    setBuildMeta(null);
+    sessionStorage.clear();
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: originalLocation,
+    });
+  });
+
+  it("reloads immediately on cold start when HTML buildId differs from first init buildId", () => {
+    setBuildMeta("build-old");
+    const client = new ServerClient({ mode: "live" });
+    client.handleServerMessage({ ...initFrame([W]), buildId: "build-new" });
+
+    expect(reloadMock).toHaveBeenCalledTimes(1);
+    expect(sessionStorage.getItem(AUTO_RELOAD)).toBe("1");
+    expect(sessionStorage.getItem(AUTO_RELOAD_TARGET)).toBe("build-new");
+    expect(client.getState().workspaces).toEqual([]);
+  });
+
+  it("prevents an infinite reload loop when stale HTML persists after reloading for the same target, and resets once matched", () => {
+    setBuildMeta("build-old");
+    sessionStorage.setItem(AUTO_RELOAD_TARGET, "build-new");
+
+    const staleClient = new ServerClient({ mode: "live" });
+    staleClient.handleServerMessage({ ...initFrame([W]), buildId: "build-new" });
+
+    expect(reloadMock).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem(AUTO_RELOAD)).toBeNull();
+    expect(sessionStorage.getItem(AUTO_RELOAD_TARGET)).toBe("build-new");
+    expect(staleClient.getState().workspaces).toEqual([W]);
+
+    // A later deploy to a newer build still triggers a single reload attempt.
+    staleClient.handleServerMessage({ ...initFrame([W]), buildId: "build-newer" });
+    expect(reloadMock).toHaveBeenCalledTimes(1);
+    expect(sessionStorage.getItem(AUTO_RELOAD)).toBe("1");
+    expect(sessionStorage.getItem(AUTO_RELOAD_TARGET)).toBe("build-newer");
+
+    // Rolling back to the already-loaded HTML buildId does not reload and clears the loop guard.
+    reloadMock.mockClear();
+    sessionStorage.removeItem(AUTO_RELOAD);
+    sessionStorage.setItem(AUTO_RELOAD_TARGET, "build-new");
+    const rollbackClient = new ServerClient({ mode: "live" });
+    rollbackClient.handleServerMessage({ ...initFrame([W]), buildId: "build-new" });
+    rollbackClient.handleServerMessage({ ...initFrame([W]), buildId: "build-old" });
+    expect(reloadMock).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem(AUTO_RELOAD_TARGET)).toBeNull();
+
+    // Once the served HTML matches the server buildId, the loop guard clears.
+    reloadMock.mockClear();
+    sessionStorage.removeItem(AUTO_RELOAD);
+    sessionStorage.setItem(AUTO_RELOAD_TARGET, "build-newer");
+    setBuildMeta("build-newer");
+    const freshClient = new ServerClient({ mode: "live" });
+    freshClient.handleServerMessage({ ...initFrame([W]), buildId: "build-newer" });
+
+    expect(reloadMock).not.toHaveBeenCalled();
+    expect(sessionStorage.getItem(AUTO_RELOAD_TARGET)).toBeNull();
+    expect(freshClient.getState().workspaces).toEqual([W]);
+  });
+
+  it("avoids an unguarded reload loop when sessionStorage throws on stale HTML", () => {
+    setBuildMeta("build-old");
+    const setItemSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("QuotaExceededError");
+    });
+    try {
+      const client = new ServerClient({ mode: "live" });
+      client.handleServerMessage({ ...initFrame([W]), buildId: "build-new" });
+
+      expect(reloadMock).not.toHaveBeenCalled();
+      expect(client.getState().workspaces).toEqual([W]);
+    } finally {
+      setItemSpy.mockRestore();
+    }
+  });
+
+  it("does not reload on first connect when HTML buildId matches or is absent, and still reloads on subsequent mismatch", () => {
+    for (const initialMeta of ["build-1", null, ""]) {
+      reloadMock.mockClear();
+      sessionStorage.clear();
+      setBuildMeta(initialMeta);
+
+      const client = new ServerClient({ mode: "live" });
+      client.handleServerMessage({ ...initFrame([W]), buildId: "build-1" });
+      expect(reloadMock).not.toHaveBeenCalled();
+      expect(client.getState().workspaces).toEqual([W]);
+
+      client.handleServerMessage({ ...initFrame([W]), buildId: "build-2" });
+      expect(reloadMock).toHaveBeenCalledTimes(1);
+      expect(sessionStorage.getItem(AUTO_RELOAD)).toBe("1");
+      expect(sessionStorage.getItem(AUTO_RELOAD_TARGET)).toBe("build-2");
+    }
   });
 });

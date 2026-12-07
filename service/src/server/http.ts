@@ -66,8 +66,8 @@ const GZIP_EXTS = new Set([".js", ".css", ".html", ".json", ".svg", ".webmanifes
 export class HttpHandler {
   // Pre-compressed static assets (the JS bundle is ~600 KB raw; gzip is
   // roughly a quarter of that). Cached by path + mtime.
-  private gzipCache = new Map<string, { mtimeMs: number; data: Buffer }>();
-  private cachedBuildId: string | null = null;
+  private gzipCache = new Map<string, { mtimeMs: number; data: Buffer; buildId?: string }>();
+  private cachedBuildId: { mtimeMs: number; id: string } | null = null;
 
   constructor(
     private auth: Auth,
@@ -236,6 +236,7 @@ export class HttpHandler {
       const extension = path.extname(target);
       const ext = upload ? extension.toLowerCase() : extension;
       res.setHeader("Content-Type", MIME[ext] ?? "application/octet-stream");
+      const isIndexHtml = !upload && (pathname === "/" || pathname === "/index.html");
       if (upload) {
         if (url.searchParams.get("download") === "1") {
           const name = path.win32
@@ -255,6 +256,8 @@ export class HttpHandler {
       } else if (pathname === "/sw.js") {
         res.setHeader("Cache-Control", "no-cache");
         res.setHeader("Service-Worker-Allowed", "./");
+      } else if (isIndexHtml || pathname === "/manifest.webmanifest") {
+        res.setHeader("Cache-Control", "no-cache");
       } else if (pathname.startsWith("/assets/")) {
         // Everything under assets/ is content-hashed by Vite (JS, CSS, fonts).
         res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
@@ -262,6 +265,10 @@ export class HttpHandler {
         // Not content-hashed, so not immutable; a day spares the home-screen
         // app a re-download on every cold start.
         res.setHeader("Cache-Control", "public, max-age=86400");
+      }
+      if (isIndexHtml) {
+        this.serveIndexHtml(target, req.headers["accept-encoding"], res);
+        return;
       }
       const gz = !upload && this.gzipped(target, ext, req.headers["accept-encoding"]);
       if (gz) {
@@ -358,14 +365,19 @@ export class HttpHandler {
   // Identifies the served bundle; a client that reconnects and sees a
   // different id reloads itself (home-screen apps never reload on their own).
   buildId(): string {
-    if (this.cachedBuildId) return this.cachedBuildId;
+    const indexPath = path.join(this.webDir, "index.html");
     try {
-      const html = fs.readFileSync(path.join(this.webDir, "index.html"), "utf-8");
-      this.cachedBuildId = crypto.createHash("sha1").update(html).digest("hex").slice(0, 12);
+      const mtimeMs = fs.statSync(indexPath).mtimeMs;
+      if (this.cachedBuildId && this.cachedBuildId.mtimeMs === mtimeMs) {
+        return this.cachedBuildId.id;
+      }
+      const html = fs.readFileSync(indexPath, "utf-8");
+      const id = crypto.createHash("sha1").update(html).digest("hex").slice(0, 12);
+      this.cachedBuildId = { mtimeMs, id };
+      return id;
     } catch {
-      this.cachedBuildId = String(process.pid);
+      return String(process.pid);
     }
-    return this.cachedBuildId;
   }
 
   // File preview: a view (listing, text, or what kind of file it is) as JSON,
@@ -630,16 +642,41 @@ export class HttpHandler {
     });
   }
 
+  private serveIndexHtml(
+    target: string,
+    acceptEncoding: string | string[] | undefined,
+    res: http.ServerResponse,
+  ): void {
+    const buildId = this.buildId();
+    res.setHeader("Vary", "Accept-Encoding");
+    if (acceptsGzip(acceptEncoding)) {
+      const mtimeMs = fs.statSync(target).mtimeMs;
+      const cached = this.gzipCache.get(target);
+      if (cached && cached.mtimeMs === mtimeMs && cached.buildId === buildId) {
+        res.setHeader("Content-Encoding", "gzip");
+        res.setHeader("Content-Length", cached.data.length);
+        res.end(cached.data);
+        return;
+      }
+      const body = Buffer.from(injectBuildId(fs.readFileSync(target, "utf-8"), buildId), "utf-8");
+      const gz = zlib.gzipSync(body, { level: 6 });
+      this.gzipCache.set(target, { mtimeMs, data: gz, buildId });
+      res.setHeader("Content-Encoding", "gzip");
+      res.setHeader("Content-Length", gz.length);
+      res.end(gz);
+      return;
+    }
+    const body = Buffer.from(injectBuildId(fs.readFileSync(target, "utf-8"), buildId), "utf-8");
+    res.setHeader("Content-Length", body.length);
+    res.end(body);
+  }
+
   private gzipped(
     file: string,
     ext: string,
     acceptEncoding: string | string[] | undefined,
   ): Buffer | null {
-    if (!GZIP_EXTS.has(ext)) return null;
-    const accept = Array.isArray(acceptEncoding)
-      ? acceptEncoding.join(",")
-      : (acceptEncoding ?? "");
-    if (!/\bgzip\b/.test(accept)) return null;
+    if (!GZIP_EXTS.has(ext) || !acceptsGzip(acceptEncoding)) return null;
     const mtimeMs = fs.statSync(file).mtimeMs;
     const cached = this.gzipCache.get(file);
     if (cached && cached.mtimeMs === mtimeMs) return cached.data;
@@ -647,6 +684,22 @@ export class HttpHandler {
     this.gzipCache.set(file, { mtimeMs, data });
     return data;
   }
+}
+
+function acceptsGzip(acceptEncoding: string | string[] | undefined): boolean {
+  const accept = Array.isArray(acceptEncoding) ? acceptEncoding.join(",") : (acceptEncoding ?? "");
+  return /\bgzip\b/.test(accept);
+}
+
+function injectBuildId(html: string, buildId: string): string {
+  const tag = `<meta name="yaat-build" content="${buildId}" />`;
+  if (/<head(?:\s[^>]*)?>/i.test(html)) {
+    return html.replace(/<head(?:\s[^>]*)?>/i, (match) => `${match}\n    ${tag}`);
+  }
+  if (/<html(?:\s[^>]*)?>/i.test(html)) {
+    return html.replace(/<html(?:\s[^>]*)?>/i, (match) => `${match}<head>${tag}</head>`);
+  }
+  return `${tag}${html}`;
 }
 
 function collectBody(

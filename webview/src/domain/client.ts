@@ -271,6 +271,9 @@ export interface HostInfo {
 // Set before the page reloads itself for a new build: nobody asked for that
 // load, so it is no sign that someone is at the screen.
 export const AUTO_RELOAD = "agentTeamAutoReload";
+// Tracks the target buildId of the last auto-reload so a proxy serving stale
+// HTML cannot trap the client in an infinite reload loop.
+export const AUTO_RELOAD_TARGET = "agentTeamAutoReloadTarget";
 
 export interface Workspace {
   id: string;

@@ -2,6 +2,7 @@ import type { TracePage, TraceTarget, TraceWindow } from "../../../shared/subage
 import type { UiDialogAnswer } from "../../../shared/ui-dialog";
 import {
   AUTO_RELOAD,
+  AUTO_RELOAD_TARGET,
   type CancelQueuedOutcome,
   type Message,
   type MessageQuote,
@@ -42,6 +43,12 @@ function detectMode(): ServerClientMode {
   return "live";
 }
 
+function readHtmlBuildId(): string | null {
+  if (typeof document === "undefined") return null;
+  const value = document.querySelector('meta[name="yaat-build"]')?.getAttribute("content")?.trim();
+  return value || null;
+}
+
 export class ServerClient {
   readonly store: ClientStore;
   private readonly mode: ServerClientMode;
@@ -51,7 +58,8 @@ export class ServerClient {
   private readonly steerTracker: SteerQueuedTracker;
   private readonly scheduleTracker = new ScheduleCreateTracker();
   private readonly traceTracker = new TraceTracker();
-  private buildId: string | null = null;
+  private readonly htmlBuildId: string | null = readHtmlBuildId();
+  private buildId: string | null = this.htmlBuildId;
   private sendReceipt = false;
   private stopped = true;
 
@@ -127,17 +135,37 @@ export class ServerClient {
     switch (msg.type) {
       case "init": {
         this.sendReceipt = msg.sendReceipt === true;
-        const buildId = msg.buildId as string | undefined;
-        if (buildId && this.buildId && this.buildId !== buildId) {
-          // The server was redeployed while we were connected; pick up the
-          // new bundle instead of running stale code against it.
+        const buildId = typeof msg.buildId === "string" && msg.buildId ? msg.buildId : undefined;
+        if (buildId && this.buildId && this.buildId !== buildId && this.htmlBuildId !== buildId) {
+          let lastReloadTarget: string | null = null;
           try {
-            sessionStorage.setItem(AUTO_RELOAD, "1");
+            lastReloadTarget = sessionStorage.getItem(AUTO_RELOAD_TARGET);
           } catch {}
-          window.location.reload();
-          return;
+          if (lastReloadTarget !== buildId) {
+            // The server was redeployed while we were connected (or a cached
+            // HTML shell is stale); pick up the new bundle instead of running
+            // stale code against it. Require the loop guard to persist when an
+            // HTML buildId is present so blocked storage cannot loop forever.
+            let persisted = false;
+            try {
+              sessionStorage.setItem(AUTO_RELOAD_TARGET, buildId);
+              persisted = true;
+              sessionStorage.setItem(AUTO_RELOAD, "1");
+            } catch {}
+            if (persisted || this.htmlBuildId === null) {
+              window.location.reload();
+              return;
+            }
+          }
         }
-        if (buildId) this.buildId = buildId;
+        if (buildId) {
+          this.buildId = buildId;
+          if (this.htmlBuildId === null || this.htmlBuildId === buildId) {
+            try {
+              sessionStorage.removeItem(AUTO_RELOAD_TARGET);
+            } catch {}
+          }
+        }
         const config = msg.config as { telemetryEnabled?: boolean };
         configureTelemetry(config.telemetryEnabled === true);
         this.store.applyFrame(msg, this.transport.getEpoch());

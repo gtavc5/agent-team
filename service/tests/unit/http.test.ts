@@ -70,7 +70,8 @@ beforeAll(async () => {
   uploads = path.join(base, "state", "uploads");
   fs.mkdirSync(path.join(web, "assets"), { recursive: true });
   fs.mkdirSync(uploads, { recursive: true });
-  fs.writeFileSync(path.join(web, "index.html"), "<html>app</html>");
+  fs.writeFileSync(path.join(web, "index.html"), "<html><head></head><body>app</body></html>");
+  fs.writeFileSync(path.join(web, "manifest.webmanifest"), '{"name":"YAAT"}');
   fs.writeFileSync(path.join(web, "assets", "app.js"), "console.log('a');".repeat(200));
   fs.writeFileSync(path.join(web, "logo.png"), "png-bytes");
   authConfig = { ...AUTH };
@@ -377,13 +378,63 @@ describe("static files", () => {
     expect(zlib.gunzipSync(response.body)).toEqual(bytes);
   });
 
-  it("serves the SPA and hashes its build without leaving the web root", async () => {
-    const root = await authenticated("/");
-    expect(text(root)).toBe("<html>app</html>");
-    expect(root.headers["content-type"]).toBe("text/html; charset=utf-8");
-    expect(handler.buildId()).toBe(
-      crypto.createHash("sha1").update(root.body).digest("hex").slice(0, 12),
-    );
+  it("serves the SPA with no-cache, injected buildId (plain and gzip), and hashes its build without leaving the web root", async () => {
+    const rawHtml = read(path.join(web, "index.html"));
+    const expectedBuildId = crypto.createHash("sha1").update(rawHtml).digest("hex").slice(0, 12);
+    expect(handler.buildId()).toBe(expectedBuildId);
+    expect(handler.buildId()).toBe(expectedBuildId);
+
+    const expectedMeta = `<meta name="yaat-build" content="${expectedBuildId}" />`;
+    for (const route of ["/", "/index.html"]) {
+      const plain = await authenticated(route);
+      expect(plain.status).toBe(200);
+      expect(plain.headers).toMatchObject({
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-cache",
+        vary: "Accept-Encoding",
+        "content-length": String(plain.body.length),
+      });
+      expect(plain.headers["content-encoding"]).toBeUndefined();
+      expect(text(plain)).toContain(expectedMeta);
+      expect(text(plain)).toContain("<body>app</body>");
+
+      const packed = await authenticated(route, { headers: { "Accept-Encoding": "br, gzip" } });
+      expect(packed.status).toBe(200);
+      expect(packed.headers).toMatchObject({
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-cache",
+        "content-encoding": "gzip",
+        vary: "Accept-Encoding",
+        "content-length": String(packed.body.length),
+      });
+      expect(zlib.gunzipSync(packed.body).toString("utf-8")).toBe(text(plain));
+    }
+
+    const manifest = await request("/manifest.webmanifest");
+    expect(manifest.status).toBe(200);
+    expect(manifest.headers["cache-control"]).toBe("no-cache");
+
+    // Rebuilding index.html on disk refreshes both buildId() and the injected plain/gzip HTML.
+    const indexPath = path.join(web, "index.html");
+    const rebuiltHtml = "<html><head></head><body>app-v2</body></html>";
+    const rebuiltBuildId = crypto.createHash("sha1").update(rebuiltHtml).digest("hex").slice(0, 12);
+    const rebuiltMeta = `<meta name="yaat-build" content="${rebuiltBuildId}" />`;
+    try {
+      fs.writeFileSync(indexPath, rebuiltHtml);
+      const later = new Date(Date.now() + 10_000);
+      fs.utimesSync(indexPath, later, later);
+      expect(handler.buildId()).toBe(rebuiltBuildId);
+      const plainV2 = await authenticated("/");
+      expect(text(plainV2)).toContain(rebuiltMeta);
+      expect(text(plainV2)).toContain("<body>app-v2</body>");
+      const packedV2 = await authenticated("/", { headers: { "Accept-Encoding": "gzip" } });
+      expect(zlib.gunzipSync(packedV2.body).toString("utf-8")).toBe(text(plainV2));
+    } finally {
+      fs.writeFileSync(indexPath, rawHtml);
+      const restored = new Date(Date.now() + 20_000);
+      fs.utimesSync(indexPath, restored, restored);
+    }
+
     expect((await authenticated("/nope.js")).status).toBe(404);
     fs.writeFileSync(path.join(base, "config.toml"), "secret");
     for (const p of ["/../config.toml", "/%2e%2e/config.toml", "/assets/..%2f..%2fconfig.toml"])
