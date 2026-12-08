@@ -91,6 +91,7 @@ const NOOP_SHELL_ACTIONS: WorkspaceShellActions = {
   forgetReadingPosition: () => {},
   startJump: () => {},
   hidePanel: () => {},
+  hidePanelOnPhone: () => {},
 };
 
 function AppShell() {
@@ -188,6 +189,7 @@ function AppShell() {
     (projectId: string) => {
       // A lead whose project has not arrived yet has nothing to delete.
       if (client.getState().projects.some((p) => p.id === projectId)) {
+        setSidebarOpen(false);
         setBaseModal({ kind: "deleteProject", projectId });
       }
     },
@@ -199,16 +201,18 @@ function AppShell() {
   );
   const onCreateWorkspace = useCallback((path?: string) => {
     recordTelemetry("dialog.add_session", "open");
+    setSidebarOpen(false);
     setBaseModal({ kind: "createSession", path: typeof path === "string" ? path : undefined });
   }, []);
   const onCreateProject = useCallback(() => {
     recordTelemetry("dialog.add_project", "open");
+    setSidebarOpen(false);
     setBaseModal({ kind: "createProject" });
   }, []);
-  const onPurgeArchived = useCallback(
-    (projectId: string | null) => setBaseModal({ kind: "purge", projectId }),
-    [],
-  );
+  const onPurgeArchived = useCallback((projectId: string | null) => {
+    setSidebarOpen(false);
+    setBaseModal({ kind: "purge", projectId });
+  }, []);
   const openAddAgent = useCallback((workspaceId: string) => {
     recordTelemetry("dialog.add_agent", "open");
     setBaseModal({ kind: "addAgent", workspaceId });
@@ -216,6 +220,8 @@ function AppShell() {
 
   const [boardProjectId, setBoardProjectId] = useState<string | null>(null);
   const openBoard = useCallback((id: string) => {
+    setSidebarOpen(false);
+    shellActionsRef.current.hidePanelOnPhone?.();
     setBoardProjectId((current) => {
       if (current === id) return current;
       recordTelemetry("panel.board", "open");
@@ -273,6 +279,8 @@ function AppShell() {
 
   const jumpFromSearch = useCallback(
     (wsId: string, msgId: string) => {
+      setSidebarOpen(false);
+      shellActionsRef.current.hidePanelOnPhone?.();
       const changed = selectWorkspace(wsId, null);
       shellActionsRef.current.startJump(wsId, msgId, true);
       recordTelemetry("search.jump", changed ? "switched" : "stayed");

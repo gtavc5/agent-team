@@ -1,4 +1,4 @@
-import { render } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { ImagePathContext, MdBlock } from "../src/chat/markdown";
 import { FilesPanel } from "../src/panels/FilesPanel";
@@ -165,7 +165,7 @@ it("routes Board and Notes Markdown images using the resolved note reference", a
   ]);
 });
 
-it("offers downloads only on stand-alone images with usable URLs", () => {
+it("opens stand-alone images in a lightbox and offers Download only for usable URLs", () => {
   vi.spyOn(document, "baseURI", "get").mockReturnValue(location.origin + "/mount/");
   const signed = "https://example.test/uploads/a.png?token=a%20b";
   const raw = "/api/file/raw?path=sub%2Fa.png";
@@ -187,8 +187,24 @@ it("offers downloads only on stand-alone images with usable URLs", () => {
       ].join("\n\n")}
     </MdBlock>,
   );
-  const links = [...container.querySelectorAll("img")].map((img) => img.closest("a"));
-  expect(links.map((a) => a?.getAttribute("href"))).toEqual([
+  expect(container.querySelector("a a, a button, button a")).toBeNull();
+  const imgs = [...container.querySelectorAll("img")];
+  expect(imgs[5].closest("a")?.getAttribute("href")).toBe("https://example.test/");
+  expect(imgs[5].closest("button")).toBeNull();
+
+  const downloads = imgs.map((img, i) => {
+    if (i === 5) return [img.closest("a")?.getAttribute("href"), null, null];
+    const btn = img.closest("button")!;
+    expect(btn).not.toBeNull();
+    fireEvent.click(btn);
+    const dialog = screen.getByRole("dialog");
+    const a = within(dialog).queryByRole<HTMLAnchorElement>("link", { name: "Download" });
+    const entry = [a?.getAttribute("href"), a?.download ?? null, a?.target ?? null];
+    fireEvent.click(dialog.parentElement!);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    return entry;
+  });
+  expect(downloads.map(([href]) => href)).toEqual([
     "uploads/id.png?download=1",
     raw + "&download=1",
     mounted,
@@ -201,12 +217,11 @@ it("offers downloads only on stand-alone images with usable URLs", () => {
     "./uploads/c.png?download=1",
     undefined,
   ]);
-  expect(links.slice(0, 5).map((a) => [a?.download, a?.target])).toEqual([
+  expect(downloads.slice(0, 5).map(([, dl, target]) => [dl, target])).toEqual([
     ["id.png", ""],
     ["a.png", ""],
     ["original", ""],
     ["image.png", ""],
     ["a.png", "_blank"],
   ]);
-  expect(container.querySelector("a a")).toBeNull();
 });

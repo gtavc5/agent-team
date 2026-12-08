@@ -190,20 +190,22 @@ export function ObjectiveBoard({
             )}
           </div>
         </div>
-        {onArchive && !sealed && (
-          <button className="bp-archive" onClick={() => onArchive(!project.archivedAt)}>
-            {project.archivedAt ? "Restore project" : "Archive project"}
-          </button>
-        )}
-        {onSeal && !sealed && (
-          <button className="bp-archive bp-seal" onClick={onSeal}>
-            Seal project
-          </button>
-        )}
         {!sealed && (
-          <button className="bp-delete" onClick={onDelete}>
-            Delete project
-          </button>
+          <div className="bp-project-actions">
+            {onArchive && (
+              <button className="bp-archive" onClick={() => onArchive(!project.archivedAt)}>
+                {project.archivedAt ? "Restore project" : "Archive project"}
+              </button>
+            )}
+            {onSeal && (
+              <button className="bp-archive bp-seal" onClick={onSeal}>
+                Seal project
+              </button>
+            )}
+            <button className="bp-delete" onClick={onDelete}>
+              Delete project
+            </button>
+          </div>
         )}
       </nav>
 

@@ -13,10 +13,12 @@ import {
 } from "../../src/quota/schema";
 import { QuotaMonitor as Monitor } from "../../src/quota/monitor";
 import { codexQuota, CodexQuotaSource } from "../../src/server/native-codex-quota";
+import { ServerQuotaService } from "../../src/server/quota-service";
 import * as codex from "../../src/session/codex";
 import * as codexRpc from "../../src/session/codex-rpc";
 import { QuotaAdapterRegistry } from "../../src/quota/registry";
 import { deferred } from "./helpers/async";
+import { setupProjects } from "./projectHarness";
 import { testDirectory } from "./helpers/temp-directory";
 import { appServerConnection } from "../snap/app-server-connection";
 type Reader = () => Promise<QuotaSnapshot>;
@@ -69,6 +71,24 @@ it("reads structured ACP quota through the shared registry, deduplicates pending
   expect(a).toEqual(b);
   expect(emit).toHaveBeenCalledOnce();
   expect(a.groups).toEqual([{ name: "A", windows: [{ label: "5h", usedPct: 80 }] }]);
+  const acpGroups = (...names: string[]) => ({
+    ok: true,
+    quota: {
+      at: Date.now(),
+      groups: names.map((displayName) => ({
+        displayName,
+        buckets: [{ window: "5h", remainingFraction: 0.6 }],
+      })),
+    },
+  });
+  emit.mockImplementation((_event, req) => req.reply(acpGroups("Claude and GPT models", "Gemini")));
+  expect(
+    (await registry.read(ACP, ctx, undefined, { force: true })).groups.map((g) => g.name),
+  ).toEqual(["Claude", "Gemini"]);
+  emit.mockImplementation((_event, req) => req.reply(acpGroups("Claude and GPT models", "Claude")));
+  expect(
+    (await registry.read(ACP, ctx, undefined, { force: true })).groups.map((g) => g.name),
+  ).toEqual(["Claude and GPT models", "Claude"]);
   emit.mockImplementation((_event, req) => req.reply(acpReply("private", -1)));
   expect(await registry.read(ACP, ctx)).toMatchObject({ availability: "unavailable", groups: [] });
   emit.mockImplementation(() => {});
@@ -273,4 +293,70 @@ it("gates CodexQuotaSource.isConfigured() on Codex auth state and recovers immed
     availability: "available",
     windows: [{ label: "5h", usedPct: 18 }],
   });
+});
+
+it("deduplicates Codex rows in ServerQuotaService.state() while preserving providerForModel and normalizing ACP Claude labels", async () => {
+  let nativeConfigured = false;
+  let piConfigured: string[] = [];
+  const service = new ServerQuotaService({
+    hasCodexQuota: () => nativeConfigured,
+    dispatchAllowed: () => true,
+    isClosing: () => false,
+    hasClients: () => false,
+    hostRegistry: () =>
+      ({
+        getAll: () =>
+          piConfigured.length
+            ? [{ quotaReader: () => ({ configured: piConfigured, read: vi.fn() }) }]
+            : [],
+      }) as never,
+    broadcastQuota: () => {},
+  });
+  const codexProviders = () =>
+    service
+      .state()
+      .rows.filter((r) => r.provider === NATIVE_CODEX || r.provider === "openai-codex")
+      .map((r) => r.provider);
+
+  // Cold start with neither Codex configured keeps native-codex as the sole unconfigured row.
+  expect(codexProviders()).toEqual([NATIVE_CODEX]);
+  expect(service.providerForModel("openai-codex/gpt-5.4")).toBe("openai-codex");
+
+  // Cold start / unconfigured native-codex falls back to openai-codex once Pi openai-codex is configured or observed.
+  piConfigured = ["openai-codex"];
+  expect(codexProviders()).toEqual(["openai-codex"]);
+  service.onCodexQuotaChanged(false, false);
+  service.monitor.accept(currentGroup("Codex", 25, "openai-codex"));
+  piConfigured = [];
+  expect(codexProviders()).toEqual(["openai-codex"]);
+
+  // Once native-codex is configured, it wins over openai-codex while providerForModel stays intact.
+  nativeConfigured = true;
+  service.monitor.accept(codexQuota(codexLimits(15), Date.now()));
+  expect(codexProviders()).toEqual([NATIVE_CODEX]);
+  expect(service.providerForModel("openai-codex/gpt-5.4")).toBe("openai-codex");
+
+  // ACP "Claude and GPT models" normalizes in ServerQuotaService.state() and project_status quotaLines.
+  const now = Date.now();
+  const acpStateRow = (name: string) => ({
+    provider: ACP,
+    name,
+    observedAt: now,
+    availability: "available" as const,
+    windows: [{ label: "5h", usedPct: 30 }],
+  });
+  service.monitor.accept(group(now, "Claude and GPT models", 35, ACP));
+  expect(service.state().rows.find((r) => r.provider === ACP)).toMatchObject({ name: "Claude" });
+  expect(
+    service
+      .state({ refreshing: false, rows: [acpStateRow("Claude and GPT"), acpStateRow("Claude")] })
+      .rows.map((r) => r.name),
+  ).toEqual(["Claude and GPT", "Claude"]);
+
+  const h = setupProjects();
+  const { lead } = h.create("project");
+  h.host.quotaState = () => ({ refreshing: false, rows: [acpStateRow("Claude and GPT models")] });
+  expect(await h.call(lead, "project_status")).toContain(
+    "- Claude (antigravity-acp): 5h: 70% remaining",
+  );
 });

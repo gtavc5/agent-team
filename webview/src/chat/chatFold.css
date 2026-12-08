@@ -6,6 +6,7 @@
   display: grid;
   overflow: clip;
   & > .chat-fold-slice {
+    min-width: 0;
     min-height: 0;
     max-height: var(--fold-viewport);
   }

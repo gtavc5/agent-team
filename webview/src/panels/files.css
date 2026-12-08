@@ -175,14 +175,15 @@
     height: auto;
   }
 }
-.file-image-link {
-  display: block;
-  max-width: 100%;
-}
-.md-image-link {
+.md-image-btn {
   display: inline-block;
   max-width: 100%;
   line-height: 0;
+  border-radius: var(--radius);
+  cursor: zoom-in;
+  &:active:not(:disabled) {
+    scale: 0.99;
+  }
 }
 .dir-view {
   display: flex;

@@ -1,4 +1,4 @@
-import { memo, useContext, useMemo } from "react";
+import { memo, useContext, useMemo, useState } from "react";
 import {
   DEFAULT_USER,
   originLabel,
@@ -7,7 +7,7 @@ import {
   type MessageOrigin,
 } from "../domain/client";
 import { copySelectionAsMarkdown } from "../ui/clipboard";
-import { imageDownloadLink } from "../ui/downloadUrl";
+import { ImageLightbox } from "./ImageLightbox";
 import { formatFullDateTime, formatMessageTime } from "../ui/format";
 import { isImageAvatar } from "../workspace/avatar";
 import { AgentHeading, MessageStatus, ReplyAvatar } from "./AgentMessageHeader";
@@ -31,6 +31,37 @@ export { MessageBoundary } from "./MessageBoundary";
 export { StepGroup } from "./StepTimeline";
 export { BannerItem, SessionLinkContext } from "./TimelineBanners";
 export { SubAgentItem } from "./TimelineCards";
+
+function MessageImages({ images }: { images: NonNullable<Message["images"]> }) {
+  const [active, setActive] = useState<{ name: string; url: string } | null>(null);
+  return (
+    <div className="msg-images">
+      {images.map((img, i) =>
+        img.url ? (
+          <button
+            key={i}
+            type="button"
+            className="msg-image-btn"
+            aria-label={img.name ? undefined : "Preview image"}
+            onClick={() => setActive(img)}
+          >
+            <img src={img.url} alt={img.name} />
+          </button>
+        ) : (
+          <img key={i} src={img.url} alt={img.name} />
+        ),
+      )}
+      {active && (
+        <ImageLightbox
+          src={active.url}
+          alt={active.name}
+          suggestedName={active.name}
+          onClose={() => setActive(null)}
+        />
+      )}
+    </div>
+  );
+}
 
 export function workerReportPrefix(content: string): string | undefined {
   return /^(Finished|Progress):(?=\r?\n|$)/.exec(content)?.[0];
@@ -347,24 +378,7 @@ export const MessageItem = memo(function MessageItem({
               />
             )}
 
-            {msg.images && msg.images.length > 0 && (
-              <div className="msg-images">
-                {msg.images.map((img, i) => {
-                  const link = imageDownloadLink(img.url, img.name);
-                  if (!link) return <img key={i} src={img.url} alt={img.name} />;
-                  return (
-                    <a
-                      key={i}
-                      href={link.href}
-                      download={link.download}
-                      {...(link.external && { target: "_blank", rel: "noopener noreferrer" })}
-                    >
-                      <img src={img.url} alt={img.name} />
-                    </a>
-                  );
-                })}
-              </div>
-            )}
+            {msg.images && msg.images.length > 0 && <MessageImages images={msg.images} />}
 
             {isUser
               ? msg.content && (

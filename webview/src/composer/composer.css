@@ -60,7 +60,7 @@
 }
 .input-row .chat-input {
   flex: 1;
-  min-width: 0;
+  min-width: 5ch;
   background: transparent;
   border: 0;
   padding: 8px 6px;
@@ -143,10 +143,11 @@
 }
 .stop-popover {
   position: absolute;
-  z-index: 5;
+  z-index: var(--z-float);
   right: 0;
   bottom: 100%;
   width: min(224px, calc(100vw - 70px));
+  padding-bottom: 6px;
 }
 
 /* Composer popovers bloom from their trigger edge without shifting layout. */
@@ -247,7 +248,7 @@
 }
 .schedule-popover {
   position: absolute;
-  z-index: 5;
+  z-index: var(--z-float);
   inset-inline-end: 0;
   bottom: calc(100% + 6px);
   width: min(100%, 320px);
@@ -308,7 +309,7 @@
   position: fixed;
   bottom: 16px;
   right: 16px;
-  z-index: 1000;
+  z-index: var(--z-toast);
   max-width: 420px;
   padding: 10px 14px;
   border-radius: var(--radius-overlay);
@@ -374,13 +375,17 @@
   }
 }
 :is(.command-popup, .mention-popup) {
-  margin-bottom: 8px;
-  max-height: 260px;
+  position: absolute;
+  inset-inline: 20px;
+  bottom: calc(100% + 6px);
+  z-index: var(--z-float);
+  max-height: min(260px, calc(var(--app-height, 100dvh) * 0.45));
   overflow-y: auto;
+  overscroll-behavior: contain;
   transform-origin: bottom left;
 }
 .mention-popup {
-  max-height: 180px;
+  max-height: min(180px, calc(var(--app-height, 100dvh) * 0.4));
 }
 :is(.command-item, .mention-item) {
   display: flex;
@@ -403,7 +408,10 @@
 .command-hint {
   font-size: var(--fs-meta);
   color: var(--accent-text);
-  flex-shrink: 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-family: var(--font-mono);
 }
 .command-desc {
@@ -426,6 +434,7 @@
   font-weight: 600;
 }
 .mention-model {
+  margin-left: auto;
   font-size: var(--fs-meta);
   color: var(--text-muted);
 }
@@ -466,6 +475,11 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  max-width: 45%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 12px;
   font-weight: 600;
   line-height: 16px;
@@ -561,25 +575,27 @@
   .app > .toasts {
     position: absolute;
     inset-inline: 16px;
-    z-index: 1000;
     display: grid;
     justify-items: center;
     gap: 8px;
     pointer-events: none;
   }
   .app > .toasts {
+    z-index: var(--z-toast);
     bottom: calc(16px + env(safe-area-inset-bottom, 0px));
   }
   .composer-overlays {
     bottom: calc(100% + 8px);
     & > .jump-latest {
       position: static;
+      z-index: var(--z-float);
       justify-self: end;
       pointer-events: auto;
     }
   }
   .toasts > :is(.info-toast, .error-toast) {
     position: static;
+    z-index: var(--z-toast);
     max-width: min(100%, 420px);
     overflow-wrap: anywhere;
     pointer-events: auto;
@@ -612,22 +628,31 @@
       font-size: 14px;
     }
   }
+  .composer-schedule {
+    max-width: min(120px, 34%);
+  }
   .input-row .composer-schedule-trigger {
     min-height: 40px;
   }
   .schedule-actions .btn-inline {
     min-height: 40px;
   }
+  .image-preview-strip {
+    flex-wrap: nowrap;
+  }
   .image-preview-item {
     width: 60px;
     height: 60px;
   }
   :is(.command-popup, .mention-popup) {
-    margin-bottom: 6px;
+    inset-inline: 10px;
   }
   .command-item {
     flex-wrap: wrap;
     row-gap: 2px;
+  }
+  .command-source {
+    order: 2;
   }
   .command-desc {
     flex-basis: 100%;
@@ -636,10 +661,23 @@
   }
 }
 
-@media (hover: hover) {
-  .stop-popover {
-    padding-bottom: 6px;
+@media (hover: none) {
+  .quote-bar-close {
+    position: relative;
+    &::after {
+      content: "";
+      position: absolute;
+      inset: -10px -6px -10px -2px;
+    }
   }
+  .image-preview-remove::after {
+    content: "";
+    position: absolute;
+    inset: -6px;
+  }
+}
+
+@media (hover: hover) {
   .quote-bar:hover {
     --quote-bar-surface: color-mix(in srgb, var(--accent) 12%, var(--bg-secondary));
     --quote-bar-border: color-mix(in srgb, var(--accent) 42%, var(--border));
@@ -649,13 +687,7 @@
   }
 }
 
-@media (max-width: 768px) {
-  .command-source {
-    order: 2;
-  }
-}
-
-@media (max-width: 768px), (pointer: coarse) {
+@media (max-width: 768px), (max-height: 500px), (pointer: coarse) {
   .extension-notice .btn-inline {
     min-width: 40px;
     min-height: 40px;

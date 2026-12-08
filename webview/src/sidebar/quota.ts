@@ -24,7 +24,8 @@ function baseQuotaRowName(row: Pick<QuotaRow, "provider" | "name">): string {
   if (!name) return shortProvider;
   if (provider === "antigravity-acp") {
     const clean = name.replace(/^antigravity(?:[\s·:/-]+)?/i, "").trim();
-    return clean ? `Agy: ${clean}` : "Agy";
+    const label = /^claude\s+and\s+gpt(?:\s+models)?$/i.test(clean) ? "Claude" : clean;
+    return label ? `Agy: ${label}` : "Agy";
   }
   if (provider === "openai-codex" || provider === "native-codex") {
     if (/^codex$/i.test(name)) return "Codex";
@@ -68,9 +69,7 @@ export function shortWindowLabel(label: string): string {
   const lower = trimmed.toLowerCase();
   if (lower === "weekly" || lower === "week" || lower === "7d") return "wk";
   if (lower === "daily" || lower === "day" || lower === "1d") return "1d";
-  if (lower === "monthly" || lower === "month" || lower === "30d" || lower === "monthly total")
-    return "mo";
-  if (lower === "monthly code") return "code";
+  if (lower === "monthly" || lower === "month" || lower === "30d") return "mo";
   if (lower === "primary") return "1st";
   if (lower === "secondary") return "2nd";
   return trimmed;

@@ -7,7 +7,14 @@ import {
 } from "../quota/monitor";
 import { oauthAdapters } from "../quota/oauth";
 import { QuotaAdapterRegistry } from "../quota/registry";
-import { NATIVE_CODEX, providerId, unavailable, type QuotaReadOptions } from "../quota/schema";
+import {
+  NATIVE_CODEX,
+  providerId,
+  unavailable,
+  type QuotaReadOptions,
+  type QuotaSnapshot,
+} from "../quota/schema";
+import { normalizeAcpGroupName, normalizeAcpNamedItems } from "../session/acp/adapter";
 import { ACP, ACP_PREPARE_STEP, inspectAcpRuntime } from "../session/acp/auth";
 import type { HostRegistry, LocalHost } from "../session/host";
 import { CodexQuotaSource } from "./native-codex-quota";
@@ -48,14 +55,14 @@ export class ServerQuotaService {
                 : reader
                   ? ("not configured" as const)
                   : ("waiting for Pi session" as const),
-            fetchQuota: (
+            fetchQuota: async (
               { reader }: QuotaReadContext,
               _signal: AbortSignal,
               options?: QuotaReadOptions,
             ) =>
               id === ACP && !inspectAcpRuntime().ready
-                ? Promise.resolve({ ...unavailable(id), reason: "waiting for ACP setup" as const })
-                : reader!.read(id, options),
+                ? { ...unavailable(id), reason: "waiting for ACP setup" as const }
+                : normalizeAcpSnapshot(await reader!.read(id, options)),
           })),
         ],
         55_000,
@@ -73,7 +80,39 @@ export class ServerQuotaService {
   }
 
   state(quota = this.monitor.state()) {
-    return { ...quota, acpPrepareStep: ACP_PREPARE_STEP };
+    const hasNative = quota.rows.some((row) => row.provider === NATIVE_CODEX);
+    const nativeActive = quota.rows.some(
+      (row) =>
+        row.provider === NATIVE_CODEX &&
+        (row.availability === "available" ||
+          (row.reason !== "not configured" &&
+            (row.reason !== undefined || this.codexQuota.isConfigured()))),
+    );
+    const openaiActive =
+      !nativeActive &&
+      quota.rows.some(
+        (row) =>
+          row.provider === "openai-codex" &&
+          (row.availability === "available" ||
+            row.windows.length > 0 ||
+            (row.reason !== undefined &&
+              row.reason !== "not configured" &&
+              row.reason !== "waiting for Pi session") ||
+            Boolean(this.piQuotaReader()?.configured.includes("openai-codex"))),
+      );
+    const dropCodex = openaiActive ? NATIVE_CODEX : hasNative ? "openai-codex" : undefined;
+    const filtered = dropCodex
+      ? quota.rows.filter((row) => row.provider !== dropCodex)
+      : quota.rows;
+    const seenAcp = new Set(filtered.filter((row) => row.provider === ACP).map((row) => row.name));
+    const rows = filtered.map((row) => {
+      if (row.provider !== ACP) return row;
+      const name = normalizeAcpGroupName(row.name);
+      if (name === row.name || seenAcp.has(name)) return row;
+      seenAcp.add(name);
+      return { ...row, name };
+    });
+    return { ...quota, rows, acpPrepareStep: ACP_PREPARE_STEP };
   }
 
   checkAcpReadiness(): void {
@@ -116,7 +155,8 @@ export class ServerQuotaService {
   hostCallbacks(): ConstructorParameters<typeof LocalHost>[2] {
     return {
       pi: (s) => {
-        if (s.provider !== ACP || inspectAcpRuntime().ready) this.monitor.accept(s);
+        if (s.provider !== ACP || inspectAcpRuntime().ready)
+          this.monitor.accept(normalizeAcpSnapshot(s));
       },
       piReaderReady: (providers) => this.refresh({ newlyReadable: providers }),
       codex: (limits) => {
@@ -139,4 +179,10 @@ export class ServerQuotaService {
       (r, id, o) => r.read(id, o),
     );
   }
+}
+
+function normalizeAcpSnapshot(snapshot: QuotaSnapshot): QuotaSnapshot {
+  return snapshot.provider === ACP && snapshot.groups.length
+    ? { ...snapshot, groups: normalizeAcpNamedItems(snapshot.groups) }
+    : snapshot;
 }

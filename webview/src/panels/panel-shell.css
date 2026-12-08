@@ -73,7 +73,7 @@
   &:is(.floating, .maximized) {
     position: absolute;
     inset: 0 44px 0 auto;
-    z-index: 40;
+    z-index: var(--z-panel);
     box-shadow: var(--shadow-elevated);
     transform-origin: right center;
     transition:
@@ -185,12 +185,12 @@
       height: 18px;
     }
   }
-  .side-panel:is(.docked, .side-panel .floating) {
+  .side-panel:is(.docked, .floating, .maximized) {
     position: fixed;
     top: var(--app-offset, 0px);
     right: 0;
     height: var(--app-height, 100%);
-    z-index: 95;
+    z-index: var(--z-sheet);
     width: auto !important;
     left: 0 !important;
     border-left: 0;
@@ -215,6 +215,12 @@
     --panel-btn-pad: 11px;
     min-height: var(--hit-control);
     font-size: var(--fs-text);
+  }
+}
+
+@media (hover: none) {
+  .panel-btn.danger {
+    color: var(--error);
   }
 }
 

@@ -1,7 +1,7 @@
 /* Board shell styles also serve the eager loading and retry fallback. */
 
 .board-overlay {
-  z-index: 90;
+  z-index: var(--z-board);
 }
 .board-page {
   display: flex;
@@ -147,7 +147,7 @@
   }
   .board-page {
     width: 100vw;
-    height: 100dvh;
+    height: var(--app-height, 100dvh);
     border: 0;
     border-radius: 0;
     padding-top: env(safe-area-inset-top, 0px);

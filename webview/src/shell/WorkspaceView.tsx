@@ -69,6 +69,7 @@ export interface WorkspaceShellActions {
   forgetReadingPosition: (id: string) => void;
   startJump: (wsId: string, msgId: string, fromSearch: boolean) => void;
   hidePanel: () => void;
+  hidePanelOnPhone?: () => void;
 }
 
 function sameWorkerLook(a: AgentInfo, b: AgentInfo): boolean {
@@ -495,6 +496,7 @@ export const WorkspaceView = memo(function WorkspaceView({
     forgetReadingPosition,
     startJump,
     hidePanel,
+    hidePanelOnPhone,
   };
 
   const agentActions = useMemo<AgentsPanelActions>(
@@ -659,7 +661,9 @@ export const WorkspaceView = memo(function WorkspaceView({
                   <span className="agents-chip-label">
                     {activeWs.agents.length > 1 ? (
                       <>
-                        <span>{activeWs.agents.length} agents</span>{" "}
+                        <span className="clip agents-chip-count">
+                          {activeWs.agents.length} agents
+                        </span>{" "}
                         <span className="agents-chip-status">
                           {chipStatus(activeWs, connected)}
                         </span>
@@ -671,7 +675,7 @@ export const WorkspaceView = memo(function WorkspaceView({
                 </button>
               </div>
               <div className="workspace-info-bar">
-                <span className="ws-info-item" title={activeWs.cwd}>
+                <span className="ws-info-item ws-info-cwd" title={activeWs.cwd}>
                   <Icon name="folder" />
                   <span className="ws-info-path">
                     <bdi>{activeWs.cwd}</bdi>

@@ -1038,7 +1038,8 @@ async function stickyCopy() {
     if (!block.matches(".code-block--diagram")) expect(surface.scrollLeft).toBe(140);
     const { top, height } = box(surface);
     const start = scroller.scrollTop + top - box(scroller).top;
-    const stickyTop = parseFloat(styleOf(actions).top) + parseFloat(styleOf(scroller).paddingTop);
+    const stickyTop =
+      (matchMedia("(hover: none)").matches ? 5 : 0) + parseFloat(styleOf(scroller).paddingTop);
     for (const offset of [0, height / 2, height - 12, height + 40]) {
       scroller.scrollTop = start + offset;
       const mark = box(actions);

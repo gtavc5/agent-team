@@ -28,12 +28,11 @@ function* styleRules(rules: Iterable<CSSRule>): Iterable<CSSStyleRule> {
 }
 
 const rules = parseSheet(stylesheet("../src/styles.css"));
+const boardParsed = parseSheet(stylesheet("../src/project/BoardPage.css"));
+const usageParsed = [...parseSheet(usageCss), ...parseSheet(usageOverviewCss)];
 const componentRules = [...styleRules(rules)].filter((r) => !r.selectorText.startsWith(":root"));
-const boardRules = [...styleRules(parseSheet(stylesheet("../src/project/BoardPage.css")))];
-const usageRules = [
-  ...styleRules(parseSheet(usageCss)),
-  ...styleRules(parseSheet(usageOverviewCss)),
-];
+const boardRules = [...styleRules(boardParsed)];
+const usageRules = [...styleRules(usageParsed)];
 
 it("defines an ordered type scale that components consume and phones enlarge", () => {
   const root = (rules: Iterable<CSSRule>) =>
@@ -154,6 +153,37 @@ it("keeps shared UI styles independent of product surfaces", () => {
   for (const file of readdirSync(dir).filter((name) => name.endsWith(".css"))) {
     for (const { selectorText } of styleRules(parseSheet(stylesheet(resolve(dir, file))))) {
       expect(selectorText, file).not.toMatch(privateSelector);
+    }
+  }
+});
+
+it("enforces z-layer tokens, landscape phone media parity, and clean :is() nesting", () => {
+  function* allRules(list: Iterable<CSSRule>): Iterable<CSSRule> {
+    for (const rule of list) {
+      yield rule;
+      if ("cssRules" in rule) yield* allRules(rule.cssRules as CSSRuleList);
+    }
+  }
+  for (const rule of allRules([...rules, ...boardParsed, ...usageParsed])) {
+    if (rule instanceof CSSMediaRule && rule.conditionText.includes("(max-width: 768px)")) {
+      expect(rule.conditionText).toContain("(max-height: 500px)");
+    }
+    if (!(rule instanceof CSSStyleRule)) continue;
+    for (const [, pre, args] of rule.selectorText.matchAll(
+      /([^,{]+?)(?:\s*>\s*|\s+)?:is\(([^()]+)\)/g,
+    )) {
+      const classes = new Set(pre.match(/\.[\w-]+/g));
+      for (const c of args.match(/\.[\w-]+/g) ?? [])
+        expect(classes.has(c), rule.selectorText).toBe(false);
+    }
+    const z = rule.style.getPropertyValue("z-index").trim();
+    if (z && !rule.selectorText.startsWith(":root")) {
+      const n = Number(z);
+      if (!Number.isNaN(n)) expect(Math.abs(n), rule.selectorText).toBeLessThanOrEqual(3);
+      else
+        expect(z, rule.selectorText).toMatch(
+          /^(?:auto|var\(--z-[\w-]+\)|calc\(var\(--z-[\w-]+\)[^)]*\))$/,
+        );
     }
   }
 });

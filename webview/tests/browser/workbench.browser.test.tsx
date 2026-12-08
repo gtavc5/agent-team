@@ -23,6 +23,7 @@ import {
   contentsRange,
   emulateMotion,
   emulateTouch,
+  expectNoHorizontalOverflow,
   expectTouchCorners,
   get,
   hits,
@@ -175,6 +176,7 @@ it.each(viewports)(
     const first = board.getByTitle("Rename");
     const last = board.getByRole("button", { name: /Priority clarity/ });
     (last.element() as HTMLElement).focus();
+    await focused(last);
     await userEvent.tab();
     await expect.element(first).toHaveFocus();
     await userEvent.tab({ shift: true });
@@ -245,8 +247,7 @@ it.each(viewports)(
         .element() as HTMLAnchorElement;
       expect(download.download).toBe(imageName);
       expect(new URL(download.href).searchParams.get("download")).toBe("1");
-      expect(img.closest("a")?.href).toBe(download.href);
-      expect(img.closest("a")?.download).toBe(imageName);
+      expect(img.closest("a")).toBeNull();
       await img.decode();
       expect(img.src).toMatch(/^data:image\/svg\+xml;/);
       expect(img.naturalWidth).toBe(960);
@@ -469,6 +470,60 @@ it("keeps a background extension request reachable above the phone composer and 
     await expect.element(page.getByRole("dialog", { name: "Permission needed" })).toBeVisible();
   } finally {
     await session.send("Emulation.setSafeAreaInsetsOverride", { insets: {} });
+  }
+});
+
+it("stacks phone side-panel sheets above Jump to latest and below toasts without horizontal overflow", async () => {
+  await themedViewport(390, 740, "dark");
+  stubWorkbenchFiles();
+  const worker = workspace("worker", {
+    agents: [
+      agent("a", {
+        backgroundTasks: [{ id: "bg-1", type: "bash", description: "npm test", since: 1 }],
+      }),
+    ],
+    projectLink: { projectId: "p", role: "worker" },
+  });
+  const { sock } = mountSocketApp(
+    worker.id,
+    initFrame([worker], { projects: [project("p", { leadWorkspaceId: "lead" })] }),
+  );
+  const { historyPage, receive } = socketReceiver(sock);
+  historyPage(
+    worker.id,
+    Array.from({ length: 18 }, (_, i) =>
+      message(`m${i}`, { timestamp: 1000 + i, content: "History row. ".repeat(10) }),
+    ),
+    { hasMore: false },
+  );
+  const transcript = get(".messages");
+  transcript.scrollTop = 0;
+  fireEvent.scroll(transcript);
+  const jump = page.getByRole("button", { name: /Jump to latest/ });
+  await expect.element(jump).toBeVisible();
+  const jumpRect = box(jump.element());
+
+  for (const [buttonName, panelName] of [
+    ["Agents and sessions", "Agents"],
+    ["Files", "Files"],
+  ] as const) {
+    await page.getByRole("button", { name: buttonName, exact: true }).first().click();
+    const panel = page.getByRole("complementary", { name: panelName, exact: true });
+    await expect.element(panel).toBeVisible();
+    const el = panel.element();
+    expect(bounds(el)).toMatchObject({ x: 0, width: 390 });
+    if (panelName === "Agents") {
+      expect(get(".ap-session-flat", el)).toBeTruthy();
+      expect(el.querySelector(".ap-session-head")).toBeNull();
+    }
+    expectNoHorizontalOverflow(0, el, get(".side-panel-body", el));
+    expect(hits(el, jumpRect)).toBe(true);
+    expect(hits(jump.element(), jumpRect)).toBe(false);
+    receive({ type: "error", message: "Toast pierces sheet" });
+    expect(hits(get(".error-toast"))).toBe(true);
+    fireEvent.click(get(".error-toast"));
+    await escape();
+    await expect.element(panel).not.toBeInTheDocument();
   }
 });
 

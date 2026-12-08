@@ -1,4 +1,5 @@
 import { imageDownloadLink } from "../ui/downloadUrl";
+import { ImageLightbox } from "./ImageLightbox";
 import {
   Fragment,
   createContext,
@@ -569,19 +570,21 @@ function remarkWorkerReport(prefix: string) {
 
 function MarkdownImage({ node: _node, src, alt, ...rest }: ComponentProps<"img"> & ExtraProps) {
   const inLink = useContext(InLink);
+  const [open, setOpen] = useState(false);
   const image = <img {...rest} src={src} alt={alt} />;
-  const link = !inLink && typeof src === "string" && imageDownloadLink(src);
-  if (!link) return image;
+  if (inLink || typeof src !== "string" || !src) return image;
   return (
-    <a
-      className="md-image-link"
-      href={link.href}
-      download={link.download}
-      title={`Download ${link.download}`}
-      {...(link.external && { target: "_blank", rel: "noopener noreferrer" })}
-    >
-      {image}
-    </a>
+    <>
+      <button
+        type="button"
+        className="md-image-btn"
+        aria-label={alt ? undefined : "Preview image"}
+        onClick={() => setOpen(true)}
+      >
+        {image}
+      </button>
+      {open && <ImageLightbox src={src} alt={alt} onClose={() => setOpen(false)} />}
+    </>
   );
 }
 

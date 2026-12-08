@@ -78,12 +78,18 @@
   }
 }
 .agents-chip-label {
+  display: inline-flex;
+  align-items: baseline;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.agents-chip-count {
+  flex: 0 1 auto;
+}
 .agents-chip-status {
+  flex-shrink: 0;
   color: var(--text-muted);
   margin-inline-start: 3px;
 }
@@ -382,7 +388,7 @@
     margin-top: 4px;
     padding-top: 4px;
     & .sealed-badge,
-    & .ws-info-item:first-child,
+    & .ws-info-cwd,
     & .ws-info-spacer,
     & .ws-archive-btn,
     & .ws-report-btn {
@@ -392,15 +398,16 @@
   .ws-info-branch {
     flex-shrink: 1;
     max-width: none;
-    gap: 3px;
+    gap: 2px;
     & .git-badge {
-      padding-inline: 3px;
+      padding-inline: 2px;
     }
   }
   .pr-card {
     flex-shrink: 0;
     max-width: none;
-    padding: 1px 6px;
+    gap: 3px;
+    padding: 1px 5px;
     & :is(.pr-title, .pr-state) {
       display: none;
     }

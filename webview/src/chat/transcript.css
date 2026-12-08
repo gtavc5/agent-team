@@ -432,18 +432,21 @@
   gap: 8px;
   flex-wrap: wrap;
   margin-bottom: 6px;
-  & a {
+  & .msg-image-btn {
     display: block;
     border-radius: var(--radius);
     overflow: hidden;
     border: 1px solid var(--border);
+    cursor: zoom-in;
+    &:active:not(:disabled) {
+      scale: 0.99;
+    }
   }
   & img {
     max-width: 300px;
     max-height: 200px;
     display: block;
     object-fit: contain;
-    cursor: pointer;
   }
 }
 .forward-ref {
@@ -621,9 +624,12 @@
   .message-gutter {
     width: 28px;
   }
-  .message-header {
+  :is(.message-user, .message-agent) .message-header:has(.message-scheduled) {
     flex-wrap: wrap;
-    row-gap: 0;
+    row-gap: 2px;
+    & :is(.from-author, .user-author, .message-author) {
+      min-width: min(4ch, 100%);
+    }
   }
   .ctx-bar {
     display: none;

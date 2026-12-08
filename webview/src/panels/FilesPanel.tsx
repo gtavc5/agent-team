@@ -341,6 +341,7 @@ export function FilesPanel({
         className="fp-btn fp-ask"
         title="Ask about these lines in the chat"
         // Keeps the selection: the click reads it.
+        onPointerDown={(e) => e.preventDefault()}
         onMouseDown={(e) => e.preventDefault()}
         onClick={() => {
           onAsk({ ...picked, path, lang });
@@ -574,14 +575,7 @@ export function FilesPanel({
             Showing the first {formatSize(utf8Length(view.content))} of {formatSize(view.size)}.
           </div>
         )}
-        {view?.kind === "image" && (
-          <ImagePreview
-            downloadHref={downloadHref}
-            filename={filename}
-            preview={image}
-            alt={path}
-          />
-        )}
+        {view?.kind === "image" && <ImagePreview preview={image} alt={path} />}
         {view?.kind === "binary" && (
           <div className="file-note">
             Binary file ({formatSize(view.size)}).{" "}

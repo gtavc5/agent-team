@@ -2,6 +2,8 @@ import * as fs from "fs";
 import * as path from "path";
 import { QUOTA_STALE_AFTER, type QuotaState } from "../../../shared/quota";
 import { gitStatus, gitWorktrees } from "../repo/git";
+import { normalizeAcpGroupName } from "../session/acp/adapter";
+import { ACP } from "../session/acp/auth";
 import type {
   EntryInfo,
   EntryKind,
@@ -318,8 +320,9 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
 
 function quotaLines(quota: QuotaState, now: number): string[] {
   return quota.rows.map((row) => {
+    const groupName = row.provider === ACP ? normalizeAcpGroupName(row.name) : row.name;
     const name =
-      row.name && row.name !== row.provider ? `${row.name} (${row.provider})` : row.provider;
+      groupName && groupName !== row.provider ? `${groupName} (${row.provider})` : row.provider;
     const unavailable = `unavailable${row.reason ? ` (${row.reason})` : ""}`;
     if (!row.windows.length) return `- ${name}: ${unavailable}`;
     const prefix = row.availability === "available" ? "" : `${unavailable}; last known `;
