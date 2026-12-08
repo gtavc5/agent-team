@@ -68,6 +68,7 @@ export function piHarness(
   const toolsets: PanelToolsetFrame[] = [];
   const clients: {
     rpc: PiRpcClient;
+    peer: ReturnType<typeof piPanelConnection>;
     wire: Frame[];
     event: (frame: object) => void;
     respond: (frame: Frame, data?: unknown, success?: boolean) => void;
@@ -95,7 +96,7 @@ export function piHarness(
         const report = piReadyReport(sessionId);
         report.requiredExtensionsRegistered = override.requiredExtensionsRegistered ?? true;
         peer.send({ kind: "ready", report });
-      }
+      } else if (frame.kind === "call_reply") peer.resolve(frame);
     });
     cleanup.push(() => peer.close());
     const wire: Frame[] = [];
@@ -160,7 +161,7 @@ export function piHarness(
       event(f);
     };
     const disconnect = () => stdout.destroy(new Error("transport closed"));
-    clients.push({ rpc, event: play, wire, respond, end, sessionFile, disconnect });
+    clients.push({ rpc, peer, event: play, wire, respond, end, sessionFile, disconnect });
     return rpc;
   });
   const options = {

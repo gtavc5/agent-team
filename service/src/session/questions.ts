@@ -22,19 +22,27 @@ const shape = {
     .max(16),
 };
 
-export const questionTool: PanelTool = {
-  tier: "core",
-  access: "write",
-  name: "ask_questions",
-  description:
-    "Ask the user for decisions or authorization and wait for answers. Use unique question IDs and option labels. Empty options allow a typed answer. Cancel or timeout gives no authorization.",
-  shape,
-  subagentRefusal: "Only the owning session may ask the user.",
-  handler: (args, signal, _callId, dialogs) => {
-    if (!dialogs || !signal) throw Error("Questions unavailable");
-    return dialogs.ask(args.questions as QuestionItem[], signal);
-  },
-};
+export const DIRECT_QUESTION_TIMEOUT_MS = 300_000;
+export const WORKER_QUESTION_TIMEOUT_MS = 60_000;
+
+export function createQuestionTool(timeoutMs = DIRECT_QUESTION_TIMEOUT_MS): PanelTool {
+  return {
+    tier: "core",
+    access: "write",
+    name: "ask_questions",
+    description:
+      "Ask the user for decisions or authorization and wait for answers (questions may go unanswered; cancel or timeout gives no authorization—do not re-ask in a loop). Use unique question IDs and option labels; empty options allow a typed answer.",
+    shape,
+    subagentRefusal: "Only the owning session may ask the user.",
+    handler: (args, signal, _callId, dialogs) => {
+      if (!dialogs || !signal) throw Error("Questions unavailable");
+      return dialogs.ask(args.questions as QuestionItem[], signal, timeoutMs);
+    },
+  };
+}
+
+export const questionTool: PanelTool = createQuestionTool();
+export const workerQuestionTool: PanelTool = createQuestionTool(WORKER_QUESTION_TIMEOUT_MS);
 
 export class QuestionDialogs {
   private readonly pending = new Map<
@@ -48,13 +56,18 @@ export class QuestionDialogs {
       event: "ui_dialog_request" | "ui_dialog_resolved",
       dialog: UiDialogRequest,
     ) => void,
+    private readonly maxTimeoutMs?: () => number | undefined,
   ) {}
 
   get requests() {
     return [...this.pending.values()].map((p) => p.request);
   }
 
-  async ask(questions: QuestionItem[], signal: AbortSignal): Promise<string> {
+  async ask(
+    questions: QuestionItem[],
+    signal: AbortSignal,
+    timeoutMs = DIRECT_QUESTION_TIMEOUT_MS,
+  ): Promise<string> {
     signal.throwIfAborted();
     if (
       new Set(questions.map((q) => q.id)).size !== questions.length ||
@@ -63,8 +76,9 @@ export class QuestionDialogs {
       throw Error("Question IDs and option labels must be unique");
     const owner = this.owner();
     if (!owner) throw Error("No active turn for this question");
+    const cap = this.maxTimeoutMs?.();
+    const effectiveTimeoutMs = cap === undefined ? timeoutMs : Math.min(timeoutMs, cap);
     const createdAt = Date.now(),
-      timeoutMs = 110_000,
       requestId = randomUUID();
     const request: UiDialogRequest = {
       ...owner,
@@ -72,9 +86,9 @@ export class QuestionDialogs {
       method: "questions",
       title: "Questions",
       questions,
-      timeoutMs,
+      timeoutMs: effectiveTimeoutMs,
       createdAt,
-      expiresAt: createdAt + timeoutMs,
+      expiresAt: createdAt + effectiveTimeoutMs,
     };
     return new Promise((resolve) => {
       const finish = (result: object) => {
@@ -87,7 +101,7 @@ export class QuestionDialogs {
       const stop = () => finish({ status: "stopped", message: "No answer obtained." });
       const timer = setTimeout(
         () => finish({ status: "timed_out", message: "No answer obtained." }),
-        timeoutMs,
+        effectiveTimeoutMs,
       ).unref();
       this.pending.set(requestId, { request, finish });
       signal.addEventListener("abort", stop, { once: true });

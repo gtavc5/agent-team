@@ -767,6 +767,7 @@ describe("codex app-server session", () => {
       if (outcome === "timeout") vi.useFakeTimers();
       const result = toolCall("ask_questions", { questions });
       const [dialog] = session.pendingUiDialogs;
+      expect(dialog.timeoutMs).toBe(300_000);
       const reply = (values: object) =>
         session.respondToUiDialog(dialog.requestId, { requestId: dialog.requestId, ...values });
       expect(await reply({ answers: [] })).toBe("invalid");

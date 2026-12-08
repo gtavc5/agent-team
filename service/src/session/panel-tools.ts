@@ -11,7 +11,9 @@ export interface PanelTool {
     args: Record<string, unknown>,
     signal?: AbortSignal,
     callId?: string,
-    dialogs?: { ask(questions: QuestionItem[], signal: AbortSignal): Promise<string> },
+    dialogs?: {
+      ask(questions: QuestionItem[], signal: AbortSignal, timeoutMs?: number): Promise<string>;
+    },
   ) => Promise<string>;
   // Refused to the session's subagents, which inherit its tools, with this
   // as the reason: the call speaks for the session itself.

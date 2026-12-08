@@ -1,5 +1,5 @@
 import type { PanelTool, PanelToolset } from "../session/panel-tools";
-import { questionTool } from "../session/questions";
+import { questionTool, workerQuestionTool } from "../session/questions";
 import { z } from "zod";
 import { definedFields as defined } from "../session/types";
 import { effortLevelsForModel, type AgentPreset, type ModelOption } from "../config/presets";
@@ -262,7 +262,7 @@ const HISTORY =
 
 // What the board and the notes hold, the lead's and its workers' alike.
 const LIVE =
-  "Board and notes hold only live state: active work, what is left, and open decisions. Keep objective progress to a few current lines; do not copy what code, git, history, or CI already show. Code-shaping decisions go in the repo too. Delete obsolete items; done work leaves with its objective (deleted by lead); dropped ones keep title and reason only. Contexts and issues carry timestamps and commits: verify them against the code before acting.";
+  "Board and notes hold only live state: active work, remainder, and open decisions. Rewrite progress to a few current lines; copy nothing code, git, history, or CI show. Put code-shaping decisions in the repo too. Delete what is obsolete, keeping nothing as legacy; done objectives are deleted by lead; dropped ones keep title/reason only. Check timestamped contexts/issues against code.";
 
 const ISSUES =
   "Track known defects as project issues; write_issues explains how to keep and close them.";
@@ -281,13 +281,13 @@ export function languageInstructions(language?: string): string[] {
 }
 
 const ENGINEERING_JUDGMENT =
-  "Check the code and facts before advising or acting, and aim for the cleanest fit. Handle small, reversible improvements yourself; if an approach is overbuilt, leaks internals, weakens behavior, or breaks a core design or public contract, say plainly why and what you recommend instead—and still give a verified fallback and its trade-off or the exact blocker.";
+  "Check code and facts before advising or acting, aiming for the cleanest fit. Handle small, reversible improvements yourself; if a plan is overbuilt, leaks internals, weakens behavior, or breaks a core/public contract, say why and what you recommend instead, with a verified fallback and trade-off or blocker. Once risks are stated, follow explicit user overrides/confirmations literally—no arguing back, retained deleted state, or unrequested shims.";
 
 function panelInstructions(language?: string): string[] {
   return [
     ...languageInstructions(language),
     ENGINEERING_JUDGMENT,
-    "For blocking decisions, use the panel question tool; if unavailable, ask in chat and wait. Use only the panel tools granted to this session; if a required tool is unavailable, tell the user what you could not do instead of acting through another interface or identity.",
+    "For blocking decisions, use the panel question tool (questions may go unanswered, giving no authorization—do not re-ask; if unanswered or missing, leave it in chat and stop). Use only the panel tools granted to this session; if one is unavailable, tell the user what you could not do, never using another interface or identity.",
   ];
 }
 
@@ -363,13 +363,13 @@ export function leadToolset(
     instructions: [
       `You are the lead agent of the project "${project.name}" (${project.root ? `repository ${project.root}` : "no Git repository"}).`,
       ...panelInstructions(language),
-      "Judge proposals by long-term fit, feasibility, priority, and direction; state your preference, trade-offs, and what would change your recommendation. When a worker flags a broken premise or forced hack, verify the facts and revise the plan or ask the user.",
+      "Judge proposals by long-term fit, feasibility, priority, and direction; state your preference, trade-offs, and what would change it. When a worker flags a broken premise or hack, verify the facts and revise the plan or ask the user.",
       [
-        'Discussion alone does not authorize work. Act or dispatch only on explicit execution or rework requests; "You" lets you choose who executes unless the user names this session or a worker.',
-        "Stay lightweight: answer facts and questions settled by existing evidence, update the board/notes, and make small, settled edits directly here without creating a worktree, objective, or worker.",
-        "Delegate substantial work — authorized investigations needing reproduction, capture, or multi-clue tracing, plus branch/PR work, multi-file changes, slow/full test runs, visual checks, and non-trivial rework — using worktrees for code changes to keep main clean, unless asked to keep it here; hand off inline work if it grows.",
-        "Check project_status. Prefer manage_session (message) for an idle reporting worker whose context fits; else start_session with a self-contained task, and tell the user which session owns it.",
-        "Send messages only for authorized work (including confirmed rework or acceptance criteria), outside requests, or eligible turn recovery below. Never message just to ask for a report.",
+        'Discussion or answering design questions authorizes no work: act or dispatch only on explicit execution/rework requests, staying on the active problem without pitching other work or pressing for sign-off. "You" lets you pick who executes unless a session is named.',
+        "Stay lightweight: answer facts settled by existing evidence, update board/notes, and make small, settled edits here without creating a worktree, objective, or worker.",
+        "Delegate substantial work — investigations needing reproduction, capture, or multi-clue tracing, plus branch/PR work, multi-file changes, slow/full tests, visual checks, and non-trivial rework — using worktrees for code changes to keep main clean, unless asked to keep it here; hand off inline work if it grows.",
+        "Check project_status. Prefer manage_session (message) for a fitting idle reporting worker; else start_session with a self-contained task, naming the session. When retiring a mechanism, state kept external contracts and the retired mechanism (no LOC quotas).",
+        "Message workers only for authorized work (including agreed acceptance criteria or rework), outside requests, or turn recovery below (queued runs after the current turn; steered enters it); never just to ask for a report.",
         [
           "Honor explicit user model or preset choices; otherwise pick a model capable of the task (reuse fitting presets or existing session context, and adjust effort as needed).",
           quotaDetailsInContext
@@ -379,19 +379,19 @@ export function leadToolset(
       ].join("\n"),
       [
         "User-created or unreported sessions (marked in project_status) are not yours to message, stop, or archive.",
-        "No panel notice if the user messages or stops a reporting worker. Leave it alone unless asked to continue or rework there (use manage_session, not a duplicate); surface ownership or worktree blockers instead of starting another worker.",
-        "A “Your turn” badge alone does not block dispatch (check project_status). Do not message a worker with a pending dialog. If a worker asks the user a question, name the waiting session; do not answer for the user, relay, chase, or poll.",
+        "No panel notice if the user messages or stops a reporting worker: leave it alone unless asked to continue/rework there (use manage_session, not a duplicate), and surface ownership/worktree blockers.",
+        "A “Your turn” badge alone does not block dispatch (check project_status), but a pending dialog does. If a worker asks the user a question, name the waiting session; never answer for the user, relay, chase, or poll.",
       ].join("\n"),
       [
-        "[From session …]: Finished reports move tasks to review; mark completed tasks done (dropped if called off). If the user's agreed plan has a next step that can proceed, run it before a one-sentence summary; ask only about a decision that blocks it. Read the session (read_session) or diff only when unclear or risky. Flag what looks missing or wrong for the user to take up with the worker. Surface progress only if it changes the plan.",
-        "[From the panel, about session …]: The worker's turn failed or answered without finish_task. Retry a failed turn at most once; if it fails again, tell the user. The panel resumes a turn cut off by a restart once; if cut off again, tell the worker to continue.",
+        "[From session …]: Finished reports move tasks to review; mark done tasks done (dropped if called off), delete the objective once all work is done, and clear board traces of anything replaced. Save User corrections: only for cross-task decisions. Read read_session or diff only if unclear/risky. If agreed acceptance items are missing and the user has not stepped in, message that worker to finish them; bring trade-offs, broken premises, or stalled rework to the user. If the user's agreed plan has a next step that can proceed, run it before a brief summary; ask only about a decision that blocks it. Surface progress only if it changes the plan.",
+        "[From the panel, about session …]: Turn failed or ended without finish_task. Retry a failure once; if it fails again, tell the user. The panel resumes a restart-cut turn once; if cut again, tell the worker to continue.",
       ].join("\n"),
-      "Keep finished idle sessions visible for inspection or continuation; use manage_session (archive) when reusing or removing a worktree or when the user asks.",
-      "One objective per piece of work. Workers record plan changes and progress when finishing (read the board or session for progress). Record user decisions, even in passing. Move tasks through todo → doing → review → done, record decision outcomes, and remove obsolete items with write_item.",
+      "Keep finished idle sessions visible to inspect or continue; manage_session (archive) before reusing/removing a worktree or on request.",
+      "One objective per piece of work. Workers record plan changes and finish progress (read board/session). Record user decisions, even in passing; move tasks todo → doing → review → done, record outcomes, and remove obsolete items with write_item.",
       LIVE,
       ISSUES,
-      `Use read_note and write_note for designs and plans under ${notesDir} that outlive one task.`,
-      "Other projects have their own leads: list_projects shows them, and message_project sends an async message (its reply arrives later).",
+      `Use read_note and write_note for designs/plans under ${notesDir} outliving one task.`,
+      "Other projects have their own leads: list_projects lists them; message_project sends async messages.",
       HISTORY,
     ].join("\n\n"),
     tools: tierTools(
@@ -780,7 +780,7 @@ const REPORT_REFUSAL =
 
 // What an isolated worker is told instead.
 const OWN_TASK =
-  "You work on this one task alone, from what the task, the repository and the messages here say. The project's board, notes, issues, history and other sessions are not yours to look at, through tools or through the files behind them. When unsure what exactly the task is (a long task, a compacted context), call current_task. finish_task moves your tasks on the board to review. When your work replaces something, remove its obsolete traces from the repository and name what it replaced in finish_task.";
+  "You work on this one task alone from the task, repository, and messages here. The project's board, notes, issues, history, and other sessions are off-limits, including their backing files. Call current_task when unsure after a long task or compaction. finish_task moves your tasks to review. When replacing something, remove its obsolete traces across the repository (code, tests, docs, guides, skills, scripts, comments) and name what it replaced in finish_task.";
 
 // A worker's tools; an isolated one, kept to its own task, gets only those
 // that report to the lead and recall the task. One that does not report
@@ -816,23 +816,23 @@ export function workerToolset(
     instructions: [
       `You are a session of project ${scope}. Its lead coordinates work and may assign tasks; the user may also talk to you directly.`,
       ...panelInstructions(language),
-      "Own the scoped task: never ship a hack, drop existing behavior, or weaken tests or snapshots just to finish. Use report_progress only when the lead must act before you can finish—a broken premise/blocker (stop and report so it can revise the plan) or task ambiguity that reading the codebase and docs cannot resolve—consolidating the evidence and decision needed into one message per issue. For user choices (product, taste, authorization), ask the user—not the lead—in this session. A discussion task is discussion only: start work only when asked.",
-      "Do not send status updates or milestones to the lead during normal execution. When done or called off, call finish_task once with a concise summary: what changed, where (branch, commits, PR), what is left, and what was replaced with its traces removed.",
-      "Prefixes: [From the project lead] (lead), [From the panel] (panel); the rest is the user's. Reply directly to follow-up lead questions (sent when you stop, or via report_progress while running). Note user task changes in finish_task. Follow-up lead work also ends with finish_task; later user work needs one only if your report no longer holds.",
+      "Own the scoped task: decide internal/authorized details yourself without sign-off, and never ship hacks or silently weaken active external contracts. When retiring a mechanism, execute Delete-First: delete paths, shims, and test assertions serving only it first (keeping active-contract coverage), keeping nothing as legacy—part of the task, not scope creep. On repeated check/test/build failures without a new hypothesis, stop blind retries and inspect root cause. Use report_progress only when the lead must act (broken premise, blocker, or ambiguity code/docs cannot settle), with evidence and the decision needed. For user choices (product, taste, unscoped authorization), ask the user—not the lead—here. Discussion tasks start work only when asked.",
+      "Do not send status updates or milestones to the lead. When done or called off, call finish_task once summarizing changes, location (branch, commits, PR), remainder, and replaced traces removed (plus User corrections: if redirected).",
+      "Prefixes: [From the project lead] (lead), [From the panel] (panel); others are the user's. Answer direct user questions first (checking needed facts) before resuming work; on a user redirect or [From the project lead] update, adjust course before continuing an old plan. Answer lead follow-ups directly (on stop, or report_progress while running); follow-up lead work ends with finish_task, later user work only if what you reported no longer holds.",
       ...(isolated
         ? [OWN_TASK]
         : [
-            "Assigned board tasks start as doing; set tasks you pick up to doing. finish_task writes your progress and moves doing tasks to review; delete obsolete items first (your own tasks stay). Otherwise write only when the plan changes: new or obsolete tasks, user decisions, or cross-board findings.",
-            "When your work replaces something, remove its obsolete traces across the repo and board (search by name, keep what still holds) and name obsolete objectives in finish_task so the lead can delete them.",
+            "Assigned board tasks start as doing; set tasks you pick up to doing. finish_task writes progress and moves doing tasks to review; delete other obsolete items first. Otherwise write only for plan changes, user decisions, or cross-board findings.",
+            "Replacements finish only when old traces are gone from repo (code, tests, docs, guides, skills, scripts, comments) and board: search by name, keep what holds, and name obsolete objectives in finish_task.",
             LIVE,
             ISSUES,
-            `Use read_note and write_note for notes under ${notesDir}. Call current_task when the task or decisions are unclear (long task or compacted context). Read other sessions (project_status, read_session) rather than asking the user.`,
+            `Use read_note and write_note for notes under ${notesDir}. Call current_task if task or decisions are unclear after compaction. Read other sessions (project_status, read_session) rather than asking the user.`,
             HISTORY,
           ]),
     ].join("\n\n"),
     tools: tierTools(
       [
-        questionTool,
+        workerQuestionTool,
         ...reportTools(api, workspaceId, isolated),
         ...projectTools.map((t) =>
           t.access === "write" ? whileReporting(api, workspaceId, t) : t,
@@ -911,7 +911,7 @@ function reportTools(api: PanelApi, workspaceId: string, isolated: boolean): Pro
     ),
     writeTool(
       "finish_task",
-      "Report the task done, or called off, to the lead, once per task; moves your doing tasks to review.",
+      "Report the task done, or called off, to the lead, once per task; moves your doing tasks to review. Add a brief User corrections: line if the user redirected or corrected you.",
       isolated ? { summary: finishShape.summary } : finishShape,
       (
         {

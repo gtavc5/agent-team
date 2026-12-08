@@ -17,7 +17,12 @@ import { applyNonInteractiveGitEnv } from "./git-env";
 import { PI_CAPABILITIES, type BoundarySteer, type SessionEventMeta } from "./handle";
 import { HostSessionBase } from "./session-base";
 import { PanelBridge } from "./panel-bridge";
-import { allowsBoundarySteer, PiProviderAdapter, type PiFailure } from "./acp/adapter";
+import {
+  acpQuestionTimeoutCapMs,
+  allowsBoundarySteer,
+  PiProviderAdapter,
+  type PiFailure,
+} from "./acp/adapter";
 import { ACP, inspectAcpRuntime } from "./acp/auth";
 import type { AcpProcessTarget } from "./acp/process-exit";
 import {
@@ -136,9 +141,14 @@ export class PiSession extends HostSessionBase {
   private context: ContextUsage | null = null;
   private stats?: Row;
   private boundary?: (explicitOnly: boolean) => BoundarySteer | undefined;
+  private acpQuestionCapMs?: number;
   private readonly questions = new QuestionDialogs(
     () => (this.turn && !this.stopping ? this.identity() : undefined),
     (e, r) => this.emit(e, r),
+    () =>
+      (this.turn?.provider ?? this.catalog.applied?.split("/", 1)[0]) === ACP
+        ? this.acpQuestionCapMs
+        : undefined,
   );
   private readonly extUi: PiExtensionUi;
   private log: ReturnType<typeof lifecycleWriter>;
@@ -406,6 +416,7 @@ export class PiSession extends HostSessionBase {
       else delete env.PI_OFFLINE;
 
       env.PI_ANTIGRAVITY_BINDING_IDLE_MS ??= String((c.piAcp?.binding_idle_seconds ?? 600) * 1000);
+      this.acpQuestionCapMs = acpQuestionTimeoutCapMs(env, agentDir);
       const extraArgs = options.piArgs ?? c.piArgs ?? [];
       const providerEntry = c.piAntigravityEntryPath ?? packages.piAntigravityEntryPath;
       const acpBoundarySteer =
