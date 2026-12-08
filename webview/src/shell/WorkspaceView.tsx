@@ -463,7 +463,7 @@ export const WorkspaceView = memo(function WorkspaceView({
     .join("\n");
   const settledAgents = useMemo<AgentInfo[]>(
     () => activeWs?.agents ?? [],
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on how the agents look; see above
+    // oxlint-disable-next-line react/exhaustive-deps -- keyed on how the agents look; see above
     [agentsLook],
   );
 
@@ -557,7 +557,7 @@ export const WorkspaceView = memo(function WorkspaceView({
   );
   const choiceWorkspaceId = activeWs?.id;
   // A workspace switch used to remount and reset every fold.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+  // oxlint-disable-next-line react/exhaustive-deps
   const transcriptChoices = useMemo((): TranscriptChoices => new Map(), [choiceWorkspaceId]);
   const jumpToWorkspaceMessage = useCallback(
     (wsId: string, msgId: string) => {

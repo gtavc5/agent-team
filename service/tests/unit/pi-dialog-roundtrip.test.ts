@@ -34,7 +34,7 @@ export default (pi) => {
   });
 };`,
   );
-  // eslint-disable-next-line @typescript-eslint/unbound-method -- The wrapper supplies the actual LocalHost receiver.
+  // oxlint-disable-next-line typescript/unbound-method -- The wrapper supplies the actual LocalHost receiver.
   const createSession = LocalHost.prototype.createSession;
   vi.spyOn(LocalHost.prototype, "createSession").mockImplementation(function (
     this: LocalHost,

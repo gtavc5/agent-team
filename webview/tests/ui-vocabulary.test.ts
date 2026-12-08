@@ -131,19 +131,21 @@ it("uses semantic size tokens for Usage text except the responsive KPI figure", 
 });
 
 it("removes the inner tint only inside already-tinted subagent containers", () => {
-  const background = (selector: string) =>
-    componentRules
-      .find((rule) =>
-        rule.selectorText
-          .split(",")
-          .map((s) => s.trim())
-          .includes(selector),
-      )
-      ?.style.getPropertyValue("background");
-  expect(background(".subagent-item .subagent-item")).toBe("transparent");
-  expect(background(".subagent-details .subagent-prompt")).toBe("transparent");
-  expect(background(".ap-session")).toBe("var(--bg-primary)");
-  expect(background(".ap-work")).toBe("var(--bg-secondary)");
+  const styleFor = (selector: string) =>
+    componentRules.find((rule) =>
+      rule.selectorText
+        .split(",")
+        .map((s) => s.trim())
+        .includes(selector),
+    )?.style;
+  // The shorthand can serialize a transparent background as `none`.
+  for (const selector of [".subagent-item .subagent-item", ".subagent-details .subagent-prompt"]) {
+    const style = styleFor(selector);
+    expect(style?.getPropertyValue("background-color"), selector).toBe("transparent");
+    expect(style?.getPropertyValue("background-image"), selector).toBe("none");
+  }
+  expect(styleFor(".ap-session")?.getPropertyValue("background")).toBe("var(--bg-primary)");
+  expect(styleFor(".ap-work")?.getPropertyValue("background")).toBe("var(--bg-secondary)");
 });
 
 it("keeps shared UI styles independent of product surfaces", () => {

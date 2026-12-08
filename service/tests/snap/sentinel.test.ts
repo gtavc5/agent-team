@@ -2,7 +2,8 @@ import { readFileSync, readdirSync } from "node:fs";
 import { isIP } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import ts from "typescript";
+import { Visitor } from "rolldown/utils";
+import { parseSource } from "../../../scripts/dev/source-syntax.ts";
 import { steerReceipt, validateTurn } from "./pi-capture-contract";
 import { piFrames } from "./pi-wire";
 import { sanitizer } from "../../../scripts/dev/capture-pi";
@@ -44,11 +45,14 @@ function publicIPv4(ip: string): boolean {
 
 function sourceStrings(text: string): string[] {
   const strings: string[] = [];
-  const visit = (node: ts.Node) => {
-    if (ts.isStringLiteralLike(node) || ts.isTemplateLiteralToken(node)) strings.push(node.text);
-    ts.forEachChild(node, visit);
-  };
-  visit(ts.createSourceFile("fixture.ts", text, ts.ScriptTarget.Latest));
+  new Visitor({
+    Literal({ value }) {
+      if (typeof value === "string") strings.push(value);
+    },
+    TemplateElement({ value }) {
+      strings.push(value.cooked ?? value.raw);
+    },
+  }).visit(parseSource("fixture.ts", text).program);
   return strings;
 }
 
@@ -180,6 +184,9 @@ describe("Pi golden fixture privacy sentinel", () => {
       audit('const label = r.checkpoints.stats; const host = "private.sentinel.museum";', true),
     ).toEqual(["private domain"]);
     expect(audit("const label = r.checkpoints.stats;", true)).toEqual([]);
+    expect(audit("const host = `private\\u002esentinel\\u002emuseum${suffix}`;", true)).toEqual([
+      "private domain",
+    ]);
   });
 
   it("allows documentation addresses, RFC1918 test hosts and reserved domains", () => {

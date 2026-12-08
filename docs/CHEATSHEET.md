@@ -90,6 +90,10 @@ AGENT_TEAM_HOST=127.0.0.1 AGENT_TEAM_PORT=9801 AGENT_TEAM_BASE_DIR="$demo_dir" n
 
 Run from the repository root in a development checkout (not an installed checkout serving its `dist/`). Install Chromium once with `npx playwright install chromium` for Slow/CI; on Linux use `--with-deps` if browser libraries are missing. Linux CI also provisions offline Pi; see the [workflow](../.github/workflows/ci.yml).
 
+`npm run check` uses native TypeScript 7 (`tsc`) for all three projects and Oxlint with `oxlint-tsgolint` for type-aware lint. CI runs the package launchers through Node on Linux and Windows. The existing Rolldown parser serves the source guards; they do not use a second TypeScript compiler.
+
+[`.oxlintrc.json`](../.oxlintrc.json) keeps the previous TypeScript policy explicitly: 20 base rules, four extra TypeScript syntax rules and 23 type-aware rules. The three core rules (`no-array-constructor`, `no-unused-expressions`, `no-unused-vars`) use `eslint/` rule IDs without the ESLint engine. JavaScript and Vite/Vitest entry configs remain syntax-only. The webview keeps ten native React Hooks rules at the prior severities; `config` and `gating` are omitted because YAAT does not use React Compiler. The four previously disabled Compiler rules remain off. Unused `oxlint-disable` directives fail the check.
+
 | Task                                                     | Command                                                       |
 | -------------------------------------------------------- | ------------------------------------------------------------- |
 | Typecheck, lint, format check                            | `npm run check`                                               |

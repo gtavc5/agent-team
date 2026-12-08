@@ -170,7 +170,7 @@ test("handles JSX comments, JSX text, generic TSX signatures, and empty JS block
         "  );",
         "}",
       ].join("\n"),
-      true,
+      "file.tsx",
     ),
     16,
   );
@@ -184,14 +184,27 @@ test("handles JSX comments, JSX text, generic TSX signatures, and empty JS block
         "// real comment after generic function type, not JSX text",
         "export const id: Identity = <T,>(value: T) => value;",
       ].join("\n"),
-      true,
+      "file.tsx",
     ),
     4,
   );
 
-  assert.equal(countCodeLines("export default <div>\n{/* comment */}\n</div>;", true), 2);
-  assert.equal(countCodeLines("const x = <div>(note):\n{/* comment */}\n</div>;", true), 2);
-  assert.equal(countCodeLines('<div title="\\">\n{/* comment */}\n</div>;', true), 2);
+  assert.equal(countCodeLines("export default <div>\n{/* comment */}\n</div>;", "file.tsx"), 2);
+  assert.equal(countCodeLines("const x = <div>(note):\n{/* comment */}\n</div>;", "file.tsx"), 2);
+  assert.equal(countCodeLines('<div title="\\">\n{/* comment */}\n</div>;', "file.tsx"), 2);
+});
+
+test("uses UTF-16 parser spans around Unicode and JSX comments", () => {
+  const source = [
+    'const label = "中文 😀"; /*',
+    "  only a comment",
+    "*/",
+    'export default <div title="中文😀">',
+    "  {/* ignore */}",
+    "  {/* ignore too */}<span>Keep</span>",
+    "</div>;",
+  ].join("\r\n");
+  assert.equal(countCodeLines(source, "file.tsx"), 4);
 });
 
 const row = (workspace, test, prod, testFiles = []) => ({ workspace, test, prod, testFiles });

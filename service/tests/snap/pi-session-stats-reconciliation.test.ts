@@ -43,7 +43,7 @@ it("joins a replayed Pi compaction and responseId-less inference with their impo
   try {
     // The native writer appends before emitting compaction_end. Seed an older
     // compaction with identical contents: only the fresh entry may join the mark.
-    // eslint-disable-next-line @typescript-eslint/unbound-method
+    // oxlint-disable-next-line typescript/unbound-method -- The wrapper calls with the actual player receiver.
     const play = PiRpcPlayer.prototype.play;
     vi.spyOn(PiRpcPlayer.prototype, "play").mockImplementation(function (this: PiRpcPlayer, frame) {
       if (frame.type === "compaction_start" || frame.type === "compaction_end") {

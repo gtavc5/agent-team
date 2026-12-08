@@ -32,6 +32,8 @@ function runAsync(args, cwd, env = process.env) {
 function resolveBin(cwd, pkg, binName = pkg) {
   const require = createRequire(join(cwd, "package.json"));
   const manifestPath = require.resolve(`${pkg}/package.json`);
+  // Resolve the package's JS launcher, not the shell-specific .bin shim. The
+  // TypeScript and Oxlint launchers select their native platform binaries.
   const { bin } = require(manifestPath);
   const entry = typeof bin === "string" ? bin : bin?.[binName];
   if (!entry) throw new Error(`Missing ${binName} binary in ${manifestPath}`);
@@ -58,23 +60,12 @@ function buildWebview() {
 }
 
 function typecheckTasks() {
-  return [
-    {
-      name: "typecheck:webview",
-      args: [resolveBin(join(repo, "webview"), "typescript", "tsc"), "-p", "tsconfig.json"],
-      cwd: join(repo, "webview"),
-    },
-    {
-      name: "typecheck:service",
-      args: [resolveBin(join(repo, "service"), "typescript", "tsc"), "-p", "tsconfig.json"],
-      cwd: join(repo, "service"),
-    },
-    {
-      name: "typecheck:root",
-      args: [resolveBin(repo, "typescript", "tsc"), "-p", "tsconfig.json"],
-      cwd: repo,
-    },
-  ];
+  const args = [resolveBin(repo, "typescript", "tsc"), "-p", "tsconfig.json"];
+  return ["webview", "service", "root"].map((name) => ({
+    name: `typecheck:${name}`,
+    args,
+    cwd: name === "root" ? repo : join(repo, name),
+  }));
 }
 
 function runTypecheck() {
@@ -83,13 +74,12 @@ function runTypecheck() {
 
 function runCheck(concurrency = workerSlots()) {
   const [webviewTc, serviceTc, rootTc] = typecheckTasks();
-  // Longest-processing-time-first so bounded pools (e.g. 4-vCPU CI) start eslint
-  // immediately and backfill shorter read-only checks as slots free up.
+  // Start the longest read-only checks first when the worker pool is bounded.
   return runParallelChecks(
     [
-      { name: "lint", args: [resolveBin(repo, "eslint"), "."], cwd: repo },
-      webviewTc,
       { name: "fmt:check", args: [resolveBin(repo, "prettier"), "--check", "."], cwd: repo },
+      { name: "lint", args: [resolveBin(repo, "oxlint"), "--type-aware"], cwd: repo },
+      webviewTc,
       serviceTc,
       rootTc,
     ],
@@ -125,6 +115,8 @@ async function runRoot() {
       [
         "--test",
         "scripts/dev/capture-tooling.test.ts",
+        "scripts/dev/lint-config.test.mjs",
+        "scripts/dev/source-syntax.test.ts",
         "scripts/dev/test-loc-ratio.test.mjs",
         "scripts/dev/test-resources.test.mjs",
       ],

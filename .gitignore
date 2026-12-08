@@ -3,6 +3,7 @@
 # file in an ordinary git add. Intentionally list each new tracked root here.
 *
 !/.gitignore
+!/.oxlintrc.json
 !/.prettierignore
 !/.prettierrc.json
 !/AGENTS.md
@@ -10,7 +11,6 @@
 !/NOTICE
 !/README.md
 !/config.example.toml
-!/eslint.config.mjs
 !/package-lock.json
 !/package.json
 !/pixi.lock

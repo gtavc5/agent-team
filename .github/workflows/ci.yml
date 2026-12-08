@@ -46,7 +46,9 @@ jobs:
           key: playwright-chromium-shell-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}
       - if: runner.os == 'Linux'
         run: |
-          npm install -g @earendil-works/pi-coding-agent@1.7.0
+          pi_binary="$GITHUB_WORKSPACE/node_modules/.bin/pi"
+          "$pi_binary" --version
+          printf 'PI_BINARY=%s\n' "$pi_binary" >> "$GITHUB_ENV"
           npm install --prefix "$HOME/.pi/agent/npm" pi-subagents@0.90.0
           printf '%s\n' '{"packages":["npm:pi-subagents"]}' > "$HOME/.pi/agent/settings.json"
       - if: runner.os == 'Linux'

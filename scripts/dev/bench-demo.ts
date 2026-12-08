@@ -712,10 +712,13 @@ export async function runDemoBrowserSuite(options: DemoSuiteOptions = {}) {
     };
   };
 
-  const outcome = await run().finally(async () => {
+  let outcome;
+  try {
+    outcome = await run();
+  } finally {
     await teardown();
     if (activeTeardown === teardown) activeTeardown = null;
-  });
+  }
   return {
     ...outcome,
     metrics: { ...outcome.metrics, totalDurationMs: round(performance.now() - suiteStarted) },

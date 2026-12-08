@@ -450,7 +450,9 @@ export class PiSession extends HostSessionBase {
       const binary = options.piBinary ?? c.piBinary ?? env.YAAT_PI_BIN;
       args.unshift("--mode", "rpc");
       args.push("-e", extension, ...extraArgs);
-      rpc = (options.rpcFactory ?? PiRpcClient.spawn)({ binary, cwd, env, args });
+      const { rpcFactory } = options;
+      const spawnOptions = { binary, cwd, env, args };
+      rpc = rpcFactory ? rpcFactory(spawnOptions) : PiRpcClient.spawn(spawnOptions);
       const engine = { rpc, key, token, acpBoundarySteer, acpTarget };
 
       // Pi creates the session JSONL file lazily on the first persisted message; harden it once it appears.

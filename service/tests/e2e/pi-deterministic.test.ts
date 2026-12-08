@@ -541,7 +541,7 @@ async function runDeterministicPiScenario() {
     };
     // The production LocalHost constructs every PiSession; inject only the test home.
     // Preserve the actual receiver when calling the original methods below.
-    // eslint-disable-next-line @typescript-eslint/unbound-method
+    // oxlint-disable-next-line typescript/unbound-method
     const discover = LocalHost.prototype.discoverPiModels;
     vi.spyOn(LocalHost.prototype, "discoverPiModels").mockImplementation(function (
       this: LocalHost,
@@ -549,7 +549,7 @@ async function runDeterministicPiScenario() {
     ) {
       return discover.call(this, { ...config, ...isolate });
     });
-    // eslint-disable-next-line @typescript-eslint/unbound-method
+    // oxlint-disable-next-line typescript/unbound-method
     const create = LocalHost.prototype.createSession;
     vi.spyOn(LocalHost.prototype, "createSession").mockImplementation(function (
       this: LocalHost,
@@ -561,7 +561,7 @@ async function runDeterministicPiScenario() {
     });
     // Observe socket connections and RPC operations; keep the extension real.
     let panelConnections = 0;
-    // eslint-disable-next-line @typescript-eslint/unbound-method
+    // oxlint-disable-next-line typescript/unbound-method -- The wrapper calls with the actual bridge receiver.
     const listen = PanelBridge.prototype.listen;
     vi.spyOn(PanelBridge.prototype, "listen").mockImplementation(async function (
       this: PanelBridge,
@@ -571,7 +571,7 @@ async function runDeterministicPiScenario() {
       ports.add(address.port);
       return address;
     });
-    // eslint-disable-next-line @typescript-eslint/unbound-method
+    // oxlint-disable-next-line typescript/unbound-method -- The wrapper calls with the actual bridge receiver.
     const register = PanelBridge.prototype.registerSession;
     vi.spyOn(PanelBridge.prototype, "registerSession").mockImplementation(function (
       this: PanelBridge,

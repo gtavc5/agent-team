@@ -20,7 +20,7 @@
     "test:slow": "node scripts/dev/run-tests.mjs root slow",
     "test:ci": "node scripts/dev/run-tests.mjs root ci",
     "typecheck": "node scripts/dev/run-tests.mjs root typecheck",
-    "lint": "eslint .",
+    "lint": "oxlint --type-aware",
     "fmt": "prettier --write .",
     "format": "prettier --write .",
     "fmt:check": "prettier --check .",
@@ -33,11 +33,17 @@
     "smoke:codex": "tsx scripts/dev/smoke-codex.ts"
   },
   "devDependencies": {
-    "eslint": "^10.10.0",
-    "eslint-plugin-react-hooks": "^7.1.1",
-    "prettier": "^3.3.0",
-    "tsx": "^4.23.13",
-    "typescript": "^5.8.0",
-    "typescript-eslint": "^8.69.0"
+    "oxlint": "~1.97.0",
+    "oxlint-tsgolint": "~7.0.2009",
+    "prettier": "^3.10.2",
+    "rolldown": "~1.3.4",
+    "tsx": "^4.23.15",
+    "typescript": "~7.0.2",
+    "vite": "^8.4.1"
+  },
+  "overrides": {
+    "@earendil-works/pi-coding-agent@1.8.0": {
+      "minimatch": "^11.0.11"
+    }
   }
 }
