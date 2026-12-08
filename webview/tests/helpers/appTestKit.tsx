@@ -17,6 +17,14 @@ export const flushEffects = (action?: () => void) =>
     return Promise.resolve();
   });
 
+export async function flushLazyFilesPanel(action?: () => void) {
+  await act(async () => {
+    action?.();
+    await import("../../src/panels/FilesPanel");
+  });
+  await flushEffects();
+}
+
 export function selectCode(root: ParentNode) {
   act(() => {
     const range = document.createRange();

@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { fireEvent } from "@testing-library/react";
-import { flushEffects } from "./helpers/appTestKit";
+import { flushLazyFilesPanel } from "./helpers/appTestKit";
 import { textFile, jsonReply } from "./helpers/fileFixtures";
 import type { Message, Project, Workspace } from "../src/domain/client";
 import { message, newMessageFrame } from "./helpers/fixtures";
@@ -181,7 +181,8 @@ describe("files named in a delivered message", () => {
     const cwd = q.get("ws") === lead.id ? lead.cwd : `/${q.get("ws")}`;
     return jsonReply(textFile(`${cwd}/${q.get("path")}`));
   });
-  const followRef = () => flushEffects(() => fireEvent.click(document.querySelector(".file-ref")!));
+  const followRef = () =>
+    flushLazyFilesPanel(() => fireEvent.click(document.querySelector(".file-ref")!));
   beforeEach(() => {
     fetchMock.mockClear();
     vi.stubGlobal("fetch", fetchMock);

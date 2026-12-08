@@ -113,6 +113,15 @@
 .file-error {
   color: var(--error);
 }
+.fp-load-error {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  & .panel-btn {
+    margin-left: calc(-1px - var(--panel-btn-pad));
+  }
+}
 .code-view,
 .diff-view {
   flex: 1 1 auto;

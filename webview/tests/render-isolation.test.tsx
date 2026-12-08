@@ -26,6 +26,7 @@ import { WorkspaceView, type WorkspaceShellActions } from "../src/shell/Workspac
 import { ServerClient } from "../src/state/serverClient";
 import { ServerProvider } from "../src/state/serverContext";
 import { FakeSocket, initFrame, messagePage } from "./fakeSocket";
+import { flushLazyFilesPanel } from "./helpers/appTestKit";
 import { deferred } from "./helpers/deferred";
 import { agent, message, messageDoneFrame, project, workspace } from "./helpers/fixtures";
 import { advanceTime, openSocket, receive } from "./helpers/stateTestKit";
@@ -262,10 +263,9 @@ describe("render isolation", () => {
         vi.fn().mockResolvedValue({ ok: true, statusText: "OK", json: () => Promise.resolve(dir) }),
       );
       const { sock, workspace: onWs } = setup(activeWsId);
-      await act(async () => {
-        fireEvent.click(screen.getAllByRole("button", { name: "Files" })[0]);
-        await Promise.resolve();
-      });
+      await flushLazyFilesPanel(() =>
+        fireEvent.click(screen.getAllByRole("button", { name: "Files" })[0]),
+      );
       const rootLabels = () =>
         [...document.querySelectorAll<HTMLOptionElement>("select.fp-roots option")]
           .filter((o) => o.value)

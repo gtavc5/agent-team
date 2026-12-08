@@ -7,7 +7,13 @@ import * as telemetry from "../src/ui/telemetry";
 import { AUTO_RELOAD, type AgentInfo, type Message, type Workspace } from "../src/domain/client";
 
 import { FakeSocket, initFrame, messagePage, searchReply } from "./fakeSocket";
-import { advanceTime, event, flushEffects, selectCode } from "./helpers/appTestKit";
+import {
+  advanceTime,
+  event,
+  flushEffects,
+  flushLazyFilesPanel,
+  selectCode,
+} from "./helpers/appTestKit";
 import { agent, message, newMessageFrame, workspace } from "./helpers/fixtures";
 import { directory, textFile, jsonReply } from "./helpers/fileFixtures";
 import {
@@ -677,7 +683,7 @@ it("reopens a session evicted by its late detail reply", () => {
 
 const diagnostics = { issues: [] };
 
-const clickToLoad = (target: Element) => flushEffects(() => fireEvent.click(target));
+const clickToLoad = (target: Element) => flushLazyFilesPanel(() => fireEvent.click(target));
 
 describe("files panel", { tags: ["app-detail"] }, () => {
   const fetchMock = vi.fn((url: string) => {
