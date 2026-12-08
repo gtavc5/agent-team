@@ -285,6 +285,36 @@ async function snapshot(): Promise<ProcessRow[]> {
   return windows ? parseWindowsSnapshot(stdout) : parsePosixSnapshot(stdout);
 }
 
+/** Expand an identified ACP root set across descendants and proven ACP-owned process groups
+ * (excluding `excludedGroup`), so reparented wrapper/unshare children and their subtrees stay tracked
+ * without pulling in Pi's foreground group, a shared parent group, or an unrelated sibling-led group. */
+export function expandAcpTree(
+  rows: readonly ProcessRow[],
+  owned: Set<number>,
+  groups: Set<number>,
+  acpGroups: Set<number>,
+  excludedGroup = 0,
+): void {
+  let ownedSize: number;
+  let groupSize: number;
+  do {
+    ownedSize = owned.size;
+    groupSize = acpGroups.size;
+    for (const row of rows) {
+      if (owned.has(row.parent) || (row.group && acpGroups.has(row.group))) {
+        owned.add(row.pid);
+      }
+    }
+    for (const row of rows) {
+      // Promote a group only when its leader is itself proven to be inside the owned ACP tree.
+      if (row.group && row.group !== excludedGroup && owned.has(row.pid) && owned.has(row.group)) {
+        groups.add(row.group);
+        acpGroups.add(row.group);
+      }
+    }
+  } while (owned.size !== ownedSize || acpGroups.size !== groupSize);
+}
+
 /** Snapshot the *attached* Pi → ACP supervisor subtree before stdin EOF. Both supervisor and its
  * agent child detach on POSIX. An agent exit clears the supervisor's 750 ms escalation timer, so
  * neither Pi's exit nor the supervisor's exit alone is evidence the old ACP subtree stopped. */
@@ -295,22 +325,16 @@ export async function captureAcpExit(pi: number, target: AcpProcessTarget = {}) 
   if (!owned.size) throw Error("Could not identify the attached ACP harness");
   // Ordinary Pi foreground tools share Pi's own group; separately detached
   // pi-subagents runners are independent jobs, not members of the ACP tree.
-  const groups = new Set<number>(byPid.get(pi)?.group === pi ? [pi] : []);
-  const descendants = (rows: readonly ProcessRow[]) => {
-    let size: number;
-    do {
-      size = owned.size;
-      for (const row of rows) if (owned.has(row.parent)) owned.add(row.pid);
-    } while (owned.size !== size);
-    for (const row of rows) if (row.group && owned.has(row.pid)) groups.add(row.group);
-  };
-  descendants(before);
+  const piRowGroup = byPid.get(pi)?.group ?? 0;
+  const groups = new Set<number>(piRowGroup === pi ? [pi] : []);
+  const acpGroups = new Set<number>();
+  expandAcpTree(before, owned, groups, acpGroups, piRowGroup);
   const timeoutMs = target.timeoutMs ?? 4000;
   return async () => {
     const deadline = Date.now() + timeoutMs;
     for (;;) {
       const live = await snapshot();
-      descendants(live);
+      expandAcpTree(live, owned, groups, acpGroups, piRowGroup);
       if (!live.some((r) => !r.zombie && (owned.has(r.pid) || groups.has(r.group)))) return;
       if (Date.now() >= deadline) throw Error("ACP process tree still running");
       await delay(100);

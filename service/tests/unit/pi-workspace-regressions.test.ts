@@ -14,6 +14,7 @@ import { listNotes, readNote, writeNote } from "../../src/project/notes";
 import { type PiSession } from "../../src/session/pi";
 import { PiProviderAdapter } from "../../src/session/acp/adapter";
 import {
+  expandAcpTree,
   identifyAcpRoots,
   parsePosixSnapshot,
   parseWindowsSnapshot,
@@ -1060,4 +1061,95 @@ it("parses POSIX/Windows process snapshots and identifies only direct ACP superv
     ),
   ).toThrow("Could not read process inventory");
   expect(() => parseWindowsSnapshot("[]", 10)).toThrow("Incomplete process inventory");
+});
+
+it("expands ACP trees across proven ACP groups while excluding shared, sibling-led, and unrelated processes", () => {
+  const target = {
+    providerDir: "/opt/node_modules/pi-antigravity-acp-provider",
+    binary: "/home/user/.local/bin/yaat-agy-acp",
+  };
+  const run = (lines: string[], excluded: number, initialGroups: number[] = []) => {
+    const rows = parsePosixSnapshot(lines.join("\n"), 100);
+    const owned = identifyAcpRoots(rows, 100, target, false);
+    const groups = new Set(initialGroups);
+    const acpGroups = new Set<number>();
+    expandAcpTree(rows, owned, groups, acpGroups, excluded);
+    return { owned, groups, acpGroups };
+  };
+
+  // Tracks supervisor -> proxy -> unshare -> reparented agy + child MCP, plus a later reparented
+  // member in the proven ACP group (205), while ignoring Pi's foreground tool (110) and runner (120).
+  const tree = run(
+    [
+      "100   1 100 Ss /usr/bin/node /opt/pi/cli.js --mode rpc",
+      "110 100 100 S  unshare --user --map-root-user --mount sh -c sleep 10",
+      "120 100 120 Ss /usr/bin/node /opt/jobs/runner.mjs",
+      `200 100 200 Ss /usr/bin/node ${target.providerDir}/src/acp/supervisor.mjs --command ${target.binary}`,
+      "201 200 201 Ss /usr/bin/node /home/user/.local/bin/yaat-agy-acp-proxy.mjs",
+      "202 201 201 S  unshare --user --map-root-user --mount --propagation private sh -c mount",
+      "203   1 201 S  /home/user/.local/bin/agy acp --gemini-dir /tmp/g",
+      "204 203 204 S  /usr/bin/node /opt/external-mcp/server.js",
+    ],
+    100,
+    [100],
+  );
+  expect([...tree.owned].sort((a, b) => a - b)).toEqual([200, 201, 202, 203, 204]);
+  expect([...tree.acpGroups].sort((a, b) => a - b)).toEqual([200, 201, 204]);
+  expandAcpTree(
+    parsePosixSnapshot("100 1 100 Ss pi\n205 1 201 S /home/user/.local/bin/late-child", 100),
+    tree.owned,
+    tree.groups,
+    tree.acpGroups,
+    100,
+  );
+  expect(tree.owned.has(205)).toBe(true);
+
+  // Excludes shared parent group (50) and refuses to adopt a sibling-led group (300) or its runner (301).
+  const isolated = run(
+    [
+      " 50   1  50 Ss /usr/bin/node /opt/yaat/server.cjs",
+      "100  50  50 S  /usr/bin/node /opt/pi/cli.js --mode rpc",
+      `200 100  50 S  /usr/bin/node ${target.providerDir}/src/acp/supervisor.mjs --command ${target.binary}`,
+      "201 200 300 S  /usr/bin/node /home/user/.local/bin/yaat-agy-acp-proxy.mjs",
+      "300 100 300 Ss /usr/bin/node /opt/jobs/sibling.mjs",
+      "301 300 301 Ss /usr/bin/node /opt/jobs/detached-runner.mjs",
+    ],
+    50,
+  );
+  expect([...isolated.owned].sort((a, b) => a - b)).toEqual([200, 201]);
+  expect([...isolated.groups]).toEqual([]);
+  expect([...isolated.acpGroups]).toEqual([]);
+
+  // Windows snapshots carry group=0 and expand strictly by parent PID.
+  const winRows = parseWindowsSnapshot(
+    JSON.stringify([
+      { ProcessId: 100, ParentProcessId: 4, Name: "node.exe", CommandLine: "node cli.js" },
+      {
+        ProcessId: 200,
+        ParentProcessId: 100,
+        Name: "node.exe",
+        CommandLine:
+          'node "C:\\pi\\pi-antigravity-acp-provider\\src\\acp\\supervisor.mjs" --command "C:\\bin\\agy.exe"',
+      },
+      {
+        ProcessId: 201,
+        ParentProcessId: 200,
+        Name: "agy.exe",
+        CommandLine: '"C:\\bin\\agy.exe" acp',
+      },
+      { ProcessId: 300, ParentProcessId: 100, Name: "node.exe", CommandLine: "node other.js" },
+    ]),
+    100,
+  );
+  const winOwned = identifyAcpRoots(
+    winRows,
+    100,
+    { providerDir: "C:\\pi\\pi-antigravity-acp-provider", binary: "C:\\bin\\agy.exe" },
+    true,
+  );
+  const winGroups = new Set<number>();
+  const winAcpGroups = new Set<number>();
+  expandAcpTree(winRows, winOwned, winGroups, winAcpGroups, 0);
+  expect([...winOwned].sort((a, b) => a - b)).toEqual([200, 201]);
+  expect([...winGroups]).toEqual([]);
 });
