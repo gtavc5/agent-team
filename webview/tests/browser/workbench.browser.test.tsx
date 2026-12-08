@@ -32,7 +32,8 @@ import {
   styleOf,
   tapCenter,
 } from "../helpers/appBrowserKit";
-import { diffFile, directory } from "../helpers/fileFixtures";
+import { deferred } from "../helpers/deferred";
+import { changesAt, diffFile, directory, jsonReply } from "../helpers/fileFixtures";
 import { nextPaint, themedViewport } from "../helpers/browser";
 import { paintedContrast } from "../helpers/contrast";
 import { agent, message, objective, project, workspace } from "../helpers/fixtures";
@@ -43,6 +44,7 @@ const viewports = [
   { width: 390, theme: "dark" },
 ];
 const noop = () => {};
+const longText = "A long name that must not push other controls off the edge ".repeat(8).trim();
 const focused = (locator: ReturnType<typeof button>) => expect.element(locator).toHaveFocus();
 const escape = () => userEvent.keyboard("{Escape}");
 const originalTheme = document.documentElement.getAttribute("data-theme");
@@ -72,9 +74,13 @@ const imageBytes = `<svg xmlns="http://www.w3.org/2000/svg" width="960" height="
 
 function stubWorkbenchFiles() {
   const rawReplies: Array<() => void> = [];
+  const changesReply = deferred<Response>();
   const fetch = vi.fn(async (input: string) => {
     const url = new URL(input, "http://workbench.test/");
     const path = url.searchParams.get("path");
+    if (url.pathname === "/api/diff") return changesReply.promise;
+    if (url.pathname === "/api/diff/file")
+      return Response.json(diffFile(path ?? "src/a.ts", "@@ -1 +1 @@\n-old\n+new\n"));
     if (url.pathname === "/api/file/raw" && path?.endsWith(`/${imageName}`)) {
       await new Promise<void>((resolve) => rawReplies.push(resolve));
       return new Response(imageBytes, { headers: { "Content-Type": "image/svg+xml" } });
@@ -94,14 +100,14 @@ function stubWorkbenchFiles() {
     return new Response(null, { status: 404 });
   });
   vi.stubGlobal("fetch", fetch);
-  return { fetch, rawReplies };
+  return { fetch, rawReplies, changesReply };
 }
 
 it.each(viewports)(
-  "opens Files and Board previews, then cancels the Board dialog at $width px",
+  "opens Files, Changes and Board previews, then checks composer popups at $width px",
   async ({ width, theme }) => {
     await themedViewport(width, 840, theme);
-    const { fetch, rawReplies } = stubWorkbenchFiles();
+    const { fetch, rawReplies, changesReply } = stubWorkbenchFiles();
     const write = vi.spyOn(navigator.clipboard, "write").mockResolvedValue();
     const consoleError = vi.spyOn(console, "error");
     const objectives = [
@@ -109,9 +115,26 @@ it.each(viewports)(
       objective("core/done", { title: "Completed work", status: "done" }),
     ];
     const projectLink = { projectId: "p", role: "lead" } as const;
-    const lead = workspace("lead", { agents: [agent("a")], projectLink });
+    const agents = [
+      agent("a"),
+      agent("b", { name: longText, model: `p/${longText}`, isDefault: false }),
+    ];
+    const lead = workspace("lead", { agents, projectLink });
     const boardProject = project("p", { name: "Workbench", objectives });
-    const { sock } = mountSocketApp(lead.id, initFrame([lead], { projects: [boardProject] }));
+    const commands = [
+      { name: "review", description: "Review", argumentHint: "" },
+      {
+        name: longText.replaceAll(" ", "-"),
+        description: longText,
+        argumentHint: "",
+        source: "skill",
+      },
+    ];
+    const config = { presets: [], models: [], hosts: {}, commands };
+    const { sock } = mountSocketApp(
+      lead.id,
+      initFrame([lead], { projects: [boardProject], config }),
+    );
     socketReceiver(sock).historyPage(lead.id, [], { hasMore: false });
 
     const filesRail = page.getByRole("button", { name: "Files", exact: true });
@@ -141,6 +164,44 @@ it.each(viewports)(
     await expect.element(raw).toHaveAttribute("rel", "noopener noreferrer");
     await escape();
     await expect.element(files).not.toBeInTheDocument();
+
+    await button("Changes").click();
+    const changes = page.getByRole("complementary", { name: "Changes", exact: true });
+    await expect.element(changes).toBeVisible();
+    const changesPanel = get(".files-panel", changes.element());
+    const loadingBar = bounds(get(".fp-bar", changesPanel));
+    expect(loadingBar.height).toBe(width === 390 ? 53 : 39);
+    const diffFileRow = { path: "src/a.ts", status: "modified", added: 1, removed: 7 } as const;
+    changesReply.resolve(jsonReply(changesAt("/repo", [diffFileRow])));
+    await expect.poll(() => changesPanel.querySelector(".changes-head")).not.toBeNull();
+    const probed =
+      ".fp-path, .fp-bar .change-count, .changes-head, .change-folder, .change-entry, .change-folder .bn-caret";
+    // Font swaps naturally change inline glyph widths (e.g. .change-count vs .fp-path);
+    // lock vertical geometry across swaps while keeping .fp-bar's full frame fixed.
+    const vertical = (el: Element) => {
+      const { y, height } = box(el);
+      return { y, height };
+    };
+    const snap = () => [...changesPanel.querySelectorAll(`.fp-bar, ${probed}`)].map(vertical);
+    const beforeFonts = snap();
+    expect(beforeFonts).toHaveLength(7);
+    expect(bounds(get(".fp-bar", changesPanel))).toEqual(loadingBar);
+    expect(get(".fp-bar .change-count", changesPanel).textContent).toContain("−7");
+    for (const el of changesPanel.querySelectorAll(probed))
+      expect(styleOf(el).lineHeight).not.toBe("normal");
+    await document.fonts.ready;
+    for (const fallback of ["", "serif", "monospace", ""]) {
+      changesPanel.style.fontFamily = fallback;
+      changesPanel.style.setProperty("--font-mono", fallback);
+      await nextPaint();
+      expect(bounds(get(".fp-bar", changesPanel))).toEqual(loadingBar);
+      expect(snap()).toEqual(beforeFonts);
+    }
+    fireEvent.click(get(".change-entry", changesPanel));
+    await expect.poll(() => changesPanel.querySelector(".diff-view")).not.toBeNull();
+    expect(bounds(get(".fp-bar", changesPanel))).toEqual(loadingBar);
+    await escape();
+    await expect.element(changes).not.toBeInTheDocument();
 
     const rail = get(width === 390 ? ".header-rail" : ".side-rail");
     const boardRail = button("Objectives of Workbench", page.elementLocator(rail));
@@ -232,6 +293,37 @@ it.each(viewports)(
     await expect.element(board).not.toBeInTheDocument();
     await expect.element(page.elementLocator(get("textarea"))).toHaveFocus();
     await expect.element(filesRail).toBeVisible();
+    const input = get(".chat-input");
+    const inputRow = box(".input-row");
+    for (const [kind, short, all, floor, cap, label, meta] of [
+      ["mention", "@Agent", "@", 260, 400, ".mention-name", ".mention-model"],
+      ["command", "/review", "/", 320, 560, ".command-name", ".command-desc"],
+    ] as const) {
+      const checkPopup = (value: string, desktopWidth: number) => {
+        fireEvent.change(input, { target: { value } });
+        const popup = get(`.${kind}-popup`);
+        const rect = box(popup);
+        expect(rect.left).toBeCloseTo(inputRow.left, 1);
+        if (width === 390) expect(rect.right).toBeCloseTo(inputRow.right, 1);
+        else expect(rect.width).toBeCloseTo(desktopWidth, 0);
+        return popup;
+      };
+      const popup = checkPopup(short, floor);
+      const inlineMeta = width !== 390 || kind === "mention";
+      if (inlineMeta) {
+        const gap = box(get(meta, popup)).left - box(get(label, popup)).right;
+        expect(gap).toBeGreaterThanOrEqual(0);
+        expect(gap).toBeLessThanOrEqual(16);
+      }
+      checkPopup(all, cap);
+      const items = [...popup.querySelectorAll<HTMLElement>(`.${kind}-item`)];
+      expectNoHorizontalOverflow(1, popup, ...items);
+      for (const selector of inlineMeta ? [label, meta] : [label]) {
+        const text = get(selector, items[1]);
+        expect(text.scrollWidth).toBeGreaterThan(text.clientWidth);
+        expect(styleOf(text).textOverflow).toBe("ellipsis");
+      }
+    }
     expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(width);
 
     async function checkImage(host: Element, barSelector: string, rawIndex: number) {
@@ -753,8 +845,6 @@ it(
     await expect.poll(() => previews()[0]?.offsetHeight).toBe(height);
   },
 );
-
-const longText = "A long name that must not push other controls off the edge ".repeat(8).trim();
 
 it("keeps model, effort and agent actions reachable at a narrow panel width", async () => {
   await themedViewport(1280, 840, "light");
