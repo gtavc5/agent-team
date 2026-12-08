@@ -1,4 +1,5 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { RawViewRequest } from "../ui/planSource";
 import { splitFileRef, type FileOpenOptions, type FileRef } from "../ui/fileRef";
 import type { RailItem } from "./Rail";
 import type { Project, Workspace } from "../domain/client";
@@ -75,14 +76,31 @@ export function useWorkspacePanels({
   const panelMax = maxFor !== null && maxFor === activeWsId;
   const [listWidth, setListWidth] = useSavedWidth("listPanelWidth");
   const [filesWidth, setFilesWidth] = useSavedWidth("filesPanelWidth");
+  const [rawView, setRawView] = useState<{ wsId: string; request: RawViewRequest } | null>(null);
+  useEffect(() => setRawView(null), [activeWsId]);
+  const activeRawView = rawView?.wsId === activeWsId ? rawView.request : null;
+  const openRawView = useCallback((request: RawViewRequest) => {
+    const wsId = activeWsIdRef.current;
+    if (wsId) setRawView({ wsId, request });
+  }, []);
+  const closeRawView = useCallback(() => setRawView(null), []);
   const togglePanel = useCallback(
     (id: PanelId) => {
-      setOpenPanel(openPanel === id ? null : id);
+      if (activeRawView) {
+        setRawView(null);
+        if (openPanel === id) return;
+        setOpenPanel(id);
+      } else {
+        setOpenPanel(openPanel === id ? null : id);
+      }
       setMaxFor(null);
     },
-    [openPanel],
+    [activeRawView, openPanel],
   );
-  const hidePanel = useCallback(() => setOpenPanel(null), []);
+  const hidePanel = useCallback(() => {
+    setOpenPanel(null);
+    setRawView(null);
+  }, []);
   const hidePanelOnPhone = useCallback(() => {
     if (window.matchMedia?.(PHONE).matches) hidePanel();
   }, [hidePanel]);
@@ -110,18 +128,20 @@ export function useWorkspacePanels({
     const seq = ++fileSeq.current;
     setFileTargets((t) => ({ ...t, [session]: { wsId, ref, seq } }));
     setOpenPanel("files");
+    setRawView(null);
   }, []);
   const togglePin = useCallback(() => {
     writeSetting("panelDock", panelPinned ? "0" : "1");
     setPanelPinned(!panelPinned);
   }, [panelPinned]);
   function panelItem(id: PanelId, label: string, extra?: Pick<RailItem, "quiet">): RailItem {
+    const visible = !activeRawView && openPanel === id;
     return {
       id,
       label,
       icon: id,
-      active: openPanel === id,
-      telemetry: openPanel === id ? "panel.close" : id === "changes" ? "panel.diff" : `panel.${id}`,
+      active: visible,
+      telemetry: visible ? "panel.close" : id === "changes" ? "panel.diff" : `panel.${id}`,
       onClick: () => togglePanel(id),
       ...extra,
     };
@@ -157,6 +177,7 @@ export function useWorkspacePanels({
   const panelChrome = {
     pinned: panelPinned,
     maximized: panelMax,
+    inert: !!activeRawView,
     inset: sidebarWidth,
     onPin: togglePin,
     onMaximize: toggleMax,
@@ -173,6 +194,9 @@ export function useWorkspacePanels({
 
   return {
     openPanel,
+    activeRawView,
+    openRawView,
+    closeRawView,
     togglePanel,
     hidePanel,
     hidePanelOnPhone,

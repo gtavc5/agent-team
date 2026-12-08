@@ -1,7 +1,11 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { render } from "@testing-library/react";
+import { createElement, Fragment } from "react";
 import activeTurn from "./fixtures/debug-active-turn.html?raw";
 import queuedTurn from "./fixtures/debug-queued-turn.html?raw";
-import { collectSnapshot, uploadSnapshot } from "../src/dev/debugSnapshot";
+import { collectSnapshot, trimmedHtml, uploadSnapshot } from "../src/dev/debugSnapshot";
+import { CodeView } from "../src/panels/FilesPanel";
+import { PlainText } from "../src/ui/PlainText";
 
 afterEach(() => {
   document.body.replaceChildren();
@@ -44,6 +48,41 @@ it("removes tool, panel action and subagent payloads from the serialized snapsho
   expect(snapshot.html).toContain('class="event-chip chip-tool">Read');
   expect(JSON.stringify(snapshot)).not.toContain("PRIVATE_");
   expect(document.querySelector(".event-result")?.textContent).toBe("PRIVATE_TOOL_OUTPUT");
+});
+
+it("trimmedHtml clamps transcript and code text only in the cloned DOM", () => {
+  const text = "Long text. ".repeat(1000);
+  const raw = "Raw payload, ".repeat(40_000);
+  const css = `/* ${text} */`;
+  const { container } = render(
+    createElement(
+      Fragment,
+      null,
+      createElement("div", { className: "message-content" }, createElement("p", null, text)),
+      createElement("style", null, css),
+      createElement(
+        "pre",
+        { className: "raw-text-pre" },
+        createElement("code", null, createElement(PlainText, { text: raw, wrap: true })),
+      ),
+      createElement(CodeView, { content: text, lang: null, target: { path: "log.txt" } }),
+    ),
+  );
+  expect(container.querySelectorAll(".raw-text-pre span").length).toBeGreaterThan(100);
+  const liveHtml = container.innerHTML;
+  const html = trimmedHtml();
+  const clone = new DOMParser().parseFromString(html, "text/html");
+  for (const selector of [".message-content p", ".code-text code"]) {
+    expect(clone.querySelector(selector)?.textContent).toBe(`${text.slice(0, 511)}…`);
+  }
+  const pre = clone.querySelector(".raw-text-pre")!;
+  expect(pre.getAttribute("data-trimmed")).toBe("text");
+  expect([...pre.querySelectorAll("span")].map((span) => span.textContent?.length)).toEqual([
+    512, 512,
+  ]);
+  expect(clone.querySelector("body style")?.textContent).toBe(css);
+  expect(html.length).toBeLessThan(css.length + 5000);
+  expect(container.innerHTML).toBe(liveHtml);
 });
 
 it("only explicit upload posts the captured data, never later DOM changes or a server error body", async () => {

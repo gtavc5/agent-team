@@ -25,6 +25,7 @@ import { AgentsPanel, type AgentsPanelActions } from "../panels/AgentsPanel";
 import type { CodeQuote, FilesPanel } from "../panels/FilesPanel";
 import * as filesPanelLoader from "../panels/loadFilesPanel";
 import { Rail, type RailItem } from "../panels/Rail";
+import { RawTextPanel } from "../panels/RawTextPanel";
 import { workCount } from "../panels/SessionTasks";
 import { SessionStats } from "../panels/SessionStats";
 import { SidePanel } from "../panels/SidePanel";
@@ -518,6 +519,9 @@ export const WorkspaceView = memo(function WorkspaceView({
 
   const {
     openPanel,
+    activeRawView,
+    openRawView,
+    closeRawView,
     togglePanel,
     hidePanel,
     hidePanelOnPhone,
@@ -666,6 +670,8 @@ export const WorkspaceView = memo(function WorkspaceView({
       })
     : false;
 
+  const agentsVisible = !activeRawView && openPanel === "agents";
+
   return (
     <>
       <div className="main-panel">
@@ -694,9 +700,9 @@ export const WorkspaceView = memo(function WorkspaceView({
                 })()}
                 <button
                   className="agents-chip"
-                  aria-pressed={openPanel === "agents"}
+                  aria-pressed={agentsVisible}
                   title="Agents and sessions"
-                  {...telemetryTarget(openPanel === "agents" ? "panel.close" : "panel.agents")}
+                  {...telemetryTarget(agentsVisible ? "panel.close" : "panel.agents")}
                   onClick={() => togglePanel("agents")}
                 >
                   <span className="agents-chip-avatars">
@@ -911,6 +917,7 @@ export const WorkspaceView = memo(function WorkspaceView({
                                     composerHasDraft={draftStore.composerHasDraft}
                                     onLoadDetails={onLoadDetails}
                                     onOpenWorkspace={openWorkspace}
+                                    onOpenRaw={openRawView}
                                   />
                                 );
                                 const from = msg.from?.workspaceId;
@@ -1021,6 +1028,14 @@ export const WorkspaceView = memo(function WorkspaceView({
         <SidePanel key={activeWs.id} title="Session stats" subtitle={activeWs.name} {...listChrome}>
           <SessionStats workspaceId={activeWs.id} connected={connected} agents={activeWs.agents} />
         </SidePanel>
+      )}
+      {activeRawView && (
+        <RawTextPanel
+          view={activeRawView}
+          inset={sidebarWidth}
+          initialWidth={filesChrome.width}
+          onClose={closeRawView}
+        />
       )}
       {activeWs && (
         <RailHost

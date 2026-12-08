@@ -144,11 +144,14 @@ const readerViewports = [
   { width: 390, theme: "dark" },
 ];
 
+const tallReply = () =>
+  Array.from({ length: 30 }, () => "Tall reply text. ".repeat(60)).join("\n\n");
+
 it("retains a short history reader when widening clamps scroll before ResizeObserver", async () => {
   const { scroll, historyPage } = await boot(390, "light");
   scroll.style.overflowAnchor = "none";
   const messages = history(30);
-  messages[13] = prompt(13, { content: "Tall reply text. ".repeat(1800) });
+  messages[13] = prompt(13, { content: tallReply() });
   historyPage(chat.id, messages, { hasMore: false });
   await bottom(scroll);
   const offset = () => rowOffset(scroll, row("m14"));
@@ -360,7 +363,7 @@ it.each(readerViewports)(
   async ({ width, theme }) => {
     const { scroll, sock, historyPage, append, receive } = await boot(width, theme, [chat, other]);
     scroll.style.overflowAnchor = "none";
-    const tall = prompt(45, { content: "Tall reply text. ".repeat(1800) });
+    const tall = prompt(45, { content: tallReply() });
     const resizingReply = prompt(76, { status: "streaming" });
     const messages = history(90);
     messages[45] = tall;

@@ -156,13 +156,26 @@
   text-align: right;
   white-space: pre;
 }
-.code-text {
-  padding: 0 16px 0 4px;
-  white-space: pre;
+.code-text,
+.raw-text-pre {
   & code {
     font: inherit;
     background: none;
   }
+}
+.code-text {
+  padding: 0 16px 0 4px;
+  white-space: pre;
+}
+.raw-text-pre {
+  margin: 0;
+  padding: 8px 16px;
+  color: var(--text-body);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .code-mark {
   position: absolute;

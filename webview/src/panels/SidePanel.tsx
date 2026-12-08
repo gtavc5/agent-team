@@ -33,7 +33,7 @@ export function SidePanel({
   title,
   subtitle,
   kind = "list",
-  pinned,
+  pinned = false,
   maximized,
   inset,
   width,
@@ -42,23 +42,27 @@ export function SidePanel({
   onClose,
   onWidth,
   flush,
+  actions,
+  inert,
   children,
 }: {
   title: string;
   // What it covers, under the title (the chat header has the same two rows).
   subtitle?: string;
   kind?: "list" | "wide";
-  pinned: boolean;
+  pinned?: boolean;
   maximized: boolean;
   inset: number;
   // Null: the automatic width.
   width: number | null;
-  onPin: () => void;
+  onPin?: () => void;
   onMaximize: () => void;
   onClose: () => void;
   onWidth: (width: number | null) => void;
   // The content fills the panel and scrolls itself.
   flush?: boolean;
+  actions?: ReactNode;
+  inert?: boolean;
   children: ReactNode;
 }) {
   const drag = useRef<{ x: number; w: number } | null>(null);
@@ -82,6 +86,7 @@ export function SidePanel({
       className={`side-panel ${docked ? "docked" : "floating"}${maximized ? " maximized" : ""}`}
       style={maximized ? { left: inset } : { width: shown }}
       aria-label={title}
+      inert={inert || undefined}
       onKeyDown={(e) => {
         if (e.key === "Escape" && !e.defaultPrevented && !e.nativeEvent.isComposing) onClose();
       }}
@@ -109,6 +114,7 @@ export function SidePanel({
           <span className="side-panel-title">{title}</span>
           {subtitle && <span className="side-panel-sub">{subtitle}</span>}
         </div>
+        {actions}
         <button
           className="side-panel-btn side-panel-max"
           aria-pressed={maximized}
@@ -117,7 +123,7 @@ export function SidePanel({
         >
           <Icon name={maximized ? "restore" : "maximize"} />
         </button>
-        {!maximized && (
+        {!maximized && onPin && (
           <button
             className="side-panel-btn side-panel-pin"
             aria-pressed={docked}

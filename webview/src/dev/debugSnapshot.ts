@@ -113,6 +113,8 @@ const MAX_HTML_EVENTS = 12;
 const MAX_CHIP_LABEL_CHARS = 48;
 const MAX_STATUS_TEXT_CHARS = 80;
 const MAX_HTML_THINKING_CHARS = 160;
+const MAX_HTML_TEXT_NODE_CHARS = 512;
+const MAX_HTML_PRE_CHARS = 1024;
 const ROW_TOP_TOLERANCE_PX = 2;
 
 const round = (n: number) => Math.round(n * 10) / 10;
@@ -410,6 +412,37 @@ export function trimmedHtml(maxMessages = 3): string {
     }
   }
   for (const s of clone.querySelectorAll("script")) s.remove();
+  const preChars = new WeakMap<Element, number>();
+  const emptySpans = new Set<Element>();
+  const root = clone.querySelector("body") ?? clone;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
+    const parent = node.parentElement;
+    if (parent?.closest("style, script")) continue;
+    const pre = parent?.closest("pre");
+    if (!pre) {
+      if (node.data.length > MAX_HTML_TEXT_NODE_CHARS) {
+        node.data = node.data.slice(0, MAX_HTML_TEXT_NODE_CHARS - 1) + "…";
+      }
+      continue;
+    }
+    const used = preChars.get(pre) ?? 0;
+    if (used >= MAX_HTML_PRE_CHARS) {
+      node.data = "";
+      pre.setAttribute("data-trimmed", "text");
+    } else {
+      const keep = Math.min(MAX_HTML_TEXT_NODE_CHARS, MAX_HTML_PRE_CHARS - used);
+      if (node.data.length > keep) {
+        node.data = node.data.slice(0, keep - 1) + "…";
+        pre.setAttribute("data-trimmed", "text");
+      }
+      preChars.set(pre, used + node.data.length);
+    }
+    if (parent?.tagName === "SPAN" && !parent.textContent && parent.childElementCount === 0) {
+      emptySpans.add(parent);
+    }
+  }
+  for (const span of emptySpans) span.remove();
   return "<!doctype html>\n" + clone.outerHTML;
 }
 

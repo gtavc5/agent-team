@@ -1,7 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { SessionLinkContext } from "./chat/messages";
-import { collectSnapshot, uploadSnapshot } from "./dev/debugSnapshot";
 import { SidebarPane } from "./shell/SidebarPane";
 import {
   BoardFallback,
@@ -104,19 +103,31 @@ function AppShell() {
     return () => clearTimeout(t);
   }, [notice]);
 
+  const snapshotInflight = useRef<Promise<string> | null>(null);
   const takeSnapshot = useCallback(() => {
-    const snapshot = collectSnapshot();
-    setNotice("Saving debug snapshot…");
-    return uploadSnapshot(snapshot).then(
-      (p) => {
-        setNotice(`Snapshot saved: ${p}`);
-        return p;
-      },
-      (e) => {
-        setNotice(`Snapshot failed: ${e instanceof Error ? e.message : e}`);
-        throw e;
-      },
-    );
+    if (snapshotInflight.current) return snapshotInflight.current;
+    // Load the dev snapshot/audit bundle on demand so it stays out of the initial entry chunk.
+    const pending = import("./dev/debugSnapshot")
+      .then(({ collectSnapshot, uploadSnapshot }) => {
+        const snapshot = collectSnapshot();
+        setNotice("Saving debug snapshot…");
+        return uploadSnapshot(snapshot);
+      })
+      .then(
+        (p) => {
+          setNotice(`Snapshot saved: ${p}`);
+          return p;
+        },
+        (e) => {
+          setNotice(`Snapshot failed: ${e instanceof Error ? e.message : e}`);
+          throw e;
+        },
+      )
+      .finally(() => {
+        if (snapshotInflight.current === pending) snapshotInflight.current = null;
+      });
+    snapshotInflight.current = pending;
+    return pending;
   }, []);
 
   useEffect(() => {

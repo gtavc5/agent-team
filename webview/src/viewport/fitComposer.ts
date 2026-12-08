@@ -1,4 +1,19 @@
+const MAX_HEIGHT = 120;
+const SKIP_MEASURE_NEWLINES = 6;
+const SKIP_MEASURE_CHARS = 4096;
+
 export function fitComposer(input: HTMLTextAreaElement) {
+  const { value } = input;
+  let newlines = 0;
+  if (value.length <= SKIP_MEASURE_CHARS) {
+    for (let i = -1; newlines < SKIP_MEASURE_NEWLINES && (i = value.indexOf("\n", i + 1)) >= 0;) {
+      newlines++;
+    }
+  }
+  if (value.length > SKIP_MEASURE_CHARS || newlines >= SKIP_MEASURE_NEWLINES) {
+    input.style.height = `${MAX_HEIGHT}px`;
+    return;
+  }
   input.style.height = "36px";
-  input.style.height = Math.min(input.scrollHeight, 120) + "px";
+  input.style.height = Math.min(input.scrollHeight, MAX_HEIGHT) + "px";
 }

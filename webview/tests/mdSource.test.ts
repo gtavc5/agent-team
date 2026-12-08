@@ -59,6 +59,24 @@ it.each([
   expect(prepareSource(source)).toEqual({ text, hasMath: false });
 });
 
+it.each([
+  ["~/runs/~~old~~/x.json", String.raw`~/runs/\~\~old\~\~/x.json`],
+  ["~/runs/~~old~~/loss_v2.json", String.raw`~/runs/\~\~old\~\~/loss\_v2.json`],
+  ["~~旧方案~~"],
+  ["~~改 src/a.ts~~"],
+  ["~~src/old.ts~~"],
+  ["~~src/a.ts 和 src/b.ts~~"],
+  ["~~src/old/~~"],
+  ["~~/abs/old_v2.ts~~", String.raw`~~/abs/old\_v2.ts~~`],
+  ["~~~/runs/old_v2.json~~", String.raw`~~~/runs/old\_v2.json~~`],
+  ["~user/foo"],
+])("keeps literal path tildes or strikethrough in thinking prose: %s", (source, text = source) => {
+  expect(prepareSource(String.raw`Compare ${source} and \(L=\sum_i x_i^2\)`, true)).toEqual({
+    text: String.raw`Compare ${text} and $$L=\sum_i x_i^2$$`,
+    hasMath: true,
+  });
+});
+
 it("handles truncated fences, escapes and delimiters", () => {
   for (const source of ["\\", "$", "$$", "`", "```", "\\[a", "\\(", "$a", "$$a", "$\\"]) {
     expect(() => prepareSource(source)).not.toThrow();

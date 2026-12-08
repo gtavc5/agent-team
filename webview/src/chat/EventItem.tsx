@@ -1,11 +1,11 @@
 import { chipClassFor, chipLabelFor, isRunningTool } from "./toolPresentation";
 import { useElapsed } from "./TurnStatus";
-import type { ReactNode } from "react";
 import { createContext, memo, useCallback, useContext, useEffect, useRef } from "react";
 import { type StreamEvent } from "../domain/client";
 import { toolNameOf, toolSummary } from "../state/stream";
 import { FileOpenContext } from "../ui/fileRef";
 import { formatDuration, formatRunTime } from "../ui/format";
+import { PlainText } from "../ui/PlainText";
 import { telemetryTarget } from "../ui/telemetryEvents";
 import { CodeBlock, CopyButton, FileRefCode, MdBlock, StreamingMdBlock } from "./markdown";
 import { BannerItem } from "./TimelineBanners";
@@ -108,37 +108,12 @@ function bashTimeoutSeconds(ev: StreamEvent): number | undefined {
   return Number.isFinite(seconds) ? seconds : undefined;
 }
 
-// Keep the whole result selectable and copyable without laying out every line
-// on the frame that opens it. Only split at hard line breaks so wrapping is native.
 function PlainToolResult({ text }: { text: string }) {
-  let body: ReactNode = text;
-  if (text.length > 32_768) {
-    const chunks: ReactNode[] = [];
-    for (let start = 0; start < text.length;) {
-      const newline = text.indexOf("\n", start + 4096);
-      if (start === 0 && newline === -1) break;
-      const end = newline === -1 ? text.length : newline + 1;
-      const chunk = text.slice(start, end);
-      const lines = chunk.split("\n").length - Number(chunk.endsWith("\n"));
-      chunks.push(
-        <span
-          key={start}
-          style={{
-            display: "block",
-            contentVisibility: "auto",
-            containIntrinsicBlockSize: `auto ${lines}lh`,
-          }}
-        >
-          {chunk}
-        </span>,
-      );
-      start = end;
-    }
-    if (chunks.length) body = chunks;
-  }
   return (
     <CodeBlock>
-      <code>{body}</code>
+      <code>
+        <PlainText text={text} />
+      </code>
     </CodeBlock>
   );
 }

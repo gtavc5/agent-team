@@ -106,6 +106,20 @@ code code,
   font-size: inherit;
 }
 
+.raw-excerpt .raw-excerpt-btn {
+  position: relative;
+  display: inline-block;
+  vertical-align: top;
+  white-space: normal;
+  border-radius: var(--radius-sm);
+}
+.raw-excerpt span.raw-excerpt-btn {
+  cursor: default;
+  &:hover {
+    color: var(--text-muted);
+  }
+}
+
 /* Shared single-cell grid overlays sticky actions without scrolling them sideways. */
 .code-block {
   display: grid;
@@ -242,5 +256,11 @@ span.katex-display {
 @media (hover: hover) {
   :is(.code-block, .event-summary-line) .copy-btn:hover {
     color: var(--text-primary);
+  }
+}
+@media (max-width: 768px), (max-height: 500px) {
+  .raw-excerpt .raw-excerpt-btn {
+    padding: 10px 0;
+    margin: -8px 0;
   }
 }
