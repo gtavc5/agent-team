@@ -424,6 +424,7 @@ export class Server {
       const previousPresets = this.config.presets;
       const previousLanguage = this.config.user.language;
       const previousScheduleAccess = this.config.workspace.agent_schedule;
+      const previousQuotaDetails = this.config.projects.quota_details_in_context;
       const previousTelemetry = this.config.telemetry;
       if (this.closing) return;
       try {
@@ -451,7 +452,9 @@ export class Server {
             preset.when_to_use !== previousPresets[i].when_to_use,
         );
       const scheduleAccessChanged = this.config.workspace.agent_schedule !== previousScheduleAccess;
-      if (presetsChanged || languageChanged || scheduleAccessChanged) {
+      const quotaDetailsChanged =
+        this.config.projects.quota_details_in_context !== previousQuotaDetails;
+      if (presetsChanged || languageChanged || scheduleAccessChanged || quotaDetailsChanged) {
         for (const workspace of this.workspaces.values()) {
           if (workspace.projectLink?.role === "lead") this.workspaceHub.refreshLeadTools(workspace);
           else if (languageChanged || scheduleAccessChanged)

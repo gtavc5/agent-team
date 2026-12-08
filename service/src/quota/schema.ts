@@ -8,6 +8,11 @@ export const QUOTA_AUTO_REFRESH_INTERVAL = 60_000;
 export const QUOTA_MANUAL_REFRESH_THROTTLE = 5_000;
 export type QuotaReadOptions = { force?: boolean };
 
+// Rounding must not turn any non-zero remainder into a confirmed exhausted pool.
+export function roundedUsedPct(usedFraction: number, exhausted: boolean): number {
+  return exhausted ? 100 : Math.min(99, Math.round(100 * usedFraction));
+}
+
 export const providerId = z.string().regex(/^[a-zA-Z0-9_.-]{1,80}$/);
 const printableLabel = /^[^\x00-\x1f\x7f]{1,100}$/;
 export const label = z.string().trim().regex(printableLabel);

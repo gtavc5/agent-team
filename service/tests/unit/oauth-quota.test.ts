@@ -111,6 +111,17 @@ it("reads only the fixed OAuth usage endpoints, normalizes verified windows and 
     { label: "monthly", usedPct: 59 },
   ]);
 });
+it.each([
+  [{ usages: { limit_5h: { used_ratio: 0.996 } } }, 99],
+  [{ usages: { limit_5h: { used_ratio: 1 } } }, 100],
+  [{ usage: { limit: 1000, used: 996 } }, 99],
+  [{ usage: { limit: 1000, used: 1000 } }, 100],
+])("does not round a non-zero Kimi remainder into exhaustion (%j)", async (usage, usedPct) => {
+  const { fetcher, r, ctx } = setup();
+  fetcher.mockResolvedValueOnce(Response.json(usage));
+  expect((await r.read("kimi-coding", ctx)).groups[0].windows[0].usedPct).toBe(usedPct);
+});
+
 it("force bypasses a resolved same-login cache while forced in-flight reads still coalesce", async () => {
   vi.useFakeTimers();
   const { fetcher, r, ctx } = setup(() => Promise.resolve(Response.json(openai)));

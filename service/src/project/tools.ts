@@ -337,6 +337,7 @@ export function leadToolset(
   agentPresets: Array<Pick<AgentPreset, "name" | "model" | "effort" | "when_to_use">> = [],
   language?: string,
   modelOptions?: ModelOption[],
+  quotaDetailsInContext = false,
 ): PanelToolset {
   const id = project.id;
   const modelChoices = models.map((model) => {
@@ -369,7 +370,12 @@ export function leadToolset(
         "Delegate substantial work — authorized investigations needing reproduction, capture, or multi-clue tracing, plus branch/PR work, multi-file changes, slow/full test runs, visual checks, and non-trivial rework — using worktrees for code changes to keep main clean, unless asked to keep it here; hand off inline work if it grows.",
         "Check project_status. Prefer manage_session (message) for an idle reporting worker whose context fits; else start_session with a self-contained task, and tell the user which session owns it.",
         "Send messages only for authorized work (including confirmed rework or acceptance criteria), outside requests, or eligible turn recovery below. Never message just to ask for a report.",
-        "Reuse fitting presets or existing session context, override model or baseline effort as task uncertainty and verification cost warrant, and consult valid quota snapshots to choose a capable provider when capacity is tight on a new dispatch.",
+        [
+          "Honor explicit user model or preset choices; otherwise pick a model capable of the task (reuse fitting presets or existing session context, and adjust effort as needed).",
+          quotaDetailsInContext
+            ? "Route quietly among equally capable pools by quota; never downgrade capability for quota, and mention quota only if blocked."
+            : "Mention quota only if a confirmed exhausted pool blocks the choice.",
+        ].join(" "),
       ].join("\n"),
       [
         "User-created or unreported sessions (marked in project_status) are not yours to message, stop, or archive.",

@@ -3,7 +3,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { bypassLoopbackProxy } from "../../config/runtime";
 import { performance } from "node:perf_hooks";
 import { z } from "zod";
-import { label, observedAt, type QuotaSnapshot } from "../../quota/schema";
+import { label, observedAt, roundedUsedPct, type QuotaSnapshot } from "../../quota/schema";
 import { ACP, ACP_PREPARE_STEP, inspectAcpRuntime, login } from "./auth";
 import type { CcpaObservation, CcpaOperation, ProxyFailure } from "../../acp-proxy/limit-evidence";
 import type { CcpaProxy } from "../../acp-proxy/proxy";
@@ -346,7 +346,7 @@ export const antigravityAdapter = {
           name,
           windows: buckets.map(({ window: label, remainingFraction, resetTime }) => ({
             label,
-            usedPct: Math.round(100 * (1 - remainingFraction)),
+            usedPct: roundedUsedPct(1 - remainingFraction, remainingFraction <= 0),
             ...(resetTime && { resetsAt: Date.parse(resetTime) }),
           })),
         })),

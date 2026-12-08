@@ -44,7 +44,7 @@ describe("loadConfig", () => {
     expect(legacy.telemetry).toEqual(telemetryDefaults);
     expect(legacy.workspace.archive_after_days).toBe(14);
     expect(legacy.auth).toBeNull();
-    expect(legacy.projects).toEqual({});
+    expect(legacy.projects).toEqual({ quota_details_in_context: false });
     expect(legacy.usage.pricing).toEqual({ schedules: [], receipts: [] });
   });
 
@@ -81,7 +81,7 @@ describe("loadConfig", () => {
     ];
     const loaded = config({ user, projects, agent_presets: presets });
     expect(loaded.user).toEqual(user);
-    expect(loaded.projects).toEqual(projects);
+    expect(loaded.projects).toEqual({ ...projects, quota_details_in_context: false });
     expect(loaded.presets).toEqual(presets);
   });
 
@@ -244,6 +244,17 @@ it("exposes the agent schedule tool only on explicit boolean opt-in", () => {
   expect(config({ workspace: { agent_schedule: true } }).workspace.agent_schedule).toBe(true);
   expect(() => config({ workspace: { agent_schedule: "true" } })).toThrow(
     "workspace.agent_schedule",
+  );
+});
+
+it("exposes detailed Lead quota context only on explicit boolean opt-in", () => {
+  expect(config().projects.quota_details_in_context).toBe(false);
+  for (const enabled of [false, true])
+    expect(
+      config({ projects: { quota_details_in_context: enabled } }).projects.quota_details_in_context,
+    ).toBe(enabled);
+  expect(() => config({ projects: { quota_details_in_context: "true" } })).toThrow(
+    "projects.quota_details_in_context",
   );
 });
 

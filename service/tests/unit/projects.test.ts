@@ -71,59 +71,94 @@ function workerCommands(
 }
 
 describe("project status", () => {
-  it("fronts the same live quota snapshot for leads and reporting workers", async () => {
+  it("formats Lead and worker quota by mode after dispatch without mutating sidebar state", async () => {
     const h = setup();
     const { lead } = h.create("project");
     const worker = await startWorker(h, lead, workerTask);
     expect(await h.call(lead, "project_status")).not.toContain("## Quota");
     const now = Date.UTC(2026, 11, 6, 12);
     const observedAt = now - 42_000;
+    const section = (status: string) => status.match(/## Quota[^\n]*\n[^]*?(?=\n\n##)/)?.[0];
     const quota: QuotaState = {
       refreshing: false,
       rows: [
         {
-          provider: "codex",
-          name: "Codex",
+          provider: "native-codex",
+          name: "codex",
           availability: "available",
           observedAt,
           windows: [
-            { label: "5h", usedPct: 25.5, resetsAt: now + 3_600_000 },
-            { label: "weekly", usedPct: 40, resetsAt: now + 4.5 * 86_400_000 },
+            { label: "5h", usedPct: 0 },
+            { label: "weekly", usedPct: 68, resetsAt: now + 3.7 * 86_400_000 },
+            { label: "monthly", usedPct: 99.6 },
           ],
         },
         {
-          provider: "kimi",
-          name: "",
+          provider: "kimi-coding",
+          name: "Kimi Code",
           availability: "unavailable",
-          reason: "waiting for Pi session",
+          reason: "checking usage",
           observedAt,
-          windows: [],
+          windows: [{ label: "monthly", usedPct: 100 }],
+        },
+        {
+          provider: "stale",
+          name: "",
+          availability: "available",
+          observedAt: now - QUOTA_STALE_AFTER,
+          windows: [{ label: "weekly", usedPct: 100, resetsAt: now - 1000 }],
         },
       ],
     };
     h.host.quotaState = () => quota;
     const clock = vi.spyOn(Date, "now").mockReturnValue(now);
     try {
-      const leadStatus = await h.call(lead, "project_status");
-      const workerStatus = await h.call(worker, "project_status");
-      const section = (status: string) => status.match(/## Quota\n[^]*?(?=\n\n##)/)?.[0];
-      expect(section(leadStatus)).toBe(section(workerStatus));
-      expect(section(leadStatus)).toBe(
-        "## Quota\n- Codex (codex): 5h: 74.5% remaining, resets 2026-12-06T13:00:00.000Z (in 1h); weekly: 60% remaining, resets 2026-12-11T00:00:00.000Z (in 4.5d) (observed 42s ago)\n- kimi: unavailable (waiting for Pi session)",
+      expect(await h.call(lead, "project_status")).not.toContain("## Quota");
+      quota.rows.push(
+        {
+          provider: "antigravity-acp",
+          name: "Claude and GPT Models",
+          availability: "available",
+          observedAt,
+          windows: [
+            { label: "5h", usedPct: 100, resetsAt: now + 2.3 * 3_600_000 },
+            { label: "weekly", usedPct: 100, resetsAt: now },
+            { label: "monthly", usedPct: 100 },
+          ],
+        },
+        {
+          provider: "empty",
+          name: "",
+          availability: "unavailable",
+          reason: "waiting for Pi session",
+          observedAt,
+          windows: [],
+        },
       );
-      expect(leadStatus.indexOf("## Quota")).toBeLessThan(leadStatus.indexOf("## Dispatch"));
-      expect(workerStatus).not.toContain("## Dispatch");
-      clock.mockReturnValue(observedAt + QUOTA_STALE_AFTER + 1);
-      expect(await h.call(worker, "project_status")).toContain("(observed 900s ago, stale)");
-      quota.rows[0].availability = "unavailable";
-      quota.rows[0].reason = "usage unavailable";
-      expect(await h.call(worker, "project_status")).toContain(
-        "Codex (codex): unavailable (usage unavailable); last known 5h: 74.5% remaining, resets 2026-12-06T13:00:00.000Z (in 46m); weekly: 60% remaining, resets 2026-12-11T00:00:00.000Z (in 4.5d) (observed 900s ago, stale)",
+      const snapshot = structuredClone(quota);
+      const exhausted =
+        "## Quota (confirmed exhausted; mention only if it blocks)\n- antigravity-acp/Claude: monthly exhausted; 5h exhausted (in 2.3h)";
+      const defaultLead = await h.call(lead, "project_status");
+      expect(section(defaultLead)).toBe(exhausted);
+      expect(defaultLead.indexOf("## Quota")).toBeGreaterThan(defaultLead.indexOf("## Dispatch"));
+      const defaultWorker = await h.call(worker, "project_status");
+      expect(section(defaultWorker)).toBe(exhausted);
+      expect(defaultWorker).not.toContain("## Dispatch");
+
+      h.host.projectDefaults = () => ({ quota_details_in_context: true });
+      const detailedLead = await h.call(lead, "project_status");
+      expect(section(detailedLead)).toBe(
+        [
+          "## Quota (user & task fit first; route quietly, mention only if blocked)",
+          "- native-codex: monthly 0.4% left; weekly 32% left (in 3.7d); 5h 100% left",
+          "- kimi-coding: unavailable (checking usage); last known monthly 0% left",
+          "- stale: weekly 0% left (past) (stale, 15m ago)",
+          "- antigravity-acp/Claude: monthly 0% left; weekly 0% left (past); 5h 0% left (in 2.3h)",
+          "- empty: unavailable (waiting for Pi session)",
+        ].join("\n"),
       );
-      clock.mockReturnValue(now + 3_600_000);
-      expect(await h.call(worker, "project_status")).toContain(
-        "resets 2026-12-06T13:00:00.000Z (past)",
-      );
+      expect(detailedLead.indexOf("## Quota")).toBeGreaterThan(detailedLead.indexOf("## Dispatch"));
+      expect(quota).toEqual(snapshot);
     } finally {
       clock.mockRestore();
     }
@@ -339,7 +374,17 @@ describe("project role toolsets", () => {
         ].join("\n"),
       ).toBeLessThan(cap);
     };
+    expect(leadTools.instructions).toContain(
+      "Mention quota only if a confirmed exhausted pool blocks",
+    );
+    expect(leadTools.instructions).not.toContain(
+      "Route quietly among equally capable pools by quota",
+    );
+    h.host.projectDefaults = () => ({ quota_details_in_context: true });
+    const detailed = h.manager.toolsFor(lead);
+    expect(detailed.instructions).toContain("Route quietly among equally capable pools by quota");
     assertPromptBudget("lead", size(leadTools.instructions), 5500);
+    assertPromptBudget("lead", size(detailed.instructions), 5500);
     assertPromptBudget("worker", size(workerTools.instructions), 4000);
   });
 
@@ -400,6 +445,7 @@ describe("ProjectManager", () => {
       model: configured,
       effort: "high",
       lead_name: "Coordinator",
+      quota_details_in_context: false,
     });
     h.host.agentPresets = () => [
       { name: "General", avatar: "G", color: "blue" },

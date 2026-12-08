@@ -2,7 +2,7 @@ import * as fs from "fs";
 import * as path from "path";
 import { QUOTA_STALE_AFTER, type QuotaState } from "../../../shared/quota";
 import { gitStatus, gitWorktrees } from "../repo/git";
-import { normalizeAcpGroupName } from "../session/acp/adapter";
+import { normalizeAcpNamedItems } from "../session/acp/adapter";
 import { ACP } from "../session/acp/auth";
 import type {
   EntryInfo,
@@ -29,6 +29,7 @@ type QueryTools = Pick<
 interface ProjectQueryDeps {
   baseDir: string;
   store: ProjectStore;
+  quotaDetailsInContext(): boolean;
   host: {
     workspaces(): Iterable<Workspace>;
     workspace(id: string): Workspace | undefined;
@@ -114,9 +115,12 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
         project.root ? `Repository: ${project.root}` : "No Git repository.",
         `Notes: ${store.notesDir(projectId)}`,
       ];
-      const quota = host.quotaState?.();
-      if (quota?.rows.length) out.push("", "## Quota", ...quotaLines(quota, Date.now()));
       if (dispatch) out.push("", dispatch);
+      const quota = host.quotaState?.();
+      if (quota?.rows.length) {
+        const section = quotaSection(quota, Date.now(), deps.quotaDetailsInContext());
+        if (section.length) out.push("", ...section);
+      }
       out.push("", "## Worktrees");
       const sessions = projectMembers(host.workspaces(), projectId).filter(
         (w) => w.projectLink?.role === "worker",
@@ -318,34 +322,92 @@ export function projectQueries(deps: ProjectQueryDeps): QueryTools {
   };
 }
 
-function quotaLines(quota: QuotaState, now: number): string[] {
-  return quota.rows.map((row) => {
-    const groupName = row.provider === ACP ? normalizeAcpGroupName(row.name) : row.name;
-    const name =
-      groupName && groupName !== row.provider ? `${groupName} (${row.provider})` : row.provider;
+function quotaSection(quota: QuotaState, now: number, detailed: boolean): string[] {
+  const rows = normalizeAcpQuotaRows(quota.rows);
+  if (!detailed) {
+    const lines = rows.flatMap((row) => {
+      if (row.availability !== "available" || now - row.observedAt >= QUOTA_STALE_AFTER) return [];
+      const exhausted = sortQuotaWindows(
+        row.windows.filter(
+          (w) => w.usedPct >= 100 && (w.resetsAt === undefined || w.resetsAt > now),
+        ),
+      );
+      if (!exhausted.length) return [];
+      const windows = exhausted.map(
+        ({ label, resetsAt }) =>
+          `${label} exhausted${resetsAt === undefined ? "" : formatResetCountdown(resetsAt, now)}`,
+      );
+      return [`- ${quotaRowName(row)}: ${windows.join("; ")}`];
+    });
+    return lines.length
+      ? ["## Quota (confirmed exhausted; mention only if it blocks)", ...lines]
+      : [];
+  }
+
+  const lines = rows.map((row) => {
+    const name = quotaRowName(row);
     const unavailable = `unavailable${row.reason ? ` (${row.reason})` : ""}`;
     if (!row.windows.length) return `- ${name}: ${unavailable}`;
     const prefix = row.availability === "available" ? "" : `${unavailable}; last known `;
-    const age = Math.max(0, now - row.observedAt);
-    const stale = age >= QUOTA_STALE_AFTER ? ", stale" : "";
-    const windows = row.windows.map(({ label, usedPct, resetsAt }) => {
+    const windows = sortQuotaWindows(row.windows).map(({ label, usedPct, resetsAt }) => {
       const remaining = Math.max(0, Math.min(100, 100 - usedPct));
-      const reset =
-        resetsAt === undefined
-          ? ""
-          : `, resets ${new Date(resetsAt).toISOString()}${formatResetCountdown(resetsAt, now)}`;
-      return `${label}: ${Number(remaining.toFixed(2))}% remaining${reset}`;
+      const reset = resetsAt === undefined ? "" : formatResetCountdown(resetsAt, now);
+      return `${label} ${Number(remaining.toFixed(2))}% left${reset}`;
     });
-    return `- ${name}: ${prefix}${windows.join("; ")} (observed ${Math.floor(age / 1000)}s ago${stale})`;
+    const age = Math.max(0, now - row.observedAt);
+    const stale = age >= QUOTA_STALE_AFTER ? ` (stale, ${formatDuration(age)} ago)` : "";
+    return `- ${name}: ${prefix}${windows.join("; ")}${stale}`;
   });
+  return ["## Quota (user & task fit first; route quietly, mention only if blocked)", ...lines];
+}
+
+function normalizeAcpQuotaRows(rows: QuotaState["rows"]): QuotaState["rows"] {
+  const acpRows = normalizeAcpNamedItems(rows.filter((row) => row.provider === ACP));
+  let acpIndex = 0;
+  return rows.map((row) =>
+    row.provider === ACP ? { ...row, name: acpRows[acpIndex++].name } : row,
+  );
+}
+
+function quotaRowName(row: QuotaState["rows"][number]): string {
+  const group = (row.provider === ACP ? row.name.replace(/\s+Models$/i, "") : row.name).trim();
+  const redundant =
+    !group ||
+    group.toLowerCase().replace(/[^a-z0-9]/g, "") ===
+      row.provider.toLowerCase().replace(/[^a-z0-9]/g, "") ||
+    (/codex/i.test(row.provider) && /^codex$/i.test(group)) ||
+    (row.provider === "kimi-coding" && /^kimi(?:\s+(?:code|coding))?$/i.test(group)) ||
+    (row.provider === ACP && /^antigravity(?:\s+acp)?$/i.test(group));
+  return redundant ? row.provider : `${row.provider}/${group}`;
+}
+
+const WINDOW_HOURS: Record<string, number> = {
+  monthly: 720,
+  month: 720,
+  weekly: 168,
+  week: 168,
+  daily: 24,
+  day: 24,
+};
+const UNIT_HOURS: Record<string, number> = { s: 1 / 3600, m: 1 / 60, h: 1, d: 24, w: 168 };
+
+function windowHours(label: string): number {
+  const key = label.trim().toLowerCase();
+  const match = key.match(/^(\d+(?:\.\d+)?)([smhdw])$/);
+  return WINDOW_HOURS[key] ?? (match ? Number(match[1]) * UNIT_HOURS[match[2]] : -1);
+}
+
+const sortQuotaWindows = <T extends { label: string }>(windows: T[]): T[] =>
+  [...windows].sort((a, b) => windowHours(b.label) - windowHours(a.label));
+
+function formatDuration(ms: number): string {
+  if (ms >= 86_400_000) return `${Number((ms / 86_400_000).toFixed(1))}d`;
+  if (ms >= 3_600_000) return `${Number((ms / 3_600_000).toFixed(1))}h`;
+  return `${Math.max(1, Math.round(ms / 60_000))}m`;
 }
 
 function formatResetCountdown(resetsAt: number, now: number): string {
-  const remainingMs = resetsAt - now;
-  if (remainingMs <= 0) return " (past)";
-  if (remainingMs >= 86_400_000) return ` (in ${Number((remainingMs / 86_400_000).toFixed(1))}d)`;
-  if (remainingMs >= 3_600_000) return ` (in ${Number((remainingMs / 3_600_000).toFixed(1))}h)`;
-  return ` (in ${Math.max(1, Math.round(remainingMs / 60_000))}m)`;
+  return resetsAt <= now ? " (past)" : ` (in ${formatDuration(resetsAt - now)})`;
 }
 
 const ENTRIES_SHOWN = 60;
