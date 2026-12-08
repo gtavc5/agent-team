@@ -1,7 +1,11 @@
-import { chmodSync, writeFileSync, unlinkSync } from "node:fs";
+import { chmodSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
-import { DeployControl, type Blockers } from "../../src/server/deploy-control";
+import {
+  DeployControl,
+  type Blockers,
+  type BlockingWorkspace,
+} from "../../src/server/deploy-control";
 import { retireOnEof } from "../../src/session/retire";
 import { spawn } from "node:child_process";
 
@@ -16,7 +20,11 @@ beforeEach(() => {
   baseDir = testDirectory("yaat-dc-");
 });
 
-function setup(retire = (_signal: AbortSignal) => Promise.resolve(), leaseMs = 20_000) {
+function setup(
+  retire = (_signal: AbortSignal) => Promise.resolve(),
+  leaseMs = 20_000,
+  blockingWorkspaces: BlockingWorkspace[] = [],
+) {
   const blockers: Blockers = { workspaces: 0 };
   const resumed = vi.fn();
   const control = new DeployControl(
@@ -25,11 +33,11 @@ function setup(retire = (_signal: AbortSignal) => Promise.resolve(), leaseMs = 2
     retire,
     resumed,
     leaseMs,
-    join(baseDir, "transaction.json"),
+    () => blockingWorkspaces,
   );
   onTestFinished(() => control.close());
   const seal = { ...control.status(), cmd: "seal", deployId: "job" };
-  return { blockers, resumed, control, seal };
+  return { blockers, blockingWorkspaces, resumed, control, seal };
 }
 
 it.skipIf(process.platform === "win32")(
@@ -72,24 +80,13 @@ it("revokes the lease even if unsolicited work ends before retirement returns", 
   expect(resumed).toHaveBeenCalledOnce();
 });
 
-it("expires a pre-commit lease, but not a committed handoff", async () => {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+it("expires a seal lease and resumes queued work", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const { control, seal, resumed } = setup(undefined, 100);
   await control.request(seal);
   await vi.advanceTimersByTimeAsync(101);
   expect(control.sealed).toBe(false);
   expect(resumed).toHaveBeenCalledOnce();
-  await control.request(seal);
-  const commit = { ...seal, commit: true };
-  expect(await control.request(commit)).toMatchObject({ committed: false });
-  const journal = join(baseDir, "transaction.json");
-  writeFileSync(journal, "{}");
-  expect(await control.request(commit)).toMatchObject({ committed: true });
-  await vi.advanceTimersByTimeAsync(501);
-  expect(control.sealed).toBe(true);
-  unlinkSync(journal);
-  await vi.advanceTimersByTimeAsync(501);
-  expect(control.sealed).toBe(false);
 });
 
 it("retires without signalling a child, and drains its final frames before returning", async () => {
@@ -105,4 +102,13 @@ it("retires without signalling a child, and drains its final frames before retur
   await retireOnEof(child, child.stdin);
   expect(child.signalCode).toBe(null);
   expect(frames.trim()).toBe("settled");
+});
+
+it("includes blockingWorkspaces in status only when non-empty", () => {
+  const { control, blockingWorkspaces } = setup();
+  expect(control.status().blockingWorkspaces).toBeUndefined();
+  blockingWorkspaces.push({ id: "ws-1", title: "Deploy Lead", reason: "active_turn" });
+  expect(control.status().blockingWorkspaces).toEqual([
+    { id: "ws-1", title: "Deploy Lead", reason: "active_turn" },
+  ]);
 });

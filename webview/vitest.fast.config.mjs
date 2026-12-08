@@ -1,4 +1,4 @@
-import { workerSlots } from "../scripts/test-resources.mjs";
+import { workerSlots } from "../scripts/dev/test-resources.mjs";
 import { BaseSequencer } from "vitest/node";
 import unit from "./vitest.config.ts";
 

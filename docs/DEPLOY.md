@@ -37,7 +37,7 @@ Run installation from a shell where your preferred Node 26+ and Pi are available
 
 The private layout is a breaking change. Use a maintenance window, not deferred deployment. Drain sessions, stop the target service, and ensure no foreground server or deployment controller uses the same data. Back up the **stopped** instance, checkout release control and previous installation together. Release rollback alone cannot undo a storage migration.
 
-From the updated checkout, inspect the plan first. The one-shot utility runs on Node.js 26+ before the launcher loads runtime pins. The typed migrator runs directly on Node, without a loader, Python or a built server bundle. It uses the checkout's pinned TOML parser and schema dependencies. `node scripts/migrate-layout.mjs` accepts the same arguments as the service command. If dependencies are absent, prepare them in the updated checkout with `npm ci` using Node.js 26+ before the maintenance window; the migration itself installs nothing. For a previously installed service with the default data directory:
+From the updated checkout, inspect the plan first. The one-shot utility runs on Node.js 26+ before the launcher loads runtime pins. The typed migrator runs directly on Node, without a loader, Python or a built server bundle. It uses the checkout's pinned TOML parser and schema dependencies. `node scripts/ops/migrate-layout.mjs` accepts the same arguments as the service command. If dependencies are absent, prepare them in the updated checkout with `npm ci` using Node.js 26+ before the maintenance window; the migration itself installs nothing. For a previously installed service with the default data directory:
 
 ```sh
 ./scripts/yaat-service.sh migrate-layout --check --base-dir "$HOME/.yaat" --repo-dir "$PWD"
@@ -55,7 +55,7 @@ npm run build
 
 Verify a known project, transcript, Pi session resume path and usage totals, and check that the original Web Push public key and subscriptions survived. The next staged job snapshots the freshly built `dist/` as its compatible rollback generation. To return to the old layout, restore the stopped backup **and** the matching release.
 
-**Archive cleanup is separate from migration.** Keep the old generations and offline backup until verification and a compatible staged cutover both succeed. `deploy-gc` protects the generations named by `pre-layout-current` and `pre-layout-previous`. Before releasing an archival pointer or manually removing its generation, verify its exact directory in `<installed-checkout>/.yaat/releases/`, check the live process path, current and previous targets, transaction journal and unfinished jobs. If an active pointer, process or unfinished job references it, or recovery is unresolved, keep it. Otherwise remove only the verified archival pointer, then use `deploy-gc` for eligible completed jobs. Remove an unowned, inactive generation only by its verified individual path, never the entire releases directory.
+**Automatic post-deploy cleanup:** once a compatible staged cutover completes and no live process references the old pre-layout generations, YAAT automatically removes obsolete `pre-layout-current` / `pre-layout-previous` pointers and prunes unreferenced `gen-*` directories so strictly two versions (`current` and `previous`) remain on disk. Keep your offline backup until you have verified the migrated instance.
 
 ### Diagnose a new installation
 
@@ -403,54 +403,30 @@ This keeps your existing `~/.yaat/config.toml`, rewrites `com.yaat.server.plist`
 
 ## Updating & Self-Deployment
 
-Use **safe deferred deployment** for routine code-only updates when the installed launcher and running server support deploy control. From the panel, schedule it only with explicit authorization in the current turn, using `./scripts/yaat-service.sh deploy-deferred --when-idle --timeout 600`. Do not substitute an immediate or fixed-delay restart if scheduling fails.
+YAAT keeps strictly **two release versions on disk** (`current` and `previous`) plus `state.json` under `.yaat/releases/`. Every completed deploy or rollback automatically prunes unused `gen-*` directories and legacy deploy files. Run deployment commands from the **installed checkout** (pass `--base-dir`, `--label`, and `--port` if non-default). All operator commands emit concise human output (`<= 20` lines) by default and structured JSON with `--json` (required for agents). See [CHEATSHEET.md](CHEATSHEET.md#quick-update-choose-the-path-before-building) for the update decision table.
 
-Run deployment commands from the **installed checkout**, not a worktree. Use one installed service per checkout and pass the installed `--base-dir`, `--label`, and `--port` if not inherited. See the [update decision table](CHEATSHEET.md#quick-update-choose-the-path-before-building) for dependency and data changes.
+### Immediate force deployment & rollback
 
-### Offline maintenance deployment
-
-Use `deploy --offline` from an **external shell** as the service user in an authorized maintenance window. Drain sessions and prevent new work until verification completes. The service may already be stopped; cutover does not need the old control socket or a working admission seal. It does require a compatible registered launcher and a prior release that can boot and be verified after rollback. Both staged and legacy `dist/` installations can use this path when those requirements are met.
+From an **external shell**, run `deploy --force` (optional `--verify`, `--dry-run`) or `rollback`:
 
 ```sh
-./scripts/yaat-service.sh deploy --offline --dry-run
+./scripts/yaat-service.sh deploy --force --verify
+./scripts/yaat-service.sh rollback
 ```
 
-`--dry-run` previews the operation without building or cutting over. If the preview is correct, run `./scripts/yaat-service.sh deploy --offline --verify`. Optional `--verify` runs `npm run check && npm test` before staging. `--no-build` is rejected: this path always builds a fresh candidate.
-
-1. Acquire the checkout deploy lock, refuse an unresolved `transaction.json`, and verify the registered launcher matches the target before staging.
-2. Build a compatible candidate in a fresh release generation and run its offline `doctor`. If this is the first staged cutover, snapshot compatible legacy `dist/` for rollback. Complete these checks and the snapshot before stopping the service.
-3. Write the transaction journal before stopping the service. Then switch the release pointer and start the candidate. Verify the new control socket identifies the expected release and boot, the service manager owns that process, and the public assets match the release. An HTTP 200 manifest by itself is not proof of cutover.
-4. If the candidate cannot start or pass verification, the controller restores and verifies the prior release. With no prior socket, it checks the supervised process runs the prior generation and serves its assets. `rolled_back` means the prior release was verified, **not** that the update succeeded. If rollback cannot be verified, follow [cutover recovery](#cutover-recovery).
-
-Release rollback does not restore shared dependencies or application data. Stop the service before replacing shared dependencies, and use this path only if both releases are compatible with the resulting dependencies and data. For incompatible changes, use a separate migration and restore plan with a stopped backup and matching release and dependencies; do not rely on automatic release rollback.
+`deploy --force` cancels any waiting deferred deploy, stages a fresh generation under `.yaat/releases/gen-<id>` (snapshotting `dist/` on the first staged deploy), swaps `current`, restarts in place (`launchctl kickstart -k` on macOS, `systemctl --user restart` on Linux) or retries `bootstrap` when stopped, verifies identity and `/manifest.webmanifest`, rolls back to `previous` on failure, and auto-prunes unused generations.
 
 ### Safe deferred deployment
 
-The installed launcher and the running server must already support deploy control. `--when-idle` requires macOS launchd or a Linux systemd user bus. If the service is stopped or cannot seal admission, use a separately authorized offline maintenance window rather than bypassing `--when-idle`.
+From inside a panel session, schedule a detached OS worker (`systemd-run --user` on Linux, one-shot LaunchAgent on macOS) and finish your turn:
 
 ```bash
-git pull --ff-only && npm run check && npm test && ./scripts/yaat-service.sh deploy-deferred --when-idle --timeout 600
+git pull --ff-only && ./scripts/yaat-service.sh deploy-deferred --when-idle --timeout 600
+./scripts/yaat-service.sh deploy-status
+./scripts/yaat-service.sh deploy-cancel
 ```
 
-Keep the printed ID. From an external shell, inspect the job until it finishes:
-
-```bash
-printf 'Deploy job ID: '; read -r id
-./scripts/yaat-service.sh deploy-status "$id"
-./scripts/yaat-service.sh health
-```
-
-On Linux, `systemd-run --user` starts a separate controller. On macOS, `launchctl bootstrap` starts a one-shot LaunchAgent in the same GUI domain but with its own label and process group. Restarting the server therefore does not kill the controller. On macOS its build output and errors go to the private (0600) `logs/deploy/<id>.log` in the instance directory; on Linux they go to the transient service journal. On both platforms, the command returns the job ID before building. If you schedule from a session, finish your turn rather than polling in it. Your own active turn, background runs, queued work, and scheduled retries prevent cutover. Timeout includes the build and idle wait. Timeout and cancellation before commit do not change either live release pointer or restart the service.
-
-The job builds into `.yaat/releases/<generation>` using the installed runtime pins. Before it waits for idle or seals admission, it runs the built candidate's offline `doctor` with writes, network and subprocesses disabled. A startup blocker or a doctor failure stops the job before cutover; optional ACP warnings do not. The first staged deploy snapshots the legacy `dist/` as its rollback generation. Do not edit staged releases or change shared `node_modules` while deploying. The running launcher resolves `current` once, so an old process never loads assets from the replacement. After sealing admission, the controller records the prior generation, switches the symlink atomically, and verifies the new process identity and public static assets. If verification fails, it restores and verifies the prior generation. This rolls back release files, not application data; use maintenance for incompatible data or dependency changes.
-
-`deploy-status` shows the job phase, the candidate's `preflight` result (including optional ACP auth warnings and unverified remote authorization), and aggregate activity blockers while waiting. To cancel before cutover, run `./scripts/yaat-service.sh deploy-cancel "$id"` and confirm the terminal phase with `deploy-status`. Job state and the rollback journal are under `.yaat/releases/`.
-
-### Cutover recovery
-
-The controller holds the checkout deploy lock through candidate and rollback verification; direct controller invocations and `deploy-gc` also acquire that lock. If rollback verification fails, the controller retains `.yaat/releases/transaction.json`. If `recoveryRequired` is true or the journal remains after the controller exits, stop updating. Inspect the journal, release pointers, job status (if available), and the target unit. A boot from an unfinished transaction does not admit work. Keep the journal for recovery: do not hand-edit it or the pointers, prune, or redeploy while recovery is unresolved.
-
-After recovery is resolved, `./scripts/yaat-service.sh deploy-gc` can prune staging jobs finished at least a day ago and their unused generations. It keeps the current and rollback generations, any generation still used by a running process, and unfinished jobs.
+The worker builds the candidate, polls `deploy.sock` until active workspaces drain (recording `blockingWorkspaces` for `deploy-status`), seals the server, and runs the same cutover, verification, rollback, and auto-prune path.
 
 ---
 
@@ -471,22 +447,6 @@ To register a separate background service for dev, pass distinct `--label`, `--p
 
 ## Service CLI Reference
 
-| Command                                       | Purpose                                                                                                               |
-| --------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `migrate-layout [--check\|--apply]`           | Inspect or migrate a stopped instance before startup; accepts `--base-dir` and `--repo-dir`                           |
-| `install-deps`                                | Install checkout dependencies with the selected Node and npm                                                          |
-| `init-config`                                 | Create base dir (`700`) and `config.toml` (`600`); keeps existing unless `--force`                                    |
-| `install`                                     | Init config if missing, `npm run build` (unless `--no-build`), write & load service (unless `--no-start`)             |
-| `start` / `stop` / `restart`                  | Control the registered `launchd` / `systemd --user` service                                                           |
-| `status`                                      | Print `launchctl print` or `systemctl --user status`                                                                  |
-| `doctor [--json]`                             | Check startup inputs and local ACP auth offline without writing                                                       |
-| `logs`                                        | Tail logs (`-n <lines>`, `--no-follow`)                                                                               |
-| `health`                                      | Probe `http://127.0.0.1:<port>/manifest.webmanifest` (`--wait <sec>`)                                                 |
-| `deploy`, `deploy-deferred [sec]`             | Unstaged only: disruptive in-place deploy (immediate or delayed), without staged rollback                             |
-| `deploy --offline`                            | External-shell maintenance: stage, preflight, stop/start and verify or roll back; optional `--verify` and `--dry-run` |
-| `deploy-deferred --when-idle --timeout <sec>` | Stage and deploy at quiescence (Linux systemd / macOS launchd)                                                        |
-| `deploy-status <id>` / `deploy-cancel <id>`   | Inspect a staged job or cancel before cutover                                                                         |
-| `deploy-gc`                                   | Prune old finished staging jobs and unused generations without a restart                                              |
-| `uninstall`                                   | Unload and remove service file; preserves `~/.yaat` data                                                              |
+See the [operator cheatsheet](CHEATSHEET.md) or run the CLI with `--help` for the full command list (`migrate-layout`, `install-deps`, `init-config`, `install`, `start`/`stop`/`restart`, `status`, `doctor`, `logs`, `health`, `deploy --force`, `rollback`, `deploy-deferred`, `deploy-status`, `deploy-cancel`, `uninstall`).
 
-Key flags: `--base-dir`, `--port`, `--host`, `--label`, `--plist-dir`, `--unit-dir`, `--model`, `--effort`, `--username`, `--password`, `--no-auth`, `--no-build`, `--no-start`, `--verify`, `--force`, `--dry-run`, `--wait`, `-n`, `--no-follow`.
+Key flags: `--json` (supported on all operator commands), `--base-dir`, `--port`, `--host`, `--label`, `--plist-dir`, `--unit-dir`, `--model`, `--effort`, `--username`, `--password`, `--no-auth`, `--no-build`, `--no-start`, `--verify`, `--force`, `--offline`, `--dry-run`, `--wait`, `-n`, `--no-follow`.

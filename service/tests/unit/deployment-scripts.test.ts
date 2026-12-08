@@ -19,7 +19,7 @@ import { dirname, join, resolve } from "node:path";
 import { parse } from "@iarna/toml";
 import { beforeEach, describe, expect, it, onTestFinished } from "vitest";
 import { inventory, modeOf, read, seedFile } from "./helpers/migrate-instance";
-import { deploySocket, executable, runNode, shellQuote, traceArgs } from "./helpers/deploy-sandbox";
+import { deploySocket, executable, shellQuote, traceArgs } from "./helpers/deploy-sandbox";
 import { closeLoopback, listenOnLoopback } from "./helpers/http-test-scenarios";
 
 const scripts = resolve(__dirname, "../../../scripts");
@@ -29,10 +29,7 @@ const takeCheckoutLock =
     ? `/usr/bin/perl -MFcntl=:flock -e 'open(my $fd, ">&=9") or die $!; flock($fd, LOCK_EX | LOCK_NB) or exit 1'`
     : "flock -n 9";
 const shellTest = { timeout: 20_000 }; // One test can launch several independent shell commands.
-const scriptNames =
-  "runtime-paths.sh runtime-pins.awk setup-prereqs.sh start-server.sh yaat-service.sh deploy-deferred.sh deploy-controller.mjs deploy-controller.ts yaat-service.ts".split(
-    " ",
-  );
+const scriptNames = "package.json setup-prereqs.sh start-server.sh yaat-service.sh".split(" ");
 // Only these host utilities are visible; installers and service managers stay stubbed.
 const tools =
   "awk basename bash cat chmod date dirname env grep id mkdir mktemp mv printenv readlink rm sed sleep touch uname".split(
@@ -46,11 +43,12 @@ const traceLines = () => traces().trimEnd().split("\n");
 const releasesDir = () => join(root, ".yaat/releases");
 const deployArgs = (timeout = "600") => ["deploy-deferred", "--when-idle", "--timeout", timeout];
 const installFlags = "install --global=false --location=project --prefix";
-const scheduledJob = () => {
-  const jobs = join(releasesDir(), "jobs");
-  const [id] = readdirSync(jobs);
-  return { id, job: join(jobs, id) };
-};
+const deployState = () =>
+  JSON.parse(read(join(releasesDir(), "state.json"))) as {
+    id: string;
+    phase: string;
+    mode: string;
+  };
 
 function link(target: string, path: string) {
   mkdirSync(dirname(path), { recursive: true });
@@ -119,7 +117,6 @@ beforeEach(() => {
     YAAT_UID: "1000",
     YAAT_UNIT_DIR: join(scratch, "units"),
     YAAT_PLIST_DIR: join(scratch, "plists"),
-    YAAT_DEPLOY_LOG: join(root, "deploy.log"),
     // Forbid accidental calls to the host's managers even where the fake PATH is bypassed.
     YAAT_SYSTEMCTL_BIN: join(bin, "systemctl"),
     YAAT_SYSTEMD_RUN_BIN: join(bin, "systemd-run"),
@@ -128,8 +125,12 @@ beforeEach(() => {
 });
 
 function run(script: string, args: string[], extraEnv: NodeJS.ProcessEnv = {}, cwd = root) {
-  const entry = join(root, `scripts/${script}.sh`);
-  return bash('umask 022; exec /bin/bash "$@"', [entry, ...args], extraEnv, cwd);
+  return bash(
+    'umask 022; exec /bin/bash "$@"',
+    [join(root, `scripts/${script}.sh`), ...args],
+    extraEnv,
+    cwd,
+  );
 }
 
 function bash(code: string, args: string[] = [], extraEnv: NodeJS.ProcessEnv = {}, cwd = root) {
@@ -191,60 +192,60 @@ const darwin = { YAAT_SERVICE_OS: "Darwin" };
 unixSuite("deployment scripts", shellTest, () => {
   it.each([0, 1])("records launchd bootstrap result %s without restarting", (exit) => {
     ok("yaat-service", [...deployArgs(), "--dry-run"], darwin);
-    expectAbsent(join(releasesDir(), "jobs"));
+    expectAbsent(join(releasesDir(), "state.json"));
     executable(bin, "launchctl", `${traceArgs}; exit ${exit}`);
     expect(run("yaat-service", deployArgs(), darwin).status).toBe(exit);
-    const { id, job } = scheduledJob();
-    const plist = join(job, "controller.plist");
+    const { id, phase } = deployState();
+    const plist = join(releasesDir(), "worker.plist");
     const log = join(base, "logs/deploy", `${id}.log`);
     expect(traceLines()).toEqual(["bootstrap", "gui/1000", plist]);
-    expectContains(read(plist), `com.yaat.deploy.${id}`, log, "--when-idle", base);
+    expectContains(read(plist), `com.yaat.deploy.${id}`, log, "__worker", base);
     expect([modeOf(dirname(log)), modeOf(log)]).toEqual([0o700, 0o600]);
-    expectAbsent(join(job, "controller.log"));
-    expect(read(join(job, "status.json"))).toContain(exit ? "launch-failed" : "queued");
+    expect(phase).toBe(exit ? "failed" : "queued");
   });
 
   it.skipIf(process.platform !== "linux")("routes systemd logs only to the journal", () => {
     executable(bin, "systemctl", '[ "$*" = "--user show-environment" ]');
     executable(bin, "systemd-run", traceArgs);
     ok("yaat-service", deployArgs());
-    const { id } = scheduledJob();
-    const flags = [`--unit=yaat-deploy-${id}`, "--setenv=AGENT_TEAM_BASE_DIR"];
-    const worker = join(root, "scripts/deploy-deferred.sh");
+    const { id } = deployState();
     expect(traceLines()).toEqual(
-      expect.arrayContaining([...flags, worker, "--when-idle", "600", id]),
+      expect.arrayContaining([
+        `--unit=yaat-deploy-${id}`,
+        "--setenv=AGENT_TEAM_BASE_DIR",
+        join(root, "scripts/ops/yaat-service.ts"),
+        "__worker",
+        id,
+        "600",
+      ]),
     );
     expectAbsent(base);
   });
 
-  it("records fake launchd worker failure before bootout", () => {
+  it("boots out launchd deploy worker even when worker fails", () => {
     executable(bin, "launchctl", `printf '%s\\n' "$@" >> ${shellQuote(trace)}`);
     ok("yaat-service", deployArgs("10"), darwin);
-    const { id, job } = scheduledJob();
-    const plist = join(job, "controller.plist");
-    const xml = read(plist);
+    const { id } = deployState();
+    const xml = read(join(releasesDir(), "worker.plist"));
     expect(xml).toContain("<key>ProcessType</key><string>Interactive</string>");
-    // Read the generated plist's argv and env without invoking a real launchd.
+    const section = (key: string, tag: string) =>
+      xml.match(new RegExp(`<key>${key}</key><${tag}>(.*?)</${tag}>`))![1];
     const args = Array.from(
-      xml
-        .match(/<key>ProgramArguments<\/key><array>(.*?)<\/array>/)![1]
-        .matchAll(/<string>(.*?)<\/string>/g),
+      section("ProgramArguments", "array").matchAll(/<string>(.*?)<\/string>/g),
       (m) => m[1],
     );
-    const env = Object.fromEntries(
+    const pEnv = Object.fromEntries(
       Array.from(
-        xml
-          .match(/<key>EnvironmentVariables<\/key><dict>(.*?)<\/dict>/)![1]
-          .matchAll(/<key>(.*?)<\/key><string>(.*?)<\/string>/g),
+        section("EnvironmentVariables", "dict").matchAll(
+          /<key>(.*?)<\/key><string>(.*?)<\/string>/g,
+        ),
         (m) => [m[1], m[2]],
       ),
     );
-    const [cmd, ...argv] = args;
     mkdirSync(join(base, "pi-agent-home"), { recursive: true });
-    expect(spawnSync(cmd, argv, { env: { HOME: home, ...env } }).status).toBe(0);
+    expect(spawnSync(args[0], args.slice(1), { env: { HOME: home, ...pEnv } }).status).toBe(1);
     expect(traces()).toContain(`bootout\ngui/1000/com.yaat.deploy.${id}`);
     expect(traces()).not.toContain("kickstart");
-    expect(read(join(job, "status.json"))).toContain("controller-failed");
   });
 
   it("checks required tools and strict Pi auth without invoking installers or leaking auth", () => {
@@ -301,7 +302,6 @@ unixSuite("deployment scripts", shellTest, () => {
   it("runs the real typed migration before checking stale pins or legacy state", () => {
     const args = ["--base-dir", base, "--repo-dir", root];
     const override = { PATH: prependPath(dirname(nvm.node)), YAAT_NODE_BIN: "/invalid/pin" };
-    cpSync(join(scripts, "migrate-layout.ts"), join(root, "scripts/migrate-layout.ts"));
     const migration = [...args, "migrate-layout", "--check"];
     expectFailure(run("yaat-service", migration, override), "Run npm ci with Node.js 26+");
     installMigrationDependencies();
@@ -312,6 +312,11 @@ unixSuite("deployment scripts", shellTest, () => {
     const plan = ok("yaat-service", migration, override);
     expectContains(plan, "state/push/vapid.json", "runtime.node");
     expect(plan).not.toContain("keep-private");
+    expect(JSON.parse(ok("yaat-service", [...migration, "--json"], override))).toMatchObject({
+      ok: true,
+      command: "migrate-layout",
+      applied: false,
+    });
     expect(inventory(base, "preflight")).toEqual(before);
     rmSync(nvm.node);
     executable(bin, "node", "echo v24.1.0");
@@ -323,7 +328,6 @@ unixSuite("deployment scripts", shellTest, () => {
   });
 
   it.skipIf(process.platform !== "linux")("applies the offline migration via yaat-service", () => {
-    cpSync(join(scripts, "migrate-layout.ts"), join(root, "scripts/migrate-layout.ts"));
     installMigrationDependencies();
     const legacy = seedFile(join(base, "push-vapid.json"), "old VAPID identity");
     const flags = ["--base-dir", base, "--repo-dir", root];
@@ -373,7 +377,10 @@ unixSuite("deployment scripts", shellTest, () => {
     for (const args of [installArgs, ["init-config", "--force"], ["doctor"], ["deploy"], ["start"]])
       expectFailure(run("yaat-service", args), `legacy YAAT data at ${legacy}`);
     expectFailure(run("start-server", ["--doctor"]), legacy);
-    expectFailure(run("deploy-deferred", ["0"]), legacy);
+    expectFailure(
+      run("yaat-service", ["deploy-deferred", "--when-idle", "--timeout", "10"]),
+      legacy,
+    );
     expect(readdirSync(base)).toEqual(["pi-agent-home"]);
     expectAbsent(join(root, ".yaat"), trace);
     executable(bin, "systemctl", traceArgs);
@@ -541,209 +548,205 @@ printf '%s/%s\\n' ${shellQuote(target)} "$2"`,
     expectAbsent(base);
   });
 
-  const legacyCommands = [
-    ["yaat-service", ["deploy"]],
-    ["yaat-service", ["deploy-deferred", "0"]],
-    ["deploy-deferred", ["0"]],
-  ] as const;
-
   it("previews without writes and rejects conflicting options before any actions", () => {
-    const preview = ok("yaat-service", ["deploy", "--offline", "--dry-run", "--verify"]);
-    expectContains(preview, "npm test before staging", "stop, switch, start");
-    for (const command of ["start", "deploy-deferred", "deploy-gc"])
+    const preview = ok("yaat-service", ["deploy", "--force", "--dry-run", "--verify"]);
+    expectContains(preview, "npm run check", "auto-prune");
+    for (const command of ["start", "deploy-deferred", "rollback"])
       expectFailure(run("yaat-service", ["--offline", command]), "only supported with deploy");
     expectFailure(run("yaat-service", ["deploy", "--offline", "--no-build"]), "--no-build");
+    expectFailure(run("yaat-service", ["deploy", "--force", "--no-build"]), "--no-build");
+    expectFailure(run("yaat-service", ["deploy-gc"]), "unknown command");
     expectAbsent(trace, base, join(root, ".yaat"));
   });
 
-  it("holds the checkout lock against offline and staged workers", () => {
+  it("holds the checkout lock against concurrent offline deploy", () => {
     const release = (name: string) => join(releasesDir(), name);
     link("gen-keep", release("current"));
     chmodSync(releasesDir(), 0o700);
-
     const locked = (args: string[]) =>
       bash(
         `chmod 700 .yaat; exec 9>>.yaat/deploy.lock; ${takeCheckoutLock} || exit 9; "$@"; result=$?; exit "$result"`,
         args,
       );
-    expectFailure(
-      locked(["scripts/yaat-service.sh", "deploy", "--offline"]),
-      "Another deploy holds",
-    );
-    expectAbsent(release("jobs"));
-    const controller = join(root, "scripts/deploy-controller.mjs");
-    expect(runNode([controller, "prepare", root, "two"]).status).toBe(0);
-    for (const args of [
-      ["offline", root, "direct"],
-      ["gc", root],
-    ])
-      expectFailure(locked([nvm.node, controller, ...args]), "Another deploy holds");
-    expectAbsent(release("jobs/direct"));
-    const worker = ["scripts/deploy-deferred.sh", "--when-idle", "--timeout", "1", "--job", "two"];
-    expect(locked(worker).status).toBe(1);
-    expect(JSON.parse(read(release("jobs/two/status.json")))).toMatchObject({
-      error: "lock-failed",
-    });
+    const busyRes = locked(["scripts/yaat-service.sh", "deploy", "--offline"]);
+    expectFailure(busyRes, "Another deploy holds", "deploy --force");
+    expect(busyRes.stderr.trimEnd().split("\n").length).toBeLessThanOrEqual(20);
     expect(readlinkSync(release("current"))).toBe("gen-keep");
-    expectAbsent(trace, base, release("previous"), release("transaction.json"));
+    expectAbsent(trace, base, release("previous"));
   });
 
-  it("fails closed on corrupt or orphaned transactions", () => {
-    const journal = join(releasesDir(), "transaction.json");
-    link("gen-keep", join(releasesDir(), "current"));
-    for (const [script, args] of legacyCommands)
-      expectFailure(run(script, [...args]), "deploy-deferred --when-idle", "deploy --offline");
-    seedFile(join(releasesDir(), "jobs/lost/status.json"), '{"id":"lost","phase":"restarting"}');
-    const lost = {
-      id: "lost",
-      candidate: "gen-lost",
-      prior: "gen-keep",
-      controllerPid: process.pid,
-    };
-    const commands = [
-      ...legacyCommands,
-      ["yaat-service", ["deploy", "--offline", "--verify"]],
-    ] as const;
-    for (const record of ["{", JSON.stringify(lost)]) {
-      writeFileSync(journal, record);
-      const before = inventory(releasesDir(), "preflight");
-      for (const [script, args] of commands) {
-        const result = run(script, [...args]);
-        expectFailure(result, "manually inspect transaction.json, current, and the target unit");
-        expect(result.stderr).not.toMatch(/deploy --offline|deploy-deferred|deploy-status/);
-      }
-      expect(inventory(releasesDir(), "preflight")).toEqual(before);
-      expectAbsent(trace, base);
-    }
-  });
-
-  it.each(["succeeded", "rolled_back"])("verifies stopped offline deploy: %s", async (phase) => {
+  it.each(["succeeded", "rolled_back"])("verifies end-to-end deploy --force: %s", async (phase) => {
     const rollback = phase === "rolled_back";
-    const manifest = '{"icons":[{"src":"/icons/test.png"}]}';
-    // Short private socket path also works under macOS's Unix socket length limit.
     const instance = realpathSync(mkdtempSync("/tmp/yaat-maint-"));
     onTestFinished(() => rmSync(instance, { recursive: true, force: true }));
     const prior = join(releasesDir(), "gen-old");
     mkdirSync(prior, { recursive: true, mode: 0o700 });
     stubBundle(prior);
-    seedFile(join(prior, "history-worker.js"), "old");
-    seedFile(join(prior, "webview/index.html"), "old");
-    seedFile(join(prior, "webview/manifest.webmanifest"), manifest);
-    seedFile(join(prior, "webview/icons/test.png"), "icon");
+    seedFile(join(prior, "webview/manifest.webmanifest"), '{"v":"old"}');
     link("gen-old", join(releasesDir(), "current"));
-    const doctor = JSON.stringify({
-      facts: {
-        startup: { value: "offline checks passed" },
-        acpRemoteAuth: { value: "unverified offline" },
-      },
-      issues: [],
-    });
+    seedFile(join(releasesDir(), "gen-stale/instance-layout-v1"), "");
     executable(
       dirname(nvm.npm),
       "npm",
       `echo "$*" >> "$TRACE"
+echo "noisy npm build stdout"
 if [[ \${2:-} == build ]]; then
-  cd "$YAAT_BUILD_OUT_DIR"; mkdir -p webview/icons; touch instance-layout-v1 history-worker.js pi-extension.mjs pi-bash-timeout.mjs webview/index.html
-  printf %s ${shellQuote(manifest)} > webview/manifest.webmanifest; printf icon > webview/icons/test.png
-  printf %s ${shellQuote(`console.log(${JSON.stringify(doctor)});`)} > server.js
+  cd "$YAAT_BUILD_OUT_DIR"; mkdir -p webview; touch instance-layout-v1 server.js history-worker.js webview/index.html
+  printf '{"v":"new"}' > webview/manifest.webmanifest
 fi`,
     );
-    const running = join(instance, "started");
+    const bootFile = join(instance, "active-boot.json");
+    seedFile(bootFile, JSON.stringify({ pid: 1000, bootId: "boot-0", releaseId: "gen-old" }));
     executable(
       bin,
       "systemctl",
-      `echo "$*" >> "$TRACE"
-case "$*" in
-  *ExecStart*) echo ${shellQuote(`{ path=${root}/scripts/start-server.sh ; }`)} ;;
-  *MainPID*) if [[ -f ${shellQuote(running)} ]]; then echo ${process.pid}; else echo 0; fi ;;
-  *' stop '*)
-    # A new offline caller must be denied throughout cutover, not just during staging.
-    if scripts/yaat-service.sh deploy --offline >> "$TRACE" 2>&1; then exit 90; fi
-    for entry in 'yaat-service.sh deploy' 'deploy-deferred.sh 0'; do
-      if scripts/$entry >> "$TRACE" 2>&1; then exit 91; fi
-    done ;;
-  *' start '*)
-    if [[ "\${ROLLBACK:-}" = 1 && $(readlink .yaat/releases/current) != gen-old ]]; then exit 93; fi
-    touch ${shellQuote(running)} ;;
-  *) exit 92 ;;
-esac`,
+      `if [[ \${2:-} == show ]]; then
+  pid=$(sed -n 's/.*"pid":\\([0-9]*\\).*/\\1/p' ${shellQuote(bootFile)})
+  printf 'ActiveState=active\\nMainPID=%s\\n' "$pid"
+  exit 0
+fi
+echo "$*" >> "$TRACE"
+cur=$(readlink ${shellQuote(join(releasesDir(), "current"))})
+n=$(($(cat ${shellQuote(join(instance, "boot-seq"))} 2>/dev/null || echo 0) + 1))
+echo "$n" > ${shellQuote(join(instance, "boot-seq"))}
+printf '{"pid":%d,"bootId":"boot-%d","releaseId":"%s"}' $((1000 + n)) "$n" "$cur" > ${shellQuote(bootFile)}`,
     );
-    const hits: string[] = [];
-    const locksDuringVerification: Array<number | null> = [];
-    const tryCheckoutLock = () => bash(`exec 9>>.yaat/deploy.lock; ${takeCheckoutLock}`).status;
-    const http = httpServer((req, res) => {
-      hits.push(req.url!);
-      locksDuringVerification.push(tryCheckoutLock());
-      res.end(req.url === "/manifest.webmanifest" ? manifest : "icon");
+    const readBoot = () =>
+      JSON.parse(read(bootFile)) as { pid: number; bootId: string; releaseId: string };
+    const http = httpServer((_req, res) => {
+      const { releaseId } = readBoot();
+      if (rollback && releaseId !== "gen-old") {
+        res.statusCode = 500;
+        return res.end("bad");
+      }
+      res.end(read(join(releasesDir(), releaseId, "webview/manifest.webmanifest")));
     });
     const port = await listenOnLoopback(http);
     onTestFinished(() => closeLoopback(http));
-    const calls = await deploySocket(instance, () =>
-      existsSync(running)
-        ? {
-            installedRepoDir: root,
-            baseDir: instance,
-            label: "maintenance-test",
-            releaseId: readlinkSync(join(releasesDir(), "current")),
-            port,
-            pid: process.pid,
-            bootId: "new",
-            sealed: false,
-            blockers: {},
-          }
-        : { error: "old endpoint unavailable" },
-    );
-    const target = ["--base-dir", instance, "--label", "maintenance-test", "--port", String(port)];
-    const args = ["deploy", "--offline", "--verify", ...target];
-    const run = promisify(execFile)(join(root, "scripts/yaat-service.sh"), args, {
+    const target = { installedRepoDir: root, baseDir: instance, label: "maint-test", port };
+    await deploySocket(instance, () => ({ ...target, ...readBoot(), sealed: false, blockers: {} }));
+    const cliArgs = [
+      ...["deploy", "--force", "--verify", "--base-dir", instance, "--label", "maint-test"],
+      ...["--port", String(port), ...(rollback ? [] : ["--json"])],
+    ];
+    const runCmd = promisify(execFile)(join(root, "scripts/yaat-service.sh"), cliArgs, {
       cwd: root,
-      env: { ...env, ROLLBACK: rollback ? "1" : "" },
+      env: { ...env, PATH: `${dirname(nvm.npm)}:${bin}`, YAAT_DEPLOY_HEALTH_WAIT_SEC: "1" },
       timeout: 12_000,
     });
+    if (rollback) await expect(runCmd).rejects.toMatchObject({ code: 1 });
+    else
+      expect(JSON.parse((await runCmd).stdout)).toMatchObject({ ok: true, mode: "force", phase });
+    const st = deployState();
+    expect(st).toMatchObject({ mode: "force", phase });
+    expect(readlinkSync(join(releasesDir(), "current"))).toBe(
+      rollback ? "gen-old" : `gen-${st.id}`,
+    );
     if (rollback)
-      await expect(run).rejects.toMatchObject({
-        code: 1,
-        stderr: expect.stringContaining("rolled_back") as unknown,
-      });
-    const result = rollback ? undefined : await run;
-    const { id, job } = scheduledJob();
-    if (result) expect(result.stdout).toContain(`Offline deploy ${id}: succeeded`);
-    expect(JSON.parse(read(join(job, "status.json")))).toMatchObject({
-      id,
-      mode: "offline",
-      phase,
-    });
-    expect(traceLines().filter((line) => line.includes(`deploy-status ${id}`))).toHaveLength(
-      rollback ? 6 : 3,
-    );
-    const serviceActions = traceLines().filter((line) => /--user (stop|start) /.test(line));
-    expect(serviceActions.map((line) => line.split(" ")[1])).toEqual(
-      rollback ? ["stop", "start", "stop", "start"] : ["stop", "start"],
-    );
-    expect(traces()).toMatch(/run check\ntest\nrun build -w webview/);
-    expect(readlinkSync(join(releasesDir(), "current"))).toBe(rollback ? "gen-old" : `gen-${id}`);
-    expect(readlinkSync(join(releasesDir(), "previous"))).toBe("gen-old");
-    expect(calls).toEqual(["status", "status"]);
-    expect(hits).toEqual(["/manifest.webmanifest", "/icons/test.png"]);
-    expect(locksDuringVerification).toEqual([1, 1]);
-    expect(tryCheckoutLock()).toBe(0);
-    expectAbsent(join(releasesDir(), "transaction.json"));
+      expectAbsent(join(releasesDir(), "previous"), join(releasesDir(), `gen-${st.id}`));
+    else expect(readlinkSync(join(releasesDir(), "previous"))).toBe("gen-old");
+    expectAbsent(join(releasesDir(), "gen-stale"));
   });
 
-  it("uses installed pins for a fixed-delay deploy", () => {
-    install();
-    rmSync(nvm.pi);
-    const other = alternateRuntime();
-    writeFileSync(trace, "");
-    ok("deploy-deferred", ["0"], {
-      PATH: prependPath(dirname(other.node)),
-      YAAT_DEPLOY_LOG: undefined,
-      YAAT_DEPLOY_RESTART_CMD: 'echo "fake restart" >> "$TRACE"',
+  it("enforces clean scripts/ layout, zero Node warnings, universal --json, <=20-line human output, and argless status/cancel", () => {
+    const repoRoot = resolve(scripts, "..");
+    expect(readdirSync(scripts).sort()).toEqual(["dev", "ops", ...scriptNames]);
+    for (const rel of [
+      "package.json",
+      "service/package.json",
+      "webview/package.json",
+      ".github/workflows/ci.yml",
+    ]) {
+      for (const m of read(join(repoRoot, rel)).matchAll(/(?:\.\.\/)?(scripts\/[\w./-]+)/g))
+        expect(existsSync(join(repoRoot, m[1])), `${rel}: ${m[1]}`).toBe(true);
+    }
+
+    const expectHuman = (args: string[]) => {
+      const res = run("yaat-service", args);
+      expect(res.status, res.stderr).toBe(0);
+      expect(res.stderr).toBe("");
+      expect(res.stdout.trimEnd().split("\n").length).toBeLessThanOrEqual(20);
+      return res.stdout;
+    };
+    const expectJson = (
+      args: string[],
+      expected: Record<string, unknown>,
+      status = 0,
+      extraEnv?: NodeJS.ProcessEnv,
+    ) => {
+      const res = run("yaat-service", args, extraEnv);
+      expect(res.status, res.stderr).toBe(status);
+      if (status === 0) expect(res.stderr).toBe("");
+      expect(JSON.parse(res.stdout)).toMatchObject(expected);
+    };
+
+    const noNodeEnv = { HOME: join(scratch, "no-node-home") };
+    expect(expectHuman(["--help"])).not.toContain("deploy-gc");
+    expectHuman(["init-config", "--dry-run"]);
+    const cases: Array<[string[], Record<string, unknown>, number?, NodeJS.ProcessEnv?]> = [
+      [["init-config", "--json"], { ok: true, command: "init-config", created: true }],
+      [
+        ["install-deps", "--dry-run", "--json"],
+        { ok: true, command: "install-deps", dryRun: true },
+      ],
+      [
+        ["install", "--no-start", "--no-build", "--no-auth", "--json"],
+        { ok: true, command: "install" },
+      ],
+      [["logs", "--json"], { ok: false }, 1],
+      [
+        ["migrate-layout", "--check", "--json"],
+        { ok: false, command: "migrate-layout" },
+        1,
+        noNodeEnv,
+      ],
+      [["deploy", "--force", "--dry-run", "--json"], { ok: true, dryRun: true }],
+      [["rollback", "--dry-run", "--json"], { ok: true, dryRun: true }],
+      [
+        ["deploy-deferred", "--when-idle", "--timeout", "60", "--dry-run", "--json"],
+        { ok: true, dryRun: true },
+      ],
+      [["deploy-gc", "--json"], { ok: false }, 1],
+      [
+        ["status", "--json", "--dry-run"],
+        { ok: true, command: "status", dryRun: true },
+        0,
+        noNodeEnv,
+      ],
+    ];
+    for (const c of cases) expectJson(...c);
+
+    const manyWs = Array.from({ length: 12 }, (_, i) => ({
+      id: `ws-${i + 1}`,
+      title: `Workspace ${i + 1}`,
+      reason: "active_turn",
+    }));
+    seedFile(
+      join(releasesDir(), "state.json"),
+      JSON.stringify({
+        id: "job-wait",
+        phase: "waiting",
+        mode: "deferred",
+        blockers: { workspaces: 12 },
+        blockingWorkspaces: manyWs,
+        updatedAt: new Date().toISOString(),
+      }),
+    );
+    expectContains(expectHuman(["deploy-status"]), "job-wait", "ws-1", "Workspace 1", "+7 more");
+    expectJson(["deploy-status", "--json"], {
+      ok: true,
+      id: "job-wait",
+      phase: "waiting",
+      blockingWorkspaces: manyWs,
     });
-    expect(traces()).toBe(`nvm-npm\nrun\nbuild\n${nvm.node}\n${nvm.pi}\nfake restart\ncurl\n`);
-    const log = join(base, "logs/deploy.log");
-    expect(read(log)).toContain("health check ok");
-    expect(modeOf(log)).toBe(0o600);
-    expect(modeOf(join(root, ".yaat/deploy.lock"))).toBe(0o600);
+    expectJson(["deploy-cancel", "--json"], { ok: true, id: "job-wait", cancelled: true });
+    expect(read(join(releasesDir(), "cancel"))).toBe("job-wait\n");
+
+    executable(bin, "systemctl", 'printf "ActiveState=active\\nMainPID=4242\\n"');
+    expectHuman(["status"]);
+    expectJson(["status", "--json"], { ok: true, command: "status", running: true, pid: 4242 });
+    expectJson(["health", "--json"], { ok: true, command: "health", statusCode: 200 });
+    executable(bin, "systemctl", "exit 4");
+    expectJson(["start", "--json"], { ok: false }, 4);
   });
 });

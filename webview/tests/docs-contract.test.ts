@@ -97,7 +97,7 @@ describe("documentation entry points", () => {
     const scripts = Object.keys(manifest.scripts);
     const bootstrap = read("scripts/yaat-service.sh");
     expect(bootstrap).toMatch(/exec [^\n]*yaat-service\.ts/);
-    const dispatch = read("scripts/yaat-service.ts");
+    const dispatch = read("scripts/ops/yaat-service.ts");
     const commands = [...dispatch.matchAll(/^\s*case "([\w-]+)":/gm)].map((m) => m[1]);
     // Migration must be usable before the normal runtime dispatcher.
     if (/exec [^\n]*migrate-layout\.ts/.test(bootstrap)) commands.push("migrate-layout");

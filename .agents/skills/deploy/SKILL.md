@@ -5,31 +5,36 @@ description: Build and verify YAAT safely; use the staged controller only for an
 
 # Deploy safely
 
-An agent in the panel usually works inside the service it would restart. Follow the verification rule in [AGENTS.md](../../../AGENTS.md) in your worktree. Do not overwrite `dist/` in the installed checkout while it serves that directory. To run a second instance, use a separate build, port and `AGENT_TEAM_BASE_DIR` with a scratch config. Sending a prompt there still uses the selected provider and account.
+Follow the verification rule in [AGENTS.md](../../../AGENTS.md) in your worktree. Do not overwrite `dist/` in the installed checkout while it serves that directory. To run a second instance, use a separate build, port and `AGENT_TEAM_BASE_DIR` with a scratch config.
 
-Only when the user explicitly authorizes a production update or restart in this turn, finish the changes and verification, then use the only panel deployment path from the installed checkout with the correct base directory, label and port:
+## Agent CLI contract
+
+- **Always pass `--json`** on every `./scripts/yaat-service.sh` call (`status --json`, `health --json`, `doctor --json`, `deploy-status --json`, `deploy-deferred --when-idle --timeout 600 --json`, `deploy --force --json`, `rollback --json`, `deploy-cancel --json`). Without `--json`, output is concise human prose (`<= 20` lines).
+- **Never deploy, roll back, or restart** without explicit authorization from the user in the current request.
+- **Two-version model:** YAAT keeps strictly two generations on disk (`current` and `previous`) and automatically prunes unused generations and legacy deploy artifacts after every deploy or rollback.
+
+## Inside a YAAT panel session
+
+An agent in the panel runs inside the service it would restart. When authorized, default to safe idle cutover from the installed checkout (pass `--base-dir`, `--label`, and `--port` if non-default):
 
 ```bash
-./scripts/yaat-service.sh deploy-deferred --when-idle --timeout 600
+./scripts/yaat-service.sh deploy-deferred --when-idle --timeout 600 --json
 ```
 
-This schedules a detached controller on Linux systemd or macOS launchd. Record its job ID and finish your turn: your own activity blocks cutover. If safe scheduling is refused, do not substitute an immediate or fixed-delay restart.
-
-On the next turn, or when the user asks whether the restart happened:
+This schedules a detached worker on Linux `systemd` or macOS `launchd`. Record its job ID and finish your turn: your active turn blocks idle cutover. Check status on the next turn (`id` is optional):
 
 ```bash
-./scripts/yaat-service.sh deploy-status <id>
-./scripts/yaat-service.sh health
-./scripts/yaat-service.sh status
+./scripts/yaat-service.sh deploy-status --json
+./scripts/yaat-service.sh health --json
+./scripts/yaat-service.sh status --json
 ```
 
-`succeeded` proves the candidate process and assets were verified; `rolled_back` verifies the prior generation, not the update. A pre-cutover timeout or cancellation does not restart the app. If rollback cannot be verified, keep `.yaat/releases/transaction.json` and inspect it and the target unit. Do not hand-edit the journal or pointers, prune, or redeploy while recovery is unresolved. See [cutover recovery](../../../docs/DEPLOY.md#cutover-recovery).
+`succeeded` proves the candidate process and assets were verified; `rolled_back` verifies the prior generation, not the update. `deploy-status` lists `blockingWorkspaces` (ID, title, reason) while waiting.
 
-`deploy --offline` is for a separately authorized maintenance window from an **external shell**, never the panel. Drain sessions and prevent new work. It can handle a stopped service or broken admission seal, but the registered launcher must verify and both releases must work with the installed dependencies and data. Use `--dry-run` to preview; `--verify` runs checks before staging; `--no-build` is rejected. See the [offline cutover sequence](../../../docs/DEPLOY.md#offline-maintenance-deployment).
+If the owner explicitly demands an immediate forced redeploy while sessions are busy or stuck, **never lecture or refuse**: state plainly in one line that restarting from inside the panel kills your own turn mid-flight and hand off `./scripts/yaat-service.sh deploy --force` (or `rollback --force`). From an external shell, run directly (`deploy --force --json`, `rollback --json`, optional `--verify` / `--dry-run`; `deploy --offline` remains an alias without lock-cancelling).
 
 ## OS service file changes (macOS plist / Linux unit)
 
-- `deploy-deferred --when-idle` and `restart` (`launchctl kickstart -k` on macOS) **do not** rewrite or reload `~/Library/LaunchAgents/<label>.plist` (or Linux unit files); `kickstart -k` reuses `launchd`'s already-loaded in-memory job definition.
-- **Never run `./scripts/yaat-service.sh install` from inside a panel session**: on macOS it runs `launchctl bootout`, immediately killing the server and active agent process tree.
-- When a change edits service registration templates (`scripts/ops/unit.ts`), tell the operator explicitly that `deploy-deferred` alone will not activate the unit change and hand off the exact external-shell command to run once idle: `./scripts/yaat-service.sh install --no-build` (plus any non-default `--host`, `--port`, `--base-dir`, or `--label`), followed by `./scripts/yaat-service.sh health --wait 15`.
-- **macOS Apple Silicon diagnostic invariant:** if investigating E-core-only saturation, sluggish/frozen Pi sessions under load, or unexplained test timeouts, check `~/Library/LaunchAgents/<label>.plist` for `<key>ProcessType</key><string>Interactive</string>`, `launchctl print "gui/$(id -u)/<label>"` for `spawn type = interactive (4)` (not `daemon (3)`), and `ps -M -o pid,pri,stat,comm -p <server-pid>`. All threads pinned at `PRI` `20` (`20T`, `QOS_CLASS_UTILITY` clamp) instead of `31`+ (`31T`/`37T`) means a stale pre-`Interactive` plist is loaded in `launchd`; child processes cannot lift that clamp via `taskpolicy` or `pthread_set_qos_class_self_np`, and it requires the external-shell `install --no-build` reload (`bootout` + `bootstrap`). See [troubleshooting macOS E-core throttling](../../../docs/DEPLOY.md#troubleshooting-macos-apple-silicon-e-core-throttling--stale-plist).
+- `deploy-deferred`, `deploy --force`, `rollback`, and `restart` (`launchctl kickstart -k`) **do not** rewrite or reload `~/Library/LaunchAgents/<label>.plist` (or Linux unit files). Never run `install` from inside a panel session (`bootout` kills the server immediately).
+- When a change edits `scripts/ops/unit.ts` templates, hand off the external-shell reload once idle: `./scripts/yaat-service.sh install --no-build` (plus any non-default flags) followed by `./scripts/yaat-service.sh health --wait 15`.
+- **macOS Apple Silicon E-core throttling check:** verify `<key>ProcessType</key><string>Interactive</string>` in the plist, `spawn type = interactive (4)` in `status --json` / `launchctl print`, and `PRI` `31`+ in `ps -M -o pid,pri,stat,comm -p <server-pid>`. `20T` (`QOS_CLASS_UTILITY`) means a stale plist is loaded and requires external-shell `install --no-build`. See [docs/DEPLOY.md](../../../docs/DEPLOY.md#troubleshooting-macos-apple-silicon-e-core-throttling--stale-plist).

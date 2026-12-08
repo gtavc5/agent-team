@@ -297,7 +297,7 @@ it(
         const input = () => app.getByLabelText("Response") as HTMLTextAreaElement;
         const submit = () => fireEvent.click(app.getByText("Submit"));
         fireEvent.change(input(), { target: { value: "draft" } });
-        server["bootFence"] = "booting";
+        Object.assign(server, { deploy: { sealed: true } });
         const socket = hub.sockets.at(-1)!;
         const reject = holdHubReply(socket, (f) => f.type === "ui_dialog_rejected");
         submit();
@@ -321,7 +321,7 @@ it(
         const lost = holdHubReply(socket, (f) => f.type === "ui_dialog_rejected");
         submit();
         await lost;
-        server["bootFence"] = undefined;
+        Object.assign(server, { deploy: undefined });
         fireEvent.click(app.getByText("Archive", { selector: ".sidebar *", exact: true }));
         expect(app.queryByLabelText("Response")).toBeNull();
         fireEvent.click(app.getByTitle("w2"));

@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import ts from "typescript";
 import { steerReceipt, validateTurn } from "./pi-capture-contract";
 import { piFrames } from "./pi-wire";
-import { sanitizer } from "../../../scripts/capture-pi";
+import { sanitizer } from "../../../scripts/dev/capture-pi";
 import { describe, expect, it } from "vitest";
 
 const PI_DIR = fileURLToPath(new URL("./pi/", import.meta.url));

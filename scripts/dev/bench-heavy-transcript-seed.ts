@@ -1,12 +1,16 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { ProjectStore } from "../service/src/project/store";
-import type { StreamEvent } from "../service/src/session/types";
-import { saveIndex } from "../service/src/workspace/state";
-import { summarizeMessages } from "../service/src/workspace/summary";
-import type { AgentState, Message, WorkspaceState } from "../service/src/workspace/types";
-import { assertCurrentLayout, yaatLayout, ensurePrivateDir } from "../service/src/storage/layout";
+import { ProjectStore } from "../../service/src/project/store";
+import type { StreamEvent } from "../../service/src/session/types";
+import { saveIndex } from "../../service/src/workspace/state";
+import { summarizeMessages } from "../../service/src/workspace/summary";
+import type { AgentState, Message, WorkspaceState } from "../../service/src/workspace/types";
+import {
+  assertCurrentLayout,
+  yaatLayout,
+  ensurePrivateDir,
+} from "../../service/src/storage/layout";
 import { jsonLine } from "./capture-io";
 import { assertRedactedCorpus, redactCorpus, type AnonCorpus } from "./export-anon-corpus";
 import { EMPTY_USAGE, seedCommit, seedGit, seedWorkspaces } from "./seed-corpus";

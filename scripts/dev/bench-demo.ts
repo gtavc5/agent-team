@@ -7,8 +7,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { performance } from "node:perf_hooks";
 import type { Browser, Locator, Page } from "playwright";
-import type { Server } from "../service/src/server/server";
-import { loadWorkspaceMessages } from "../service/src/workspace/state";
+import type { Server } from "../../service/src/server/server";
+import { loadWorkspaceMessages } from "../../service/src/workspace/state";
 import {
   browserViewport,
   ensureWebviewBuilt,

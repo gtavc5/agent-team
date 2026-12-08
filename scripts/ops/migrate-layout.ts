@@ -9,9 +9,9 @@ import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:p
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual, parseArgs } from "node:util";
-import type { UsagePricingConfig } from "../service/src/config/pricing.ts";
-import type { YaatLayout } from "../service/src/storage/layout.ts";
-import { errorCode, errorMessage, isRecord } from "./ops/values.ts";
+import type { UsagePricingConfig } from "../../service/src/config/pricing.ts";
+import type { YaatLayout } from "../../service/src/storage/layout.ts";
+import { emit, errorCode, errorMessage, isRecord } from "./values.ts";
 
 type PathStat = fs.Stats | undefined;
 type ExecStdio = ("ignore" | "pipe" | number)[];
@@ -29,25 +29,25 @@ interface DispatchRow {
   hash: string;
 }
 
-const toolRepo = fileURLToPath(new URL("../", import.meta.url));
+const toolRepo = fileURLToPath(new URL("../../", import.meta.url));
 const windows = process.platform === "win32";
 // Load the checkout's existing validation dependencies only after argument
 // validation, so help and malformed invocations still work before npm ci.
 let TOML: typeof import("@iarna/toml");
-let yaatLayout: typeof import("../service/src/storage/layout.ts").yaatLayout;
-let resolveInstanceDir: typeof import("../service/src/storage/layout.ts").resolveInstanceDir;
-let modelFamily: typeof import("../service/src/usage/pricing.ts").modelFamily;
-let usagePricingSchema: typeof import("../service/src/config/pricing.ts").usagePricingSchema;
+let yaatLayout: typeof import("../../service/src/storage/layout.ts").yaatLayout;
+let resolveInstanceDir: typeof import("../../service/src/storage/layout.ts").resolveInstanceDir;
+let modelFamily: typeof import("../../service/src/usage/pricing.ts").modelFamily;
+let usagePricingSchema: typeof import("../../service/src/config/pricing.ts").usagePricingSchema;
 function loadCheckout() {
-  const require = createRequire(new URL("../service/package.json", import.meta.url));
+  const require = createRequire(new URL("../../service/package.json", import.meta.url));
   try {
     TOML = require("@iarna/toml") as typeof TOML;
     ({ yaatLayout, resolveInstanceDir } =
-      require("./src/storage/layout.ts") as typeof import("../service/src/storage/layout.ts"));
+      require("./src/storage/layout.ts") as typeof import("../../service/src/storage/layout.ts"));
     ({ modelFamily } =
-      require("./src/usage/pricing.ts") as typeof import("../service/src/usage/pricing.ts"));
+      require("./src/usage/pricing.ts") as typeof import("../../service/src/usage/pricing.ts"));
     const pricing =
-      require("./src/config/pricing.ts") as typeof import("../service/src/config/pricing.ts");
+      require("./src/config/pricing.ts") as typeof import("../../service/src/config/pricing.ts");
     usagePricingSchema = pricing.usagePricingSchema;
   } catch (error) {
     if (errorCode(error) !== "MODULE_NOT_FOUND") throw error;
@@ -321,7 +321,7 @@ const deployActions = new Set([
   "__launchd-worker",
   "deploy",
   "deploy-deferred",
-  "deploy-gc",
+  "rollback",
 ]);
 // The flattened process listings cannot distinguish all quoted options. Treat
 // any deploy action after this entry as potentially live on Darwin/Windows.
@@ -883,7 +883,7 @@ class Migration {
     for (const [path, mode] of this.modes)
       yield `chmod ${mode.toString(8).padStart(4, "0")} ${path}`;
   }
-  async apply() {
+  async apply(quiet = false) {
     const movingReleases = this.moves.has(this.control.releasesDir);
     refuseRunning(this.roots, this.repo, movingReleases);
     await staleSocket(this.layout.deploySocketFile);
@@ -930,7 +930,7 @@ class Migration {
         fs.rmdirSync(path);
       } catch (error) {
         if (errorCode(error) !== "ENOTEMPTY") throw error;
-        console.log(`leave nonempty legacy directory untouched: ${path}`);
+        if (!quiet) console.log(`leave nonempty legacy directory untouched: ${path}`);
       }
     }
     for (const [path, mode] of this.modes) fs.chmodSync(path, mode);
@@ -942,19 +942,20 @@ async function main(args: string[]) {
   if (!["linux", "darwin", "win32"].includes(process.platform))
     fail(`Unsupported platform: ${process.platform}`);
   const {
-    values: { help, check, apply, "base-dir": baseDir, "repo-dir": repoDir },
+    values: { help, check, apply, json, "base-dir": baseDir, "repo-dir": repoDir },
   } = parseArgs({
     args,
     options: {
       help: { type: "boolean", short: "h" },
       check: { type: "boolean" },
       apply: { type: "boolean" },
+      json: { type: "boolean" },
       "base-dir": { type: "string" },
       "repo-dir": { type: "string" },
     },
   });
   const usage =
-    "Usage: node scripts/migrate-layout.mjs --check|--apply [--base-dir DIR] [--repo-dir DIR]";
+    "Usage: node scripts/ops/migrate-layout.mjs --check|--apply [--base-dir DIR] [--repo-dir DIR] [--json]";
   if (help) {
     console.log(
       `${usage}\nStop the service manager, foreground processes and deploy jobs before applying.\nDefaults: AGENT_TEAM_BASE_DIR or ~/.yaat; this script's checkout for --repo-dir.`,
@@ -985,29 +986,47 @@ async function main(args: string[]) {
   const release = apply ? await locks(repo, plan.lockPaths) : undefined;
   try {
     plan.plan();
-    console.log([...plan.inventory()].join("\n") || "No layout changes needed.");
+    const changes = [...plan.inventory()];
+    if (!json) console.log(changes.join("\n") || "No layout changes needed.");
     if (plan.leftovers.length)
       fail(`Move unknown legacy entry ${plan.leftovers[0]} aside before applying the migration`);
+    let notice: string | undefined;
     if (
       !plan.foreground &&
       ["config.toml", ".agent-team/cache", ".agent-team/projects", "pi-sessions"].some((name) =>
         stat(join(repo, name)),
       )
-    )
-      console.log(
-        `Legacy foreground data under ${repo} is not included; use --base-dir ${plan.control.root} to migrate it.`,
+    ) {
+      notice = `Legacy foreground data under ${repo} is not included; use --base-dir ${plan.control.root} to migrate it.`;
+      if (!json) console.log(notice);
+    }
+    if (apply) await plan.apply(Boolean(json));
+    if (json) {
+      emit(
+        true,
+        {
+          ok: true,
+          command: "migrate-layout",
+          applied: Boolean(apply),
+          changes,
+          ...(notice ? { notice } : {}),
+        },
+        "",
       );
-    if (apply) await plan.apply();
+    }
   } finally {
     release?.();
   }
 }
 
 export async function runMigration(args = process.argv.slice(2)): Promise<void> {
+  const json = args.includes("--json");
   try {
     await main(args);
   } catch (error) {
-    console.error(`migrate-layout: ${errorMessage(error)}`);
+    const msg = errorMessage(error);
+    if (json) emit(true, { ok: false, command: "migrate-layout", error: msg }, "", "stdout");
+    else console.error(`migrate-layout: ${msg}`);
     process.exitCode = 1;
   }
 }

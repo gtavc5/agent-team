@@ -23,13 +23,13 @@ import {
   DEFAULT_MODEL,
   RECORD_CWD,
   tapeTrim,
-} from "../service/tests/snap/fixture.ts";
+} from "../../service/tests/snap/fixture.ts";
 import {
   AppServerClient,
   spawnAppServer,
   type Transport,
-} from "../service/src/session/codex-rpc.ts";
-import { codexBinary } from "../service/src/config/codex-binary.ts";
+} from "../../service/src/session/codex-rpc.ts";
+import { codexBinary } from "../../service/src/config/codex-binary.ts";
 
 const SNAP = path.join(ROOT, "service", "tests", "snap");
 const PAUSE_MS = 30_000;

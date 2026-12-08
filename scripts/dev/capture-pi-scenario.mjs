@@ -5,7 +5,7 @@ import os from "node:os";
 import { execFileSync } from "node:child_process";
 import { isDeepStrictEqual } from "node:util";
 import { parseJsonLine, readJsonl, writeJsonl } from "./capture-io.ts";
-import { steerReceipt } from "../service/tests/snap/pi-capture-contract.ts";
+import { steerReceipt } from "../../service/tests/snap/pi-capture-contract.ts";
 import { sanitizer } from "./capture-pi.ts";
 import { REPO_ROOT } from "./script-paths.mjs";
 
@@ -688,7 +688,7 @@ export async function captureScenario(snap, widgets = false) {
       .readdirSync(dir)
       .filter((name) => name.endsWith(".jsonl"))
       .map((name) => readJsonl(path.join(dir, name)));
-    const { discoverLocalPiPackages } = await import("../service/src/session/pi-agent-home.ts");
+    const { discoverLocalPiPackages } = await import("../../service/src/session/pi-agent-home.ts");
     const { piSubagentsRoot } = discoverLocalPiPackages();
     const cli = execFileSync(process.env.PI_BINARY ?? "pi", ["--version"], {
       encoding: "utf8",

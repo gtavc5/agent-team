@@ -1,7 +1,7 @@
 # Shared Bash executable discovery and per-instance pins. Never source config.toml.
 
 runtime_init_path() {
-  runtime_checkout_dir=$(CDPATH= cd -P -- "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
+  runtime_checkout_dir=$(CDPATH= cd -P -- "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
   if [[ ${YAAT_NO_DEFAULT_PATH:-0} != 1 ]]; then
     export PATH="${PATH:+$PATH:}/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:$HOME/.local/bin:$HOME/.pi/agent/bin:$HOME/.pixi/envs/nodejs/bin:$HOME/.pixi/envs/default/bin:$HOME/.pixi/bin:$HOME/.cargo/bin:/usr/bin:/bin"
   fi
@@ -158,7 +158,7 @@ runtime_load_pins() {
   unset YAAT_RUNTIME_PINS
   if [[ ! -e $file && ! -L $file ]]; then return 0; fi
   if [[ -f $file && -r $file ]] &&
-    values=$(LC_ALL=C awk -f "$runtime_checkout_dir/scripts/runtime-pins.awk" "$file"); then
+    values=$(LC_ALL=C awk -f "$runtime_checkout_dir/scripts/ops/runtime-pins.awk" "$file"); then
     if [[ -z $values ]]; then return 0; fi
     if {
       IFS= read -r node_bin && IFS= read -r npm_bin && IFS= read -r pi_bin
@@ -179,7 +179,7 @@ runtime_write_pins() (
   umask 077
   tmp=$(mktemp "$file.XXXXXX") || return 1
   trap 'rm -f -- "$tmp"' EXIT
-  if ! LC_ALL=C awk -v write=1 -f "$runtime_checkout_dir/scripts/runtime-pins.awk" "$file" > "$tmp"; then
+  if ! LC_ALL=C awk -v write=1 -f "$runtime_checkout_dir/scripts/ops/runtime-pins.awk" "$file" > "$tmp"; then
     printf 'error: could not update [runtime] in %s; use an explicit [runtime] table with node, npm and pi keys.\n' "$file" >&2
     return 1
   fi

@@ -1,6 +1,6 @@
 import type { Locator, Page } from "playwright";
 import { expect, it } from "vitest";
-import type { SeedDemoResult } from "../../../scripts/seed-demo";
+import type { SeedDemoResult } from "../../../scripts/dev/seed-demo";
 import { loadAll, saveWorkspace } from "../../src/workspace/state";
 import type { Message } from "../../src/workspace/types";
 import { runDemoJourney } from "./demo-journey-harness";

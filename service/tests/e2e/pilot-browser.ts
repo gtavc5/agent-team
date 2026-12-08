@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { chromium, type Browser, type Page } from "playwright";
 import { afterAll } from "vitest";
-import { ensureWebviewBuilt } from "../../../scripts/browser-harness";
+import { ensureWebviewBuilt } from "../../../scripts/dev/browser-harness";
 import type { Server } from "../../src/server/server";
 import type { WorkspaceState } from "../../src/workspace/types";
 import { observeBrowserErrors } from "./pilot-assertions";

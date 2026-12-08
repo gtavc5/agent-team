@@ -2,16 +2,16 @@
 import * as os from "node:os";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { hostPaths } from "../../service/src/storage/host-paths";
-import { restrictPrivateFile, ensurePrivateDir } from "../../service/src/storage/layout";
-import { readJson, writeAtomicJson } from "../../service/src/storage/atomic-write";
+import { hostPaths } from "../../../service/src/storage/host-paths";
+import { restrictPrivateFile, ensurePrivateDir } from "../../../service/src/storage/layout";
+import { readJson, writeAtomicJson } from "../../../service/src/storage/atomic-write";
 import {
   prepareControlledPiAgentHome as preparePiHome,
   writeHomeSettings,
   modelSettings,
   type HomeConfig,
   type PiPackageEntry,
-} from "../../service/src/session/pi-agent-home";
+} from "../../../service/src/session/pi-agent-home";
 export type PrepareControlledPiAgentHomeOptions = {
   mode: "runtime" | "test-synthetic" | "test-copied-creds";
   dataDir?: string;

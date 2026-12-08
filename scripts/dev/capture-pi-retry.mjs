@@ -7,7 +7,7 @@ import readline from "node:readline";
 import { createRequire } from "node:module";
 import { spawn } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { localPiBinary, localPiSdkAnchor } from "../service/tests/local-pi.ts";
+import { localPiBinary, localPiSdkAnchor } from "../../service/tests/local-pi.ts";
 import { trackCaptureChild } from "./capture-child.ts";
 import { jsonLine, parseJsonLine, readJsonl, writeJsonl } from "./capture-io.ts";
 import { PI_ISOLATED_FLAGS, sanitizer } from "./capture-pi.ts";

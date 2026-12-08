@@ -115,7 +115,7 @@ export function panelTools(tools: CodexTool[], instructions?: string): PanelTool
 }
 
 // What a tape keeps of a frame or a request: strings cut at 400
-// characters, base64 payloads replaced (scripts/capture-sdk.ts). A replay
+// characters, base64 payloads replaced (scripts/dev/capture-sdk.ts). A replay
 // compares what the session writes the same way.
 export function tapeTrim(v: unknown): unknown {
   if (typeof v === "string") return v.length > 400 ? v.slice(0, 400) + `…(+${v.length - 400})` : v;

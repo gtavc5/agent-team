@@ -18,7 +18,7 @@ if (!ext || sources.length === 0) {
 const extensionDirs = sources.map((d) =>
   fs.existsSync(path.join(d, "extensions")) ? path.join(d, "extensions") : d,
 );
-const root = path.resolve(import.meta.dirname, "..", "webview");
+const root = path.resolve(import.meta.dirname, "../..", "webview");
 const svgOut = path.join(root, "public", "file-icons");
 const tableOut = path.join(root, "src", "panels", "vscode-icons.json");
 

@@ -49,7 +49,7 @@ void test("summarize CLI resolves its own checkout from a different working dire
   const output = execFileSync(
     process.execPath,
     [
-      join(REPO_ROOT, "scripts/summarize-capture.ts"),
+      join(REPO_ROOT, "scripts/dev/summarize-capture.ts"),
       join(REPO_ROOT, "service/tests/snap/pi/basic-turn.jsonl"),
     ],
     { cwd: tmpdir(), encoding: "utf8" },

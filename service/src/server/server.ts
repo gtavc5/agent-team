@@ -59,7 +59,6 @@ export class Server {
   private readonly deploy?: DeployControl;
   readonly controlReady: Promise<void>;
   private pendingWork = 0;
-  private bootFence?: string;
   private restored = false;
   private recoveryReady = false;
   private uploadsDir: string;
@@ -82,20 +81,13 @@ export class Server {
   private readonly schedules: ScheduleStore;
   private readonly startupPiAcp: NonNullable<AppConfig["pi"]>["acp"];
 
-  constructor(
-    port: number,
-    baseDir: string,
-    webDir: string,
-    deployTarget?: DeployTarget,
-    bootFence?: string,
-  ) {
+  constructor(port: number, baseDir: string, webDir: string, deployTarget?: DeployTarget) {
     const layout = yaatLayout(baseDir);
     assertCurrentLayout(baseDir, { installedRepoDir: deployTarget?.installedRepoDir });
     if (deployTarget) assertDeploySocketPath(yaatLayout(deployTarget.baseDir).deploySocketFile);
     this.config = loadConfig(baseDir);
     initializePrivateStorage(layout);
     this.baseDir = baseDir;
-    this.bootFence = bootFence;
     this.uploadsDir = layout.uploadsDir;
     ensurePrivateDir(this.uploadsDir, layout.root);
     this.startupPiAcp = this.config.pi?.acp ? { ...this.config.pi.acp } : undefined;
@@ -223,7 +215,6 @@ export class Server {
             .getAll()
             .reduce((n, host) => n + (host.pendingCleanup ?? 0), 0),
           probes: (this.catalog.checkingAuth ? 1 : 0) + (this.quotaService.inFlight ? 1 : 0),
-          bootFence: this.bootFence ? 1 : 0,
           retries: this.retries.pendingCount,
           shutdown: this.closing ? 1 : 0,
         }),
@@ -240,6 +231,20 @@ export class Server {
           for (const w of this.workspaces.values())
             if (!w.isArchived) for (const id of w.agents.keys()) w.dequeueNext(id);
         },
+        undefined,
+        () =>
+          [...this.workspaces.values()]
+            .flatMap((w) => {
+              const reason = w.deployBusyReason;
+              if (!reason) return [];
+              const title = w.name
+                ? w.name.length > 80
+                  ? `${w.name.slice(0, 77)}...`
+                  : w.name
+                : undefined;
+              return [{ id: w.id, ...(title ? { title } : {}), reason }];
+            })
+            .slice(0, 20),
       );
 
     this.http = new HttpHandler(
@@ -314,18 +319,6 @@ export class Server {
         }),
     );
     this.controlReady = this.listening.then(() => this.deploy?.listen());
-    if (bootFence) {
-      const releaseFence = () => {
-        if (this.closing || this.bootFence !== bootFence || fs.existsSync(bootFence)) return;
-        fs.unwatchFile(bootFence, releaseFence);
-        this.bootFence = undefined;
-        void this.track(this.resumeRestoredWork()).catch((error: unknown) =>
-          console.error("[restore]", error),
-        );
-      };
-      fs.watchFile(bootFence, { interval: 250 }, releaseFence);
-      void this.listening.then(releaseFence, () => undefined);
-    }
   }
 
   private async startRuntime(): Promise<void> {
@@ -350,7 +343,7 @@ export class Server {
   }
 
   private get dispatchAllowed(): boolean {
-    return !this.closing && !this.bootFence && !this.deploy?.sealed;
+    return !this.closing && !this.deploy?.sealed;
   }
 
   private track<T>(work: Promise<T>): Promise<T> {
@@ -534,7 +527,7 @@ export class Server {
       }
     });
     await Promise.all([this.refreshPiCatalog(), this.catalog.recheckAuth(false)]);
-    if (!this.bootFence) await this.resumeRestoredWork();
+    await this.resumeRestoredWork();
   }
 
   private async resumeRestoredWork(): Promise<void> {
@@ -577,7 +570,6 @@ export class Server {
     this.recoveryReady = true;
     for (const w of this.workspaces.values()) {
       this.projects.recovery.restore(w);
-      if (this.restored) this.workspaceHub.wakeDueSchedules(w); // A verified candidate just released its boot fence.
     }
     const archived = [...this.workspaces.values()].filter((w) => w.isArchived).length;
     console.log(`Restored ${this.workspaces.size} workspace(s), ${archived} archived`);
@@ -593,7 +585,6 @@ export class Server {
     this.catalog.close();
     this.projects.recovery.close();
     this.telemetry.close();
-    if (this.bootFence) fs.unwatchFile(this.bootFence);
     this.quota.stop();
     const retiring = this.deploy?.close();
     if (retiring) await retiring;

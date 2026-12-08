@@ -5,9 +5,9 @@
   "scripts": {
     "build": "node esbuild.mjs",
     "watch": "node esbuild.mjs --watch",
-    "test": "node ../scripts/run-tests.mjs service unit",
-    "test:fast": "node ../scripts/run-tests.mjs service fast",
-    "test:e2e": "node ../scripts/run-tests.mjs service e2e",
+    "test": "node ../scripts/dev/run-tests.mjs service unit",
+    "test:fast": "node ../scripts/dev/run-tests.mjs service fast",
+    "test:e2e": "node ../scripts/dev/run-tests.mjs service e2e",
     "test:watch": "vitest",
     "typecheck": "tsc -p tsconfig.json"
   },

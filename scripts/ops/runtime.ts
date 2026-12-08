@@ -21,7 +21,7 @@ export function runtime(
       "-c",
       `
     set -euo pipefail
-    source "$1/scripts/runtime-paths.sh"
+    source "$1/scripts/ops/runtime-paths.sh"
     runtime_checkout_dir=$1
     if [[ $3 = pins ]]; then runtime_load_pins "$2"; else runtime_install_cwd=$1; fi
     runtime_require_node
@@ -57,17 +57,17 @@ export function runtime(
   return { node, npm: npmBin, pi: piBin, env };
 }
 
-export function writePins(repo: string, base: string, selected: Runtime): void {
+export function writePins(repo: string, base: string, selected: Runtime, quiet = false): void {
   const result = spawnSync(
     "/bin/bash",
     [
       "-c",
-      'source "$1/scripts/runtime-paths.sh"; runtime_checkout_dir=$1; runtime_write_pins "$2"',
+      'source "$1/scripts/ops/runtime-paths.sh"; runtime_checkout_dir=$1; runtime_write_pins "$2"',
       "runtime",
       repo,
       base,
     ],
-    { env: selected.env, stdio: "inherit" },
+    { env: selected.env, stdio: quiet ? ["ignore", process.stderr, process.stderr] : "inherit" },
   );
   if (result.status !== 0)
     throw result.error ?? new Error(`Could not pin runtime in ${join(base, "config.toml")}`);

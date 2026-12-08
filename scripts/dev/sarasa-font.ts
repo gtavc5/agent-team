@@ -13,7 +13,7 @@ import { pathToFileURL } from "url";
 
 const [src] = process.argv.slice(2);
 if (!src) throw new Error("usage: npm run sarasa-font -- <dir with the SarasaMonoSC TTFs>");
-const out = path.resolve(import.meta.dirname, "..", "webview", "src", "fonts", "sarasa-mono-sc");
+const out = path.resolve(import.meta.dirname, "../..", "webview", "src", "fonts", "sarasa-mono-sc");
 
 // A copy installed on the machine is used instead, by its full or PostScript
 // name: the family name alone would match the regular for every weight.

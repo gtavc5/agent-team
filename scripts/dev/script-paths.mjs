@@ -1,7 +1,7 @@
 import { realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
-export const REPO_ROOT = dirname(import.meta.dirname);
+export const REPO_ROOT = dirname(dirname(import.meta.dirname));
 
 export function isScriptMain(name) {
   const entry = process.argv[1];

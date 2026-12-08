@@ -15,7 +15,7 @@ import {
 
 const [workspace, tier, ...args] = process.argv.slice(2);
 const script = fileURLToPath(import.meta.url);
-const repo = dirname(dirname(script));
+const repo = dirname(dirname(dirname(script)));
 
 function runAsync(args, cwd, env = process.env) {
   return new Promise((resolve, reject) => {
@@ -124,9 +124,9 @@ async function runRoot() {
     runAsync(
       [
         "--test",
-        "scripts/capture-tooling.test.ts",
-        "scripts/test-loc-ratio.test.mjs",
-        "scripts/test-resources.test.mjs",
+        "scripts/dev/capture-tooling.test.ts",
+        "scripts/dev/test-loc-ratio.test.mjs",
+        "scripts/dev/test-resources.test.mjs",
       ],
       repo,
     );
@@ -361,7 +361,7 @@ async function runWorkspace(workspace, tier, input, cwd = process.cwd(), built =
     "--no-color",
     "--includeTaskLocation",
     "--silent=passed-only",
-    `--reporter=${join(repo, "scripts/test-reporter.mjs").replaceAll("\\", "/")}`,
+    `--reporter=${join(repo, "scripts/dev/test-reporter.mjs").replaceAll("\\", "/")}`,
   ]);
   const child = fork(cli, ["run", ...flags], {
     execArgv: jobPreload(),

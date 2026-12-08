@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { closeHistory, saveWorkspace } from "../service/src/workspace/state";
-import type { AgentState, WorkspaceState } from "../service/src/workspace/types";
+import { closeHistory, saveWorkspace } from "../../service/src/workspace/state";
+import type { AgentState, WorkspaceState } from "../../service/src/workspace/types";
 
 export const EMPTY_USAGE: AgentState["session"]["usage"] = {
   input_tokens: 0,

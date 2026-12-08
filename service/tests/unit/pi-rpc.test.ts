@@ -2,7 +2,7 @@ import { inspectPiAcpProfile } from "../../src/session/acp/auth";
 import {
   prepareControlledPiAgentHome,
   type PrepareControlledPiAgentHomeOptions,
-} from "../../../scripts/fixtures/pi-test-home";
+} from "../../../scripts/dev/fixtures/pi-test-home";
 import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:net";
 import { once } from "node:events";

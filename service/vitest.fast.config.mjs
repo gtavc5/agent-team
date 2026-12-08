@@ -1,4 +1,4 @@
-import { workerSlots } from "../scripts/test-resources.mjs";
+import { workerSlots } from "../scripts/dev/test-resources.mjs";
 import unit from "./vitest.config.mjs";
 
 // Cover core journeys and keep their operator/contributor entry points usable.

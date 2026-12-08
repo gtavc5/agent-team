@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
-import { assertJourneyCorpus } from "../../scripts/export-anon-corpus";
+import { assertJourneyCorpus } from "../../scripts/dev/export-anon-corpus";
 import { pilotModel, pilotServer, sandboxAgent } from "../../service/tests/e2e/pilot-server";
 import { ProjectStore } from "../../service/src/project/store";
 import { PiRpcClient } from "../../service/src/session/pi-rpc";

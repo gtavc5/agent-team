@@ -13,7 +13,7 @@ const TABLE = table as IconTable;
 
 // The icon vscode-icons gives a file or folder in VS Code: a file by its
 // name, its longest extension, its language (folded into both by
-// scripts/vscode-icons.ts), else the default one; a folder by its name.
+// scripts/dev/vscode-icons.ts), else the default one; a folder by its name.
 export function fileIconName(name: string, dir = false): string {
   const base = (name.replace(/\/+$/, "").split("/").pop() ?? name).toLowerCase();
   if (dir) return TABLE.icons[TABLE.folders[base] ?? TABLE.folder];

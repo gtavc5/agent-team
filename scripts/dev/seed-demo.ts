@@ -4,21 +4,25 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import { ProjectStore } from "../service/src/project/store";
-import { ObjectiveStore, type Objective } from "../service/src/project/objectives";
-import { IssueStore, type Issue, type IssueModule } from "../service/src/project/issues";
-import { writeNote } from "../service/src/project/notes";
-import { assertCurrentLayout, yaatLayout, ensurePrivateDir } from "../service/src/storage/layout";
-import { saveIndex } from "../service/src/workspace/state";
-import { LEAD_MODEL } from "../service/src/project/manager";
-import { backendForModel, defaultEffortForModel } from "../service/src/config/presets";
+import { ProjectStore } from "../../service/src/project/store";
+import { ObjectiveStore, type Objective } from "../../service/src/project/objectives";
+import { IssueStore, type Issue, type IssueModule } from "../../service/src/project/issues";
+import { writeNote } from "../../service/src/project/notes";
+import {
+  assertCurrentLayout,
+  yaatLayout,
+  ensurePrivateDir,
+} from "../../service/src/storage/layout";
+import { saveIndex } from "../../service/src/workspace/state";
+import { LEAD_MODEL } from "../../service/src/project/manager";
+import { backendForModel, defaultEffortForModel } from "../../service/src/config/presets";
 import type {
   AgentState,
   Message,
   MessageOrigin,
   WorkspaceState,
-} from "../service/src/workspace/types";
-import type { StreamEvent } from "../service/src/session/types";
+} from "../../service/src/workspace/types";
+import type { StreamEvent } from "../../service/src/session/types";
 
 import { isScriptMain, REPO_ROOT as ROOT } from "./script-paths.mjs";
 import { EMPTY_USAGE, seedCommit, seedGit as git, seedWorkspaces } from "./seed-corpus";

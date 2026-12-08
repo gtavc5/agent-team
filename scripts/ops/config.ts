@@ -22,24 +22,31 @@ export interface ConfigOptions {
 const languageNote =
   "repository artifacts, project-board entries, and agent-to-agent instructions/reports default to English unless you explicitly request another language for that content";
 
-export function initConfig(u: Unit, opts: ConfigOptions): void {
+export function initConfig(
+  u: Unit,
+  opts: ConfigOptions,
+  quiet = false,
+): { configFile: string; created: boolean } {
   const { configFile: cfg, root } = u.instance;
   const existing = pathEntry(cfg);
   if (existing && !existing.isFile()) throw new Error(`expected a regular file at ${cfg}`);
   if (existing && !opts.force) {
-    console.log(`Keeping existing ${cfg} (pass --force to overwrite).`);
+    if (!quiet) console.log(`Keeping existing ${cfg} (pass --force to overwrite).`);
     if (!u.dryRun) {
       ensurePrivateDir(root);
       restrictPrivateFile(cfg, root);
     }
-    return;
+    return { configFile: cfg, created: false };
   }
-  const password = opts.noAuth
-    ? ""
-    : u.dryRun
-      ? "<redacted>"
-      : opts.password || randomBytes(12).toString("hex");
-  const secret = opts.noAuth ? "" : u.dryRun ? "<redacted>" : randomBytes(32).toString("hex");
+  if (u.dryRun) {
+    if (!quiet)
+      console.log(
+        `[dry-run] mkdir -p ${shellQuote(root)} && chmod 700 ${shellQuote(root)}\n[dry-run] write ${cfg} (chmod 600, auth=${opts.noAuth ? "disabled" : "enabled"})`,
+      );
+    return { configFile: cfg, created: true };
+  }
+  const password = opts.noAuth ? "" : opts.password || randomBytes(12).toString("hex");
+  const secret = opts.noAuth ? "" : randomBytes(32).toString("hex");
   const restart =
     u.os === "Darwin"
       ? ["launchctl", "kickstart", "-k", target(u)]
@@ -82,12 +89,6 @@ language = "简体中文"
 ${opts.model || opts.effort ? `\n[projects]\n${opts.model ? `model = ${jsonQuote(opts.model)}\n` : ""}${opts.effort ? `effort = ${jsonQuote(opts.effort)}\n` : ""}` : ""}
 ${pricing.input.slice(pricing.index).trimEnd()}
 `;
-  if (u.dryRun) {
-    console.log(
-      `[dry-run] mkdir -p ${shellQuote(root)} && chmod 700 ${shellQuote(root)}\n[dry-run] write ${cfg} (chmod 600)\n${content.trimEnd()}`,
-    );
-    return;
-  }
   ensurePrivateDir(root);
   const scratch = mkdtempSync(join(root, ".config-"));
   try {
@@ -98,32 +99,41 @@ ${pricing.input.slice(pricing.index).trimEnd()}
   } finally {
     rmSync(scratch, { recursive: true });
   }
-  console.log(`Wrote ${cfg}`);
-  if (!opts.noAuth && !opts.password)
+  if (!quiet) {
+    console.log(`Wrote ${cfg}`);
+    if (!opts.noAuth && !opts.password)
+      console.log(
+        `Generated login credentials (saved in ${cfg}, shown once):\n  username: ${opts.username}\n  password: ${password}`,
+      );
     console.log(
-      `Generated login credentials (saved in ${cfg}, shown once):\n  username: ${opts.username}\n  password: ${password}`,
+      `[note] [user].language is set to "简体中文" in ${cfg} (controls user-facing chat language only; ${languageNote}). Edit or remove [user].language in ${cfg} to change or unset it.`,
     );
-  console.log(
-    `[note] [user].language is set to "简体中文" in ${cfg} (controls user-facing chat language only; ${languageNote}). Edit or remove [user].language in ${cfg} to change or unset it.`,
-  );
+  }
+  return { configFile: cfg, created: true };
 }
 
-export function inspectInstallConfig(u: Unit, opts: ConfigOptions): void {
+export function inspectInstallConfig(u: Unit, opts: ConfigOptions, quiet = false): void {
+  const note = (msg: string) => {
+    if (!quiet) console.log(msg);
+  };
   const cfg = u.instance.configFile;
   if (!pathEntry(cfg)?.isFile()) throw new Error(`expected a regular file at ${cfg}`);
   const content = readFileSync(cfg, "utf8");
   const targets = u.os === "Darwin" ? [target(u)] : [u.label, `${u.label}.service`];
   const tomlPath = join(u.repo, "node_modules/@iarna/toml");
-  let hasAuth, restartState, hasLanguage;
+  let hasAuth: string | undefined,
+    restartState: string | undefined,
+    hasLanguage: string | undefined;
   if (pathEntry(tomlPath)) {
     try {
-      const parser = createRequire(import.meta.url)(tomlPath) as { parse(text: string): unknown };
-      const parsed = parser.parse(content);
+      const parsed = (
+        createRequire(import.meta.url)(tomlPath) as { parse(t: string): unknown }
+      ).parse(content);
       if (!isRecord(parsed)) throw new Error("Expected a TOML table");
-      const plainTable = (value: unknown): value is Record<string, unknown> =>
-        isRecord(value) && Object.getPrototypeOf(value) === Object.prototype;
+      const plain = (v: unknown): v is Record<string, unknown> =>
+        isRecord(v) && Object.getPrototypeOf(v) === Object.prototype;
       const restart = isRecord(parsed.server) ? parsed.server.restart_command : undefined;
-      hasAuth = plainTable(parsed.auth) ? "yes" : "no";
+      hasAuth = plain(parsed.auth) ? "yes" : "no";
       restartState =
         restart === undefined
           ? "missing"
@@ -131,7 +141,7 @@ export function inspectInstallConfig(u: Unit, opts: ConfigOptions): void {
             ? "current"
             : "stale";
       hasLanguage =
-        plainTable(parsed.user) &&
+        plain(parsed.user) &&
         typeof parsed.user.language === "string" &&
         parsed.user.language.trim()
           ? "yes"
@@ -147,7 +157,10 @@ export function inspectInstallConfig(u: Unit, opts: ConfigOptions): void {
       [hasAuth, restartState, hasLanguage] = execFileSync(
         "python3",
         ["-c", inspectTomllib, cfg, ...targets],
-        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+        {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "ignore"],
+        },
       )
         .trim()
         .split(" ");
@@ -157,37 +170,27 @@ export function inspectInstallConfig(u: Unit, opts: ConfigOptions): void {
   } else {
     if (!opts.hostExplicit && !opts.noAuth) {
       u.host = "127.0.0.1";
-      console.log(
-        `[warn] Cannot parse ${cfg} (neither @iarna/toml nor Python 3.11+ tomllib available); binding to 127.0.0.1 for safety (pass --host explicitly to override).`,
+      note(
+        `[warn] Cannot parse ${cfg}; binding to 127.0.0.1 for safety (pass --host to override).`,
       );
     }
-    console.log(
-      `[warn] Cannot verify [server].restart_command in ${cfg} without a TOML parser; confirm it targets '${targets[0]}'.`,
+    note(
+      `[warn] Cannot verify [server].restart_command in ${cfg}; confirm it targets '${targets[0]}'.`,
     );
-    console.log(`[note] Cannot verify [user].language in ${cfg} without a TOML parser.`);
+    note(`[note] Cannot verify [user].language in ${cfg} without a TOML parser.`);
   }
   if (restartState === "stale")
-    console.log(
-      `[warn] Existing ${cfg} restart_command does not reference target '${targets[0]}'; update [server].restart_command or re-run init-config --force.`,
+    note(
+      `[warn] Existing ${cfg} restart_command does not target '${targets[0]}'; update it or re-run init-config --force.`,
     );
-  if (restartState === "missing") {
-    if (u.os === "Darwin")
-      console.log(
-        `[warn] Existing ${cfg} is missing [server].restart_command; set it to target '${targets[0]}' to enable UI-triggered restart.`,
-      );
-    else if (u.label !== "agent-team-server")
-      console.log(
-        `[warn] Existing ${cfg} is missing [server].restart_command; UI-triggered restart will target 'agent-team-server' instead of '${u.label}'.`,
-      );
-  }
+  if (restartState === "missing" && (u.os === "Darwin" || u.label !== "agent-team-server"))
+    note(`[warn] Existing ${cfg} is missing [server].restart_command for '${targets[0]}'.`);
   if (hasAuth === "no" && !opts.hostExplicit && !opts.noAuth) {
     u.host = "127.0.0.1";
-    console.log(
-      `[note] No [auth] section in ${cfg}; binding to 127.0.0.1 (pass --host explicitly to override).`,
-    );
+    note(`[note] No [auth] section in ${cfg}; binding to 127.0.0.1 (pass --host to override).`);
   }
   if (hasLanguage === "no")
-    console.log(
-      `[note] [user].language is not set in ${cfg}; user-facing chat language defaults to model choice (${languageNote}). Set language = "简体中文" (or your preferred language) under [user] in ${cfg}.`,
+    note(
+      `[note] [user].language is not set in ${cfg}; defaults to model choice (${languageNote}).`,
     );
 }

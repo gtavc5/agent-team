@@ -44,7 +44,7 @@ if [[ "$mode" != install ]] && (( dry_run || yes )); then
   exit 2
 fi
 
-source "$(dirname "$0")/runtime-paths.sh"
+source "$(dirname "$0")/ops/runtime-paths.sh"
 runtime_init_path
 setup_os=${YAAT_SETUP_OS:-$(uname -s)}
 setup_arch=${YAAT_SETUP_ARCH:-$(uname -m)}

@@ -288,12 +288,31 @@ export class Workspace {
     return true;
   }
 
+  get deployBusyReason(): string | undefined {
+    if (this.disposed) return undefined;
+    if (this.hasPendingDialogs) return "pending_dialog";
+    if (!this.isIdle) {
+      if (
+        this.messages.some(
+          (m) => m.status === "streaming" || m.status === "starting" || m.status === "dispatching",
+        )
+      )
+        return "active_turn";
+      return this.messages.some((m) => m.status === "queued") ? "queued_messages" : "agent_busy";
+    }
+    if (!this.isQuiet) {
+      const now = Date.now();
+      return [...this.agents.values()].some((a) => isAgentHeld(a.dispatch.hold, now))
+        ? "rate_limit_hold"
+        : "background_task";
+    }
+    return [...this.agents.values()].some((entry) => entry.session.deployBusy || entry.session.wake)
+      ? "session_busy"
+      : undefined;
+  }
+
   get deployBusy(): boolean {
-    if (this.disposed) return false;
-    if (!this.isQuiet || this.hasPendingDialogs) return true;
-    return [...this.agents.values()].some(
-      (entry) => entry.session.deployBusy || entry.session.wake,
-    );
+    return this.deployBusyReason !== undefined;
   }
 
   async retireIdleProcesses(signal: AbortSignal): Promise<void> {

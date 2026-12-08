@@ -3,10 +3,10 @@
 import fs from "node:fs";
 import { trackCaptureChild } from "./capture-child.ts";
 import { jsonLine, parseJsonLine, writeJsonl } from "./capture-io.ts";
-import { validateTurn } from "../service/tests/snap/pi-capture-contract.ts";
-import type { PiFrame } from "../service/tests/snap/fixture.ts";
-import { captures } from "../service/tests/snap/pi-captures.ts";
-import { seededPng } from "../service/tests/snap/pixel.ts";
+import { validateTurn } from "../../service/tests/snap/pi-capture-contract.ts";
+import type { PiFrame } from "../../service/tests/snap/fixture.ts";
+import { captures } from "../../service/tests/snap/pi-captures.ts";
+import { seededPng } from "../../service/tests/snap/pixel.ts";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { on } from "node:events";
-import type { PiRpcClient } from "../../service/src/session/pi-rpc";
-import type { PiSession } from "../../service/src/session/pi";
+import type { PiRpcClient } from "../../../service/src/session/pi-rpc";
+import type { PiSession } from "../../../service/src/session/pi";
 
 const prefix = "PI_SUBAGENT_ASYNC_JSON:";
 

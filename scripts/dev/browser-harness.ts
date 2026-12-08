@@ -62,7 +62,7 @@ export function ensureWebviewBuilt(force = false, quiet = false, outDir = WEB_DI
 
 export async function startLoopbackServer(baseDir: string, webDir = WEB_DIR) {
   // The heavy benchmark isolates the process environment before loading the server.
-  const { Server } = await import("../service/src/server/server");
+  const { Server } = await import("../../service/src/server/server");
   const previous = process.env.AGENT_TEAM_HOST;
   process.env.AGENT_TEAM_HOST = loopback;
   try {

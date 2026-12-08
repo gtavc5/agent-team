@@ -29,55 +29,41 @@ For the one-time storage layout change, use the [offline migration procedure](DE
 
 To check for incoming dependency changes before pulling, run `git fetch && git diff --name-only HEAD..@{upstream} -- package-lock.json package.json service/package.json webview/package.json` and inspect any changed manifests.
 
-| Installed instance / change                                               | Action                                                                                                                                                                                                              |
-| ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Code only; running server and launcher support deploy control             | Use **safe deferred deployment** below.                                                                                                                                                                             |
-| OS service file changed (macOS launchd plist / Linux systemd unit)        | Wait for idle and run `./scripts/yaat-service.sh install --no-build` from an external shell (`deploy-deferred` / `kickstart` does not reload plist/unit definitions). See [macOS launchd](DEPLOY.md#macos-launchd). |
-| Service stopped, old control socket unavailable, or admission seal broken | Use **offline maintenance** below if the launcher and rollback release are compatible.                                                                                                                              |
-| Dependency manifest or `package-lock.json` changed                        | Schedule downtime; see **dependency maintenance** below.                                                                                                                                                            |
-| Data or dependencies incompatible with the prior release                  | Prepare a separate migration and restore plan; release rollback cannot restore data or dependencies.                                                                                                                |
-| `recoveryRequired` or a journal remains after the controller exits        | Stop updating; see [cutover recovery](DEPLOY.md#cutover-recovery).                                                                                                                                                  |
+| Installed instance / change                                        | Action                                                                                                                                                                                                              |
+| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Code only; running server and launcher support deploy control      | Use **safe deferred deployment** below (or `deploy --force` from an external shell).                                                                                                                                |
+| OS service file changed (macOS launchd plist / Linux systemd unit) | Wait for idle and run `./scripts/yaat-service.sh install --no-build` from an external shell (`deploy-deferred` / `kickstart` does not reload plist/unit definitions). See [macOS launchd](DEPLOY.md#macos-launchd). |
+| Service stopped or stuck waiting deploy                            | Run `./scripts/yaat-service.sh deploy --force` (or `rollback --force`) from an external shell.                                                                                                                      |
+| Dependency manifest or `package-lock.json` changed                 | Schedule downtime; see **dependency maintenance** below.                                                                                                                                                            |
+| Data or dependencies incompatible with the prior release           | Prepare a separate migration and restore plan; release rollback cannot restore data or dependencies.                                                                                                                |
 
-**Safe deferred deployment — clean installed checkout, unchanged dependencies.** From the panel, use only this deploy path and only with explicit authorization in the current turn:
+**Safe deferred deployment (panel default; agents pass `--json`):**
 
 ```sh
 git pull --ff-only && ./scripts/yaat-service.sh deploy-deferred --when-idle --timeout 600
-```
-
-Copy the printed job ID. If you scheduled from the panel, finish your turn: it blocks cutover. In an external shell, set the ID and check the job until terminal, then check health:
-
-```sh
-printf 'Deploy job ID: '; read -r id
-./scripts/yaat-service.sh deploy-status "$id"
+./scripts/yaat-service.sh deploy-status
 ./scripts/yaat-service.sh health
 ```
 
-`succeeded` verifies the candidate. `rolled_back` verifies the prior release, **not** the update. A healthy manifest alone cannot distinguish them. `cancelled` or `timed_out` before cutover leaves the running service alone.
+Finish your turn after scheduling (active turns block cutover; `deploy-status` lists `blockingWorkspaces`). `succeeded` verifies the candidate; `rolled_back` verifies the prior release.
 
-**Offline maintenance — external shell, authorized downtime, sessions drained and new work prevented:**
+**Immediate force deploy, cancel, & rollback (external shell; auto-prunes to strictly `current` + `previous`):**
 
 ```sh
-git pull --ff-only && ./scripts/yaat-service.sh deploy --offline --dry-run
+git pull --ff-only && ./scripts/yaat-service.sh deploy --force --verify   # optional: --dry-run
+./scripts/yaat-service.sh deploy-cancel                                   # cancel waiting deploy
+./scripts/yaat-service.sh rollback                                        # or: rollback --force
 ```
 
-If the preview is correct, run `./scripts/yaat-service.sh deploy --offline --verify`. `--verify` is optional and runs checks before staging; `--no-build` is rejected. The controller stages and preflights a fresh release before stopping the service, then verifies the new process and assets. No old socket or seal is required. `rolled_back` is not update success. See the [offline cutover sequence](DEPLOY.md#offline-maintenance-deployment).
+`--verify` runs `npm run check && npm test` before building; `--no-build` is rejected. Pass `--json` on any operator command for structured JSON output (default is concise prose `<= 20` lines). See [immediate force deployment](DEPLOY.md#immediate-force-deployment--rollback).
 
-**Dependency maintenance:** Drain sessions, prevent new work, and run `./scripts/yaat-service.sh stop`. Back up the stopped instance and keep a restore plan for the prior checkout, dependencies and data before replacing shared dependencies:
+**Dependency maintenance:** Drain sessions, run `./scripts/yaat-service.sh stop`, back up the stopped instance, then pull and install:
 
 ```sh
 git pull --ff-only && ./scripts/yaat-service.sh install-deps
 ```
 
-If both releases are compatible with the new dependencies and existing data, run `./scripts/yaat-service.sh deploy --offline --verify` directly; do not start the old release just to get its socket back. If incompatible, use a separate migration and restore plan, not automatic release rollback.
-
-**Cancel, recover, prune:**
-
-```sh
-./scripts/yaat-service.sh deploy-cancel "$id"   # before cutover only; confirm with deploy-status
-./scripts/yaat-service.sh deploy-gc             # optional cleanup after resolution, not a rollback
-```
-
-If automatic rollback cannot be verified, keep `.yaat/releases/transaction.json`. Inspect it, the pointers, job status (if available), and the target unit. Do not hand-edit the journal or pointers, prune, or redeploy while recovery is unresolved.
+If both releases are compatible with the new dependencies and existing data, run `./scripts/yaat-service.sh deploy --force --verify` directly; otherwise use a separate migration and restore plan.
 
 ## Day-2 operations
 

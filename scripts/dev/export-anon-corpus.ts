@@ -7,8 +7,8 @@ import {
   TELEMETRY_LAYOUTS,
   TELEMETRY_MAX_ACTION_GAP,
   TELEMETRY_OUTCOMES,
-} from "../shared/telemetry.ts";
-import { assertCurrentLayout, yaatLayout } from "../service/src/storage/layout.ts";
+} from "../../shared/telemetry.ts";
+import { assertCurrentLayout, yaatLayout } from "../../service/src/storage/layout.ts";
 import { jsonLine } from "./capture-io.ts";
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
@@ -352,7 +352,7 @@ function run(args: string[]): void {
     rows.some((row) => !/^\d+:\d+$/.test(row))
   ) {
     throw new Error(
-      "Usage: node scripts/export-anon-corpus.ts [--journey] BASE NEW_OUTPUT WORKSPACE_ORDINAL[,ORDINAL...] [ORDINAL:MESSAGE_SEQ ...]",
+      "Usage: node scripts/dev/export-anon-corpus.ts [--journey] BASE NEW_OUTPUT WORKSPACE_ORDINAL[,ORDINAL...] [ORDINAL:MESSAGE_SEQ ...]",
     );
   }
   const corpus = exportCorpus(

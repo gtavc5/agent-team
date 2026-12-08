@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { resolveInstanceDir } from "../service/src/storage/layout";
-import { INACTIVE_TRANSCRIPT_BUDGET } from "../webview/src/state/transcriptRetention";
+import { resolveInstanceDir } from "../../service/src/storage/layout";
+import { INACTIVE_TRANSCRIPT_BUDGET } from "../../webview/src/state/transcriptRetention";
 import {
   browserViewport,
   ensureWebviewBuilt,

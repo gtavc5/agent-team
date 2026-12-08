@@ -7,13 +7,13 @@ import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import { json } from "node:stream/consumers";
 import { pathToFileURL } from "node:url";
-import { verifyPortClosed } from "../../../scripts/browser-harness";
+import { verifyPortClosed } from "../../../scripts/dev/browser-harness";
 import * as os from "node:os";
 import * as path from "node:path";
 import { WebSocket } from "ws";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { prepareScenarioWidgets } from "../../../scripts/fixtures/pi-scenario-widgets";
-import { trackAcceptanceProcesses } from "../../../scripts/capture-child";
+import { prepareScenarioWidgets } from "../../../scripts/dev/fixtures/pi-scenario-widgets";
+import { trackAcceptanceProcesses } from "../../../scripts/dev/capture-child";
 import {
   TRACE_MAX_BYTES,
   TRACE_MAX_EVENTS,
@@ -34,7 +34,7 @@ import {
   prepareControlledPiAgentHome as prepareManagedPiHome,
 } from "../../src/session/pi-agent-home";
 import { encodePiPairedPrompt } from "../../src/session/pi-recovery";
-import { prepareControlledPiAgentHome } from "../../../scripts/fixtures/pi-test-home";
+import { prepareControlledPiAgentHome } from "../../../scripts/dev/fixtures/pi-test-home";
 import type { StreamEvent, UiDialogRequest } from "../../src/session/types";
 import { HistoryService } from "../../src/workspace/history-service";
 import { historyFile, historyIndexFile } from "../../src/workspace/state";
