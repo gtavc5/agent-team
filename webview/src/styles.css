@@ -8,6 +8,7 @@
 @import "./chat/transcript.css";
 @import "./chat/markdown.css";
 @import "./chat/timeline.css";
+@import "./chat/aside.css";
 @import "./composer/composer.css";
 @import "./workspace/dialogs.css";
 @import "./project/board-shell.css";

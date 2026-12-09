@@ -4,6 +4,7 @@ import * as fs from "fs";
 import * as path from "path";
 import { promisify } from "util";
 import type { WebSocket } from "ws";
+import type { AsideAdvisorSpec } from "../../../shared/aside";
 import { canRestoreQueuedDraft } from "../../../shared/queued-draft";
 import { effortLevelsForModel } from "../config/presets";
 import type { ProjectManager } from "../project/manager";
@@ -16,6 +17,7 @@ import type { ScheduleStore } from "../workspace/schedule-store";
 import { wireMessage } from "../workspace/summary";
 import type { Message, MessageQuote } from "../workspace/types";
 import type { Workspace } from "../workspace/workspace";
+import type { AsideHub } from "./aside-hub";
 import { DEPLOY_RETRY } from "./deploy-control";
 import type { ModelCatalog } from "./model-discovery";
 import type { ServerQuotaService } from "./quota-service";
@@ -38,7 +40,6 @@ const READ_ONLY_WS_TYPES = new Set([
 
 const SEALED_BLOCKED_WS_TYPES = new Set([
   "send_message",
-  "forward_message",
   "clear_context",
   "add_agent",
   "remove_agent",
@@ -52,6 +53,30 @@ const SEALED_BLOCKED_WS_TYPES = new Set([
   "cancel_subagent",
   "abort",
   "interrupt",
+  "cancel_wakeup",
+  "aside_send",
+  "aside_invite",
+  "aside_set_collapsed",
+  "aside_promote",
+]);
+
+const ASIDE_BLOCKED_WS_TYPES = new Set([
+  "send_message",
+  "add_agent",
+  "remove_agent",
+  "rename_workspace",
+  "archive_workspace",
+  "unarchive_workspace",
+  "delete_workspace",
+  "clear_context",
+  "create_schedule",
+  "schedule_create",
+  "schedule_cancel",
+  "schedule_send_now",
+  "schedule_dismiss",
+  "set_reporting",
+  "mark_seen",
+  "steer_queued",
   "cancel_wakeup",
 ]);
 
@@ -89,6 +114,8 @@ export async function fetchRemoteImages(
 export interface WsRouterDeps {
   uploadsDir: string;
   workspaces: ReadonlyMap<string, Workspace>;
+  asides?: ReadonlyMap<string, Workspace>;
+  asideHub?: AsideHub;
   wsHub: WsClientHub;
   workspaceHub: WorkspaceHub;
   transcript: TranscriptWire;
@@ -123,7 +150,37 @@ export class WsMessageRouter {
       catalog,
       quotaService,
     } = this.deps;
-    const workspace = this.deps.workspaces.get(msg.workspaceId as string);
+    const workspaceId = msg.workspaceId as string;
+    const workspace = this.deps.workspaces.get(workspaceId);
+    const aside = this.deps.asides?.get(workspaceId);
+    const anyWorkspace = workspace ?? aside;
+    const asideTargetId = typeof msg.asideId === "string" ? msg.asideId : workspaceId;
+    const asideForSealed = aside ?? this.deps.asides?.get(asideTargetId);
+    const parentWorkspace =
+      typeof msg.parentWorkspaceId === "string"
+        ? this.deps.workspaces.get(msg.parentWorkspaceId)
+        : asideForSealed?.aside?.parentWorkspaceId
+          ? this.deps.workspaces.get(asideForSealed.aside.parentWorkspaceId)
+          : undefined;
+    const sealedSubject = workspace ?? parentWorkspace;
+    const asideResult = (payload: {
+      ok: boolean;
+      asideId?: string;
+      newAgentId?: string;
+      newAgentName?: string;
+      error?: string;
+    }) => {
+      if (msg.requestId !== undefined) {
+        wsHub.sendJson(ws, {
+          type: "aside_result",
+          requestId: msg.requestId,
+          ...payload,
+        });
+      }
+      if (!payload.ok && payload.error && msg.requestId === undefined) {
+        wsHub.sendError(ws, payload.error);
+      }
+    };
     const steerResult = (error?: string) =>
       wsHub.sendJson(ws, {
         type: "steer_queued_result",
@@ -147,16 +204,21 @@ export class WsMessageRouter {
         ? steerResult(message)
         : msg.type === "ui_dialog_response"
           ? rejectDialog(message)
-          : wsHub.sendError(ws, message, { retryable, requestId: msg.requestId });
+          : String(msg.type).startsWith("aside_")
+            ? asideResult({ ok: false, error: message })
+            : wsHub.sendError(ws, message, { retryable, requestId: msg.requestId });
     if (!this.deps.dispatchAllowed() && !READ_ONLY_WS_TYPES.has(String(msg.type))) {
       return reject(DEPLOY_RETRY, true);
     }
     if (
-      workspace &&
-      workspaceHub.isProjectSealed(workspace) &&
+      sealedSubject &&
+      workspaceHub.isProjectSealed(sealedSubject) &&
       SEALED_BLOCKED_WS_TYPES.has(String(msg.type))
     ) {
       return reject("Project is sealed");
+    }
+    if (aside && !workspace && ASIDE_BLOCKED_WS_TYPES.has(String(msg.type))) {
+      return reject("Operation not supported on aside room");
     }
     switch (msg.type) {
       case "refresh_quota": {
@@ -175,11 +237,14 @@ export class WsMessageRouter {
       }
       case "recheck_codex_auth":
         return void catalog.recheckAuth(true);
-      case "open_workspace":
+      case "open_workspace": {
+        const reply = transcript.reply(msg, workspace);
+        return reply ? wsHub.sendJson(ws, reply) : undefined;
+      }
       case "load_messages":
       case "load_message_details":
       case "load_subagent_trace": {
-        const reply = transcript.reply(msg, workspace);
+        const reply = transcript.reply(msg, anyWorkspace);
         return reply ? wsHub.sendJson(ws, reply) : undefined;
       }
 
@@ -359,17 +424,17 @@ export class WsMessageRouter {
         return this.handleSendMessage(ws, msg, reject);
 
       case "abort":
-        if (msg.agentId) workspace?.abortAgent(msg.agentId as string);
-        else workspace?.abortAll();
+        if (msg.agentId) anyWorkspace?.abortAgent(msg.agentId as string);
+        else anyWorkspace?.abortAll();
         return;
 
       // Stop the running turn only; background tasks and wake-ups go on.
       case "interrupt": {
         const agentId = msg.agentId as string | undefined;
-        if (!workspace) return;
+        if (!anyWorkspace) return;
         if (
           msg.requestId !== undefined &&
-          !workspace
+          !anyWorkspace
             .getPendingDialogs()
             .some(
               (d) =>
@@ -381,7 +446,7 @@ export class WsMessageRouter {
         )
           return;
         return void this.deps
-          .track(agentId ? workspace.interruptAgent(agentId) : workspace.interruptAll())
+          .track(agentId ? anyWorkspace.interruptAgent(agentId) : anyWorkspace.interruptAll())
           .catch((e: unknown) => wsHub.sendError(ws, `Stop failed: ${errorMessage(e)}`));
       }
 
@@ -475,18 +540,18 @@ export class WsMessageRouter {
             cancelled,
             ...(cancelled &&
               queued && {
-                message: wireMessage(queued, { unreported: workspace?.projectLink?.unreported }),
+                message: wireMessage(queued, { unreported: anyWorkspace?.projectLink?.unreported }),
               }),
           });
         };
-        if (!workspace) return reply(false);
-        if (!residency.load(workspace)) return reply(false);
-        const queued = workspace.findMessage(messageId);
-        const cancelled = workspace.cancelQueued(messageId);
+        if (!anyWorkspace) return reply(false);
+        if (!residency.load(anyWorkspace)) return reply(false);
+        const queued = anyWorkspace.findMessage(messageId);
+        const cancelled = anyWorkspace.cancelQueued(messageId);
         if (cancelled) {
-          residency.flush(workspace.id);
-          wsHub.broadcastMessageRemoved(workspace.id, messageId, workspace.hasQueuedInput);
-          workspaceHub.flushPendingLeadTools(workspace);
+          residency.flush(anyWorkspace.id);
+          wsHub.broadcastMessageRemoved(anyWorkspace.id, messageId, anyWorkspace.hasQueuedInput);
+          if (!anyWorkspace.aside) workspaceHub.flushPendingLeadTools(anyWorkspace);
         }
         return reply(
           cancelled,
@@ -525,14 +590,116 @@ export class WsMessageRouter {
         return;
       }
 
-      case "forward_message":
+      case "aside_send": {
+        const hub = this.deps.asideHub;
+        if (!hub) return asideResult({ ok: false, error: "Aside hub unavailable" });
+        const parentWorkspaceId = msg.parentWorkspaceId;
+        const anchorMessageId = msg.anchorMessageId;
+        const content = msg.content;
+        if (
+          typeof parentWorkspaceId !== "string" ||
+          typeof anchorMessageId !== "string" ||
+          typeof content !== "string"
+        ) {
+          return asideResult({ ok: false, error: "Invalid aside_send payload" });
+        }
+        const advisors = Array.isArray(msg.advisors)
+          ? (msg.advisors as AsideAdvisorSpec[])
+          : undefined;
+        const targetAgentIds = Array.isArray(msg.targetAgentIds)
+          ? msg.targetAgentIds.filter((v): v is string => typeof v === "string")
+          : undefined;
         return void this.deps.track(
-          workspaceHub.forwardMessage(
-            msg.workspaceId as string,
-            msg.messageId as string,
-            msg.targetAgentId as string,
-          ),
+          hub
+            .sendAside({
+              parentWorkspaceId,
+              anchorMessageId,
+              content,
+              advisors,
+              targetAgentIds,
+            })
+            .then(({ aside: targetAside }) => asideResult({ ok: true, asideId: targetAside.id }))
+            .catch((e: unknown) => asideResult({ ok: false, error: errorMessage(e) })),
         );
+      }
+
+      case "aside_invite": {
+        const hub = this.deps.asideHub;
+        if (!hub) return asideResult({ ok: false, error: "Aside hub unavailable" });
+        const targetAsideId =
+          typeof msg.asideId === "string"
+            ? msg.asideId
+            : typeof msg.workspaceId === "string"
+              ? msg.workspaceId
+              : "";
+        const advisor = msg.advisor as AsideAdvisorSpec | undefined;
+        if (
+          !targetAsideId ||
+          !advisor ||
+          typeof advisor.name !== "string" ||
+          typeof advisor.model !== "string"
+        ) {
+          return asideResult({ ok: false, error: "Invalid aside_invite payload" });
+        }
+        return void this.deps.track(
+          hub
+            .inviteAdvisor(targetAsideId, advisor)
+            .then(({ aside: targetAside, agent }) =>
+              asideResult({
+                ok: true,
+                asideId: targetAside.id,
+                newAgentId: agent.id,
+                newAgentName: agent.name,
+              }),
+            )
+            .catch((e: unknown) => asideResult({ ok: false, error: errorMessage(e) })),
+        );
+      }
+
+      case "aside_set_collapsed": {
+        const hub = this.deps.asideHub;
+        if (!hub) return asideResult({ ok: false, error: "Aside hub unavailable" });
+        const targetAsideId =
+          typeof msg.asideId === "string"
+            ? msg.asideId
+            : typeof msg.workspaceId === "string"
+              ? msg.workspaceId
+              : "";
+        if (!targetAsideId) {
+          return asideResult({ ok: false, error: "Invalid aside_set_collapsed payload" });
+        }
+        const updated = hub.setCollapsed(targetAsideId, Boolean(msg.collapsed));
+        if (!updated) return asideResult({ ok: false, error: "Aside not found" });
+        return asideResult({ ok: true, asideId: updated.id });
+      }
+
+      case "aside_promote": {
+        const hub = this.deps.asideHub;
+        if (!hub) return asideResult({ ok: false, error: "Aside hub unavailable" });
+        const targetAsideId =
+          typeof msg.asideId === "string"
+            ? msg.asideId
+            : typeof msg.workspaceId === "string"
+              ? msg.workspaceId
+              : "";
+        const agentId = typeof msg.agentId === "string" ? msg.agentId : "";
+        if (!targetAsideId || !agentId) {
+          return asideResult({ ok: false, error: "Invalid aside_promote payload" });
+        }
+        return void this.deps.track(
+          hub
+            .promoteAdvisor(targetAsideId, agentId)
+            .then(({ aside: targetAside, newAgent }) =>
+              asideResult({
+                ok: true,
+                asideId: targetAside.id,
+                newAgentId: newAgent.id,
+                newAgentName: newAgent.name,
+              }),
+            )
+            .catch((e: unknown) => asideResult({ ok: false, error: errorMessage(e) })),
+        );
+      }
 
       case "restart_server":
         return void this.deps.restartServer();

@@ -469,6 +469,11 @@ function AgentRow({
               {bg.length > 0 && state !== "waiting" && `, ${bg.length} in background`}
             </div>
           )}
+          {a.handoff && (
+            <div className="ap-handoff-chip" title="Seeded from aside hand-off">
+              Aside seed · {a.handoff.turnCount} {a.handoff.turnCount === 1 ? "turn" : "turns"}
+            </div>
+          )}
           {ctx === null && <div className="ap-context">ctx unknown</div>}
           {ctx && pct !== null && (
             <div

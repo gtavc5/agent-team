@@ -14,6 +14,30 @@ import type { ScheduledMessage } from "../../../shared/schedule";
 import type { ScheduleStore } from "./schedule-store";
 import type { GitInfo, PrInfo } from "../repo/git";
 import type { HostSessionHandle, SessionEventMeta } from "../session/handle";
+import type {
+  AgentHandoffSeed,
+  AsideDividerMeta,
+  AsideForwardRefSource,
+  AsideInfo,
+  AsideMessageMeta,
+  AsideQuoteSource,
+  AsideState,
+} from "../../../shared/aside";
+export type {
+  AgentHandoffSeed,
+  AsideAdvisorLastReply,
+  AsideAdvisorMeta,
+  AsideAdvisorSpec,
+  AsideAnchorSnapshot,
+  AsideDividerMeta,
+  AsideForwardRefSource,
+  AsideInfo,
+  AsideMessageMeta,
+  AsidePromotion,
+  AsideQuoteSource,
+  AsideState,
+  ReadOnlyEnforcement,
+} from "../../../shared/aside";
 
 // The hold survives cutoff and restart: draining the saved inbox must not wake a
 // stopped Lead. A manual message releases it. Never reconstruct it from history.
@@ -52,6 +76,9 @@ export interface MessageImage {
 export interface ForwardRef {
   messageId: string;
   workspaceId?: string;
+  asideId?: string;
+  anchorMessageId?: string;
+  sources?: AsideForwardRefSource[];
   fromAgent: string;
   fromAvatar: string;
   preview: string;
@@ -63,6 +90,10 @@ export interface MessageQuote {
   content: string;
   workspaceId?: string;
   from?: MessageOrigin;
+  sources?: AsideQuoteSource[];
+  asideId?: string;
+  anchorMessageId?: string;
+  anchorPreview?: string;
 }
 
 export interface QuoteSource {
@@ -120,6 +151,8 @@ export interface Message {
   liveThinking?: string;
   liveThinkingSince?: number;
   waitingSince?: number;
+  aside?: AsideMessageMeta;
+  asideDivider?: AsideDividerMeta;
 }
 
 export interface AgentInfo {
@@ -131,6 +164,7 @@ export interface AgentInfo {
   isDefault: boolean;
   // Named account from config [accounts.*]; undefined = local login.
   account?: string;
+  handoff?: AgentHandoffSeed;
 }
 
 // Wire form of an agent: info plus transient runtime state.
@@ -222,6 +256,7 @@ export interface WorkspaceInfo {
   lastResult?: "done" | "failed";
   queued?: boolean;
   schedules?: ScheduledMessage[];
+  aside?: AsideInfo;
 }
 
 export interface WorkspaceState {
@@ -240,6 +275,7 @@ export interface WorkspaceState {
   lastActivityAt?: number;
   archivedAt?: number | null;
   projectLink?: ProjectLink;
+  aside?: AsideState;
   attention?: { unread: number; lastResult?: WorkspaceInfo["lastResult"]; awaitsUser: boolean };
 }
 

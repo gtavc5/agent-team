@@ -1,9 +1,40 @@
+import type {
+  AgentHandoffSeed,
+  AsideAdvisorLastReply,
+  AsideAdvisorSpec,
+  AsideDisplayItem,
+  AsideDividerMeta,
+  AsideForwardRefSource,
+  AsideInfo,
+  AsideMessageMeta,
+  AsideQuoteSource,
+  AsideState,
+  ReadOnlyEnforcement,
+} from "../../../shared/aside";
 import type { SubagentStatus } from "../../../shared/subagent-status";
 import type { ContextUsage } from "../../../shared/context-usage";
 import type { ScheduledMessage } from "../../../shared/schedule";
 import type { StreamEvent, ThinkingStats } from "../../../shared/stream-events";
 import type { UiDialogRequest as WireDialog } from "../../../shared/ui-dialog";
 
+export {
+  clipAsidePreview,
+  computeAsideSummary,
+  projectAsideDisplayItems,
+} from "../../../shared/aside";
+export type {
+  AgentHandoffSeed,
+  AsideAdvisorLastReply,
+  AsideAdvisorSpec,
+  AsideDisplayItem,
+  AsideDividerMeta,
+  AsideForwardRefSource,
+  AsideInfo,
+  AsideMessageMeta,
+  AsideQuoteSource,
+  AsideState,
+  ReadOnlyEnforcement,
+};
 export type {
   NoticeLevel,
   StreamEvent,
@@ -38,6 +69,9 @@ export interface MessageImage {
 export interface ForwardRef {
   messageId: string;
   workspaceId?: string;
+  asideId?: string;
+  anchorMessageId?: string;
+  sources?: AsideForwardRefSource[];
   fromAgent: string;
   fromAvatar: string;
   preview: string;
@@ -71,6 +105,10 @@ export interface MessageQuote {
   content: string;
   workspaceId?: string;
   from?: MessageOrigin;
+  sources?: AsideQuoteSource[];
+  asideId?: string;
+  anchorMessageId?: string;
+  anchorPreview?: string;
 }
 
 // A project's objectives (server: project/objectives.ts).
@@ -217,6 +255,8 @@ export interface Message {
   closingThinking?: string;
   liveThinkingSince?: number;
   waitingSince?: number;
+  aside?: AsideMessageMeta;
+  asideDivider?: AsideDividerMeta;
 }
 
 export interface AgentInfo {
@@ -250,6 +290,7 @@ export interface AgentInfo {
   context?: ContextUsage | null;
   // The scheduled wake-up it sleeps until.
   wake?: { at: number; reason: string } | null;
+  handoff?: AgentHandoffSeed;
 }
 
 export interface BackgroundTask {
@@ -300,6 +341,15 @@ export interface Workspace {
   messagesLoaded?: boolean;
   // An older page has been requested and not yet arrived.
   loadingOlder?: boolean;
+  aside?: AsideInfo;
+}
+
+export interface AsideResult {
+  ok: boolean;
+  asideId?: string;
+  newAgentId?: string;
+  newAgentName?: string;
+  error?: string;
 }
 
 export type ScheduleAction = "schedule_cancel" | "schedule_send_now" | "schedule_dismiss";

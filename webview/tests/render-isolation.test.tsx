@@ -395,4 +395,174 @@ describe("composer draft isolation", () => {
     expect(sendMessage.mock.lastCall?.[1]).toBe("newer draft");
     expect(input.value).toBe("");
   });
+
+  it("stashes main draft on aside scope, dispatches aside_send cleanly, and handles bundled quotes", async () => {
+    const sendMessage = vi.fn<ComposerDraftContext["sendMessage"]>(() =>
+      Promise.resolve("accepted"),
+    );
+    const sendAside = vi.fn<NonNullable<ComposerDraftContext["sendAside"]>>(() =>
+      Promise.resolve({ ok: true, asideId: "aside-1" }),
+    );
+    const showError = vi.fn();
+    const ctx = draftContext({
+      sendMessage,
+      sendAside,
+      getAsideAnchorMessageId: () => "anchor-1",
+      showError,
+    });
+    const store = new ComposerDraftStore(ctx);
+    const input = document.createElement("textarea");
+    store.textareaRef.current = input;
+
+    // Type main draft, enter aside scope, stash/restore per-aside draft.
+    store.replaceComposerText("main draft");
+    store.enterAsideScope("workspace", "aside-1", "adv-1");
+    expect(input.value).toBe("");
+    expect(store.getSnapshot().asideScope).toEqual({
+      kind: "live",
+      parentWorkspaceId: "workspace",
+      asideId: "aside-1",
+      targetAgentId: "adv-1",
+      pickerOpen: false,
+    });
+    store.replaceComposerText("aside question");
+    store.exitAsideScope();
+    expect(input.value).toBe("main draft");
+    expect(store.getSnapshot().asideScope).toBeNull();
+
+    // Draft aside scope: stashes main draft, supports toggle/update picks, transitions draft -> live on send.
+    store.enterDraftAsideScope("workspace", "anchor-2");
+    expect(input.value).toBe("");
+    expect(store.getSnapshot().asideScope).toEqual({
+      kind: "draft",
+      parentWorkspaceId: "workspace",
+      anchorMessageId: "anchor-2",
+      picks: [],
+      pickerOpen: true,
+    });
+    store.toggleDraftPick({
+      model: "gemini-4-carbon",
+      name: "Ayanami",
+      avatar: "avatars/Ayanami.jpg",
+      color: "#A5B4FC",
+      carryForward: true,
+    });
+    store.updateDraftPick("gemini-4-carbon", { effort: "high", carryForward: false });
+    store.replaceComposerText("draft question");
+    sendAside.mockResolvedValueOnce({ ok: true, asideId: "aside-new" });
+    await store.handleSend();
+    expect(sendAside).toHaveBeenLastCalledWith({
+      parentWorkspaceId: "workspace",
+      anchorMessageId: "anchor-2",
+      content: "draft question",
+      advisors: [
+        {
+          name: "Ayanami",
+          model: "gemini-4-carbon",
+          avatar: "avatars/Ayanami.jpg",
+          color: "#A5B4FC",
+          effort: "high",
+          carryForward: false,
+        },
+      ],
+    });
+    expect(store.getSnapshot().asideScope).toEqual({
+      kind: "live",
+      parentWorkspaceId: "workspace",
+      asideId: "aside-new",
+      targetAgentId: null,
+      pickerOpen: false,
+    });
+    expect(input.value).toBe("");
+    store.exitAsideScope();
+    expect(input.value).toBe("main draft");
+
+    // Re-enter aside scope restores stashed aside draft.
+    store.enterAsideScope("workspace", "aside-1", "adv-1");
+    expect(input.value).toBe("aside question");
+
+    // Failed sendAside keeps aside draft and calls showError.
+    sendAside.mockResolvedValueOnce({ ok: false, error: "Frozen" });
+    await store.handleSend();
+    expect(showError).toHaveBeenCalledWith("Frozen");
+    expect(input.value).toBe("aside question");
+
+    // Successful sendAside without @mention passes targetAgentIds and clears draft.
+    await store.handleSend();
+    expect(sendAside).toHaveBeenLastCalledWith({
+      parentWorkspaceId: "workspace",
+      anchorMessageId: "anchor-1",
+      content: "aside question",
+      targetAgentIds: ["adv-1"],
+    });
+    expect(input.value).toBe("");
+
+    // With @mention in text, targetAgentIds is omitted so server handles @mention routing.
+    store.replaceComposerText("ask @Perseus about this");
+    await store.handleSend();
+    expect(sendAside).toHaveBeenLastCalledWith({
+      parentWorkspaceId: "workspace",
+      anchorMessageId: "anchor-1",
+      content: "ask @Perseus about this",
+    });
+
+    // Switching to another workspace clears asideScope; same workspace keeps it.
+    store.syncContext({ ...ctx, sealed: true });
+    expect(store.getSnapshot().asideScope).not.toBeNull();
+    store.syncContext({ ...ctx, workspaceId: "other-ws", selectedWsId: { current: "other-ws" } });
+    expect(store.getSnapshot().asideScope).toBeNull();
+
+    // Bundled quote exits aside scope, restores main draft, supports removeQuoteSource, and sends.
+    store.syncContext(ctx);
+    store.presentActiveDraft();
+    expect(input.value).toBe("main draft");
+    store.enterAsideScope("workspace", "aside-1", "adv-1");
+    store.handleAsideBundleQuote({
+      parentWorkspaceId: "workspace",
+      asideId: "aside-1",
+      anchorMessageId: "anchor-1",
+      anchorPreview: "Original anchor",
+      sources: [
+        {
+          workspaceId: "aside-1",
+          messageId: "m1",
+          agentId: "adv-1",
+          agentName: "Perseus",
+          content: "First take",
+        },
+        {
+          workspaceId: "aside-1",
+          messageId: "m2",
+          agentId: "adv-2",
+          agentName: "Allen",
+          content: "Second take",
+        },
+      ],
+    });
+    expect(store.getSnapshot().asideScope).toBeNull();
+    expect(input.value).toBe("main draft");
+    expect(store.getSnapshot().quotedMsg?.sources).toHaveLength(2);
+    store.removeQuoteSource("m1");
+    expect(store.getSnapshot().quotedMsg?.sources?.map((s) => s.messageId)).toEqual(["m2"]);
+    await store.handleSend();
+    expect(sendMessage).toHaveBeenCalledWith(
+      "workspace",
+      "main draft",
+      undefined,
+      undefined,
+      expect.objectContaining({
+        messageId: "m2",
+        agentId: "adv-2",
+        workspaceId: "aside-1",
+        asideId: "aside-1",
+        anchorMessageId: "anchor-1",
+        anchorPreview: "Original anchor",
+        sources: [
+          expect.objectContaining({ messageId: "m2", agentId: "adv-2", agentName: "Allen" }),
+        ],
+      }),
+      "composer",
+    );
+    expect(store.getSnapshot().quotedMsg).toBeNull();
+  });
 });

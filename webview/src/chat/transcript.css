@@ -1,3 +1,9 @@
+:root {
+  --chat-gutter-x: 20px;
+  --chat-avatar-size: 32px;
+  --chat-gutter-gap: 12px;
+  --chat-text-spine: 64px;
+}
 .agent-avatar {
   border-radius: 50%;
   display: flex;
@@ -50,8 +56,8 @@
 }
 .message {
   display: flex;
-  gap: 12px;
-  padding: 8px 20px;
+  gap: var(--chat-gutter-gap);
+  padding: 8px var(--chat-gutter-x);
   line-height: 1.55;
   &:hover .message-actions button {
     opacity: 1;
@@ -60,6 +66,10 @@
 .message-compact {
   padding-top: 0;
   padding-bottom: 6px;
+}
+.message-aside-anchored {
+  box-shadow: inset 2px 0 0 var(--accent);
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
 }
 .message-highlight {
   position: relative;
@@ -275,6 +285,7 @@
     height: var(--message-action-height);
   }
 }
+.btn-aside,
 .btn-quote,
 .btn-copy-message {
   display: inline-flex;
@@ -482,6 +493,18 @@
   line-height: 16px;
   color: var(--text-muted);
 }
+.forward-ref-avatars {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  & > :not(:first-child) {
+    margin-left: -4px;
+  }
+  & > * {
+    box-shadow: 0 0 0 1.5px var(--bg-secondary);
+    border-radius: 50%;
+  }
+}
 .forward-ref-agent {
   flex-shrink: 0;
   display: inline-flex;
@@ -606,6 +629,12 @@
 }
 
 @media (max-width: 768px), (max-height: 500px) {
+  :root {
+    --chat-gutter-x: 10px;
+    --chat-avatar-size: 28px;
+    --chat-gutter-gap: 8px;
+    --chat-text-spine: 46px;
+  }
   .avatar-user,
   .avatar-from,
   .message-gutter .agent-avatar,
@@ -618,8 +647,8 @@
     padding: 8px 0 12px;
   }
   .message {
-    padding: 6px 10px;
-    gap: 8px;
+    padding: 6px var(--chat-gutter-x);
+    gap: var(--chat-gutter-gap);
   }
   .message-gutter {
     width: 28px;
@@ -641,6 +670,7 @@
 }
 
 @media (hover: none) {
+  .btn-aside,
   .btn-quote,
   .btn-copy-message {
     opacity: 1;
@@ -648,7 +678,7 @@
 }
 
 @media (hover: hover) {
-  :is(.btn-quote, .btn-copy-message):hover {
+  :is(.btn-aside, .btn-quote, .btn-copy-message):hover {
     color: var(--accent-text);
     border-color: var(--accent);
   }

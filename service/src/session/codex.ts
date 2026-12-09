@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { READ_ONLY_ADVISOR_INSTRUCTIONS } from "../../../shared/aside";
 import { estimatedContext } from "../../../shared/context-usage";
 import {
   codexContextWindow,
@@ -371,11 +372,16 @@ export class CodexSession extends HostSessionBase {
   private threadParams(): Record<string, unknown> {
     const model = this.config.model;
     const window = model ? codexContextWindow(model) : null;
-    const instructions = this.panelTools?.instructions;
+    const readOnly = !!this.config.readOnly;
+    const instructions = readOnly
+      ? [READ_ONLY_ADVISOR_INSTRUCTIONS, this.panelTools?.instructions].filter(Boolean).join("\n\n")
+      : this.panelTools?.instructions;
+    const hasQuestion =
+      !readOnly && !!this.panelTools?.tools.some((t) => t.name === questionTool.name);
     return {
       cwd: this.config.cwd,
       ...(model && { model: codexModelId(model) }),
-      sandbox: "danger-full-access",
+      sandbox: readOnly ? "read-only" : "danger-full-access",
       approvalPolicy: "never",
       serviceTier: this.serviceTier(),
       // app-server 0.172.0 reloads feature defaults when a fresh process resumes the thread.
@@ -385,7 +391,7 @@ export class CodexSession extends HostSessionBase {
         "features.sleep_tool": false,
       },
       ...(instructions && {
-        developerInstructions: this.panelTools?.tools.some((t) => t.name === questionTool.name)
+        developerInstructions: hasQuestion
           ? instructions + "\n\n" + questionGuidance
           : instructions,
       }),
@@ -423,9 +429,10 @@ export class CodexSession extends HostSessionBase {
     if (requireExistingThread) throw new Error("Missing Codex thread for recovery");
     const res = await client.request<OpenThreadResponse>("thread/start", {
       ...this.threadParams(),
-      ...(this.panelTools?.tools.length && {
-        dynamicTools: [this.panelNamespace(this.panelTools)],
-      }),
+      ...(this.panelTools?.tools.length &&
+        !this.config.readOnly && {
+          dynamicTools: [this.panelNamespace(this.panelTools)],
+        }),
     });
     return { threadId: res.thread.id, model: res.model, modelProvider: res.modelProvider };
   }

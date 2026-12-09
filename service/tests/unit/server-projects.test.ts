@@ -1114,10 +1114,11 @@ describe("server project boundaries", () => {
 
       await ws.sendMessage(text, undefined, images, quote);
       const next = ws.messages.find((m) => m.content === text)!;
-      await ws.forwardMessage(next.id, "a-live");
       ws.deliver("Project instruction", quote.from, "Project prompt");
-      for (const content of ["", "Project instruction"]) {
-        const other = ws.messages.find((m) => m.status === "queued" && m.content === content)!;
+      {
+        const other = ws.messages.find(
+          (m) => m.status === "queued" && m.content === "Project instruction",
+        )!;
         const result = await cancel(other.id, "remove-" + other.id);
         expect(result.cancelled).toBe(true);
         expect(result).not.toHaveProperty("message");

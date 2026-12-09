@@ -1,8 +1,22 @@
+import { useRef } from "react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, fireEvent } from "@testing-library/react";
+import { render, fireEvent, act } from "@testing-library/react";
 import { EventItem, BannerItem } from "../src/chat/messages";
+import { ChatComposer } from "../src/composer/ChatComposer";
+import { useComposerDraftController } from "../src/composer/useComposerDraft";
+import type { ComposerDraftStore } from "../src/composer/draftStore";
 import { StreamSilence } from "../src/sidebar/StreamSilence";
+import {
+  ServerProvider,
+  useAside,
+  usePriorAsideHints,
+  useServerClient,
+  useWorkspaceAsides,
+} from "../src/state/serverContext";
 import { workspace, subagentEvent } from "./helpers/fixtures";
+import { resetProjectApp, setupProjectApp } from "./helpers/projectApp";
+import { latestSocket, receive } from "./helpers/stateTestKit";
+import { initFrame } from "./fakeSocket";
 import { ConfirmDialog } from "../src/workspace/dialogs";
 import type { Message, StreamEvent } from "../src/domain/client";
 import { summarizeEvent } from "../../service/src/workspace/summary";
@@ -493,5 +507,357 @@ describe("live thinking", () => {
     expect(fresh.container.querySelector(".live-thinking")?.textContent).toContain(
       "[Antigravity tool: read_file]",
     );
+  });
+});
+
+describe("Aside composer, selectors, and protocol", () => {
+  beforeEach(() => setupProjectApp());
+  afterEach(() => resetProjectApp());
+
+  it("wires ServerClient aside methods, bundled downgraded detail requests, and context selectors", async () => {
+    const parent = workspace("w1", { agents: [agent] });
+    const aside1 = workspace("aside-1", {
+      agents: [makeAgent("adv1", { name: "Perseus" })],
+      messagesLoaded: true,
+      messages: [
+        turn("old-1", {
+          agentId: "adv1",
+          detail: undefined,
+          events: [ev("tool_use", { toolName: "Read", content: "**Read** `x`" })],
+        }),
+      ],
+      aside: {
+        parentWorkspaceId: "w1",
+        anchorMessageId: "m1",
+        anchor: { messageId: "m1", author: "Alice", content: "Anchor" },
+        collapsed: true,
+        advisors: { adv1: { agentId: "adv1", presetName: "Perseus", readOnlyEnforcement: "hard" } },
+        turnCount: 1,
+        latestPreview: "Earlier",
+        advisoryReadOnly: false,
+        lastReplyByAdvisor: {
+          Perseus: {
+            messageId: "old-1",
+            agentId: "adv1",
+            agentName: "Perseus",
+            model: "gpt-5.4",
+            timestamp: 100,
+            preview: "Earlier",
+          },
+        },
+        lastReplyByModel: {
+          "gpt-5.4": {
+            messageId: "old-1",
+            agentId: "adv1",
+            agentName: "Perseus",
+            model: "gpt-5.4",
+            timestamp: 100,
+            preview: "Earlier",
+          },
+        },
+      },
+    });
+    const aside2 = workspace("aside-2", {
+      agents: [makeAgent("adv2", { name: "Perseus" })],
+      messagesLoaded: false,
+      aside: {
+        parentWorkspaceId: "w1",
+        anchorMessageId: "m2",
+        anchor: { messageId: "m2", author: "Alice", content: "Anchor 2" },
+        collapsed: true,
+        advisors: { adv2: { agentId: "adv2", presetName: "Perseus", readOnlyEnforcement: "hard" } },
+        turnCount: 1,
+        latestPreview: "Newer",
+        advisoryReadOnly: false,
+        lastReplyByAdvisor: {
+          Perseus: {
+            messageId: "new-1",
+            agentId: "adv2",
+            agentName: "Perseus",
+            model: "gpt-5.4",
+            timestamp: 200,
+            preview: "Newer",
+          },
+        },
+        lastReplyByModel: {
+          "gpt-5.4": {
+            messageId: "new-1",
+            agentId: "adv2",
+            agentName: "Perseus",
+            model: "gpt-5.4",
+            timestamp: 200,
+            preview: "Newer",
+          },
+        },
+      },
+    });
+
+    let clientRef!: ReturnType<typeof useServerClient>;
+    let asidesRef: ReturnType<typeof useWorkspaceAsides> = [];
+    let activeAsideRef: ReturnType<typeof useAside>;
+    let hintsRef: ReturnType<typeof usePriorAsideHints> = {};
+
+    function Probe() {
+      clientRef = useServerClient();
+      asidesRef = useWorkspaceAsides("w1");
+      activeAsideRef = useAside("aside-1");
+      hintsRef = usePriorAsideHints("w1", "aside-1");
+      return null;
+    }
+
+    render(
+      <ServerProvider>
+        <Probe />
+      </ServerProvider>,
+    );
+
+    const sock = latestSocket();
+    act(() => {
+      sock.open();
+      sock.receive(initFrame([parent], { asides: [aside1, aside2] }));
+    });
+    expect(asidesRef.map((a) => a.id)).toEqual(["aside-1", "aside-2"]);
+    expect(activeAsideRef?.id).toBe("aside-1");
+    expect(hintsRef["gpt-5.4"]?.preview).toBe("Newer");
+
+    // Expanding an unloaded aside triggers load_messages alongside aside_set_collapsed.
+    const collapsePromise = clientRef.setAsideCollapsed("aside-2", false);
+    const loadFrame = sock.frames("load_messages").find((f) => f.workspaceId === "aside-2");
+    const collapseFrame = sock.frames("aside_set_collapsed").at(-1)!;
+    expect(loadFrame).toBeTruthy();
+    expect(collapseFrame).toMatchObject({ asideId: "aside-2", collapsed: false });
+    receive(sock, { type: "aside_result", requestId: collapseFrame.requestId, ok: true });
+    await expect(collapsePromise).resolves.toEqual({ ok: true });
+
+    // Bundled workspace_messages downgraded child message triggers load_message_details on aside-1.
+    receive(sock, {
+      type: "workspace_messages",
+      workspaceId: "w1",
+      messages: [],
+      hasMore: false,
+      before: null,
+      asides: [
+        {
+          type: "workspace_messages",
+          workspaceId: "aside-1",
+          messages: [turn("old-1", { agentId: "adv1", detail: "summary", events: [] })],
+          hasMore: false,
+          before: null,
+        },
+      ],
+    });
+    expect(sock.frames("load_message_details").at(-1)).toMatchObject({
+      workspaceId: "aside-1",
+      messageId: "old-1",
+    });
+
+    // sendAside, inviteAsideAdvisor, promoteAsideAdvisor resolve via aside_result.
+    const invitePromise = clientRef.inviteAsideAdvisor("aside-1", {
+      name: "Allen",
+      model: "openai-codex/gpt-5.4",
+      avatar: "A",
+      color: "#8AB4F8",
+    });
+    const inviteReq = sock.frames("aside_invite").at(-1)!;
+    receive(sock, {
+      type: "aside_result",
+      requestId: inviteReq.requestId,
+      ok: true,
+      asideId: "aside-1",
+      newAgentId: "adv3",
+      newAgentName: "Allen",
+    });
+    await expect(invitePromise).resolves.toMatchObject({ ok: true, newAgentId: "adv3" });
+
+    const promotePromise = clientRef.promoteAsideAdvisor("aside-1", "adv1");
+    const promoteReq = sock.frames("aside_promote").at(-1)!;
+    receive(sock, {
+      type: "aside_result",
+      requestId: promoteReq.requestId,
+      ok: true,
+      asideId: "aside-1",
+      newAgentId: "promoted-1",
+    });
+    await expect(promotePromise).resolves.toMatchObject({ ok: true, newAgentId: "promoted-1" });
+  });
+
+  it("renders fused aside scope strip and bundled quote strip inside ChatComposer", () => {
+    const parent = workspace("w1", {
+      agents: [makeAgent("p1", { name: "Lead", model: "claude-fable-5-1" })],
+    });
+    const advisorA = makeAgent("adv1", {
+      name: "Perseus",
+      model: "antigravity-acp/gemini-3-pro",
+      busy: true,
+      lastStreamAt: 100,
+    });
+    const advisorB = makeAgent("adv2", { name: "Allen", model: "openai-codex/gpt-5.4" });
+    const aside = workspace("aside-1", {
+      agents: [advisorA, advisorB],
+      aside: {
+        parentWorkspaceId: "w1",
+        anchorMessageId: "m1",
+        anchor: { messageId: "m1", author: "Lead", content: "Anchor" },
+        collapsed: false,
+        advisors: {
+          adv1: { agentId: "adv1", presetName: "Perseus", readOnlyEnforcement: "advisory" },
+          adv2: { agentId: "adv2", presetName: "Allen", readOnlyEnforcement: "hard" },
+        },
+        turnCount: 1,
+        latestPreview: "Checking",
+        advisoryReadOnly: true,
+        lastReplyByAdvisor: {},
+        lastReplyByModel: {},
+      },
+    });
+
+    let storeRef!: ComposerDraftStore;
+
+    function ComposerHarness() {
+      const client = useServerClient();
+      const selectedWsId = useRef<string | null>("w1");
+      const dismissRef = useRef<() => void>(() => {});
+      const draftStore = useComposerDraftController({
+        workspaceId: "w1",
+        selectedWsId,
+        hasComposer: true,
+        sealed: false,
+        sendMessage: client.sendMessage,
+        sendAside: client.sendAside,
+        getAsideAnchorMessageId: (id) =>
+          client.getState().asides.find((a) => a.id === id)?.aside?.anchorMessageId,
+        cancelQueued: client.cancelQueued,
+        showError: client.showError,
+        setNotice: () => {},
+        dismissSuggestions: () => dismissRef.current(),
+      });
+      storeRef = draftStore;
+      return (
+        <ChatComposer
+          workspace={parent}
+          draftStore={draftStore}
+          projectSealed={false}
+          showJumpToLatest={false}
+          onJumpToLatest={() => {}}
+          onJumpToMessage={() => {}}
+          onOpenSchedule={() => {}}
+          dismissSuggestionsRef={dismissRef}
+          toasts={null}
+        />
+      );
+    }
+
+    const view = render(
+      <ServerProvider>
+        <ComposerHarness />
+      </ServerProvider>,
+    );
+    const sock = latestSocket();
+    act(() => {
+      sock.open();
+      sock.receive(
+        initFrame([parent], {
+          asides: [aside],
+          config: {
+            presets: [
+              { name: "Shorekeeper", avatar: "avatars/Shorekeeper.jpg", color: "#7DD3FC" },
+              { name: "Perseus", avatar: "avatars/Perseus.jpg", color: "#C0C0C0" },
+            ],
+            models: [
+              { id: "antigravity-acp/gemini-3-pro", label: "gemini 3 pro", backend: "pi" },
+              { id: "openai-codex/gpt-5.4", label: "gpt 5.4", backend: "codex" },
+              { id: "gemini-4-carbon", label: "gemini 4 carbon", backend: "pi" },
+            ],
+            commands: [],
+            hosts: {},
+          },
+        }),
+      );
+    });
+
+    // Enter aside scope: fused dock, model chips (no RO badge inside composer), Stop targets aside-1, @mention includes advisors, presets, and models.
+    act(() => storeRef.enterAsideScope("w1", "aside-1", "adv1"));
+    expect(view.container.querySelector(".composer-dock.fused")).not.toBeNull();
+    expect(view.container.querySelector(".aside-scope-ro")).toBeNull();
+    expect(view.container.querySelector(".aside-scope-dot")).not.toBeNull();
+    expect(view.container.querySelector(".btn-attach")).toBeNull();
+    const textarea = view.container.querySelector<HTMLTextAreaElement>("textarea.chat-input")!;
+    expect(textarea.placeholder).toBe("Reply to Perseus...");
+
+    // StopControl targets aside-1 (not w1) and advisorA.
+    fireEvent.click(view.getByRole("button", { name: "Stop Perseus" }));
+    expect(sock.frames("interrupt").at(-1)).toMatchObject({
+      workspaceId: "aside-1",
+      agentId: "adv1",
+    });
+
+    // Clicking selected advisor toggles off targetAgentId -> generic placeholder.
+    fireEvent.click(view.getByRole("button", { pressed: true }));
+    expect(textarea.placeholder).toBe("Ask aside, or @mention an advisor...");
+
+    // @mention popup includes current advisors, parent agent, presets, and usable models (e.g. @carb -> gemini 4 carbon).
+    fireEvent.change(textarea, { target: { value: "@", selectionStart: 1 } });
+    const mentionNames = [...view.container.querySelectorAll(".mention-name")].map(
+      (n) => n.textContent,
+    );
+    expect(mentionNames).toEqual(["Perseus", "Allen", "Lead", "Shorekeeper", "gemini 4 carbon"]);
+
+    fireEvent.change(textarea, { target: { value: "@carb", selectionStart: 5 } });
+    expect([...view.container.querySelectorAll(".mention-name")].map((n) => n.textContent)).toEqual(
+      ["gemini 4 carbon"],
+    );
+
+    // [+] opens AsideModelList in live mode; unjoined model invites immediately.
+    fireEvent.click(view.getByRole("button", { name: "Add or remove models" }));
+    expect(view.container.querySelector(".aside-model-popup")).not.toBeNull();
+    const carbonBtn = view.getByRole("button", { name: /gemini 4 carbon/i }) as HTMLButtonElement;
+    expect(carbonBtn.disabled).toBe(false);
+    fireEvent.click(carbonBtn);
+    expect(sock.frames("aside_invite").at(-1)).toMatchObject({
+      type: "aside_invite",
+      asideId: "aside-1",
+      advisor: { model: "gemini-4-carbon" },
+    });
+
+    // Escape closes AsideModelList first; second Escape exits aside scope.
+    fireEvent.keyDown(textarea, { key: "Escape" });
+    expect(view.container.querySelector(".aside-model-popup")).toBeNull();
+    expect(view.container.querySelector(".aside-scope-strip")).not.toBeNull();
+    fireEvent.keyDown(textarea, { key: "Escape" });
+    expect(view.container.querySelector(".aside-scope-strip")).toBeNull();
+
+    // Bundled quote strip renders inside fused dock with removable advisor chips and clipped previews.
+    act(() =>
+      storeRef.handleAsideBundleQuote({
+        parentWorkspaceId: "w1",
+        asideId: "aside-1",
+        anchorMessageId: "m1",
+        anchorPreview: "Anchor",
+        sources: [
+          {
+            workspaceId: "aside-1",
+            messageId: "m-a",
+            agentId: "adv1",
+            agentName: "Perseus",
+            content: "Perseus advice",
+          },
+          {
+            workspaceId: "aside-1",
+            messageId: "m-b",
+            agentId: "adv2",
+            agentName: "Allen",
+            content: "Allen advice",
+          },
+        ],
+      }),
+    );
+    expect(view.container.querySelector(".composer-dock.fused .quote-bar-bundle")).not.toBeNull();
+    expect(view.container.querySelectorAll(".quote-bundle-chip")).toHaveLength(2);
+    expect(view.container.querySelectorAll(".quote-bundle-preview")).toHaveLength(2);
+
+    fireEvent.click(view.getByRole("button", { name: "Remove Perseus from quote" }));
+    expect(view.container.querySelectorAll(".quote-bundle-chip")).toHaveLength(1);
+    fireEvent.click(view.getByRole("button", { name: "Remove quote" }));
+    expect(view.container.querySelector(".quote-bar-bundle")).toBeNull();
   });
 });

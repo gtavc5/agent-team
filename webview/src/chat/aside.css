@@ -1,0 +1,456 @@
+.aside-card,
+.aside-collapsed {
+  margin-inline: var(--chat-gutter-x);
+  margin-top: 6px;
+  margin-bottom: 4px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border);
+  font-size: var(--fs-text);
+  line-height: 1.5;
+}
+
+.aside-collapsed {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 13px;
+  border-radius: 10px;
+  font-size: var(--fs-meta);
+  line-height: 18px;
+  color: var(--text-secondary);
+  min-width: 0;
+}
+
+.aside-collapsed-summary {
+  flex: 1;
+  min-width: 0;
+}
+
+.aside-collapsed-title {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.aside-expand-btn {
+  flex-shrink: 0;
+  color: var(--accent-text);
+  font-weight: 500;
+}
+
+.aside-card {
+  position: relative;
+  border-radius: var(--radius-overlay);
+  padding: 10px 13px;
+  transition: border-color var(--motion-quick) var(--ease-out);
+  &.aside-card-scoped {
+    border-color: color-mix(in srgb, var(--accent) 45%, var(--border-strong));
+  }
+}
+
+.aside-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+  min-width: 0;
+}
+
+.aside-card-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.aside-card-label {
+  font-size: var(--fs-meta);
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.aside-capability {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-meta);
+  color: var(--text-muted);
+  &.advisory {
+    color: var(--warning);
+  }
+}
+
+.aside-avatars {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  & > * {
+    border-radius: 50%;
+    box-shadow: 0 0 0 2px var(--bg-secondary);
+  }
+  & > :not(:first-child) {
+    margin-left: -6px;
+  }
+}
+
+.aside-card-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  min-width: 0;
+}
+
+.aside-quote-bundle-btn {
+  color: var(--accent-text);
+  font-weight: 500;
+  white-space: nowrap;
+  &:disabled {
+    color: var(--text-muted);
+  }
+}
+
+.aside-stop-btn {
+  color: var(--error);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.aside-collapse-btn {
+  white-space: nowrap;
+}
+
+.aside-card-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.aside-fold-wrap {
+  display: flex;
+  flex-direction: column;
+}
+
+.aside-fold-head {
+  display: flex;
+  align-items: center;
+}
+
+.aside-fold-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 0;
+  color: var(--text-muted);
+  font-size: var(--fs-meta);
+  line-height: 18px;
+  &:hover {
+    color: var(--text-primary);
+  }
+}
+
+.aside-fold-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.aside-load-older-btn {
+  align-self: flex-start;
+  padding: 2px 6px;
+  margin-bottom: 2px;
+  color: var(--text-muted);
+  font-size: var(--fs-meta);
+  line-height: 18px;
+  &:hover:not(:disabled) {
+    color: var(--text-primary);
+  }
+  &:disabled {
+    opacity: 0.6;
+  }
+}
+
+.aside-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 5px 0;
+  color: var(--text-muted);
+  font-size: var(--fs-tag);
+  line-height: 16px;
+  text-align: center;
+  &::before,
+  &::after {
+    content: "";
+    flex: 1;
+    height: 1px;
+    background: var(--border);
+  }
+  & > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 85%;
+  }
+}
+
+.aside-turn {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 5px 0;
+  min-width: 0;
+  &:is(:hover, :focus-within) .aside-turn-actions {
+    opacity: 1;
+  }
+}
+
+.aside-turn-gutter {
+  flex-shrink: 0;
+  width: 22px;
+  padding-top: 1px;
+}
+
+.aside-avatar-user {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--accent-solid);
+  color: var(--on-solid);
+  font-size: var(--fs-tag);
+  font-weight: 600;
+  overflow: hidden;
+  & img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    border-radius: 50%;
+  }
+}
+
+.aside-turn-body {
+  flex: 1;
+  min-width: 0;
+  position: relative;
+}
+
+.aside-turn-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 2px;
+  min-width: 0;
+}
+
+.aside-turn-author {
+  font-size: var(--fs-text);
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.aside-advisor-trigger {
+  font-size: var(--fs-text);
+  font-weight: 600;
+  text-align: left;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  &:hover {
+    text-decoration: underline;
+  }
+}
+
+.aside-turn-model,
+.aside-turn-time {
+  font-size: var(--fs-tag);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.aside-turn-model {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.aside-turn-time {
+  flex-shrink: 0;
+}
+
+.aside-turn-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  opacity: 0;
+  transition: opacity var(--motion-fade) var(--ease-out);
+  &:focus-within {
+    opacity: 1;
+  }
+  & :is(.btn-quote, .btn-copy-message, .aside-turn-more) {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: auto;
+    min-width: 22px;
+    height: 22px;
+    padding: 0 4px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-muted);
+    font-size: var(--fs-meta);
+    line-height: 1;
+    opacity: 1;
+    &:hover:not(:disabled) {
+      color: var(--accent-text);
+      background: var(--bg-hover);
+    }
+  }
+  & .btn-copy-message .icon {
+    width: 13px;
+    height: 13px;
+  }
+}
+
+.aside-advisor-menu-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.aside-advisor-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: var(--z-float);
+  min-width: 190px;
+  max-width: min(260px, calc(100vw - 32px));
+  padding: 4px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  &.left-aligned {
+    right: auto;
+    left: 0;
+  }
+}
+
+.aside-advisor-menu-sep {
+  height: 1px;
+  margin: 3px 6px;
+  background: var(--border);
+}
+
+.aside-advisor-menu-item {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  text-align: left;
+  font-size: var(--fs-meta);
+  color: var(--text-primary);
+  &:hover:not(:disabled) {
+    background: var(--bg-hover);
+  }
+  &.promote {
+    color: var(--accent-text);
+    font-weight: 500;
+  }
+}
+
+.aside-turn-content {
+  min-width: 0;
+  color: var(--text-body);
+}
+
+.aside-turn-queued {
+  font-size: var(--fs-tag);
+  color: var(--warning);
+}
+
+/* Nested flatness (UI_ZEN): strip inner background tints inside aside cards. */
+.aside-card
+  :is(
+    .step-group,
+    .events-list,
+    .step-group-body,
+    .event,
+    .event-detail,
+    .subagent-item,
+    .subagent-details,
+    .subagent-prompt,
+    .subagent-summary,
+    .banner
+  ) {
+  background: transparent;
+}
+
+/* Hand-off dialog */
+.ap-agent.aside-promote-agent {
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+  & .ap-agent-name {
+    font-size: var(--fs-name);
+  }
+}
+
+.aside-promote-cost {
+  font-size: var(--fs-text);
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.aside-promote-warning {
+  margin-top: 8px;
+  color: var(--warning);
+  font-size: var(--fs-meta);
+  line-height: 1.45;
+}
+
+.aside-promote-error {
+  margin-top: 8px;
+  font-size: var(--fs-meta);
+  color: var(--error);
+}
+
+@media (hover: none) {
+  .aside-turn-actions {
+    opacity: 1;
+  }
+}
+
+@media (max-width: 768px), (max-height: 500px) {
+  .aside-card,
+  .aside-collapsed {
+    padding-inline: 10px;
+  }
+  .aside-card-header {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+  .aside-turn {
+    gap: 6px;
+  }
+  .aside-turn-actions :is(.btn-quote, .btn-copy-message, .aside-turn-more) {
+    min-width: 28px;
+    min-height: 24px;
+  }
+}

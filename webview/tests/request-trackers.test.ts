@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
+  AsideResultTracker,
   CancelQueuedTracker,
   ScheduleCreateTracker,
   SteerQueuedTracker,
@@ -93,4 +94,34 @@ it("TraceTracker rejects string requestIds and non-array events, and accepts fre
   expect(tracker.deliver(page(String(fresh)))).toBe(false);
   expect(tracker.deliver(page(fresh))).toBe(true);
   expect(receive).toHaveBeenCalledExactlyOnceWith(page(fresh));
+});
+
+it("AsideResultTracker resolves results, rejects errors/disconnects, and times out cleanly", () => {
+  const tracker = new AsideResultTracker();
+  const [resolved, rejected, timedOut, disconnected] = [vi.fn(), vi.fn(), vi.fn(), vi.fn()];
+  const id1 = tracker.nextId();
+  const id2 = tracker.nextId();
+  const id3 = tracker.nextId();
+  const id4 = tracker.nextId();
+  tracker.track(id1, resolved);
+  tracker.track(id2, rejected);
+  tracker.track(id3, timedOut, 5_000);
+  tracker.track(id4, disconnected);
+
+  tracker.resolve(id1, { ok: true, asideId: "ws-aside-1" });
+  tracker.reject(id2, "Aside rejected");
+  vi.advanceTimersByTime(5_000);
+  tracker.failAll();
+
+  expect(resolved).toHaveBeenCalledExactlyOnceWith({ ok: true, asideId: "ws-aside-1" });
+  expect(rejected).toHaveBeenCalledExactlyOnceWith({ ok: false, error: "Aside rejected" });
+  expect(timedOut).toHaveBeenCalledExactlyOnceWith({
+    ok: false,
+    error: "Aside request timed out.",
+  });
+  expect(disconnected).toHaveBeenCalledExactlyOnceWith({
+    ok: false,
+    error: "Connection lost before aside confirmation.",
+  });
+  expect(vi.getTimerCount()).toBe(0);
 });

@@ -62,10 +62,16 @@ function expendablePrefix(messages: Message[]): { count: number; bytes: number }
   return prefix;
 }
 
+function isActiveOrActiveChild(workspace: Workspace, activeId: string | null): boolean {
+  if (!activeId) return false;
+  return workspace.id === activeId || workspace.aside?.parentWorkspaceId === activeId;
+}
+
 export function inactiveTranscriptBytes(workspaces: Workspace[], activeId: string | null): number {
   return workspaces.reduce(
     (bytes, workspace) =>
-      bytes + (workspace.id === activeId ? 0 : expendablePrefix(workspace.messages).bytes),
+      bytes +
+      (isActiveOrActiveChild(workspace, activeId) ? 0 : expendablePrefix(workspace.messages).bytes),
     0,
   );
 }
@@ -81,14 +87,18 @@ export function retainInactiveTranscripts(
 ): Workspace[] {
   const rank = new Map(oldestToNewest.map((id, i) => [id, i]));
   const candidates = workspaces.flatMap((workspace, index) => {
-    if (workspace.id === activeId) return [];
+    if (isActiveOrActiveChild(workspace, activeId)) return [];
     const { count, bytes } = expendablePrefix(workspace.messages);
     return bytes === 0 ? [] : [{ workspace, index, count, bytes }];
   });
   let bytes = candidates.reduce((sum, entry) => sum + entry.bytes, 0);
   if (bytes <= budget) return workspaces;
 
-  candidates.sort((a, b) => (rank.get(a.workspace.id) ?? -1) - (rank.get(b.workspace.id) ?? -1));
+  candidates.sort(
+    (a, b) =>
+      (rank.get(a.workspace.aside?.parentWorkspaceId ?? a.workspace.id) ?? -1) -
+      (rank.get(b.workspace.aside?.parentWorkspaceId ?? b.workspace.id) ?? -1),
+  );
   const retained = workspaces.slice();
   for (const { workspace, index, count, bytes: cost } of candidates) {
     const messages = workspace.messages.slice(count);
