@@ -298,12 +298,31 @@ export class Workspace {
     return true;
   }
 
+  get deployBusyReason(): string | undefined {
+    if (this.disposed) return undefined;
+    if (this.hasPendingDialogs) return "pending_dialog";
+    if (!this.isIdle) {
+      if (
+        this.messages.some(
+          (m) => m.status === "streaming" || m.status === "starting" || m.status === "dispatching",
+        )
+      )
+        return "active_turn";
+      return this.messages.some((m) => m.status === "queued") ? "queued_messages" : "agent_busy";
+    }
+    if (!this.isQuiet) {
+      const now = Date.now();
+      return [...this.agents.values()].some((a) => isAgentHeld(a.dispatch.hold, now))
+        ? "rate_limit_hold"
+        : "background_task";
+    }
+    return [...this.agents.values()].some((entry) => entry.session.deployBusy || entry.session.wake)
+      ? "session_busy"
+      : undefined;
+  }
+
   get deployBusy(): boolean {
-    if (this.disposed) return false;
-    if (!this.isQuiet || this.hasPendingDialogs) return true;
-    return [...this.agents.values()].some(
-      (entry) => entry.session.deployBusy || entry.session.wake,
-    );
+    return this.deployBusyReason !== undefined;
   }
 
   async retireIdleProcesses(signal: AbortSignal): Promise<void> {
@@ -565,7 +584,9 @@ export class Workspace {
         ? {
             queuedFor: msg.queuedFor ?? null,
             steering: msg.steering ?? false,
-            ...(canPromoteQueued(msg) && { canPromote: true }),
+            ...(canPromoteQueued(msg, { unreported: this.projectLink?.unreported }) && {
+              canPromote: true,
+            }),
             ...(msg.pendingDelivery && { pendingDelivery: msg.pendingDelivery }),
           }
         : undefined;
@@ -1885,7 +1906,7 @@ export class Workspace {
     return this.dispatcher.promoteQueuedToCurrentTurn(messageId, expectedTurnId);
   }
 
-  cancelQueued(messageId: string, evenSteered = false): boolean {
+  cancelQueued(messageId: string, evenSteered: boolean | "unclaimed" = false): boolean {
     return this.dispatcher.cancelQueued(messageId, evenSteered);
   }
 
@@ -1933,7 +1954,7 @@ export class Workspace {
     const entry = this.agents.get(agentId);
     if (!entry) return;
     this.cb?.onLeadStop?.(this, agentId);
-    this.abortEntry(entry, "user", agentId);
+    this.abortEntry(entry, "user");
     if (this.projectLink?.role === "worker") this.cb?.onSaveNow?.();
   }
 
@@ -1947,18 +1968,13 @@ export class Workspace {
     if (by === "user" && this.projectLink?.role === "worker") this.cb?.onSaveNow?.();
   }
 
-  private abortEntry(
-    entry: AgentEntry,
-    by: NonNullable<TurnInput["stopped"]>,
-    agentId?: string,
-  ): void {
+  private abortEntry(entry: AgentEntry, by: NonNullable<TurnInput["stopped"]>): void {
     const busy = this.hasWork(entry);
     if (by !== "restart")
       this.dispatcher.cancelOpeningPrompt(
         entry,
         by === "lead" ? "Cancelled by project lead" : "Cancelled by user",
       );
-    if (by === "user") this.dispatcher.dropQueuedLeadFor(agentId ?? entry.info.id);
     if (busy && entry.turns.input) entry.turns.input.stopped = by;
     entry.session.abort();
     this.finalizeAbort(entry, busy, by);
@@ -2001,9 +2017,9 @@ export class Workspace {
     const inputBefore = entry.turns.input;
     const msgBefore = entry.live.currentMsg?.id;
     if (this.projectLink?.role === "worker") {
-      // Codex can return unread steers before its interrupted result, and
-      // Pi can stop before producing any result. Fence both before the call.
-      this.dispatcher.dropQueuedLeadFor(agentId);
+      // Pi can stop before producing any result, and Codex can emit unread steers
+      // before its interrupted result. Fence the user stop before the call while
+      // leaving queued Lead messages intact.
       entry.turns.pendingFailures = [];
       if (session.isRunning && inputBefore) inputBefore.stopped = "user";
       this.cb?.onSaveNow?.();

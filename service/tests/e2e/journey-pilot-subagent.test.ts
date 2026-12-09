@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { type AnonCorpus } from "../../../scripts/export-anon-corpus";
+import { type AnonCorpus } from "../../../scripts/dev/export-anon-corpus";
 import { TRACE_MAX_BYTES, TRACE_MAX_EVENTS } from "../../../shared/subagent-trace";
 import { ProjectStore } from "../../src/project/store";
 import { PiRpcClient } from "../../src/session/pi-rpc";

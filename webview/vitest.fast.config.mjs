@@ -1,4 +1,4 @@
-import { workerSlots } from "../scripts/test-resources.mjs";
+import { workerSlots } from "../scripts/dev/test-resources.mjs";
 import { BaseSequencer } from "vitest/node";
 import unit from "./vitest.config.ts";
 
@@ -22,7 +22,7 @@ export default {
     sequence: { sequencer: FastSequencer },
     maxWorkers: Math.max(1, Math.min(5, Math.ceil(workerSlots() / 2))),
     include: [
-      "tests/{app,client-store,dialog-frame,docs-contract,events,lazy-overlay,liveness,markdown-images,pi-project-ui,queue-cancel-restore,queue-journey,render-isolation,request-trackers,stream,subagent-trace-recording,transcript-recording,transcript-window,viewport,ui}.test.{ts,tsx}",
+      "tests/{app,client-store,dialog-frame,docs-contract,events,lazy-files-panel,lazy-overlay,liveness,markdown-images,pi-project-ui,plan-source,queue-cancel-restore,queue-journey,raw-panel,render-isolation,request-trackers,stream,subagent-trace-recording,transcript-recording,transcript-window,viewport,ui}.test.{ts,tsx}",
     ],
     tagsFilter: ["!history-stress && !app-detail"],
   },

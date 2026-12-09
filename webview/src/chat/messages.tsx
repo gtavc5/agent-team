@@ -1,9 +1,9 @@
 import { originLabel } from "../workspace/originLabel";
 import { useT } from "../ui/i18n/chat";
-import { memo, useContext, useMemo } from "react";
+import { memo, useContext, useMemo, useState } from "react";
 import { DEFAULT_USER, type AgentInfo, type Message, type MessageOrigin } from "../domain/client";
 import { copySelectionAsMarkdown } from "../ui/clipboard";
-import { imageDownloadLink } from "../ui/downloadUrl";
+import { ImageLightbox } from "./ImageLightbox";
 import { formatFullDateTime, formatMessageTime } from "../ui/format";
 import { isImageAvatar } from "../workspace/avatar";
 import { AgentHeading, MessageStatus, ReplyAvatar } from "./AgentMessageHeader";
@@ -12,6 +12,7 @@ import { SessionLinkContext } from "./TimelineBanners";
 import { timelineBlocks } from "./events";
 import { LocalDayContext, parseLocalDayKey } from "./localDay";
 import { MdBlock, StreamingMdBlock } from "./markdown";
+import type { RawBlock, RawViewRequest } from "../ui/planSource";
 import { TranscriptChoiceScope } from "./transcriptChoices";
 
 import { TurnRunningContext } from "./EventItem";
@@ -28,16 +29,56 @@ export { StepGroup } from "./StepTimeline";
 export { BannerItem, SessionLinkContext } from "./TimelineBanners";
 export { SubAgentItem } from "./TimelineCards";
 
+function MessageImages({ images }: { images: NonNullable<Message["images"]> }) {
+  const [active, setActive] = useState<{ name: string; url: string } | null>(null);
+  return (
+    <div className="msg-images">
+      {images.map((img, i) =>
+        img.url ? (
+          <button
+            key={i}
+            type="button"
+            className="msg-image-btn"
+            aria-label={img.name ? undefined : "Preview image"}
+            onClick={() => setActive(img)}
+          >
+            <img src={img.url} alt={img.name} />
+          </button>
+        ) : (
+          <img key={i} src={img.url} alt={img.name} />
+        ),
+      )}
+      {active && (
+        <ImageLightbox
+          src={active.url}
+          alt={active.name}
+          suggestedName={active.name}
+          onClose={() => setActive(null)}
+        />
+      )}
+    </div>
+  );
+}
+
 export function workerReportPrefix(content: string): string | undefined {
   return /^(Finished|Progress):(?=\r?\n|$)/.exec(content)?.[0];
 }
 
-function renderMentionContent(content: string, agents: AgentInfo[], workerAgent?: AgentInfo) {
+function renderMentionContent(
+  content: string,
+  agents: AgentInfo[],
+  workerAgent?: AgentInfo,
+  onOpenRaw?: (block: RawBlock, opener: HTMLElement) => void,
+) {
   const match = content.match(/^@(\S+)(\s+|$)/);
   if (!match) {
     const workerPrefix = workerAgent && workerReportPrefix(content);
     return (
-      <MdBlock workerAgent={workerPrefix ? workerAgent : undefined} workerPrefix={workerPrefix}>
+      <MdBlock
+        onOpenRaw={onOpenRaw}
+        workerAgent={workerPrefix ? workerAgent : undefined}
+        workerPrefix={workerPrefix}
+      >
         {content}
       </MdBlock>
     );
@@ -57,7 +98,7 @@ function renderMentionContent(content: string, agents: AgentInfo[], workerAgent?
       >
         @{mentionName}
       </span>
-      {rest && <MdBlock>{rest}</MdBlock>}
+      {rest && <MdBlock onOpenRaw={onOpenRaw}>{rest}</MdBlock>}
     </>
   );
 }
@@ -102,6 +143,7 @@ export const MessageItem = memo(function MessageItem({
   onOpenWorkspace,
   onMentionAgent,
   isTurnTail = true,
+  onOpenRaw,
 }: {
   msg: Message;
   agents: AgentInfo[];
@@ -112,6 +154,7 @@ export const MessageItem = memo(function MessageItem({
   hasReply?: boolean;
   onStartingRow?: (row: HTMLDivElement | null) => void;
   onOpenWorkspace?: (workspaceId: string) => void;
+  onOpenRaw?: (request: RawViewRequest) => void;
   onQuote?: (msg: Message) => void;
   workspaceId?: string;
   onJumpToMessage?: (messageId: string) => void;
@@ -160,6 +203,21 @@ export const MessageItem = memo(function MessageItem({
       ? agents.find((a) => a.id === msg.queuedFor)
       : undefined;
   const steerTurnId = queued && target?.steerTurnId;
+  const from = isUser ? msg.from : undefined;
+  const agent = !isUser ? agents.find((a) => a.id === msg.agentId) : undefined;
+  const sender = isUser ? (from ? originLabel(from) : user.name) : (agent?.name ?? "Agent");
+  const time = formatMessageTime(
+    msg.timestamp,
+    localDayKey ? parseLocalDayKey(localDayKey) : Date.now(),
+  );
+  const openMessageRaw = useMemo(
+    () =>
+      onOpenRaw
+        ? (block: RawBlock, opener: HTMLElement) =>
+            onOpenRaw({ block, messageId: msg.id, sender, time, opener })
+        : undefined,
+    [onOpenRaw, msg.id, sender, time],
+  );
 
   if (msg.kind === "system") {
     // Older transcripts stored a generated second row for the same uncertain input.
@@ -180,8 +238,6 @@ export const MessageItem = memo(function MessageItem({
     );
   }
 
-  const from = isUser ? msg.from : undefined;
-  const agent = !isUser ? agents.find((a) => a.id === msg.agentId) : undefined;
   const streaming = msg.status === "streaming";
   const showMentionAction =
     !isUser && !streaming && !!agent && agents.length > 1 && isTurnTail && !!onMentionAgent;
@@ -207,10 +263,6 @@ export const MessageItem = memo(function MessageItem({
   const liveBlock = headerLiveSince != null ? (msg.liveThinking ?? "") : msg.closingThinking;
   const tailBlocks = tailAt >= 0 ? timelineBlocks(segments[tailAt].events) : [];
 
-  const time = formatMessageTime(
-    msg.timestamp,
-    localDayKey ? parseLocalDayKey(localDayKey) : Date.now(),
-  );
   const timeTitle = formatFullDateTime(msg.timestamp);
 
   const actions = (
@@ -348,24 +400,7 @@ export const MessageItem = memo(function MessageItem({
               />
             )}
 
-            {msg.images && msg.images.length > 0 && (
-              <div className="msg-images">
-                {msg.images.map((img, i) => {
-                  const link = imageDownloadLink(img.url, img.name);
-                  if (!link) return <img key={i} src={img.url} alt={img.name} />;
-                  return (
-                    <a
-                      key={i}
-                      href={link.href}
-                      download={link.download}
-                      {...(link.external && { target: "_blank", rel: "noopener noreferrer" })}
-                    >
-                      <img src={img.url} alt={img.name} />
-                    </a>
-                  );
-                })}
-              </div>
-            )}
+            {msg.images && msg.images.length > 0 && <MessageImages images={msg.images} />}
 
             {isUser
               ? msg.content && (
@@ -374,6 +409,7 @@ export const MessageItem = memo(function MessageItem({
                       msg.content,
                       agents,
                       from?.role === "worker" ? workerAgent : undefined,
+                      openMessageRaw,
                     )}
                   </div>
                 )
@@ -384,9 +420,9 @@ export const MessageItem = memo(function MessageItem({
                         <TranscriptChoiceScope id={`segment:${si}`}>
                           {seg.text &&
                             (streaming ? (
-                              <StreamingMdBlock>{seg.text}</StreamingMdBlock>
+                              <StreamingMdBlock excerpt>{seg.text}</StreamingMdBlock>
                             ) : (
-                              <MdBlock>{seg.text}</MdBlock>
+                              <MdBlock onOpenRaw={openMessageRaw}>{seg.text}</MdBlock>
                             ))}
                           {(seg.events.length > 0 || si === tailAt) && (
                             <StepTimeline

@@ -4,7 +4,7 @@ import { message } from "./helpers/fixtures";
 import { bootProjectApp, cliceProject, cliceSessions, stubAppSocket } from "./helpers/projectApp";
 import { deferred } from "./helpers/deferred";
 import { directory, textFile, jsonReply } from "./helpers/fileFixtures";
-import { flushEffects } from "./helpers/appTestKit";
+import { flushEffects, flushLazyFilesPanel } from "./helpers/appTestKit";
 
 const now = Date.now();
 const { lead, worker } = cliceSessions(now);
@@ -82,8 +82,8 @@ it("routes a repeated file link to the selected session and ignores its retired 
   const app = boot();
   app.history("lead", [message("ref", { content: "Read `src/a.ts`.", timestamp: now })]);
   const link = await app.findByText("src/a.ts");
-  await flushEffects(() => fireEvent.click(link));
-  await flushEffects(() => fireEvent.click(link));
+  await flushLazyFilesPanel(() => fireEvent.click(link));
+  await flushLazyFilesPanel(() => fireEvent.click(link));
   expect(reads).toHaveBeenCalledTimes(2);
   expect(panel().textContent).toContain("new body");
   await flushEffects(() => late.resolve(contents("old body")));

@@ -37,4 +37,4 @@ export async function deploySocket(base: string, reply: (command: string) => unk
   return calls;
 }
 
-export { controlRequest as rpc } from "../../../../scripts/deploy-controller.ts";
+export { controlRequest as rpc } from "../../../../scripts/ops/deploy.ts";

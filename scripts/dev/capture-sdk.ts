@@ -1,0 +1,392 @@
+// Record a snap fixture against the real backend: runs the fixture's steps
+// (service/tests/snap/<backend>/<name>.ts) and writes the raw SDK frames,
+// interleaved with step markers, to <name>.jsonl next to it.
+//
+// Usage: npm run capture -- codex <name...>
+//
+// Every run is a real session on the user's account. Bursts of sessions
+// risk an account ban: at most a few fixtures per run, one at a time, with
+// a pause between them. Never loop this.
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import { capturePi } from "./capture-pi.ts";
+import { writeJsonl } from "./capture-io.ts";
+import http from "node:http";
+import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { REPO_ROOT as ROOT } from "./script-paths.mjs";
+import {
+  type Entry,
+  type Fixture,
+  type Header,
+  type Step,
+  DEFAULT_MODEL,
+  RECORD_CWD,
+  tapeTrim,
+} from "../../service/tests/snap/fixture.ts";
+import {
+  AppServerClient,
+  spawnAppServer,
+  type Transport,
+} from "../../service/src/session/codex-rpc.ts";
+import { codexBinary } from "../../service/src/config/codex-binary.ts";
+
+const SNAP = path.join(ROOT, "service", "tests", "snap");
+const PAUSE_MS = 30_000;
+const MAX_PER_RUN = 4;
+// A request can hang ~2 min before the CLI times it out and retries.
+const STEP_DEADLINE_MS = 300_000;
+
+class Tape {
+  entries: Entry[] = [];
+  private t0 = Date.now();
+  add(e: Omit<Entry, "t">): void {
+    this.entries.push({ t: Date.now() - this.t0, ...e } as Entry);
+  }
+  frame(f: unknown): void {
+    this.add({ frame: tapeTrim(f) });
+  }
+}
+
+// What a recording must not carry: the account's identity and the machine's.
+const REDACT = new Set(["email", "accountId", "installationId", "serverName"]);
+function redact(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(redact);
+  if (v && typeof v === "object") {
+    const o: Record<string, unknown> = {};
+    for (const [k, val] of Object.entries(v)) o[k] = REDACT.has(k) ? "<redacted>" : redact(val);
+    return o;
+  }
+  return v;
+}
+
+// The session's own connection to `codex app-server`, every line both ways
+// on the tape.
+function tapedAppServer(tape: Tape, args: string[], ended: () => boolean): Transport {
+  const t = spawnAppServer({ cwd: RECORD_CWD, args });
+  return {
+    write: (m) => {
+      tape.add({ sent: tapeTrim(m) });
+      t.write(m);
+    },
+    onMessage: (cb) =>
+      t.onMessage((m) => {
+        tape.frame(redact(m));
+        cb(m);
+      }),
+    onClose: (cb) =>
+      t.onClose((reason) => {
+        if (!ended()) tape.add({ error: reason });
+        tape.add({ close: true });
+        cb(reason);
+      }),
+    close: () => t.close(),
+  };
+}
+
+function codexDriver(tape: Tape, model: string, fixture: Fixture, api?: { url: string }) {
+  const version = execFileSync(codexBinary(), ["--version"], { encoding: "utf-8" }).trim();
+  // The stand-in is a provider of its own, whatever the user's config.toml
+  // picks; the ChatGPT login still signs its requests.
+  const args = api
+    ? [
+        "-c",
+        'model_provider="capture"',
+        "-c",
+        `model_providers.capture={ name = "capture", base_url = "${api.url}", wire_api = "responses", requires_openai_auth = true, supports_websockets = false }`,
+      ]
+    : [];
+  const tools = fixture.tools ?? [];
+  const namespaces = new Map<string, typeof tools>();
+  for (const t of tools) {
+    if (!t.namespace) continue;
+    namespaces.set(t.namespace, [...(namespaces.get(t.namespace) ?? []), t]);
+  }
+  const spec = (t: (typeof tools)[number]) => ({
+    type: "function",
+    name: t.name,
+    description: t.description,
+    inputSchema: t.inputSchema,
+  });
+  const dynamicTools = [
+    ...tools.filter((t) => !t.namespace).map(spec),
+    ...[...namespaces].map(([name, ts]) => ({
+      type: "namespace",
+      name,
+      description: `The ${name} tools.`,
+      tools: ts.map(spec),
+    })),
+  ];
+
+  let server: { client: AppServerClient; closed: Promise<void>; ended: boolean } | null = null;
+  let threadId: string | null = null;
+  let turnId: string | null = null;
+  let completed = 0;
+  let steers = 0;
+  let lastAt = Date.now();
+  let seen: string[] = [];
+
+  const onNotification = (method: string, p: Record<string, unknown>) => {
+    lastAt = Date.now();
+    seen.push(JSON.stringify({ method, params: p }));
+    // A subagent's turns run on threads of their own.
+    if (p.threadId !== threadId) return;
+    if (method === "turn/started") turnId = (p.turn as { id: string }).id;
+    if (method === "turn/completed") {
+      turnId = null;
+      completed++;
+    }
+  };
+  const onRequest = (method: string, p: Record<string, unknown>): Promise<unknown> => {
+    lastAt = Date.now();
+    seen.push(JSON.stringify({ method, params: p }));
+    if (method !== "item/tool/call") {
+      return Promise.reject(new Error(`the recorder does not handle ${method}`));
+    }
+    const tool = tools.find(
+      (t) => t.name === p.tool && (t.namespace ?? null) === (p.namespace ?? null),
+    );
+    return Promise.resolve({
+      contentItems: [{ type: "inputText", text: tool?.reply ?? "unknown tool" }],
+      success: tool ? (tool.success ?? true) : false,
+    });
+  };
+
+  const ensure = async (): Promise<AppServerClient> => {
+    if (server) return server.client;
+    let close!: () => void;
+    const s = {
+      client: null as unknown as AppServerClient,
+      closed: new Promise<void>((r) => (close = r)),
+      ended: false,
+    };
+    s.client = new AppServerClient(
+      tapedAppServer(tape, args, () => s.ended),
+      {
+        notification: onNotification,
+        request: onRequest,
+        close: () => {
+          if (server === s) server = null;
+          turnId = null;
+          close();
+        },
+      },
+    );
+    server = s;
+    await s.client.initialize();
+    // What CodexSession sends, at the standard tier whatever config.toml says.
+    const thread = {
+      cwd: RECORD_CWD,
+      model,
+      sandbox: "danger-full-access",
+      approvalPolicy: "never",
+      serviceTier: "default",
+      ...fixture.options,
+    };
+    const res = threadId
+      ? await s.client.request<{ thread: { id: string } }>("thread/resume", {
+          threadId,
+          ...thread,
+          excludeTurns: true,
+        })
+      : await s.client.request<{ thread: { id: string } }>("thread/start", {
+          ...thread,
+          ...(tools.length && {
+            developerInstructions: "Panel tools of a recorded fixture.",
+            dynamicTools,
+          }),
+        });
+    threadId = res.thread.id;
+    return s.client;
+  };
+
+  return {
+    async send(text: string) {
+      const client = await ensure();
+      const input = [{ type: "text", text, text_elements: [] }];
+      seen = [];
+      if (turnId) {
+        await client.request("turn/steer", {
+          threadId,
+          input,
+          expectedTurnId: turnId,
+          clientUserMessageId: `steer-${++steers}`,
+        });
+        return;
+      }
+      completed = 0;
+      // Low effort at the standard tier, whatever config.toml says: a
+      // recording needs the frames, not the model's best.
+      const res = await client.request<{ turn: { id: string } }>("turn/start", {
+        threadId,
+        input,
+        summary: "detailed",
+        effort: "low",
+        serviceTier: "default",
+      });
+      if (completed === 0) turnId = res.turn.id;
+    },
+    async wait(until: Extract<Step, { op: "wait" }>["for"]) {
+      if (typeof until === "number") return sleep(until);
+      const deadline = Date.now() + STEP_DEADLINE_MS;
+      while (Date.now() < deadline) {
+        const quiet = Date.now() - lastAt;
+        if (typeof until === "object" && seen.some((f) => f.includes(until.frame))) return;
+        if (until === "result" && completed > 0 && !turnId && quiet > 300) return;
+        if (until === "idle" && completed > 0 && !turnId && quiet > 4000) return;
+        if (!server && typeof until !== "object") return;
+        await sleep(200);
+      }
+      throw new Error(`wait(${JSON.stringify(until)}) timed out`);
+    },
+    async end() {
+      const s = server;
+      if (!s) return;
+      s.ended = true;
+      s.client.close();
+      await s.closed;
+    },
+    async abort() {
+      if (server && turnId) await server.client.request("turn/interrupt", { threadId, turnId });
+    },
+    async interrupt() {
+      if (!server || !turnId) return tape.add({ control: { op: "interrupt", error: "no turn" } });
+      await server.client.request("turn/interrupt", { threadId, turnId });
+    },
+    async compact() {
+      const client = await ensure();
+      completed = 0;
+      await client.request("thread/compact/start", { threadId });
+    },
+    cli: version,
+  };
+}
+
+// Refuses every Responses request as a spent Codex limit does: a 429 whose
+// body names usage_limit_reached, with the x-codex-* rate-limit headers
+// (names from the codex binary; the body's fields are the documented ones,
+// not seen from the real backend).
+async function codexUsageLimitApi(): Promise<{ url: string; close(): void }> {
+  const resetsAt = Math.ceil(Date.now() / 600_000) * 600 + 1800;
+  const server = http.createServer((req, res) => {
+    console.log(`api: ${req.method} ${req.url}`);
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(429, {
+        "content-type": "application/json",
+        "x-codex-primary-used-percent": "100",
+        "x-codex-primary-window-minutes": "300",
+        "x-codex-primary-reset-at": String(resetsAt),
+        "x-codex-secondary-used-percent": "41",
+        "x-codex-secondary-window-minutes": "10080",
+        "x-codex-secondary-reset-at": String(resetsAt + 6 * 86400),
+      });
+      res.end(
+        JSON.stringify({
+          error: {
+            type: "usage_limit_reached",
+            message: "The usage limit has been reached",
+            plan_type: "pro",
+            resets_at: resetsAt,
+            resets_in_seconds: resetsAt - Math.floor(Date.now() / 1000),
+          },
+        }),
+      );
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const { port } = server.address() as { port: number };
+  return { url: `http://127.0.0.1:${port}`, close: () => server.close() };
+}
+
+// --- run --------------------------------------------------------------------
+
+function materialize(files: Fixture["files"]): void {
+  fs.mkdirSync(RECORD_CWD, { recursive: true });
+  for (const [rel, content] of Object.entries(files ?? {})) {
+    const file = path.join(RECORD_CWD, rel);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    if (typeof content === "string") fs.writeFileSync(file, content);
+    else fs.writeFileSync(file, Buffer.from(content.base64, "base64"));
+  }
+}
+
+async function record(name: string): Promise<void> {
+  const backend = "codex";
+  const file = path.join(SNAP, backend, `${name}.ts`);
+  const fixture = ((await import(file)) as { default: Fixture }).default;
+  const model = fixture.model ?? DEFAULT_MODEL[backend];
+  materialize(fixture.files);
+  const tape = new Tape();
+  const api = fixture.api === "usage-limit" ? await codexUsageLimitApi() : undefined;
+  const driver = codexDriver(tape, model, fixture, api);
+  const run = async (step: Step) => {
+    switch (step.op) {
+      case "send":
+        return driver.send(step.text);
+      case "wait":
+        return driver.wait(step.for);
+      case "end":
+        return driver.end();
+      case "abort":
+        return driver.abort();
+      case "interrupt":
+        return driver.interrupt();
+      case "compact":
+        return driver.compact();
+    }
+  };
+  // A failed run still leaves its tape (as <name>.failed.jsonl), so the
+  // session it cost is not wasted.
+  let failure: Error | undefined;
+  try {
+    for (const [i, step] of fixture.steps.entries()) {
+      tape.add({ step: { i, ...step } });
+      await run(step);
+    }
+  } catch (e) {
+    failure = e instanceof Error ? e : new Error(JSON.stringify(e));
+    tape.add({ error: failure.message });
+  }
+  try {
+    await driver.end();
+  } catch (e) {
+    failure ??= e instanceof Error ? e : new Error(JSON.stringify(e));
+    tape.add({ error: failure.message });
+  }
+  api?.close();
+  const header: Header = {
+    backend,
+    fixture: name,
+    description: fixture.description,
+    model,
+    cli: driver.cli,
+    recordedAt: new Date().toISOString(),
+  };
+  const out = path.join(SNAP, backend, failure ? `${name}.failed.jsonl` : `${name}.jsonl`);
+  writeJsonl(out, [{ header }, ...tape.entries]);
+  console.log(`${backend}/${name}: ${tape.entries.length} entries -> ${path.relative(ROOT, out)}`);
+  if (failure) throw failure;
+}
+
+const [backend, ...names] = process.argv.slice(2);
+if (backend === "pi") {
+  await capturePi(names, SNAP);
+  process.exit(0);
+}
+if (backend !== "codex" || names.length === 0) {
+  console.error("usage: npm run capture -- codex <name...>");
+  process.exit(2);
+}
+if (names.length > MAX_PER_RUN) {
+  console.error(`too many fixtures (${names.length}); record at most ${MAX_PER_RUN} per run`);
+  process.exit(2);
+}
+for (const [i, name] of names.entries()) {
+  if (i > 0) {
+    console.log(`pausing ${PAUSE_MS / 1000}s before ${name}`);
+    await sleep(PAUSE_MS);
+  }
+  await record(name);
+}
+process.exit(0);

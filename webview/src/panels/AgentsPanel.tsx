@@ -80,11 +80,10 @@ export const AgentsPanel = memo(function AgentsPanel({
   overview?: boolean;
 }) {
   const t = usePanelT();
-  const live = sessions.filter((w) => w.archivedAt == null);
-  const archived = sessions.filter((w) => w.archivedAt != null);
+  const single = !overview && sessions.length === 1;
   // Keyed by the view too: a card folded in the overview comes unfolded
   // when its own session is the one open.
-  const card = (w: Workspace) => (
+  const card = (w: Workspace, flat = false) => (
     <SessionCard
       key={`${overview ? "overview" : "own"}:${w.id}`}
       session={w}
@@ -95,16 +94,20 @@ export const AgentsPanel = memo(function AgentsPanel({
       codexAuth={codexAuth}
       onOpenCodexSetup={onOpenCodexSetup}
       actions={actions}
-      defaultOpen={!overview}
+      defaultOpen={!overview || flat}
+      flat={flat}
     />
   );
+  if (single) return <div className="agents-panel">{card(sessions[0], true)}</div>;
+  const live = sessions.filter((w) => w.archivedAt == null);
+  const archived = sessions.filter((w) => w.archivedAt != null);
   return (
     <div className="agents-panel">
-      {live.map(card)}
+      {live.map((w) => card(w))}
       {archived.length > 0 && (
         <details className="ap-archived">
           <summary>{t("archivedCount", { count: archived.length })}</summary>
-          {archived.map(card)}
+          {archived.map((w) => card(w))}
         </details>
       )}
     </div>
@@ -121,6 +124,7 @@ function SessionCard({
   onOpenCodexSetup,
   actions,
   defaultOpen,
+  flat = false,
 }: {
   session: Workspace;
   project: Project | undefined;
@@ -131,9 +135,11 @@ function SessionCard({
   onOpenCodexSetup?: () => void;
   actions: AgentsPanelActions;
   defaultOpen: boolean;
+  flat?: boolean;
 }) {
   const t = usePanelT();
   const [open, setOpen] = useState(defaultOpen);
+  const shownOpen = flat || open;
   const state = sessionState(w);
   const readOnly = project?.status === "sealed";
   const work = project ? sessionWork(w.id, project.objectives) : [];
@@ -151,6 +157,12 @@ function SessionCard({
   const branch = w.git?.branch;
   const elsewhere =
     !!project && (w.cwd !== project.root || (!!branch && !DEFAULT_BRANCH.test(branch)));
+  const hasRoleTag =
+    (w.projectLink?.role === "lead" && !/\blead\b/i.test(name)) || !!w.projectLink?.isolated;
+  const awaits = Boolean(w.awaitsUser && state === "idle");
+  const showWhere = flat
+    ? Boolean(branch || w.cwd || hasRoleTag || awaits || state === "archived")
+    : elsewhere;
   const stop = readOnly ? null : (
     <button className="panel-btn danger" onClick={() => actions.onStop(w.id)}>
       {t("stop")}
@@ -158,44 +170,46 @@ function SessionCard({
   );
   return (
     <section
-      className={`ap-session ss-${state}${active ? " active" : ""}${open ? " open" : ""}`}
+      className={`ap-session ss-${state}${flat ? " ap-session-flat" : ""}${active ? " active" : ""}${shownOpen ? " open" : ""}`}
       aria-label={w.name}
     >
-      <header className="ap-session-head">
-        <button
-          className="ap-toggle"
-          aria-expanded={open}
-          aria-label={open ? t("foldSessionLabel", { name }) : t("unfoldSessionLabel", { name })}
-          onClick={() => setOpen(!open)}
-        >
-          {open ? "▾" : "▸"}
-        </button>
-        <span className={`ap-dot ss-${state}`} title={t(STATE_LABEL_KEY[state])} />
-        <button
-          className="ap-session-name"
-          title={t("openThisSessionTitle")}
-          onClick={() => actions.onOpen(w.id)}
-        >
-          <RoleTag link={w.projectLink} name={name} />
-          <span className="clip" title={w.name}>
-            {name}
-          </span>
-          {awaitsUser && (
-            <span
-              className="awaits-tag"
-              title={
-                awaitsPrompt
-                  ? t("yourTurnWithPrompt", { prompt: awaitsPrompt })
-                  : t("waitingForReplyTitle")
-              }
-            >
-              {t("yourTurnTag")}
+      {!flat && (
+        <header className="ap-session-head">
+          <button
+            className="ap-toggle"
+            aria-expanded={open}
+            aria-label={open ? t("foldSessionLabel", { name }) : t("unfoldSessionLabel", { name })}
+            onClick={() => setOpen(!open)}
+          >
+            {open ? "▾" : "▸"}
+          </button>
+          <span className={`ap-dot ss-${state}`} title={t(STATE_LABEL_KEY[state])} />
+          <button
+            className="ap-session-name"
+            title={t("openThisSessionTitle")}
+            onClick={() => actions.onOpen(w.id)}
+          >
+            <RoleTag link={w.projectLink} name={name} />
+            <span className="clip" title={w.name}>
+              {name}
             </span>
-          )}
-        </button>
-        <span className="ap-when">{formatRelative(w.lastMessageAt ?? w.createdAt)}</span>
-      </header>
-      {!open && (
+            {awaitsUser && (
+              <span
+                className="awaits-tag"
+                title={
+                  awaitsPrompt
+                    ? t("yourTurnWithPrompt", { prompt: awaitsPrompt })
+                    : t("waitingForReplyTitle")
+                }
+              >
+                {t("yourTurnTag")}
+              </span>
+            )}
+          </button>
+          <span className="ap-when">{formatRelative(w.lastMessageAt ?? w.createdAt)}</span>
+        </header>
+      )}
+      {!shownOpen && (
         <div className="ap-brief">
           {w.agents.map((a) => (
             <span key={a.id} className="ap-brief-agent">
@@ -220,17 +234,26 @@ function SessionCard({
           {awaitsPrompt}
         </button>
       )}
-      {open && (
+      {shownOpen && (
         <>
-          {(elsewhere || work.length > 0) && (
+          {(showWhere || work.length > 0) && (
             <div className="ap-info">
-              {elsewhere && (
+              {showWhere && (
                 <div className="ap-where" title={w.cwd}>
+                  {flat && <RoleTag link={w.projectLink} name={name} />}
+                  {flat && awaits && (
+                    <span className="awaits-tag" title="Waiting for your reply">
+                      your turn
+                    </span>
+                  )}
+                  {flat && state === "archived" && (
+                    <span className="sealed-badge sealed-badge-pill">Archived</span>
+                  )}
                   {branch && <span className="ap-branch">{branch}</span>}
                   {w.git && w.git.dirty > 0 && (
                     <span className="ap-dirty">{t("gitDirtyCount", { count: w.git.dirty })}</span>
                   )}
-                  <span className="ap-cwd">{shortPath(w.cwd)}</span>
+                  {w.cwd && <span className="ap-cwd">{shortPath(w.cwd)}</span>}
                 </div>
               )}
               {work.map(({ objective, task }) => (

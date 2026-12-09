@@ -7,6 +7,8 @@
 }
 .ap-session {
   --ap-pad: 12px;
+  min-width: 0;
+  max-width: 100%;
   background: var(--bg-primary);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -14,6 +16,32 @@
   &.active {
     border-color: var(--accent-soft);
     box-shadow: inset 2px 0 0 var(--accent);
+  }
+  &.ap-session-flat {
+    --ap-pad: 4px;
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+    &.active {
+      box-shadow: none;
+    }
+    & > .ap-info {
+      padding-bottom: 10px;
+    }
+    & > .ap-agents {
+      gap: 12px;
+      padding-block: 12px;
+      &:first-child {
+        padding-top: 2px;
+        border-top: 0;
+      }
+    }
+    & > .ap-session-foot {
+      padding: 8px var(--ap-pad) 0;
+    }
+    & .ap-work {
+      background: var(--bg-primary);
+    }
   }
 }
 .ap-session-head {
@@ -83,30 +111,34 @@
 .ap-where {
   display: flex;
   align-items: center;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 5px 8px;
   min-width: 0;
   font-size: var(--fs-meta);
   color: var(--text-muted);
-  white-space: nowrap;
-  overflow: hidden;
 }
 .ap-branch {
-  flex-shrink: 0;
-  max-width: 55%;
+  max-width: 100%;
   padding: 0 7px;
   line-height: 18px;
   color: var(--text-secondary);
   background: var(--bg-tertiary);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
+  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .ap-dirty {
   flex-shrink: 0;
+  white-space: nowrap;
   color: var(--warning);
 }
 .ap-cwd {
+  min-width: 0;
+  max-width: 100%;
+  font-family: var(--font-mono);
+  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -195,12 +227,15 @@
 .ap-session-foot {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
   padding: 4px var(--ap-pad);
   border-top: 1px solid var(--border);
 }
 .ap-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
   margin-left: auto;
   & > :last-child {
@@ -279,7 +314,12 @@
 .ap-meta-model {
   flex: 0 1 auto;
 }
-.ap-effort,
+.ap-effort {
+  flex: 0 1 auto;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 :is(.ap-meta-effort, .ap-meta-fast) {
   flex-shrink: 0;
 }
@@ -311,7 +351,7 @@
   display: flex;
   flex-shrink: 0;
   gap: 2px;
-  margin: -2px -5px -2px auto;
+  margin: -2px calc(-1 * min(5px, var(--ap-pad))) -2px auto;
   opacity: 0;
   transition: opacity var(--motion-quick) var(--ease-out);
   & button {
@@ -334,6 +374,9 @@
     grid-template-columns: minmax(0, 1fr) auto;
     grid-template-areas: "name actions" "meta meta";
     gap: 4px 6px;
+  }
+  .ap-meta > .ap-model:first-child {
+    padding-left: 0;
   }
   .ap-agent-actions {
     margin-left: 0;
@@ -470,8 +513,22 @@
       grid-template-areas: "name actions" "meta meta";
       gap: 4px 6px;
     }
+    .ap-meta > .ap-model:first-child {
+      padding-left: 0;
+    }
     .ap-agent-actions {
       margin-left: 0;
+    }
+  }
+  .ap-session-foot {
+    row-gap: 0;
+    & .panel-btn {
+      --panel-btn-pad: 7px;
+      font-size: var(--fs-meta);
+    }
+    & .ap-actions {
+      gap: 2px;
+      row-gap: 0;
     }
   }
   .ap-session-head {
@@ -496,7 +553,7 @@
     min-height: 32px;
   }
   .ap-agent-actions {
-    margin-right: -12px;
+    margin-right: calc(-1 * var(--ap-pad));
     margin-block: -9px;
   }
   .ap-agent-actions button {

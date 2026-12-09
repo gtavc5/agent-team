@@ -1,7 +1,9 @@
 import { imageDownloadLink } from "../ui/downloadUrl";
+import { ImageLightbox } from "./ImageLightbox";
 import {
   Fragment,
   createContext,
+  isValidElement,
   useState,
   useRef,
   useMemo,
@@ -15,6 +17,8 @@ import Markdown, { defaultUrlTransform, type ExtraProps, type Options } from "re
 import remarkGfm from "remark-gfm";
 import remarkCjkFriendly from "remark-cjk-friendly";
 import { rehypeCodeHighlight } from "../ui/highlight";
+import { PlainText } from "../ui/PlainText";
+import { CHAT_AGGREGATE_CAP, planSource, scanMarkdownSpans, type RawBlock } from "../ui/planSource";
 import { prepareSource } from "./mdSource";
 import {
   FILE_EXT,
@@ -41,6 +45,12 @@ import {
 import { type DiagramLanguage } from "./diagramTypes";
 
 const DiagramSlot = createContext("");
+const RawBlocksContext = createContext<{
+  raws: RawBlock[];
+  marker: string;
+  excerpt: boolean;
+  onOpenRaw?: (block: RawBlock, opener: HTMLElement) => void;
+} | null>(null);
 
 export function CopyButton({
   text,
@@ -117,6 +127,58 @@ function DiagramCodeBlock({
 
 export function CodeBlock({ children, node, ...rest }: PreProps & ExtraProps) {
   const pre = useRef<HTMLPreElement>(null);
+  const rawCtx = useContext(RawBlocksContext);
+  if (rawCtx && isValidElement<{ className?: string }>(children)) {
+    const lang = /(?:^|\s)language-(\S+)/.exec(children.props.className ?? "")?.[1];
+    if (lang?.startsWith(rawCtx.marker)) {
+      const idx = Number(lang.slice(rawCtx.marker.length));
+      const raw = Number.isInteger(idx) ? rawCtx.raws[idx] : undefined;
+      if (raw) {
+        const className = raw.language ? `language-${raw.language}` : undefined;
+        if (rawCtx.excerpt) {
+          const openRaw = rawCtx.onOpenRaw;
+          return (
+            <pre className="raw-excerpt">
+              <code className={className}>
+                {raw.head}
+                {"\n"}
+                {openRaw ? (
+                  <button
+                    type="button"
+                    className="event-placeholder raw-excerpt-btn"
+                    title={raw.openLabel}
+                    onClick={(e) => openRaw(raw, e.currentTarget)}
+                  >
+                    {raw.elisionLabel}
+                  </button>
+                ) : (
+                  <span className="event-placeholder raw-excerpt-btn">
+                    {raw.elisionLabel} · streaming
+                  </span>
+                )}
+                {raw.tail && (
+                  <>
+                    {"\n"}
+                    {raw.tail}
+                  </>
+                )}
+              </code>
+            </pre>
+          );
+        }
+        return (
+          <div className="code-block">
+            <CopyButton text={() => raw.raw} />
+            <pre {...rest} ref={pre}>
+              <code className={className}>
+                <PlainText text={raw.raw} />
+              </code>
+            </pre>
+          </div>
+        );
+      }
+    }
+  }
   const language = diagramLanguage(children);
   if (language)
     return (
@@ -573,19 +635,21 @@ function remarkWorkerReport(prefix: string) {
 
 function MarkdownImage({ node: _node, src, alt, ...rest }: ComponentProps<"img"> & ExtraProps) {
   const inLink = useContext(InLink);
+  const [open, setOpen] = useState(false);
   const image = <img {...rest} src={src} alt={alt} />;
-  const link = !inLink && typeof src === "string" && imageDownloadLink(src);
-  if (!link) return image;
+  if (inLink || typeof src !== "string" || !src) return image;
   return (
-    <a
-      className="md-image-link"
-      href={link.href}
-      download={link.download}
-      title={`Download ${link.download}`}
-      {...(link.external && { target: "_blank", rel: "noopener noreferrer" })}
-    >
-      {image}
-    </a>
+    <>
+      <button
+        type="button"
+        className="md-image-btn"
+        aria-label={alt ? undefined : "Preview image"}
+        onClick={() => setOpen(true)}
+      >
+        {image}
+      </button>
+      {open && <ImageLightbox src={src} alt={alt} onClose={() => setOpen(false)} />}
+    </>
   );
 }
 
@@ -655,17 +719,20 @@ function useMathPlugins(needed: boolean): MathPlugins | null {
 type MdBlockProps = {
   children: string;
   thinking?: boolean;
+  excerpt?: boolean;
+  onOpenRaw?: (block: RawBlock, opener: HTMLElement) => void;
   diagramSlot?: string;
   workerAgent?: AgentInfo;
   workerPrefix?: string;
 };
-export const MdBlock = memo(function MdBlock({
+
+const MdChunk = memo(function MdChunk({
   children,
   thinking,
   diagramSlot,
   workerAgent,
   workerPrefix,
-}: MdBlockProps) {
+}: Omit<MdBlockProps, "excerpt" | "onOpenRaw">) {
   useLocale();
   const { text, hasMath } = useMemo(() => prepareSource(children, thinking), [children, thinking]);
   const math = useMathPlugins(hasMath);
@@ -707,6 +774,49 @@ export const MdBlock = memo(function MdBlock({
     </WorkerReportContext.Provider>
   );
   return diagramSlot ? <DiagramSlot value={diagramSlot}>{block}</DiagramSlot> : block;
+});
+
+function usePlannedMarkdown(
+  source: string,
+  excerpt: boolean,
+  onOpenRaw?: (block: RawBlock, opener: HTMLElement) => void,
+  workerPrefix?: string,
+) {
+  const showExcerpt = excerpt || Boolean(onOpenRaw);
+  const plan = useMemo(
+    () =>
+      planSource(source, {
+        aggregateCap: showExcerpt ? CHAT_AGGREGATE_CAP : undefined,
+        workerPrefix,
+      }),
+    [source, showExcerpt, workerPrefix],
+  );
+  const rawCtx = useMemo(
+    () =>
+      plan.raws.length
+        ? { raws: plan.raws, marker: plan.marker, excerpt: showExcerpt, onOpenRaw }
+        : null,
+    [plan, showExcerpt, onOpenRaw],
+  );
+  return { text: plan.text, rawCtx };
+}
+
+export const MdBlock = memo(function MdBlock({
+  children,
+  excerpt = false,
+  onOpenRaw,
+  workerPrefix,
+  ...rest
+}: MdBlockProps) {
+  const { text, rawCtx } = usePlannedMarkdown(children, excerpt, onOpenRaw, workerPrefix);
+  // Keep Provider mounted unconditionally so crossing 24 KB never remounts chunks.
+  return (
+    <RawBlocksContext.Provider value={rawCtx}>
+      <MdChunk {...rest} workerPrefix={workerPrefix}>
+        {text}
+      </MdChunk>
+    </RawBlocksContext.Provider>
+  );
 });
 
 // Text written as markdown (a task, an objective's title or goal) shown in
@@ -788,16 +898,6 @@ export const InlineMd = memo(function InlineMd({ children }: { children: string 
   );
 });
 
-// A backtick fence's info string cannot contain a backtick: "```x``` y" is
-// inline code, not a fence.
-const FENCE_OPEN = /^ {0,3}(`{3,}(?=[^`]*$)|~{3,})/;
-const FENCE_CLOSE = /^ {0,3}(`{3,}|~{3,})\s*$/;
-// Display math may hold blank lines: $$ or \[ starting a line and not
-// closed on it runs to a line that ends with $$ or \].
-const MATH_OPEN = /^\s*(\$\$|\\\[)(.*)$/;
-// Indented (list item continuation, indented code) or a list item: after a
-// blank line these can still belong to the block before.
-const CONTINUES = /^(\s|[-*+](\s|$)|\d{1,9}[.)](\s|$))/;
 // Link and footnote definitions resolve across the whole text, from inside
 // quotes and list items too; HTML blocks of CommonMark types 1-5 (<pre>,
 // <script>, <style>, <textarea>, comments, <?, <!X, CDATA) run across blank
@@ -816,56 +916,39 @@ const WHOLE_ONLY = new RegExp(
 // parse would also start a new top-level block, so rendering the pieces one
 // after another gives the same output as rendering the whole.
 export function markdownBlocks(text: string): string[] {
-  if (WHOLE_ONLY.test(text)) return [text];
-  const lines = text.split("\n");
-  const blocks: string[] = [];
-  let start = 0;
-  let fence: string | null = null;
-  let mathClose: string | null = null;
-  let afterBlank = false;
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (mathClose) {
-      if (line.trimEnd().endsWith(mathClose)) mathClose = null;
-      continue;
-    }
-    if (fence) {
-      const close = FENCE_CLOSE.exec(line)?.[1];
-      if (close?.[0] === fence[0] && close.length >= fence.length) fence = null;
-      continue;
-    }
-    if (!line.trim()) {
-      afterBlank = true;
-      continue;
-    }
-    if (afterBlank && !CONTINUES.test(line)) {
-      blocks.push(lines.slice(start, i).join("\n"));
-      start = i;
-    }
-    afterBlank = false;
-    const math = MATH_OPEN.exec(line);
-    const closer = math?.[1] === "$$" ? "$$" : "\\]";
-    if (math && !math[2].trimEnd().endsWith(closer)) mathClose = closer;
-    else fence = FENCE_OPEN.exec(line)?.[1] ?? null;
-  }
-  blocks.push(lines.slice(start).join("\n"));
-  return blocks;
+  if (!text || WHOLE_ONLY.test(text)) return [text];
+  return scanMarkdownSpans(text, false).map(([start, end], i, all) =>
+    text.slice(start, i + 1 < all.length ? end - 1 : end),
+  );
 }
 
 // A streaming reply grows at its end: parsed block by block, the finished
 // blocks keep their memoized output and only the last one re-parses per
 // frame, instead of the whole reply (quadratic over a long answer).
-export function StreamingMdBlock({ children, thinking }: MdBlockProps) {
+export function StreamingMdBlock({
+  children,
+  thinking,
+  excerpt = false,
+  onOpenRaw,
+  workerAgent,
+  workerPrefix,
+}: MdBlockProps) {
+  const { text, rawCtx } = usePlannedMarkdown(children, excerpt, onOpenRaw, workerPrefix);
   return (
-    <>
-      {markdownBlocks(children).map((block, i) => (
+    <RawBlocksContext.Provider value={rawCtx}>
+      {markdownBlocks(text).map((block, i) => (
         <Fragment key={i}>
           {i > 0 && "\n"}
-          <MdBlock thinking={thinking} diagramSlot={i ? `chunk:${i}` : undefined}>
+          <MdChunk
+            thinking={thinking}
+            workerAgent={i === 0 ? workerAgent : undefined}
+            workerPrefix={i === 0 ? workerPrefix : undefined}
+            diagramSlot={i ? `chunk:${i}` : undefined}
+          >
             {block}
-          </MdBlock>
+          </MdChunk>
         </Fragment>
       ))}
-    </>
+    </RawBlocksContext.Provider>
   );
 }

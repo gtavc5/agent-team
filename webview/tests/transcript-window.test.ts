@@ -1,5 +1,6 @@
 // @vitest-environment node
-import { expect, it } from "vitest";
+import { assert, expect, it, vi } from "vitest";
+import * as source from "../src/ui/planSource";
 import { message } from "./helpers/fixtures";
 import {
   rowAt,
@@ -41,6 +42,42 @@ it("uses measured height only for the same row revision at the same width", () =
   expect(offsets(row, 800)).toEqual([0, 177]);
   expect(offsets(row, 390)).toEqual([0, 96]);
   expect(offsets({ ...row, content: "new revision" }, 800)).toEqual([0, 60]);
+});
+
+it.each([
+  ["short text", "Short reply", 0],
+  ["the block limit", "x".repeat(source.MAX_MD_BLOCK_CHARS), 0],
+  ["a 30 KB reply", Array<string>(20).fill("x".repeat(1500)).join("\n\n"), 1],
+] as const)("transcriptGeometry estimates the full length of %s", (_, content, plans) => {
+  using plan = vi.spyOn(source, "planSource");
+  const { offsets } = transcriptGeometry([message("m", { content })], 800, new WeakMap());
+  expect(offsets).toEqual([0, 42 + Math.ceil(content.length / 90) * 18]);
+  expect(plan).toHaveBeenCalledTimes(plans);
+});
+
+it("transcriptGeometry bounds incident paste height and caches the plan per Message", () => {
+  const content = [
+    "Show data:",
+    JSON.stringify(Array<string>(672).fill("x".repeat(1018)), null, 2),
+    JSON.stringify({ data: "x".repeat(202 * 1024 - 11) }),
+  ].join("\n\n");
+  const row = message("incident", { content });
+  const measured = new WeakMap<typeof row, { width: number; height: number }>();
+  using plan = vi.spyOn(source, "planSource");
+  const height = (msg: typeof row, width: number) =>
+    transcriptGeometry([msg], width, measured).offsets[1];
+  const wide = height(row, 800);
+  const narrow = height(row, 390);
+  expect(wide).toBeLessThan(narrow);
+  expect(narrow).toBeLessThan(1000);
+  expect(plan).toHaveBeenCalledExactlyOnceWith(content, {
+    aggregateCap: source.CHAT_AGGREGATE_CAP,
+  });
+  const result = plan.mock.results[0];
+  assert(result.type === "return");
+  expect(wide).toBe(42 + Math.ceil(result.value.text.length / 90) * 18);
+  expect(height({ ...row }, 800)).toBe(wide);
+  expect(plan).toHaveBeenCalledTimes(2);
 });
 
 it("prioritizes window anchors and classifies scroll and resize reading transitions", () => {

@@ -346,7 +346,7 @@ export function FilePreview({
             <CodeView content={view.content} lang={languageFor(file.path)} target={file} />
           )
         ) : view?.kind === "image" ? (
-          <ImagePreview downloadHref={downloadHref} filename={name} preview={image} alt={name} />
+          <ImagePreview preview={image} alt={name} />
         ) : (
           <div className="file-note">{tr("binaryFileNote")}</div>
         )}

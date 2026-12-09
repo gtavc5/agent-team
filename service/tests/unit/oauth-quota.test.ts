@@ -27,12 +27,17 @@ const openai = {
   },
 };
 const kimi = {
+  usage: { limit: "100", remaining: "25" },
   usages: {
     limit_month_total: { used_ratio: 0.832, reset_time: "2027-01-01T08:30:00Z" },
     limit_month_code: { used_ratio: 0.59 },
     limit_5h: { used_ratio: 0.444 },
   },
   limits: [
+    {
+      window: { duration: 60, timeUnit: "TIME_UNIT_MINUTE" },
+      detail: { limit: "100", remaining: "80" },
+    },
     {
       window: { duration: 300, timeUnit: "TIME_UNIT_MINUTE" },
       detail: { limit: "100", remaining: "56" },
@@ -92,11 +97,19 @@ it("reads only the fixed OAuth usage endpoints, normalizes verified windows and 
   ]);
   expect(k.groups[0].windows).toEqual([
     { label: "5h", usedPct: 44 },
-    { label: "monthly total", usedPct: 83, resetsAt: Date.parse("2027-01-01T08:30:00Z") },
-    { label: "monthly code", usedPct: 59 },
+    { label: "monthly", usedPct: 83, resetsAt: Date.parse("2027-01-01T08:30:00Z") },
   ]);
   expect(JSON.stringify([g, k])).not.toMatch(/private|synthetic|account-a|Bearer/);
   expect(fetcher).toHaveBeenCalledTimes(2);
+  fetcher.mockResolvedValueOnce(
+    Response.json({
+      usages: { limit_5h: { used_ratio: 0.1 }, limit_month_code: { used_ratio: 0.59 } },
+    }),
+  );
+  expect((await r.read("kimi-coding", ctx, undefined, { force: true })).groups[0].windows).toEqual([
+    { label: "5h", usedPct: 10 },
+    { label: "monthly", usedPct: 59 },
+  ]);
 });
 it("force bypasses a resolved same-login cache while forced in-flight reads still coalesce", async () => {
   vi.useFakeTimers();

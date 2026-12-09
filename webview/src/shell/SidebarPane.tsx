@@ -74,7 +74,7 @@ export const SidebarPane = memo(function SidebarPane({
     if (g) toggleGroup(g.key, true, true);
     // Deliberately keyed on the active workspace only: re-running on every
     // wsGroups identity change would instantly undo a manual collapse.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // oxlint-disable-next-line react/exhaustive-deps
   }, [activeWsId]);
 
   const onArchiveProject = useCallback(

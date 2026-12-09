@@ -18,8 +18,13 @@ import { PI_CAPABILITIES, type BoundarySteer, type SessionEventMeta } from "./ha
 import { HostSessionBase } from "./session-base";
 import { PanelBridge } from "./panel-bridge";
 import { allowsBoundarySteer, PiProviderAdapter, type PiFailure } from "./acp/adapter";
-import { ACP } from "./acp/auth";
-import { discoverLocalPiPackages, prepareControlledPiAgentHome } from "./pi-agent-home";
+import { ACP, inspectAcpRuntime } from "./acp/auth";
+import type { AcpProcessTarget } from "./acp/process-exit";
+import {
+  discoverLocalPiPackages,
+  packageSource,
+  prepareControlledPiAgentHome,
+} from "./pi-agent-home";
 import { PiExtensionUi } from "./pi-extension-ui";
 import { PiRpcClient, PiRpcResponseError, type PiRpcSpawnOptions, type Command } from "./pi-rpc";
 import { encodePrompt } from "./pi-recovery";
@@ -45,7 +50,24 @@ export interface PiSessionOptions extends Pick<host.SessionConfig, "piBinary" | 
 const rejected = (error: string, retryable?: boolean): host.SendReceipt =>
   host.definedFields({ disposition: "rejected", error, retryable });
 
-type Engine = { rpc: PiRpcClient; key: string; token: string; acpBoundarySteer: boolean };
+type Engine = {
+  rpc: PiRpcClient;
+  key: string;
+  token: string;
+  acpBoundarySteer: boolean;
+  acpTarget?: AcpProcessTarget;
+};
+
+function resolvePackageRoot(entryPath: string): string {
+  let dir = path.dirname(path.resolve(entryPath));
+  for (let i = 0; i < 4; i++) {
+    if (fs.existsSync(path.join(dir, "package.json"))) return dir;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return path.dirname(path.resolve(entryPath));
+}
 
 type PendingSteer = {
   wire: string;
@@ -358,7 +380,8 @@ export class PiSession extends HostSessionBase {
         if (op.kind === "quota") this.emit("piQuota", op.snapshot);
         if (op.kind === "steer") await this.steerBoundary(op.open);
         if (op.kind === "jobs_changed") {
-          if (op.completion) this.children.tool(op.completion.runId, op.completion, true);
+          if (op.started) this.children.onAsyncStarted(op.started);
+          if (op.completion) this.children.onAsyncComplete(op.completion);
           await this.children.refresh();
         }
       },
@@ -412,11 +435,25 @@ export class PiSession extends HostSessionBase {
         ].find(fs.existsSync);
       if (!extension) throw new Error("Standalone Pi extension not found");
 
+      const acpProviderDir =
+        providerEntry === packages.piAntigravityEntryPath && packages.acpProfile
+          ? packageSource(packages.acpProfile.entry)
+          : providerEntry
+            ? resolvePackageRoot(providerEntry)
+            : undefined;
+      const acpBinary = inspectAcpRuntime(env, cwd).value || undefined;
+      const acpTarget: AcpProcessTarget | undefined =
+        acpProviderDir || acpBinary
+          ? { providerDir: acpProviderDir, binary: acpBinary }
+          : undefined;
+
       const binary = options.piBinary ?? c.piBinary ?? env.YAAT_PI_BIN;
       args.unshift("--mode", "rpc");
       args.push("-e", extension, ...extraArgs);
-      rpc = (options.rpcFactory ?? PiRpcClient.spawn)({ binary, cwd, env, args });
-      const engine = { rpc, key, token, acpBoundarySteer };
+      const { rpcFactory } = options;
+      const spawnOptions = { binary, cwd, env, args };
+      rpc = rpcFactory ? rpcFactory(spawnOptions) : PiRpcClient.spawn(spawnOptions);
+      const engine = { rpc, key, token, acpBoundarySteer, acpTarget };
 
       // Pi creates the session JSONL file lazily on the first persisted message; harden it once it appears.
       let hardened = !!c.piSessionDir;
@@ -1100,7 +1137,8 @@ export class PiSession extends HostSessionBase {
     this.provider.dispose();
     if (engine) this.bridge.unregisterSession(engine.key);
     const closed =
-      (isolation ? engine?.rpc.isolateAcp() : engine?.rpc.shutdown()) ?? Promise.resolve();
+      (isolation ? engine?.rpc.isolateAcp(engine.acpTarget) : engine?.rpc.shutdown()) ??
+      Promise.resolve();
     this.set({ phase: "closing", closed, isolation });
     try {
       await closed;

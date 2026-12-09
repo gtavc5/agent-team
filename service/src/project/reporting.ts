@@ -375,7 +375,7 @@ export class ProjectReporting {
   dropQueuedFromLead(w: Workspace, evenSteered = true): void {
     const queued = w.messages.filter((m) => m.status === "queued" && isLeadInput(m));
     for (const m of queued) {
-      if (w.cancelQueued(m.id, evenSteered)) {
+      if (w.cancelQueued(m.id, evenSteered ? true : "unclaimed")) {
         this.deps.host.broadcast({
           type: "message_removed",
           workspaceId: w.id,

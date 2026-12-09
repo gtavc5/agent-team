@@ -8,8 +8,8 @@ import { expect, it } from "vitest";
 import {
   extractAnonymizedWorkspace,
   seedAnonymizedWorkspace,
-} from "../../../scripts/bench-heavy-transcript-seed";
-import { parseHeavyArgs } from "../../../scripts/bench-heavy-transcript";
+} from "../../../scripts/dev/bench-heavy-transcript-seed";
+import { parseHeavyArgs } from "../../../scripts/dev/bench-heavy-transcript";
 import { closeHistory, loadWorkspaceMessages } from "../../src/workspace/state";
 import {
   type AnonCorpus,
@@ -18,7 +18,7 @@ import {
   exportCorpus,
   projectJourney,
   redactCorpus,
-} from "../../../scripts/export-anon-corpus";
+} from "../../../scripts/dev/export-anon-corpus";
 
 it("masks unknown keys, opaque strings and numbers while preserving aliases, lengths and absence", () => {
   const id = "private-repo";
@@ -148,7 +148,9 @@ it("reads cache and SQLite rows without rewriting them and validates the committ
       history: [["agent"]],
     });
     assertJourneyCorpus(JSON.parse(JSON.stringify(journey)));
-    const cli = fileURLToPath(new URL("../../../scripts/export-anon-corpus.ts", import.meta.url));
+    const cli = fileURLToPath(
+      new URL("../../../scripts/dev/export-anon-corpus.ts", import.meta.url),
+    );
     const outputFile = join(base, "journey.jsonl");
     execFileSync(process.execPath, [cli, "--journey", base, outputFile, "0", "0:0"], {
       stdio: "pipe",

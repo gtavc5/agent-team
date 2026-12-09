@@ -402,7 +402,7 @@ describe.skipIf(process.platform === "win32")("migrate-layout.mjs", { timeout: 2
     "rejects a live typed deployment process: %s",
     async (args) => {
       const entry = write(
-        join(repo, "scripts/yaat-service.ts"),
+        join(repo, "scripts/ops/yaat-service.ts"),
         'console.log("ready"); setInterval(() => {}, 1000);',
       );
       const child = spawn(process.execPath, [entry, ...args.split(" ")], {

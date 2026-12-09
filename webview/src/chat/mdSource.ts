@@ -395,17 +395,29 @@ function thinkingLiteral(md: string, i: number): { text: string; end: number } |
   FILE_WORD.lastIndex = valueStart;
   const word = FILE_WORD.exec(md)![0];
   const end = FILE_WORD.lastIndex;
-  if (!/[*_]/.test(word)) return;
+  if (!/[*_]|~~/.test(word)) return;
+  const lead = valueStart === i ? (/^~~/.exec(word)?.[0] ?? "") : "";
+  const rest = word.slice(lead.length);
+  const trail = valueStart === i ? (/~~\.?$/.exec(rest)?.[0] ?? "") : "";
+  const inner = trail ? rest.slice(0, -trail.length) : rest;
   // Paired markers wrapped around a path can still be real emphasis. For
   // instance, **src/foo/*/bar.ts** keeps its inner glob but is bold.
-  const wrap = valueStart === i ? /^(\*{1,3})([^*].*?)\1\.?$/.exec(word) : null;
+  const wrap =
+    lead === "" && trail === "" && valueStart === i
+      ? /^(\*{1,3})([^*].*?)\1\.?$/.exec(inner)
+      : null;
   // **/dir/** and */dir/* are also complete glob words.
   const wrapped = wrap && !(wrap[2].startsWith("/") && wrap[2].endsWith("/"));
-  const body = wrapped ? wrap[2] : word;
+  const body = wrapped ? wrap[2] : inner;
   if (valueStart === i && !body.includes("/") && !FILE_GLOB.test(body)) return;
-  const escaped = body.replace(/[*_]/g, "\\$&");
+  if (!/[*_]|~~/.test(body)) return;
+  const escaped = body.replace(/[*_]|~{2,}/g, (m) => m.replace(/./g, "\\$&"));
   return {
-    text: wrapped ? word.replace(body, () => escaped) : md.slice(i, valueStart) + escaped,
+    text:
+      md.slice(i, valueStart) +
+      lead +
+      (wrapped ? inner.replace(body, () => escaped) : escaped) +
+      trail,
     end,
   };
 }

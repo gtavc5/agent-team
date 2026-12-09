@@ -314,6 +314,35 @@ describe("broadcast parity", () => {
       expect(update.agent).toMatchObject({ busy: true, lastStreamAt: base + entries[launch].t });
   });
 
+  it("anchors an early async completion to the original launch reply once", async () => {
+    const tape = readRecording(recordingPath("pi", "pi-subagents-busy"));
+    const completion = tape.entries.find((e) => "panel" in e && e.panel.kind === "jobs_changed")!;
+    const entries = tape.entries.filter((e) => e !== completion);
+    const start = entries.findIndex(
+      (e) => "frame" in e && (e.frame as { type: string }).type === "tool_execution_start",
+    );
+    entries.splice(start, 0, { ...completion, t: entries[start].t - 1 });
+    const { frames, messages } = await captureBroadcast(
+      "pi",
+      { ...tape, entries },
+      await loadFixture("pi", "pi-subagents-busy"),
+    );
+    const launchReply = messages.find((m) => m.kind === "agent")!;
+    const starts = (launchReply.events ?? []).filter((e) => e.kind === "subagent_start");
+    expect(starts.map((e) => [e.toolUseId, e.subagent?.taskId, e.subagent?.status])).toEqual([
+      ["id-1", "pi:run-1/task-1", "completed"],
+      ["id-1", "pi:run-1/task-2", "completed"],
+    ]);
+    for (const m of messages) {
+      if (m.id !== launchReply.id)
+        expect(m.events?.some((e) => e.kind === "subagent_start") ?? false).toBe(false);
+    }
+    const { msgs } = clientFold(frames, "each");
+    expect(clone(msgs.find((m) => m.id === launchReply.id)?.events ?? [])).toEqual(
+      clone((launchReply.events ?? []).map(toWireEvent)),
+    );
+  });
+
   for (const [backend, name] of FIXTURES) {
     for (const mode of ["each", "hidden"] as const) {
       it(`${backend}/${name} (${mode} flush): client converges on the whole message, live view closed`, async () => {

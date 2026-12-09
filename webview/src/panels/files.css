@@ -53,6 +53,7 @@
   display: flex;
   align-items: center;
   gap: 2px;
+  min-height: 39px;
   padding: 6px 8px 6px 10px;
   border-bottom: 1px solid var(--border);
   min-width: 0;
@@ -73,6 +74,7 @@
   text-align: left;
   font-family: var(--font-mono);
   font-size: var(--fs-text);
+  line-height: 16px;
   color: var(--text-secondary);
 }
 .fp-btn {
@@ -113,6 +115,15 @@
 .file-error {
   color: var(--error);
 }
+.fp-load-error {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  & .panel-btn {
+    margin-left: calc(-1px - var(--panel-btn-pad));
+  }
+}
 .code-view,
 .diff-view {
   flex: 1 1 auto;
@@ -147,13 +158,26 @@
   text-align: right;
   white-space: pre;
 }
-.code-text {
-  padding: 0 16px 0 4px;
-  white-space: pre;
+.code-text,
+.raw-text-pre {
   & code {
     font: inherit;
     background: none;
   }
+}
+.code-text {
+  padding: 0 16px 0 4px;
+  white-space: pre;
+}
+.raw-text-pre {
+  margin: 0;
+  padding: 8px 16px;
+  color: var(--text-body);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 18px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .code-mark {
   position: absolute;
@@ -175,14 +199,15 @@
     height: auto;
   }
 }
-.file-image-link {
-  display: block;
-  max-width: 100%;
-}
-.md-image-link {
+.md-image-btn {
   display: inline-block;
   max-width: 100%;
   line-height: 0;
+  border-radius: var(--radius);
+  cursor: zoom-in;
+  &:active:not(:disabled) {
+    scale: 0.99;
+  }
 }
 .dir-view {
   display: flex;
@@ -197,6 +222,7 @@
   color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: var(--fs-text);
+  line-height: 16px;
   text-align: left;
   &.is-dir {
     color: var(--text-primary);
@@ -215,6 +241,7 @@
 .change-count {
   flex-shrink: 0;
   font-size: var(--fs-meta);
+  line-height: 14px;
   color: var(--text-muted);
 }
 .file-icon {
@@ -229,6 +256,7 @@
   gap: 8px;
   padding: 4px 16px 8px;
   font-size: var(--fs-meta);
+  line-height: 14px;
   color: var(--text-muted);
 }
 .changes-base {
@@ -268,6 +296,9 @@
 }
 .change-folder {
   color: var(--text-primary);
+  & .bn-caret {
+    line-height: inherit;
+  }
 }
 .diff-inner {
   padding: 6px 0;
@@ -395,6 +426,7 @@
   }
   .fp-bar {
     flex-wrap: wrap;
+    min-height: calc(var(--hit-control) + 13px);
   }
   .fp-path {
     flex-basis: 0;

@@ -9,6 +9,7 @@ import { BannerItem, EventItem, MessageItem, StepGroup } from "../../src/chat/me
 import { TranscriptChoiceScope } from "../../src/chat/transcriptChoices";
 import { AgentsPanel } from "../../src/panels/AgentsPanel";
 import { SidePanel } from "../../src/panels/SidePanel";
+import { FilesPanelFallback } from "../../src/shell/WorkspaceView";
 import { Sidebar } from "../../src/sidebar/Sidebar";
 import { agentNameColor } from "../../src/workspace/agents";
 import { initFrame } from "../fakeSocket";
@@ -1075,7 +1076,8 @@ async function stickyCopy() {
     if (!block.matches(".code-block--diagram")) expect(surface.scrollLeft).toBe(140);
     const { top, height } = box(surface);
     const start = scroller.scrollTop + top - box(scroller).top;
-    const stickyTop = parseFloat(styleOf(actions).top) + parseFloat(styleOf(scroller).paddingTop);
+    const stickyTop =
+      (matchMedia("(hover: none)").matches ? 5 : 0) + parseFloat(styleOf(scroller).paddingTop);
     for (const offset of [0, height / 2, height - 12, height + 40]) {
       scroller.scrollTop = start + offset;
       const mark = box(actions);
@@ -1321,6 +1323,74 @@ async function scheduleGeometry() {
   }
 }
 
+async function filesFallbackGeometry() {
+  const desktopMode = window.innerWidth > 768;
+  const hitMin = desktopMode ? 24 : 40;
+  const onClose = vi.fn();
+  const onRetry = vi.fn();
+  const frame = (failed: boolean) => (
+    <div className="app">
+      <SidePanel
+        title="Files"
+        subtitle="clice"
+        kind="wide"
+        pinned
+        maximized={false}
+        inset={desktopMode ? 260 : 0}
+        width={desktopMode ? 520 : null}
+        flush
+        onPin={no}
+        onMaximize={no}
+        onClose={onClose}
+        onWidth={no}
+      >
+        <FilesPanelFallback failed={failed} retry={onRetry} />
+      </SidePanel>
+    </div>
+  );
+  const view = render(frame(false));
+  const aside = page.getByRole("complementary", { name: "Files" }).element();
+  const status = page.getByRole("status").element();
+  expectInViewport(status);
+  expectNoHorizontalOverflow(0, aside);
+  expectLegible(status);
+  expect(styleOf(status).backgroundColor).toBe("rgba(0, 0, 0, 0)");
+
+  view.rerender(frame(true));
+  const alert = page.getByRole("alert").element();
+  const retryLocator = page.getByRole("button", { name: "Retry" });
+  const retry = retryLocator.element();
+  expectInViewport(alert);
+  expectInViewport(retry);
+  expectNoHorizontalOverflow(0, aside);
+  expectLegible(alert);
+  expectLegible(retry);
+  expectHittable(retry, hitMin);
+  // Visible Retry text aligns optically with the error text above it while staying inside the panel.
+  expect(
+    Math.abs(
+      contentsRange(retry).getBoundingClientRect().left -
+        contentsRange(alert).getBoundingClientRect().left,
+    ),
+  ).toBeLessThanOrEqual(1.5);
+  expect(box(retry).left).toBeGreaterThanOrEqual(box(aside).left);
+
+  if (desktopMode) {
+    await hover(retry);
+    await expect.poll(() => styleOf(retry).borderTopColor).not.toBe("rgba(0, 0, 0, 0)");
+    expectLegible(retry);
+  }
+
+  await tabFrom(page.getByRole("button", { name: "Close Files" }));
+  expectVisibleFocus(retry);
+  await userEvent.keyboard("{Enter}");
+  expect(onRetry).toHaveBeenCalledTimes(1);
+  expect(document.activeElement).toBe(aside);
+  view.rerender(frame(false));
+  await userEvent.keyboard("{Escape}");
+  expect(onClose).toHaveBeenCalledTimes(1);
+}
+
 type Theme = (typeof themes)[number];
 type Viewport = { width: number; height?: number; touch?: boolean };
 const desktop = { width: 1280 };
@@ -1362,6 +1432,7 @@ const specimens = [
     specimen("active sidebar cue and action", activeSidebar, theme, desktop),
     ...bothWidths("sidebar disclosure motion and access", sidebarRevealGeometry, theme),
     specimen("companion Pin enabled and disabled", disabledPin, theme, { width: 1000 }),
+    ...bothWidths("Files panel lazy fallback loading and error", filesFallbackGeometry, theme),
   ]),
   specimen("tablet touch copy", touchCopy, "light", { ...copyPhone, width: 1024, height: 768 }),
   specimen("wrapped image path", wrappedImageCopy, "dark", { ...copyPhone, width: 360 }),

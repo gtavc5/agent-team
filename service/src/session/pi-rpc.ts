@@ -4,7 +4,7 @@ import { EventEmitter, once } from "node:events";
 import type { Readable, Writable } from "node:stream";
 import { LfJsonLineDecoder } from "./lf-json";
 import { promisify } from "node:util";
-import { captureAcpExit } from "./acp/process-exit";
+import { captureAcpExit, type AcpProcessTarget } from "./acp/process-exit";
 import { retireOnEof } from "./retire";
 import { windowsPiEntry } from "./pi-package-entry";
 import { optional } from "./pi-values";
@@ -233,12 +233,12 @@ export class PiRpcClient extends EventEmitter {
     this.emit("closed", reason);
   }
 
-  async isolateAcp(): Promise<void> {
+  async isolateAcp(target?: AcpProcessTarget): Promise<void> {
     const child = this.transport.child;
     let confirm: (() => Promise<void>) | undefined;
     try {
       if (child && !child.pid) throw Error("Pi process identity unavailable");
-      if (child?.pid) confirm = await captureAcpExit(child.pid);
+      if (child?.pid) confirm = await captureAcpExit(child.pid, target);
     } finally {
       await this.shutdown();
     }

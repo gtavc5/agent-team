@@ -144,7 +144,7 @@ export function DiagramCacheScope({
   workspaceId: string;
   children: ReactNode;
 }) {
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+  // oxlint-disable-next-line react/exhaustive-deps -- Reset the cache when the workspace changes.
   const cache = useMemo(() => new DiagramCache(), [workspaceId]);
   useLayoutEffect(() => () => cache.clear(), [cache]);
   return <DiagramCacheContext value={cache}>{children}</DiagramCacheContext>;

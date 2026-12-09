@@ -14,7 +14,7 @@ import { ModelSelectionError } from "../session/model-selection";
 import { PRIVATE_FILE_MODE } from "../storage/layout";
 import type { HistoryResidency } from "../workspace/history-residency";
 import type { ScheduleStore } from "../workspace/schedule-store";
-import { toWireMessage } from "../workspace/summary";
+import { wireMessage } from "../workspace/summary";
 import type { Message, MessageQuote } from "../workspace/types";
 import type { Workspace } from "../workspace/workspace";
 import { DEPLOY_RETRY } from "./deploy-control";
@@ -474,7 +474,10 @@ export class WsMessageRouter {
             workspaceId: msg.workspaceId,
             messageId,
             cancelled,
-            ...(cancelled && queued && { message: toWireMessage(queued) }),
+            ...(cancelled &&
+              queued && {
+                message: wireMessage(queued, { unreported: workspace?.projectLink?.unreported }),
+              }),
           });
         };
         if (!workspace) return reply(false);

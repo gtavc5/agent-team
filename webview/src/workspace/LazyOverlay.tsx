@@ -1,5 +1,5 @@
 import { Component, useEffect, useState } from "react";
-import type { ComponentType, ReactNode } from "react";
+import type { ComponentType, Key, ReactNode } from "react";
 
 class LoadBoundary extends Component<
   { children: ReactNode; fallback: ReactNode },
@@ -16,32 +16,63 @@ class LoadBoundary extends Component<
   }
 }
 
+type Loader<P extends object> = () => Promise<{ default: ComponentType<P> }>;
+
 type OverlayProps<P extends object> = {
-  loader: () => Promise<{ default: ComponentType<P> }>;
+  loader: Loader<P>;
+  contentKey?: Key;
   properties: P;
   loading: ReactNode;
   error: (retry: () => void) => ReactNode;
 };
 
+// Keep resolved components warm per loader so reopening or switching targets
+// renders synchronously without flashing the cold-load fallback again.
+const resolvedModules = new WeakMap<Loader<never>, ComponentType<never>>();
+
+function cachedModule<P extends object>(loader: Loader<P>): ComponentType<P> | null {
+  return (resolvedModules.get(loader as Loader<never>) as ComponentType<P> | undefined) ?? null;
+}
+
+function cacheModule<P extends object>(loader: Loader<P>, content: ComponentType<P>): void {
+  resolvedModules.set(loader as Loader<never>, content as ComponentType<never>);
+}
+
 function LoadAttempt<P extends object>({
   loader,
+  contentKey,
   properties,
   loading,
   error,
   retry,
 }: OverlayProps<P> & { retry: () => void }) {
   const [result, setResult] = useState<{
+    loader: Loader<P>;
     content: ComponentType<P> | null;
     failed: boolean;
-  }>({ content: null, failed: false });
+  }>(() => ({ loader, content: cachedModule(loader), failed: false }));
+
+  const cached = cachedModule(loader);
+  const current = result.loader === loader ? result : { loader, content: cached, failed: false };
+
   useEffect(() => {
+    const resolved = cachedModule(loader);
+    if (resolved) {
+      setResult((prev) =>
+        prev.loader === loader && prev.content === resolved && !prev.failed
+          ? prev
+          : { loader, content: resolved, failed: false },
+      );
+      return;
+    }
     let active = true;
     void loader().then(
       ({ default: content }) => {
-        if (active) setResult({ content, failed: false });
+        cacheModule(loader, content);
+        if (active) setResult({ loader, content, failed: false });
       },
       () => {
-        if (active) setResult({ content: null, failed: true });
+        if (active) setResult({ loader, content: null, failed: true });
       },
     );
     return () => {
@@ -49,11 +80,11 @@ function LoadAttempt<P extends object>({
     };
   }, [loader]);
 
-  if (result.failed) return error(retry);
-  const Content = result.content;
+  if (current.failed) return error(retry);
+  const Content = current.content;
   if (!Content) return loading;
   return (
-    <LoadBoundary fallback={error(retry)}>
+    <LoadBoundary key={contentKey} fallback={error(retry)}>
       <Content {...properties} />
     </LoadBoundary>
   );

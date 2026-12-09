@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, type RefObject } from "react";
+import { useLayoutEffect, useRef, type RefObject } from "react";
 
 const FOCUSABLE =
   ':is(button, input, textarea, select):not(:disabled), a[href], summary, [tabindex="0"]';
@@ -17,7 +17,8 @@ export function useBoardKeyboard(
     return () => opener?.focus?.();
   }, [pageRef]);
 
-  useEffect(() => {
+  // Trap the first Tab after the focus handoff, before the board paints.
+  useLayoutEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.defaultPrevented) return;
       const target = e.target as Node | null;

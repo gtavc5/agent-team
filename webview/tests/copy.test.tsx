@@ -3,7 +3,9 @@ import { fireEvent, render, waitFor } from "@testing-library/react";
 import { EventItem, MessageItem } from "../src/chat/messages";
 import { loadMath, MdBlock } from "../src/chat/markdown";
 import { FileOpenContext } from "../src/ui/fileRef";
-import { MAX_COPY_HTML } from "../src/ui/clipboard";
+import { copySelectionAsMarkdown, MAX_COPY_HTML } from "../src/ui/clipboard";
+import { PlainText } from "../src/ui/PlainText";
+import { planSource } from "../src/ui/planSource";
 import type { Message } from "../src/domain/client";
 import { message } from "./helpers/fixtures";
 
@@ -71,6 +73,45 @@ it("copies inline substrings and complete code as plain text", () => {
   expectCopy(pre, "ls *.cpp\necho [x]");
 });
 
+it("copies an oversized message selection as shown, but its header action copies the original", async () => {
+  const raw = JSON.stringify({
+    head: "h".repeat(500),
+    omitted: "x".repeat(30 * 1024),
+    tail: "t".repeat(300),
+  });
+  const msg = message("m1", { content: `Report:\r\n\r\n\`\`\`json\r\n${raw}\r\n\`\`\`\r\n` });
+  const [{ head, elisionLabel, tail }] = planSource(msg.content).raws;
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+  const { container, getByRole, findByRole } = render(
+    <MessageItem msg={msg} agents={[]} onOpenRaw={vi.fn()} />,
+  );
+  const code = container.querySelector(".raw-excerpt code")!;
+  expect(code.querySelector(".raw-excerpt-btn")?.textContent).toBe(elisionLabel);
+  const last = code.lastChild as Text;
+  select(range(text(code), 0, last, last.length));
+  expectCopy(code, [head, elisionLabel, tail].join("\n"));
+  fireEvent.click(getByRole("button", { name: "Copy message" }));
+  await findByRole("button", { name: "Copied" });
+  expect(writeText).toHaveBeenCalledExactlyOnceWith(msg.content);
+});
+
+it("copies one minified line across wrapped PlainText chunks without newlines", () => {
+  const raw = JSON.stringify(Array.from({ length: 2500 }, (_, i) => ({ index: i })));
+  const { container } = render(
+    <pre onCopy={copySelectionAsMarkdown}>
+      <code>
+        <PlainText text={raw} wrap />
+      </code>
+    </pre>,
+  );
+  const chunks = container.querySelectorAll("pre code > span");
+  expect(chunks.length).toBeGreaterThan(1);
+  const last = text(chunks[chunks.length - 1]);
+  select(range(text(chunks[0]), 0, last, last.length));
+  expectCopy(chunks[0], raw);
+});
+
 it("does not absorb the next inline code span on a triple click", () => {
   const [first, next] = renderReply("`src/a_b.ts`\n\n`next.ts` follows").querySelectorAll("p code");
   select(range(text(first), 0, text(next), 0));
@@ -120,11 +161,18 @@ it("leaves Firefox cell-only copy native but joins ranges split by a Copy button
 });
 
 it("leaves collapsed and oversized selections native, and does not cancel a rejected clipboard write", () => {
-  const p = renderReply("short\n\n" + "x".repeat(MAX_COPY_HTML + 1)).querySelectorAll("p");
+  // Build rich Markdown under both the per-block (24 KB) and chat aggregate (128 KB)
+  // budgets whose rendered HTML still exceeds MAX_COPY_HTML (200 KB).
+  const richParagraph = "**a** ".repeat(1200).trimEnd();
+  const richBlocks = Array.from({ length: 10 }, () => richParagraph).join("\n\n");
+  const body = renderReply(`short\n\n${richBlocks}`).querySelector(".message-content")!;
+  const p = body.querySelectorAll("p");
+  expect(p.length).toBeGreaterThan(1);
   select(range(text(p[0]), 0, text(p[0]), 0));
   expect(copy(p[0])).toEqual({ prevented: false, calls: [] });
-  select(contents(p[1]));
-  expect(copy(p[1])).toEqual({ prevented: false, calls: [] });
+  select(contents(body));
+  expect(body.innerHTML.length).toBeGreaterThan(MAX_COPY_HTML);
+  expect(copy(body)).toEqual({ prevented: false, calls: [] });
   select(contents(p[0]));
   const denied = vi.fn(() => {
     throw new Error("denied");

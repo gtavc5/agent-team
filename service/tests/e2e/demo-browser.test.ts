@@ -1,9 +1,9 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { formatBenchmarkTable, runDemoBrowserSuite } from "../../../scripts/bench-demo";
-import { WEB_DIR } from "../../../scripts/browser-harness";
-import { seedDemo } from "../../../scripts/seed-demo";
+import { formatBenchmarkTable, runDemoBrowserSuite } from "../../../scripts/dev/bench-demo";
+import { WEB_DIR } from "../../../scripts/dev/browser-harness";
+import { seedDemo } from "../../../scripts/dev/seed-demo";
 
 function checkSeed({ baseDir: base, projectId, workspaces }: ReturnType<typeof seedDemo>) {
   const config = join(base, "config.toml");
@@ -53,7 +53,7 @@ function checkBuildBoundaries() {
 }
 
 // Full-stack Chromium Demo E2E + Performance Regression Gate.
-// Runs against the real seeded demo (scripts/seed-demo.ts), real Server +
+// Runs against the real seeded demo (scripts/dev/seed-demo.ts), real Server +
 // HostRegistry/LocalHost, real built dist/webview bundle, real headless
 // Playwright Chromium, and the live Workspace 🎬 Replay Demo fixture.
 //

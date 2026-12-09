@@ -2,7 +2,7 @@ import { inspectPiAcpProfile } from "../../src/session/acp/auth";
 import {
   prepareControlledPiAgentHome,
   type PrepareControlledPiAgentHomeOptions,
-} from "../../../scripts/fixtures/pi-test-home";
+} from "../../../scripts/dev/fixtures/pi-test-home";
 import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:net";
 import { once } from "node:events";
@@ -450,6 +450,114 @@ describe("Pi RPC process-tree shutdown", () => {
       await client.shutdown(1000);
     }
   });
+
+  const spawnSupervisorTree = (
+    cwd: string,
+    opts: { withRunner?: boolean; detachLeaf?: boolean } = {},
+  ) => {
+    const providerDir = path.join(cwd, "custom provider pkg");
+    const sup = path.join(providerDir, "src", "acp", "supervisor.mjs");
+    const wrapper = path.join(cwd, "custom bin", "my-wrapper.mjs");
+    const worker = path.join(cwd, "tree-role.cjs");
+    fs.mkdirSync(path.dirname(sup), { recursive: true });
+    fs.mkdirSync(path.dirname(wrapper), { recursive: true });
+    // One parameterized script drives Pi, supervisor descendants, and an unrelated detached runner.
+    fs.writeFileSync(
+      worker,
+      `const fs=require('node:fs'),cp=require('node:child_process'),role=process.argv[2];
+      const mark=(n)=>{fs.writeFileSync(n+'.pid.tmp',String(process.pid));fs.renameSync(n+'.pid.tmp',n+'.pid');};
+      const wait=(f,done)=>{setInterval(()=>{if(!fs.existsSync(__dirname))process.exit(1);if(!fs.existsSync(f))return;if(done)fs.writeFileSync(done,'');process.exit(0);},20);setTimeout(()=>process.exit(1),20000);};
+      const go=(args,detached)=>cp.spawn(process.execPath,args,{cwd:__dirname,detached,stdio:'ignore'}).unref();
+      mark(role);
+      if(role==='pi'){
+        go([${JSON.stringify(sup)},'--command',${JSON.stringify(wrapper)}],true);
+        if(${String(!!opts.withRunner)})go([__filename,'runner'],true);
+        process.stdin.resume().once('end',()=>{fs.writeFileSync('eof','');process.exit(0);});
+        setTimeout(()=>process.exit(1),20000);
+      }else if(role==='sup'){go([${JSON.stringify(wrapper)}],true);wait('eof');}
+      else if(role==='wrapper'){go([__filename,'leaf'],${String(!!opts.detachLeaf)}||process.platform==='win32');wait('eof');}
+      else if(role==='leaf'){wait('release','finished');}
+      else if(role==='runner'){go([${JSON.stringify(sup)},'--command',${JSON.stringify(wrapper)},'--nested'],true);wait('release-runner');}
+      else if(role==='nested-sup'){wait('release-runner');}`,
+    );
+    fs.writeFileSync(
+      sup,
+      `import { createRequire } from 'node:module';
+      process.argv.splice(2, process.argv.length, process.argv.includes('--nested') ? 'nested-sup' : 'sup');
+      createRequire(import.meta.url)(${JSON.stringify(worker)});`,
+    );
+    fs.writeFileSync(
+      wrapper,
+      `import { createRequire } from 'node:module';
+      process.argv.splice(2, process.argv.length, 'wrapper');
+      createRequire(import.meta.url)(${JSON.stringify(worker)});`,
+    );
+    const proc = spawn(process.execPath, [worker, "pi"], { cwd, detached: true, stdio: "pipe" });
+    const rpc = new PiRpcClient({ child: proc, stdin: proc.stdin, stdout: proc.stdout });
+    const pidOf = (name: string) => Number(fs.readFileSync(path.join(cwd, `${name}.pid`), "utf8"));
+    return { proc, rpc, pidOf, target: { providerDir, binary: wrapper } };
+  };
+
+  it("isolates a detached ACP supervisor tree with custom paths while leaving an unrelated detached runner intact", async () => {
+    const cwd = testDirectory("pi-acp-supervisor-exit-");
+    const { proc, rpc, pidOf, target } = spawnSupervisorTree(cwd, { withRunner: true });
+    let acpPids: number[] = [],
+      runnerPids: number[] = [],
+      isolated: Promise<void> | undefined;
+    try {
+      acpPids = await vi.waitFor(() => ["pi", "sup", "wrapper", "leaf"].map(pidOf), {
+        timeout: 5000,
+      });
+      runnerPids = await vi.waitFor(() => ["runner", "nested-sup"].map(pidOf), { timeout: 5000 });
+      const polled = deferred();
+      const { setTimeout: realDelay } =
+        await vi.importActual<typeof import("node:timers/promises")>("node:timers/promises");
+      vi.mocked(processPollDelay).mockImplementationOnce((...a) => {
+        polled.resolve();
+        return realDelay(...a);
+      });
+      const exited = once(proc, "exit");
+      isolated = rpc
+        .isolateAcp(target)
+        .then(() => expect(fs.existsSync(path.join(cwd, "finished"))).toBe(true));
+      void isolated.catch(() => {});
+      expect(await exited).toEqual([0, null]);
+      await Promise.race([polled.promise, isolated]);
+      expect(process.kill(acpPids[3], 0)).toBe(true);
+      expect(await Promise.race([isolated, Promise.resolve("pending")])).toBe("pending");
+      fs.writeFileSync(path.join(cwd, "release"), "");
+      await isolated;
+      for (const pid of acpPids) expectExited(pid);
+      for (const pid of runnerPids) expect(process.kill(pid, 0)).toBe(true);
+    } finally {
+      vi.mocked(processPollDelay).mockReset();
+      fs.writeFileSync(path.join(cwd, "release"), "");
+      fs.writeFileSync(path.join(cwd, "release-runner"), "");
+      await isolated?.catch(() => {});
+      await rpc.shutdown();
+      for (const pid of [...acpPids, ...runnerPids])
+        await vi.waitFor(() => expectExited(pid), { timeout: 3000 });
+    }
+  }, 20000);
+
+  it("fails closed when a detached descendant in the ACP supervisor tree refuses to exit", async () => {
+    const cwd = testDirectory("pi-acp-supervisor-stuck-");
+    const { rpc, pidOf, target } = spawnSupervisorTree(cwd, { detachLeaf: true });
+    let acpPids: number[] = [];
+    try {
+      acpPids = await vi.waitFor(() => ["pi", "sup", "wrapper", "leaf"].map(pidOf), {
+        timeout: 5000,
+      });
+      await expect(rpc.isolateAcp({ ...target, timeoutMs: 500 })).rejects.toThrow(
+        "ACP process tree still running",
+      );
+      expect(process.kill(acpPids[3], 0)).toBe(true);
+    } finally {
+      fs.writeFileSync(path.join(cwd, "release"), "");
+      await rpc.shutdown();
+      for (const pid of acpPids) await vi.waitFor(() => expectExited(pid), { timeout: 3000 });
+    }
+  }, 20000);
 });
 
 describe("prepareControlledPiAgentHome", () => {

@@ -15,6 +15,7 @@ import {
   quotaRowLabels,
   quotaTone,
   selectSummaryWindows,
+  shortWindowLabel,
 } from "../src/sidebar/quota";
 
 import { initFrame } from "./fakeSocket";
@@ -54,6 +55,13 @@ it("marks only observed, available rows stale at the exact boundary", () => {
     "Codex (native)",
     "Codex (Pi)",
   ]);
+  expect(
+    quotaRowLabels([
+      { ...row, provider: "antigravity-acp", name: "Claude and GPT models" },
+      { ...row, provider: "antigravity-acp", name: "Gemini" },
+    ]),
+  ).toEqual(["Agy: Claude", "Agy: Gemini"]);
+  expect(shortWindowLabel("monthly")).toBe("mo");
 });
 
 it("takes the two highest-usage windows without reordering equal windows or mutating the input", () => {

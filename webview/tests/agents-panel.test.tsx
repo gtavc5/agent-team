@@ -141,9 +141,9 @@ describe("the agents panel in the app", () => {
   });
 
   const usedContext = { tokens: 96_000, window: 1_000_000 };
-  const bootContextCard = (agent: AgentInfo) => {
+  const bootContextCard = (agent: AgentInfo, active = "w1") => {
     const used = ws("w1", { name: "modules", projectLink: w1.projectLink, agents: [agent] });
-    const app = boot("w1", [lead, used, w2]);
+    const app = boot(active, [lead, used, w2]);
     openAgents();
     return app;
   };
@@ -159,6 +159,8 @@ describe("the agents panel in the app", () => {
     if (context === undefined) delete updated.context;
     const live = bootContextCard(original);
     expect(sessionCard("clice · lead")).toBeNull();
+    expect(card().classList.contains("ap-session-flat")).toBe(true);
+    expect(card().querySelector(".ap-session-head")).toBeNull();
     expect(card().querySelector(".ap-context")?.textContent).toBe("96k / 1M");
     receive(live.sock, { type: "agent_updated", workspaceId: "w1", agent: updated });
     if (context === undefined) {
@@ -178,19 +180,25 @@ describe("the agents panel in the app", () => {
     const expected = context === null ? "ctx unknown" : undefined;
     const contextLine = () => card().querySelector(".ap-context")?.textContent;
     expect(contextLine()).toBe(expected);
-    const brief = foldContextCard();
     live.unmount();
-    bootContextCard(updated);
+    const overviewLive = bootContextCard(updated, "lead");
+    expect(card().querySelector(".ap-brief")!.textContent).toContain("kisara");
+    fireEvent.click(card().querySelector(".ap-toggle")!);
     expect(contextLine()).toBe(expected);
-    expect(foldContextCard()).toBe(brief);
+    const brief = foldContextCard();
+    overviewLive.unmount();
+    bootContextCard(updated, "lead");
+    expect(card().querySelector(".ap-brief")!.textContent).toBe(brief);
   });
 
-  it("hides unloaded context on archive and accepts the restored agent snapshot", () => {
+  it("hides unloaded context on archive and keeps a single archived session directly restorable", () => {
     const baseAgent = agent("kisara", { context: null });
     const { sock } = bootContextCard(baseAgent);
     expect(card().querySelector(".ap-context")!.textContent).toBe("ctx unknown");
 
     receive(sock, { type: "workspace_archived", workspaceId: "w1", archivedAt: NOW + 1000 });
+    expect(document.querySelector(".ap-archived")).toBeNull();
+    expect(within(card()).getByRole("button", { name: "Restore" })).toBeTruthy();
     expect(card().querySelector(".ap-context")).toBeNull();
     expect(card().textContent).not.toContain("ctx unknown");
 

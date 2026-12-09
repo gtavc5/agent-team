@@ -1,13 +1,20 @@
 import { summarizeHistoryPage } from "../../service/src/workspace/summary";
 import type { Message as ServerMessage } from "../../service/src/workspace/types";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { act, fireEvent, screen } from "@testing-library/react";
+import { act, fireEvent, screen, within } from "@testing-library/react";
 import * as format from "../src/ui/format";
 import * as telemetry from "../src/ui/telemetry";
 import { AUTO_RELOAD, type AgentInfo, type Message, type Workspace } from "../src/domain/client";
 
 import { FakeSocket, initFrame, messagePage, searchReply } from "./fakeSocket";
-import { advanceTime, event, flushEffects, selectCode } from "./helpers/appTestKit";
+import {
+  advanceTime,
+  event,
+  flushEffects,
+  flushLazyFilesPanel,
+  selectCode,
+} from "./helpers/appTestKit";
+import { deferred } from "./helpers/deferred";
 import { agent, message, newMessageFrame, workspace } from "./helpers/fixtures";
 import { directory, textFile, jsonReply } from "./helpers/fileFixtures";
 import {
@@ -685,7 +692,7 @@ it("reopens a session evicted by its late detail reply", () => {
 
 const diagnostics = { issues: [] };
 
-const clickToLoad = (target: Element) => flushEffects(() => fireEvent.click(target));
+const clickToLoad = (target: Element) => flushLazyFilesPanel(() => fireEvent.click(target));
 
 describe("files panel", { tags: ["app-detail"] }, () => {
   const fetchMock = vi.fn((url: string) => {
@@ -814,6 +821,62 @@ describe("read state shared by every device", () => {
 });
 
 describe("debug strip", { tags: ["app-detail"] }, () => {
+  const shortcut = { code: "KeyS", altKey: true, shiftKey: true };
+
+  it.each(["saved", "failed"])(
+    "shares a %s snapshot across shortcut and sidebar, then uploads again",
+    async (outcome) => {
+      const pending = deferred<Response>();
+      const upload = vi
+        .fn(() => jsonReply({ path: "retry.json" }))
+        .mockReturnValueOnce(pending.promise);
+      vi.stubGlobal("fetch", (url: string) =>
+        url === "debug/snapshot" ? upload() : jsonReply(diagnostics),
+      );
+      boot([]);
+      await flushEffects();
+      fireEvent.click(screen.getByRole("button", { name: "Debug tools" }));
+      const strip = within(screen.getByRole("group", { name: "Debug tools" }));
+      const capture = strip.getByRole<HTMLButtonElement>("button", {
+        name: "Capture debug snapshot",
+      });
+      const pressShortcut = () => fireEvent.keyDown(document, shortcut);
+      const feedback = () => [
+        document.querySelector(".info-toast")?.textContent,
+        strip.getByRole("status").textContent,
+      ];
+      await act(async () => {
+        pressShortcut();
+        fireEvent.click(capture);
+        await import("../src/dev/debugSnapshot");
+      });
+      await flushEffects();
+      expect(upload).toHaveBeenCalledOnce();
+      expect(capture.disabled).toBe(true);
+      expect(feedback()).toEqual(["Saving debug snapshot…", "Saving snapshot…"]);
+
+      const failed = outcome === "failed";
+      await flushEffects(() =>
+        pending.resolve(
+          failed ? new Response(null, { status: 500 }) : Response.json({ path: "first.json" }),
+        ),
+      );
+      expect(feedback()).toEqual(
+        failed
+          ? ["Snapshot failed: snapshot upload failed: 500", "Snapshot failed"]
+          : ["Snapshot saved: first.json", "Snapshot saved"],
+      );
+      expect(capture.disabled).toBe(false);
+
+      await flushEffects(() => {
+        fireEvent.click(capture);
+        pressShortcut();
+      });
+      expect(upload).toHaveBeenCalledTimes(2);
+      expect(feedback()).toEqual(["Snapshot saved: retry.json", "Snapshot saved"]);
+    },
+  );
+
   it("captures with Alt+Shift+S without opening the strip or moving focus", async () => {
     const fetchMock = vi.fn((url: string) =>
       jsonReply(url === "debug/snapshot" ? { path: "/tmp/shortcut-snapshot.json" } : diagnostics),
@@ -822,15 +885,15 @@ describe("debug strip", { tags: ["app-detail"] }, () => {
     boot([settled(1)]);
     await flushEffects();
     composer().focus();
-    const shortcut = { code: "KeyS", altKey: true, shiftKey: true };
     fireEvent.keyDown(document, { ...shortcut, ctrlKey: true });
     fireEvent.keyDown(document, shortcut);
     fireEvent.keyDown(document, { ...shortcut, repeat: true });
-    expect(fetchMock.mock.calls.filter(([url]) => url === "debug/snapshot")).toHaveLength(1);
     expect(screen.queryByRole("group", { name: "Debug tools" })).toBeNull();
     expect(document.querySelector(".sidebar-debug-strip")?.hasAttribute("inert")).toBe(true);
     expect(document.activeElement).toBe(composer());
+    await act(() => import("../src/dev/debugSnapshot"));
     await flushEffects();
+    expect(fetchMock.mock.calls.filter(([url]) => url === "debug/snapshot")).toHaveLength(1);
     expect(document.querySelector(".info-toast")!.textContent).toContain("Snapshot saved:");
   });
 });

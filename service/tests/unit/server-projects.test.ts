@@ -284,11 +284,11 @@ function seed(opts: { leadArchived?: boolean; piWorkers?: boolean } = {}) {
     root,
     web,
     writeConfig: (source: string) => fs.writeFileSync(config, source),
-    start: (deploy = false, bootFence?: string) => start(base, web, deploy, bootFence),
+    start: (deploy = false) => start(base, web, deploy),
   };
 }
 
-async function start(base: string, web: string, deploy = false, bootFence?: string) {
+async function start(base: string, web: string, deploy = false) {
   // Socket ownership is covered by deploy-control.test on POSIX. Here exercise the real seal state machine.
   if (deploy) vi.spyOn(DeployControl.prototype, "listen").mockResolvedValue();
   const server = new Server(
@@ -298,7 +298,6 @@ async function start(base: string, web: string, deploy = false, bootFence?: stri
     deploy
       ? { baseDir: base, port: 0, label: "test", releaseId: "gen-test", installedRepoDir: base }
       : undefined,
-    bootFence,
   );
   let ws: WebSocket | undefined;
   const stop = () => {
@@ -649,36 +648,6 @@ describe("server project boundaries", () => {
       "queued follow-up dispatched after cold start turn",
     );
     launches[0].emit("event", { kind: "result", content: "" });
-  });
-
-  it("keeps the candidate fenced, journals a worker report, and dispatches only after verification", async () => {
-    const { base, start } = seed();
-    const transaction = path.join(base, "transaction.json");
-    fs.writeFileSync(transaction, "{}");
-    const { send, waitForFrame } = await start(true, transaction);
-    const input = {
-      type: "send_message",
-      workspaceId: "ws-lead",
-      content: "not admitted",
-      requestId: "fenced",
-    };
-    const report = sessionsByAgent.get("a-live")!.projectTool("report_progress");
-    await report.handler({ text: "durable report behind the fence" }, undefined, "test-call");
-    const inbox = path.join(base, "projects/proj-1/inbox.json");
-    expect(fs.readFileSync(inbox, "utf8")).toContain("durable report behind the fence");
-    send(input);
-    await waitForFrame(
-      "error",
-      "fenced send",
-      (f) => f.requestId === "fenced" && f.retryable === true,
-    );
-    expect(launches).toHaveLength(0);
-    fs.unlinkSync(transaction);
-    await vi.waitFor(
-      () => expect(launches[0]?.sent[0]).toContain("durable report behind the fence"),
-      { timeout: 2000 },
-    );
-    expect(launches[0].sent).toHaveLength(1);
   });
 
   it("dispatches on the new backend with worker tools and persists the switch", async () => {

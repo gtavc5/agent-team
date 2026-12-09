@@ -26,7 +26,8 @@ function baseQuotaRowName(row: Pick<QuotaRow, "provider" | "name">): string {
   if (!name) return shortProvider;
   if (provider === "antigravity-acp") {
     const clean = name.replace(/^antigravity(?:[\s·:/-]+)?/i, "").trim();
-    return clean ? `Agy: ${clean}` : "Agy";
+    const label = /^claude\s+and\s+gpt(?:\s+models)?$/i.test(clean) ? "Claude" : clean;
+    return label ? `Agy: ${label}` : "Agy";
   }
   if (provider === "openai-codex" || provider === "native-codex") {
     if (/^codex$/i.test(name)) return "Codex";

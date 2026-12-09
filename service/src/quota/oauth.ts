@@ -92,16 +92,26 @@ const kimiUsage = z.object({
   usage: kimiDetail.optional(),
   limits: z.array(kimiLimit).max(15).optional(),
 });
-const kimiRatioLabels = {
-  limit_5h: "5h",
-  limit_month_total: "monthly total",
-  limit_month_code: "monthly code",
-} as const;
-
-// Kimi's endpoint can return legacy `usage`/`limits[]` counters, normalized `usages` ratios, or
-// both; apply `usages` last so explicit ratios win on colliding window labels (such as "5h").
+// Prefer normalized `usages` (`5h` and `monthly`, preferring `limit_month_total` over
+// `limit_month_code`); fall back to legacy `usage`/`limits[]` only when `usages` is absent.
 function kimiWindows(raw: unknown): QuotaWindow[] {
   const { usage, usages, limits } = kimiUsage.parse(raw);
+  const monthly = usages?.limit_month_total ?? usages?.limit_month_code;
+  if (usages?.limit_5h || monthly) {
+    const out: QuotaWindow[] = [];
+    for (const [label, b] of [
+      ["5h", usages?.limit_5h],
+      ["monthly", monthly],
+    ] as const) {
+      if (!b) continue;
+      out.push({
+        label,
+        usedPct: Math.round(b.used_ratio * 100),
+        ...(b.reset_time && { resetsAt: Date.parse(b.reset_time) }),
+      });
+    }
+    return out;
+  }
   const windows = new Map<string, QuotaWindow>();
   const addDetail = (d: z.infer<typeof kimiDetail>, label: string) => {
     const used = d.used ?? (d.remaining !== undefined ? d.limit - d.remaining : undefined);
@@ -124,15 +134,6 @@ function kimiWindows(raw: unknown): QuotaWindow[] {
       detail,
       minutes ? (minutes % 60 === 0 ? `${minutes / 60}h` : `${minutes}m`) : `Limit ${i + 1}`,
     );
-  }
-  for (const [key, b] of Object.entries(usages ?? {})) {
-    if (!b) continue;
-    const label = kimiRatioLabels[key as keyof typeof kimiRatioLabels];
-    windows.set(label, {
-      label,
-      usedPct: Math.round(b.used_ratio * 100),
-      ...(b.reset_time && { resetsAt: Date.parse(b.reset_time) }),
-    });
   }
   return [...windows.values()];
 }

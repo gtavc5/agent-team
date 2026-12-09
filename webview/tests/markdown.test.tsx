@@ -1,12 +1,14 @@
 import { fireEvent, render } from "@testing-library/react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { ComponentProps } from "react";
-import { expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { FileOpenContext } from "../src/ui/fileRef";
 import { InlineMd, loadMath, MdBlock, StreamingMdBlock } from "../src/chat/markdown";
 import { EventItem } from "../src/chat/messages";
+import { planSource, type RawBlock } from "../src/ui/planSource";
+import { agent } from "./helpers/fixtures";
 
-const parsed = vi.hoisted(() => [] as unknown[]);
+const parsed = vi.hoisted(() => [] as (string | null | undefined)[]);
 vi.mock("react-markdown", async (importOriginal) => {
   const real = await importOriginal<typeof import("react-markdown")>();
   return {
@@ -16,6 +18,89 @@ vi.mock("react-markdown", async (importOriginal) => {
       return real.default(props);
     },
   };
+});
+
+afterEach(() => vi.unstubAllGlobals());
+
+const payload = JSON.stringify({ report: "x".repeat(30 * 1024) });
+
+it.each([
+  ["MdBlock", MdBlock],
+  ["StreamingMdBlock", StreamingMdBlock],
+] as const)("bounds oversized parses in %s", (_name, Block) => {
+  parsed.length = 0;
+  const view = render(<Block>{`Before.\n\n\`\`\`json\n${payload}`}</Block>);
+  view.rerender(<Block>{`Before.\n\n\`\`\`json\n${payload}\n\`\`\`\n\nAfter.`}</Block>);
+  expect(parsed.length).toBeGreaterThan(0);
+  for (const source of parsed) expect(source?.length).toBeLessThanOrEqual(24 * 1024);
+  expect(view.container.querySelector("pre code")?.textContent).toBe(payload);
+  expect(view.getByText("After.")).toBeTruthy();
+});
+
+it("preserves a details summary and fold around an oversized report", () => {
+  const { container } = render(
+    <StreamingMdBlock>{`<details open><summary>Report</summary>\n\n${payload}\n\n</details>`}</StreamingMdBlock>,
+  );
+  expect(container.querySelector("details[open] > summary")?.textContent).toBe("Report");
+  expect(container.querySelector("details pre code")?.textContent).toBe(payload);
+});
+
+it("keeps an oversized worker report's Finished prefix before its placeholder", () => {
+  const { container } = render(
+    <MdBlock workerAgent={agent("a", { name: "Worker" })} workerPrefix="Finished:">
+      {`Finished:\n${payload}`}
+    </MdBlock>,
+  );
+  const prefix = container.querySelector(".worker-report-prefix")!;
+  expect(prefix.textContent).toContain("Worker Finished:");
+  const block = container.querySelector(".code-block")!;
+  expect(prefix.parentElement?.nextElementSibling).toBe(block);
+  expect(block.querySelector("code")?.textContent).toBe(payload);
+});
+
+it("copies the full PlainText fallback when no raw opener is provided", async () => {
+  const raw = "a long plain-text line\r\n".repeat(1600) + "end  ";
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+  const view = render(<MdBlock>{`\`\`\`text\n${raw}\n\`\`\``}</MdBlock>);
+  const code = view.container.querySelector(".code-block pre code")!;
+  expect(code.querySelectorAll(":scope > span").length).toBeGreaterThan(1);
+  expect(code.textContent).toBe(raw);
+  expect(view.container.querySelector(".raw-excerpt-btn")).toBeNull();
+  fireEvent.click(view.getByRole("button", { name: "Copy" }));
+  await view.findByRole("button", { name: "Copied" });
+  expect(writeText).toHaveBeenCalledExactlyOnceWith(raw);
+});
+
+it("keeps existing DOM mounted when a streaming block crosses 24 KB", () => {
+  const view = render(
+    <StreamingMdBlock
+      excerpt
+    >{`<details open><summary>Report</summary>\n\nshort\n\n</details>`}</StreamingMdBlock>,
+  );
+  const details = view.container.querySelector("details")!;
+  view.rerender(
+    <StreamingMdBlock
+      excerpt
+    >{`<details open><summary>Report</summary>\n\n${payload}\n\n</details>`}</StreamingMdBlock>,
+  );
+  expect(view.container.querySelector("details")).toBe(details);
+  expect(details.open).toBe(true);
+  expect(view.container.querySelector("button.raw-excerpt-btn")).toBeNull();
+  expect(view.container.querySelector("span.raw-excerpt-btn")?.textContent).toContain("streaming");
+});
+
+it("opens a chat excerpt with its RawBlock and opener instead of a code copy action", () => {
+  const source = `\`\`\`json\n${payload}\n\`\`\``;
+  const [block] = planSource(source).raws;
+  const open = vi.fn<(raw: RawBlock, opener: HTMLElement) => void>();
+  const { container, getByRole } = render(<MdBlock onOpenRaw={open}>{source}</MdBlock>);
+  const opener = getByRole("button", { name: block.elisionLabel });
+  expect(opener.title).toBe(block.openLabel);
+  expect(container.querySelector(".raw-excerpt .raw-excerpt-btn")).toBe(opener);
+  expect(container.querySelector(".code-block, .copy-btn")).toBeNull();
+  fireEvent.click(opener);
+  expect(open).toHaveBeenCalledExactlyOnceWith(block, opener);
 });
 
 it("isolates external navigation and only opens a file reference through the workspace", () => {

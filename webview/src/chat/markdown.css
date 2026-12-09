@@ -106,6 +106,20 @@ code code,
   font-size: inherit;
 }
 
+.raw-excerpt .raw-excerpt-btn {
+  position: relative;
+  display: inline-block;
+  vertical-align: top;
+  white-space: normal;
+  border-radius: var(--radius-sm);
+}
+.raw-excerpt span.raw-excerpt-btn {
+  cursor: default;
+  &:hover {
+    color: var(--text-muted);
+  }
+}
+
 /* Shared single-cell grid overlays sticky actions without scrolling them sideways. */
 .code-block {
   display: grid;
@@ -187,6 +201,13 @@ code code,
 }
 
 /* Unlayered so it always outranks the lazily imported KaTeX stylesheet. */
+.message-content .katex:not(.katex-display .katex) {
+  display: inline-block;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  vertical-align: bottom;
+}
 span.katex-display {
   overflow-x: auto;
   overflow-y: hidden;
@@ -198,7 +219,7 @@ span.katex-display {
   :is(.event-content, .system-message) .code-block {
     --code-copy-inset: 7px;
   }
-  .code-block > :is(.copy-btn, .code-block .code-block-actions) {
+  .code-block > :is(.copy-btn, .code-block-actions) {
     top: 5px;
   }
   .code-block {
@@ -233,7 +254,13 @@ span.katex-display {
   }
 }
 @media (hover: hover) {
-  :is(:is(.code-block, .event-summary-line) .copy-btn):hover {
+  :is(.code-block, .event-summary-line) .copy-btn:hover {
     color: var(--text-primary);
+  }
+}
+@media (max-width: 768px), (max-height: 500px) {
+  .raw-excerpt .raw-excerpt-btn {
+    padding: 10px 0;
+    margin: -8px 0;
   }
 }

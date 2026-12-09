@@ -1,4 +1,3 @@
-import { LazyOverlay } from "../workspace/LazyOverlay";
 import { tPanel } from "../ui/i18n/panels";
 import { useT, t } from "../ui/i18n/chat";
 import {
@@ -25,8 +24,10 @@ import { formatScheduleTime } from "../composer/scheduleTime";
 import { useComposerDraftController } from "../composer/useComposerDraft";
 import { AUTO_RELOAD, type AgentInfo, type Project, type Workspace } from "../domain/client";
 import { AgentsPanel, type AgentsPanelActions } from "../panels/AgentsPanel";
-import { FilesPanel, type CodeQuote } from "../panels/FilesPanel";
+import type { CodeQuote, FilesPanel } from "../panels/FilesPanel";
+import * as filesPanelLoader from "../panels/loadFilesPanel";
 import { Rail, type RailItem } from "../panels/Rail";
+import { RawTextPanel } from "../panels/RawTextPanel";
 import { workCount } from "../panels/SessionTasks";
 const loadSessionStats = () =>
   import("../panels/SessionStats").then(({ SessionStats }) => ({ default: SessionStats }));
@@ -61,6 +62,7 @@ import { telemetryTarget } from "../ui/telemetryEvents";
 import { shouldShowJumpToLatest } from "../viewport/jumpLatest";
 import { useTranscriptReading } from "../viewport/useTranscriptReading";
 import { GitBar } from "../workspace/GitBar";
+import { LazyOverlay } from "../workspace/LazyOverlay";
 import { ReportSwitch } from "../workspace/ReportSwitch";
 import { agentState, isAgentActive, pillLabel } from "../workspace/agents";
 import { AgentAvatar } from "../workspace/avatar";
@@ -73,6 +75,7 @@ export interface WorkspaceShellActions {
   forgetReadingPosition: (id: string) => void;
   startJump: (wsId: string, msgId: string, fromSearch: boolean) => void;
   hidePanel: () => void;
+  hidePanelOnPhone?: () => void;
 }
 
 function sameWorkerLook(a: AgentInfo, b: AgentInfo): boolean {
@@ -270,13 +273,52 @@ function AgentsPanelHost({
   );
 }
 
+export function FilesPanelFallback({
+  changesOnly = false,
+  failed = false,
+  retry,
+}: {
+  changesOnly?: boolean;
+  failed?: boolean;
+  retry?: () => void;
+}) {
+  if (!failed) {
+    return (
+      <div className="file-note" role="status">
+        {changesOnly ? "Loading changes…" : "Loading files…"}
+      </div>
+    );
+  }
+  return (
+    <div className="file-note fp-load-error">
+      <p className="file-error" role="alert">
+        {changesOnly
+          ? "Could not load changes. Check your connection and try again."
+          : "Could not load files. Check your connection and try again."}
+      </p>
+      <button
+        type="button"
+        className="panel-btn"
+        onClick={(event) => {
+          event.currentTarget.closest<HTMLElement>(".side-panel")?.focus({ preventScroll: true });
+          retry?.();
+        }}
+      >
+        Retry
+      </button>
+    </div>
+  );
+}
+
 function FilesPanelHost({
   activeWsId,
   project,
+  contentKey,
   ...props
 }: Omit<ComponentProps<typeof FilesPanel>, "roots"> & {
   activeWsId: string | null;
   project: Project | undefined;
+  contentKey: string;
 }) {
   const roots = useServerSelector(
     (s) => {
@@ -287,7 +329,15 @@ function FilesPanelHost({
       a.length === b.length &&
       a.every((root, i) => root.path === b[i].path && root.label === b[i].label),
   );
-  return <FilesPanel {...props} roots={roots} />;
+  return (
+    <LazyOverlay
+      loader={filesPanelLoader.loadFilesPanel}
+      contentKey={contentKey}
+      properties={{ ...props, roots }}
+      loading={<FilesPanelFallback changesOnly={props.changesOnly} />}
+      error={(retry) => <FilesPanelFallback changesOnly={props.changesOnly} failed retry={retry} />}
+    />
+  );
 }
 
 export interface WorkspaceViewProps {
@@ -470,12 +520,15 @@ export const WorkspaceView = memo(function WorkspaceView({
     .join("\n");
   const settledAgents = useMemo<AgentInfo[]>(
     () => activeWs?.agents ?? [],
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on how the agents look; see above
+    // oxlint-disable-next-line react/exhaustive-deps -- keyed on how the agents look; see above
     [agentsLook],
   );
 
   const {
     openPanel,
+    activeRawView,
+    openRawView,
+    closeRawView,
     togglePanel,
     hidePanel,
     hidePanelOnPhone,
@@ -503,6 +556,7 @@ export const WorkspaceView = memo(function WorkspaceView({
     forgetReadingPosition,
     startJump,
     hidePanel,
+    hidePanelOnPhone,
   };
 
   const agentActions = useMemo<AgentsPanelActions>(
@@ -563,7 +617,7 @@ export const WorkspaceView = memo(function WorkspaceView({
   );
   const choiceWorkspaceId = activeWs?.id;
   // A workspace switch used to remount and reset every fold.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+  // oxlint-disable-next-line react/exhaustive-deps
   const transcriptChoices = useMemo((): TranscriptChoices => new Map(), [choiceWorkspaceId]);
   const jumpToWorkspaceMessage = useCallback(
     (wsId: string, msgId: string) => {
@@ -623,6 +677,8 @@ export const WorkspaceView = memo(function WorkspaceView({
       })
     : false;
 
+  const agentsVisible = !activeRawView && openPanel === "agents";
+
   return (
     <>
       <div className="main-panel">
@@ -651,9 +707,9 @@ export const WorkspaceView = memo(function WorkspaceView({
                 })()}
                 <button
                   className="agents-chip"
-                  aria-pressed={openPanel === "agents"}
+                  aria-pressed={agentsVisible}
                   title={tr("agentsAndSessions")}
-                  {...telemetryTarget(openPanel === "agents" ? "panel.close" : "panel.agents")}
+                  {...telemetryTarget(agentsVisible ? "panel.close" : "panel.agents")}
                   onClick={() => togglePanel("agents")}
                 >
                   <span className="agents-chip-avatars">
@@ -667,7 +723,9 @@ export const WorkspaceView = memo(function WorkspaceView({
                   <span className="agents-chip-label">
                     {activeWs.agents.length > 1 ? (
                       <>
-                        <span>{tr("agentCount", { count: activeWs.agents.length })}</span>{" "}
+                        <span className="clip agents-chip-count">
+                          {tr("agentCount", { count: activeWs.agents.length })}
+                        </span>{" "}
                         <span className="agents-chip-status">
                           {chipStatus(activeWs, connected)}
                         </span>
@@ -679,7 +737,7 @@ export const WorkspaceView = memo(function WorkspaceView({
                 </button>
               </div>
               <div className="workspace-info-bar">
-                <span className="ws-info-item" title={activeWs.cwd}>
+                <span className="ws-info-item ws-info-cwd" title={activeWs.cwd}>
                   <Icon name="folder" />
                   <span className="ws-info-path">
                     <bdi>{activeWs.cwd}</bdi>
@@ -883,6 +941,7 @@ export const WorkspaceView = memo(function WorkspaceView({
                                       projectSealed ? undefined : draftStore.handleMentionAgent
                                     }
                                     isTurnTail={isTurnTail}
+                                    onOpenRaw={openRawView}
                                   />
                                 );
                                 const from = msg.from?.workspaceId;
@@ -966,7 +1025,7 @@ export const WorkspaceView = memo(function WorkspaceView({
           <FilesPanelHost
             activeWsId={activeWsId}
             project={activeProject}
-            key={`${files.wsId}:${files.seq}`}
+            contentKey={`${files.wsId}:${files.seq}`}
             wsId={files.wsId}
             target={files.ref}
             onAsk={askAbout}
@@ -979,7 +1038,7 @@ export const WorkspaceView = memo(function WorkspaceView({
           <FilesPanelHost
             activeWsId={activeWsId}
             project={activeProject}
-            key={activeWs.id}
+            contentKey={activeWs.id}
             wsId={activeWs.id}
             target={{ path: activeWs.cwd }}
             onAsk={askAbout}
@@ -1012,6 +1071,14 @@ export const WorkspaceView = memo(function WorkspaceView({
             )}
           />
         </SidePanel>
+      )}
+      {activeRawView && (
+        <RawTextPanel
+          view={activeRawView}
+          inset={sidebarWidth}
+          initialWidth={filesChrome.width}
+          onClose={closeRawView}
+        />
       )}
       {activeWs && (
         <RailHost

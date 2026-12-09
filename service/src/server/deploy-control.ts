@@ -4,7 +4,6 @@ import * as net from "node:net";
 import {
   assertDeploySocketPath,
   restrictSocket,
-  resolveInstanceDir,
   yaatLayout,
   ensurePrivateDir,
 } from "../storage/layout";
@@ -12,6 +11,11 @@ import { performance } from "node:perf_hooks";
 
 export const DEPLOY_RETRY = "Deployment is sealing this server. Retry shortly.";
 export type Blockers = Record<string, number>;
+export interface BlockingWorkspace {
+  id: string;
+  title?: string;
+  reason?: string;
+}
 export interface DeployTarget {
   installedRepoDir: string;
   releaseId: string;
@@ -25,7 +29,6 @@ interface Lease {
   expires: number;
   ready: boolean;
   controller: AbortController;
-  committed?: boolean;
   timer?: NodeJS.Timeout;
 }
 
@@ -45,9 +48,7 @@ export class DeployControl {
     private readonly retire: (signal: AbortSignal) => Promise<void>,
     private readonly resumed: () => void,
     private readonly leaseMs = 20_000,
-    private readonly transaction = yaatLayout(
-      resolveInstanceDir(undefined, target.installedRepoDir),
-    ).releaseTransactionFile,
+    private readonly blockingWorkspaces?: () => BlockingWorkspace[],
   ) {}
 
   get sealed(): boolean {
@@ -65,18 +66,13 @@ export class DeployControl {
   // Called on unsolicited events, not only at the next status poll: a short
   // turn can start and end while the controller waits on child retirement.
   observe(busy = Object.values(this.blockers()).some(Boolean)): void {
-    if (this.lease && !this.lease.committed && busy) this.release();
+    if (this.lease && busy) this.release();
   }
 
   status() {
-    if (
-      this.lease &&
-      (this.lease.committed
-        ? !fs.existsSync(this.transaction)
-        : performance.now() >= this.lease.expires)
-    )
-      this.release();
+    if (this.lease && performance.now() >= this.lease.expires) this.release();
     if (!this.retiring) this.observe();
+    const blockingWorkspaces = this.blockingWorkspaces?.();
     return {
       ...this.target,
       pid: process.pid,
@@ -84,9 +80,9 @@ export class DeployControl {
       sealed: this.sealed,
       deployId: this.lease?.id,
       commitReady: this.lease?.ready === true,
-      committed: this.lease?.committed === true,
       leaseRemainingMs: this.lease ? Math.floor(this.lease.expires - performance.now()) : 0,
       blockers: { ...this.blockers(), ...(this.retiring ? { retirement: 1 } : {}) },
+      ...(blockingWorkspaces?.length ? { blockingWorkspaces } : {}),
     };
   }
 
@@ -111,25 +107,6 @@ export class DeployControl {
     if (msg.cmd === "unseal") {
       if (this.lease && this.lease.id !== id) throw new Error("Seal owner mismatch");
       this.release();
-      return this.status();
-    }
-    if (msg.commit === true) {
-      const lease = this.lease;
-      if (
-        !lease ||
-        lease.id !== id ||
-        !lease.ready ||
-        !fs.existsSync(this.transaction) ||
-        this.retiring ||
-        Object.values(state.blockers).some(Boolean)
-      )
-        return state;
-      clearTimeout(lease.timer);
-      lease.committed = true;
-      // A committed handoff remains fenced until external recovery resolves the transaction.
-      lease.timer = setInterval(() => {
-        if (!fs.existsSync(this.transaction)) this.release(lease);
-      }, 500);
       return this.status();
     }
     if (this.sealed || Object.values(state.blockers).some(Boolean)) return state;

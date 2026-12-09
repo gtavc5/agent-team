@@ -634,7 +634,7 @@
   position: absolute;
   top: calc(100% + 4px);
   right: 0;
-  z-index: 20;
+  z-index: var(--z-float);
   padding: 3px 6px;
   border-radius: var(--radius-sm);
   background: var(--bg-elevated);
@@ -720,8 +720,7 @@
   &:hover {
     background: var(--bg-hover);
   }
-  :is(&:is(:hover, :focus-within)) .ws-idle-toggle .events-toggle,
-  :is(&:is(:hover, :focus-within)) .ws-idle-fold {
+  &:is(:hover, :focus-within) :is(.ws-idle-toggle .events-toggle, .ws-idle-fold) {
     opacity: 1;
   }
 }
@@ -854,6 +853,9 @@
 }
 .ws-group-header.active .ws-group-attention {
   padding-inline: 3px;
+}
+:is(.task-item, .ws-group-header).active .session-silence-quiet:focus-visible {
+  outline-color: var(--on-solid);
 }
 .task-item.active :is(.task-archive, .task-delete),
 .ws-group-header.active .ws-group-actions button {
@@ -1318,7 +1320,7 @@
     top: var(--app-offset, 0px);
     left: 0;
     height: var(--app-height, 100%);
-    z-index: 100;
+    z-index: var(--z-drawer);
     width: 280px !important;
     transform: translateX(-100%);
     box-shadow: none;
@@ -1343,14 +1345,14 @@
     top: var(--app-offset, 0px);
     inset-inline: 0;
     height: var(--app-height, 100%);
-    z-index: 99;
+    z-index: calc(var(--z-drawer) - 1);
     background: var(--backdrop);
     transition: opacity var(--motion-quick) var(--ease-out);
     @starting-style {
       opacity: 0;
     }
     &.closing {
-      z-index: 101;
+      z-index: calc(var(--z-drawer) + 1);
       background: transparent;
     }
   }
@@ -1391,8 +1393,11 @@
       right: 6px;
     }
   }
+  .search-bar input {
+    font-size: 16px;
+  }
   .search-clear {
-    top: 0;
+    top: 2px;
     right: 12px;
     height: 30px;
     padding: 0 10px;
@@ -1440,7 +1445,7 @@
   }
 }
 
-@media (max-width: 768px), (pointer: coarse) {
+@media (max-width: 768px), (max-height: 500px), (pointer: coarse) {
   .ws-idle-toggle {
     min-height: 36px;
   }

@@ -1,5 +1,6 @@
 import type { KeyboardEvent, RefObject } from "react";
 import type { Message } from "../domain/client";
+import { CHAT_AGGREGATE_CAP, MAX_MD_BLOCK_CHARS, planSource } from "../ui/planSource";
 import { rememberReadingPosition, type ReadingPosition } from "./readingAnchor";
 
 // Leave room inside the 45-row DOM budget for focus, a selection's endpoints,
@@ -29,6 +30,18 @@ export type WindowAnchor = { id?: string; offset?: number };
 export const sameKey = (a: readonly unknown[], b: readonly unknown[]) =>
   a.length === b.length && a.every((v, i) => Object.is(v, b[i]));
 
+const plannedLengths = new WeakMap<Message, number>();
+
+function estimatedContentLength(msg: Message): number {
+  if (msg.content.length <= MAX_MD_BLOCK_CHARS) return msg.content.length;
+  let length = plannedLengths.get(msg);
+  if (length === undefined) {
+    length = planSource(msg.content, { aggregateCap: CHAT_AGGREGATE_CAP }).text.length;
+    plannedLengths.set(msg, length);
+  }
+  return length;
+}
+
 export function transcriptGeometry(
   messages: readonly Message[],
   width: number,
@@ -51,7 +64,7 @@ export function transcriptGeometry(
       cached?.width === width
         ? cached.height
         : 42 +
-          Math.ceil(msg.content.length / columns) * 18 +
+          Math.ceil(estimatedContentLength(msg) / columns) * 18 +
           Math.min(msg.events?.length ?? 0, 12) * 8 +
           (msg.images?.length ? 180 : 0);
     offsets.push(offsets[i] + height);

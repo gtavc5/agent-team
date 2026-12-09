@@ -11,8 +11,8 @@ import {
   type Page,
 } from "playwright";
 import { afterAll, expect } from "vitest";
-import { ensureWebviewBuilt } from "../../../scripts/browser-harness";
-import { seedDemo, type SeedDemoResult } from "../../../scripts/seed-demo";
+import { ensureWebviewBuilt } from "../../../scripts/dev/browser-harness";
+import { seedDemo, type SeedDemoResult } from "../../../scripts/dev/seed-demo";
 import { Server } from "../../src/server/server";
 import { closeHistory } from "../../src/workspace/state";
 

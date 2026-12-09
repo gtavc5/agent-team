@@ -88,6 +88,7 @@
   .code-block--diagram.code-block {
     --diagram-action-width: 28px;
     --diagram-action-gap: 10px;
+    --diagram-action-inset: var(--code-copy-inset, 9px);
     --code-copy-end: calc(var(--diagram-status-end) + 1px);
   }
   .code-block .code-block-actions .copy-btn {

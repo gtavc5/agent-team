@@ -72,6 +72,13 @@
   --fs-tag: 10px;
   --hit-row: 28px;
   --hit-control: 32px;
+  --z-float: 10;
+  --z-panel: 40;
+  --z-sheet: 60;
+  --z-drawer: 80;
+  --z-board: 100;
+  --z-modal: 200;
+  --z-toast: 300;
 }
 
 :root[data-theme="dark"] {

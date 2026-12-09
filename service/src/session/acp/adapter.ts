@@ -327,6 +327,21 @@ const reply = z.object({
   quota: z.object({ at: observedAt, groups: z.array(group).min(1).max(32) }),
 });
 
+const CLAUDE_AND_GPT_MODELS = /^claude\s+and\s+gpt(?:\s+models)?$/i;
+
+export const normalizeAcpGroupName = (name: string): string =>
+  CLAUDE_AND_GPT_MODELS.test(name.trim()) ? "Claude" : name;
+
+export function normalizeAcpNamedItems<T extends { name: string }>(items: readonly T[]): T[] {
+  const seen = new Set(items.map((item) => item.name));
+  return items.map((item) => {
+    const name = normalizeAcpGroupName(item.name);
+    if (name === item.name || seen.has(name)) return item;
+    seen.add(name);
+    return { ...item, name };
+  });
+}
+
 type AcpQuotaContext = Pick<ExtensionContext, "modelRegistry"> & Pick<ExtensionAPI, "events">;
 
 export const antigravityAdapter = {
@@ -338,16 +353,18 @@ export const antigravityAdapter = {
       ctx.events.emit(`${ACP}:quota:request`, { reply: resolve }),
     );
     const { at, groups } = reply.parse(raw).quota;
-    const samples = groups
-      .filter((g) => g.buckets.length)
-      .map(({ displayName: name, buckets }) => {
-        const windows = buckets.map(({ window: label, remainingFraction, resetTime }) => ({
-          label,
-          usedPct: Math.round(100 * (1 - remainingFraction)),
-          ...(resetTime && { resetsAt: Date.parse(resetTime) }),
-        }));
-        return { name, windows };
-      });
+    const samples = normalizeAcpNamedItems(
+      groups
+        .filter((g) => g.buckets.length)
+        .map(({ displayName: name, buckets }) => ({
+          name,
+          windows: buckets.map(({ window: label, remainingFraction, resetTime }) => ({
+            label,
+            usedPct: Math.round(100 * (1 - remainingFraction)),
+            ...(resetTime && { resetsAt: Date.parse(resetTime) }),
+          })),
+        })),
+    );
     return { provider: ACP, observedAt: at, availability: "available", groups: samples };
   },
 };

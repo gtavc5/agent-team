@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, relative, resolve } from "node:path";
 import { createRequire } from "node:module";
 import { describe, expect, it } from "vitest";
-import { formatFailure, rerunCommand, testPattern } from "../../../scripts/test-reporter.mjs";
+import { formatFailure, rerunCommand, testPattern } from "../../../scripts/dev/test-reporter.mjs";
 
 const file = "tests/unit/test-output-governance.test.mjs";
 const leaf = `fails for 'quotes' "$x" [literal]`;
@@ -25,7 +25,7 @@ if (process.env[marker]) {
 } else {
   const workspace = resolve(import.meta.dirname, "../..");
   const run = (args, env = {}) =>
-    runNode(["../scripts/run-tests.mjs", "service", "fast", file, ...args], {
+    runNode(["../scripts/dev/run-tests.mjs", "service", "fast", file, ...args], {
       cwd: workspace,
       timeout: 20_000,
       env: { ...process.env, CI: "", VERBOSE: "", [marker]: "1", ...env },

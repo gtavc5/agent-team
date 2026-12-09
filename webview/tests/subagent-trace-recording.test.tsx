@@ -78,6 +78,42 @@ it("routes held and refreshed Pi traces to their owner across a reconnect", asyn
           await new Promise(requestAnimationFrame);
         });
         const first = toggle("Alpha");
+        const launchMsg = first.closest<HTMLElement>(".message");
+        // Recorded mid-run `action: "status"` must leave both cards running and cancellable.
+        let settledState = "";
+        await act(async () => {
+          const settled = waitForHubReply(
+            socket,
+            (frame) => {
+              if (
+                frame.type === "agent_state" &&
+                frame.workspaceId === id &&
+                (frame.state === "waiting" || frame.state === "idle")
+              ) {
+                settledState = String(frame.state);
+                return true;
+              }
+              return false;
+            },
+            "status-turn-settled",
+          );
+          const inspect = Promise.resolve().then(() => {
+            fireEvent.change(input, { target: { value: "check progress" } });
+            fireEvent.keyDown(input, { key: "Enter" });
+            return tape.inspectStatus("check progress");
+          });
+          await Promise.all([settled, inspect]);
+          await new Promise(requestAnimationFrame);
+        });
+        expect(settledState).toBe("waiting");
+        for (const name of ["Alpha", "Beta"]) {
+          const item = toggle(name).closest<HTMLElement>(".subagent-item")!;
+          expect(item.closest<HTMLElement>(".message")).toBe(launchMsg);
+          expect(item.matches(".subagent-running")).toBe(true);
+          expect(item.matches(".subagent-failed")).toBe(false);
+          expect(item.textContent).not.toContain("✗");
+          expect(within(item).getByTitle("Cancel this subagent")).toBeTruthy();
+        }
         const held = holdHubReply(socket, (f) => f.type === "subagent_trace_page");
         fireEvent.click(first);
         const stale = await held;
@@ -132,6 +168,7 @@ it("routes held and refreshed Pi traces to their owner across a reconnect", asyn
           .flatMap((m) => m.events ?? [])
           .find((e) => e.kind === "subagent_start" && e.subagent?.taskId === "pi:run-1/task-2");
         expect(saved?.subagent?.summary).toBe(output);
+        expect(card.matches(".subagent-running")).toBe(true);
         expect(within(card).getByTitle("Cancel this subagent")).toBeTruthy();
         expect(beta.querySelector(".subagent-model")?.textContent).toBe("scenario");
         expect(beta.querySelector(".subagent-header")?.textContent).toContain("high");

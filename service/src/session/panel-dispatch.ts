@@ -28,8 +28,10 @@ export const readySchema = z.object({
 export type PanelReadyReport = z.infer<typeof readySchema>;
 // Bound the serialized notification, not just string length: JSON escaping may expand each byte.
 export function childCompletion(value: unknown) {
-  const { runId, results } = row(value);
-  if (typeof runId !== "string" || !Array.isArray(results)) return;
+  const data = row(value);
+  if (data.awaitedByWorkflow === true) return;
+  const { runId, results } = data;
+  if (typeof runId !== "string" || !runId || !Array.isArray(results)) return;
   let remaining = 120 * 1024;
   const children = results.slice(0, 128).map((item: unknown, i: number) => {
     const child = row(item);
@@ -42,21 +44,42 @@ export function childCompletion(value: unknown) {
       output = kept.toString() + (kept.length < bytes.length ? "\n[output truncated]" : "");
       remaining -= kept.length;
     }
+    const status =
+      child.detached === true
+        ? "detached"
+        : (string(child.status)?.slice(0, 32) ?? string(child.state)?.slice(0, 32));
     return {
       index,
       workflowKey: childKey(child, index).slice(0, 256),
       agent: string(child.agent)?.slice(0, 128),
-      status:
-        string(child.status)?.slice(0, 32) ?? (child.success === false ? "failed" : "completed"),
+      status,
       finalOutput: output,
     };
   });
   return { runId: runId.slice(0, 256), results: children };
 }
 
+export function childStarted(value: unknown) {
+  const data = row(value);
+  if (data.parentWorkflowRunId != null) return;
+  const runId = string(data.id)?.slice(0, 256);
+  const asyncDir = string(data.asyncDir)?.slice(0, 4096);
+  if (!runId || !asyncDir) return;
+  const toolCallId = string(data.toolCallId)?.slice(0, 256);
+  return {
+    runId,
+    asyncDir,
+    ...(toolCallId ? { toolCallId } : {}),
+  };
+}
+
 export type PanelEvent =
   | { kind: "quota"; snapshot: QuotaSnapshot }
-  | { kind: "jobs_changed"; completion?: ReturnType<typeof childCompletion> };
+  | {
+      kind: "jobs_changed";
+      completion?: ReturnType<typeof childCompletion>;
+      started?: ReturnType<typeof childStarted>;
+    };
 type Call = { kind: "call"; name: string; params: unknown; callId: string };
 export type PanelOp =
   | PanelEvent

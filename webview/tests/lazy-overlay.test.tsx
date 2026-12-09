@@ -60,12 +60,17 @@ it.each([
   },
 );
 
-it("returns to the board opener even when its search takes focus before passive effects", async () => {
+it("traps Tab before passive effects and returns to the board opener", async () => {
+  let focusAfterEarlyTab: Element | null = null;
   function LoadedBoard({ close }: { close: () => void }) {
     useLayoutEffect(() => {
       const board = screen.getByRole("dialog", { name: "clice objectives" });
       expect(board.getAttribute("aria-modal")).toBe("true");
       expect(document.activeElement).toBe(board);
+      const last = screen.getByRole("button", { name: "Delete project" });
+      last.focus();
+      fireEvent.keyDown(last, { key: "Tab" });
+      focusAfterEarlyTab = document.activeElement;
       screen.getByPlaceholderText("Search objectives…").focus();
     }, []);
     return <BoardPage project={boardProject([])} {...boardProps({ onClose: close })} />;
@@ -78,6 +83,7 @@ it("returns to the board opener even when its search takes focus before passive 
   expect(document.activeElement).toBe(screen.getByRole("button", { name: "Close" }));
   load.resolve({ default: LoadedBoard });
   await act(() => load.promise);
+  expect(focusAfterEarlyTab).toBe(screen.getByTitle("Rename"));
   const search = screen.getByPlaceholderText("Search objectives…");
   expect(document.activeElement).toBe(search);
   fireEvent.keyDown(search, { key: "Escape" });

@@ -328,15 +328,15 @@ export const ChatComposer = memo(function ChatComposer({
           );
         })()}
       {cmdQuery !== null && filteredCmds.length > 0 && (
-        <div className="command-popup">
+        <div className="command-popup" role="listbox" aria-label="Commands">
           {filteredCmds.map((cmd, i) => (
             <div
               key={`${cmd.source ?? "unknown"}:${cmd.name}:${i}`}
+              role="option"
+              aria-selected={i === cmdIdx}
               className={`command-item ${i === cmdIdx ? "active" : ""}`}
-              onMouseDown={(e) => {
-                e.preventDefault();
-                applyCommand(cmd.name);
-              }}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => applyCommand(cmd.name)}
             >
               <span className="command-name">/{cmd.name}</span>
               {cmd.source && <span className="command-source">{cmd.source}</span>}
@@ -347,19 +347,19 @@ export const ChatComposer = memo(function ChatComposer({
         </div>
       )}
       {mentionQuery !== null && mentionAgents.length > 0 && (
-        <div className="mention-popup">
+        <div className="mention-popup" role="listbox" aria-label="Mention agent">
           {mentionAgents.map((a, i) => (
             <div
               key={a.id}
+              role="option"
+              aria-selected={i === mentionIdx}
               className={`mention-item ${i === mentionIdx ? "active" : ""}`}
-              onMouseDown={(e) => {
-                e.preventDefault();
-                applyMention(a.name);
-              }}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => applyMention(a.name)}
             >
               <AgentAvatar agent={a} size={20} />
-              <span className="mention-name">{a.name}</span>
-              <span className="mention-model">{shortModel(a.model)}</span>
+              <span className="clip mention-name">{a.name}</span>
+              <span className="clip mention-model">{shortModel(a.model)}</span>
             </div>
           ))}
         </div>
@@ -369,7 +369,13 @@ export const ChatComposer = memo(function ChatComposer({
           {pendingImages.map((img, i) => (
             <div key={i} className="image-preview-item">
               <img src={img.preview} alt={img.uploaded?.name ?? img.file?.name ?? ""} />
-              <button className="image-preview-remove" onClick={() => removePendingImage(i)}>
+              <button
+                type="button"
+                className="image-preview-remove"
+                aria-label="Remove image"
+                title="Remove image"
+                onClick={() => removePendingImage(i)}
+              >
                 &times;
               </button>
             </div>

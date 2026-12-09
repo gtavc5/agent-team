@@ -1,8 +1,9 @@
 import {
   summarizeHistoryPage,
   toWireEvent,
-  toWireMessage,
   toWireStreamEvent,
+  wireMessage,
+  type WireMessageOptions,
 } from "../workspace/summary";
 import { readTracePage } from "../../../shared/subagent-trace";
 import { appendLog, isLoggedEvent } from "../workspace/state";
@@ -11,11 +12,11 @@ import { sidebarHits } from "../workspace/history-service";
 import type { Message } from "../workspace/types";
 import type { Workspace, WorkspaceCallbacks } from "../workspace/workspace";
 
-export function newMessageFrame(workspaceId: string, message: Message) {
+export function newMessageFrame(workspaceId: string, message: Message, opts?: WireMessageOptions) {
   return {
     type: "new_message",
     workspaceId,
-    message: toWireMessage(message),
+    message: wireMessage(message, opts),
     ...(message.status === "queued" && { queued: true }),
   } as const;
 }
@@ -58,7 +59,9 @@ export function workspaceMessagesFrame(workspace: Workspace, cursor: unknown, re
     typeof requested === "number" && Number.isFinite(requested)
       ? Math.min(200, Math.max(0, Math.trunc(requested)))
       : 50;
-  const page = summarizeHistoryPage(workspace.getMessages(), before, limit);
+  const page = summarizeHistoryPage(workspace.getMessages(), before, limit, {
+    unreported: workspace.projectLink?.unreported,
+  });
   return {
     type: "workspace_messages",
     workspaceId: workspace.id,
@@ -95,7 +98,12 @@ export class TranscriptWire {
     "onNewMessage" | "onStreamEvent" | "onMessageDone" | "onUnhandled" | "onAttention"
   > {
     return {
-      onNewMessage: (...args) => broadcast(newMessageFrame(...args)),
+      onNewMessage: (wsId, message) =>
+        broadcast(
+          newMessageFrame(wsId, message, {
+            unreported: this.workspaces.get(wsId)?.projectLink?.unreported,
+          }),
+        ),
       onAttention: (workspaceId, unread, lastResult) => {
         broadcast({ type: "workspace_attention", workspaceId, unread, lastResult });
         if (lastResult === undefined) this.residency.schedule(workspaceId);

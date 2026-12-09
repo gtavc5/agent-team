@@ -318,6 +318,9 @@
 .event-thinking .event-content {
   font-style: italic;
 }
+.live-thinking > .event-content {
+  margin-top: 0;
+}
 .event-tool_use .event-content > p:first-child > strong:first-child {
   display: none;
 }
@@ -521,8 +524,12 @@
   & > .banner-label {
     flex-shrink: 0;
   }
+  & > .action-target {
+    flex-shrink: 1;
+    min-width: 4ch;
+  }
   & > .banner-first-line {
-    min-width: 0;
+    min-width: 4ch;
     flex: 1;
   }
 }
@@ -618,6 +625,8 @@
   white-space: nowrap;
 }
 .subagent-desc {
+  flex: 0 1 auto;
+  min-width: min(8ch, 35%);
   font-weight: 600;
   color: var(--text-secondary);
 }
@@ -627,7 +636,8 @@
   font-size: var(--fs-meta);
 }
 .subagent-model {
-  max-width: 50%;
+  flex-shrink: 3;
+  max-width: 45%;
 }
 .subagent-effort {
   flex-shrink: 0;
@@ -795,7 +805,7 @@
   }
 }
 
-@media (max-width: 768px), (pointer: coarse) {
+@media (max-width: 768px), (max-height: 500px), (pointer: coarse) {
   .trace-collapse {
     min-height: 44px;
     padding: 8px 12px;

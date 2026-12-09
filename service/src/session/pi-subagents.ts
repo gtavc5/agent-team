@@ -54,6 +54,26 @@ function launchSeeds(args: Row): Map<string, Seed> {
   return seeds;
 }
 
+const THINKING_LEVELS = new Set([
+  "off",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+]);
+
+function splitModelThinking(model?: string): { model?: string; effort?: string } {
+  if (!model) return {};
+  const colon = model.lastIndexOf(":");
+  if (colon <= 0) return { model };
+  const suffix = model.slice(colon + 1);
+  if (!THINKING_LEVELS.has(suffix)) return { model };
+  return { model: model.slice(0, colon), effort: suffix };
+}
+
 const key = (run: string, child: string) =>
   `pi:${encodeURIComponent(run)}/${encodeURIComponent(child)}`;
 
@@ -73,14 +93,22 @@ type Card = {
   provisional?: boolean;
 };
 
-type Run = { asyncDir: string; callId?: string; seeds?: Map<string, Seed> };
+type CallMode = "ignore" | "launch" | "foreground";
+type Run = { asyncDir: string; callId?: string; seeds?: Map<string, Seed>; restored?: boolean };
+type TerminalHint = { status: Status; output?: string; data: Row };
 
 export class PiSubagents {
   private cards = new Map<string, Card>();
   private runs = new Map<string, Run>();
+  private calls = new Map<string, CallMode>();
   private seeds = new Map<string, Map<string, Seed>>();
+  private hints = new Map<string, Map<string, TerminalHint>>();
   private active: Map<string, Target>;
   private dirty = false;
+  private wantSnapshot = false;
+  private wantRecover = false;
+  private canTail = false;
+  private recoverOwner?: string | null;
   private refreshing?: Promise<void>;
   closed = false;
 
@@ -91,17 +119,50 @@ export class PiSubagents {
     private owner: () => string | null = () => null,
   ) {
     this.active = new Map(targets.map((t) => [t.taskId, t]));
-    for (const { runId, asyncDir } of targets) this.runs.set(runId, { asyncDir });
+    for (const { runId, asyncDir } of targets) this.runs.set(runId, { asyncDir, restored: true });
   }
 
   start(callId: string, args: Row) {
-    if (args.action != null) return;
+    if (args.action != null && args.action !== "resume") {
+      this.calls.set(callId, "ignore");
+      return;
+    }
+    const foreground =
+      args.async === false || args.foregroundOnly === true || args.clarify === true;
+    this.calls.set(callId, foreground ? "foreground" : "launch");
     const seeds = launchSeeds(args);
     if (seeds.size) this.seeds.set(callId, seeds);
   }
 
+  onAsyncStarted(started: { runId: string; asyncDir: string; toolCallId?: string }) {
+    const prev = this.runs.get(started.runId);
+    const callId = prev?.callId ?? started.toolCallId;
+    const seeds = prev?.seeds ?? (callId ? this.seeds.get(callId) : undefined);
+    this.runs.set(started.runId, { asyncDir: started.asyncDir, callId, seeds });
+    if (started.toolCallId) this.calls.delete(started.toolCallId);
+  }
+
+  onAsyncComplete(completion: { runId: string; results: Row[] }) {
+    const byChild = this.hints.get(completion.runId) ?? new Map<string, TerminalHint>();
+    for (const [i, item] of completion.results.entries()) {
+      if (item.detached === true) continue;
+      const status = statusOf(item.status ?? item.state);
+      if (!status || isLive(status)) continue;
+      const id = childKey(item, count(item.index) ?? i);
+      const prev = byChild.get(id);
+      const output = text(item.finalOutput ?? item.error);
+      byChild.set(id, {
+        status,
+        output: output ?? prev?.output,
+        data: { ...prev?.data, ...item },
+      });
+    }
+    if (byChild.size) this.hints.set(completion.runId, byChild);
+  }
+
   // Non-cancellable cards belong to synchronous foreground tool calls and die with the parent process.
   endForeground() {
+    this.calls.clear();
     this.seeds.clear();
     for (const card of this.cards.values()) {
       const { info } = card;
@@ -186,6 +247,7 @@ export class PiSubagents {
     const since = card?.since ?? (count(data.startedAt) || Date.now());
     const elapsed = duration ?? previous?.usage?.durationMs;
     const provisional = !output || output.startsWith("Transcript tail:\n");
+    const parsedModel = splitModelThinking(text(data.model) ?? previous?.model);
 
     const info: SubAgentInfo = {
       ...previous,
@@ -194,8 +256,8 @@ export class PiSubagents {
       description:
         label ?? sessionName ?? seed?.label ?? agentType ?? previous?.description ?? "Subagent",
       prompt: seed?.task ?? human(data.task) ?? previous?.prompt,
-      model: text(data.model) ?? previous?.model,
-      effort: text(data.thinking) ?? previous?.effort,
+      model: parsedModel.model,
+      effort: text(data.thinking) ?? parsedModel.effort ?? previous?.effort,
       lastTool:
         trace?.lastTool ?? text(activity.currentTool ?? data.currentTool) ?? previous?.lastTool,
       summary: live
@@ -244,38 +306,68 @@ export class PiSubagents {
     if (changed) this.show(live ? "subagent_progress" : "subagent_done", info);
   }
 
+  private hasPendingAsyncLaunch(): boolean {
+    for (const mode of this.calls.values()) if (mode === "launch") return true;
+    return false;
+  }
+
+  private clearHint(runId: string, childId: string, expected: TerminalHint) {
+    const byChild = this.hints.get(runId);
+    if (!byChild || byChild.get(childId) !== expected) return;
+    byChild.delete(childId);
+    if (!byChild.size) this.hints.delete(runId);
+  }
+
   tool(callId: string, value: unknown, done: boolean) {
-    const details = row(value);
-    const run = text(details.runId) ?? callId;
+    const mode = this.calls.get(callId);
     const seeds = this.seeds.get(callId);
-    if (done) this.seeds.delete(callId);
+    if (done) {
+      this.calls.delete(callId);
+      this.seeds.delete(callId);
+    }
+    if (mode === "ignore") return;
+
+    const details = row(value);
     if (details.mode === "management") return;
 
+    const run = text(details.runId) ?? callId;
     const asyncDir = text(details.asyncDir);
     if (asyncDir) {
-      this.runs.set(run, { asyncDir, callId, seeds });
+      const prev = this.runs.get(run);
+      this.calls.delete(callId);
+      this.runs.set(run, {
+        asyncDir,
+        callId: prev?.callId ?? callId,
+        seeds: prev?.seeds ?? seeds,
+      });
       return void this.refresh();
     }
+
+    // A non-async update proves this call is foreground; unblock any unanchored background run.
+    if (mode === "launch") {
+      if (!done) this.calls.set(callId, "foreground");
+      if (!this.hasPendingAsyncLaunch() && (this.runs.size || this.hints.size)) {
+        void this.refresh();
+      }
+    }
+
+    if (this.runs.has(run)) return;
 
     const progress = rows(details.progress);
     const workflow = rows(row(details.workflowChildren).children);
     const results = rows(details.results);
-    const disk = results.length && this.runs.has(run) ? this.diskSteps(run) : undefined;
     const children = new Map<string, Row>();
     const merge = (item: Row, i: number) => {
       const index = count(item.index) ?? i;
       const id = childKey(item, index);
       const earlier = children.get(id);
-      const stored = disk?.get(id);
       children.set(id, {
         ...earlier,
-        ...stored,
         ...row(item.progressSummary),
         ...row(item.progress),
         ...item,
         context: childContext(
           earlier?.context,
-          stored?.context,
           row(item.progress).context,
           item.context,
           item.resolvedContext,
@@ -289,84 +381,231 @@ export class PiSubagents {
     results.forEach(merge);
 
     for (const [child, data] of children) {
-      const exit = data.stopped ? "stopped" : data.exitCode === 0 ? "completed" : "failed";
-      const state = statusOf(data.state ?? data.status);
-      const terminal = [statusOf(data.status), state].find((s) => s && !isLive(s));
-      const status = done ? (terminal ?? exit) : state === "queued" ? "queued" : "running";
-      const output = done ? text(data.finalOutput ?? data.error) : undefined;
+      const exec = row(data.execution);
+      const execStatus = text(exec.status);
+      if (execStatus === "detached" || data.detached === true) {
+        const existing = this.cards.get(key(run, child));
+        if (done && existing && isLive(existing.info.status) && !existing.info.cancellable) {
+          this.project(
+            run,
+            child,
+            data,
+            "stopped",
+            text(data.finalOutput ?? data.error ?? exec.error),
+            callId,
+            seeds?.get(child) ?? seeds?.get(""),
+          );
+        }
+        continue;
+      }
+      const mapped = statusOf(execStatus) ?? statusOf(data.status) ?? statusOf(data.state);
+      const fallback = data.stopped
+        ? "stopped"
+        : data.timedOut || exec.timedOut
+          ? "failed"
+          : data.exitCode === 0
+            ? "completed"
+            : data.exitCode != null || text(data.error ?? exec.error)
+              ? "failed"
+              : undefined;
+      const status = done
+        ? mapped && !isLive(mapped)
+          ? mapped
+          : fallback
+        : mapped === "queued"
+          ? "queued"
+          : "running";
+      if (!status) continue;
+      const output = done ? text(data.finalOutput ?? data.error ?? exec.error) : undefined;
       this.project(run, child, data, status, output, callId, seeds?.get(child) ?? seeds?.get(""));
     }
   }
 
   refresh(): Promise<void> {
+    this.wantSnapshot = true;
+    this.canTail = true;
+    return this.schedule();
+  }
+
+  recover(owner: string | null, connected = false): Promise<void> {
+    this.wantRecover = true;
+    if (connected) this.canTail = true;
+    this.recoverOwner = owner;
+    return this.schedule();
+  }
+
+  private schedule(): Promise<void> {
     this.dirty = true;
-    return (this.refreshing ??= this.refreshLoop().finally(() => {
-      this.refreshing = undefined;
-    }));
+    // An empty recovery can finish synchronously, so publish the promise before draining.
+    return (this.refreshing ??= Promise.resolve().then(() => this.refreshLoop()));
   }
 
   private async refreshLoop() {
-    while (!this.closed && this.dirty) {
-      this.dirty = false;
-      const reply = await this.request("status").catch(() => null);
-      for (const root of rows(row(row(reply).asyncSnapshot).runs)) {
-        const run = text(root.id);
-        if (!run || !this.runs.has(run)) continue;
-        const disk = this.diskSteps(run);
-        for (const [index, node] of rows(root.children).entries()) {
-          const id = text(node.id),
-            status = statusOf(node.state);
-          if (node.kind !== "step" || !id || !status) continue;
-          if (!isLive(status) && this.cards.get(key(run, id))?.info.status === status) continue;
-          const step = disk?.get(id);
-          const output =
-            isLive(status) || status === "stopped"
-              ? undefined
-              : (text(step?.error) ?? (await this.tail(run, index)));
-          // Bridge disconnected mid-tail: skip rather than sealing terminal state with missing output.
-          if (output === null) continue;
-          this.project(
-            run,
-            id,
-            {
-              ...node,
-              ...step,
-              label: step?.label ?? node.label,
-              context: childContext(node.context, step?.context),
-            },
-            status,
-            output,
-          );
+    try {
+      while (!this.closed && this.dirty) {
+        const wantSnapshot = this.wantSnapshot;
+        const wantRecover = this.wantRecover;
+        const canTail = this.canTail;
+        const owner = this.recoverOwner !== undefined ? this.recoverOwner : this.owner();
+        this.dirty = false;
+        this.wantSnapshot = false;
+        this.wantRecover = false;
+        this.canTail = false;
+        this.recoverOwner = undefined;
+
+        const reply = wantSnapshot ? await this.request("status").catch(() => null) : null;
+        const hasSnapshot = wantSnapshot && reply !== null;
+        const snapshotRuns = new Map<string, Row>();
+        for (const root of rows(row(row(reply).asyncSnapshot).runs)) {
+          const id = text(root.id);
+          if (id) snapshotRuns.set(id, root);
+        }
+        for (const runId of this.runs.keys()) {
+          if (this.closed) return;
+          await this.syncRun(runId, snapshotRuns.get(runId), owner, {
+            wantSnapshot,
+            hasSnapshot,
+            wantRecover,
+            canTail,
+          });
         }
       }
+    } finally {
+      this.refreshing = undefined;
     }
   }
 
-  private diskSteps(run: string) {
-    const dir = this.runs.get(run)?.asyncDir;
-    const owner = this.owner();
-    if (!dir || !owner || !path.isAbsolute(dir) || path.basename(dir) !== run) return;
+  private async syncRun(
+    runId: string,
+    snapRoot: Row | undefined,
+    owner: string | null,
+    mode: { wantSnapshot: boolean; hasSnapshot: boolean; wantRecover: boolean; canTail: boolean },
+  ) {
+    const run = this.runs.get(runId);
+    const disk = run ? this.diskRun(runId, run.asyncDir, owner) : undefined;
+    const runHints = this.hints.get(runId);
+
+    type Entry = { index: number; step?: Row; node?: Row; hint?: TerminalHint };
+    const children = new Map<string, Entry>();
+    if (disk) {
+      for (const [id, item] of disk.steps) children.set(id, item);
+    }
+    for (const [index, node] of rows(snapRoot?.children).entries()) {
+      const id = text(node.id);
+      if (node.kind !== "step" || !id) continue;
+      const prev = children.get(id);
+      children.set(id, { index: prev?.index ?? index, step: prev?.step, node });
+    }
+    if (runHints) {
+      for (const [id, hint] of runHints) {
+        const prev = children.get(id);
+        children.set(id, {
+          index: prev?.index ?? count(hint.data.index) ?? children.size,
+          step: prev?.step,
+          node: prev?.node,
+          hint,
+        });
+      }
+    }
+
+    for (const [id, { index, step, node, hint: initialHint }] of children) {
+      const taskId = key(runId, id);
+      const card = this.cards.get(taskId);
+      const isExisting = !!card || this.active.has(taskId);
+      if (!isExisting && !run?.callId && this.hasPendingAsyncLaunch()) continue;
+
+      // Re-read the live hint in case a newer completion arrived while awaiting an earlier sibling's tail.
+      const hint = this.hints.get(runId)?.get(id) ?? initialHint;
+      const stepStatus =
+        statusOf(step?.status) ??
+        (step?.status == null && step?.detached !== true
+          ? statusOf(disk?.status.state)
+          : undefined);
+      let status = hint?.status ?? statusOf(node?.state) ?? stepStatus;
+      if (!status) continue;
+      if (run?.restored && !run.callId && !isExisting && (!mode.wantSnapshot || !isLive(status))) {
+        if (hint && !isLive(status)) this.clearHint(runId, id, hint);
+        continue;
+      }
+
+      let output = hint?.output ?? text(step?.error) ?? text(hint?.data.error);
+      const pid =
+        step?.runnerPid !== undefined
+          ? step.runnerPid
+          : (disk?.status.pid ?? disk?.status.runnerPid);
+      if (mode.wantRecover && isLive(status) && disk && runnerExited(pid)) {
+        status = "failed";
+        output ??= "Subagent runner exited";
+      }
+
+      if (!isLive(status)) {
+        const settled = !!card && !isLive(card.info.status);
+        if (settled && !card.provisional) {
+          if (hint) this.clearHint(runId, id, hint);
+          continue;
+        }
+        if (!hint && status !== "stopped" && !output) {
+          if (run) {
+            output = artifact(
+              run.asyncDir,
+              step?.savedOutputPath ?? row(step?.artifactPaths).outputPath,
+            );
+          }
+          const needsTail = !settled || !card.info.summary?.startsWith("Transcript tail:\n");
+          if (!output && needsTail && mode.canTail) {
+            const tail = await this.tail(runId, index);
+            if (this.closed) return;
+            if (tail === null) continue;
+            output = tail;
+          }
+          if (!output && (settled || !mode.hasSnapshot)) continue;
+        } else if (settled && !output) {
+          if (hint) this.clearHint(runId, id, hint);
+          continue;
+        }
+      }
+
+      this.project(
+        runId,
+        id,
+        {
+          ...hint?.data,
+          ...node,
+          ...step,
+          agent: step?.agent ?? node?.agent ?? hint?.data.agent,
+          label: step?.label ?? node?.label,
+          context: childContext(node?.context, step?.context, hint?.data.context),
+        },
+        status,
+        output,
+      );
+      if (hint && !isLive(status)) this.clearHint(runId, id, hint);
+    }
+  }
+
+  private diskRun(runId: string, dir: string, owner: string | null) {
+    if (!dir || !owner || !path.isAbsolute(dir)) return;
     return optional(() => {
       if (!fs.lstatSync(dir).isDirectory()) return;
-      const disk = ownedStatus(dir, run, owner);
+      const status = ownedStatus(dir, runId, owner);
       const summary = new Map(
-        rows(row(disk.workflowChildren).children).map((child, i) => [childKey(child, i), child]),
+        rows(row(status.workflowChildren).children).map((child, i) => [childKey(child, i), child]),
       );
-      return new Map(
-        rows(disk.steps).map((step, i) => {
-          const id = childKey(step, i);
-          const meta = summary.get(id);
-          return [
-            id,
-            liveStep(
-              dir,
-              disk,
-              { ...meta, ...step, context: childContext(meta?.context, step.context) },
-              owner,
-            ),
-          ];
-        }),
-      );
+      const steps = new Map<string, { index: number; step: Row }>();
+      rows(status.steps).forEach((step, index) => {
+        const id = childKey(step, index);
+        const meta = summary.get(id);
+        steps.set(id, {
+          index,
+          step: liveStep(
+            dir,
+            status,
+            { ...meta, ...step, context: childContext(meta?.context, step.context) },
+            owner,
+          ),
+        });
+      });
+      return { status, steps };
     });
   }
 
@@ -383,53 +622,38 @@ export class PiSubagents {
   async stop(taskId: string, owner: string | null, root?: string, live = true) {
     const target = this.active.get(taskId);
     if (!target) throw new Error("Subagent is not cancellable");
-    if (live) return this.request("stop", { id: target.runId, childId: childOf(target) });
+    if (live) {
+      // A detached workflow step lives in its own single runner; parent child-scoped stop rejects it.
+      const detached = optional(() => {
+        const { disk, step } = ownedStep(target, owner);
+        if (disk.mode !== "workflow" || (step?.status !== "detached" && step?.detached !== true))
+          return;
+        const child = ownedWorkflowChild(target.asyncDir, target.runId, step.runId, owner);
+        return isLive(statusOf(child.disk.state)) ? String(child.disk.runId) : undefined;
+      });
+      if (detached) return this.request("stop", { id: detached });
+      return this.request("stop", { id: target.runId, childId: childOf(target) });
+    }
     if (!root) throw new Error("Child stop unavailable");
     const { index, step, child, disk } = ownedStep(target, owner);
-    if (![disk.state, step?.status].every((v) => isLive(statusOf(v))))
-      throw Error("Child is not running");
     let dir = target.asyncDir,
       scope: { targetIndex?: number; childId?: string } = {};
     if (disk.mode === "workflow") {
+      if (step?.status !== "detached" && !isLive(statusOf(step?.status)))
+        throw Error("Child is not running");
       const child = ownedWorkflowChild(dir, target.runId, step.runId, owner);
       if (!isLive(statusOf(child.disk.state))) throw Error("Invalid workflow child");
       dir = child.dir;
-    } else scope = { targetIndex: index, childId: child };
+    } else {
+      if (![disk.state, step?.status].every((v) => isLive(statusOf(v))))
+        throw Error("Child is not running");
+      scope = { targetIndex: index, childId: child };
+    }
     const channel = pathToFileURL(path.join(root, "bundle/control-channel.js"));
     const payload = { ...scope, source: "panel-host-fallback" };
     type Stop = (dir: string, request: typeof payload) => string;
     const { requestAsyncStop } = (await import(channel.href)) as { requestAsyncStop: Stop };
     requestAsyncStop(dir, payload);
-  }
-
-  async recover(owner: string | null, connected = false) {
-    for (const target of this.targets) {
-      try {
-        const { disk, child, index, step } = ownedStep(target, owner);
-        let status = statusOf(step.status) ?? statusOf(disk.state);
-        if (!status) continue;
-        let output = text(step.error);
-        if (isLive(status) && runnerExited(disk.pid ?? disk.runnerPid)) {
-          status = "failed";
-          output ??= "Subagent runner exited";
-        }
-        if (!isLive(status) && !output) {
-          const file = step.savedOutputPath ?? row(step.artifactPaths).outputPath;
-          output = artifact(target.asyncDir, file);
-          if (!output && connected) output = (await this.tail(target.runId, index)) ?? undefined;
-          if (!output) continue;
-        }
-        this.project(
-          target.runId,
-          child,
-          liveStep(target.asyncDir, disk, step, owner),
-          status,
-          output,
-        );
-      } catch {
-        /* Unreadable or foreign status does not prove termination. */
-      }
-    }
   }
 }
 
@@ -475,7 +699,7 @@ function liveStep(dir: string, disk: Row, step: Row, owner: string | null): Row 
   const steps = rows(child.steps);
   if (steps.length !== 1) return step;
   const live = steps[0];
-  // Keep identity, lifecycle and artifact paths on the workflow step.
+  // Keep identity, lifecycle and artifact paths on the workflow step unless detached.
   const merged = { ...step };
   for (const field of [
     "tokens",
@@ -490,6 +714,11 @@ function liveStep(dir: string, disk: Row, step: Row, owner: string | null): Row 
     "durationMs",
   ]) {
     if (live[field] != null) merged[field] = live[field];
+  }
+  if (step.status === "detached" || step.detached === true) {
+    merged.status = live.status ?? child.state;
+    if (live.error != null) merged.error = live.error;
+    merged.runnerPid = child.pid ?? child.runnerPid ?? null;
   }
   merged.context = childContext(step.context, child.context, live.context);
   merged.sessionFile ??= live.sessionFile;
@@ -521,9 +750,14 @@ function artifact(dir: string, name: unknown): string | undefined {
   if (typeof name !== "string") return;
   return optional(() => {
     const root = fs.realpathSync(dir);
-    const file = fs.realpathSync(path.resolve(root, name));
-    if (!file.startsWith(root + path.sep)) return;
-    const { bytes, truncated } = readBounded(file, 120 * 1024);
+    const candidate = path.resolve(root, name);
+    if (!candidate.startsWith(root + path.sep)) return;
+    let cur = root;
+    for (const seg of path.relative(root, candidate).split(path.sep)) {
+      cur = path.join(cur, seg);
+      if (fs.lstatSync(cur).isSymbolicLink()) return;
+    }
+    const { bytes, truncated } = readBounded(candidate, 120 * 1024);
     return bytes.toString() + (truncated ? "\n[output truncated]" : "");
   });
 }

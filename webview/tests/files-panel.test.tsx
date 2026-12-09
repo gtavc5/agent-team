@@ -143,10 +143,9 @@ describe("FilesPanel", () => {
       const preview = await findByRole("img");
       expect(preview.getAttribute("src")).toBe("data:image/png;base64,aW1hZ2UgYnl0ZXM=");
       const download = await findByRole("link", { name: "Download" });
-      for (const link of [download, preview.closest("a")]) {
-        expect(link?.getAttribute("href")).toBe("api/file/raw?ws=w1&path=%2Fw%2Fa.png&download=1");
-        expect(link?.getAttribute("download")).toBe("a.png");
-      }
+      expect(download.getAttribute("href")).toBe("api/file/raw?ws=w1&path=%2Fw%2Fa.png&download=1");
+      expect(download.getAttribute("download")).toBe("a.png");
+      expect(preview.closest("a")).toBeNull();
       fireEvent.click(copy);
       expect(write).toHaveBeenCalledTimes(1);
       const [item] = write.mock.calls[0][0];

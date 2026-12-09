@@ -1,4 +1,3 @@
-import { collectSnapshot, uploadSnapshot } from "./dev/debugSnapshot";
 import { t, useT } from "./ui/i18n/chat";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { flushSync } from "react-dom";
@@ -93,6 +92,7 @@ const NOOP_SHELL_ACTIONS: WorkspaceShellActions = {
   forgetReadingPosition: () => {},
   startJump: () => {},
   hidePanel: () => {},
+  hidePanelOnPhone: () => {},
 };
 
 function AppShell() {
@@ -106,19 +106,31 @@ function AppShell() {
     return () => clearTimeout(t);
   }, [notice]);
 
+  const snapshotInflight = useRef<Promise<string> | null>(null);
   const takeSnapshot = useCallback(() => {
-    const snapshot = collectSnapshot();
-    setNotice(t("snapshotSaving"));
-    return uploadSnapshot(snapshot).then(
-      (p) => {
-        setNotice(t("snapshotSaved", { path: p }));
-        return p;
-      },
-      (e) => {
-        setNotice(t("snapshotFailed", { error: e instanceof Error ? e.message : String(e) }));
-        throw e;
-      },
-    );
+    if (snapshotInflight.current) return snapshotInflight.current;
+    // Load the dev snapshot/audit bundle on demand so it stays out of the initial entry chunk.
+    const pending = import("./dev/debugSnapshot")
+      .then(({ collectSnapshot, uploadSnapshot }) => {
+        const snapshot = collectSnapshot();
+        setNotice(t("snapshotSaving"));
+        return uploadSnapshot(snapshot);
+      })
+      .then(
+        (p) => {
+          setNotice(t("snapshotSaved", { path: p }));
+          return p;
+        },
+        (e) => {
+          setNotice(t("snapshotFailed", { error: e instanceof Error ? e.message : String(e) }));
+          throw e;
+        },
+      )
+      .finally(() => {
+        if (snapshotInflight.current === pending) snapshotInflight.current = null;
+      });
+    snapshotInflight.current = pending;
+    return pending;
   }, []);
 
   useEffect(() => {
@@ -191,6 +203,7 @@ function AppShell() {
     (projectId: string) => {
       // A lead whose project has not arrived yet has nothing to delete.
       if (client.getState().projects.some((p) => p.id === projectId)) {
+        setSidebarOpen(false);
         setBaseModal({ kind: "deleteProject", projectId });
       }
     },
@@ -202,16 +215,18 @@ function AppShell() {
   );
   const onCreateWorkspace = useCallback((path?: string) => {
     recordTelemetry("dialog.add_session", "open");
+    setSidebarOpen(false);
     setBaseModal({ kind: "createSession", path: typeof path === "string" ? path : undefined });
   }, []);
   const onCreateProject = useCallback(() => {
     recordTelemetry("dialog.add_project", "open");
+    setSidebarOpen(false);
     setBaseModal({ kind: "createProject" });
   }, []);
-  const onPurgeArchived = useCallback(
-    (projectId: string | null) => setBaseModal({ kind: "purge", projectId }),
-    [],
-  );
+  const onPurgeArchived = useCallback((projectId: string | null) => {
+    setSidebarOpen(false);
+    setBaseModal({ kind: "purge", projectId });
+  }, []);
   const openAddAgent = useCallback((workspaceId: string) => {
     recordTelemetry("dialog.add_agent", "open");
     setBaseModal({ kind: "addAgent", workspaceId });
@@ -219,6 +234,8 @@ function AppShell() {
 
   const [boardProjectId, setBoardProjectId] = useState<string | null>(null);
   const openBoard = useCallback((id: string) => {
+    setSidebarOpen(false);
+    shellActionsRef.current.hidePanelOnPhone?.();
     setBoardProjectId((current) => {
       if (current === id) return current;
       recordTelemetry("panel.board", "open");
@@ -276,6 +293,8 @@ function AppShell() {
 
   const jumpFromSearch = useCallback(
     (wsId: string, msgId: string) => {
+      setSidebarOpen(false);
+      shellActionsRef.current.hidePanelOnPhone?.();
       const changed = selectWorkspace(wsId, null);
       shellActionsRef.current.startJump(wsId, msgId, true);
       recordTelemetry("search.jump", changed ? "switched" : "stayed");

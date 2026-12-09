@@ -1,5 +1,5 @@
 import * as path from "path";
-import { existsSync, realpathSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { refreshUsage } from "./usage/service";
 import { Server } from "./server/server";
 import { doctor } from "./server/doctor";
@@ -56,15 +56,11 @@ function serve() {
           releaseId: staged ? path.basename(generation) : "legacy",
         }
       : undefined;
-  // A new boot must not take work that a failed health check would cut off.
-  // This is a boot fence for an external transaction, not a restored lease.
-  const transaction = staged ? checkoutLayout.releaseTransactionFile : undefined;
   const server = new Server(
     port,
     baseDir,
     staged ? path.join(generation, "webview") : webDir,
     target,
-    transaction && existsSync(transaction) ? transaction : undefined,
   );
   void server.controlReady.catch((error: unknown) => {
     void server.listening.then(

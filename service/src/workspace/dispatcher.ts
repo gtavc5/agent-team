@@ -264,7 +264,7 @@ export class WorkspaceDispatcher {
       // Before Pi claims the boundary, no write was possible. A claimed input
       // stays fenced until its own native receipt, even when Stop wins the race.
       for (const stale of this.queue.stalePromotions(agentId, session.steerTurnId)) {
-        this.requeueUnsent(stale);
+        this.requeueOrDropUnreported(stale);
       }
     });
     session.on("wakeDue", () => this.dequeueNext(agentId));
@@ -638,19 +638,20 @@ export class WorkspaceDispatcher {
   promoteQueuedToCurrentTurn(messageId: string, expectedTurnId: string): boolean {
     const msg = this.workspace.findMessage(messageId);
     const agent = msg?.queuedFor ? this.workspace.agents.get(msg.queuedFor) : undefined;
+    const promoteOpts = { unreported: this.workspace.projectLink?.unreported };
     if (
       !msg ||
       !agent ||
       !expectedTurnId ||
       !this.isWritable() ||
-      !canPromoteQueued(msg) ||
+      !canPromoteQueued(msg, promoteOpts) ||
       this.steerTurnId(agent) !== expectedTurnId
     )
       return false;
     const direct = !!agent.session.steer;
     if (!direct && !agent.session.setBoundarySteerSource) return false;
 
-    const rollback = this.queue.promote(msg, expectedTurnId, direct);
+    const rollback = this.queue.promote(msg, expectedTurnId, direct, promoteOpts);
     if (!rollback) return false;
     try {
       // Codex writes immediately; after a Hub crash it cannot prove non-delivery.
@@ -699,11 +700,17 @@ export class WorkspaceDispatcher {
       entry.dispatch.phase.kind === "idle";
     if (!entry || !available()) return;
     const turnId = session.steerTurnId;
-    const msg = this.queue.nextForBoundarySteer(agentId, turnId, explicitOnly);
+    const msg = this.queue.nextForBoundarySteer(
+      agentId,
+      turnId,
+      explicitOnly,
+      Boolean(this.workspace.projectLink?.unreported),
+    );
     if (!msg) return;
     const envelope = msg.queuedEnvelope ?? { inputId: msg.id, text: msg.content };
     const context = this.promptWithRoomContext(entry, envelope, msg);
     const promotedForTurn = () => !!turnId && this.queue.isPromotedForTurn(msg, turnId);
+    const wasPromoted = promotedForTurn();
     let claimed = false;
     let deliveryTimer: ReturnType<typeof setTimeout> | undefined;
     return {
@@ -711,7 +718,9 @@ export class WorkspaceDispatcher {
       claim: () => {
         if (
           !available() ||
-          ((explicitOnly || !msg.from) && (!promotedForTurn() || session.steerTurnId !== turnId)) ||
+          (isLeadInput(msg.from) && this.workspace.projectLink?.unreported) ||
+          ((explicitOnly || !msg.from || wasPromoted) &&
+            (!promotedForTurn() || session.steerTurnId !== turnId)) ||
           msg.status !== "queued" ||
           msg.queuedFor !== agentId ||
           !this.workspace.messages.includes(msg)
@@ -742,7 +751,7 @@ export class WorkspaceDispatcher {
         )
           return;
         claimed = false;
-        if (outcome === "rejected") this.requeueUnsent(msg);
+        if (outcome === "rejected") this.requeueOrDropUnreported(msg);
         else if (outcome === "read") this.steered(agentId, msg.id);
         else this.completeDispatch(msg, outcome === "handled" ? "done" : outcome);
         this.steeringContext.get(entry)?.delete(msg.id);
@@ -769,7 +778,7 @@ export class WorkspaceDispatcher {
     }
     // An earlier request may settle after the same row was returned and promoted again.
     if (taken || !this.queue.matchesActiveSteer(msg, expectedTurnId)) return;
-    this.requeueUnsent(msg);
+    this.requeueOrDropUnreported(msg);
     this.dequeueNext(agent.info.id);
   }
 
@@ -788,14 +797,7 @@ export class WorkspaceDispatcher {
   // it runs them next, except Lead messages for a session that no longer reports.
   private unread(ids: string[]): void {
     for (const m of this.queue.steeredWithIds(ids)) {
-      if (isLeadInput(m.from) && this.workspace.projectLink?.unreported) {
-        this.queue.cancel(m, true);
-        const idx = this.workspace.messages.indexOf(m);
-        if (idx >= 0) this.workspace.messages.splice(idx, 1);
-        this.cb?.onMessageRemoved?.(this.workspace.id, m.id);
-      } else {
-        this.requeueUnsent(m);
-      }
+      this.requeueOrDropUnreported(m);
     }
   }
 
@@ -1019,6 +1021,18 @@ export class WorkspaceDispatcher {
   private forgetSteeringContext(msg: Message): void {
     const entry = msg.queuedFor && this.workspace.agents.get(msg.queuedFor);
     if (entry) this.steeringContext.get(entry)?.delete(msg.id);
+  }
+
+  private requeueOrDropUnreported(msg: Message): void {
+    if (isLeadInput(msg.from) && this.workspace.projectLink?.unreported) {
+      this.queue.requeue(msg);
+      if (this.cancelQueued(msg.id, true)) {
+        this.cb?.onSaveNow?.();
+        this.cb?.onMessageRemoved?.(this.workspace.id, msg.id);
+      }
+      return;
+    }
+    this.requeueUnsent(msg);
   }
 
   private enqueueManualInput(
@@ -1385,15 +1399,6 @@ export class WorkspaceDispatcher {
     this.dequeueNext(agentId);
   }
 
-  dropQueuedLeadFor(agentId: string): void {
-    if (this.workspace.projectLink?.role !== "worker") return;
-    for (const msg of this.queue.listQueuedLeadForAgent(agentId)) {
-      if (this.cancelQueued(msg.id, true)) {
-        this.cb?.onMessageRemoved?.(this.workspace.id, msg.id);
-      }
-    }
-  }
-
   // Runs whenever an agent becomes idle: promote the oldest queued message
   // for that agent and dispatch its stored prompt.
   dequeueNext(agentId: string): void {
@@ -1622,8 +1627,9 @@ export class WorkspaceDispatcher {
   // Remove a still-queued message. Returns false if it no longer exists or
   // already started running.
   // A steered one is the running turn's already: only a stop that ends the
-  // turn with it (`evenSteered`) takes it back.
-  cancelQueued(messageId: string, evenSteered = false): boolean {
+  // turn with it (`true`) takes back a written steer, while `"unclaimed"` also
+  // drops an unwritten boundary-promotion reservation.
+  cancelQueued(messageId: string, evenSteered: boolean | "unclaimed" = false): boolean {
     const removed = this.workspace.findMessage(messageId);
     if (!removed || !this.queue.cancel(removed, evenSteered)) return false;
     if (removed.roomInputs) {

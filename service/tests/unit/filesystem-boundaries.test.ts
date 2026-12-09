@@ -49,7 +49,11 @@ it("only stages allowlisted source roots; ignores instance data and misplaced ar
   const env = checkoutGitEnv(repo);
   const git = (args: string[], cwd = repo) =>
     execFileSync("git", args, { cwd, env, encoding: "utf8" });
-  expect(git(["ls-files", "-ci", "--exclude-standard"], resolve(__dirname, "../../.."))).toBe("");
+  const checkout = resolve(__dirname, "../../..");
+  // An unstaged deletion can still appear in the index during an allowlist change.
+  const deleted = new Set(git(["ls-files", "--deleted", "-z"], checkout).split("\0"));
+  const ignored = git(["ls-files", "-ci", "--exclude-standard", "-z"], checkout).split("\0");
+  expect(ignored.filter((file) => !deleted.has(file))).toEqual([]);
   git(["init", "--quiet", "--template="]);
   fs.cpSync(resolve(__dirname, "../../../.gitignore"), join(repo, ".gitignore"));
   const routes = [...databases, ...legacyFiles];
@@ -59,7 +63,8 @@ it("only stages allowlisted source roots; ignores instance data and misplaced ar
   const stale = `.agent-team/releases/current/server.js .yaat-runtime-paths .cache/history.db
     .logs/stream.jsonl usage-pricing.json telemetry.db-wal telemetry.db-shm
     pi-sessions/session.jsonl deploy-control/control.sock`.split(/\s+/);
-  const allowed = `README.md config.example.toml scripts/new-script.mjs service/src/new-source.ts
+  const allowed =
+    `README.md .oxlintrc.json config.example.toml scripts/new-script.mjs service/src/new-source.ts
     webview/src/new-source.ts`.split(/\s+/);
   const runtime = [...routes.map(([, dest]) => dest), ...current];
   const misplaced = [

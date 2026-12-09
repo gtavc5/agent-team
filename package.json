@@ -11,33 +11,39 @@
   "scripts": {
     "build": "npm run build -w webview && npm run build -w service",
     "ccpa-proxy": "node dist/ccpa-proxy.js",
-    "test:fast": "node scripts/run-tests.mjs root fast",
-    "test": "node scripts/run-tests.mjs root unit",
-    "test:browser": "node scripts/run-tests.mjs root browser",
-    "test:e2e": "node scripts/run-tests.mjs root e2e",
-    "bench:demo": "tsx scripts/bench-demo.ts",
-    "bench:heavy": "tsx scripts/bench-heavy-transcript.ts",
-    "test:slow": "node scripts/run-tests.mjs root slow",
-    "test:ci": "node scripts/run-tests.mjs root ci",
-    "typecheck": "node scripts/run-tests.mjs root typecheck",
-    "lint": "eslint .",
+    "test:fast": "node scripts/dev/run-tests.mjs root fast",
+    "test": "node scripts/dev/run-tests.mjs root unit",
+    "test:browser": "node scripts/dev/run-tests.mjs root browser",
+    "test:e2e": "node scripts/dev/run-tests.mjs root e2e",
+    "bench:demo": "tsx scripts/dev/bench-demo.ts",
+    "bench:heavy": "tsx scripts/dev/bench-heavy-transcript.ts",
+    "test:slow": "node scripts/dev/run-tests.mjs root slow",
+    "test:ci": "node scripts/dev/run-tests.mjs root ci",
+    "typecheck": "node scripts/dev/run-tests.mjs root typecheck",
+    "lint": "oxlint --type-aware",
     "fmt": "prettier --write .",
     "format": "prettier --write .",
     "fmt:check": "prettier --check .",
-    "check": "node scripts/run-tests.mjs root check",
-    "capture": "tsx scripts/capture-sdk.ts",
-    "summarize": "node scripts/summarize-capture.ts",
-    "demo": "tsx scripts/seed-demo.ts",
-    "vscode-icons": "node scripts/vscode-icons.ts",
-    "sarasa-font": "node scripts/sarasa-font.ts",
-    "smoke:codex": "tsx scripts/smoke-codex.ts"
+    "check": "node scripts/dev/run-tests.mjs root check",
+    "capture": "tsx scripts/dev/capture-sdk.ts",
+    "summarize": "node scripts/dev/summarize-capture.ts",
+    "demo": "tsx scripts/dev/seed-demo.ts",
+    "vscode-icons": "node scripts/dev/vscode-icons.ts",
+    "sarasa-font": "node scripts/dev/sarasa-font.ts",
+    "smoke:codex": "tsx scripts/dev/smoke-codex.ts"
   },
   "devDependencies": {
-    "eslint": "^10.10.0",
-    "eslint-plugin-react-hooks": "^7.1.1",
-    "prettier": "^3.3.0",
-    "tsx": "^4.23.13",
-    "typescript": "^5.8.0",
-    "typescript-eslint": "^8.69.0"
+    "oxlint": "~1.97.0",
+    "oxlint-tsgolint": "~7.0.2009",
+    "prettier": "^3.10.2",
+    "rolldown": "~1.3.4",
+    "tsx": "^4.23.15",
+    "typescript": "~7.0.2",
+    "vite": "^8.4.1"
+  },
+  "overrides": {
+    "@earendil-works/pi-coding-agent@1.8.0": {
+      "minimatch": "^11.0.11"
+    }
   }
 }

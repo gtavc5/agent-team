@@ -5,7 +5,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { it } from "vitest";
 
-export const migrator = resolve(__dirname, "../../../../scripts/migrate-layout.mjs");
+export const migrator = resolve(__dirname, "../../../../scripts/ops/migrate-layout.mjs");
 // The Windows process inventory has its own 10-second limit before the test can resume.
 export function migrationTest(name: string, run: () => Promise<void>) {
   it(

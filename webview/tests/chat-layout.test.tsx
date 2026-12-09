@@ -1,4 +1,4 @@
-import { fireEvent, render } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { FileOpenContext } from "../src/ui/fileRef";
 import { MessageItem } from "../src/chat/messages";
@@ -64,22 +64,31 @@ it.each([
     "/uploads/shot.png?name=original.png&download=1",
     "original.png",
   ],
-])("downloads %s as the original attachment for %s", (url, name, href, download) => {
-  const openFile = vi.fn();
-  const { getByRole } = render(
-    <FileOpenContext.Provider value={openFile}>
-      <MessageItem msg={message("m", { kind: "user", images: [{ name, url }] })} agents={[]} />
-    </FileOpenContext.Provider>,
-  );
-  const link = getByRole("link", { name });
-  expect([
-    link.getAttribute("href"),
-    link.getAttribute("download"),
-    link.getAttribute("target"),
-    link.getAttribute("rel"),
-  ]).toEqual([href, download, null, null]);
-  expect(getByRole("img", { name }).getAttribute("src")).toBe(url);
-  link.addEventListener("click", (event) => event.preventDefault(), { once: true });
-  fireEvent.click(link);
-  expect(openFile).not.toHaveBeenCalled();
-});
+])(
+  "previews %s in a lightbox and downloads the original attachment for %s",
+  (url, name, href, download) => {
+    const openFile = vi.fn();
+    const { getByRole } = render(
+      <FileOpenContext.Provider value={openFile}>
+        <MessageItem msg={message("m", { kind: "user", images: [{ name, url }] })} agents={[]} />
+      </FileOpenContext.Provider>,
+    );
+    const trigger = getByRole("button", { name });
+    expect(trigger.closest("a")).toBeNull();
+    expect(getByRole("img", { name }).getAttribute("src")).toBe(url);
+    fireEvent.click(trigger);
+    const dialog = screen.getByRole("dialog", { name });
+    const link = within(dialog).getByRole("link", { name: "Download" });
+    expect([
+      link.getAttribute("href"),
+      link.getAttribute("download"),
+      link.getAttribute("target"),
+      link.getAttribute("rel"),
+    ]).toEqual([href, download, null, null]);
+    link.addEventListener("click", (event) => event.preventDefault(), { once: true });
+    fireEvent.click(link);
+    expect(openFile).not.toHaveBeenCalled();
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+  },
+);
