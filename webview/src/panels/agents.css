@@ -323,6 +323,18 @@
 :is(.ap-meta-effort, .ap-meta-fast) {
   flex-shrink: 0;
 }
+.ap-handoff-chip {
+  display: inline-flex;
+  align-items: center;
+  margin-top: 3px;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  font-size: var(--fs-tag);
+  line-height: 15px;
+}
 .ap-context {
   display: flex;
   align-items: center;

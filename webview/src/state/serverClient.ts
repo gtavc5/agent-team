@@ -5,6 +5,8 @@ import type { UiDialogAnswer } from "../../../shared/ui-dialog";
 import {
   AUTO_RELOAD,
   AUTO_RELOAD_TARGET,
+  type AsideAdvisorSpec,
+  type AsideResult,
   type CancelQueuedOutcome,
   type Message,
   type MessageQuote,
@@ -19,6 +21,7 @@ import { ClientStore, HIDDEN_FLUSH_MS, type ClientState } from "./clientStore";
 import type { LiveNotice } from "./extensionUi";
 import { clearQuestionDraft, reconcileQuestionDrafts } from "./questionDrafts";
 import {
+  AsideResultTracker,
   CancelQueuedTracker,
   ScheduleCreateTracker,
   SendTracker,
@@ -59,6 +62,7 @@ export class ServerClient {
   private readonly cancelTracker = new CancelQueuedTracker();
   private readonly steerTracker: SteerQueuedTracker;
   private readonly scheduleTracker = new ScheduleCreateTracker();
+  private readonly asideTracker = new AsideResultTracker();
   private readonly traceTracker = new TraceTracker();
   private readonly htmlBuildId: string | null = readHtmlBuildId();
   private buildId: string | null = this.htmlBuildId;
@@ -120,6 +124,7 @@ export class ServerClient {
     this.cancelTracker.failAll();
     this.steerTracker.failAll();
     this.scheduleTracker.failAll();
+    this.asideTracker.failAll();
   };
 
   private failInFlightRequests(steerError?: string): void {
@@ -127,6 +132,7 @@ export class ServerClient {
     this.cancelTracker.failAll();
     this.steerTracker.failAll(steerError);
     this.scheduleTracker.failAll();
+    this.asideTracker.failAll();
   }
 
   private send = (data: { type: string; [key: string]: unknown }, userIntent = false): boolean =>
@@ -181,15 +187,43 @@ export class ServerClient {
       case "workspace_messages": {
         const downgraded = this.store.applyFrame(msg)?.downgradedMessageIds;
         if (downgraded?.length && this.transport.isOpen()) {
-          const ws = this.store.getState().workspaces.find((w) => w.id === workspaceId);
-          for (const messageId of downgraded) {
-            if (ws?.messages.some((m) => m.id === messageId && m.detail === "summary")) {
-              this.send({ type: "load_message_details", workspaceId, messageId });
+          const downgradedSet = new Set(downgraded);
+          const affectedIds = new Set<string>([workspaceId]);
+          if (Array.isArray(msg.asides)) {
+            for (const child of msg.asides as Array<{ workspaceId?: unknown }>) {
+              if (typeof child.workspaceId === "string") affectedIds.add(child.workspaceId);
+            }
+          }
+          const state = this.store.getState();
+          for (const target of [...state.workspaces, ...state.asides]) {
+            if (!affectedIds.has(target.id)) continue;
+            for (const m of target.messages) {
+              if (downgradedSet.has(m.id) && m.detail === "summary") {
+                this.send({
+                  type: "load_message_details",
+                  workspaceId: target.id,
+                  messageId: m.id,
+                });
+              }
             }
           }
         }
         break;
       }
+
+      case "aside_created":
+        this.store.applyFrame(msg);
+        break;
+
+      case "aside_result":
+        this.asideTracker.resolve(String(msg.requestId), {
+          ok: msg.ok === true,
+          ...(typeof msg.asideId === "string" && { asideId: msg.asideId }),
+          ...(typeof msg.newAgentId === "string" && { newAgentId: msg.newAgentId }),
+          ...(typeof msg.newAgentName === "string" && { newAgentName: msg.newAgentName }),
+          ...(typeof msg.error === "string" && { error: msg.error }),
+        });
+        break;
 
       case "subagent_trace_page":
         this.traceTracker.deliver(msg);
@@ -237,6 +271,7 @@ export class ServerClient {
           this.sendTracker.reject(msg.requestId);
           this.cancelTracker.reject(msg.requestId);
           this.steerTracker.rejectByRequestId(msg.requestId);
+          this.asideTracker.reject(msg.requestId, String(msg.message));
         }
         console.error("[server]", msg.message);
         this.store.setLastError(String(msg.message));
@@ -532,4 +567,51 @@ export class ServerClient {
     }
     return outcome;
   };
+
+  private requestAside = (
+    payload: { type: string; [key: string]: unknown },
+    userIntent = true,
+  ): Promise<AsideResult> => {
+    const requestId = this.asideTracker.nextId();
+    return new Promise<AsideResult>((resolve) => {
+      this.asideTracker.track(requestId, resolve);
+      if (!this.send({ ...payload, requestId }, userIntent)) {
+        this.asideTracker.reject(requestId, "Not connected. Reconnect and try again.");
+      }
+    });
+  };
+
+  sendAside = async (params: {
+    parentWorkspaceId: string;
+    anchorMessageId: string;
+    content: string;
+    advisors?: AsideAdvisorSpec[];
+    targetAgentIds?: string[];
+  }): Promise<AsideResult> => {
+    if (this.transport.isProbing()) await this.transport.waitForProbe();
+    return this.requestAside({
+      type: "aside_send",
+      parentWorkspaceId: params.parentWorkspaceId,
+      anchorMessageId: params.anchorMessageId,
+      content: params.content,
+      ...(params.advisors?.length ? { advisors: params.advisors } : {}),
+      ...(params.targetAgentIds?.length ? { targetAgentIds: params.targetAgentIds } : {}),
+    });
+  };
+
+  inviteAsideAdvisor = (asideId: string, advisor: AsideAdvisorSpec): Promise<AsideResult> =>
+    this.requestAside({ type: "aside_invite", asideId, advisor });
+
+  setAsideCollapsed = (asideId: string, collapsed: boolean): Promise<AsideResult> => {
+    if (!collapsed) {
+      const aside = this.store.getState().asides.find((a) => a.id === asideId);
+      if (!aside?.messagesLoaded) {
+        this.loadMessages(asideId);
+      }
+    }
+    return this.requestAside({ type: "aside_set_collapsed", asideId, collapsed });
+  };
+
+  promoteAsideAdvisor = (asideId: string, agentId: string): Promise<AsideResult> =>
+    this.requestAside({ type: "aside_promote", asideId, agentId });
 }

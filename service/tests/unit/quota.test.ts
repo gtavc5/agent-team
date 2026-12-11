@@ -89,12 +89,20 @@ it("reads structured ACP quota through the shared registry, deduplicates pending
   expect(
     (await registry.read(ACP, ctx, undefined, { force: true })).groups.map((g) => g.name),
   ).toEqual(["Claude and GPT models", "Claude"]);
+  for (const [remaining, usedPct] of [
+    [0.004, 99],
+    [0, 100],
+  ] as const) {
+    emit.mockImplementation((_event, req) => req.reply(acpReply("A", remaining)));
+    expect((await registry.read(ACP, ctx)).groups[0].windows[0].usedPct).toBe(usedPct);
+  }
   emit.mockImplementation((_event, req) => req.reply(acpReply("private", -1)));
   expect(await registry.read(ACP, ctx)).toMatchObject({ availability: "unavailable", groups: [] });
   emit.mockImplementation(() => {});
   expect((await registry.read(ACP, ctx)).availability).toBe("unavailable");
   expect((await registry.read("other", ctx)).availability).toBe("unsupported");
 });
+
 function codexLimits(usedPercent: number, resetsAt: number | null = null, limitId = "codex") {
   return {
     primary: { usedPercent, windowDurationMins: 300, resetsAt },
@@ -336,14 +344,14 @@ it("deduplicates Codex rows in ServerQuotaService.state() while preserving provi
   expect(codexProviders()).toEqual([NATIVE_CODEX]);
   expect(service.providerForModel("openai-codex/gpt-5.4")).toBe("openai-codex");
 
-  // ACP "Claude and GPT models" normalizes in ServerQuotaService.state() and project_status quotaLines.
+  // ACP aliases normalize without merging a distinct group that already uses the short name.
   const now = Date.now();
-  const acpStateRow = (name: string) => ({
+  const acpStateRow = (name: string, usedPct = 30) => ({
     provider: ACP,
     name,
     observedAt: now,
     availability: "available" as const,
-    windows: [{ label: "5h", usedPct: 30 }],
+    windows: [{ label: "5h", usedPct }],
   });
   service.monitor.accept(group(now, "Claude and GPT models", 35, ACP));
   expect(service.state().rows.find((r) => r.provider === ACP)).toMatchObject({ name: "Claude" });
@@ -354,9 +362,13 @@ it("deduplicates Codex rows in ServerQuotaService.state() while preserving provi
   ).toEqual(["Claude and GPT", "Claude"]);
 
   const h = setupProjects();
+  h.host.projectDefaults = () => ({ quota_details_in_context: true });
   const { lead } = h.create("project");
-  h.host.quotaState = () => ({ refreshing: false, rows: [acpStateRow("Claude and GPT models")] });
-  expect(await h.call(lead, "project_status")).toContain(
-    "- Claude (antigravity-acp): 5h: 70% remaining",
-  );
+  h.host.quotaState = () => ({
+    refreshing: false,
+    rows: [acpStateRow("Claude and GPT models"), acpStateRow("Claude", 40)],
+  });
+  const collisionStatus = await h.call(lead, "project_status");
+  expect(collisionStatus).toContain("- antigravity-acp/Claude and GPT: 5h 70% left");
+  expect(collisionStatus).toContain("- antigravity-acp/Claude: 5h 60% left");
 });

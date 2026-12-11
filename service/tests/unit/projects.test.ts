@@ -71,59 +71,94 @@ function workerCommands(
 }
 
 describe("project status", () => {
-  it("fronts the same live quota snapshot for leads and reporting workers", async () => {
+  it("formats Lead and worker quota by mode after dispatch without mutating sidebar state", async () => {
     const h = setup();
     const { lead } = h.create("project");
     const worker = await startWorker(h, lead, workerTask);
     expect(await h.call(lead, "project_status")).not.toContain("## Quota");
     const now = Date.UTC(2026, 11, 6, 12);
     const observedAt = now - 42_000;
+    const section = (status: string) => status.match(/## Quota[^\n]*\n[^]*?(?=\n\n##)/)?.[0];
     const quota: QuotaState = {
       refreshing: false,
       rows: [
         {
-          provider: "codex",
-          name: "Codex",
+          provider: "native-codex",
+          name: "codex",
           availability: "available",
           observedAt,
           windows: [
-            { label: "5h", usedPct: 25.5, resetsAt: now + 3_600_000 },
-            { label: "weekly", usedPct: 40, resetsAt: now + 4.5 * 86_400_000 },
+            { label: "5h", usedPct: 0 },
+            { label: "weekly", usedPct: 68, resetsAt: now + 3.7 * 86_400_000 },
+            { label: "monthly", usedPct: 99.6 },
           ],
         },
         {
-          provider: "kimi",
-          name: "",
+          provider: "kimi-coding",
+          name: "Kimi Code",
           availability: "unavailable",
-          reason: "waiting for Pi session",
+          reason: "checking usage",
           observedAt,
-          windows: [],
+          windows: [{ label: "monthly", usedPct: 100 }],
+        },
+        {
+          provider: "stale",
+          name: "",
+          availability: "available",
+          observedAt: now - QUOTA_STALE_AFTER,
+          windows: [{ label: "weekly", usedPct: 100, resetsAt: now - 1000 }],
         },
       ],
     };
     h.host.quotaState = () => quota;
     const clock = vi.spyOn(Date, "now").mockReturnValue(now);
     try {
-      const leadStatus = await h.call(lead, "project_status");
-      const workerStatus = await h.call(worker, "project_status");
-      const section = (status: string) => status.match(/## Quota\n[^]*?(?=\n\n##)/)?.[0];
-      expect(section(leadStatus)).toBe(section(workerStatus));
-      expect(section(leadStatus)).toBe(
-        "## Quota\n- Codex (codex): 5h: 74.5% remaining, resets 2026-12-06T13:00:00.000Z (in 1h); weekly: 60% remaining, resets 2026-12-11T00:00:00.000Z (in 4.5d) (observed 42s ago)\n- kimi: unavailable (waiting for Pi session)",
+      expect(await h.call(lead, "project_status")).not.toContain("## Quota");
+      quota.rows.push(
+        {
+          provider: "antigravity-acp",
+          name: "Claude and GPT Models",
+          availability: "available",
+          observedAt,
+          windows: [
+            { label: "5h", usedPct: 100, resetsAt: now + 2.3 * 3_600_000 },
+            { label: "weekly", usedPct: 100, resetsAt: now },
+            { label: "monthly", usedPct: 100 },
+          ],
+        },
+        {
+          provider: "empty",
+          name: "",
+          availability: "unavailable",
+          reason: "waiting for Pi session",
+          observedAt,
+          windows: [],
+        },
       );
-      expect(leadStatus.indexOf("## Quota")).toBeLessThan(leadStatus.indexOf("## Dispatch"));
-      expect(workerStatus).not.toContain("## Dispatch");
-      clock.mockReturnValue(observedAt + QUOTA_STALE_AFTER + 1);
-      expect(await h.call(worker, "project_status")).toContain("(observed 900s ago, stale)");
-      quota.rows[0].availability = "unavailable";
-      quota.rows[0].reason = "usage unavailable";
-      expect(await h.call(worker, "project_status")).toContain(
-        "Codex (codex): unavailable (usage unavailable); last known 5h: 74.5% remaining, resets 2026-12-06T13:00:00.000Z (in 46m); weekly: 60% remaining, resets 2026-12-11T00:00:00.000Z (in 4.5d) (observed 900s ago, stale)",
+      const snapshot = structuredClone(quota);
+      const exhausted =
+        "## Quota (confirmed exhausted; mention only if it blocks)\n- antigravity-acp/Claude: monthly exhausted; 5h exhausted (in 2.3h)";
+      const defaultLead = await h.call(lead, "project_status");
+      expect(section(defaultLead)).toBe(exhausted);
+      expect(defaultLead.indexOf("## Quota")).toBeGreaterThan(defaultLead.indexOf("## Dispatch"));
+      const defaultWorker = await h.call(worker, "project_status");
+      expect(section(defaultWorker)).toBe(exhausted);
+      expect(defaultWorker).not.toContain("## Dispatch");
+
+      h.host.projectDefaults = () => ({ quota_details_in_context: true });
+      const detailedLead = await h.call(lead, "project_status");
+      expect(section(detailedLead)).toBe(
+        [
+          "## Quota (user & task fit first; route quietly, mention only if blocked)",
+          "- native-codex: monthly 0.4% left; weekly 32% left (in 3.7d); 5h 100% left",
+          "- kimi-coding: unavailable (checking usage); last known monthly 0% left",
+          "- stale: weekly 0% left (past) (stale, 15m ago)",
+          "- antigravity-acp/Claude: monthly 0% left; weekly 0% left (past); 5h 0% left (in 2.3h)",
+          "- empty: unavailable (waiting for Pi session)",
+        ].join("\n"),
       );
-      clock.mockReturnValue(now + 3_600_000);
-      expect(await h.call(worker, "project_status")).toContain(
-        "resets 2026-12-06T13:00:00.000Z (past)",
-      );
+      expect(detailedLead.indexOf("## Quota")).toBeGreaterThan(detailedLead.indexOf("## Dispatch"));
+      expect(quota).toEqual(snapshot);
     } finally {
       clock.mockRestore();
     }
@@ -288,44 +323,54 @@ describe("project role toolsets", () => {
     expect(standalone.tools.map((t) => t.name)).toEqual(["ask_questions"]);
     const [language, shared] = standalone.instructions.split("\n\n");
     expect(language).toMatch(/user.*Icelandic.*English unless the user explicitly asks/);
-    expect(shared).toMatch(/code and facts.*small, reversible improvements/);
+    expect(shared).toMatch(
+      /code and facts before advising or acting.*small, reversible improvements.*what you recommend instead.*Once risks are stated, follow explicit user overrides\/confirmations literally—no arguing back, retained deleted state, or unrequested shims/,
+    );
+    const leadContract =
+      /verify the facts.*revise the plan[\s\S]*answering design questions authorizes no work.*without pitching other work or pressing for sign-off[\s\S]*settled by existing evidence.*without creating a worktree[\s\S]*investigations needing reproduction, capture, or multi-clue tracing[\s\S]*Prefer manage_session.*state kept external contracts and the retired mechanism \(no LOC quotas\)[\s\S]*queued runs after the current turn; steered enters it[\s\S]*No panel notice if the user messages or stops a reporting worker[\s\S]*delete the objective once all work is done, and clear board traces of anything replaced\. Save User corrections: only for cross-task decisions[\s\S]*agreed acceptance items are missing and the user has not stepped in, message that worker to finish them[\s\S]*agreed plan has a next step.*ask only about a decision that blocks/;
+    const workerContract =
+      /decide internal\/authorized details yourself without sign-off.*silently weaken active external contracts.*When retiring a mechanism, execute Delete-First: delete paths, shims, and test assertions serving only it first \(keeping active-contract coverage\), keeping nothing as legacy—part of the task, not scope creep.*repeated check\/test\/build failures without a new hypothesis, stop blind retries and inspect root cause.*Use report_progress only when the lead must act.*ask the user—not the lead[\s\S]*Do not send status updates or milestones to the lead[\s\S]*Answer direct user questions first.*user redirect or \[From the project lead\] update, adjust course.*only if what you reported no longer holds/;
     for (const set of [standalone, leadTools, workerTools, isolatedTools, ownTools]) {
-      expect(set.tools.filter((t) => t.name === "ask_questions")).toHaveLength(1);
-      expect(set.instructions).toContain("use the panel question tool");
-      expect(set.instructions).toMatch(
-        /only the panel tools granted to this session.*another interface or identity/,
+      const asks = set.tools.filter((t) => t.name === "ask_questions");
+      expect(asks).toHaveLength(1);
+      expect(asks[0].description).toMatch(
+        /questions may go unanswered.*no authorization—do not re-ask/,
       );
-      expect(set.instructions).not.toContain("here in your reply and stop");
+      expect(set.instructions).toMatch(
+        /use the panel question tool.*questions may go unanswered.*only the panel tools granted to this session.*tell the user what you could not do.*another interface or identity/,
+      );
+      expect(set.instructions).not.toMatch(
+        /here in your reply and stop|for the user to take up with the worker|user overrides, execute Delete-First|never ship a hack, drop existing behavior|name the replacement in finish_task/,
+      );
       const paragraphs = set.instructions.split("\n\n");
       expect(paragraphs).toContain(language);
       expect(paragraphs.filter((p) => p === shared)).toHaveLength(1);
-      expect(/verify the facts.*revise the plan/.test(set.instructions)).toBe(set === leadTools);
-      expect(
-        /agreed plan has a next step.*ask only about a decision that blocks/.test(set.instructions),
-      ).toBe(set === leadTools);
-      expect(
-        /settled by existing evidence.*without creating a worktree/.test(set.instructions),
-      ).toBe(set === leadTools);
-      expect(
-        /investigations needing reproduction, capture, or multi-clue tracing/.test(
-          set.instructions,
-        ),
-      ).toBe(set === leadTools);
-      expect(
-        /Use report_progress only when the lead must act.*ask the user—not the lead/.test(
-          set.instructions,
-        ),
-      ).toBe(set === workerTools || set === isolatedTools);
-      expect(/Do not send status updates or milestones to the lead/.test(set.instructions)).toBe(
+      expect(leadContract.test(set.instructions)).toBe(set === leadTools);
+      expect(workerContract.test(set.instructions)).toBe(
         set === workerTools || set === isolatedTools,
+      );
+      expect(set.instructions.includes("Delete what is obsolete, keeping nothing as legacy")).toBe(
+        set === leadTools || set === workerTools,
+      );
+      expect(set.instructions.includes("name what it replaced in finish_task")).toBe(
+        set === isolatedTools,
       );
       for (const t of set.tools) expect(t.description.length, t.name).toBeLessThan(MCP_TEXT_LIMIT);
     }
-    const startDesc = leadTools.tools.find((t) => t.name === "start_session")!.description;
-    expect(startDesc).toMatch(/root cause is the deliverable.*needs no feature branch/);
-    const progressDesc = workerTools.tools.find((t) => t.name === "report_progress")!.description;
-    expect(progressDesc).toMatch(
-      /broken premise, blocker, or unresolved task ambiguity.*never send status updates or milestones/,
+    expect(leadTools.tools.find((t) => t.name === "start_session")!.description).toMatch(
+      /root cause is the deliverable.*needs no feature branch/,
+    );
+    for (const tools of [workerTools, isolatedTools]) {
+      expect(tools.tools.find((t) => t.name === "report_progress")!.description).toMatch(
+        /broken premise, blocker, or unresolved task ambiguity.*never send status updates or milestones/,
+      );
+      expect(tools.tools.find((t) => t.name === "finish_task")!.description).toContain(
+        "User corrections:",
+      );
+    }
+    const guide = fs.readFileSync(path.join(__dirname, "../../../AGENTS.md"), "utf8");
+    expect(guide).toMatch(
+      /Do not skip or weaken a failing active-contract test\. When retiring or replacing a mechanism, use Delete-First: remove code paths, compatibility shims, and test assertions serving only the retired mechanism \(keeping coverage for external contracts that still hold\)[\s\S]*explicit owner override or confirmation takes precedence: execute literally without arguing back, retaining deleted state, or adding unrequested compatibility shims/,
     );
     // Measure the prompt, not the host's TMPDIR prefix. Keep project/notes paths in the budget.
     const size = (text: string) => text.replaceAll(h.base, `/tmp/${path.basename(h.base)}`).length;
@@ -339,7 +384,17 @@ describe("project role toolsets", () => {
         ].join("\n"),
       ).toBeLessThan(cap);
     };
+    expect(leadTools.instructions).toContain(
+      "Mention quota only if a confirmed exhausted pool blocks",
+    );
+    expect(leadTools.instructions).not.toContain(
+      "Route quietly among equally capable pools by quota",
+    );
+    h.host.projectDefaults = () => ({ quota_details_in_context: true });
+    const detailed = h.manager.toolsFor(lead);
+    expect(detailed.instructions).toContain("Route quietly among equally capable pools by quota");
     assertPromptBudget("lead", size(leadTools.instructions), 5500);
+    assertPromptBudget("lead", size(detailed.instructions), 5500);
     assertPromptBudget("worker", size(workerTools.instructions), 4000);
   });
 
@@ -400,6 +455,7 @@ describe("ProjectManager", () => {
       model: configured,
       effort: "high",
       lead_name: "Coordinator",
+      quota_details_in_context: false,
     });
     h.host.agentPresets = () => [
       { name: "General", avatar: "G", color: "blue" },

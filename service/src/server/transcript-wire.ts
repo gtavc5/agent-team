@@ -7,6 +7,7 @@ import {
 } from "../workspace/summary";
 import { readTracePage } from "../../../shared/subagent-trace";
 import { appendLog, isLoggedEvent } from "../workspace/state";
+import type { ExtensionUiSnapshot, UiDialogRequest } from "../session/types";
 import type { HistoryResidency } from "../workspace/history-residency";
 import { sidebarHits } from "../workspace/history-service";
 import type { Message } from "../workspace/types";
@@ -53,7 +54,23 @@ export function messageDoneFrame(
   } as const;
 }
 
-export function workspaceMessagesFrame(workspace: Workspace, cursor: unknown, requested: unknown) {
+export interface WorkspaceMessagesFrame {
+  type: "workspace_messages";
+  workspaceId: string;
+  messages: Message[];
+  hasMore: boolean;
+  extensionUi: ExtensionUiSnapshot[];
+  pendingDialogs: UiDialogRequest[];
+  before: number | null;
+  asides?: WorkspaceMessagesFrame[];
+}
+
+export function workspaceMessagesFrame(
+  workspace: Workspace,
+  cursor: unknown,
+  requested: unknown,
+  asides?: WorkspaceMessagesFrame[],
+): WorkspaceMessagesFrame {
   const before = (cursor as number) ?? Infinity;
   const limit =
     typeof requested === "number" && Number.isFinite(requested)
@@ -70,7 +87,8 @@ export function workspaceMessagesFrame(workspace: Workspace, cursor: unknown, re
     pendingDialogs: workspace.getPendingDialogs(),
     // Echoed so the client can distinguish a prepend from a newest-page resync.
     before: before === Infinity ? null : before,
-  } as const;
+    ...(asides?.length ? { asides } : undefined),
+  };
 }
 
 export function messageDetailsFrame(workspaceId: string, message: Message) {
@@ -89,7 +107,12 @@ export class TranscriptWire {
     private readonly baseDir: string,
     private readonly workspaces: ReadonlyMap<string, Workspace>,
     private readonly residency: HistoryResidency,
+    private readonly asides?: ReadonlyMap<string, Workspace>,
   ) {}
+
+  private findAny(id: string): Workspace | undefined {
+    return this.workspaces.get(id) ?? this.asides?.get(id);
+  }
 
   callbacks(
     broadcast: (frame: unknown) => void,
@@ -101,7 +124,7 @@ export class TranscriptWire {
       onNewMessage: (wsId, message) =>
         broadcast(
           newMessageFrame(wsId, message, {
-            unreported: this.workspaces.get(wsId)?.projectLink?.unreported,
+            unreported: this.findAny(wsId)?.projectLink?.unreported,
           }),
         ),
       onAttention: (workspaceId, unread, lastResult) => {
@@ -118,7 +141,7 @@ export class TranscriptWire {
         if (message.status !== "streaming") this.residency.schedule(wsId);
       },
       onMessageDone: (...args) => {
-        broadcast(messageDoneFrame(args, (id) => this.workspaces.get(id)?.hasQueuedInput));
+        broadcast(messageDoneFrame(args, (id) => this.findAny(id)?.hasQueuedInput));
         this.residency.schedule(args[0]);
       },
       onUnhandled: (wsId, agentId, unhandled) => {
@@ -146,7 +169,31 @@ export class TranscriptWire {
       const message = workspace.findMessage(msg.messageId as string);
       return message && messageDetailsFrame(workspace.id, message);
     }
-    return workspaceMessagesFrame(workspace, msg.before, msg.limit);
+    const frame = workspaceMessagesFrame(workspace, msg.before, msg.limit);
+    if (!workspace.aside && this.asides?.size) {
+      const anchorIds = new Set(frame.messages.map((m) => m.id));
+      const asideFrames: WorkspaceMessagesFrame[] = [];
+      for (const child of this.asides.values()) {
+        if (
+          child.aside?.parentWorkspaceId !== workspace.id ||
+          !anchorIds.has(child.aside.anchorMessageId)
+        ) {
+          continue;
+        }
+        const isStreaming =
+          [...child.agents.values()].some((a) => a.session.isRunning) ||
+          child.messages.some((m) => m.status === "streaming");
+        if (child.isArchived && child.aside.collapsed !== false && !isStreaming) {
+          continue;
+        }
+        if (!this.residency.load(child)) continue;
+        asideFrames.push(workspaceMessagesFrame(child, null, 200));
+      }
+      if (asideFrames.length) {
+        return { ...frame, asides: asideFrames };
+      }
+    }
+    return frame;
   }
 
   search(client: object, query: string, reply: (frame: unknown) => void): void {

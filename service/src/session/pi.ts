@@ -5,6 +5,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { RpcExtensionUIRequest } from "@earendil-works/pi-coding-agent";
+import { READ_ONLY_ADVISOR_INSTRUCTIONS, READ_ONLY_PI_TOOLS } from "../../../shared/aside";
 import { estimatedContext, type ContextUsage } from "../../../shared/context-usage";
 import type { PanelToolset } from "./panel-tools";
 import { classifyNetworkFailure } from "./network-failure";
@@ -17,7 +18,12 @@ import { applyNonInteractiveGitEnv } from "./git-env";
 import { PI_CAPABILITIES, type BoundarySteer, type SessionEventMeta } from "./handle";
 import { HostSessionBase } from "./session-base";
 import { PanelBridge } from "./panel-bridge";
-import { allowsBoundarySteer, PiProviderAdapter, type PiFailure } from "./acp/adapter";
+import {
+  acpQuestionTimeoutCapMs,
+  allowsBoundarySteer,
+  PiProviderAdapter,
+  type PiFailure,
+} from "./acp/adapter";
 import { ACP, inspectAcpRuntime } from "./acp/auth";
 import type { AcpProcessTarget } from "./acp/process-exit";
 import {
@@ -136,9 +142,14 @@ export class PiSession extends HostSessionBase {
   private context: ContextUsage | null = null;
   private stats?: Row;
   private boundary?: (explicitOnly: boolean) => BoundarySteer | undefined;
+  private acpQuestionCapMs?: number;
   private readonly questions = new QuestionDialogs(
     () => (this.turn && !this.stopping ? this.identity() : undefined),
     (e, r) => this.emit(e, r),
+    () =>
+      (this.turn?.provider ?? this.catalog.applied?.split("/", 1)[0]) === ACP
+        ? this.acpQuestionCapMs
+        : undefined,
   );
   private readonly extUi: PiExtensionUi;
   private log: ReturnType<typeof lifecycleWriter>;
@@ -295,7 +306,7 @@ export class PiSession extends HostSessionBase {
   getUsageInfo = () => Promise.resolve(this.stats ?? null);
 
   setPanelTools(tools: PanelToolset | null) {
-    this.tools = tools;
+    this.tools = this.config.readOnly ? null : tools;
     if (this.engine) this.bridge.notifyToolsetChanged(this.engine.key);
   }
 
@@ -358,7 +369,7 @@ export class PiSession extends HostSessionBase {
     const packages =
       home?.resolvedPackages ??
       discoverLocalPiPackages(agentDir, c.piPackages, c.piExcludePackages);
-    this.childRoot = c.piSubagentsRoot ?? packages.piSubagentsRoot;
+    this.childRoot = c.readOnly ? undefined : (c.piSubagentsRoot ?? packages.piSubagentsRoot);
 
     const { port } = await this.bridge.listen();
     if (generation !== this.generation) throw new Error("Pi startup cancelled");
@@ -370,7 +381,8 @@ export class PiSession extends HostSessionBase {
     const token = this.bridge.registerSession({
       sessionKey: key,
       dialogs: this.questions,
-      getToolset: () => this.tools,
+      getToolset: () =>
+        c.readOnly ? { tools: [], instructions: READ_ONLY_ADVISOR_INSTRUCTIONS } : this.tools,
       onTools: (names) => {
         this.ownerTools = new Set(names);
       },
@@ -396,8 +408,11 @@ export class PiSession extends HostSessionBase {
         YAAT_PANEL_KEY: key,
         YAAT_PANEL_TOKEN: token,
         YAAT_PANEL_PORT: String(port),
-        YAAT_PI_SUBAGENTS_ROOT: this.childRoot,
+        ...(this.childRoot ? { YAAT_PI_SUBAGENTS_ROOT: this.childRoot } : undefined),
       });
+      if (!this.childRoot) delete env.YAAT_PI_SUBAGENTS_ROOT;
+      if (c.readOnly) env.YAAT_READ_ONLY = "1";
+      else delete env.YAAT_READ_ONLY;
       // Strip parent-session markers when YAAT itself runs inside a host Pi or subagent.
       for (const name of Object.keys(env))
         if (/^PI_(?:SUBAGENT_(?:CHILD|PARENT_SESSION|RUNNER_PID)|SESSION_(?:ID|FILE))$/.test(name))
@@ -406,6 +421,7 @@ export class PiSession extends HostSessionBase {
       else delete env.PI_OFFLINE;
 
       env.PI_ANTIGRAVITY_BINDING_IDLE_MS ??= String((c.piAcp?.binding_idle_seconds ?? 600) * 1000);
+      this.acpQuestionCapMs = acpQuestionTimeoutCapMs(env, agentDir);
       const extraArgs = options.piArgs ?? c.piArgs ?? [];
       const providerEntry = c.piAntigravityEntryPath ?? packages.piAntigravityEntryPath;
       const acpBoundarySteer =
@@ -449,7 +465,24 @@ export class PiSession extends HostSessionBase {
 
       const binary = options.piBinary ?? c.piBinary ?? env.YAAT_PI_BIN;
       args.unshift("--mode", "rpc");
-      args.push("-e", extension, ...extraArgs);
+      const effectiveExtraArgs: string[] = [];
+      if (c.readOnly) {
+        for (let i = 0; i < extraArgs.length; i++) {
+          const arg = extraArgs[i];
+          if (arg === "--tools") {
+            i++;
+            continue;
+          }
+          if (arg.startsWith("--tools=") || arg === "--no-tools" || arg === "--no-builtin-tools") {
+            continue;
+          }
+          effectiveExtraArgs.push(arg);
+        }
+        args.push("--tools", READ_ONLY_PI_TOOLS.join(","));
+      } else {
+        effectiveExtraArgs.push(...extraArgs);
+      }
+      args.push("-e", extension, ...effectiveExtraArgs);
       const { rpcFactory } = options;
       const spawnOptions = { binary, cwd, env, args };
       rpc = rpcFactory ? rpcFactory(spawnOptions) : PiRpcClient.spawn(spawnOptions);

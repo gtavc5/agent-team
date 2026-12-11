@@ -31,11 +31,11 @@ export interface ProjectHost {
     color: string,
     effort?: string,
   ): void;
-  // config.toml's [projects]: the model and effort leads default to.
   isLeadOnline?(project: Project): boolean;
   quotaState?(): QuotaState;
   modelOptions?(): ModelOption[];
   modelDiscoveryIssue?(): ModelDiscoveryIssue | undefined;
+  // config.toml's [projects]: lead defaults and whether project_status includes detailed quota.
   projectDefaults?(): ProjectsConfig;
   agentPresets?(): AgentPreset[];
   userLanguage?(): string | undefined;

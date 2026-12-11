@@ -9,7 +9,13 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from "react";
-import type { CommandInfo, Project, UiDialogRequest, Workspace } from "../domain/client";
+import type {
+  AsideAdvisorLastReply,
+  CommandInfo,
+  Project,
+  UiDialogRequest,
+  Workspace,
+} from "../domain/client";
 import { selectAgentCommands, type ClientState } from "./clientStore";
 import { ServerClient } from "./serverClient";
 
@@ -63,6 +69,15 @@ export function shallowEqual<T extends object>(a: T, b: T): boolean {
   if (keysA.length !== keysB.length) return false;
   for (const key of keysA) {
     if (!Object.hasOwn(b, key) || !Object.is(a[key], b[key])) return false;
+  }
+  return true;
+}
+
+function shallowArrayEqual<T>(a: readonly T[], b: readonly T[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (!Object.is(a[i], b[i])) return false;
   }
   return true;
 }
@@ -151,4 +166,40 @@ export function useAgentCommands(
   agentId: string | null | undefined,
 ): CommandInfo[] {
   return useServerSelector((s) => selectAgentCommands(s, workspaceId, agentId));
+}
+
+export function useWorkspaceAsides(parentWorkspaceId: string | null): Workspace[] {
+  return useServerSelector(
+    (s) =>
+      parentWorkspaceId
+        ? s.asides.filter((a) => a.aside?.parentWorkspaceId === parentWorkspaceId)
+        : [],
+    shallowArrayEqual,
+  );
+}
+
+export function useAside(asideId: string | null): Workspace | undefined {
+  return useServerSelector((s) => (asideId ? s.asides.find((a) => a.id === asideId) : undefined));
+}
+
+export function usePriorAsideHints(
+  parentWorkspaceId: string | null,
+  excludeAsideId?: string,
+): Record<string, AsideAdvisorLastReply> {
+  return useServerSelector((s) => {
+    const hints: Record<string, AsideAdvisorLastReply> = {};
+    if (!parentWorkspaceId) return hints;
+    for (const a of s.asides) {
+      if (a.aside?.parentWorkspaceId !== parentWorkspaceId || a.id === excludeAsideId) continue;
+      for (const [modelId, reply] of Object.entries(a.aside.lastReplyByModel ?? {})) {
+        const key = (reply.model || modelId).trim();
+        if (!key) continue;
+        const prev = hints[key];
+        if (!prev || reply.timestamp >= prev.timestamp) {
+          hints[key] = reply;
+        }
+      }
+    }
+    return hints;
+  }, shallowEqual);
 }

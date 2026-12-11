@@ -2,6 +2,10 @@ import {
   holdDeadline,
   isAgentHeld,
   isRetryPending,
+  type AgentHandoffSeed,
+  type AsideDividerMeta,
+  type AsideInfo,
+  type AsideState,
   type DispatchCallbacks,
   type PendingTurnFailure,
   type AgentEntry,
@@ -21,6 +25,12 @@ import {
 } from "./types";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import {
+  clipAsidePreview,
+  computeAsideSummary,
+  formatBundleQuotePrompt,
+  type AsideSummaryAgent,
+} from "../../../shared/aside";
 import { isOutstandingSubagentStatus } from "../../../shared/subagent-status";
 import { toolCallFor } from "../../../shared/stream-projection";
 import { applyExtensionUi } from "../../../shared/extension-ui";
@@ -199,6 +209,11 @@ export class Workspace {
   lastActivityAt: number;
   archivedAt: number | null = null;
   projectLink?: ProjectLink;
+  aside?: AsideState;
+  private cachedAsideSummary?: Pick<
+    AsideInfo,
+    "turnCount" | "latestPreview" | "lastReplyByAdvisor" | "lastReplyByModel"
+  >;
   unseen = 0;
   lastResult: WorkspaceInfo["lastResult"];
   // Last projected wait state, persisted so reconnecting does not re-mark it unread.
@@ -229,6 +244,7 @@ export class Workspace {
     cb?: WorkspaceCallbacks,
     private readonly storage?: { dataDir: string; uploadsDir: string },
     normalizedCwd?: string,
+    aside?: AsideState,
   ) {
     this.id = id;
     this.name = name;
@@ -238,6 +254,8 @@ export class Workspace {
     this.normalizedCwd =
       normalizedCwd ?? (fs.existsSync(cwd) ? fs.realpathSync.native(cwd) : path.resolve(cwd));
     this.hostRegistry = hostRegistry;
+    this.aside = aside;
+    this.cachedAsideSummary = aside?.summary;
     this.createdAt = Date.now();
     this.lastActivityAt = this.createdAt;
     this.cb = cb;
@@ -262,6 +280,12 @@ export class Workspace {
         },
         replaceSteeredReply: (entry, msg) => this.replaceSteeredReply(entry, msg),
         stopRoomTurn: (entry) => this.stopRoomTurn(entry),
+        onHandoffConsumed: (agentId) => {
+          const entry = this.agents.get(agentId);
+          if (!entry) return;
+          entry.info.handoff = undefined;
+          this.cb?.onAgentUpdated?.(this.id, this.agentInfo(entry));
+        },
       },
       cb,
     );
@@ -607,9 +631,22 @@ export class Workspace {
     this.cb?.onNewMessage(this.id, msg);
   }
 
+  private asideSummaryAgents(): AsideSummaryAgent[] {
+    return [...this.agents.values()].map((a) => ({
+      id: a.info.id,
+      name: a.info.name,
+      model: a.info.model,
+      avatar: a.info.avatar,
+      color: a.info.color,
+    }));
+  }
+
   // Drop the history from memory (it stays on disk). Only meaningful for an
   // idle workspace; the server persists before calling this.
   unloadMessages(): void {
+    if (this.aside && this.messagesLoaded) {
+      this.cachedAsideSummary = computeAsideSummary(this.messages, this.asideSummaryAgents());
+    }
     this.messages = [];
     this.messagesLoaded = false;
     this.dispatcher.clearRuntimeState();
@@ -624,6 +661,7 @@ export class Workspace {
     this.messages = messages;
     this.dispatcher.restoreQueue(new Set(this.agents.keys()));
     this.messagesLoaded = true;
+    this.cachedAsideSummary = undefined;
     const last = messages[messages.length - 1];
     if (last && last.timestamp > this.lastActivityAt) this.lastActivityAt = last.timestamp;
   }
@@ -1080,6 +1118,7 @@ export class Workspace {
     color: string,
     config: Partial<SessionConfig>,
     account?: string,
+    options?: { announce?: boolean; announceText?: string; handoff?: AgentHandoffSeed },
   ): AgentInfo {
     const host = this.hostRegistry.get(this.hostId);
     if (!host) throw new Error(`Host not found: ${this.hostId}`);
@@ -1088,17 +1127,29 @@ export class Workspace {
     const id = `agent-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const isDefault = this.agents.size === 0;
 
-    const info: AgentInfo = { id, name, model, avatar, color, isDefault, account };
+    const info: AgentInfo = {
+      id,
+      name,
+      model,
+      avatar,
+      color,
+      isDefault,
+      account,
+      ...(options?.handoff && { handoff: options.handoff }),
+    };
     const session = host.createSession(id, {
       cwd: this.cwd,
       model,
       ...config,
+      ...(this.aside ? { readOnly: true } : undefined),
       ...this.sessionStorage(),
     });
     const handler = this.attachSession(id, session);
 
     this.agents.set(id, this.makeAgentEntry(info, session, handler));
-    this.pushSystemMessage(`${avatar} **${name}** joined the team`);
+    if (options?.announce !== false) {
+      this.pushSystemMessage(options?.announceText ?? `${avatar} **${name}** joined the team`);
+    }
     return info;
   }
 
@@ -1674,7 +1725,25 @@ export class Workspace {
   private quotedPrompt(content: string, quote?: MessageQuote, quoteSource?: QuoteSource) {
     let prompt = content;
     let forwardRef: ForwardRef | undefined;
-    if (quote) {
+    if (quote?.sources?.length) {
+      prompt = formatBundleQuotePrompt(quote.anchorPreview ?? "", quote.sources, content);
+      forwardRef = {
+        messageId: quote.messageId || quote.sources[0].messageId,
+        ...(quote.workspaceId && { workspaceId: quote.workspaceId }),
+        ...(quote.asideId && { asideId: quote.asideId }),
+        ...(quote.anchorMessageId && { anchorMessageId: quote.anchorMessageId }),
+        sources: quote.sources.map((s) => ({
+          agentName: s.agentName,
+          ...(s.agentAvatar !== undefined && { agentAvatar: s.agentAvatar }),
+          messageId: s.messageId,
+        })),
+        fromAgent: quote.sources.length === 1 ? quote.sources[0].agentName : "Aside",
+        fromAvatar: quote.sources[0]?.agentAvatar ?? "",
+        preview: quote.sources
+          .map((s) => `${s.agentName}: ${clipAsidePreview(s.content, 60)}`)
+          .join(" · "),
+      };
+    } else if (quote) {
       const sourceId = quote.workspaceId;
       let provenance: string;
       if (sourceId && sourceId !== this.id) {
@@ -1684,11 +1753,17 @@ export class Workspace {
         forwardRef = {
           ...makeForwardRef(quote.messageId, author, quote.content),
           workspaceId: sourceId,
+          ...(quote.asideId && { asideId: quote.asideId }),
+          ...(quote.anchorMessageId && { anchorMessageId: quote.anchorMessageId }),
         };
         provenance = quoteProvenance(sourceId, quoteSource);
       } else {
         const author = this.authorOf(this.findMessage(quote.messageId) ?? quote);
-        forwardRef = makeForwardRef(quote.messageId, author, quote.content);
+        forwardRef = {
+          ...makeForwardRef(quote.messageId, author, quote.content),
+          ...(quote.asideId && { asideId: quote.asideId }),
+          ...(quote.anchorMessageId && { anchorMessageId: quote.anchorMessageId }),
+        };
         provenance = author.name;
       }
       prompt = `[Quoted from ${provenance}]:\n${quote.content}\n\n${prompt}`;
@@ -1709,6 +1784,60 @@ export class Workspace {
       text = `${preparedAttachments.promptPrefix}${text || "Please look at the attached image(s)."}`;
     }
     return { text, attachmentIds };
+  }
+
+  pushAsideDivider(divider: AsideDividerMeta): Message {
+    const names = divider.advisorNames.join(" · ");
+    const content =
+      divider.kind === "parallel"
+        ? `${names} · blind parallel`
+        : `${names} joined · read ${divider.priorCount ?? 0} above`;
+    const msg: Message = {
+      id: genId("msg"),
+      kind: "system",
+      agentId: null,
+      content,
+      timestamp: Date.now(),
+      status: "done",
+      asideDivider: divider,
+    };
+    this.touch([msg.id]);
+    this.pushMessage(msg);
+    return msg;
+  }
+
+  async sendAsideFanout(
+    content: string,
+    targets: Array<{
+      agentId: string;
+      prompt: string;
+      included: string[];
+      attachmentIds?: string[];
+    }>,
+    onAccepted?: () => void,
+  ): Promise<void> {
+    this.dispatcher.assertWritable();
+    if (!targets.length) throw new Error("No target advisors specified");
+    const resolved = targets.map((t) => {
+      const agent = this.agents.get(t.agentId);
+      if (!agent) throw new Error(`Agent not found: ${t.agentId}`);
+      return { agent, ...t };
+    });
+    const fanout = genId("fanout");
+    const sends = resolved.map((t, index) =>
+      this.dispatcher.admitManual(
+        t.agent,
+        content,
+        t.prompt,
+        {
+          aside: { fanout, index, included: t.included },
+          ...(t.attachmentIds?.length ? { attachmentIds: t.attachmentIds } : undefined),
+        },
+        false,
+        index === 0 ? onAccepted : undefined,
+      ),
+    );
+    await Promise.all(sends);
   }
 
   private replaceSteeredReply(entry: AgentEntry, msg: Message): void {
@@ -1908,22 +2037,6 @@ export class Workspace {
 
   cancelQueued(messageId: string, evenSteered: boolean | "unclaimed" = false): boolean {
     return this.dispatcher.cancelQueued(messageId, evenSteered);
-  }
-
-  async forwardMessage(messageId: string, targetAgentId: string): Promise<void> {
-    this.dispatcher.assertWritable();
-    const original = this.messages.find((m) => m.id === messageId);
-    if (!original || !original.content) throw new Error("Message not found");
-
-    const author = this.authorOf(original);
-
-    const agent = this.resolveAgent(targetAgentId);
-    if (!agent) throw new Error("Target agent not found");
-
-    const forwardRef = makeForwardRef(messageId, author, original.content);
-
-    const prompt = `[Forwarded message from ${author.name}]:\n\n${original.content}`;
-    await this.dispatcher.admitForward(agent, prompt, forwardRef);
   }
 
   cancelSubagent(agentId: string, taskId: string): Promise<void> {
@@ -2178,7 +2291,30 @@ export class Workspace {
     return found;
   }
 
+  private projectAsideInfo(): AsideInfo | undefined {
+    if (!this.aside) return undefined;
+    const rawSummary = this.messagesLoaded
+      ? computeAsideSummary(this.messages, this.asideSummaryAgents())
+      : (this.cachedAsideSummary ?? this.aside.summary);
+    const summary = {
+      turnCount: rawSummary?.turnCount ?? 0,
+      latestPreview: rawSummary?.latestPreview ?? "",
+      lastReplyByAdvisor: rawSummary?.lastReplyByAdvisor ?? {},
+      lastReplyByModel: rawSummary?.lastReplyByModel ?? {},
+    };
+    const advisoryReadOnly = Object.values(this.aside.advisors).some(
+      (a) => a.readOnlyEnforcement === "advisory",
+    );
+    const { summary: _persistedSummary, ...asideState } = this.aside;
+    return {
+      ...asideState,
+      ...summary,
+      advisoryReadOnly,
+    };
+  }
+
   getInfo(includeMessages = true): WorkspaceInfo {
+    const aside = this.projectAsideInfo();
     return {
       id: this.id,
       name: this.name,
@@ -2193,6 +2329,7 @@ export class Workspace {
       lastMessageAt: this.lastActivityAt,
       archivedAt: this.archivedAt,
       ...(this.projectLink && { projectLink: this.projectLink }),
+      ...(aside && { aside }),
       unread: this.unseen,
       lastResult: this.lastResult,
       queued: this.hasQueuedInput,
@@ -2241,6 +2378,23 @@ export class Workspace {
       lastActivityAt: this.lastActivityAt,
       archivedAt: this.archivedAt,
       projectLink: this.projectLink ?? undefined,
+      aside: this.aside
+        ? (() => {
+            const rawSummary = this.messagesLoaded
+              ? computeAsideSummary(this.messages, this.asideSummaryAgents())
+              : (this.cachedAsideSummary ?? this.aside.summary);
+            const summary = rawSummary
+              ? {
+                  ...rawSummary,
+                  lastReplyByModel: rawSummary.lastReplyByModel ?? {},
+                }
+              : undefined;
+            return {
+              ...this.aside,
+              ...(summary ? { summary } : undefined),
+            };
+          })()
+        : undefined,
       attention: {
         unread: this.unseen,
         lastResult: this.lastResult,
@@ -2266,6 +2420,7 @@ export class Workspace {
       cb,
       storage,
       state.normalizedCwd,
+      state.aside,
     );
     ws.createdAt = state.createdAt;
     ws.archivedAt = state.archivedAt ?? null;
@@ -2321,7 +2476,11 @@ export class Workspace {
     for (const agentState of state.agents) {
       const session = host.restoreSession(agentState.id, {
         ...agentState.session,
-        config: { ...agentState.session.config, ...ws.sessionStorage() },
+        config: {
+          ...agentState.session.config,
+          ...(ws.aside ? { readOnly: true } : undefined),
+          ...ws.sessionStorage(),
+        },
       });
       const legacyPrompt = (agentState as AgentState & { lastPrompt?: string }).lastPrompt;
       const handler = ws.attachSession(agentState.id, session);
@@ -2334,6 +2493,7 @@ export class Workspace {
           color: agentState.color,
           isDefault: agentState.isDefault,
           account: agentState.account,
+          ...(agentState.handoff && { handoff: agentState.handoff }),
         },
         session,
         handler,

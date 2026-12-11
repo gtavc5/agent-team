@@ -203,6 +203,8 @@ language = "简体中文"          # user-facing panel replies, questions and su
 [projects]                   # what new leads (and workers started without a model) run on
 model = "gpt-6.2-astra[1m]"   # any model in the picker
 effort = "high"
+# Opt in to detailed quota snapshots in Lead project_status; false lists only confirmed exhaustion.
+quota_details_in_context = false
 
 [pi]                         # keeping [pi] present populates the Pi model picker at startup
 exclude_packages = []        # omit `packages` to use locally installed packages in ~/.pi/agent/settings.json

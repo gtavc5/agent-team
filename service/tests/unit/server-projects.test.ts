@@ -716,10 +716,13 @@ describe("server project boundaries", () => {
     expect(await projectStatus()).toContain('Presets: "One".');
     expect(await projectStatus()).toContain('Dispatch hints: "One": First dispatch hint.');
     writeConfig(
-      source
+      `${source
         .replace("Ada", "Other")
         .replace("One", "Two")
-        .replace("First dispatch hint", "Second dispatch hint"),
+        .replace(
+          "First dispatch hint",
+          "Second dispatch hint",
+        )}\n[projects]\nquota_details_in_context=true\n`,
     );
     await vi.waitFor(
       () =>
@@ -733,10 +736,16 @@ describe("server project boundaries", () => {
     expect(await projectStatus()).toContain('Dispatch hints: "Two": Second dispatch hint.');
     expect(await projectStatus()).not.toContain('"One"');
     expect(await projectStatus()).not.toContain("First dispatch hint");
+    expect(sessionsByAgent.get("a-lead")!.panelTools?.instructions).toContain(
+      "Route quietly among equally capable pools by quota",
+    );
     writeConfig(`[user]\nname="Other"\n${onePreset.replace("One", "Two")}`);
     await vi.waitFor(async () => expect(await projectStatus()).not.toContain("Dispatch hints:"), {
       timeout: 3500,
     });
+    expect(sessionsByAgent.get("a-lead")!.panelTools?.instructions).toContain(
+      "Mention quota only if a confirmed exhausted pool blocks the choice",
+    );
   });
 
   it("restores Pi runtime settings and clears reloadable options without changing startup ACP policy", async () => {
@@ -1146,10 +1155,11 @@ describe("server project boundaries", () => {
 
       await ws.sendMessage(text, undefined, images, quote);
       const next = ws.messages.find((m) => m.content === text)!;
-      await ws.forwardMessage(next.id, "a-live");
       ws.deliver("Project instruction", quote.from, "Project prompt");
-      for (const content of ["", "Project instruction"]) {
-        const other = ws.messages.find((m) => m.status === "queued" && m.content === content)!;
+      {
+        const other = ws.messages.find(
+          (m) => m.status === "queued" && m.content === "Project instruction",
+        )!;
         const result = await cancel(other.id, "remove-" + other.id);
         expect(result.cancelled).toBe(true);
         expect(result).not.toHaveProperty("message");

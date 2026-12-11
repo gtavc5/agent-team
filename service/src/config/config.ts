@@ -61,6 +61,7 @@ export interface ProjectsConfig {
   lead_color?: string;
   model?: string;
   effort?: string;
+  quota_details_in_context: boolean;
 }
 
 const absolutePath = z.string().refine(absoluteExecutable, {
@@ -249,6 +250,11 @@ export function loadConfig(baseDir: string): AppConfig {
     lead_color: optionalString(rawProjects?.lead_color),
     ...(model && { model }),
     ...(effort && { effort }),
+    quota_details_in_context: readSection(
+      z.boolean().default(false),
+      rawProjects?.quota_details_in_context,
+      "projects.quota_details_in_context",
+    ),
   };
 
   const rawPi = parsed.pi as Record<string, unknown> | undefined;

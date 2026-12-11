@@ -16,7 +16,7 @@ import type { RawBlock, RawViewRequest } from "../ui/planSource";
 import { TranscriptChoiceScope } from "./transcriptChoices";
 
 import { TurnRunningContext } from "./EventItem";
-import { ForwardReference, MessageActions } from "./MessageActions";
+import { ForwardReference, MessageActions, type AsideJumpTarget } from "./MessageActions";
 import { StepTimeline } from "./StepTimeline";
 import { TurnFooter } from "./TurnStatus";
 import { messageSegments } from "./messageSegments";
@@ -64,7 +64,7 @@ export function workerReportPrefix(content: string): string | undefined {
   return /^(Finished|Progress):(?=\r?\n|$)/.exec(content)?.[0];
 }
 
-function renderMentionContent(
+export function renderMentionContent(
   content: string,
   agents: AgentInfo[],
   workerAgent?: AgentInfo,
@@ -128,12 +128,15 @@ export const MessageItem = memo(function MessageItem({
   workerAgent,
   compact,
   highlight,
+  asideAnchored,
   hasReply,
   onStartingRow,
   onQuote,
+  onAside,
   workspaceId,
   onJumpToMessage,
   onJumpToWorkspaceMessage,
+  onJumpToAside,
   onCancelSubagent,
   onCancelQueued,
   onSteerQueued,
@@ -151,14 +154,17 @@ export const MessageItem = memo(function MessageItem({
   user?: typeof DEFAULT_USER;
   compact?: boolean;
   highlight?: boolean;
+  asideAnchored?: boolean;
   hasReply?: boolean;
   onStartingRow?: (row: HTMLDivElement | null) => void;
   onOpenWorkspace?: (workspaceId: string) => void;
   onOpenRaw?: (request: RawViewRequest) => void;
   onQuote?: (msg: Message) => void;
+  onAside?: (msg: Message, anchorRect?: DOMRect) => void;
   workspaceId?: string;
   onJumpToMessage?: (messageId: string) => void;
   onJumpToWorkspaceMessage?: (workspaceId: string, messageId: string) => void;
+  onJumpToAside?: (target: AsideJumpTarget) => void;
   onCancelSubagent?: (agentId: string, taskId: string) => void;
   onCancelQueued?: (message: Message) => void;
   onSteerQueued?: (workspaceId: string, messageId: string, expectedTurnId: string) => void;
@@ -265,14 +271,18 @@ export const MessageItem = memo(function MessageItem({
 
   const timeTitle = formatFullDateTime(msg.timestamp);
 
+  const settled =
+    msg.status === "done" || msg.status === "error" || msg.status === "outcome_unknown";
   const actions = (
     <MessageActions
       msg={msg}
       body={body}
       canQuote={!isUser && segments.length > 0}
+      canAside={settled && !pending}
       pending={starting || sending}
       streaming={streaming}
       onQuote={onQuote}
+      onAside={onAside}
     />
   );
 
@@ -282,7 +292,7 @@ export const MessageItem = memo(function MessageItem({
         <div
           id={`msg-${msg.id}`}
           tabIndex={-1}
-          className={`message${isUser ? " message-user" : " message-agent"}${compact ? " message-compact" : ""}${highlight ? " message-highlight" : ""}${deliveryClass}`}
+          className={`message${isUser ? " message-user" : " message-agent"}${compact ? " message-compact" : ""}${highlight ? " message-highlight" : ""}${asideAnchored ? " message-aside-anchored" : ""}${deliveryClass}`}
         >
           <div className="message-gutter">
             {compact ? null : from ? (
@@ -397,6 +407,7 @@ export const MessageItem = memo(function MessageItem({
                 agents={agents}
                 onJumpToWorkspaceMessage={onJumpToWorkspaceMessage}
                 onJumpToMessage={onJumpToMessage}
+                onJumpToAside={onJumpToAside}
               />
             )}
 

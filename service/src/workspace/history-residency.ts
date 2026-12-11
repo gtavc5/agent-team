@@ -25,8 +25,19 @@ export class HistoryResidency {
     private readonly baseDir: string,
     private readonly workspaces: ReadonlyMap<string, Workspace>,
     private readonly reportError: (message: string) => void,
+    private readonly asides?: ReadonlyMap<string, Workspace>,
   ) {
     this.searchIndex = new HistoryService(historyIndexFile(baseDir), historyFile(baseDir));
+  }
+
+  private get(id: string): Workspace | undefined {
+    return this.workspaces.get(id) ?? this.asides?.get(id);
+  }
+
+  private all(): Workspace[] {
+    return this.asides?.size
+      ? [...this.workspaces.values(), ...this.asides.values()]
+      : [...this.workspaces.values()];
   }
 
   readStates() {
@@ -34,7 +45,7 @@ export class HistoryResidency {
   }
 
   settleOnRestore(settle: (workspace: Workspace) => void): void {
-    for (const ws of this.workspaces.values()) {
+    for (const ws of this.all()) {
       if (!ws.messagesLoaded && !historyOf(this.baseDir).hasUnfinishedDispatch(ws.id)) continue;
       if (this.load(ws)) settle(ws);
       if (ws.isArchived && ws.messagesLoaded) this.evictArchive(ws);
@@ -95,7 +106,7 @@ export class HistoryResidency {
 
   flush(id: string, all = false): void {
     this.cancel(id);
-    const ws = this.workspaces.get(id);
+    const ws = this.get(id);
     if (!ws) return;
     const changed = ws.takeChanged();
     try {
@@ -138,15 +149,21 @@ export class HistoryResidency {
       if (ws.lastActivityAt > cutoff || ws.projectLink?.role === "lead") continue;
       if (ws.isIdle) archive(ws);
     }
+    for (const ws of this.asides?.values() ?? []) {
+      if (ws.isArchived && ws.messagesLoaded && ws.isIdle) this.evictArchive(ws);
+    }
   }
 
   saveIndex(): void {
-    saveIndex(this.baseDir, [...this.workspaces.keys()]);
+    saveIndex(this.baseDir, [
+      ...this.workspaces.keys(),
+      ...(this.asides ? this.asides.keys() : []),
+    ]);
   }
 
   flushAll(): void {
     for (const id of this.timers.keys()) this.cancel(id);
-    for (const ws of this.workspaces.values()) {
+    for (const ws of this.all()) {
       if (!ws.messagesLoaded) continue;
       try {
         this.flush(ws.id, true);

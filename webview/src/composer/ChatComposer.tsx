@@ -12,9 +12,10 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import { type CommandInfo, type Workspace } from "../domain/client";
+import { clipAsidePreview, type CommandInfo, type Workspace } from "../domain/client";
 import {
   useAgentCommands,
+  useAside,
   useConnectionStatus,
   useServerClient,
   useServerSelector,
@@ -27,8 +28,9 @@ import { PHONE } from "../ui/viewportFacts";
 import { fitComposer } from "../viewport/fitComposer";
 import { ExtensionUi } from "../workspace/ExtensionUi";
 import { agentQueues } from "../workspace/agents";
-import { AgentAvatar } from "../workspace/avatar";
-import { shortModel } from "../workspace/models";
+import { AgentAvatar, Avatar } from "../workspace/avatar";
+import { shortModel, usableModels } from "../workspace/models";
+import { AsideModelList } from "./AsideModelList";
 import { SchedulePopover } from "./SchedulePopover";
 import { StopControl } from "./StopControl";
 import type { ComposerDraftStore } from "./draftStore";
@@ -41,12 +43,12 @@ const SCHEDULE_COMMAND: CommandInfo = {
   source: "panel",
 };
 
-function chooseSuggestion(
+function chooseSuggestion<T extends { name: string }>(
   event: KeyboardEvent,
-  options: readonly { name: string }[],
+  options: readonly T[],
   index: number,
   setIndex: (update: (index: number) => number) => void,
-  select: (name: string) => void,
+  select: (option: T) => void,
   dismiss: () => void,
 ): boolean {
   if (!options.length) return false;
@@ -54,7 +56,7 @@ function chooseSuggestion(
   if (!["ArrowDown", "ArrowUp", "Enter", "Tab", "Escape"].includes(key)) return false;
   event.preventDefault();
   if (key === "Escape") dismiss();
-  else if (key === "Tab" || key === "Enter") select((options[index] ?? options[0]).name);
+  else if (key === "Tab" || key === "Enter") select(options[index] ?? options[0]);
   else {
     const direction = key === "ArrowDown" ? 1 : -1;
     setIndex((i) => (i + direction + options.length) % options.length);
@@ -76,7 +78,20 @@ export interface ChatComposerProps {
   ) => void;
   dismissSuggestionsRef: RefObject<() => void>;
   toasts: ReactNode;
+  activeAside?: Workspace;
+  onExitAsideScope?: () => void;
+  onSelectAsideAgent?: (agentId: string | null) => void;
+  onFocusMainComposer?: () => void;
 }
+
+type MentionCandidate = {
+  key: string;
+  name: string;
+  insertText?: string;
+  avatar: string;
+  color: string;
+  model?: string;
+};
 
 export const ChatComposer = memo(function ChatComposer({
   workspace,
@@ -88,22 +103,61 @@ export const ChatComposer = memo(function ChatComposer({
   onOpenSchedule,
   dismissSuggestionsRef,
   toasts,
+  activeAside: activeAsideProp,
+  onExitAsideScope,
+  onSelectAsideAgent,
+  onFocusMainComposer,
 }: ChatComposerProps) {
   const client = useServerClient();
   const tr = useT();
   const { connected } = useConnectionStatus();
   const extensionUi = useServerSelector((s) => s.extensionUi);
-  const { quotedMsg, pendingImages, targetState, discussionRounds, hasInput, sending, uploading } =
-    useComposerDraftState(draftStore);
+  const presets = useServerSelector((s) => s.presets);
+  const models = useServerSelector((s) => s.models);
+  const codexAuth = useServerSelector((s) => s.codexAuth);
+  const {
+    quotedMsg,
+    pendingImages,
+    targetState,
+    discussionRounds,
+    mentionTarget,
+    hasInput,
+    sending,
+    uploading,
+    asideScope,
+  } = useComposerDraftState(draftStore);
+  const storeAside = useAside(asideScope?.kind === "live" ? asideScope.asideId : null);
+  const resolvedAside = activeAsideProp ?? storeAside;
+  const isDraftAside =
+    !!asideScope && asideScope.kind === "draft" && asideScope.parentWorkspaceId === workspace.id;
+  const isLiveAside =
+    !!asideScope &&
+    asideScope.kind === "live" &&
+    !!resolvedAside &&
+    asideScope.parentWorkspaceId === workspace.id;
+  const inAsideScope = isDraftAside || isLiveAside;
+  const asideFrozen = isLiveAside && !!resolvedAside?.aside?.promoted;
+  const anchorMessageId = isDraftAside
+    ? asideScope.anchorMessageId
+    : isLiveAside
+      ? resolvedAside?.aside?.anchorMessageId
+      : undefined;
   const {
     textareaRef,
     recordTextEdit,
     replaceComposerText,
     removeQuote,
+    removeQuoteSource,
     appendImages,
     removePendingImage,
     handleSend,
   } = draftStore;
+  const handleExitAsideScope = useCallback(() => {
+    if (onExitAsideScope) onExitAsideScope();
+    else draftStore.exitAsideScope();
+    onFocusMainComposer?.();
+  }, [onExitAsideScope, draftStore, onFocusMainComposer]);
+  const selectAsideAgent = onSelectAsideAgent ?? draftStore.setAsideTargetAgent;
 
   const { handleSelectTarget, setDiscussionRounds } = draftStore;
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
@@ -126,45 +180,142 @@ export const ChatComposer = memo(function ChatComposer({
   const quoteAgentId = quotedMsg?.agentId ?? null;
   const quoteAgent = useServerSelector((s) =>
     quoteWsId && quoteAgentId
-      ? s.workspaces.find((ws) => ws.id === quoteWsId)?.agents.find((a) => a.id === quoteAgentId)
+      ? ([...s.workspaces, ...s.asides]
+          .find((ws) => ws.id === quoteWsId)
+          ?.agents.find((a) => a.id === quoteAgentId) ?? undefined)
       : undefined,
   );
 
-  const agents = workspace.agents;
-  const hasAgents = agents.length > 0;
-  const { effectiveAgent: targetAgent, targetAgents } = targetState;
-  const multiTarget = targetAgents.length > 1;
-  const targetBusy = targetAgents.length > 0 && targetAgents.every(agentQueues);
+  const stopTargetWs = isLiveAside && resolvedAside ? resolvedAside : workspace;
+  const agents = isLiveAside && resolvedAside ? resolvedAside.agents : workspace.agents;
+  const hasAgents = isDraftAside ? true : agents.length > 0;
+  const selectedAsideAgent =
+    isLiveAside && asideScope.kind === "live" && asideScope.targetAgentId
+      ? (agents.find((a) => a.id === asideScope.targetAgentId) ?? null)
+      : null;
+  const { effectiveAgent: mainTargetAgent, targetAgents: mainTargetAgents } = targetState;
+  const targetAgent = isDraftAside
+    ? null
+    : inAsideScope
+      ? selectedAsideAgent ||
+        (mentionTarget &&
+          agents.find((a) => a.name.toLowerCase() === mentionTarget.toLowerCase())) ||
+        agents.find((a) => a.isDefault) ||
+        agents[0] ||
+        null
+      : mainTargetAgent;
+  const targetAgents = inAsideScope ? (targetAgent ? [targetAgent] : []) : mainTargetAgents;
+  const multiTarget = !inAsideScope && targetAgents.length > 1;
+  const targetBusy = inAsideScope
+    ? !!targetAgent && agentQueues(targetAgent)
+    : targetAgents.length > 0 && targetAgents.every(agentQueues);
   const roomSendLabel = multiTarget
     ? tr("sendTo", { name: targetAgents.map((agent) => agent.name).join(tr("roomNameSeparator")) })
     : undefined;
-  const stoppableAgents = connected
-    ? agents.filter(
-        (a) =>
-          a.networkWaiting ||
-          a.retryPending ||
-          agentQueues(a) ||
-          (a.busy && a.lastStreamAt != null),
-      )
-    : [];
+  const stoppableAgents =
+    connected && !isDraftAside
+      ? agents.filter(
+          (a) =>
+            a.networkWaiting ||
+            a.retryPending ||
+            agentQueues(a) ||
+            (a.busy && a.lastStreamAt != null),
+        )
+      : [];
 
   const commands = useAgentCommands(workspace.id, targetAgent?.id);
-  const mentionAgents = agents.filter((a) => {
+  const mentionCandidates: MentionCandidate[] = (() => {
+    if (mentionQuery === null) return [];
+    if (!inAsideScope) {
+      return agents.map((a) => ({
+        key: a.id,
+        name: a.name,
+        avatar: a.avatar,
+        color: a.color,
+        model: a.model,
+      }));
+    }
+    const seenNames = new Set<string>();
+    const seenModels = new Set<string>();
+    const list: MentionCandidate[] = [];
+    if (isLiveAside && resolvedAside) {
+      for (const a of resolvedAside.agents) {
+        const k = a.name.trim().toLowerCase();
+        if (!k || seenNames.has(k)) continue;
+        seenNames.add(k);
+        if (a.model) seenModels.add(a.model);
+        list.push({ key: a.id, name: a.name, avatar: a.avatar, color: a.color, model: a.model });
+      }
+    }
+    for (const a of workspace.agents) {
+      const k = a.name.trim().toLowerCase();
+      if (!k || seenNames.has(k)) continue;
+      seenNames.add(k);
+      if (a.model) seenModels.add(a.model);
+      list.push({
+        key: `parent:${a.id}`,
+        name: a.name,
+        avatar: a.avatar,
+        color: a.color,
+        model: a.model,
+      });
+    }
+    for (const p of presets) {
+      const k = p.name.trim().toLowerCase();
+      if (!k || seenNames.has(k)) continue;
+      seenNames.add(k);
+      if (p.model) seenModels.add(p.model);
+      list.push({
+        key: `preset:${p.name}`,
+        name: p.name,
+        avatar: p.avatar,
+        color: p.color,
+        model: p.model,
+      });
+    }
+    for (const m of usableModels(models, codexAuth)) {
+      if (seenModels.has(m.id)) continue;
+      seenModels.add(m.id);
+      const label = shortModel(m.id);
+      list.push({
+        key: `model:${m.id}`,
+        name: label,
+        insertText: label.replace(/\s+/g, "-"),
+        avatar: "",
+        color: "var(--border-strong)",
+        model: m.id,
+      });
+    }
+    return list;
+  })();
+  const mentionAgents = mentionCandidates.filter((a) => {
     if (mentionQuery === null) return false;
     if (mentionQuery === "") return true;
-    return a.name.toLowerCase().startsWith(mentionQuery.toLowerCase());
+    const q = mentionQuery.toLowerCase();
+    if (!inAsideScope) return a.name.toLowerCase().startsWith(q);
+    return (
+      a.name.toLowerCase().includes(q) ||
+      (a.model
+        ? shortModel(a.model).toLowerCase().includes(q) || a.model.toLowerCase().includes(q)
+        : false)
+    );
   });
 
-  const scheduleAvailable = workspace.archivedAt == null && !!targetAgent && !projectSealed;
-  const visibleSchedules = workspace.schedules?.filter(
-    ({ status }) => status === "scheduled" || status === "due_waiting" || status === "missed",
-  );
-  const composerCommands = scheduleAvailable
-    ? [
-        ...commands.filter((command) => command.name !== SCHEDULE_COMMAND.name),
-        { ...SCHEDULE_COMMAND, description: tr("scheduleLater") },
-      ]
-    : commands;
+  const scheduleAvailable =
+    !inAsideScope && workspace.archivedAt == null && !!targetAgent && !projectSealed;
+  const visibleSchedules = !inAsideScope
+    ? workspace.schedules?.filter(
+        ({ status }) => status === "scheduled" || status === "due_waiting" || status === "missed",
+      )
+    : undefined;
+  const composerCommands = inAsideScope
+    ? []
+    : scheduleAvailable
+      ? [
+          ...commands.filter((command) => command.name !== SCHEDULE_COMMAND.name),
+          { ...SCHEDULE_COMMAND, description: tr("scheduleLater") },
+        ]
+      : commands;
   const filteredCmds = composerCommands.filter((c) => {
     if (cmdQuery === null) return false;
     if (cmdQuery === "") return true;
@@ -206,11 +357,12 @@ export const ChatComposer = memo(function ChatComposer({
   };
 
   const applyMention = useCallback(
-    (agentName: string) => {
+    (candidate: MentionCandidate) => {
+      const token = candidate.insertText ?? candidate.name;
       const val = textareaRef.current?.value ?? "";
       const atIdx = val.lastIndexOf("@");
       if (atIdx !== -1) {
-        replaceComposerText(val.slice(0, atIdx) + `@${agentName} `);
+        replaceComposerText(val.slice(0, atIdx) + `@${token} `);
       }
       setMentionQuery(null);
       textareaRef.current?.focus();
@@ -223,13 +375,24 @@ export const ChatComposer = memo(function ChatComposer({
     e.target.value = "";
   };
 
-  const canSend = hasInput || pendingImages.length > 0;
+  const hasDraftPicks =
+    !isDraftAside || (asideScope?.kind === "draft" && asideScope.picks.length > 0);
+  const canSend = (hasInput || (!inAsideScope && pendingImages.length > 0)) && hasDraftPicks;
   const showPrimary = !targetBusy || canSend || sending || uploading;
   const primaryLabel = uploading ? tr("uploading") : targetBusy ? tr("queue") : tr("send");
 
   const handleKeyDown = (e: KeyboardEvent) => {
     if (isImeKeyEvent(e, composingRef.current, compositionEndTsRef.current)) return;
-    if (chooseSuggestion(e, filteredCmds, cmdIdx, setCmdIdx, applyCommand, () => setCmdQuery(null)))
+    if (
+      chooseSuggestion(
+        e,
+        filteredCmds,
+        cmdIdx,
+        setCmdIdx,
+        (cmd) => applyCommand(cmd.name),
+        () => setCmdQuery(null),
+      )
+    )
       return;
     if (
       chooseSuggestion(e, mentionAgents, mentionIdx, setMentionIdx, applyMention, () =>
@@ -237,6 +400,15 @@ export const ChatComposer = memo(function ChatComposer({
       )
     )
       return;
+    if (e.key === "Escape" && inAsideScope) {
+      e.preventDefault();
+      if (asideScope?.pickerOpen) {
+        draftStore.setAsidePickerOpen(false);
+      } else {
+        handleExitAsideScope();
+      }
+      return;
+    }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       sendFromComposer();
@@ -252,15 +424,18 @@ export const ChatComposer = memo(function ChatComposer({
 
     const before = val.slice(0, el.selectionStart);
 
-    const atMatch = before.match(/@(\w*)$/);
+    const atMatch = before.match(/(?:^|\s)@([^\s]*)$/);
     if (atMatch) {
+      if (inAsideScope && asideScope?.pickerOpen) {
+        draftStore.setAsidePickerOpen(false);
+      }
       setMentionQuery(atMatch[1]);
       setMentionIdx(0);
     } else {
       setMentionQuery(null);
     }
 
-    const cmdMatch = val.match(/^\/([\w-]*)$/);
+    const cmdMatch = !inAsideScope ? val.match(/^\/([\w-]*)$/) : null;
     if (cmdMatch) {
       setCmdQuery(cmdMatch[1]);
       setCmdIdx(0);
@@ -268,6 +443,9 @@ export const ChatComposer = memo(function ChatComposer({
       setCmdQuery(null);
     }
   };
+
+  const isBundledQuote = !inAsideScope && !!quotedMsg?.sources?.length;
+  const isFusedDock = inAsideScope || isBundledQuote;
 
   return (
     <div className="input-area">
@@ -285,8 +463,13 @@ export const ChatComposer = memo(function ChatComposer({
         )}
       </div>
       {quotedMsg &&
+        !inAsideScope &&
+        !isBundledQuote &&
         (() => {
-          const canJump = (quotedMsg.wsId ?? workspace.id) === workspace.id;
+          const canJump =
+            (quotedMsg.wsId ?? workspace.id) === workspace.id ||
+            Boolean(quotedMsg.asideId && quotedMsg.anchorMessageId);
+          const jumpTargetId = quotedMsg.anchorMessageId ?? quotedMsg.id;
           const QuotePreview = canJump ? "button" : "div";
           const author =
             quoteAgent?.name ?? (quotedMsg.from ? originLabel(quotedMsg.from) : tr("userFallback"));
@@ -301,7 +484,7 @@ export const ChatComposer = memo(function ChatComposer({
                   title: tr("jumpQuoted"),
                   ...telemetryTarget("chat.quote_jump"),
                   "aria-label": tr("jumpQuotedFrom", { author, preview }),
-                  onClick: () => onJumpToMessage(quotedMsg.id),
+                  onClick: () => onJumpToMessage(jumpTargetId),
                 })}
               >
                 <span className="quote-bar-agent">
@@ -346,25 +529,48 @@ export const ChatComposer = memo(function ChatComposer({
           ))}
         </div>
       )}
+      {inAsideScope && asideScope && asideScope.pickerOpen && !asideFrozen && (
+        <AsideModelList
+          scope={asideScope}
+          parentWorkspace={workspace}
+          activeAside={isLiveAside ? resolvedAside : undefined}
+          onToggleDraftPick={draftStore.toggleDraftPick}
+          onUpdateDraftPick={draftStore.updateDraftPick}
+          onClose={(reason) => {
+            draftStore.setAsidePickerOpen(false);
+            if (reason === "escape") textareaRef.current?.focus();
+          }}
+        />
+      )}
       {mentionQuery !== null && mentionAgents.length > 0 && (
         <div className="mention-popup" role="listbox" aria-label="Mention agent">
           {mentionAgents.map((a, i) => (
             <div
-              key={a.id}
+              key={a.key}
               role="option"
               aria-selected={i === mentionIdx}
               className={`mention-item ${i === mentionIdx ? "active" : ""}`}
               onMouseDown={(e) => e.preventDefault()}
-              onClick={() => applyMention(a.name)}
+              onClick={() => applyMention(a)}
             >
-              <AgentAvatar agent={a} size={20} />
+              {a.avatar ? (
+                <Avatar avatar={a.avatar} color={a.color} name={a.name} size={20} />
+              ) : (
+                <span className="aside-model-empty-circle" aria-hidden="true" />
+              )}
               <span className="clip mention-name">{a.name}</span>
-              <span className="clip mention-model">{shortModel(a.model)}</span>
+              <span className="clip mention-model">
+                {a.model
+                  ? shortModel(a.model) === a.name
+                    ? a.model
+                    : shortModel(a.model)
+                  : "Invite"}
+              </span>
             </div>
           ))}
         </div>
       )}
-      {pendingImages.length > 0 && (
+      {!inAsideScope && pendingImages.length > 0 && (
         <div className="image-preview-strip">
           {pendingImages.map((img, i) => (
             <div key={i} className="image-preview-item">
@@ -383,7 +589,7 @@ export const ChatComposer = memo(function ChatComposer({
         </div>
       )}
       <ExtensionUi
-        workspace={workspace}
+        workspace={stopTargetWs}
         ui={extensionUi}
         placement="aboveEditor"
         dismiss={client.dismissNotice}
@@ -409,126 +615,297 @@ export const ChatComposer = memo(function ChatComposer({
           </button>
         </div>
       )}
-      <div className="input-row">
-        <input
-          ref={fileInputRef}
-          type="file"
-          accept="image/*"
-          multiple
-          hidden
-          onChange={handleFileSelect}
-        />
-        <button
-          className="btn-attach"
-          onClick={() => fileInputRef.current?.click()}
-          disabled={!hasAgents || projectSealed}
-          title={tr("attachImage")}
-          aria-label={tr("attachImage")}
-        >
-          <Icon name="attach" />
-        </button>
-        {scheduleAvailable && (
-          <button
-            type="button"
-            className="btn-schedule"
-            onClick={() => openSchedule("button")}
-            title={tr("scheduleTooltip")}
-            aria-label={tr("scheduleTitle")}
-          >
-            <Icon name="clock" />
-          </button>
-        )}
-        <TargetAgentSelect
-          key={`target-${workspace.id}`}
-          agents={workspace.agents}
-          effectiveAgent={targetState.effectiveAgent}
-          lockedAgent={targetState.lockedAgent}
-          isMentionOverride={targetState.isMentionOverride}
-          disabled={!hasAgents || projectSealed}
-          onSelectTarget={handleSelectTarget}
-        />
-        <textarea
-          ref={textareaRef}
-          className="chat-input"
-          name="chat-message"
-          autoComplete="off"
-          autoCorrect="off"
-          autoCapitalize="off"
-          spellCheck={false}
-          onChange={handleTextareaChange}
-          onKeyDown={handleKeyDown}
-          onCompositionStart={() => {
-            composingRef.current = true;
-          }}
-          onCompositionEnd={(e) => {
-            composingRef.current = false;
-            compositionEndTsRef.current = e.timeStamp;
-          }}
-          onPaste={(e) => {
-            const imgs = extractImageFiles(e.clipboardData);
-            if (imgs.length === 0) return;
+      <div
+        className={`composer-dock${isFusedDock ? " fused" : ""}`}
+        onKeyDown={(e) => {
+          if (
+            e.key === "Escape" &&
+            inAsideScope &&
+            !asideScope?.pickerOpen &&
+            mentionQuery === null &&
+            cmdQuery === null
+          ) {
             e.preventDefault();
-            appendImages(imgs);
-          }}
-          disabled={!hasAgents || projectSealed}
-          placeholder={
-            projectSealed
-              ? tr("projectSealed")
-              : window.matchMedia?.(PHONE).matches
-                ? agents.length > 1
-                  ? tr("messageOrMention")
-                  : tr("messageOrCommands")
-                : agents.length > 1
-                  ? tr("typeCommandsMention")
-                  : tr("typeCommandsSend")
+            handleExitAsideScope();
           }
-          rows={1}
-        />
-        {!!visibleSchedules?.length && (
-          <SchedulePopover
-            key={`schedules:${workspace.id}`}
-            schedules={visibleSchedules}
-            agents={agents}
-            disabled={!connected || projectSealed}
-            onAction={(type, id) => {
-              if (!client.actOnSchedule(type, workspace.id, id)) {
-                client.showError(tr("reconnectRetry"));
-              }
+        }}
+      >
+        {inAsideScope && asideScope && (
+          <div className="aside-scope-strip" role="region" aria-label="Aside composer scope">
+            <button
+              type="button"
+              className="aside-scope-jump"
+              aria-label="Jump to anchored message"
+              title="Jump to anchored message"
+              disabled={!anchorMessageId}
+              onClick={() => anchorMessageId && onJumpToMessage(anchorMessageId)}
+            >
+              ↳
+            </button>
+            <div className="aside-scope-chips">
+              {isDraftAside
+                ? asideScope.picks.map((pick) => (
+                    <button
+                      key={pick.model}
+                      type="button"
+                      className="aside-scope-chip"
+                      title={`${pick.name} (${shortModel(pick.model)})`}
+                      onClick={() => draftStore.setAsidePickerOpen(!asideScope.pickerOpen)}
+                    >
+                      <Avatar
+                        avatar={pick.avatar}
+                        color={pick.color}
+                        name={pick.name}
+                        size={18}
+                        inline
+                      />
+                      <span className="aside-scope-chip-name">{shortModel(pick.model)}</span>
+                    </button>
+                  ))
+                : resolvedAside!.agents.map((a) => {
+                    const isSelected =
+                      asideScope.kind === "live" && asideScope.targetAgentId === a.id;
+                    const isStreaming = agentQueues(a) || (!!a.busy && a.lastStreamAt != null);
+                    return (
+                      <button
+                        key={a.id}
+                        type="button"
+                        className={`aside-scope-chip${isSelected ? " active" : ""}`}
+                        aria-pressed={isSelected}
+                        title={isSelected ? `Clear reply target ${a.name}` : `Reply to ${a.name}`}
+                        onClick={() => selectAsideAgent(isSelected ? null : a.id)}
+                      >
+                        <AgentAvatar agent={a} size={18} inline />
+                        <span className="aside-scope-chip-name">{shortModel(a.model)}</span>
+                        {isStreaming && <span className="aside-scope-dot" aria-hidden="true" />}
+                      </button>
+                    );
+                  })}
+              {!asideFrozen && (
+                <button
+                  type="button"
+                  className={`aside-scope-add${asideScope.pickerOpen ? " active" : ""}`}
+                  aria-label="Add or remove models"
+                  aria-expanded={asideScope.pickerOpen}
+                  title="Add or remove models"
+                  onClick={() => {
+                    if (!asideScope.pickerOpen) dismissSuggestions();
+                    draftStore.setAsidePickerOpen(!asideScope.pickerOpen);
+                  }}
+                >
+                  <Icon name="plus" />
+                </button>
+              )}
+            </div>
+            <div className="aside-scope-actions">
+              <kbd className="aside-scope-esc" aria-hidden="true">
+                Esc
+              </kbd>
+              <button
+                type="button"
+                className="aside-scope-close"
+                aria-label="Exit aside"
+                title="Exit aside (Esc)"
+                onClick={handleExitAsideScope}
+              >
+                ✕
+              </button>
+            </div>
+          </div>
+        )}
+        {isBundledQuote && quotedMsg?.sources && (
+          <div className="quote-bar-bundle" role="region" aria-label="Quoted aside conclusions">
+            <div className="quote-bundle-head">
+              <span className="quote-bundle-label">↩ Quoted from aside</span>
+              <div className="quote-bundle-chips">
+                {quotedMsg.sources.map((source) => (
+                  <span key={source.messageId} className="quote-bundle-chip">
+                    <Avatar
+                      avatar={source.agentAvatar ?? source.agentName.slice(0, 1)}
+                      color={source.agentColor ?? "var(--accent)"}
+                      name={source.agentName}
+                      size={16}
+                      inline
+                    />
+                    <span className="quote-bundle-chip-name">{source.agentName}</span>
+                    <button
+                      type="button"
+                      className="quote-bundle-chip-remove"
+                      aria-label={`Remove ${source.agentName} from quote`}
+                      title={`Remove ${source.agentName}`}
+                      onClick={() => removeQuoteSource(source.messageId)}
+                    >
+                      ×
+                    </button>
+                  </span>
+                ))}
+              </div>
+              <button
+                type="button"
+                className="quote-bar-close"
+                title={tr("removeQuote")}
+                aria-label={tr("removeQuote")}
+                onClick={removeQuote}
+              >
+                ✕
+              </button>
+            </div>
+            <div className="quote-bundle-previews">
+              {quotedMsg.sources.map((source) => (
+                <div key={source.messageId} className="quote-bundle-preview">
+                  <span className="quote-bundle-preview-author">{source.agentName}:</span>{" "}
+                  <span className="quote-bundle-preview-text">
+                    {clipAsidePreview(source.content, 120)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+        <div className="input-row">
+          {!inAsideScope && (
+            <>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/*"
+                multiple
+                hidden
+                onChange={handleFileSelect}
+              />
+              <button
+                className="btn-attach"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={!hasAgents || projectSealed}
+                title={tr("attachImage")}
+                aria-label={tr("attachImage")}
+              >
+                <Icon name="attach" />
+              </button>
+            </>
+          )}
+          {scheduleAvailable && (
+            <button
+              type="button"
+              className="btn-schedule"
+              onClick={() => openSchedule("button")}
+              title={tr("scheduleTooltip")}
+              aria-label={tr("scheduleTitle")}
+            >
+              <Icon name="clock" />
+            </button>
+          )}
+          {!inAsideScope && (
+            <TargetAgentSelect
+              key={`target-${workspace.id}`}
+              agents={workspace.agents}
+              effectiveAgent={targetState.effectiveAgent}
+              lockedAgent={targetState.lockedAgent}
+              isMentionOverride={targetState.isMentionOverride}
+              disabled={!hasAgents || projectSealed}
+              onSelectTarget={handleSelectTarget}
+            />
+          )}
+          <textarea
+            ref={textareaRef}
+            className="chat-input"
+            name="chat-message"
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
+            onChange={handleTextareaChange}
+            onKeyDown={handleKeyDown}
+            onCompositionStart={() => {
+              composingRef.current = true;
             }}
-          />
-        )}
-        {!projectSealed && (
-          <StopControl
-            key={workspace.id}
-            busyAgents={stoppableAgents}
-            onStop={(agentIds) => client.interrupt(workspace.id, agentIds)}
-          />
-        )}
-        {showPrimary && (
-          <button
-            className="btn-primary-slot"
-            onClick={sendFromComposer}
-            disabled={!canSend || !hasAgents || sending || uploading || projectSealed}
-            aria-busy={sending || uploading || undefined}
-            aria-label={primaryLabel}
-            title={
-              roomSendLabel ??
-              (targetBusy && targetAgent
-                ? tr("busyNext", { name: targetAgent.name })
-                : targetAgent && agents.length > 1
-                  ? tr("sendTo", { name: targetAgent.name })
-                  : tr("send"))
+            onCompositionEnd={(e) => {
+              composingRef.current = false;
+              compositionEndTsRef.current = e.timeStamp;
+            }}
+            onPaste={(e) => {
+              if (inAsideScope) return;
+              const imgs = extractImageFiles(e.clipboardData);
+              if (imgs.length === 0) return;
+              e.preventDefault();
+              appendImages(imgs);
+            }}
+            disabled={!hasAgents || projectSealed || asideFrozen}
+            placeholder={
+              projectSealed
+                ? tr("projectSealed")
+                : asideFrozen
+                  ? "Aside is handed off (read-only)"
+                  : isDraftAside
+                    ? asideScope.picks.length === 0
+                      ? "Pick a model above, then ask..."
+                      : "Ask aside about this message..."
+                    : isLiveAside
+                      ? selectedAsideAgent
+                        ? `Reply to ${selectedAsideAgent.name}...`
+                        : "Ask aside, or @mention an advisor..."
+                      : window.matchMedia?.(PHONE).matches
+                        ? agents.length > 1
+                          ? tr("messageOrMention")
+                          : tr("messageOrCommands")
+                        : agents.length > 1
+                          ? tr("typeCommandsMention")
+                          : tr("typeCommandsSend")
             }
-          >
-            <span className="btn-text">{primaryLabel}</span>
-            <span className="btn-icon" aria-hidden="true">
-              <Icon name={uploading ? "pending" : targetBusy ? "queue" : "up"} />
-            </span>
-          </button>
-        )}
+            rows={1}
+          />
+          {!!visibleSchedules?.length && (
+            <SchedulePopover
+              key={`schedules:${workspace.id}`}
+              schedules={visibleSchedules}
+              agents={agents}
+              disabled={!connected || projectSealed}
+              onAction={(type, id) => {
+                if (!client.actOnSchedule(type, workspace.id, id)) {
+                  client.showError(tr("reconnectRetry"));
+                }
+              }}
+            />
+          )}
+          {!projectSealed && (
+            <StopControl
+              key={stopTargetWs.id}
+              busyAgents={stoppableAgents}
+              onStop={(agentIds) => client.interrupt(stopTargetWs.id, agentIds)}
+            />
+          )}
+          {showPrimary && (
+            <button
+              className="btn-primary-slot"
+              onClick={sendFromComposer}
+              disabled={
+                !canSend || !hasAgents || sending || uploading || projectSealed || asideFrozen
+              }
+              aria-busy={sending || uploading || undefined}
+              aria-label={primaryLabel}
+              title={
+                isDraftAside
+                  ? hasDraftPicks
+                    ? tr("send")
+                    : "Pick a model first"
+                  : (roomSendLabel ??
+                    (targetBusy && targetAgent
+                      ? tr("busyNext", { name: targetAgent.name })
+                      : targetAgent && agents.length > 1
+                        ? tr("sendTo", { name: targetAgent.name })
+                        : tr("send")))
+              }
+            >
+              <span className="btn-text">{primaryLabel}</span>
+              <span className="btn-icon" aria-hidden="true">
+                <Icon name={uploading ? "pending" : targetBusy ? "queue" : "up"} />
+              </span>
+            </button>
+          )}
+        </div>
       </div>
       <ExtensionUi
-        workspace={workspace}
+        workspace={stopTargetWs}
         ui={extensionUi}
         placement="belowEditor"
         dismiss={client.dismissNotice}

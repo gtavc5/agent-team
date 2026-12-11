@@ -5,6 +5,7 @@ import {
   type TracePage,
 } from "../../../shared/subagent-trace";
 import type {
+  AsideResult,
   CancelQueuedOutcome,
   Message,
   ScheduleCreateResult,
@@ -254,6 +255,33 @@ export class ScheduleCreateTracker {
 
   failAll(): void {
     for (const finish of this.pending.drain()) finish({ kind: "unknown" });
+  }
+}
+
+export class AsideResultTracker {
+  private next = 0;
+  private readonly pending = new PendingRegistry<(result: AsideResult) => void>();
+
+  nextId(): string {
+    return `aside:${++this.next}`;
+  }
+
+  track(requestId: string, onDone: (result: AsideResult) => void, timeoutMs = 30_000): void {
+    this.pending.register(requestId, onDone, timeoutMs, (finish) =>
+      finish({ ok: false, error: "Aside request timed out." }),
+    );
+  }
+
+  resolve(requestId: string, result: AsideResult): void {
+    this.pending.take(requestId)?.(result);
+  }
+
+  reject(requestId: string, error: string): void {
+    this.pending.take(requestId)?.({ ok: false, error });
+  }
+
+  failAll(error = "Connection lost before aside confirmation."): void {
+    for (const finish of this.pending.drain()) finish({ ok: false, error });
   }
 }
 

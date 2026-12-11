@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { PendingQuotaReads, type QuotaProviderAdapter } from "./registry";
-import { QUOTA_AUTO_REFRESH_INTERVAL as TTL, snapshotSchema } from "./schema";
+import { QUOTA_AUTO_REFRESH_INTERVAL as TTL, roundedUsedPct, snapshotSchema } from "./schema";
 import type { QuotaSnapshot, QuotaWindow } from "./schema";
 
 export interface OAuthQuotaContext {
@@ -106,7 +106,7 @@ function kimiWindows(raw: unknown): QuotaWindow[] {
       if (!b) continue;
       out.push({
         label,
-        usedPct: Math.round(b.used_ratio * 100),
+        usedPct: roundedUsedPct(b.used_ratio, b.used_ratio >= 1),
         ...(b.reset_time && { resetsAt: Date.parse(b.reset_time) }),
       });
     }
@@ -119,7 +119,7 @@ function kimiWindows(raw: unknown): QuotaWindow[] {
     const reset = d.resetTime ?? d.resetAt;
     windows.set(label, {
       label,
-      usedPct: Math.round((100 * used) / d.limit),
+      usedPct: roundedUsedPct(used / d.limit, used >= d.limit),
       ...(reset && { resetsAt: Date.parse(reset) }),
     });
   };

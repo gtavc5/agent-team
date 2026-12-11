@@ -7,6 +7,7 @@ import piBashTimeout from "./pi-bash-timeout";
 import { PanelSocket, type ToPi } from "./panel-socket";
 import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
+import { READ_ONLY_PI_TOOLS } from "../../../shared/aside";
 import { oauthAdapters, type OAuthQuotaContext } from "../quota/oauth";
 import { QuotaAdapterRegistry } from "../quota/registry";
 import type { QuotaWindow } from "../quota/schema";
@@ -96,6 +97,18 @@ export default function piExtension(pi: ExtensionAPI) {
   });
 
   const env = process.env;
+  const readOnly = env.YAAT_READ_ONLY === "1";
+  const readOnlyTools = new Set<string>(READ_ONLY_PI_TOOLS);
+  if (readOnly) {
+    pi.on("tool_call", (event) => {
+      if (!readOnlyTools.has(event.toolName)) {
+        return {
+          block: true,
+          reason: "Read-only aside session: only read, grep, find, ls tools are allowed.",
+        };
+      }
+    });
+  }
   const token = env.YAAT_PANEL_TOKEN;
   const port = Number(env.YAAT_PANEL_PORT),
     key = env.YAAT_PANEL_KEY;
@@ -136,10 +149,12 @@ export default function piExtension(pi: ExtensionAPI) {
   // A role or model can select a tool eagerly. Only search activations survive a demotion.
   const eagerOnly = new Set<string>();
   const canSearch = (model: ExtensionContext["model"]) =>
+    !readOnly &&
     supportsToolActivation(model) &&
     pi.getAllTools().some((t) => t.name === "tool_search" && t.reachesTools);
   let searchEnabled = false;
   function select(active: string[], search: boolean) {
+    if (readOnly) return [...new Set(active.filter((name) => readOnlyTools.has(name)))];
     const selected = new Set(active.filter((name) => !owned.has(name)));
     if (!connected) return [...selected];
     for (const tool of toolset?.tools ?? []) {
@@ -176,6 +191,10 @@ export default function piExtension(pi: ExtensionAPI) {
   }
 
   function apply(next: Wire.PanelToolsetFrame, restore: string[]) {
+    if (readOnly) {
+      toolset = { ...next, tools: [] };
+      return;
+    }
     if (signal.aborted || (toolset && next.version <= toolset.version && connected)) return;
     if (toolset && next.version <= toolset.version) next = toolset;
     const previousActive = new Set([...pi.getActiveTools(), ...restore]);

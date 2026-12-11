@@ -15,8 +15,15 @@ import type { HostRegistry } from "../session/host";
 import type { CommandInfo } from "../session/types";
 import type { HistoryResidency } from "../workspace/history-residency";
 import type { ScheduleStore } from "../workspace/schedule-store";
-import type { MessageQuote, ProjectLink, QuoteSource, WorkspaceInfo } from "../workspace/types";
+import type {
+  WorkspaceInfo,
+  MessageQuote,
+  ProjectLink,
+  QuoteSource,
+  AgentInfo,
+} from "../workspace/types";
 import { Workspace, type WorkspaceCallbacks } from "../workspace/workspace";
+import type { AsideHub } from "./aside-hub";
 import { mergeLocalCommands } from "./commands";
 import { DEPLOY_RETRY } from "./deploy-control";
 import { piSessionConfig, type ModelCatalog, type ModelDiscoverySnapshot } from "./model-discovery";
@@ -30,6 +37,8 @@ export interface WorkspaceHubDeps {
   baseDir: string;
   uploadsDir: string;
   workspaces: Map<string, Workspace>;
+  asides?: Map<string, Workspace>;
+  asideHub?: () => AsideHub;
   config: () => AppConfig;
   startupPiAcp: NonNullable<AppConfig["pi"]>["acp"];
   hostRegistry: HostRegistry;
@@ -62,9 +71,14 @@ export class WorkspaceHub {
     );
   }
 
+  private findAny(id: string): Workspace | undefined {
+    return this.deps.workspaces.get(id) ?? this.deps.asides?.get(id);
+  }
+
   // A workspace as the list shows it: no history.
   listInfo(w: Workspace): WorkspaceInfo {
     const info = w.getInfo(false);
+    if (w.aside) return info;
     info.schedules = this.deps.schedules.list(w.id);
     const projects = this.deps.projects();
     if (projects.awaitsUser(w)) {
@@ -109,6 +123,7 @@ export class WorkspaceHub {
       ]),
     );
     const commands = mergeLocalCommands([], config.user.language);
+    const allWorkspaces = [...this.deps.workspaces.values(), ...(this.deps.asides?.values() ?? [])];
     return {
       type: "init",
       sendReceipt: true,
@@ -117,12 +132,13 @@ export class WorkspaceHub {
       // different id reloads itself (home-screen apps never reload on their own).
       buildId,
       workspaces: [...this.deps.workspaces.values()].map((w) => this.listInfo(w)),
+      asides: [...(this.deps.asides?.values() ?? [])].map((w) => this.listInfo(w)),
       models: this.deps.catalog.models,
       codexAuth: this.deps.catalog.auth,
       commands,
       commandsByAgent,
-      extensionUi: [...this.deps.workspaces.values()].flatMap((w) => w.getExtensionUi()),
-      pendingDialogs: [...this.deps.workspaces.values()].flatMap((w) => w.getPendingDialogs()),
+      extensionUi: allWorkspaces.flatMap((w) => w.getExtensionUi()),
+      pendingDialogs: allWorkspaces.flatMap((w) => w.getPendingDialogs()),
       config: {
         presets: config.presets,
         user: config.user,
@@ -220,6 +236,7 @@ export class WorkspaceHub {
   removeWorkspace(workspaceId: string): void {
     const ws = this.deps.workspaces.get(workspaceId);
     if (!ws) return;
+    this.deps.asideHub?.().deleteChildrenOf(workspaceId);
     this.deps.schedules.invalidate(workspaceId);
     this.deps.projects().recovery.cancel(ws);
     this.deps.retries.cancelWorkspace(ws);
@@ -231,6 +248,20 @@ export class WorkspaceHub {
     this.deps.catalog.refresh();
     this.deps.residency.remove(workspaceId);
     this.deps.wsHub.broadcastUI({ type: "workspace_deleted", workspaceId });
+  }
+
+  finishAgentAdded(workspace: Workspace, agent: AgentInfo): void {
+    const entry = workspace.agents.get(agent.id);
+    entry?.session.setPanelTools?.(this.deps.projects().toolsFor(workspace));
+    this.deps.residency.flush(workspace.id);
+    // With its runtime state (effort, the levels it takes), as agent_updated sends it.
+    this.agentCommands(workspace.id, agent.id, []);
+    this.deps.wsHub.broadcastUI({
+      type: "agent_added",
+      workspaceId: workspace.id,
+      agent: entry ? workspace.agentInfo(entry) : agent,
+    });
+    this.deps.projects().leadAgentsChanged(workspace);
   }
 
   addAgentTo(
@@ -250,17 +281,7 @@ export class WorkspaceHub {
       permissionMode,
       ...(backend === "pi" && this.piConfig()),
     });
-    const entry = workspace.agents.get(agent.id);
-    entry?.session.setPanelTools?.(this.deps.projects().toolsFor(workspace));
-    this.deps.residency.flush(workspace.id);
-    // With its runtime state (effort, the levels it takes), as agent_updated sends it.
-    this.agentCommands(workspace.id, agent.id, []);
-    this.deps.wsHub.broadcastUI({
-      type: "agent_added",
-      workspaceId: workspace.id,
-      agent: entry ? workspace.agentInfo(entry) : agent,
-    });
-    this.deps.projects().leadAgentsChanged(workspace);
+    this.finishAgentAdded(workspace, agent);
   }
 
   async sendMessage(
@@ -275,14 +296,47 @@ export class WorkspaceHub {
     const workspace = this.deps.workspaces.get(workspaceId);
     if (!workspace) throw new Error("Workspace not found");
     if (!this.unarchiveWorkspace(workspace)) throw new Error("Workspace could not be loaded");
+    const resolvedQuote = quote ? this.hydrateAsideQuote(quote) : undefined;
     const quoteSource =
-      quote?.workspaceId && quote.workspaceId !== workspaceId ? this.quoteSource(quote) : undefined;
-    await workspace.sendMessage(content, target, images, quote, onAccepted, quoteSource, rounds);
+      resolvedQuote?.workspaceId && resolvedQuote.workspaceId !== workspaceId
+        ? this.quoteSource(resolvedQuote)
+        : undefined;
+    await workspace.sendMessage(
+      content,
+      target,
+      images,
+      resolvedQuote,
+      onAccepted,
+      quoteSource,
+      rounds,
+    );
     this.deps.residency.schedule(workspaceId);
   }
 
+  private hydrateAsideQuote(quote: MessageQuote): MessageQuote {
+    if (!quote.sources?.length) return quote;
+    let changed = false;
+    const sources = quote.sources.map((source) => {
+      const asideId = source.workspaceId || quote.asideId;
+      const aside = asideId ? this.deps.asides?.get(asideId) : undefined;
+      if (!aside || !this.deps.residency.load(aside)) return source;
+      const fullContent = aside.findMessage(source.messageId)?.content;
+      if (fullContent && fullContent !== source.content) {
+        changed = true;
+        return { ...source, content: fullContent };
+      }
+      return source;
+    });
+    if (!changed) return quote;
+    return {
+      ...quote,
+      sources,
+      content: sources[0]?.content ?? quote.content,
+    };
+  }
+
   private quoteSource(quote: MessageQuote): QuoteSource | undefined {
-    const source = quote.workspaceId && this.deps.workspaces.get(quote.workspaceId);
+    const source = quote.workspaceId && this.findAny(quote.workspaceId);
     if (!source) return;
     return {
       sessionName: source.name,
@@ -293,27 +347,13 @@ export class WorkspaceHub {
     };
   }
 
-  async forwardMessage(
-    workspaceId: string,
-    messageId: string,
-    targetAgentId: string,
-  ): Promise<void> {
-    const workspace = this.deps.workspaces.get(workspaceId);
-    if (!workspace || !this.unarchiveWorkspace(workspace)) return;
-    try {
-      await workspace.forwardMessage(messageId, targetAgentId);
-    } catch (e) {
-      this.deps.wsHub.broadcastError(e instanceof Error ? e.message : String(e));
-    }
-    this.deps.residency.schedule(workspaceId);
-  }
-
   // ---- Archiving -------------------------------------------------------
   // An archived workspace stays in the list but costs nothing: its history
   // is on disk only, its idle CLI child processes are gone, and the branch
   // scanner skips it. Any interaction that needs the history restores it.
 
   archive(ws: Workspace): void {
+    this.deps.asideHub?.().archiveChildrenOf(ws.id);
     this.deps.schedules.invalidate(ws.id);
     const archivedAt = this.deps.residency.archive(ws);
     this.deps.wsHub.broadcastUI({ type: "workspace_archived", workspaceId: ws.id, archivedAt });
@@ -378,6 +418,7 @@ export class WorkspaceHub {
   }
 
   applyPanelTools(workspace: Workspace): void {
+    if (workspace.aside) return;
     const tools = this.deps.projects().toolsFor(workspace);
     for (const agent of workspace.agents.values()) agent.session.setPanelTools?.(tools);
   }
@@ -420,7 +461,7 @@ export class WorkspaceHub {
 
   private agentCommands(wsId: string, agentId: string, list: CommandInfo[]): void {
     let workspace = this.commandsByAgent.get(wsId);
-    const current = this.deps.workspaces.get(wsId);
+    const current = this.findAny(wsId);
     if (!current?.agents.has(agentId)) {
       workspace?.delete(agentId);
       if (workspace?.size === 0) this.commandsByAgent.delete(wsId);
@@ -518,15 +559,25 @@ export class WorkspaceHub {
         if (ws && state === "idle") this.workspaceTurnIdle(ws);
       },
       onLeadTerminal: (w, agentId, reply, interrupted, liveTurn) => {
+        if (w.aside) return;
         this.deps.projects().recovery.terminal(w, agentId, reply, interrupted);
         if (liveTurn) this.deps.cues.terminal(w, agentId, reply, interrupted);
       },
-      onLeadStop: (w, agentId) => this.deps.projects().recovery.stop(w, agentId),
+      onLeadStop: (w, agentId) => {
+        if (!w.aside) this.deps.projects().recovery.stop(w, agentId);
+      },
       prepareManualInput: (w, agentId, pair) =>
-        this.deps.projects().recovery.manual(w, agentId, pair),
+        w.aside ? undefined : this.deps.projects().recovery.manual(w, agentId, pair),
       onSaveNow: () => this.deps.residency.flush(id),
       canDequeue: () => this.deps.isRestored(),
-      canDispatch: (w) => this.deps.dispatchAllowed() && !this.isProjectSealed(w),
+      canDispatch: (w) => {
+        if (!this.deps.dispatchAllowed()) return false;
+        if (w.aside) {
+          const parent = this.deps.workspaces.get(w.aside.parentWorkspaceId);
+          return !parent || !this.isProjectSealed(parent);
+        }
+        return !this.isProjectSealed(w);
+      },
       onDeployActivity: () => this.deps.observeDeployActivity(),
       trackCleanup: (work) => this.deps.track(work),
       ensureLoaded: (w) => this.deps.residency.load(w),
@@ -549,7 +600,7 @@ export class WorkspaceHub {
       onCommandsUpdate: (agentId, commands) => this.agentCommands(id, agentId, commands),
       onSessionCapabilities: (wsId, agentId) => {
         this.deps.catalog.refresh();
-        const w = this.deps.workspaces.get(wsId);
+        const w = this.findAny(wsId);
         const agent = w?.agents.get(agentId);
         if (w && agent) this.deps.wsHub.broadcastAgentUpdated(wsId, w.agentInfo(agent));
       },
@@ -558,7 +609,7 @@ export class WorkspaceHub {
         this.deps.wsHub.broadcastMessageRemoved(
           wsId,
           messageId,
-          this.deps.workspaces.get(wsId)?.hasQueuedInput,
+          this.findAny(wsId)?.hasQueuedInput,
         ),
       onAgentUpdated: (wsId, agent, transient) => {
         this.deps.wsHub.broadcastAgentUpdated(wsId, agent);
@@ -576,7 +627,7 @@ export class WorkspaceHub {
       piConfig: () => this.piConfig(),
       userLanguage: () => this.deps.config().user.language,
       onSessionReplaced: (workspace, session) => {
-        session.setPanelTools?.(this.deps.projects().toolsFor(workspace));
+        if (!workspace.aside) session.setPanelTools?.(this.deps.projects().toolsFor(workspace));
       },
     };
   }

@@ -47,9 +47,10 @@ export function checkBundleBudget(bundle: Record<string, BudgetFile>) {
     if ("childNodes" in node) node.childNodes.forEach(visit);
   }
   visit(parse(Buffer.from(html.source).toString()));
-  // 829,234 bytes for the entry and its static imports at main@6e589f3.
-  if (!initialBytes || initialBytes > 900_000)
-    throw new Error(`Initial JavaScript: ${initialBytes} bytes (budget 900000)`);
+  // 829,234 bytes for the entry and its static imports at main@6e589f3;
+  // fork adds shell-i18n bilingual catalog and room discussion controls.
+  if (!initialBytes || initialBytes > 960_000)
+    throw new Error(`Initial JavaScript: ${initialBytes} bytes (budget 960000)`);
 }
 
 export function bundleBudget(): Plugin {

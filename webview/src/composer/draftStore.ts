@@ -4,13 +4,17 @@ import type { AgentInfo } from "../domain/client";
 import { getDefaultAgent, clearConflictingMention, resolveTargetState } from "./targetRouting";
 import type { RefObject } from "react";
 import { canRestoreQueuedDraft } from "../../../shared/queued-draft";
-import type {
-  CancelQueuedOutcome,
-  Message,
-  MessageImage,
-  MessageOrigin,
-  MessageQuote,
-  SendOutcome,
+import {
+  clipAsidePreview,
+  type AsideAdvisorSpec,
+  type AsideQuoteSource,
+  type AsideResult,
+  type CancelQueuedOutcome,
+  type Message,
+  type MessageImage,
+  type MessageOrigin,
+  type MessageQuote,
+  type SendOutcome,
 } from "../domain/client";
 import { fitComposer } from "../viewport/fitComposer";
 import { uploadImage } from "./uploadImage";
@@ -27,7 +31,36 @@ export type QuotedComposerMessage = {
   agentId: string | null;
   content: string;
   from?: MessageOrigin;
+  sources?: AsideQuoteSource[];
+  asideId?: string;
+  anchorMessageId?: string;
+  anchorPreview?: string;
 };
+
+export type DraftAsidePick = {
+  model: string;
+  name: string;
+  avatar: string;
+  color: string;
+  effort?: string;
+  carryForward: boolean;
+};
+
+export type AsideScope =
+  | {
+      kind: "draft";
+      parentWorkspaceId: string;
+      anchorMessageId: string;
+      picks: DraftAsidePick[];
+      pickerOpen: boolean;
+    }
+  | {
+      kind: "live";
+      parentWorkspaceId: string;
+      asideId: string;
+      targetAgentId: string | null;
+      pickerOpen: boolean;
+    };
 
 export type ComposerDraftSnapshot = {
   quotedMsg: QuotedComposerMessage | null;
@@ -38,6 +71,7 @@ export type ComposerDraftSnapshot = {
   hasInput: boolean;
   sending: boolean;
   uploading: boolean;
+  asideScope: AsideScope | null;
 };
 
 export type ComposerDraftContext = {
@@ -55,6 +89,14 @@ export type ComposerDraftContext = {
     source?: "composer",
     discussionRounds?: DiscussionRounds,
   ) => Promise<SendOutcome>;
+  sendAside?: (params: {
+    parentWorkspaceId: string;
+    anchorMessageId: string;
+    content: string;
+    advisors?: AsideAdvisorSpec[];
+    targetAgentIds?: string[];
+  }) => Promise<AsideResult>;
+  getAsideAnchorMessageId?: (asideId: string) => string | undefined;
   cancelQueued: (wsId: string, messageId: string) => Promise<CancelQueuedOutcome>;
   showError: (message: string) => void;
   setNotice: (notice: string) => void;
@@ -81,6 +123,28 @@ function draftRouting(agents: AgentInfo[], lock: string | undefined, draft: Comp
   return { ...resolveTargetState(agents, recovered?.id, ""), sendTarget: draft.target };
 }
 
+function asideDraftKey(asideId: string): string {
+  return `aside:${asideId}`;
+}
+
+function draftAsideKey(parentWorkspaceId: string, anchorMessageId: string): string {
+  return `aside-draft:${parentWorkspaceId}:${anchorMessageId}`;
+}
+
+function scopeDraftKey(scope: AsideScope): string {
+  return scope.kind === "draft"
+    ? draftAsideKey(scope.parentWorkspaceId, scope.anchorMessageId)
+    : asideDraftKey(scope.asideId);
+}
+
+function isCoarseTouch(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(hover: none), (pointer: coarse)").matches
+  );
+}
+
 function sameDraft(a: ComposerDraft, b: ComposerDraft): boolean {
   return (
     a.text === b.text &&
@@ -100,6 +164,7 @@ export class ComposerDraftStore {
   private readonly recoveredDrafts = new Map<string, ComposerDraft>();
   private readonly listeners = new Set<() => void>();
   private activeQuote: QuotedComposerMessage | null = null;
+  private asideScope: AsideScope | null = null;
   private revision = 0;
   private focusOnOpen: string | null = null;
   private visibleDraft = EMPTY_DRAFT;
@@ -120,18 +185,36 @@ export class ComposerDraftStore {
 
   syncContext(ctx: ComposerDraftContext): void {
     this.context = ctx;
+    if (this.asideScope && ctx.workspaceId !== this.asideScope.parentWorkspaceId) {
+      this.asideScope = null;
+      const key = this.activeDraftKey();
+      this.visibleDraft = key ? (this.drafts.get(key) ?? EMPTY_DRAFT) : EMPTY_DRAFT;
+      this.snapshot = this.readSnapshot();
+    }
+  }
+
+  private activeDraftKey(): string | null {
+    const { workspaceId } = this.context;
+    if (!workspaceId) return null;
+    if (this.asideScope && this.asideScope.parentWorkspaceId === workspaceId) {
+      return scopeDraftKey(this.asideScope);
+    }
+    return workspaceId;
   }
 
   private readSnapshot(): ComposerDraftSnapshot {
+    const inAside =
+      !!this.asideScope && this.asideScope.parentWorkspaceId === this.context.workspaceId;
     return {
-      quotedMsg: this.activeQuote ?? this.visibleDraft.quote,
-      pendingImages: this.visibleDraft.images,
+      quotedMsg: inAside ? null : (this.activeQuote ?? this.visibleDraft.quote),
+      pendingImages: inAside ? [] : this.visibleDraft.images,
       targetState: this.routing(this.visibleDraft),
       discussionRounds: this.visibleDraft.rounds ?? 0,
       mentionTarget: this.visibleDraft.text.match(/(?:^|\s)@(\S+)/)?.[1] ?? null,
       hasInput: this.visibleDraft.text.trim().length > 0,
       sending: this.sending,
       uploading: this.uploading,
+      asideScope: inAside ? this.asideScope : null,
     };
   }
 
@@ -159,7 +242,8 @@ export class ComposerDraftStore {
       next.mentionTarget === previous.mentionTarget &&
       next.hasInput === previous.hasInput &&
       next.sending === previous.sending &&
-      next.uploading === previous.uploading
+      next.uploading === previous.uploading &&
+      next.asideScope === previous.asideScope
     )
       return;
     this.snapshot = next;
@@ -184,7 +268,9 @@ export class ComposerDraftStore {
     const stored = { ...draft, revision: ++this.revision };
     this.drafts.set(wsId, stored);
     const { workspaceId, selectedWsId } = this.context;
-    if (workspaceId === wsId && selectedWsId.current === wsId) this.visibleDraft = stored;
+    if (this.activeDraftKey() === wsId && selectedWsId.current === workspaceId) {
+      this.visibleDraft = stored;
+    }
     return stored;
   }
 
@@ -208,31 +294,143 @@ export class ComposerDraftStore {
   private applyDraft(wsId: string, draft: ComposerDraft, focus = false): void {
     const stored = this.storeDraft(wsId, draft);
     const { workspaceId, selectedWsId } = this.context;
-    if (selectedWsId.current !== wsId) return;
-    if (workspaceId === wsId) this.presentDraft(stored, focus);
-    else if (focus) this.focusOnOpen = wsId;
+    if (this.activeDraftKey() === wsId && selectedWsId.current === workspaceId) {
+      this.presentDraft(stored, focus);
+    } else if (focus && selectedWsId.current === wsId && workspaceId !== wsId) {
+      this.focusOnOpen = wsId;
+    }
   }
 
   presentActiveDraft(): void {
-    const { workspaceId, hasComposer } = this.context;
-    if (!workspaceId || !hasComposer) return;
-    const focus = this.focusOnOpen === workspaceId;
+    const { hasComposer } = this.context;
+    const key = this.activeDraftKey();
+    if (!key || !hasComposer) return;
+    const focus = this.focusOnOpen === key;
     this.focusOnOpen = null;
-    this.presentDraft(this.captureDraft(workspaceId), focus);
+    this.presentDraft(this.captureDraft(key), focus);
     this.publishSnapshot();
   }
 
+  private stashCurrentDraft(parentWorkspaceId: string): void {
+    if (this.context.workspaceId === parentWorkspaceId && this.textareaRef.current) {
+      const currentKey = this.activeDraftKey();
+      if (currentKey && !this.drafts.has(currentKey)) {
+        this.storeDraft(currentKey, { ...EMPTY_DRAFT, text: this.textareaRef.current.value });
+      }
+    }
+  }
+
+  enterDraftAsideScope = (parentWorkspaceId: string, anchorMessageId: string): void => {
+    this.stashCurrentDraft(parentWorkspaceId);
+    this.asideScope = {
+      kind: "draft",
+      parentWorkspaceId,
+      anchorMessageId,
+      picks: [],
+      pickerOpen: true,
+    };
+    const key = draftAsideKey(parentWorkspaceId, anchorMessageId);
+    const draft = this.captureDraft(key);
+    if (this.context.workspaceId === parentWorkspaceId && this.context.hasComposer) {
+      const touch = isCoarseTouch();
+      if (
+        touch &&
+        typeof document !== "undefined" &&
+        document.activeElement === this.textareaRef.current
+      ) {
+        this.textareaRef.current?.blur();
+      }
+      this.presentDraft(draft, !touch);
+    }
+    this.publishSnapshot();
+  };
+
+  toggleDraftPick = (pick: DraftAsidePick): void => {
+    if (this.asideScope?.kind !== "draft") return;
+    const exists = this.asideScope.picks.some((p) => p.model === pick.model);
+    const picks = exists
+      ? this.asideScope.picks.filter((p) => p.model !== pick.model)
+      : [...this.asideScope.picks, pick];
+    this.asideScope = { ...this.asideScope, picks };
+    this.publishSnapshot();
+  };
+
+  updateDraftPick = (model: string, patch: Partial<DraftAsidePick>): void => {
+    if (this.asideScope?.kind !== "draft") return;
+    let changed = false;
+    const picks = this.asideScope.picks.map((p) => {
+      if (p.model !== model) return p;
+      changed = true;
+      return { ...p, ...patch };
+    });
+    if (!changed) return;
+    this.asideScope = { ...this.asideScope, picks };
+    this.publishSnapshot();
+  };
+
+  setAsidePickerOpen = (open: boolean): void => {
+    if (!this.asideScope || this.asideScope.pickerOpen === open) return;
+    this.asideScope = { ...this.asideScope, pickerOpen: open };
+    if (
+      open &&
+      isCoarseTouch() &&
+      typeof document !== "undefined" &&
+      document.activeElement === this.textareaRef.current
+    ) {
+      this.textareaRef.current?.blur();
+    }
+    this.publishSnapshot();
+  };
+
+  enterAsideScope = (
+    parentWorkspaceId: string,
+    asideId: string,
+    targetAgentId: string | null = null,
+  ): void => {
+    this.stashCurrentDraft(parentWorkspaceId);
+    this.asideScope = {
+      kind: "live",
+      parentWorkspaceId,
+      asideId,
+      targetAgentId,
+      pickerOpen: false,
+    };
+    const key = asideDraftKey(asideId);
+    const asideDraft = this.captureDraft(key);
+    if (this.context.workspaceId === parentWorkspaceId && this.context.hasComposer) {
+      this.presentDraft(asideDraft, true);
+    }
+    this.publishSnapshot();
+  };
+
+  setAsideTargetAgent = (agentId: string | null): void => {
+    if (this.asideScope?.kind !== "live" || this.asideScope.targetAgentId === agentId) return;
+    this.asideScope = { ...this.asideScope, targetAgentId: agentId };
+    this.publishSnapshot();
+  };
+
+  exitAsideScope = (): void => {
+    if (!this.asideScope) return;
+    const { parentWorkspaceId } = this.asideScope;
+    this.asideScope = null;
+    const mainDraft = this.captureDraft(parentWorkspaceId);
+    if (this.context.workspaceId === parentWorkspaceId && this.context.hasComposer) {
+      this.presentDraft(mainDraft, true);
+    }
+    this.publishSnapshot();
+  };
+
   recordTextEdit = (text: string): void => {
-    const wsId = this.context.workspaceId;
-    if (!wsId) return;
-    this.storeDraft(wsId, { ...this.captureDraft(wsId), text, target: null });
+    const key = this.activeDraftKey();
+    if (!key) return;
+    this.storeDraft(key, { ...this.captureDraft(key), text, target: null });
     this.publishSnapshot();
   };
 
   replaceComposerText = (text: string): void => {
-    const wsId = this.context.workspaceId;
-    if (!wsId) return;
-    this.applyDraft(wsId, { ...this.captureDraft(wsId), text, target: null }, true);
+    const key = this.activeDraftKey();
+    if (!key) return;
+    this.applyDraft(key, { ...this.captureDraft(key), text, target: null }, true);
     this.publishSnapshot();
   };
 
@@ -247,7 +445,7 @@ export class ComposerDraftStore {
   appendTextForWorkspace = (wsId: string, append: (text: string) => string): void => {
     const draft = this.captureDraft(wsId);
     const text = append(draft.text);
-    if (wsId === this.context.workspaceId) this.replaceComposerText(text);
+    if (wsId === this.activeDraftKey()) this.replaceComposerText(text);
     else {
       this.storeDraft(wsId, { ...draft, text });
       this.focusOnOpen = wsId;
@@ -289,6 +487,96 @@ export class ComposerDraftStore {
     if (agents.some((a) => a.id === agent.id))
       this.handleSelectTarget(getDefaultAgent(agents)?.id === agent.id ? null : agent.id);
   };
+
+  handleAsideSingleQuote = (opts: {
+    parentWorkspaceId: string;
+    asideId: string;
+    anchorMessageId: string;
+    msg: Message;
+  }): void => {
+    this.activeQuote = {
+      id: opts.msg.id,
+      wsId: opts.asideId,
+      agentId: opts.msg.agentId,
+      content: opts.msg.content,
+      from: opts.msg.from,
+      asideId: opts.asideId,
+      anchorMessageId: opts.anchorMessageId,
+    };
+    if (this.asideScope) {
+      this.asideScope = null;
+    }
+    const mainDraft = this.captureDraft(opts.parentWorkspaceId);
+    if (this.context.workspaceId === opts.parentWorkspaceId && this.context.hasComposer) {
+      this.presentDraft(mainDraft, true);
+    }
+    this.storeDraft(opts.parentWorkspaceId, mainDraft, true);
+    this.publishSnapshot();
+  };
+
+  handleAsideBundleQuote = (opts: {
+    parentWorkspaceId: string;
+    asideId: string;
+    anchorMessageId: string;
+    anchorPreview: string;
+    sources: AsideQuoteSource[];
+  }): void => {
+    if (!opts.sources.length) return;
+    const first = opts.sources[0];
+    const content = opts.sources
+      .map((s) => `${s.agentName}: ${clipAsidePreview(s.content, 100)}`)
+      .join(" · ");
+    this.activeQuote = {
+      id: first.messageId,
+      wsId: opts.asideId,
+      agentId: first.agentId,
+      content,
+      sources: opts.sources,
+      asideId: opts.asideId,
+      anchorMessageId: opts.anchorMessageId,
+      anchorPreview: opts.anchorPreview,
+    };
+    if (this.asideScope) {
+      this.asideScope = null;
+    }
+    const mainDraft = this.captureDraft(opts.parentWorkspaceId);
+    if (this.context.workspaceId === opts.parentWorkspaceId && this.context.hasComposer) {
+      this.presentDraft(mainDraft, true);
+    }
+    this.storeDraft(opts.parentWorkspaceId, mainDraft, true);
+    this.publishSnapshot();
+  };
+
+  removeQuoteSource = (messageId: string): void => {
+    const wsId = this.context.workspaceId;
+    if (!wsId) return;
+    const draft = this.captureDraft(wsId);
+    const target = this.activeQuote ?? draft.quote;
+    if (!target?.sources?.length) return;
+    const remaining = target.sources.filter((s) => s.messageId !== messageId);
+    if (remaining.length === target.sources.length) return;
+    if (remaining.length === 0) {
+      this.removeQuote();
+      return;
+    }
+    const first = remaining[0];
+    const updated: QuotedComposerMessage = {
+      ...target,
+      id: first.messageId,
+      agentId: first.agentId,
+      sources: remaining,
+      content: remaining
+        .map((s) => `${s.agentName}: ${clipAsidePreview(s.content, 100)}`)
+        .join(" · "),
+    };
+    if (this.activeQuote) {
+      this.activeQuote = updated;
+      this.storeDraft(wsId, draft, true);
+    } else {
+      this.storeDraft(wsId, { ...draft, quote: updated });
+    }
+    this.publishSnapshot();
+  };
   removeQuote = (): void => {
     const wsId = this.context.workspaceId;
     if (!wsId) return;
@@ -326,9 +614,18 @@ export class ComposerDraftStore {
 
   composerHasDraft = (): boolean => {
     const wsId = this.context.workspaceId;
-    const draft = wsId ? this.drafts.get(wsId) : undefined;
-    return (
-      !!wsId && !!(this.activeQuote || draft?.text.trim() || draft?.quote || draft?.images.length)
+    if (!wsId) return false;
+    const draft = this.drafts.get(wsId);
+    const asideDraft =
+      this.asideScope && this.asideScope.parentWorkspaceId === wsId
+        ? this.drafts.get(scopeDraftKey(this.asideScope))
+        : undefined;
+    return !!(
+      this.activeQuote ||
+      draft?.text.trim() ||
+      draft?.quote ||
+      draft?.images.length ||
+      asideDraft?.text.trim()
     );
   };
 
@@ -358,6 +655,14 @@ export class ComposerDraftStore {
               agentId: cancelled.quote.agentId,
               content: cancelled.quote.content,
               from: cancelled.quote.from,
+              ...(cancelled.quote.sources && { sources: cancelled.quote.sources }),
+              ...(cancelled.quote.asideId && { asideId: cancelled.quote.asideId }),
+              ...(cancelled.quote.anchorMessageId && {
+                anchorMessageId: cancelled.quote.anchorMessageId,
+              }),
+              ...(cancelled.quote.anchorPreview && {
+                anchorPreview: cancelled.quote.anchorPreview,
+              }),
             }
           : null,
         images: (cancelled.images ?? []).map((uploaded) => ({
@@ -389,6 +694,108 @@ export class ComposerDraftStore {
   handleSend = async (): Promise<void> => {
     const { workspaceId: wsId, sealed, sendMessage, showError } = this.context;
     if (!wsId || sealed || this.sending) return;
+    if (this.asideScope && this.asideScope.parentWorkspaceId === wsId) {
+      if (this.asideScope.kind === "draft") {
+        const scope = this.asideScope;
+        const key = draftAsideKey(scope.parentWorkspaceId, scope.anchorMessageId);
+        const submitted = this.captureDraft(key);
+        const text = submitted.text.trim();
+        if (!text || scope.picks.length === 0) return;
+        if (!this.context.sendAside) {
+          showError("Aside session unavailable.");
+          return;
+        }
+        this.sending = true;
+        this.publishSnapshot();
+        try {
+          const result = await this.context.sendAside({
+            parentWorkspaceId: scope.parentWorkspaceId,
+            anchorMessageId: scope.anchorMessageId,
+            content: text,
+            advisors: scope.picks.map((p) => ({
+              name: p.name,
+              model: p.model,
+              avatar: p.avatar,
+              color: p.color,
+              ...(p.effort ? { effort: p.effort } : {}),
+              carryForward: p.carryForward,
+            })),
+          });
+          if (!result.ok) {
+            showError(result.error ?? "Failed to send aside message.");
+            return;
+          }
+          const current = this.drafts.get(key);
+          const sameDraftText = current?.revision === submitted.revision;
+          if (sameDraftText) {
+            this.drafts.delete(key);
+          }
+          if (
+            result.asideId &&
+            this.asideScope?.kind === "draft" &&
+            this.asideScope.parentWorkspaceId === scope.parentWorkspaceId &&
+            this.asideScope.anchorMessageId === scope.anchorMessageId
+          ) {
+            this.asideScope = {
+              kind: "live",
+              parentWorkspaceId: scope.parentWorkspaceId,
+              asideId: result.asideId,
+              targetAgentId: null,
+              pickerOpen: false,
+            };
+            const liveDraft = this.captureDraft(asideDraftKey(result.asideId));
+            if (this.context.workspaceId === scope.parentWorkspaceId && this.context.hasComposer) {
+              const keepFocus =
+                typeof document !== "undefined" &&
+                document.activeElement === this.textareaRef.current;
+              this.presentDraft(liveDraft, keepFocus);
+            }
+          } else if (sameDraftText) {
+            this.applyDraft(key, EMPTY_DRAFT);
+          }
+        } finally {
+          this.sending = false;
+          this.publishSnapshot();
+        }
+        return;
+      }
+      const scope = this.asideScope;
+      const key = asideDraftKey(scope.asideId);
+      const submitted = this.captureDraft(key);
+      const text = submitted.text.trim();
+      if (!text) return;
+      const anchorMessageId = this.context.getAsideAnchorMessageId?.(scope.asideId);
+      if (!anchorMessageId || !this.context.sendAside) {
+        showError("Aside session unavailable.");
+        return;
+      }
+      const hasMention = /(?:^|\s)@\S+/.test(text);
+      this.sending = true;
+      this.publishSnapshot();
+      try {
+        const result = await this.context.sendAside({
+          parentWorkspaceId: scope.parentWorkspaceId,
+          anchorMessageId,
+          content: text,
+          ...(hasMention
+            ? {}
+            : scope.targetAgentId
+              ? { targetAgentIds: [scope.targetAgentId] }
+              : {}),
+        });
+        if (!result.ok) {
+          showError(result.error ?? "Failed to send aside message.");
+          return;
+        }
+        const current = this.drafts.get(key);
+        if (current?.revision !== submitted.revision) return;
+        this.applyDraft(key, EMPTY_DRAFT);
+      } finally {
+        this.sending = false;
+        this.publishSnapshot();
+      }
+      return;
+    }
     const submitted = this.captureDraft(wsId);
     const text = submitted.text.trim();
     const routing = this.routing(submitted);
@@ -424,11 +831,15 @@ export class ComposerDraftStore {
         images,
         quote
           ? {
-              messageId: quote.id,
-              agentId: quote.agentId,
+              messageId: quote.sources?.length ? quote.sources[0].messageId : quote.id,
+              agentId: quote.sources?.length ? quote.sources[0].agentId : quote.agentId,
               content: quote.content,
-              workspaceId: quote.wsId,
+              workspaceId: quote.sources?.length ? (quote.asideId ?? quote.wsId) : quote.wsId,
               from: quote.from,
+              ...(quote.asideId && { asideId: quote.asideId }),
+              ...(quote.anchorMessageId && { anchorMessageId: quote.anchorMessageId }),
+              ...(quote.anchorPreview && { anchorPreview: quote.anchorPreview }),
+              ...(quote.sources?.length && { sources: quote.sources }),
             }
           : undefined,
         "composer",

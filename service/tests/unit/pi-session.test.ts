@@ -21,6 +21,13 @@ import { piHarness, privateAcpRoute, type PiHarnessOverrides } from "./helpers/p
 import { writeSession } from "./helpers/pi-wire-harness";
 import { workspaceCallbacks } from "./helpers/workspace-fixture";
 import { setupProjects } from "./projectHarness";
+import {
+  leadToolset,
+  standaloneToolset,
+  workerToolset,
+  type PanelApi,
+} from "../../src/project/tools";
+import type { Project } from "../../src/project/store";
 import { yaatLayout } from "../../src/storage/layout";
 
 import {
@@ -249,6 +256,106 @@ describe("ACP binding idle timeout", { tags: ["fast"] }, () => {
   );
   it.each([0, -1, 86401, 1.5, "600"])("rejects invalid binding_idle_seconds %j", (value) =>
     expect(() => readAcp({ binding_idle_seconds: value })).toThrow("integer from 1 to 86400"),
+  );
+
+  const project = { id: "p", name: "Project", root: "/repo" } as Project;
+  const api = {} as PanelApi;
+  it.each([
+    ["standalone", standaloneToolset(), "mock", undefined, undefined, 300_000],
+    ["lead", leadToolset(api, project, "notes", []), "mock", undefined, undefined, 300_000],
+    [
+      "worker",
+      workerToolset(api, "w", project, "notes"),
+      "antigravity-acp",
+      "http",
+      undefined,
+      60_000,
+    ],
+    [
+      "isolated",
+      workerToolset(api, "w", project, "notes", true),
+      "antigravity-acp",
+      undefined,
+      1800,
+      60_000,
+    ],
+    [
+      "unreported",
+      workerToolset(api, "w", project, "notes", false, true),
+      "antigravity-acp",
+      undefined,
+      1800,
+      300_000,
+    ],
+    [
+      "lead-dynamic-http",
+      leadToolset(api, project, "notes", []),
+      "antigravity-acp",
+      "http",
+      1800,
+      110_000,
+    ],
+    [
+      "lead-short-static",
+      leadToolset(api, project, "notes", []),
+      "antigravity-acp",
+      undefined,
+      120,
+      110_000,
+    ],
+  ] as const)(
+    "clamps %s ask_questions timeout on %s (transport=%s, static=%s) to %dms",
+    async (_case, toolset, provider, transport, staticSeconds, expectedMs) => {
+      const geminiCfg = path.join(files.tempDir(), "config");
+      if (staticSeconds !== undefined) {
+        fs.mkdirSync(geminiCfg, { recursive: true });
+        fs.writeFileSync(
+          path.join(geminiCfg, "mcp_config.json"),
+          JSON.stringify({ mcpServers: { "pi-bridge": { timeoutSeconds: staticSeconds } } }),
+        );
+      }
+      const h = harness({
+        startupModel: { provider, id: "test" },
+        models: [{ provider, id: "test", contextWindow: 100 }],
+        options: {
+          env: {
+            AGY_ACP_BIN: "/opt/bin/yaat-agy-acp",
+            GEMINI_HOME: path.dirname(geminiCfg),
+            YAAT_AGY_MCP_TRANSPORT: transport,
+            YAAT_AGY_MCP_STATIC_CONFIG: undefined,
+            YAAT_AGY_MCP_OVERLAY: undefined,
+            YAAT_AGY_MCP_TIMEOUT_SECONDS: undefined,
+          },
+        },
+      });
+      h.session.setPanelTools(toolset);
+      await h.session.send("ask");
+      readRecordedPrompt(h.emit);
+      const call = h.clients[0].peer.request(
+        {
+          kind: "call",
+          name: "ask_questions",
+          callId: "q1",
+          params: { questions: [{ id: "one", question: "Proceed?", options: [] }] },
+        },
+        new AbortController().signal,
+      );
+      const dialog = await vi.waitFor(() => {
+        expect(h.session.pendingUiDialogs).toHaveLength(1);
+        return h.session.pendingUiDialogs[0];
+      });
+      expect(dialog.timeoutMs).toBe(expectedMs);
+      expect(
+        h.session.respondToUiDialog(dialog.requestId, {
+          requestId: dialog.requestId,
+          cancelled: true,
+        }),
+      ).toBe("accepted");
+      expect(await call).toEqual({
+        isError: false,
+        text: JSON.stringify({ status: "cancelled", message: "No answer obtained." }),
+      });
+    },
   );
 });
 

@@ -33,10 +33,14 @@ async function waitingLead(backend: "pi" | "codex" = "codex") {
 
 afterEach(() => vi.useRealTimers());
 
-it("pairs a queued forward with outage context and dispatches it before the old timer", async () => {
+it("pairs a queued quoted message with outage context and dispatches it before the old timer", async () => {
   const h = await waitingLead();
   h.lead.pauseAgent(h.agentId, Date.now() + 1000);
-  await h.lead.forwardMessage(h.original.id, h.agentId);
+  await h.lead.sendMessage("follow-up", h.agentId, undefined, {
+    messageId: h.original.id,
+    agentId: null,
+    content: h.original.content,
+  });
   const [panel, queued] = h.lead.messages.slice(-2);
   expect(panel.from?.role).toBe("panel");
   expect(queued.forwardRef?.messageId).toBe(h.original.id);
@@ -58,11 +62,15 @@ it("pairs a queued forward with outage context and dispatches it before the old 
   expect(h.lead.leadOutage).toBeUndefined();
 });
 
-it("releases a held outage on forward without pairing or suppressing inbox drain", async () => {
+it("releases a held outage on quoted send without pairing or suppressing inbox drain", async () => {
   const h = await waitingLead();
   h.manager.recovery.stop(h.lead);
   const drain = vi.spyOn(h.manager, "leadAgentsChanged");
-  await h.lead.forwardMessage(h.original.id, h.agentId);
+  await h.lead.sendMessage("follow-up", h.agentId, undefined, {
+    messageId: h.original.id,
+    agentId: null,
+    content: h.original.content,
+  });
   expect(h.lead.leadOutage).toBeUndefined();
   const input = expect(h.send.mock.lastCall?.[0]);
   input.toHaveProperty("text", expect.stringContaining(h.original.content));

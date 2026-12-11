@@ -436,6 +436,7 @@ export class ProjectManager {
       this.dispatch.agentPresets(),
       language,
       options,
+      this.host.projectDefaults?.().quota_details_in_context === true,
     );
   }
 
@@ -555,6 +556,8 @@ export class ProjectManager {
       ...projectQueries({
         baseDir: this.baseDir,
         store: this.store,
+        quotaDetailsInContext: () =>
+          this.host.projectDefaults?.().quota_details_in_context === true,
         host: this.host,
         objectives: {
           files: (id) => this.board.board(id),

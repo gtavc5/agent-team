@@ -497,6 +497,11 @@ function AgentRow({
                 `${t("listSeparator")}${t("inBackgroundCount", { count: bg.length })}`}
             </div>
           )}
+          {a.handoff && (
+            <div className="ap-handoff-chip" title="Seeded from aside hand-off">
+              Aside seed · {a.handoff.turnCount} {a.handoff.turnCount === 1 ? "turn" : "turns"}
+            </div>
+          )}
           {ctx === null && <div className="ap-context">{t("contextUnknown")}</div>}
           {ctx && pct !== null && (
             <div

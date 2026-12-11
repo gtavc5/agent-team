@@ -95,6 +95,9 @@ type = "local"
 # [projects]
 # model = "provider/model"
 # effort = "medium"
+# Opt in to detailed quota snapshots in Lead project_status. By default only
+# freshly confirmed exhausted windows are included; the sidebar is unaffected.
+# quota_details_in_context = true
 
 # lead_name = "Lead"
 # lead_avatar = "avatars/lead.jpg"

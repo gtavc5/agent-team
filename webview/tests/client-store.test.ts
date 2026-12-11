@@ -1,8 +1,12 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { CommandInfo, UiDialogRequest, Workspace } from "../src/domain/client";
+import type { AsideInfo, CommandInfo, UiDialogRequest, Workspace } from "../src/domain/client";
 import { ClientStore, HIDDEN_FLUSH_MS, selectAgentCommands } from "../src/state/clientStore";
-import { INACTIVE_TRANSCRIPT_BUDGET } from "../src/state/transcriptRetention";
+import {
+  INACTIVE_TRANSCRIPT_BUDGET,
+  inactiveTranscriptBytes,
+  retainInactiveTranscripts,
+} from "../src/state/transcriptRetention";
 import { agent, message, streamEvent, workspace } from "./helpers/fixtures";
 
 const owner = { workspaceId: "background", agentId: "a", processGeneration: 1 };
@@ -224,5 +228,190 @@ describe("ClientStore", () => {
     expect(pick("unknown", "b")).toBe(global);
     expect(pick(null, "b")).toBe(global);
     expect(pick("background", undefined)).toBe(global);
+  });
+
+  it("keeps asides isolated from workspaces, handles atomic workspace_messages bundles, and syncs live aside summaries", () => {
+    const store = new ClientStore({ retainInactive: false });
+    const asideInfo = (parentWorkspaceId: string, anchorMessageId: string): AsideInfo => ({
+      parentWorkspaceId,
+      anchorMessageId,
+      anchor: { messageId: anchorMessageId, author: "Alice", content: "Anchor" },
+      collapsed: false,
+      advisors: {
+        adv1: { agentId: "adv1", presetName: "Perseus", readOnlyEnforcement: "hard" },
+      },
+      turnCount: 0,
+      latestPreview: "",
+      advisoryReadOnly: false,
+      lastReplyByAdvisor: {},
+      lastReplyByModel: {},
+    });
+    const parent = workspace("parent", { agents: [agent("a1", { name: "Alice" })] });
+    const existingAside = workspace("aside-1", {
+      agents: [agent("adv1", { name: "Perseus", model: "claude-opus-5-5" })],
+      aside: asideInfo("parent", "m1"),
+    });
+    const leaked = workspace("leaked-aside", { aside: asideInfo("parent", "m2") });
+
+    store.applyFrame({
+      type: "init",
+      workspaces: [parent, leaked],
+      asides: [existingAside],
+      config: { models: [] },
+    });
+    expect(store.getState().workspaces.map((w) => w.id)).toEqual(["parent"]);
+    expect(store.getState().asides.map((a) => a.id)).toEqual(["aside-1"]);
+    expect([...store.getState().workspaceIds]).toEqual(["parent"]);
+
+    // Fail-closed: workspace_created with aside never enters workspaces.
+    store.applyFrame({ type: "workspace_created", workspace: leaked });
+    expect(store.getState().workspaces.map((w) => w.id)).toEqual(["parent"]);
+
+    // aside_created initializes messagesLoaded: true so live frames appear immediately.
+    const createdAside = workspace("aside-2", {
+      agents: [agent("adv1", { name: "Perseus", model: "claude-opus-5-5" })],
+      aside: asideInfo("parent", "m3"),
+    });
+    store.applyFrame({ type: "aside_created", aside: createdAside });
+    const added = store.getState().asides.find((a) => a.id === "aside-2")!;
+    expect(added.messagesLoaded).toBe(true);
+    expect(added.messages).toEqual([]);
+
+    // Atomic workspace_messages commit updates parent and bundled asides in one notification.
+    const listener = vi.fn();
+    const unsubscribe = store.subscribe(listener);
+    store.applyFrame({
+      type: "workspace_messages",
+      workspaceId: "parent",
+      messages: [message("m1", { content: "Parent msg", timestamp: 10 })],
+      hasMore: false,
+      before: null,
+      asides: [
+        {
+          type: "workspace_messages",
+          workspaceId: "aside-1",
+          messages: [
+            message("u1", { kind: "user", agentId: null, content: "Check this?", timestamp: 20 }),
+            message("r1", {
+              kind: "agent",
+              agentId: "adv1",
+              content: "Looks solid",
+              timestamp: 21,
+              status: "done",
+            }),
+          ],
+          hasMore: false,
+          before: null,
+        },
+      ],
+    });
+    expect(listener).toHaveBeenCalledTimes(1);
+    const parentAfter = store.getState().workspaces[0];
+    const aside1After = store.getState().asides.find((a) => a.id === "aside-1")!;
+    expect(parentAfter.messages.map((m) => m.id)).toEqual(["m1"]);
+    expect(aside1After.messages.map((m) => m.id)).toEqual(["u1", "r1"]);
+    expect(aside1After.aside?.turnCount).toBe(2);
+    expect(aside1After.aside?.latestPreview).toBe("Looks solid");
+    expect(aside1After.aside?.lastReplyByAdvisor.Perseus?.messageId).toBe("r1");
+    expect(aside1After.aside?.lastReplyByModel["claude-opus-5-5"]?.messageId).toBe("r1");
+
+    // Stream events, new_message, message_done, agent_busy/idle route to asides and keep summary live.
+    store.applyFrame({
+      type: "new_message",
+      workspaceId: "aside-2",
+      message: message("u2", { kind: "user", agentId: null, content: "Why?", timestamp: 30 }),
+    });
+    store.applyFrame({
+      type: "new_message",
+      workspaceId: "aside-2",
+      message: message("r2", {
+        kind: "agent",
+        agentId: "adv1",
+        content: "",
+        timestamp: 31,
+        status: "streaming",
+      }),
+    });
+    store.applyFrame({ type: "agent_busy", workspaceId: "aside-2", agentId: "adv1", streamAt: 32 });
+    store.applyFrame({
+      type: "stream_event",
+      workspaceId: "aside-2",
+      messageId: "r2",
+      event: delta("Streamed "),
+    });
+    store.flushStreamEvents();
+    expect(store.getState().asides.find((a) => a.id === "aside-2")?.messages[1].content).toBe(
+      "Streamed ",
+    );
+    store.applyFrame({
+      type: "message_done",
+      workspaceId: "aside-2",
+      messageId: "r2",
+      status: "done",
+      content: "Final aside answer",
+    });
+    store.applyFrame({ type: "agent_idle", workspaceId: "aside-2", agentId: "adv1" });
+    const aside2After = store.getState().asides.find((a) => a.id === "aside-2")!;
+    expect(aside2After.agents[0].busy).toBe(false);
+    expect(aside2After.aside?.turnCount).toBe(2);
+    expect(aside2After.aside?.latestPreview).toBe("Final aside answer");
+    expect(aside2After.aside?.lastReplyByAdvisor.Perseus?.preview).toBe("Final aside answer");
+    expect(aside2After.aside?.lastReplyByModel["claude-opus-5-5"]?.preview).toBe(
+      "Final aside answer",
+    );
+
+    // Reconnect init preserves loaded aside transcripts.
+    store.applyFrame({
+      type: "init",
+      workspaces: [parent],
+      asides: [{ ...createdAside, aside: { ...createdAside.aside!, collapsed: true } }],
+      config: { models: [] },
+    });
+    const reconnectedAside2 = store.getState().asides.find((a) => a.id === "aside-2")!;
+    expect(reconnectedAside2.messagesLoaded).toBe(true);
+    expect(reconnectedAside2.messages.map((m) => m.id)).toEqual(["u2", "r2"]);
+    expect(reconnectedAside2.aside?.collapsed).toBe(true);
+
+    // workspace_updated routes to asides; workspace_deleted cleans parent + child asides.
+    store.applyFrame({
+      type: "workspace_updated",
+      workspace: { ...reconnectedAside2, aside: { ...reconnectedAside2.aside!, collapsed: false } },
+    });
+    expect(store.getState().asides.find((a) => a.id === "aside-2")?.aside?.collapsed).toBe(false);
+    store.applyFrame({ type: "workspace_deleted", workspaceId: "parent" });
+    expect(store.getState().workspaces).toEqual([]);
+    expect(store.getState().asides).toEqual([]);
+    unsubscribe();
+  });
+
+  it("exempts active parent's asides from transcript eviction while budgeting inactive asides", () => {
+    const big = "x".repeat(600_000);
+    const makeAside = (id: string, parentWorkspaceId: string) =>
+      workspace(id, {
+        messagesLoaded: true,
+        messages: [message(`${id}-m`, { content: big, timestamp: 1 })],
+        aside: {
+          parentWorkspaceId,
+          anchorMessageId: "a",
+          anchor: { messageId: "a", author: "You", content: "Anchor" },
+          advisors: {},
+          turnCount: 1,
+          latestPreview: "x",
+          advisoryReadOnly: false,
+          lastReplyByAdvisor: {},
+          lastReplyByModel: {},
+        },
+      });
+    const activeAside = makeAside("active-aside", "w1");
+    const inactiveOlderAside = makeAside("inactive-old-aside", "w2");
+    const inactiveRecentAside = makeAside("inactive-recent-aside", "w3");
+    const allAsides = [activeAside, inactiveOlderAside, inactiveRecentAside];
+    expect(inactiveTranscriptBytes(allAsides, "w1")).toBeGreaterThan(INACTIVE_TRANSCRIPT_BUDGET);
+    const retained = retainInactiveTranscripts(allAsides, "w1", ["w2", "w3"]);
+    expect(retained[0]).toBe(activeAside);
+    expect(retained[0].messages).toHaveLength(1);
+    expect(retained[1].messages).toEqual([]);
+    expect(retained[1].messagesLoaded).toBe(false);
+    expect(retained[2]).toBe(inactiveRecentAside);
   });
 });

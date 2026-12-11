@@ -2,8 +2,10 @@ import type { UserIdentity } from "../domain/client";
 import type { DiscussionLabel } from "../../../shared/room-targets";
 import {
   DEFAULT_USER,
+  computeAsideSummary,
   type AgentInfo,
   type AgentPreset,
+  type AsideAdvisorLastReply,
   type CodexAuthState,
   type CommandInfo,
   type CommandsByAgent,
@@ -49,6 +51,7 @@ export interface ClientState {
   connectionEpoch: number;
   lastError: string | null;
   workspaces: Workspace[];
+  asides: Workspace[];
   activeTranscriptId: string | null;
   lastUsedTranscripts: string[];
   workspaceIds: ReadonlySet<string>;
@@ -178,6 +181,91 @@ function keepUi(previous: LiveUi, next: LiveUi): LiveUi {
   });
 }
 
+function sameLastReplies(
+  a: Record<string, AsideAdvisorLastReply>,
+  b: Record<string, AsideAdvisorLastReply>,
+): boolean {
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  return keysA.every((k) => {
+    const ra = a[k];
+    const rb = b[k];
+    return (
+      !!rb &&
+      ra.messageId === rb.messageId &&
+      ra.agentId === rb.agentId &&
+      ra.agentName === rb.agentName &&
+      ra.model === rb.model &&
+      ra.agentAvatar === rb.agentAvatar &&
+      ra.agentColor === rb.agentColor &&
+      ra.timestamp === rb.timestamp &&
+      ra.preview === rb.preview
+    );
+  });
+}
+
+function syncAsideSummary(previous: Workspace, next: Workspace): Workspace {
+  if (!next.aside) return next;
+  if (next.messages === previous.messages && next.agents === previous.agents) return next;
+  // Archived workspaces drop loaded messages on the client without erasing their summary.
+  if (next.messagesLoaded === false && next.messages.length === 0) return next;
+  const summary = computeAsideSummary(next.messages, next.agents);
+  const prevAside = next.aside;
+  if (
+    prevAside.turnCount === summary.turnCount &&
+    prevAside.latestPreview === summary.latestPreview &&
+    sameLastReplies(prevAside.lastReplyByAdvisor, summary.lastReplyByAdvisor) &&
+    sameLastReplies(prevAside.lastReplyByModel ?? {}, summary.lastReplyByModel)
+  ) {
+    return next;
+  }
+  return {
+    ...next,
+    aside: {
+      ...prevAside,
+      ...summary,
+    },
+  };
+}
+
+function applyMessagesPageToWorkspace(
+  w: Workspace,
+  frame: Record<string, unknown>,
+  downgraded: string[],
+): Workspace {
+  const incoming = frame.messages as Message[];
+  const hasMore = frame.hasMore as boolean;
+  // Set on older-page replies; null/absent on a fetch of the newest page.
+  const before = (frame.before as number | null | undefined) ?? null;
+  if (before != null) {
+    // An older page cannot prepend to a dropped cache or a different cursor.
+    if (!w.messagesLoaded || before !== w.messages[0]?.timestamp) return w;
+    const existingIds = new Set(w.messages.map((m) => m.id));
+    const newMsgs = incoming.filter((m) => !existingIds.has(m.id));
+    return {
+      ...w,
+      messages: newMsgs.length ? [...newMsgs, ...w.messages] : w.messages,
+      hasMore,
+      loadingOlder: false,
+    };
+  }
+  // The newest page wins where it overlaps even a contiguous live tail.
+  const merged = mergeLatestPage(w.messages, incoming);
+  // A complete snapshot can prove an older cached row was removed.
+  const messages =
+    !hasMore && merged.length > incoming.length ? merged.slice(-incoming.length) : merged;
+  for (const id of downgradedMessageIds(w.messages, messages)) downgraded.push(id);
+  return {
+    ...w,
+    messages: keepList(w.messages, messages),
+    messagesLoaded: true,
+    hasMore: messages.length > incoming.length ? !w.messagesLoaded || w.hasMore : hasMore,
+    // A newest-page reply cannot complete a request still targeting the same cursor.
+    loadingOlder: !!w.loadingOlder && messages[0]?.timestamp === w.messages[0]?.timestamp,
+  };
+}
+
 export class ClientStore {
   private state: ClientState = {
     connected: false,
@@ -185,6 +273,7 @@ export class ClientStore {
     connectionEpoch: 0,
     lastError: null,
     workspaces: [],
+    asides: [],
     activeTranscriptId: null,
     lastUsedTranscripts: [],
     workspaceIds: new Set(),
@@ -247,16 +336,41 @@ export class ClientStore {
       : retainInactiveTranscripts(workspaces, activeId, lastUsed);
   }
 
-  private mapWorkspace(id: string, apply: (workspace: Workspace) => Workspace): Workspace[] {
-    const { workspaces } = this.state;
+  private mapCollection(
+    list: Workspace[],
+    id: string,
+    apply: (workspace: Workspace) => Workspace,
+  ): Workspace[] {
     return keepList(
-      workspaces,
-      workspaces.map((w) => (w.id === id ? keepRecord(w, apply(w)) : w)),
+      list,
+      list.map((w) => {
+        if (w.id !== id) return w;
+        const next = syncAsideSummary(w, apply(w));
+        return keepRecord(w, next);
+      }),
     );
   }
 
+  private mapWorkspace(
+    id: string,
+    apply: (workspace: Workspace) => Workspace,
+  ): { workspaces: Workspace[]; asides: Workspace[] } {
+    const { workspaces, asides } = this.state;
+    if (workspaces.some((w) => w.id === id)) {
+      return { workspaces: this.mapCollection(workspaces, id, apply), asides };
+    }
+    if (asides.some((w) => w.id === id)) {
+      return { workspaces, asides: this.mapCollection(asides, id, apply) };
+    }
+    return { workspaces, asides };
+  }
+
   private updateWorkspace(id: string, apply: (workspace: Workspace) => Workspace): void {
-    this.commit({ workspaces: this.retain(this.mapWorkspace(id, apply)) });
+    const { workspaces, asides } = this.mapWorkspace(id, apply);
+    this.commit({
+      workspaces: workspaces === this.state.workspaces ? workspaces : this.retain(workspaces),
+      asides: asides === this.state.asides ? asides : this.retain(asides),
+    });
   }
 
   private updateAgent(
@@ -285,26 +399,13 @@ export class ClientStore {
     this.scheduledFlush = { hidden, cancel };
   }
 
-  private drainStreamEvents(): Workspace[] {
-    this.scheduledFlush?.cancel();
-    this.scheduledFlush = undefined;
-    const batch = this.pendingEvents;
-    const { workspaces } = this.state;
-    if (batch.length === 0) return workspaces;
-    this.pendingEvents = [];
-    type Progress = Pick<AgentInfo, "lastStreamAt" | "retryLabel">;
-    const updates = new Map<string, Map<string, Progress>>();
-    for (const { wsId, agentId, streamAt, retryLabel } of batch) {
-      if (!agentId || (streamAt == null && retryLabel === undefined)) continue;
-      let agents = updates.get(wsId);
-      if (!agents) updates.set(wsId, (agents = new Map<string, Progress>()));
-      const progress = agents.get(agentId) ?? {};
-      if (streamAt != null) progress.lastStreamAt = streamAt;
-      if (retryLabel !== undefined) progress.retryLabel = retryLabel ?? undefined;
-      agents.set(agentId, progress);
-    }
-    const next = applyStreamBatch(workspaces, batch).map((w, index) => {
-      const previous = workspaces[index];
+  private applyStreamBatchToCollection(
+    list: Workspace[],
+    batch: PendingEvent[],
+    updates: Map<string, Map<string, Pick<AgentInfo, "lastStreamAt" | "retryLabel">>>,
+  ): Workspace[] {
+    const next = applyStreamBatch(list, batch).map((w, index) => {
+      const previous = list[index];
       const progress = updates.get(w.id);
       if (w === previous && !progress) return w;
       const agents = progress
@@ -322,14 +423,42 @@ export class ClientStore {
         messages: keepList(previous.messages, w.messages),
       });
     });
-    return keepList(workspaces, next);
+    return keepList(list, next);
+  }
+
+  private drainStreamEvents(): { workspaces: Workspace[]; asides: Workspace[] } {
+    this.scheduledFlush?.cancel();
+    this.scheduledFlush = undefined;
+    const batch = this.pendingEvents;
+    const { workspaces, asides } = this.state;
+    if (batch.length === 0) return { workspaces, asides };
+    this.pendingEvents = [];
+    type Progress = Pick<AgentInfo, "lastStreamAt" | "retryLabel">;
+    const updates = new Map<string, Map<string, Progress>>();
+    for (const { wsId, agentId, streamAt, retryLabel } of batch) {
+      if (!agentId || (streamAt == null && retryLabel === undefined)) continue;
+      let agents = updates.get(wsId);
+      if (!agents) updates.set(wsId, (agents = new Map<string, Progress>()));
+      const progress = agents.get(agentId) ?? {};
+      if (streamAt != null) progress.lastStreamAt = streamAt;
+      if (retryLabel !== undefined) progress.retryLabel = retryLabel ?? undefined;
+      agents.set(agentId, progress);
+    }
+    return {
+      workspaces: this.applyStreamBatchToCollection(workspaces, batch, updates),
+      asides: this.applyStreamBatchToCollection(asides, batch, updates),
+    };
   }
 
   // Snapshot replies already contain earlier stream events. Applying the
   // queued deltas after the snapshot would repeat them.
   flushStreamEvents(): void {
     if (this.pendingEvents.length === 0) return;
-    this.commit({ workspaces: this.retain(this.drainStreamEvents()) });
+    const { workspaces, asides } = this.drainStreamEvents();
+    this.commit({
+      workspaces: workspaces === this.state.workspaces ? workspaces : this.retain(workspaces),
+      asides: asides === this.state.asides ? asides : this.retain(asides),
+    });
   }
 
   setConnected(connected: boolean, epoch = this.state.connectionEpoch): void {
@@ -363,8 +492,15 @@ export class ClientStore {
     }
     // Exempt the new reader before retaining the batch, and account for the
     // workspace the reader just left even when there are no queued deltas.
-    const workspaces = this.retain(this.drainStreamEvents(), workspaceId, lastUsed);
-    this.commit({ activeTranscriptId: workspaceId, lastUsedTranscripts: lastUsed, workspaces });
+    const drained = this.drainStreamEvents();
+    const workspaces = this.retain(drained.workspaces, workspaceId, lastUsed);
+    const asides = this.retain(drained.asides, workspaceId, lastUsed);
+    this.commit({
+      activeTranscriptId: workspaceId,
+      lastUsedTranscripts: lastUsed,
+      workspaces,
+      asides,
+    });
   }
 
   markLoadingOlder(workspaceId: string, before: number): void {
@@ -432,13 +568,23 @@ export class ClientStore {
       case "workspace_updated": {
         const info = msg.workspace as Workspace;
         this.flushStreamEvents();
-        this.updateWorkspace(info.id, (w) => ({
+        const isAside = !!info.aside || this.state.asides.some((w) => w.id === info.id);
+        const merge = (w: Workspace) => ({
           ...info,
           messages: w.messages,
           messagesLoaded: w.messagesLoaded,
           hasMore: w.hasMore,
           loadingOlder: w.loadingOlder,
-        }));
+        });
+        if (isAside) {
+          this.commit({
+            asides: this.retain(this.mapCollection(this.state.asides, info.id, merge)),
+          });
+        } else {
+          this.commit({
+            workspaces: this.retain(this.mapCollection(this.state.workspaces, info.id, merge)),
+          });
+        }
         break;
       }
 
@@ -580,12 +726,41 @@ export class ClientStore {
 
       case "workspace_created": {
         const ws = msg.workspace as Workspace;
+        if (ws.aside) break;
         this.flushStreamEvents();
         const { workspaces, workspaceIds } = this.state;
         this.commit({
           workspaces: this.retain([...workspaces, ws]),
           workspaceIds: new Set([...workspaceIds, ws.id]),
         });
+        break;
+      }
+
+      case "aside_created": {
+        const incoming = msg.aside as Workspace | undefined;
+        if (!incoming?.aside) break;
+        this.flushStreamEvents();
+        const { asides } = this.state;
+        const existing = asides.find((a) => a.id === incoming.id);
+        const nextAside: Workspace = existing
+          ? keepRecord(existing, {
+              ...incoming,
+              messages: existing.messages,
+              messagesLoaded: existing.messagesLoaded,
+              hasMore: existing.hasMore,
+              loadingOlder: existing.loadingOlder,
+            })
+          : {
+              ...incoming,
+              messages: incoming.messages ?? [],
+              messagesLoaded: true,
+              hasMore: false,
+              loadingOlder: false,
+            };
+        const nextList = existing
+          ? asides.map((a) => (a.id === incoming.id ? nextAside : a))
+          : [...asides, nextAside];
+        this.commit({ asides: this.retain(keepList(asides, nextList)) });
         break;
       }
 
@@ -796,8 +971,9 @@ export class ClientStore {
 
   private applyInit(msg: Record<string, unknown>, epoch?: number): void {
     this.flushStreamEvents();
-    const { workspaces: previous, pendingDialogs, hosts } = this.state;
-    const incoming = msg.workspaces as Workspace[];
+    const { workspaces: previous, asides: previousAsides, pendingDialogs, hosts } = this.state;
+    const incoming = ((msg.workspaces as Workspace[] | undefined) ?? []).filter((w) => !w.aside);
+    const incomingAsides = ((msg.asides as Workspace[] | undefined) ?? []).filter((w) => !!w.aside);
     const prevMap = new Map(previous.map((w) => [w.id, w]));
     const workspaces =
       previous.length === 0
@@ -813,6 +989,21 @@ export class ClientStore {
                 })
               : w;
           });
+    const prevAsideMap = new Map(previousAsides.map((a) => [a.id, a]));
+    const asides =
+      previousAsides.length === 0
+        ? incomingAsides
+        : incomingAsides.map((a) => {
+            const existing = prevAsideMap.get(a.id);
+            return existing?.messagesLoaded
+              ? keepRecord(existing, {
+                  ...a,
+                  messages: existing.messages,
+                  messagesLoaded: true,
+                  hasMore: existing.hasMore,
+                })
+              : a;
+          });
     const config = msg.config as {
       presets?: AgentPreset[];
       user?: UserIdentity;
@@ -825,6 +1016,7 @@ export class ClientStore {
     this.options.onReconcileQuestionDrafts?.(dialogs);
     this.commit({
       workspaces: this.retain(keepList(previous, workspaces)),
+      asides: this.retain(keepList(previousAsides, asides)),
       workspaceIds: keepSet(
         this.state.workspaceIds,
         workspaces.map((w) => w.id),
@@ -851,83 +1043,106 @@ export class ClientStore {
   }
 
   private applyWorkspaceDeleted(workspaceId: string): void {
-    const { workspaces, workspaceIds, commandsByAgent, extensionUi, pendingDialogs } = this.state;
-    const next = keepList(
+    const { workspaces, asides, workspaceIds, commandsByAgent, extensionUi, pendingDialogs } =
+      this.state;
+    const nextWorkspaces = keepList(
       workspaces,
       workspaces.filter((w) => w.id !== workspaceId),
     );
+    const removedAsideIds = new Set(
+      asides
+        .filter((a) => a.id === workspaceId || a.aside?.parentWorkspaceId === workspaceId)
+        .map((a) => a.id),
+    );
+    const nextAsides = keepList(
+      asides,
+      asides.filter((a) => !removedAsideIds.has(a.id)),
+    );
+    const removedIds = new Set([workspaceId, ...removedAsideIds]);
     const commands = { ...commandsByAgent };
-    delete commands[workspaceId];
+    for (const id of removedIds) delete commands[id];
+    let nextUi = extensionUi;
+    for (const id of removedIds) nextUi = withoutOwner(nextUi, id);
     this.commit({
-      workspaces: this.retain(next),
-      workspaceIds: next === workspaces ? workspaceIds : new Set(next.map((w) => w.id)),
+      workspaces: nextWorkspaces === workspaces ? workspaces : this.retain(nextWorkspaces),
+      asides: nextAsides === asides ? asides : this.retain(nextAsides),
+      workspaceIds:
+        nextWorkspaces === workspaces ? workspaceIds : new Set(nextWorkspaces.map((w) => w.id)),
       commandsByAgent: keepRecord(commandsByAgent, commands),
-      extensionUi: keepUi(extensionUi, withoutOwner(extensionUi, workspaceId)),
+      extensionUi: keepUi(extensionUi, nextUi),
       pendingDialogs: keepList(
         pendingDialogs,
-        pendingDialogs.filter((d) => d.workspaceId !== workspaceId),
+        pendingDialogs.filter((d) => !removedIds.has(d.workspaceId)),
       ),
     });
   }
 
   private applyWorkspaceMessages(msg: Record<string, unknown>): string[] {
     this.flushStreamEvents();
-    const workspaceId = msg.workspaceId as string;
-    const { extensionUi, pendingDialogs } = this.state;
+    const bundledAsides = Array.isArray(msg.asides)
+      ? (msg.asides as Record<string, unknown>[])
+      : [];
+    const allFrames = [msg, ...bundledAsides];
+
+    let nextExtensionUi = this.state.extensionUi;
+    let nextDialogs = this.state.pendingDialogs;
+    for (const frame of allFrames) {
+      const frameWsId = frame.workspaceId as string;
+      if (Array.isArray(frame.extensionUi)) {
+        const agents = frame.extensionUi as ExtensionUiSnapshot[];
+        nextExtensionUi = keepUi(nextExtensionUi, {
+          agents: [...nextExtensionUi.agents.filter((a) => a.workspaceId !== frameWsId), ...agents],
+          notices: nextExtensionUi.notices.filter(
+            (n) =>
+              n.workspaceId !== frameWsId ||
+              agents.some((a) => sameAgent(n, a) && n.processGeneration === a.processGeneration),
+          ),
+        });
+      }
+      if (Array.isArray(frame.pendingDialogs)) {
+        const dialogs = frame.pendingDialogs as WireDialog[];
+        nextDialogs = keepList(nextDialogs, [
+          ...nextDialogs.filter((d) => d.workspaceId !== frameWsId),
+          ...reconcileDialogs(this.state.pendingDialogs, dialogs),
+        ]);
+      }
+    }
+
     const patch: Partial<ClientState> = {};
-    if (Array.isArray(msg.extensionUi)) {
-      const agents = msg.extensionUi as ExtensionUiSnapshot[];
-      patch.extensionUi = keepUi(extensionUi, {
-        agents: [...extensionUi.agents.filter((a) => a.workspaceId !== workspaceId), ...agents],
-        notices: extensionUi.notices.filter(
-          (n) =>
-            n.workspaceId !== workspaceId ||
-            agents.some((a) => sameAgent(n, a) && n.processGeneration === a.processGeneration),
-        ),
-      });
+    if (nextExtensionUi !== this.state.extensionUi) patch.extensionUi = nextExtensionUi;
+    if (nextDialogs !== this.state.pendingDialogs) patch.pendingDialogs = nextDialogs;
+
+    const frameById = new Map<string, Record<string, unknown>>();
+    for (const frame of allFrames) {
+      if (typeof frame.workspaceId === "string") {
+        frameById.set(frame.workspaceId, frame);
+      }
     }
-    if (Array.isArray(msg.pendingDialogs)) {
-      const dialogs = msg.pendingDialogs as WireDialog[];
-      patch.pendingDialogs = keepList(pendingDialogs, [
-        ...pendingDialogs.filter((d) => d.workspaceId !== workspaceId),
-        ...reconcileDialogs(pendingDialogs, dialogs),
-      ]);
-    }
-    const incoming = msg.messages as Message[];
-    const hasMore = msg.hasMore as boolean;
-    // Set on older-page replies; null/absent on a fetch of the newest page.
-    const before = (msg.before as number | null | undefined) ?? null;
+
     const downgraded: string[] = [];
-    patch.workspaces = this.retain(
-      this.mapWorkspace(workspaceId, (w) => {
-        if (before != null) {
-          // An older page cannot prepend to a dropped cache or a different cursor.
-          if (!w.messagesLoaded || before !== w.messages[0]?.timestamp) return w;
-          const existingIds = new Set(w.messages.map((m) => m.id));
-          const newMsgs = incoming.filter((m) => !existingIds.has(m.id));
-          return {
-            ...w,
-            messages: newMsgs.length ? [...newMsgs, ...w.messages] : w.messages,
-            hasMore,
-            loadingOlder: false,
-          };
-        }
-        // The newest page wins where it overlaps even a contiguous live tail.
-        const merged = mergeLatestPage(w.messages, incoming);
-        // A complete snapshot can prove an older cached row was removed.
-        const messages =
-          !hasMore && merged.length > incoming.length ? merged.slice(-incoming.length) : merged;
-        for (const id of downgradedMessageIds(w.messages, messages)) downgraded.push(id);
-        return {
-          ...w,
-          messages: keepList(w.messages, messages),
-          messagesLoaded: true,
-          hasMore: messages.length > incoming.length ? !w.messagesLoaded || w.hasMore : hasMore,
-          // A newest-page reply cannot complete a request still targeting the same cursor.
-          loadingOlder: !!w.loadingOlder && messages[0]?.timestamp === w.messages[0]?.timestamp,
-        };
+    const { workspaces, asides } = this.state;
+    const nextWorkspaces = keepList(
+      workspaces,
+      workspaces.map((w) => {
+        const frame = frameById.get(w.id);
+        if (!frame) return w;
+        return keepRecord(w, applyMessagesPageToWorkspace(w, frame, downgraded));
       }),
     );
+    const nextAsides = keepList(
+      asides,
+      asides.map((a) => {
+        const frame = frameById.get(a.id);
+        if (!frame) return a;
+        return keepRecord(
+          a,
+          syncAsideSummary(a, applyMessagesPageToWorkspace(a, frame, downgraded)),
+        );
+      }),
+    );
+
+    if (nextWorkspaces !== workspaces) patch.workspaces = this.retain(nextWorkspaces);
+    if (nextAsides !== asides) patch.asides = this.retain(nextAsides);
     this.commit(patch);
     return downgraded;
   }
@@ -942,16 +1157,19 @@ export class ClientStore {
       if (Object.keys(agents).length > 0) commands[workspaceId] = agents;
       else delete commands[workspaceId];
     }
-    this.commit({
-      workspaces: this.retain(
-        this.mapWorkspace(workspaceId, (w) => ({
-          ...w,
-          agents: keepList(
-            w.agents,
-            w.agents.filter((a) => a.id !== agentId),
-          ),
-        })),
+    const mapped = this.mapWorkspace(workspaceId, (w) => ({
+      ...w,
+      agents: keepList(
+        w.agents,
+        w.agents.filter((a) => a.id !== agentId),
       ),
+    }));
+    this.commit({
+      workspaces:
+        mapped.workspaces === this.state.workspaces
+          ? mapped.workspaces
+          : this.retain(mapped.workspaces),
+      asides: mapped.asides === this.state.asides ? mapped.asides : this.retain(mapped.asides),
       commandsByAgent: commands,
       extensionUi: keepUi(extensionUi, withoutOwner(extensionUi, workspaceId, agentId)),
       pendingDialogs: keepList(

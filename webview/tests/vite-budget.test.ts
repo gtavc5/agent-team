@@ -17,13 +17,13 @@ it("enforces raw UTF-8 chunk and initial-load budgets, except for the lazy parse
   const bundle = {
     "index.html": html("<link href=base.js rel=modulepreload>"),
     "entry.js": chunk("entry", 500_000, ["base.js"]),
-    "base.js": chunk("base", 400_000),
+    "base.js": chunk("base", 460_000),
     "mermaid-parser.js": chunk("mermaid-parser", 700_000),
   };
   checkBundleBudget(bundle);
   const check = (change: Partial<typeof bundle>) => () =>
     checkBundleBudget({ ...bundle, ...change });
-  expect(check({ "base.js": chunk("base", 400_001) })).toThrow(/Initial JavaScript/);
+  expect(check({ "base.js": chunk("base", 460_001) })).toThrow(/Initial JavaScript/);
   expect(check({ "entry.js": { ...bundle["entry.js"], code: "é".repeat(250_001) } })).toThrow(
     /500000/,
   );

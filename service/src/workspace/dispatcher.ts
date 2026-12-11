@@ -35,7 +35,6 @@ import {
   type AgentRuntimeInfo,
   type DiscussionTurn,
   type DispatchCallbacks,
-  type ForwardRef,
   type LeadOutage,
   type ManualInputAdmission,
   type Message,
@@ -45,7 +44,7 @@ import {
 
 export { canPromoteQueued, decideIsolationResume, isLeadInput };
 
-type ManualInput = Pick<Message, "images" | "forwardRef" | "quote"> & {
+type ManualInput = Pick<Message, "images" | "forwardRef" | "quote" | "aside"> & {
   attachmentIds?: string[];
 };
 
@@ -85,6 +84,7 @@ interface DispatchPort {
   endTurn(entry: AgentEntry, settleReply?: boolean): void;
   replaceSteeredReply(entry: AgentEntry, msg: Message): void;
   stopRoomTurn(entry: AgentEntry): void;
+  onHandoffConsumed?(agentId: string): void;
 }
 
 export function makeUserMessage(
@@ -334,7 +334,7 @@ export class WorkspaceDispatcher {
     agent: AgentEntry,
     content: string,
     prompt: string,
-    { images, forwardRef, quote, attachmentIds }: ManualInput,
+    { images, forwardRef, quote, aside, attachmentIds }: ManualInput,
     allowPair: boolean,
     onAccepted?: () => void,
   ): Promise<void> {
@@ -342,6 +342,7 @@ export class WorkspaceDispatcher {
     const msg = makeUserMessage(content, busy ? "queued" : "starting", {
       images,
       forwardRef,
+      ...(aside && { aside }),
       ...(busy && { quote }),
       queuedFor: agent.info.id,
     });
@@ -350,7 +351,11 @@ export class WorkspaceDispatcher {
     this.enqueueManualInput(
       msg,
       agent.info.id,
-      { inputId: msg.id, text: prompt, attachmentIds },
+      {
+        inputId: msg.id,
+        text: prompt,
+        attachmentIds,
+      },
       busy ? "queued" : "starting",
       admission,
     );
@@ -359,27 +364,6 @@ export class WorkspaceDispatcher {
     const sending = busy ? undefined : this.dispatchPrompt(agent, msg.queuedEnvelope!, msg);
     onAccepted?.();
     if (sending) await sending;
-    else this.dequeueNext(agent.info.id);
-  }
-
-  async admitForward(agent: AgentEntry, prompt: string, forwardRef: ForwardRef): Promise<void> {
-    const { admission, busy } = this.manualAdmission(agent, true);
-    const msg = makeUserMessage("", busy ? "queued" : "starting", {
-      forwardRef,
-      queuedFor: agent.info.id,
-    });
-    if (!admission?.panelContext && this.workspace.agents.size > 1)
-      msg.roomRecipients = [agent.info.id];
-    this.enqueueManualInput(
-      msg,
-      agent.info.id,
-      { inputId: msg.id, text: prompt },
-      busy ? "queued" : "starting",
-      admission,
-    );
-    this.cancelDiscussion();
-    this.beginRelay(msg, agent, prompt);
-    if (!busy) await this.dispatchPrompt(agent, msg.queuedEnvelope!, msg);
     else this.dequeueNext(agent.info.id);
   }
 
@@ -707,7 +691,15 @@ export class WorkspaceDispatcher {
       Boolean(this.workspace.projectLink?.unreported),
     );
     if (!msg) return;
-    const envelope = msg.queuedEnvelope ?? { inputId: msg.id, text: msg.content };
+    const baseEnvelope = msg.queuedEnvelope ?? { inputId: msg.id, text: msg.content };
+    const handoff = !msg.from && !msg.triggerId ? entry?.info.handoff : undefined;
+    const envelope: PromptEnvelope = handoff
+      ? {
+          ...baseEnvelope,
+          text: `[Handoff from Aside (${handoff.turnCount} turns)]:\n${handoff.text}\n\n${baseEnvelope.text}`,
+          consumesHandoff: true,
+        }
+      : baseEnvelope;
     const context = this.promptWithRoomContext(entry, envelope, msg);
     const promotedForTurn = () => !!turnId && this.queue.isPromotedForTurn(msg, turnId);
     const wasPromoted = promotedForTurn();
@@ -728,15 +720,19 @@ export class WorkspaceDispatcher {
           return false;
         const wasSteered = !!msg.steering;
         const rollback = this.queue.claimWrite(msg);
+        const consumedHandoff = entry && envelope.consumesHandoff ? entry.info.handoff : undefined;
+        if (consumedHandoff && entry) entry.info.handoff = undefined;
         try {
           claimed = true;
           this.workspace.touch([msg.id]);
           this.cb?.onSaveNow?.();
         } catch (error) {
           claimed = false;
+          if (consumedHandoff && entry) entry.info.handoff = consumedHandoff;
           rollback();
           throw error;
         }
+        if (consumedHandoff) this.port.onHandoffConsumed?.(agentId);
         this.port.updateInput(msg);
         this.rememberSteeringContext(entry, msg.id, context.through);
         if (!wasSteered) deliveryTimer = this.revealPendingDelivery(msg, available);
@@ -856,9 +852,17 @@ export class WorkspaceDispatcher {
     banner?: StreamEvent,
     trigger: InputTrigger = inputTrigger(input),
   ): Promise<void> {
-    const base = typeof prompt === "string" ? { inputId: genId("input"), text: prompt } : prompt;
-    const { envelope, through } = this.promptWithRoomContext(agent, base, input);
-
+    const baseEnvelope =
+      typeof prompt === "string" ? { inputId: genId("input"), text: prompt } : prompt;
+    const handoff = input && !input.from && !input.triggerId ? agent.info.handoff : undefined;
+    const handoffEnvelope: PromptEnvelope = handoff
+      ? {
+          ...baseEnvelope,
+          text: `[Handoff from Aside (${handoff.turnCount} turns)]:\n${handoff.text}\n\n${baseEnvelope.text}`,
+          consumesHandoff: true,
+        }
+      : baseEnvelope;
+    const { envelope, through } = this.promptWithRoomContext(agent, handoffEnvelope, input);
     const outage = envelope.recovery ? this.workspace.leadOutage : undefined;
     // Retrying an accepted draft has no second delivery row, but still replies to the room input.
     const replyTo = input
@@ -927,7 +931,7 @@ export class WorkspaceDispatcher {
             ) {
               throw new Error("Outage recovery cancelled before sending");
             }
-            this.persistWriteClaim(input, attempt);
+            this.persistWriteClaim(input, attempt, agent.info.id, opening.envelope.consumesHandoff);
             opening.writeClaimed = true;
             if (!input) return;
             if (envelope.reportId)
@@ -994,15 +998,28 @@ export class WorkspaceDispatcher {
 
   // Restart recovery treats a durable claim as non-replayable without contrary
   // evidence. Only idle sends supply native attempt evidence for a report probe.
-  private persistWriteClaim(input?: Message, attempt?: DispatchAttempt): void {
+  private persistWriteClaim(
+    input?: Message,
+    attempt?: DispatchAttempt,
+    agentId?: string,
+    consumesHandoff?: boolean,
+  ): void {
     const rollback = input ? this.queue.claimWrite(input, attempt) : undefined;
     if (input) this.touchInput(input);
+    const entry = agentId ? this.workspace.agents.get(agentId) : undefined;
+    const consumedHandoff =
+      consumesHandoff || input?.queuedEnvelope?.consumesHandoff ? entry?.info.handoff : undefined;
+    if (consumedHandoff && entry) entry.info.handoff = undefined;
     try {
       if (!input?.roomAutomatic) this.cb?.onSaveNow?.();
     } catch (error) {
+      if (consumedHandoff && entry) entry.info.handoff = consumedHandoff;
       rollback?.();
       if (input) this.touchInput(input);
       throw error;
+    }
+    if (consumedHandoff && agentId) {
+      this.port.onHandoffConsumed?.(agentId);
     }
   }
 
