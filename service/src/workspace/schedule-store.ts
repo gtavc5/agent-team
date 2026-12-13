@@ -106,6 +106,10 @@ export class ScheduleStore {
     );
   }
 
+  hasPending(workspaceId: string): boolean {
+    return this.entries.some((entry) => entry.workspaceId === workspaceId && pending(entry));
+  }
+
   cancel(workspaceId: string, id: string): ScheduledMessage | undefined {
     const entry = this.byId(workspaceId, id);
     if (entry && pending(entry)) return this.replace(entry, { status: "cancelled" });

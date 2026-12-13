@@ -139,11 +139,18 @@ export class HistoryResidency {
 
   unarchive(ws: Workspace): void {
     ws.archivedAt = null;
+    // Refresh activity on explicit restore so the next hourly sweep does not
+    // immediately re-archive an old session before the user interacts with it.
+    ws.lastActivityAt = Math.max(ws.lastActivityAt, Date.now());
     this.flush(ws.id);
   }
 
-  sweepArchives(days: number, archive: (ws: Workspace) => void): void {
-    if (!days) return;
+  sweepArchives(
+    days: number,
+    archive: (ws: Workspace) => void,
+    canArchive?: (ws: Workspace) => boolean,
+  ): void {
+    if (days <= 0) return;
     const cutoff = Date.now() - days * 86400_000;
     for (const ws of this.lookup.roots()) {
       if (ws.isArchived) {
@@ -152,6 +159,8 @@ export class HistoryResidency {
         continue;
       }
       if (ws.lastActivityAt > cutoff || ws.projectLink?.role === "lead") continue;
+      if (ws.hasPendingDialogs) continue;
+      if (canArchive && !canArchive(ws)) continue;
       if (this.lookup.familyIdle ? this.lookup.familyIdle(ws) : ws.isIdle) archive(ws);
     }
     for (const ws of this.lookup.asides()) {

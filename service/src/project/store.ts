@@ -39,6 +39,9 @@ export interface Project {
   // Filed away with its sessions: the sidebar keeps it apart, the lead is
   // still there to ask.
   archivedAt?: number | null;
+  // Last explicit restore timestamp so a restored project gets a fresh
+  // archive_after_days grace window even without a lead or new messages.
+  restoredAt?: number | null;
 }
 
 import type { ProjectLead } from "../../../shared/workspace-types";

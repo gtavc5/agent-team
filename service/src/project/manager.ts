@@ -246,14 +246,74 @@ export class ProjectManager {
     if (archived && busy.length) {
       throw new Error(`Still busy: ${busy.map((w) => `"${w.name}"`).join(", ")}; stop them first`);
     }
-    project.archivedAt = archived ? Date.now() : null;
+    const now = Date.now();
+    project.archivedAt = archived ? now : null;
+    if (!archived) project.restoredAt = now;
     this.store.save(project);
     const lead = this.leadOf(id);
     if (archived && lead) this.recovery.stop(lead);
     if (archived) for (const w of live) this.host.archiveWorkspace(w);
-    else if (lead?.isArchived) this.host.restoreWorkspace(lead);
+    else if (lead) {
+      if (lead.isArchived) this.host.restoreWorkspace(lead);
+      if (!lead.isArchived && lead.lastActivityAt < now) {
+        lead.lastActivityAt = now;
+        this.host.saveWorkspaceNow(lead);
+      }
+    }
     this.changed(id);
     for (const w of this.members(id)) this.reporting.showAwaiting(w);
+  }
+
+  // Shelves active projects whose entire membership (lead, workers, and aside
+  // children) has been idle past `days`, without deleting any data.
+  sweepArchives(days: number): void {
+    if (days <= 0) return;
+    const cutoff = Date.now() - days * 86400_000;
+    for (const project of this.store.list()) {
+      if (project.status !== "active" || project.archivedAt) continue;
+      let latestActivity = Math.max(project.createdAt, project.restoredAt ?? 0);
+      if (latestActivity > cutoff) continue;
+      const members = this.members(project.id);
+      const lead = this.leadOf(project.id);
+      if (lead && !members.includes(lead)) members.push(lead);
+      let blocked = false;
+      for (const w of members) {
+        if (w.lastActivityAt > latestActivity) latestActivity = w.lastActivityAt;
+        if (this.host.asidesOf) {
+          for (const aside of this.host.asidesOf(w.id)) {
+            if (aside.lastActivityAt > latestActivity) latestActivity = aside.lastActivityAt;
+            if (!aside.isArchived && (!aside.isIdle || aside.hasPendingDialogs)) {
+              blocked = true;
+              break;
+            }
+          }
+        }
+        if (blocked || latestActivity > cutoff) {
+          blocked = true;
+          break;
+        }
+        if (w.isArchived) continue;
+        const familyIdle = this.host.isFamilyIdle ? this.host.isFamilyIdle(w) : w.isIdle;
+        if (!familyIdle) {
+          blocked = true;
+          break;
+        }
+        if (w.projectLink?.role === "lead" && w.leadOutage && w.leadOutage.phase !== "held") {
+          blocked = true;
+          break;
+        }
+        if (this.awaitsUser(w) || this.host.hasPendingSchedules?.(w)) {
+          blocked = true;
+          break;
+        }
+      }
+      if (blocked || latestActivity > cutoff) continue;
+      try {
+        this.setArchived(project.id, true);
+      } catch (error) {
+        console.error(`[projects] auto-archive ${project.id} failed`, error);
+      }
+    }
   }
 
   // At startup: an archived project keeps none of its idle sessions live.

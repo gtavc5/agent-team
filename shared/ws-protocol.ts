@@ -228,7 +228,6 @@ export interface InitConfigPayload {
   codexAuth?: CodexAuthState | null;
   commands?: CommandInfo[];
   hosts?: Record<string, { label: string; type: "local" }>;
-  archiveAfterDays?: number;
   telemetryEnabled?: boolean;
 }
 

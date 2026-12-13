@@ -339,6 +339,7 @@ export interface WireProjectInfo {
   sealedReason?: string | null;
   lead?: ProjectLead | null;
   archivedAt?: number | null;
+  restoredAt?: number | null;
   objectives: Array<Objective | BrokenObjective>;
 }
 

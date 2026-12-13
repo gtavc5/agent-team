@@ -389,7 +389,6 @@ export const WorkspaceView = memo(function WorkspaceView({
   const { connected, snapshotReady, connectionEpoch } = useConnectionStatus();
   const workspaceIds = useWorkspaceIds();
   const user = useServerSelector((s) => s.user);
-  const archiveAfterDays = useServerSelector((s) => s.archiveAfterDays);
   const hasError = useServerSelector((s) => s.lastError !== null);
   const hasAnyWorkspaces = useServerSelector((s) => s.workspaces.length > 0);
   const pendingSteers = useServerSelector((s) => s.pendingSteers);
@@ -973,9 +972,11 @@ export const WorkspaceView = memo(function WorkspaceView({
               {activeWs.archivedAt != null && (
                 <div className="archived-banner">
                   <span>
-                    Archived {formatRelative(activeWs.archivedAt)}
-                    {archiveAfterDays > 0 ? `, idle for over ${archiveAfterDays} days` : ""}.
-                    Sending a message restores it.
+                    {projectSealed
+                      ? `Archived ${formatRelative(activeWs.archivedAt)}.`
+                      : activeProject?.archivedAt != null
+                        ? `Project archived ${formatRelative(activeProject.archivedAt)}. Restoring or sending a message restores the project.`
+                        : `Archived ${formatRelative(activeWs.archivedAt)}. Sending a message restores it.`}
                   </span>
                   {!projectSealed && (
                     <button

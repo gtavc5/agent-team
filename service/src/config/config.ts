@@ -25,9 +25,10 @@ export interface ServerConfig {
 }
 
 export interface WorkspaceConfig {
-  // Workspaces idle for this long are archived automatically: their messages
-  // leave memory, idle CLI processes are shut down and the sidebar folds them
-  // into an "Archived" section. 0 disables the sweep.
+  // Workspaces and active projects idle for this long are archived
+  // automatically (without deleting any data): their messages leave memory,
+  // idle CLI processes are shut down and the sidebar folds them into an
+  // "Archived" section. 0 disables the sweep.
   archive_after_days: number;
   agent_schedule: boolean;
 }

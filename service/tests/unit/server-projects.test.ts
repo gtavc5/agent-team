@@ -886,7 +886,7 @@ describe("server project boundaries", () => {
   it("re-attaches the panel tools and delivers to an archived worker without losing its history", async () => {
     const { base, start } = seed();
     const { frames, init, prompt, waitForFrame, stop } = await start();
-    // Idle far past archive_after_days, but a lead is never auto-archived.
+    // Lead is idle past archive_after_days, but stays live while worker ws-live is recent.
     expect(initialWorkspace(frames, "ws-lead")).toMatchObject({
       projectLink: { projectId: "proj-1", role: "lead" },
       archivedAt: null,
@@ -1232,6 +1232,143 @@ describe("server project boundaries", () => {
     ]);
     await stop();
     expect(readState(base, "ws-lead").archivedAt).toBeGreaterThan(0);
+  });
+
+  it("auto-archives an idle project on sweep, respects pending schedules, and keeps restore grace across restart", async () => {
+    const old = Date.now() - 20 * 86_400_000;
+    const { base, start } = seed();
+    // Age ws-live as well so the entire project has been idle past archive_after_days.
+    const liveState = readState(base, "ws-live");
+    saveWorkspace(base, { ...liveState, createdAt: old, lastActivityAt: old }, "all");
+    closeHistory(base);
+
+    // Seed a future schedule on ws-live before starting: startup sweep must not archive it or proj-1.
+    const schedulesFile = yaatLayout(base).schedulesFile;
+    fs.mkdirSync(path.dirname(schedulesFile), { recursive: true });
+    fs.writeFileSync(
+      schedulesFile,
+      JSON.stringify({
+        version: 1,
+        entries: [
+          {
+            id: "sched-1",
+            triggerId: "schedule-1",
+            workspaceId: "ws-live",
+            text: "check back later",
+            trigger: { kind: "once", runAt: Date.now() + 3600_000 },
+            createdBy: "user",
+            createdAt: Date.now() - 1000,
+            status: "scheduled",
+          },
+        ],
+      }),
+    );
+
+    const run1 = await start();
+    expect(initialWorkspace(run1.frames, "ws-lead").archivedAt).toBeNull();
+    expect(initialWorkspace(run1.frames, "ws-live").archivedAt).toBeNull();
+    expect((run1.init.projects as Project[])[0].archivedAt ?? null).toBeNull();
+
+    // Cancel the pending schedule and sweep again: whole project and live members auto-archive.
+    run1.send({ type: "schedule_cancel", workspaceId: "ws-live", id: "sched-1" });
+    await run1.waitForFrame(
+      "workspace_updated",
+      "schedule cancelled",
+      (f) =>
+        (f.workspace as { id: string; schedules?: unknown[] })?.id === "ws-live" &&
+        ((f.workspace as { schedules?: unknown[] }).schedules?.length ?? 0) === 0,
+    );
+    const beforeSweep = run1.frames.length;
+    run1.server["sweepArchives"]();
+    await until(
+      () =>
+        hasFrame(
+          run1.frames.slice(beforeSweep),
+          "project_updated",
+          (f) => ((f.project as { archivedAt?: number | null }).archivedAt ?? 0) > 0,
+        ) &&
+        hasFrame(
+          run1.frames.slice(beforeSweep),
+          "workspace_archived",
+          (f) => f.workspaceId === "ws-lead",
+        ) &&
+        hasFrame(
+          run1.frames.slice(beforeSweep),
+          "workspace_archived",
+          (f) => f.workspaceId === "ws-live",
+        ),
+      "idle project auto-archived",
+    );
+
+    // Explicitly restore ws-live (which restores the project & lead): immediate sweep must not re-archive.
+    const beforeRestore = run1.frames.length;
+    run1.send({ type: "unarchive_workspace", workspaceId: "ws-live" });
+    await until(
+      () =>
+        hasFrame(
+          run1.frames.slice(beforeRestore),
+          "project_updated",
+          (f) => (f.project as { archivedAt?: number | null }).archivedAt === null,
+        ) &&
+        hasFrame(
+          run1.frames.slice(beforeRestore),
+          "workspace_unarchived",
+          (f) => f.workspaceId === "ws-lead",
+        ) &&
+        hasFrame(
+          run1.frames.slice(beforeRestore),
+          "workspace_unarchived",
+          (f) => f.workspaceId === "ws-live",
+        ),
+      "project restored",
+    );
+    const afterRestore = run1.frames.length;
+    run1.server["sweepArchives"]();
+    expect(framesOfType(run1.frames.slice(afterRestore), "workspace_archived")).toEqual([]);
+    await run1.stop();
+
+    // Restarting triggers startup sweepArchives(): persisted restore grace still protects project & members.
+    const run2 = await start();
+    expect((run2.init.projects as Project[])[0].archivedAt ?? null).toBeNull();
+    expect(initialWorkspace(run2.frames, "ws-lead").archivedAt).toBeNull();
+    expect(initialWorkspace(run2.frames, "ws-live").archivedAt).toBeNull();
+    await run2.stop();
+  });
+
+  it("waits for legacy workspace adoption before startup project auto-archive sweep", async () => {
+    const old = Date.now() - 20 * 86_400_000;
+    const { base, root, start } = seed();
+    // Age ws-live so existing linked members are all idle past archive_after_days.
+    const liveState = readState(base, "ws-live");
+    saveWorkspace(base, { ...liveState, createdAt: old, lastActivityAt: old }, "all");
+    // Add a recent unlinked legacy workspace in the same repo; adoptAll() attaches it on startup.
+    saveWorkspace(
+      base,
+      {
+        id: "ws-legacy-recent",
+        name: "legacy recent",
+        agents: [agent("a-legacy", "Worker", root)],
+        project: "repo",
+        hostId: "local",
+        cwd: root,
+        createdAt: Date.now() - 60_000,
+        lastActivityAt: Date.now() - 60_000,
+        archivedAt: null,
+        messages: [],
+      },
+      "all",
+    );
+    closeHistory(base);
+    saveIndex(base, ["ws-lead", "ws-w", "ws-live", "ws-orphan", "ws-legacy-recent"]);
+
+    const run = await start();
+    expect((run.init.projects as Project[])[0].archivedAt ?? null).toBeNull();
+    expect(initialWorkspace(run.frames, "ws-lead").archivedAt).toBeNull();
+    expect(initialWorkspace(run.frames, "ws-legacy-recent")).toMatchObject({
+      projectLink: { projectId: "proj-1", role: "worker", unreported: true },
+      archivedAt: null,
+    });
+    await run.stop();
   });
 
   const hasNativeCodex = (f: Frame) =>

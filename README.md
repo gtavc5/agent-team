@@ -121,9 +121,9 @@ Use TLS and keep authentication enabled when exposing the panel beyond localhost
   and replaces a socket the phone silently dropped, so a turn that finished
   while the screen was off shows as finished. One bundled font (Sarasa Mono
   SC) for Latin and Chinese, so both line up the same on every device.
-- **Housekeeping** — workspaces idle past `archive_after_days` are archived:
-  history leaves memory (still on disk) and idle CLI processes shut down.
-  Sending a message restores them.
+- **Housekeeping** — workspaces and active projects idle past `archive_after_days`
+  are archived (never deleted): history leaves memory (still on disk) and idle
+  CLI processes shut down. Restoring or sending a message brings them back.
 
 ### Session attention
 

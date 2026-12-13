@@ -66,9 +66,10 @@ max_age_days = 30 # session cookie lifetime in days (default: 30)
 # [workspace] — Workspace lifecycle and agent scheduling
 # ---------------------------------------------------------------------------
 [workspace]
-# Idle workspaces older than this many days are auto-archived: messages leave memory
-# (retained on disk), idle CLI processes stop, and the sidebar folds them under Archived.
-# Sending a message restores an archived workspace. Set 0 to disable.
+# Idle workspaces and active projects older than this many days are auto-archived
+# (never deleted): messages leave memory (retained on disk), idle CLI processes stop,
+# and the sidebar folds them under Archived. Restoring or sending a message brings
+# them back. Set 0 to disable both workspace and project auto-archiving.
 archive_after_days = 14
 # Opt in to the agent's own-workspace schedule tool (`schedule_message`).
 # Default: false. See docs/AGENT_SCHEDULE.md for tool actions and semantics.

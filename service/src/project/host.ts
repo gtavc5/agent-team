@@ -45,6 +45,8 @@ export interface ProjectHost {
   removeWorkspace(id: string): void;
   // False when the workspace (or any child aside) is still busy.
   isFamilyIdle?(workspace: Workspace): boolean;
+  // True when the workspace has a pending future or due-waiting scheduled message.
+  hasPendingSchedules?(workspace: Workspace): boolean;
   archiveWorkspace(workspace: Workspace): boolean;
   // Unarchives and loads the history; false when it cannot be read.
   restoreWorkspace(workspace: Workspace): boolean;

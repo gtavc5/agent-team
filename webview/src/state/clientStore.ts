@@ -56,7 +56,6 @@ export interface ClientState {
   codexAuth: CodexAuthState | null;
   recheckingCodexAuth: boolean;
   hosts: HostInfo[];
-  archiveAfterDays: number;
   globalCommands: CommandInfo[];
   commandsByAgent: CommandsByAgent;
   quota: QuotaState | null;
@@ -234,7 +233,6 @@ export class ClientStore {
     codexAuth: null,
     recheckingCodexAuth: false,
     hosts: [],
-    archiveAfterDays: 0,
     globalCommands: [],
     commandsByAgent: {},
     quota: null,
@@ -983,7 +981,6 @@ export class ClientStore {
       models: config.models,
       codexAuth: msg.codexAuth ?? config.codexAuth ?? null,
       recheckingCodexAuth: false,
-      archiveAfterDays: config.archiveAfterDays ?? 0,
       globalCommands: msg.commands ?? config.commands ?? [],
       commandsByAgent: msg.commandsByAgent ?? {},
       extensionUi: {

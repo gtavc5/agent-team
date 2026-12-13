@@ -145,6 +145,54 @@ describe("the open workspace archived while in view", () => {
   });
 });
 
+describe("archived session banner", () => {
+  it("shows honest copy without fake idle days for an ordinary archived session and stays read-only on open", () => {
+    const archivedWorker = { ...worker, archivedAt: NOW - 5 * 60_000 };
+    const { sock } = boot([lead, archivedWorker], [project()], archivedWorker.id);
+    const banner = document.querySelector(".archived-banner")!;
+    expect(banner.textContent).toContain("Archived");
+    expect(banner.textContent).toContain("Sending a message restores it.");
+    expect(banner.textContent).not.toContain("idle for over");
+    expect(sock.frames("unarchive_workspace")).toEqual([]);
+    const restore = banner.querySelector<HTMLButtonElement>("button.btn-inline");
+    expect(restore?.textContent).toBe("Restore");
+    fireEvent.click(restore!);
+    expect(sock.frames("unarchive_workspace")).toEqual([
+      { type: "unarchive_workspace", workspaceId: archivedWorker.id },
+    ]);
+  });
+
+  it("explains that restoring or sending restores an archived project", () => {
+    const archivedAt = NOW - 10 * 60_000;
+    const archivedLead = { ...lead, archivedAt };
+    const { sock } = boot([archivedLead], [project({ archivedAt })], archivedLead.id);
+    const banner = document.querySelector(".archived-banner")!;
+    expect(banner.textContent).toContain("Project archived");
+    expect(banner.textContent).toContain("Restoring or sending a message restores the project.");
+    expect(banner.textContent).not.toContain("idle for over");
+    const restore = banner.querySelector<HTMLButtonElement>("button.btn-inline");
+    expect(restore?.textContent).toBe("Restore");
+    fireEvent.click(restore!);
+    expect(sock.frames("unarchive_workspace")).toEqual([
+      { type: "unarchive_workspace", workspaceId: archivedLead.id },
+    ]);
+  });
+
+  it("omits restore copy and Restore button for an archived session in a sealed project", () => {
+    const archivedWorker = { ...worker, archivedAt: NOW - 10 * 60_000 };
+    boot(
+      [lead, archivedWorker],
+      [project({ status: "sealed", sealedAt: NOW - 5 * 60_000 })],
+      archivedWorker.id,
+    );
+    const banner = document.querySelector(".archived-banner")!;
+    expect(banner.textContent).toMatch(/^Archived .+\.$/);
+    expect(banner.textContent).not.toContain("Sending a message restores it.");
+    expect(banner.textContent).not.toContain("idle for over");
+    expect(banner.querySelector("button")).toBeNull();
+  });
+});
+
 describe("a lead whose project the server could not read", () => {
   const orphan = ws("lead", {
     name: "clice · lead",

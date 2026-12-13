@@ -126,7 +126,6 @@ export class WorkspaceHub {
         codexAuth: this.deps.catalog.auth,
         commands,
         hosts: config.hosts,
-        archiveAfterDays: config.workspace.archive_after_days,
         telemetryEnabled,
       },
       hosts: this.deps.hostRegistry.getAllInfo(),
@@ -526,8 +525,21 @@ export class WorkspaceHub {
 
   sweepArchives(): void {
     if (!this.deps.dispatchAllowed()) return;
-    this.deps.residency.sweepArchives(this.deps.config().workspace.archive_after_days, (ws) =>
-      this.archive(ws),
+    const days = this.deps.config().workspace.archive_after_days;
+    if (days <= 0) return;
+    const cutoff = Date.now() - days * 86400_000;
+    const projects = this.deps.projects();
+    projects.sweepArchives(days);
+    this.deps.residency.sweepArchives(
+      days,
+      (ws) => this.archive(ws),
+      (ws) => {
+        if (projects.awaitsUser(ws) || this.deps.schedules.hasPending(ws.id)) return false;
+        for (const aside of this.deps.registry.childrenOf(ws.id)) {
+          if (aside.hasPendingDialogs || aside.lastActivityAt > cutoff) return false;
+        }
+        return true;
+      },
     );
   }
 
@@ -660,6 +672,7 @@ export class WorkspaceHub {
         Boolean(project.lead && this.deps.hostRegistry.get(project.lead.hostId)?.connected),
       removeWorkspace: (id) => this.removeWorkspace(id),
       isFamilyIdle: (w) => this.deps.registry.familyIdle(w),
+      hasPendingSchedules: (w) => this.deps.schedules.hasPending(w.id),
       archiveWorkspace: (w) => {
         if (!this.deps.registry.familyIdle(w)) return false;
         if (!w.isArchived) this.archive(w);

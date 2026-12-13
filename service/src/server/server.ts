@@ -378,8 +378,9 @@ export class Server {
     this.watchConfig();
     const restoring = this.restoreState();
     void this.git.scan();
-    this.sweepArchives();
     await restoring;
+    // Sweep only after restoreState() finishes adoptAll(), archiveShelved(), and recovery.restore().
+    if (!this.closing) this.sweepArchives();
   }
 
   private get dispatchAllowed(): boolean {
